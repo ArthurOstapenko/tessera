@@ -6,7 +6,9 @@ mod multi;
 pub(crate) use multi::check_multi_bounds;
 
 use crate::bf16_n256;
-use tessera_device::epilogue::{self, EPI_ROW_SCALE_ADD, EPI_SIGMOID, has_bias2, has_other};
+use tessera_device::epilogue::{
+    self, EPI_BIAS_ADD, EPI_GELU_TANH, EPI_ROW_SCALE_ADD, EPI_SIGMOID, has_bias2, has_other,
+};
 use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs};
 use tessera_graph::{Op, Order};
 use tessera_linear::io::{epi_accepts, push_epi_reads, x_accepts};
@@ -23,6 +25,8 @@ struct PrefillSite {
     b: MatmulBase,
     ks: usize,
     inline_x: bool,
+    has_siblings: bool,
+    wide_min_rows: usize,
     strip: [usize; 2],
     evict: Option<u32>,
     prep_blk: Option<u32>,
@@ -243,6 +247,7 @@ tessera_registry::knob_table! {
     evict, knob 0..=1, unset;
     min_rows_256 = MIN_ROWS_256, knob 64..=4096;
     min_rows_128 = MIN_ROWS_128, knob 16..=4096;
+    wide_min_rows_128 = MIN_ROWS_128, knob 16..=4096;
     min_groups_256 = MIN_GROUPS_256, knob 1..=1024;
     min_groups_128 = MIN_GROUPS_128, knob 1..=1024;
     target_sk_groups = TARGET_SK_GROUPS, knob 1..=1024;
@@ -251,6 +256,8 @@ tessera_registry::knob_table! {
     mm128_min_blocks, knob 1..=2, unset;
     red_min_blocks, knob 1..=8, unset;
     inline_max_n = 1024, chip "sm_121";
+    min_rows_256 = 385, chip "sm_121";
+    wide_min_rows_128 = 385, chip "sm_121";
 }
 
 pub struct PrefillKnobs {
@@ -588,26 +595,26 @@ fn pick_site(tree: &Tree, mat: T, big: bool) -> Option<PrefillSite> {
         min_rows.max(if ks > 1 { 256 } else { gm }),
         (b.k / 512).min(8).max(ks),
     ];
-    let inline_x = !big
-        && !is_k32(b.k)
-        && b.k >= 512
-        && b.n <= tune.inline_max_n()
-        && !tree.readers_of(b.x).into_iter().any(|u| {
-            u != mat
-                && tree.node(u).term == Term::Op(Op::Matmul)
-                && tree.node(u).args.first() == Some(&b.x)
-                && tree
-                    .node(u)
-                    .args
-                    .get(1)
-                    .is_some_and(|&w| tree.node(w).form.name() == "mxfp8")
-        });
+    let has_siblings = tree.readers_of(b.x).into_iter().any(|u| {
+        u != mat
+            && tree.node(u).term == Term::Op(Op::Matmul)
+            && tree.node(u).args.first() == Some(&b.x)
+            && tree
+                .node(u)
+                .args
+                .get(1)
+                .is_some_and(|&w| tree.node(w).form.name() == "mxfp8")
+    });
+    let inline_x =
+        !big && !is_k32(b.k) && b.k >= 512 && b.n <= tune.inline_max_n() && !has_siblings;
     let opt = |v: Option<usize>| v.map(|x| x as u32);
     Some(PrefillSite {
         mat,
         b,
         ks,
         inline_x,
+        has_siblings,
+        wide_min_rows: tune.wide_min_rows_128(),
         strip,
         evict: opt(tune.evict()),
         prep_blk: opt(tune.prep_min_blocks()),
@@ -699,6 +706,20 @@ fn propose_256(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 fn propose_128(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (s, epi) = match_mm_site(tree, at, |tr, m| pick_site(tr, m, false))?;
     if !epi_supported(tree, at, s.mat, &epi) {
+        return None;
+    }
+    let code = epilogue::code(epi.mode);
+    let mx8_epi = !epi.y_mx8
+        && !epi.o_mx8
+        && !has_bias2(epi.mode)
+        && !(EPI_GELU_TANH..=EPI_BIAS_ADD).contains(&code);
+    if !is_k32(s.b.k)
+        && s.b.k >= 1024
+        && s.b.n > 512
+        && s.b.m < s.wide_min_rows
+        && !s.has_siblings
+        && mx8_epi
+    {
         return None;
     }
     if s.ks > 1 {

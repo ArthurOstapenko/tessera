@@ -425,6 +425,37 @@ fn prefill_knobs() {
     assert!(has(run(64, 256, 512, K128, &["min_rows_128=64"]), K128));
     let k2 = &["min_rows_256=128", "min_groups_256=1"];
     assert!(has(run(128, 256, 512, K256, k2), K256));
+    let gb = gb10_dev(BF16_FORM, BF16_FORM);
+    let p_r64 = low(&mm_graph(576, 6144, false, DType::Bf16), 48, &gb);
+    assert_eq!(
+        p_r64.steps[1].kernel.source().entry(),
+        "tessera_mm_mxfp8_r64_mx8_sk"
+    );
+    let p_r64_2k = low(&mm_graph(2048, 6144, false, DType::Bf16), 48, &gb);
+    assert_eq!(
+        p_r64_2k.steps[1].kernel.source().entry(),
+        "tessera_mm_mxfp8_r64_mx8"
+    );
+    let p_r64_7k = low(&mm_graph(576, 7168, false, DType::Bf16), 48, &gb);
+    assert_eq!(
+        p_r64_7k.steps[1].kernel.source().entry(),
+        "tessera_mm_mxfp8_r64_mx8_sk"
+    );
+    let p_mid = low(&mm_graph(1536, 4096, false, DType::Bf16), 256, &gb);
+    assert_eq!(
+        names(&p_mid),
+        vec!["fast_mm_mxfp8_prep", "fast_mm_mxfp8_mx8"]
+    );
+    let p_wide = low(&mm_graph(6144, 6144, false, DType::Bf16), 256, &gb);
+    assert_eq!(
+        names(&p_wide),
+        vec!["fast_mm_mxfp8_prep", "fast_mm_mxfp8_mx8"]
+    );
+    let ov = with_knobs(gb, "cuda_mm_mxfp8_prefill", &["wide_min_rows_128=128"]);
+    assert!(has(
+        low(&mm_graph(1536, 4096, false, DType::Bf16), 256, &ov),
+        "cuda_mm_mxfp8_128_sk"
+    ));
 }
 
 #[test]

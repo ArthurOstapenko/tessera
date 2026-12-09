@@ -7,7 +7,13 @@ tessera_registry::knob_table! {
     kernel "fast_mm_mxfp8_mx8" as Mx8Tune;
     min_rows = 64, knob 16..=512;
     min_groups = 40, knob 1..=2048;
+    min_groups = 25, chip "sm_121";
     target_groups = 64, knob 1..=2048;
+    target_groups = 32, chip "sm_121";
+    max_sk_n = 0, knob 0..=65536;
+    max_sk_n = 1024, chip "sm_121";
+    wide_min_groups = 96, knob 1..=2048;
+    wide_min_groups = 1, chip "sm_121";
     prep_min_blocks, knob 1..=16, unset;
     min_blocks, knob 1..=16, unset;
     evict, knob 0..=1, unset;
@@ -97,7 +103,7 @@ pub(super) fn mx8_defs(
     name = "fast_mm_mxfp8_prep",
     sizes = [self.m, self.k],
     work = self.m * self.k,
-    accepts = mx8_prep_accepts,
+    accepts = x_accepts(self.x_bf16, form),
     emits = f32_only,
     needs = mx8_prep_needs(),
     order = Order::PerConfig,
@@ -127,10 +133,6 @@ pub(super) struct Mxfp8Prep {
     pub(super) x_bf16: bool,
 }
 
-fn mx8_prep_accepts(p: &Mxfp8Prep, _: usize, form: &dyn Stored) -> bool {
-    x_accepts(p.x_bf16, form)
-}
-
 fn mx8_prep_needs() -> Needs {
     Needs {
         mxfp8_tile: true,
@@ -139,10 +141,9 @@ fn mx8_prep_needs() -> Needs {
 }
 
 fn mx8_prep_load(p: &Mxfp8Prep, _: usize) -> Option<Load> {
-    let groups = mx8_prep_blocks(p.m, p.k, p.x_bf16);
     let x_elem = if p.x_bf16 { 2 } else { 4 };
     let mut load = Load {
-        threads: groups * 256,
+        threads: mx8_prep_blocks(p.m, p.k, p.x_bf16) * 256,
         group: 256,
         trips: 1.0,
         reads: vec![(x_elem * p.m * p.k) as f64],
@@ -155,9 +156,11 @@ fn mx8_prep_load(p: &Mxfp8Prep, _: usize) -> Option<Load> {
 }
 
 fn mx8_prep_launches(p: &Mxfp8Prep, step: &Step) -> Vec<Launch> {
-    let shape = p.shape().expect("a grid");
     let args = vec![step.read(0), step.out(), Arg::count(p.m), Arg::count(p.k)];
-    vec![Launch { args, shape }]
+    vec![Launch {
+        args,
+        shape: p.shape().expect("a grid"),
+    }]
 }
 
 /// Blackwell native block-scaled MXFP8 Tensor-Core matmul (128x128 or 64x64).
@@ -167,7 +170,7 @@ fn mx8_prep_launches(p: &Mxfp8Prep, step: &Step) -> Vec<Launch> {
     sizes = [self.m, self.n, self.k],
     work = self.m * self.n * self.k,
     accepts = mx8_mm_accepts,
-    emits = mx8_mm_emits,
+    emits = self.y_io.matches(form),
     needs = mx8_mm_needs(self),
     order = Order::PerConfig,
     source = mx8_source_with(
@@ -234,10 +237,6 @@ fn mx8_mm_accepts(k: &Mxfp8Mx8, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn mx8_mm_emits(k: &Mxfp8Mx8, form: &dyn Stored) -> bool {
-    k.y_io.matches(form)
-}
-
 fn mx8_mm_needs(k: &Mxfp8Mx8) -> Needs {
     let dynamic_shared = match (k.r64, k.x_mx8) {
         (true, _) => MX8_R64_SMEM,
@@ -269,13 +268,21 @@ fn mx8_mm_load(k: &Mxfp8Mx8, _: usize) -> Option<Load> {
         trips: k.k as f64 / (step * k.ks as f64),
         reads,
         written: y_elem * (k.ks * k.m * k.n) as f64,
-        flight: if k.r64 { 16.0 } else { 1024.0 },
+        flight: if k512 {
+            24.0
+        } else if k.r64 {
+            16.0
+        } else {
+            1024.0
+        },
         ..Load::default()
     };
     load.trip.fresh = 1.0;
     if !k.r64 {
         load.trip.held = 203.0;
         load.trip.shared = 24.0;
+    } else if !k512 {
+        load.trip.shared = 12.0;
     }
     load.trip.loads = match (k.r64, k512) {
         (true, true) => 10.25,
@@ -288,12 +295,10 @@ fn mx8_mm_load(k: &Mxfp8Mx8, _: usize) -> Option<Load> {
 }
 
 fn mx8_mm_launches(k: &Mxfp8Mx8, step: &Step) -> Vec<Launch> {
-    let shape = k.shape().expect("a grid");
-    let other = step.read(if has_other(k.mode) { 2 } else { 0 });
     let mut args = vec![
         step.read(0),
         step.read(1),
-        other,
+        step.read(if has_other(k.mode) { 2 } else { 0 }),
         step.out(),
         Arg::count(k.m),
         Arg::count(k.n),
@@ -303,7 +308,10 @@ fn mx8_mm_launches(k: &Mxfp8Mx8, step: &Step) -> Vec<Launch> {
     if k.ks > 1 {
         args.push(Arg::count(k.ks));
     }
-    vec![Launch { args, shape }]
+    vec![Launch {
+        args,
+        shape: k.shape().expect("a grid"),
+    }]
 }
 
 /// Split-K reduction with optional MXFP8 epilogue and output quantization.
@@ -312,8 +320,8 @@ fn mx8_mm_launches(k: &Mxfp8Mx8, step: &Step) -> Vec<Launch> {
     name = "fast_mm_reduce_mx8",
     sizes = [self.m, self.n, self.ks],
     work = self.m * self.n * self.ks,
-    accepts = mx8_red_accepts,
-    emits = mx8_red_emits,
+    accepts = if input == 1 { self.o_io.matches(form) } else { form.name() == "f32" },
+    emits = self.y_io.matches(form),
     needs = mx8_prep_needs(),
     order = Order::PerConfig,
     source = mx8_source_with(
@@ -346,46 +354,34 @@ pub(super) struct Mxfp8Reduce {
     pub(super) o_io: MxIo,
 }
 
-fn mx8_red_accepts(r: &Mxfp8Reduce, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        1 => r.o_io.matches(form),
-        _ => form.name() == "f32",
-    }
-}
-
-fn mx8_red_emits(r: &Mxfp8Reduce, form: &dyn Stored) -> bool {
-    r.y_io.matches(form)
-}
-
 fn mx8_red_load(r: &Mxfp8Reduce, _: usize) -> Option<Load> {
-    let o_elem = r.o_io.elem_bytes();
-    let y_elem = r.y_io.elem_bytes();
     let mut reads = vec![(4 * r.ks * r.m * r.n) as f64];
-    push_epi_reads_sized(&mut reads, r.mode, o_elem, r.m, r.n);
+    push_epi_reads_sized(&mut reads, r.mode, r.o_io.elem_bytes(), r.m, r.n);
     Some(Load {
         threads: (r.n / 4).div_ceil(256) * r.m * 256,
         group: 256,
         trips: r.ks as f64,
         reads,
-        written: y_elem * (r.m * r.n) as f64,
+        written: r.y_io.elem_bytes() * (r.m * r.n) as f64,
         flight: 512.0,
         ..Load::default()
     })
 }
 
 fn mx8_red_launches(r: &Mxfp8Reduce, step: &Step) -> Vec<Launch> {
-    let shape = r.shape().expect("a grid");
-    let other = step.read(usize::from(has_other(r.mode)));
     let args = vec![
         step.read(0),
-        other,
+        step.read(usize::from(has_other(r.mode))),
         step.out(),
         Arg::count(r.m),
         Arg::count(r.n),
         Arg::count(r.ks),
         Arg::value(&r.mode),
     ];
-    vec![Launch { args, shape }]
+    vec![Launch {
+        args,
+        shape: r.shape().expect("a grid"),
+    }]
 }
 
 fn draft_mx8(site: MmSite, epi: Epi, r64: bool) -> Vec<Draft> {
@@ -458,10 +454,25 @@ fn mx8_site(tree: &Tree, mat: T) -> Option<MmSite> {
     let chunks = site.k / 256;
     let set = fit_splits(sk_tune.splits(), chunks)
         .or_else(|| fit_splits(Mxfp8SkTune::at(&tree.knobs, target).splits(), chunks));
-    let min_g = mx_tune.min_groups();
-    let target_g = mx_tune.target_groups();
-    site.ks =
-        set.unwrap_or_else(|| mxfp8_tile_ks(site.m, site.n, site.k, 128, min_g, 24, target_g));
+    let max_n = mx_tune.max_sk_n();
+    let base = || {
+        mxfp8_tile_ks(
+            site.m,
+            site.n,
+            site.k,
+            128,
+            mx_tune.min_groups(),
+            24,
+            mx_tune.target_groups(),
+        )
+    };
+    site.ks = set.unwrap_or_else(|| {
+        if max_n > 0 && site.n > max_n {
+            1
+        } else {
+            base()
+        }
+    });
     site.min_blocks = if site.ks > 1 {
         sk_tune.min_blocks()
     } else {
@@ -513,7 +524,8 @@ fn mx8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
     {
         return None;
     }
-    let ks = mxfp8_tile_ks(site.m, site.n, site.k, 128, 96, 48, 160);
+    let min_g = Mx8Tune::at(&tree.knobs, target).wide_min_groups();
+    let ks = mxfp8_tile_ks(site.m, site.n, site.k, 128, min_g, 48, 160);
     if ks <= site.ks {
         return None;
     }
@@ -526,39 +538,39 @@ pub(crate) fn propose_mm_mx8_wide(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     draft_mx8_128(tree, at, true)
 }
 
-fn mx8_r64_site(tree: &Tree, mat: T) -> Option<MmSite> {
+fn mx8_r64_site<const WIDE: bool>(tree: &Tree, mat: T) -> Option<MmSite> {
     let mut site = mm_site(tree, mat)?;
     if site.form.name() != "mxfp8"
         || site.x_mx8
         || tree.compute_at(mat) != Compute::Bf16
-        || site.m <= 16
-        || site.m > 64
+        || !(17..=64).contains(&site.m)
         || site.n < 256
         || !site.k.is_multiple_of(256)
     {
         return None;
     }
+    let target = crate::plan_target(tree, site.m);
+    let mx = Mx8Tune::at(&tree.knobs, target);
     let chunks = site.k / 256;
     let base = site.n.div_ceil(64) * site.m.div_ceil(64);
-    site.ks = R64_KS.ks(chunks, base);
-    let target = crate::plan_target(tree, site.m);
-    let mx_tune = Mx8Tune::at(&tree.knobs, target);
+    let ks = R64_KS.ks(chunks, base);
+    site.ks = if WIDE {
+        let w = R64_WIDE_KS.ks(chunks, base);
+        (w > ks).then_some(w)?
+    } else {
+        ks
+    };
     site.min_blocks = None;
-    site.prep_min_blocks = mx_tune.prep_min_blocks().map(|v| v as u32);
+    site.prep_min_blocks = mx.prep_min_blocks().map(|v| v as u32);
     site.reduce_min_blocks = Mx8SkTune::at(&tree.knobs, target)
         .reduce_min_blocks()
         .map(|v| v as u32);
-    site.evict = mx_tune.evict().map(|v| v as u32);
+    site.evict = mx.evict().map(|v| v as u32);
     Some(site)
 }
 
-fn draft_r64_mx8(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
-    let f = if wide {
-        mx8_r64_wide_site
-    } else {
-        mx8_r64_site
-    };
-    let (site, epi) = match_cuda_site(tree, at, f)?;
+fn draft_r64_mx8<const WIDE: bool>(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let (site, epi) = match_cuda_site(tree, at, mx8_r64_site::<WIDE>)?;
     if epi.y_mx8 || epi.o_mx8 || has_bias2(epi.mode) || epilogue::code(epi.mode) == EPI_BIAS_ADD {
         return None;
     }
@@ -566,23 +578,11 @@ fn draft_r64_mx8(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
 }
 
 pub(crate) fn propose_r64_mx8(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    draft_r64_mx8(tree, at, false)
-}
-
-fn mx8_r64_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
-    let mut site = mx8_r64_site(tree, mat)?;
-    let chunks = site.k / 256;
-    let base = site.n.div_ceil(64) * site.m.div_ceil(64);
-    let ks = R64_WIDE_KS.ks(chunks, base);
-    if ks <= site.ks {
-        return None;
-    }
-    site.ks = ks;
-    Some(site)
+    draft_r64_mx8::<false>(tree, at)
 }
 
 pub(crate) fn propose_r64_mx8_wide(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    draft_r64_mx8(tree, at, true)
+    draft_r64_mx8::<true>(tree, at)
 }
 
 /// The r64 MX8 split, then its wide variant.
