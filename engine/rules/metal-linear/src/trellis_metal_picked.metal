@@ -159,33 +159,19 @@ static inline void tm_picked_body(
         TM_PICKED_K(BOOK, false, 0u)                                                         \
     }
 
-// Rotated PMCGX experts, each at its own width.
-kernel void tm_pickmix_pmcgx_t(TM_PICKED_ARGS) {
-    (void)book; (void)turned;
-    TM_PICKED_START
-    TM_PICKED_K(TM_BOOK_PMCGX, true, post)
-}
+#define TM_PICKMIX_KERNEL(NAME, BOOK)                                                        \
+    kernel void NAME(TM_PICKED_ARGS) {                                                       \
+        (void)book; (void)turned;                                                            \
+        TM_PICKED_START                                                                      \
+        TM_PICKED_K(BOOK, true, post)                                                        \
+    }
 
-// Rotated PMUL1X experts, each at its own width.
-kernel void tm_pickmix_pmul1x_t(TM_PICKED_ARGS) {
-    (void)book; (void)turned;
-    TM_PICKED_START
-    TM_PICKED_K(TM_BOOK_PMUL1X, true, post)
-}
-
-// Rotated PMUL1X-F16 experts, each at its own width.
-kernel void tm_pickmix_pmul1xf16_t(TM_PICKED_ARGS) {
-    (void)book; (void)turned;
-    TM_PICKED_START
-    TM_PICKED_K(TM_BOOK_PMUL1X_F16, true, post)
-}
-
-// Rotated MUL1 experts, each at its own width.
-kernel void tm_pickmix_mul1_t(TM_PICKED_ARGS) {
-    (void)book; (void)turned;
-    TM_PICKED_START
-    TM_PICKED_K(TM_BOOK_MUL1, true, post)
-}
+// Rotated experts, each at its own width.
+TM_PICKMIX_KERNEL(tm_pickmix_mcg_t, TM_BOOK_MCG)
+TM_PICKMIX_KERNEL(tm_pickmix_mul1_t, TM_BOOK_MUL1)
+TM_PICKMIX_KERNEL(tm_pickmix_pmcgx_t, TM_BOOK_PMCGX)
+TM_PICKMIX_KERNEL(tm_pickmix_pmul1x_t, TM_BOOK_PMUL1X)
+TM_PICKMIX_KERNEL(tm_pickmix_pmul1xf16_t, TM_BOOK_PMUL1X_F16)
 
 // Split-K partial product for one rotated picked matrix slice.
 template <uint K, uint BOOK>
@@ -270,6 +256,7 @@ static inline void tm_picked_sk_body(
                 x, w, mat, su, partial, rows, n, k, repeat, ks, e, ob, p, r, tid, xs);       \
     }
 
+TM_PICK_SK_KERNEL(tm_pick_sk_mcg_t, TM_BOOK_MCG)
 TM_PICK_SK_KERNEL(tm_pick_sk_mul1_t, TM_BOOK_MUL1)
 TM_PICK_SK_KERNEL(tm_pick_sk_pmcgx_t, TM_BOOK_PMCGX)
 TM_PICK_SK_KERNEL(tm_pick_sk_pmul1x_t, TM_BOOK_PMUL1X)
@@ -465,25 +452,8 @@ static inline void tm_pickmix_pf_body(
             uint at = (u * 8u + simd) * tw;
             half4 wa, wb;
             tm_decode_words<K, BOOK>(tiles[at + i0], tiles[at + i1], sh, rsh, rsh3, wa, wb);
-            *(threadgroup half2 *)(wown + wt0) = wa.xy;
-            *(threadgroup half2 *)(wown + wt0 + 8u) = wa.zw;
-            *(threadgroup half2 *)(wown + wt1) = wb.xy;
-            *(threadgroup half2 *)(wown + wt1 + 8u) = wb.zw;
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            #pragma unroll
-            for (uint k8 = 0u; k8 < 16u; k8 += 8u) {
-                simdgroup_half8x8 tb0, tb1;
-                simdgroup_load(tb0, wown + k8, TM_PF_WST_STRIDE, ulong2(0ul), true);
-                simdgroup_load(
-                    tb1, wown + 8u * TM_PF_WST_STRIDE + k8, TM_PF_WST_STRIDE, ulong2(0ul), true);
-                #pragma unroll
-                for (uint tm = 0u; tm < TM; tm++) {
-                    simdgroup_half8x8 ta;
-                    simdgroup_load(ta, &xs[tm * 8u][u * 16u + k8], TM_PF_XS_STRIDE);
-                    simdgroup_multiply_accumulate(acc[tm][0], ta, tb0, acc[tm][0]);
-                    simdgroup_multiply_accumulate(acc[tm][1], ta, tb1, acc[tm][1]);
-                }
-            }
+            tm_pf_mma_step<TM, TM_PF_WST_STRIDE, TM_PF_XS_STRIDE>(
+                wown, wt0, wt1, wa, wb, &xs[0][0], u, acc);
         }
         gb += walk.stride;
     }
@@ -757,6 +727,7 @@ static inline void tm_pick_grp_body(
     }
 
 // Grouped decode for rotated mixed-width experts.
+TM_PICK_GRP_PAIR_KERNEL(tm_pickgrp_mcg_t, TM_BOOK_MCG)
 TM_PICK_GRP_PAIR_KERNEL(tm_pickgrp_mul1_t, TM_BOOK_MUL1)
 TM_PICK_GRP_PAIR_KERNEL(tm_pickgrp_pmcgx_t, TM_BOOK_PMCGX)
 TM_PICK_GRP_PAIR_KERNEL(tm_pickgrp_pmul1x_t, TM_BOOK_PMUL1X)
@@ -849,6 +820,7 @@ kernel void tm_pickgrp_gen(TM_PICKED_ARGS) {
         }                                                                                    \
     }
 
+TM_PICKMIX_PF_BOOK(mcg, TM_BOOK_MCG)
 TM_PICKMIX_PF_BOOK(mul1, TM_BOOK_MUL1)
 TM_PICKMIX_PF_BOOK(pmcgx, TM_BOOK_PMCGX)
 TM_PICKMIX_PF_BOOK(pmul1x, TM_BOOK_PMUL1X)

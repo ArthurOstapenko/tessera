@@ -609,6 +609,13 @@ fn check_ways(form: &str, book: &str, seed: u64) {
 }
 
 #[test]
+fn mcg_matches_cpu() {
+    check_ways("trellis_k2", "mcg", 0x51a7_2000);
+    check_ways("trellis_k3", "mcg", 0x51a7_3000);
+    check_ways("trellis_k4", "mcg", 0x51a7_4000);
+}
+
+#[test]
 fn mul1_split_matches_cpu() {
     check_ways("trellis_k3_mul1", "mul1", 0x51a7_3001);
     check_ways("trellis_k4_mul1", "mul1", 0x51a7_4001);

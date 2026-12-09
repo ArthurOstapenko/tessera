@@ -127,6 +127,7 @@ static inline void tm_pickmix_tx_body(
                 scratch.ws, scratch.os, row_ids);                                                \
     }
 
+TM_PICKTX_KERNEL(tm_picktx_mcg_t, TM_BOOK_MCG)
 TM_PICKTX_KERNEL(tm_picktx_mul1_t, TM_BOOK_MUL1)
 TM_PICKTX_KERNEL(tm_picktx_pmcgx_t, TM_BOOK_PMCGX)
 TM_PICKTX_KERNEL(tm_picktx_pmul1x_t, TM_BOOK_PMUL1X)

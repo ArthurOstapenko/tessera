@@ -128,6 +128,7 @@ pub(crate) fn pick_turn_draft(site: Coded, reads: &[Read], bm: usize) -> Draft {
     needs = tx_needs(),
     order = Order::PerConfig,
     source = source(match self.book {
+        0 => "tm_picktx_mcg_t",
         1 => "tm_picktx_mul1_t",
         3 => "tm_picktx_pmul1xf16_t",
         4 => "tm_picktx_pmul1x_t",

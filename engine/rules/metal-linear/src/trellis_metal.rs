@@ -38,9 +38,9 @@ fn metal_form(name: &str) -> Option<(u32, u32)> {
     })
 }
 
-/// Books with dedicated rotated kernels: mul1 and the pair books.
+/// Books with dedicated rotated kernels.
 fn fast_book(book: u32) -> bool {
-    matches!(book, 1 | 2 | PMUL1X_F16 | 4)
+    matches!(book, 0 | 1 | 2 | PMUL1X_F16 | 4)
 }
 
 tessera_registry::knob_table! {
@@ -95,25 +95,36 @@ fn tile_rows(m: usize, mid_rows: usize, pf32_max_rows: usize) -> usize {
     }
 }
 
-const DENSE_D_MUL1: [[&str; 3]; 8] = [
-    ["tm_mul1_k2_d1", "tm_mul1_k3_d1", "tm_mul1_k4_d1"],
-    ["tm_mul1_k2_d2", "tm_mul1_k3_d2", "tm_mul1_k4_d2"],
-    ["tm_mul1_k2_d3", "tm_mul1_k3_d3", "tm_mul1_k4_d3"],
-    ["tm_mul1_k2_d4", "tm_mul1_k3_d4", "tm_mul1_k4_d4"],
-    ["tm_mul1_k2_d5", "tm_mul1_k3_d5", "tm_mul1_k4_d5"],
-    ["tm_mul1_k2_d6", "tm_mul1_k3_d6", "tm_mul1_k4_d6"],
-    ["tm_mul1_k2_d7", "tm_mul1_k3_d7", "tm_mul1_k4_d7"],
-    ["tm_mul1_k2_d8", "tm_mul1_k3_d8", "tm_mul1_k4_d8"],
-];
-const DENSE_D_PMCGX: [[&str; 3]; 8] = [
-    ["tm_pmcgx_k2_d1", "tm_pmcgx_k3_d1", "tm_pmcgx_k4_d1"],
-    ["tm_pmcgx_k2_d2", "tm_pmcgx_k3_d2", "tm_pmcgx_k4_d2"],
-    ["tm_pmcgx_k2_d3", "tm_pmcgx_k3_d3", "tm_pmcgx_k4_d3"],
-    ["tm_pmcgx_k2_d4", "tm_pmcgx_k3_d4", "tm_pmcgx_k4_d4"],
-    ["tm_pmcgx_k2_d5", "tm_pmcgx_k3_d5", "tm_pmcgx_k4_d5"],
-    ["tm_pmcgx_k2_d6", "tm_pmcgx_k3_d6", "tm_pmcgx_k4_d6"],
-    ["tm_pmcgx_k2_d7", "tm_pmcgx_k3_d7", "tm_pmcgx_k4_d7"],
-    ["tm_pmcgx_k2_d8", "tm_pmcgx_k3_d8", "tm_pmcgx_k4_d8"],
+macro_rules! k3 {
+    ($p:literal, $s:literal) => {
+        [
+            concat!("tm_", $p, "k2_", $s),
+            concat!("tm_", $p, "k3_", $s),
+            concat!("tm_", $p, "k4_", $s),
+        ]
+    };
+}
+macro_rules! dense_d {
+    ($p:literal, $($s:literal),+) => { [$(k3!($p, $s)),+] };
+}
+macro_rules! dense_pf {
+    ($s:literal) => {
+        [k3!("", $s), k3!("mul1_", $s), k3!("pmcgx_", $s)]
+    };
+}
+const DENSE_D: [[[&str; 3]; 8]; 3] = [
+    [
+        k3!("", "d1"),
+        k3!("mcg_", "d2"),
+        k3!("mcg_", "d3"),
+        k3!("mcg_", "d4"),
+        k3!("mcg_", "d5"),
+        k3!("mcg_", "d6"),
+        k3!("mcg_", "d7"),
+        k3!("mcg_", "d8"),
+    ],
+    dense_d!("mul1_", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8"),
+    dense_d!("pmcgx_", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8"),
 ];
 const DENSE_D_GEN: [&str; 8] = [
     "tm_gen_d1",
@@ -125,35 +136,14 @@ const DENSE_D_GEN: [&str; 8] = [
     "tm_gen_d7",
     "tm_gen_d8",
 ];
-const DENSE_PF: [[[&str; 3]; 3]; 3] = [
-    [
-        ["tm_k2_pf16", "tm_k3_pf16", "tm_k4_pf16"],
-        ["tm_mul1_k2_pf16", "tm_mul1_k3_pf16", "tm_mul1_k4_pf16"],
-        ["tm_pmcgx_k2_pf16", "tm_pmcgx_k3_pf16", "tm_pmcgx_k4_pf16"],
-    ],
-    [
-        ["tm_k2_pf32", "tm_k3_pf32", "tm_k4_pf32"],
-        ["tm_mul1_k2_pf32", "tm_mul1_k3_pf32", "tm_mul1_k4_pf32"],
-        ["tm_pmcgx_k2_pf32", "tm_pmcgx_k3_pf32", "tm_pmcgx_k4_pf32"],
-    ],
-    [
-        ["tm_k2_pf64", "tm_k3_pf64", "tm_k4_pf64"],
-        ["tm_mul1_k2_pf64", "tm_mul1_k3_pf64", "tm_mul1_k4_pf64"],
-        ["tm_pmcgx_k2_pf64", "tm_pmcgx_k3_pf64", "tm_pmcgx_k4_pf64"],
-    ],
-];
+const DENSE_PF: [[[&str; 3]; 3]; 3] = [dense_pf!("pf16"), dense_pf!("pf32"), dense_pf!("pf64")];
 
 fn entry(t: &TrellisMetal) -> &'static str {
     let m = t.shape[0];
     let ki = t.bits.checked_sub(2).filter(|&i| i < 3).map(|i| i as usize);
     if m <= 8 {
-        if let Some(k) = ki {
-            match t.book {
-                0 if m == 1 => return ["tm_k2_d1", "tm_k3_d1", "tm_k4_d1"][k],
-                1 => return DENSE_D_MUL1[m - 1][k],
-                2 => return DENSE_D_PMCGX[m - 1][k],
-                _ => {}
-            }
+        if let Some(k) = ki.filter(|_| t.book <= 2) {
+            return DENSE_D[t.book as usize][m - 1][k];
         }
         return DENSE_D_GEN[m - 1];
     }
@@ -777,25 +767,35 @@ fn picked_pf_fast(p: &PickedTrellisPfMetal) -> bool {
 }
 
 fn picked_pf_entry(p: &PickedTrellisPfMetal) -> &'static str {
-    match (p.site.turned, p.book, p.bm) {
-        (true, 1, GRP_BM) => "tm_pickgrp_mul1_t",
-        (true, 2, GRP_BM) => "tm_pickgrp_pmcgx_t",
-        (true, 4, GRP_BM) => "tm_pickgrp_pmul1x_t",
-        (true, PMUL1X_F16, GRP_BM) => "tm_pickgrp_pmul1xf16_t",
-        (_, _, GRP_BM) => "tm_pickgrp_gen",
-        (true, 1, 16) => "tm_pickmix_pf16_mul1_t",
-        (true, 2, 16) => "tm_pickmix_pf16_pmcgx_t",
-        (true, 4, 16) => "tm_pickmix_pf16_pmul1x_t",
-        (true, PMUL1X_F16, 16) => "tm_pickmix_pf16_pmul1xf16_t",
-        (true, 1, 64) => "tm_pickmix_pf64_mul1_t",
-        (true, 2, 64) => "tm_pickmix_pf64_pmcgx_t",
-        (true, 4, 64) => "tm_pickmix_pf64_pmul1x_t",
-        (true, PMUL1X_F16, 64) => "tm_pickmix_pf64_pmul1xf16_t",
-        (true, 1, _) => "tm_pickmix_pf32_mul1_t",
-        (true, 2, _) => "tm_pickmix_pf32_pmcgx_t",
-        (true, 4, _) => "tm_pickmix_pf32_pmul1x_t",
-        (true, PMUL1X_F16, _) => "tm_pickmix_pf32_pmul1xf16_t",
-        (_, _, 16) => "tm_pick_pf16_gen",
+    macro_rules! book_row {
+        ($k:literal) => {
+            [
+                concat!("tm_", $k, "_mcg_t"),
+                concat!("tm_", $k, "_mul1_t"),
+                concat!("tm_", $k, "_pmcgx_t"),
+                concat!("tm_", $k, "_pmul1xf16_t"),
+                concat!("tm_", $k, "_pmul1x_t"),
+            ]
+        };
+    }
+    const ROWS: [[&str; 5]; 4] = [
+        book_row!("pickgrp"),
+        book_row!("pickmix_pf16"),
+        book_row!("pickmix_pf32"),
+        book_row!("pickmix_pf64"),
+    ];
+    let tier = match p.bm {
+        GRP_BM => 0,
+        16 => 1,
+        64 => 3,
+        _ => 2,
+    };
+    if p.site.turned && fast_book(p.book) {
+        return ROWS[tier][p.book as usize];
+    }
+    match p.bm {
+        GRP_BM => "tm_pickgrp_gen",
+        16 => "tm_pick_pf16_gen",
         _ => "tm_pick_pf32_gen",
     }
 }

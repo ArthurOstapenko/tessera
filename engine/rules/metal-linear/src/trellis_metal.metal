@@ -727,6 +727,31 @@ static inline void tm_decM_swiz_body(
     }
 }
 
+// Stages one tile and runs 8x8 MMA substeps.
+template <uint TM, uint WS_STRIDE, uint XS_STRIDE>
+static inline void tm_pf_mma_step(
+    threadgroup half *wown, uint wt0, uint wt1, half4 wa, half4 wb,
+    threadgroup const half *xs, uint u, thread simdgroup_float8x8 acc[TM][2]) {
+    *(threadgroup half2 *)(wown + wt0) = wa.xy;
+    *(threadgroup half2 *)(wown + wt0 + 8u) = wa.zw;
+    *(threadgroup half2 *)(wown + wt1) = wb.xy;
+    *(threadgroup half2 *)(wown + wt1 + 8u) = wb.zw;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint k8 = 0u; k8 < 16u; k8 += 8u) {
+        simdgroup_half8x8 tb0, tb1;
+        simdgroup_load(tb0, wown + k8, WS_STRIDE, ulong2(0ul), true);
+        simdgroup_load(tb1, wown + 8u * WS_STRIDE + k8, WS_STRIDE, ulong2(0ul), true);
+        #pragma unroll
+        for (uint tm = 0u; tm < TM; tm++) {
+            simdgroup_half8x8 ta;
+            simdgroup_load(ta, xs + (tm * 8u) * XS_STRIDE + u * 16u + k8, XS_STRIDE);
+            simdgroup_multiply_accumulate(acc[tm][0], ta, tb0, acc[tm][0]);
+            simdgroup_multiply_accumulate(acc[tm][1], ta, tb1, acc[tm][1]);
+        }
+    }
+}
+
 // Dense prefill matmul with 8x8 half->f32 simdgroup MMA.
 template <uint K, uint BOOK, uint TM, bool HALF_IN>
 static inline void tm_pf_dense_body(
@@ -794,25 +819,8 @@ static inline void tm_pf_dense_body(
             half4 wa, wb;
             tm_decode_tile_direct<K, BOOK>(
                 gb + (u * 8u + simd) * tb, wm, rsh, lswap, pswap, wa, wb);
-            *(threadgroup half2 *)(wown + wt0) = wa.xy;
-            *(threadgroup half2 *)(wown + wt0 + 8u) = wa.zw;
-            *(threadgroup half2 *)(wown + wt1) = wb.xy;
-            *(threadgroup half2 *)(wown + wt1 + 8u) = wb.zw;
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-
-            #pragma unroll
-            for (uint k8 = 0u; k8 < 16u; k8 += 8u) {
-                simdgroup_half8x8 tb0, tb1;
-                simdgroup_load(tb0, wown + k8, TM_PF_WS_STRIDE, ulong2(0, 0), true);
-                simdgroup_load(tb1, wown + 8u * TM_PF_WS_STRIDE + k8, TM_PF_WS_STRIDE, ulong2(0, 0), true);
-                #pragma unroll
-                for (uint tm = 0u; tm < TM; tm++) {
-                    simdgroup_half8x8 ta;
-                    simdgroup_load(ta, &xs[tm * 8u][u * 16u + k8], TM_XS_STRIDE);
-                    simdgroup_multiply_accumulate(acc[tm][0], ta, tb0, acc[tm][0]);
-                    simdgroup_multiply_accumulate(acc[tm][1], ta, tb1, acc[tm][1]);
-                }
-            }
+            tm_pf_mma_step<TM, TM_PF_WS_STRIDE, TM_XS_STRIDE>(
+                wown, wt0, wt1, wa, wb, &xs[0][0], u, acc);
         }
         gb += walk.stride;
     }
@@ -876,6 +884,10 @@ TM_DEC_DEF(tm_k4_d1, 4u, TM_BOOK_MCG, 1u)
     TM_BOOK_DM(PFX, BOOK, 5) TM_BOOK_DM(PFX, BOOK, 6)                                        \
     TM_BOOK_DM(PFX, BOOK, 7) TM_BOOK_DM(PFX, BOOK, 8)
 
+TM_BOOK_DM(mcg, TM_BOOK_MCG, 2) TM_BOOK_DM(mcg, TM_BOOK_MCG, 3)
+TM_BOOK_DM(mcg, TM_BOOK_MCG, 4) TM_BOOK_DM(mcg, TM_BOOK_MCG, 5)
+TM_BOOK_DM(mcg, TM_BOOK_MCG, 6) TM_BOOK_DM(mcg, TM_BOOK_MCG, 7)
+TM_BOOK_DM(mcg, TM_BOOK_MCG, 8)
 TM_BOOK_DM_ALL(pmcgx, TM_BOOK_PMCGX)
 TM_BOOK_DM_ALL(mul1, TM_BOOK_MUL1)
 

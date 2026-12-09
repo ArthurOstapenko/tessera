@@ -73,6 +73,7 @@ pub(crate) struct PickedTrellisMetal {
 
 fn picked_entry(p: &PickedTrellisMetal) -> &'static str {
     match (p.site.turned, p.book) {
+        (true, 0) => "tm_pickmix_mcg_t",
         (true, 1) => "tm_pickmix_mul1_t",
         (true, 2) => "tm_pickmix_pmcgx_t",
         (true, 3) => "tm_pickmix_pmul1xf16_t",
@@ -124,6 +125,7 @@ struct PickedTrellisSkMetal {
 
 fn sk_entry(book: u32) -> &'static str {
     match book {
+        0 => "tm_pick_sk_mcg_t",
         1 => "tm_pick_sk_mul1_t",
         3 => "tm_pick_sk_pmul1xf16_t",
         4 => "tm_pick_sk_pmul1x_t",
