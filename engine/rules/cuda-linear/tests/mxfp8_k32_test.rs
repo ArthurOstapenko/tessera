@@ -96,17 +96,33 @@ fn cuda_live() -> Option<Settings> {
         .map(|(set, _)| set)
 }
 
-fn run_k32_parity(
-    settings: &Settings,
+/// Checks `rule` against the interpreter on random inputs.
+fn check_k32(
+    s: &Settings,
     g: &Graph,
-    (w_key, rule, label): (&str, &str, &str),
-    (m, compute, act_form): (usize, Compute, &'static dyn Stored),
-    (w_t, ins): (&Tensor, &[Tensor]),
-    tols: (f32, f32),
+    (w_key, rule): (&str, &str),
+    (m, rows, widths): (usize, usize, &[usize]),
+    (compute, act_bf16, seed): (Compute, bool, u64),
+    [multi_tol, bf16_tol]: [f32; 2],
 ) {
-    let mx8 = named("mxfp8").expect("mxfp8 form");
-    let dev = Device::guess(settings)
-        .pinned(Pins::all(act_form).pin(w_key, mx8))
+    let (mx8, act): (_, &'static dyn Stored) = (
+        named("mxfp8").unwrap(),
+        if act_bf16 { BF16_FORM } else { F32_FORM },
+    );
+    let mut rng = Noise(seed);
+    let ins: Vec<_> = widths
+        .iter()
+        .map(|&w| rand_tensor(&mut rng, vec![m, w], 0.5, act))
+        .collect();
+    let w_t = rand_tensor(&mut rng, vec![rows, widths[0]], 0.25, mx8);
+    let (tol, cos) = match (m >= 2 && compute == Compute::Bf16, act_bf16) {
+        (true, _) => (multi_tol, 0.995),
+        (false, true) => (bf16_tol, 0.999),
+        _ => (1e-4, 0.999999),
+    };
+    let label = format!("{rule} m={m} rows={rows} {widths:?} {compute:?} bf16={act_bf16}");
+    let dev = Device::guess(s)
+        .pinned(Pins::all(act).pin(w_key, mx8))
         .with_compute(compute)
         .favoring(rule);
     let plan = lower(g, 0, &[(Rows, m as u64)], &dev).expect("lower k32");
@@ -121,82 +137,13 @@ fn run_k32_parity(
         explain(g, 0, &[(Rows, m as u64)], &dev).unwrap()
     );
     assert_eq!(plan.steps[0].rule, rule, "wrong rule for {label}");
-    let want = ref_out(g, std::slice::from_ref(w_t), ins);
-    let got = gpu_out(plan, settings, &[w_t], ins);
-    assert_close(&want, &got, tols.1, tols.0, label);
+    let want = ref_out(g, std::slice::from_ref(&w_t), &ins);
+    let got = gpu_out(plan, s, &[&w_t], &ins);
+    assert_close(&want, &got, cos, tol, &label);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn check_hc_up(
-    s: &Settings,
-    m: usize,
-    hc: u64,
-    h: u64,
-    k: u64,
-    compute: Compute,
-    act_bf16: bool,
-    swap_mul: bool,
-) {
-    let (mx8, act): (_, &'static dyn Stored) = (
-        named("mxfp8").unwrap(),
-        if act_bf16 { BF16_FORM } else { F32_FORM },
-    );
-    let (g, mut rng) = (
-        hc_up_graph(hc, h, k, swap_mul, false),
-        Noise(100 + m as u64 + k),
-    );
-    let down = rand_tensor(&mut rng, vec![m, k as usize], 0.5, act);
-    let hn = rand_tensor(&mut rng, vec![m, (hc * h) as usize], 0.5, act);
-    let up = rand_tensor(&mut rng, vec![(hc * h) as usize, k as usize], 0.25, mx8);
-    let tols = match (m >= 2 && compute == Compute::Bf16, act_bf16) {
-        (true, _) => (0.05, 0.995),
-        (false, true) => (0.02, 0.999),
-        _ => (1e-4, 0.999999),
-    };
-    let lbl = format!("hc_up m={m} hc={hc} h={h} k={k} {compute:?} bf16={act_bf16}");
-    run_k32_parity(
-        s,
-        &g,
-        ("up", "cuda_hc_up_mix_mxfp8", &lbl),
-        (m, compute, act),
-        (&up, &[down, hn]),
-        tols,
-    );
-}
-
-fn check_mm_k32(
-    s: &Settings,
-    m: usize,
-    n: u64,
-    k: u64,
-    compute: Compute,
-    act_bf16: bool,
-    seed: u64,
-) {
-    let (mx8, act): (_, &'static dyn Stored) = (
-        named("mxfp8").unwrap(),
-        if act_bf16 { BF16_FORM } else { F32_FORM },
-    );
-    let (g, mut rng) = (mm_graph(n, k), Noise(seed));
-    let x = rand_tensor(&mut rng, vec![m, k as usize], 0.5, act);
-    let w = rand_tensor(&mut rng, vec![n as usize, k as usize], 0.25, mx8);
-    let tols = match (m >= 2 && compute == Compute::Bf16, act_bf16) {
-        (true, _) => (0.25, 0.995),
-        (false, true) => (0.05, 0.999),
-        _ => (1e-4, 0.999999),
-    };
-    let lbl = format!("mm_k32 m={m} n={n} k={k} {compute:?} bf16={act_bf16}");
-    run_k32_parity(
-        s,
-        &g,
-        ("w", "cuda_mm_mxfp8_k32", &lbl),
-        (m, compute, act),
-        (&w, &[x]),
-        tols,
-    );
-}
-
-fn check_select_guards() {
+#[test]
+fn mxfp8_k32_guards() {
     let settings = Settings::default();
     let mx8 = named("mxfp8").expect("mxfp8 form");
     let gb10 = cuda_platform("sm_121", "NVIDIA GB10");
@@ -290,7 +237,11 @@ fn check_select_guards() {
     );
 }
 
-fn check_edges(settings: &Settings) {
+#[test]
+fn mxfp8_k32_edges() {
+    let Some(ref settings) = cuda_live() else {
+        return;
+    };
     let mx8 = named("mxfp8").expect("mxfp8 form");
     let g = mm_graph(32, 96);
     let pins = Pins::all(F32_FORM).pin("w", mx8);
@@ -332,23 +283,14 @@ fn check_edges(settings: &Settings) {
 }
 
 #[test]
-fn hc_up_m1_parity() {
-    let Some(s) = cuda_live() else { return };
-    for &(hc, h, k, c, bf, sw) in &[
-        (2, 64, 32, Compute::Exact, false, false),
-        (3, 64, 96, Compute::Exact, false, true),
-        (4, 256, 256, Compute::Exact, false, false),
-        (4, 256, 256, Compute::Bf16, true, true),
-        (4, 2048, 256, Compute::Bf16, true, false),
-    ] {
-        check_hc_up(&s, 1, hc, h, k, c, bf, sw);
-    }
-}
-
-#[test]
 fn hc_up_mxfp8_parity() {
     let Some(s) = cuda_live() else { return };
     for &(m, hc, h, k, compute, bf16, swap) in &[
+        (1, 2, 64, 32, Compute::Exact, false, false),
+        (1, 3, 64, 96, Compute::Exact, false, true),
+        (1, 4, 256, 256, Compute::Exact, false, false),
+        (1, 4, 256, 256, Compute::Bf16, true, true),
+        (1, 4, 2048, 256, Compute::Bf16, true, false),
         (1, 4, 256, 320, Compute::Exact, false, false),
         (1, 4, 256, 320, Compute::Bf16, true, true),
         (3, 4, 256, 320, Compute::Bf16, true, false),
@@ -367,7 +309,10 @@ fn hc_up_mxfp8_parity() {
         (33, 2, 64, 640, Compute::Bf16, true, false),
         (19, 4, 32, 32, Compute::Exact, false, false),
     ] {
-        check_hc_up(&s, m, hc, h, k, compute, bf16, swap);
+        let (g, hn) = (hc_up_graph(hc, h, k, swap, false), (hc * h) as usize);
+        let c = (compute, bf16, 100 + m as u64 + k);
+        let rule = ("up", "cuda_hc_up_mix_mxfp8");
+        check_k32(&s, &g, rule, (m, hn, &[k as usize, hn]), c, [0.05, 0.02]);
     }
     check_hc4_tc_rounding(&s);
 }
@@ -443,14 +388,14 @@ fn mm_mxfp8_k32_parity() {
             (19, 16, 32, Compute::Exact, false),
         ];
         for (m, n, k, compute, bf16) in cases {
-            check_mm_k32(&settings, m, n, k, compute, bf16, 200 + m as u64 + k);
+            let (rule, c) = (
+                ("w", "cuda_mm_mxfp8_k32"),
+                (compute, bf16, 200 + m as u64 + k),
+            );
+            let dims = (m, n as usize, &[k as usize][..]);
+            check_k32(&settings, &mm_graph(n, k), rule, dims, c, [0.25, 0.05]);
         }
     }
-}
-
-#[test]
-fn mxfp8_k32_guards() {
-    check_select_guards();
 }
 
 #[test]
@@ -518,12 +463,6 @@ fn mxfp8_k32_knobs_scope() {
             [e128, e64]
         );
     }
-}
-
-#[test]
-fn mxfp8_k32_edges() {
-    let Some(s) = cuda_live() else { return };
-    check_edges(&s);
 }
 
 #[test]

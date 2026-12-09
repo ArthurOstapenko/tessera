@@ -3,14 +3,15 @@ mod common;
 use tessera_cuda_linear as _;
 
 use common::without_prefix;
-use common::{cuda_asked, cuda_runner, names, opt_bf16_x, push_weight, rule_steps, step_entry};
+use common::{cuda_asked, cuda_runner, names, opt_bf16_x, push_f32_weight, push_relu2};
+use common::{rule_steps, step_entry};
 use tessera_cuda_rocm_trellis as _;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    Act, DType, Dim, DimExpr, F16, Graph, MoeShard, NodeId, Numerics, Op, Parts, Row, Stage,
-    TensorType, shard_mode,
+    DType, Dim, DimExpr, F16, Graph, MoeShard, NodeId, Numerics, Op, Parts, Row, Stage, TensorType,
+    shard_mode,
 };
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
@@ -24,26 +25,16 @@ fn plat(arch: &str, gb: usize) -> Platform {
     cuda_asked(arch, arch, gb, 251e9, arch.starts_with("sm_121"))
 }
 
-fn push_r2(g: &mut Graph, x: NodeId, ty: TensorType) -> NodeId {
-    let relu = Op::Row(Row(vec![Stage::Act(Act::Relu)]));
-    let r = push_node(g, relu, vec![x], ty.clone());
-    push_node(g, Op::Row(Row(vec![Stage::Mul])), vec![r, r], ty)
-}
-
-fn add_w(g: &mut Graph, name: &str, dims: Vec<DimExpr>) -> NodeId {
-    push_weight(g, &[name], TensorType::new(dims, DType::F32))
-}
-
 fn r2_graph(k: u64, h: u64, dn: bool) -> Graph {
     let mut g = linear(&[Dim::bounded(Rows, 4096)], k, h);
     let up = g.entries[0].outputs[0].node;
     let h_ty = g.nodes[up.0 as usize].ty.clone();
-    let sq = push_r2(&mut g, up, h_ty.clone());
+    let sq = push_relu2(&mut g, up, h_ty.clone());
     if dn {
         let x_ty = g.entries[0].inputs[0].ty.clone();
-        let w = add_w(
+        let w = push_f32_weight(
             &mut g,
-            "down",
+            &["down"],
             vec![x_ty.shape.0[1].clone(), h_ty.shape.0[1].clone()],
         );
         g.entries[0].outputs[0].node = push_node(&mut g, Op::Matmul, vec![sq, w], x_ty);
@@ -66,11 +57,11 @@ fn ergo_graph(hid: u64, sffn: u64, ffn: u64) -> Graph {
         DimExpr::Const(sffn),
     );
     let s_ty = TensorType::new(vec![r, sd.clone()], DType::F32);
-    let w_su = add_w(&mut g, "shared_up", vec![sd.clone(), hd.clone()]);
-    let w_sd = add_w(&mut g, "shared_down", vec![hd.clone(), sd]);
-    let w_sn = add_w(&mut g, "shared_norm", vec![hd]);
+    let w_su = push_f32_weight(&mut g, &["shared_up"], vec![sd.clone(), hd.clone()]);
+    let w_sd = push_f32_weight(&mut g, &["shared_down"], vec![hd.clone(), sd]);
+    let w_sn = push_f32_weight(&mut g, &["shared_norm"], vec![hd]);
     let sh_up = push_node(&mut g, Op::Matmul, vec![h, w_su], s_ty.clone());
-    let sh_mid = push_r2(&mut g, sh_up, s_ty);
+    let sh_mid = push_relu2(&mut g, sh_up, s_ty);
     let sh_dn = push_node(&mut g, Op::Matmul, vec![sh_mid, w_sd], h_ty.clone());
     let norm = Op::Row(Row(vec![Stage::RmsNorm { eps: 1e-6 }]));
     let sh_n = push_node(&mut g, norm, vec![sh_dn, w_sn], h_ty.clone());
@@ -143,7 +134,8 @@ fn sr2_steps(g: &Graph, m: u64, dev: &Device) -> Vec<(String, String, usize, boo
     out
 }
 
-fn check_defs_and_needs() {
+#[test]
+fn defs_and_needs() {
     let (mul1, sm121) = (
         named("trellis_k4_mul1_rot").unwrap(),
         plat("sm_121a", 96 * 1024),
@@ -307,23 +299,16 @@ fn check_defs_and_needs() {
     for gpu in [plat("sm_120a", 96 * 1024), plat("sm_121a", 96 * 1024)] {
         for dn in [false, true] {
             for (m, bf) in [(1, false), (4, true), (32, false), (64, true), (192, true)] {
-                parity_plans(&gpu, dn, m, bf);
+                parity_plans(&gpu, (512, 256), dn, m, bf);
             }
         }
     }
 }
 
-fn parity_plans_shape(
-    gpu: &Platform,
-    k: u64,
-    h: u64,
-    dn: bool,
-    m: u64,
-    bf: bool,
-) -> (Graph, Plan, Plan) {
+fn parity_plans(gpu: &Platform, (k, h): (u64, u64), dn: bool, m: u64, bf: bool) -> [Plan; 2] {
     let mul1 = named("trellis_k4_mul1_rot").unwrap();
     let (base, mut pins) = (r2_graph(k, h, dn), Pins::all(mul1));
-    let g = opt_bf16_x(base.clone(), bf);
+    let g = opt_bf16_x(base, bf);
     if bf {
         pins = pins.activations(BF16_FORM).site(Site::Matmul, BF16_FORM);
         pins = pins.outputs(BF16_FORM);
@@ -373,11 +358,7 @@ fn parity_plans_shape(
             names(&uplan)
         );
     }
-    (base, plan, uplan)
-}
-
-fn parity_plans(gpu: &Platform, dn: bool, m: u64, bf: bool) -> (Graph, Plan, Plan) {
-    parity_plans_shape(gpu, 512, 256, dn, m, bf)
+    [plan, uplan]
 }
 
 fn make_mul1(k: usize, n: usize, side: u32, rng: &mut Noise) -> (Vec<u8>, Tensor) {
@@ -388,37 +369,44 @@ fn make_mul1(k: usize, n: usize, side: u32, rng: &mut Noise) -> (Vec<u8>, Tensor
     (b.clone(), Tensor::f32(vec![n, k], form.unpack_all(&b)))
 }
 
-fn has_mx8(gpu: &Platform) -> bool {
-    gpu.mxfp8_tile().is_some()
+/// Up and, with `dn`, down weights: f32 and packed.
+fn mul1_weights(k: usize, h: usize, dn: bool, rng: &mut Noise) -> (Vec<Tensor>, Vec<Weight>) {
+    let mul1 = named("trellis_k4_mul1_rot").unwrap();
+    let (b0, w0) = make_mul1(k, h, 0, rng);
+    let (mut ws, mut pk) = (vec![w0], vec![Weight::Packed(mul1, b0)]);
+    if dn {
+        let (b1, w1) = make_mul1(h, k, 2, rng);
+        ws.push(w1);
+        pk.push(Weight::Packed(mul1, b1));
+    }
+    (ws, pk)
 }
 
-fn check_cuda_parity_shape(k: usize, h: usize, dn: bool, cases: &[(u64, bool)]) {
+fn eval_packed(plan: Plan, set: &tessera_lower::Settings, pk: &[Weight], x: &Tensor) -> Tensor {
+    let mut r = open(plan, set).unwrap();
+    for (i, w) in pk.iter().enumerate() {
+        r.load_weight(i as u32, w).unwrap();
+    }
+    r.run(&[x.view()]).unwrap().remove(0)
+}
+
+fn check_cuda_parity(k: usize, h: usize, dn: bool, cases: &[(u64, bool)]) {
     let Some((set, gpu)) = cuda_runner() else {
         return;
     };
-    let (mul1, mut rng) = (named("trellis_k4_mul1_rot").unwrap(), Noise(0x5A2E_1024));
+    let mut rng = Noise(0x5A2E_1024);
     for &(m, bf) in cases {
-        if m >= 17 && !has_mx8(&gpu) {
+        if m >= 17 && gpu.mxfp8_tile().is_none() {
             continue;
         }
-        let (base, plan, uplan) = parity_plans_shape(&gpu, k as u64, h as u64, dn, m, bf);
-        let (b0, w0) = make_mul1(k, h, 0, &mut rng);
-        let (mut ws, mut pk) = (vec![w0], vec![(0u32, Weight::Packed(mul1, b0))]);
-        if dn {
-            let (b1, w1) = make_mul1(h, k, 2, &mut rng);
-            ws.push(w1);
-            pk.push((1, Weight::Packed(mul1, b1)));
-        }
+        let [plan, uplan] = parity_plans(&gpu, (k as u64, h as u64), dn, m, bf);
+        let (ws, pk) = mul1_weights(k, h, dn, &mut rng);
         let (xr, xg) = x_pair(m as usize, k, bf, &mut rng);
-        let ry = run(&base, &ws, 0, &[xr]).unwrap().remove(0);
-        let eval = |p| {
-            let mut r = open(p, &set).unwrap();
-            for (i, w) in &pk {
-                r.load_weight(*i, w).unwrap();
-            }
-            r.run(&[xg.view()]).unwrap().remove(0)
-        };
-        let (got, unf) = (eval(plan), eval(uplan));
+        let ry = run(&r2_graph(k as u64, h as u64, dn), &ws, 0, &[xr])
+            .unwrap()
+            .remove(0);
+        let got = eval_packed(plan, &set, &pk, &xg);
+        let unf = eval_packed(uplan, &set, &pk, &xg);
         let (gf, uf) = (got.floats().unwrap(), unf.floats().unwrap());
         assert!(
             gf.iter().all(|v| v.is_finite()),
@@ -434,39 +422,27 @@ fn check_cuda_parity_shape(k: usize, h: usize, dn: bool, cases: &[(u64, bool)]) 
     }
 }
 
-fn check_cuda_parity(dn: bool, cases: &[(u64, bool)]) {
-    check_cuda_parity_shape(512, 256, dn, cases);
-}
-
 fn check_cuda_range(dn: bool, scale: f32) {
     let Some((set, gpu)) = cuda_runner() else {
         return;
     };
-    let (mul1, mut rng) = (named("trellis_k4_mul1_rot").unwrap(), Noise(0x7A2E_9001));
-    let (b0, w0) = make_mul1(512, 256, 0, &mut rng);
-    let (mut ws, mut pk) = (vec![w0], vec![(0u32, Weight::Packed(mul1, b0))]);
-    if dn {
-        let (b1, w1) = make_mul1(256, 512, 2, &mut rng);
-        ws.push(w1);
-        pk.push((1, Weight::Packed(mul1, b1)));
-    }
+    let mut rng = Noise(0x7A2E_9001);
+    let (ws, pk) = mul1_weights(512, 256, dn, &mut rng);
     // Exercises FP16 overflow (large) and underflow (tiny) scaling.
     for (m, bf) in [(1u64, false), (1, true), (16, true), (64, true)] {
-        if m >= 17 && !has_mx8(&gpu) {
+        if m >= 17 && gpu.mxfp8_tile().is_none() {
             continue;
         }
-        let (base, plan, _uplan) = parity_plans(&gpu, dn, m, bf);
+        let [plan, _] = parity_plans(&gpu, (512, 256), dn, m, bf);
         let elems = m as usize * 512;
         let x_vals: Vec<f32> = (0..elems)
             .map(|i| scale * (1.0 + 0.125 * ((i % 5) as f32 - 2.0)))
             .collect();
         let (xr, xg) = x_pair_of(vec![m as usize, 512], x_vals, bf);
-        let ry = run(&base, &ws, 0, &[xr]).unwrap().remove(0);
-        let mut r = open(plan, &set).unwrap();
-        for (i, w) in &pk {
-            r.load_weight(*i, w).unwrap();
-        }
-        let got = r.run(&[xg.view()]).unwrap().remove(0);
+        let ry = run(&r2_graph(512, 256, dn), &ws, 0, &[xr])
+            .unwrap()
+            .remove(0);
+        let got = eval_packed(plan, &set, &pk, &xg);
         let (gf, rf) = (got.floats().unwrap(), ry.floats().unwrap());
         assert!(
             gf.iter().all(|v| v.is_finite()),
@@ -508,50 +484,31 @@ fn ergo_shared_matches() {
 }
 
 #[test]
-fn defs_and_needs() {
-    check_defs_and_needs();
+fn cuda_parity() {
+    for (k, h, dn, cases) in [
+        (512, 256, false, &[(1, false), (4, true)][..]),
+        (512, 256, false, &[(64, false), (192, true)]),
+        (1024, 512, false, &[(24, true), (48, false), (128, true)]),
+        (512, 256, true, &[(1, false), (4, true)]),
+        (512, 256, true, &[(32, false), (64, true)]),
+        (
+            1024,
+            512,
+            true,
+            &[(24, true), (32, false), (48, true), (64, true), (128, true)],
+        ),
+    ] {
+        check_cuda_parity(k, h, dn, cases);
+    }
 }
 
 #[test]
-fn cuda_up_decode_parity() {
-    check_cuda_parity(false, &[(1, false), (4, true)]);
-}
-
-#[test]
-fn cuda_up_mx8_parity() {
-    check_cuda_parity(false, &[(64, false), (192, true)]);
-    check_cuda_parity_shape(1024, 512, false, &[(24, true), (48, false), (128, true)]);
-}
-
-#[test]
-fn cuda_fuse_decode_parity() {
-    check_cuda_parity(true, &[(1, false), (4, true)]);
-}
-
-#[test]
-fn cuda_fuse_mx8_parity() {
-    check_cuda_parity(true, &[(32, false), (64, true)]);
-    check_cuda_parity_shape(
-        1024,
-        512,
-        true,
-        &[(24, true), (32, false), (48, true), (64, true), (128, true)],
-    );
-}
-
-#[test]
-fn cuda_large_range_up() {
-    check_cuda_range(false, 8192.0);
-}
-
-#[test]
-fn cuda_large_range_fuse() {
-    check_cuda_range(true, 8192.0);
-}
-
-#[test]
-fn cuda_small_range_up() {
-    check_cuda_range(false, 2.0f32.powi(-32));
+fn cuda_range() {
+    for dn in [false, true] {
+        for scale in [8192.0, 2.0f32.powi(-32)] {
+            check_cuda_range(dn, scale);
+        }
+    }
 }
 
 #[test]
@@ -606,9 +563,4 @@ fn sr2_evict_knob() {
             );
         }
     }
-}
-
-#[test]
-fn cuda_small_range_fuse() {
-    check_cuda_range(true, 2.0f32.powi(-32));
 }

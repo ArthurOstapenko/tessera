@@ -7,11 +7,11 @@ use tessera_cuda_linear as _;
 use tessera_device_linear as _;
 
 use common::{act_in, assert_close, cuda_settings, cuda_settings_strict, cuda_sized, gpu_out};
-use common::{push_weight, rand_tensor, ref_out, step_entry, step_text};
+use common::{push_relu2, push_weight, rand_tensor, ref_out, step_entry, step_text};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, Placement, Port, Role, Row,
-    Select, Stage, TensorType, View,
+    DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, Placement, Port, Role,
+    Select, TensorType, View,
 };
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
@@ -101,16 +101,6 @@ fn gather_mm(
         vec![x, w_pick],
         TensorType::new(vec![row, tk, n], dt),
     )
-}
-
-fn push_relu2(g: &mut Graph, x: NodeId, ty: TensorType) -> NodeId {
-    let r = push_node(
-        g,
-        Op::Row(Row(vec![Stage::Act(tessera_graph::Act::Relu)])),
-        vec![x],
-        ty.clone(),
-    );
-    push_node(g, Op::Row(Row(vec![Stage::Mul])), vec![r, r], ty)
 }
 
 fn add_weight(g: &mut Graph, name: &str, shape: Vec<DimExpr>, dt: DType, ep: bool) -> NodeId {

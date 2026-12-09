@@ -16,7 +16,7 @@ struct R2Cfg {
     extra_relu_reader: bool,
 }
 
-use common::{cuda_runner, cuda_sized, find_step, names, opt_bf16_x, push_weight, ref_out};
+use common::{cuda_runner, cuda_sized, find_step, names, opt_bf16_x, push_f32_weight, ref_out};
 use common::{step_entry, step_text, without_prefix};
 use tessera_device::{Backend, flatten_for};
 use tessera_graph::{
@@ -113,10 +113,6 @@ fn pf_knobs(pairs: &[(&str, u64)]) -> Knobs {
     k
 }
 
-fn add_weight(g: &mut Graph, path: &[&str], shape: Vec<DimExpr>) -> NodeId {
-    push_weight(g, path, TensorType::new(shape, DType::F32))
-}
-
 fn add_row(g: &mut Graph, stage: Stage, args: Vec<NodeId>, ty: TensorType) -> NodeId {
     push_node(g, Op::Row(Row(vec![stage])), args, ty)
 }
@@ -157,7 +153,7 @@ fn ergo_moe_graph(c: R2Cfg) -> Graph {
     );
     let ids = push_node(&mut g, Op::Input { entry: 0, port: 1 }, vec![], ids_ty);
     if c.signs_in {
-        let sg = add_weight(&mut g, &["signs_in"], vec![h.clone()]);
+        let sg = push_f32_weight(&mut g, &["signs_in"], vec![h.clone()]);
         x = add_row(&mut g, Stage::Mul, vec![x, sg], x_ty);
     }
     let sh1 = vec![r.clone(), DimExpr::Const(1), h.clone()];
@@ -178,9 +174,9 @@ fn ergo_moe_graph(c: R2Cfg) -> Graph {
     );
     let turn =
         |g: &mut Graph, src: NodeId, names: [&[&str]; 3], out_d: &DimExpr, in_d: &DimExpr| {
-            let w = add_weight(g, names[0], vec![ex.clone(), out_d.clone(), in_d.clone()]);
-            let su = add_weight(g, names[1], vec![ex.clone(), in_d.clone()]);
-            let sv = add_weight(g, names[2], vec![ex.clone(), out_d.clone()]);
+            let w = push_f32_weight(g, names[0], vec![ex.clone(), out_d.clone(), in_d.clone()]);
+            let su = push_f32_weight(g, names[1], vec![ex.clone(), in_d.clone()]);
+            let sv = push_f32_weight(g, names[2], vec![ex.clone(), out_d.clone()]);
             let (in_ty, out_ty) = (
                 ty(vec![r.clone(), tk.clone(), in_d.clone()]),
                 ty(vec![r.clone(), tk.clone(), out_d.clone()]),
@@ -207,11 +203,11 @@ fn ergo_moe_graph(c: R2Cfg) -> Graph {
         &f,
     );
     if c.signs_out {
-        let sg = add_weight(&mut g, &["signs_out"], vec![h.clone()]);
+        let sg = push_f32_weight(&mut g, &["signs_out"], vec![h.clone()]);
         cur = add_row(&mut g, Stage::Mul, vec![cur, sg], hid_ty.clone());
     }
     if c.with_tail {
-        let en_w = add_weight(&mut g, &["expert_norm"], vec![ex, h.clone()]);
+        let en_w = push_f32_weight(&mut g, &["expert_norm"], vec![ex, h.clone()]);
         let en = push_node(
             &mut g,
             Op::Select(Select::Gather),
@@ -746,10 +742,6 @@ impl R2Weights {
     }
 }
 
-fn make_x(rows: usize, hidden: usize, bf16: bool, vals: Vec<f32>) -> (Tensor, Tensor) {
-    x_pair_of(vec![rows, hidden], vals, bf16)
-}
-
 fn make_ids(rows: usize, top_k: usize, experts: u32, rng: &mut Noise) -> Tensor {
     let mut ids = Vec::with_capacity(rows * top_k);
     for _ in 0..rows {
@@ -757,6 +749,36 @@ fn make_ids(rows: usize, top_k: usize, experts: u32, rng: &mut Noise) -> Tensor 
         ids.extend((0..top_k).map(|j| (base + j as u32 * 3) % experts));
     }
     Tensor::u32(vec![rows, top_k], ids)
+}
+
+/// Reference and device inputs: x, ids and tail gates.
+fn pf_inputs(cfg: R2Cfg, rows: usize, bf16: bool, rng: &mut Noise) -> [Vec<Tensor>; 2] {
+    let h = cfg.hidden as usize;
+    let x_vals: Vec<f32> = (0..rows * h).map(|_| rng.draw() * 0.5).collect();
+    let (xr, xg) = x_pair_of(vec![rows, h], x_vals, bf16);
+    let ids = make_ids(rows, cfg.top_k as usize, cfg.experts as u32, rng);
+    let (mut r_ins, mut g_ins) = (vec![xr, ids.clone()], vec![xg, ids]);
+    if cfg.with_tail {
+        let gates = rand_f32(vec![rows, cfg.top_k as usize], 0.5, rng);
+        r_ins.push(gates.clone());
+        g_ins.push(gates);
+    }
+    [r_ins, g_ins]
+}
+
+type PfRun = (Settings, Platform, Noise, Graph, R2Weights);
+
+/// MXFP8 GPU, rng, graph and `form` weights for `cfg`.
+fn pf_run(seed: u64, cfg: R2Cfg, form: &str) -> Option<PfRun> {
+    let (set, gpu) = cuda_mx8_runner()?;
+    let mut rng = Noise(seed);
+    let w = R2Weights::make(cfg, form, form, &mut rng);
+    Some((set, gpu, rng, ergo_moe_graph(cfg), w))
+}
+
+fn assert_pf_close(got: &[f32], want: &[f32], lbl: &str) {
+    let ok = got.iter().all(|v| v.is_finite()) && cosine_f32(got, want) >= 0.995;
+    assert!(ok, "{lbl}");
 }
 
 fn unfused_plan(g: &Graph, rows: u64, base_dev: &Device) -> Plan {
@@ -828,15 +850,7 @@ fn cuda_pf_parity() {
         let lbl = format!("{up_f}/{dn_f}/h={h}/bf={bf16}/tail={tail}");
         assert_pf_selected(&fused, &lbl);
         let unfused = unfused_plan(&g, rows, &dev);
-        let x_vals: Vec<f32> = (0..(rows * h) as usize).map(|_| rng.draw() * 0.5).collect();
-        let (xr, xg) = make_x(rows as usize, h as usize, bf16, x_vals);
-        let ids = make_ids(rows as usize, 2, 8, &mut rng);
-        let (mut r_ins, mut g_ins) = (vec![xr, ids.clone()], vec![xg, ids]);
-        if tail {
-            let gates = rand_f32(vec![rows as usize, 2], 0.5, &mut rng);
-            r_ins.push(gates.clone());
-            g_ins.push(gates);
-        }
+        let [r_ins, g_ins] = pf_inputs(cfg, rows as usize, bf16, &mut rng);
         let ref_y = eval_ref(&base, &w, cfg, &r_ins);
         let (got, unf) = (
             eval_plan(fused, &set, &w, &g_ins),
@@ -850,19 +864,13 @@ fn cuda_pf_parity() {
 
 #[test]
 fn cuda_pf_knobs() {
-    let Some((set, gpu)) = cuda_mx8_runner() else {
+    let cfg = R2Cfg::new(6, 2, 384, 256, true, true, false);
+    let Some((set, gpu, mut rng, base, w)) = pf_run(0x9A8B_1280, cfg, "trellis_k2_mul1") else {
         return;
     };
-    let mut rng = Noise(0x9A8B_1280);
-    let cfg = R2Cfg::new(6, 2, 384, 256, true, true, false);
-    let base = ergo_moe_graph(cfg);
     let g = with_bf16_x(base.clone());
-    let w = R2Weights::make(cfg, "trellis_k2_mul1", "trellis_k2_mul1", &mut rng);
-    let x_vals: Vec<f32> = (0..96 * 384).map(|_| rng.draw() * 0.5).collect();
-    let (xr, xg) = make_x(96, 384, true, x_vals);
-    let ids = make_ids(96, 2, 6, &mut rng);
-    let ref_y = eval_ref(&base, &w, cfg, &[xr, ids.clone()]);
-    let g_ins = vec![xg, ids];
+    let [r_ins, g_ins] = pf_inputs(cfg, 96, true, &mut rng);
+    let ref_y = eval_ref(&base, &w, cfg, &r_ins);
     let sw8 = &[("bm", 128), ("down_swizzle", 8), ("pre_cs", 1)][..];
     let knob_sets: &[(&str, &[(&str, u64)])] = &[
         ("bm64-dn1", &[("bm", 64), ("dual_ob", 0)]),
@@ -875,21 +883,16 @@ fn cuda_pf_knobs() {
         dev.knobs = pf_knobs(pairs);
         let plan = lower(&g, 0, &[(Rows, 96)], &dev).unwrap();
         assert_pf_selected(&plan, lbl);
-        let got = eval_plan(plan, &set, &w, &g_ins);
-        let ok = got.iter().all(|v| v.is_finite()) && cosine_f32(&got, &ref_y) >= 0.995;
-        assert!(ok, "{lbl}");
+        assert_pf_close(&eval_plan(plan, &set, &w, &g_ins), &ref_y, lbl);
     }
 }
 
 #[test]
 fn cuda_pf_range() {
-    let Some((set, gpu)) = cuda_mx8_runner() else {
+    let cfg = R2Cfg::new(4, 2, 256, 256, true, true, false);
+    let Some((set, gpu, mut rng, base, w)) = pf_run(0x7A2E_9002, cfg, "trellis_k2_mul1") else {
         return;
     };
-    let mut rng = Noise(0x7A2E_9002);
-    let cfg = R2Cfg::new(4, 2, 256, 256, true, true, false);
-    let base = ergo_moe_graph(cfg);
-    let w = R2Weights::make(cfg, "trellis_k2_mul1", "trellis_k2_mul1", &mut rng);
     let ids = make_ids(48, 2, 4, &mut rng);
     // Exercises large-range overflow and tiny-range underflow in MXFP8.
     for (lbl, scale) in [("large", 8192.0f32), ("small", 2.0f32.powi(-32))] {
@@ -898,7 +901,7 @@ fn cuda_pf_range() {
             let x_vals: Vec<f32> = (0..48 * 256)
                 .map(|i| scale * (1.0 + 0.125 * ((i % 5) as f32 - 2.0)))
                 .collect();
-            let (xr, xg) = make_x(48, 256, bf16, x_vals);
+            let (xr, xg) = x_pair_of(vec![48, 256], x_vals, bf16);
             let ref_y = eval_ref(&base, &w, cfg, &[xr, ids.clone()]);
             let mut dev = r2_dev(&gpu, "trellis_k2_mul1", "trellis_k2_mul1", bf16);
             dev.knobs = pf_knobs(&[("bm", bm)]);
@@ -918,21 +921,18 @@ fn cuda_pf_range() {
 
 #[test]
 fn cuda_pf_nt16_tails() {
-    let Some((set, gpu)) = cuda_mx8_runner() else {
+    let cfg = R2Cfg::new(4, 2, 256, 256, true, true, false);
+    let Some((set, gpu, mut rng, base, w)) = pf_run(0x16A1_7A11, cfg, "trellis_k2_mul1") else {
         return;
     };
-    let mut rng = Noise(0x16A1_7A11);
-    let cfg = R2Cfg::new(4, 2, 256, 256, true, true, false);
-    let base = ergo_moe_graph(cfg);
     let g = with_bf16_x(base.clone());
-    let w = R2Weights::make(cfg, "trellis_k2_mul1", "trellis_k2_mul1", &mut rng);
     let mut dev = r2_dev(&gpu, "trellis_k2_mul1", "trellis_k2_mul1", true);
     let (up, dn) = ("picked_trellis_r2_pf_up", "picked_trellis_r2_pf_down");
     // Test NT=16 tails and dn_split_half second-half addressing.
     for nr in [5usize, 8, 37, 40, 69, 72, 101, 104] {
         let rows = 128usize;
         let x_vals: Vec<f32> = (0..rows * 256).map(|_| rng.draw() * 0.5).collect();
-        let (xr, xg) = make_x(rows, 256, true, x_vals);
+        let (xr, xg) = x_pair_of(vec![rows, 256], x_vals, true);
         let ids_v: Vec<u32> = (0..rows)
             .flat_map(|r| [u32::from(r >= nr), 2 + (r as u32 & 1)])
             .collect();
@@ -948,44 +948,26 @@ fn cuda_pf_nt16_tails() {
             assert_eq!(entry_of(&plan, up), "r2_pf16_up_k2_mul1");
             assert_eq!(entry_of(&plan, dn), dn_e);
             let got = eval_plan(plan, &set, &w, &[xg.clone(), ids.clone()]);
-            let ok = got.iter().all(|v| v.is_finite()) && cosine_f32(&got, &ref_y) >= 0.995;
-            assert!(ok, "nr={nr} sh={sh}");
+            assert_pf_close(&got, &ref_y, &format!("nr={nr} sh={sh}"));
         }
     }
 }
 
 #[test]
 fn cuda_pf_k3_parity() {
-    let Some((set, gpu)) = cuda_mx8_runner() else {
+    let cfg = R2Cfg::new(4, 2, 256, 256, true, true, true);
+    let Some((set, gpu, mut rng, base, w)) = pf_run(0x3B2F_5090, cfg, "trellis_k3_mul1") else {
         return;
     };
-    let mut rng = Noise(0x3B2F_5090);
-    let cfg = R2Cfg::new(4, 2, 256, 256, true, true, true);
-    let (base, rows) = (ergo_moe_graph(cfg), 96u64);
-    let (g, w) = (
-        with_bf16_x(base.clone()),
-        R2Weights::make(cfg, "trellis_k3_mul1", "trellis_k3_mul1", &mut rng),
-    );
-    let (xr, xg) = make_x(
-        rows as usize,
-        256,
-        true,
-        (0..(rows * 256) as usize)
-            .map(|_| rng.draw() * 0.5)
-            .collect(),
-    );
-    let (ids, gates) = (
-        make_ids(rows as usize, 2, 4, &mut rng),
-        rand_f32(vec![rows as usize, 2], 0.5, &mut rng),
-    );
-    let ref_y = eval_ref(&base, &w, cfg, &[xr, ids.clone(), gates.clone()]);
+    let [r_ins, g_ins] = pf_inputs(cfg, 96, true, &mut rng);
+    let ref_y = eval_ref(&base, &w, cfg, &r_ins);
     let mut dev = r2_dev(&gpu, "trellis_k3_mul1", "trellis_k3_mul1", true);
     dev.knobs = pf_knobs(&[("bm", 128), ("dual_ob", 0)]);
-    let fused = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
+    let fused = lower(&with_bf16_x(base), 0, &[(Rows, 96)], &dev).unwrap();
     assert_pf_selected(&fused, "k3_mul1/bm=128");
-    let got = eval_plan(fused, &set, &w, &[xg, ids, gates]);
-    assert!(
-        got.iter().all(|v| v.is_finite()) && cosine_f32(&got, &ref_y) >= 0.995,
-        "k3_mul1/bm=128 parity failed"
+    assert_pf_close(
+        &eval_plan(fused, &set, &w, &g_ins),
+        &ref_y,
+        "k3_mul1/bm=128",
     );
 }

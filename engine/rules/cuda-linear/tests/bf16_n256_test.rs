@@ -6,23 +6,15 @@ use tessera_cuda_linear as _;
 
 use tessera_device_linear as _;
 
-use common::{act_in, assert_close, avoids, cuda_host, cuda_runner, exact_layer0, gpu_out, names};
+use common::{Epi, act_in, assert_close, avoids, cuda_host, cuda_runner, exact_layer0, gpu_out};
+use common::{lin_graph, names};
 use common::{rand_tensor, ref_out, step_entry, step_text, with_knobs, with_matmul_layer};
 use tessera_graph::DimName::Rows;
-use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, TensorType};
+use tessera_graph::{DType, Graph};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{Compute, Device, Pins, Platform, Settings, Shape, Site, explain, lower};
 use tessera_testkit::Noise;
-use tessera_trace::{Act, EntryKind, Linear, Model, Port, Role};
-
-#[derive(Clone, Copy)]
-enum EpiMode {
-    Plain,
-    Sigmoid,
-    Add,
-    SigMul,
-}
 
 fn cuda_plat(arch: &str, name: &str, dyn_smem: usize) -> Platform {
     cuda_host(arch, name, dyn_smem, true, None)
@@ -32,53 +24,8 @@ fn gb10() -> Platform {
     cuda_plat("sm_121", "NVIDIA GB10", 99 * 1024)
 }
 
-fn bf_graph(n: u64, k: u64, epi: EpiMode, dt: DType) -> Graph {
-    let m = Model::new(vec![Dim::bounded(Rows, 8192)]);
-    let rows: DimExpr = Rows.into();
-    let w = Linear::of(m.weight(
-        &[PathSeg::Field("w".into())],
-        TensorType::new(vec![n.into(), k.into()], dt),
-    ));
-    match epi {
-        EpiMode::Plain | EpiMode::Sigmoid => {
-            let [x] = m.entry(
-                EntryKind::Forward,
-                [Port {
-                    role: Role::Logits,
-                    ty: TensorType::new(vec![rows, k.into()], dt),
-                }],
-            );
-            let mm = x.matmul(&w);
-            let y = if matches!(epi, EpiMode::Sigmoid) {
-                mm.act(Act::Sigmoid)
-            } else {
-                mm
-            };
-            m.finish([(Role::Logits, &y)])
-        }
-        EpiMode::Add | EpiMode::SigMul => {
-            let [x, other] = m.entry(
-                EntryKind::Forward,
-                [
-                    Port {
-                        role: Role::Logits,
-                        ty: TensorType::new(vec![rows.clone(), k.into()], dt),
-                    },
-                    Port {
-                        role: Role::Logits,
-                        ty: TensorType::new(vec![rows, n.into()], dt),
-                    },
-                ],
-            );
-            let mm = x.matmul(&w);
-            let y = if matches!(epi, EpiMode::Add) {
-                mm.add(&other)
-            } else {
-                mm.act(Act::Sigmoid).mul(&other)
-            };
-            m.finish([(Role::Logits, &y)])
-        }
-    }
+fn bf_graph(n: u64, k: u64, epi: Epi, dt: DType) -> Graph {
+    lin_graph(8192, n, k, dt, epi)
 }
 
 fn pins_bf(act: &'static dyn Stored, out: &'static dyn Stored) -> Pins {
@@ -106,10 +53,10 @@ fn check_selection() {
             .on(plat.clone())
             .pinned(pins_bf(act, act))
             .with_compute(compute);
-        let epis: &[EpiMode] = if allow_epi {
-            &[EpiMode::Plain, EpiMode::Sigmoid, EpiMode::Add]
+        let epis: &[Epi] = if allow_epi {
+            &[Epi::Plain, Epi::Sigmoid, Epi::Add]
         } else {
-            &[EpiMode::Plain]
+            &[Epi::Plain]
         };
         for &(m, n, k, want_ks) in &sk_cases {
             for &epi in epis {
@@ -135,11 +82,7 @@ fn check_selection() {
         let g_big = bf_graph(
             256,
             8192,
-            if allow_epi {
-                EpiMode::Sigmoid
-            } else {
-                EpiMode::Plain
-            },
+            if allow_epi { Epi::Sigmoid } else { Epi::Plain },
             dt,
         );
         let plan_big = lower(&g_big, 0, &[(Rows, 6144)], &dev).expect("lower direct");
@@ -163,7 +106,7 @@ fn check_guards() {
         .pinned(pins_bf(BF16_FORM, BF16_FORM))
         .with_compute(Compute::Bf16);
     let plan_sm90 = lower(
-        &bf_graph(256, 8192, EpiMode::Plain, DType::Bf16),
+        &bf_graph(256, 8192, Epi::Plain, DType::Bf16),
         0,
         &[(Rows, 2048)],
         &dev_sm90,
@@ -186,7 +129,7 @@ fn check_guards() {
             .with_compute(Compute::Bf16)
             .favoring("cuda_mm_bf16_n256");
         let plan_bad = lower(
-            &bf_graph(256, 8192, EpiMode::Plain, DType::Bf16),
+            &bf_graph(256, 8192, Epi::Plain, DType::Bf16),
             0,
             &[(Rows, 2048)],
             &dev_bad,
@@ -202,7 +145,7 @@ fn check_guards() {
         .pinned(pins_bf(F32_FORM, F32_FORM))
         .with_compute(Compute::Exact)
         .favoring("cuda_mm_bf16_n256");
-    let g_f32 = with_matmul_layer(bf_graph(256, 8192, EpiMode::Plain, DType::F32));
+    let g_f32 = with_matmul_layer(bf_graph(256, 8192, Epi::Plain, DType::F32));
     let p_exact = lower(&g_f32, 0, &[(Rows, 2048)], &dev_exact_f32).expect("exact f32 lowers");
     assert!(avoids(&p_exact, "cuda_mm_bf16_n256"));
     let dev_scoped = Device::guess(&settings)
@@ -219,7 +162,7 @@ fn check_guards() {
         .with_compute(Compute::Bf16)
         .favoring("cuda_mm_bf16_n256");
     let p_add = lower(
-        &bf_graph(256, 8192, EpiMode::Add, DType::Bf16),
+        &bf_graph(256, 8192, Epi::Add, DType::Bf16),
         0,
         &[(Rows, 2048)],
         &dev_bf_mid,
@@ -233,7 +176,7 @@ fn check_guards() {
         .with_compute(Compute::Bf16)
         .favoring("cuda_mm_bf16_n256");
     let p_sig_mul = lower(
-        &bf_graph(256, 8192, EpiMode::SigMul, DType::F32),
+        &bf_graph(256, 8192, Epi::SigMul, DType::F32),
         0,
         &[(Rows, 2048)],
         &dev_sig_mid,
@@ -242,7 +185,7 @@ fn check_guards() {
     assert!(p_sig_mul.steps.len() > 2, "must not fuse bf16 sigmoid");
 }
 
-type ParitySpec = (usize, usize, usize, EpiMode, bool, &'static [&'static str]);
+type ParitySpec = (usize, usize, usize, Epi, bool, &'static [&'static str]);
 
 fn run_parity_case(settings: &Settings, spec: ParitySpec) {
     let (m, n, k, epi, x_bf16, want_entries) = spec;
@@ -267,7 +210,7 @@ fn run_parity_case(settings: &Settings, spec: ParitySpec) {
     let x_raw: Vec<f32> = (0..m * k).map(|_| rng.draw() * 0.5).collect();
     let mut refs = vec![Tensor::f32(vec![m, k], BF16_FORM.roundtrip(&x_raw))];
     let mut ins = vec![act_in(vec![m, k], &x_raw, x_bf16)];
-    if matches!(epi, EpiMode::Add) {
+    if matches!(epi, Epi::Add) {
         let r_raw: Vec<f32> = (0..m * n).map(|_| rng.draw() * 0.5).collect();
         refs.push(Tensor::f32(vec![m, n], r_raw));
         ins.push(refs[1].clone());
@@ -290,7 +233,7 @@ fn bf16_n256_lowering() {
         .pinned(pins_bf(F32_FORM, F32_FORM))
         .with_compute(Compute::Bf16);
     let plan = lower(
-        &bf_graph(256, 8192, EpiMode::Plain, DType::F32),
+        &bf_graph(256, 8192, Epi::Plain, DType::F32),
         0,
         &[(Rows, 2048)],
         &dev,
@@ -315,13 +258,7 @@ fn bf16_knobs() {
             "cuda_mm_bf16_n256",
             kvs,
         );
-        lower(
-            &bf_graph(n, k, EpiMode::Plain, DType::F32),
-            0,
-            &[(Rows, m)],
-            &d,
-        )
-        .unwrap()
+        lower(&bf_graph(n, k, Epi::Plain, DType::F32), 0, &[(Rows, m)], &d).unwrap()
     };
     let l0 = |s: &tessera_lower::Step| step_text(s).lines().next().unwrap_or("");
     let p0 = run(260, 256, 512, &[]);
@@ -361,7 +298,7 @@ fn bf16_n256_cuda_parity() {
             .with_compute(Compute::Bf16)
             .favoring("cuda_mm_bf16_n256");
         let plan = lower(
-            &bf_graph(256, 96, EpiMode::Plain, DType::F32),
+            &bf_graph(256, 96, Epi::Plain, DType::F32),
             0,
             &[(Rows, 260)],
             &dev,
@@ -389,10 +326,10 @@ fn bf16_n256_cuda_parity() {
         &["cuda_bf16_n256_sk", "cuda_bf16_red_epi"],
     ];
     let variants = [
-        (256, EpiMode::Plain, false),
-        (192, EpiMode::Plain, true),
-        (256, EpiMode::Sigmoid, false),
-        (192, EpiMode::Add, false),
+        (256, Epi::Plain, false),
+        (192, Epi::Plain, true),
+        (256, Epi::Sigmoid, false),
+        (192, Epi::Add, false),
     ];
     for &(k, entries) in &[(96usize, direct), (512, split)] {
         for (&(n, epi, x_bf16), &want) in variants.iter().zip(entries) {

@@ -4,7 +4,9 @@
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::Rows;
-use tessera_graph::{Composite, DType, Dim, Graph, NodeId, Op, PathSeg, Region, TensorType};
+use tessera_graph::{
+    Composite, DType, Dim, Graph, NodeId, Op, PathSeg, Region, Row, Stage, TensorType,
+};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
@@ -16,6 +18,61 @@ use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{linear, push_node, with_bf16_x};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
+use tessera_trace::{Act, EntryKind, Linear, Model, Port, Role};
+
+/// Epilogue after the matmul in `lin_graph`.
+#[derive(Clone, Copy, Debug)]
+pub enum Epi {
+    Plain,
+    Sigmoid,
+    Relu2,
+    Add,
+    AddRms,
+    SigMul,
+}
+
+/// Matmul with `w` `[n, k]`, bounded rows, then `epi`.
+pub fn lin_graph(bound: u64, n: u64, k: u64, dt: DType, epi: Epi) -> Graph {
+    let m = Model::new(vec![Dim::bounded(Rows, bound)]);
+    let w = Linear::of(m.weight(
+        &[PathSeg::Field("w".into())],
+        TensorType::new(vec![n.into(), k.into()], dt),
+    ));
+    let pt = |d: u64| Port {
+        role: Role::Logits,
+        ty: TensorType::new(vec![Rows.into(), d.into()], dt),
+    };
+    if matches!(epi, Epi::Add | Epi::AddRms | Epi::SigMul) {
+        let [x, r] = m.entry(EntryKind::Forward, [pt(k), pt(n)]);
+        let mm = x.matmul(&w);
+        return match epi {
+            Epi::Add => m.finish([(Role::Logits, &mm.add(&r))]),
+            Epi::AddRms => {
+                let h = mm.add(&r);
+                m.finish([(Role::Logits, &h.rms(1e-5)), (Role::Logits, &h)])
+            }
+            _ => m.finish([(Role::Logits, &mm.act(Act::Sigmoid).mul(&r))]),
+        };
+    }
+    let [x] = m.entry(EntryKind::Forward, [pt(k)]);
+    let mm = x.matmul(&w);
+    let y = match epi {
+        Epi::Sigmoid => mm.act(Act::Sigmoid),
+        Epi::Relu2 => {
+            let r = mm.act(Act::Relu);
+            r.mul(&r)
+        }
+        _ => mm,
+    };
+    m.finish([(Role::Logits, &y)])
+}
+
+/// Pushes `relu(x)^2` as two row nodes of type `ty`.
+pub fn push_relu2(g: &mut Graph, x: NodeId, ty: TensorType) -> NodeId {
+    let relu = Op::Row(Row(vec![Stage::Act(tessera_graph::Act::Relu)]));
+    let r = push_node(g, relu, vec![x], ty.clone());
+    push_node(g, Op::Row(Row(vec![Stage::Mul])), vec![r, r], ty)
+}
 
 pub fn cuda_host(
     arch: &str,
@@ -161,6 +218,10 @@ pub fn without_prefix(g: &Graph, rows: u64, dev: &Device, prefix: &str) -> Plan 
 
 pub fn opt_bf16_x(g: Graph, bf16: bool) -> Graph {
     if bf16 { with_bf16_x(g) } else { g }
+}
+
+pub fn push_f32_weight(g: &mut Graph, path: &[&str], dims: Vec<tessera_graph::DimExpr>) -> NodeId {
+    push_weight(g, path, TensorType::new(dims, DType::F32))
 }
 
 pub fn push_weight(g: &mut Graph, path: &[&str], ty: TensorType) -> NodeId {

@@ -5,12 +5,13 @@ mod common;
 use tessera_cuda_linear as _;
 use tessera_device_linear as _;
 
-use common::{act_in, assert_close, avoids, cuda_gb10, cuda_host, cuda_settings, exact_layer0};
+use common::lin_graph;
+use common::{
+    Epi, act_in, assert_close, avoids, cuda_gb10, cuda_host, cuda_settings, exact_layer0,
+};
 use common::{gpu_out, names, rand_tensor, ref_out, step_text, with_knobs, with_matmul_layer};
 use tessera_graph::DimName::Rows;
-use tessera_graph::{
-    Act, DType, Dim, DimExpr, Graph, Node, NodeId, Op, PathSeg, Row, Stage, TensorType,
-};
+use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
 use tessera_lower::{Compute, Device, Pins, Plan, Platform, Settings, Shape, Site, explain, lower};
@@ -79,40 +80,17 @@ fn count(ns: &[&str], k: &str) -> usize {
 }
 
 fn mm_graph(n: u64, k: u64, with_add: bool, dtype: DType) -> Graph {
-    let (m, rows): (_, DimExpr) = (Model::new(vec![Dim::bounded(Rows, 8192)]), Rows.into());
-    let w = weight(&m, "w", n, k, dtype);
-    if with_add {
-        let p0 = port(vec![rows.clone(), k.into()], dtype);
-        let p1 = port(vec![rows, n.into()], dtype);
-        let [x, resid] = m.entry(EntryKind::Forward, [p0, p1]);
-        return m.finish([(Role::Logits, &x.matmul(&w).add(&resid))]);
-    }
-    let [x] = m.entry(EntryKind::Forward, [port(vec![rows, k.into()], dtype)]);
-    m.finish([(Role::Logits, &x.matmul(&w))])
+    lin_graph(
+        8192,
+        n,
+        k,
+        dtype,
+        if with_add { Epi::Add } else { Epi::Plain },
+    )
 }
 
 fn sigmoid_mul_graph(n: u64, k: u64) -> Graph {
-    let mut g = mm_graph(n, k, true, DType::F32);
-    let idx = g.entries[0].outputs[0].node.0 as usize;
-    let [mat, gate] = [g.nodes[idx].args[0], g.nodes[idx].args[1]];
-    let (ty, numerics) = (g.nodes[idx].ty.clone(), g.nodes[idx].numerics);
-    let sig_op = Op::Row(Row(vec![Stage::Act(Act::Sigmoid)]));
-    g.nodes[idx] = Node {
-        op: sig_op,
-        args: vec![mat],
-        ty: ty.clone(),
-        numerics,
-    };
-    let mul = NodeId(g.nodes.len() as u32);
-    let mul_op = Op::Row(Row(vec![Stage::Mul]));
-    g.nodes.push(Node {
-        op: mul_op,
-        args: vec![NodeId(idx as u32), gate],
-        ty,
-        numerics,
-    });
-    g.entries[0].outputs[0].node = mul;
-    g
+    lin_graph(8192, n, k, DType::F32, Epi::SigMul)
 }
 
 fn multi_graph(k: u64, ns: &[(&str, u64)], dtype: DType, reshape: bool) -> Graph {

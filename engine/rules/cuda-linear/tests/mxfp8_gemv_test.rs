@@ -5,10 +5,11 @@ mod common;
 use tessera_cuda_linear as _;
 
 use common::{
-    act_in, cuda_settings, cuda_sized, gpu_out, opt_bf16_x, ref_out, step_entry, step_text,
+    act_in, cuda_settings, cuda_sized, gpu_out, opt_bf16_x, push_relu2, ref_out, step_entry,
+    step_text,
 };
 use tessera_graph::DimName::Rows;
-use tessera_graph::{Act, Dim, Graph, Node, NodeId, Op, Row, Stage};
+use tessera_graph::{Dim, Graph, NodeId};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Device, Pins, Shape, lower};
@@ -28,20 +29,9 @@ fn graph(k: u64, n: u64, bf16: bool) -> Graph {
 fn add_relu2(g: &mut Graph) -> (NodeId, NodeId) {
     let mat = g.entries[0].outputs[0].node;
     let ty = g.nodes[mat.0 as usize].ty.clone();
-    let push = |g: &mut Graph, op, args| {
-        let id = NodeId(g.nodes.len() as u32);
-        g.nodes.push(Node {
-            op,
-            args,
-            ty: ty.clone(),
-            numerics: None,
-        });
-        id
-    };
-    let relu = push(g, Op::Row(Row(vec![Stage::Act(Act::Relu)])), vec![mat]);
-    let sq = push(g, Op::Row(Row(vec![Stage::Mul])), vec![relu, relu]);
+    let sq = push_relu2(g, mat, ty);
     g.entries[0].outputs[0].node = sq;
-    (relu, sq)
+    (NodeId(sq.0 - 1), sq)
 }
 
 #[test]
