@@ -90,3 +90,33 @@ fn cast_edges_zero_copy() {
     let picked_f = f.pick(vec![2], [2, 0].into_iter());
     assert_eq!(picked_f.floats().unwrap(), [42.9, -0.5]);
 }
+
+#[test]
+fn forms_unpack() {
+    use crate::form::{Bf16, F16, F32, Form};
+    // Hashed bytes, aligned NaNs and infinities, every tail length.
+    let mut base: Vec<u8> = (0..4096u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    base.extend_from_slice(&f32::NAN.to_le_bytes());
+    base.extend_from_slice(&f32::NEG_INFINITY.to_le_bytes());
+    base.extend_from_slice(&[0x00, 0xfc, 0x00, 0xfc]);
+    let forms: [&dyn Form; 3] = [&F32, &Bf16, &F16];
+    for form in forms {
+        for len in (0..8).chain(base.len() - 3..=base.len()) {
+            let bytes = &base[..len];
+            let n = len / form.dtype().bytes();
+            let one: Vec<f32> = (0..n).map(|i| form.unpack(bytes, i)).collect();
+            let all = form.unpack_all(bytes);
+            assert_eq!(all.len(), n, "{} at {len} bytes", form.name());
+            for (a, b) in all.iter().zip(&one) {
+                let nan = form.name() == "f16" && a.is_nan() && b.is_nan();
+                assert!(
+                    a.to_bits() == b.to_bits() || nan,
+                    "{} at {len} bytes",
+                    form.name()
+                );
+            }
+        }
+    }
+}
