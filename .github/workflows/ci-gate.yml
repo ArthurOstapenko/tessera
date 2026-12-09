@@ -27,6 +27,26 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Runs on drafts too: a fork can remove the draft skip from ci.yml.
+  fork-ci:
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      github.event.pull_request.head.repo.full_name != github.repository &&
+      contains(fromJSON('["opened","reopened","synchronize","ready_for_review"]'), github.event.action)
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: tools/scripts/fork-ci-close.sh
   gate:
     # Draft PRs skip. Of added labels, only a held-* label changes the result.
     if: >-
