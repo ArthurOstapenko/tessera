@@ -345,7 +345,7 @@ fn prep_launches(k: &FastDeltaPrep, step: &Step) -> Vec<Launch> {
     order = Order::PerConfig,
     accepts = rec_accepts,
     emits = rec_emits,
-    needs = Needs { fp16_tile: true, ..needs(Backend::Cuda, 37376, 128) },
+    needs = Needs { fp16_tile: true, ..needs(Backend::Cuda, 33280, 128) },
     source = delta_source("tessera_fast_delta_rec", self.bound),
     launches = rec_launches,
     load = rec_load,
@@ -389,8 +389,8 @@ fn rec_launches(k: &FastDeltaRec, step: &Step) -> Vec<Launch> {
     vec![Launch {
         args: rec_args(d, k.keeping, step, Some(step.read(8)), 7, k.bf16_mask),
         shape: Shape::Grid {
-            across: (d.seqs * d.heads).max(1),
-            down: d.width.div_ceil(32).max(1),
+            across: d.width.div_ceil(32).max(1),
+            down: (d.seqs * d.heads).max(1),
             threads: 128,
         },
     }]

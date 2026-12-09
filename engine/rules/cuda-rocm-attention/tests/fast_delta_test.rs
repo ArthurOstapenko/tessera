@@ -182,6 +182,7 @@ fn fast_delta_wy_knob() {
         );
         assert_ne!(a.kernel.load_key(), b.kernel.load_key());
     }
+    assert_eq!(grid_of(step_of(&p0, "fast_delta_rec")), (4, 8, 128));
     let d0 = step_of(&low(&g, 4, &dev), "fast_delta_rows").clone();
     let d1 = step_of(&low(&g, 4, &ovr), "fast_delta_rows").clone();
     assert!(!src_of(&d1).starts_with(wy) && d0.kernel.load_key() == d1.kernel.load_key());
