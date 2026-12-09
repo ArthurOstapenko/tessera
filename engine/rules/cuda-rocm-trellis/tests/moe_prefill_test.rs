@@ -780,6 +780,23 @@ fn pf_fuse_and_swizzle() {
             .unwrap();
         assert_eq!(dn.kernel.launches(dn).len(), 1);
     }
+    let p_f32 = low(
+        &tp4,
+        2048,
+        &moe_dev(&gb10, Compute::Bf16, "trellis_k4_mul1", false),
+    );
+    assert!(has_def(
+        &p_f32,
+        "pf_dn1_k4_mul1",
+        "#define PF_DOWN_SWIZZLE 2"
+    ));
+    let dn_f32 = p_f32
+        .steps
+        .iter()
+        .find(|s| s.kernel.name() == "picked_trellis_pf_down")
+        .unwrap();
+    assert_eq!(dn_f32.kernel.launches(dn_f32).len(), 1);
+    assert_eq!(dn_f32.write.form.name(), "f32");
     let p_d2 = pk(&gb10, &tp4, "trellis_k4_mul1", 4096, &["single_ob_max_k=0"]);
     assert!(has_def(
         &p_d2,
@@ -842,39 +859,46 @@ fn pf_cuda_fcast_sync() {
         .floats()
         .unwrap()
         .to_vec();
-    for dual in [0u8, 1] {
-        let mut dev = moe_dev(&ctx.1, Compute::Bf16, fname, true);
-        for ks in [
-            "ordered=0",
-            "fused_cast=1",
-            "bm=16",
-            "down_swizzle=2",
-            &format!("dual_ob={dual}"),
-        ] {
-            dev.knobs
-                .parse(&format!("picked_trellis_moe_prefill:{ks}"))
-                .unwrap();
-        }
-        let plan = low(&g, rows as u64, &dev);
-        assert!(has_rule(&plan, "picked_trellis_moe_prefill"));
-        let mut runner = open(plan, &ctx.0).unwrap();
-        for (idx, (packed, su, sv)) in weights.iter().enumerate() {
-            let base = (idx * 3) as u32;
-            runner
-                .load_weight(base, &Weight::Packed(f, packed.clone()))
-                .unwrap();
-            runner.load(base + 1, su.view()).unwrap();
-            runner.load(base + 2, sv.view()).unwrap();
-        }
-        for iter in 0..40 {
-            let got = runner
-                .run(&[x_t.view(), p_t.view(), w_t.view()])
-                .unwrap()
-                .remove(0)
-                .floats()
-                .unwrap()
-                .to_vec();
-            assert_parity(&format!("fcast_dual{dual}_it{iter}"), &got, &want, 0.99);
+    for bf16_io in [true, false] {
+        for dual in [0u8, 1] {
+            let mut dev = moe_dev(&ctx.1, Compute::Bf16, fname, bf16_io);
+            for ks in [
+                "ordered=0",
+                "fused_cast=1",
+                "bm=16",
+                "down_swizzle=2",
+                &format!("dual_ob={dual}"),
+            ] {
+                dev.knobs
+                    .parse(&format!("picked_trellis_moe_prefill:{ks}"))
+                    .unwrap();
+            }
+            let plan = low(&g, rows as u64, &dev);
+            assert!(has_rule(&plan, "picked_trellis_moe_prefill"));
+            let mut runner = open(plan, &ctx.0).unwrap();
+            for (idx, (packed, su, sv)) in weights.iter().enumerate() {
+                let base = (idx * 3) as u32;
+                runner
+                    .load_weight(base, &Weight::Packed(f, packed.clone()))
+                    .unwrap();
+                runner.load(base + 1, su.view()).unwrap();
+                runner.load(base + 2, sv.view()).unwrap();
+            }
+            for iter in 0..40 {
+                let got = runner
+                    .run(&[x_t.view(), p_t.view(), w_t.view()])
+                    .unwrap()
+                    .remove(0)
+                    .floats()
+                    .unwrap()
+                    .to_vec();
+                assert_parity(
+                    &format!("fcast_b{}_d{dual}_it{iter}", u8::from(bf16_io)),
+                    &got,
+                    &want,
+                    0.99,
+                );
+            }
         }
     }
 }

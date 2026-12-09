@@ -32,6 +32,7 @@ const PF_DOWN_Y_BF16: u32 = 1 << 2;
 const PF_W_BF16: u32 = 1 << 3;
 const PF_ORDER: u32 = 1 << 6;
 const PF_OUT_BF16: u32 = 1 << 7;
+const PF_FCAST: u32 = 1 << 8;
 const PF_ZERO_PHASE: u32 = 1 << 24;
 
 tessera_device::device_module!(
@@ -612,7 +613,7 @@ fn down_launches(k: &PfDown, step: &Step) -> Vec<Launch> {
     let (sg_slot, order, has_aux) = (
         if k.b.has(PF_HAS_SIGNS_OUT) { 5 } else { 0 },
         k.b.has(PF_ORDER),
-        k.b.has(PF_ORDER) || k.b.has(PF_OUT_BF16),
+        k.b.has(PF_ORDER) || k.b.has(PF_FCAST),
     );
     let args_with = |flags: u32| {
         let opt_out = |i| {
@@ -646,7 +647,7 @@ fn down_launches(k: &PfDown, step: &Step) -> Vec<Launch> {
         args_with(k.b.flags),
     );
     // Ordered sums and fused-cast slices initialize in L2.
-    if order || k.b.has(PF_OUT_BF16) {
+    if order || k.b.has(PF_FCAST) {
         launches.remove(0);
     }
     launches
@@ -667,8 +668,8 @@ fn down_load(k: &PfDown, _: usize) -> Option<Load> {
     if k.b.has(PF_HAS_SIGNS_OUT) {
         reads.push((bpe(PF_SIGNS_OUT_BF16) * k.out_dim) as f64);
     }
-    let out_bytes = if !k.b.has(PF_ORDER) && k.b.has(PF_OUT_BF16) {
-        6 * (k.b.rows / k.k_top) * k.out_dim
+    let out_bytes = if !k.b.has(PF_ORDER) && k.b.has(PF_FCAST) {
+        (4 + bpe(PF_OUT_BF16)) * (k.b.rows / k.k_top) * k.out_dim
     } else {
         bpe(PF_OUT_BF16) * (k.b.rows / k.k_top) * k.out_dim
     };
@@ -794,7 +795,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         .knobs
         .lookup_at("picked_trellis_moe_prefill", "down_swizzle", &tgt)
         .is_some();
-    let can_fcast = out_bf16 && !order && tune.fused_cast() != 0;
+    let can_fcast = !order && tune.fused_cast() != 0;
     let single_ob =
         can_fcast && mx8 && m.down.k <= tune.single_ob_max_k() && tune.down_swizzle() > 0;
     let dual_ob = tune.dual_ob().map_or(!order && !single_ob, |v| v != 0);
@@ -819,7 +820,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let fc_active = ob_bytes * (down_swizzle as usize).max(1);
     let fused_cast = can_fcast && (fc_set || (down_swizzle > 0 && fc_active <= (16 << 20)));
     if fused_cast {
-        down_flags |= PF_OUT_BF16;
+        down_flags |= PF_FCAST | bit(out_bf16, PF_OUT_BF16);
     }
     let pre_bytes = 2 * pre_len(m.total_rows, m.down.count, m.gate.k, bm, mx8) * 4;
     let wide_fuse = mx8 && m.total_rows <= ex.saturating_mul(tune.fuse_wide_max_rpe());
