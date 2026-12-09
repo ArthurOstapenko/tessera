@@ -1,6 +1,7 @@
 use crate::exlr8::{self, Release};
 use crate::exlr8_fixture::{
-    bf16_bytes, e4m3, floats, halves, ramp, record, serve, trellis_record, write, write_meta,
+    Entry, Tensor, bf16_bytes, bf16t, e4m3, f16t, f32t, floats, halves, ramp, record, refs, serve,
+    trellis_record, write, write_manifest, write_meta,
 };
 use crate::{Offer, Stored};
 use std::path::Path;
@@ -19,8 +20,7 @@ fn glm_dense_formats() {
         ramp(2 * 64, 13),
         [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
     );
-    let mut tr = record(1, 128, 128, 1);
-    tr[24..32].copy_from_slice(&2i64.to_le_bytes());
+    let tr = trellis_record(2);
     write(
         &dir.join("dense/exlr8-dense-000.safetensors"),
         &[
@@ -50,7 +50,7 @@ fn glm_dense_formats() {
             vec![2, 2],
             floats(&[1.0, 2.0, 3.0, 4.0]),
         ),
-        ("norm.weight", "F32", vec![2], floats(&[0.5, 0.25])),
+        f32t("norm.weight", &[0.5, 0.25]),
     ];
     write(&dir.join("dense/exlr8-vocab.safetensors"), &lm);
     let release = Release::open(&dir);
@@ -125,39 +125,23 @@ fn glm_dense_formats() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// Owned tensor entry for synthetic safetensors fixtures.
-type Entry = (String, &'static str, Vec<usize>, Vec<u8>);
-
-fn write_entries(path: &Path, meta: &[(&str, &str)], items: &[Entry]) {
-    let refs: Vec<_> = items
-        .iter()
-        .map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), b.clone()))
-        .collect();
-    write_meta(path, meta, &refs);
+/// A trellis record, codes and sides at each `(k, codes)`.
+fn trellis_set(stem: &str, sets: [(i64, Vec<u8>); 2], tag: &str, side: &[u8]) -> Vec<Entry> {
+    let mut out = Vec::new();
+    for (k, c) in sets {
+        let n = |end: &str| format!("{stem}.k{k}.{end}");
+        out.extend([
+            (n("record"), "I64", vec![8], trellis_record(k)),
+            (n(tag), "U8", vec![1, c.len()], c),
+            (n("suh"), "F16", vec![128], side.to_vec()),
+            (n("svh"), "F16", vec![128], side.to_vec()),
+        ]);
+    }
+    out
 }
 
 fn pmcgx_pair(stem: &str, k2: Vec<u8>, k3: Vec<u8>, side: &[u8]) -> Vec<Entry> {
-    [(2i64, k2), (3, k3)]
-        .into_iter()
-        .flat_map(|(k, c)| {
-            [
-                (
-                    format!("{stem}.k{k}.record"),
-                    "I64",
-                    vec![8],
-                    trellis_record(k),
-                ),
-                (
-                    format!("{stem}.k{k}.trellis.pmcgx"),
-                    "U8",
-                    vec![1, c.len()],
-                    c,
-                ),
-                (format!("{stem}.k{k}.suh"), "F16", vec![128], side.to_vec()),
-                (format!("{stem}.k{k}.svh"), "F16", vec![128], side.to_vec()),
-            ]
-        })
-        .collect()
+    trellis_set(stem, [(2, k2), (3, k3)], "trellis.pmcgx", side)
 }
 
 /// v4: the manifest picks widths, and metadata gives names.
@@ -181,10 +165,11 @@ fn v4_release() {
         ("b.scale".into(), "F32", vec![1, 1], floats(&[2.0])),
         ("resid.scale".into(), "F32", vec![2], floats(&[5.0, 6.0])),
     ]);
-    write_entries(
+    let prefix = [("tensor_prefix", "model.text.layers.")];
+    write_meta(
         &dir.join("dense/exlr8-dense-000.safetensors"),
-        &[("tensor_prefix", "model.text.layers.")],
-        &dense,
+        &prefix,
+        &refs(&dense),
     );
     let names = r#"{"embed_tokens": "model.text.embed_tokens"}"#;
     write_meta(
@@ -198,13 +183,11 @@ fn v4_release() {
     let extra = "model.text.extra.weight";
     write(
         &dir.join("dense/exlr8-extra-more.safetensors"),
-        &[(extra, "F32", vec![2], floats(&[3.0, 4.0]))],
+        &[f32t(extra, &[3.0, 4.0])],
     );
     for (name, needs) in [("k3", "k3 pmcgx"), ("k5", "k5 pmcgx")] {
-        let p = dir.join(format!("manifests/exlr8-manifest-{name}.json"));
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         let body = format!(r#"{{"requires":{{"trellis":["{needs}"]}},"dense":{{"0":{{"q":3}}}}}}"#);
-        std::fs::write(p, body).unwrap();
+        write_manifest(&dir, name, &body);
     }
     assert_eq!(Release::open(&dir).manifests(), ["k3", "k5"]);
     assert!(Release::open(&dir).manifest("k5").is_err());
@@ -245,15 +228,14 @@ fn v4_release() {
 #[test]
 fn remote_manifest_loads() {
     let dir = tessera_testkit::scratch(&format!("{}-remote-exlr8", std::process::id()));
-    write(
-        &dir.join("dense/exlr8-vocab.safetensors"),
-        &[("embed_tokens.weight", "F32", vec![2], floats(&[1.0, 2.0]))],
-    );
+    let emb = [f32t("embed_tokens.weight", &[1.0, 2.0])];
+    write(&dir.join("dense/exlr8-vocab.safetensors"), &emb);
     let dense = pmcgx_pair("q", ramp(4096, 3), ramp(6144, 5), &halves(&[0.5; 128]));
-    write_entries(&dir.join("dense/exlr8-dense-000.safetensors"), &[], &dense);
-    let mpath = dir.join("manifests/exlr8-manifest-k3.json");
-    std::fs::create_dir_all(mpath.parent().unwrap()).unwrap();
-    std::fs::write(&mpath, r#"{"dense": {"0": {"q": 3}}}"#).unwrap();
+    write(
+        &dir.join("dense/exlr8-dense-000.safetensors"),
+        &refs(&dense),
+    );
+    write_manifest(&dir, "k3", r#"{"dense": {"0": {"q": 3}}}"#);
     let (base, server) = serve(dir.clone());
     let release = Release::from_url(&base).manifest("k3").unwrap();
     let slices = release.slices();
@@ -277,10 +259,7 @@ fn write_qwen3_vl(dir: &Path) {
     };
     let meta = [("format", "exlr8-v2"), ("model_profile", "qwen3_vl")];
     let side = halves(&[0.5; 128]);
-    let add_tr = |dst: &mut Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
-                  stem: &str,
-                  s: i64,
-                  c: Vec<u8>| {
+    let add_tr = |dst: &mut Vec<Entry>, stem: &str, s: i64, c: Vec<u8>| {
         dst.extend([
             (format!("{stem}.record"), "I64", vec![8], tr4(s)),
             (format!("{stem}.trellis"), "U8", vec![1, 8192], c),
@@ -288,108 +267,69 @@ fn write_qwen3_vl(dir: &Path) {
             (format!("{stem}.svh"), "F16", vec![128], side.clone()),
         ]);
     };
-    let wm = |rel: &str, items: &[(String, &str, Vec<usize>, Vec<u8>)]| {
-        let refs: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = items
-            .iter()
-            .map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), b.clone()))
-            .collect();
-        write_meta(&dir.join(rel), &meta, &refs);
-    };
-    write_meta(
-        &dir.join("exlr8-vocab.safetensors"),
-        &meta,
+    let wm = |rel: &str, items: &[Tensor]| write_meta(&dir.join(rel), &meta, items);
+    wm(
+        "exlr8-vocab.safetensors",
         &[
             ("embed_tokens.record", "I64", vec![8], record(5, 4, 4, 1)),
             ("embed_tokens.checksum", "U64", vec![1], vec![0u8; 8]),
             ("__pad.0", "U8", vec![8], vec![0u8; 8]),
             ("embed_tokens.fp8", "U8", vec![4, 4], ramp(16, 7)),
-            (
-                "embed_tokens.scale",
-                "F32",
-                vec![4],
-                floats(&[0.5, 1.0, 2.0, 4.0]),
-            ),
-            (
-                "norm.weight",
-                "BF16",
-                vec![4],
-                bf16_bytes(&[1.0, 2.0, 3.0, 4.0]),
-            ),
+            f32t("embed_tokens.scale", &[0.5, 1.0, 2.0, 4.0]),
+            bf16t("norm.weight", &[1.0, 2.0, 3.0, 4.0]),
         ],
     );
     let mut t0 = Vec::new();
     add_tr(&mut t0, "self_attn.q_proj", 1, ramp(8192, 3));
     add_tr(&mut t0, "self_attn.o_proj", 2, ramp(8192, 5));
-    t0.push((
-        "self_attn.q_norm.weight".into(),
-        "BF16",
-        vec![4],
-        bf16_bytes(&[1.5; 4]),
-    ));
+    let mut t0 = refs(&t0);
+    t0.push(bf16t("self_attn.q_norm.weight", &[1.5; 4]));
     wm("exlr8-dense-text-000.safetensors", &t0);
-    write_meta(
-        &dir.join("exlr8-dense-text-001.safetensors"),
-        &meta,
+    wm(
+        "exlr8-dense-text-001.safetensors",
         &[
             ("mlp.gate_proj.record", "I64", vec![8], record(2, 2, 64, 1)),
             ("mlp.gate_proj.q4", "U8", vec![2, 32], ramp(64, 11)),
-            (
-                "mlp.gate_proj.s4",
-                "F16",
-                vec![2, 2],
-                halves(&[0.5, 1.0, 2.0, 4.0]),
-            ),
+            f16t("mlp.gate_proj.s4", &[2, 2], &[0.5, 1.0, 2.0, 4.0]),
             ("mlp.down_proj.record", "I64", vec![8], record(2, 2, 128, 2)),
             ("mlp.down_proj.q4", "U8", vec![1, 2, 64], ramp(128, 13)),
-            (
+            f16t(
                 "mlp.down_proj.s4",
-                "F16",
-                vec![1, 2, 4],
-                halves(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]),
+                &[1, 2, 4],
+                &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
             ),
         ],
     );
     let mut v0 = Vec::new();
     add_tr(&mut v0, "attn.qkv", 1, ramp(8192, 9));
+    let mut v0 = refs(&v0);
     v0.extend([
-        (
-            "mlp.linear_fc1.record".into(),
-            "I64",
-            vec![8],
-            record(5, 6, 4, 1),
-        ),
-        ("mlp.linear_fc1.fp8".into(), "U8", vec![6, 4], ramp(24, 5)),
-        (
-            "mlp.linear_fc1.scale".into(),
-            "F32",
-            vec![6],
-            floats(&[0.25; 6]),
-        ),
-        ("norm1.bias".into(), "BF16", vec![4], bf16_bytes(&[0.5; 4])),
+        ("mlp.linear_fc1.record", "I64", vec![8], record(5, 6, 4, 1)),
+        ("mlp.linear_fc1.fp8", "U8", vec![6, 4], ramp(24, 5)),
+        f32t("mlp.linear_fc1.scale", &[0.25; 6]),
+        bf16t("norm1.bias", &[0.5; 4]),
     ]);
     wm("exlr8-dense-vision-000.safetensors", &v0);
-    let mut g0 = vec![
+    let mut g0 = Vec::new();
+    add_tr(&mut g0, "model.visual.merger.linear_fc2", 2, ramp(8192, 11));
+    let patch = "model.visual.patch_embed.proj.weight";
+    let mut g = vec![
+        (patch, "BF16", vec![2, 3, 2, 2, 2], bf16_bytes(&[0.25; 48])),
         (
-            "model.visual.patch_embed.proj.weight".into(),
-            "BF16",
-            vec![2, 3, 2, 2, 2],
-            bf16_bytes(&[0.25; 48]),
-        ),
-        (
-            "model.visual.pos_embed.record".into(),
+            "model.visual.pos_embed.record",
             "I64",
             vec![8],
             record(6, 4, 4, 0),
         ),
         (
-            "model.visual.pos_embed.bf16".into(),
+            "model.visual.pos_embed.bf16",
             "BF16",
             vec![4, 4],
             bf16_bytes(&[2.0; 16]),
         ),
     ];
-    add_tr(&mut g0, "model.visual.merger.linear_fc2", 2, ramp(8192, 11));
-    wm("exlr8-dense-global-000.safetensors", &g0);
+    g.extend(refs(&g0));
+    wm("exlr8-dense-global-000.safetensors", &g);
 }
 
 fn check_qwen3_vl(release: &Release) {
@@ -583,9 +523,7 @@ fn check_fp8_g128(dir: &std::path::Path) {
 
 /// Shared expert missing-code, partial-manifest, extra-projection, and routed-only cases.
 pub(crate) fn check_shared_layout_diagnostics(dir: &Path) {
-    use crate::exlr8_experts_test::{
-        form_name, write_dense_stubs, write_layer_projs, write_manifest,
-    };
+    use crate::exlr8_experts_test::{form_name, write_dense_stubs, write_layer_projs};
     let sub = dir.join("shared");
     write_dense_stubs(&sub, 2);
     write_layer_projs(&sub, 1, &[2, 3, 4], ".mul1", false);
@@ -630,7 +568,7 @@ pub(crate) fn check_shared_layout_diagnostics(dir: &Path) {
     expect(Release::open(&sub).width(2), no3);
     std::fs::remove_file(sub.join("experts/exlr8-layer-001.k4.safetensors")).unwrap();
     expect(Release::open(&sub).manifest("ergo").unwrap(), no4);
-    let write_routed = |base: &Path, extra: &[(&str, &str, Vec<usize>, Vec<u8>)]| {
+    let write_routed = |base: &Path, extra: &[Tensor]| {
         write_dense_stubs(base, 2);
         let z = halves(&vec![1.0; 256]);
         let mut idx = vec![
@@ -686,10 +624,10 @@ fn check_mtp_extra() {
         "mtp.pre_fc_norm_embedding.weight",
         "mtp.fc_hidden.weight",
     );
-    let v = [("embed_tokens.weight", "F32", vec![2], floats(&[1.0, 2.0]))];
-    let d = [(qn, "F32", vec![2], floats(&[0.5, 0.5]))];
+    let v = [f32t("embed_tokens.weight", &[1.0, 2.0])];
+    let d = [f32t(qn, &[0.5, 0.5])];
     let m = [
-        (mtp_norm, "F32", vec![2], floats(&[-0.5, 0.25])),
+        f32t(mtp_norm, &[-0.5, 0.25]),
         (mtp_fc, "F32", vec![2, 2], floats(&[1.0, 2.0, 3.0, 4.0])),
     ];
     write(&dir.join("dense/exlr8-vocab.safetensors"), &v);
@@ -706,29 +644,18 @@ fn check_mtp_extra() {
 }
 
 fn check_qwen4_groups() {
-    use crate::exlr8_experts_test::{form_name, write_layer_projs, write_manifest};
+    use crate::exlr8_experts_test::{form_name, write_layer_projs};
 
     let dir = tessera_testkit::scratch(&format!("{}-qwen4-groups", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let side = halves(&[0.5; 128]);
     let meta = [("format", "exlr8-v2"), ("model_profile", "qwen4_moe")];
     let f2 = |n, v: [f32; 2]| (n, "F32", vec![2], floats(&v));
-    let mut dense = pmcgx_pair("self_attn.q_proj", ramp(6144, 5), ramp(8192, 9), &side);
-    for (n, _, _, b) in &mut dense {
-        *n = n.replace(".k3.", ".k4.").replace(".k2.", ".k3.");
-        if n.ends_with(".k3.record") {
-            *b = trellis_record(3);
-        } else if n.ends_with(".k4.record") {
-            *b = trellis_record(4);
-        }
-    }
-    dense.push((
-        "self_attn.q_norm.weight".into(),
-        "F32",
-        vec![2],
-        floats(&[0.1, 0.2]),
-    ));
-    write_entries(
+    let sets = [(3, ramp(6144, 5)), (4, ramp(8192, 9))];
+    let set = trellis_set("self_attn.q_proj", sets, "trellis.pmcgx", &side);
+    let mut dense = refs(&set);
+    dense.push(f32t("self_attn.q_norm.weight", &[0.1, 0.2]));
+    write_meta(
         &dir.join("dense/exlr8-dense-text-000.safetensors"),
         &meta,
         &dense,

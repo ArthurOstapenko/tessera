@@ -97,12 +97,58 @@ pub(crate) fn write_overlay(dir: &Path, name: &str, meta: &[(&str, &str)], tenso
     );
 }
 
+/// An F32 tensor of shape `[v.len()]`.
+pub(crate) fn f32t<'a>(name: &'a str, v: &[f32]) -> Tensor<'a> {
+    (name, "F32", vec![v.len()], floats(v))
+}
+
+/// A BF16 tensor of shape `[v.len()]`.
+pub(crate) fn bf16t<'a>(name: &'a str, v: &[f32]) -> Tensor<'a> {
+    (name, "BF16", vec![v.len()], bf16_bytes(v))
+}
+
+pub(crate) fn f16t<'a>(name: &'a str, shape: &[usize], v: &[f32]) -> Tensor<'a> {
+    (name, "F16", shape.to_vec(), halves(v))
+}
+
+/// One xxh64 checksum over `parts`.
+pub(crate) fn sum_t<'a>(name: &'a str, parts: &[&[u8]]) -> Tensor<'a> {
+    (name, "U64", vec![1], sum_u64(parts))
+}
+
+/// One tensor with an owned name.
+pub(crate) type Entry = (String, &'static str, Vec<usize>, Vec<u8>);
+
+pub(crate) fn refs(items: &[Entry]) -> Vec<Tensor<'_>> {
+    let mut out = Vec::with_capacity(items.len());
+    for (n, d, s, b) in items {
+        out.push((n.as_str(), *d, s.clone(), b.clone()));
+    }
+    out
+}
+
+/// Flips the low bit of the first byte of `tensor`.
+pub(crate) fn flip_tensor_byte(path: &Path, tensor: &str) {
+    let off = crate::File::open(path)
+        .unwrap()
+        .data_range(tensor)
+        .unwrap()
+        .0 as usize;
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes[off] ^= 0x01;
+    std::fs::write(path, bytes).unwrap();
+}
+
+pub(crate) fn write_manifest(dir: &Path, name: &str, json: &str) {
+    let path = dir.join(format!("manifests/exlr8-manifest-{name}.json"));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, json).unwrap();
+}
+
 /// Synthetic multi-format release with `bit225` and `qh225` manifests.
 pub(crate) fn make_overlay_release(dir: &Path) {
     let fp8 = ramp(2 * 128, 7);
     let side = halves(&[0.5; 128]);
-    let mut tr = record(1, 128, 128, 1);
-    tr[24..32].copy_from_slice(&2i64.to_le_bytes());
     let (tr_codes, tr_svh) = (ramp(4096, 3), halves(&[2.0; 128]));
     let (q2_codes, q3_codes) = (ramp(4096, 5), ramp(6144, 9));
     let (i4_q, i4_s) = (ramp(64, 11), halves(&[0.5, 1.0, 2.0, 4.0]));
@@ -118,55 +164,40 @@ pub(crate) fn make_overlay_release(dir: &Path) {
     write(
         &dir.join("dense/exlr8-dense-000.safetensors"),
         &[
-            ("norm.weight", "BF16", vec![4], bf16_bytes(&[1.0; 4])),
-            ("tr.record", "I64", vec![8], tr),
-            (
-                "tr.checksum",
-                "U64",
-                vec![1],
-                sum_u64(&[&tr_codes, &tr_svh, &side]),
-            ),
+            bf16t("norm.weight", &[1.0; 4]),
+            ("tr.record", "I64", vec![8], trellis_record(2)),
+            sum_t("tr.checksum", &[&tr_codes, &tr_svh, &side]),
             ("tr.trellis", "U8", vec![1, 4096], tr_codes),
             ("tr.suh", "F16", vec![128], side.clone()),
             ("tr.svh", "F16", vec![128], tr_svh),
             ("q.k2.record", "I64", vec![8], trellis_record(2)),
-            (
-                "q.k2.checksum",
-                "U64",
-                vec![1],
-                sum_u64(&[&q2_codes, &side, &side]),
-            ),
+            sum_t("q.k2.checksum", &[&q2_codes, &side, &side]),
             ("q.k2.trellis.pmcgx", "U8", vec![1, 4096], q2_codes),
             ("q.k2.suh", "F16", vec![128], side.clone()),
             ("q.k2.svh", "F16", vec![128], side.clone()),
             ("q.k3.record", "I64", vec![8], trellis_record(3)),
-            (
-                "q.k3.checksum",
-                "U64",
-                vec![1],
-                sum_u64(&[&q3_codes, &side, &side]),
-            ),
+            sum_t("q.k3.checksum", &[&q3_codes, &side, &side]),
             ("q.k3.trellis.pmcgx", "U8", vec![1, 6144], q3_codes),
             ("q.k3.suh", "F16", vec![128], side.clone()),
             ("q.k3.svh", "F16", vec![128], side),
             ("i4.record", "I64", vec![8], record(2, 2, 64, 1)),
-            ("i4.checksum", "U64", vec![1], sum_u64(&[&i4_q, &i4_s])),
+            sum_t("i4.checksum", &[&i4_q, &i4_s]),
             ("i4.q4", "U8", vec![2, 32], i4_q),
             ("i4.s4", "F16", vec![2, 2], i4_s),
             ("i4i.record", "I64", vec![8], record(2, 2, 128, 2)),
-            ("i4i.checksum", "U64", vec![1], sum_u64(&[&i4i_q, &i4i_s])),
+            sum_t("i4i.checksum", &[&i4i_q, &i4i_s]),
             ("i4i.q4", "U8", vec![1, 2, 64], i4i_q),
             ("i4i.s4", "F16", vec![1, 2, 4], i4i_s),
             ("mx.record", "I64", vec![8], record(3, 2, 64, 0)),
-            ("mx.checksum", "U64", vec![1], sum_u64(&[&mx_fp8, &mx_e8])),
+            sum_t("mx.checksum", &[&mx_fp8, &mx_e8]),
             ("mx.fp8", "U8", vec![2, 64], mx_fp8),
             ("mx.e8m0", "U8", vec![2, 2], mx_e8),
             ("blk.record", "I64", vec![8], record(4, 2, 128, 0)),
-            ("blk.checksum", "U64", vec![1], sum_u64(&[&fp8, &blk_s])),
+            sum_t("blk.checksum", &[&fp8, &blk_s]),
             ("blk.fp8", "U8", vec![2, 128], fp8),
             ("blk.scale", "F32", vec![1, 1], blk_s),
             ("row.record", "I64", vec![8], record(5, 2, 4, 1)),
-            ("row.checksum", "U64", vec![1], sum_u64(&[&row_fp8, &row_s])),
+            sum_t("row.checksum", &[&row_fp8, &row_s]),
             ("row.fp8", "U8", vec![2, 4], row_fp8),
             ("row.scale", "F32", vec![2], row_s),
             ("raw.record", "I64", vec![8], record(6, 2, 2, 0)),
@@ -174,12 +205,7 @@ pub(crate) fn make_overlay_release(dir: &Path) {
             ("raw32.record", "I64", vec![8], record(7, 2, 2, 0)),
             ("raw32.fp32", "F32", vec![2, 2], floats(&[1.0; 4])),
             ("b32.record", "I64", vec![8], record(8, 2, 32, 0)),
-            (
-                "b32.checksum",
-                "U64",
-                vec![1],
-                sum_u64(&[&b32_fp8, &b32_e8]),
-            ),
+            sum_t("b32.checksum", &[&b32_fp8, &b32_e8]),
             ("b32.fp8", "U8", vec![2, 32], b32_fp8),
             ("b32.e8m0", "U8", vec![1, 1], b32_e8),
         ],
@@ -188,25 +214,18 @@ pub(crate) fn make_overlay_release(dir: &Path) {
         &dir.join("dense/exlr8-vocab.safetensors"),
         &[
             ("embed_tokens.record", "I64", vec![8], record(5, 2, 4, 1)),
-            (
-                "embed_tokens.checksum",
-                "U64",
-                vec![1],
-                sum_u64(&[&emb_fp8, &emb_s]),
-            ),
+            sum_t("embed_tokens.checksum", &[&emb_fp8, &emb_s]),
             ("embed_tokens.fp8", "U8", vec![2, 4], emb_fp8),
             ("embed_tokens.scale", "F32", vec![2], emb_s),
-            ("norm.weight", "BF16", vec![4], bf16_bytes(&[1.0; 4])),
+            bf16t("norm.weight", &[1.0; 4]),
         ],
     );
     write(
         &dir.join("dense/exlr8-extra-aux.safetensors"),
-        &[("aux.norm.weight", "F32", vec![2], floats(&[1.0, 2.0]))],
+        &[f32t("aux.norm.weight", &[1.0, 2.0])],
     );
     let base_json = r#"{"format":"exlr8-v4-manifest","name":"bit225","dense":{"0":{"q":3}}}"#;
-    let mpath = dir.join("manifests/exlr8-manifest-bit225.json");
-    std::fs::create_dir_all(mpath.parent().unwrap()).unwrap();
-    std::fs::write(mpath, base_json).unwrap();
+    write_manifest(dir, "bit225", base_json);
     let qh_json = r#"{"format":"exlr8-v4-manifest","name":"qh225","set_id":"s1","requires":{"trellis":["k3 pmcgx"]},"dense":{"0":{"q":3}}}"#;
     write_overlay(
         dir,
@@ -219,26 +238,15 @@ pub(crate) fn make_overlay_release(dir: &Path) {
             ("slices", "{}"),
         ],
         &[
-            (
-                "dense.L000.norm.weight",
-                "BF16",
-                vec![4],
-                bf16_bytes(&[2.0; 4]),
-            ),
-            ("dense.L000.tr.suh", "F16", vec![128], halves(&[1.0; 128])),
-            ("dense.L000.tr.svh", "F16", vec![128], halves(&[4.0; 128])),
-            ("dense.L000.q.k3.svh", "F16", vec![128], halves(&[1.5; 128])),
-            (
-                "dense.L000.i4.s4",
-                "F16",
-                vec![2, 2],
-                halves(&[1.0, 2.0, 4.0, 8.0]),
-            ),
-            (
+            bf16t("dense.L000.norm.weight", &[2.0; 4]),
+            f16t("dense.L000.tr.suh", &[128], &[1.0; 128]),
+            f16t("dense.L000.tr.svh", &[128], &[4.0; 128]),
+            f16t("dense.L000.q.k3.svh", &[128], &[1.5; 128]),
+            f16t("dense.L000.i4.s4", &[2, 2], &[1.0, 2.0, 4.0, 8.0]),
+            f16t(
                 "dense.L000.i4i.s4",
-                "F16",
-                vec![1, 2, 4],
-                halves(&[2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0]),
+                &[1, 2, 4],
+                &[2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0],
             ),
             (
                 "dense.L000.mx.e8m0",
@@ -247,27 +255,12 @@ pub(crate) fn make_overlay_release(dir: &Path) {
                 vec![127, 129, 128, 130],
             ),
             ("dense.L000.blk.scale", "F32", vec![1, 1], floats(&[1.5])),
-            ("dense.L000.row.scale", "F32", vec![2], floats(&[2.0, 4.0])),
+            f32t("dense.L000.row.scale", &[2.0, 4.0]),
             ("dense.L000.b32.e8m0", "U8", vec![1, 1], vec![128]),
-            ("vocab.norm.weight", "BF16", vec![4], bf16_bytes(&[3.0; 4])),
-            (
-                "vocab.embed_tokens.scale",
-                "F32",
-                vec![2],
-                floats(&[2.0, 4.0]),
-            ),
-            (
-                "extra.aux.aux.norm.weight",
-                "F32",
-                vec![2],
-                floats(&[9.0, 10.0]),
-            ),
-            (
-                "slices.tp2.k4.rank0.L000.chan",
-                "F16",
-                vec![4],
-                halves(&[1.0; 4]),
-            ),
+            bf16t("vocab.norm.weight", &[3.0; 4]),
+            f32t("vocab.embed_tokens.scale", &[2.0, 4.0]),
+            f32t("extra.aux.aux.norm.weight", &[9.0, 10.0]),
+            f16t("slices.tp2.k4.rank0.L000.chan", &[4], &[1.0; 4]),
         ],
     );
 }
