@@ -436,7 +436,7 @@ fn dtr_pre_source(t: &TrellisPreMma) -> Source {
         ]);
         defs.extend((t.ks > 1).then_some(("PRE_ONLY_SPLIT", 1)));
         defs.extend(k2.then_some(("PRE_ONLY_K2_GEN", 1)));
-        let k2_t = k2 && t.ks == 1 && matches!(bits, 3 | 4);
+        let k2_t = t.ks == 1;
         defs.extend(k2_t.then_some(("PRE_ONLY_TURNED", usize::from(t.turned))));
     }
     prefill_source_with(entry, defs)
@@ -451,6 +451,7 @@ dtr_mma_kernel! {
         rocm_needs: |_: &TrellisPreMma| rocm_needs(ROCM_SMEM_PRE, THREADS, true),
         cuda_smem: |t: &TrellisPreMma| match (t.tile, t.mx8) {
             (128, _) if t.bits > 8 => 45_056,
+            (64, false) if t.bits > 8 => 28_672,
             _ if t.bits > 8 => 40_960,
             (32, true) => 25_088,
             (32, false) if is_k2_form(t.bits, t.book) && matches!(t.bits, 3 | 4) => 24_576,

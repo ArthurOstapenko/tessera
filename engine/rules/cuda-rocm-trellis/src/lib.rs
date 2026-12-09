@@ -44,7 +44,14 @@ const DTR_SMEM: usize = 4096 * 4;
 const DTR_WIDE_SMEM: usize = (2048 + 3072) * 4;
 
 tessera_device::device_module!(pub(crate) trellis_source, pub(crate) trellis_source_with = Cuda("trellis.kernel", TRELLIS));
-tessera_device::device_module!(pub(crate) prefill_source, pub(crate) prefill_source_with = Cuda("prefill.kernel", PREFILL));
+tessera_device::device_module!(
+    pub(crate) prefill_source,
+    pub(crate) prefill_source_with = Cuda(
+        "prefill.kernel",
+        PREFILL,
+        &[("prefill_wide.cuh", include_str!("prefill_wide.cuh"))]
+    )
+);
 
 /// Split groups a matmul of 16 rows or fewer targets.
 pub(crate) const TARGET_GROUPS: usize = 288;
