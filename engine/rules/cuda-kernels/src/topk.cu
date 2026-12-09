@@ -414,13 +414,69 @@ extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_FILTER_GROUPS) void t
 }
 
 struct TopkFinishSmem {
-    u32 pool_idx[TOPK_MAX_K];
-    u32 pool_key[TOPK_MAX_K];
+    u64 pool_kv[TOPK_MAX_K];
     u32 hist[TOPK_BINS];
     u32 t_sum[TOPK_THREADS];
     u32 w_sum[TOPK_WARPS];
     u32 prefix, mask, need, strict_min, thresh, need_eq, done;
 };
+
+static __device__ __forceinline__ u64 topk_pack(u32 key, u32 idx) {
+    return (u64(key) << 32u) | u64(~idx);
+}
+
+static __device__ __forceinline__ void topk_cswap64(u64& a, u64& b, bool desc) {
+    u64 lo = (a < b) ? a : b;
+    u64 hi = (a < b) ? b : a;
+    a = desc ? hi : lo;
+    b = desc ? lo : hi;
+}
+
+static __device__ __forceinline__ void topk_merge8(u64 v[8], bool desc) {
+#pragma unroll
+    for (u32 i = 0u; i < 4u; i++) topk_cswap64(v[i], v[i + 4u], desc);
+#pragma unroll
+    for (u32 i = 0u; i < 2u; i++) {
+        topk_cswap64(v[i], v[i + 2u], desc);
+        topk_cswap64(v[i + 4u], v[i + 6u], desc);
+    }
+#pragma unroll
+    for (u32 i = 0u; i < 8u; i += 2u) topk_cswap64(v[i], v[i + 1u], desc);
+}
+
+static __device__ __forceinline__ void topk_sort8(u64 v[8], bool desc) {
+    topk_cswap64(v[0], v[1], true); topk_cswap64(v[2], v[3], false);
+    topk_cswap64(v[4], v[5], true); topk_cswap64(v[6], v[7], false);
+    topk_cswap64(v[0], v[2], true); topk_cswap64(v[1], v[3], true);
+    topk_cswap64(v[0], v[1], true); topk_cswap64(v[2], v[3], true);
+    topk_cswap64(v[4], v[6], false); topk_cswap64(v[5], v[7], false);
+    topk_cswap64(v[4], v[5], false); topk_cswap64(v[6], v[7], false);
+    topk_merge8(v, desc);
+}
+
+template <u32 MAX_ST>
+static __device__ __forceinline__ void topk_warp_merge64(u64& v, u32 lane, bool dir) {
+#pragma unroll
+    for (u32 st = MAX_ST; st > 0u; st >>= 1u) {
+        u64 o = __shfl_xor_sync(0xffffffffu, v, st);
+        bool want_hi = dir ^ ((lane & st) != 0u);
+        v = want_hi ? ((o > v) ? o : v) : ((o < v) ? o : v);
+    }
+}
+
+template <u32 MAX_ST>
+static __device__ __forceinline__ void topk_merge256_local(u64 v[8], u32 lane, bool desc) {
+#pragma unroll
+    for (u32 st = MAX_ST; st > 0u; st >>= 1u) {
+        bool want_hi = desc ^ ((lane & st) != 0u);
+#pragma unroll
+        for (u32 q = 0u; q < 8u; q++) {
+            u64 o = __shfl_xor_sync(0xffffffffu, v[q], st);
+            v[q] = want_hi ? ((o > v[q]) ? o : v[q]) : ((o < v[q]) ? o : v[q]);
+        }
+    }
+    topk_merge8(v, desc);
+}
 
 static __device__ __forceinline__ void topk_hist_reduce(TopkFinishSmem& sm, u32 tid, u32 shift, u32 bmask) {
     u32 fin = 0u, b = 0u, c = 0u, rem = 0u, above = 0u;
@@ -437,105 +493,143 @@ static __device__ __forceinline__ void topk_hist_reduce(TopkFinishSmem& sm, u32 
     prim::block_sync();
 }
 
-static __device__ __forceinline__ void topk_warp_merge(
-    u32& key, u32& idx, u32 lane, u32 max_st, bool dir) {
+static __device__ __forceinline__ void topk_store_256(
+    u64* pool_kv, u32 base, u32 lane, const u64 v[8], bool final_pass) {
+    if (final_pass) {
 #pragma unroll
-    for (u32 st = max_st; st > 0u; st >>= 1u) {
-        u32 o_key = __shfl_xor_sync(0xffffffffu, key, st);
-        u32 o_idx = __shfl_xor_sync(0xffffffffu, idx, st);
-        bool want_best = dir ^ ((lane & st) != 0u);
-        bool o_better = (o_key > key) || (o_key == key && o_idx < idx);
-        bool me_better = (key > o_key) || (key == o_key && idx < o_idx);
-        if (want_best ? o_better : me_better) {
-            key = o_key;
-            idx = o_idx;
-        }
+        for (u32 q = 0u; q < 8u; q++) pool_kv[base + lane * 8u + q] = v[q];
+    } else {
+#pragma unroll
+        for (u32 q = 0u; q < 8u; q++) pool_kv[base + q * 32u + lane] = v[q];
     }
-}
-
-static __device__ __forceinline__ void topk_cswap(u32& k0, u32& i0, u32& k1, u32& i1, bool desc) {
-    bool b1 = (k1 > k0) || (k1 == k0 && i1 < i0);
-    if (desc ? b1 : !b1) { u32 tk = k0; k0 = k1; k1 = tk; u32 ti = i0; i0 = i1; i1 = ti; }
-}
-
-static __device__ __forceinline__ void topk_warp_merge128(u32 k[4], u32 idx[4], u32 lane, bool desc) {
-    topk_cswap(k[0], idx[0], k[2], idx[2], desc); topk_cswap(k[1], idx[1], k[3], idx[3], desc);
-    topk_cswap(k[0], idx[0], k[1], idx[1], desc); topk_cswap(k[2], idx[2], k[3], idx[3], desc);
-#pragma unroll
-    for (u32 q = 0u; q < 4u; q++) topk_warp_merge(k[q], idx[q], lane, 16u, desc);
-}
-
-static __device__ __forceinline__ void topk_warp_step128(
-    u32* pi, u32* pk, u32 cap, u32 warp, u32 lane, u32 size, bool init) {
-    for (u32 base = warp * 128u; base < cap; base += TOPK_WARPS * 128u) {
-        u32 k[4], idx[4];
-#pragma unroll
-        for (u32 q = 0u; q < 4u; q++) { u32 p = base + q * 32u + lane; k[q] = pk[p]; idx[q] = pi[p]; }
-        if (init) {
-#pragma unroll
-            for (u32 q = 0u; q < 4u; q++) {
-#pragma unroll
-                for (u32 sz = 2u; sz <= 16u; sz <<= 1u) topk_warp_merge(k[q], idx[q], lane, sz >> 1u, (lane & sz) == 0u);
-                topk_warp_merge(k[q], idx[q], lane, 16u, (q & 1u) == 0u);
-            }
-            topk_cswap(k[0], idx[0], k[1], idx[1], true); topk_cswap(k[2], idx[2], k[3], idx[3], false);
-            topk_warp_merge(k[0], idx[0], lane, 16u, true); topk_warp_merge(k[1], idx[1], lane, 16u, true);
-            topk_warp_merge(k[2], idx[2], lane, 16u, false); topk_warp_merge(k[3], idx[3], lane, 16u, false);
-        }
-        topk_warp_merge128(k, idx, lane, (base & size) == 0u);
-#pragma unroll
-        for (u32 q = 0u; q < 4u; q++) { u32 p = base + q * 32u + lane; pk[p] = k[q]; pi[p] = idx[q]; }
-    }
-    prim::block_sync();
 }
 
 static __device__ __forceinline__ void topk_bitonic_sort(
-    u32* pool_idx, u32* pool_key, u32 count, u32 width, u32 tid) {
-    if (count == 0u) return;
+    u64* pool_kv, u32 count, u32 width, u32 tid) {
+    if (count <= 1u) return;
     u32 cap = 32u;
     while (cap < count) cap <<= 1u;
-    for (u32 p = count + tid; p < cap; p += TOPK_THREADS) { pool_idx[p] = width; pool_key[p] = 0u; }
+    u64 pad = topk_pack(0u, width);
+    for (u32 p = count + tid; p < cap; p += TOPK_THREADS) pool_kv[p] = pad;
     prim::block_sync();
 
     u32 lane = tid & 31u, warp = tid >> 5u;
-    if (cap >= 128u) {
-        topk_warp_step128(pool_idx, pool_key, cap, warp, lane, 128u, true);
+    if (cap >= 256u) {
+        constexpr u32 wstep = TOPK_WARPS * 256u;
+        constexpr bool fuse256 =
+            ((wstep & (wstep - 1u)) == 0u) && (TOPK_MAX_K <= wstep) && (TOPK_ROW_EQ_MAX <= wstep);
+        for (u32 base = warp * 256u; base < cap; base += wstep) {
+            u64 v[8];
+#pragma unroll
+            for (u32 q = 0u; q < 8u; q++) v[q] = pool_kv[base + q * 32u + lane];
+            topk_sort8(v, (lane & 1u) == 0u);
+            topk_merge256_local<1u>(v, lane, (lane & 2u) == 0u);
+            topk_merge256_local<2u>(v, lane, (lane & 4u) == 0u);
+            topk_merge256_local<4u>(v, lane, (lane & 8u) == 0u);
+            topk_merge256_local<8u>(v, lane, (lane & 16u) == 0u);
+            topk_merge256_local<16u>(v, lane, (base & 256u) == 0u);
+            topk_store_256(pool_kv, base, lane, v, cap == 256u);
+        }
+        prim::block_sync();
+        if (cap == 256u) return;
         u32 pairs = cap >> 1u;
-        for (u32 size = 256u; size <= cap; size <<= 1u) {
-            for (u32 stride = size >> 1u; stride >= 128u; stride >>= 1u) {
+        constexpr u32 min_stride = fuse256 ? 512u : 256u;
+        for (u32 size = 512u; size <= cap; size <<= 1u) {
+            for (u32 stride = size >> 1u; stride >= min_stride; stride >>= 1u) {
                 u32 mask = stride - 1u;
                 for (u32 pair = tid; pair < pairs; pair += TOPK_THREADS) {
                     u32 p = ((pair & ~mask) << 1u) | (pair & mask), q = p + stride;
-                    u32 ip = pool_idx[p], iq = pool_idx[q], kp = pool_key[p], kq = pool_key[q];
-                    if (((p & size) == 0u) ? ((kq > kp) || (kq == kp && iq < ip)) : !((kq > kp) || (kq == kp && iq < ip))) {
-                        pool_idx[p] = iq; pool_idx[q] = ip; pool_key[p] = kq; pool_key[q] = kp;
-                    }
+                    u64 vp = pool_kv[p], vq = pool_kv[q];
+                    bool desc = (p & size) == 0u;
+                    u64 lo = (vp < vq) ? vp : vq;
+                    u64 hi = (vp < vq) ? vq : vp;
+                    pool_kv[p] = desc ? hi : lo;
+                    pool_kv[q] = desc ? lo : hi;
                 }
                 prim::block_sync();
             }
-            topk_warp_step128(pool_idx, pool_key, cap, warp, lane, size, false);
+            if constexpr (fuse256) {
+                u32 base = warp * 256u;
+                u64 v[8];
+                if (base < cap) {
+                    u32 partner = (warp ^ 1u) * 256u;
+                    bool desc = (base & size) == 0u;
+                    bool want_hi = desc ^ ((warp & 1u) != 0u);
+#pragma unroll
+                    for (u32 q = 0u; q < 8u; q++) {
+                        u32 off = q * 32u + lane;
+                        u64 a = pool_kv[base + off], b = pool_kv[partner + off];
+                        v[q] = want_hi ? ((b > a) ? b : a) : ((b < a) ? b : a);
+                    }
+                    topk_merge256_local<16u>(v, lane, desc);
+                }
+                prim::block_sync();
+                if (base < cap) topk_store_256(pool_kv, base, lane, v, size == cap);
+                prim::block_sync();
+            } else {
+                for (u32 base = warp * 256u; base < cap; base += wstep) {
+                    u64 v[8];
+#pragma unroll
+                    for (u32 q = 0u; q < 8u; q++) v[q] = pool_kv[base + q * 32u + lane];
+                    topk_merge256_local<16u>(v, lane, (base & size) == 0u);
+                    topk_store_256(pool_kv, base, lane, v, size == cap);
+                }
+                prim::block_sync();
+            }
         }
         return;
     }
 
-    for (u32 base = (tid & ~31u); base < cap; base += TOPK_THREADS) {
-        u32 p = base + lane, key = pool_key[p], idx = pool_idx[p];
+    if (cap == 128u) {
+        if (warp == 0u) {
+            u64 v[4];
 #pragma unroll
-        for (u32 sz = 2u; sz <= 32u; sz <<= 1u) topk_warp_merge(key, idx, lane, sz >> 1u, (p & sz) == 0u);
-        pool_key[p] = key; pool_idx[p] = idx;
+            for (u32 q = 0u; q < 4u; q++) v[q] = pool_kv[q * 32u + lane];
+#pragma unroll
+            for (u32 q = 0u; q < 4u; q++) {
+                topk_warp_merge64<1u>(v[q], lane, (lane & 2u) == 0u);
+                topk_warp_merge64<2u>(v[q], lane, (lane & 4u) == 0u);
+                topk_warp_merge64<4u>(v[q], lane, (lane & 8u) == 0u);
+                topk_warp_merge64<8u>(v[q], lane, (lane & 16u) == 0u);
+                topk_warp_merge64<16u>(v[q], lane, (q & 1u) == 0u);
+            }
+            topk_cswap64(v[0], v[1], true); topk_cswap64(v[2], v[3], false);
+            topk_warp_merge64<16u>(v[0], lane, true); topk_warp_merge64<16u>(v[1], lane, true);
+            topk_warp_merge64<16u>(v[2], lane, false); topk_warp_merge64<16u>(v[3], lane, false);
+            topk_cswap64(v[0], v[2], true); topk_cswap64(v[1], v[3], true);
+            topk_cswap64(v[0], v[1], true); topk_cswap64(v[2], v[3], true);
+#pragma unroll
+            for (u32 q = 0u; q < 4u; q++) {
+                topk_warp_merge64<16u>(v[q], lane, true);
+                pool_kv[q * 32u + lane] = v[q];
+            }
+        }
+        prim::block_sync();
+        return;
+    }
+
+    for (u32 base = (tid & ~31u); base < cap; base += TOPK_THREADS) {
+        u32 p = base + lane;
+        u64 v = pool_kv[p];
+        topk_warp_merge64<1u>(v, lane, (p & 2u) == 0u);
+        topk_warp_merge64<2u>(v, lane, (p & 4u) == 0u);
+        topk_warp_merge64<4u>(v, lane, (p & 8u) == 0u);
+        topk_warp_merge64<8u>(v, lane, (p & 16u) == 0u);
+        topk_warp_merge64<16u>(v, lane, (p & 32u) == 0u);
+        pool_kv[p] = v;
     }
     prim::block_sync();
     if (cap == 64u) {
         if (tid < 32u) {
-            u32 kp = pool_key[tid], ip = pool_idx[tid], kq = pool_key[tid + 32u], iq = pool_idx[tid + 32u];
-            topk_cswap(kp, ip, kq, iq, true);
-            pool_key[tid] = kp; pool_idx[tid] = ip; pool_key[tid + 32u] = kq; pool_idx[tid + 32u] = iq;
+            u64 vp = pool_kv[tid], vq = pool_kv[tid + 32u];
+            topk_cswap64(vp, vq, true);
+            pool_kv[tid] = vp; pool_kv[tid + 32u] = vq;
         }
         prim::block_sync();
         if (tid < 64u) {
-            u32 key = pool_key[tid], idx = pool_idx[tid];
-            topk_warp_merge(key, idx, lane, 16u, true);
-            pool_key[tid] = key; pool_idx[tid] = idx;
+            u64 v = pool_kv[tid];
+            topk_warp_merge64<16u>(v, lane, true);
+            pool_kv[tid] = v;
         }
         prim::block_sync();
     }
@@ -566,8 +660,7 @@ extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_FINISH_GROUPS) void t
     u32* out_row = out + u64(row) * k;
 
     for (u32 p = tid; p < gt_count; p += TOPK_THREADS) {
-        sm.pool_idx[p] = gt_idx[p];
-        sm.pool_key[p] = gt_key[p];
+        sm.pool_kv[p] = topk_pack(gt_key[p], gt_idx[p]);
     }
     prim::block_sync();
 
@@ -584,8 +677,7 @@ extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_FINISH_GROUPS) void t
         bool all_b0_tied = (g_min == g_max) && (g_min != 0xffffffffu);
         if (total_b0 <= want && total_b0 <= TOPK_CAND_CAP) {
             for (u32 p = tid; p < total_b0; p += TOPK_THREADS) {
-                sm.pool_idx[gt_count + p] = eq_idx[p];
-                sm.pool_key[gt_count + p] = eq_key[p];
+                sm.pool_kv[gt_count + p] = topk_pack(eq_key[p], eq_idx[p]);
             }
             above = gt_count + total_b0;
             prim::block_sync();
@@ -674,7 +766,7 @@ extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_FINISH_GROUPS) void t
                     u32 key = keys[j];
                     if (key == 0u) continue;
                     if (key >= smin) {
-                        if (pos_gt < k) { sm.pool_idx[pos_gt] = idxs[j]; sm.pool_key[pos_gt] = key; }
+                        if (pos_gt < k) sm.pool_kv[pos_gt] = topk_pack(key, idxs[j]);
                         pos_gt += 1u;
                     } else if (need_eq > 0u && key == th) {
                         if (pos_eq < need_eq) out_row[eq_base + pos_eq] = first + idxs[j];
@@ -689,8 +781,8 @@ extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_FINISH_GROUPS) void t
         }
     }
 
-    topk_bitonic_sort(sm.pool_idx, sm.pool_key, above, width, tid);
-    for (u32 p = tid; p < above; p += TOPK_THREADS) out_row[p] = first + sm.pool_idx[p];
+    topk_bitonic_sort(sm.pool_kv, above, width, tid);
+    for (u32 p = tid; p < above; p += TOPK_THREADS) out_row[p] = first + (~u32(sm.pool_kv[p]));
     if (need_eq == 0u) {
         for (u32 p = above + tid; p < k; p += TOPK_THREADS) out_row[p] = whole;
     }
@@ -700,10 +792,7 @@ extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_FINISH_GROUPS) void t
 
 struct TopkRowSmem {
     union {
-        struct {
-            u32 idx[TOPK_ROW_BUF];
-            u32 key[TOPK_ROW_BUF];
-        } buf;
+        u64 kv[TOPK_ROW_BUF];
         u32 hist[TOPK_BINS];
     };
     u32 t_sum[TOPK_THREADS];
@@ -809,15 +898,15 @@ extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_ROW_GROUPS) void tess
             if (mode == 3u) {
                 u32 kh = key >> eq_shift;
                 if (kh > pfx_hi) {
-                    if (pos_gt < k) { sm.buf.idx[pos_gt] = idx; sm.buf.key[pos_gt] = key; }
+                    if (pos_gt < k) sm.kv[pos_gt] = topk_pack(key, idx);
                     pos_gt += 1u;
                 } else if (kh == pfx_hi) {
-                    if (pos_eq < eq_count) { sm.buf.idx[eq_off + pos_eq] = idx; sm.buf.key[eq_off + pos_eq] = key; }
+                    if (pos_eq < eq_count) sm.kv[eq_off + pos_eq] = topk_pack(key, idx);
                     pos_eq += 1u;
                 }
             } else {
                 if (key >= smin) {
-                    if (pos_gt < k) { sm.buf.idx[pos_gt] = idx; sm.buf.key[pos_gt] = key; }
+                    if (pos_gt < k) sm.kv[pos_gt] = topk_pack(key, idx);
                     pos_gt += 1u;
                 } else if (need_eq > 0u && key == th) {
                     if (pos_eq < need_eq) out_row[eq_base + pos_eq] = first + idx;
@@ -832,19 +921,16 @@ extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_ROW_GROUPS) void tess
 
     u32 above = run_gt;
     if (above > 0u) {
-        topk_bitonic_sort(sm.buf.idx, sm.buf.key, above, width, tid);
-        for (u32 p = tid; p < above; p += TOPK_THREADS) out_row[p] = first + sm.buf.idx[p];
+        topk_bitonic_sort(sm.kv, above, width, tid);
+        for (u32 p = tid; p < above; p += TOPK_THREADS) out_row[p] = first + (~u32(sm.kv[p]));
         if (mode == 3u) prim::block_sync();
     }
     if (mode == 3u) {
-        for (u32 p = tid; p < eq_count; p += TOPK_THREADS) {
-            sm.buf.idx[p] = sm.buf.idx[eq_off + p];
-            sm.buf.key[p] = sm.buf.key[eq_off + p];
-        }
+        for (u32 p = tid; p < eq_count; p += TOPK_THREADS) sm.kv[p] = sm.kv[eq_off + p];
         prim::block_sync();
-        topk_bitonic_sort(sm.buf.idx, sm.buf.key, eq_count, width, tid);
+        topk_bitonic_sort(sm.kv, eq_count, width, tid);
         u32 want = k - above;
-        for (u32 p = tid; p < want; p += TOPK_THREADS) out_row[above + p] = first + sm.buf.idx[p];
+        for (u32 p = tid; p < want; p += TOPK_THREADS) out_row[above + p] = first + (~u32(sm.kv[p]));
     } else if (mode == 1u) {
         for (u32 p = above + tid; p < k; p += TOPK_THREADS) out_row[p] = whole;
     }
