@@ -7,7 +7,7 @@ use tessera_metal_kernels as _;
 use tessera_graph::DimName::{Hidden, Rows};
 use tessera_graph::{Act, DType, Dim, DimName, EntryKind, Graph, Role, TensorType};
 use tessera_interp::{Tensor, run};
-use tessera_lower::form::BF16_FORM;
+use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Device, Pins, Source, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
@@ -186,5 +186,165 @@ fn hc_mix_parity() {
             let off = max_abs_diff(g_t.floats().unwrap(), w_t.floats().unwrap());
             assert!(off < 5e-4, "out[{i}] {rows}x{hidden}x{rank}: off {off:e}");
         }
+    }
+}
+
+const PROJ: DimName = DimName::named("Proj");
+const SCALES: DimName = DimName::named("Scales");
+
+fn fill_scaled(shape: Vec<usize>, rng: &mut Noise, scale: f32) -> Tensor {
+    let n: usize = shape.iter().product();
+    Tensor::f32(shape, (0..n).map(|_| rng.draw() * scale).collect())
+}
+
+fn sinkhorn_graph(iters: usize, eps: f32) -> Graph {
+    let m = Model::new(vec![Dim::bounded(Rows, 64), Dim::fixed(HC, 4)]);
+    let ty = TensorType::new([Rows, HC, HC], DType::F32);
+    let [x] = m.entry(EntryKind::Forward, [port(ty)]);
+    let swap = [0u32, 2, 1];
+    let mut comb = x.softmax().shift(eps);
+    comb = comb.permute(&swap).unit_sum();
+    for _ in 1..iters {
+        comb = comb.permute(&swap).unit_sum();
+        comb = comb.permute(&swap).unit_sum();
+    }
+    m.finish([(Role::Logits, &comb)])
+}
+
+fn post_mix_graph(dim: u64) -> Graph {
+    let m = Model::new(vec![
+        Dim::bounded(Rows, 64),
+        Dim::fixed(HC, 4),
+        Dim::fixed(Hidden, dim),
+    ]);
+    let [hyper, y, post, comb_t] = m.entry(
+        EntryKind::Forward,
+        [
+            port(TensorType::new([Rows, HC, Hidden], DType::F32)),
+            port(TensorType::new([Rows, Hidden], DType::F32)),
+            port(TensorType::new([Rows, HC], DType::F32)),
+            port(TensorType::new([Rows, HC, HC], DType::F32)),
+        ],
+    );
+    let mixed = comb_t.matmul_rows(&hyper.permute(&[0, 2, 1]));
+    let scaled_y = y
+        .reshape(vec![Rows.into(), 1u64.into(), Hidden.into()])
+        .expand(1, HC)
+        .mul(
+            &post
+                .reshape(vec![Rows.into(), HC.into(), 1u64.into()])
+                .expand(2, Hidden),
+        );
+    let out = mixed.add(&scaled_y);
+    m.finish([(Role::Logits, &out)])
+}
+
+fn scale_bias_graph() -> Graph {
+    let m = Model::new(vec![
+        Dim::bounded(Rows, 64),
+        Dim::fixed(PROJ, 24),
+        Dim::fixed(SCALES, 3),
+    ]);
+    let [proj, scale, base] = m.entry(
+        EntryKind::Forward,
+        [
+            port(TensorType::new([Rows, PROJ], DType::F32)),
+            port(TensorType::new([SCALES], DType::F32)),
+            port(TensorType::new([PROJ], DType::F32)),
+        ],
+    );
+    let s0 = scale.slice(0, 0u64, 1u64).expand(0, 4u64);
+    let s1 = scale.slice(0, 1u64, 1u64).expand(0, 4u64);
+    let s2 = scale.slice(0, 2u64, 1u64).expand(0, 16u64);
+    let full_s = s0
+        .concat(&s1)
+        .concat(&s2)
+        .reshape(vec![1u64.into(), PROJ.into()])
+        .expand(0, Rows);
+    let full_b = base.reshape(vec![1u64.into(), PROJ.into()]).expand(0, Rows);
+    let out = proj.mul(&full_s).add(&full_b);
+    m.finish([(Role::Logits, &out)])
+}
+
+fn run_mhc(g: &Graph, inputs: &[Tensor], rows: usize, bf16: bool, want: &str, tol: f32) {
+    let Some(settings) = runs()
+        .into_iter()
+        .find(|s| Device::guess(s).platform.backend == "metal")
+    else {
+        return;
+    };
+    let form = if bf16 { BF16_FORM } else { F32_FORM };
+    let dev = Device::guess(&settings).pinned(Pins::all(form));
+    let plan = lower(g, 0, &[(Rows, rows as u64)], &dev).expect("lower mhc");
+    let entries = plan_entries(&plan);
+    assert!(entries.contains(&want), "expected {want}, got {entries:?}");
+    let ref_inputs: Vec<Tensor> = if bf16 {
+        inputs.iter().map(bf16_rt).collect()
+    } else {
+        inputs.to_vec()
+    };
+    let cpu = run(g, &[], 0, &ref_inputs)
+        .expect("cpu ref")
+        .pop()
+        .expect("out");
+    let mut runner = open(plan, &settings).expect("open metal");
+    let views: Vec<_> = ref_inputs.iter().map(Tensor::view).collect();
+    let gpu = runner
+        .run(&views)
+        .expect("run metal mhc")
+        .pop()
+        .expect("output");
+    let diff = max_abs_diff(gpu.floats().unwrap(), cpu.floats().unwrap());
+    assert!(
+        diff <= tol,
+        "{want} bf16={bf16} rows={rows}: max_abs_diff={diff} > {tol}"
+    );
+}
+
+#[test]
+fn mhc_sinkhorn_parity() {
+    let mut rng = Noise(0x51A0_0001);
+    for &(iters, rows, bf16) in &[
+        (4usize, 1usize, false),
+        (20, 1, false),
+        (20, 1, true),
+        (20, 7, true),
+        (20, 32, true),
+    ] {
+        let g = sinkhorn_graph(iters, 1e-6);
+        let x = fill_scaled(vec![rows, 4, 4], &mut rng, 1.5);
+        let tol = if bf16 { 5e-3 } else { 1e-5 };
+        run_mhc(&g, &[x], rows, bf16, "metal_mhc_sinkhorn", tol);
+    }
+}
+
+#[test]
+fn mhc_post_mix_parity() {
+    let mut rng = Noise(0x51A0_0002);
+    for &(rows, dim, bf16) in &[(1usize, 64usize, false), (1, 4096, true), (8, 4096, true)] {
+        let g = post_mix_graph(dim as u64);
+        let inputs = vec![
+            fill_scaled(vec![rows, 4, dim], &mut rng, 0.5),
+            fill_scaled(vec![rows, dim], &mut rng, 0.5),
+            fill_scaled(vec![rows, 4], &mut rng, 0.5),
+            fill_scaled(vec![rows, 4, 4], &mut rng, 0.25),
+        ];
+        let tol = if bf16 { 2e-2 } else { 1e-5 };
+        run_mhc(&g, &inputs, rows, bf16, "metal_mhc_post_mix", tol);
+    }
+}
+
+#[test]
+fn mhc_scale_bias_parity() {
+    let mut rng = Noise(0x51A0_0003);
+    for &(rows, bf16) in &[(1usize, false), (1, true), (17, true)] {
+        let g = scale_bias_graph();
+        let inputs = vec![
+            fill_scaled(vec![rows, 24], &mut rng, 0.5),
+            fill_scaled(vec![3], &mut rng, 0.5),
+            fill_scaled(vec![24], &mut rng, 0.5),
+        ];
+        let tol = if bf16 { 1e-2 } else { 1e-5 };
+        run_mhc(&g, &inputs, rows, bf16, "metal_mhc_scale_bias", tol);
     }
 }
