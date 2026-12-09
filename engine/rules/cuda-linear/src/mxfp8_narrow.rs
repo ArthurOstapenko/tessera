@@ -14,8 +14,6 @@ use tessera_lower::{
 };
 
 pub(crate) const SRC: &str = include_str!("mxfp8_narrow.cu");
-const MAX_NARROW_N: usize = 512;
-const MIN_NARROW_K: usize = 2048;
 const MIN_MULTI_N: usize = 512;
 
 tessera_device::device_module!(
@@ -29,8 +27,11 @@ tessera_registry::knob_table! {
     min_blocks = 2, knob 1..=8;
     load_hint, knob 0..=2, unset;
     unroll = 8, knob 1..=8;
-    max_narrow_n = MAX_NARROW_N, knob 0..=8192;
-    min_narrow_k = MIN_NARROW_K, knob 256..=16384;
+    max_narrow_n = 512, knob 0..=8192;
+    min_narrow_k = 2048, knob 256..=16384;
+    wide_narrow_max_n = 0, knob 0..=8192;
+    wide_narrow_max_n = 1536, chip "sm_121";
+    wide_narrow_min_k = 5120, knob 256..=16384;
 }
 
 tessera_registry::knob_table! {
@@ -204,18 +205,18 @@ fn propose_narrow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let y_bf16 = plain_bf16(writable(tree.node(at).form))?;
     let (mat, mode, ep_a, ep_b) = gemv_epilogue(tree, at)?;
     let s = match_matmul(tree, mat, "mxfp8", 256)?;
-    let tune = NarrowTune::at(
-        &tree.knobs,
-        Target {
-            rows: 1,
-            chip: &tree.chip,
-        },
-    );
-    if s.m != 1
-        || s.n == 0
-        || s.n > tune.max_narrow_n().min(i32::MAX as usize)
-        || s.k < tune.min_narrow_k()
-    {
+    let tgt = Target {
+        rows: 1,
+        chip: &tree.chip,
+    };
+    let (tune, has) = (NarrowTune::at(&tree.knobs, tgt), |nm| {
+        tree.knobs.at("mxfp8_narrow", nm, &tgt).is_some()
+    });
+    let wide_n = [tune.wide_narrow_max_n(), 0]
+        [usize::from(has("max_narrow_n") && !has("wide_narrow_max_n"))];
+    let fits = (s.n <= tune.max_narrow_n().min(i32::MAX as usize) && s.k >= tune.min_narrow_k())
+        || (s.n <= wide_n.min(i32::MAX as usize) && s.k >= tune.wide_narrow_min_k());
+    if s.m != 1 || s.n == 0 || !fits {
         return None;
     }
     check_bounds(1, s.n, s.k)?;

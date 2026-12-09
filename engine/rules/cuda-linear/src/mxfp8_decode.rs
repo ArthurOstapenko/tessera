@@ -17,10 +17,6 @@ use tessera_lower::{
 pub(crate) const SRC: &str = include_str!("mxfp8_decode.cu");
 const WIDE_WARPS: usize = 4;
 const SMEM_U32_PER_WARP: usize = 136;
-const NARROW_MAX_N: usize = 512;
-const NARROW_MIN_K: usize = 2048;
-const NARROW8_MAX_N: usize = 512;
-const NARROW8_MIN_K: usize = 4096;
 
 pub(crate) const MAX_M: usize = 4;
 pub(crate) const MAX_N: usize = (u32::MAX as usize) - 16;
@@ -35,8 +31,12 @@ tessera_registry::knob_table! {
     kernel "cuda_mxfp8_decode" as DecodeTune;
     evict, knob 0..=1, unset;
     wide_warps = WIDE_WARPS, knob 1..=8;
-    narrow_max_n = NARROW_MAX_N, knob 0..=8192;
-    narrow_min_k = NARROW_MIN_K, knob 256..=16384;
+    narrow_max_n = 512, knob 0..=8192;
+    narrow_max_n = 768, chip "sm_121";
+    narrow_min_k = 2048, knob 256..=16384;
+    narrow8_max_n = 512, knob 0..=8192;
+    narrow8_max_n = 1536, chip "sm_121";
+    narrow8_min_k = 4096, knob 256..=16384;
     wide_m1_min_blocks, knob 1..=12, unset;
     wide_mn_min_blocks, knob 1..=7, unset;
     nar4_min_blocks, knob 1..=8, unset;
@@ -241,9 +241,9 @@ fn dec_load(k: &CudaMxfp8Decode, _: usize) -> Option<Load> {
 }
 
 fn has_blocking_knobs(tree: &Tree, m: usize) -> bool {
-    let (k, g) = (
-        &tree.knobs,
-        [
+    let k = &tree.knobs;
+    if m == 1 {
+        let g = [
             "warps",
             "narrow_max_n",
             "narrow_warps",
@@ -251,22 +251,12 @@ fn has_blocking_knobs(tree: &Tree, m: usize) -> bool {
             "load_hint",
             "unroll",
             "min_blocks",
-        ],
-    );
-    if m == 1 {
+        ];
         return g.iter().any(|n| k.get("fast_gemv_mxfp8", n).is_some());
     }
     ["splits", "min_blocks", "wide_rows", "target_groups"]
         .iter()
         .any(|n| k.get("fast_mm_mxfp8", n).is_some() || k.get("fast_mm_mxfp8_sk", n).is_some())
-}
-
-fn dec_tune<'a>(tree: &'a Tree<'_>, m: usize) -> DecodeTune<'a> {
-    let t = Target {
-        rows: m as u64,
-        chip: &tree.chip,
-    };
-    DecodeTune::at(&tree.knobs, t)
 }
 
 fn clamp_blk(v: Option<usize>, cap: usize, w: usize) -> Option<u32> {
@@ -331,22 +321,33 @@ fn draft_mm(
     Some(vec![Draft::new(kernel, reads, base.m * base.n)])
 }
 
-fn propose_wide(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+fn propose_mode<const NARROW: bool>(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (site, epi) = match_cuda_site(tree, at, pick_mm_site)?;
-    let (s, tune) = (&site.0, dec_tune(tree, site.0.m));
-    let narrow = s.m > 1 && s.n <= tune.narrow_max_n() && s.k >= tune.narrow_min_k();
-    (!(s.m == 1 && epi.mode != 0) && !narrow)
-        .then(|| draft_mm(tree, at, site, epi, DecKind::Wide, tune))?
+    let (m, n, k) = (site.0.m, site.0.n, site.0.k);
+    let t = Target {
+        rows: m as u64,
+        chip: &tree.chip,
+    };
+    let (tune, has) = (DecodeTune::at(&tree.knobs, t), |nm| {
+        tree.knobs.at("cuda_mxfp8_decode", nm, &t).is_some()
+    });
+    let max_n = tune.narrow_max_n();
+    let n8 =
+        [tune.narrow8_max_n(), max_n][usize::from(has("narrow_max_n") && !has("narrow8_max_n"))];
+    let nk = if m < 2 || k < tune.narrow_min_k() {
+        None
+    } else if n <= n8 && k >= tune.narrow8_min_k() {
+        Some(DecKind::Nar8)
+    } else {
+        (n <= max_n).then_some(DecKind::Nar4)
+    };
+    let kind = if NARROW {
+        nk?
+    } else {
+        (!(m == 1 && epi.mode != 0) && nk.is_none()).then_some(DecKind::Wide)?
+    };
+    draft_mm(tree, at, site, epi, kind, tune)
 }
 
-fn propose_narrow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (site, epi) = match_cuda_site(tree, at, pick_mm_site)?;
-    let (s, tune) = (&site.0, dec_tune(tree, site.0.m));
-    let narrow = s.m >= 2 && s.n <= tune.narrow_max_n() && s.k >= tune.narrow_min_k();
-    let kind =
-        [DecKind::Nar4, DecKind::Nar8][usize::from(s.n <= NARROW8_MAX_N && s.k >= NARROW8_MIN_K)];
-    narrow.then(|| draft_mm(tree, at, site, epi, kind, tune))?
-}
-
-cuda_rule!("cuda_mxfp8_decode", propose_wide);
-cuda_rule!("cuda_mxfp8_decode_narrow", propose_narrow);
+cuda_rule!("cuda_mxfp8_decode", propose_mode::<false>);
+cuda_rule!("cuda_mxfp8_decode_narrow", propose_mode::<true>);

@@ -25,7 +25,7 @@
 #endif
 #define MXD_NAR8_THREADS 256
 #ifndef MXD_NAR8_BLK
-#define MXD_NAR8_BLK 3
+#define MXD_NAR8_BLK 4
 #endif
 #if defined(TESSERA_CUDA)
 using namespace tessera;
@@ -45,13 +45,6 @@ struct MxdStream {
 #endif
     }
 };
-#if defined(X_BF16)
-TESSERA_FN void mxd_load_x8(const u16* __restrict__ p, float4& a, float4& b) {
-    uint4 h = *reinterpret_cast<const uint4*>(p);
-    a = make_float4(__uint_as_float(h.x << 16u), __uint_as_float(h.x & 0xFFFF0000u), __uint_as_float(h.y << 16u), __uint_as_float(h.y & 0xFFFF0000u));
-    b = make_float4(__uint_as_float(h.z << 16u), __uint_as_float(h.z & 0xFFFF0000u), __uint_as_float(h.w << 16u), __uint_as_float(h.w & 0xFFFF0000u));
-}
-#endif
 TESSERA_FN uint2 mxd_ld_sm2(const u32* s, u32 w, u32 sh) {
     if (sh == 0u) return make_uint2(s[w], s[w + 1u]);
     u32 a = s[w], b = s[w + 1u], c = s[w + 2u], o0, o1;
@@ -60,6 +53,10 @@ TESSERA_FN uint2 mxd_ld_sm2(const u32* s, u32 w, u32 sh) {
     return make_uint2(o0, o1);
 }
 TESSERA_FN float2 mxd_scale2(float2 v, float sc) { return make_float2(v.x * sc, v.y * sc); }
+TESSERA_FN float mxd_fma4(float2 a, float2 b, u32 x0, u32 x1, float acc) {
+    return fmaf(a.x, __uint_as_float(x0 << 16u), fmaf(a.y, __uint_as_float(x0 & 0xFFFF0000u),
+                fmaf(b.x, __uint_as_float(x1 << 16u), fmaf(b.y, __uint_as_float(x1 & 0xFFFF0000u), acc))));
+}
 // 8 elements/lane (256 elements per step).
 template <u32 M, u32 STEPS, u32 UNROLL = STEPS>
 TESSERA_FN void mxd_accum8(float acc[M], const u32* sm_u32, const u8* sm_u8, const mma::x_t* __restrict__ x, u64 k_off, u32 k, u32 lane) {
@@ -73,15 +70,15 @@ TESSERA_FN void mxd_accum8(float acc[M], const u32* sm_u32, const u8* sm_u8, con
         uint2 qw = mxd_ld_sm2(sm_u32, w0_idx + step * 66u, sh);
         u64 col = col0 + u64(step << 8);
 #if defined(X_BF16)
+        uint4 xh[M];
+#pragma unroll
+        for (u32 r = 0u; r < M; r++) xh[r] = __ldg(reinterpret_cast<const uint4*>(x + u64(r) * u64(k) + col));
         float2 wa0 = mxd_scale2(mma::e4m3x2_to_f32x2(qw.x), sc), wa1 = mxd_scale2(mma::e4m3x2_to_f32x2(qw.x >> 16u), sc);
+#pragma unroll
+        for (u32 r = 0u; r < M; r++) acc[r] = mxd_fma4(wa0, wa1, xh[r].x, xh[r].y, acc[r]);
         float2 wb0 = mxd_scale2(mma::e4m3x2_to_f32x2(qw.y), sc), wb1 = mxd_scale2(mma::e4m3x2_to_f32x2(qw.y >> 16u), sc);
 #pragma unroll
-        for (u32 r = 0u; r < M; r++) {
-            float4 xa, xb;
-            mxd_load_x8(x + u64(r) * u64(k) + col, xa, xb);
-            acc[r] = fmaf(wa0.x, xa.x, fmaf(wa0.y, xa.y, fmaf(wa1.x, xa.z, fmaf(wa1.y, xa.w, acc[r]))));
-            acc[r] = fmaf(wb0.x, xb.x, fmaf(wb0.y, xb.y, fmaf(wb1.x, xb.z, fmaf(wb1.y, xb.w, acc[r]))));
-        }
+        for (u32 r = 0u; r < M; r++) acc[r] = mxd_fma4(wb0, wb1, xh[r].z, xh[r].w, acc[r]);
 #else
         float2 wa0 = mxd_scale2(mma::e4m3x2_to_f32x2(qw.x), sc), wa1 = mxd_scale2(mma::e4m3x2_to_f32x2(qw.x >> 16u), sc);
 #pragma unroll
