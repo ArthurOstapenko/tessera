@@ -1,7 +1,7 @@
 [
   {
     "name": "exposed_norm_declines",
-    "graph": {"norm_gate": {"heads": 48, "width": 128, "act": "Sigmoid", "eps": 1e-06, "bf16": false, "swap_mul": false, "flat_gate": false, "expose_norm": true, "max_rows": 2048}},
+    "graph": {"norm_gate": {"heads": 48, "width": 128, "act": "Sigmoid", "eps": 1e-06, "bf16": false, "expose_norm": true, "max_rows": 2048}},
     "sizes": {"Rows": 1},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["norm", "bf16"]]},
@@ -15,7 +15,7 @@
   },
   {
     "name": "f16_weight_declines",
-    "graph": {"norm_gate": {"heads": 48, "width": 128, "act": "Sigmoid", "eps": 1e-06, "bf16": false, "swap_mul": false, "flat_gate": false, "expose_norm": false, "max_rows": 2048}},
+    "graph": {"norm_gate": {"heads": 48, "width": 128, "act": "Sigmoid", "eps": 1e-06, "bf16": false, "expose_norm": false, "max_rows": 2048}},
     "sizes": {"Rows": 1},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["norm", "f16"]]},
@@ -29,7 +29,7 @@
   },
   {
     "name": "fp8_activations_decline",
-    "graph": {"norm_gate": {"heads": 48, "width": 128, "act": "Sigmoid", "eps": 1e-06, "bf16": false, "swap_mul": false, "flat_gate": false, "expose_norm": false, "max_rows": 2048}},
+    "graph": {"norm_gate": {"heads": 48, "width": 128, "act": "Sigmoid", "eps": 1e-06, "bf16": false, "expose_norm": false, "max_rows": 2048}},
     "sizes": {"Rows": 1},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
     "pins": {"weights": "f32", "activations": "fp8", "outputs": "f32", "kept": "f32", "named": [["norm", "bf16"]]},
@@ -43,7 +43,7 @@
   },
   {
     "name": "negative_eps_declines",
-    "graph": {"norm_gate": {"heads": 48, "width": 128, "act": "Sigmoid", "eps": -1e-06, "bf16": false, "swap_mul": false, "flat_gate": false, "expose_norm": false, "max_rows": 2048}},
+    "graph": {"norm_gate": {"heads": 48, "width": 128, "act": "Sigmoid", "eps": -1e-06, "bf16": false, "expose_norm": false, "max_rows": 2048}},
     "sizes": {"Rows": 1},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["norm", "bf16"]]},
@@ -56,8 +56,8 @@
     "want": {"decline": "norm_gate_cuda"}
   },
   {
-    "name": "ng_bf16_sigmoid_r1_h48_w128_f2",
-    "graph": {"norm_gate": {"heads": 48, "width": 128, "act": "Sigmoid", "eps": 1e-06, "bf16": true, "swap_mul": false, "flat_gate": true, "expose_norm": false, "max_rows": 2048}},
+    "name": "ng_bf16_sigmoid_r1_h48_w128",
+    "graph": {"norm_gate": {"heads": 48, "width": 128, "act": "Sigmoid", "eps": 1e-06, "bf16": true, "expose_norm": false, "max_rows": 2048}},
     "sizes": {"Rows": 1},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "kept": "f32", "named": [["norm", "bf16"]]},
@@ -71,8 +71,9 @@
     "tol": {"abs": 0.02, "peak": 0.0}
   },
   {
-    "name": "ng_bf16_sigmoid_r2_h6_w256_f0",
-    "graph": {"norm_gate": {"heads": 6, "width": 256, "act": "Sigmoid", "eps": 1e-06, "bf16": true, "swap_mul": false, "flat_gate": false, "expose_norm": false, "max_rows": 2048}},
+    "name": "ng_bf16_sigmoid_r2_h6_w256",
+    "reason": "width 256 takes the column loop with bf16 loads",
+    "graph": {"norm_gate": {"heads": 6, "width": 256, "act": "Sigmoid", "eps": 1e-06, "bf16": true, "expose_norm": false, "max_rows": 2048}},
     "sizes": {"Rows": 2},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "kept": "f32", "named": [["norm", "bf16"]]},
@@ -86,8 +87,8 @@
     "tol": {"abs": 0.02, "peak": 0.0}
   },
   {
-    "name": "ng_bf16_sigmoid_r8_h48_w128_f2",
-    "graph": {"norm_gate": {"heads": 48, "width": 128, "act": "Sigmoid", "eps": 1e-06, "bf16": true, "swap_mul": false, "flat_gate": true, "expose_norm": false, "max_rows": 2048}},
+    "name": "ng_bf16_sigmoid_r8_h48_w128",
+    "graph": {"norm_gate": {"heads": 48, "width": 128, "act": "Sigmoid", "eps": 1e-06, "bf16": true, "expose_norm": false, "max_rows": 2048}},
     "sizes": {"Rows": 8},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "kept": "f32", "named": [["norm", "bf16"]]},
@@ -101,8 +102,8 @@
     "tol": {"abs": 0.02, "peak": 0.0}
   },
   {
-    "name": "ng_bf16_silu_r1_h48_w128_f3",
-    "graph": {"norm_gate": {"heads": 48, "width": 128, "act": "Silu", "eps": 1e-06, "bf16": true, "swap_mul": true, "flat_gate": true, "expose_norm": false, "max_rows": 2048}},
+    "name": "ng_bf16_silu_r1_h48_w128",
+    "graph": {"norm_gate": {"heads": 48, "width": 128, "act": "Silu", "eps": 1e-06, "bf16": true, "expose_norm": false, "max_rows": 2048}},
     "sizes": {"Rows": 1},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "kept": "f32", "named": [["norm", "bf16"]]},
@@ -116,8 +117,9 @@
     "tol": {"abs": 0.02, "peak": 0.0}
   },
   {
-    "name": "ng_bf16_silu_r2_h6_w64_f1",
-    "graph": {"norm_gate": {"heads": 6, "width": 64, "act": "Silu", "eps": 1e-06, "bf16": true, "swap_mul": true, "flat_gate": false, "expose_norm": false, "max_rows": 2048}},
+    "name": "ng_bf16_silu_r2_h6_w64",
+    "reason": "width 64 leaves half of the lanes without a column",
+    "graph": {"norm_gate": {"heads": 6, "width": 64, "act": "Silu", "eps": 1e-06, "bf16": true, "expose_norm": false, "max_rows": 2048}},
     "sizes": {"Rows": 2},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "kept": "f32", "named": [["norm", "bf16"]]},
@@ -131,8 +133,8 @@
     "tol": {"abs": 0.02, "peak": 0.0}
   },
   {
-    "name": "ng_mixed_sigmoid_r1_h24_w128_f2",
-    "graph": {"norm_gate": {"heads": 24, "width": 128, "act": "Sigmoid", "eps": 1e-06, "bf16": false, "swap_mul": false, "flat_gate": true, "expose_norm": false, "max_rows": 2048}},
+    "name": "ng_mixed_sigmoid_r1_h24_w128",
+    "graph": {"norm_gate": {"heads": 24, "width": 128, "act": "Sigmoid", "eps": 1e-06, "bf16": false, "expose_norm": false, "max_rows": 2048}},
     "sizes": {"Rows": 1},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "kept": "f32", "named": [["norm", "bf16"]]},
@@ -146,8 +148,8 @@
     "tol": {"abs": 0.02, "peak": 0.0}
   },
   {
-    "name": "ng_mixed_silu_r8_h48_w128_f1",
-    "graph": {"norm_gate": {"heads": 48, "width": 128, "act": "Silu", "eps": 1e-06, "bf16": true, "swap_mul": true, "flat_gate": false, "expose_norm": false, "max_rows": 2048}},
+    "name": "ng_mixed_silu_r8_h48_w128",
+    "graph": {"norm_gate": {"heads": 48, "width": 128, "act": "Silu", "eps": 1e-06, "bf16": true, "expose_norm": false, "max_rows": 2048}},
     "sizes": {"Rows": 8},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "kept": "f32", "named": [["norm", "f32"]]},
@@ -161,8 +163,8 @@
     "tol": {"abs": 0.02, "peak": 0.0}
   },
   {
-    "name": "ng_sigmoid_r1_h48_w128_f2",
-    "graph": {"norm_gate": {"heads": 48, "width": 128, "act": "Sigmoid", "eps": 1e-06, "bf16": false, "swap_mul": false, "flat_gate": true, "expose_norm": false, "max_rows": 2048}},
+    "name": "ng_sigmoid_r1_h48_w128",
+    "graph": {"norm_gate": {"heads": 48, "width": 128, "act": "Sigmoid", "eps": 1e-06, "bf16": false, "expose_norm": false, "max_rows": 2048}},
     "sizes": {"Rows": 1},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
     "pins": {"weights": "f32", "activations": "f32", "outputs": "f32", "kept": "f32", "named": [["norm", "f32"]]},
@@ -176,8 +178,9 @@
     "tol": {"abs": 1e-05, "peak": 0.0}
   },
   {
-    "name": "ng_sigmoid_r2_h6_w256_f0",
-    "graph": {"norm_gate": {"heads": 6, "width": 256, "act": "Sigmoid", "eps": 1e-06, "bf16": false, "swap_mul": false, "flat_gate": false, "expose_norm": false, "max_rows": 2048}},
+    "name": "ng_sigmoid_r2_h6_w256",
+    "reason": "width 256 takes the column loop, past the width 128 path",
+    "graph": {"norm_gate": {"heads": 6, "width": 256, "act": "Sigmoid", "eps": 1e-06, "bf16": false, "expose_norm": false, "max_rows": 2048}},
     "sizes": {"Rows": 2},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
     "pins": {"weights": "f32", "activations": "f32", "outputs": "f32", "kept": "f32", "named": [["norm", "f32"]]},
@@ -191,8 +194,8 @@
     "tol": {"abs": 1e-05, "peak": 0.0}
   },
   {
-    "name": "ng_silu_r1_h48_w128_f1",
-    "graph": {"norm_gate": {"heads": 48, "width": 128, "act": "Silu", "eps": 1e-06, "bf16": false, "swap_mul": true, "flat_gate": false, "expose_norm": false, "max_rows": 2048}},
+    "name": "ng_silu_r1_h48_w128",
+    "graph": {"norm_gate": {"heads": 48, "width": 128, "act": "Silu", "eps": 1e-06, "bf16": false, "expose_norm": false, "max_rows": 2048}},
     "sizes": {"Rows": 1},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
     "pins": {"weights": "f32", "activations": "f32", "outputs": "f32", "kept": "f32", "named": [["norm", "f32"]]},
@@ -206,8 +209,8 @@
     "tol": {"abs": 1e-05, "peak": 0.0}
   },
   {
-    "name": "ng_wbf16_sigmoid_r1_h48_w128_f2",
-    "graph": {"norm_gate": {"heads": 48, "width": 128, "act": "Sigmoid", "eps": 1e-06, "bf16": false, "swap_mul": false, "flat_gate": true, "expose_norm": false, "max_rows": 2048}},
+    "name": "ng_wbf16_sigmoid_r1_h48_w128",
+    "graph": {"norm_gate": {"heads": 48, "width": 128, "act": "Sigmoid", "eps": 1e-06, "bf16": false, "expose_norm": false, "max_rows": 2048}},
     "sizes": {"Rows": 1},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
     "pins": {"weights": "f32", "activations": "f32", "outputs": "f32", "kept": "f32", "named": [["norm", "bf16"]]},
@@ -221,8 +224,8 @@
     "tol": {"abs": 1e-05, "peak": 0.0}
   },
   {
-    "name": "ng_wbf16_sigmoid_r8_h48_w128_f2",
-    "graph": {"norm_gate": {"heads": 48, "width": 128, "act": "Sigmoid", "eps": 1e-06, "bf16": false, "swap_mul": false, "flat_gate": true, "expose_norm": false, "max_rows": 2048}},
+    "name": "ng_wbf16_sigmoid_r8_h48_w128",
+    "graph": {"norm_gate": {"heads": 48, "width": 128, "act": "Sigmoid", "eps": 1e-06, "bf16": false, "expose_norm": false, "max_rows": 2048}},
     "sizes": {"Rows": 8},
     "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
     "pins": {"weights": "f32", "activations": "f32", "outputs": "f32", "kept": "f32", "named": [["norm", "bf16"]]},
@@ -233,6 +236,36 @@
     "gain": {"inputs": 1.5, "weights": 1.0},
     "spread": [["input:1", 0.0, 2.5]],
     "want": {"pick": {"kernel": "norm_gate_cuda_wbf16", "entry": "ng_w4_wbf16"}},
+    "tol": {"abs": 1e-05, "peak": 0.0}
+  },
+  {
+    "name": "rocm_ng_sigmoid_r1_h48_w128",
+    "graph": {"norm_gate": {"heads": 48, "width": 128, "act": "Sigmoid", "eps": 1e-06, "bf16": false, "expose_norm": false, "max_rows": 2048}},
+    "sizes": {"Rows": 1},
+    "platform": {"mock": {"backend": "rocm", "arch": "gfx1151", "name": "Radeon 8060S Graphics", "units": 20, "bandwidth": 64000000000.0, "group_bytes": 65536}},
+    "pins": {"weights": "f32", "activations": "f32", "outputs": "f32", "kept": "f32", "named": [["norm", "f32"]]},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.5, "weights": 1.0},
+    "spread": [["input:1", 0.0, 2.5]],
+    "want": {"pick": {"kernel": "norm_gate_rocm", "entry": "ng_w1_f32"}},
+    "tol": {"abs": 1e-05, "peak": 0.0}
+  },
+  {
+    "name": "rocm_ng_silu_r8_h48_w128",
+    "graph": {"norm_gate": {"heads": 48, "width": 128, "act": "Silu", "eps": 1e-06, "bf16": false, "expose_norm": false, "max_rows": 2048}},
+    "sizes": {"Rows": 8},
+    "platform": {"mock": {"backend": "rocm", "arch": "gfx1151", "name": "Radeon 8060S Graphics", "units": 20, "bandwidth": 64000000000.0, "group_bytes": 65536}},
+    "pins": {"weights": "f32", "activations": "f32", "outputs": "f32", "kept": "f32", "named": [["norm", "f32"]]},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.5, "weights": 1.0},
+    "spread": [["input:1", 0.0, 2.5]],
+    "want": {"pick": {"kernel": "norm_gate_rocm", "entry": "ng_w4_f32"}},
     "tol": {"abs": 1e-05, "peak": 0.0}
   }
 ]

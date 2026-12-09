@@ -30,6 +30,30 @@ pub fn fused(g: &Graph, sizes: &[(DimName, u64)], rule: &str) -> (usize, Vec<Str
     (steps.count(), report.declined)
 }
 
+/// Counts small step graphs whose `names` regions all fuse.
+pub fn steppers_fuse(names: &[&str], rule: &str, sizes: &[Vec<(DimName, u64)>]) -> usize {
+    let mut models = 0;
+    for spec in crate::SPECS.iter() {
+        let Some(stepper) = &spec.stepper else {
+            continue;
+        };
+        let g = (stepper.small)();
+        let held = |r: &&tessera_graph::Region| {
+            let named = r.named.as_ref();
+            named.is_some_and(|n| names.iter().any(|name| n.name == *name))
+        };
+        let sites = g.regions.iter().filter(held).count();
+        if sites == 0 {
+            continue;
+        }
+        models += 1;
+        for at in sizes {
+            assert_eq!(fused(&g, at, rule), (sites, vec![]), "{}", spec.name);
+        }
+    }
+    models
+}
+
 /// Swaps each `name` region's first output op. `stamp` rehashes.
 pub fn swapped(
     mut g: Graph,

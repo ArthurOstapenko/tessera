@@ -753,8 +753,6 @@ mod norm_gate {
             act: Act::Sigmoid,
             eps,
             bf16: false,
-            swap_mul: false,
-            flat_gate: false,
             expose_norm: false,
             max_rows: 2048,
         });

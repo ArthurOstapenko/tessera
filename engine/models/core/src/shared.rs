@@ -26,6 +26,40 @@ impl Dense for Linear {
     }
 }
 
+/// A normed row times its sigmoid gate.
+const NORM_SIGMOID_GATE: &str = "norm_sigmoid_gate";
+/// A normed row times its SiLU gate.
+const NORM_SILU_GATE: &str = "norm_silu_gate";
+
+/// How a model traces `norm_gate`.
+pub struct NormGate<'a> {
+    pub norm: &'a Norm,
+    pub eps: f32,
+    pub act: Act,
+    /// The gate is traced before the norm.
+    pub gate_first: bool,
+}
+
+/// The RMS norm of `x` times the activated `z`.
+pub fn norm_gate(m: &Model, by: &NormGate, x: &Tensor, z: &Tensor, shape: Vec<DimExpr>) -> Tensor {
+    let body = || {
+        let z = z.reshape(shape);
+        let early = by.gate_first.then(|| z.act(by.act));
+        let normed = x.rms_norm(by.norm, by.eps);
+        let gate = early.unwrap_or_else(|| z.act(by.act));
+        let taps = vec![("norm", normed.clone()), ("gate", gate.clone())];
+        ([normed.mul(&gate)], vec![("eps", normed)], taps)
+    };
+    let name = match by.act {
+        Act::Sigmoid => NORM_SIGMOID_GATE,
+        Act::Silu => NORM_SILU_GATE,
+        _ => return body().0.into_iter().next().expect("one output"),
+    };
+    let ports = [("x", x), ("w", by.norm.stored()), ("z", z)];
+    let [y] = m.tapped(name, &ports, ["y"], body);
+    y
+}
+
 /// exlr8 rotates in blocks of this many channels.
 pub const ROTATION: u32 = 128;
 

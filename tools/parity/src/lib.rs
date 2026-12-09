@@ -10,7 +10,7 @@ mod resident;
 mod shard;
 mod step;
 
-pub use composite::{fused, swapped};
+pub use composite::{fused, steppers_fuse, swapped};
 pub use golden::{Case, Check, Compare, Golden, LOGITS, Reference, Tolerance, golden};
 pub use golden::{pulled, tensor, turn, unit};
 pub use gpu::gpu;

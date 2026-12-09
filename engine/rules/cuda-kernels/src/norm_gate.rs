@@ -2,10 +2,10 @@
 
 use crate::kit::{flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target};
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, needs, rocm_rule};
-use tessera_graph::{Act, Op, Order, Stage, View};
+use tessera_graph::Order;
 use tessera_lower::form::{plain, writable};
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Term, Tree, load_key,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Tree, load_key,
 };
 
 tessera_device::device_module!(
@@ -149,26 +149,6 @@ fn ng_launches(k: &NormGateCuda, step: &Step) -> Vec<Launch> {
     }]
 }
 
-/// Peels unshared form-preserving reshapes off `t`.
-fn peel_reshapes(tree: &Tree, mut t: T, len: usize) -> T {
-    let want = tree.node(t).form.name();
-    while !tree.root(t) {
-        let node = tree.node(t);
-        if !matches!(node.term, Term::Op(Op::View(View::Reshape(_)))) || node.form.name() != want {
-            break;
-        }
-        let Some(&inner) = node
-            .args
-            .first()
-            .filter(|&&i| tree.node(i).form.name() == want && tree.elements(i) == len)
-        else {
-            break;
-        };
-        t = inner;
-    }
-    t
-}
-
 pub(crate) fn check_bounds(rows: usize, width: usize) -> Option<usize> {
     if rows == 0 || width == 0 || rows > MAX_ROWS || width > MAX_WIDTH || !width.is_multiple_of(4) {
         return None;
@@ -181,81 +161,92 @@ pub(crate) fn check_bounds(rows: usize, width: usize) -> Option<usize> {
     Some(warps)
 }
 
+/// The sigmoid and SiLU wants of one rule.
+macro_rules! gate_wants {
+    ($sigmoid:ident, $silu:ident, $rule:literal) => {
+        tessera_composites::want! {
+            const $sigmoid = $rule reads "norm_sigmoid_gate" {
+                inputs: ["x", "w", "z"],
+                outputs: ["y"],
+                values: ["eps"],
+                taps: ["norm", "gate"],
+                bodies: [0x26a9_0ef3_d21b_c312],
+            }
+        }
+        tessera_composites::want! {
+            const $silu = $rule reads "norm_silu_gate" {
+                inputs: ["x", "w", "z"],
+                outputs: ["y"],
+                values: ["eps"],
+                taps: ["norm", "gate"],
+                bodies: [0x46de_48b4_1d86_83e7],
+            }
+        }
+    };
+}
+gate_wants!(CUDA_SIGMOID, CUDA_SILU, "norm_gate_cuda");
+gate_wants!(ROCM_SIGMOID, ROCM_SILU, "norm_gate_rocm");
+
+type Gated = tessera_composites::Named<3, 1, 1, 0, 2>;
+
 fn match_site(tree: &Tree, at: T, rocm: bool) -> Option<(NormGateCuda, [T; 3])> {
-    let node = tree.node(at);
-    let [a, b] = node.args[..] else { return None };
+    let [sigmoid, silu] = if rocm {
+        [&ROCM_SIGMOID, &ROCM_SILU]
+    } else {
+        [&CUDA_SIGMOID, &CUDA_SILU]
+    };
+    let plain_gate = Gated::find(tree, at, sigmoid).map(|site| (site, false));
+    let (site, silu) = plain_gate.or_else(|| Some((Gated::find(tree, at, silu)?, true)))?;
+    let tessera_composites::Named {
+        inputs: reads,
+        outputs: [_],
+        values: [eps],
+        counts: [],
+        taps: [norm, gate],
+        compute: _,
+    } = site;
+    let [x, w, z] = reads;
     let len = tree.elements(at);
-    let o_bf16 = form_bf16(writable(node.form))?;
-    if node.term != Term::Stage(Stage::Mul) || a == b || len == 0 {
-        return None;
-    }
-    for (norm_t, gate_t) in [(a, b), (b, a)] {
-        if tree.root(norm_t) || tree.root(gate_t) {
-            continue;
-        }
-        let (n_node, g_node) = (tree.node(norm_t), tree.node(gate_t));
-        let (Term::Stage(Stage::RmsNorm { eps }), [x, w]) = (&n_node.term, &n_node.args[..]) else {
-            continue;
-        };
-        let (eps, x, w) = (*eps, *x, *w);
-        if !eps.is_finite()
-            || eps < 0.0
-            || form_bf16(n_node.form).is_none()
-            || form_bf16(g_node.form).is_none()
-        {
-            continue;
-        }
-        let silu = match g_node.term {
-            Term::Stage(Stage::Act(Act::Sigmoid)) => false,
-            Term::Stage(Stage::Act(Act::Silu)) => true,
-            _ => continue,
-        };
-        let [z_raw] = g_node.args[..] else { continue };
-        let z = peel_reshapes(tree, z_raw, len);
-        let x_node = tree.node(x);
-        let (Some(xb), Some(zb), Some(wb)) = (
-            form_bf16(x_node.form),
-            form_bf16(tree.node(z).form),
-            form_bf16(plain(tree.node(w).form)),
-        ) else {
-            continue;
-        };
-        let width = *x_node.shape.last()?;
-        if width == 0
-            || !width.is_multiple_of(4)
-            || tree.elements(x) != len
-            || tree.elements(z) != len
-            || !len.is_multiple_of(width)
-            || tree.elements(w) != width
-        {
-            continue;
-        }
-        let rows = len / width;
-        let Some(base_warps) = check_bounds(rows, width) else {
-            continue;
-        };
-        let warps = if rocm {
-            let lim = RocmTune::at(&tree.knobs, plan_target(tree, rows)).small_row_limit();
-            if rows <= lim { 1 } else { 4 }
-        } else {
-            base_warps
-        };
-        let flags =
-            u8::from(xb) | (u8::from(wb) << 1) | (u8::from(zb) << 2) | (u8::from(o_bf16) << 3);
-        let k = NormGateCuda {
-            rows,
-            width,
-            warps,
-            eps,
-            silu,
-            flags,
-            tune: None,
-            rocm,
-            rocm_waves: None,
-        };
-        return Some((k, [x, w, z]));
-    }
-    None
+    let o_bf16 = form_bf16(writable(tree.node(at).form))?;
+    let x_node = tree.node(x);
+    form_bf16(norm.form)?;
+    form_bf16(gate.form)?;
+    let (xb, zb, wb) = (
+        form_bf16(x_node.form)?,
+        form_bf16(tree.node(z).form)?,
+        form_bf16(plain(tree.node(w).form))?,
+    );
+    let width = *x_node.shape.last()?;
+    let sized = eps.is_finite()
+        && eps >= 0.0
+        && len > 0
+        && width > 0
+        && tree.elements(x) == len
+        && tree.elements(z) == len
+        && len.is_multiple_of(width)
+        && tree.elements(w) == width;
+    sized.then_some(())?;
+    let rows = len / width;
+    let base_warps = check_bounds(rows, width)?;
+    let warps = if rocm {
+        let lim = RocmTune::at(&tree.knobs, plan_target(tree, rows)).small_row_limit();
+        if rows <= lim { 1 } else { 4 }
+    } else {
+        base_warps
+    };
+    let flags = u8::from(xb) | (u8::from(wb) << 1) | (u8::from(zb) << 2) | (u8::from(o_bf16) << 3);
+    let k = NormGateCuda {
+        rows,
+        width,
+        warps,
+        eps,
+        silu,
+        flags,
+        tune: None,
+        rocm,
+        rocm_waves: None,
+    };
+    Some((k, reads))
 }
 
 fn propose_with(

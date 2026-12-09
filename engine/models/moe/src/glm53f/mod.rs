@@ -6,6 +6,7 @@ use tessera_models_core::shared::{
     CalibTaps, CodedExperts, ExpertSet, HyperWeights, NOPE, PlainExperts, Stack, Steps, Swiglu,
     TapSink, cat, declare_parts, hc_post, part, push_visual, rows, step_ports_vis,
 };
+use tessera_models_core::shared::{NormGate, norm_gate};
 use tessera_trace::DimName::*;
 use tessera_trace::hf::{EPS, HEADS, HIDDEN, LAYERS, TIED, TOP_K, VOCAB};
 use tessera_trace::{
@@ -407,13 +408,14 @@ impl KdaAttn {
             None => m.delta(width.recip(), [&q, &k, &v], [&decay, &rate]),
         };
 
-        let gate = h
-            .matmul(&self.g_a)
-            .matmul(&self.g_b)
-            .reshape(cat(lead, pair))
-            .act(Act::Sigmoid);
-        out.rms_norm(&self.o_norm, c.eps)
-            .mul(&gate)
+        let by = NormGate {
+            norm: &self.o_norm,
+            eps: c.eps,
+            act: Act::Sigmoid,
+            gate_first: true,
+        };
+        let z = h.matmul(&self.g_a).matmul(&self.g_b);
+        norm_gate(m, &by, &out, &z, cat(lead, pair))
             .reshape(cat(lead, [KDA_HEADS * KDA_DIM]))
             .matmul(&self.o_proj)
     }

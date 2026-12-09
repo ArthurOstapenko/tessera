@@ -2,7 +2,7 @@
 
 use tessera_models::glm53f::{Config, Plain, program, stepper};
 use tessera_parity::{Spec, Stepper, suite};
-use tessera_trace::Composite::{Attention, Layer, Mlp, Model, Moe};
+use tessera_trace::Composite::{Attention, Layer, Mlp, Model, Moe, Named};
 use tessera_trace::Graph;
 
 fn small() -> Graph {
@@ -29,6 +29,7 @@ const SPEC: Spec = Spec {
         (Moe, 42),
         (Layer, 45),
         (Model, 1),
+        (Named, 34),
     ],
     stepper: Some(STEPPER),
     small: Some(small),

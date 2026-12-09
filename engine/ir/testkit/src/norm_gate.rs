@@ -15,11 +15,7 @@ pub struct NormGate {
     pub eps: f32,
     /// Inputs and the norm weight are bf16.
     pub bf16: bool,
-    /// The product takes the gate first.
-    pub swap_mul: bool,
-    /// The gate arrives flat and is reshaped to heads.
-    pub flat_gate: bool,
-    /// The normed rows are an extra output.
+    /// Leaves the site unnamed and outputs the normed rows.
     pub expose_norm: bool,
     pub max_rows: u64,
 }
@@ -30,10 +26,7 @@ pub fn norm_gate(spec: &NormGate) -> Graph {
     let r = DimExpr::from(Rows);
     let dt = if spec.bf16 { DType::Bf16 } else { DType::F32 };
     let x_sh = vec![r.clone(), spec.heads.into(), spec.width.into()];
-    let z_sh = match spec.flat_gate {
-        true => vec![r.clone(), (spec.heads * spec.width).into()],
-        false => x_sh.clone(),
-    };
+    let z_sh = vec![r.clone(), (spec.heads * spec.width).into()];
     let w_ty = TensorType::new(vec![spec.width.into()], dt);
     let w = Norm::of(m.weight(&[PathSeg::Field("norm".into())], w_ty));
     let port = |sh| Port {
@@ -41,19 +34,31 @@ pub fn norm_gate(spec: &NormGate) -> Graph {
         ty: TensorType::new(sh, dt),
     };
     let [x, z] = m.entry(EntryKind::Forward, [port(x_sh.clone()), port(z_sh)]);
-    let normed = x.rms_norm(&w, spec.eps);
-    let z = if spec.flat_gate { z.reshape(x_sh) } else { z };
-    let gate = z.act(spec.act);
-    let out = if spec.swap_mul {
-        gate.mul(&normed)
-    } else {
-        normed.mul(&gate)
+    let body = || {
+        let normed = x.rms_norm(&w, spec.eps);
+        let gate = z.reshape(x_sh).act(spec.act);
+        let taps = vec![("norm", normed.clone()), ("gate", gate.clone())];
+        (
+            [normed.mul(&gate)],
+            vec![("eps", normed.clone())],
+            taps,
+            normed,
+        )
     };
     if spec.expose_norm {
-        m.finish([(Role::Logits, &out), (Role::Logits, &normed)])
-    } else {
-        m.finish([(Role::Logits, &out)])
+        let ([out], _, _, normed) = body();
+        return m.finish([(Role::Logits, &out), (Role::Logits, &normed)]);
     }
+    let name = match spec.act {
+        Act::Silu => "norm_silu_gate",
+        _ => "norm_sigmoid_gate",
+    };
+    let ports = [("x", &x), ("w", w.stored()), ("z", &z)];
+    let [out] = m.tapped(name, &ports, ["y"], || {
+        let (outs, values, taps, _) = body();
+        (outs, values, taps)
+    });
+    m.finish([(Role::Logits, &out)])
 }
 
 /// One grouped norm-after-gate graph with optional D skip.

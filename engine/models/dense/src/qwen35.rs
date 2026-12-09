@@ -9,6 +9,7 @@ use tessera_models_core::shared::{
     Attend, NOPE, ROPE, Stack, Steps, TapSink, base_step_ports, part, port, rows as kept_rows,
     sizes, step_ports_vis,
 };
+use tessera_models_core::shared::{NormGate, norm_gate};
 use tessera_trace::DimName::*;
 use tessera_trace::hf::*;
 use tessera_trace::{
@@ -371,9 +372,13 @@ impl DeltaNet {
             }
             None => m.delta(width.recip(), [&q, &k, &v], [&decay, &rate]),
         };
-        let z = z_raw.reshape(shape(&val));
-        let gated = out.rms_norm(&self.norm, eps).mul(&z.act(gate));
-        gated
+        let by = NormGate {
+            norm: &self.norm,
+            eps,
+            act: gate,
+            gate_first: false,
+        };
+        norm_gate(m, &by, &out, &z_raw, shape(&val))
             .reshape(shape(&[VALUE_HEADS * VALUE_DIM]))
             .matmul(&self.out)
     }

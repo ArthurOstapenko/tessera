@@ -1,11 +1,10 @@
 //! Fused Metal RMSNorm with trailing SiLU or Sigmoid gate.
 
 use crate::form_bf16;
-use tessera_graph::{Act, Op, Order, Stage, View};
+use tessera_graph::Order;
 use tessera_lower::form::{F32_FORM, Load as Stored};
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Step, T, Term, Tree, load_key,
-    plan_target,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Step, T, Tree, load_key, plan_target,
 };
 
 const LANES: usize = 32;
@@ -18,24 +17,27 @@ crate::metal_module! {
     define = lanes: MNG_LANES = 32,
 }
 
-fn gate_silu(term: &Term) -> Option<bool> {
-    match term {
-        Term::Stage(Stage::Act(Act::Sigmoid)) => Some(false),
-        Term::Stage(Stage::Act(Act::Silu)) => Some(true),
-        _ => None,
+tessera_composites::want! {
+    const SIGMOID = "metal_norm_gate" reads "norm_sigmoid_gate" {
+        inputs: ["x", "w", "z"],
+        outputs: ["y"],
+        values: ["eps"],
+        taps: ["norm", "gate"],
+        bodies: [0x26a9_0ef3_d21b_c312],
     }
 }
 
-fn peel_view(tree: &Tree, mut id: T, len: usize) -> T {
-    while let Term::Op(Op::View(View::Reshape(_))) = tree.node(id).term {
-        let next = tree.node(id).args[0];
-        if tree.node(next).form.name() != F32_FORM.name() || tree.elements(next) != len {
-            break;
-        }
-        id = next;
+tessera_composites::want! {
+    const SILU = "metal_norm_gate" reads "norm_silu_gate" {
+        inputs: ["x", "w", "z"],
+        outputs: ["y"],
+        values: ["eps"],
+        taps: ["norm", "gate"],
+        bodies: [0x46de_48b4_1d86_83e7],
     }
-    id
 }
+
+type Gated = tessera_composites::Named<3, 1, 1, 0, 2>;
 
 /// Zero-SMEM fused Metal grouped norm-after-gate with optional skip.
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -157,71 +159,47 @@ fn propose_post(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dra
 }
 
 fn propose_pre(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
-    let mul = tree.node(at);
-    let [a, b] = mul.args[..] else { return None };
-    if mul.term != Term::Stage(Stage::Mul) || a == b || mul.form.name() != F32_FORM.name() {
-        return None;
-    }
+    let plain_gate = Gated::find(tree, at, &SIGMOID).map(|site| (site, false));
+    let (site, silu) = plain_gate.or_else(|| Some((Gated::find(tree, at, &SILU)?, true)))?;
+    let tessera_composites::Named {
+        inputs: reads,
+        outputs: [_],
+        values: [eps],
+        counts: [],
+        taps: [norm, gate],
+        compute: _,
+    } = site;
+    let [x, w, z] = reads;
+    let f32_form = |form: &dyn Stored| form.name() == F32_FORM.name();
+    let ends = [at, x, z].iter().all(|&t| f32_form(tree.node(t).form));
+    (ends && f32_form(norm.form) && f32_form(gate.form)).then_some(())?;
+    let w_bf16 = form_bf16(tree.node(w).form)?;
     let len = tree.elements(at);
-    if len == 0 {
-        return None;
-    }
-    for (norm_id, gate_id) in [(a, b), (b, a)] {
-        if tree.root(norm_id) || tree.root(gate_id) {
-            continue;
-        }
-        let (nn, gn) = (tree.node(norm_id), tree.node(gate_id));
-        if nn.form.name() != F32_FORM.name() || gn.form.name() != F32_FORM.name() {
-            continue;
-        }
-        let Term::Stage(Stage::RmsNorm { eps }) = nn.term else {
-            continue;
-        };
-        if !eps.is_finite() || eps < 0.0 {
-            continue;
-        }
-        let [x, w] = nn.args[..] else { continue };
-        let Some(silu) = gate_silu(&gn.term) else {
-            continue;
-        };
-        let [z_raw] = gn.args[..] else { continue };
-        let z = peel_view(tree, z_raw, len);
-        let Some(w_bf16) = form_bf16(tree.node(w).form) else {
-            continue;
-        };
-        if tree.node(x).form.name() != F32_FORM.name()
-            || tree.node(z).form.name() != F32_FORM.name()
-        {
-            continue;
-        }
-        let width = *tree.node(x).shape.last()?;
-        if width == 0
-            || !width.is_multiple_of(4)
-            || tree.elements(x) != len
-            || tree.elements(z) != len
-            || !len.is_multiple_of(width)
-            || tree.elements(w) != width
-        {
-            continue;
-        }
-        let rows = len / width;
-        let simds = if rows <= SMALL_ROWS { 1 } else { 4 };
-        if u32::try_from(rows).is_err()
-            || u32::try_from(width).is_err()
-            || u32::try_from(rows.div_ceil(simds)).is_err()
-        {
-            continue;
-        }
-        let k = MetalNormGate {
-            rows,
-            width,
-            simds,
-            eps,
-            silu,
-            w_bf16,
-            tune: port.tune(&tree.knobs, &plan_target(tree, rows)),
-        };
-        return Some(vec![Draft::new(k, [x, w, z], len)]);
-    }
-    None
+    let width = *tree.node(x).shape.last()?;
+    let sized = eps.is_finite()
+        && eps >= 0.0
+        && len > 0
+        && width > 0
+        && width.is_multiple_of(4)
+        && tree.elements(x) == len
+        && tree.elements(z) == len
+        && len.is_multiple_of(width)
+        && tree.elements(w) == width;
+    sized.then_some(())?;
+    let rows = len / width;
+    let simds = if rows <= SMALL_ROWS { 1 } else { 4 };
+    let fits = [rows, width, rows.div_ceil(simds)];
+    fits.iter()
+        .all(|&v| u32::try_from(v).is_ok())
+        .then_some(())?;
+    let k = MetalNormGate {
+        rows,
+        width,
+        simds,
+        eps,
+        silu,
+        w_bf16,
+        tune: port.tune(&tree.knobs, &plan_target(tree, rows)),
+    };
+    Some(vec![Draft::new(k, reads, len)])
 }

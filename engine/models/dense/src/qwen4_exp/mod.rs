@@ -19,6 +19,7 @@ use tessera_models_core::shared::{
     Attend, CalibTaps, CodedExperts, ExpertSet, NOPE, PlainExperts, Steps, Swiglu, TapSink, cat,
     hc_post, part, port, push_visual, routed_calib, rows, step_ports_vis,
 };
+use tessera_models_core::shared::{NormGate, norm_gate};
 use tessera_trace::DimName::*;
 use tessera_trace::{
     Act, CalibTap, Composite, DType, Dim, DimExpr, Embed, EntryKind, Graph, Kept, Linear, Mask,
@@ -335,9 +336,13 @@ impl Pass<'_> {
             ),
             None => self.m.delta(width.recip(), [&q, &k, &v], [&decay, &rate]),
         };
-        let z = z_raw.reshape(cat(lead, val));
-        let gated = out.rms_norm(&d.norm, c.eps).mul(&z.act(c.gate_act));
-        gated
+        let by = NormGate {
+            norm: &d.norm,
+            eps: c.eps,
+            act: c.gate_act,
+            gate_first: false,
+        };
+        norm_gate(self.m, &by, &out, &z_raw, cat(lead, val))
             .reshape(cat(lead, [VALUE_HEADS * VALUE_DIM]))
             .matmul(&d.out)
     }

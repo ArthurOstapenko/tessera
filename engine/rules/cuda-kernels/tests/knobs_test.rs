@@ -221,8 +221,6 @@ fn mlp_norm_gate_knobs() {
             act: Act::Sigmoid,
             eps: 1e-6,
             bf16: false,
-            swap_mul: false,
-            flat_gate: false,
             expose_norm: false,
             max_rows: 64,
         };

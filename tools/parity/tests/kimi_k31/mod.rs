@@ -30,7 +30,7 @@ const SPEC: Spec = Spec {
         (Attention, 93),
         (Mlp, 1),
         (Moe, 92),
-        (Named, 138),
+        (Named, 207),
         (Layer, 93),
         (Model, 1),
     ],

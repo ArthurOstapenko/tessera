@@ -10,8 +10,9 @@ use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Device, Pins, Source, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
+use tessera_testkit::graphs::{NormGate, norm_gate};
 use tessera_testkit::{Noise, max_abs_diff};
-use tessera_trace::{Model, Norm, Port, Vector, Weights};
+use tessera_trace::{Model, Port, Vector, Weights};
 
 const HC: DimName = DimName::named("Hc");
 const GRP: DimName = DimName::named("Grp");
@@ -31,12 +32,6 @@ struct GateNormW {
 struct GainW {
     #[shape(HC * Hidden)]
     gain: Vector,
-}
-
-#[derive(Weights)]
-struct NormW {
-    #[shape(Hidden)]
-    w: Norm,
 }
 
 fn port(ty: TensorType) -> Port {
@@ -96,13 +91,15 @@ fn hc_graph(hc: u64, hidden: u64, gated: bool, with_norm: bool) -> Graph {
 }
 
 fn norm_gate_graph(width: u64, silu: bool) -> Graph {
-    let m = Model::new(vec![Dim::bounded(Rows, 512), Dim::fixed(Hidden, width)]);
-    let nw: NormW = tessera_trace::declare(&m);
-    let ty = TensorType::new([Rows, Hidden], DType::F32);
-    let [x, z] = m.entry(EntryKind::Forward, [port(ty.clone()), port(ty)]);
-    let act = if silu { Act::Silu } else { Act::Sigmoid };
-    let out = x.rms_norm(&nw.w, 1e-6).mul(&z.act(act));
-    m.finish([(Role::Logits, &out)])
+    norm_gate(&NormGate {
+        heads: 1,
+        width,
+        act: if silu { Act::Silu } else { Act::Sigmoid },
+        eps: 1e-6,
+        bf16: false,
+        expose_norm: false,
+        max_rows: 512,
+    })
 }
 
 #[test]
@@ -322,7 +319,7 @@ fn norm_gate_parity() {
         assert_eq!(entries, [want_entry], "{rows}x{width} silu={silu}");
         let w_raw = fill(vec![width], &mut rng);
         let w = Tensor::f32(w_raw.shape.clone(), form.roundtrip(w_raw.floats().unwrap()));
-        let x = fill(vec![rows, width], &mut rng);
+        let x = fill(vec![rows, 1, width], &mut rng);
         let z = fill(vec![rows, width], &mut rng);
         let want = run(&g, std::slice::from_ref(&w), 0, &[x.clone(), z.clone()]).unwrap();
         let mut runner = open(plan, &settings).unwrap();

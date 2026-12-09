@@ -4,6 +4,7 @@ use tessera_models_core::shared::{
     Attend, Dense, NOPE, ROPE, Stack, Steps, TapSink, cat, layer_norm, part, rows, turn_index,
 };
 use tessera_models_core::shared::{CodedExperts, ExpertSet, Indexer, PlainExperts, Swiglu};
+use tessera_models_core::shared::{NormGate, norm_gate};
 use tessera_trace::DimName::*;
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, DimName, Embed, Graph, Kept, Linear, Mask, Model, Norm,
@@ -488,12 +489,14 @@ impl Pass<'_> {
             }
             None => m.delta(width.recip(), [&q, &k, &v], [&decay, &rate]),
         };
-        let gate = h
-            .matmul(&w.g)
-            .reshape(self.lead([Heads.into(), HeadDim.into()]))
-            .act(Act::Sigmoid);
-        out.rms_norm(&w.o_norm, c.eps)
-            .mul(&gate)
+        let by = NormGate {
+            norm: &w.o_norm,
+            eps: c.eps,
+            act: Act::Sigmoid,
+            gate_first: true,
+        };
+        let shape = self.lead([Heads.into(), HeadDim.into()]);
+        norm_gate(m, &by, &out, &h.matmul(&w.g), shape)
             .reshape(self.lead([Heads * HeadDim]))
             .matmul(&w.o)
     }

@@ -91,6 +91,11 @@ impl Norm {
     pub fn of(t: Tensor) -> Self {
         Norm(t)
     }
+
+    /// The gains as stored.
+    pub fn stored(&self) -> &Tensor {
+        &self.0
+    }
 }
 
 impl Vector {

@@ -14,7 +14,7 @@ use tessera_models::qwen35::{Config, Mixing, Recurrent, program, stepper};
 use tessera_parity::{DRIFT, Spec, Stepper, loaded, suite};
 use tessera_run_device::testing::runs;
 use tessera_testkit::max_abs_diff;
-use tessera_trace::Composite::{Layer, Mlp, Model};
+use tessera_trace::Composite::{Layer, Mlp, Model, Named};
 use tessera_trace::DimName::{Context, Seqs};
 use tessera_trace::{Graph, PathSeg};
 
@@ -86,7 +86,7 @@ const SPEC: Spec = Spec {
     name: "qwen35",
     release,
     parameters: 26_895_998_464,
-    regions: &[(Layer, 64), (Mlp, 64), (Model, 1)],
+    regions: &[(Layer, 64), (Mlp, 64), (Model, 1), (Named, 48)],
     small: Some(|| program(&tessera_models::qwen35::small())),
     stepper: Some(STEPPER),
     files: &[(include_str!("manifests/hf.json"), release)],

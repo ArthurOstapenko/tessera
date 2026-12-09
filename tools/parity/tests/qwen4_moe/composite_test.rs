@@ -123,6 +123,6 @@ fn trim_keeps_whole() {
     let picked: Vec<bool> = picked.iter().map(|p| p.1).collect();
     assert_eq!(
         picked,
-        [false, false, false, false, false, true, true, true]
+        [false, false, false, false, false, false, true, true, true]
     );
 }

@@ -31,7 +31,7 @@ const SPEC: Spec = Spec {
         (Layer, 40),
         (Moe, 40),
         (Model, 1),
-        (Named, 161),
+        (Named, 191),
     ],
     small: Some(small),
     stepper: Some(STEPPER),
