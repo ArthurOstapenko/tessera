@@ -25,10 +25,6 @@ const DIM: u64 = 128;
 const RATIO: u64 = 4;
 const ROPE: u64 = 64;
 
-fn index_graph(seqs: u64, capacity: u64, group_topk: u64, cand_topk: u64) -> Graph {
-    index_graph_heads(HEADS, seqs, capacity, group_topk, cand_topk)
-}
-
 fn index_graph_heads(
     heads: u64,
     seqs: u64,
@@ -132,7 +128,7 @@ fn cuda_sm120() -> Device {
 
 #[test]
 fn group_index_long_context() {
-    let g = index_graph(1, 1_048_576, 512, 2048);
+    let g = index_graph_heads(HEADS, 1, 1_048_576, 512, 2048);
     for (kept, rows) in [(BF16_FORM, 2048), (BF16_FORM, 1), (FP8_FORM, 128)] {
         let mut dev = cuda_sm120();
         dev.pins = dev.pins.kept(kept);
@@ -230,12 +226,8 @@ fn check_group_index_parity(heads: u64, kept_form: &'static dyn Load, min_overla
         common::step_named(&plan, "fast_group_index");
         common::step_named(&plan, "fast_group_pool");
         let inputs = feeds(slots_v, pos_v);
-        check(
-            open(plan, &settings).unwrap().as_mut(),
-            &mut Store::default(),
-            &inputs,
-            tag,
-        );
+        let mut r = open(plan, &settings).unwrap();
+        check(r.as_mut(), &mut Store::default(), &inputs, tag);
     }
 
     // Multi-step boundary prefill and decode.
@@ -245,12 +237,8 @@ fn check_group_index_parity(heads: u64, kept_form: &'static dyn Load, min_overla
     for step_i in 0..3usize {
         let base = (step_i * rows) as u32;
         let inputs = feeds(vec![0u32; rows], (base..base + rows as u32).collect());
-        check(
-            r.as_mut(),
-            &mut store,
-            &inputs,
-            &format!("boundary_step_{step_i}"),
-        );
+        let tag = format!("boundary_step_{step_i}");
+        check(r.as_mut(), &mut store, &inputs, &tag);
     }
 }
 

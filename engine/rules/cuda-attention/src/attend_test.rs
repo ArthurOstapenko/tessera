@@ -266,32 +266,21 @@ fn mla_fp8_opt() {
     slice_latent(&mut g);
     let base = kept_dev(FP8_FORM);
     let opt = with_knob(base.clone(), "fast_mla_attend:fp8_q=1");
-    let e0 = entry_of(&ring_tree(&g, &base, 4), check_mla);
-    let e1 = entry_of(&ring_tree(&g, &opt, 4), check_mla);
-    assert_eq!(
-        (e0.as_str(), e1.as_str()),
-        ("tessera_mla_attend_512_fp8", "tessera_mla_attend_fp8_v512")
-    );
     let mut g64 = ring_graph(64, 1, MLA_WIDTH as u64, true);
     slice_latent(&mut g64);
     let opt64 = with_knob(base.clone(), "fast_mla_attend_64:fp8_q=1");
-    assert_eq!(
-        entry_of(&ring_tree(&g64, &base, 4), check_mla64),
-        "tessera_mla_attend_64_512_fp8"
-    );
-    assert_eq!(
-        entry_of(&ring_tree(&g64, &opt64, 4), check_mla64),
-        "tessera_mla_attend_64_fp8_v512"
-    );
-    assert_eq!(
-        entry_of(&ring_tree(&g, &opt64, 128), check_mla64),
-        "tessera_mla_attend_64_fp8_v512"
-    );
     let gnp = ring_graph(64, 1, MLA_LATENT as u64, true);
-    assert_eq!(
-        entry_of(&ring_tree(&gnp, &opt64, 4), check_mla64),
-        "tessera_mla_attend_64_nope_fp8_v512"
-    );
+    let (m, m64): (Check, Check) = (check_mla, check_mla64);
+    for (gr, dev, rows, check, want) in [
+        (&g, &base, 4, m, "tessera_mla_attend_512_fp8"),
+        (&g, &opt, 4, m, "tessera_mla_attend_fp8_v512"),
+        (&g64, &base, 4, m64, "tessera_mla_attend_64_512_fp8"),
+        (&g64, &opt64, 4, m64, "tessera_mla_attend_64_fp8_v512"),
+        (&g, &opt64, 128, m64, "tessera_mla_attend_64_fp8_v512"),
+        (&gnp, &opt64, 4, m64, "tessera_mla_attend_64_nope_fp8_v512"),
+    ] {
+        assert_eq!(entry_of(&ring_tree(gr, dev, rows), check), want);
+    }
     let i4 = with_knob(kept_dev(INT4_FORM), "fast_mla_attend:fp8_q=1");
     let ti = ring_tree(&g, &i4, 16);
     let oi = ti.node(ti.outputs[0].0).args[0];
@@ -344,24 +333,25 @@ fn indexer_knobs() {
     for s in ["fp8_q=0", "min_blocks=2", "qt_min_blocks=3"] {
         opt = with_knob(opt, &format!("fast_indexer:{s}"));
     }
-    let chk = |r: u64, de: &str, oe: &str, mac: &str| {
+    for (r, de, oe, mac) in [
+        (
+            1,
+            "tessera_indexer_mx8",
+            "tessera_indexer_fp8",
+            "IDX_MIN_BLOCKS 2",
+        ),
+        (
+            8,
+            "tessera_indexer_qt_mx8",
+            "tessera_indexer_qt_fp8",
+            "IDX_QT_MIN_BLOCKS 3",
+        ),
+    ] {
         let e0 = entry_of(&ring_tree(&g, &base, r), check_indexer);
         let d = draft_out(&ring_tree(&g, &opt, r), check_indexer);
         assert_eq!((e0.as_str(), d[0].kernel.source().entry()), (de, oe));
         assert!(draft_cuda_text(&d[0]).contains(&format!("#define {mac}")));
-    };
-    chk(
-        1,
-        "tessera_indexer_mx8",
-        "tessera_indexer_fp8",
-        "IDX_MIN_BLOCKS 2",
-    );
-    chk(
-        8,
-        "tessera_indexer_qt_mx8",
-        "tessera_indexer_qt_fp8",
-        "IDX_QT_MIN_BLOCKS 3",
-    );
+    }
 }
 
 #[test]
@@ -414,10 +404,8 @@ fn attend_bf16_io_defines() {
         let mut g = ring_graph(h, kvh, w as u64, mla);
         (g.entries[0].inputs[0].ty.dtype, g.nodes[0].ty.dtype) = (DType::Bf16, DType::Bf16);
         let dev = Device::default().pinned(Pins::default().kept(BF16_FORM).outputs(BF16_FORM));
-        let d = draft_out(
-            &ring_tree(&g, &dev, 1),
-            if mla { check_mla } else { check_gqa },
-        );
+        let check: Check = if mla { check_mla } else { check_gqa };
+        let d = draft_out(&ring_tree(&g, &dev, 1), check);
         let (ca, cr) = (draft_cuda_text(&d[0]), draft_cuda_text(&d[1]));
         assert_eq!(d.len(), 2);
         assert!(d[0].kernel.accepts(0, BF16_FORM) && d[0].kernel.accepts(5, BF16_FORM));
@@ -434,23 +422,15 @@ fn reducer_override_storage() {
     let dir = tessera_testkit::scratch(&format!("attend-reduce-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let files = Overrides::<()>::new(dir.clone(), Backend::Cuda);
-    for mla in [true, false] {
-        let (rule, w) = if mla {
-            ("fast_mla_attend", MLA_WIDTH)
-        } else {
-            ("fast_gqa_attend", GQA_WIDTH)
-        };
+    for (mla, rule, w, check) in [
+        (true, "fast_mla_attend", MLA_WIDTH, check_mla as Check),
+        (false, "fast_gqa_attend", GQA_WIDTH, check_gqa),
+    ] {
         let g = ring_graph(16, 1, w as u64, mla);
         let key = |form| {
-            let pins = Pins::default().kept(BF16_FORM).outputs(form);
-            let dev = with_knob(
-                Device::default().pinned(pins),
-                &format!("{rule}:reduce_threads=256"),
-            );
-            let d = draft_out(
-                &ring_tree(&g, &dev, 1),
-                if mla { check_mla } else { check_gqa },
-            );
+            let dev = Device::default().pinned(Pins::default().kept(BF16_FORM).outputs(form));
+            let dev = with_knob(dev, &format!("{rule}:reduce_threads=256"));
+            let d = draft_out(&ring_tree(&g, &dev, 1), check);
             let Source::Fixed { text, entry } = d[1].kernel.source() else {
                 panic!()
             };
@@ -560,11 +540,8 @@ fn sm121_mla_wave_splits() {
     let (mut sm121, mut sm120) = (kept_dev(BF16_FORM), kept_dev(BF16_FORM));
     (sm121.platform.arch, sm120.platform.arch) = ("sm_121".into(), "sm_120".into());
     let sp = |d, r| {
-        *draft_out(&ring_tree(&g, d, r), check_mla)[0]
-            .kernel
-            .sizes()
-            .last()
-            .unwrap()
+        let ds = draft_out(&ring_tree(&g, d, r), check_mla);
+        *ds[0].kernel.sizes().last().unwrap()
     };
     let (rs, w1, w0) = (
         [1, 2, 4, 8, 16, 64, 256],
@@ -594,10 +571,7 @@ fn sm121_indexer_qt_plan() {
     };
     let chk = |a: &str, f: &'static dyn Load, want: &str| {
         assert_eq!(
-            draft_out(&ring_tree(&g, &dev_for(a, f), 1), check_indexer)[0]
-                .kernel
-                .source()
-                .entry(),
+            entry_of(&ring_tree(&g, &dev_for(a, f), 1), check_indexer),
             want
         );
     };
@@ -651,10 +625,8 @@ fn mla_nope_matches() {
     chk(INT4_FORM, false, 4, "tessera_mla_attend_nope_int4");
     chk(INT4_FORM, true, 16, MLA_NOPE_I4_32_ENTRY);
     let g16 = ring_graph(16, 1, MLA_LATENT as u64, true);
-    assert_eq!(
-        entry_of(&ring_tree(&g16, &kept_dev(FP8_FORM), 4), check_mla),
-        "tessera_mla_attend_nope_fp8"
-    );
+    let t16 = ring_tree(&g16, &kept_dev(FP8_FORM), 4);
+    assert_eq!(entry_of(&t16, check_mla), "tessera_mla_attend_nope_fp8");
 }
 
 #[test]
@@ -686,10 +658,8 @@ fn mla64_kv3_plan() {
     let chk = |sg: &Graph, f: &'static dyn Load, smem: usize, kv3: bool| {
         let d = draft_out(&paged_tree(sg, &kept_dev(f), 4), check_mla64);
         assert_eq!(d[0].kernel.needs().dynamic_shared, smem);
-        assert_eq!(
-            draft_cuda_text(&d[0]).contains("#define MLA64_KV3 1\n"),
-            kv3
-        );
+        let has_kv3 = draft_cuda_text(&d[0]).contains("#define MLA64_KV3 1\n");
+        assert_eq!(has_kv3, kv3);
     };
     chk(&sg, BF16_FORM, MLA64_SMEM, false);
     sg.dims[5] = Dim::fixed(HeadDim, MLA_LATENT as u64);

@@ -5,7 +5,6 @@ use tessera_cuda_attention as _;
 
 mod common;
 
-use tessera_device::Backend;
 use tessera_graph::DimName::{self, Context, Rows, Seqs};
 use tessera_graph::{Graph, Mask, NodeId, Op, Role};
 use tessera_interp::{Store, Tensor, run, run_kept};
@@ -16,7 +15,6 @@ use tessera_lower::{
     kept, lower,
 };
 use tessera_run::{Backed, HostPool, open};
-use tessera_run_device::testing::runs;
 
 use common::{
     HOST_BIT, SKIP, assert_close, assert_out, forward_gqa256_graph, make_ids, max_abs_diff,
@@ -210,12 +208,8 @@ fn check_empty_sink(settings: &tessera_lower::Settings) {
     runner.load(0, sink.weight.view()).unwrap();
     for (label, feeds, want) in [("call0", &sink.f0, &sink.w0), ("empty", &sink.f1, &sink.w1)] {
         let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
-        assert_out(
-            &format!("sink {label}"),
-            &runner.run(&views).unwrap(),
-            want,
-            1.0e-5,
-        );
+        let got = runner.run(&views).unwrap();
+        assert_out(&format!("sink {label}"), &got, want, 1.0e-5);
     }
 }
 
@@ -307,13 +301,8 @@ fn check_small_and_extreme(settings: &tessera_lower::Settings) {
         Tensor::f32(vec![1, 3, 2, 256], vec![f32::MAX; 3 * 2 * 256]),
         Tensor::u32(vec![1, 3, 48], ids_max3),
     ];
-    let got3 = run_f32(
-        settings,
-        &dev,
-        &g_max3,
-        &[(Seqs, 1), (Context, 3)],
-        &ins_max3,
-    );
+    let sizes3 = [(Seqs, 1), (Context, 3)];
+    let got3 = run_f32(settings, &dev, &g_max3, &sizes3, &ins_max3);
     assert!(all_max(&got3), "max3: expected finite f32::MAX");
 }
 
@@ -446,12 +435,7 @@ fn check_split_pool(settings: &tessera_lower::Settings) {
     runner.replan(&plan_dec).unwrap();
     upload_u32(&mut *runner, plan_dec.table.unwrap(), &[HOST_BIT | 2, 0]);
     upload_u32(&mut *runner, plan_dec.index_table.unwrap(), &[0, 1]);
-    close(
-        "split-pool host-tier decode",
-        &dec_in,
-        &want_dec,
-        &mut *runner,
-    );
+    close("split-pool host decode", &dec_in, &want_dec, &mut *runner);
 }
 
 fn pad_f32(t: &Tensor, bucket: usize) -> Tensor {
@@ -546,12 +530,8 @@ fn check_bucketed_rows(settings: &tessera_lower::Settings) {
         let all_out = got[0].floats().unwrap();
         let live_elems = live * 24 * 256;
         let label = format!("bucketed live={live}");
-        assert_close(
-            &label,
-            &all_out[..live_elems],
-            want[0].floats().unwrap(),
-            1.0e-5,
-        );
+        let want = want[0].floats().unwrap();
+        assert_close(&label, &all_out[..live_elems], want, 1.0e-5);
         assert!(
             all_out[live_elems..].iter().all(|&v| v == -777.0),
             "{label}: inactive output rows were overwritten"
@@ -599,19 +579,12 @@ fn check_same_channel_cancel(settings: &tessera_lower::Settings) {
                 got[0]
             );
         };
-    let (max, z4) = (f32::MAX, [0.0; 4]);
+    let (max, z4, bit1) = (f32::MAX, [0.0; 4], f32::from_bits(1));
 
     // Four equal scores: MAX, -MAX, from_bits(4), 0 -> bits(1).
     let four = [max, -max, f32::from_bits(4), 0.0];
-    case("cancel4", &z4, &four, 8, &[0, 1, 2, 3], f32::from_bits(1));
-    case(
-        "cancel4",
-        &z4,
-        &four,
-        32,
-        &[0, 8, 16, 24],
-        f32::from_bits(1),
-    );
+    case("cancel4", &z4, &four, 8, &[0, 1, 2, 3], bit1);
+    case("cancel4", &z4, &four, 32, &[0, 8, 16, 24], bit1);
 
     // Three equal scores: MAX, -MAX, 0 -> exact 0.0.
     let three = [max, -max, 0.0];
@@ -637,10 +610,7 @@ fn check_same_channel_cancel(settings: &tessera_lower::Settings) {
 
 #[test]
 fn gqa256_f32_edges() {
-    for settings in runs() {
-        if settings.gpu() != Some(Backend::Cuda) {
-            continue;
-        }
+    for settings in common::cuda_runs() {
         check_exact_and_range(&settings);
         check_holes_and_windows(&settings);
         check_empty_sink(&settings);

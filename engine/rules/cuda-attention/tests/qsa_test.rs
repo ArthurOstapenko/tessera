@@ -3,7 +3,9 @@
 use tessera_attention as _;
 use tessera_cuda_attention as _;
 
-use tessera_device::Backend;
+mod common;
+
+use common::cuda_runs;
 use tessera_graph::DimName::{self, Context, Rows, Seqs};
 use tessera_graph::{Graph, QsaMrope};
 use tessera_interp::{Store, Tensor, run, run_kept};
@@ -11,7 +13,6 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
 use tessera_lower::{Device, Pins, Plan, Settings, kept, lower};
 use tessera_rule_cases::testing::reverse_pages;
 use tessera_run::{Run, open};
-use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{QsaIndex, qsa_index};
 use tessera_testkit::{Noise, fill};
 
@@ -37,12 +38,6 @@ fn qsa(seqs: u64, ctx: u64, rows: Option<u64>, [c, b, r]: [u32; 3]) -> QsaIndex 
         mrope: None,
         block_cache: false,
     }
-}
-
-fn cuda_runs() -> Vec<Settings> {
-    let mut out = runs();
-    out.retain(|s| s.gpu() == Some(Backend::Cuda));
-    out
 }
 
 fn ids(got: &[Tensor]) -> Vec<usize> {
@@ -410,11 +405,7 @@ fn qwen4_mrope_whole() {
     let feeds: Vec<Tensor> = g.entries[0].inputs.iter().map(fill_in).collect();
     for settings in cuda_runs() {
         let (plan, got, want) = fast_and_parent(&settings, &g, &sizes, &w, &feeds);
-        let keys = plan
-            .steps
-            .iter()
-            .find(|s| s.kernel.name() == "fast_qsa_keys");
-        let source = keys.expect("fast_qsa_keys").kernel.source();
+        let source = common::step_named(&plan, "fast_qsa_keys").kernel.source();
         assert_eq!(source.entry(), "tessera_qsa_keys");
         assert_eq!(got, want, "fast_qsa against the portable CUDA plan");
     }

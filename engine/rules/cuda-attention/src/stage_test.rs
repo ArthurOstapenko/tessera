@@ -17,17 +17,12 @@ pub(super) fn sparse_mla(heads: u64, picks: u64) -> Graph {
         Dim::fixed(TopK, picks),
     ]);
     let port = |role, ty| Port { role, ty };
+    let rows_f32 = |dims: [_; 3]| TensorType::new(dims, DType::F32);
     let [q, kv, slots, pos, ids] = m.entry(
         EntryKind::Step,
         [
-            port(
-                Role::Tokens,
-                TensorType::new([Rows, Heads, HeadDim], DType::F32),
-            ),
-            port(
-                Role::Tokens,
-                TensorType::new([Rows, KvHeads, HeadDim], DType::F32),
-            ),
+            port(Role::Tokens, rows_f32([Rows, Heads, HeadDim])),
+            port(Role::Tokens, rows_f32([Rows, KvHeads, HeadDim])),
             port(Role::Slots, TensorType::new([Rows], DType::U32)),
             port(Role::Positions, TensorType::new([Rows], DType::U32)),
             port(Role::Tokens, TensorType::new([Rows, TopK], DType::U32)),
@@ -95,14 +90,13 @@ fn host_stage_plan() {
     let g = sparse_mla(64, 2048);
     let dev = cuda_dev();
 
-    let t_small = paged_tree(&g, &dev, 4);
-    let d_small = check_mla64(&t_small, t_small.outputs[0].0)
-        .unwrap()
-        .unwrap();
-    assert_eq!(d_small[0].kernel.name(), "fast_mla_attend_64");
+    let drafts = |dev: &Device, rows| {
+        let t = paged_tree(&g, dev, rows);
+        check_mla64(&t, t.outputs[0].0).unwrap().unwrap()
+    };
+    assert_eq!(drafts(&dev, 4)[0].kernel.name(), "fast_mla_attend_64");
 
-    let t_pre = paged_tree(&g, &dev, 256);
-    let d_pre = check_mla64(&t_pre, t_pre.outputs[0].0).unwrap().unwrap();
+    let d_pre = drafts(&dev, 256);
     assert_eq!(d_pre.len(), 2);
     assert_eq!(d_pre[0].kernel.name(), "fast_mla_stage");
     assert_eq!(d_pre[1].reads.last(), Some(&Read::Draft(0)));
@@ -112,19 +106,11 @@ fn host_stage_plan() {
     off.knobs
         .parse("fast_mla_attend_64:host_stage_min_rows=0")
         .unwrap();
-    let t_off = paged_tree(&g, &off, 256);
-    assert_eq!(
-        check_mla64(&t_off, t_off.outputs[0].0)
-            .unwrap()
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(drafts(&off, 256).len(), 1);
 
     let mut sp = dev.clone();
     sp.knobs.parse("fast_mla_attend_64:splits=2").unwrap();
-    let t_sp = paged_tree(&g, &sp, 256);
-    let d_sp = check_mla64(&t_sp, t_sp.outputs[0].0).unwrap().unwrap();
+    let d_sp = drafts(&sp, 256);
     assert_eq!(d_sp.len(), 3);
     assert_eq!(d_sp[2].reads, vec![Read::Draft(1)]);
 

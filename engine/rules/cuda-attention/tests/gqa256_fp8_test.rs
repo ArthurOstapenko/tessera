@@ -6,9 +6,9 @@ use tessera_cuda_attention as _;
 mod common;
 
 use common::{
-    HOST_BIT, SKIP, assert_close, assert_out, find_entry, ragged_gqa256_graph as ragged_graph,
+    HOST_BIT, SKIP, assert_close, assert_out, cuda_runs, find_entry,
+    ragged_gqa256_graph as ragged_graph,
 };
-use tessera_device::Backend;
 use tessera_graph::DimName::{self, Context, Rows, Seqs};
 use tessera_graph::{DType, Graph, Op};
 use tessera_interp::{Store, Tensor, run_kept};
@@ -16,7 +16,6 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load, NVFP4_FORM};
 use tessera_lower::{Compute, Device, Pins, Settings, kept, lower};
 use tessera_rule_cases::testing::reverse_pages;
 use tessera_run::{Backed, HostPool, open};
-use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, fill, x_pair_of};
 
 fn with_scale(mut g: Graph, scale: f32) -> Graph {
@@ -26,14 +25,6 @@ fn with_scale(mut g: Graph, scale: f32) -> Graph {
         }
     }
     g
-}
-
-macro_rules! cuda_runs {
-    () => {
-        runs()
-            .into_iter()
-            .filter(|s| s.gpu() == Some(Backend::Cuda))
-    };
 }
 
 fn fp8_dev(settings: &Settings, pins: Pins, splits: Option<usize>) -> Device {
@@ -131,7 +122,7 @@ fn gqa256_fp8_io_variants() {
         let mut views_bf16 = views_f32.clone();
         views_bf16[0] = q_bf16.view();
 
-        for settings in cuda_runs!() {
+        for settings in cuda_runs() {
             for &(q_dt, y_form, splits, prefix) in &variants {
                 let want_entry = format!("{prefix}tessera_gqa256_attend_{suffix}");
                 let mut g = g_ref.clone();
@@ -149,12 +140,8 @@ fn gqa256_fp8_io_variants() {
                     .view()
                     .to_f32()
                     .unwrap();
-                assert_close(
-                    &format!("{want_entry} splits={splits} snap={snap}"),
-                    &got,
-                    expected,
-                    tol,
-                );
+                let label = format!("{want_entry} splits={splits} snap={snap}");
+                assert_close(&label, &got, expected, tol);
             }
         }
     }
@@ -246,20 +233,15 @@ fn gqa256_fp8_picks_holes() {
             }
             let feeds = pack_feeds(q_t, k_t, v_t, ids, slots, positions, picks);
             let want = run_kept(&g, &[], &mut Store::default(), 0, &feeds).unwrap();
-            let expected = want[0].floats().unwrap();
             let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
 
-            for settings in cuda_runs!() {
+            for settings in cuda_runs() {
                 let dev = fp8_dev(&settings, Pins::all(BF16_FORM).kept(kv_form), Some(splits));
                 let plan = lower(&g, 0, &sizes, &dev).unwrap();
                 common::step_named(&plan, "fast_gqa256_attend");
                 let got = open(plan, &settings).unwrap().run(&views).unwrap();
-                assert_close(
-                    &format!("{} picks={picks} splits={splits}", kv_form.name()),
-                    got[0].floats().unwrap(),
-                    expected,
-                    tol,
-                );
+                let label = format!("{} picks={picks} splits={splits}", kv_form.name());
+                assert_out(&label, &got, &want, tol);
             }
         }
     }
@@ -310,7 +292,7 @@ fn gqa256_fp8_sinks_splitk() {
             feed_sets.push(f);
         }
 
-        for settings in cuda_runs!() {
+        for settings in cuda_runs() {
             for (kv_form, tol) in [(FP8_FORM, 3.0e-2f32), (NVFP4_FORM, 5.0e-2)] {
                 let dev = fp8_dev(&settings, Pins::all(F32_FORM).kept(kv_form), Some(splits));
                 let plan = lower(&g, 0, &sizes, &dev).unwrap();
@@ -321,16 +303,9 @@ fn gqa256_fp8_sinks_splitk() {
                 runner.load(0, w_sink.view()).unwrap();
                 for (ci, (feeds, want)) in feed_sets.iter().zip(&ref_outs).enumerate() {
                     let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
-                    let got = runner.run(&views).unwrap();
-                    assert_out(
-                        &format!(
-                            "{} sinks picks={picks} splits={splits} call={ci}",
-                            kv_form.name()
-                        ),
-                        &got,
-                        want,
-                        tol,
-                    );
+                    let form = kv_form.name();
+                    let label = format!("{form} sinks picks={picks} splits={splits} call={ci}");
+                    assert_out(&label, &runner.run(&views).unwrap(), want, tol);
                 }
             }
         }
@@ -377,7 +352,7 @@ fn gqa256_fp8_range_nan() {
     let feeds_nan = feeds_of(q_nan);
     let views_nan: Vec<_> = feeds_nan.iter().map(Tensor::view).collect();
 
-    for settings in cuda_runs!() {
+    for settings in cuda_runs() {
         for kv_form in [FP8_FORM, NVFP4_FORM] {
             let dev = fp8_dev(&settings, Pins::all(F32_FORM).kept(kv_form), None);
             let plan = lower(&g, 0, &sizes, &dev).unwrap();
@@ -422,10 +397,9 @@ fn gqa256_fp8_layouts_host() {
         picks,
     );
     let want = run_kept(&g, &[], &mut Store::default(), 0, &feeds).unwrap();
-    let expected = want[0].floats().unwrap();
     let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
 
-    for settings in cuda_runs!() {
+    for settings in cuda_runs() {
         for (kv_form, tol, host_tol) in [
             (FP8_FORM, 4.0e-2f32, 1.0e-2f32),
             (NVFP4_FORM, 2.5e-1, 5.0e-2),
@@ -442,12 +416,7 @@ fn gqa256_fp8_layouts_host() {
                     reverse_pages(runner.as_mut()).unwrap();
                 }
                 let got = runner.run(&views).unwrap();
-                assert_close(
-                    &format!("{} {label}", kv_form.name()),
-                    got[0].floats().unwrap(),
-                    expected,
-                    tol,
-                );
+                assert_out(&format!("{} {label}", kv_form.name()), &got, &want, tol);
             }
 
             // Mixed TIER_HOST (page 0 zeroed, VRAM poisoned) + VRAM (page 1).
@@ -480,12 +449,8 @@ fn gqa256_fp8_layouts_host() {
             let v_m: Vec<_> = f_m.iter().map(Tensor::view).collect();
             let got = runner.run(&v_m).unwrap();
             let out = got[0].floats().unwrap();
-            assert_close(
-                &format!("{} tier_host mixed tile", kv_form.name()),
-                out,
-                &vec![1.0f32; out.len()],
-                host_tol,
-            );
+            let label = format!("{} tier_host mixed tile", kv_form.name());
+            assert_close(&label, out, &vec![1.0f32; out.len()], host_tol);
         }
     }
 }
@@ -569,7 +534,7 @@ fn gqa256_fp8_accum() {
     let want_t = run_kept(&g_tail, &[], &mut Store::default(), 0, &feeds_t).unwrap();
     let vt: Vec<_> = feeds_t.iter().map(Tensor::view).collect();
 
-    for settings in cuda_runs!() {
+    for settings in cuda_runs() {
         let mut dev = fp8_dev(&settings, Pins::all(F32_FORM).kept(FP8_FORM), None);
         let run1 = |g: &Graph, d: &Device, v: &[_]| {
             open(lower(g, 0, &sizes, d).unwrap(), &settings)
@@ -613,7 +578,7 @@ fn gqa256_fp8_ring_wrap() {
         let feeds = pack_feeds(q_t, k_t, v_t, ids, vec![0; rows], positions, picks);
         let want = run_kept(&g, &[], &mut Store::default(), 0, &feeds).unwrap();
         let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
-        for settings in cuda_runs!() {
+        for settings in cuda_runs() {
             for splits in [1usize, 2] {
                 let base = fp8_dev(&settings, Pins::all(BF16_FORM).kept(kv_form), Some(splits));
                 let has_mma = kv_form.name() == "fp8"
@@ -632,17 +597,10 @@ fn gqa256_fp8_ring_wrap() {
                     }
                     let mut runner = open(lower(&g, 0, &sizes, &dev).unwrap(), &settings).unwrap();
                     let t = if fp8_mma { tol.max(3.0e-2) } else { tol };
+                    let label = format!("{} ring mma={fp8_mma} splits={splits}", kv_form.name());
                     for rep in 0..8 {
                         let got = runner.run(&views).unwrap();
-                        assert_out(
-                            &format!(
-                                "{} ring mma={fp8_mma} splits={splits} rep={rep}",
-                                kv_form.name()
-                            ),
-                            &got,
-                            &want,
-                            t,
-                        );
+                        assert_out(&format!("{label} rep={rep}"), &got, &want, t);
                     }
                 }
             }

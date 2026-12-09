@@ -7,7 +7,7 @@ use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::Load;
-use tessera_lower::{Compute, Device, Limits, Pins, Plan, Source, lower};
+use tessera_lower::{Compute, Device, Limits, Pins, Plan, Settings, Source, lower};
 
 pub const SKIP: u32 = u32::MAX;
 pub const SCALE: f32 = 1.0 / 16.0;
@@ -273,6 +273,13 @@ pub fn cuda_dev(arch: &str, compute: Compute) -> Device {
             memory: 128 << 30,
         }))
         .with_compute(compute)
+}
+
+/// The CUDA run settings of this machine.
+pub fn cuda_runs() -> Vec<Settings> {
+    let mut out = tessera_run_device::testing::runs();
+    out.retain(|s| s.gpu() == Some(tessera_device::Backend::Cuda));
+    out
 }
 
 pub fn step_named<'a>(p: &'a Plan, name: &str) -> &'a tessera_lower::Step {

@@ -10,11 +10,8 @@ use tessera_graph::DimName::{self, HeadDim, Heads, Hidden, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{
-    Backend, COMMIT, Compute, Device, PEEK, Pick, Pins, Plan, Shape, Source, lower,
-};
+use tessera_lower::{COMMIT, Compute, Device, PEEK, Pins, Plan, Shape, Source, lower};
 use tessera_run::{Run, open};
-use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::ragged_delta;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff, x_pair_of};
 use tessera_trace::Model;
@@ -46,13 +43,11 @@ fn bf16_graph(seqs: u64, [h, kh, dk, dv]: [u64; 4], max_rows: u64) -> Graph {
     let qk = TensorType::new([Rows, KvHeads, HeadDim], DType::Bf16);
     let gt = TensorType::new([Rows, Heads], DType::Bf16);
     let it = TensorType::new([Rows], DType::U32);
+    let vt = TensorType::new([Rows, Heads, Hidden], DType::Bf16);
     let specs = [
         (Role::Tokens, qk.clone()),
         (Role::Tokens, qk),
-        (
-            Role::Tokens,
-            TensorType::new([Rows, Heads, Hidden], DType::Bf16),
-        ),
+        (Role::Tokens, vt),
         (Role::Tokens, gt.clone()),
         (Role::Tokens, gt),
         (Role::Slots, it.clone()),
@@ -200,10 +195,7 @@ fn delta_dec_parity() {
     let (dims, lim) = ([24usize, 8, 128, 128], (1e-4, 0.999999));
     let g_f32 = ragged_delta(30, [24, 8, 128, 128], 64);
 
-    for settings in runs()
-        .into_iter()
-        .filter(|s| s.backend == Pick::Gpu(Backend::Cuda))
-    {
+    for settings in common::cuda_runs() {
         let dev = Device::guess(&settings).with_compute(Compute::Bf16);
         let run_new = |g: &Graph, r: u64, x: &[Tensor; 7]| {
             let mut rn = open(low(g, &[(Rows, r)], &dev), &settings).unwrap();
@@ -243,12 +235,8 @@ fn delta_dec_parity() {
         let fwd = runner.plan().forward();
         runner.submit(fwd).unwrap();
         let got_pk = runner.read(runner.plan().outputs[0].slot).unwrap();
-        check_t(
-            &got_pk,
-            &ref_one(&g_f32, &mut store.clone(), &pk_in),
-            lim,
-            "peek",
-        );
+        let want_pk = ref_one(&g_f32, &mut store.clone(), &pk_in);
+        check_t(&got_pk, &want_pk, lim, "peek");
 
         runner.bind(COMMIT, 4);
         runner.submit(cm).unwrap();

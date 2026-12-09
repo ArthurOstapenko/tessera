@@ -13,7 +13,6 @@ use tessera_lower::form::{BF16_FORM, FP8_FORM};
 use tessera_lower::{Compute, Device, Pins, kept, lower};
 use tessera_rule_cases::testing::reverse_pages;
 use tessera_run::{open, overrides::entry};
-use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{QsaIndex, qsa_index};
 use tessera_testkit::{Noise, fill};
 
@@ -104,8 +103,8 @@ fn qsa_tc_parity() {
     };
     let chunks = [mk(0, &mut n), mk(16, &mut n), mk(32, &mut n)];
     let pins = Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM);
-    for cfg in runs() {
-        if cfg.gpu() != Some(Backend::Cuda) || Device::guess(&cfg).platform.fp16_tile().is_none() {
+    for cfg in common::cuda_runs() {
+        if Device::guess(&cfg).platform.fp16_tile().is_none() {
             continue;
         }
         let mut de = Device::guess(&cfg).pinned(pins.clone());
@@ -374,10 +373,7 @@ fn qsa_topk_compact_parity() {
         [(Seqs, 1), (Context, 2048), (Rows, 8)],
     );
     let cases = gen_topk_cases();
-    for cfg in runs() {
-        if cfg.gpu() != Some(Backend::Cuda) {
-            continue;
-        }
+    for cfg in common::cuda_runs() {
         let dev = Device::guess(&cfg);
         let plan = lower(&g, 0, &sz, &dev).unwrap();
         let Source::Fixed { text, entry } =

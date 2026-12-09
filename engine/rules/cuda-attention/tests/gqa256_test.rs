@@ -6,14 +6,12 @@ use tessera_attention as _;
 use tessera_cuda_attention as _;
 
 use common::{SKIP, assert_out, ragged_gqa256_graph, whole_gqa256_graph};
-use tessera_device::Backend;
 use tessera_graph::DType;
 use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
 use tessera_lower::{Compute, Device, Pins, lower};
 use tessera_run::open;
-use tessera_run_device::testing::runs;
 
 /// The q dtype of the case format is f32 only.
 #[test]
@@ -89,10 +87,7 @@ fn gqa256_crafted_parity() {
     let step_sz = [(Seqs, 1), (Context, 64), (Rows, 1)];
     let whole_sz = [(Seqs, 1), (Context, ctx as u64)];
 
-    for settings in runs() {
-        if settings.gpu() != Some(Backend::Cuda) {
-            continue;
-        }
+    for settings in common::cuda_runs() {
         let dev = |pins: Pins, compute| Device::guess(&settings).pinned(pins).with_compute(compute);
 
         let dev_h = dev(Pins::all(F32_FORM), Compute::Bf16);
@@ -101,16 +96,9 @@ fn gqa256_crafted_parity() {
         let got_h = open(plan_h, &settings).unwrap().run(&hole_views).unwrap();
         assert_out("holes", &got_h, &hole_want, 1.0e-2);
 
-        let plan_e = lower(
-            &g_whole,
-            0,
-            &whole_sz,
-            &dev(Pins::all(F32_FORM), Compute::Exact),
-        );
-        let got_e = open(plan_e.unwrap(), &settings)
-            .unwrap()
-            .run(&exact_views)
-            .unwrap();
+        let dev_e = dev(Pins::all(F32_FORM), Compute::Exact);
+        let plan_e = lower(&g_whole, 0, &whole_sz, &dev_e).unwrap();
+        let got_e = open(plan_e, &settings).unwrap().run(&exact_views).unwrap();
         assert!(
             got_e[0].floats().unwrap().iter().all(|&v| v == 257.0),
             "Compute::Exact must keep 257.0 exact"
@@ -123,12 +111,8 @@ fn gqa256_crafted_parity() {
         let mut runner = open(plan_s, &settings).unwrap();
         runner.load(0, sink.weight.view()).unwrap();
         for (i, (v, w)) in [(&v0, &sink.w0), (&v1, &sink.w1)].into_iter().enumerate() {
-            assert_out(
-                &format!("sink call {i}"),
-                &runner.run(v).unwrap(),
-                w,
-                1.0e-2,
-            );
+            let got = runner.run(v).unwrap();
+            assert_out(&format!("sink call {i}"), &got, w, 1.0e-2);
         }
 
         let pins_f = Pins::all(F32_FORM).kept(FP8_FORM);
