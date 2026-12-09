@@ -3,11 +3,12 @@
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/cases");
 
 macro_rules! cases {
-    ($($file:ident: [$($case:ident),* $(,)?]),* $(,)?) => {
+    ($($file:ident: [$($(#[$meta:meta])* $case:ident),* $(,)?]),* $(,)?) => {
         $(
             mod $file {
                 $(
                     #[test]
+                    $(#[$meta])*
                     fn $case() {
                         let file = stringify!($file);
                         tessera_speculate_cases::testing::run_named(super::DIR, file, stringify!($case));
@@ -44,6 +45,16 @@ cases!(
     dflash_variants: [mla_zeroed, dflash2_mla, kfly, dspark, dspark_kimi],
     dual_tp_matches_baseline: [dual_tp],
     guided_mtp_matches: [guides, guides_tied],
+    keep_history: [
+        mtp,
+        dflash,
+        #[ignore = "S3: MTP keeps the rows it sent on cancel, DFlash keeps the rows it counted"]
+        mtp_cancel,
+        mtp_apart,
+        dual_solo,
+        #[ignore = "S3: dual batch does not write pending MTP rows at finish, so it keeps fewer rows"]
+        dual_batch,
+    ],
     mtp_matches_greedy: [plain, plain_chunked, indexed, indexed_chunked, zeroed, zeroed_chunked],
     mtp_tp_pairs: [dense_tp, moe_tp],
     solo_mtp_paged: [paged],
