@@ -102,7 +102,7 @@ fn gen1_groups() -> usize {
 }
 
 fn is_k2_spec(bits: u32, book: u32) -> bool {
-    is_k2_form(bits, book) && !is_mul1_f16(book) && matches!(bits, 3 | 4)
+    is_k2_form(bits, book) && !is_mul1_f16(book) && matches!(bits, 3 | 4 | 5 | 6 | 8)
 }
 
 fn dtr_source(t: &TrellisMma) -> Source {

@@ -105,7 +105,7 @@ using dtr_wide_smem = trellis::stage_smem<float[32][128], 3072u>;
 using ptr_smem = trellis::stage_smem<float[128], trellis::runtime_words>;
 template <typename S> struct is_db_smem { static constexpr bool value = false; };
 #if defined(MMA_K2_BOOK) && defined(MMA_K2_BITS) && defined(MMA_K2_TURNED) && defined(MMA_K2_SPLIT) \
-    && (MMA_K2_BITS == 3 || MMA_K2_BITS == 4)
+    && (MMA_K2_BITS >= 3 && MMA_K2_BITS <= 8)
 #define MMA_K2_SPEC 1
 template <typename Out, u32 W>
 union alignas(16) stage_db_smem { struct { u32 btab[2048]; u32 wtiles[2][W]; } k; Out out; };
