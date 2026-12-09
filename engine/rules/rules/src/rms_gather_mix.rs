@@ -1,7 +1,7 @@
 //! Fused RMS norm, table gather multiply, and weighted mix kernel.
 
 use tessera_codegen::prelude::*;
-use tessera_graph::{Op, Select, Stage};
+use tessera_graph::Op;
 use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::{
     Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, ToArg, Tree,
@@ -342,96 +342,87 @@ pub(super) fn is_plain_float(form: &dyn Stored) -> bool {
     matches!(form.name(), "f32" | "bf16" | "f16")
 }
 
-/// Matches `rms(x)` paired with `gather(table, ids)` in either order.
-pub(super) fn match_pair(
-    tree: &Tree,
-    a: T,
-    b: T,
-    shape: &[usize],
-) -> Option<(T, f32, T, T, usize)> {
-    let try_one = |rms_t: T, gather_t: T| -> Option<(T, f32, T, T, usize)> {
-        if tree.root(rms_t) || tree.root(gather_t) {
-            return None;
-        }
-        let rms = tree.node(rms_t);
-        let Term::Stage(Stage::Rms { eps }) = rms.term else {
-            return None;
-        };
-        let x = *rms.args.first()?;
-        if tree.node(x).shape != shape {
-            return None;
-        }
-        let gather = tree.node(gather_t);
-        if gather.term != Term::Op(Op::Select(Select::Gather)) {
-            return None;
-        }
-        let (table, ids) = (*gather.args.first()?, *gather.args.get(1)?);
-        if matches!(tree.node(table).term, Term::Op(Op::Append(_))) {
-            return None;
-        }
-        let table_rows = *tree.node(table).shape.first()?;
-        Some((x, eps, table, ids, table_rows))
+tessera_composites::want! {
+    const MIX = "rms_gather_mix" reads "rms_gather_mix" {
+        inputs: ["x", "table", "ids", "gates"],
+        outputs: ["mix"],
+        values: ["eps"],
+        bodies: [0x6779_3fca_7b29_ef62, 0xceb3_c38d_de39_a9c0],
+    }
+}
+
+/// The reads and sizes of one normed, scaled mix.
+pub(super) struct Site {
+    /// Rows, table, ids and gates.
+    pub reads: [T; 4],
+    pub eps: f32,
+    pub outer: usize,
+    pub count: usize,
+    pub inner: usize,
+    pub table_rows: usize,
+}
+
+fn site(tree: &Tree, at: T) -> Option<Site> {
+    let tessera_composites::Named {
+        inputs: reads,
+        outputs: [_],
+        values: [eps],
+        counts: [],
+        compute: _,
+    } = tessera_composites::Named::find(tree, at, &MIX)?;
+    let [x, table, ids, w] = reads;
+    let Term::Op(Op::Mix(axis)) = tree.node(at).term else {
+        return None;
     };
-    try_one(a, b).or_else(|| try_one(b, a))
+    let (shape, axis) = (&tree.node(x).shape, axis as usize);
+    if axis + 1 >= shape.len() || matches!(tree.node(table).term, Term::Op(Op::Append(_))) {
+        return None;
+    }
+    let outer: usize = shape[..axis].iter().product();
+    let count = shape[axis];
+    let inner: usize = shape[axis + 1..].iter().product();
+    let table_rows = *tree.node(table).shape.first()?;
+    let sized = outer > 0
+        && count > 0
+        && inner >= WIDE as usize
+        && inner.is_multiple_of(WIDE as usize)
+        && table_rows > 0
+        && tree.elements(w) == outer * count
+        && tree.elements(at) == outer * inner
+        && tree.elements(table) == table_rows * inner
+        && tree.elements(ids) == outer * count;
+    let float = |t: T| is_plain_float(tree.node(t).form);
+    let formed = tree.node(ids).form.name() == "u32" && float(x) && float(table) && float(w);
+    (sized && formed).then_some(Site {
+        reads,
+        eps,
+        outer,
+        count,
+        inner,
+        table_rows,
+    })
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if tree.lanes < 4 {
         return None;
     }
-    let node = tree.node(at);
-    let Term::Op(Op::Mix(axis)) = node.term else {
-        return None;
-    };
-    let (scaled, w) = (*node.args.first()?, *node.args.get(1)?);
-    if tree.root(scaled) {
-        return None;
-    }
-    let mul = tree.node(scaled);
-    if mul.term != Term::Stage(Stage::Mul) {
-        return None;
-    }
-    let shape = &mul.shape;
-    let axis = axis as usize;
-    if axis + 1 >= shape.len() {
-        return None;
-    }
-    let outer: usize = shape[..axis].iter().product();
-    let count = shape[axis];
-    let inner: usize = shape[axis + 1..].iter().product();
-    if outer == 0 || count == 0 || inner < WIDE as usize || !inner.is_multiple_of(WIDE as usize) {
-        return None;
-    }
-    if tree.elements(w) != outer * count || tree.elements(at) != outer * inner {
-        return None;
-    }
+    let found = site(tree, at)?;
+    let Site {
+        reads: [x, table, ids, w],
+        eps,
+        outer,
+        count,
+        inner,
+        table_rows,
+    } = found;
     let tune = Tune::at(&tree.knobs, crate::plan_target(tree, outer));
     if outer < tune.min_rows(|| count) {
-        return super::rms_scale_mix::propose_small(
-            tree,
-            at,
-            [mul.args[0], mul.args[1]],
-            shape,
-            outer,
-            count,
-            inner,
-            w,
-        );
-    }
-    let (x, eps, table, ids, table_rows) = match_pair(tree, mul.args[0], mul.args[1], shape)?;
-    if table_rows == 0
-        || tree.elements(table) != table_rows * inner
-        || tree.elements(ids) != outer * count
-        || tree.node(ids).form.name() != "u32"
-    {
-        return None;
+        return super::rms_scale_mix::propose_small(tree, at, &found);
     }
     let (xf, tf, wf) = (tree.node(x).form, tree.node(table).form, tree.node(w).form);
-    if !is_plain_float(xf) || !is_plain_float(tf) || !is_plain_float(wf) {
-        return None;
-    }
     let (x_form, t_form, w_form) = (plain(xf), plain(tf), plain(wf));
-    let o_form = writable(node.form);
+    let o_form = writable(tree.node(at).form);
     let max_warps = (1024 / tree.lanes).clamp(1, 32);
     let default_warps = if inner >= 4096 && tree.lanes <= 32 {
         16

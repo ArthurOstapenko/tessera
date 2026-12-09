@@ -3339,6 +3339,7 @@ version = "0.1.0"
 dependencies = [
  "tessera-attention",
  "tessera-codegen",
+ "tessera-composites",
  "tessera-cpu",
  "tessera-cuda-attention",
  "tessera-cuda-dflash",

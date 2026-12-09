@@ -382,17 +382,27 @@ fn relu2(x: Tensor) -> Tensor {
     r.mul(&r)
 }
 
+/// Normed expert rows, scaled by expert, then mixed by gate.
+pub const RMS_GATHER_MIX: &str = "rms_gather_mix";
+
 impl<E: ErgoExperts> MoeOf<E> {
     fn apply(&self, m: &Model, c: &Config, h: &Tensor) -> Tensor {
         let scores = h.matmul(&self.router).act(Act::Sigmoid);
         let ids = scores.add_vector(&self.router_bias).top_k(TopK);
         let gates = scores.take(&ids).unit_sum().scale(c.route_scale);
-        let out = self
-            .experts
-            .apply(m, h, &ids)
-            .rms(c.eps)
-            .mul(&m.embed(&ids, &self.expert_norm));
-        let routed = out.mix(h.ty().rank() as u32 - 1, &gates);
+        let picked = self.experts.apply(m, h, &ids);
+        let ports = [
+            ("x", &picked),
+            ("table", self.expert_norm.stored()),
+            ("ids", &ids),
+            ("gates", &gates),
+        ];
+        let [routed] = m.named(RMS_GATHER_MIX, &ports, ["mix"], || {
+            let normed = picked.rms(c.eps);
+            let out = normed.mul(&m.embed(&ids, &self.expert_norm));
+            let mixed = out.mix(h.ty().rank() as u32 - 1, &gates);
+            ([mixed], vec![("eps", normed)])
+        });
         let shared = relu2(h.matmul(&self.shared_up))
             .matmul(&self.shared_down)
             .rms_norm(&self.shared_norm, c.eps);

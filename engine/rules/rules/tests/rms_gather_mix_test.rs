@@ -36,6 +36,7 @@ fn mix_graphs(top_k: usize, experts: usize, width: usize) -> (Graph, Graph) {
         width: width as u64,
         max_rows: 8,
         table_weight: true,
+        seqs: 0,
     };
     let base = rms_mix(&spec);
     let sharded = split(&base);

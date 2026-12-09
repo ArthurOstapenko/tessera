@@ -2,7 +2,7 @@
 
 use tessera_models::ergo::{Config, program, stepper};
 use tessera_parity::{DRIFT, Spec, Stepper, suite};
-use tessera_trace::Composite::{Attention, Layer, Mlp, Model, Moe};
+use tessera_trace::Composite::{Attention, Layer, Mlp, Model, Moe, Named};
 use tessera_trace::Graph;
 
 fn small() -> Graph {
@@ -27,6 +27,7 @@ const SPEC: Spec = Spec {
         (Attention, 64),
         (Mlp, 1),
         (Moe, 63),
+        (Named, 63),
         (Layer, 64),
         (Model, 1),
     ],
@@ -38,4 +39,5 @@ const SPEC: Spec = Spec {
 
 suite!(SPEC);
 
+mod composite_test;
 mod dspark_test;

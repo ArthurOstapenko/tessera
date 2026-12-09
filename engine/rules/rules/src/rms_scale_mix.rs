@@ -1,6 +1,6 @@
 //! Two-step RMS norm, scale multiply, and mix for small batches.
 
-use super::rms_gather_mix::{is_plain_float, match_pair};
+use super::rms_gather_mix::Site;
 use tessera_codegen::prelude::*;
 use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::{
@@ -367,29 +367,16 @@ fn mix_load(k: &RmsScaleMix, _: usize) -> Option<Load> {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn propose_small(
-    tree: &Tree,
-    at: T,
-    mul_args: [T; 2],
-    shape: &[usize],
-    outer: usize,
-    count: usize,
-    inner: usize,
-    w: T,
-) -> Option<Vec<Draft>> {
-    let (x, eps, table, ids, table_rows) = match_pair(tree, mul_args[0], mul_args[1], shape)?;
-    if table_rows == 0
-        || tree.elements(table) != table_rows * inner
-        || tree.elements(ids) != outer * count
-        || tree.node(ids).form.name() != "u32"
-    {
-        return None;
-    }
+pub(super) fn propose_small(tree: &Tree, at: T, site: &Site) -> Option<Vec<Draft>> {
+    let Site {
+        reads: [x, table, ids, w],
+        eps,
+        outer,
+        count,
+        inner,
+        table_rows,
+    } = *site;
     let (xf, sf, wf) = (tree.node(x).form, tree.node(table).form, tree.node(w).form);
-    if !is_plain_float(xf) || !is_plain_float(sf) || !is_plain_float(wf) {
-        return None;
-    }
     let tune = Tune::at(&tree.knobs, crate::plan_target(tree, outer));
     let max_rows = tune.max_rows(|| count.saturating_sub(1));
     if max_rows == 0 || outer > max_rows {

@@ -128,6 +128,7 @@ pub fn value(g: &Graph, r: &Region, name: &str) -> Result<Number, String> {
     match &g.node(id).op {
         Op::Row(Row(stages)) => match stages[..] {
             [Stage::Scale(by)] => Ok(Number::Float(by)),
+            [Stage::Rms { eps }] => Ok(Number::Float(eps)),
             _ => Err(lost("points at a node without one constant")),
         },
         Op::Conv(c) => Ok(Number::Count(c.dilation.into())),
