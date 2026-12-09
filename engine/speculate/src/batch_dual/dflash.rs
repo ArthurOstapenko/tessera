@@ -613,7 +613,9 @@ impl<'a> BatchDFlash<'a> {
         let need_taps = packed.iter().any(|s| {
             let end = s.pos0 + s.len;
             end == s.seq.request.tokens.len()
-                || (end > s.seq.d_base && end - s.seq.d_base + self.block <= self.draft_ctx)
+                || (s.seq.request.max_tokens > 1
+                    && end > s.seq.d_base
+                    && end - s.seq.d_base + self.block <= self.draft_ctx)
         });
         if !need_taps {
             self.core.target.fill_local(&rows)?;
@@ -628,7 +630,6 @@ impl<'a> BatchDFlash<'a> {
         }
         let (ids, raw_taps) =
             run_prefill_taps(self.core.target, &rows, &packed, |s| s.request.tokens.len())?;
-        let wants = self.drafter.draft_wants();
         let mut pick_i = 0usize;
         let mut jobs = Vec::new();
         for mut s in packed {
@@ -636,22 +637,24 @@ impl<'a> BatchDFlash<'a> {
             let end = s.pos0 + s.len;
             if end < n {
                 self.save_prefill_snap(s.seq.slot, end, n)?;
-                if end > s.seq.d_base && end - s.seq.d_base + self.block <= self.draft_ctx {
+                if s.seq.request.max_tokens > 1
+                    && end > s.seq.d_base
+                    && end - s.seq.d_base + self.block <= self.draft_ctx
+                {
                     let start = s.pos0.max(s.seq.d_base);
                     let skip = start - s.pos0;
                     let taps_in = taps_slice(&raw_taps, s.off + skip, end - start, self.tap_width);
                     let tok = s.seq.request.tokens[end];
                     loop {
-                        let r = self.drafter.run_taps(
+                        let r = self.drafter.ingest_prefill_taps(
                             s.seq.slot,
                             tok,
                             end - s.seq.d_base,
                             start - s.seq.d_base,
                             taps_in,
-                            wants,
                         );
                         match r {
-                            Ok(_) => break,
+                            Ok(()) => break,
                             Err(Error::Run(tessera_run::Error::OverBudget { .. }))
                                 if self.spill_stages()? => {}
                             Err(e) => return Err(e),

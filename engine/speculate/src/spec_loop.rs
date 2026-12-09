@@ -335,13 +335,12 @@ impl DFlashCtx {
         let end = pos + len;
         if end > drop && (p.len() - drop) + block <= d_ctx {
             let skip = drop.saturating_sub(pos);
-            dr.run_taps(
+            dr.ingest_prefill_taps(
                 0,
                 p[end],
                 end - drop,
                 pos + skip - drop,
                 taps.as_in_from(skip, tap_w),
-                dr.draft_wants(),
             )?;
         }
         Ok(())
@@ -508,6 +507,15 @@ pub(crate) fn pack_tap_jobs(
     filled: usize,
     tap_width: usize,
 ) -> Result<(Option<Tensor>, Vec<D2dCopy>), Error> {
+    pack_tap_jobs_at(jobs, filled, tap_width, 4)
+}
+
+pub(crate) fn pack_tap_jobs_at(
+    jobs: &[crate::speculate::TapJob<'_>],
+    filled: usize,
+    tap_width: usize,
+    tap_input: usize,
+) -> Result<(Option<Tensor>, Vec<D2dCopy>), Error> {
     let (mut host, mut d2d, mut dst_row) = (Vec::new(), Vec::new(), 0usize);
     let is_dev = matches!(jobs[0].taps, tessera_engine_hooks::TapsIn::Device { .. });
     if !is_dev {
@@ -525,7 +533,7 @@ pub(crate) fn pack_tap_jobs(
                 let last = idx + 1 == jobs.len();
                 let mut add = |src, dst, r, pad| {
                     d2d.push(D2dCopy {
-                        input: 4,
+                        input: tap_input,
                         src,
                         dst_row: dst,
                         rows: r,

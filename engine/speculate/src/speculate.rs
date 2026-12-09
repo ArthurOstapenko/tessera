@@ -631,7 +631,7 @@ impl Drafter {
         let _ = self.core.runner.tap_stage(TapStageOp::Drop { slot });
     }
 
-    fn tap_bucket(block: usize, total_new: usize, max_rows: usize) -> usize {
+    pub(crate) fn tap_bucket(block: usize, total_new: usize, max_rows: usize) -> usize {
         if total_new <= block {
             block
         } else {
@@ -671,7 +671,8 @@ impl Drafter {
             let (p, _) = c.plans.wanting(&c.graph, 0, wants, &s, &VARY, &c.device)?;
             Ok(c.runner.replan(p)?)
         };
-        for filled in buckets_desc(max_prefill.clamp(block, max_rows)) {
+        let prefill_buckets = buckets_desc(max_prefill.clamp(block, max_rows));
+        for &filled in &prefill_buckets {
             replan(filled, 1, filled.saturating_add(block))?;
         }
         for jobs in 2..=slots {
@@ -679,6 +680,7 @@ impl Drafter {
                 replan(filled, jobs, block * 2)?;
             }
         }
+        self.warm_ctx_pre_buckets(&prefill_buckets)?;
         self.warm_cached()?;
         self.warm_overlap()
     }

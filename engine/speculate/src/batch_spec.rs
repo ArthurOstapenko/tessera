@@ -682,15 +682,13 @@ impl BatchMtp<'_> {
                             let skip = seq.drop_before.saturating_sub(pos0);
                             let (d_end, d_pos) =
                                 (end - seq.drop_before, pos0 + skip - seq.drop_before);
-                            let wants = peer.dflash.draft_wants();
                             let d_slot = if peer.dflash.slots() > 1 { seq.slot } else { 0 };
-                            peer.dflash.run_taps(
+                            peer.dflash.ingest_prefill_taps(
                                 d_slot,
                                 seq.request.tokens[end],
                                 d_end,
                                 d_pos,
                                 TapsIn::Host(&dt[skip * d_w..]),
-                                wants,
                             )?;
                             seq.d_ctx_pos = d_end;
                         }

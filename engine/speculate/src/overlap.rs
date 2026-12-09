@@ -1,8 +1,8 @@
 //! Side-stream context KV overlap for solo DFlash speculative decoding.
 
-use crate::spec_loop::{D2dCopy, fill_d2d};
-use crate::speculate::{Drafter, VARY};
-use tessera_engine_hooks::{Error, context_bucket};
+use crate::spec_loop::{D2dCopy, fill_d2d, pack_tap_jobs_at};
+use crate::speculate::{Drafter, TapJob, VARY};
+use tessera_engine_hooks::{Error, TapsIn, context_bucket};
 use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
 use tessera_interp::Tensor;
 use tessera_lower::{Slot, Wants};
@@ -64,10 +64,18 @@ impl Drafter {
     }
 
     pub(crate) fn ctx_pre_sizes(&self, end: usize) -> Vec<(tessera_graph::DimName, u64)> {
+        self.ctx_pre_sizes_rows(self.block, end)
+    }
+
+    pub(crate) fn ctx_pre_sizes_rows(
+        &self,
+        rows: usize,
+        end: usize,
+    ) -> Vec<(tessera_graph::DimName, u64)> {
         let c = &self.core;
         let mut s = vec![
             (Seqs, c.slots as u64),
-            (Rows, self.block as u64),
+            (Rows, rows as u64),
             (Context, context_bucket(end, c.context)),
             (Segments, 1),
         ];
@@ -75,6 +83,76 @@ impl Drafter {
             s.push((Picks, 1));
         }
         s
+    }
+
+    /// Warms Entry-2 (`ctx_pre`) plans across intermediate prefill row buckets.
+    pub(crate) fn warm_ctx_pre_buckets(&mut self, buckets: &[usize]) -> Result<(), Error> {
+        if !self.has_ctx_pre() || self.ttt.active() {
+            return Ok(());
+        }
+        for &filled in buckets {
+            let sizes = self.ctx_pre_sizes_rows(filled, filled.saturating_add(self.block));
+            let c = &mut self.core;
+            let (p2, _) = c
+                .plans
+                .wanting(&c.graph, 2, Wants::NONE, &sizes, &VARY, &c.device)?;
+            c.runner.replan(p2)?;
+        }
+        Ok(())
+    }
+
+    /// Ingests intermediate prefill taps via Entry-2 when available.
+    pub(crate) fn ingest_prefill_taps(
+        &mut self,
+        slot: u32,
+        anchor: u32,
+        start: usize,
+        ctx_pos: usize,
+        taps: TapsIn<'_>,
+    ) -> Result<(), Error> {
+        if !self.has_ctx_pre() || self.ttt.active() {
+            let wants = self.draft_wants();
+            self.run_taps(slot, anchor, start, ctx_pos, taps, wants)?;
+            return Ok(());
+        }
+        self.drain_overlap()?;
+        let n_new = start.checked_sub(ctx_pos).ok_or(Error::RowPlace)?;
+        if n_new == 0 {
+            return Err(Error::Rows);
+        }
+        if slot as usize >= self.core.slots || start + self.block > self.core.context {
+            return Err(Error::RowPlace);
+        }
+        let max_rows = self.core.context.max(self.core.slots * self.block);
+        if n_new > max_rows {
+            return Err(Error::RowPlace);
+        }
+        let filled = Self::tap_bucket(self.block, n_new, max_rows);
+        let job = TapJob {
+            slot,
+            anchor,
+            start,
+            ctx_pos,
+            taps,
+            gumbel: None,
+        };
+        let (tap_tensor, d2d) = pack_tap_jobs_at(&[job], filled, self.tap_width(), 0)?;
+        let mut kv_pos: Vec<u32> = (ctx_pos..start).map(|p| p as u32).collect();
+        kv_pos.resize(filled, (start - 1) as u32);
+        let kv_slots = vec![slot; filled];
+        let feeds = [
+            tap_tensor,
+            Some(Tensor::u32(vec![filled], kv_pos)),
+            Some(Tensor::u32(vec![filled], kv_slots)),
+        ];
+        let sizes = self.ctx_pre_sizes_rows(filled, start + self.block);
+        self.core
+            .exec_entry(2, &feeds, &d2d, &sizes, Wants::NONE, true)?;
+        self.last_entry = 2;
+        self.last_wants = Wants::NONE;
+        self.tap_rows += n_new as u64;
+        self.max_tap_end = self.max_tap_end.max(start);
+        Ok(())
     }
 
     /// Warms Entry 1 and Entry 2 plans for overlap.

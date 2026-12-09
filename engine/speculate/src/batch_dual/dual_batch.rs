@@ -268,14 +268,12 @@ impl BatchMtp<'_> {
                         total,
                     );
                     let peer = self.dual.as_mut().expect("dual peer");
-                    let wants = peer.dflash.draft_wants();
-                    peer.dflash.run_taps(
+                    peer.dflash.ingest_prefill_taps(
                         s.seq.slot,
                         s.seq.request.tokens[end],
                         end - s.seq.drop_before,
                         start - s.seq.drop_before,
                         taps_in,
-                        wants,
                     )?;
                     s.seq.d_ctx_pos = end - s.seq.drop_before;
                 }

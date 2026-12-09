@@ -63,6 +63,24 @@ fn ctx_pre_matches_entry0() {
     let o1 = o.run_cached_query(0, 7, 6, wants).unwrap();
     assert_eq!(r.read_draft(&r1).unwrap(), o.read_draft(&o1).unwrap());
 
+    // Intermediate prefill ingestion uses Entry-2 and matches Entry-0 KV.
+    let (mut pr, mut po) = (open(), open());
+    let chunk: Vec<f32> = (0..6 * tw)
+        .map(|i| ((i % 19) as f32 - 9.0) * 0.04)
+        .collect();
+    pr.run_taps(0, 5, 6, 0, TapsIn::Host(&chunk), wants)
+        .unwrap();
+    po.ingest_prefill_taps(0, 5, 6, 0, TapsIn::Host(&chunk))
+        .unwrap();
+    assert_eq!(po.last_entry, 2);
+    let pr1 = pr
+        .run_taps(0, 9, 9, 6, TapsIn::Host(&seed[..3 * tw]), wants)
+        .unwrap();
+    let po1 = po
+        .run_taps(0, 9, 9, 6, TapsIn::Host(&seed[..3 * tw]), wants)
+        .unwrap();
+    assert_eq!(pr.read_draft(&pr1).unwrap(), po.read_draft(&po1).unwrap());
+
     let mut t_cfg = decoder::Config::toy(1, 32);
     (t_cfg.stack.layers, t_cfg.stack.taps) = (4, vec![1, 2]);
     let tg = decoder::stepper::<(), Swiglu>(&t_cfg);
