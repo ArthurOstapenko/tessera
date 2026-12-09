@@ -132,7 +132,7 @@ fn mtp_stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
             let [mlp_out] = m.composite(R::KIND, || [w.ffn.apply_calib(&m, c, &mlp_in, &calib)]);
             [hc_post(&mid, &mlp_out, &mlp_inj, &lead, HC)]
         });
-        let sample = w.final_hc.apply(&out, &lead, c.hc_count, c.eps);
+        let sample = w.final_hc.apply(&m, &out, &lead, c);
         let multi = out.reshape(vec![Rows.into(), HC * Hidden]);
         [sample, multi]
     });

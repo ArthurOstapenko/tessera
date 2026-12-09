@@ -42,22 +42,31 @@ struct FinalMixer {
     up: Linear,
 }
 
+/// The composite `FinalMixer::up_mix` marks: the gated mean of streams.
+const HC_UP_MIX: &str = "hc_up_mix";
+
 impl FinalMixer {
-    fn up_mix(&self, hn: &Tensor, down: &Tensor, lead: &[DimExpr]) -> Tensor {
-        let mix_w = down.matmul(&self.up).act(Act::Sigmoid);
-        hn.mul(&mix_w)
-            .reshape(cat(lead, [HC.into(), Hidden.into()]))
-            .mean(lead.len() as u32)
+    fn up_mix(&self, m: &Model, hn: &Tensor, down: &Tensor, lead: &[DimExpr]) -> Tensor {
+        let inputs = [("down", down), ("up", self.up.stored()), ("x", hn)];
+        let body = || {
+            let mix_w = down.matmul(&self.up).act(Act::Sigmoid);
+            let streams = hn
+                .mul(&mix_w)
+                .reshape(cat(lead, [HC.into(), Hidden.into()]));
+            ([streams.mean(lead.len() as u32)], Vec::new())
+        };
+        let [mix] = m.named(HC_UP_MIX, &inputs, ["mix"], body);
+        mix
     }
 
-    fn mix(&self, hn: &Tensor, lead: &[DimExpr], inv_hc: f32) -> Tensor {
+    fn mix(&self, m: &Model, hn: &Tensor, lead: &[DimExpr], inv_hc: f32) -> Tensor {
         let down = hn.matmul(&self.down).scale(inv_hc).act(Act::Silu);
-        self.up_mix(hn, &down, lead)
+        self.up_mix(m, hn, &down, lead)
     }
 
-    fn apply(&self, hyper: &Tensor, lead: &[DimExpr], hc_count: u64, eps: f32) -> Tensor {
-        let hn = grouped_norm(hyper, &self.norm, lead, eps);
-        self.mix(&hn, lead, (hc_count as f32).recip())
+    fn apply(&self, m: &Model, hyper: &Tensor, lead: &[DimExpr], c: &Config) -> Tensor {
+        let hn = grouped_norm(hyper, &self.norm, lead, c.eps);
+        self.mix(m, &hn, lead, (c.hc_count as f32).recip())
     }
 }
 
@@ -94,7 +103,7 @@ impl HyperConn {
             ([down_in.act(Act::Silu), inj], values)
         };
         let [down, inj] = m.named(HC_DOWN_INJECT, &inputs, ["down", "inject"], body);
-        [self.mix.up_mix(&hn, &down, lead), inj]
+        [self.mix.up_mix(m, &hn, &down, lead), inj]
     }
 }
 
@@ -767,7 +776,7 @@ fn run<R: Routed>(
                 sink.record(mtp_id, &hyper.reshape(cat(&lead, [HC * Hidden])));
             }
         }
-        let h = w.final_hc.apply(&hyper, &lead, c.hc_count, c.eps);
+        let h = w.final_hc.apply(m, &hyper, &lead, c);
         if !taps.is_empty() {
             let final_h_id = w.layers.len() as u64 + 2;
             if taps.contains(&final_h_id) {

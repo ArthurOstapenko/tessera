@@ -30,10 +30,15 @@ pub fn fused(g: &Graph, sizes: &[(DimName, u64)], rule: &str) -> (usize, Vec<Str
     (steps.count(), report.declined)
 }
 
-/// Swaps each named region's first output op. `stamp` rehashes.
-pub fn swapped(mut g: Graph, [from, to]: [&tessera_graph::Op; 2], stamp: bool) -> Graph {
+/// Swaps each `name` region's first output op. `stamp` rehashes.
+pub fn swapped(
+    mut g: Graph,
+    name: &str,
+    [from, to]: [&tessera_graph::Op; 2],
+    stamp: bool,
+) -> Graph {
     for i in 0..g.regions.len() {
-        if g.regions[i].named.is_none() {
+        if g.regions[i].named.as_ref().is_none_or(|n| n.name != name) {
             continue;
         }
         let at = g.regions[i].outputs[0].0 as usize;

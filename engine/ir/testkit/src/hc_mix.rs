@@ -121,37 +121,44 @@ impl Build {
             let down = self.down(hn, w[0], widths[0]);
             (down, self.inject(hn, w[1], widths[1]))
         };
-        let end = NodeId(self.g.nodes.len() as u32);
-        let mut region = Region {
-            kind: Composite::Named,
-            start,
-            end,
-            inputs: self.g.reads(start, end),
-            outputs: vec![down[0], inj[0]],
-            named: None,
-        };
         let ports = [("x", hn), ("down", w[0]), ("inject", w[1])];
         let values = [
             ("down_scale", down[1]),
             ("inject_scale", inj[1]),
             ("inject_gain", inj[0]),
         ];
-        let outputs = ["down", "inject"];
-        name_region(
-            &self.g,
-            &mut region,
-            "hc_down_inject",
-            &ports,
-            &outputs,
-            &values,
-        )
-        .expect("a well formed composite");
-        self.g.regions.push(region);
+        let outputs = [("down", down[0]), ("inject", inj[0])];
+        self.name(start, "hc_down_inject", &ports, &outputs, &values);
         [down[0], inj[0]]
+    }
+
+    /// Names the nodes since `start` as composite `name`.
+    fn name(
+        &mut self,
+        start: NodeId,
+        name: &str,
+        ports: &[(&str, NodeId)],
+        outputs: &[(&str, NodeId)],
+        values: &[(&str, NodeId)],
+    ) {
+        let end = NodeId(self.g.nodes.len() as u32);
+        let mut region = Region {
+            kind: Composite::Named,
+            start,
+            end,
+            inputs: self.g.reads(start, end),
+            outputs: outputs.iter().map(|o| o.1).collect(),
+            named: None,
+        };
+        let outputs: Vec<&str> = outputs.iter().map(|o| o.0).collect();
+        name_region(&self.g, &mut region, name, ports, &outputs, values)
+            .expect("a well formed composite");
+        self.g.regions.push(region);
     }
 
     /// The mean of four gated up rows.
     fn up_mix(&mut self, down: NodeId, hn: NodeId, w_up: NodeId, hidden: u64) -> NodeId {
+        let start = NodeId(self.g.nodes.len() as u32);
         let hd = self.with(4 * hidden);
         let mat = self.push(Op::Matmul, vec![down, w_up], hd.clone());
         let sig = self.stage(Stage::Act(Act::Sigmoid), mat, &hd);
@@ -162,7 +169,10 @@ impl Build {
         let rsh = self.push(view, vec![mul], split);
         let axis = self.batch.len() as u32;
         let out = self.with(hidden);
-        self.push(Op::Mean(axis), vec![rsh], out)
+        let mix = self.push(Op::Mean(axis), vec![rsh], out);
+        let ports = [("down", down), ("up", w_up), ("x", hn)];
+        self.name(start, "hc_up_mix", &ports, &[("mix", mix)], &[]);
+        mix
     }
 }
 

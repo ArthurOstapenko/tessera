@@ -69,13 +69,19 @@ const SIZES: [(DimName, u64); 3] = [(Seqs, 1), (Rows, 32), (Context, 64)];
 /// Each pre-mix with its activation swapped to Relu.
 fn relu(stamp: bool) -> Graph {
     let act = |a| Op::Row(Row(vec![Stage::Act(a)]));
-    swapped(traced(), [&act(Act::Silu), &act(Act::Relu)], stamp)
+    swapped(
+        traced(),
+        HC_DOWN_INJECT,
+        [&act(Act::Silu), &act(Act::Relu)],
+        stamp,
+    )
 }
 
 /// A pre-mix fuses. A stale body lowers by nodes, reported.
 #[test]
 fn composite_lowers() {
     assert_eq!(fused(&traced(), &SIZES, RULE), (4, vec![]));
+    assert_eq!(fused(&traced(), &SIZES, "cuda_hc_up_mix"), (5, vec![]));
     let (steps, lines) = fused(&relu(false), &SIZES, RULE);
     assert_eq!((steps, lines.len()), (0, 4));
     let changed = |line: &String| line.contains("body changed after trace: stored");
@@ -86,7 +92,8 @@ fn composite_lowers() {
 #[test]
 fn changed_body_declines() {
     let g = relu(true);
-    let named = g.regions.iter().find_map(|r| r.named.as_ref());
+    let mut named = g.regions.iter().filter_map(|r| r.named.as_ref());
+    let named = named.find(|n| n.name == HC_DOWN_INJECT);
     let hash = format!("body {:#018x} is unverified", named.unwrap().body);
     let rule = format!("rule `{RULE}` declined `{HC_DOWN_INJECT}` at node");
     let (steps, lines) = fused(&g, &SIZES, RULE);
@@ -107,5 +114,8 @@ fn trim_keeps_whole() {
     }
     picked.sort();
     let picked: Vec<bool> = picked.iter().map(|p| p.1).collect();
-    assert_eq!(picked, [false, false, true]);
+    assert_eq!(
+        picked,
+        [false, false, false, false, false, true, true, true]
+    );
 }
