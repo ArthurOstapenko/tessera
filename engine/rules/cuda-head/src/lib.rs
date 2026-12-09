@@ -2,6 +2,7 @@
 
 mod dualhead;
 mod ec_mxfp8;
+mod trellis_multi;
 
 pub use dualhead::SCREEN_KERNEL;
 

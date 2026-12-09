@@ -1,0 +1,426 @@
+//! Fused multi-output and SwiGLU rotated K=4 CUDA trellis decode rule.
+
+use tessera_device::{cuda_rule, io_defs};
+use tessera_graph::{Act, DimName, Order, Stage};
+use tessera_linear::Dense;
+use tessera_linear::io::{BLOCK, THREADS, cuda_needs, pick_divisor, x_accepts};
+use tessera_linear::trellis_form::{dense_pick, elem, find_matmul};
+use tessera_lower::form::Load as Stored;
+use tessera_lower::module::Target;
+use tessera_lower::{
+    Arg, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term, Tree,
+    load_key,
+};
+
+const SRC: &str = include_str!("multi.cu");
+const MAX_OUTS: usize = 4;
+const DIRECT_SMEM: usize = 2048 * 4;
+const STREAM_SMEM: usize = 4096 * 4;
+
+tessera_device::device_module!(
+    tm_source,
+    tm_source_with = Cuda("trellis_multi.kernel", SRC)
+);
+
+tessera_lower::knob_table! {
+    kernel "cuda_trellis_multi" as MultiTune;
+    target_groups = 288, knob 1..=1024;
+    target_groups = 96, chip "sm_121";
+    max_rows = 16, knob 0..=16;
+    splits, knob 1..=16, unset;
+    min_blocks, knob 1..=16, unset;
+}
+
+/// Fused sibling or SwiGLU rotated K=4 trellis decode kernel.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = self.form.suffixed(if self.swiglu { "cuda_trellis_swiglu" } else { "cuda_trellis_multi" }),
+    sizes = [self.m, self.total_n(), self.k],
+    work = self.m * self.total_n() * self.k * if self.swiglu { 2 } else { 1 },
+    accepts = tm_accepts,
+    emits = x_accepts(self.y_bf16, form),
+    emits_at = tm_emits_at,
+    needs = tm_needs(self),
+    order = Order::PerConfig,
+    source = tm_kernel_source(self),
+    launches = tm_launches,
+    load = tm_load,
+    load_key = load_key((
+        (self.swiglu, self.count, self.m, self.ns, self.k, self.ks),
+        (self.tile, self.book, self.x_bf16, self.y_bf16, self.min_blocks),
+        self.form.name(),
+    )),
+    unproven,
+)]
+struct TrellisMulti {
+    swiglu: bool,
+    count: u8,
+    m: usize,
+    ns: [usize; MAX_OUTS],
+    k: usize,
+    ks: usize,
+    tile: usize,
+    book: u32,
+    x_bf16: bool,
+    y_bf16: bool,
+    min_blocks: Option<u32>,
+    form: &'static dyn Stored,
+}
+
+impl TrellisMulti {
+    fn total_n(self) -> usize {
+        if self.swiglu {
+            self.ns[0]
+        } else {
+            self.ns[..self.count as usize].iter().sum()
+        }
+    }
+
+    fn direct(self) -> bool {
+        self.k / BLOCK == self.ks
+    }
+}
+
+fn tm_needs(k: &TrellisMulti) -> Needs {
+    let base = if k.direct() { DIRECT_SMEM } else { STREAM_SMEM };
+    let smem = base + usize::from(k.ks > 1) * 4;
+    Needs {
+        fp16_tile: true,
+        ..cuda_needs(smem)
+    }
+}
+
+fn tm_accepts(k: &TrellisMulti, input: usize, form: &dyn Stored) -> bool {
+    if input == 0 {
+        return x_accepts(k.x_bf16, form);
+    }
+    let idx = input - 1;
+    let pairs = if k.swiglu { 2 } else { k.count as usize };
+    if idx / 3 >= pairs {
+        return false;
+    }
+    match idx % 3 {
+        0 => form.name() == k.form.name(),
+        _ => form.name() == "f32",
+    }
+}
+
+fn tm_emits_at(k: &TrellisMulti, output: usize, form: &dyn Stored) -> bool {
+    let outs = if k.swiglu { 1 } else { k.count as usize };
+    if output < outs {
+        x_accepts(k.y_bf16, form)
+    } else {
+        true
+    }
+}
+
+fn tm_kernel_source(k: &TrellisMulti) -> Source {
+    let entry = if k.swiglu {
+        "tm_swiglu_k4"
+    } else {
+        "tm_multi_k4"
+    };
+    let mut defs = vec![
+        ("TM_BOOK", k.book as usize),
+        ("TM_NT", k.tile / 8),
+        ("TM_SPLIT", usize::from(k.ks > 1)),
+        ("TM_DIRECT", usize::from(k.direct())),
+        ("TM_SWIGLU", usize::from(k.swiglu)),
+    ];
+    defs.extend(k.min_blocks.map(|v| ("TM_MIN_BLK", v as usize)));
+    tm_source_with(entry, io_defs(defs, k.x_bf16, k.y_bf16, false))
+}
+
+fn tm_launches(k: &TrellisMulti, step: &Step) -> Vec<Launch> {
+    let shape = Shape::Grid {
+        across: (k.total_n() / BLOCK) * k.ks,
+        down: k.m.div_ceil(k.tile),
+        threads: THREADS,
+    };
+    if k.swiglu {
+        let (part, cnt) = if k.ks > 1 {
+            (step.out_at(1), step.out_at(2))
+        } else {
+            (step.out(), step.out())
+        };
+        let args = vec![
+            step.read(0),
+            step.read(1),
+            step.read(2),
+            step.read(3),
+            step.read(4),
+            step.read(5),
+            step.read(6),
+            step.out(),
+            part,
+            cnt,
+            Arg::count(k.m),
+            Arg::count(k.ns[0]),
+            Arg::count(k.k),
+            Arg::count(k.ks),
+        ];
+        return vec![Launch { args, shape }];
+    }
+    let c = k.count as usize;
+    let (part, cnt) = if k.ks > 1 {
+        (step.out_at(c), step.out_at(c + 1))
+    } else {
+        (step.out(), step.out())
+    };
+    let mut args = Vec::with_capacity(6 + 5 * MAX_OUTS);
+    args.push(step.read(0));
+    for i in 0..MAX_OUTS {
+        let j = i.min(c - 1);
+        args.extend([
+            step.read(1 + 3 * j),
+            step.read(2 + 3 * j),
+            step.read(3 + 3 * j),
+            step.out_at(j),
+            Arg::count(if i < c { k.ns[i] } else { 0 }),
+        ]);
+    }
+    args.extend([
+        part,
+        cnt,
+        Arg::count(k.m),
+        Arg::count(k.k),
+        Arg::count(k.ks),
+    ]);
+    vec![Launch { args, shape }]
+}
+
+fn tm_load(k: &TrellisMulti, _: usize) -> Option<Load> {
+    let total_n = k.total_n();
+    let groups = (total_n / BLOCK) * k.ks * k.m.div_ceil(k.tile);
+    let (xe, ye) = (elem(k.x_bf16), elem(k.y_bf16));
+    let w_mult = if k.swiglu { 2 } else { 1 };
+    let su_cnt = if k.swiglu { 2 } else { k.count as usize };
+    let reads = vec![
+        k.form.bytes(w_mult * total_n * k.k) as f64,
+        (xe * k.m * k.k) as f64,
+        (4 * su_cnt * k.k) as f64,
+        (4 * w_mult * total_n) as f64,
+    ];
+    let written = (ye * k.ks * k.m * total_n) as f64;
+    Some(Load {
+        threads: groups * THREADS,
+        group: THREADS,
+        trips: (w_mult * (k.k / BLOCK / k.ks)) as f64,
+        trip: Ops {
+            fresh: 1.0,
+            ..Ops::default()
+        },
+        reads,
+        written,
+        flight: 1024.0,
+        ..Load::default()
+    })
+}
+
+fn plain_bf16(form: &dyn Stored) -> Option<bool> {
+    match form.name() {
+        "bf16" => Some(true),
+        "f32" => Some(false),
+        _ => None,
+    }
+}
+
+fn sole_reader(tree: &Tree, t: T) -> Option<T> {
+    if tree.outputs.iter().any(|(o, _)| *o == t) {
+        return None;
+    }
+    let mut found = None;
+    for i in (t.0 + 1)..tree.len() as u32 {
+        let u = T(i);
+        if tree.node(u).args.contains(&t) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(u);
+        }
+    }
+    found
+}
+
+fn k4_site(tree: &Tree, at: T, max_rows: usize) -> Option<(Dense, [T; 2], T)> {
+    let d = dense_pick(tree, at)?;
+    let turn = d.turn?;
+    if d.k2 != 8 || !matches!(d.book, 0 | 1 | 2 | 4) || d.m == 0 || d.m > max_rows {
+        return None;
+    }
+    let mat = find_matmul(tree, at, None, 8)?;
+    Some((d, turn, mat))
+}
+
+fn pick_ks(n_total: usize, k: usize, tune: MultiTune<'_>) -> usize {
+    let ibs = k / BLOCK;
+    if ibs <= 1 {
+        return 1;
+    }
+    let cap = ibs.min(16);
+    if let Some(want) = tune.splits() {
+        return pick_divisor(ibs, want.clamp(1, cap), cap);
+    }
+    let ob = n_total / BLOCK;
+    let want = tune.target_groups().div_ceil(ob).clamp(1, cap);
+    pick_divisor(ibs, want, cap)
+}
+
+fn match_swiglu(tree: &Tree, at: T, tune: MultiTune<'_>, max_rows: usize) -> Option<Draft> {
+    let node = tree.node(at);
+    if node.term != Term::Stage(Stage::Mul) {
+        return None;
+    }
+    let y_bf16 = plain_bf16(node.form)?;
+    let [a, b] = node.args[..] else {
+        return None;
+    };
+    for (cand, other) in [(a, b), (b, a)] {
+        if cand == other
+            || sole_reader(tree, cand) != Some(at)
+            || sole_reader(tree, other) != Some(at)
+        {
+            continue;
+        }
+        let cn = tree.node(cand);
+        if cn.term != Term::Stage(Stage::Act(Act::Silu)) {
+            continue;
+        }
+        let g_out = cn.args[0];
+        if sole_reader(tree, g_out) != Some(cand) {
+            continue;
+        }
+        let Some((gd, [sug, svg], gmat)) = k4_site(tree, g_out, max_rows) else {
+            continue;
+        };
+        let Some((ud, [suu, svu], umat)) = k4_site(tree, other, max_rows) else {
+            continue;
+        };
+        if gd.x != ud.x
+            || gd.m != ud.m
+            || gd.n != ud.n
+            || gd.k != ud.k
+            || gd.x_bf16 != ud.x_bf16
+            || gd.book != ud.book
+            || gd.form.name() != ud.form.name()
+            || tree.compute_at(gmat) != tree.compute_at(umat)
+        {
+            continue;
+        }
+        let tile = if gd.m <= 8 { 8 } else { 16 };
+        let ks = pick_ks(gd.n, gd.k, tune);
+        let kernel = TrellisMulti {
+            swiglu: true,
+            count: 2,
+            m: gd.m,
+            ns: [gd.n, 0, 0, 0],
+            k: gd.k,
+            ks,
+            tile,
+            book: gd.book,
+            x_bf16: gd.x_bf16,
+            y_bf16,
+            min_blocks: tune.min_blocks().map(|v| v as u32),
+            form: gd.form,
+        };
+        let reads = [gd.x, gd.w, sug, svg, ud.w, suu, svu].map(Read::Node);
+        let mut draft = Draft::new(kernel, reads, gd.m * gd.n);
+        if ks > 1 {
+            draft = draft
+                .scratch(2 * ks * gd.m * gd.n)
+                .counters((gd.n / BLOCK) * gd.m.div_ceil(tile));
+        }
+        return Some(draft);
+    }
+    None
+}
+
+type Member = (T, Dense, [T; 2], T);
+
+fn find_group(tree: &Tree, at: T, max_rows: usize) -> Option<Vec<Member>> {
+    let (first, fturn, fmat) = k4_site(tree, at, max_rows)?;
+    let want_c = tree.compute_at(fmat);
+    let mut group = Vec::with_capacity(MAX_OUTS);
+    group.push((at, first, fturn, fmat));
+    let floor = (first.x.0 + 1).max(at.0.saturating_sub(256));
+    for i in (floor..at.0).rev() {
+        let t = T(i);
+        let Some((s, sturn, smat)) = k4_site(tree, t, max_rows) else {
+            continue;
+        };
+        if s.x != first.x
+            || s.m != first.m
+            || s.k != first.k
+            || s.x_bf16 != first.x_bf16
+            || s.y_bf16 != first.y_bf16
+            || s.book != first.book
+            || s.form.name() != first.form.name()
+            || group.iter().any(|(_, _, _, gm)| *gm == smat)
+            || tree.compute_at(smat) != want_c
+            || tree.outputs.iter().any(|(o, _)| *o == t)
+            || ((t.0 + 1)..at.0)
+                .map(T)
+                .any(|u| tree.node(u).args.contains(&t))
+        {
+            continue;
+        }
+        group.push((t, s, sturn, smat));
+        if group.len() == MAX_OUTS {
+            break;
+        }
+    }
+    (group.len() >= 2).then_some(group)
+}
+
+fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let target = Target {
+        rows: tree.size(DimName::Rows).unwrap_or(1),
+        chip: &tree.chip,
+    };
+    let tune = MultiTune::at(&tree.knobs, target);
+    let max_rows = tune.max_rows();
+    if max_rows == 0 {
+        return None;
+    }
+    if let Some(d) = match_swiglu(tree, at, tune, max_rows) {
+        return Some(vec![d]);
+    }
+    let group = find_group(tree, at, max_rows)?;
+    let total_n: usize = group.iter().map(|(_, d, _, _)| d.n).sum();
+    let (_, first, _, _) = group[0];
+    let tile = if first.m <= 8 { 8 } else { 16 };
+    let ks = pick_ks(total_n, first.k, tune);
+    let mut ns = [0; MAX_OUTS];
+    let mut reads = Vec::with_capacity(1 + 3 * group.len());
+    reads.push(Read::Node(first.x));
+    for (idx, (_, d, [su, sv], _)) in group.iter().enumerate() {
+        ns[idx] = d.n;
+        reads.extend([Read::Node(d.w), Read::Node(*su), Read::Node(*sv)]);
+    }
+    let kernel = TrellisMulti {
+        swiglu: false,
+        count: group.len() as u8,
+        m: first.m,
+        ns,
+        k: first.k,
+        ks,
+        tile,
+        book: first.book,
+        x_bf16: first.x_bf16,
+        y_bf16: first.y_bf16,
+        min_blocks: tune.min_blocks().map(|v| v as u32),
+        form: first.form,
+    };
+    let mut draft = Draft::new(kernel, reads, first.m * ns[0]);
+    for &(out, d, _, _) in &group[1..] {
+        draft = draft.also(out, d.m * d.n);
+    }
+    if ks > 1 {
+        draft = draft
+            .scratch(ks * first.m * total_n)
+            .counters((total_n / BLOCK) * first.m.div_ceil(tile));
+    }
+    Some(vec![draft])
+}
+
+cuda_rule!("cuda_trellis_multi", propose_multi);

@@ -64,6 +64,10 @@ fn gb10_streams_and_stalls() {
     assert_eq!(streamed.limit, Limit::Read);
     let bus = 8e6 / 255e9;
     assert!((streamed.seconds - bus).abs() < 1e-5, "{streamed:?}");
+    // Two sub-fill weights fuse cheaper than two launches.
+    let half = chip.estimate_streamed(&stream(0.5e6, 48 * 1536), &[0.5e6]);
+    let both = chip.estimate_streamed(&stream(1.0e6, 48 * 1536), &[0.5e6, 0.5e6]);
+    assert!(both.seconds < 2.0 * half.seconds, "{both:?} vs {half:?}");
     // Serial loads wait on the cache after the bus.
     let mut serial = stream(8e6, 48 * 1536);
     serial.trip.serial = true;

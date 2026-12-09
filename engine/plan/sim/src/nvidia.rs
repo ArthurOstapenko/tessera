@@ -319,7 +319,12 @@ impl Nvidia {
             (Limit::Cache, cached),
         ];
         let capped = far > 0.0 && stream >= peak.value;
-        let start = s.floor.value + if capped { s.fill.value } else { 0.0 };
+        let fill = if capped {
+            s.fill.value.min(far / s.read.value)
+        } else {
+            0.0
+        };
+        let start = s.floor.value + fill;
         let mut slowest = Estimate::slowest(start, &limits);
         if slowest.limit == Limit::Read && l.written > far {
             slowest.limit = Limit::Write;
@@ -337,13 +342,12 @@ impl Chip for Nvidia {
         self.estimate_past(l, 0.0)
     }
 
-    /// Fewer bytes than one fill moves hide in the launch.
+    /// Sub-cache streamed weights ramp fill up smoothly.
     fn estimate_streamed(&self, l: &Load, weights: &[f64]) -> Estimate {
         let s = &self.sm;
         let fits = weights.iter().filter(|&&w| w <= s.cache.value);
         let streamed: f64 = fits.sum();
-        let waits = self.measured && streamed > s.read.value * s.fill.value;
-        self.estimate_past(l, if waits { streamed } else { 0.0 })
+        self.estimate_past(l, if self.measured { streamed } else { 0.0 })
     }
 
     /// Float ops at the float32 peak, bytes at stream rates.
