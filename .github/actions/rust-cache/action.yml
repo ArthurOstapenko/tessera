@@ -191,7 +191,7 @@ runs:
           done < "$tmp/deleted"
         fi
 
-    # Prune linked binaries, temporary outputs, and credentials before saving on main.
+    # Prune linked binaries, workspace crates, temporary outputs, and credentials before saving on main.
     - if: inputs.mode == 'save' && inputs.save-if == 'true' && github.ref == 'refs/heads/main' && inputs.cache-hit != 'true'
       shell: bash
       env:
@@ -228,6 +228,9 @@ runs:
             find "$profile/deps" -maxdepth 1 -type d -name '*.dSYM' -exec rm -rf {} +
           fi
         done
+
+        # Keep only third-party crates. sccache covers workspace crate rebuilds.
+        "$ACTION_PATH/prune-workspace.sh" "$TARGET_DIR"
 
         # Drop artifacts older than GitHub Actions' 7-day cache retention after a lockfile change.
         if [ "$LOCK_MATCH" != true ]; then
