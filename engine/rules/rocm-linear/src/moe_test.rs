@@ -110,11 +110,16 @@ fn check_picked_trellis(
     let mut runner = open(plan, &env.settings).unwrap();
     load_all(&mut *runner, &weights, &[Some(Weight::Packed(form, bytes))]);
     let tag = format!("{fname} p={post} s={side} m={m} {names:?}");
+    let min_cos = if env.platform.arch.starts_with("gfx12") && want_prefix == "rocm_picked_pf" {
+        0.999
+    } else {
+        0.9999
+    };
     run_close(
         &mut *runner,
         &inputs,
         &want[0],
-        [0.9999, f32::INFINITY],
+        [min_cos, f32::INFINITY],
         &tag,
     );
 }

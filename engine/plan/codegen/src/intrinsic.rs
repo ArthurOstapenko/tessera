@@ -35,11 +35,11 @@ macro_rules! table {
             }
             /// `shfl_xor(value, mask)`: the value in the lane `mask` away.
             ShflXor = fn shfl_xor(f32, u32) -> f32 {
-                // HIP leaves out the mask.
+                // HIP uses gfx12 DPP/permlane16, gfx11 ds_swizzle, or __shfl_xor.
                 device: spelled(
                     "#define f_shfl_xor(v, m) simd_shuffle_xor(v, m)\n",
                     &hip(
-                        "#define f_shfl_xor(v, m) __shfl_xor(v, m)\n",
+                        HIP_SHFL_XOR,
                         "#define f_shfl_xor(v, m) __shfl_xor_sync(0xffffffffu, v, m)\n",
                     ),
                 ),

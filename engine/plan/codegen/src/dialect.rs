@@ -284,6 +284,28 @@ const METAL_TO_F16: &str = "f_fn u32 f_f16_bits(float x) {
 #define f_to_f16(x) f_f16_bits(x)
 ";
 
+/// HIP wave-XOR shuffle using gfx12 DPP/permlane16 and gfx11 ds_swizzle.
+const HIP_SHFL_XOR: &str = "f_fn float f_hip_shfl_xor(float v, u32 m) {
+#if defined(__GFX12__)
+    int x = __builtin_bit_cast(int, v);
+    if (m == 1u) return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(x, 0xb1, 0xf, 0xf, true));
+    if (m == 2u) return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(x, 0x4e, 0xf, 0xf, true));
+    if (m == 4u) return __builtin_bit_cast(float, __builtin_amdgcn_permlane16(x, x, 0x32107654u, 0xba98fedcu, false, false));
+    if (m == 8u) return __builtin_bit_cast(float, __builtin_amdgcn_permlane16(x, x, 0xfedcba98u, 0x76543210u, false, false));
+    if (m == 16u) return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
+#elif defined(__GFX11__)
+    int x = __builtin_bit_cast(int, v);
+    if (m == 1u) return __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(x, 0x041f));
+    if (m == 2u) return __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(x, 0x081f));
+    if (m == 4u) return __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(x, 0x101f));
+    if (m == 8u) return __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(x, 0x201f));
+    if (m == 16u) return __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(x, 0x401f));
+#endif
+    return __shfl_xor(v, (int)m);
+}
+#define f_shfl_xor(v, m) f_hip_shfl_xor(v, m)
+";
+
 /// HIP native `_Float16` bits for `to_f16`.
 const HIP_TO_F16: &str = "f_fn u32 f_f16_bits(float x) {
     return (u32)__builtin_bit_cast(u16, (_Float16)fminf(fmaxf(x, -65504.0f), 65504.0f));

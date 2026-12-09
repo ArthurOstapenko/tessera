@@ -459,10 +459,26 @@ fn kv_partial_rope_matches() {
             .on(p.clone())
             .pinned(Pins::all(BF16_FORM).activations(F32_FORM).kept(kv));
         let plan = lower(&g, 0, &[(Context, 32), (Rows, 1)], &dev).unwrap();
-        assert!(
-            plan.steps
-                .iter()
-                .any(|s| s.kernel.name() == "qkv_rope_scatter" && s.write.form.name() == want_f)
+        let scatter = plan
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == "qkv_rope_scatter" && s.write.form.name() == want_f)
+            .unwrap_or_else(|| panic!("missing qkv_rope_scatter for {}/{want_f}", p.backend));
+        let has_wht = matches!(
+            scatter.kernel.source(),
+            tessera_lower::Source::Made(body) if body.entry.contains("_wht_")
+        );
+        assert_eq!(
+            has_wht,
+            want_f == "int4_g32",
+            "{}/{want_f} _wht mismatch",
+            p.backend
+        );
+        assert_eq!(
+            plan.steps.iter().any(|s| s.kernel.name() == "hadamard"),
+            want_f == "int4_g32",
+            "{}/{want_f} output hadamard mismatch",
+            p.backend
         );
     }
     if let Some(settings) = runs().into_iter().find(|s| s.gpu().is_some()) {

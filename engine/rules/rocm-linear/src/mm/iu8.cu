@@ -68,16 +68,10 @@ TESSERA_FN void quant_q8_run(const float* __restrict__ x, float* __restrict__ ou
     const float* xp = x + u64(row) * k + u64(g256) * 256u + lane * 8u;
     float4 a = *reinterpret_cast<const float4*>(xp);
     float4 b = *reinterpret_cast<const float4*>(xp + 4u);
-    float amax = fmaxf(prim::max4_abs(a), prim::max4_abs(b));
+    float amax = prim::wave_max_f32(fmaxf(prim::max4_abs(a), prim::max4_abs(b)));
 #if defined(__GFX12__)
-    amax = fmaxf(amax, prim::wave_xor_f32(amax, 1u));
-    amax = fmaxf(amax, prim::wave_xor_f32(amax, 2u));
-    amax = fmaxf(amax, prim::wave_xor_f32(amax, 4u));
-    amax = fmaxf(amax, prim::wave_xor_f32(amax, 8u));
-    amax = fmaxf(amax, prim::wave_xor_f32(amax, 16u));
     float inv = (amax > 1e-35f) ? (127.0f * __builtin_amdgcn_rcpf(amax)) : 0.0f;
 #else
-    for (u32 off = 1u; off <= 16u; off <<= 1u) amax = fmaxf(amax, __shfl_xor(amax, int(off)));
     float inv = (amax > 1e-35f) ? (127.0f / amax) : 0.0f;
 #endif
     float sc = amax * (1.0f / 127.0f);

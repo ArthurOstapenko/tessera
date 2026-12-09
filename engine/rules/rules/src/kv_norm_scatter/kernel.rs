@@ -1,6 +1,7 @@
 //! IR kernel for norm, RoPE, and KV scatter.
 
 use tessera_codegen::prelude::*;
+use tessera_kernels::{spin, spin_inline};
 use tessera_lower::form::Load as Stored;
 
 pub(super) const WIDE: u32 = 4;
@@ -59,6 +60,7 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
     #[build] rope_mode: u32,
     #[build] rope_xor: u32,
     #[build] out_quant: u32,
+    #[build] hadamard: bool,
     #[build] x_form: &'static dyn Stored,
     #[build] w_form: &'static dyn Stored,
     #[build] out_form: &'static dyn Stored,
@@ -382,6 +384,20 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
                         }
                     }
                 }
+            }
+        }
+        if hadamard {
+            let h0 = spin(o0, o1, o2, o3);
+            o0 = h0.a;
+            o1 = h0.b;
+            o2 = h0.c;
+            o3 = h0.d;
+            if CHUNKS == 2 {
+                let h1 = spin(r0, r1, r2, r3);
+                r0 = h1.a;
+                r1 = h1.b;
+                r2 = h1.c;
+                r3 = h1.d;
             }
         }
         if out_quant != 0u32 {

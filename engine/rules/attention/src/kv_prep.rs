@@ -225,7 +225,7 @@ fn kv_scatter_int4(
             c0 = xy_m + zw_m;
             c1 = xy - zw;
             c2 = xy_m - zw_m;
-            for level in 0..5u32 {
+            for level in (0..5u32).unroll(5) {
                 let mask = 1u32 << level;
                 let upper = (l & mask) != 0u32;
                 let oa = shfl_xor(a, mask);

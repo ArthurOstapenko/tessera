@@ -668,6 +668,19 @@ TESSERA_FN int wave_max_i32(int v) {
 #endif
 }
 
+TESSERA_FN float wave_max_f32(float v) {
+#if defined(__GFX12__)
+#define TESSERA_FMAX_STEP(A, B) A = fmaxf(A, __builtin_bit_cast(float, B))
+    TESSERA_DPP_REDUCE(v, TESSERA_FMAX_STEP);
+#undef TESSERA_FMAX_STEP
+    return v;
+#else
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor(v, off));
+    return v;
+#endif
+}
+
 #if defined(__GFX12__)
 #undef TESSERA_DPP_REDUCE
 #endif

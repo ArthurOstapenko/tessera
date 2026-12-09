@@ -502,7 +502,8 @@ impl<'a> Tree<'a> {
                 at[i] = Some(tree.turn(args[0], parts, (&shape, &extents), form, from));
                 continue;
             }
-            let int4_active = mla_int4.has_mla_kept && pins.kept.name() == "int4";
+            let int4_active =
+                (mla_int4.has_mla_kept || mla_int4.has_gqa_rot) && pins.kept.name() == "int4";
             if int4_active {
                 if mla_int4.rot_arg0[i] {
                     args[0] = tree.add_hadamard(args[0], from);

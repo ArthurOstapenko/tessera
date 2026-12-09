@@ -28,7 +28,7 @@ mod take;
 pub mod topk;
 mod view;
 
-pub use hadamard::{BLOCK, spin, spin_inline};
+pub use hadamard::{BLOCK, spin, spin_inline, spin_pair, spin_pair_inline};
 pub use norm::rms_norm::RmsNorm;
 
 use tessera_lower::form::{Load as Stored, plain, plan_entry, writable};

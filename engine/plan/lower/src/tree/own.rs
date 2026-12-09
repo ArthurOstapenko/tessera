@@ -710,6 +710,7 @@ pub(crate) struct MlaInt4Plan {
     pub gqa_kept: Vec<u16>,
     pub has_gqa_32: bool,
     pub has_gqa_16: bool,
+    pub has_gqa_rot: bool,
     pub rot_arg0: Vec<bool>,
     pub rot_prefix_arg0: Vec<bool>,
     pub rot_out: Vec<bool>,
@@ -811,7 +812,32 @@ pub(crate) fn mla_int4_plan(
         gqa_kept.iter().any(|&w| w != 0 && w.is_multiple_of(32)),
         gqa_kept.iter().any(|&w| w != 0),
     );
-    if !has_mla_kept {
+    let mut gqa_rot: Vec<bool> = gqa_kept
+        .iter()
+        .map(|&w| w >= 128 && w.is_multiple_of(128))
+        .collect();
+    for (i, n) in g.nodes.iter().enumerate() {
+        let Op::Attend(att) = &n.op else {
+            continue;
+        };
+        if !att.ragged || n.args.len() < 3 || n.args[1] == n.args[2] {
+            continue;
+        }
+        if let Some(kk) = kept_of[n.args[1].0 as usize]
+            && gqa_rot[kk as usize]
+            && last_dim(n.args[0].0 as usize) != Some(gqa_kept[kk as usize] as usize)
+        {
+            gqa_rot[kk as usize] = false;
+        }
+        if let Some(vk) = kept_of[n.args[2].0 as usize]
+            && gqa_rot[vk as usize]
+            && last_dim(i) != Some(gqa_kept[vk as usize] as usize)
+        {
+            gqa_rot[vk as usize] = false;
+        }
+    }
+    let has_gqa_rot = gqa_rot.iter().any(|&b| b);
+    if !has_mla_kept && !has_gqa_rot {
         return MlaInt4Plan {
             gqa_kept,
             has_gqa_32,
@@ -911,6 +937,24 @@ pub(crate) fn mla_int4_plan(
                     rot_prefix_out[i] = true;
                 }
             }
+            (Op::Append(k), _) if gqa_rot[*k as usize] => rot_arg0[i] = true,
+            (Op::Attend(a), 0) if a.ragged && n.args.len() >= 3 && n.args[1] != n.args[2] => {
+                if let Some(kk) = kept_of[n.args[1].0 as usize]
+                    && gqa_rot[kk as usize]
+                {
+                    let q = n.args[0].0 as usize;
+                    if !is_out[q] && readers[q] == 1 && !rot_out[q] {
+                        rot_out[q] = true;
+                    } else {
+                        rot_arg0[i] = true;
+                    }
+                }
+                if let Some(vk) = kept_of[n.args[2].0 as usize]
+                    && gqa_rot[vk as usize]
+                {
+                    rot_out[i] = true;
+                }
+            }
             _ => {}
         }
     }
@@ -920,6 +964,7 @@ pub(crate) fn mla_int4_plan(
         gqa_kept,
         has_gqa_32,
         has_gqa_16,
+        has_gqa_rot,
         rot_arg0,
         rot_prefix_arg0,
         rot_out,

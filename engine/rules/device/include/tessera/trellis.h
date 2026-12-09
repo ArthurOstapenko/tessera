@@ -568,7 +568,7 @@ TESSERA_FN u32 word_at(u32 hi, u32 lo, u32 n) {
     return shf_l(lo, hi, n) >> W;
 }
 // Decodes tile words `a` and `b` into four f16x2 pairs.
-template <u32 K, u32 BOOK>
+template <u32 K, u32 BOOK, bool NARROW = true>
 TESSERA_FN void decode_words(u32 a, u32 b, const word_map& wm, u32 frag[4]) {
     u32 s0 = (K == 4u) ? 20u : wm.sh;
     if constexpr (e4m3_pair(BOOK)) {
@@ -595,10 +595,12 @@ TESSERA_FN void decode_words(u32 a, u32 b, const word_map& wm, u32 frag[4]) {
             e3 = hi & 0xFFFFFu;
         }
         // Matmul products ignore the sign of zero.
-        frag[0] = narrow_f16x2_e4m3_sw<false>(decode_state_f16x2<BOOK>(e0));
-        frag[2] = narrow_f16x2_e4m3_sw<false>(decode_state_f16x2<BOOK>(e1));
-        frag[1] = narrow_f16x2_e4m3_sw<false>(decode_state_f16x2<BOOK>(e2));
-        frag[3] = narrow_f16x2_e4m3_sw<false>(decode_state_f16x2<BOOK>(e3));
+        u32 d0 = decode_state_f16x2<BOOK>(e0), d1 = decode_state_f16x2<BOOK>(e1);
+        u32 d2 = decode_state_f16x2<BOOK>(e2), d3 = decode_state_f16x2<BOOK>(e3);
+        frag[0] = NARROW ? narrow_f16x2_e4m3_sw<false>(d0) : d0;
+        frag[2] = NARROW ? narrow_f16x2_e4m3_sw<false>(d1) : d1;
+        frag[1] = NARROW ? narrow_f16x2_e4m3_sw<false>(d2) : d2;
+        frag[3] = NARROW ? narrow_f16x2_e4m3_sw<false>(d3) : d3;
 #else
         u32 sp = s0 - (4u - K);
         u32 hi = shf_l(b, a, sp);
@@ -630,9 +632,9 @@ TESSERA_FN void decode_words(u32 a, u32 b, const word_map& wm, u32 frag[4]) {
 }
 
 // Decodes one warp-held tile word into four f16x2 pairs.
-template <u32 K, u32 BOOK>
+template <u32 K, u32 BOOK, bool NARROW = true>
 TESSERA_FN void decode_word(u32 raw, const word_map& wm, u32 frag[4]) {
-    decode_words<K, BOOK>(shfl_u32(raw, wm.i0), (K == 4u) ? raw : shfl_u32(raw, wm.i1), wm, frag);
+    decode_words<K, BOOK, NARROW>(shfl_u32(raw, wm.i0), (K == 4u) ? raw : shfl_u32(raw, wm.i1), wm, frag);
 }
 
 // Decodes the staged tile `tw` into four f16x2 pairs.

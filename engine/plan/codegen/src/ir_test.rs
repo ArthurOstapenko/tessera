@@ -37,6 +37,11 @@ fn trees_render() {
     let metal = text.render(Dialect::Metal);
     let cuda = text.render(Dialect::Cuda);
     assert!(metal.contains("simd_shuffle_xor") && cuda.contains("__shfl_xor_sync"));
+    assert!(
+        cuda.contains("__builtin_amdgcn_mov_dpp")
+            && cuda.contains("__builtin_amdgcn_permlanex16")
+            && cuda.contains("__builtin_amdgcn_ds_swizzle")
+    );
     for rendered in [&metal, &cuda] {
         assert!(rendered.contains("u32 lane = gid % 32;"));
         assert!(rendered.contains("#pragma unroll 2"));

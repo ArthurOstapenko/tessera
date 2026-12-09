@@ -161,6 +161,7 @@ pub(super) fn build_scatter(
         theta: rr.theta,
         kept,
         sparse: tree.is_sparse_kept(index),
+        hadamard: false,
         x_form,
         w_form,
         out_form,

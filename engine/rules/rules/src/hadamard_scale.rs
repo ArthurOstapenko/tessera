@@ -2,34 +2,10 @@
 
 use tessera_codegen::prelude::*;
 use tessera_graph::{DType, Op, Stage, View};
+use tessera_kernels::{BLOCK, spin, spin_inline, spin_pair, spin_pair_inline};
 use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::kernels::Join;
 use tessera_lower::{Draft, Extent, Home, Kernel, Needs, Source, T, Term, Tree};
-
-const BLOCK: u32 = 128;
-
-/// 32-lane Walsh-Hadamard transform of four values per lane.
-#[kernel]
-fn spin_quad(x: f32, y: f32, z: f32, w: f32) -> F32x4 {
-    let mut a = (x + y) + (z + w);
-    let mut b = (x - y) + (z - w);
-    let mut c = (x + y) - (z + w);
-    let mut d = (x - y) - (z - w);
-    for level in 0..5 {
-        let mask = 1u32 << level;
-        let up = (lane() & mask) != 0;
-        let oa = shfl_xor(a, mask);
-        let ob = shfl_xor(b, mask);
-        let oc = shfl_xor(c, mask);
-        let od = shfl_xor(d, mask);
-        a = if up { oa - a } else { a + oa };
-        b = if up { ob - b } else { b + ob };
-        c = if up { oc - c } else { c + oc };
-        d = if up { od - d } else { d + od };
-    }
-    let sc = rsqrt(128.0);
-    F32x4::new(a * sc, b * sc, c * sc, d * sc)
-}
 
 /// Values of a block per lane: two or four.
 fn per_lane(lanes: usize) -> Option<u32> {
@@ -37,32 +13,20 @@ fn per_lane(lanes: usize) -> Option<u32> {
     (per * lanes == BLOCK as usize && matches!(per, 2 | 4)).then_some(per as u32)
 }
 
-/// Rounds `x` to BF16 and widens to F32.
+/// Rounds `x` to BF16 and widens to F32 when enabled.
 #[kernel]
-fn round_bf16(x: f32) -> f32 {
-    let b = x.to_bits();
-    let rounded = if (b & 0x7fff_ffffu32) > 0x7f80_0000u32 {
-        (b & 0xffff_0000u32) | 0x0040_0000u32
-    } else {
-        (b + 0x7fffu32 + ((b >> 16) & 1u32)) & 0xffff_0000u32
-    };
-    f32::from_bits(rounded)
-}
-
-/// Butterfly exchange across `1 << levels` lanes.
-#[kernel]
-fn spin_across(v: f32, #[build] levels: u32) -> f32 {
-    let mut a = v;
-    for level in 0..levels {
-        let mask = 1u32 << level;
-        let other = shfl_xor(a, mask);
-        a = if (lane() & mask) != 0 {
-            other - a
+fn mid_bf16(x: f32, #[build] on: bool) -> f32 {
+    let mut r = x;
+    if on {
+        let b = x.to_bits();
+        let rounded = if (b & 0x7fff_ffffu32) > 0x7f80_0000u32 {
+            (b & 0xffff_0000u32) | 0x0040_0000u32
         } else {
-            a + other
+            (b + 0x7fffu32 + ((b >> 16) & 1u32)) & 0xffff_0000u32
         };
+        r = f32::from_bits(rounded);
     }
-    a
+    r
 }
 
 /// One SIMD group per block with fused scaling.
@@ -90,30 +54,24 @@ fn hadamard_scale(
     let v = x.load4(at);
     let sc = s.load4(col);
     if scale_first {
-        let mut a = v.x * sc.x;
-        let mut b = v.y * sc.y;
-        let mut c = v.z * sc.z;
-        let mut d = v.w * sc.w;
-        if round_mid_bf16 {
-            a = round_bf16(a);
-            b = round_bf16(b);
-            c = round_bf16(c);
-            d = round_bf16(d);
-        }
-        out.store4(at, spin_quad(a, b, c, d));
+        let t = spin(
+            mid_bf16(v.x * sc.x, round_mid_bf16),
+            mid_bf16(v.y * sc.y, round_mid_bf16),
+            mid_bf16(v.z * sc.z, round_mid_bf16),
+            mid_bf16(v.w * sc.w, round_mid_bf16),
+        );
+        out.store4(at, F32x4::new(t.a, t.b, t.c, t.d));
     } else {
-        let t = spin_quad(v.x, v.y, v.z, v.w);
-        let mut a = t.x;
-        let mut b = t.y;
-        let mut c = t.z;
-        let mut d = t.w;
-        if round_mid_bf16 {
-            a = round_bf16(a);
-            b = round_bf16(b);
-            c = round_bf16(c);
-            d = round_bf16(d);
-        }
-        out.store4(at, F32x4::new(a * sc.x, b * sc.y, c * sc.z, d * sc.w));
+        let t = spin(v.x, v.y, v.z, v.w);
+        out.store4(
+            at,
+            F32x4::new(
+                mid_bf16(t.a, round_mid_bf16) * sc.x,
+                mid_bf16(t.b, round_mid_bf16) * sc.y,
+                mid_bf16(t.c, round_mid_bf16) * sc.z,
+                mid_bf16(t.d, round_mid_bf16) * sc.w,
+            ),
+        );
     }
 }
 
@@ -144,25 +102,18 @@ fn hadamard_scale_pair(
     let x1 = x[at + 1];
     let s0 = s[col];
     let s1 = s[col + 1];
-    let inv = rsqrt((2u32 << levels) as f32);
     if scale_first {
-        let mut a = x0 * s0;
-        let mut b = x1 * s1;
-        if round_mid_bf16 {
-            a = round_bf16(a);
-            b = round_bf16(b);
-        }
-        out[at] = spin_across(a + b, levels) * inv;
-        out[at + 1] = spin_across(a - b, levels) * inv;
+        let t = spin_pair(
+            mid_bf16(x0 * s0, round_mid_bf16),
+            mid_bf16(x1 * s1, round_mid_bf16),
+            levels,
+        );
+        out[at] = t.a;
+        out[at + 1] = t.b;
     } else {
-        let mut a = spin_across(x0 + x1, levels) * inv;
-        let mut b = spin_across(x0 - x1, levels) * inv;
-        if round_mid_bf16 {
-            a = round_bf16(a);
-            b = round_bf16(b);
-        }
-        out[at] = a * s0;
-        out[at + 1] = b * s1;
+        let t = spin_pair(x0, x1, levels);
+        out[at] = mid_bf16(t.a, round_mid_bf16) * s0;
+        out[at + 1] = mid_bf16(t.b, round_mid_bf16) * s1;
     }
 }
 
