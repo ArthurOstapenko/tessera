@@ -135,16 +135,6 @@ TESSERA_FN float w8_to_f32(u32 byte) {
     return w8x2_to_f32x2(byte & 0xFFu).x;
 }
 
-TESSERA_FN u16 f32_to_bf16(float v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    u16 out;
-    asm("{.reg .b16 tmp; cvt.rn.bf16.f32 tmp, %1; mov.b16 %0, tmp;}" : "=h"(out) : "f"(v));
-    return out;
-#else
-    return prim::to_bf16(v);
-#endif
-}
-
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
 #define TESSERA_SM70_U1 _Pragma("unroll 1")
 #else
@@ -639,6 +629,40 @@ TESSERA_FN void mma_mx8(float d[4], const u32 a[4], const u32 b[2], u32 sa, u32 
 }
 #endif
 
+#elif defined(TESSERA_HIP)
+
+template <bool EVICT = false>
+TESSERA_FN void ld_nc_v4(const u8* p, u32 dst[4]) {
+    uint4 v = *reinterpret_cast<const uint4*>(p);
+    dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;
+}
+
+TESSERA_FN float f16_to_f32(u32 h) {
+    return static_cast<float>(__builtin_bit_cast(_Float16, static_cast<u16>(h)));
+}
+
+TESSERA_FN u16 f32_to_f16(float v) {
+    return __builtin_bit_cast(u16, static_cast<_Float16>(v));
+}
+
+TESSERA_FN u32 f32x2_to_f16x2(float lo, float hi) {
+    return u32(f32_to_f16(lo)) | (u32(f32_to_f16(hi)) << 16u);
+}
+
+#endif
+
+#if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
+
+TESSERA_FN u16 f32_to_bf16(float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u16 out;
+    asm("{.reg .b16 tmp; cvt.rn.bf16.f32 tmp, %1; mov.b16 %0, tmp;}" : "=h"(out) : "f"(v));
+    return out;
+#else
+    return prim::to_bf16(v);
+#endif
+}
+
 #if defined(X_BF16)
 using x_t = u16;
 #else
@@ -717,26 +741,6 @@ TESSERA_FN void load_o4(const o_t* p, float v[4]) { load_e4(p, v); }
 TESSERA_FN void store_y(y_t* p, u64 idx, float v) { store_e(p, idx, v); }
 TESSERA_FN void store_y2(y_t* p, float v0, float v1) { store_e2(p, v0, v1); }
 TESSERA_FN void store_y4(y_t* p, float4 v) { store_e4(p, v); }
-
-#elif defined(TESSERA_HIP)
-
-template <bool EVICT = false>
-TESSERA_FN void ld_nc_v4(const u8* p, u32 dst[4]) {
-    uint4 v = *reinterpret_cast<const uint4*>(p);
-    dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;
-}
-
-TESSERA_FN float f16_to_f32(u32 h) {
-    return static_cast<float>(__builtin_bit_cast(_Float16, static_cast<u16>(h)));
-}
-
-TESSERA_FN u16 f32_to_f16(float v) {
-    return __builtin_bit_cast(u16, static_cast<_Float16>(v));
-}
-
-TESSERA_FN u32 f32x2_to_f16x2(float lo, float hi) {
-    return u32(f32_to_f16(lo)) | (u32(f32_to_f16(hi)) << 16u);
-}
 
 #endif
 

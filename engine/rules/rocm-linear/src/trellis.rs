@@ -7,7 +7,7 @@ use tessera_cuda_rocm_trellis::{
 use tessera_device::{cuda_prefixed, rocm_rule};
 use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, RocmSource};
-use tessera_linear::match_epi_site;
+use tessera_linear::match_cuda_site;
 use tessera_lower::{Draft, T, Tree};
 
 const ROCM_TRELLIS: &str = include_str!("trellis.cu");
@@ -74,8 +74,8 @@ fn dtr_ks_for(m: usize, n: usize, k: usize, narrow_m: usize, targets: [usize; 2]
 }
 
 fn eval_rocm_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    let Some((d, epi)) = match_epi_site(tree, at, rocm_dense_pick) else {
-        return Dense::find(tree, at, BLOCK).and_then(|r| r.err().map(Err));
+    let Some((d, epi)) = match_cuda_site(tree, at, rocm_dense_pick) else {
+        return Dense::find_with(tree, at, BLOCK, true).and_then(|r| r.err().map(Err));
     };
     let (m, n, k, turned) = (d.m, d.n, d.k, d.turned());
     if m < 33 && epi.mode != 0 {
@@ -109,10 +109,10 @@ fn eval_rocm_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         bits: d.bits,
         book: d.book,
         turned,
-        x_bf16: false,
+        x_bf16: d.x_bf16,
         epi: 0,
         o_bf16: false,
-        y_bf16: false,
+        y_bf16: d.y_bf16,
         rocm,
         form: d.form,
     };

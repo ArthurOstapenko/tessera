@@ -4,15 +4,7 @@ using namespace tessera;
 #if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 #if defined(TESSERA_HIP)
 constexpr u32 DTR_TILE = 512u;
-using pf_x_t = float;
-static __device__ __forceinline__ void pf_load_x4(const float* p, float v[4]) {
-    trellis::load4(p, v);
-}
 #else
-using pf_x_t = trellis::x_t;
-static __device__ __forceinline__ void pf_load_x4(const trellis::x_t* p, float v[4]) {
-    trellis::load_x4(p, v);
-}
 #if !defined(DTR_FORCE_FP16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #define DTR_MX8 1
 constexpr u32 DTR_TILE = trellis::MX8_TILE;
@@ -93,7 +85,7 @@ extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_fused_f16(
 #else
 extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_fused(
 #endif
-    const pf_x_t* x, const u8* w_norm, const u8* b_norm, const float* suh0, const float* suh1,
+    const trellis::x_t* x, const u8* w_norm, const u8* b_norm, const float* suh0, const float* suh1,
     const float* suh2, float* out, u32 m, u32 k, float eps, u32 count, u32 flags) {
     u32 r0 = blockIdx.y << 3u, nblk = k >> 7u;
     bool do_norm = (flags & 32u) != 0u;
@@ -105,12 +97,12 @@ extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_fused(
     bool center = (flags & 16u) != 0u, turned = (flags & 64u) != 0u;
     float mean = 0.0f, inv = 1.0f;
     if (do_norm && valid) {
-        const pf_x_t* xr = x + u64(r) * k + (lane << 2u);
+        const trellis::x_t* xr = x + u64(r) * k + (lane << 2u);
         if (center) {
             float s = 0.0f;
             for (u32 c0 = 0u; c0 < nblk; c0++) {
                 float v[4];
-                pf_load_x4(xr + (c0 << 7u), v);
+                trellis::load_x4(xr + (c0 << 7u), v);
                 s += (v[0] + v[1]) + (v[2] + v[3]);
             }
             mean = pf_warp_sum(s) / float(k);
@@ -118,7 +110,7 @@ extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_fused(
         float sq = 0.0f;
         for (u32 c0 = 0u; c0 < nblk; c0++) {
             float v[4];
-            pf_load_x4(xr + (c0 << 7u), v);
+            trellis::load_x4(xr + (c0 << 7u), v);
             v[0] -= mean;
             v[1] -= mean;
             v[2] -= mean;
@@ -136,7 +128,7 @@ extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_fused(
         u32 col = (c0 << 7u) + (lane << 2u);
         float vn[4] = {};
         if (valid) {
-            pf_load_x4(x + u64(r) * k + col, vn);
+            trellis::load_x4(x + u64(r) * k + col, vn);
             if (do_norm) {
                 vn[0] = (vn[0] - mean) * inv;
                 vn[1] = (vn[1] - mean) * inv;

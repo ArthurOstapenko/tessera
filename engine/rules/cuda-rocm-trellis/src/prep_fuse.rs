@@ -4,13 +4,13 @@ use super::{
     TrellisPreMma, TrellisPrep, TrellisRedEpi, cuda_pre_ks, dense_pick, dtr_needs, dtr_pre_tile,
     elem, is_k2_form, prefill_defs,
 };
-use crate::f32_only;
+use crate::{f32_only, io_defs};
 use tessera_device::cuda_prefixed;
 use tessera_device::epilogue::{self, EPI_ROT_OUT, EPI_SILU_MUL, EPI_SLOT_SHIFT};
 use tessera_graph::{Order, Stage};
 use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, RocmSource, THREADS, pick_divisor, rocm_needs, x_accepts};
-use tessera_linear::{Epi, is_io, match_cuda_site, match_epi_site};
+use tessera_linear::{Epi, is_io, match_cuda_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Term, Tree,
@@ -24,7 +24,12 @@ tessera_device::device_module!(pub(crate) prep_fuse_rocm = Rocm("prep_fuse.kerne
 
 fn prep_fuse_source(p: &TrellisPrepFused) -> Source {
     if p.rocm {
-        let defs = p.min_blocks.map(|v| ("DTR_PREP_WAVES", v as usize));
+        let defs = io_defs(
+            p.min_blocks.map(|v| ("DTR_PREP_WAVES", v as usize)),
+            p.x_bf16,
+            false,
+            false,
+        );
         return tessera_lower::Source::rocm(
             cuda_prefixed(prep_fuse_rocm(), defs),
             "dtr_prep_fused",
@@ -342,10 +347,7 @@ fn build_fused_prep(
         (ns.eps, ns.x_bf16)
     } else {
         reads.push(Read::Node(h));
-        (
-            0.0,
-            !cfg.rocm.is_some() && tree.node(h).form.name() == "bf16",
-        )
+        (0.0, tree.node(h).form.name() == "bf16")
     };
     for &s in suhs {
         reads.push(Read::Node(s));
@@ -390,7 +392,6 @@ fn shared_prep_plan(
         return None;
     }
     let want_c = tree.compute_at(at);
-    let allow_bf16 = !cfg.rocm.is_some();
     let mut found = 0usize;
     let mut suhs = Vec::with_capacity(direct.min(4));
     for i in (h.0 + 1)..(tree.len() as u32) {
@@ -409,9 +410,9 @@ fn shared_prep_plan(
             continue;
         }
         let found_d = if cfg.rocm.is_some() {
-            Dense::find_with(tree, t, BLOCK, allow_bf16)
+            Dense::find_with(tree, t, BLOCK, true)
         } else {
-            Dense::find_half(tree, t, BLOCK, allow_bf16)
+            Dense::find_half(tree, t, BLOCK, true)
         };
         let Some(Ok(c)) = found_d else {
             continue;
@@ -438,7 +439,7 @@ fn shared_prep_plan(
     let norm_fits_sm = m >= 384 && m * k >= 1_500_000;
     let can_absorb = absorb_norm && all_trellis && norm_fits_sm && direct <= 2;
     let norm = if can_absorb {
-        match_norm_input(tree, h, m, k, allow_bf16)
+        match_norm_input(tree, h, m, k, true)
     } else {
         None
     };
@@ -458,7 +459,7 @@ fn plain_prep_draft(d: &Dense, cfg: PrepCfg) -> Draft {
         min_blocks: cfg.prep_blk,
         turned: d.turned(),
         mx8: !cfg.rocm.is_some() && cfg.mx8,
-        x_bf16: !cfg.rocm.is_some() && d.x_bf16,
+        x_bf16: d.x_bf16,
         rocm: cfg.rocm,
     };
     Draft::new(prep, reads, pre_len(d.m, d.k))
@@ -489,7 +490,7 @@ fn rocm_pre_ks(m: usize, n: usize, k: usize) -> usize {
 
 /// Dense trellis site for ROCm rules.
 pub fn rocm_dense_pick(tree: &Tree, at: T) -> Option<Dense> {
-    Dense::find(tree, at, BLOCK)?.ok()
+    Dense::find_with(tree, at, BLOCK, true)?.ok()
 }
 
 pub fn resolve_tile(
@@ -640,10 +641,7 @@ fn try_fuse_chain(
     }
     let rocm = cfg.rocm.is_some();
     let pick = if rocm { rocm_dense_pick } else { dense_pick };
-    let (p, p_epi) = match rocm {
-        true => match_epi_site(tree, d.x, pick)?,
-        false => match_cuda_site(tree, d.x, pick)?,
-    };
+    let (p, p_epi) = match_cuda_site(tree, d.x, pick)?;
     let same = (p.bits, p.book) == (d.bits, d.book);
     let mul1 = rocm && same && matches!(p.book, 1 | 2) && matches!(p.bits, 2..=4);
     let ok = mul1 || (p.bits == 4 && p.book == 0 && (!rocm || same));

@@ -1,7 +1,8 @@
 //! Trellis split-K reductions and input rotation.
 
 use super::{DTR_SMEM, dtr_needs, elem, prefill_defs, prefill_source_with};
-use crate::f32_only;
+use crate::{f32_only, io_defs};
+use tessera_device::cuda_prefixed;
 use tessera_device::epilogue::rot_out;
 use tessera_graph::Order;
 use tessera_linear::io::{
@@ -47,7 +48,10 @@ pub(crate) fn reduce_load_for(
     },
     order = Order::PerConfig,
     source = if let Some(src) = self.rocm.0 {
-        tessera_lower::Source::rocm(src, "rocm_dtr_reduce_epi")
+        tessera_lower::Source::rocm(
+            cuda_prefixed(src, io_defs([], false, self.y_bf16, self.o_bf16)),
+            "rocm_dtr_reduce_epi",
+        )
     } else {
         prefill_source_with(
             "dtr_reduce_epi",
@@ -152,7 +156,10 @@ fn cred_launches(r: &TrellisRedEpi, step: &Step) -> Vec<Launch> {
     },
     order = Order::PerConfig,
     source = if let Some(src) = self.rocm.0 {
-        tessera_lower::Source::rocm(src, "rocm_dtr_prep")
+        tessera_lower::Source::rocm(
+            cuda_prefixed(src, io_defs([], self.x_bf16, false, false)),
+            "rocm_dtr_prep",
+        )
     } else {
         prefill_source_with(
             if self.mx8 { "dtr_prep" } else { "dtr_prep_f16" },

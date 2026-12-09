@@ -5,6 +5,7 @@ use super::{
     prefill_source_with, trellis_source_with,
 };
 use crate::io_defs;
+use tessera_device::cuda_prefixed;
 use tessera_graph::Order;
 use tessera_linear::io::{
     BLOCK, RocmSource, THREADS, epi_accepts, epi_args, push_epi_reads, rocm_needs,
@@ -170,6 +171,7 @@ macro_rules! dtr_mma_kernel {
             rocm_needs: $rneeds:expr,
             cuda_smem: $csmem:expr,
             rocm_entry: $rentry:path,
+            rocm_x_bf16: $rx:expr,
             cuda_source: $csource:ident,
             launches: $launches:ident,
             load: $load:ident,
@@ -187,7 +189,10 @@ macro_rules! dtr_mma_kernel {
             needs = if self.rocm.is_some() { ($rneeds)(self) } else { dtr_needs(($csmem)(self)) },
             order = Order::PerConfig,
             source = if let Some(src) = self.rocm.0 {
-                tessera_lower::Source::rocm(src, $rentry(self))
+                tessera_lower::Source::rocm(
+                    cuda_prefixed(src, io_defs([], ($rx)(self), self.y_bf16, self.o_bf16)),
+                    $rentry(self),
+                )
             } else {
                 $csource(self)
             },
@@ -243,6 +248,7 @@ dtr_mma_kernel! {
             base + usize::from(t.ks > 1) * 4
         },
         rocm_entry: rocm_small_entry,
+        rocm_x_bf16: |t: &TrellisMma| t.x_bf16,
         cuda_source: dtr_source,
         launches: mma_launches,
         load: mma_load,
@@ -495,6 +501,7 @@ dtr_mma_kernel! {
             (_, false) => 49_152,
         },
         rocm_entry: rocm_pre_entry,
+        rocm_x_bf16: |_: &TrellisPreMma| false,
         cuda_source: dtr_pre_source,
         launches: pre_mma_launches,
         load: pre_mma_load,
