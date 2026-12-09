@@ -834,6 +834,33 @@ macro_rules! impl_stream_codec {
                 ))
             }
 
+            /// Whether the decoder runner supports side-lane GPU overlap.
+            pub fn supports_overlap(&self) -> bool {
+                self.0.stream.supports_overlap()
+            }
+
+            /// Queues frame-major decode asynchronously on `OVERLAP_LANE`.
+            pub fn launch_decode_frames(
+                &mut self,
+                slots: &[usize],
+                codes_frame_major: &[i32],
+                stride: usize,
+            ) -> Result<(), $crate::family::audio_codec::Error> {
+                let nq = self.num_codebooks();
+                self.0
+                    .stream
+                    .launch_decode_frames(slots, codes_frame_major, stride, nq)
+            }
+
+            /// Waits for the queued decode and returns mono 16-bit PCM.
+            pub fn finish_decode_frames(
+                &mut self,
+            ) -> Result<Vec<i16>, $crate::family::audio_codec::Error> {
+                Ok(tessera_engine::modded_dac::f32_to_s16(
+                    &self.0.stream.finish_decode_frames_f32()?,
+                ))
+            }
+
             /// Decodes one utterance using a streaming stride schedule.
             pub fn decode_streamed(
                 &mut self,

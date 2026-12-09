@@ -441,46 +441,72 @@ fn sched_flow() {
 
 const Q3_CB: usize = 16;
 
-struct FakeQ3Model {
-    rem: Vec<usize>,
-    seen: Arc<Mutex<Vec<TextSpeechReq>>>,
-    dropped: Arc<Mutex<Vec<usize>>>,
-}
+type Q3Gate = Arc<(Mutex<u8>, std::sync::Condvar)>;
+struct FakeQ3Model(
+    Vec<usize>,
+    Arc<Mutex<Vec<TextSpeechReq>>>,
+    Arc<Mutex<Vec<usize>>>,
+    Q3Gate,
+);
 impl Q3Model for FakeQ3Model {
     fn prefill(&mut self, s: usize, req: &TextSpeechReq, _: u64) -> Result<(), String> {
-        self.seen.lock().unwrap().push(req.clone());
+        self.1.lock().unwrap().push(req.clone());
         if req.text == "fail" {
             return Err("bad prompt".into());
         }
-        self.rem[s] = req.text.parse().unwrap_or(1);
+        self.0[s] = req.text.parse().unwrap_or(1);
         Ok(())
     }
     fn step_active(&mut self, slots: &[usize]) -> Result<SlotFrames, String> {
+        let mut g = self.3.0.lock().unwrap();
+        if *g == 1 {
+            *g = 2;
+            self.3.1.notify_all();
+        }
+        while *g == 2 {
+            g = self.3.1.wait(g).unwrap();
+        }
+        drop(g);
         Ok(slots
             .iter()
-            .map(|&s| {
-                if self.rem[s] == 0 {
-                    (s, None)
-                } else {
-                    self.rem[s] -= 1;
+            .map(|&s| match self.0[s] {
+                0 => (s, None),
+                _ => {
+                    self.0[s] -= 1;
                     (s, Some(vec![(s as u32) + 1; Q3_CB]))
                 }
             })
             .collect())
     }
     fn deactivate(&mut self, s: usize) {
-        self.dropped.lock().unwrap().push(s);
+        let _g = self.3.0.lock().unwrap();
+        self.2.lock().unwrap().push(s);
+        self.3.1.notify_all();
     }
 }
 
-struct FakeQ3Audio;
+struct FakeQ3Audio(Arc<Mutex<Vec<(usize, usize, bool)>>>, Option<Vec<i16>>);
 impl Q3Audio for FakeQ3Audio {
     fn reset_slot(&mut self, _: usize) -> Result<(), String> {
+        assert!(self.1.is_none());
         Ok(())
     }
-    fn decode_frames(&mut self, slots: &[usize], c: &[i32], st: usize) -> Result<Vec<i16>, String> {
-        assert_eq!(c.len(), slots.len() * st * Q3_CB);
-        Ok(vec![7i16; slots.len() * st * 4])
+    fn decode_frames(&mut self, sl: &[usize], c: &[i32], st: usize) -> Result<Vec<i16>, String> {
+        assert!(self.1.is_none() && c.len() == sl.len() * st * Q3_CB);
+        self.0.lock().unwrap().push((sl.len(), st, false));
+        Ok(vec![7i16; sl.len() * st * 4])
+    }
+    fn can_overlap(&self) -> bool {
+        true
+    }
+    fn start_decode_async(&mut self, sl: &[usize], c: &[i32], st: usize) -> Result<(), String> {
+        assert!(self.1.is_none() && c.len() == sl.len() * st * Q3_CB);
+        self.0.lock().unwrap().push((sl.len(), st, true));
+        self.1 = Some(vec![9i16; sl.len() * st * 4]);
+        Ok(())
+    }
+    fn collect_decode_async(&mut self) -> Result<Vec<i16>, String> {
+        self.1.take().ok_or_else(|| "no in-flight".into())
     }
     fn encode_audio(&mut self, pcm: &[f32]) -> Result<Vec<i32>, String> {
         Ok(vec![pcm.len() as i32; Q3_CB])
@@ -496,25 +522,19 @@ fn qwen3_tts_flow() {
     let wav24 = encode_wav(&raw_pcm, 24_000).unwrap();
     let dec24 = decode_wav_rate(&wav24, 24_000).unwrap();
     assert!(dec24.len() == 4 && (dec24[0] - 0.25).abs() < 1e-3);
-    let (seen, dropped) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
-    let (s_c, d_c) = (seen.clone(), dropped.clone());
+    let (seen, dropped, calls): (Arc<Mutex<_>>, Arc<Mutex<_>>, Arc<Mutex<_>>) = Default::default();
+    let gate: Q3Gate = Arc::default();
+    let (s_c, d_c, c_c, g_c) = (seen.clone(), dropped.clone(), calls.clone(), gate.clone());
     let sc = Arc::new(
-        Qwen3TtsScheduler::spawn(2, vec![1, 1, 2, 4], move || {
-            let info = SpeechInfo {
-                sample_rate: 24_000,
-                codebooks: Q3_CB,
-                frame_samples: 4,
-                eos_token: 2150,
-                semantic_start: 0,
-                max_prompt_rows: 4096,
-                model: "qwen3-tts",
-            };
-            let fm = FakeQ3Model {
-                rem: vec![0; 2],
-                seen: s_c,
-                dropped: d_c,
-            };
-            Ok((fm, FakeQ3Audio, info))
+        Qwen3TtsScheduler::spawn(4, vec![1, 1, 2, 4], move || {
+            let mut info = MockSpeech(None).info();
+            (info.sample_rate, info.codebooks, info.frame_samples) = (24_000, Q3_CB, 4);
+            (info.eos_token, info.semantic_start, info.model) = (2150, 0, "qwen3-tts");
+            Ok((
+                FakeQ3Model(vec![0; 4], s_c, d_c, g_c),
+                FakeQ3Audio(c_c, None),
+                info,
+            ))
         })
         .unwrap(),
     );
@@ -522,73 +542,68 @@ fn qwen3_tts_flow() {
     let mut m = mock_model(Some(sc.clone()));
     m.info.name = "qwen3-tts".into();
     let post = |p: &str, b: &str| call(&m, &dir, "POST", p, b);
-    let (p_sp, p_vc) = ("/v1/audio/speech", "/v1/audio/voices");
+    let (sp, vc, b64) = ("/v1/audio/speech", "/v1/audio/voices", base64(&wav24));
     let (st, raw) = post(
-        p_sp,
+        sp,
         r#"{"model":"qwen3-tts","input":"7","language":"english","non_streaming_mode":true}"#,
     );
-    let (stw, w) = post(p_sp, r#"{"input":"1","response_format":"wav"}"#);
-    assert!(st == 200 && raw.len() == 56 && stw == 200);
-    assert_eq!(u32::from_le_bytes(w[24..28].try_into().unwrap()), 24_000);
-    let b64 = base64(&wav24);
+    let (stw, w) = post(sp, r#"{"input":"1","response_format":"wav"}"#);
+    assert!(
+        st == 200
+            && raw.len() == 56
+            && stw == 200
+            && u32::from_le_bytes(w[24..28].try_into().unwrap()) == 24_000
+    );
     for (p, b) in [
-        (p_vc, format!(r#"{{"name":"xvec","audio":"{b64}"}}"#)),
+        (vc, format!(r#"{{"name":"xvec","audio":"{b64}"}}"#)),
         (
-            p_vc,
+            vc,
             format!(r#"{{"name":"icl","text":"Ref.","audio":"{b64}"}}"#),
         ),
-        (p_sp, r#"{"input":"A","voice":"xvec"}"#.into()),
-        (p_sp, r#"{"input":"B","voice":"icl"}"#.into()),
+        (sp, r#"{"input":"A","voice":"xvec"}"#.into()),
+        (sp, r#"{"input":"B","voice":"icl"}"#.into()),
         (
-            p_sp,
+            sp,
             r#"{"input":"C","voice":"icl","x_vector_only_mode":true}"#.into(),
         ),
         (
-            p_sp,
+            sp,
             format!(r#"{{"input":"D","references":[{{"audio":"{b64}"}}]}}"#),
         ),
     ] {
         assert_eq!(post(p, &b).0, 200);
     }
-    assert_eq!(post(p_sp, r#"{"input":"fail","stream":true}"#).0, 500);
+    assert_eq!(post(sp, r#"{"input":"fail","stream":true}"#).0, 500);
     for bad in [
         r#"{"input":"hi","max_new_tokens":100000}"#,
         r#"{"input":"hi","language":42}"#,
         r#"{"input":"hi","non_streaming_mode":"yes"}"#,
         r#"{"input":"hi","x_vector_only_mode":1}"#,
     ] {
-        assert_eq!(post(p_sp, bad).0, 400);
+        assert_eq!(post(sp, bad).0, 400);
     }
     let base = {
-        let reqs = seen.lock().unwrap();
-        assert!(reqs.len() == 7 && reqs[0].language.as_deref() == Some("english"));
-        assert!(reqs[0].non_streaming_mode && (reqs[0].params.temperature - 0.9).abs() < 1e-6);
+        let r = seen.lock().unwrap();
         assert!(
-            reqs[2].speaker_embed.as_deref() == Some(&[4.0; 3][..]) && reqs[2].ref_text.is_none()
+            r.len() == 7
+                && r[0].language.as_deref() == Some("english")
+                && r[0].non_streaming_mode
+                && (r[0].params.temperature - 0.9).abs() < 1e-6
+                && r[2].speaker_embed.as_deref() == Some(&[4.0; 3][..])
+                && r[2].ref_text.is_none()
+                && r[3].ref_text.as_deref() == Some("Ref.")
+                && r[3].ref_codes.as_ref().map(Vec::len) == Some(Q3_CB)
+                && r[4].speaker_embed.is_some()
+                && r[4].ref_text.is_none()
+                && r[5].speaker_embed.is_some()
         );
-        assert!(
-            reqs[3].ref_text.as_deref() == Some("Ref.")
-                && reqs[3].ref_codes.as_ref().map(Vec::len) == Some(Q3_CB)
-        );
-        assert!(
-            reqs[4].speaker_embed.is_some()
-                && reqs[4].ref_text.is_none()
-                && reqs[5].speaker_embed.is_some()
-        );
-        reqs[0].clone()
+        r[0].clone()
     };
     let mk = |text: &str, max_frames: usize| {
         let mut r = base.clone();
-        r.text = text.into();
-        r.params.max_frames = max_frames;
+        (r.text, r.params.max_frames) = (text.into(), max_frames);
         r
     };
-    let (tx1, rx1) = mpsc::channel();
-    let (tx2, rx2) = mpsc::channel();
-    sc.synthesize_text(mk("7", 10), Box::new(move |s| tx1.send(s).is_ok()))
-        .unwrap();
-    sc.synthesize_text(mk("9", 3), Box::new(move |s| tx2.send(s).is_ok()))
-        .unwrap();
     let drain = |rx: mpsc::Receiver<SpeechStep>| -> (Vec<usize>, Option<(Finish, usize)>) {
         let (mut fs, mut fin) = (vec![], None);
         for step in rx {
@@ -603,6 +618,13 @@ fn qwen3_tts_flow() {
         }
         (fs, fin)
     };
+    let send = |r: TextSpeechReq| {
+        let (tx, rx) = mpsc::channel();
+        sc.synthesize_text(r, Box::new(move |s| tx.send(s).is_ok()))
+            .unwrap();
+        rx
+    };
+    let (rx1, rx2) = (send(mk("7", 10)), send(mk("9", 3)));
     assert_eq!(drain(rx1), (vec![1, 1, 2, 3], Some((Finish::Stop, 7))));
     let (f2, fin2) = drain(rx2);
     assert!(f2.iter().sum::<usize>() == 3 && fin2 == Some((Finish::Length, 3)));
@@ -616,7 +638,37 @@ fn qwen3_tts_flow() {
     )
     .unwrap();
     assert!(matches!(rxc.recv().unwrap(), SpeechStep::Chunk(c) if c.frames == 1));
-    drop(m);
-    drop(sc);
+    let mut g = gate.0.lock().unwrap();
+    while dropped.lock().unwrap().len() < 9 {
+        g = gate.1.wait(g).unwrap();
+    }
+    calls.lock().unwrap().clear();
+    *g = 1;
+    drop(g);
+    let r0 = send(mk("20", 30));
+    let mut g = gate.0.lock().unwrap();
+    while *g < 2 {
+        g = gate.1.wait(g).unwrap();
+    }
+    drop(g);
+    let rxs = [
+        (r0, 20, Finish::Stop),
+        (send(mk("20", 30)), 20, Finish::Stop),
+        (send(mk("20", 30)), 20, Finish::Stop),
+        (send(mk("20", 14)), 14, Finish::Length),
+    ];
+    *gate.0.lock().unwrap() = 3;
+    gate.1.notify_all();
+    for (rx, want, fin) in rxs {
+        let (fs, got) = drain(rx);
+        assert_eq!((fs.iter().sum::<usize>(), got), (want, Some((fin, want))));
+    }
+    let log = calls.lock().unwrap();
+    assert!(
+        log.iter().any(|&(b, st, _)| b == 3 && st == 1)
+            && log.iter().any(|&(b, st, ov)| b == 4 && st == 4 && ov),
+        "{log:?}"
+    );
+    drop((log, m, sc));
     assert!(dropped.lock().unwrap().contains(&0));
 }

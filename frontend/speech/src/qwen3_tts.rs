@@ -21,6 +21,8 @@ pub(crate) const DEFAULT_MAX_FRAMES: usize = 2048;
 
 const SEED_INIT: u64 = 0x517c_c1b7_2722_0a95;
 const STRIDES: [usize; 3] = [1, 2, 4];
+/// Max waiting requests admitted per active tick.
+const ACTIVE_ADMIT_BURST: usize = 8;
 
 /// Builds a Qwen3-TTS `TextSpeechReq` from JSON fields and resolved references.
 pub(crate) fn parse_text_req(
@@ -90,6 +92,20 @@ pub(crate) trait Q3Audio {
         codes: &[i32],
         stride: usize,
     ) -> Result<Vec<i16>, String>;
+    fn can_overlap(&self) -> bool {
+        false
+    }
+    fn start_decode_async(
+        &mut self,
+        _slots: &[usize],
+        _codes: &[i32],
+        _stride: usize,
+    ) -> Result<(), String> {
+        Err("async codec overlap unsupported".into())
+    }
+    fn collect_decode_async(&mut self) -> Result<Vec<i16>, String> {
+        Err("async codec overlap unsupported".into())
+    }
     fn encode_audio(&mut self, pcm_24k: &[f32]) -> Result<Vec<i32>, String>;
     fn extract_speaker(&mut self, pcm_24k: &[f32]) -> Result<Option<Vec<f32>>, String>;
 }
@@ -163,6 +179,16 @@ impl Q3Audio for LiveAudio {
         self.codec.reset_slot(slot).map_err(|e| e.to_string())
     }
 
+    fn extract_speaker(&mut self, pcm_24k: &[f32]) -> Result<Option<Vec<f32>>, String> {
+        match &mut self.speaker {
+            Some(spk) => spk
+                .extract_audio(pcm_24k)
+                .map(Some)
+                .map_err(|e| e.to_string()),
+            None => Ok(None),
+        }
+    }
+
     fn decode_frames(
         &mut self,
         slots: &[usize],
@@ -178,14 +204,23 @@ impl Q3Audio for LiveAudio {
         self.codec.encode_audio(pcm_24k).map_err(|e| e.to_string())
     }
 
-    fn extract_speaker(&mut self, pcm_24k: &[f32]) -> Result<Option<Vec<f32>>, String> {
-        match &mut self.speaker {
-            Some(spk) => spk
-                .extract_audio(pcm_24k)
-                .map(Some)
-                .map_err(|e| e.to_string()),
-            None => Ok(None),
-        }
+    fn can_overlap(&self) -> bool {
+        self.codec.supports_overlap()
+    }
+
+    fn start_decode_async(
+        &mut self,
+        slots: &[usize],
+        codes: &[i32],
+        stride: usize,
+    ) -> Result<(), String> {
+        self.codec
+            .launch_decode_frames(slots, codes, stride)
+            .map_err(|e| e.to_string())
+    }
+
+    fn collect_decode_async(&mut self) -> Result<Vec<i16>, String> {
+        self.codec.finish_decode_frames().map_err(|e| e.to_string())
     }
 }
 
@@ -200,7 +235,14 @@ struct ActiveSlot {
     sink: SpeechSink,
     done: usize,
     stride_at: usize,
+    align_rem: usize,
     buf: Vec<i32>,
+}
+
+struct InFlightDecode {
+    batch: Vec<usize>,
+    stride: usize,
+    saved_codes: Vec<Vec<i32>>,
 }
 
 fn step_seed(state: &mut u64) -> u64 {
@@ -219,12 +261,17 @@ struct Worker<M, A> {
     slots: Vec<Option<ActiveSlot>>,
     pending: VecDeque<(TextSpeechReq, SpeechSink)>,
     seed: u64,
+    tick: usize,
+    cohort_phase: Option<usize>,
+    in_flight: Option<InFlightDecode>,
 }
 
 impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
     fn run(mut self, rx: mpsc::Receiver<Cmd>) {
         loop {
             if self.active_slots().is_empty() && self.pending.is_empty() {
+                self.finish_in_flight();
+                self.cohort_phase = None;
                 match rx.recv() {
                     Ok(cmd) => self.handle_cmd(cmd),
                     Err(_) => break,
@@ -237,8 +284,12 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
             let active = self.active_slots();
             if !active.is_empty() {
                 self.tick(&active);
+            } else {
+                self.finish_in_flight();
+                self.cohort_phase = None;
             }
         }
+        self.finish_in_flight();
         for s in 0..self.slots.len() {
             if let Some(mut st) = self.slots[s].take() {
                 self.model.deactivate(s);
@@ -254,6 +305,7 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
         match cmd {
             Cmd::Synth(req, sink) => self.pending.push_back((req, sink)),
             Cmd::Encode(pcm, reply) => {
+                self.finish_in_flight();
                 let _ = reply.send(self.audio.encode_audio(&pcm));
             }
             Cmd::Speaker(pcm, reply) => {
@@ -271,8 +323,20 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
     }
 
     fn admit(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
         let had_active = self.slots.iter().any(Option::is_some);
+        let budget = if had_active {
+            ACTIVE_ADMIT_BURST
+        } else {
+            self.slots.len()
+        };
+        let mut admitted = 0usize;
         for s in 0..self.slots.len() {
+            if admitted >= budget {
+                break;
+            }
             if self.slots[s].is_some() {
                 continue;
             }
@@ -284,11 +348,9 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
                     finish: Finish::Length,
                     frames: 0,
                 });
-                if had_active {
-                    break;
-                }
                 continue;
             }
+            self.finish_in_flight();
             let seed = req.params.seed.unwrap_or_else(|| step_seed(&mut self.seed));
             let res = self
                 .audio
@@ -305,17 +367,45 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
                     sink,
                     done: 0,
                     stride_at: 0,
+                    align_rem: 0,
                     buf: Vec::new(),
                 });
+                admitted += 1;
             }
-            if had_active {
-                break;
+        }
+    }
+
+    fn slot_want(strides: &[usize], st: &ActiveSlot) -> usize {
+        if st.align_rem > 0 {
+            if st.align_rem >= 2 { 2 } else { 1 }
+        } else {
+            strides[st.stride_at.min(strides.len() - 1)]
+        }
+    }
+
+    fn advance_slot_stride(&mut self, s: usize, emitted: usize) {
+        let steady_idx = self.strides.len().saturating_sub(1);
+        let steady = self.strides[steady_idx];
+        let Some(st) = self.slots[s].as_mut() else {
+            return;
+        };
+        if st.align_rem > 0 {
+            st.align_rem = st.align_rem.saturating_sub(emitted);
+        } else if st.stride_at < steady_idx {
+            st.stride_at += 1;
+            if st.stride_at == steady_idx && st.params.emit_pcm && steady > 1 {
+                let phase = *self.cohort_phase.get_or_insert(self.tick % steady);
+                st.align_rem = (phase + steady - (self.tick % steady)) % steady;
             }
         }
     }
 
     fn tick(&mut self, active: &[usize]) {
-        let stepped = match self.model.step_active(active) {
+        self.tick += 1;
+        let stepped = self.model.step_active(active);
+        // Finish prior overlapped decode before handling new frames.
+        self.finish_in_flight();
+        let stepped = match stepped {
             Ok(v) => v,
             Err(message) => {
                 for &s in active {
@@ -329,6 +419,9 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
         let mut hit_limit = Vec::new();
 
         for (s, frame) in stepped {
+            if self.slots[s].is_none() {
+                continue;
+            }
             let Some(codes) = frame else {
                 self.flush_and_finish(s, Finish::Stop);
                 continue;
@@ -340,14 +433,17 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
                 );
                 continue;
             }
-            let Some(st) = self.slots[s].as_mut() else {
-                continue;
+            let want = {
+                let Some(st) = self.slots[s].as_mut() else {
+                    continue;
+                };
+                st.buf.extend(codes.into_iter().map(|c| c as i32));
+                st.done += 1;
+                Self::slot_want(&self.strides, st)
             };
-            st.buf.extend(codes.into_iter().map(|c| c as i32));
-            st.done += 1;
-            let want = self.strides[st.stride_at.min(self.strides.len() - 1)];
-            if st.buf.len() / cb >= want {
-                if st.params.emit_pcm {
+            let buffered = self.slots[s].as_ref().map_or(0, |st| st.buf.len() / cb);
+            if buffered >= want {
+                if self.slots[s].as_ref().is_some_and(|st| st.params.emit_pcm) {
                     let b = match want {
                         1 => 0,
                         2 => 1,
@@ -366,14 +462,39 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
             }
         }
 
+        // Overlap heaviest multi-frame bucket, keeping stride-1 TTFA synchronous.
+        let has_next_tick = self
+            .slots
+            .iter()
+            .enumerate()
+            .any(|(i, st)| st.is_some() && !hit_limit.contains(&i));
+        let overlap_idx = if self.audio.can_overlap() && self.pending.is_empty() && has_next_tick {
+            [2usize, 1].into_iter().find(|&idx| {
+                !by_stride[idx].is_empty() && by_stride[idx].iter().all(|s| !hit_limit.contains(s))
+            })
+        } else {
+            None
+        };
+
         for (idx, &stride) in STRIDES.iter().enumerate() {
-            if !by_stride[idx].is_empty() {
-                self.decode_group(&by_stride[idx], stride);
+            if by_stride[idx].is_empty() || overlap_idx == Some(idx) {
+                continue;
             }
+            self.decode_group(&by_stride[idx], stride);
         }
         for s in hit_limit {
             if self.slots[s].is_some() {
                 self.flush_and_finish(s, Finish::Length);
+            }
+        }
+        if let Some(idx) = overlap_idx {
+            let batch: Vec<usize> = by_stride[idx]
+                .iter()
+                .copied()
+                .filter(|&s| self.slots[s].is_some())
+                .collect();
+            if !batch.is_empty() {
+                self.launch_overlap_group(&batch, STRIDES[idx]);
             }
         }
     }
@@ -381,18 +502,21 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
     fn emit_codes_only(&mut self, s: usize, stride: usize) -> bool {
         let cb = self.info.codebooks;
         let take = stride * cb;
+        let codes = {
+            let Some(st) = self.slots[s].as_mut() else {
+                return false;
+            };
+            if st.params.emit_codes {
+                st.buf.drain(..take).collect()
+            } else {
+                st.buf.drain(..take);
+                Vec::new()
+            }
+        };
+        self.advance_slot_stride(s, stride);
         let Some(st) = self.slots[s].as_mut() else {
             return false;
         };
-        let codes = if st.params.emit_codes {
-            st.buf.drain(..take).collect()
-        } else {
-            st.buf.drain(..take);
-            Vec::new()
-        };
-        if st.stride_at + 1 < self.strides.len() {
-            st.stride_at += 1;
-        }
         let keep = (st.sink)(SpeechStep::Chunk(SpeechChunk {
             frames: stride,
             pcm: Vec::new(),
@@ -405,16 +529,36 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
         keep
     }
 
-    fn decode_group(&mut self, batch: &[usize], stride: usize) {
-        let cb = self.info.codebooks;
-        let take = stride * cb;
+    fn take_group_codes(&mut self, batch: &[usize], stride: usize) -> (Vec<i32>, Vec<Vec<i32>>) {
+        let take = stride * self.info.codebooks;
         let mut flat = Vec::with_capacity(batch.len() * take);
+        let mut saved = Vec::with_capacity(batch.len());
         for &s in batch {
-            if let Some(st) = self.slots[s].as_ref() {
+            if let Some(st) = self.slots[s].as_mut() {
                 flat.extend_from_slice(&st.buf[..take]);
+                let codes = if st.params.emit_codes {
+                    st.buf.drain(..take).collect()
+                } else {
+                    st.buf.drain(..take);
+                    Vec::new()
+                };
+                saved.push(codes);
+            } else {
+                saved.push(Vec::new());
             }
+            self.advance_slot_stride(s, stride);
         }
-        let samples = match self.audio.decode_frames(batch, &flat, stride) {
+        (flat, saved)
+    }
+
+    fn deliver_pcm_group(
+        &mut self,
+        batch: &[usize],
+        stride: usize,
+        saved_codes: Vec<Vec<i32>>,
+        samples: Result<Vec<i16>, String>,
+    ) {
+        let samples = match samples {
             Ok(p) => p,
             Err(message) => {
                 for &s in batch {
@@ -435,23 +579,14 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
             }
             return;
         }
-        for (i, &s) in batch.iter().enumerate() {
+        for ((i, &s), codes) in batch.iter().enumerate().zip(saved_codes) {
             let Some(st) = self.slots[s].as_mut() else {
                 continue;
             };
             let pcm: Vec<u8> = samples[i * per..(i + 1) * per]
                 .iter()
-                .flat_map(|s| s.to_le_bytes())
+                .flat_map(|v| v.to_le_bytes())
                 .collect();
-            let codes = if st.params.emit_codes {
-                st.buf.drain(..take).collect()
-            } else {
-                st.buf.drain(..take);
-                Vec::new()
-            };
-            if st.stride_at + 1 < self.strides.len() {
-                st.stride_at += 1;
-            }
             let keep = (st.sink)(SpeechStep::Chunk(SpeechChunk {
                 frames: stride,
                 pcm,
@@ -464,7 +599,37 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
         }
     }
 
+    fn decode_group(&mut self, batch: &[usize], stride: usize) {
+        let (flat, saved) = self.take_group_codes(batch, stride);
+        let samples = self.audio.decode_frames(batch, &flat, stride);
+        self.deliver_pcm_group(batch, stride, saved, samples);
+    }
+
+    fn launch_overlap_group(&mut self, batch: &[usize], stride: usize) {
+        let (flat, saved) = self.take_group_codes(batch, stride);
+        if let Err(message) = self.audio.start_decode_async(batch, &flat, stride) {
+            for &s in batch {
+                self.abort_slot(s, &message);
+            }
+            return;
+        }
+        self.in_flight = Some(InFlightDecode {
+            batch: batch.to_vec(),
+            stride,
+            saved_codes: saved,
+        });
+    }
+
+    fn finish_in_flight(&mut self) {
+        let Some(job) = self.in_flight.take() else {
+            return;
+        };
+        let samples = self.audio.collect_decode_async();
+        self.deliver_pcm_group(&job.batch, job.stride, job.saved_codes, samples);
+    }
+
     fn flush_and_finish(&mut self, s: usize, finish: Finish) {
+        self.finish_in_flight();
         let Some(mut st) = self.slots[s].take() else {
             return;
         };
@@ -527,8 +692,7 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
 /// Multi-slot speech backend driving Qwen3-TTS on a worker thread.
 pub(crate) struct Qwen3TtsScheduler {
     info: SpeechInfo,
-    tx: Mutex<Option<mpsc::Sender<Cmd>>>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    inner: Mutex<Option<(mpsc::Sender<Cmd>, JoinHandle<()>)>>,
 }
 
 impl Qwen3TtsScheduler {
@@ -570,6 +734,9 @@ impl Qwen3TtsScheduler {
                     slots: (0..max_slots).map(|_| None).collect(),
                     pending: VecDeque::new(),
                     seed: SEED_INIT,
+                    tick: 0,
+                    cohort_phase: None,
+                    in_flight: None,
                 };
                 worker.run(rx);
             })
@@ -587,25 +754,36 @@ impl Qwen3TtsScheduler {
         };
         Ok(Self {
             info,
-            tx: Mutex::new(Some(tx)),
-            worker: Mutex::new(Some(handle)),
+            inner: Mutex::new(Some((tx, handle))),
         })
     }
 
     fn send(&self, cmd: Cmd) -> Result<(), Error> {
-        let g = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(tx) = g.as_ref() else {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((tx, _)) = g.as_ref() else {
             return Err("speech engine stopped".into());
         };
         tx.send(cmd).map_err(|_| "speech engine stopped".into())
+    }
+    fn rpc<R>(
+        &self,
+        make: impl FnOnce(mpsc::SyncSender<Result<R, String>>) -> Cmd,
+    ) -> Result<R, Error> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send(make(reply))?;
+        match rx.recv() {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(msg)) => Err(msg.into()),
+            Err(_) => Err("speech engine stopped".into()),
+        }
     }
 }
 
 impl Drop for Qwen3TtsScheduler {
     fn drop(&mut self) {
-        let _ = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(h) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = h.join();
+        if let Some((tx, handle)) = self.inner.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            drop(tx);
+            let _ = handle.join();
         }
     }
 }
@@ -613,6 +791,18 @@ impl Drop for Qwen3TtsScheduler {
 impl Speech for Qwen3TtsScheduler {
     fn info(&self) -> SpeechInfo {
         self.info
+    }
+
+    fn synthesize_text(&self, req: TextSpeechReq, sink: SpeechSink) -> Result<(), Error> {
+        self.send(Cmd::Synth(req, sink))
+    }
+
+    fn extract_speaker(&self, pcm_24k: &[f32]) -> Result<Option<Vec<f32>>, Error> {
+        self.rpc(|reply| Cmd::Speaker(pcm_24k.to_vec(), reply))
+    }
+
+    fn encode_audio(&self, pcm_24k: &[f32]) -> Result<Vec<i32>, Error> {
+        self.rpc(|reply| Cmd::Encode(pcm_24k.to_vec(), reply))
     }
 
     fn synthesize(
@@ -623,30 +813,6 @@ impl Speech for Qwen3TtsScheduler {
         _sink: SpeechSink,
     ) -> Result<(), Error> {
         Err("qwen3-tts requires text synthesis".into())
-    }
-
-    fn synthesize_text(&self, req: TextSpeechReq, sink: SpeechSink) -> Result<(), Error> {
-        self.send(Cmd::Synth(req, sink))
-    }
-
-    fn encode_audio(&self, pcm_24k: &[f32]) -> Result<Vec<i32>, Error> {
-        let (reply, rx) = mpsc::sync_channel(1);
-        self.send(Cmd::Encode(pcm_24k.to_vec(), reply))?;
-        match rx.recv() {
-            Ok(Ok(codes)) => Ok(codes),
-            Ok(Err(msg)) => Err(msg.into()),
-            Err(_) => Err("speech engine stopped".into()),
-        }
-    }
-
-    fn extract_speaker(&self, pcm_24k: &[f32]) -> Result<Option<Vec<f32>>, Error> {
-        let (reply, rx) = mpsc::sync_channel(1);
-        self.send(Cmd::Speaker(pcm_24k.to_vec(), reply))?;
-        match rx.recv() {
-            Ok(Ok(emb)) => Ok(emb),
-            Ok(Err(msg)) => Err(msg.into()),
-            Err(_) => Err("speech engine stopped".into()),
-        }
     }
 }
 
