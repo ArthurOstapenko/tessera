@@ -102,7 +102,18 @@ pub struct Loaded {
     pub speech: Arc<dyn Speech>,
 }
 
-/// Opens Drama-3 backbone, codebook tower, and streaming `modded_dac` codec.
+/// True when `config.json` in `dir` declares `model_type == "qwen3_tts"`.
+fn is_qwen3_tts(dir: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(dir.join("config.json")) else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| v.get("model_type")?.as_str().map(|s| s == "qwen3_tts"))
+        .unwrap_or(false)
+}
+
+/// Opens Drama-3 or Qwen3-TTS speech model and streaming audio codec.
 pub fn open(
     dir: &Path,
     manifest: Option<&str>,
@@ -114,43 +125,53 @@ pub fn open(
 ) -> Result<Loaded, String> {
     let strides = sched::parse_strides(voc_strides)?;
     let max_stride = sched::max_stride(&strides);
-    let cpath = resolve_codec(dir, codec_path)?;
     let tokens: Arc<dyn Tokens> = Arc::new(HfTokens(Hf::open_dir(dir).map_err(|e| e.to_string())?));
-    let model_dir = dir.to_path_buf();
-    let manifest = manifest.map(str::to_string);
-    let settings = settings.clone();
-    let sched = Scheduler::spawn(max_slots, strides, move || {
-        let runner = Drama3Runner::open(
-            &model_dir,
-            manifest.as_deref(),
+    let speech: Arc<dyn Speech> = if is_qwen3_tts(dir) {
+        crate::qwen3_tts::open(
+            dir,
+            manifest,
+            codec_path,
+            strides,
+            max_stride,
             max_slots,
             max_model_len,
-            &settings,
-        )
-        .map_err(|e| e.to_string())?;
-        let codec =
-            ModdedDac::open(&cpath, max_slots, max_stride, &settings).map_err(|e| e.to_string())?;
-        let meta = runner.meta();
-        let codec_cb = codec.num_codebooks();
-        if meta.num_codebooks != codec_cb {
-            return Err(format!(
-                "codebook count mismatch: model expects {}, codec has {codec_cb}",
-                meta.num_codebooks
-            ));
-        }
-        let info = SpeechInfo {
-            sample_rate: codec.sample_rate(),
-            codebooks: meta.num_codebooks,
-            frame_samples: codec.frame_samples(),
-            eos_token: meta.eos_token_id,
-            semantic_start: meta.semantic_start_id,
-            max_prompt_rows: max_model_len,
-            model: "drama-3",
-        };
-        Ok((Drama3Backend(runner), DacBackend(codec), info))
-    })?;
-    Ok(Loaded {
-        tokens,
-        speech: Arc::new(sched),
-    })
+            settings,
+        )?
+    } else {
+        let cpath = resolve_codec(dir, codec_path)?;
+        let model_dir = dir.to_path_buf();
+        let manifest = manifest.map(str::to_string);
+        let settings = settings.clone();
+        Arc::new(Scheduler::spawn(max_slots, strides, move || {
+            let runner = Drama3Runner::open(
+                &model_dir,
+                manifest.as_deref(),
+                max_slots,
+                max_model_len,
+                &settings,
+            )
+            .map_err(|e| e.to_string())?;
+            let codec = ModdedDac::open(&cpath, max_slots, max_stride, &settings)
+                .map_err(|e| e.to_string())?;
+            let meta = runner.meta();
+            let codec_cb = codec.num_codebooks();
+            if meta.num_codebooks != codec_cb {
+                return Err(format!(
+                    "codebook count mismatch: model expects {}, codec has {codec_cb}",
+                    meta.num_codebooks
+                ));
+            }
+            let info = SpeechInfo {
+                sample_rate: codec.sample_rate(),
+                codebooks: meta.num_codebooks,
+                frame_samples: codec.frame_samples(),
+                eos_token: meta.eos_token_id,
+                semantic_start: meta.semantic_start_id,
+                max_prompt_rows: max_model_len,
+                model: "drama-3",
+            };
+            Ok((Drama3Backend(runner), DacBackend(codec), info))
+        })?)
+    };
+    Ok(Loaded { tokens, speech })
 }

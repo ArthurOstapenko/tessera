@@ -13,6 +13,7 @@ pub use tessera_bundle_core::{
 #[allow(unused_imports)]
 pub use tessera_bundle_core::pins;
 pub use tessera_bundle_dense::family::drama3;
+pub use tessera_bundle_dense::family::qwen3_tts;
 pub use tessera_bundle_dense::taps;
 pub use tessera_bundle_draft::{dflash, hy4_dfly, mtp};
 

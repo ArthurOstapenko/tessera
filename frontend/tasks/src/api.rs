@@ -555,6 +555,18 @@ pub enum SpeechStep {
 /// Takes each speech step. Returns false to cancel.
 pub type SpeechSink = Box<dyn FnMut(SpeechStep) -> bool + Send>;
 
+/// Text-level synthesis request for models building embeddings internally.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextSpeechReq {
+    pub text: String,
+    pub language: Option<String>,
+    pub speaker_embed: Option<Vec<f32>>,
+    pub ref_text: Option<String>,
+    pub ref_codes: Option<Vec<u32>>,
+    pub non_streaming_mode: bool,
+    pub params: SpeechParams,
+}
+
 /// Text-to-speech synthesis and reference audio encoding.
 pub trait Speech: Send + Sync {
     fn info(&self) -> SpeechInfo;
@@ -567,8 +579,16 @@ pub trait Speech: Send + Sync {
         sink: SpeechSink,
     ) -> Result<(), Error>;
 
+    fn synthesize_text(&self, _req: TextSpeechReq, _sink: SpeechSink) -> Result<(), Error> {
+        Err("this speech model requires prebuilt rows".into())
+    }
+
     fn encode_audio(&self, _pcm_44k: &[f32]) -> Result<Vec<i32>, Error> {
         Err("this speech model cannot encode reference audio".into())
+    }
+
+    fn extract_speaker(&self, _pcm: &[f32]) -> Result<Option<Vec<f32>>, Error> {
+        Ok(None)
     }
 }
 

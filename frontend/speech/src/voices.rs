@@ -5,13 +5,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// One encoded voice stored under `<voices_dir>/<name>.json`.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub(crate) struct VoiceRecord {
     pub name: String,
     pub text: String,
     pub codes: Vec<i32>,
     pub frames: usize,
     pub sample_rate: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_embed: Option<Vec<f32>>,
 }
 
 /// Default voice store directory, overridable by `TESSERA_VOICES_DIR`.

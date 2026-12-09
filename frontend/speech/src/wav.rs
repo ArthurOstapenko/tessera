@@ -1,14 +1,13 @@
 //! WAV decoding to 44.1 kHz mono f32 and RIFF/WAVE encoding.
 
-pub(crate) const TARGET_SAMPLE_RATE: u32 = 44_100;
 pub(crate) const MAX_VOICE_SECS: f64 = 60.0;
 
-/// Decodes audio bytes into clamped 44.1 kHz mono f32 samples.
-pub(crate) fn decode_wav(bytes: &[u8]) -> Result<Vec<f32>, String> {
+/// Decodes audio bytes into clamped mono f32 at `sample_rate` Hz.
+pub(crate) fn decode_wav_rate(bytes: &[u8], sample_rate: u32) -> Result<Vec<f32>, String> {
     let (pcm, _) = tessera_tasks::audio::decode_pcm_rate(
         bytes,
         Some("wav"),
-        TARGET_SAMPLE_RATE,
+        sample_rate,
         Some(MAX_VOICE_SECS),
     )
     .map_err(|e| e.to_string())?;

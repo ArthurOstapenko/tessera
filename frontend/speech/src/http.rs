@@ -4,19 +4,26 @@ use crate::prompt::{
     self, CHUNK_BYTES, CHUNK_MAX_FRAMES, CHUNK_MAX_SPEAKERS, Drama3History, HISTORY_RECENT,
     ReferenceItem,
 };
+use crate::qwen3_tts;
 use crate::voices::{self, VoiceRecord};
 use crate::wav;
 use serde_json::{Map, Value, json};
 use std::path::Path;
 use std::sync::{Arc, mpsc};
 use tessera_http::{Body, Request, Response, decode_pct};
-use tessera_tasks::api::{Model, Speech, SpeechInfo, SpeechParams, SpeechStep, Tokens};
+use tessera_tasks::api::{
+    Model, Speech, SpeechInfo, SpeechParams, SpeechStep, TextSpeechReq, Tokens,
+};
 use tessera_tasks::vision::decode_base64;
 
 const DEFAULT_TEMPERATURE: f32 = 0.7;
 const DEFAULT_TOP_P: f32 = 0.7;
 const DEFAULT_TOP_K: usize = 30;
 const DEFAULT_REP_PENALTY: f32 = 1.0;
+
+fn is_qwen3_tts(info: SpeechInfo) -> bool {
+    info.model == "qwen3-tts"
+}
 
 fn fail(status: u16, message: impl Into<String>, param: Option<&str>) -> Response {
     let kind = match status {
@@ -148,7 +155,7 @@ fn encode_ref(
     speech: &dyn Speech,
     audio_b64: &str,
     param: &'static str,
-) -> Result<Vec<i32>, Response> {
+) -> Result<(Vec<i32>, Option<Vec<f32>>), Response> {
     let trimmed = audio_b64.trim();
     if trimmed.is_empty() {
         return Err(bad(format!("`{param}` must not be empty"), param));
@@ -164,13 +171,17 @@ fn encode_ref(
     }
     let wav_bytes = decode_base64(trimmed)
         .map_err(|e| bad(format!("invalid base64 in `{param}`: {e}"), param))?;
-    let pcm = wav::decode_wav(&wav_bytes).map_err(|e| bad(e, param))?;
+    let info = speech.info();
+    let pcm = wav::decode_wav_rate(&wav_bytes, info.sample_rate).map_err(|e| bad(e, param))?;
     let codes = speech
         .encode_audio(&pcm)
         .map_err(|e| fail(500, e.to_string(), None))?;
-    prompt::check_codes(&codes, speech.info().codebooks, "codes")
+    prompt::check_codes(&codes, info.codebooks, "codes")
         .map_err(|e| fail(500, format!("engine returned invalid codes: {e}"), None))?;
-    Ok(codes)
+    let speaker = speech
+        .extract_speaker(&pcm)
+        .map_err(|e| fail(500, e.to_string(), None))?;
+    Ok((codes, speaker))
 }
 
 fn chunk_rows(
@@ -228,27 +239,39 @@ fn parse_f32(
     }
 }
 
+enum PreparedMode {
+    Drama3 {
+        tokens: Arc<dyn Tokens>,
+        context: usize,
+        chunks: Vec<String>,
+        refs: Vec<ReferenceItem>,
+        history: Drama3History,
+        params: SpeechParams,
+        first_rows: (Vec<i32>, usize),
+    },
+    Text(TextSpeechReq),
+}
+
 struct Prepared {
     speech: Arc<dyn Speech>,
-    tokens: Arc<dyn Tokens>,
-    context: usize,
     info: SpeechInfo,
     as_wav: bool,
     stream: bool,
-    chunks: Vec<String>,
-    refs: Vec<ReferenceItem>,
-    history: Drama3History,
-    params: SpeechParams,
-    first_rows: (Vec<i32>, usize),
+    mode: PreparedMode,
 }
+
+type ParsedRefs = (Vec<ReferenceItem>, Option<Vec<f32>>, Drama3History);
 
 fn parse_refs(
     body: &Map<String, Value>,
     speech: &dyn Speech,
     voices_dir: &Path,
-) -> Result<(Vec<ReferenceItem>, Drama3History), Response> {
-    let codebooks = speech.info().codebooks;
+) -> Result<ParsedRefs, Response> {
+    let info = speech.info();
+    let codebooks = info.codebooks;
+    let q3 = is_qwen3_tts(info);
     let mut refs = Vec::new();
+    let mut speaker_embed: Option<Vec<f32>> = None;
     let voice = match body.get("voice") {
         None | Some(Value::Null) => "default",
         Some(Value::String(s)) => s.as_str(),
@@ -266,6 +289,9 @@ fn parse_refs(
                     "voice",
                 )
             })?;
+        if speaker_embed.is_none() {
+            speaker_embed = rec.speaker_embed;
+        }
         refs.push(ReferenceItem {
             text: rec.text,
             codes: rec.codes,
@@ -288,20 +314,23 @@ fn parse_refs(
                     "references",
                 ));
             }
-            let text = obj
-                .get("text")
-                .and_then(Value::as_str)
-                .ok_or_else(|| bad("reference missing `text` string", "references"))?;
-            prompt::validate_text(text, "reference").map_err(|e| bad(e, "references"))?;
+            let text = match obj.get("text").and_then(Value::as_str) {
+                Some(t) if !t.trim().is_empty() => {
+                    prompt::validate_text(t, "reference").map_err(|e| bad(e, "references"))?;
+                    t.to_string()
+                }
+                _ if q3 => String::new(),
+                _ => return Err(bad("reference missing `text` string", "references")),
+            };
             let audio = obj
                 .get("audio")
                 .and_then(Value::as_str)
                 .ok_or_else(|| bad("reference missing base64 WAV `audio`", "references"))?;
-            let codes = encode_ref(speech, audio, "references")?;
-            refs.push(ReferenceItem {
-                text: text.to_string(),
-                codes,
-            });
+            let (codes, spk) = encode_ref(speech, audio, "references")?;
+            if speaker_embed.is_none() {
+                speaker_embed = spk;
+            }
+            refs.push(ReferenceItem { text, codes });
         }
     }
 
@@ -374,7 +403,7 @@ fn parse_refs(
             let codes = if let Some(cval) = obj.get("codes") {
                 parse_codes(cval, codebooks, "previous_takes")?
             } else if let Some(ab64) = obj.get("audio").and_then(Value::as_str) {
-                encode_ref(speech, ab64, "previous_takes")?
+                encode_ref(speech, ab64, "previous_takes")?.0
             } else {
                 return Err(bad(
                     "previous take needs `codes` or base64 WAV `audio`",
@@ -384,7 +413,7 @@ fn parse_refs(
             history.push(text.to_string(), codes);
         }
     }
-    Ok((refs, history))
+    Ok((refs, speaker_embed, history))
 }
 
 fn prepare_speech(model: &Model, bytes: &[u8], voices_dir: &Path) -> Result<Prepared, Response> {
@@ -428,21 +457,31 @@ fn prepare_speech(model: &Model, bytes: &[u8], voices_dir: &Path) -> Result<Prep
         _ => return Err(bad("`stream` must be a boolean", "stream")),
     };
 
+    let q3 = is_qwen3_tts(info);
     let temperature = parse_f32(
         &body,
         "temperature",
-        DEFAULT_TEMPERATURE,
+        if q3 {
+            qwen3_tts::DEFAULT_TEMPERATURE
+        } else {
+            DEFAULT_TEMPERATURE
+        },
         |x| x >= 0.0,
         "`temperature` must be a finite number >= 0",
     )?;
     let top_p = parse_f32(
         &body,
         "top_p",
-        DEFAULT_TOP_P,
+        if q3 {
+            qwen3_tts::DEFAULT_TOP_P
+        } else {
+            DEFAULT_TOP_P
+        },
         |x| x > 0.0 && x <= 1.0,
         "`top_p` must be a finite number in (0, 1]",
     )?;
     let top_k = match body.get("top_k") {
+        None | Some(Value::Null) if q3 => qwen3_tts::DEFAULT_TOP_K,
         None | Some(Value::Null) => DEFAULT_TOP_K,
         Some(v) => v
             .as_i64()
@@ -453,11 +492,22 @@ fn prepare_speech(model: &Model, bytes: &[u8], voices_dir: &Path) -> Result<Prep
     let repetition_penalty = parse_f32(
         &body,
         "repetition_penalty",
-        DEFAULT_REP_PENALTY,
+        if q3 {
+            qwen3_tts::DEFAULT_REP_PENALTY
+        } else {
+            DEFAULT_REP_PENALTY
+        },
         |x| x > 0.0,
         "`repetition_penalty` must be a finite number > 0",
     )?;
     let max_frames = match body.get("max_new_tokens") {
+        None | Some(Value::Null) if q3 => {
+            if model.info.context > 1 {
+                qwen3_tts::DEFAULT_MAX_FRAMES.min(model.info.context - 1)
+            } else {
+                qwen3_tts::DEFAULT_MAX_FRAMES
+            }
+        }
         None | Some(Value::Null) => CHUNK_MAX_FRAMES,
         Some(v) => v
             .as_u64()
@@ -473,7 +523,36 @@ fn prepare_speech(model: &Model, bytes: &[u8], voices_dir: &Path) -> Result<Prep
         ),
     };
 
-    let (refs, history) = parse_refs(&body, speech.as_ref(), voices_dir)?;
+    let (refs, speaker_embed, history) = parse_refs(&body, speech.as_ref(), voices_dir)?;
+    if q3 {
+        let params = SpeechParams {
+            max_frames,
+            temperature,
+            top_p,
+            top_k,
+            repetition_penalty,
+            seed,
+            emit_pcm: true,
+            emit_codes: false,
+        };
+        let req = qwen3_tts::parse_text_req(
+            &body,
+            input,
+            model.info.context,
+            params,
+            &refs,
+            speaker_embed,
+        )
+        .map_err(|(p, m)| bad(m, p))?;
+        return Ok(Prepared {
+            speech,
+            info,
+            as_wav,
+            stream,
+            mode: PreparedMode::Text(req),
+        });
+    }
+
     let chunks = prompt::split_text(input, CHUNK_BYTES, CHUNK_MAX_SPEAKERS);
     if chunks.is_empty() {
         return Err(bad("`input` must not be empty", "input"));
@@ -500,72 +579,24 @@ fn prepare_speech(model: &Model, bytes: &[u8], voices_dir: &Path) -> Result<Prep
     )?;
     Ok(Prepared {
         speech,
-        tokens: model.tokens.clone(),
-        context: model.info.context,
         info,
         as_wav,
         stream,
-        chunks,
-        refs,
-        history,
-        params,
-        first_rows,
+        mode: PreparedMode::Drama3 {
+            tokens: model.tokens.clone(),
+            context: model.info.context,
+            chunks,
+            refs,
+            history,
+            params,
+            first_rows,
+        },
     })
 }
 
-fn run_buffered(mut p: Prepared) -> Response {
-    let mut all_pcm = Vec::new();
-    let mut next_rows = Some(p.first_rows);
-    let codebooks = p.info.codebooks;
-    let need_codes = p.params.emit_codes;
-    for (idx, chunk_text) in p.chunks.iter().enumerate() {
-        let (rows, num_rows) = match next_rows.take() {
-            Some(r) => r,
-            None => match chunk_rows(
-                p.tokens.as_ref(),
-                p.context,
-                p.info,
-                chunk_text,
-                &p.refs,
-                &p.history,
-                p.params.max_frames,
-            ) {
-                Ok(r) => r,
-                Err(resp) => return resp,
-            },
-        };
-        let (tx, rx) = mpsc::channel();
-        let res = p.speech.synthesize(
-            rows,
-            num_rows,
-            p.params,
-            Box::new(move |s| tx.send(s).is_ok()),
-        );
-        if let Err(e) = res {
-            return fail(500, e.to_string(), None);
-        }
-        let mut codes = Vec::new();
-        for step in rx {
-            match step {
-                SpeechStep::Chunk(c) => {
-                    all_pcm.extend_from_slice(&c.pcm);
-                    if need_codes {
-                        if c.frames > 0 && c.codes.len() != c.frames * codebooks {
-                            return fail(500, "audio chunk codes length mismatch", None);
-                        }
-                        codes.extend_from_slice(&c.codes);
-                    }
-                }
-                SpeechStep::Done { .. } => break,
-                SpeechStep::Error { status, message } => return fail(status, message, None),
-            }
-        }
-        if need_codes && !codes.is_empty() && idx + 1 < p.chunks.len() {
-            p.history.push(chunk_text.clone(), codes);
-        }
-    }
-    if p.as_wav {
-        match wav::encode_wav(&all_pcm, p.info.sample_rate) {
+fn finish_audio(all_pcm: Vec<u8>, as_wav: bool, sample_rate: u32) -> Response {
+    if as_wav {
+        match wav::encode_wav(&all_pcm, sample_rate) {
             Ok(bytes) => Response {
                 status: 200,
                 body: Body::Full {
@@ -586,68 +617,112 @@ fn run_buffered(mut p: Prepared) -> Response {
     }
 }
 
-fn run_streamed(mut p: Prepared) -> Response {
-    let (init_tx, init_rx) = mpsc::channel::<Result<(), Response>>();
-    let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<u8>>();
-    let spawned = std::thread::Builder::new()
-        .name("speech-stream".into())
-        .spawn(move || {
-            let mut init = Some(init_tx);
-            let mut next_rows = Some(p.first_rows);
+fn run_buffered(p: Prepared) -> Response {
+    let mut all_pcm = Vec::new();
+    match p.mode {
+        PreparedMode::Text(req) => {
+            let (tx, rx) = mpsc::channel();
+            if let Err(e) = p
+                .speech
+                .synthesize_text(req, Box::new(move |s| tx.send(s).is_ok()))
+            {
+                return fail(500, e.to_string(), None);
+            }
+            for step in rx {
+                match step {
+                    SpeechStep::Chunk(c) => all_pcm.extend_from_slice(&c.pcm),
+                    SpeechStep::Done { .. } => break,
+                    SpeechStep::Error { status, message } => return fail(status, message, None),
+                }
+            }
+        }
+        PreparedMode::Drama3 {
+            tokens,
+            context,
+            chunks,
+            refs,
+            mut history,
+            params,
+            first_rows,
+        } => {
+            let mut next_rows = Some(first_rows);
             let codebooks = p.info.codebooks;
-            let need_codes = p.params.emit_codes;
-            for (idx, chunk_text) in p.chunks.iter().enumerate() {
+            let need_codes = params.emit_codes;
+            for (idx, chunk_text) in chunks.iter().enumerate() {
                 let (rows, num_rows) = match next_rows.take() {
                     Some(r) => r,
                     None => match chunk_rows(
-                        p.tokens.as_ref(),
-                        p.context,
+                        tokens.as_ref(),
+                        context,
                         p.info,
                         chunk_text,
-                        &p.refs,
-                        &p.history,
-                        p.params.max_frames,
+                        &refs,
+                        &history,
+                        params.max_frames,
                     ) {
                         Ok(r) => r,
-                        Err(resp) => {
-                            if let Some(tx) = init.take() {
-                                let _ = tx.send(Err(resp));
-                            }
-                            return;
-                        }
+                        Err(resp) => return resp,
                     },
                 };
                 let (tx, rx) = mpsc::channel();
                 let res = p.speech.synthesize(
                     rows,
                     num_rows,
-                    p.params,
+                    params,
                     Box::new(move |s| tx.send(s).is_ok()),
                 );
                 if let Err(e) = res {
-                    if let Some(itx) = init.take() {
-                        let _ = itx.send(Err(fail(500, e.to_string(), None)));
-                    }
-                    return;
+                    return fail(500, e.to_string(), None);
                 }
                 let mut codes = Vec::new();
                 for step in rx {
                     match step {
                         SpeechStep::Chunk(c) => {
+                            all_pcm.extend_from_slice(&c.pcm);
                             if need_codes {
                                 if c.frames > 0 && c.codes.len() != c.frames * codebooks {
-                                    if let Some(itx) = init.take() {
-                                        let _ = itx.send(Err(fail(
-                                            500,
-                                            "audio chunk codes length mismatch",
-                                            None,
-                                        )));
-                                    }
-                                    return;
+                                    return fail(500, "audio chunk codes length mismatch", None);
                                 }
                                 codes.extend_from_slice(&c.codes);
                             }
-                            if !c.pcm.is_empty() {
+                        }
+                        SpeechStep::Done { .. } => break,
+                        SpeechStep::Error { status, message } => {
+                            return fail(status, message, None);
+                        }
+                    }
+                }
+                if need_codes && !codes.is_empty() && idx + 1 < chunks.len() {
+                    history.push(chunk_text.clone(), codes);
+                }
+            }
+        }
+    }
+    finish_audio(all_pcm, p.as_wav, p.info.sample_rate)
+}
+
+fn run_streamed(p: Prepared) -> Response {
+    let (init_tx, init_rx) = mpsc::channel::<Result<(), Response>>();
+    let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<u8>>();
+    let spawned = std::thread::Builder::new()
+        .name("speech-stream".into())
+        .spawn(move || {
+            let mut init = Some(init_tx);
+            match p.mode {
+                PreparedMode::Text(req) => {
+                    let (tx, rx) = mpsc::channel();
+                    if let Err(e) = p
+                        .speech
+                        .synthesize_text(req, Box::new(move |s| tx.send(s).is_ok()))
+                    {
+                        if let Some(itx) = init.take() {
+                            let _ = itx.send(Err(fail(500, e.to_string(), None)));
+                        }
+                        return;
+                    }
+                    for step in rx {
+                        match step {
+                            SpeechStep::Chunk(c) if !c.pcm.is_empty() => {
                                 if pcm_tx.send(c.pcm).is_err() {
                                     return;
                                 }
@@ -655,18 +730,102 @@ fn run_streamed(mut p: Prepared) -> Response {
                                     let _ = itx.send(Ok(()));
                                 }
                             }
-                        }
-                        SpeechStep::Done { .. } => break,
-                        SpeechStep::Error { status, message } => {
-                            if let Some(itx) = init.take() {
-                                let _ = itx.send(Err(fail(status, message, None)));
+                            SpeechStep::Chunk(_) => {}
+                            SpeechStep::Done { .. } => break,
+                            SpeechStep::Error { status, message } => {
+                                if let Some(itx) = init.take() {
+                                    let _ = itx.send(Err(fail(status, message, None)));
+                                }
+                                return;
                             }
-                            return;
                         }
                     }
                 }
-                if need_codes && !codes.is_empty() && idx + 1 < p.chunks.len() {
-                    p.history.push(chunk_text.clone(), codes);
+                PreparedMode::Drama3 {
+                    tokens,
+                    context,
+                    chunks,
+                    refs,
+                    mut history,
+                    params,
+                    first_rows,
+                } => {
+                    let mut next_rows = Some(first_rows);
+                    let codebooks = p.info.codebooks;
+                    let need_codes = params.emit_codes;
+                    for (idx, chunk_text) in chunks.iter().enumerate() {
+                        let (rows, num_rows) = match next_rows.take() {
+                            Some(r) => r,
+                            None => match chunk_rows(
+                                tokens.as_ref(),
+                                context,
+                                p.info,
+                                chunk_text,
+                                &refs,
+                                &history,
+                                params.max_frames,
+                            ) {
+                                Ok(r) => r,
+                                Err(resp) => {
+                                    if let Some(tx) = init.take() {
+                                        let _ = tx.send(Err(resp));
+                                    }
+                                    return;
+                                }
+                            },
+                        };
+                        let (tx, rx) = mpsc::channel();
+                        let res = p.speech.synthesize(
+                            rows,
+                            num_rows,
+                            params,
+                            Box::new(move |s| tx.send(s).is_ok()),
+                        );
+                        if let Err(e) = res {
+                            if let Some(itx) = init.take() {
+                                let _ = itx.send(Err(fail(500, e.to_string(), None)));
+                            }
+                            return;
+                        }
+                        let mut codes = Vec::new();
+                        for step in rx {
+                            match step {
+                                SpeechStep::Chunk(c) => {
+                                    if need_codes {
+                                        if c.frames > 0 && c.codes.len() != c.frames * codebooks {
+                                            if let Some(itx) = init.take() {
+                                                let _ = itx.send(Err(fail(
+                                                    500,
+                                                    "audio chunk codes length mismatch",
+                                                    None,
+                                                )));
+                                            }
+                                            return;
+                                        }
+                                        codes.extend_from_slice(&c.codes);
+                                    }
+                                    if !c.pcm.is_empty() {
+                                        if pcm_tx.send(c.pcm).is_err() {
+                                            return;
+                                        }
+                                        if let Some(itx) = init.take() {
+                                            let _ = itx.send(Ok(()));
+                                        }
+                                    }
+                                }
+                                SpeechStep::Done { .. } => break,
+                                SpeechStep::Error { status, message } => {
+                                    if let Some(itx) = init.take() {
+                                        let _ = itx.send(Err(fail(status, message, None)));
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                        if need_codes && !codes.is_empty() && idx + 1 < chunks.len() {
+                            history.push(chunk_text.clone(), codes);
+                        }
+                    }
                 }
             }
             if let Some(itx) = init.take() {
@@ -711,24 +870,28 @@ fn voices_create(model: &Model, bytes: &[u8], voices_dir: &Path) -> Response {
             .and_then(Value::as_str)
             .ok_or_else(|| bad("`name` must be a non-empty string", "name"))?;
         voices::validate_name(name).map_err(|e| bad(e, "name"))?;
-        let text = body
-            .get("text")
-            .and_then(Value::as_str)
-            .ok_or_else(|| bad("`text` must be a non-empty string", "text"))?;
-        prompt::validate_text(text, "text").map_err(|e| bad(e, "text"))?;
+        let info = speech.info();
+        let text = match body.get("text").and_then(Value::as_str) {
+            Some(t) if !t.trim().is_empty() => {
+                prompt::validate_text(t, "text").map_err(|e| bad(e, "text"))?;
+                t.to_string()
+            }
+            _ if is_qwen3_tts(info) => String::new(),
+            _ => return Err(bad("`text` must be a non-empty string", "text")),
+        };
         let audio = body
             .get("audio")
             .and_then(Value::as_str)
             .ok_or_else(|| bad("`audio` must be base64-encoded WAV data", "audio"))?;
-        let codes = encode_ref(speech.as_ref(), audio, "audio")?;
-        let info = speech.info();
+        let (codes, speaker_embed) = encode_ref(speech.as_ref(), audio, "audio")?;
         let frames = codes.len() / info.codebooks.max(1);
         let rec = VoiceRecord {
             name: name.to_string(),
-            text: text.to_string(),
+            text,
             codes,
             frames,
             sample_rate: info.sample_rate,
+            speaker_embed,
         };
         voices::save_voice(voices_dir, &rec).map_err(|e| fail(500, e, None))?;
         Ok(json!({

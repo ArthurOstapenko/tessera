@@ -3,9 +3,10 @@ use crate::prompt::{
     Drama3History, HistoryTurn, PromptSegment, ReferenceItem, STRUCTURAL_TOKENS, build_rows_with,
     build_segments, split_text, validate_text,
 };
+use crate::qwen3_tts::{Q3Audio, Q3Model, Qwen3TtsScheduler, SlotFrames};
 use crate::sched::{Codec, Runner, Scheduler, max_stride, parse_strides};
 use crate::voices::validate_name;
-use crate::wav::{decode_wav, encode_wav};
+use crate::wav::{decode_wav_rate, encode_wav};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
@@ -222,10 +223,14 @@ fn speech_routes() {
     assert!(h.candidates().len() == 3 && h.candidates()[0][1].text == "c2");
     let pcm = [16384i16, 0, -16384, 8192].map(i16::to_le_bytes).concat();
     let wav = encode_wav(&pcm, 44_100).unwrap();
-    let dec = decode_wav(&wav).unwrap();
+    let dec = decode_wav_rate(&wav, 44_100).unwrap();
     assert!(dec.len() == 4 && (dec[0] - 0.5).abs() < 1e-3);
     let long = encode_wav(&vec![0u8; 61 * 8_000 * 2], 8_000).unwrap();
-    assert!(decode_wav(&long).unwrap_err().contains("exceeds maximum"));
+    assert!(
+        decode_wav_rate(&long, 44_100)
+            .unwrap_err()
+            .contains("exceeds maximum")
+    );
     let dir = tessera_testkit::scratch("speech-routes");
     assert!(validate_name("default").is_err() && validate_name("../x").is_err());
     let off = mock_model(None);
@@ -386,4 +391,186 @@ fn sched_flow() {
     assert!(matches!(rx2.recv().unwrap(), SpeechStep::Chunk(c) if c.frames == 1));
     drop(sc);
     assert!(off.lock().unwrap().contains(&0));
+}
+
+const Q3_CB: usize = 16;
+
+struct FakeQ3Model {
+    rem: Vec<usize>,
+    seen: Arc<Mutex<Vec<TextSpeechReq>>>,
+    dropped: Arc<Mutex<Vec<usize>>>,
+}
+impl Q3Model for FakeQ3Model {
+    fn prefill(&mut self, s: usize, req: &TextSpeechReq, _: u64) -> Result<(), String> {
+        self.seen.lock().unwrap().push(req.clone());
+        if req.text == "fail" {
+            return Err("bad prompt".into());
+        }
+        self.rem[s] = req.text.parse().unwrap_or(1);
+        Ok(())
+    }
+    fn step_active(&mut self, slots: &[usize]) -> Result<SlotFrames, String> {
+        Ok(slots
+            .iter()
+            .map(|&s| {
+                if self.rem[s] == 0 {
+                    (s, None)
+                } else {
+                    self.rem[s] -= 1;
+                    (s, Some(vec![(s as u32) + 1; Q3_CB]))
+                }
+            })
+            .collect())
+    }
+    fn deactivate(&mut self, s: usize) {
+        self.dropped.lock().unwrap().push(s);
+    }
+}
+
+struct FakeQ3Audio;
+impl Q3Audio for FakeQ3Audio {
+    fn reset_slot(&mut self, _: usize) -> Result<(), String> {
+        Ok(())
+    }
+    fn decode_frames(&mut self, slots: &[usize], c: &[i32], st: usize) -> Result<Vec<i16>, String> {
+        assert_eq!(c.len(), slots.len() * st * Q3_CB);
+        Ok(vec![7i16; slots.len() * st * 4])
+    }
+    fn encode_audio(&mut self, pcm: &[f32]) -> Result<Vec<i32>, String> {
+        Ok(vec![pcm.len() as i32; Q3_CB])
+    }
+    fn extract_speaker(&mut self, pcm: &[f32]) -> Result<Option<Vec<f32>>, String> {
+        Ok(Some(vec![pcm.len() as f32; 3]))
+    }
+}
+
+#[test]
+fn qwen3_tts_flow() {
+    let raw_pcm = [8192i16, -8192, 4096, 0].map(i16::to_le_bytes).concat();
+    let wav24 = encode_wav(&raw_pcm, 24_000).unwrap();
+    let dec24 = decode_wav_rate(&wav24, 24_000).unwrap();
+    assert!(dec24.len() == 4 && (dec24[0] - 0.25).abs() < 1e-3);
+    let (seen, dropped) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
+    let (s_c, d_c) = (seen.clone(), dropped.clone());
+    let sc = Arc::new(
+        Qwen3TtsScheduler::spawn(2, vec![1, 1, 2, 4], move || {
+            let info = SpeechInfo {
+                sample_rate: 24_000,
+                codebooks: Q3_CB,
+                frame_samples: 4,
+                eos_token: 2150,
+                semantic_start: 0,
+                max_prompt_rows: 4096,
+                model: "qwen3-tts",
+            };
+            let fm = FakeQ3Model {
+                rem: vec![0; 2],
+                seen: s_c,
+                dropped: d_c,
+            };
+            Ok((fm, FakeQ3Audio, info))
+        })
+        .unwrap(),
+    );
+    let dir = tessera_testkit::scratch("qwen3-tts-routes");
+    let mut m = mock_model(Some(sc.clone()));
+    m.info.name = "qwen3-tts".into();
+    let post = |p: &str, b: &str| call(&m, &dir, "POST", p, b);
+    let (p_sp, p_vc) = ("/v1/audio/speech", "/v1/audio/voices");
+    let (st, raw) = post(
+        p_sp,
+        r#"{"model":"qwen3-tts","input":"7","language":"english","non_streaming_mode":true}"#,
+    );
+    let (stw, w) = post(p_sp, r#"{"input":"1","response_format":"wav"}"#);
+    assert!(st == 200 && raw.len() == 56 && stw == 200);
+    assert_eq!(u32::from_le_bytes(w[24..28].try_into().unwrap()), 24_000);
+    let b64 = base64(&wav24);
+    for (p, b) in [
+        (p_vc, format!(r#"{{"name":"xvec","audio":"{b64}"}}"#)),
+        (
+            p_vc,
+            format!(r#"{{"name":"icl","text":"Ref.","audio":"{b64}"}}"#),
+        ),
+        (p_sp, r#"{"input":"A","voice":"xvec"}"#.into()),
+        (p_sp, r#"{"input":"B","voice":"icl"}"#.into()),
+        (
+            p_sp,
+            r#"{"input":"C","voice":"icl","x_vector_only_mode":true}"#.into(),
+        ),
+        (
+            p_sp,
+            format!(r#"{{"input":"D","references":[{{"audio":"{b64}"}}]}}"#),
+        ),
+    ] {
+        assert_eq!(post(p, &b).0, 200);
+    }
+    assert_eq!(post(p_sp, r#"{"input":"fail","stream":true}"#).0, 500);
+    for bad in [
+        r#"{"input":"hi","max_new_tokens":100000}"#,
+        r#"{"input":"hi","language":42}"#,
+        r#"{"input":"hi","non_streaming_mode":"yes"}"#,
+        r#"{"input":"hi","x_vector_only_mode":1}"#,
+    ] {
+        assert_eq!(post(p_sp, bad).0, 400);
+    }
+    let base = {
+        let reqs = seen.lock().unwrap();
+        assert!(reqs.len() == 7 && reqs[0].language.as_deref() == Some("english"));
+        assert!(reqs[0].non_streaming_mode && (reqs[0].params.temperature - 0.9).abs() < 1e-6);
+        assert!(
+            reqs[2].speaker_embed.as_deref() == Some(&[4.0; 3][..]) && reqs[2].ref_text.is_none()
+        );
+        assert!(
+            reqs[3].ref_text.as_deref() == Some("Ref.")
+                && reqs[3].ref_codes.as_ref().map(Vec::len) == Some(Q3_CB)
+        );
+        assert!(
+            reqs[4].speaker_embed.is_some()
+                && reqs[4].ref_text.is_none()
+                && reqs[5].speaker_embed.is_some()
+        );
+        reqs[0].clone()
+    };
+    let mk = |text: &str, max_frames: usize| {
+        let mut r = base.clone();
+        r.text = text.into();
+        r.params.max_frames = max_frames;
+        r
+    };
+    let (tx1, rx1) = mpsc::channel();
+    let (tx2, rx2) = mpsc::channel();
+    sc.synthesize_text(mk("7", 10), Box::new(move |s| tx1.send(s).is_ok()))
+        .unwrap();
+    sc.synthesize_text(mk("9", 3), Box::new(move |s| tx2.send(s).is_ok()))
+        .unwrap();
+    let drain = |rx: mpsc::Receiver<SpeechStep>| -> (Vec<usize>, Option<(Finish, usize)>) {
+        let (mut fs, mut fin) = (vec![], None);
+        for step in rx {
+            match step {
+                SpeechStep::Chunk(c) => fs.push(c.frames),
+                SpeechStep::Done { finish, frames } => {
+                    fin = Some((finish, frames));
+                    break;
+                }
+                SpeechStep::Error { message, .. } => panic!("{message}"),
+            }
+        }
+        (fs, fin)
+    };
+    assert_eq!(drain(rx1), (vec![1, 1, 2, 3], Some((Finish::Stop, 7))));
+    let (f2, fin2) = drain(rx2);
+    assert!(f2.iter().sum::<usize>() == 3 && fin2 == Some((Finish::Length, 3)));
+    let (txc, rxc) = mpsc::channel();
+    sc.synthesize_text(
+        mk("8", 8),
+        Box::new(move |s| {
+            let _ = txc.send(s);
+            false
+        }),
+    )
+    .unwrap();
+    assert!(matches!(rxc.recv().unwrap(), SpeechStep::Chunk(c) if c.frames == 1));
+    drop(m);
+    drop(sc);
+    assert!(dropped.lock().unwrap().contains(&0));
 }
