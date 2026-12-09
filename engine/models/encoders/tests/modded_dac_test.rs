@@ -4,8 +4,8 @@ use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::F32_FORM;
 use tessera_lower::{Cache, Device, Pick, Pins, Recipe, Settings};
 use tessera_models_encoders::modded_dac::{
-    BATCH, Config, FRAMES, RvqStage, RvqWeights, STRIDE, decode_program, encode_program,
-    f32_to_s16, offset_codes, rope_tables, rvq_encode, slot_axes,
+    BATCH, Config, FRAMES, RvqStage, RvqWeights, STRIDE, causal_conv_ids, decode_program,
+    encode_program, f32_to_s16, offset_codes, rvq_encode, slot_axes, tail_conv_ids,
 };
 use tessera_rules as _;
 use tessera_run::{Run, open};
@@ -26,13 +26,13 @@ fn f32_device(settings: &Settings) -> Device {
     Device::guess(settings).with(&recipe)
 }
 
-fn rope_pair(positions: &[u32], cfg: &Config) -> (Tensor, Tensor) {
-    let hd = cfg.head_dim() as usize;
-    let (cos, sin) = rope_tables(positions, hd, cfg.rope_theta);
-    (
-        Tensor::f32(vec![positions.len(), 1, hd / 2], cos),
-        Tensor::f32(vec![positions.len(), 1, hd / 2], sin),
-    )
+fn dil_tensors(cfg: &Config, len: usize) -> [Tensor; 3] {
+    std::array::from_fn(|r| {
+        Tensor::u32(
+            vec![len, 7],
+            causal_conv_ids(len, 7, cfg.dilations[r] as usize),
+        )
+    })
 }
 
 fn axis_tensors(slots: &[usize], pos: &[u32], stride: usize, scale: usize) -> (Tensor, Tensor) {
@@ -116,10 +116,7 @@ impl TestDecoder {
         self.runner.replan_shared(plan).unwrap();
 
         let codes_t = Tensor::u32(vec![m, stride, nq], offset_codes(&self.cfg, codes));
-        let (s1_v, p1_v) = slot_axes(slots, &self.slot_pos, stride, 1);
-        let (rc, rs) = rope_pair(&p1_v, &self.cfg);
-        let rows = s1_v.len();
-        let (s1, p1) = (Tensor::u32(vec![rows], s1_v), Tensor::u32(vec![rows], p1_v));
+        let (s1, p1) = axis_tensors(slots, &self.slot_pos, stride, 1);
         let (s2, p2) = axis_tensors(slots, &self.slot_pos, stride, 2);
         let (s4, p4) = axis_tensors(slots, &self.slot_pos, stride, 4);
         let mut st_buf = Vec::with_capacity(m * state_len);
@@ -127,7 +124,14 @@ impl TestDecoder {
             st_buf.extend_from_slice(&self.slot_state[s]);
         }
         let st_t = Tensor::f32(vec![m, state_len], st_buf);
-        let inputs = [codes_t, s1, p1, s2, p2, s4, p4, st_t, rc, rs];
+        let [ids0, ids1, ids2] = dil_tensors(&self.cfg, stride * self.cfg.frame_samples());
+        let up_len = stride * (self.cfg.frame_samples() / self.cfg.dec_strides[3] as usize);
+        let ids_k2 = Tensor::u32(vec![up_len, 2], causal_conv_ids(up_len, 2, 1));
+        let tail_len = m * self.cfg.tail_ids_per_batch();
+        let tail_ids = Tensor::u32(vec![tail_len], tail_conv_ids(&self.cfg, m, stride));
+        let inputs = [
+            codes_t, s1, p1, s2, p2, s4, p4, st_t, ids0, ids1, ids2, ids_k2, tail_ids,
+        ];
         let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
         let outs = self.runner.run(&views).unwrap();
         let next = outs[1].floats().unwrap();
@@ -155,11 +159,14 @@ fn decode_streaming_parity() {
     // Whole-sequence decode on interpreter vs lowered CPU runner.
     let mut store = Store::default();
     let state0 = Tensor::f32(vec![1, cfg.state_floats()], vec![0.0; cfg.state_floats()]);
-    let (s1_v, p1_v) = slot_axes(&[0], &[0], 8, 1);
-    let (rc, rs) = rope_pair(&p1_v, &cfg);
-    let (s1, p1) = (Tensor::u32(vec![8], s1_v), Tensor::u32(vec![8], p1_v));
+    let (s1, p1) = axis_tensors(&[0], &[0], 8, 1);
     let (s2, p2) = axis_tensors(&[0], &[0], 8, 2);
     let (s4, p4) = axis_tensors(&[0], &[0], 8, 4);
+    let [ids0, ids1, ids2] = dil_tensors(&cfg, 8 * hop);
+    let up_len = 8 * (hop / cfg.dec_strides[3] as usize);
+    let ids_k2 = Tensor::u32(vec![up_len, 2], causal_conv_ids(up_len, 2, 1));
+    let tail_len = cfg.tail_ids_per_batch();
+    let tail_ids = Tensor::u32(vec![tail_len], tail_conv_ids(&cfg, 1, 8));
     let interp_in = [
         Tensor::u32(vec![1, 8, nq], offset_codes(&cfg, &codes_a)),
         s1,
@@ -169,8 +176,11 @@ fn decode_streaming_parity() {
         s4,
         p4,
         state0,
-        rc,
-        rs,
+        ids0,
+        ids1,
+        ids2,
+        ids_k2,
+        tail_ids,
     ];
     let want_whole = run_kept(&graph, &stored, &mut store, 0, &interp_in).unwrap();
 
@@ -236,17 +246,17 @@ fn encode_and_rvq_parity() {
     let pcm_vals: Vec<f32> = (0..frames * hop)
         .map(|i| ((i as f32) * 0.11).sin() * 0.5)
         .collect();
-    let enc_pos: Vec<u32> = (0..(4 * frames) as u32).collect();
-    let pre_pos: Vec<u32> = (0..frames as u32).collect();
-    let (enc_c, enc_s) = rope_pair(&enc_pos, &cfg);
-    let (pre_c, pre_s) = rope_pair(&pre_pos, &cfg);
+    let enc_pos = Tensor::u32(vec![4 * frames], (0..(4 * frames) as u32).collect());
+    let [ids0, ids1, ids2] = dil_tensors(&cfg, frames * hop);
+    let ids_k3 = Tensor::u32(vec![4 * frames, 3], causal_conv_ids(4 * frames, 3, 1));
     let inputs = [
         Tensor::f32(vec![frames, hop], pcm_vals),
         Tensor::f32(vec![1], vec![0.0]),
-        enc_c,
-        enc_s,
-        pre_c,
-        pre_s,
+        enc_pos,
+        ids0,
+        ids1,
+        ids2,
+        ids_k3,
     ];
     let want = run(&graph, &stored, 0, &inputs).unwrap();
 

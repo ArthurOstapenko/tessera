@@ -7,7 +7,10 @@ mod rvq;
 
 pub use decode::decode_program;
 pub use encode::encode_program;
-pub use rvq::{RvqStage, RvqWeights, f32_to_s16, offset_codes, rope_tables, rvq_encode, slot_axes};
+pub use rvq::{
+    RvqStage, RvqWeights, causal_conv_ids, f32_to_s16, offset_codes, rvq_encode, slot_axes,
+    tail_conv_ids,
+};
 
 use tessera_graph::{DimName, PathSeg};
 
@@ -115,12 +118,43 @@ impl Config {
         self.semantic_vocab + (self.codebooks - 1) * self.acoustic_vocab
     }
 
+    /// `(mult, pad)` pairs slicing decoder conv tails directly from `x`.
+    pub(crate) fn tail_specs(&self) -> Vec<(u64, u64)> {
+        let mut specs = Vec::new();
+        let mut mult = 4u64;
+        if mult >= 6 {
+            specs.push((mult, 6));
+        }
+        for b in 0..4 {
+            if mult >= 1 {
+                specs.push((mult, 1));
+            }
+            mult *= self.dec_strides[b];
+            for &dil in &self.dilations {
+                let pad = 6 * dil;
+                if mult >= pad {
+                    specs.push((mult, pad));
+                }
+            }
+        }
+        if mult >= 6 {
+            specs.push((mult, 6));
+        }
+        specs
+    }
+
+    /// Total per-batch entries in the packed decoder tail-gather table.
+    pub fn tail_ids_per_batch(&self) -> usize {
+        self.tail_specs().iter().map(|&(_, p)| p as usize).sum()
+    }
+
     /// Packed streaming conv and carry floats per decoder slot.
     pub fn state_floats(&self) -> usize {
         let mut total = 6 * self.latent;
         for b in 0..4 {
+            let ic = self.dec_channels[b];
             let oc = self.dec_channels[b + 1];
-            total += self.dec_strides[b] * oc;
+            total += ic;
             for d in self.dilations {
                 total += 6 * d * oc;
             }

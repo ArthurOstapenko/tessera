@@ -1,7 +1,7 @@
 //! Whole-clip reference-voice encoder graph for `modded_dac`.
 
 use super::blocks::{
-    attn_out, concat_tree, conv_taps, conv1, convnext_tail, ffn_block, mat_w, norm_w, qkv_proj,
+    attn_out, concat_tree, conv_near, conv1, convnext_tail, ffn_block, mat_w, norm_w, qkv_proj,
     snake, vec_w, weight,
 };
 use super::{Config, FRAMES};
@@ -37,6 +37,8 @@ fn whole_conv(
     m: &Model,
     zero: &Tensor,
     x: &Tensor,
+    ids_full: &Tensor,
+    full_len: bool,
     prefix: &str,
     t_len: DimExpr,
     co: u64,
@@ -45,8 +47,28 @@ fn whole_conv(
     dilation: u64,
 ) -> Tensor {
     let pad = (taps - 1) * dilation;
-    let x_pad = zero_pad(zero, x, t_len.clone(), pad, ci);
-    conv_taps(m, &x_pad, prefix, t_len, co, ci, taps, dilation, 0)
+    let x_pad = zero_pad(zero, x, t_len.clone(), pad, ci).reshape(Shape(vec![
+        1u64.into(),
+        t_len.clone() + pad,
+        ci.into(),
+    ]));
+    let ids = if full_len {
+        ids_full.clone()
+    } else {
+        ids_full.slice(0, 0u64, t_len.clone())
+    };
+    conv_near(
+        m,
+        &x_pad,
+        &ids,
+        prefix,
+        1u64.into(),
+        t_len.clone(),
+        co,
+        ci,
+        taps,
+    )
+    .reshape(Shape(vec![t_len, co.into()]))
 }
 
 /// Strided causal Conv1d (`k = 2 * s`, `stride = s`, `pad = s`).
@@ -84,14 +106,12 @@ fn whole_xf(
     layers: usize,
     window: u64,
     t_len: DimExpr,
-    [cos, sin]: [&Tensor; 2],
+    pos: &Tensor,
     cfg: &Config,
 ) -> Tensor {
     let d = cfg.latent;
     let hd = cfg.head_dim();
     let scale = 1.0 / (hd as f32).sqrt();
-    let cos_h = cos.expand(1, cfg.heads);
-    let sin_h = sin.expand(1, cfg.heads);
     let seq_shape = Shape(vec![
         1u64.into(),
         t_len.clone(),
@@ -100,7 +120,7 @@ fn whole_xf(
     ]);
     for l in 0..layers {
         let lp = format!("{prefix}.layers.{l}");
-        let [q, k, v] = qkv_proj(m, &x, &lp, cfg, t_len.clone(), [&cos_h, &sin_h]);
+        let [q, k, v] = qkv_proj(m, &x, &lp, cfg, t_len.clone(), pos);
         let o = m.attend(
             Mask::Back(window - 1),
             scale,
@@ -123,9 +143,8 @@ pub fn encode_program(cfg: &Config, max_frames: usize) -> Graph {
     assert!(max_frames > 0, "invalid encoder max_frames");
     let hop = cfg.frame_samples() as u64;
     let d = cfg.latent;
-    let half = cfg.head_dim() / 2;
     let m = Model::new(vec![Dim::bounded(FRAMES, max_frames as u64)]);
-    let [pcm, zero, enc_cos, enc_sin, pre_cos, pre_sin] = m.entry(
+    let [pcm, zero, enc_pos, ids_d0, ids_d1, ids_d2, ids_k3] = m.entry(
         EntryKind::Forward,
         [
             port(
@@ -134,28 +153,31 @@ pub fn encode_program(cfg: &Config, max_frames: usize) -> Graph {
                 DType::F32,
             ),
             port(Role::Ple, Shape(vec![1u64.into()]), DType::F32),
+            port(Role::Positions, Shape(vec![mul_frames(4)]), DType::U32),
             port(
-                Role::Ple,
-                Shape(vec![mul_frames(4), 1u64.into(), half.into()]),
-                DType::F32,
+                Role::Keys,
+                Shape(vec![mul_frames(hop), 7u64.into()]),
+                DType::U32,
             ),
             port(
-                Role::Ple,
-                Shape(vec![mul_frames(4), 1u64.into(), half.into()]),
-                DType::F32,
+                Role::Keys,
+                Shape(vec![mul_frames(hop), 7u64.into()]),
+                DType::U32,
             ),
             port(
-                Role::Ple,
-                Shape(vec![FRAMES.into(), 1u64.into(), half.into()]),
-                DType::F32,
+                Role::Keys,
+                Shape(vec![mul_frames(hop), 7u64.into()]),
+                DType::U32,
             ),
             port(
-                Role::Ple,
-                Shape(vec![FRAMES.into(), 1u64.into(), half.into()]),
-                DType::F32,
+                Role::Keys,
+                Shape(vec![mul_frames(4), 3u64.into()]),
+                DType::U32,
             ),
         ],
     );
+    let ids_dil = [&ids_d0, &ids_d1, &ids_d2];
+    let pre_pos = enc_pos.slice(0, 0u64, FRAMES);
 
     // 1. encoder.block.0: CausalConv1d(1 -> c0, k=7, pad=6).
     let mut mult = hop;
@@ -185,6 +207,8 @@ pub fn encode_program(cfg: &Config, max_frames: usize) -> Graph {
                 &m,
                 &zero,
                 &h,
+                ids_dil[r],
+                mult == hop,
                 &format!("{ru}.1.conv"),
                 mul_frames(mult),
                 ic,
@@ -218,7 +242,7 @@ pub fn encode_program(cfg: &Config, max_frames: usize) -> Graph {
                 cfg.enc_layers,
                 cfg.enc_window,
                 mul_frames(mult),
-                [&enc_cos, &enc_sin],
+                &enc_pos,
                 cfg,
             );
         }
@@ -230,6 +254,8 @@ pub fn encode_program(cfg: &Config, max_frames: usize) -> Graph {
         &m,
         &zero,
         &h,
+        &ids_k3,
+        true,
         "encoder.block.6.conv",
         mul_frames(mult),
         d,
@@ -269,7 +295,7 @@ pub fn encode_program(cfg: &Config, max_frames: usize) -> Graph {
         cfg.pre_layers,
         cfg.post_window,
         mul_frames(mult),
-        [&pre_cos, &pre_sin],
+        &pre_pos,
         cfg,
     );
     m.finish([(Role::Logits, &latent)])

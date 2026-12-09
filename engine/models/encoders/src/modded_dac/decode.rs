@@ -1,7 +1,7 @@
 //! Stateful streaming decoder graph for `modded_dac`.
 
 use super::blocks::{
-    attn_out, concat_tree, conv_taps, conv1, convnext_tail, ffn_block, mat_w, norm_w, qkv_proj,
+    attn_out, concat_tree, conv_near, conv1, convnext_tail, ffn_block, mat_w, norm_w, qkv_proj,
     snake, vec_w, weight,
 };
 use super::{BATCH, Config, STRIDE};
@@ -66,6 +66,9 @@ fn batch_rows(factor: u64) -> DimExpr {
 fn causal_conv(
     m: &Model,
     x: &Tensor,
+    ids_full: &Tensor,
+    full_len: bool,
+    tail_idx: Option<&Tensor>,
     pack: &mut StatePack<'_>,
     prefix: &str,
     t_len: DimExpr,
@@ -80,18 +83,32 @@ fn causal_conv(
     let x_pad =
         ctx.concat(&x_flat)
             .reshape(Shape(vec![BATCH.into(), t_len.clone() + pad, ci.into()]));
-    let next = x_pad
-        .slice(1, t_len.clone(), pad)
-        .reshape(Shape(vec![BATCH.into(), (pad * ci).into()]));
+    let next = match tail_idx {
+        Some(idx) => x
+            .reshape(Shape(vec![DimExpr::from(BATCH) * t_len.clone(), ci.into()]))
+            .gather(idx)
+            .reshape(Shape(vec![BATCH.into(), (pad * ci).into()])),
+        None => x_pad
+            .slice(1, t_len.clone(), pad)
+            .reshape(Shape(vec![BATCH.into(), (pad * ci).into()])),
+    };
     pack.push(next);
-    conv_taps(m, &x_pad, prefix, t_len, co, ci, taps, dilation, 1)
+    let ids = if full_len {
+        ids_full.clone()
+    } else {
+        ids_full.slice(0, 0u64, t_len.clone())
+    };
+    conv_near(m, &x_pad, &ids, prefix, BATCH.into(), t_len, co, ci, taps)
 }
 
-/// Stateful CausalTransConv1d (`k = 2 * s`, `stride = s`) with carry tail.
+/// Stateful CausalTransConv1d (`k = 2 * s`) via 2-tap `conv_near`.
 #[allow(clippy::too_many_arguments)]
 fn trans_conv(
     m: &Model,
     x: &Tensor,
+    ids_k2: &Tensor,
+    full_len: bool,
+    tail_idx: Option<&Tensor>,
     pack: &mut StatePack<'_>,
     prefix: &str,
     t_len: DimExpr,
@@ -99,36 +116,21 @@ fn trans_conv(
     co: u64,
     s: u64,
 ) -> Tensor {
-    let w = mat_w(m, &format!("{prefix}.weight"), 2 * s * co, ci);
-    let b = vec_w(m, &format!("{prefix}.bias"), co);
-    let carry_in = pack.take(s * co);
-    let g = x.matmul_rows(&w).reshape(Shape(vec![
-        BATCH.into(),
+    causal_conv(
+        m,
+        x,
+        ids_k2,
+        full_len,
+        tail_idx,
+        pack,
+        prefix,
         t_len.clone(),
-        2u64.into(),
-        (s * co).into(),
-    ]));
-    let cur =
-        g.slice(2, 0u64, 1u64)
-            .reshape(Shape(vec![BATCH.into(), t_len.clone() * s, co.into()]));
-    let tail = g
-        .slice(2, 1u64, 1u64)
-        .reshape(Shape(vec![BATCH.into(), t_len.clone() * (s * co)]));
-    let both = carry_in.concat(&tail).reshape(Shape(vec![
-        BATCH.into(),
-        t_len.clone() + 1u64,
-        (s * co).into(),
-    ]));
-    let prev = both.slice(1, 0u64, t_len.clone()).reshape(Shape(vec![
-        BATCH.into(),
-        t_len.clone() * s,
-        co.into(),
-    ]));
-    let carry_out = both
-        .slice(1, t_len, 1u64)
-        .reshape(Shape(vec![BATCH.into(), (s * co).into()]));
-    pack.push(carry_out);
-    cur.add(&prev).add(&b)
+        s * co,
+        ci,
+        2,
+        1,
+    )
+    .reshape(Shape(vec![BATCH.into(), t_len * s, co.into()]))
 }
 
 /// Traces the batched streaming `modded_dac` decoder graph.
@@ -136,6 +138,7 @@ pub fn decode_program(cfg: &Config, max_slots: usize, max_stride: usize) -> Grap
     assert!(max_slots > 0 && max_stride > 0, "invalid decoder bounds");
     let d = cfg.latent;
     let hd = cfg.head_dim();
+    let hop = cfg.frame_samples() as u64;
     let state_len = cfg.state_floats() as u64;
     let m = Model::new(vec![
         Dim::fixed(DimName::Seqs, max_slots as u64),
@@ -144,6 +147,8 @@ pub fn decode_program(cfg: &Config, max_slots: usize, max_stride: usize) -> Grap
         Dim::bounded(BATCH, max_slots as u64),
         Dim::bounded(STRIDE, max_stride as u64),
     ]);
+    let max_up_in = hop / cfg.dec_strides[3];
+    let tail_per_b = cfg.tail_ids_per_batch() as u64;
     let [
         codes,
         slots,
@@ -153,8 +158,11 @@ pub fn decode_program(cfg: &Config, max_slots: usize, max_stride: usize) -> Grap
         slots_u1,
         pos_u1,
         state,
-        rope_cos,
-        rope_sin,
+        ids_d0,
+        ids_d1,
+        ids_d2,
+        ids_k2,
+        tail_ids,
     ] = m.entry(
         EntryKind::Forward,
         [
@@ -175,17 +183,51 @@ pub fn decode_program(cfg: &Config, max_slots: usize, max_stride: usize) -> Grap
                 DType::F32,
             ),
             port(
-                Role::Ple,
-                Shape(vec![batch_rows(1), 1u64.into(), (hd / 2).into()]),
-                DType::F32,
+                Role::Keys,
+                Shape(vec![mul_stride(hop), 7u64.into()]),
+                DType::U32,
             ),
             port(
-                Role::Ple,
-                Shape(vec![batch_rows(1), 1u64.into(), (hd / 2).into()]),
-                DType::F32,
+                Role::Keys,
+                Shape(vec![mul_stride(hop), 7u64.into()]),
+                DType::U32,
+            ),
+            port(
+                Role::Keys,
+                Shape(vec![mul_stride(hop), 7u64.into()]),
+                DType::U32,
+            ),
+            port(
+                Role::Keys,
+                Shape(vec![mul_stride(max_up_in), 2u64.into()]),
+                DType::U32,
+            ),
+            port(
+                Role::Keys,
+                Shape(vec![DimExpr::from(BATCH) * tail_per_b]),
+                DType::U32,
             ),
         ],
     );
+    let ids_dil = [&ids_d0, &ids_d1, &ids_d2];
+    let mut tail_off = 0u64;
+    let mut next_tail = |mult: u64, pad: u64| -> Option<Tensor> {
+        if mult < pad {
+            return None;
+        }
+        let start = if tail_off == 0 {
+            DimExpr::Const(0)
+        } else {
+            DimExpr::from(BATCH) * tail_off
+        };
+        let len = if pad == 1 {
+            BATCH.into()
+        } else {
+            DimExpr::from(BATCH) * pad
+        };
+        tail_off += pad;
+        Some(tail_ids.slice(0, start, len))
+    };
 
     // 1. Table-sum latent from pre-offset codebook indices.
     let proj = weight(&m, "quantizer.projected_codes", &[cfg.total_codes(), d]);
@@ -197,12 +239,10 @@ pub fn decode_program(cfg: &Config, max_slots: usize, max_stride: usize) -> Grap
 
     // 2. Streaming post_module transformer with sliding-window ring KV.
     let scale = 1.0 / (hd as f32).sqrt();
-    let cos_h = rope_cos.expand(1, cfg.heads);
-    let sin_h = rope_sin.expand(1, cfg.heads);
     let mut x = x;
     for l in 0..cfg.post_layers {
         let prefix = format!("quantizer.post_module.layers.{l}");
-        let [q, k, v] = qkv_proj(&m, &x, &prefix, cfg, batch_rows(1), [&cos_h, &sin_h]);
+        let [q, k, v] = qkv_proj(&m, &x, &prefix, cfg, batch_rows(1), &pos);
         let kv_ty = TensorType::new(
             Shape(vec![
                 DimName::Seqs.into(),
@@ -265,9 +305,13 @@ pub fn decode_program(cfg: &Config, max_slots: usize, max_stride: usize) -> Grap
     let mut pack = StatePack::new(&state);
 
     // 4. Decoder input conv1d (k=7).
+    let t0 = next_tail(mult, 6);
     x = causal_conv(
         &m,
         &x,
+        ids_dil[0],
+        mult == hop,
+        t0.as_ref(),
         &mut pack,
         "decoder.model.0.conv",
         mul_stride(mult),
@@ -284,9 +328,13 @@ pub fn decode_program(cfg: &Config, max_slots: usize, max_stride: usize) -> Grap
         let st = cfg.dec_strides[b];
         let blk = format!("decoder.model.{}.block", b + 1);
         let s0 = snake(&m, &x, &format!("{blk}.0"), ic);
+        let tt = next_tail(mult, 1);
         x = trans_conv(
             &m,
             &s0,
+            &ids_k2,
+            mult == max_up_in,
+            tt.as_ref(),
             &mut pack,
             &format!("{blk}.1.conv"),
             mul_stride(mult),
@@ -298,9 +346,13 @@ pub fn decode_program(cfg: &Config, max_slots: usize, max_stride: usize) -> Grap
         for (r, &dil) in cfg.dilations.iter().enumerate() {
             let ru = format!("{blk}.{}.block", r + 2);
             let h = snake(&m, &x, &format!("{ru}.0"), oc);
+            let tc = next_tail(mult, 6 * dil);
             let h = causal_conv(
                 &m,
                 &h,
+                ids_dil[r],
+                mult == hop,
+                tc.as_ref(),
                 &mut pack,
                 &format!("{ru}.1.conv"),
                 mul_stride(mult),
@@ -318,9 +370,14 @@ pub fn decode_program(cfg: &Config, max_slots: usize, max_stride: usize) -> Grap
     // 6. Final Snake, 96 -> 1 causal conv, and Tanh.
     let last_c = cfg.dec_channels[4];
     let h = snake(&m, &x, "decoder.model.5", last_c);
+    let tf = next_tail(mult, 6);
+    assert_eq!(tail_off, tail_per_b, "tail gather table mismatch");
     let pcm = causal_conv(
         &m,
         &h,
+        ids_dil[0],
+        mult == hop,
+        tf.as_ref(),
         &mut pack,
         "decoder.model.6.conv",
         mul_stride(mult),

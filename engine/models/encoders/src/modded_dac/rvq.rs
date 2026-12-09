@@ -160,33 +160,32 @@ pub fn slot_axes(
     (s_out, p_out)
 }
 
-/// Rounds `x` to bfloat16 (nearest-even) and promotes back to f32.
-fn round_bf16(x: f32) -> f32 {
-    let mut u = x.to_bits();
-    if (u & 0x7f80_0000) == 0x7f80_0000 {
-        return x;
-    }
-    let lsb = (u >> 16) & 1;
-    u = u.wrapping_add(0x7fff + lsb) & 0xffff_0000;
-    f32::from_bits(u)
-}
-
-/// Computes bf16-rounded interleaved RoPE `(cos, sin)` tables for `positions`.
-pub fn rope_tables(positions: &[u32], head_dim: usize, theta: f32) -> (Vec<f32>, Vec<f32>) {
-    let half = head_dim / 2;
-    let inv_freq: Vec<f64> = (0..half)
-        .map(|j| 1.0 / f64::from(theta).powf((2 * j) as f64 / head_dim as f64))
-        .collect();
-    let mut cos = Vec::with_capacity(positions.len() * half);
-    let mut sin = Vec::with_capacity(positions.len() * half);
-    for &p in positions {
-        for &inv in &inv_freq {
-            let ang = (f64::from(p) * inv) as f32;
-            cos.push(round_bf16(ang.cos()));
-            sin.push(round_bf16(ang.sin()));
+/// Builds `[len, taps]` causal Conv1d neighbour indices.
+pub fn causal_conv_ids(len: usize, taps: usize, dilation: usize) -> Vec<u32> {
+    let mut out = Vec::with_capacity(len * taps);
+    for p in 0..len {
+        for k in 0..taps {
+            out.push((p + k * dilation) as u32);
         }
     }
-    (cos, sin)
+    out
+}
+
+/// Builds `[batch * tail_ids_per_batch]` flat gather indices for decoder conv tails.
+pub fn tail_conv_ids(cfg: &Config, batch: usize, stride: usize) -> Vec<u32> {
+    let specs = cfg.tail_specs();
+    let mut out = Vec::with_capacity(batch * cfg.tail_ids_per_batch());
+    for (mult, pad) in specs {
+        let len = stride * mult as usize;
+        let p = pad as usize;
+        for b in 0..batch {
+            let base = b * len + (len - p);
+            for j in 0..p {
+                out.push((base + j) as u32);
+            }
+        }
+    }
+    out
 }
 
 /// Converts unit-range float PCM to rounded signed 16-bit PCM.

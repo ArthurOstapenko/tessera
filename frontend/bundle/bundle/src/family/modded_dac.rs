@@ -4,10 +4,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tessera_checkpoint::File;
-use tessera_engine::form::F32_FORM;
+use tessera_engine::form::{F16_FORM, F32_FORM};
 use tessera_engine::modded_dac::{
-    Config, RvqStage, RvqWeights, SAMPLE_RATE, decode_program, encode_program, f32_to_s16,
-    offset_codes, rope_tables, rvq_encode, slot_axes,
+    Config, RvqStage, RvqWeights, SAMPLE_RATE, causal_conv_ids, decode_program, encode_program,
+    f32_to_s16, offset_codes, rvq_encode, slot_axes, tail_conv_ids,
 };
 use tessera_engine::{Graph, Model, PathSeg, Pins, Recipe, Settings, Tensor, Weight, bind};
 
@@ -18,19 +18,48 @@ const CODEC_FORMAT: &str = "exlr8-codec-v1";
 /// Initial frame bound when lazily opening the reference-voice encoder.
 const DEFAULT_ENC_FRAMES: usize = 1024;
 
-/// Strict FP32 recipe preserving full codec SNR.
-fn codec_recipe() -> Recipe {
+/// Barred BF16 attention rules that diverge across streaming strides.
+fn barred_attn() -> Vec<String> {
+    [
+        "flash_sunk_cuda",
+        "flash_sunk_cuda_fallback",
+        "flash_sunk_rocm",
+        "cuda_decode_verify_tc",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+/// Decoder recipe: F16 weights with FP32 activations, norms, and Snake.
+fn decoder_recipe() -> Recipe {
+    let mut pins = Pins::all(F16_FORM).activations(F32_FORM).kept(F32_FORM);
+    for pat in [
+        "*.bias",
+        "*.alpha",
+        "*.inv_alpha",
+        "*norm*",
+        "*gamma*",
+        "*projected_codes*",
+        "*dwconv*",
+        "decoder.model.6.*",
+    ] {
+        pins.named.push((pat.to_string(), F32_FORM));
+    }
+    let mut barred = barred_attn();
+    barred.push("cuda_decode_sunk".to_string());
+    Recipe {
+        pins,
+        barred,
+        ..Recipe::default()
+    }
+}
+
+/// Strict FP32 encoder recipe preserving exact RVQ code parity.
+fn encoder_recipe() -> Recipe {
     Recipe {
         pins: Pins::default().activations(F32_FORM).kept(F32_FORM),
-        barred: [
-            "flash_sunk_cuda",
-            "flash_sunk_cuda_fallback",
-            "flash_sunk_rocm",
-            "cuda_decode_verify_tc",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect(),
+        barred: barred_attn(),
         ..Recipe::default()
     }
 }
@@ -77,24 +106,45 @@ impl<'a> RawCache<'a> {
     }
 }
 
-/// Extracts tap `k` from `[co, ci, taps]` as `[co, ci]`.
-fn extract_tap(raw: &[f32], shape: &[usize], tap: usize) -> Result<Vec<f32>, Error> {
+/// Packs Conv1d `[co, ci, taps]` into tap-major `[co, taps * ci]`.
+fn pack_conv1d(raw: &[f32], shape: &[usize]) -> Result<Vec<f32>, Error> {
     let &[co, ci, taps] = shape else {
         return Err(format!("expected rank-3 conv weight, got {shape:?}").into());
     };
-    if tap >= taps {
-        return Err(format!("tap {tap} out of range for {shape:?}").into());
-    }
-    let mut out = vec![0.0f32; co * ci];
+    let mut out = vec![0.0f32; co * taps * ci];
     for o in 0..co {
-        for i in 0..ci {
-            out[o * ci + i] = raw[(o * ci + i) * taps + tap];
+        for t in 0..taps {
+            for i in 0..ci {
+                out[o * (taps * ci) + t * ci + i] = raw[(o * ci + i) * taps + t];
+            }
         }
     }
     Ok(out)
 }
 
-/// Packs ConvTranspose1d `[ci, co, k]` into `[k * co, ci]`.
+/// Packs ConvTranspose1d `[ci, co, 2*s]` into `[s * co, 2 * ci]`.
+fn pack_transconv_near(raw: &[f32], shape: &[usize]) -> Result<Vec<f32>, Error> {
+    let &[ci, co, k] = shape else {
+        return Err(format!("expected rank-3 transconv weight, got {shape:?}").into());
+    };
+    if k % 2 != 0 {
+        return Err(format!("expected even kernel for transconv, got {shape:?}").into());
+    }
+    let s = k / 2;
+    let mut out = vec![0.0f32; s * co * 2 * ci];
+    for i in 0..ci {
+        for o in 0..co {
+            for u in 0..s {
+                let row = (u * co + o) * (2 * ci);
+                out[row + i] = raw[(i * co + o) * k + (s + u)];
+                out[row + ci + i] = raw[(i * co + o) * k + u];
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Packs non-overlapping ConvTranspose1d `[ci, co, k]` into `[k * co, ci]`.
 fn pack_transconv(raw: &[f32], shape: &[usize]) -> Result<Vec<f32>, Error> {
     let &[ci, co, k] = shape else {
         return Err(format!("expected rank-3 transconv weight, got {shape:?}").into());
@@ -131,34 +181,27 @@ fn pack_strided(raw: &[f32], shape: &[usize], hi: bool) -> Result<Vec<f32>, Erro
     Ok(out)
 }
 
-/// Packs downsample Conv1d `[co, ci, 2]` into `[co, 2 * ci]`.
-fn pack_downsample(raw: &[f32], shape: &[usize]) -> Result<Vec<f32>, Error> {
-    let &[co, ci, k] = shape else {
-        return Err(format!("expected rank-3 downsample weight, got {shape:?}").into());
-    };
-    if k != 2 {
-        return Err(format!("expected k=2 downsample weight, got {shape:?}").into());
-    }
-    let mut out = vec![0.0f32; co * 2 * ci];
-    for o in 0..co {
-        for t in 0..2 {
-            for i in 0..ci {
-                out[o * (2 * ci) + t * ci + i] = raw[(o * ci + i) * 2 + t];
-            }
-        }
-    }
-    Ok(out)
+/// Whether `name` is a 2-tap overlap-add decoder ConvTranspose1d tensor.
+fn is_dec_transconv(name: &str, suffix: &str) -> bool {
+    name.starts_with("decoder.model.") && name.ends_with(suffix) && name.split('.').count() == 7
 }
 
-/// Whether `name` needs transposed-conv `[k * co, ci]` layout.
-fn is_transconv(name: &str) -> bool {
-    (name.starts_with("quantizer.upsample.") && name.ends_with(".0.conv.weight"))
-        || (name.starts_with("decoder.model.") && name.ends_with(".block.1.conv.weight"))
+/// Whether `name` needs non-overlapping transposed-conv `[k * co, ci]` layout.
+fn is_upsample_transconv(name: &str) -> bool {
+    name.starts_with("quantizer.upsample.") && name.ends_with(".0.conv.weight")
 }
 
-/// Whether `name` needs stride-2 downsample `[co, 2 * ci]` layout.
-fn is_downsample(name: &str) -> bool {
-    name.starts_with("quantizer.downsample.") && name.ends_with(".0.conv.weight")
+/// Companion LayerScale gamma tensor folded into `name`, if any.
+fn folded_gamma(name: &str) -> Option<String> {
+    if let Some(p) = name.strip_suffix(".attention.wo.weight") {
+        Some(format!("{p}.attention_layer_scale.gamma"))
+    } else if let Some(p) = name.strip_suffix(".feed_forward.w2.weight") {
+        Some(format!("{p}.ffn_layer_scale.gamma"))
+    } else {
+        name.strip_suffix(".pwconv2.weight")
+            .or_else(|| name.strip_suffix(".pwconv2.bias"))
+            .map(|p| format!("{p}.gamma"))
+    }
 }
 
 /// Resolves and packs one graph weight from `cache`.
@@ -166,11 +209,6 @@ fn resolve_weight(cache: &mut RawCache<'_>, name: &str) -> Result<Vec<f32>, Erro
     if let Some(prefix) = name.strip_suffix(".inv_alpha") {
         let (_, alpha) = cache.get(&format!("{prefix}.alpha"))?;
         return Ok(alpha.iter().map(|&a| 1.0 / (a + 1e-9)).collect());
-    }
-    if let Some((base, tap_s)) = name.rsplit_once(".tap.") {
-        let tap: usize = tap_s.parse()?;
-        let (shape, raw) = cache.get(base)?;
-        return extract_tap(raw, shape, tap);
     }
     if let Some(base) = name.strip_suffix(".lo") {
         let (shape, raw) = cache.get(base)?;
@@ -180,14 +218,40 @@ fn resolve_weight(cache: &mut RawCache<'_>, name: &str) -> Result<Vec<f32>, Erro
         let (shape, raw) = cache.get(base)?;
         return pack_strided(raw, shape, true);
     }
-    let (shape, raw) = cache.get(name)?;
-    if is_transconv(name) {
-        pack_transconv(raw, shape)
-    } else if is_downsample(name) {
-        pack_downsample(raw, shape)
-    } else {
-        Ok(raw.to_vec())
+    if let Some(prefix) = name
+        .strip_suffix(".block.1.conv.bias")
+        .filter(|_| is_dec_transconv(name, ".block.1.conv.bias"))
+    {
+        let s = {
+            let (wshape, _) = cache.get(&format!("{prefix}.block.1.conv.weight"))?;
+            wshape[2] / 2
+        };
+        let (_, raw) = cache.get(name)?;
+        return Ok(raw.repeat(s));
     }
+    let mut vals = {
+        let (shape, raw) = cache.get(name)?;
+        if is_dec_transconv(name, ".block.1.conv.weight") {
+            pack_transconv_near(raw, shape)?
+        } else if is_upsample_transconv(name) {
+            pack_transconv(raw, shape)?
+        } else if shape.len() == 3 && shape[1] > 1 && shape[2] > 1 {
+            pack_conv1d(raw, shape)?
+        } else {
+            raw.to_vec()
+        }
+    };
+    if let Some(gamma_name) = folded_gamma(name) {
+        let (_, gamma) = cache.get(&gamma_name)?;
+        let rows = gamma.len();
+        let cols = vals.len() / rows;
+        for (o, &g) in gamma.iter().enumerate() {
+            for v in &mut vals[o * cols..(o + 1) * cols] {
+                *v *= g;
+            }
+        }
+    }
+    Ok(vals)
 }
 
 /// Loads and packs every weight required by `graph`.
@@ -256,22 +320,13 @@ pub struct ModdedDac {
     max_slots: usize,
     max_stride: usize,
     decoder: Model,
+    dec_ids: Vec<[Vec<u32>; 3]>,
+    dec_ids_k2: Vec<Vec<u32>>,
     slot_pos: Vec<u32>,
     slot_state: Vec<Vec<f32>>,
     encoder: Option<EncoderState>,
 }
 
-/// Builds bf16-rounded `(cos, sin)` tensors shaped `[rows, 1, half]`.
-fn rope_tensors(positions: &[u32], cfg: &Config) -> (Tensor, Tensor) {
-    let hd = cfg.head_dim() as usize;
-    let half = hd / 2;
-    let (cos, sin) = rope_tables(positions, hd, cfg.rope_theta);
-    let rows = positions.len();
-    (
-        Tensor::f32(vec![rows, 1, half], cos),
-        Tensor::f32(vec![rows, 1, half], sin),
-    )
-}
 /// Builds `(slots, positions)` tensors at upsample factor `scale`.
 fn axis_tensors(
     slots: &[usize],
@@ -309,8 +364,18 @@ impl ModdedDac {
         let file = open_file(path)?;
         let graph = decode_program(&cfg, max_slots, max_stride);
         let weights = load_weights(&file, &graph)?;
-        let mut decoder = Model::open(graph, &codec_recipe(), settings)?;
+        let mut decoder = Model::open(graph, &decoder_recipe(), settings)?;
         decoder.load(&weights)?;
+        let hop = cfg.frame_samples();
+        let max_up_in = hop / cfg.dec_strides[3] as usize;
+        let dec_ids = (1..=max_stride)
+            .map(|s| {
+                std::array::from_fn(|r| causal_conv_ids(s * hop, 7, cfg.dilations[r] as usize))
+            })
+            .collect();
+        let dec_ids_k2 = (1..=max_stride)
+            .map(|s| causal_conv_ids(s * max_up_in, 2, 1))
+            .collect();
         let state_len = cfg.state_floats();
         Ok(Self {
             path: path.to_path_buf(),
@@ -319,6 +384,8 @@ impl ModdedDac {
             max_slots,
             max_stride,
             decoder,
+            dec_ids,
+            dec_ids_k2,
             slot_pos: vec![0; max_slots],
             slot_state: vec![vec![0.0; state_len]; max_slots],
             encoder: None,
@@ -408,11 +475,7 @@ impl ModdedDac {
             vec![m, stride, nq],
             offset_codes(&self.cfg, codes_frame_major),
         );
-        let (s1, p1) = slot_axes(slots, &self.slot_pos, stride, 1);
-        let (rope_cos, rope_sin) = rope_tensors(&p1, &self.cfg);
-        let rows = s1.len();
-        let slots_t = Tensor::u32(vec![rows], s1);
-        let pos_t = Tensor::u32(vec![rows], p1);
+        let (slots_t, pos_t) = axis_tensors(slots, &self.slot_pos, stride, 1);
         let (slots_u0, pos_u0) = axis_tensors(slots, &self.slot_pos, stride, 2);
         let (slots_u1, pos_u1) = axis_tensors(slots, &self.slot_pos, stride, 4);
 
@@ -423,8 +486,17 @@ impl ModdedDac {
         }
         let state = Tensor::f32(vec![m, state_len], state_buf);
 
+        let id_len = stride * self.frame_samples();
+        let ids = &self.dec_ids[stride - 1];
+        let [ids0, ids1, ids2] =
+            std::array::from_fn(|r| Tensor::u32(vec![id_len, 7], ids[r].clone()));
+        let up_len = stride * (self.frame_samples() / self.cfg.dec_strides[3] as usize);
+        let ids_k2 = Tensor::u32(vec![up_len, 2], self.dec_ids_k2[stride - 1].clone());
+        let tail_len = m * self.cfg.tail_ids_per_batch();
+        let tail_ids = Tensor::u32(vec![tail_len], tail_conv_ids(&self.cfg, m, stride));
         let outs = self.decoder.run(&[
-            codes, slots_t, pos_t, slots_u0, pos_u0, slots_u1, pos_u1, state, rope_cos, rope_sin,
+            codes, slots_t, pos_t, slots_u0, pos_u0, slots_u1, pos_u1, state, ids0, ids1, ids2,
+            ids_k2, tail_ids,
         ])?;
         let next = outs[1].floats()?;
         for (i, &s) in slots.iter().enumerate() {
@@ -497,7 +569,7 @@ impl ModdedDac {
             let graph = encode_program(&self.cfg, max_frames);
             let weights = load_weights(&file, &graph)?;
             let rvq = load_rvq(&file, &self.cfg)?;
-            let mut model = Model::open(graph, &codec_recipe(), &self.settings)?;
+            let mut model = Model::open(graph, &encoder_recipe(), &self.settings)?;
             model.load(&weights)?;
             self.encoder = Some(EncoderState {
                 model,
@@ -510,13 +582,18 @@ impl ModdedDac {
         padded[..pcm_44k.len()].copy_from_slice(pcm_44k);
         let pcm = Tensor::f32(vec![bucket, hop], padded);
         let zero = Tensor::f32(vec![1], vec![0.0]);
-        let enc_pos: Vec<u32> = (0..(4 * bucket) as u32).collect();
-        let pre_pos: Vec<u32> = (0..bucket as u32).collect();
-        let (enc_cos, enc_sin) = rope_tensors(&enc_pos, &self.cfg);
-        let (pre_cos, pre_sin) = rope_tensors(&pre_pos, &self.cfg);
+        let enc_pos = Tensor::u32(vec![4 * bucket], (0..(4 * bucket) as u32).collect());
+        let id_len = bucket * hop;
+        let [ids0, ids1, ids2] = std::array::from_fn(|r| {
+            Tensor::u32(
+                vec![id_len, 7],
+                causal_conv_ids(id_len, 7, self.cfg.dilations[r] as usize),
+            )
+        });
+        let ids_k3 = Tensor::u32(vec![4 * bucket, 3], causal_conv_ids(4 * bucket, 3, 1));
         let outs = enc
             .model
-            .run(&[pcm, zero, enc_cos, enc_sin, pre_cos, pre_sin])?;
+            .run(&[pcm, zero, enc_pos, ids0, ids1, ids2, ids_k3])?;
         let latent = &outs[0].floats()?[..frames * self.cfg.latent as usize];
         Ok(rvq_encode(&enc.rvq, latent, frames))
     }
