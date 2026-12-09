@@ -3121,6 +3121,7 @@ dependencies = [
 name = "tessera-parity"
 version = "0.1.0"
 dependencies = [
+ "scattered-collect",
  "serde_json",
  "tessera-bundle",
  "tessera-chat",

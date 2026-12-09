@@ -109,10 +109,42 @@ macro_rules! decoder {
     };
 }
 
+#[doc(hidden)]
+pub use tessera_lower::rule::scatter;
+
+tessera_lower::rule::gather! {
+    /// Every spec a `suite!` links into this binary.
+    #[gather]
+    pub static SPECS: scattered_collect::ScatteredSlice<&'static Spec>;
+}
+
+/// Checks every linked want against all release traces.
+pub fn wants_met() {
+    let mut graphs = Vec::new();
+    for spec in SPECS.iter() {
+        graphs.push((spec.release)());
+        if let Some(stepper) = &spec.stepper {
+            graphs.push((stepper.release)());
+        }
+    }
+    let graphs: Vec<&Graph> = graphs.iter().collect();
+    for want in tessera_composites::wants() {
+        let lost = tessera_composites::unmet(want, &graphs);
+        assert_eq!(lost, None, "rule `{}`", want.rule);
+    }
+}
+
 /// The tests every model runs: `suite!(SPEC)`.
 #[macro_export]
 macro_rules! suite {
     ($spec:expr) => {
+        const _: () = {
+            $crate::scatter! {
+                #[scatter($crate::SPECS)]
+                static LISTED: &$crate::Spec = &$spec;
+            }
+        };
+
         #[test]
         fn traces() {
             $crate::traces(&$spec);
