@@ -392,7 +392,8 @@ fn slot_selects() {
     let (dec, flash) = ([Has(Rule(DEC))], [Has(Rule(FLASH))]);
     let long = G::Kept(64, Causal, 65_536, 64, 128, false);
     sel! {
-        // One row per slot stays on decode past 4096 keys.
+        // Single-row slots keep Path::Single past 4096 keys.
+        IG, g, M0, 4096, [8], Some(8) => [Entry(Rule(DEC), "rocm_dec_sunk_128_f32")];
         IG, g, M0, 8192, [64], Some(64) => [Splits(DEC, 8)];
         IG, g, M0, 8192, [64], Some(32) => flash;
         IG, g, M0.knobs(&["cuda_decode_sunk:slot_rows=2"]), 8192, [64], Some(32) => dec;

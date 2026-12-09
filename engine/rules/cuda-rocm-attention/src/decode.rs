@@ -815,7 +815,7 @@ fn build_decode_drafts(
             tune.min_blocks()
         };
         let wide =
-            path == Path::Verify && rows_n >= tune.max_rows() && m.keys.most() > tune.long_keys();
+            path != Path::VerifyTc && rows_n >= tune.max_rows() && m.keys.most() > tune.long_keys();
         let least = match wide {
             true => m.seen().div_ceil(tune.split_keys()).min(32),
             false => 1,
@@ -901,8 +901,9 @@ fn check_decode_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>,
     if cuda && uses_fast_gqa(&m) {
         return decline("handled by fast_gqa_attend".into());
     }
-    let grp = grp_entry(&m).filter(|_| !cuda && m.picks == 0 && rows_n > WARPS);
-    let path = match (grp, m.picks == 0 && rows_n > WARPS) {
+    let shared = m.picks == 0 && rows_n > WARPS && m.slot_rows() > 1;
+    let grp = grp_entry(&m).filter(|_| !cuda && shared);
+    let path = match (grp, shared) {
         (Some(_), _) => Path::Grouped,
         (None, true) => Path::Verify,
         (None, false) => Path::Single,
