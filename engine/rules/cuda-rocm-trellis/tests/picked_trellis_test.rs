@@ -1,11 +1,5 @@
 //! CUDA picked trellis selection and parity tests.
 
-mod common;
-
-use common::{
-    MoeSpec, PickedCase, PickedFix, entries, entry_of, first_out, gpu_platform, live_cuda, low,
-    moe_graph, moe_pins, pack_form, pinned, scope_node, scoped_recipe, sm120,
-};
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
@@ -15,6 +9,10 @@ use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Compute, Device, Pins, Plan, Platform, Recipe, Weight, explain};
+use tessera_rule_cases::testing::trellis::{
+    MoeSpec, PickedCase, PickedFix, entries, entry_of, first_out, gpu_platform, live_cuda, low,
+    moe_graph, moe_pins, pack_form, pinned, scope_node, scoped_recipe, sm120,
+};
 use tessera_run::open;
 use tessera_testkit::graphs::{picked_trellis, push_node};
 use tessera_testkit::{Noise, Scratch, cosine_f32, max_abs_diff};

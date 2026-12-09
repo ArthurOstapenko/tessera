@@ -1,10 +1,5 @@
 //! Lowering selection and large-bucket parity tests for CUDA `picked_trellis` grouping.
 
-mod common;
-
-use common::{
-    CancelFix, MoeSpec, PickedCase, cuda_runs, entries, low, moe_graph, probe_platform, sm120,
-};
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
@@ -15,6 +10,9 @@ use tessera_linear as _;
 use tessera_lower::form::named;
 use tessera_lower::{Compute, Device, Pins, Recipe, Source};
 use tessera_mem::trellis;
+use tessera_rule_cases::testing::trellis::{
+    CancelFix, MoeSpec, PickedCase, cuda_runs, entries, low, moe_graph, probe_platform, sm120,
+};
 use tessera_run::open;
 use tessera_testkit::graphs::{linear, picked_trellis};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};

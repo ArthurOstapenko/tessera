@@ -1,8 +1,5 @@
 //! Tests for non-gated ReLU^2 decode trellis MoE.
 
-mod common;
-
-use common::{entry_of, fill_f32, gpu_platform, live_cuda, low, pack_form, push_weight};
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
@@ -14,6 +11,9 @@ use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, Load, named};
 use tessera_lower::{Compute, Device, Pins, Weight};
+use tessera_rule_cases::testing::trellis::{
+    entry_of, fill_f32, gpu_platform, live_cuda, low, pack_form, push_weight, sm120,
+};
 use tessera_run::open;
 use tessera_testkit::graphs::{picked_trellis, push_node};
 use tessera_testkit::{Noise, cosine_f32};
@@ -223,7 +223,7 @@ fn plain_decode_scoped() {
     let g = plain_relu2_graph([16, 4, 256, 256]);
     let pins = plain_pins(named("f32").unwrap(), "trellis_k3_pmcgx");
     let base = Device::default()
-        .on(common::sm120("NVIDIA sm_120", 170, 1792e9))
+        .on(sm120("NVIDIA sm_120", 170, 1792e9))
         .with_compute(Compute::Bf16)
         .pinned(pins);
     // Plan Rows=1 drives scoping (not total_rows=4).

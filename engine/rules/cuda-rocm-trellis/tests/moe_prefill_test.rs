@@ -1,11 +1,5 @@
 //! Selection, knob, and CUDA parity tests for fused prefill MoE.
 
-mod common;
-
-use common::{
-    MoeSpec, entries, fill_f32, gpu_platform, layer_scope, live_cuda, moe_dev, moe_graph,
-    pack_cycled, sm120,
-};
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
 use tessera_gpukit::backend::Backend;
@@ -16,6 +10,10 @@ use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::named;
 use tessera_lower::{Compute, Device, Plan, Platform, Settings, Shape, Source, Weight, lower};
+use tessera_rule_cases::testing::trellis::{
+    MoeSpec, entries, fill_f32, gpu_platform, layer_scope, live_cuda, moe_dev, moe_graph,
+    pack_cycled, sm120,
+};
 use tessera_run::open;
 use tessera_run::overrides::{Overrides, Pending};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};

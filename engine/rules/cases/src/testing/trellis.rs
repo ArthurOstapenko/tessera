@@ -19,7 +19,6 @@ use tessera_testkit::Noise;
 use tessera_testkit::graphs::{linear, picked_trellis, push_node};
 
 /// A mock GPU. `ids` is backend, arch and name.
-#[allow(dead_code)]
 pub fn gpu_platform(
     ids: [&str; 3],
     units: usize,
@@ -41,13 +40,12 @@ pub fn gpu_platform(
 }
 
 /// A mock CUDA `sm_120` GPU with an mxfp8 tile.
-#[allow(dead_code)]
 pub fn sm120(name: &str, units: usize, bandwidth: f64) -> Platform {
     let ids = ["cuda", "sm_120", name];
     gpu_platform(ids, units, bandwidth, [48 * 1024, 99 * 1024], true)
 }
 
-fn is_no_cuda_device(err: &tessera_run::Error) -> bool {
+fn no_cuda_device(err: &tessera_run::Error) -> bool {
     let tessera_run::Error::Gpu(tessera_gpukit::Error::Cuda(msg)) = err else {
         return false;
     };
@@ -55,20 +53,18 @@ fn is_no_cuda_device(err: &tessera_run::Error) -> bool {
 }
 
 /// The CUDA run settings, when this build has them.
-#[allow(dead_code)]
 pub fn cuda_runs() -> Option<Settings> {
     runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda))
 }
 
 /// The platform of the CUDA device, when one is visible.
-#[allow(dead_code)]
 pub fn probe_platform(settings: &Settings) -> Option<Platform> {
     let probe = linear(&[Dim::bounded(Rows, 64)], 64, 64);
     let plan = lower(&probe, 0, &[(Rows, 1)], &Device::guess(settings)).unwrap();
     match open(plan, settings) {
         Ok(runner) => Some(runner.platform()),
         Err(err)
-            if is_no_cuda_device(&err) && !tessera_gpukit::testing::gpu_required(Backend::Cuda) =>
+            if no_cuda_device(&err) && !tessera_gpukit::testing::gpu_required(Backend::Cuda) =>
         {
             None
         }
@@ -77,7 +73,6 @@ pub fn probe_platform(settings: &Settings) -> Option<Platform> {
 }
 
 /// Settings and platform of a ready CUDA device.
-#[allow(dead_code)]
 pub fn live_cuda() -> Option<(Settings, Platform)> {
     tessera_gpukit::testing::require_gpu();
     if picked() != Some(Backend::Cuda) {
@@ -89,14 +84,12 @@ pub fn live_cuda() -> Option<(Settings, Platform)> {
 }
 
 /// A tensor of noise scaled by `amp`.
-#[allow(dead_code)]
 pub fn fill_f32(shape: Vec<usize>, amp: f32, rng: &mut Noise) -> Tensor {
     let n: usize = shape.iter().product();
     Tensor::f32(shape, (0..n).map(|_| rng.draw() * amp).collect())
 }
 
 /// Packs noise weights. `dims` is experts, in, out.
-#[allow(dead_code)]
 pub fn pack_form(
     dims: [usize; 3],
     fname: &str,
@@ -119,7 +112,6 @@ pub fn pack_form(
 }
 
 /// `pack_form`, with cycled widths for a mixed form.
-#[allow(dead_code)]
 pub fn pack_cycled(dims: [usize; 3], fname: &str, side: u32, rng: &mut Noise) -> Vec<u8> {
     let cycle: Vec<u32> = (0..dims[0]).map(|i| [2u32, 3, 4][i % 3]).collect();
     let mixed = trellis::parse_form_half(fname).is_none();
@@ -127,7 +119,6 @@ pub fn pack_cycled(dims: [usize; 3], fname: &str, side: u32, rng: &mut Noise) ->
 }
 
 /// Fixed kernel entries of the steps whose rule passes `keep`.
-#[allow(dead_code)]
 pub fn entries(plan: &Plan, keep: impl Fn(&str) -> bool) -> Vec<&'static str> {
     let mut out = Vec::new();
     for step in &plan.steps {
@@ -141,13 +132,11 @@ pub fn entries(plan: &Plan, keep: impl Fn(&str) -> bool) -> Vec<&'static str> {
 }
 
 /// Lowers `g` at `rows` rows.
-#[allow(dead_code)]
 pub fn low(g: &Graph, rows: u64, dev: &Device) -> Plan {
     lower(g, 0, &[(Rows, rows)], dev).unwrap()
 }
 
 /// Whether the text of fixed entry `want` contains `needle`.
-#[allow(dead_code)]
 pub fn has_def(plan: &Plan, want: &str, needle: &str) -> bool {
     plan.steps.iter().any(|s| match s.kernel.source() {
         Source::Fixed { entry, text, .. } if entry == want => {
@@ -158,7 +147,6 @@ pub fn has_def(plan: &Plan, want: &str, needle: &str) -> bool {
 }
 
 /// A `plat` device with `w` pinned to `fname`.
-#[allow(dead_code)]
 pub fn pinned(plat: &Platform, compute: Compute, fname: &str) -> Device {
     Device::default()
         .on(plat.clone())
@@ -167,7 +155,6 @@ pub fn pinned(plat: &Platform, compute: Compute, fname: &str) -> Device {
 }
 
 /// The fixed entry of `step`.
-#[allow(dead_code)]
 pub fn entry_of(step: &Step) -> &'static str {
     let Source::Fixed { entry, .. } = step.kernel.source() else {
         panic!("{}: expected fixed source", step.kernel.name());
@@ -176,7 +163,6 @@ pub fn entry_of(step: &Step) -> &'static str {
 }
 
 /// The `picked_pre` step of the `picked_trellis_prefill` rule.
-#[allow(dead_code)]
 pub fn pre_step(plan: &Plan) -> &Step {
     let pre =
         |s: &&Step| s.rule == "picked_trellis_prefill" && s.kernel.name().contains("picked_pre");
@@ -184,7 +170,6 @@ pub fn pre_step(plan: &Plan) -> &Step {
 }
 
 /// Runs `inputs` and returns the first output.
-#[allow(dead_code)]
 pub fn first_out(runner: &mut dyn Run, inputs: &[Tensor]) -> Vec<f32> {
     let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
     let got = runner.run(&views).unwrap().remove(0);
@@ -192,7 +177,6 @@ pub fn first_out(runner: &mut dyn Run, inputs: &[Tensor]) -> Vec<f32> {
 }
 
 /// Adds an F32 weight named `name` and its node.
-#[allow(dead_code)]
 pub fn push_weight(g: &mut Graph, name: &str, ty: TensorType) -> NodeId {
     let idx = g.weights.len() as u32;
     g.weights.push(tessera_graph::Weight {
@@ -203,7 +187,6 @@ pub fn push_weight(g: &mut Graph, name: &str, ty: TensorType) -> NodeId {
 }
 
 /// Wraps node `at` in a layer region of its own.
-#[allow(dead_code)]
 pub fn scope_node(g: &mut Graph, at: NodeId) {
     let (span, reads) = ([at, NodeId(at.0 + 1)], g.nodes[at.0 as usize].args.clone());
     g.regions
@@ -211,7 +194,6 @@ pub fn scope_node(g: &mut Graph, at: NodeId) {
 }
 
 /// A `layer.0` scope that sets `compute`.
-#[allow(dead_code)]
 pub fn layer_scope(compute: Compute) -> Scoped {
     Scoped {
         at: "layer.0".into(),
@@ -221,7 +203,6 @@ pub fn layer_scope(compute: Compute) -> Scoped {
 }
 
 /// A BF16 recipe with `compute` scoped to `layer.0`.
-#[allow(dead_code)]
 pub fn scoped_recipe(pins: Pins, compute: Compute) -> Recipe {
     Recipe {
         pins,
@@ -232,7 +213,6 @@ pub fn scoped_recipe(pins: Pins, compute: Compute) -> Recipe {
 }
 
 /// Pins the up, gate and down weights to `fname`.
-#[allow(dead_code)]
 pub fn moe_pins(fname: &str, bf16: bool) -> Pins {
     let form = named(fname).unwrap();
     let mut pins = Pins::default()
@@ -246,7 +226,6 @@ pub fn moe_pins(fname: &str, bf16: bool) -> Pins {
 }
 
 /// A MoE device. `fname` may name `up+gate` forms.
-#[allow(dead_code)]
 pub fn moe_dev(plat: &Platform, compute: Compute, fname: &str, bf16: bool) -> Device {
     let (up, gate) = fname.split_once('+').unwrap_or((fname, fname));
     let mut pins = moe_pins(up, bf16);
@@ -260,7 +239,6 @@ pub fn moe_dev(plat: &Platform, compute: Compute, fname: &str, bf16: bool) -> De
 }
 
 /// The shape of a gated MoE test graph.
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub struct MoeSpec {
     pub experts: usize,
@@ -299,7 +277,6 @@ impl Default for MoeSpec {
     }
 }
 
-#[allow(dead_code)]
 impl MoeSpec {
     /// A 128-wide F32 MoE with no signs.
     pub fn plain(experts: usize, top_k: usize) -> Self {
@@ -319,7 +296,6 @@ impl MoeSpec {
 }
 
 /// A MoE spec. `dims` is experts, top-k, hidden, ffn.
-#[allow(dead_code)]
 pub fn moe_spec(dims: [usize; 4], signs: [bool; 2], softcap: Option<f32>, bf16: bool) -> MoeSpec {
     MoeSpec {
         experts: dims[0],
@@ -341,7 +317,6 @@ fn add_row(g: &mut Graph, stages: Vec<Stage>, args: Vec<NodeId>, ty: TensorType)
 }
 
 /// A gated MoE. `scope_proj` puts one matmul in a layer.
-#[allow(dead_code)]
 pub fn moe_graph(spec: MoeSpec, scope_proj: Option<&str>) -> Graph {
     let (e, k, h, f, o) = (
         spec.experts as u64,
@@ -596,7 +571,6 @@ pub fn moe_graph(spec: MoeSpec, scope_proj: Option<&str>) -> Graph {
 }
 
 /// One picked trellis projection: `dims` is experts, top-k, in, out.
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub struct PickedCase<'a> {
     pub dims: [usize; 4],
@@ -608,7 +582,6 @@ pub struct PickedCase<'a> {
     pub post: u32,
 }
 
-#[allow(dead_code)]
 impl PickedCase<'_> {
     /// A turned, repeated case with uniform widths and no post-op.
     pub fn plain(dims: [usize; 4], fname: &str) -> PickedCase<'_> {
@@ -679,7 +652,6 @@ impl PickedCase<'_> {
 }
 
 /// The weights of one picked trellis projection.
-#[allow(dead_code)]
 pub struct PickedFix {
     pub form: &'static dyn Load,
     pub packed: Weight,
@@ -687,7 +659,6 @@ pub struct PickedFix {
     pub ref_w: Vec<Tensor>,
 }
 
-#[allow(dead_code)]
 impl PickedFix {
     /// Opens `plan`, loads the weights and runs `inputs`.
     pub fn run(&self, plan: Plan, settings: &Settings, inputs: &[Tensor]) -> Vec<f32> {
@@ -707,7 +678,6 @@ impl PickedFix {
 }
 
 /// Two equal experts for the BF16 cancel tests.
-#[allow(dead_code)]
 pub struct CancelFix {
     form: &'static dyn Load,
     packed: Vec<Vec<u8>>,
@@ -715,7 +685,6 @@ pub struct CancelFix {
     x_row: Vec<f32>,
 }
 
-#[allow(dead_code)]
 impl CancelFix {
     pub fn new(seed: u64) -> Self {
         let mut rng = Noise(seed);

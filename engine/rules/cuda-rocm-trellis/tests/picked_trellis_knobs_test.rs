@@ -1,10 +1,5 @@
 //! Lowering and CUDA parity tests for picked trellis knobs.
 
-mod common;
-
-use common::{
-    PickedCase, entries, entry_of, live_cuda, low, moe_dev, moe_graph, moe_spec, pre_step, sm120,
-};
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
@@ -13,6 +8,9 @@ use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Compute, Device, Knobs, Pins, Platform, Settings, Source, lower};
+use tessera_rule_cases::testing::trellis::{
+    PickedCase, entries, entry_of, live_cuda, low, moe_dev, moe_graph, moe_spec, pre_step, sm120,
+};
 use tessera_testkit::graphs::picked_trellis;
 use tessera_testkit::{Noise, cosine_f32, freeze_local_rows, max_abs_diff};
 

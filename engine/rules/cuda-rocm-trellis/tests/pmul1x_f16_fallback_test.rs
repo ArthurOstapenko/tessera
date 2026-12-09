@@ -1,11 +1,5 @@
 //! CUDA selection and parity: `pmul1x`, `pmul1x-f16`, half widths.
 
-mod common;
-
-use common::{
-    MoeSpec, PickedCase, first_out, gpu_platform, layer_scope, live_cuda, low, moe_graph, pinned,
-    probe_platform, push_weight, sm120,
-};
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
 use tessera_gpukit::backend::Backend;
@@ -17,6 +11,10 @@ use tessera_linear as _;
 use tessera_lower::form::{Weight, named};
 use tessera_lower::{Compute, Device, Knobs, Pick, Pins, Plan, Platform, Recipe, Settings, Source};
 use tessera_mem::trellis::{Codebook, INPUT_SIDE, form_for_half, packed, parse_form_half};
+use tessera_rule_cases::testing::trellis::{
+    MoeSpec, PickedCase, entries, first_out, gpu_platform, layer_scope, live_cuda, low, moe_graph,
+    pinned, probe_platform, push_weight, sm120,
+};
 use tessera_run::open;
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::graphs::{linear, picked_trellis, push_node, turned};
@@ -497,7 +495,7 @@ fn picked_prepack_abi_separation() {
             ..Recipe::default()
         };
         let dev = Device::default().on(cuda.clone()).with(&recipe);
-        common::entries(&low(g, 512, &dev), |_| true)
+        entries(&low(g, 512, &dev), |_| true)
     };
     let e_mx8 = entries_of(&single, Pins::default().pin("w", mx8_form));
     let e_f16 = entries_of(&single, Pins::default().pin("w", f16_form));
