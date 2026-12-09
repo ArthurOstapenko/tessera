@@ -111,6 +111,7 @@ fn eval_rocm_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         turned,
         x_bf16: false,
         epi: 0,
+        o_bf16: false,
         y_bf16: false,
         rocm,
         form: d.form,

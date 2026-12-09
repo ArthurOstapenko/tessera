@@ -140,8 +140,8 @@ fn dtr_source(t: &TrellisMma) -> Source {
             ]);
         }
     }
-    defs.extend((t.epi != 0).then_some(("DTR_EPI", t.epi as usize)));
-    trellis_source_with(entry, io_defs(defs, t.x_bf16, t.y_bf16, false))
+    defs.extend((t.epi != 0).then_some(("DTR_EPI", (t.epi & 15) as usize)));
+    trellis_source_with(entry, io_defs(defs, t.x_bf16, t.y_bf16, t.o_bf16))
 }
 
 fn trellis_name(form: &dyn Stored, rocm: bool, turned: bool, pre: Option<bool>) -> &'static str {
@@ -249,12 +249,37 @@ dtr_mma_kernel! {
         extra: {
             x_bf16: bool,
             epi: u32,
+            o_bf16: bool,
         }
     }
 }
 
+fn trellis_accepts(
+    input: usize,
+    other_at: usize,
+    has_epi: bool,
+    mode: u32,
+    io: [bool; 2],
+    weight: &dyn Stored,
+    form: &dyn Stored,
+) -> bool {
+    if has_epi && input >= other_at {
+        return epi_accepts(mode, input, other_at, io[1], form);
+    }
+    weight_x_accepts(input, io[0], weight, form)
+}
+
 fn mma_accepts(k: &TrellisMma, input: usize, form: &dyn Stored) -> bool {
-    weight_x_accepts(input, k.x_bf16, k.form, form)
+    let other_at = 2 + usize::from(k.turned) * 2;
+    trellis_accepts(
+        input,
+        other_at,
+        true,
+        k.epi,
+        [k.x_bf16, k.o_bf16],
+        k.form,
+        form,
+    )
 }
 
 fn trellis_mma_load(
@@ -291,7 +316,9 @@ fn kernel_bits(rocm: bool, bits: u32, book: u32) -> u32 {
 fn mma_load(t: &TrellisMma, _: usize) -> Option<Load> {
     let scales: &[usize] = if t.turned { &[t.k, t.n] } else { &[] };
     let (xe, ye) = (elem(t.x_bf16), elem(t.y_bf16));
-    trellis_mma_load(t.form, [t.m, t.n, t.k, t.ks], t.tile, xe, ye, scales)
+    let mut load = trellis_mma_load(t.form, [t.m, t.n, t.k, t.ks], t.tile, xe, ye, scales)?;
+    push_epi_reads(&mut load.reads, t.epi, t.o_bf16, t.m, t.n);
+    Some(load)
 }
 
 fn mma_launches(t: &TrellisMma, step: &Step) -> Vec<Launch> {
@@ -312,6 +339,11 @@ fn mma_launches(t: &TrellisMma, step: &Step) -> Vec<Launch> {
         (step.out(), step.out())
     };
     args.extend([part, cnt]);
+    if !t.rocm.is_some() {
+        let other_at = 2 + usize::from(t.turned) * 2;
+        let (other, bias) = epi_args(step, other_at, t.epi, t.epi != 0, false);
+        args.extend([other, bias, Arg::value(&t.epi)]);
+    }
     vec![Launch { args, shape }]
 }
 
@@ -477,10 +509,15 @@ dtr_mma_kernel! {
 
 fn pre_mma_accepts(k: &TrellisPreMma, input: usize, form: &dyn Stored) -> bool {
     let other_at = 2 + usize::from(k.turned && k.ks == 1);
-    if k.ks == 1 && input >= other_at {
-        return epi_accepts(k.mode, input, other_at, k.o_bf16, form);
-    }
-    weight_x_accepts(input, false, k.form, form)
+    trellis_accepts(
+        input,
+        other_at,
+        k.ks == 1,
+        k.mode,
+        [false, k.o_bf16],
+        k.form,
+        form,
+    )
 }
 
 fn pre_mma_load(t: &TrellisPreMma, _: usize) -> Option<Load> {

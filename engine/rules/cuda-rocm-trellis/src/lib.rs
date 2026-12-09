@@ -205,10 +205,9 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         };
         return Some(prep_fuse::plan_trellis_pre(tree, at, d, epi, cfg));
     }
-    let epi_code = tessera_device::epilogue::code(epi.mode);
     if epi.mode != 0
-        && (tessera_device::epilogue::has_other(epi.mode)
-            || tessera_device::epilogue::rot_out(epi.mode))
+        && (tessera_device::epilogue::rot_out(epi.mode)
+            || tessera_device::epilogue::per_row_bias2(epi.mode))
     {
         return None;
     }
@@ -233,16 +232,20 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         y_bf16: if epi.mode == 0 { d.y_bf16 } else { epi.y_bf16 },
         rocm: RocmSource(None),
         x_bf16: d.x_bf16,
-        epi: epi_code,
+        epi: epi.mode,
+        o_bf16: epi.o_bf16,
         form: d.form,
     };
-    Some(Ok(vec![trellis_mma_draft(d, mma)]))
+    Some(Ok(vec![trellis_mma_epi_draft(d, epi, mma)]))
 }
 
-/// Builds a fused split-K draft for `TrellisMma`.
-pub fn trellis_mma_draft(d: &Dense, mma: TrellisMma) -> Draft {
+fn trellis_mma_epi_draft(d: &Dense, epi: Epi, mma: TrellisMma) -> Draft {
     let (m, n, ks, tile) = (mma.m, mma.n, mma.ks, mma.tile);
-    let reads = [d.x, d.w].into_iter().chain(d.turn.into_iter().flatten());
+    let reads = [d.x, d.w]
+        .into_iter()
+        .chain(d.turn.into_iter().flatten())
+        .chain(epi.other)
+        .chain(epi.bias2);
     let mut draft = Draft::new(mma, reads, m * n);
     if ks > 1 {
         draft = draft
@@ -250,6 +253,11 @@ pub fn trellis_mma_draft(d: &Dense, mma: TrellisMma) -> Draft {
             .counters((n / BLOCK) * m.div_ceil(tile));
     }
     draft
+}
+
+/// Builds a fused split-K draft for `TrellisMma`.
+pub fn trellis_mma_draft(d: &Dense, mma: TrellisMma) -> Draft {
+    trellis_mma_epi_draft(d, Epi::default(), mma)
 }
 
 /// Rotated or plain dense trellis matmul.

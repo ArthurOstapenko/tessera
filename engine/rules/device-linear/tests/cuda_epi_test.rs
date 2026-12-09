@@ -263,27 +263,34 @@ fn cuda_trellis_parity() {
         return;
     };
     let mut rng = Noise(0xC0DA_7731);
-    let tr_form = named("trellis_k4_rot").unwrap();
-    for &(k, n, m, side, mode, x_bf16, y_bf16) in &[
-        (512usize, 512usize, 24u64, 0u32, 0u8, false, false),
-        (512, 512, 24, 0, 0, true, true),
-        (1024, 512, 52, 0, 0, false, false),
-        (1024, 512, 64, 0, 6 | 16, true, true),
-        (512, 512, 64, 2, 7, false, false),
-        (1024, 2048, 65, 0, 8 | 16, true, false),
-        (512, 2048, 128, 2, 8 | 16, false, true),
-        (512, 512, 128, 0, 3, true, true),
-        (256, 2048, 192, 0, 1, false, false),
+    let [rot, plain] = ["trellis_k4_rot", "trellis_k4"].map(|s| named(s).unwrap());
+    let sc = |i| F16::from(1.0 + (i % 7) as f32 / 8.0).0.to_le_bytes();
+    for &(k, n, m, side, mode, x_bf16, y_bf16, turned) in &[
+        (128usize, 512usize, 1u64, 0u32, 2u8 | 16, true, true, true),
+        (512, 512, 4, 0, 7 | 16, true, false, true),
+        (512, 512, 12, 2, 8 | 16, true, true, true),
+        (128, 512, 4, 0, 3, false, false, true),
+        (128, 512, 1, 0, 2, false, false, false),
+        (512, 512, 8, 0, 8 | 16, false, false, false),
+        (512, 512, 24, 0, 0, false, false, true),
+        (512, 512, 24, 0, 0, true, true, true),
+        (1024, 512, 52, 0, 0, false, false, true),
+        (1024, 512, 64, 0, 6 | 16, true, true, true),
+        (512, 512, 64, 2, 7, false, false, true),
+        (1024, 2048, 65, 0, 8 | 16, true, false, true),
+        (512, 2048, 128, 2, 8 | 16, false, true, true),
+        (512, 512, 128, 0, 3, true, true, true),
+        (256, 2048, 192, 0, 1, false, false, true),
     ] {
+        let form = if turned { rot } else { plain };
         let entries: Vec<u8> = (0..n * k / 2).map(|_| (rng.word() & 0xFF) as u8).collect();
         let mut bytes = trellis::packed(k, n, side, &entries);
-        let scales = (0..k + n).flat_map(|i| F16::from(1.0 + (i % 7) as f32 / 8.0).0.to_le_bytes());
-        bytes.extend(scales);
-        let w = (
-            Tensor::f32(vec![n, k], tr_form.unpack_all(&bytes)),
-            Weight::Packed(tr_form, bytes),
-        );
+        if turned {
+            bytes.extend((0..k + n).flat_map(sc));
+        }
+        let u = Tensor::f32(vec![n, k], form.unpack_all(&bytes));
+        let w = (u, Weight::Packed(form, bytes));
         let sh = (k as u64, n as u64, m, mode, x_bf16, y_bf16);
-        dense_parity(&settings, &platform, tr_form, w, sh, None, &mut rng);
+        dense_parity(&settings, &platform, form, w, sh, None, &mut rng);
     }
 }
