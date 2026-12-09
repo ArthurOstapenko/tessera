@@ -209,7 +209,8 @@ fn split_source(k: &IntelSplit) -> Source {
 
 fn split_needs(_: &IntelSplit) -> Needs {
     Needs {
-        group_bytes: 2 * BLOCK * 4,
+        // One 128-column block of sub-group partials, `red[8][128]`.
+        group_bytes: 8 * BLOCK * 4,
         group_threads: THREADS,
         compiler: true,
         lacks: INTEL_LACKS,
@@ -261,7 +262,7 @@ fn split_load(k: &IntelSplit, _: usize) -> Option<Load> {
         reads,
         written: (4 * k.stripes * k.n) as f64,
         flight: 1024.0,
-        group_bytes: (2 * BLOCK * 4) as f64,
+        group_bytes: (8 * BLOCK * 4) as f64,
         ..Load::default()
     })
 }
@@ -304,7 +305,8 @@ fn red_source(k: &IntelRed) -> Source {
 
 fn red_needs(_: &IntelRed) -> Needs {
     Needs {
-        group_bytes: BLOCK * 4,
+        // Each sub-group owns a 128-column block, so no shared memory.
+        group_bytes: 0,
         group_threads: THREADS,
         compiler: true,
         lacks: INTEL_LACKS,
@@ -312,8 +314,13 @@ fn red_needs(_: &IntelRed) -> Needs {
     }
 }
 
+/// Column blocks one reduce group covers, one per sub-group.
+fn red_blocks(n: usize) -> usize {
+    (n / BLOCK).div_ceil(THREADS / 16)
+}
+
 fn red_shape(k: &IntelRed) -> Shape {
-    Shape::grid((k.n / BLOCK, 1), THREADS)
+    Shape::grid((red_blocks(k.n), 1), THREADS)
 }
 
 fn red_accepts(_: &IntelRed, input: usize, form: &dyn Stored) -> bool {
@@ -344,13 +351,13 @@ fn red_load(k: &IntelRed, _: usize) -> Option<Load> {
         reads.push((4 * k.n) as f64);
     }
     Some(Load {
-        threads: (k.n / BLOCK) * THREADS,
+        threads: red_blocks(k.n) * THREADS,
         group: THREADS,
         trips: k.stripes as f64,
         reads,
         written: ((if k.y_bf16 { 2 } else { 4 }) * k.n) as f64,
         flight: 1024.0,
-        group_bytes: (BLOCK * 4) as f64,
+        group_bytes: 0.0,
         ..Load::default()
     })
 }

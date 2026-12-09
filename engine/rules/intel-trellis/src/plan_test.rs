@@ -437,6 +437,28 @@ fn dense_tile_read_gates() {
 }
 
 #[test]
+fn dense_split_keeps_registers() {
+    let (text, entry) = dense_meta_stripes(8, 0, 1, 8, 1);
+    assert_eq!(entry, "intel_trellis_k8_b0_r1_s8_d2");
+    assert!(text.contains("mix_wht128_reg("));
+    assert!(text.contains("local float red[8][128];"));
+    assert!(text.contains("intel_sub_group_block_read"));
+    let arm = text
+        .split("kernel void INTEL_TRELLIS_ENTRY(")
+        .nth(1)
+        .unwrap();
+    let arm = arm
+        .split("kernel void INTEL_TRELLIS_ENTRY_RED(")
+        .next()
+        .unwrap();
+    assert!(!arm.contains("sa["), "no activation SLM");
+    assert_eq!(arm.matches("barrier(").count(), 1, "one barrier");
+    let at = text.find("kernel void INTEL_TRELLIS_ENTRY_RED(").unwrap();
+    let red = text[at..].split("\n#else").next().unwrap();
+    assert!(!red.contains("barrier(") && !red.contains("sm["), "no SLM");
+}
+
+#[test]
 fn mix_sources_carry_markers() {
     assert!(crate::MIX.contains("kernel void intel_trellis_mix("));
     assert!(crate::MIX.contains("tweight(win >> stsh"));

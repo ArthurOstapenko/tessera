@@ -2860,6 +2860,7 @@ version = "0.1.0"
 dependencies = [
  "tessera-device",
  "tessera-graph",
+ "tessera-intel-trellis",
  "tessera-linear",
  "tessera-lower",
  "tessera-mem",

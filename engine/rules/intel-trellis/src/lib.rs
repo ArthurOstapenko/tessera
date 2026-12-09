@@ -10,6 +10,9 @@ mod prefill;
 mod prefill_num_test;
 mod tune;
 
+#[cfg(any(test, feature = "testutil"))]
+pub mod testutil;
+
 use tessera_device::Backend;
 use tessera_mem::trellis::{MUL1_F16_BOOK, parse_form_half};
 
