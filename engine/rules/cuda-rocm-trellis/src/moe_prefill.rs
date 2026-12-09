@@ -59,6 +59,7 @@ tessera_registry::knob_table! {
     min_rows_per_expert = 0, knob 0..=1024;
     down_swizzle = 0, knob 0..=16;
     mx8_f16 = 0, knob 0..=1;
+    min_rows_per_expert = 8, chip "sm_120";
     min_rows_per_expert = 8, chip "sm_121";
     down_swizzle = 1, chip "sm_121";
     ordered_max_mb = 8, chip "sm_121";
