@@ -1,6 +1,7 @@
 //! Decode and split-K reduction for picked trellis experts on Metal.
 
-use crate::trellis_metal::{BLOCK, DEC_SMEM, GUESS, THREADS, fixed};
+use crate::trellis_metal::{BLOCK, DEC_SMEM, EPI_BIAS, GUESS, THREADS, fixed};
+use crate::trellis_tensor::ROWS as TX_ROWS;
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Coded;
@@ -294,4 +295,163 @@ pub(crate) fn split_way(
         Draft::new(sk, sk_reads, splits * site.rows * site.n),
         Draft::new(red, red_reads, site.rows * site.n),
     ]
+}
+
+/// Deterministic split-K reduction, output rotation, and epilogue on Metal.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "trellis_reduce",
+    sizes = [self.shape[0], self.shape[1], self.splits],
+    work = self.shape[0] * self.shape[1] * self.splits,
+    guess = GUESS,
+    accepts = reduce_accepts,
+    emits = crate::f32_only,
+    needs = Needs::metal(THREADS, 0),
+    order = Order::PerConfig,
+    source = fixed("tm_reduce"),
+    launches = reduce_launches,
+    load = reduce_load,
+    load_key = tessera_lower::load_key((self.shape, self.splits, self.turned, self.scaled, self.epi)),
+)]
+pub(crate) struct MetalReduce {
+    pub(crate) shape: [usize; 2],
+    pub(crate) splits: usize,
+    pub(crate) turned: bool,
+    pub(crate) scaled: bool,
+    pub(crate) epi: u32,
+}
+
+fn reduce_accepts(_: &MetalReduce, _: usize, form: &dyn Stored) -> bool {
+    form.name() == "f32"
+}
+
+fn reduce_load(r: &MetalReduce, _: usize) -> Option<Load> {
+    let [m, n] = r.shape;
+    let mut reads = vec![(4 * r.splits * m * n) as f64];
+    if r.scaled {
+        reads.push((4 * n) as f64);
+    }
+    if (r.epi & EPI_BIAS) != 0 {
+        reads.push((4 * n) as f64);
+    }
+    Some(Load {
+        threads: (n / BLOCK) * THREADS,
+        group: THREADS,
+        trips: r.splits as f64,
+        reads,
+        written: (4 * m * n) as f64,
+        flight: 512.0,
+        ..Load::default()
+    })
+}
+
+fn reduce_launches(r: &MetalReduce, step: &Step) -> Vec<Launch> {
+    let [m, n] = r.shape;
+    let svh = if r.scaled { step.read(1) } else { step.read(0) };
+    let bias = if (r.epi & EPI_BIAS) != 0 {
+        step.read(1 + usize::from(r.scaled))
+    } else {
+        step.read(0)
+    };
+    let mask = usize::from(r.turned) | (usize::from(r.scaled) << 1) | ((r.epi as usize) << 2);
+    let args = vec![
+        step.read(0),
+        svh,
+        step.out(),
+        Arg::count(m),
+        Arg::count(n),
+        Arg::count(r.splits),
+        Arg::count(mask),
+        bias,
+    ];
+    let shape = Shape::Grid {
+        across: n / BLOCK,
+        down: 1,
+        threads: THREADS,
+    };
+    vec![Launch { args, shape }]
+}
+
+/// Hoisted half4 input transform for decode and prefill.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = if self.swiz { "trellis_turn_in_swiz" } else { "trellis_turn_in" },
+    sizes = [self.shape[0], self.shape[1]],
+    work = self.shape[0] * self.shape[1],
+    guess = GUESS,
+    accepts = turn_in_accepts,
+    emits = crate::f32_only,
+    needs = Needs::metal(turn_in_threads(self.shape[0], self.swiz), 0),
+    order = Order::PerConfig,
+    source = fixed(if self.swiz { "tm_turn_in_swiz" } else { "tm_turn_in_pf" }),
+    launches = turn_in_launches,
+    load = turn_in_load,
+    load_key = tessera_lower::load_key((self.shape, self.turned, self.swiz, self.pad)),
+)]
+pub(crate) struct MetalTurnIn {
+    pub(crate) shape: [usize; 2],
+    pub(crate) turned: bool,
+    pub(crate) swiz: bool,
+    pub(crate) pad: bool,
+}
+
+fn turn_in_accepts(_: &MetalTurnIn, _: usize, form: &dyn Stored) -> bool {
+    form.name() == "f32"
+}
+
+fn turn_in_threads(m: usize, swiz: bool) -> usize {
+    if swiz {
+        (m * 32).clamp(32, THREADS)
+    } else {
+        THREADS
+    }
+}
+
+fn turn_in_rows(t: &MetalTurnIn) -> usize {
+    let m = t.shape[0];
+    if t.pad {
+        m.next_multiple_of(TX_ROWS)
+    } else {
+        m
+    }
+}
+
+fn turn_in_load(t: &MetalTurnIn, _: usize) -> Option<Load> {
+    let [m, k] = t.shape;
+    let m_out = turn_in_rows(t);
+    let th = turn_in_threads(m, t.swiz);
+    let mut reads = vec![(4 * m * k) as f64];
+    if t.turned {
+        reads.push((4 * k) as f64);
+    }
+    Some(Load {
+        threads: (k / BLOCK) * m_out.div_ceil(8) * th,
+        group: th,
+        trips: 1.0,
+        reads,
+        written: (2 * m_out * k) as f64,
+        flight: 512.0,
+        ..Load::default()
+    })
+}
+
+fn turn_in_launches(t: &MetalTurnIn, step: &Step) -> Vec<Launch> {
+    let [m, k] = t.shape;
+    let suh = if t.turned { step.read(1) } else { step.read(0) };
+    let flags = usize::from(t.turned) | (usize::from(t.pad) << 1);
+    vec![Launch {
+        args: vec![
+            step.read(0),
+            suh,
+            step.out(),
+            Arg::count(m),
+            Arg::count(k),
+            Arg::count(flags),
+        ],
+        shape: Shape::Grid {
+            across: k / BLOCK,
+            down: turn_in_rows(t).div_ceil(8),
+            threads: turn_in_threads(m, t.swiz),
+        },
+    }]
 }

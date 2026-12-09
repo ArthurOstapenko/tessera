@@ -143,7 +143,7 @@ TM_PICKTX_KERNEL(tm_picktx_pmul1xf16_t, TM_BOOK_PMUL1X_F16)
 
 #define TM_DENSETX_KERNEL(NAME, BOOK)                                                            \
     kernel void NAME(TM_ARGS) {                                                                  \
-        (void)suh; (void)ks; (void)book;                                                         \
+        (void)suh; (void)ks; (void)book; (void)bias;                                             \
         uint ob = tg.x, r0 = tg.y * TM_TX_ROWS;                                                  \
         if (ob >= (n >> 7u) || r0 >= m) return;                                                  \
         threadgroup union {                                                                      \

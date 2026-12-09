@@ -1,3 +1,72 @@
+// Accumulates a tile into `acc` via 8x8 MMA.
+template <uint K, uint BOOK, uint TM, bool INDEXED, typename E, uint XS_S, uint WS_S>
+static inline void tm_pf_accum(
+    device const float *x, device const float *su, TmWalk walk, TmWordMap wm,
+    uint k, uint r0, uint nr, uint repeat, bool turned, uint simd, uint lane, uint wr0,
+    threadgroup E *wown, threadgroup E xs[TM * 8u][XS_S], threadgroup const uint *row_ids,
+    thread simdgroup_float8x8 acc[TM][2]) {
+    constexpr uint tw = 8u * K;
+    uint wr1 = wr0 + WS_S, wr8 = wr0 + 8u * WS_S, wr9 = wr8 + WS_S;
+
+    for (uint tm = 0u; tm < TM; tm++) {
+        acc[tm][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        acc[tm][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    device const uchar *gb = walk.at;
+    for (uint b = 0u; b < walk.blocks; b++) {
+        if (b > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        tm_pf_stage<TM, INDEXED, E, XS_S>(
+            x, su, k, b, r0, nr, repeat, turned, simd, 8u, lane, xs, row_ids);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        device const uint *tiles = (device const uint *)gb;
+        uint raw = (K == 4u || lane < tw) ? tiles[simd * tw + lane] : 0u;
+        for (uint u = 0u; u < 8u; u++) {
+            uint next = (u + 1u < 8u && (K == 4u || lane < tw))
+                            ? tiles[((u + 1u) * 8u + simd) * tw + lane] : 0u;
+            half4 wa, wb;
+            tm_decode_tile<K, BOOK>(raw, wm, wa, wb);
+            raw = next;
+            wown[wr0] = E(wa.x); wown[wr1] = E(wa.y); wown[wr8] = E(wa.z); wown[wr9] = E(wa.w);
+            wown[wr0 + 8u] = E(wb.x); wown[wr1 + 8u] = E(wb.y);
+            wown[wr8 + 8u] = E(wb.z); wown[wr9 + 8u] = E(wb.w);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint k8 = 0u; k8 < 16u; k8 += 8u) {
+                simdgroup_matrix<E, 8, 8> tb0, tb1;
+                simdgroup_load(tb0, wown + k8 * WS_S, WS_S);
+                simdgroup_load(tb1, wown + k8 * WS_S + 8u, WS_S);
+                for (uint tm = 0u; tm < TM; tm++) {
+                    simdgroup_matrix<E, 8, 8> ta;
+                    simdgroup_load(ta, &xs[tm * 8u][u * 16u + k8], XS_S);
+                    simdgroup_multiply_accumulate(acc[tm][0], ta, tb0, acc[tm][0]);
+                    simdgroup_multiply_accumulate(acc[tm][1], ta, tb1, acc[tm][1]);
+                }
+            }
+        }
+        gb += walk.stride;
+    }
+}
+
+// Accumulates contiguous or indexed rows via 8x8 MMA.
+template <uint K, uint BOOK, uint TM, bool INDEXED>
+static inline void tm_pf_tile(
+    device const float *x, device const float *su, TmWalk walk, TmWordMap wm,
+    uint k, uint r0, uint nr, uint repeat, bool turned, uint simd, uint lane, uint wr0,
+    threadgroup float *wown, threadgroup float xs[TM * 8u][TM_XS_STRIDE],
+    threadgroup const uint *row_ids) {
+    simdgroup_float8x8 acc[TM][2];
+    tm_pf_accum<K, BOOK, TM, INDEXED, float, TM_XS_STRIDE, TM_WS_STRIDE>(
+        x, su, walk, wm, k, r0, nr, repeat, turned, simd, lane, wr0, wown, xs, row_ids, acc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint tm = 0u; tm < TM; tm++) {
+        simdgroup_store(acc[tm][0], &xs[tm * 8u][simd * 16u], TM_XS_STRIDE);
+        simdgroup_store(acc[tm][1], &xs[tm * 8u][simd * 16u + 8u], TM_XS_STRIDE);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
 // Picked matrix slice for output `ob` and split `p`.
 template <uint K>
 static inline TmWalk tm_picked_walk_sk(
