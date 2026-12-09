@@ -32,11 +32,16 @@ impl DecodeKnobs {
             pf_min_blocks: tune.pf_min_blocks().map(|v| v as u32),
         }
     }
-    pub(crate) fn defs(self, entry: &str, bm: Option<usize>) -> Vec<(&'static str, usize)> {
+    pub(crate) fn defs(
+        self,
+        entry: &str,
+        bm: Option<usize>,
+        spec_k2: bool,
+    ) -> Vec<(&'static str, usize)> {
         let mut out = Vec::new();
         if let Some(bm) = bm {
             if let Some(mb) = self.pf_min_blocks {
-                let (def, cap) = pf_blk(entry, bm);
+                let (def, cap) = pf_blk(entry, bm, spec_k2);
                 out.push((def, mb.min(cap) as usize));
             }
             return out;
@@ -73,8 +78,8 @@ impl DecodeKnobs {
     }
 }
 
-pub(crate) fn pf_blk(entry: &str, bm: usize) -> (&'static str, u32) {
-    if entry.ends_with("_gen") {
+pub(crate) fn pf_blk(entry: &str, bm: usize, spec_k2: bool) -> (&'static str, u32) {
+    if entry.ends_with("_gen") && !spec_k2 {
         ("DTR_GEN_BLK", 2)
     } else if bm == 8 {
         ("DTR_T1_BLK", 4)

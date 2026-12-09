@@ -841,11 +841,11 @@ static __device__ __forceinline__ bool ptr_pf_start(
     return true;
 }
 
-template <u32 K, u32 BOOK, u32 NT, bool TURNED>
+template <u32 K, u32 BOOK, u32 NT, bool TURNED, typename S = dtr_smem>
 static __device__ __forceinline__ void ptr_pf_body(
     const trellis::x_t* x, const u8* w, const u8* mat, const float* su, const float* sv,
     const trellis::o_t* extra, trellis::y_t* out, u32 n, u32 k, u32 repeat, u32 post, float cap,
-    u32 raw, u32 ob, u32 nr, dtr_smem& sm, u32 sm_rids[32]) {
+    u32 raw, u32 ob, u32 nr, S& sm, u32 sm_rids[32]) {
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
     float acc[NT][4];
     mma_tile<K, BOOK, NT, TURNED>(x, w, mat, TURNED ? (su + u64(raw) * k) : nullptr, 0u, k >> 7u,
@@ -950,16 +950,26 @@ static __device__ void ptr_pf_pmcgx_go(
         trellis::by_book<ptr_pf_run<NT>::at>(ek, book, x, w, mat, su, sv, extra, out, n, k,   \
                                              repeat, turned, post, cap, raw, ob, nr, sm, r);  \
     }
-#define PTR_PF_K2_GEN(NAME, NT)                                                               \
+#if MMA_K2_SPEC
+#define PTR_PF_K2_GEN(NAME, NT, BLK, SM)                                                      \
+    extern "C" __global__ __launch_bounds__(DTR_THREADS, BLK) void NAME(PTR_PF_ARGS) {        \
+        (void)bits; (void)book; (void)turned; __shared__ SM sm; __shared__ u32 r[32];         \
+        u32 ob, raw, nr, ek; const u8* mat;                                                   \
+        if (!ptr_pf_start<NT>(w, meta, out, rows, n, k, count, first, MMA_K2_BITS, ob, raw,   \
+                              nr, ek, mat, r)) return;                                        \
+        ptr_pf_body<MMA_K2_BITS, MMA_K2_BOOK, NT, MMA_K2_TURNED != 0>(                        \
+            x, w, mat, su, sv, extra, out, n, k, repeat, post, cap, raw, ob, nr, sm, r);      \
+    }
+#else
+#define PTR_PF_K2_GEN(NAME, NT, BLK, SM)                                                      \
     extern "C" __global__ __launch_bounds__(DTR_THREADS, DTR_GEN_BLK) void NAME(PTR_PF_ARGS) {\
         __shared__ dtr_smem sm; __shared__ u32 r[32]; u32 ob, raw, nr, ek; const u8* mat;     \
         if (!ptr_pf_start<NT>(w, meta, out, rows, n, k, count, first, bits, ob, raw, nr, ek,  \
                               mat, r)) return;                                                \
-        trellis::by_book<ptr_pf_run<NT>::at, true, false>(ek, book, x, w, mat, su, sv, extra, out, n,   \
-                                                k, repeat, turned, post, cap, raw, ob, nr,    \
-                                                sm, r);                                       \
+        trellis::by_book<ptr_pf_run<NT>::at, true, false>(ek, book, x, w, mat, su, sv, extra, \
+            out, n, k, repeat, turned, post, cap, raw, ob, nr, sm, r);                        \
     }
-
+#endif
 #if !defined(MMA_ONLY_KIND) || MMA_ONLY_KIND == 3
 #if defined(MMA_ONLY_BOOK) && MMA_ONLY_BOOK == 4
 PTR_PF_BOOK(MMA_NAME3(ptr_pf, MMA_ONLY_NT, MMA_NAME3(_k, MMA_ONLY_K, _pmul1x)), MMA_ONLY_K2, trellis::BOOK_PMUL1X, MMA_ONLY_NT, MMA_NAME3(DTR_T, MMA_ONLY_NT, _BLK))
@@ -967,26 +977,16 @@ PTR_PF_BOOK(MMA_NAME3(ptr_pf, MMA_ONLY_NT, MMA_NAME3(_k, MMA_ONLY_K, _pmul1x)), 
 PTR_PF_BOOK(MMA_NAME3(ptr_pf, MMA_ONLY_NT, MMA_NAME3(_k, MMA_ONLY_K, _mcg)), MMA_ONLY_K2, trellis::BOOK_MCG, MMA_ONLY_NT, MMA_NAME3(DTR_T, MMA_ONLY_NT, _BLK))
 #elif !defined(MMA_ONLY_K2_GEN)
 #define PTR_PF_BOOK3(K, K2, BOOK) PTR_PF_BOOK(ptr_pf1_k##K##_mul1, K2, BOOK, 1u, DTR_T1_BLK) PTR_PF_BOOK(ptr_pf2_k##K##_mul1, K2, BOOK, 2u, DTR_T2_BLK) PTR_PF_BOOK(ptr_pf4_k##K##_mul1, K2, BOOK, 4u, DTR_T4_BLK)
-PTR_PF_FAST(ptr_pf1_t, 6u, 1u, DTR_T1_BLK)
-PTR_PF_FAST(ptr_pf2_t, 6u, 2u, DTR_T2_BLK)
-PTR_PF_FAST(ptr_pf4_t, 6u, 4u, DTR_T4_BLK)
-PTR_PF_FAST(ptr_pf1_k4_t, 8u, 1u, DTR_T1_BLK)
-PTR_PF_FAST(ptr_pf2_k4_t, 8u, 2u, DTR_T2_BLK)
-PTR_PF_FAST(ptr_pf4_k4_t, 8u, 4u, DTR_T4_BLK)
-PTR_PF_BOOK3(2, 4u, trellis::BOOK_MUL1)
-PTR_PF_BOOK3(3, 6u, trellis::BOOK_MUL1)
-PTR_PF_BOOK3(4, 8u, trellis::BOOK_MUL1)
+PTR_PF_FAST(ptr_pf1_t, 6u, 1u, DTR_T1_BLK) PTR_PF_FAST(ptr_pf2_t, 6u, 2u, DTR_T2_BLK) PTR_PF_FAST(ptr_pf4_t, 6u, 4u, DTR_T4_BLK)
+PTR_PF_FAST(ptr_pf1_k4_t, 8u, 1u, DTR_T1_BLK) PTR_PF_FAST(ptr_pf2_k4_t, 8u, 2u, DTR_T2_BLK) PTR_PF_FAST(ptr_pf4_k4_t, 8u, 4u, DTR_T4_BLK)
+PTR_PF_BOOK3(2, 4u, trellis::BOOK_MUL1) PTR_PF_BOOK3(3, 6u, trellis::BOOK_MUL1) PTR_PF_BOOK3(4, 8u, trellis::BOOK_MUL1)
 #undef PTR_PF_BOOK3
-PTR_PF_PMCGX(ptr_pf1_pmcgx_t, 1u, DTR_T1_BLK)
-PTR_PF_PMCGX(ptr_pf2_pmcgx_t, 2u, DTR_T2_BLK)
-PTR_PF_PMCGX(ptr_pf4_pmcgx_t, 4u, DTR_T4_BLK)
-PTR_PF_GEN(ptr_pf1_gen, 1u)
-PTR_PF_GEN(ptr_pf2_gen, 2u)
-PTR_PF_GEN(ptr_pf4_gen, 4u)
+PTR_PF_PMCGX(ptr_pf1_pmcgx_t, 1u, DTR_T1_BLK) PTR_PF_PMCGX(ptr_pf2_pmcgx_t, 2u, DTR_T2_BLK) PTR_PF_PMCGX(ptr_pf4_pmcgx_t, 4u, DTR_T4_BLK)
+PTR_PF_GEN(ptr_pf1_gen, 1u) PTR_PF_GEN(ptr_pf2_gen, 2u) PTR_PF_GEN(ptr_pf4_gen, 4u)
 #else
-PTR_PF_K2_GEN(ptr_pf1_k2_gen, 1u)
-PTR_PF_K2_GEN(ptr_pf2_k2_gen, 2u)
-PTR_PF_K2_GEN(ptr_pf4_k2_gen, 4u)
+PTR_PF_K2_GEN(ptr_pf1_k2_gen, 1u, DTR_T1_BLK, dtr_db1_smem)
+PTR_PF_K2_GEN(ptr_pf2_k2_gen, 2u, DTR_T2_BLK, dtr_db2_smem)
+PTR_PF_K2_GEN(ptr_pf4_k2_gen, 4u, DTR_T4_BLK, dtr_smem)
 #endif
 #endif
 #endif // !PTR_ONLY_SPLIT

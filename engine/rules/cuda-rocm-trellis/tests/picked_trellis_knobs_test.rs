@@ -440,3 +440,50 @@ fn picked_mix_no_rows() {
     let miss_chip = lower_mix(&["picked_trellis:pre_bm=128,rows=64..64,chip=sm_121"]);
     assert_eq!(miss_chip, base, "chip miss: {miss_chip}");
 }
+
+#[test]
+fn picked_k2_pf_spec() {
+    let plat = cuda_platform();
+    let g = picked_trellis([128, 8, 2304, 1152], true, true, 0);
+    for (rows, entry, blk, smem) in [
+        (8u64, "ptr_pf1_k2_gen", "DTR_T1_BLK 4", 14_464usize),
+        (64, "ptr_pf2_k2_gen", "DTR_T2_BLK 3", 14_464),
+        (192, "ptr_pf4_k2_gen", "DTR_T4_BLK 2", 16_512),
+    ] {
+        let dev = dev_with(plat.clone(), "trellis_k1p5_pmcgx", false, "pf_min_blocks=4")
+            .with_compute(Compute::Bf16)
+            .without("picked_trellis_prefill");
+        let plan = low(&g, rows, &dev);
+        let pf = plan
+            .steps
+            .iter()
+            .find(|s| s.rule == "picked_trellis" && s.kernel.name() != "picked_trellis_group")
+            .unwrap();
+        assert_eq!(entry_of(pf), entry);
+        assert_eq!(pf.kernel.needs().group_bytes, smem);
+        let pre = preamble(pf);
+        for d in [
+            "#define MMA_K2_BOOK 2",
+            "#define MMA_K2_BITS 3",
+            "#define MMA_K2_TURNED 1",
+            "#define MMA_K2_SPLIT 0",
+            &format!("#define {blk}"),
+        ] {
+            assert!(pre.contains(d), "{entry}: missing {d}");
+        }
+    }
+    let dev = dev_with(plat, "trellis_mix_pmul1x_f16", false, "pf_min_blocks=4")
+        .with_compute(Compute::Bf16)
+        .without("picked_trellis_prefill");
+    let plan = low(&g, 8, &dev);
+    let pf = plan
+        .steps
+        .iter()
+        .find(|s| s.rule == "picked_trellis" && s.kernel.name() != "picked_trellis_group")
+        .unwrap();
+    assert_eq!(entry_of(pf), "ptr_pf1_k2_gen");
+    assert_eq!(pf.kernel.needs().group_bytes, 16_512);
+    let pre = preamble(pf);
+    assert!(!pre.contains("MMA_K2_BOOK"));
+    assert!(pre.contains("#define DTR_GEN_BLK 2"));
+}

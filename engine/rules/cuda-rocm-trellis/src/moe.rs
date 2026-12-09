@@ -1,5 +1,6 @@
 //! CUDA picked trellis matmul for MoE experts.
 
+use super::mma::is_k2_spec;
 use super::moe_decode::{CodedChain, MixSite, match_mix, walk_chain};
 use super::moe_split::{
     DecodeKnobs, apply_decode_trip, book_k_entry, propose_split, single_book_only,
@@ -107,13 +108,22 @@ fn entry_name(k: &PickedTrellis) -> &'static str {
 
 fn picked_source(k: &PickedTrellis) -> Source {
     let entry = entry_name(k);
-    let mut defs = k.dk.defs(entry, k.bm);
+    let spec_k2 = k.bm.is_some() && is_k2_spec(k.bits, k.book);
+    let mut defs = k.dk.defs(entry, k.bm, spec_k2);
     if k.bits == 9 {
         defs.push(("TRELLIS_K4P5", 1));
     }
     defs.push(("MMA_ONLY_KIND", if k.bm.is_some() { 3 } else { 2 }));
     if is_k2_form(k.bits, k.book) {
         defs.push(("MMA_ONLY_K2_GEN", 1));
+        if spec_k2 {
+            defs.extend([
+                ("MMA_K2_BOOK", k.book as usize),
+                ("MMA_K2_BITS", k.bits as usize),
+                ("MMA_K2_TURNED", usize::from(k.site.turned)),
+                ("MMA_K2_SPLIT", 0),
+            ]);
+        }
     }
     single_book_only(&mut defs, &k.site, k.bits, k.book);
     if let Some(bm) = k.bm {
@@ -176,9 +186,21 @@ pub(crate) fn picked_needs(grouped: bool) -> Needs {
     }
 }
 
+fn pf_smem_bytes(k: &PickedTrellis) -> usize {
+    if k.bits == 9 {
+        PF_SMEM + 1024
+    } else if k.bm.is_some_and(|bm| bm < 32) && is_k2_spec(k.bits, k.book) {
+        (2048 + 2 * 256 * k.bits as usize) * 4 + 128
+    } else {
+        PF_SMEM
+    }
+}
+
 fn picked_width_needs(k: &PickedTrellis) -> Needs {
     let mut need = picked_needs(k.bm.is_some());
-    if k.bits == 9 {
+    if k.bm.is_some() {
+        need.group_bytes = pf_smem_bytes(k);
+    } else if k.bits == 9 {
         need.group_bytes += 1024;
     }
     need
@@ -200,7 +222,7 @@ fn load(k: &PickedTrellis, _: usize) -> Option<Load> {
         load.reads[3] = (4 * tiles * s.k) as f64;
         load.reads[4] = (4 * tiles * s.n) as f64;
     }
-    load.group_bytes = PF_SMEM as f64;
+    load.group_bytes = pf_smem_bytes(k) as f64;
     load.trip.bf16_flops = (2 * bm * BLOCK * BLOCK / THREADS) as f64;
     if s.turned {
         load.trip.float = (bm * BLOCK * 8 / THREADS) as f64;
