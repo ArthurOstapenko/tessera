@@ -112,6 +112,7 @@ enum PickKind {
             self.kind,
             self.warps,
             self.rn,
+            self.rm,
             self.min_blocks,
             self.evict,
         ),
@@ -136,6 +137,7 @@ struct CudaPickedBf16 {
     kind: PickKind,
     warps: usize,
     rn: usize,
+    rm: usize,
     min_blocks: usize,
     evict: Option<usize>,
 }
@@ -163,7 +165,7 @@ fn dec_shape(k: &CudaPickedBf16) -> Shape {
     let down = if k.kind == PickKind::Mix {
         k.rows / k.topk
     } else {
-        k.rows
+        k.rows.div_ceil(k.rm)
     };
     Shape::grid((k.n.div_ceil(k.warps * k.rn), down), k.warps * 32)
 }
@@ -177,6 +179,7 @@ fn dec_source(k: &CudaPickedBf16) -> Source {
     let mut defs = vec![
         ("PBF16_DEC_WARPS", k.warps),
         ("PBF16_DEC_RN", k.rn),
+        ("PBF16_DEC_RM", k.rm),
         ("PBF16_DEC_MIN_BLK", k.min_blocks),
         ("PBF16_DEC_X_BF16", usize::from(k.x_bf16)),
         ("PBF16_DEC_Y_BF16", usize::from(k.y_bf16)),
@@ -207,6 +210,9 @@ fn dec_launches(k: &CudaPickedBf16, step: &Step) -> Vec<Launch> {
     };
     let counts = [k.n, k.k, k.count, k.stride, k.offset, span, k.first];
     args.extend(counts.into_iter().map(Arg::count));
+    if k.kind == PickKind::Plain {
+        args.push(Arg::count(k.rows));
+    }
     vec![Launch {
         args,
         shape: dec_shape(k),
@@ -281,6 +287,17 @@ fn match_pick(tree: &Tree, at: T) -> Option<(sites::Matmul, sites::Picked, bool,
     Some((site, pick, x_bf16, w_mxfp8))
 }
 
+fn batch_rm(w_mxfp8: bool, kind: PickKind, repeat: usize, rows: usize, n: usize) -> usize {
+    let ok =
+        !w_mxfp8 && kind == PickKind::Plain && repeat == 1 && (2..=16).contains(&rows) && n >= 1024;
+    match (ok, rows) {
+        (false, _) => 1,
+        (true, 1..=2) => 2,
+        (true, 3..=4) => 4,
+        (true, _) => 8,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn make_draft(
     tree: &Tree,
@@ -306,8 +323,9 @@ fn make_draft(
         return None;
     }
     let over_cap = site.m > max_rows;
+    let rm = batch_rm(w_mxfp8, kind, pick.repeat, site.m, site.n);
     let warps = tune.warps().unwrap_or(if w_mxfp8 { 8 } else { 4 });
-    let rn = tune.rn().unwrap_or(if w_mxfp8 { 1 } else { 2 });
+    let rn = tune.rn().unwrap_or(if w_mxfp8 || rm > 1 { 1 } else { 2 });
     u32::try_from(site.n.div_ceil(warps * rn)).ok()?;
     let dec = CudaPickedBf16 {
         rows: site.m,
@@ -327,6 +345,7 @@ fn make_draft(
         kind,
         warps,
         rn,
+        rm,
         min_blocks: tune.min_blocks(),
         evict: if w_mxfp8 { tune.evict() } else { None },
     };
@@ -463,3 +482,6 @@ fn propose_picked_bf16(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 }
 
 cuda_rule!("cuda_picked_bf16", propose_picked_bf16);
+
+#[cfg(test)]
+mod batch_test;

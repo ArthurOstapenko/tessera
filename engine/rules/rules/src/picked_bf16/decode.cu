@@ -11,6 +11,9 @@ using namespace tessera;
 #ifndef PBF16_DEC_RN
 #define PBF16_DEC_RN 1u
 #endif
+#ifndef PBF16_DEC_RM
+#define PBF16_DEC_RM 1u
+#endif
 #ifndef PBF16_DEC_MIN_BLK
 #define PBF16_DEC_MIN_BLK 4
 #endif
@@ -314,15 +317,113 @@ mix_store:
     }
 }
 
+template <bool X_BF16, bool Y_BF16, u32 RN, u32 RM>
+TESSERA_FN void pbf16_dec_batch_run(const u8* __restrict__ x, const u8* __restrict__ w0,
+                                    const u32* __restrict__ ids, u8* __restrict__ out, u32 n,
+                                    u32 k, u32 count, u32 stride, u32 offset, u32 rows,
+                                    u32 first) {
+    u32 warp = threadIdx.x >> 5u;
+    u32 lane = threadIdx.x & 31u;
+    u32 c0 = (blockIdx.x * PBF16_DEC_WARPS + warp) * RN;
+    if (c0 >= n) return;
+    u32 r0 = blockIdx.y * RM;
+    if (r0 >= rows) return;
+    u32 m_here = min(RM, rows - r0);
+    u32 raw0 = ids[r0];
+    bool same = true;
+    for (u32 m = 1u; m < m_here; m++) {
+        if (ids[r0 + m] != raw0) same = false;
+    }
+    if (same) {
+        if (raw0 < first || (raw0 - first) >= count) {
+            if (lane == 0u) {
+                for (u32 m = 0u; m < m_here; m++) {
+#pragma unroll
+                    for (u32 r = 0u; r < RN; r++)
+                        if (c0 + r < n) pbf16_store_y<Y_BF16>(out, u64(r0 + m) * n + c0 + r, 0.0f);
+                }
+            }
+            return;
+        }
+        u64 base_row = u64(raw0 - first) * u64(stride) + u64(offset) + u64(c0);
+        u64 row_bytes = u64(k) * 2ull;
+        float g0[RN][RM], g1[RN][RM];
+#pragma unroll
+        for (u32 r = 0u; r < RN; r++) {
+#pragma unroll
+            for (u32 m = 0u; m < RM; m++) g0[r][m] = g1[r][m] = 0.0f;
+        }
+        for (u32 i = lane << 3u; i < k; i += 256u) {
+            u64 blk_off = u64(i) * 2ull;
+            uint4 wg[RN];
+#pragma unroll
+            for (u32 r = 0u; r < RN; r++)
+                if (c0 + r < n) wg[r] = *reinterpret_cast<const uint4*>(w0 + (base_row + r) * row_bytes + blk_off);
+#pragma unroll
+            for (u32 m = 0u; m < RM; m++) {
+                if (m < m_here) {
+                    float xv[8];
+                    pbf16_load_x8<X_BF16>(x, u64(r0 + m) * u64(k) + i, xv);
+#pragma unroll
+                    for (u32 r = 0u; r < RN; r++)
+                        if (c0 + r < n) pbf16_fma8(g0[r][m], g1[r][m], xv, wg[r]);
+                }
+            }
+        }
+#pragma unroll
+        for (u32 m = 0u; m < RM; m++) {
+            if (m < m_here) {
+#pragma unroll
+                for (u32 r = 0u; r < RN; r++) {
+                    if (c0 + r < n) {
+                        float gs = pbf16_warp_sum(g0[r][m] + g1[r][m]);
+                        if (lane == 0u) pbf16_store_y<Y_BF16>(out, u64(r0 + m) * n + c0 + r, gs);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    for (u32 m = 0u; m < m_here; m++) {
+        u32 row = r0 + m, raw = ids[row];
+        if (raw < first || (raw - first) >= count) {
+            if (lane == 0u) {
+#pragma unroll
+                for (u32 r = 0u; r < RN; r++)
+                    if (c0 + r < n) pbf16_store_y<Y_BF16>(out, u64(row) * n + c0 + r, 0.0f);
+            }
+            continue;
+        }
+        u64 base_row = u64(raw - first) * u64(stride) + u64(offset) + u64(c0);
+        float g0[RN], g1[RN], u0[RN], u1[RN];
+        pbf16_accum_k<X_BF16, false, false, RN>(x, u64(row) * u64(k), w0, nullptr, base_row, c0, n,
+                                                k, lane, nullptr, g0, g1, u0, u1);
+#pragma unroll
+        for (u32 r = 0u; r < RN; r++) {
+            if (c0 + r < n) {
+                float gs = pbf16_warp_sum(g0[r] + g1[r]);
+                if (lane == 0u) pbf16_store_y<Y_BF16>(out, u64(row) * n + c0 + r, gs);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 extern "C" __global__ __launch_bounds__(PBF16_DEC_THREADS, PBF16_DEC_MIN_BLK) void
 cuda_picked_bf16_dec(const u8* __restrict__ x, const u8* __restrict__ w,
                      const u32* __restrict__ ids, u8* __restrict__ out, u32 n, u32 k, u32 count,
-                     u32 stride, u32 offset, u32 repeat, u32 first) {
-    pbf16_dec_run<PBF16_DEC_X_BF16 != 0, PBF16_DEC_Y_BF16 != 0, PBF16_DEC_W_MXFP8 != 0, false,
-                  PBF16_DEC_RN>(x, w, nullptr, ids, out, n, k, count, stride, offset, repeat,
-                                first);
+                     u32 stride, u32 offset, u32 repeat, u32 first, u32 rows) {
+    if constexpr (PBF16_DEC_RM > 1u && PBF16_DEC_W_MXFP8 == 0) {
+        (void)repeat;
+        pbf16_dec_batch_run<PBF16_DEC_X_BF16 != 0, PBF16_DEC_Y_BF16 != 0, PBF16_DEC_RN,
+                            PBF16_DEC_RM>(x, w, ids, out, n, k, count, stride, offset, rows, first);
+    } else {
+        (void)rows;
+        pbf16_dec_run<PBF16_DEC_X_BF16 != 0, PBF16_DEC_Y_BF16 != 0, PBF16_DEC_W_MXFP8 != 0, false,
+                      PBF16_DEC_RN>(x, w, nullptr, ids, out, n, k, count, stride, offset, repeat,
+                                    first);
+    }
 }
 
 extern "C" __global__ __launch_bounds__(PBF16_DEC_THREADS, PBF16_DEC_MIN_BLK) void
