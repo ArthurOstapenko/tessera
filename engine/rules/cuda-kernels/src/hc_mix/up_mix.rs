@@ -255,6 +255,7 @@ fn check_named(tree: &Tree, at: T, want: &Want, rocm: bool) -> Option<Vec<Draft>
         outputs: [mix],
         values: [],
         counts: [],
+        taps: [],
         compute,
     } = Named::find(tree, at, want)?;
     let &hidden = tree.node(mix).shape.last()?;

@@ -340,6 +340,7 @@ fn propose_down_inject(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         outputs: [down, inject],
         values: [s1_dn, s1_inj, s2_inj],
         counts: [],
+        taps: [],
         ..
     } = tessera_composites::Named::find(tree, at, &DOWN_INJECT)?;
     let [rows, n_dn, k] = gemv_sizes(tree, x, w_dn, down)?;

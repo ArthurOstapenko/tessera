@@ -10,8 +10,8 @@ use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, fill, max_abs_diff, weights_with};
 use tessera_trace::{
-    Act, Composite, DType, Dim, DimExpr, EntryKind, Linear, Model, PathSeg, Port, Role, TensorType,
-    Vector, Weights,
+    Act, DType, Dim, DimExpr, EntryKind, Linear, Model, PathSeg, Port, Role, TensorType, Vector,
+    Weights,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -19,8 +19,6 @@ enum Variant {
     Normal,
     BadExpand,
     SplitRates,
-    ExpandBias,
-    CrossRegion,
 }
 
 fn kda_graph(k: u64, n_fa: u64, heads: u64, hd: u64, var: Variant) -> Graph {
@@ -44,47 +42,37 @@ fn kda_graph(k: u64, n_fa: u64, heads: u64, hd: u64, var: Variant) -> Graph {
         lin("w_b", k, heads),
     );
     let (dt_bias, a_log) = (vec_w("dt_bias", n), vec_w("a_log", heads));
-    let fa = h.matmul(&w_fa);
-    let fb_mm = if var == Variant::CrossRegion {
-        m.composite(Composite::Attention, || [fa.matmul(&w_fb)])[0].clone()
-    } else {
-        fa.matmul(&w_fb)
-    };
-    let fb = if var == Variant::ExpandBias {
-        fb_mm.add(
-            &dt_bias
-                .stored()
-                .reshape(vec![1u64.into(), n.into()])
-                .expand(0, Rows),
-        )
-    } else {
-        fb_mm.add_vector(&dt_bias)
-    };
-    let (sh, ax) = if var == Variant::BadExpand {
-        (vec![1u64.into(), heads.into()], 0)
-    } else {
-        (vec![heads.into(), 1u64.into()], 1)
-    };
-    let a_exp = a_log
-        .stored()
-        .act(Act::Exp)
-        .reshape(sh)
-        .expand(ax, hd)
-        .reshape(vec![n.into()]);
-    let raw_decay = fb.mul(&a_exp).act(Act::Sigmoid).scale(-5.0);
-    let dsh = vec![Rows.into(), heads.into(), hd.into()];
-    let (decay, rate) = if var == Variant::SplitRates {
-        let rate = h.matmul(&w_b).act(Act::Sigmoid);
-        (raw_decay.reshape(dsh), rate)
-    } else {
-        let decay = raw_decay.reshape(dsh);
-        let rmm = if var == Variant::CrossRegion {
-            m.composite(Composite::Attention, || [h.matmul(&w_b)])[0].clone()
-        } else {
-            h.matmul(&w_b)
-        };
-        (decay, rmm.act(Act::Sigmoid))
-    };
+    let (f_b, bias, a) = (w_fb.stored(), dt_bias.stored(), a_log.stored());
+    let ports = [
+        ("x", &h),
+        ("f_a", w_fa.stored()),
+        ("f_b", f_b),
+        ("dt_bias", bias),
+        ("a_log", a),
+        ("b", w_b.stored()),
+    ];
+    let [decay, rate] = m.named("kda_ab", &ports, ["decay", "rate"], || {
+        let fa = h.matmul(&w_fa);
+        let ports = [("x", &fa), ("f_b", f_b), ("dt_bias", bias), ("a_log", a)];
+        let [scaled] = m.tapped("kda_decay", &ports, ["decay"], || {
+            let fb = fa.matmul(&w_fb).add_vector(&dt_bias);
+            let (sh, ax) = if var == Variant::BadExpand {
+                (vec![1u64.into(), heads.into()], 0)
+            } else {
+                (vec![heads.into(), 1u64.into()], 1)
+            };
+            let exp = a.act(Act::Exp);
+            let a_exp = exp.reshape(sh).expand(ax, hd).reshape(vec![n.into()]);
+            let scaled = fb.mul(&a_exp).act(Act::Sigmoid).scale(-5.0);
+            (
+                [scaled.clone()],
+                vec![("scale", scaled)],
+                vec![("exp", exp)],
+            )
+        });
+        let decay = scaled.reshape(vec![Rows.into(), heads.into(), hd.into()]);
+        ([decay, h.matmul(&w_b).act(Act::Sigmoid)], vec![])
+    });
     let out = decay.add(
         &rate
             .reshape(vec![Rows.into(), heads.into(), 1u64.into()])
@@ -163,7 +151,7 @@ fn kda_ab_parity() {
     check_parity(&g_small, Pins::all(BF16_FORM), 1, 5e-2, 1e-5, true);
     check_parity(&g_small, Pins::all(BF16_FORM), 8, 5e-2, 2e-3, true);
 
-    // Offline CUDA checks: expand, split rates, regions, knobs, views.
+    // Offline CUDA checks: expand, split rates, knobs.
     let mut cuda = Platform::host(Limits::assumed());
     (cuda.backend, cuda.arch) = ("cuda".into(), "sm_121a".into());
     let dev = Device::default().on(cuda).pinned(Pins::all(BF16_FORM));
@@ -175,7 +163,6 @@ fn kda_ab_parity() {
     let fav = dev.clone().favoring("cuda_kda_ab");
     assert_eq!(pair(&sm(Variant::BadExpand), 1, &dev), (0, 0));
     assert_eq!(pair(&sm(Variant::SplitRates), 1, &fav), (1, 1));
-    assert_eq!(pair(&sm(Variant::CrossRegion), 1, &fav), (0, 0));
     let (mut off_ab, mut bad_kb) = (dev.clone(), dev.clone());
     off_ab.knobs.parse("cuda_kda_ab:max_rows=0").unwrap();
     assert_eq!(pair(&g_small, 1, &off_ab), (0, 1));
@@ -183,8 +170,6 @@ fn kda_ab_parity() {
         bad_kb.knobs.parse(s).unwrap();
     }
     assert_eq!(pair(&g_small, 1, &bad_kb), (0, 0));
-    let conv_dev = dev.pinned(bf_pins.clone().pin("*bias*", F32_FORM));
-    assert_eq!(pair(&sm(Variant::ExpandBias), 2, &conv_dev), (0, 0));
 
     // Cancellation against dt_bias verifies F32 matmul accumulation.
     let g_c = kda_graph(128, 16, 1, 16, Variant::Normal);

@@ -3,7 +3,8 @@
 pub mod gate_norm;
 pub mod resid_gate;
 
-use tessera_graph::{Graph, NodeId, Number, Region, body_hash, value};
+use tessera_graph::{Graph, NodeId, Number, Region, body_hash, tap, value};
+use tessera_lower::form::Load;
 use tessera_lower::rule::{Declines, gather};
 use tessera_lower::{Compute, T, Tree};
 
@@ -21,7 +22,7 @@ pub struct Want {
     pub values: &'static [&'static str],
     /// Integer values, read from an op's count.
     pub counts: &'static [&'static str],
-    /// Inside nodes a rule may read.
+    /// Inside nodes, read as a `Tap`.
     pub taps: &'static [&'static str],
     /// Each `body_hash` the rule is verified against.
     pub bodies: &'static [u64],
@@ -111,9 +112,18 @@ want! {
 const FLOAT: (&str, fn(Number) -> Option<f32>) = ("float", Number::float);
 const COUNT: (&str, fn(Number) -> Option<u64>) = ("count", Number::count);
 
+/// A rule's view of one tapped inside node.
+#[derive(Clone, Debug)]
+pub struct Tap {
+    /// How its elements are stored.
+    pub form: &'static dyn Load,
+    /// Each axis at the plan's largest size.
+    pub shape: Vec<usize>,
+}
+
 /// A named composite met at its last output.
 #[derive(Clone, Debug)]
-pub struct Named<const I: usize, const O: usize, const V: usize, const C: usize> {
+pub struct Named<const I: usize, const O: usize, const V: usize, const C: usize, const P: usize> {
     /// One node per wanted input, in the want's order.
     pub inputs: [T; I],
     /// One node per wanted output, in the want's order.
@@ -122,6 +132,8 @@ pub struct Named<const I: usize, const O: usize, const V: usize, const C: usize>
     pub values: [f32; V],
     /// One count per wanted count, in the want's order.
     pub counts: [u64; C],
+    /// One view per wanted tap, in the want's order.
+    pub taps: [Tap; P],
     /// The precision all its nodes share, if one.
     pub compute: Option<Compute>,
 }
@@ -141,7 +153,9 @@ fn sized<X, const N: usize>(want: &Want, kind: &str, found: Vec<X>) -> [X; N] {
     found.try_into().unwrap_or_else(lost)
 }
 
-impl<const I: usize, const O: usize, const V: usize, const C: usize> Named<I, O, V, C> {
+impl<const I: usize, const O: usize, const V: usize, const C: usize, const P: usize>
+    Named<I, O, V, C, P>
+{
     /// The composite `want` names, met at `at`.
     pub fn find(tree: &Tree, at: T, want: &Want) -> Option<Self> {
         let regions = tree.regions_at(at).iter().map(|&i| &tree.g.regions[i]);
@@ -165,14 +179,38 @@ impl<const I: usize, const O: usize, const V: usize, const C: usize> Named<I, O,
         let values = want.values.iter().map(|n| must(want.read(at, n, FLOAT)));
         let counts = want.counts.iter().map(|n| must(want.read(at, n, COUNT)));
         let (values, counts): (Vec<f32>, Vec<u64>) = (values.collect(), counts.collect());
+        let mut taps = Vec::new();
+        for name in want.taps {
+            let t = tree.of(must(tap(tree.g, region, name)))?;
+            let node = tree.node(t);
+            taps.push(Tap {
+                form: node.form,
+                shape: node.shape.clone(),
+            });
+        }
         Some(Self {
             inputs: sized(want, "inputs", inputs?),
             outputs: sized(want, "outputs", outputs?),
             values: sized(want, "values", values),
             counts: sized(want, "counts", counts),
+            taps: sized(want, "taps", taps),
             compute: compute_in(tree, region),
         })
     }
+}
+
+/// The anchor of the one `want` inside `outer` at `at`.
+pub fn nested(tree: &Tree, at: T, outer: &Want, want: &Want) -> Option<T> {
+    let named = |r: &&Region, name: &str| r.named.as_ref().is_some_and(|n| n.name == name);
+    let mut regions = tree.regions_at(at).iter().map(|&i| &tree.g.regions[i]);
+    let outer = regions.find(|r| named(r, outer.name))?;
+    let inside = tree.g.regions.iter();
+    let mut inside =
+        inside.filter(|r| outer.start <= r.start && r.end <= outer.end && named(r, want.name));
+    let (one, None) = (inside.next()?, inside.next()) else {
+        return None;
+    };
+    tree.anchor(one)
 }
 
 /// Why no region of `graphs` meets `want`, if none does.

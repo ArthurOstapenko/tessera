@@ -2,10 +2,10 @@
 
 use crate::plan_target;
 use tessera_device::{Backend, cuda_rule, needs};
-use tessera_graph::{Act, Op, Order, Stage, View};
+use tessera_graph::Order;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain, writable};
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Read, Shape, Step, T, Term, Tree, load_key,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Read, Shape, Step, T, Tree, load_key,
 };
 
 const SRC: &str = include_str!("kda_ab.cu");
@@ -294,98 +294,6 @@ fn bfa_load(k: &KdaBfa, _: usize) -> Option<Load> {
     })
 }
 
-fn same_regions(tree: &Tree, a: T, b: T) -> bool {
-    let (na, nb) = (tree.node(a).from.0, tree.node(b).from.0);
-    tree.g
-        .regions
-        .iter()
-        .all(|r| (na >= r.start.0 && na < r.end.0) == (nb >= r.start.0 && nb < r.end.0))
-}
-
-fn peel_views(tree: &Tree, mut cur: T, at: T) -> Option<(T, Vec<T>)> {
-    let mut chain = Vec::new();
-    while !tree.leaf(cur)
-        && matches!(
-            tree.node(cur).term,
-            Term::Op(Op::View(View::Expand { .. } | View::Reshape(_)))
-        )
-    {
-        same_regions(tree, cur, at).then_some(())?;
-        chain.push(cur);
-        cur = tree.node(cur).args[0];
-    }
-    Some((cur, chain))
-}
-
-/// Peels form-preserving leading row broadcasts off a length-`n` vector.
-fn peel_row_vec(tree: &Tree, start: T, at: T, rows: usize, n: usize) -> Option<T> {
-    let (cur, chain) = peel_views(tree, start, at)?;
-    (tree.elements(cur) == n).then_some(())?;
-    let base_form = plain(tree.node(cur).form).name();
-    let mut outer = 1usize;
-    for &v in chain.iter().rev() {
-        let node = tree.node(v);
-        (node.form.name() == base_form).then_some(())?;
-        if let Term::Op(Op::View(View::Expand { axis, .. })) = node.term {
-            let (src, ax) = (&tree.node(node.args[0]).shape, axis as usize);
-            let after: usize = src.get(ax + 1..)?.iter().product();
-            (*src.get(ax)? == 1 && after == n).then_some(())?;
-            outer = outer.checked_mul(node.shape[ax])?;
-        }
-    }
-    (outer == 1 || outer == rows).then_some(cur)
-}
-
-/// Peels form-preserving `Exp(a_log)` broadcasts to `[rows, heads * head_dim]`.
-fn match_a_exp(
-    tree: &Tree,
-    start: T,
-    at: T,
-    rows: usize,
-    n: usize,
-) -> Option<(T, usize, bool, bool)> {
-    let (cur, chain) = peel_views(tree, start, at)?;
-    let exp_node = tree.node(cur);
-    (same_regions(tree, cur, at) && exp_node.term == Term::Stage(Stage::Act(Act::Exp)))
-        .then_some(())?;
-    let (exp_bf16, exp_form, heads) = (
-        is_bf16(exp_node.form)?,
-        exp_node.form.name(),
-        tree.elements(cur),
-    );
-    (heads > 0 && n.is_multiple_of(heads)).then_some(())?;
-    let (mut outer, mut inner) = (1usize, 1usize);
-    for &v in chain.iter().rev() {
-        let node = tree.node(v);
-        (node.form.name() == exp_form).then_some(())?;
-        if let Term::Op(Op::View(View::Expand { axis, .. })) = node.term {
-            let (src, ax) = (&tree.node(node.args[0]).shape, axis as usize);
-            (*src.get(ax)? == 1).then_some(())?;
-            let (before, after): (usize, usize) =
-                (src[..ax].iter().product(), src[ax + 1..].iter().product());
-            if after == 1 && before == outer.checked_mul(heads)? && inner == 1 {
-                inner = node.shape[ax];
-            } else if after == heads.checked_mul(inner)? {
-                outer = outer.checked_mul(node.shape[ax])?;
-            } else {
-                return None;
-            }
-        }
-    }
-    (heads.checked_mul(inner)? == n && (outer == 1 || outer == rows)).then_some(())?;
-    let (mut a_log, mut sub) = (exp_node.args[0], Vec::new());
-    while !tree.leaf(a_log) && matches!(tree.node(a_log).term, Term::Op(Op::View(View::Reshape(_))))
-    {
-        same_regions(tree, a_log, at).then_some(())?;
-        sub.push(a_log);
-        a_log = tree.node(a_log).args[0];
-    }
-    let af = plain(tree.node(a_log).form);
-    let same = sub.iter().all(|&v| tree.node(v).form.name() == af.name());
-    (tree.elements(a_log) == heads && same).then_some(())?;
-    Some((a_log, inner, is_bf16(af)?, exp_bf16))
-}
-
 pub(crate) fn check_decay_bounds(m: usize, n: usize, k: usize, hd: usize, w: usize) -> Option<()> {
     (m > 0 && n > 0 && k > 0 && hd > 0 && w > 0 && n.is_multiple_of(hd)).then_some(())?;
     let (gx, gy) = (n.div_ceil(w * 8), m.div_ceil(decay_rm(m)));
@@ -416,49 +324,54 @@ fn leaf_w(tree: &Tree, w: T) -> Option<(bool, usize, usize)> {
     (n > 0 && k > 0 && k.is_multiple_of(if w_mxfp8 { 32 } else { 8 })).then_some((w_mxfp8, n, k))
 }
 
-fn matmul_of(tree: &Tree, t: T, at: T) -> Option<(T, T, bool)> {
-    let n = tree.node(t);
-    (!tree.root(t) && same_regions(tree, t, at) && n.term == Term::Op(Op::Matmul)).then_some(())?;
-    let [x, w] = n.args[..] else { return None };
-    Some((x, w, is_bf16(n.form)?))
+tessera_composites::want! {
+    const DECAY = "cuda_kda_decay" reads "kda_decay" {
+        inputs: ["x", "f_b", "dt_bias", "a_log"],
+        outputs: ["decay"],
+        values: ["scale"],
+        taps: ["exp"],
+        bodies: [0xd6f7_ed21_028f_cafc],
+    }
 }
 
-fn stage_args<'a>(tree: &'a Tree<'_>, t: T, at: T, want: Stage) -> Option<&'a [T]> {
-    let n = tree.node(t);
-    let ok = !tree.root(t) && same_regions(tree, t, at) && n.term == Term::Stage(want);
-    (ok && is_bf16(n.form).is_some()).then_some(&n.args[..])
+tessera_composites::want! {
+    const AB = "cuda_kda_ab" reads "kda_ab" {
+        inputs: ["x", "f_a", "f_b", "dt_bias", "a_log", "b"],
+        outputs: ["decay", "rate"],
+        values: [],
+        bodies: [0x000b_f6cb_b22b_b9e1],
+    }
 }
 
 struct DecayMatch {
     reads: [T; 4],
-    mat: T,
     kernel: KdaDecay,
 }
 
-fn match_decay_pair(
-    tree: &Tree,
-    at: T,
-    out_bf16: bool,
-    scale: f32,
-    add_t: T,
-    exp_raw: T,
-) -> Option<DecayMatch> {
-    let [a0, a1] = *stage_args(tree, add_t, at, Stage::Add)? else {
-        return None;
-    };
-    let (mat, bias_raw) = match (&tree.node(a0).term, &tree.node(a1).term) {
-        (Term::Op(Op::Matmul), _) => (a0, a1),
-        (_, Term::Op(Op::Matmul)) => (a1, a0),
-        _ => return None,
-    };
-    let (f_a, w_fb, _) = matmul_of(tree, mat, at)?;
+fn match_decay(tree: &Tree, at: T) -> Option<DecayMatch> {
+    let tessera_composites::Named {
+        inputs: reads,
+        outputs: [_],
+        values: [scale],
+        counts: [],
+        taps: [exp],
+        compute: _,
+    } = tessera_composites::Named::find(tree, at, &DECAY)?;
+    let [x, w_fb, dt_bias, a_log] = reads;
+    let out_bf16 = scale
+        .is_finite()
+        .then(|| is_bf16(writable(tree.node(at).form)))??;
     let (w_mxfp8, n, k) = leaf_w(tree, w_fb)?;
-    let (x_bf16, total_x) = (is_bf16(tree.node(f_a).form)?, tree.elements(f_a));
+    let (x_bf16, total_x) = (is_bf16(tree.node(x).form)?, tree.elements(x));
     let m = total_x.checked_div(k)?;
     (m > 0 && total_x == m * k && tree.elements(at) == m.checked_mul(n)?).then_some(())?;
-    let dt_bias = peel_row_vec(tree, bias_raw, at, m, n)?;
+    let heads: usize = exp.shape.iter().product();
+    let sized = heads > 0 && n.is_multiple_of(heads);
+    (sized && tree.elements(dt_bias) == n && tree.elements(a_log) == heads).then_some(())?;
+    let head_dim = n / heads;
     let bias_bf16 = is_bf16(plain(tree.node(dt_bias).form))?;
-    let (a_log, head_dim, alog_bf16, exp_bf16) = match_a_exp(tree, exp_raw, at, m, n)?;
+    let alog_bf16 = is_bf16(plain(tree.node(a_log).form))?;
+    let exp_bf16 = is_bf16(exp.form)?;
     let tune = DecayTune::at(&tree.knobs, plan_target(tree, m));
     let (warps, min_blocks) = (tune.warps(), tune.min_blocks());
     (m <= tune.max_rows() && warps * 32 * min_blocks <= sm_threads(&tree.chip)).then_some(())?;
@@ -479,32 +392,7 @@ fn match_decay_pair(
         warps,
         min_blocks,
     };
-    Some(DecayMatch {
-        reads: [f_a, w_fb, dt_bias, a_log],
-        mat,
-        kernel,
-    })
-}
-
-fn match_decay(tree: &Tree, at: T) -> Option<DecayMatch> {
-    let at_node = tree.node(at);
-    let Term::Stage(Stage::Scale(scale)) = at_node.term else {
-        return None;
-    };
-    let out_bf16 = scale
-        .is_finite()
-        .then(|| is_bf16(writable(at_node.form)))??;
-    let [sig_t] = at_node.args[..] else {
-        return None;
-    };
-    let [mul_t] = *stage_args(tree, sig_t, at, Stage::Act(Act::Sigmoid))? else {
-        return None;
-    };
-    let [m0, m1] = *stage_args(tree, mul_t, at, Stage::Mul)? else {
-        return None;
-    };
-    match_decay_pair(tree, at, out_bf16, scale, m0, m1)
-        .or_else(|| match_decay_pair(tree, at, out_bf16, scale, m1, m0))
+    Some(DecayMatch { reads, kernel })
 }
 
 fn propose_decay(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -512,50 +400,17 @@ fn propose_decay(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     Some(vec![Draft::new(d.kernel, d.reads, d.kernel.m * d.kernel.n)])
 }
 
-/// Follows a single unshared reshape alias under `limit`.
-fn follow_reshape(tree: &Tree, t: T, limit: T) -> T {
-    let mut found = None;
-    for u in ((t.0 + 1)..limit.0)
-        .map(T)
-        .filter(|&u| tree.node(u).args.contains(&t))
-    {
-        let n = tree.node(u);
-        let ok = found.is_none()
-            && matches!(n.term, Term::Op(Op::View(View::Reshape(_))))
-            && n.args.len() == 1
-            && n.form.name() == tree.node(t).form.name()
-            && tree.elements(u) == tree.elements(t);
-        if !ok {
-            return t;
-        }
-        found = Some(u);
-    }
-    found.unwrap_or(t)
-}
-
-/// Whether `u` is a matching sibling rate on `h`.
-fn is_rate_on(tree: &Tree, u: T, h: T, w_form: &str, k: usize) -> bool {
-    let n = tree.node(u);
-    let (Term::Stage(Stage::Act(Act::Sigmoid)), [mat]) = (&n.term, &n.args[..]) else {
-        return false;
-    };
-    let Some((mx, mw, _)) = matmul_of(tree, *mat, u) else {
-        return false;
-    };
-    mx == h
-        && tree.leaf(mw)
-        && tree.node(mw).form.name() == w_form
-        && matches!(tree.node(mw).shape[..], [rows, wk] if rows > 0 && wk == k)
-}
-
 fn propose_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (Term::Stage(Stage::Act(Act::Sigmoid)), [mat_b]) =
-        (&tree.node(at).term, &tree.node(at).args[..])
-    else {
-        return None;
-    };
+    let tessera_composites::Named {
+        inputs: [h, w_fa, _, _, _, w_b],
+        outputs: [decay_out, _],
+        values: [],
+        counts: [],
+        taps: [],
+        compute,
+    } = tessera_composites::Named::find(tree, at, &AB)?;
+    compute?;
     let rate_bf16 = is_bf16(writable(tree.node(at).form))?;
-    let (h, w_b, _) = matmul_of(tree, *mat_b, at)?;
     let (w_mxfp8, n_b, k) = leaf_w(tree, w_b)?;
     let w_form = tree.node(w_b).form.name();
     let (x_bf16, rows) = (
@@ -579,28 +434,14 @@ fn propose_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         && tree.elements(h) == rows.checked_mul(k)?
         && tree.elements(at) == rows.checked_mul(n_b)?;
     ok.then_some(())?;
-    let want_c = tree.compute_at(*mat_b);
-    let (decay_out, mut d, w_fa, n_fa, fa_bf16) = ((h.0 + 1)..at.0).rev().map(T).find_map(|t| {
-        let d = match_decay(tree, t)?;
-        let m_ok = d.kernel.m == rows;
-        (m_ok && tree.compute_at(d.mat) == want_c).then_some(())?;
-        let fa_t = d.reads[0];
-        let (fa_x, w_fa, fa_bf16) = matmul_of(tree, fa_t, at)?;
-        let (_, n_fa, fa_k) = leaf_w(tree, w_fa)?;
-        let fa_ok = tree.compute_at(fa_t) == want_c
-            && fa_x == h
-            && tree.node(w_fa).form.name() == w_form
-            && n_fa == d.kernel.k
-            && fa_k == k;
-        fa_ok.then_some(())?;
-        let out_t = follow_reshape(tree, t, at);
-        let reg_ok = same_regions(tree, t, at) && same_regions(tree, out_t, at);
-        let live = tree.outputs.iter().any(|(o, _)| *o == t || *o == out_t);
-        let used = ((out_t.0 + 1)..at.0).any(|u| tree.node(T(u)).args.contains(&out_t));
-        let twin = ((t.0 + 1)..at.0)
-            .any(|u| same_regions(tree, T(u), at) && is_rate_on(tree, T(u), h, w_form, k));
-        (reg_ok && !live && !used && !twin).then_some((out_t, d, w_fa, n_fa, fa_bf16))
-    })?;
+    let mut d = match_decay(tree, tessera_composites::nested(tree, at, &AB, &DECAY)?)?;
+    let fa_bf16 = is_bf16(tree.node(d.reads[0]).form)?;
+    let (_, n_fa, fa_k) = leaf_w(tree, w_fa)?;
+    let fa_ok = d.kernel.m == rows
+        && tree.node(w_fa).form.name() == w_form
+        && n_fa == d.kernel.k
+        && fa_k == k;
+    fa_ok.then_some(())?;
     check_bfa_bounds(rows, n_fa, n_b, k)?;
     let flags = (u32::from(rate_bf16) * KB_RATE_BF16) | (u32::from(fa_bf16) * KB_R_FA);
     let bfa = KdaBfa {

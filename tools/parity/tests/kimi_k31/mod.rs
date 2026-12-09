@@ -1,10 +1,11 @@
 //! Kimi-K3.1-Pro parity suite.
 
+mod composite_test;
 mod extra_test;
 
 use tessera_models::kimi_k31::{Config, RotatedMoe, program, stepper};
 use tessera_parity::{Spec, Stepper, suite};
-use tessera_trace::Composite::{Attention, Layer, Mlp, Model, Moe};
+use tessera_trace::Composite::{Attention, Layer, Mlp, Model, Moe, Named};
 use tessera_trace::Graph;
 
 fn small() -> Graph {
@@ -29,6 +30,7 @@ const SPEC: Spec = Spec {
         (Attention, 93),
         (Mlp, 1),
         (Moe, 92),
+        (Named, 138),
         (Layer, 93),
         (Model, 1),
     ],

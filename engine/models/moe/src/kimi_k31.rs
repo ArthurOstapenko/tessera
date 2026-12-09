@@ -21,6 +21,10 @@ const INDEX_DIM: DimName = DimName::named("IndexDim");
 const INDEX_KEEP: DimName = DimName::named("IndexKeep");
 const WINDOW: DimName = DimName::named("Window");
 const KDA_HIST: DimName = DimName::named("KdaHist");
+/// The `f_a` projection with both KDA gates.
+const KDA_AB: &str = "kda_ab";
+/// The `f_b` projection with the vector-decay gate.
+const KDA_DECAY: &str = "kda_decay";
 const L2_EPS: f32 = 1e-6;
 
 /// Token mixer kind per layer.
@@ -414,6 +418,46 @@ impl Pass<'_> {
         v.mix(cand_axis, &probs).rms_norm(out_norm, self.c.eps)
     }
 
+    /// The decay and rate gates of one KDA layer.
+    fn kda_gates(&self, w: &Kda, h: &Tensor) -> [Tensor; 2] {
+        let (m, c) = (self.m, self.c);
+        let (f_b, dt_bias, a_log) = (w.f_b.stored(), w.dt_bias.stored(), w.a_log.stored());
+        let ports = [
+            ("x", h),
+            ("f_a", w.f_a.stored()),
+            ("f_b", f_b),
+            ("dt_bias", dt_bias),
+            ("a_log", a_log),
+            ("b", w.b.stored()),
+        ];
+        m.named(KDA_AB, &ports, ["decay", "rate"], || {
+            let low = h.matmul(&w.f_a);
+            let ports = [
+                ("x", &low),
+                ("f_b", f_b),
+                ("dt_bias", dt_bias),
+                ("a_log", a_log),
+            ];
+            let [scaled] = m.tapped(KDA_DECAY, &ports, ["decay"], || {
+                let fb = low.matmul(&w.f_b).add_vector(&w.dt_bias);
+                let exp = a_log.act(Act::Exp);
+                let a_exp = exp
+                    .reshape(vec![Heads.into(), 1u64.into()])
+                    .expand(1, HeadDim)
+                    .reshape(vec![Heads * HeadDim]);
+                let scaled = fb.mul(&a_exp).act(Act::Sigmoid).scale(c.gate_lower_bound);
+                (
+                    [scaled.clone()],
+                    vec![("scale", scaled)],
+                    vec![("exp", exp)],
+                )
+            });
+            let decay = scaled.reshape(self.lead([Heads.into(), HeadDim.into()]));
+            let rate = h.matmul(&w.b).act(Act::Sigmoid);
+            ([decay, rate], vec![])
+        })
+    }
+
     fn kda(&self, l: usize, w: &Kda, h: &Tensor) -> Tensor {
         let (m, c) = (self.m, self.c);
         let step_cache = self.step.as_ref().map(|(slots, caches)| match &caches[l] {
@@ -437,20 +481,7 @@ impl Pass<'_> {
         let width = c.stack.head_dim as f32;
         let q = q.rms(L2_EPS / width);
         let k = k.rms(L2_EPS / width).scale(width.sqrt().recip());
-        let fb = h.matmul(&w.f_a).matmul(&w.f_b).add_vector(&w.dt_bias);
-        let a_exp = w
-            .a_log
-            .stored()
-            .act(Act::Exp)
-            .reshape(vec![Heads.into(), 1u64.into()])
-            .expand(1, HeadDim)
-            .reshape(vec![Heads * HeadDim]);
-        let decay = fb
-            .mul(&a_exp)
-            .act(Act::Sigmoid)
-            .scale(c.gate_lower_bound)
-            .reshape(self.lead([Heads.into(), HeadDim.into()]));
-        let rate = h.matmul(&w.b).act(Act::Sigmoid);
+        let [decay, rate] = self.kda_gates(w, h);
         let out = match step_cache {
             Some((_, state, ids)) => {
                 m.delta_rows(width.recip(), state, [&q, &k, &v], [&decay, &rate], ids)

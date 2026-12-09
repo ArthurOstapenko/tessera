@@ -33,7 +33,7 @@ pub use numerics::{Math, Numerics, Order, sums_ranks};
 pub use overlay::{GraphOverlay, apply_overlays};
 pub use own::{own_rows, own_rows_attn};
 pub use parts::Parts;
-pub use regions::{Number, body_hash, cut, cut_region, name_region, value};
+pub use regions::{Number, body_hash, cut, cut_region, name_region, tap, value};
 pub use scalar::{Bf16, E2M1, E4M3, E8M0, F16};
 pub use shard::{
     MoeShard, Sharded, Shares, Whole, adopt_split, coalesce_moe_sums, shard, shard_aligned,
