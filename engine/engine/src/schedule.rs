@@ -34,6 +34,8 @@ pub struct Seq {
     sink: Sink,
     /// Tokens fed: the prompt, then each answer token.
     fed: usize,
+    /// Prompt tokens already cached when this sequence was admitted.
+    start_pos: usize,
     /// Prompt length in tokens, before any generated tokens.
     prompt_len: usize,
     /// End of the prompt or of history replayed after pauses.
@@ -615,6 +617,7 @@ impl<'a> Batch<'a> {
             seq.history = tokens[..skip].to_vec();
             seq.pending = tokens[skip..].iter().copied().collect();
             seq.fed = skip;
+            seq.start_pos = skip;
             seq.marks = self.plan_marks(&tokens, skip, &seq.request);
             self.coalesce_cuts[ad.slot as usize].clear();
             self.engine
@@ -642,6 +645,7 @@ impl<'a> Batch<'a> {
                 request,
                 sink,
                 fed: skip,
+                start_pos: skip,
                 made: 0,
                 next: Allowed::Any,
                 edits: Vec::new(),

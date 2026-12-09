@@ -392,6 +392,43 @@ fn sampled_tail_split() {
     assert_eq!(run_sampled(&mut batch, &q3), 456);
 }
 
+/// Short continuations skip the tail split in one pass.
+#[test]
+fn warm_skips_tail_split() {
+    let (t_graph, d_graph) = stateful_pair(2, 1400);
+    let (tw, dw, settings) = (
+        weights(&t_graph, &mut Noise(183)),
+        weights(&d_graph, &mut Noise(193)),
+        host_settings(),
+    );
+    let mut te = open_engine(&t_graph, &tw, 1400, &paged_recipe(false), &settings);
+    let mut dr = open_drafter(&d_graph, &dw, 1400, 4, 0, &settings);
+    let mut batch = BatchDFlash::new(&mut te, &mut dr)
+        .unwrap()
+        .with_prefill_chunk(1024);
+    batch.reuse();
+    let run = |b: &mut BatchDFlash<'_>, n: usize| {
+        let toks: Vec<u32> = (0..n).map(|i| ((i % 7) + 1) as u32).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        b.submit(req(&toks, 1), Box::new(move |ev| tx.send(ev).is_ok()));
+        let mut steps = 0usize;
+        while b.step().unwrap() {
+            steps += 1;
+        }
+        let kept = rx.try_iter().find_map(|e| match e {
+            tessera_engine::Event::Kept(k) => Some(k),
+            _ => None,
+        });
+        (kept.unwrap_or(0), steps)
+    };
+    let (k1, s1) = run(&mut batch, 600);
+    let (k2, s2) = run(&mut batch, 700);
+    let (k3, s3) = run(&mut batch, 780);
+    let (k4, s4) = run(&mut batch, 1300);
+    assert_eq!((k1, k2, k3, k4), (0, 600, 700, 780));
+    assert_eq!((s2 + 1, s3, s4), (s1, s2, s1));
+}
+
 #[test]
 fn batch_dflash_knobs() {
     let (t_graph, d_graph) = toy_pair(32, None);

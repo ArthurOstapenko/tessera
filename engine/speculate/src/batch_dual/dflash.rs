@@ -19,7 +19,7 @@ use tessera_engine_hooks::Sink;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
     EXACT_TAIL_SPLIT, Error, ExactAdopt, GumbelKey, Hooks, Request, Row, SlotSnaps, TapsBuf,
-    TapsIn, TokenLogprob, VerifyRows,
+    TapsIn, TokenLogprob, VerifyRows, prompt_tail_split,
 };
 use tessera_speculate_core::adaptive::{BatchAdaptive, ModeTokens, SlotRates};
 use tessera_speculate_core::guided::GuidedSeq;
@@ -33,6 +33,7 @@ struct DFlashPrefill {
     request: Request,
     sink: Option<Sink>,
     pos: usize,
+    start_pos: usize,
     d_base: usize,
     sampler: Option<Sampler>,
     guided: Option<GuidedSeq>,
@@ -352,6 +353,7 @@ impl<'a> BatchDFlash<'a> {
             self.prefilling.push_back(DFlashPrefill {
                 d_base,
                 pos: skip,
+                start_pos: skip,
                 slot,
                 sink,
                 request,
@@ -632,7 +634,7 @@ impl<'a> BatchDFlash<'a> {
         let (rows, packed) = pack_prefill(
             &mut self.prefilling,
             self.core.prefill_chunk,
-            tail_split,
+            |s| prompt_tail_split(s.request.tokens.len(), s.start_pos, tail_split),
             |s| {
                 (
                     s.slot,

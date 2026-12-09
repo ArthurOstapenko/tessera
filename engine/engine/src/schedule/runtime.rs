@@ -4,7 +4,7 @@ use super::{Batch, Policy, Seq};
 use crate::kept::Kept;
 use crate::ranks::{bucket_ranks, graph_row_cap, row_bucket_capped};
 use crate::{Engine, Error, Event, Reason, Row};
-use tessera_engine_hooks::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, Hooks};
+use tessera_engine_hooks::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, Hooks, prompt_tail_split};
 use tessera_lower::module::Target;
 
 tessera_registry::knob_table! {
@@ -186,13 +186,17 @@ impl Batch<'_> {
 
     /// Target position before `prompt_len` for exact prefix reuse.
     fn exact_target(&self, seq: &Seq, fed: usize) -> Option<usize> {
+        let split = prompt_tail_split(seq.prompt_len, seq.start_pos, EXACT_TAIL_SPLIT);
+        if !self.exact_reuse() || split == 0 || seq.prompt_len < 2 {
+            return None;
+        }
         let off = if seq.prompt_len >= EXACT_SPLIT_MIN_PROMPT {
-            EXACT_TAIL_SPLIT
+            split
         } else {
             1
         };
         let target = seq.prompt_len.saturating_sub(off);
-        (self.exact_reuse() && seq.prompt_len >= 2 && fed < target).then_some(target)
+        (fed < target).then_some(target)
     }
 
     /// Rows `seq` feeds from `fed` until its next cut.

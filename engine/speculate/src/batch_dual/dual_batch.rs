@@ -223,7 +223,7 @@ impl BatchMtp<'_> {
             let (rows, mut packed) = pack_prefill(
                 &mut self.prefilling,
                 self.core.prefill_chunk,
-                0,
+                |_| 0,
                 |s| {
                     (
                         s.slot,

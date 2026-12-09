@@ -88,6 +88,7 @@ impl PrefillSeq {
             request,
             sink,
             pos: skip,
+            start_pos: skip,
             mtp_valid: skip,
             solo_mode,
             drop_before,

@@ -154,6 +154,15 @@ pub fn prefill_len(n: usize, pos: usize, chunk: usize, greedy: bool) -> usize {
     len
 }
 
+/// Effective tail split for `n` prompt tokens from `start_pos`.
+pub fn prompt_tail_split(n: usize, start_pos: usize, tail_split: usize) -> usize {
+    if n >= EXACT_SPLIT_MIN_PROMPT && n.saturating_sub(start_pos) < EXACT_SPLIT_MIN_PROMPT {
+        0
+    } else {
+        tail_split
+    }
+}
+
 /// Cuts chunk `len` at the stateful split before prompt end.
 pub fn split_len(n: usize, pos0: usize, len: usize, tail_split: usize) -> usize {
     let off = if n >= EXACT_SPLIT_MIN_PROMPT {

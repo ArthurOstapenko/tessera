@@ -1,6 +1,7 @@
 //! Hugging Face `tokenizer.json` files, through the `tokenizers` crate.
 
 use super::Error;
+use super::prefix_cache::PrefixCache;
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::path::Path;
@@ -15,12 +16,18 @@ const QWEN2_SPLIT: &str = concat!(
     r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
 );
 
-/// The tokenizer, and its twin for marked prompts.
-pub struct Hf(tokenizers::Tokenizer, Option<Box<tokenizers::Tokenizer>>);
+/// Tokenizer, marked twin, and incremental prefix cache.
+pub struct Hf(
+    tokenizers::Tokenizer,
+    Option<Box<tokenizers::Tokenizer>>,
+    PrefixCache,
+);
 
 impl Hf {
     pub fn open(path: &Path) -> Result<Self, Error> {
-        Ok(Self(tokenizers::Tokenizer::from_file(path)?, None))
+        let tok = tokenizers::Tokenizer::from_file(path)?;
+        let cache = PrefixCache::new(&tok);
+        Ok(Self(tok, None, cache))
     }
 
     /// Loads `tokenizer.json`, `tokenizer-compat/tokenizer.json`, or `vocab.json` and `merges.txt`.
@@ -121,12 +128,14 @@ impl Hf {
 
     /// A `tokenizer.json` held in memory.
     pub fn from_json(bytes: &[u8]) -> Result<Self, Error> {
-        Ok(Self(tokenizers::Tokenizer::from_bytes(bytes)?, None))
+        let tok = tokenizers::Tokenizer::from_bytes(bytes)?;
+        let cache = PrefixCache::new(&tok);
+        Ok(Self(tok, None, cache))
     }
 
     /// Ids of `text`: added tokens match, none are added.
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
-        Ok(self.0.encode(text, false)?.get_ids().to_vec())
+        self.2.encode(&self.0, false, text)
     }
 
     /// Ids of `text` with the special tokens the file adds.
@@ -160,14 +169,18 @@ impl Hf {
         };
         twin.with_normalizer(Some(normalizer));
         twin.with_pre_tokenizer(Some(pre));
+        self.2.verify_tokenizer(&twin);
         self.1 = Some(Box::new(twin));
         Ok(())
     }
 
     /// Ids of a marked prompt, through any twin.
     pub fn encode_marked(&self, text: &str) -> Result<Vec<u32>, Error> {
-        let tokenizer = self.1.as_deref().unwrap_or(&self.0);
-        Ok(tokenizer.encode(text, false)?.get_ids().to_vec())
+        let (tokenizer, marked) = match self.1.as_deref() {
+            Some(twin) => (twin, true),
+            None => (&self.0, false),
+        };
+        self.2.encode(tokenizer, marked, text)
     }
 
     /// The text of every added token.

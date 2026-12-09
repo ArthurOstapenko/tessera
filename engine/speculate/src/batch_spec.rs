@@ -11,8 +11,8 @@ use std::collections::VecDeque;
 use tessera_engine_hooks::sample::{Sampler, commit_tokens};
 use tessera_engine_hooks::{
     EXACT_TAIL_SPLIT, Error, ExactAdopt, Hooks, Kept, Pick, Reason, Request, Row, Sink,
-    SlicedPrefill, SlotSnaps, TapsBuf, TapsIn, TokenLogprob, coalesce_len, replay_mtp_admit,
-    split_len,
+    SlicedPrefill, SlotSnaps, TapsBuf, TapsIn, TokenLogprob, coalesce_len, prompt_tail_split,
+    replay_mtp_admit, split_len,
 };
 use tessera_engine_settings::metrics::LoadGauge;
 use tessera_lower::Wants;
@@ -366,6 +366,7 @@ pub(crate) struct PrefillSeq {
     pub request: Request,
     pub sink: Option<Sink>,
     pub(crate) pos: usize,
+    pub(crate) start_pos: usize,
     pub(crate) mtp_valid: usize,
     pub(crate) solo_mode: bool,
     pub(crate) drop_before: usize,
@@ -634,7 +635,11 @@ impl BatchMtp<'_> {
             return self.resume_slice(seq);
         }
         let (n, pos0) = (seq.request.tokens.len(), seq.pos);
-        let split = usize::from(self.exact()) * EXACT_TAIL_SPLIT;
+        let split = prompt_tail_split(
+            n,
+            seq.start_pos,
+            usize::from(self.exact()) * EXACT_TAIL_SPLIT,
+        );
         let fast = seq.request.fast_greedy() && seq.guided.is_none();
         let len = prefill_len(n, pos0, self.core.prefill_chunk, fast);
         let len = split_len(n, pos0, len, split);

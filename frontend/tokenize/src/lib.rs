@@ -3,6 +3,9 @@
 pub mod hf;
 #[cfg(test)]
 mod hf_test;
+mod prefix_cache;
+#[cfg(test)]
+mod prefix_cache_test;
 pub mod spacy;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
