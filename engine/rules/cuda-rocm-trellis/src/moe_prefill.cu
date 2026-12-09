@@ -62,6 +62,12 @@ constexpr bool pf_wt_db = (PF_MX8 != 0) || (PF_NT <= 4u) || ((2u * PF_STRIDE + 2
 #endif
 #ifndef PF_DOWN_BLK
 #define PF_DOWN_BLK 2
+#define PF_DOWN_BLK_DEFAULT 1
+#endif
+#if defined(PF_DOWN_BLK_DEFAULT) && PF_MX8
+#define PF_DN1_BLK 3
+#else
+#define PF_DN1_BLK PF_DOWN_BLK
 #endif
 namespace {
 constexpr u32 PF_X_BF16 = 1u << 0u, PF_HAS_SIGNS_IN = 1u << 1u, PF_SIGNS_IN_BF16 = 1u << 2u, PF_X_ROUND_BF16 = 1u << 3u;
@@ -647,7 +653,9 @@ extern "C" __global__ __launch_bounds__(PF_THREADS, PF_FC1_BLK) void pf_fc1_k2(P
 
 #if !defined(PF_ONLY_KIND) || PF_ONLY_KIND == 3 || PF_ONLY_KIND == 4
 constexpr u32 PF_DOWN_EP_ROWS = (PF_BM < 32u) ? PF_BM : 32u, PF_DOWN_EP_TI = PF_DOWN_EP_ROWS >> 3u;
-template <u32 WW> union alignas(16) pf_down_smem { PF_K_SMEM(WW) struct { float out[PF_DOWN_EP_ROWS][132]; u32 rids[PF_BM]; float wts[PF_BM]; } e; };
+template <u32 WW, bool DUAL = true>
+constexpr bool pf_dn_wt_db = (PF_MX8 != 0 && !DUAL && (2u * PF_STRIDE + 2u * WW) * 4u > 32768u) ? false : pf_wt_db<WW>;
+template <u32 WW, bool DUAL = true> union alignas(16) pf_down_smem { struct { u32 btab[2][PF_STRIDE]; u32 wtiles[pf_dn_wt_db<WW, DUAL> ? 2u : 1u][WW]; } k; struct { float out[PF_DOWN_EP_ROWS][132]; u32 rids[PF_BM]; float wts[PF_BM]; } e; };
 struct pf_down_tile { u32 ob0, t, b, raw, nr, active_ti, ek; bool has1, keep_l2, off; const u8* mat; const u32* rids; };
 template <bool DUAL> static __device__ __forceinline__ bool pf_down_start(
     const u32* meta, const u8* down_w, u32 rows, u32 n, u32 ffn, u32 count, u32 first, u32 dk2, u32 flags, pf_down_tile& pt) {
@@ -664,9 +672,9 @@ template <bool DUAL> static __device__ __forceinline__ bool pf_down_start(
     pt.mat = pf_mat(down_w, n, ffn, dk2, pt.b, pt.ek);
     return true;
 }
-template <u32 WW> static __device__ __forceinline__ void pf_down_epilogue(
+template <u32 WW, bool DUAL> static __device__ __forceinline__ void pf_down_epilogue(
     const float acc[PF_NT][4], const float* down_sv, const void* signs_out, float* out, u32 ob,
-    u32 nr, u32 raw, u32 n, u32 flags, u32 j, u32 lane, pf_down_smem<WW>& sm, const pf_order& o) {
+    u32 nr, u32 raw, u32 n, u32 flags, u32 j, u32 lane, pf_down_smem<WW, DUAL>& sm, const pf_order& o) {
     bool order = (flags & PF_ORDER) != 0u, down_bf16 = (flags & PF_DOWN_Y_BF16) != 0u;
     u32 base_col = (ob << 7u) + (lane << 2u), col = (j << 4u) + (lane >> 2u), rc = (lane & 3u) << 1u;
     float sc[4]; trellis::load4(down_sv + u64(raw) * n + base_col, sc);
@@ -708,7 +716,7 @@ template <u32 K2, u32 BOOK, bool DUAL, u32 WW>
 static __device__ __forceinline__ void pf_down_body(
     const float* down_pre_f, const u8* down_w, const float* down_sv, const void* wts,
     const void* signs_out, float* out, u32 n, u32 ffn, u32 k_top, u32 flags,
-    const pf_down_tile& pt, pf_down_smem<WW>& sm, const pf_order& o) {
+    const pf_down_tile& pt, pf_down_smem<WW, DUAL>& sm, const pf_order& o) {
     constexpr u32 TB = 16u * K2;
     u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u, chunks = ffn >> 7u;
     const u32* dslot = reinterpret_cast<const u32*>(down_pre_f) + u64(pt.t) * chunks * PF_STRIDE;
@@ -725,7 +733,7 @@ static __device__ __forceinline__ void pf_down_body(
     bool two = DUAL && pt.has1;
     pf_cp_btab(sm.k.btab[0], dslot, tid, pt.active_ti);
     pf_ld_w<K2>(base0, tid, aln, pt.keep_l2, wpol, pref);
-    if constexpr (pf_wt_db<WW>) {
+    if constexpr (pf_dn_wt_db<WW, DUAL>) {
         trellis::blk_store_k2<K2>(pref, tid, sm.k.wtiles[0]); matmul::cp_wait0(); prim::block_sync();
         for (u32 c = 0u; c < chunks; c++) {
             u32 cur = c & 1u, nxt = cur ^ 1u; bool more = c + 1u < chunks;
@@ -773,10 +781,10 @@ static __device__ __forceinline__ void pf_down_body(
 }
 
 #define PF_DOWN_ARGS const float* down_pre_f, const u32* meta, const u8* down_w, const float* down_sv, const void* wts, const void* signs_out, float* out, float* pick, u32* done, u32 rows, u32 n, u32 ffn, u32 count, u32 k_top, u32 first, u32 dk2, u32 dbook, u32 flags
-#define PF_DN_P const float* down_pre_f, const u8* down_w, const float* down_sv, const void* wts, const void* signs_out, float* out, u32 n, u32 ffn, u32 k_top, u32 flags, const pf_down_tile& pt, pf_down_smem<2048u>& sm, const pf_order& o
+#define PF_DN_P(D) const float* down_pre_f, const u8* down_w, const float* down_sv, const void* wts, const void* signs_out, float* out, u32 n, u32 ffn, u32 k_top, u32 flags, const pf_down_tile& pt, pf_down_smem<2048u, D>& sm, const pf_order& o
 #define PF_DN_A down_pre_f, down_w, down_sv, wts, signs_out, out, n, ffn, k_top, flags, pt, sm, o
-template <u32 K2, u32 BOOK, bool DUAL> static __device__ __noinline__ void pf_down_run(PF_DN_P) { pf_down_body<K2, BOOK, DUAL, 2048u>(PF_DN_A); }
-template <u32 BOOK, bool DUAL> static __device__ __forceinline__ void pf_down_bits(PF_DN_P) {
+template <u32 K2, u32 BOOK, bool DUAL> static __device__ __noinline__ void pf_down_run(PF_DN_P(DUAL)) { pf_down_body<K2, BOOK, DUAL, 2048u>(PF_DN_A); }
+template <u32 BOOK, bool DUAL> static __device__ __forceinline__ void pf_down_bits(PF_DN_P(DUAL)) {
     if (pt.ek == 4u) pf_down_run<4u, BOOK, DUAL>(PF_DN_A); else if (pt.ek == 6u) pf_down_run<6u, BOOK, DUAL>(PF_DN_A);
     else if (pt.ek == 8u) pf_down_run<8u, BOOK, DUAL>(PF_DN_A); else __trap();
 }
@@ -787,10 +795,10 @@ template <u32 BOOK, bool DUAL> static __device__ __forceinline__ void pf_down_bi
     prim::block_sync(); \
     if (!ok && pt.off && pt.nr > 0u && (flags & PF_ORDER) != 0u) pf_order_off(o, pt.rids, pt.nr, pt.ob0, pt.has1, out, n, (flags & PF_OUT_BF16) != 0u); \
     if (!ok) return;
-#define PF_DOWN_FAST(NAME, K2, BOOK, DUAL, WW) extern "C" __global__ __launch_bounds__(PF_THREADS, PF_DOWN_BLK) void NAME(PF_DOWN_ARGS) { (void)dk2; (void)dbook; PF_DOWN_PROLOGUE(DUAL, K2) __shared__ pf_down_smem<WW> sm; pf_down_body<K2, BOOK, DUAL, WW>(PF_DN_A); }
+#define PF_DOWN_FAST(NAME, K2, BOOK, DUAL, WW) extern "C" __global__ __launch_bounds__(PF_THREADS, (DUAL) ? PF_DOWN_BLK : PF_DN1_BLK) void NAME(PF_DOWN_ARGS) { (void)dk2; (void)dbook; PF_DOWN_PROLOGUE(DUAL, K2) __shared__ pf_down_smem<WW, DUAL> sm; pf_down_body<K2, BOOK, DUAL, WW>(PF_DN_A); }
 #if !defined(PF_ONLY_K2_GEN)
-#define PF_DOWN_BOOK(NAME, BOOK, DUAL) extern "C" __global__ __launch_bounds__(PF_THREADS, PF_DOWN_BLK) void NAME(PF_DOWN_ARGS) { (void)dbook; PF_DOWN_PROLOGUE(DUAL, dk2) __shared__ pf_down_smem<2048u> sm; pf_down_bits<BOOK, DUAL>(PF_DN_A); }
-#define PF_DOWN_GEN(NAME, DUAL) extern "C" __global__ __launch_bounds__(PF_THREADS, PF_DOWN_BLK) void NAME(PF_DOWN_ARGS) { PF_DOWN_PROLOGUE(DUAL, dk2) __shared__ pf_down_smem<2048u> sm; PF_W4_BOOKS(dbook, PF_DB_##DUAL); }
+#define PF_DOWN_BOOK(NAME, BOOK, DUAL) extern "C" __global__ __launch_bounds__(PF_THREADS, PF_DOWN_BLK) void NAME(PF_DOWN_ARGS) { (void)dbook; PF_DOWN_PROLOGUE(DUAL, dk2) __shared__ pf_down_smem<2048u, DUAL> sm; pf_down_bits<BOOK, DUAL>(PF_DN_A); }
+#define PF_DOWN_GEN(NAME, DUAL) extern "C" __global__ __launch_bounds__(PF_THREADS, PF_DOWN_BLK) void NAME(PF_DOWN_ARGS) { PF_DOWN_PROLOGUE(DUAL, dk2) __shared__ pf_down_smem<2048u, DUAL> sm; PF_W4_BOOKS(dbook, PF_DB_##DUAL); }
 #define PF_DB_false(B) pf_down_bits<B, false>(PF_DN_A)
 #define PF_DB_true(B) pf_down_bits<B, true>(PF_DN_A)
 
@@ -839,13 +847,13 @@ PF_DN_EMIT_G
 #if defined(PF_K2_BOOK) && defined(PF_K2_BITS)
 #define PF_DOWN_K2(NAME, DUAL) PF_DOWN_FAST(NAME, PF_K2_BITS, PF_K2_BOOK, DUAL, 256u * PF_K2_BITS)
 #else
-template <u32 BOOK, bool DUAL> static __device__ __forceinline__ void pf_down_k2(PF_DN_P) {
+template <u32 BOOK, bool DUAL> static __device__ __forceinline__ void pf_down_k2(PF_DN_P(DUAL)) {
     if constexpr (BOOK == trellis::BOOK_PMUL1X_F16 || trellis::e4m3_pair(BOOK)) { if (pt.ek == 3u) { pf_down_run<3u, BOOK, DUAL>(PF_DN_A); return; } if (pt.ek == 5u) { pf_down_run<5u, BOOK, DUAL>(PF_DN_A); return; } }
     pf_down_bits<BOOK, DUAL>(PF_DN_A);
 }
 #define PF_DK_false(B) pf_down_k2<B, false>(PF_DN_A)
 #define PF_DK_true(B) pf_down_k2<B, true>(PF_DN_A)
-#define PF_DOWN_K2(NAME, DUAL) extern "C" __global__ __launch_bounds__(PF_THREADS, PF_DOWN_BLK) void NAME(PF_DOWN_ARGS) { PF_DOWN_PROLOGUE(DUAL, dk2) __shared__ pf_down_smem<2048u> sm; PF_DOWN_K2_BODY(DUAL) }
+#define PF_DOWN_K2(NAME, DUAL) extern "C" __global__ __launch_bounds__(PF_THREADS, PF_DOWN_BLK) void NAME(PF_DOWN_ARGS) { PF_DOWN_PROLOGUE(DUAL, dk2) __shared__ pf_down_smem<2048u, DUAL> sm; PF_DOWN_K2_BODY(DUAL) }
 #if defined(PF_K2_BOOK)
 #define PF_DOWN_K2_BODY(DUAL) (void)dbook; pf_down_k2<PF_K2_BOOK, DUAL>(PF_DN_A);
 #else
