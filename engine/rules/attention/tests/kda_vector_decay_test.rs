@@ -1,12 +1,16 @@
 //! Vector-decay KDA delta rule parity and shape checks.
 
+#[allow(dead_code)]
+mod common;
+
 use tessera_attention as _;
 use tessera_kernels as _;
 
+use common::{noise, rows, run_step};
 use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::{Device, Pick, Settings, lower};
-use tessera_run::{Run, open};
+use tessera_run::open;
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, cosine_f32, graphs, max_abs_diff};
 
@@ -30,11 +34,6 @@ fn check_parity(got: &[f32], want: &[f32], label: &str) {
     assert!(cos > 0.999999, "{label}: cos {cos}");
 }
 
-fn noise(shape: Vec<usize>, draws: &mut Noise) -> Tensor {
-    let data = (0..shape.iter().product()).map(|_| draws.draw()).collect();
-    Tensor::f32(shape, data)
-}
-
 fn unit(shape: Vec<usize>, draws: &mut Noise) -> Tensor {
     let dk = *shape.last().unwrap();
     let t = noise(shape, draws);
@@ -44,18 +43,6 @@ fn unit(shape: Vec<usize>, draws: &mut Noise) -> Tensor {
         row.iter_mut().for_each(|a| *a /= norm);
     }
     Tensor::f32(t.shape.clone(), x)
-}
-
-fn batch_ids(spans: &[(u32, u32, u32)]) -> (Vec<u32>, Vec<u32>) {
-    let mut slots = Vec::new();
-    let mut positions = Vec::new();
-    for &(slot, start, count) in spans {
-        for offset in 0..count {
-            slots.push(slot);
-            positions.push(start + offset);
-        }
-    }
-    (slots, positions)
 }
 
 /// Whole and ragged KDA vector decay match the interpreter.
@@ -122,9 +109,9 @@ fn delta_kda_matches_interp() {
     });
     let launches: [&[(u32, u32, u32)]; 2] = [&[(0, 0, 12), (1, 0, 7)], &[(0, 12, 1), (1, 7, 2)]];
     for settings in runs().into_iter().chain([native]) {
-        let (mut store, mut runner): (Store, Option<Box<dyn Run>>) = (Store::default(), None);
+        let (mut store, mut runner) = (Store::default(), None);
         for batch in launches {
-            let (slots, positions) = batch_ids(batch);
+            let (slots, positions) = rows(batch);
             let n = slots.len();
             let step_inputs = [
                 unit(vec![n, 2, 16], &mut draws),
@@ -146,15 +133,7 @@ fn delta_kda_matches_interp() {
             let plan = lower(&rg, 0, &[(Seqs, 2), (Rows, n as u64)], &device).unwrap();
             let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
             assert!(names.iter().any(|n| n.ends_with("delta_rows")), "{names:?}");
-            let views: Vec<_> = step_inputs.iter().map(|t| t.view()).collect();
-            let active = match &mut runner {
-                Some(r) => {
-                    r.replan(&plan).unwrap();
-                    r
-                }
-                None => runner.insert(open(plan, &settings).unwrap()),
-            };
-            let got = active.run(&views).unwrap().remove(0);
+            let got = run_step(&mut runner, plan, &settings, &step_inputs);
             check_parity(
                 got.floats().unwrap(),
                 want[0].floats().unwrap(),

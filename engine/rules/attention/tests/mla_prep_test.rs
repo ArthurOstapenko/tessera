@@ -6,31 +6,16 @@ mod common;
 use tessera_attention as _;
 use tessera_kernels as _;
 
-use common::run_step_w;
+use common::{close, kept_feeds, noise, run_step, run_step_w};
 use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_graph::Graph;
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM};
 use tessera_lower::kept::{self, Layout};
-use tessera_lower::{Device, Pins, Settings, View, lower};
-use tessera_run::{Run, open};
+use tessera_lower::{Device, Pins, lower};
 use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, graphs, max_abs_diff};
+use tessera_testkit::{Noise, graphs};
 use tessera_trace::Pairs;
-
-fn draw(shape: Vec<usize>, noise: &mut Noise) -> Tensor {
-    let data = (0..shape.iter().product()).map(|_| noise.draw()).collect();
-    Tensor::f32(shape, data)
-}
-
-/// Rows for `(slot, first_pos, count)` runs.
-fn make_rows(runs: &[(u32, u32, u32)]) -> (Vec<u32>, Vec<u32>) {
-    let slots = runs.iter().flat_map(|(s, _, n)| (0..*n).map(move |_| *s));
-    let pos = runs
-        .iter()
-        .flat_map(|(_, p, n)| (0..*n).map(move |i| p + i));
-    (slots.collect(), pos.collect())
-}
 
 /// Single MLA KV-prep + scatter followed by ragged attention readback.
 fn kv_graph(latent: u64, rope: u64, pairs: Pairs) -> Graph {
@@ -44,17 +29,6 @@ fn kv_graph(latent: u64, rope: u64, pairs: Pairs) -> Graph {
         rope,
         pairs,
     })
-}
-
-/// Runs one step, initializing a reversed page table when paged.
-fn run_step(
-    runner: &mut Option<Box<dyn Run>>,
-    plan: tessera_lower::Plan,
-    settings: &Settings,
-    norm_w: &Tensor,
-    inputs: &[Tensor],
-) -> Tensor {
-    run_step_w(runner, plan, settings, Some(norm_w), inputs)
 }
 
 #[test]
@@ -83,7 +57,7 @@ fn kv_scatter_matches() {
     ];
     for (lat, rope, pairs, form, tol, force_plain) in cases {
         let g = kv_graph(lat, rope, pairs);
-        let w = draw(vec![lat as usize], &mut draws);
+        let w = noise(vec![lat as usize], &mut draws);
         let pins = match form.name() {
             "f32" => Pins::default(),
             _ => Pins::default().activations(BF16_FORM).kept(form),
@@ -99,22 +73,12 @@ fn kv_scatter_matches() {
                 continue;
             }
             for settings in runs() {
-                let (mut store, mut runner): (Store, Option<Box<dyn Run>>) =
-                    (Store::default(), None);
+                let (mut store, mut runner) = (Store::default(), None);
                 for spec in launches {
-                    let (slots, positions) = make_rows(spec);
-                    let n = slots.len();
                     let width = (lat + rope) as usize;
-                    let furthest = *positions.iter().max().unwrap() as u64 + 1;
-                    let inputs = [
-                        draw(vec![n, 2, width], &mut draws),
-                        draw(vec![n, width], &mut draws),
-                        Tensor::u32(vec![n], slots),
-                        Tensor::u32(vec![n], positions),
-                    ];
+                    let (inputs, sizes) = kept_feeds(spec, &[&[2, width], &[width]], &mut draws);
                     let want =
                         run_kept(&g, std::slice::from_ref(&w), &mut store, 0, &inputs).unwrap();
-                    let sizes = [(Seqs, 4), (Rows, n as u64), (Context, furthest)];
                     let mut device = Device::guess(&settings).pinned(pins.clone());
                     device.kept = layout;
                     if force_plain {
@@ -134,13 +98,9 @@ fn kv_scatter_matches() {
                         assert!(!names.contains(&"strided"), "{names:?}");
                     }
                     assert!(plan.kept.iter().all(|k| k.1.form == form));
-                    let got = run_step(&mut runner, plan, &settings, &w, &inputs);
-                    let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-                    assert!(
-                        off < tol,
-                        "{expect} {} {layout:?} {pairs:?}: off by {off:e}",
-                        form.name()
-                    );
+                    let got = run_step_w(&mut runner, plan, &settings, Some(&w), &inputs);
+                    let label = format!("{expect} {} {layout:?} {pairs:?}", form.name());
+                    close(&got, &want[0], tol, &label);
                 }
             }
         }
@@ -186,12 +146,11 @@ fn join_rope_matches() {
     ] {
         let g = absorbed_q(4, 32, 16, 16, pairs);
         let inputs = [
-            draw(vec![4, rows, 32], &mut draws),
-            draw(vec![rows, 4, 32], &mut draws),
+            noise(vec![4, rows, 32], &mut draws),
+            noise(vec![rows, 4, 32], &mut draws),
             Tensor::u32(vec![rows], (0..rows as u32).map(|i| i + 3).collect()),
         ];
         let want = run(&g, &[], 0, &inputs).unwrap();
-        let views: Vec<View> = inputs.iter().map(Tensor::view).collect();
         let pins = match form.name() {
             "f32" => Pins::default(),
             _ => Pins::default().activations(form),
@@ -201,10 +160,8 @@ fn join_rope_matches() {
             let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
             let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
             assert_eq!(names, ["join_rope"], "rows={rows} {pairs:?}");
-            let mut runner = open(plan, &settings).unwrap();
-            let got = runner.run(&views).unwrap().remove(0);
-            let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-            assert!(off < tol, "absorbed rows={rows}: off by {off:e}");
+            let got = run_step(&mut None, plan, &settings, &inputs);
+            close(&got, &want[0], tol, &format!("absorbed rows={rows}"));
         }
     }
     for (rope_first, pairs, rope) in [
@@ -215,14 +172,13 @@ fn join_rope_matches() {
         let g = partial_q(4, 24, rope, rope_first, pairs);
         let (seqs, ctx) = (2usize, 5usize);
         let inputs = [
-            draw(vec![seqs, ctx, 4, (24 + rope) as usize], &mut draws),
+            noise(vec![seqs, ctx, 4, (24 + rope) as usize], &mut draws),
             Tensor::u32(
                 vec![seqs, ctx],
                 (0..(seqs * ctx) as u32).map(|i| i % ctx as u32).collect(),
             ),
         ];
         let want = run(&g, &[], 0, &inputs).unwrap();
-        let views: Vec<View> = inputs.iter().map(Tensor::view).collect();
         for settings in runs() {
             let device = Device::guess(&settings);
             let plan = lower(
@@ -239,12 +195,12 @@ fn join_rope_matches() {
             };
             let flags: usize = body.entry.split('_').nth(3).unwrap().parse().unwrap();
             assert_eq!((flags & 16) != 0, rope >= 8, "{}", body.entry);
-            let mut runner = open(plan, &settings).unwrap();
-            let got = runner.run(&views).unwrap().remove(0);
-            let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-            assert!(
-                off < 1e-4,
-                "partial rope_first={rope_first}: off by {off:e}"
+            let got = run_step(&mut None, plan, &settings, &inputs);
+            close(
+                &got,
+                &want[0],
+                1e-4,
+                &format!("partial rope_first={rope_first}"),
             );
         }
     }

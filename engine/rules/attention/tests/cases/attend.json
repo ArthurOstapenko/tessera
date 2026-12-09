@@ -29,5 +29,205 @@
     "spread": [],
     "want": {"kernel": "flash"},
     "tol": {"abs": 0.001, "peak": 0.0}
+  },
+  {
+    "name": "attend_rows_back4_4x2x64_dense",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 64, "picks": 0, "sinks": false, "scale": 0.125, "mask": {"Back": 4}}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 21, "Segments": 4},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "attend",
+    "live": true,
+    "layout": "dense",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2], "positions": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], "sizes": {"Context": 20, "Segments": 3}},
+      {"slots": [0, 1, 3, 3, 3, 2], "positions": [20, 5, 0, 1, 2, 15], "sizes": {"Context": 21, "Segments": 4}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "attend_rows"},
+    "tol": {"abs": 0.001, "peak": 0.0}
+  },
+  {
+    "name": "attend_rows_back4_4x2x64_paged16",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 64, "picks": 0, "sinks": false, "scale": 0.125, "mask": {"Back": 4}}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 21, "Segments": 4},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "attend",
+    "live": true,
+    "layout": "paged16",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2], "positions": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], "sizes": {"Context": 20, "Segments": 3}},
+      {"slots": [0, 1, 3, 3, 3, 2], "positions": [20, 5, 0, 1, 2, 15], "sizes": {"Context": 21, "Segments": 4}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "attend_rows"},
+    "tol": {"abs": 0.001, "peak": 0.0}
+  },
+  {
+    "name": "attend_rows_causal_2x2x16_dense",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 2, "kv_heads": 2, "head_dim": 16, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 21, "Segments": 4},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "attend",
+    "live": true,
+    "layout": "dense",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2], "positions": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], "sizes": {"Context": 20, "Segments": 3}},
+      {"slots": [0, 1, 3, 3, 3, 2], "positions": [20, 5, 0, 1, 2, 15], "sizes": {"Context": 21, "Segments": 4}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "attend_rows"},
+    "tol": {"abs": 0.001, "peak": 0.0}
+  },
+  {
+    "name": "attend_rows_causal_2x2x16_paged16",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 2, "kv_heads": 2, "head_dim": 16, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 21, "Segments": 4},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "attend",
+    "live": true,
+    "layout": "paged16",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2], "positions": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], "sizes": {"Context": 20, "Segments": 3}},
+      {"slots": [0, 1, 3, 3, 3, 2], "positions": [20, 5, 0, 1, 2, 15], "sizes": {"Context": 21, "Segments": 4}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "attend_rows"},
+    "tol": {"abs": 0.001, "peak": 0.0}
+  },
+  {
+    "name": "attend_rows_causal_4x2x64_dense",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 64, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 21, "Segments": 4},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "attend",
+    "live": true,
+    "layout": "dense",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2], "positions": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], "sizes": {"Context": 20, "Segments": 3}},
+      {"slots": [0, 1, 3, 3, 3, 2], "positions": [20, 5, 0, 1, 2, 15], "sizes": {"Context": 21, "Segments": 4}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "attend_rows"},
+    "tol": {"abs": 0.001, "peak": 0.0}
+  },
+  {
+    "name": "attend_rows_causal_4x2x64_paged16",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 64, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 21, "Segments": 4},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "attend",
+    "live": true,
+    "layout": "paged16",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2], "positions": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], "sizes": {"Context": 20, "Segments": 3}},
+      {"slots": [0, 1, 3, 3, 3, 2], "positions": [20, 5, 0, 1, 2, 15], "sizes": {"Context": 21, "Segments": 4}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "attend_rows"},
+    "tol": {"abs": 0.001, "peak": 0.0}
+  },
+  {
+    "name": "flash_rows_causal_2x2x16_dense",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 2, "kv_heads": 2, "head_dim": 16, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 21, "Segments": 4},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "flash",
+    "live": true,
+    "layout": "dense",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2], "positions": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], "sizes": {"Context": 20, "Segments": 3}},
+      {"slots": [0, 1, 3, 3, 3, 2], "positions": [20, 5, 0, 1, 2, 15], "sizes": {"Context": 21, "Segments": 4}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "flash_rows"},
+    "tol": {"abs": 0.001, "peak": 0.0}
+  },
+  {
+    "name": "flash_rows_causal_2x2x16_paged16",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 2, "kv_heads": 2, "head_dim": 16, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 21, "Segments": 4},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "flash",
+    "live": true,
+    "layout": "paged16",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2], "positions": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], "sizes": {"Context": 20, "Segments": 3}},
+      {"slots": [0, 1, 3, 3, 3, 2], "positions": [20, 5, 0, 1, 2, 15], "sizes": {"Context": 21, "Segments": 4}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "flash_rows"},
+    "tol": {"abs": 0.001, "peak": 0.0}
+  },
+  {
+    "name": "flash_rows_causal_4x2x64_dense",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 64, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 21, "Segments": 4},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "flash",
+    "live": true,
+    "layout": "dense",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2], "positions": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], "sizes": {"Context": 20, "Segments": 3}},
+      {"slots": [0, 1, 3, 3, 3, 2], "positions": [20, 5, 0, 1, 2, 15], "sizes": {"Context": 21, "Segments": 4}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "flash_rows"},
+    "tol": {"abs": 0.001, "peak": 0.0}
+  },
+  {
+    "name": "flash_rows_causal_4x2x64_paged16",
+    "graph": {"listed": {"queries": {"step": 128}, "seqs": 4, "context": 256, "heads": 4, "kv_heads": 2, "head_dim": 64, "picks": 0, "sinks": false, "scale": 0.125, "mask": "Causal"}},
+    "sizes": {"Seqs": 4, "Rows": 1, "Context": 21, "Segments": 4},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "flash",
+    "live": true,
+    "layout": "paged16",
+    "calls": [
+      {"slots": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2], "positions": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], "sizes": {"Context": 20, "Segments": 3}},
+      {"slots": [0, 1, 3, 3, 3, 2], "positions": [20, 5, 0, 1, 2, 15], "sizes": {"Context": 21, "Segments": 4}}
+    ],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "flash_rows"},
+    "tol": {"abs": 0.001, "peak": 0.0}
   }
 ]

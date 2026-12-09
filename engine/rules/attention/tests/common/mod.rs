@@ -7,8 +7,8 @@ use tessera_interp::Tensor;
 use tessera_lower::{Device, Limits, Plan, Platform, Settings};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::{host, runs};
-use tessera_testkit::Noise;
 use tessera_testkit::graphs::{self, ConvPost};
+use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Mask, Model, Port, Role};
 
 pub fn dev(be: &str, arch: &str, units: usize, bw: f64) -> Device {
@@ -68,7 +68,12 @@ pub fn run_step_w(
 }
 
 pub fn ragged_kept(bounds: [u64; 3], mask: Mask, dims3: [u64; 3], sinks: bool) -> Graph {
+    ragged_scaled(bounds, (mask, 0.125), dims3, sinks)
+}
+
+pub fn ragged_scaled(bounds: [u64; 3], mask: (Mask, f32), dims3: [u64; 3], sinks: bool) -> Graph {
     let ([seqs, rows, ctx], [heads, kv_heads, width]) = (bounds, dims3);
+    let (mask, scale) = mask;
     let m = Model::new(vec![
         Dim::bounded(Seqs, seqs),
         Dim::bounded(Rows, rows),
@@ -96,9 +101,9 @@ pub fn ragged_kept(bounds: [u64; 3], mask: Mask, dims3: [u64; 3], sinks: bool) -
     let by = [&ins[3], &ins[4]];
     let (k, v) = (ins[1].append(&keys, by), ins[2].append(&values, by));
     let out = if sinks {
-        m.attend_rows_sinks(mask, 0.125, [&ins[0], &k, &v], by, None, &ins[5])
+        m.attend_rows_sinks(mask, scale, [&ins[0], &k, &v], by, None, &ins[5])
     } else {
-        m.attend_rows(mask, 0.125, [&ins[0], &k, &v], by, None)
+        m.attend_rows(mask, scale, [&ins[0], &k, &v], by, None)
     };
     m.finish([(Role::Logits, &out)])
 }
@@ -106,6 +111,42 @@ pub fn ragged_kept(bounds: [u64; 3], mask: Mask, dims3: [u64; 3], sinks: bool) -
 pub fn noise(shape: Vec<usize>, draws: &mut Noise) -> Tensor {
     let data = (0..shape.iter().product()).map(|_| draws.draw()).collect();
     Tensor::f32(shape, data)
+}
+
+/// Rows for `runs` of (slot, first position, count).
+pub fn rows(runs: &[(u32, u32, u32)]) -> (Vec<u32>, Vec<u32>) {
+    let slots = runs.iter().flat_map(|(s, _, n)| (0..*n).map(move |_| *s));
+    let positions = runs
+        .iter()
+        .flat_map(|(_, p, n)| (0..*n).map(move |i| p + i));
+    (slots.collect(), positions.collect())
+}
+
+/// Noise rows of `widths`, then slots and positions, and sizes.
+pub fn kept_feeds(
+    runs: &[(u32, u32, u32)],
+    widths: &[&[usize]],
+    draws: &mut Noise,
+) -> (Vec<Tensor>, Vec<(DimName, u64)>) {
+    let (slots, positions) = rows(runs);
+    let n = slots.len();
+    let furthest = *positions.iter().max().unwrap() as u64 + 1;
+    let mut feeds = Vec::new();
+    for width in widths {
+        feeds.push(noise([&[n], *width].concat(), draws));
+    }
+    feeds.push(Tensor::u32(vec![n], slots));
+    feeds.push(Tensor::u32(vec![n], positions));
+    (
+        feeds,
+        vec![(Seqs, 4), (Rows, n as u64), (Context, furthest)],
+    )
+}
+
+/// Asserts `got` is within `tol` of `want`. Infinities must match.
+pub fn close(got: &Tensor, want: &Tensor, tol: f32, label: &str) {
+    let off = max_abs_diff(got.floats().unwrap(), want.floats().unwrap());
+    assert!(off < tol, "{label}: off by {off:e}");
 }
 
 pub fn port(role: Role, shape: Vec<DimExpr>, dtype: DType) -> Port {

@@ -6,7 +6,7 @@ mod common;
 use tessera_attention as _;
 use tessera_kernels as _;
 
-use common::{conv_graph, cuda_settings, dev, noise, run_of, run_step, sizes};
+use common::{close, conv_graph, cuda_settings, dev, noise, run_of, run_step, run_step_w, sizes};
 use tessera_graph::DimName::{Rows, Seqs};
 use tessera_graph::Graph;
 use tessera_interp::{Store, Tensor, run_kept};
@@ -40,10 +40,6 @@ fn graph_with(
 }
 
 /// Feeds for rows of (slot, position).
-fn feeds(at: &[(u32, u32)], taps: usize, dynamic: bool, draws: &mut Noise) -> Vec<Tensor> {
-    feeds_with(at, WIDTH, taps, dynamic, draws)
-}
-
 fn feeds_with(
     at: &[(u32, u32)],
     width: usize,
@@ -97,14 +93,13 @@ fn span_matches_interp() {
         let g = graph(taps, dilation, dynamic, 0);
         let (mut store, mut runner): (Store, Option<Box<dyn Run>>) = (Store::default(), None);
         for at in launches() {
-            let inputs = feeds(&at, taps as usize, dynamic, &mut draws);
+            let inputs = feeds_with(&at, WIDTH, taps as usize, dynamic, &mut draws);
             let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
             let device = Device::guess(&settings).favoring(RULE);
             let plan = lower(&g, 0, &sizes(at.len()), &device).unwrap();
             assert_eq!(plan.steps[0].kernel.name(), RULE);
             let got = run_step(&mut runner, plan, &settings, &inputs);
-            let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-            assert!(off < 1e-5, "taps {taps} by {dilation}: off {off:e}");
+            close(&got, &want[0], 1e-5, &format!("taps {taps} by {dilation}"));
         }
     }
 }
@@ -157,7 +152,7 @@ fn fused_sconv_matches() {
 
         let (mut store, mut runner): (Store, Option<Box<dyn Run>>) = (Store::default(), None);
         for at in launches() {
-            let mut inputs = feeds(&at, 4, dynamic, &mut draws);
+            let mut inputs = feeds_with(&at, WIDTH, 4, dynamic, &mut draws);
             if post == 2 {
                 inputs.push(noise(vec![at.len(), WIDTH], &mut draws));
             }
@@ -166,8 +161,12 @@ fn fused_sconv_matches() {
             let plan = lower(&g, 0, &sizes(at.len()), &device).unwrap();
             assert_eq!(plan.steps.len(), 1, "fused step for {rule} post={post}");
             let got = run_step(&mut runner, plan, &settings, &inputs);
-            let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-            assert!(off < 1e-5, "{rule} dyn={dynamic} post={post}: off {off:e}");
+            close(
+                &got,
+                &want[0],
+                1e-5,
+                &format!("{rule} dyn={dynamic} post={post}"),
+            );
         }
     }
     // Self-residual must not run stateful conv twice.
@@ -216,8 +215,7 @@ impl<'a> Ctx<'a> {
         let want = run_kept(self.g, &[], &mut self.store, 0, ins).unwrap();
         let plan = lower(self.g, 0, &sizes(rows), self.dev).unwrap();
         let got = run_step(&mut self.runner, plan, self.settings, ins);
-        let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-        assert!(off < 1e-4, "{tag} off={off:e}");
+        close(&got, &want[0], 1e-4, tag);
     }
 
     fn peek(&mut self, ins: &[Tensor], rows: usize) -> &mut dyn Run {
@@ -321,21 +319,7 @@ fn cuda_conv_parity() {
                 "batch={bi} rows={}: expected {want_name}",
                 at.len()
             );
-            let r = match runner.as_mut() {
-                Some(r) => {
-                    r.replan(&plan).unwrap();
-                    r
-                }
-                None => {
-                    let mut r = open(plan, &settings).unwrap();
-                    if let Some(w) = &static_w {
-                        r.load(0, w.view()).unwrap();
-                    }
-                    runner.insert(r)
-                }
-            };
-            let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-            let got = r.run(&views).unwrap().remove(0);
+            let got = run_step_w(&mut runner, plan, &settings, static_w.as_ref(), &inputs);
             let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
             let tol = if w_bf16 { 1e-2 } else { 1e-4 };
             assert!(
@@ -527,8 +511,7 @@ fn cuda_conv_rows48_commit() {
         let want_p = run_kept(&g, &[], &mut ctx.store, 0, &pin).unwrap();
         let r = ctx.peek(&pin, case.len());
         let got_p = r.read(r.plan().outputs[0].slot).unwrap();
-        let off = max_abs_diff(got_p.floats().unwrap(), want_p[0].floats().unwrap());
-        assert!(off < 1e-4, "{tag} peek forward off={off:e}");
+        close(&got_p, &want_p[0], 1e-4, &format!("{tag} peek forward"));
         let cmt = r.plan().commit();
         r.bind(COMMIT, case.len() as u32);
         r.submit(cmt).unwrap();

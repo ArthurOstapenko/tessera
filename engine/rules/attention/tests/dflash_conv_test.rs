@@ -1,4 +1,4 @@
-//! Parity tests for fused DFlash2 grouped causal convolution.
+//! Scoped knobs of fused DFlash2 grouped causal convolution.
 
 #[allow(dead_code)]
 mod common;
@@ -6,14 +6,10 @@ mod common;
 use tessera_attention as _;
 use tessera_kernels as _;
 
-use common::{dev, noise};
+use common::dev;
 use tessera_graph::DimName::{Picks, Rows};
-use tessera_interp::{Tensor, run};
-use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
-use tessera_lower::{Device, Pins, lower};
-use tessera_run::open;
-use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, graphs, max_abs_diff};
+use tessera_lower::lower;
+use tessera_testkit::graphs;
 
 fn conv_graph(
     block: u64,
@@ -35,57 +31,6 @@ fn conv_graph(
         silu,
         max_rows,
     })
-}
-
-#[test]
-fn dflash_conv_matches() {
-    let mut draws = Noise(71);
-    let forms: [&'static dyn Stored; 2] = [F32_FORM, BF16_FORM];
-    for &(picks, blk, grps, gs, taps, side) in &[
-        (1usize, 8usize, 6usize, 4usize, 2usize, 0usize),
-        (2, 8, 6, 4, 2, 1),
-        (2, 4, 3, 2, 3, 0),
-    ] {
-        let hid = grps * gs;
-        for &form in &forms {
-            let bf16 = form.name() != "f32";
-            let g = conv_graph(
-                blk as u64,
-                grps as u64,
-                gs as u64,
-                taps as u64,
-                side as u64,
-                bf16,
-                false,
-            );
-            let inputs = vec![
-                noise(vec![picks, blk, hid], &mut draws),
-                noise(vec![2, taps, hid], &mut draws),
-                noise(vec![picks * blk, 2, taps, grps], &mut draws),
-            ];
-            let want = run(&g, &[], 0, &inputs).unwrap();
-            let mut pins = Pins::default();
-            if bf16 {
-                pins = pins.activations(form);
-            }
-            let tol = if bf16 { 5e-2 } else { 1e-4 };
-            for settings in runs() {
-                let mut device = Device::guess(&settings).pinned(pins.clone());
-                if side == 1 {
-                    device.knobs.parse("dflash_conv:vec=1").unwrap();
-                }
-                let plan = lower(&g, 0, &[(Picks, picks as u64)], &device).unwrap();
-                let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-                assert!(names.contains(&"dflash_conv"), "{names:?}");
-                assert!(!names.contains(&"strided"), "unfused views: {names:?}");
-                let mut runner = open(plan, &settings).unwrap();
-                let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
-                let got = runner.run(&views).unwrap().remove(0);
-                let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-                assert!(diff < tol, "diff={diff:e} {names:?}");
-            }
-        }
-    }
 }
 
 #[test]

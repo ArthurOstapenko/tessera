@@ -6,10 +6,10 @@ mod common;
 use tessera_attention as _;
 use tessera_kernels as _;
 
-use common::{noise, ragged_kept, run_step as step_plan};
+use common::{close, kept_feeds, noise, ragged_kept, ragged_scaled, rows, run_step as step_plan};
 
-use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Segments, Seqs};
-use tessera_graph::{DType, Dim, Graph, Size, TensorType};
+use tessera_graph::DimName::{Context, Rows, Segments, Seqs};
+use tessera_graph::{Dim, Graph};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, FP8_FORM};
 use tessera_lower::kept::{self, Layout};
@@ -17,7 +17,7 @@ use tessera_lower::{Cache, Device, Pick, Pins, Settings, View, lower, rules};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, fill, graphs, max_abs_diff};
-use tessera_trace::{EntryKind, Mask, Model, Port, Role};
+use tessera_trace::Mask;
 
 /// Attention under `mask` over `heads` query heads of `width`.
 fn attention(mask: Mask, heads: u64, width: u64) -> Graph {
@@ -85,8 +85,7 @@ fn flash_matches_cpu() {
                 assert_eq!(names, ["map", way], "{label}");
                 let mut runner = open(plan, settings).unwrap();
                 let got = runner.run(&views).unwrap().remove(0);
-                let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-                assert!(off < 1e-3, "{label}: off by {off:e}");
+                close(&got, &want[0], 1e-3, &label);
                 if settings.gpu().is_some() {
                     device = device.on(runner.platform());
                 }
@@ -98,87 +97,6 @@ fn flash_matches_cpu() {
 /// Ragged rows over kept keys: `heads` query heads over `kv_heads`.
 fn ragged(mask: Mask, heads: u64, kv_heads: u64, width: u64) -> Graph {
     ragged_kept([4, 128, 256], mask, [heads, kv_heads, width], false)
-}
-
-/// Rows for `runs` of (slot, first position, count).
-fn rows(runs: &[(u32, u32, u32)]) -> (Vec<u32>, Vec<u32>) {
-    let slots = runs.iter().flat_map(|(s, _, n)| (0..*n).map(move |_| *s));
-    let positions = runs
-        .iter()
-        .flat_map(|(_, p, n)| (0..*n).map(move |i| p + i));
-    (slots.collect(), positions.collect())
-}
-
-#[test]
-fn ragged_rows_match_cpu() {
-    let mut draws = Noise(43);
-    // A block over three slots, then rows past kept ones.
-    let launches: [&[(u32, u32, u32)]; 2] = [
-        &[(0, 0, 20), (1, 0, 5), (2, 0, 15)],
-        &[(0, 20, 1), (1, 5, 1), (3, 0, 3), (2, 15, 1)],
-    ];
-    // Reversed pages: no slot's rows lie where dense ones would.
-    let layouts: [&'static dyn Layout; 2] = [kept::DENSE, &kept::PAGED16];
-    let shapes = [
-        (Mask::Causal, 2u64, 2u64, 16u64),
-        (Mask::Causal, 4, 2, 64),
-        (Mask::Back(4), 4, 2, 64),
-    ];
-    for (mask, heads, kv_heads, width) in shapes {
-        let g = ragged(mask, heads, kv_heads, width);
-        let mut cases = Vec::new();
-        for settings in runs() {
-            // The flash rows kernel is causal only.
-            let favors = match mask {
-                Mask::Causal => &["flash", "attend"][..],
-                _ => &["attend"],
-            };
-            for &favored in favors {
-                for layout in layouts {
-                    cases.push((settings.clone(), favored, layout));
-                }
-            }
-        }
-        for &(ref settings, favored, layout) in &cases {
-            let (mut store, mut runner): (Store, Option<Box<dyn Run>>) = (Store::default(), None);
-            for runs in launches {
-                let (slots, positions) = rows(runs);
-                let (n, h, kv, w) = (
-                    slots.len(),
-                    heads as usize,
-                    kv_heads as usize,
-                    width as usize,
-                );
-                let furthest = *positions.iter().max().unwrap() as u64 + 1;
-                let inputs = [
-                    noise(vec![n, h, w], &mut draws),
-                    noise(vec![n, kv, w], &mut draws),
-                    noise(vec![n, kv, w], &mut draws),
-                    Tensor::u32(vec![n], slots),
-                    Tensor::u32(vec![n], positions),
-                ];
-                let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
-                let sizes = [
-                    (Seqs, 4),
-                    (Rows, n as u64),
-                    (Context, furthest),
-                    (Segments, runs.len() as u64),
-                ];
-                let mut device = Device::guess(settings).favoring(favored);
-                device.kept = layout;
-                let plan = lower(&g, 0, &sizes, &device).unwrap();
-                let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-                let kernel = format!("{favored}_rows");
-                assert!(names.contains(&kernel.as_str()), "{names:?}");
-                let got = step_plan(&mut runner, plan, settings, &inputs);
-                let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-                assert!(
-                    off < 1e-3,
-                    "{favored} {layout:?} on {runs:?} at {width}: off by {off:e}"
-                );
-            }
-        }
-    }
 }
 
 #[test]
@@ -263,8 +181,7 @@ fn delta_matches_interp() {
         runner.load(0, taps.view()).unwrap();
         let views: Vec<_> = inputs.iter().map(|t| t.view()).collect();
         let got = runner.run(&views).unwrap().remove(0);
-        let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-        assert!(off < 1e-4, "{:?}: off by {off:e}", settings.backend);
+        close(&got, &want[0], 1e-4, &format!("{:?}", settings.backend));
         // One 64-row plan. A cache launch binds the bucket.
         let mut plans = Cache::default();
         for len in [50, 33] {
@@ -288,11 +205,11 @@ fn delta_matches_interp() {
             runner.submit(0..runner.plan().steps.len()).unwrap();
             let out = runner.read(slot).unwrap().floats().unwrap()[..2 * rows * 48].to_vec();
             let got = padded(&Tensor::f32(vec![2, rows, 48], out), len);
-            let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-            assert!(
-                off < 1e-4,
-                "{len} rows on {:?}: off by {off:e}",
-                settings.backend
+            close(
+                &got,
+                &want[0],
+                1e-4,
+                &format!("{len} rows {:?}", settings.backend),
             );
         }
         assert_eq!(plans.len(), 1);
@@ -364,26 +281,12 @@ fn narrow_kept_matches() {
         for &layout in &layouts {
             for favored in ["attend", "flash", "listed_fused", "listed"] {
                 for settings in runs() {
-                    let (mut store, mut runner): (Store, Option<Box<dyn Run>>) =
-                        (Store::default(), None);
+                    let (mut store, mut runner) = (Store::default(), None);
                     for runs in [&[(0u32, 0u32, 6u32)][..], &[(0, 6, 1)][..]] {
-                        let (slots, positions) = rows(runs);
-                        let n = slots.len();
-                        let furthest = *positions.iter().max().unwrap() as u64 + 1;
-                        let inputs = [
-                            noise(vec![n, 4, 32], &mut draws),
-                            noise(vec![n, 2, 32], &mut draws),
-                            noise(vec![n, 2, 32], &mut draws),
-                            Tensor::u32(vec![n], slots),
-                            Tensor::u32(vec![n], positions),
-                        ];
+                        let widths: [&[usize]; 3] = [&[4, 32], &[2, 32], &[2, 32]];
+                        let (inputs, mut sizes) = kept_feeds(runs, &widths, &mut draws);
+                        sizes.push((Segments, runs.len() as u64));
                         let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
-                        let sizes = [
-                            (Seqs, 4),
-                            (Rows, n as u64),
-                            (Context, furthest),
-                            (Segments, runs.len() as u64),
-                        ];
                         let mut device = Device::guess(&settings)
                             .favoring(favored)
                             .pinned(pins.clone());
@@ -399,12 +302,12 @@ fn narrow_kept_matches() {
                         assert!(!names.contains(&"narrow"), "{names:?}");
                         assert!(plan.kept.iter().all(|k| k.1.form == form));
                         let got = step_plan(&mut runner, plan, &settings, &inputs);
-                        let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-                        assert!(
-                            off < tol,
-                            "{} {favored} {layout:?} on {:?}: off by {off:e}",
-                            form.name(),
-                            settings.backend
+                        let label = format!("{} {favored} {layout:?}", form.name());
+                        close(
+                            &got,
+                            &want[0],
+                            tol,
+                            &format!("{label} {:?}", settings.backend),
                         );
                     }
                 }
@@ -442,22 +345,6 @@ fn indexer_whole(heads: u64, dim: u64, mask: Option<Mask>) -> Graph {
     indexer(heads, dim, 64, None, mask)
 }
 
-/// Checks score parity, requiring exact -inf on masked entries.
-fn check_scores(got: &[f32], want: &[f32], tol: f32, label: &str) {
-    assert_eq!(got.len(), want.len(), "{label}: len mismatch");
-    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
-        if w == f32::NEG_INFINITY {
-            assert_eq!(g, f32::NEG_INFINITY, "{label}[{i}]: expected -inf, got {g}");
-        } else {
-            let diff = (g - w).abs();
-            assert!(
-                diff < tol,
-                "{label}[{i}]: got {g}, want {w} (diff {diff:e})"
-            );
-        }
-    }
-}
-
 #[test]
 fn indexer_ragged_matches() {
     let mut draws = Noise(53);
@@ -483,21 +370,12 @@ fn indexer_ragged_matches() {
                     if force_plain && dim == 6 {
                         continue;
                     }
-                    let (mut store, mut runner): (Store, Option<Box<dyn Run>>) =
-                        (Store::default(), None);
+                    let (mut store, mut runner) = (Store::default(), None);
                     for runs in launches {
-                        let (slots, positions) = rows(runs);
-                        let (n, h, d) = (slots.len(), heads as usize, dim as usize);
-                        let furthest = *positions.iter().max().unwrap() as u64 + 1;
-                        let inputs = [
-                            noise(vec![n, h, d], &mut draws),
-                            noise(vec![n, d], &mut draws),
-                            noise(vec![n, 1, h], &mut draws),
-                            Tensor::u32(vec![n], slots),
-                            Tensor::u32(vec![n], positions),
-                        ];
+                        let (h, d) = (heads as usize, dim as usize);
+                        let widths: [&[usize]; 3] = [&[h, d], &[d], &[1, h]];
+                        let (inputs, sizes) = kept_feeds(runs, &widths, &mut draws);
                         let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
-                        let sizes = [(Seqs, 4), (Rows, n as u64), (Context, furthest)];
                         let mut device = Device::guess(&settings);
                         device.kept = layout;
                         if force_plain {
@@ -513,12 +391,7 @@ fn indexer_ragged_matches() {
                         assert_eq!(names, ["scatter", expect], "{layout:?} {heads}x{dim}");
                         let got = step_plan(&mut runner, plan, &settings, &inputs);
                         let label = format!("{expect} {layout:?} {heads}x{dim} causal={causal}");
-                        check_scores(
-                            got.floats().unwrap(),
-                            want[0].floats().unwrap(),
-                            1e-4,
-                            &label,
-                        );
+                        close(&got, &want[0], 1e-4, &label);
                     }
                 }
             }
@@ -536,24 +409,14 @@ fn indexer_narrow_kept() {
         let pins = Pins::default().activations(BF16_FORM).kept(form);
         for &layout in &layouts {
             for settings in runs() {
-                let (mut store, mut runner): (Store, Option<Box<dyn Run>>) =
-                    (Store::default(), None);
+                let (mut store, mut runner) = (Store::default(), None);
                 for runs in [
                     &[(0u32, 0u32, 8u32), (1, 0, 5)][..],
                     &[(0, 8, 1), (1, 5, 1)][..],
                 ] {
-                    let (slots, positions) = rows(runs);
-                    let n = slots.len();
-                    let furthest = *positions.iter().max().unwrap() as u64 + 1;
-                    let inputs = [
-                        noise(vec![n, 4, 128], &mut draws),
-                        noise(vec![n, 128], &mut draws),
-                        noise(vec![n, 1, 4], &mut draws),
-                        Tensor::u32(vec![n], slots),
-                        Tensor::u32(vec![n], positions),
-                    ];
+                    let widths: [&[usize]; 3] = [&[4, 128], &[128], &[1, 4]];
+                    let (inputs, sizes) = kept_feeds(runs, &widths, &mut draws);
                     let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
-                    let sizes = [(Seqs, 4), (Rows, n as u64), (Context, furthest)];
                     let mut device = Device::guess(&settings).pinned(pins.clone());
                     device.kept = layout;
                     let plan = lower(&g, 0, &sizes, &device).unwrap();
@@ -561,13 +424,7 @@ fn indexer_narrow_kept() {
                     assert_eq!(names, ["scatter", "indexer_warp"], "{names:?}");
                     assert!(plan.kept.iter().all(|k| k.1.form == form));
                     let got = step_plan(&mut runner, plan, &settings, &inputs);
-                    let label = format!("{} {layout:?}", form.name());
-                    check_scores(
-                        got.floats().unwrap(),
-                        want[0].floats().unwrap(),
-                        tol,
-                        &label,
-                    );
+                    close(&got, &want[0], tol, &format!("{} {layout:?}", form.name()));
                 }
             }
         }
@@ -640,12 +497,7 @@ fn indexer_whole_matches() {
                 assert_eq!(names, [expect]);
                 let mut runner = open(plan, &settings).unwrap();
                 let got = runner.run(&views).unwrap().remove(0);
-                check_scores(
-                    got.floats().unwrap(),
-                    want[0].floats().unwrap(),
-                    1e-4,
-                    expect,
-                );
+                close(&got, &want[0], 1e-4, expect);
             }
         }
     }
@@ -670,68 +522,16 @@ fn indexer_128k_scratch() {
 
 #[test]
 fn sliding_ring_wraps() {
-    let dim = |name, size| Dim { name, size };
-    let dims = vec![
-        dim(Seqs, Size::Bounded(2)),
-        dim(Rows, Size::Bounded(4)),
-        dim(Context, Size::Bounded(24)),
-        dim(Heads, Size::Fixed(4)),
-        dim(KvHeads, Size::Fixed(2)),
-        dim(HeadDim, Size::Fixed(16)),
-    ];
-    let m = Model::new(dims);
-    let floats = |h| TensorType::new([Rows, h, HeadDim], DType::F32);
-    let ids = TensorType::new([Rows], DType::U32);
-    let [q, k, v, slots, positions] = m.entry(
-        EntryKind::Step,
-        [
-            Port {
-                role: Role::Tokens,
-                ty: floats(Heads),
-            },
-            Port {
-                role: Role::Tokens,
-                ty: floats(KvHeads),
-            },
-            Port {
-                role: Role::Tokens,
-                ty: floats(KvHeads),
-            },
-            Port {
-                role: Role::Slots,
-                ty: ids.clone(),
-            },
-            Port {
-                role: Role::Positions,
-                ty: ids,
-            },
-        ],
-    );
-    let kept = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
-    let (keys, values) = (m.kept(kept.clone()), m.kept(kept));
-    let by = [&slots, &positions];
-    let (k, v) = (k.append(&keys, by), v.append(&values, by));
-    let out = m.attend_rows(Mask::Back(3), 0.25, [&q, &k, &v], by, None);
-    let g = m.finish([(Role::Logits, &out)]);
+    let g = ragged_scaled([2, 4, 24], (Mask::Back(3), 0.25), [4, 2, 16], false);
     let mut draws = Noise(71);
     let mut batches = Vec::new();
     let mut store = Store::default();
-    for step in 0..6u32 {
-        let pos = step * 4;
-        let (s, p) = rows(&[(0, pos, 2), (1, pos, 2)]);
-        let (s2, p2) = rows(&[(0, pos + 2, 2), (1, pos + 2, 2)]);
-        for (sl, po) in [(s, p), (s2, p2)] {
-            let n = sl.len();
-            let feeds = vec![
-                noise(vec![n, 4, 16], &mut draws),
-                noise(vec![n, 2, 16], &mut draws),
-                noise(vec![n, 2, 16], &mut draws),
-                Tensor::u32(vec![n], sl),
-                Tensor::u32(vec![n], po),
-            ];
-            let want = run_kept(&g, &[], &mut store, 0, &feeds).unwrap().remove(0);
-            batches.push((feeds, want));
-        }
+    for step in 0..12u32 {
+        let runs = [(0, step * 2, 2), (1, step * 2, 2)];
+        let widths: [&[usize]; 3] = [&[4, 16], &[2, 16], &[2, 16]];
+        let (feeds, _) = kept_feeds(&runs, &widths, &mut draws);
+        let want = run_kept(&g, &[], &mut store, 0, &feeds).unwrap().remove(0);
+        batches.push((feeds, want));
     }
     for settings in runs() {
         for layout in [kept::DENSE, &kept::PAGED16] {
@@ -744,12 +544,11 @@ fn sliding_ring_wraps() {
                 assert_eq!(plan.kept_info[0].context, 8);
                 assert!(plan.table.is_none());
                 let got = step_plan(&mut runner, plan, &settings, feeds);
-                let off = max_abs_diff(got.floats().unwrap(), want.floats().unwrap());
-                assert!(
-                    off < 1e-4,
-                    "{:?} {}: off {off:e}",
-                    settings.backend,
-                    layout.name()
+                close(
+                    &got,
+                    want,
+                    1e-4,
+                    &format!("{:?} {layout:?}", settings.backend),
                 );
             }
         }
@@ -781,9 +580,9 @@ fn attend_flash_knobs() {
     assert!(sub.ways["flash"].len() < full.ways["flash"].len());
 }
 
-/// Each row's own taps, over whole sequences and ragged rows.
+/// Ragged conv references match whole sequences, row for row.
 #[test]
-fn dynamic_conv_matches() {
+fn conv_rows_match_whole() {
     let mut draws = Noise(11);
     let whole = graphs::conv_whole(&graphs::ConvWhole {
         seqs: 4,
@@ -803,48 +602,32 @@ fn dynamic_conv_matches() {
     });
     let launches: [&[(u32, u32, u32)]; 2] =
         [&[(0, 0, 7), (1, 0, 3)], &[(0, 7, 2), (1, 3, 1), (2, 0, 4)]];
-    for settings in runs() {
-        let device = Device::guess(&settings);
-        let inputs = [
-            noise(vec![2, 9, 6], &mut draws),
-            noise(vec![2, 9, 6, 3], &mut draws),
+    let inputs = [
+        noise(vec![2, 9, 6], &mut draws),
+        noise(vec![2, 9, 6, 3], &mut draws),
+    ];
+    let want = run(&whole, &[], 0, &inputs).unwrap();
+    // Slot 0 of the ragged steps is sequence 0 again.
+    let mut store = Store::default();
+    let (xs, ws) = (inputs[0].floats().unwrap(), inputs[1].floats().unwrap());
+    for launch in launches {
+        let (slots, positions) = rows(launch);
+        let n = slots.len();
+        let (x, w) = (
+            noise(vec![n, 6], &mut draws),
+            noise(vec![n, 6, 3], &mut draws),
+        );
+        let (first, count) = (launch[0].1 as usize, launch[0].2 as usize);
+        let feeds = [
+            Tensor::f32(vec![n, 6], splice(&x, &xs[first * 6..][..count * 6])),
+            Tensor::f32(vec![n, 6, 3], splice(&w, &ws[first * 18..][..count * 18])),
+            Tensor::u32(vec![n], slots),
+            Tensor::u32(vec![n], positions),
         ];
-        let want = run(&whole, &[], 0, &inputs).unwrap();
-        let plan = lower(&whole, 0, &[(Seqs, 2), (Context, 9)], &device).unwrap();
-        assert_eq!(plan.steps[0].kernel.name(), "conv_dynamic");
-        let got = step_plan(&mut None, plan, &settings, &inputs);
-        let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-        assert!(off < 1e-5, "whole: off by {off:e}");
-        // Slot 0 of the ragged steps is sequence 0 again.
-        let (mut store, mut runner): (Store, Option<Box<dyn Run>>) = (Store::default(), None);
-        let (xs, ws) = (inputs[0].floats().unwrap(), inputs[1].floats().unwrap());
-        for launch in launches {
-            let (slots, positions) = rows(launch);
-            let n = slots.len();
-            let (mut x, mut w) = (
-                noise(vec![n, 6], &mut draws),
-                noise(vec![n, 6, 3], &mut draws),
-            );
-            let (first, count) = (launch[0].1 as usize, launch[0].2 as usize);
-            x = Tensor::f32(vec![n, 6], splice(&x, &xs[first * 6..][..count * 6]));
-            w = Tensor::f32(vec![n, 6, 3], splice(&w, &ws[first * 18..][..count * 18]));
-            let feeds = [
-                x,
-                w,
-                Tensor::u32(vec![n], slots),
-                Tensor::u32(vec![n], positions),
-            ];
-            let want_rows = run_kept(&ragged, &[], &mut store, 0, &feeds).unwrap();
-            let want_rows = want_rows[0].floats().unwrap();
-            let same = &want[0].floats().unwrap()[first * 6..][..count * 6];
-            assert!(max_abs_diff(&want_rows[..count * 6], same) < 1e-6);
-            let sizes = [(Seqs, 4), (Rows, n as u64)];
-            let plan = lower(&ragged, 0, &sizes, &device).unwrap();
-            assert_eq!(plan.steps[0].kernel.name(), "conv_rows");
-            let got = step_plan(&mut runner, plan, &settings, &feeds);
-            let off = max_abs_diff(got.floats().unwrap(), want_rows);
-            assert!(off < 1e-5, "ragged {launch:?}: off by {off:e}");
-        }
+        let want_rows = run_kept(&ragged, &[], &mut store, 0, &feeds).unwrap();
+        let same = &want[0].floats().unwrap()[first * 6..][..count * 6];
+        let off = max_abs_diff(&want_rows[0].floats().unwrap()[..count * 6], same);
+        assert!(off < 1e-6, "{launch:?}: off by {off:e}");
     }
 }
 
@@ -893,7 +676,7 @@ fn cpu_ssm_matches_interp() {
     let plan = lower(&whole, 0, &[(Seqs, 2), (Context, 6)], &device).unwrap();
     assert_eq!(plan.steps[0].kernel.name(), "cpu_ssm");
     let got = step_plan(&mut None, plan, &native, &ins);
-    assert!(max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap()) < 1e-5);
+    close(&got, &want[0], 1e-5, "cpu_ssm");
 
     let r_ins = [
         noise(vec![4, 4, 4], &mut draws),
@@ -909,5 +692,5 @@ fn cpu_ssm_matches_interp() {
     let plan_r = lower(&ragged, 0, &[(Seqs, 2), (Rows, 4)], &device).unwrap();
     assert_eq!(plan_r.steps[0].kernel.name(), "cpu_ssm_rows");
     let got_r = step_plan(&mut None, plan_r, &native, &r_ins);
-    assert!(max_abs_diff(got_r.floats().unwrap(), want_r[0].floats().unwrap()) < 1e-5);
+    close(&got_r, &want_r[0], 1e-5, "cpu_ssm_rows");
 }

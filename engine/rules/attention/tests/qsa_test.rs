@@ -7,6 +7,7 @@ use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_kernels as _;
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Device, Pins, kept, lower};
+use tessera_rule_cases::testing::reverse_pages;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, fill, graphs, max_abs_diff};
@@ -291,15 +292,8 @@ fn qsa_ragged_matches_whole() {
                     &dev,
                 )
                 .unwrap();
-                let tables = [plan.table, plan.index_table];
                 let mut runner = open(plan, &settings).unwrap();
-                for table in tables.into_iter().flatten() {
-                    let pages: Vec<u8> = (0..table.len as u32)
-                        .rev()
-                        .flat_map(u32::to_le_bytes)
-                        .collect();
-                    runner.held_mut().upload(table, &pages).unwrap();
-                }
+                reverse_pages(runner.as_mut()).unwrap();
                 for (i, t) in w.iter().enumerate() {
                     runner.load(i as u32, t.view()).unwrap();
                 }
