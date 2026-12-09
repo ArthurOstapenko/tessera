@@ -6,6 +6,9 @@ pub mod modded_dac;
 pub mod nemotron_asr_stream;
 pub mod nemotron_parse;
 pub(crate) mod qwen3_vl;
+pub mod silero_vad;
+#[cfg(test)]
+mod silero_vad_test;
 pub mod tagger;
 pub mod vae;
 

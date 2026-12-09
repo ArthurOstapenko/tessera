@@ -20,4 +20,5 @@ serde_json = { version = "1", features = ["preserve_order"] }
 rmp-serde = "1"
 
 [dev-dependencies]
+tessera-bundle-core = { workspace = true, features = ["testing"] }
 tessera-testkit = { workspace = true }
