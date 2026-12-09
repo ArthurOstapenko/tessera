@@ -167,7 +167,6 @@ static __device__ __forceinline__ void mma_tile(
     u64 local = input_side ? (u64(ib0) * (n >> 1u) + u64(ob) * 64u) : (u64(ob) * (k >> 1u) + u64(ib0) * 64u);
     const u8* gb = mat + local * TB; bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
     u64 sG = (input_side ? u64(n >> 1u) : 64ull) * u64(TB);
-    u32 nw[trellis::blk_regs<K2>]; trellis::blk_load_k2<K2, true>(gb, tid, aligned, nw);
     trellis::word_map wm = trellis::book_map<K2, BOOK>(lane);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
     trellis::Sm70Acc acc_q[NT]; trellis::sm70_zero<NT>(acc_q); auto& dst_acc = acc_q;
@@ -176,6 +175,25 @@ static __device__ __forceinline__ void mma_tile(
     for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
     auto& dst_acc = acc;
 #endif
+    if constexpr (K2 == 8u && !is_db_smem<S>::value && BOOK != trellis::BOOK_PMUL1X_F16) {
+        if (blk_per == 1u) {
+            trellis::blk_direct_k4<BOOK, NT>(gb, j, lane, wm, sm.k.btab, [&]() {
+                if (j < nr) {
+                    u32 col = (ib0 << 7u) + (lane << 2u);
+                    float sc[4];
+                    if constexpr (TURNED) trellis::load4(su + col, sc);
+                    for (u32 r = j; r < nr; r += 8u)
+                        stage_row<TURNED>(x + u64(row_of(r)) * k + col, sc, sm.k.btab + (r >> 3u) * 512u, r & 7u, lane);
+                }
+            }, dst_acc);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+            trellis::sm70_flush<NT>(acc_q, acc, lane);
+#endif
+            trellis::scale_acc<BOOK, NT>(acc);
+            return;
+        }
+    }
+    u32 nw[trellis::blk_regs<K2>]; trellis::blk_load_k2<K2, true>(gb, tid, aligned, nw);
     u32 buf = 0u;
     for (u32 c0 = 0u; c0 < blk_per; c0 += CHUNK) {
         u32 nb = min(CHUNK, blk_per - c0);
@@ -317,6 +335,10 @@ struct dtr_run {
 DTR_M1F_DEF(dtr_m1f1, 1u, DTR_T1_BLK)
 DTR_M1F_DEF(dtr_m1f2, 2u, DTR_T2_BLK)
 DTR_M1F_DEF(dtr_m1f4, 4u, DTR_T4_BLK)
+#elif defined(MMA_ONLY_DTR_PMCGX)
+DTR_K4_PAIR(dtr_k4_pmcgx_t1, trellis::BOOK_PMCGX, 1u, DTR_T1_BLK)
+DTR_K4_PAIR(dtr_k4_pmcgx_t2, trellis::BOOK_PMCGX, 2u, DTR_T2_BLK)
+DTR_K4_PAIR(dtr_k4_pmcgx_t4, trellis::BOOK_PMCGX, 4u, DTR_T4_BLK)
 #elif defined(MMA_ONLY_DTR_PMUL1X)
 DTR_K4_PAIR(dtr_k4_pmul1x_t1, trellis::BOOK_PMUL1X, 1u, DTR_T1_BLK)
 DTR_K4_PAIR(dtr_k4_pmul1x_t2, trellis::BOOK_PMUL1X, 2u, DTR_T2_BLK)

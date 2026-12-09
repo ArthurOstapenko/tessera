@@ -557,6 +557,51 @@ TESSERA_FN void blk_stream_db_k2(const u8*& gb, u64 sG, u32 c0, u32 nb, u32 tota
         buf ^= 1u;
     }
 }
+
+// Loads one K=4 tile word with L2 evict-first.
+TESSERA_FN u32 ld_k4_evict(const u8* p, u64 pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u32 out;
+    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+                 : "=r"(out) : "l"(p), "l"(pol));
+    return out;
+#else
+    (void)pol;
+    return ld_nc_u32(p);
+#endif
+}
+
+// Single-block K=4 direct-warp MMA without SMEM weight staging.
+template <u32 BOOK, u32 NT, typename StageX, typename Acc>
+TESSERA_FN void blk_direct_k4(const u8* gb, u32 j, u32 lane, const word_map& wm,
+                              const u32* btab, StageX&& stage_x, Acc* acc) {
+    u64 pol = 0ull;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+#endif
+    const u8* wg = gb + (j << 7u) + (lane << 2u);
+    u32 raw[4];
+#pragma unroll
+    for (u32 u = 0u; u < 4u; u++) raw[u] = ld_k4_evict(wg + (u << 10u), pol);
+    stage_x();
+    prim::block_sync();
+    const u32* xb = btab + (lane << 1u);
+TESSERA_SM70_U1
+    for (u32 u = 0u; u < 8u; u++) {
+        u32 wv = raw[u & 3u], fa[4];
+        if (u < 4u) raw[u] = ld_k4_evict(wg + ((u + 4u) << 10u), pol);
+        decode_word<4u, BOOK>(wv, wm, fa);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+        sm70_btab_mma<NT>(fa, xb, 512u, u * 64u, lane, acc);
+#else
+#pragma unroll
+        for (u32 ti = 0u; ti < NT; ti++) {
+            uint2 b2 = *reinterpret_cast<const uint2*>(xb + ti * 512u + u * 64u);
+            u32 fb[2] = {b2.x, b2.y}; mma_m16n8k16(acc[ti], fa, fb);
+        }
+#endif
+    }
+}
 #endif
 
 }  // namespace trellis

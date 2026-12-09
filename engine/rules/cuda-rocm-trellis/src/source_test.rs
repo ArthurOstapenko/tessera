@@ -21,6 +21,7 @@ fn trellis_entries() {
         assert!(prefill_source().contains(entry), "missing {entry}");
     }
     for entry in [
+        "DTR_K4_PAIR(dtr_k4_pmcgx_t1,",
         "DTR_DEF(dtr_k4_t4s,",
         "DTR_DEF(dtr_k4_t4,",
         "DTR_DEF(dtr_k4_mul1_t1s,",
