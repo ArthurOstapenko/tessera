@@ -262,6 +262,23 @@ fn prefill_rows_cap() {
     assert!(guided(&["batch:rows=5", "batch:decode_steps=2"]) < guided(&["batch:rows=5"]));
     assert_eq!(drained(true), drained(false));
     assert_eq!(held(), [true, true, false, false, true, false]);
+    // Short prompts first, and long ones served all the same.
+    let off = ordered(&["batch:rows=8", "batch:order=0"]);
+    assert_eq!((ordered(&["batch:rows=8"]), off), (1, 6));
+    assert!(starved(&["batch:rows=8"]) < 20);
+    // A parked prompt beats a shorter, younger one.
+    let mut engine = toy_knobs(2, &["batch:rows=4"]);
+    let mut batch = Batch::new(&mut engine, Box::new(Fair));
+    let old = submit_tokens(&mut batch, toks(12), 1);
+    assert!(batch.step().unwrap());
+    let parked = batch.park().unwrap();
+    let mut batch = Batch::resumed(&mut engine, Box::new(Fair), parked);
+    let new = submit_tokens(&mut batch, toks(10), 1);
+    // Keys 8 and 10: the parked prompt goes first.
+    while old.lock().unwrap().is_empty() && new.lock().unwrap().is_empty() {
+        assert!(batch.step().unwrap());
+    }
+    assert!(!old.lock().unwrap().is_empty());
 }
 
 /// Whether `Hold` offers answers alone after each launch.
@@ -282,6 +299,42 @@ fn held() -> Vec<bool> {
             hold.holds(true, true)
         })
         .collect()
+}
+
+/// The first `n` toy prompt tokens.
+fn toks(n: u32) -> Vec<u32> {
+    (0..n).map(|i| (i * 7 + 3) % 31).collect()
+}
+
+/// First-token step of a short prompt behind a long one.
+fn ordered(flags: &[&str]) -> usize {
+    let mut engine = toy_knobs(2, flags);
+    let mut batch = Batch::new(&mut engine, Box::new(Fair));
+    submit_tokens(&mut batch, toks(40), 1);
+    let made = submit_tokens(&mut batch, toks(4), 1);
+    let mut steps = 0;
+    while made.lock().unwrap().is_empty() {
+        assert!(batch.step().unwrap() && steps < 20);
+        steps += 1;
+    }
+    steps
+}
+
+/// First-token step of a long prompt under endless short ones.
+fn starved(flags: &[&str]) -> usize {
+    let mut engine = toy_knobs(8, flags);
+    let mut batch = Batch::new(&mut engine, Box::new(Fair));
+    let made = submit_tokens(&mut batch, toks(40), 1);
+    let mut steps = 0;
+    while made.lock().unwrap().is_empty() {
+        // Twelve short prompt rows arrive for each eight-row step.
+        for _ in 0..3 {
+            submit_tokens(&mut batch, toks(4), 1);
+        }
+        assert!(batch.step().unwrap() && steps < 60);
+        steps += 1;
+    }
+    steps
 }
 
 /// Token events into a shared count.
