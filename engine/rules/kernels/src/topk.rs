@@ -30,9 +30,16 @@ tessera_lower::knob_table! {
     target_splits = TARGET_SPLITS, knob 1..=MAX_SPLITS as u64;
     min_width = MIN_WIDTH, knob 1024..=1_048_576;
     min_row_width = MIN_ROW_WIDTH, knob 1024..=1_048_576;
+    min_row_rows = MIN_ROW_ROWS, knob 1..=1024;
+    row_max_width = 0, knob 0..=1_048_576;
+    mid_row_max_width = 0, knob 0..=1_048_576;
     small_target_ctas = 64, chip "sm_121";
     target_splits = 16, chip "sm_121";
-    min_row_width = 4096, chip "sm_121";
+    min_width = 2048, chip "sm_121";
+    min_row_width = 2048, chip "sm_121";
+    min_row_rows = 1, chip "sm_121";
+    row_max_width = 6144, chip "sm_121";
+    mid_row_max_width = 8192, chip "sm_121";
 }
 
 tessera_lower::kernel_base! {
@@ -302,8 +309,16 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
         base_target
     };
     let max_splits = (width / SPLIT_WIDTH).clamp(1, text.tune.max_splits());
+    let prefer_row =
+        width <= plan.row_max_width() || (rows >= 16 && width <= plan.mid_row_max_width());
     let splits = plan
-        .splits(|| (target / rows).clamp(1, max_splits.min(plan.target_splits())))
+        .splits(|| {
+            if prefer_row {
+                1
+            } else {
+                (target / rows).clamp(1, max_splits.min(plan.target_splits()))
+            }
+        })
         .clamp(1, max_splits);
     let stage = |stage, splits| Topk {
         text,
@@ -316,7 +331,7 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
         whole,
     };
     if splits < 2 {
-        if rows < MIN_ROW_ROWS || width < plan.min_row_width() {
+        if rows < plan.min_row_rows() || width < plan.min_row_width() {
             return None;
         }
         let row = stage(ROW, 1);
