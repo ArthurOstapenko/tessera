@@ -35,7 +35,7 @@ jobs:
     if: github.event.pull_request.draft != true
     # The org's build-pool runners for this org's branches (small tier: git diff
     # and cargo metadata). A fork's code runs on a hosted runner instead.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_SMALL)['ci-changes'] || fromJSON(vars.RUNNERS_SMALL).default) || fromJSON(vars.RUNNERS_SMALL).fork }}
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_SMALL)['ci-changes'] || fromJSON(vars.RUNNERS_SMALL).default) || fromJSON(vars.RUNNERS_SMALL || '{}').fork || 'ubuntu-slim' }}
     permissions:
       contents: read
       checks: read
@@ -103,7 +103,7 @@ jobs:
     # The org's build-pool runners for this org's branches (medium tier: stickler
     # occasionally exceeds the sm pod memory limit and gets OOM-killed). A fork's
     # code runs on a hosted runner instead.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_X64)['ci-lint'] || fromJSON(vars.RUNNERS_X64).default) || fromJSON(vars.RUNNERS_X64).fork }}
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_X64)['ci-lint'] || fromJSON(vars.RUNNERS_X64).default) || fromJSON(vars.RUNNERS_X64 || '{}').fork || 'ubuntu-latest' }}
     permissions:
       contents: read
       actions: write
@@ -159,7 +159,7 @@ jobs:
     if: needs.changes.outputs.build == 'true' && github.event_name != 'merge_group'
     # The org's build-pool runners for this org's branches (large tier: peaks at
     # ~3.5 GiB). A fork's code runs on a hosted runner instead.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_X64)['ci-linux'] || fromJSON(vars.RUNNERS_X64).default) || fromJSON(vars.RUNNERS_X64).fork }}
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_X64)['ci-linux'] || fromJSON(vars.RUNNERS_X64).default) || fromJSON(vars.RUNNERS_X64 || '{}').fork || 'ubuntu-latest' }}
     env:
       # The pod gets 4 CPUs (bursting to 6) and 4.5 GiB, but nproc shows the host's cores.
       CARGO_BUILD_JOBS: 4
@@ -233,7 +233,7 @@ jobs:
     if: needs.changes.outputs.build == 'true' && github.event_name == 'merge_group'
     # The org's build-pool runners for this org's branches (medium tier: peaks at
     # ~1.7 GiB). A merge group only holds those, so it never takes the hosted fallback.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_X64)['ci-queue'] || fromJSON(vars.RUNNERS_X64).default) || fromJSON(vars.RUNNERS_X64).fork }}
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_X64)['ci-queue'] || fromJSON(vars.RUNNERS_X64).default) || fromJSON(vars.RUNNERS_X64 || '{}').fork || 'ubuntu-latest' }}
     env:
       # The pod gets 2 CPUs (bursting to 4) and 2.5 GiB, but nproc shows the host's cores.
       CARGO_BUILD_JOBS: 4
@@ -278,7 +278,7 @@ jobs:
     # The org's build-pool runners for this org's branches: every leg runs
     # clippy on the merged tessera-engine crate (large tier).
     # A fork's code runs on a hosted runner instead.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_X64)['ci-features'] || fromJSON(vars.RUNNERS_X64).default) || fromJSON(vars.RUNNERS_X64).fork }}
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_X64)['ci-features'] || fromJSON(vars.RUNNERS_X64).default) || fromJSON(vars.RUNNERS_X64 || '{}').fork || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -381,7 +381,7 @@ jobs:
     # not compile C, so the job does not need a macOS SDK.
     needs: changes
     if: needs.changes.outputs.build == 'true' && needs.changes.outputs.arm64 == 'true' && github.event_name != 'merge_group'
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_ARM)['ci-arm64'] || fromJSON(vars.RUNNERS_ARM).default) || fromJSON(vars.RUNNERS_ARM).fork }}
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_ARM)['ci-arm64'] || fromJSON(vars.RUNNERS_ARM).default) || fromJSON(vars.RUNNERS_ARM || '{}').fork || 'ubuntu-24.04-arm' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -425,7 +425,7 @@ jobs:
     if: github.event_name == 'pull_request' && needs.changes.outputs.similarity == 'true'
     # The org's build-pool runners for this org's branches (medium tier: peaks at
     # ~0.7 GiB and 4 CPUs). A fork's code runs on a hosted runner instead.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_X64)['ci-similarity'] || fromJSON(vars.RUNNERS_X64).default) || fromJSON(vars.RUNNERS_X64).fork }}
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_X64)['ci-similarity'] || fromJSON(vars.RUNNERS_X64).default) || fromJSON(vars.RUNNERS_X64 || '{}').fork || 'ubuntu-latest' }}
     steps:
       # Full history, so new files count from the base branch.
       - uses: actions/checkout@v4
@@ -443,7 +443,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.build == 'true' && needs.changes.outputs.platforms == 'true' && github.event_name != 'merge_group'
     # CUDA 13.0 packages target 24.04. Newer glibc breaks nvcc.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_X64)['ci-platforms'] || fromJSON(vars.RUNNERS_X64).default) || fromJSON(vars.RUNNERS_X64).fork }}
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_X64)['ci-platforms'] || fromJSON(vars.RUNNERS_X64).default) || fromJSON(vars.RUNNERS_X64 || '{}').fork || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1

@@ -58,7 +58,7 @@ env:
 
 jobs:
   build:
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_MAC)['macos-build'] || fromJSON(vars.RUNNERS_MAC).default) || fromJSON(vars.RUNNERS_MAC).fork }}
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_MAC)['macos-build'] || fromJSON(vars.RUNNERS_MAC).default) || fromJSON(vars.RUNNERS_MAC || '{}').fork || 'macos-15' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1

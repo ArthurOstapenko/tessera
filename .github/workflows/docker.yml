@@ -37,7 +37,7 @@ concurrency:
 jobs:
   plan:
     if: github.event.pull_request.draft != true
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_SMALL)['docker-plan'] || fromJSON(vars.RUNNERS_SMALL).default) || fromJSON(vars.RUNNERS_SMALL).fork }}
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_SMALL)['docker-plan'] || fromJSON(vars.RUNNERS_SMALL).default) || fromJSON(vars.RUNNERS_SMALL || '{}').fork || 'ubuntu-slim' }}
     outputs:
       build: ${{ steps.check.outputs.build }}
       hwtest: ${{ steps.check.outputs.hwtest }}
@@ -118,7 +118,7 @@ jobs:
   k8s:
     needs: plan
     if: needs.plan.outputs.k8s == 'true'
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_X64)['docker-k8s'] || fromJSON(vars.RUNNERS_X64).default) || fromJSON(vars.RUNNERS_X64).fork }}
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_X64)['docker-k8s'] || fromJSON(vars.RUNNERS_X64).default) || fromJSON(vars.RUNNERS_X64 || '{}').fork || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - name: Validate Kubernetes examples
@@ -139,24 +139,27 @@ jobs:
         include:
           - arch: amd64
             runners: X64
+            fork: ubuntu-latest
             platform: linux/amd64
             features: cuda,rocm
             target: prebuilt
             libs: libnvrtc.so.13 libamdhip64.so.7 libhiprtc.so.7 libibverbs.so.1
           - arch: arm64
             runners: ARM
+            fork: ubuntu-24.04-arm
             platform: linux/arm64
             features: cuda,rocm
             target: prebuilt
             libs: libnvrtc.so.13 libibverbs.so.1
           - arch: intel
             runners: X64
+            fork: ubuntu-latest
             platform: linux/amd64
             # Level Zero and ocloc load at run time. No build-time deps.
             features: intel
             target: prebuilt-intel
             libs: libze_loader.so.1 libze_intel_gpu.so.1 libocloc.so libibverbs.so.1
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars[format('RUNNERS_{0}', matrix.runners)])['docker-build'] || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)]).default) || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)]).fork }}
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars[format('RUNNERS_{0}', matrix.runners)])['docker-build'] || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)]).default) || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)] || '{}').fork || matrix.fork }}
     permissions:
       contents: read
       packages: write
@@ -221,7 +224,7 @@ jobs:
       needs.plan.outputs.publish == 'true' &&
       needs.build.result == 'success' &&
       (needs.k8s.result == 'success' || needs.k8s.result == 'skipped')
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_X64)['docker-manifest'] || fromJSON(vars.RUNNERS_X64).default) || fromJSON(vars.RUNNERS_X64).fork }}
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_X64)['docker-manifest'] || fromJSON(vars.RUNNERS_X64).default) || fromJSON(vars.RUNNERS_X64 || '{}').fork || 'ubuntu-latest' }}
     permissions:
       contents: read
       packages: write
@@ -287,20 +290,24 @@ jobs:
           - backend: cuda
             arch: amd64
             runners: X64
+            fork: ubuntu-latest
             platform: linux/amd64
           - backend: cuda
             arch: arm64
             runners: ARM
+            fork: ubuntu-24.04-arm
             platform: linux/arm64
           - backend: rocm
             arch: amd64
             runners: X64
+            fork: ubuntu-latest
             platform: linux/amd64
           - backend: intel
             arch: amd64
             runners: X64
+            fork: ubuntu-latest
             platform: linux/amd64
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars[format('RUNNERS_{0}', matrix.runners)])['docker-hwtest'] || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)]).default) || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)]).fork }}
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars[format('RUNNERS_{0}', matrix.runners)])['docker-hwtest'] || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)]).default) || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)] || '{}').fork || matrix.fork }}
     permissions:
       contents: read
       packages: write
@@ -368,7 +375,7 @@ jobs:
     name: hwtest (metal/arm64)
     needs: plan
     if: needs.plan.outputs.hwtest == 'true'
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_MAC)['docker-hwtest-metal'] || fromJSON(vars.RUNNERS_MAC).default) || fromJSON(vars.RUNNERS_MAC).fork }}
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_MAC)['docker-hwtest-metal'] || fromJSON(vars.RUNNERS_MAC).default) || fromJSON(vars.RUNNERS_MAC || '{}').fork || 'macos-15' }}
     permissions:
       contents: read
       packages: write
