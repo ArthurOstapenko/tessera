@@ -519,7 +519,11 @@ fn pf_cuda_edges() {
         (0..rows * spec.hidden).map(val).collect(),
     );
     let w = vec![0.5f32; rows * 2];
-    for knobs in [&[][..], &["ordered=1"][..]] {
+    for knobs in [
+        &[][..],
+        &["ordered=1"][..],
+        &["ordered=0", "fused_cast=1"][..],
+    ] {
         let cases = [
             (
                 "all_off_rank",
@@ -758,6 +762,16 @@ fn pf_fuse_and_swizzle() {
         &[],
         "#define PF_DOWN_SWIZZLE 4",
     ));
+    let tp4 = moe_graph(spec_dims(256, 8, 6144, 512, 6144), None);
+    let p_2304 = pk(&gb10, &tp4, "trellis_k4_mul1", 2304, &[]);
+    assert_entries("tp4_2304_ord", &p_2304, &["pf_dn1_k4_mul1"]);
+    let p_4096 = pk(&gb10, &tp4, "trellis_k4_mul1", 4096, &[]);
+    assert!(has_def(
+        &p_4096,
+        "pf_dn2_k4_mul1",
+        "#define PF_DOWN_SWIZZLE 1"
+    ));
+    assert!(!entries(&p_4096, |_| true).contains(&"ptr_cast_bf16"));
     // Non-MX8 lowers at 2 rows/expert on sm_121.
     let g128 = moe_graph(spec_dims(128, 8, 512, 512, 512), None);
     let has_pf = |f, r, ks| has_rule(&pk(&gb10, &g128, f, r, ks), "picked_trellis_moe_prefill");

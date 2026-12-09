@@ -78,6 +78,33 @@ static __device__ __forceinline__ void pf_order_finish(
         if (lane == 0u) o.done[u64(ob) * tokens + m] = 0u;
     }
 }
+// Casts finished f32 scratch slice to BF16 and discards L2.
+static __device__ __forceinline__ void pf_cast_finish(
+    const pf_order& o, u32 ob, u32 num_t, float* out, u32 n) {
+    __shared__ bool last;
+    u32 tid = threadIdx.x;
+    prim::block_sync();
+    __threadfence();
+    if (tid == 0u) last = (atomicAdd(o.done + ob, 1u) == num_t - 1u);
+    prim::block_sync();
+    if (!last) return;
+    __threadfence();
+    u32 tokens = o.rows / o.k_top, j = tid >> 5u, lane = tid & 31u, c = lane << 2u;
+    const float* base = o.pick + u64(ob) * tokens * 128u;
+    for (u32 m = j; m < tokens; m += 8u) {
+        float4 v = __ldcg(reinterpret_cast<const float4*>(base + u64(m) * 128u + c));
+        u16* dst = reinterpret_cast<u16*>(out) + u64(m) * n + (ob << 7u) + c;
+        u32 p0 = prim::to_bf16x2(v.x, v.y), p1 = prim::to_bf16x2(v.z, v.w);
+        asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(dst), "r"(p0), "r"(p1) : "memory");
+        __syncwarp();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        if ((lane & 7u) == 0u)
+            asm volatile("discard.global.L2 [%0], 128;" :: "l"(base + u64(m) * 128u + c) : "memory");
+#endif
+    }
+    prim::block_sync();
+    if (tid == 0u) o.done[ob] = 0u;
+}
 // Writes zeros for off-rank routes so tokens still complete.
 static __device__ __forceinline__ void pf_order_off(
     const pf_order& o, const u32* rids, u32 nr, u32 ob0, bool has1, float* out, u32 n, bool out_bf16) {
