@@ -1,6 +1,6 @@
 //! Split-K decode kernels and knob helpers for `picked_trellis`.
 
-use super::moe::{BLOCK, SMEM, THREADS, picked_needs, pmul1x_only};
+use super::moe::{BLOCK, SMEM, THREADS, picked_needs};
 use super::{arg_bits, elem, is_k2_form, trellis_source_with};
 use crate::{Backend, f32_only, io_defs, needs};
 use tessera_graph::Order;
@@ -87,19 +87,49 @@ pub(crate) fn pf_blk(entry: &str, bm: usize) -> (&'static str, u32) {
 
 const MAX_SPLIT_MIN_BLOCKS: u32 = 4;
 
+/// Uniform mcg/mul1/pmul1x k2/k3/k4 entry dispatch for `mma.cu`.
+macro_rules! book_k_entry {
+    ([$($pfx:tt),*], $sfx:literal, $book:expr, $bits:expr, $gen:expr) => {
+        match ($book, $bits) {
+            (0, 4) => concat!($($pfx,)* "k2_mcg", $sfx),
+            (0, 6) => concat!($($pfx,)* "k3_mcg", $sfx),
+            (0, 8) => concat!($($pfx,)* "k4_mcg", $sfx),
+            (1, 4) => concat!($($pfx,)* "k2_mul1", $sfx),
+            (1, 6) => concat!($($pfx,)* "k3_mul1", $sfx),
+            (1, 8) => concat!($($pfx,)* "k4_mul1", $sfx),
+            (4, 4) => concat!($($pfx,)* "k2_pmul1x", $sfx),
+            (4, 6) => concat!($($pfx,)* "k3_pmul1x", $sfx),
+            (4, 8) => concat!($($pfx,)* "k4_pmul1x", $sfx),
+            _ => $gen,
+        }
+    };
+}
+pub(crate) use book_k_entry;
+
+/// Defines for one uniform-book entry in `mma.cu`.
+pub(crate) fn single_book_only(
+    defs: &mut Vec<(&'static str, usize)>,
+    site: &Coded,
+    bits: u32,
+    book: u32,
+) {
+    if site.turned && matches!(book, 0 | 4) && matches!(bits, 4 | 6 | 8) {
+        let k2 = bits as usize;
+        defs.extend([
+            ("MMA_ONLY_BOOK", book as usize),
+            ("MMA_ONLY_K", k2 / 2),
+            ("MMA_ONLY_K2", k2),
+        ]);
+    }
+}
+
 fn split_entry_name(k: &PickedTrellisSplit) -> &'static str {
-    let book = if k.site.turned { k.book } else { 0 };
+    let book = if k.site.turned { k.book } else { u32::MAX };
     match (book, k.bits) {
         (2, 6) => "ptr_k3_pmcgx_sk_t",
         (2, 8) => "ptr_k4_pmcgx_sk_t",
         (2, _) => "ptr_pmcgx_sk_t",
-        (1, 4) => "ptr_k2_mul1_sk",
-        (1, 6) => "ptr_k3_mul1_sk",
-        (1, 8) => "ptr_k4_mul1_sk",
-        (4, 4) => "ptr_k2_pmul1x_sk",
-        (4, 6) => "ptr_k3_pmul1x_sk",
-        (4, 8) => "ptr_k4_pmul1x_sk",
-        (_, _) => "ptr_gen_sk",
+        (b, bits) => book_k_entry!(["ptr_"], "_sk", b, bits, "ptr_gen_sk"),
     }
 }
 
@@ -107,7 +137,7 @@ fn split_source(k: &PickedTrellisSplit) -> Source {
     let entry = split_entry_name(k);
     let mut defs = vec![("PTR_ONLY_SPLIT", 1)];
     k.dk.push_plain(&mut defs, entry == "ptr_gen_sk");
-    pmul1x_only(&mut defs, &k.site, k.bits, k.book);
+    single_book_only(&mut defs, &k.site, k.bits, k.book);
     trellis_source_with(entry, io_defs(defs, k.site.x_bf16, false, false))
 }
 

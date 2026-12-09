@@ -1,7 +1,9 @@
 //! CUDA picked trellis matmul for MoE experts.
 
 use super::moe_decode::{CodedChain, MixSite, match_mix, walk_chain};
-use super::moe_split::{DecodeKnobs, apply_decode_trip, propose_split};
+use super::moe_split::{
+    DecodeKnobs, apply_decode_trip, book_k_entry, propose_split, single_book_only,
+};
 use super::{
     arg_bits, cast_kernel, elem, find_matmul, is_k2_form, k2_l2_ok, max_tiles, meta_len, mx8_codes,
     pre_len, pre_name, pre_needs, pre_smem, prefill_defs, prefill_source_with, prep_entry, sm120,
@@ -74,20 +76,20 @@ macro_rules! pf_entry {
             (false, 2, 6) => concat!("ptr_pf", $tile, "_t"),
             (false, 2, 8) => concat!("ptr_pf", $tile, "_k4_t"),
             (false, 2, _) => concat!("ptr_pf", $tile, "_pmcgx_t"),
-            (false, 1, 4) => concat!("ptr_pf", $tile, "_k2_mul1"),
-            (false, 1, 6) => concat!("ptr_pf", $tile, "_k3_mul1"),
-            (false, 1, 8) => concat!("ptr_pf", $tile, "_k4_mul1"),
-            (false, 4, 4) => concat!("ptr_pf", $tile, "_k2_pmul1x"),
-            (false, 4, 6) => concat!("ptr_pf", $tile, "_k3_pmul1x"),
-            (false, 4, 8) => concat!("ptr_pf", $tile, "_k4_pmul1x"),
-            (false, _, _) => concat!("ptr_pf", $tile, "_gen"),
+            (false, b, k) => book_k_entry!(
+                ["ptr_pf", $tile, "_"],
+                "",
+                b,
+                k,
+                concat!("ptr_pf", $tile, "_gen")
+            ),
         }
     };
 }
 
 fn entry_name(k: &PickedTrellis) -> &'static str {
     let k2 = is_k2_form(k.bits, k.book);
-    let book = if k.site.turned { k.book } else { 0 };
+    let book = if k.site.turned { k.book } else { u32::MAX };
     match k.bm {
         Some(8) => pf_entry!(1, k2, book, k.bits),
         Some(16) => pf_entry!(2, k2, book, k.bits),
@@ -98,31 +100,8 @@ fn entry_name(k: &PickedTrellis) -> &'static str {
             (false, 2, 6) => "ptr_k3_pmcgx_t",
             (false, 2, 8) => "ptr_k4_pmcgx_t",
             (false, 2, _) => "ptr_pmcgx_t",
-            (false, 1, 4) => "ptr_k2_mul1_t",
-            (false, 1, 6) => "ptr_k3_mul1_t",
-            (false, 1, 8) => "ptr_k4_mul1_t",
-            (false, 4, 4) => "ptr_k2_pmul1x_t",
-            (false, 4, 6) => "ptr_k3_pmul1x_t",
-            (false, 4, 8) => "ptr_k4_pmul1x_t",
-            (false, _, _) => "ptr_gen",
+            (false, b, bits) => book_k_entry!(["ptr_"], "_t", b, bits, "ptr_gen"),
         },
-    }
-}
-
-/// Defines that build only the pmul1x hand entry of `mma.cu`.
-pub(crate) fn pmul1x_only(
-    defs: &mut Vec<(&'static str, usize)>,
-    site: &Coded,
-    bits: u32,
-    book: u32,
-) {
-    if site.turned && book == 4 && matches!(bits, 4 | 6 | 8) {
-        let k2 = bits as usize;
-        defs.extend([
-            ("MMA_ONLY_BOOK", 4),
-            ("MMA_ONLY_K", k2 / 2),
-            ("MMA_ONLY_K2", k2),
-        ]);
     }
 }
 
@@ -136,7 +115,7 @@ fn picked_source(k: &PickedTrellis) -> Source {
     if is_k2_form(k.bits, k.book) {
         defs.push(("MMA_ONLY_K2_GEN", 1));
     }
-    pmul1x_only(&mut defs, &k.site, k.bits, k.book);
+    single_book_only(&mut defs, &k.site, k.bits, k.book);
     if let Some(bm) = k.bm {
         let nt = match bm {
             8 => 1,
@@ -441,6 +420,9 @@ macro_rules! pre_rows {
             (true, _, 2, _) => pre_row!("ptr_pre", $nt, "_pmcgx_k2"),
             (true, _, 1, _) => pre_row!("ptr_pre", $nt, "_mul1_f16"),
             (true, _, _, _) => pre_row!("ptr_pre", $nt, "_mcg_f16"),
+            (false, true, 0, 4) => pre_row!("ptr_pre", $nt, "_k2_mcg_t"),
+            (false, true, 0, 6) => pre_row!("ptr_pre", $nt, "_k3_mcg_t"),
+            (false, true, 0, 8) => pre_row!("ptr_pre", $nt, "_k4_mcg_t"),
             (false, true, 1, 4) => pre_row!("ptr_pre", $nt, "_k2_mul1_t"),
             (false, true, 1, 6) => pre_row!("ptr_pre", $nt, "_k3_mul1_t"),
             (false, true, 1, 8) => pre_row!("ptr_pre", $nt, "_k4_mul1_t"),
@@ -477,7 +459,7 @@ fn pre_source(k: &PickedPrefill) -> Source {
     let (k2, s) = (pre_uses_k2(k), &k.site);
     let entry = pre_entry(k, mix_bf16);
     let only_pmcgx = !k2 && s.turned && k.book == 2;
-    let only_mul1 = !k2 && s.turned && matches!(k.book, 1 | 4) && matches!(k.bits, 4 | 6 | 8);
+    let only_mul1 = !k2 && s.turned && matches!(k.book, 0 | 1 | 4) && matches!(k.bits, 4 | 6 | 8);
     let blk_def = match (k.bm, only_pmcgx || only_mul1) {
         (128, true) => "DTR_T16_BLK",
         (128, false) => "DTR_GEN16_BLK",

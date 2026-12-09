@@ -105,6 +105,8 @@ fn picked_knobs_lower() {
         (&g, k3, 8, "ptr_pf1_t", "DTR_T1_BLK 4"),
         (&g, mx, 64, "ptr_pf2_pmcgx_t", "DTR_T2_BLK 3"),
         (&g, k3, 192, "ptr_pf4_t", "DTR_T4_BLK 2"),
+        (&g, "trellis_k4", 8, "ptr_pf1_k4_mcg", "DTR_T1_BLK 4"),
+        (&g_gen, "trellis_k4", 8, "ptr_pf1_gen", "DTR_GEN_BLK 2"),
         (&g_gen, k3, 8, "ptr_pf1_gen", "DTR_GEN_BLK 2"),
     ] {
         let steps = check(gr, f, rows, "pf_min_blocks=4,split_k=2");
@@ -194,7 +196,7 @@ fn picked_splitk_parity() {
     const W: Option<&[u32]> = Some(&[2, 3, 4, 3, 2, 4, 3, 4]);
     let (k3, mx) = ("trellis_k3_pmcgx", "trellis_mix_pmcgx");
     let (e3, eg) = ("ptr_k3_pmcgx_sk_t", "ptr_gen_sk");
-    let cases: [Spec; 8] = [
+    let cases: [Spec; 9] = [
         (k3, None, [true, true, false], [0, 1, 1], e3, "split_k=2"),
         (k3, None, [true, false, false], [1, 2, 2], e3, "split_k=3"),
         (
@@ -212,6 +214,14 @@ fn picked_splitk_parity() {
             [2, 1, 1],
             "ptr_k4_pmcgx_sk_t",
             "split_k=4",
+        ),
+        (
+            "trellis_k4",
+            None,
+            [true, true, false],
+            [0, 1, 1],
+            "ptr_k4_mcg_sk",
+            "split_k=2",
         ),
         (
             "trellis_k2_pmul1x",
@@ -337,6 +347,9 @@ fn picked_book_prefill_parity() {
     }
     let mut rng = Noise(0x2E11_4B07);
     for (form, tag) in [
+        ("trellis_k2", "k2_mcg"),
+        ("trellis_k3", "k3_mcg"),
+        ("trellis_k4", "k4_mcg"),
         ("trellis_k2_mul1", "k2_mul1"),
         ("trellis_k2_pmul1x", "k2_pmul1x"),
         ("trellis_k4_pmul1x", "k4_pmul1x"),

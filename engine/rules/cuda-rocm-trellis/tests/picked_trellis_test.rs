@@ -69,6 +69,10 @@ fn cuda_picked_trellis_selection() {
         ("trellis_mix_pmcgx", false, true, 0, "ptr_gen_sk"),
         ("trellis_mix", true, true, 0, "ptr_gen_sk"),
         ("trellis_mix_mul1", true, true, 0, "ptr_gen_sk"),
+        ("trellis_k2", true, true, 0, "ptr_k2_mcg_sk"),
+        ("trellis_k3", true, true, 0, "ptr_k3_mcg_sk"),
+        ("trellis_k4", true, true, 0, "ptr_k4_mcg_sk"),
+        ("trellis_k4", false, true, 0, "ptr_gen_sk"),
         ("trellis_k4_pmul1x", true, true, 0, "ptr_k4_pmul1x_sk"),
     ];
     for (fname, turned, repeat, post, want_entry) in cases {
@@ -168,6 +172,13 @@ fn cuda_picked_prefill_selection() {
             true,
             "ptr_pre16_k4_pmul1x_t",
         ),
+        ("trellis_k2", true, 512, true, "ptr_pre8_k2_mcg_t"),
+        ("trellis_k3", true, 512, true, "ptr_pre8_k3_mcg_t"),
+        ("trellis_k4", true, 2048, true, "ptr_pre16_k4_mcg_t"),
+        ("trellis_k4", false, 512, true, "ptr_pre8_gen"),
+        ("trellis_k2", true, 2048, false, "ptr_pf4_k2_mcg"),
+        ("trellis_k3", true, 2048, false, "ptr_pf4_k3_mcg"),
+        ("trellis_k4", true, 2048, false, "ptr_pf4_k4_mcg"),
         ("trellis_k4_pmul1x", true, 2048, false, "ptr_pf4_k4_pmul1x"),
     ];
     for (fname, turned, m, bf16, last) in cases {
@@ -435,6 +446,9 @@ fn cuda_picked_trellis_parity() {
         ("trellis_mix_pmcgx", Some(&mix_w[..]), true, false, 2, 2, 72),
         ("trellis_k2_pmul1x", None, true, true, 0, 1, 1),
         ("trellis_k3_pmul1x", None, true, false, 1, 2, 4),
+        ("trellis_k2", None, true, true, 0, 1, 1),
+        ("trellis_k3", None, true, false, 1, 2, 4),
+        ("trellis_k4", None, true, true, 0, 2, 64),
         ("trellis_k4_pmul1x", None, true, true, 0, 2, 64),
         ("trellis_mix_pmul1x", Some(&mix_w[..]), true, true, 0, 1, 64),
     ];
@@ -489,6 +503,9 @@ fn cuda_picked_trellis_parity() {
         ("trellis_k3_pmcgx", None, true, 0, "ptr_pf1_t"),
         ("trellis_k4_pmcgx", None, true, 0, "ptr_pf1_k4_t"),
         ("trellis_mix", m16, true, 0, "ptr_pf1_gen"),
+        ("trellis_k2", None, true, 0, "ptr_pf1_k2_mcg"),
+        ("trellis_k3", None, true, 0, "ptr_pf1_k3_mcg"),
+        ("trellis_k4", None, true, 0, "ptr_pf1_k4_mcg"),
         ("trellis_k2_pmul1x", None, true, 0, "ptr_pf1_k2_pmul1x"),
         ("trellis_k4_pmul1x", None, true, 0, "ptr_pf1_k4_pmul1x"),
     ];

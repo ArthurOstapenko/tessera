@@ -551,11 +551,7 @@ static __device__ __noinline__ void ptr_pmcgx_split_call(
                                                   p, r, sm);
 }
 
-#if PTR_K3_MIN_BLOCKS > 4
-#define PTR_SK_K3_BLK 4
-#else
-#define PTR_SK_K3_BLK PTR_K3_MIN_BLOCKS
-#endif
+#define PTR_SK_K3_BLK (PTR_K3_MIN_BLOCKS > 4 ? 4 : PTR_K3_MIN_BLOCKS)
 #define PTR_SK_GEN_BLK (PTR_GEN_MIN_BLOCKS > 4 ? 4 : PTR_GEN_MIN_BLOCKS)
 
 #define PTR_BOOK_SK_DEF(NAME, K2, BOOK)                                                           \
@@ -572,6 +568,8 @@ static __device__ __noinline__ void ptr_pmcgx_split_call(
 
 #if defined(MMA_ONLY_BOOK) && MMA_ONLY_BOOK == 4
 PTR_BOOK_SK_DEF(MMA_NAME3(ptr_k, MMA_ONLY_K, _pmul1x_sk), MMA_ONLY_K2, trellis::BOOK_PMUL1X)
+#elif defined(MMA_ONLY_BOOK) && MMA_ONLY_BOOK == 0
+PTR_BOOK_SK_DEF(MMA_NAME3(ptr_k, MMA_ONLY_K, _mcg_sk), MMA_ONLY_K2, trellis::BOOK_MCG)
 #else
 PTR_BOOK_SK_DEF(ptr_k3_pmcgx_sk_t, 6u, trellis::BOOK_PMCGX)
 PTR_BOOK_SK_DEF(ptr_k4_pmcgx_sk_t, 8u, trellis::BOOK_PMCGX)
@@ -645,6 +643,8 @@ static __device__ __noinline__ void ptr_pmcgx_call(
 #if !defined(MMA_ONLY_KIND) || MMA_ONLY_KIND == 2
 #if defined(MMA_ONLY_BOOK) && MMA_ONLY_BOOK == 4
 PTR_BOOK_DEF(MMA_NAME3(ptr_k, MMA_ONLY_K, _pmul1x_t), MMA_ONLY_K2, trellis::BOOK_PMUL1X)
+#elif defined(MMA_ONLY_BOOK) && MMA_ONLY_BOOK == 0
+PTR_BOOK_DEF(MMA_NAME3(ptr_k, MMA_ONLY_K, _mcg_t), MMA_ONLY_K2, trellis::BOOK_MCG)
 #elif !defined(MMA_ONLY_K2_GEN)
 // Specialized rotated picked expert matmuls.
 PTR_PMCGX_DEF(ptr_k3_pmcgx_t, 6u)
@@ -962,24 +962,21 @@ static __device__ void ptr_pf_pmcgx_go(
 
 #if !defined(MMA_ONLY_KIND) || MMA_ONLY_KIND == 3
 #if defined(MMA_ONLY_BOOK) && MMA_ONLY_BOOK == 4
-PTR_PF_BOOK(MMA_NAME3(ptr_pf, MMA_ONLY_NT, MMA_NAME3(_k, MMA_ONLY_K, _pmul1x)), MMA_ONLY_K2,
-            trellis::BOOK_PMUL1X, MMA_ONLY_NT, MMA_NAME3(DTR_T, MMA_ONLY_NT, _BLK))
+PTR_PF_BOOK(MMA_NAME3(ptr_pf, MMA_ONLY_NT, MMA_NAME3(_k, MMA_ONLY_K, _pmul1x)), MMA_ONLY_K2, trellis::BOOK_PMUL1X, MMA_ONLY_NT, MMA_NAME3(DTR_T, MMA_ONLY_NT, _BLK))
+#elif defined(MMA_ONLY_BOOK) && MMA_ONLY_BOOK == 0
+PTR_PF_BOOK(MMA_NAME3(ptr_pf, MMA_ONLY_NT, MMA_NAME3(_k, MMA_ONLY_K, _mcg)), MMA_ONLY_K2, trellis::BOOK_MCG, MMA_ONLY_NT, MMA_NAME3(DTR_T, MMA_ONLY_NT, _BLK))
 #elif !defined(MMA_ONLY_K2_GEN)
+#define PTR_PF_BOOK3(K, K2, BOOK) PTR_PF_BOOK(ptr_pf1_k##K##_mul1, K2, BOOK, 1u, DTR_T1_BLK) PTR_PF_BOOK(ptr_pf2_k##K##_mul1, K2, BOOK, 2u, DTR_T2_BLK) PTR_PF_BOOK(ptr_pf4_k##K##_mul1, K2, BOOK, 4u, DTR_T4_BLK)
 PTR_PF_FAST(ptr_pf1_t, 6u, 1u, DTR_T1_BLK)
 PTR_PF_FAST(ptr_pf2_t, 6u, 2u, DTR_T2_BLK)
 PTR_PF_FAST(ptr_pf4_t, 6u, 4u, DTR_T4_BLK)
 PTR_PF_FAST(ptr_pf1_k4_t, 8u, 1u, DTR_T1_BLK)
 PTR_PF_FAST(ptr_pf2_k4_t, 8u, 2u, DTR_T2_BLK)
 PTR_PF_FAST(ptr_pf4_k4_t, 8u, 4u, DTR_T4_BLK)
-PTR_PF_BOOK(ptr_pf1_k2_mul1, 4u, trellis::BOOK_MUL1, 1u, DTR_T1_BLK)
-PTR_PF_BOOK(ptr_pf2_k2_mul1, 4u, trellis::BOOK_MUL1, 2u, DTR_T2_BLK)
-PTR_PF_BOOK(ptr_pf4_k2_mul1, 4u, trellis::BOOK_MUL1, 4u, DTR_T4_BLK)
-PTR_PF_BOOK(ptr_pf1_k3_mul1, 6u, trellis::BOOK_MUL1, 1u, DTR_T1_BLK)
-PTR_PF_BOOK(ptr_pf2_k3_mul1, 6u, trellis::BOOK_MUL1, 2u, DTR_T2_BLK)
-PTR_PF_BOOK(ptr_pf4_k3_mul1, 6u, trellis::BOOK_MUL1, 4u, DTR_T4_BLK)
-PTR_PF_BOOK(ptr_pf1_k4_mul1, 8u, trellis::BOOK_MUL1, 1u, DTR_T1_BLK)
-PTR_PF_BOOK(ptr_pf2_k4_mul1, 8u, trellis::BOOK_MUL1, 2u, DTR_T2_BLK)
-PTR_PF_BOOK(ptr_pf4_k4_mul1, 8u, trellis::BOOK_MUL1, 4u, DTR_T4_BLK)
+PTR_PF_BOOK3(2, 4u, trellis::BOOK_MUL1)
+PTR_PF_BOOK3(3, 6u, trellis::BOOK_MUL1)
+PTR_PF_BOOK3(4, 8u, trellis::BOOK_MUL1)
+#undef PTR_PF_BOOK3
 PTR_PF_PMCGX(ptr_pf1_pmcgx_t, 1u, DTR_T1_BLK)
 PTR_PF_PMCGX(ptr_pf2_pmcgx_t, 2u, DTR_T2_BLK)
 PTR_PF_PMCGX(ptr_pf4_pmcgx_t, 4u, DTR_T4_BLK)

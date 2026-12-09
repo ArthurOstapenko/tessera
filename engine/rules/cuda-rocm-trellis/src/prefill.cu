@@ -870,6 +870,10 @@ PTR_PRE_PMCGX(ptr_pre16_pmcgx_t, 16u, PTR_T16_BLK)
 #define PTR_M1_S _pmul1x_t
 #define PTR_M1_BOOK trellis::BOOK_PMUL1X
 #define PTR_M1_K2_BLK DTR_T8_BLK
+#elif PRE_ONLY_BOOK == 0
+#define PTR_M1_S _mcg_t
+#define PTR_M1_BOOK trellis::BOOK_MCG
+#define PTR_M1_K2_BLK DTR_T8_BLK
 #else
 #define PTR_M1_S _mul1_t
 #define PTR_M1_BOOK trellis::BOOK_MUL1
