@@ -72,21 +72,21 @@ static __device__ __forceinline__ void dtr_mma_loop(
     }
 }
 
-template <u32 K2, u32 BOOK, u32 NT, bool HALF = false>
+template <u32 K2, u32 BOOK, u32 NT, bool HALF = false, bool PIPE_W = false>
 static __device__ __forceinline__ void dtr_run_mma(
     const u32* wtiles, const u32* btab, u32 j, u32 lane, u32 active_ti,
     const trellis::word_map& wm, float acc[NT][4]) {
 #if DTR_MX8
     if constexpr ((K2 % 2u) == 0u && (trellis::book_scale<BOOK>() == 1.0f || BOOK == trellis::BOOK_PMUL1X_F16 || BOOK == trellis::BOOK_MUL1_F16)) {
         if constexpr (NT >= 2u) {
-            if (active_ti < NT) { trellis::blk_mma_mx8<K2 / 2u, BOOK, NT, true>(wtiles, btab, j, lane, wm, acc, active_ti); return; }
+            if (active_ti < NT) { trellis::blk_mma_mx8<K2 / 2u, BOOK, NT, true, false, PIPE_W>(wtiles, btab, j, lane, wm, acc, active_ti); return; }
         }
-        trellis::blk_mma_mx8<K2 / 2u, BOOK, NT>(wtiles, btab, j, lane, wm, acc);
+        trellis::blk_mma_mx8<K2 / 2u, BOOK, NT, false, false, PIPE_W>(wtiles, btab, j, lane, wm, acc);
     } else if constexpr (BOOK == trellis::BOOK_PMUL1X_F16 || trellis::e4m3_pair(BOOK)) {
         if constexpr (NT >= 2u) {
-            if (active_ti < NT) { trellis::blk_mma_mx8_k2<K2, BOOK, NT, true>(wtiles, btab, j, lane, wm, acc, active_ti); return; }
+            if (active_ti < NT) { trellis::blk_mma_mx8_k2<K2, BOOK, NT, true, PIPE_W>(wtiles, btab, j, lane, wm, acc, active_ti); return; }
         }
-        trellis::blk_mma_mx8_k2<K2, BOOK, NT>(wtiles, btab, j, lane, wm, acc);
+        trellis::blk_mma_mx8_k2<K2, BOOK, NT, false, PIPE_W>(wtiles, btab, j, lane, wm, acc);
     }
     (void)active_ti;
 #else
@@ -238,7 +238,7 @@ static __device__ __forceinline__ void dtr_kloop(
 #if defined(PTR_PREFILL)
             dtr_run_mma<K2, BOOK, NT>(wtiles, btab[bst], j, lane, active_ti, wm, acc);
 #else
-            dtr_run_mma<K2, BOOK, NT>(W_DIR ? reinterpret_cast<const u32*>(gb_cur) : wtiles[st], btab[bst], j, lane, active_ti, wm, acc);
+            dtr_run_mma<K2, BOOK, NT, false, W_DIR>(W_DIR ? reinterpret_cast<const u32*>(gb_cur) : wtiles[st], btab[bst], j, lane, active_ti, wm, acc);
 #endif
             if (has_nxt) prim::block_sync();
         }
