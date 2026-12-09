@@ -176,6 +176,12 @@ fn twy_cuda_parity() {
     (fk.0[4], fk.1[4]) = pack(&[4, 4], Bf, &[1.0; 16]);
     rok(run.as_mut(), &g_ref, &mut st, &fk, "fb_kk");
     rok(run.as_mut(), &g_ref, &mut st, &b4(218, 503), "fb_after");
+    let mut hf = batch(dm, &[0; 32], &seq(32, 222), Bf, 504);
+    let hg =
+        |i: usize| [-120.0f32, -0.05, -0.05, -0.05][i % 4] - 200.0 * f32::from(i == 21 || i == 69);
+    (hf.0[3], hf.1[3]) = pack(&[32, 4], Bf, &(0..128).map(hg).collect::<Vec<_>>());
+    run.replan(&lp(32)).unwrap();
+    rok(run.as_mut(), &g_ref, &mut st, &hf, "hard_forget");
     let (q4d, f16d) = ([32u64, 16, 128, 128], [4, 2, 128, 24]);
     for (tag, d_u, dt, odt, d4, n, sd) in [
         ("f16_w24", &d_f16, Fh, Bf, f16d, 16usize, 401i64),

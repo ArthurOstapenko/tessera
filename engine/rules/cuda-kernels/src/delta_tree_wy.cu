@@ -486,8 +486,7 @@ TESSERA_FN bool twy_scan_decay_rate(
     if (lane < cnt) {
         u64 rh = u64(sm.row_idx[lane]) * u64(heads) + u64(h);
         float raw_g = twy_load_io(decay, rh, g_fmt); bv = twy_load_io(rate, rh, r_fmt);
-        if constexpr (SSD) { if (!(raw_g <= 0.0f) || !(fabsf(bv) <= 1e4f)) bad = true; }
-        else { if (!(raw_g <= 0.0f && raw_g >= -88.0f) || !(fabsf(bv) <= 16.0f)) bad = true; }
+        if (!(raw_g <= 0.0f) || !(fabsf(bv) <= (SSD ? 1e4f : 16.0f))) bad = true;
         gv = fmaxf(fminf(raw_g, 0.0f), -88.0f);
     }
     twy_aux(sm, 1u, lane) = bv;
