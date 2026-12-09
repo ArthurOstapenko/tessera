@@ -1,10 +1,11 @@
 //! Fused CUDA decode 2-projection ReLU^2 rotated trellis MoE.
 
-use tessera_cuda_linear::relu2::{group_draft, is_k2_form, match_relu2_chain, max_tiles, meta_len};
+use crate::relu2::{group_draft, match_relu2_chain};
 use tessera_cuda_rocm_trellis::dtr_needs;
 use tessera_device::{cuda_rule, f32_only};
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS, x_accepts};
+use tessera_linear::trellis_form::{is_k2_form, max_tiles, meta_len};
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Tree, form::Load as Stored,
 };

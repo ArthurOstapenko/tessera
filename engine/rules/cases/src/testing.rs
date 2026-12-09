@@ -2,6 +2,7 @@
 
 mod case;
 mod check;
+pub mod cuda;
 mod parity;
 pub mod scope;
 pub mod trellis;

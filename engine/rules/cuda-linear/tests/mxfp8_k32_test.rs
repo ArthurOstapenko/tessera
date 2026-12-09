@@ -2,10 +2,14 @@
 
 mod common;
 
+use tessera_rule_cases::testing::{
+    cuda::cuda_runner, cuda::ref_out, cuda::step_entry, cuda::step_text, names,
+};
+
 use tessera_cuda_linear as _;
 
-use common::{assert_close, cuda_asked, gpu_out, names, rand_tensor, ref_out, step_entry};
-use common::{cuda_runner, step_text, with_knobs};
+use common::with_knobs;
+use common::{assert_close, cuda_asked, gpu_out, rand_tensor};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, PathSeg, TensorType};

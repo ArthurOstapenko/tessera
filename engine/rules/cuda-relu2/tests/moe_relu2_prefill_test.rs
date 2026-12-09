@@ -2,61 +2,27 @@
 
 mod common;
 
+use common::{R2Cfg, entry_of, ergo_moe_graph, r2_knobs, shard4};
 use tessera_cuda_linear as _;
-
-#[derive(Clone, Copy)]
-struct R2Cfg {
-    experts: u64,
-    top_k: u64,
-    hidden: u64,
-    ffn: u64,
-    signs_in: bool,
-    signs_out: bool,
-    with_tail: bool,
-    extra_relu_reader: bool,
-}
-
-use common::{cuda_runner, cuda_sized, find_step, names, opt_bf16_x, push_f32_weight, ref_out};
-use common::{step_entry, step_text, without_prefix};
+use tessera_cuda_relu2 as _;
 use tessera_device::{Backend, flatten_for};
-use tessera_graph::{
-    Act, DType, Dim, DimExpr, DimName::Rows, Entry, EntryKind, Graph, MoeShard, NodeId, Numerics,
-    Op, Output, Parts, PathSeg, Placement, Port, Role, Row, Select, Shape as GShape, Stage,
-    TensorType, View, shard_mode,
-};
+use tessera_graph::{DimName::Rows, Graph, MoeShard, PathSeg, Placement};
 use tessera_interp::Tensor;
-use tessera_lower::{
-    Cluster, Compute, Device, Knobs, Pins, Plan, Platform, Settings, Weight, ZoneKind, form, lower,
-};
+use tessera_lower::{Compute, Device, Knobs, Plan, Platform, Settings, Weight, form, lower};
 use tessera_mem::trellis;
+use tessera_rule_cases::testing::cuda::{cuda_runner, cuda_sized, find_step, opt_bf16_x};
+use tessera_rule_cases::testing::cuda::{ref_out, step_text};
+use tessera_rule_cases::testing::{cuda::without_prefix, names};
 use tessera_run::{Run, open};
-use tessera_testkit::{Noise, cosine_f32, graphs, x_pair_of};
+use tessera_testkit::{Noise, cosine_f32, graphs::with_bf16_x, x_pair_of};
 
-use form::{BF16_FORM, Load as Stored, named};
-use graphs::{push_node, with_bf16_x};
+use form::{Load as Stored, named};
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
+use tessera_kernels as _;
+use tessera_linear as _;
 
-impl R2Cfg {
-    const fn new(e: u64, tk: u64, h: u64, f: u64, si: bool, so: bool, tail: bool) -> Self {
-        Self {
-            experts: e,
-            top_k: tk,
-            hidden: h,
-            ffn: f,
-            signs_in: si,
-            signs_out: so,
-            with_tail: tail,
-            extra_relu_reader: false,
-        }
-    }
-    const fn ergo() -> Self {
-        Self::new(256, 8, 8192, 4096, true, true, true)
-    }
-    const fn small() -> Self {
-        Self::new(8, 2, 256, 256, true, true, true)
-    }
-}
+const R2_PF: &str = "picked_trellis_relu2_prefill";
 
 fn cuda_plat(arch: &str, name: &str, units: usize, bw: f64, mx8: bool) -> Platform {
     cuda_sized(arch, name, units, bw, Some(mx8))
@@ -81,23 +47,10 @@ fn r2_device(
     ranks: usize,
     rank: u32,
 ) -> Device {
-    let mut pins = Pins::default()
-        .pin("w", named(up_f).unwrap())
-        .pin("w.down", named(dn_f).unwrap());
-    if bf16 {
-        (pins.activations, pins.outputs) = (BF16_FORM, BF16_FORM);
-    }
-    let mut dev = Device::default()
-        .on(plat.clone())
-        .with_compute(compute)
-        .pinned(pins);
-    if ranks > 1 {
-        dev = dev
-            .zoned(Cluster::mesh(ranks, ZoneKind::Gpu))
-            .ranked((0..ranks as u32).collect())
-            .as_rank(rank);
-    }
-    dev
+    // Without this bar, decode takes small row counts.
+    common::r2_device(plat, [up_f, dn_f], bf16, compute, ranks, rank)
+        .without("picked_trellis_r2_dec_up")
+        .without("picked_trellis_r2_dec_down")
 }
 
 fn r2_dev(plat: &Platform, up_f: &str, dn_f: &str, bf16: bool) -> Device {
@@ -105,147 +58,7 @@ fn r2_dev(plat: &Platform, up_f: &str, dn_f: &str, bf16: bool) -> Device {
 }
 
 fn pf_knobs(pairs: &[(&str, u64)]) -> Knobs {
-    let mut k = Knobs::default();
-    for &(name, val) in pairs {
-        k.set(&format!("picked_trellis_relu2_prefill:{name}"), val)
-            .unwrap();
-    }
-    k
-}
-
-fn add_row(g: &mut Graph, stage: Stage, args: Vec<NodeId>, ty: TensorType) -> NodeId {
-    push_node(g, Op::Row(Row(vec![stage])), args, ty)
-}
-
-fn ergo_moe_graph(c: R2Cfg) -> Graph {
-    let (r, tk, h, f, ex) = (
-        DimExpr::from(Rows),
-        DimExpr::Const(c.top_k),
-        DimExpr::Const(c.hidden),
-        DimExpr::Const(c.ffn),
-        DimExpr::Const(c.experts),
-    );
-    let ty = |s: Vec<DimExpr>| TensorType::new(s, DType::F32);
-    let (x_ty, ids_ty) = (
-        ty(vec![r.clone(), h.clone()]),
-        TensorType::new(vec![r.clone(), tk.clone()], DType::U32),
-    );
-    let (ffn_ty, hid_ty) = (
-        ty(vec![r.clone(), tk.clone(), f.clone()]),
-        ty(vec![r.clone(), tk.clone(), h.clone()]),
-    );
-    let mut inputs = vec![
-        Port {
-            role: Role::Logits,
-            ty: x_ty.clone(),
-        },
-        Port {
-            role: Role::Tokens,
-            ty: ids_ty.clone(),
-        },
-    ];
-    let mut g = Graph::new(vec![Dim::bounded(Rows, 4096)]);
-    let mut x = push_node(
-        &mut g,
-        Op::Input { entry: 0, port: 0 },
-        vec![],
-        x_ty.clone(),
-    );
-    let ids = push_node(&mut g, Op::Input { entry: 0, port: 1 }, vec![], ids_ty);
-    if c.signs_in {
-        let sg = push_f32_weight(&mut g, &["signs_in"], vec![h.clone()]);
-        x = add_row(&mut g, Stage::Mul, vec![x, sg], x_ty);
-    }
-    let sh1 = vec![r.clone(), DimExpr::Const(1), h.clone()];
-    let x_rsh = push_node(
-        &mut g,
-        Op::View(View::Reshape(GShape(sh1.clone()))),
-        vec![x],
-        ty(sh1),
-    );
-    let x_exp = push_node(
-        &mut g,
-        Op::View(View::Expand {
-            axis: 1,
-            to: tk.clone(),
-        }),
-        vec![x_rsh],
-        hid_ty.clone(),
-    );
-    let turn =
-        |g: &mut Graph, src: NodeId, names: [&[&str]; 3], out_d: &DimExpr, in_d: &DimExpr| {
-            let w = push_f32_weight(g, names[0], vec![ex.clone(), out_d.clone(), in_d.clone()]);
-            let su = push_f32_weight(g, names[1], vec![ex.clone(), in_d.clone()]);
-            let sv = push_f32_weight(g, names[2], vec![ex.clone(), out_d.clone()]);
-            let (in_ty, out_ty) = (
-                ty(vec![r.clone(), tk.clone(), in_d.clone()]),
-                ty(vec![r.clone(), tk.clone(), out_d.clone()]),
-            );
-            let w_ty = ty(vec![r.clone(), tk.clone(), out_d.clone(), in_d.clone()]);
-            let wp = push_node(g, Op::Select(Select::Gather), vec![w, ids], w_ty);
-            let sup = push_node(g, Op::Select(Select::Gather), vec![su, ids], in_ty.clone());
-            let svp = push_node(g, Op::Select(Select::Gather), vec![sv, ids], out_ty.clone());
-            let sc = add_row(g, Stage::Mul, vec![src, sup], in_ty.clone());
-            let ht = add_row(g, Stage::Hadamard { block: 128 }, vec![sc], in_ty);
-            let mm = push_node(g, Op::Matmul, vec![ht, wp], out_ty.clone());
-            g.nodes[mm.0 as usize].numerics = Some(Numerics::default());
-            let yh = add_row(g, Stage::Hadamard { block: 128 }, vec![mm], out_ty.clone());
-            add_row(g, Stage::Mul, vec![yh, svp], out_ty)
-        };
-    let up_out = turn(&mut g, x_exp, [&["w"], &["su"], &["sv"]], &f, &h);
-    let relu = add_row(&mut g, Stage::Act(Act::Relu), vec![up_out], ffn_ty.clone());
-    let inner = add_row(&mut g, Stage::Mul, vec![relu, relu], ffn_ty);
-    let mut cur = turn(
-        &mut g,
-        inner,
-        [&["w", "down"], &["su", "down"], &["sv", "down"]],
-        &h,
-        &f,
-    );
-    if c.signs_out {
-        let sg = push_f32_weight(&mut g, &["signs_out"], vec![h.clone()]);
-        cur = add_row(&mut g, Stage::Mul, vec![cur, sg], hid_ty.clone());
-    }
-    if c.with_tail {
-        let en_w = push_f32_weight(&mut g, &["expert_norm"], vec![ex, h.clone()]);
-        let en = push_node(
-            &mut g,
-            Op::Select(Select::Gather),
-            vec![en_w, ids],
-            hid_ty.clone(),
-        );
-        let rms = add_row(&mut g, Stage::Rms { eps: 1e-6 }, vec![cur], hid_ty.clone());
-        g.nodes[rms.0 as usize].numerics = Some(Numerics::default());
-        let normed = add_row(&mut g, Stage::Mul, vec![rms, en], hid_ty);
-        let g_ty = ty(vec![r.clone(), tk]);
-        inputs.push(Port {
-            role: Role::Logits,
-            ty: g_ty.clone(),
-        });
-        let gates = push_node(&mut g, Op::Input { entry: 0, port: 2 }, vec![], g_ty);
-        cur = push_node(&mut g, Op::Mix(1), vec![normed, gates], ty(vec![r, h]));
-        g.nodes[cur.0 as usize].numerics = Some(Numerics::default());
-    }
-    let mut outputs = vec![Output {
-        node: cur,
-        role: Role::Logits,
-    }];
-    if c.extra_relu_reader {
-        outputs.push(Output {
-            node: relu,
-            role: Role::Logits,
-        });
-    }
-    g.entries.push(Entry {
-        kind: EntryKind::Forward,
-        inputs,
-        outputs,
-    });
-    g
-}
-
-fn entry_of<'a>(plan: &'a Plan, name: &str) -> &'a str {
-    step_entry(find_step(plan, name))
+    r2_knobs(R2_PF, pairs)
 }
 
 fn has_def(plan: &Plan, name: &str, needle: &str) -> bool {
@@ -284,63 +97,11 @@ fn assert_pf_declined(plan: &Plan, label: &str) {
     );
 }
 
-fn strip_all_reduce(mut g: Graph) -> Graph {
-    let ar: Vec<(NodeId, NodeId)> = g
-        .nodes
-        .iter()
-        .enumerate()
-        .filter_map(|(i, n)| match &n.op {
-            Op::Row(r) if r.0 == [Stage::AllReduce] => Some((NodeId(i as u32), n.args[0])),
-            _ => None,
-        })
-        .collect();
-    assert!(!ar.is_empty(), "shard_mode should insert AllReduce");
-    let mut keep = vec![true; g.nodes.len()];
-    for &(id, src) in &ar {
-        keep[id.0 as usize] = false;
-        for n in &mut g.nodes {
-            n.args
-                .iter_mut()
-                .filter(|a| **a == id)
-                .for_each(|a| *a = src);
-        }
-        g.entries[0]
-            .outputs
-            .iter_mut()
-            .filter(|o| o.node == id)
-            .for_each(|o| o.node = src);
-    }
-    let (mut remap, mut nodes) = (vec![NodeId(0); g.nodes.len()], Vec::new());
-    for (i, mut n) in g.nodes.into_iter().enumerate() {
-        if keep[i] {
-            n.args.iter_mut().for_each(|a| *a = remap[a.0 as usize]);
-            remap[i] = NodeId(nodes.len() as u32);
-            nodes.push(n);
-        }
-    }
-    g.entries[0]
-        .outputs
-        .iter_mut()
-        .for_each(|o| o.node = remap[o.node.0 as usize]);
-    g.nodes = nodes;
-    g
-}
-
 #[test]
 fn r2_ergo_shards() {
     let base = ergo_moe_graph(R2Cfg::ergo());
-    let part = |m| {
-        strip_all_reduce(
-            shard_mode(&base, &Parts::even(4), &|_, _, _, _| true, m)
-                .unwrap()
-                .graph,
-        )
-    };
-    let (tp, ep, epbal) = (
-        part(MoeShard::Tp),
-        part(MoeShard::Ep),
-        part(MoeShard::EpBal(24)),
-    );
+    let [tp, ep, epbal] =
+        [MoeShard::Tp, MoeShard::Ep, MoeShard::EpBal(24)].map(|m| shard4(&base, m));
     for (pname, plat) in [("gb10", gb10_plat()), ("sm120", sm120_plat())] {
         for (sname, g, rank) in [
             ("tp-r0", &tp, 0u32),
@@ -403,11 +164,7 @@ fn r2_ergo_shards() {
             w.ty.placement = Placement::split(0);
         }
     }
-    let ep_rgm = strip_all_reduce(
-        shard_mode(&ep_base, &Parts::even(4), &|_, _, _, _| true, MoeShard::Ep)
-            .unwrap()
-            .graph,
-    );
+    let ep_rgm = shard4(&ep_base, MoeShard::Ep);
     let mut ep_dev = r2_device(&sm120_plat(), f, f, true, Compute::Bf16, 4, 0);
     let ep_def = lower(&ep_rgm, 0, &[(Rows, 256)], &ep_dev).unwrap();
     ep_dev.knobs = pf_knobs(&[("skip_zero", 0)]);

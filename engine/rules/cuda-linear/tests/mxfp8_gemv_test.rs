@@ -2,12 +2,14 @@
 
 mod common;
 
+use tessera_rule_cases::testing::{
+    cuda::cuda_settings, cuda::cuda_sized, cuda::opt_bf16_x, cuda::ref_out, cuda::step_entry,
+    cuda::step_text,
+};
+
 use tessera_cuda_linear as _;
 
-use common::{
-    act_in, cuda_settings, cuda_sized, gpu_out, opt_bf16_x, push_relu2, ref_out, step_entry,
-    step_text,
-};
+use common::{act_in, gpu_out, push_relu2};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Dim, Graph, NodeId};
 use tessera_interp::Tensor;

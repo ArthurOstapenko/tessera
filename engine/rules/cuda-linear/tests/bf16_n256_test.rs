@@ -2,18 +2,15 @@
 
 mod common;
 
+use common::*;
 use tessera_cuda_linear as _;
-
 use tessera_device_linear as _;
-
-use common::{Epi, act_in, assert_close, avoids, cuda_host, cuda_runner, exact_layer0, gpu_out};
-use common::{lin_graph, names};
-use common::{rand_tensor, ref_out, step_entry, step_text, with_knobs, with_matmul_layer};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Graph};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{Compute, Device, Pins, Plan, Platform, Settings, Shape, Site, explain, lower};
+use tessera_rule_cases::testing::{cuda::*, names};
 use tessera_testkit::Noise;
 
 const N256: &str = "cuda_mm_bf16_n256";

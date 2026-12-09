@@ -10,7 +10,6 @@ mod mxfp8_k32;
 mod mxfp8_narrow;
 pub mod mxfp8_prefill;
 mod picked_mxfp4;
-pub mod relu2;
 mod shared_relu2;
 
 use tessera_device::module_text as kernel_text;
@@ -56,7 +55,7 @@ pub fn plain_bf16(form: &dyn Stored) -> Option<bool> {
     }
 }
 
-pub(crate) fn flag(cond: bool, bit: u32) -> u32 {
+pub fn flag(cond: bool, bit: u32) -> u32 {
     if cond { bit } else { 0 }
 }
 

@@ -1,10 +1,14 @@
 mod common;
 
+use tessera_rule_cases::testing::{
+    cuda::cuda_runner, cuda::opt_bf16_x, cuda::push_f32_weight, cuda::step_entry,
+    cuda::without_prefix, names,
+};
+
 use tessera_cuda_linear as _;
 
-use common::without_prefix;
-use common::{cuda_asked, cuda_runner, names, opt_bf16_x, push_f32_weight, push_relu2};
-use common::{rule_steps, step_entry};
+use common::rule_steps;
+use common::{cuda_asked, push_relu2};
 use tessera_cuda_rocm_trellis as _;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;

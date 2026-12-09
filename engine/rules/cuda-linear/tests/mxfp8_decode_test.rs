@@ -2,12 +2,15 @@
 
 mod common;
 
+use tessera_rule_cases::testing::{
+    cuda::cuda_settings, cuda::cuda_sized, cuda::ref_out, cuda::step_entry, cuda::step_text, names,
+};
+
 use tessera_cuda_linear as _;
 use tessera_device_linear as _;
 
 use common::{
-    Epi, act_in, assert_close, avoids, cuda_gb10, cuda_settings, cuda_sized, gpu_out, lin_graph,
-    names, rand_tensor, ref_out, step_entry, step_text, with_knobs,
+    Epi, act_in, assert_close, avoids, cuda_gb10, gpu_out, lin_graph, rand_tensor, with_knobs,
 };
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Graph};

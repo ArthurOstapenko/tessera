@@ -69,7 +69,6 @@ fn knobs_and_bounds() {
         crate::mxfp8_decode::SRC,
         crate::mxfp8_k32::SRC,
         crate::mxfp8_prefill::SRC,
-        crate::relu2::MOE_RELU2_PF,
         crate::shared_relu2::SHARED_RELU2,
         crate::mxfp8_narrow::SRC,
     ];
@@ -79,7 +78,6 @@ fn knobs_and_bounds() {
         ("cuda_mxfp8_decode:evict", 2),
         ("cuda_mm_mxfp8_prefill:mm128_min_blocks", 3),
         ("cuda_mm_bf16_n256:red_min_blocks", 7),
-        ("picked_trellis_relu2_prefill:up_min_blocks", 3),
         ("trellis_shared_relu2:evict", 2),
         ("mxfp8_narrow:min_narrow_k", 128),
         ("mxfp8_k32:str_min", 10),

@@ -1,11 +1,11 @@
 //! Fused CUDA prefill 2-projection ReLU^2 rotated trellis MoE.
 
-use crate::flag;
+use tessera_cuda_linear::flag;
 use tessera_cuda_rocm_trellis::{coded_compute, dtr_needs, parse_trellis, prefill_min_rows};
 use tessera_device::{Backend, cuda_rule, f32_only, needs};
 use tessera_graph::{Act, DimName, Op, Order, Select, Stage};
 use tessera_linear::io::{BLOCK, THREADS, x_accepts};
-pub use tessera_linear::trellis_form::{is_k2_form, max_tiles, meta_len};
+use tessera_linear::trellis_form::{is_k2_form, max_tiles, meta_len};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::sites::Coded;
@@ -127,7 +127,7 @@ fn resolve_signs_in(
 }
 
 /// Matched 2-projection ReLU^2 rotated trellis MoE chain.
-pub struct Relu2Chain {
+pub(crate) struct Relu2Chain {
     pub x_rows: usize,
     pub total_rows: usize,
     pub down: Coded,
@@ -146,7 +146,7 @@ pub struct Relu2Chain {
 }
 
 /// Matches a rotated trellis `up -> relu^2 -> down` MoE chain.
-pub fn match_relu2_chain(tree: &Tree, at: T, _prefill_only: bool) -> Option<Relu2Chain> {
+pub(crate) fn match_relu2_chain(tree: &Tree, at: T, _prefill_only: bool) -> Option<Relu2Chain> {
     let (down, down_reads) = Coded::find_capped(tree, at, BLOCK)?;
     let (dk2, dbook) = parse_trellis(&down)?;
     let inner_t = down_reads[0];
@@ -754,7 +754,7 @@ fn whole_experts(tree: &Tree, table: T, count: usize) -> usize {
 }
 
 /// Builds a shared tile-grouping draft for routed ReLU^2 MoE picks.
-pub fn group_draft(dims: [usize; 4], ids: Read, min_blocks: Option<u32>) -> Draft {
+pub(crate) fn group_draft(dims: [usize; 4], ids: Read, min_blocks: Option<u32>) -> Draft {
     let [rows, count, first, bm] = dims;
     let d = PfDims {
         rows,
