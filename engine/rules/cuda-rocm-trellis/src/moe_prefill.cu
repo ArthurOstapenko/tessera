@@ -568,6 +568,9 @@ template <u32 BOOK, bool K2B> static __device__ __forceinline__ void pf_fc1_same
 #if !defined(PF_ONLY_K2_GEN)
 
 #define PF_FC1_BOOK(NAME, BOOK) extern "C" __global__ __launch_bounds__(PF_THREADS, PF_FC1_BLK) void PF_FN(NAME)(PF_FC1_ARGS) { (void)rows; (void)gbook; (void)ubook; PF_FC1_PROLOGUE(gk2, uk2) pf_fc1_same_book<BOOK, false>(PF_PR_A); }
+#if defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 0 && defined(PF_ONLY_K2)
+PF_FC1_FAST(PF_XFN(PF_NAME3(PF_FC1_PFX, PF_NAME2(k, PF_ONLY_K), _mcg)), PF_ONLY_K2, trellis::BOOK_MCG, 256u * PF_ONLY_K2)
+#endif
 #if defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 2 && defined(PF_ONLY_K2)
 PF_FC1_FAST(PF_XFN(PF_NAME2(PF_FC1_PFX, PF_NAME2(k, PF_ONLY_K))), PF_ONLY_K2, trellis::BOOK_PMCGX, 256u * PF_ONLY_K2)
 #endif
@@ -590,7 +593,7 @@ PF_FC1_BOOK(pf_fc1_mul1, trellis::BOOK_MUL1)
 #ifdef PF_PMUL_BK
 PF_FC1_FAST(PF_XFN(PF_NAME3(PF_FC1_PFX, PF_NAME2(k, PF_ONLY_K), PF_PMUL_SFX)), PF_ONLY_K2, PF_PMUL_BK, 256u * PF_ONLY_K2)
 #endif
-#if !defined(PF_ONLY_BOOK) || PF_ONLY_BOOK == 0
+#if !defined(PF_ONLY_BOOK) || (PF_ONLY_BOOK == 0 && !defined(PF_ONLY_K2))
 #if defined(PF_FUSE_PREP)
 #error "PF_FUSE_PREP requires a uniform PF_FC1_FAST entry"
 #endif
@@ -798,6 +801,9 @@ template <u32 BOOK, bool DUAL> static __device__ __forceinline__ void pf_down_bi
 #define PF_DN_EMIT_P PF_DOWN_BOOK(PF_FN(pf_dn1_pmcgx), trellis::BOOK_PMCGX, false) PF_DOWN_BOOK(PF_FN(pf_dn2_pmcgx), trellis::BOOK_PMCGX, true)
 #define PF_DN_EMIT_G PF_DOWN_GEN(PF_FN(pf_dn1_gen), false) PF_DOWN_GEN(PF_FN(pf_dn2_gen), true)
 #endif
+#if defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 0 && defined(PF_ONLY_K2)
+PF_DN_EMITX(PF_NAME3(k, PF_ONLY_K, _mcg), PF_ONLY_K2, trellis::BOOK_MCG, 256u * PF_ONLY_K2)
+#endif
 #if defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 2 && defined(PF_ONLY_K2)
 PF_DN_EMITX(PF_NAME2(k, PF_ONLY_K), PF_ONLY_K2, trellis::BOOK_PMCGX, 256u * PF_ONLY_K2)
 #endif
@@ -813,7 +819,7 @@ PF_DN_EMIT_M
 #ifdef PF_PMUL_BK
 PF_DN_EMITX(PF_NAME3(k, PF_ONLY_K, PF_PMUL_SFX), PF_ONLY_K2, PF_PMUL_BK, 256u * PF_ONLY_K2)
 #endif
-#if !defined(PF_ONLY_BOOK) || PF_ONLY_BOOK == 0
+#if !defined(PF_ONLY_BOOK) || (PF_ONLY_BOOK == 0 && !defined(PF_ONLY_K2))
 PF_DN_EMIT_G
 #endif
 #endif

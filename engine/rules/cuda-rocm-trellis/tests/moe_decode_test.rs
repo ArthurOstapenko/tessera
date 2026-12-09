@@ -181,6 +181,10 @@ fn decode_moe_selection() {
 
     // Codebook dispatch variants.
     for (fname, tag) in [
+        ("trellis_k2", "k2_mcg"),
+        ("trellis_k3", "k3_mcg"),
+        ("trellis_k4", "k4_mcg"),
+        ("trellis_mix", "gen"),
         ("trellis_k4_pmcgx", "k4_pmcgx"),
         ("trellis_mix_pmcgx", "pmcgx"),
         ("trellis_k3_mul1", "k3_mul1"),
@@ -493,6 +497,7 @@ fn decode_moe_edges_cuda() {
         "trellis_k3_pmcgx",
         "trellis_k1p5_pmul1x_f16",
         "trellis_mix_mul1",
+        "trellis_k4",
     ] {
         let weights = MoeWeights::make(cfg, fname, 1, &mut rng);
         let ref_w = weights.ref_tensors(cfg);

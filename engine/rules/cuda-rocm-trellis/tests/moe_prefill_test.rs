@@ -359,6 +359,9 @@ fn pf_select_rules() {
     }
     let p86_plat = plat86(&plat);
     for (fname, tag) in [
+        ("trellis_k2", "k2_mcg"),
+        ("trellis_k3", "k3_mcg"),
+        ("trellis_k4", "k4_mcg"),
         ("trellis_k2_mul1", "k2_mul1"),
         ("trellis_k3_mul1", "k3_mul1"),
         ("trellis_k4_mul1", "k4_mul1"),
@@ -447,7 +450,7 @@ fn pf_cuda_parity() {
     let (picks, wts) = skewed(rows);
     let run = |s, f, k, sd| run_case(&ctx, s, f, k, (picks.clone(), wts.clone()), None, sd);
     let formats = "\
-        trellis_k3_pmcgx trellis_k4_pmcgx trellis_mix_pmcgx trellis_k3_mul1 trellis_mix_mul1 \
+        trellis_k3_pmcgx trellis_k4_pmcgx trellis_mix_pmcgx trellis_k4 trellis_k3_mul1 trellis_mix_mul1 \
         trellis_k1p5_pmul1x_f16 trellis_mix_pmul1x_f16 \
         trellis_k1p5_pmul1x_f16+trellis_k2p5_pmul1x_f16 \
         trellis_k1p5_pmul1x_f16+trellis_k2p5_pmcgx trellis_k4p5_pmul1x_f16 \
@@ -742,11 +745,15 @@ fn pf_fuse_and_swizzle() {
     }
     // Fast !mx8 entries fuse. Fallback entries refuse to fuse.
     let f2 = ["bm=32", "fuse_prep=2"];
-    let pm = pk(&p86, &g, "trellis_k2_mul1", 64, &f2);
-    assert_entries("fast_f16_dual", &pm, &["pf_fc1f2_k2_mul1_f16"]);
+    for (f, ent) in [
+        ("trellis_k2_mul1", "pf_fc1f2_k2_mul1_f16"),
+        ("trellis_k2", "pf_fc1f2_k2_mcg_f16"),
+    ] {
+        assert_entries(f, &pk(&p86, &g, f, 64, &f2), &[ent]);
+    }
     for (f, ent) in [
         ("trellis_k2_pmcgx", "pf_fc1_pmcgx_f16"),
-        ("trellis_k2", "pf_fc1_gen_f16"),
+        ("trellis_mix", "pf_fc1_gen_f16"),
     ] {
         let p = pk(&p86, &g, f, 64, &f2);
         assert_entries(f, &p, &["pf_prep2_f16", ent]);

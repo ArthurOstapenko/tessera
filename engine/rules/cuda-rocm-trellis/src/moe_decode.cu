@@ -415,6 +415,9 @@ static __device__ __forceinline__ bool dec_fc1_setup(
     }
 
 // Fused decode split-K gate, up, and activation prep.
+#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 0 && defined(DEC_ONLY_K2)
+DEC_FC1_FAST(DEC_NAME3(dec_fc1_k, DEC_ONLY_K, _mcg_v3), DEC_ONLY_K2, trellis::BOOK_MCG, 256u * DEC_ONLY_K2, (DEC_ONLY_K2 == 8 ? DEC_PMCGX_BLK : DEC_FC1_K3_BLK))
+#endif
 #if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 1 && defined(DEC_ONLY_K2)
 DEC_FC1_FAST(DEC_NAME3(dec_fc1_k, DEC_ONLY_K, _mul1_v3), DEC_ONLY_K2, trellis::BOOK_MUL1, 256u * DEC_ONLY_K2, (DEC_ONLY_K2 == 8 ? DEC_PMCGX_BLK : DEC_FC1_K3_BLK))
 #endif
@@ -444,7 +447,7 @@ DEC_FC1_BOOK(dec_fc1_pmcgx_v3, DEC_PMCGX_BLK, trellis::BOOK_PMCGX)
 DEC_FC1_BOOK(dec_fc1_pmul1x_v3, (__CUDA_ARCH__ >= 1200 && DEC_PMUL1X_BLK > 2 ? 2 : DEC_PMUL1X_BLK), trellis::BOOK_PMUL1X)
 #endif
 #undef DEC_FC1_BOOK
-#if !defined(DEC_ONLY_BOOK) || DEC_ONLY_BOOK == 0
+#if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 0 && !defined(DEC_ONLY_K2))
 DEC_FC1_DISPATCH(dec_fc1_gen_v3, DEC_GEN_BLK, gbook, ubook,
                  (trellis::by_book<dec_fc1_run>(ds.ek, book, DEC_FC1_CALL_ARGS)))
 #endif
@@ -743,6 +746,9 @@ static __device__ __forceinline__ bool dec_down_setup(
 #define DEC_DN_PMUL1X DEC_DOWN_BOOK(dec_down_s_pmul1x_v3, trellis::BOOK_PMUL1X, false, DEC_K3_BLK) DEC_DOWN_BOOK(dec_down_d_pmul1x_v3, trellis::BOOK_PMUL1X, true, DEC_PMUL1X_BLK)
 #define DEC_DN_GEN DEC_DOWN_GEN(dec_down_s_gen_v3, false) DEC_DOWN_GEN(dec_down_d_gen_v3, true)
 #endif
+#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 0 && defined(DEC_ONLY_K2)
+DEC_DN_EMITX(DEC_NAME3(k, DEC_ONLY_K, _mcg_v3), DEC_ONLY_K2, trellis::BOOK_MCG, 256u * DEC_ONLY_K2)
+#endif
 #if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 1 && defined(DEC_ONLY_K2)
 DEC_DN_EMITX(DEC_NAME3(k, DEC_ONLY_K, _mul1_v3), DEC_ONLY_K2, trellis::BOOK_MUL1, 256u * DEC_ONLY_K2)
 #endif
@@ -767,7 +773,7 @@ DEC_DN_PMCGX
 #if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 4 && !defined(DEC_ONLY_K2))
 DEC_DN_PMUL1X
 #endif
-#if !defined(DEC_ONLY_BOOK) || DEC_ONLY_BOOK == 0
+#if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 0 && !defined(DEC_ONLY_K2))
 DEC_DN_GEN
 #endif
 #else

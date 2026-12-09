@@ -256,7 +256,10 @@ macro_rules! pf_fast {
 
 type PfFast = ((u32, u32), [[&'static str; 2]; 5], usize);
 
-const PF_FAST: [PfFast; 11] = pf_fast![
+const PF_FAST: [PfFast; 14] = pf_fast![
+    (0, 4, "k2_mcg", 1024),
+    (0, 6, "k3_mcg", 1536),
+    (0, 8, "k4_mcg", 2048),
     (1, 4, "k2_mul1", 1024),
     (1, 6, "k3_mul1", 1536),
     (1, 8, "k4_mul1", 2048),

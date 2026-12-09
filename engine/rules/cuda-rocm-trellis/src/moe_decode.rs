@@ -98,8 +98,8 @@ impl DecKnobs {
             (_, k) if k.contains("gen") => ("DEC_GEN_BLK", self.gen_blk),
             (
                 true,
-                "k1p5_pmul1x_f16_v3" | "k2_mul1_v3" | "k3_mul1_v3" | "k3_pmcgx_v3" | "k2_pmul1x_v3"
-                | "k3_pmul1x_v3",
+                "k1p5_pmul1x_f16_v3" | "k2_mcg_v3" | "k3_mcg_v3" | "k2_mul1_v3" | "k3_mul1_v3"
+                | "k3_pmcgx_v3" | "k2_pmul1x_v3" | "k3_pmul1x_v3",
             ) => ("DEC_FC1_K3_BLK", self.fc1_k3_blk),
             (true, "mul1_v3" | "pmul1x_v3") => ("DEC_PMUL1X_BLK", self.pmcgx_blk),
             (false, "mul1_v3" | "pmul1x_v3") if entry.starts_with("dec_down_d_") => {
@@ -177,7 +177,10 @@ macro_rules! dec_fast {
 
 type DecFast = ((u32, u32), [&'static str; 3], [usize; 3]);
 
-const DEC_FAST: [DecFast; 10] = dec_fast![
+const DEC_FAST: [DecFast; 13] = dec_fast![
+    (0, 4, "k2_mcg", 1024),
+    (0, 6, "k3_mcg", 1536),
+    (0, 8, "k4_mcg", 2048),
     (1, 4, "k2_mul1", 1024),
     (1, 6, "k3_mul1", 1536),
     (1, 8, "k4_mul1", 2048),
