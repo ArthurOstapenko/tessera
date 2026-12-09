@@ -1,5 +1,6 @@
 //! Philox4x32-10 exp-race top-k/top-p and RAS window-16 sampler.
 
+use tessera_engine::SampleRow;
 use tessera_engine::drama3::SpecialTokens;
 
 pub(crate) const RAS_WINDOW: usize = 16;
@@ -106,6 +107,71 @@ fn argmax(logits: &[f32]) -> (f32, usize) {
     (best_v, best_i)
 }
 
+fn extract_top_k(logits: &[f32], k: usize, top: &mut [(f32, usize); 128]) {
+    for (i, &v) in logits.iter().enumerate().take(k) {
+        top[i] = (v, i);
+    }
+    let worst_of = |buf: &[(f32, usize)]| -> (usize, f32, usize) {
+        let mut wi = 0usize;
+        let (mut wv, mut wid) = buf[0];
+        for (j, &(v, id)) in buf.iter().enumerate().skip(1) {
+            if v < wv || (v == wv && id > wid) {
+                (wi, wv, wid) = (j, v, id);
+            }
+        }
+        (wi, wv, wid)
+    };
+    if k < logits.len() {
+        let (mut wi, mut wv, mut wid) = worst_of(&top[..k]);
+        for (i, &v) in logits.iter().enumerate().skip(k) {
+            if v > wv || (v == wv && i < wid) {
+                top[wi] = (v, i);
+                (wi, wv, wid) = worst_of(&top[..k]);
+            }
+        }
+    }
+    top[..k].sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+}
+
+fn draw_top_k(
+    top: &[(f32, usize)],
+    temp: f32,
+    top_p: f32,
+    seed: u64,
+    frame: u32,
+    cb_tag: u32,
+) -> usize {
+    let gmax = top[0].0;
+    let inv_t = 1.0 / temp;
+    let mut exps = [0.0f32; 128];
+    let mut tot_e = 0.0f32;
+    for (r, &(v, _)) in top.iter().enumerate() {
+        let e = ((v - gmax) * inv_t).exp();
+        exps[r] = e;
+        tot_e += e;
+    }
+    if !tot_e.is_finite() || tot_e <= 0.0 {
+        return top[0].1;
+    }
+    let (mut cum, mut kept_n) = (0.0f32, 0usize);
+    for (r, &e) in exps[..top.len()].iter().enumerate() {
+        cum += e / tot_e;
+        if r > 0 && top_p < 1.0 && cum > top_p {
+            break;
+        }
+        kept_n = r + 1;
+    }
+    let kept_sum: f32 = exps[..kept_n].iter().sum();
+    let (mut best_sc, mut best_id) = (-1.0f32, top[0].1);
+    for r in 0..kept_n {
+        let sc = (exps[r] / kept_sum) / philox_exp1(seed, frame, cb_tag, r as u32);
+        if sc > best_sc {
+            (best_sc, best_id) = (sc, top[r].1);
+        }
+    }
+    best_id
+}
+
 /// Deterministic top-k/top-p Philox4x32-10 exponential-race draw.
 pub(crate) fn sample_row(
     logits: &[f32],
@@ -120,45 +186,26 @@ pub(crate) fn sample_row(
     if n <= 1 {
         return 0;
     }
-    let (gmax, garg) = argmax(logits);
     if temp <= 1e-5 || top_k == 1 {
-        return garg;
-    }
-    let inv_t = 1.0 / temp;
-    let tot_e: f32 = logits.iter().map(|&v| ((v - gmax) * inv_t).exp()).sum();
-    if !tot_e.is_finite() || tot_e <= 0.0 {
-        return garg;
+        return argmax(logits).1;
     }
     if top_k > 0 && top_k <= 128 {
         let k = top_k.min(n);
-        let mut idx: Vec<usize> = (0..n).collect();
-        let cmp = |&a: &usize, &b: &usize| logits[b].total_cmp(&logits[a]).then_with(|| a.cmp(&b));
-        if k < n {
-            idx.select_nth_unstable_by(k - 1, cmp);
-            idx.truncate(k);
-        }
-        idx.sort_unstable_by(cmp);
-        let probs: Vec<f32> = idx
-            .iter()
-            .map(|&i| ((logits[i] - gmax) * inv_t).exp() / tot_e)
-            .collect();
-        let (mut cum, mut kept_n) = (0.0f32, 0usize);
-        for (r, &p) in probs.iter().enumerate() {
-            cum += p;
-            if r > 0 && top_p < 1.0 && cum > top_p {
-                break;
-            }
-            kept_n = r + 1;
-        }
-        let kept_sum: f32 = probs[..kept_n].iter().sum();
-        let (mut best_sc, mut best_id) = (-1.0f32, idx[0]);
-        for r in 0..kept_n {
-            let sc = (probs[r] / kept_sum) / philox_exp1(seed, frame, cb_tag, r as u32);
-            if sc > best_sc {
-                (best_sc, best_id) = (sc, idx[r]);
-            }
-        }
-        return best_id;
+        let mut top = [(f32::NEG_INFINITY, usize::MAX); 128];
+        extract_top_k(logits, k, &mut top);
+        return draw_top_k(&top[..k], temp, top_p, seed, frame, cb_tag);
+    }
+    let (gmax, garg) = argmax(logits);
+    let inv_t = 1.0 / temp;
+    // Skip exp() below -25, negligible below f32 epsilon.
+    let exp_floor = gmax - 25.0 * temp;
+    let tot_e: f32 = logits
+        .iter()
+        .filter(|&&v| v > exp_floor)
+        .map(|&v| ((v - gmax) * inv_t).exp())
+        .sum();
+    if !tot_e.is_finite() || tot_e <= 0.0 {
+        return garg;
     }
     let mut cutoff = f32::NEG_INFINITY;
     if top_p < 1.0 {
@@ -220,32 +267,86 @@ pub(crate) fn sample_main_ras(
         } else {
             raw
         };
-    let c1 = sample_row(
-        eff,
-        sampling.temperature,
-        sampling.top_k,
-        sampling.top_p,
-        sampling.seed,
-        frame,
-        0,
-    );
-    let mut tok = cand_ids[c1] as i32;
-    if special.is_semantic(tok as u32) && sampling.temperature > 1e-5 && ras.contains(tok) {
-        let c2 = sample_row(
-            eff,
-            RAS_TEMP,
-            RAS_TOP_K,
-            RAS_TOP_P,
+    let tok = if sampling.temperature > 1e-5
+        && sampling.top_k > 1
+        && sampling.top_k <= 128
+        && eff.len() > 1
+    {
+        let k_max = sampling.top_k.max(RAS_TOP_K).min(eff.len());
+        let mut top = [(f32::NEG_INFINITY, usize::MAX); 128];
+        extract_top_k(eff, k_max, &mut top);
+        let k1 = sampling.top_k.min(k_max);
+        let c1 = draw_top_k(
+            &top[..k1],
+            sampling.temperature,
+            sampling.top_p,
             sampling.seed,
             frame,
-            0x100,
+            0,
         );
-        tok = cand_ids[c2] as i32;
-    }
+        let mut tok = cand_ids[c1] as i32;
+        if special.is_semantic(tok as u32) && ras.contains(tok) {
+            let k2 = RAS_TOP_K.min(k_max);
+            let c2 = draw_top_k(&top[..k2], RAS_TEMP, RAS_TOP_P, sampling.seed, frame, 0x100);
+            tok = cand_ids[c2] as i32;
+        }
+        tok
+    } else {
+        let c1 = sample_row(
+            eff,
+            sampling.temperature,
+            sampling.top_k,
+            sampling.top_p,
+            sampling.seed,
+            frame,
+            0,
+        );
+        let mut tok = cand_ids[c1] as i32;
+        if special.is_semantic(tok as u32) && sampling.temperature > 1e-5 && ras.contains(tok) {
+            let c2 = sample_row(
+                eff,
+                RAS_TEMP,
+                RAS_TOP_K,
+                RAS_TOP_P,
+                sampling.seed,
+                frame,
+                0x100,
+            );
+            tok = cand_ids[c2] as i32;
+        }
+        tok
+    };
     ras.push(tok);
     let is_sem = special.is_semantic(tok as u32);
     let c0 = (tok - special.semantic_start as i32).clamp(0, vocab as i32 - 1);
     (tok, c0, is_sem)
+}
+
+/// Deterministic Philox4x32-10 uniform float in `[0, 1)`.
+fn philox_unit(seed: u64, frame: u32, cb_tag: u32) -> f32 {
+    let key = [seed as u32, (seed >> 32) as u32];
+    let r = philox4x32_10([0, frame, cb_tag, 0x5A3C_96E1], key);
+    ((r[0] >> 8) as f32) * (1.0 / 16_777_216.0)
+}
+
+/// Device sampler row parameters for residual codebook `cb_idx`.
+pub(crate) fn residual_sample_row(sampling: &FrameSampling, frame: u32, cb_idx: u32) -> SampleRow {
+    let eff_tk = match sampling.top_k {
+        0 => RES_TOP_K_CAP,
+        k => k.min(RES_TOP_K_CAP),
+    };
+    let temp = if sampling.temperature <= 1e-5 || eff_tk == 1 {
+        0.0
+    } else {
+        sampling.temperature
+    };
+    SampleRow::new(
+        temp,
+        sampling.top_p,
+        0.0,
+        philox_unit(sampling.seed, frame, cb_idx),
+        eff_tk as u32,
+    )
 }
 
 /// Samples residual codebook `cb_idx` (`1..=9`) with `top_k <= 30`.

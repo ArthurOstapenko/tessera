@@ -867,6 +867,17 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         self.draw_rows(s, v, r)
     }
 
+    fn sample_rows_into(
+        &mut self,
+        s: Slot,
+        v: usize,
+        r: &[SampleRow],
+        dst: u64,
+        slot: (usize, usize),
+    ) -> Result<bool, Error> {
+        self.draw_rows_into(s, v, r, dst, slot)
+    }
+
     fn verify_rows(
         &mut self,
         s: Slot,

@@ -1,6 +1,9 @@
 //! Dual-AR backbone and codebook-MTP tower runner for Fish Audio Drama-3.
 
-use super::sample::{FrameSampling, RasRing, sample_main_ras, sample_residual};
+use super::prefix::{PREFIX_CACHE_SLOTS, PrefixCache};
+use super::sample::{
+    FrameSampling, RasRing, residual_sample_row, sample_main_ras, sample_residual,
+};
 use super::sliced::{ArcOffer, SlicedHeadOffer};
 use super::{parse_config, rules_for};
 use crate::family::host_rows::HostRows;
@@ -14,17 +17,21 @@ use tessera_bundle_core::names::Rule;
 use tessera_bundle_core::{numbered, pins};
 use tessera_checkpoint::Offer;
 use tessera_engine::drama3::{
-    Config, TowerConfig, tower_residual_stepper, tower_shared_stepper, tts_stepper,
-    tts_stepper_rotated,
+    Config, TowerConfig, tower_stepper, tts_stepper, tts_stepper_rotated,
 };
 use tessera_engine::shared::PlainExperts;
-use tessera_engine::{Graph, Recipe, Role, Settings, StepRunner, Tensor, Wants, trim_heap};
+use tessera_engine::{
+    Graph, Recipe, Role, Settings, StepInput, StepRunner, Tensor, Wants, trim_heap,
+};
 use tessera_tokenize::hf::Hf;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 const ROW_WIDTH: usize = 11;
 const PREFILL_CHUNK: usize = 128;
+const WARM_PREFILL_BUCKETS: [usize; 18] = [
+    2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 24, 32, 40, 48, 56, 64, 96, 128,
+];
 
 const TOWER_LAYER_MAP: &str = "\
     enorm=enorm hnorm=hnorm eh_proj=eh_proj \
@@ -77,9 +84,26 @@ impl SlotState {
     }
 }
 
-pub(crate) fn shared_tower_rules(layers: u64) -> Vec<Rule> {
+enum CarriedHidden {
+    Device { addr: u64, width: usize },
+    Host(Tensor),
+}
+
+impl CarriedHidden {
+    fn as_input(&self) -> StepInput<'_> {
+        match self {
+            Self::Device { addr, width } => StepInput::Device {
+                addr: *addr,
+                width: *width,
+            },
+            Self::Host(t) => StepInput::Host(t),
+        }
+    }
+}
+
+pub(crate) fn tower_rules(shared: u64, residual: u64) -> Vec<Rule> {
     let mut rules = Vec::new();
-    for i in 0..layers {
+    for i in 0..shared {
         let (dst, src) = (
             format!("layers.{i}"),
             format!("audio_decoder_mtp_shared.layers.{i}"),
@@ -87,16 +111,16 @@ pub(crate) fn shared_tower_rules(layers: u64) -> Vec<Rule> {
         rules.push((format!("{dst}.embed"), format!("{src}.semantic_embedding")));
         push_rules(&mut rules, &dst, &src, TOWER_LAYER_MAP);
     }
-    rules
-}
-
-pub(crate) fn residual_tower_rules(layer: usize) -> Vec<Rule> {
-    let src = format!("audio_decoder_mtp.layers.{layer}");
-    let mut rules = vec![
-        ("embed".into(), format!("{src}.codebook_embedding")),
-        ("head".into(), format!("audio_decoder_mtp.heads.{layer}")),
-    ];
-    push_rules(&mut rules, "", &src, TOWER_LAYER_MAP);
+    for r in 0..residual {
+        let idx = shared + r;
+        let (dst, src) = (
+            format!("layers.{idx}"),
+            format!("audio_decoder_mtp.layers.{r}"),
+        );
+        rules.push((format!("{dst}.embed"), format!("{src}.codebook_embedding")));
+        push_rules(&mut rules, &dst, &src, TOWER_LAYER_MAP);
+        rules.push((format!("heads.{r}"), format!("audio_decoder_mtp.heads.{r}")));
+    }
     rules
 }
 
@@ -108,7 +132,7 @@ fn open_step_runner(
     max_model_len: usize,
     settings: &Settings,
 ) -> Result<StepRunner> {
-    let p = pins(&graph, offer, layers, &[rules])?;
+    let p = pins(&graph, offer, layers, &[rules])?.default_native();
     let recipe = Recipe {
         pins: p,
         ..Recipe::default()
@@ -122,7 +146,7 @@ fn open_step_runner(
     Ok(runner)
 }
 
-/// Multi-slot Drama-3 Dual-AR backbone and 13-layer codebook tower runner.
+/// Multi-slot Drama-3 Dual-AR backbone and unified 13-layer tower runner.
 pub struct Drama3Runner {
     cfg: Config,
     meta: Drama3Meta,
@@ -131,14 +155,14 @@ pub struct Drama3Runner {
     embed_tokens: HostRows,
     codebook_emb: HostRows,
     backbone: StepRunner,
-    shared: StepRunner,
-    residuals: Vec<StepRunner>,
+    tower: StepRunner,
+    prefix: PrefixCache,
     slots: Vec<SlotState>,
     max_context: usize,
 }
 
 impl Drama3Runner {
-    /// Opens Drama-3 backbone, 4 shared layers, and 9 residual layers.
+    /// Opens Drama-3 backbone and unified 13-layer codebook tower.
     pub fn open(
         dir: &Path,
         manifest: Option<&str>,
@@ -147,7 +171,8 @@ impl Drama3Runner {
         settings: &Settings,
     ) -> Result<Self> {
         let json = std::fs::read_to_string(dir.join("config.json"))?;
-        let cfg = parse_config(&json, [max_slots as u64, max_model_len as u64])?;
+        let total_slots = max_slots + PREFIX_CACHE_SLOTS;
+        let cfg = parse_config(&json, [total_slots as u64, max_model_len as u64])?;
         let tokenizer = Hf::open_dir(dir)?;
         let raw: Arc<dyn Offer> = Arc::from(tessera_bundle_core::offer(dir, manifest)?);
         Self::from_parts(cfg, tokenizer, raw, max_slots, max_model_len, settings)
@@ -190,38 +215,30 @@ impl Drama3Runner {
             settings,
         )?;
 
-        let sh_graph = tower_shared_stepper(&cfg.tower, max_slots as u64, max_model_len as u64);
-        let sh_rules = shared_tower_rules(cfg.tower.shared_layers);
-        let shared = open_step_runner(
-            sh_graph,
-            &*raw,
-            cfg.tower.shared_layers,
-            &sh_rules,
+        let n_res = cfg.tower.residual_layers as usize;
+        let head_targets: Vec<(String, usize)> = (0..n_res)
+            .map(|r| {
+                (
+                    format!("audio_decoder_mtp.heads.{r}.weight"),
+                    cfg.tower.residual_vocab as usize,
+                )
+            })
+            .collect();
+        let total_slots = (cfg.stack.max_seqs as usize).max(max_slots);
+        let cache_slots = total_slots.saturating_sub(max_slots);
+        let tw_offer =
+            SlicedHeadOffer::wrap_prefixes(Box::new(ArcOffer(Arc::clone(&raw))), &head_targets)?;
+        let tw_graph = tower_stepper(&cfg.tower, total_slots as u64, max_model_len as u64);
+        let tw_rules = tower_rules(cfg.tower.shared_layers, cfg.tower.residual_layers);
+        let total_tw = cfg.tower.shared_layers + cfg.tower.residual_layers;
+        let tower = open_step_runner(
+            tw_graph,
+            &*tw_offer,
+            total_tw,
+            &tw_rules,
             max_model_len,
             settings,
         )?;
-
-        let n_res = cfg.tower.residual_layers as usize;
-        let mut residuals = Vec::with_capacity(n_res);
-        for r in 0..n_res {
-            let head_name = format!("audio_decoder_mtp.heads.{r}.weight");
-            let r_offer = SlicedHeadOffer::wrap_prefix(
-                Box::new(ArcOffer(Arc::clone(&raw))),
-                &head_name,
-                cfg.tower.residual_vocab as usize,
-            )?;
-            let r_graph =
-                tower_residual_stepper(&cfg.tower, max_slots as u64, max_model_len as u64);
-            let r_rules = residual_tower_rules(r);
-            residuals.push(open_step_runner(
-                r_graph,
-                &*r_offer,
-                1,
-                &r_rules,
-                max_model_len,
-                settings,
-            )?);
-        }
 
         let meta = Drama3Meta {
             eos_token_id: cfg.special.eos,
@@ -233,7 +250,7 @@ impl Drama3Runner {
         };
         let hidden = cfg.stack.hidden as usize;
         let slots = vec![SlotState::empty(hidden, head_rows); max_slots];
-        Ok(Self {
+        let mut runner = Self {
             cfg,
             meta,
             tokenizer,
@@ -241,11 +258,33 @@ impl Drama3Runner {
             embed_tokens,
             codebook_emb,
             backbone,
-            shared,
-            residuals,
+            tower,
+            prefix: PrefixCache::new(max_slots, cache_slots),
             slots,
             max_context: max_model_len,
-        })
+        };
+        runner.warm_plans()?;
+        Ok(runner)
+    }
+
+    fn warm_plans(&mut self) -> Result<()> {
+        let cap = PREFILL_CHUNK.min(self.max_context);
+        let bb_taps = Wants::role(self.backbone.graph(), 0, Role::Taps);
+        for &b in &WARM_PREFILL_BUCKETS {
+            if b <= cap {
+                self.backbone.warm_step(0, b, 1, bb_taps)?;
+                self.tower.warm_step(0, b, 1, Wants::NONE)?;
+            }
+        }
+        self.backbone.warm_step(0, 1, 1, Wants::NONE)?;
+        self.backbone.warm_step(0, 1, 1, Wants::ALL)?;
+        self.backbone.warm_step(1, 1, 1, Wants::ALL)?;
+        self.tower.warm_step(0, 1, 1, Wants::NONE)?;
+        let n_res = self.cfg.tower.residual_layers as usize;
+        for entry in 1..=n_res {
+            self.tower.warm_step(entry, 1, 1, Wants::ALL)?;
+        }
+        Ok(())
     }
 
     /// Static model token and codebook metadata.
@@ -268,18 +307,16 @@ impl Drama3Runner {
     fn backbone_embed_rows(&self, rows: &[&[i32]]) -> Tensor {
         let h = self.embed_tokens.cols();
         let cb_vocab = self.cfg.tower.vocab as usize;
-        let mut out = Vec::with_capacity(rows.len() * h);
-        for row in rows {
+        let mut out = vec![0.0f32; rows.len() * h];
+        for (i, row) in rows.iter().enumerate() {
             let main = row[0].max(0) as usize;
-            let mut v = self.embed_tokens.unpack_row(main);
+            let dst = &mut out[i * h..(i + 1) * h];
+            self.embed_tokens.unpack_into(main, dst);
             if self.cfg.special.is_semantic(main as u32) {
                 let c1 = row[2].clamp(0, cb_vocab as i32 - 1) as usize;
-                let cb = self.codebook_emb.unpack_row(cb_vocab + c1);
-                for (dst, src) in v.iter_mut().zip(&cb) {
-                    *dst = (*dst + *src) * FRAC_1_SQRT_2;
-                }
+                self.codebook_emb
+                    .add_scaled_into(cb_vocab + c1, dst, FRAC_1_SQRT_2);
             }
-            out.extend_from_slice(&v);
         }
         Tensor::f32(vec![rows.len(), h], out)
     }
@@ -304,10 +341,8 @@ impl Drama3Runner {
             let dst = &mut out[m * h..(m + 1) * h];
             for cb in first_cb..end_cb {
                 let code = row[1 + cb].clamp(0, cb_vocab as i32 - 1) as usize;
-                let emb = self.codebook_emb.unpack_row(cb * cb_vocab + code);
-                for (a, b) in dst.iter_mut().zip(&emb) {
-                    *a += *b;
-                }
+                self.codebook_emb
+                    .add_scaled_into(cb * cb_vocab + code, dst, 1.0);
             }
         }
         Tensor::f32(vec![prev_rows.len(), h], out)
@@ -330,105 +365,170 @@ impl Drama3Runner {
         if rows_flat.len() < num_rows * ROW_WIDTH {
             return Err("rows_flat shorter than num_rows * 11".into());
         }
+        let (mut start, mut carry_hid) = match self.prefix.lookup(rows_flat, num_rows, ROW_WIDTH) {
+            Some((cache_slot, hit_len, last_hid)) => {
+                let bb_ok = self.backbone.copy_slot_prefix(cache_slot, slot, hit_len)?;
+                let tw_ok = if hit_len > 1 {
+                    self.tower.copy_slot_prefix(cache_slot, slot, hit_len - 1)?
+                } else {
+                    true
+                };
+                if bb_ok && tw_ok {
+                    (hit_len, Some(last_hid))
+                } else {
+                    (0, None)
+                }
+            }
+            None => (0, None),
+        };
+
+        let save_p = self.prefix.target_prefix(
+            rows_flat,
+            num_rows,
+            ROW_WIDTH,
+            self.cfg.special.eos as i32,
+            start,
+        );
+        let save_slot = save_p.and_then(|p| self.prefix.alloc_slot(rows_flat, p, ROW_WIDTH));
+
         let cb_max = self.cfg.tower.vocab as i32 - 1;
+        let n_res = self.cfg.tower.residual_layers as usize;
+        let h = self.cfg.stack.hidden as usize;
         let bb_taps = Wants::role(self.backbone.graph(), 0, Role::Taps);
-        let paired_total = num_rows - 1;
-        let mut start = 0;
-        while start < paired_total {
-            let end = (start + PREFILL_CHUNK).min(paired_total);
-            let len = end - start;
-            let in_refs: Vec<&[i32]> = (start..end)
+        let mut last_hidden = carry_hid.clone();
+
+        while start < num_rows {
+            let mut end = (start + PREFILL_CHUNK).min(num_rows);
+            if let Some(p) = save_p
+                && p > start
+                && p < end
+            {
+                end = p;
+            }
+            let bb_len = end - start;
+            let bb_refs: Vec<&[i32]> = (start..end)
                 .map(|r| &rows_flat[r * ROW_WIDTH..(r + 1) * ROW_WIDTH])
                 .collect();
-            let nxt_refs: Vec<&[i32]> = (start + 1..end + 1)
-                .map(|r| &rows_flat[r * ROW_WIDTH..(r + 1) * ROW_WIDTH])
-                .collect();
-            let ple = self.backbone_embed_rows(&in_refs);
-            let pos = Tensor::u32(vec![len], (start as u32..end as u32).collect());
-            let sl = Tensor::u32(vec![len], vec![slot as u32; len]);
-            let bb_out = self.backbone.run_step(
+            let ple = self.backbone_embed_rows(&bb_refs);
+            let bb_pos = Tensor::u32(vec![bb_len], (start as u32..end as u32).collect());
+            let bb_sl = Tensor::u32(vec![bb_len], vec![slot as u32; bb_len]);
+
+            let tw_start = if carry_hid.is_some() {
+                start - 1
+            } else {
+                start
+            };
+            let tw_end = end - 1;
+            let tw_len = tw_end - tw_start;
+            let (bb_slots, bb_filled) = self.backbone.launch_step(
                 0,
-                &[ple, pos.clone(), sl.clone()],
-                len,
+                &[
+                    StepInput::Host(&ple),
+                    StepInput::Host(&bb_pos),
+                    StepInput::Host(&bb_sl),
+                ],
+                bb_len,
                 end - 1,
                 1,
                 bb_taps,
+                tw_len == 0,
             )?;
-            let unseen = self.unseen_sum_rows(&in_refs);
-            let is_sem_vals: Vec<f32> = nxt_refs
-                .iter()
-                .map(|r| {
-                    if r[0] >= 0 && self.cfg.special.is_semantic(r[0] as u32) {
-                        1.0
+
+            if tw_len > 0 {
+                let bb_addr = self.backbone.output_addr(bb_slots[0]);
+                let tw_hidden_host = if bb_addr.is_none() {
+                    let tail_len = if carry_hid.is_some() {
+                        bb_len - 1
                     } else {
-                        0.0
+                        tw_len
+                    };
+                    let mut buf = Vec::with_capacity(tw_len * h);
+                    if let Some(prev) = &carry_hid {
+                        buf.extend_from_slice(prev);
                     }
-                })
-                .collect();
-            let is_sem = Tensor::f32(vec![len, 1], is_sem_vals);
-            let c0: Vec<u32> = nxt_refs
-                .iter()
-                .map(|r| r[1].clamp(0, cb_max) as u32)
-                .collect();
-            let mut h_cur = self.shared.run_step(
-                0,
-                &[
-                    bb_out[0].clone(),
-                    Tensor::u32(vec![len], c0),
-                    unseen,
-                    is_sem.clone(),
-                    pos.clone(),
-                    sl.clone(),
-                ],
-                len,
-                end - 1,
-                1,
-                Wants::ALL,
-            )?[0]
-                .clone();
-            let n_res = self.residuals.len();
-            for r in 0..n_res {
-                let codes: Vec<u32> = nxt_refs
-                    .iter()
-                    .map(|row| row[1 + r].clamp(0, cb_max) as u32)
-                    .collect();
-                let wants = if r + 1 == n_res {
-                    Wants::NONE
+                    if tail_len > 0 {
+                        let raw = self.backbone.read_rows(bb_slots[0], tail_len, bb_filled)?;
+                        buf.extend_from_slice(raw.floats()?);
+                    }
+                    Some(Tensor::f32(vec![tw_len, h], buf))
                 } else {
-                    Wants::role(self.residuals[r].graph(), 0, Role::Taps)
+                    None
                 };
-                let res_out = self.residuals[r].run_step(
-                    0,
-                    &[
-                        h_cur,
-                        Tensor::u32(vec![len], codes),
-                        is_sem.clone(),
-                        pos.clone(),
-                        sl.clone(),
-                    ],
-                    len,
-                    end - 1,
-                    1,
-                    wants,
-                )?;
-                if r + 1 < n_res {
-                    h_cur = res_out[0].clone();
-                } else {
-                    break;
+                let tw_in_refs: Vec<&[i32]> = (tw_start..tw_end)
+                    .map(|r| &rows_flat[r * ROW_WIDTH..(r + 1) * ROW_WIDTH])
+                    .collect();
+                let tw_nxt_refs: Vec<&[i32]> = (tw_start + 1..tw_end + 1)
+                    .map(|r| &rows_flat[r * ROW_WIDTH..(r + 1) * ROW_WIDTH])
+                    .collect();
+                let unseen = self.unseen_sum_rows(&tw_in_refs);
+                let is_sem_vals: Vec<f32> = tw_nxt_refs
+                    .iter()
+                    .map(|r| {
+                        if r[0] >= 0 && self.cfg.special.is_semantic(r[0] as u32) {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect();
+                let is_sem = Tensor::f32(vec![tw_len, 1], is_sem_vals);
+                let tw_pos = Tensor::u32(vec![tw_len], (tw_start as u32..tw_end as u32).collect());
+                let tw_sl = Tensor::u32(vec![tw_len], vec![slot as u32; tw_len]);
+                let code_tensors: Vec<Tensor> = (0..n_res)
+                    .map(|r| {
+                        let vals: Vec<u32> = tw_nxt_refs
+                            .iter()
+                            .map(|row| row[1 + r].clamp(0, cb_max) as u32)
+                            .collect();
+                        Tensor::u32(vec![tw_len], vals)
+                    })
+                    .collect();
+                let tw_hid_input = match (bb_addr, &carry_hid, &tw_hidden_host) {
+                    (Some(addr), Some(prev), _) => StepInput::Prepend {
+                        head: prev,
+                        tail_addr: addr,
+                        width: h,
+                    },
+                    (Some(addr), None, _) => StepInput::Device { addr, width: h },
+                    (None, _, Some(t)) => StepInput::Host(t),
+                    _ => unreachable!(),
+                };
+                let mut tw_in = Vec::with_capacity(5 + n_res);
+                tw_in.push(tw_hid_input);
+                tw_in.push(StepInput::Host(&unseen));
+                tw_in.push(StepInput::Host(&is_sem));
+                tw_in.push(StepInput::Host(&tw_pos));
+                tw_in.push(StepInput::Host(&tw_sl));
+                for ct in &code_tensors {
+                    tw_in.push(StepInput::Host(ct));
                 }
+                let _ =
+                    self.tower
+                        .launch_step(0, &tw_in, tw_len, tw_end - 1, 1, Wants::NONE, true)?;
             }
+
+            let chunk_last = self.backbone.read_row(bb_slots[0], bb_len - 1, bb_filled)?;
+            if let (Some(p), Some(cslot)) = (save_p, save_slot)
+                && end == p
+                && self.backbone.copy_slot_prefix(slot, cslot, p)?
+                && (p <= 1 || self.tower.copy_slot_prefix(slot, cslot, p - 1)?)
+            {
+                self.prefix
+                    .store(cslot, rows_flat, p, ROW_WIDTH, chunk_last.clone());
+            }
+            carry_hid = Some(chunk_last.clone());
+            last_hidden = Some(chunk_last);
             start = end;
         }
 
+        let last_hidden = last_hidden.ok_or("missing last hidden row")?;
+        let h_in = Tensor::f32(vec![1, h], last_hidden.clone());
+        let logits_out = self.backbone.run_step(1, &[h_in], 1, 0, 1, Wants::ALL)?;
+
+        self.prefix.note_prompt(rows_flat, num_rows, ROW_WIDTH);
+
         let last_idx = num_rows - 1;
         let last_slice = &rows_flat[last_idx * ROW_WIDTH..(last_idx + 1) * ROW_WIDTH];
-        let ple = self.backbone_embed_rows(&[last_slice]);
-        let pos = Tensor::u32(vec![1], vec![last_idx as u32]);
-        let sl = Tensor::u32(vec![1], vec![slot as u32]);
-        let out = self
-            .backbone
-            .run_step(0, &[ple, pos, sl], 1, last_idx, 1, Wants::ALL)?;
-
         let st = &mut self.slots[slot];
         st.active = true;
         st.pos = last_idx;
@@ -436,8 +536,8 @@ impl Drama3Runner {
         st.sampling = *sampling;
         st.ras.init_from_prompt(rows_flat, num_rows, ROW_WIDTH);
         st.last_row.copy_from_slice(last_slice);
-        st.last_hidden = out[0].floats()?.to_vec();
-        st.last_logits = out[1].floats()?.to_vec();
+        st.last_hidden = last_hidden;
+        st.last_logits = logits_out[0].floats()?.to_vec();
         Ok(())
     }
 
@@ -490,52 +590,181 @@ impl Drama3Runner {
         }
         let furthest = pos_vec.iter().copied().max().unwrap_or(0) as usize;
         let unseen = self.unseen_sum_rows(&prev_rows);
-        let is_sem = Tensor::f32(vec![m, 1], vec![1.0; m]);
+        let h_in = Tensor::f32(vec![m, h], h_flat);
+        let c0_t = Tensor::u32(vec![m], c0_vec);
         let pos_t = Tensor::u32(vec![m], pos_vec);
         let sl_t = Tensor::u32(vec![m], sl_vec);
 
-        let mut h_cur = self.shared.run_step(
-            0,
+        let n_res = self.cfg.tower.residual_layers as usize;
+        let res_vocab = self.cfg.tower.residual_vocab as usize;
+
+        // Entry 1: fused shared layers + residual layer 0.
+        let (out0, filled0) = self.tower.launch_step(
+            1,
             &[
-                Tensor::f32(vec![m, h], h_flat),
-                Tensor::u32(vec![m], c0_vec.clone()),
-                unseen,
-                is_sem.clone(),
-                pos_t.clone(),
-                sl_t.clone(),
+                StepInput::Host(&h_in),
+                StepInput::Host(&c0_t),
+                StepInput::Host(&unseen),
+                StepInput::Host(&pos_t),
+                StepInput::Host(&sl_t),
             ],
             m,
             furthest,
             m,
             Wants::ALL,
-        )?[0]
-            .clone();
+            false,
+        )?;
+        let (mut carried, logits0_slot) = if n_res > 1 {
+            let carried = match self.tower.stage_rows(out0[0], 0, m, filled0)? {
+                Some((addr, width)) => Some(CarriedHidden::Device { addr, width }),
+                None => Some(CarriedHidden::Host(
+                    self.tower.read_rows(out0[0], m, filled0)?,
+                )),
+            };
+            (carried, out0[1])
+        } else {
+            (None, out0[0])
+        };
+        let params_for = |slots_state: &[SlotState], cb_idx: usize| -> Vec<_> {
+            live.iter()
+                .map(|&(_, s, _)| {
+                    residual_sample_row(
+                        &slots_state[s].sampling,
+                        slots_state[s].frame_idx,
+                        cb_idx as u32,
+                    )
+                })
+                .collect()
+        };
+        let staged_meta = (n_res > 1)
+            .then(|| self.tower.stage_inputs_u32(2, &[3, 4], m))
+            .transpose()?
+            .flatten();
+        let stage = (n_res > 0)
+            .then(|| self.tower.alloc_stage(1, n_res * m * 4))
+            .transpose()?
+            .flatten();
+        let mut async_codes: Option<(u64, u64)> = None;
+        let mut prev_codes = vec![0u32; m];
+        let draw_layer = |tower: &mut StepRunner,
+                          slots_state: &[SlotState],
+                          logits_slot: tessera_engine::Slot,
+                          filled: usize,
+                          cb_idx: usize,
+                          results: &mut [[i32; ROW_WIDTH]],
+                          prev_codes: &mut [u32]|
+         -> Result<()> {
+            let params = params_for(slots_state, cb_idx);
+            if let Some(drawn) = tower.sample_rows(logits_slot, res_vocab, &params)? {
+                for (row_i, &(out_i, _, _)) in live.iter().enumerate() {
+                    let code = drawn[row_i].min(res_vocab as u32 - 1);
+                    results[out_i][1 + cb_idx] = code as i32;
+                    prev_codes[row_i] = code;
+                }
+                return Ok(());
+            }
+            let logits = tower.read_rows(logits_slot, m, filled)?;
+            let logits_f = logits.floats()?;
+            for (row_i, &(out_i, s, _)) in live.iter().enumerate() {
+                let st = &slots_state[s];
+                let row = &logits_f[row_i * res_vocab..(row_i + 1) * res_vocab];
+                let code = sample_residual(row, &st.sampling, st.frame_idx, cb_idx as u32);
+                results[out_i][1 + cb_idx] = code;
+                prev_codes[row_i] = code as u32;
+            }
+            Ok(())
+        };
 
-        let res_vocab = self.cfg.tower.residual_vocab as usize;
-        let mut prev_codes = c0_vec;
-        for r in 0..self.residuals.len() {
-            let res_out = self.residuals[r].run_step(
-                0,
-                &[
-                    h_cur,
-                    Tensor::u32(vec![m], prev_codes.clone()),
-                    is_sem.clone(),
-                    pos_t.clone(),
-                    sl_t.clone(),
-                ],
+        let p0 = params_for(&self.slots, 1);
+        if let Some((codes_ptr, codes_epoch)) = stage
+            && self
+                .tower
+                .sample_rows_into(logits0_slot, res_vocab, &p0, codes_ptr, (0, n_res))?
+        {
+            async_codes = Some((codes_ptr, codes_epoch));
+        } else {
+            draw_layer(
+                &mut self.tower,
+                &self.slots,
+                logits0_slot,
+                filled0,
+                1,
+                &mut results,
+                &mut prev_codes,
+            )?;
+        }
+
+        // Entries 2..=R: residual layers chained on device.
+        for r in 1..n_res {
+            let prev_h = carried.take().expect("carried hidden");
+            let code_t = async_codes
+                .is_none()
+                .then(|| Tensor::u32(vec![m], prev_codes.clone()));
+            let code_in = match (&async_codes, &code_t) {
+                (Some((codes_ptr, _)), _) => StepInput::DeviceU32 {
+                    addr: codes_ptr + ((r - 1) * m * 4) as u64,
+                },
+                (None, Some(t)) => StepInput::Host(t),
+                _ => unreachable!(),
+            };
+            let (pos_in, sl_in) = match staged_meta.as_deref() {
+                Some([pos_addr, sl_addr]) => (
+                    StepInput::DeviceU32 { addr: *pos_addr },
+                    StepInput::DeviceU32 { addr: *sl_addr },
+                ),
+                _ => (StepInput::Host(&pos_t), StepInput::Host(&sl_t)),
+            };
+            let (out_r, filled_r) = self.tower.launch_step(
+                1 + r,
+                &[prev_h.as_input(), code_in, pos_in, sl_in],
                 m,
                 furthest,
                 m,
                 Wants::ALL,
+                false,
             )?;
-            h_cur = res_out[0].clone();
-            let logits = res_out[1].floats()?;
-            for (row_i, &(out_i, s, _)) in live.iter().enumerate() {
-                let st = &self.slots[s];
-                let row = &logits[row_i * res_vocab..(row_i + 1) * res_vocab];
-                let code = sample_residual(row, &st.sampling, st.frame_idx, (r + 1) as u32);
-                results[out_i][2 + r] = code;
-                prev_codes[row_i] = code as u32;
+            let logits_slot = if r + 1 < n_res {
+                carried = match self.tower.stage_rows(out_r[0], 0, m, filled_r)? {
+                    Some((addr, width)) => Some(CarriedHidden::Device { addr, width }),
+                    None => Some(CarriedHidden::Host(
+                        self.tower.read_rows(out_r[0], m, filled_r)?,
+                    )),
+                };
+                out_r[1]
+            } else {
+                out_r[0]
+            };
+            if let Some((codes_ptr, _)) = async_codes {
+                let pr = params_for(&self.slots, r + 1);
+                if !self.tower.sample_rows_into(
+                    logits_slot,
+                    res_vocab,
+                    &pr,
+                    codes_ptr + (r * m * 4) as u64,
+                    (r, n_res),
+                )? {
+                    return Err("device sampler unavailable mid-tower".into());
+                }
+            } else {
+                draw_layer(
+                    &mut self.tower,
+                    &self.slots,
+                    logits_slot,
+                    filled_r,
+                    r + 1,
+                    &mut results,
+                    &mut prev_codes,
+                )?;
+            }
+        }
+
+        if let Some((_, codes_epoch)) = async_codes {
+            let all = self.tower.read_stage_u32(1, codes_epoch, n_res * m)?;
+            for r in 0..n_res {
+                for (row_i, &(out_i, _, _)) in live.iter().enumerate() {
+                    let code = all[r * m + row_i].min(res_vocab as u32 - 1);
+                    results[out_i][2 + r] = code as i32;
+                }
             }
         }
 

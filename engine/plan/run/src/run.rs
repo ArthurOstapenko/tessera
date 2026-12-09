@@ -448,6 +448,18 @@ pub trait Run {
         Ok(None)
     }
 
+    /// Queues row sampling into device pointer `dst` without sync.
+    fn sample_rows_into(
+        &mut self,
+        _slot: Slot,
+        _vocab: usize,
+        _rows: &[crate::SampleRow],
+        _dst: u64,
+        _param_slot: (usize, usize),
+    ) -> Result<bool, Error> {
+        Ok(false)
+    }
+
     /// Each verify row's redraw without its draft, on device.
     fn verify_rows(
         &mut self,

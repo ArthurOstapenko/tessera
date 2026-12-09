@@ -2,6 +2,7 @@
 
 #[cfg(test)]
 mod drama3_test;
+mod prefix;
 mod runner;
 #[cfg(test)]
 mod runner_test;

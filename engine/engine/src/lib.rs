@@ -12,7 +12,7 @@ use tessera_graph::DimName::{
     Candidates, Context, EditWords, Picks, Rows, Segments, Seqs, VocabWords,
 };
 use tessera_graph::EntryKind;
-use tessera_lower::{Cache, Device, PEEK, Slot};
+use tessera_lower::{Cache, Device, PEEK};
 use tessera_run::{Run, open};
 use tessera_run_device as _;
 
@@ -47,7 +47,7 @@ pub use owned::draft_knobs;
 pub use probe::{Launch, Probe};
 pub use sample::Sampling;
 pub use schedule::{Batch, Fair, Parked};
-pub use step_graph::StepRunner;
+pub use step_graph::{StepInput, StepRunner};
 pub use tessera_engine_hooks::{
     Error, Event, Place, Read, Reason, Request, Row, Sink, ThinkLimit, ThinkPhase, VisualPrompt,
     VisualSpan, row_bucket,
@@ -93,15 +93,15 @@ pub use tessera_lower::kept::LAYOUTS;
 pub use tessera_lower::module::{BASES, Entry as KnobEntry, MODULES, Target};
 pub use tessera_lower::{
     Compute, Dtype, Filed, KNOB_TABLES, KnobRead, KnobTable, Knobs, Pick, Pins, Plan, Recipe,
-    Report, SITES, Settings, Site, Tag, Wants, Weight, WeightShare, form, kept_row_widths, knobs,
-    labels, rules,
+    Report, SITES, Settings, Site, Slot, Tag, Wants, Weight, WeightShare, form, kept_row_widths,
+    knobs, labels, rules,
 };
 pub use tessera_mem::{block, ec_mxfp8, form as storage, mxfp8, trellis};
 // The front end's name for `mtp`.
 pub use tessera_models::mtp as mtp_model;
 pub use tessera_models::*;
 pub use tessera_run::{
-    CompactOptions, Grid, HostStats, Profile, Ranks, SavedKv, built, check, close_gpu,
+    CompactOptions, Grid, HostStats, Profile, Ranks, SampleRow, SavedKv, built, check, close_gpu,
     compact_memory, configure, configure_heap, gpu, missing, pinning, pressure, select, sizer,
     trim_heap, unbuilt,
 };

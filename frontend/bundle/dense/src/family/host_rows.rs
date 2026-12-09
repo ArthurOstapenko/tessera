@@ -79,28 +79,67 @@ impl HostRows {
         }
     }
 
-    /// Adds row `idx` elementwise into `dst`.
-    pub(crate) fn add_into(&self, idx: usize, dst: &mut [f32]) {
+    /// Unpacks `row` into `dst`, avoiding allocations for BF16 rows.
+    pub(crate) fn unpack_into(&self, row: usize, dst: &mut [f32]) {
         match self {
             Self::Packed {
                 form,
                 bytes,
                 row_bytes,
                 rows,
-                ..
+                cols,
             } => {
-                let r = idx.min(rows.saturating_sub(1));
-                let row = form.unpack_all(&bytes[r * row_bytes..(r + 1) * row_bytes]);
-                for (d, s) in dst.iter_mut().zip(&row) {
-                    *d += *s;
+                let r = row.min(rows.saturating_sub(1));
+                let slice = &bytes[r * row_bytes..(r + 1) * row_bytes];
+                if form.name() == "bf16" && slice.len() == *cols * 2 {
+                    for (out, pair) in dst.iter_mut().zip(slice.as_chunks::<2>().0) {
+                        *out = f32::from_bits(u32::from(u16::from_le_bytes(*pair)) << 16);
+                    }
+                } else {
+                    dst.copy_from_slice(&form.unpack_all(slice));
                 }
             }
             Self::Floats { data, rows, cols } => {
-                let r = idx.min(rows.saturating_sub(1));
-                for (d, s) in dst.iter_mut().zip(&data[r * cols..(r + 1) * cols]) {
-                    *d += *s;
+                let r = row.min(rows.saturating_sub(1));
+                dst.copy_from_slice(&data[r * cols..(r + 1) * cols]);
+            }
+        }
+    }
+
+    /// Adds `row` into `dst` and scales each element by `scale`.
+    pub(crate) fn add_scaled_into(&self, row: usize, dst: &mut [f32], scale: f32) {
+        match self {
+            Self::Packed {
+                form,
+                bytes,
+                row_bytes,
+                rows,
+                cols,
+            } => {
+                let r = row.min(rows.saturating_sub(1));
+                let slice = &bytes[r * row_bytes..(r + 1) * row_bytes];
+                if form.name() == "bf16" && slice.len() == *cols * 2 {
+                    for (out, pair) in dst.iter_mut().zip(slice.as_chunks::<2>().0) {
+                        let v = f32::from_bits(u32::from(u16::from_le_bytes(*pair)) << 16);
+                        *out = (*out + v) * scale;
+                    }
+                } else {
+                    for (out, v) in dst.iter_mut().zip(form.unpack_all(slice)) {
+                        *out = (*out + v) * scale;
+                    }
+                }
+            }
+            Self::Floats { data, rows, cols } => {
+                let r = row.min(rows.saturating_sub(1));
+                for (out, &v) in dst.iter_mut().zip(&data[r * cols..(r + 1) * cols]) {
+                    *out = (*out + v) * scale;
                 }
             }
         }
+    }
+
+    /// Adds row `idx` elementwise into `dst`.
+    pub(crate) fn add_into(&self, idx: usize, dst: &mut [f32]) {
+        self.add_scaled_into(idx, dst, 1.0);
     }
 }

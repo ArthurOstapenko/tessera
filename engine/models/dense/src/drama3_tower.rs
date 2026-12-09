@@ -66,13 +66,16 @@ impl TowerLayer {
         c: &TowerConfig,
         h: &Tensor,
         code: &Tensor,
-        is_sem: &Tensor,
+        is_sem: Option<&Tensor>,
         unseen: Option<&Tensor>,
         pos: &Tensor,
         slots: &Tensor,
         kv: (&Kept, &Kept),
     ) -> Tensor {
-        let mut e = m.embed(code, &self.embed).mul(&is_sem.expand(1, Hidden));
+        let mut e = m.embed(code, &self.embed);
+        if let Some(mask) = is_sem {
+            e = e.mul(&mask.expand(1, Hidden));
+        }
         if let Some(u) = unseen {
             e = e.add(u);
         }
@@ -129,8 +132,9 @@ impl TowerLayer {
     }
 }
 
-fn tower_dims(c: &TowerConfig, max_seqs: u64, max_context: u64, with_head: bool) -> Vec<Dim> {
+fn tower_dims(c: &TowerConfig, max_seqs: u64, max_context: u64) -> Vec<Dim> {
     assert!(c.rotary <= c.head_dim && c.rotary.is_multiple_of(2));
+    assert!(c.residual_layers >= 1);
     let wqkv = c.heads * c.head_dim * 2 + c.kv_heads * c.head_dim * 2;
     let mut dims = vec![
         Dim::fixed(Vocab, c.vocab),
@@ -140,6 +144,7 @@ fn tower_dims(c: &TowerConfig, max_seqs: u64, max_context: u64, with_head: bool)
         Dim::fixed(HeadDim, c.head_dim),
         Dim::fixed(Ffn, c.intermediate),
         Dim::fixed(WQKV, wqkv),
+        Dim::fixed(RES_VOCAB, c.residual_vocab),
         Dim::bounded(Seqs, max_seqs),
         Dim::bounded(Context, max_context),
         Dim::bounded(Rows, max_context),
@@ -147,9 +152,6 @@ fn tower_dims(c: &TowerConfig, max_seqs: u64, max_context: u64, with_head: bool)
     if c.rotary < c.head_dim {
         dims.push(Dim::fixed(ROPE, c.rotary));
         dims.push(Dim::fixed(NOPE, c.head_dim - c.rotary));
-    }
-    if with_head {
-        dims.push(Dim::fixed(RES_VOCAB, c.residual_vocab));
     }
     dims
 }
@@ -159,78 +161,156 @@ fn kv_pair(m: &Model) -> (Kept, Kept) {
     (m.kept(ty()), m.kept(ty()))
 }
 
-/// Shared enrichment tower step graph (`shared_layers` stacked layers).
-pub fn tower_shared_stepper(c: &TowerConfig, max_seqs: u64, max_context: u64) -> Graph {
-    let m = Model::new(tower_dims(c, max_seqs, max_context, false));
-    let mut layers = Vec::with_capacity(c.shared_layers as usize);
-    for i in 0..c.shared_layers {
+/// Unified Drama-3 codebook tower sharing KV across entries.
+pub fn tower_stepper(c: &TowerConfig, max_seqs: u64, max_context: u64) -> Graph {
+    let m = Model::new(tower_dims(c, max_seqs, max_context));
+    let n_sh = c.shared_layers as usize;
+    let n_res = c.residual_layers as usize;
+    let total = n_sh + n_res;
+    let mut layers = Vec::with_capacity(total);
+    for i in 0..total {
         let mut path = vec![PathSeg::Field("layers".into()), PathSeg::Index(i as u32)];
         layers.push(TowerLayer::declare(&m, &mut path, &[]));
     }
-    let ports = [
+    let mut heads = Vec::with_capacity(n_res);
+    for r in 0..n_res {
+        let mut path = vec![PathSeg::Field("heads".into())];
+        heads.push(part(
+            &m,
+            &mut path,
+            &r.to_string(),
+            &[RES_VOCAB.into(), Hidden.into()],
+        ));
+    }
+    let kvs: Vec<_> = (0..total).map(|_| kv_pair(&m)).collect();
+
+    // Entry 0: full 13-layer prefill with all head weights bound.
+    let mut pre_ports = Vec::with_capacity(5 + n_res);
+    pre_ports.push(port(Role::Taps, [Rows, Hidden], DType::F32));
+    pre_ports.push(port(Role::Ple, [Rows, Hidden], DType::F32));
+    pre_ports.push(port(Role::Taps, vec![Rows.into(), 1u64.into()], DType::F32));
+    pre_ports.push(port(Role::Positions, [Rows], DType::U32));
+    pre_ports.push(port(Role::Slots, [Rows], DType::U32));
+    for _ in 0..n_res {
+        pre_ports.push(port(Role::Tokens, [Rows], DType::U32));
+    }
+    let pre_in = m.entry_many(EntryKind::Step, &pre_ports);
+    let (h_in, unseen, is_sem, pos, slots) =
+        (&pre_in[0], &pre_in[1], &pre_in[2], &pre_in[3], &pre_in[4]);
+    let pre_codes = &pre_in[5..];
+    let mut pre_logits = Vec::with_capacity(n_res);
+    let mut pre_h = h_in.clone();
+    for i in 0..n_sh {
+        let extra = (i == 0).then_some(unseen);
+        pre_h = layers[i].apply(
+            &m,
+            c,
+            &pre_h,
+            &pre_codes[0],
+            Some(is_sem),
+            extra,
+            pos,
+            slots,
+            (&kvs[i].0, &kvs[i].1),
+        );
+    }
+    for r in 0..n_res {
+        let idx = n_sh + r;
+        pre_h = layers[idx].apply(
+            &m,
+            c,
+            &pre_h,
+            &pre_codes[r],
+            Some(is_sem),
+            None,
+            pos,
+            slots,
+            (&kvs[idx].0, &kvs[idx].1),
+        );
+        pre_logits.push(pre_h.unembed(&heads[r]));
+    }
+    let mut pre_outs: Vec<(Role, &Tensor)> = Vec::with_capacity(1 + n_res);
+    pre_outs.push((Role::Taps, &pre_h));
+    for l in &pre_logits {
+        pre_outs.push((Role::Logits, l));
+    }
+    let _ = m.finish_many(&pre_outs);
+
+    // Entry 1: fused shared enrichment plus residual layer 0 decode.
+    let dec0_ports = [
         port(Role::Taps, [Rows, Hidden], DType::F32),
         port(Role::Tokens, [Rows], DType::U32),
         port(Role::Ple, [Rows, Hidden], DType::F32),
-        port(Role::Taps, vec![Rows.into(), 1u64.into()], DType::F32),
         port(Role::Positions, [Rows], DType::U32),
         port(Role::Slots, [Rows], DType::U32),
     ];
-    let [h_in, c0, unseen, is_sem, pos, slots] = m.entry(EntryKind::Step, ports);
-    let kvs: Vec<_> = (0..layers.len()).map(|_| kv_pair(&m)).collect();
-    let [h_out] = m.composite(Composite::Model, || {
-        let mut h = h_in;
-        for (i, layer) in layers.iter().enumerate() {
-            let extra = (i == 0).then_some(&unseen);
-            h = layer.apply(
+    let [d0_h, d0_c0, d0_unseen, d0_pos, d0_sl] = m.entry(EntryKind::Step, dec0_ports);
+    let [d0_out, d0_logits] = m.composite(Composite::Model, || {
+        let mut h = d0_h;
+        for i in 0..n_sh {
+            let extra = (i == 0).then_some(&d0_unseen);
+            h = layers[i].apply(
                 &m,
                 c,
                 &h,
-                &c0,
-                &is_sem,
+                &d0_c0,
+                None,
                 extra,
-                &pos,
-                &slots,
+                &d0_pos,
+                &d0_sl,
                 (&kvs[i].0, &kvs[i].1),
             );
         }
-        [h]
-    });
-    m.finish([(Role::Taps, &h_out)])
-}
-
-/// Single residual tower layer plus sliced `[RES_VOCAB, Hidden]` head.
-pub fn tower_residual_stepper(c: &TowerConfig, max_seqs: u64, max_context: u64) -> Graph {
-    let m = Model::new(tower_dims(c, max_seqs, max_context, true));
-    let layer: TowerLayer = tessera_trace::declare(&m);
-    let head: Embed = part(
-        &m,
-        &mut Vec::new(),
-        "head",
-        &[RES_VOCAB.into(), Hidden.into()],
-    );
-    let ports = [
-        port(Role::Taps, [Rows, Hidden], DType::F32),
-        port(Role::Tokens, [Rows], DType::U32),
-        port(Role::Taps, vec![Rows.into(), 1u64.into()], DType::F32),
-        port(Role::Positions, [Rows], DType::U32),
-        port(Role::Slots, [Rows], DType::U32),
-    ];
-    let [h_in, prev_code, is_sem, pos, slots] = m.entry(EntryKind::Step, ports);
-    let (k_kept, v_kept) = kv_pair(&m);
-    let [h_out, logits] = m.composite(Composite::Model, || {
-        let h = layer.apply(
+        h = layers[n_sh].apply(
             &m,
             c,
-            &h_in,
-            &prev_code,
-            &is_sem,
+            &h,
+            &d0_c0,
             None,
-            &pos,
-            &slots,
-            (&k_kept, &v_kept),
+            None,
+            &d0_pos,
+            &d0_sl,
+            (&kvs[n_sh].0, &kvs[n_sh].1),
         );
-        let logits = h.unembed(&head);
+        let logits = h.unembed(&heads[0]);
         [h, logits]
     });
-    m.finish([(Role::Taps, &h_out), (Role::Logits, &logits)])
+    if n_res == 1 {
+        return m.finish([(Role::Logits, &d0_logits)]);
+    }
+    let _ = m.finish([(Role::Taps, &d0_out), (Role::Logits, &d0_logits)]);
+
+    // Entries 2..=R: residual layers 1..R decode steps.
+    let mut graph = None;
+    for (r, head) in heads.iter().enumerate().skip(1) {
+        let idx = n_sh + r;
+        let ports = [
+            port(Role::Taps, [Rows, Hidden], DType::F32),
+            port(Role::Tokens, [Rows], DType::U32),
+            port(Role::Positions, [Rows], DType::U32),
+            port(Role::Slots, [Rows], DType::U32),
+        ];
+        let [rh, rc, rpos, rsl] = m.entry(EntryKind::Step, ports);
+        let [out_h, logits] = m.composite(Composite::Model, || {
+            let h = layers[idx].apply(
+                &m,
+                c,
+                &rh,
+                &rc,
+                None,
+                None,
+                &rpos,
+                &rsl,
+                (&kvs[idx].0, &kvs[idx].1),
+            );
+            let logits = h.unembed(head);
+            [h, logits]
+        });
+        if r + 1 < n_res {
+            let _ = m.finish([(Role::Taps, &out_h), (Role::Logits, &logits)]);
+        } else {
+            graph = Some(m.finish([(Role::Logits, &logits)]));
+        }
+    }
+    graph.expect("at least two residual layers")
 }

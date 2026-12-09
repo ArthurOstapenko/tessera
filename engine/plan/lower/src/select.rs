@@ -98,6 +98,8 @@ pub struct Selected {
     pub counters: usize,
     /// Dynamic paged KV allocates one buffer per tensor.
     pub dynamic_kept: bool,
+    /// Multi-step-entry graphs allocate one buffer per kept tensor.
+    pub split_kept: bool,
     /// Rules that competed with another at some site.
     pub contested: BTreeSet<&'static str>,
     /// Rules with a fitting way at any node.
@@ -311,6 +313,12 @@ fn select_with(
     let scan = explain.then(|| scan_cover(&cover, &own));
     let mut e = Emit::with_labels(cover.labels.as_deref());
     e.out.dynamic_kept = tree.kept_alloc_rows.is_some();
+    let steps = tree
+        .g
+        .entries
+        .iter()
+        .filter(|en| en.kind == tessera_graph::EntryKind::Step);
+    e.out.split_kept = steps.count() > 1;
     e.out.offered = std::mem::take(&mut cover.offered);
     for (port, (len, shape, dtype)) in tree.ports.iter().enumerate() {
         let val = e.value(

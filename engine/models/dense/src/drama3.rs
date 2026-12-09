@@ -1,6 +1,6 @@
 //! Fish Audio Drama-3 (`fish_omni`): hybrid GDN/GQA MoE backbone.
 
-pub use crate::drama3_tower::{tower_residual_stepper, tower_shared_stepper};
+pub use crate::drama3_tower::tower_stepper;
 
 use crate::qwen4_exp::MoeOf;
 use crate::qwen35::{
