@@ -8,14 +8,14 @@ use super::{
 use crate::batch_spec::mode::SeqMode;
 use crate::batch_spec::{BatchMtp, KeepRule, PrefillSeq, retire_finished, verify_rows};
 use crate::dual::{DualSelector, read_dev_cols};
-use crate::mtp_draft::{MtpJob, flush_mtp, take_cols};
+use crate::spec_len::take_cols;
 use crate::spec_loop::span;
-use crate::speculate::TapJob;
 use std::collections::VecDeque;
 use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{Error, TapsBuf, TapsIn, TokenLogprob};
 use tessera_speculate_core::adaptive::{Mode, SlotRates};
+use tessera_speculate_draft::{MtpJob, TapJob, flush_mtp};
 
 /// Per-sequence DFlash + MTP state during multi-slot dual decoding.
 pub(crate) struct BatchDfSeq {

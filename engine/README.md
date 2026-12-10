@@ -80,5 +80,6 @@ and tokens.
 <tr><td colspan="3"><a href="speculate"><b>speculate/</b></a></td></tr>
 <tr><td>&emsp;<a href="speculate/cases">cases/</a></td><td>tessera-speculate-cases</td><td>Runs JSON speculative decoding cases against greedy target answers</td></tr>
 <tr><td>&emsp;<a href="speculate/core">core/</a></td><td>tessera-speculate-core</td><td>Draft length, guided verify and draft policy state shared by speculative decoders</td></tr>
+<tr><td>&emsp;<a href="speculate/draft">draft/</a></td><td>tessera-speculate-draft</td><td>Draft model runners for DFlash, MTP and DFly speculative decoders</td></tr>
 <tr><td>&emsp;<a href="speculate/tree">tree/</a></td><td>tessera-speculate-tree</td><td>Best-first Markov speculative trees and exact lossless verification</td></tr>
 </table>

@@ -113,9 +113,7 @@ fn warm_drafter_plans() {
 }
 
 #[test]
-fn host_embed_drafter_parity() {
-    use crate::spec_loop::PleRound::{Bf16Cuda, Bf16Hw, Bf16Soft, Fp8Soft};
-    use crate::spec_loop::round_ple;
+fn drafter_embed_parity() {
     use crate::speculate::TapJob;
     use tessera_engine::form::{BF16_FORM, F32_FORM, FP8_FORM};
     use tessera_engine::{PleConfig, PleRowFormat, PleRowFormat as Fmt, PleStore};
@@ -125,6 +123,8 @@ fn host_embed_drafter_parity() {
     use tessera_lower::Pins;
     use tessera_lower::form::Spot;
     use tessera_models::dflash::{self, MarkovConfig};
+    use tessera_speculate_core::spec_wire::PleRound::{Bf16Cuda, Bf16Hw, Bf16Soft, Fp8Soft};
+    use tessera_speculate_core::spec_wire::round_ple;
     use tessera_trace::Norm;
 
     let mut cfg = dflash::Config::toy(&spec(32, 16, 2, false), 7, 31, 2, 32);

@@ -4,7 +4,6 @@ use crate::batch_dual::round::{Prefill, Res, Round, Slot, SlotDraft};
 use crate::batch_dual::{DualCfg, DualPeer};
 use crate::draft_vocab::DraftVocabState;
 use crate::dual::DualState;
-use crate::mtp_draft::MtpDrafter;
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::{FNV_SEED, fnv_u32, span};
 use crate::suffix::{SuffixCfg, SuffixState};
@@ -20,6 +19,7 @@ use tessera_lower::Wants;
 use tessera_models::dflash_ttt::TttState;
 use tessera_speculate_core::guided::GuidedSeq;
 use tessera_speculate_core::spec_len::LoadDepth;
+use tessera_speculate_draft::MtpDrafter;
 
 pub(crate) mod admit;
 mod depth;

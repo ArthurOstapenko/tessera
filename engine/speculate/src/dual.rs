@@ -1,14 +1,13 @@
 //! Online dual-drafter selection combining DFlash and native MTP.
 
-use crate::mtp_draft::{MtpDrafter, draft_mtp, flush_mtp};
-use crate::spec_len::{CostModel, SpecLen};
+use crate::spec_len::{CostModel, SpecLen, SpecStats};
 use crate::spec_loop::{SpecReq, run_speculate, spec_entry};
-use crate::speculate::{Drafter, SpecStats};
 use std::sync::Arc;
 use switch::{DWELL, SWITCHES};
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::{Error, Event, Hooks, TapsBuf, TapsIn};
 use tessera_speculate_core::adaptive::{Mode, ModeState, ModeTokens};
+use tessera_speculate_draft::{Drafter, MtpDrafter, draft_mtp, flush_mtp};
 
 mod switch;
 

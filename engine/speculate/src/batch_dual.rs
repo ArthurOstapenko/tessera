@@ -3,18 +3,17 @@
 use crate::batch_spec::mode::{Mode, PrefillPhase, SeqEvent, SeqMode, SeqStep};
 use crate::batch_spec::{BatchMtp, DraftJob, KeepRule, Mtp, MtpSeq, prefill_len};
 use crate::dual::{DualSelector, DualState, DualStep, split_taps};
-use crate::mtp_draft::{MtpDrafter, MtpJob, draft_mtp_batch, flush_mtp, take_cols};
-use crate::mtp_headless::{
-    BatchDrafts, draft_batch_headless, run_first_batch, split_tail_prefill, warm_batch_ple,
-};
-use crate::spec_len::SpecLen;
+use crate::spec_len::{SpecLen, take_cols};
 use crate::spec_loop::span;
-use crate::speculate::{Drafter, TapJob};
 use round::Slot;
 use std::collections::VecDeque;
 use tessera_engine_hooks::{Error, Head, Hooks, Pick, Row, TapsBuf, TapsIn, VerifyOut, split_len};
 use tessera_lower::Wants;
 use tessera_speculate_core::adaptive::{BatchAdaptive, SlotAsk, SlotRates};
+use tessera_speculate_draft::{
+    BatchDrafts, Drafter, MtpDrafter, MtpJob, TapJob, draft_batch_headless, draft_mtp_batch,
+    flush_mtp, run_first_batch, split_tail_prefill, warm_batch_ple,
+};
 
 mod dflash;
 pub mod round;

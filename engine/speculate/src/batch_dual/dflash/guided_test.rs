@@ -1,18 +1,19 @@
 use super::BatchDFlash;
 use crate::spec_len::{CostModel, SpecLen};
-use crate::speculate_test::{loaded, spec};
-use tessera_engine::testing::{host_settings, open_target, req};
-use tessera_engine::{Penalties, Request, Steps};
+use tessera_engine::testing::{float_weights, host_settings, open_target, req};
+use tessera_engine::{Penalties, Recipe, Request, Steps};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::dflash;
 use tessera_models::shared::Swiglu;
+use tessera_speculate_cases::testing::target_spec;
+use tessera_speculate_draft::Drafter;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 
 fn run_guided_case(reqs: Vec<Request>) -> (bool, u64) {
     let mut cfg = Config::toy(3, 48);
     (cfg.tied, cfg.stack.steps, cfg.stack.taps) = (false, Steps::Masked, vec![1, 2]);
-    let spec = spec(cfg.stack.vocab, cfg.stack.hidden, cfg.stack.layers, false);
+    let spec = target_spec(cfg.stack.vocab, cfg.stack.hidden, cfg.stack.layers, false);
     let d_cfg = dflash::Config::toy(&spec, 4, 0, 3, 48);
     let (tg, dg) = (
         stepper::<Norm, Swiglu>(&cfg),
@@ -20,7 +21,8 @@ fn run_guided_case(reqs: Vec<Request>) -> (bool, u64) {
     );
     let settings = host_settings();
     let mut te = open_target(&tg, &weights(&tg, &mut Noise(197)), 48, &settings);
-    let mut dr = loaded(&dg, 48, 4, 199, &settings);
+    let mut dr = Drafter::open(dg.clone(), 48, 4, 0, &Recipe::default(), &settings).unwrap();
+    dr.load(&float_weights(&dg, 199)).unwrap();
     let mut batch = BatchDFlash::new(&mut te, &mut dr)
         .unwrap()
         .with_spec_len(SpecLen::adaptive(3, CostModel::dual_dflash()));

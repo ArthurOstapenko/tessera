@@ -2,12 +2,12 @@
 
 use super::{BatchMtp, DraftJob, PrefillPhase, PrefillSeq};
 use crate::batch_dual::{PackedSlice, pack_prefill, run_prefill_taps, taps_slice};
-use crate::mtp_draft::MtpJob;
 use std::collections::VecDeque;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{EXACT_TAIL_SPLIT, Error, TapsBuf, prompt_tail_split};
 use tessera_lower::Wants;
 use tessera_speculate_core::spec_len::ProbeHold;
+use tessera_speculate_draft::MtpJob;
 
 /// Slot, fed rows, length and greedy flag for `pack_prefill`.
 fn info(s: &PrefillSeq) -> (u32, usize, usize, bool) {

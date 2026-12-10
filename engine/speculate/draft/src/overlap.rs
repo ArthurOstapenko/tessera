@@ -1,13 +1,14 @@
 //! Side-stream context KV overlap for solo DFlash speculative decoding.
 
-use crate::spec_loop::{D2dCopy, fill_d2d, pack_tap_jobs_at};
-use crate::speculate::{Drafter, TapJob, VARY};
+use crate::launch::pack_tap_jobs_at;
+use crate::speculate::{D2dCopy, Drafter, TapJob, VARY};
 use tessera_engine_hooks::{Error, TapsIn, context_bucket};
 use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
 use tessera_interp::Tensor;
 use tessera_lower::{Slot, Wants};
 use tessera_run::Error as RunError;
 use tessera_run::slice::{OVERLAP_EV_DONE, OVERLAP_EV_TAPS, OVERLAP_LANE};
+use tessera_speculate_core::spec_wire::fill_d2d;
 
 /// Prepared Entry-2 (`ctx_pre`) launch awaiting target's tap-ready event.
 #[derive(Clone, Copy)]
@@ -47,7 +48,7 @@ impl Drafter {
     }
 
     /// Waits on lane 0 for any in-flight overlapped `ctx_pre` work.
-    pub(crate) fn drain_overlap(&mut self) -> Result<(), Error> {
+    pub fn drain_overlap(&mut self) -> Result<(), Error> {
         self.overlap.prep = None;
         self.overlap.launched = false;
         if self.overlap.pending_done {
@@ -58,7 +59,7 @@ impl Drafter {
     }
 
     /// Returns whether the last armed overlap launched.
-    pub(crate) fn take_overlap_launched(&mut self) -> bool {
+    pub fn take_overlap_launched(&mut self) -> bool {
         self.overlap.prep = None;
         std::mem::take(&mut self.overlap.launched)
     }
@@ -102,7 +103,7 @@ impl Drafter {
     }
 
     /// Ingests intermediate prefill taps via Entry-2 when available.
-    pub(crate) fn ingest_prefill_taps(
+    pub fn ingest_prefill_taps(
         &mut self,
         slot: u32,
         anchor: u32,
@@ -182,7 +183,7 @@ impl Drafter {
     }
 
     /// Prepares Entry-2 (`ctx_pre`) inputs before target verify launches.
-    pub(crate) fn prepare_ctx_pre(
+    pub fn prepare_ctx_pre(
         &mut self,
         slot: u32,
         d_start: usize,
@@ -245,7 +246,7 @@ impl Drafter {
     }
 
     /// Queues the prepared `ctx_pre` pass on `OVERLAP_LANE`.
-    pub(crate) fn queue_ctx_pre(&mut self, tap_addr: u64) -> Result<(), Error> {
+    pub fn queue_ctx_pre(&mut self, tap_addr: u64) -> Result<(), Error> {
         let Some(prep) = self.overlap.prep.take() else {
             return Ok(());
         };
@@ -279,7 +280,7 @@ impl Drafter {
     }
 
     /// Runs Entry 1 after context KV is cached.
-    pub(crate) fn run_cached_query(
+    pub fn run_cached_query(
         &mut self,
         slot: u32,
         anchor: u32,

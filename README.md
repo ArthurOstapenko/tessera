@@ -211,6 +211,7 @@ for offline analysis.
 <tr><td colspan="3">&emsp;<a href="engine/speculate"><b>speculate/</b></a></td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/speculate/cases">cases/</a></td><td>tessera-speculate-cases</td><td>Runs JSON speculative decoding cases against greedy target answers</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/speculate/core">core/</a></td><td>tessera-speculate-core</td><td>Draft length, guided verify and draft policy state shared by speculative decoders</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/speculate/draft">draft/</a></td><td>tessera-speculate-draft</td><td>Draft model runners for DFlash, MTP and DFly speculative decoders</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/speculate/tree">tree/</a></td><td>tessera-speculate-tree</td><td>Best-first Markov speculative trees and exact lossless verification</td></tr>
 <tr><td colspan="3"><a href="examples"><b>examples/</b></a></td></tr>
 <tr><td colspan="3">&emsp;<a href="examples/recipes"><b>recipes/</b></a></td></tr>

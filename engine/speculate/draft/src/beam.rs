@@ -82,7 +82,7 @@ impl Drafter {
             .map(|(_, &s)| s)
     }
 
-    pub(crate) fn read_beam_top1(&mut self, outputs: &[Slot]) -> Result<Vec<(u32, f32)>, Error> {
+    pub fn read_beam_top1(&mut self, outputs: &[Slot]) -> Result<Vec<(u32, f32)>, Error> {
         let Some(out) = self.beam.out else {
             return Ok(Vec::new());
         };

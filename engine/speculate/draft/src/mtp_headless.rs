@@ -21,13 +21,7 @@ fn push_ple_rows(rows: &mut Vec<Row>, slot: u32, start: usize, anchor: u32, draf
 }
 
 /// Warms target PLE cache for solo verify rows (`anchor + drafts`).
-pub(crate) fn warm_solo_ple(
-    target: &mut dyn Hooks,
-    slot: u32,
-    start: usize,
-    anchor: u32,
-    drafts: &[u32],
-) {
+pub fn warm_solo_ple(target: &mut dyn Hooks, slot: u32, start: usize, anchor: u32, drafts: &[u32]) {
     if !target.has_ple() {
         return;
     }
@@ -37,11 +31,7 @@ pub(crate) fn warm_solo_ple(
 }
 
 /// Warms target PLE cache for batched verify rows (`anchor + drafts`).
-pub(crate) fn warm_batch_ple(
-    target: &mut dyn Hooks,
-    jobs: &[MtpJob<'_>],
-    out: Option<&[Vec<u32>]>,
-) {
+pub fn warm_batch_ple(target: &mut dyn Hooks, jobs: &[MtpJob<'_>], out: Option<&[Vec<u32>]>) {
     if !target.has_ple() {
         return;
     }
@@ -119,7 +109,7 @@ impl ChainHid {
 }
 
 /// Runs the first batched MTP pass across `jobs`.
-pub(crate) fn run_first_batch(
+pub fn run_first_batch(
     target: &mut dyn Hooks,
     drafter: &mut MtpDrafter,
     jobs: &[MtpJob<'_>],
@@ -181,7 +171,7 @@ pub(crate) fn run_first_batch(
 }
 
 /// Flushes prompt prefix rows before drafting from the anchor.
-pub(crate) fn split_tail_prefill(
+pub fn split_tail_prefill(
     target: &mut dyn Hooks,
     drafter: &mut MtpDrafter,
     slot: u32,
@@ -357,7 +347,7 @@ pub(crate) fn draft_mtp_headless(
 }
 
 /// Per-stream drafted token lists, log-probs, and executed draft counts.
-pub(crate) type BatchDrafts = (Vec<Vec<u32>>, Vec<Vec<f32>>, Vec<usize>);
+pub type BatchDrafts = (Vec<Vec<u32>>, Vec<Vec<f32>>, Vec<usize>);
 
 type BatchStepOut = (Vec<u32>, Option<Vec<f32>>, Option<ChainHid>);
 
@@ -424,7 +414,7 @@ fn step_batch_ext(
 }
 
 /// Runs batched headless MTP drafting with per-slot caps and compaction.
-pub(crate) fn draft_batch_headless(
+pub fn draft_batch_headless(
     target: &mut dyn Hooks,
     drafter: &mut MtpDrafter,
     jobs: &[MtpJob<'_>],
@@ -540,7 +530,7 @@ pub(crate) fn draft_batch_headless(
 }
 
 /// Feeds deferred `(tokens, taps)` chunks into `drafter` for `slot`.
-pub(crate) fn flush_mtp(
+pub fn flush_mtp(
     target: &mut dyn Hooks,
     drafter: &mut MtpDrafter,
     (slot, mut pos0): (u32, u32),

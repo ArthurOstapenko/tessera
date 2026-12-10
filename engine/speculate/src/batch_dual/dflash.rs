@@ -9,7 +9,6 @@ use super::{
 };
 use crate::batch_spec::{ActiveSeq, Admitted, BatchCore, Verified, notify_kept};
 use crate::spec_len::{BatchSkip, CostModel, DraftAction, SkipEvent, SpecLen, StepTiming};
-use crate::speculate::{Drafter, TapJob};
 use crate::suffix::SuffixState;
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -20,6 +19,7 @@ use tessera_engine_hooks::{
 };
 use tessera_models::dflash_ttt::TttState;
 use tessera_speculate_core::guided::GuidedSeq;
+use tessera_speculate_draft::{Drafter, TapJob};
 
 mod guided;
 #[cfg(test)]

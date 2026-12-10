@@ -5,7 +5,6 @@ use super::{ActiveSeq, BatchMtp, KeepRule, MtpEnd, MtpRound, MtpSlot, PrefillSeq
 use crate::batch_dual::round::Slot;
 use crate::batch_dual::taps_slice;
 use crate::draft_vocab::DraftVocabState;
-use crate::mtp_draft::MtpSpan;
 use crate::spec_loop::{fnv_u32, span};
 use tessera_engine_hooks::sample::{Sampler, Target, accept};
 use tessera_engine_hooks::{Error, Hooks, Reason, Request, Row, Sink, TapsBuf, TokenLogprob};
@@ -13,6 +12,7 @@ use tessera_lower::Wants;
 use tessera_speculate_core::guided::{
     EmitCtx, GuidedBatch, GuidedSeq, GuidedSlot, GuidedVerify, chunk_ranges, pack_guided_batch,
 };
+use tessera_speculate_draft::MtpSpan;
 
 pub(crate) use tessera_speculate_core::guided::settle_admitted;
 

@@ -102,6 +102,7 @@ crate_test_limits = [
     { path = "engine/rules/wasm/", max = 38, reason = "Measured 38. Target 10." },
     { path = "engine/settings/", max = 10, reason = "Frozen at measured 10. Target 15." },
     { path = "engine/speculate/", max = 21, reason = "Measured 21. Target 15." },
+    { path = "engine/speculate/draft/", max = 21, reason = "Measured 21. Target 15." },
     { path = "examples/recipes/glm53-moe/model/", max = 15, reason = "Frozen at measured 15. Target 15." },
     { path = "frontend/bundle/bundle/", max = 10, reason = "Frozen at measured 10. Target 15." },
     { path = "frontend/bundle/core/", max = 12, reason = "Frozen at measured 12. Target 15." },

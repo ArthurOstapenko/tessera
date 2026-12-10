@@ -1,9 +1,9 @@
 use super::interleave::{Cooldown, Interleave};
 use crate::batch_spec::{ActiveSeq, Admitted, BatchCore};
-use crate::mtp_draft::MtpDrafter;
 use crate::spec_len::{CostModel, SpecLen};
 use tessera_engine_hooks::{Error, ExactAdopt, Hooks, Kept, Lanes, Row, TapsBuf, TapsIn};
 use tessera_speculate_core::adaptive::{BatchAdaptive, SlotRates};
+use tessera_speculate_draft::{DflyDrafter, MtpDrafter};
 
 /// Paged drafter peer synchronized with target kept KV growth.
 pub trait KeptPeer {
@@ -43,9 +43,9 @@ macro_rules! impl_kept_peer {
         }
     };
 }
-pub(crate) use impl_kept_peer;
 
 impl_kept_peer!(MtpDrafter);
+impl_kept_peer!(DflyDrafter);
 
 pub(crate) fn dual_max_pool_pages(core: &BatchCore<'_>, peer: &impl KeptPeer) -> usize {
     let base = core.target.max_pool_pages();

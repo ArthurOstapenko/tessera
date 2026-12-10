@@ -3,7 +3,7 @@ use tessera_engine::qwen4_exp::{Config, Moe, mtp_config, mtp_stepper, mtp_tap_la
 use tessera_engine::testing::{float_weights, loopback_links, ple_table, two_place};
 use tessera_engine::{Engine, PleStore, Recipe, Row, Settings};
 use tessera_engine_hooks::Hooks;
-use tessera_speculate::{Drafter, MtpDrafter};
+use tessera_speculate_draft::{Drafter, MtpDrafter};
 
 fn pair(s: &Settings, links: Option<[Sockets; 2]>) -> (Engine, MtpDrafter) {
     let mut c = Config::tiny();

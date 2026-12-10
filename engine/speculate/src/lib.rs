@@ -2,30 +2,22 @@
 
 mod batch_dual;
 mod batch_spec;
-mod beam;
 mod dfly_draft;
 mod dual;
 mod mtp_draft;
-mod mtp_headless;
-#[cfg(test)]
-mod mtp_headless_test;
-mod overlap;
-#[cfg(test)]
-mod overlap_test;
 mod spec_loop;
 mod speculate;
-#[cfg(test)]
-mod speculate_test;
 
 pub use batch_dual::BatchDFlash;
 pub use batch_spec::BatchMtp;
-pub use dfly_draft::{DflyDrafter, DflySpeculate};
+pub use dfly_draft::DflySpeculate;
 pub use dual::{DualSelector, DualSpeculate};
-pub use mtp_draft::{MtpDrafter, MtpSpeculate};
-pub use spec_len::{CostModel, SpecLen};
-pub use speculate::{Drafter, SpecStats, Speculate};
+pub use mtp_draft::MtpSpeculate;
+pub use spec_len::{CostModel, SpecLen, SpecStats};
+pub use speculate::Speculate;
 pub use tessera_speculate_core::adaptive::ModeTokens;
 use tessera_speculate_core::{draft_vocab, spec_len, suffix};
+pub use tessera_speculate_draft::{DflyDrafter, Drafter, MtpDrafter};
 
 #[doc(hidden)]
 pub mod dfly_host {

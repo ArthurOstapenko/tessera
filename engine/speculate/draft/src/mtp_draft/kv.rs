@@ -5,7 +5,7 @@ use tessera_engine_hooks::Error;
 
 impl MtpDrafter {
     /// Copies leading rows of shared KV pages on this drafter.
-    pub(crate) fn copy_kept_pages(
+    pub fn copy_kept_pages(
         &mut self,
         page: usize,
         copies: &[tessera_kv::PageCopy],
@@ -41,7 +41,7 @@ impl MtpDrafter {
     }
 
     /// Loads `count` shifted MTP KV pages past `vram` into `pages`.
-    pub(crate) fn load_kv_pages(
+    pub fn load_kv_pages(
         &mut self,
         pages: &[u32],
         tokens: &[u32],
@@ -60,7 +60,7 @@ impl MtpDrafter {
     }
 
     /// Spills full shifted MTP KV pages for `slot`.
-    pub(crate) fn spill_kv(
+    pub fn spill_kv(
         &mut self,
         kept: Option<&tessera_engine_hooks::Kept>,
         slot: u32,
@@ -88,7 +88,7 @@ impl MtpDrafter {
     }
 
     /// Local MTP KV store prefix match past `skip`: `(vram_pages, hit_pages)`.
-    pub(crate) fn kv_prefix_local(&self, tokens: &[u32], skip: usize) -> Option<(usize, usize)> {
+    pub fn kv_prefix_local(&self, tokens: &[u32], skip: usize) -> Option<(usize, usize)> {
         self.core
             .disk
             .as_ref()

@@ -1,0 +1,124 @@
+//! Tap packing and TTT helpers for drafter launches.
+
+use crate::speculate::D2dCopy;
+use tessera_engine_hooks::Error;
+use tessera_graph::{Graph, Role};
+use tessera_interp::Tensor;
+use tessera_lower::Slot;
+use tessera_run::{Error as RunError, Run};
+
+pub(crate) fn pack_tap_jobs(
+    jobs: &[crate::speculate::TapJob<'_>],
+    filled: usize,
+    tap_width: usize,
+) -> Result<(Option<Tensor>, Vec<D2dCopy>), Error> {
+    pack_tap_jobs_at(jobs, filled, tap_width, 4)
+}
+
+pub(crate) fn pack_tap_jobs_at(
+    jobs: &[crate::speculate::TapJob<'_>],
+    filled: usize,
+    tap_width: usize,
+    tap_input: usize,
+) -> Result<(Option<Tensor>, Vec<D2dCopy>), Error> {
+    let (mut host, mut d2d, mut dst_row) = (Vec::new(), Vec::new(), 0usize);
+    let is_dev = matches!(jobs[0].taps, tessera_engine_hooks::TapsIn::Device { .. });
+    if !is_dev {
+        host.reserve(filled * tap_width);
+    }
+    for (idx, job) in jobs.iter().enumerate() {
+        let n_new = job.start - job.ctx_pos;
+        match job.taps {
+            tessera_engine_hooks::TapsIn::Host(h) if !is_dev && h.len() == n_new * tap_width => {
+                host.extend_from_slice(h);
+            }
+            tessera_engine_hooks::TapsIn::Device { addr, rows, stride }
+                if is_dev && rows == n_new =>
+            {
+                let last = idx + 1 == jobs.len();
+                let mut add = |src, dst, r, pad| {
+                    d2d.push(D2dCopy {
+                        input: tap_input,
+                        src,
+                        dst_row: dst,
+                        rows: r,
+                        pad_to: pad,
+                        width: tap_width,
+                    });
+                };
+                if stride > tap_width {
+                    for r in 0..rows {
+                        let pad = if last && r + 1 == rows { filled } else { 0 };
+                        add(addr + (r * stride * 4) as u64, dst_row + r, 1, pad);
+                    }
+                } else {
+                    add(addr, dst_row, rows, if last { filled } else { 0 });
+                }
+            }
+            _ => return Err(Error::Rows),
+        }
+        dst_row += n_new;
+    }
+    if is_dev {
+        return Ok((None, d2d));
+    }
+    let last = host[host.len() - tap_width..].to_vec();
+    for _ in dst_row..filled {
+        host.extend_from_slice(&last);
+    }
+    Ok((Some(Tensor::f32(vec![filled, tap_width], host)), d2d))
+}
+
+/// Records or clears TTT jobs for the launched output mask.
+pub(crate) fn ttt_note_launch(
+    ttt: &mut tessera_models::dflash_ttt::TttState,
+    graph: &Graph,
+    wants: tessera_lower::Wants,
+    jobs: &[(u32, u32)],
+) {
+    let has_logits = graph
+        .entries
+        .first()
+        .and_then(|e| e.outputs.iter().position(|o| o.role == Role::Logits))
+        .is_some_and(|i| wants.has(i));
+    if ttt.wants_bits().is_some_and(|b| (wants.0 & b) == b) || (ttt.active() && has_logits) {
+        ttt.record_jobs(jobs.iter().copied());
+    } else {
+        ttt.clear_cached(jobs.iter().map(|&(s, _)| s));
+    }
+}
+
+/// Reads top-K outputs and reranks via `ttt`.
+pub(crate) fn ttt_read_batch(
+    ttt: &mut tessera_models::dflash_ttt::TttState,
+    runner: &mut dyn Run,
+    outputs: &[Slot],
+    n: usize,
+    count: usize,
+) -> Result<Option<Vec<crate::speculate::DraftOut>>, Error> {
+    let Some(o) = ttt.output_order() else {
+        return Ok(None);
+    };
+    let base = o.base.map(|b| runner.ids(outputs[b])).transpose()?;
+    let (ids, raw) = (runner.ids(outputs[o.ids])?, runner.read(outputs[o.vals])?);
+    let vals = raw.floats().map_err(RunError::from)?;
+    let conf = o
+        .conf
+        .map(|c| {
+            Ok::<_, Error>(
+                runner
+                    .read(outputs[c])?
+                    .floats()
+                    .map_err(RunError::from)?
+                    .to_vec(),
+            )
+        })
+        .transpose()?;
+    Ok(Some(ttt.rerank_batch(
+        (n, o.k),
+        (&ids, vals),
+        base.as_deref(),
+        conf.as_deref(),
+        count,
+    )))
+}
