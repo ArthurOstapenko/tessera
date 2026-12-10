@@ -1,5 +1,6 @@
-//! Pure-Rust Snapback blending for image-to-image editing.
+//! Snapback blending that matches the Python and OpenCV 5.1 reference.
 
+use std::ops::Range;
 use std::sync::LazyLock;
 use tessera_tasks::vision::{RgbImage, resize_lanczos};
 
@@ -8,30 +9,58 @@ const BLUR_SIGMA: f32 = 8.0;
 const FEATHER: f32 = 60.0;
 const PARALLEL_PIXELS: usize = 65_536;
 const MAX_THREADS: usize = 16;
-const LIN_LUT_N: usize = 8192;
 
-static SRGB_TO_LIN: LazyLock<[f32; 256]> = LazyLock::new(|| {
-    std::array::from_fn(|i| {
-        let u = i as f32 / 255.0;
-        if u <= 0.04045 {
-            u / 12.92
-        } else {
-            ((u + 0.055) / 1.055).powf(2.4)
-        }
-    })
-});
+/// OpenCV `DIST_L2` 5x5 chamfer weights in 16.16 fixed point.
+const DT_HV: u32 = 65_536;
+const DT_DIAG: u32 = 91_750;
+const DT_LONG: u32 = 143_976;
+const DT_MAX: u32 = u32::MAX - DT_LONG;
+const DT_SCALE: f32 = 1.0 / 65_536.0;
 
-static LIN_TO_SRGB_U8: LazyLock<[u8; LIN_LUT_N + 1]> = LazyLock::new(|| {
-    std::array::from_fn(|i| {
-        let u = (i as f32 / LIN_LUT_N as f32).clamp(0.0, 1.0);
-        let s = if u <= 0.0031308 {
-            u * 12.92
-        } else {
-            1.055 * u.powf(1.0 / 2.4) - 0.055
-        };
-        (s * 255.0).round().clamp(0.0, 255.0) as u8
-    })
-});
+/// Bounds of chamfer over Euclidean distance, with margin.
+const CHAMFER_LO: f32 = 0.98;
+const CHAMFER_HI: f32 = 1.02;
+
+/// Columns per blur register tile.
+const BLUR_TILE: usize = 64;
+
+/// Elements per NumPy reduction buffer.
+const NP_BUFSIZE: usize = 8192;
+
+/// Pixels per OpenCV NEON iteration in `Lab2RGBfloat`.
+const LAB_BLOCK: usize = 8;
+
+/// OpenCV `sRGB2XYZ_D65`, `XYZ2sRGB_D65` and `D65` as raw doubles.
+const RGB2XYZ: [u64; 9] = [
+    0x3fda_65a1_4488_c60d,
+    0x3fd6_e297_396d_0918,
+    0x3fc7_1819_d239_1d58,
+    0x3fcb_38cd_a6e7_5ff6,
+    0x3fe6_e297_396d_0918,
+    0x3fb2_79aa_e6c8_f755,
+    0x3f93_cc4a_c6cd_af4b,
+    0x3fbe_836e_b4e9_8138,
+    0x3fee_6842_7418_d691,
+];
+const XYZ2RGB: [u64; 9] = [
+    0x4009_ec80_4102_ff8f,
+    0xbff8_982a_9930_be0e,
+    0xbfdf_e7ff_583a_53b9,
+    0xbfef_0425_28ae_74f3,
+    0x3ffe_040f_2389_7204,
+    0x3fa5_46d3_f9e7_b80b,
+    0x3fac_7de5_082c_f52c,
+    0xbfca_1e14_bdfd_2631,
+    0x3ff0_eabe_f06b_3786,
+];
+const D65: [u64; 3] = [
+    0x3fee_6a22_b389_2ee8,
+    0x3ff0_0000_0000_0000,
+    0x3ff1_6b89_5076_3a19,
+];
+
+/// Grid points per axis of the OpenCV Lab table.
+const LUT_DIM: usize = 33;
 
 /// Tunable parameters for [`diff_snapback`].
 #[derive(Clone, Copy, Debug)]
@@ -70,6 +99,55 @@ fn worker_count(pixels: usize, units: usize) -> usize {
         .min(units)
 }
 
+/// Runs `f(first_row, rows)` over row chunks of `out`.
+fn par_rows<T: Send>(out: &mut [T], row_len: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    let rows = out.len() / row_len.max(1);
+    let threads = worker_count(out.len(), rows);
+    if threads <= 1 {
+        f(0, out);
+        return;
+    }
+    let per = rows.div_ceil(threads);
+    std::thread::scope(|s| {
+        for (ti, chunk) in out.chunks_mut(per * row_len).enumerate() {
+            let f = &f;
+            s.spawn(move || f(ti * per, chunk));
+        }
+    });
+}
+
+/// Maps `f` over ordered ranges of `0..units`.
+fn par_ranges<R: Send>(units: usize, work: usize, f: impl Fn(Range<usize>) -> R + Sync) -> Vec<R> {
+    let threads = worker_count(work, units);
+    if threads <= 1 {
+        return vec![f(0..units)];
+    }
+    let per = units.div_ceil(threads);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..units)
+            .step_by(per)
+            .map(|lo| {
+                let f = &f;
+                s.spawn(move || f(lo..(lo + per).min(units)))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("snapback worker"))
+            .collect()
+    })
+}
+
+/// Fused multiply-add where the target has it, as in OpenCV.
+#[inline(always)]
+fn fmadd(a: f32, b: f32, c: f32) -> f32 {
+    if cfg!(any(target_arch = "aarch64", target_feature = "fma")) {
+        a.mul_add(b, c)
+    } else {
+        a * b + c
+    }
+}
+
 /// Reflect-101 border index matching OpenCV `BORDER_REFLECT_101`.
 #[inline]
 fn reflect101(mut i: isize, len: isize) -> usize {
@@ -87,292 +165,505 @@ fn reflect101(mut i: isize, len: isize) -> usize {
     i as usize
 }
 
-/// Separable Gaussian blur matching `cv2.GaussianBlur(img, (0, 0), sigma)`.
+/// `cv::getGaussianKernel(n, sigma, CV_32F)` for odd `n`.
+fn gaussian_kernel(n: usize, sigma: f64) -> Vec<f32> {
+    let half = (n - 1) / 2;
+    let scale2 = -0.125 / (sigma * sigma);
+    let mut vals = Vec::with_capacity(half);
+    let mut sum = 0.0f64;
+    for i in 0..half {
+        let x = (2 * i + 1) as f64 - n as f64;
+        let t = (x * x * scale2).exp();
+        vals.push(t);
+        sum += t;
+    }
+    let mul = 1.0 / (sum * 2.0 + 1.0);
+    let mut kernel = vec![0.0f32; n];
+    for (i, &v) in vals.iter().enumerate() {
+        kernel[i] = (v * mul) as f32;
+        kernel[n - 1 - i] = kernel[i];
+    }
+    kernel[half] = mul as f32;
+    kernel
+}
+
+/// `cv2.GaussianBlur(img, (0, 0), sigma)` for `float32` input.
 fn gaussian_blur(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
-    if sigma <= 0.0 || w == 0 || h == 0 {
+    if w == 0 || h == 0 {
         return src.to_vec();
     }
-    let half = ((sigma as f64 * 4.0).round() as usize).max(1);
-    let ksize = 2 * half + 1;
-    let mut kernel = vec![0.0f32; ksize];
-    let inv2s2 = 1.0 / (2.0 * (sigma as f64) * (sigma as f64));
-    let mut sum = 0.0f64;
-    for (i, slot) in kernel.iter_mut().enumerate().take(ksize) {
-        let x = i as isize - half as isize;
-        let v = (-(x * x) as f64 * inv2s2).exp();
-        *slot = v as f32;
-        sum += v;
-    }
-    for k in &mut kernel {
-        *k = (*k as f64 / sum) as f32;
-    }
+    let ksize = ((f64::from(sigma) * 8.0 + 1.0).round_ties_even() as usize) | 1;
+    let kx = gaussian_kernel(if w == 1 { 1 } else { ksize }, f64::from(sigma));
+    let ky = gaussian_kernel(if h == 1 { 1 } else { ksize }, f64::from(sigma));
 
-    let wi = w as isize;
-    let hi = h as isize;
-    let half_i = half as isize;
-    let threads = worker_count(w * h, h);
-    let rows_per = h.div_ceil(threads);
-
-    let mut tmp = vec![0.0f32; w * h];
-    let k_ref = &kernel;
-    let blur_horiz = |y0: usize, chunk: &mut [f32]| {
-        let left_end = half.min(w);
-        let right_start = w.saturating_sub(half).max(left_end);
-        for (dy, drow) in chunk.chunks_exact_mut(w).enumerate() {
+    // Pad `tmp` rows to whole register tiles.
+    let ws = w.next_multiple_of(BLUR_TILE);
+    let mut tmp = vec![0.0f32; ws * h];
+    let hx = kx.len() / 2;
+    par_rows(&mut tmp, ws, |y0, chunk| {
+        let mut padded = vec![0.0f32; ws + 2 * hx];
+        for (dy, drow) in chunk.chunks_exact_mut(ws).enumerate() {
             let srow = &src[(y0 + dy) * w..(y0 + dy + 1) * w];
-            for (x, dst) in drow[..left_end].iter_mut().enumerate() {
-                let mut acc = 0.0f32;
-                for (ki, &kv) in k_ref.iter().enumerate() {
-                    let sx = reflect101(x as isize + ki as isize - half_i, wi);
-                    acc += srow[sx] * kv;
+            for (j, p) in padded[..w + 2 * hx].iter_mut().enumerate() {
+                *p = srow[reflect101(j as isize - hx as isize, w as isize)];
+            }
+            for (x, tile) in drow.as_chunks_mut::<BLUR_TILE>().0.iter_mut().enumerate() {
+                let x = x * BLUR_TILE;
+                for (a, &s) in tile.iter_mut().zip(&padded[x..]) {
+                    *a = s * kx[0];
                 }
-                *dst = acc;
-            }
-            for x in left_end..right_start {
-                let win = &srow[x - half..x - half + ksize];
-                let mut acc = 0.0f32;
-                for (&sv, &kv) in win.iter().zip(k_ref) {
-                    acc += sv * kv;
-                }
-                drow[x] = acc;
-            }
-            for (dx, dst) in drow[right_start..].iter_mut().enumerate() {
-                let x = right_start + dx;
-                let mut acc = 0.0f32;
-                for (ki, &kv) in k_ref.iter().enumerate() {
-                    let sx = reflect101(x as isize + ki as isize - half_i, wi);
-                    acc += srow[sx] * kv;
-                }
-                *dst = acc;
-            }
-        }
-    };
-    if threads <= 1 {
-        blur_horiz(0, &mut tmp);
-    } else {
-        std::thread::scope(|s| {
-            for (ti, chunk) in tmp.chunks_mut(rows_per * w).enumerate() {
-                let y0 = ti * rows_per;
-                s.spawn(move || blur_horiz(y0, chunk));
-            }
-        });
-    }
-
-    let mut out = vec![0.0f32; w * h];
-    let tmp_ref = &tmp;
-    let blur_vert = |y0: usize, chunk: &mut [f32]| {
-        for (dy, drow) in chunk.chunks_exact_mut(w).enumerate() {
-            let y = y0 + dy;
-            for (ki, &kv) in k_ref.iter().enumerate() {
-                let sy = reflect101(y as isize + ki as isize - half_i, hi);
-                let srow = &tmp_ref[sy * w..(sy + 1) * w];
-                for (d, &sv) in drow.iter_mut().zip(srow) {
-                    *d += sv * kv;
-                }
-            }
-        }
-    };
-    if threads <= 1 {
-        blur_vert(0, &mut out);
-    } else {
-        std::thread::scope(|s| {
-            for (ti, chunk) in out.chunks_mut(rows_per * w).enumerate() {
-                let y0 = ti * rows_per;
-                s.spawn(move || blur_vert(y0, chunk));
-            }
-        });
-    }
-    out
-}
-
-/// 1D squared Euclidean distance transform (Felzenszwalb & Huttenlocher).
-fn edt_1d(f: &[f32], n: usize, v: &mut [usize], z: &mut [f32], out: &mut [f32]) {
-    let mut k = 0usize;
-    v[0] = 0;
-    z[0] = f32::NEG_INFINITY;
-    z[1] = f32::INFINITY;
-    for q in 1..n {
-        let fq = f[q];
-        let qf = q as f32;
-        loop {
-            let vk = v[k] as f32;
-            let s = ((fq + qf * qf) - (f[v[k]] + vk * vk)) / (2.0 * (qf - vk));
-            if s <= z[k] {
-                if k == 0 {
-                    v[0] = q;
-                    break;
-                }
-                k -= 1;
-            } else {
-                k += 1;
-                v[k] = q;
-                z[k] = s;
-                z[k + 1] = f32::INFINITY;
-                break;
-            }
-        }
-    }
-    let mut k = 0usize;
-    for (q, dst) in out.iter_mut().enumerate().take(n) {
-        let qf = q as f32;
-        while z[k + 1] < qf {
-            k += 1;
-        }
-        let d = qf - v[k] as f32;
-        *dst = d * d + f[v[k]];
-    }
-}
-
-/// Cache-blocked parallel matrix transpose from `[rows, cols]` to `[cols, rows]`.
-fn transpose_f32(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
-    let mut dst = vec![0.0f32; rows * cols];
-    const TILE: usize = 32;
-    let threads = worker_count(rows * cols, cols.div_ceil(TILE));
-    let cols_per = cols.div_ceil(threads).next_multiple_of(TILE).max(TILE);
-    let work = |c0: usize, out_slice: &mut [f32]| {
-        let nc = out_slice.len() / rows;
-        for r0 in (0..rows).step_by(TILE) {
-            let r1 = (r0 + TILE).min(rows);
-            for dc0 in (0..nc).step_by(TILE) {
-                let dc1 = (dc0 + TILE).min(nc);
-                for r in r0..r1 {
-                    let sbase = r * cols + c0;
-                    for dc in dc0..dc1 {
-                        out_slice[dc * rows + r] = src[sbase + dc];
+                for (k, &kv) in kx.iter().enumerate().skip(1) {
+                    for (a, &s) in tile.iter_mut().zip(&padded[x + k..x + k + BLUR_TILE]) {
+                        *a = fmadd(s, kv, *a);
                     }
                 }
             }
         }
-    };
-    if threads <= 1 {
-        work(0, &mut dst);
-    } else {
-        std::thread::scope(|s| {
-            for (ti, chunk) in dst.chunks_mut(cols_per * rows).enumerate() {
-                let c0 = ti * cols_per;
-                s.spawn(move || work(c0, chunk));
+    });
+
+    let mut out = vec![0.0f32; w * h];
+    let hy = ky.len() / 2;
+    par_rows(&mut out, w, |y0, chunk| {
+        let mut offs = vec![0usize; 2 * hy + 1];
+        for (dy, drow) in chunk.chunks_exact_mut(w).enumerate() {
+            let y = (y0 + dy) as isize;
+            for (k, o) in offs.iter_mut().enumerate() {
+                *o = reflect101(y + k as isize - hy as isize, h as isize) * ws;
             }
-        });
-    }
-    dst
+            for x in (0..w).step_by(BLUR_TILE) {
+                let mut acc = [0.0f32; BLUR_TILE];
+                let mid = &tmp[offs[hy] + x..offs[hy] + x + BLUR_TILE];
+                for (a, &s) in acc.iter_mut().zip(mid) {
+                    *a = s * ky[hy];
+                }
+                for k in 1..=hy {
+                    let below = &tmp[offs[hy + k] + x..offs[hy + k] + x + BLUR_TILE];
+                    let above = &tmp[offs[hy - k] + x..offs[hy - k] + x + BLUR_TILE];
+                    for ((a, &b), &t) in acc.iter_mut().zip(below).zip(above) {
+                        *a = fmadd(b + t, ky[hy + k], *a);
+                    }
+                }
+                let n = BLUR_TILE.min(w - x);
+                drow[x..x + n].copy_from_slice(&acc[..n]);
+            }
+        }
+    });
+    out
 }
 
-/// Exact O(W*H) L2 distance to the nearest true pixel.
-fn distance_to_core(core: &[bool], w: usize, h: usize) -> Vec<f32> {
-    const INF: f32 = 1e20;
-    let mut trans = vec![0.0f32; w * h];
+/// `cv2.distanceTransform(1 - core, DIST_L2, 5)`.
+fn chamfer_distance(core: &[bool], w: usize, h: usize) -> Vec<f32> {
+    let stride = w + 4;
+    let mut t = vec![DT_MAX; stride * (h + 4)];
+    let mut cand = vec![0u32; w];
     for y in 0..h {
-        let row = &core[y * w..(y + 1) * w];
-        for (x, &is_core) in row.iter().enumerate() {
-            trans[x * h + y] = if is_core { 0.0 } else { INF };
+        let (above, rest) = t.split_at_mut((y + 2) * stride);
+        let (top2, top1) = above[y * stride..].split_at(stride);
+        for (j, c) in cand.iter_mut().enumerate() {
+            *c = (top2[j + 1] + DT_LONG)
+                .min(top2[j + 3] + DT_LONG)
+                .min(top1[j] + DT_LONG)
+                .min(top1[j + 1] + DT_DIAG)
+                .min(top1[j + 2] + DT_HV)
+                .min(top1[j + 3] + DT_DIAG)
+                .min(top1[j + 4] + DT_LONG);
+        }
+        let mut left = DT_MAX;
+        let cur = &mut rest[2..2 + w];
+        for ((v, &c), &is_core) in cur.iter_mut().zip(&cand).zip(&core[y * w..]) {
+            *v = if is_core {
+                0
+            } else {
+                c.min(left + DT_HV).min(DT_MAX)
+            };
+            left = *v;
         }
     }
-    let t_col = worker_count(w * h, w);
-    let cols_per = w.div_ceil(t_col);
-    let col_pass = |chunk: &mut [f32]| {
-        let mut v = vec![0usize; h];
-        let mut z = vec![0.0f32; h + 1];
-        let mut out = vec![0.0f32; h];
-        for col in chunk.chunks_exact_mut(h) {
-            edt_1d(col, h, &mut v, &mut z, &mut out);
-            col.copy_from_slice(&out);
+    let mut dist = vec![0.0f32; w * h];
+    for y in (0..h).rev() {
+        let (upto, below) = t.split_at_mut((y + 3) * stride);
+        let (bot1, bot2) = below.split_at(stride);
+        for (j, c) in cand.iter_mut().enumerate() {
+            *c = (bot2[j + 3] + DT_LONG)
+                .min(bot2[j + 1] + DT_LONG)
+                .min(bot1[j + 4] + DT_LONG)
+                .min(bot1[j + 3] + DT_DIAG)
+                .min(bot1[j + 2] + DT_HV)
+                .min(bot1[j + 1] + DT_DIAG)
+                .min(bot1[j] + DT_LONG);
+        }
+        let cur = &mut upto[(y + 2) * stride + 2..(y + 2) * stride + 2 + w];
+        let drow = &mut dist[y * w..(y + 1) * w];
+        let mut right = DT_MAX;
+        for j in (0..w).rev() {
+            let mut t0 = cur[j];
+            if t0 > DT_HV {
+                t0 = t0.min(cand[j]).min(right + DT_HV);
+                cur[j] = t0;
+            }
+            right = t0;
+            drow[j] = t0 as f32 * DT_SCALE;
+        }
+    }
+    dist
+}
+
+/// Row half-widths of OpenCV `MORPH_ELLIPSE` of size `2r+1`.
+fn ellipse_rows(r: usize) -> Vec<usize> {
+    let inv_r2 = 1.0 / (r as f64 * r as f64);
+    (0..=r)
+        .map(|dy| {
+            (r as f64 * (((r * r - dy * dy) as f64) * inv_r2).sqrt()).round_ties_even() as usize
+        })
+        .collect()
+}
+
+/// Indices of `cv2.dilate(core, ellipse) & ~core`, in row order.
+fn shade_ring(core: &[bool], dist: &[f32], w: usize, h: usize, r: usize) -> Vec<usize> {
+    let half = ellipse_rows(r);
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut row_runs = Vec::with_capacity(h + 1);
+    for row in core.chunks_exact(w) {
+        row_runs.push(runs.len());
+        let mut x = 0;
+        while x < w {
+            if row[x] {
+                let start = x;
+                while x < w && row[x] {
+                    x += 1;
+                }
+                runs.push((start, x - 1));
+            } else {
+                x += 1;
+            }
+        }
+    }
+    row_runs.push(runs.len());
+    // Exact test for pixels the chamfer bounds leave open.
+    let hits = |x: usize, y: usize| {
+        for yy in y.saturating_sub(r)..=(y + r).min(h - 1) {
+            let span = half[yy.abs_diff(y)];
+            let rr = &runs[row_runs[yy]..row_runs[yy + 1]];
+            let k = rr.partition_point(|&(_, end)| end + span < x);
+            if k < rr.len() && rr[k].0 <= x + span {
+                return true;
+            }
+        }
+        false
+    };
+    let lo = CHAMFER_LO * r as f32;
+    let hi = CHAMFER_HI * (r as f32 + 0.5);
+    let parts = par_ranges(h, w * h, |ys| {
+        let mut idx = Vec::new();
+        for y in ys {
+            for x in 0..w {
+                let i = y * w + x;
+                if !core[i] && dist[i] <= hi && (dist[i] <= lo || hits(x, y)) {
+                    idx.push(i);
+                }
+            }
+        }
+        idx
+    });
+    parts.concat()
+}
+
+/// `numpy` `FLOAT_pairwise_sum` over one reduction buffer.
+fn pairwise_sum(a: &[f32]) -> f32 {
+    let n = a.len();
+    if n < 8 {
+        let mut res = 0.0f32;
+        for &v in a {
+            res += v;
+        }
+        return res;
+    }
+    if n <= 128 {
+        let mut r = [0.0f32; 8];
+        r.copy_from_slice(&a[..8]);
+        let end = n - n % 8;
+        for blk in a[8..end].as_chunks::<8>().0 {
+            for (acc, &v) in r.iter_mut().zip(blk) {
+                *acc += v;
+            }
+        }
+        let mut res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+        for &v in &a[end..] {
+            res += v;
+        }
+        return res;
+    }
+    let n2 = n / 2 - (n / 2) % 8;
+    pairwise_sum(&a[..n2]) + pairwise_sum(&a[n2..])
+}
+
+/// OpenCV `applyGamma` in double precision.
+fn srgb_gamma(x: f32) -> f32 {
+    let xd = f64::from(x);
+    if xd <= 809.0 / 20_000.0 {
+        (xd / (323.0 / 25.0)) as f32
+    } else {
+        ((xd + 11.0 / 200.0) / (1.0 + 11.0 / 200.0)).powf(12.0 / 5.0) as f32
+    }
+}
+
+/// OpenCV `applyInvGamma` in double precision.
+fn srgb_inv_gamma(x: f32) -> f32 {
+    let xd = f64::from(x);
+    if xd <= 7827.0 / 2_500_000.0 {
+        (xd * (323.0 / 25.0)) as f32
+    } else {
+        (xd.powf(1.0 / (12.0 / 5.0)) * (1.0 + 11.0 / 200.0) - 11.0 / 200.0) as f32
+    }
+}
+
+/// OpenCV softfloat `cbrt` for positive normal input.
+fn cv_cbrt(x: f32) -> f32 {
+    const NUM: [u64; 5] = [
+        0x4046_a09e_6653_ba70,
+        0x4068_08f4_6c61_16e0,
+        0x405d_ca97_439c_ae14,
+        0x402a_dd70_d282_7500,
+        0x3fc4_f15f_83f5_5d2d,
+    ];
+    const DEN: [u64; 5] = [
+        0x402d_9e20_660e_db21,
+        0x4062_ff15_c028_5815,
+        0x4065_10d0_6a81_12ce,
+        0x4040_fecb_c9e2_c375,
+        0x3ff0_0000_0000_0000,
+    ];
+    let bits = x.to_bits();
+    let ex = ((bits >> 23) & 0xff) as i32 - 127;
+    let mut shx = ex % 3;
+    if shx >= 0 {
+        shx -= 3;
+    }
+    let root_ex = (ex - shx) / 3 - 1;
+    let fr = f64::from_bits(((shx + 1023) as u64) << 52 | u64::from(bits & 0x7f_ffff) << 29);
+    let poly = |c: [u64; 5]| {
+        c[1..]
+            .iter()
+            .fold(f64::from_bits(c[0]), |acc, &k| acc * fr + f64::from_bits(k))
+    };
+    let fr = poly(NUM) / poly(DEN);
+    let frac = ((fr.to_bits() & ((1 << 52) - 1)) >> 29) as u32;
+    f32::from_bits((bits & 0x8000_0000) + (((root_ex + 127) as u32) << 23) + frac)
+}
+
+/// OpenCV `splineBuild`: cubic spline coefficients over `f`.
+fn spline_build(f: &[f32]) -> Vec<f32> {
+    let n = f.len() - 1;
+    let mut tab = vec![0.0f32; n * 4];
+    for i in 1..n {
+        let t = (f[i + 1] - f[i] * 2.0 + f[i - 1]) * 3.0;
+        let l = 1.0 / (4.0 - tab[(i - 1) * 4]);
+        tab[i * 4] = l;
+        tab[i * 4 + 1] = (t - tab[(i - 1) * 4 + 1]) * l;
+    }
+    let mut cn = 0.0f32;
+    for i in (0..n).rev() {
+        let c = tab[i * 4 + 1] - tab[i * 4] * cn;
+        let b = f[i + 1] - f[i] - (cn + c * 2.0) / 3.0;
+        let d = (cn - c) / 3.0;
+        tab[i * 4..i * 4 + 4].copy_from_slice(&[f[i], b, c, d]);
+        cn = c;
+    }
+    tab
+}
+
+/// OpenCV `splineInterpolate` over a 1024-interval table.
+#[inline]
+fn spline_eval(x: f32, tab: &[f32]) -> f32 {
+    let ix = (x as i32).clamp(0, 1023);
+    let t = &tab[ix as usize * 4..ix as usize * 4 + 4];
+    let x = x - ix as f32;
+    fmadd(fmadd(fmadd(t[3], x, t[2]), x, t[1]), x, t[0])
+}
+
+/// OpenCV tables for RGB to Lab and back.
+struct LabTables {
+    /// `RGB2LabLUT_s16` grid, indexed blue-major as in OpenCV.
+    grid: Vec<[i32; 3]>,
+    /// Grid cell and fraction out of 16 per 8-bit value.
+    cell: [(usize, i32); 256],
+    /// `Lab2RGBfloat` matrix with white point folded in.
+    to_rgb: [f32; 9],
+    /// `sRGBInvGammaTab` spline.
+    inv_gamma: Vec<f32>,
+}
+
+static LAB: LazyLock<LabTables> = LazyLock::new(|| {
+    let m = |k: usize| f64::from_bits(RGB2XYZ[k]);
+    let wp = D65.map(f64::from_bits);
+    let mut s = [0.0f32; 9];
+    for i in 0..3 {
+        let sw = 1.0 / wp[i];
+        for k in 0..3 {
+            s[i * 3 + k] = (m(i * 3 + 2 - k) * sw) as f32;
+        }
+    }
+    let lthresh = 216.0f32 / 24389.0;
+    let lscale = 841.0f32 / 108.0;
+    let lbias = 16.0f32 / 116.0;
+    let f9033 = 24389.0f32 / 27.0;
+    let fcurve = |v: f32| {
+        if v > lthresh {
+            cv_cbrt(v)
+        } else {
+            v.mul_add(lscale, lbias)
         }
     };
-    if t_col <= 1 {
-        col_pass(&mut trans);
-    } else {
-        std::thread::scope(|s| {
-            for chunk in trans.chunks_mut(cols_per * h) {
-                s.spawn(move || col_pass(chunk));
-            }
-        });
+    let gamma: Vec<f32> = (0..LUT_DIM).map(|n| srgb_gamma(n as f32 / 32.0)).collect();
+    let mut grid = vec![[0i32; 3]; LUT_DIM * LUT_DIM * LUT_DIM];
+    for (idx, slot) in grid.iter_mut().enumerate() {
+        let (p, q, r) = (
+            idx % LUT_DIM,
+            idx / LUT_DIM % LUT_DIM,
+            idx / (LUT_DIM * LUT_DIM),
+        );
+        let (c0, c1, c2) = (gamma[p], gamma[q], gamma[r]);
+        let x = c0 * s[0] + c1 * s[1] + c2 * s[2];
+        let y = c0 * s[3] + c1 * s[4] + c2 * s[5];
+        let z = c0 * s[6] + c1 * s[7] + c2 * s[8];
+        let (fx, fy, fz) = (fcurve(x), fcurve(y), fcurve(z));
+        let l = if y > lthresh {
+            116.0 * fy - 16.0
+        } else {
+            f9033 * y
+        };
+        let a = 500.0 * (fx - fy);
+        let b = 200.0 * (fy - fz);
+        *slot = [
+            (16384.0 * l / 100.0).round_ties_even() as i32,
+            (16384.0 * (a + 128.0) / 256.0).round_ties_even() as i32,
+            (16384.0 * (b + 128.0) / 256.0).round_ties_even() as i32,
+        ];
     }
+    let cell = std::array::from_fn(|v| {
+        let i = (v as f32 / 255.0 * 16384.0).round_ties_even() as usize;
+        let (c, f) = (i >> 9, ((i >> 5) & 15) as i32);
+        if c == LUT_DIM - 1 {
+            (c - 1, 16)
+        } else {
+            (c, f)
+        }
+    });
+    let mut to_rgb = [0.0f32; 9];
+    for (k, v) in to_rgb.iter_mut().enumerate() {
+        *v = (f64::from_bits(XYZ2RGB[k]) * wp[k % 3]) as f32;
+    }
+    let ig: Vec<f32> = (0..=1024)
+        .map(|i| srgb_inv_gamma(i as f32 / 1024.0))
+        .collect();
+    LabTables {
+        grid,
+        cell,
+        to_rgb,
+        inv_gamma: spline_build(&ig),
+    }
+});
 
-    let mut grid = transpose_f32(&trans, w, h);
-    let t_row = worker_count(w * h, h);
-    let rows_per = h.div_ceil(t_row);
-    let row_pass = |chunk: &mut [f32]| {
-        let mut v = vec![0usize; w];
-        let mut z = vec![0.0f32; w + 1];
-        let mut out = vec![0.0f32; w];
-        for row in chunk.chunks_exact_mut(w) {
-            edt_1d(row, w, &mut v, &mut z, &mut out);
-            for (dst, &sq) in row.iter_mut().zip(&out) {
-                *dst = sq.sqrt();
+/// `cv2.cvtColor(rgb / 255, COLOR_RGB2LAB)` for one pixel.
+fn rgb_to_lab(px: [u8; 3]) -> [f32; 3] {
+    let t = &*LAB;
+    let (cb, fb) = t.cell[usize::from(px[2])];
+    let (cg, fg) = t.cell[usize::from(px[1])];
+    let (cr, fr) = t.cell[usize::from(px[0])];
+    let base = cb + LUT_DIM * cg + LUT_DIM * LUT_DIM * cr;
+    let mut acc = [0i32; 3];
+    for (dr, wr) in [(0, 16 - fr), (1, fr)] {
+        for (dg, wg) in [(0, 16 - fg), (1, fg)] {
+            for (db, wb) in [(0, 16 - fb), (1, fb)] {
+                let g = &t.grid[base + db + LUT_DIM * dg + LUT_DIM * LUT_DIM * dr];
+                let wgt = wr * wg * wb;
+                for c in 0..3 {
+                    acc[c] += g[c] * wgt;
+                }
             }
         }
+    }
+    let v = acc.map(|a| ((a + 2048) >> 12) as f32 / 16384.0);
+    [v[0] * 100.0, v[1] * 256.0 - 128.0, v[2] * 256.0 - 128.0]
+}
+
+/// `cv2.cvtColor(lab, COLOR_LAB2RGB)` in NEON lanes or the scalar tail.
+fn lab_to_rgb(lab: [f32; 3], tail: bool) -> [f32; 3] {
+    let t = &*LAB;
+    let [li, ai, bi] = lab;
+    // Lanes multiply by reciprocals where the tail divides.
+    let div = |v: f32, d: f32| if tail { v / d } else { v * (1.0 / d) };
+    let (y, fy) = if li <= 8.0 {
+        let y = div(li, 903.3);
+        (y, fmadd(7.787, y, 16.0 / 116.0))
+    } else {
+        let fy = div(li + 16.0, 116.0);
+        (fy * fy * fy, fy)
     };
-    if t_row <= 1 {
-        row_pass(&mut grid);
+    let cube = |f: f32| {
+        if f <= 6.0 / 29.0 {
+            div(f - 16.0 / 116.0, 7.787)
+        } else {
+            f * f * f
+        }
+    };
+    let (fx, fz) = if tail {
+        (ai / 500.0 + fy, fy - bi / 200.0)
     } else {
-        std::thread::scope(|s| {
-            for chunk in grid.chunks_mut(rows_per * w) {
-                s.spawn(move || row_pass(chunk));
+        (fmadd(ai, 1.0 / 500.0, fy), fmadd(bi, -1.0 / 200.0, fy))
+    };
+    let (x, z) = (cube(fx), cube(fz));
+    let c = &t.to_rgb;
+    std::array::from_fn(|k| {
+        let [c0, c1, c2] = [c[k * 3], c[k * 3 + 1], c[k * 3 + 2]];
+        let v = if tail {
+            fmadd(c2, z, fmadd(c0, x, c1 * y))
+        } else {
+            fmadd(c0, x, fmadd(c1, y, c2 * z))
+        };
+        spline_eval(v.clamp(0.0, 1.0) * 1024.0, &t.inv_gamma)
+    })
+}
+
+/// Reference `_from_lab(_to_lab(px) + delta)` for one pixel.
+fn shade_pixel(px: [u8; 3], delta: [f32; 3], tail: bool) -> [u8; 3] {
+    let mut lab = rgb_to_lab(px);
+    for (v, d) in lab.iter_mut().zip(delta) {
+        *v += d;
+    }
+    lab_to_rgb(lab, tail).map(|v| (v.clamp(0.0, 1.0) * 255.0).round_ties_even() as u8)
+}
+
+/// Mean Lab shift from output to reference over the ring.
+fn shade_delta(out: &[u8], reference: &[u8], ring: &[usize]) -> [f32; 3] {
+    let chunks = ring.len().div_ceil(NP_BUFSIZE);
+    let parts = par_ranges(chunks, ring.len(), |cs| {
+        let mut sums = Vec::with_capacity(cs.len());
+        let mut vals: [Vec<f32>; 6] = std::array::from_fn(|_| Vec::with_capacity(NP_BUFSIZE));
+        for ci in cs {
+            vals.iter_mut().for_each(Vec::clear);
+            for &i in &ring[ci * NP_BUFSIZE..((ci + 1) * NP_BUFSIZE).min(ring.len())] {
+                let p = i * 3;
+                let lo = rgb_to_lab([out[p], out[p + 1], out[p + 2]]);
+                let lr = rgb_to_lab([reference[p], reference[p + 1], reference[p + 2]]);
+                for c in 0..3 {
+                    vals[c].push(lo[c]);
+                    vals[c + 3].push(lr[c]);
+                }
             }
-        });
+            sums.push(std::array::from_fn::<f32, 6, _>(|c| pairwise_sum(&vals[c])));
+        }
+        sums
+    });
+    let mut tot = [0.0f32; 6];
+    for s in parts.iter().flatten() {
+        for (t, v) in tot.iter_mut().zip(s) {
+            *t += v;
+        }
     }
-    grid
-}
-
-#[inline]
-fn linear_to_srgb_u8(u: f32) -> u8 {
-    let idx = (u.clamp(0.0, 1.0) * LIN_LUT_N as f32).round() as usize;
-    LIN_TO_SRGB_U8[idx]
-}
-
-#[inline]
-fn lab_f(t: f32) -> f32 {
-    const DELTA3: f32 = 0.008_856_452;
-    if t > DELTA3 {
-        t.cbrt()
-    } else {
-        7.787_037 * t + 16.0 / 116.0
-    }
-}
-
-#[inline]
-fn lab_inv_f(t: f32) -> f32 {
-    const DELTA: f32 = 6.0 / 29.0;
-    if t > DELTA {
-        t * t * t
-    } else {
-        3.0 * DELTA * DELTA * (t - 4.0 / 29.0)
-    }
-}
-
-/// Converts sRGB `[0..255]` pixel to CIE L*a*b* (D65).
-#[inline]
-pub(crate) fn rgb_u8_to_lab(r: u8, g: u8, b: u8) -> [f32; 3] {
-    let lut = &*SRGB_TO_LIN;
-    let rl = lut[usize::from(r)];
-    let gl = lut[usize::from(g)];
-    let bl = lut[usize::from(b)];
-    let x = (0.412_456_4 * rl + 0.357_576_1 * gl + 0.180_437_5 * bl) / 0.950_456;
-    let y = 0.212_672_9 * rl + 0.715_152_2 * gl + 0.072_175_0 * bl;
-    let z = (0.019_333_9 * rl + 0.119_192 * gl + 0.950_304_1 * bl) / 1.088_754;
-    let fx = lab_f(x);
-    let fy = lab_f(y);
-    let fz = lab_f(z);
-    [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
-}
-
-/// Converts CIE L*a*b* (D65) back to sRGB `[0..255]`.
-#[inline]
-pub(crate) fn lab_to_rgb_u8(lab: [f32; 3]) -> [u8; 3] {
-    let fy = (lab[0] + 16.0) / 116.0;
-    let fx = fy + lab[1] / 500.0;
-    let fz = fy - lab[2] / 200.0;
-    let x = 0.950_456 * lab_inv_f(fx);
-    let y = lab_inv_f(fy);
-    let z = 1.088_754 * lab_inv_f(fz);
-    let rl = 3.240_454_2 * x - 1.537_138_5 * y - 0.498_531_4 * z;
-    let gl = -0.969_266 * x + 1.876_010_8 * y + 0.041_556_0 * z;
-    let bl = 0.055_643_4 * x - 0.204_025_9 * y + 1.057_225_2 * z;
-    [
-        linear_to_srgb_u8(rl),
-        linear_to_srgb_u8(gl),
-        linear_to_srgb_u8(bl),
-    ]
+    let n = ring.len() as f64;
+    let mean = tot.map(|s| (f64::from(s) / n) as f32);
+    [mean[3] - mean[0], mean[4] - mean[1], mean[5] - mean[2]]
 }
 
 fn fit_rgb(img: &RgbImage, w: usize, h: usize) -> Vec<u8> {
@@ -383,14 +674,24 @@ fn fit_rgb(img: &RgbImage, w: usize, h: usize) -> Vec<u8> {
     }
 }
 
+/// Source index per output index of Pillow `resize(NEAREST)`.
+fn pil_nearest(src: usize, dst: usize) -> Vec<usize> {
+    let scale = src as f64 / dst as f64;
+    let mut pos = scale * 0.5;
+    let mut out = Vec::with_capacity(dst);
+    for _ in 0..dst {
+        out.push((pos as usize).min(src - 1));
+        pos += scale;
+    }
+    out
+}
+
 fn nearest_mask(mask: &GrayMask, w: usize, h: usize) -> Vec<bool> {
-    let mut out = vec![false; w * h];
-    for y in 0..h {
-        let sy = (y * mask.height / h).min(mask.height - 1);
-        for x in 0..w {
-            let sx = (x * mask.width / w).min(mask.width - 1);
-            out[y * w + x] = mask.luma[sy * mask.width + sx] > 127;
-        }
+    let xs = pil_nearest(mask.width, w);
+    let mut out = Vec::with_capacity(w * h);
+    for sy in pil_nearest(mask.height, h) {
+        let row = &mask.luma[sy * mask.width..(sy + 1) * mask.width];
+        out.extend(xs.iter().map(|&sx| row[sx] > 127));
     }
     out
 }
@@ -410,13 +711,13 @@ pub(crate) fn diff_snapback(
     let cref_rgb = cref_owned.as_deref().unwrap_or(&ref_rgb);
 
     let mut diff = vec![0.0f32; n];
-    for (i, d) in diff.iter_mut().enumerate() {
-        let o = &output.pixels[i * 3..i * 3 + 3];
-        let c = &cref_rgb[i * 3..i * 3 + 3];
-        *d = ((o[0] as f32 - c[0] as f32).abs()
-            + (o[1] as f32 - c[1] as f32).abs()
-            + (o[2] as f32 - c[2] as f32).abs())
-            * (1.0 / 3.0);
+    for ((d, o), c) in diff
+        .iter_mut()
+        .zip(output.pixels.as_chunks::<3>().0)
+        .zip(cref_rgb.as_chunks::<3>().0)
+    {
+        let sum: u16 = (0..3).map(|k| u16::from(o[k].abs_diff(c[k]))).sum();
+        *d = f32::from(sum) / 3.0;
     }
     if params.blur > 0.0 {
         diff = gaussian_blur(&diff, w, h, params.blur);
@@ -426,8 +727,7 @@ pub(crate) fn diff_snapback(
         && m.width > 0
         && m.height > 0
     {
-        let m_bits = nearest_mask(m, w, h);
-        for (c, mb) in core.iter_mut().zip(m_bits) {
+        for (c, mb) in core.iter_mut().zip(nearest_mask(m, w, h)) {
             *c |= mb;
         }
     }
@@ -439,125 +739,48 @@ pub(crate) fn diff_snapback(
         };
     }
 
-    let need_dist = params.feather > 0.0 || params.shade_match;
-    let dist = need_dist.then(|| distance_to_core(&core, w, h));
-    let alpha: Vec<f32> = if params.feather > 0.0 {
-        let inv_f = 1.0 / params.feather;
-        dist.as_ref()
-            .expect("computed dist")
-            .iter()
-            .map(|&d| {
-                let a = (1.0 - d * inv_f).clamp(0.0, 1.0);
-                a * a * (3.0 - 2.0 * a)
-            })
-            .collect()
-    } else {
-        core.iter().map(|&c| if c { 1.0 } else { 0.0 }).collect()
-    };
-
-    let delta = if params.shade_match {
-        let radius = params.feather.round().max(1.0);
-        let d_ref = dist.as_ref().expect("computed dist");
-        let threads = worker_count(n, h);
-        let per = n.div_ceil(threads);
-        let reduce = |lo: usize, hi: usize| -> ([f64; 3], [f64; 3], usize) {
-            let mut s_out = [0.0f64; 3];
-            let mut s_ref = [0.0f64; 3];
-            let mut cnt = 0usize;
-            for i in lo..hi {
-                if !core[i] && d_ref[i] <= radius {
-                    let p = i * 3;
-                    let lo_lab =
-                        rgb_u8_to_lab(output.pixels[p], output.pixels[p + 1], output.pixels[p + 2]);
-                    let lr_lab = rgb_u8_to_lab(ref_rgb[p], ref_rgb[p + 1], ref_rgb[p + 2]);
-                    for c in 0..3 {
-                        s_out[c] += lo_lab[c] as f64;
-                        s_ref[c] += lr_lab[c] as f64;
-                    }
-                    cnt += 1;
-                }
-            }
-            (s_out, s_ref, cnt)
-        };
-        let (ring_out, ring_ref, ring_cnt) = if threads <= 1 {
-            reduce(0, n)
-        } else {
-            std::thread::scope(|s| {
-                let handles: Vec<_> = (0..threads)
-                    .map(|ti| {
-                        let lo = (ti * per).min(n);
-                        let hi = ((ti + 1) * per).min(n);
-                        s.spawn(move || reduce(lo, hi))
-                    })
-                    .collect();
-                let mut tot = ([0.0f64; 3], [0.0f64; 3], 0usize);
-                for h in handles {
-                    let (so, sr, c) = h.join().expect("ring worker");
-                    for k in 0..3 {
-                        tot.0[k] += so[k];
-                        tot.1[k] += sr[k];
-                    }
-                    tot.2 += c;
-                }
-                tot
-            })
-        };
-        (ring_cnt > 50).then(|| {
-            [
-                ((ring_ref[0] - ring_out[0]) / ring_cnt as f64) as f32,
-                ((ring_ref[1] - ring_out[1]) / ring_cnt as f64) as f32,
-                ((ring_ref[2] - ring_out[2]) / ring_cnt as f64) as f32,
-            ]
+    let dist = (params.feather > 0.0 || params.shade_match).then(|| chamfer_distance(&core, w, h));
+    let delta = params
+        .shade_match
+        .then(|| {
+            let radius = f64::from(params.feather).round_ties_even().max(1.0) as usize;
+            let d = dist.as_deref().expect("computed dist");
+            let ring = shade_ring(&core, d, w, h, radius);
+            (ring.len() > 50).then(|| shade_delta(&output.pixels, &ref_rgb, &ring))
         })
-    } else {
-        None
-    };
+        .flatten();
 
     let mut pixels = vec![0u8; n * 3];
-    let threads = worker_count(n, h);
-    let per = n.div_ceil(threads);
-    let out_px = &output.pixels;
-    let ref_px = &ref_rgb;
-    let alpha_ref = &alpha;
-    let blend = |i0: usize, dst: &mut [u8]| {
-        for (di, px) in dst.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-            let i = i0 + di;
+    let feather = params.feather;
+    let tail_x = w - w % LAB_BLOCK;
+    par_rows(&mut pixels, w * 3, |y0, chunk| {
+        for (k, px) in chunk.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let i = y0 * w + k;
             let p = i * 3;
-            let a = alpha_ref[i];
+            let a = match &dist {
+                Some(d) if feather > 0.0 => {
+                    let a = (1.0 - d[i] / feather).clamp(0.0, 1.0);
+                    a * a * (3.0 - 2.0 * a)
+                }
+                _ => f32::from(u8::from(core[i])),
+            };
             if a <= 0.0 {
-                px.copy_from_slice(&ref_px[p..p + 3]);
+                px.copy_from_slice(&ref_rgb[p..p + 3]);
                 continue;
             }
-            let src = if let Some(d) = delta {
-                let mut lab = rgb_u8_to_lab(out_px[p], out_px[p + 1], out_px[p + 2]);
-                lab[0] += d[0];
-                lab[1] += d[1];
-                lab[2] += d[2];
-                lab_to_rgb_u8(lab)
-            } else {
-                [out_px[p], out_px[p + 1], out_px[p + 2]]
-            };
+            let src = [output.pixels[p], output.pixels[p + 1], output.pixels[p + 2]];
+            let src = delta.map_or(src, |d| shade_pixel(src, d, i % w >= tail_x));
             if a >= 1.0 {
                 *px = src;
                 continue;
             }
             let ia = 1.0 - a;
             for c in 0..3 {
-                let v = ref_px[p + c] as f32 * ia + src[c] as f32 * a;
-                px[c] = v.round().clamp(0.0, 255.0) as u8;
+                let v = f32::from(ref_rgb[p + c]) * ia + f32::from(src[c]) * a;
+                px[c] = v.clamp(0.0, 255.0) as u8;
             }
         }
-    };
-    if threads <= 1 {
-        blend(0, &mut pixels);
-    } else {
-        std::thread::scope(|s| {
-            for (ti, chunk) in pixels.chunks_mut(per * 3).enumerate() {
-                let i0 = ti * per;
-                s.spawn(move || blend(i0, chunk));
-            }
-        });
-    }
+    });
     RgbImage {
         width: w,
         height: h,
