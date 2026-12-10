@@ -11,6 +11,7 @@ use tessera_cuda_linear as _;
 use tessera_cuda_relu2 as _;
 use tessera_cuda_rocm_attention as _;
 use tessera_cuda_rocm_trellis as _;
+use tessera_cuda_sage as _;
 use tessera_device_linear as _;
 use tessera_hca as _;
 use tessera_intel_linear as _;

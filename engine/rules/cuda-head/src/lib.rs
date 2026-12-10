@@ -120,7 +120,8 @@ pub(crate) fn bf16_defs(
         .collect()
 }
 
-pub(crate) fn peel_row_slice(
+/// The source, row width and start of a row slice.
+pub fn peel_row_slice(
     tree: &Tree,
     orig: T,
     rows: usize,

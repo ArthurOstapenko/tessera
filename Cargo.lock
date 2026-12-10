@@ -2542,6 +2542,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-cuda-sage"
+version = "0.1.0"
+dependencies = [
+ "tessera-cuda-head",
+ "tessera-device",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-lower",
+ "tessera-registry",
+ "tessera-rules",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
 name = "tessera-device"
 version = "0.1.0"
 dependencies = [
@@ -3398,6 +3416,7 @@ dependencies = [
  "tessera-cuda-relu2",
  "tessera-cuda-rocm-attention",
  "tessera-cuda-rocm-trellis",
+ "tessera-cuda-sage",
  "tessera-device",
  "tessera-device-linear",
  "tessera-gpukit",
