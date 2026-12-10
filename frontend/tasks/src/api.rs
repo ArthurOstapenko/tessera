@@ -445,12 +445,60 @@ pub fn fresh() -> u32 {
     since.map_or(0, |d| d.subsec_nanos())
 }
 
+/// Rectangular image generation or edit request.
+#[derive(Clone, Debug, Default)]
+pub struct ImageRequest {
+    pub prompt: String,
+    pub n: usize,
+    pub seed: u32,
+    /// Target `(width, height)` in pixels, or `None` for model default.
+    pub size: Option<(usize, usize)>,
+    /// Encoded reference image bytes for image-to-image editing.
+    pub references: Vec<Vec<u8>>,
+    /// Optional binary edit mask bytes for snapback.
+    pub mask: Option<Vec<u8>>,
+    /// Optional alternate change-detection reference image for snapback.
+    pub change_reference: Option<Vec<u8>>,
+    pub magic_prompt: Option<bool>,
+    pub snapback: Option<bool>,
+    pub steps: Option<usize>,
+    pub mu: Option<f64>,
+    pub std: Option<f64>,
+    pub alpha: Option<f64>,
+    pub guidance: Option<f32>,
+    pub verify_caption: Option<bool>,
+}
+
 /// Prompts to pictures. Calls can block.
 pub trait GenerateImage: Send + Sync {
     fn sizes(&self) -> Sizes;
     /// `n` pictures, `size` a side, repeatable from `seed`.
     fn generate(&self, prompt: &str, n: usize, seed: u32, size: usize)
     -> Result<Vec<Image>, Error>;
+
+    /// Whether this painter accepts arbitrary `WxH` rectangular sizes.
+    fn supports_rect(&self) -> bool {
+        false
+    }
+
+    /// Whether this painter supports image-to-image reference edits.
+    fn supports_edits(&self) -> bool {
+        false
+    }
+
+    /// Generates or edits images from a full `ImageRequest`.
+    fn generate_request(&self, req: &ImageRequest) -> Result<Vec<Image>, Error> {
+        if !req.references.is_empty() {
+            return Err("this image model does not support reference image edits".into());
+        }
+        let s = self.sizes();
+        let side = match req.size {
+            Some((w, h)) if w == h => s.square(w).map_err(Error::from)?,
+            Some(_) => return Err("this image model only supports square sizes".into()),
+            None => s.default,
+        };
+        self.generate(&req.prompt, req.n, req.seed, side)
+    }
 }
 
 mod audio;

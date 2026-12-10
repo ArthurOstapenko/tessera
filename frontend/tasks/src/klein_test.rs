@@ -22,6 +22,8 @@ fn png_round_trip() {
             height,
             rgba: rgba.clone(),
         });
+        // Opaque images encode as 3-channel RGB (PNG color type 2).
+        assert_eq!(bytes[25], 2);
         let dec = crate::vision::decode_image(&bytes).unwrap();
         assert_eq!((dec.width, dec.height), (width, height));
         assert_eq!(
@@ -34,4 +36,15 @@ fn png_round_trip() {
                 .collect::<Vec<_>>()
         );
     }
+    // Non-opaque images preserve alpha using RGBA (PNG color type 6).
+    let mut translucent = vec![128u8; 4 * 4 * 4];
+    translucent[3] = 64;
+    let bytes = encode(&Image {
+        width: 4,
+        height: 4,
+        rgba: translucent,
+    });
+    assert_eq!(bytes[25], 6);
+    let dec = crate::vision::decode_image(&bytes).unwrap();
+    assert_eq!((dec.width, dec.height), (4, 4));
 }

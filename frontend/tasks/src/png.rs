@@ -160,7 +160,33 @@ fn open_block(out: &mut Vec<u8>, remaining: &mut usize) -> usize {
     len
 }
 
-/// An 8-bit RGBA PNG of `image`.
+fn write_scanline(
+    out: &mut Vec<u8>,
+    adler: &mut Adler32,
+    remaining: &mut usize,
+    block_left: &mut usize,
+    mut slice: &[u8],
+) {
+    if *block_left == 0 {
+        *block_left = open_block(out, remaining);
+    }
+    out.push(0);
+    adler.push_zero();
+    *block_left -= 1;
+    while !slice.is_empty() {
+        if *block_left == 0 {
+            *block_left = open_block(out, remaining);
+        }
+        let take = slice.len().min(*block_left);
+        let (head, tail) = slice.split_at(take);
+        out.extend_from_slice(head);
+        adler.update(head);
+        *block_left -= take;
+        slice = tail;
+    }
+}
+
+/// Encodes `image` as 8-bit RGB or RGBA PNG.
 pub fn encode(image: &Image) -> Vec<u8> {
     let stride = image.width * 4;
     let rows = if stride == 0 {
@@ -168,7 +194,15 @@ pub fn encode(image: &Image) -> Vec<u8> {
     } else {
         image.rgba.len().div_ceil(stride)
     };
-    let raw_len = image.rgba.len() + rows;
+    let opaque = stride > 0
+        && image.rgba.len() == image.width * image.height * 4
+        && image.rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255);
+    let (color_type, payload_len) = if opaque {
+        (2u8, image.width * image.height * 3)
+    } else {
+        (6u8, image.rgba.len())
+    };
+    let raw_len = payload_len + rows;
     let blocks = raw_len.div_ceil(MAX_BLOCK);
     let zlib_len = 2 + raw_len + blocks * 5 + 4;
     let total = 8 + (12 + 13) + (12 + zlib_len) + 12;
@@ -178,7 +212,7 @@ pub fn encode(image: &Image) -> Vec<u8> {
     let mut head = [0u8; 13];
     head[..4].copy_from_slice(&(image.width as u32).to_be_bytes());
     head[4..8].copy_from_slice(&(image.height as u32).to_be_bytes());
-    head[8..13].copy_from_slice(&[8, 6, 0, 0, 0]);
+    head[8..13].copy_from_slice(&[8, color_type, 0, 0, 0]);
     write_chunk(&mut out, *b"IHDR", &head);
 
     out.extend_from_slice(&(zlib_len as u32).to_be_bytes());
@@ -188,26 +222,24 @@ pub fn encode(image: &Image) -> Vec<u8> {
     let mut adler = Adler32::new();
     let mut remaining = raw_len;
     let mut block_left = 0usize;
-    if stride > 0 {
+    if opaque {
+        let mut rgb_row = Vec::with_capacity(image.width * 3);
+        for row in image.rgba.chunks_exact(stride) {
+            rgb_row.clear();
+            for px in row.as_chunks::<4>().0 {
+                rgb_row.extend_from_slice(&px[..3]);
+            }
+            write_scanline(
+                &mut out,
+                &mut adler,
+                &mut remaining,
+                &mut block_left,
+                &rgb_row,
+            );
+        }
+    } else if stride > 0 {
         for row in image.rgba.chunks(stride) {
-            if block_left == 0 {
-                block_left = open_block(&mut out, &mut remaining);
-            }
-            out.push(0);
-            adler.push_zero();
-            block_left -= 1;
-            let mut slice = row;
-            while !slice.is_empty() {
-                if block_left == 0 {
-                    block_left = open_block(&mut out, &mut remaining);
-                }
-                let take = slice.len().min(block_left);
-                let (head, tail) = slice.split_at(take);
-                out.extend_from_slice(head);
-                adler.update(head);
-                block_left -= take;
-                slice = tail;
-            }
+            write_scanline(&mut out, &mut adler, &mut remaining, &mut block_left, row);
         }
     }
     out.extend_from_slice(&adler.finish().to_be_bytes());

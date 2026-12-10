@@ -2,7 +2,7 @@
 
 use super::{Run, Sink, Task, Usage};
 use crate::Error;
-use crate::api::{Model, fresh};
+use crate::api::{ImageRequest, Model, fresh};
 use crate::png;
 use std::path::PathBuf;
 
@@ -22,6 +22,21 @@ pub struct Image {
     /// Pixels a side, and the largest size the load plans.
     #[arg(flag = "--image-size", value = "<px>", load, cli_only)]
     pub size: Option<usize>,
+    /// Output image width in pixels for rectangular pipelines.
+    #[arg(flag = "--width", value = "<px>", cli_only)]
+    pub width: Option<usize>,
+    /// Output image height in pixels for rectangular pipelines.
+    #[arg(flag = "--height", value = "<px>", cli_only)]
+    pub height: Option<usize>,
+    /// Reference image path(s) for image-to-image editing.
+    #[arg(flag = "--ref", value = "<path>", cli_only)]
+    pub refs: Vec<PathBuf>,
+    /// Optional binary edit mask PNG/JPEG path for snapback.
+    #[arg(flag = "--mask", value = "<path>", cli_only)]
+    pub mask: Option<PathBuf>,
+    /// Optional alternate reference image path for snapback change detection.
+    #[arg(flag = "--change-ref", value = "<path>", cli_only)]
+    pub change_ref: Option<PathBuf>,
     /// Flags the image pipelines own, passed to the load.
     #[arg(extra)]
     pub pipeline: Vec<String>,
@@ -56,9 +71,48 @@ impl Run<&Model> for Image {
         let image = model.image.as_ref();
         let image = image.ok_or("the model cannot make pictures")?;
         let sizes = image.sizes();
-        let size = sizes.square(self.size.unwrap_or(sizes.default))?;
         let seed = self.seed.unwrap_or_else(fresh);
-        let pictures = image.generate(prompt, n, seed, size)?;
+        let read_file = |p: &PathBuf| -> Result<Vec<u8>, Error> {
+            std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()).into())
+        };
+        let pictures = if image.supports_rect()
+            || self.width.is_some()
+            || self.height.is_some()
+            || !self.refs.is_empty()
+            || self.mask.is_some()
+            || self.change_ref.is_some()
+        {
+            let target_size = match (self.width, self.height, self.size) {
+                (Some(w), Some(h), _) => Some((w, h)),
+                (Some(_), None, _) | (None, Some(_), _) => {
+                    return Err(Usage("pass both --width and --height, or neither".into()).into());
+                }
+                (None, None, Some(s)) => Some((s, s)),
+                (None, None, None) if !self.refs.is_empty() => None,
+                (None, None, None) => Some((sizes.default, sizes.default)),
+            };
+            let references = self
+                .refs
+                .iter()
+                .map(read_file)
+                .collect::<Result<Vec<_>, _>>()?;
+            let mask = self.mask.as_ref().map(read_file).transpose()?;
+            let change_reference = self.change_ref.as_ref().map(read_file).transpose()?;
+            let req = ImageRequest {
+                prompt: prompt.to_string(),
+                n,
+                seed,
+                size: target_size,
+                references,
+                mask,
+                change_reference,
+                ..ImageRequest::default()
+            };
+            image.generate_request(&req)?
+        } else {
+            let size = sizes.square(self.size.unwrap_or(sizes.default))?;
+            image.generate(prompt, n, seed, size)?
+        };
         for (i, picture) in pictures.iter().enumerate() {
             let to = path(&self.out, seed, i, n);
             let wrote = std::fs::write(&to, png::encode(picture));

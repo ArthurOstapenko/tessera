@@ -312,7 +312,7 @@ pub fn decode_uri(uri: &str) -> Result<Vec<u8>, Error> {
 }
 
 /// Decodes PNG, JPEG, WebP, or GIF bytes into packed RGB.
-pub(crate) fn decode_image(bytes: &[u8]) -> Result<RgbImage, Error> {
+pub fn decode_image(bytes: &[u8]) -> Result<RgbImage, Error> {
     let img = image::load_from_memory(bytes)
         .map_err(|e| format!("failed to decode image: {e}"))?
         .into_rgb8();
@@ -531,12 +531,12 @@ pub(crate) fn resize_bilinear(src: &[u8], w: usize, h: usize, ow: usize, oh: usi
 }
 
 /// Pillow-exact 8-bit fixed-point bicubic resize on packed RGB.
-pub(crate) fn resize_bicubic(src: &[u8], w: usize, h: usize, ow: usize, oh: usize) -> Vec<u8> {
+pub fn resize_bicubic(src: &[u8], w: usize, h: usize, ow: usize, oh: usize) -> Vec<u8> {
     resize_rgb(src, w, h, ow, oh, Filter::Bicubic)
 }
 
 /// Pillow-exact 8-bit fixed-point Lanczos resize on packed RGB.
-pub(crate) fn resize_lanczos(src: &[u8], w: usize, h: usize, ow: usize, oh: usize) -> Vec<u8> {
+pub fn resize_lanczos(src: &[u8], w: usize, h: usize, ow: usize, oh: usize) -> Vec<u8> {
     resize_rgb(src, w, h, ow, oh, Filter::Lanczos)
 }
 
@@ -953,6 +953,17 @@ fn encode_qwen35(
 tower::codec!(tower::VisionCodec {
     kind: "qwen35",
     model_name: "qwen35",
+    image_marks: Some((
+        "<|image_pad|>",
+        "<|vision_start|><|image_pad|><|vision_end|>",
+    )),
+    prepend_visual: false,
+    encode: encode_qwen35,
+});
+
+tower::codec!(tower::VisionCodec {
+    kind: "qwen3_vl",
+    model_name: "qwen3_vl",
     image_marks: Some((
         "<|image_pad|>",
         "<|vision_start|><|image_pad|><|vision_end|>",

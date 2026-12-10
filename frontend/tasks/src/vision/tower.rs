@@ -4,7 +4,7 @@ use crate::Error;
 use crate::vision::{MERGE, PATCH, decode_image, resize_lanczos, smart_resize};
 pub(crate) use scattered_collect::declarative::{gather, scatter};
 use std::sync::{Mutex, mpsc};
-use tessera_bundle::DecoderVision;
+use tessera_bundle::{DecoderVision, LoadedVision};
 use tessera_engine::progress::Progress;
 use tessera_engine::{Dtype, Model, Recipe, Settings, Tensor, VisualPrompt, VisualSpan};
 
@@ -140,6 +140,18 @@ pub struct VisionTower {
 impl VisionTower {
     /// Loads the vision tower on a dedicated worker thread.
     pub fn open(vis: DecoderVision, settings: Settings) -> Result<Self, Error> {
+        let desc = vis.clone();
+        Self::open_with(vis, settings, move || {
+            tessera_bundle::load_vision(&desc).map_err(|e| e.to_string())
+        })
+    }
+
+    /// Loads the vision tower with a custom weight loader.
+    pub fn open_with(
+        vis: DecoderVision,
+        settings: Settings,
+        load: impl FnOnce() -> Result<LoadedVision, String> + Send + 'static,
+    ) -> Result<Self, Error> {
         let codec = CODECS
             .iter()
             .find(|c| c.kind == vis.kind)
@@ -154,7 +166,7 @@ impl VisionTower {
             "tessera-vision",
             settings,
             move || {
-                let l = tessera_bundle::load_vision(&vis).map_err(|e| e.to_string())?;
+                let l = load()?;
                 Ok((l.graph, l.weights, l.pins, (l.newline, l.pos_embed)))
             },
             |f: MakeInputs| f(),

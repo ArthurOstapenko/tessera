@@ -675,7 +675,7 @@ fn parse_param<'a>(header: &'a str, key: &str) -> Option<&'a str> {
 }
 
 /// One named field from a multipart form body.
-pub(crate) struct FormPart<'a> {
+pub struct FormPart<'a> {
     pub name: &'a str,
     pub filename: Option<&'a str>,
     pub data: &'a [u8],
@@ -688,7 +688,7 @@ pub fn file_ext(filename: Option<&str>) -> Option<String> {
 }
 
 /// Splits a `multipart/form-data` body into named parts.
-pub(crate) fn multipart_parts<'a>(
+pub fn multipart_parts<'a>(
     content_type: &str,
     body: &'a [u8],
 ) -> Result<Vec<FormPart<'a>>, &'static str> {

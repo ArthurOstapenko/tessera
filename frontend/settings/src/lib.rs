@@ -535,6 +535,12 @@ pub fn voices_dir() -> PathBuf {
     }
 }
 
+/// Optional non-empty environment secret such as an API key.
+#[allow(clippy::disallowed_methods, reason = "the one sanctioned reader")]
+pub fn env_secret(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|s| !s.is_empty())
+}
+
 /// Optional check directory, honoring `TESSERA_CHECK`.
 #[allow(clippy::disallowed_methods, reason = "the one sanctioned reader")]
 pub fn check_dir() -> Option<PathBuf> {

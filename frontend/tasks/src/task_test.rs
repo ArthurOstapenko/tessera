@@ -27,8 +27,7 @@ fn flags_and_words() {
     assert_eq!(got.load_flags(), ["--clip", "c"]);
     assert!(Image::parse(&args(&["--n", "x", "a"]), &clip).is_err());
     assert!(Image::parse(&args(&["--bad", "1", "a"]), &clip).is_err());
-    let usage =
-        "image [--n <k>] [--seed <s>] [--image-size <px>] [--clip <dir>] [-o <path>] [prompt...]";
+    let usage = "image [--n <k>] [--seed <s>] [--image-size <px>] [--width <px>] [--height <px>] [--ref <path>] [--mask <path>] [--change-ref <path>] [--clip <dir>] [-o <path>] [prompt...]";
     assert_eq!(Image::usage("[--clip <dir>]"), usage);
     assert!(
         Image::parse(&args(&["--help"]), &clip)
