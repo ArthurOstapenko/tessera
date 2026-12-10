@@ -545,7 +545,7 @@ impl Buffers<'_> {
             let is_extra = |&s: &Slot| self.is_kept_slot(s) && s != state;
             let mut also = vec![head];
             also.extend(step.reads.iter().copied().filter(is_extra));
-            self.plan.steps[at].also = also.clone();
+            self.plan.steps[at].also.extend(also.iter().copied());
             also[0] = state;
             step.also = also;
             self.plan.steps.push(step);

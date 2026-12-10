@@ -478,15 +478,22 @@ fn tri_selection() {
         let plan = lower(&g, 0, &[(Seqs, 2), (Rows, rows)], &dev).unwrap();
         assert_eq!(cuda_entry(conv_step(&plan).kernel.source()), want);
     }
-    // Kimi PEEK verify lowers via single-stream _io and commit twins.
+    // Kimi PEEK verify lowers via tri peek + commit.
     let g_k = build_tri_io(2048, 2048, 4096, 128, true, true, false);
     let d_k = Device::default()
         .on(plat)
         .pinned(io_pins(true, true, false));
     let pk = lower(&g_k, 0, &[(Seqs, 2), (Rows, 6), (PEEK, 1)], &d_k).unwrap();
     let cnt = |sl: &[tessera_lower::Step], e| sl.iter().filter(|s| &*s.kernel.entry() == e).count();
-    // Only q and k fuse because v uses map.
-    assert_eq!(cnt(&pk.steps[pk.commit()], "cf_rows_commit_io"), 2);
+    let (sk, ck) = (&pk.steps[pk.forward()], &pk.steps[pk.commit()]);
+    assert_eq!(
+        (
+            cnt(sk, "cf_rows_tri_bf16_peek_io"),
+            cnt(ck, "cf_rows_tri_commit_io"),
+            pk.promotes
+        ),
+        (1, 1, 0)
+    );
     // CUDA and ROCm fuse 1D bias into tri/single convs.
     let g_b = build_tri_io(4096, 1024, 1024, 64, false, false, true);
     let g_b_io = build_tri_io(4096, 1024, 1024, 64, true, false, true);
@@ -516,10 +523,14 @@ fn tri_selection() {
         }
         let d = Device::default().on(rp).pinned(io_pins(true, false, false));
         let pk = lower(&g_b, 0, &[(Seqs, 2), (Rows, 4), (PEEK, 1)], &d).unwrap();
-        let (s, c) = (&pk.steps, &pk.steps[pk.commit()]);
+        let (s, c) = (&pk.steps[pk.forward()], &pk.steps[pk.commit()]);
         assert_eq!(
-            (cnt(s, "cf_rows_bsilu_bf16"), cnt(c, "cf_rows_commit")),
-            (3, 3)
+            (
+                cnt(s, "cf_rows_btri_bf16_peek"),
+                cnt(c, "cf_rows_tri_commit"),
+                pk.promotes
+            ),
+            (1, 1, 0)
         );
     }
 }
@@ -572,17 +583,23 @@ fn run_tri_batches(
         }
     }
     let (mut store, tol) = (Store::default(), if io_bf { 1e-2 } else { 1e-4 });
+    let mk_in = |b: &[(u32, u32)], r: &mut Noise| {
+        let m = b.len();
+        let mut mk = |w: usize| {
+            let v: Vec<f32> = (0..m * w).map(|_| r.draw()).collect();
+            Tensor::f32(vec![m, w], if io_bf { BF16_FORM.roundtrip(&v) } else { v })
+        };
+        let u = |f: fn(&(u32, u32)) -> u32| Tensor::u32(vec![m], b.iter().map(f).collect());
+        [mk(ws[0]), mk(ws[1]), mk(ws[2]), u(|x| x.0), u(|x| x.1)]
+    };
     for &batch in batches {
         let (n, p) = (batch.len(), plan_for(batch.len()));
         assert!(p.steps.iter().any(|st| st.kernel.name().contains(sub)));
+        if peek {
+            assert_eq!(p.promotes, 0);
+        }
         runner.replan(&p).unwrap();
-        let mut mk = |w: usize| {
-            let v: Vec<f32> = (0..n * w).map(|_| rng.draw()).collect();
-            Tensor::f32(vec![n, w], if io_bf { BF16_FORM.roundtrip(&v) } else { v })
-        };
-        let s_u = Tensor::u32(vec![n], batch.iter().map(|&(a, _)| a).collect());
-        let p_u = Tensor::u32(vec![n], batch.iter().map(|&(_, b)| b).collect());
-        let inp = [mk(ws[0]), mk(ws[1]), mk(ws[2]), s_u, p_u];
+        let inp = mk_in(batch, rng);
         let want = run_kept(g, &ref_w, &mut store, 0, &inp).unwrap();
         let vs: Vec<_> = inp.iter().map(Tensor::view).collect();
         if peek {
@@ -592,6 +609,53 @@ fn run_tri_batches(
             let wv = wt.floats().unwrap();
             let top = wv.iter().fold(1.0f32, |m, v| m.max(v.abs()));
             assert!(max_abs_diff(&as_f32(gt), wv) < tol * top, "{sub} #{oi}");
+        }
+    }
+    if peek {
+        for (rows, keep, p0) in [(1usize, 1u32, 8u32), (4, 2, 9)] {
+            runner.replan(&plan_for(rows)).unwrap();
+            let at: Vec<(u32, u32)> = (0..rows as u32).map(|i| (0, p0 + i)).collect();
+            let mut acc = None;
+            for commit in [0u32, keep] {
+                let inp = mk_in(&at, rng);
+                let vs: Vec<_> = inp.iter().map(Tensor::view).collect();
+                runner.feed(&vs).unwrap();
+                let (fwd, cmt) = (runner.plan().forward(), runner.plan().commit());
+                runner.submit(fwd).unwrap();
+                runner.bind(COMMIT, commit);
+                runner.submit(cmt).unwrap();
+                acc = Some(inp);
+            }
+            let (acc, n) = (acc.unwrap(), keep as usize);
+            let sl = |i: usize| {
+                Tensor::f32(
+                    vec![n, ws[i]],
+                    acc[i].floats().unwrap()[..n * ws[i]].to_vec(),
+                )
+            };
+            let u =
+                |f: fn(&(u32, u32)) -> u32| Tensor::u32(vec![n], at[..n].iter().map(f).collect());
+            let _ = run_kept(
+                g,
+                &ref_w,
+                &mut store,
+                0,
+                &[sl(0), sl(1), sl(2), u(|x| x.0), u(|x| x.1)],
+            )
+            .unwrap();
+        }
+        runner.replan(&plan_for(1)).unwrap();
+        let nxt = mk_in(&[(0, 11)], rng);
+        let want = run_kept(g, &ref_w, &mut store, 0, &nxt).unwrap();
+        let vs: Vec<_> = nxt.iter().map(Tensor::view).collect();
+        runner.bind(COMMIT, 1);
+        for (oi, (gt, wt)) in runner.run(&vs).unwrap().iter().zip(&want).enumerate() {
+            let wv = wt.floats().unwrap();
+            let top = wv.iter().fold(1.0f32, |m, v| m.max(v.abs()));
+            assert!(
+                max_abs_diff(&as_f32(gt), wv) < tol * top,
+                "{sub} partial #{oi}"
+            );
         }
     }
 }
@@ -612,17 +676,18 @@ fn tri_parity() {
             run_tri_batches(&s, &g, ws, f, sub, &batches, r);
         };
         if be == Backend::Cuda {
-            for (wb, ib, km) in [
-                (false, false, false),
-                (true, false, false),
-                (false, true, false),
-                (true, true, true),
+            for (wb, ib, km, pk) in [
+                (false, false, false, false),
+                (true, false, false, false),
+                (false, true, false, false),
+                (true, true, true, false),
+                (true, true, true, true),
             ] {
                 let g = build_tri_io(512, 512, 1024, 128, ib, km, false);
                 run(
                     g,
                     [512, 512, 1024],
-                    [wb, ib, false, false],
+                    [wb, ib, false, pk],
                     "conv_silu_tri_cuda",
                     &mut rng,
                 );
@@ -635,7 +700,7 @@ fn tri_parity() {
             (true, false, true),
         ] {
             let g = build_tri_io(512, 256, 256, 64, ib, false, true);
-            let sub = format!("conv_silu_{}{tag}", if pk { "" } else { "tri_" });
+            let sub = format!("conv_silu_tri_{tag}");
             run(g, [512, 256, 256], [wb, ib, true, pk], &sub, &mut rng);
         }
     }

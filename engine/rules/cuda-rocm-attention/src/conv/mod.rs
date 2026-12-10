@@ -149,6 +149,7 @@ fn walk_load(blocks: usize, rows: Extent, seqs: usize, reads: Vec<f64>, written:
         self.io_bf16, self.rocm, self.bound,
     )),
     commit = fused_commit,
+    pdl,
 )]
 struct ConvFused {
     seqs: usize,
@@ -411,10 +412,14 @@ fn match_site(tree: &Tree, at: T) -> Option<FusedSite> {
     launches = tri_launches,
     load = tri_load,
     load_key = load_key((
+        (self.keeping == Keeping::Commits, self.keeping == Keeping::Peeks),
         self.seqs, self.rows, self.widths, self.taps, self.dilation,
         self.rms_dims, self.w_form.name(), self.bias_forms.map(bias_mode),
         self.io_bf16, self.rocm, self.bound,
     )),
+    commit = tri_commit,
+    no_spare,
+    pdl,
 )]
 struct ConvTri {
     seqs: usize,
@@ -425,6 +430,7 @@ struct ConvTri {
     rms_dims: [usize; 3],
     eps: [f32; 3],
     scales: [f32; 3],
+    keeping: Keeping,
     w_form: &'static dyn Stored,
     bias_forms: [Option<&'static dyn Stored>; 3],
     io_bf16: bool,
@@ -432,34 +438,65 @@ struct ConvTri {
     bound: Option<usize>,
 }
 
+fn tri_commit(k: &ConvTri) -> Option<KernelRef> {
+    k.keeping.twin(|keeping| ConvTri { keeping, ..*k })
+}
+
 fn tri_has_bias(k: &ConvTri) -> bool {
     k.bias_forms.iter().any(Option::is_some)
 }
 
+fn tri_state_base(k: &ConvTri) -> usize {
+    if tri_has_bias(k) { 11 } else { 8 }
+}
+
 fn tri_source(k: &ConvTri) -> Source {
-    let pair = match (tri_has_bias(k), multi(k.rows), k.w_form.name() == "bf16") {
-        (false, false, false) => ["cf_row1_tri_f32", "cf_row1_tri_f32_io"],
-        (false, false, true) => ["cf_row1_tri_bf16", "cf_row1_tri_bf16_io"],
-        (false, true, false) => ["cf_rows_tri_f32", "cf_rows_tri_f32_io"],
-        (false, true, true) => ["cf_rows_tri_bf16", "cf_rows_tri_bf16_io"],
-        (true, false, false) => ["cf_row1_btri_f32", "cf_row1_btri_f32_io"],
-        (true, false, true) => ["cf_row1_btri_bf16", "cf_row1_btri_bf16_io"],
-        (true, true, false) => ["cf_rows_btri_f32", "cf_rows_btri_f32_io"],
-        (true, true, true) => ["cf_rows_btri_bf16", "cf_rows_btri_bf16_io"],
+    const COMMIT: [[&str; 2]; 2] = [
+        ["cf_row1_tri_commit", "cf_row1_tri_commit_io"],
+        ["cf_rows_tri_commit", "cf_rows_tri_commit_io"],
+    ];
+    const FWD: [[&str; 2]; 16] = [
+        ["cf_row1_tri_f32", "cf_row1_tri_f32_io"],
+        ["cf_row1_tri_f32_peek", "cf_row1_tri_f32_peek_io"],
+        ["cf_row1_tri_bf16", "cf_row1_tri_bf16_io"],
+        ["cf_row1_tri_bf16_peek", "cf_row1_tri_bf16_peek_io"],
+        ["cf_rows_tri_f32", "cf_rows_tri_f32_io"],
+        ["cf_rows_tri_f32_peek", "cf_rows_tri_f32_peek_io"],
+        ["cf_rows_tri_bf16", "cf_rows_tri_bf16_io"],
+        ["cf_rows_tri_bf16_peek", "cf_rows_tri_bf16_peek_io"],
+        ["cf_row1_btri_f32", "cf_row1_btri_f32_io"],
+        ["cf_row1_btri_f32_peek", "cf_row1_btri_f32_peek_io"],
+        ["cf_row1_btri_bf16", "cf_row1_btri_bf16_io"],
+        ["cf_row1_btri_bf16_peek", "cf_row1_btri_bf16_peek_io"],
+        ["cf_rows_btri_f32", "cf_rows_btri_f32_io"],
+        ["cf_rows_btri_f32_peek", "cf_rows_btri_f32_peek_io"],
+        ["cf_rows_btri_bf16", "cf_rows_btri_bf16_io"],
+        ["cf_rows_btri_bf16_peek", "cf_rows_btri_bf16_peek_io"],
+    ];
+    let m = usize::from(multi(k.rows));
+    let entry = if k.keeping == Keeping::Commits {
+        COMMIT[m][usize::from(k.io_bf16)]
+    } else {
+        let idx = (usize::from(tri_has_bias(k)) << 3)
+            | (m << 2)
+            | (usize::from(k.w_form.name() == "bf16") << 1)
+            | usize::from(k.keeping == Keeping::Peeks);
+        FWD[idx][usize::from(k.io_bf16)]
     };
-    conv_source(k.rocm, k.bound, pair[usize::from(k.io_bf16)])
+    conv_source(k.rocm, k.bound, entry)
 }
 
 fn tri_accepts(k: &ConvTri, input: usize, form: &dyn Stored) -> bool {
+    let st = tri_state_base(k);
     match input {
         0 | 1 => !form.narrow(),
-        3 | 6 | 9 => form.name() == k.w_form.name(),
-        2 | 5 | 8 => io_matches(k.io_bf16, form),
-        4 | 7 | 10 => form.name() == "f32",
-        11..=13 if tri_has_bias(k) => k.bias_forms[input - 11].map_or_else(
+        2 | 4 | 6 => io_matches(k.io_bf16, form),
+        3 | 5 | 7 => form.name() == k.w_form.name(),
+        8..=10 if tri_has_bias(k) => k.bias_forms[input - 8].map_or_else(
             || io_matches(k.io_bf16, form),
             |bf| form.name() == bf.name(),
         ),
+        i if i >= st && i < st + 3 => form.name() == "f32",
         _ => false,
     }
 }
@@ -478,44 +515,56 @@ fn tri_load(k: &ConvTri, _: usize) -> Option<Load> {
         .bias_forms
         .iter()
         .zip(k.widths)
-        .map(|(bf, w)| bf.map_or(0, |f| f.bytes(w)))
+        .map(|(b, w)| b.map_or(0, |f| f.bytes(w)))
         .sum();
+    let blocks = k.widths.iter().map(|w| w.div_ceil(CHANNELS_PER_CTA)).sum();
+    let w_bytes = (k.w_form.bytes(total_w * k.taps) + b_bytes) as f64;
     conv_load(
-        k.widths.iter().map(|w| w.div_ceil(CHANNELS_PER_CTA)).sum(),
+        blocks,
         k.rows,
         k.seqs,
         total_w,
         (k.taps - 1) * k.dilation,
-        (k.w_form.bytes(total_w * k.taps) + b_bytes) as f64,
+        w_bytes,
         k.io_bf16,
     )
 }
 
 fn tri_launches(k: &ConvTri, step: &Step) -> Vec<Launch> {
     let b = k.widths.map(|w| w.div_ceil(CHANNELS_PER_CTA));
-    let mut args: Vec<Arg> = (0..11).map(|i| step.read(i)).collect();
-    args.extend([step.out(), step.out_at(1), step.out_at(2)]);
-    for i in 0..3 {
-        args.extend([Arg::value(&k.eps[i]), Arg::value(&k.scales[i])]);
-    }
-    args.extend([
-        Arg::size(k.rows),
-        Arg::count(k.seqs),
-        Arg::count(k.taps),
-        Arg::count(k.dilation),
-    ]);
-    args.extend(k.widths.into_iter().chain(k.rms_dims).map(Arg::count));
-    args.extend([Arg::count(b[0]), Arg::count(b[1])]);
-    if tri_has_bias(k) {
-        let bm = bias_mode(k.bias_forms[0])
-            | (bias_mode(k.bias_forms[1]) << 2)
-            | (bias_mode(k.bias_forms[2]) << 4);
-        args.extend([step.read(11), step.read(12), step.read(13), Arg::count(bm)]);
-    }
+    let (st, rows) = (tri_state_base(k), k.keeping.rows(k.rows));
     let shape = Shape::grid(
         (b[0] + b[1] + b[2], grid_down(k.rows, k.seqs)),
         WARP_THREADS,
     );
+    let rd = |is: &[usize]| is.iter().map(|&i| step.read(i)).collect::<Vec<_>>();
+    let [w0, w1, w2] = k.widths;
+    if k.keeping == Keeping::Commits {
+        let mut args = rd(&[0, 1, 2, st, 4, st + 1, 6, st + 2]);
+        args.push(Arg::size(rows));
+        let hist = (k.taps - 1) * k.dilation;
+        args.extend([k.seqs, hist, w0, w1, w2, b[0], b[1]].map(Arg::count));
+        return vec![Launch { args, shape }];
+    }
+    let mut args = rd(&[0, 1, 2, 3, st, 4, 5, st + 1, 6, 7, st + 2]);
+    args.extend([step.out(), step.out_at(1), step.out_at(2)]);
+    for i in 0..3 {
+        args.extend([Arg::value(&k.eps[i]), Arg::value(&k.scales[i])]);
+    }
+    args.push(Arg::size(rows));
+    let [r0, r1, r2] = k.rms_dims;
+    args.extend(
+        [
+            k.seqs, k.taps, k.dilation, w0, w1, w2, r0, r1, r2, b[0], b[1],
+        ]
+        .map(Arg::count),
+    );
+    if tri_has_bias(k) {
+        let bm = bias_mode(k.bias_forms[0])
+            | (bias_mode(k.bias_forms[1]) << 2)
+            | (bias_mode(k.bias_forms[2]) << 4);
+        args.extend([step.read(8), step.read(9), step.read(10), Arg::count(bm)]);
+    }
     vec![Launch { args, shape }]
 }
 
@@ -648,7 +697,7 @@ fn feeds_post(tree: &Tree, t: T) -> bool {
 }
 
 fn find_tri(tree: &Tree, first: &ConvInfo, rocm: bool, bound: Option<usize>) -> Option<Draft> {
-    if tree.keeping() != Keeping::Stores || feeds_post(tree, first.out) {
+    if !matches!(tree.keeping(), Keeping::Stores | Keeping::Peeks) || feeds_post(tree, first.out) {
         return None;
     }
     let at = first.out;
@@ -657,36 +706,35 @@ fn find_tri(tree: &Tree, first: &ConvInfo, rocm: bool, bound: Option<usize>) -> 
         .0
         .max(first.positions.0)
         .max(at.0.saturating_sub(256));
+    let key = |c: &ConvInfo| {
+        (
+            c.slots,
+            c.positions,
+            c.seqs,
+            c.taps,
+            c.dilation,
+            c.w_form.name(),
+            c.io_bf16,
+        )
+    };
     let mut sibs = Vec::with_capacity(2);
     for i in ((floor + 1)..at.0).rev() {
         let t = T(i);
-        if !matches!(
+        let ok = matches!(
             tree.node(t).term,
             Term::Stage(Stage::Act(Act::Silu) | Stage::Rms { .. } | Stage::Scale(_))
                 | Term::Op(Op::View(View::Reshape(_)))
-        ) {
-            continue;
-        }
-        let Some(info) = match_info(tree, t, rocm) else {
+        );
+        let Some(info) = ok.then(|| match_info(tree, t, rocm)).flatten() else {
             continue;
         };
-        if info.slots != first.slots
-            || info.positions != first.positions
-            || info.seqs != first.seqs
-            || info.taps != first.taps
-            || info.dilation != first.dilation
-            || info.w_form.name() != first.w_form.name()
-            || info.io_bf16 != first.io_bf16
-            || info.state_idx == first.state_idx
+        let dup = info.state_idx == first.state_idx
             || sibs
                 .iter()
-                .any(|s: &ConvInfo| s.state_idx == info.state_idx)
-            || feeds_post(tree, t)
-            || tree.outputs.iter().any(|(o, _)| *o == t)
-            || ((t.0 + 1)..at.0)
-                .map(T)
-                .any(|u| tree.node(u).args.contains(&t))
-        {
+                .any(|s: &ConvInfo| s.state_idx == info.state_idx);
+        let used = tree.outputs.iter().any(|(o, _)| *o == t)
+            || ((t.0 + 1)..at.0).any(|u| tree.node(T(u)).args.contains(&t));
+        if key(&info) != key(first) || dup || feeds_post(tree, t) || used {
             continue;
         }
         sibs.push(info);
@@ -698,20 +746,18 @@ fn find_tri(tree: &Tree, first: &ConvInfo, rocm: bool, bound: Option<usize>) -> 
         return None;
     }
     let [s1, s2] = [sibs.remove(0), sibs.remove(0)];
-    let bias_forms = [
-        first.bias.map(|(_, f)| f),
-        s1.bias.map(|(_, f)| f),
-        s2.bias.map(|(_, f)| f),
-    ];
+    let all = [first, &s1, &s2];
+    let bias_forms = all.map(|s| s.bias.map(|(_, f)| f));
     let kernel = ConvTri {
         seqs: first.seqs,
         rows: first.rows,
-        widths: [first.width, s1.width, s2.width],
+        widths: all.map(|s| s.width),
         taps: first.taps,
         dilation: first.dilation,
-        rms_dims: [first.rms_dim, s1.rms_dim, s2.rms_dim],
-        eps: [first.eps, s1.eps, s2.eps],
-        scales: [first.scale, s1.scale, s2.scale],
+        rms_dims: all.map(|s| s.rms_dim),
+        eps: all.map(|s| s.eps),
+        scales: all.map(|s| s.scale),
+        keeping: tree.keeping(),
         w_form: first.w_form,
         bias_forms,
         io_bf16: first.io_bf16,
@@ -719,18 +765,18 @@ fn find_tri(tree: &Tree, first: &ConvInfo, rocm: bool, bound: Option<usize>) -> 
         bound,
     };
     let mut reads = vec![Read::Node(first.slots), Read::Node(first.positions)];
-    for s in [first, &s1, &s2] {
-        reads.extend([Read::Node(s.x), Read::Node(s.w), Read::Kept(s.state_idx)]);
-    }
+    reads.extend(all.iter().flat_map(|s| [Read::Node(s.x), Read::Node(s.w)]));
     if bias_forms.iter().any(Option::is_some) {
-        for s in [first, &s1, &s2] {
-            reads.push(Read::Node(s.bias.map_or(s.x, |(b, _)| b)));
-        }
+        reads.extend(
+            all.iter()
+                .map(|s| Read::Node(s.bias.map_or(s.x, |(b, _)| b))),
+        );
     }
+    reads.extend(all.iter().map(|s| Read::Kept(s.state_idx)));
     let rows = first.rows.most();
+    let d = Draft::new(kernel, reads, rows * first.width);
     Some(
-        Draft::new(kernel, reads, rows * first.width)
-            .also(s1.out, rows * s1.width)
+        d.also(s1.out, rows * s1.width)
             .also(s2.out, rows * s2.width),
     )
 }
@@ -763,12 +809,9 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
         rocm,
         bound,
     };
-    let mut reads = vec![
-        Read::Node(info.x),
-        Read::Node(info.w),
-        Read::Node(info.slots),
-        Read::Node(info.positions),
-    ];
+    let mut reads = [info.x, info.w, info.slots, info.positions]
+        .map(Read::Node)
+        .to_vec();
     if let Some((b, _)) = info.bias {
         reads.push(Read::Node(b));
     }
