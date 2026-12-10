@@ -1,7 +1,7 @@
 //! Shared SPMD speculative entry macro and re-exports.
 
 pub(crate) use crate::solo::{FNV_SEED, fnv_u32, span};
-use crate::solo::{Prefilled, SoloDraft, SpecReq, run_solo, solo_max_ctx};
+use crate::solo::{Prefilled, SoloDraft, SoloKept, SpecReq, run_solo, solo_max_ctx};
 use crate::spec_len::SpecStats;
 use crate::spec_len::{DFlashState, DFlashTiming, SkipEvent, SpecLen};
 use crate::suffix::{DFlashSuffix, MtpPolicy};
@@ -97,6 +97,7 @@ struct DFlashCtx<'a> {
     overlap: bool,
     timing: DFlashTiming,
     last_anchor: Option<u32>,
+    kept: Option<&'a mut SoloKept>,
 }
 
 impl<'a> DFlashCtx<'a> {
@@ -107,10 +108,12 @@ impl<'a> DFlashCtx<'a> {
         req: &Request,
         chunk: Option<usize>,
         (pol, overlap): (MtpPolicy, bool),
+        kept: Option<&'a mut SoloKept>,
     ) -> Self {
+        let skip = kept.as_ref().map_or(0, |k| k.skip);
         let drop = dr
             .sliding_window()
-            .map_or(0, |w| req.tokens.len().saturating_sub(w));
+            .map_or(skip, |w| req.tokens.len().saturating_sub(w).max(skip));
         let mapped = solo_max_ctx(t);
         let max_rows = chunk
             .unwrap_or(tessera_engine_settings::FAST_MAX_ROWS)
@@ -130,6 +133,7 @@ impl<'a> DFlashCtx<'a> {
             overlap,
             timing: DFlashTiming::new(t.rank(), req.guide.is_some(), policy),
             last_anchor: None,
+            kept,
         }
     }
 
@@ -190,6 +194,10 @@ impl SoloDraft for DFlashCtx<'_> {
 
     fn on_taps(&mut self, addr: u64) -> Result<(), Error> {
         self.dr.queue_ctx_pre(addr)
+    }
+
+    fn kept(&mut self) -> Option<&mut SoloKept> {
+        self.kept.as_deref_mut()
     }
 
     fn on_chunk(
@@ -367,6 +375,7 @@ pub(crate) fn run_dflash_req(
     policy: &mut SpecLen,
     req: SpecReq,
     (mut pol, overlap): (MtpPolicy, bool),
+    mut kept: Option<&mut SoloKept>,
     emit: &mut dyn FnMut(Event) -> bool,
 ) -> Result<SpecStats, Error> {
     pol.suffix = pol
@@ -375,6 +384,11 @@ pub(crate) fn run_dflash_req(
     drop_all_stages(drafter);
     let _ = drafter.drain_overlap();
     drafter.ttt.reset_slot(0);
+    if let Some(k) = kept.as_deref_mut()
+        && k.admit(target, &req.request)? > 0
+    {
+        let _ = emit(Event::Kept(k.skip));
+    }
     let mut ctx = DFlashCtx::new(
         target,
         drafter,
@@ -382,8 +396,12 @@ pub(crate) fn run_dflash_req(
         &req.request,
         req.chunk,
         (pol, overlap),
+        kept,
     );
     let res = run_solo(target, &mut ctx, req, emit);
+    if let Some(k) = ctx.kept.take() {
+        k.retire(target, res.is_ok());
+    }
     let timing = ctx.timing;
     let _ = drafter.drain_overlap();
     drop_all_stages(drafter);

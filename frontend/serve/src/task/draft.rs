@@ -571,6 +571,9 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         if let Some(rows) = o.max_batch_rows {
             spec = spec.with_prefill_chunk(rows);
         }
+        if load.on("--reuse-prefix") && !spec.reuse() {
+            eprintln!("warning: prefix reuse is off for one slot on this target");
+        }
         serve(load, &settings, served, "dflash", &mut spec)?;
     }
     let _ = engine.dismiss();

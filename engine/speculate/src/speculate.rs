@@ -1,5 +1,6 @@
 //! DFlash speculative decoding over a target and drafter.
 
+use crate::solo::SoloKept;
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::{run_dflash_req, spec_entry};
 use crate::suffix::{MtpPolicy, SuffixCfg};
@@ -14,6 +15,7 @@ pub struct Speculate<'a> {
     prefill_chunk: Option<usize>,
     gumbel_coupled: bool,
     dflash_overlap: bool,
+    kept: Option<SoloKept>,
 }
 
 impl<'a> Speculate<'a> {
@@ -35,6 +37,7 @@ impl<'a> Speculate<'a> {
             prefill_chunk: None,
             gumbel_coupled: false,
             dflash_overlap: true,
+            kept: None,
         })
     }
 
@@ -51,6 +54,17 @@ impl<'a> Speculate<'a> {
         self.dflash_overlap = knob("spec", "dflash_overlap").unwrap_or(1) != 0;
         self
     }
+
+    /// Keeps rows for follow-up prompts. Gives whether reuse is on.
+    pub fn reuse(&mut self) -> bool {
+        let t = &*self.target;
+        let paged = t.lanes().is_some();
+        if t.rank().is_some() || paged || (t.stateful() && !t.exact_tail_reusable()) {
+            return false;
+        }
+        self.kept = Some(SoloKept::new(t));
+        true
+    }
 }
 
 spec_entry!(
@@ -59,7 +73,7 @@ spec_entry!(
     policy,
     gumbel = gumbel_coupled,
     |s, t, req, pol, emit| {
-        let (sp, ov) = (&mut s.policy.spec, s.dflash_overlap);
-        run_dflash_req(t, s.drafter, sp, req, (pol, ov), emit)
+        let (sp, ov, kept) = (&mut s.policy.spec, s.dflash_overlap, s.kept.as_mut());
+        run_dflash_req(t, s.drafter, sp, req, (pol, ov), kept, emit)
     }
 );
