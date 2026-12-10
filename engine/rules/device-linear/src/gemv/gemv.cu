@@ -78,8 +78,13 @@ static __device__ __forceinline__ void fg_stage_chunk(u32* x_h, const mma::x_t* 
     else __syncwarp();
 }
 
+#if GEMV_BF16_EVICT
+#define fg_bf16_ld4(p) fg_ld_evict4(p, fg_evict_pol())
+#else
+#define fg_bf16_ld4(p) fg_ld_nc4(p)
+#endif
 static __device__ __forceinline__ float fg_dot8_step(float acc, const mma::x_t* x, const u16* wr, u32 i) {
-    uint4 h = fg_ld_nc4(wr + i);
+    uint4 h = fg_bf16_ld4(wr + i);
     return fg_dot4_bf16(fg_dot4_bf16(acc, h.x, h.y, mma::load_x4(x + i)), h.z, h.w, mma::load_x4(x + i + 4u));
 }
 
@@ -171,7 +176,7 @@ extern "C" __global__ __launch_bounds__(GEMV_BF16_WARPS * 32, GEMV_BF16_BLK) voi
 #ifdef RMS_EPS_BITS
     float ss = 0.0f;
     for (u32 i = tid << 3; i < k; i += (GEMV_BF16_WARPS << 8)) {
-        uint4 h = fg_ld_nc4(wr + i);
+        uint4 h = fg_bf16_ld4(wr + i);
         float4 x0 = mma::load_x4(x + i), x1 = mma::load_x4(x + i + 4u);
         ss = fg_ss4(fg_ss4(ss, x0), x1);
         acc = fg_dot4_bf16(fg_dot4_bf16(acc, h.x, h.y, x0), h.z, h.w, x1);

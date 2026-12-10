@@ -14,6 +14,7 @@ tessera_registry::knob_table! {
     narrow_min_k = 1024, knob 256..=131072;
     warps, knob 1..=32, unset;
     min_blocks, knob 1..=16, unset;
+    evict, knob 0..=1, unset;
 }
 
 tessera_registry::knob_table! {
@@ -378,7 +379,8 @@ fn gemv_source(k: &FastGemv) -> Source {
     for (name, val) in [
         (blk_def(k.kind), k.min_blocks),
         ("GEMV_MXFP8_PREFETCH", k.prefetch),
-        ("GEMV_MXFP8_LOAD", k.load_hint),
+        ("GEMV_MXFP8_LOAD", k.load_hint.filter(|_| !k.kind.is_bf16())),
+        ("GEMV_BF16_EVICT", k.load_hint.filter(|_| k.kind.is_bf16())),
         ("GEMV_MXFP8_UNROLL", k.unroll),
         (
             "GEMV_INT4_K256",
@@ -645,6 +647,7 @@ fn check_gemv(
             Some(w) if bf16 => (w, true),
             _ => (WARPS, false),
         };
+        load_hint = u(t.evict()).filter(|_| bf16);
         (w, custom, u(t.min_blocks()))
     };
     let max_groups = if rocm {
