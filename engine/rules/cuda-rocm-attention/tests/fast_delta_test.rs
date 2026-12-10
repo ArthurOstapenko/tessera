@@ -11,9 +11,7 @@ use tessera_graph::DimName::{self, HeadDim, Heads, Hidden, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, EntryKind, Graph, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{
-    Arg, COMMIT, Compute, Device, PEEK, Pick, Pins, Plan, Shape, Source, Step, lower,
-};
+use tessera_lower::{Arg, COMMIT, Compute, Device, PEEK, Pick, Pins, Plan, Source, Step, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::ragged_delta;
@@ -71,18 +69,6 @@ fn step_of<'a>(p: &'a Plan, name: &str) -> &'a Step {
     common::find_step(p, "fast_delta_rows", Some(name))
 }
 
-fn grid_of(s: &Step) -> (usize, usize, usize) {
-    let Shape::Grid {
-        across,
-        down,
-        threads,
-    } = s.kernel.launches(s)[0].shape
-    else {
-        return (0, 0, 0);
-    };
-    (across, down, threads)
-}
-
 fn batch(
     [h, kh, dk, dv]: [usize; 4],
     sl: &[u32],
@@ -130,15 +116,6 @@ fn batch(
     )
 }
 
-fn head_rows(x: &[Tensor; 7], k: usize) -> [Tensor; 7] {
-    std::array::from_fn(|i| {
-        let mut sh = x[i].shape.clone();
-        let stride = x[i].bytes().len() / sh[0];
-        sh[0] = k;
-        Tensor::from_bytes(sh, x[i].dtype(), &x[i].bytes()[..k * stride])
-    })
-}
-
 /// Interpreter output of one step of `g`.
 fn want_of(g: &Graph, st: &mut Store, x: &[Tensor]) -> Tensor {
     run_kept(g, &[], st, 0, x).unwrap().remove(0)
@@ -182,11 +159,11 @@ fn fast_delta_wy_knob() {
         );
         assert_ne!(a.kernel.load_key(), b.kernel.load_key());
     }
-    assert_eq!(grid_of(step_of(&p0, "fast_delta_rec")), (4, 8, 128));
+    assert_eq!(common::grid(step_of(&p0, "fast_delta_rec")), (4, 8, 128));
     let d0 = step_of(&low(&g, 4, &dev), "fast_delta_rows").clone();
     let d1 = step_of(&low(&g, 4, &ovr), "fast_delta_rows").clone();
     assert!(!src_of(&d1).starts_with(wy) && d0.kernel.load_key() == d1.kernel.load_key());
-    assert_eq!(grid_of(&d0), (8, 8, 64));
+    assert_eq!(common::grid(&d0), (8, 8, 64));
     for (spec, grid, def) in [
         ("v_split=1", (8, 1, 256), "DEC_WARPS 8\n"),
         ("v_split=2", (8, 2, 128), "DEC_WARPS 4\n"),
@@ -197,7 +174,7 @@ fn fast_delta_wy_knob() {
         ("v_split=1;dec_min_blocks=8", (8, 1, 256), "DEC_BLK 1\n"),
     ] {
         let st = step_of(&low(&g, 4, &with_knob(&dev, spec)), "fast_delta_rows").clone();
-        assert!(grid_of(&st) == grid && src_of(&st).contains(def));
+        assert!(common::grid(&st) == grid && src_of(&st).contains(def));
         assert_ne!(st.kernel.load_key(), d0.kernel.load_key());
     }
     let sm75 = Device::default().on(common::test_platform("cuda", "sm_75", 48 * 1024));
@@ -260,7 +237,7 @@ fn fast_delta_wy_knob() {
             let mut r = open(p0, &s).unwrap();
             for (i, &(sl, po, val, sd)) in steps.iter().enumerate() {
                 let (x, _) = batch(d, sl, po, true, DType::F32, sd);
-                let w = want_of(&gk, &mut st, &head_rows(&x, val));
+                let w = want_of(&gk, &mut st, &common::head_rows(&x, val));
                 if i > 0 {
                     r.replan(&low(&gk, sl.len() as u64, &dv)).unwrap();
                 }
@@ -301,7 +278,7 @@ fn fast_delta_wy_knob() {
         r.feed(&mkv).unwrap();
         r.bind(COMMIT, 4);
         r.submit(cm).unwrap();
-        let _ = want_of(&gk, &mut st, &head_rows(&pk, 2));
+        let _ = want_of(&gk, &mut st, &common::head_rows(&pk, 2));
         let (nxt, _) = batch(d, &[0, 1], &[4, 2], true, DType::F32, 23);
         r.replan(&low(&gk, 2, &cdev)).unwrap();
         let gn = common::run_step(r.as_mut(), &nxt);
