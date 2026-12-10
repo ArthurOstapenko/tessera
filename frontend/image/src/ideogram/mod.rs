@@ -11,6 +11,8 @@ pub(crate) mod schedule;
 mod schedule_test;
 pub(crate) mod step;
 pub(crate) mod vae;
+#[cfg(test)]
+mod vae_test;
 pub(crate) mod verifier;
 #[cfg(test)]
 mod verifier_test;

@@ -12,7 +12,7 @@ use crate::ideogram::step::{
     StepConds, compute_adaln_mods, decode_gray_mask, pack_step_meta, project_cond,
     rgb_image_to_rgba, run_step,
 };
-use crate::ideogram::vae::{VaeDecoder, VaeEncoder};
+use crate::ideogram::vae::{Lru, VaeDecoder, VaeEncoder};
 use crate::ideogram::verifier::CaptionVerifier;
 use crate::snapback::GrayMask;
 use crate::snapback::{SnapbackParams, diff_snapback};
@@ -33,8 +33,6 @@ use tessera_tasks::klein::noise;
 use tessera_tasks::vision::{RgbImage, decode_image, resize_bicubic};
 use tessera_tasks::{Error, Worker};
 use tessera_tokenize::hf::Hf;
-
-const MAX_VAE_CACHE: usize = 2;
 
 type RefEncoded = (Vec<f32>, Vec<(usize, usize)>);
 
@@ -119,8 +117,10 @@ pub struct Ideogram46 {
     layers: usize,
     max_cond: usize,
     max_img: usize,
-    vae_decoders: Vec<((usize, usize), VaeDecoder)>,
-    vae_encoders: Vec<((usize, usize), VaeEncoder)>,
+    vae_decoders: Lru<VaeDecoder>,
+    vae_encoders: Lru<VaeEncoder>,
+    /// Device bytes cached VAE models may hold together.
+    vae_budget: u64,
     magic: Option<MagicEngine>,
     offload: bool,
     pub hook: Option<Box<dyn Hook>>,
@@ -325,8 +325,10 @@ impl Ideogram46 {
             layers: 34,
             max_cond,
             max_img,
-            vae_decoders: Vec::new(),
-            vae_encoders: Vec::new(),
+            vae_decoders: Lru::default(),
+            vae_encoders: Lru::default(),
+            // Memory past twice the weights, the room `offload` keeps.
+            vae_budget: platform.memory.saturating_sub(bytes.saturating_mul(2)),
             magic: None,
             offload,
             hook,
@@ -439,20 +441,10 @@ impl Ideogram46 {
             };
             let lat_h = sh / AE_SCALE_FACTOR;
             let lat_w = sw / AE_SCALE_FACTOR;
-            let key = (lat_h, lat_w);
-            let enc = if let Some(pos) = self.vae_encoders.iter().position(|(k, _)| *k == key) {
-                let last = self.vae_encoders.len() - 1;
-                self.vae_encoders.swap(pos, last);
-                &mut self.vae_encoders[last].1
-            } else {
-                if self.vae_encoders.len() >= MAX_VAE_CACHE {
-                    self.vae_encoders.remove(0);
-                }
-                let created =
-                    VaeEncoder::open(&self.dir, [lat_h, lat_w], &self.settings, &self.overrides)?;
-                self.vae_encoders.push((key, created));
-                &mut self.vae_encoders.last_mut().expect("encoder").1
-            };
+            let budget = self.vae_budget.saturating_sub(self.vae_decoders.bytes());
+            let (dir, settings, overrides) = (&self.dir, &self.settings, &self.overrides);
+            let open = || VaeEncoder::open(dir, [lat_h, lat_w], settings, overrides);
+            let enc = self.vae_encoders.get((lat_h, lat_w), budget, open)?;
             let (packed, gh, gw) = enc.encode(&snapped)?;
             all.extend_from_slice(&packed);
             grids.push((gh, gw));
@@ -821,19 +813,10 @@ impl Ideogram46 {
 
     /// The cached VAE decoder for one token grid.
     fn vae_decoder(&mut self, grid_h: usize, grid_w: usize) -> Result<&mut VaeDecoder, Error> {
-        let key = (grid_h, grid_w);
-        if let Some(pos) = self.vae_decoders.iter().position(|(k, _)| *k == key) {
-            let last = self.vae_decoders.len() - 1;
-            self.vae_decoders.swap(pos, last);
-            return Ok(&mut self.vae_decoders[last].1);
-        }
-        if self.vae_decoders.len() >= MAX_VAE_CACHE {
-            self.vae_decoders.remove(0);
-        }
-        let created =
-            VaeDecoder::open(&self.dir, [grid_h, grid_w], &self.settings, &self.overrides)?;
-        self.vae_decoders.push((key, created));
-        Ok(&mut self.vae_decoders.last_mut().expect("decoder").1)
+        let budget = self.vae_budget.saturating_sub(self.vae_encoders.bytes());
+        let (dir, settings, overrides) = (&self.dir, &self.settings, &self.overrides);
+        let open = || VaeDecoder::open(dir, [grid_h, grid_w], settings, overrides);
+        self.vae_decoders.get((grid_h, grid_w), budget, open)
     }
 }
 
