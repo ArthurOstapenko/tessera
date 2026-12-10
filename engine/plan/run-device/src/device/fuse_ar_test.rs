@@ -1,4 +1,6 @@
-use super::fuse_ar::{bind_args, check_add_norm, check_hc_post, direct_slot, slot_dead_after};
+use super::fuse_ar::{
+    bind_args, check_add_norm, check_hc_post, check_narrow_add_norm, direct_slot, slot_dead_after,
+};
 use tessera_gpukit::launch::Bound;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::kernels::AllReduce;
@@ -151,6 +153,18 @@ fn fuse_ar_checks() {
     );
     let mg = check_add_norm(&mp, &mp.steps[0], 1, &mp.steps[1], &v, p_id).unwrap();
     assert!(mg.io_bf16 && !mg.resid_bf16 && mg.w_bf16 && mg.out_bf16 && !mg.save_bf16);
+    assert!(!mg.ar_round_bf16);
+    let (nar_b, out_b) = (slot(5, 6144, true), slot(4, 6144, true));
+    let cn = |p: &Plan| check_narrow_add_norm(p, &p.steps[0], 1, 2, &v, p_id);
+    let ns = vec![
+        st(&[s0], s1, &[], ""),
+        st(&[s1], nar_b, &[], "narrow"),
+        st(&[nar_b, s2, c], out_b, &[s2], "block_add_norm_save"),
+    ];
+    let ng = cn(&pl(ns.clone(), None)).unwrap();
+    assert!(!ng.io_bf16 && ng.ar_round_bf16 && !ng.resid_bf16 && ng.out_bf16 && !ng.save_bf16);
+    assert!(cn(&pl(ns.clone(), Some(s1))).is_none());
+    assert!(cn(&pl(ns, Some(nar_b))).is_none());
     let over = |write: Slot, also: Slot| {
         let p = two(
             st(&[s0], s1, &[], ""),

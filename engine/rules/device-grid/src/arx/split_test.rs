@@ -41,6 +41,14 @@ fn split_phase_eligibility() {
         resid_bf16: false,
         out_bf16: true,
         save_bf16: false,
+        ar_round_bf16: false,
     };
     assert_eq!(norm_flags(&a), 0b10101);
+    assert_eq!(
+        norm_flags(&AddNorm {
+            ar_round_bf16: true,
+            ..a
+        }),
+        0b110101
+    );
 }

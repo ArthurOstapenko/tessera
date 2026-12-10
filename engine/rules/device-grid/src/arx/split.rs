@@ -44,6 +44,7 @@ pub(crate) fn norm_flags(a: &AddNorm) -> u32 {
         | (u32::from(a.out_bf16) << 2)
         | (u32::from(a.save_bf16) << 3)
         | (1 << 4)
+        | (u32::from(a.ar_round_bf16) << 5)
 }
 
 /// True when `rows x width` fits two-shot add-norm.

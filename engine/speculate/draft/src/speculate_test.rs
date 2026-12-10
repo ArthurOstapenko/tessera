@@ -56,6 +56,7 @@ fn sum_add_norm() {
         resid_bf16: false,
         out_bf16: false,
         save_bf16: false,
+        ar_round_bf16: false,
     };
     assert!(shared.sum_add_norm(args).unwrap());
 }

@@ -621,20 +621,19 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     i,
                     sums.as_deref_mut(),
                 )?;
-                let advance = if fused_next.is_some() { 2 } else { 1 };
+                let (advance, last_rel) = fused_next.map_or((1, None), |(s, r)| (1 + s, Some(r)));
                 bar(sp && waves.reset(at + advance))?;
                 split_ar::stamp_end(
                     self.ctx,
                     stamps,
                     sync.active,
                     wait_fused,
-                    fused_next,
+                    last_rel,
                     rel,
                     len,
                 )?;
-                sync.after(self.ctx, at, lane)?;
-                if fused_next.is_some() {
-                    sync.after(self.ctx, at + 1, lane)?;
+                for d in 0..advance {
+                    sync.after(self.ctx, at + d, lane)?;
                 }
                 at += advance;
             }

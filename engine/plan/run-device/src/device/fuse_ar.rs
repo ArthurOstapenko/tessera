@@ -44,7 +44,7 @@ pub(super) fn run_cross<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     direct: &DirectPlan,
     at: usize,
     grid: &mut dyn Sum,
-) -> Result<Option<usize>, tessera_run::rank::Capture> {
+) -> Result<Option<(usize, usize)>, tessera_run::rank::Capture> {
     let (_, Some(i), step) = order[at] else {
         return Ok(None);
     };
@@ -56,7 +56,20 @@ pub(super) fn run_cross<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
             args.from = p;
         }
         if grid.sum_add_norm(args)? {
-            return Ok(Some(next_rel));
+            return Ok(Some((1, next_rel)));
+        }
+    }
+    if !sync.has_wait(at + 1)
+        && !sync.has_wait(at + 2)
+        && direct.write_subst(at + 1).is_none()
+        && direct.write_subst(at + 2).is_none()
+        && let Some((next_rel, mut args)) = match_narrow_add_norm(runner, order, at)?
+    {
+        if let Some(p) = direct.ar_from(at) {
+            args.from = p;
+        }
+        if grid.sum_add_norm(args)? {
+            return Ok(Some((2, next_rel)));
         }
     }
     if !sync.has_wait(at + 1)
@@ -67,7 +80,7 @@ pub(super) fn run_cross<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
             args.from = p;
         }
         if grid.sum_hc_post(args)? {
-            return Ok(Some(next_rel));
+            return Ok(Some((1, next_rel)));
         }
     }
     let addr = |s: Slot| runner.buffer(s).device_ptr() + s.at(0) as u64;
@@ -342,9 +355,80 @@ fn fusable_next<D: Device>(
         && !runner.has_override(next_i)
 }
 
+/// Matches an `AllReduce` followed by `narrow` (F32->BF16) and add-RMS-norm.
+pub(super) fn match_narrow_add_norm<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
+    runner: &Runner<D>,
+    order: &[(usize, Option<usize>, &Step)],
+    at: usize,
+) -> Result<Option<(usize, AddNorm)>, Error> {
+    let (_, Some(_), step) = order[at] else {
+        return Ok(None);
+    };
+    if step.kernel.name() != AllReduce::NAME || step.reads.len() != 1 {
+        return Ok(None);
+    }
+    let Some(&(_, Some(nar_i), nar)) = order.get(at + 1) else {
+        return Ok(None);
+    };
+    let Some(&(next_rel, Some(next_i), next)) = order.get(at + 2) else {
+        return Ok(None);
+    };
+    if !fusable_next(runner, step, nar, nar_i, false)
+        || !fusable_next(runner, step, next, next_i, false)
+    {
+        return Ok(None);
+    }
+    let launches = runner.base.launches(next_i)?;
+    if launches.len() != 1 {
+        return Ok(None);
+    }
+    let vals: Vec<u32> = launches[0].args.iter().filter_map(Arg::u32).collect();
+    let ptr = |s: Slot| runner.buffer(s).device_ptr() + s.at(0) as u64;
+    Ok(
+        check_narrow_add_norm(&runner.base.plan, step, nar_i, next_i, &vals, ptr)
+            .map(|a| (next_rel, a)),
+    )
+}
+
+pub(super) fn check_narrow_add_norm(
+    plan: &Plan,
+    step: &Step,
+    nar_i: usize,
+    next_i: usize,
+    vals: &[u32],
+    ptr: impl Fn(Slot) -> u64,
+) -> Option<AddNorm> {
+    let (nar, next) = (&plan.steps[nar_i], &plan.steps[next_i]);
+    if nar.kernel.name() != "narrow"
+        || nar.reads.len() != 1
+        || !nar.also.is_empty()
+        || !slot_same(nar.reads[0], step.write)
+        || nar.write.len != step.write.len
+        || step.reads[0].form.name() != "f32"
+        || step.write.form.name() != "f32"
+        || nar.write.form.name() != "bf16"
+        || !slot_dead_after(plan, nar_i, step.write)
+    {
+        return None;
+    }
+    check_add_norm_with(plan, step, (nar.write, true), next_i, next, vals, ptr)
+}
+
 pub(super) fn check_add_norm(
     plan: &Plan,
     step: &Step,
+    next_i: usize,
+    next: &Step,
+    vals: &[u32],
+    ptr: impl Fn(Slot) -> u64,
+) -> Option<AddNorm> {
+    check_add_norm_with(plan, step, (step.write, false), next_i, next, vals, ptr)
+}
+
+fn check_add_norm_with(
+    plan: &Plan,
+    step: &Step,
+    (ar_out, ar_round_bf16): (Slot, bool),
     next_i: usize,
     next: &Step,
     vals: &[u32],
@@ -360,8 +444,8 @@ pub(super) fn check_add_norm(
     if next.reads.len() != want_reads || next.also.len() != usize::from(save_sum) {
         return None;
     }
-    let (src, ar_out) = (step.reads[0], step.write);
-    let io_bf16 = match (src.form.name(), ar_out.form.name()) {
+    let src = step.reads[0];
+    let io_bf16 = match (src.form.name(), step.write.form.name()) {
         ("f32", "f32") => false,
         ("bf16", "bf16") => true,
         _ => return None,
@@ -429,6 +513,7 @@ pub(super) fn check_add_norm(
         resid_bf16,
         out_bf16,
         save_bf16,
+        ar_round_bf16,
     })
 }
 

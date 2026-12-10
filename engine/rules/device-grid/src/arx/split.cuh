@@ -456,6 +456,7 @@ TESSERA_FN void reduce_add_norm_rows(const u8* mine, u64 recv_p, u64 par, u64 re
     bool r_bf16 = mixed ? ((norm_flags & NORM_RESID_BF16) != 0u) : LOCAL_BF16;
     bool o_bf16 = mixed ? ((norm_flags & NORM_OUT_BF16) != 0u) : LOCAL_BF16;
     bool s_bf16 = mixed ? ((norm_flags & NORM_SAVE_BF16) != 0u) : LOCAL_BF16;
+    bool ar_bf16 = LOCAL_BF16 || (norm_flags & NORM_AR_BF16) != 0u;
     u64 r_eb = r_bf16 ? 2ull : 4ull;
     u64 o_eb = o_bf16 ? 2ull : 4ull;
     u64 s_eb = s_bf16 ? 2ull : 4ull;
@@ -481,8 +482,8 @@ TESSERA_FN void reduce_add_norm_rows(const u8* mine, u64 recv_p, u64 par, u64 re
             for (u32 iter = 0u; iter < 2u; iter++) {
                 u32 col = (iter * 256u + threadIdx.x) << 4;
                 if (col < width) {
-                    add_resid_16<W, LOCAL_BF16>(mine, recv, par, resid, r_bf16, r_al, row_base, col,
-                                                n, me, nr, cache[iter]);
+                    add_resid_16<W, LOCAL_BF16>(mine, recv, par, resid, r_bf16, r_al, ar_bf16,
+                                                row_base, col, n, me, nr, cache[iter]);
                     if (save != nullptr) {
                         store_any16(save, col >> 4, s_bf16, s_al, cache[iter][0], cache[iter][1],
                                     cache[iter][2], cache[iter][3]);
@@ -502,8 +503,8 @@ TESSERA_FN void reduce_add_norm_rows(const u8* mine, u64 recv_p, u64 par, u64 re
         } else {
             for (u32 col = threadIdx.x << 4; col < width; col += STEP) {
                 float4 s[4];
-                add_resid_16<W, LOCAL_BF16>(mine, recv, par, resid, r_bf16, r_al, row_base, col, n,
-                                            me, nr, s);
+                add_resid_16<W, LOCAL_BF16>(mine, recv, par, resid, r_bf16, r_al, ar_bf16, row_base,
+                                            col, n, me, nr, s);
                 if (save != nullptr)
                     store_any16(save, col >> 4, s_bf16, s_al, s[0], s[1], s[2], s[3]);
                 sq += dot4_sq(s[0]) + dot4_sq(s[1]) + dot4_sq(s[2]) + dot4_sq(s[3]);
@@ -514,11 +515,68 @@ TESSERA_FN void reduce_add_norm_rows(const u8* mine, u64 recv_p, u64 par, u64 re
                 if (!s_bf16 && save != nullptr) {
                     load_any16(save, col >> 4, false, s_al, s[0], s[1], s[2], s[3]);
                 } else {
-                    add_resid_16<W, LOCAL_BF16>(mine, recv, par, resid, r_bf16, r_al, row_base, col,
-                                                n, me, nr, s);
+                    add_resid_16<W, LOCAL_BF16>(mine, recv, par, resid, r_bf16, r_al, ar_bf16,
+                                                row_base, col, n, me, nr, s);
                 }
                 write_norm_16(s, weight, w_bf16, w_al, inv, out, o_bf16, o_al, col);
             }
+        }
+    }
+}
+
+// Residual add, optional save, and RMS norm per row.
+template <Wire W, bool LOCAL_BF16 = false>
+TESSERA_FN void norm_row_two(const u8* rp, bool is_me, bool ar_bf16, u64 resid_p,
+                             const u8* weight, u64 out_p, u64 save_p, u32 row, u32 lr, u32 width,
+                             float eps, bool w_bf16, bool w_al, bool r_bf16, bool o_bf16,
+                             bool s_bf16, float* sm_red) {
+    u64 r_eb = r_bf16 ? 2ull : 4ull;
+    u64 o_eb = o_bf16 ? 2ull : 4ull;
+    u64 s_eb = s_bf16 ? 2ull : 4ull;
+    const u8* resid = resid_p != 0ull
+                          ? reinterpret_cast<const u8*>(resid_p) + u64(row) * width * r_eb
+                          : nullptr;
+    u8* out = reinterpret_cast<u8*>(out_p) + u64(row) * width * o_eb;
+    u8* save = save_p != 0ull ? reinterpret_cast<u8*>(save_p) + u64(row) * width * s_eb : nullptr;
+    bool r_al = resid != nullptr && (reinterpret_cast<u64>(resid) & 15ull) == 0ull;
+    bool o_al = (reinterpret_cast<u64>(out) & 15ull) == 0ull;
+    bool s_al = save != nullptr && (reinterpret_cast<u64>(save) & 15ull) == 0ull;
+    float sq = 0.0f;
+    float4 cache[2][4];
+    u32 s_row = lr * width;
+#pragma unroll
+    for (u32 iter = 0u; iter < 2u; iter++) {
+        u32 col = (iter * 256u + threadIdx.x) << 4;
+        if (col < width) {
+            float4 a0, a1, a2, a3;
+            unpack_wire_16<W, LOCAL_BF16>(rp, s_row + col, is_me, ar_bf16, a0, a1, a2, a3);
+            if (resid != nullptr) {
+                float4 r0, r1, r2, r3;
+                load_any16(resid, col >> 4, r_bf16, r_al, r0, r1, r2, r3);
+                cache[iter][0] = prim::add4(a0, r0);
+                cache[iter][1] = prim::add4(a1, r1);
+                cache[iter][2] = prim::add4(a2, r2);
+                cache[iter][3] = prim::add4(a3, r3);
+            } else {
+                cache[iter][0] = a0;
+                cache[iter][1] = a1;
+                cache[iter][2] = a2;
+                cache[iter][3] = a3;
+            }
+            if (save != nullptr) {
+                store_any16(save, col >> 4, s_bf16, s_al, cache[iter][0], cache[iter][1],
+                            cache[iter][2], cache[iter][3]);
+            }
+            sq += dot4_sq(cache[iter][0]) + dot4_sq(cache[iter][1]) +
+                  dot4_sq(cache[iter][2]) + dot4_sq(cache[iter][3]);
+        }
+    }
+    float inv = rsqrtf(block_sum_f32(sq, sm_red) / static_cast<float>(width) + eps);
+#pragma unroll
+    for (u32 iter = 0u; iter < 2u; iter++) {
+        u32 col = (iter * 256u + threadIdx.x) << 4;
+        if (col < width) {
+            write_norm_16(cache[iter], weight, w_bf16, w_al, inv, out, o_bf16, o_al, col);
         }
     }
 }
@@ -536,71 +594,47 @@ TESSERA_FN void finish_gather_add_norm(ctl* c, const u64* flag, u64* state, u32*
     bool r_bf16 = mixed ? ((norm_flags & NORM_RESID_BF16) != 0u) : LOCAL_BF16;
     bool o_bf16 = mixed ? ((norm_flags & NORM_OUT_BF16) != 0u) : LOCAL_BF16;
     bool s_bf16 = mixed ? ((norm_flags & NORM_SAVE_BF16) != 0u) : LOCAL_BF16;
-    u64 r_eb = r_bf16 ? 2ull : 4ull;
-    u64 o_eb = o_bf16 ? 2ull : 4ull;
-    u64 s_eb = s_bf16 ? 2ull : 4ull;
+    bool ar_bf16 = LOCAL_BF16 || (norm_flags & NORM_AR_BF16) != 0u;
     bool w_al = (reinterpret_cast<u64>(weight) & 15ull) == 0ull;
     float eps = prim::from_bits(eps_bits);
     u32 n_pieces = single_piece ? 1u : PIECES;
     u32 piece_rows = chunk_rows / n_pieces;
-    u32 total_p_rows = nr * piece_rows;
+    bool overlap_me = gridDim.x > 1u && nr > 1u;
+    u32 post_ranks = overlap_me ? (nr - 1u) : nr;
+    u32 post_rows = post_ranks * piece_rows;
+    u64 deadline = timeout != 0ull ? prim::clock_ticks() + timeout : 0ull;
     __shared__ float sm_red[8];
+    __shared__ int pub_bad;
     for (u32 pi = 0u; pi < n_pieces; pi++) {
         u32 p = single_piece ? (PIECES - 1u) : pi;
+        if (overlap_me && !prim::leader_block()) {
+            if (prim::leader_thread()) {
+                pub_bad = 0;
+                u64 want = flag_of(seq1, p);
+                for (u32 sp = 1u; prim::load_acquire_gpu64(state + ST_PUB) < want; sp++) {
+                    if (check_abort(c, deadline, sp)) { pub_bad = 1; break; }
+                    if (sp >= 4096u) prim::pause();
+                }
+            }
+            prim::block_sync();
+            if (pub_bad != 0) return;
+            for (u32 i = blockIdx.x - 1u; i < piece_rows; i += gridDim.x - 1u) {
+                u32 lr = pi * piece_rows + i;
+                norm_row_two<W, LOCAL_BF16>(send1, true, ar_bf16, resid_p, weight, out_p, save_p,
+                                            me * chunk_rows + lr, lr, width, eps, w_bf16, w_al,
+                                            r_bf16, o_bf16, s_bf16, sm_red);
+            }
+        }
         if (!wait_flags(c, flag, state, flag_of(seq1, p), me, nr, lanes, timeout)) return;
-        for (u32 idx = blockIdx.x; idx < total_p_rows; idx += gridDim.x) {
-            u32 r = idx / piece_rows;
-            u32 lr = pi * piece_rows + (idx - r * piece_rows);
-            u32 row = r * chunk_rows + lr;
+        for (u32 idx = blockIdx.x; idx < post_rows; idx += gridDim.x) {
+            u32 rr = idx / piece_rows;
+            u32 r = (overlap_me && rr >= me) ? (rr + 1u) : rr;
+            u32 lr = pi * piece_rows + (idx - rr * piece_rows);
             bool is_me = (r == me);
             const u8* rp = is_me ? send1 : recv + recv_off(par1, r, nr);
-            const u8* resid = resid_p != 0ull
-                                  ? reinterpret_cast<const u8*>(resid_p) + u64(row) * width * r_eb
-                                  : nullptr;
-            u8* out = reinterpret_cast<u8*>(out_p) + u64(row) * width * o_eb;
-            u8* save = save_p != 0ull ? reinterpret_cast<u8*>(save_p) + u64(row) * width * s_eb
-                                      : nullptr;
-            bool r_al = resid != nullptr && (reinterpret_cast<u64>(resid) & 15ull) == 0ull;
-            bool o_al = (reinterpret_cast<u64>(out) & 15ull) == 0ull;
-            bool s_al = save != nullptr && (reinterpret_cast<u64>(save) & 15ull) == 0ull;
-            float sq = 0.0f;
-            float4 cache[2][4];
-            u32 s_row = lr * width;
-#pragma unroll
-            for (u32 iter = 0u; iter < 2u; iter++) {
-                u32 col = (iter * 256u + threadIdx.x) << 4;
-                if (col < width) {
-                    float4 a0, a1, a2, a3;
-                    unpack_wire_16<W, LOCAL_BF16>(rp, s_row + col, is_me, a0, a1, a2, a3);
-                    if (resid != nullptr) {
-                        float4 r0, r1, r2, r3;
-                        load_any16(resid, col >> 4, r_bf16, r_al, r0, r1, r2, r3);
-                        cache[iter][0] = prim::add4(a0, r0);
-                        cache[iter][1] = prim::add4(a1, r1);
-                        cache[iter][2] = prim::add4(a2, r2);
-                        cache[iter][3] = prim::add4(a3, r3);
-                    } else {
-                        cache[iter][0] = a0;
-                        cache[iter][1] = a1;
-                        cache[iter][2] = a2;
-                        cache[iter][3] = a3;
-                    }
-                    if (save != nullptr) {
-                        store_any16(save, col >> 4, s_bf16, s_al, cache[iter][0], cache[iter][1],
-                                    cache[iter][2], cache[iter][3]);
-                    }
-                    sq += dot4_sq(cache[iter][0]) + dot4_sq(cache[iter][1]) +
-                          dot4_sq(cache[iter][2]) + dot4_sq(cache[iter][3]);
-                }
-            }
-            float inv = rsqrtf(block_sum_f32(sq, sm_red) / static_cast<float>(width) + eps);
-#pragma unroll
-            for (u32 iter = 0u; iter < 2u; iter++) {
-                u32 col = (iter * 256u + threadIdx.x) << 4;
-                if (col < width) {
-                    write_norm_16(cache[iter], weight, w_bf16, w_al, inv, out, o_bf16, o_al, col);
-                }
-            }
+            norm_row_two<W, LOCAL_BF16>(rp, is_me, ar_bf16, resid_p, weight, out_p, save_p,
+                                        r * chunk_rows + lr, lr, width, eps, w_bf16, w_al, r_bf16,
+                                        o_bf16, s_bf16, sm_red);
         }
     }
     finish_seq(blocks, state, seq1);

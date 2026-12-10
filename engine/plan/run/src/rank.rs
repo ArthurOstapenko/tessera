@@ -31,6 +31,7 @@ pub struct AddNorm {
     pub resid_bf16: bool,
     pub out_bf16: bool,
     pub save_bf16: bool,
+    pub ar_round_bf16: bool,
 }
 
 /// Parameters for a fused all-reduce and hyper-connection post-mix.

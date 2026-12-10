@@ -185,6 +185,9 @@ fn run_wait<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     Ok(false)
 }
 
+/// Outcome of launching one non-staged step.
+pub(super) type StepOutcome = (bool, Option<(usize, usize)>, bool);
+
 /// Runs one non-staged step with split-phase send/wait and AR fusion.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_step<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
@@ -199,7 +202,7 @@ pub(super) fn run_step<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     at: usize,
     i: usize,
     mut sums: Option<&mut (dyn Sum + 'static)>,
-) -> Result<(bool, Option<usize>, bool), Capture> {
+) -> Result<StepOutcome, Capture> {
     let (rel, _, step) = order[at];
     let bar = |ok: bool| if ok { runner.ctx.barrier() } else { Ok(()) };
     let sp = step.kernel.crosses()
@@ -207,7 +210,7 @@ pub(super) fn run_step<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
         || runner.resident[i]
         || split.wait_for(at).is_some();
     bar(waves.before(ordered, at, sp))?;
-    let mut fused_next: Option<usize> = None;
+    let mut fused_next: Option<(usize, usize)> = None;
     let mut wait_fused = false;
     if let Some(send_at) = split.wait_for(at)
         && let Some(grid) = sums.as_deref_mut()

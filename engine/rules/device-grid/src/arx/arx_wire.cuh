@@ -561,8 +561,8 @@ TESSERA_FN float4 norm4(float4 s, float4 w, float inv) {
 
 // Unpacks 16 elements from one gathered rank buffer.
 template <Wire W, bool LOCAL_BF16 = false>
-TESSERA_FN void unpack_wire_16(const u8* rp, u32 s_elem, bool is_me, float4& v0, float4& v1,
-                               float4& v2, float4& v3) {
+TESSERA_FN void unpack_wire_16(const u8* rp, u32 s_elem, bool is_me, bool ar_bf16, float4& v0,
+                               float4& v1, float4& v2, float4& v3) {
     if constexpr (W == Wire::Fp8) {
         prim::unpack_fp8_blk(load_fp8_blk(rp, s_elem >> 4, is_me), v0, v1, v2, v3);
     } else if constexpr (W == Wire::Bf16) {
@@ -579,19 +579,22 @@ TESSERA_FN void unpack_wire_16(const u8* rp, u32 s_elem, bool is_me, float4& v0,
         v2 = is_me ? reinterpret_cast<const float4*>(p)[2] : prim::load_fresh4(p + 8);
         v3 = is_me ? reinterpret_cast<const float4*>(p)[3] : prim::load_fresh4(p + 12);
     }
-    if constexpr (LOCAL_BF16 && W != Wire::Bf16) {
-        unpack_bf16x8(pack_bf16x8(v0, v1), v0, v1);
-        unpack_bf16x8(pack_bf16x8(v2, v3), v2, v3);
+    if constexpr (W != Wire::Bf16) {
+        if (LOCAL_BF16 || ar_bf16) {
+            unpack_bf16x8(pack_bf16x8(v0, v1), v0, v1);
+            unpack_bf16x8(pack_bf16x8(v2, v3), v2, v3);
+        }
     }
 }
 
 // Reduces 16 floats across ranks and adds the residual slice.
 template <Wire W, bool LOCAL_BF16 = false>
 TESSERA_FN void add_resid_16(const u8* mine, const u8* recv, u64 par, const u8* resid, bool r_bf16,
-                             bool r_al, u32 row_base, u32 col, u32 n, u32 me, u32 nr, float4 s[4]) {
+                             bool r_al, bool ar_bf16, u32 row_base, u32 col, u32 n, u32 me, u32 nr,
+                             float4 s[4]) {
     float4 a0, a1, a2, a3;
     sum_16<W>(mine, recv, par, row_base + col, n, me, nr, a0, a1, a2, a3);
-    if constexpr (LOCAL_BF16) {
+    if (LOCAL_BF16 || ar_bf16) {
         unpack_bf16x8(pack_bf16x8(a0, a1), a0, a1);
         unpack_bf16x8(pack_bf16x8(a2, a3), a2, a3);
     }
@@ -841,45 +844,37 @@ TESSERA_FN void reduce_ring3_store(const u8* own_rs,
         }
     } else {
         u32 v_lo = u32(lo >> 4), v_hi = u32(hi >> 4);
-        if constexpr (W == Wire::Bf16) {
-            for (u32 j = v_lo + tid; j < v_hi; j += stride) {
+        for (u32 j = v_lo + tid; j < v_hi; j += stride) {
+            if constexpr (W == Wire::Bf16) {
                 float4 a, b;
-                if (direct_self) {
-                    if constexpr (LOCAL_BF16) {
-                        unpack_bf16x8(reinterpret_cast<const uint4*>(own_ptr)[j], a, b);
-                    } else {
-                        a = reinterpret_cast<const float4*>(own_ptr)[u64(j) * 2ull];
-                        b = reinterpret_cast<const float4*>(own_ptr)[u64(j) * 2ull + 1ull];
-                    }
-                } else {
+                if (!direct_self) {
                     unpack_bf16x8(reinterpret_cast<const uint4*>(own_rs)[j], a, b);
+                } else if constexpr (LOCAL_BF16) {
+                    unpack_bf16x8(reinterpret_cast<const uint4*>(own_ptr)[j], a, b);
+                } else {
+                    const float4* sp = reinterpret_cast<const float4*>(own_ptr);
+                    a = sp[u64(j) * 2ull];
+                    b = sp[u64(j) * 2ull + 1ull];
                 }
                 float acc[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-                uint4 pkp = load_cv4(recv_pair + u64(j) * 16ull);
-                uint4 pkc = load_cv4(recv_cross + u64(j) * 16ull);
-                add_bf16x8(acc, pkp);
-                add_bf16x8(acc, pkc);
-                float4 lo4 = make_float4(acc[0], acc[1], acc[2], acc[3]);
-                float4 hi4 = make_float4(acc[4], acc[5], acc[6], acc[7]);
-                store_scatter_bf16<GATHER, LOCAL_BF16>(send1, dst, dst_me, j, direct_dst, lo4, hi4);
-            }
-        } else {
-            const float* rp = reinterpret_cast<const float*>(recv_pair);
-            const float* rc = reinterpret_cast<const float*>(recv_cross);
-            for (u32 j = v_lo + tid; j < v_hi; j += stride) {
+                add_bf16x8(acc, load_cv4(recv_pair + u64(j) * 16ull));
+                add_bf16x8(acc, load_cv4(recv_cross + u64(j) * 16ull));
+                store_scatter_bf16<GATHER, LOCAL_BF16>(
+                    send1, dst, dst_me, j, direct_dst,
+                    make_float4(acc[0], acc[1], acc[2], acc[3]),
+                    make_float4(acc[4], acc[5], acc[6], acc[7]));
+            } else {
                 float4 acc;
-                if (direct_self) {
-                    if constexpr (LOCAL_BF16) {
-                        acc = unpack_bf16x4(reinterpret_cast<const uint2*>(own_ptr)[j]);
-                    } else {
-                        acc = reinterpret_cast<const float4*>(own_ptr)[j];
-                    }
-                } else {
+                if (!direct_self) {
                     acc = reinterpret_cast<const float4*>(own_rs)[j];
+                } else if constexpr (LOCAL_BF16) {
+                    acc = unpack_bf16x4(reinterpret_cast<const uint2*>(own_ptr)[j]);
+                } else {
+                    acc = reinterpret_cast<const float4*>(own_ptr)[j];
                 }
-                float4 vp = prim::load_fresh4(rp + u64(j) * 4ull);
-                float4 vc = prim::load_fresh4(rc + u64(j) * 4ull);
-                acc = prim::add4(prim::add4(acc, vp), vc);
+                const float* rp = reinterpret_cast<const float*>(recv_pair) + u64(j) * 4ull;
+                const float* rc = reinterpret_cast<const float*>(recv_cross) + u64(j) * 4ull;
+                acc = prim::add4(prim::add4(acc, prim::load_fresh4(rp)), prim::load_fresh4(rc));
                 store_scatter_f32<GATHER, LOCAL_BF16>(send1, dst, dst_me, j, direct_dst, acc);
             }
         }
