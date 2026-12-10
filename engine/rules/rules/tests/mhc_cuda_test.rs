@@ -1,14 +1,13 @@
 //! Fused 4-stream mHC lowering and parity checks.
 
-use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::Graph;
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Device, Pins, Settings, lower};
+use tessera_rule_cases::testing::cuda::cuda_settings;
 use tessera_rules as _;
 use tessera_run::open;
-use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{mhc_block, mhc_cases, mhc_pre};
 use tessera_testkit::{cosine_f32, max_abs_diff};
 
@@ -68,10 +67,7 @@ fn mhc_block_lowers() {
 
 #[test]
 fn mhc_cuda_parity() {
-    let Some(s) = picked()
-        .filter(|&b| b == Backend::Cuda)
-        .and_then(|b| runs().into_iter().find(|s| s.gpu() == Some(b)))
-    else {
+    let Some(s) = cuda_settings() else {
         return;
     };
     for (bf16, form, mad, cos) in [

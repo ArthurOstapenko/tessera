@@ -1,21 +1,16 @@
 //! Plan-row knob scoping for `bf16_multi` SwiGLU and `gdn_ab`.
 
+use tessera_rule_cases::testing::cuda::cuda_host;
 use tessera_rule_cases::testing::scope;
 use tessera_rules as _;
 
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Device, Limits, Pins, Platform};
+use tessera_lower::{Device, Pins};
 use tessera_testkit::graphs::{GdnAb, Swiglu, gdn_ab, swiglu};
 
 #[test]
 fn rules_knob_scope() {
-    let mut lim = Limits::assumed();
-    (lim.group_bytes, lim.dynamic_group_bytes) = (48 * 1024, 99 * 1024);
-    let mut plat = Platform::assumed(lim);
-    (plat.backend, plat.arch, plat.name) = ("cuda".into(), "sm_121a".into(), "NVIDIA GB10".into());
-    (plat.units, plat.bandwidth) = (48, 273e9);
-    plat.row.as_mut().unwrap().bf16_tile = Some([16, 8, 16]);
-    let base = Device::default().on(plat);
+    let base = Device::default().on(cuda_host("sm_121a", "NVIDIA GB10", 99 * 1024, true, None));
     let (m, g) = (
         base.clone().pinned(Pins::all(BF16_FORM).outputs(F32_FORM)),
         base.pinned(

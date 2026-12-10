@@ -2,6 +2,7 @@
 
 use std::slice::from_ref;
 use tessera_codegen::Dialect;
+use tessera_fused as _;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{Hidden, Rows};
 use tessera_graph::{DType, Dim, Graph, PathSeg, TensorType};

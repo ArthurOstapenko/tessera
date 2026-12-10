@@ -1,5 +1,6 @@
 //! RMS mix rules with the table split over four ranks.
 
+use tessera_fused as _;
 use tessera_rules as _;
 
 use tessera_graph::DimName::{Experts, Hidden, Rows};

@@ -2,4 +2,9 @@
 
 pub(crate) use tessera_lower::plan_target;
 
+mod hadamard_scale;
+mod hc;
 mod kv_norm_scatter;
+mod resid_gate;
+mod rms_gather_mix;
+mod rms_scale_mix;

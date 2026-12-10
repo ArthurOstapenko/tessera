@@ -1,13 +1,13 @@
 //! CUDA parity tests for grouped MXFP8 MoE GEMM.
-use tessera_gpukit::backend::{Backend, picked};
+use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK};
 use tessera_graph::{Act, DType, Dim, EntryKind, Graph, Placement, Port, Role, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Device, Knobs, Pins, Recipe, Source, Weight, lower};
+use tessera_rule_cases::testing::cuda::cuda_runner;
 use tessera_rules as _;
 use tessera_run::open;
-use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::{Model, PathSeg};
 fn trace_grouped_moe(fused: bool, ep: bool, exps: u64, topk: u64, n: u64, k: u64) -> Graph {
@@ -43,18 +43,11 @@ fn trace_grouped_moe(fused: bool, ep: bool, exps: u64, topk: u64, n: u64, k: u64
 }
 #[test]
 fn grouped_mxfp8_cuda_parity() {
-    let Some(settings) = (picked() == Some(Backend::Cuda))
-        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)))
-        .flatten()
-    else {
+    let Some((settings, plat)) = cuda_runner() else {
         return;
     };
     let (exps, topk, n, rows) = (8usize, 4usize, 128usize, 64usize);
     let mxfp8 = named("mxfp8").unwrap();
-    let g0 = trace_grouped_moe(false, false, exps as u64, topk as u64, n as u64, 128);
-    let dev = Device::guess(&settings);
-    let probe = lower(&g0, 0, &[(Rows, rows as u64)], &dev).unwrap();
-    let plat = open(probe, &settings).unwrap().platform();
     let mut rng = Noise(0x910F_8A32);
     let id_vec: Vec<u32> = (0..rows * topk)
         .map(|i| ((i * 5 + i / 3) % exps) as u32)

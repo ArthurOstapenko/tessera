@@ -14,12 +14,13 @@ export CARGO_PROFILE_DEV_OPT_LEVEL=1
 export CARGO_PROFILE_TEST_DEBUG=0
 export CARGO_PROFILE_TEST_OPT_LEVEL=1
 
-common_filter='package(tessera-gpukit) | binary_id(tessera-engine::sampling_test) | binary_id(tessera-rules::cases_test) | binary_id(tessera-linear::cases_test)'
+common_filter='package(tessera-gpukit) | binary_id(tessera-engine::sampling_test) | binary_id(tessera-rules::cases_test) | binary_id(tessera-fused::cases_test) | binary_id(tessera-linear::cases_test)'
 
 set -- \
     -p tessera-gpukit \
     -p tessera-engine \
     -p tessera-rules \
+    -p tessera-fused \
     -p tessera-linear
 
 case "$backend" in

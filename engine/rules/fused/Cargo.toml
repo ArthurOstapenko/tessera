@@ -8,6 +8,7 @@ description = "DSL fused row kernels"
 
 [dependencies]
 tessera-codegen = { workspace = true }
+tessera-composites = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-kernels = { workspace = true }
 tessera-lower = { workspace = true }

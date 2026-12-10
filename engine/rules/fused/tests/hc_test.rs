@@ -1,5 +1,6 @@
 //! A hyper-connection plan bound to fewer rows at run time.
 
+use tessera_fused as _;
 use tessera_graph::DimName::Rows;
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::BF16_FORM;

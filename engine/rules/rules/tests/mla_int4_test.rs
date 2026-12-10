@@ -6,7 +6,8 @@ use tessera_graph::DimName::{Context, HeadDim, Heads, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, Graph, Mask, PathSeg, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM};
-use tessera_lower::{Backend, Device, Limits, LowerPlatform, Pins, Source, View, lower};
+use tessera_lower::{Backend, Device, Pins, Source, View, lower};
+use tessera_rule_cases::testing::cuda::cuda_sized;
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -109,11 +110,7 @@ fn run_pair(r: &mut dyn Run, br: &mut dyn Run, ins: &[Tensor]) -> (Vec<f32>, Vec
 
 #[test]
 fn mla_int4_dispatch() {
-    let mut lim = Limits::assumed();
-    (lim.lanes, lim.group_bytes, lim.group_threads, lim.compiler) = (32, 48 * 1024, 1024, true);
-    let mut pre = LowerPlatform::host(lim);
-    (pre.backend, pre.arch, pre.units, pre.bandwidth) = ("cuda".into(), "sm_90".into(), 48, 273e9);
-    pre.row.as_mut().unwrap().mxfp8_tile = None;
+    let mut pre = cuda_sized("sm_90", "", 48, 273e9, Some(false));
     let (g, a) = (mla_graph(32, 192, 576, false), (192, 16, "i", true, 0));
     let chk_d = |p| entry(&plan_mla(&g, Device::default().on(p), a));
     assert_eq!(chk_d(pre.clone()), Some("int4_v512"));

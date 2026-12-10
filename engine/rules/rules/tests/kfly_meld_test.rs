@@ -1,15 +1,13 @@
 //! Selection and CUDA parity tests for `cuda_kfly_meld`.
 
-use tessera_gpukit::backend::{Backend, picked};
-use tessera_gpukit::platform::Platform;
-use tessera_graph::{Bf16, DType, DimName::Rows, Graph, PathSeg};
+use tessera_graph::{DType, DimName::Rows, Graph, PathSeg};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Device, Limits, Pins, lower};
+use tessera_lower::{Device, Pins, lower};
+use tessera_rule_cases::testing::cuda::{cuda_host, cuda_runner};
 use tessera_rules as _;
 use tessera_run::open;
-use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
+use tessera_testkit::{Noise, cosine_f32, max_abs_diff, x_pair_of};
 use tessera_trace::{Dim, DimExpr, EntryKind, Model, Port, Role, TensorType};
 
 fn graph(meld_w: u64, tail: u64, l3: bool, sign: bool, dt: DType) -> Graph {
@@ -84,33 +82,13 @@ fn graph(meld_w: u64, tail: u64, l3: bool, sign: bool, dt: DType) -> Graph {
 }
 
 fn fill(sh: Vec<usize>, dt: DType, amp: f32, rng: &mut Noise) -> Tensor {
-    let v: Vec<f32> = (0..sh.iter().product::<usize>())
-        .map(|_| rng.draw() * amp)
-        .collect();
-    if dt == DType::Bf16 {
-        let mut bytes = Vec::with_capacity(v.len() * 2);
-        for x in v {
-            bytes.extend(Bf16::from(x).0.to_le_bytes());
-        }
-        Tensor::from_bytes(sh, DType::Bf16, &bytes)
-    } else {
-        Tensor::f32(sh, v)
-    }
+    let v = (0..sh.iter().product()).map(|_| rng.draw() * amp).collect();
+    x_pair_of(sh, v, dt == DType::Bf16).1
 }
 
 #[test]
 fn kfly_meld_select() {
-    let mut plat = Platform::host(Limits {
-        lanes: 32,
-        group_bytes: 48 * 1024,
-        dynamic_group_bytes: 99 * 1024,
-        group_threads: 1024,
-        compiler: true,
-        ..Limits::assumed()
-    });
-    plat.backend = "cuda".into();
-    plat.arch = "sm_120".into();
-    let dev = Device::default().on(plat);
+    let dev = Device::default().on(cuda_host("sm_120", "", 99 * 1024, false, None));
     for (l3, sg, mw, tl, ent) in [
         (false, false, 3072, 0, "cuda_kfly_meld_linear"),
         (false, false, 512, 64, "cuda_kfly_meld_linear"),
@@ -139,20 +117,9 @@ fn kfly_meld_select() {
 
 #[test]
 fn kfly_meld_parity() {
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+    let Some((settings, plat)) = cuda_runner() else {
         return;
     };
-    let probe = lower(
-        &graph(256, 0, false, false, DType::F32),
-        0,
-        &[(Rows, 2)],
-        &Device::guess(&settings),
-    )
-    .unwrap();
-    let plat = open(probe, &settings).unwrap().platform();
     let mut rng = Noise(9191);
     for &(rows, mw, tl, l3, sg, dt) in &[
         (6usize, 512u64, 64u64, false, false, DType::F32),

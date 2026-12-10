@@ -29,16 +29,11 @@ use tessera_tree_kda as _;
 
 mod bf16_multi;
 mod gdn_ab;
-mod hadamard_scale;
-mod hc;
 mod kda_ab;
 mod near_bf16;
 mod picked_bf16;
-mod resid_gate;
 mod resid_gate_norm;
 mod resid_gate_small;
-mod rms_gather_mix;
-mod rms_scale_mix;
 
 #[cfg(test)]
 mod bounds_test;
