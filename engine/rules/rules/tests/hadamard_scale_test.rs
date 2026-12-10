@@ -15,6 +15,9 @@ use tessera_testkit::graphs::floats;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Model, Role};
 
+/// FMA contraction of the scale skips one f32 rounding.
+const CONTRACT_ULPS: f32 = 4.0;
+
 fn mk(sh: &[usize], bias: f32, rng: &mut Noise) -> Tensor {
     let n = sh.iter().product();
     Tensor::f32(sh.to_vec(), (0..n).map(|_| bias + rng.draw()).collect())
@@ -57,9 +60,11 @@ fn hadamard_scale_parity() {
                 r.run(&[x.view()]).unwrap()
             };
             let (got, base) = (exec(fused), exec(unfused));
-            let gv = got[0].floats().unwrap();
+            let (gv, bv) = (got[0].floats().unwrap(), base[0].floats().unwrap());
             assert!(max_abs_diff(gv, want[0].floats().unwrap()) < tol);
-            assert_eq!(max_abs_diff(gv, base[0].floats().unwrap()), 0.0);
+            let peak = bv.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let diff = max_abs_diff(gv, bv);
+            assert!(diff <= CONTRACT_ULPS * f32::EPSILON * peak, "{diff:e}");
         }
     }
 }
