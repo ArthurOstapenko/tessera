@@ -871,7 +871,7 @@ pub(crate) fn hint_prefill_ple<P>(
 }
 
 /// Runs target prefill with taps, sampling finals when present.
-pub fn run_prefill_taps<P>(
+pub(crate) fn run_prefill_taps<P>(
     target: &mut dyn Hooks,
     rows: &[Row],
     packed: &[PackedSlice<P>],

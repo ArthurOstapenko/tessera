@@ -2617,7 +2617,6 @@ dependencies = [
  "tessera-run",
  "tessera-run-device",
  "tessera-speculate",
- "tessera-speculate-core",
  "tessera-testkit",
  "tessera-trace",
  "tessera-turns",

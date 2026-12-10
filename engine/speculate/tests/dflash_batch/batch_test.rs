@@ -306,7 +306,7 @@ fn warm_skips_tail_split() {
 /// A follower whose kept pool picks another slot fails.
 #[test]
 fn dflash_follower_slot_err() {
-    use tessera_speculate::dfly_host::SlotDraft;
+    use tessera_speculate::SlotDraft;
     let toy = Toy::new(toy_pair(2, 24, None), 24, (71, 73));
     let (res, _) = toy.with_batch(toy.target(), None, |batch| {
         batch.reuse();
@@ -324,7 +324,7 @@ fn dflash_follower_slot_err() {
 /// A cold follower under a warm rank 0 fails.
 #[test]
 fn dflash_follower_skip_err() {
-    use tessera_speculate::dfly_host::SlotDraft;
+    use tessera_speculate::SlotDraft;
     let toy = Toy::new(toy_pair(2, 24, None), 24, (71, 73));
     let (mut te, mut dr) = (toy.target(), toy.drafter());
     let mut follower = BatchDFlash::new(&mut te, &mut dr).unwrap();

@@ -2,22 +2,27 @@
 
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
-    EXACT_TAIL_SPLIT, Error, Hooks, Request, Row, SlotSnaps, TapsBuf, VerifyOut, drop_follower_row,
+    EXACT_TAIL_SPLIT, Error, Hooks, Request, Row, SlotSnaps, TapsBuf, VerifyOut,
 };
 use tessera_lower::Wants;
-use tessera_speculate::dfly_host::{
-    ActiveSeq, Admitted, At, BatchCore, DualCfg, Host, Launched, Packed, Prefill, Res, Round,
-    RoundDraft, RoundEnd, Slot, SlotDraft, Verified, admit_dual_queue, dual_ensure_pages,
-    dual_ensure_slot_pages, notify_kept, run_prefill_taps, taps_slice,
-};
-use tessera_speculate::{CostModel, DflyDrafter, SpecLen, dfly_ring_slack};
 use tessera_speculate_core::dfly::DflySeq;
+use tessera_speculate_core::follow::drop_follower_row;
 
-crate::metric_registry!(DFLY_METRICS = "dfly");
-crate::metric!(DFLY_ROUNDS in DFLY_METRICS = Counter "tessera:dfly_rounds_total", "DFly2 verify rounds.");
-crate::metric!(DFLY_DRAFTED in DFLY_METRICS = Counter "tessera:dfly_drafted_total", "DFly2 draft tokens proposed.");
-crate::metric!(DFLY_ACCEPTED in DFLY_METRICS = Counter "tessera:dfly_accepted_total", "DFly2 draft tokens accepted.");
-crate::metric!(DFLY_EMITTED in DFLY_METRICS = Counter "tessera:dfly_emitted_total", "DFly2 tokens emitted (accepted + bonus).");
+use crate::batch_dual::round::{
+    At, Host, Launched, Packed, Prefill, Res, Round, RoundDraft, RoundEnd, Slot, SlotDraft,
+};
+use crate::batch_dual::{
+    DualCfg, admit_kept_queue, dual_ensure_pages, dual_ensure_slot_pages, run_prefill_taps,
+    taps_slice,
+};
+use crate::batch_spec::{ActiveSeq, Admitted, BatchCore, Verified, notify_kept};
+use crate::{CostModel, DflyDrafter, SpecLen, dfly_ring_slack};
+
+tessera_engine_settings::declare_registry!(DFLY_METRICS = "dfly");
+tessera_engine_settings::declare_metric!(DFLY_ROUNDS in DFLY_METRICS = Counter "tessera:dfly_rounds_total", "DFly2 verify rounds.");
+tessera_engine_settings::declare_metric!(DFLY_DRAFTED in DFLY_METRICS = Counter "tessera:dfly_drafted_total", "DFly2 draft tokens proposed.");
+tessera_engine_settings::declare_metric!(DFLY_ACCEPTED in DFLY_METRICS = Counter "tessera:dfly_accepted_total", "DFly2 draft tokens accepted.");
+tessera_engine_settings::declare_metric!(DFLY_EMITTED in DFLY_METRICS = Counter "tessera:dfly_emitted_total", "DFly2 tokens emitted (accepted + bonus).");
 
 fn mrope_delta(req: &Request) -> i32 {
     let p_len = req.tokens.len() as u32;
@@ -147,17 +152,7 @@ impl<'a> SlotDraft<'a> for Dfly<'a> {
     }
 
     fn admit_local(r: &mut BatchDfly<'a>, busy: bool) -> Vec<Admitted> {
-        let (reuse, exact) = (r.reuse, Self::exact(r));
-        let rows = admit_dual_queue(&mut r.core, busy, reuse, |kept, tokens, limit| {
-            kept.admit_any(tokens, limit, (exact, 0))
-                .map(|a| (a.slot, a))
-        });
-        let mut out = Vec::with_capacity(rows.len());
-        for (mut item, adopt) in rows {
-            item.adopt = adopt;
-            out.push(item);
-        }
-        out
+        admit_kept_queue(&mut r.core, busy, r.reuse)
     }
 
     fn admit(r: &mut BatchDfly<'a>, admitted: Vec<Admitted>, follower: bool) -> Res<()> {

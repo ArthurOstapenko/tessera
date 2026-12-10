@@ -16,7 +16,6 @@ use tessera_lower::{Cache, Device, PEEK};
 use tessera_run::{Run, open};
 use tessera_run_device as _;
 
-mod batch_dfly;
 mod model;
 mod owned;
 mod pick;
@@ -38,7 +37,6 @@ mod target;
 mod target_test;
 pub mod testing;
 
-pub use batch_dfly::BatchDfly;
 pub use guide::{
     Allowed, Edit, FEW, Fault, Guide, Move, Penalties, Prefix, Program, Scoped, Stacked, Term,
 };
@@ -57,7 +55,7 @@ pub use tessera_engine_hooks::{
     PleConfig, PleRowFormat, PleShard, PleStore, PleTable, TrellisScales,
 };
 pub use tessera_speculate::{
-    BatchDFlash, BatchMtp, CostModel, DflyDrafter, DflySpeculate, Drafter, DualSelector,
+    BatchDFlash, BatchDfly, BatchMtp, CostModel, DflyDrafter, DflySpeculate, Drafter, DualSelector,
     DualSpeculate, ModeTokens, MtpDrafter, MtpSpeculate, SpecLen, SpecStats, Speculate,
 };
 

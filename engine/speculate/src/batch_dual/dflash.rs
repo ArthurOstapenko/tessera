@@ -4,7 +4,7 @@ use super::round::{
     At, Host, Launched, Packed, Prefill, Res, Round, RoundDraft, RoundEnd, Slot, SlotDraft,
 };
 use super::{
-    ChunkTaps, DualCfg, admit_dual_queue, alloc_batch_drafts, initial_dflash_base,
+    ChunkTaps, DualCfg, admit_kept_queue, alloc_batch_drafts, initial_dflash_base,
     run_dflash_chunks, run_prefill_taps, taps_slice,
 };
 use crate::batch_spec::{ActiveSeq, Admitted, BatchCore, Verified, notify_kept};
@@ -14,9 +14,10 @@ use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
     EXACT_TAIL_SPLIT, Error, GumbelKey, Hooks, Request, Row, SlotSnaps, TapsBuf, TapsIn, VerifyOut,
-    VerifyRows, drop_follower_row,
+    VerifyRows,
 };
 use tessera_models::dflash_ttt::TttState;
+use tessera_speculate_core::follow::drop_follower_row;
 use tessera_speculate_core::guided::GuidedSeq;
 use tessera_speculate_draft::{Drafter, TapJob};
 
@@ -449,16 +450,7 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
     }
 
     fn admit_local(r: &mut Round<'a, Self>, busy: bool) -> Vec<Admitted> {
-        let (reuse, exact) = (r.reuse, r.exact_reuse());
-        let rows = admit_dual_queue(&mut r.core, busy, reuse, |kept, tokens, limit| {
-            kept.admit_any(tokens, limit, (exact, 0))
-                .map(|a| (a.slot, a))
-        });
-        let mut out = Vec::with_capacity(rows.len());
-        for (item, adopt) in rows {
-            out.push(Admitted { adopt, ..item });
-        }
-        out
+        admit_kept_queue(&mut r.core, busy, r.reuse)
     }
 
     fn admit(r: &mut Round<'a, Self>, admitted: Vec<Admitted>, follower: bool) -> Res<()> {

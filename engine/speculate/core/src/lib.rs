@@ -10,6 +10,7 @@ pub mod dfly;
 pub mod draft_vocab;
 #[cfg(test)]
 mod draft_vocab_test;
+pub mod follow;
 pub mod guided;
 #[cfg(test)]
 mod guided_test;

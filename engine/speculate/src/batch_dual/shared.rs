@@ -126,7 +126,7 @@ fn sync_kept_copies(
     })
 }
 
-pub fn dual_ensure_pages(
+pub(crate) fn dual_ensure_pages(
     core: &mut BatchCore<'_>,
     peer: &mut impl KeptPeer,
     rows: &[Row],
@@ -141,7 +141,7 @@ pub fn dual_ensure_pages(
     })
 }
 
-pub fn dual_ensure_slot_pages(
+pub(crate) fn dual_ensure_slot_pages(
     core: &mut BatchCore<'_>,
     peer: &mut impl KeptPeer,
     slot: u32,
@@ -159,7 +159,7 @@ pub fn dual_ensure_slot_pages(
     })
 }
 
-pub fn taps_slice(buf: &TapsBuf, row_off: usize, rows: usize, width: usize) -> TapsIn<'_> {
+pub(crate) fn taps_slice(buf: &TapsBuf, row_off: usize, rows: usize, width: usize) -> TapsIn<'_> {
     match buf {
         TapsBuf::Device { addr, .. } => TapsIn::Device {
             addr: *addr + (row_off * width * 4) as u64,
@@ -175,7 +175,7 @@ pub(crate) fn init_adaptive(sl: &SpecLen, moe: Option<(usize, usize)>) -> BatchA
     BatchAdaptive::new(sl.max_k(), (c.base_ms, c.per_row_ms, c.draft_round_ms), moe)
 }
 
-pub fn admit_dual_queue<T: Default>(
+pub(crate) fn admit_dual_queue<T: Default>(
     core: &mut BatchCore<'_>,
     already_busy: bool,
     reuse: bool,
@@ -201,6 +201,20 @@ pub fn admit_dual_queue<T: Default>(
             break;
         };
         out.push((core.pop_admitted(0, slot, ExactAdopt::plain(slot, 0)), meta));
+    }
+    out
+}
+
+/// Admits waiting requests with their kept adopts.
+pub(crate) fn admit_kept_queue(core: &mut BatchCore<'_>, busy: bool, reuse: bool) -> Vec<Admitted> {
+    let exact = reuse && core.target.exact_tail_reusable();
+    let rows = admit_dual_queue(core, busy, reuse, |kept, tokens, limit| {
+        kept.admit_any(tokens, limit, (exact, 0))
+            .map(|a| (a.slot, a))
+    });
+    let mut out = Vec::with_capacity(rows.len());
+    for (item, adopt) in rows {
+        out.push(Admitted { adopt, ..item });
     }
     out
 }

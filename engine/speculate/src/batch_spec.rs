@@ -11,12 +11,12 @@ use std::collections::VecDeque;
 use tessera_engine_hooks::sample::{Sampler, commit_tokens};
 use tessera_engine_hooks::{
     EXACT_TAIL_SPLIT, Error, Event, ExactAdopt, Hooks, Kept, Pick, Reason, Request, Row, Sink,
-    SlotSnaps, TapsBuf, TapsIn, TokenLogprob, coalesce_len, prompt_tail_split, replay_mtp_admit,
-    split_len,
+    SlotSnaps, TapsBuf, TapsIn, TokenLogprob, coalesce_len, prompt_tail_split, split_len,
 };
 use tessera_engine_settings::metrics::LoadGauge;
 use tessera_lower::Wants;
 use tessera_models::dflash_ttt::TttState;
+use tessera_speculate_core::follow::replay_mtp_admit;
 use tessera_speculate_core::guided::GuidedSeq;
 use tessera_speculate_core::spec_len::LoadDepth;
 use tessera_speculate_draft::MtpDrafter;
@@ -40,7 +40,7 @@ mod tuned_test;
 mod verified;
 mod wire;
 use preempt::{PausedActive, PausedPrefill};
-pub use tessera_engine_hooks::notify_kept;
+pub(crate) use tessera_engine_hooks::notify_kept;
 pub use verified::{KeepRule, Verified};
 
 /// Boundary checkpoints and peak rows of a kept tail.
