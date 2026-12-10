@@ -10,12 +10,11 @@ use super::{
 use crate::batch_spec::{ActiveSeq, Admitted, BatchCore, Verified, notify_kept};
 use crate::spec_len::{BatchSkip, CostModel, DraftAction, SkipEvent, SpecLen, StepTiming};
 use crate::suffix::SuffixState;
-use std::collections::VecDeque;
 use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
-    EXACT_TAIL_SPLIT, Error, ExactAdopt, GumbelKey, Hooks, Request, Row, SlotSnaps, TapsBuf,
-    TapsIn, VerifyOut, VerifyRows, drop_follower_row,
+    EXACT_TAIL_SPLIT, Error, GumbelKey, Hooks, Request, Row, SlotSnaps, TapsBuf, TapsIn, VerifyOut,
+    VerifyRows, drop_follower_row,
 };
 use tessera_models::dflash_ttt::TttState;
 use tessera_speculate_core::guided::GuidedSeq;
@@ -129,7 +128,6 @@ pub struct DFlash<'a> {
     draft_ctx: usize,
     block: usize,
     snaps: SlotSnaps,
-    admitted_skips: VecDeque<ExactAdopt>,
 }
 
 /// Multi-slot continuous-batching DFlash decoder.
@@ -457,9 +455,8 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
                 .map(|a| (a.slot, a))
         });
         let mut out = Vec::with_capacity(rows.len());
-        for (item, skip) in rows {
-            r.draft.admitted_skips.push_back(skip);
-            out.push(item);
+        for (item, adopt) in rows {
+            out.push(Admitted { adopt, ..item });
         }
         out
     }
@@ -535,7 +532,6 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             draft_ctx,
             block,
             snaps: SlotSnaps::new(slots),
-            admitted_skips: VecDeque::new(),
         };
         Ok((core, cfg, draft))
     }
@@ -635,9 +631,9 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
     ) -> Res<Option<Prefill<DFlashPre>>> {
         let Admitted {
             slot,
+            adopt: told,
             mut request,
             mut sink,
-            ..
         } = item;
         let limit = if r.core.target.has_slot_visual(slot) {
             0
@@ -645,21 +641,20 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             usize::from(r.reuse) * request.tokens.len().saturating_sub(1)
         };
         let exact = r.exact_reuse();
-        let adopt = if let Some(kept) = r.core.kept.as_mut().filter(|_| follower) {
+        let adopt = if !follower {
+            told
+        } else if let Some(kept) = r.core.kept.as_mut() {
             let adopt = kept
                 .admit_any(&request.tokens, limit, (exact, 0))
                 .ok_or(Error::RowPlace)?;
-            if adopt.slot != slot {
+            if (adopt.slot, adopt.skip) != (slot, told.skip) {
                 return Err(drop_follower_row(kept, &mut *r.core.target, adopt.slot));
             }
             adopt
-        } else if follower {
-            ExactAdopt::plain(slot, 0)
+        } else if told.skip == 0 {
+            told
         } else {
-            r.draft
-                .admitted_skips
-                .pop_front()
-                .unwrap_or_else(|| ExactAdopt::plain(slot, 0))
+            return Err(Error::RowPlace);
         };
         let tokens = &request.tokens;
         let skip = r.core.restore_store(slot, &tokens[..limit], adopt.skip)?;
