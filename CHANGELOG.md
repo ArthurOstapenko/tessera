@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.6.10](https://github.com/kindlingai/tessera/compare/v0.6.9...v0.6.10) (2026-12-10)
+
+
+### Features
+
+* **arx,shard:** expose arx_sum rail thresholds and shard:min_gather_elems knobs ([#2774](https://github.com/kindlingai/tessera/issues/2774)) ([445e0d2](https://github.com/kindlingai/tessera/commit/445e0d2160c7529538bb55c5ce302782574efc4e))
+* **cuda-head:** expose default-preserving evict knob for cuda_trellis_multi ([#2789](https://github.com/kindlingai/tessera/issues/2789)) ([5df8f61](https://github.com/kindlingai/tessera/commit/5df8f61effea8e358e8fdafc96a288897c4f293b))
+* **cuda-rocm-trellis:** expose default-preserving evict knob for trellis MoE decode ([#2770](https://github.com/kindlingai/tessera/issues/2770)) ([1dcaae1](https://github.com/kindlingai/tessera/commit/1dcaae13040a2e13d85abaa78c0a74d741293b29))
+* **device-linear:** add evict knob to fast_gemv_bf16 ([#2783](https://github.com/kindlingai/tessera/issues/2783)) ([5a8f8ac](https://github.com/kindlingai/tessera/commit/5a8f8ac20b192064e38752aeb9096b78a6091f04))
+
+
+### Bug Fixes
+
+* **cuda-dflash:** match refine norm across f32 residual narrowing ([#2787](https://github.com/kindlingai/tessera/issues/2787)) ([83d4470](https://github.com/kindlingai/tessera/commit/83d4470aadd6da5d15efdf7ee9d0246843ee8f54))
+* **device-linear:** add bf16 k%128 GEMV tail, fix x_bf16 cost, and guard bf16 intermediates ([#2772](https://github.com/kindlingai/tessera/issues/2772)) ([f65a061](https://github.com/kindlingai/tessera/commit/f65a0618226496bdd5880796a19a0b28814a2c05))
+* **engine:** fail DFly follower admit on slot mismatch ([#2771](https://github.com/kindlingai/tessera/issues/2771)) ([ce78c74](https://github.com/kindlingai/tessera/commit/ce78c745b147c1217211a1c41c35f867cd39d268))
+* **engine:** fall back to plain own_rows when owned_attn declines ([#2773](https://github.com/kindlingai/tessera/issues/2773)) ([9e83e85](https://github.com/kindlingai/tessera/commit/9e83e854d174069f6a9e26ce9a64c678d528e22f))
+* **speculate:** end solo mode when a paused answer resumes ([#2784](https://github.com/kindlingai/tessera/issues/2784)) ([a8283c8](https://github.com/kindlingai/tessera/commit/a8283c82e083ed8e4f9f9795517124bc3efebea3))
+* **speculate:** fail DFlash follower admit on slot mismatch ([#2777](https://github.com/kindlingai/tessera/issues/2777)) ([6c8af3a](https://github.com/kindlingai/tessera/commit/6c8af3ab1ec1966c988dfe8a1d076bc7338a0ce7))
+* **speculate:** report when a drafter has no prefix reuse ([#2782](https://github.com/kindlingai/tessera/issues/2782)) ([485d9f6](https://github.com/kindlingai/tessera/commit/485d9f6c261fec05a9e4a6fbd34d0ead497e2a73))
+
+
+### Performance
+
+* **cuda-attention:** pipeline FP8 KV staging in mla64 attend with cp.async ([#2775](https://github.com/kindlingai/tessera/issues/2775)) ([d278d8f](https://github.com/kindlingai/tessera/commit/d278d8f87abbc80bd6940ac6e9435c41ae17e715))
+* **intel-linear:** fold MXFP8 scales, double-buffer XMX tiles, and add low-M split-K for intel_mm ([#2767](https://github.com/kindlingai/tessera/issues/2767)) ([7f18a76](https://github.com/kindlingai/tessera/commit/7f18a76742e651d4d7fd7c74cc0030dce7844437))
+* **lower:** fold a symmetric clamp into the map's multiply ([#2778](https://github.com/kindlingai/tessera/issues/2778)) ([a7cb401](https://github.com/kindlingai/tessera/commit/a7cb401ae5d72a1cbe245cf14a7ca460596ca493))
+* **rope:** read a sliced Q/K source in place in NormRope ([#2779](https://github.com/kindlingai/tessera/issues/2779)) ([72fd0d0](https://github.com/kindlingai/tessera/commit/72fd0d08049c6820c3b3b4fea72578e838e12730))
+
 ## [0.6.9](https://github.com/kindlingai/tessera/compare/v0.6.8...v0.6.9) (2026-12-10)
 
 
