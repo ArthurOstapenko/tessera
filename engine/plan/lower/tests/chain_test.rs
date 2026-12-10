@@ -553,3 +553,90 @@ fn gpu_skips_lacked_rules() {
     let _ = select(&g, 0, &[(Rows, 8)], &metal);
     assert!(PROBES.load(Ordering::Relaxed) > 0);
 }
+
+/// `silu(min(x, 7)) * clamp(up, lo, 7)`. `shared` also outputs the clamp.
+fn clamp_graph(min_first: bool, lo: f32, shared: bool) -> (Graph, [NodeId; 2]) {
+    let mut graph = Graph::new(vec![Dim::bounded(Rows, 8)]);
+    let x_ty = f32_ty(vec![Rows.into(), 128u64.into()]);
+    let g = &mut graph;
+    let x = push(g, Op::Input { entry: 0, port: 0 }, vec![], x_ty.clone());
+    let up = push(g, Op::Input { entry: 0, port: 1 }, vec![], x_ty.clone());
+    let capped = push(g, row(Stage::Min(7.0)), vec![x], x_ty.clone());
+    let act = push(g, row(Stage::Act(Act::Silu)), vec![capped], x_ty.clone());
+    let (a, b) = (Stage::Min(7.0), Stage::Max(lo));
+    let (first, second) = if min_first { (a, b) } else { (b, a) };
+    let hi = push(g, row(first), vec![up], x_ty.clone());
+    let held = push(g, row(second), vec![hi], x_ty.clone());
+    let out = push(g, row(Stage::Mul), vec![act, held], x_ty.clone());
+    let port = || Port {
+        role: Role::Tokens,
+        ty: x_ty.clone(),
+    };
+    g.entries.push(Entry {
+        kind: EntryKind::Step,
+        inputs: vec![port(), port()],
+        outputs: [out, held][..1 + usize::from(shared)]
+            .iter()
+            .map(|&node| Output {
+                role: Role::Logits,
+                node,
+            })
+            .collect(),
+    });
+    (graph, [x, up])
+}
+
+fn clamp_chain(min_first: bool, lo: f32, shared: bool) -> (Chain, Vec<tessera_lower::T>) {
+    let (g, ins) = clamp_graph(min_first, lo, shared);
+    let dev = Device::default();
+    let parts = dev.division();
+    let r = [(Rows, 1)];
+    let tree = Tree::upto(&g, 0, Wants::ALL, &r, &[], &dev.pins, dev.kept, &parts, 0).unwrap();
+    let chain: Chain = tree.site(tree.outputs[0].0).expect("chain matches");
+    (chain, ins.iter().map(|n| tree.of(*n).unwrap()).collect())
+}
+
+#[test]
+fn chain_folds_clamp() {
+    let (chain, ins) = clamp_chain(true, -7.0, false);
+    let want = [
+        MapStage::Min(7.0),
+        MapStage::Act(Act::Silu),
+        MapStage::MulClamp(7.0),
+    ];
+    assert_eq!(chain.stages, want);
+    assert_eq!(chain.reads, ins);
+}
+
+#[test]
+fn chain_skips_unsafe_clamp() {
+    // Max-first, near-bound and shared clamps must not fold.
+    let near = (-7.0f32).next_down();
+    for (min_first, lo, shared) in [
+        (false, -7.0, false),
+        (true, near, false),
+        (true, -7.0, true),
+    ] {
+        let (chain, _) = clamp_chain(min_first, lo, shared);
+        assert!(!chain.stages.contains(&MapStage::MulClamp(7.0)));
+    }
+}
+
+#[test]
+fn mul_clamp_bits() {
+    use tessera_codegen::stage::{Row as RowCall, apply};
+    let c = 10.0f32;
+    let (nan, inf) = (f32::NAN, f32::INFINITY);
+    let e = [nan, inf, -inf, c, -c, 0.0, -0.0, 9.5, -11.0, 1e30];
+    let pairs = e.iter().flat_map(|g| e.iter().map(move |u| (*g, *u)));
+    let (gate, up): (Vec<f32>, Vec<f32>) = pairs.unzip();
+    let mut fused = gate.clone();
+    apply(RowCall::MulClamp, &mut fused, &up, c);
+    let mut held = up.clone();
+    apply(RowCall::Min, &mut held, &[], c);
+    apply(RowCall::Max, &mut held, &[], -c);
+    let mut split = gate.clone();
+    apply(RowCall::Mul, &mut split, &held, 0.0);
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&fused), bits(&split));
+}
