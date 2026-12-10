@@ -20,10 +20,8 @@ fn calib_cuda_entries() {
     }
     for p in ["pbf16_gemm", "pbf16_gemm_bm64", "pbf16_gu", "pbf16_gu_bm64"] {
         for o in ["bf16", "f32"] {
-            assert!(
-                src.contains(&format!("{p}_bf16_{o}")),
-                "missing {p}_bf16_{o}"
-            );
+            let entry = format!("{p}_bf16_{o}");
+            assert!(src.contains(&entry), "missing {entry}");
         }
     }
 }
@@ -65,10 +63,7 @@ fn calib_syrk_accuracy() {
                     for lc in 0..tile {
                         let got = acc1[base + lr * tile + lc];
                         let want = ref64[(br * tile + lr) * dim + (bc * tile + lc)];
-                        assert!(
-                            (got - want).abs() < 1e-4,
-                            "e={e} ({br},{bc}) {got} vs {want}"
-                        );
+                        assert!((got - want).abs() < 1e-4, "e={e} ({br},{bc}) {got} {want}");
                     }
                 }
                 tidx += 1;
@@ -138,11 +133,8 @@ fn picked_bf16_knobs() {
     for (rows, hit) in [("65..256", true), ("1..64,chip=sm_120", false)] {
         let sp = format!("picked_bf16:min_rows_per_expert=1,rows={rows}");
         let t = build_tree(&plain, 16, "sm_120", &[&sp]);
-        assert_eq!(
-            propose_picked_bf16(&t, t.outputs[0].0).is_some(),
-            hit,
-            "{sp}"
-        );
+        let matched = propose_picked_bf16(&t, t.outputs[0].0).is_some();
+        assert_eq!(matched, hit, "{sp}");
     }
 
     // Density BM threshold and explicit BM with scoped qualifiers.

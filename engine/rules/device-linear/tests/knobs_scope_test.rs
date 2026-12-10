@@ -83,10 +83,8 @@ fn gemv_scope() {
         let c = Case(gr, pin, "fast_gemv", nm);
         let sp =
             format!("{nm}:warps=4,rows=1..1,chip=sm_120;{nm}:min_blocks=2,rows=1..1,chip=sm_120");
-        assert_ne!(
-            c.info(&h, cs[0], "").1,
-            c.check(&h, &m, cs, &sp, &format!("#define {blk} 2"))
-        );
+        let tuned = c.check(&h, &m, cs, &sp, &format!("#define {blk} 2"));
+        assert_ne!(c.info(&h, cs[0], "").1, tuned);
     }
     let ent = |r, a, bw, sp: &str| {
         let p = lower(&g, 0, &[(Rows, r)], &dev(a, bw, "bf16", "fast_gemv", sp)).unwrap();

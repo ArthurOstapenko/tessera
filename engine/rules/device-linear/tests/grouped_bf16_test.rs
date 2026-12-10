@@ -56,20 +56,12 @@ fn rows_bounds_lowering() {
     let cuda = cuda_plat("sm_120", 170, 1792e9, 99 * 1024);
     let g = moe_graph(false, OUT, 2048);
     let dev = picked_dev(cuda.clone(), [BF16_FORM; 3], &[]);
-    assert_eq!(plan_entry(&lower(&g, 0, &[(Rows, 1)], &dev).unwrap()), None);
-    assert_eq!(
-        plan_entry(&lower(&g, 0, &[(Rows, 2048)], &dev).unwrap()),
-        Some("pbf16_gemm_bf16_bf16")
-    );
-    let bm64 = picked_dev(
-        cuda,
-        [BF16_FORM, F32_FORM, F32_FORM],
-        &["picked_bf16:bm=64"],
-    );
-    assert_eq!(
-        plan_entry(&lower(&g, 0, &[(Rows, 2048)], &bm64).unwrap()),
-        Some("pbf16_gemm_bm64_f32_f32")
-    );
+    let entry = |d: &Device, rows| plan_entry(&lower(&g, 0, &[(Rows, rows)], d).unwrap());
+    assert_eq!(entry(&dev, 1), None);
+    assert_eq!(entry(&dev, 2048), Some("pbf16_gemm_bf16_bf16"));
+    let forms = [BF16_FORM, F32_FORM, F32_FORM];
+    let bm64 = picked_dev(cuda, forms, &["picked_bf16:bm=64"]);
+    assert_eq!(entry(&bm64, 2048), Some("pbf16_gemm_bm64_f32_f32"));
 }
 #[test]
 fn bm64_gpu_parity() {

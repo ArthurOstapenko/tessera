@@ -255,17 +255,12 @@ fn cuda_mxfp8_mx8_k2304() {
             let dev = Device::default().on(platform.clone()).pinned(pins);
             let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
             let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-            assert!(
-                names.iter().any(|n| n.starts_with("fast_mm_mxfp8_mx8")),
-                "expected mx8 kernel, got {names:?}"
-            );
+            let mx8 = names.iter().any(|n| n.starts_with("fast_mm_mxfp8_mx8"));
+            assert!(mx8, "expected mx8 kernel, got {names:?}");
             let ins = epi_ins(m, n, k, 0, false, &mut rng);
             let w = floats_weight(form, vec![n as usize, k as usize], 0.5, &mut rng);
             let (cos, _) = parity(&settings, plan, &g, &[w], &ins, false);
-            assert!(
-                cos >= 0.995,
-                "mxfp8 mx8 {m}x{n}x{k} x_mx8={use_x_mx8}: cos={cos}"
-            );
+            assert!(cos >= 0.995, "{m}x{n}x{k} x_mx8={use_x_mx8}: cos={cos}");
         }
         // Vectorized mx8 epilogue parity (direct and split-K reduce).
         const MX8_E: &str = "tessera_mm_mxfp8_mx8";
@@ -299,23 +294,18 @@ fn cuda_mxfp8_mx8_k2304() {
                 let Source::Fixed { text, .. } = epi_step.kernel.source() else {
                     unreachable!();
                 };
-                assert!(
-                    text.0.iter().any(|src| src.contains("#define O_MXFP8")),
-                    "expected O_MXFP8 define in {want_epi}"
-                );
+                let o_mx8 = text.0.iter().any(|src| src.contains("#define O_MXFP8"));
+                assert!(o_mx8, "expected O_MXFP8 define in {want_epi}");
             }
-            let launches = epi_step.kernel.launches(epi_step);
-            assert!(
-                launches[0].args.contains(&Arg::value(&(mode as u32))),
-                "expected mode={mode} on {want_epi}"
+            let (ls, mode_arg) = (
+                epi_step.kernel.launches(epi_step),
+                Arg::value(&(mode as u32)),
             );
+            assert!(ls[0].args.contains(&mode_arg), "mode={mode} {want_epi}");
             let ins = epi_ins(m, n, k, mode, false, &mut rng);
             let w = floats_weight(form, vec![n as usize, k as usize], 0.5, &mut rng);
             let (cos, _) = parity(&settings, plan, &g, &[w], &ins, y_bf16);
-            assert!(
-                cos >= 0.995,
-                "mxfp8 mx8 epi {m}x{n}x{k} mode={mode} y_bf16={y_bf16}"
-            );
+            assert!(cos >= 0.995, "{m}x{n}x{k} mode={mode} y_bf16={y_bf16}");
         }
         // Native 64x64 k=2304 direct and wide split-K parity.
         const R64_R: &str = "fast_mm_mx8_r64";
@@ -338,16 +328,14 @@ fn cuda_mxfp8_mx8_k2304() {
                 .favoring(rule);
             let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
             let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-            assert!(
-                (plan.steps.iter()).any(|s| s.kernel.source().entry() == want_entry),
-                "expected {want_entry} for {m}x{n}x{k} rule={rule}, got {names:?}"
-            );
+            let hit = (plan.steps.iter()).any(|s| s.kernel.source().entry() == want_entry);
+            assert!(hit, "{want_entry} {m}x{n}x{k} {rule}: {names:?}");
             let ins = epi_ins(m, n, k, mode, x_bf16, &mut rng);
             let w = floats_weight(form, vec![n as usize, k as usize], 0.5, &mut rng);
             let (cos, _) = parity(&settings, plan, &base_g, &[w], &ins, y_bf16);
             assert!(
                 cos >= 0.995,
-                "mxfp8 r64_mx8 {m}x{n}x{k} mode={mode} x_bf16={x_bf16} y_bf16={y_bf16}"
+                "{m}x{n}x{k} mode={mode} x={x_bf16} y={y_bf16}"
             );
         }
     }
@@ -398,10 +386,7 @@ fn cuda_mxfp8_multi_k2304() {
             }
             let ins = [same(vec![cm as usize, k as usize], 0.5, &mut rng)];
             let (cos, _) = parity(&settings, live_plan, &g, &weights, &ins, y_bf16);
-            assert!(
-                cos >= 0.995,
-                "mxfp8 multi sk m={cm} y_bf16={y_bf16}: cos={cos}"
-            );
+            assert!(cos >= 0.995, "multi m={cm} y_bf16={y_bf16}: cos={cos}");
         }
     }
 }
@@ -484,10 +469,8 @@ fn mxfp8_wide_sm_split() {
     let dev = Device::default().on(rtx5090).pinned(Pins::all(form));
     let plan = lower(&g, 0, &[(Rows, 48)], &dev.favoring("fast_mm")).unwrap();
     let mm = plan.steps.iter().find(|s| s.kernel.source().entry() == R64);
-    assert!(
-        mm.expect("r64 step").reads.len() < 4,
-        "r64 has no bias pointer"
-    );
+    let r64 = mm.expect("r64 step");
+    assert!(r64.reads.len() < 4, "r64 has no bias pointer");
 }
 #[test]
 fn mxfp8_multi_siblings() {
@@ -514,10 +497,8 @@ fn mxfp8_multi_siblings() {
     assert!(names.contains(&"fast_mm_mxfp8_prep"), "{names:?}");
     let s4_mx8 = find_multi(&p4_mx8).expect("mx8-4");
     assert_eq!(s4_mx8.kernel.sizes(), vec![16, 512 + 640 + 1024, 2560]);
-    assert_eq!(
-        s4_mx8.kernel.source().entry(),
-        "tessera_mm_mxfp8_r64_mx8_m3"
-    );
+    let m3 = "tessera_mm_mxfp8_r64_mx8_m3";
+    assert_eq!(s4_mx8.kernel.source().entry(), m3);
     // Odd chunk splits select k256 multi and static smem.
     assert_eq!(s4_mx8.kernel.needs().group_bytes, 0);
     assert_eq!(s4_mx8.kernel.needs().dynamic_shared, 50_688);
@@ -535,10 +516,8 @@ fn mxfp8_multi_siblings() {
     }
     let early = build(k, &[1024, 768, 1280], Some(1), false);
     let pe = lower(&early, 0, &[(Rows, m)], &dev).unwrap();
-    assert_eq!(
-        find_multi(&pe).unwrap().kernel.sizes(),
-        vec![8, 1024 + 1280, 2304]
-    );
+    let pe_multi = find_multi(&pe).unwrap();
+    assert_eq!(pe_multi.kernel.sizes(), vec![8, 1024 + 1280, 2304]);
     let fused = build(k, &[1024, 1280], None, true);
     assert!(find_multi(&lower(&fused, 0, &[(Rows, m)], &dev).unwrap()).is_none());
 }

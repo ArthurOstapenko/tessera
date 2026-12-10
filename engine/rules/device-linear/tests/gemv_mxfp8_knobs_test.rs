@@ -47,29 +47,16 @@ fn mxfp8_knobs_lower() {
     };
     let p_def = gemv(&g_wide, &dev, "tessera_gemv_mxfp8", grid(3072 / 8, 256));
     for name in ["WARPS", "PREFETCH", "LOAD", "UNROLL"] {
-        assert!(
-            !p_def.contains(&format!("GEMV_MXFP8_{name}")),
-            "got: {p_def}"
-        );
+        assert!(!p_def.contains(&format!("GEMV_MXFP8_{name}")), "{p_def}");
     }
-    for spec in [
-        "warps=4",
-        "narrow_max_n=1024",
-        "narrow_warps=2",
-        "prefetch=0",
-        "load_hint=1",
-        "unroll=4",
-        "min_blocks=4",
-    ] {
+    let specs = "warps=4 narrow_max_n=1024 narrow_warps=2 prefetch=0 load_hint=1 unroll=4";
+    for spec in specs.split(' ').chain(["min_blocks=4"]) {
         dev.knobs.parse(&format!("fast_gemv_mxfp8:{spec}")).unwrap();
     }
     let w4 = "tessera_gemv_mxfp8_w4_f32_f32";
     let pw = gemv(&g_wide, &dev, w4, grid(3072 / 4, 128));
     for kv in ["WARPS 4", "PREFETCH 0", "LOAD 1", "UNROLL 4", "BLK 4"] {
-        assert!(
-            pw.contains(&format!("#define GEMV_MXFP8_{kv}")),
-            "got: {pw}"
-        );
+        assert!(pw.contains(&format!("#define GEMV_MXFP8_{kv}")), "{pw}");
     }
     let g_narrow = linear(&[Dim::bounded(Rows, 64)], 2304, 384);
     let w2 = "tessera_gemv_mxfp8_w2_f32_f32";
@@ -105,7 +92,7 @@ fn mxfp8_knobs_lower() {
 fn gemv_plan(
     plat: &Platform,
     form: &'static dyn Stored,
-    knobs: &[&str],
+    knobs: &[impl AsRef<str>],
     dims: (u64, u64),
     bf16: (bool, bool),
 ) -> (Graph, Plan) {
@@ -159,28 +146,20 @@ fn gemv_override_abi_isolation() {
         ] {
             let (_, plan) = gemv_plan(&plat, form, &[&w4], (1024, 256), (x_bf16, y_bf16));
             let pre = fixed_meta(&plan.steps[0]).1;
-            assert!(
-                pre.contains(&format!("#define {def}_WARPS 4")),
-                "got: {pre}"
-            );
+            assert!(pre.contains(&format!("#define {def}_WARPS 4")), "{pre}");
             let src = plan.steps[0].kernel.source();
             let key = override_entry(&src);
             assert_eq!(key, format!("{prefix}_{tag}"));
             assert_ne!(ov.path(key), ov.path(legacy));
             let hit = ov.scan(key, false, || String::from("stock"));
-            assert_eq!(
-                matches!(hit, Some(Pending::Compile { .. })),
-                !x_bf16 && !y_bf16
-            );
+            let compiled = matches!(hit, Some(Pending::Compile { .. }));
+            assert_eq!(compiled, !x_bf16 && !y_bf16);
         }
     }
     // Non-1024 INT4 launches isolate from legacy k%1024 overrides.
     let int4 = named("int4_g32").unwrap();
-    std::fs::write(
-        ov.path("tessera_gemv_int4_k256_w8_f32_f32"),
-        "// k256 w8 override",
-    )
-    .unwrap();
+    let k256_w8 = ov.path("tessera_gemv_int4_k256_w8_f32_f32");
+    std::fs::write(k256_w8, "// k256 w8 override").unwrap();
     for (warps, x_bf16, y_bf16, tag) in [
         (8u64, false, false, "f32_f32"),
         (8, false, true, "f32_bf16"),
@@ -195,10 +174,8 @@ fn gemv_override_abi_isolation() {
         assert_eq!(key, format!("tessera_gemv_int4_k256_w{warps}_{tag}"));
         assert_ne!(ov.path(key), ov.path("tessera_gemv_int4"));
         assert_ne!(ov.path(key), ov.path("tessera_gemv_int4_w4_f32_f32"));
-        assert_eq!(
-            ov.scan(key, false, || String::from("stock")).is_some(),
-            warps == 8 && !x_bf16 && !y_bf16
-        );
+        let hit = ov.scan(key, false, || String::from("stock"));
+        assert_eq!(hit.is_some(), warps == 8 && !x_bf16 && !y_bf16);
     }
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -226,13 +203,13 @@ fn mxfp8_knobs_parity() {
     ];
     for (k, n, x_bf16, y_bf16, warps, pf, lh, unroll) in cases {
         let specs = [
-            format!("fast_gemv_mxfp8:warps={warps}"),
-            format!("fast_gemv_mxfp8:prefetch={pf}"),
-            format!("fast_gemv_mxfp8:load_hint={lh}"),
-            format!("fast_gemv_mxfp8:unroll={unroll}"),
-        ];
-        let refs: Vec<&str> = specs.iter().map(String::as_str).collect();
-        let (_, plan) = gemv_plan(&plat, mxfp8, &refs, (k, n), (x_bf16, y_bf16));
+            ("warps", warps),
+            ("prefetch", pf),
+            ("load_hint", lh),
+            ("unroll", unroll),
+        ]
+        .map(|(knob, v)| format!("fast_gemv_mxfp8:{knob}={v}"));
+        let (_, plan) = gemv_plan(&plat, mxfp8, &specs, (k, n), (x_bf16, y_bf16));
         assert_eq!(plan.steps[0].kernel.name(), "fast_gemv_mxfp8");
         let w = packed_weight(mxfp8, vec![n as usize, k as usize], &mut rng);
         let x = x_pair(1, k as usize, x_bf16, &mut rng);
@@ -248,15 +225,9 @@ fn mxfp8_knobs_parity() {
 #[test]
 fn int4_warps_parity() {
     let int4 = named("int4_g32").unwrap();
-    let plat = cuda_platform();
+    let (plat, w4) = (cuda_platform(), ["fast_gemv_int4_g32:warps=4"]);
     for k in [256u64, 512, 768, 1280] {
-        let (_, p) = gemv_plan(
-            &plat,
-            int4,
-            &["fast_gemv_int4_g32:warps=4"],
-            (k, 256),
-            (false, false),
-        );
+        let (_, p) = gemv_plan(&plat, int4, &w4, (k, 256), (false, false));
         assert_eq!(p.steps[0].kernel.name(), "fast_gemv_int4_g32");
     }
 
@@ -320,7 +291,7 @@ fn int4_warps_parity() {
         let ref_w = [Tensor::f32(vec![32, k], int4.unpack_all(&w_raw))];
         let ref_g = linear(&[Dim::bounded(Rows, 64)], k as u64, 32);
         for val in [131072.0f32, sub_f16, 1.0e38] {
-            let (_, plan) = gemv_plan(&gpu_plat, int4, &[], (k as u64, 32), (x_bf16, false));
+            let (_, plan) = gemv_plan(&gpu_plat, int4, &[""; 0], (k as u64, 32), (x_bf16, false));
             assert_eq!(plan.steps[0].kernel.name(), "fast_gemv_int4_g32");
             let mut x_f32 = vec![0.0f32; k];
             (x_f32[0], x_f32[k - 32]) = (val, val);

@@ -166,10 +166,8 @@ fn cuda_epi_gpu_parity() {
             gs.push(gv[r * n + c]);
             ws.push((0..k).map(|t| xu[r * k + t] * wu[c * k + t]).sum::<f32>());
         }
-        assert!(
-            cosine_f32(&gs, &BF16_FORM.roundtrip(&ws)) > 0.9999,
-            "{k}x{n}x{m}"
-        );
+        let want = BF16_FORM.roundtrip(&ws);
+        assert!(cosine_f32(&gs, &want) > 0.9999, "{k}x{n}x{m}");
     }
 }
 

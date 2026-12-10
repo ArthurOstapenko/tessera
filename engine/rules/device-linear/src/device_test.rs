@@ -39,8 +39,10 @@ fn step_names(g: &Graph, m: u64, d: &Device) -> Vec<&'static str> {
         .map(|s| s.kernel.name())
         .collect()
 }
-fn mm_entry(g: &Graph, rows: u64, form: &str) -> Option<(&'static str, &'static str, usize)> {
-    mm_shaped(g, rows, form, Knobs::default())
+type Entry = (&'static str, &'static str, usize);
+/// The first `propose_mm` draft's kernel, entry and read count.
+fn mm_entry(g: &Graph, rows: u64, form: &str, specs: &[&str]) -> Option<Entry> {
+    mm_draft(g, rows, form, with_knobs(specs), false).map(|(n, e, r, _)| (n, e, r))
 }
 pub(crate) fn pinned_tree<'a>(g: &'a Graph, rows: u64, pins: Pins, knobs: Knobs) -> Tree<'a> {
     let dev = Device::default().pinned(pins);
@@ -69,14 +71,6 @@ fn mm_draft(g: &Graph, rows: u64, form: &str, knobs: Knobs, mx8: bool) -> Option
         d.reads.len(),
         d.kernel.load(0)?,
     ))
-}
-fn mm_shaped(
-    g: &Graph,
-    rows: u64,
-    form: &str,
-    knobs: Knobs,
-) -> Option<(&'static str, &'static str, usize)> {
-    mm_draft(g, rows, form, knobs, false).map(|(n, e, r, _)| (n, e, r))
 }
 /// `count` sibling projections of one input.
 fn sib_graph(rows: &[Dim], k: u64, n: u64, count: usize) -> Graph {
@@ -133,28 +127,22 @@ fn fast_mm_selection() {
         (2304, 512, 8, "mxfp8", ms, "tessera_mm_mxfp8_r8_sk"),
         (2304, 3072, 256, "mxfp8", mx, "tessera_mm_mxfp8_r64_dbuf"),
     ] {
-        assert_eq!(mm_entry(&linear(&rows, k, n), m, form), Some((wk, we, 2)));
+        let got = mm_entry(&linear(&rows, k, n), m, form, &[]);
+        assert_eq!(got, Some((wk, we, 2)));
     }
-    let sh = |k, n, m, f, sp: &[&str]| mm_shaped(&linear(&rows, k, n), m, f, with_knobs(sp));
-    let (ks2, dsk, db) = (
-        "tessera_mm_bf16_ks2",
-        "tessera_mm_mxfp8_r64_dbuf_sk",
-        "tessera_mm_mxfp8_r64_dbuf",
-    );
-    assert_eq!(
-        sh(36864, 1536, 8, "bf16", &["fast_mm_bf16_sk:splits=1"]),
-        Some((bf, ks2, 2))
-    );
+    let sh = |k, n, m, f, sp: &[&str]| mm_entry(&linear(&rows, k, n), m, f, sp);
+    let (dsk, db) = ("tessera_mm_mxfp8_r64_dbuf_sk", "tessera_mm_mxfp8_r64_dbuf");
+    let ks2 = Some((bf, "tessera_mm_bf16_ks2", 2));
+    let sk1 = sh(36864, 1536, 8, "bf16", &["fast_mm_bf16_sk:splits=1"]);
+    assert_eq!(sk1, ks2);
     for (splits, rows_n, kind, entry) in [(2, 256, ms, dsk), (1, 40, mx, db)] {
         let s = format!("fast_mm_mxfp8_sk:splits={splits}");
-        assert_eq!(
-            sh(12288, 6144, rows_n, "mxfp8", &[&s]),
-            Some((kind, entry, 2))
-        );
+        let got = sh(12288, 6144, rows_n, "mxfp8", &[&s]);
+        assert_eq!(got, Some((kind, entry, 2)));
     }
-    assert_eq!(mm_entry(&linear(&rows, 6144, 576), 1, "mxfp8"), None);
-    assert!(mm_entry(&linear(&rows, 6144, 576), 4096, "mxfp8").is_some());
-    assert_eq!(mm_entry(&linear(&rows, 128, 64), 8, "mxfp8"), None);
+    assert_eq!(sh(6144, 576, 1, "mxfp8", &[]), None);
+    assert!(sh(6144, 576, 4096, "mxfp8", &[]).is_some());
+    assert_eq!(sh(128, 64, 8, "mxfp8", &[]), None);
     // Fused epilogues: residual, bias, SwiGLU, mul, silu, GELU, bias+residual.
     let base = linear(&rows, 4096, 12288);
     let out_ty = base.nodes[base.entries[0].outputs[0].node.0 as usize]
@@ -168,19 +156,13 @@ fn fast_mm_selection() {
         (with_stage(base.clone(), Stage::Mul, Some(out_ty)), 3),
         (with_stage(base.clone(), Stage::Act(Act::Silu), None), 2),
     ] {
-        assert_eq!(mm_entry(&g, 16, "bf16"), Some((bf, eb, reads)));
-        assert_eq!(mm_entry(&g, 8, "mxfp8"), Some((mx, em, reads)));
+        assert_eq!(mm_entry(&g, 16, "bf16", &[]), Some((bf, eb, reads)));
+        assert_eq!(mm_entry(&g, 8, "mxfp8", &[]), Some((mx, em, reads)));
     }
-    for mode in [6u8, 7] {
-        assert_eq!(
-            mm_entry(&with_epi(base.clone(), mode), 16, "bf16"),
-            Some((bf, eb, 3))
-        );
+    for (mode, entry, reads) in [(6u8, eb, 3), (7, eb, 3), (8, "tessera_mm_bf64", 4)] {
+        let got = mm_entry(&with_epi(base.clone(), mode), 16, "bf16", &[]);
+        assert_eq!(got, Some((bf, entry, reads)));
     }
-    assert_eq!(
-        mm_entry(&with_epi(base, 8), 16, "bf16"),
-        Some((bf, "tessera_mm_bf64", 4))
-    );
 }
 /// Fast-path diagnostics report rule and hardware rejections accurately.
 #[test]
@@ -205,10 +187,9 @@ fn lowering_report_diagnostics() {
     let r = exp(&g_unaligned, 1, &dev_of(cuda, mxfp8));
     assert!(r.has_fallbacks());
     let msg = r.format(10);
-    assert!(
-        msg.contains("fast_gemv") && msg.contains("k=608 is not a multiple of 128"),
-        "{msg}"
-    );
+    for want in ["fast_gemv", "k=608 is not a multiple of 128"] {
+        assert!(msg.contains(want), "{msg}");
+    }
     let warn = r.warning("--explain-lowering").expect("warning");
     for want in ["warning: lowering fell off fast path", "--explain-lowering"] {
         assert!(warn.contains(want), "{warn}");
@@ -219,10 +200,9 @@ fn lowering_report_diagnostics() {
     let r = exp(&g_ok, 8, &dev_of(cuda_no_bf16, BF16_FORM));
     assert!(r.has_fallbacks());
     let msg = r.format(10);
-    assert!(
-        msg.contains("fast_mm") && msg.contains("requires fp16 tensor tiles"),
-        "{msg}"
-    );
+    for want in ["fast_mm", "requires fp16 tensor tiles"] {
+        assert!(msg.contains(want), "{msg}");
+    }
     assert!(!exp(&g_unaligned, 1, &dev_of(metal, mxfp8)).has_fallbacks());
     let g_mx = linear(&rows, 6144, 6144);
     let sm121 = sm121_platform();
@@ -273,7 +253,7 @@ fn fast_mm_loads() {
         assert!(load.trip.loads > 0.0 && load.trip.width > 0.0, "{entry}");
         assert_eq!(load.trip.e4m3 > 0.0, want_e4m3, "{entry}");
     }
-    let sh_bf = |k, n, sp: &[&str]| mm_shaped(&linear(&rows, k, n), 16, "bf16", with_knobs(sp));
+    let sh_bf = |k, n, sp: &[&str]| mm_entry(&linear(&rows, k, n), 16, "bf16", sp);
     for (k, n, groups, e) in [(12288, 4096, 0, ""), (4096, 12288, 2048, "_ks2")] {
         let (sp, e) = (
             format!("fast_mm_bf16:split_groups={groups}"),
@@ -576,10 +556,8 @@ fn bf16_norm_blk_knobs() {
     let w_un = wide("fast_mm_mxfp8_sk:splits=1");
     assert_eq!(w_un, ("tessera_mm_mxfp8_r8", false));
     assert_eq!(wide("fast_mm_mxfp8_sk:splits=1,rows=8..8"), w_un);
-    assert_eq!(
-        wide("fast_mm_mxfp8_sk:splits=1,rows=16..16").0,
-        "tessera_mm_mxfp8_r8_sk"
-    );
+    let r8_sk = wide("fast_mm_mxfp8_sk:splits=1,rows=16..16").0;
+    assert_eq!(r8_sk, "tessera_mm_mxfp8_r8_sk");
     // Verify plan-Rows scoping when tensor rows are 2*Rows.
     let scale_rows = |mut g: Graph| -> Graph {
         let r2 = DimExpr::Mul(Box::new(Rows.into()), Box::new(2u64.into()));

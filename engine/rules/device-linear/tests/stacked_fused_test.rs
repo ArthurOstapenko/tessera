@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{cuda_platform, packed_weight, parity, same, tuned};
+use common::{cuda_platform, fixed_meta, packed_weight, parity, same, tuned};
 use tessera_device_linear as _;
 use tessera_kernels as _;
 use tessera_linear as _;
@@ -14,8 +14,7 @@ use tessera_graph::{
 };
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{
-    Backend, Compute, Device, Limits, Pins, Plan, Platform, Shape as GridShape, Site, Source, kept,
-    lower,
+    Compute, Device, Limits, Pins, Plan, Platform, Shape as GridShape, Site, kept, lower,
 };
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::push_node;
@@ -135,10 +134,8 @@ fn plan_at(g: &Graph, rows: u64, dev: &Device) -> Plan {
 
 /// Asserts `p` is one `stacked_fused_{sfx}` step.
 fn only(p: &Plan, sfx: &str) {
-    assert_eq!(
-        (p.steps.len(), p.steps[0].kernel.name()),
-        (1, sf(sfx).as_str())
-    );
+    let got = (p.steps.len(), p.steps[0].kernel.name());
+    assert_eq!(got, (1, sf(sfx).as_str()));
 }
 
 fn has_fused(p: &Plan) -> bool {
@@ -147,11 +144,9 @@ fn has_fused(p: &Plan) -> bool {
         .any(|s| s.kernel.name().starts_with("stacked_fused"))
 }
 
-fn cuda_src(p: &Plan) -> (&'static str, &'static str) {
-    let Source::Fixed { entry, text, .. } = p.steps[0].kernel.source() else {
-        panic!("fixed")
-    };
-    (entry, text[Backend::Cuda])
+/// The entry and CUDA preamble of `p`'s first step.
+fn cuda_src(p: &Plan) -> (&str, &str) {
+    fixed_meta(&p.steps[0])
 }
 #[test]
 fn stacked_fused_variants() {
@@ -437,10 +432,7 @@ fn fast_stacked_int8_parity() {
             let w = packed_weight(form, vec![(b * wr) as usize, wc as usize], &mut rng);
             let x = same(vec![b as usize, rows as usize, k as usize], 0.5, &mut rng);
             let (cos, _) = parity(&set, p, &g, &[w], &[x], bf16);
-            assert!(
-                cos > 0.9999,
-                "{fname} sw={sw} r={rows} bf16={bf16}: cos={cos}"
-            );
+            assert!(cos > 0.9999, "{fname} sw={sw} r={rows} bf16={bf16}: {cos}");
         }
     }
 }
