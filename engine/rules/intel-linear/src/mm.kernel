@@ -13,8 +13,16 @@ static inline uint sb_idx(uint bn_blks, uint kp, uint c) {
     return ((ks * bn_blks + (c >> 4u)) * 8u + (kp & 7u)) * 16u + (c & 15u);
 }
 
+#ifdef X_BF16
+#define A_VEC4 ushort4
+#define A_E(v) (v)
+#else
+#define A_VEC4 float4
+#define A_E(v) f2bf(v)
+#endif
+
 static inline void stage_a(
-    global const float *x,
+    A_PTR x,
     local ushort *sa,
     uint r0,
     uint kb,
@@ -32,17 +40,17 @@ static inline void stage_a(
         uint col_k = kb + ck;
         uint dst = ((ck >> 4u) * bm + rl) * 16u + (ck & 15u);
         if (row < m && col_k + 4u <= k) {
-            float4 v = vload4(0, x + (ulong)row * k + col_k);
-            sa[dst + 0u] = f2bf(v.x);
-            sa[dst + 1u] = f2bf(v.y);
-            sa[dst + 2u] = f2bf(v.z);
-            sa[dst + 3u] = f2bf(v.w);
+            A_VEC4 v = vload4(0, x + (ulong)row * k + col_k);
+            sa[dst + 0u] = A_E(v.x);
+            sa[dst + 1u] = A_E(v.y);
+            sa[dst + 2u] = A_E(v.z);
+            sa[dst + 3u] = A_E(v.w);
         } else if (row < m) {
             ulong base = (ulong)row * k + col_k;
-            sa[dst + 0u] = (col_k + 0u < k) ? f2bf(x[base + 0u]) : 0u;
-            sa[dst + 1u] = (col_k + 1u < k) ? f2bf(x[base + 1u]) : 0u;
-            sa[dst + 2u] = (col_k + 2u < k) ? f2bf(x[base + 2u]) : 0u;
-            sa[dst + 3u] = (col_k + 3u < k) ? f2bf(x[base + 3u]) : 0u;
+            sa[dst + 0u] = (col_k + 0u < k) ? A_E(x[base + 0u]) : 0u;
+            sa[dst + 1u] = (col_k + 1u < k) ? A_E(x[base + 1u]) : 0u;
+            sa[dst + 2u] = (col_k + 2u < k) ? A_E(x[base + 2u]) : 0u;
+            sa[dst + 3u] = (col_k + 3u < k) ? A_E(x[base + 3u]) : 0u;
         } else {
             sa[dst + 0u] = 0u;
             sa[dst + 1u] = 0u;
@@ -206,20 +214,21 @@ DEFINE_STAGE_SCALED(stage_b_q8_0, 34ul, load_f16_le(b), {
     }
 })
 
+// Fold E8M0 power-of-two scale into staged bf16 B.
 DEFINE_STAGE_SCALED(stage_b_mxfp8, 33ul, as_float((uint)b[0] << 23u), {
+    float sc = as_float((uint)b[0] << 23u);
     global const uchar *q = b + 1u + (h << 4u);
     for (uint j = 0u; j < 8u; j++) {
-        uint v0 = e4m3_bf(q[j * 2u]);
-        uint v1 = e4m3_bf(q[j * 2u + 1u]);
-        sb[sb_idx(bn_blks, kp0 + j, c)] = v0 | (v1 << 16u);
+        sb[sb_idx(bn_blks, kp0 + j, c)] =
+            pack2_bf(e4m3_f32(q[j * 2u]) * sc, e4m3_f32(q[j * 2u + 1u]) * sc);
     }
 })
 
 static inline void store_acc(
     float8 acc,
-    global const float *other,
+    OC_PTR other,
     global const uchar *bias_p,
-    global float *out,
+    O_PTR out,
     uint row0,
     uint col,
     uint m,
@@ -250,11 +259,11 @@ static inline void store_acc(
             if (code != EPI_NONE) {
                 float o = bv;
                 if (is_per_out) {
-                    o = (code == EPI_BIAS_ADD) ? (bv + other[idx]) : other[idx];
+                    o = (code == EPI_BIAS_ADD) ? (bv + O_AT(other, idx)) : O_AT(other, idx);
                 }
                 v = apply_epi(v, code, o);
             }
-            out[idx] = v;
+            O_ST1(out, idx, v);
         }
     }
 }
@@ -262,24 +271,37 @@ static inline void store_acc(
 #define DEFINE_MM_KERNEL(NAME, STAGE_B_AT, SCALED, BK64, BM, BN, WM, WN, TM, TN) \
 __attribute__((intel_reqd_sub_group_size(16))) \
 kernel void NAME( \
-    global const float *x, \
+    A_PTR x, \
     global const uchar *w, \
-    global const float *other, \
+    OC_PTR other, \
     global const uchar *bias_p, \
-    global float *out, \
+    O_PTR out, \
     uint m, \
     uint n, \
     uint k, \
     uint mode, \
-    uint band) { \
+    uint band, \
+    uint ks, \
+    uint kstep) { \
     const uint NT = (WM) * (WN) * 16u; \
     const uint BN_V = (BN); \
     const uint BN_BLKS = (BN) >> 4u; \
     const uint KSTEPS = (BK64) ? 4u : 2u; \
     const uint KSTRIDE = (BK64) ? 64u : 32u; \
+    enum { MM_SB_BLOCKS = ((BK64) ? 4u : 2u) * ((BN) >> 4u) }; \
+    enum { MM_SB_TOP = (((BK64) ? 4u : 2u) - 1u) * ((BN) >> 4u) + (WN) * (TN) - 1u }; \
+    enum { MM_SB_FITS = 1 / ((int)(MM_SB_TOP) < (int)(MM_SB_BLOCKS) ? 1 : 0) }; \
     uint tiles_m = (m + (BM) - 1u) / (BM); \
     uint tiles_n = (n + (BN) - 1u) / (BN); \
+    uint per = tiles_m * tiles_n; \
     uint gid = get_group_id(0); \
+    uint split = (ks > 1u) ? (gid / per) : 0u; \
+    gid -= split * per; \
+    uint kbeg = split * kstep; \
+    uint kend = min(k, kbeg + kstep); \
+    if (kbeg >= kend) { \
+        return; \
+    } \
     uint b = min(band, tiles_m); \
     uint grp = gid / (b * tiles_n); \
     uint rem = gid - grp * (b * tiles_n); \
@@ -292,15 +314,16 @@ kernel void NAME( \
     if (r0 >= m || c0 >= n) { \
         return; \
     } \
+    O_PTR dst = out + (ulong)(split * m) * n; \
     uint lid = get_local_id(0); \
     uint sg = get_sub_group_id(); \
     uint lane = get_sub_group_local_id(); \
     uint sg_r = (sg / (WN)) * ((TM) * 8u); \
     uint sg_c = (sg % (WN)) * ((TN) * 16u); \
     uint sg_nb = sg_c >> 4u; \
-    local ushort sa[KSTEPS * (BM) * 16u]; \
-    local uint sb[KSTEPS * ((BN) >> 4u) * 128u]; \
-    local float ss[BN]; \
+    local ushort sa[2u * KSTEPS * (BM) * 16u]; \
+    local uint sb[2u * KSTEPS * ((BN) >> 4u) * 128u]; \
+    local float ss[2u * (BN)]; \
     float8 acc[TM][TN]; \
     _Pragma("unroll") \
     for (uint mi = 0u; mi < (TM); mi++) { \
@@ -309,14 +332,15 @@ kernel void NAME( \
             acc[mi][ni] = (float8)(0.0f); \
         } \
     } \
-    for (uint kb = 0u; kb < k; kb += KSTRIDE) { \
-        stage_a(x, sa, r0, kb, m, k, BM, NT, lid); \
-        STAGE_B_AT(sb, kb); \
-        if (BK64) { \
-            stage_a(x, sa + 2u * (BM) * 16u, r0, kb + 32u, m, k, BM, NT, lid); \
-            STAGE_B_AT(sb + 2u * BN_BLKS * 128u, kb + 32u); \
-        } \
-        barrier(CLK_LOCAL_MEM_FENCE); \
+    stage_a(x, sa, r0, kbeg, m, k, BM, NT, lid); \
+    STAGE_B_AT(sb, ss, kbeg); \
+    if (BK64) { \
+        stage_a(x, sa + 2u * (BM) * 16u, r0, kbeg + 32u, m, k, BM, NT, lid); \
+        STAGE_B_AT(sb + 2u * BN_BLKS * 128u, ss, kbeg + 32u); \
+    } \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    uint buf = 0u; \
+    for (uint kb = kbeg; kb < kend; kb += KSTRIDE) { \
         if (SCALED) { \
             _Pragma("unroll") \
             for (uint ni = 0u; ni < (TN); ni++) { \
@@ -328,16 +352,16 @@ kernel void NAME( \
                 _Pragma("unroll") \
                 for (uint ks = 0u; ks < 2u; ks++) { \
                     int8 bv = as_int8(intel_sub_group_block_read8( \
-                        sb + (ks * BN_BLKS + sg_nb + ni) * 128u)); \
+                        sb + ((buf * KSTEPS + ks) * BN_BLKS + sg_nb + ni) * 128u)); \
                     _Pragma("unroll") \
                     for (uint mi = 0u; mi < (TM); mi++) { \
                         short8 av = as_short8(intel_sub_group_block_read_us8( \
-                            sa + (ks * (BM) + sg_r + mi * 8u) * 16u)); \
+                            sa + ((buf * KSTEPS + ks) * (BM) + sg_r + mi * 8u) * 16u)); \
                         part[mi] = intel_sub_group_bf16_bf16_matrix_mad_k16( \
                             av, bv, part[mi]); \
                     } \
                 } \
-                float sc = ss[sg_c + ni * 16u + lane]; \
+                float sc = ss[buf * BN_V + sg_c + ni * 16u + lane]; \
                 _Pragma("unroll") \
                 for (uint mi = 0u; mi < (TM); mi++) { \
                     acc[mi][ni] += part[mi] * sc; \
@@ -350,12 +374,12 @@ kernel void NAME( \
                 _Pragma("unroll") \
                 for (uint mi = 0u; mi < (TM); mi++) { \
                     av[mi] = as_short8(intel_sub_group_block_read_us8( \
-                        sa + (ks * (BM) + sg_r + mi * 8u) * 16u)); \
+                        sa + ((buf * KSTEPS + ks) * (BM) + sg_r + mi * 8u) * 16u)); \
                 } \
                 _Pragma("unroll") \
                 for (uint ni = 0u; ni < (TN); ni++) { \
                     int8 bv = as_int8(intel_sub_group_block_read8( \
-                        sb + (ks * BN_BLKS + sg_nb + ni) * 128u)); \
+                        sb + ((buf * KSTEPS + ks) * BN_BLKS + sg_nb + ni) * 128u)); \
                     _Pragma("unroll") \
                     for (uint mi = 0u; mi < (TM); mi++) { \
                         acc[mi][ni] = intel_sub_group_bf16_bf16_matrix_mad_k16( \
@@ -364,13 +388,26 @@ kernel void NAME( \
                 } \
             } \
         } \
+        uint next = kb + KSTRIDE; \
+        if (next < kend) { \
+            local ushort *san = sa + (buf ^ 1u) * KSTEPS * (BM) * 16u; \
+            local uint *sbn = sb + (buf ^ 1u) * KSTEPS * BN_BLKS * 128u; \
+            local float *ssn = ss + (buf ^ 1u) * BN_V; \
+            stage_a(x, san, r0, next, m, k, BM, NT, lid); \
+            STAGE_B_AT(sbn, ssn, next); \
+            if (BK64) { \
+                stage_a(x, san + 2u * (BM) * 16u, r0, next + 32u, m, k, BM, NT, lid); \
+                STAGE_B_AT(sbn + 2u * BN_BLKS * 128u, ssn, next + 32u); \
+            } \
+        } \
         barrier(CLK_LOCAL_MEM_FENCE); \
+        buf ^= 1u; \
     } \
     _Pragma("unroll") \
     for (uint mi = 0u; mi < (TM); mi++) { \
         _Pragma("unroll") \
         for (uint ni = 0u; ni < (TN); ni++) { \
-            store_acc(acc[mi][ni], other, bias_p, out, \
+            store_acc(acc[mi][ni], other, bias_p, dst, \
                       r0 + sg_r + mi * 8u, c0 + sg_c + ni * 16u + lane, m, n, mode); \
         } \
     } \
@@ -385,33 +422,40 @@ kernel void NAME( \
 #elif defined(TILE_R64)
 #define DEFINE_TILE(NAME, STAGE_B_AT, SCALED) \
     DEFINE_MM_KERNEL(NAME, STAGE_B_AT, SCALED, 0, 64u, 64u, 4u, 2u, 2u, 2u)
+#elif defined(TILE_R64X32)
+#define DEFINE_TILE(NAME, STAGE_B_AT, SCALED) \
+    DEFINE_MM_KERNEL(NAME, STAGE_B_AT, SCALED, 0, 64u, 32u, 4u, 2u, 2u, 1u)
+#elif defined(TILE_R16X32)
+#define DEFINE_TILE(NAME, STAGE_B_AT, SCALED) \
+    DEFINE_MM_KERNEL(NAME, STAGE_B_AT, SCALED, 0, 16u, 32u, 2u, 2u, 1u, 1u)
 #elif defined(TILE_R64X128)
 #define DEFINE_TILE(NAME, STAGE_B_AT, SCALED) \
     DEFINE_MM_KERNEL(NAME, STAGE_B_AT, SCALED, 0, 64u, 128u, 4u, 4u, 2u, 2u)
 #else
 #define DEFINE_TILE(NAME, STAGE_B_AT, SCALED) \
-    DEFINE_MM_KERNEL(NAME, STAGE_B_AT, SCALED, (!(SCALED)), 128u, 128u, 8u, 4u, 2u, 2u)
+    DEFINE_MM_KERNEL(NAME, STAGE_B_AT, SCALED, 0, 128u, 128u, 8u, 4u, 2u, 2u)
 #endif
 
 #if defined(FORM_BF16)
-#define STAGE_B_CUR(SBP, KBO) stage_b_bf16(w, SBP, c0, KBO, n, k, BN_V, NT, lid)
+#define STAGE_B_CUR(SBP, SSP, KBO) stage_b_bf16(w, SBP, c0, KBO, n, k, BN_V, NT, lid)
 DEFINE_TILE(INTEL_MM_ENTRY, STAGE_B_CUR, 0)
 #elif defined(FORM_F16)
-#define STAGE_B_CUR(SBP, KBO) stage_b_f16(w, SBP, c0, KBO, n, k, BN_V, NT, lid)
+#define STAGE_B_CUR(SBP, SSP, KBO) stage_b_f16(w, SBP, c0, KBO, n, k, BN_V, NT, lid)
 DEFINE_TILE(INTEL_MM_ENTRY, STAGE_B_CUR, 0)
 #elif defined(FORM_FP8)
-#define STAGE_B_CUR(SBP, KBO) stage_b_fp8(w, SBP, c0, KBO, n, k, BN_V, NT, lid)
+#define STAGE_B_CUR(SBP, SSP, KBO) stage_b_fp8(w, SBP, c0, KBO, n, k, BN_V, NT, lid)
 DEFINE_TILE(INTEL_MM_ENTRY, STAGE_B_CUR, 0)
 #elif defined(FORM_INT4)
-#define STAGE_B_CUR(SBP, KBO) stage_b_int4_fused(w, SBP, c0, KBO, n, k, BN_V, NT, lid)
+#define STAGE_B_CUR(SBP, SSP, KBO) stage_b_int4_fused(w, SBP, c0, KBO, n, k, BN_V, NT, lid)
 DEFINE_TILE(INTEL_MM_ENTRY, STAGE_B_CUR, 0)
 #elif defined(FORM_Q4_0)
-#define STAGE_B_CUR(SBP, KBO) stage_b_q4_0(w, SBP, ss, c0, KBO, n, k, BN_V, NT, lid)
+#define STAGE_B_CUR(SBP, SSP, KBO) stage_b_q4_0(w, SBP, SSP, c0, KBO, n, k, BN_V, NT, lid)
 DEFINE_TILE(INTEL_MM_ENTRY, STAGE_B_CUR, 1)
 #elif defined(FORM_Q8_0)
-#define STAGE_B_CUR(SBP, KBO) stage_b_q8_0(w, SBP, ss, c0, KBO, n, k, BN_V, NT, lid)
+#define STAGE_B_CUR(SBP, SSP, KBO) stage_b_q8_0(w, SBP, SSP, c0, KBO, n, k, BN_V, NT, lid)
 DEFINE_TILE(INTEL_MM_ENTRY, STAGE_B_CUR, 1)
 #elif defined(FORM_MXFP8)
-#define STAGE_B_CUR(SBP, KBO) stage_b_mxfp8(w, SBP, ss, c0, KBO, n, k, BN_V, NT, lid)
-DEFINE_TILE(INTEL_MM_ENTRY, STAGE_B_CUR, 1)
+#define STAGE_B_CUR(SBP, SSP, KBO) stage_b_mxfp8(w, SBP, SSP, c0, KBO, n, k, BN_V, NT, lid)
+// The folded scale keeps MXFP8 on the dense DPAS loop.
+DEFINE_TILE(INTEL_MM_ENTRY, STAGE_B_CUR, 0)
 #endif

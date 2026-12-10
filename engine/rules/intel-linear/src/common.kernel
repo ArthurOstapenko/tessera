@@ -34,6 +34,46 @@ static inline float bf2f(ushort x) {
     return as_float((uint)x << 16u);
 }
 
+static inline float2 bf2_to_f2(global const ushort *p) {
+    ushort2 h = vload2(0, p);
+    return (float2)(bf2f(h.s0), bf2f(h.s1));
+}
+
+static inline float4 bf4_to_f4(global const ushort *p) {
+    ushort4 h = vload4(0, p);
+    return (float4)(bf2f(h.s0), bf2f(h.s1), bf2f(h.s2), bf2f(h.s3));
+}
+
+// Activation loads widen bf16 by one shift.
+#ifdef X_BF16
+#define A_PTR global const ushort *
+#define A_AT(p, i) bf2f((p)[i])
+#define A_LD2(p) bf2_to_f2(p)
+#define A_LD4(p) bf4_to_f4(p)
+#else
+#define A_PTR global const float *
+#define A_AT(p, i) ((p)[i])
+#define A_LD2(p) vload2(0, (p))
+#define A_LD4(p) vload4(0, (p))
+#endif
+// Output stores narrow by one shift.
+#ifdef Y_BF16
+#define O_PTR global ushort *
+#define OC_PTR global const ushort *
+#define O_AT(p, i) bf2f((p)[i])
+#define O_LD4(p) bf4_to_f4(p)
+#define O_ST1(p, i, v) ((p)[i] = f2bf(v))
+#define O_ST4(p, i, v) vstore4((ushort4)(f2bf((v).x), f2bf((v).y), \
+    f2bf((v).z), f2bf((v).w)), 0, (p) + (i))
+#else
+#define O_PTR global float *
+#define OC_PTR global const float *
+#define O_AT(p, i) ((p)[i])
+#define O_LD4(p) vload4(0, (p))
+#define O_ST1(p, i, v) ((p)[i] = (v))
+#define O_ST4(p, i, v) vstore4((v), 0, (p) + (i))
+#endif
+
 static inline ushort e4m3_bf(uchar x) {
     uint s = ((uint)x & 0x80u) << 8u;
     uint e = ((uint)x >> 3u) & 0x0fu;
@@ -108,9 +148,9 @@ static inline float apply_epi(float v, uint code, float o) {
 
 static inline void store_epi_1(
     float v,
-    global const float *other,
+    OC_PTR other,
     global const uchar *bias_p,
-    global float *out,
+    O_PTR out,
     uint row,
     uint col,
     uint n,
@@ -124,12 +164,12 @@ static inline void store_epi_1(
         if (code == EPI_BIAS || code == EPI_GELU_TANH || code == EPI_GELU) {
             o = load_bias_1((global const uchar *)other, col, bf16);
         } else if (code == EPI_BIAS_ADD) {
-            o = load_bias_1(bias_p, col, bf16) + other[idx];
+            o = load_bias_1(bias_p, col, bf16) + O_AT(other, idx);
         } else if (code == EPI_ADD || code == EPI_SILU_MUL || code == EPI_MUL ||
                    code == EPI_SIGMOID_MUL || code == EPI_TANH_MUL) {
-            o = other[idx];
+            o = O_AT(other, idx);
         }
         v = apply_epi(v, code, o);
     }
-    out[idx] = v;
+    O_ST1(out, idx, v);
 }

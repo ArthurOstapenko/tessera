@@ -1,9 +1,8 @@
 //! Intel Xe2 XMX BF16 DPAS matmul lowering rule.
 
-use tessera_device::epilogue::rocm_o_bf16;
-use tessera_device::f32_only;
+use tessera_device::epilogue::{has_bias2, has_other, rocm_o_bf16};
 use tessera_graph::Order;
-use tessera_linear::io::{epi_accepts, push_epi_reads, weight_x_accepts};
+use tessera_linear::io::{epi_accepts, push_epi_reads, weight_x_accepts, x_accepts};
 use tessera_linear::{MatmulBase, MmDims, check_mm_base, match_epi_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
@@ -12,18 +11,50 @@ use tessera_lower::{
 
 const COMMON: &str = include_str!("common.kernel");
 const SOURCE: &str = include_str!("mm.kernel");
+const REDUCE: &str = include_str!("mm_reduce.kernel");
 const INTEL_LACKS: &[Backend] = Backend::Intel.others();
 const GUESS: f64 = 1.0e-12;
 const BK: usize = 32;
+/// Rows at or below this keep the Split-K tiles.
+const SPLIT_MAX_M: usize = 64;
+const RED_THREADS: usize = 256;
 
 tessera_registry::knob_table! {
     kernel "intel_mm";
     min_m = 9, knob 1..=64;
-    min_n = 64, knob 1..=256;
+    // Scaled forms ride XMX tiles under the bf16 floor.
+
+    // Tile::R16 covers m = 2..8.
+    min_m_scaled = 2, knob 1..=16;
+    min_n = 16, knob 1..=256;
     min_k = 64, knob 16..=256;
     band = 8, knob 1..=64;
     block_m, knob 16..=128, unset;
-    block_n, knob 64..=128, unset;
+    block_n, knob 32..=128, unset;
+    // Low-M tiles leave most Xe2 cores idle.
+
+    // One m=32, n=4096 tile launches 64 R32 groups.
+
+    // Two groups share each Xe2 core.
+
+    // A narrow n = 16..128 tile launches one or two groups.
+
+    // Split the K depth until the grid reaches `split_k_wgs`.
+
+    // `split_k_max` and the strip depth cap each split.
+
+    // One extra pass reduces the partial planes.
+
+    // So a single-group tile still fills all 32 cores.
+
+    // Rows above `SPLIT_MAX_M` keep one split.
+
+    // Their 1024-group grids stay untouched.
+
+    // `split_k_min_k` leaves shallow GEMMs on one pass.
+    split_k_wgs = 256, knob 0..=1024;
+    split_k_max = 32, knob 1..=64;
+    split_k_min_k = 1024, knob 0..=16_384;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,10 +92,6 @@ impl MmForm {
     fn name(self) -> &'static str {
         self.meta().2
     }
-
-    fn scaled(self) -> bool {
-        matches!(self, MmForm::Q4_0 | MmForm::Q8_0 | MmForm::Mxfp8)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +99,8 @@ enum Tile {
     R16,
     R32,
     R64,
+    R64x32,
+    R16x32,
     R64x128,
     R128x128,
 }
@@ -82,6 +111,8 @@ impl Tile {
             Tile::R16 => (16, 64),
             Tile::R32 => (32, 64),
             Tile::R64 => (64, 64),
+            Tile::R64x32 => (64, 32),
+            Tile::R16x32 => (16, 32),
             Tile::R64x128 => (64, 128),
             Tile::R128x128 => (128, 128),
         }
@@ -91,6 +122,7 @@ impl Tile {
         match self {
             Tile::R128x128 => 512,
             Tile::R64x128 => 256,
+            Tile::R16x32 => 64,
             _ => 128,
         }
     }
@@ -100,6 +132,8 @@ impl Tile {
             Tile::R16 => "TILE_R16",
             Tile::R32 => "TILE_R32",
             Tile::R64 => "TILE_R64",
+            Tile::R64x32 => "TILE_R64X32",
+            Tile::R16x32 => "TILE_R16X32",
             Tile::R64x128 => "TILE_R64X128",
             Tile::R128x128 => "TILE_R128X128",
         }
@@ -110,29 +144,32 @@ impl Tile {
             Tile::R16 => "r16",
             Tile::R32 => "r32",
             Tile::R64 => "r64",
+            Tile::R64x32 => "r64x32",
+            Tile::R16x32 => "r16x32",
             Tile::R64x128 => "r64x128",
             Tile::R128x128 => "r128x128",
         }
     }
 
-    fn bk(self, form: MmForm) -> usize {
-        if self == Tile::R128x128 && !form.scaled() {
-            64
-        } else {
-            BK
-        }
-    }
-
-    fn smem(self, form: MmForm) -> usize {
+    fn smem(self) -> usize {
         let (bm, bn) = self.dims();
-        let ksteps = self.bk(form) / 16;
-        ksteps * bm * 16 * 2 + ksteps * 8 * bn * 4 + bn * 4
+        let ksteps = BK / 16;
+        // Both staging buffers live at once: double the one-buffer bytes.
+        2 * (ksteps * bm * 16 * 2 + ksteps * 8 * bn * 4 + bn * 4)
     }
 }
 
-fn pick_tile(m: usize, n: usize, bm_opt: Option<usize>, bn_opt: Option<usize>) -> Tile {
+fn pick_tile(
+    m: usize,
+    n: usize,
+    min_n: usize,
+    bm_opt: Option<usize>,
+    bn_opt: Option<usize>,
+) -> Tile {
     if let (Some(bm), Some(bn)) = (bm_opt, bn_opt) {
         return match (bm, bn) {
+            (16, 32) => Tile::R16x32,
+            (64, 32) => Tile::R64x32,
             (16, _) => Tile::R16,
             (32, _) => Tile::R32,
             (128, _) => Tile::R128x128,
@@ -140,7 +177,11 @@ fn pick_tile(m: usize, n: usize, bm_opt: Option<usize>, bn_opt: Option<usize>) -
             _ => Tile::R64,
         };
     }
-    if m <= 16 {
+    // Narrow tiles when a 64-wide block would waste half.
+    let narrow = n >= min_n && n <= 32;
+    if narrow && m <= 16 {
+        Tile::R16x32
+    } else if m <= 16 {
         Tile::R16
     } else if m <= 32 {
         Tile::R32
@@ -148,32 +189,104 @@ fn pick_tile(m: usize, n: usize, bm_opt: Option<usize>, bn_opt: Option<usize>) -
         Tile::R128x128
     } else if n >= 128 && m.div_ceil(64) * n.div_ceil(128) >= 32 {
         Tile::R64x128
+    } else if narrow && m.div_ceil(64) * n.div_ceil(32) >= 16 {
+        Tile::R64x32
     } else {
         Tile::R64
     }
 }
 
-fn entry_name(form: MmForm, tile: Tile) -> &'static str {
-    let key = format!("intel_mm_{}_{}", form.tag(), tile.tag());
-    Box::leak(key.into_boxed_str())
+type SourceCache =
+    std::sync::Mutex<std::collections::HashMap<(u8, u8, u8), (&'static str, &'static str)>>;
+
+/// Work groups the tile grid launches at one K split.
+fn tiles_of(m: usize, n: usize, tile: Tile) -> usize {
+    let (bm, bn) = tile.dims();
+    m.div_ceil(bm) * n.div_ceil(bn)
 }
 
-type SourceCache =
-    std::sync::Mutex<std::collections::HashMap<(u8, u8), (&'static str, &'static str)>>;
+// Rounding keeps each 32-wide scale block aligned.
 
-fn mm_source(form: MmForm, tile: Tile) -> Source {
-    // Cache one specialized source per (form, tile) pair.
+/// K elements one split covers, rounded to a block.
+fn kstep(k: usize, ks: usize) -> usize {
+    if ks == 1 {
+        k
+    } else {
+        k.div_ceil(ks).div_ceil(BK) * BK
+    }
+}
+
+// Rounding `kstep` up can leave a trailing strip empty.
+
+// The reduce would sum that plane as garbage.
+
+// So shrink the split to the covering strips.
+
+/// Splits whose every strip holds rows.
+fn strips(k: usize, ks: usize) -> usize {
+    if ks == 1 {
+        1
+    } else {
+        k.div_ceil(kstep(k, ks)).min(ks)
+    }
+}
+
+// Each strip keeps two K blocks, keeping staging full.
+
+// The split stays under `max_split`.
+
+// Rows above `SPLIT_MAX_M` already fill the device.
+
+// A shallow `k` keeps the one-pass tile.
+
+/// K splits that bring a tile grid up to `min_wgs`.
+fn pick_split(
+    m: usize,
+    n: usize,
+    k: usize,
+    tile: Tile,
+    min_wgs: usize,
+    max_split: usize,
+    min_k: usize,
+) -> usize {
+    if min_wgs == 0 || m > SPLIT_MAX_M || k < min_k {
+        return 1;
+    }
+    let tiles = tiles_of(m, n, tile);
+    if tiles >= min_wgs {
+        return 1;
+    }
+    let cap = (k / BK / 2).min(max_split).max(1);
+    let ks = strips(k, min_wgs.div_ceil(tiles).min(cap));
+    if ks < 2 { 1 } else { ks }
+}
+
+fn mm_source(form: MmForm, tile: Tile, x_bf16: bool, y_bf16: bool) -> Source {
+    // Cache one specialized source per form, tile and activation.
     static CACHE: std::sync::OnceLock<SourceCache> = std::sync::OnceLock::new();
     let map = CACHE.get_or_init(Default::default);
-    let key = (form as u8, tile as u8);
+    let key = (form as u8, tile as u8, x_bf16 as u8 | ((y_bf16 as u8) << 1));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     let (text, entry) = *guard.entry(key).or_insert_with(|| {
-        let entry = entry_name(form, tile);
-        let prefix = format!(
+        let act = match (x_bf16, y_bf16) {
+            (false, false) => "",
+            (true, false) => "_x",
+            (false, true) => "_y",
+            (true, true) => "_a",
+        };
+        let entry: &'static str =
+            Box::leak(format!("intel_mm_{}{act}_{}", form.tag(), tile.tag()).into_boxed_str());
+        let mut prefix = format!(
             "#define {} 1\n#define {} 1\n#define INTEL_MM_ENTRY {entry}\n",
             form.define(),
             tile.define(),
         );
+        if x_bf16 {
+            prefix.push_str("#define X_BF16 1\n");
+        }
+        if y_bf16 {
+            prefix.push_str("#define Y_BF16 1\n");
+        }
         let full = Box::leak(format!("{prefix}{COMMON}{SOURCE}").into_boxed_str());
         (full, entry)
     });
@@ -188,10 +301,10 @@ fn mm_source(form: MmForm, tile: Tile) -> Source {
     work = self.m * self.n * self.k,
     guess = GUESS,
     accepts = mm_accepts,
-    emits = f32_only,
+    emits = mm_emits,
     needs = mm_needs(self),
     order = Order::PerConfig,
-    source = mm_source(self.kind, self.tile),
+    source = mm_source(self.kind, self.tile, self.x_bf16, self.y_bf16),
     launches = mm_launches,
     shape = mm_shape(self),
     load = mm_load,
@@ -201,16 +314,19 @@ struct IntelMm {
     n: usize,
     k: usize,
     mode: u32,
+    x_bf16: bool,
+    y_bf16: bool,
     band: usize,
     tile: Tile,
     kind: MmForm,
     form: &'static dyn Stored,
+    ks: usize,
 }
 
 fn mm_needs(k: &IntelMm) -> Needs {
     Needs {
         lanes: 0,
-        group_bytes: k.tile.smem(k.kind),
+        group_bytes: k.tile.smem(),
         group_threads: k.tile.threads(),
         compiler: true,
         lacks: INTEL_LACKS,
@@ -220,32 +336,45 @@ fn mm_needs(k: &IntelMm) -> Needs {
 }
 
 fn mm_shape(k: &IntelMm) -> Shape {
-    let (bm, bn) = k.tile.dims();
-    let tiles = k.m.div_ceil(bm) * k.n.div_ceil(bn);
-    Shape::grid((tiles, 1), k.tile.threads())
+    let (tiles, threads) = (tiles_of(k.m, k.n, k.tile) * k.ks, k.tile.threads());
+    Shape::grid((tiles, 1), threads)
 }
 
 fn mm_accepts(k: &IntelMm, input: usize, form: &dyn Stored) -> bool {
     if input >= 2 {
         return epi_accepts(k.mode, input, 2, rocm_o_bf16(k.mode), form);
     }
-    weight_x_accepts(input, false, k.form, form)
+    weight_x_accepts(input, k.x_bf16, k.form, form)
+}
+
+fn mm_emits(k: &IntelMm, form: &dyn Stored) -> bool {
+    x_accepts(k.y_bf16, form)
 }
 
 fn mm_load(k: &IntelMm, _: usize) -> Option<Load> {
-    let (bm, bn) = k.tile.dims();
-    let tiles = k.m.div_ceil(bm) * k.n.div_ceil(bn);
+    let tiles = tiles_of(k.m, k.n, k.tile);
     let threads = k.tile.threads();
-    let mut reads = vec![k.form.bytes(k.n * k.k) as f64, (4 * k.m * k.k) as f64];
-    push_epi_reads(&mut reads, k.mode, rocm_o_bf16(k.mode), k.m, k.n);
+    let x_elem = if k.x_bf16 { 2 } else { 4 };
+    // Split-K writes one f32 partial plane per strip.
+
+    // Otherwise the output narrows with `Y_BF16`.
+    let y_elem = if k.ks > 1 || !k.y_bf16 { 4 } else { 2 };
+    let span = k.k.div_ceil(k.ks);
+    let mut reads = vec![
+        k.form.bytes(k.n * span) as f64,
+        (x_elem * k.m * span) as f64,
+    ];
+    if k.ks == 1 {
+        push_epi_reads(&mut reads, k.mode, k.y_bf16, k.m, k.n);
+    }
     let mut load = Load {
-        threads: tiles * threads,
+        threads: tiles * k.ks * threads,
         group: threads,
-        trips: k.k.div_ceil(k.tile.bk(k.kind)) as f64,
+        trips: span.div_ceil(BK) as f64,
         reads,
-        written: (4 * k.m * k.n) as f64,
+        written: (y_elem * k.ks * k.m * k.n) as f64,
         flight: 1024.0,
-        group_bytes: k.tile.smem(k.kind) as f64,
+        group_bytes: k.tile.smem() as f64,
         ..Load::default()
     };
     load.trip.fresh = 1.0;
@@ -255,6 +384,8 @@ fn mm_load(k: &IntelMm, _: usize) -> Option<Load> {
 fn mm_launches(k: &IntelMm, step: &Step) -> Vec<Launch> {
     let mut args = crate::linear_args(step, k.mode, [k.m, k.n, k.k]);
     args.push(Arg::count(k.band));
+    args.push(Arg::count(k.ks));
+    args.push(Arg::count(kstep(k.k, k.ks)));
     vec![Launch {
         args,
         shape: mm_shape(k),
@@ -267,10 +398,13 @@ struct IntelSite {
     m: usize,
     n: usize,
     k: usize,
+    x_bf16: bool,
+    y_bf16: bool,
     band: usize,
     tile: Tile,
     kind: MmForm,
     form: &'static dyn Stored,
+    ks: usize,
 }
 
 impl MmDims for IntelSite {
@@ -290,16 +424,15 @@ fn check_mm(tree: &Tree, mat: T) -> Option<Result<IntelSite, String>> {
         m,
         n,
         k,
+        x_bf16,
         form,
         ..
-    } = match check_mm_base(tree, mat, false)? {
+    } = match check_mm_base(tree, mat, true)? {
         Ok(b) => b,
         Err(e) => return Some(Err(e)),
     };
+    let y_bf16 = tree.node(mat).form.name() == "bf16";
     let tune = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, m));
-    if m < tune.min_m() {
-        return Some(Err(format!("m={m} is below min_m={}", tune.min_m())));
-    }
     if n < tune.min_n() {
         return Some(Err(format!("n={n} is below min_n={}", tune.min_n())));
     }
@@ -324,17 +457,38 @@ fn check_mm(tree: &Tree, mat: T) -> Option<Result<IntelSite, String>> {
             )));
         }
     };
-    let tile = pick_tile(m, n, tune.block_m(), tune.block_n());
+    // Scaled forms pay the XMX tile at fewer rows.
+    let (m_floor, m_knob) = if kind == MmForm::Mxfp8 {
+        (tune.min_m_scaled(), "min_m_scaled")
+    } else {
+        (tune.min_m(), "min_m")
+    };
+    if m < m_floor {
+        return Some(Err(format!("m={m} is below {m_knob}={m_floor}")));
+    }
+    let tile = pick_tile(m, n, tune.min_n(), tune.block_m(), tune.block_n());
+    let ks = pick_split(
+        m,
+        n,
+        k,
+        tile,
+        tune.split_k_wgs(),
+        tune.split_k_max(),
+        tune.split_k_min_k(),
+    );
     Some(Ok(IntelSite {
         x,
         w,
         m,
         n,
         k,
+        x_bf16,
+        y_bf16,
         band: tune.band(),
         tile,
         kind,
         form,
+        ks,
     }))
 }
 
@@ -342,18 +496,134 @@ fn mm_site(tree: &Tree, mat: T) -> Option<IntelSite> {
     check_mm(tree, mat)?.ok()
 }
 
+/// Merge Split-K partial planes with the fused epilogue.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "intel_mm_reduce",
+    sizes = [self.m, self.n, self.ks],
+    work = self.m * self.n * self.ks,
+    guess = GUESS,
+    accepts = red_accepts,
+    emits = red_emits,
+    needs = Needs {
+        lanes: 0,
+        group_threads: RED_THREADS,
+        compiler: true,
+        lacks: INTEL_LACKS,
+        ..Needs::default()
+    },
+    order = Order::PerConfig,
+    source = red_source(self.y_bf16),
+    launches = red_launches,
+    load = red_load,
+)]
+struct IntelMmReduce {
+    m: usize,
+    n: usize,
+    ks: usize,
+    mode: u32,
+    y_bf16: bool,
+}
+
+fn red_source(y_bf16: bool) -> Source {
+    static CACHE: [std::sync::OnceLock<&'static str>; 2] =
+        [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
+    let text = *CACHE[usize::from(y_bf16)].get_or_init(|| {
+        let prefix = if y_bf16 { "#define Y_BF16 1\n" } else { "" };
+        Box::leak(format!("{prefix}{COMMON}{REDUCE}").into_boxed_str())
+    });
+    Source::only(Backend::Intel, text, "intel_mm_reduce")
+}
+
+fn red_accepts(k: &IntelMmReduce, input: usize, form: &dyn Stored) -> bool {
+    match input {
+        0 => form.name() == "f32",
+        _ => epi_accepts(k.mode, input, 1, rocm_o_bf16(k.mode), form),
+    }
+}
+
+fn red_emits(k: &IntelMmReduce, form: &dyn Stored) -> bool {
+    x_accepts(k.y_bf16, form)
+}
+
+fn red_load(r: &IntelMmReduce, _: usize) -> Option<Load> {
+    let total = r.m * r.n;
+    let groups = total.div_ceil(RED_THREADS);
+    let y_elem = if r.y_bf16 { 2 } else { 4 };
+    let mut reads = vec![(4 * total * r.ks) as f64];
+    push_epi_reads(&mut reads, r.mode, r.y_bf16, r.m, r.n);
+    Some(Load {
+        threads: groups * RED_THREADS,
+        group: RED_THREADS,
+        trips: r.ks as f64,
+        reads,
+        written: (y_elem * total) as f64,
+        flight: 512.0,
+        ..Load::default()
+    })
+}
+
+fn red_launches(r: &IntelMmReduce, step: &Step) -> Vec<Launch> {
+    let pick = |on, idx| step.read(if on { idx } else { 0 });
+    vec![Launch {
+        args: vec![
+            step.read(0),
+            pick(has_other(r.mode), 1),
+            pick(has_bias2(r.mode), 2),
+            step.out(),
+            Arg::count(r.m),
+            Arg::count(r.n),
+            Arg::count(r.ks),
+            Arg::value(&r.mode),
+        ],
+        shape: Shape::grid(((r.m * r.n).div_ceil(RED_THREADS), 1), RED_THREADS),
+    }]
+}
+
 fn propose_intel_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (site, epi) = match_epi_site(tree, at, mm_site)?;
+    let ks = site.ks;
+    let y_bf16 = if epi.mode == 0 {
+        site.y_bf16
+    } else {
+        epi.y_bf16
+    };
     let kernel = IntelMm {
         m: site.m,
         n: site.n,
         k: site.k,
-        mode: epi.mode,
+        // A split strip writes raw partials.
+
+        // The epilogue rides the reduce pass.
+        mode: if ks > 1 { 0 } else { epi.mode },
+        x_bf16: site.x_bf16,
+        y_bf16: ks == 1 && y_bf16,
         band: site.band,
         tile: site.tile,
         kind: site.kind,
         form: site.form,
+        ks,
     };
+    if ks > 1 {
+        let reduce = IntelMmReduce {
+            m: site.m,
+            n: site.n,
+            ks,
+            mode: epi.mode,
+            y_bf16,
+        };
+        let mut reads = vec![Read::Draft(0)];
+        reads.extend(epi.other.map(Read::Node));
+        reads.extend(epi.bias2.map(Read::Node));
+        return Some(vec![
+            Draft::new(
+                kernel,
+                [Read::Node(site.x), Read::Node(site.w)],
+                ks * site.m * site.n,
+            ),
+            Draft::new(reduce, reads, site.m * site.n),
+        ]);
+    }
     let mut reads = vec![Read::Node(site.x), Read::Node(site.w)];
     if let Some(other) = epi.other {
         reads.push(Read::Node(other));

@@ -12,10 +12,11 @@ pub use tessera_lower::{Device, Pins};
 use tessera_lower::{Limits, Pick, Settings, Shape, Source, View, lower};
 use tessera_run::{Run, open};
 use tessera_run_device as _;
-pub use tessera_testkit::Noise;
+use tessera_testkit::Noise;
 use tessera_testkit::graphs::gqa_attend_rows;
+use tessera_testkit::graphs::linear;
 use tessera_testkit::graphs::push_node;
-pub use tessera_testkit::graphs::{linear, ragged_delta, with_stage};
+pub use tessera_testkit::graphs::ragged_delta;
 use tessera_testkit::{cosine_f32, delta_inputs, max_abs_diff};
 use tessera_trace::{EntryKind, Model, Port, Taps, TensorType, Weights};
 
@@ -80,7 +81,7 @@ fn with_relu2(mut g: Graph) -> Graph {
 }
 
 /// True when a `g` kernel name starts with `pfx`.
-pub fn has_prefix(g: &Graph, dims: &[(DimName, u64)], dev: &Device, pfx: &str) -> bool {
+pub(crate) fn has_prefix(g: &Graph, dims: &[(DimName, u64)], dev: &Device, pfx: &str) -> bool {
     lower(g, 0, dims, dev)
         .unwrap()
         .steps
@@ -186,7 +187,7 @@ pub fn intel_gpu() -> (Settings, tessera_gpukit::LowerPlatform) {
     (settings, plat)
 }
 
-pub fn check_linear_parity(
+pub(crate) fn check_linear_parity(
     dev: &Device,
     settings: &Settings,
     prefix: &str,
@@ -952,9 +953,20 @@ fn run_decode_cpu(dir: &std::path::Path, fmt: u32, kpf: u32, body: &str) -> Stri
 }
 
 mod gemv_harness;
+mod mm_harness;
+mod mm_splitk_harness;
 mod qsa_keys_gpu;
 mod qsa_keys_harness;
 pub use gemv_harness::{mxfp4_off, parity, xe2_gemv_dispatch};
+pub use mm_harness::{
+    bf16_floor_gap, dpas_hardware_parity, gemv_hardware_parity, mm_smem_bounds_hold,
+    mxfp8_prefill_dense_tile, mxfp8_scale_fold_exact, n24_picks_narrow_tiles, n24_tile_parity,
+    narrow_tiles_compile_gate, xe2_plan_rows_scope, xe2_selection,
+};
+pub use mm_splitk_harness::{
+    reduce_matches_cpu, splitk_compile_gate, splitk_covers_narrow_tiles, splitk_fills_low_m,
+    splitk_hardware_parity, splitk_leaves_prefill_alone, splitk_strips,
+};
 pub use qsa_keys_gpu::{intel_settings, keys_parity_ragged, keys_parity_whole};
 pub use qsa_keys_harness::{
     emits_slm_tables, prepares_exlr8_keys, prepares_expand_short_context, prepares_ragged_keys,

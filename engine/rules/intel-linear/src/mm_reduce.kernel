@@ -1,0 +1,29 @@
+// Intel Xe2 split-K partial-sum reduce with the fused epilogue.
+
+#define MM_RED_THREADS 256u
+
+kernel void intel_mm_reduce(
+    global const float *part,
+    OC_PTR other,
+    global const uchar *bias_p,
+    O_PTR out,
+    uint m,
+    uint n,
+    uint ks,
+    uint mode)
+{
+    uint total = m * n;
+    uint i = get_group_id(0) * MM_RED_THREADS + get_local_id(0);
+    if (i >= total) {
+        return;
+    }
+    // Plane `s` holds one K strip of every row.
+
+    // One strided sweep covers the `ks` planes.
+    float v = 0.0f;
+    for (uint s = 0u; s < ks; s++) {
+        v += part[(ulong)s * total + i];
+    }
+    uint row = i / n;
+    store_epi_1(v, other, bias_p, out, row, i - row * n, n, mode);
+}
