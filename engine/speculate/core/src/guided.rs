@@ -7,7 +7,7 @@ use tessera_engine_hooks::{
 };
 
 /// Upper bound on speculative tokens plus fast-forwarded forced spans.
-pub(crate) const MAX_FF_BLOCK: usize = 16;
+pub const MAX_FF_BLOCK: usize = 16;
 
 use tessera_engine_hooks::sample::plan::WalkPlan;
 

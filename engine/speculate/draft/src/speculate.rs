@@ -14,10 +14,11 @@ use tessera_interp::Tensor;
 use tessera_lower::{Cache, Device, Recipe, Settings, Slot, Wants, Weight};
 use tessera_models::dflash_beam::{BeamCfg, BeamState, attach_beam_outputs, has_cached_entry};
 use tessera_models::dflash_ttt::{TttCfg, TttState, attach_outputs, draft_outputs};
-use tessera_run::{Error as RunError, PlanSpec, Run, Sum, TapStageOp, open};
+pub(crate) use tessera_run::SharedSum;
+use tessera_run::{Error as RunError, PlanSpec, Run, SharedTransport, Sum, TapStageOp, open};
 pub(crate) use tessera_speculate_core::dfly::DflyCopy as D2dCopy;
-pub(crate) use tessera_speculate_core::spec_wire::SharedSum;
-use tessera_speculate_core::spec_wire::{PleState, SharedTransport, agree_ple_mode, fill_d2d};
+use tessera_speculate_core::dfly::fill_d2d;
+use tessera_speculate_core::ple::{PleState, agree_ple_mode};
 
 /// Shared runner, plan cache and profile state for drafters.
 pub struct DraftCore {

@@ -1,11 +1,12 @@
 //! Hy4-flash DFly2 graph preparation and step tensor packing.
 
-use tessera_engine_hooks::{Error, Place, TapsIn, context_bucket, row_bucket};
+use tessera_engine_hooks::{Error, Place, TapsIn, context_bucket, copy_pad_rows, row_bucket};
 use tessera_graph::DimName::{Context, Hidden, Picks, Rows, Seqs};
 use tessera_graph::{DimName, Graph};
 use tessera_interp::Tensor;
-use tessera_lower::Recipe;
+use tessera_lower::{Recipe, Slot};
 use tessera_models::hy4::dfly;
+use tessera_run::Run;
 
 const BLOCK_DIM: DimName = DimName::named("Block");
 const CTX_KV_DIM: DimName = DimName::named("CtxKv");
@@ -26,6 +27,12 @@ pub struct DflyCopy {
     pub rows: usize,
     pub pad_to: usize,
     pub width: usize,
+}
+
+/// Copies `rows` at `dst_row` and pads tail to `pad_to`.
+pub fn fill_d2d(runner: &mut dyn Run, dst: Slot, copy: DflyCopy) -> Result<(), Error> {
+    let shape = (copy.dst_row, copy.rows, copy.pad_to, copy.width);
+    copy_pad_rows(runner, dst, copy.src, shape)
 }
 
 /// Prepared DFly2 step feeds, copies, and dim sizes.

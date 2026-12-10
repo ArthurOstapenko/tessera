@@ -16,7 +16,7 @@ mod guided_test;
 pub mod interleave;
 #[cfg(test)]
 mod interleave_test;
+pub mod ple;
 pub use admit::mode;
 pub mod spec_len;
-pub mod spec_wire;
 pub mod suffix;

@@ -8,7 +8,7 @@ use tessera_interp::Tensor;
 use tessera_lower::{Slot, Wants};
 use tessera_run::Error as RunError;
 use tessera_run::slice::{OVERLAP_EV_DONE, OVERLAP_EV_TAPS, OVERLAP_LANE};
-use tessera_speculate_core::spec_wire::fill_d2d;
+use tessera_speculate_core::dfly::fill_d2d;
 
 /// Prepared Entry-2 (`ctx_pre`) launch awaiting target's tap-ready event.
 #[derive(Clone, Copy)]

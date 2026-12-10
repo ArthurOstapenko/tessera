@@ -1,11 +1,12 @@
 //! Online dual-drafter selection combining DFlash and native MTP.
 
+use crate::solo::{Prefilled, SoloDraft, SpecReq, run_solo};
 use crate::spec_len::{CostModel, SpecLen, SpecStats};
-use crate::spec_loop::{SpecReq, run_speculate, spec_entry};
+use crate::spec_loop::spec_entry;
 use std::sync::Arc;
 use switch::{DWELL, SWITCHES};
 use tessera_engine_comm::{Reader, Writer};
-use tessera_engine_hooks::{Error, Event, Hooks, TapsBuf, TapsIn};
+use tessera_engine_hooks::{Error, Event, GumbelKey, Hooks, TapsBuf, TapsIn};
 use tessera_speculate_core::adaptive::{Mode, ModeState, ModeTokens};
 use tessera_speculate_draft::{Drafter, MtpDrafter, draft_mtp, flush_mtp};
 
@@ -707,117 +708,162 @@ fn run_dual_req(
     selector: DualSelector,
     emit: &mut dyn FnMut(Event) -> bool,
 ) -> Result<SpecStats, Error> {
-    let block = dflash.block();
     let (d_width, m_width) = (dflash.tap_width(), mtp.hidden());
-    let (total, max_ctx, d_ctx) = (
-        d_width + m_width,
-        target.context().min(mtp.context()),
-        dflash.context(),
-    );
     let win = dflash.sliding_window();
-    let drop_before = win.map_or(0, |w| req.request.tokens.len().saturating_sub(w));
-    dflash.ttt.reset_slot(0);
-    let mut pair = (dflash, mtp);
-    let res = run_speculate(
-        target,
-        &mut pair,
-        req,
-        emit,
-        |target, (dflash, mtp), pos, prompt, len, taps| {
-            let raw = taps.into_host(target.runner(), total)?;
-            let (d_taps, m_taps) = split_taps(&raw, len, d_width, m_width);
-            let end = pos + len;
-            if end > drop_before && (prompt.len() - drop_before) + block <= d_ctx {
-                let skip = drop_before.saturating_sub(pos);
-                let (d_end, d_pos) = (end - drop_before, pos + skip - drop_before);
-                let (in_t, w) = (
-                    TapsIn::Host(&d_taps[skip * d_width..]),
-                    dflash.draft_wants(),
-                );
-                dflash.run_taps(0, prompt[end], d_end, d_pos, in_t, w)?;
-            }
-            if prompt.len() <= max_ctx {
-                let shifted = &prompt[pos + 1..end + 1];
-                let wants = mtp.wants();
-                mtp.run_taps(
-                    target,
-                    (0, pos as u32),
-                    shifted,
-                    TapsIn::Host(&m_taps),
-                    wants,
-                    true,
-                )?;
-            }
-            Ok(())
-        },
-        |target, _, pos, prompt, anchor, taps| {
-            let len = prompt.len() - pos;
-            let raw = taps.into_host(target.runner(), total)?;
-            let (d_all, m_taps) = split_taps(&raw, len, d_width, m_width);
-            let skip = drop_before.saturating_sub(pos);
-            let (d_pending, d_ctx_pos) =
-                (d_all[skip * d_width..].to_vec(), pos + skip - drop_before);
-            let m_tokens: Vec<u32> = prompt[pos + 1..].iter().copied().chain([anchor]).collect();
-            Ok(DualState::new(
-                selector,
-                (drop_before, d_ctx_pos, d_pending),
-                (pos as u32, m_tokens, m_taps),
-            ))
-        },
-        |target, (dflash, mtp), st, start, anchor, remaining| {
-            let room = remaining
-                .saturating_sub(1)
-                .min(max_ctx.saturating_sub(start + 1));
-            if room == 0 {
-                return Ok(None);
-            }
-            let step = DualStep {
-                slot: 0,
-                start,
-                anchor,
-                room,
-                depth,
-                max_ctx,
-                chunk: usize::MAX,
-            };
-            let (drafts, _) = st.draft(target, dflash, mtp, step)?;
-            Ok(Some(drafts))
-        },
-        |target,
-         (dflash, _),
-         st,
-         _start,
-         (spec_n, spec_acc),
-         commit,
-         posterior,
-         block_taps,
-         stats| {
-            let raw = block_taps.into_host(target.runner(), total)?;
-            let (d_taps, m_taps) = split_taps(&raw, commit, d_width, m_width);
-            if !st.selector.use_mtp() {
-                crate::spec_loop::ttt_observe_solo(
-                    &mut dflash.ttt,
-                    target,
-                    0,
-                    None,
-                    &posterior[..commit],
-                    spec_n,
-                    None,
-                )?;
-            } else {
-                dflash.ttt.clear_cached([0]);
-            }
-            st.observe(
-                spec_n,
-                spec_acc,
-                &posterior[..commit],
-                &d_taps,
-                &m_taps,
-                Some(stats),
-            );
-            Ok(())
-        },
-    );
-    pair.0.ttt.reset_slot(0);
+    let mut solo = DualSolo {
+        block: dflash.block(),
+        d_width,
+        m_width,
+        total: d_width + m_width,
+        max_ctx: target.context().min(mtp.context()),
+        d_ctx: dflash.context(),
+        drop_before: win.map_or(0, |w| req.request.tokens.len().saturating_sub(w)),
+        depth,
+        selector: Some(selector),
+        dflash,
+        mtp,
+    };
+    solo.dflash.ttt.reset_slot(0);
+    let res = run_solo(target, &mut solo, req, emit);
+    solo.dflash.ttt.reset_slot(0);
     res
+}
+
+struct DualSolo<'a> {
+    dflash: &'a mut Drafter,
+    mtp: &'a mut MtpDrafter,
+    selector: Option<DualSelector>,
+    block: usize,
+    d_width: usize,
+    m_width: usize,
+    total: usize,
+    max_ctx: usize,
+    d_ctx: usize,
+    drop_before: usize,
+    depth: usize,
+}
+
+impl SoloDraft for DualSolo<'_> {
+    type State = DualState;
+
+    fn on_chunk(
+        &mut self,
+        target: &mut dyn Hooks,
+        pos: usize,
+        prompt: &[u32],
+        len: usize,
+        taps: TapsBuf,
+    ) -> Result<(), Error> {
+        let (dflash, mtp) = (&mut *self.dflash, &mut *self.mtp);
+        let (block, d_width, m_width, total) = (self.block, self.d_width, self.m_width, self.total);
+        let (max_ctx, d_ctx, drop_before) = (self.max_ctx, self.d_ctx, self.drop_before);
+        let raw = taps.into_host(target.runner(), total)?;
+        let (d_taps, m_taps) = split_taps(&raw, len, d_width, m_width);
+        let end = pos + len;
+        if end > drop_before && (prompt.len() - drop_before) + block <= d_ctx {
+            let skip = drop_before.saturating_sub(pos);
+            let (d_end, d_pos) = (end - drop_before, pos + skip - drop_before);
+            let (in_t, w) = (
+                TapsIn::Host(&d_taps[skip * d_width..]),
+                dflash.draft_wants(),
+            );
+            dflash.run_taps(0, prompt[end], d_end, d_pos, in_t, w)?;
+        }
+        if prompt.len() <= max_ctx {
+            let shifted = &prompt[pos + 1..end + 1];
+            let wants = mtp.wants();
+            mtp.run_taps(
+                target,
+                (0, pos as u32),
+                shifted,
+                TapsIn::Host(&m_taps),
+                wants,
+                true,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn init(&mut self, target: &mut dyn Hooks, at: Prefilled<'_>) -> Result<DualState, Error> {
+        let (pos, prompt, anchor) = (at.pos, at.prompt, at.anchor);
+        let (d_width, m_width, total) = (self.d_width, self.m_width, self.total);
+        let drop_before = self.drop_before;
+        let selector = self.selector.take().expect("init runs once per request");
+        let len = prompt.len() - pos;
+        let raw = at.taps.into_host(target.runner(), total)?;
+        let (d_all, m_taps) = split_taps(&raw, len, d_width, m_width);
+        let skip = drop_before.saturating_sub(pos);
+        let (d_pending, d_ctx_pos) = (d_all[skip * d_width..].to_vec(), pos + skip - drop_before);
+        let m_tokens: Vec<u32> = prompt[pos + 1..].iter().copied().chain([anchor]).collect();
+        Ok(DualState::new(
+            selector,
+            (drop_before, d_ctx_pos, d_pending),
+            (pos as u32, m_tokens, m_taps),
+        ))
+    }
+
+    fn draft(
+        &mut self,
+        target: &mut dyn Hooks,
+        st: &mut DualState,
+        (start, anchor, remaining): (usize, u32, usize),
+        _: Option<GumbelKey>,
+    ) -> Result<Option<Vec<u32>>, Error> {
+        let (dflash, mtp) = (&mut *self.dflash, &mut *self.mtp);
+        let (depth, max_ctx) = (self.depth, self.max_ctx);
+        let room = remaining
+            .saturating_sub(1)
+            .min(max_ctx.saturating_sub(start + 1));
+        if room == 0 {
+            return Ok(None);
+        }
+        let step = DualStep {
+            slot: 0,
+            start,
+            anchor,
+            room,
+            depth,
+            max_ctx,
+            chunk: usize::MAX,
+        };
+        let (drafts, _) = st.draft(target, dflash, mtp, step)?;
+        Ok(Some(drafts))
+    }
+
+    fn advance(
+        &mut self,
+        target: &mut dyn Hooks,
+        st: &mut DualState,
+        (_, (spec_n, spec_acc), commit, _): (usize, (usize, usize), usize, f64),
+        (posterior, block_taps): (&[u32], TapsBuf),
+        stats: &mut SpecStats,
+        _: Option<(&[f32], usize)>,
+    ) -> Result<(), Error> {
+        let (dflash, d_width, m_width) = (&mut *self.dflash, self.d_width, self.m_width);
+        let total = self.total;
+        let raw = block_taps.into_host(target.runner(), total)?;
+        let (d_taps, m_taps) = split_taps(&raw, commit, d_width, m_width);
+        if !st.selector.use_mtp() {
+            crate::spec_loop::ttt_observe_solo(
+                &mut dflash.ttt,
+                target,
+                0,
+                None,
+                &posterior[..commit],
+                spec_n,
+                None,
+            )?;
+        } else {
+            dflash.ttt.clear_cached([0]);
+        }
+        st.observe(
+            spec_n,
+            spec_acc,
+            &posterior[..commit],
+            &d_taps,
+            &m_taps,
+            Some(stats),
+        );
+        Ok(())
+    }
 }

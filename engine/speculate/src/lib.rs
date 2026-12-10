@@ -5,6 +5,7 @@ mod batch_spec;
 mod dfly_draft;
 mod dual;
 mod mtp_draft;
+mod solo;
 mod spec_loop;
 mod speculate;
 

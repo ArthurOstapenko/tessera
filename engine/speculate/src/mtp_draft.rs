@@ -2,10 +2,11 @@
 
 use crate::SpecStats;
 use crate::draft_vocab::DraftVocabState;
+use crate::solo::{Prefilled, SoloDraft, SpecReq, run_solo};
 use crate::spec_len::{CostModel, SpecLen};
-use crate::spec_loop::{SpecReq, run_speculate, spec_entry};
+use crate::spec_loop::spec_entry;
 use crate::suffix::{MtpPolicy, SuffixCfg, SuffixState};
-use tessera_engine_hooks::{Error, Event, Hooks};
+use tessera_engine_hooks::{Error, Event, GumbelKey, Hooks, TapsBuf};
 use tessera_lower::Wants;
 use tessera_speculate_draft::{MtpDrafter, draft_mtp, split_tail_prefill, warm_solo_ple};
 
@@ -75,107 +76,167 @@ fn run_mtp_req(
     policy: MtpPolicy,
     emit: &mut dyn FnMut(Event) -> bool,
 ) -> Result<SpecStats, Error> {
-    let (spec, scfg) = (
-        policy.spec,
-        policy
-            .suffix
-            .when(req.request.guide.is_none() && req.request.min_tokens == 0),
-    );
-    let hidden = drafter.hidden();
-    let max_ctx = target.context().min(drafter.context());
-    run_speculate(
-        target,
+    let scfg = policy
+        .suffix
+        .when(req.request.guide.is_none() && req.request.min_tokens == 0);
+    let mut solo = MtpSolo {
+        hidden: drafter.hidden(),
+        max_ctx: target.context().min(drafter.context()),
         drafter,
-        req,
-        emit,
-        |target, drafter, pos, prompt, len, taps| {
-            if prompt.len() <= max_ctx {
-                let t = &prompt[pos + 1..pos + len + 1];
-                drafter.run_taps(target, (0, pos as u32), t, taps.as_in(), Wants::NONE, true)?;
-            }
-            Ok(())
-        },
-        |target, drafter, pos, prompt, anchor, taps| {
-            let mut hist = prompt.to_vec();
-            hist.push(anchor);
-            let suffix = SuffixState::new(scfg, &hist);
-            let mut vocab = DraftVocabState::new(prompt, target.draft_vocab_cap());
-            vocab.observe(&[anchor]);
-            let pend: Vec<u32> = prompt[pos + 1..].iter().copied().chain([anchor]).collect();
-            let (s, p, t) = split_tail_prefill(target, drafter, 0, pos, pend, taps, hidden)?;
-            Ok((s, p, t, spec, None::<Vec<f32>>, vocab, hist, suffix))
-        },
-        |target,
-         drafter,
-         (pstart, ptoks, ptaps, spec, last_lp, vocab, hist, suffix),
-         start,
-         anchor,
-         remaining| {
-            let flush = |d: &mut MtpDrafter, t: &mut dyn Hooks| {
-                d.run_taps(t, (0, *pstart), ptoks, ptaps.as_in(), Wants::NONE, true)
-            };
-            if remaining == 0 {
-                if !ptoks.is_empty() && (*pstart as usize + ptoks.len()) <= max_ctx {
-                    flush(drafter, target)?;
-                }
-                *last_lp = None;
-                return Ok(None);
-            }
-            let room = remaining
-                .saturating_sub(1)
-                .min(max_ctx.saturating_sub(start + 1));
-            let avail = depth.min(spec.max_k()).min(room);
-            if avail == 0 {
-                return Ok(None);
-            }
-            let slim = room.min(target.exact_tail_slack());
-            if let Some(drafts) = suffix.peek_direct(hist, slim) {
+        depth,
+        spec: Some(policy.spec),
+        scfg,
+    };
+    run_solo(target, &mut solo, req, emit)
+}
+
+struct MtpSolo<'a> {
+    drafter: &'a mut MtpDrafter,
+    depth: usize,
+    hidden: usize,
+    max_ctx: usize,
+    spec: Option<SpecLen>,
+    scfg: SuffixCfg,
+}
+
+struct MtpState {
+    pstart: u32,
+    ptoks: Vec<u32>,
+    ptaps: TapsBuf,
+    spec: SpecLen,
+    last_lp: Option<Vec<f32>>,
+    vocab: DraftVocabState,
+    hist: Vec<u32>,
+    suffix: SuffixState,
+}
+
+impl SoloDraft for MtpSolo<'_> {
+    type State = MtpState;
+
+    fn on_chunk(
+        &mut self,
+        target: &mut dyn Hooks,
+        pos: usize,
+        prompt: &[u32],
+        len: usize,
+        taps: TapsBuf,
+    ) -> Result<(), Error> {
+        if prompt.len() <= self.max_ctx {
+            let t = &prompt[pos + 1..pos + len + 1];
+            let d = &mut *self.drafter;
+            d.run_taps(target, (0, pos as u32), t, taps.as_in(), Wants::NONE, true)?;
+        }
+        Ok(())
+    }
+
+    fn init(&mut self, target: &mut dyn Hooks, at: Prefilled<'_>) -> Result<MtpState, Error> {
+        let (pos, prompt, anchor) = (at.pos, at.prompt, at.anchor);
+        let (drafter, hidden) = (&mut *self.drafter, self.hidden);
+        let spec = self.spec.take().expect("init runs once per request");
+        let mut hist = prompt.to_vec();
+        hist.push(anchor);
+        let suffix = SuffixState::new(self.scfg, &hist);
+        let mut vocab = DraftVocabState::new(prompt, target.draft_vocab_cap());
+        vocab.observe(&[anchor]);
+        let pend: Vec<u32> = prompt[pos + 1..].iter().copied().chain([anchor]).collect();
+        let (pstart, ptoks, ptaps) =
+            split_tail_prefill(target, drafter, 0, pos, pend, at.taps, hidden)?;
+        Ok(MtpState {
+            pstart,
+            ptoks,
+            ptaps,
+            spec,
+            last_lp: None,
+            vocab,
+            hist,
+            suffix,
+        })
+    }
+
+    fn draft(
+        &mut self,
+        target: &mut dyn Hooks,
+        st: &mut MtpState,
+        (start, anchor, remaining): (usize, u32, usize),
+        _: Option<GumbelKey>,
+    ) -> Result<Option<Vec<u32>>, Error> {
+        let (drafter, depth, max_ctx) = (&mut *self.drafter, self.depth, self.max_ctx);
+        let MtpState {
+            pstart,
+            ptoks,
+            ptaps,
+            spec,
+            last_lp,
+            vocab,
+            hist,
+            suffix,
+        } = st;
+        let flush = |d: &mut MtpDrafter, t: &mut dyn Hooks| {
+            d.run_taps(t, (0, *pstart), ptoks, ptaps.as_in(), Wants::NONE, true)
+        };
+        if remaining == 0 {
+            if !ptoks.is_empty() && (*pstart as usize + ptoks.len()) <= max_ctx {
                 flush(drafter, target)?;
-                suffix.set_direct(drafts.len());
-                *last_lp = None;
-                warm_solo_ple(target, 0, start, anchor, &drafts);
-                return Ok(Some(drafts));
             }
-            let (mut drafts, lp) = draft_mtp(
-                target,
-                drafter,
-                spec,
-                0,
-                *pstart,
-                ptoks,
-                ptaps,
-                None,
-                start,
-                avail,
-                vocab.limit(),
-            )?;
-            if suffix.extend(hist, &mut drafts, slim) {
-                warm_solo_ple(target, 0, start, anchor, &drafts);
-            }
-            *last_lp = lp;
-            Ok(Some(drafts))
-        },
-        |_,
-         _,
-         (pending_start, pending_tokens, pending_taps, spec, last_lp, vocab, hist, suffix),
-         start,
-         (spec_n, spec_acc),
-         commit,
-         posterior,
-         mut taps,
-         stats| {
-            if spec_n > 0 {
-                let (mk, ma) = suffix.observe(spec_n, spec_acc);
-                spec.observe(mk, ma, (mk > 0).then_some(last_lp.as_deref()).flatten());
-                stats.mtp_steps += usize::from(mk > 0);
-            }
-            hist.extend_from_slice(&posterior[..commit]);
-            vocab.observe(&posterior[..commit]);
-            *pending_start = start as u32;
-            *pending_tokens = posterior[..commit].to_vec();
-            taps.keep_rows(commit, hidden);
-            *pending_taps = taps;
-            Ok(())
-        },
-    )
+            *last_lp = None;
+            return Ok(None);
+        }
+        let room = remaining
+            .saturating_sub(1)
+            .min(max_ctx.saturating_sub(start + 1));
+        let avail = depth.min(spec.max_k()).min(room);
+        if avail == 0 {
+            return Ok(None);
+        }
+        let slim = room.min(target.exact_tail_slack());
+        if let Some(drafts) = suffix.peek_direct(hist, slim) {
+            flush(drafter, target)?;
+            suffix.set_direct(drafts.len());
+            *last_lp = None;
+            warm_solo_ple(target, 0, start, anchor, &drafts);
+            return Ok(Some(drafts));
+        }
+        let (mut drafts, lp) = draft_mtp(
+            target,
+            drafter,
+            spec,
+            0,
+            *pstart,
+            ptoks,
+            ptaps,
+            None,
+            start,
+            avail,
+            vocab.limit(),
+        )?;
+        if suffix.extend(hist, &mut drafts, slim) {
+            warm_solo_ple(target, 0, start, anchor, &drafts);
+        }
+        *last_lp = lp;
+        Ok(Some(drafts))
+    }
+
+    fn advance(
+        &mut self,
+        _: &mut dyn Hooks,
+        st: &mut MtpState,
+        (start, (spec_n, spec_acc), commit, _): (usize, (usize, usize), usize, f64),
+        (posterior, mut taps): (&[u32], TapsBuf),
+        stats: &mut SpecStats,
+        _: Option<(&[f32], usize)>,
+    ) -> Result<(), Error> {
+        if spec_n > 0 {
+            let (mk, ma) = st.suffix.observe(spec_n, spec_acc);
+            let lp = (mk > 0).then_some(st.last_lp.as_deref()).flatten();
+            st.spec.observe(mk, ma, lp);
+            stats.mtp_steps += usize::from(mk > 0);
+        }
+        st.hist.extend_from_slice(&posterior[..commit]);
+        st.vocab.observe(&posterior[..commit]);
+        st.pstart = start as u32;
+        st.ptoks = posterior[..commit].to_vec();
+        taps.keep_rows(commit, self.hidden);
+        st.ptaps = taps;
+        Ok(())
+    }
 }
