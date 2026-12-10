@@ -5,9 +5,10 @@ use crate::arch::parse_keys;
 use crate::names::Rule;
 use std::error::Error;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tessera_checkpoint::{Offer, Shards, exlr8};
 use tessera_engine::qwen3_vl::VisionConfig;
-use tessera_engine::{PleConfig, PleRowFormat};
+use tessera_engine::{PleConfig, PleRowFormat, TrellisScales};
 
 pub type VisionOffer = (Option<PathBuf>, Box<dyn Offer>);
 
@@ -225,11 +226,30 @@ pub fn host_embed_named_vocab(
     if exlr8::is_release(dir) {
         let release = exlr8::open_manifest_vocab(dir, manifest, vocab)?;
         for stem in stems {
-            if let Some(sp) = release.raw_location(&format!("{stem}.weight"))?
+            let name = format!("{stem}.weight");
+            if let Some(sp) = release.raw_location(&name)?
                 && let Some((fmt, elem)) = direct_format(&sp.dtype)
                 && span_ok(&sp.shape, sp.bytes, elem)
             {
                 return Ok(Some(direct(sp, fmt)));
+            }
+            if let Some(rt) = release.row_trellis(&name)?
+                && want.is_none_or(|w| [rt.svh.len(), rt.suh.len()] == w)
+            {
+                let scales = Arc::new(TrellisScales {
+                    suh: rt.suh,
+                    svh: rt.svh,
+                });
+                let mut cfg = PleConfig::row_trellis(
+                    rt.span.path,
+                    rt.span.offset,
+                    rt.k,
+                    rt.codebook,
+                    scales,
+                    EMBED_CACHE_ROWS,
+                );
+                cfg.tables[0].shards[0].file = rt.span.file;
+                return Ok(Some(cfg));
             }
         }
         return Ok(None);

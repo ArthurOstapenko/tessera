@@ -53,7 +53,9 @@ pub use tessera_engine_hooks::{
     TokenSeq, VisualPrompt, VisualSpan, row_bucket,
 };
 pub(crate) use tessera_engine_hooks::{Hooks, TokenLogprob};
-pub use tessera_engine_hooks::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable};
+pub use tessera_engine_hooks::{
+    PleConfig, PleRowFormat, PleShard, PleStore, PleTable, TrellisScales,
+};
 pub use tessera_speculate::{
     BatchDFlash, BatchMtp, CostModel, DflyDrafter, DflySpeculate, Drafter, DualSelector,
     DualSpeculate, ModeTokens, MtpDrafter, MtpSpeculate, SpecLen, SpecStats, Speculate,

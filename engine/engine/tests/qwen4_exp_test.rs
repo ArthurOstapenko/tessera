@@ -482,6 +482,7 @@ fn host_embed_parity() {
             token_map: None,
             row_dim: Some(hidden),
             cache_rows: Some(64),
+            trellis: None,
         };
         let mut e_dev = open_target(&dev_step, &w_dev, 16, &host_settings());
         let (ple_path, ple_cfg) = if with_ple {

@@ -213,6 +213,7 @@ fn drafter_embed_parity() {
                         token_map: None,
                         row_dim: None,
                         cache_rows: None,
+                        trellis: None,
                     },
                     0,
                     16,

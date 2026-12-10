@@ -11,9 +11,10 @@ mod shard;
 use crate::file::{Error, File};
 use crate::offer::{Offer, Slice};
 pub use experts::Manifest;
+pub use format::RowTrellisSpan;
 #[cfg(test)]
 pub(crate) use format::Xxh64;
-use format::{BF16, FP32, codes, halves, matrix, packed_dense, packed_dense_axis0, record};
+use format::{codes, halves, matrix, packed_dense, packed_dense_axis0};
 use overlay::{Overlay, View};
 use pack::open_local;
 use shard::{
@@ -602,8 +603,11 @@ impl Release {
         self.with(file, |_| Ok(())).is_ok()
     }
 
-    /// Byte offset, dtype and shape for a plain tensor.
-    pub fn raw_location(&self, name: &str) -> Result<Option<RawSpan>, Error> {
+    fn try_view<T>(
+        &self,
+        name: &str,
+        read: impl FnOnce(View<'_>, &str) -> Result<Option<T>, Error>,
+    ) -> Result<Option<T>, Error> {
         let (file, local) = self.place(name);
         match self.with(&file, |_| Ok(())) {
             Ok(()) => {}
@@ -611,30 +615,17 @@ impl Release {
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         }
-        self.view(&file, |f| {
-            let (matrix, part) = match local.rsplit_once('.') {
-                Some((m, p)) if ["weight", "codes", "suh", "svh"].contains(&p) => (m, p),
-                _ => (local.as_str(), "weight"),
-            };
-            if part == "weight" && f.shape(&format!("{matrix}.record")).is_some() {
-                match record(f, matrix) {
-                    Ok(r) => {
-                        f.verify_matrix(matrix)?;
-                        let (ext, dt) = match r.format {
-                            BF16 => ("bf16", "BF16"),
-                            FP32 => ("fp32", "F32"),
-                            _ => return Ok(None),
-                        };
-                        return Ok(f
-                            .raw_span(&format!("{matrix}.{ext}"))?
-                            .filter(|s| s.dtype == dt && s.shape == [r.out, r.inp]));
-                    }
-                    Err(Error::Format(_)) if f.is_half(&local) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            f.raw_span(&local)
-        })
+        self.view(&file, |f| read(f, &local))
+    }
+
+    /// Byte offset, dtype and shape for a plain tensor.
+    pub fn raw_location(&self, name: &str) -> Result<Option<RawSpan>, Error> {
+        self.try_view(name, format::raw_span)
+    }
+
+    /// Byte offset, codebook, width, and scales for row trellis.
+    pub fn row_trellis(&self, name: &str) -> Result<Option<RowTrellisSpan>, Error> {
+        self.try_view(name, format::row_trellis)
     }
 
     /// Packed bytes of `name`, or `range` rows `(first, count)`.

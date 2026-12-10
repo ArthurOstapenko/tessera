@@ -350,3 +350,92 @@ fn qwen4_moe_ple() {
     assert_eq!(got.tables[0].vocab_sizes[0], 20_000_003);
     assert!(got.tables[1].vocab_sizes[0] > *got.tables[0].vocab_sizes.last().unwrap());
 }
+
+#[test]
+fn gemma4_host_ple() {
+    use std::sync::Arc;
+    use tessera_engine::gemma4::{small, stepper, stepper_host_ple};
+    use tessera_engine::trellis::{self, Codebook};
+    use tessera_engine::{
+        Engine, Linear, PleConfig, PleStore, Recipe, Row, Settings, Tensor, TrellisScales, sizer,
+    };
+    let mut c = small();
+    c.stack.vocab = 512;
+    c.per_layer = 256;
+    let (vocab, width) = (
+        c.stack.vocab as usize,
+        (c.stack.layers * c.per_layer) as usize,
+    );
+    let (k, book) = (4u32, Codebook::Mcg);
+    let rb = trellis::row_bytes(k, book, width).unwrap();
+    let raw: Vec<u8> = (0..vocab * rb)
+        .map(|i| (i.wrapping_mul(37) ^ 0x5A) as u8)
+        .collect();
+    let suh: Vec<f32> = (0..width).map(|i| 0.25 + (i % 7) as f32 * 0.05).collect();
+    let svh: Vec<f32> = (0..vocab).map(|r| 0.1 + (r % 5) as f32 * 0.05).collect();
+    let ple_want = trellis::rows(k, book, &raw, [&suh, &svh], |v| *v).unwrap();
+    let dir = tessera_testkit::Scratch::new("gemma4-host-ple");
+    let path = dir.join("ple.rows");
+    std::fs::write(&path, &raw).unwrap();
+    let cfg = PleConfig::row_trellis(path, 0, k, book, Arc::new(TrellisScales { suh, svh }), 32);
+    let mut store = PleStore::open(cfg.clone()).unwrap();
+    let check = store.fill_tokens(&[0, 5, 2, 5], 4).unwrap();
+    for (p, &t) in [0usize, 5, 2, 5].iter().enumerate() {
+        assert_eq!(
+            &check.floats().unwrap()[p * width..(p + 1) * width],
+            &ple_want[t * width..(t + 1) * width]
+        );
+    }
+    let (dev_g, host_g) = (stepper::<Linear>(&c), stepper_host_ple::<Linear>(&c));
+    let mut w_dev = tessera_testkit::weights(&dev_g, &mut tessera_testkit::Noise(7));
+    let ple_idx = dev_g
+        .weights
+        .iter()
+        .position(|w| w.path == [PathSeg::Field("ple_embed".into())])
+        .unwrap();
+    w_dev[ple_idx] = Tensor::f32(vec![vocab, width], ple_want);
+    let w_host: Vec<_> = w_dev
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != ple_idx)
+        .map(|(_, t)| t.clone())
+        .collect();
+    let settings = Settings {
+        backend: tessera_engine::Pick::Host,
+        ..Settings::default()
+    };
+    let measure = |g: &tessera_engine::Graph| {
+        let guard = sizer::sizing();
+        let _e = Engine::open(g.clone(), 8, &Recipe::default(), &settings).unwrap();
+        guard.sized()
+    };
+    let (sz_dev, sz_host) = (measure(&dev_g), measure(&host_g));
+    assert!(
+        sz_host.weights < sz_dev.weights && sz_host.largest < sz_dev.largest,
+        "dev={sz_dev:?} host={sz_host:?}"
+    );
+    let open = |g, ws: &[Tensor]| {
+        let mut e = Engine::open(g, 8, &Recipe::default(), &settings).unwrap();
+        for (i, t) in ws.iter().enumerate() {
+            e.load_weight(i as u32, &Weight::Floats(t.clone())).unwrap();
+        }
+        e
+    };
+    let (mut e_dev, mut e_host) = (open(dev_g, &w_dev), open(host_g, &w_host));
+    e_host.set_ple(PleStore::open(cfg).unwrap());
+    let mk = |tok, pos| Row {
+        slot: 0,
+        token: tok,
+        position: pos,
+    };
+    let pre: Vec<_> = [1u32, 3, 5, 2]
+        .iter()
+        .enumerate()
+        .map(|(p, &t)| mk(t, p as u32))
+        .collect();
+    assert_eq!(e_host.step(&pre).unwrap(), e_dev.step(&pre).unwrap());
+    assert_eq!(
+        e_host.step(&[mk(7, 4)]).unwrap(),
+        e_dev.step(&[mk(7, 4)]).unwrap()
+    );
+}

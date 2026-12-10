@@ -15,9 +15,10 @@ mod format_test;
 mod pool;
 #[cfg(test)]
 mod pool_test;
-pub use format::PleRowFormat;
+pub use format::{PleRowFormat, TrellisScales};
 use pool::{MultiSpan, ReadPool, Span, StoreState, check_extent, open_shard_files, read_multi};
 pub use pool::{engram_tables, ple_table_in};
+use tessera_mem::trellis::{self, Codebook};
 
 /// One contiguous row shard of an on-disk PLE table.
 #[derive(Clone, Debug)]
@@ -83,6 +84,7 @@ pub struct PleTable {
     pub token_map: Option<Vec<i32>>,
     pub row_dim: Option<usize>,
     pub cache_rows: Option<usize>,
+    pub trellis: Option<Arc<TrellisScales>>,
 }
 
 impl PleTable {
@@ -161,8 +163,23 @@ impl PleTable {
             };
             total_rows = next;
         }
-        (total_rows < needed_rows)
-            .then(|| format!("PLE shards cover {total_rows} rows, need {needed_rows}"))
+        if total_rows < needed_rows {
+            return Some(format!(
+                "PLE shards cover {total_rows} rows, need {needed_rows}"
+            ));
+        }
+        let is_trellis = matches!(self.format, PleRowFormat::RowTrellis { .. });
+        match (is_trellis, &self.trellis) {
+            (true, Some(sc)) if sc.suh.len() != row_dim => {
+                Some(format!("trellis suh len {} != {row_dim}", sc.suh.len()))
+            }
+            (true, Some(sc)) if (sc.svh.len() as u64) < needed_rows => {
+                Some(format!("trellis svh len {} < {needed_rows}", sc.svh.len()))
+            }
+            (true, None) => Some("row trellis requires scales".into()),
+            (false, Some(_)) => Some("trellis scales require RowTrellis".into()),
+            _ => None,
+        }
     }
 }
 
@@ -211,12 +228,35 @@ impl PleConfig {
                 token_map: None,
                 row_dim: None,
                 cache_rows: None,
+                trellis: None,
             }],
             pad_token: 0,
             stop_at_eos: false,
             row_dim,
             cache_rows,
         }
+    }
+
+    /// Direct row-trellis embedding table indexed by token id.
+    pub fn row_trellis(
+        path: PathBuf,
+        data_offset: u64,
+        k: u32,
+        codebook: Codebook,
+        scales: Arc<TrellisScales>,
+        cache_rows: usize,
+    ) -> Self {
+        let (vocab, row_dim) = (scales.svh.len(), scales.suh.len());
+        let mut cfg = Self::direct(
+            path,
+            data_offset,
+            PleRowFormat::RowTrellis { k, codebook },
+            vocab,
+            row_dim,
+            cache_rows,
+        );
+        cfg.tables[0].trellis = Some(scales);
+        cfg
     }
 
     pub fn heads(&self) -> usize {
@@ -423,7 +463,13 @@ impl TableReader {
         self.shards.partition_point(|s| s.row_end <= row_id)
     }
 
-    fn decode(&self, raw: &[u8], fp8_scale: f32, dst: &mut [f32]) {
+    fn decode(&self, row_id: u64, raw: &[u8], fp8_scale: f32, dst: &mut [f32]) {
+        if let PleRowFormat::RowTrellis { k, codebook } = self.cfg.format {
+            let sc = self.cfg.trellis.as_ref().expect("trellis scales");
+            trellis::decode_row(k, codebook, raw, &sc.suh, sc.svh[row_id as usize], dst)
+                .expect("validated row trellis");
+            return;
+        }
         self.cfg.format.decode(self.row_dim, raw, fp8_scale, dst);
     }
 
@@ -447,6 +493,7 @@ impl TableReader {
                         self.uniform_scale
                     };
                     self.decode(
+                        row_id,
                         &self.data[off..off + self.cache_bytes],
                         scale,
                         &mut out[dst_off..dst_off + dim],
@@ -525,7 +572,7 @@ impl TableReader {
                 let rel = sp.buf_off + ((row_id - r0) * rb) as usize;
                 let src = &self.read_buf[rel..rel + self.cache_bytes];
                 if let Some(out) = out.as_deref_mut() {
-                    self.decode(src, scale, &mut out[dst_off..dst_off + dim]);
+                    self.decode(row_id, src, scale, &mut out[dst_off..dst_off + dim]);
                 }
                 if need_cache {
                     let idx = self.slot_index(row_id);

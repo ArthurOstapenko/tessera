@@ -919,6 +919,7 @@ pub(crate) fn ple(ask: &Ask, weights: &Weights) -> Result<Option<PleConfig>> {
             token_map: None,
             row_dim: None,
             cache_rows: None,
+            trellis: None,
         });
     }
     if let Some(mut emb) = embed_cfg {

@@ -39,7 +39,7 @@ pub use gumbel::GumbelKey;
 pub use kept::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, ExactAdopt, Kept, SnapTrack};
 pub use lanes::Lanes;
 pub use place::{Place, open_rank, resolve_activations, resolve_engine, stored_device};
-pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable};
+pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable, TrellisScales};
 pub use sample::{PhaseState, Sampler, ThinkLimit, ThinkPhase, Thought, TokenSeq};
 pub use slot_snaps::{SlotSnaps, release_snaps, snap_need};
 pub use taps::{Pick, TapsBuf, TapsIn, VerifyOut, VerifyRows, read_dev_cols, split_taps};

@@ -306,6 +306,7 @@ pub(crate) fn ple(ask: &Ask, weights: &Weights) -> Result<Option<PleConfig>> {
             token_map: Some(lut.into_iter().map(|v| v as i32).collect()),
             row_dim: None,
             cache_rows: None,
+            trellis: None,
         });
     }
     Ok(Some(PleConfig {

@@ -2645,6 +2645,7 @@ dependencies = [
  "tessera-interp",
  "tessera-kv",
  "tessera-lower",
+ "tessera-mem",
  "tessera-models",
  "tessera-registry",
  "tessera-run",

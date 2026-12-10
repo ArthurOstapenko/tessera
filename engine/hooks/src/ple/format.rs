@@ -1,6 +1,14 @@
 //! On-disk row encodings and decoders for host PLE tables.
 
 use tessera_graph::{Bf16, E4M3};
+use tessera_mem::trellis::{self, Codebook};
+
+/// Column and row scales for a row-trellis PLE table.
+#[derive(Clone, Debug)]
+pub struct TrellisScales {
+    pub suh: Vec<f32>,
+    pub svh: Vec<f32>,
+}
 
 /// Standard QLoRA NF4 16-level quantization codebook.
 pub(super) const NF4_LUT: [f32; 16] = [
@@ -35,6 +43,8 @@ pub enum PleRowFormat {
     Fp8RowScale { stride: usize },
     /// Per-row BF16-scaled NF4 nibbles padded to `stride` bytes.
     Nf4RowScale { stride: usize },
+    /// Row-trellis codes with external `suh` and `svh` scales.
+    RowTrellis { k: u32, codebook: Codebook },
 }
 
 impl PleRowFormat {
@@ -45,6 +55,9 @@ impl PleRowFormat {
             Self::Bf16 => row_dim * 2,
             Self::Fp8(_) => row_dim,
             Self::Fp8RowScale { stride } | Self::Nf4RowScale { stride } => stride,
+            Self::RowTrellis { k, codebook } => {
+                trellis::row_bytes(k, codebook, row_dim).unwrap_or(0)
+            }
         }
     }
 
@@ -55,6 +68,9 @@ impl PleRowFormat {
             Self::Fp8(_) => row_dim,
             Self::Fp8RowScale { .. } => row_dim + 2,
             Self::Nf4RowScale { .. } => row_dim / 2 + 2,
+            Self::RowTrellis { k, codebook } => {
+                trellis::row_bytes(k, codebook, row_dim).unwrap_or(0)
+            }
         }
     }
 
@@ -76,6 +92,14 @@ impl PleRowFormat {
                 row_dim / 2 + 2
             )),
             Self::Nf4RowScale { .. } => None,
+            Self::RowTrellis { k, codebook }
+                if trellis::row_bytes(k, codebook, row_dim).is_none() =>
+            {
+                Some(format!(
+                    "invalid row-trellis K{k} {codebook:?} width {row_dim}"
+                ))
+            }
+            Self::RowTrellis { .. } => None,
         }
     }
 
@@ -117,6 +141,7 @@ impl PleRowFormat {
                     pair[1] = NF4_LUT[(byte >> 4) as usize] * scale;
                 }
             }
+            Self::RowTrellis { .. } => unreachable!("row trellis needs scales"),
         }
     }
 }

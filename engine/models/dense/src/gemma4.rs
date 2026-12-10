@@ -6,10 +6,10 @@ use tessera_models_core::keys::{At, Keys};
 use tessera_models_core::shared::{Attend, Dense, Side, Stack, sizes};
 use tessera_trace as trace;
 use tessera_trace::hf::*;
-use trace::DimName::{Context, Ffn, HeadDim, Heads, KvHeads, Rows, Seqs};
+use trace::DimName::{Context, Ffn, HeadDim, Heads, KvHeads, Layers, Rows, Seqs};
 use trace::{
-    Act, Composite, Dim, DimExpr, DimName, Embed, Graph, Kept, Mask, Model, Norm, Pairs, PathSeg,
-    Role, Scalar, Size, Tensor, TensorType, Weights,
+    Act, Composite, DType, Dim, DimExpr, DimName, Embed, Graph, Kept, Mask, Model, Norm, Pairs,
+    PathSeg, Port, Role, Scalar, Size, Tensor, TensorType, Weights,
 };
 
 /// Full-attention key-head count when different from sliding layers.
@@ -247,6 +247,19 @@ struct PleShared {
     pub ple_norm: Norm,
 }
 
+/// Shared PLE norm when `ple_embed` lives on host.
+#[derive(Weights)]
+struct PleNorm {
+    #[shape(PER_LAYER)]
+    pub ple_norm: Norm,
+}
+
+/// Source for per-layer embeddings and projection norm.
+enum PleInput<'a> {
+    Device(&'a PleShared),
+    Host(&'a Tensor, &'a Norm),
+}
+
 /// The non-layer weights outside attention.
 #[derive(Weights)]
 struct Gemma4 {
@@ -304,7 +317,7 @@ impl Pass<'_> {
     fn trunk<D: Dense>(
         &self,
         w: &Gemma4,
-        ple_shared: Option<&PleShared>,
+        ple: Option<PleInput<'_>>,
         layers: (&[FeedForward<D>], &[PleGate<D>]),
         heads: &[Block<D>],
         tokens: &Tensor,
@@ -313,7 +326,14 @@ impl Pass<'_> {
         let (eps, hidden, per) = (c.eps, c.stack.hidden as f32, c.per_layer);
         let (ffs, ples) = layers;
         let inputs = m.embed(tokens, &w.embed).scale(hidden.sqrt());
-        let table = ple_shared.map(|p| m.embed(tokens, &p.ple_embed).scale((per as f32).sqrt()));
+        let (table, ple_norm) = match ple {
+            Some(PleInput::Device(p)) => (
+                Some(m.embed(tokens, &p.ple_embed).scale((per as f32).sqrt())),
+                Some(&p.ple_norm),
+            ),
+            Some(PleInput::Host(rows, norm)) => (Some(rows.scale((per as f32).sqrt())), Some(norm)),
+            None => (None, None),
+        };
         let last = self.lead([]).len() as u32;
         let mut x = inputs.clone();
         // Each kind's latest own keys and values, sliding first.
@@ -341,14 +361,14 @@ impl Pass<'_> {
                 [ff.down.apply(&inner).rms_norm(&ff.post_ff, eps)]
             });
             let mut out = x_mid.add(&mlp);
-            if let (Some(tab), Some(ps)) = (&table, ple_shared) {
+            if let (Some(tab), Some(norm)) = (&table, ple_norm) {
                 let pg = &ples[l];
                 let own = tab.slice(last, l_u64 * per, per);
                 let ctx = pg
                     .ple_in
                     .apply(&inputs)
                     .scale(hidden.powf(-0.5))
-                    .rms_norm(&ps.ple_norm, eps);
+                    .rms_norm(norm, eps);
                 let ple = ctx.add(&own).scale(0.5f32.sqrt());
                 let gated = pg.ple_gate.apply(&out).act(Act::GeluTanh).mul(&ple);
                 let o = pg.ple_proj.apply(&gated).rms_norm(&pg.ple_norm, eps);
@@ -431,13 +451,13 @@ impl Pass<'_> {
     fn logits<D: Dense>(
         &self,
         w: &Gemma4,
-        ple_shared: Option<&PleShared>,
+        ple: Option<PleInput<'_>>,
         layers: (&[FeedForward<D>], &[PleGate<D>]),
         heads: &[Block<D>],
         tokens: &Tensor,
     ) -> Tensor {
         let [logits] = self.m.composite(Composite::Model, || {
-            let x = self.trunk(w, ple_shared, layers, heads, tokens);
+            let x = self.trunk(w, ple, layers, heads, tokens);
             [x.rms_norm(&w.norm, self.c.eps).unembed(&w.embed)]
         });
         match self.c.cap {
@@ -486,22 +506,50 @@ pub fn program<D: Dense>(c: &Config) -> Graph {
         positions: &positions,
         step: None,
     };
-    let logits = pass.logits(&w, ple.as_ref(), (&ffs, &ples), &heads, &tokens);
+    let logits = pass.logits(
+        &w,
+        ple.as_ref().map(PleInput::Device),
+        (&ffs, &ples),
+        &heads,
+        &tokens,
+    );
     m.finish([(Role::Logits, &logits)])
 }
 
 /// One step entry: rows in, each row's likeliest token out.
 pub fn stepper<D: Dense>(c: &Config) -> Graph {
+    stepper_of::<D>(c, false)
+}
+
+/// Step entry reading per-layer embeddings from host `Role::Ple`.
+pub fn stepper_host_ple<D: Dense>(c: &Config) -> Graph {
+    stepper_of::<D>(c, true)
+}
+
+fn stepper_of<D: Dense>(c: &Config, host_ple: bool) -> Graph {
     let mut dims = c.dims();
     let size = Size::Bounded(c.stack.max_context);
     dims.push(Dim { name: Rows, size });
     let m = Model::new(dims);
     let w: Gemma4 = trace::declare(&m);
-    let ple = (c.per_layer > 0).then(|| trace::declare::<PleShared>(&m));
+    let use_host = host_ple && c.per_layer > 0;
+    let ple_dev = (c.per_layer > 0 && !use_host).then(|| trace::declare::<PleShared>(&m));
+    let ple_norm = use_host.then(|| trace::declare::<PleNorm>(&m));
     let (ffs, ples) = layer_blocks::<D>(&m, c);
     let heads = attention(&m, c);
     let masked = c.stack.steps == tessera_models_core::Steps::Masked;
-    let ([tokens, positions, slots], allowed) = tessera_trace::step_ports(&m, masked);
+    let ple_port = use_host.then(|| Port {
+        role: Role::Ple,
+        ty: TensorType::new(
+            vec![
+                Rows.into(),
+                DimExpr::Mul(Box::new(Layers.into()), Box::new(PER_LAYER.into())),
+            ],
+            DType::F32,
+        ),
+    });
+    let ([tokens, positions, slots], ple_in, allowed) =
+        tessera_trace::step_ports_with(&m, masked, ple_port);
     let mut caches = Vec::new();
     for l in 0..c.first_shared {
         let ty = TensorType::new(
@@ -516,6 +564,11 @@ pub fn stepper<D: Dense>(c: &Config) -> Graph {
         positions: &positions,
         step: Some((&slots, &caches)),
     };
-    let logits = pass.logits(&w, ple.as_ref(), (&ffs, &ples), &heads, &tokens);
+    let ple = match (ple_in.as_ref(), ple_norm.as_ref(), ple_dev.as_ref()) {
+        (Some(rows), Some(pn), _) => Some(PleInput::Host(rows, &pn.ple_norm)),
+        (_, _, Some(ps)) => Some(PleInput::Device(ps)),
+        _ => None,
+    };
+    let logits = pass.logits(&w, ple, (&ffs, &ples), &heads, &tokens);
     tessera_trace::pick(&m, &logits, allowed.as_ref(), None)
 }

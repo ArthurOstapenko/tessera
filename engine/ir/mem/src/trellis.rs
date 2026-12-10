@@ -434,6 +434,66 @@ fn stream(k2: usize, pairs: bool, tile: &[u8], weight: impl Fn(u32, bool) -> f32
     out
 }
 
+/// Encoded bytes per row for a row-trellis matrix.
+pub fn row_bytes(k: u32, codebook: Codebook, width: usize) -> Option<usize> {
+    form_for(k, codebook)?;
+    if width == 0 || !width.is_multiple_of(256) {
+        return None;
+    }
+    Some(width / 256 * (16 * 2 * k as usize))
+}
+
+fn decode_one(
+    k2: usize,
+    pairs: bool,
+    codes: &[u8],
+    suh: &[f32],
+    svh: f32,
+    weight: impl Fn(u32, bool) -> f32,
+    dst: &mut [f32],
+) {
+    let tile = 16 * k2;
+    for (t, part) in dst.chunks_mut(256).enumerate() {
+        part.copy_from_slice(&stream(
+            k2,
+            pairs,
+            &codes[t * tile..(t + 1) * tile],
+            &weight,
+        ));
+    }
+    for block in 0..dst.len() / ENTRY {
+        hadamard(dst, ENTRY * block, 1);
+    }
+    for (o, s) in dst.iter_mut().zip(suh) {
+        *o *= *s * svh;
+    }
+}
+
+/// Decodes one row-trellis row into `dst`.
+pub fn decode_row(
+    k: u32,
+    codebook: Codebook,
+    codes: &[u8],
+    suh: &[f32],
+    svh: f32,
+    dst: &mut [f32],
+) -> Option<()> {
+    let bytes = row_bytes(k, codebook, suh.len())?;
+    if codes.len() != bytes || dst.len() != suh.len() {
+        return None;
+    }
+    decode_one(
+        2 * k as usize,
+        codebook.pairs(),
+        codes,
+        suh,
+        svh,
+        |s, odd| codebook.weight(s, odd),
+        dst,
+    );
+    Some(())
+}
+
 /// Row trellis rows `suh[c] (H v_r)[c] svh[r]`, through `each`.
 pub fn rows<T: Clone + Send>(
     k: u32,
@@ -442,15 +502,12 @@ pub fn rows<T: Clone + Send>(
     [suh, svh]: [&[f32]; 2],
     each: impl Fn(&f32) -> T + Sync,
 ) -> Option<Vec<T>> {
-    // None for a width or codebook this engine lacks.
-    form_for(k, codebook)?;
-    let (k2, width) = (2 * k as usize, suh.len());
-    let (tile, pairs) = (16 * k2, codebook.pairs());
-    let bytes = width / 256 * tile;
-    // Each row must hold whole tiles, else None.
-    if !width.is_multiple_of(256) || codes.len() != svh.len() * bytes {
+    let width = suh.len();
+    let bytes = row_bytes(k, codebook, width)?;
+    if codes.len() != svh.len() * bytes {
         return None;
     }
+    let (k2, pairs) = (2 * k as usize, codebook.pairs());
     // Every state's weights, so a value is one lookup.
     let mask = (1u32 << codebook.state_bits()) - 1;
     let both = |s: u32| [false, true].map(|odd| codebook.weight(s, odd));
@@ -459,15 +516,10 @@ pub fn rows<T: Clone + Send>(
     let mut out = vec![each(&0.0); width * svh.len()];
     spread(&mut out, width, |r, row| {
         let mut values = vec![0.0; width];
-        let codes = &codes[r * bytes..(r + 1) * bytes];
-        for (t, part) in values.chunks_mut(256).enumerate() {
-            part.copy_from_slice(&stream(k2, pairs, &codes[t * tile..(t + 1) * tile], weight));
-        }
-        for block in 0..width / ENTRY {
-            hadamard(&mut values, ENTRY * block, 1);
-        }
-        for ((o, v), s) in row.iter_mut().zip(values).zip(suh) {
-            *o = each(&(v * s * svh[r]));
+        let row_codes = &codes[r * bytes..(r + 1) * bytes];
+        decode_one(k2, pairs, row_codes, suh, svh[r], weight, &mut values);
+        for (o, v) in row.iter_mut().zip(values) {
+            *o = each(&v);
         }
     });
     Some(out)

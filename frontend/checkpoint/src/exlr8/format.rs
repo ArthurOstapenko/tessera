@@ -2,6 +2,7 @@
 
 use super::overlay::View;
 use super::pack::{e4m3_lut, fp8_row_bf16, fp8_row_g128, pack_blocks, pack_turned};
+use crate::RawSpan;
 use crate::file::{Error, File};
 use crate::offer::narrow;
 use std::collections::BTreeMap;
@@ -173,6 +174,82 @@ pub(crate) fn coded(f: View<'_>, stem: &str) -> Result<(String, Codebook), Error
         }
     }
     Err(Error::Missing(format!("{stem} in a known codebook")))
+}
+
+/// On-disk span, codebook, width, and scales of row trellis.
+pub struct RowTrellisSpan {
+    pub span: RawSpan,
+    pub k: u32,
+    pub codebook: Codebook,
+    pub suh: Vec<f32>,
+    pub svh: Vec<f32>,
+}
+
+fn split_part(local: &str) -> (&str, &str) {
+    match local.rsplit_once('.') {
+        Some((m, p)) if ["weight", "codes", "suh", "svh"].contains(&p) => (m, p),
+        _ => (local, "weight"),
+    }
+}
+
+/// Raw byte span for a plain BF16 or F32 tensor.
+pub(crate) fn raw_span(f: View<'_>, local: &str) -> Result<Option<RawSpan>, Error> {
+    let (matrix, part) = split_part(local);
+    if part == "weight" && f.shape(&format!("{matrix}.record")).is_some() {
+        match record(f, matrix) {
+            Ok(r) => {
+                f.verify_matrix(matrix)?;
+                let (ext, dt) = match r.format {
+                    BF16 => ("bf16", "BF16"),
+                    FP32 => ("fp32", "F32"),
+                    _ => return Ok(None),
+                };
+                return Ok(f
+                    .raw_span(&format!("{matrix}.{ext}"))?
+                    .filter(|s| s.dtype == dt && s.shape == [r.out, r.inp]));
+            }
+            Err(Error::Format(_)) if f.is_half(local) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    f.raw_span(local)
+}
+
+/// On-disk span and scales for a row-trellis matrix.
+pub(crate) fn row_trellis(f: View<'_>, local: &str) -> Result<Option<RowTrellisSpan>, Error> {
+    let (matrix, part) = split_part(local);
+    if part != "weight" || f.shape(&format!("{matrix}.record")).is_none() {
+        return Ok(None);
+    }
+    let r = match record(f, matrix) {
+        Ok(r) if r.format == ROWS => r,
+        Ok(_) => return Ok(None),
+        Err(Error::Format(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    f.verify_matrix(matrix)?;
+    let (tensor, codebook) = coded(f, &format!("{matrix}.rows"))?;
+    let Some(span) = f.raw_span(&tensor)? else {
+        return Ok(None);
+    };
+    let Some(rb) = trellis::row_bytes(r.k, codebook, r.inp) else {
+        return Ok(None);
+    };
+    if span.bytes != (r.out as u64).saturating_mul(rb as u64) {
+        return Ok(None);
+    }
+    let suh = halves(f, &format!("{matrix}.suh"))?;
+    let svh = halves(f, &format!("{matrix}.svh"))?;
+    if suh.len() != r.inp || svh.len() != r.out {
+        return Ok(None);
+    }
+    Ok(Some(RowTrellisSpan {
+        span,
+        k: r.k,
+        codebook,
+        suh,
+        svh,
+    }))
 }
 
 /// Row trellis `name`, each value through `each`.

@@ -501,6 +501,7 @@ pub fn ple_table_in(dir: &std::path::Path) -> (std::path::PathBuf, super::PleCon
         token_map: None,
         row_dim: None,
         cache_rows: None,
+        trellis: None,
     };
     (path, super::PleConfig::single(table, 15, row_dim, 64))
 }
@@ -542,6 +543,7 @@ pub fn engram_tables(dir: &std::path::Path, n_tables: usize) -> super::PleConfig
             token_map: Some(token_map),
             row_dim: None,
             cache_rows: None,
+            trellis: None,
         });
     }
     super::PleConfig {
