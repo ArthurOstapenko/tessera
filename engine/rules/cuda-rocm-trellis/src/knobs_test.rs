@@ -210,7 +210,7 @@ fn scoped_trellis_knobs() {
                 dks.0,
                 dks.1,
                 fsk,
-                usize::from(chip == "sm_121") * 2,
+                usize::from(chip == "sm_121") * 6,
                 gmr
             )
         );
@@ -228,7 +228,7 @@ fn scoped_trellis_knobs() {
         }
     }
     for (ovr, want) in [
-        (&[] as &[&str], [8, 7, 2]),
+        (&[] as &[&str], [8, 7, 6]),
         (&["picked_trellis_decode:fc1_split_k=4"], [4, 4, 4]),
     ] {
         let t = scoped_tree(&g, 4, "sm_121", ovr);

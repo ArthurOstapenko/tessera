@@ -68,7 +68,7 @@ tessera_registry::knob_table! {
     max_rows_per_expert = 2, chip "sm_121";
     group_min_rows = 2, chip "sm_121";
     fc1_split_k = 8, chip "sm_121";
-    fc1_split_k_wide = 2, chip "sm_121";
+    fc1_split_k_wide = 6, chip "sm_121";
 }
 
 /// Decode kernel defines that knobs set.
