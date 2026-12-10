@@ -238,6 +238,9 @@ impl Ideogram46 {
         };
         if self.opts.fp8_attention {
             s_recipe.shape.set("flash_packed_d256_fp8:enable", 1)?;
+        } else {
+            // BF16 attention output takes the plain prep for `o`.
+            s_recipe.favor = Some("cuda_mm_mxfp8_ws_o".into());
         }
         let s_cnt = t.step.graph.weights.len() as u32;
         let mut step_m = Model::open(t.step.graph, &s_recipe, &self.settings)?;

@@ -616,7 +616,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     build_attn_drafts(tree, at, false).map(|(_, drafts)| drafts)
 }
 
-fn peel_single_reshape(tree: &Tree, mut cur: T, mut reader: T) -> Option<T> {
+pub(crate) fn peel_single_reshape(tree: &Tree, mut cur: T, mut reader: T) -> Option<T> {
     loop {
         if !single_reader(tree, cur, reader) {
             return None;

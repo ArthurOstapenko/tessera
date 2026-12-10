@@ -2,12 +2,15 @@
 
 use tessera_cuda_linear::mxfp8_prefill as pf;
 use tessera_device::epilogue::{has_other, per_out};
-use tessera_device::{Backend, io_defs, needs};
+use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::Order;
 use tessera_linear::io::{epi_accepts, x_accepts};
+use tessera_linear::{MatmulBase, MmDims, check_mm_base_with, match_mm_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
-use tessera_lower::{Kernel, Launch, Load, Needs, Shape, Source, Step, Tree, load_key};
+use tessera_lower::{
+    Compute, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree, load_key, sites,
+};
 
 const SRC: &str = include_str!("kernel.cu");
 /// One producer warpgroup and two MMA warpgroups.
@@ -153,3 +156,44 @@ fn ws_load(k: &CudaWsMm, rows: usize) -> Option<Load> {
     load.group_bytes = smem(k.cfg) as f64;
     Some(load)
 }
+
+struct AttnOut {
+    mat: T,
+    b: MatmulBase,
+}
+
+impl MmDims for AttnOut {
+    fn dims(&self) -> (usize, usize) {
+        (self.b.m, self.b.n)
+    }
+}
+
+fn pick_attn_out(tree: &Tree, mat: T) -> Option<AttnOut> {
+    if tree.compute_at(mat) != Compute::Bf16 {
+        return None;
+    }
+    let b = check_mm_base_with(tree, mat, true, false)?.ok()?;
+    if b.x_mx8 || b.form.name() != "mxfp8" {
+        return None;
+    }
+    let attn = crate::packed_d256_fp8::peel_single_reshape(tree, b.x, mat)?;
+    tree.site::<sites::Attend>(attn)?;
+    Some(AttnOut { mat, b })
+}
+
+/// The projection after attention, behind the plain prep.
+fn propose_attn_out(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let (site, epi) = match_mm_site(tree, at, pick_attn_out)?;
+    let b = &site.b;
+    pick(tree, b.m, b.n, b.k)?;
+    if !pf::epi_supported(tree, at, site.mat, &epi) {
+        return None;
+    }
+    let knobs = pf::prefill_knobs(tree, b.m);
+    let prep = pf::prep_draft_for(b.x, b.m, b.k, b.x_bf16, knobs.evict, knobs.prep_blk);
+    let mut drafts = vec![prep];
+    crate::push_mxfp8_mm_drafts(tree, &mut drafts, 0, b, &epi, &knobs)?;
+    (drafts[1].kernel.name() == "cuda_mm_mxfp8_ws").then_some(drafts)
+}
+
+cuda_rule!("cuda_mm_mxfp8_ws_o", propose_attn_out);

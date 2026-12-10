@@ -954,7 +954,7 @@ fn qkv_mrope_fp8_parity() {
             bt.clone(),
         ]
     };
-    let f_ins = mk_ins(false);
+    let (f_ins, at) = (mk_ins(false), [(Rows, rows as u64)]);
     for (bf16, form, dt) in [
         (true, BF16_FORM, DType::Bf16),
         (false, F32_FORM, DType::F32),
@@ -965,7 +965,7 @@ fn qkv_mrope_fp8_parity() {
         }
         let plan = lower_has(
             &mk_graph(dt, false),
-            &[(Rows, rows as u64)],
+            &at,
             &dev,
             "flash_packed_d256_fp8_qkv_prep",
         );
@@ -984,17 +984,17 @@ fn qkv_mrope_fp8_parity() {
     let Some((dev_o, mx8)) = mxfp8_dev(gpu.as_ref(), BF16_FORM) else {
         return;
     };
-    let plan = lower_has(
-        &mk_graph(DType::Bf16, true),
-        &[(Rows, rows as u64)],
-        &fp8_on(dev_o),
-        "flash_packed_d256_fp8_xpre",
-    );
-    let prep = |s: &tessera_lower::Step| s.kernel.name() == "cuda_mm_mxfp8_prep";
-    assert!(!plan.steps.iter().any(prep));
-    let Some(s) = &gpu else { return };
-    let wo = [mx_ref(mx8, &[n_out, h], &wov)];
-    let want = interp_run(&mk_graph(DType::F32, true), &wo, 0, &f_ins).unwrap();
-    let got = run_mx8(plan, s, mx8, &[&wov], &mk_ins(true));
-    check_out(&got, &want, 0, 0.997, 0.65, "qkv_fp8_o");
+    let ws_o = ws_dev(dev_o.clone(), "cuda_mm_mxfp8_ws_o", 8192);
+    for (dev, want) in [
+        (ws_o, "cuda_mm_mxfp8_ws"),
+        (fp8_on(dev_o), "flash_packed_d256_fp8_xpre"),
+    ] {
+        let plan = lower_has(&mk_graph(DType::Bf16, true), &at, &dev, want);
+        assert_eq!(has(&plan, "cuda_mm_mxfp8_prep"), want == "cuda_mm_mxfp8_ws");
+        let Some(s) = &gpu else { return };
+        let wo = [mx_ref(mx8, &[n_out, h], &wov)];
+        let want_o = interp_run(&mk_graph(DType::F32, true), &wo, 0, &f_ins).unwrap();
+        let got = run_mx8(plan, s, mx8, &[&wov], &mk_ins(true));
+        check_out(&got, &want_o, 0, 0.997, 0.65, want);
+    }
 }
