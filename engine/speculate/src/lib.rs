@@ -29,13 +29,12 @@ use tessera_speculate_core::{draft_vocab, spec_len, suffix};
 
 #[doc(hidden)]
 pub mod dfly_host {
+    pub use crate::batch_dual::round::{
+        At, Host, Launched, Packed, Prefill, Res, Round, RoundEnd, Slot, SlotDraft,
+    };
     pub use crate::batch_dual::{
-        DualCfg, admit_dual_queue, dual_ensure_pages, dual_ensure_slot_pages, hint_prefill_ple,
-        pack_prefill, record_round_timing, run_prefill_taps, step_verified_seq, taps_slice,
+        DualCfg, admit_dual_queue, dual_ensure_pages, dual_ensure_slot_pages, run_prefill_taps,
+        taps_slice,
     };
-    pub use crate::batch_spec::{
-        ActiveSeq, Admitted, BatchCore, RoundHost, drive_follow, drive_step, notify_kept,
-        queue_request, retire_finished, retire_from, verify_rows,
-    };
-    pub use tessera_speculate_core::interleave::Work;
+    pub use crate::batch_spec::{ActiveSeq, Admitted, BatchCore, Verified, notify_kept};
 }

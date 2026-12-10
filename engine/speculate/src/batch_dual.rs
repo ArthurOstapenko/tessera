@@ -16,6 +16,7 @@ use tessera_lower::Wants;
 use tessera_speculate_core::adaptive::{BatchAdaptive, SlotAsk, SlotRates};
 
 mod dflash;
+pub mod round;
 mod shared;
 pub use shared::*;
 mod dual_batch;
@@ -789,7 +790,7 @@ pub struct PackedSlice<P> {
 }
 
 /// Packs shortest-remaining prefill sequences into one target batch within `budget`.
-pub fn pack_prefill<P>(
+pub(crate) fn pack_prefill<P>(
     prefilling: &mut VecDeque<P>,
     mut budget: usize,
     tail_split: impl Fn(&P) -> usize,
@@ -835,7 +836,7 @@ pub fn pack_prefill<P>(
 }
 
 /// Hints the next chunk of a lone prompt to PLE.
-pub fn hint_prefill_ple<P>(
+pub(crate) fn hint_prefill_ple<P>(
     target: &mut dyn Hooks,
     (packed, more): (&[PackedSlice<P>], bool),
     chunk: usize,

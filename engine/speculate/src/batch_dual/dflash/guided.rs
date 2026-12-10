@@ -1,7 +1,8 @@
 //! Guided prefill, fast-forwarding verify, and DFlash tap sync.
 
-use super::{BatchDFlash, DFlashJob, DFlashPrefill};
+use super::{DFlash, DFlashJob, DFlashPre, is_sampled_final};
 use crate::batch_dual::observe_verified;
+use crate::batch_dual::round::{Prefill, Round, RoundEnd};
 use crate::batch_spec::guided::{
     guided_slots, long_queue_rows, run_guided_target, settle_guided_anchor,
 };
@@ -15,13 +16,11 @@ use tessera_speculate_core::guided::pack_guided_batch;
 
 pub(super) use crate::batch_spec::guided::settle_admitted;
 
-impl BatchDFlash<'_> {
+impl<'a> Round<'a, DFlash<'a>> {
     /// Finishes final-row prefills for sampled or guided requests.
     pub(super) fn prefill_sampled_finals(&mut self) -> Result<usize, Error> {
-        let (mut ready, rest): (Vec<_>, Vec<_>) = self
-            .prefilling
-            .drain(..)
-            .partition(DFlashPrefill::is_sampled_final);
+        let (mut ready, rest): (Vec<_>, Vec<_>) =
+            self.prefilling.drain(..).partition(is_sampled_final);
         self.prefilling = rest.into();
         ready.sort_by_key(|s| s.slot);
         let mut rows = Vec::with_capacity(ready.len());
@@ -34,7 +33,7 @@ impl BatchDFlash<'_> {
         let rules: Vec<_> = ready
             .iter()
             .map(|s| {
-                s.guided
+                s.d.guided
                     .as_ref()
                     .map_or_else(|| (Allowed::Any, Vec::new()), |g| g.greedy_next(words))
             })
@@ -54,15 +53,15 @@ impl BatchDFlash<'_> {
         };
         let (mut jobs, mut cached_host) = (Vec::with_capacity(ready.len()), None);
         for (i, mut seq) in ready.into_iter().enumerate() {
-            let (pos0, tap_start) = (seq.pos, seq.pos.max(seq.d_base));
+            let (pos0, tap_start) = (seq.pos, seq.pos.max(seq.d.d_base));
             let commit = usize::from(tap_start == pos0);
-            let mut sampler = seq
-                .sampler
-                .take()
-                .unwrap_or_else(|| Sampler::of(&seq.request).with_gumbel(self.core.gumbel_coupled));
+            let mut sampler =
+                seq.d.sampler.take().unwrap_or_else(|| {
+                    Sampler::of(&seq.request).with_gumbel(self.core.gumbel_coupled)
+                });
             let anchor = if dev_greedy {
                 (ids[i], None)
-            } else if let Some(g) = &seq.guided {
+            } else if let Some(g) = &seq.d.guided {
                 let next = g.next();
                 sampler.draw_lp_held(
                     &mut logits[i * vocab..(i + 1) * vocab],
@@ -79,23 +78,14 @@ impl BatchDFlash<'_> {
                     seq.request.logprobs,
                 )
             };
-            let job = if seq.guided.is_some() {
-                self.accept_guided_prefill(
-                    seq,
-                    (tap_start, i, commit),
-                    sampler,
-                    anchor,
-                    (&raw_taps, &mut cached_host),
-                )?
+            let at = (tap_start, i, commit);
+            let job = if seq.d.guided.is_some() {
+                let taps = (&raw_taps, &mut cached_host);
+                self.accept_guided_prefill(seq, at, sampler, anchor, taps)?
+            } else if let Some((act, pre)) = self.accept(seq, sampler, anchor) {
+                self.activate_prefill(act, pre.d_base, at, &raw_taps, &mut cached_host)?
             } else {
-                self.accept_dflash_prefill(
-                    seq,
-                    (tap_start, i, commit),
-                    sampler,
-                    anchor,
-                    &raw_taps,
-                    &mut cached_host,
-                )?
+                None
             };
             jobs.extend(job);
         }
@@ -105,15 +95,15 @@ impl BatchDFlash<'_> {
 
     fn accept_guided_prefill(
         &mut self,
-        mut seq: DFlashPrefill,
+        mut seq: Prefill<DFlashPre>,
         taps_at: (usize, usize, usize),
         mut sampler: Sampler,
         anchor_lp: (u32, Option<TokenLogprob>),
         (raw_taps, cached_host): (&TapsBuf, &mut Option<Vec<f32>>),
     ) -> Result<Option<DFlashJob>, Error> {
-        let mut guided = seq.guided.take().expect("guided prefill");
+        let mut guided = seq.d.guided.take().expect("guided prefill");
         let (anchor, n) = (anchor_lp.0, seq.request.tokens.len());
-        let (mut emitted, mut cancelled) = (seq.emitted, seq.cancelled);
+        let (mut emitted, mut cancelled) = (seq.d.emitted, seq.d.cancelled);
         let done = settle_guided_anchor(
             &mut guided,
             &seq.request,
@@ -138,20 +128,21 @@ impl BatchDFlash<'_> {
             self.free_slot(act.slot, act.history, len);
             return Ok(None);
         }
-        self.activate_prefill(act, seq.d_base, taps_at, raw_taps, cached_host)
+        self.activate_prefill(act, seq.d.d_base, taps_at, raw_taps, cached_host)
     }
 
     fn sync_d_base(&mut self, idx: usize, old_start: usize) -> (usize, bool) {
+        let (block, draft_ctx) = (self.draft.block, self.draft.draft_ctx);
         let item = &mut self.active[idx];
-        let synced = old_start >= item.d_base
-            && item.skip.d_ctx_pos + item.skip.staged.rows(self.tap_width)
-                == old_start - item.d_base;
-        if !synced || item.seq.start - item.d_base + self.block > self.draft_ctx {
-            item.d_base = old_start;
-            item.skip.rebase(self.drafter.runner_mut());
+        let synced = old_start >= item.d.d_base
+            && item.d.skip.d_ctx_pos + item.d.skip.staged.rows(self.cfg.tap_width)
+                == old_start - item.d.d_base;
+        if !synced || item.seq.start - item.d.d_base + block > draft_ctx {
+            item.d.d_base = old_start;
+            item.d.skip.rebase(self.draft.drafter.runner_mut());
         }
-        let d_new = item.seq.start - item.d_base;
-        (d_new, d_new + self.block <= self.draft_ctx)
+        let d_new = item.seq.start - item.d.d_base;
+        (d_new, d_new + block <= draft_ctx)
     }
 
     pub(super) fn queue_draft_job(
@@ -165,7 +156,7 @@ impl BatchDFlash<'_> {
         let avail = self.active[idx].seq.room(self.core.max_ctx);
         let item = &mut self.active[idx];
         let verified = SkipEvent::Verified(&item.spec, avail, spec_n, spec_acc);
-        item.skip.state.step(verified);
+        item.d.skip.state.step(verified);
         let (d_new, fits) = self.sync_d_base(idx, old_start);
         let slim = self
             .core
@@ -174,20 +165,20 @@ impl BatchDFlash<'_> {
             return Ok(None);
         }
         let item = &mut self.active[idx];
-        let staged = item.skip.stage_next(
+        let staged = item.d.skip.stage_next(
             &item.spec,
             avail,
-            (old_start - item.d_base, fits),
+            (old_start - item.d.d_base, fits),
             raw_taps,
             cached_host,
-            self.drafter.runner_mut(),
+            self.draft.drafter.runner_mut(),
             self.core.target.runner(),
-            (off, commit, self.tap_width),
+            (off, commit, self.cfg.tap_width),
         )?;
-        self.drafter.note_stage(item.skip.take_stats());
+        self.draft.drafter.note_stage(item.d.skip.take_stats());
         let Some((d_old, use_pending)) = staged else {
             item.seq.drafts.clear();
-            item.last_lp = None;
+            item.d.last_lp = None;
             return Ok(None);
         };
         Ok(Some(DFlashJob {
@@ -214,21 +205,21 @@ impl BatchDFlash<'_> {
     ) -> Result<(), Error> {
         let (_, fits) = self.sync_d_base(idx, old_start);
         let item = &mut self.active[idx];
-        item.skip.state.step(SkipEvent::Hold);
+        item.d.skip.state.step(SkipEvent::Hold);
         if fits && commit > 0 {
-            item.skip.staged.push_slice(
-                self.drafter.runner_mut(),
+            item.d.skip.staged.push_slice(
+                self.draft.drafter.runner_mut(),
                 self.core.target.runner(),
                 raw_taps,
                 cached_host,
-                (off, commit, self.tap_width),
+                (off, commit, self.cfg.tap_width),
             )?;
-            self.drafter.note_stage(item.skip.take_stats());
+            self.draft.drafter.note_stage(item.d.skip.take_stats());
         } else {
-            item.skip.staged.release(self.drafter.runner_mut());
+            item.d.skip.staged.release(self.draft.drafter.runner_mut());
         }
         item.seq.drafts.clear();
-        item.last_lp = None;
+        item.d.last_lp = None;
         Ok(())
     }
 
@@ -250,11 +241,11 @@ impl BatchDFlash<'_> {
         (item.seq.start, item.seq.anchor) = (old_start + take_n, chunk[take_n - 1]);
         item.seq.history.push(old_anchor);
         item.seq.history.extend_from_slice(&chunk[..take_n - 1]);
-        item.peak_rows = item.peak_rows.max(item.seq.start);
-        item.rates.scan(self.adaptive.tokens(), &chunk);
+        item.d.peak_rows = item.d.peak_rows.max(item.seq.start);
+        item.rates.scan(self.cfg.adaptive.tokens(), &chunk);
         let end = item.seq.start;
         self.save_prefill_snap(slot, end, end)?;
-        self.drafter.ttt.clear_cached([slot]);
+        self.draft.drafter.ttt.clear_cached([slot]);
         self.stage_skipped_taps(i, old_start, &taps, &mut None, (0, take_n))?;
         Ok(true)
     }
@@ -296,29 +287,30 @@ impl BatchDFlash<'_> {
             let (fin, commit, committed) = (v.fin, 1 + v.accepted, &v.committed);
             v.mark(&mut keep);
             let tally = (gv.plan.spec_count(), gv.plan.spec_accepted(v.accepted));
-            let lp = item.last_lp.as_deref();
+            let lp = item.d.last_lp.as_deref();
             let observe = lp.is_some() || item.spec.allow_zero();
             let trackers = (&mut item.seq, &mut item.rates, &mut item.spec);
             let (df_k, df_acc) = observe_verified(
-                &mut self.adaptive,
+                &mut self.cfg.adaptive,
                 trackers,
                 tally,
                 (observe, lp),
                 committed,
             );
-            item.peak_rows = item.peak_rows.max(old_start + 1 + k);
+            item.d.peak_rows = item.d.peak_rows.max(old_start + 1 + k);
             let slot = item.seq.slot;
             if fin {
                 finished[i] = true;
                 continue;
             }
-            if self.drafter.ttt.active() {
+            if self.draft.drafter.ttt.active() {
                 if df_k > 0 && !gv.plan.forced.iter().any(|&f| f) {
-                    self.drafter
+                    self.draft
+                        .drafter
                         .ttt
                         .observe_batch(slot, old_anchor, committed, df_k, None, rank);
                 } else {
-                    self.drafter.ttt.clear_cached([slot]);
+                    self.draft.drafter.ttt.clear_cached([slot]);
                 }
             }
             let seq = &self.active[i].seq;
@@ -348,13 +340,14 @@ impl BatchDFlash<'_> {
             self.core.target.commit_rows(&keep)?;
         }
         let verify_ms = t0.elapsed().as_secs_f64() * 1e3;
-        self.finish_draft_round(
-            batch.rows.len(),
+        self.end_round(RoundEnd {
+            rows: batch.rows.len(),
+            started: t0,
             verify_ms,
             jobs,
-            &run.raw_taps,
-            cached_host,
-            &finished,
-        )
+            taps: &run.raw_taps,
+            host: cached_host,
+            finished: &finished,
+        })
     }
 }

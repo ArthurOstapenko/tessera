@@ -242,7 +242,7 @@ pub fn verify_rows<T>(
 }
 
 pub(crate) use tessera_engine_hooks::prefill_len;
-pub use tessera_engine_hooks::{retire_finished, retire_from};
+pub(crate) use tessera_engine_hooks::{retire_finished, retire_from};
 
 /// One active request decoded inside a shared speculative batch.
 pub struct ActiveSeq {
@@ -463,13 +463,12 @@ impl<'a> BatchMtp<'a> {
 }
 
 /// Public driver methods shared by the batched speculative decoders.
-#[macro_export]
 macro_rules! batch_methods {
-    ($ty:ident $(, $flag:ident)?) => {
-        impl $ty<'_> {
+    ([$($head:tt)*] $drafter:ident $(, $flag:ident)?) => {
+        $($head)* {
             /// Retains finished slots for prefix reuse.
             pub fn reuse(&mut self) {
-                let slots = self.core.target.slots().min(self.drafter.slots());
+                let slots = self.core.target.slots().min(self.$drafter.slots());
                 let _on = self.core.reuse(slots);
                 $(self.$flag = _on;)?
             }
@@ -482,31 +481,31 @@ macro_rules! batch_methods {
 
             /// Queues an answer. Unfit requests finish at once.
             pub fn submit(&mut self, request: Request, sink: Sink) {
-                $crate::dfly_host::queue_request(&mut self.core.waiting, self.core.max_ctx, request, sink);
-                let counts = $crate::dfly_host::RoundHost::counts(self);
+                $crate::batch_spec::queue_request(&mut self.core.waiting, self.core.max_ctx, request, sink);
+                let counts = $crate::batch_spec::RoundHost::counts(self);
                 self.core.load.set(counts, 0);
             }
 
             /// Whether any answer is waiting, prefilling, decoding, or paused.
             pub fn busy(&self) -> bool {
-                $crate::dfly_host::RoundHost::counts(self) != (0, 0)
+                $crate::batch_spec::RoundHost::counts(self) != (0, 0)
             }
 
             /// Runs one round: admit, prefill, verify, and draft.
             pub fn step(&mut self) -> Result<bool, Error> {
-                $crate::dfly_host::drive_step(self)
+                $crate::batch_spec::drive_step(self)
             }
 
             /// Follower rank loop executing rank 0's batched rounds.
             pub fn follow(&mut self) -> Result<(), Error> {
-                $crate::dfly_host::drive_follow(self)
+                $crate::batch_spec::drive_follow(self)
             }
         }
     };
 }
 
-pub use crate::batch_methods;
-batch_methods!(BatchMtp, reuse);
+pub(crate) use batch_methods;
+batch_methods!([impl BatchMtp<'_>] drafter, reuse);
 
 impl BatchMtp<'_> {
     /// Initial draft state for a completed prompt.

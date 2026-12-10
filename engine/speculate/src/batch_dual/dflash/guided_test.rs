@@ -29,8 +29,8 @@ fn run_guided_case(reqs: Vec<Request>) -> (bool, u64) {
     }
     while batch.step().unwrap() {}
     (
-        batch.timing.has_measurements(),
-        batch.adaptive.cost_observations(),
+        batch.draft.timing.has_measurements(),
+        batch.cfg.adaptive.cost_observations(),
     )
 }
 
