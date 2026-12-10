@@ -20,7 +20,7 @@ use tessera_bundle::{DecoderVision, Overrides};
 use tessera_engine::form::BF16_FORM;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::{
-    Batch, Compute, Engine, Event, Fair, Reason, Recipe, Request, Sampling, Settings, Site,
+    Batch, Compute, Engine, Event, Fair, Knobs, Reason, Recipe, Request, Sampling, Settings, Site,
 };
 use tessera_http::base64;
 use tessera_tasks::guided::guides;
@@ -419,6 +419,7 @@ struct Opener {
     lora_dir: PathBuf,
     /// Kept rows past one answer's context, for finished prompts.
     spare: usize,
+    shape: Knobs,
     weight_dtype: String,
     head_dtype: String,
     masked: bool,
@@ -453,6 +454,7 @@ impl Opener {
         let mut recipe = Recipe {
             pins: pins.native_activations().site(Site::Residual, BF16_FORM),
             compute: Compute::Bf16,
+            shape: self.shape.clone(),
             kept: Engine::paged_layout(),
             config: bundle.config.clone(),
             ..Recipe::default()
@@ -689,6 +691,7 @@ impl LocalMagicPrompt {
             text_dir: text_dir.to_path_buf(),
             lora_dir: lora_dir.to_path_buf(),
             spare: if opts.magic_prefix_cache { system } else { 0 },
+            shape: opts.shape.clone(),
             weight_dtype: opts.magic_dtype.clone(),
             head_dtype: opts.magic_head_dtype.clone(),
             masked: opts.magic_grammar && cfg!(feature = "guided"),

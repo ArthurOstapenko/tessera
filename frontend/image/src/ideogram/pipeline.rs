@@ -63,7 +63,7 @@ pub struct IdeogramOptions {
     pub hive: HiveKeys,
     pub loras: Vec<OverlaySpec>,
     pub script: Option<PathBuf>,
-    /// Kernel knobs from `--shape` for the text encoder and DiT.
+    /// Kernel knobs from `--shape` for every Ideogram engine.
     pub shape: Knobs,
 }
 
