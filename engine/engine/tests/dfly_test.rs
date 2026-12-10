@@ -13,14 +13,15 @@ use tessera_engine::{
     qwen35,
 };
 use tessera_models::hy4::{self, PlainLatent, dfly};
+use tessera_speculate::dfly_host::SlotDraft;
 use tessera_speculate::{BatchMtp, DflyDrafter, DflySpeculate, Drafter, MtpDrafter, SpecLen};
 
 fn dfly_pair_win(
     mut cfg: hy4::Config,
     max_context: u64,
-    window: u64,
+    (window, slots): (u64, u64),
 ) -> (Graph, Graph, Graph, dfly::DflyConfig) {
-    (cfg.stack.max_seqs, cfg.stack.max_context) = (1, max_context);
+    (cfg.stack.max_seqs, cfg.stack.max_context) = (slots, max_context);
     let dcfg = dfly::DflyConfig {
         layers: 1,
         vocab: cfg.stack.vocab,
@@ -38,7 +39,7 @@ fn dfly_pair_win(
         mask_token: (cfg.stack.vocab - 1) as u32,
         target_kv_layers: vec![1],
         draft_k: 3,
-        slots: 1,
+        slots,
         max_context,
         window,
         post_proj_norm: cfg.post_proj_norm,
@@ -58,7 +59,7 @@ fn dfly_pair_win(
 }
 
 fn small_dfly_pair() -> (Graph, Graph, Graph, dfly::DflyConfig) {
-    dfly_pair_win(hy4::Config::hy4_small(), 32, 2048)
+    dfly_pair_win(hy4::Config::hy4_small(), 32, (2048, 1))
 }
 
 fn load_drafter(drafter: &mut DflyDrafter, weights: &[Weight]) {
@@ -150,7 +151,8 @@ fn with_tp_dfly<R>(
 #[test]
 fn dfly_self_ring_parity() {
     let steps = 20;
-    let (plain_g, tapped_g, dfly_g, dcfg) = dfly_pair_win(hy4::Config::hy4_small_sparse(), 4096, 8);
+    let (plain_g, tapped_g, dfly_g, dcfg) =
+        dfly_pair_win(hy4::Config::hy4_small_sparse(), 4096, (8, 1));
     assert!(tessera_lower::sliding_ring(&dfly_g, 0).is_some());
     let (target_w, dfly_w) = (float_weights(&plain_g, 11), float_weights(&dfly_g, 29));
     let (settings, recipe) = (Settings::default(), Recipe::default());
@@ -251,6 +253,25 @@ fn dfly_batch_tp_matches() {
         },
     );
     assert_eq!(got, [want0, want1]);
+}
+
+/// A follower whose kept pool picks another slot fails.
+#[test]
+fn dfly_follower_slot_err() {
+    let (_, tapped_g, dfly_g, dcfg) = dfly_pair_win(hy4::Config::hy4_small(), 32, (2048, 2));
+    let (recipe, settings) = (paged_recipe(true), Settings::default());
+    let w = float_weights(&tapped_g, 7);
+    let mut target = open_loaded(tapped_g, 32, &recipe, &settings, &w);
+    let mut drafter = DflyDrafter::open(dfly_g, 32, dcfg.mask_token, &recipe, &settings).unwrap();
+    let mut batch = open_batch_dfly(&mut target, &mut drafter, dcfg.draft_k as usize);
+    batch.submit(req(&[1, 3, 5], 4), Box::new(|_| true));
+    // Rank 0 holds one slot. The follower picks the other.
+    let admitted = SlotDraft::admit_local(&mut batch, false);
+    let res = SlotDraft::admit(&mut batch, admitted, true);
+    assert!(
+        matches!(res, Err(tessera_engine::Error::RowPlace)),
+        "{res:?}"
+    );
 }
 
 fn paged_recipe(paged: bool) -> Recipe {

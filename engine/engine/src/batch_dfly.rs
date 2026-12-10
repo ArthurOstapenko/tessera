@@ -256,7 +256,10 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
             let Some((slot, _)) = kept.admit(&item.request.tokens, 0) else {
                 return Err(Error::RowPlace);
             };
-            debug_assert_eq!(slot, item.slot);
+            if slot != item.slot {
+                kept.finish(slot, Vec::new());
+                return Err(Error::RowPlace);
+            }
         }
         let skip = r
             .core
