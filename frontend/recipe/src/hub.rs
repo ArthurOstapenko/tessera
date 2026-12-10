@@ -452,6 +452,16 @@ pub(crate) fn snapshot(
     Ok(dir)
 }
 
+/// The repository and commit of a `snapshot` directory under `cache`.
+pub fn snapshot_spec(cache: &Path, dir: &Path) -> Option<(String, String)> {
+    let rest = dir.strip_prefix(cache.join("hf")).ok()?;
+    let parts: Option<Vec<&str>> = rest.iter().map(|p| p.to_str()).collect();
+    match parts?[..] {
+        [owner, name, commit] if pinned(commit) => Some((format!("{owner}/{name}"), commit.into())),
+        _ => None,
+    }
+}
+
 /// Each of `names` into `dir`, `LANES` at a time.
 fn fetch_all(
     (repo, commit): (&str, &str),

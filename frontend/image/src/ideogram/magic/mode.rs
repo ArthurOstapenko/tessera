@@ -2,7 +2,7 @@
 
 use super::{HostedMagicPrompt, LocalMagicPrompt, MagicEngine, PRESETS, Preset, RemoteMagicPrompt};
 use crate::ideogram::pipeline::IdeogramOptions;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tessera_bundle::Overrides;
 use tessera_engine::Settings;
 use tessera_engine::progress::Progress;
@@ -12,6 +12,9 @@ use tessera_tasks::Error;
 pub(crate) const LORA_SUBFOLDER: &str = "magic_prompt_lora";
 const LORA_MAGIC_PROMPT: &str = "qwen3-vl-lora";
 const SERVER_MODEL_NAME: &str = "magic-prompt-llm";
+/// Files a LoRA server client reads from the adapter folder.
+const SERVER_FILES: [&str; 2] = ["system_prompts.json", "generation_config.json"];
+
 /// Magic Prompt startup policy.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum MagicMode {
@@ -105,6 +108,26 @@ pub(crate) fn has_adapter(dir: &Path) -> bool {
         .is_file()
 }
 
+/// The adapter folder. Hub snapshots fetch missing server files.
+fn server_lora(dir: &Path, settings: &Settings, progress: &Progress) -> Result<PathBuf, Error> {
+    let lora = dir.join(LORA_SUBFOLDER);
+    let cache = settings.recipes.as_deref();
+    let Some((repo, commit)) = cache.and_then(|c| tessera_recipe::snapshot_spec(c, dir)) else {
+        return Ok(lora);
+    };
+    for name in SERVER_FILES {
+        let file = format!("{LORA_SUBFOLDER}/{name}");
+        let path = dir.join(&file);
+        if path.is_file() {
+            continue;
+        }
+        let token = settings.hf_token.as_deref();
+        tessera_recipe::fetch_as(&repo, &commit, &file, &path, token, progress)
+            .map_err(|e| format!("{repo} has no {file}: {e}"))?;
+    }
+    Ok(lora)
+}
+
 /// Opens the backend `opts.magic_mode` picks, or `None`.
 pub(crate) fn open_engine(
     dir: &Path,
@@ -133,7 +156,7 @@ pub(crate) fn open_engine(
             url.clone(),
             model.clone(),
             api_key.clone(),
-            &lora_dir,
+            &server_lora(dir, settings, progress)?,
         )?))),
         MagicMode::Local | MagicMode::Auto => {
             if !has_adapter(dir) {

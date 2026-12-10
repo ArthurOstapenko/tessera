@@ -2835,6 +2835,7 @@ dependencies = [
  "tessera-engine",
  "tessera-http",
  "tessera-overlay",
+ "tessera-recipe",
  "tessera-tasks",
  "tessera-testkit",
  "tessera-tokenize",

@@ -20,6 +20,7 @@ tessera-checkpoint = { workspace = true }
 tessera-engine = { workspace = true }
 tessera-http = { workspace = true }
 tessera-overlay = { workspace = true }
+tessera-recipe = { workspace = true }
 tessera-tasks = { workspace = true }
 tessera-tokenize = { workspace = true }
 ureq = { version = "2", default-features = false }

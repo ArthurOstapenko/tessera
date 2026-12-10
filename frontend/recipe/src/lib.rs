@@ -24,7 +24,7 @@ mod source;
 mod source_test;
 
 pub use catalog::{Catalog, Miss, Pick};
-pub use hub::{Files, check_hf, fetch as fetch_hf, fetch_as, safe_path, search_hf};
+pub use hub::{Files, check_hf, fetch as fetch_hf, fetch_as, safe_path, search_hf, snapshot_spec};
 pub use profile::{Filter, Host, Profile, Resolved, Selection};
 pub use source::Source;
 pub use tessera_engine::progress;

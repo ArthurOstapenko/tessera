@@ -206,3 +206,14 @@ fn magic_flag_keys() {
     let err = MagicMode::from_flags(&given, &|_, _| None).unwrap_err();
     assert!(err.starts_with("magic prompt is enabled but no API key was found"));
 }
+
+#[test]
+fn snapshot_hub_repo() {
+    let cache = std::path::Path::new("/cache");
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let dir = cache.join("hf/owner/name").join(commit);
+    let want = Some(("owner/name".to_string(), commit.to_string()));
+    assert_eq!(tessera_recipe::snapshot_spec(cache, &dir), want);
+    let branch = cache.join("hf/owner/name/main");
+    assert_eq!(tessera_recipe::snapshot_spec(cache, &branch), None);
+}
