@@ -1,0 +1,980 @@
+//! Live CUDA parity tests for Ideogram 4.6 fused kernels.
+
+use tessera_cuda_head as _;
+use tessera_gpukit::backend::{Backend::Cuda, picked};
+use tessera_graph::DimName::{Rows, Seqs};
+use tessera_graph::{Act, DType, Dim, DimExpr, DimName, Graph, Mask, TensorType as TT};
+use tessera_interp::{Tensor, run as interp_run};
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load, Weight, named};
+use tessera_lower::{Compute, Device, Pins, Plan, Platform, Settings, lower};
+use tessera_rules as _;
+use tessera_run::open;
+use tessera_run_device::testing::runs;
+use tessera_testkit::cosine_f32;
+use tessera_trace::{EntryKind::Forward, Linear, Model, Norm, PathSeg, Port, Role, Vector};
+
+struct Rng(u64);
+
+impl Rng {
+    fn next_f32(&mut self, scale: f32) -> f32 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        ((((x >> 40) as f32) / ((1u64 << 24) as f32)) * 2.0 - 1.0) * scale
+    }
+
+    fn vec(&mut self, n: usize, scale: f32) -> Vec<f32> {
+        (0..n).map(|_| self.next_f32(scale)).collect()
+    }
+}
+
+fn pack_tensor(shape: Vec<usize>, vals: &[f32], bf16: bool) -> Tensor {
+    match bf16 {
+        false => Tensor::f32(shape, vals.to_vec()),
+        true => {
+            let mut bytes = Vec::with_capacity(vals.len() * 2);
+            for &v in vals {
+                let bits = v.to_bits();
+                let lsb = (bits >> 16) & 1;
+                let h = ((bits.wrapping_add(0x7FFF + lsb)) >> 16) as u16;
+                bytes.extend_from_slice(&h.to_le_bytes());
+            }
+            Tensor::from_bytes(shape, DType::Bf16, &bytes)
+        }
+    }
+}
+
+fn as_f32(t: &Tensor) -> Vec<f32> {
+    if t.dtype() == DType::F32 {
+        return t.floats().unwrap().to_vec();
+    }
+    t.bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[lo, hi]| f32::from_bits(u32::from(u16::from_le_bytes([lo, hi])) << 16))
+        .collect()
+}
+
+fn test_dev(gpu: Option<&Settings>, form: &'static dyn Load) -> Device {
+    let pins = Pins::default().activations(form).outputs(form);
+    gpu.map_or_else(
+        || Device::default().on(Platform::preset("cuda", "sm_121").unwrap()),
+        Device::guess,
+    )
+    .pinned(pins)
+    .with_compute(Compute::Bf16)
+}
+
+fn kp(shape: Vec<DimExpr>, dt: DType) -> Port {
+    Port {
+        role: Role::Keys,
+        ty: TT::new(shape, dt),
+    }
+}
+
+fn lower_has(g: &Graph, dims: &[(DimName, u64)], dev: &Device, want: &str) -> Plan {
+    let plan = lower(g, 0, dims, dev).unwrap();
+    let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+    assert!(names.contains(&want), "expected {want}, got {names:?}");
+    plan
+}
+
+fn check_close(got: &[f32], want: &[f32], min_cos: f32, max_rel: f32, tag: &str) {
+    assert_eq!(got.len(), want.len(), "{tag}: length mismatch");
+    let cos = cosine_f32(got, want);
+    let max_abs = got
+        .iter()
+        .zip(want)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let rms = (want.iter().map(|v| v * v).sum::<f32>() / want.len().max(1) as f32).sqrt();
+    let rel = max_abs / rms.max(1e-3);
+    assert!(
+        cos >= min_cos && rel <= max_rel,
+        "{tag}: cos={cos:.6} max_abs={max_abs:.4e} rel={rel:.4e}"
+    );
+}
+
+fn mxfp8_dev(
+    gpu: Option<&Settings>,
+    form: &'static dyn Load,
+) -> Option<(Device, &'static dyn Load)> {
+    let mx8 = named("mxfp8")?;
+    let pins = Pins::all(mx8).activations(form).outputs(form);
+    let dev = test_dev(gpu, form).pinned(pins);
+    dev.platform.mxfp8_tile().map(|_| (dev, mx8))
+}
+
+fn pt(shape: &[usize], vals: &[f32], bf16: bool) -> Tensor {
+    pack_tensor(shape.to_vec(), vals, bf16)
+}
+
+fn check_out(got: &[Tensor], want: &[Tensor], i: usize, cos: f32, rel: f32, tag: &str) {
+    check_close(&as_f32(&got[i]), want[i].floats().unwrap(), cos, rel, tag);
+}
+fn run_gpu(plan: Plan, s: &Settings, ins: &[Tensor]) -> Vec<Tensor> {
+    let views: Vec<_> = ins.iter().map(Tensor::view).collect();
+    open(plan, s).unwrap().run(&views).unwrap()
+}
+
+fn run_mx8(
+    plan: Plan,
+    s: &Settings,
+    mx8: &'static dyn Load,
+    ws: &[&[f32]],
+    ins: &[Tensor],
+) -> Vec<Tensor> {
+    let mut r = open(plan, s).unwrap();
+    for (i, v) in ws.iter().enumerate() {
+        r.load_weight(i as u32, &Weight::Packed(mx8, mx8.pack(v)))
+            .unwrap();
+    }
+    let views: Vec<_> = ins.iter().map(Tensor::view).collect();
+    r.run(&views).unwrap()
+}
+
+fn lin(m: &Model, nm: &str, r: usize, c: usize, dt: DType) -> Linear {
+    Linear::of(m.weight(
+        &[PathSeg::Field(nm.into())],
+        TT::new(vec![(r as u64).into(), (c as u64).into()], dt),
+    ))
+}
+
+fn adaln_build(w: usize, n_out: usize, dt: DType, kind: u8) -> Graph {
+    let m = Model::new(vec![Dim::bounded(Rows, 256)]);
+    let ws = match kind {
+        1 => (None, None, Some(lin(&m, "w", n_out, w, dt))),
+        2 => (
+            Some(lin(&m, "w1", w, w, dt)),
+            Some(lin(&m, "w3", w, w, dt)),
+            Some(lin(&m, "w2", n_out, w, dt)),
+        ),
+        _ => (None, None, None),
+    };
+    let [x, branch, w_post, w_pre, mod4] = m.entry(
+        Forward,
+        [
+            kp(vec![Rows.into(), (w as u64).into()], dt),
+            kp(vec![Rows.into(), (w as u64).into()], dt),
+            kp(vec![(w as u64).into()], dt),
+            kp(vec![(w as u64).into()], dt),
+            kp(vec![1u64.into(), ((4 * w) as u64).into()], dt),
+        ],
+    );
+    let m4 = mod4.reshape(vec![((4 * w) as u64).into()]);
+    let raw_g = m4.slice(0, w as u64, w as u64);
+    let gate = Vector::of(if kind == 2 {
+        raw_g
+    } else {
+        raw_g.act(Act::Tanh)
+    });
+    let scale = Vector::of(m4.slice(0, (2 * w) as u64, w as u64));
+    let mid = x.add(&branch.rms_norm(&Norm::of(w_post), 1e-5).mul_vector(&gate));
+    let n2 = mid.rms_norm(&Norm::of(w_pre), 1e-5);
+    let h = n2.mul_vector(&scale).add(&n2);
+    let out = match ws {
+        (Some(w1), Some(w3), Some(w2)) => {
+            h.matmul(&w1).act(Act::Silu).mul(&h.matmul(&w3)).matmul(&w2)
+        }
+        (_, _, Some(wo)) => h.matmul(&wo),
+        _ => h,
+    };
+    m.finish([(Role::Logits, &out), (Role::Taps, &mid)])
+}
+
+fn check_attn_rel(got: &[f32], want: &[f32], hd: usize, min_cos: f32, max_rel: f32, tag: &str) {
+    let cos = cosine_f32(got, want);
+    let rel = got
+        .chunks_exact(hd)
+        .zip(want.chunks_exact(hd))
+        .fold(0.0f32, |mx, (gr, wr)| {
+            let rms = (wr.iter().map(|v| v * v).sum::<f32>() / hd as f32)
+                .sqrt()
+                .max(1e-2);
+            gr.iter()
+                .zip(wr)
+                .fold(mx, |m, (&a, &b)| m.max((a - b).abs() / b.abs().max(rms)))
+        });
+    assert!(
+        cos >= min_cos && rel <= max_rel,
+        "{tag}: cos={cos:.6} max_rel={rel:.4}"
+    );
+}
+
+fn cuda_run() -> Option<Settings> {
+    runs()
+        .into_iter()
+        .find(|s| s.gpu() == Some(Cuda))
+        .filter(|_| picked() == Some(Cuda))
+}
+
+#[test]
+fn adaln_fused_cuda_parity() {
+    let gpu = cuda_run();
+    let (width, rows) = (4608usize, 37usize);
+    for (bf16, form, dt, min_cos, max_rel) in [
+        (false, F32_FORM, DType::F32, 0.999_99, 1e-3),
+        (true, BF16_FORM, DType::Bf16, 0.999_5, 0.06),
+    ] {
+        let dev = test_dev(gpu.as_ref(), form);
+        let plan = lower_has(
+            &adaln_build(width, 0, dt, 0),
+            &[(Rows, rows as u64)],
+            &dev,
+            "cuda_adaln_fused_save",
+        );
+        let Some(s) = &gpu else { continue };
+        let mut rng = Rng(0xAD41_0001);
+        let (x, b, wp, wn, m4) = (
+            rng.vec(rows * width, 0.7),
+            rng.vec(rows * width, 0.7),
+            rng.vec(width, 0.7),
+            rng.vec(width, 0.7),
+            rng.vec(4 * width, 0.7),
+        );
+        let f_ins = [
+            Tensor::f32(vec![rows, width], x.clone()),
+            Tensor::f32(vec![rows, width], b.clone()),
+            Tensor::f32(vec![width], wp.clone()),
+            Tensor::f32(vec![width], wn.clone()),
+            Tensor::f32(vec![1, 4 * width], m4.clone()),
+        ];
+        let want = interp_run(&adaln_build(width, 0, DType::F32, 0), &[], 0, &f_ins).unwrap();
+        let ins = [
+            pack_tensor(vec![rows, width], &x, bf16),
+            pack_tensor(vec![rows, width], &b, bf16),
+            pack_tensor(vec![width], &wp, bf16),
+            pack_tensor(vec![width], &wn, bf16),
+            pack_tensor(vec![1, 4 * width], &m4, bf16),
+        ];
+        let got = run_gpu(plan, s, &ins);
+        check_close(
+            &as_f32(&got[0]),
+            want[0].floats().unwrap(),
+            min_cos,
+            max_rel,
+            "adaln out",
+        );
+        check_close(
+            &as_f32(&got[1]),
+            want[1].floats().unwrap(),
+            min_cos,
+            max_rel,
+            "adaln sum",
+        );
+    }
+}
+
+fn qkv_mrope_graph(heads: u64, hd: u64, dt: DType) -> Graph {
+    let h = heads * hd;
+    let m = Model::new(vec![Dim::bounded(Rows, 128)]);
+    let p_coords = Port {
+        role: Role::Positions,
+        ty: TT::new(vec![Rows.into(), 3u64.into()], DType::U32),
+    };
+    let [qkv, wq, wk, coords] = m.entry(
+        Forward,
+        [
+            kp(vec![Rows.into(), (3 * h).into()], dt),
+            kp(vec![hd.into()], dt),
+            kp(vec![hd.into()], dt),
+            p_coords,
+        ],
+    );
+    let (qn, kn) = (Norm::of(wq), Norm::of(wk));
+    let sh = vec![Rows.into(), heads.into(), hd.into()];
+    let q = qkv
+        .slice(1, 0u64, h)
+        .reshape(sh.clone())
+        .rms_norm(&qn, 1e-5)
+        .mrope(&coords, 5_000_000.0, [88, 20, 20], true);
+    let k = qkv.slice(1, h, h).reshape(sh).rms_norm(&kn, 1e-5).mrope(
+        &coords,
+        5_000_000.0,
+        [88, 20, 20],
+        true,
+    );
+    m.finish([(Role::Logits, &q), (Role::Taps, &k)])
+}
+
+#[test]
+fn qkv_mrope_parity() {
+    let gpu = cuda_run();
+    let (rows, heads, hd) = (29usize, 18usize, 256usize);
+    let h = heads * hd;
+    for (bf16, form, dt, min_cos, max_rel) in [
+        (false, F32_FORM, DType::F32, 0.999_99, 0.015),
+        (true, BF16_FORM, DType::Bf16, 0.999_5, 0.05),
+    ] {
+        let dev = test_dev(gpu.as_ref(), form);
+        let plan = lower_has(
+            &qkv_mrope_graph(heads as u64, hd as u64, dt),
+            &[(Rows, rows as u64)],
+            &dev,
+            "cuda_qkv_norm_mrope_qk",
+        );
+        let Some(s) = &gpu else { continue };
+        let mut rng = Rng(0x909E_2026);
+        let qkv = rng.vec(rows * 3 * h, 0.8);
+        let wq: Vec<f32> = rng.vec(hd, 0.5).into_iter().map(|v| v + 1.0).collect();
+        let wk: Vec<f32> = rng.vec(hd, 0.5).into_iter().map(|v| v + 1.0).collect();
+        let coords: Vec<u32> = (0..rows as u32)
+            .flat_map(|r| [r, 65536 + r * 3, 65536 + r * 5])
+            .collect();
+        let want = interp_run(
+            &qkv_mrope_graph(heads as u64, hd as u64, DType::F32),
+            &[],
+            0,
+            &[
+                Tensor::f32(vec![rows, 3 * h], qkv.clone()),
+                Tensor::f32(vec![hd], wq.clone()),
+                Tensor::f32(vec![hd], wk.clone()),
+                Tensor::u32(vec![rows, 3], coords.clone()),
+            ],
+        )
+        .unwrap();
+        let ins = [
+            pack_tensor(vec![rows, 3 * h], &qkv, bf16),
+            pack_tensor(vec![hd], &wq, bf16),
+            pack_tensor(vec![hd], &wk, bf16),
+            Tensor::u32(vec![rows, 3], coords),
+        ];
+        let got = run_gpu(plan, s, &ins);
+        check_close(
+            &as_f32(&got[0]),
+            want[0].floats().unwrap(),
+            min_cos,
+            max_rel,
+            "qkv q",
+        );
+        check_close(
+            &as_f32(&got[1]),
+            want[1].floats().unwrap(),
+            min_cos,
+            max_rel,
+            "qkv k",
+        );
+    }
+}
+
+#[test]
+fn swiglu_mxfp8_cuda_parity() {
+    let gpu = cuda_run();
+    let Some((dev, mx8)) = mxfp8_dev(gpu.as_ref(), BF16_FORM) else {
+        return;
+    };
+    let (m_rows, k, n) = (256usize, 512usize, 256usize);
+    let mk_graph = |dt: DType| {
+        let m = Model::new(vec![Dim::bounded(Rows, 512)]);
+        let w = lin(&m, "w", n, k, dt);
+        let p = kp(vec![Rows.into(), (k as u64).into()], dt);
+        let [gate, up] = m.entry(Forward, [p.clone(), p]);
+        m.finish([(Role::Logits, &gate.act(Act::Silu).mul(&up).matmul(&w))])
+    };
+    let plan = lower_has(
+        &mk_graph(DType::Bf16),
+        &[(Rows, m_rows as u64)],
+        &dev,
+        "cuda_swiglu_mxfp8_prep",
+    );
+    let Some(s) = &gpu else { return };
+    let mut rng = Rng(0x5716_0001);
+    let (gv, uv, wv) = (
+        rng.vec(m_rows * k, 0.8),
+        rng.vec(m_rows * k, 0.8),
+        rng.vec(n * k, 0.25),
+    );
+    let want = interp_run(
+        &mk_graph(DType::F32),
+        &[Tensor::f32(vec![n, k], wv.clone())],
+        0,
+        &[
+            Tensor::f32(vec![m_rows, k], gv.clone()),
+            Tensor::f32(vec![m_rows, k], uv.clone()),
+        ],
+    )
+    .unwrap();
+    let ins = [
+        pack_tensor(vec![m_rows, k], &gv, true),
+        pack_tensor(vec![m_rows, k], &uv, true),
+    ];
+    let got = run_mx8(plan, s, mx8, &[&wv], &ins);
+    check_close(
+        &as_f32(&got[0]),
+        want[0].floats().unwrap(),
+        0.995,
+        0.25,
+        "swiglu mxfp8",
+    );
+}
+
+#[test]
+fn flash_d512_cuda_parity() {
+    let gpu = cuda_run();
+    let (seqs, n_tok, heads, d) = (1usize, 137usize, 1usize, 512usize);
+    let mk_graph = |dt: DType| {
+        let m = Model::new(vec![Dim::bounded(Seqs, 1), Dim::bounded(Rows, 256)]);
+        let p = kp(
+            vec![
+                Seqs.into(),
+                Rows.into(),
+                (heads as u64).into(),
+                (d as u64).into(),
+            ],
+            dt,
+        );
+        let [q, k, v] = m.entry(Forward, [p.clone(), p.clone(), p]);
+        let o = m.attend(
+            Mask::Bidirectional,
+            1.0 / (d as f32).sqrt(),
+            [&q, &k, &v],
+            None,
+        );
+        m.finish([(Role::Logits, &o)])
+    };
+    for (bf16, form, dt, min_cos, max_rel) in [
+        (false, F32_FORM, DType::F32, 0.999_9, 0.01),
+        (true, BF16_FORM, DType::Bf16, 0.999_5, 0.06),
+    ] {
+        let dev = test_dev(gpu.as_ref(), form);
+        let plan = lower_has(
+            &mk_graph(dt),
+            &[(Seqs, seqs as u64), (Rows, n_tok as u64)],
+            &dev,
+            "cuda_flash_d512",
+        );
+        let Some(s) = &gpu else { continue };
+        let mut rng = Rng(0xD512_0001);
+        let len = seqs * n_tok * heads * d;
+        let (qv, kv, vv) = (rng.vec(len, 0.7), rng.vec(len, 0.7), rng.vec(len, 0.7));
+        let sh = vec![seqs, n_tok, heads, d];
+        let want = interp_run(
+            &mk_graph(DType::F32),
+            &[],
+            0,
+            &[
+                Tensor::f32(sh.clone(), qv.clone()),
+                Tensor::f32(sh.clone(), kv.clone()),
+                Tensor::f32(sh.clone(), vv.clone()),
+            ],
+        )
+        .unwrap();
+        let got = run_gpu(
+            plan,
+            s,
+            &[
+                pack_tensor(sh.clone(), &qv, bf16),
+                pack_tensor(sh.clone(), &kv, bf16),
+                pack_tensor(sh, &vv, bf16),
+            ],
+        );
+        check_close(
+            &as_f32(&got[0]),
+            want[0].floats().unwrap(),
+            min_cos,
+            max_rel,
+            "flash_d512",
+        );
+    }
+}
+
+#[test]
+fn packed_fp8_parity() {
+    let gpu = cuda_run();
+    let (rows, heads, hd) = (768usize, 8usize, 256usize);
+    let mk_graph = |dt: DType, causal: bool| {
+        let m = Model::new(vec![Dim::bounded(Rows, 1024)]);
+        let p = kp(
+            vec![Rows.into(), (heads as u64).into(), (hd as u64).into()],
+            dt,
+        );
+        let pb = Port {
+            role: Role::Positions,
+            ty: TT::new(vec![Rows.into(), 2u64.into()], DType::U32),
+        };
+        let [q, k, v, bounds] = m.entry(Forward, [p.clone(), p.clone(), p, pb]);
+        let o = m.attend_packed(causal, 1.0 / (hd as f32).sqrt(), [&q, &k, &v], &bounds);
+        m.finish([(Role::Logits, &o)])
+    };
+    let bnd: Vec<u32> = (0..rows as u32)
+        .flat_map(|r| {
+            if r < 317 {
+                [0, 317]
+            } else {
+                [317, rows as u32]
+            }
+        })
+        .collect();
+    for (causal, bf16, form, dt) in [
+        (false, true, BF16_FORM, DType::Bf16),
+        (false, false, F32_FORM, DType::F32),
+        (true, true, BF16_FORM, DType::Bf16),
+    ] {
+        let dev = test_dev(gpu.as_ref(), form);
+        if dev.platform.mxfp8_tile().is_none() {
+            return;
+        }
+        let plan = lower_has(
+            &mk_graph(dt, causal),
+            &[(Rows, rows as u64)],
+            &dev,
+            "flash_packed_d256_fp8",
+        );
+        let Some(s) = &gpu else { continue };
+        let mut rng = Rng(0xF825_6001);
+        let len = rows * heads * hd;
+        let (qv, kv, mut vv) = (rng.vec(len, 0.9), rng.vec(len, 0.9), rng.vec(len, 0.9));
+        for v in &mut vv[(64 * heads * hd)..(128 * heads * hd)] {
+            *v *= 8.0;
+        }
+        let sh = vec![rows, heads, hd];
+        let bt = Tensor::u32(vec![rows, 2], bnd.clone());
+        let want = interp_run(
+            &mk_graph(DType::F32, causal),
+            &[],
+            0,
+            &[
+                Tensor::f32(sh.clone(), qv.clone()),
+                Tensor::f32(sh.clone(), kv.clone()),
+                Tensor::f32(sh.clone(), vv.clone()),
+                bt.clone(),
+            ],
+        )
+        .unwrap();
+        let got = run_gpu(
+            plan,
+            s,
+            &[
+                pack_tensor(sh.clone(), &qv, bf16),
+                pack_tensor(sh.clone(), &kv, bf16),
+                pack_tensor(sh, &vv, bf16),
+                bt,
+            ],
+        );
+        check_attn_rel(
+            &as_f32(&got[0]),
+            want[0].floats().unwrap(),
+            hd,
+            0.999,
+            0.22,
+            "packed_fp8",
+        );
+    }
+}
+
+#[test]
+fn cuda_group_norm_parity() {
+    let gpu = cuda_run();
+    let cases = [
+        (
+            2048usize,
+            128usize,
+            32usize,
+            true,
+            true,
+            BF16_FORM,
+            DType::Bf16,
+        ),
+        (512, 512, 32, false, true, BF16_FORM, DType::Bf16),
+        (256, 128, 32, true, false, F32_FORM, DType::F32),
+    ];
+    for (pixels, width, groups, silu, bf16, form, dt) in cases {
+        let [p_d, w_d, g_d, per_d]: [DimExpr; 4] = [
+            (pixels as u64).into(),
+            (width as u64).into(),
+            (groups as u64).into(),
+            ((width / groups) as u64).into(),
+        ];
+        let mk_graph = |in_dt: DType| {
+            let m = Model::new(vec![Dim::bounded(Seqs, 2)]);
+            let w_p = kp(vec![w_d.clone()], in_dt);
+            let [x, w, b] = m.entry(
+                Forward,
+                [
+                    kp(vec![Seqs.into(), p_d.clone(), w_d.clone()], in_dt),
+                    w_p.clone(),
+                    w_p,
+                ],
+            );
+            let back = x
+                .reshape(vec![Seqs.into(), p_d.clone(), g_d.clone(), per_d.clone()])
+                .permute(&[0, 2, 1, 3])
+                .reshape(vec![
+                    Seqs.into(),
+                    g_d.clone(),
+                    ((pixels * width / groups) as u64).into(),
+                ])
+                .center()
+                .rms(1e-6)
+                .reshape(vec![Seqs.into(), g_d.clone(), p_d.clone(), per_d.clone()])
+                .permute(&[0, 2, 1, 3])
+                .reshape(vec![Seqs.into(), p_d.clone(), w_d.clone()]);
+            let aff = back.mul_vector(&Vector::of(w)).add_vector(&Vector::of(b));
+            m.finish([(Role::Logits, &if silu { aff.act(Act::Silu) } else { aff })])
+        };
+        let want_k = if silu {
+            "cuda_group_norm_silu"
+        } else {
+            "cuda_group_norm"
+        };
+        let dev = test_dev(gpu.as_ref(), form);
+        let plan = lower_has(&mk_graph(dt), &[(Seqs, 1)], &dev, want_k);
+        let Some(s) = &gpu else { continue };
+        let mut rng = Rng(0x6900_4099 ^ (width as u64));
+        let xv: Vec<f32> = rng
+            .vec(pixels * width, 1.5)
+            .into_iter()
+            .map(|v| v + 4.0)
+            .collect();
+        let (wv, bv) = (rng.vec(width, 1.2), rng.vec(width, 0.4));
+        let want = interp_run(
+            &mk_graph(DType::F32),
+            &[],
+            0,
+            &[
+                Tensor::f32(vec![1, pixels, width], xv.clone()),
+                Tensor::f32(vec![width], wv.clone()),
+                Tensor::f32(vec![width], bv.clone()),
+            ],
+        )
+        .unwrap();
+        let got = run_gpu(
+            plan,
+            s,
+            &[
+                pack_tensor(vec![1, pixels, width], &xv, bf16),
+                pack_tensor(vec![width], &wv, bf16),
+                pack_tensor(vec![width], &bv, bf16),
+            ],
+        );
+        let max_err = as_f32(&got[0])
+            .iter()
+            .zip(want[0].floats().unwrap())
+            .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+        assert!(
+            max_err <= if bf16 { 0.08 } else { 1e-4 },
+            "gn w={width} max_err={max_err:.6}"
+        );
+    }
+}
+
+#[test]
+fn dual_swiglu_mxfp8_parity() {
+    let gpu = cuda_run();
+    let (k_in, n_ffn, n_out) = (512usize, 512usize, 256usize);
+    for (rows, bf16, form, dt) in [
+        (192usize, true, BF16_FORM, DType::Bf16),
+        (256, true, BF16_FORM, DType::Bf16),
+        (192, false, F32_FORM, DType::F32),
+    ] {
+        let Some((dev, mx8)) = mxfp8_dev(gpu.as_ref(), form) else {
+            return;
+        };
+        let mk = |in_dt: DType| {
+            let m = Model::new(vec![Dim::bounded(Rows, 512)]);
+            let (w1, w3, w2) = (
+                lin(&m, "w1", n_ffn, k_in, in_dt),
+                lin(&m, "w3", n_ffn, k_in, in_dt),
+                lin(&m, "w2", n_out, n_ffn, in_dt),
+            );
+            let [x] = m.entry(
+                Forward,
+                [kp(vec![Rows.into(), (k_in as u64).into()], in_dt)],
+            );
+            m.finish([(
+                Role::Logits,
+                &x.matmul(&w1).act(Act::Silu).mul(&x.matmul(&w3)).matmul(&w2),
+            )])
+        };
+        let plan = lower_has(
+            &mk(dt),
+            &[(Rows, rows as u64)],
+            &dev,
+            "cuda_dual_swiglu_mxfp8",
+        );
+        let Some(s) = &gpu else { continue };
+        let mut rng = Rng(0xD5A1_9001 ^ (rows as u64) ^ u64::from(bf16));
+        let (xv, w1v, w3v, w2v) = (
+            rng.vec(rows * k_in, 0.7),
+            rng.vec(n_ffn * k_in, 0.2),
+            rng.vec(n_ffn * k_in, 0.2),
+            rng.vec(n_out * n_ffn, 0.2),
+        );
+        let want = interp_run(
+            &mk(DType::F32),
+            &[
+                Tensor::f32(vec![n_ffn, k_in], w1v.clone()),
+                Tensor::f32(vec![n_ffn, k_in], w3v.clone()),
+                Tensor::f32(vec![n_out, n_ffn], w2v.clone()),
+            ],
+            0,
+            &[Tensor::f32(vec![rows, k_in], xv.clone())],
+        )
+        .unwrap();
+        let got = run_mx8(
+            plan,
+            s,
+            mx8,
+            &[&w1v, &w3v, &w2v],
+            &[pack_tensor(vec![rows, k_in], &xv, bf16)],
+        );
+        check_close(
+            &as_f32(&got[0]),
+            want[0].floats().unwrap(),
+            0.996,
+            0.38,
+            "dual_swiglu",
+        );
+    }
+}
+
+#[test]
+fn adaln_mxfp8_mm_parity() {
+    let gpu = cuda_run();
+    let Some((dev, mx8)) = mxfp8_dev(gpu.as_ref(), BF16_FORM) else {
+        return;
+    };
+    let (rows, w, n_out) = (193usize, 512usize, 256usize);
+    let mk_pre = |dt: DType| {
+        let m = Model::new(vec![Dim::bounded(Rows, 256)]);
+        let wo = lin(&m, "w", n_out, w, dt);
+        let [x, w_pre, scale] = m.entry(
+            Forward,
+            [
+                kp(vec![Rows.into(), (w as u64).into()], dt),
+                kp(vec![(w as u64).into()], dt),
+                kp(vec![(w as u64).into()], dt),
+            ],
+        );
+        let n1 = x.rms_norm(&Norm::of(w_pre), 1e-5);
+        m.finish([(
+            Role::Logits,
+            &n1.mul_vector(&Vector::of(scale)).add(&n1).matmul(&wo),
+        )])
+    };
+    let dims = [(Rows, rows as u64)];
+    let plan_mm = lower_has(
+        &adaln_build(w, n_out, DType::Bf16, 1),
+        &dims,
+        &dev,
+        "cuda_adaln_mxfp8_prep_save",
+    );
+    let plan_pre = lower_has(
+        &mk_pre(DType::Bf16),
+        &dims,
+        &dev,
+        "cuda_adaln_mxfp8_prep_pre",
+    );
+    let plan_mlp = lower_has(
+        &adaln_build(w, n_out, DType::Bf16, 2),
+        &dims,
+        &dev,
+        "cuda_adaln_mxfp8_prep_save",
+    );
+    assert!(
+        plan_mlp
+            .steps
+            .iter()
+            .any(|s| s.kernel.name() == "cuda_dual_swiglu_mxfp8")
+    );
+    let Some(s) = &gpu else { return };
+    let mut rng = Rng(0xAD88_2026);
+    let (xv, bv, wpv, wnv, m4v, wv, sv, w1v, w3v) = (
+        rng.vec(rows * w, 0.7),
+        rng.vec(rows * w, 0.7),
+        rng.vec(w, 0.7),
+        rng.vec(w, 0.7),
+        rng.vec(4 * w, 0.7),
+        rng.vec(n_out * w, 0.25),
+        rng.vec(w, 0.7),
+        rng.vec(w * w, 0.2),
+        rng.vec(w * w, 0.2),
+    );
+    let f_ins = [
+        pt(&[rows, w], &xv, false),
+        pt(&[rows, w], &bv, false),
+        pt(&[w], &wpv, false),
+        pt(&[w], &wnv, false),
+        pt(&[1, 4 * w], &m4v, false),
+    ];
+    let b_ins = [
+        pt(&[rows, w], &xv, true),
+        pt(&[rows, w], &bv, true),
+        pt(&[w], &wpv, true),
+        pt(&[w], &wnv, true),
+        pt(&[1, 4 * w], &m4v, true),
+    ];
+    for (plan, kind, ws, max_r, tag) in [
+        (plan_mm, 1u8, vec![(&wv, vec![n_out, w])], 0.28, "adaln_mm"),
+        (
+            plan_mlp,
+            2u8,
+            vec![
+                (&w1v, vec![w, w]),
+                (&w3v, vec![w, w]),
+                (&wv, vec![n_out, w]),
+            ],
+            0.42,
+            "adaln_mlp",
+        ),
+    ] {
+        let wt: Vec<_> = ws.iter().map(|(v, sh)| pt(sh, v, false)).collect();
+        let want = interp_run(&adaln_build(w, n_out, DType::F32, kind), &wt, 0, &f_ins).unwrap();
+        let w_refs: Vec<&[f32]> = ws.iter().map(|(v, _)| v.as_slice()).collect();
+        let got = run_mx8(plan, s, mx8, &w_refs, &b_ins);
+        check_out(&got, &want, 0, 0.995, max_r, tag);
+        check_out(&got, &want, 1, 0.999_5, 0.06, "adaln sum");
+    }
+    let want_pre = interp_run(
+        &mk_pre(DType::F32),
+        &[pt(&[n_out, w], &wv, false)],
+        0,
+        &[f_ins[0].clone(), f_ins[3].clone(), pt(&[w], &sv, false)],
+    )
+    .unwrap();
+    let got_pre = run_mx8(
+        plan_pre,
+        s,
+        mx8,
+        &[&wv],
+        &[b_ins[0].clone(), b_ins[3].clone(), pt(&[w], &sv, true)],
+    );
+    check_out(&got_pre, &want_pre, 0, 0.996, 0.28, "adaln_pre_mm");
+}
+
+#[test]
+fn qkv_mrope_fp8_parity() {
+    let gpu = cuda_run();
+    let (rows, heads, hd, n_out) = (389usize, 12usize, 256usize, 1536usize);
+    let h = heads * hd;
+    let mk_graph = |dt: DType, causal: bool, with_o: bool| {
+        let m = Model::new(vec![Dim::bounded(Rows, 512)]);
+        let wo = with_o.then(|| lin(&m, "o", n_out, h, dt));
+        let p_pos = |c: u64| Port {
+            role: Role::Positions,
+            ty: TT::new(vec![Rows.into(), c.into()], DType::U32),
+        };
+        let [qkv, wq, wk, coords, bounds] = m.entry(
+            Forward,
+            [
+                kp(vec![Rows.into(), (3 * h as u64).into()], dt),
+                kp(vec![(hd as u64).into()], dt),
+                kp(vec![(hd as u64).into()], dt),
+                p_pos(3),
+                p_pos(2),
+            ],
+        );
+        let sh = vec![Rows.into(), (heads as u64).into(), (hd as u64).into()];
+        let q = qkv
+            .slice(1, 0u64, h as u64)
+            .reshape(sh.clone())
+            .rms_norm(&Norm::of(wq), 1e-5)
+            .mrope(&coords, 5_000_000.0, [88, 20, 20], true);
+        let k = qkv
+            .slice(1, h as u64, h as u64)
+            .reshape(sh.clone())
+            .rms_norm(&Norm::of(wk), 1e-5)
+            .mrope(&coords, 5_000_000.0, [88, 20, 20], true);
+        let v = qkv.slice(1, (2 * h) as u64, h as u64).reshape(sh);
+        let o = m.attend_packed(causal, 1.0 / (hd as f32).sqrt(), [&q, &k, &v], &bounds);
+        let out = match wo {
+            Some(wo) => o.reshape(vec![Rows.into(), (h as u64).into()]).matmul(&wo),
+            None => o,
+        };
+        m.finish([(Role::Logits, &out)])
+    };
+    let coords: Vec<u32> = (0..rows as u32)
+        .flat_map(|r| [r, 65536 + r * 3, 65536 + r * 5])
+        .collect();
+    let bnd: Vec<u32> = (0..rows as u32)
+        .flat_map(|r| {
+            if r < 173 {
+                [0, 173]
+            } else {
+                [173, rows as u32]
+            }
+        })
+        .collect();
+    let mut rng = Rng(0x9F80_2026);
+    let mut qkv = rng.vec(rows * 3 * h, 0.9);
+    for r in 32..64 {
+        for c in (2 * h)..(3 * h) {
+            qkv[r * 3 * h + c] *= 8.0;
+        }
+    }
+    let wq: Vec<f32> = rng.vec(hd, 0.5).into_iter().map(|v| v + 1.0).collect();
+    let wk: Vec<f32> = rng.vec(hd, 0.5).into_iter().map(|v| v + 1.0).collect();
+    let wov = rng.vec(n_out * h, 0.2);
+    let (ct, bt) = (
+        Tensor::u32(vec![rows, 3], coords),
+        Tensor::u32(vec![rows, 2], bnd),
+    );
+    let mk_ins = |bf16: bool| {
+        [
+            pt(&[rows, 3 * h], &qkv, bf16),
+            pt(&[hd], &wq, bf16),
+            pt(&[hd], &wk, bf16),
+            ct.clone(),
+            bt.clone(),
+        ]
+    };
+    let f_ins = mk_ins(false);
+    for (causal, bf16, form, dt) in [
+        (false, true, BF16_FORM, DType::Bf16),
+        (false, false, F32_FORM, DType::F32),
+        (true, true, BF16_FORM, DType::Bf16),
+    ] {
+        let dev = test_dev(gpu.as_ref(), form);
+        if dev.platform.mxfp8_tile().is_none() {
+            return;
+        }
+        let plan = lower_has(
+            &mk_graph(dt, causal, false),
+            &[(Rows, rows as u64)],
+            &dev,
+            "flash_packed_d256_fp8_qkv_prep",
+        );
+        let Some(s) = &gpu else { continue };
+        let want = interp_run(&mk_graph(DType::F32, causal, false), &[], 0, &f_ins).unwrap();
+        let got = run_gpu(plan, s, &mk_ins(bf16));
+        check_attn_rel(
+            &as_f32(&got[0]),
+            want[0].floats().unwrap(),
+            hd,
+            0.998,
+            0.35,
+            "qkv_mrope_fp8",
+        );
+    }
+    let Some((dev_o, mx8)) = mxfp8_dev(gpu.as_ref(), BF16_FORM) else {
+        return;
+    };
+    let b_ins = mk_ins(true);
+    for causal in [false, true] {
+        let plan = lower_has(
+            &mk_graph(DType::Bf16, causal, true),
+            &[(Rows, rows as u64)],
+            &dev_o,
+            "flash_packed_d256_fp8_xpre",
+        );
+        assert!(
+            !plan
+                .steps
+                .iter()
+                .any(|s| s.kernel.name() == "cuda_mm_mxfp8_prep")
+        );
+        let Some(s) = &gpu else { continue };
+        let want = interp_run(
+            &mk_graph(DType::F32, causal, true),
+            &[pt(&[n_out, h], &wov, false)],
+            0,
+            &f_ins,
+        )
+        .unwrap();
+        let got = run_mx8(plan, s, mx8, &[&wov], &b_ins);
+        check_out(&got, &want, 0, 0.997, 0.70, "qkv_fp8_o");
+    }
+}
