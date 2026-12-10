@@ -42,7 +42,9 @@ tessera_registry::knob_table! {
     host_stage_mb = 48, knob 1..=512;
     host_stage_min_blocks, knob 1..=6, unset;
     multirow_min_rows = 128, knob 1..=4096;
+    multirow_min_keys = 0, knob 0..=1_048_576;
     fp8_q = 0, knob 0..=1;
+    multirow_min_keys = 4096, rows 512..=2048, chip "sm_121";
 }
 
 tessera_registry::knob_table! {
@@ -187,6 +189,13 @@ impl<'a> AttendTune<'a> {
     pub(super) fn multirow_min_rows(self) -> usize {
         match self {
             Self::Mla64(t) => t.multirow_min_rows(),
+            _ => usize::MAX,
+        }
+    }
+
+    pub(super) fn multirow_min_keys(self) -> usize {
+        match self {
+            Self::Mla64(t) => t.multirow_min_keys(),
             _ => usize::MAX,
         }
     }

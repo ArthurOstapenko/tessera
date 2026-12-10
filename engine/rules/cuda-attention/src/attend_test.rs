@@ -647,6 +647,18 @@ fn mla64_multi_row_plan() {
     let sg = super::stage_test::sparse_mla(16, 2048);
     let ts = super::stage_test::paged_tree(&sg, &ovr, 128);
     assert!(check_mla64(&ts, ts.outputs[0].0).unwrap().is_err());
+    let mut sm = kept_dev(FP8_FORM);
+    sm.platform.arch = "sm_121".into();
+    let mut g2k = ring_graph(16, 1, MLA_WIDTH as u64, true);
+    g2k.dims[1] = Dim::bounded(Rows, 512);
+    let t_sm = ring_tree(&g2k, &sm, 512);
+    assert!(check_mla64(&t_sm, t_sm.outputs[0].0).unwrap().is_err());
+    let t_ok = ring_tree(
+        &g2k,
+        &with_knob(sm, "fast_mla_attend_64:multirow_min_keys=512"),
+        512,
+    );
+    assert!(check_mla64(&t_ok, t_ok.outputs[0].0).unwrap().is_ok());
 }
 
 #[test]

@@ -579,10 +579,20 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
             (_, Some(e)) if is_i4_32(e) => (32, true),
             _ => (16, false),
         };
+        let (ids, picks) = match a.ids_arg() {
+            Some(i) => {
+                let ids = node.args[i];
+                (ids, *tree.node(ids).shape.last()?)
+            }
+            None => (positions, most),
+        };
+        let (w0, w1) = a.mask.window(most);
+        let seen_k = picks.min(w0.saturating_add(w1).saturating_add(1).min(most));
         let multi_row = kind.is_wide()
             && !a.picked
             && matches!(heads, 16 | 32)
-            && rows >= tune.multirow_min_rows();
+            && rows >= tune.multirow_min_rows()
+            && seen_k >= tune.multirow_min_keys();
         let fits = if multi_row {
             true
         } else if exact {
@@ -591,13 +601,6 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
             heads > 0
         };
         require!(fits, "heads={heads} (requires a multiple of {group_heads})");
-        let (ids, picks) = match a.ids_arg() {
-            Some(i) => {
-                let ids = node.args[i];
-                (ids, *tree.node(ids).shape.last()?)
-            }
-            None => (positions, most),
-        };
         (
             [q, k, ids, slots, positions, sinks],
             picks,

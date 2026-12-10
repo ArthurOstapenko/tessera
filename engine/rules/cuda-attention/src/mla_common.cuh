@@ -496,51 +496,6 @@ template <typename SM>
 static __device__ __forceinline__ const u8* mla_nope_at(const SM& sm, u32 b, u32 r, u32 col) {
     return &sm.nope[b][r][(((col >> 4u) ^ (r & 7u)) << 4u) + (col & 15u)];
 }
-template <u32 STEP, u32 K_DIM, typename SM>
-static __device__ __forceinline__ void mla_stage_fp8_row(
-    SM& sm, u32 b, const u8* kv, const u8* kv_host, const void* stage_kv, const u32* pt,
-    u32 slot, u32 j, u32 ctx, u32 sh, u32 r, u32 lane_s) {
-    constexpr u32 ITERS = ((K_DIM >> 4u) + STEP - 1u) / STEP;
-    static_assert((STEP & (STEP - 1u)) == 0u && STEP <= 32u, "STEP must divide warp");
-    bool is_host = false;
-    u64 src_u = 0ull;
-    if (lane_s == 0u) {
-        const u8* p = (j != 0xFFFFFFFFu)
-            ? kv_row_ptr(kv, kv_host, stage_kv, pt, slot, j, ctx, sh, u64(K_DIM), is_host)
-            : kv;
-        src_u = reinterpret_cast<u64>(p);
-    }
-    u32 base_l = (threadIdx.x & 31u) & ~(STEP - 1u);
-    u32 lo = __shfl_sync(0xFFFFFFFFu, u32(src_u), base_l);
-    u32 hi = __shfl_sync(0xFFFFFFFFu, u32(src_u >> 32u), base_l);
-    is_host = __shfl_sync(0xFFFFFFFFu, int(is_host), base_l) != 0;
-    const u8* src = reinterpret_cast<const u8*>((u64(hi) << 32u) | u64(lo));
-    if (is_host) {
-#pragma unroll
-        for (u32 i = 0u; i < ITERS; i++) {
-            u32 ch = lane_s + i * STEP;
-            if (ch < 32u) {
-                *reinterpret_cast<uint4*>(&sm.nope[b][r][(ch ^ (r & 7u)) << 4u]) =
-                    *reinterpret_cast<const uint4*>(src + ch * 16u);
-            } else if constexpr (K_DIM > 512u) if (ch < 36u) {
-                *reinterpret_cast<uint4*>(&sm.rope[b][r][(ch - 32u) << 4u]) =
-                    *reinterpret_cast<const uint4*>(src + ch * 16u);
-            }
-        }
-    } else {
-        u32 bytes = (j != 0xFFFFFFFFu) ? 16u : 0u;
-#pragma unroll
-        for (u32 i = 0u; i < ITERS; i++) {
-            u32 ch = lane_s + i * STEP;
-            if (ch < 32u) {
-                attn_cp_async16(&sm.nope[b][r][(ch ^ (r & 7u)) << 4u], src + ch * 16u, bytes);
-            } else if constexpr (K_DIM > 512u) if (ch < 36u) {
-                attn_cp_async16(&sm.rope[b][r][(ch - 32u) << 4u], src + ch * 16u, bytes);
-            }
-        }
-    }
-    attn_cp_commit();
-}
 // Resolves 32 FP8 KV row pointers in warp 0.
 template <u32 K_DIM>
 static __device__ __forceinline__ void mla_load_fp8_ptrs(
