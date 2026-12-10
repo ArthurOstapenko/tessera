@@ -195,7 +195,7 @@ fn sage_parity() {
         let (at, dev) = ([(Rows, ROWS as u64)], device(Some(&s), &knobs));
         let plan = lower(&graph(DType::Bf16, false), 0, &at, &dev).unwrap();
         let out = open(plan, &s).unwrap().run(&views).unwrap();
-        let got: Vec<f32> = out[0].bytes().chunks(2).map(bf16_of).collect();
+        let got = floats(&out[0]);
         for h in 0..H {
             let (g, w) = (head(&got, h), head(want, h));
             let e = emulate(&x, &bnd, h, true, fp8);
@@ -206,6 +206,10 @@ fn sage_parity() {
     }
 }
 
-fn bf16_of(b: &[u8]) -> f32 {
-    f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16)
+fn floats(t: &Tensor) -> Vec<f32> {
+    let half = |b: &[u8]| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16);
+    match t.dtype() {
+        DType::F32 => t.floats().unwrap().to_vec(),
+        _ => t.bytes().chunks(2).map(half).collect(),
+    }
 }
