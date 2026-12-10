@@ -6,7 +6,7 @@ use tessera_graph::DimName::{Rows, Seqs};
 use tessera_graph::{Act, DType, Dim, DimExpr, DimName, Graph, Mask, TensorType as TT};
 use tessera_interp::{Tensor, run as interp_run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load, Weight, named};
-use tessera_lower::{Compute, Device, Pins, Plan, Platform, Settings, lower};
+use tessera_lower::{Compute, Device, Pins, Plan, Platform, Settings, Wants, lower, lower_upto};
 use tessera_rules as _;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
@@ -450,68 +450,61 @@ fn swiglu_mxfp8_cuda_parity() {
 #[test]
 fn flash_d512_cuda_parity() {
     let gpu = cuda_run();
-    let (seqs, n_tok, heads, d) = (1usize, 137usize, 1usize, 512usize);
+    let (n_tok, most, d) = (137usize, 256usize, 512usize);
     let mk_graph = |dt: DType| {
-        let m = Model::new(vec![Dim::bounded(Seqs, 1), Dim::bounded(Rows, 256)]);
+        let m = Model::new(vec![Dim::bounded(Seqs, 1), Dim::bounded(Rows, most as u64)]);
         let p = kp(
-            vec![
-                Seqs.into(),
-                Rows.into(),
-                (heads as u64).into(),
-                (d as u64).into(),
-            ],
+            vec![Seqs.into(), Rows.into(), 1u64.into(), 512u64.into()],
             dt,
         );
         let [q, k, v] = m.entry(Forward, [p.clone(), p.clone(), p]);
-        let o = m.attend(
-            Mask::Bidirectional,
-            1.0 / (d as f32).sqrt(),
-            [&q, &k, &v],
-            None,
-        );
+        let o = m.attend(Mask::Bidirectional, 1.0 / 512f32.sqrt(), [&q, &k, &v], None);
         m.finish([(Role::Logits, &o)])
     };
-    for (bf16, form, dt, min_cos, max_rel) in [(true, BF16_FORM, DType::Bf16, 0.999_5, 0.06)] {
-        let dev = test_dev(gpu.as_ref(), form);
-        let plan = lower_has(
-            &mk_graph(dt),
-            &[(Seqs, seqs as u64), (Rows, n_tok as u64)],
-            &dev,
-            "cuda_flash_d512",
-        );
-        let Some(s) = &gpu else { continue };
-        let mut rng = Rng(0xD512_0001);
-        let len = seqs * n_tok * heads * d;
-        let (qv, kv, vv) = (rng.vec(len, 0.7), rng.vec(len, 0.7), rng.vec(len, 0.7));
-        let sh = vec![seqs, n_tok, heads, d];
-        let want = interp_run(
-            &mk_graph(DType::F32),
-            &[],
-            0,
-            &[
-                Tensor::f32(sh.clone(), qv.clone()),
-                Tensor::f32(sh.clone(), kv.clone()),
-                Tensor::f32(sh.clone(), vv.clone()),
-            ],
-        )
+    let dev = test_dev(gpu.as_ref(), BF16_FORM);
+    let g = mk_graph(DType::Bf16);
+    let plan = lower_has(
+        &g,
+        &[(Seqs, 1), (Rows, n_tok as u64)],
+        &dev,
+        "cuda_flash_d512",
+    );
+    // Rows bound at launch: padding keys stay unread.
+    let at = [(Seqs, 1), (Rows, most as u64)];
+    let bound = lower_upto(&g, 0, Wants::ALL, &at, &[Rows], &dev).unwrap();
+    assert!(
+        bound
+            .steps
+            .iter()
+            .any(|s| s.kernel.name() == "cuda_flash_d512")
+    );
+    let Some(s) = &gpu else { return };
+    let mut rng = Rng(0xD512_0001);
+    let len = n_tok * d;
+    let vals = [rng.vec(len, 0.7), rng.vec(len, 0.7), rng.vec(len, 0.7)];
+    let ins = |rows: usize, bf16: bool| {
+        vals.clone().map(|mut v| {
+            v.resize(rows * d, 4.0);
+            pack_tensor(vec![1, rows, 1, d], &v, bf16)
+        })
+    };
+    let want = interp_run(&mk_graph(DType::F32), &[], 0, &ins(n_tok, false)).unwrap();
+    let want = want[0].floats().unwrap();
+    let got = run_gpu(plan, s, &ins(n_tok, true));
+    check_close(&as_f32(&got[0]), want, 0.999_5, 0.06, "flash_d512");
+    let mut r = open(bound, s).unwrap();
+    r.bind(Rows, n_tok as u32);
+    let padded = ins(most, true);
+    let got = r
+        .run(&padded.iter().map(Tensor::view).collect::<Vec<_>>())
         .unwrap();
-        let got = run_gpu(
-            plan,
-            s,
-            &[
-                pack_tensor(sh.clone(), &qv, bf16),
-                pack_tensor(sh.clone(), &kv, bf16),
-                pack_tensor(sh, &vv, bf16),
-            ],
-        );
-        check_close(
-            &as_f32(&got[0]),
-            want[0].floats().unwrap(),
-            min_cos,
-            max_rel,
-            "flash_d512",
-        );
-    }
+    check_close(
+        &as_f32(&got[0])[..len],
+        want,
+        0.999_5,
+        0.06,
+        "flash_d512 bound",
+    );
 }
 
 #[test]
