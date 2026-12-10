@@ -65,6 +65,8 @@ pub struct BatchCore<'a> {
     pub hash: u32,
     pub load: LoadGauge,
     visual_reuse: bool,
+    /// Max tokens past a boundary before any ring wraps.
+    slack: usize,
 }
 
 impl<'a> BatchCore<'a> {
@@ -106,6 +108,7 @@ impl<'a> BatchCore<'a> {
             hash: FNV_SEED,
             load: LoadGauge::default(),
             visual_reuse: false,
+            slack,
         }
     }
 
@@ -114,11 +117,16 @@ impl<'a> BatchCore<'a> {
             return false;
         }
         if self.kept.is_none() {
-            let slack = self.target.exact_tail_slack();
-            self.kept = Some(Kept::new(slots, self.max_ctx).with_slack(slack));
+            self.kept = Some(Kept::new(slots, self.max_ctx).with_slack(self.slack));
             self.free.clear();
         }
         true
+    }
+
+    /// Lowers the ring slack to `slack` for kept tails.
+    pub fn cap_slack(&mut self, slack: usize) {
+        self.slack = self.slack.min(slack);
+        self.kept = self.kept.take().map(|k| k.with_slack(self.slack));
     }
 
     /// Restores extra prefix pages from the KV store past `skip`.
@@ -240,7 +248,7 @@ pub struct ActiveSeq {
     /// Set on rank 0 when client drops the stream.
     pub cancelled: bool,
     /// Prompt plus emitted tokens for prefix reuse.
-    pub(crate) history: Vec<u32>,
+    pub history: Vec<u32>,
     pub(crate) sampler: Sampler,
     pub(crate) guided: Option<GuidedSeq>,
 }
@@ -324,7 +332,7 @@ impl MtpRound {
 /// Newly admitted session synchronized across ranks.
 pub struct Admitted {
     pub slot: u32,
-    pub(crate) adopt: ExactAdopt,
+    pub adopt: ExactAdopt,
     pub request: Request,
     pub sink: Option<Sink>,
 }

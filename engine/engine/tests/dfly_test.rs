@@ -219,7 +219,7 @@ fn dfly_batch_matches_single() {
     let mut drafter = DflyDrafter::open(dfly_g, 32, dcfg.mask_token, &recipe, &settings).unwrap();
     load_drafter(&mut drafter, &dfly_w);
     let mut batch = open_batch_dfly(&mut target, &mut drafter, dcfg.draft_k as usize);
-    assert!(!batch.reuse());
+    assert!(batch.reuse());
     assert_eq!(
         collect_dfly_pair(&mut batch, [req(&p0, 8), req(&p1, 8)]),
         [want0.clone(), want1.clone()]
@@ -228,6 +228,49 @@ fn dfly_batch_matches_single() {
         collect_dfly_pair(&mut batch, [ask(&p0, 8, think), req(&p1, 8)]),
         [limited, want1]
     );
+}
+
+/// Turns two and four reuse turns one and three.
+#[test]
+fn dfly_batch_reuses() {
+    let (plain_g, tapped_g, dfly_g, dcfg) =
+        dfly_pair_win(hy4::Config::hy4_small_sparse(), 4096, (8, 1));
+    let (target_w, dfly_w) = (float_weights(&plain_g, 11), float_weights(&dfly_g, 29));
+    let (recipe, settings) = (Recipe::default(), Settings::default());
+    let mut base = open_loaded(plain_g, 4096, &recipe, &settings, &target_w);
+    let first = [1, 3, 5, 7, 9, 11];
+    let (mut asks, mut want) = turns(&mut base, &first, 12);
+    let cut = want[0][..5].to_vec();
+    let next = (cat(&cat(&first, &cut), &[9]), 4);
+    want.extend([cut, gen_ids(&mut base, req(&next.0, 4))]);
+    asks.extend([(first.to_vec(), 12), next]);
+    let mut target = open_loaded(tapped_g, 4096, &recipe, &settings, &target_w);
+    let mut drafter = DflyDrafter::open(dfly_g, 4096, dcfg.mask_token, &recipe, &settings).unwrap();
+    load_drafter(&mut drafter, &dfly_w);
+    assert!(tessera_speculate::dfly_ring_slack(&drafter) < usize::MAX);
+    let mut batch = open_batch_dfly(&mut target, &mut drafter, dcfg.draft_k as usize);
+    assert!(batch.reuse());
+    let mut kept_rows = Vec::new();
+    for (n, ((p, max), w)) in asks.iter().zip(&want).enumerate() {
+        let (tx, rx) = channel();
+        let stop = want[0][5..6].repeat(usize::from(n == 2));
+        let ask = Request {
+            stop,
+            ..req(p, *max)
+        };
+        batch.submit(ask, Box::new(move |e| tx.send(e).is_ok()));
+        while batch.step().unwrap() {}
+        let evs: Vec<_> = rx.try_iter().collect();
+        assert_eq!(&collect_ids(&evs), w);
+        kept_rows.push(kept(&evs));
+        if n == 2 {
+            // Turn three stops mid-block after an accepted draft.
+            let last = &evs[evs.len() - 2];
+            assert!(matches!(last, Event::Spec { accepted: 1.., .. }), "{evs:?}");
+        }
+    }
+    // Turn one leaves its last token unwritten.
+    assert_eq!(kept_rows, [0, 6 + 12 - 1, 4, 6 + 5]);
 }
 
 #[test]
@@ -273,6 +316,11 @@ fn dfly_follower_slot_err() {
         matches!(res, Err(tessera_engine::Error::RowPlace)),
         "{res:?}"
     );
+    // A dense drafter with a paged target refuses reuse.
+    let dense_g = dfly_pair_win(hy4::Config::hy4_small(), 32, (2048, 2)).2;
+    let dense = DflyDrafter::open(dense_g, 32, dcfg.mask_token, &Recipe::default(), &settings);
+    let mut dense = dense.unwrap();
+    assert!(!open_batch_dfly(&mut target, &mut dense, dcfg.draft_k as usize).reuse());
 }
 
 fn paged_recipe(paged: bool) -> Recipe {

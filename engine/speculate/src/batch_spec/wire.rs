@@ -11,7 +11,7 @@ use tessera_run::Error as RunError;
 impl<'a, D: SlotDraft<'a>> Round<'a, D> {
     /// Retains finished slots for reuse. Gives whether reuse is on.
     pub fn reuse(&mut self) -> bool {
-        if !D::REUSE {
+        if !self.draft.reuses() {
             return false;
         }
         let slots = self.core.target.slots().min(self.draft.slots());
