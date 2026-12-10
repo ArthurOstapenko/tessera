@@ -9,9 +9,19 @@ use tessera_lower::{
     load_key,
 };
 
-use crate::prefill::{PickedPlan, picked_drafts};
+use crate::prefill::{PickedPlan, WT_MAX_K2, picked_drafts};
 use crate::tune::PickedPrefillTune;
 use crate::{BLOCK, DOWN_ENTRY, FC1_ENTRY, INTEL_LACKS, THREADS, down_meta, fc1_meta, parse_book};
+use tessera_mem::trellis::parse_mix_half;
+
+/// Half-width and book of a picked form, mix or plain.
+fn chain_book(form: &str) -> Option<(u32, u32, bool)> {
+    if let Some((k2, book)) = parse_book(form) {
+        return Some((k2, book, false));
+    }
+    let book = parse_mix_half(form)?;
+    Some((WT_MAX_K2, book, true))
+}
 
 /// `x` is stored as bf16.
 pub(crate) const X_BF16: u32 = 1 << 0;
@@ -93,14 +103,19 @@ struct Chain {
     down_reads: Vec<T>,
     dk2: u32,
     dbook: u32,
+    dbits: u32,
     gate: Coded,
     gate_reads: Vec<T>,
     gk2: u32,
     gbook: u32,
+    gbits: u32,
+    gate_cap: f32,
     up: Coded,
     up_reads: Vec<T>,
     uk2: u32,
     ubook: u32,
+    ubits: u32,
+    up_cap: f32,
 }
 
 /// Routing fields a chain shares across its projections.
@@ -212,9 +227,9 @@ fn chain_at(tree: &Tree, at: T) -> Option<Chain> {
     if !up_ok || matches!(tree.node(gate_reads[0]).term, Term::Stage(Stage::Mul)) {
         return None;
     }
-    let (dk2, dbook) = parse_book(down.form.name())?;
-    let (gk2, gbook) = parse_book(gate.form.name())?;
-    let (uk2, ubook) = parse_book(up.form.name())?;
+    let (dk2, dbook, dmix) = chain_book(down.form.name())?;
+    let (gk2, gbook, gmix) = chain_book(gate.form.name())?;
+    let (uk2, ubook, umix) = chain_book(up.form.name())?;
     Some(Chain {
         x: gate_reads[0],
         ids: down_reads[2],
@@ -227,14 +242,19 @@ fn chain_at(tree: &Tree, at: T) -> Option<Chain> {
         down_reads,
         dk2,
         dbook,
+        dbits: if dmix { 0 } else { dk2 },
         gate,
         gate_reads,
         gk2,
         gbook,
+        gbits: if gmix { 0 } else { gk2 },
+        gate_cap: gate.cap,
         up,
         up_reads,
         uk2,
         ubook,
+        ubits: if umix { 0 } else { uk2 },
+        up_cap: up.cap,
     })
 }
 
@@ -550,10 +570,10 @@ tessera_device::device_rule!(INTEL_LACKS, "intel_trellis_decode", propose_decode
 fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let tune = PickedPrefillTune::of(&tree.knobs);
     let c = chain_at(tree, at)?;
-    if c.rows < tune.pre_min_rows() {
+    if c.rows < tune.pre_min_rows().max(128) {
         return None;
     }
-    if c.gate.post != 2 || c.up.post != 0 {
+    if !matches!(c.gate.post, 2 | 4 | 7) || !matches!(c.up.post, 0 | 3 | 6) {
         return None;
     }
     let hidden = c.gate.k;
@@ -574,10 +594,17 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         w_bf16: named(tree, c.w)?,
         gk2: c.gk2,
         gbook: c.gbook,
+        gbits: c.gbits,
+        gate_cap: c.gate_cap,
         uk2: c.uk2,
         ubook: c.ubook,
+        ubits: c.ubits,
+        up_cap: c.up_cap,
+        gate_post: c.gate.post,
+        up_post: c.up.post,
         dk2: c.dk2,
         dbook: c.dbook,
+        dbits: c.dbits,
         gate_form: c.gate.form,
         up_form: c.up.form,
         down_form: c.down.form,

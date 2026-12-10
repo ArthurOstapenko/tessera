@@ -8,6 +8,7 @@ mod plan_test;
 mod prefill;
 #[cfg(test)]
 mod prefill_num_test;
+mod standalone;
 mod tune;
 
 #[cfg(any(test, feature = "testutil"))]
@@ -56,6 +57,11 @@ pub(crate) fn parse_book(form: &str) -> Option<(u32, u32)> {
     let (k2, book) = parse_form_half(form)?;
     // The mul1-f16 book is unvalidated. Refuse it.
     (book != MUL1_F16_BOOK).then_some((k2, book))
+}
+
+/// Half-widths the XMX prefill block staging covers.
+pub(crate) fn prefill_half_ok(k2: u32) -> bool {
+    matches!(k2, 4 | 6 | 8)
 }
 
 /// A dense source variant covers one to sixteen rows.

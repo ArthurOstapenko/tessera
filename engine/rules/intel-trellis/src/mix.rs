@@ -213,6 +213,10 @@ fn mix_load(k: &IntelMix, _: usize) -> Option<Load> {
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let bm = MixTune::of(&tree.knobs).bucket_rows();
     let s = site_at(tree, at, bm)?;
+    // Prefill shapes ride the XMX chain, decode rows stay here.
+    if crate::standalone::standalone_pre_eligible(tree, &s.site, s.other) {
+        return None;
+    }
     let (other, other_bf16) = s.other.map_or((s.x, s.site.x_bf16), |t| (t, s.site.o_bf16));
     let kernel = IntelMix {
         rows: s.site.rows,

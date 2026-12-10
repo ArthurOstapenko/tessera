@@ -13,6 +13,8 @@ const HEAD: &str = r#"#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 typedef unsigned uint; typedef unsigned long ulong; typedef unsigned short ushort; typedef unsigned char uchar; typedef uint uint4 __attribute__((ext_vector_type(4)));
 #define local
 #define global
@@ -53,7 +55,7 @@ static int rot_main(uint rows) {
 }
 static void stage_pre(void) { for (uint i = 0; i < WT_WORDS; i++) if (wt_v[i] != POISON) wt_sh[i] = wt_v[i]; }
 static void stage_post(void) { for (uint i = 0; i < WT_WORDS; i++) wt_v[i] = wt_sh[i]; }
-static void *stage_run(void *arg) { tid = (uint)(size_t)arg; uint *wt = wt_v; for (uint i = 0; i < WT_WORDS; i++) wt_v[i] = POISON;
+static void *stage_run(void *arg) { tid = (uint)(size_t)arg; uint *wt = wt_v; uint ek = TRELLIS_K2; for (uint i = 0; i < WT_WORDS; i++) wt_v[i] = POISON;
 __STAGE__
     bad_v = 0u; for (uint i = 0; i < WT_HALF; i++) if (wt_v[i] != gexp[i]) bad_v++; bad_of[tid] = bad_v; return 0; }
 static int stage_main(uint rows, const char *mode) {
@@ -64,17 +66,38 @@ static int stage_main(uint rows, const char *mode) {
     printf("stage rows=%u mode=%s tiles=%u k2=%u bad=%u\n", rows, mode, nt, (uint)TRELLIS_K2, total); return total == 0u ? 0 : 1;
 }
 static uint dtw[WT_WORDS];
+#define BPOISON 0xdeadbeefu
+/// Loads and stores one block placed against an unreadable page.
+static int blk_main(uint ek) {
+    uint bytes = 1024u * ek, words = bytes >> 2u, cov = 0u, bad = 0u, spill = 0u;
+    long pg = sysconf(_SC_PAGESIZE); size_t pages = (size_t)(bytes / (uint)pg) + 2u;
+    char *map = mmap(0, pages * (size_t)pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (map == MAP_FAILED) { printf("blk ek=%u map=0\n", ek); return 2; }
+    char *end = map + (pages - 1u) * (size_t)pg;
+    if (mprotect(end, (size_t)pg, PROT_NONE) != 0) { printf("blk ek=%u prot=0\n", ek); return 2; }
+    uchar *blk = (uchar *)end - bytes;
+    uint dst[WT_WORDS + 64];
+    for (uint i = 0; i < bytes; i++) blk[i] = (uchar)(i * 37u + 11u);
+    for (uint i = 0; i < WT_WORDS + 64u; i++) dst[i] = BPOISON;
+    for (uint tid = 0; tid < THREADS; tid++) {
+        uint reg[8] = {BPOISON, BPOISON, BPOISON, BPOISON, BPOISON, BPOISON, BPOISON, BPOISON};
+        blk_load_k2(blk, tid, ek, reg); blk_store_k2(reg, tid, ek, dst);
+    }
+    for (uint i = 0; i < words; i++) { uint want; memcpy(&want, blk + 4u * i, 4u); if (dst[i] != BPOISON) { cov++; bad += dst[i] != want; } }
+    for (uint i = words; i < WT_WORDS + 64u; i++) spill += dst[i] != BPOISON;
+    printf("blk ek=%u bytes=%u cov=%u bad=%u spill=%u\n", ek, bytes, cov, bad, spill); return (bad == 0u && spill == 0u) ? 0 : 1;
+}
 static int dec_main(void) {
     uint bad = 0u;
     for (uint i = 0; i < WT_WORDS; i++) dtw[i] = next();
     for (uint j = 0; j < 16u; j++) {
         uint wc = 4u * TRELLIS_K2, s = tstart(j, TRELLIS_K2, TRELLIS_BOOK), h = s & 31u, q = s >> 5u;
         uint w0 = dtw[q], w1 = dtw[q + 1u == wc ? 0u : q + 1u];
-        bad += as_uint(elem_val(dtw, j)) != as_uint(tweight((h ? (w0 << h) | (w1 >> (32u - h)) : w0) >> 12u, j & 1u, TRELLIS_BOOK));
+        bad += as_uint(elem_val(dtw, j, TRELLIS_K2)) != as_uint(tweight((h ? (w0 << h) | (w1 >> (32u - h)) : w0) >> 12u, j & 1u, TRELLIS_BOOK));
     }
     printf("dec bad=%u\n", bad); return bad == 0u ? 0 : 1;
 }
-int main(int argc, char **argv) { return strcmp(argv[1], "rot") == 0 ? rot_main((uint)atoi(argv[2])) : strcmp(argv[1], "dec") == 0 ? dec_main() : stage_main((uint)atoi(argv[2]), argv[3]); }
+int main(int argc, char **argv) { return strcmp(argv[1], "rot") == 0 ? rot_main((uint)atoi(argv[2])) : strcmp(argv[1], "blk") == 0 ? blk_main((uint)atoi(argv[2])) : strcmp(argv[1], "dec") == 0 ? dec_main() : stage_main((uint)atoi(argv[2]), argv[3]); }
 "#;
 
 /// The source between `marker` and its matching closing brace.
@@ -92,7 +115,7 @@ fn braced(src: &str, marker: &str) -> String {
 /// The initial weight staging plus its fence.
 fn stage_block(src: &str) -> String {
     let (store, at) = (
-        "blk_store_k2(nw, tid, wt);",
+        "blk_store_k2(nw, tid, ek, wt);",
         src.find("    uint nw[8];").unwrap(),
     );
     let cut = at + src[at..].find(store).unwrap() + store.len();
@@ -176,7 +199,7 @@ fn harness() -> String {
         ..COMMON.find("// fp16 bits").unwrap()];
     let mid = &COMMON
         [COMMON.find("static inline float tf16(").unwrap()..COMMON.find("// Sum of two").unwrap()];
-    let code = &PREFILL[PREFILL.find("static inline float half_to_f32(").unwrap()
+    let code = &PREFILL[PREFILL.find("// trellis.h constants.").unwrap()
         ..PREFILL.find("// Tile element order").unwrap()];
     let rot_at = PREFILL.rfind("    if (rot_out) {").expect("repack");
     let rot = braced(&PREFILL[rot_at..], "if (rot_out) {");
@@ -225,4 +248,20 @@ fn staging_is_fenced() {
             assert!(text.contains("bad=0"), "k2={k2}: {text}");
         }
     }
+}
+/// The weight staging stays inside its block at every half-width.
+#[test]
+fn blk_k2_bounds() {
+    let eks = ["2", "3", "4", "5", "6", "8", "9", "12"];
+    let cases: Vec<[&str; 2]> = eks.iter().map(|ek| ["blk", ek]).collect();
+    let refs: Vec<&[&str]> = cases.iter().map(|a| a.as_slice()).collect();
+    let out = run_c("blk", &harness(), "-DTRELLIS_K2=6", &refs);
+    for (ek, text) in eks.iter().zip(out) {
+        // Two passes stage a wide block in part.
+        let bytes = 1024 * ek.parse::<u32>().unwrap();
+        let want = format!("bytes={bytes} cov={} bad=0 spill=0", (bytes / 4).min(2048));
+        assert!(text.contains(&want), "ek={ek}: {text}");
+    }
+    // Both passes stop at 64 chunks per width unit.
+    assert!(PREFILL.contains("uint hi = ek > 4u ? ((ek - 4u) < 4u ? (ek - 4u) : 4u) : 0u;"));
 }

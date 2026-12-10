@@ -12,14 +12,15 @@ use crate::decode::{DenseTune, dense_flags, stripe_count, tile_read};
 use crate::mix::mix_flags;
 use crate::moe_decode::{down_flags, fc1_flags};
 use crate::prefill::{
-    DTR_PREP, PTR_GROUP, PTR_MIX, PTR_MIX_OUT, PTR_OP_MASK, PTR_OUT_BF16, PTR_PRE, PTR_PREP,
-    PTR_ROT_OUT, PTR_SILU_MUL, PTR_TILE_EXTRA, PTR_TILE_OUT, PTR_XSLOT1, PickedPlan, PreMma,
-    frag_len, max_tiles, max_tiles_bm, picked_drafts, pre_bytes, pre_source,
+    DTR_PREP, DensePrep, PTR_GROUP, PTR_MIX, PTR_MIX_OUT, PTR_OP_MASK, PTR_OUT_BF16, PTR_PRE,
+    PTR_PREP, PTR_ROT_OUT, PTR_TILE_EXTRA, PTR_TILE_OUT, PTR_XSLOT1, PickedPlan, PreMma, WT_MAX_K2,
+    dtr_accepts, frag_len, max_tiles, max_tiles_bm, picked_drafts, pre_bytes, pre_source,
 };
+use crate::standalone::{SinglePrep, single_prep_accepts};
 use crate::tune::{MixTune, PickedPrefillTune, PrefillTune};
 use crate::{
     BLOCK, MAX_ROWS, PREFILL, THREADS, dense_meta_red, dense_meta_stripes, down_meta, fc1_meta,
-    parse_book, rows_for,
+    parse_book, prefill_half_ok, rows_for,
 };
 
 fn dense_meta(k2: u32, book: u32, rows: usize) -> (&'static str, &'static str) {
@@ -39,6 +40,7 @@ fn mma(out_bf16: bool, post: u32, dense: bool) -> PreMma {
         bits,
         turned,
         post,
+        cap: 0.0,
         k_top,
         k2,
         book,
@@ -72,10 +74,17 @@ fn picked_plan() -> PickedPlan {
         w_bf16,
         gk2,
         gbook,
+        gbits: 8,
+        gate_cap: 0.0,
         uk2,
         ubook,
+        ubits: 8,
+        up_cap: 0.0,
+        gate_post: 0,
+        up_post: 0,
         dk2,
         dbook,
+        dbits: 8,
         gate_form,
         up_form,
         down_form,
@@ -233,7 +242,7 @@ fn entries_match_names() {
 fn mma_emits_stored() {
     let bf = mma(true, PTR_TILE_OUT, true);
     let f32k = mma(false, PTR_TILE_OUT, true);
-    let gp = PTR_ROT_OUT | PTR_TILE_EXTRA | PTR_SILU_MUL | PTR_XSLOT1;
+    let gp = PTR_ROT_OUT | PTR_TILE_EXTRA | PTR_XSLOT1;
     let g = mma(false, gp, false);
     assert!(bf.emits_at(0, BF16_FORM) && !bf.emits_at(0, F32_FORM));
     assert!(f32k.emits_at(0, F32_FORM) && !f32k.emits_at(0, BF16_FORM));
@@ -257,9 +266,9 @@ fn mma_written_width() {
 fn picked_prep_scales() {
     let w = named("trellis_k4_mul1").unwrap();
     let k = &picked_drafts(&picked_plan())[1].kernel;
-    assert!(k.name() == PTR_PREP && k.accepts(2, F32_FORM) && k.accepts(3, F32_FORM));
-    assert!(!k.accepts(2, BF16_FORM) && !k.accepts(3, BF16_FORM));
-    assert!(!k.accepts(2, w) && !k.accepts(4, F32_FORM));
+    assert!(k.name() == PTR_PREP && k.accepts(2, w) && k.accepts(3, w));
+    assert!(!k.accepts(2, F32_FORM) && !k.accepts(3, F32_FORM));
+    assert!(!k.accepts(2, BF16_FORM) && !k.accepts(4, w));
 }
 
 #[test]
@@ -300,6 +309,18 @@ fn prefill_kernel_markers() {
         assert!(PREFILL.contains(&format!("#define INTEL_TRELLIS_{e} ")));
     }
     assert!(!PREFILL.contains("__shfl"));
+    // The picked tile guard must precede its entry read.
+    let at = PREFILL
+        .find("#else\n    num_t = meta[0];")
+        .expect("picked tile count");
+    let tail = &PREFILL[at..];
+    let guard = tail
+        .find("if (ob >= nblk || t >= num_t) return;")
+        .expect("tile guard");
+    let entry = tail
+        .find("b = meta[1u + 3u * t];")
+        .expect("tile entry read");
+    assert!(guard < entry, "the tile guard must precede the entry read");
 }
 
 #[test]
@@ -313,8 +334,14 @@ fn prefill_slm_rotated_epilogue() {
     assert!(PREFILL.contains("#define RID_OFF 12288u"));
     assert!(PREFILL.contains("local uint *sm_rids = slm + RID_OFF;"));
     assert!(PREFILL.contains("local float *sm_wts = (local float *)(slm + WTS_OFF);"));
-    for k2 in 2..=6 {
-        assert!(pre_bytes(k2) >= 49152 && 12416 <= pre_bytes(k2) / 4);
+    // The staging mirror tracks the kernel's clamp and tail.
+    assert!(PREFILL.contains("WT_HALF (256u * (TRELLIS_K2 > WT_MAX_K2"));
+    assert!(PREFILL.contains("#define WT_WORDS (2u * WT_HALF)"));
+    assert!(PREFILL.contains(&format!("#define WT_MAX_K2 {WT_MAX_K2}u")));
+    // The weight window never shrinks below the widest carried half.
+    for k2 in [2u32, 4, 6, 8, 16] {
+        let wt = 2 * 256 * k2.max(WT_MAX_K2) as usize;
+        assert_eq!(pre_bytes(k2), (2048 + 4096 + wt).max(12416) * 4);
     }
 }
 
@@ -490,4 +517,49 @@ fn prefill_tiles_bounded() {
     assert_eq!(max_tiles_bm(8, 72, 16), 8);
     assert_eq!(max_tiles_bm(512, 72, 16), 105);
     assert_eq!((max_tiles_bm(512, 72, 64), max_tiles(512, 72)), (81, 81));
+}
+
+#[test]
+fn prefill_half_widths() {
+    let wide = [4u32, 6, 8];
+    let narrow = [2u32, 3, 5, 9, 10, 12];
+    assert!(wide.iter().all(|&k2| prefill_half_ok(k2)));
+    assert!(narrow.iter().all(|&k2| !prefill_half_ok(k2)));
+    // Both forms parse, yet two passes miss their blocks.
+    for form in ["trellis_k1p5_pmul1x_f16", "trellis_k4p5_pmul1x_f16"] {
+        assert!(
+            !prefill_half_ok(parse_book(form).expect("a form").0),
+            "{form}"
+        );
+    }
+    assert!(PREFILL.contains("ek == 4u || ek == 6u || ek == 8u"));
+}
+
+#[test]
+fn prep_scale_forms() {
+    let dense = DensePrep {
+        rows: 512,
+        hidden: 4096,
+        k2: 4,
+        book: 2,
+        x_bf16: false,
+        turned: 1,
+    };
+    assert!(dtr_accepts(&dense, 1, F32_FORM) && !dtr_accepts(&dense, 1, BF16_FORM));
+    let plain = DensePrep { turned: 0, ..dense };
+    assert!(dtr_accepts(&plain, 1, BF16_FORM));
+
+    let single = SinglePrep {
+        total_rows: 512,
+        hidden: 4096,
+        count: 8,
+        su_first: 0,
+        repeat: 1,
+        x_bf16: false,
+        turned: 1,
+        k2: 4,
+        book: 2,
+    };
+    assert!(single_prep_accepts(&single, 2, F32_FORM));
+    assert!(!single_prep_accepts(&single, 2, BF16_FORM));
 }

@@ -270,8 +270,8 @@ fn gate_source() -> String {
          #define TRELLIS_SPLIT 1u\n\
          #define INTEL_TRELLIS_ENTRY intel_trellis_k8_b0_r1_s8\n\
          #define INTEL_TRELLIS_ENTRY_RED intel_trellis_k8_b0_r1_s8_red\n{}{}",
-        include_str!("trellis.kernel"),
-        include_str!("decode.kernel")
+        include_str!("../trellis.kernel"),
+        include_str!("../decode.kernel")
     )
 }
 
