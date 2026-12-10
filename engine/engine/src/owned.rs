@@ -107,7 +107,7 @@ pub(crate) fn stage_owned(
         return fb();
     }
     let Some((g, min)) = ranks::build_owned(base, min, true) else {
-        return Ok((None, false, None, 0));
+        return fb();
     };
     if !g
         .weights
