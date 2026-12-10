@@ -712,3 +712,42 @@ fn model_honors_reads() {
     assert_eq!(out_ov[0].floats().unwrap(), &want);
     assert!(model.finish_overlap().unwrap().is_none());
 }
+
+#[test]
+fn resident_inputs_refeed() {
+    use tessera_engine::{DType, Input, Model, Resident};
+    use tessera_graph::{Dim, EntryKind, Port, TensorType};
+    use tessera_trace::DimName::Rows;
+
+    let m = tessera_trace::Model::new(vec![Dim::bounded(Rows, 8)]);
+    let ty = TensorType::new(vec![Rows.into(), 4u64.into()], DType::F32);
+    let port = || Port {
+        role: Role::Tokens,
+        ty: ty.clone(),
+    };
+    let [a, b] = m.entry(EntryKind::Forward, [port(), port()]);
+    let g = m.finish([(Role::Logits, &a.add(&b))]);
+    let t = |rows: usize, v: f32| Tensor::f32(vec![rows, 4], vec![v; rows * 4]);
+    let (two, four, other) = (
+        Resident::new(t(2, 1.0)),
+        Resident::new(t(4, 3.0)),
+        t(2, 5.0),
+    );
+    for settings in runs() {
+        let mut model = Model::open(g.clone(), &Recipe::default(), &settings).unwrap();
+        assert!(!model.interpreted());
+        // Plan switches and other inputs in the slot refeed it.
+        let launches = [
+            (Input::Resident(&two), t(2, 10.0), 11.0),
+            (Input::Resident(&two), t(2, 20.0), 21.0),
+            (Input::Resident(&four), t(4, 10.0), 13.0),
+            (Input::Resident(&two), t(2, 10.0), 11.0),
+            (Input::Host(&other), t(2, 10.0), 15.0),
+            (Input::Resident(&two), t(2, 30.0), 31.0),
+        ];
+        for (x, y, sum) in launches {
+            let out = model.run_inputs(&[x, Input::Host(&y)]).unwrap();
+            assert_eq!(out[0].floats().unwrap(), vec![sum; y.len()]);
+        }
+    }
+}

@@ -4,6 +4,7 @@ use crate::progress::{Progress, Unit};
 use crate::{Error, Reads};
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tessera_engine_hooks::{resolve_activations, stored_device};
 use tessera_graph::{DimExpr, DimName, Graph, Shape, Size};
 use tessera_interp::Tensor;
@@ -35,6 +36,42 @@ struct Layout {
     bucketed: bool,
 }
 
+/// An input whose bytes never change, fed once per plan.
+pub struct Resident {
+    tensor: Tensor,
+    id: u64,
+}
+
+static RESIDENT_IDS: AtomicU64 = AtomicU64::new(1);
+
+impl Resident {
+    pub fn new(tensor: Tensor) -> Self {
+        let id = RESIDENT_IDS.fetch_add(1, Ordering::Relaxed);
+        Self { tensor, id }
+    }
+}
+
+/// One launch input.
+#[derive(Clone, Copy)]
+pub enum Input<'a> {
+    /// Fed on every launch.
+    Host(&'a Tensor),
+    /// Fed when its slot does not hold it.
+    Resident(&'a Resident),
+}
+
+impl<'a> Input<'a> {
+    fn tensor(self) -> &'a Tensor {
+        match self {
+            Self::Host(t) => t,
+            Self::Resident(r) => &r.tensor,
+        }
+    }
+}
+
+/// A slot's resident input: id, plan id, buffer generation.
+type Fed = (u64, u64, u64);
+
 /// In-flight overlapped forward pass queued on `OVERLAP_LANE`.
 enum PendingRun {
     Queued(Layout),
@@ -52,6 +89,8 @@ pub struct Model {
     buckets: Vec<DimName>,
     /// Active overlapped forward pass awaiting `finish_overlap`.
     pending: Option<PendingRun>,
+    /// What each input slot holds since the last launch.
+    fed: Vec<Option<Fed>>,
 }
 
 impl Drop for Model {
@@ -216,6 +255,7 @@ impl Model {
             bounded,
             buckets: Vec::new(),
             pending: None,
+            fed: Vec::new(),
         })
     }
 
@@ -273,6 +313,14 @@ impl Model {
         Ok(())
     }
 
+    /// Device bytes the runner holds. The interpreter holds none.
+    pub fn held_bytes(&self) -> u64 {
+        match &self.executor {
+            Executor::Planned(p) => p.runner.held().total(),
+            Executor::Interpreted(..) => 0,
+        }
+    }
+
     /// Whether the interpreter runs the graph.
     pub fn interpreted(&self) -> bool {
         matches!(self.executor, Executor::Interpreted(..))
@@ -317,20 +365,35 @@ impl Model {
 
     /// One launch of the forward entry from borrowed input tensors.
     pub fn run_refs(&mut self, inputs: &[&Tensor]) -> Result<Vec<Tensor>, Error> {
+        let inputs: Vec<Input<'_>> = inputs.iter().map(|t| Input::Host(t)).collect();
+        self.run_inputs(&inputs)
+    }
+
+    /// One launch that feeds resident inputs only when needed.
+    pub fn run_inputs(&mut self, inputs: &[Input<'_>]) -> Result<Vec<Tensor>, Error> {
         if self.pending.is_some() {
             let _ = self.finish_overlap()?;
         }
         let g = &self.graph;
-        let sizes = sizes_of(g, &self.bounded, inputs)?;
+        let tensors: Vec<&Tensor> = inputs.iter().map(|i| i.tensor()).collect();
+        let sizes = sizes_of(g, &self.bounded, &tensors)?;
         match &mut self.executor {
             Executor::Interpreted(weights, store) => {
-                let owned: Vec<Tensor> = inputs.iter().map(|t| (*t).clone()).collect();
+                let owned: Vec<Tensor> = tensors.iter().map(|t| (*t).clone()).collect();
                 tessera_interp::run_kept(g, weights, store, 0, &owned).map_err(Error::from)
             }
             Executor::Planned(p) => {
-                let layout = prepare_and_feed(p, g, &self.buckets, sizes, inputs)?;
-                p.runner.submit(0..layout.plan.steps.len())?;
-                read_outputs(p, g, &self.buckets, &layout)
+                self.fed.resize(inputs.len(), None);
+                let ran = (|| {
+                    let layout =
+                        prepare_and_feed(p, g, &self.buckets, sizes, inputs, &mut self.fed)?;
+                    p.runner.submit(0..layout.plan.steps.len())?;
+                    read_outputs(p, g, &self.buckets, &layout)
+                })();
+                if ran.is_err() {
+                    self.fed.fill(None);
+                }
+                ran
             }
         }
     }
@@ -350,7 +413,9 @@ impl Model {
         let Executor::Planned(p) = &mut self.executor else {
             unreachable!("supports_overlap requires a planned runner");
         };
-        let layout = prepare_and_feed(p, g, &self.buckets, sizes, inputs)?;
+        let inputs: Vec<Input<'_>> = inputs.iter().map(|t| Input::Host(t)).collect();
+        self.fed.resize(inputs.len(), None);
+        let layout = prepare_and_feed(p, g, &self.buckets, sizes, &inputs, &mut self.fed)?;
         p.runner.record_lane(0, OVERLAP_EV_TAPS)?;
         p.runner.set_lane(OVERLAP_LANE);
         let res = (|| -> Result<(), Error> {
@@ -390,47 +455,54 @@ fn prepare_and_feed(
     g: &Graph,
     buckets: &[DimName],
     sizes: Vec<(DimName, u64)>,
-    inputs: &[&Tensor],
+    inputs: &[Input<'_>],
+    fed: &mut [Option<Fed>],
 ) -> Result<Layout, Error> {
     let (plan, bound) = p.plans.upto_shared(g, 0, &sizes, buckets, &p.device)?;
     p.runner.replan_shared(plan.clone())?;
     p.runner.bind_all(&bound);
-    if bound.is_empty() {
-        let views: Vec<_> = inputs.iter().map(|t| t.view()).collect();
-        p.runner.feed(&views)?;
-        return Ok(Layout {
-            plan,
-            sizes,
-            planned: Vec::new(),
-            bucketed: false,
-        });
-    }
     let mut planned = sizes.clone();
     for (name, n) in &bound {
         let at = planned.iter_mut().find(|(d, _)| d == name);
         at.expect("a bounded dimension").1 = u64::from(*n);
     }
-    // Inputs pad with zeros to the bucket.
+    if inputs.len() != plan.inputs.len() {
+        return Err(tessera_run::Error::InputCount.into());
+    }
+    let generation = p.runner.held().generation();
     let entry = &g.entries[0];
-    let mut fed = Vec::with_capacity(inputs.len());
-    for (at, (t, port)) in inputs.iter().zip(&entry.inputs).enumerate() {
+    for (at, (input, port)) in inputs.iter().zip(&entry.inputs).enumerate() {
+        let t = input.tensor();
         let axes = &port.ty.shape;
-        if !t.filled() || t.shape != extents(g, axes, &sizes) {
+        if !bound.is_empty() && (!t.filled() || t.shape != extents(g, axes, &sizes)) {
             return Err(tessera_run::Error::InputShape(at).into());
         }
+        let holds = match input {
+            Input::Resident(r) if plan.id != 0 => Some((r.id, plan.id, generation)),
+            _ => None,
+        };
+        if holds.is_some() && fed[at] == holds {
+            continue;
+        }
+        fed[at] = None;
+        // Inputs pad with zeros to the bucket.
         let want = extents(g, axes, &planned);
-        fed.push(match t.shape == want {
-            true => Cow::Borrowed(*t),
+        let t = match bound.is_empty() || t.shape == want {
+            true => Cow::Borrowed(t),
             false => Cow::Owned(fitted(t, axes, &want, buckets)?),
-        });
+        };
+        let slot = plan.inputs[at];
+        if t.len() != slot.len || t.dtype() != slot.form.dtype() {
+            return Err(tessera_run::Error::InputShape(at).into());
+        }
+        p.runner.write(slot, t.view())?;
+        fed[at] = holds;
     }
-    let views: Vec<_> = fed.iter().map(|t| t.view()).collect();
-    p.runner.feed(&views)?;
     Ok(Layout {
+        bucketed: !bound.is_empty(),
         plan,
         sizes,
         planned,
-        bucketed: true,
     })
 }
 

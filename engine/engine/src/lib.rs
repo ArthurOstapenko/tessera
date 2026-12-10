@@ -42,7 +42,7 @@ pub use batch_dfly::BatchDfly;
 pub use guide::{
     Allowed, Edit, FEW, Fault, Guide, Move, Penalties, Prefix, Program, Scoped, Stacked, Term,
 };
-pub use model::Model;
+pub use model::{Input, Model, Resident};
 pub use owned::draft_knobs;
 pub use probe::{Launch, Probe};
 pub use sample::Sampling;
