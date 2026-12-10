@@ -1,5 +1,5 @@
 use crate::exlr8_fixture::{Entry, Tensor, bf16_bytes, bf16t, floats, refs, write as write_st};
-use crate::quant::{Quant, Scheme};
+use crate::quant::{Quant, Scheme, scheme_of};
 use crate::{File, Offer, Shards, Stored};
 use std::path::PathBuf;
 use tessera_engine::storage::Form;
@@ -489,6 +489,25 @@ fn check_exlr8_mtp_3d() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+const IDEO: &str = r#"{"_class_name":"Ideogram46Transformer2DModel"}"#;
+const IDEO_NV: &str = r#"{"_class_name":"Ideogram46Transformer2DModel","quantization_config":{"quant_method":"nvfp4"}}"#;
+
+/// Explicit configs win over the Ideogram marker and class.
+const SCHEMES: [(&str, Option<&str>, Scheme); 4] = [
+    (
+        r#"{"ideogram_fp8_weight_only":true}"#,
+        None,
+        Scheme::Ideogram,
+    ),
+    (IDEO, None, Scheme::Ideogram),
+    (IDEO_NV, None, Scheme::NvFp4),
+    (
+        IDEO,
+        Some(r#"{"quantization":{"quant_algo":"MXFP8"}}"#),
+        Scheme::MxFp8,
+    ),
+];
+
 /// Float and packed `row.weight` under the Ideogram FP8 marker.
 fn ideogram_rows(row: &[Tensor<'_>]) -> (Vec<f32>, Vec<u8>) {
     let cfg = r#"{"ideogram_fp8_weight_only":true}"#;
@@ -504,10 +523,9 @@ fn ideogram_rows(row: &[Tensor<'_>]) -> (Vec<f32>, Vec<u8>) {
 
 #[test]
 fn pairs_nf4_and_fp8() {
-    assert_eq!(
-        Scheme::parse(r#"{"ideogram_fp8_weight_only":true}"#),
-        Some(Scheme::Ideogram)
-    );
+    for (cfg, hf, want) in SCHEMES {
+        assert_eq!(scheme_of(Some(cfg), hf), want, "{cfg}");
+    }
     assert_eq!(
         Scheme::parse(r#"{"quantization_config":{"quant_method":"bitsandbytes"}}"#),
         Some(Scheme::Bnb)

@@ -225,7 +225,7 @@ fn gguf_split_pair(
     raw_name: &str,
     scheme: &Scheme,
 ) -> Option<(String, Recipe, Vec<String>)> {
-    if *scheme != Scheme::Mixed {
+    if !matches!(scheme, Scheme::Mixed | Scheme::Ideogram) {
         return None;
     }
     let (stem, form, code_bytes): (_, &'static dyn Form, _) =
@@ -553,14 +553,17 @@ pub(crate) const FP4_MAP: [f32; 16] = [
 ];
 
 /// Ideogram 4.6 text encoder FP8 marker or transformer class.
-pub(crate) fn is_ideogram(root: &serde_json::Value) -> bool {
+pub(crate) fn is_ideogram(config_json: &str) -> bool {
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(config_json) else {
+        return false;
+    };
     let flag = |v: Option<&serde_json::Value>| {
         v.and_then(|o| o.get("ideogram_fp8_weight_only"))
             .and_then(serde_json::Value::as_bool)
             == Some(true)
     };
     let class = root.get("_class_name").and_then(serde_json::Value::as_str);
-    flag(Some(root))
+    flag(Some(&root))
         || flag(root.get("quantization_config"))
         || class == Some("Ideogram46Transformer2DModel")
 }

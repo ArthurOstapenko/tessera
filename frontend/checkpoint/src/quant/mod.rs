@@ -74,7 +74,7 @@ pub(crate) enum Scheme {
     NvFp4,
     /// Bitsandbytes 4-bit NF4/FP4 with blockwise absmax.
     Bnb,
-    /// Ideogram 4.6 weight-only FP8 or NF4, as its reference rounds.
+    /// Mixed, with FP8 row scales rounded as Ideogram 4.6 does.
     Ideogram,
     /// Mixed per-tensor quantization such as `compressed-tensors` or `modelopt`.
     Mixed,
@@ -96,9 +96,6 @@ impl Scheme {
     /// Parses `quantization_config` from a Hugging Face `config.json` string.
     pub fn parse(config_json: &str) -> Option<Self> {
         let root: serde_json::Value = serde_json::from_str(config_json).ok()?;
-        if is_ideogram(&root) {
-            return Some(Self::Ideogram);
-        }
         let qcfg = root.get("quantization_config").or_else(|| {
             root.get("text_config")
                 .and_then(|t| t.get("quantization_config"))
@@ -140,15 +137,15 @@ impl Scheme {
     }
 
     pub(crate) fn allows_mxfp8(&self) -> bool {
-        matches!(self, Self::MxFp8 | Self::Mixed)
+        matches!(self, Self::MxFp8 | Self::Ideogram | Self::Mixed)
     }
 
     pub(crate) fn allows_mxfp4(&self) -> bool {
-        matches!(self, Self::MxFp4 | Self::Mixed)
+        matches!(self, Self::MxFp4 | Self::Ideogram | Self::Mixed)
     }
 
     pub(crate) fn allows_nvfp4(&self) -> bool {
-        matches!(self, Self::NvFp4 | Self::Mixed)
+        matches!(self, Self::NvFp4 | Self::Ideogram | Self::Mixed)
     }
 
     pub(crate) fn allows_nf4(&self) -> bool {
@@ -292,18 +289,20 @@ pub(crate) struct Quant {
     recipes: HashMap<String, Recipe>,
 }
 
+/// Explicit quantization configs, then the Ideogram marker or class.
+pub(crate) fn scheme_of(config: Option<&str>, hf_quant: Option<&str>) -> Scheme {
+    (config.and_then(Scheme::parse))
+        .or_else(|| hf_quant.and_then(Scheme::parse_hf_quant))
+        .or_else(|| config.is_some_and(is_ideogram).then_some(Scheme::Ideogram))
+        .unwrap_or(Scheme::Mixed)
+}
+
 fn dir_scheme(dir: &Path) -> Scheme {
-    if let Ok(text) = std::fs::read_to_string(dir.join("config.json"))
-        && let Some(scheme) = Scheme::parse(&text)
-    {
-        return scheme;
-    }
-    if let Ok(text) = std::fs::read_to_string(dir.join("hf_quant_config.json"))
-        && let Some(scheme) = Scheme::parse_hf_quant(&text)
-    {
-        return scheme;
-    }
-    Scheme::Mixed
+    let read = |name| std::fs::read_to_string(dir.join(name)).ok();
+    scheme_of(
+        read("config.json").as_deref(),
+        read("hf_quant_config.json").as_deref(),
+    )
 }
 
 /// Wraps `shards` in `Quant` when quantized or fused tensors exist.
