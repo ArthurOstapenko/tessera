@@ -414,6 +414,17 @@ pub fn load_magic_vision(vis: &DecoderVision, lora_dir: &Path) -> Result<LoadedV
     })
 }
 
+/// Repack forms for the body and `lm_head`. None keeps BF16.
+pub(crate) fn magic_forms<'a>(
+    weight: Option<&'a str>,
+    head: Option<&'a str>,
+) -> (Option<&'a str>, Option<&'a str>) {
+    let body = weight.filter(|d| *d != "bf16");
+    // Without a head form, the head takes the body form.
+    let head = head.filter(|d| body.is_some() || *d != "bf16");
+    (body, head)
+}
+
 /// Loads Qwen3-VL with merged `lora_dir` (text and `lm_head`).
 pub fn magic_vlm(
     text_dir: &Path,
@@ -463,8 +474,7 @@ pub fn magic_vlm(
         None,
         overrides,
     )?;
-    let w_dt = weight_dtype.filter(|d| *d != "bf16");
-    let h_dt = head_dtype.filter(|d| *d != "bf16");
+    let (w_dt, h_dt) = magic_forms(weight_dtype, head_dtype);
     let bundle = prepare_bundle(
         raw_bundle,
         Vec::new(),
