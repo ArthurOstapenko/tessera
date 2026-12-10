@@ -1,21 +1,16 @@
 //! Selection and parity tests for narrow F32 and BF16 GEMV/MM.
-
 mod common;
-
-use tessera_device_linear as _;
-use tessera_kernels as _;
-use tessera_linear as _;
-
 use common::{cuda_plat, cuda_platform, floats_weight, parity, same, with_rms_x};
+use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Dim, Graph};
+use tessera_kernels as _;
+use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Pins};
 use tessera_lower::{Device, lower};
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::linear;
-
 type Cases<'a> = &'a [(usize, usize, usize, &'a str)];
-
 /// `linear`, all F32 if `f32`, then optional RMS of x.
 fn mm_graph(f32: bool, n: u64, k: u64, rms: Option<f32>) -> Graph {
     let mut g = linear(&[Dim::bounded(Rows, 2048)], k, n);
@@ -31,11 +26,9 @@ fn mm_graph(f32: bool, n: u64, k: u64, rms: Option<f32>) -> Graph {
         None => g,
     }
 }
-
 fn form(f32: bool) -> &'static dyn tessera_lower::form::Load {
     if f32 { F32_FORM } else { BF16_FORM }
 }
-
 #[test]
 fn narrow_selection() {
     let (gemv, mm) = ("fast_gemv_f32", "fast_mm_f32");
@@ -68,19 +61,18 @@ fn narrow_selection() {
     }
     // BF16 k%128 GEMV picks on sm_121, skips sm_75.
     let g_k128 = mm_graph(false, 2560, 640, None);
-    let mut pins_bf = Pins::all(BF16_FORM);
-    pins_bf.activations = BF16_FORM;
-    let gb10 = cuda_plat("sm_121", 48, 273e9, 0);
-    let dev_gb10 = Device::default().on(gb10.clone()).pinned(pins_bf);
-    let st = lower(&g_k128, 0, &[(Rows, 1)], &dev_gb10).unwrap().steps;
-    assert_eq!(st[0].kernel.name(), "fast_gemv_bf16");
+    let first = |plat, pins| {
+        let dev = Device::default().on(plat).pinned(pins);
+        let steps = lower(&g_k128, 0, &[(Rows, 1)], &dev).unwrap().steps;
+        steps[0].kernel.name()
+    };
+    let (gb10, bf) = (cuda_plat("sm_121", 48, 273e9, 0), Pins::all(BF16_FORM));
+    let want = "fast_gemv_bf16";
+    assert_eq!(first(gb10, bf.clone().activations(BF16_FORM)), want);
     let mut sm75 = cuda_plat("sm_75", 40, 320e9, 0);
     sm75.row.as_mut().unwrap().bf16_tile = None;
-    let dev_75 = Device::default().on(sm75).pinned(Pins::all(BF16_FORM));
-    let st75 = lower(&g_k128, 0, &[(Rows, 1)], &dev_75).unwrap().steps;
-    assert_ne!(st75[0].kernel.name(), "fast_gemv_bf16");
+    assert_ne!(first(sm75, bf), want);
 }
-
 fn run_cuda_cases(f32: bool, rms: Option<f32>, seed: u64, tol: f32, cases: Cases) {
     let Some((cfg, plat)) = cuda_platform() else {
         return;
@@ -99,10 +91,7 @@ fn run_cuda_cases(f32: bool, rms: Option<f32>, seed: u64, tol: f32, cases: Cases
         let x = same(vec![rows, k], scale, &mut rng);
         let (ws, xs) = ([w], [x]);
         let (_, diff) = parity(&cfg, plan, &g, &ws, &xs, false);
-        assert!(
-            diff < tol,
-            "{want} rms={rms:?} {rows}x{n}x{k}: diff={diff:.3e}"
-        );
+        assert!(diff < tol, "{want} rms={rms:?} {rows}x{n}x{k}: {diff:.3e}");
         if rms.is_none() {
             let mut pins_bf = Pins::all(form(f32));
             pins_bf.activations = BF16_FORM;
@@ -116,7 +105,6 @@ fn run_cuda_cases(f32: bool, rms: Option<f32>, seed: u64, tol: f32, cases: Cases
         }
     }
 }
-
 #[test]
 fn narrow_cuda_parity() {
     let (gemv, mm) = ("fast_gemv_f32", "fast_mm_f32");

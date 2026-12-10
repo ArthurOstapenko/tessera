@@ -9,7 +9,6 @@ use tessera_linear as _;
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Device, Limits, Pins, Platform, lower};
 use tessera_testkit::graphs::push_node;
-
 fn stacked_kernel(rows: usize, n: usize, k: usize, wide: bool) -> FastStacked {
     FastStacked {
         len: 16 * rows * n,
@@ -36,7 +35,6 @@ fn stacked_kernel(rows: usize, n: usize, k: usize, wide: bool) -> FastStacked {
         form: BF16_FORM,
     }
 }
-
 #[test]
 fn stacked_64_picks_prefill() {
     assert!(lanes_source().contains("tessera_stacked_lanes_tc("));
@@ -53,7 +51,6 @@ fn stacked_64_picks_prefill() {
     let lanes = stacked_kernel(2048, 256, 512, false);
     assert_eq!(stacked_needs(&lanes).group_bytes, 64 * 18 * 8 + 64 * 80);
 }
-
 #[test]
 fn stacked_fuses_join_rope() {
     let mut g = tessera_testkit::graphs::blocks(&[Dim::bounded(Rows, 256)], [16, 128, 512]);
@@ -69,12 +66,8 @@ fn stacked_fuses_join_rope() {
     let pos_ty = TensorType::new(vec![Rows.into()], DType::U32);
     let mut ins = Vec::new();
     for (port, ty) in [(2, rot_ty.clone()), (3, pos_ty)] {
-        ins.push(push_node(
-            &mut g,
-            Op::Input { entry: 0, port },
-            vec![],
-            ty.clone(),
-        ));
+        let input = Op::Input { entry: 0, port };
+        ins.push(push_node(&mut g, input, vec![], ty.clone()));
         g.entries[0].inputs.push(Port {
             role: Role::Logits,
             ty,
@@ -90,13 +83,10 @@ fn stacked_fuses_join_rope() {
         turned: None,
     }]));
     let rope = push_node(&mut g, rope, ins, rot_ty);
-    let out_ty = TensorType::new(
-        vec![Rows.into(), heads.into(), (512u64 + 64u64).into()],
-        DType::F32,
-    );
+    let out_dims = vec![Rows.into(), heads.into(), (512u64 + 64u64).into()];
+    let out_ty = TensorType::new(out_dims, DType::F32);
     let joined = push_node(&mut g, Op::View(View::Concat), vec![perm, rope], out_ty);
     g.entries[0].outputs[0].node = joined;
-
     let i8 = tessera_lower::form::named("int8_g64").unwrap();
     let h100 = cuda_chip("sm_90", "NVIDIA H100", 132, 3350e9, Limits::assumed());
     let rtx = cuda_chip("sm_120", "NVIDIA RTX", 188, 1792e9, Limits::assumed());
@@ -123,7 +113,6 @@ fn stacked_fuses_join_rope() {
         }
     }
 }
-
 #[test]
 fn sm121_i8g64_tiled64_thresholds() {
     let i8 = tessera_lower::form::named("int8_g64").unwrap();

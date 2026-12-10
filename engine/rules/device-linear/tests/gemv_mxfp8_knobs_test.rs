@@ -1,7 +1,5 @@
 //! Lowering and CUDA parity tests for fast_gemv_mxfp8 tunable decode knobs.
-
 mod common;
-
 use common::{
     cuda_plat, cuda_platform as live_cuda, device_run, fixed_meta, packed_weight, parity, same,
     tuned,
@@ -18,20 +16,17 @@ use tessera_lower::{Device, Pins, Plan, Platform, Shape, Weight, lower};
 use tessera_run::overrides::{Overrides, Pending, entry as override_entry};
 use tessera_testkit::graphs::{linear, with_bf16_x};
 use tessera_testkit::{Noise, max_abs_diff, x_pair, x_pair_of};
-
 fn mxfp8_dev(platform: Platform) -> Device {
     Device::default()
         .on(platform)
         .pinned(Pins::default().pin("w", named("mxfp8").unwrap()))
 }
-
 fn cuda_platform() -> Platform {
     let mut p = cuda_plat("sm_121a", 48, 273e9, 99 * 1024);
     p.row.as_mut().unwrap().mxfp8_tile = None;
     p.name = "NVIDIA GB10".into();
     p
 }
-
 #[test]
 fn mxfp8_knobs_lower() {
     let mut dev = mxfp8_dev(cuda_platform());
@@ -62,12 +57,10 @@ fn mxfp8_knobs_lower() {
     let w2 = "tessera_gemv_mxfp8_w2_f32_f32";
     let pn = gemv(&g_narrow, &dev, w2, grid(384 / 2, 64));
     assert!(pn.contains("#define GEMV_MXFP8_WARPS 2"));
-
     let mut dev8 = mxfp8_dev(cuda_platform());
     dev8.knobs.parse("fast_gemv_mxfp8:warps=8").unwrap();
     let pre8 = gemv(&g_wide, &dev8, "tessera_gemv_mxfp8", grid(3072 / 8, 256));
     assert!(!pre8.contains("GEMV_MXFP8_WARPS"));
-
     let names = |g: &Graph, rows, d: &Device| -> Vec<&'static str> {
         let p = lower(g, 0, &[(Rows, rows)], d).unwrap();
         p.steps.iter().map(|s| s.kernel.name()).collect()
@@ -76,7 +69,6 @@ fn mxfp8_knobs_lower() {
     assert_eq!(names(&g_kv, 1, &dev8)[0], "fast_gemv_mxfp8");
     let g_pre = linear(&[Dim::bounded(Rows, 2048)], 2304, 3072);
     assert!(!names(&g_pre, 2048, &dev).contains(&"fast_gemv_mxfp8"));
-
     let mut sm120 = cuda_plat("sm_120", 188, 1792e9, 99 * 1024);
     sm120.row.as_mut().unwrap().mxfp8_tile = None;
     let mut bdev = Device::default().on(sm120).pinned(Pins::all(BF16_FORM));
@@ -88,7 +80,6 @@ fn mxfp8_knobs_lower() {
     bdev.knobs.parse("fast_gemv_bf16:narrow_max_n=64").unwrap();
     assert_eq!(entry(&bdev), "tessera_gemv_bf16");
 }
-
 fn gemv_plan(
     plat: &Platform,
     form: &'static dyn Stored,
@@ -107,7 +98,6 @@ fn gemv_plan(
     let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
     (g, plan)
 }
-
 #[test]
 fn gemv_override_abi_isolation() {
     let plat = cuda_platform();
@@ -115,7 +105,6 @@ fn gemv_override_abi_isolation() {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let ov: Overrides<String> = Overrides::new(root.clone(), Backend::Cuda);
-
     for (form_name, legacy, def) in [
         ("mxfp8", "tessera_gemv_mxfp8", "GEMV_MXFP8"),
         ("int4_g32", "tessera_gemv_int4", "GEMV_INT4"),
@@ -126,17 +115,13 @@ fn gemv_override_abi_isolation() {
         let f32_w4 = format!("{prefix}_f32_f32");
         std::fs::write(ov.path(legacy), "// legacy w8 override").unwrap();
         std::fs::write(ov.path(&f32_w4), "// f32/f32 w4 override").unwrap();
-
         let w8 = format!("{rule}:warps=8");
         let (_, p8) = gemv_plan(&plat, form, &[&w8], (1024, 256), (false, false));
         let src8 = p8.steps[0].kernel.source();
         let k8 = override_entry(&src8);
         assert_eq!(k8, legacy);
-        assert!(matches!(
-            ov.scan(k8, false, || String::from("stock")),
-            Some(Pending::Compile { .. })
-        ));
-
+        let hit = ov.scan(k8, false, || String::from("stock"));
+        assert!(matches!(hit, Some(Pending::Compile { .. })));
         let w4 = format!("{rule}:warps=4");
         for (x_bf16, y_bf16, tag) in [
             (false, false, "f32_f32"),
@@ -179,7 +164,6 @@ fn gemv_override_abi_isolation() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
-
 #[test]
 fn mxfp8_knobs_parity() {
     let Some((settings, plat)) = live_cuda() else {
@@ -215,13 +199,10 @@ fn mxfp8_knobs_parity() {
         let x = x_pair(1, k as usize, x_bf16, &mut rng);
         let g = linear(&[Dim::bounded(Rows, 64)], k, n);
         let (cos, diff) = parity(&settings, plan, &g, &[w], &[x], y_bf16);
-        assert!(
-            cos > 0.9999 && diff < 0.05,
-            "k={k} n={n} x_bf16={x_bf16} y_bf16={y_bf16} w={warps} pf={pf} lh={lh} u={unroll}: cos={cos} max_abs={diff}"
-        );
+        let tag = format!("k={k} n={n} x={x_bf16} y={y_bf16} w={warps} pf={pf} lh={lh} u={unroll}");
+        assert!(cos > 0.9999 && diff < 0.05, "{tag}: {cos} {diff}");
     }
 }
-
 #[test]
 fn int4_warps_parity() {
     let int4 = named("int4_g32").unwrap();
@@ -230,7 +211,6 @@ fn int4_warps_parity() {
         let (_, p) = gemv_plan(&plat, int4, &w4, (k, 256), (false, false));
         assert_eq!(p.steps[0].kernel.name(), "fast_gemv_int4_g32");
     }
-
     let Some((settings, gpu_plat)) = live_cuda() else {
         return;
     };
@@ -265,10 +245,8 @@ fn int4_warps_parity() {
         let w = packed_weight(int4, vec![256, ku], &mut rng);
         let x = same(vec![1, ku], 0.5, &mut rng);
         let (cos, diff) = parity(&settings, plan, &g, &[w], &[x], y_bf16);
-        assert!(
-            cos > 0.9999 && diff < 0.05,
-            "int4 k={k} warps={warps} y_bf16={y_bf16}: cos={cos} max_abs={diff}"
-        );
+        let ok = cos > 0.9999 && diff < 0.05;
+        assert!(ok, "int4 k={k} warps={warps} y_bf16={y_bf16}: {cos} {diff}");
     }
     // Preserve F32/BF16 range across full chunks and tails.
     let sub_f16 = f32::from_bits(0x3300_0000);
@@ -300,17 +278,11 @@ fn int4_warps_parity() {
             let w = Weight::Packed(int4, w_raw.clone());
             let got = device_run(&settings, plan, &[&w], &[&x_in]);
             let (got_f, want_f) = (got[0].floats().unwrap(), want[0].floats().unwrap());
-            assert!(
-                got_f.iter().all(|v| v.is_finite() && *v != 0.0),
-                "range k={k} val={val}"
-            );
+            let finite = got_f.iter().all(|v| v.is_finite() && *v != 0.0);
+            assert!(finite, "range k={k} val={val}");
             let rel = max_abs_diff(got_f, want_f) / want_f[0].abs();
-            assert!(
-                rel < 1e-6,
-                "range k={k} bf16={x_bf16} val={val}: got={} want={}",
-                got_f[0],
-                want_f[0]
-            );
+            let (g0, w0) = (got_f[0], want_f[0]);
+            assert!(rel < 1e-6, "k={k} bf16={x_bf16} val={val}: {g0} {w0}");
         }
     }
 }

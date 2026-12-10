@@ -5,7 +5,6 @@ use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Knobs, Pins, Tree};
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::picked_ffn;
-
 #[test]
 fn calib_cuda_entries() {
     let src = cuda_source();
@@ -25,7 +24,6 @@ fn calib_cuda_entries() {
         }
     }
 }
-
 #[test]
 fn calib_syrk_accuracy() {
     let mut rng = Noise(42);
@@ -36,11 +34,9 @@ fn calib_syrk_accuracy() {
         .collect();
     let (offsets, perm, counts) = sort_cpu(&ids, experts, 0);
     assert_eq!(counts.iter().sum::<i64>() as usize, rows * top_k);
-
     let tiles = (dim / tile) * (dim / tile + 1) / 2;
     let mut acc1 = vec![0.0f64; experts * tiles * tile * tile];
     syrk_tiles_cpu(&x, &perm, &offsets, dim, tile, top_k, &mut acc1);
-
     // Check packed tiles against float64 reference.
     for e in 0..experts {
         let mut ref64 = vec![0.0f64; dim * dim];
@@ -71,11 +67,9 @@ fn calib_syrk_accuracy() {
         }
     }
 }
-
 fn moe_graph(fused: bool) -> Graph {
     picked_ffn(64, [256, 8, 6144, 2048], fused)
 }
-
 #[test]
 fn picked_bf16_selection() {
     let mxfp8 = tessera_lower::form::named("mxfp8").unwrap();
@@ -115,7 +109,6 @@ fn picked_bf16_selection() {
         }
     }
 }
-
 fn build_tree<'a>(g: &'a Graph, rows: u64, chip: &str, specs: &[&str]) -> Tree<'a> {
     let pins = Pins::all(BF16_FORM)
         .activations(BF16_FORM)
@@ -124,7 +117,6 @@ fn build_tree<'a>(g: &'a Graph, rows: u64, chip: &str, specs: &[&str]) -> Tree<'
     tree.chip = chip.into();
     tree
 }
-
 #[test]
 fn picked_bf16_knobs() {
     let plain = moe_graph(false);
@@ -136,7 +128,6 @@ fn picked_bf16_knobs() {
         let matched = propose_picked_bf16(&t, t.outputs[0].0).is_some();
         assert_eq!(matched, hit, "{sp}");
     }
-
     // Density BM threshold and explicit BM with scoped qualifiers.
     for (g, spec, want, want_smem) in [
         (&plain, "", "gemm", 41_472),
@@ -157,7 +148,6 @@ fn picked_bf16_knobs() {
         assert_eq!(drafts[3].kernel.source().entry(), want_entry);
         assert_eq!(drafts[3].kernel.needs().group_bytes, want_smem);
     }
-
     // Sort and GEMM occupancy defines respect scope qualifiers.
     let defs = [
         "picked_bf16:hist_min_blocks=3,rows=16..16,chip=sm_120",
@@ -177,7 +167,6 @@ fn picked_bf16_knobs() {
     ] {
         assert!(fixed_src(&*h[i].kernel).1.contains(def), "{def}");
     }
-
     let other = build_tree(&plain, 16, "sm_90", &defs);
     let o = propose_picked_bf16(&other, other.outputs[0].0).expect("other");
     for d in &o {

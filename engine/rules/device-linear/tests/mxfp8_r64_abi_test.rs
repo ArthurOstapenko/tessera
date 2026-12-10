@@ -1,7 +1,5 @@
 //! Admission, occupancy, and override ABI tests for MXFP8 r64.
-
 mod common;
-
 use common::{cuda_plat, find_multi, multi_graph};
 use tessera_device_linear as _;
 use tessera_gpukit::backend::Backend;
@@ -13,7 +11,6 @@ use tessera_lower::form::named;
 use tessera_lower::{Compute, Device, Pins, Shape, lower};
 use tessera_run::overrides::{Overrides, Pending, apply_launch, entry as override_entry};
 use tessera_testkit::graphs::{linear, with_bf16_x, with_epi};
-
 #[test]
 fn r64_smem_override_contract() {
     const MX64_SMEM: usize = (64 * 140 + 64 * 36 + 64) * 4;
@@ -27,7 +24,6 @@ fn r64_smem_override_contract() {
     let plan = |g: &Graph, m: u64, dev: &Device| lower(g, 0, &[(Rows, m)], dev).unwrap();
     let lin = |k, n| linear(&rows, k, n);
     let dbuf = "tessera_mm_mxfp8_r64_dbuf";
-
     let check = |s: &tessera_lower::Step, want: &str, grp: usize, dyn_s: usize| {
         assert_eq!(override_entry(&s.kernel.source()), want);
         assert_eq!(s.kernel.needs().group_bytes, grp);
@@ -47,37 +43,28 @@ fn r64_smem_override_contract() {
             }
         }
     }
-
     let p100_nat = plan(&lin(768, 10240), 48, &sm100);
     check(&p100_nat.steps[0], "tessera_mm_mxfp8_r64", MX64_SMEM, 0);
-
     // sm_121 99 KB admits k%256 r64_mx8 under Bf16.
     let sm121 = dev_on("sm_121", 99 * 1024);
     let sm121_bf16 = sm121.clone().with_compute(Compute::Bf16);
     let p121_k256 = plan(&lin(768, 10240), 48, &sm121_bf16);
     let (prep, k256) = (&p121_k256.steps[0], "tessera_mm_mxfp8_r64_mx8_k256");
-    assert_eq!(
-        override_entry(&prep.kernel.source()),
-        "tessera_mm_mxfp8_prep"
-    );
+    let src = prep.kernel.source();
+    assert_eq!(override_entry(&src), "tessera_mm_mxfp8_prep");
     assert_eq!(prep.kernel.shape(), Some(Shape::grid((18, 1), 256)));
     let p_bf16 = plan(&with_bf16_x(lin(768, 10240)), 49, &sm121_bf16);
     let shape = p_bf16.steps[0].kernel.shape();
     assert_eq!(shape, Some(Shape::grid((10, 1), 256)));
     check(&p121_k256.steps[1], k256, 0, 50_688);
-
     // Exact compute rejects lossy prep r64_mx8 lowering.
     for favor in [None, Some("fast_mm_mx8_r64"), Some("fast_mm_mx8_r64_wide")] {
         let dev_ex = favor.map_or(sm121.clone(), |r| sm121.clone().favoring(r));
         let p_ex = plan(&lin(768, 10240), 48, &dev_ex);
         let names: Vec<_> = p_ex.steps.iter().map(|s| s.kernel.name()).collect();
-        assert!(
-            !names.contains(&"fast_mm_mxfp8_prep"),
-            "Exact prep {favor:?}"
-        );
+        assert!(!names.contains(&"fast_mm_mxfp8_prep"), "{favor:?}");
         assert_eq!(override_entry(&p_ex.steps[0].kernel.source()), dbuf);
     }
-
     // Narrow n<256 retains natural unfavored r64_dbuf lowering.
     let p121_nat = plan(&lin(256, 192), 48, &sm121_bf16);
     check(&p121_nat.steps[0], dbuf, 0, MX64_DBUF_SMEM);
@@ -98,7 +85,6 @@ fn r64_smem_override_contract() {
         assert_eq!(smem as usize, MX64_DBUF_SMEM);
         dbuf_keys.push(want.to_string());
     }
-
     for (count, n, split_pad, sfx) in [
         (2usize, 2048u64, 0usize, "m2"),
         (3, 2048, 0, "m3"),
@@ -119,7 +105,6 @@ fn r64_smem_override_contract() {
             check(s_fb, &want_legacy, MX64_SMEM + split_pad, 0);
         }
     }
-
     // Small split multi reserves 16-byte padded static smem.
     for (k, smem) in [(2304u64, 2 * 16 * 72 * 4), (2560u64, 2 * 16 * 140 * 4)] {
         let g_sm = multi_graph(&rows, k, &[512; 3], None, false);
@@ -127,7 +112,6 @@ fn r64_smem_override_contract() {
         let s_sm = find_multi(&p_sm).unwrap();
         check(s_sm, "tessera_mm_mxfp8_r8_m3_sk", smem + 16, 0);
     }
-
     // Legacy override file does not match dynamic dbuf key.
     let dir = tessera_testkit::scratch(&format!("r64-dbuf-abi-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -141,13 +125,10 @@ fn r64_smem_override_contract() {
         assert!(hit.is_none(), "legacy file must not match {key}");
     }
     std::fs::write(files.path(dbuf), "// dynamic override").unwrap();
-    assert!(matches!(
-        files.scan(dbuf, false, || "planned".to_string()),
-        Some(Pending::Compile { .. })
-    ));
+    let hit = files.scan(dbuf, false, || "planned".to_string());
+    assert!(matches!(hit, Some(Pending::Compile { .. })));
     let _ = std::fs::remove_dir_all(&dir);
 }
-
 #[test]
 fn mxfp8_exact_rejects_prep() {
     let rows = [Dim::bounded(Rows, 64)];
@@ -155,7 +136,6 @@ fn mxfp8_exact_rejects_prep() {
     let form = named("mxfp8").expect("mxfp8 form");
     let rtx5090 = cuda_plat("sm_120", 170, 1792e9, 99 * 1024);
     let dev_exact = Device::default().on(rtx5090).pinned(Pins::all(form));
-
     let g_epi = with_epi(linear(&rows, 2304, 2048), 1);
     let g_mx = linear(&rows, 2304, 3072);
     let g_pf = linear(&prefill_rows, 2304, 384);

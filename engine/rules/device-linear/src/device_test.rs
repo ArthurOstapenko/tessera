@@ -76,10 +76,8 @@ fn mm_draft(g: &Graph, rows: u64, form: &str, knobs: Knobs, mx8: bool) -> Option
 fn sib_graph(rows: &[Dim], k: u64, n: u64, count: usize) -> Graph {
     let mut g = linear(rows, k, n);
     let y1 = g.entries[0].outputs[0].node;
-    let (x, ty) = (
-        g.nodes[y1.0 as usize].args[0],
-        g.nodes[y1.0 as usize].ty.clone(),
-    );
+    let y1 = &g.nodes[y1.0 as usize];
+    let (x, ty) = (y1.args[0], y1.ty.clone());
     for i in 1..count {
         let mut w = g.weights[0].clone();
         w.path.push(PathSeg::Field(format!("p{i}")));
@@ -115,22 +113,12 @@ fn linear_mm_entries() {
 #[test]
 fn fast_mm_selection() {
     let rows = [Dim::bounded(Rows, 1024)];
-    let (bf, bs) = ("fast_mm_bf16", "fast_mm_bf16_sk");
-    let (mx, ms) = ("fast_mm_mxfp8", "fast_mm_mxfp8_sk");
-    for (k, n, m, form, wk, we) in [
-        (2304, 24, 8, "bf16", bs, "tessera_mm_bf16_sk"),
-        (256, 24, 8, "bf16", bf, "tessera_mm_bf16_ks2"),
-        (4304, 1152, 16, "bf16", bs, "tessera_mm_bf64_sk"),
-        (4096, 12288, 64, "bf16", bf, "tessera_mm_bf64"),
-        (6144, 576, 72, "mxfp8", ms, "tessera_mm_mxfp8_r64_dbuf_sk"),
-        (256, 64, 8, "mxfp8", mx, "tessera_mm_mxfp8_r8"),
-        (2304, 512, 8, "mxfp8", ms, "tessera_mm_mxfp8_r8_sk"),
-        (2304, 3072, 256, "mxfp8", mx, "tessera_mm_mxfp8_r64_dbuf"),
-    ] {
-        let got = mm_entry(&linear(&rows, k, n), m, form, &[]);
-        assert_eq!(got, Some((wk, we, 2)));
-    }
+    let (bf, mx, ms) = ("fast_mm_bf16", "fast_mm_mxfp8", "fast_mm_mxfp8_sk");
     let sh = |k, n, m, f, sp: &[&str]| mm_entry(&linear(&rows, k, n), m, f, sp);
+    let b64 = (bf, "tessera_mm_bf64", 2);
+    let b64_sk = ("fast_mm_bf16_sk", "tessera_mm_bf64_sk", 2);
+    assert_eq!(sh(4304, 1152, 16, "bf16", &[]), Some(b64_sk));
+    assert_eq!(sh(4096, 12288, 64, "bf16", &[]), Some(b64));
     let (dsk, db) = ("tessera_mm_mxfp8_r64_dbuf_sk", "tessera_mm_mxfp8_r64_dbuf");
     let ks2 = Some((bf, "tessera_mm_bf16_ks2", 2));
     let sk1 = sh(36864, 1536, 8, "bf16", &["fast_mm_bf16_sk:splits=1"]);
@@ -228,6 +216,12 @@ fn fast_mm_loads() {
         (4096, 12288, 16, b, bf, "bf16", false),
         (12288, 4096, 16, b, bf, "bf16_ks2", false),
         (36864, 1536, 8, b, bs, "bf16_sk", false),
+        (2304, 24, 8, b, bs, "bf16_sk", false),
+        (256, 24, 8, b, bf, "bf16_ks2", false),
+        (6144, 576, 72, x, ms, "mxfp8_r64_dbuf_sk", true),
+        (256, 64, 8, x, mx, "mxfp8_r8", true),
+        (2304, 512, 8, x, ms, "mxfp8_r8_sk", true),
+        (2304, 3072, 256, x, mx, "mxfp8_r64_dbuf", true),
         (6144, 4096, 8, x, mx, "mxfp8_r8", true),
         (6144, 576, 8, x, ms, "mxfp8_r8_sk", true),
         (12288, 6144, 16, x, mx, "mxfp8_r16", true),
@@ -255,10 +249,8 @@ fn fast_mm_loads() {
     }
     let sh_bf = |k, n, sp: &[&str]| mm_entry(&linear(&rows, k, n), 16, "bf16", sp);
     for (k, n, groups, e) in [(12288, 4096, 0, ""), (4096, 12288, 2048, "_ks2")] {
-        let (sp, e) = (
-            format!("fast_mm_bf16:split_groups={groups}"),
-            format!("tessera_mm_bf16{e}"),
-        );
+        let sp = format!("fast_mm_bf16:split_groups={groups}");
+        let e = format!("tessera_mm_bf16{e}");
         assert_eq!(sh_bf(k, n, &[&sp]), Some((bf, e.as_str(), 2)));
     }
     let g_mx = linear(&rows, 6144, 6144);
@@ -389,10 +381,8 @@ fn bf16_inputs_skip_widen() {
                     .iter()
                     .any(|s| fixed_src(&*s.kernel).1.contains(d))
             };
-            assert!(
-                has("#define X_BF16 1") && has("#define Y_BF16 1"),
-                "{w_form} {rows}"
-            );
+            let both = has("#define X_BF16 1") && has("#define Y_BF16 1");
+            assert!(both, "{w_form} {rows}");
         }
     }
 }
@@ -457,11 +447,8 @@ fn norm_mxfp8_graph(rows_max: u64) -> Graph {
         });
         push_node(g, Op::Weight(idx), vec![], ty)
     };
-    let nw = push_w(
-        &mut g,
-        "norm",
-        TensorType::new(vec![DimExpr::Const(4096)], DType::F32),
-    );
+    let norm_ty = TensorType::new(vec![DimExpr::Const(4096)], DType::F32);
+    let nw = push_w(&mut g, "norm", norm_ty);
     let rms = Op::Row(Row(vec![Stage::RmsNorm { eps: 1e-5 }]));
     let norm = push_node(&mut g, rms, vec![sum, nw], ty.clone());
     let w2_ty = g.nodes[w1.0 as usize].ty.clone();
@@ -518,24 +505,16 @@ fn bf16_norm_blk_knobs() {
             ("fast_mm_bf16", tag)
         };
         let sp = format!("{k}:{f}_min_blocks={v}");
-        let (want_e, want_d) = (
-            format!("tessera_mm_{tag}"),
-            format!("#define MM_{}_BLK {v}", tag.to_uppercase()),
-        );
+        let want_e = format!("tessera_mm_{tag}");
+        let want_d = format!("#define MM_{}_BLK {v}", tag.to_uppercase());
         let t0 = pinned_tree(g, m, bf16.clone(), Knobs::default());
         let t1 = pinned_tree(g, m, bf16.clone(), with_knobs(&[&sp]));
-        let (d0, d1) = (
-            &prop(&t0, t0.outputs[0].0).expect(&sp)[0],
-            &prop(&t1, t1.outputs[0].0).expect(&sp)[0],
-        );
+        let d0 = &prop(&t0, t0.outputs[0].0).expect(&sp)[0];
+        let d1 = &prop(&t1, t1.outputs[0].0).expect(&sp)[0];
         let ((e0, s0), (e1, s1)) = (fixed_src(&*d0.kernel), fixed_src(&*d1.kernel));
         assert_eq!((e0, e1), (want_e.as_str(), want_e.as_str()), "{sp}");
-        assert!(
-            !s0.starts_with(&want_d)
-                && s1.starts_with(&want_d)
-                && d0.kernel.load_key() != d1.kernel.load_key(),
-            "{sp}"
-        );
+        let ok = !s0.starts_with(&want_d) && s1.starts_with(&want_d);
+        assert!(ok && d0.kernel.load_key() != d1.kernel.load_key(), "{sp}");
     };
     chk(&g_tall, 128, propose_mm, "bf64", 3);
     chk(&g_sk, 64, propose_mm, "bf64_sk", 3);
@@ -618,7 +597,6 @@ fn mx8_epilogue_reads() {
         assert_eq!(load.reads.len(), 3, "{entry}");
     }
 }
-
 /// Six 4 MB sibling weights stream on GB10, like serving.
 #[test]
 fn gb10_sibling_rows() {
@@ -630,10 +608,8 @@ fn gb10_sibling_rows() {
     let mut g = sib_graph(&[Dim::bounded(Rows, 8)], 2048, 2048, 6);
     for i in 0..6 {
         let y = g.entries[0].outputs[i].node;
-        let (op, ty) = (
-            Op::Row(Row(vec![Stage::Scale(1.0)])),
-            g.nodes[y.0 as usize].ty.clone(),
-        );
+        let op = Op::Row(Row(vec![Stage::Scale(1.0)]));
+        let ty = g.nodes[y.0 as usize].ty.clone();
         g.entries[0].outputs[i].node = push_node(&mut g, op, vec![y], ty);
     }
     let fused = |s: &tessera_lower::Step| matches!(s.kernel.source(), Source::Fixed { entry, .. } if entry.contains("_r8_m"));

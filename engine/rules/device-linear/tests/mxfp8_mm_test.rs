@@ -11,7 +11,7 @@ use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
-use tessera_lower::{Arg, Compute, Device, Pins, Site, Source, lower};
+use tessera_lower::{Arg, Compute, Device, Pins, Plan, Platform, Settings, Site, Source, lower};
 use tessera_testkit::graphs::{linear, push_node, with_bf16_x, with_epi};
 use tessera_testkit::{Noise, cosine_f32, x_pair, x_pair_of};
 fn mxfp8_graph(rows: &[Dim], k: u64, n: u64, mode: u8, x_bf16: bool) -> Graph {
@@ -42,6 +42,19 @@ fn mx_pins(y_bf16: bool) -> Pins {
     } else {
         p
     }
+}
+fn mx_dev(plat: &Platform, y_bf16: bool) -> Device {
+    Device::default().on(plat.clone()).pinned(mx_pins(y_bf16))
+}
+/// `m`, `n`, `k`, mode, BF16 x and BF16 y.
+type Shape = (u64, u64, u64, u8, bool, bool);
+/// Cosine against `g` on fresh mxfp8 weights and inputs.
+fn mx_cos(set: &Settings, plan: Plan, g: &Graph, s: Shape, rng: &mut Noise) -> f32 {
+    let (m, n, k, mode, x_bf16, y_bf16) = s;
+    let ins = epi_ins(m, n, k, mode, x_bf16, rng);
+    let (form, shape) = (named("mxfp8").unwrap(), vec![n as usize, k as usize]);
+    let w = floats_weight(form, shape, 0.5, rng);
+    parity(set, plan, g, &[w], &ins, y_bf16).0
 }
 /// The activation, then the epilogue input `mode` reads.
 fn epi_ins(m: u64, n: u64, k: u64, mode: u8, xb: bool, rng: &mut Noise) -> Vec<(Tensor, Tensor)> {
@@ -96,7 +109,6 @@ fn cuda_mxfp8_mm_parity() {
     };
     let rows = [Dim::bounded(Rows, 2048)];
     let mut rng = Noise(0xC0DA_8F08);
-    let form = named("mxfp8").unwrap();
     let has_mx8 = platform.mxfp8_tile().is_some();
     let r64 = format!("tessera_mm_mxfp8_r64{}", if has_mx8 { "_dbuf" } else { "" });
     let (r64_sk, r64_sk_wide) = (format!("{r64}_sk"), format!("{r64}_sk:wide"));
@@ -152,16 +164,12 @@ fn cuda_mxfp8_mm_parity() {
             (_, false, true) => "fast_mm_r64_fallback",
             (_, false, false) => "fast_mm",
         };
-        let dev = Device::default()
-            .on(platform.clone())
-            .pinned(mx_pins(y_bf16))
-            .favoring(rule);
+        let dev = mx_dev(&platform, y_bf16).favoring(rule);
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         let tag = format!("mxfp8 {m}x{n}x{k} mode={mode} x_bf16={x_bf16} y_bf16={y_bf16}");
         assert_eq!(plan.steps[0].kernel.source().entry(), want_entry, "{tag}");
-        let ins = epi_ins(m, n, k, mode, x_bf16, &mut rng);
-        let w = floats_weight(form, vec![n as usize, k as usize], 0.5, &mut rng);
-        let (cos, _) = parity(&settings, plan, &base_g, &[w], &ins, y_bf16);
+        let s = (m, n, k, mode, x_bf16, y_bf16);
+        let cos = mx_cos(&settings, plan, &base_g, s, &mut rng);
         assert!(cos >= 0.995, "{tag}: cos={cos}");
     }
 }
@@ -180,15 +188,8 @@ fn cuda_w8a16_bf16_range() {
     xv[2 * k as usize..3 * k as usize].fill(0.0);
     (xv[0], xv[k as usize + 17], xv[2 * k as usize + 3]) = (1e5, -1e5, 1e-10);
     let base_g = mxfp8_graph(&rows, k, n, 0, false);
-    let mk_dev = |rule| {
-        tuned(
-            Device::default()
-                .on(platform.clone())
-                .pinned(mx_pins(false))
-                .favoring(rule),
-            &["fast_mm_mxfp8:w8a16_rows=32"],
-        )
-    };
+    let w8a16 = "fast_mm_mxfp8:w8a16_rows=32";
+    let mk_dev = |rule| tuned(mx_dev(&platform, false).favoring(rule), &[w8a16]);
     let dev = mk_dev("fast_mm");
     for x_bf16 in [true, false] {
         let g = mxfp8_graph(&rows, k, n, 0, x_bf16);
@@ -220,10 +221,7 @@ fn cuda_w8a16_bf16_range() {
         let plan = lower(&mxfp8_graph(&rows, sk, sn, 0, true), 0, &[(Rows, sm)], &dev).unwrap();
         assert_eq!(plan.steps[0].kernel.source().entry(), want);
         assert!(fixed_meta(&plan.steps[0]).1.contains("MM_MX_W8A16"));
-        let ins = epi_ins(sm, sn, sk, 0, true, &mut rng);
-        let w = floats_weight(form, vec![sn as usize, sk as usize], 0.5, &mut rng);
-        let (cos, _) = parity(&settings, plan, &bg, &[w], &ins, false);
-        assert!(cos >= 0.9999);
+        assert!(mx_cos(&settings, plan, &bg, (sm, sn, sk, 0, true, false), &mut rng) >= 0.9999);
     }
     let mg = multi_graph(&rows, 768, &[768, 768], None, false);
     let mplan = lower(&mg, 0, &[(Rows, 8)], &mk_dev("fast_mm_multi")).unwrap();
@@ -257,9 +255,7 @@ fn cuda_mxfp8_mx8_k2304() {
             let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
             let mx8 = names.iter().any(|n| n.starts_with("fast_mm_mxfp8_mx8"));
             assert!(mx8, "expected mx8 kernel, got {names:?}");
-            let ins = epi_ins(m, n, k, 0, false, &mut rng);
-            let w = floats_weight(form, vec![n as usize, k as usize], 0.5, &mut rng);
-            let (cos, _) = parity(&settings, plan, &g, &[w], &ins, false);
+            let cos = mx_cos(&settings, plan, &g, (m, n, k, 0, false, false), &mut rng);
             assert!(cos >= 0.995, "{m}x{n}x{k} x_mx8={use_x_mx8}: cos={cos}");
         }
         // Vectorized mx8 epilogue parity (direct and split-K reduce).
@@ -297,14 +293,11 @@ fn cuda_mxfp8_mx8_k2304() {
                 let o_mx8 = text.0.iter().any(|src| src.contains("#define O_MXFP8"));
                 assert!(o_mx8, "expected O_MXFP8 define in {want_epi}");
             }
-            let (ls, mode_arg) = (
-                epi_step.kernel.launches(epi_step),
-                Arg::value(&(mode as u32)),
-            );
+            let ls = epi_step.kernel.launches(epi_step);
+            let mode_arg = Arg::value(&(mode as u32));
             assert!(ls[0].args.contains(&mode_arg), "mode={mode} {want_epi}");
-            let ins = epi_ins(m, n, k, mode, false, &mut rng);
-            let w = floats_weight(form, vec![n as usize, k as usize], 0.5, &mut rng);
-            let (cos, _) = parity(&settings, plan, &g, &[w], &ins, y_bf16);
+            let s = (m, n, k, mode, false, y_bf16);
+            let cos = mx_cos(&settings, plan, &g, s, &mut rng);
             assert!(cos >= 0.995, "{m}x{n}x{k} mode={mode} y_bf16={y_bf16}");
         }
         // Native 64x64 k=2304 direct and wide split-K parity.
@@ -321,22 +314,16 @@ fn cuda_mxfp8_mx8_k2304() {
         ] {
             let base_g = mxfp8_graph(&rows, k, n, mode, false);
             let g = mxfp8_graph(&rows, k, n, mode, x_bf16);
-            let dev = Device::default()
-                .on(platform.clone())
-                .pinned(mx_pins(y_bf16))
+            let dev = mx_dev(&platform, y_bf16)
                 .with_compute(Compute::Bf16)
                 .favoring(rule);
             let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
             let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
             let hit = (plan.steps.iter()).any(|s| s.kernel.source().entry() == want_entry);
             assert!(hit, "{want_entry} {m}x{n}x{k} {rule}: {names:?}");
-            let ins = epi_ins(m, n, k, mode, x_bf16, &mut rng);
-            let w = floats_weight(form, vec![n as usize, k as usize], 0.5, &mut rng);
-            let (cos, _) = parity(&settings, plan, &base_g, &[w], &ins, y_bf16);
-            assert!(
-                cos >= 0.995,
-                "{m}x{n}x{k} mode={mode} x={x_bf16} y={y_bf16}"
-            );
+            let s = (m, n, k, mode, x_bf16, y_bf16);
+            let cos = mx_cos(&settings, plan, &base_g, s, &mut rng);
+            assert!(cos >= 0.995, "{m}x{n}x{k} {mode} x={x_bf16} y={y_bf16}");
         }
     }
 }
@@ -349,7 +336,7 @@ fn cuda_mxfp8_multi_k2304() {
     let mut cuda = cuda_plat("sm_120", 170, 1792e9, 0);
     cuda.row.as_mut().unwrap().mxfp8_tile = None;
     for y_bf16 in [false, true] {
-        let dev = Device::default().on(cuda.clone()).pinned(mx_pins(y_bf16));
+        let dev = mx_dev(&cuda, y_bf16);
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         let step = find_multi(&plan).unwrap();
         assert_eq!(step.kernel.source().entry(), "tessera_mm_mxfp8_r8_m3_sk");
@@ -372,9 +359,7 @@ fn cuda_mxfp8_multi_k2304() {
         .collect();
     for &(cm, favor, want_entry) in live_cases {
         for y_bf16 in [false, true] {
-            let mut live_dev = Device::default()
-                .on(platform.clone())
-                .pinned(mx_pins(y_bf16));
+            let mut live_dev = mx_dev(&platform, y_bf16);
             if let Some(rule) = favor {
                 live_dev = live_dev.with_compute(Compute::Bf16).favoring(rule);
             }

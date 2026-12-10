@@ -1,7 +1,5 @@
 //! Scoped knob resolution tests across device-linear rules.
-
 mod common;
-
 use common::{cuda_plat, fixed_meta, multi_graph};
 use tessera_device_linear as _;
 use tessera_graph::DimName::{self, Ffn, Hidden, Rows, Seqs};
@@ -11,7 +9,6 @@ use tessera_linear as _;
 use tessera_lower::form::named;
 use tessera_lower::{Device, Pins, Shape, lower};
 use tessera_testkit::graphs;
-
 fn dev(arch: &str, bw: f64, pin: &str, rule: &str, spec: &str) -> Device {
     let mut d = Device::default()
         .on(cuda_plat(arch, 48, bw, 99 * 1024))
@@ -24,7 +21,6 @@ fn dev(arch: &str, bw: f64, pin: &str, rule: &str, spec: &str) -> Device {
     }
     d
 }
-
 /// 1-row matmul carrying a bounded plan `Rows` dimension.
 fn gemv_rows(k: u64, n: u64) -> Graph {
     let mut g = graphs::linear(&[Dim::bounded(Rows, 64)], k, n);
@@ -39,9 +35,7 @@ fn gemv_rows(k: u64, n: u64) -> Graph {
     g.nodes[g.entries[0].outputs[0].node.0 as usize].ty = TensorType::new([Ffn], DType::F32);
     g
 }
-
 struct Case<'a>(&'a Graph, &'a str, &'a str, &'a str);
-
 impl Case<'_> {
     fn info(&self, sz: &[(DimName, u64)], arch: &str, sp: &str) -> (Option<u64>, Shape, String) {
         let p = lower(self.0, 0, sz, &dev(arch, 273e9, self.1, self.2, sp)).unwrap();
@@ -52,7 +46,6 @@ impl Case<'_> {
             fixed_meta(s).1.to_owned(),
         )
     }
-
     fn check(
         &self,
         h: &[(DimName, u64)],
@@ -69,7 +62,6 @@ impl Case<'_> {
         t.1
     }
 }
-
 #[test]
 fn gemv_scope() {
     let (g, g32) = (gemv_rows(1024, 128), gemv_rows(1024, 32));
@@ -93,17 +85,12 @@ fn gemv_scope() {
     let (base, nar) = ("tessera_gemv_bf16", "tessera_gemv_bf16_narrow");
     for (bw, max_n, b, t) in [(273e9, 256, base, nar), (1792e9, 1, nar, base)] {
         let sp = &format!("fast_gemv_bf16:narrow_max_n={max_n},rows=1..1,chip=sm_120");
-        assert_eq!(
-            (ent(1, "sm_120", bw, ""), ent(1, "sm_120", bw, sp)),
-            (b.into(), t.into())
-        );
-        assert_eq!(
-            (ent(1, "sm_121", bw, sp), ent(8, "sm_120", bw, sp)),
-            (b.into(), b.into())
-        );
+        let got = (ent(1, "sm_120", bw, ""), ent(1, "sm_120", bw, sp));
+        assert_eq!(got, (b.into(), t.into()));
+        let off = (ent(1, "sm_121", bw, sp), ent(8, "sm_120", bw, sp));
+        assert_eq!(off, (b.into(), b.into()));
     }
 }
-
 #[test]
 fn mm_multi_mx8_scope() {
     let mg = multi_graph(&[Dim::bounded(Rows, 64)], 2304, &[512; 3], None, false);
@@ -115,10 +102,8 @@ fn mm_multi_mx8_scope() {
     assert!(w8a16("sm_121", "") && !w8a16("sm_120", ""));
     let sp = "fast_mm_mxfp8:w8a16_rows=16,rows=8..8,chip=sm_120";
     wm.check(&r8, &r16, cs, sp, "#define MM_MX_W8A16 1");
-    assert!(!w8a16(
-        "sm_121",
-        "fast_mm_mxfp8:w8a16_rows=0,rows=8..8,chip=sm_121"
-    ));
+    let off = "fast_mm_mxfp8:w8a16_rows=0,rows=8..8,chip=sm_121";
+    assert!(!w8a16("sm_121", off));
     // Plan Rows wins over local m in mx8.
     let g = graphs::linear(&[Dim::bounded(Seqs, 4), Dim::bounded(Rows, 128)], 512, 1024);
     let mx = "fast_mm_mxfp8_mx8:prep_min_blocks=2,rows=32..32,chip=sm_120a";
@@ -130,7 +115,6 @@ fn mm_multi_mx8_scope() {
         "#define MM_PREP_BLK 2",
     );
 }
-
 #[test]
 fn fast_stacked_scope() {
     let g = graphs::blocks(&[Dim::bounded(Rows, 64)], [16, 128, 512]);

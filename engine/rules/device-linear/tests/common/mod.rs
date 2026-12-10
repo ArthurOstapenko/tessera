@@ -1,7 +1,5 @@
 //! Shared CUDA test helpers for device-linear tests.
-
 #![allow(dead_code)]
-
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, Dim, DimExpr, Graph, Node, NodeId, Op, PathSeg, Row, Stage};
@@ -12,7 +10,6 @@ use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{linear, push_node};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
-
 /// Returns `(settings, platform)` when CUDA is selected and available.
 pub fn cuda_platform() -> Option<(Settings, Platform)> {
     tessera_gpukit::testing::require_gpu();
@@ -22,21 +19,14 @@ pub fn cuda_platform() -> Option<(Settings, Platform)> {
     let settings = runs()
         .into_iter()
         .find(|s| s.gpu() == Some(Backend::Cuda))?;
-    let probe = lower(
-        &linear(&[Dim::bounded(Rows, 64)], 64, 64),
-        0,
-        &[(Rows, 1)],
-        &Device::guess(&settings),
-    )
-    .unwrap();
+    let g = linear(&[Dim::bounded(Rows, 64)], 64, 64);
+    let probe = lower(&g, 0, &[(Rows, 1)], &Device::guess(&settings)).unwrap();
     let plat = open(probe, &settings).unwrap().platform();
     Some((settings, plat))
 }
-
 pub fn cuda_bf16() -> Option<(Settings, Platform)> {
     cuda_platform().filter(|(_, p)| p.bf16_tile().is_some())
 }
-
 /// `dev` with each `kernel:knob=value` of `knobs`.
 pub fn tuned(mut dev: Device, knobs: &[impl AsRef<str>]) -> Device {
     for knob in knobs {
@@ -47,7 +37,6 @@ pub fn tuned(mut dev: Device, knobs: &[impl AsRef<str>]) -> Device {
     }
     dev
 }
-
 /// Sibling projections of widths `ns` sharing one input.
 pub fn multi_graph(rows: &[Dim], k: u64, ns: &[u64], early: Option<usize>, silu: bool) -> Graph {
     let mut g = linear(rows, k, ns[0]);
@@ -94,7 +83,6 @@ pub fn multi_graph(rows: &[Dim], k: u64, ns: &[u64], early: Option<usize>, silu:
     }
     g
 }
-
 /// `g` with an RMS norm of the matmul input.
 pub fn with_rms_x(mut g: Graph, eps: f32) -> Graph {
     let mat_id = g.entries[0].outputs[0].node;
@@ -113,7 +101,6 @@ pub fn with_rms_x(mut g: Graph, eps: f32) -> Graph {
     });
     g
 }
-
 /// Builds a CUDA test platform with optional dynamic smem.
 pub fn cuda_plat(arch: &str, units: usize, bw: f64, dyn_bytes: usize) -> Platform {
     let mut p = Platform {
@@ -132,14 +119,12 @@ pub fn cuda_plat(arch: &str, units: usize, bw: f64, dyn_bytes: usize) -> Platfor
     }
     p
 }
-
 /// The `fast_mm_mxfp8_multi` step of `p`, if any.
 pub fn find_multi(p: &Plan) -> Option<&tessera_lower::Step> {
     p.steps
         .iter()
         .find(|s| s.kernel.name() == "fast_mm_mxfp8_multi")
 }
-
 /// Returns `(entry, preamble)` for a fixed CUDA kernel step.
 pub fn fixed_meta(step: &tessera_lower::Step) -> (&str, &str) {
     let tessera_lower::Source::Fixed { entry, text, .. } = step.kernel.source() else {
@@ -153,18 +138,15 @@ pub fn fixed_meta(step: &tessera_lower::Step) -> (&str, &str) {
         .unwrap_or("");
     (entry, pre)
 }
-
 /// `scale` times noise, `len` long.
 pub fn draw(len: usize, scale: f32, rng: &mut Noise) -> Vec<f32> {
     (0..len).map(|_| rng.draw() * scale).collect()
 }
-
 /// The same noise for the reference and the device.
 pub fn same(shape: Vec<usize>, scale: f32, rng: &mut Noise) -> (Tensor, Tensor) {
     let t = Tensor::f32(shape.clone(), draw(shape.iter().product(), scale, rng));
     (t.clone(), t)
 }
-
 /// Noise in `form`'s rounding, loaded as floats.
 pub fn floats_weight(
     form: &dyn Stored,
@@ -176,7 +158,6 @@ pub fn floats_weight(
     let t = Tensor::f32(shape, form.roundtrip(&raw));
     (t.clone(), Weight::Floats(t))
 }
-
 /// Noise packed in `form`, with its widened reference.
 pub fn packed_weight(
     form: &'static dyn Stored,
@@ -187,7 +168,6 @@ pub fn packed_weight(
     let t = Tensor::f32(shape, form.unpack_all(&bytes));
     (t, Weight::Packed(form, bytes))
 }
-
 /// Loads `weights` in order, runs `ins` and returns every output.
 pub fn device_run(set: &Settings, plan: Plan, weights: &[&Weight], ins: &[&Tensor]) -> Vec<Tensor> {
     let mut exe = open(plan, set).unwrap();
@@ -197,7 +177,6 @@ pub fn device_run(set: &Settings, plan: Plan, weights: &[&Weight], ins: &[&Tenso
     let views: Vec<_> = ins.iter().map(|t| t.view()).collect();
     exe.run(&views).unwrap()
 }
-
 /// Lowest cosine and largest gap over outputs against `reference`.
 pub fn parity(
     set: &Settings,

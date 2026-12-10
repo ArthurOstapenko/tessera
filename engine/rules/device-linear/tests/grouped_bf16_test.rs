@@ -1,5 +1,4 @@
 //! CUDA parity for grouped BF16 BM64 and BM128 kernels.
-
 mod common;
 use common::{cuda_plat, cuda_platform, device_run, packed_weight, tuned};
 use tessera_device_linear as _;
@@ -12,7 +11,6 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
 use tessera_lower::{Device, Pins, Plan, Platform, Source, lower};
 use tessera_testkit::graphs::picked_ffn;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
-
 const EXPS: usize = 8;
 const TOPK: usize = 4;
 const HID: usize = 256;
@@ -36,7 +34,6 @@ fn plan_entry(plan: &Plan) -> Option<&'static str> {
             _ => None,
         })
 }
-
 /// Builds 300 picks with uneven counts across 64-row boundaries.
 fn uneven_picks() -> Vec<u32> {
     let counts = [0usize, 1, 63, 64, 65, 107, 0, 0];
@@ -70,10 +67,7 @@ fn bm64_gpu_parity() {
     };
     let (rows, mut rng) = (75usize, Noise(0xB640_1478));
     let x_f32: Vec<f32> = (0..rows * HID).map(|_| rng.draw() * 0.5).collect();
-    let x_ref = Tensor::f32(
-        vec![rows, HID],
-        BF16_FORM.unpack_all(&BF16_FORM.pack(&x_f32)),
-    );
+    let x_ref = Tensor::f32(vec![rows, HID], BF16_FORM.roundtrip(&x_f32));
     let ids = Tensor::u32(vec![rows, TOPK], uneven_picks());
     let (wg_ref, wg) = packed_weight(BF16_FORM, vec![EXPS, OUT, HID], &mut rng);
     let (wu_ref, wu) = packed_weight(BF16_FORM, vec![EXPS, OUT, HID], &mut rng);
@@ -102,10 +96,8 @@ fn bm64_gpu_parity() {
             let ins = [&x_in, &ids];
             for out in [BF16_FORM, F32_FORM] {
                 let (an, on) = (act.name(), out.name());
-                let (e128, e64) = (
-                    format!("pbf16_{kind}_{an}_{on}"),
-                    format!("pbf16_{kind}_bm64_{an}_{on}"),
-                );
+                let e128 = format!("pbf16_{kind}_{an}_{on}");
+                let e64 = format!("pbf16_{kind}_bm64_{an}_{on}");
                 let y128 = run_bm(&g, [BF16_FORM, act, out], &dev_w, &ins, 128, &e128);
                 let y64 = run_bm(&g, [BF16_FORM, act, out], &dev_w, &ins, 64, &e64);
                 let (f128, f64) = (y128.floats().unwrap(), y64.floats().unwrap());
@@ -119,10 +111,8 @@ fn bm64_gpu_parity() {
                     .max()
                     .unwrap_or(0);
                 let ok = max_diff < 1e-4 || (on == "bf16" && plat.arch == "sm_70" && max_ulp <= 1);
-                assert!(
-                    ok && cosine_f32(f128, f64) > 0.99999
-                        && cosine_f32(f64, want[0].floats().unwrap()) > 0.9999
-                );
+                let cos_ref = cosine_f32(f64, want[0].floats().unwrap());
+                assert!(ok && cosine_f32(f128, f64) > 0.99999 && cos_ref > 0.9999);
             }
         }
     }
