@@ -57,6 +57,8 @@ dtr_knobs! {
     target_large = 96, knob 1..=1024;
     split_cap_mid = 16, knob 1..=16;
     split_cap_large = 8, knob 1..=16;
+    no_split_min_ob = 0, knob 0..=1024;
+    no_split_max_rows = 7, knob 1..=64;
     tile_rows, knob 8..=32, unset;
     tile8_max_rows = 8, knob 1..=32;
     tile16_max_rows = 16, knob 1..=64;
@@ -83,6 +85,7 @@ dtr_knobs! {
     prefill_t64_wave_max = 144, chip "sm_121";
     target_small = 96, chip "sm_121";
     target_mid = 96, chip "sm_121";
+    no_split_min_ob = 48, chip "sm_121";
     prefill_swizzle = 8, chip "sm_121";
 }
 

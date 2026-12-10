@@ -67,6 +67,10 @@ pub fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> usize {
         return 1;
     }
     let ob = n / BLOCK;
+    let no_split_ob = tune.no_split_min_ob();
+    if no_split_ob > 0 && ob >= no_split_ob && m <= tune.no_split_max_rows() {
+        return 1;
+    }
     let small_rows = tune.small_rows();
     let mid_rows = tune.mid_rows();
     let target = if m <= small_rows {
