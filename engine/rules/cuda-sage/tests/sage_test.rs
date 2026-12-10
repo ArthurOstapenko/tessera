@@ -55,8 +55,11 @@ fn steps(knobs: &[&str], causal: bool) -> Vec<&'static str> {
 fn sage_plans() {
     assert_eq!(steps(&[], false), [""; 0], "opt-in");
     assert_eq!(steps(&["enable=1"], true), [""; 0], "causal");
-    assert_eq!(steps(&["enable=1"], false), ["_mean", "_prep", ""]);
-    let bf16 = steps(&["enable=1", "fp8_pv=0", "smooth_k=0"], false);
+    assert_eq!(
+        steps(&["enable=1", "smooth_k=1"], false),
+        ["_mean", "_prep", ""]
+    );
+    let bf16 = steps(&["enable=1", "fp8_pv=0"], false);
     assert_eq!(bf16, ["_prep_bf16pv", "_bf16pv"]);
 }
 
@@ -186,7 +189,8 @@ fn sage_parity() {
     }
     let views: Vec<_> = ins.iter().map(Tensor::view).collect();
     for fp8 in [true, false] {
-        let knobs = [["enable=1", "fp8_pv=1"], ["enable=1", "fp8_pv=0"]][usize::from(!fp8)];
+        let knobs = [["smooth_k=1", "fp8_pv=1"], ["smooth_k=1", "fp8_pv=0"]][usize::from(!fp8)];
+        let knobs = [&["enable=1"][..], &knobs].concat();
         let (at, dev) = ([(Rows, ROWS as u64)], device(Some(&s), &knobs));
         let plan = lower(&graph(DType::Bf16, false), 0, &at, &dev).unwrap();
         let out = open(plan, &s).unwrap().run(&views).unwrap();

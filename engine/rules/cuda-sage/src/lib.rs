@@ -32,7 +32,7 @@ tessera_registry::knob_table! {
     kernel "flash_sage_d256" as SageTune;
     enable = 0, knob 0..=1;
     fp8_pv = 1, knob 0..=1;
-    smooth_k = 1, knob 0..=1;
+    smooth_k = 0, knob 0..=1;
     mean_chunks = 8, knob 1..=2147483647;
     q_smem = 2, knob 0..=8;
     bf16_q_smem = 2, knob 0..=8;
