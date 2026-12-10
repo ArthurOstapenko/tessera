@@ -819,6 +819,15 @@ fn pf_fuse_and_swizzle() {
         "pf_dn2_k4_mul1",
         1
     ));
+    // L2-fit wide FFN selects single-OB with swizzle 1 on sm_121.
+    let wide = moe_graph(spec_dims(64, 8, 6144, 2048, 6144), None);
+    let p_l2 = low(&wide, 512, &moe_dev(&gb10, Compute::Bf16, m1, false));
+    assert!(sw_is(&p_l2, "pf_dn1_k4_mul1", 1));
+    assert_eq!(dn(&p_l2), (1, "f32".into()));
+    let p_l2_off = pk(&gb10, &wide, m1, 512, &["ordered=0", "single_ob_max_mb=0"]);
+    assert!(sw_is(&p_l2_off, "pf_dn2_k4_mul1", 1));
+    let p_spill = low(&wide, 2048, &moe_dev(&gb10, Compute::Bf16, m1, false));
+    assert!(sw_is(&p_spill, "pf_dn2_k4_mul1", 4));
     // Both MX8 and non-MX8 lower at 2 rows/expert on sm_121.
     let g128 = moe_graph(spec_dims(128, 8, 512, 512, 512), None);
     let hp = |f, r, ks| has_rule(&pk(&gb10, &g128, f, r, ks), "picked_trellis_moe_prefill");

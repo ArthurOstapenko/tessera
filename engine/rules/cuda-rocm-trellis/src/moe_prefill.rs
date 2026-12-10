@@ -65,6 +65,7 @@ tessera_registry::knob_table! {
     mx8_f16 = 0, knob 0..=1;
     fused_cast = 0, knob 0..=1;
     single_ob_max_k = 0, knob 0..=4096;
+    single_ob_max_mb = 0, knob 0..=64;
     single_ob_pick_mb = 8, knob 1..=64;
     bm16_max_rpe = 0, knob 0..=32;
     bm32_max_rpe = 0, knob 0..=64;
@@ -75,6 +76,7 @@ tessera_registry::knob_table! {
     ordered_max_mb = 11, chip "sm_121";
     fused_cast = 1, chip "sm_121";
     single_ob_max_k = 512, chip "sm_121";
+    single_ob_max_mb = 10, chip "sm_121";
     bm16_max_rpe = 3, chip "sm_121";
     bm32_max_rpe = 6, chip "sm_121";
     fuse_wide_max_rpe = 6, chip "sm_121";
@@ -820,8 +822,9 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         .lookup_at("picked_trellis_moe_prefill", "down_swizzle", &tgt)
         .is_some();
     let can_fcast = !order && tune.fused_cast() != 0;
-    let single_ob =
-        can_fcast && mx8 && m.down.k <= tune.single_ob_max_k() && tune.down_swizzle() > 0;
+    let single_ob_k = m.down.k <= tune.single_ob_max_k();
+    let single_ob_l2 = tune.single_ob_max_mb() > 0 && down_pre <= (tune.single_ob_max_mb() << 20);
+    let single_ob = can_fcast && mx8 && (single_ob_k || single_ob_l2) && tune.down_swizzle() > 0;
     let dual_ob = tune.dual_ob().map_or(!order && !single_ob, |v| v != 0);
     let d3 = (!mx8 && bm <= 32 && m.dk2 == 3).then_some(3);
     let down_min_blocks = tune.down_min_blocks().map(|v| v as u32).or(d3);
@@ -830,7 +833,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let sw_mb = if !mx8 { 16 } else { tune.swizzle_wide_mb() };
     let ob_bytes = m.rows * BLOCK * 4 * (1 + usize::from(dual_ob));
     if !sw_set && down_swizzle == 1 {
-        if !dual_ob && single_ob {
+        if !dual_ob && single_ob && single_ob_k {
             let want = if down_pre >= (12 << 20) { 4 } else { 2 };
             let cap = ((tune.single_ob_pick_mb() << 20) / ob_bytes.max(1)).max(1);
             down_swizzle = want.min(cap) as u32;
