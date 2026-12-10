@@ -389,18 +389,24 @@ TESSERA_FN void cmx_128_inline_loop(CmxSmem<2u, 128u>& sm, const volatile CmxEpi
     if (s0_init < ep->s_end) {
         cmx_copy_w<256u, FULL>(sm.k.sw[0], mk_src(), cp, threadIdx.x, s0_init);
         cmx_quant_x<X_EVICT>(sm.k.sx[0], sm.k.sxs[0], ep, s0_init);
+        cmx_copy_w<256u, FULL>(sm.k.sw[1], mk_src(), cp, threadIdx.x, s0_init + 1u);
+        matmul::cp_wait1(); prim::block_sync();
     }
 #pragma unroll 1
     for (u32 s = s0_init; s < ep->s_end; s += 2u) {
-        cmx_copy_w<256u, FULL>(sm.k.sw[1], mk_src(), cp, threadIdx.x, s + 1u);
-        matmul::cp_wait1(); prim::block_sync();
+        cmx_quant_x<X_EVICT>(sm.k.sx[1], sm.k.sxs[1], ep, s + 1u);
         cmx_compute_k64<2u, 4u, 0u, 0u, 1u>(sm.k.sw[0], sm.k.sx[0], sm.k.sxs[0], s, 0u, cmx_make_idx<false>(ep->k), acc);
-        __syncwarp(); cmx_quant_x<X_EVICT>(sm.k.sx[1], sm.k.sxs[1], ep, s + 1u); prim::block_sync();
-        if (s + 2u < ep->s_end) { cmx_copy_w<256u, FULL>(sm.k.sw[0], mk_src(), cp, threadIdx.x, s + 2u); matmul::cp_wait1(); }
-        else matmul::cp_wait0();
-        prim::block_sync();
+        matmul::cp_wait0(); prim::block_sync();
+        bool has_nxt = (s + 2u) < ep->s_end;
+        if (has_nxt) {
+            cmx_copy_w<256u, FULL>(sm.k.sw[0], mk_src(), cp, threadIdx.x, s + 2u);
+            cmx_quant_x<X_EVICT>(sm.k.sx[0], sm.k.sxs[0], ep, s + 2u);
+        }
         cmx_compute_k64<2u, 4u, 1u, 0u, 1u>(sm.k.sw[1], sm.k.sx[1], sm.k.sxs[1], s + 1u, 0u, cmx_make_idx<false>(ep->k), acc);
-        if (s + 2u < ep->s_end) { __syncwarp(); cmx_quant_x<X_EVICT>(sm.k.sx[0], sm.k.sxs[0], ep, s + 2u); prim::block_sync(); }
+        if (has_nxt) {
+            matmul::cp_wait0(); prim::block_sync();
+            cmx_copy_w<256u, FULL>(sm.k.sw[1], mk_src(), cp, threadIdx.x, s + 3u);
+        }
     }
 #else
     (void)sm; (void)ep; (void)s0_init; (void)acc;
