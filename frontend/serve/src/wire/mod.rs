@@ -721,24 +721,6 @@ macro_rules! single {
     };
 }
 
-/// The `/v1/images/generations` body. `seed` is ours.
-#[derive(Deserialize)]
-pub(crate) struct Images {
-    pub(crate) prompt: String,
-    pub(crate) n: Option<usize>,
-    pub(crate) size: Option<String>,
-    pub(crate) response_format: Option<String>,
-    pub(crate) seed: Option<u32>,
-    #[serde(flatten)]
-    extra: Bag,
-}
-
-impl Bagged for Images {
-    fn bags(&self) -> (&Bag, Vec<String>) {
-        (&self.extra, Vec::new())
-    }
-}
-
 single!(Detokenize, tokens: Vec<u32>);
 
 macro_rules! map_visit {
@@ -960,14 +942,15 @@ pub(crate) fn parse_embeddings(
                                 .into_owned(),
                         ),
                         "image_url" | "image" => {
-                            let uri = match kind.as_ref() {
-                                "image_url" => p.image_url.and_then(|u| u.url),
-                                _ => p.image,
+                            let uri = if kind.as_ref() == "image_url" {
+                                p.image_url.and_then(|u| u.url)
+                            } else {
+                                p.image
                             }
                             .ok_or_else(|| bad("missing image payload", "messages"))?;
-                            let raw =
-                                decode_uri(&uri).map_err(|e| bad(e.to_string(), "messages"))?;
-                            EmbedPart::Image(raw)
+                            EmbedPart::Image(
+                                decode_uri(&uri).map_err(|e| bad(e.to_string(), "messages"))?,
+                            )
                         }
                         other => {
                             return Err(bad(
@@ -986,9 +969,12 @@ pub(crate) fn parse_embeddings(
             parts,
         });
     }
-    let item = EmbedInput::Messages {
-        messages: out,
-        add_generation_prompt: req.add_generation_prompt.unwrap_or(true),
-    };
-    Ok((vec![item], options, as_base64))
+    Ok((
+        vec![EmbedInput::Messages {
+            messages: out,
+            add_generation_prompt: req.add_generation_prompt.unwrap_or(true),
+        }],
+        options,
+        as_base64,
+    ))
 }

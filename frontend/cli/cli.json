@@ -178,6 +178,70 @@
           "takes": true
         },
         {
+          "flag": "--steps",
+          "takes": true
+        },
+        {
+          "flag": "--mu",
+          "takes": true
+        },
+        {
+          "flag": "--std",
+          "takes": true
+        },
+        {
+          "flag": "--alpha",
+          "takes": true
+        },
+        {
+          "flag": "--guidance",
+          "takes": true
+        },
+        {
+          "flag": "--transformer-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--text-encoder-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt-head-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt-url",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt-model",
+          "takes": true
+        },
+        {
+          "flag": "--no-magic-prompt-grammar",
+          "takes": false
+        },
+        {
+          "flag": "--no-snapback",
+          "takes": false
+        },
+        {
+          "flag": "--no-verify-caption",
+          "takes": false
+        },
+        {
+          "flag": "--hive-api-key",
+          "takes": true
+        },
+        {
           "flag": "--clip",
           "takes": true
         },
@@ -485,6 +549,70 @@
         },
         {
           "flag": "--script",
+          "takes": true
+        },
+        {
+          "flag": "--steps",
+          "takes": true
+        },
+        {
+          "flag": "--mu",
+          "takes": true
+        },
+        {
+          "flag": "--std",
+          "takes": true
+        },
+        {
+          "flag": "--alpha",
+          "takes": true
+        },
+        {
+          "flag": "--guidance",
+          "takes": true
+        },
+        {
+          "flag": "--transformer-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--text-encoder-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt-head-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt-url",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt-model",
+          "takes": true
+        },
+        {
+          "flag": "--no-magic-prompt-grammar",
+          "takes": false
+        },
+        {
+          "flag": "--no-snapback",
+          "takes": false
+        },
+        {
+          "flag": "--no-verify-caption",
+          "takes": false
+        },
+        {
+          "flag": "--hive-api-key",
           "takes": true
         },
         {
@@ -862,6 +990,70 @@
           "takes": true
         },
         {
+          "flag": "--steps",
+          "takes": true
+        },
+        {
+          "flag": "--mu",
+          "takes": true
+        },
+        {
+          "flag": "--std",
+          "takes": true
+        },
+        {
+          "flag": "--alpha",
+          "takes": true
+        },
+        {
+          "flag": "--guidance",
+          "takes": true
+        },
+        {
+          "flag": "--transformer-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--text-encoder-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt-head-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt-url",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt-model",
+          "takes": true
+        },
+        {
+          "flag": "--no-magic-prompt-grammar",
+          "takes": false
+        },
+        {
+          "flag": "--no-snapback",
+          "takes": false
+        },
+        {
+          "flag": "--no-verify-caption",
+          "takes": false
+        },
+        {
+          "flag": "--hive-api-key",
+          "takes": true
+        },
+        {
           "flag": "--clip",
           "takes": true
         },
@@ -1191,6 +1383,70 @@
         },
         {
           "flag": "--script",
+          "takes": true
+        },
+        {
+          "flag": "--steps",
+          "takes": true
+        },
+        {
+          "flag": "--mu",
+          "takes": true
+        },
+        {
+          "flag": "--std",
+          "takes": true
+        },
+        {
+          "flag": "--alpha",
+          "takes": true
+        },
+        {
+          "flag": "--guidance",
+          "takes": true
+        },
+        {
+          "flag": "--transformer-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--text-encoder-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt-head-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt-url",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt-model",
+          "takes": true
+        },
+        {
+          "flag": "--no-magic-prompt-grammar",
+          "takes": false
+        },
+        {
+          "flag": "--no-snapback",
+          "takes": false
+        },
+        {
+          "flag": "--no-verify-caption",
+          "takes": false
+        },
+        {
+          "flag": "--hive-api-key",
           "takes": true
         },
         {
@@ -1540,6 +1796,70 @@
           "takes": true
         },
         {
+          "flag": "--steps",
+          "takes": true
+        },
+        {
+          "flag": "--mu",
+          "takes": true
+        },
+        {
+          "flag": "--std",
+          "takes": true
+        },
+        {
+          "flag": "--alpha",
+          "takes": true
+        },
+        {
+          "flag": "--guidance",
+          "takes": true
+        },
+        {
+          "flag": "--transformer-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--text-encoder-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt-head-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt-url",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt-model",
+          "takes": true
+        },
+        {
+          "flag": "--no-magic-prompt-grammar",
+          "takes": false
+        },
+        {
+          "flag": "--no-snapback",
+          "takes": false
+        },
+        {
+          "flag": "--no-verify-caption",
+          "takes": false
+        },
+        {
+          "flag": "--hive-api-key",
+          "takes": true
+        },
+        {
           "flag": "--clip",
           "takes": true
         },
@@ -1729,7 +2049,91 @@
               "takes": true
             },
             {
+              "flag": "--width",
+              "takes": true
+            },
+            {
+              "flag": "--height",
+              "takes": true
+            },
+            {
+              "flag": "--ref",
+              "takes": true
+            },
+            {
+              "flag": "--mask",
+              "takes": true
+            },
+            {
+              "flag": "--change-ref",
+              "takes": true
+            },
+            {
               "flag": "--script",
+              "takes": true
+            },
+            {
+              "flag": "--steps",
+              "takes": true
+            },
+            {
+              "flag": "--mu",
+              "takes": true
+            },
+            {
+              "flag": "--std",
+              "takes": true
+            },
+            {
+              "flag": "--alpha",
+              "takes": true
+            },
+            {
+              "flag": "--guidance",
+              "takes": true
+            },
+            {
+              "flag": "--transformer-dtype",
+              "takes": true
+            },
+            {
+              "flag": "--text-encoder-dtype",
+              "takes": true
+            },
+            {
+              "flag": "--magic-prompt",
+              "takes": true
+            },
+            {
+              "flag": "--magic-prompt-dtype",
+              "takes": true
+            },
+            {
+              "flag": "--magic-prompt-head-dtype",
+              "takes": true
+            },
+            {
+              "flag": "--magic-prompt-url",
+              "takes": true
+            },
+            {
+              "flag": "--magic-prompt-model",
+              "takes": true
+            },
+            {
+              "flag": "--no-magic-prompt-grammar",
+              "takes": false
+            },
+            {
+              "flag": "--no-snapback",
+              "takes": false
+            },
+            {
+              "flag": "--no-verify-caption",
+              "takes": false
+            },
+            {
+              "flag": "--hive-api-key",
               "takes": true
             },
             {

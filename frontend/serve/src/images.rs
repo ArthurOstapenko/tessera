@@ -1,11 +1,38 @@
 //! `/v1/images/generations` over `GenerateImage`, as base64 PNGs.
 
 use crate::http::Response;
-use crate::wire::{self, Images, Refusal, bad, refuse};
+use crate::wire::{self, Bag, Bagged, Refusal, bad, refuse};
 use crate::{Slot, reply};
+use serde::Deserialize;
 use serde_json::{Value, json};
-use tessera_tasks::api::{Sizes, fresh};
+use tessera_tasks::api::{ImageRequest, Sizes, fresh};
 use tessera_tasks::png;
+
+/// The `/v1/images/generations` body with optional Ideogram knobs.
+#[derive(Deserialize)]
+struct Images {
+    prompt: String,
+    n: Option<usize>,
+    size: Option<String>,
+    response_format: Option<String>,
+    seed: Option<u32>,
+    magic_prompt: Option<bool>,
+    snapback: Option<bool>,
+    steps: Option<usize>,
+    mu: Option<f64>,
+    std: Option<f64>,
+    alpha: Option<f64>,
+    guidance: Option<f32>,
+    verify_caption: Option<bool>,
+    #[serde(flatten)]
+    extra: Bag,
+}
+
+impl Bagged for Images {
+    fn bags(&self) -> (&Bag, Vec<String>) {
+        (&self.extra, Vec::new())
+    }
+}
 
 /// The most pictures one request may ask for.
 const MOST: usize = 10;
@@ -38,6 +65,17 @@ fn side(size: Option<&str>, s: Sizes) -> Result<usize, Refusal> {
 }
 
 crate::endpoint!("POST", "/v1/images/generations", "tessera:image_requests_total", "Requests to /v1/images/generations." => |ctx| generations(ctx.slot, &ctx.request.body));
+crate::endpoint!("POST", "/v1/images/edits", "tessera:image_edit_requests_total", "Requests to /v1/images/edits." => |ctx| edits(ctx.slot, ctx.request));
+
+pub(crate) fn edits(slot: &Slot, request: &crate::http::Request) -> Response {
+    let Some(m) = slot.get() else {
+        return refuse(503, "the model is loading", None).into();
+    };
+    let Some(paint) = m.image.as_ref() else {
+        return refuse(404, "the model does not paint pictures", None).into();
+    };
+    tessera_image::http::edits(paint.as_ref(), request, wire::now())
+}
 
 pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
     reply(slot, |m| {
@@ -56,16 +94,59 @@ pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
         {
             return Err(bad("`b64_json` is the supported format", "response_format"));
         }
-        let size = side(r.size.as_deref(), paint.sizes())?;
         let seed = r.seed.unwrap_or_else(fresh);
-        let images = paint
-            .generate(&r.prompt, n, seed, size)
-            .map_err(|e| refuse(500, e.to_string(), None))?;
+        let images = if paint.supports_rect() {
+            let size = rect_size(r.size.as_deref(), paint.sizes())?;
+            let req = ImageRequest {
+                prompt: r.prompt,
+                n,
+                seed,
+                size: Some(size),
+                magic_prompt: r.magic_prompt,
+                snapback: r.snapback,
+                steps: r.steps,
+                mu: r.mu,
+                std: r.std,
+                alpha: r.alpha,
+                guidance: r.guidance,
+                verify_caption: r.verify_caption,
+                ..ImageRequest::default()
+            };
+            paint
+                .generate_request(&req)
+                .map_err(|e| refuse(500, e.to_string(), None))?
+        } else {
+            let size = side(r.size.as_deref(), paint.sizes())?;
+            paint
+                .generate(&r.prompt, n, seed, size)
+                .map_err(|e| refuse(500, e.to_string(), None))?
+        };
         let data: Vec<Value> = (images.iter())
             .map(|i| json!({"b64_json": base64(&png::encode(i))}))
             .collect();
         Ok(json!({"created": wire::now(), "data": data}))
     })
+}
+
+fn rect_size(size: Option<&str>, s: Sizes) -> Result<(usize, usize), Refusal> {
+    let Some(size) = size else {
+        return Ok((s.default, s.default));
+    };
+    let wrong = || {
+        bad(
+            format!("`size` must be WxH, multiples of {}", s.step),
+            "size",
+        )
+    };
+    let (w, h) = size.split_once('x').ok_or_else(wrong)?;
+    let (w, h): (usize, usize) = (
+        w.parse().map_err(|_| wrong())?,
+        h.parse().map_err(|_| wrong())?,
+    );
+    if w == 0 || h == 0 || !w.is_multiple_of(s.step) || !h.is_multiple_of(s.step) {
+        return Err(wrong());
+    }
+    Ok((w, h))
 }
 
 /// One OpenAI `image_url` object inside a chat content array.

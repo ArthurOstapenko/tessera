@@ -72,6 +72,9 @@ Run recipes with `tessera --recipe <recipe>`. Recipes include a pinned set of hu
 | `flux2-klein` | [black-forest-labs/FLUX.2-klein-4B@e7b7dc2](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/tree/e7b7dc27f91deacad38e78976d1f2b499d76a294) | FLUX.2 klein 4B: pictures from a text prompt |
 | `flux2-klein-9b` | [black-forest-labs/FLUX.2-klein-9B@1498bcb](https://huggingface.co/black-forest-labs/FLUX.2-klein-9B/tree/1498bcb8aaebb230bae82c34b02ecc4087beebac) | FLUX.2 klein 9B: pictures from a text prompt |
 | `gemma-4-e4b` | [kindlingai/gemma-4-e4b-exlr8@0f1e200](https://huggingface.co/kindlingai/gemma-4-e4b-exlr8/tree/0f1e200dba737d3f2162950ab04614ebce2ab501) | Google Gemma 4 E4B: chat, questions and short writing tasks |
+| `ideogram-4.6-dev` | [ideogram-ai/Ideogram-4.6-dev@3293483](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev/tree/3293483fef40536b15b2edbb9696ecb870432493) | Ideogram 4.6 dev: rectangular image generation, editing, and Magic Prompt |
+| `ideogram-4.6-dev-fp8` | [ideogram-ai/Ideogram-4.6-dev-fp8@ba43c51](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-fp8/tree/ba43c51b4e8d93cf5f191205be0aa7b4a4dd4e72) | Ideogram 4.6 dev (FP8): image generation, editing, and Magic Prompt |
+| `ideogram-4.6-dev-nf4` | [ideogram-ai/Ideogram-4.6-dev-nf4@9de727a](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-nf4/tree/9de727a4a8b9a99fc1af7cabea5eeef5e132f1bf) | Ideogram 4.6 dev (NF4): image generation, editing, and Magic Prompt |
 | `qwen3-0.6b` | [Qwen/Qwen3-0.6B@c1899de](https://huggingface.co/Qwen/Qwen3-0.6B/tree/c1899de289a04d12100db370d81485cdf75e47ca) | Qwen3 0.6B: a small, fast chat model |
 | `qwen3.8-27b` | [Qwen/Qwen3.8-27B@3756181](https://huggingface.co/Qwen/Qwen3.8-27B/tree/37561816e66b5b9153b1b64c10968c18c1e6f4a0) | Qwen3.8 27B in BF16: a large chat model |
 | `examples/recipes/flux2-klein-script` | [black-forest-labs/FLUX.2-klein-4B@e7b7dc2](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/tree/e7b7dc27f91deacad38e78976d1f2b499d76a294) | FLUX.2 klein 4B: pictures from a text prompt, with a step script |
@@ -96,6 +99,7 @@ Other weights can be automatically loaded with `tessera --model hf:<owner>/<name
 | `granite` | `granite` |  |
 | `granitemoe` | `granitemoe` |  |
 | `hy4` | `hy_v4`, `hy_v4_vl`, `hy_v4_flash` | `HYV4ForCausalLM`, `HYV4ForConditionalGeneration`, `HYV4VLForConditionalGeneration`, `HYV4FlashForCausalLM`, `HYV4FlashForConditionalGeneration` |
+| `ideogram46` |  | `Ideogram46Transformer2DModel` |
 | `inkling2` | `inkling2`, `inkling2_loop` | `Inkling2ForConditionalGeneration`, `Inkling2LoopForConditionalGeneration` |
 | `kimi_k31` | `kimi_k31`, `kimi_linear` | `KimiK31ForConditionalGeneration`, `KimiLinearForCausalLM` |
 | `llama` | `llama` |  |
@@ -109,7 +113,7 @@ Other weights can be automatically loaded with `tessera --model hf:<owner>/<name
 | `qwen35` | `qwen3_5`, `qwen3_5_text` | `Qwen3_5ForConditionalGeneration` |
 | `qwen3_asr` | `qwen3_asr` | `Qwen3ASRForConditionalGeneration` |
 | `qwen3_moe` | `qwen3_moe` |  |
-| `qwen3_vl` | `qwen3_vl` |  |
+| `qwen3_vl` | `qwen3_vl` | `Qwen3VLForConditionalGeneration` |
 | `qwen4_exp` | `qwen4_exp`, `qwen4_exp_text`, `qwen4`, `qwen4_text`, `qwen4_moe`, `qwen4_moe_text` | `Qwen4ExpForConditionalGeneration`, `Qwen4ExpForCausalLM`, `Qwen4ForConditionalGeneration`, `Qwen4ForCausalLM`, `Qwen4MoeForConditionalGeneration`, `Qwen4MoeForCausalLM` |
 | `silero_vad` | `silero_vad` | `SileroVad` |
 | `vae` |  | `AutoencoderKLFlux2` |
@@ -238,6 +242,7 @@ for offline analysis.
 <tr><td>&emsp;<a href="frontend/eval">eval/</a></td><td>tessera-eval</td><td>Measures a recipe's model: batch speed, and parity with a reference</td></tr>
 <tr><td>&emsp;<a href="frontend/grammar">grammar/</a></td><td>tessera-grammar</td><td>Grammars that limit which tokens a decode step may pick</td></tr>
 <tr><td>&emsp;<a href="frontend/http">http/</a></td><td>tessera-http</td><td>HTTP/1.1 server with keep-alive and SSE, and HTTPS client agents</td></tr>
+<tr><td>&emsp;<a href="frontend/image">image/</a></td><td>tessera-image</td><td>Ideogram 4.6 image generation, editing, Magic Prompt, Snapback, and HTTP routes</td></tr>
 <tr><td>&emsp;<a href="frontend/overlay">overlay/</a></td><td>tessera-overlay</td><td>Weight overlays for LoRA, spectral edits, deltas and replacements</td></tr>
 <tr><td>&emsp;<a href="frontend/realtime">realtime/</a></td><td>tessera-realtime</td><td>OpenAI Realtime WebSocket sessions for streaming transcription and speech</td></tr>
 <tr><td>&emsp;<a href="frontend/recipe">recipe/</a></td><td>tessera-recipe</td><td>A model, weights, and plan and serve settings, from disk or git</td></tr>

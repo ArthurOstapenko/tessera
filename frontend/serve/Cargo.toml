@@ -19,7 +19,7 @@ cuda = ["tessera-engine/cuda", "tessera-tasks/cuda"]
 rocm = ["tessera-engine/rocm", "tessera-tasks/rocm"]
 intel = ["tessera-engine/intel", "tessera-tasks/intel"]
 # `response_format` through llguidance. Needs `--guided` at start.
-guided = ["tessera-tasks/guided"]
+guided = ["tessera-tasks/guided", "tessera-image/guided"]
 
 [dependencies]
 tessera-engine = { workspace = true }
@@ -32,6 +32,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 tessera-frontend-comm = { workspace = true }
 tessera-frontend-settings = { workspace = true }
 tessera-http = { workspace = true }
+tessera-image = { workspace = true }
 tessera-realtime = { workspace = true }
 tessera-speech = { workspace = true }
 scattered-collect = "0.22"
