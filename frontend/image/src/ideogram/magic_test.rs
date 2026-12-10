@@ -1,6 +1,6 @@
 use super::magic::thumb::{thumbnail, thumbnail_size};
 use super::magic::*;
-use tessera_tasks::vision::synthetic_rgb;
+use tessera_tasks::vision::{decode_image, synthetic_rgb};
 
 #[test]
 fn reorders_element_keys() {
@@ -53,4 +53,28 @@ fn thumbnail_matches_pillow() {
         let hex: String = got.pixels.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(hex, want, "{w}x{h}");
     }
+}
+
+/// A JPEG's SOF0 sampling factors and first luma quantizer.
+fn jpeg_layout(jpeg: &[u8]) -> (Vec<u8>, u8) {
+    let (mut at, mut sampling, mut quant) = (2, Vec::new(), 0);
+    while jpeg[at + 1] != 0xDA {
+        let seg = &jpeg[at + 2..];
+        match jpeg[at + 1] {
+            0xC0 => sampling = (0..usize::from(seg[7])).map(|c| seg[9 + 3 * c]).collect(),
+            0xDB if quant == 0 => quant = seg[3],
+            _ => {}
+        }
+        at += 2 + usize::from(u16::from_be_bytes([seg[0], seg[1]]));
+    }
+    (sampling, quant)
+}
+
+#[test]
+fn reference_jpeg_layout() {
+    let jpeg = encode_jpeg(&synthetic_rgb(70, 10, 3)).unwrap();
+    // 4:2:0 luma and chroma factors, and the quality 90 quantizer.
+    assert_eq!(jpeg_layout(&jpeg), (vec![0x22, 0x11, 0x11], 3));
+    let back = decode_image(&jpeg).unwrap();
+    assert_eq!((back.width, back.height), (70, 10));
 }

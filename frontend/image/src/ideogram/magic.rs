@@ -4,11 +4,10 @@ mod schema;
 pub(super) mod thumb;
 
 use image::ImageEncoder;
-use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
+use jpeg_encoder::{ChromaSubsamplingMethod, ColorType, Encoder, SamplingFactor};
 use schema::{CallKind, GuideCache};
 use serde_json::{Map, Value, json};
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, mpsc};
 use std::time::Duration;
@@ -217,17 +216,16 @@ fn shrink_all(references: &[Vec<u8>], decoded: Option<&[RgbImage]>) -> Result<Sh
     Ok((shrunk, sizes))
 }
 
-fn encode_jpeg(im: &RgbImage) -> Result<Vec<u8>, Error> {
-    let mut out = Cursor::new(Vec::new());
-    let mut enc = JpegEncoder::new_with_quality(&mut out, REFERENCE_JPEG_QUALITY);
-    enc.encode(
-        &im.pixels,
-        im.width as u32,
-        im.height as u32,
-        image::ExtendedColorType::Rgb8,
-    )
-    .map_err(|e| format!("jpeg encode failed: {e}"))?;
-    Ok(out.into_inner())
+/// Pillow `save(format="JPEG", quality=90)`: baseline, 4:2:0 averaged chroma.
+pub(crate) fn encode_jpeg(im: &RgbImage) -> Result<Vec<u8>, Error> {
+    let (width, height) = (u16::try_from(im.width)?, u16::try_from(im.height)?);
+    let mut out = Vec::new();
+    let mut enc = Encoder::new(&mut out, REFERENCE_JPEG_QUALITY);
+    enc.set_sampling_factor(SamplingFactor::R_4_2_0);
+    enc.set_chroma_subsampling_method(ChromaSubsamplingMethod::Average);
+    enc.encode(&im.pixels, width, height, ColorType::Rgb)
+        .map_err(|e| format!("jpeg encode failed: {e}"))?;
+    Ok(out)
 }
 
 /// `data:image/png` URL of `bytes` decoded to RGB.
