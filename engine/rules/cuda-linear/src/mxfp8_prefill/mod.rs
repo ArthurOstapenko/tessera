@@ -65,7 +65,7 @@ fn pick_sk(m: usize, n: usize, k: usize, min_groups: usize, target: usize) -> us
     pick_split_k(base, min_groups, target, k / 128, 4, 8, m, n)
 }
 
-pub(crate) fn mm_prefill_launches(
+pub fn mm_prefill_launches(
     step: &Step,
     shape: Shape,
     m: usize,

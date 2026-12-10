@@ -21,21 +21,24 @@ tessera_device::device_module!(
 /// Fused gate/up MXFP8 GEMM and SwiGLU to TMA `xpre`.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = "cuda_dual_swiglu_mxfp8",
+    name = if self.ws.is_some() { "cuda_dual_swiglu_mxfp8_ws" } else { "cuda_dual_swiglu_mxfp8" },
     sizes = [self.m, self.n_ffn, self.k_in],
     work = 2.0 * (self.m as f64) * (self.n_ffn as f64) * (self.k_in as f64),
     accepts = dual_accepts(self, input, form),
     emits = f32_only,
-    needs = Needs {
-        mxfp8_tile: true,
-        ..needs(Backend::Cuda, SMEM_BYTES, 256)
+    needs = match self.ws {
+        Some(st) => crate::ws_mm::ws_needs(st),
+        None => Needs { mxfp8_tile: true, ..needs(Backend::Cuda, SMEM_BYTES, 256) },
     },
     order = Order::PerConfig,
     source = dual_source(self),
     launches = dual_launches,
-    shape = Shape::grid((self.n_ffn / 64, self.m.div_ceil(128)), 256),
+    shape = match self.ws {
+        Some(_) => Shape::grid((self.n_ffn / 64, self.m.div_ceil(256)), crate::ws_mm::THREADS),
+        None => Shape::grid((self.n_ffn / 64, self.m.div_ceil(128)), 256),
+    },
     load = dual_load,
-    load_key = load_key((self.m, self.n_ffn, self.k_in, self.form.name(), self.min_blocks)),
+    load_key = load_key((self.m, self.n_ffn, self.k_in, self.form.name(), self.min_blocks, self.ws)),
     shared,
     unproven,
     pdl,
@@ -46,6 +49,8 @@ struct CudaDualSwigluMxfp8 {
     k_in: usize,
     form: &'static dyn Stored,
     min_blocks: Option<u32>,
+    /// Pipeline stages of the warp-specialized kernel, when picked.
+    ws: Option<crate::ws_mm::WsCfg>,
 }
 
 fn dual_accepts(k: &CudaDualSwigluMxfp8, input: usize, form: &dyn Stored) -> bool {
@@ -57,6 +62,9 @@ fn dual_accepts(k: &CudaDualSwigluMxfp8, input: usize, form: &dyn Stored) -> boo
 }
 
 fn dual_source(k: &CudaDualSwigluMxfp8) -> Source {
+    if let Some(st) = k.ws {
+        return crate::ws_mm::ws_source_with("cuda_mxfp8_ws_dual", st.defs(3));
+    }
     let defs: Vec<(&str, usize)> = k
         .min_blocks
         .map(|v| ("DSW_MIN_BLK", v as usize))
@@ -82,7 +90,11 @@ fn dual_launches(k: &CudaDualSwigluMxfp8, step: &Step) -> Vec<Launch> {
 }
 
 fn dual_load(k: &CudaDualSwigluMxfp8, _: usize) -> Option<Load> {
-    let m_tiles = k.m.div_ceil(128);
+    let (bm, group, smem) = match k.ws {
+        Some(st) => (256, crate::ws_mm::THREADS, crate::ws_mm::smem(st)),
+        None => (128, 256, SMEM_BYTES),
+    };
+    let m_tiles = k.m.div_ceil(bm);
     let groups = (k.n_ffn / 64) * m_tiles;
     let w_bytes = k.form.bytes(k.n_ffn * k.k_in) as f64;
     let x_bytes = (4 * pf::pre_len(k.m, k.k_in)) as f64;
@@ -96,20 +108,20 @@ fn dual_load(k: &CudaDualSwigluMxfp8, _: usize) -> Option<Load> {
     }
     let out_bytes = (4 * pf::pre_len(k.m, k.n_ffn)) as f64;
     let mut load = Load {
-        threads: groups * 256,
-        group: 256,
+        threads: groups * group,
+        group,
         trips: (k.k_in / 32) as f64 * 0.5,
         reads,
         written: out_bytes,
         flight: 1024.0,
-        group_bytes: SMEM_BYTES as f64,
+        group_bytes: smem as f64,
         ..Load::default()
     };
     load.trip.fresh = 1.0;
     load.trip.held = 112.0;
-    load.trip.loads = 10_240.0 / (256.0 * 16.0);
+    load.trip.loads = 10_240.0 / (group as f64 * 16.0);
     load.trip.width = 16.0;
-    load.trip.fp8_flops = (2 * 128 * 128 * 64 / 256) as f64;
+    load.trip.fp8_flops = (2 * bm * 128 * 64 / group) as f64;
     Some(load)
 }
 
@@ -239,12 +251,14 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             k_in: site.k_in,
             form: b.form,
             min_blocks: knobs.mm_blk,
+            ws: crate::ws_mm::pick(tree, b.m, 2 * b.k, site.k_in)
+                .filter(|_| b.k.is_multiple_of(64)),
         },
         [Read::Draft(0), Read::Node(site.w1), Read::Node(site.w3)],
         pf::pre_len(b.m, b.k),
     );
     let mut drafts = vec![prep_in, dual];
-    crate::push_mxfp8_mm_drafts(&mut drafts, 1, b, &epi, &knobs)?;
+    crate::push_mxfp8_mm_drafts(tree, &mut drafts, 1, b, &epi, &knobs)?;
     Some(drafts)
 }
 

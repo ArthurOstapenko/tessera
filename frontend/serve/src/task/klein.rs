@@ -111,6 +111,7 @@ fn open_ideogram(load: &Load, settings: Settings) -> Result<(), String> {
         opts.magic_grammar = false;
     }
     opts.fp8_attention = load.on("--fp8-attention");
+    opts.shape = o.knobs();
     if load.on("--no-snapback") {
         opts.snapback = false;
     }

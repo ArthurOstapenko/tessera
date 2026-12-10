@@ -1,0 +1,398 @@
+// Warp-specialized MXFP8 prefill GEMM: 128 weight rows, 256 xpre rows.
+
+#include <tessera/1/core>
+#include <tessera/1/epilogue>
+#include <tessera/1/mma>
+#include <tessera/1/matmul>
+#include "mxfp8_tile.cuh"
+
+#if defined(TESSERA_CUDA)
+using namespace tessera;
+
+#define CWS_THREADS 384
+#ifndef CWS_STAGES
+#define CWS_STAGES 3
+#endif
+#ifndef CWS_GROUP
+#define CWS_GROUP 6
+#endif
+#ifndef CWS_DENSE
+#define CWS_DENSE 0
+#endif
+// Producer registers: packing weight rows needs three loaded stages.
+#ifndef CWS_PREGS
+#define CWS_PREGS (CWS_DENSE ? 96 : 56)
+#endif
+// The CTA holds 168 registers per thread at launch.
+#define CWS_CREGS ((168 * CWS_THREADS - 128 * CWS_PREGS) / 256 / 8 * 8)
+
+namespace {
+
+#if CMX_BLACKWELL && !CMX_K32
+
+template <u32 ST>
+union alignas(16) CwsSmem {
+    struct {
+        u32 sx[ST][256][16];
+#if CWS_DENSE
+        u32 swd[ST][128][16];
+        u16 sws[ST][128];
+#else
+        u32 sw[ST][128][CMX_SW_W];
+#endif
+        u32 sxs[ST][256];
+        u64 full[ST];
+        u64 empty[ST];
+    } k;
+    float out[128][132];
+    float dout[256][68];
+};
+
+// Weight rows and activation tiles of one CTA.
+struct CwsSrc {
+    const u8* xq;
+    const u8* w0;
+    const u8* w1;
+    u32 m, k, r0, n0, rows, row_bytes;
+};
+
+TESSERA_FN void cws_wait(u64* bar, u32 ph) {
+    asm volatile("{.reg .pred p; CWS_W: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1; @!p bra CWS_W;}\n"
+                 :: "r"(cmx_smem(bar)), "r"(ph) : "memory");
+}
+
+TESSERA_FN void cws_arrive(u64* bar) {
+    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" :: "r"(cmx_smem(bar)) : "memory");
+}
+
+TESSERA_FN void cws_cp_arrive(u64* bar) {
+    asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];\n" :: "r"(cmx_smem(bar)) : "memory");
+}
+
+// `CWS_GROUP` column tiles per group. Odd groups walk rows backwards.
+TESSERA_FN void cws_swizzle(u32 nb, u32 mb, u32& bx, u32& by) {
+    u32 lin = blockIdx.y * nb + blockIdx.x, grp = CWS_GROUP * mb;
+    u32 gid = lin / grp, rem = lin - gid * grp, first = gid * CWS_GROUP, width = min(u32(CWS_GROUP), nb - first);
+    by = rem / width;
+    bx = first + (rem - by * width);
+    if (gid & 1u) by = mb - 1u - by;
+}
+
+#if CWS_DENSE
+// Thread 0 sends xpre tiles. Threads pack weight rows.
+template <u32 O>
+TESSERA_FN void cws_pack(const u32 (&r)[20], u32 (&d)[16], u32& sc) {
+    constexpr u32 W0 = (O + 1u) >> 2u, S0 = ((O + 1u) & 3u) * 8u, W1 = (O + 34u) >> 2u, S1 = ((O + 34u) & 3u) * 8u;
+#pragma unroll
+    for (u32 i = 0u; i < 8u; i++) {
+        d[i] = S0 ? __funnelshift_r(r[W0 + i], r[W0 + i + 1u], S0) : r[W0 + i];
+        d[8u + i] = S1 ? __funnelshift_r(r[W1 + i], r[W1 + i + 1u], S1) : r[W1 + i];
+    }
+    sc = ((r[O >> 2u] >> ((O & 3u) * 8u)) & 0xFFu) | (((r[(O + 33u) >> 2u] >> (((O + 33u) & 3u) * 8u)) & 0xFFu) << 8u);
+}
+
+TESSERA_FN void cws_ldg(u64 a, u32 (&r)[20]) {
+    const uint4* p = reinterpret_cast<const uint4*>(a & ~15ull);
+#pragma unroll
+    for (u32 i = 0u; i < 5u; i++) {
+        uint4 v = __ldg(p + i);
+        r[4u * i] = v.x; r[4u * i + 1u] = v.y; r[4u * i + 2u] = v.z; r[4u * i + 3u] = v.w;
+    }
+}
+
+// Packs stage `s` from `raw`, then loads stage `s + 3`.
+template <u32 ST>
+TESSERA_FN void cws_put(CwsSmem<ST>& sm, u32 slot, u32 r, u64 wrow, u32 s, u32 ns, u32 (&raw)[20]) {
+    u32 d[16], sc = 0u;
+    switch (u32(wrow + u64(s) * 66ull) & 14u) {
+    case 0u: cws_pack<0u>(raw, d, sc); break;
+    case 2u: cws_pack<2u>(raw, d, sc); break;
+    case 4u: cws_pack<4u>(raw, d, sc); break;
+    case 6u: cws_pack<6u>(raw, d, sc); break;
+    case 8u: cws_pack<8u>(raw, d, sc); break;
+    case 10u: cws_pack<10u>(raw, d, sc); break;
+    case 12u: cws_pack<12u>(raw, d, sc); break;
+    default: cws_pack<14u>(raw, d, sc); break;
+    }
+#pragma unroll
+    for (u32 c = 0u; c < 4u; c++) {
+        *reinterpret_cast<uint4*>(&sm.k.swd[slot][r][lu_swiz16(r, c)]) = make_uint4(d[4u * c], d[4u * c + 1u], d[4u * c + 2u], d[4u * c + 3u]);
+    }
+    sm.k.sws[slot][r] = u16(sc);
+    if (s + 3u < ns) cws_ldg(wrow + u64(s + 3u) * 66ull, raw);
+}
+
+template <u32 ST, bool DUAL>
+TESSERA_FN void cws_produce(CwsSmem<ST>& sm, const CwsSrc& src, u32 pt) {
+    u32 ns = src.k >> 6u, np = src.k >> 7u, by0 = src.r0 >> 7u, slot = 0u, ph = 0u, r = pt;
+    bool hi = src.r0 + 128u < src.m, ok = r < src.rows;
+    const u32* xs = reinterpret_cast<const u32*>(src.xq + u64((src.m + 127u) & ~127u) * src.k) + u64(by0) * np * 128ull;
+    const u8* xt = src.xq + u64(by0) * ns * 8192ull;
+    // Dual halves: 32 gate rows, then the same up rows.
+    u32 row = DUAL ? (src.n0 + ((r >> 6u) << 5u) + (r & 31u)) : (src.n0 + (ok ? r : 0u));
+    u64 wrow = reinterpret_cast<u64>((DUAL && (r & 32u)) ? src.w1 : src.w0) + u64(row) * src.row_bytes;
+    u32 raw0[20], raw1[20], raw2[20];
+    if (ok) {
+        cws_ldg(wrow, raw0);
+        cws_ldg(wrow + 66ull, raw1);
+        cws_ldg(wrow + 132ull, raw2);
+    }
+    u32 rb = 0u;
+#pragma unroll 1
+    for (u32 s = 0u; s < ns; s++) {
+        u64* bar = &sm.k.full[slot];
+        if ((pt & 31u) == 0u) cws_wait(&sm.k.empty[slot], ph ^ 1u);
+        __syncwarp();
+        if (pt == 0u) {
+            cmx_mbar_expect_tx(bar, hi ? 17408u : 8704u);
+            cmx_tma_1d(&sm.k.sx[slot][0][0], xt + u64(s) * 8192ull, 8192u, bar);
+            cmx_tma_1d(&sm.k.sxs[slot][0], xs + (s >> 1u) * 128u, 512u, bar);
+            if (hi) {
+                cmx_tma_1d(&sm.k.sx[slot][128][0], xt + (u64(ns) + s) * 8192ull, 8192u, bar);
+                cmx_tma_1d(&sm.k.sxs[slot][128], xs + (np + (s >> 1u)) * 128u, 512u, bar);
+            }
+        }
+        if (ok) {
+            if (rb == 0u) cws_put(sm, slot, r, wrow, s, ns, raw0);
+            else if (rb == 1u) cws_put(sm, slot, r, wrow, s, ns, raw1);
+            else cws_put(sm, slot, r, wrow, s, ns, raw2);
+        }
+        rb = (rb == 2u) ? 0u : rb + 1u;
+        cws_arrive(bar);
+        if (++slot == ST) { slot = 0u; ph ^= 1u; }
+    }
+}
+
+// One k32 step on packed weight rows.
+template <u16 BB>
+TESSERA_FN void cws_k32(const u32 (*swd)[16], const u16* sws, const u32 (*sx)[16], const u32* sxs, const CmxIdx& idx, u32 j, float acc[4][8][4]) {
+    u32 lane = idx.tid & 31u, fa[4][4], sa[4], fb[4];
+    u32 arow = idx.n_base + (((lane >> 3u) & 1u) << 3u) + (lane & 7u), achunk = (j << 1u) + (lane >> 4u);
+#pragma unroll
+    for (u32 ni = 0u; ni < 4u; ni++) {
+        u32 rr = arow + (ni << 4u);
+        cmx_ldm4_off(fa[ni], cmx_smem(&swd[rr][lu_swiz16(rr, achunk)]));
+        u32 sr = idx.n_base + (ni << 4u) + idx.g + ((idx.t & 1u) << 3u);
+        sa[ni] = u32(reinterpret_cast<const u8*>(sws)[(sr << 1u) + j]);
+    }
+    u32 sx_base = cmx_smem(&sx[idx.m_base + idx.lb_row][lu_swiz16(idx.lb_row, (j << 1u) | idx.lb_half)]);
+#pragma unroll
+    for (u32 q = 0u; q < 4u; q++) {
+        cmx_ldm4_off(fb, sx_base + (q << 10u));
+        u32 fb0[2] = {fb[0], fb[1]}, fb1[2] = {fb[2], fb[3]};
+        u32 sb0 = sxs[idx.m_base + (q << 4u) + idx.g], sb1 = sxs[idx.m_base + (q << 4u) + 8u + idx.g];
+#pragma unroll
+        for (u32 ni = 0u; ni < 4u; ni++) {
+            prefill_mma_mx8<BB>(acc[ni][q << 1u], fa[ni], fb0, sa[ni], sb0);
+            prefill_mma_mx8<BB>(acc[ni][(q << 1u) + 1u], fa[ni], fb1, sa[ni], sb1);
+        }
+    }
+}
+
+template <u32 ST, u32 P>
+TESSERA_FN void cws_step(CwsSmem<ST>& sm, const CmxIdx& idx, u32 s, u32& slot, u32& ph, float acc[4][8][4]) {
+    (void)s;
+    cws_wait(&sm.k.full[slot], ph);
+    cws_k32<u16(2u * P)>(sm.k.swd[slot], sm.k.sws[slot], sm.k.sx[slot], sm.k.sxs[slot], idx, 0u, acc);
+    cws_k32<u16(2u * P + 1u)>(sm.k.swd[slot], sm.k.sws[slot], sm.k.sx[slot], sm.k.sxs[slot], idx, 1u, acc);
+    // TMA refills the slot: order this warp's reads before it.
+    cmx_fence_tma_init();
+    __syncwarp();
+    if ((idx.tid & 31u) == 0u) cws_arrive(&sm.k.empty[slot]);
+    if (++slot == ST) { slot = 0u; ph ^= 1u; }
+}
+
+#else
+// Thread 0 sends xpre tiles. All threads copy weight chunks.
+template <u32 ST, bool DUAL>
+TESSERA_FN void cws_produce(CwsSmem<ST>& sm, const CwsSrc& src, u32 pt) {
+    u32 ns = src.k >> 6u, np = src.k >> 7u, by0 = src.r0 >> 7u, slot = 0u, ph = 0u, ok = 0u, dst[5];
+    bool hi = src.r0 + 128u < src.m;
+    const u32* xs = reinterpret_cast<const u32*>(src.xq + u64((src.m + 127u) & ~127u) * src.k) + u64(by0) * np * 128ull;
+    const u8* xt = src.xq + u64(by0) * ns * 8192ull;
+    u64 wrow[5];
+#pragma unroll
+    for (u32 j = 0u; j < 5u; j++) {
+        u32 i = pt + (j << 7u), r = i / 5u, c = i - r * 5u;
+        // Dual halves: 32 gate rows, then the same up rows.
+        u32 row = DUAL ? (src.n0 + ((r >> 6u) << 5u) + (r & 31u)) : (src.n0 + (r < src.rows ? r : 0u));
+        const u8* w = (DUAL && (r & 32u)) ? src.w1 : src.w0;
+        ok |= u32(r < src.rows) << j;
+        wrow[j] = reinterpret_cast<u64>(w) + u64(row) * src.row_bytes;
+        dst[j] = cmx_smem(&sm.k.sw[0][r][c << 2u]) | (c << 28u);
+    }
+#pragma unroll 1
+    for (u32 s = 0u; s < ns; s++) {
+        u64* bar = &sm.k.full[slot];
+        if ((pt & 31u) == 0u) cws_wait(&sm.k.empty[slot], ph ^ 1u);
+        __syncwarp();
+        if (pt == 0u) {
+            cmx_mbar_expect_tx(bar, hi ? 17408u : 8704u);
+            cmx_tma_1d(&sm.k.sx[slot][0][0], xt + u64(s) * 8192ull, 8192u, bar);
+            cmx_tma_1d(&sm.k.sxs[slot][0], xs + (s >> 1u) * 128u, 512u, bar);
+            if (hi) {
+                cmx_tma_1d(&sm.k.sx[slot][128][0], xt + (u64(ns) + s) * 8192ull, 8192u, bar);
+                cmx_tma_1d(&sm.k.sxs[slot][128], xs + (np + (s >> 1u)) * 128u, 512u, bar);
+            }
+        }
+        u64 s_off = u64(s) * 66ull;
+        u32 so = slot * u32(sizeof(sm.k.sw[0]));
+#pragma unroll
+        for (u32 j = 0u; j < 5u; j++) {
+            u64 g = ((wrow[j] + s_off) & ~15ull) + ((dst[j] >> 28u) << 4u);
+            if (ok & (1u << j)) {
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"((dst[j] & 0x0FFFFFFFu) + so), "l"(g));
+            }
+        }
+        cws_cp_arrive(bar);
+        if (++slot == ST) { slot = 0u; ph ^= 1u; }
+    }
+}
+
+template <u32 ST, u32 P>
+TESSERA_FN void cws_step(CwsSmem<ST>& sm, const CmxIdx& idx, u32 s, u32& slot, u32& ph, float acc[4][8][4]) {
+    cws_wait(&sm.k.full[slot], ph);
+    cmx_compute_k64<4u, 4u, P, u16(2u * P), u16(2u * P + 1u)>(sm.k.sw[slot], sm.k.sx[slot], sm.k.sxs[slot], s, 0u, idx, acc);
+    // TMA refills the slot: order this warp's reads before it.
+    cmx_fence_tma_init();
+    __syncwarp();
+    if ((idx.tid & 31u) == 0u) cws_arrive(&sm.k.empty[slot]);
+    if (++slot == ST) { slot = 0u; ph ^= 1u; }
+}
+
+#endif
+
+// Producer and MMA warps. `epi` stores the MMA warps' tile.
+template <u32 ST, bool DUAL, typename Epi>
+TESSERA_FN void cws_tile(CwsSmem<ST>& sm, const CwsSrc& src, Epi&& epi) {
+    u32 tid = threadIdx.x, warp = tid >> 5u;
+    if (tid == 0u) {
+        for (u32 s = 0u; s < ST; s++) {
+            cmx_mbar_init(&sm.k.full[s], 129u);
+            cmx_mbar_init(&sm.k.empty[s], 8u);
+        }
+        cmx_fence_tma_init();
+    }
+    prim::block_sync();
+    if (warp >= 8u) {
+        asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;\n" :: "n"(CWS_PREGS) : "memory");
+        cws_produce<ST, DUAL>(sm, src, tid - 256u);
+        return;
+    }
+    asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;\n" :: "n"(CWS_CREGS) : "memory");
+    u32 lane = threadIdx.x & 31u, g = lane >> 2u, t = lane & 3u;
+    CmxIdx idx = {tid, warp >> 1u, g, t, (warp & 1u) << 6u, (warp >> 1u) << 6u,
+           (((src.k >> 8u) & 1u) & (g & 1u)) << 3u, ((lane >> 4u) << 3u) | (lane & 7u), (lane >> 3u) & 1u};
+    u32 slot = 0u, ph = 0u;
+    float acc[4][8][4] = {};
+#pragma unroll 1
+    for (u32 s = 0u; s < (src.k >> 6u); s += 2u) {
+        cws_step<ST, 0u>(sm, idx, s, slot, ph, acc);
+        cws_step<ST, 1u>(sm, idx, s + 1u, slot, ph, acc);
+    }
+    epi(acc, idx);
+}
+
+template <bool EPI>
+TESSERA_FN void cws_mm_run(
+    const float* __restrict__ xpre, const u8* __restrict__ w, const mma::o_t* __restrict__ other,
+    const u8* __restrict__ bias_p, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode) {
+    TESSERA_PDL();
+    extern __shared__ uint4 raw_smem[];
+    CwsSmem<CWS_STAGES>& sm = *reinterpret_cast<CwsSmem<CWS_STAGES>*>(raw_smem);
+    u32 nb = (n + 127u) >> 7u, mb = (m + 255u) >> 8u, bx, by;
+    if (blockIdx.x >= nb || blockIdx.y >= mb) return;
+    cws_swizzle(nb, mb, bx, by);
+    CwsSrc src = {reinterpret_cast<const u8*>(xpre), w, w, m, k, by << 8u, bx << 7u, min(128u, n - (bx << 7u)), (k >> 5u) * 33u};
+    cws_tile<CWS_STAGES, false>(sm, src, [&](const float (&acc)[4][8][4], const CmxIdx& idx) {
+        prefill_store_2pass<4u, 8u, 132u, 128u, 8u, EPI ? 2u : 0u, false, 256u>(
+            sm.out, acc, other, bias_p, out, m, n, src.r0, src.n0, 0u, idx.wm, idx.n_base, idx.g, idx.t,
+            idx.tid >> 5u, (idx.tid & 31u) << 2u, mode);
+    });
+}
+
+TESSERA_FN float cws_silu(float x) {
+    float e, r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(x * -1.4426950408889634f));
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(1.0f + e));
+    return x * r;
+}
+
+// SwiGLU of 64 FFN columns, quantized as `w2` xpre.
+TESSERA_FN void cws_dual_store(CwsSmem<CWS_STAGES>& sm, const float acc[4][8][4], const CmxIdx& idx, float* out, u32 m, u32 n_ffn, u32 r0, u32 bx) {
+    asm volatile("bar.sync 1, 256;" ::: "memory");
+#pragma unroll
+    for (u32 ni = 0u; ni < 2u; ni++) {
+        u32 c0 = (idx.n_base >> 1u) + (ni << 4u) + idx.g;
+#pragma unroll
+        for (u32 mi = 0u; mi < 8u; mi++) {
+            u32 lr = idx.m_base + (mi << 3u) + (idx.t << 1u);
+            sm.dout[lr][c0] = cws_silu(acc[ni][mi][0]) * acc[ni + 2u][mi][0];
+            sm.dout[lr + 1u][c0] = cws_silu(acc[ni][mi][1]) * acc[ni + 2u][mi][1];
+            sm.dout[lr][c0 + 8u] = cws_silu(acc[ni][mi][2]) * acc[ni + 2u][mi][2];
+            sm.dout[lr + 1u][c0 + 8u] = cws_silu(acc[ni][mi][3]) * acc[ni + 2u][mi][3];
+        }
+    }
+    asm volatile("bar.sync 1, 256;" ::: "memory");
+    u32 sub4 = idx.tid & 3u, ns = n_ffn >> 6u, np = n_ffn >> 7u, mb128 = (m + 127u) >> 7u;
+    u16* xs16 = reinterpret_cast<u16*>(reinterpret_cast<u8*>(out) + u64(mb128 << 7u) * n_ffn);
+#pragma unroll 1
+    for (u32 r = idx.tid >> 2u; r < 256u; r += 64u) {
+        u32 by128 = (r0 + r) >> 7u, rt = r & 127u;
+        const float4* rp = reinterpret_cast<const float4*>(&sm.dout[r][sub4 << 4u]);
+        float4 v0 = rp[0], v1 = rp[1], v2 = rp[2], v3 = rp[3];
+        u32 uam = max(max(lu_f4_umax(v0), lu_f4_umax(v1)), max(lu_f4_umax(v2), lu_f4_umax(v3)));
+        uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 1u));
+        u32 e = 127u;
+        uint4 q = make_uint4(0u, 0u, 0u, 0u);
+        if (r0 + r < m) {
+            float inv = 1.0f;
+            e = (uam > 0x7F800000u) ? 0xFFu : mma::mx_scale(__uint_as_float(uam), inv);
+            q = make_uint4(lu_f4_e4m3(v0, inv), lu_f4_e4m3(v1, inv), lu_f4_e4m3(v2, inv), lu_f4_e4m3(v3, inv));
+        }
+        u32 e_hi = __shfl_down_sync(0xFFFFFFFFu, e, 2u);
+        if (by128 < mb128) {
+            u32* tile = reinterpret_cast<u32*>(out) + (u64(by128) * ns + bx) * 2048ull;
+            *reinterpret_cast<uint4*>(&tile[(rt << 4u) + lu_swiz16(rt, sub4)]) = q;
+            if (sub4 == 0u) xs16[((u64(by128) * np + (bx >> 1u)) * 128ull + rt) * 2ull + (bx & 1u)] = u16((e & 0xFFu) | ((e_hi & 0xFFu) << 8u));
+        }
+    }
+}
+
+TESSERA_FN void cws_dual_run(const float* __restrict__ xpre, const u8* __restrict__ w1, const u8* __restrict__ w3, float* __restrict__ out, u32 m, u32 n_ffn, u32 k) {
+    TESSERA_PDL();
+    extern __shared__ uint4 raw_smem[];
+    CwsSmem<CWS_STAGES>& sm = *reinterpret_cast<CwsSmem<CWS_STAGES>*>(raw_smem);
+    u32 nb = n_ffn >> 6u, mb = (m + 255u) >> 8u, bx, by;
+    if (blockIdx.x >= nb || blockIdx.y >= mb) return;
+    cws_swizzle(nb, mb, bx, by);
+    CwsSrc src = {reinterpret_cast<const u8*>(xpre), w1, w3, m, k, by << 8u, bx << 6u, 128u, (k >> 5u) * 33u};
+    cws_tile<CWS_STAGES, true>(sm, src, [&](const float (&acc)[4][8][4], const CmxIdx& idx) {
+        cws_dual_store(sm, acc, idx, out, m, n_ffn, src.r0, bx);
+    });
+}
+
+#endif  // CMX_BLACKWELL && !CMX_K32
+
+}  // namespace
+
+#if CMX_BLACKWELL && !CMX_K32
+#define CWS_BODY(LIVE, STUB) LIVE
+#else
+#define CWS_BODY(LIVE, STUB) STUB
+#endif
+#define CWS_KERNEL(NAME, PARAMS, LIVE, STUB) \
+    extern "C" __global__ __launch_bounds__(CWS_THREADS, 1) void NAME PARAMS { CWS_BODY(LIVE, STUB); }
+#if !defined(CWS_ENTRY) || CWS_ENTRY == 1
+CWS_KERNEL(cuda_mxfp8_ws_plain, (const float* __restrict__ xpre, const u8* __restrict__ w, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k), (cws_mm_run<false>(xpre, w, nullptr, nullptr, out, m, n, k, 0u)), ((void)xpre, (void)w, (void)out, (void)m, (void)n, (void)k))
+#endif
+#if !defined(CWS_ENTRY) || CWS_ENTRY == 2
+CWS_KERNEL(cuda_mxfp8_ws_epi, (const float* __restrict__ xpre, const u8* __restrict__ w, const mma::o_t* __restrict__ other, const u8* __restrict__ bias_p, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode), (cws_mm_run<true>(xpre, w, other, bias_p, out, m, n, k, mode)), ((void)xpre, (void)w, (void)other, (void)bias_p, (void)out, (void)m, (void)n, (void)k, (void)mode))
+#endif
+#if !defined(CWS_ENTRY) || CWS_ENTRY == 3
+CWS_KERNEL(cuda_mxfp8_ws_dual, (const float* __restrict__ xpre, const u8* __restrict__ w1, const u8* __restrict__ w3, float* __restrict__ out, u32 m, u32 n_ffn, u32 k), (cws_dual_run(xpre, w1, w3, out, m, n_ffn, k)), ((void)xpre, (void)w1, (void)w3, (void)out, (void)m, (void)n_ffn, (void)k))
+#endif
+#undef CWS_KERNEL
+#undef CWS_BODY
+
+#endif  // TESSERA_CUDA

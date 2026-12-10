@@ -14,6 +14,7 @@ mod qkv_norm_rope;
 mod situ_act;
 mod swiglu_mxfp8;
 mod trellis_multi;
+mod ws_mm;
 
 pub use dualhead::SCREEN_KERNEL;
 
@@ -29,6 +30,7 @@ pub(crate) fn pack_flags(bits: &[(bool, u32)]) -> u32 {
 }
 
 pub(crate) fn push_mxfp8_mm_drafts(
+    tree: &Tree,
     drafts: &mut Vec<Draft>,
     x_draft: usize,
     b: &MatmulBase,
@@ -47,6 +49,24 @@ pub(crate) fn push_mxfp8_mm_drafts(
         b.n,
     );
     pf::check_bounds(b.m, b.n, b.k, ks)?;
+    let reads = [Read::Draft(x_draft), Read::Node(b.w)]
+        .into_iter()
+        .chain(epi.other.map(Read::Node))
+        .chain(epi.bias2.map(Read::Node));
+    if let Some(cfg) = ws_mm::pick(tree, b.m, b.n, b.k).filter(|_| ks == 1) {
+        let mm = ws_mm::CudaWsMm {
+            m: b.m,
+            n: b.n,
+            k: b.k,
+            mode: epi.mode,
+            y_bf16: epi.y_bf16,
+            o_bf16: epi.o_bf16,
+            form: b.form,
+            cfg,
+        };
+        drafts.push(Draft::new(mm, reads, b.m * b.n));
+        return Some(());
+    }
     let strip = [knobs.min_rows_128.max(256), (b.k / 512).min(8).max(ks)];
     let mk_mm = |ks, e: Option<&Epi>| pf::CudaMxfp8Mm {
         big: false,
@@ -84,10 +104,6 @@ pub(crate) fn push_mxfp8_mm_drafts(
         drafts.push(red);
         return Some(());
     }
-    let reads = [Read::Draft(x_draft), Read::Node(b.w)]
-        .into_iter()
-        .chain(epi.other.map(Read::Node))
-        .chain(epi.bias2.map(Read::Node));
     drafts.push(Draft::new(mk_mm(1, Some(epi)), reads, b.m * b.n));
     Some(())
 }

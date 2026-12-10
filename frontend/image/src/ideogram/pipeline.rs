@@ -22,7 +22,7 @@ use tessera_bundle::family::qwen3_vl::text_taps;
 use tessera_engine::form::BF16_FORM;
 use tessera_engine::ideogram46::{IN_CHANNELS, MAX_ADALN_STEPS, REF_ROWS, STEP_ROWS, TEXT_ROWS};
 use tessera_engine::progress::{Progress, Unit};
-use tessera_engine::{Compute, Model, Recipe, Settings, Site, Tensor};
+use tessera_engine::{Compute, Knobs, Model, Recipe, Settings, Site, Tensor};
 use tessera_overlay::OverlaySpec;
 use tessera_tasks::api::{
     GenerateImage, Image, ImageRequest, InvalidRequest, Painted, Sizes, Tokens,
@@ -61,6 +61,8 @@ pub struct IdeogramOptions {
     pub hive: HiveKeys,
     pub loras: Vec<OverlaySpec>,
     pub script: Option<PathBuf>,
+    /// Kernel knobs from `--shape` for the text encoder and DiT.
+    pub shape: Knobs,
 }
 
 impl Default for IdeogramOptions {
@@ -84,6 +86,7 @@ impl Default for IdeogramOptions {
             hive: HiveKeys::default(),
             loras: Vec::new(),
             script: None,
+            shape: Knobs::default(),
         }
     }
 }
@@ -136,6 +139,7 @@ impl Ideogram46 {
         let recipe = Recipe {
             pins,
             compute: Compute::Bf16,
+            shape: self.opts.shape.clone(),
             ..Recipe::default()
         };
         let count = t.graph.weights.len() as u32;
@@ -179,6 +183,7 @@ impl Ideogram46 {
                 .native_activations()
                 .site(Site::Residual, BF16_FORM),
             compute: Compute::Bf16,
+            shape: self.opts.shape.clone(),
             ..Recipe::default()
         };
         let dry = tessera_engine::check::active() || tessera_engine::sizer::counting();
@@ -201,6 +206,7 @@ impl Ideogram46 {
                 .native_activations()
                 .site(Site::Residual, BF16_FORM),
             compute: Compute::Bf16,
+            shape: self.opts.shape.clone(),
             ..Recipe::default()
         };
         let a_cnt = t.adaln.graph.weights.len() as u32;
@@ -222,6 +228,7 @@ impl Ideogram46 {
                 .native_activations()
                 .site(Site::Residual, BF16_FORM),
             compute: Compute::Bf16,
+            shape: self.opts.shape.clone(),
             ..Recipe::default()
         };
         if self.opts.fp8_attention {

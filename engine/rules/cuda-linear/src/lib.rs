@@ -24,10 +24,11 @@ tessera_registry::kernel_header!("linear_util.cuh");
 /// Included texts for `device_module!` files that use the shared helpers.
 pub(crate) const LINEAR_UTIL: &[(&str, &str)] =
     &[("linear_util.cuh", include_str!("linear_util.cuh"))];
-/// Included texts for the prefill matmul files.
-pub(crate) const PREFILL_UTIL: &[(&str, &str)] = &[
+/// Included texts for the prefill matmul files and tile helpers.
+pub const PREFILL_UTIL: &[(&str, &str)] = &[
     LINEAR_UTIL[0],
     ("prefill_util.cuh", include_str!("prefill_util.cuh")),
+    ("mxfp8_tile.cuh", include_str!("mxfp8_tile.cuh")),
 ];
 
 pub struct MatmulSite {

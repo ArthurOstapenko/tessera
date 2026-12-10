@@ -67,7 +67,14 @@ TESSERA_FN void prefill_epi_st4(
     prefill_st_cs4(out + off, make_float4(vals[0], vals[1], vals[2], vals[3]));
 }
 
-template <u32 NI, u32 MI, u32 STRIDE, u32 PASS_ROWS, u32 DR_STEP, u32 OUT_MODE, bool SPLIT>
+// `BAR` threads sync on barrier 1, else the whole block.
+template <u32 BAR>
+TESSERA_FN void prefill_sync() {
+    if constexpr (BAR == 0u) prim::block_sync();
+    else asm volatile("bar.sync 1, %0;" :: "n"(BAR) : "memory");
+}
+
+template <u32 NI, u32 MI, u32 STRIDE, u32 PASS_ROWS, u32 DR_STEP, u32 OUT_MODE, bool SPLIT, u32 BAR = 0u>
 TESSERA_FN void prefill_store_2pass(
     float (*out_sm)[STRIDE],
     const float acc[NI][MI][4],
@@ -97,7 +104,7 @@ TESSERA_FN void prefill_store_2pass(
     }
 #pragma unroll 1
     for (u32 pass = 0u; pass < 2u; pass++) {
-        prim::block_sync();
+        prefill_sync<BAR>();
         if ((wm >> 1u) == pass) {
             u32 ro = (wm & 1u) * (MI << 3u);
 #pragma unroll
@@ -113,7 +120,7 @@ TESSERA_FN void prefill_store_2pass(
                 }
             }
         }
-        prim::block_sync();
+        prefill_sync<BAR>();
 #pragma unroll 1
         for (u32 dr = 0u; dr < PASS_ROWS; dr += DR_STEP) {
             u32 row = r0 + pass * PASS_ROWS + sr + dr;

@@ -114,6 +114,19 @@ fn fp8_on(mut dev: Device) -> Device {
     dev
 }
 
+fn has(plan: &Plan, kernel: &str) -> bool {
+    plan.steps.iter().any(|s| s.kernel.name() == kernel)
+}
+
+/// Warp-specialized GEMMs under `rule`, on small tiles too.
+fn ws_dev(mut dev: Device, rule: &str, dense_max_k: usize) -> Device {
+    let kvs = format!("ws:min_rows=128 ws:dense_max_k={dense_max_k} prefill:min_groups_128=1");
+    for kv in kvs.split(' ') {
+        dev.knobs.parse(&format!("cuda_mm_mxfp8_{kv}")).unwrap();
+    }
+    dev.favoring(rule)
+}
+
 fn mx_tiles(dev: &Device) -> bool {
     let ok = dev.platform.mxfp8_tile().is_some();
     if !ok {
@@ -693,16 +706,21 @@ fn cuda_group_norm_parity() {
 #[test]
 fn dual_swiglu_mxfp8_parity() {
     let gpu = cuda_run();
-    // Odd `k_in / 256` and two width-12 swizzle groups.
-    let (k_in, n_ffn, n_out) = (768usize, 1536usize, 256usize);
-    for (rows, bf16, form, dt) in [
-        (193usize, true, BF16_FORM, DType::Bf16),
-        (256, true, BF16_FORM, DType::Bf16),
-        (193, false, F32_FORM, DType::F32),
+    // Odd `k_in / 256`, two swizzle groups, a partial `w2` tile.
+    let (k_in, n_ffn, n_out) = (768usize, 1536usize, 272usize);
+    // `ws`: the most `k` that packs weight rows.
+    for (rows, bf16, form, dt, ws) in [
+        (193usize, true, BF16_FORM, DType::Bf16, None),
+        (193, false, F32_FORM, DType::F32, None),
+        (193, true, BF16_FORM, DType::Bf16, Some(8192)),
+        (193, true, BF16_FORM, DType::Bf16, Some(0)),
     ] {
         let Some((dev, mx8)) = mxfp8_dev(gpu.as_ref(), form) else {
             return;
         };
+        let dev = ws.map_or(dev.clone(), |d| ws_dev(dev, "cuda_dual_swiglu_mxfp8", d));
+        let want_kernel =
+            ["cuda_dual_swiglu_mxfp8", "cuda_dual_swiglu_mxfp8_ws"][usize::from(ws.is_some())];
         let mk = |in_dt: DType| {
             let m = Model::new(vec![Dim::bounded(Rows, 512)]);
             let (w1, w3, w2) = (
@@ -719,11 +737,11 @@ fn dual_swiglu_mxfp8_parity() {
                 &x.matmul(&w1).act(Act::Silu).mul(&x.matmul(&w3)).matmul(&w2),
             )])
         };
-        let plan = lower_has(
-            &mk(dt),
-            &[(Rows, rows as u64)],
-            &dev,
-            "cuda_dual_swiglu_mxfp8",
+        let plan = lower_has(&mk(dt), &[(Rows, rows as u64)], &dev, want_kernel);
+        assert_eq!(
+            has(&plan, "cuda_mm_mxfp8_ws"),
+            ws.is_some(),
+            "partial w2 tile"
         );
         let Some(s) = &gpu else { continue };
         let mut rng = Rng(0xD5A1_9001 ^ (rows as u64) ^ u64::from(bf16));
@@ -761,6 +779,8 @@ fn adaln_mxfp8_mm_parity() {
     let Some((dev, mx8)) = mxfp8_dev(gpu.as_ref(), BF16_FORM) else {
         return;
     };
+    // Warp-specialized GEMMs on a tall tile with a 193-row tail.
+    let dev_mm = ws_dev(dev.clone(), "cuda_adaln_mxfp8_mm", 8192);
     let (rows, w, n_out) = (193usize, 4608usize, 256usize);
     let mk_pre = |dt: DType| {
         let m = Model::new(vec![Dim::bounded(Rows, 256)]);
@@ -783,27 +803,17 @@ fn adaln_mxfp8_mm_parity() {
     let plan_mm = lower_has(
         &adaln_build(w, n_out, DType::Bf16, 1),
         &dims,
-        &dev,
-        "cuda_adaln_mxfp8_prep_save",
+        &dev_mm,
+        "cuda_mm_mxfp8_ws",
     );
-    let plan_pre = lower_has(
-        &mk_pre(DType::Bf16),
-        &dims,
-        &dev,
-        "cuda_adaln_mxfp8_prep_pre",
-    );
+    let plan_pre = lower_has(&mk_pre(DType::Bf16), &dims, &dev_mm, "cuda_mm_mxfp8_ws");
     let plan_mlp = lower_has(
         &adaln_build(w, n_out, DType::Bf16, 2),
         &dims,
-        &dev,
+        &ws_dev(dev, "cuda_dual_swiglu_mxfp8", 8192),
         "cuda_adaln_mxfp8_prep_save",
     );
-    assert!(
-        plan_mlp
-            .steps
-            .iter()
-            .any(|s| s.kernel.name() == "cuda_dual_swiglu_mxfp8")
-    );
+    assert!(has(&plan_mlp, "cuda_dual_swiglu_mxfp8_ws"));
     let Some(s) = &gpu else { return };
     let mut rng = Rng(0xAD88_2026);
     let (xv, bv, wpv, wnv, m4v, wv, sv, w1v, w3v, w2v) = (
