@@ -2,7 +2,7 @@
 
 use crate::dims::{DimExpr, DimName};
 use crate::infer::TypeError;
-use crate::node::{Composite, Graph, Node, NodeId, Op, Region, Row};
+use crate::node::{Composite, Graph, Node, NodeId, Op, Region, Role, Row};
 use crate::numerics::Numerics;
 use crate::shard::{open, retype_node};
 use crate::stages::Stage;
@@ -21,18 +21,27 @@ fn owned(g: &Graph, id: NodeId) -> bool {
     g.node(id).ty.placement == Placement::Owned { axis: 0 }
 }
 
-/// A gather of `from`: one before `before`, else new.
+/// Whether `id` is visible at `use_at` without region leak.
+fn visible(g: &Graph, id: NodeId, use_at: u32) -> bool {
+    !g.regions
+        .iter()
+        .any(|r| r.start <= id && id < r.end && use_at >= r.end.0 && !r.outputs.contains(&id))
+}
+
+/// Reuses a visible gather of `from`, else inserts one.
 fn gathered(
     g: &mut Graph,
     from: NodeId,
     at: usize,
     before: usize,
+    use_at: u32,
     wire: Option<DType>,
 ) -> (NodeId, bool) {
     let op = gather_op();
     let found = g.nodes[..before]
         .iter()
-        .position(|n| n.op == op && n.args == [from]);
+        .enumerate()
+        .position(|(i, n)| n.op == op && n.args == [from] && visible(g, NodeId(i as u32), use_at));
     if let Some(found) = found {
         return (NodeId(found as u32), false);
     }
@@ -328,7 +337,7 @@ fn enter_regions(g: &mut Graph, at: usize, wire: Option<DType>, owned_attn: &[bo
     let Some(from) = found else {
         return false;
     };
-    let (whole, new) = gathered(g, from, at, at, wire);
+    let (whole, new) = gathered(g, from, at, at, at as u32, wire);
     let first = at + usize::from(new);
     for ri in 0..g.regions.len() {
         if g.regions[ri].start.0 as usize != first || !splits(ri, &g.regions[ri], owned_attn) {
@@ -470,7 +479,7 @@ fn own_rows_with(g: &Graph, attn: bool) -> Result<Graph, VerifyError> {
                 retyped.expect_err("non-float owned needs owned arg"),
             ));
         };
-        let (whole, new) = gathered(&mut out, from, at, at, wire);
+        let (whole, new) = gathered(&mut out, from, at, at, at as u32, wire);
         let reader = at + usize::from(new);
         let args = &mut out.nodes[reader].args;
         args.iter_mut()
@@ -483,8 +492,21 @@ fn own_rows_with(g: &Graph, attn: bool) -> Result<Graph, VerifyError> {
             if !owned(&out, from) {
                 continue;
             }
+            let calib = matches!(out.entries[e].outputs[o].role, Role::Calib(_));
+            let at = if calib {
+                from.0 as usize + 1
+            } else {
+                out.regions
+                    .iter()
+                    .filter(|r| r.start <= from && from < r.end)
+                    .map(|r| r.end.0 as usize)
+                    .max()
+                    .unwrap_or(from.0 as usize + 1)
+            };
+            // Calib outputs are exempt from region leak checks.
+            let use_at = if calib { 0 } else { u32::MAX };
             let all = out.nodes.len();
-            let (whole, new) = gathered(&mut out, from, from.0 as usize + 1, all, wire);
+            let (whole, new) = gathered(&mut out, from, at, all, use_at, wire);
             if new {
                 retype_node(&mut out, whole.0 as usize).map_err(|e| failed(whole.0 as usize, e))?;
             }
