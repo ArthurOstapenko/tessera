@@ -311,6 +311,13 @@ fn place_coalesce(
     }
 }
 
+/// Frees a follower kept row and its snapshots.
+pub fn drop_follower_row(kept: &mut Kept, target: &mut dyn Hooks, slot: u32) -> Error {
+    kept.finish(slot, Vec::new());
+    crate::release_snaps(target, Some(kept), slot);
+    Error::RowPlace
+}
+
 /// Replays rank-0 MTP admission on followers and syncs ranks.
 pub fn replay_mtp_admit(
     mut kept: Option<&mut Kept>,
@@ -323,8 +330,7 @@ pub fn replay_mtp_admit(
         match k.admit_mtp(tokens, reuse, exact) {
             Some(r) if r.slot == slot && r.skip == skip => out = Some(r),
             Some(r) => {
-                k.finish(r.slot, Vec::new());
-                crate::release_snaps(target, Some(k), r.slot);
+                drop_follower_row(k, target, r.slot);
                 ok = false;
             }
             None => ok = false,
@@ -334,8 +340,7 @@ pub fn replay_mtp_admit(
         Ok(v) if v > 0 => Ok(out),
         res => {
             if let (Some(r), Some(k)) = (out, kept) {
-                k.finish(r.slot, Vec::new());
-                crate::release_snaps(target, Some(k), r.slot);
+                drop_follower_row(k, target, r.slot);
             }
             Err(res.err().unwrap_or(Error::RowPlace))
         }

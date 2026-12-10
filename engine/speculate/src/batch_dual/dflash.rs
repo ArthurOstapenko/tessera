@@ -15,7 +15,7 @@ use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
     EXACT_TAIL_SPLIT, Error, ExactAdopt, GumbelKey, Hooks, Request, Row, SlotSnaps, TapsBuf,
-    TapsIn, VerifyOut, VerifyRows,
+    TapsIn, VerifyOut, VerifyRows, drop_follower_row,
 };
 use tessera_models::dflash_ttt::TttState;
 use tessera_speculate_core::guided::GuidedSeq;
@@ -649,7 +649,9 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             let adopt = kept
                 .admit_any(&request.tokens, limit, (exact, 0))
                 .ok_or(Error::RowPlace)?;
-            debug_assert_eq!(adopt.slot, slot);
+            if adopt.slot != slot {
+                return Err(drop_follower_row(kept, &mut *r.core.target, adopt.slot));
+            }
             adopt
         } else if follower {
             ExactAdopt::plain(slot, 0)

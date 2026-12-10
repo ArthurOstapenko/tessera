@@ -303,6 +303,24 @@ fn warm_skips_tail_split() {
     assert_eq!((s2 + 1, s3, s4), (s1, s2, s1));
 }
 
+/// A follower whose kept pool picks another slot fails.
+#[test]
+fn dflash_follower_slot_err() {
+    use tessera_speculate::dfly_host::SlotDraft;
+    let toy = Toy::new(toy_pair(2, 24, None), 24, (71, 73));
+    let (res, _) = toy.with_batch(toy.target(), None, |batch| {
+        batch.reuse();
+        batch.submit(req(&[1, 3, 5], 4), Box::new(|_| true));
+        // Rank 0 holds one slot. The follower picks the other.
+        let admitted = SlotDraft::admit_local(batch, false);
+        SlotDraft::admit(batch, admitted, true)
+    });
+    assert!(
+        matches!(res, Err(tessera_engine::Error::RowPlace)),
+        "{res:?}"
+    );
+}
+
 #[test]
 fn batch_dflash_knobs() {
     let mut toy = Toy::new(toy_pair(2, 32, None), 32, (83, 89));
