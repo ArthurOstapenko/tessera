@@ -44,7 +44,7 @@ tessera_device::device_module!(
     order = Order::PerConfig,
     source = near_source(self),
     launches = near_launches,
-    shape = Shape::grid((self.dims[1].div_ceil(128), self.dims[0].div_ceil(128)), THREADS),
+    shape = near_grid(self.dims),
     load = near_load,
     load_key = tessera_lower::load_key((self.dims, self.pre_pixels, self.mode, self.flags, self.cfg)),
     unproven,
@@ -132,8 +132,15 @@ fn near_launches(k: &FastMmNear, step: &Step) -> Vec<Launch> {
         args.push(Arg::count(k.pre_pixels));
     }
     args.push(Arg::value(&k.mode));
-    let shape = Shape::grid((k.dims[1].div_ceil(128), k.dims[0].div_ceil(128)), THREADS);
-    vec![Launch { args, shape }]
+    vec![Launch {
+        args,
+        shape: near_grid(k.dims),
+    }]
+}
+
+/// Row tiles across, column tiles down.
+fn near_grid(dims: [usize; 7]) -> Shape {
+    Shape::grid((dims[0].div_ceil(128), dims[1].div_ceil(128)), THREADS)
 }
 
 struct NearSite {
@@ -160,15 +167,16 @@ fn near_site(tree: &Tree, mat: T) -> Option<NearSite> {
     if (!w_f16 && m < 2)
         || !n.is_multiple_of(16)
         || m > MAX_MN
-        || m.div_ceil(128) > 65_535
         || n > MAX_MN
+        || m.div_ceil(128) * n.div_ceil(128) > u32::MAX as usize
         || k > MAX_K
     {
         return None;
     }
     let near: Near = tree.site(x)?;
     let x_want = if w_f16 { "f32" } else { "bf16" };
-    let ok_dims = [near.pixels, near.in_pixels, near.cin, near.taps]
+    let ids = near.pixels * near.taps;
+    let ok_dims = [near.pixels, near.in_pixels, near.cin, near.taps, ids]
         .into_iter()
         .all(|v| v > 0 && u32::try_from(v).is_ok());
     if !ok_dims

@@ -31,15 +31,15 @@ fn neighbours(
     let co = gid() % cout;
     let row = gid() / cout;
     let p = row % pixels;
-    let first = (row / pixels) * in_pixels * cin;
+    let first = (row / pixels) as u64 * in_pixels as u64 * cin as u64;
     let mut sum = 0.0f32;
     for t in 0..taps {
-        let id = ids[(p * taps + t) as u64];
+        let id = ids[p as u64 * taps as u64 + t as u64];
         if id < in_pixels {
-            let at = first + id * cin;
-            let wat = (co * taps + t) * cin;
+            let at = first + id as u64 * cin as u64;
+            let wat = (co as u64 * taps as u64 + t as u64) * cin as u64;
             for c in 0..cin {
-                sum += x[(at + c) as u64] * w[(wat + c) as u64];
+                sum += x[at + c as u64] * w[wat + c as u64];
             }
         }
     }
@@ -111,6 +111,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let cout = len / rows;
+    // Thread ids and the `len` argument are u32.
+    u32::try_from(len).ok()?;
     let k = Neighbours {
         len,
         pixels: near.pixels,

@@ -123,6 +123,7 @@ void cuda_swiglu_mxfp8_prep(
     u32 m,
     u32 k) {
 #if SW_BLACKWELL
+    TESSERA_PDL();
     alignas(16) __shared__ u32 sm_xs[32];
     u32 pair = blockIdx.x;
     u32 by = blockIdx.y >> 2u;

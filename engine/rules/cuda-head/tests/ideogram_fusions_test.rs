@@ -105,7 +105,21 @@ fn mxfp8_dev(
     let mx8 = named("mxfp8")?;
     let pins = Pins::all(mx8).activations(form).outputs(form);
     let dev = test_dev(gpu, form).pinned(pins);
-    dev.platform.mxfp8_tile().map(|_| (dev, mx8))
+    mx_tiles(&dev).then_some((dev, mx8))
+}
+
+/// The same device, opted in to FP8 attention.
+fn fp8_on(mut dev: Device) -> Device {
+    dev.knobs.parse("flash_packed_d256_fp8:enable=1").unwrap();
+    dev
+}
+
+fn mx_tiles(dev: &Device) -> bool {
+    let ok = dev.platform.mxfp8_tile().is_some();
+    if !ok {
+        eprintln!("skip: the device has no MXFP8 tiles");
+    }
+    ok
 }
 
 fn pt(shape: &[usize], vals: &[f32], bf16: bool) -> Tensor {
@@ -113,7 +127,13 @@ fn pt(shape: &[usize], vals: &[f32], bf16: bool) -> Tensor {
 }
 
 fn check_out(got: &[Tensor], want: &[Tensor], i: usize, cos: f32, rel: f32, tag: &str) {
-    check_close(&as_f32(&got[i]), want[i].floats().unwrap(), cos, rel, tag);
+    let (g, w) = (as_f32(&got[i]), want[i].floats().unwrap());
+    check_close(&g, w, cos, rel, tag);
+    // One wrong MX scale byte shows in its own row.
+    let width = *want[i].shape.last().unwrap();
+    let rows = g.chunks_exact(width).zip(w.chunks_exact(width));
+    let worst = rows.map(|(a, b)| cosine_f32(a, b)).fold(1.0, f32::min);
+    assert!(worst >= 0.99, "{tag}: worst row cos={worst:.5}");
 }
 fn run_gpu(plan: Plan, s: &Settings, ins: &[Tensor]) -> Vec<Tensor> {
     let views: Vec<_> = ins.iter().map(Tensor::view).collect();
@@ -136,6 +156,11 @@ fn run_mx8(
     r.run(&views).unwrap()
 }
 
+/// Weights as the MXFP8 kernels read them, for the reference.
+fn mx_ref(mx8: &dyn Load, shape: &[usize], v: &[f32]) -> Tensor {
+    Tensor::f32(shape.to_vec(), mx8.roundtrip(v))
+}
+
 fn lin(m: &Model, nm: &str, r: usize, c: usize, dt: DType) -> Linear {
     Linear::of(m.weight(
         &[PathSeg::Field(nm.into())],
@@ -148,9 +173,9 @@ fn adaln_build(w: usize, n_out: usize, dt: DType, kind: u8) -> Graph {
     let ws = match kind {
         1 => (None, None, Some(lin(&m, "w", n_out, w, dt))),
         2 => (
-            Some(lin(&m, "w1", w, w, dt)),
-            Some(lin(&m, "w3", w, w, dt)),
-            Some(lin(&m, "w2", n_out, w, dt)),
+            Some(lin(&m, "w1", 6 * n_out, w, dt)),
+            Some(lin(&m, "w3", 6 * n_out, w, dt)),
+            Some(lin(&m, "w2", n_out, 6 * n_out, dt)),
         ),
         _ => (None, None, None),
     };
@@ -205,10 +230,14 @@ fn check_attn_rel(got: &[f32], want: &[f32], hd: usize, min_cos: f32, max_rel: f
 }
 
 fn cuda_run() -> Option<Settings> {
-    runs()
+    let run = runs()
         .into_iter()
         .find(|s| s.gpu() == Some(Cuda))
-        .filter(|_| picked() == Some(Cuda))
+        .filter(|_| picked() == Some(Cuda));
+    if run.is_none() {
+        eprintln!("skip: no CUDA device, plans only");
+    }
+    run
 }
 
 #[test]
@@ -366,7 +395,7 @@ fn swiglu_mxfp8_cuda_parity() {
     let Some((dev, mx8)) = mxfp8_dev(gpu.as_ref(), BF16_FORM) else {
         return;
     };
-    let (m_rows, k, n) = (256usize, 512usize, 256usize);
+    let (m_rows, k, n) = (193usize, 512usize, 256usize);
     let mk_graph = |dt: DType| {
         let m = Model::new(vec![Dim::bounded(Rows, 512)]);
         let w = lin(&m, "w", n, k, dt);
@@ -389,7 +418,7 @@ fn swiglu_mxfp8_cuda_parity() {
     );
     let want = interp_run(
         &mk_graph(DType::F32),
-        &[Tensor::f32(vec![n, k], wv.clone())],
+        &[mx_ref(mx8, &[n, k], &wv)],
         0,
         &[
             Tensor::f32(vec![m_rows, k], gv.clone()),
@@ -402,13 +431,7 @@ fn swiglu_mxfp8_cuda_parity() {
         pack_tensor(vec![m_rows, k], &uv, true),
     ];
     let got = run_mx8(plan, s, mx8, &[&wv], &ins);
-    check_close(
-        &as_f32(&got[0]),
-        want[0].floats().unwrap(),
-        0.995,
-        0.25,
-        "swiglu mxfp8",
-    );
+    check_out(&got, &want, 0, 0.995, 0.16, "swiglu mxfp8");
 }
 
 #[test]
@@ -435,10 +458,7 @@ fn flash_d512_cuda_parity() {
         );
         m.finish([(Role::Logits, &o)])
     };
-    for (bf16, form, dt, min_cos, max_rel) in [
-        (false, F32_FORM, DType::F32, 0.999_9, 0.01),
-        (true, BF16_FORM, DType::Bf16, 0.999_5, 0.06),
-    ] {
+    for (bf16, form, dt, min_cos, max_rel) in [(true, BF16_FORM, DType::Bf16, 0.999_5, 0.06)] {
         let dev = test_dev(gpu.as_ref(), form);
         let plan = lower_has(
             &mk_graph(dt),
@@ -500,25 +520,30 @@ fn packed_fp8_parity() {
         m.finish([(Role::Logits, &o)])
     };
     let bnd: Vec<u32> = (0..rows as u32)
-        .flat_map(|r| {
-            if r < 317 {
-                [0, 317]
-            } else {
-                [317, rows as u32]
-            }
+        .flat_map(|r| match r {
+            400 => [400, 400],
+            0..317 => [0, 317],
+            _ => [317, rows as u32],
         })
         .collect();
-    for (causal, bf16, form, dt) in [
-        (false, true, BF16_FORM, DType::Bf16),
-        (false, false, F32_FORM, DType::F32),
-        (true, true, BF16_FORM, DType::Bf16),
+    // FP8 needs the opt-in and never serves causal attention.
+    let fp8 = |s: &tessera_lower::Step| s.kernel.name().starts_with("flash_packed_d256_fp8");
+    let plain = test_dev(gpu.as_ref(), BF16_FORM);
+    for (causal, dev) in [(true, fp8_on(plain.clone())), (false, plain)] {
+        let at = [(Rows, rows as u64)];
+        let cp = lower(&mk_graph(DType::Bf16, causal), 0, &at, &dev).unwrap();
+        assert!(!cp.steps.iter().any(fp8), "FP8 attention, causal={causal}");
+    }
+    for (bf16, form, dt) in [
+        (true, BF16_FORM, DType::Bf16),
+        (false, F32_FORM, DType::F32),
     ] {
-        let dev = test_dev(gpu.as_ref(), form);
-        if dev.platform.mxfp8_tile().is_none() {
+        let dev = fp8_on(test_dev(gpu.as_ref(), form));
+        if !mx_tiles(&dev) {
             return;
         }
         let plan = lower_has(
-            &mk_graph(dt, causal),
+            &mk_graph(dt, false),
             &[(Rows, rows as u64)],
             &dev,
             "flash_packed_d256_fp8",
@@ -526,14 +551,18 @@ fn packed_fp8_parity() {
         let Some(s) = &gpu else { continue };
         let mut rng = Rng(0xF825_6001);
         let len = rows * heads * hd;
-        let (qv, kv, mut vv) = (rng.vec(len, 0.9), rng.vec(len, 0.9), rng.vec(len, 0.9));
+        let (mut qv, kv, mut vv) = (rng.vec(len, 0.9), rng.vec(len, 0.9), rng.vec(len, 0.9));
         for v in &mut vv[(64 * heads * hd)..(128 * heads * hd)] {
+            *v *= 8.0;
+        }
+        // Peaky rows push small P values below the E4M3 range.
+        for v in &mut qv[(128 * heads * hd)..(192 * heads * hd)] {
             *v *= 8.0;
         }
         let sh = vec![rows, heads, hd];
         let bt = Tensor::u32(vec![rows, 2], bnd.clone());
         let want = interp_run(
-            &mk_graph(DType::F32, causal),
+            &mk_graph(DType::F32, false),
             &[],
             0,
             &[
@@ -558,8 +587,8 @@ fn packed_fp8_parity() {
             &as_f32(&got[0]),
             want[0].floats().unwrap(),
             hd,
-            0.999,
-            0.22,
+            0.997,
+            0.6,
             "packed_fp8",
         );
     }
@@ -664,11 +693,12 @@ fn cuda_group_norm_parity() {
 #[test]
 fn dual_swiglu_mxfp8_parity() {
     let gpu = cuda_run();
-    let (k_in, n_ffn, n_out) = (512usize, 512usize, 256usize);
+    // Odd `k_in / 256` and two width-12 swizzle groups.
+    let (k_in, n_ffn, n_out) = (768usize, 1536usize, 256usize);
     for (rows, bf16, form, dt) in [
-        (192usize, true, BF16_FORM, DType::Bf16),
+        (193usize, true, BF16_FORM, DType::Bf16),
         (256, true, BF16_FORM, DType::Bf16),
-        (192, false, F32_FORM, DType::F32),
+        (193, false, F32_FORM, DType::F32),
     ] {
         let Some((dev, mx8)) = mxfp8_dev(gpu.as_ref(), form) else {
             return;
@@ -706,9 +736,9 @@ fn dual_swiglu_mxfp8_parity() {
         let want = interp_run(
             &mk(DType::F32),
             &[
-                Tensor::f32(vec![n_ffn, k_in], w1v.clone()),
-                Tensor::f32(vec![n_ffn, k_in], w3v.clone()),
-                Tensor::f32(vec![n_out, n_ffn], w2v.clone()),
+                mx_ref(mx8, &[n_ffn, k_in], &w1v),
+                mx_ref(mx8, &[n_ffn, k_in], &w3v),
+                mx_ref(mx8, &[n_out, n_ffn], &w2v),
             ],
             0,
             &[Tensor::f32(vec![rows, k_in], xv.clone())],
@@ -721,13 +751,7 @@ fn dual_swiglu_mxfp8_parity() {
             &[&w1v, &w3v, &w2v],
             &[pack_tensor(vec![rows, k_in], &xv, bf16)],
         );
-        check_close(
-            &as_f32(&got[0]),
-            want[0].floats().unwrap(),
-            0.996,
-            0.38,
-            "dual_swiglu",
-        );
+        check_out(&got, &want, 0, 0.996, 0.25, "dual_swiglu");
     }
 }
 
@@ -737,7 +761,7 @@ fn adaln_mxfp8_mm_parity() {
     let Some((dev, mx8)) = mxfp8_dev(gpu.as_ref(), BF16_FORM) else {
         return;
     };
-    let (rows, w, n_out) = (193usize, 512usize, 256usize);
+    let (rows, w, n_out) = (193usize, 4608usize, 256usize);
     let mk_pre = |dt: DType| {
         let m = Model::new(vec![Dim::bounded(Rows, 256)]);
         let wo = lin(&m, "w", n_out, w, dt);
@@ -782,16 +806,17 @@ fn adaln_mxfp8_mm_parity() {
     );
     let Some(s) = &gpu else { return };
     let mut rng = Rng(0xAD88_2026);
-    let (xv, bv, wpv, wnv, m4v, wv, sv, w1v, w3v) = (
+    let (xv, bv, wpv, wnv, m4v, wv, sv, w1v, w3v, w2v) = (
         rng.vec(rows * w, 0.7),
         rng.vec(rows * w, 0.7),
         rng.vec(w, 0.7),
         rng.vec(w, 0.7),
         rng.vec(4 * w, 0.7),
-        rng.vec(n_out * w, 0.25),
+        rng.vec(n_out * w, 0.1),
         rng.vec(w, 0.7),
-        rng.vec(w * w, 0.2),
-        rng.vec(w * w, 0.2),
+        rng.vec(6 * n_out * w, 0.1),
+        rng.vec(6 * n_out * w, 0.1),
+        rng.vec(6 * n_out * n_out, 0.2),
     );
     let f_ins = [
         pt(&[rows, w], &xv, false),
@@ -808,20 +833,20 @@ fn adaln_mxfp8_mm_parity() {
         pt(&[1, 4 * w], &m4v, true),
     ];
     for (plan, kind, ws, max_r, tag) in [
-        (plan_mm, 1u8, vec![(&wv, vec![n_out, w])], 0.28, "adaln_mm"),
+        (plan_mm, 1u8, vec![(&wv, vec![n_out, w])], 0.16, "adaln_mm"),
         (
             plan_mlp,
             2u8,
             vec![
-                (&w1v, vec![w, w]),
-                (&w3v, vec![w, w]),
-                (&wv, vec![n_out, w]),
+                (&w1v, vec![6 * n_out, w]),
+                (&w3v, vec![6 * n_out, w]),
+                (&w2v, vec![n_out, 6 * n_out]),
             ],
-            0.42,
+            0.32,
             "adaln_mlp",
         ),
     ] {
-        let wt: Vec<_> = ws.iter().map(|(v, sh)| pt(sh, v, false)).collect();
+        let wt: Vec<_> = ws.iter().map(|(v, sh)| mx_ref(mx8, sh, v)).collect();
         let want = interp_run(&adaln_build(w, n_out, DType::F32, kind), &wt, 0, &f_ins).unwrap();
         let w_refs: Vec<&[f32]> = ws.iter().map(|(v, _)| v.as_slice()).collect();
         let got = run_mx8(plan, s, mx8, &w_refs, &b_ins);
@@ -830,7 +855,7 @@ fn adaln_mxfp8_mm_parity() {
     }
     let want_pre = interp_run(
         &mk_pre(DType::F32),
-        &[pt(&[n_out, w], &wv, false)],
+        &[mx_ref(mx8, &[n_out, w], &wv)],
         0,
         &[f_ins[0].clone(), f_ins[3].clone(), pt(&[w], &sv, false)],
     )
@@ -842,7 +867,7 @@ fn adaln_mxfp8_mm_parity() {
         &[&wv],
         &[b_ins[0].clone(), b_ins[3].clone(), pt(&[w], &sv, true)],
     );
-    check_out(&got_pre, &want_pre, 0, 0.996, 0.28, "adaln_pre_mm");
+    check_out(&got_pre, &want_pre, 0, 0.996, 0.16, "adaln_pre_mm");
 }
 
 #[test]
@@ -850,7 +875,7 @@ fn qkv_mrope_fp8_parity() {
     let gpu = cuda_run();
     let (rows, heads, hd, n_out) = (389usize, 12usize, 256usize, 1536usize);
     let h = heads * hd;
-    let mk_graph = |dt: DType, causal: bool, with_o: bool| {
+    let mk_graph = |dt: DType, with_o: bool| {
         let m = Model::new(vec![Dim::bounded(Rows, 512)]);
         let wo = with_o.then(|| lin(&m, "o", n_out, h, dt));
         let p_pos = |c: u64| Port {
@@ -879,7 +904,7 @@ fn qkv_mrope_fp8_parity() {
             .rms_norm(&Norm::of(wk), 1e-5)
             .mrope(&coords, 5_000_000.0, [88, 20, 20], true);
         let v = qkv.slice(1, (2 * h) as u64, h as u64).reshape(sh);
-        let o = m.attend_packed(causal, 1.0 / (hd as f32).sqrt(), [&q, &k, &v], &bounds);
+        let o = m.attend_packed(false, 1.0 / (hd as f32).sqrt(), [&q, &k, &v], &bounds);
         let out = match wo {
             Some(wo) => o.reshape(vec![Rows.into(), (h as u64).into()]).matmul(&wo),
             None => o,
@@ -890,12 +915,10 @@ fn qkv_mrope_fp8_parity() {
         .flat_map(|r| [r, 65536 + r * 3, 65536 + r * 5])
         .collect();
     let bnd: Vec<u32> = (0..rows as u32)
-        .flat_map(|r| {
-            if r < 173 {
-                [0, 173]
-            } else {
-                [173, rows as u32]
-            }
+        .flat_map(|r| match r {
+            200 => [200, 200],
+            0..173 => [0, 173],
+            _ => [173, rows as u32],
         })
         .collect();
     let mut rng = Rng(0x9F80_2026);
@@ -922,23 +945,22 @@ fn qkv_mrope_fp8_parity() {
         ]
     };
     let f_ins = mk_ins(false);
-    for (causal, bf16, form, dt) in [
-        (false, true, BF16_FORM, DType::Bf16),
-        (false, false, F32_FORM, DType::F32),
-        (true, true, BF16_FORM, DType::Bf16),
+    for (bf16, form, dt) in [
+        (true, BF16_FORM, DType::Bf16),
+        (false, F32_FORM, DType::F32),
     ] {
-        let dev = test_dev(gpu.as_ref(), form);
-        if dev.platform.mxfp8_tile().is_none() {
+        let dev = fp8_on(test_dev(gpu.as_ref(), form));
+        if !mx_tiles(&dev) {
             return;
         }
         let plan = lower_has(
-            &mk_graph(dt, causal, false),
+            &mk_graph(dt, false),
             &[(Rows, rows as u64)],
             &dev,
             "flash_packed_d256_fp8_qkv_prep",
         );
         let Some(s) = &gpu else { continue };
-        let want = interp_run(&mk_graph(DType::F32, causal, false), &[], 0, &f_ins).unwrap();
+        let want = interp_run(&mk_graph(DType::F32, false), &[], 0, &f_ins).unwrap();
         let got = run_gpu(plan, s, &mk_ins(bf16));
         check_attn_rel(
             &as_f32(&got[0]),
@@ -952,29 +974,17 @@ fn qkv_mrope_fp8_parity() {
     let Some((dev_o, mx8)) = mxfp8_dev(gpu.as_ref(), BF16_FORM) else {
         return;
     };
-    let b_ins = mk_ins(true);
-    for causal in [false, true] {
-        let plan = lower_has(
-            &mk_graph(DType::Bf16, causal, true),
-            &[(Rows, rows as u64)],
-            &dev_o,
-            "flash_packed_d256_fp8_xpre",
-        );
-        assert!(
-            !plan
-                .steps
-                .iter()
-                .any(|s| s.kernel.name() == "cuda_mm_mxfp8_prep")
-        );
-        let Some(s) = &gpu else { continue };
-        let want = interp_run(
-            &mk_graph(DType::F32, causal, true),
-            &[pt(&[n_out, h], &wov, false)],
-            0,
-            &f_ins,
-        )
-        .unwrap();
-        let got = run_mx8(plan, s, mx8, &[&wov], &b_ins);
-        check_out(&got, &want, 0, 0.997, 0.70, "qkv_fp8_o");
-    }
+    let plan = lower_has(
+        &mk_graph(DType::Bf16, true),
+        &[(Rows, rows as u64)],
+        &fp8_on(dev_o),
+        "flash_packed_d256_fp8_xpre",
+    );
+    let prep = |s: &tessera_lower::Step| s.kernel.name() == "cuda_mm_mxfp8_prep";
+    assert!(!plan.steps.iter().any(prep));
+    let Some(s) = &gpu else { return };
+    let wo = [mx_ref(mx8, &[n_out, h], &wov)];
+    let want = interp_run(&mk_graph(DType::F32, true), &wo, 0, &f_ins).unwrap();
+    let got = run_mx8(plan, s, mx8, &[&wov], &mk_ins(true));
+    check_out(&got, &want, 0, 0.997, 0.65, "qkv_fp8_o");
 }

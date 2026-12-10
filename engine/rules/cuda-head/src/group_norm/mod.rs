@@ -63,6 +63,7 @@ fn tile_count(pixels: usize) -> usize {
     )),
     shared,
     unproven,
+    pdl,
 )]
 struct GroupNormStats {
     seqs: usize,
@@ -139,6 +140,7 @@ fn stats_load(k: &GroupNormStats, _: usize) -> Option<Load> {
         self.flags,
     )),
     unproven,
+    pdl,
 )]
 struct GroupNormApply {
     seqs: usize,

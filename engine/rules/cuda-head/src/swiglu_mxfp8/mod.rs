@@ -50,6 +50,7 @@ fn prep_grid(m: usize, k: usize) -> (usize, usize) {
     load_key = load_key((self.m, self.k, self.g_bf16, self.u_bf16, self.evict, self.min_blocks)),
     shared,
     unproven,
+    pdl,
 )]
 struct CudaSwigluMxfp8Prep {
     m: usize,

@@ -31,9 +31,10 @@ tessera_device::device_module!(
 );
 tessera_device::device_module!(qkv_prep_source = Cuda("packed_d256_fp8.qkv_prep.kernel", QKV_SRC));
 
+// FP8 attention is opt-in. BF16 packed attention stays the default.
 tessera_registry::knob_table! {
     kernel "flash_packed_d256_fp8" as Fp8Tune;
-    enable = 1, knob 0..=1;
+    enable = 0, knob 0..=1;
 }
 
 fn kv_pack_bytes(m: usize, kv_heads: usize) -> usize {
@@ -94,6 +95,7 @@ fn qkv_pack_f32s(m: usize, heads: usize, kv_heads: usize) -> usize {
         ],
     )),
     unproven,
+    pdl,
 )]
 struct PackedD256Fp8QkvPrep {
     m: usize,
@@ -212,6 +214,7 @@ impl PackedD256Fp8QkvPrep {
     load_key = load_key((self.m, self.kv_heads, self.x_bf16)),
     shared,
     unproven,
+    pdl,
 )]
 struct PackedD256Fp8Prep {
     m: usize,
@@ -301,6 +304,7 @@ fn prep_load(k: &PackedD256Fp8Prep, _: usize) -> Option<Load> {
         self.out_xpre,
     )),
     unproven,
+    pdl,
 )]
 struct PackedD256Fp8 {
     attn: Attn,
@@ -511,7 +515,9 @@ fn build_attn_drafts(
     let site: sites::Attend = tree.site(attn_t)?;
     let bounds = site.packed?;
     let a = site.sizes;
+    // FP8 numerics only for bidirectional packed attention.
     if a.width != 256
+        || a.mask.causal()
         || a.queries == 0
         || a.queries != a.seen()
         || a.kv_heads == 0
@@ -545,6 +551,7 @@ fn build_attn_drafts(
     } else {
         site.out()
     };
+    let mut drafts = Vec::with_capacity(4);
     if let Some(qkv_prep) = match_fused_qkv_prep(tree, attn_t, &site, x_bf16) {
         let attn = Draft::new(
             PackedD256Fp8 {
@@ -560,7 +567,7 @@ fn build_attn_drafts(
             [Read::Draft(0), Read::Node(bounds)],
             out_len,
         );
-        return Some((site, vec![qkv_prep, attn]));
+        drafts.extend([qkv_prep.choice(0), attn.choice(0)]);
     }
     let qw = a.heads * 256;
     let kvw = a.kv_heads * 256;
@@ -570,6 +577,10 @@ fn build_attn_drafts(
         crate::peel_row_slice(tree, site.k, a.queries, kvw, 8).unwrap_or((site.k, kvw, 0));
     let (v, vs, vo) =
         crate::peel_row_slice(tree, site.v, a.queries, kvw, 8).unwrap_or((site.v, kvw, 0));
+    // Split prep hangs unless rows fill whole key tiles.
+    if !a.queries.is_multiple_of(BK) {
+        return (!drafts.is_empty()).then_some((site, drafts));
+    }
     let prep = Draft::new(
         PackedD256Fp8Prep {
             m: a.queries,
@@ -597,7 +608,8 @@ fn build_attn_drafts(
         [Read::Node(q), Read::Draft(0), Read::Node(bounds)],
         out_len,
     );
-    Some((site, vec![prep, attn]))
+    drafts.extend([prep.choice(1), attn.choice(1)]);
+    Some((site, drafts))
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -652,11 +664,20 @@ fn propose_o(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if b.m < knobs.min_rows_128 {
         return None;
     }
-    let (attn_site, mut drafts) = build_attn_drafts(tree, site.attn_t, true)?;
+    let (attn_site, ways) = build_attn_drafts(tree, site.attn_t, true)?;
     if attn_site.sizes.queries != b.m || attn_site.sizes.heads * 256 != b.k {
         return None;
     }
-    crate::push_mxfp8_mm_drafts(&mut drafts, 1, b, &epi, &knobs)?;
+    // Each way is a prep and an attention draft.
+    let mut drafts = Vec::with_capacity(2 * ways.len());
+    for way in ways.chunks(2) {
+        let mut part = way.to_vec();
+        crate::push_mxfp8_mm_drafts(&mut part, 1, b, &epi, &knobs)?;
+        for d in &mut part {
+            d.choice = way[0].choice;
+        }
+        drafts.extend(part);
+    }
     Some(drafts)
 }
 

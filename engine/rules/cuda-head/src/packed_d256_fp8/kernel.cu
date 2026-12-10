@@ -77,6 +77,17 @@ TESSERA_FN u32 fp8_pack4(float a, float b, float c, float d) {
     return fp8_e4m3x2(a, b) | (fp8_e4m3x2(c, d) << 16u);
 }
 
+// Sum of the two E4M3 values the MMA reads.
+TESSERA_FN float fp8_e4m3x2_sum(u32 e) {
+    u32 h;
+    float lo, hi;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h) : "h"(u16(e)));
+    asm("{.reg .b16 h_lo, h_hi; mov.b32 {h_lo, h_hi}, %2; cvt.f32.f16 %0, h_lo; cvt.f32.f16 %1, h_hi;}"
+        : "=f"(lo), "=f"(hi)
+        : "r"(h));
+    return lo + hi;
+}
+
 template <u16 AA, u16 BB>
 TESSERA_FN void fp8_mma_mx8(float d[4], const u32 a[4], const u32 b[2], u32 sa, u32 sb) {
     const u16 aa = AA, bb = BB, z = 0u;
@@ -719,10 +730,10 @@ extern "C" __global__ __launch_bounds__(FP8_THREADS, 2) void fa2_packed_d256_fp8
                 float p1 = fp8_exp2(sc[nt][1] - ms0);
                 float p2 = fp8_exp2(sc[nt][2] - ms1);
                 float p3 = fp8_exp2(sc[nt][3] - ms1);
-                rs0 += p0 + p1;
-                rs1 += p2 + p3;
                 u32 e0 = fp8_e4m3x2(p0 * 256.0f, p1 * 256.0f);
                 u32 e1 = fp8_e4m3x2(p2 * 256.0f, p3 * 256.0f);
+                rs0 += fp8_e4m3x2_sum(e0);
+                rs1 += fp8_e4m3x2_sum(e1);
                 if (!hi_half) { lo0 = e0; lo1 = e1; }
                 else { lo0 |= e0 << 16u; lo1 |= e1 << 16u; }
             };
@@ -734,8 +745,9 @@ extern "C" __global__ __launch_bounds__(FP8_THREADS, 2) void fa2_packed_d256_fp8
             pack_nt(5u, pa10, pa11, true);
             pack_nt(6u, pa12, pa13, false);
             pack_nt(7u, pa12, pa13, true);
-            l_sum0 = fmaf(l_sum0, a0, fp8_row_sum4(rs0));
-            l_sum1 = fmaf(l_sum1, a1, fp8_row_sum4(rs1));
+            // Row sums match the P codes, at the P scale.
+            l_sum0 = fmaf(l_sum0, a0, fp8_row_sum4(rs0) * (1.0f / 256.0f));
+            l_sum1 = fmaf(l_sum1, a1, fp8_row_sum4(rs1) * (1.0f / 256.0f));
             m_max0 = nm0;
             m_max1 = nm1;
         }

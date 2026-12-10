@@ -17,11 +17,7 @@ constexpr u32 D512_SLICE = 128u;
 constexpr float D512_NEG_INF = -1e30f;
 constexpr float D512_LOG2E = 1.4426950408889634f;
 
-#ifdef D512_X_BF16
 using D512In = u16;
-#else
-using D512In = float;
-#endif
 #ifdef D512_Y_BF16
 using D512Out = u16;
 #else
@@ -39,19 +35,11 @@ TESSERA_FN u32 d512_swiz(u32 row, u32 col_in_128) {
 }
 
 TESSERA_FN u32 d512_pack2(float lo, float hi) {
-#ifdef D512_X_BF16
     return mma::f32x2_to_bf16x2(lo, hi);
-#else
-    return prim::to_fp16x2(lo, hi);
-#endif
 }
 
 TESSERA_FN void d512_mma(float d[4], const u32 a[4], const u32 b[2]) {
-#ifdef D512_X_BF16
     mma::mma_staged_m16n8k16(d, a, b);
-#else
-    mma::mma_m16n8k16(d, a, b);
-#endif
 }
 
 TESSERA_FN void d512_store_pair(D512Out* p, float a, float b) {
@@ -91,7 +79,7 @@ TESSERA_FN void d512_cp_wait1() {
 #endif
 }
 
-// Issues async (BF16) or direct (F32->F16) stage of `[BK=16, 512]`.
+// Issues an async BF16 stage of `[BK=16, 512]`.
 TESSERA_FN void d512_issue_kv(
     u16 (*dst)[D512_HD],
     const D512In* src,
@@ -100,7 +88,6 @@ TESSERA_FN void d512_issue_kv(
     u32 kv_heads,
     u32 hkv,
     u32 tid) {
-#ifdef D512_X_BF16
     // 16 rows x 64 bf16x8 chunks, 2 per thread.
 #pragma unroll
     for (u32 it = 0u; it < 2u; it++) {
@@ -114,26 +101,6 @@ TESSERA_FN void d512_issue_kv(
         d512_cp16(&dst[r][(dc << 7u) + d512_swiz(r, c128)], gp, (kr < k_len) ? 16u : 0u);
     }
     d512_cp_commit();
-#else
-    // 16 rows x 128 f32x4 chunks, 4 per thread.
-#pragma unroll
-    for (u32 it = 0u; it < 4u; it++) {
-        u32 idx = tid + it * D512_THREADS;
-        u32 r = idx >> 7u;
-        u32 col = (idx & 127u) << 2u;
-        u32 kr = k0 + r;
-        u32 p0 = 0u, p1 = 0u;
-        if (kr < k_len) {
-            float4 v = *reinterpret_cast<const float4*>(
-                src + (u64(kr) * kv_heads + hkv) * D512_HD + col);
-            p0 = prim::to_fp16x2(v.x, v.y);
-            p1 = prim::to_fp16x2(v.z, v.w);
-        }
-        u32 dc = col >> 7u;
-        u32 c128 = col & 127u;
-        *reinterpret_cast<uint2*>(&dst[r][(dc << 7u) + d512_swiz(r, c128)]) = make_uint2(p0, p1);
-    }
-#endif
 }
 
 }  // namespace
@@ -184,7 +151,6 @@ extern "C" __global__ __launch_bounds__(D512_THREADS, 1) void cuda_flash_d512_k(
         u32 p0 = 0u, p1 = 0u;
         if (qr < q_len) {
             const D512In* qp = q_seq + (u64(qr) * heads + hq) * D512_HD + col;
-#ifdef D512_X_BF16
             uint2 h = *reinterpret_cast<const uint2*>(qp);
             p0 = d512_pack2(
                 __uint_as_float(h.x << 16u) * sc_l2,
@@ -192,11 +158,6 @@ extern "C" __global__ __launch_bounds__(D512_THREADS, 1) void cuda_flash_d512_k(
             p1 = d512_pack2(
                 __uint_as_float(h.y << 16u) * sc_l2,
                 __uint_as_float(h.y & 0xFFFF0000u) * sc_l2);
-#else
-            float4 vf = *reinterpret_cast<const float4*>(qp);
-            p0 = d512_pack2(vf.x * sc_l2, vf.y * sc_l2);
-            p1 = d512_pack2(vf.z * sc_l2, vf.w * sc_l2);
-#endif
         }
         u32 dc = col >> 7u;
         u32 c128 = col & 127u;
@@ -204,9 +165,7 @@ extern "C" __global__ __launch_bounds__(D512_THREADS, 1) void cuda_flash_d512_k(
     }
     if (k_len > 0u) {
         d512_issue_kv(s_k, k_seq, 0u, k_len, kv_heads, hkv, tid);
-#ifdef D512_X_BF16
         d512_cp_wait0();
-#endif
     }
     prim::block_sync();
 
@@ -224,9 +183,7 @@ extern "C" __global__ __launch_bounds__(D512_THREADS, 1) void cuda_flash_d512_k(
 
     for (u32 k0 = 0u; k0 < k_len; k0 += D512_BK) {
         bool has_next = (k0 + D512_BK) < k_len;
-#ifdef D512_X_BF16
         d512_issue_kv(s_v, v_seq, k0, k_len, kv_heads, hkv, tid);
-#endif
         // Split-K Q @ K^T across four wd warps.
         float sc[2][4] = {};
 #pragma unroll
@@ -261,13 +218,9 @@ extern "C" __global__ __launch_bounds__(D512_THREADS, 1) void cuda_flash_d512_k(
             }
         }
         prim::block_sync();
-#ifdef D512_X_BF16
         if (has_next) {
             d512_issue_kv(s_k, k_seq, k0 + D512_BK, k_len, kv_heads, hkv, tid);
         }
-#else
-        d512_issue_kv(s_v, v_seq, k0, k_len, kv_heads, hkv, tid);
-#endif
 
         // Online Softmax overlapped with async V(cur) and K(next).
         float rmax0 = D512_NEG_INF, rmax1 = D512_NEG_INF;
@@ -332,10 +285,8 @@ extern "C" __global__ __launch_bounds__(D512_THREADS, 1) void cuda_flash_d512_k(
         pf[2] = d512_pack2(p10, p11);
         pf[3] = d512_pack2(p12, p13);
 
-#ifdef D512_X_BF16
         if (has_next) d512_cp_wait1();
         else d512_cp_wait0();
-#endif
         prim::block_sync();
 
         // P @ V: each wd warp accumulates its 128 output cols.
@@ -347,13 +298,7 @@ extern "C" __global__ __launch_bounds__(D512_THREADS, 1) void cuda_flash_d512_k(
             d512_mma(o_acc[dp * 2u], pf, vb);
             d512_mma(o_acc[dp * 2u + 1u], pf, vb + 2);
         }
-#ifdef D512_X_BF16
         if (has_next) d512_cp_wait0();
-#else
-        if (has_next) {
-            d512_issue_kv(s_k, k_seq, k0 + D512_BK, k_len, kv_heads, hkv, tid);
-        }
-#endif
         prim::block_sync();
     }
 

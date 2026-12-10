@@ -602,6 +602,11 @@ TESSERA_FN void ldmatrix_x4_trans(u32 d[4], const void* smem) { ldmatrix_n<4u, t
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 TESSERA_FN u32 mx_scale(float amax, float& inv) {
+    // Inf or NaN blocks take the NaN scale byte.
+    if ((__float_as_uint(amax) & 0x7FFFFFFFu) >= 0x7F800000u) {
+        inv = 1.0f;
+        return 0xFFu;
+    }
     u32 u = __float_as_uint(__fmul_rn(amax, 0.002232142857f));
     int e = int(u >> 23u) - 127 + ((u & 0x7FFFFFu) != 0u ? 1 : 0);
     if (amax == 0.0f) e = 0;

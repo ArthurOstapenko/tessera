@@ -160,29 +160,14 @@ extern "C" __global__ __launch_bounds__(QNR_THREADS, QNR_MIN_BLK) void cuda_qkv_
                 axis = 2u; sec_pair = pair - s0 - s1; denom = 2u * s2;
             }
         }
-        double pos = double(coords[u64(row) * u64(axes) + u64(axis)]);
-        u64 tbits = static_cast<u64>(__double_as_longlong(double(theta)));
-        int texp = int((tbits >> 52u) & 0x7FFu) - 1023;
-        double tm = __longlong_as_double(
-            static_cast<long long>((tbits & 0x000FFFFFFFFFFFFFull) | 0x3FF0000000000000ull));
-        double tu = (tm - 1.0) / (tm + 1.0);
-        double tu2 = tu * tu;
-        double ln_m = 2.0 * tu
-            * (1.0 + tu2 * (1.0 / 3.0 + tu2 * (1.0 / 5.0 + tu2 * (1.0 / 7.0 + tu2 * (1.0 / 9.0 + tu2 / 11.0)))));
-        double lg_theta = double(texp) + ln_m * 1.4426950408889634074;
-        double earg = -lg_theta * (double(2u * sec_pair) / double(denom));
-        double ek_f = floor(earg);
-        int ek = int(ek_f);
-        double ez = (earg - ek_f) * 0.69314718055994530942;
-        double em = 1.0 + ez * (1.0 + ez * (0.5 + ez * (1.0 / 6.0 + ez * (1.0 / 24.0
-            + ez * (1.0 / 120.0 + ez * (1.0 / 720.0 + ez * (1.0 / 5040.0 + ez / 40320.0)))))));
-        double epow = __longlong_as_double(static_cast<long long>(ek + 1023) << 52);
-        double inv_f = em * epow;
-        double angle = pos * inv_f;
+        // Same f32 math as the interpreter's MRoPE angle.
+        float pos = (axis < axes) ? float(coords[u64(row) * u64(axes) + u64(axis)]) : 0.0f;
+        float inv_f = powf(theta, -float(2u * sec_pair) / float(denom));
+        // Reduce in f64 so the fast intrinsics stay accurate.
+        double angle = double(pos * inv_f);
         double turns = rint(angle * 0.15915494309189533577);
         float red = float(angle - turns * 6.28318530717958647692);
-        sm_cos[pair] = __cosf(red);
-        sm_sin[pair] = __sinf(red);
+        __sincosf(red, &sm_sin[pair], &sm_cos[pair]);
     }
     prim::block_sync();
 

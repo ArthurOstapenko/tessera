@@ -11,7 +11,7 @@ use tessera_lower::{
 };
 
 const SRC: &str = include_str!("kernel.cu");
-const SMEM_BYTES: usize = 37_936;
+const SMEM_BYTES: usize = 37_968;
 
 tessera_device::device_module!(
     dual_swiglu_source,
@@ -38,6 +38,7 @@ tessera_device::device_module!(
     load_key = load_key((self.m, self.n_ffn, self.k_in, self.form.name(), self.min_blocks)),
     shared,
     unproven,
+    pdl,
 )]
 struct CudaDualSwigluMxfp8 {
     m: usize,

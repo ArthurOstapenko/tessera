@@ -230,6 +230,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         near.cin,
         cout,
         near.taps,
+        near.pixels * near.taps,
         rows.div_ceil(rpb),
     ] {
         u32::try_from(v).ok()?;

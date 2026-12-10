@@ -79,6 +79,7 @@ fn bytes_of(bf16: bool) -> usize {
         self.flags(),
     )),
     unproven,
+    pdl,
 )]
 struct AdalnNorm {
     mode: Mode,
@@ -500,6 +501,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             let b_bf16 = is_bf16(tree.node(post.branch).form)?;
             let wpost_bf16 = is_bf16(tree.node(post.w_post).form)?;
             let save_sum = tree.root(pre.x)
+                || tree.outputs.iter().any(|(o, _)| *o == pre.x)
                 || tree
                     .readers_of(pre.x)
                     .into_iter()
@@ -638,6 +640,7 @@ cuda_rule!("cuda_adaln_norm", propose);
         self.flags(),
     )),
     unproven,
+    pdl,
 )]
 struct AdalnMxfp8Prep {
     fused: bool,

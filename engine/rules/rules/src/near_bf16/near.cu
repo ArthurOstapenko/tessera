@@ -35,9 +35,11 @@ extern "C" __global__ __launch_bounds__(MM_NEAR_THREADS, MM_NEAR_BLK) void tesse
     __shared__ near_smem sm;
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, wm = warp >> 1u;
     u32 nb = (n + 127u) >> 7u, mb = (m + 127u) >> 7u;
-    if (blockIdx.x >= nb || blockIdx.y >= mb) return;
-    u32 bx = blockIdx.x, by = blockIdx.y;
-    matmul::swizzle(nb, mb, blockIdx.x, blockIdx.y, bx, by, u32(MM_NEAR_SWIZZLE));
+    // The linear block id keeps the swizzle launch order.
+    u64 lin = u64(blockIdx.y) * u64(gridDim.x) + u64(blockIdx.x);
+    if (lin >= u64(nb) * u64(mb)) return;
+    u32 bx = 0u, by = 0u;
+    matmul::swizzle(nb, mb, u32(lin % nb), u32(lin / nb), bx, by, u32(MM_NEAR_SWIZZLE));
     u32 n0 = bx << 7u, r0 = by << 7u, m_base = wm << 5u, n_base = (warp & 1u) << 6u;
     u32 steps = (k + 31u) >> 5u, c_steps = cin >> 5u, tr = tid >> 2u, tc = tid & 3u, tsw = matmul::swiz<16u>(tr, tc);
     u32 okm = u32(n0 + tr < n) | (u32(n0 + tr + 64u < n) << 1u) | (u32(r0 + tr < m) << 2u) | (u32(r0 + tr + 64u < m) << 3u);

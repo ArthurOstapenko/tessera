@@ -58,6 +58,7 @@ fn bytes_of(bf16: bool) -> usize {
         [self.theta.to_bits(), self.eps_q.to_bits(), self.eps_k.to_bits(), self.flags()],
     )),
     unproven,
+    pdl,
 )]
 struct QkvNormMrope {
     positions: usize,

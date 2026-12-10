@@ -22,9 +22,8 @@ pub(crate) fn alloc_buf<D: Device>(
         _ => DeviceBuffer::alloc(ctx, bytes)?,
     }
     .with_fence(Arc::clone(fence));
-    if holds != Holds::Weights {
-        buffer.zero()?;
-    }
+    // Weight arenas hold gaps and slots no load writes.
+    buffer.zero()?;
     Ok(buffer)
 }
 

@@ -29,7 +29,7 @@ constexpr u32 QP_INTERLEAVED = 1u << 3u;
 
 union alignas(16) QpSmem {
     struct {
-        double inv_f[128];
+        float inv_f[128];
         u8 axis[128];
     } r;
     u32 v2[QP_BK][128];
@@ -96,25 +96,9 @@ TESSERA_FN uint4 qp_ld8_bf16(const void* p, u64 idx8, bool bf16) {
         mma::f32x2_to_bf16x2(hi.z, hi.w));
 }
 
-TESSERA_FN double qp_inv_freq(u32 sec_pair, u32 denom, float theta) {
-    u64 tbits = static_cast<u64>(__double_as_longlong(double(theta)));
-    int texp = int((tbits >> 52u) & 0x7FFu) - 1023;
-    double tm = __longlong_as_double(
-        static_cast<long long>((tbits & 0x000FFFFFFFFFFFFFull) | 0x3FF0000000000000ull));
-    double tu = (tm - 1.0) / (tm + 1.0);
-    double tu2 = tu * tu;
-    double ln_m = 2.0 * tu
-        * (1.0 + tu2 * (1.0 / 3.0 + tu2 * (1.0 / 5.0 + tu2 * (1.0 / 7.0
-            + tu2 * (1.0 / 9.0 + tu2 / 11.0)))));
-    double lg_theta = double(texp) + ln_m * 1.4426950408889634074;
-    double earg = -lg_theta * (double(2u * sec_pair) / double(denom));
-    double ek_f = floor(earg);
-    int ek = int(ek_f);
-    double ez = (earg - ek_f) * 0.69314718055994530942;
-    double em = 1.0 + ez * (1.0 + ez * (0.5 + ez * (1.0 / 6.0 + ez * (1.0 / 24.0
-        + ez * (1.0 / 120.0 + ez * (1.0 / 720.0 + ez * (1.0 / 5040.0 + ez / 40320.0)))))));
-    double epow = __longlong_as_double(static_cast<long long>(ek + 1023) << 52);
-    return em * epow;
+// Same f32 math as the interpreter's MRoPE angle.
+TESSERA_FN float qp_inv_freq(u32 sec_pair, u32 denom, float theta) {
+    return powf(theta, -float(2u * sec_pair) / float(denom));
 }
 
 TESSERA_FN void qp_norm_rot_quant(
@@ -275,7 +259,7 @@ extern "C" __global__ __launch_bounds__(QP_THREADS, 3) void fa2_qkv_mrope_fp8_pr
         wka = qp_ld4(w_k, u64(lane), wk_bf16, false);
         wkb = qp_ld4(w_k, 32ull + u64(lane), wk_bf16, false);
     }
-    double inf[4];
+    float inf[4];
     u32 ax_pack = 0u;
 #pragma unroll
     for (u32 j = 0u; j < 4u; j++) {
@@ -315,11 +299,10 @@ extern "C" __global__ __launch_bounds__(QP_THREADS, 3) void fa2_qkv_mrope_fp8_pr
 #pragma unroll
         for (u32 j = 0u; j < 4u; j++) {
             u32 ax = (ax_pack >> (j << 2u)) & 3u;
-            double pos = double((ax == 0u) ? p0 : ((ax == 1u) ? p1 : p2));
-            double angle = pos * inf[j];
+            float pos = float((ax == 0u) ? p0 : ((ax == 1u) ? p1 : p2));
+            double angle = double(pos * inf[j]);
             double turns = rint(angle * 0.15915494309189533577);
-            float red = float(angle - turns * 6.28318530717958647692);
-            __sincosf(red, &sn[j], &cs[j]);
+            __sincosf(float(angle - turns * 6.28318530717958647692), &sn[j], &cs[j]);
         }
         u64 row4 = u64(kr) * u64(src_stride4);
         qp_norm_rot_quant(

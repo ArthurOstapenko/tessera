@@ -19,7 +19,7 @@ tessera_device::device_module!(
     flash_d512_source_with = Cuda("flash_d512.kernel", SRC)
 );
 
-/// CUDA BF16/FP16 Tensor-Core bidirectional attention for `head_dim = 512`.
+/// CUDA BF16 Tensor-Core bidirectional attention for `head_dim = 512`.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "cuda_flash_d512",
@@ -39,39 +39,38 @@ tessera_device::device_module!(
         self.attn.seen(),
         self.attn.heads,
         self.attn.kv_heads,
-        self.x_bf16,
         self.y_bf16,
     )),
 )]
 struct FlashD512 {
     attn: Attn,
     scale: f32,
-    x_bf16: bool,
     y_bf16: bool,
 }
 
-fn d512_accepts(k: &FlashD512, input: usize, form: &dyn Stored) -> bool {
-    input < 3 && form.name() == if k.x_bf16 { "bf16" } else { "f32" }
+fn d512_accepts(_: &FlashD512, input: usize, form: &dyn Stored) -> bool {
+    input < 3 && form.name() == "bf16"
 }
 
 fn d512_emits(k: &FlashD512, form: &dyn Stored) -> bool {
     form.name() == if k.y_bf16 { "bf16" } else { "f32" }
 }
 
-fn d512_needs(k: &FlashD512) -> Needs {
+fn d512_needs(_: &FlashD512) -> Needs {
     Needs {
-        fp16_tile: !k.x_bf16,
-        bf16_tile: k.x_bf16,
+        bf16_tile: true,
         dynamic_shared: SMEM_BYTES,
         ..needs(Backend::Cuda, 0, THREADS)
     }
 }
 
 fn d512_source(k: &FlashD512) -> Source {
-    flash_d512_source_with(
-        "cuda_flash_d512_k",
-        crate::bf16_defs("D512_X_BF16", k.x_bf16, "D512_Y_BF16", k.y_bf16),
-    )
+    let defs = if k.y_bf16 {
+        vec![("D512_Y_BF16", 1)]
+    } else {
+        Vec::new()
+    };
+    flash_d512_source_with("cuda_flash_d512_k", defs)
 }
 
 fn d512_launches(k: &FlashD512, step: &Step) -> Vec<Launch> {
@@ -89,7 +88,7 @@ fn d512_launches(k: &FlashD512, step: &Step) -> Vec<Launch> {
         Arg::value(&k.scale),
         Arg::count(a.seqs),
         Arg::count(a.queries),
-        Arg::count(a.seen()),
+        Arg::size(a.keys),
         Arg::count(a.heads),
         Arg::count(a.kv_heads),
     ];
@@ -101,7 +100,7 @@ fn d512_load(k: &FlashD512, len: usize) -> Option<Load> {
     let blocks = a.queries.div_ceil(BQ);
     let groups = a.seqs * a.heads * blocks;
     let seen = a.seen().max(1);
-    let x_w = if k.x_bf16 { 2 } else { 4 };
+    let x_w = 2;
     let y_w = if k.y_bf16 { 2 } else { 4 };
     let q_bytes = (x_w * len) as f64;
     let k_bytes = (x_w * a.seqs * seen * a.kv_heads * 512 * blocks) as f64;
@@ -132,14 +131,17 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if a.seqs == 0 || a.queries == 0 || a.seen() == 0 || a.kv_heads == 0 {
         return None;
     }
+    // Sequences sit at the largest key stride.
+    if a.keys.runtime() && a.seqs > 1 {
+        return None;
+    }
     if !a.heads.is_multiple_of(a.kv_heads) {
         return None;
     }
-    let x_bf16 = match (site.q_form.name(), a.k_form.name(), a.v_form.name()) {
-        ("f32", "f32", "f32") => false,
-        ("bf16", "bf16", "bf16") => true,
-        _ => return None,
-    };
+    // F32 inputs keep the generic flash numerics.
+    if (site.q_form.name(), a.k_form.name(), a.v_form.name()) != ("bf16", "bf16", "bf16") {
+        return None;
+    }
     let y_bf16 = match a.out_form.name() {
         "f32" => false,
         "bf16" => true,
@@ -148,7 +150,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let kernel = FlashD512 {
         attn: a,
         scale: site.scale,
-        x_bf16,
         y_bf16,
     };
     Some(vec![Draft::new(
