@@ -489,11 +489,24 @@ fn check_exlr8_mtp_3d() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Float and packed `row.weight` under the Ideogram FP8 marker.
+fn ideogram_rows(row: &[Tensor<'_>]) -> (Vec<f32>, Vec<u8>) {
+    let cfg = r#"{"ideogram_fp8_weight_only":true}"#;
+    let dir = stage_dir("ideo_fp8", Some(cfg), row);
+    let off = crate::open(&dir, None).unwrap();
+    let got = (
+        off.floats("row.weight").unwrap(),
+        off.packed("row.weight").unwrap(),
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+    got
+}
+
 #[test]
 fn pairs_nf4_and_fp8() {
     assert_eq!(
         Scheme::parse(r#"{"ideogram_fp8_weight_only":true}"#),
-        Some(Scheme::Fp8 { block: None })
+        Some(Scheme::Ideogram)
     );
     assert_eq!(
         Scheme::parse(r#"{"quantization_config":{"quant_method":"bitsandbytes"}}"#),
@@ -521,6 +534,15 @@ fn pairs_nf4_and_fp8() {
     )
     .into_bytes();
 
+    // Only Ideogram FP8 rounds the scale to BF16 first.
+    let row_codes = [E4M3::from(1.5f32).0, E4M3::from(-2.0f32).0];
+    let row_scales = [1.0 + 3.0 / 512.0, 0.25];
+    let row = [
+        spec("row.weight", "F8_E4M3", &[2, 1], row_codes.to_vec()),
+        spec("row.weight_scale", "F32", &[2], floats(&row_scales)),
+    ];
+    let want = [1.515_625, -0.5];
+    assert_eq!(ideogram_rows(&row), (want.to_vec(), bf16_bytes(&want)));
     let dir = stage_dir(
         "bnb_nf4",
         None,
@@ -534,6 +556,8 @@ fn pairs_nf4_and_fp8() {
                 &[qstate.len()],
                 qstate,
             ),
+            row[0].clone(),
+            row[1].clone(),
             spec("dq.weight", "U8", &[4, 1], packed[..4].to_vec()),
             spec("dq.weight.absmax", "U8", &[2], n_codes.clone()),
             spec("dq.weight.nested_absmax", "F32", &[1], floats(&n_abs)),
@@ -549,7 +573,11 @@ fn pairs_nf4_and_fp8() {
 
     let off = crate::open(&dir, None).unwrap();
     let slices = off.slices();
-    assert_eq!(slices.len(), 2);
+    assert_eq!(slices.len(), 3);
+    assert_eq!(
+        off.floats("row.weight").unwrap(),
+        [1.5 * row_scales[0], -0.5]
+    );
     let lin = slices.iter().find(|s| s.name == "lin.weight").unwrap();
     assert_eq!(lin.shape, vec![4, 4]);
     assert_eq!(lin.stored, Stored::BF16);

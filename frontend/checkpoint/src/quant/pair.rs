@@ -391,12 +391,19 @@ pub(crate) fn match_pair(
             fp8_layout(codes_shape, idx.shape(&scales)?, scheme.fp8_block())
     {
         let used = vec![raw_name.to_string(), scales.clone()];
+        // Ideogram weight-only FP8 keeps one F32 scale per row.
+        let bf16_scale = *scheme == Scheme::Ideogram
+            && !bare
+            && scales.ends_with(".weight_scale")
+            && idx.dtype(&scales) == Some("F32")
+            && matches!((codes_shape, idx.shape(&scales)?), ([out, _], [rows]) if out == rows);
         let recipe = Recipe::Fp8 {
             shape: codes_shape.to_vec(),
             codes: raw_name.to_string(),
             scales,
             block,
             per_outer,
+            bf16_scale,
             split: Split::Whole,
         };
         return Some((logical, recipe, used));
@@ -544,6 +551,23 @@ pub(crate) const FP4_MAP: [f32; 16] = [
     -0.166_666_67,
     -0.25,
 ];
+
+/// Ideogram 4.6 text encoder FP8 marker or transformer class.
+pub(crate) fn is_ideogram(root: &serde_json::Value) -> bool {
+    let flag = |v: Option<&serde_json::Value>| {
+        v.and_then(|o| o.get("ideogram_fp8_weight_only"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    };
+    let class = root.get("_class_name").and_then(serde_json::Value::as_str);
+    flag(Some(root))
+        || flag(root.get("quantization_config"))
+        || class == Some("Ideogram46Transformer2DModel")
+}
+
+pub(crate) fn round_bf16(x: f32) -> f32 {
+    f32::from(tessera_engine::Bf16::from(x))
+}
 
 /// Decodes one FP8 row into f32 using block scales.
 pub(crate) fn decode_fp8_row(
