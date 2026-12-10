@@ -2,12 +2,15 @@
 
 use serde_json::json;
 use tessera_models_core::keys::{At, Keys};
-use tessera_models_core::shared::{Dense, Swiglu, layer_norm, part, port};
+use tessera_models_core::shared::{
+    Dense, Swiglu, TapSink, base_step_ports, layer_norm, part, port, rows as kept_rows,
+};
 use tessera_trace::DimName::*;
 use tessera_trace::hf::*;
 use tessera_trace::{
-    Act, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Linear, Model, Norm,
-    PathSeg, Port, Role, Shape, Tensor, TensorType, Vector, Weights, each,
+    Act, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Linear, Mask, Model,
+    Norm, Pairs, PathSeg, Port, Role, Shape, Tensor, TensorType, Vector, Weights, each, mask_port,
+    pick,
 };
 
 /// Merged visual tokens per vision launch.
@@ -133,6 +136,7 @@ pub struct TextConfig {
     pub theta: f32,
     pub mrope_section: [u32; 3],
     pub deepstack_layers: usize,
+    pub tied: bool,
     pub max_rows: u64,
     pub max_picks: u64,
     pub max_vis: u64,
@@ -184,6 +188,7 @@ impl Config {
         let theta: f32 = k.read_or(&rope_at, ROPE_THETA, 5_000_000.0);
         let sec_at = text.under(ROPE_SCALING).or(text.under(ROPE_PARAMETERS));
         let mrope_section: [u32; 3] = k.read_or(&sec_at, "mrope_section", [24, 20, 20]);
+        let tied: bool = k.read_or(&At::top().or(text.clone()), TIED, false);
         let vision = VisionConfig::read(k, max_merged).unwrap_or_else(|| {
             k.misfit(VISION_CONFIG.name, "missing vision_config.depth");
             Self::small().vision
@@ -200,6 +205,7 @@ impl Config {
             theta,
             mrope_section,
             deepstack_layers: vision.deepstack_indexes.len(),
+            tied,
             max_rows,
             max_picks: max_seqs,
             max_vis: max_merged,
@@ -248,6 +254,7 @@ impl Config {
                 theta: 5_000_000.0,
                 mrope_section: [24, 20, 20],
                 deepstack_layers: 3,
+                tied: false,
                 max_rows,
                 max_picks: max_seqs,
                 max_vis: max_merged,
@@ -305,6 +312,7 @@ impl Config {
                 theta: 5_000_000.0,
                 mrope_section: [4, 2, 2],
                 deepstack_layers: 3,
+                tied: false,
                 max_rows: 32,
                 max_picks: 4,
                 max_vis: 16,
@@ -418,10 +426,9 @@ fn apply_merger<D: Dense>(x: &Tensor, merger: &Merger<D>, postshuffle: bool, eps
     merger.fc2.apply(&inner).add_vector(&merger.fc2_bias)
 }
 
-/// Builds the Qwen3-VL vision tower graph.
-pub fn vision_program<D: Dense>(c: &VisionConfig) -> Graph {
-    let m = Model::new(c.dims());
-    let w: Vision<D> = Vision::declare(&m, c.deepstack_indexes.len());
+/// Traces the vision tower and returns `(main, deepstack_outs)`.
+fn vision_trace<D: Dense>(m: &Model, c: &VisionConfig) -> (Tensor, Vec<Tensor>) {
+    let w: Vision<D> = Vision::declare(m, c.deepstack_indexes.len());
     let f32_port = |shape: Vec<DimExpr>| Port {
         role: Role::Tokens,
         ty: TensorType::new(Shape(shape), DType::F32),
@@ -504,15 +511,30 @@ pub fn vision_program<D: Dense>(c: &VisionConfig) -> Graph {
         }
     }
     let main = apply_merger(&x, &w.merger, false, c.eps);
-    let mut outputs = vec![(Role::Logits, &main)];
-    let ds_refs: Vec<Tensor> = ds_outs
+    let ds = ds_outs
         .into_iter()
         .map(|t| t.expect("deepstack index in range"))
         .collect();
-    for ds in &ds_refs {
-        outputs.push((Role::Taps, ds));
+    (main, ds)
+}
+
+/// Builds the Qwen3-VL vision tower graph.
+pub fn vision_program<D: Dense>(c: &VisionConfig) -> Graph {
+    let m = Model::new(c.dims());
+    let (main, ds) = vision_trace::<D>(&m, c);
+    let mut outputs = vec![(Role::Logits, &main)];
+    for t in &ds {
+        outputs.push((Role::Taps, t));
     }
     m.finish_many(&outputs)
+}
+
+/// Vision tower packing main and DeepStack rows along last axis.
+pub fn vision_stacked_program<D: Dense>(c: &VisionConfig) -> Graph {
+    let m = Model::new(c.dims());
+    let (main, ds) = vision_trace::<D>(&m, c);
+    let packed = ds.iter().fold(main, |acc, t| acc.concat(t));
+    m.finish([(Role::Logits, &packed)])
 }
 
 /// One text transformer layer with QK-RMSNorm and SwiGLU.
@@ -604,6 +626,214 @@ pub fn text_program<D: Dense>(c: &TextConfig) -> Graph {
     }
     let out = x.gather(picks).rms_norm(&w.norm, c.eps);
     m.finish([(Role::Logits, &out)])
+}
+
+/// Text-only weights truncated after the deepest tap layer.
+#[derive(Weights)]
+struct TextTaps<D: Dense> {
+    #[shape(Vocab, Hidden)]
+    embed: Embed,
+    #[shape(Layers)]
+    layers: Vec<TextLayer<D>>,
+}
+
+/// Text-only forward graph tapping 0-indexed layers before final norm.
+pub fn text_taps_program<D: Dense>(c: &TextConfig, taps: &[u64]) -> Graph {
+    let deepest = taps.iter().copied().max().map_or(0, |m| m + 1);
+    assert!(deepest > 0 && deepest <= c.layers, "tap layer out of range");
+    let dims = vec![
+        Dim::bounded(Rows, c.max_rows),
+        Dim::fixed(Vocab, c.vocab),
+        Dim::fixed(Hidden, c.hidden),
+        Dim::fixed(Layers, deepest),
+        Dim::fixed(Heads, c.heads),
+        Dim::fixed(KvHeads, c.kv_heads),
+        Dim::fixed(HeadDim, c.head_dim),
+        Dim::fixed(Ffn, c.ffn),
+    ];
+    let m = Model::new(dims);
+    let w: TextTaps<D> = tessera_trace::declare(&m);
+    let [tokens, positions, bounds] = m.entry(
+        EntryKind::Forward,
+        [
+            port(Role::Tokens, [Rows], DType::U32),
+            port(Role::Positions, vec![Rows.into(), 3u64.into()], DType::U32),
+            port(Role::Positions, vec![Rows.into(), 2u64.into()], DType::U32),
+        ],
+    );
+    let mut x = m.embed(&tokens, &w.embed);
+    let mut sink = TapSink::new(taps);
+    let scale = (c.head_dim as f32).powf(-0.5);
+    let q_shape = vec![Rows.into(), Heads.into(), HeadDim.into()];
+    let kv_shape = vec![Rows.into(), KvHeads.into(), HeadDim.into()];
+    let flat_shape = vec![Rows.into(), DimExpr::Dim(Heads) * DimExpr::Dim(HeadDim)];
+    for (l, layer) in w.layers.iter().enumerate() {
+        let [attn] = m.composite(Composite::Attention, || {
+            let h = x.rms_norm(&layer.ln, c.eps);
+            let q = layer
+                .q
+                .apply(&h)
+                .reshape(q_shape.clone())
+                .rms_norm(&layer.q_norm, c.eps)
+                .mrope(&positions, c.theta, c.mrope_section, true);
+            let k = layer
+                .k
+                .apply(&h)
+                .reshape(kv_shape.clone())
+                .rms_norm(&layer.k_norm, c.eps)
+                .mrope(&positions, c.theta, c.mrope_section, true);
+            let v = layer.v.apply(&h).reshape(kv_shape.clone());
+            let o = m
+                .attend_packed(true, scale, [&q, &k, &v], &bounds)
+                .reshape(flat_shape.clone());
+            [layer.o.apply(&o)]
+        });
+        x = x.add(&attn);
+        let [mlp] = m.composite(Composite::Mlp, || {
+            [layer.mlp.eval(&x.rms_norm(&layer.post, c.eps))]
+        });
+        x = x.add(&mlp);
+        sink.record(l as u64, &x);
+    }
+    let out = sink.join().expect("non-empty tap layers");
+    m.finish([(Role::Logits, &out)])
+}
+
+/// Untied language-model output head.
+#[derive(Weights)]
+struct TextHead {
+    #[shape(Vocab, Hidden)]
+    head: Embed,
+}
+
+/// KV-cached multimodal Qwen3-VL stepper with packed DeepStack injection.
+pub fn text_stepper<D: Dense>(
+    c: &TextConfig,
+    [seqs, max_context]: [u64; 2],
+    masked: bool,
+    multimodal: bool,
+) -> Graph {
+    let mut dims = vec![
+        Dim::bounded(Seqs, seqs),
+        Dim::bounded(Context, max_context),
+        Dim::bounded(Rows, max_context),
+        Dim::fixed(Vocab, c.vocab),
+        Dim::fixed(Hidden, c.hidden),
+        Dim::fixed(Layers, c.layers),
+        Dim::fixed(Heads, c.heads),
+        Dim::fixed(KvHeads, c.kv_heads),
+        Dim::fixed(HeadDim, c.head_dim),
+        Dim::fixed(Ffn, c.ffn),
+    ];
+    if masked {
+        dims.push(Dim::fixed(VocabWords, c.vocab.div_ceil(32)));
+        dims.push(Dim::bounded(EditWords, 3 * c.vocab));
+    }
+    let m = Model::new(dims);
+    let w: Text<D> = tessera_trace::declare(&m);
+    let head_w = (!c.tied).then(|| tessera_trace::declare::<TextHead>(&m).head);
+    let vis_width = (1 + c.deepstack_layers as u64) * c.hidden;
+    let mut ports = base_step_ports();
+    if multimodal {
+        ports.push(port(
+            Role::Mrope,
+            vec![Rows.into(), 3u64.into()],
+            DType::U32,
+        ));
+        ports.push(port(
+            Role::Visual,
+            vec![Rows.into(), vis_width.into()],
+            DType::F32,
+        ));
+        ports.push(port(
+            Role::VisualMask,
+            vec![Rows.into(), 1u64.into()],
+            DType::F32,
+        ));
+    }
+    if masked {
+        ports.push(mask_port());
+    }
+    let mut ins = m.entry_many(EntryKind::Step, &ports).into_iter();
+    let mut next = || ins.next().unwrap();
+    let (tokens, pos, slots) = (next(), next(), next());
+    let vis = multimodal.then(|| (next(), next(), next()));
+    let allowed = ins.next();
+    let kv_ty = TensorType::new(kept_rows([KvHeads.into(), HeadDim.into()]), DType::F32);
+    let caches: Vec<_> = (0..c.layers)
+        .map(|_| (m.kept(kv_ty.clone()), m.kept(kv_ty.clone())))
+        .collect();
+    let base_x = m.embed(&tokens, &w.embed);
+    let (mut x, mrope, vis_all) = match &vis {
+        Some((mr, emb, mask)) => {
+            let main = if c.deepstack_layers == 0 {
+                emb.clone()
+            } else {
+                emb.slice(1, 0u64, c.hidden)
+            };
+            (
+                base_x.mul(&mask.expand(1, Hidden)).add(&main),
+                Some(mr),
+                Some(emb),
+            )
+        }
+        None => (base_x, None, None),
+    };
+    let scale = (c.head_dim as f32).powf(-0.5);
+    let q_shape = vec![Rows.into(), Heads.into(), HeadDim.into()];
+    let kv_shape = vec![Rows.into(), KvHeads.into(), HeadDim.into()];
+    let flat_shape = vec![Rows.into(), DimExpr::Dim(Heads) * DimExpr::Dim(HeadDim)];
+    let head = head_w.as_ref().unwrap_or(&w.embed);
+    let [logits] = m.composite(Composite::Model, || {
+        for (l, (layer, (k_kept, v_kept))) in w.layers.iter().zip(&caches).enumerate() {
+            let [next_x] = m.composite(Composite::Layer, || {
+                let [attn] = m.composite(Composite::Attention, || {
+                    let h = x.rms_norm(&layer.ln, c.eps);
+                    let q0 = layer
+                        .q
+                        .apply(&h)
+                        .reshape(q_shape.clone())
+                        .rms_norm(&layer.q_norm, c.eps);
+                    let k0 = layer
+                        .k
+                        .apply(&h)
+                        .reshape(kv_shape.clone())
+                        .rms_norm(&layer.k_norm, c.eps);
+                    let (q, k) = match mrope {
+                        Some(mr) => (
+                            q0.mrope(mr, c.theta, c.mrope_section, true),
+                            k0.mrope(mr, c.theta, c.mrope_section, true),
+                        ),
+                        None => (
+                            q0.rope(&pos, c.theta, Pairs::Halves),
+                            k0.rope(&pos, c.theta, Pairs::Halves),
+                        ),
+                    };
+                    let v = layer.v.apply(&h).reshape(kv_shape.clone());
+                    let by = [&slots, &pos];
+                    let (k, v) = (k.append(k_kept, by), v.append(v_kept, by));
+                    let o = m
+                        .attend_rows(Mask::Causal, scale, [&q, &k, &v], by, None)
+                        .reshape(flat_shape.clone());
+                    [layer.o.apply(&o)]
+                });
+                let mid = x.add(&attn);
+                let [mlp] = m.composite(Composite::Mlp, || {
+                    [layer.mlp.eval(&mid.rms_norm(&layer.post, c.eps))]
+                });
+                [mid.add(&mlp)]
+            });
+            x = next_x;
+            if let Some(emb) = vis_all
+                && l < c.deepstack_layers
+            {
+                let off = ((l + 1) as u64) * c.hidden;
+                x = x.add(&emb.slice(1, off, c.hidden));
+            }
+        }
+        [x.rms_norm(&w.norm, c.eps).unembed(head)]
+    });
+    pick(&m, &logits, allowed.as_ref(), None)
 }
 
 tessera_models_core::model_preset!(

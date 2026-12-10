@@ -6,7 +6,7 @@ use std::path::Path;
 use tessera_bundle::Overrides;
 use tessera_bundle::family::vae::decoder;
 use tessera_engine::form::BF16_FORM;
-use tessera_engine::vae::{TAPS, TOKEN};
+use tessera_engine::vae::{TAPS, TOKEN, upsample_ids};
 use tessera_engine::{Compute, Model, PathSeg, Pins, Recipe, Settings, Tensor, Weight};
 
 pub struct Pictures {
@@ -160,19 +160,24 @@ impl Pictures {
         };
         let mut model = Model::open(d.graph, &recipe, settings)?;
         model.load(&d.weights)?;
-        let neighbours = d
-            .sides
-            .iter()
-            .map(|&s| {
-                let s = s as usize;
-                Tensor::u32(vec![s * s, TAPS as usize], neighbours(s))
-            })
-            .collect();
+        let mut tables = Vec::with_capacity(d.sides.len() * 2 - 1);
+        for &s in &d.sides {
+            let s = s as usize;
+            tables.push(Tensor::u32(vec![s * s, TAPS as usize], neighbours(s)));
+        }
+        for &s in &d.sides[..d.sides.len() - 1] {
+            let s = s as usize;
+            let o = 2 * s;
+            tables.push(Tensor::u32(
+                vec![o * o, TAPS as usize],
+                upsample_ids([s, s]),
+            ));
+        }
         let out_side = d.sides.last().map(|&s| s as usize);
         Ok(Self {
             model,
             side,
-            neighbours,
+            neighbours: tables,
             out_side,
         })
     }
