@@ -624,7 +624,8 @@ impl BatchMtp<'_> {
     ) -> Result<usize, Error> {
         self.core.target.set_slot_visual_local(slot, visual);
         let res = self
-            .restore_store_mtp(slot, tokens, adopt.skip, reuse)
+            .join()
+            .and_then(|()| self.restore_store_mtp(slot, tokens, adopt.skip, reuse))
             .and_then(|s| {
                 let s = s.min(cap);
                 (self.draft.snaps)

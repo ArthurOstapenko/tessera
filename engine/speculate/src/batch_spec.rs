@@ -585,14 +585,7 @@ impl BatchMtp<'_> {
 
     /// Starts prefill for `admitted`. Retires all on error.
     fn admit_all(&mut self, admitted: Vec<Admitted>, follower: bool) -> Res<()> {
-        if self.active.len() == 1 && matches!(self.active[0].d.mode, SeqMode::Solo(_)) {
-            self.demote_solo()?;
-        }
-        if self.prefilling.len() == 1
-            && matches!(self.prefilling[0].d.phase, PrefillPhase::SoloDual)
-        {
-            self.demote_prefill();
-        }
+        self.join()?;
         let solo_admit = self.draft.dual.is_some()
             && !self.can_batch_dflash()
             && self.draft.mode.solo(self.flight(), admitted.len());

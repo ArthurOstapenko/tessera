@@ -224,6 +224,19 @@ impl<'a> BatchMtp<'a> {
         }
     }
 
+    /// Ends solo mode before a new or resumed answer joins.
+    pub(crate) fn join(&mut self) -> Result<(), Error> {
+        if self.active.len() == 1 && matches!(self.active[0].d.mode, SeqMode::Solo(_)) {
+            self.demote_solo()?;
+        }
+        if self.prefilling.len() == 1
+            && matches!(self.prefilling[0].d.phase, PrefillPhase::SoloDual)
+        {
+            self.demote_prefill();
+        }
+        Ok(())
+    }
+
     /// Splits target taps into `(d_taps, m_taps)` for dual mode.
     pub(crate) fn split_dual_taps(
         &self,

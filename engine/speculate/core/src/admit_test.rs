@@ -34,7 +34,6 @@ fn seq_steps() {
         (S::SoloDual, E::Join, S::Fresh),
         (S::Solo, E::Join, S::Shared),
         (S::Shared, E::Promote, S::Solo),
-        (S::Solo, E::Promote, S::Solo),
         (S::SoloDual, E::Decode(false), S::Solo),
         (S::Fresh, E::Decode(false), S::Shared),
         (S::Resumed, E::Decode(true), S::BatchDf),
@@ -44,6 +43,7 @@ fn seq_steps() {
     }
     let bad = [
         (S::BatchDf, E::Promote),
+        (S::Solo, E::Promote),
         (S::Shared, E::Join),
         (S::Sliced, E::Decode(false)),
     ];

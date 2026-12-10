@@ -102,9 +102,9 @@ pub mod mode {
                 SeqStep::Fresh
             }
             (SeqStep::Solo, SeqEvent::Join) => SeqStep::Shared,
-            // A resumed answer can share rounds with a solo answer.
-            (SeqStep::Shared | SeqStep::Solo, SeqEvent::Promote)
-            | (SeqStep::SoloDual, SeqEvent::Decode(false)) => SeqStep::Solo,
+            (SeqStep::Shared, SeqEvent::Promote) | (SeqStep::SoloDual, SeqEvent::Decode(false)) => {
+                SeqStep::Solo
+            }
             (SeqStep::Fresh | SeqStep::Resumed, SeqEvent::Decode(df)) => match df {
                 true => SeqStep::BatchDf,
                 false => SeqStep::Shared,
