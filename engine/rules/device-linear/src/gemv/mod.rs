@@ -173,14 +173,20 @@ fn spec(k: &FastGemv) -> Spec {
             } else {
                 ("tessera_gemv_bf16", 0, n.div_ceil(warps))
             };
-            (entry, "fast_gemv_bf16", smem, groups, trip(8, 8, 3, 48))
+            (
+                entry,
+                "fast_gemv_bf16",
+                smem,
+                groups,
+                trip(8, 8, 3, if x_bf16 { 32 } else { 48 }),
+            )
         }
         (false, F32 | F32Narrow) => (
             "tessera_gemv_f32_narrow",
             "fast_gemv_f32",
             warps * 4,
             n,
-            trip(4, 4, 2, 32),
+            trip(4, 4, 2, if x_bf16 { 24 } else { 32 }),
         ),
         (false, Mxfp8) => (
             warped_entry("tessera_gemv_mxfp8", &MXFP8_ENTRIES, warps, x_bf16, y_bf16),
@@ -340,11 +346,14 @@ fn gemv_accepts(k: &FastGemv, input: usize, form: &dyn Stored) -> bool {
 
 fn gemv_needs(k: &FastGemv) -> Needs {
     let smem = k.spec().smem + usize::from(k.rms_eps.is_some()) * k.warps * 4;
-    needs(
-        if k.rocm { Backend::Rocm } else { Backend::Cuda },
-        smem,
-        k.warps * 32,
-    )
+    Needs {
+        bf16_tile: !k.rocm,
+        ..needs(
+            if k.rocm { Backend::Rocm } else { Backend::Cuda },
+            smem,
+            k.warps * 32,
+        )
+    }
 }
 
 fn gemv_source(k: &FastGemv) -> Source {
@@ -488,7 +497,7 @@ fn cuda_kind(tree: &Tree, mat: T, n: usize, k: usize) -> Option<Result<GemvPick,
         "bf16" if k.is_multiple_of(8) && n <= narrow_max_n && k >= narrow_min_k => {
             GemvKind::Bf16Narrow
         }
-        "bf16" if k.is_multiple_of(256) => GemvKind::Bf16,
+        "bf16" if k.is_multiple_of(128) => GemvKind::Bf16,
         // A part trip leaves warp lanes idle: lanes is faster.
         "bf16" if k.is_multiple_of(8) => return None,
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 8 for bf16"))),
@@ -580,7 +589,7 @@ fn check_gemv(
     let [n, k] = tree.node(w).shape[..] else {
         return None;
     };
-    if tree.elements(x) != k || n == 0 {
+    if tree.elements(x) != k || n == 0 || u32::try_from(n).is_err() || u32::try_from(k).is_err() {
         return None;
     }
     if let Some(o) = other
@@ -701,16 +710,18 @@ fn propose_with<const ROCM: bool>(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 /// Shared epilogues, `tanh`, and gated `sigmoid` or `tanh`.
 pub fn gemv_epi(tree: &Tree, at: T) -> Option<GemvSite> {
+    let f32_at = |t| tree.node(t).form.name() == "f32";
     let node = tree.node(at);
     if node.term == Term::Stage(Stage::Mul)
         && let Some(&b) = node.args.get(1)
     {
-        let a = node.args[0];
-        for (cand, other) in [(a, b), (b, a)] {
-            if cand == other || tree.root(cand) || tree.node(other).form.name() != "f32" {
-                continue;
-            }
-            if tree.node(other).shape != node.shape {
+        for (cand, other) in [(node.args[0], b), (b, node.args[0])] {
+            if cand == other
+                || tree.root(cand)
+                || !f32_at(cand)
+                || !f32_at(other)
+                || tree.node(other).shape != node.shape
+            {
                 continue;
             }
             let cnode = tree.node(cand);
@@ -721,18 +732,29 @@ pub fn gemv_epi(tree: &Tree, at: T) -> Option<GemvSite> {
                 _ => continue,
             };
             let mat = cnode.args[0];
-            if mat != other && !tree.root(mat) && tree.node(mat).term == Term::Op(Op::Matmul) {
+            if mat != other
+                && !tree.root(mat)
+                && tree.node(mat).term == Term::Op(Op::Matmul)
+                && f32_at(mat)
+            {
                 return Some((mat, mode, 1.0, 1.0, Some(other)));
             }
         }
     }
     if node.term == Term::Stage(Stage::Act(Act::Tanh)) {
         let mat = node.args[0];
-        if !tree.root(mat) {
+        if !tree.root(mat) && f32_at(mat) {
             return Some((mat, 3, 1.0, 1.0, None));
         }
     }
     let (mat, mode, a, b) = gemv_epilogue(tree, at)?;
+    let mut cur = at;
+    while cur != mat {
+        cur = tree.node(cur).args[0];
+        if !f32_at(cur) {
+            return None;
+        }
+    }
     Some((mat, mode, a, b, None))
 }
 

@@ -66,6 +66,19 @@ fn narrow_selection() {
         // Prefill rows stay on Tensor-Core path (unfused RMS + BF16 MM).
         assert!(f32 || steps(rmss[0], 128).len() >= 2);
     }
+    // BF16 k%128 GEMV picks on sm_121, skips sm_75.
+    let g_k128 = mm_graph(false, 2560, 640, None);
+    let mut pins_bf = Pins::all(BF16_FORM);
+    pins_bf.activations = BF16_FORM;
+    let gb10 = cuda_plat("sm_121", 48, 273e9, 0);
+    let dev_gb10 = Device::default().on(gb10.clone()).pinned(pins_bf);
+    let st = lower(&g_k128, 0, &[(Rows, 1)], &dev_gb10).unwrap().steps;
+    assert_eq!(st[0].kernel.name(), "fast_gemv_bf16");
+    let mut sm75 = cuda_plat("sm_75", 40, 320e9, 0);
+    sm75.row.as_mut().unwrap().bf16_tile = None;
+    let dev_75 = Device::default().on(sm75).pinned(Pins::all(BF16_FORM));
+    let st75 = lower(&g_k128, 0, &[(Rows, 1)], &dev_75).unwrap().steps;
+    assert_ne!(st75[0].kernel.name(), "fast_gemv_bf16");
 }
 
 fn run_cuda_cases(f32: bool, rms: Option<f32>, seed: u64, tol: f32, cases: Cases) {
@@ -84,17 +97,22 @@ fn run_cuda_cases(f32: bool, rms: Option<f32>, seed: u64, tol: f32, cases: Cases
         let w = floats_weight(form(f32), vec![n, k], 0.1, &mut rng);
         let scale = if rms.is_some() { 0.2 } else { 0.1 };
         let x = same(vec![rows, k], scale, &mut rng);
-        let (_, diff) = parity(&cfg, plan, &g, &[w], &[x], false);
+        let (ws, xs) = ([w], [x]);
+        let (_, diff) = parity(&cfg, plan, &g, &ws, &xs, false);
         assert!(
             diff < tol,
             "{want} rms={rms:?} {rows}x{n}x{k}: diff={diff:.3e}"
         );
         if rms.is_none() {
-            let mut pins_bf = Pins::all(F32_FORM);
+            let mut pins_bf = Pins::all(form(f32));
             pins_bf.activations = BF16_FORM;
             let dev_bf = Device::guess(&cfg).on(plat.clone()).pinned(pins_bf);
             let plan_bf = lower(&g, 0, &[(Rows, rows as u64)], &dev_bf).unwrap();
             assert!(plan_bf.steps.iter().any(|s| s.kernel.name() == want));
+            if !f32 {
+                let (_, d_bf) = parity(&cfg, plan_bf, &g, &ws, &xs, true);
+                assert!(d_bf < tol, "{want} bf16 {rows}x{n}x{k}: diff={d_bf:.3e}");
+            }
         }
     }
 }
@@ -108,4 +126,5 @@ fn narrow_cuda_parity() {
     let (gemv, mm) = ("fast_gemv_bf16", "fast_mm_bf16");
     let bf16 = [(1, 24, 16384, gemv), (6, 24, 16384, mm), (16, 24, 1024, mm)];
     run_cuda_cases(false, Some(1e-6), 4049, 2e-2, &bf16);
+    run_cuda_cases(false, None, 5051, 2e-2, &[(1, 2560, 640, gemv)]);
 }

@@ -85,7 +85,13 @@ static __device__ __forceinline__ float fg_dot8_step(float acc, const mma::x_t* 
 
 static __device__ __forceinline__ float fg_dot8_bf16(const mma::x_t* x, const u16* wr, u32 k, u32 lane) {
     float acc = 0.0f;
-    for (u32 i = lane << 3; i < k; i += 256u) acc = fg_dot8_step(acc, x, wr, i);
+    u32 full = k & ~255u;
+    for (u32 i = lane << 3; i < full; i += 256u) acc = fg_dot8_step(acc, x, wr, i);
+    if ((k & 128u) != 0u) {
+        u32 i = full + (lane << 2);
+        uint2 h = fg_ld_nc2(wr + i);
+        acc = fg_dot4_bf16(acc, h.x, h.y, mma::load_x4(x + i));
+    }
     return fg_warp_sum(acc);
 }
 
