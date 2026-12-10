@@ -108,8 +108,8 @@ impl DecKnobs {
                 | "k2_mcg_v3" | "k3_mcg_v3" | "k2_mul1_v3" | "k3_mul1_v3" | "k3_pmcgx_v3"
                 | "k2_pmul1x_v3" | "k3_pmul1x_v3",
             ) => ("DEC_FC1_K3_BLK", self.fc1_k3_blk),
-            (true, "mul1_v3" | "pmul1x_v3") => ("DEC_PMUL1X_BLK", self.pmcgx_blk),
-            (false, "mul1_v3" | "pmul1x_v3") if entry.starts_with("dec_down_d_") => {
+            (_, "mul1_v3") => ("DEC_PMUL1X_BLK", self.pmcgx_blk),
+            (_, "pmul1x_v3") if !entry.starts_with("dec_down_s_") => {
                 ("DEC_PMUL1X_BLK", self.pmcgx_blk)
             }
             (true, _) | (false, "pmcgx_v3") => ("DEC_PMCGX_BLK", self.pmcgx_blk),

@@ -331,6 +331,28 @@ fn decode_moe_knobs() {
         assert!(src("#define DEC_ONLY_BOOK 3") && src("#define DEC_ONLY_K2 3") && src(blk_def));
         assert!(!src("#define DEC_ONLY_K2_GEN") && !src("#define DEC_ONLY_K "));
     }
+
+    // Mixed-width mul1 down_s uses DEC_PMUL1X_BLK, while pmul1x down_s uses DEC_K3_BLK.
+    const P: &str = "#define DEC_PMUL1X_BLK 5";
+    const K: &str = "#define DEC_K3_BLK 3";
+    for (book, dual, dn_def, absent) in [
+        ("mul1", 33, P, K),
+        ("mul1", 1, P, K),
+        ("pmul1x", 33, K, P),
+        ("pmul1x", 1, P, K),
+    ] {
+        let mut dm = dev_knobs(&[
+            ("picked_trellis_decode:k3_min_blocks", 3),
+            ("picked_trellis_decode:pmcgx_min_blocks", 5),
+            ("picked_trellis_decode:dual_ob_min_rows", dual),
+        ]);
+        dm.pins = moe_pins(&format!("trellis_mix_{book}"), false);
+        let pm = low(&g, 1, &dm);
+        let fc1 = format!("dec_fc1_{book}_v3");
+        let dn = format!("dec_down_{}_{book}_v3", if dual == 1 { "d" } else { "s" });
+        assert_eq!(plan_entries(&pm), [fc1.as_str(), dn.as_str()]);
+        assert!(has_def(&pm, &fc1, P) && has_def(&pm, &dn, dn_def) && !has_def(&pm, &dn, absent));
+    }
 }
 
 #[test]
