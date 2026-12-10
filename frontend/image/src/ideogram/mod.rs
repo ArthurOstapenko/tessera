@@ -1,0 +1,16 @@
+//! Ideogram 4.6 pipeline, Magic Prompt, verifier, and safety hooks.
+
+pub(crate) mod latent_norm;
+pub(crate) mod magic;
+#[cfg(test)]
+mod magic_test;
+pub mod pipeline;
+pub(crate) mod safety;
+pub(crate) mod schedule;
+#[cfg(test)]
+mod schedule_test;
+pub(crate) mod step;
+pub(crate) mod vae;
+pub(crate) mod verifier;
+#[cfg(test)]
+mod verifier_test;

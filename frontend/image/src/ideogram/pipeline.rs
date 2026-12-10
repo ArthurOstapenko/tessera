@@ -1,0 +1,878 @@
+//! End-to-end Ideogram 4.6 dev text-to-image and image-to-image pipeline.
+
+use crate::ideogram::magic::{
+    LocalMagicPrompt, MagicEngine, RemoteMagicPrompt, lowest_terms_aspect,
+};
+use crate::ideogram::safety::{
+    HIVE_TEXT_THRESHOLD, HIVE_VISUAL_THRESHOLD, moderate_image_png, moderate_prompt,
+};
+use crate::ideogram::schedule::{
+    AE_SCALE_FACTOR, LogitNormalSchedule, MAX_REF_TOKENS, MAX_TEXT_TOKENS, PIXELS_PER_OUTPUT_TOKEN,
+    QWEN3_VL_TAPS, TURBO_ALPHA, TURBO_MU, TURBO_STD, TURBO_STEPS, resolve_sizes,
+    snap_reference_size,
+};
+use crate::ideogram::step::{
+    compute_adaln_mods, decode_gray_mask, pack_step_meta, project_cond, rgb_image_to_rgba, run_step,
+};
+use crate::ideogram::vae::{VaeDecoder, VaeEncoder};
+use crate::ideogram::verifier::CaptionVerifier;
+use crate::snapback::{SnapbackParams, diff_snapback};
+use std::path::{Path, PathBuf};
+use tessera_bundle::Overrides;
+use tessera_bundle::family::ideogram46::transformer;
+use tessera_bundle::family::qwen3_vl::text_taps;
+use tessera_engine::form::BF16_FORM;
+use tessera_engine::ideogram46::{IN_CHANNELS, REF_ROWS, STEP_ROWS, TEXT_ROWS};
+use tessera_engine::progress::{Progress, Unit};
+use tessera_engine::{Compute, Model, Recipe, Settings, Site, Tensor};
+use tessera_overlay::OverlaySpec;
+use tessera_tasks::api::{GenerateImage, Image, ImageRequest, Sizes, Tokens};
+use tessera_tasks::flow::{Hook, Scripted, Step};
+use tessera_tasks::klein::noise;
+use tessera_tasks::vision::{RgbImage, decode_image, resize_bicubic};
+use tessera_tasks::{Error, Worker, png};
+use tessera_tokenize::hf::Hf;
+
+const MAX_IMG_TOKENS_DEFAULT: usize = 4096;
+const MAX_COND_TOKENS_DEFAULT: usize = 4096;
+const MAX_VAE_CACHE: usize = 2;
+
+type RefEncoded = (Vec<f32>, Vec<(usize, usize)>);
+
+/// Magic Prompt startup policy.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum MagicMode {
+    #[default]
+    Off,
+    Local,
+    Auto,
+    Remote {
+        url: String,
+        model: String,
+        api_key: Option<String>,
+    },
+}
+
+/// Configuration for opening an [`Ideogram46`] pipeline.
+#[derive(Clone, Debug)]
+pub struct IdeogramOptions {
+    pub largest: usize,
+    pub steps: usize,
+    pub mu: f64,
+    pub std: f64,
+    pub alpha: f64,
+    pub guidance: f32,
+    pub transformer_dtype: String,
+    pub text_encoder_dtype: String,
+    pub magic_mode: MagicMode,
+    pub magic_dtype: String,
+    pub magic_head_dtype: String,
+    pub magic_grammar: bool,
+    pub snapback: bool,
+    pub verify_caption: bool,
+    pub hive_api_key: Option<String>,
+    pub loras: Vec<OverlaySpec>,
+    pub script: Option<PathBuf>,
+}
+
+impl Default for IdeogramOptions {
+    fn default() -> Self {
+        Self {
+            largest: 1024,
+            steps: TURBO_STEPS,
+            mu: TURBO_MU,
+            std: TURBO_STD,
+            alpha: TURBO_ALPHA,
+            guidance: 1.0,
+            transformer_dtype: "auto".into(),
+            text_encoder_dtype: "auto".into(),
+            magic_mode: MagicMode::Off,
+            magic_dtype: "int4_g32".into(),
+            magic_head_dtype: "mxfp8".into(),
+            magic_grammar: true,
+            snapback: true,
+            verify_caption: true,
+            hive_api_key: None,
+            loras: Vec::new(),
+            script: None,
+        }
+    }
+}
+
+fn weight_bytes(dir: &Path) -> u64 {
+    ["text_encoder", "transformer", "vae"]
+        .into_iter()
+        .filter_map(|sub| std::fs::read_dir(dir.join(sub)).ok())
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "safetensors"))
+        .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+        .fold(0u64, u64::saturating_add)
+}
+
+/// Complete Ideogram 4.6 dev inference pipeline.
+pub struct Ideogram46 {
+    dir: PathBuf,
+    settings: Settings,
+    overrides: Overrides,
+    opts: IdeogramOptions,
+    tokenizer: Hf,
+    verifier: CaptionVerifier,
+    text_encoder: Option<Model>,
+    cond_model: Option<Model>,
+    adaln_model: Option<Model>,
+    step_model: Option<Model>,
+    hidden: usize,
+    layers: usize,
+    max_cond: usize,
+    max_img: usize,
+    vae_decoders: Vec<((usize, usize), VaeDecoder)>,
+    vae_encoders: Vec<((usize, usize), VaeEncoder)>,
+    magic: Option<MagicEngine>,
+    offload: bool,
+    pub hook: Option<Box<dyn Hook>>,
+}
+
+impl Ideogram46 {
+    fn open_text_encoder(&self, progress: &Progress) -> Result<Model, Error> {
+        let step = progress.step("text encoder", Unit::Items, None);
+        let t = text_taps(
+            &self.dir.join("text_encoder"),
+            MAX_TEXT_TOKENS as u64,
+            &QWEN3_VL_TAPS,
+            Some(&self.opts.text_encoder_dtype),
+            &self.overrides.under("text_encoder"),
+        )?;
+        let pins = t.pins.native_activations().site(Site::Residual, BF16_FORM);
+        let recipe = Recipe {
+            pins,
+            compute: Compute::Bf16,
+            ..Recipe::default()
+        };
+        let count = t.graph.weights.len() as u32;
+        let mut model = Model::open(t.graph, &recipe, &self.settings)?;
+        if !tessera_engine::check::active() && !tessera_engine::sizer::counting() {
+            t.weights.each_counted(
+                &step.progress(),
+                count,
+                |_| None,
+                |at, w| model.load_one(at, w),
+            )?;
+        }
+        step.finish();
+        Ok(model)
+    }
+
+    fn open_transformer(
+        &self,
+        progress: &Progress,
+    ) -> Result<(Model, Model, Model, usize, usize), Error> {
+        let step = progress.step("transformer", Unit::Items, None);
+        let max_ref = self.max_cond.min(MAX_REF_TOKENS) as u64;
+        let t = transformer(
+            &self.dir,
+            [
+                MAX_TEXT_TOKENS as u64,
+                max_ref,
+                self.max_cond as u64,
+                self.max_img as u64,
+            ],
+            Some(&self.opts.transformer_dtype),
+            &self.overrides,
+            &self.opts.loras,
+        )?;
+        let hidden = t.config.hidden as usize;
+        let layers = t.config.layers as usize;
+        let c_recipe = Recipe {
+            pins: t
+                .cond
+                .pins
+                .native_activations()
+                .site(Site::Residual, BF16_FORM),
+            compute: Compute::Bf16,
+            ..Recipe::default()
+        };
+        let dry = tessera_engine::check::active() || tessera_engine::sizer::counting();
+        let c_cnt = t.cond.graph.weights.len() as u32;
+        let mut cond =
+            Model::open(t.cond.graph, &c_recipe, &self.settings)?.bucketed(&[TEXT_ROWS, REF_ROWS]);
+        if !dry {
+            t.cond.weights.each_counted(
+                &step.progress(),
+                c_cnt,
+                |_| None,
+                |at, w| cond.load_one(at, w),
+            )?;
+        }
+
+        let a_recipe = Recipe {
+            pins: t
+                .adaln
+                .pins
+                .native_activations()
+                .site(Site::Residual, BF16_FORM),
+            compute: Compute::Bf16,
+            ..Recipe::default()
+        };
+        let a_cnt = t.adaln.graph.weights.len() as u32;
+        let mut adaln =
+            Model::open(t.adaln.graph, &a_recipe, &self.settings)?.bucketed(&[STEP_ROWS]);
+        if !dry {
+            t.adaln.weights.each_counted(
+                &step.progress(),
+                a_cnt,
+                |_| None,
+                |at, w| adaln.load_one(at, w),
+            )?;
+        }
+
+        let s_recipe = Recipe {
+            pins: t
+                .step
+                .pins
+                .native_activations()
+                .site(Site::Residual, BF16_FORM),
+            compute: Compute::Bf16,
+            ..Recipe::default()
+        };
+        let s_cnt = t.step.graph.weights.len() as u32;
+        let mut step_m = Model::open(t.step.graph, &s_recipe, &self.settings)?;
+        if !dry {
+            t.step.weights.each_counted(
+                &step.progress(),
+                s_cnt,
+                |_| None,
+                |at, w| step_m.load_one(at, w),
+            )?;
+        }
+        step.finish();
+        Ok((cond, adaln, step_m, hidden, layers))
+    }
+
+    fn open_magic(&self, progress: &Progress) -> Result<Option<MagicEngine>, Error> {
+        open_magic_engine(
+            &self.dir,
+            &self.opts,
+            &self.overrides,
+            &self.settings,
+            progress,
+        )
+    }
+
+    /// Opens an Ideogram 4.6 repository from `dir`.
+    pub fn open(
+        dir: PathBuf,
+        settings: Settings,
+        overrides: Overrides,
+        opts: IdeogramOptions,
+        progress: &Progress,
+    ) -> Result<Self, Error> {
+        let tokenizer = Hf::open(&dir.join("tokenizer/tokenizer.json"))?;
+        let side_tokens = (opts.largest / PIXELS_PER_OUTPUT_TOKEN).max(16);
+        let max_img = (side_tokens * side_tokens).max(MAX_IMG_TOKENS_DEFAULT);
+        let max_cond = (MAX_TEXT_TOKENS + max_img / 4).max(MAX_COND_TOKENS_DEFAULT);
+
+        let platform = tessera_engine::sizer::platform(&settings);
+        let mut opts = opts;
+        if opts.transformer_dtype == "auto" {
+            opts.transformer_dtype = if platform.mxfp8_tile().is_some() {
+                "mxfp8".into()
+            } else {
+                "bf16".into()
+            };
+        }
+        if opts.text_encoder_dtype == "auto" {
+            opts.text_encoder_dtype = if platform.backend == "cuda" {
+                "mxint8".into()
+            } else {
+                "bf16".into()
+            };
+        }
+        let mut bytes = weight_bytes(&dir);
+        if matches!(opts.magic_mode, MagicMode::Local | MagicMode::Auto)
+            && dir
+                .join("magic_prompt_lora/adapter_model.safetensors")
+                .is_file()
+        {
+            bytes = bytes.saturating_add(9 * 1024 * 1024 * 1024);
+        }
+        let offload = platform.integrated && bytes > 0 && platform.memory < bytes.saturating_mul(2);
+        if offload && !settings.weight_streaming {
+            return Err(format!(
+                "ideogram-4.6 exceeds resident RAM ({} bytes available); pass --allow-weight-streaming",
+                platform.memory
+            )
+            .into());
+        }
+        let hook = opts
+            .script
+            .as_deref()
+            .map(Scripted::open)
+            .transpose()?
+            .map(|s| Box::new(s) as Box<dyn Hook>);
+
+        let mut pipe = Self {
+            dir,
+            settings,
+            overrides,
+            opts,
+            tokenizer,
+            verifier: CaptionVerifier,
+            text_encoder: None,
+            cond_model: None,
+            adaln_model: None,
+            step_model: None,
+            hidden: 4608,
+            layers: 34,
+            max_cond,
+            max_img,
+            vae_decoders: Vec::new(),
+            vae_encoders: Vec::new(),
+            magic: None,
+            offload,
+            hook,
+        };
+        let will_magic = matches!(pipe.opts.magic_mode, MagicMode::Local | MagicMode::Auto)
+            && pipe.dir.join("magic_prompt_lora").is_dir();
+        let dry = tessera_engine::check::active() || tessera_engine::sizer::counting();
+        if !offload {
+            // Keep page cache warm across shared text_encoder and magic shards.
+            let keep = (will_magic && !dry).then(tessera_checkpoint::keep_page_cache);
+            pipe.text_encoder = Some(pipe.open_text_encoder(progress)?);
+            pipe.magic = pipe.open_magic(progress)?;
+            drop(keep);
+            let (cond, adaln, step_m, hidden, layers) = pipe.open_transformer(progress)?;
+            pipe.cond_model = Some(cond);
+            pipe.adaln_model = Some(adaln);
+            pipe.step_model = Some(step_m);
+            pipe.hidden = hidden;
+            pipe.layers = layers;
+        }
+        Ok(pipe)
+    }
+
+    pub fn tokenizer(&self) -> &Hf {
+        &self.tokenizer
+    }
+
+    fn tokenize_prompt(&self, prompt: &str, has_refs: bool) -> Result<Vec<u32>, Error> {
+        let mut text = format!("<|im_start|>user\n{prompt}<|im_end|>\n");
+        if !has_refs {
+            text.push_str("<|im_start|>assistant\n");
+        }
+        let ids = self.tokenizer.encode_special(&text)?;
+        if ids.len() > MAX_TEXT_TOKENS {
+            return Err(format!(
+                "prompt has {} tokens, exceeds max {MAX_TEXT_TOKENS}",
+                ids.len()
+            )
+            .into());
+        }
+        Ok(ids)
+    }
+
+    fn encode_text_pair(
+        &mut self,
+        cond_ids: &[u32],
+        uncond_ids: Option<&[u32]>,
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>), Error> {
+        let quiet = Progress::default();
+        if self.offload {
+            self.cond_model = None;
+            self.adaln_model = None;
+            self.step_model = None;
+            self.vae_decoders.clear();
+            self.vae_encoders.clear();
+        }
+        let run_one = |m: &mut Model, ids: &[u32]| -> Result<Vec<f32>, Error> {
+            let n = ids.len();
+            let b = n.next_power_of_two().clamp(64, MAX_TEXT_TOKENS);
+            let mut pad_ids = vec![0u32; b];
+            pad_ids[..n].copy_from_slice(ids);
+            let mut positions = vec![0u32; b * 3];
+            let mut bounds = vec![0u32; b * 2];
+            for i in 0..n {
+                let p = i as u32;
+                positions[i * 3..i * 3 + 3].copy_from_slice(&[p, p, p]);
+                bounds[i * 2..i * 2 + 2].copy_from_slice(&[0, n as u32]);
+            }
+            for i in n..b {
+                bounds[i * 2..i * 2 + 2].copy_from_slice(&[n as u32, b as u32]);
+            }
+            let inputs = vec![
+                Tensor::u32(vec![b], pad_ids),
+                Tensor::u32(vec![b, 3], positions),
+                Tensor::u32(vec![b, 2], bounds),
+            ];
+            let out = m.run(&inputs)?;
+            let vals = out[0].floats()?;
+            let width = vals.len() / b.max(1);
+            Ok(vals[..n * width].to_vec())
+        };
+        if self.text_encoder.is_none() {
+            self.text_encoder = Some(self.open_text_encoder(&quiet)?);
+        }
+        let m = self.text_encoder.as_mut().expect("text encoder");
+        let cond = run_one(m, cond_ids)?;
+        let uncond = match uncond_ids {
+            Some(ids) => Some(run_one(m, ids)?),
+            None => None,
+        };
+        if self.offload {
+            self.text_encoder = None;
+        }
+        Ok((cond, uncond))
+    }
+
+    fn encode_references(&mut self, refs: &[RgbImage]) -> Result<RefEncoded, Error> {
+        if refs.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut all = Vec::new();
+        let mut grids = Vec::with_capacity(refs.len());
+        for r in refs {
+            let (sw, sh) = snap_reference_size(r.width, r.height);
+            let snapped = if (sw, sh) == (r.width, r.height) {
+                r.clone()
+            } else {
+                RgbImage {
+                    width: sw,
+                    height: sh,
+                    pixels: resize_bicubic(&r.pixels, r.width, r.height, sw, sh),
+                }
+            };
+            let lat_h = sh / AE_SCALE_FACTOR;
+            let lat_w = sw / AE_SCALE_FACTOR;
+            let key = (lat_h, lat_w);
+            let enc = if let Some(pos) = self.vae_encoders.iter().position(|(k, _)| *k == key) {
+                let last = self.vae_encoders.len() - 1;
+                self.vae_encoders.swap(pos, last);
+                &mut self.vae_encoders[last].1
+            } else {
+                if self.vae_encoders.len() >= MAX_VAE_CACHE {
+                    self.vae_encoders.remove(0);
+                }
+                let created =
+                    VaeEncoder::open(&self.dir, [lat_h, lat_w], &self.settings, &self.overrides)?;
+                self.vae_encoders.push((key, created));
+                &mut self.vae_encoders.last_mut().expect("encoder").1
+            };
+            let (packed, gh, gw) = enc.encode(&snapped)?;
+            all.extend_from_slice(&packed);
+            grids.push((gh, gw));
+        }
+        if self.offload {
+            self.vae_encoders.clear();
+        }
+        Ok((all, grids))
+    }
+
+    /// Generates `req.n` images for a T2I or multi-reference I2I [`ImageRequest`].
+    pub fn run_request(&mut self, req: &ImageRequest) -> Result<Vec<Image>, Error> {
+        let decoded_refs: Vec<RgbImage> = req
+            .references
+            .iter()
+            .map(|b| decode_image(b))
+            .collect::<Result<_, _>>()?;
+        let ref_sizes: Vec<(usize, usize)> =
+            decoded_refs.iter().map(|r| (r.width, r.height)).collect();
+        let default_side = self.opts.largest.min(1024);
+        let ((gen_w, gen_h), exact_out) =
+            resolve_sizes(req.size, &ref_sizes, (default_side, default_side))?;
+
+        let grid_h = gen_h / PIXELS_PER_OUTPUT_TOKEN;
+        let grid_w = gen_w / PIXELS_PER_OUTPUT_TOKEN;
+        let img_rows = grid_h * grid_w;
+        if img_rows > self.max_img {
+            return Err(format!(
+                "{gen_w}x{gen_h} needs {img_rows} tokens, exceeding configured --image-size bound {}",
+                self.max_img
+            )
+            .into());
+        }
+
+        if let Some(key) = &self.opts.hive_api_key {
+            let flags = moderate_prompt(&req.prompt, key, HIVE_TEXT_THRESHOLD)?;
+            if !flags.is_empty() {
+                return Err(format!("prompt flagged by Hive safety moderation: {flags:?}").into());
+            }
+        }
+
+        let use_magic = req
+            .magic_prompt
+            .unwrap_or(!matches!(self.opts.magic_mode, MagicMode::Off));
+        let mut active_prompt = req.prompt.clone();
+        if use_magic {
+            let ar = lowest_terms_aspect(gen_w, gen_h)?;
+            if self.magic.is_none() {
+                let quiet = Progress::default();
+                let mut m = self.open_magic(&quiet)?;
+                if m.is_none() {
+                    let lora_dir = self.dir.join("magic_prompt_lora");
+                    m = Some(MagicEngine::Local(LocalMagicPrompt::open(
+                        &self.dir.join("text_encoder"),
+                        &lora_dir,
+                        &self.opts.magic_dtype,
+                        &self.opts.magic_head_dtype,
+                        self.opts.magic_grammar,
+                        &self.overrides.under("text_encoder"),
+                        &self.settings,
+                        &quiet,
+                    )?));
+                }
+                self.magic = m;
+            }
+            let engine = self.magic.as_ref().ok_or("magic prompt unavailable")?;
+            let exp = engine.expand(
+                &req.prompt,
+                &ar,
+                &req.references,
+                Some(&decoded_refs),
+                Some(u64::from(req.seed)),
+            )?;
+            active_prompt = exp.caption;
+            if self.offload {
+                self.magic = None;
+            }
+        }
+
+        let verify = req.verify_caption.unwrap_or(self.opts.verify_caption);
+        if active_prompt.trim_start().starts_with('{') {
+            let issues = self.verifier.verify_raw(&active_prompt);
+            if !issues.is_empty() && verify {
+                return Err(
+                    format!("caption verifier rejected prompt:\n{}", issues.join("\n")).into(),
+                );
+            }
+        }
+
+        let has_refs = !decoded_refs.is_empty();
+        let token_ids = self.tokenize_prompt(&active_prompt, has_refs)?;
+        let num_text = token_ids.len();
+        let guidance = req.guidance.unwrap_or(self.opts.guidance);
+        if !guidance.is_finite() || guidance < 0.0 {
+            return Err(format!("guidance must be finite and >= 0, got {guidance}").into());
+        }
+        let use_cfg = (guidance - 1.0).abs() > 1e-6;
+        let empty_ids = if use_cfg {
+            Some(self.tokenize_prompt("", has_refs)?)
+        } else {
+            None
+        };
+        let (llm_features, uncond_feat) =
+            self.encode_text_pair(&token_ids, empty_ids.as_deref())?;
+        let uncond_llm = empty_ids.zip(uncond_feat).map(|(ids, f)| (ids.len(), f));
+        let (ref_latents, ref_grids) = self.encode_references(&decoded_refs)?;
+        let num_ref: usize = ref_grids.iter().map(|&(h, w)| h * w).sum();
+        if num_text + num_ref > self.max_cond {
+            return Err(format!(
+                "conditioning tokens {} exceed bound {}",
+                num_text + num_ref,
+                self.max_cond
+            )
+            .into());
+        }
+
+        let quiet = Progress::default();
+        if self.cond_model.is_none() || self.adaln_model.is_none() || self.step_model.is_none() {
+            let (c, a, s, h, l) = self.open_transformer(&quiet)?;
+            self.cond_model = Some(c);
+            self.adaln_model = Some(a);
+            self.step_model = Some(s);
+            self.hidden = h;
+            self.layers = l;
+        }
+        let cond_m = self.cond_model.as_mut().expect("cond model");
+        let (cond_bucket, pad_len, cond_h, img_ind) = project_cond(
+            cond_m,
+            &llm_features,
+            num_text,
+            &ref_latents,
+            num_ref,
+            self.hidden,
+        )?;
+        let uncond_pack = match &uncond_llm {
+            Some((un_len, un_feat)) => Some(project_cond(
+                cond_m,
+                un_feat,
+                *un_len,
+                &ref_latents,
+                num_ref,
+                self.hidden,
+            )?),
+            None => None,
+        };
+
+        let (positions, bounds) =
+            pack_step_meta(pad_len, num_text, &ref_grids, cond_bucket, grid_h, grid_w);
+        let uncond_meta = uncond_pack.as_ref().map(|(ub, up, _, _)| {
+            let un_len = uncond_llm.as_ref().expect("uncond").0;
+            pack_step_meta(*up, un_len, &ref_grids, *ub, grid_h, grid_w)
+        });
+
+        let steps = req.steps.unwrap_or(self.opts.steps);
+        if steps == 0 {
+            return Err("steps must be at least 1".into());
+        }
+        let mu = req.mu.unwrap_or(self.opts.mu);
+        let std = req.std.unwrap_or(self.opts.std);
+        let alpha = req.alpha.unwrap_or(self.opts.alpha);
+        if !std.is_finite() || std <= 0.0 {
+            return Err(format!("schedule std must be finite and > 0, got {std}").into());
+        }
+        let sched = LogitNormalSchedule::for_resolution(gen_h, gen_w, mu, std, alpha);
+
+        let snapback_on = req.snapback.unwrap_or(self.opts.snapback);
+        let mask_gray = req.mask.as_deref().map(decode_gray_mask).transpose()?;
+        let change_ref = req
+            .change_reference
+            .as_deref()
+            .map(decode_image)
+            .transpose()?;
+
+        let count = req.n.max(1);
+        let base_ts = sched.timesteps(steps);
+        let precomputed_mods = if self.hook.is_none() {
+            let adaln_m = self.adaln_model.as_mut().expect("adaln model");
+            let mods = compute_adaln_mods(adaln_m, &base_ts[..steps], self.hidden, self.layers)?;
+            if self.offload {
+                self.adaln_model = None;
+            }
+            Some(mods)
+        } else {
+            None
+        };
+        let mut latents = Vec::with_capacity(count);
+        for sample_i in 0..count {
+            let mut z = noise(
+                u64::from(req.seed).wrapping_add(sample_i as u64),
+                img_rows * IN_CHANNELS as usize,
+            );
+            let mut ts = base_ts.clone();
+            let hidden = self.hidden;
+            let layers = self.layers;
+            for idx in 0..steps {
+                let (t_curr, t_next) = (ts[idx], ts[idx + 1]);
+                let mut step_ctx = Step {
+                    index: idx,
+                    steps,
+                    sigma: t_curr,
+                    next: t_next,
+                    side: grid_w.max(grid_h),
+                    channels: IN_CHANNELS as usize,
+                };
+                if let Some(h) = self.hook.as_deref_mut() {
+                    h.before(&step_ctx, &mut z)?;
+                }
+                let step_mod;
+                let mod_all = match &precomputed_mods {
+                    Some(mods) => &mods[idx],
+                    None => {
+                        let adaln_m = self.adaln_model.as_mut().expect("adaln model");
+                        step_mod = compute_adaln_mods(adaln_m, &[t_curr], hidden, layers)?
+                            .pop()
+                            .expect("single step mod");
+                        &step_mod
+                    }
+                };
+                let step_m = self.step_model.as_mut().expect("step model");
+                let pos_v = run_step(
+                    step_m, &cond_h, &z, img_rows, &img_ind, mod_all, &positions, &bounds,
+                )?;
+                let mut v = match (&uncond_pack, &uncond_meta) {
+                    (Some((_, _, uch, uind)), Some((upos, ubnd))) => {
+                        let mut base =
+                            run_step(step_m, uch, &z, img_rows, uind, mod_all, upos, ubnd)?;
+                        for (b, p) in base.iter_mut().zip(&pos_v) {
+                            *b += guidance * (p - *b);
+                        }
+                        base
+                    }
+                    _ => pos_v,
+                };
+                if let Some(h) = self.hook.as_deref_mut() {
+                    h.after(&mut step_ctx, &mut z, &mut v)?;
+                    ts[idx + 1] = step_ctx.next;
+                }
+                let dt = ts[idx + 1] - t_curr;
+                for (zi, vi) in z.iter_mut().zip(&v) {
+                    *zi += dt * vi;
+                }
+            }
+            latents.push(z);
+        }
+        if self.offload {
+            self.cond_model = None;
+            self.adaln_model = None;
+            self.step_model = None;
+        }
+        let mut images = Vec::with_capacity(count);
+        for z in latents {
+            let key = (grid_h, grid_w);
+            let dec = if let Some(pos) = self.vae_decoders.iter().position(|(k, _)| *k == key) {
+                let last = self.vae_decoders.len() - 1;
+                self.vae_decoders.swap(pos, last);
+                &mut self.vae_decoders[last].1
+            } else {
+                if self.vae_decoders.len() >= MAX_VAE_CACHE {
+                    self.vae_decoders.remove(0);
+                }
+                let created =
+                    VaeDecoder::open(&self.dir, [grid_h, grid_w], &self.settings, &self.overrides)?;
+                self.vae_decoders.push((key, created));
+                &mut self.vae_decoders.last_mut().expect("decoder").1
+            };
+            let mut rgb = dec.decode(&z)?;
+            if let Some((ow, oh)) = exact_out {
+                rgb = RgbImage {
+                    width: ow,
+                    height: oh,
+                    pixels: resize_bicubic(&rgb.pixels, rgb.width, rgb.height, ow, oh),
+                };
+            }
+            if snapback_on
+                && let Some(ref0) = decoded_refs.first()
+                && ((rgb.width, rgb.height) == (ref0.width, ref0.height) || mask_gray.is_some())
+            {
+                rgb = diff_snapback(
+                    &rgb,
+                    ref0,
+                    mask_gray.as_ref(),
+                    change_ref.as_ref(),
+                    SnapbackParams::default(),
+                );
+            }
+            let img = rgb_image_to_rgba(&rgb);
+            if let Some(key) = &self.opts.hive_api_key {
+                let png_bytes = png::encode(&img);
+                let flags = moderate_image_png(&png_bytes, key, HIVE_VISUAL_THRESHOLD)?;
+                if !flags.is_empty() {
+                    return Err(
+                        format!("output image flagged by Hive moderation: {flags:?}").into(),
+                    );
+                }
+            }
+            images.push(img);
+        }
+        if self.offload {
+            self.vae_decoders.clear();
+        }
+        Ok(images)
+    }
+}
+
+fn open_magic_engine(
+    dir: &Path,
+    opts: &IdeogramOptions,
+    overrides: &Overrides,
+    settings: &Settings,
+    progress: &Progress,
+) -> Result<Option<MagicEngine>, Error> {
+    let lora_dir = dir.join("magic_prompt_lora");
+    match &opts.magic_mode {
+        MagicMode::Off => Ok(None),
+        MagicMode::Remote {
+            url,
+            model,
+            api_key,
+        } => Ok(Some(MagicEngine::Remote(RemoteMagicPrompt::open(
+            url.clone(),
+            model.clone(),
+            api_key.clone(),
+            &lora_dir,
+        )?))),
+        MagicMode::Local | MagicMode::Auto => {
+            if !lora_dir.is_dir() {
+                if opts.magic_mode == MagicMode::Auto {
+                    return Ok(None);
+                }
+                return Err(format!("missing magic_prompt_lora under {}", dir.display()).into());
+            }
+            let local = LocalMagicPrompt::open(
+                &dir.join("text_encoder"),
+                &lora_dir,
+                &opts.magic_dtype,
+                &opts.magic_head_dtype,
+                opts.magic_grammar,
+                &overrides.under("text_encoder"),
+                settings,
+                progress,
+            )?;
+            Ok(Some(MagicEngine::Local(local)))
+        }
+    }
+}
+
+/// Handle to an [`Ideogram46`] worker thread.
+pub struct Ideogram46Worker(pub Worker<Ideogram46>);
+
+/// Spawns [`Ideogram46`] on a dedicated worker thread.
+pub fn spawn(
+    dir: PathBuf,
+    settings: Settings,
+    overrides: Overrides,
+    opts: IdeogramOptions,
+    progress: Progress,
+) -> Result<Ideogram46Worker, Error> {
+    let worker = Worker::spawn(move || {
+        let pipe = Ideogram46::open(dir, settings, overrides, opts, &progress)?;
+        progress.note("ideogram-4.6 loaded");
+        Ok(pipe)
+    })?;
+    Ok(Ideogram46Worker(worker))
+}
+
+impl GenerateImage for Ideogram46Worker {
+    fn sizes(&self) -> Sizes {
+        let largest = self.0.run(|p| p.opts.largest).unwrap_or(1024);
+        Sizes {
+            step: PIXELS_PER_OUTPUT_TOKEN,
+            largest,
+            default: largest.min(1024),
+        }
+    }
+
+    fn supports_rect(&self) -> bool {
+        true
+    }
+
+    fn supports_edits(&self) -> bool {
+        true
+    }
+
+    fn generate(
+        &self,
+        prompt: &str,
+        n: usize,
+        seed: u32,
+        size: usize,
+    ) -> Result<Vec<Image>, Error> {
+        let req = ImageRequest {
+            prompt: prompt.to_string(),
+            n,
+            seed,
+            size: Some((size, size)),
+            ..ImageRequest::default()
+        };
+        self.generate_request(&req)
+    }
+
+    fn generate_request(&self, req: &ImageRequest) -> Result<Vec<Image>, Error> {
+        let req = req.clone();
+        self.0.run(move |p| p.run_request(&req))?
+    }
+}
+
+impl Tokens for Ideogram46Worker {
+    fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
+        let text = text.to_string();
+        self.0.run(move |p| p.tokenizer().encode_special(&text))?
+    }
+
+    fn decode(&self, ids: &[u32]) -> String {
+        let ids = ids.to_vec();
+        self.0
+            .run(move |p| p.tokenizer().decode(&ids))
+            .unwrap_or_default()
+    }
+}
