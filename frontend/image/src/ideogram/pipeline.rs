@@ -1,8 +1,7 @@
 //! End-to-end Ideogram 4.6 dev text-to-image and image-to-image pipeline.
 
-use crate::ideogram::magic::{
-    LocalMagicPrompt, MagicEngine, RemoteMagicPrompt, lowest_terms_aspect,
-};
+use crate::ideogram::magic::mode::{LORA_SUBFOLDER, has_adapter, open_engine};
+use crate::ideogram::magic::{MagicEngine, lowest_terms_aspect};
 use crate::ideogram::safety::{HiveKeys, screen_image, screen_prompt};
 use crate::ideogram::schedule::{
     AE_SCALE_FACTOR, LogitNormalSchedule, MAX_REF_TOKENS, MAX_TEXT_TOKENS, PIXELS_PER_OUTPUT_TOKEN,
@@ -25,7 +24,9 @@ use tessera_engine::ideogram46::{IN_CHANNELS, MAX_ADALN_STEPS, REF_ROWS, STEP_RO
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::{Compute, Model, Recipe, Settings, Site, Tensor};
 use tessera_overlay::OverlaySpec;
-use tessera_tasks::api::{GenerateImage, Image, ImageRequest, InvalidRequest, Sizes, Tokens};
+use tessera_tasks::api::{
+    GenerateImage, Image, ImageRequest, InvalidRequest, Painted, Sizes, Tokens,
+};
 use tessera_tasks::flow::{Hook, Scripted, Step};
 use tessera_tasks::klein::noise;
 use tessera_tasks::vision::{RgbImage, decode_image, resize_bicubic};
@@ -36,19 +37,7 @@ const MAX_VAE_CACHE: usize = 2;
 
 type RefEncoded = (Vec<f32>, Vec<(usize, usize)>);
 
-/// Magic Prompt startup policy.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum MagicMode {
-    Off,
-    Local,
-    #[default]
-    Auto,
-    Remote {
-        url: String,
-        model: String,
-        api_key: Option<String>,
-    },
-}
+pub use crate::ideogram::magic::mode::MagicMode;
 
 /// Configuration for opening an [`Ideogram46`] pipeline.
 #[derive(Clone, Debug)]
@@ -253,7 +242,7 @@ impl Ideogram46 {
     }
 
     fn open_magic(&self, progress: &Progress) -> Result<Option<MagicEngine>, Error> {
-        open_magic_engine(
+        open_engine(
             &self.dir,
             &self.opts,
             &self.overrides,
@@ -295,11 +284,7 @@ impl Ideogram46 {
             opts.text_encoder_dtype = "bf16".into();
         }
         let mut bytes = weight_bytes(&dir);
-        if matches!(opts.magic_mode, MagicMode::Local | MagicMode::Auto)
-            && dir
-                .join("magic_prompt_lora/adapter_model.safetensors")
-                .is_file()
-        {
+        if matches!(opts.magic_mode, MagicMode::Local | MagicMode::Auto) && has_adapter(&dir) {
             bytes = bytes.saturating_add(9 * 1024 * 1024 * 1024);
         }
         let offload = platform.integrated && bytes > 0 && platform.memory < bytes.saturating_mul(2);
@@ -339,7 +324,7 @@ impl Ideogram46 {
             hook,
         };
         let will_magic = matches!(pipe.opts.magic_mode, MagicMode::Local | MagicMode::Auto)
-            && pipe.dir.join("magic_prompt_lora").is_dir();
+            && has_adapter(&pipe.dir);
         let dry = tessera_engine::check::active() || tessera_engine::sizer::counting();
         if !offload {
             // Keep page cache warm across shared text_encoder and magic shards.
@@ -474,8 +459,8 @@ impl Ideogram46 {
     fn magic_by_default(&self) -> bool {
         match &self.opts.magic_mode {
             MagicMode::Off => false,
-            MagicMode::Local | MagicMode::Remote { .. } => true,
-            MagicMode::Auto => self.dir.join("magic_prompt_lora").is_dir(),
+            MagicMode::Local | MagicMode::Remote { .. } | MagicMode::Hosted { .. } => true,
+            MagicMode::Auto => has_adapter(&self.dir),
         }
     }
 
@@ -522,7 +507,7 @@ impl Ideogram46 {
         if use_magic && !self.magic_by_default() {
             return Err(invalid(match self.opts.magic_mode {
                 MagicMode::Off => "magic prompt is off on this server".into(),
-                _ => format!("no magic_prompt_lora under {}", self.dir.display()),
+                _ => format!("no {LORA_SUBFOLDER} adapter under {}", self.dir.display()),
             }));
         }
         let snapback = req.snapback.unwrap_or(self.opts.snapback);
@@ -565,7 +550,7 @@ impl Ideogram46 {
     }
 
     /// Generates `req.n` images for a T2I or multi-reference I2I [`ImageRequest`].
-    pub fn run_request(&mut self, req: &ImageRequest) -> Result<Vec<Image>, Error> {
+    pub fn run_request(&mut self, req: &ImageRequest) -> Result<Vec<Painted>, Error> {
         let plan = self.plan_request(req)?;
         let (gen_w, gen_h) = plan.size;
         let grid_h = gen_h / PIXELS_PER_OUTPUT_TOKEN;
@@ -578,16 +563,18 @@ impl Ideogram46 {
         }
 
         let mut active_prompt = req.prompt.clone();
+        let mut expansion = None;
         if plan.use_magic {
             let ar = lowest_terms_aspect(gen_w, gen_h)?;
             let exp = self.magic_engine()?.expand(
                 &req.prompt,
                 &ar,
                 &req.references,
-                Some(&plan.refs),
+                &plan.refs,
                 Some(u64::from(req.seed)),
             )?;
-            active_prompt = exp.caption;
+            active_prompt = exp.caption.clone();
+            expansion = Some(exp);
             if self.offload {
                 self.magic = None;
             }
@@ -751,7 +738,11 @@ impl Ideogram46 {
                 );
             }
             screen_image(&self.opts.hive, "output image", &rgb)?;
-            images.push(rgb_image_to_rgba(&rgb));
+            images.push(Painted {
+                image: rgb_image_to_rgba(&rgb),
+                caption: expansion.as_ref().map(|e| e.caption.clone()),
+                brief: expansion.as_ref().and_then(|e| e.brief.clone()),
+            });
         }
         if self.offload {
             self.vae_decoders.clear();
@@ -790,48 +781,6 @@ struct Planned {
     restores: bool,
     mask: Option<GrayMask>,
     change_ref: Option<RgbImage>,
-}
-
-fn open_magic_engine(
-    dir: &Path,
-    opts: &IdeogramOptions,
-    overrides: &Overrides,
-    settings: &Settings,
-    progress: &Progress,
-) -> Result<Option<MagicEngine>, Error> {
-    let lora_dir = dir.join("magic_prompt_lora");
-    match &opts.magic_mode {
-        MagicMode::Off => Ok(None),
-        MagicMode::Remote {
-            url,
-            model,
-            api_key,
-        } => Ok(Some(MagicEngine::Remote(RemoteMagicPrompt::open(
-            url.clone(),
-            model.clone(),
-            api_key.clone(),
-            &lora_dir,
-        )?))),
-        MagicMode::Local | MagicMode::Auto => {
-            if !lora_dir.is_dir() {
-                if opts.magic_mode == MagicMode::Auto {
-                    return Ok(None);
-                }
-                return Err(format!("missing magic_prompt_lora under {}", dir.display()).into());
-            }
-            let local = LocalMagicPrompt::open(
-                &dir.join("text_encoder"),
-                &lora_dir,
-                &opts.magic_dtype,
-                &opts.magic_head_dtype,
-                opts.magic_grammar,
-                &overrides.under("text_encoder"),
-                settings,
-                progress,
-            )?;
-            Ok(Some(MagicEngine::Local(local)))
-        }
-    }
 }
 
 /// Handle to an [`Ideogram46`] worker thread.
@@ -889,6 +838,11 @@ impl GenerateImage for Ideogram46Worker {
     }
 
     fn generate_request(&self, req: &ImageRequest) -> Result<Vec<Image>, Error> {
+        let painted = self.generate_painted(req)?;
+        Ok(painted.into_iter().map(|p| p.image).collect())
+    }
+
+    fn generate_painted(&self, req: &ImageRequest) -> Result<Vec<Painted>, Error> {
         let req = req.clone();
         self.0.run(move |p| p.run_request(&req))?
     }

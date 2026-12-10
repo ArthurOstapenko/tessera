@@ -3,7 +3,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tessera_http::{Request, Response, base64};
-use tessera_tasks::api::{GenerateImage, ImageRequest, Sizes, error_status, fresh};
+use tessera_tasks::api::{GenerateImage, ImageRequest, Painted, Sizes, error_status, fresh};
 use tessera_tasks::audio::multipart_parts;
 use tessera_tasks::png;
 use tessera_tasks::vision::decode_uri;
@@ -102,15 +102,24 @@ pub fn edits(paint: &dyn GenerateImage, req: &Request, created: u64) -> Response
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let images = match paint.generate_request(&img_req) {
-        Ok(imgs) => imgs,
+    let painted = match paint.generate_painted(&img_req) {
+        Ok(painted) => painted,
         Err(e) => return fail(error_status(&e), e.to_string(), None),
     };
-    let data: Vec<Value> = images
-        .iter()
-        .map(|i| json!({"b64_json": base64(&png::encode(i))}))
-        .collect();
+    let data: Vec<Value> = painted.iter().map(picture).collect();
     Response::json(200, &json!({"created": created, "data": data}))
+}
+
+/// One images response entry, with any Magic Prompt rewrite.
+pub fn picture(painted: &Painted) -> Value {
+    let mut item = json!({"b64_json": base64(&png::encode(&painted.image))});
+    if let Some(caption) = &painted.caption {
+        item["revised_prompt"] = json!(caption);
+    }
+    if let Some(brief) = &painted.brief {
+        item["brief"] = json!(brief);
+    }
+    item
 }
 
 fn parse_multipart_edit(

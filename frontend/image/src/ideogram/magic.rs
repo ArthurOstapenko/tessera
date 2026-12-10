@@ -1,16 +1,18 @@
 //! Ideogram 4.6 Magic Prompt: local Qwen3-VL and remote clients.
 
+pub(super) mod mode;
+pub(super) mod remote;
 mod schema;
 pub(super) mod thumb;
 
 use image::ImageEncoder;
 use image::codecs::png::PngEncoder;
 use jpeg_encoder::{ChromaSubsamplingMethod, ColorType, Encoder, SamplingFactor};
+pub use remote::{HostedMagicPrompt, PRESETS, Preset, RemoteMagicPrompt};
 use schema::{CallKind, GuideCache};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, mpsc};
-use std::time::Duration;
 use tessera_bundle::family::qwen3_vl::{load_magic_vision, magic_vlm};
 use tessera_bundle::{DecoderVision, Overrides};
 use tessera_engine::form::BF16_FORM;
@@ -29,7 +31,6 @@ const DEFAULT_MAX_NEW_TOKENS: usize = 4096;
 const REFERENCE_MAX_SIDE_PX: usize = 1024;
 const REFERENCE_JPEG_QUALITY: u8 = 90;
 const MAX_ASPECT_QUOTIENT: usize = 6;
-const REMOTE_TIMEOUT: Duration = Duration::from_secs(600);
 
 const ELEM_KEY_ORDER_TEXT: &[&str] = &["type", "bbox", "text", "desc", "color_palette"];
 const ELEM_KEY_ORDER_OBJ: &[&str] = &["type", "bbox", "desc", "color_palette"];
@@ -42,10 +43,12 @@ const INSTR_KEY_ORDER: &[&str] = &[
 ];
 const INSTR_ENTRY_ORDER: &[&str] = &["type", "desc"];
 
-/// Expanded prompt result carrying final Ideogram 4.6 caption.
+/// One expansion: the caption, and the brief it came from.
 #[derive(Clone, Debug)]
 pub struct Expansion {
     pub caption: String,
+    /// The text-to-image brief. `None` for edits and hosted presets.
+    pub brief: Option<String>,
 }
 
 /// System prompts loaded verbatim from `magic_prompt_lora/system_prompts.json`.
@@ -138,6 +141,12 @@ fn gcd(mut a: usize, mut b: usize) -> usize {
     a.max(1)
 }
 
+/// `width:height` reduced by their gcd.
+fn reduced(width: usize, height: usize) -> String {
+    let d = gcd(width, height);
+    format!("{}:{}", width / d, height / d)
+}
+
 /// `width:height` reduced by gcd and clamped to `1:6..6:1`.
 pub(crate) fn lowest_terms_aspect(width: usize, height: usize) -> Result<String, Error> {
     if width == 0 || height == 0 {
@@ -149,18 +158,22 @@ pub(crate) fn lowest_terms_aspect(width: usize, height: usize) -> Result<String,
     if height > MAX_ASPECT_QUOTIENT * width {
         return Ok(format!("1:{MAX_ASPECT_QUOTIENT}"));
     }
-    let d = gcd(width, height);
-    Ok(format!("{}:{}", width / d, height / d))
+    Ok(reduced(width, height))
 }
 
 fn t2i_user_turn(aspect_ratio: &str, text: &str) -> String {
     format!("Aspect ratio: {aspect_ratio}\nPrompt: {text}")
 }
 
-fn i2i_user_text(prompt: &str, sizes: &[(usize, usize)]) -> Result<String, Error> {
+/// The edit request text. LoRA calls `clamp` the ratios.
+fn i2i_user_text(prompt: &str, sizes: &[(usize, usize)], clamp: bool) -> Result<String, Error> {
     let mut lines = Vec::with_capacity(sizes.len());
     for (i, &(w, h)) in sizes.iter().enumerate() {
-        lines.push(format!("  image {}: {}", i + 1, lowest_terms_aspect(w, h)?));
+        let ratio = match clamp {
+            true => lowest_terms_aspect(w, h)?,
+            false => reduced(w, h),
+        };
+        lines.push(format!("  image {}: {ratio}", i + 1));
     }
     Ok(format!(
         "REFERENCE IMAGE ASPECT RATIOS:\n{}\n\nUSER PROMPT:\n{prompt}",
@@ -182,36 +195,21 @@ fn chat_text(system_prompt: &str, user_text: &str, images: usize) -> String {
     out
 }
 
-/// A reference as training shrank it, and its original size.
-fn shrink_reference(
-    raw: &[u8],
-    decoded: Option<&RgbImage>,
-) -> Result<(Vec<u8>, (usize, usize)), Error> {
-    let owned;
-    let im = match decoded {
-        Some(im) => im,
-        None => {
-            owned = decode_image(raw)?;
-            &owned
-        }
-    };
-    let size = (im.width, im.height);
-    if im.width.max(im.height) <= REFERENCE_MAX_SIDE_PX {
-        return Ok((raw.to_vec(), size));
-    }
-    let small = thumbnail(im, REFERENCE_MAX_SIDE_PX);
-    Ok((encode_jpeg(&small)?, size))
-}
-
 type Shrunk = (Vec<Vec<u8>>, Vec<(usize, usize)>);
 
-fn shrink_all(references: &[Vec<u8>], decoded: Option<&[RgbImage]>) -> Result<Shrunk, Error> {
+/// References as training shrank them, and their original sizes.
+fn shrink_all(references: &[Vec<u8>], decoded: &[RgbImage]) -> Result<Shrunk, Error> {
+    if references.len() != decoded.len() {
+        return Err("magic prompt needs every reference decoded".into());
+    }
     let mut shrunk = Vec::with_capacity(references.len());
     let mut sizes = Vec::with_capacity(references.len());
-    for (i, raw) in references.iter().enumerate() {
-        let (bytes, size) = shrink_reference(raw, decoded.and_then(|d| d.get(i)))?;
-        shrunk.push(bytes);
-        sizes.push(size);
+    for (raw, im) in references.iter().zip(decoded) {
+        sizes.push((im.width, im.height));
+        shrunk.push(match im.width.max(im.height) <= REFERENCE_MAX_SIDE_PX {
+            true => raw.clone(),
+            false => encode_jpeg(&thumbnail(im, REFERENCE_MAX_SIDE_PX))?,
+        });
     }
     Ok((shrunk, sizes))
 }
@@ -278,8 +276,16 @@ pub(super) fn parse_brief(response: &str) -> Result<String, Error> {
     }
 }
 
-/// Removes `aspect_ratio` and element `bbox` keys and reorders element keys.
-pub(super) fn parse_t2i_caption(response: &str, strip_bboxes: bool) -> Result<String, Error> {
+/// The caption's element objects.
+fn elements(val: &mut Value) -> impl Iterator<Item = &mut Map<String, Value>> {
+    let comp = val.get_mut("compositional_deconstruction");
+    let elems = comp.and_then(|c| c.get_mut("elements"));
+    let elems = elems.and_then(Value::as_array_mut).into_iter().flatten();
+    elems.filter_map(Value::as_object_mut)
+}
+
+/// The caption object without `aspect_ratio` and, if asked, element bboxes.
+fn stripped(response: &str, strip_bboxes: bool) -> Result<Value, Error> {
     let clean = strip_code_fences(response);
     let mut val: Value = serde_json::from_str(&clean).map_err(|_| {
         format!(
@@ -291,31 +297,35 @@ pub(super) fn parse_t2i_caption(response: &str, strip_bboxes: bool) -> Result<St
         return Err("magic prompt did not return a JSON object".into());
     };
     root.shift_remove("aspect_ratio");
-    if let Some(comp) = root
-        .get_mut("compositional_deconstruction")
-        .and_then(Value::as_object_mut)
-        && let Some(elems) = comp.get_mut("elements").and_then(Value::as_array_mut)
-    {
-        for elem in elems.iter_mut() {
-            let Some(obj) = elem.as_object_mut() else {
-                continue;
-            };
-            if strip_bboxes {
-                obj.shift_remove("bbox");
-            }
-            let mut reordered = Map::new();
-            for &k in ELEM_KEY_ORDER_TEXT.iter().chain(ELEM_KEY_ORDER_OBJ.iter()) {
-                if !reordered.contains_key(k)
-                    && let Some(v) = obj.shift_remove(k)
-                {
-                    reordered.insert(k.to_string(), v);
-                }
-            }
-            for (k, v) in std::mem::take(obj) {
-                reordered.insert(k, v);
-            }
-            *obj = reordered;
+    if strip_bboxes {
+        for elem in elements(&mut val) {
+            elem.shift_remove("bbox");
         }
+    }
+    Ok(val)
+}
+
+/// Hosted T2I caption: `strip_aspect_ratio_and_bboxes`, keys kept in order.
+pub(super) fn strip_caption(response: &str, strip_bboxes: bool) -> Result<String, Error> {
+    Ok(serde_json::to_string(&stripped(response, strip_bboxes)?)?)
+}
+
+/// LoRA T2I caption: stripped, element keys in verifier order.
+pub(super) fn parse_t2i_caption(response: &str) -> Result<String, Error> {
+    let mut val = stripped(response, true)?;
+    for obj in elements(&mut val) {
+        let mut reordered = Map::new();
+        for &k in ELEM_KEY_ORDER_TEXT.iter().chain(ELEM_KEY_ORDER_OBJ.iter()) {
+            if !reordered.contains_key(k)
+                && let Some(v) = obj.shift_remove(k)
+            {
+                reordered.insert(k.to_string(), v);
+            }
+        }
+        for (k, v) in std::mem::take(obj) {
+            reordered.insert(k, v);
+        }
+        *obj = reordered;
     }
     Ok(serde_json::to_string(&val)?)
 }
@@ -775,12 +785,12 @@ impl LocalMagicPrompt {
         prompt: &str,
         aspect_ratio: &str,
         references: &[Vec<u8>],
-        decoded_refs: Option<&[RgbImage]>,
+        decoded: &[RgbImage],
         seed: Option<u64>,
     ) -> Result<Expansion, Error> {
         if !references.is_empty() {
-            let (shrunk, sizes) = shrink_all(references, decoded_refs)?;
-            let user_text = i2i_user_text(prompt, &sizes)?;
+            let (shrunk, sizes) = shrink_all(references, decoded)?;
+            let user_text = i2i_user_text(prompt, &sizes, true)?;
             let resp = self.generate(
                 CallKind::Edit,
                 &self.prompts.image_to_image,
@@ -790,6 +800,7 @@ impl LocalMagicPrompt {
             )?;
             return Ok(Expansion {
                 caption: extract_instruction_caption(&resp)?,
+                brief: None,
             });
         }
         let user1 = t2i_user_turn(aspect_ratio, prompt);
@@ -810,146 +821,33 @@ impl LocalMagicPrompt {
             seed,
         )?;
         Ok(Expansion {
-            caption: parse_t2i_caption(&cap_raw, true)?,
+            caption: parse_t2i_caption(&cap_raw)?,
+            brief: Some(brief),
         })
     }
 }
 
-/// External OpenAI-compatible Magic Prompt server (`--magic-prompt-url`).
-pub struct RemoteMagicPrompt {
-    base_url: String,
-    model: String,
-    api_key: Option<String>,
-    prompts: SystemPrompts,
-    defaults: GenDefaults,
-}
-
-impl RemoteMagicPrompt {
-    pub fn open(
-        base_url: String,
-        model: String,
-        api_key: Option<String>,
-        lora_dir: &Path,
-    ) -> Result<Self, Error> {
-        let prompts = SystemPrompts::load(lora_dir)?;
-        let defaults = GenDefaults::load(lora_dir)?;
-        Ok(Self {
-            base_url: base_url.trim_end_matches('/').to_string(),
-            model,
-            api_key,
-            prompts,
-            defaults,
-        })
-    }
-
-    fn call(
-        &self,
-        system_prompt: &str,
-        user_content: Value,
-        seed: Option<u64>,
-    ) -> Result<String, Error> {
-        let mut body = json!({
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-            ],
-            "max_tokens": DEFAULT_MAX_NEW_TOKENS,
-            "temperature": self.defaults.temperature,
-            "top_p": self.defaults.top_p,
-            "top_k": self.defaults.top_k,
-            "repetition_penalty": self.defaults.repetition_penalty,
-        });
-        if let Some(s) = seed {
-            body["seed"] = json!(s);
-        }
-        let url = format!("{}/chat/completions", self.base_url);
-        let mut req = tessera_http::client::AGENT
-            .post(&url)
-            .timeout(REMOTE_TIMEOUT)
-            .set("Content-Type", "application/json");
-        if let Some(key) = &self.api_key {
-            req = req.set("Authorization", &format!("Bearer {key}"));
-        }
-        let resp = match req.send_string(&serde_json::to_string(&body)?) {
-            Ok(resp) => resp,
-            Err(ureq::Error::Status(code, resp)) => {
-                let text = resp.into_string()?;
-                let msg = format!(
-                    "magic-prompt server returned {code}: {}",
-                    preview_utf8(&text)
-                );
-                return Err(msg.into());
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let data: Value = serde_json::from_reader(resp.into_reader())?;
-        let choice = data
-            .get("choices")
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-            .ok_or("magic-prompt server returned no choices")?;
-        if choice.get("finish_reason").and_then(Value::as_str) == Some("length") {
-            return Err("magic-prompt server hit max_tokens; response cut off".into());
-        }
-        let content = choice
-            .get("message")
-            .and_then(|m| m.get("content"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or("magic-prompt server returned an empty message")?;
-        Ok(content.to_string())
-    }
-
-    pub fn expand(
-        &self,
-        prompt: &str,
-        aspect_ratio: &str,
-        references: &[Vec<u8>],
-        decoded_refs: Option<&[RgbImage]>,
-        seed: Option<u64>,
-    ) -> Result<Expansion, Error> {
-        if !references.is_empty() {
-            let (shrunk, sizes) = shrink_all(references, decoded_refs)?;
-            let mut parts = Vec::with_capacity(shrunk.len() + 1);
-            for bytes in &shrunk {
-                let url = png_data_url(bytes)?;
-                parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
-            }
-            parts.push(json!({"type": "text", "text": i2i_user_text(prompt, &sizes)?}));
-            let resp = self.call(&self.prompts.image_to_image, Value::Array(parts), seed)?;
-            return Ok(Expansion {
-                caption: extract_instruction_caption(&resp)?,
-            });
-        }
-        let user1 = json!([{"type": "text", "text": t2i_user_turn(aspect_ratio, prompt)}]);
-        let brief = parse_brief(&self.call(&self.prompts.text_to_image_brief, user1, seed)?)?;
-        let user2 = json!([{"type": "text", "text": t2i_user_turn(aspect_ratio, &brief)}]);
-        let resp = self.call(&self.prompts.text_to_image_caption, user2, seed)?;
-        Ok(Expansion {
-            caption: parse_t2i_caption(&resp, true)?,
-        })
-    }
-}
-
-/// Active Magic Prompt backend (local Qwen3-VL or HTTP server).
+/// Active Magic Prompt backend: local Qwen3-VL, LoRA server or hosted.
 pub enum MagicEngine {
     Local(LocalMagicPrompt),
     Remote(RemoteMagicPrompt),
+    Hosted(HostedMagicPrompt),
 }
 
 impl MagicEngine {
+    /// `expand_with_brief`: the caption, and the T2I brief if any.
     pub fn expand(
         &self,
         prompt: &str,
         aspect_ratio: &str,
         references: &[Vec<u8>],
-        decoded_refs: Option<&[RgbImage]>,
+        decoded: &[RgbImage],
         seed: Option<u64>,
     ) -> Result<Expansion, Error> {
         match self {
-            Self::Local(l) => l.expand(prompt, aspect_ratio, references, decoded_refs, seed),
-            Self::Remote(r) => r.expand(prompt, aspect_ratio, references, decoded_refs, seed),
+            Self::Local(l) => l.expand(prompt, aspect_ratio, references, decoded, seed),
+            Self::Remote(r) => r.expand(prompt, aspect_ratio, references, decoded, seed),
+            Self::Hosted(h) => h.expand(prompt, aspect_ratio, decoded),
         }
     }
 }

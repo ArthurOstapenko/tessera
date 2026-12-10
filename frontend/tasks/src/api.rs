@@ -489,6 +489,26 @@ pub struct ImageRequest {
     pub verify_caption: Option<bool>,
 }
 
+/// A picture and the Magic Prompt rewrite of its prompt.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Painted {
+    pub image: Image,
+    /// The caption the model read, when Magic Prompt wrote one.
+    pub caption: Option<String>,
+    /// The text-to-image brief the caption came from.
+    pub brief: Option<String>,
+}
+
+impl From<Image> for Painted {
+    fn from(image: Image) -> Self {
+        Self {
+            image,
+            caption: None,
+            brief: None,
+        }
+    }
+}
+
 /// Prompts to pictures. Calls can block.
 pub trait GenerateImage: Send + Sync {
     fn sizes(&self) -> Sizes;
@@ -504,6 +524,12 @@ pub trait GenerateImage: Send + Sync {
     /// Whether this painter supports image-to-image reference edits.
     fn supports_edits(&self) -> bool {
         false
+    }
+
+    /// [`Self::generate_request`], with the caption Magic Prompt wrote for each picture.
+    fn generate_painted(&self, req: &ImageRequest) -> Result<Vec<Painted>, Error> {
+        let images = self.generate_request(req)?;
+        Ok(images.into_iter().map(Painted::from).collect())
     }
 
     /// Generates or edits images from a full `ImageRequest`.

@@ -36,6 +36,8 @@ const IDEOGRAM_FLAGS: &[Flag] = &[
     Flag::switch("--no-snapback"),
     Flag::switch("--no-verify-caption"),
     Flag::text("--magic-prompt-url-key", "<key>"),
+    Flag::text("--magic-prompt-key", "<key>"),
+    Flag::switch("--no-strip-bboxes"),
     Flag::text("--hive-text-key", "<key>"),
     Flag::text("--hive-visual-key", "<key>"),
     Flag::text("--script", "<file.js>"),
@@ -120,32 +122,9 @@ fn open_ideogram(load: &Load, settings: Settings) -> Result<(), String> {
     opts.script = load.given("--script").map(PathBuf::from);
     opts.loras = o.overlay_config()?.overlays;
 
-    let mode = load.given("--magic-prompt").map(str::to_ascii_lowercase);
-    opts.magic_mode = match (load.given("--magic-prompt-url"), mode.as_deref()) {
-        (Some(_), Some("off" | "false" | "0")) => {
-            return Err("--magic-prompt-url conflicts with --magic-prompt off".into());
-        }
-        (Some(url), _) => MagicMode::Remote {
-            url: url.to_string(),
-            model: load
-                .given("--magic-prompt-model")
-                .unwrap_or("magic-prompt-llm")
-                .to_string(),
-            api_key: secret(load, "--magic-prompt-url-key", "MAGIC_PROMPT_URL_KEY"),
-        },
-        (None, None) => opts.magic_mode,
-        (None, Some("off" | "false" | "0")) => MagicMode::Off,
-        (None, Some("local" | "on" | "true" | "1" | "qwen3-vl-lora")) => MagicMode::Local,
-        (None, Some("auto")) => MagicMode::Auto,
-        (None, Some(other)) => {
-            return Err(format!(
-                "unsupported --magic-prompt `{other}` (use off, auto, local, or --magic-prompt-url)"
-            ));
-        }
-    };
-    if load.given("--magic-prompt-model").is_some() && load.given("--magic-prompt-url").is_none() {
-        return Err("--magic-prompt-model needs --magic-prompt-url".into());
-    }
+    opts.magic_mode = MagicMode::from_flags(&|flag| load.given(flag), &|flag, var| {
+        secret(load, flag, var)
+    })?;
 
     let worker = spawn(
         o.model.clone(),

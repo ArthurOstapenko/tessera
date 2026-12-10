@@ -1,0 +1,160 @@
+//! Magic Prompt startup policy, from flags to an open backend.
+
+use super::{HostedMagicPrompt, LocalMagicPrompt, MagicEngine, PRESETS, Preset, RemoteMagicPrompt};
+use crate::ideogram::pipeline::IdeogramOptions;
+use std::path::Path;
+use tessera_bundle::Overrides;
+use tessera_engine::Settings;
+use tessera_engine::progress::Progress;
+use tessera_tasks::Error;
+
+/// The adapter folder inside the weights repository.
+pub(crate) const LORA_SUBFOLDER: &str = "magic_prompt_lora";
+const LORA_MAGIC_PROMPT: &str = "qwen3-vl-lora";
+const SERVER_MODEL_NAME: &str = "magic-prompt-llm";
+/// Magic Prompt startup policy.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum MagicMode {
+    Off,
+    Local,
+    #[default]
+    Auto,
+    Remote {
+        url: String,
+        model: String,
+        api_key: Option<String>,
+    },
+    /// A hosted preset, called through OpenRouter.
+    Hosted {
+        preset: &'static Preset,
+        api_key: String,
+        strip_bboxes: bool,
+    },
+}
+
+/// A flag's value by name. Switches give an empty value.
+pub type Given<'a> = dyn Fn(&str) -> Option<&'a str> + 'a;
+
+/// A secret from a flag, else from an environment variable.
+pub type Secret<'a> = dyn Fn(&str, &str) -> Option<String> + 'a;
+
+impl MagicMode {
+    /// The mode the `--magic-prompt` flags pick.
+    pub fn from_flags<'a>(given: &Given<'a>, secret: &Secret<'_>) -> Result<Self, String> {
+        let names: Vec<&str> = PRESETS.iter().map(|p| p.name).collect();
+        let mode = given("--magic-prompt").map(str::to_ascii_lowercase);
+        let url = given("--magic-prompt-url");
+        let preset = mode.as_deref().and_then(Preset::named);
+        if given("--magic-prompt-model").is_some() && url.is_none() {
+            return Err("--magic-prompt-model needs --magic-prompt-url".into());
+        }
+        let keep_bboxes = given("--no-strip-bboxes").is_some();
+        if keep_bboxes && preset.is_none() {
+            let hosted = names.join(" or ");
+            return Err(format!("--no-strip-bboxes needs --magic-prompt {hosted}"));
+        }
+        if let Some(preset) = preset {
+            if url.is_some() {
+                return Err(format!(
+                    "--magic-prompt-url needs --magic-prompt {LORA_MAGIC_PROMPT}"
+                ));
+            }
+            let Some(api_key) = secret("--magic-prompt-key", "MAGIC_PROMPT_API_KEY") else {
+                return Err(format!(
+                    "magic prompt is enabled but no API key was found. Set MAGIC_PROMPT_API_KEY, \
+                     pass --magic-prompt-key, pick --magic-prompt {LORA_MAGIC_PROMPT} (runs \
+                     locally, no key), or disable expansion with --magic-prompt off"
+                ));
+            };
+            let strip_bboxes = !keep_bboxes;
+            return Ok(Self::Hosted {
+                preset,
+                api_key,
+                strip_bboxes,
+            });
+        }
+        let picked = match mode.as_deref() {
+            None | Some("auto") => Self::Auto,
+            Some("off" | "false" | "0") => Self::Off,
+            Some("local" | "on" | "true" | "1" | LORA_MAGIC_PROMPT) => Self::Local,
+            Some(other) => {
+                return Err(format!(
+                    "unsupported --magic-prompt `{other}` (use off, auto, local, {}, or --magic-prompt-url)",
+                    names.join(", ")
+                ));
+            }
+        };
+        match url {
+            Some(_) if picked == Self::Off => {
+                Err("--magic-prompt-url conflicts with --magic-prompt off".into())
+            }
+            Some(url) => Ok(Self::Remote {
+                url: url.to_string(),
+                model: (given("--magic-prompt-model").unwrap_or(SERVER_MODEL_NAME)).to_string(),
+                api_key: secret("--magic-prompt-url-key", "MAGIC_PROMPT_URL_KEY"),
+            }),
+            None => Ok(picked),
+        }
+    }
+}
+
+/// Whether `dir` holds the Magic Prompt adapter weights.
+pub(crate) fn has_adapter(dir: &Path) -> bool {
+    dir.join(LORA_SUBFOLDER)
+        .join("adapter_model.safetensors")
+        .is_file()
+}
+
+/// Opens the backend `opts.magic_mode` picks, or `None`.
+pub(crate) fn open_engine(
+    dir: &Path,
+    opts: &IdeogramOptions,
+    overrides: &Overrides,
+    settings: &Settings,
+    progress: &Progress,
+) -> Result<Option<MagicEngine>, Error> {
+    let lora_dir = dir.join(LORA_SUBFOLDER);
+    match &opts.magic_mode {
+        MagicMode::Off => Ok(None),
+        MagicMode::Hosted {
+            preset,
+            api_key,
+            strip_bboxes,
+        } => Ok(Some(MagicEngine::Hosted(HostedMagicPrompt::new(
+            preset,
+            api_key.clone(),
+            *strip_bboxes,
+        )))),
+        MagicMode::Remote {
+            url,
+            model,
+            api_key,
+        } => Ok(Some(MagicEngine::Remote(RemoteMagicPrompt::open(
+            url.clone(),
+            model.clone(),
+            api_key.clone(),
+            &lora_dir,
+        )?))),
+        MagicMode::Local | MagicMode::Auto => {
+            if !has_adapter(dir) {
+                if opts.magic_mode == MagicMode::Auto {
+                    return Ok(None);
+                }
+                return Err(
+                    format!("missing {LORA_SUBFOLDER} adapter under {}", dir.display()).into(),
+                );
+            }
+            let local = LocalMagicPrompt::open(
+                &dir.join("text_encoder"),
+                &lora_dir,
+                &opts.magic_dtype,
+                &opts.magic_head_dtype,
+                opts.magic_grammar,
+                &overrides.under("text_encoder"),
+                settings,
+                progress,
+            )?;
+            Ok(Some(MagicEngine::Local(local)))
+        }
+    }
+}

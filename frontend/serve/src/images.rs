@@ -5,8 +5,7 @@ use crate::wire::{self, Bag, Bagged, Refusal, bad, refuse};
 use crate::{Slot, reply};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tessera_tasks::api::{ImageRequest, Sizes, error_status, fresh};
-use tessera_tasks::png;
+use tessera_tasks::api::{ImageRequest, Painted, Sizes, error_status, fresh};
 
 /// The `/v1/images/generations` body with optional Ideogram knobs.
 #[derive(Deserialize)]
@@ -95,7 +94,7 @@ pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
             return Err(bad("`b64_json` is the supported format", "response_format"));
         }
         let seed = r.seed.unwrap_or_else(fresh);
-        let images = if paint.supports_rect() {
+        let painted = if paint.supports_rect() {
             let size = rect_size(r.size.as_deref(), paint.sizes())?;
             let req = ImageRequest {
                 prompt: r.prompt,
@@ -113,17 +112,15 @@ pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
                 ..ImageRequest::default()
             };
             paint
-                .generate_request(&req)
+                .generate_painted(&req)
                 .map_err(|e| refuse(error_status(&e), e.to_string(), None))?
         } else {
             let size = side(r.size.as_deref(), paint.sizes())?;
-            paint
-                .generate(&r.prompt, n, seed, size)
-                .map_err(|e| refuse(error_status(&e), e.to_string(), None))?
+            let images = (paint.generate(&r.prompt, n, seed, size))
+                .map_err(|e| refuse(error_status(&e), e.to_string(), None))?;
+            images.into_iter().map(Painted::from).collect()
         };
-        let data: Vec<Value> = (images.iter())
-            .map(|i| json!({"b64_json": base64(&png::encode(i))}))
-            .collect();
+        let data: Vec<Value> = painted.iter().map(tessera_image::http::picture).collect();
         Ok(json!({"created": wire::now(), "data": data}))
     })
 }
