@@ -311,8 +311,11 @@ fn hc_up_mxfp8_parity() {
         (4, 4, 48, 96, Compute::Exact, false),
         (8, 4, 64, 160, Compute::Bf16, false),
         (12, 4, 48, 320, Compute::Bf16, true),
+        (16, 4, 2048, 256, Compute::Bf16, true),
         (17, 4, 48, 320, Compute::Bf16, true),
+        (32, 4, 64, 288, Compute::Bf16, false),
         (64, 4, 64, 320, Compute::Bf16, true),
+        (64, 4, 2048, 256, Compute::Bf16, true),
         (65, 4, 64, 320, Compute::Bf16, true),
         (129, 4, 64, 320, Compute::Bf16, true),
         (129, 4, 16, 384, Compute::Bf16, false),
@@ -369,7 +372,7 @@ fn check_hc4_tc_rounding(settings: &Settings) {
     };
 
     let ref_m1 = run_rows(1);
-    for m in [17usize, 65] {
+    for m in [7usize, 16, 17, 32, 48, 64, 65] {
         let got = run_rows(m);
         for row in 0..m {
             let slice = &got[row * h as usize..(row + 1) * h as usize];
@@ -428,13 +431,13 @@ fn mxfp8_k32_knobs_scope() {
     let tuned = with_knobs(
         base.clone(),
         "mxfp8_k32",
-        &["str_min=4", "m16_min=6", "tc_min=1"],
+        &["str_min=4", "m16_min=6", "tc_min=1", "n16_min=6"],
     );
     for g in [&g_hc, &g_mm] {
         let (s0, s1) = (step(g, 1, &base), step(g, 1, &tuned));
-        for (s, vals) in [(&s0, [8, 2, 2]), (&s1, [4, 6, 1])] {
+        for (s, vals) in [(&s0, [8, 2, 2, 5]), (&s1, [4, 6, 1, 6])] {
             let txt = step_text(s);
-            for (k, v) in ["MK_STR_MIN", "MK_M16_MIN", "MK_TC_MIN"]
+            for (k, v) in ["MK_STR_MIN", "MK_M16_MIN", "MK_TC_MIN", "MK_N16_MIN"]
                 .into_iter()
                 .zip(vals)
             {
@@ -444,17 +447,27 @@ fn mxfp8_k32_knobs_scope() {
         assert_ne!(s0.kernel.load_key(), s1.kernel.load_key());
     }
 
+    assert_eq!(
+        [16u64, 32, 64].map(|r| step_entry(&step(&g_hc, r, &base))),
+        ["mk_hc4_m16_tc", "mk_hc4_m32_tc", "mk_hc4_m64_tc"]
+    );
+    let dev_no_n16 = with_knobs(base.clone(), "mxfp8_k32", &["hc4_n16_max_m=0"]);
+    assert_eq!(
+        [16u64, 32, 64].map(|r| step_entry(&step(&g_hc, r, &dev_no_n16))),
+        ["mk_hc4_tc", "mk_hc4_tc", "mk_hc4_tc"]
+    );
+
     let dev_lo = with_knobs(base.clone(), "mxfp8_k32", &["m128_min_rows=33"]);
     let dev_hi = with_knobs(base.clone(), "mxfp8_k32", &["m128_min_rows=128"]);
-    for (g, e64, e128) in [
-        (&g_hc, "mk_hc4_tc", "mk_hc4_128_tc"),
-        (&g_mm, "mk_mm_tc", "mk_mm128_tc"),
+    for (g, e64, e65_hi, e128) in [
+        (&g_hc, "mk_hc4_m64_tc", "mk_hc4_tc", "mk_hc4_128_tc"),
+        (&g_mm, "mk_mm_tc", "mk_mm_tc", "mk_mm128_tc"),
     ] {
         let (s64, s65) = (step(g, 64, &base), step(g, 65, &base));
         let (s64_lo, s65_hi) = (step(g, 64, &dev_lo), step(g, 65, &dev_hi));
         assert_eq!(
             [&s64, &s65, &s64_lo, &s65_hi].map(step_entry),
-            [e64, e128, e128, e64]
+            [e64, e128, e128, e65_hi]
         );
         assert_ne!(s64.kernel.load_key(), s64_lo.kernel.load_key());
         assert_ne!(s65.kernel.load_key(), s65_hi.kernel.load_key());
@@ -470,7 +483,7 @@ fn mxfp8_k32_knobs_scope() {
         &["str_min=4,rows=1..16", "m128_min_rows=33,rows=1..20"],
     );
     for (g, e64, e128) in [
-        (&d_hc, "mk_hc4_tc", "mk_hc4_128_tc"),
+        (&d_hc, "mk_hc4_m64_tc", "mk_hc4_128_tc"),
         (&d_mm, "mk_mm_tc", "mk_mm128_tc"),
     ] {
         assert!(step_text(&step(g, 16, &dev_sc)).contains("#define MK_STR_MIN 4"));

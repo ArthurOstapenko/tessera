@@ -83,7 +83,9 @@ fn knobs_and_bounds() {
         ("mxfp8_k32:str_min", 10),
         ("mxfp8_k32:m16_min", 9),
         ("mxfp8_k32:tc_min", 3),
+        ("mxfp8_k32:n16_min", 7),
         ("mxfp8_k32:m128_min_rows", 32),
+        ("mxfp8_k32:hc4_n16_max_m", 65),
     ];
     assert!(bad.into_iter().all(|(k, v)| kn.set(k, v).is_err()));
 }

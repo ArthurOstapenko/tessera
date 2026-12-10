@@ -29,16 +29,6 @@ TESSERA_FN void mk_st_e2(u8* p, u64 idx, float v0, float v1, bool bf16) {
     else *reinterpret_cast<float2*>(reinterpret_cast<float*>(p) + idx) = make_float2(v0, v1);
 }
 
-TESSERA_FN uint4 mk_ld_evict4_safe(const u8* w, u64 p, u64 w_total, u64 pol) {
-    if (p + 16ull <= w_total) return lu_ld_evict4(w + p, pol);
-    u32 w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u, rem = (p < w_total) ? u32(w_total - p) : 0u;
-#pragma unroll 1
-    for (u32 j = 0u; j < rem; j++) {
-        u32 b = u32(__ldg(w + p + u64(j))) << ((j & 3u) << 3u);
-        if (j < 4u) w0 |= b; else if (j < 8u) w1 |= b; else if (j < 12u) w2 |= b; else w3 |= b;
-    }
-    return make_uint4(w0, w1, w2, w3);
-}
 TESSERA_FN uint2 mk_ld_sm2(const u32* s, u32 w, u32 sh) {
     if (sh == 0u) return make_uint2(s[w], s[w + 1u]);
     u32 a = s[w], b = s[w + 1u], c = s[w + 2u];
@@ -626,6 +616,18 @@ extern "C" __global__ __launch_bounds__(MK_TC_THREADS, MK_TC_MIN) void mk_hc_tc(
     const u8* x, const u8* w, const u8* hn, u8* out, u32 m, u32 h, u32 k, u32 hc, u32 flags) {
     mk_tc<true, 64u, 64u, 2u, 4u, 2u, MK_TC_THREADS, true>(x, w, hn, out, m, h, k, hc, flags);
 }
+
+#define MK_HC4_N16(NAME, BM, BLK)                                                                  \
+    extern "C" __global__ __launch_bounds__(MK_TC_THREADS, BLK) void NAME(                         \
+        const u8* x, const u8* w, const u8* hn, u8* out, u32 m, u32 h, u32 k, u32 hc, u32 flags) { \
+        (void)hc;                                                                                  \
+        mk_tc_fast_n16<BM>(x, w, hn, out, m, h, k, flags);                                         \
+    }
+
+MK_HC4_N16(mk_hc4_m16_tc, 16u, MK_N16_M16_BLK)
+MK_HC4_N16(mk_hc4_m32_tc, 32u, MK_N16_M32_BLK)
+MK_HC4_N16(mk_hc4_m64_tc, 64u, MK_N16_M64_BLK)
+#undef MK_HC4_N16
 
 extern "C" __global__ __launch_bounds__(MK_MM_THREADS, MK_TC_MIN) void mk_hc4_tc(
     const u8* x, const u8* w, const u8* hn, u8* out, u32 m, u32 h, u32 k, u32 hc, u32 flags) {
