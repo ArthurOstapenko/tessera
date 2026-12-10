@@ -211,22 +211,22 @@ TESSERA_FN void fp8_load_q_row(
     sc1 = 0u;
 #pragma unroll
     for (u32 ks = 0u; ks < FP8_KS; ks++) {
-        q_tmp[ks][dst] = 0u;
-        q_tmp[ks][dst + 2u] = 0u;
-        u32 sb = 127u;
+        float4 a0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 a2 = a0;
         if (qp != nullptr) {
-            float4 a0 = fp8_ld4(qp + ks * 32u + (l << 2u));
-            float4 a2 = fp8_ld4(qp + ks * 32u + (l << 2u) + 16u);
+            a0 = fp8_ld4(qp + ks * 32u + (l << 2u));
+            a2 = fp8_ld4(qp + ks * 32u + (l << 2u) + 16u);
             a0.x *= sc_l2; a0.y *= sc_l2; a0.z *= sc_l2; a0.w *= sc_l2;
             a2.x *= sc_l2; a2.y *= sc_l2; a2.z *= sc_l2; a2.w *= sc_l2;
-            float qm = fmaxf(
-                fmaxf(fmaxf(fabsf(a0.x), fabsf(a0.y)), fmaxf(fabsf(a0.z), fabsf(a0.w))),
-                fmaxf(fmaxf(fabsf(a2.x), fabsf(a2.y)), fmaxf(fabsf(a2.z), fabsf(a2.w))));
-            float inv = 1.0f;
-            sb = mma::mx_scale(fp8_row_max4(qm), inv);
-            q_tmp[ks][dst] = fp8_pack4(a0.x * inv, a0.y * inv, a0.z * inv, a0.w * inv);
-            q_tmp[ks][dst + 2u] = fp8_pack4(a2.x * inv, a2.y * inv, a2.z * inv, a2.w * inv);
         }
+        float qm = fmaxf(
+            fmaxf(fmaxf(fabsf(a0.x), fabsf(a0.y)), fmaxf(fabsf(a0.z), fabsf(a0.w))),
+            fmaxf(fmaxf(fabsf(a2.x), fabsf(a2.y)), fmaxf(fabsf(a2.z), fabsf(a2.w))));
+        // All lanes shuffle. Rows past `m` give scale 127.
+        float inv = 1.0f;
+        u32 sb = mma::mx_scale(fp8_row_max4(qm), inv);
+        q_tmp[ks][dst] = fp8_pack4(a0.x * inv, a0.y * inv, a0.z * inv, a0.w * inv);
+        q_tmp[ks][dst + 2u] = fp8_pack4(a2.x * inv, a2.y * inv, a2.z * inv, a2.w * inv);
         if (ks < 4u) sc0 |= (sb & 0xffu) << (ks << 3u);
         else sc1 |= (sb & 0xffu) << ((ks - 4u) << 3u);
     }

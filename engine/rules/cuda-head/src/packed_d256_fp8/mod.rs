@@ -577,10 +577,6 @@ fn build_attn_drafts(
         crate::peel_row_slice(tree, site.k, a.queries, kvw, 8).unwrap_or((site.k, kvw, 0));
     let (v, vs, vo) =
         crate::peel_row_slice(tree, site.v, a.queries, kvw, 8).unwrap_or((site.v, kvw, 0));
-    // Split prep hangs unless rows fill whole key tiles.
-    if !a.queries.is_multiple_of(BK) {
-        return (!drafts.is_empty()).then_some((site, drafts));
-    }
     let prep = Draft::new(
         PackedD256Fp8Prep {
             m: a.queries,

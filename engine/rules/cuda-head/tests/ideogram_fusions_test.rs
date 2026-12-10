@@ -517,7 +517,7 @@ fn flash_d512_cuda_parity() {
 #[test]
 fn packed_fp8_parity() {
     let gpu = cuda_run();
-    let (rows, heads, hd) = (768usize, 8usize, 256usize);
+    let (heads, hd) = (8usize, 256usize);
     let mk_graph = |dt: DType, causal: bool| {
         let m = Model::new(vec![Dim::bounded(Rows, 1024)]);
         let p = kp(
@@ -532,25 +532,26 @@ fn packed_fp8_parity() {
         let o = m.attend_packed(causal, 1.0 / (hd as f32).sqrt(), [&q, &k, &v], &bounds);
         m.finish([(Role::Logits, &o)])
     };
-    let bnd: Vec<u32> = (0..rows as u32)
-        .flat_map(|r| match r {
-            400 => [400, 400],
-            0..317 => [0, 317],
-            _ => [317, rows as u32],
-        })
-        .collect();
     // FP8 needs the opt-in and never serves causal attention.
     let fp8 = |s: &tessera_lower::Step| s.kernel.name().starts_with("flash_packed_d256_fp8");
     let plain = test_dev(gpu.as_ref(), BF16_FORM);
     for (causal, dev) in [(true, fp8_on(plain.clone())), (false, plain)] {
-        let at = [(Rows, rows as u64)];
-        let cp = lower(&mk_graph(DType::Bf16, causal), 0, &at, &dev).unwrap();
+        let cp = lower(&mk_graph(DType::Bf16, causal), 0, &[(Rows, 768)], &dev).unwrap();
         assert!(!cp.steps.iter().any(fp8), "FP8 attention, causal={causal}");
     }
-    for (bf16, form, dt) in [
-        (true, BF16_FORM, DType::Bf16),
-        (false, F32_FORM, DType::F32),
+    // 389 rows end inside a warp, so its lanes split.
+    for (rows, bf16, form, dt) in [
+        (768usize, true, BF16_FORM, DType::Bf16),
+        (389, true, BF16_FORM, DType::Bf16),
+        (768, false, F32_FORM, DType::F32),
     ] {
+        let bnd: Vec<u32> = (0..rows as u32)
+            .flat_map(|r| match r {
+                400 => [400, 400],
+                0..317 => [0, 317],
+                _ => [317, rows as u32],
+            })
+            .collect();
         let dev = fp8_on(test_dev(gpu.as_ref(), form));
         if !mx_tiles(&dev) {
             return;
@@ -565,12 +566,11 @@ fn packed_fp8_parity() {
         let mut rng = Rng(0xF825_6001);
         let len = rows * heads * hd;
         let (mut qv, kv, mut vv) = (rng.vec(len, 0.9), rng.vec(len, 0.9), rng.vec(len, 0.9));
-        for v in &mut vv[(64 * heads * hd)..(128 * heads * hd)] {
-            *v *= 8.0;
-        }
-        // Peaky rows push small P values below the E4M3 range.
-        for v in &mut qv[(128 * heads * hd)..(192 * heads * hd)] {
-            *v *= 8.0;
+        // Big V rows and peaky Q rows: P underflows E4M3.
+        for (x, lo) in [(&mut vv, 64), (&mut qv, 128)] {
+            for v in &mut x[(lo * heads * hd)..((lo + 64) * heads * hd)] {
+                *v *= 8.0;
+            }
         }
         let sh = vec![rows, heads, hd];
         let bt = Tensor::u32(vec![rows, 2], bnd.clone());
