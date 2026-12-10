@@ -2,7 +2,8 @@
 
 use super::admit::Headroom;
 use super::mode::Lone;
-use super::{BatchCore, BatchMtp, DEFAULT_SLICES, RoundHost};
+use super::{BatchCore, BatchMtp, DEFAULT_SLICES};
+use crate::batch_dual::round::{Round, SlotDraft};
 use crate::suffix::SuffixCfg;
 use tessera_engine_comm::{Reader, Writer};
 use tessera_models::dflash_beam::{
@@ -77,10 +78,10 @@ impl BatchMtp<'_> {
     /// Takes runtime knobs. `--max-batch-rows` goes after.
     pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
         self.core.tune(&knob);
-        self.coalesce_cuts.tune(&knob);
-        self.mode = lone(&knob);
+        self.draft.coalesce_cuts.tune(&knob);
+        self.draft.mode = lone(&knob);
         let probe = knob("spec", "depth_probe").unwrap_or(LoadDepth::DEFAULT_PROBE);
-        if let Some(load) = &mut self.load {
+        if let Some(load) = &mut self.draft.load {
             load.set_probe(probe);
         }
         self
@@ -101,10 +102,10 @@ pub(crate) struct Policy {
 
 impl Policy {
     /// The knobs `host` runs with on this rank.
-    pub(crate) fn of<'a>(host: &mut impl RoundHost<'a>) -> Self {
-        let lone = host.lone().map_or_else(Lone::default, |l| *l);
-        let probe = host.load().map_or(0, |l| l.probe());
-        let core = host.core();
+    pub(crate) fn of<'a, D: SlotDraft<'a>>(r: &mut Round<'a, D>) -> Self {
+        let lone = r.draft.lone().map_or_else(Lone::default, |l| *l);
+        let probe = r.draft.load().map_or(0, |l| l.probe());
+        let core = &r.core;
         Self {
             chunk: core.prefill_chunk,
             pool: core.pool,
@@ -116,14 +117,14 @@ impl Policy {
     }
 
     /// Runs `host` with these knobs.
-    pub(crate) fn set<'a>(self, host: &mut impl RoundHost<'a>) {
-        if let Some(lone) = host.lone() {
+    pub(crate) fn set<'a, D: SlotDraft<'a>>(self, r: &mut Round<'a, D>) {
+        if let Some(lone) = r.draft.lone() {
             *lone = self.lone;
         }
-        if let Some(load) = host.load() {
+        if let Some(load) = r.draft.load() {
             load.set_probe(self.probe);
         }
-        let core = host.core();
+        let core = &mut r.core;
         core.prefill_chunk = self.chunk;
         core.pool = self.pool;
         core.suffix = self.suffix;

@@ -253,18 +253,22 @@ impl DualCfg {
         }
         let slots = target.slots().min(drafter_slots);
         let max_ctx = drafter_ctx.map_or(target.context(), |c| target.context().min(c));
-        let moe = target.moe_shape();
         let spec_len = SpecLen::fixed(max_k).with_cost(cost);
+        let mut cfg = Self::of(spec_len, target.moe_shape());
+        cfg.tap_width = tap_width;
+        Ok((BatchCore::new(target, slots, max_ctx, true), cfg))
+    }
+
+    pub(crate) fn of(spec_len: SpecLen, moe: Option<(usize, usize)>) -> Self {
         let adaptive = init_adaptive(&spec_len, moe);
-        let cfg = Self {
+        Self {
             spec_len,
             adaptive,
             moe,
             pending_timing: None,
-            tap_width,
+            tap_width: 0,
             interleave: Box::new(Cooldown::default()),
-        };
-        Ok((BatchCore::new(target, slots, max_ctx, true), cfg))
+        }
     }
 
     pub fn set_spec_len(&mut self, spec_len: SpecLen) {

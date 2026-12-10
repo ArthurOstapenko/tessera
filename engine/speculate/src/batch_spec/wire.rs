@@ -1,94 +1,117 @@
 //! Wire codec and rank loop for batched speculative rounds.
 
-use super::mode::Lone;
 use super::tuned::Policy;
-use super::{Admitted, BatchCore, BatchMtp, retire_from};
+use super::{Admitted, retire_from};
+use crate::batch_dual::round::{Round, SlotDraft};
 use tessera_engine_comm::{Reader, Writer};
-use tessera_engine_hooks::{Error, Event, ExactAdopt, Reason, Request};
+use tessera_engine_hooks::{Error, ExactAdopt, Request, Sink, queue_request};
+use tessera_models::dflash_ttt::TttState;
 use tessera_run::Error as RunError;
-use tessera_speculate_core::spec_len::LoadDepth;
 
-/// Shared coordinator and follower lifecycle for batched speculative loops.
-pub trait RoundHost<'a> {
-    fn core(&mut self) -> &mut BatchCore<'a>;
-    /// Solo mode thresholds of MTP batches.
-    fn lone(&mut self) -> Option<&mut Lone> {
-        None
+impl<'a, D: SlotDraft<'a>> Round<'a, D> {
+    /// Retains finished slots for prefix reuse.
+    pub fn reuse(&mut self) {
+        let slots = self.core.target.slots().min(self.draft.slots());
+        self.reuse = self.core.reuse(slots);
     }
-    /// The MTP depth policy of this batch.
-    fn load(&mut self) -> Option<&mut LoadDepth> {
-        None
-    }
-    fn counts(&self) -> (usize, usize);
-    fn collect_cancelled(&self) -> Vec<u32>;
-    fn admit_local(&mut self) -> Vec<Admitted>;
-    fn retire_slots(&mut self, slots: &[u32]);
-    fn take_timing(&mut self) -> Option<(u32, f64)> {
-        None
-    }
-    fn apply_timing(&mut self, _timing: Option<(u32, f64)>) {}
-    fn take_ttt(&mut self) -> Vec<u8> {
-        Vec::new()
-    }
-    fn apply_ttt(&mut self, _bytes: &[u8]) {}
-    fn run_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error>;
-}
 
-/// Executes one coordinator round on `host`.
-pub fn drive_step<'a>(host: &mut impl RoundHost<'a>) -> Result<bool, Error> {
-    host.core().target.settle()?;
-    if host.counts() == (0, 0) {
-        host.core().load.set((0, 0), 0);
-        return Ok(false);
+    /// Sets the maximum prompt rows per prefill step.
+    pub fn with_prefill_chunk(mut self, rows: usize) -> Self {
+        self.core.prefill_chunk = rows.max(1);
+        self
     }
-    let (cancelled, admitted, timing, ttt) = (
-        host.collect_cancelled(),
-        host.admit_local(),
-        host.take_timing(),
-        host.take_ttt(),
-    );
-    let (hash, policy) = (host.core().hash, Policy::of(host));
-    let target = &mut host.core().target;
-    for a in &admitted {
-        target.set_slot_visual(a.slot, a.request.visual.clone());
-    }
-    if target.rank().is_some() {
-        let msg = encode_round(hash, &cancelled, &admitted, timing, policy, &ttt);
-        let _ = target.told(&msg)?;
-    }
-    host.apply_timing(timing);
-    host.apply_ttt(&ttt);
-    host.retire_slots(&cancelled);
-    let counts = host.counts();
-    host.core().load.set(counts, admitted.len());
-    let res = host.run_round(admitted, false);
-    let counts = host.counts();
-    host.core().load.set(counts, 0);
-    res?;
-    host.core().target.settle()?;
-    Ok(true)
-}
 
-/// Runs the follower rank loop on `host`.
-pub fn drive_follow<'a>(host: &mut impl RoundHost<'a>) -> Result<(), Error> {
-    loop {
-        let target = &mut host.core().target;
-        let mine = target.take_held().map_or_else(Vec::new, |p| p.to_bytes());
-        let Some(told) = target.told(&mine)? else {
-            return Ok(());
-        };
-        let Some((want_hash, cancelled, admitted, timing, policy, ttt)) = decode_round(&told)
-        else {
-            return Ok(());
-        };
-        if want_hash != host.core().hash {
-            return Err(RunError::OutputsDisagree.into());
+    /// Queues an answer. Unfit requests finish at once.
+    pub fn submit(&mut self, request: Request, sink: Sink) {
+        queue_request(&mut self.core.waiting, self.core.max_ctx, request, sink);
+        let counts = self.counts();
+        self.core.load.set(counts, 0);
+    }
+
+    /// Whether any answer is waiting, prefilling, decoding, or paused.
+    pub fn busy(&self) -> bool {
+        self.counts() != (0, 0)
+    }
+
+    fn counts(&self) -> (usize, usize) {
+        let running = self.active.len() + self.prefilling.len();
+        (running, self.core.waiting.len() + self.draft.parked())
+    }
+
+    /// Applies the timing, TTT deltas and cancels of one round.
+    fn apply_round(&mut self, timing: Option<(u32, f64)>, ttt: &[u8], cancelled: &[u32]) {
+        D::timing(self, timing);
+        if let Some(t) = self.draft.ttt() {
+            t.apply_wire(ttt);
         }
-        policy.set(host);
-        host.apply_timing(timing);
-        host.apply_ttt(&ttt);
-        host.retire_slots(&cancelled);
-        host.run_round(admitted, true)?;
+        for s in retire_from(&mut self.active, cancelled, |s| s.seq.slot) {
+            D::retire(self, s);
+        }
+    }
+
+    fn run_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {
+        let res = self.exec_round(admitted, follower);
+        if res.is_err() {
+            D::abort(self);
+        }
+        res
+    }
+
+    /// Runs one round: admit, prefill, verify, and draft.
+    pub fn step(&mut self) -> Result<bool, Error> {
+        self.core.target.settle()?;
+        if self.counts() == (0, 0) {
+            self.core.load.set((0, 0), 0);
+            return Ok(false);
+        }
+        let cancelled = self.active.iter().filter(|s| s.seq.cancelled);
+        let cancelled: Vec<u32> = cancelled.map(|s| s.seq.slot).collect();
+        let busy = !self.active.is_empty() || !self.prefilling.is_empty();
+        let admitted = match cancelled.is_empty() {
+            true => D::admit_local(self, busy),
+            false => Vec::new(),
+        };
+        let timing = D::take_timing(self);
+        let ttt = self.draft.ttt().map_or_else(Vec::new, TttState::take_wire);
+        let (hash, policy) = (self.core.hash, Policy::of(self));
+        let target = &mut self.core.target;
+        for a in &admitted {
+            target.set_slot_visual(a.slot, a.request.visual.clone());
+        }
+        if target.rank().is_some() {
+            let msg = encode_round(hash, &cancelled, &admitted, timing, policy, &ttt);
+            let _ = target.told(&msg)?;
+        }
+        self.apply_round(timing, &ttt, &cancelled);
+        let counts = self.counts();
+        self.core.load.set(counts, admitted.len());
+        let res = self.run_round(admitted, false);
+        let counts = self.counts();
+        self.core.load.set(counts, 0);
+        res?;
+        self.core.target.settle()?;
+        Ok(true)
+    }
+
+    /// Follower rank loop executing rank 0's batched rounds.
+    pub fn follow(&mut self) -> Result<(), Error> {
+        loop {
+            let target = &mut self.core.target;
+            let mine = target.take_held().map_or_else(Vec::new, |p| p.to_bytes());
+            let Some(told) = target.told(&mine)? else {
+                return Ok(());
+            };
+            let Some((want_hash, cancelled, admitted, timing, policy, ttt)) = decode_round(&told)
+            else {
+                return Ok(());
+            };
+            if want_hash != self.core.hash {
+                return Err(RunError::OutputsDisagree.into());
+            }
+            policy.set(self);
+            self.apply_round(timing, &ttt, &cancelled);
+            self.run_round(admitted, true)?;
+        }
     }
 }
 
@@ -161,68 +184,4 @@ pub(crate) fn decode_round(bytes: &[u8]) -> Option<DecodedRound> {
     };
     r.0.is_empty()
         .then_some((hash, cancelled, admitted, timing, policy, ttt))
-}
-
-impl<'a> RoundHost<'a> for BatchMtp<'a> {
-    fn core(&mut self) -> &mut BatchCore<'a> {
-        &mut self.core
-    }
-    fn lone(&mut self) -> Option<&mut Lone> {
-        Some(&mut self.mode)
-    }
-    fn counts(&self) -> (usize, usize) {
-        let running = self.active.len() + self.prefilling.len();
-        let waiting =
-            self.core.waiting.len() + self.paused_active.len() + self.paused_prefill.len();
-        (running, waiting)
-    }
-    fn collect_cancelled(&self) -> Vec<u32> {
-        self.active
-            .iter()
-            .filter(|s| s.cancelled)
-            .map(|s| s.slot)
-            .collect()
-    }
-    fn admit_local(&mut self) -> Vec<Admitted> {
-        if self.active.iter().any(|s| s.cancelled) || self.has_paused() {
-            return Vec::new();
-        }
-        if self.core.target.rank().is_some() || self.dual.is_some() {
-            self.core.waiting.retain_mut(|(r, sink)| {
-                if r.guide.is_some() || r.min_tokens > 0 {
-                    let _ = sink(Event::Done(Reason::Guide));
-                    return false;
-                }
-                true
-            });
-        }
-        self.admit_coalesced()
-    }
-    fn retire_slots(&mut self, slots: &[u32]) {
-        for s in retire_from(&mut self.active, slots, |s| s.slot) {
-            self.retire_slot(s.slot, s.history, s.mtp_valid);
-        }
-    }
-    fn load(&mut self) -> Option<&mut LoadDepth> {
-        self.load.as_mut()
-    }
-    fn take_timing(&mut self) -> Option<(u32, f64)> {
-        self.take_round_ms()
-    }
-    fn apply_timing(&mut self, timing: Option<(u32, f64)>) {
-        self.fold_round_ms(timing);
-    }
-    fn take_ttt(&mut self) -> Vec<u8> {
-        self.dual
-            .as_mut()
-            .map_or_else(Vec::new, |p| p.dflash.ttt.take_wire())
-    }
-    fn apply_ttt(&mut self, bytes: &[u8]) {
-        if let Some(p) = &mut self.dual {
-            p.dflash.ttt.apply_wire(bytes);
-        }
-    }
-    fn run_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {
-        self.exec_round(admitted, follower)
-    }
 }

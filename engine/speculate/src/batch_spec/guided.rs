@@ -1,7 +1,8 @@
 //! Shared guided verify helpers and guided `BatchMtp` paths.
 
 use super::verified::{Decoded, commit_of};
-use super::{ActiveSeq, BatchMtp, KeepRule, MtpEnd, MtpRound, PrefillSeq, Verified};
+use super::{ActiveSeq, BatchMtp, KeepRule, MtpEnd, MtpRound, MtpSlot, PrefillSeq, Verified};
+use crate::batch_dual::round::Slot;
 use crate::batch_dual::taps_slice;
 use crate::draft_vocab::DraftVocabState;
 use crate::mtp_draft::MtpSpan;
@@ -203,8 +204,9 @@ impl BatchMtp<'_> {
         pos0: usize,
         n: usize,
     ) -> Result<(), Error> {
-        let mut guided = seq.guided.take().expect("guided prefill");
+        let mut guided = seq.d.guided.take().expect("guided prefill");
         let mut sampler = seq
+            .d
             .sampler
             .take()
             .unwrap_or_else(|| Sampler::of(&seq.request));
@@ -227,7 +229,7 @@ impl BatchMtp<'_> {
             );
             (id, lp, taps.expect("taps requested"))
         };
-        let (mut emitted, mut cancelled) = (seq.emitted, seq.cancelled);
+        let (mut emitted, mut cancelled) = (seq.d.emitted, seq.d.cancelled);
         let done = settle_guided_anchor(
             &mut guided,
             &seq.request,
@@ -241,42 +243,38 @@ impl BatchMtp<'_> {
         let mut shifted = seq.request.tokens[pos0 + 1..].to_vec();
         shifted.push(anchor);
         let ended = done.is_some() || (self.core.target.rank().is_none() && cancelled);
-        let mut act = ActiveSeq::fresh(
-            seq.slot,
-            seq.request,
-            seq.sink,
-            history,
-            (n, anchor, seq.mtp_valid),
-            sampler,
-        );
-        act.spec = self.spec_len.fresh();
-        act.draft_vocab = DraftVocabState::new(&act.history, self.core.target.draft_vocab_cap());
-        (act.emitted, act.cancelled, act.d_tail, act.guided) =
-            (emitted, cancelled, seq.d_buf, Some(guided));
+        let slot = seq.slot;
+        let mut act = ActiveSeq::fresh(slot, seq.request, seq.sink, history, (n, anchor), sampler);
+        (act.emitted, act.cancelled, act.guided) = (emitted, cancelled, Some(guided));
+        let draft_vocab = DraftVocabState::new(&act.history, self.core.target.draft_vocab_cap());
+        let d = MtpSlot {
+            d_tail: seq.d.d_buf,
+            draft_vocab,
+            ..MtpSlot::new(seq.d.mtp_valid)
+        };
+        let mut act = self.seat(act, self.cfg.spec_len.fresh(), d);
         if ended {
             self.write_final(&mut act, pos0, &shifted, &taps)?;
-            self.retire_slot(act.slot, act.history, act.mtp_valid);
+            self.retire_slot(slot, act.seq.history, act.d.mtp_valid);
             return Ok(());
         }
-        self.snaps
-            .save(self.exact(), self.core.target, act.slot, (n, n))?;
-        let can_spec = act
-            .guided
-            .as_ref()
-            .is_none_or(|g| g.can_speculate(self.core.target, !act.request.fast_greedy()));
+        let exact = self.exact();
+        (self.draft.snaps).save(exact, self.core.target, slot, (n, n))?;
+        let can_spec = (act.seq.guided.as_ref())
+            .is_none_or(|g| g.can_speculate(self.core.target, !act.seq.request.fast_greedy()));
         if can_spec {
             self.draft_prefill_final(&mut act, pos0, n, shifted, taps)?;
         } else {
             let tgt = &mut *self.core.target;
-            self.drafter.run_taps(
+            self.draft.drafter.run_taps(
                 tgt,
-                (act.slot, pos0 as u32),
+                (slot, pos0 as u32),
                 &shifted,
                 taps.as_in(),
                 Wants::NONE,
                 true,
             )?;
-            act.mtp_valid = n;
+            act.d.mtp_valid = n;
         }
         self.active.push(act);
         Ok(())
@@ -288,24 +286,23 @@ impl BatchMtp<'_> {
         items: &[MtpEnd],
         taps: &TapsBuf,
     ) -> Result<(), Error> {
-        let (width, cap) = (self.drafter.hidden(), self.drafter.context());
+        let (width, cap) = (self.draft.drafter.hidden(), self.draft.drafter.context());
         for range in chunk_ranges(items.iter().map(|it| it.3.len()), cap) {
             let spans: Vec<MtpSpan<'_>> = items[range]
                 .iter()
                 .map(|(i, off, old, toks)| MtpSpan {
-                    slot: self.active[*i].slot,
+                    slot: self.active[*i].seq.slot,
                     start_pos: *old,
                     tokens: toks,
                     hidden: taps_slice(taps, *off, toks.len(), width),
                 })
                 .collect();
-            self.drafter
-                .run_batch(self.core.target, &spans, Wants::NONE, true)?;
+            (self.draft.drafter).run_batch(self.core.target, &spans, Wants::NONE, true)?;
         }
         for (i, _, old, toks) in items {
-            let seq = &mut self.active[*i];
-            if seq.mtp_valid >= *old as usize {
-                seq.mtp_valid = *old as usize + toks.len();
+            let d = &mut self.active[*i].d;
+            if d.mtp_valid >= *old as usize {
+                d.mtp_valid = *old as usize + toks.len();
             }
         }
         Ok(())
@@ -313,24 +310,25 @@ impl BatchMtp<'_> {
 
     /// Feeds one bounded chunk of an oversized forced queue.
     fn drain_long_queue(&mut self, q_cap: usize) -> Result<bool, Error> {
-        while let Some(idx) = self
-            .active
-            .iter()
-            .position(|s| s.guided.as_ref().is_some_and(|g| g.queue().len() > q_cap))
-        {
-            let slot = self.active[idx].slot;
-            while let Some(i) = self.active.iter().position(|s| s.slot == slot) {
-                let Some((rows, take_n)) = long_queue_rows(&self.active[i], q_cap) else {
+        while let Some(idx) = self.active.iter().position(|s| {
+            s.seq
+                .guided
+                .as_ref()
+                .is_some_and(|g| g.queue().len() > q_cap)
+        }) {
+            let slot = self.active[idx].seq.slot;
+            while let Some(i) = self.active.iter().position(|s| s.seq.slot == slot) {
+                let Some((rows, take_n)) = long_queue_rows(&self.active[i].seq, q_cap) else {
                     break;
                 };
                 match self.ensure_pages(&rows) {
                     Ok(()) => {
                         let taps = self.core.target.step_taps_only(&rows)?;
-                        let seq = &mut self.active[i];
+                        let Slot { seq, d, .. } = &mut self.active[i];
                         let start = seq.start;
                         let chunk = seq.guided.as_mut().expect("long queue").drain_front(take_n);
                         let tgt = &mut *self.core.target;
-                        self.drafter.run_taps(
+                        self.draft.drafter.run_taps(
                             tgt,
                             (slot, start as u32),
                             &chunk,
@@ -340,13 +338,17 @@ impl BatchMtp<'_> {
                         )?;
                         (seq.start, seq.anchor) = (start + take_n, chunk[take_n - 1]);
                         seq.history.extend_from_slice(&chunk);
-                        seq.draft_vocab.observe(&chunk);
-                        if seq.mtp_valid >= start {
-                            seq.mtp_valid = seq.start;
+                        d.draft_vocab.observe(&chunk);
+                        if d.mtp_valid >= start {
+                            d.mtp_valid = seq.start;
                         }
                         let end = seq.start;
-                        self.snaps
-                            .save(self.exact(), self.core.target, slot, (end, end))?;
+                        (self.draft.snaps).save(
+                            self.exact(),
+                            self.core.target,
+                            slot,
+                            (end, end),
+                        )?;
                         return Ok(true);
                     }
                     Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if self.preempt_other(false) => {
@@ -371,7 +373,7 @@ impl BatchMtp<'_> {
             return Ok(());
         }
         let batch = loop {
-            let slots = guided_slots(&self.active, max_ctx, |s| s);
+            let slots = guided_slots(&self.active, max_ctx, |s| &s.seq);
             let built = pack_guided_batch(self.core.target, &slots);
             match self.ensure_pages(&built.rows) {
                 Ok(()) => break built,
@@ -384,21 +386,20 @@ impl BatchMtp<'_> {
         let held = self.load_on();
         let any_spec = batch.plans.iter().any(|p| p.plan.has_spec());
         let peek = self.exact() || (self.core.target.stateful() && any_spec);
-        let all_greedy = self.active.iter().all(|s| s.request.fast_greedy());
+        let all_greedy = self.active.iter().all(|s| s.seq.request.fast_greedy());
         let mut run = run_guided_target(self.core.target, &batch, all_greedy, peek)?;
         let rule = KeepRule::mtp(self.core.target.rank().is_some(), self.exact());
         let mut round = MtpRound::new(self.active.len(), batch.rows.len(), true);
         for (i, gv) in batch.plans.iter().enumerate() {
-            let seq = &mut self.active[i];
+            let Slot { seq, spec, d, .. } = &mut self.active[i];
             let ctx = (max_ctx, false, &mut self.core.hash);
             let v = run.verified((&batch, i), seq, ctx, rule);
             let spec_n = gv.plan.spec_count();
             if spec_n > 0 {
-                let lp = (!seq.draft_lps.is_empty()).then_some(seq.draft_lps.as_slice());
-                seq.spec
-                    .observe_held(spec_n, gv.plan.spec_accepted(v.accepted), lp, held);
+                let lp = (!d.draft_lps.is_empty()).then_some(d.draft_lps.as_slice());
+                spec.observe_held(spec_n, gv.plan.spec_accepted(v.accepted), lp, held);
             }
-            seq.draft_lps.clear();
+            d.draft_lps.clear();
             let can_spec = seq
                 .guided
                 .as_ref()

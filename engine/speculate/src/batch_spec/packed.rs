@@ -48,18 +48,16 @@ impl BatchMtp<'_> {
     /// Whether to pack this round's prompts into one launch.
     pub(super) fn packs(&self) -> bool {
         let target = &self.core.target;
-        let alone = self.dual.is_none() && target.lanes().is_none() && target.rank().is_none();
+        let alone =
+            self.draft.dual.is_none() && target.lanes().is_none() && target.rank().is_none();
         // Every slot's verify rows must fit one drafter launch.
-        let rows = self
-            .depth
-            .checked_add(1)
-            .and_then(|d| target.slots().checked_mul(d));
-        let fits = rows.is_some_and(|r| r <= self.drafter.context());
+        let rows = (self.draft.depth.checked_add(1)).and_then(|d| target.slots().checked_mul(d));
+        let fits = rows.is_some_and(|r| r <= self.draft.drafter.context());
         // Resumed, guided, sliced or cut prompts take the one-prompt path.
-        let cuts = &self.coalesce_cuts;
+        let cuts = &self.draft.coalesce_cuts;
         let fresh = (self.prefilling.iter()).all(|s| {
-            let plain = matches!(s.phase, PrefillPhase::Fresh | PrefillPhase::SoloDual)
-                && s.guided.is_none();
+            let plain = matches!(s.d.phase, PrefillPhase::Fresh | PrefillPhase::SoloDual)
+                && s.d.guided.is_none();
             plain && cuts[s.slot as usize].is_empty()
         });
         self.core.pack && alone && fits && fresh && self.prefilling.len() > 1
@@ -75,7 +73,7 @@ impl BatchMtp<'_> {
         self.prefilling.make_contiguous().sort_by_key(arrival);
         if res.is_err() {
             // A failed pack frees slots left outside the queue.
-            let started: Vec<u32> = self.active.drain(start..).map(|a| a.slot).collect();
+            let started: Vec<u32> = self.active.drain(start..).map(|a| a.seq.slot).collect();
             let queued: Vec<u32> = self.prefilling.iter().map(|s| s.slot).collect();
             let lost = |s: &u32| started.contains(s) || !(queued.contains(s) || ended.contains(s));
             for slot in order.into_iter().filter(lost) {
@@ -87,7 +85,7 @@ impl BatchMtp<'_> {
 
     /// One packed launch, its drafter writes and its checkpoints.
     fn pack_round(&mut self, ended: &mut Vec<u32>) -> Result<(), Error> {
-        let (exact, width) = (self.exact(), self.drafter.hidden());
+        let (exact, width) = (self.exact(), self.draft.drafter.hidden());
         let tail_split = usize::from(exact) * EXACT_TAIL_SPLIT;
         let split =
             |s: &PrefillSeq| prompt_tail_split(s.request.tokens.len(), s.start_pos, tail_split);
@@ -135,9 +133,8 @@ impl BatchMtp<'_> {
                 let hidden = taps_slice(&taps, s.off, fed, width);
                 let target = &mut *self.core.target;
                 let at = (seq.slot, pos0 as u32);
-                self.drafter
-                    .run_taps(target, at, shifted, hidden, Wants::NONE, true)?;
-                seq.mtp_valid = pos0 + fed;
+                (self.draft.drafter).run_taps(target, at, shifted, hidden, Wants::NONE, true)?;
+                seq.d.mtp_valid = pos0 + fed;
             }
             if end == n {
                 finals.push((seq, s.off + fed, finals.len()));
@@ -148,7 +145,7 @@ impl BatchMtp<'_> {
             self.prefilling.push_back(seq);
         }
         for (slot, end, n) in saves {
-            if let Err(e) = self.snaps.save(exact, self.core.target, slot, (end, n)) {
+            if let Err(e) = (self.draft.snaps).save(exact, self.core.target, slot, (end, n)) {
                 // A failed save drops its slot, so cleanup frees it.
                 self.prefilling.retain(|s| s.slot != slot);
                 return Err(e);
@@ -166,7 +163,7 @@ impl BatchMtp<'_> {
         taps: &TapsBuf,
         ended: &mut Vec<u32>,
     ) -> Result<(), Error> {
-        let (exact, width) = (self.exact(), self.drafter.hidden());
+        let (exact, width) = (self.exact(), self.draft.drafter.hidden());
         let mut jobs = Vec::new();
         for (seq, off, i) in finals {
             let n = seq.request.tokens.len();
@@ -178,22 +175,18 @@ impl BatchMtp<'_> {
                 }
                 None => (ids[i], None),
             };
-            let (mut act, done) =
-                self.core
-                    .accept_prefill(slot, seq.request, seq.sink, sampler, (anchor, lp));
-            act.mtp_valid = seq.mtp_valid;
-            act.history.push(anchor);
-            let avail = self.depth.min(act.room(self.core.max_ctx));
+            let (mut act, _, done) = self.accept_mtp(seq, sampler, (anchor, lp));
+            let avail = self.draft.depth.min(act.seq.room(self.core.max_ctx));
             if done || avail == 0 {
                 let last = sub_taps(taps, off, width);
                 self.write_final(&mut act, n - 1, &[anchor], &last)?;
             }
             if done {
                 ended.push(slot);
-                self.retire_slot(act.slot, act.history, act.mtp_valid);
+                self.retire_slot(slot, act.seq.history, act.d.mtp_valid);
                 continue;
             }
-            self.snaps.save(exact, self.core.target, slot, (n, n))?;
+            (self.draft.snaps).save(exact, self.core.target, slot, (n, n))?;
             self.fresh_drafts(&mut act);
             if avail > 0 {
                 let (old_start, new_start) = ((n - 1) as u32, n);

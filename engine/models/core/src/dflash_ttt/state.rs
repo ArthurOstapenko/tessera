@@ -393,7 +393,7 @@ impl TttState {
         }
     }
 
-    /// Takes encoded rank-0 batch deltas for `RoundHost` piggyback.
+    /// Takes encoded rank-0 batch deltas for the round wire.
     pub fn take_wire(&mut self) -> Vec<u8> {
         let deltas = std::mem::take(&mut self.pending_sync);
         if deltas.is_empty() {

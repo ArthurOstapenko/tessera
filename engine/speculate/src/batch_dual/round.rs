@@ -2,9 +2,9 @@
 
 use super::interleave::Work;
 use super::{DualCfg, PackedSlice, hint_prefill_ple, observe_verified, pack_prefill};
+use crate::batch_spec::mode::Lone;
 use crate::batch_spec::{
-    ActiveSeq, Admitted, BatchCore, KeepRule, RoundHost, Verified, retire_finished, retire_from,
-    verify_rows,
+    ActiveSeq, Admitted, BatchCore, KeepRule, Verified, retire_finished, verify_rows,
 };
 use crate::spec_len::SpecLen;
 use std::collections::VecDeque;
@@ -15,6 +15,7 @@ use tessera_engine_hooks::{
 };
 use tessera_models::dflash_ttt::TttState;
 use tessera_speculate_core::adaptive::{ModeTokens, SlotRates};
+use tessera_speculate_core::spec_len::LoadDepth;
 
 /// One admitted prompt in chunked prefill.
 pub struct Prefill<P> {
@@ -66,18 +67,14 @@ pub type Res<T> = Result<T, Error>;
 
 /// A drafter that plugs into one batch round.
 pub trait SlotDraft<'a>: Sized {
-    type Drafter;
     /// Drafter state of one prefilling prompt.
     type Pre;
     /// Drafter state of one decoding answer.
     type Slot;
-    type Job;
 
-    fn open(
-        target: &'a mut dyn Hooks,
-        drafter: Self::Drafter,
-    ) -> Res<(BatchCore<'a>, DualCfg, Self)>;
     fn slots(&self) -> usize;
+    /// Whether the last prompt row may join a prefill chunk.
+    fn fast(p: &Prefill<Self::Pre>) -> bool;
     /// Returns the draft length policy for the batch.
     fn spec_len(&mut self, spec_len: SpecLen) -> SpecLen {
         spec_len
@@ -85,15 +82,60 @@ pub trait SlotDraft<'a>: Sized {
     fn ttt(&mut self) -> Option<&mut TttState> {
         None
     }
+    /// Solo mode thresholds of MTP batches.
+    fn lone(&mut self) -> Option<&mut Lone> {
+        None
+    }
+    /// The MTP depth policy of this batch.
+    fn load(&mut self) -> Option<&mut LoadDepth> {
+        None
+    }
+    /// Answers paused outside the batch.
+    fn parked(&self) -> usize {
+        0
+    }
     fn admit_local(r: &mut Round<'a, Self>, busy: bool) -> Vec<Admitted>;
+    /// Starts prefill for each admitted answer.
+    fn admit(r: &mut Round<'a, Self>, admitted: Vec<Admitted>, follower: bool) -> Res<()>;
+    /// Runs one prefill step. Gives the rows it fed.
+    fn prefill(r: &mut Round<'a, Self>) -> Res<usize>;
+    /// Runs prefill in the rounds the interleave picks.
+    fn interleave(r: &mut Round<'a, Self>) -> Res<()> {
+        if r.cfg.interleave.prefill(r.work()) {
+            let rows = Self::prefill(r)?;
+            r.cfg.interleave.fed(rows, r.work());
+        }
+        Ok(())
+    }
+    fn verify(r: &mut Round<'a, Self>) -> Res<()>;
+    fn retire(r: &mut Round<'a, Self>, s: Slot<Self::Slot>);
+    /// Cleans up after a failed round.
+    fn abort(_r: &mut Round<'a, Self>) {}
+    fn take_timing(r: &mut Round<'a, Self>) -> Option<(u32, f64)> {
+        r.cfg.pending_timing.take()
+    }
+    fn timing(r: &mut Round<'a, Self>, timing: Option<(u32, f64)>) {
+        if let Some((rows, ms)) = timing {
+            r.cfg.adaptive.observe_step(rows as usize, ms);
+        }
+    }
+}
+
+/// A drafter that takes the shared prefill and verify steps.
+pub trait RoundDraft<'a>: SlotDraft<'a> {
+    type Drafter;
+    type Job;
+
+    fn open(
+        target: &'a mut dyn Hooks,
+        drafter: Self::Drafter,
+    ) -> Res<(BatchCore<'a>, DualCfg, Self)>;
     /// Starts prefill. `None` ends the answer at once.
-    fn admit(
+    fn admit_one(
         r: &mut Round<'a, Self>,
         item: Admitted,
         follower: bool,
     ) -> Res<Option<Prefill<Self::Pre>>>;
-    /// Whether the last prompt row may join a prefill chunk.
-    fn fast(p: &Prefill<Self::Pre>) -> bool;
     fn tail_split(_r: &Round<'a, Self>) -> usize {
         0
     }
@@ -117,12 +159,6 @@ pub trait SlotDraft<'a>: Sized {
         taps: &TapsBuf,
         host: &mut Host,
     ) -> Res<Option<Self::Job>>;
-    fn prefill(r: &mut Round<'a, Self>) -> Res<usize> {
-        r.prefill_round()
-    }
-    fn verify(r: &mut Round<'a, Self>) -> Res<()> {
-        r.verify_round()
-    }
     /// Cuts suffix drafts. True on any cut.
     fn trim(_r: &mut Round<'a, Self>) -> bool {
         false
@@ -141,15 +177,7 @@ pub trait SlotDraft<'a>: Sized {
     fn draft(r: &mut Round<'a, Self>, jobs: Vec<Self::Job>, taps: &TapsBuf, host: Host) -> Res<()>;
     /// Drafts the round jobs and records the round time.
     fn finish(r: &mut Round<'a, Self>, end: RoundEnd<'_, Self::Job>) -> Res<()>;
-    fn retire(r: &mut Round<'a, Self>, s: Slot<Self::Slot>);
     fn free(r: &mut Round<'a, Self>, slot: u32, history: Vec<u32>, peak: usize);
-    /// Cleans up after a failed round.
-    fn abort(_r: &mut Round<'a, Self>) {}
-    fn timing(r: &mut Round<'a, Self>, timing: Option<(u32, f64)>) {
-        if let Some((rows, ms)) = timing {
-            r.cfg.adaptive.observe_step(rows as usize, ms);
-        }
-    }
 }
 
 /// Continuous batch of answers over drafter `D`.
@@ -163,17 +191,15 @@ pub struct Round<'a, D: SlotDraft<'a>> {
 }
 
 impl<'a, D: SlotDraft<'a>> Round<'a, D> {
-    /// Pairs a multi-slot tapped target with `drafter`.
-    pub fn new(target: &'a mut dyn Hooks, drafter: D::Drafter) -> Result<Self, Error> {
-        let (core, cfg, draft) = D::open(target, drafter)?;
-        Ok(Self {
+    pub(crate) fn of((core, cfg, draft): (BatchCore<'a>, DualCfg, D)) -> Self {
+        Self {
             core,
             draft,
             cfg,
             reuse: false,
             prefilling: VecDeque::new(),
             active: Vec::new(),
-        })
+        }
     }
 
     /// Configures adaptive or fixed draft length selection.
@@ -198,23 +224,9 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
         }
     }
 
-    fn exec_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {
-        // Early answers retire after every restore reads its source.
-        let mut done = Vec::new();
-        for item in admitted {
-            let slot = item.slot;
-            match D::admit(self, item, follower)? {
-                Some(p) => self.prefilling.push_back(p),
-                None => done.push(slot),
-            }
-        }
-        for slot in done {
-            D::free(self, slot, Vec::new(), 0);
-        }
-        if self.cfg.interleave.prefill(self.work()) {
-            let rows = D::prefill(self)?;
-            self.cfg.interleave.fed(rows, self.work());
-        }
+    pub(crate) fn exec_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Res<()> {
+        D::admit(self, admitted, follower)?;
+        D::interleave(self)?;
         self.active.sort_by_key(|s| s.seq.slot);
         if !self.active.is_empty() {
             D::verify(self)?;
@@ -223,6 +235,13 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
             kept.publish();
         }
         Ok(())
+    }
+}
+
+impl<'a, D: RoundDraft<'a>> Round<'a, D> {
+    /// Pairs a multi-slot tapped target with `drafter`.
+    pub fn new(target: &'a mut dyn Hooks, drafter: D::Drafter) -> Result<Self, Error> {
+        D::open(target, drafter).map(Self::of)
     }
 
     /// Builds a prefilled answer. `None` when it ends early.
@@ -309,6 +328,23 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
             D::draft(self, jobs, &taps, host)?;
         }
         Ok(rows.len())
+    }
+
+    /// Starts prefill for each admitted answer.
+    pub fn admit_each(&mut self, admitted: Vec<Admitted>, follower: bool) -> Res<()> {
+        // Early answers retire after every restore reads its source.
+        let mut done = Vec::new();
+        for item in admitted {
+            let slot = item.slot;
+            match D::admit_one(self, item, follower)? {
+                Some(p) => self.prefilling.push_back(p),
+                None => done.push(slot),
+            }
+        }
+        for slot in done {
+            D::free(self, slot, Vec::new(), 0);
+        }
+        Ok(())
     }
 
     /// Verifies every active slot, then drafts the next round.
@@ -400,52 +436,3 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
         Ok(())
     }
 }
-
-impl<'a, D: SlotDraft<'a>> RoundHost<'a> for Round<'a, D> {
-    fn core(&mut self) -> &mut BatchCore<'a> {
-        &mut self.core
-    }
-    fn counts(&self) -> (usize, usize) {
-        let running = self.active.len() + self.prefilling.len();
-        (running, self.core.waiting.len())
-    }
-    fn collect_cancelled(&self) -> Vec<u32> {
-        let cancelled = self.active.iter().filter(|s| s.seq.cancelled);
-        cancelled.map(|s| s.seq.slot).collect()
-    }
-    fn admit_local(&mut self) -> Vec<Admitted> {
-        if self.active.iter().any(|s| s.seq.cancelled) {
-            return Vec::new();
-        }
-        let busy = !self.active.is_empty() || !self.prefilling.is_empty();
-        D::admit_local(self, busy)
-    }
-    fn retire_slots(&mut self, slots: &[u32]) {
-        for s in retire_from(&mut self.active, slots, |s| s.seq.slot) {
-            D::retire(self, s);
-        }
-    }
-    fn take_timing(&mut self) -> Option<(u32, f64)> {
-        self.cfg.pending_timing.take()
-    }
-    fn apply_timing(&mut self, timing: Option<(u32, f64)>) {
-        D::timing(self, timing);
-    }
-    fn take_ttt(&mut self) -> Vec<u8> {
-        self.draft.ttt().map_or_else(Vec::new, TttState::take_wire)
-    }
-    fn apply_ttt(&mut self, bytes: &[u8]) {
-        if let Some(ttt) = self.draft.ttt() {
-            ttt.apply_wire(bytes);
-        }
-    }
-    fn run_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {
-        let res = self.exec_round(admitted, follower);
-        if res.is_err() {
-            D::abort(self);
-        }
-        res
-    }
-}
-
-crate::batch_spec::batch_methods!([impl<'a, D: SlotDraft<'a>> Round<'a, D>] draft, reuse);

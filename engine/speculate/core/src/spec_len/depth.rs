@@ -11,7 +11,7 @@ pub(super) const VERIFY_TAG: u32 = 1 << 30;
 /// Wire tag bit for draft-step timing observations.
 pub(super) const DRAFT_TAG: u32 = 1 << 31;
 
-/// Decoded wire tag from `RoundHost::take_timing`.
+/// Decoded wire tag from `SlotDraft::take_timing`.
 pub(super) enum SplitTag {
     /// Combined single-slot verify and draft sample.
     Both(u32),

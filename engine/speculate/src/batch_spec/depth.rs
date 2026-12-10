@@ -20,30 +20,24 @@ impl BatchMtp<'_> {
         self
     }
 
-    /// Configures adaptive or fixed draft length selection.
-    pub fn with_spec_len(mut self, spec_len: SpecLen) -> Self {
-        self.spec_len = spec_len;
-        self
-    }
-
     /// Whether the policy picks depths and keeps unused position rates.
     pub(crate) fn load_on(&self) -> bool {
-        self.load.as_ref().is_some_and(|l| l.on())
+        self.draft.load.as_ref().is_some_and(|l| l.on())
     }
 
     /// Marks the start of a verify round.
     pub(crate) fn mark(&self) -> Mark {
-        let paused = self.paused_active.len() + self.paused_prefill.len();
+        let paused = self.draft.paused_active.len() + self.draft.paused_prefill.len();
         (Instant::now(), paused)
     }
 
     /// Per-slot draft caps for `jobs`, bounded by each slot's room.
     pub(crate) fn depths_for(&mut self, jobs: &[DraftJob]) -> (Vec<usize>, ProbeHold) {
         let avails: Vec<usize> = jobs.iter().map(|j| j.avail).collect();
-        if jobs.len() == 1 && self.spec_len.is_adaptive() {
+        if jobs.len() == 1 && self.cfg.spec_len.is_adaptive() {
             return (avails, ProbeHold::None);
         }
-        let Some(load) = &mut self.load else {
+        let Some(load) = &mut self.draft.load else {
             return (avails, ProbeHold::None);
         };
         let slots: Vec<u32> = jobs.iter().map(|j| j.slot).collect();
@@ -51,7 +45,7 @@ impl BatchMtp<'_> {
             .iter()
             .map(|j| &self.active[j.active_idx].spec)
             .collect();
-        load.pick_hetero(&slots, &specs, &avails, self.drafter.has_head())
+        load.pick_hetero(&slots, &specs, &avails, self.draft.drafter.has_head())
     }
 
     /// Times split verify and draft phases for rank broadcast.
@@ -63,14 +57,14 @@ impl BatchMtp<'_> {
         kept_any: bool,
         draft_ms: Option<f64>,
     ) {
-        if streams == 1 && self.spec_len.is_adaptive() {
+        if streams == 1 && self.cfg.spec_len.is_adaptive() {
             return;
         }
         let next_peek = self.exact() || (self.core.target.stateful() && kept_any);
         let clean = draft_ms.filter(|_| !self.core.target.stateful() || peek == next_peek);
         if self.mark().1 == paused
             && streams > 0
-            && let Some(load) = self.load.as_mut().filter(|l| l.on())
+            && let Some(load) = self.draft.load.as_mut().filter(|l| l.on())
         {
             load.time_split(streams, verify_rows, verify_ms, depths, clean);
         }
@@ -86,14 +80,14 @@ impl BatchMtp<'_> {
         depths: &[usize],
         hold: ProbeHold,
     ) -> Result<(f64, Vec<usize>, bool), tessera_engine_hooks::Error> {
-        if let Some(peer) = &self.dual
-            && self.mode.tail(survivors + self.prefilling.len())
+        if let Some(peer) = &self.draft.dual
+            && self.draft.mode.tail(survivors + self.prefilling.len())
         {
             let d_all = self.read_dual_d_taps(raw_taps, rows_len)?;
             for job in jobs {
                 let seq = &mut self.active[job.active_idx];
                 peer.push_rows(
-                    &mut seq.d_tail,
+                    &mut seq.d.d_tail,
                     &d_all,
                     job.tap_row_off,
                     job.committed.len(),
@@ -101,7 +95,7 @@ impl BatchMtp<'_> {
             }
         }
         let d0 = Instant::now();
-        let cap = self.drafter.context();
+        let cap = self.draft.drafter.context();
         let (mut executed, mut kept) = (
             Vec::with_capacity(jobs.len()),
             Vec::with_capacity(jobs.len()),
@@ -118,7 +112,7 @@ impl BatchMtp<'_> {
             kept.extend(kp);
         }
         let dms = d0.elapsed().as_secs_f64() * 1e3;
-        if let Some(load) = self.load.as_mut().filter(|l| l.on()) {
+        if let Some(load) = self.draft.load.as_mut().filter(|l| l.on()) {
             let slots: Vec<u32> = jobs.iter().map(|j| j.slot).collect();
             load.record_kept(&slots, &kept);
         }
@@ -127,16 +121,16 @@ impl BatchMtp<'_> {
 
     /// The round time rank 0 sends, DFlash first.
     pub(crate) fn take_round_ms(&mut self) -> Option<(u32, f64)> {
-        let dual = self.dual.as_mut().and_then(|p| p.pending_timing.take());
-        dual.or_else(|| self.load.as_mut()?.take())
+        let dual = (self.draft.dual.as_mut()).and_then(|p| p.pending_timing.take());
+        dual.or_else(|| self.draft.load.as_mut()?.take())
     }
 
     /// Adds a sent round time to DFlash or depth costs.
     pub(crate) fn fold_round_ms(&mut self, timing: Option<(u32, f64)>) {
-        if let (Some(peer), Some((rows, ms))) = (self.dual.as_mut(), timing) {
+        if let (Some(peer), Some((rows, ms))) = (self.draft.dual.as_mut(), timing) {
             peer.adaptive.observe_step(rows as usize, ms);
         }
-        if let (Some(load), Some(sent)) = (self.load.as_mut(), timing) {
+        if let (Some(load), Some(sent)) = (self.draft.load.as_mut(), timing) {
             load.observe(sent);
         }
     }

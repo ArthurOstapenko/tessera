@@ -30,7 +30,7 @@ use tessera_speculate_core::{draft_vocab, spec_len, suffix};
 #[doc(hidden)]
 pub mod dfly_host {
     pub use crate::batch_dual::round::{
-        At, Host, Launched, Packed, Prefill, Res, Round, RoundEnd, Slot, SlotDraft,
+        At, Host, Launched, Packed, Prefill, Res, Round, RoundDraft, RoundEnd, Slot, SlotDraft,
     };
     pub use crate::batch_dual::{
         DualCfg, admit_dual_queue, dual_ensure_pages, dual_ensure_slot_pages, run_prefill_taps,

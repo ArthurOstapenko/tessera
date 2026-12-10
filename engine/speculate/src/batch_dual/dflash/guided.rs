@@ -119,7 +119,7 @@ impl<'a> Round<'a, DFlash<'a>> {
             seq.request,
             seq.sink,
             history,
-            (n, anchor, 0),
+            (n, anchor),
             sampler,
         );
         (act.emitted, act.cancelled, act.guided) = (emitted, cancelled, Some(guided));
