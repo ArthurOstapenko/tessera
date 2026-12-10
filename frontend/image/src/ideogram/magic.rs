@@ -13,6 +13,7 @@ use schema::{CallKind, GuideCache};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, mpsc};
+use std::time::Instant;
 use tessera_bundle::family::qwen3_vl::{load_magic_vision, magic_vlm};
 use tessera_bundle::{DecoderVision, Overrides};
 use tessera_engine::form::BF16_FORM;
@@ -532,18 +533,24 @@ impl Worker {
     fn decode(
         &self,
         batch: &mut Batch<'_>,
-        request: Request,
+        (request, kind): (Request, CallKind),
         context: usize,
     ) -> Result<String, String> {
+        let rows = request.tokens.len();
         let (ev_tx, ev_rx) = mpsc::channel();
         batch.submit(request, Box::new(move |e| ev_tx.send(e).is_ok()));
         let mut ids = Vec::new();
-        let mut end = None;
+        let (mut end, mut kept, mut first) = (None, 0, None);
+        let start = Instant::now();
         loop {
             let more = batch.step().map_err(|e| e.to_string())?;
             for ev in ev_rx.try_iter() {
                 match ev {
-                    Event::Token(id) => ids.push(id),
+                    Event::Kept(n) => kept = n,
+                    Event::Token(id) => {
+                        first.get_or_insert_with(|| start.elapsed());
+                        ids.push(id);
+                    }
                     Event::Done(reason) => end = Some(reason),
                     _ => {}
                 }
@@ -552,6 +559,15 @@ impl Worker {
                 break;
             }
         }
+        let first = first.unwrap_or_default().as_secs_f64();
+        let rest = start.elapsed().as_secs_f64() - first;
+        Progress::default().note(&format!(
+            "magic prompt {}: {rows} prompt rows, {kept} kept, {} tokens, first {first:.3} s, \
+             then {:.2} ms/token",
+            kind.name(),
+            ids.len(),
+            1e3 * rest / ids.len().saturating_sub(1).max(1) as f64
+        ));
         let stopped = ids.last().is_some_and(|id| self.stop.contains(id));
         match end {
             Some(Reason::Guide) => Err("magic prompt grammar rejected the answer".into()),
@@ -567,21 +583,21 @@ impl Worker {
 
     /// Answers calls, reopening the engine for longer requests.
     fn serve(self, mut engine: Engine, mut context: usize, rx: mpsc::Receiver<LocalCall>) {
-        let mut held: Option<(Request, Reply)> = None;
+        let mut held: Option<(Request, CallKind, Reply)> = None;
         loop {
             // Keep one persistent Batch so Prefix KV Cache stays warm.
-            let (request, reply) = {
+            let (request, kind, reply) = {
                 let mut batch = Batch::new(&mut engine, Box::new(Fair));
                 batch.reuse();
                 loop {
-                    let (request, reply) = match held.take() {
+                    let (request, kind, reply) = match held.take() {
                         Some(h) => h,
                         None => {
                             let Ok(call) = rx.recv() else {
                                 return;
                             };
                             match self.prepare(&call) {
-                                Ok(r) => (r, call.reply),
+                                Ok(r) => (r, call.kind, call.reply),
                                 Err(e) => {
                                     let _ = call.reply.send(Err(e));
                                     continue;
@@ -596,9 +612,9 @@ impl Worker {
                             self.max_rows
                         )));
                     } else if need > context {
-                        break (request, reply);
+                        break (request, kind, reply);
                     } else {
-                        let _ = reply.send(self.decode(&mut batch, request, context));
+                        let _ = reply.send(self.decode(&mut batch, (request, kind), context));
                     }
                 }
             };
@@ -607,7 +623,7 @@ impl Worker {
             engine = match self.opener.open(need, &Progress::default()) {
                 Ok(opened) => {
                     context = need;
-                    held = Some((request, reply));
+                    held = Some((request, kind, reply));
                     opened.engine
                 }
                 Err(e) => {
