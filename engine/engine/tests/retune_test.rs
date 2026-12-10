@@ -8,7 +8,7 @@ use tessera_engine::testing::{
 };
 use tessera_engine::{Batch, Engine, Event, Fair, Knobs, Request, Row};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Compute, Dtype, Pins, Recipe, Settings, kept};
+use tessera_lower::{Compute, Dtype, Pins, Recipe, Settings, Wires, kept};
 use tessera_models::mla;
 use tessera_run_device::testing::runs;
 
@@ -70,8 +70,11 @@ fn check_ranked_retune() {
         .chain(
             [
                 knob("arx_sum:max_grid=12"),
+                knob("arx_sum:multi_lane_bytes=98304"),
+                knob("arx_sum:two_rank_bytes=16384"),
                 knob("grid_sum:threads=256"),
                 knob("p2p_sum:threads=128"),
+                knob("shard:min_gather_elems=4000000"),
                 knob("ranks:own_rows=0"),
                 knob("ranks:own_rows=2"),
                 knob("ranks:split_rows=0"),
@@ -310,5 +313,32 @@ fn inflight_batch_coalesce() {
     assert_eq!(
         collect_ids(&abort_rx.try_iter().collect::<Vec<_>>()),
         cold[1]
+    );
+}
+
+#[test]
+fn place_split_threshold() {
+    use tessera_graph::{Op, PathSeg, Placement, Row as GraphRow, Stage};
+    let mut cfg = mla::Config::glm53(4, 16);
+    cfg.stack.layers = 1;
+    cfg.dense_layers = 1;
+    let g = mla::stepper::<mla::RotatedMoe>(&cfg);
+    let (place, pins, wires) = (two_place(false), Pins::all(F32_FORM), Wires::default());
+    let ag = Op::Row(GraphRow(vec![Stage::AllGather]));
+    let is_kv_a = |p: &[PathSeg]| matches!(p.last(), Some(PathSeg::Field(s)) if s == "kv_a");
+    let def = place.split(&g, (&pins, &wires, &Knobs::default())).unwrap();
+    let mut high = Knobs::default();
+    high.parse("shard:min_gather_elems=4000000").unwrap();
+    let rep = place.split(&g, (&pins, &wires, &high)).unwrap();
+    let def_w = def.weights.iter().find(|w| is_kv_a(&w.path)).unwrap();
+    let rep_w = rep.weights.iter().find(|w| is_kv_a(&w.path)).unwrap();
+    assert!(matches!(
+        def_w.ty.placement,
+        Placement::Split { axis: 0, .. }
+    ));
+    assert_eq!(rep_w.ty.placement, Placement::Replicated);
+    assert_eq!(
+        def.nodes.iter().filter(|n| n.op == ag).count(),
+        rep.nodes.iter().filter(|n| n.op == ag).count() + 1
     );
 }

@@ -36,8 +36,8 @@ pub use parts::Parts;
 pub use regions::{Number, body_hash, cut, cut_region, name_region, tap, value};
 pub use scalar::{Bf16, E2M1, E4M3, E8M0, F16};
 pub use shard::{
-    MoeShard, Sharded, Shares, Whole, adopt_split, coalesce_moe_sums, shard, shard_aligned,
-    shard_mode,
+    DEFAULT_MIN_GATHER_ELEMS, MoeShard, Sharded, Shares, Whole, adopt_split, coalesce_moe_sums,
+    shard, shard_aligned, shard_mode, shard_with,
 };
 pub use split::{HALF_ROWS, split_batch};
 pub use stages::{Lower, Pin, STAGES, Stage, Takes};

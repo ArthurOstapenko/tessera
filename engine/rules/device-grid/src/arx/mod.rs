@@ -39,7 +39,7 @@ pub(crate) const SINGLE_LANE_BYTES: usize = 128 << 10;
 /// Multi-rail single-lane threshold when peers do not divide lanes evenly.
 pub(crate) const MULTI_LANE_BYTES: usize = 64 << 10;
 /// Two-rank multi-rail single-lane threshold.
-const TWO_RANK_BYTES: usize = 32 << 10;
+pub(crate) const TWO_RANK_BYTES: usize = 32 << 10;
 /// Single-CTA threshold for tiny one-shot sums.
 pub(crate) const SINGLE_CTA_BYTES: usize = 16 << 10;
 /// Maximum ranks supported by arx kernels.
@@ -59,6 +59,8 @@ tessera_registry::knob_table! {
     gather_max_grid, knob 1..=256, dynamic;
     two_shot_bytes, knob 0..=128 << 20, dynamic;
     single_lane_bytes, knob 0..=128 << 20, dynamic;
+    multi_lane_bytes = MULTI_LANE_BYTES, knob 0..=128 << 20;
+    two_rank_bytes = TWO_RANK_BYTES, knob 0..=128 << 20;
     single_cta_bytes = SINGLE_CTA_BYTES, knob 0..=128 << 20;
     pipe_gather_bytes = PIPE_GATHER_BYTES, knob 0..=128 << 20;
     direct_stage, knob 0..=1, dynamic;
@@ -90,15 +92,15 @@ pub(crate) fn default_two_shot(ranks: usize) -> usize {
 }
 
 /// Default single-lane threshold accounting for multi-rail peer balance.
-pub(crate) fn default_single_lane(ranks: usize, lanes: usize) -> usize {
+pub(crate) fn default_single_lane(
+    ranks: usize,
+    lanes: usize,
+    (multi, two): (usize, usize),
+) -> usize {
     if lanes <= 1 || ranks < 2 || (ranks - 1).is_multiple_of(lanes) {
         return SINGLE_LANE_BYTES;
     }
-    if ranks == 2 {
-        TWO_RANK_BYTES
-    } else {
-        MULTI_LANE_BYTES
-    }
+    if ranks == 2 { two } else { multi }
 }
 
 /// Resolves local launch knobs by `chip`, protocol thresholds group-wide.
@@ -112,13 +114,14 @@ pub(crate) fn resolve_knobs(
     let scoped = crate::chip_knobs(knobs, arch);
     let local = Tune::of(&scoped);
     let group = Tune::of(knobs);
+    let sl = (group.multi_lane_bytes(), group.two_rank_bytes());
     ArxKnobs {
         min_blocks: local.min_blocks(),
         max_grid_cap: local.max_grid(|| default_grid as usize) as u32,
         gather_max_grid: local.gather_max_grid(|| default_grid as usize) as u32,
         single_cta_bytes: local.single_cta_bytes(),
         two_shot_bytes: group.two_shot_bytes(|| default_two_shot(ranks)),
-        single_lane_bytes: group.single_lane_bytes(|| default_single_lane(ranks, lanes)),
+        single_lane_bytes: group.single_lane_bytes(|| default_single_lane(ranks, lanes, sl)),
         pipe_gather_bytes: group.pipe_gather_bytes(),
         direct_stage: group.direct_stage(|| 0) != 0,
         split_phase: group.split_phase() != 0,

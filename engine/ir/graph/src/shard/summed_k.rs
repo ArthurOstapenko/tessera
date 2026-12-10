@@ -2,8 +2,8 @@
 
 use super::ragged::{meets_min, try_ragged_tx};
 use super::{
-    Fit, Whole, adopt, feeders, insert, insert_sum, misfit, misfit_node, overlay_weight, place,
-    retype_node, whole_weight,
+    Fit, Whole, adopt, insert, insert_sum, misfit, misfit_node, overlay_weight, place, retype_node,
+    whole_weight,
 };
 use crate::infer::{TypeError, infer, poly};
 use crate::node::{Graph, Node, NodeId, Op, PathSeg, Row};
@@ -527,8 +527,8 @@ pub(super) fn misfit_touched(
     None
 }
 
-/// Minimum weight elements (`N * K`) to amortize an added `AllGather`.
-const MIN_GATHER_ELEMS: usize = 3_500_000;
+/// Default weight elements (`N * K`) to amortize `AllGather`.
+pub const DEFAULT_MIN_GATHER_ELEMS: usize = 3_500_000;
 /// Minimum input width (`K`) for column-sharding a replicated matmul.
 const MIN_GATHER_K: usize = 1024;
 /// Minimum per-rank output width (`N_r`) for column-sharding a replicated matmul.
@@ -944,7 +944,7 @@ pub(super) fn gather_heavy(out: &mut Graph, fit: &Fit, whole: &mut Vec<Whole>) {
             continue;
         };
         let (n, k) = (n as usize, k as usize);
-        if k < MIN_GATHER_K || n.checked_mul(k).is_none_or(|e| e < MIN_GATHER_ELEMS) {
+        if k < MIN_GATHER_K || n.checked_mul(k).is_none_or(|e| e < fit.min_gather) {
             continue;
         }
         let gather_at = sole_unary_act(out, id).unwrap_or(id);
@@ -965,4 +965,29 @@ pub(super) fn gather_heavy(out: &mut Graph, fit: &Fit, whole: &mut Vec<Whole>) {
         }
     }
     whole.retain(|w| out.weights[w.weight as usize].ty.placement == Placement::Replicated);
+}
+
+/// The weights `at` reads, through any ops.
+pub(super) fn feeders(g: &Graph, at: usize) -> Vec<u32> {
+    let mut found = Vec::new();
+    let mut pending = vec![NodeId(at as u32)];
+    let mut seen = vec![false; g.nodes.len()];
+    while let Some(n) = pending.pop() {
+        if std::mem::replace(&mut seen[n.0 as usize], true) {
+            continue;
+        }
+        match g.node(n).op {
+            Op::Weight(w) => found.push(w),
+            _ => pending.extend(g.node(n).args.iter().copied()),
+        }
+    }
+    found
+}
+
+/// Whether `args` add an overlay matmul branch.
+pub(super) fn overlay_add(g: &Graph, args: &[NodeId]) -> bool {
+    args.iter().any(|&a| {
+        let n = g.node(a);
+        n.op == Op::Matmul && n.args.get(1).is_some_and(|&w| overlay_weight(g, w))
+    })
 }

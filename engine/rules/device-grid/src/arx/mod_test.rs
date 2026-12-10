@@ -1,8 +1,8 @@
 use super::{
     KERNEL, MULTI_LANE_BYTES, PIPE_GATHER_BYTES, SELF_COPY, SINGLE_CTA_BYTES, SINGLE_LANE_BYTES,
-    SPLIT, SPLIT_KERNEL, TWO_SHOT_BYTES, Tune, WIRE, default_single_lane, default_two_shot,
-    forward_overlap, pipe_align, prefers_two_shot, resolve_knobs, send_fit, sum_chunk,
-    use_pipe_gather, use_single_cta, use_single_lane, wire_elems,
+    SPLIT, SPLIT_KERNEL, TWO_RANK_BYTES, TWO_SHOT_BYTES, Tune, WIRE, default_single_lane,
+    default_two_shot, forward_overlap, pipe_align, prefers_two_shot, resolve_knobs, send_fit,
+    sum_chunk, use_pipe_gather, use_single_cta, use_single_lane, wire_elems,
 };
 use tessera_engine_comm::{ArxLink, Fabric, Port, single_lane_for};
 use tessera_lower::{Knobs, knob_faults};
@@ -159,27 +159,29 @@ fn arx_threshold_knobs() {
     assert_eq!(def.two_shot_bytes(|| default_two_shot(4)), TWO_SHOT_BYTES);
     assert_eq!(def.two_shot_bytes(|| default_two_shot(6)), 192 << 10);
     assert_eq!(def.two_shot_bytes(|| default_two_shot(8)), 128 << 10);
+    let sl_def = (def.multi_lane_bytes(), def.two_rank_bytes());
+    assert_eq!(sl_def, (MULTI_LANE_BYTES, TWO_RANK_BYTES));
     assert_eq!(
-        def.single_lane_bytes(|| default_single_lane(4, 1)),
+        def.single_lane_bytes(|| default_single_lane(4, 1, sl_def)),
         SINGLE_LANE_BYTES
     );
     assert_eq!(
-        def.single_lane_bytes(|| default_single_lane(6, 2)),
+        def.single_lane_bytes(|| default_single_lane(6, 2, sl_def)),
         MULTI_LANE_BYTES
     );
     assert_eq!(
-        def.single_lane_bytes(|| default_single_lane(5, 2)),
+        def.single_lane_bytes(|| default_single_lane(5, 2, sl_def)),
         SINGLE_LANE_BYTES
     );
     assert_eq!(
-        def.single_lane_bytes(|| default_single_lane(2, 2)),
-        32 << 10
+        def.single_lane_bytes(|| default_single_lane(2, 2, sl_def)),
+        TWO_RANK_BYTES
     );
     assert_eq!(def.single_cta_bytes(), SINGLE_CTA_BYTES);
     assert_eq!(def.pipe_gather_bytes(), PIPE_GATHER_BYTES);
 
     // Default dispatch behavior around exact boundaries.
-    let sl4 = def.single_lane_bytes(|| default_single_lane(4, 1));
+    let sl4 = def.single_lane_bytes(|| default_single_lane(4, 1, sl_def));
     assert!(use_single_lane(true, SINGLE_LANE_BYTES, sl4));
     assert!(!use_single_lane(true, SINGLE_LANE_BYTES + 1, sl4));
     assert!(!use_single_lane(false, 1024, sl4));
@@ -206,7 +208,7 @@ fn arx_threshold_knobs() {
     ov_knobs.parse("arx_sum:single_cta_bytes=32768").unwrap();
     ov_knobs.parse("arx_sum:pipe_gather_bytes=262144").unwrap();
     let ov = Tune::of(&ov_knobs);
-    let ov_sl = ov.single_lane_bytes(|| default_single_lane(4, 1));
+    let ov_sl = ov.single_lane_bytes(|| default_single_lane(4, 1, sl_def));
     assert_eq!(ov_sl, 65536);
     assert_eq!(ov.single_cta_bytes(), 32768);
     assert_eq!(ov.pipe_gather_bytes(), 262144);
@@ -234,7 +236,7 @@ fn arx_threshold_knobs() {
     assert!(!use_single_lane(
         true,
         1,
-        zero.single_lane_bytes(|| default_single_lane(4, 1))
+        zero.single_lane_bytes(|| default_single_lane(4, 1, sl_def))
     ));
     assert!(!use_single_cta(1, zero.single_cta_bytes()));
     assert!(use_pipe_gather(DType::Bf16, 1, zero.pipe_gather_bytes()));
@@ -245,9 +247,57 @@ fn arx_threshold_knobs() {
     assert!(!use_single_lane(true, ArxLink::SLOT_BYTES - 7, high));
     assert!(!use_single_lane(true, ArxLink::SLOT_BYTES, high));
 
+    // Multi-rail and two-rank thresholds override uneven defaults group-wide.
+    let mut rail = Knobs::default();
+    rail.parse("arx_sum:multi_lane_bytes=98304").unwrap();
+    rail.parse("arx_sum:two_rank_bytes=16384").unwrap();
+    assert_eq!(
+        resolve_knobs(&rail, "sm_121a", 20, 4, 2).single_lane_bytes,
+        98304
+    );
+    assert_eq!(
+        resolve_knobs(&rail, "sm_121a", 20, 6, 2).single_lane_bytes,
+        98304
+    );
+    assert_eq!(
+        resolve_knobs(&rail, "sm_121a", 20, 2, 2).single_lane_bytes,
+        16384
+    );
+    assert_eq!(
+        resolve_knobs(&rail, "sm_121a", 20, 4, 1).single_lane_bytes,
+        SINGLE_LANE_BYTES
+    );
+    assert_eq!(
+        resolve_knobs(&rail, "sm_121a", 20, 5, 2).single_lane_bytes,
+        SINGLE_LANE_BYTES
+    );
+    rail.parse("arx_sum:single_lane_bytes=65536").unwrap();
+    assert_eq!(
+        resolve_knobs(&rail, "sm_121a", 20, 4, 2).single_lane_bytes,
+        65536
+    );
+    assert_eq!(
+        resolve_knobs(&rail, "sm_121a", 20, 2, 2).single_lane_bytes,
+        65536
+    );
+    let mut chip_rail = Knobs::default();
+    chip_rail
+        .parse("arx_sum:multi_lane_bytes=98304,chip=sm_121")
+        .unwrap();
+    assert_eq!(
+        resolve_knobs(&chip_rail, "sm_121a", 20, 4, 2).single_lane_bytes,
+        MULTI_LANE_BYTES
+    );
+
     // Out-of-range values above 128 MiB are rejected.
     let too_big = (128usize << 20) + 1;
-    for name in ["single_lane_bytes", "single_cta_bytes", "pipe_gather_bytes"] {
+    for name in [
+        "single_lane_bytes",
+        "multi_lane_bytes",
+        "two_rank_bytes",
+        "single_cta_bytes",
+        "pipe_gather_bytes",
+    ] {
         let mut bad = Knobs::default();
         assert!(bad.parse(&format!("arx_sum:{name}={too_big}")).is_err());
     }

@@ -353,7 +353,7 @@ impl Engine {
         let mut device = Device::guess(settings).with(recipe);
         let sums = place.map(|_| recipe.sums.clone()).unwrap_or_default();
         let uncoalesced = if let Some(place) = place {
-            let split_g = place.split(&graph, (&recipe.pins, &recipe.sums))?;
+            let split_g = place.split(&graph, (&recipe.pins, &recipe.sums, &device.knobs))?;
             device = place.device(device);
             graph = tessera_graph::coalesce_moe_sums(&split_g, place.parts.ranks());
             Some(split_g)
