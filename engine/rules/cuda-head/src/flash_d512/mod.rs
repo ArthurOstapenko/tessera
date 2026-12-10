@@ -3,6 +3,7 @@
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Mask, Order};
 use tessera_lower::form::Load as Stored;
+use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Attn, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree, load_key,
     sites,
@@ -10,9 +11,15 @@ use tessera_lower::{
 
 const SRC: &str = include_str!("kernel.cu");
 const BQ: usize = 64;
-const BK: usize = 16;
-const THREADS: usize = 512;
-const SMEM_BYTES: usize = (BQ * 512 + 2 * BK * 512) * 2;
+/// Padded smem row, in BF16 elements.
+const ROW: usize = 512 + 8;
+const THREADS: usize = 256;
+const WARPS: usize = THREADS / 32;
+
+tessera_lower::knob_table! {
+    kernel "cuda_flash_d512" as D512Tune;
+    key_tiles = 2, knob 1..=2;
+}
 
 tessera_device::device_module!(
     flash_d512_source,
@@ -40,12 +47,28 @@ tessera_device::device_module!(
         self.attn.heads,
         self.attn.kv_heads,
         self.y_bf16,
+        self.key_tiles,
     )),
 )]
 struct FlashD512 {
     attn: Attn,
     scale: f32,
     y_bf16: bool,
+    /// 16-key tiles per step.
+    key_tiles: usize,
+}
+
+impl FlashD512 {
+    fn keys_per_step(&self) -> usize {
+        16 * self.key_tiles
+    }
+
+    /// K and V stages with partial scores, or staged Q.
+    fn smem(&self) -> usize {
+        let bk = self.keys_per_step();
+        let stages = 2 * bk * ROW * 2 + WARPS * 16 * bk * 4;
+        stages.max(BQ * ROW * 2)
+    }
 }
 
 fn d512_accepts(_: &FlashD512, input: usize, form: &dyn Stored) -> bool {
@@ -56,20 +79,19 @@ fn d512_emits(k: &FlashD512, form: &dyn Stored) -> bool {
     form.name() == if k.y_bf16 { "bf16" } else { "f32" }
 }
 
-fn d512_needs(_: &FlashD512) -> Needs {
+fn d512_needs(k: &FlashD512) -> Needs {
     Needs {
         bf16_tile: true,
-        dynamic_shared: SMEM_BYTES,
+        dynamic_shared: k.smem(),
         ..needs(Backend::Cuda, 0, THREADS)
     }
 }
 
 fn d512_source(k: &FlashD512) -> Source {
-    let defs = if k.y_bf16 {
-        vec![("D512_Y_BF16", 1)]
-    } else {
-        Vec::new()
-    };
+    let mut defs = vec![("D512_KT", k.key_tiles)];
+    if k.y_bf16 {
+        defs.push(("D512_Y_BF16", 1));
+    }
     flash_d512_source_with("cuda_flash_d512_k", defs)
 }
 
@@ -108,11 +130,11 @@ fn d512_load(k: &FlashD512, len: usize) -> Option<Load> {
     let mut load = Load {
         threads: groups * THREADS,
         group: THREADS,
-        trips: seen.div_ceil(BK) as f64,
+        trips: seen.div_ceil(k.keys_per_step()) as f64,
         reads: vec![q_bytes, k_bytes, v_bytes],
         written: (y_w * len) as f64,
         flight: 1024.0,
-        group_bytes: SMEM_BYTES as f64,
+        group_bytes: k.smem() as f64,
         ..Load::default()
     };
     load.trip.fresh = 1.0;
@@ -147,10 +169,15 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         "bf16" => true,
         _ => return None,
     };
+    let target = Target {
+        rows: a.queries as u64,
+        chip: &tree.chip,
+    };
     let kernel = FlashD512 {
         attn: a,
         scale: site.scale,
         y_bf16,
+        key_tiles: D512Tune::at(&tree.knobs, target).key_tiles(),
     };
     Some(vec![Draft::new(
         kernel,
