@@ -1,8 +1,8 @@
 //! Fused CUDA DFlash bridge and refine rules.
 
 use crate::kit::{
-    DB_THREADS, DB_WARPS, Kind, all_fixed, check_bridge_bounds, flag_bf16, flag_bytes, form_bf16,
-    pack_flags, peel_reshapes, plan_target,
+    Kind, all_fixed, check_bridge_bounds, flag_bf16, flag_bytes, form_bf16, pack_flags,
+    peel_reshapes, plan_target,
 };
 use tessera_graph::{Act, Op, Order, Select, Stage, View};
 use tessera_lower::form::{Load as Stored, plain, writable};
@@ -11,6 +11,7 @@ use tessera_lower::{
     Tree, load_key,
 };
 
+const LANES: usize = 32;
 const MAX_DOT_M: usize = 32;
 const MAX_DOT_N: usize = 64;
 const W_INT4_BIT: u8 = 3;
@@ -24,10 +25,13 @@ mod base {
 
     tessera_registry::kernel_base! {
         abstract {}
-        concrete { db_threads: DB_THREADS = 128; }
+        concrete {
+            warps: DB_WARPS = 4, knob 1..=8;
+            rn_warps: DB_RN_WARPS = 0, knob 1..=32, unset;
+        }
     }
     const fn required(_: &Port) -> &'static [&'static str] {
-        &["db_threads"]
+        &["warps"]
     }
     pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
         super::check_dflash_bridge(tree, at, port)
@@ -86,24 +90,40 @@ impl DFlashBridge {
         }
     }
 
+    fn warps(&self) -> usize {
+        if self.kind == Kind::RefineNorm {
+            self.tune
+                .rn_warps()
+                .filter(|&w| w > 0)
+                .unwrap_or_else(|| self.tune.warps())
+        } else {
+            self.tune.warps()
+        }
+    }
+
+    fn threads(&self) -> usize {
+        self.warps() * LANES
+    }
+
     fn grid_x(&self) -> usize {
         let [d0, d1, d2, d3, _] = self.dims;
+        let (warps, threads) = (self.warps(), self.threads());
         match self.kind {
             Kind::Codes => d0 * d1,
             Kind::Rms => d0,
-            Kind::Gate => (d0 * (d1 - 1) * (d2 / 4)).div_ceil(DB_THREADS),
+            Kind::Gate => (d0 * (d1 - 1) * (d2 / 4)).div_ceil(threads),
             Kind::RefineGate | Kind::GatherPred => {
-                (d0 * (d1 - 1) * d2 * (d3 / 4)).div_ceil(DB_THREADS)
+                (d0 * (d1 - 1) * d2 * (d3 / 4)).div_ceil(threads)
             }
-            Kind::Out => (d0 * d1 * (d2 / 4)).div_ceil(DB_THREADS),
+            Kind::Out => (d0 * d1 * (d2 / 4)).div_ceil(threads),
             Kind::RefineNorm => d0 * (d1 - 1) * d2,
-            Kind::Dot | Kind::GatherDot => (d0 * d1 * d2).div_ceil(DB_WARPS),
+            Kind::Dot | Kind::GatherDot => (d0 * d1 * d2).div_ceil(warps),
         }
     }
 }
 
 fn db_needs(k: &DFlashBridge) -> Needs {
-    PORT.module.needs(k.kind.smem_bytes(), DB_THREADS)
+    PORT.module.needs(k.kind.smem_bytes(k.warps()), k.threads())
 }
 
 fn db_accepts(k: &DFlashBridge, i: usize, f: &dyn Stored) -> bool {
@@ -157,14 +177,15 @@ fn db_launches(k: &DFlashBridge, step: &Step) -> Vec<Launch> {
     args.push(Arg::count(usize::from(k.flags)));
     vec![Launch {
         args,
-        shape: Shape::grid((k.grid_x(), 1), DB_THREADS),
+        shape: Shape::grid((k.grid_x(), 1), k.threads()),
     }]
 }
 
 fn db_load(k: &DFlashBridge, _: usize) -> Option<Load> {
     let [d0, d1, d2, d3, d4] = k.dims;
+    let threads = k.threads();
     let b = |bit, n| flag_bytes(k.flags, bit, n);
-    let step = |w: usize| w.div_ceil(DB_THREADS * 4) as f64;
+    let step = |w: usize| w.div_ceil(threads * 4) as f64;
     let (reads, written, trips) = match k.kind {
         Kind::Codes => {
             let e = d0 * d1 * d2;
@@ -217,13 +238,13 @@ fn db_load(k: &DFlashBridge, _: usize) -> Option<Load> {
         }
     };
     Some(Load {
-        threads: k.grid_x() * DB_THREADS,
-        group: DB_THREADS,
-        group_bytes: k.kind.smem_bytes() as f64,
+        threads: k.grid_x() * threads,
+        group: threads,
+        group_bytes: k.kind.smem_bytes(k.warps()) as f64,
         trips,
         reads,
         written,
-        flight: DB_THREADS as f64,
+        flight: threads as f64,
         ..Load::default()
     })
 }
@@ -962,6 +983,6 @@ fn check_dflash_bridge(
         m.rows_hint,
         m.aux_bound,
     ];
-    check_bridge_bounds(k.grid_x(), m.width, &c)
+    check_bridge_bounds(k.grid_x(), m.width, k.threads(), &c)
         .then(|| Ok(vec![Draft::new(k, m.reads, m.out_len)]))
 }

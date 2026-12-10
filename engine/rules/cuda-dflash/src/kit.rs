@@ -5,10 +5,13 @@ use tessera_lower::form::Load as Stored;
 pub(crate) use tessera_lower::plan_target;
 use tessera_lower::{Extent, T, Term, Tree};
 
-pub(crate) const DB_THREADS: usize = 128;
-pub(crate) const DB_WARPS: usize = DB_THREADS / 32;
-pub(crate) const MAX_WIDTH: usize = (u32::MAX as usize) - DB_THREADS * 4;
-pub(crate) const MAX_GRID_X: usize = (u32::MAX as usize) / DB_THREADS;
+pub(crate) fn max_width(threads: usize) -> usize {
+    (u32::MAX as usize) - threads * 4
+}
+
+pub(crate) fn max_grid_x(threads: usize) -> usize {
+    (u32::MAX as usize) / threads
+}
 
 pub const ENTRIES: [&str; 9] = [
     "cuda_dflash_codes",
@@ -40,9 +43,9 @@ impl Kind {
         ENTRIES[self as usize]
     }
 
-    pub(crate) fn smem_bytes(self) -> usize {
+    pub(crate) fn smem_bytes(self, warps: usize) -> usize {
         match self {
-            Self::Codes | Self::Rms | Self::RefineNorm => DB_WARPS * 4,
+            Self::Codes | Self::Rms | Self::RefineNorm => warps * 4,
             _ => 0,
         }
     }
@@ -66,13 +69,21 @@ pub(crate) fn flag_bytes(flags: u8, bit: u8, elems: usize) -> f64 {
 }
 
 /// Validates loop-wrap and launch-grid bounds for `dflash_bridge` kernels.
-pub(crate) fn check_bridge_bounds(grid_x: usize, width: usize, counts: &[usize]) -> bool {
-    width > 0
-        && width <= MAX_WIDTH
+pub(crate) fn check_bridge_bounds(
+    grid_x: usize,
+    width: usize,
+    threads: usize,
+    counts: &[usize],
+) -> bool {
+    threads > 0
+        && threads <= 1024
+        && threads.is_multiple_of(32)
+        && width > 0
+        && width <= max_width(threads)
         && width.is_multiple_of(4)
-        && (1..=MAX_GRID_X).contains(&grid_x)
+        && (1..=max_grid_x(threads)).contains(&grid_x)
         && grid_x
-            .checked_mul(DB_THREADS)
+            .checked_mul(threads)
             .and_then(|t| u32::try_from(t).ok())
             .is_some()
         && counts.iter().all(|&v| u32::try_from(v).is_ok())

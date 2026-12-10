@@ -6,11 +6,22 @@ using namespace tessera;
 
 #if defined(TESSERA_CUDA)
 
-#ifndef DB_THREADS
-#define DB_THREADS 128u
+#ifndef DB_WARPS
+#define DB_WARPS 4u
+#endif
+#ifndef DB_RN_WARPS
+#define DB_RN_WARPS 0u
 #endif
 
-#define DB_WARPS (DB_THREADS >> 5u)
+#define DB_THREADS (DB_WARPS * 32u)
+#if DB_RN_WARPS > 0
+#define DB_RN_W DB_RN_WARPS
+#else
+#define DB_RN_W DB_WARPS
+#endif
+#define DB_RN_THREADS (DB_RN_W * 32u)
+#define DB_BOUNDS __launch_bounds__(DB_THREADS)
+#define DB_RN_BOUNDS __launch_bounds__(DB_RN_THREADS)
 
 namespace {
 
@@ -53,6 +64,7 @@ TESSERA_FN float db_warp_sum(float v) {
     return v;
 }
 
+template <u32 WARPS>
 TESSERA_FN float db_block_sum(float v, float* smem) {
     v = db_warp_sum(v);
     const u32 tid = threadIdx.x;
@@ -64,7 +76,7 @@ TESSERA_FN float db_block_sum(float v, float* smem) {
     __syncthreads();
     float tot = 0.0f;
     if (warp == 0u) {
-        tot = (lane < DB_WARPS) ? smem[lane] : 0.0f;
+        tot = (lane < WARPS) ? smem[lane] : 0.0f;
         tot = db_warp_sum(tot);
         if (lane == 0u) {
             smem[0] = tot;
@@ -167,7 +179,7 @@ TESSERA_FN void db_gate_apply(
 }  // namespace
 
 // Assembles anchor codebook codes and RMS-normalized draft codes.
-extern "C" __global__ __launch_bounds__(DB_THREADS) void cuda_dflash_codes(
+extern "C" __global__ DB_BOUNDS void cuda_dflash_codes(
     const void* __restrict__ proj_in,
     const void* __restrict__ codebook,
     const u32* __restrict__ block_tokens,
@@ -215,7 +227,7 @@ extern "C" __global__ __launch_bounds__(DB_THREADS) void cuda_dflash_codes(
         float4 v = db_ld4(proj_in, row_off + c, proj_bf16);
         sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sq))));
     }
-    const float inv = rsqrtf(db_block_sum(sq, smem) / static_cast<float>(width) + eps);
+    const float inv = rsqrtf(db_block_sum<DB_WARPS>(sq, smem) / static_cast<float>(width) + eps);
     for (u32 c = tid * 4u; c < width; c += DB_THREADS * 4u) {
         float4 v = db_ld4(proj_in, row_off + c, proj_bf16);
         db_st4(out, row_off + c, out_bf16,
@@ -224,7 +236,7 @@ extern "C" __global__ __launch_bounds__(DB_THREADS) void cuda_dflash_codes(
 }
 
 // Row-wise mean of `a * b` with optional BF16 rounding.
-extern "C" __global__ __launch_bounds__(DB_THREADS) void cuda_dflash_rms(
+extern "C" __global__ DB_BOUNDS void cuda_dflash_rms(
     const void* __restrict__ a,
     const void* __restrict__ b,
     void* __restrict__ out,
@@ -252,14 +264,14 @@ extern "C" __global__ __launch_bounds__(DB_THREADS) void cuda_dflash_rms(
         sum += db_maybe_bf16(av.z * bv.z, mid_bf16);
         sum += db_maybe_bf16(av.w * bv.w, mid_bf16);
     }
-    const float tot = db_block_sum(sum, smem);
+    const float tot = db_block_sum<DB_WARPS>(sum, smem);
     if (tid == 0u) {
         db_st1(out, static_cast<u64>(row), out_bf16, tot / static_cast<float>(width));
     }
 }
 
 // Fused bridge gate: `sigmoid(q[1:] + s[:-1] + bias) * v[:-1]`.
-extern "C" __global__ __launch_bounds__(DB_THREADS) void cuda_dflash_gate(
+extern "C" __global__ DB_BOUNDS void cuda_dflash_gate(
     const void* __restrict__ q,
     const void* __restrict__ s,
     const void* __restrict__ bias,
@@ -273,7 +285,7 @@ extern "C" __global__ __launch_bounds__(DB_THREADS) void cuda_dflash_gate(
 }
 
 // Fused refine gate: `sigmoid(tail_k(q) + s + bias) * v`.
-extern "C" __global__ __launch_bounds__(DB_THREADS) void cuda_dflash_refine_gate(
+extern "C" __global__ DB_BOUNDS void cuda_dflash_refine_gate(
     const void* __restrict__ q,
     const void* __restrict__ s,
     const void* __restrict__ bias,
@@ -288,7 +300,7 @@ extern "C" __global__ __launch_bounds__(DB_THREADS) void cuda_dflash_refine_gate
 }
 
 // Fused bridge residual output joining anchor and updated slots.
-extern "C" __global__ __launch_bounds__(DB_THREADS) void cuda_dflash_out(
+extern "C" __global__ DB_BOUNDS void cuda_dflash_out(
     const void* __restrict__ raw,
     const void* __restrict__ rms,
     const void* __restrict__ delta,
@@ -323,7 +335,7 @@ extern "C" __global__ __launch_bounds__(DB_THREADS) void cuda_dflash_out(
 }
 
 // Fused predecessor token gather with optional output scaling.
-extern "C" __global__ __launch_bounds__(DB_THREADS) void cuda_dflash_gather_pred(
+extern "C" __global__ DB_BOUNDS void cuda_dflash_gather_pred(
     const void* __restrict__ codebook,
     const u32* __restrict__ block_tokens,
     const u32* __restrict__ cands_flat,
@@ -367,7 +379,7 @@ extern "C" __global__ __launch_bounds__(DB_THREADS) void cuda_dflash_gather_pred
 }
 
 // Fused refine residual add and weighted RMS norm.
-extern "C" __global__ __launch_bounds__(DB_THREADS) void cuda_dflash_refine_norm(
+extern "C" __global__ DB_RN_BOUNDS void cuda_dflash_refine_norm(
     const void* __restrict__ raw,
     const void* __restrict__ rms,
     const void* __restrict__ delta,
@@ -403,16 +415,16 @@ extern "C" __global__ __launch_bounds__(DB_THREADS) void cuda_dflash_refine_norm
     const u64 raw_base = static_cast<u64>(raw_row) * static_cast<u64>(hidden);
     const u64 row_base = static_cast<u64>(row) * static_cast<u64>(hidden);
 
-    __shared__ float smem[DB_WARPS];
+    __shared__ float smem[DB_RN_W];
     float sq = 0.0f;
-    for (u32 c = tid * 4u; c < hidden; c += DB_THREADS * 4u) {
+    for (u32 c = tid * 4u; c < hidden; c += DB_RN_THREADS * 4u) {
         float4 rv = db_round4(db_ld4(raw, raw_base + c, raw_bf16), raw_sl_bf16);
         float4 dv = db_ld4(delta, row_base + c, delta_bf16);
         float4 xv = db_mul_add(rv, dv, s, mul_bf16, add_bf16);
         sq = fmaf(xv.x, xv.x, fmaf(xv.y, xv.y, fmaf(xv.z, xv.z, fmaf(xv.w, xv.w, sq))));
     }
-    const float inv = rsqrtf(db_block_sum(sq, smem) / static_cast<float>(hidden) + eps);
-    for (u32 c = tid * 4u; c < hidden; c += DB_THREADS * 4u) {
+    const float inv = rsqrtf(db_block_sum<DB_RN_W>(sq, smem) / static_cast<float>(hidden) + eps);
+    for (u32 c = tid * 4u; c < hidden; c += DB_RN_THREADS * 4u) {
         float4 rv = db_round4(db_ld4(raw, raw_base + c, raw_bf16), raw_sl_bf16);
         float4 dv = db_ld4(delta, row_base + c, delta_bf16);
         float4 xv = db_mul_add(rv, dv, s, mul_bf16, add_bf16);
@@ -424,7 +436,7 @@ extern "C" __global__ __launch_bounds__(DB_THREADS) void cuda_dflash_refine_norm
 }
 
 // Warp-reduced BF16/F32 batched row dot product.
-extern "C" __global__ __launch_bounds__(DB_THREADS) void cuda_dflash_dot(
+extern "C" __global__ DB_BOUNDS void cuda_dflash_dot(
     const void* __restrict__ x,
     const void* __restrict__ w,
     void* __restrict__ out,
@@ -467,7 +479,7 @@ extern "C" __global__ __launch_bounds__(DB_THREADS) void cuda_dflash_dot(
 }
 
 // Warp-reduced BF16/F32/INT4_G32 batched dot with fused table gather.
-extern "C" __global__ __launch_bounds__(DB_THREADS) void cuda_dflash_gather_dot(
+extern "C" __global__ DB_BOUNDS void cuda_dflash_gather_dot(
     const void* __restrict__ x,
     const void* __restrict__ table,
     const u32* __restrict__ ids,
