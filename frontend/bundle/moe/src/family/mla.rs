@@ -10,10 +10,11 @@ use tessera_bundle_core::{
     DecoderVision, Loaded, LoadedVision, Overrides, Stream, Weights, numbered, pins, pull_raw,
 };
 use tessera_checkpoint::{Offer, Slice};
+use tessera_engine::form::BF16_FORM;
 use tessera_engine::glm53_vision::{Config as VisionConfig, vision_program};
 use tessera_engine::hf::ROPE_THETA;
 use tessera_engine::mla::{Config, Index, Moe, RotatedMoe, program, stepper, stepper_host_embed};
-use tessera_engine::{Graph, Linear, Pins, PleConfig, Stack, Steps, Weight};
+use tessera_engine::{Graph, Linear, Pins, PleConfig, Site, Stack, Steps, Weight};
 
 const GLM53_HIDDEN: u64 = 6144;
 const GLM53F_HIDDEN: u64 = 4096;
@@ -557,6 +558,11 @@ pub(crate) fn load_vision(
     let graph = vision_program::<Linear>(&vcfg);
     let rules = vision_rules(vcfg.depth);
     let (raw, pins) = pull_raw(&graph, offer.as_ref(), vcfg.depth, &[&rules], &|_| None)?;
+    let pins = if out_hidden == GLM53_HIDDEN {
+        pins.native_activations().site(Site::Residual, BF16_FORM)
+    } else {
+        pins
+    };
     let weights = raw.into_iter().map(Loaded::into_weight).collect();
     let newline = if expect_row_break {
         let vec = offer.floats("model.visual.row_break_embed")?;

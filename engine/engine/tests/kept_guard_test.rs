@@ -65,19 +65,18 @@ fn split_kept_multi_step() {
     }
 }
 
-#[test]
-fn vision_native_exact() {
-    use tessera_engine::nemotron_parse::{Config, MERGED, VisionConfig, vision_program};
-    use tessera_engine::{Compute, Linear, Site};
+/// Lowers a vision tower under its shipped native-exact recipe.
+fn native_exact(
+    g: &tessera_engine::Graph,
+    probe: &[(tessera_engine::DimName, u64)],
+    at: &[(tessera_engine::DimName, u64)],
+    gpus: &[(&str, &str, &str)],
+) -> Vec<(String, Vec<tessera_lower::Step>, Option<&'static str>)> {
+    use tessera_engine::{Compute, Site};
     use tessera_engine_hooks::resolve_activations;
     use tessera_gpukit::Platform;
     use tessera_lower::{Device, lower};
 
-    let vcfg = VisionConfig {
-        depth: 2,
-        ..Config::nemotron_parse_vision(3200)
-    };
-    let g = vision_program::<Linear>(&vcfg);
     let mut recipe = Recipe {
         pins: Pins::all(BF16_FORM)
             .native_activations()
@@ -86,50 +85,75 @@ fn vision_native_exact() {
         ..Recipe::default()
     };
     recipe.settle();
-    let probe = [(MERGED, vcfg.max_merged)];
-
-    for (be, arch, kernel) in [
-        ("cuda", "sm_121", "flash_packed_cuda"),
-        ("rocm", "gfx1151", "flash_packed_rocm"),
-    ] {
+    let mut plans = Vec::new();
+    for &(be, arch, kernel) in gpus {
         let dev = Device::default()
             .on(Platform::preset(be, arch).unwrap())
             .with(&recipe);
-        let resolved = resolve_activations(&dev, &g, 0, &probe).unwrap();
-        assert_eq!(
-            resolved.pins.activations.name(),
-            BF16_FORM.name(),
-            "{be} {arch}"
-        );
+        let resolved = resolve_activations(&dev, g, 0, probe).unwrap();
+        let pins = &resolved.pins;
+        assert_eq!(pins.activations.name(), BF16_FORM.name(), "{be} {arch}");
         assert_eq!(resolved.compute, Compute::Exact, "{be} {arch}");
-        assert_eq!(
-            resolved.pins.site_form(Site::Residual).map(|f| f.name()),
-            Some(BF16_FORM.name()),
-            "{be} {arch}"
-        );
-        let plan = lower(&g, 0, &probe, &resolved).unwrap();
-        let packed: Vec<_> = plan
-            .steps
-            .iter()
-            .filter(|s| s.kernel.name() == kernel)
-            .collect();
-        assert_eq!(packed.len(), vcfg.depth as usize, "{be} {arch}");
-        for s in packed {
-            assert_eq!(s.reads[0], s.reads[1], "{be} {arch}");
-            assert_eq!(s.reads[1], s.reads[2], "{be} {arch}");
-        }
-    }
-
-    for (be, arch) in [("cuda", "sm_75"), ("metal", "applegpu_g15s")] {
-        let dev = Device::default()
-            .on(Platform::preset(be, arch).unwrap())
-            .with(&recipe);
-        let got = resolve_activations(&dev, &g, 0, &probe).unwrap();
-        assert_eq!(got.pins.activations.name(), F32_FORM.name(), "{be} {arch}");
-        assert!(got.pins.site_form(Site::Residual).is_none(), "{be} {arch}");
+        let residual = pins.site_form(Site::Residual).map(|f| f.name());
+        assert_eq!(residual, Some(BF16_FORM.name()), "{be} {arch}");
+        let plan = lower(g, 0, at, &resolved).unwrap();
+        let packed = plan.steps.into_iter().filter(|s| s.kernel.name() == kernel);
+        let logits = pins.site_form(Site::Logits).map(|f| f.name());
+        plans.push((format!("{be} {arch}"), packed.collect(), logits));
     }
     let host = Device::default().with(&recipe);
-    let got_host = resolve_activations(&host, &g, 0, &probe).unwrap();
-    assert_eq!(got_host.pins.activations.name(), F32_FORM.name());
-    assert!(got_host.pins.site_form(Site::Residual).is_none());
+    let f32_devs = [("cuda", "sm_75"), ("metal", "applegpu_g15s")].map(|(be, arch)| {
+        Device::default()
+            .on(Platform::preset(be, arch).unwrap())
+            .with(&recipe)
+    });
+    for dev in f32_devs.iter().chain([&host]) {
+        let got = resolve_activations(dev, g, 0, probe).unwrap();
+        assert_eq!(got.pins.activations.name(), F32_FORM.name());
+        assert!(got.pins.site_form(Site::Residual).is_none());
+    }
+    plans
+}
+
+#[test]
+fn vision_native_exact() {
+    use tessera_engine::Linear;
+    use tessera_engine::nemotron_parse::{Config, MERGED, VisionConfig, vision_program};
+
+    let vcfg = VisionConfig {
+        depth: 2,
+        ..Config::nemotron_parse_vision(3200)
+    };
+    let g = vision_program::<Linear>(&vcfg);
+    let probe = [(MERGED, vcfg.max_merged)];
+    let gpus = [
+        ("cuda", "sm_121", "flash_packed_cuda"),
+        ("rocm", "gfx1151", "flash_packed_rocm"),
+    ];
+    for (name, packed, _) in native_exact(&g, &probe, &probe, &gpus) {
+        assert_eq!(packed.len(), vcfg.depth as usize, "{name}");
+        for s in packed {
+            assert_eq!(s.reads[0], s.reads[1], "{name}");
+            assert_eq!(s.reads[1], s.reads[2], "{name}");
+        }
+    }
+}
+
+#[test]
+fn glm53_vision_native_exact() {
+    use tessera_engine::Linear;
+    use tessera_engine::glm53_vision::{Config, MERGED, vision_program};
+
+    let vcfg = Config::glm53(8000);
+    let g = vision_program::<Linear>(&vcfg);
+    let gpus = [
+        ("cuda", "sm_121", "flash_packed_cuda"),
+        ("cuda", "sm_120", "flash_packed_cuda"),
+        ("rocm", "gfx1151", "flash_packed_rocm"),
+    ];
+    let probe = [(MERGED, vcfg.max_merged)];
+    for (name, packed, logits) in native_exact(&g, &probe, &[(MERGED, 1369)], &gpus) {
+        assert_eq!(packed.len(), vcfg.depth as usize, "{name}");
+        assert_eq!(logits, Some(F32_FORM.name()), "{name}");
+    }
 }
