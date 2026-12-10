@@ -39,6 +39,14 @@ fn json_edit_batches() {
     assert!(one.batch.is_empty() && one.references.len() == 1);
     let refused = [
         (
+            json!({"prompt": "p", "images": [{"file_id": "file-1"}]}),
+            "Files API",
+        ),
+        (
+            json!({"prompt": "p", "image": {"file_id": "f", "image_url": a}}),
+            "exactly one",
+        ),
+        (
             json!({"prompt": ["p", "q"], "images": [a, b]}),
             "one image list per prompt",
         ),

@@ -237,18 +237,38 @@ fn finite(text: &str, name: &str) -> Result<f64, Response> {
     }
 }
 
-/// A data URI, base64 string or `image_url` object.
+/// A data URI, base64 string, or `image_url` or `file_id` object.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum JsonImage {
     Uri(String),
-    Url { image_url: String },
+    Ref {
+        image_url: Option<String>,
+        file_id: Option<String>,
+    },
 }
 
 impl JsonImage {
     fn bytes(&self, name: &str) -> Result<Vec<u8>, Response> {
-        let (Self::Uri(s) | Self::Url { image_url: s }) = self;
-        decode_uri(s).map_err(|e| bad(e.to_string(), name))
+        let uri = match self {
+            Self::Uri(s) => s,
+            Self::Ref {
+                image_url: Some(s),
+                file_id: None,
+            } => s,
+            Self::Ref {
+                image_url: None,
+                file_id: Some(_),
+            } => {
+                let msg = "`file_id` needs the Files API, which this server does not have; send `image_url`";
+                return Err(bad(msg, name));
+            }
+            Self::Ref { .. } => {
+                let msg = "an image object takes exactly one of `image_url` or `file_id`";
+                return Err(bad(msg, name));
+            }
+        };
+        decode_uri(uri).map_err(|e| bad(e.to_string(), name))
     }
 }
 
