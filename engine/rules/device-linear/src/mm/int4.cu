@@ -4,7 +4,42 @@
 
 #if defined(TESSERA_CUDA)
 
+#define MM_I4_SMALL_THREADS 128
+#define MM_I4_R64_THREADS 256
+#ifndef MM_I4_R8_BLK
+#define MM_I4_R8_BLK 5
+#endif
+#ifndef MM_I4_R8_SK_BLK
+#define MM_I4_R8_SK_BLK 5
+#endif
+#ifndef MM_I4_R16_BLK
+#define MM_I4_R16_BLK 4
+#endif
+#ifndef MM_I4_R16_SK_BLK
+#define MM_I4_R16_SK_BLK 4
+#endif
+#ifndef MM_I4_R64_BLK
+#define MM_I4_R64_BLK 2
+#endif
+#ifndef MM_I4_R64_SK_BLK
+#define MM_I4_R64_SK_BLK 2
+#endif
+#ifdef MM_I4_EVICT
+#define MM_I4_SMALL_EVICT (MM_I4_EVICT)
+#define MM_I4_R64_EVICT (MM_I4_EVICT)
+#else
+#define MM_I4_SMALL_EVICT 0
+#define MM_I4_R64_EVICT 1
+#endif
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+static __device__ __forceinline__ uint4 i4_ld_w4(const void* p, u64 pol) {
+    return MM_I4_SMALL_EVICT ? fg_ld_evict4(p, pol) : ((void)pol, fg_ld_nc4(p));
+}
+static __device__ __forceinline__ void i4_cp16_w(void* d, const void* s, bool ok, u64 pol) {
+    if (MM_I4_R64_EVICT) matmul::cp16_evict(d, s, ok, pol);
+    else matmul::cp16(d, s, ok);
+}
 static __device__ __forceinline__ void i4_ldm4(u32 (&r)[4], const void* smem_ptr) {
     mma::ldmatrix_x4(r, smem_ptr);
 }
@@ -72,16 +107,17 @@ static __device__ __forceinline__ void fg_int4_small(
     float acc[NT][4];
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.f;
+    u64 w_pol = MM_I4_SMALL_EVICT ? fg_evict_pol() : 0ull;
     u32 ch = ch0;
     if (ch + 1u < ch1) {
         const u8* wr0 = w + u64(n0 + r_base + r_pair) * row_bytes + (c16 << 4u);
         const u8* wr2 = wr0 + 2ull * row_bytes;
         const u8* wt = w + u64(n0 + r_base + (lane >> 1u)) * row_bytes + 256u + ((lane & 1u) << 4u);
         u64 off0 = u64(ch) * 144ull;
-        uint4 cur0 = fg_ld_nc4(wr0 + off0);
-        uint4 cur1 = fg_ld_nc4(wr2 + off0);
+        uint4 cur0 = i4_ld_w4(wr0 + off0, w_pol);
+        uint4 cur1 = i4_ld_w4(wr2 + off0, w_pol);
         uint4 cur2;
-        if (lane < 8u) cur2 = fg_ld_nc4(wt + off0);
+        if (lane < 8u) cur2 = i4_ld_w4(wt + off0, w_pol);
         for (; ch + 1u < ch1; ch += 2u) {
             if (ch > ch0) prim::block_sync();
             *reinterpret_cast<uint4*>(&sm.sw[r_base + r_pair][c16 << 2u]) = cur0;
@@ -92,9 +128,9 @@ static __device__ __forceinline__ void fg_int4_small(
             prim::block_sync();
             if (ch + 3u < ch1) {
                 u64 noff = u64(ch + 2u) * 144ull;
-                cur0 = fg_ld_nc4(wr0 + noff);
-                cur1 = fg_ld_nc4(wr2 + noff);
-                if (lane < 8u) cur2 = fg_ld_nc4(wt + noff);
+                cur0 = i4_ld_w4(wr0 + noff, w_pol);
+                cur1 = i4_ld_w4(wr2 + noff, w_pol);
+                if (lane < 8u) cur2 = i4_ld_w4(wt + noff, w_pol);
             }
             fg_int4_step<NT, 4u>(x, sm.sw, acc, m, k, r0, ch << 8u, warp, g, t);
         }
@@ -104,10 +140,10 @@ static __device__ __forceinline__ void fg_int4_small(
         u64 off = u64(ch) * 144ull;
         u32 rl = lane >> 3u, cl = lane & 7u;
         *reinterpret_cast<uint4*>(&sm.sw[r_base + rl][cl << 2u]) =
-            fg_ld_nc4(w + u64(n0 + r_base + rl) * row_bytes + off + (cl << 4u));
+            i4_ld_w4(w + u64(n0 + r_base + rl) * row_bytes + off + (cl << 4u), w_pol);
         if (lane < 4u) {
             *reinterpret_cast<uint4*>(&sm.sw[r_base + lane][32u]) =
-                fg_ld_nc4(w + u64(n0 + r_base + lane) * row_bytes + off + 128u);
+                i4_ld_w4(w + u64(n0 + r_base + lane) * row_bytes + off + 128u, w_pol);
         }
         prim::block_sync();
         fg_int4_step<NT, 2u>(x, sm.sw, acc, m, k, r0, ch << 8u, warp, g, t);
@@ -202,17 +238,17 @@ static __device__ __forceinline__ void fg_int4_r64(
     const u8* sb1[2] = {reinterpret_cast<const u8*>(sm.k.sw[n_base + g + 8u]),
                         reinterpret_cast<const u8*>(sm.k.sw[n_base + 24u + g])};
 
-    u64 w_pol = matmul::evict_pol();
+    u64 w_pol = MM_I4_R64_EVICT ? matmul::evict_pol() : 0ull;
     for (u32 ch = ch0; ch < ch1; ch++) {
         u64 ch_off = u64(ch) * 144ull;
 #pragma unroll
         for (u32 dr = 0u; dr < 128u; dr += 32u) {
             u32 nr = r0_t + dr;
-            matmul::cp16_evict(&sm.k.sw[nr][col16 << 2u],
+            i4_cp16_w(&sm.k.sw[nr][col16 << 2u],
                     w + u64(n0 + nr) * row_bytes + ch_off + (col16 << 4u), n0 + nr < n, w_pol);
         }
         if (tid < 128u) {
-            matmul::cp16_evict(&sm.k.sw[tid][32u],
+            i4_cp16_w(&sm.k.sw[tid][32u],
                     w + u64(n0 + tid) * row_bytes + ch_off + 128u, n0 + tid < n, w_pol);
         }
         matmul::cp_commit();
@@ -304,13 +340,13 @@ static __device__ __forceinline__ void fg_int4_r64(
     (void)x; (void)w; (void)other; (void)bias_p; (void)out; (void)m; (void)n; (void)k; (void)mode
 #endif
 
-#define I4_PAIR(TAG, TH, BLK, SM, FN) \
+#define I4_PAIR(TAG, TH, BLK, SK_BLK, SM, FN) \
     extern "C" __global__ __launch_bounds__(TH, BLK) void tessera_mm_int4_##TAG( \
         const mma::x_t* x, const u8* w, const mma::o_t* other, const u8* bias_p, \
         mma::y_t* out, u32 m, u32 n, u32 k, u32 mode) { \
         I4_RUN(SM, FN, false, 1u); \
     } \
-    extern "C" __global__ __launch_bounds__(TH, BLK) void tessera_mm_int4_##TAG##_sk( \
+    extern "C" __global__ __launch_bounds__(TH, SK_BLK) void tessera_mm_int4_##TAG##_sk( \
         const mma::x_t* x, const u8* w, const mma::o_t* other, const u8* bias_p, \
         mma::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks) { \
         (void)ks; \
@@ -318,9 +354,9 @@ static __device__ __forceinline__ void fg_int4_r64(
     }
 
 // Streaming and staged-X INT4_G32 Tensor-Core matmul entries.
-I4_PAIR(r8, 128, 5, i4_r8_smem, fg_int4_r8)
-I4_PAIR(r16, 128, 4, i4_r16_smem, fg_int4_r16)
-I4_PAIR(r64, 256, 2, i4_r64_smem, fg_int4_r64)
+I4_PAIR(r8, MM_I4_SMALL_THREADS, MM_I4_R8_BLK, MM_I4_R8_SK_BLK, i4_r8_smem, fg_int4_r8)
+I4_PAIR(r16, MM_I4_SMALL_THREADS, MM_I4_R16_BLK, MM_I4_R16_SK_BLK, i4_r16_smem, fg_int4_r16)
+I4_PAIR(r64, MM_I4_R64_THREADS, MM_I4_R64_BLK, MM_I4_R64_SK_BLK, i4_r64_smem, fg_int4_r64)
 
 #undef I4_PAIR
 #undef I4_RUN

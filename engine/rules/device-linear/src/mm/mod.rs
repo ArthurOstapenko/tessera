@@ -14,7 +14,7 @@ mod norm;
 mod reduce;
 mod tune;
 
-use tune::{Bf16SkTune, Bf16Tune, Int4SkTune, Mxfp8SkTune, Mxfp8Tune, fit_splits};
+use tune::{Bf16SkTune, Bf16Tune, Int4SkTune, Int4Tune, Mxfp8SkTune, Mxfp8Tune, fit_splits};
 
 #[cfg(test)]
 pub(crate) use multi::propose_mm_multi_mx8;
@@ -135,13 +135,16 @@ impl MmKind {
         )
     }
 
-    fn takes_bias2(self) -> bool {
+    pub(super) fn is_int4(self) -> bool {
         use MmKind::*;
-        self.in_bf16_mm()
-            || matches!(
-                self,
-                Int4 | Int4Split | Int4Wide | Int4WideSplit | Int4Tall | Int4TallSplit
-            )
+        matches!(
+            self,
+            Int4 | Int4Split | Int4Wide | Int4WideSplit | Int4Tall | Int4TallSplit
+        )
+    }
+
+    fn takes_bias2(self) -> bool {
+        self.in_bf16_mm() || self.is_int4()
     }
 
     fn is_mx_small(self) -> bool {
@@ -154,15 +157,15 @@ impl MmKind {
 
     fn source(
         self,
-        blk: Option<u32>,
+        [blk, evict]: [Option<u32>; 2],
         [xb, yb, ob]: [bool; 3],
         [dbuf, w8a16, w_f16]: [bool; 3],
         mode: u32,
         rms_eps: Option<f32>,
         form: &dyn Stored,
     ) -> tessera_lower::Source {
+        let blk_def = blk.map(|v| (mm_blk_def(self), v as usize));
         if self.in_bf16_mm() {
-            let blk_def = mm_blk_def(self).and_then(|d| blk.map(|v| (d, v as usize)));
             let mut defs = io_defs(blk_def, xb, yb, ob);
             if w_f16 {
                 defs.push(("W_F16", 1));
@@ -180,10 +183,14 @@ impl MmKind {
             };
             return bf16_source_with(entry, defs);
         }
-        let Some(def) = mm_blk_def(self) else {
-            return int4_source_with(self.entry(), io_defs(None, xb, yb, ob));
-        };
-        let mut defs = io_defs(blk.map(|v| (def, v as usize)), xb, yb, ob);
+        if self.is_int4() {
+            let mut defs = io_defs(blk_def, xb, yb, ob);
+            if let Some(ev) = evict {
+                defs.push(("MM_I4_EVICT", ev as usize));
+            }
+            return int4_source_with(self.entry(), defs);
+        }
+        let mut defs = io_defs(blk_def, xb, yb, ob);
         if self.is_mx_small() {
             if dbuf {
                 defs.push(("MM_MX_DBUF", 1));
@@ -324,9 +331,9 @@ impl MmKind {
     }
 }
 
-fn mm_blk_def(kind: MmKind) -> Option<&'static str> {
+fn mm_blk_def(kind: MmKind) -> &'static str {
     use MmKind::*;
-    Some(match kind {
+    match kind {
         Bf16 => "MM_BF16_BLK",
         Bf16Split => "MM_BF16_KS2_BLK",
         Bf16SplitK => "MM_BF16_SK_BLK",
@@ -347,10 +354,15 @@ fn mm_blk_def(kind: MmKind) -> Option<&'static str> {
         Mxfp8TallSplit => "MM_MX_R64_SK_BLK",
         Mxfp8TallDbuf => "MM_MX_R64_DBUF_BLK",
         Mxfp8TallDbufSplit => "MM_MX_R64_DBUF_SK_BLK",
+        Int4 => "MM_I4_R8_BLK",
+        Int4Split => "MM_I4_R8_SK_BLK",
+        Int4Wide => "MM_I4_R16_BLK",
+        Int4WideSplit => "MM_I4_R16_SK_BLK",
+        Int4Tall => "MM_I4_R64_BLK",
+        Int4TallSplit => "MM_I4_R64_SK_BLK",
         F32Narrow => "MM_F32_NARROW_BLK",
         Bf16Narrow => "MM_BF16_NARROW_BLK",
-        _ => return None,
-    })
+    }
 }
 
 fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
@@ -373,7 +385,7 @@ fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
     needs = mm_needs(self),
     order = Order::PerConfig,
     source = self.kind.source(
-        self.min_blocks,
+        [self.min_blocks, self.evict],
         [self.x_bf16, self.y_bf16, self.o_bf16],
         [self.k.is_multiple_of(512), self.w8a16, is_f16(self.form)],
         self.mode,
@@ -387,7 +399,8 @@ fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
     ),
     load = mm_load,
     load_key = tessera_lower::load_key((
-        self.m, self.n, self.k, self.ks, self.mode, self.min_blocks, self.kind, self.form.name(),
+        self.m, self.n, self.k, self.ks, self.mode, self.min_blocks, self.evict, self.kind,
+        self.form.name(),
         (self.x_bf16, self.y_bf16, self.o_bf16, self.w8a16, self.rms_eps.map(f32::to_bits)),
     )),
     unproven,
@@ -399,6 +412,7 @@ struct FastMm {
     ks: usize,
     mode: u32,
     min_blocks: Option<u32>,
+    evict: Option<u32>,
     pub(super) kind: MmKind,
     rms_eps: Option<f32>,
     x_bf16: bool,
@@ -577,6 +591,7 @@ impl MmSite {
         self.w8a16 = kind.is_mx_small() && tune::mx_w8a16(&tree.knobs, target, self.m);
         self.min_blocks = kind.min_blocks(&tree.knobs, target);
         self.reduce_min_blocks = kind.reduce_min_blocks(&tree.knobs, target);
+        self.evict = kind.evict(&tree.knobs, target);
     }
 
     pub(super) fn reduce_draft(&self, prev: usize, epi: Epi) -> Draft {
@@ -621,6 +636,7 @@ impl MmSite {
             ks,
             mode: if direct { epi.mode } else { 0 },
             min_blocks: self.min_blocks,
+            evict: self.evict,
             kind: self.kind,
             rms_eps: self.rms_eps,
             x_bf16: self.x_bf16,
@@ -805,11 +821,12 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         }
         "int4_g32" if n.is_multiple_of(16) && k.is_multiple_of(256) => {
             let chunks = k / 256;
+            let i4 = Int4Tune::at(&tree.knobs, target);
             let set = fit_splits(Int4SkTune::at(&tree.knobs, target).splits(), chunks);
-            if m <= 16 {
-                let nb = n / 16;
+            if m <= i4.tall_rows() {
+                let nb = (n / 16) * m.div_ceil(16);
                 let ks = set.unwrap_or_else(|| SplitK::new(112, 32, [6, 12], 320).ks(chunks, nb));
-                let kind = match (m > 8, ks > 1) {
+                let kind = match (m > i4.wide_rows(), ks > 1) {
                     (false, true) => MmKind::Int4Split,
                     (false, false) => MmKind::Int4,
                     (true, true) => MmKind::Int4WideSplit,
@@ -863,7 +880,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         min_blocks,
         prep_min_blocks: None,
         reduce_min_blocks,
-        evict: None,
+        evict: kind.evict(&tree.knobs, target),
         rms_eps,
         x_bf16,
         x_mx8,

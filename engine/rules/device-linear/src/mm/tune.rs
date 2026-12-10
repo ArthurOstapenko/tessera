@@ -57,8 +57,22 @@ sk_knobs!(
 );
 
 tessera_registry::knob_table! {
+    kernel "fast_mm_int4" as Int4Tune;
+    wide_rows = 8, knob 1..=8;
+    tall_rows = 16, knob 1..=64;
+    min_blocks, knob 1..=8, unset;
+    wide_min_blocks, knob 1..=6, unset;
+    tall_min_blocks, knob 1..=2, unset;
+    evict, knob 0..=1, unset;
+}
+
+tessera_registry::knob_table! {
     kernel "fast_mm_int4_sk" as Int4SkTune;
     splits, knob 1..=16, unset;
+    min_blocks, knob 1..=8, unset;
+    wide_min_blocks, knob 1..=6, unset;
+    tall_min_blocks, knob 1..=2, unset;
+    reduce_min_blocks, knob 1..=16, unset;
 }
 
 tessera_registry::knob_table! {
@@ -99,9 +113,21 @@ impl MmKind {
             Mxfp8WideSplit | Mxfp8MidSplit => Mxfp8SkTune::at(knobs, target).wide_min_blocks(),
             Mxfp8Tall | Mxfp8TallDbuf => Mxfp8Tune::at(knobs, target).tall_min_blocks(),
             Mxfp8TallSplit | Mxfp8TallDbufSplit => Mxfp8SkTune::at(knobs, target).tall_min_blocks(),
-            _ => None,
+            Int4 => Int4Tune::at(knobs, target).min_blocks(),
+            Int4Split => Int4SkTune::at(knobs, target).min_blocks(),
+            Int4Wide => Int4Tune::at(knobs, target).wide_min_blocks(),
+            Int4WideSplit => Int4SkTune::at(knobs, target).wide_min_blocks(),
+            Int4Tall => Int4Tune::at(knobs, target).tall_min_blocks(),
+            Int4TallSplit => Int4SkTune::at(knobs, target).tall_min_blocks(),
         }
         .map(|v| v as u32)
+    }
+
+    pub(super) fn evict(self, knobs: &Knobs, target: Target) -> Option<u32> {
+        self.is_int4()
+            .then(|| Int4Tune::at(knobs, target).evict())
+            .flatten()
+            .map(|v| v as u32)
     }
 
     pub(super) fn reduce_min_blocks(self, knobs: &Knobs, target: Target) -> Option<u32> {
@@ -112,6 +138,9 @@ impl MmKind {
             }
             Mxfp8Split | Mxfp8WideSplit | Mxfp8MidSplit | Mxfp8TallSplit | Mxfp8TallDbufSplit => {
                 Mxfp8SkTune::at(knobs, target).reduce_min_blocks()
+            }
+            Int4Split | Int4WideSplit | Int4TallSplit => {
+                Int4SkTune::at(knobs, target).reduce_min_blocks()
             }
             _ => None,
         }

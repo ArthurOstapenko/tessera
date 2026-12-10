@@ -646,3 +646,29 @@ fn gb10_sibling_rows() {
     };
     assert_eq!((any(2), any(4), any(8)), (false, false, true));
 }
+#[test]
+fn int4_knobs() {
+    let (i4, sk, rs) = ("fast_mm_int4", "fast_mm_int4_sk", [Dim::bounded(Rows, 256)]);
+    let ng = |p, s| Knobs::default().parse(&format!("{p}:{s}")).is_err();
+    let bs = "evict=2 min_blocks=9 wide_min_blocks=7 tall_min_blocks=3 wide_rows=9 tall_rows=65";
+    assert!(bare_bounds(int4_source(), Backend::Cuda) == 0 && bs.split(' ').all(|s| ng(i4, s)));
+    let (h, s, q) = (linear(&rs, 6144, 38720), linear(&rs, 4096, 512), "int4_g32");
+    let e = |m, sp| mm_entry(&h, m, q, &[&format!("{i4}:{sp}")]).unwrap().1;
+    assert!(ng(sk, "tall_min_blocks=3") && e(15, "tall_rows=8") == "tessera_mm_int4_r64");
+    assert!(e(6, "wide_rows=4") == "tessera_mm_int4_r16" && e(24, "tall_rows=32").ends_with("r16"));
+    let run = |t: &Tree| propose_mm(t, t.outputs[0].0).unwrap();
+    let rd = "fast_mm_int4_sk:reduce_min_blocks=4";
+    for (g, p, sf) in [(&h, i4, ""), (&s, sk, "_sk")] {
+        for (m, w, k) in [(4, "r8", ""), (15, "r16", "wide_"), (60, "r64", "tall_")] {
+            let b = run(&mm_tree(g, m, q, Knobs::default()));
+            let (sp, we) = (format!("{p}:{k}min_blocks=1"), format!("{w}{sf}"));
+            let ka = with_knobs(&[&sp, "fast_mm_int4:evict=1", rd]);
+            let a = run(&mm_tree(g, m, q, ka));
+            let ((be, bs), (_, s0)) = (fixed_src(&*b[0].kernel), fixed_src(&*a[0].kernel));
+            assert!(be.ends_with(&we) && bs == int4_source() && s0.contains("MM_I4_EVICT 1"));
+            assert!(s0.contains(&format!("#define MM_I4_{}_BLK 1", we.to_uppercase())));
+            assert!((0..b.len()).all(|i| b[i].kernel.load_key() != a[i].kernel.load_key()));
+            assert!(b.len() < 2 || fixed_src(&*a[1].kernel).1.contains("#define MM_RED_BLK 4"));
+        }
+    }
+}
