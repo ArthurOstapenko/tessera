@@ -302,10 +302,7 @@ fn rg_load(k: &RocmRouteGemv, _: usize) -> Option<Load> {
 }
 
 fn only_use(tree: &Tree, t: T) -> bool {
-    let uses = ((t.0 + 1)..tree.len() as u32)
-        .filter(|&u| tree.node(T(u)).args.contains(&t))
-        .count();
-    uses == 1 && !tree.outputs.iter().any(|(o, _)| *o == t)
+    tree.readers_of(t).len() == 1 && !tree.outputs.iter().any(|(o, _)| *o == t)
 }
 
 fn find_bias(tree: &Tree, top_x: T, scores: T, width: usize) -> Option<Option<(T, bool, bool)>> {
