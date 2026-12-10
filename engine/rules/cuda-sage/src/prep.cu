@@ -171,20 +171,17 @@ extern "C" __global__ __launch_bounds__(SG_THREADS) void sage_prep(
 #endif
     sage_rows(k + u64(k_off) + u64(hkv) * SG_D, k_stride, m, k0, warp, lane, mean, x, s_amax);
     prim::block_sync();
-    float kg[4];
-#pragma unroll
-    for (u32 t = 0u; t < 4u; t++) kg[t] = sage_kmax(s_amax, t);
     u8* k_dst = out + pk.k + (u64(hkv) * pk.rows + k0) * SG_D + lane * 8u;
 #pragma unroll
     for (u32 i = 0u; i < 8u; i++) {
-        u32 r = warp * 8u + i;
-        float inv = sage_inv(kg[(r & 7u) >> 1u]);
-        *reinterpret_cast<uint2*>(k_dst + r * SG_D) =
+        // Row `warp * 8 + i` is in K group `i / 2`.
+        float inv = sage_inv(sage_kmax(s_amax, i >> 1u));
+        *reinterpret_cast<uint2*>(k_dst + (warp * 8u + i) * SG_D) =
             make_uint2(sage_i8x4(&x[i][0], inv), sage_i8x4(&x[i][4], inv));
     }
     if (tid < 4u) {
         float* ks_dst = reinterpret_cast<float*>(out + pk.ks) + (u64(hkv) * pk.tiles + tile) * 4u;
-        ks_dst[tid] = kg[tid] / 127.0f;
+        ks_dst[tid] = sage_kmax(s_amax, tid) / 127.0f;
     }
 
     // V rows as BF16, staged or stored as they are.
