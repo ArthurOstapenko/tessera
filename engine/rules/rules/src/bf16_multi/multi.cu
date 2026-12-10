@@ -19,6 +19,9 @@ using namespace tessera;
 #ifndef BM_ROWS
 #define BM_ROWS 1u
 #endif
+#ifndef BM_UNROLL2
+#define BM_UNROLL2 0
+#endif
 #if defined(TESSERA_HIP) && defined(BM_WAVES)
 #define BM_BOUNDS(TH) __launch_bounds__((TH)) __attribute__((amdgpu_waves_per_eu(BM_WAVES, 16)))
 #elif defined(TESSERA_HIP)
@@ -163,7 +166,16 @@ TESSERA_FN void bm_run_wide(const void* xp, BmSlot s, u32 k) {
         float acc[BM_ROWS];
 #pragma unroll
         for (u32 r = 0u; r < BM_ROWS; r++) acc[r] = 0.0f;
-        for (u32 i = lane << 3u; i < k; i += 256u) {
+        u32 i = lane << 3u;
+#if BM_UNROLL2
+        for (; i + 256u < k; i += 512u) {
+            uint4 h0 = bm_ld_nc4(wr + i);
+            uint4 h1 = bm_ld_nc4(wr + i + 256u);
+            bm_accum_rows<X_BF16>(acc, xp, h0, i, k);
+            bm_accum_rows<X_BF16>(acc, xp, h1, i + 256u, k);
+        }
+#endif
+        for (; i < k; i += 256u) {
             bm_accum_rows<X_BF16>(acc, xp, bm_ld_nc4(wr + i), i, k);
         }
 #pragma unroll
@@ -208,7 +220,16 @@ TESSERA_FN void bm_run_narrow(const void* xp, BmSlot s, u32 k) {
         float acc[BM_ROWS];
 #pragma unroll
         for (u32 r = 0u; r < BM_ROWS; r++) acc[r] = 0.0f;
-        for (u32 i = tid << 3u; i < k; i += BM_NARROW_STEP) {
+        u32 i = tid << 3u;
+#if BM_UNROLL2
+        for (; i + BM_NARROW_STEP < k; i += BM_NARROW_STEP << 1u) {
+            uint4 h0 = bm_ld_nc4(wr + i);
+            uint4 h1 = bm_ld_nc4(wr + i + BM_NARROW_STEP);
+            bm_accum_rows<X_BF16>(acc, xp, h0, i, k);
+            bm_accum_rows<X_BF16>(acc, xp, h1, i + BM_NARROW_STEP, k);
+        }
+#endif
+        for (; i < k; i += BM_NARROW_STEP) {
             bm_accum_rows<X_BF16>(acc, xp, bm_ld_nc4(wr + i), i, k);
         }
         u32 warp = tid >> 5u;

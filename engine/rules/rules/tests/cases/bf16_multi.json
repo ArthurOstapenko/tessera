@@ -709,5 +709,36 @@
     "spread": [],
     "want": {"pick": {"kernel": "cuda_bf16_multi_narrow", "entry": "bm_narrow_f32"}},
     "tol": {"abs": 0.0001, "peak": 0.0}
+  },
+  {
+    "name": "unroll2_narrow_tail_r3",
+    "graph": {"multi": {"k": 2560, "max_rows": 16, "outputs": [{"n": 256, "epi": "plain"}]}},
+    "sizes": {"Rows": 3},
+    "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16]}},
+    "pins": {"weights": "bf16", "activations": "bf16", "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.25},
+    "spread": [],
+    "want": {"pick": {"kernel": "cuda_bf16_multi_narrow", "entry": "bm_narrow_bf16"}},
+    "tol": {"abs": 0.04, "peak": 0.0}
+  },
+  {
+    "name": "unroll2_wide_tail_r3",
+    "reason": "rows 3 with k 760 exercises both the unroll2 loop and odd tail in bm_run_wide",
+    "graph": {"multi": {"k": 760, "max_rows": 16, "outputs": [{"n": 576, "epi": "plain"}]}},
+    "sizes": {"Rows": 3},
+    "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16]}},
+    "pins": {"weights": "bf16", "activations": "bf16", "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.25},
+    "spread": [],
+    "want": {"pick": {"kernel": "cuda_bf16_multi", "entry": "bm_wide_bf16"}},
+    "tol": {"abs": 0.04, "peak": 0.0}
   }
 ]
