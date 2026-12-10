@@ -34,6 +34,11 @@ constexpr u64 MODE_RS_RING_HOP2 = 7;
 constexpr u64 MODE_DIRECT_FULL = 8;
 constexpr u32 LANES_SINGLE_BIT = 1u << 16;
 constexpr u32 LANES_RING_BIT = 1u << 17;
+constexpr u32 NORM_W_BF16 = 1u << 0;
+constexpr u32 NORM_RESID_BF16 = 1u << 1;
+constexpr u32 NORM_OUT_BF16 = 1u << 2;
+constexpr u32 NORM_SAVE_BF16 = 1u << 3;
+constexpr u32 NORM_MIXED = 1u << 4;
 constexpr u64 TAIL_TAG = 0x7FF5D1A900000000ull;
 
 constexpr u64 DIRECT_OFF = 2ull * SEND_BYTES;
@@ -144,6 +149,24 @@ TESSERA_FN void store_local16(typename Local<LOCAL_BF16>::type* dst, u64 blk, bo
         store_bf16x16(dst, blk, aligned, v0, v1, v2, v3);
     } else {
         store_f32x16(dst, blk, aligned, v0, v1, v2, v3);
+    }
+}
+
+TESSERA_FN void load_any16(const u8* src, u64 blk, bool bf16, bool aligned, float4& v0, float4& v1,
+                           float4& v2, float4& v3) {
+    if (bf16) {
+        load_bf16x16(reinterpret_cast<const u16*>(src), blk, aligned, v0, v1, v2, v3);
+    } else {
+        load_f32x16(reinterpret_cast<const float*>(src), blk, aligned, v0, v1, v2, v3);
+    }
+}
+
+TESSERA_FN void store_any16(u8* dst, u64 blk, bool bf16, bool aligned, float4 v0, float4 v1,
+                            float4 v2, float4 v3) {
+    if (bf16) {
+        store_bf16x16(reinterpret_cast<u16*>(dst), blk, aligned, v0, v1, v2, v3);
+    } else {
+        store_f32x16(reinterpret_cast<float*>(dst), blk, aligned, v0, v1, v2, v3);
     }
 }
 

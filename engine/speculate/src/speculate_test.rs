@@ -53,6 +53,9 @@ fn sum_add_norm() {
         wire: DType::Fp8,
         w_bf16: true,
         io_bf16: false,
+        resid_bf16: false,
+        out_bf16: false,
+        save_bf16: false,
     };
     assert!(shared.sum_add_norm(args).unwrap());
 }

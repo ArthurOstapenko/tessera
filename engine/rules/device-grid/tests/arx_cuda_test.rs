@@ -903,8 +903,8 @@ fn arx_split_parity() {
         .collect::<Vec<_>>();
     let in_b = [upload_bf16(ctx, &v0), upload_bf16(ctx, &v1)];
     let (rb, wb) = (upload_bf16(ctx, &res), upload_bf16(ctx, &wt));
-    let out_b = [0, 1].map(|_| DeviceBuffer::alloc(ctx, n * 2).unwrap());
-    let sav_b = [0, 1].map(|_| DeviceBuffer::alloc(ctx, n * 2).unwrap());
+    let alloc = |b| [0, 1].map(|_| DeviceBuffer::alloc(ctx, b).unwrap());
+    let (out_b, sav_b) = (alloc(n * 2), alloc(n * 2));
     let off = 2 * ArxLink::SEND_BYTES;
     for (r, v) in [&v0, &v1].into_iter().enumerate() {
         let d = (g.arenas[r].send_h as *mut u8).wrapping_add(off);
@@ -929,9 +929,9 @@ fn arx_split_parity() {
         }
         ctx.set_lane(0);
         ctx.synchronize().unwrap();
-        out_b
-            .iter()
-            .for_each(|ob| assert_eq!(download_bf16(ob, n), want));
+        for ob in &out_b {
+            assert_eq!(download_bf16(ob, n), want);
+        }
     }
     let mut got_norm = Vec::new();
     for split in [true, false] {
@@ -946,10 +946,9 @@ fn arx_split_parity() {
             let mut a = ar.base_args();
             a.u64(p).u64(rb.device_ptr()).u64(wb.device_ptr());
             a.u64(out_b[r].device_ptr()).u64(sav_b[r].device_ptr());
-            a.u32(rows as u32)
-                .u32(w as u32)
-                .u32(1e-6f32.to_bits())
-                .u32(1);
+            for u in [rows as u32, w as u32, 1e-6f32.to_bits(), 1] {
+                a.u32(u);
+            }
             let k = if split { &k_wn } else { &k_norm };
             go(k, rows as u32, a.u32(r as u32).u32(2).u32(sl).u64(timeout));
         }
@@ -958,4 +957,44 @@ fn arx_split_parity() {
         got_norm.push([0, 1].map(|r| (download_bf16(&out_b[r], n), download_bf16(&sav_b[r], n))));
     }
     assert_eq!(got_norm[0], got_norm[1]);
+    // Mixed-dtype one_norm and in-place 16-piece two_norm_fp8 parity.
+    let kn = [
+        "tessera_arx_one_norm_bf16io_fp8",
+        "tessera_arx_two_norm_bf16io_fp8",
+    ];
+    let ks = kn.map(|n| c(&mn_t, n));
+    let (mr, mw, mn) = (128usize, 4096usize, 128 * 4096);
+    let mb = [
+        upload_bf16(ctx, &mk(mn, |i| ((i % 29) as f32 - 14.0) * 0.04)),
+        upload_bf16(ctx, &mk(mn, |i| ((i % 23) as f32 - 11.0) * 0.05)),
+    ];
+    let mres: Vec<f32> = (0..mn).map(|i| ((i % 19) as f32 - 9.0) * 0.03).collect();
+    let mrb = upload_f32(ctx, &mres);
+    let mwb = upload_bf16(ctx, &mk(mw, |i| 0.5 + (i % 13) as f32 * 0.06));
+    let (mo, ms) = (alloc(mn * 2), alloc(mn * 4));
+    let mut mixed_out = Vec::new();
+    for (ti, k) in ks.iter().enumerate() {
+        mo.iter().chain(&ms).for_each(|b| b.zero().unwrap());
+        ctx.finish().unwrap();
+        let out_b = if ti == 1 { &mb } else { &mo };
+        for r in 0..2usize {
+            ctx.set_lane(1 + r as u8);
+            let mut a = g.arenas[r].base_args();
+            for b in [&mb[r], &mrb, &mwb, &out_b[r], &ms[r]] {
+                a.u64(b.device_ptr());
+            }
+            for u in [mr as u32, mw as u32, 1e-6f32.to_bits(), 0b10101u32] {
+                a.u32(u);
+            }
+            go(k, 4, a.u32(r as u32).u32(2).u32(1).u64(timeout));
+        }
+        ctx.set_lane(0);
+        ctx.synchronize().unwrap();
+        mixed_out.push((download_bf16(&out_b[0], mn), download_f32(&ms[0], mn)));
+    }
+    assert!(mixed_out[0].1[0].abs() > 0.1);
+    for i in (0..mn).step_by(97) {
+        let d_o = (bf16_to_f32(mixed_out[0].0[i]) - bf16_to_f32(mixed_out[1].0[i])).abs();
+        assert!(d_o <= 0.16 && (mixed_out[0].1[i] - mixed_out[1].1[i]).abs() <= 0.08);
+    }
 }

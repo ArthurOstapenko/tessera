@@ -35,6 +35,8 @@ fn arx_kernel_flattens() {
             && text.contains("tessera_arx_one_norm_fp8")
             && text.contains("tessera_arx_one_bf16io_fp8")
             && text.contains("tessera_arx_one_norm_bf16io_fp8")
+            && text.contains("tessera_arx_two_norm_fp8")
+            && text.contains("tessera_arx_two_norm_bf16io_fp8")
             && text.contains("tessera_arx_two_bf16io_fp8")
             && text.contains("tessera_arx_allgather_bf16io")
             && text.contains("tessera_arx_allgather_uneven")

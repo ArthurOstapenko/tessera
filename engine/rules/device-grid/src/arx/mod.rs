@@ -12,7 +12,7 @@ use tessera_mem::DType;
 use tessera_run::{AddNorm, DirectStage, GatherOp, SliceOp, SplitSum, Sum};
 
 mod split;
-use split::SplitKernels;
+use split::{NormKernels, SplitKernels};
 
 const KERNEL: &str = include_str!("arx.cu");
 const SPLIT_KERNEL: &str = include_str!("arx_split.cu");
@@ -167,7 +167,7 @@ fn wire_elems(wire: DType, bytes: usize) -> usize {
 }
 
 /// Floats that fit one send buffer and `ranks` slots.
-fn send_fit(wire: DType, ranks: usize) -> usize {
+pub(super) fn send_fit(wire: DType, ranks: usize) -> usize {
     wire_elems(wire, ArxLink::SEND_BYTES).min(wire_elems(wire, ArxLink::SLOT_BYTES) * ranks)
 }
 
@@ -259,8 +259,7 @@ pub struct Arx<D: Device> {
     mem: ArxMem,
     one: [D::Kernel; 3],
     one_bf16: [D::Kernel; 3],
-    one_norm: [D::Kernel; 3],
-    one_norm_bf16: [D::Kernel; 3],
+    norm: NormKernels<D>,
     two: [D::Kernel; 3],
     two_bf16: [D::Kernel; 3],
     rs: [D::Kernel; 3],
@@ -348,8 +347,7 @@ where
         };
         let one = wired("one")?;
         let one_bf16 = wired("one_bf16io")?;
-        let one_norm = wired("one_norm")?;
-        let one_norm_bf16 = wired("one_norm_bf16io")?;
+        let norm = NormKernels::compile(ctx, &text)?;
         let two = wired("two")?;
         let two_bf16 = wired("two_bf16io")?;
         let rs = wired("rs")?;
@@ -384,8 +382,7 @@ where
             mem,
             one,
             one_bf16,
-            one_norm,
-            one_norm_bf16,
+            norm,
             two,
             two_bf16,
             rs,

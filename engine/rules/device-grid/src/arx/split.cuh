@@ -144,6 +144,24 @@ TESSERA_FN void wait_direct_ack(ctl* c, u64 prev) {
     }
 }
 
+// Waits on one-shot flags and faults direct sends.
+template <bool CAN_DIRECT>
+TESSERA_FN bool wait_one_flags(ctl* c, u64 flag_p, u64* state, u64 seq, u32 me, u32 nr,
+                               u32 lanes_arg, u64 timeout, bool single, u64 recv_p, u64 par,
+                               u64 bytes, bool direct, u64 prev_direct, u64 ack_seq) {
+    bool ok = wait_flags(c, reinterpret_cast<const u64*>(flag_p), state,
+                         flag_of(seq, PIECES - 1u), me, nr, lanes_arg & 0xFFFFu, timeout, single,
+                         reinterpret_cast<const u8*>(recv_p), par, (bytes + 7ull) & ~7ull, 0u,
+                         prev_direct);
+    if constexpr (CAN_DIRECT) {
+        if (!ok && direct && prim::leader()) {
+            state[ST_FAULT] = 1ull;
+            if (ack_seq != 0ull) wait_direct_ack(c, ack_seq);
+        }
+    }
+    return ok;
+}
+
 template <Wire W, bool LOCAL_BF16>
 TESSERA_FN bool stage_publish_one(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64* state,
                                   u32* blocks, u64 from_p, u32 n, u32 me, u32 nr, u32 lanes_arg,
@@ -187,18 +205,9 @@ TESSERA_FN bool stage_publish_one(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p,
     } else {
         publish_piece(c, blocks, state, BLK_ONE, op, seq, PIECES - 1u, 0ull, 0ull, bytes);
     }
-    bool ok = wait_flags(c, reinterpret_cast<const u64*>(flag_p), state,
-                         flag_of(seq, PIECES - 1u), me, nr, lanes_arg & 0xFFFFu, timeout, single,
-                         reinterpret_cast<const u8*>(recv_p), par, (bytes + 7ull) & ~7ull, 0u,
-                         prev_direct);
-    if constexpr (CAN_DIRECT) {
-        if (!ok && direct && prim::leader()) {
-            state[ST_FAULT] = 1ull;
-            u64 need = want_ack != 0ull ? want_ack : prev_direct;
-            if (need != 0ull) wait_direct_ack(c, need);
-        }
-    }
-    return ok;
+    return wait_one_flags<CAN_DIRECT>(c, flag_p, state, seq, me, nr, lanes_arg, timeout, single,
+                                      recv_p, par, bytes, direct, prev_direct,
+                                      want_ack != 0ull ? want_ack : prev_direct);
 }
 
 template <Wire W, bool LOCAL_BF16 = false>
@@ -365,43 +374,14 @@ TESSERA_FN bool scatter_reduce_body(ctl* c, const u64* flag, u64* state, u32* bl
                     }
                     float4 lo4 = make_float4(acc[0], acc[1], acc[2], acc[3]);
                     float4 hi4 = make_float4(acc[4], acc[5], acc[6], acc[7]);
-                    if constexpr (GATHER) {
-                        uint4 pk = pack_bf16x8(lo4, hi4);
-                        *reinterpret_cast<uint4*>(send1 + u64(j) * 16ull) = pk;
-                        if (direct_dst) {
-                            if constexpr (LOCAL_BF16) {
-                                reinterpret_cast<uint4*>(dst_me)[j] = pk;
-                            } else {
-                                unpack_bf16x8(pk, lo4, hi4);
-                                reinterpret_cast<float4*>(dst_me)[u64(j) * 2ull] = lo4;
-                                reinterpret_cast<float4*>(dst_me)[u64(j) * 2ull + 1ull] = hi4;
-                            }
-                        }
-                    } else if constexpr (LOCAL_BF16) {
-                        reinterpret_cast<uint4*>(dst)[j] = pack_bf16x8(lo4, hi4);
-                    } else {
-                        reinterpret_cast<float4*>(dst)[j * 2] = lo4;
-                        reinterpret_cast<float4*>(dst)[j * 2 + 1] = hi4;
-                    }
+                    store_scatter_bf16<GATHER, LOCAL_BF16>(send1, dst, dst_me, j, direct_dst, lo4,
+                                                           hi4);
                 } else {
                     float4 acc =
                         direct_self
                             ? sum_f32x4<true, LOCAL_BF16>(own_rs, recv, par0, j, me, nr, own_ptr)
                             : sum_f32x4<false, LOCAL_BF16>(own_rs, recv, par0, j, me, nr);
-                    if constexpr (GATHER) {
-                        *reinterpret_cast<float4*>(send1 + u64(j) * 16ull) = acc;
-                        if (direct_dst) {
-                            if constexpr (LOCAL_BF16) {
-                                reinterpret_cast<uint2*>(dst_me)[j] = pack_bf16x4(acc);
-                            } else {
-                                reinterpret_cast<float4*>(dst_me)[j] = acc;
-                            }
-                        }
-                    } else if constexpr (LOCAL_BF16) {
-                        reinterpret_cast<uint2*>(dst)[j] = pack_bf16x4(acc);
-                    } else {
-                        reinterpret_cast<float4*>(dst)[j] = acc;
-                    }
+                    store_scatter_f32<GATHER, LOCAL_BF16>(send1, dst, dst_me, j, direct_dst, acc);
                 }
             }
         }
@@ -431,6 +411,22 @@ TESSERA_FN bool scatter_round(ctl* c, const u64* flag, u64* state, u32* blocks, 
                                                       nr, lanes, timeout, direct_self, direct_dst);
 }
 
+// Waits until every block has published the last gather piece.
+TESSERA_FN bool wait_all_published(ctl* c, u64* state, u64 seq1, u64 timeout) {
+    __shared__ int bad;
+    if (prim::leader_thread()) {
+        bad = 0;
+        u64 deadline = timeout != 0ull ? prim::clock_ticks() + timeout : 0ull;
+        u64 done_pub = flag_of(seq1, PIECES - 1u);
+        for (u32 sp = 1u; prim::load_acquire_gpu64(state + ST_PUB) < done_pub; sp++) {
+            if (check_abort(c, deadline, sp)) { bad = 1; break; }
+            if (sp >= 4096u) prim::pause();
+        }
+    }
+    prim::block_sync();
+    return bad == 0;
+}
+
 // Finishes the gather stage of two-shot all-reduce after scatter-reduce.
 template <Wire W, bool LOCAL_BF16 = false>
 TESSERA_FN void two_finish_gather(ctl* c, const u64* flag, u64* state, u32* blocks, const u8* send1,
@@ -438,20 +434,9 @@ TESSERA_FN void two_finish_gather(ctl* c, const u64* flag, u64* state, u32* bloc
                                   u64 par1, u64 slice, u64 slice_chunks, u32 chunk, u32 me, u32 nr,
                                   u32 lanes, u64 timeout, bool direct_dst, bool single_piece,
                                   bool safe_dst, bool dst_al) {
-    if (!single_piece && !safe_dst && prim::blocks() > 1u) {
-        __shared__ int bad;
-        if (prim::leader_thread()) {
-            bad = 0;
-            u64 deadline = timeout != 0ull ? prim::clock_ticks() + timeout : 0ull;
-            u64 done_pub = flag_of(seq1, PIECES - 1u);
-            for (u32 sp = 1u; prim::load_acquire_gpu64(state + ST_PUB) < done_pub; sp++) {
-                if (check_abort(c, deadline, sp)) { bad = 1; break; }
-                if (sp >= 4096u) prim::pause();
-            }
-        }
-        prim::block_sync();
-        if (bad != 0) return;
-    }
+    if (!single_piece && !safe_dst && prim::blocks() > 1u &&
+        !wait_all_published(c, state, seq1, timeout))
+        return;
     finish_gather<W, LOCAL_BF16>(c, flag, state, blocks, send1, recv, dst, seq1, par1, slice,
                                  slice_chunks, chunk, me, nr, lanes, timeout, direct_dst,
                                  single_piece, dst_al);
@@ -462,22 +447,29 @@ TESSERA_FN void two_finish_gather(ctl* c, const u64* flag, u64* state, u32* bloc
 template <Wire W, bool LOCAL_BF16 = false>
 TESSERA_FN void reduce_add_norm_rows(const u8* mine, u64 recv_p, u64 par, u64 resid_p,
                                      u64 weight_p, u64 out_p, u64 save_p, u32 rows, u32 width,
-                                     u32 eps_bits, u32 w_bf16_u, u32 me, u32 nr) {
-    using Elem = typename Local<LOCAL_BF16>::type;
+                                     u32 eps_bits, u32 norm_flags, u32 me, u32 nr) {
     u32 n = rows * width;
     const u8* recv = reinterpret_cast<const u8*>(recv_p);
     const u8* weight = reinterpret_cast<const u8*>(weight_p);
-    bool w_bf16 = w_bf16_u != 0u;
+    bool w_bf16 = (norm_flags & NORM_W_BF16) != 0u;
+    bool mixed = (norm_flags & NORM_MIXED) != 0u;
+    bool r_bf16 = mixed ? ((norm_flags & NORM_RESID_BF16) != 0u) : LOCAL_BF16;
+    bool o_bf16 = mixed ? ((norm_flags & NORM_OUT_BF16) != 0u) : LOCAL_BF16;
+    bool s_bf16 = mixed ? ((norm_flags & NORM_SAVE_BF16) != 0u) : LOCAL_BF16;
+    u64 r_eb = r_bf16 ? 2ull : 4ull;
+    u64 o_eb = o_bf16 ? 2ull : 4ull;
+    u64 s_eb = s_bf16 ? 2ull : 4ull;
     bool w_al = (reinterpret_cast<u64>(weight) & 15ull) == 0ull;
     float eps = prim::from_bits(eps_bits);
     constexpr u32 STEP = 256u * 16u;
     __shared__ float sm_red[8];
     for (u32 row = blockIdx.x; row < rows; row += gridDim.x) {
-        const Elem* resid =
-            resid_p != 0ull ? reinterpret_cast<const Elem*>(resid_p) + u64(row) * width : nullptr;
-        Elem* out = reinterpret_cast<Elem*>(out_p) + u64(row) * width;
-        Elem* save =
-            save_p != 0ull ? reinterpret_cast<Elem*>(save_p) + u64(row) * width : nullptr;
+        const u8* resid = resid_p != 0ull
+                              ? reinterpret_cast<const u8*>(resid_p) + u64(row) * width * r_eb
+                              : nullptr;
+        u8* out = reinterpret_cast<u8*>(out_p) + u64(row) * width * o_eb;
+        u8* save = save_p != 0ull ? reinterpret_cast<u8*>(save_p) + u64(row) * width * s_eb
+                                  : nullptr;
         bool r_al = resid != nullptr && (reinterpret_cast<u64>(resid) & 15ull) == 0ull;
         bool o_al = (reinterpret_cast<u64>(out) & 15ull) == 0ull;
         bool s_al = save != nullptr && (reinterpret_cast<u64>(save) & 15ull) == 0ull;
@@ -489,11 +481,11 @@ TESSERA_FN void reduce_add_norm_rows(const u8* mine, u64 recv_p, u64 par, u64 re
             for (u32 iter = 0u; iter < 2u; iter++) {
                 u32 col = (iter * 256u + threadIdx.x) << 4;
                 if (col < width) {
-                    add_resid_16<W, LOCAL_BF16>(mine, recv, par, resid, r_al, row_base, col, n, me,
-                                                nr, cache[iter]);
+                    add_resid_16<W, LOCAL_BF16>(mine, recv, par, resid, r_bf16, r_al, row_base, col,
+                                                n, me, nr, cache[iter]);
                     if (save != nullptr) {
-                        store_local16<LOCAL_BF16>(save, col >> 4, s_al, cache[iter][0],
-                                                  cache[iter][1], cache[iter][2], cache[iter][3]);
+                        store_any16(save, col >> 4, s_bf16, s_al, cache[iter][0], cache[iter][1],
+                                    cache[iter][2], cache[iter][3]);
                     }
                     sq += dot4_sq(cache[iter][0]) + dot4_sq(cache[iter][1]) +
                           dot4_sq(cache[iter][2]) + dot4_sq(cache[iter][3]);
@@ -504,32 +496,114 @@ TESSERA_FN void reduce_add_norm_rows(const u8* mine, u64 recv_p, u64 par, u64 re
             for (u32 iter = 0u; iter < 2u; iter++) {
                 u32 col = (iter * 256u + threadIdx.x) << 4;
                 if (col < width) {
-                    write_norm_16<LOCAL_BF16>(cache[iter], weight, w_bf16, w_al, inv, out, o_al,
-                                              col);
+                    write_norm_16(cache[iter], weight, w_bf16, w_al, inv, out, o_bf16, o_al, col);
                 }
             }
         } else {
             for (u32 col = threadIdx.x << 4; col < width; col += STEP) {
                 float4 s[4];
-                add_resid_16<W, LOCAL_BF16>(mine, recv, par, resid, r_al, row_base, col, n, me, nr,
-                                            s);
+                add_resid_16<W, LOCAL_BF16>(mine, recv, par, resid, r_bf16, r_al, row_base, col, n,
+                                            me, nr, s);
                 if (save != nullptr)
-                    store_local16<LOCAL_BF16>(save, col >> 4, s_al, s[0], s[1], s[2], s[3]);
+                    store_any16(save, col >> 4, s_bf16, s_al, s[0], s[1], s[2], s[3]);
                 sq += dot4_sq(s[0]) + dot4_sq(s[1]) + dot4_sq(s[2]) + dot4_sq(s[3]);
             }
             float inv = rsqrtf(block_sum_f32(sq, sm_red) / static_cast<float>(width) + eps);
             for (u32 col = threadIdx.x << 4; col < width; col += STEP) {
                 float4 s[4];
-                if (!LOCAL_BF16 && save != nullptr) {
-                    load_local16<LOCAL_BF16>(save, col >> 4, s_al, s[0], s[1], s[2], s[3]);
+                if (!s_bf16 && save != nullptr) {
+                    load_any16(save, col >> 4, false, s_al, s[0], s[1], s[2], s[3]);
                 } else {
-                    add_resid_16<W, LOCAL_BF16>(mine, recv, par, resid, r_al, row_base, col, n, me,
-                                                nr, s);
+                    add_resid_16<W, LOCAL_BF16>(mine, recv, par, resid, r_bf16, r_al, row_base, col,
+                                                n, me, nr, s);
                 }
-                write_norm_16<LOCAL_BF16>(s, weight, w_bf16, w_al, inv, out, o_al, col);
+                write_norm_16(s, weight, w_bf16, w_al, inv, out, o_bf16, o_al, col);
             }
         }
     }
+}
+
+// Finishes two-shot gather with fused residual add and RMS norm.
+template <Wire W, bool LOCAL_BF16 = false>
+TESSERA_FN void finish_gather_add_norm(ctl* c, const u64* flag, u64* state, u32* blocks,
+                                       const u8* send1, const u8* recv, u64 resid_p, u64 weight_p,
+                                       u64 out_p, u64 save_p, u64 seq1, u64 par1, u32 chunk_rows,
+                                       u32 width, u32 eps_bits, u32 norm_flags, u32 me, u32 nr,
+                                       u32 lanes, u64 timeout, bool single_piece) {
+    const u8* weight = reinterpret_cast<const u8*>(weight_p);
+    bool w_bf16 = (norm_flags & NORM_W_BF16) != 0u;
+    bool mixed = (norm_flags & NORM_MIXED) != 0u;
+    bool r_bf16 = mixed ? ((norm_flags & NORM_RESID_BF16) != 0u) : LOCAL_BF16;
+    bool o_bf16 = mixed ? ((norm_flags & NORM_OUT_BF16) != 0u) : LOCAL_BF16;
+    bool s_bf16 = mixed ? ((norm_flags & NORM_SAVE_BF16) != 0u) : LOCAL_BF16;
+    u64 r_eb = r_bf16 ? 2ull : 4ull;
+    u64 o_eb = o_bf16 ? 2ull : 4ull;
+    u64 s_eb = s_bf16 ? 2ull : 4ull;
+    bool w_al = (reinterpret_cast<u64>(weight) & 15ull) == 0ull;
+    float eps = prim::from_bits(eps_bits);
+    u32 n_pieces = single_piece ? 1u : PIECES;
+    u32 piece_rows = chunk_rows / n_pieces;
+    u32 total_p_rows = nr * piece_rows;
+    __shared__ float sm_red[8];
+    for (u32 pi = 0u; pi < n_pieces; pi++) {
+        u32 p = single_piece ? (PIECES - 1u) : pi;
+        if (!wait_flags(c, flag, state, flag_of(seq1, p), me, nr, lanes, timeout)) return;
+        for (u32 idx = blockIdx.x; idx < total_p_rows; idx += gridDim.x) {
+            u32 r = idx / piece_rows;
+            u32 lr = pi * piece_rows + (idx - r * piece_rows);
+            u32 row = r * chunk_rows + lr;
+            bool is_me = (r == me);
+            const u8* rp = is_me ? send1 : recv + recv_off(par1, r, nr);
+            const u8* resid = resid_p != 0ull
+                                  ? reinterpret_cast<const u8*>(resid_p) + u64(row) * width * r_eb
+                                  : nullptr;
+            u8* out = reinterpret_cast<u8*>(out_p) + u64(row) * width * o_eb;
+            u8* save = save_p != 0ull ? reinterpret_cast<u8*>(save_p) + u64(row) * width * s_eb
+                                      : nullptr;
+            bool r_al = resid != nullptr && (reinterpret_cast<u64>(resid) & 15ull) == 0ull;
+            bool o_al = (reinterpret_cast<u64>(out) & 15ull) == 0ull;
+            bool s_al = save != nullptr && (reinterpret_cast<u64>(save) & 15ull) == 0ull;
+            float sq = 0.0f;
+            float4 cache[2][4];
+            u32 s_row = lr * width;
+#pragma unroll
+            for (u32 iter = 0u; iter < 2u; iter++) {
+                u32 col = (iter * 256u + threadIdx.x) << 4;
+                if (col < width) {
+                    float4 a0, a1, a2, a3;
+                    unpack_wire_16<W, LOCAL_BF16>(rp, s_row + col, is_me, a0, a1, a2, a3);
+                    if (resid != nullptr) {
+                        float4 r0, r1, r2, r3;
+                        load_any16(resid, col >> 4, r_bf16, r_al, r0, r1, r2, r3);
+                        cache[iter][0] = prim::add4(a0, r0);
+                        cache[iter][1] = prim::add4(a1, r1);
+                        cache[iter][2] = prim::add4(a2, r2);
+                        cache[iter][3] = prim::add4(a3, r3);
+                    } else {
+                        cache[iter][0] = a0;
+                        cache[iter][1] = a1;
+                        cache[iter][2] = a2;
+                        cache[iter][3] = a3;
+                    }
+                    if (save != nullptr) {
+                        store_any16(save, col >> 4, s_bf16, s_al, cache[iter][0], cache[iter][1],
+                                    cache[iter][2], cache[iter][3]);
+                    }
+                    sq += dot4_sq(cache[iter][0]) + dot4_sq(cache[iter][1]) +
+                          dot4_sq(cache[iter][2]) + dot4_sq(cache[iter][3]);
+                }
+            }
+            float inv = rsqrtf(block_sum_f32(sq, sm_red) / static_cast<float>(width) + eps);
+#pragma unroll
+            for (u32 iter = 0u; iter < 2u; iter++) {
+                u32 col = (iter * 256u + threadIdx.x) << 4;
+                if (col < width) {
+                    write_norm_16(cache[iter], weight, w_bf16, w_al, inv, out, o_bf16, o_al, col);
+                }
+            }
+        }
+    }
+    finish_seq(blocks, state, seq1);
 }
 
 // One-shot all-reduce fused with residual add and RMS norm.
@@ -613,17 +687,8 @@ TESSERA_FN bool wait_published_one(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p
             prev_direct = state[ST_SPLIT_PREV];
         }
     }
-    bool ok = wait_flags(c, reinterpret_cast<const u64*>(flag_p), state,
-                         flag_of(seq, PIECES - 1u), me, nr, lanes_arg & 0xFFFFu, timeout, single,
-                         reinterpret_cast<const u8*>(recv_p), par, (bytes + 7ull) & ~7ull, 0u,
-                         prev_direct);
-    if constexpr (CAN_DIRECT) {
-        if (!ok && direct && prim::leader()) {
-            state[ST_FAULT] = 1ull;
-            wait_direct_ack(c, seq);
-        }
-    }
-    return ok;
+    return wait_one_flags<CAN_DIRECT>(c, flag_p, state, seq, me, nr, lanes_arg, timeout, single,
+                                      recv_p, par, bytes, direct, prev_direct, seq);
 }
 
 template <Wire W, bool LOCAL_BF16 = false>

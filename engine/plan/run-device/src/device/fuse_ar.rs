@@ -366,8 +366,12 @@ pub(super) fn check_add_norm(
         ("bf16", "bf16") => true,
         _ => return None,
     };
-    let io_name = if io_bf16 { "bf16" } else { "f32" };
-    let (resid, weight) = if need_resid {
+    let form_bf16 = |s: Slot| match s.form.name() {
+        "f32" => Some(false),
+        "bf16" => Some(true),
+        _ => None,
+    };
+    let (resid, resid_bf16, weight) = if need_resid {
         let r = if slot_same(next.reads[0], ar_out) && !slot_overlaps(next.reads[1], ar_out) {
             next.reads[1]
         } else if slot_same(next.reads[1], ar_out) && !slot_overlaps(next.reads[0], ar_out) {
@@ -375,25 +379,23 @@ pub(super) fn check_add_norm(
         } else {
             return None;
         };
-        if r.form.name() != io_name || slot_overlaps(next.reads[2], ar_out) {
+        if slot_overlaps(next.reads[2], ar_out) {
             return None;
         }
-        (Some(r), next.reads[2])
+        (Some(r), form_bf16(r)?, next.reads[2])
     } else if slot_same(next.reads[0], ar_out) && !slot_overlaps(next.reads[1], ar_out) {
-        (None, next.reads[1])
+        (None, io_bf16, next.reads[1])
     } else {
         return None;
     };
     let out = next.write;
+    let out_bf16 = form_bf16(out)?;
     let save = save_sum.then(|| next.also[0]);
-    if out.form.name() != io_name || save.is_some_and(|s| s.form.name() != io_name) {
-        return None;
-    }
-    let w_bf16 = match weight.form.name() {
-        "f32" => false,
-        "bf16" => true,
-        _ => return None,
+    let save_bf16 = match save {
+        Some(s) => form_bf16(s)?,
+        None => io_bf16,
     };
+    let w_bf16 = form_bf16(weight)?;
     if resid.is_some_and(|r| slot_overlaps(out, r))
         || slot_overlaps(out, weight)
         || save.is_some_and(|s| slot_overlaps(s, weight) || slot_overlaps(s, out))
@@ -406,15 +408,9 @@ pub(super) fn check_add_norm(
     if rows.checked_mul(width) != Some(ar_out.len) || weight.len != width {
         return None;
     }
-    // The fused kernel re-reads `src` while writing `out` and `save`.
-
-    // The unfused consumer reads `src` once.
-    if slot_overlaps(out, src) || save.is_some_and(|s| slot_overlaps(s, src)) {
-        return None;
-    }
     // Uncached BF16 re-reads residual, so overlapping save corrupts it.
     if save.zip(resid).is_some_and(|(s, r)| {
-        slot_overlaps(s, r) && ((io_bf16 && width > 8192) || !slot_same(s, r))
+        slot_overlaps(s, r) && (!slot_same(s, r) || (width > 8192 && (save_bf16 || resid_bf16)))
     }) {
         return None;
     }
@@ -430,6 +426,9 @@ pub(super) fn check_add_norm(
         wire: wire(step),
         w_bf16,
         io_bf16,
+        resid_bf16,
+        out_bf16,
+        save_bf16,
     })
 }
 

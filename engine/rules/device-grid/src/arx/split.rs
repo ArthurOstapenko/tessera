@@ -1,8 +1,8 @@
 //! Split-phase async one-shot ARX send and wait-reduce launchers.
 
 use super::{
-    Arx, LANES_SINGLE_BIT, THREADS, pipe_step, prefers_two_shot, slot, sum_chunk, use_single_cta,
-    use_single_lane, wire_bytes, wire_elems,
+    Arx, LANES_SINGLE_BIT, THREADS, pipe_step, prefers_two_shot, send_fit, slot, sum_chunk,
+    use_single_cta, use_single_lane, wire_bytes, wire_elems,
 };
 use tessera_device::resident::Error;
 use tessera_engine_comm::ArxLink;
@@ -10,6 +10,61 @@ use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_mem::DType;
 use tessera_run::{AddNorm, SplitSum};
+
+const TWO_NORM_MAX_WIDTH: usize = 8192;
+const ONE_PIECE_SLICE: usize = 256 << 10;
+const TWO_NORM_PIECES: usize = 16;
+
+/// Compiled one-shot and two-shot fused add-norm ARX kernels.
+pub(super) struct NormKernels<D: Device> {
+    pub one: [D::Kernel; 3],
+    pub one_bf16: [D::Kernel; 3],
+    pub two: [D::Kernel; 3],
+    pub two_bf16: [D::Kernel; 3],
+}
+
+impl<D: Device> NormKernels<D> {
+    pub(super) fn compile(ctx: &D, text: &str) -> Result<Self, Error> {
+        let wired = |base: &str| -> Result<[D::Kernel; 3], Error> {
+            let k = |w: &str| ctx.compile(text, &format!("tessera_arx_{base}_{w}"));
+            Ok([k("bf16")?, k("f32")?, k("fp8")?])
+        };
+        Ok(Self {
+            one: wired("one_norm")?,
+            one_bf16: wired("one_norm_bf16io")?,
+            two: wired("two_norm")?,
+            two_bf16: wired("two_norm_bf16io")?,
+        })
+    }
+}
+
+pub(crate) fn norm_flags(a: &AddNorm) -> u32 {
+    u32::from(a.w_bf16)
+        | (u32::from(a.resid_bf16) << 1)
+        | (u32::from(a.out_bf16) << 2)
+        | (u32::from(a.save_bf16) << 3)
+        | (1 << 4)
+}
+
+/// True when `rows x width` fits two-shot add-norm.
+pub(crate) fn can_two_norm(rows: usize, width: usize, wire: DType, ranks: usize) -> bool {
+    let Some(len) = rows.checked_mul(width) else {
+        return false;
+    };
+    if rows == 0
+        || width == 0
+        || width > TWO_NORM_MAX_WIDTH
+        || !width.is_multiple_of(16)
+        || !rows.is_multiple_of(ranks)
+        || (wire == DType::Fp8 && !width.is_multiple_of(1024))
+        || len > send_fit(wire, ranks)
+    {
+        return false;
+    }
+    let chunk_rows = rows / ranks;
+    let slice = wire_bytes(wire, chunk_rows * width);
+    slice <= ONE_PIECE_SLICE || chunk_rows.is_multiple_of(TWO_NORM_PIECES)
+}
 
 /// Compiled split-phase one-shot ARX send and wait-reduce kernels.
 pub(super) struct SplitKernels<D: Device> {
@@ -149,33 +204,36 @@ where
             DType::Fp8 => wire_elems(a.wire, ArxLink::SLOT_BYTES - 4096),
             _ => wire_elems(a.wire, ArxLink::SLOT_BYTES),
         };
-        let can_two = self.mem.mesh || self.mem.ranks == 4;
-        let want_two =
-            can_two && prefers_two_shot(len, a.wire, self.mem.ranks as usize, self.two_shot_bytes);
+        let ranks = self.mem.ranks as usize;
+        let can_two = self.mem.mesh || ranks == 4;
+        let want_two = can_two && prefers_two_shot(len, a.wire, ranks, self.two_shot_bytes);
+        let use_two = want_two && !wait_only && can_two_norm(a.rows, a.width, a.wire, ranks);
         let fits = !self.broken
             && a.rows > 0
             && a.width > 0
             && a.width.is_multiple_of(16)
             && u32::try_from(len).is_ok()
-            && !want_two
-            && len <= max_elems;
+            && (use_two || (!want_two && len <= max_elems));
         if !fits {
             return Ok(false);
         }
-        let kernel = match (wait_only, a.io_bf16) {
-            (false, true) => &self.one_norm_bf16[slot(a.wire)],
-            (false, false) => &self.one_norm[slot(a.wire)],
-            (true, true) => match self.split.as_ref() {
+        let kernel = match (use_two, wait_only, a.io_bf16) {
+            (true, _, true) => &self.norm.two_bf16[slot(a.wire)],
+            (true, _, false) => &self.norm.two[slot(a.wire)],
+            (false, false, true) => &self.norm.one_bf16[slot(a.wire)],
+            (false, false, false) => &self.norm.one[slot(a.wire)],
+            (false, true, true) => match self.split.as_ref() {
                 Some(sp) => &sp.one_wait_norm_bf16[slot(a.wire)],
                 None => return Ok(false),
             },
-            (true, false) => match self.split.as_ref() {
+            (false, true, false) => match self.split.as_ref() {
                 Some(sp) => &sp.one_wait_norm[slot(a.wire)],
                 None => return Ok(false),
             },
         };
-        let single =
-            !self.direct_stage && use_single_lane(self.mem.mesh, wbytes, self.single_lane_bytes);
+        let single = !use_two
+            && !self.direct_stage
+            && use_single_lane(self.mem.mesh, wbytes, self.single_lane_bytes);
         let lanes = if single {
             self.mem.lanes | LANES_SINGLE_BIT
         } else {
@@ -190,10 +248,14 @@ where
             .u32(a.rows as u32)
             .u32(a.width as u32)
             .u32(a.eps.to_bits())
-            .u32(u32::from(a.w_bf16));
+            .u32(norm_flags(&a));
         self.finish_args_with(&mut args, lanes);
-        let cap = (self.ctx.platform().units as u32).max(1);
-        let grid = self.grid(a.rows as u32, cap);
+        let grid = if use_two {
+            self.grid((len as u32).div_ceil(pipe_step(a.wire)), self.max_grid_cap)
+        } else {
+            let cap = (self.ctx.platform().units as u32).max(1);
+            self.grid(a.rows as u32, cap)
+        };
         self.ctx.programmatic(self.pdl);
         self.ctx
             .launch(kernel, (grid, 1, 1), (THREADS, 1, 1), 0, &mut args)?;

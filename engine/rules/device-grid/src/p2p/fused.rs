@@ -293,7 +293,12 @@ pub(super) fn launch_sum_add_norm<D>(p: &mut P2p<D>, a: AddNorm) -> Result<bool,
 where
     D: Device + Launch<Kernel = <D as Device>::Kernel>,
 {
-    if !p.fused_norm || p.broken {
+    if !p.fused_norm
+        || p.broken
+        || a.resid_bf16 != a.io_bf16
+        || a.out_bf16 != a.io_bf16
+        || a.save_bf16 != a.io_bf16
+    {
         return Ok(false);
     }
     let Some(len) = a.rows.checked_mul(a.width) else {
@@ -308,6 +313,10 @@ where
         return Ok(false);
     }
     let bytes = len * if a.io_bf16 { 2 } else { 4 };
+    let overlaps = |ptr: u64| ptr < a.from + bytes as u64 && a.from < ptr + bytes as u64;
+    if overlaps(a.out) || a.save.is_some_and(overlaps) {
+        return Ok(false);
+    }
     let wbytes = super::wire_bytes(len, a.wire);
     if wbytes > super::wire_chunk(a.wire) {
         return Ok(false);

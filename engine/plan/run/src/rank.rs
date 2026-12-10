@@ -28,6 +28,9 @@ pub struct AddNorm {
     pub wire: DType,
     pub w_bf16: bool,
     pub io_bf16: bool,
+    pub resid_bf16: bool,
+    pub out_bf16: bool,
+    pub save_bf16: bool,
 }
 
 /// Parameters for a fused all-reduce and hyper-connection post-mix.

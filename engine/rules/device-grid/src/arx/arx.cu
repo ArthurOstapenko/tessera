@@ -124,6 +124,55 @@ TESSERA_FN void two_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64* sta
                                      single_piece, safe_dst, dst_al);
 }
 
+// Pipelined two-shot all-reduce fused with residual add and RMS norm.
+template <Wire W, bool LOCAL_BF16 = false>
+TESSERA_FN void two_add_norm_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64* state,
+                                  u32* blocks, u64 from_p, u64 resid_p, u64 weight_p, u64 out_p,
+                                  u64 save_p, u32 rows, u32 width, u32 eps_bits, u32 norm_flags,
+                                  u32 me, u32 nr, u32 lanes, u64 timeout) {
+    using Elem = typename Local<LOCAL_BF16>::type;
+    if (prim::leader()) prim::timing_begin(timing_of(state));
+    u32 chunk_rows = rows / nr;
+    u32 chunk = chunk_rows * width;
+    u64 seq0 = state[ST_SEQ] + 1ull, seq1 = seq0 + 1ull;
+    u64 par0 = seq0 & 1ull, par1 = seq1 & 1ull;
+    u8* send0 = reinterpret_cast<u8*>(send_p) + par0 * SEND_BYTES;
+    u8* send1 = reinterpret_cast<u8*>(send_p) + par1 * SEND_BYTES;
+    const u8* recv = reinterpret_cast<const u8*>(recv_p);
+    const u64* flag = reinterpret_cast<const u64*>(flag_p);
+    ctl* c = reinterpret_cast<ctl*>(ctl_p);
+    const Elem* src = reinterpret_cast<const Elem*>(from_p);
+    u64 slice_chunks = u64(chunk >> 10);
+    u64 slice = (W == Wire::Fp8) ? (slice_chunks * FP8_CHUNK_BYTES)
+                                 : (u64(chunk) * (W == Wire::Bf16 ? 2ull : 4ull));
+    bool single_piece = slice <= ONE_PIECE_SLICE;
+    bool src_al = (from_p & 15ull) == 0ull;
+    bool mixed = (norm_flags & NORM_MIXED) != 0u;
+    u64 o_eb = (mixed ? ((norm_flags & NORM_OUT_BF16) != 0u) : LOCAL_BF16) ? 2ull : 4ull;
+    u64 s_eb = (mixed ? ((norm_flags & NORM_SAVE_BF16) != 0u) : LOCAL_BF16) ? 2ull : 4ull;
+    u64 n_elems = u64(rows) * width;
+    u64 n_bytes = n_elems * Local<LOCAL_BF16>::BYTES;
+    bool safe_dst = ranges_disjoint(out_p, n_elems * o_eb, from_p, n_bytes) &&
+                    (save_p == 0ull || ranges_disjoint(save_p, n_elems * s_eb, from_p, n_bytes));
+#if defined(ARX_RING_RS)
+    if (!scatter_round_ring<W, true, LOCAL_BF16>(c, flag, state, blocks, send0, send1, recv, src,
+                                                 nullptr, seq0, seq1, chunk, chunk, me, nr, lanes,
+                                                 timeout, src_al, false, src_al))
+        return;
+#else
+    if (!scatter_round<W, true, LOCAL_BF16>(c, flag, state, blocks, send0, send1, recv, src,
+                                            nullptr, seq0, seq1, chunk, chunk, me, nr, lanes,
+                                            timeout, src_al, false, src_al))
+        return;
+#endif
+    if (!single_piece && !safe_dst && prim::blocks() > 1u &&
+        !wait_all_published(c, state, seq1, timeout))
+        return;
+    finish_gather_add_norm<W, LOCAL_BF16>(c, flag, state, blocks, send1, recv, resid_p, weight_p,
+                                          out_p, save_p, seq1, par1, chunk_rows, width, eps_bits,
+                                          norm_flags, me, nr, lanes, timeout, single_piece);
+}
+
 // Multi-chunk pipelined reduce-scatter with direct local reduction.
 template <Wire W, bool LOCAL_BF16 = false>
 TESSERA_FN void rs_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64* state, u32* blocks,
@@ -478,6 +527,12 @@ ARX_NORM_DEF(tessera_arx_one_norm_fp8, one_add_norm_body, Fp8, false)
 ARX_NORM_DEF(tessera_arx_one_norm_bf16io_bf16, one_add_norm_body, Bf16, true)
 ARX_NORM_DEF(tessera_arx_one_norm_bf16io_f32, one_add_norm_body, F32, true)
 ARX_NORM_DEF(tessera_arx_one_norm_bf16io_fp8, one_add_norm_body, Fp8, true)
+ARX_NORM_DEF(tessera_arx_two_norm_bf16, two_add_norm_body, Bf16, false)
+ARX_NORM_DEF(tessera_arx_two_norm_f32, two_add_norm_body, F32, false)
+ARX_NORM_DEF(tessera_arx_two_norm_fp8, two_add_norm_body, Fp8, false)
+ARX_NORM_DEF(tessera_arx_two_norm_bf16io_bf16, two_add_norm_body, Bf16, true)
+ARX_NORM_DEF(tessera_arx_two_norm_bf16io_f32, two_add_norm_body, F32, true)
+ARX_NORM_DEF(tessera_arx_two_norm_bf16io_fp8, two_add_norm_body, Fp8, true)
 
 extern "C" __global__ ARX_BOUNDS void tessera_arx_move_fwd(u64 src_p, u64 dst_p, u64 bytes) {
     TESSERA_PDL(); constexpr u64 TILE = 8192ull;

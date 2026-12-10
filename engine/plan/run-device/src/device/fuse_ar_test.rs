@@ -144,9 +144,13 @@ fn fuse_ar_checks() {
     assert!(alias(8256, true, slot(5, 8256, true)).is_some());
     assert!(alias(8192, true, slot(2, 8192, true)).is_some());
     assert!(alias(8256, false, slot(2, 8256, false)).is_some());
-    // The fused kernel re-reads `src` while writing `out` and `save`.
-
-    // The unfused consumer reads `src` once.
+    let [a, b, c, d] = [0, 1, 3, 4].map(|i| slot(i, 6144, true));
+    let mp = two(
+        st(&[a], b, &[], ""),
+        st(&[b, s2, c], d, &[s2], "block_add_norm_save"),
+    );
+    let mg = check_add_norm(&mp, &mp.steps[0], 1, &mp.steps[1], &v, p_id).unwrap();
+    assert!(mg.io_bf16 && !mg.resid_bf16 && mg.w_bf16 && mg.out_bf16 && !mg.save_bf16);
     let over = |write: Slot, also: Slot| {
         let p = two(
             st(&[s0], s1, &[], ""),
@@ -154,8 +158,8 @@ fn fuse_ar_checks() {
         );
         check_add_norm(&p, &p.steps[0], 1, &p.steps[1], &v, p_id)
     };
-    assert!(over(s0, Slot::floats(4, 6144)).is_none());
-    assert!(over(Slot::floats(4, 6144), s0).is_none());
+    assert!(over(s0, Slot::floats(4, 6144)).is_some());
+    assert!(over(Slot::floats(4, 6144), s0).is_some());
     // Three-slot direct schedule avoids consecutive and wrap-around reuse.
     for count in [2usize, 3, 4, 5, 17, 278] {
         let sched: Vec<usize> = (0..count).map(|i| direct_slot(i, count)).collect();
