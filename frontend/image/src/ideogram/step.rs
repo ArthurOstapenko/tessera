@@ -3,7 +3,7 @@
 use crate::ideogram::schedule::{image_position_ids, reference_position_ids};
 use crate::snapback::GrayMask;
 use tessera_engine::ideogram46::{IN_CHANNELS, MAX_ADALN_STEPS, REF_CHANNELS, sinusoidal};
-use tessera_engine::{Bf16, Model, Tensor};
+use tessera_engine::{Bf16, Input, Model, Resident, Tensor};
 use tessera_tasks::Error;
 use tessera_tasks::api::{Image, InvalidRequest};
 use tessera_tasks::vision::RgbImage;
@@ -153,21 +153,43 @@ pub(super) fn pack_step_meta(
     )
 }
 
+/// One prompt's step inputs, resident for a whole request.
+pub(super) struct StepConds {
+    cond_h: Resident,
+    img_ind: Resident,
+    positions: Resident,
+    bounds: Resident,
+}
+
+impl StepConds {
+    pub(super) fn new(cond_h: Tensor, img_ind: Tensor, meta: (Tensor, Tensor)) -> Self {
+        Self {
+            cond_h: Resident::new(cond_h),
+            img_ind: Resident::new(img_ind),
+            positions: Resident::new(meta.0),
+            bounds: Resident::new(meta.1),
+        }
+    }
+}
+
 /// Runs one Euler denoising step with precomputed AdaLN modulations.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn run_step(
     step_m: &mut Model,
-    cond_h: &Tensor,
+    conds: &StepConds,
     z: &[f32],
     img_rows: usize,
-    img_ind: &Tensor,
     mod_all: &Tensor,
-    positions: &Tensor,
-    bounds: &Tensor,
 ) -> Result<Vec<f32>, Error> {
     let z_t = Tensor::f32(vec![img_rows, IN_CHANNELS as usize], z.to_vec());
-    let inputs = [cond_h, &z_t, img_ind, mod_all, positions, bounds];
-    Ok(step_m.run_refs(&inputs)?[0].floats()?.to_vec())
+    let inputs = [
+        Input::Resident(&conds.cond_h),
+        Input::Host(&z_t),
+        Input::Resident(&conds.img_ind),
+        Input::Host(mod_all),
+        Input::Resident(&conds.positions),
+        Input::Resident(&conds.bounds),
+    ];
+    Ok(step_m.run_inputs(&inputs)?[0].floats()?.to_vec())
 }
 
 /// Decodes a mask: transparent or bright pixels mark changes.

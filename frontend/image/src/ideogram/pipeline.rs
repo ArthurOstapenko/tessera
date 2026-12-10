@@ -9,7 +9,8 @@ use crate::ideogram::schedule::{
     snap_reference_size,
 };
 use crate::ideogram::step::{
-    compute_adaln_mods, decode_gray_mask, pack_step_meta, project_cond, rgb_image_to_rgba, run_step,
+    StepConds, compute_adaln_mods, decode_gray_mask, pack_step_meta, project_cond,
+    rgb_image_to_rgba, run_step,
 };
 use crate::ideogram::vae::{VaeDecoder, VaeEncoder};
 use crate::ideogram::verifier::CaptionVerifier;
@@ -705,23 +706,17 @@ impl Ideogram46 {
             num_ref,
             self.hidden,
         )?;
-        let uncond_pack = match &uncond_llm {
-            Some((un_len, un_feat)) => Some(project_cond(
-                cond_m,
-                un_feat,
-                *un_len,
-                &ref_latents,
-                num_ref,
-                self.hidden,
-            )?),
+        let meta = pack_step_meta(pad_len, num_text, &ref_grids, cond_bucket, grid_h, grid_w);
+        let cond = StepConds::new(cond_h, img_ind, meta);
+        let uncond = match &uncond_llm {
+            Some((un_len, un_feat)) => {
+                let (ub, up, uch, uind) =
+                    project_cond(cond_m, un_feat, *un_len, &ref_latents, num_ref, self.hidden)?;
+                let meta = pack_step_meta(up, *un_len, &ref_grids, ub, grid_h, grid_w);
+                Some(StepConds::new(uch, uind, meta))
+            }
             None => None,
         };
-        let (positions, bounds) =
-            pack_step_meta(pad_len, num_text, &ref_grids, cond_bucket, grid_h, grid_w);
-        let uncond_meta = uncond_pack.as_ref().map(|(ub, up, _, _)| {
-            let un_len = uncond_llm.as_ref().expect("uncond").0;
-            pack_step_meta(*up, un_len, &ref_grids, *ub, grid_h, grid_w)
-        });
 
         let steps = plan.steps;
         let sched = plan.sched;
@@ -769,19 +764,16 @@ impl Ideogram46 {
                     }
                 };
                 let step_m = self.step_model.as_mut().expect("step model");
-                let pos_v = run_step(
-                    step_m, &cond_h, &z, img_rows, &img_ind, mod_all, &positions, &bounds,
-                )?;
-                let mut v = match (&uncond_pack, &uncond_meta) {
-                    (Some((_, _, uch, uind)), Some((upos, ubnd))) => {
-                        let mut base =
-                            run_step(step_m, uch, &z, img_rows, uind, mod_all, upos, ubnd)?;
+                let pos_v = run_step(step_m, &cond, &z, img_rows, mod_all)?;
+                let mut v = match &uncond {
+                    Some(uncond) => {
+                        let mut base = run_step(step_m, uncond, &z, img_rows, mod_all)?;
                         for (b, p) in base.iter_mut().zip(&pos_v) {
                             *b += plan.guidance * (p - *b);
                         }
                         base
                     }
-                    _ => pos_v,
+                    None => pos_v,
                 };
                 if let Some(h) = self.hook.as_deref_mut() {
                     h.after(&mut step_ctx, &mut z, &mut v)?;
