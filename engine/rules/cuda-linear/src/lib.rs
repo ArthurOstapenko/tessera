@@ -1,5 +1,6 @@
 //! CUDA MXFP8 and linear lowering rules.
 
+mod batched;
 mod bf16_n256;
 #[cfg(test)]
 mod bounds_test;
