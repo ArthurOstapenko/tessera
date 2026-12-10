@@ -9,10 +9,14 @@ use tessera_models::dflash_ttt::TttState;
 use tessera_run::Error as RunError;
 
 impl<'a, D: SlotDraft<'a>> Round<'a, D> {
-    /// Retains finished slots for prefix reuse.
-    pub fn reuse(&mut self) {
+    /// Retains finished slots for reuse. Gives whether reuse is on.
+    pub fn reuse(&mut self) -> bool {
+        if !D::REUSE {
+            return false;
+        }
         let slots = self.core.target.slots().min(self.draft.slots());
         self.reuse = self.core.reuse(slots);
+        self.reuse
     }
 
     /// Sets the maximum prompt rows per prefill step.

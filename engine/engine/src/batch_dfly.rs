@@ -66,6 +66,7 @@ impl<'a> SlotDraft<'a> for Dfly<'a> {
     /// M-RoPE position delta of the prompt.
     type Pre = i32;
     type Slot = i32;
+    const REUSE: bool = false;
 
     fn slots(&self) -> usize {
         self.drafter.slots()

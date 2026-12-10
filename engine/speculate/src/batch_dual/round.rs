@@ -71,6 +71,8 @@ pub trait SlotDraft<'a>: Sized {
     type Pre;
     /// Drafter state of one decoding answer.
     type Slot;
+    /// Whether the drafter supports prefix reuse.
+    const REUSE: bool = true;
 
     fn slots(&self) -> usize;
     /// Whether the last prompt row may join a prefill chunk.

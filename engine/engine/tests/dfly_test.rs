@@ -219,6 +219,7 @@ fn dfly_batch_matches_single() {
     let mut drafter = DflyDrafter::open(dfly_g, 32, dcfg.mask_token, &recipe, &settings).unwrap();
     load_drafter(&mut drafter, &dfly_w);
     let mut batch = open_batch_dfly(&mut target, &mut drafter, dcfg.draft_k as usize);
+    assert!(!batch.reuse());
     assert_eq!(
         collect_dfly_pair(&mut batch, [req(&p0, 8), req(&p1, 8)]),
         [want0.clone(), want1.clone()]
@@ -322,7 +323,7 @@ fn mtp_pair(recipe: &Recipe, links: Option<[Sockets; 2]>) -> (Engine, MtpDrafter
 
 fn batch<'a>(t: &'a mut Engine, d: &'a mut MtpDrafter, reuse: bool) -> BatchMtp<'a> {
     let mut b = BatchMtp::new(t, d, 3).unwrap().with_prefill_chunk(6);
-    reuse.then(|| b.reuse());
+    reuse.then(|| assert!(b.reuse()));
     b.with_knobs(|k, n| (k == "spec" && n == "depth_probe").then_some(0))
 }
 

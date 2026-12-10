@@ -203,8 +203,8 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
         if let Some(rows) = o.max_batch_rows {
             batch = batch.with_prefill_chunk(rows);
         }
-        if load.on("--reuse-prefix") {
-            batch.reuse();
+        if load.on("--reuse-prefix") && !batch.reuse() {
+            eprintln!("warning: prefix reuse is off for the dfly drafter");
         }
         drive_batch(load, &mut batch, served)?;
     } else {
