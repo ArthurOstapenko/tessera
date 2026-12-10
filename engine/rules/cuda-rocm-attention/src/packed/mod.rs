@@ -12,6 +12,7 @@ use tessera_lower::{
 tessera_registry::knob_table! {
     kernel "flash_packed_cuda" as CudaTune;
     min_blocks, knob 1..=5, unset;
+    wide_rows = WIDE_ROWS, knob 1..=4294967295;
 }
 
 tessera_registry::knob_table! {
@@ -25,6 +26,8 @@ const FA2_BK: usize = 64;
 const FA2_THREADS: usize = 128;
 const FA2_CUDA_MAX_DIM: usize = 256;
 const FA2_ROCM_MAX_DIM: usize = 128;
+/// Rows where width 256 switches to the 8-warp tile.
+const WIDE_ROWS: usize = 3072;
 
 fn packed_hpad(width: usize) -> usize {
     match width {
@@ -36,12 +39,13 @@ fn packed_hpad(width: usize) -> usize {
     }
 }
 
-fn packed_entry(width: usize) -> &'static str {
+fn packed_entry(width: usize, wide: bool) -> &'static str {
     match packed_hpad(width) {
         16 => "fa2_packed_d16",
         64 => "fa2_packed_d64",
         80 => "fa2_packed_d80",
         128 => "fa2_packed_d128",
+        _ if wide => "fa2_packed_d256_w8",
         _ => "fa2_packed_d256",
     }
 }
@@ -81,9 +85,9 @@ fn packed_source(
     }
 }
 
-fn packed_cuda_cap(width: usize, arch: &str) -> usize {
+fn packed_cuda_cap(width: usize, wide: bool, arch: &str) -> usize {
     if packed_hpad(width) == 256 {
-        return 2;
+        return if wide { 1 } else { 2 };
     }
     if width > 16 {
         return 1;
@@ -96,10 +100,11 @@ fn packed_cuda_cap(width: usize, arch: &str) -> usize {
     5.min(max_threads / FA2_THREADS)
 }
 
-fn packed_bq(rocm: bool, width: usize) -> usize {
+fn packed_bq(rocm: bool, width: usize, wide: bool) -> usize {
     match (rocm, packed_hpad(width)) {
         (true, 64 | 80 | 128) => 256,
         (false, 64 | 80 | 128) => 128,
+        (false, 256) if wide => 128,
         _ => FA2_BQ,
     }
 }
@@ -113,32 +118,44 @@ fn packed_bk(rocm: bool, width: usize) -> usize {
     }
 }
 
-fn packed_threads(rocm: bool, width: usize) -> usize {
+fn packed_threads(rocm: bool, width: usize, wide: bool) -> usize {
     match (rocm, packed_hpad(width)) {
         (true, 64 | 80 | 128) => 512,
         (false, 64 | 80 | 128) => 256,
+        (false, 256) if wide => 256,
         _ => FA2_THREADS,
     }
 }
 
-fn packed_smem(rocm: bool, width: usize, x_bf16: bool) -> usize {
+fn packed_smem(rocm: bool, width: usize, x_bf16: bool, wide: bool) -> usize {
     let hpad = packed_hpad(width);
-    let bq = packed_bq(rocm, width);
+    let bq = packed_bq(rocm, width, wide);
     let bk = packed_bk(rocm, width);
-    let warps = packed_threads(rocm, width) / 32;
+    let warps = packed_threads(rocm, width, wide) / 32;
     let bounds = (bq * 2 + warps * 2) * 4;
     if rocm {
         let bufs = if hpad >= 64 { 2 } else { 1 };
         (bufs * bk * (2 * hpad + 8) * 2).max(bounds)
     } else {
-        let bufs = if x_bf16 && hpad <= 80 { 2 } else { 1 };
-        let q_smem = if hpad >= 256 {
-            warps * 6 * 32 * 4 * 4
-        } else {
-            0
-        };
-        bufs * 2 * bk * hpad * 2 + q_smem + bounds + (warps * 4 + 4) * 4
+        bounds + (warps * 4 + 4) * 4 + packed_kv_smem(width, x_bf16, wide)
     }
+}
+
+/// CUDA K, V and spilled Q tile bytes.
+fn packed_kv_smem(width: usize, x_bf16: bool, wide: bool) -> usize {
+    let hpad = packed_hpad(width);
+    let bufs = if x_bf16 && (hpad <= 80 || (hpad == 256 && wide)) {
+        2
+    } else {
+        1
+    };
+    let q_smem = if hpad >= 256 {
+        let q_steps = if wide { 6 } else { 7 };
+        packed_threads(false, width, wide) / 32 * q_steps * 32 * 4 * 4
+    } else {
+        0
+    };
+    bufs * 2 * packed_bk(false, width) * hpad * 2 + q_smem
 }
 
 /// Native packed varlen FlashAttention-2 kernel.
@@ -153,7 +170,7 @@ fn packed_smem(rocm: bool, width: usize, x_bf16: bool) -> usize {
     order = Order::PerConfig,
     source = packed_source(
         self.rocm,
-        packed_entry(self.attn.width),
+        packed_entry(self.attn.width, self.wide),
         self.min_blocks,
         self.x_bf16,
         self.y_bf16,
@@ -167,6 +184,7 @@ struct PackedAttend {
     scale: f32,
     rocm: bool,
     min_blocks: Option<usize>,
+    wide: bool,
     x_bf16: bool,
     y_bf16: bool,
     strides: [usize; 3],
@@ -187,22 +205,28 @@ fn packed_emits(k: &PackedAttend, form: &dyn Stored) -> bool {
 
 fn packed_needs(k: &PackedAttend) -> Needs {
     let bf16 = !k.rocm && (k.x_bf16 || k.y_bf16);
+    let total = packed_smem(k.rocm, k.attn.width, k.x_bf16, k.wide);
+    let dynamic = match !k.rocm && packed_hpad(k.attn.width) == 256 && k.wide {
+        true => packed_kv_smem(k.attn.width, k.x_bf16, k.wide),
+        false => 0,
+    };
     Needs {
         tile: k.rocm,
         fp16_tile: !k.rocm && !bf16,
         bf16_tile: bf16,
+        dynamic_shared: dynamic,
         ..needs(
             if k.rocm { Backend::Rocm } else { Backend::Cuda },
-            packed_smem(k.rocm, k.attn.width, k.x_bf16),
-            packed_threads(k.rocm, k.attn.width),
+            total - dynamic,
+            packed_threads(k.rocm, k.attn.width, k.wide),
         )
     }
 }
 
 fn packed_load(k: &PackedAttend, len: usize) -> Option<Load> {
     let a = &k.attn;
-    let bq = packed_bq(k.rocm, a.width);
-    let threads = packed_threads(k.rocm, a.width);
+    let bq = packed_bq(k.rocm, a.width, k.wide);
+    let threads = packed_threads(k.rocm, a.width, k.wide);
     let blocks = a.queries.div_ceil(bq);
     let groups = blocks * a.heads;
     let seen = a.seen().max(1);
@@ -223,7 +247,7 @@ fn packed_load(k: &PackedAttend, len: usize) -> Option<Load> {
         reads: vec![q_bytes, kv_bytes, kv_bytes],
         written: (y_w * len) as f64,
         flight: 1024.0,
-        group_bytes: packed_smem(k.rocm, a.width, k.x_bf16) as f64,
+        group_bytes: packed_smem(k.rocm, a.width, k.x_bf16, k.wide) as f64,
         ..Load::default()
     };
     load.trip.fresh = 1.0;
@@ -236,11 +260,11 @@ fn packed_load(k: &PackedAttend, len: usize) -> Option<Load> {
 
 fn packed_launches(k: &PackedAttend, step: &Step) -> Vec<Launch> {
     let a = &k.attn;
-    let bq = packed_bq(k.rocm, a.width);
+    let bq = packed_bq(k.rocm, a.width, k.wide);
     let shape = Shape::Grid {
         across: a.heads,
         down: a.queries.div_ceil(bq),
-        threads: packed_threads(k.rocm, a.width),
+        threads: packed_threads(k.rocm, a.width, k.wide),
     };
     let mut args = vec![
         step.read(0),
@@ -323,10 +347,13 @@ fn check_packed(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, Str
         rows: tree.size(DimName::Rows).unwrap_or(a.queries as u64),
         chip: &tree.chip,
     };
+    let wide = !rocm
+        && packed_hpad(a.width) == 256
+        && a.queries >= CudaTune::at(&tree.knobs, target).wide_rows();
     let min_blocks = if rocm {
         RocmTune::at(&tree.knobs, target).waves_per_eu()
     } else {
-        let cap = packed_cuda_cap(a.width, &tree.chip);
+        let cap = packed_cuda_cap(a.width, wide, &tree.chip);
         CudaTune::at(&tree.knobs, target)
             .min_blocks()
             .map(|v| v.min(cap))
@@ -341,6 +368,7 @@ fn check_packed(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, Str
         scale: site.scale,
         rocm,
         min_blocks,
+        wide,
         x_bf16,
         y_bf16,
         strides: [qs, ks, vs],

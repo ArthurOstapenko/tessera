@@ -203,12 +203,21 @@ fn packed_gpu_parity() {
         let qkv = common::draw_scaled(vec![m, 3 * h * d], 0.5, &mut rng);
         let g_ref = fused_qkv_graph(h as u64, d as u64, c, DType::F32);
         let want = run(&g_ref, &[], 0, &[qkv.clone(), bounds.clone()]).unwrap();
-        for (dt, pins, min_cos) in [
-            (DType::F32, Pins::default(), 0.99999),
-            (DType::Bf16, bf16_pins(), 0.9999),
-        ] {
+        // Width 256 also runs the 8-warp tile here.
+        let wide = common::with_knobs(&dev, &["flash_packed_cuda:wide_rows=1"]);
+        let devs = if d == 256 {
+            vec![&dev, &wide]
+        } else {
+            vec![&dev]
+        };
+        for (dt, pins, min_cos, at) in devs.into_iter().flat_map(|dv| {
+            [
+                (DType::F32, Pins::default(), 0.99999, dv),
+                (DType::Bf16, bf16_pins(), 0.9999, dv),
+            ]
+        }) {
             let g = fused_qkv_graph(h as u64, d as u64, c, dt);
-            let plan = check_single(&g, m as u64, &dev.clone().pinned(pins), want_name);
+            let plan = check_single(&g, m as u64, &at.clone().pinned(pins), want_name);
             let x = if dt == DType::Bf16 {
                 to_bf16(&qkv)
             } else {

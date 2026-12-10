@@ -10,6 +10,7 @@ namespace {
 constexpr float FA2_NEG_INF = -1e30f;
 constexpr float FA2_MASK_CUT = -1e20f;
 constexpr float FA2_LOG2E = 1.4426950408889634f;
+constexpr float FA2_RESCALE = 8.0f;
 
 TESSERA_FN float fmax_fast(float a, float b) {
 #if defined(TESSERA_CUDA)
@@ -324,6 +325,26 @@ TESSERA_FN void fa2_stage_kv(u16 (&dk)[BK][HPAD], u16 (&dv)[BK][HPAD], const Fa2
 #endif
 }
 
+// K, V and spilled Q tiles of one block.
+template <u32 NBUF, u32 BK, u32 HPAD, u32 QW, u32 QK, u32 QL, u32 QE>
+struct alignas(16) Fa2Smem {
+    u16 k[NBUF][BK][HPAD];
+    u16 v[NBUF][BK][HPAD];
+    u32 q[QW][QK][QL][QE];
+};
+
+// The block's tile storage, static or dynamic.
+template <class S, bool DYN>
+TESSERA_FN S& fa2_smem() {
+    if constexpr (DYN) {
+        extern __shared__ __align__(16) uint4 fa2_dyn[];
+        return *reinterpret_cast<S*>(fa2_dyn);
+    } else {
+        __shared__ S st;
+        return st;
+    }
+}
+
 template <u32 HPAD, u32 WARPS, u32 BK = 64u>
 TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, const u32* bounds,
                              Fa2Out* o, float scale, u32 m, u32 heads, u32 kv_heads, u32 hd,
@@ -331,15 +352,21 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
                              u32 v_stride, u32 v_off) {
     constexpr u32 BQ = WARPS * 16u, NT = WARPS * 32u, KS = HPAD / 16u, DT = HPAD / 8u;
     constexpr u32 NP = BK / 16u, NTILES = BK / 8u;
-    constexpr u32 Q_SK = (HPAD >= 256u) ? 6u : 0u, Q_RK = KS - Q_SK;
+    constexpr u32 Q_SK = (HPAD >= 256u) ? (WARPS >= 8u ? 6u : 7u) : 0u, Q_RK = KS - Q_SK;
 #ifdef FA2_X_BF16
-    constexpr bool DBUF = (HPAD <= 80u);
+    constexpr bool DBUF = (HPAD <= 80u) || (HPAD >= 256u && WARPS >= 8u);
 #else
     constexpr bool DBUF = false;
 #endif
-    __shared__ __align__(16) u16 s_k[DBUF ? 2u : 1u][BK][HPAD], s_v[DBUF ? 2u : 1u][BK][HPAD];
-    __shared__ __align__(16) u32 s_q[Q_SK > 0u ? WARPS : 1u][Q_SK > 0u ? Q_SK : 1u]
-                                    [Q_SK > 0u ? 32u : 1u][Q_SK > 0u ? 4u : 1u];
+    // The 8-warp tile keeps its tiles in dynamic smem.
+    constexpr bool DYN = (HPAD >= 256u && WARPS >= 8u);
+    constexpr bool QS = Q_SK > 0u;
+    using Smem = Fa2Smem<DBUF ? 2u : 1u, BK, HPAD, QS ? WARPS : 1u, QS ? Q_SK : 1u, QS ? 32u : 1u,
+                         QS ? 4u : 1u>;
+    Smem& sm = fa2_smem<Smem, DYN>();
+    auto& s_k = sm.k;
+    auto& s_v = sm.v;
+    auto& s_q = sm.q;
     __shared__ u32 s_from[BQ], s_to[BQ], s_wmin[WARPS], s_wmax[WARPS], s_wtr[WARPS][4], s_meta[4];
 
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
@@ -414,7 +441,7 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
         float sc[NTILES][4] = {};
         if (warp_on) {
             u32 krow_l = (lane & 7u) + ((lane >> 4u) << 3u), kcol_off = ((lane >> 3u) & 1u) << 3u;
-            if constexpr (DBUF) {
+            if constexpr (DBUF && Q_SK == 0u) {
                 u32 b0[4], b1[4];
                 mma::ldmatrix_x4(b0, &s_k[bi][krow_l][fa2_swiz<HPAD>(krow_l, kcol_off)]);
 #pragma unroll
@@ -450,7 +477,7 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
 #pragma unroll
                     for (u32 np = 0u; np < NP; np++) {
                         u32 kr = np * 16u + krow_l, b[4];
-                        mma::ldmatrix_x4(b, &s_k[0][kr][fa2_swiz<HPAD>(kr, kcol)]);
+                        mma::ldmatrix_x4(b, &s_k[bi][kr][fa2_swiz<HPAD>(kr, kcol)]);
                         mma_packed(sc[np * 2u], qt, b);
                         mma_packed(sc[np * 2u + 1u], qt, b + 2);
                     }
@@ -491,6 +518,11 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
             rmax0 = fmax_fast(rmax0, __shfl_xor_sync(0xffffffffu, rmax0, 1)); rmax0 = fmax_fast(rmax0, __shfl_xor_sync(0xffffffffu, rmax0, 2));
             rmax1 = fmax_fast(rmax1, __shfl_xor_sync(0xffffffffu, rmax1, 1)); rmax1 = fmax_fast(rmax1, __shfl_xor_sync(0xffffffffu, rmax1, 2));
             float m_new0 = fmax_fast(m_max0, rmax0), m_new1 = fmax_fast(m_max1, rmax1);
+            if constexpr (HPAD >= 256u && WARPS >= 8u) {
+                // Keep a stale max until scores pass it by 2^8.
+                m_new0 = (m_new0 > m_max0 + FA2_RESCALE) ? m_new0 : m_max0;
+                m_new1 = (m_new1 > m_max1 + FA2_RESCALE) ? m_new1 : m_max1;
+            }
             if (__any_sync(0xffffffffu, m_new0 > m_max0)) {
                 float a0 = (m_max0 > FA2_MASK_CUT) ? exp2_fast(m_max0 - m_new0) : 0.0f;
 #pragma unroll
@@ -845,6 +877,7 @@ FA2_PACKED_DEF(fa2_packed_d80, 80u, 8u, 2u, 16u, 32u, true, 8)
 FA2_PACKED_DEF(fa2_packed_d128, 128u, 8u, 1u, 16u, 32u, true, 8)
 #if defined(TESSERA_CUDA)
 FA2_PACKED_CUDA_DEF(fa2_packed_d256, 256u, 4u, 32u)
+FA2_PACKED_CUDA_DEF(fa2_packed_d256_w8, 256u, 8u, 32u)
 #endif
 
 #undef FA2_PACKED_DEF
