@@ -4,8 +4,8 @@ use tessera_cuda_dflash::{ENTRIES as ALL, RULE};
 use tessera_gpukit::{backend::Backend, platform::Platform};
 use tessera_graph::{Act, Bf16, DType, Dim, DimExpr, DimName::*, Graph, PathSeg, TensorType};
 use tessera_interp::{Tensor as IT, run};
-use tessera_lower::form::{BF16_FORM, F32_FORM, Load, named};
-use tessera_lower::{Compute, Device, Pins, Plan, Settings, lower};
+use tessera_lower::form::{BF16_FORM, F16_FORM, F32_FORM, Load, named};
+use tessera_lower::{Compute, Device, Pins, Plan, Settings, Site, lower};
 use tessera_rules as _;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
@@ -57,7 +57,7 @@ fn rnorm(raw: &Tensor, rm: &Tensor, dl: &Tensor, nw: &Norm, d: [u64; 4]) -> Tens
 fn case_graph(idx: usize, d: DType) -> Graph {
     let (p, b, k, w, h, v, u) = (2u64, 4u64, 4u64, 16u64, 32u64, 12u64, DType::U32);
     let (pb, pn, ef) = (p * b, p * (b - 1), EntryKind::Forward);
-    let hid = if matches!(idx, 1 | 4 | 6 | 8) { h } else { w };
+    let hid = [w, h][usize::from(matches!(idx, 1 | 4 | 6 | 8 | 9))];
     let m = Model::new(vec![Dim::fixed(Vocab, v), Dim::fixed(Hidden, hid)]);
     let y = match idx {
         0 => {
@@ -88,8 +88,9 @@ fn case_graph(idx: usize, d: DType) -> Graph {
             let [bt, ca] = m.entry(ef, [pt(&[pb], u), pt(&[pn * k], u)]);
             gpred(&wt(&m, "cb", &[v, w], d), &bt, &ca, [p, b, k, w]).scale(0.75)
         }
-        6 => {
-            let [raw, rm, dl] = m.entry(ef, [pt(&[pb, h], d), pt(&[pb, 1], d), pt(&[pn, k, h], d)]);
+        6 | 9 => {
+            let [r, rm, dl] = m.entry(ef, [pt(&[pb, h], d), pt(&[pb, 1], d), pt(&[pn, k, h], d)]);
+            let raw = if idx == 9 { r.add(&rm.expand(1, h)) } else { r };
             let nw = Norm::of(wt(&m, "nw", &[h], d));
             rnorm(&raw, &rm, &dl, &nw, [p, b, k, h])
         }
@@ -140,44 +141,46 @@ fn dflash_bridge_suite() {
     let has = |p: &Plan, e: &str| p.steps.iter().any(|s| s.kernel.name() == e);
     let no_r = |p: &Plan| p.steps.iter().all(|s| s.rule != RULE);
     let nr = |g: &Graph, d: &Device| assert!(no_r(&lo(g, d)));
+    let (bf, f3, bf_f, f3_f) = (DType::Bf16, DType::F32, BF16_FORM, F32_FORM);
     let pins = |act: &'static dyn Load| Pins::all(act).activations(act).outputs(act);
-    let dev_on = |a: &str, act: &'static dyn Load| {
-        let d = Device::default().on(Platform::preset("cuda", a).unwrap());
-        d.pinned(pins(act)).with_compute(Compute::Bf16)
-    };
+    let on = |b, a| Device::default().on(Platform::preset(b, a).unwrap());
+    let db = |a, p| on("cuda", a).pinned(p).with_compute(Compute::Bf16);
+    let dev_on = |a, act| db(a, pins(act));
+    let vf = |t: &IT| t.view().to_f32().unwrap();
     let exec = |p: Plan, ws: &[IT], xs: &[IT], s: &Settings| {
         let mut r = open(p, s).unwrap();
         for (i, w) in ws.iter().enumerate() {
             r.load(i as u32, w.view()).unwrap();
         }
         let vs: Vec<_> = xs.iter().map(IT::view).collect();
-        r.run(&vs).unwrap()[0].view().to_f32().unwrap()
+        vf(&r.run(&vs).unwrap()[0])
     };
     let f1 = |t: &IT| match t.dtype() {
-        DType::Bf16 => IT::f32(t.shape.to_vec(), t.view().to_f32().unwrap()),
+        DType::Bf16 => IT::f32(t.shape.to_vec(), vf(t)),
         _ => t.clone(),
     };
     let fr = |xs: &[IT]| -> Vec<IT> { xs.iter().map(f1).collect() };
     let mut cudas = runs();
     cudas.retain(|s| s.gpu() == Some(Backend::Cuda));
-    for (dt, act, rt, ut) in [
-        (DType::F32, F32_FORM, 1e-4, 1e-5),
-        (DType::Bf16, BF16_FORM, 6e-2, 2e-2),
-    ] {
-        let (d120, d75) = (dev_on("sm_120", act), dev_on("sm_75", act));
+    let chk = |g: &Graph, e: &str, p: &Pins, (ws, xs): (&[IT], &[IT]), w: &[f32], (rt, ut)| {
+        for c in &cudas {
+            let d = Device::guess(c).pinned(p.clone());
+            let d = d.with_compute(Compute::Bf16);
+            let (fp, up) = (lo(g, &d), lo(g, &d.without(e)));
+            assert!(has(&fp, e) && !has(&up, e));
+            let (got, base) = (exec(fp, ws, xs, c), exec(up, ws, xs, c));
+            let (dr, du) = (max_abs_diff(&got, w), max_abs_diff(&got, &base));
+            let ok = got.iter().all(|v| v.is_finite()) && dr <= rt && du <= ut;
+            assert!(ok, "{e}: {dr} {du}");
+        }
+    };
+    for (dt, act, rt, ut) in [(f3, f3_f, 1e-4, 1e-5), (bf, bf_f, 6e-2, 2e-2)] {
+        let (d120, d75, p) = (dev_on("sm_120", act), dev_on("sm_75", act), pins(act));
         for (i, (wts, ins)) in case_data(dt).into_iter().enumerate() {
             let (g, e) = (case_graph(i, dt), ALL[i]);
             assert!(has(&lo(&g, &d120), e) && has(&lo(&g, &d75), e));
-            let want = run(&case_graph(i, DType::F32), &fr(&wts), 0, &fr(&ins)).unwrap();
-            for cfg in &cudas {
-                let d0 = Device::guess(cfg).pinned(pins(act));
-                let dev = d0.with_compute(Compute::Bf16);
-                let (fused, unf) = (lo(&g, &dev), lo(&g, &dev.clone().without(e)));
-                assert!(has(&fused, e) && !has(&unf, e));
-                let (got, base) = (exec(fused, &wts, &ins, cfg), exec(unf, &wts, &ins, cfg));
-                let dr = max_abs_diff(&got, want[0].floats().unwrap());
-                assert!(dr <= rt && max_abs_diff(&got, &base) <= ut, "{e}: {dr}");
-            }
+            let w = run(&case_graph(i, DType::F32), &fr(&wts), 0, &fr(&ins)).unwrap();
+            chk(&g, e, &p, (&wts, &ins), w[0].floats().unwrap(), (rt, ut));
         }
     }
     let sm75 = Platform::preset("cuda", "sm_75").unwrap();
@@ -194,10 +197,9 @@ fn dflash_bridge_suite() {
         assert!(r.map_or_else(|e| format!("{e:?}").contains(RULE), |fb| no_r(&fb)));
     }
     nr(&rms_g(254), &Device::default().on(sm75));
-    let on = |b, a| Device::default().on(Platform::preset(b, a).unwrap());
     nr(&g256, &on("metal", "applegpu_g15s"));
     nr(&g256, &on("rocm", "gfx942"));
-    let (dev, bf, f3) = (dev_on("sm_120", BF16_FORM), DType::Bf16, DType::F32);
+    let dev = dev_on("sm_120", bf_f);
     let ng = |t: &Tensor, m: Model| nr(&m.finish([(Role::Logits, t)]), &dev);
     let ex = dev.clone().with_compute(Compute::Exact);
     let _ = [7, 8].map(|i| nr(&case_graph(i, bf), &ex));
@@ -263,33 +265,45 @@ fn dflash_bridge_suite() {
     // Fused `int4_g32` `GatherDot`: selection, guards, and CUDA parity.
     let (ge, i4) = (ALL[8], named("int4_g32").unwrap());
     let i4p = |a: &'static dyn Load| pins(a).pin("head", i4);
-    for (dt, act, rt, ut) in [(f3, F32_FORM, 1e-4, 1e-5), (bf, BF16_FORM, 8e-2, 4e-2)] {
-        let (g, (wts, ins)) = (case_graph(8, dt), &case_data(dt)[8]);
+    for (dt, act, rt, ut) in [(f3, f3_f, 1e-4, 1e-5), (bf, bf_f, 8e-2, 4e-2)] {
+        let (g, p, (wts, ins)) = (case_graph(8, dt), i4p(act), &case_data(dt)[8]);
         for a in ["sm_120", "sm_121", "sm_75"] {
-            let d = on("cuda", a).pinned(i4p(act)).with_compute(Compute::Bf16);
-            let p = lo(&g, &d);
-            assert_eq!((p.steps.len(), p.steps[0].kernel.name()), (1, ge));
+            let pl = lo(&g, &db(a, p.clone()));
+            assert_eq!((pl.steps.len(), pl.steps[0].kernel.name()), (1, ge));
         }
-        let rw = wts[0].view().to_f32().unwrap();
-        let w_rt = [IT::f32(wts[0].shape.to_vec(), i4.roundtrip(&rw))];
-        let want = run(&case_graph(8, f3), &w_rt, 0, &fr(ins)).unwrap();
-        for cfg in &cudas {
-            let d = Device::guess(cfg)
-                .pinned(i4p(act))
-                .with_compute(Compute::Bf16);
-            let got = exec(lo(&g, &d), wts, ins, cfg);
-            let base = exec(lo(&g, &d.without(ge)), wts, ins, cfg);
-            assert!(got.iter().all(|v| v.is_finite()));
-            assert!(max_abs_diff(&got, want[0].floats().unwrap()) <= rt);
-            assert!(max_abs_diff(&got, &base) <= ut);
+        let w_rt = [IT::f32(wts[0].shape.to_vec(), i4.roundtrip(&vf(&wts[0])))];
+        let w = run(&case_graph(8, f3), &w_rt, 0, &fr(ins)).unwrap();
+        chk(&g, ge, &p, (wts, ins), w[0].floats().unwrap(), (rt, ut));
+    }
+    let (g8, p8) = (case_graph(8, bf), i4p(bf_f));
+    nr(&g8, &ex.pinned(p8.clone()));
+    nr(&g8, &on("metal", "applegpu_g15s").pinned(p8));
+
+    // F32 residual narrowing in `cuda_dflash_refine_norm`.
+    let rp = |a, r, o| {
+        let mut p = pins(a).outputs(o);
+        p.sites.insert(Site::Residual, r);
+        p
+    };
+    let (e, ok, (wts, ins)) = (ALL[6], rp(bf_f, f3_f, f3_f), &case_data(bf)[6]);
+    let g9 = case_graph(9, bf);
+    for a in ["sm_121", "sm_120", "sm_75"] {
+        for o in [f3_f, bf_f] {
+            let p = lo(&g9, &db(a, rp(bf_f, f3_f, o)));
+            let rn = p.steps.iter().find(|s| s.kernel.name() == e).unwrap();
+            assert!(rn.reads[0].form.name() == "f32" && !has(&p, "cuda_gated_add_norm"));
         }
     }
-    let g8 = case_graph(8, bf);
-    nr(
-        &g8,
-        &on("cuda", "sm_120")
-            .pinned(i4p(BF16_FORM))
-            .with_compute(Compute::Exact),
-    );
-    nr(&g8, &on("metal", "applegpu_g15s").pinned(i4p(BF16_FORM)));
+    nr(&g9, &db("sm_121", rp(bf_f, F16_FORM, f3_f)));
+    nr(&case_graph(9, f3), &db("sm_121", rp(f3_f, bf_f, f3_f)));
+    let (nw, r, rm, dl) = (vf(&wts[0]), vf(&ins[0]), vf(&ins[1]), vf(&ins[2]));
+    let (q, mut out) = (|v| Bf16::from(v).to_f32(), Vec::with_capacity(dl.len()));
+    for row in 0..dl.len() / 32 {
+        let rr = (row / 12) * 4 + (row / 4 % 3) + 1;
+        let (s, rb, db) = (rm[rr], rr * 32, row * 32);
+        let x: [f32; 32] = core::array::from_fn(|c| q(r[rb + c] + s) + q(s * dl[db + c]));
+        let inv = 1.0 / (x.iter().map(|v| v * v).sum::<f32>() / 32.0 + 1e-5).sqrt();
+        out.extend((0..32).map(|c| x[c] * (inv * nw[c])));
+    }
+    chk(&g9, e, &ok, (wts, ins), &out, (1e-5, 2e-2));
 }

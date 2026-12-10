@@ -82,6 +82,15 @@ TESSERA_FN float db_maybe_bf16(float x, bool round) {
     return round ? prim::round_bf16(x) : x;
 }
 
+TESSERA_FN float4 db_round4(float4 v, bool round) {
+    if (!round) {
+        return v;
+    }
+    return make_float4(
+        prim::round_bf16(v.x), prim::round_bf16(v.y),
+        prim::round_bf16(v.z), prim::round_bf16(v.w));
+}
+
 TESSERA_FN float db_dot4_nibbles(float acc, u32 packed, float sc, float4 xv) {
     float w0 = static_cast<float>(static_cast<int>(packed & 0xfu) - 8);
     float w1 = static_cast<float>(static_cast<int>((packed >> 4u) & 0xfu) - 8);
@@ -388,6 +397,7 @@ extern "C" __global__ __launch_bounds__(DB_THREADS) void cuda_dflash_refine_norm
     const bool out_bf16 = (flags & 16u) != 0u;
     const bool mul_bf16 = (flags & 32u) != 0u;
     const bool add_bf16 = (flags & 64u) != 0u;
+    const bool raw_sl_bf16 = (flags & 128u) != 0u;
 
     const float s = db_ld1(rms, static_cast<u64>(raw_row), rms_bf16);
     const u64 raw_base = static_cast<u64>(raw_row) * static_cast<u64>(hidden);
@@ -396,14 +406,14 @@ extern "C" __global__ __launch_bounds__(DB_THREADS) void cuda_dflash_refine_norm
     __shared__ float smem[DB_WARPS];
     float sq = 0.0f;
     for (u32 c = tid * 4u; c < hidden; c += DB_THREADS * 4u) {
-        float4 rv = db_ld4(raw, raw_base + c, raw_bf16);
+        float4 rv = db_round4(db_ld4(raw, raw_base + c, raw_bf16), raw_sl_bf16);
         float4 dv = db_ld4(delta, row_base + c, delta_bf16);
         float4 xv = db_mul_add(rv, dv, s, mul_bf16, add_bf16);
         sq = fmaf(xv.x, xv.x, fmaf(xv.y, xv.y, fmaf(xv.z, xv.z, fmaf(xv.w, xv.w, sq))));
     }
     const float inv = rsqrtf(db_block_sum(sq, smem) / static_cast<float>(hidden) + eps);
     for (u32 c = tid * 4u; c < hidden; c += DB_THREADS * 4u) {
-        float4 rv = db_ld4(raw, raw_base + c, raw_bf16);
+        float4 rv = db_round4(db_ld4(raw, raw_base + c, raw_bf16), raw_sl_bf16);
         float4 dv = db_ld4(delta, row_base + c, delta_bf16);
         float4 xv = db_mul_add(rv, dv, s, mul_bf16, add_bf16);
         float4 wv = db_ld4(norm_w, static_cast<u64>(c), w_bf16);

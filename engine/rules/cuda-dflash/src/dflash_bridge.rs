@@ -268,8 +268,17 @@ pub(crate) fn match_join1(tree: &Tree, at: T) -> Option<(T, T, usize, usize, usi
     Some((a, b, n.shape[0], n.shape[1], n.shape[2]))
 }
 
+fn form_ok(src: &dyn Stored, dst: &dyn Stored, allow_narrow: bool) -> bool {
+    src.name() == dst.name() || (allow_narrow && src.name() == "f32" && dst.name() == "bf16")
+}
+
 /// Matches `reshape([P,B,W]).slice(1, start, B-1)`.
-fn match_slice_b(tree: &Tree, t: T, want_start: usize) -> Option<(T, usize, usize, usize)> {
+fn match_slice_b(
+    tree: &Tree,
+    t: T,
+    want_start: usize,
+    allow_narrow: bool,
+) -> Option<(T, [usize; 3], bool)> {
     let sl_t = peel_reshapes(tree, t);
     if tree.root(sl_t) {
         return None;
@@ -282,7 +291,8 @@ fn match_slice_b(tree: &Tree, t: T, want_start: usize) -> Option<(T, usize, usiz
         return None;
     }
     let inner = sl.args[0];
-    if tree.node(inner).form.name() != sl.form.name()
+    let in_form = tree.node(inner).form;
+    if !form_ok(in_form, sl.form, allow_narrow)
         || tree.node(inner).shape.len() != 3
         || !all_fixed(tree, inner)
     {
@@ -296,11 +306,12 @@ fn match_slice_b(tree: &Tree, t: T, want_start: usize) -> Option<(T, usize, usiz
     }
     let src = peel_reshapes(tree, inner);
     let total = picks.checked_mul(block)?.checked_mul(width)?;
-    (tree.elements(src) == total).then_some((src, picks, block, width))
+    let narrowed = in_form.name() == "f32" && sl.form.name() == "bf16";
+    (tree.elements(src) == total).then_some((src, [picks, block, width], narrowed))
 }
 
 /// Matches `slice(1, 1, B-1)` followed by `expand(1, k)`.
-fn match_tail_k(tree: &Tree, t: T) -> Option<(T, usize, usize, usize, usize)> {
+fn match_tail_k(tree: &Tree, t: T, allow_narrow: bool) -> Option<(T, [usize; 4], bool)> {
     let exp_t = peel_reshapes(tree, t);
     if tree.root(exp_t) {
         return None;
@@ -316,9 +327,9 @@ fn match_tail_k(tree: &Tree, t: T) -> Option<(T, usize, usize, usize, usize)> {
     if tree.node(inner).form.name() != exp.form.name() {
         return None;
     }
-    let (src, picks, block, width) = match_slice_b(tree, inner, 1)?;
+    let (src, [picks, block, width], narrowed) = match_slice_b(tree, inner, 1, allow_narrow)?;
     let pn = picks.checked_mul(block - 1)?;
-    (k > 0 && exp.shape == [pn, k, width]).then_some((src, picks, block, k, width))
+    (k > 0 && exp.shape == [pn, k, width]).then_some((src, [picks, block, k, width], narrowed))
 }
 
 fn match_gather(tree: &Tree, t: T, allow_int4: bool) -> Option<(T, T, usize, usize)> {
@@ -549,11 +560,12 @@ fn match_gate(tree: &Tree, at: T) -> Option<Matched> {
             continue;
         };
         let bias_f = form_bf16(plain(tree.node(bias).form))?;
-        if let Some((v, vp, vb, vw)) = match_slice_b(tree, v_t, 0) {
+        if let Some((v, [vp, vb, vw], _)) = match_slice_b(tree, v_t, 0, false) {
             for (q_sl, s_sl) in [(x0, x1), (x1, x0)] {
-                let (Some((q, qp, qb, qw)), Some((s, sp, sb, sw))) =
-                    (match_slice_b(tree, q_sl, 1), match_slice_b(tree, s_sl, 0))
-                else {
+                let (Some((q, [qp, qb, qw], _)), Some((s, [sp, sb, sw], _))) = (
+                    match_slice_b(tree, q_sl, 1, false),
+                    match_slice_b(tree, s_sl, 0, false),
+                ) else {
                     continue;
                 };
                 if br != qw || (qp, qb, qw) != (vp, vb, vw) || (sp, sb, sw) != (vp, vb, vw) {
@@ -579,7 +591,7 @@ fn match_gate(tree: &Tree, at: T) -> Option<Matched> {
             }
         }
         for (q_tk, s) in [(x0, x1), (x1, x0)] {
-            let Some((q, picks, block, k, rank)) = match_tail_k(tree, q_tk) else {
+            let Some((q, [picks, block, k, rank], _)) = match_tail_k(tree, q_tk, false) else {
                 continue;
             };
             let pb = picks.checked_mul(block)?;
@@ -668,7 +680,7 @@ fn match_bridge_out(tree: &Tree, at: T) -> Option<Matched> {
         return None;
     };
     for (raw_sl, prod_t) in [(x0, x1), (x1, x0)] {
-        let Some((raw_b, rp, rb, rh)) = match_slice_b(tree, raw_sl, 1) else {
+        let Some((raw_b, [rp, rb, rh], _)) = match_slice_b(tree, raw_sl, 1, false) else {
             continue;
         };
         if raw_b != raw || (rp, rb, rh) != (picks, block, hidden) {
@@ -679,7 +691,7 @@ fn match_bridge_out(tree: &Tree, at: T) -> Option<Matched> {
         else {
             continue;
         };
-        let Some((rms, sp, sb, sw)) = match_slice_b(tree, rms_in, 1) else {
+        let Some((rms, [sp, sb, sw], _)) = match_slice_b(tree, rms_in, 1, false) else {
             continue;
         };
         if (sp, sb, sw) != (picks, block, 1) {
@@ -790,7 +802,8 @@ fn match_refine_norm(tree: &Tree, at: T) -> Option<Matched> {
     let add = tree.node(add_t);
     let [x0, x1] = add.args[..] else { return None };
     for (raw_tk, prod_t) in [(x0, x1), (x1, x0)] {
-        let Some((raw, picks, block, k, hidden)) = match_tail_k(tree, raw_tk) else {
+        let Some((raw, [picks, block, k, hidden], raw_sl_bf16)) = match_tail_k(tree, raw_tk, true)
+        else {
             continue;
         };
         if tree.node(norm_w).shape.as_slice() != [hidden] {
@@ -805,7 +818,7 @@ fn match_refine_norm(tree: &Tree, at: T) -> Option<Matched> {
         else {
             continue;
         };
-        let Some((rms, sp, sb, sk, sw)) = match_tail_k(tree, rms_in) else {
+        let Some((rms, [sp, sb, sk, sw], _)) = match_tail_k(tree, rms_in, false) else {
             continue;
         };
         if (sp, sb, sk, sw) != (picks, block, k, 1) {
@@ -819,6 +832,7 @@ fn match_refine_norm(tree: &Tree, at: T) -> Option<Matched> {
             form_bf16(writable(n.form))?,
             form_bf16(prod_form)?,
             form_bf16(add.form)?,
+            raw_sl_bf16,
         ]);
         let d = [picks, block, k, hidden, 0];
         let reads = vec![raw, rms, delta, norm_w];
