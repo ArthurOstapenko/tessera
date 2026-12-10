@@ -493,7 +493,11 @@ static __device__ __forceinline__ void dec_store4(void* dst, u64 off, const floa
 static __device__ __noinline__ void dec_fixed_mix_reduce(
     const void* pick_buf, const void* wts, float* out, u32 out_dim, u32 k_top, u32 flags,
     u32 ob, u32 tok, u32 lane) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("fence.acquire.gpu;" ::: "memory");
+#else
+    asm volatile("fence.acq_rel.gpu;" ::: "memory");
+#endif
     u32 base = (ob << 7u) + (lane << 2u), base_rid = tok * k_top;
     bool w_bf16 = (flags & DEC_W_BF16) != 0u, y_bf16 = (flags & DEC_DOWN_Y_BF16) != 0u;
     float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
