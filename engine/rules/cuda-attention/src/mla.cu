@@ -730,20 +730,23 @@ extern "C" __global__ __launch_bounds__(MLA_REDUCE_THREADS, MLA_REDUCE_MIN_BLOCK
     const float* part, mma::y_t* out, u32 lists, u32 splits, u32 out_w) {
     u32 list = blockIdx.x, tid = threadIdx.x, stride = out_w + 4u;
     if (list >= lists) return;
-    __shared__ float s_m[32], s_l[32], s_w[32], s_inv;
+    __shared__ float s_w[32], s_inv;
     const float* base = part + u64(list) * splits * stride;
-    if (tid < splits) { s_m[tid] = base[u64(tid) * stride + out_w]; s_l[tid] = base[u64(tid) * stride + out_w + 1u]; }
-    prim::block_sync();
-    if (tid == 0u) {
-        float best = attn_neg_inf(), denom = 0.0f;
-        MLA_SPLIT_LOOP
-        for (u32 s = 0u; s < splits; s++) if (s_l[s] > 0.0f && s_m[s] > best) best = s_m[s];
-        MLA_SPLIT_LOOP
-        for (u32 s = 0u; s < splits; s++) {
-            float w = (s_l[s] > 0.0f) ? __expf(s_m[s] - best) : 0.0f;
-            s_w[s] = w; denom += s_l[s] * w;
-        }
-        s_inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    if (tid < 32u) {
+        float2 ml = (tid < splits)
+            ? *reinterpret_cast<const float2*>(base + u64(tid) * stride + out_w)
+            : make_float2(attn_neg_inf(), 0.0f);
+        float best = (ml.y > 0.0f) ? ml.x : attn_neg_inf();
+#pragma unroll
+        for (u32 off = 16u; off > 0u; off >>= 1u)
+            best = fmaxf(best, __shfl_xor_sync(0xFFFFFFFFu, best, off));
+        float w = (ml.y > 0.0f) ? __expf(ml.x - best) : 0.0f;
+        if (tid < splits) s_w[tid] = w;
+        float denom = ml.y * w;
+#pragma unroll
+        for (u32 off = 16u; off > 0u; off >>= 1u)
+            denom += __shfl_xor_sync(0xFFFFFFFFu, denom, off);
+        if (tid == 0u) s_inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
     }
     prim::block_sync();
     for (u32 t4 = tid; t4 < (out_w >> 2u); t4 += blockDim.x) {
