@@ -11,30 +11,17 @@ use tessera_graph::{DType, Graph, TensorType};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, FP8_FORM};
 use tessera_lower::{Compute, Device, Pins, kept, lower};
-use tessera_rule_cases::testing::reverse_pages;
 use tessera_run::{open, overrides::entry};
-use tessera_testkit::graphs::{QsaIndex, qsa_index};
+use tessera_testkit::graphs::qsa_index;
 use tessera_testkit::{Noise, fill};
 
 const H: DimName = DimName::named("IndexHeads");
 const D: DimName = DimName::named("IndexDim");
 
 fn ragged_qsa(seqs: u64, ctx: u64, rows: u64, budget: u32, block_cache: bool) -> Graph {
-    qsa_index(&QsaIndex {
-        seqs,
-        context: ctx,
-        max_rows: Some(rows),
-        row_scale: 1,
-        heads: 4,
-        dim: 128,
-        compress: 4,
-        budget,
-        rotary: 64,
-        theta: 10_000.0,
-        eps: 1e-6,
-        mrope: None,
-        block_cache,
-    })
+    let mut spec = common::qsa(seqs, ctx, Some(rows), [4, budget, 64]);
+    spec.block_cache = block_cache;
+    qsa_index(&spec)
 }
 
 const V2: &str = "tessera_qsa_batch_v2";
@@ -83,12 +70,9 @@ fn qsa_tc_selection() {
 
 #[test]
 fn qsa_tc_parity() {
-    let (sz, g, mut n) = (
-        [(Seqs, 2), (Context, 64), (Rows, 32)],
-        ragged_qsa(2, 64, 32, 12, false),
-        Noise(919),
-    );
-    let w = fill(&g, &TensorType::new([D], DType::F32), &sz, &mut n).unwrap();
+    let sz = [(Seqs, 2), (Context, 64), (Rows, 32)];
+    let (g, mut n) = (ragged_qsa(2, 64, 32, 12, false), Noise(919));
+    let w = [fill(&g, &TensorType::new([D], DType::F32), &sz, &mut n).unwrap()];
     let mk = |p0: usize, n: &mut Noise| {
         let ps: Vec<_> = (p0..p0 + 16)
             .flat_map(|p| [(0u32, p as u32), (1, p as u32)])
@@ -109,12 +93,7 @@ fn qsa_tc_parity() {
         }
         let mut de = Device::guess(&cfg).pinned(pins.clone());
         de.kept = &kept::PAGED16;
-        let open_run = |d: &Device| {
-            let mut r = open(lower(&g, 0, &sz, d).unwrap(), &cfg).unwrap();
-            reverse_pages(r.as_mut()).unwrap();
-            r.load(0, w.view()).unwrap();
-            r
-        };
+        let open_run = |d: &Device| common::opened(lower(&g, 0, &sz, d).unwrap(), &cfg, &w);
         let (mut re, mut rt) = (
             open_run(&de),
             open_run(&de.clone().with_compute(Compute::Bf16)),

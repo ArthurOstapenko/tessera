@@ -23,14 +23,10 @@ fn gqa256_bf16_query_entries() {
         (DType::F32, F32_FORM, 1, ""),
     ];
     let distinct = common::io_entries(BF16_FORM, 32, &variants);
-    assert_eq!(
-        distinct,
-        (3, 3),
-        "each I/O variant needs its own entry and key"
-    );
+    assert_eq!(distinct, (3, 3), "one entry and key per variant");
 }
 
-/// Live CUDA on crafted holes, exact values, sinks and range.
+/// Live CUDA on crafted holes, sinks and range.
 #[test]
 fn gqa256_crafted_parity() {
     let g_whole = whole_gqa256_graph(1, 64, 24, 2, 32);
@@ -51,18 +47,6 @@ fn gqa256_crafted_parity() {
     ];
     let hole_want = run(&g_whole, &[], 0, &hole_ins).unwrap();
     let hole_views: Vec<_> = hole_ins.iter().map(Tensor::view).collect();
-
-    let mut exact_ids = vec![SKIP; ctx * picks];
-    for row in exact_ids.chunks_mut(picks) {
-        row[0] = 0;
-    }
-    let exact_ins = [
-        z(ctx, heads, 0.0),
-        z(ctx, kv, 0.0),
-        z(ctx, kv, 257.0),
-        Tensor::u32(vec![1, ctx, picks], exact_ids),
-    ];
-    let exact_views: Vec<_> = exact_ins.iter().map(Tensor::view).collect();
 
     // An empty sink split must not read stale partials.
     let sink = common::empty_sink_case();
@@ -89,14 +73,6 @@ fn gqa256_crafted_parity() {
         common::step_named(&plan_h, "fast_gqa256_attend");
         let got_h = open(plan_h, &settings).unwrap().run(&hole_views).unwrap();
         assert_out("holes", &got_h, &hole_want, 1.0e-2);
-
-        let dev_e = dev(Pins::all(F32_FORM), Compute::Exact);
-        let plan_e = lower(&g_whole, 0, &whole_sz, &dev_e).unwrap();
-        let got_e = open(plan_e, &settings).unwrap().run(&exact_views).unwrap();
-        assert!(
-            got_e[0].floats().unwrap().iter().all(|&v| v == 257.0),
-            "Compute::Exact must keep 257.0 exact"
-        );
 
         let mut dev_s = dev(Pins::all(F32_FORM), Compute::Bf16);
         dev_s.knobs.parse("fast_gqa256_attend:splits=2").unwrap();

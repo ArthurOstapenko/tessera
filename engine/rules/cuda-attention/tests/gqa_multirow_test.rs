@@ -3,15 +3,16 @@
 use tessera_attention as _;
 use tessera_cuda_attention as _;
 
+mod common;
+
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored};
-use tessera_lower::{Compute, Device, Pins, Settings, Source, Step, lower};
+use tessera_lower::{Compute, Device, Pins, Settings, lower};
 use tessera_run::{Run, open};
-use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::Model;
 
@@ -58,9 +59,7 @@ fn cuda_live() -> Option<(Settings, Platform)> {
     if picked() != Some(Backend::Cuda) {
         return None;
     }
-    let settings = runs()
-        .into_iter()
-        .find(|s| s.gpu() == Some(Backend::Cuda))?;
+    let settings = common::cuda_runs().into_iter().next()?;
     let probe = lower(
         &gqa_graph(1, 64, 8, 16, 4, Mask::Causal),
         0,
@@ -71,16 +70,6 @@ fn cuda_live() -> Option<(Settings, Platform)> {
     let platform = open(probe, &settings).unwrap().platform();
     platform.fp16_tile()?;
     Some((settings, platform))
-}
-
-fn fixed_entries(steps: &[Step]) -> Vec<&'static str> {
-    steps
-        .iter()
-        .filter_map(|s| match s.kernel.source() {
-            Source::Fixed { entry, .. } => Some(entry),
-            Source::Made(_) => None,
-        })
-        .collect()
 }
 
 /// Opens `g` live after a check that it picks `want_entry`.
@@ -95,15 +84,11 @@ fn opened(
         .on(platform.clone())
         .with_compute(Compute::Bf16)
         .pinned(pins);
-    dev.knobs
-        .parse(&format!("fast_gqa_attend:splits={splits}"))
-        .unwrap();
+    let spec = format!("fast_gqa_attend:splits={splits}");
+    dev.knobs.parse(&spec).unwrap();
     let plan = lower(g, 0, sizes, &dev).unwrap();
-    let entries = fixed_entries(&plan.steps);
-    assert!(
-        entries.contains(&want_entry),
-        "expected {want_entry} in {entries:?} (splits={splits})"
-    );
+    let entry = common::find_entry(&plan, "fast_gqa_attend").0;
+    assert_eq!(entry, want_entry, "splits={splits}");
     open(plan, settings).unwrap()
 }
 
@@ -150,18 +135,11 @@ fn gqa_multirow_parity() {
     let Some(live) = cuda_live() else {
         return;
     };
-    let (seqs, ctx, rows, heads, kv_heads) = (2usize, 256usize, 8usize, 32usize, 8usize);
+    let (rows, heads, kv_heads) = (8usize, 32usize, 8usize);
     let mut rng = Noise(98765);
 
     for (mask, bidir_block) in [(Mask::Back(63), true), (Mask::Causal, false)] {
-        let g = gqa_graph(
-            seqs as u64,
-            ctx as u64,
-            16,
-            heads as u64,
-            kv_heads as u64,
-            mask,
-        );
+        let g = gqa_graph(2, 256, 16, heads as u64, kv_heads as u64, mask);
         for (kv_form, io_bf16, want_entry) in [
             (BF16_FORM, false, "tessera_gqa_attend_bf16"),
             (BF16_FORM, true, "tessera_gqa_attend_bf16"),
@@ -174,7 +152,7 @@ fn gqa_multirow_parity() {
                 } else {
                     Pins::default().kept(kv_form)
                 };
-                let sizes = [(Context, ctx as u64), (Rows, rows as u64)];
+                let sizes = [(Context, 256), (Rows, rows as u64)];
                 let mut runner = opened(&live, &g, &sizes, pins, (splits, want_entry));
                 let mut store = Store::default();
                 let q_form: &dyn Stored = if io_bf16 { BF16_FORM } else { F32_FORM };
@@ -207,7 +185,6 @@ fn gqa_multirow_mixed_slots() {
     let Some(live) = cuda_live() else {
         return;
     };
-    let (seqs, ctx) = (2usize, 256usize);
     let mut rng = Noise(24680);
 
     for (heads, kv_heads, slots) in [
@@ -215,20 +192,13 @@ fn gqa_multirow_mixed_slots() {
         (32, 4, vec![0, 1, 1, 0, 1]),
     ] {
         let rows = slots.len();
-        let g = gqa_graph(
-            seqs as u64,
-            ctx as u64,
-            16,
-            heads as u64,
-            kv_heads as u64,
-            Mask::Causal,
-        );
+        let g = gqa_graph(2, 256, 16, heads as u64, kv_heads as u64, Mask::Causal);
         for (kv_form, want_entry) in [
             (BF16_FORM, "tessera_gqa_attend_bf16"),
             (FP8_FORM, "tessera_gqa_attend_fp8"),
         ] {
             for splits in [1usize, 4usize, 64usize] {
-                let sizes = [(Context, ctx as u64), (Rows, rows as u64)];
+                let sizes = [(Context, 256), (Rows, rows as u64)];
                 let pins = Pins::default().kept(kv_form);
                 let mut runner = opened(&live, &g, &sizes, pins, (splits, want_entry));
                 let mut store = Store::default();

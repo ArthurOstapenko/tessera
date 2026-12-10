@@ -8,6 +8,9 @@ use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Role, Ten
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::Load;
 use tessera_lower::{Compute, Device, Limits, Pins, Plan, Settings, Source, lower};
+use tessera_rule_cases::testing::reverse_pages;
+use tessera_run::{Run, open};
+use tessera_testkit::graphs::QsaIndex;
 
 pub const SKIP: u32 = u32::MAX;
 pub const SCALE: f32 = 1.0 / 16.0;
@@ -264,6 +267,35 @@ pub fn cuda_runs() -> Vec<Settings> {
     out
 }
 
+/// A QSA graph with `[compress, budget, rotary]` and theta `1e4`.
+pub fn qsa(seqs: u64, ctx: u64, rows: Option<u64>, [c, b, r]: [u32; 3]) -> QsaIndex {
+    QsaIndex {
+        seqs,
+        context: ctx,
+        max_rows: rows,
+        row_scale: 1,
+        heads: 4,
+        dim: 128,
+        compress: c,
+        budget: b,
+        rotary: r,
+        theta: 1e4,
+        eps: 1e-6,
+        mrope: None,
+        block_cache: false,
+    }
+}
+
+/// Opens `plan` with reversed page tables and `w` loaded.
+pub fn opened(plan: Plan, settings: &Settings, w: &[Tensor]) -> Box<dyn Run> {
+    let mut runner = open(plan, settings).unwrap();
+    reverse_pages(runner.as_mut()).unwrap();
+    for (i, t) in w.iter().enumerate() {
+        runner.load(i as u32, t.view()).unwrap();
+    }
+    runner
+}
+
 pub fn step_named<'a>(p: &'a Plan, name: &str) -> &'a tessera_lower::Step {
     p.steps.iter().find(|s| s.kernel.name() == name).unwrap()
 }
@@ -288,9 +320,8 @@ pub fn io_entries(kv: &'static dyn Load, picks: u64, variants: &[IoVariant]) -> 
         (g.entries[0].inputs[0].ty.dtype, g.nodes[0].ty.dtype) = (q_dt, q_dt);
         let pins = Pins::default().kept(kv).outputs(y_form);
         let mut dev = cuda_dev("sm_121", Compute::Bf16).pinned(pins);
-        dev.knobs
-            .parse(&format!("fast_gqa256_attend:splits={splits}"))
-            .unwrap();
+        let spec = format!("fast_gqa256_attend:splits={splits}");
+        dev.knobs.parse(&spec).unwrap();
         let plan = lower(&g, 0, &[(Seqs, 1), (Context, 64), (Rows, 4)], &dev).unwrap();
         let (entry, key) = find_entry(&plan, "fast_gqa256_attend");
         assert_eq!(

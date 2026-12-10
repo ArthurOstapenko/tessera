@@ -166,9 +166,8 @@ fn delta_dec_lowering() {
     assert_eq!(entry_of(&low(&g8, &[(Rows, 2)], &dev), 0), V4);
 
     let mut off = dev.clone();
-    off.knobs
-        .parse("cuda_delta_dec_fast:dec_max_rows=0")
-        .unwrap();
+    let spec = "cuda_delta_dec_fast:dec_max_rows=0";
+    off.knobs.parse(spec).unwrap();
     assert_ne!(kname(&g_prod, 6, &off), "cuda_delta_dec_fast");
 
     // BF16 and mixed I/O lower to cuda_delta_dec128_v4_bf16.
@@ -285,12 +284,8 @@ fn delta_dec_parity() {
         let st = dims[0] * dims[3];
         for (dr, sr) in [(0, 0), (1, 2)] {
             let (g, w) = (got_o.floats().unwrap(), want_v.floats().unwrap());
-            check_slice(
-                &g[sr * st..(sr + 1) * st],
-                &w[dr * st..(dr + 1) * st],
-                lim,
-                "oor",
-            );
+            let (g, w) = (&g[sr * st..(sr + 1) * st], &w[dr * st..(dr + 1) * st]);
+            check_slice(g, w, lim, "oor");
         }
 
         // Pre-dot Q scaling avoids overflow and handles u32::MAX pos.

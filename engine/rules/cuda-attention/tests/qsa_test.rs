@@ -5,14 +5,12 @@ use tessera_cuda_attention as _;
 
 mod common;
 
-use common::cuda_runs;
+use common::{cuda_runs, opened, qsa};
 use tessera_graph::DimName::{self, Context, Rows, Seqs};
 use tessera_graph::{Graph, QsaMrope};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
 use tessera_lower::{Device, Pins, Plan, Settings, kept, lower};
-use tessera_rule_cases::testing::reverse_pages;
-use tessera_run::{Run, open};
 use tessera_testkit::graphs::{QsaIndex, qsa_index};
 use tessera_testkit::{Noise, fill};
 
@@ -21,37 +19,8 @@ const QWEN4: QsaMrope = QsaMrope {
     interleaved: true,
 };
 
-/// A QSA graph with `[compress, budget, rotary]` and theta `1e4`.
-fn qsa(seqs: u64, ctx: u64, rows: Option<u64>, [c, b, r]: [u32; 3]) -> QsaIndex {
-    QsaIndex {
-        seqs,
-        context: ctx,
-        max_rows: rows,
-        row_scale: 1,
-        heads: 4,
-        dim: 128,
-        compress: c,
-        budget: b,
-        rotary: r,
-        theta: 1e4,
-        eps: 1e-6,
-        mrope: None,
-        block_cache: false,
-    }
-}
-
 fn ids(got: &[Tensor]) -> Vec<usize> {
     got[0].indices().unwrap()
-}
-
-/// Opens `plan` with reversed page tables and `w` loaded.
-fn opened(plan: Plan, settings: &Settings, w: &[Tensor]) -> Box<dyn Run> {
-    let mut runner = open(plan, settings).unwrap();
-    reverse_pages(runner.as_mut()).unwrap();
-    for (i, t) in w.iter().enumerate() {
-        runner.load(i as u32, t.view()).unwrap();
-    }
-    runner
 }
 
 /// Fast and portable-parent ids for `feeds`, and the fast plan.
@@ -369,10 +338,8 @@ fn fast_qsa_whole_edges() {
             let sizes = [(Seqs, c.spec.seqs), (Context, c.spec.context)];
             let w = std::slice::from_ref(&c.k_norm);
             let (plan, got, got_p) = fast_and_parent(&settings, &g, &sizes, w, &c.feeds);
-            let picked = plan
-                .steps
-                .iter()
-                .any(|s| s.kernel.name() == "fast_qsa_keys");
+            let keys = |s: &tessera_lower::Step| s.kernel.name() == "fast_qsa_keys";
+            let picked = plan.steps.iter().any(keys);
             assert_eq!(picked, c.fast, "{}: fast_qsa pick", c.label);
             assert_eq!(got, got_p, "{}: parent CUDA", c.label);
             match &c.want {

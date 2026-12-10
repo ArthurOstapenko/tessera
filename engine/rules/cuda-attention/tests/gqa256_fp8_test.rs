@@ -32,9 +32,8 @@ fn fp8_dev(settings: &Settings, pins: Pins, splits: Option<usize>) -> Device {
         .pinned(pins)
         .with_compute(Compute::Bf16);
     if let Some(sp) = splits {
-        dev.knobs
-            .parse(&format!("fast_gqa256_attend:splits={sp}"))
-            .unwrap();
+        let spec = format!("fast_gqa256_attend:splits={sp}");
+        dev.knobs.parse(&spec).unwrap();
     }
     dev
 }
@@ -86,11 +85,8 @@ fn gqa256_fp8_io_variants() {
                 ids[r * picks + i] = ((i * 5 + r) % (r + 1)) as u32;
             }
         }
-        let (_, q_bf16) = x_pair_of(
-            vec![rows, 24, 256],
-            qkv_t[0].floats().unwrap().to_vec(),
-            true,
-        );
+        let q_vals = qkv_t[0].floats().unwrap().to_vec();
+        let (_, q_bf16) = x_pair_of(vec![rows, 24, 256], q_vals, true);
         let feeds = pack_feeds(qkv_t, ids, vec![0; rows], (0..rows as u32).collect(), picks);
         let want = run_kept(&g_ref, &[], &mut Store::default(), 0, &feeds).unwrap();
         let expected = want[0].floats().unwrap();
@@ -104,11 +100,8 @@ fn gqa256_fp8_io_variants() {
                 let mut g = g_ref.clone();
                 (g.entries[0].inputs[0].ty.dtype, g.nodes[0].ty.dtype) = (q_dt, q_dt);
                 let bf16_q = q_dt == DType::Bf16;
-                let dev = fp8_dev(
-                    &settings,
-                    Pins::default().kept(kv_form).outputs(y_form),
-                    Some(splits),
-                );
+                let pins = Pins::default().kept(kv_form).outputs(y_form);
+                let dev = fp8_dev(&settings, pins, Some(splits));
                 let plan = lower(&g, 0, &sizes, &dev).unwrap();
                 assert_eq!(find_entry(&plan, "fast_gqa256_attend").0, want_entry);
                 let views = if bf16_q { &views_bf16 } else { &views_f32 };
@@ -132,19 +125,14 @@ fn snap_fp8(t: Tensor) -> Tensor {
 fn snap_nvfp4(t: Tensor) -> Tensor {
     // Exact E2M1 * 0.5 grid for lossless NVFP4 parity.
     const GRID: [f32; 8] = [0.0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0];
-    let mut vals: Vec<f32> = t
-        .floats()
-        .unwrap()
-        .iter()
-        .map(|&x| {
-            let ax = x.abs();
-            let best = *GRID
-                .iter()
-                .min_by(|a, b| (ax - **a).abs().total_cmp(&(ax - **b).abs()))
-                .unwrap();
-            best.copysign(x)
-        })
-        .collect();
+    let near = |x: f32| {
+        let d = |g: &&f32| (x.abs() - **g).abs();
+        GRID.iter()
+            .min_by(|a, b| d(a).total_cmp(&d(b)))
+            .unwrap()
+            .copysign(x)
+    };
+    let mut vals: Vec<f32> = t.floats().unwrap().iter().map(|&x| near(x)).collect();
     for blk in vals.as_chunks_mut::<16>().0 {
         blk[0] = 3.0f32.copysign(if blk[0] == 0.0 { 1.0 } else { blk[0] });
     }
@@ -164,14 +152,10 @@ fn gqa256_fp8_picks_holes() {
         (NVFP4_FORM, snap_nvfp4, 1.5e-2),
     ];
     for (kv_form, snap, tol) in forms {
-        for (picks, splits) in [
-            (1usize, 1usize),
-            (17, 1),
-            (33, 1),
-            (33, 2),
-            (65, 1),
-            (65, 3),
-        ] {
+        for (picks, splits) in [1usize, 17, 33, 33, 65, 65]
+            .into_iter()
+            .zip([1, 1, 1, 2, 1, 3])
+        {
             let (ctx, rows) = (96usize, 16usize);
             let sizes = [(Seqs, 1), (Context, ctx as u64), (Rows, rows as u64)];
             let g = ragged_graph(1, ctx as u64, rows as u64, 24, 2, picks as u64, false);
@@ -300,15 +284,9 @@ fn gqa256_fp8_range_nan() {
     let mut ids = vec![SKIP; 32];
     ids[0] = 0;
     let feeds_of = |q: Vec<f32>| {
-        let f = |shape: Vec<usize>, vals: &[f32]| Tensor::f32(shape, vals.to_vec());
-        let (k, v) = (f(vec![1, 2, 256], &k_vec), f(vec![1, 2, 256], &v_vec));
-        pack_feeds(
-            [f(vec![1, 24, 256], &q), k, v],
-            ids.clone(),
-            vec![0],
-            vec![0],
-            32,
-        )
+        let f = |h: usize, vals: &[f32]| Tensor::f32(vec![1, h, 256], vals.to_vec());
+        let qkv = [f(24, &q), f(2, &k_vec), f(2, &v_vec)];
+        pack_feeds(qkv, ids.clone(), vec![0], vec![0], 32)
     };
     let feeds_range = feeds_of(q_vec.clone());
     let exp_range = run_kept(&g, &[], &mut Store::default(), 0, &feeds_range).unwrap();
@@ -324,16 +302,9 @@ fn gqa256_fp8_range_nan() {
         for kv_form in [FP8_FORM, NVFP4_FORM] {
             let dev = fp8_dev(&settings, Pins::all(F32_FORM).kept(kv_form), None);
             let plan = lower(&g, 0, &sizes, &dev).unwrap();
-            let got_r = open(plan.clone(), &settings)
-                .unwrap()
-                .run(&views_range)
-                .unwrap();
-            assert_out(
-                &format!("{} extreme range", kv_form.name()),
-                &got_r,
-                &exp_range,
-                1.0e-2,
-            );
+            let got_r = open(plan.clone(), &settings).unwrap().run(&views_range);
+            let label = format!("{} extreme range", kv_form.name());
+            assert_out(&label, &got_r.unwrap(), &exp_range, 1.0e-2);
             let got_n = open(plan, &settings).unwrap().run(&views_nan).unwrap();
             let out = got_n[0].floats().unwrap();
             assert!(out[5 * 256..6 * 256].iter().all(|v| v.is_nan()));
@@ -391,13 +362,8 @@ fn gqa256_fp8_layouts_host() {
             }
             let z1 = |h, val| Tensor::f32(vec![1, h, 256], vec![val; h * 256]);
             let one_step = |k: f32, v: f32, ids: Vec<u32>, pos: u32| {
-                pack_feeds(
-                    [z1(24, 1.0), z1(2, k), z1(2, v)],
-                    ids,
-                    vec![0],
-                    vec![pos],
-                    32,
-                )
+                let qkv = [z1(24, 1.0), z1(2, k), z1(2, v)];
+                pack_feeds(qkv, ids, vec![0], vec![pos], 32)
             };
             // Populate VRAM page 0 with poisoned K and V.
             upload_pages(runner.as_mut(), &plan, &[0, 1]);
@@ -443,17 +409,17 @@ fn gqa256_fp8_accum() {
     }
     let mut ids = vec![SKIP; 64];
     (ids[0], ids[32], ids[33]) = (0, 0, 1);
-    let feeds_c = pack_feeds(
-        [
-            Tensor::f32(vec![2, 24, 256], vec![16.0; 2 * 24 * 256]),
-            Tensor::f32(vec![2, 2, 256], k_c),
-            Tensor::f32(vec![2, 2, 256], v_c),
-        ],
-        ids.clone(),
-        vec![0, 0],
-        vec![0, 1],
-        32,
-    );
+    let two_rows = |q, k, v, ids, picks| {
+        let t = |h: usize, x| Tensor::f32(vec![2, h, 256], x);
+        pack_feeds(
+            [t(24, q), t(2, k), t(2, v)],
+            ids,
+            vec![0, 0],
+            vec![0, 1],
+            picks,
+        )
+    };
+    let feeds_c = two_rows(vec![16.0; 2 * 24 * 256], k_c, v_c, ids.clone(), 32);
     let want_c = run_kept(&g_cancel, &[], &mut Store::default(), 0, &feeds_c).unwrap();
     let vc: Vec<_> = feeds_c.iter().map(Tensor::view).collect();
 
@@ -462,17 +428,7 @@ fn gqa256_fp8_accum() {
     let mut v_s = vec![0.0f32; 2 * 2 * 256];
     k_s[2 * 256..].fill(448.0);
     v_s[2 * 256..].fill(2.0);
-    let feeds_s = pack_feeds(
-        [
-            Tensor::f32(vec![2, 24, 256], vec![1.0e-6; 2 * 24 * 256]),
-            Tensor::f32(vec![2, 2, 256], k_s),
-            Tensor::f32(vec![2, 2, 256], v_s),
-        ],
-        ids,
-        vec![0, 0],
-        vec![0, 1],
-        32,
-    );
+    let feeds_s = two_rows(vec![1.0e-6; 2 * 24 * 256], k_s, v_s, ids, 32);
     let want_s = run_kept(&g_small, &[], &mut Store::default(), 0, &feeds_s).unwrap();
     let vs: Vec<_> = feeds_s.iter().map(Tensor::view).collect();
 
@@ -492,17 +448,7 @@ fn gqa256_fp8_accum() {
     let mut ids_t = vec![SKIP; 2 * picks_t];
     (ids_t[0], ids_t[picks_t]) = (0, 0);
     ids_t[picks_t + 1..2 * picks_t].fill(1);
-    let feeds_t = pack_feeds(
-        [
-            Tensor::f32(vec![2, 24, 256], q_t),
-            Tensor::f32(vec![2, 2, 256], k_t),
-            Tensor::f32(vec![2, 2, 256], v_t),
-        ],
-        ids_t,
-        vec![0, 0],
-        vec![0, 1],
-        picks_t,
-    );
+    let feeds_t = two_rows(q_t, k_t, v_t, ids_t, picks_t);
     let want_t = run_kept(&g_tail, &[], &mut Store::default(), 0, &feeds_t).unwrap();
     let vt: Vec<_> = feeds_t.iter().map(Tensor::view).collect();
 
@@ -553,12 +499,12 @@ fn gqa256_fp8_ring_wrap() {
         for settings in cuda_runs() {
             for splits in [1usize, 2] {
                 let base = fp8_dev(&settings, Pins::all(BF16_FORM).kept(kv_form), Some(splits));
-                let has_mma = kv_form.name() == "fp8"
-                    && base
-                        .platform
-                        .row
-                        .as_ref()
-                        .is_some_and(|r| r.mxfp8_tile.is_some());
+                let mx = base
+                    .platform
+                    .row
+                    .as_ref()
+                    .is_some_and(|r| r.mxfp8_tile.is_some());
+                let has_mma = kv_form.name() == "fp8" && mx;
                 for fp8_mma in [false, true] {
                     if fp8_mma && !has_mma {
                         continue;
