@@ -541,6 +541,64 @@ static __device__ __forceinline__ void mla_stage_fp8_row(
     }
     attn_cp_commit();
 }
+// Resolves 32 FP8 KV row pointers in warp 0.
+template <u32 K_DIM>
+static __device__ __forceinline__ void mla_load_fp8_ptrs(
+    const mla_args& a, const mla_stage& st, u32 row, u32 slot, u32 from, u32 to,
+    u32 p0, u32 p_end, u32 tid, u64* row_ptrs, u32* out_mask) {
+    if (tid < 32u) {
+        u32 p = p0 + tid, c = 0xFFFFFFFFu;
+        if (p < p_end) {
+            if (a.from_list == 0u) c = p;
+            else if (st.ids != nullptr) c = __ldg(st.ids + u64(row) * a.picks + p);
+            else {
+                u32 v = __ldg(a.ids + u64(row) * a.picks + p);
+                if (v >= from && v < to) c = v;
+            }
+        }
+        bool valid = c != 0xFFFFFFFFu, is_host = false;
+        const u8* ptr = valid
+            ? kv_row_ptr(a.kv, a.kv_host, st.kv, a.page_table, slot, c, a.context, a.page_shift, u64(K_DIM), is_host)
+            : static_cast<const u8*>(a.kv);
+        row_ptrs[tid] = reinterpret_cast<u64>(ptr) | (valid ? u64(is_host) : 2ull);
+        u32 m = __ballot_sync(0xFFFFFFFFu, valid);
+        if (tid == 0u) *out_mask = m;
+    }
+}
+// Stages 32 FP8 RoPE rows from pre-resolved pointers.
+template <typename SM>
+static __device__ __forceinline__ void mla_stage_fp8_rope(SM& sm, u32 b, u32 r, u32 lane_s) {
+    if (lane_s < 4u) {
+        u64 raw = sm.row_ptrs[r];
+        const u8* src = reinterpret_cast<const u8*>(raw & ~3ull) + 512u + (lane_s << 4u);
+        u8* dst = &sm.rope[b][r][lane_s << 4u];
+        if ((raw & 1ull) != 0ull) *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+        else attn_cp_async16(dst, src, ((raw & 2ull) == 0ull) ? 16u : 0u);
+    }
+    attn_cp_commit();
+}
+// Stages 32 FP8 NoPE rows from pre-resolved pointers.
+template <typename SM>
+static __device__ __forceinline__ void mla_stage_fp8_nope(SM& sm, u32 b, u32 r, u32 lane_s) {
+    u64 raw = sm.row_ptrs[r];
+    const u8* src = reinterpret_cast<const u8*>(raw & ~3ull);
+    if ((raw & 1ull) != 0ull) {
+#pragma unroll
+        for (u32 i = 0u; i < 4u; i++) {
+            u32 ch = lane_s + (i << 3u);
+            *reinterpret_cast<uint4*>(&sm.nope[b][r][(ch ^ (r & 7u)) << 4u]) =
+                *reinterpret_cast<const uint4*>(src + (ch << 4u));
+        }
+    } else {
+        u32 bytes = ((raw & 2ull) == 0ull) ? 16u : 0u;
+#pragma unroll
+        for (u32 i = 0u; i < 4u; i++) {
+            u32 ch = lane_s + (i << 3u);
+            attn_cp_async16(&sm.nope[b][r][(ch ^ (r & 7u)) << 4u], src + (ch << 4u), bytes);
+        }
+    }
+    attn_cp_commit();
+}
 template <u32 K_DIM, bool SPLIT_WL>
 static __device__ __forceinline__ void mla_mx8_load_q(
     const mla_args& a, u32 row, u32 h0, u32 wl, u32 g, u32 t, u32 lane, u32 (*qa)[4], u32* q_sa) {
