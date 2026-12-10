@@ -489,6 +489,7 @@ pub(crate) fn filed<R: Run + ?Sized>(
     let len = file.bytes();
     file.read(&mut into[..len], reads)
         .map_err(|e| Error::WeightRead(weight, e))?;
+    into[len..].fill(0);
     if rest.is_empty() {
         return Ok(true);
     }

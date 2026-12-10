@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use tessera_lower::{Loaded, Plan, Slot};
 use tessera_mem::{Buffer, View, ViewMut};
 
+mod fill;
 mod stage;
 pub use stage::check_repack_alloc;
 
@@ -97,6 +98,8 @@ pub struct Held {
     pub(crate) bound: Vec<usize>,
     /// Bumped whenever `all` allocates, replaces, or compacts a buffer.
     pub(crate) generation: u64,
+    /// Spans written in new weight arenas, by `all` index.
+    pub(crate) filling: HashMap<usize, Vec<(usize, usize)>>,
     /// True once any weight bytes have been uploaded into `all`.
     weights_loaded: bool,
 }
@@ -170,9 +173,11 @@ impl Held {
             .unwrap_or_else(|| slot.bytes())
     }
 
-    /// Marks weights loaded when `slot` targets a weight buffer.
-    pub fn mark_slot_written(&mut self, slot: Slot) {
-        self.mark_if_weight(self.bound[slot.buffer as usize]);
+    /// Notes `len` bytes written `offset` bytes into `slot`.
+    pub fn mark_slot_written(&mut self, slot: Slot, offset: usize, len: usize) {
+        let at = self.bound[slot.buffer as usize];
+        self.mark_if_weight(at);
+        self.wrote(at, slot.start() + offset, len);
     }
 
     /// Marks weights loaded when `at` belongs to a weight buffer.
@@ -188,6 +193,7 @@ impl Held {
         for (i, &(buf, start, len)) in slices.iter().enumerate() {
             let at = self.bound[buf as usize];
             self.mark_if_weight(at);
+            self.wrote(at, start, len);
             by_buf[at].push((i, start, start + len));
         }
         let mut out: Vec<Option<&mut [u8]>> = (0..slices.len()).map(|_| None).collect();
@@ -261,6 +267,7 @@ impl Held {
         assert!(ok, "upload_at past slot");
         let at = self.bound[slot.buffer as usize];
         self.mark_if_weight(at);
+        self.wrote(at, slot.start() + offset, bytes.len());
         let back = self.all[at].backing_mut();
         Ok(back.upload(slot.start() + offset, bytes)?)
     }
@@ -358,10 +365,11 @@ impl Held {
         Ok(true)
     }
 
-    /// The slot's bytes in place, when the host addresses them.
+    /// The slot's bytes in place. The caller writes every byte.
     pub fn mapped_slot(&mut self, slot: Slot) -> Option<&mut [u8]> {
         let (at, span) = (self.bound[slot.buffer as usize], self.span(slot));
         self.mark_if_weight(at);
+        self.wrote(at, slot.start(), span);
         self.all[at]
             .backing_mut()
             .mapped_mut()?
@@ -371,6 +379,7 @@ impl Held {
     pub fn view_mut(&mut self, slot: Slot) -> ViewMut<'_> {
         let at = self.bound[slot.buffer as usize];
         self.mark_if_weight(at);
+        self.wrote(at, slot.start(), slot.len * slot.form.dtype().bytes());
         self.all[at].view_mut(slot.start(), slot.form.dtype(), vec![slot.len])
     }
 
@@ -475,6 +484,7 @@ impl Held {
                 "upload_held past buffer"
             );
             self.all[p.buffer].backing_mut().upload(p.offset, bytes)?;
+            self.wrote(p.buffer, p.offset, bytes.len());
         }
         Ok(())
     }
@@ -712,6 +722,11 @@ impl Held {
         for at in &mut self.bound {
             *at = remap[*at];
         }
+        for (at, spans) in std::mem::take(&mut self.filling) {
+            if keep[at] {
+                self.filling.insert(remap[at], spans);
+            }
+        }
     }
 
     /// Held weight arena matching `zone`, `need`, and `entries`.
@@ -754,6 +769,7 @@ impl Held {
             return Ok(at);
         }
         let mut buf = alloc(zone, need, Holds::Weights)?;
+        let mut copied = Vec::new();
         for &(key, offset, bytes) in entries {
             let found = self
                 .weights
@@ -761,13 +777,16 @@ impl Held {
                 .and_then(|list| list.iter().find(|p| p.bytes == bytes))
                 .copied();
             if let Some(src) = found {
+                self.settle(src.buffer)?;
                 let avail = self.all[src.buffer].bytes().saturating_sub(src.offset);
                 let len = bytes.min(avail).min(buf.bytes().saturating_sub(offset));
                 copy_span(&self.all[src.buffer], src.offset, &mut buf, offset, len)?;
+                copied.push((offset, offset + len));
             }
         }
         let at = self.all.len();
         self.all.push(buf);
+        self.track_fill(at, copied);
         self.generation = self.generation.wrapping_add(1);
         for &(key, offset, bytes) in entries {
             let list = self.weights.entry(key).or_default();

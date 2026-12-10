@@ -547,6 +547,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         &mut self,
         sum: Option<&mut (dyn Sum + 'static)>,
     ) -> Result<(), Error> {
+        self.base.held.zero_gaps()?;
         let found = self.reload_with(sum)?;
         for reload in &found {
             kernels::log_reload(reload, &self.entries, &self.attrs);
@@ -817,7 +818,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
             "copy_from past slot"
         );
         let at = self.buffer(dst).device_ptr() + (dst.at(0) + dst_byte_off) as u64;
-        self.base.held.mark_slot_written(dst);
+        self.base.held.mark_slot_written(dst, dst_byte_off, bytes);
         self.ctx.copy_d2d(at, src_addr, bytes)?;
         if bytes > 0 && at != src_addr {
             self.fence.mark(self.ctx, self.ctx.note_queued());

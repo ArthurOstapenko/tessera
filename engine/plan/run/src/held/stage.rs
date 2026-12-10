@@ -267,6 +267,7 @@ impl Held {
         let mut replacements = Vec::new();
         if self.weights_loaded {
             for (ob, plan_packs) in pack_jobs {
+                self.settle(ob)?;
                 for (zone, compact_bytes, packed) in plan_packs {
                     let mut fresh = alloc(zone, compact_bytes, Holds::Weights)?;
                     for &(key, dst_off, bytes) in &packed {
@@ -317,6 +318,11 @@ impl Held {
                 let new_id = self.all.len();
                 self.all.push(fresh);
                 self.generation += 1;
+                let spans = packed
+                    .iter()
+                    .map(|&(_, off, len)| (off, off + len))
+                    .collect();
+                self.track_fill(new_id, spans);
                 for (key, dst_off, bytes) in packed {
                     if let Some(list) = self.weights.get_mut(&key) {
                         for p in list.iter_mut() {

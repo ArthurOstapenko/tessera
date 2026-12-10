@@ -421,6 +421,7 @@ impl Held {
             "variable-size weight buffer {at} must not be shared"
         );
         self.all[at].backing_mut().upload(0, bytes)?;
+        self.filling.remove(&at);
         let slot_bytes = self
             .weights
             .get(&(weight, None))
@@ -454,6 +455,7 @@ impl Held {
             .map_or_else(|| slot.bytes(), |p| p.bytes);
         let alloc = buf.bytes();
         let old = std::mem::replace(&mut self.all[at], buf);
+        self.filling.remove(&at);
         self.kept_spans.insert((at, 0), alloc);
         self.var_weights.insert((weight, None, slot_bytes), alloc);
         self.generation = self.generation.wrapping_add(1);
@@ -501,6 +503,7 @@ impl Held {
         }
         for at in inplace {
             self.all[at].backing_mut().upload(0, bytes)?;
+            self.filling.remove(&at);
             self.kept_spans.insert((at, 0), need);
             self.var_weights.insert((weight, None, slot_bytes), need);
         }
@@ -508,6 +511,7 @@ impl Held {
         for (at, buf) in ready {
             let len = buf.bytes();
             retired.push(std::mem::replace(&mut self.all[at], buf));
+            self.filling.remove(&at);
             self.kept_spans.insert((at, 0), len);
             self.var_weights.insert((weight, None, slot_bytes), len);
             self.generation = self.generation.wrapping_add(1);
