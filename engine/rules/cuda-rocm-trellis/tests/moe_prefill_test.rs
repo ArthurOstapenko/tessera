@@ -8,7 +8,7 @@ use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::named;
-use tessera_lower::{Compute, Device, Plan, Platform, Settings, Weight};
+use tessera_lower::{Compute, Device, Plan, Platform, Settings, Source, Weight};
 use tessera_rule_cases::testing::trellis::{
     MoeSpec, entries, fill_f32, gpu_platform, grid, has_def, layer_scope, live_cuda, low, moe_dev,
     moe_graph, pack_cycled, sm120,
@@ -355,9 +355,21 @@ fn pf_knobs_route() {
         }
     }
     let chk = |p: &Plan, spec: &str| {
+        let es = entries(p, |_| true);
         for kv in spec.split(';') {
             let (e, d) = kv.split_once(':').unwrap();
-            assert!(has_def(p, e, &format!("#define {d}")), "{e} {d}");
+            let (want, d) = d.strip_prefix('!').map_or((true, d), |s| (false, s));
+            assert!(es.contains(&e), "missing {e}");
+            let needle = format!("#define {d}");
+            let hit = p.steps.iter().any(|s| match s.kernel.source() {
+                Source::Fixed { entry, text } if entry == e => text.0.iter().any(|t| {
+                    t.lines()
+                        .take_while(|l| l.starts_with("#define "))
+                        .any(|l| l.contains(&needle))
+                }),
+                _ => false,
+            });
+            assert_eq!(hit, want, "{e} {d}");
         }
     };
     let plan = low(&g, 128, &dev);
@@ -380,6 +392,37 @@ fn pf_knobs_route() {
         &p_sp,
         "pf_fc1_k2:PF_BM 32;pf_fc1_k2:PF_FC1_BLK 3;pf_dn2_k2:PF_DOWN_BLK 3",
     );
+    // Check unset knobs and prefill evict/dn1_min_blocks routing.
+    let (k3, pfx) = ("trellis_k3_pmcgx", "picked_trellis_moe_prefill");
+    for plat in [synth_device(k3, true, Compute::Bf16).0, gb10_plat()] {
+        let mut d0 = moe_dev(&plat, Compute::Bf16, k3, true);
+        d0.knobs.parse("picked_trellis:evict=0").unwrap();
+        let p0 = low(&g, 128, &d0);
+        assert!(has_rule(&p0, pfx));
+        for e in entries(&p0, |_| true) {
+            chk(&p0, &format!("{e}:!PF_W_EVICT;{e}:!PF_DN1_BLK"));
+        }
+    }
+    let cases = [
+        "trellis_k3_pmcgx|evict=0 dual_ob=0 dn1_min_blocks=4|\
+         pf_fc1_k3:PF_W_EVICT 0;pf_dn1_k3:PF_W_EVICT 0;pf_dn1_k3:PF_DN1_BLK 4;\
+         pf_prep2:!PF_W_EVICT;pf_dn1_k3:!PF_DOWN_BLK",
+        "trellis_k3_pmcgx|evict=1 dual_ob=1 dn1_min_blocks=4|\
+         pf_fc1_k3:PF_W_EVICT 1;pf_dn2_k3:PF_W_EVICT 1;\
+         pf_prep2:!PF_W_EVICT;pf_dn2_k3:!PF_DN1_BLK",
+        "trellis_k3_pmcgx|dual_ob=0 down_min_blocks=1 dn1_min_blocks=4|\
+         pf_dn1_k3:PF_DOWN_BLK 1;pf_dn1_k3:PF_DN1_BLK 4",
+        "trellis_mix_pmcgx|dual_ob=0 dn1_min_blocks=4|pf_dn1_pmcgx:!PF_DN1_BLK",
+    ];
+    for row in cases {
+        let mut it = row.split('|');
+        let (f, ks, spec) = (it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
+        let mut d = synth_device(f, true, Compute::Bf16).1;
+        for k in ks.split_whitespace() {
+            d.knobs.parse(&format!("{pfx}:{k}")).unwrap();
+        }
+        chk(&low(&g, 128, &d), spec);
+    }
 }
 
 // Skewed routing: expert 0 exceeds 64 rows, expert 4 empty.
@@ -737,91 +780,65 @@ fn pf_fuse_and_swizzle() {
     assert_entries("auto_kimi", &p_auto, &["pf_fc1f2_k2", "pf_dn2_k2"]);
     assert!(!entries(&p_auto, |_| true).contains(&"pf_prep2_f16"));
     let huge = mk(1024, 3072, 1024);
-    let sw = |gr, f, ent, r, ks, n| has_def(&pk(&gb10, gr, f, r, ks), ent, n);
-    assert!(sw(
-        &huge,
-        k1p5,
-        "pf_dn2_k2",
-        512,
-        &[],
-        "#define PF_DOWN_SWIZZLE 7"
-    ));
-    assert!(sw(
-        &huge,
-        k1p5,
-        "pf_dn2_k2",
-        512,
-        &["down_swizzle=1"],
-        "#define PF_DOWN_SWIZZLE 1",
-    ));
     let huge_mx8 = moe_graph(spec_dims(64, 8, 1024, 3072, 1024), None);
-    assert!(sw(
-        &huge_mx8,
-        "trellis_k4_pmul1x",
-        "pf_dn2_k4_pmul1x",
-        1024,
-        &[],
-        "#define PF_DOWN_SWIZZLE 4",
-    ));
-    let tp4 = moe_graph(spec_dims(256, 8, 6144, 512, 6144), None);
-    let p_2304 = pk(&gb10, &tp4, "trellis_k4_mul1", 2304, &[]);
-    assert_entries("tp4_2304_ord", &p_2304, &["pf_dn1_k4_mul1"]);
-    for (rows, want_sw) in [
-        (4096u64, "#define PF_DOWN_SWIZZLE 4"),
-        (8192, "#define PF_DOWN_SWIZZLE 2"),
+    let (pm, m1) = ("trellis_k4_pmul1x", "trellis_k4_mul1");
+    let sw_is = |p: &Plan, e: &str, n: u8| has_def(p, e, &format!("#define PF_DOWN_SWIZZLE {n}"));
+    for (gr, f, e, r, k, n) in [
+        (&huge, k1p5, "pf_dn2_k2", 512, "", 7),
+        (&huge, k1p5, "pf_dn2_k2", 512, "down_swizzle=1", 1),
+        (&huge_mx8, pm, "pf_dn2_k4_pmul1x", 1024, "", 4),
     ] {
-        let p = pk(&gb10, &tp4, "trellis_k4_mul1", rows, &[]);
-        assert!(has_def(&p, "pf_dn1_k4_mul1", want_sw), "rows={rows}");
-        assert!(!entries(&p, |_| true).contains(&"ptr_cast_bf16"));
-        let dn = p
+        let ks: Vec<&str> = k.split_whitespace().collect();
+        assert!(sw_is(&pk(&gb10, gr, f, r, &ks), e, n));
+    }
+    let tp4 = moe_graph(spec_dims(256, 8, 6144, 512, 6144), None);
+    let dn = |p: &Plan| {
+        let s = p
             .steps
             .iter()
             .find(|s| s.kernel.name() == "picked_trellis_pf_down")
             .unwrap();
-        assert_eq!(dn.kernel.launches(dn).len(), 1);
-    }
-    let p_f32 = low(
-        &tp4,
-        2048,
-        &moe_dev(&gb10, Compute::Bf16, "trellis_k4_mul1", false),
+        (s.kernel.launches(s).len(), s.write.form.name().to_string())
+    };
+    assert_entries(
+        "tp4_2304_ord",
+        &pk(&gb10, &tp4, m1, 2304, &[]),
+        &["pf_dn1_k4_mul1"],
     );
-    assert!(has_def(
-        &p_f32,
-        "pf_dn1_k4_mul1",
-        "#define PF_DOWN_SWIZZLE 2"
-    ));
-    let dn_f32 = p_f32
-        .steps
-        .iter()
-        .find(|s| s.kernel.name() == "picked_trellis_pf_down")
-        .unwrap();
-    assert_eq!(dn_f32.kernel.launches(dn_f32).len(), 1);
-    assert_eq!(dn_f32.write.form.name(), "f32");
-    let p_d2 = pk(&gb10, &tp4, "trellis_k4_mul1", 4096, &["single_ob_max_k=0"]);
-    assert!(has_def(
-        &p_d2,
+    for (rows, n) in [(4096u64, 4), (8192, 2)] {
+        let p = pk(&gb10, &tp4, m1, rows, &[]);
+        assert!(sw_is(&p, "pf_dn1_k4_mul1", n), "rows={rows}");
+        assert!(!entries(&p, |_| true).contains(&"ptr_cast_bf16"));
+        assert_eq!(dn(&p).0, 1);
+    }
+    let p_f32 = low(&tp4, 2048, &moe_dev(&gb10, Compute::Bf16, m1, false));
+    assert!(sw_is(&p_f32, "pf_dn1_k4_mul1", 2));
+    assert_eq!(dn(&p_f32), (1, "f32".into()));
+    assert!(sw_is(
+        &pk(&gb10, &tp4, m1, 4096, &["single_ob_max_k=0"]),
         "pf_dn2_k4_mul1",
-        "#define PF_DOWN_SWIZZLE 1"
+        1
     ));
     // Both MX8 and non-MX8 lower at 2 rows/expert on sm_121.
     let g128 = moe_graph(spec_dims(128, 8, 512, 512, 512), None);
-    let has_pf = |f, r, ks| has_rule(&pk(&gb10, &g128, f, r, ks), "picked_trellis_moe_prefill");
-    assert!(has_pf(k1p5, 32, &[]) && !has_pf(k1p5, 24, &[]));
-    assert!(!has_pf(k1p5, 32, &["min_rows_per_expert=8"]));
-    assert!(has_pf("trellis_k4_pmul1x", 32, &[]) && !has_pf("trellis_k4_pmul1x", 24, &[]));
-    assert!(!has_pf("trellis_k4_pmul1x", 32, &["min_rows_per_expert=8"]));
+    let hp = |f, r, ks| has_rule(&pk(&gb10, &g128, f, r, ks), "picked_trellis_moe_prefill");
+    for f in [k1p5, pm] {
+        assert!(hp(f, 32, &[]) && !hp(f, 24, &[]) && !hp(f, 32, &["min_rows_per_expert=8"]));
+    }
     // Low-M decode handoff and low-rpe bm/fuse selection.
-    let p_dec = pk(&gb10, &tp4, "trellis_k4_mul1", 24, &[]);
-    assert!(has_rule(&p_dec, "picked_trellis_decode"));
-    let p_64 = pk(&gb10, &tp4, "trellis_k4_mul1", 64, &[]);
-    assert_entries("tp4_64_b16f1", &p_64, &["pf_fc1f1_k4_mul1"]);
-    assert!(has_def(&p_64, "pf_fc1f1_k4_mul1", "#define PF_BM 16"));
-    let p_192 = pk(&gb10, &tp4, "trellis_k4_mul1", 192, &[]);
-    assert_entries("tp4_192_b32f2", &p_192, &["pf_fc1f2_k4_mul1"]);
-    assert!(has_def(&p_192, "pf_fc1f2_k4_mul1", "#define PF_BM 32"));
-    let p_256 = pk(&gb10, &tp4, "trellis_k4_mul1", 256, &[]);
-    assert_entries("tp4_256_b32f2", &p_256, &["pf_fc1f2_k4_mul1"]);
-    assert!(has_def(&p_256, "pf_fc1f2_k4_mul1", "#define PF_BM 32"));
+    assert!(has_rule(
+        &pk(&gb10, &tp4, m1, 24, &[]),
+        "picked_trellis_decode"
+    ));
+    for (tag, rows, ent, def) in [
+        ("tp4_64_b16f1", 64, "pf_fc1f1_k4_mul1", "#define PF_BM 16"),
+        ("tp4_192_b32f2", 192, "pf_fc1f2_k4_mul1", "#define PF_BM 32"),
+        ("tp4_256_b32f2", 256, "pf_fc1f2_k4_mul1", "#define PF_BM 32"),
+    ] {
+        let p = pk(&gb10, &tp4, m1, rows, &[]);
+        assert_entries(tag, &p, &[ent]);
+        assert!(has_def(&p, ent, def));
+    }
 }
 
 #[test]
@@ -853,24 +870,15 @@ fn pf_cuda_fcast_sync() {
         ref_w.extend([raw, su.clone(), sv.clone()]);
         weights.push((packed, su, sv));
     }
-    let want = run(&g, &ref_w, 0, &[x_t.clone(), p_t.clone(), w_t.clone()])
-        .unwrap()
-        .remove(0)
-        .floats()
-        .unwrap()
-        .to_vec();
+    let take = |mut v: Vec<Tensor>| v.remove(0).floats().unwrap().to_vec();
+    let want = take(run(&g, &ref_w, 0, &[x_t.clone(), p_t.clone(), w_t.clone()]).unwrap());
     for bf16_io in [true, false] {
         for dual in [0u8, 1] {
             let mut dev = moe_dev(&ctx.1, Compute::Bf16, fname, bf16_io);
-            for ks in [
-                "ordered=0",
-                "fused_cast=1",
-                "bm=16",
-                "down_swizzle=2",
-                &format!("dual_ob={dual}"),
-            ] {
+            let ks = format!("ordered=0 fused_cast=1 bm=16 down_swizzle=2 dual_ob={dual}");
+            for k in ks.split_whitespace() {
                 dev.knobs
-                    .parse(&format!("picked_trellis_moe_prefill:{ks}"))
+                    .parse(&format!("picked_trellis_moe_prefill:{k}"))
                     .unwrap();
             }
             let plan = low(&g, rows as u64, &dev);
@@ -885,19 +893,9 @@ fn pf_cuda_fcast_sync() {
                 runner.load(base + 2, sv.view()).unwrap();
             }
             for iter in 0..40 {
-                let got = runner
-                    .run(&[x_t.view(), p_t.view(), w_t.view()])
-                    .unwrap()
-                    .remove(0)
-                    .floats()
-                    .unwrap()
-                    .to_vec();
-                assert_parity(
-                    &format!("fcast_b{}_d{dual}_it{iter}", u8::from(bf16_io)),
-                    &got,
-                    &want,
-                    0.99,
-                );
+                let got = take(runner.run(&[x_t.view(), p_t.view(), w_t.view()]).unwrap());
+                let tag = format!("fcast_b{}_d{dual}_it{iter}", u8::from(bf16_io));
+                assert_parity(&tag, &got, &want, 0.99);
             }
         }
     }

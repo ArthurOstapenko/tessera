@@ -53,6 +53,8 @@ tessera_registry::knob_table! {
     prep_min_blocks, knob 1..=16, unset;
     fc1_min_blocks, knob 1..=8, unset;
     down_min_blocks, knob 1..=8, unset;
+    dn1_min_blocks, knob 1..=8, unset;
+    evict, knob 0..=1, unset;
     ordered, knob 0..=1, unset;
     fuse_prep, knob 0..=2, unset;
     ordered_max_mb = 0, knob 0..=64;
@@ -93,15 +95,17 @@ struct PfBase {
     mx8: bool,
     flags: u32,
     min_blocks: Option<u32>,
+    evict: Option<u8>,
 }
 
 impl PfBase {
-    fn key(self) -> ([usize; 4], bool, u32, Option<u32>) {
+    fn key(self) -> ([usize; 4], bool, u32, Option<u32>, Option<u8>) {
         (
             [self.rows, self.count, self.first, self.bm],
             self.mx8,
             self.flags,
             self.min_blocks,
+            self.evict,
         )
     }
     fn has(self, mask: u32) -> bool {
@@ -171,7 +175,7 @@ fn bit(cond: bool, mask: u32) -> u32 {
 #[launch(
     name = if self.b.mx8 { "picked_trellis_pf_prep2" } else { "picked_trellis_pf_prep2_f16" },
     order = Order::PerConfig,
-    source = pf_source(1, (if self.b.mx8 { "pf_prep2" } else { "pf_prep2_f16" }, false, 0), &[], self.b, 0),
+    source = pf_source(1, (if self.b.mx8 { "pf_prep2" } else { "pf_prep2_f16" }, false, 0), &[], self.b, 0, None),
     launches = prep2_launches,
     load = prep2_load,
     load_key = tessera_lower::load_key((self.b.key(), self.hidden, self.repeat)),
@@ -376,6 +380,7 @@ fn pf_source(
     codes: &[(u32, u32)],
     b: PfBase,
     extra: u32,
+    dn1_blk: Option<u32>,
 ) -> Source {
     let mut defs = vec![("PF_ONLY_KIND", kind)];
     let mut add = |cond: bool, k: &'static str, v: usize| {
@@ -405,9 +410,19 @@ fn pf_source(
     } else if kind > 1 {
         push_pf_prune(&mut defs, entry);
     }
+    if let Some(ev) = b.evict.filter(|_| kind > 1) {
+        defs.push(("PF_W_EVICT", ev as usize));
+    }
     if let Some(blk) = b.min_blocks {
         let name = ["PF_PREP_BLK", "PF_FC1_BLK", "PF_DOWN_BLK"][kind.min(3) - 1];
         defs.push((name, blk as usize));
+    }
+    let fast_dn1 = kind == 3
+        && defs
+            .iter()
+            .any(|&(k, _)| matches!(k, "PF_ONLY_K2" | "PF_K2_BITS"));
+    if let Some(blk) = dn1_blk.filter(|_| fast_dn1) {
+        defs.push(("PF_DN1_BLK", blk as usize));
     }
     moe_prefill_source_with(entry, defs)
 }
@@ -430,7 +445,7 @@ fn fc1_key(k: &PfFc1) -> u64 {
 #[launch(
     name = "picked_trellis_pf_fc1",
     order = Order::PerConfig,
-    source = pf_source(2, fc1_entry(self), &self.codes, self.b, self.fuse_prep as u32),
+    source = pf_source(2, fc1_entry(self), &self.codes, self.b, self.fuse_prep as u32, None),
     launches = fc1_launches,
     load = fc1_load,
     load_key = fc1_key(self),
@@ -563,7 +578,13 @@ fn down_key(k: &PfDown) -> u64 {
     tessera_lower::load_key((
         k.b.key(),
         [k.out_dim, k.ffn, k.k_top, k.ep_total],
-        (k.down_swizzle, k.fp8_cost, k.dual_ob, k.down_form.name()),
+        (
+            k.down_swizzle,
+            k.fp8_cost,
+            k.dual_ob,
+            k.dn1_blk,
+            k.down_form.name(),
+        ),
     ))
 }
 
@@ -572,7 +593,7 @@ fn down_key(k: &PfDown) -> u64 {
 #[launch(
     name = "picked_trellis_pf_down",
     order = if self.b.has(PF_ORDER) { Order::PerConfig } else { Order::Any },
-    source = pf_source(if self.dual_ob { 4 } else { 3 }, down_entry(self), &[self.code], self.b, self.down_swizzle),
+    source = pf_source(if self.dual_ob { 4 } else { 3 }, down_entry(self), &[self.code], self.b, self.down_swizzle, self.dn1_blk),
     launches = down_launches,
     load = down_load,
     load_key = down_key(self),
@@ -588,6 +609,7 @@ struct PfDown {
     down_form: &'static dyn Stored,
     code: (u32, u32),
     down_swizzle: u32,
+    dn1_blk: Option<u32>,
     fp8_cost: bool,
     dual_ob: bool,
     out_dim: usize,
@@ -763,7 +785,8 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         None if (!mx8 && m.total_rows <= ex.saturating_mul(bm_lim)) || bm32_ok || mx8_f2 => 32,
         None => PF_BM_DEFAULT,
     };
-    let base = |flags, min_blocks| PfBase {
+    let evict = tune.evict().map(|v| v as u8);
+    let base = |flags, min_blocks, evict| PfBase {
         rows: m.total_rows,
         count: m.down.count,
         first: m.down.first,
@@ -771,8 +794,9 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         mx8,
         flags,
         min_blocks,
+        evict,
     };
-    let (_, packed_rows, _) = routed_shape(base(0, None), ex);
+    let (_, packed_rows, _) = routed_shape(base(0, None, None), ex);
     let down_pre = (if mx8 { 1 } else { 2 }) * packed_rows * m.down.k;
     let pick_ok = m.total_rows.saturating_mul(BLOCK * 4) <= (tune.ordered_max_mb() << 20);
     let auto_ord = mx8 && out_bf16 && down_pre < (16 << 20) && pick_ok;
@@ -801,6 +825,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let dual_ob = tune.dual_ob().map_or(!order && !single_ob, |v| v != 0);
     let d3 = (!mx8 && bm <= 32 && m.dk2 == 3).then_some(3);
     let down_min_blocks = tune.down_min_blocks().map(|v| v as u32).or(d3);
+    let dn1_blk = tune.dn1_min_blocks().filter(|_| !dual_ob).map(|v| v as u32);
     let mut down_swizzle = if order { 0 } else { tune.down_swizzle() as u32 };
     let sw_mb = if !mx8 { 16 } else { tune.swizzle_wide_mb() };
     let ob_bytes = m.rows * BLOCK * 4 * (1 + usize::from(dual_ob));
@@ -856,7 +881,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if !fused {
         drafts.push(Draft::new(
             PfPrep2 {
-                b: base(prep_flags, tune.prep_min_blocks().map(|v| v as u32)),
+                b: base(prep_flags, tune.prep_min_blocks().map(|v| v as u32), None),
                 hidden: m.gate.k,
                 repeat: m.gate.repeat,
                 su_firsts: [m.gate.su_first, m.up.su_first],
@@ -868,7 +893,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     drafts.extend([
         Draft::new(
             PfFc1 {
-                b: base(fc1_flags, fc1_min_blocks),
+                b: base(fc1_flags, fc1_min_blocks, evict),
                 forms: (m.gate.form, m.up.form),
                 codes: [(m.gk2, m.gbook), (m.uk2, m.ubook)],
                 caps: (m.up.cap, m.gate.cap),
@@ -887,10 +912,11 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ),
         Draft::new(
             PfDown {
-                b: base(down_flags, down_min_blocks),
+                b: base(down_flags, down_min_blocks, evict),
                 down_form: m.down.form,
                 code: (m.dk2, m.dbook),
                 down_swizzle,
+                dn1_blk,
                 fp8_cost,
                 dual_ob,
                 out_dim: m.out_dim,

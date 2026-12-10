@@ -65,14 +65,15 @@ constexpr bool pf_wt_db = (PF_MX8 != 0) || (PF_NT <= 4u) || ((2u * PF_STRIDE + 2
 #define PF_FC1_BLK 2
 #endif
 #endif
+#ifndef PF_DN1_BLK
+#ifdef PF_DOWN_BLK
+#define PF_DN1_BLK PF_DOWN_BLK
+#else
+#define PF_DN1_BLK (PF_MX8 ? 3 : 2)
+#endif
+#endif
 #ifndef PF_DOWN_BLK
 #define PF_DOWN_BLK 2
-#define PF_DOWN_BLK_DEFAULT 1
-#endif
-#if defined(PF_DOWN_BLK_DEFAULT) && PF_MX8
-#define PF_DN1_BLK 3
-#else
-#define PF_DN1_BLK PF_DOWN_BLK
 #endif
 namespace {
 constexpr u32 PF_X_BF16 = 1u << 0u, PF_HAS_SIGNS_IN = 1u << 1u, PF_SIGNS_IN_BF16 = 1u << 2u, PF_X_ROUND_BF16 = 1u << 3u;
@@ -154,10 +155,18 @@ static __device__ __forceinline__ void pf_run_mma(
 #endif
 }
 
+// Weight L2 evict: unset auto, 0 normal, 1 first.
+#ifdef PF_W_EVICT
+#define PF_HALF_EVICT (PF_W_EVICT != 0)
+static __device__ __forceinline__ bool pf_keep_l2(bool) { return PF_W_EVICT == 0; }
+#else
+#define PF_HALF_EVICT true
+static __device__ __forceinline__ bool pf_keep_l2(bool keep_l2) { return keep_l2; }
+#endif
 static __device__ __forceinline__ u64 pf_wpol(bool keep_l2) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     u64 pol;
-    if (keep_l2) asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(pol));
+    if (pf_keep_l2(keep_l2)) asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(pol));
     else asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
     return pol;
 #else
@@ -179,7 +188,7 @@ template <u32 K2> static __device__ __forceinline__ void pf_ld_w(const u8* base,
     }
 #endif
     (void)pol;
-    if (keep_l2) trellis::blk_load_k2<K2, false>(base, tid, aligned, pref);
+    if (pf_keep_l2(keep_l2)) trellis::blk_load_k2<K2, false>(base, tid, aligned, pref);
     else trellis::blk_load_k2<K2, true>(base, tid, aligned, pref);
 }
 
@@ -537,13 +546,13 @@ template <u32 K2, u32 BOOK, u32 WW> static __device__ __forceinline__ void pf_fc
     trellis::word_map wm = trellis::book_map<K2, BOOK, PF_MX8 != 0>(lane);
     u32 pref[trellis::blk_regs<K2>], *wt = sm.k.wtiles[0];
     pf_cp_btab<false>(sm.k.btab[0], xslot + u64(slot_id) * PF_STRIDE, tid, active_ti);
-    trellis::blk_load_k2<K2, true>(base, tid, aln, pref);
+    trellis::blk_load_k2<K2, PF_HALF_EVICT>(base, tid, aln, pref);
     for (u32 blk = 0u; blk < nblk; blk++) {
         u32 cur = blk & 1u; trellis::blk_store_k2<K2>(pref, tid, wt);
         if (blk + 1u < nblk) { pf_cp_btab<false>(sm.k.btab[cur ^ 1u], xslot + (u64(blk + 1u) * 2ull + slot_id) * PF_STRIDE, tid, active_ti); matmul::cp_wait1(); }
         else matmul::cp_wait0();
         prim::block_sync();
-        if (blk + 1u < nblk) { base += stride; trellis::blk_load_k2<K2, true>(base, tid, aln, pref); }
+        if (blk + 1u < nblk) { base += stride; trellis::blk_load_k2<K2, PF_HALF_EVICT>(base, tid, aln, pref); }
         pf_run_mma<K2, BOOK, false>(wt, sm.k.btab[cur], j, lane, active_ti, wm, acc);
         if (blk + 1u < nblk) prim::block_sync();
     }
