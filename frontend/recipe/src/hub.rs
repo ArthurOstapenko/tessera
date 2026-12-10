@@ -46,10 +46,10 @@ pub(crate) struct Get<'a> {
 }
 
 /// The file that marks an exlr8 release.
-const EXLR8: &str = "dense/exlr8-vocab.safetensors";
+pub(crate) const EXLR8: &str = "dense/exlr8-vocab.safetensors";
 
 /// The file prefix that marks an exlr8 release with manifests.
-const MANIFESTS: &str = "manifests/exlr8-manifest-";
+pub(crate) const MANIFESTS: &str = "manifests/exlr8-manifest-";
 
 /// The expert width fetched when a recipe names none.
 const WIDTH: u32 = 3;
@@ -78,6 +78,10 @@ pub fn fetch(
     (files, manifest): (Files, Option<&str>),
 ) -> Result<PathBuf, Error> {
     let (repo, revision) = spec.split_once('@').unwrap_or((spec, "main"));
+    let loader = tessera_frontend_settings::read().model_loader;
+    if let (Some(loader), Files::Whole, false) = (loader, files, pinned(revision)) {
+        return crate::loader::snapshot(&loader, (repo, revision), None, manifest, progress);
+    }
     let pinned = match pinned(revision) {
         true => format!("{repo}@{revision}"),
         false => {
@@ -357,6 +361,10 @@ pub(crate) fn snapshot(
     {
         return Err(Error::Source(spec.into(), "unsafe manifest name"));
     }
+    let loader = tessera_frontend_settings::read().model_loader;
+    if let (Some(loader), Files::Whole) = (loader, files) {
+        return crate::loader::snapshot(&loader, (repo, commit), width, manifest, progress);
+    }
     let marker = match (manifest, width) {
         (Some(name), _) => format!(".complete.{name}"),
         (None, Some(k)) => format!(".complete.k{k}"),
@@ -501,7 +509,7 @@ pub(crate) fn in_lanes<T: Sync>(
 }
 
 /// Diffusers component folders that `model_index.json` names.
-fn components(index: &Path) -> Result<Vec<String>, Error> {
+pub(crate) fn components(index: &Path) -> Result<Vec<String>, Error> {
     let text = std::fs::read_to_string(index).map_err(io(index))?;
     let map: BTreeMap<String, serde_json::Value> = serde_json::from_str(&text)
         .map_err(|e| Error::Http(index.display().to_string(), e.to_string()))?;

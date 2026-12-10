@@ -1,0 +1,682 @@
+//! Hub weights through a local model-loader, read in place.
+
+use crate::dense::{self, SHARD};
+use crate::hub::{EXLR8, MANIFESTS, components, exlr8_files, sole_manifest, wanted};
+use crate::manifest::{self, Pick};
+use crate::{Error, io, pinned, safe_path};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tessera_checkpoint::exlr8::Manifest;
+use tessera_engine::ModelLoader;
+use tessera_engine::note;
+use tessera_engine::progress::{Progress, Unit};
+
+/// The expert width fetched when a recipe names none.
+const WIDTH: u32 = 3;
+
+/// Seconds each long poll waits.
+const WAIT: u64 = 60;
+
+/// How long the saved state may lag a ready answer.
+const LAG: Duration = Duration::from_secs(5);
+
+/// Polls of one error at unchanged bytes before failing.
+const STUCK: u32 = 10;
+
+/// The priority of tesserax requests.
+const PRIORITY: i32 = 10;
+
+/// The first request, before the file list is known.
+const FIRST: [&str; 2] = ["*.json", "manifests/*.json"];
+
+/// The local request API.
+pub(crate) struct Client {
+    addr: String,
+    token: Option<String>,
+}
+
+/// One answer: status code and body.
+type Answer = (u16, Vec<u8>);
+
+impl Client {
+    /// A client for `loader`. TCP needs a token.
+    pub(crate) fn new(loader: &ModelLoader) -> Result<Self, Error> {
+        if !loader.addr.starts_with("unix:") && loader.token.is_none() {
+            let why = "a TCP local API needs MODEL_LOADER_LOCAL_TOKEN";
+            return Err(Error::Http(loader.addr.clone(), why.into()));
+        }
+        let (addr, token) = (loader.addr.clone(), loader.token.clone());
+        Ok(Client { addr, token })
+    }
+
+    fn fail(&self, why: impl std::fmt::Display) -> Error {
+        Error::Http(format!("model-loader at {}", self.addr), why.to_string())
+    }
+
+    /// One HTTP/1.0 exchange. The server closes after the body.
+    fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        wait: u64,
+    ) -> Result<Answer, Error> {
+        let timeout = Some(Duration::from_secs(wait + 30));
+        let mut head = format!("{method} {path} HTTP/1.0\r\nHost: localhost\r\n");
+        if let Some(token) = &self.token {
+            head.push_str(&format!("Authorization: Bearer {token}\r\n"));
+        }
+        let body = body.unwrap_or_default();
+        head.push_str("Content-Type: application/json\r\n");
+        head.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+        let send = |s: &mut dyn Exchange| -> std::io::Result<Vec<u8>> {
+            let mut raw = Vec::new();
+            s.write_all(head.as_bytes())?;
+            s.write_all(body)?;
+            s.read_to_end(&mut raw).map(|_| raw)
+        };
+        let sent = match self.addr.strip_prefix("unix:") {
+            Some(path) => UnixStream::connect(path).and_then(|mut s| {
+                s.set_read_timeout(timeout)?;
+                send(&mut s)
+            }),
+            None => {
+                let host = self.addr.trim_start_matches("http://");
+                std::net::TcpStream::connect(host).and_then(|mut s| {
+                    s.set_read_timeout(timeout)?;
+                    send(&mut s)
+                })
+            }
+        };
+        let hint = "is it running? MODEL_LOADER names its local API";
+        let raw = sent.map_err(|e| self.fail(format!("{e} ({hint})")))?;
+        let answer = parse(&raw).ok_or_else(|| self.fail("bad HTTP answer"))?;
+        if answer.0 == 401 {
+            let why = match self.token {
+                Some(_) => "401: MODEL_LOADER_LOCAL_TOKEN is wrong",
+                None => "401: it wants MODEL_LOADER_LOCAL_TOKEN",
+            };
+            return Err(self.fail(why));
+        }
+        Ok(answer)
+    }
+
+    /// `GET /catalog`.
+    pub(crate) fn catalog(&self) -> Result<Vec<Entry>, Error> {
+        let (code, body) = self.call("GET", "/catalog", None, 0)?;
+        #[derive(Deserialize)]
+        struct List {
+            models: Vec<Entry>,
+        }
+        match (code, serde_json::from_slice::<List>(&body)) {
+            (200, Ok(list)) => Ok(list.models),
+            _ => Err(self.fail(format!("GET /catalog: HTTP {code}: {}", text(&body)))),
+        }
+    }
+
+    /// `PUT /requests/{name}`.
+    pub(crate) fn put(&self, name: &str, ask: &Ask) -> Result<Status, Error> {
+        let body = serde_json::to_vec(ask).map_err(|e| self.fail(e))?;
+        let (code, body) = self.call("PUT", &format!("/requests/{name}"), Some(&body), 0)?;
+        self.status(code, &body, &[200])
+    }
+
+    /// `GET /requests/{name}?wait=`, until ready, invalid or the wait ends.
+    pub(crate) fn wait(&self, name: &str, secs: u64) -> Result<Status, Error> {
+        let path = format!("/requests/{name}?wait={secs}s");
+        let (code, body) = self.call("GET", &path, None, secs)?;
+        self.status(code, &body, &[200, 422, 504])
+    }
+
+    fn status(&self, code: u16, body: &[u8], ok: &[u16]) -> Result<Status, Error> {
+        match serde_json::from_slice::<Status>(body) {
+            Ok(st) if ok.contains(&code) => Ok(st),
+            _ => Err(self.fail(format!("HTTP {code}: {}", text(body)))),
+        }
+    }
+}
+
+/// A unix or TCP stream.
+trait Exchange: Read + Write {}
+impl<T: Read + Write> Exchange for T {}
+
+/// The status code and body of a close-delimited answer.
+fn parse(raw: &[u8]) -> Option<Answer> {
+    let end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&raw[..end]).ok()?;
+    let code = head.split(' ').nth(1)?.parse().ok()?;
+    let mut body = &raw[end + 4..];
+    for line in head.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if key.eq_ignore_ascii_case("content-length") {
+            let len: usize = value.trim().parse().ok()?;
+            body = body.get(..len)?;
+        }
+    }
+    Some((code, body.to_vec()))
+}
+
+fn text(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    text.trim().chars().take(500).collect()
+}
+
+/// One catalog model.
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct Entry {
+    pub name: String,
+    #[serde(default)]
+    pub revision: String,
+    #[serde(default)]
+    pub source: Origin,
+}
+
+/// Where a catalog model comes from.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub(crate) struct Origin {
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub repo: String,
+}
+
+/// A request body.
+#[derive(Debug, Serialize)]
+pub(crate) struct Ask {
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    pub include: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ranges: Vec<Ranges>,
+    pub priority: i32,
+}
+
+/// Byte ranges of one file.
+#[derive(Debug, Serialize)]
+pub(crate) struct Ranges {
+    pub path: String,
+    pub ranges: Vec<Span>,
+}
+
+/// One byte range.
+#[derive(Debug, Serialize)]
+pub(crate) struct Span {
+    pub offset: u64,
+    pub length: u64,
+}
+
+/// A request's status.
+#[derive(Debug, Deserialize)]
+pub(crate) struct Status {
+    pub state: String,
+    #[serde(default)]
+    pub revision: String,
+    #[serde(default)]
+    pub bytes_total: u64,
+    #[serde(default)]
+    pub bytes_done: u64,
+    #[serde(default)]
+    pub error: String,
+}
+
+/// The catalog name and revision of `repo` at `revision`.
+pub(crate) fn find_entry(
+    entries: &[Entry],
+    (repo, revision): (&str, &str),
+    named: Option<&str>,
+) -> Result<(String, Option<String>), Error> {
+    let hub =
+        |e: &Entry| e.source.kind == "huggingface" && e.source.repo.eq_ignore_ascii_case(repo);
+    let mut hits: Vec<&Entry> = entries.iter().filter(|e| hub(e)).collect();
+    if hits.is_empty() {
+        // MODEL_LOADER_MODEL names it, as gr8 does.
+        hits = entries
+            .iter()
+            .filter(|e| Some(e.name.as_str()) == named)
+            .collect();
+    }
+    if let Some(hit) = hits.iter().find(|e| e.revision == revision) {
+        return Ok((hit.name.clone(), Some(hit.revision.clone())));
+    }
+    let names: BTreeSet<&str> = hits.iter().map(|e| e.name.as_str()).collect();
+    let revisions: Vec<&str> = hits.iter().map(|e| e.revision.as_str()).collect();
+    let fail = |why: String| Err(Error::Http(format!("model-loader catalog, {repo}"), why));
+    match (names.len(), revisions.len()) {
+        (0, _) => fail("no entry: add one to its catalog.yaml".into()),
+        (1, 1) if pinned(revision) => Ok((hits[0].name.clone(), Some(hits[0].revision.clone()))),
+        _ => fail(format!(
+            "no entry at {revision}, it has {}: pin the recipe to the catalog's \
+             revision, or set the catalog entry's revision to {revision}",
+            revisions.join(", ")
+        )),
+    }
+}
+
+/// A request name per catalog model and expert selection.
+pub(crate) fn request_name(model: &str, width: Option<u32>, manifest: Option<&str>) -> String {
+    let pick = match manifest {
+        Some(manifest) => manifest.to_string(),
+        None => format!("k{}", width.unwrap_or(WIDTH)),
+    };
+    let mut name = String::from("tessera-");
+    for c in format!("{model}-{pick}").chars() {
+        let keep = c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+        name.push(if keep { c } else { '_' });
+    }
+    name.chars().take(128).collect()
+}
+
+/// One manifest file in the store.
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct File {
+    pub path: String,
+    pub size: u64,
+    #[serde(default)]
+    pub segment_size: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct Listing {
+    #[serde(default)]
+    commit: String,
+    files: Vec<File>,
+}
+
+/// The store state of one file.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct Held {
+    pub path: String,
+    #[serde(default)]
+    pub complete: bool,
+    #[serde(default)]
+    pub whole_failed: bool,
+    #[serde(default)]
+    pub held: Option<Vec<(u64, u64)>>,
+    #[serde(default)]
+    pub segments_done: Vec<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct State {
+    #[serde(default)]
+    files: Option<Vec<Held>>,
+}
+
+/// The read side of one revision in the store.
+pub(crate) struct Store {
+    root: PathBuf,
+    model: String,
+    revision: String,
+}
+
+impl Store {
+    pub(crate) fn new(root: &Path, model: &str, revision: &str) -> Result<Self, Error> {
+        let ok = |s: &str| {
+            !s.is_empty() && safe_path(s) && !s.split('/').any(|p| p.is_empty() || p == ".")
+        };
+        if !ok(model) || !ok(revision) {
+            let why = "a catalog name or revision leaves the store";
+            return Err(Error::Http(format!("{model}@{revision}"), why.into()));
+        }
+        let (root, model, revision) = (root.to_path_buf(), model.into(), revision.into());
+        Ok(Store {
+            root,
+            model,
+            revision,
+        })
+    }
+
+    /// The revision's files, by manifest path.
+    pub(crate) fn dir(&self) -> PathBuf {
+        self.root
+            .join("models")
+            .join(&self.model)
+            .join(&self.revision)
+    }
+
+    fn json(&self, kind: &str) -> PathBuf {
+        let name = format!("{}.json", self.revision);
+        self.root.join(kind).join(&self.model).join(name)
+    }
+
+    /// The manifest's commit and files, or `None` before one exists.
+    fn listing(&self) -> Option<Listing> {
+        let text = std::fs::read(self.json("manifests")).ok()?;
+        serde_json::from_slice(&text).ok()
+    }
+
+    fn held(&self) -> BTreeMap<String, Held> {
+        let text = std::fs::read(self.json("state")).unwrap_or_default();
+        let state = serde_json::from_slice::<State>(&text).ok();
+        let files = state.and_then(|s| s.files).unwrap_or_default();
+        files.into_iter().map(|f| (f.path.clone(), f)).collect()
+    }
+
+    /// The pieces not held verified: whole `files`, then ranged paths.
+    pub(crate) fn missing(
+        &self,
+        files: &BTreeSet<String>,
+        ranges: &BTreeMap<String, Vec<(u64, u64)>>,
+    ) -> Vec<String> {
+        let Some(listing) = self.listing() else {
+            return vec!["no manifest yet".into()];
+        };
+        let man: BTreeMap<&str, &File> =
+            listing.files.iter().map(|f| (f.path.as_str(), f)).collect();
+        let held = self.held();
+        let mut out = Vec::new();
+        for path in files {
+            let whole = held
+                .get(path)
+                .is_some_and(|h| h.complete && !h.whole_failed);
+            if !man.contains_key(path.as_str()) || !whole {
+                out.push(path.clone());
+            }
+        }
+        for (path, spans) in ranges {
+            let ok = man
+                .get(path.as_str())
+                .is_some_and(|f| verified(f, held.get(path), spans));
+            if !ok {
+                out.push(path.clone());
+            }
+        }
+        out
+    }
+
+    /// `missing`, read again while the saved state lags.
+    fn settled(
+        &self,
+        files: &BTreeSet<String>,
+        ranges: &BTreeMap<String, Vec<(u64, u64)>>,
+    ) -> Vec<String> {
+        let end = Instant::now() + LAG;
+        loop {
+            let bad = self.missing(files, ranges);
+            if bad.is_empty() || Instant::now() >= end {
+                return bad;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+/// Whether every `[a, b)` of `spans` is held verified.
+pub(crate) fn verified(file: &File, held: Option<&Held>, spans: &[(u64, u64)]) -> bool {
+    let Some(held) = held.filter(|h| !h.whole_failed) else {
+        return false;
+    };
+    if held.complete {
+        return true;
+    }
+    if file.segment_size == 0 {
+        return false;
+    }
+    let count = file.size.div_ceil(file.segment_size);
+    let runs = runs(held, count);
+    // Every segment held, not complete: wait for its whole check.
+    if runs == [(0, count)] {
+        return false;
+    }
+    for &(a, b) in spans {
+        if b <= a || b > file.size {
+            return false;
+        }
+        let (first, last) = (a / file.segment_size, (b - 1) / file.segment_size);
+        let at = runs.partition_point(|r| r.0 <= first);
+        if at == 0 || last >= runs[at - 1].1 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Held segments as sorted, joined half-open runs.
+pub(crate) fn runs(held: &Held, count: u64) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    let mut add = |lo: u64, hi: u64| match out.last_mut() {
+        Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+        _ => out.push((lo, hi)),
+    };
+    match &held.held {
+        Some(list) => {
+            let mut list = list.clone();
+            list.sort_unstable();
+            for (lo, hi) in list {
+                let hi = hi.min(count);
+                if lo < hi {
+                    add(lo, hi);
+                }
+            }
+        }
+        None => {
+            for (i, done) in (0u64..count).zip(&held.segments_done) {
+                if *done {
+                    add(i, i + 1);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// One revision's request, grown as the plan is learned.
+struct Job<'a> {
+    client: Client,
+    progress: &'a Progress,
+    name: String,
+    model: String,
+    revision: Option<String>,
+    include: BTreeSet<String>,
+    ranges: BTreeMap<String, Vec<(u64, u64)>>,
+}
+
+impl Job<'_> {
+    fn body(&self) -> Ask {
+        let mut ranges = Vec::new();
+        for (path, spans) in &self.ranges {
+            let spans = dense::join(spans.clone(), 0);
+            let spans = spans.iter().map(|&(a, b)| Span {
+                offset: a,
+                length: b - a,
+            });
+            ranges.push(Ranges {
+                path: path.clone(),
+                ranges: spans.collect(),
+            });
+        }
+        Ask {
+            model: self.model.clone(),
+            revision: self.revision.clone(),
+            include: self.include.iter().cloned().collect(),
+            ranges,
+            priority: PRIORITY,
+        }
+    }
+
+    /// Puts the request and waits until it is held.
+    fn ask(&mut self, what: &str) -> Result<Status, Error> {
+        let mut st = self.client.put(&self.name, &self.body())?;
+        let label = format!("model-loader {}: {what}", self.model);
+        let step = self.progress.step(label, Unit::Bytes, Some(st.bytes_total));
+        let mut stuck = 0;
+        while st.state != "ready" && st.state != "invalid" && stuck < STUCK {
+            step.set_total(st.bytes_total);
+            step.set(st.bytes_done);
+            if !st.error.is_empty() && stuck == 0 {
+                note!(
+                    self.progress,
+                    "tesserax: model-loader {}: {}",
+                    self.model,
+                    st.error
+                );
+            }
+            let seen = (st.error.clone(), st.bytes_done);
+            st = self.client.wait(&self.name, WAIT)?;
+            // A new error or new bytes restarts the count.
+            let same = !st.error.is_empty() && (st.error.clone(), st.bytes_done) == seen;
+            stuck = if same { stuck + 1 } else { 0 };
+        }
+        step.finish();
+        let why = match st.state.as_str() {
+            "ready" => {
+                self.revision = Some(st.revision.clone());
+                return Ok(st);
+            }
+            "invalid" => "is invalid".to_string(),
+            _ => format!("is stuck after {STUCK} polls"),
+        };
+        let why = format!("request {} {why}: {}", self.name, st.error);
+        Err(Error::Http(format!("model-loader {}", self.model), why))
+    }
+}
+
+/// The recipe files of `repo` at `revision`, held by `loader`.
+pub(crate) fn snapshot(
+    loader: &ModelLoader,
+    (repo, revision): (&str, &str),
+    width: Option<u32>,
+    manifest: Option<&str>,
+    progress: &Progress,
+) -> Result<PathBuf, Error> {
+    let client = Client::new(loader)?;
+    let (model, ask_rev) = find_entry(
+        &client.catalog()?,
+        (repo, revision),
+        loader.model.as_deref(),
+    )?;
+    let mut job = Job {
+        client,
+        progress,
+        name: request_name(&model, width, manifest),
+        model: model.clone(),
+        revision: ask_rev,
+        include: FIRST.iter().map(|s| s.to_string()).collect(),
+        ranges: BTreeMap::new(),
+    };
+    let st = job.ask("the file list")?;
+    let store = Store::new(&loader.store, &model, &st.revision)?;
+    let where_ = || format!("model-loader {model}@{}", st.revision);
+    let none = "ready, but the store has no manifest: is MODEL_LOADER_STORE its store?";
+    let listing = store
+        .listing()
+        .ok_or_else(|| Error::Http(where_(), none.into()))?;
+    if pinned(revision) && !listing.commit.is_empty() && listing.commit != revision {
+        let why = format!(
+            "it is commit {}, the recipe pins {revision}",
+            listing.commit
+        );
+        return Err(Error::Http(where_(), why));
+    }
+    let names: Vec<String> = listing.files.iter().map(|f| f.path.clone()).collect();
+    let sizes: BTreeMap<&str, u64> = listing
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.size))
+        .collect();
+    let dir = store.dir();
+    let exlr8 = names.iter().any(|n| n == EXLR8 || n.starts_with(MANIFESTS));
+    let picked = match (exlr8, manifest) {
+        (false, _) => None,
+        (true, Some(name)) => Some(name),
+        (true, None) => sole_manifest(&names),
+    };
+    let read = match picked {
+        Some(name) => read_manifest(&mut job, (repo, name), (&names, &sizes), &dir)?,
+        None => Manifest::default(),
+    };
+    let folders = match names.iter().any(|n| n == "model_index.json") {
+        true => Some(components(&dir.join("model_index.json"))?),
+        false => None,
+    };
+    let want = match exlr8 {
+        true => exlr8_files(&names, width.unwrap_or(WIDTH), picked, &read),
+        false => wanted(&names, folders.as_deref()),
+    };
+    if !want.iter().all(|name| safe_path(name)) {
+        return Err(Error::Source(repo.into(), "unsafe file path in repository"));
+    }
+    let widths = read.dense();
+    let mut shards = Vec::new();
+    for name in &want {
+        if name.starts_with(SHARD) && !widths.is_empty() {
+            shards.push((name.to_string(), sizes[name]));
+        }
+    }
+    let heads = headers(&mut job, &shards, &dir)?;
+    for ((name, size), head) in shards.iter().zip(heads) {
+        let spans = dense::spans(&head, *size, widths).map_err(|e| Error::Http(name.clone(), e))?;
+        job.ranges.entry(name.clone()).or_default().extend(spans);
+    }
+    let whole: BTreeSet<String> = want
+        .iter()
+        .filter(|n| !shards.iter().any(|(s, _)| s == *n))
+        .map(|n| n.to_string())
+        .collect();
+    job.include.extend(whole.iter().cloned());
+    job.ask("the recipe's weights")?;
+    let bad = store.settled(&whole, &job.ranges);
+    if !bad.is_empty() {
+        let why = format!("ready, but the store does not hold {}", bad.join(", "));
+        return Err(Error::Http(where_(), why));
+    }
+    Ok(dir)
+}
+
+/// The safetensors headers of `files`, through two requests.
+fn headers(job: &mut Job, files: &[(String, u64)], dir: &Path) -> Result<Vec<Vec<u8>>, Error> {
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    for (name, _) in files {
+        job.ranges.entry(name.clone()).or_default().push((0, 8));
+    }
+    job.ask("header sizes")?;
+    for (name, size) in files {
+        let path = dir.join(name);
+        let mut len = [0u8; 8];
+        let mut file = std::fs::File::open(&path).map_err(io(&path))?;
+        file.read_exact(&mut len).map_err(io(&path))?;
+        let end = u64::from_le_bytes(len).saturating_add(8).min(*size);
+        job.ranges.entry(name.clone()).or_default().push((0, end));
+    }
+    job.ask("headers")?;
+    let mut out = Vec::new();
+    for (name, _) in files {
+        out.push(manifest::read_header(&dir.join(name))?);
+    }
+    Ok(out)
+}
+
+/// Fetches one exlr8 manifest through `job` and reads it.
+fn read_manifest(
+    job: &mut Job,
+    (repo, name): (&str, &str),
+    (names, sizes): (&[String], &BTreeMap<&str, u64>),
+    dir: &Path,
+) -> Result<Manifest, Error> {
+    let (label, text) = match manifest::pick_manifest(repo, name, names)? {
+        Pick::Json(file) => {
+            let path = dir.join(&file);
+            let text = std::fs::read_to_string(&path).map_err(io(&path))?;
+            (path.display().to_string(), text)
+        }
+        Pick::Safe(file) => {
+            let path = dir.join(&file);
+            let size = sizes[file.as_str()];
+            let header = headers(job, &[(file, size)], dir)?.remove(0);
+            let label = path.display().to_string();
+            let text =
+                manifest::safe_manifest(&header).map_err(|e| Error::Http(label.clone(), e))?;
+            (label, text)
+        }
+    };
+    Manifest::parse(&text).map_err(|e| Error::Http(label, e))
+}

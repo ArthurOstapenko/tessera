@@ -265,6 +265,21 @@ pub struct Settings {
     pub legacy_knobs: Vec<(String, u64)>,
     /// Optional sidecar vision checkpoint path override.
     pub vision_path: Option<PathBuf>,
+    /// The local model-loader that fetches hub weights, if any.
+    pub model_loader: Option<ModelLoader>,
+}
+
+/// A model-loader local API and the store it fills.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelLoader {
+    /// `unix:PATH` or `host:port`.
+    pub addr: String,
+    /// The store, read in place.
+    pub store: PathBuf,
+    /// The bearer token. TCP needs one.
+    pub token: Option<String>,
+    /// The catalog entry for a repo without a huggingface entry.
+    pub model: Option<String>,
 }
 
 impl Default for Settings {
@@ -300,6 +315,7 @@ impl Default for Settings {
             attic: None,
             legacy_knobs: Vec::new(),
             vision_path: None,
+            model_loader: None,
         }
     }
 }

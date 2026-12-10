@@ -15,6 +15,9 @@ pub mod kindling;
 mod kindling_test;
 #[cfg(test)]
 mod lib_test;
+mod loader;
+#[cfg(test)]
+mod loader_test;
 mod manifest;
 pub mod profile;
 #[cfg(test)]

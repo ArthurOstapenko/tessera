@@ -65,7 +65,7 @@ pub use tessera_engine_comm as comm;
 #[doc(hidden)]
 pub use tessera_engine_settings as settings;
 pub use tessera_engine_settings::{
-    Ask, Asks, Attic, Backend, Memory, Reads, metrics, note, progress,
+    Ask, Asks, Attic, Backend, Memory, ModelLoader, Reads, metrics, note, progress,
 };
 
 /// Declares a registry: `metric_registry!(NAME = "name")`.

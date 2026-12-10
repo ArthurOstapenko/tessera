@@ -3,7 +3,7 @@
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
-use tessera_engine::{Asks, Attic, Backend, Memory, Pick, Reads, Settings};
+use tessera_engine::{Asks, Attic, Backend, Memory, ModelLoader, Pick, Reads, Settings};
 
 /// Each GPU runtime load error from the automatic pick.
 static NO_GPU: OnceLock<String> = OnceLock::new();
@@ -200,6 +200,10 @@ pub fn env_vars() -> Vec<String> {
         "HF_HOME",
         "HF_HUB_CACHE",
         "HF_TOKEN",
+        "MODEL_LOADER",
+        "MODEL_LOADER_LOCAL_TOKEN",
+        "MODEL_LOADER_MODEL",
+        "MODEL_LOADER_STORE",
         "SPARK_ATTIC_KEY_FILE",
         "SPARK_ATTIC_SOCK",
     ] {
@@ -410,6 +414,7 @@ fn parse(knobs: &[(String, String)]) -> Settings {
             .and_then(|v| parse_attic(v, env.attic_key_file, &var, kindling_host())),
         legacy_knobs,
         vision_path: env.vision_path,
+        model_loader: model_loader(&var),
         ..Settings::default()
     };
     settings.set_toolkit_homes(toolkit_homes);
@@ -436,6 +441,26 @@ fn token(var: &dyn Fn(&str) -> Option<PathBuf>, home: Option<PathBuf>) -> Option
         }
     };
     Some(text.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+/// The model-loader that `MODEL_LOADER_STORE` names, if set.
+fn model_loader(var: &dyn Fn(&str) -> Option<PathBuf>) -> Option<ModelLoader> {
+    let text = |k: &str| var(k).map(|v| v.to_string_lossy().trim().to_string());
+    let store = var("MODEL_LOADER_STORE").filter(|p| !p.as_os_str().is_empty());
+    let addr = text("MODEL_LOADER").filter(|a| !a.is_empty());
+    let Some(store) = store else {
+        if let Some(addr) = addr {
+            panic!("MODEL_LOADER={addr}: set MODEL_LOADER_STORE to its store");
+        }
+        return None;
+    };
+    let socket = || format!("unix:{}", store.join("model-loader.sock").display());
+    Some(ModelLoader {
+        addr: addr.unwrap_or_else(socket),
+        token: text("MODEL_LOADER_LOCAL_TOKEN").filter(|t| !t.is_empty()),
+        model: text("MODEL_LOADER_MODEL").filter(|m| !m.is_empty()),
+        store,
+    })
 }
 
 /// A `TESSERA_MEMORY` value. Bad values panic.
