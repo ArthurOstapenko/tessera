@@ -440,7 +440,16 @@ fn single_reader(tree: &Tree, t: T, reader: T) -> bool {
         && tree.readers_of(t).into_iter().all(|u| u == reader)
 }
 
-fn match_fused_qkv_prep(tree: &Tree, at: T, site: &sites::Attend, x_bf16: bool) -> Option<Draft> {
+/// Attention Q and K made from one QKV row.
+pub struct QkvRope {
+    pub q: crate::qkv_norm_rope::MropeHead,
+    pub k: crate::qkv_norm_rope::MropeHead,
+    pub src_stride: usize,
+    pub v_off: usize,
+}
+
+/// The QKV row when only `at` reads Q and K.
+pub fn match_qkv_rope(tree: &Tree, at: T, site: &sites::Attend, x_bf16: bool) -> Option<QkvRope> {
     let a = site.sizes;
     if !single_reader(tree, site.q, at) || !single_reader(tree, site.k, at) {
         return None;
@@ -473,6 +482,23 @@ fn match_fused_qkv_prep(tree: &Tree, at: T, site: &sites::Attend, x_bf16: bool) 
     {
         return None;
     }
+    let (src_stride, v_off) = (v_stride, v_off);
+    Some(QkvRope {
+        q,
+        k,
+        src_stride,
+        v_off,
+    })
+}
+
+fn match_fused_qkv_prep(tree: &Tree, at: T, site: &sites::Attend, x_bf16: bool) -> Option<Draft> {
+    let a = site.sizes;
+    let QkvRope {
+        q,
+        k,
+        src_stride: v_stride,
+        v_off,
+    } = match_qkv_rope(tree, at, site, x_bf16)?;
     let kernel = PackedD256Fp8QkvPrep {
         m: a.queries,
         heads: a.heads,

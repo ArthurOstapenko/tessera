@@ -17,6 +17,8 @@ mod trellis_multi;
 mod ws_mm;
 
 pub use dualhead::SCREEN_KERNEL;
+pub use packed_d256_fp8::{QkvRope, match_qkv_rope};
+pub use qkv_norm_rope::MropeHead;
 
 use tessera_cuda_linear::mxfp8_prefill as pf;
 use tessera_device::module_text as kernel_text;

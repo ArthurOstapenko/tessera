@@ -12,7 +12,7 @@ use tessera_rules as _;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::cosine_f32;
-use tessera_trace::{EntryKind::Forward, Model, Port, Role};
+use tessera_trace::{EntryKind::Forward, Model, Norm, Port, Role};
 
 const H: usize = 2;
 const D: usize = 256;
@@ -30,6 +30,27 @@ fn graph(dt: DType, causal: bool) -> Graph {
     m.finish([(Role::Logits, &o)])
 }
 
+/// Attention over RMSNorm and MRoPE of QKV rows.
+fn fused() -> Graph {
+    let m = Model::new(vec![Dim::bounded(Rows, 1024)]);
+    let tt = |n: u64, dt| TT::new(vec![Rows.into(), n.into()], dt);
+    let port = |role, ty| Port { role, ty };
+    let w = port(Role::Keys, TT::new(vec![256u64.into()], DType::Bf16));
+    let x = port(Role::Keys, tt(1536, DType::Bf16));
+    let at = port(Role::Positions, tt(3, DType::U32));
+    let b = port(Role::Positions, tt(2, DType::U32));
+    let [x, wq, wk, at, b] = m.entry(Forward, [x, w.clone(), w, at, b]);
+    let sh = vec![Rows.into(), 2u64.into(), 256u64.into()];
+    let part = |i: u64| x.slice(1, 512 * i, 512).reshape(sh.clone());
+    let rope = |i, w| {
+        part(i)
+            .rms_norm(&Norm::of(w), 1e-5)
+            .mrope(&at, 5e6, [88, 20, 20], true)
+    };
+    let o = m.attend_packed(false, SCALE, [&rope(0, wq), &rope(1, wk), &part(2)], &b);
+    m.finish([(Role::Logits, &o)])
+}
+
 fn device(gpu: Option<&Settings>, knobs: &[&str]) -> Device {
     let pins = Pins::default().activations(BF16_FORM).outputs(BF16_FORM);
     let preset = || Device::default().on(Platform::preset("cuda", "sm_121").unwrap());
@@ -42,9 +63,9 @@ fn device(gpu: Option<&Settings>, knobs: &[&str]) -> Device {
     dev
 }
 
-fn steps(knobs: &[&str], causal: bool) -> Vec<&'static str> {
+fn steps(knobs: &[&str], g: Graph) -> Vec<&'static str> {
     let at = [(Rows, ROWS as u64)];
-    let plan = lower(&graph(DType::Bf16, causal), 0, &at, &device(None, knobs)).unwrap();
+    let plan = lower(&g, 0, &at, &device(None, knobs)).unwrap();
     let names = plan.steps.iter().map(|s| s.kernel.name());
     names
         .filter_map(|n| n.strip_prefix("flash_sage_d256"))
@@ -53,14 +74,18 @@ fn steps(knobs: &[&str], causal: bool) -> Vec<&'static str> {
 
 #[test]
 fn sage_plans() {
-    assert_eq!(steps(&[], false), [""; 0], "opt-in");
-    assert_eq!(steps(&["enable=1"], true), [""; 0], "causal");
+    let g = |causal| graph(DType::Bf16, causal);
+    assert_eq!(steps(&[], g(false)), [""; 0], "opt-in");
+    assert_eq!(steps(&["enable=1"], g(true)), [""; 0], "causal");
     assert_eq!(
-        steps(&["enable=1", "smooth_k=1"], false),
+        steps(&["enable=1", "smooth_k=1"], g(false)),
         ["_mean", "_prep", ""]
     );
-    let bf16 = steps(&["enable=1", "fp8_pv=0"], false);
-    assert_eq!(bf16, ["_prep_bf16pv", "_bf16pv"]);
+    assert_eq!(
+        steps(&["enable=1", "fp8_pv=0"], g(false)),
+        ["_prep_bf16pv", "_bf16pv"]
+    );
+    assert_eq!(steps(&["enable=1"], fused()), ["_qkv", ""]);
 }
 
 fn bf16(x: f32) -> f32 {

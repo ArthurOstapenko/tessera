@@ -1,7 +1,8 @@
 //! Width 256 packed attention: INT8 QK, FP8 or BF16 PV.
 
-use tessera_cuda_head::peel_row_slice;
+use tessera_cuda_head::{QkvRope, match_qkv_rope, peel_row_slice};
 use tessera_device::{Backend, cuda_rule, f32_only, needs};
+use tessera_graph::DType;
 use tessera_graph::{DimName, Order};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
@@ -14,8 +15,8 @@ const D: usize = 256;
 const BK: usize = 64;
 const BQ: usize = 128;
 const THREADS: usize = 256;
-/// Prep shared bytes: V tile, row maxima, K means.
-const PREP_SMEM: usize = BK * D * 2 + (BK + D) * 4;
+/// Prep shared bytes: Q codes, V rows, tables.
+const PREP_SMEM: usize = BK * D + BK * D * 2 + D * 4 + D * 4;
 const LOCAL: &[(&str, &str)] = &[("sage.cuh", include_str!("sage.cuh"))];
 
 tessera_device::device_module!(
@@ -155,15 +156,53 @@ fn mean_load(k: &SageMean, len: usize) -> Option<Load> {
     ))
 }
 
+/// RMSNorm and MRoPE of a fused QKV row.
+#[derive(Clone, Copy, Debug)]
+struct Rope {
+    axes: u32,
+    sections: [u32; 3],
+    theta: f32,
+    eps: [f32; 2],
+    flags: u32,
+}
+
+impl Rope {
+    fn of(r: &QkvRope) -> Rope {
+        let bits = [r.q.w_bf16, r.k.w_bf16, r.q.interleaved];
+        let flags = bits
+            .iter()
+            .enumerate()
+            .map(|(i, b)| u32::from(*b) << i)
+            .sum();
+        let (axes, sections, theta) = (r.q.axes, r.q.sections, r.q.theta);
+        Rope {
+            axes,
+            sections,
+            theta,
+            eps: [r.q.eps, r.k.eps],
+            flags,
+        }
+    }
+}
+
+fn prep_name(k: &SagePrep) -> &'static str {
+    match (k.rope.is_some(), k.fp8) {
+        (false, true) => "flash_sage_d256_prep",
+        (false, false) => "flash_sage_d256_prep_bf16pv",
+        (true, true) => "flash_sage_d256_qkv",
+        (true, false) => "flash_sage_d256_qkv_bf16pv",
+    }
+}
+
 /// Packs INT8 Q and K, and FP8 or BF16 V.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = if self.fp8 { "flash_sage_d256_prep" } else { "flash_sage_d256_prep_bf16pv" },
+    name = prep_name(self),
     sizes = [self.m, self.heads, self.kv_heads],
     work = self.m * (self.heads + 2 * self.kv_heads) * D,
     accepts = prep_accepts,
     emits = f32_only,
-    needs = tile_needs(self.fp8, PREP_SMEM, 0),
+    needs = tile_needs(self.fp8, 0, PREP_SMEM),
     order = Order::PerConfig,
     source = prep_source_of(self),
     launches = prep_launches,
@@ -171,6 +210,8 @@ fn mean_load(k: &SageMean, len: usize) -> Option<Load> {
     load_key = load_key((
         [self.m, self.heads, self.kv_heads, self.chunks],
         [self.fp8, self.x_bf16, self.smooth],
+        self.rope.map(|r| (r.axes, r.sections, r.flags)),
+        self.rope.map(|r| [r.theta.to_bits(), r.eps[0].to_bits(), r.eps[1].to_bits()]),
     )),
     unproven,
     pdl,
@@ -186,12 +227,16 @@ struct SagePrep {
     chunks: usize,
     strides: [usize; 3],
     offs: [usize; 3],
+    rope: Option<Rope>,
 }
 
 fn prep_accepts(k: &SagePrep, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0..=2 => form.name() == in_form(k.x_bf16),
-        3 => k.smooth && form.name() == "f32",
+    let w = |i: u32| in_form(k.rope.is_some_and(|r| r.flags & (1 << i) != 0));
+    match (k.rope.is_some(), input) {
+        (_, 0) | (false, 1..=2) => form.name() == in_form(k.x_bf16),
+        (false, 3) => k.smooth && form.name() == "f32",
+        (true, 1..=2) => form.name() == w(input as u32 - 1),
+        (true, 3) => form.dtype() == DType::U32,
         _ => false,
     }
 }
@@ -202,8 +247,13 @@ fn prep_source_of(k: &SagePrep) -> Source {
         (!k.fp8, "SAGE_PV_BF16"),
         (k.smooth, "SAGE_SMOOTH_K"),
     ];
+    let entry = if k.rope.is_some() {
+        "sage_prep_rope"
+    } else {
+        "sage_prep"
+    };
     prep_with(
-        "sage_prep",
+        entry,
         defs.into_iter().filter_map(|(on, d)| on.then_some((d, 1))),
     )
 }
@@ -214,23 +264,26 @@ fn prep_launches(k: &SagePrep, step: &Step) -> Vec<Launch> {
         down: k.heads,
         threads: THREADS,
     };
-    let part = if k.smooth { step.read(3) } else { step.read(0) };
-    let mut args = vec![
-        step.read(0),
-        step.read(1),
-        step.read(2),
-        part,
-        step.out(),
-        Arg::value(&k.scale),
-        Arg::count(k.m),
-        Arg::count(k.heads),
-        Arg::count(k.kv_heads),
-    ];
-    for i in 0..3 {
-        args.push(Arg::count(k.strides[i]));
-        args.push(Arg::count(k.offs[i]));
-    }
-    args.push(Arg::count(k.chunks));
+    let part = if k.smooth || k.rope.is_some() {
+        step.read(3)
+    } else {
+        step.read(0)
+    };
+    let mut args = vec![step.read(0), step.read(1), step.read(2), part, step.out()];
+    args.extend([Arg::value(&k.scale), Arg::count(k.m), Arg::count(k.heads)]);
+    args.push(Arg::count(k.kv_heads));
+    let Some(r) = k.rope else {
+        for i in 0..3 {
+            args.extend([Arg::count(k.strides[i]), Arg::count(k.offs[i])]);
+        }
+        args.push(Arg::count(k.chunks));
+        return vec![Launch { args, shape }];
+    };
+    args.push(Arg::count(k.strides[0]));
+    args.extend(k.offs.map(Arg::count));
+    args.extend([r.axes, r.sections[0], r.sections[1], r.sections[2]].map(|v| Arg::value(&v)));
+    args.extend([r.theta, r.eps[0], r.eps[1]].map(|v| Arg::value(&v)));
+    args.push(Arg::value(&r.flags));
     vec![Launch { args, shape }]
 }
 
@@ -353,8 +406,17 @@ struct Inputs {
     v: (T, usize, usize),
 }
 
-fn inputs(tree: &Tree, site: &sites::Attend) -> Inputs {
+fn inputs(tree: &Tree, site: &sites::Attend, fused: Option<&QkvRope>) -> Inputs {
     let a = &site.sizes;
+    if let Some(r) = fused {
+        let at = |off4: u32| (r.q.src, r.src_stride, off4 as usize * 4);
+        let v = (r.q.src, r.src_stride, r.v_off);
+        return Inputs {
+            q: at(r.q.col_off4),
+            k: at(r.k.col_off4),
+            v,
+        };
+    }
     let peel = |t: T, w: usize| peel_row_slice(tree, t, a.queries, w, 8).unwrap_or((t, w, 0));
     Inputs {
         q: peel(site.q, a.heads * D),
@@ -398,8 +460,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         "bf16" => true,
         _ => return None,
     };
-    let io = inputs(tree, &site);
     let smooth = tune.smooth_k() == 1;
+    // Fused rows have no K means.
+    let fused = (!smooth)
+        .then(|| match_qkv_rope(tree, at, &site, x_bf16))
+        .flatten();
+    let io = inputs(tree, &site, fused.as_ref());
     let chunks = tune.mean_chunks();
     let modes: &[bool] = if tune.fp8_pv() == 1 {
         &[true, false]
@@ -410,6 +476,14 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     for (choice, &fp8) in modes.iter().enumerate() {
         let mut way = Vec::with_capacity(3);
         let mut reads = vec![Read::Node(io.q.0), Read::Node(io.k.0), Read::Node(io.v.0)];
+        if let Some(r) = &fused {
+            reads = vec![
+                Read::Node(r.q.src),
+                Read::Node(r.q.weight),
+                Read::Node(r.k.weight),
+            ];
+            reads.push(Read::Node(r.q.coords));
+        }
         if smooth {
             let mean = SageMean {
                 m: a.queries,
@@ -437,6 +511,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             chunks,
             strides: [io.q.1, io.k.1, io.v.1],
             offs: [io.q.2, io.k.2, io.v.2],
+            rope: fused.as_ref().map(Rope::of),
         };
         let pack = pack_bytes(a.queries, a.heads, a.kv_heads, fp8) / 4;
         way.push(Draft::new(prep, reads, pack));

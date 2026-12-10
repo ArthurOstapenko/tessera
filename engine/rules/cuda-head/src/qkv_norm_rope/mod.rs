@@ -175,24 +175,25 @@ impl QkvNormMrope {
     }
 }
 
-pub(crate) struct MropeHead {
-    pub(crate) src: T,
-    pub(crate) norm_node: T,
-    pub(crate) weight: T,
-    pub(crate) coords: T,
-    pub(crate) positions: usize,
-    pub(crate) heads: usize,
-    pub(crate) width: usize,
-    pub(crate) src_stride4: u32,
-    pub(crate) col_off4: u32,
-    pub(crate) axes: u32,
-    pub(crate) sections: [u32; 3],
-    pub(crate) theta: f32,
-    pub(crate) eps: f32,
-    pub(crate) interleaved: bool,
-    pub(crate) x_bf16: bool,
-    pub(crate) w_bf16: bool,
-    pub(crate) out_bf16: bool,
+/// RMSNorm and MRoPE heads over a QKV row slice.
+pub struct MropeHead {
+    pub src: T,
+    pub norm_node: T,
+    pub weight: T,
+    pub coords: T,
+    pub positions: usize,
+    pub heads: usize,
+    pub width: usize,
+    pub src_stride4: u32,
+    pub col_off4: u32,
+    pub axes: u32,
+    pub sections: [u32; 3],
+    pub theta: f32,
+    pub eps: f32,
+    pub interleaved: bool,
+    pub x_bf16: bool,
+    pub w_bf16: bool,
+    pub out_bf16: bool,
 }
 
 fn peel_qkv_slice(
