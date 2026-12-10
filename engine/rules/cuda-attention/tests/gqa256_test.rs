@@ -74,14 +74,8 @@ fn gqa256_crafted_parity() {
     let g_fp8 = ragged_gqa256_graph(1, 64, 1, 24, 2, 16, false);
     let mut fp8_ids = vec![SKIP; 16];
     fp8_ids[0] = 0;
-    let fp8_feeds = [
-        z1(24, 131_072.0),
-        z1(2, 0.0),
-        z1(2, 2.0),
-        Tensor::u32(vec![1, 16], fp8_ids),
-        Tensor::u32(vec![1], vec![0]),
-        Tensor::u32(vec![1], vec![0]),
-    ];
+    let fp8_qkv = [z1(24, 131_072.0), z1(2, 0.0), z1(2, 2.0)];
+    let fp8_feeds = common::pack_feeds(fp8_qkv, fp8_ids, vec![0], vec![0], 16);
     let fp8_exp = run_kept(&g_fp8, &[], &mut Store::default(), 0, &fp8_feeds).unwrap();
     let fp8_views: Vec<_> = fp8_feeds.iter().map(Tensor::view).collect();
     let step_sz = [(Seqs, 1), (Context, 64), (Rows, 1)];

@@ -14,6 +14,14 @@ pub const SCALE: f32 = 1.0 / 16.0;
 /// The host-tier bit of a page table entry.
 pub const HOST_BIT: u32 = 1 << 30;
 
+fn port(role: Role, ty: TensorType) -> Port {
+    Port { role, ty }
+}
+
+fn f32_ty<const N: usize>(dims: [tessera_graph::DimName; N]) -> TensorType {
+    TensorType::new(dims, DType::F32)
+}
+
 pub fn gqa_model(
     seqs: u64,
     ctx: u64,
@@ -46,41 +54,17 @@ pub fn ragged_gqa256_graph(
     with_sinks: bool,
 ) -> Graph {
     let m = gqa_model(seqs, ctx, Some(rows), heads, kv_heads, picks);
-    let kk = m.kept(TensorType::new(
-        [Seqs, Context, KvHeads, HeadDim],
-        DType::F32,
-    ));
-    let vk = m.kept(TensorType::new(
-        [Seqs, Context, KvHeads, HeadDim],
-        DType::F32,
-    ));
+    let kept = || m.kept(f32_ty([Seqs, Context, KvHeads, HeadDim]));
+    let (kk, vk) = (kept(), kept());
     let [q, k, v, ids, slots, pos] = m.entry(
         EntryKind::Step,
         [
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Rows, Heads, HeadDim], DType::F32),
-            },
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Rows, KvHeads, HeadDim], DType::F32),
-            },
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Rows, KvHeads, HeadDim], DType::F32),
-            },
-            Port {
-                role: Role::Keys,
-                ty: TensorType::new([Rows, Picks], DType::U32),
-            },
-            Port {
-                role: Role::Slots,
-                ty: TensorType::new([Rows], DType::U32),
-            },
-            Port {
-                role: Role::Positions,
-                ty: TensorType::new([Rows], DType::U32),
-            },
+            port(Role::Tokens, f32_ty([Rows, Heads, HeadDim])),
+            port(Role::Tokens, f32_ty([Rows, KvHeads, HeadDim])),
+            port(Role::Tokens, f32_ty([Rows, KvHeads, HeadDim])),
+            port(Role::Keys, TensorType::new([Rows, Picks], DType::U32)),
+            port(Role::Slots, TensorType::new([Rows], DType::U32)),
+            port(Role::Positions, TensorType::new([Rows], DType::U32)),
         ],
     );
     let ka = k.append(&kk, [&slots, &pos]);
@@ -121,25 +105,17 @@ pub fn forward_gqa256_graph(
 ) -> Graph {
     let q_dim = if queries.is_some() { Rows } else { Context };
     let m = gqa_model(seqs, keys, queries, heads, kv_heads, picks);
+    let kv = || port(Role::Tokens, f32_ty([Seqs, Context, KvHeads, HeadDim]));
     let [q, k, v, ids] = m.entry(
         EntryKind::Forward,
         [
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Seqs, q_dim, Heads, HeadDim], DType::F32),
-            },
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32),
-            },
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32),
-            },
-            Port {
-                role: Role::Keys,
-                ty: TensorType::new([Seqs, q_dim, Picks], DType::U32),
-            },
+            port(Role::Tokens, f32_ty([Seqs, q_dim, Heads, HeadDim])),
+            kv(),
+            kv(),
+            port(
+                Role::Keys,
+                TensorType::new([Seqs, q_dim, Picks], DType::U32),
+            ),
         ],
     );
     let out = m.attend(mask, SCALE, [&q, &k, &v], Some(&ids));
@@ -211,6 +187,25 @@ pub fn assert_out(label: &str, got: &[Tensor], want: &[Tensor], tol: f32) {
     );
 }
 
+/// Step feeds: q, k, v, picked ids, slots and positions.
+pub fn pack_feeds(
+    [q, k, v]: [Tensor; 3],
+    ids: Vec<u32>,
+    slots: Vec<u32>,
+    positions: Vec<u32>,
+    picks: usize,
+) -> [Tensor; 6] {
+    let r = slots.len();
+    [
+        q,
+        k,
+        v,
+        Tensor::u32(vec![r, picks], ids),
+        Tensor::u32(vec![r], slots),
+        Tensor::u32(vec![r], positions),
+    ]
+}
+
 pub struct EmptySinkCase {
     pub graph: Graph,
     pub weight: Tensor,
@@ -228,22 +223,9 @@ pub fn empty_sink_case() -> EmptySinkCase {
     ids0[0] = 0;
     let mut ids1 = vec![SKIP; 32];
     ids1[23] = 0;
-    let f0 = [
-        z1(24, 0.0),
-        z1(2, 0.0),
-        z1(2, 2.0),
-        Tensor::u32(vec![1, 32], ids0),
-        Tensor::u32(vec![1], vec![0]),
-        Tensor::u32(vec![1], vec![0]),
-    ];
-    let f1 = [
-        z1(24, 0.0),
-        z1(2, 0.0),
-        z1(2, 2.0),
-        Tensor::u32(vec![1, 32], ids1),
-        Tensor::u32(vec![1], vec![0]),
-        Tensor::u32(vec![1], vec![1]),
-    ];
+    let qkv = || [z1(24, 0.0), z1(2, 0.0), z1(2, 2.0)];
+    let f0 = pack_feeds(qkv(), ids0, vec![0], vec![0], 32);
+    let f1 = pack_feeds(qkv(), ids1, vec![0], vec![1], 32);
     let mut store = Store::default();
     let w0 = run_kept(&graph, std::slice::from_ref(&weight), &mut store, 0, &f0).unwrap();
     let w1 = run_kept(&graph, std::slice::from_ref(&weight), &mut store, 0, &f1).unwrap();

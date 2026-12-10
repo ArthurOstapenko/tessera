@@ -33,6 +33,21 @@ fn draw_f32(len: usize, state: &mut u64) -> Vec<f32> {
         .collect()
 }
 
+/// Noise q, k and v feeds over 32 picks.
+fn noise_feeds(slots: Vec<u32>, pos: Vec<u32>, ctx: usize, seed: &mut u64) -> [Tensor; 6] {
+    let (rows, ids) = (pos.len(), make_ids(&pos, 32, ctx, false));
+    let mut draw = |shape: Vec<usize>| {
+        let n = shape.iter().product();
+        Tensor::f32(shape, draw_f32(n, seed))
+    };
+    let qkv = [
+        draw(vec![rows, 24, 256]),
+        draw(vec![rows, 2, 256]),
+        draw(vec![rows, 2, 256]),
+    ];
+    common::pack_feeds(qkv, ids, slots, pos, 32)
+}
+
 fn exact_dev_min1(settings: &tessera_lower::Settings) -> Device {
     let mut dev = Device::guess(settings)
         .pinned(Pins::all(F32_FORM))
@@ -383,21 +398,8 @@ fn check_split_pool(settings: &tessera_lower::Settings) {
     }
 
     let mut seed = 713u64;
-    let make_step = |start: u32, rows: usize, n: &mut u64| {
-        let slots = vec![0u32; rows];
-        let pos: Vec<u32> = (start..start + rows as u32).collect();
-        let ids = make_ids(&pos, 32, 32, false);
-        vec![
-            Tensor::f32(vec![rows, 24, 256], draw_f32(rows * 24 * 256, n)),
-            Tensor::f32(vec![rows, 2, 256], draw_f32(rows * 2 * 256, n)),
-            Tensor::f32(vec![rows, 2, 256], draw_f32(rows * 2 * 256, n)),
-            Tensor::u32(vec![rows, 32], ids),
-            Tensor::u32(vec![rows], slots),
-            Tensor::u32(vec![rows], pos),
-        ]
-    };
-    let pre_in = make_step(0, 16, &mut seed);
-    let dec_in = make_step(16, 4, &mut seed);
+    let pre_in = noise_feeds(vec![0; 16], (0..16).collect(), 32, &mut seed);
+    let dec_in = noise_feeds(vec![0; 4], (16..20).collect(), 32, &mut seed);
     let mut store = Store::default();
     let want_pre = run_kept(&g, &[], &mut store, 0, &pre_in).unwrap();
     let want_dec = run_kept(&g, &[], &mut store, 0, &dec_in).unwrap();
@@ -424,10 +426,7 @@ fn check_split_pool(settings: &tessera_lower::Settings) {
     // Demote sparse phys page 1 to host and poison VRAM.
     assert!(runner.move_kv_pages(Move::Demote, &[(1, 2)]).unwrap());
     let pbytes = 16 * 2 * 256 * 4;
-    let poison: Vec<u8> = vec![f32::NAN; 16 * 2 * 256]
-        .into_iter()
-        .flat_map(f32::to_le_bytes)
-        .collect();
+    let poison = f32::NAN.to_le_bytes().repeat(16 * 2 * 256);
     for &(_, slot) in &plan_pre.kept[..2] {
         runner.held_mut().upload_at(slot, pbytes, &poison).unwrap();
     }
@@ -500,15 +499,7 @@ fn check_bucketed_rows(settings: &tessera_lower::Settings) {
             pos.push(cursor[s]);
             cursor[s] += 1;
         }
-        let ids = make_ids(&pos, 32, 64, false);
-        let raw = vec![
-            Tensor::f32(vec![live, 24, 256], draw_f32(live * 24 * 256, &mut seed)),
-            Tensor::f32(vec![live, 2, 256], draw_f32(live * 2 * 256, &mut seed)),
-            Tensor::f32(vec![live, 2, 256], draw_f32(live * 2 * 256, &mut seed)),
-            Tensor::u32(vec![live, 32], ids),
-            Tensor::u32(vec![live], slots),
-            Tensor::u32(vec![live], pos),
-        ];
+        let raw = noise_feeds(slots, pos, 64, &mut seed);
         let want = run_kept(&g, &[], &mut store, 0, &raw).unwrap();
         let padded = [
             pad_f32(&raw[0], bucket),
@@ -520,10 +511,7 @@ fn check_bucketed_rows(settings: &tessera_lower::Settings) {
         ];
         let views: Vec<_> = padded.iter().map(Tensor::view).collect();
         let out_slot = plan.outputs[0].slot;
-        let sentinel: Vec<u8> = vec![-777.0f32; bucket * 24 * 256]
-            .into_iter()
-            .flat_map(f32::to_le_bytes)
-            .collect();
+        let sentinel = (-777.0f32).to_le_bytes().repeat(bucket * 24 * 256);
         runner.held_mut().upload(out_slot, &sentinel).unwrap();
         runner.bind(Rows, live as u32);
         let got = runner.run(&views).unwrap();

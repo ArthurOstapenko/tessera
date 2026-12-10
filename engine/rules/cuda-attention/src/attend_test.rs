@@ -280,6 +280,7 @@ fn mla_fp8_opt() {
     let opt = with_knob(base.clone(), "fast_mla_attend:fp8_q=1");
     let opt64 = with_knob(base.clone(), "fast_mla_attend_64:fp8_q=1");
     let i4 = with_knob(kept_dev(INT4_FORM), "fast_mla_attend:fp8_q=1");
+    let (bf, f32d, i4n) = (kept_dev(BF16_FORM), kept_dev(F32_FORM), kept_dev(INT4_FORM));
     let (m, m64): (Check, Check) = (check_mla, check_mla64);
     for sinks in [false, true] {
         let mut g = ring_graph_sinks(32, 1, MLA_WIDTH as u64, true, sinks);
@@ -288,10 +289,16 @@ fn mla_fp8_opt() {
         slice_latent(&mut g64);
         let gnp = ring_graph_sinks(64, 1, MLA_LATENT as u64, true, sinks);
         let gnp32 = ring_graph_sinks(32, 1, MLA_LATENT as u64, true, sinks);
+        let gnp16 = ring_graph_sinks(16, 1, MLA_LATENT as u64, true, sinks);
         for (gr, dev, rows, check, want) in [
             (&g, &base, 4, m, "tessera_mla_attend_512_fp8"),
             (&g, &opt, 4, m, "tessera_mla_attend_fp8_v512"),
             (&gnp32, &opt, 4, m, "tessera_mla_attend_nope_fp8_v512"),
+            (&gnp32, &base, 4, m, "tessera_mla_attend_nope_fp8"),
+            (&gnp16, &base, 4, m, "tessera_mla_attend_nope_fp8"),
+            (&gnp32, &bf, 4, m, "tessera_mla_attend_nope_bf16"),
+            (&gnp32, &f32d, 4, m, "tessera_mla_attend_nope_f32"),
+            (&gnp32, &i4n, 4, m, "tessera_mla_attend_nope_int4"),
             (&g64, &base, 4, m64, "tessera_mla_attend_64_512_fp8"),
             (&g64, &opt64, 4, m64, "tessera_mla_attend_64_fp8_v512"),
             (&g, &opt64, 128, m64, "tessera_mla_attend_64_fp8_v512"),
@@ -299,22 +306,22 @@ fn mla_fp8_opt() {
         ] {
             assert_eq!(entry_of(&ring_tree(gr, dev, rows), check), want);
         }
-        let ti = ring_tree(&g, &i4, 16);
-        let oi = ti.node(ti.outputs[0].0).args[0];
-        let d32 = check_mla(&ti, oi).unwrap().unwrap();
-        let d16 = check_mla_fallback(&ti, oi).unwrap().unwrap();
-        assert_eq!(d32[0].kernel.source().entry(), MLA_I4_32_ENTRY);
-        assert_eq!(
-            d16[0].kernel.source().entry(),
-            "tessera_mla_attend_int4_v512"
-        );
-        assert!(d32[0].kernel.needs().mxfp8_tile && !d16[0].kernel.needs().mxfp8_tile);
-        let tn = ring_tree(&gnp32, &i4, 16);
-        assert_eq!(entry_of(&tn, m), MLA_NOPE_I4_32_ENTRY);
-        assert_eq!(
-            entry_of(&tn, check_mla_fallback),
-            "tessera_mla_attend_nope_int4_v512"
-        );
+        for (gr, w32, w16) in [
+            (&g, MLA_I4_32_ENTRY, "tessera_mla_attend_int4_v512"),
+            (
+                &gnp32,
+                MLA_NOPE_I4_32_ENTRY,
+                "tessera_mla_attend_nope_int4_v512",
+            ),
+        ] {
+            let ti = ring_tree(gr, &i4, 16);
+            let oi = ti.node(ti.outputs[0].0).args[0];
+            let at = |f: Check| f(&ti, oi).unwrap().unwrap().remove(0);
+            let (d32, d16) = (at(check_mla), at(check_mla_fallback));
+            assert_eq!(d32.kernel.source().entry(), w32);
+            assert_eq!(d16.kernel.source().entry(), w16);
+            assert!(d32.kernel.needs().mxfp8_tile && !d16.kernel.needs().mxfp8_tile);
+        }
     }
 }
 
@@ -618,47 +625,6 @@ fn sm121_indexer_qt_plan() {
     for i in 0..rs.len() {
         assert_eq!(tune::indexer_qt_tile(rs[i], cs[i] * 1024, tune), ws[i]);
     }
-}
-
-#[test]
-fn mla_nope_matches() {
-    let mut g = ring_graph(32, 1, MLA_LATENT as u64, true);
-    g.dims[1] = Dim::bounded(Rows, 64);
-    let chk = |f: &'static dyn Load, q: bool, r: u64, w: &str| {
-        let dev = if q {
-            with_knob(kept_dev(f), "fast_mla_attend:fp8_q=1")
-        } else {
-            kept_dev(f)
-        };
-        let t = ring_tree(&g, &dev, r);
-        let at = if f.name() == "int4" {
-            t.node(t.outputs[0].0).args[0]
-        } else {
-            t.outputs[0].0
-        };
-        let d = check_mla(&t, at).unwrap().unwrap();
-        assert_eq!(
-            (d[0].kernel.name(), d[0].kernel.source().entry()),
-            ("fast_mla_attend", w)
-        );
-        if w == MLA_NOPE_I4_32_ENTRY {
-            let fb = check_mla_fallback(&t, at).unwrap().unwrap();
-            assert_eq!(
-                fb[0].kernel.source().entry(),
-                "tessera_mla_attend_nope_int4_v512"
-            );
-            assert!(d[0].kernel.needs().mxfp8_tile && !fb[0].kernel.needs().mxfp8_tile);
-        }
-    };
-    chk(FP8_FORM, false, 4, "tessera_mla_attend_nope_fp8");
-    chk(FP8_FORM, true, 4, "tessera_mla_attend_nope_fp8_v512");
-    chk(BF16_FORM, false, 4, "tessera_mla_attend_nope_bf16");
-    chk(F32_FORM, false, 4, "tessera_mla_attend_nope_f32");
-    chk(INT4_FORM, false, 4, "tessera_mla_attend_nope_int4");
-    chk(INT4_FORM, true, 16, MLA_NOPE_I4_32_ENTRY);
-    let g16 = ring_graph(16, 1, MLA_LATENT as u64, true);
-    let t16 = ring_tree(&g16, &kept_dev(FP8_FORM), 4);
-    assert_eq!(entry_of(&t16, check_mla), "tessera_mla_attend_nope_fp8");
 }
 
 #[test]
