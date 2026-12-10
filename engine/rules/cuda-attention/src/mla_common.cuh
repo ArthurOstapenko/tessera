@@ -582,6 +582,7 @@ template <u32 NT>
 static __device__ __forceinline__ void mla_mx8_store_o(
     const mla_args& a, const float o[NT][4], const float* l_ptr, const float* m_ptr,
     u32 row, u32 h0, u32 split, u32 d_base, u32 g, u32 t, u32 tid_hg, u32 nh_lim) {
+    static_assert((NT & 1u) == 0u, "mla_mx8_store_o requires even NT");
 #pragma unroll
     for (u32 hi = 0u; hi < 2u; hi++) {
         u32 head = g + (hi << 3u);
@@ -590,20 +591,16 @@ static __device__ __forceinline__ void mla_mx8_store_o(
         u64 base = a.splits == 1u ? u64(row * a.heads + h0 + head) * 512ull
                                   : (u64(row * a.heads + h0 + head) * a.splits + split) * 516ull;
 #pragma unroll
-        for (u32 nt = 0u; nt < NT; nt++) {
-            u32 col = d_base + (nt >> 1u) * 16u + (t << 2u) + (nt & 1u);
-            float ov0 = o[nt][hi * 2u] * inv, ov1 = o[nt][hi * 2u + 1u] * inv;
-#if defined(Y_BF16)
-            mma::store_y(a.part, base + col, ov0); mma::store_y(a.part, base + col + 2u, ov1);
-#else
-            asm volatile("st.global.cs.f32 [%0], %1;" :: "l"(a.part + base + col), "f"(ov0));
-            asm volatile("st.global.cs.f32 [%0], %1;" :: "l"(a.part + base + col + 2u), "f"(ov1));
-#endif
+        for (u32 nt = 0u; nt < NT; nt += 2u) {
+            u32 col = d_base + nt * 8u + (t << 2u);
+            mma::store_y4(a.part + base + col, make_float4(
+                o[nt][hi * 2u] * inv, o[nt + 1u][hi * 2u] * inv,
+                o[nt][hi * 2u + 1u] * inv, o[nt + 1u][hi * 2u + 1u] * inv));
         }
     }
     if (a.splits > 1u && tid_hg < nh_lim && h0 + tid_hg < a.heads) {
         u64 base = (u64(row * a.heads + h0 + tid_hg) * a.splits + split) * 516ull;
-        mma::store_y(a.part, base + 512u, m_ptr[tid_hg]); mma::store_y(a.part, base + 513u, l_ptr[tid_hg]);
+        mma::store_y2(a.part + base + 512u, m_ptr[tid_hg], l_ptr[tid_hg]);
     }
 }
 #endif
