@@ -223,7 +223,7 @@ fn ver_load(k: &CudaMxfp8Verify, _: usize) -> Option<Load> {
     let w_loads = if k512 { 4.125 } else { 4.25 };
     let (sk_st, sk_fl, sk_sp) = if k.ks > 1 {
         let pe = (m * BN) as f64 / (THREADS as f64 * trips);
-        (pe, pe * k.ks as f64, 1.0 / (THREADS as f64 * trips))
+        (pe, pe, 1.0 / (THREADS as f64 * trips))
     } else {
         (0.0, 0.0, 0.0)
     };
@@ -231,7 +231,7 @@ fn ver_load(k: &CudaMxfp8Verify, _: usize) -> Option<Load> {
         float: 8.0 * nt + sk_fl,
         int: 8.0 + if k512 { 4.0 } else { 8.0 },
         special: sk_sp,
-        loads: w_loads + x_loads + sk_fl * 0.25,
+        loads: w_loads + x_loads,
         stores: sk_st,
         width: (w_loads * 16.0 + x_loads * (4 * x_e) as f64) / (w_loads + x_loads),
         fresh: 1.0,

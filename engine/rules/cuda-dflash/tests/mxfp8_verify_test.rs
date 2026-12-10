@@ -14,14 +14,13 @@ use tessera_testkit::{Noise, cosine_f32};
 use tessera_trace::{EntryKind::Forward, Linear, Model, Port, Role::Logits};
 
 fn dev_p(arch: &str, u: usize, bw: f64, mx8: bool, b: bool, c: Compute) -> Device {
-    let mut l = Limits::assumed();
+    let (mut l, io) = (Limits::assumed(), [F32_FORM, BF16_FORM][usize::from(b)]);
     (l.lanes, l.group_bytes, l.dynamic_group_bytes) = (32, 48 << 10, 99 << 10);
     let mut p = Platform::host(l);
     (p.backend, p.arch, p.name) = ("cuda".into(), arch.into(), arch.into());
     (p.units, p.bandwidth, p.integrated, p.memory) = (u, bw, arch == "sm_121a", 1 << 37);
     let r = p.row.as_mut().unwrap();
     (r.bf16_tile, r.mxfp8_tile) = (Some([16, 8, 16]), mx8.then_some([16, 8, 32]));
-    let io = [F32_FORM, BF16_FORM][usize::from(b)];
     let pins = Pins::default().pin("w", named("mxfp8").unwrap());
     let d = Device::default().on(p);
     d.pinned(pins.activations(io).outputs(io)).with_compute(c)
@@ -69,11 +68,12 @@ fn verify_wins() {
         Source::Fixed { entry, text, .. } => (entry, text[Backend::Cuda]),
         _ => panic!("fixed"),
     };
-    let sh = [(3584, 7168, 0, 1), (7168, 576, 0, 0), (1535, 7168, 1, 1)];
+    let sh = [(3584, 7168, 0, 1), (7168, 576, 0, 0)];
+    let sk = [(1535, 7168, 1, 1), (1536, 6144, 1, 1)];
     for (arch, u, bw) in [("sm_121a", 48, 273e9), ("sm_120a", 170, 1792e9)] {
         for b in [true, false] {
             let d = dev_p(arch, u, bw, true, b, Compute::Bf16);
-            for (n, k, sk, k5) in sh {
+            for (n, k, sk, k5) in [sh, sk].concat() {
                 for m in [5, 7, 8, 12, 16] {
                     let pl = lo(n, k, m, b, 0, &d);
                     let (e, t) = meta(&pl);
