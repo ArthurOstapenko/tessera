@@ -522,3 +522,74 @@ fn device_draws_match_host() {
         let _ = tessera_gpukit::backend::dispatch(Some(backend), Parity);
     }
 }
+
+#[test]
+fn guided_device_matches_host() {
+    use tessera_engine::{Batch, Event, Fair, Recipe, Weight};
+
+    struct EvenOnly {
+        vocab: usize,
+        words: usize,
+    }
+    impl Guide for EvenOnly {
+        fn allowed(&mut self) -> Result<Allowed, Fault> {
+            let mut bits = vec![0u32; self.words];
+            for id in (0..self.vocab).step_by(2) {
+                bits[id / 32] |= 1u32 << (id % 32);
+            }
+            Ok(Allowed::from_bits(bits))
+        }
+        fn accept(&mut self, _: u32) -> Result<(), Fault> {
+            Ok(())
+        }
+    }
+
+    let mut base = Config::toy(1, 32);
+    let g_plain = stepper::<Norm, Swiglu>(&base);
+    base.stack.steps = Steps::Masked;
+    let g_masked = stepper::<Norm, Swiglu>(&base);
+    let w: Vec<Weight> = weights(&g_plain, &mut Noise(77))
+        .into_iter()
+        .map(Weight::Floats)
+        .collect();
+    let run_with = |g: &tessera_graph::Graph, settings: &Settings| -> Vec<u32> {
+        let mut eng = Engine::open(g.clone(), 32, &Recipe::default(), settings).unwrap();
+        for (i, wi) in w.iter().enumerate() {
+            eng.load_weight(i as u32, wi).unwrap();
+        }
+        let vocab = base.stack.vocab as usize;
+        let words = eng.words().unwrap_or_else(|| vocab.div_ceil(32));
+        let mut batch = Batch::new(&mut eng, Box::new(Fair));
+        let mut out = Vec::new();
+        let req = Request {
+            tokens: vec![1, 3, 5, 7],
+            max_tokens: 12,
+            guide: Some(Box::new(EvenOnly { vocab, words })),
+            sampling: Sampling {
+                temperature: 0.7,
+                top_p: 0.8,
+                top_k: 20,
+                seed: Some(42),
+                ..Sampling::default()
+            },
+            ..Request::default()
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        batch.submit(req, Box::new(move |e| tx.send(e).is_ok()));
+        while batch.step().unwrap() {}
+        for ev in rx.try_iter() {
+            if let Event::Token(id) = ev {
+                assert_eq!(id % 2, 0, "masked token {id} leaked through sampler");
+                out.push(id);
+            }
+        }
+        out
+    };
+
+    for s in runs() {
+        let host_ids = run_with(&g_plain, &s);
+        let dev_ids = run_with(&g_masked, &s);
+        assert_eq!(host_ids.len(), 12);
+        assert_eq!(dev_ids, host_ids);
+    }
+}

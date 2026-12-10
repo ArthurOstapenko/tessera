@@ -913,12 +913,19 @@ impl<'a> Batch<'a> {
             edited,
             self.allowed(&owners),
         ) {
-            (true, false, None) if !need_lp && self.engine.can_sample_rows() => {
+            (true, false, allowed)
+                if !need_lp
+                    && self.engine.can_sample_rows()
+                    && (allowed.is_none() || self.engine.words().is_some()) =>
+            {
                 let mut params = Vec::with_capacity(owners.len());
                 for &(at, _) in &owners {
                     params.push(self.active[at].sampler.device_row());
                 }
-                Picked::Ids(self.engine.last_sampled(&rows, &params)?)
+                Picked::Ids(
+                    self.engine
+                        .last_sampled(&rows, &params, allowed.as_deref())?,
+                )
             }
             (true, _, allowed) => {
                 let (mut logits, vocab) = self.engine.last_logits(&rows)?;

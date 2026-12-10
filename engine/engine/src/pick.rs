@@ -145,15 +145,27 @@ impl Engine {
         self.vocab.is_some() && self.runner.can_sample_rows()
     }
 
-    /// Draws each row's last token on the device.
+    /// Draws each row's last token on device with optional mask.
     pub(crate) fn last_sampled(
         &mut self,
         rows: &[Row],
         params: &[tessera_run::SampleRow],
+        allowed: Option<&[Allowed]>,
     ) -> Result<Vec<u32>, Error> {
         let (picks, vocab) = (crate::ends(rows), self.vocab.ok_or(Error::Scores)?);
+        let head = match allowed {
+            Some(allowed) => {
+                if allowed.len() != picks.len() {
+                    return Err(Error::Mask);
+                }
+                let words = self.words.ok_or(Error::Mask)?;
+                let bits = allowed.iter().flat_map(|a| a.bits(words)).collect();
+                crate::Head::Full(Some(bits))
+            }
+            None => crate::Head::Full(None),
+        };
         let wants = Wants::role(&self.graph, self.full, Role::Logits);
-        let out = self.run(rows, &picks, crate::Head::Full(None), wants)?[0];
+        let out = self.run(rows, &picks, head, wants)?[0];
         let ids = match self.runner.sample_rows(out, vocab, params)? {
             Some(ids) => ids,
             // Packed logits draw on the host, with the same units.
