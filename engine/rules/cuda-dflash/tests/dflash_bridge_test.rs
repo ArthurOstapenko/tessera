@@ -10,6 +10,7 @@ use tessera_testkit::{Noise, graphs::floats, max_abs_diff};
 use tessera_trace::{EntryKind, Linear, Model, Norm, Port, Role, Tensor, Vector};
 
 type Io<'a> = (&'a [IT], &'a [IT], &'a [f32]);
+const RIVAL: &str = "cuda_batched";
 fn pt(d: &[u64], dt: DType) -> Port {
     let ds: Vec<DimExpr> = d.iter().map(|&x| x.into()).collect();
     let (role, ty) = (Role::Tokens, TensorType::new(ds, dt));
@@ -141,7 +142,7 @@ fn dflash_bridge_suite() {
         let _ = (r > 0).then(|| d.knobs.parse(&format!("{pfx}:rn_warps={r}")).unwrap());
         d
     };
-    let lo = |g: &Graph, d: &Device| tl::lower(g, 0, &[], d).unwrap();
+    let lo = |g: &Graph, d: &Device| tl::lower(g, 0, &[], &d.clone().without(RIVAL)).unwrap();
     let has = |p: &Plan, e: &str| p.steps.iter().any(|s| s.kernel.name() == e);
     let no_r = |p: &Plan| p.steps.iter().all(|s| s.rule != RULE);
     let nr = |g: &Graph, d: &Device| assert!(no_r(&lo(g, d)));
