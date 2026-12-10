@@ -3,6 +3,7 @@
 use super::tuned::Policy;
 use super::{Admitted, retire_from};
 use crate::batch_dual::round::{Round, SlotDraft};
+use crate::solo::decode_told;
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::{Error, ExactAdopt, Request, Sink, queue_request};
 use tessera_models::dflash_ttt::TttState;
@@ -105,7 +106,8 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
             let Some(told) = target.told(&mine)? else {
                 return Ok(());
             };
-            let Some((want_hash, cancelled, admitted, timing, policy, ttt)) = decode_round(&told)
+            let Some((want_hash, cancelled, admitted, timing, policy, ttt)) =
+                decode_told(&told, decode_round)?
             else {
                 return Ok(());
             };

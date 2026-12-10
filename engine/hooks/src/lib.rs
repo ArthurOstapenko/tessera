@@ -404,6 +404,8 @@ pub enum Error {
     Stateful,
     #[error("guides need a single-rank speculative loop")]
     Guided,
+    #[error("a rank message does not decode")]
+    Wire,
 }
 
 /// A token at a position, in a slot's sequence.

@@ -2,9 +2,12 @@ use super::BatchCore;
 use super::admit::Ask;
 use super::mode::{Flight, Mode};
 use super::tuned::{Policy, lone};
+use super::wire::{decode_round, encode_round};
+use crate::solo::decode_told;
 use crate::suffix::SuffixCfg;
 use tessera_engine::testing::open_engine;
 use tessera_engine_comm::{Reader, Writer};
+use tessera_engine_hooks::Error;
 use tessera_lower::{Recipe, Settings};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::shared::Swiglu;
@@ -65,4 +68,9 @@ fn policy_sends_depth_probe() {
     let mut w = Writer(Vec::new());
     sent.encode(&mut w);
     assert_eq!(Policy::decode(&mut Reader(&w.0)), Some(sent));
+    let round = encode_round(9, &[1], &[], None, sent, &[]);
+    assert!(decode_told(&round, decode_round).unwrap().is_some());
+    let cut = decode_told(&round[..round.len() - 1], decode_round);
+    assert!(matches!(cut, Err(Error::Wire)));
+    assert!(decode_told(&[], decode_round).unwrap().is_none());
 }

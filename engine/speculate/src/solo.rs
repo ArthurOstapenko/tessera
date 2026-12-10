@@ -132,7 +132,18 @@ fn decode_req<T>(
         chunk: (chunk > 0).then_some(chunk),
         gumbel,
     };
-    Some((req, patches, policy))
+    r.is_empty().then_some((req, patches, policy))
+}
+
+/// Decodes rank 0's bytes. Empty bytes dismiss and give None.
+pub(crate) fn decode_told<T>(
+    told: &[u8],
+    decode: impl FnOnce(&[u8]) -> Option<T>,
+) -> Result<Option<T>, Error> {
+    if told.is_empty() {
+        return Ok(None);
+    }
+    decode(told).ok_or(Error::Wire).map(Some)
 }
 
 /// Shared follower outer loop receiving SPMD speculative requests.
@@ -146,7 +157,8 @@ pub(crate) fn follow_loop<T>(
         let Some(told) = target.told(&mine)? else {
             return Ok(());
         };
-        let Some((req, patches, policy)) = decode_req(&told, &mut decode) else {
+        let decoded = decode_told(&told, |b| decode_req(b, &mut decode))?;
+        let Some((req, patches, policy)) = decoded else {
             return Ok(());
         };
         if let Some(lanes) = target.lanes_mut()

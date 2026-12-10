@@ -268,8 +268,8 @@ impl Engine {
         }
         match self.heard(mine)? {
             Heard::Launch(told) => Ok(Some(told)),
-            // Followers take tunes through `heed`.
-            Heard::Tune(_) => Ok(Some(Vec::new())),
+            // Tunes go through `heed`.
+            Heard::Tune(_) => Err(Error::Wire),
         }
     }
 
