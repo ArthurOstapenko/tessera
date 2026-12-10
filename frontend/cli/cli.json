@@ -230,6 +230,10 @@
           "takes": false
         },
         {
+          "flag": "--magic-prompt-prefix-cache",
+          "takes": false
+        },
+        {
           "flag": "--fp8-attention",
           "takes": false
         },
@@ -621,6 +625,10 @@
         },
         {
           "flag": "--no-magic-prompt-grammar",
+          "takes": false
+        },
+        {
+          "flag": "--magic-prompt-prefix-cache",
           "takes": false
         },
         {
@@ -1082,6 +1090,10 @@
           "takes": false
         },
         {
+          "flag": "--magic-prompt-prefix-cache",
+          "takes": false
+        },
+        {
           "flag": "--fp8-attention",
           "takes": false
         },
@@ -1495,6 +1507,10 @@
         },
         {
           "flag": "--no-magic-prompt-grammar",
+          "takes": false
+        },
+        {
+          "flag": "--magic-prompt-prefix-cache",
           "takes": false
         },
         {
@@ -1928,6 +1944,10 @@
           "takes": false
         },
         {
+          "flag": "--magic-prompt-prefix-cache",
+          "takes": false
+        },
+        {
           "flag": "--fp8-attention",
           "takes": false
         },
@@ -2222,6 +2242,10 @@
             },
             {
               "flag": "--no-magic-prompt-grammar",
+              "takes": false
+            },
+            {
+              "flag": "--magic-prompt-prefix-cache",
               "takes": false
             },
             {

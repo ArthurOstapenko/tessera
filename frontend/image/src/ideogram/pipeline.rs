@@ -54,6 +54,8 @@ pub struct IdeogramOptions {
     pub magic_dtype: String,
     pub magic_head_dtype: String,
     pub magic_grammar: bool,
+    /// Keeps system prompt rows between calls. Changes sampled text.
+    pub magic_prefix_cache: bool,
     /// FP8 attention in the DiT: faster, with more drift.
     pub fp8_attention: bool,
     pub snapback: bool,
@@ -80,6 +82,7 @@ impl Default for IdeogramOptions {
             magic_dtype: "int4_g32".into(),
             magic_head_dtype: "mxfp8".into(),
             magic_grammar: true,
+            magic_prefix_cache: false,
             fp8_attention: false,
             snapback: true,
             verify_caption: true,

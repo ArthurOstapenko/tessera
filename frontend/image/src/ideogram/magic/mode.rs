@@ -168,11 +168,8 @@ pub(crate) fn open_engine(
                 );
             }
             let local = LocalMagicPrompt::open(
-                &dir.join("text_encoder"),
-                &lora_dir,
-                &opts.magic_dtype,
-                &opts.magic_head_dtype,
-                opts.magic_grammar,
+                [&dir.join("text_encoder"), &lora_dir],
+                opts,
                 &overrides.under("text_encoder"),
                 settings,
                 progress,

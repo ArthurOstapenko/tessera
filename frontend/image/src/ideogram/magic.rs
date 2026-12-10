@@ -5,6 +5,7 @@ pub(super) mod remote;
 mod schema;
 pub(super) mod thumb;
 
+use super::pipeline::IdeogramOptions;
 use image::ImageEncoder;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
@@ -403,19 +404,21 @@ fn max_positions(text_dir: &Path, overrides: &Overrides) -> Result<usize, Error>
         .ok_or_else(|| "text encoder config has no max_position_embeddings".into())
 }
 
-/// Caption call rows: prompt, a full brief and answer.
-fn base_context(tokenizer: &Hf, prompts: &SystemPrompts) -> Result<usize, Error> {
+/// Rows of the longest system prompt turn.
+fn system_rows(tokenizer: &Hf, prompts: &SystemPrompts) -> Result<usize, Error> {
     let mut longest = 0;
     for system in prompts.all() {
         longest = longest.max(tokenizer.encode_special(&chat_text(system, "", 0))?.len());
     }
-    Ok(longest + 2 * DEFAULT_MAX_NEW_TOKENS)
+    Ok(longest)
 }
 
 /// Builds the LoRA-merged text engine for a given context.
 struct Opener {
     text_dir: PathBuf,
     lora_dir: PathBuf,
+    /// Kept rows past one answer's context, for finished prompts.
+    spare: usize,
     weight_dtype: String,
     head_dtype: String,
     masked: bool,
@@ -455,6 +458,10 @@ impl Opener {
             ..Recipe::default()
         };
         tessera_engine::keep_bf16_kept(&mut recipe);
+        // Spare rows let a new answer share kept prompt rows.
+        if self.spare > 0 {
+            recipe.share_kept(context + self.spare);
+        }
         let count = bundle.graph.weights.len() as u32;
         let mut engine = Engine::open(bundle.graph, context, &recipe, &self.settings)
             .map_err(|e| e.to_string())?;
@@ -658,13 +665,9 @@ impl Drop for LocalMagicPrompt {
 
 impl LocalMagicPrompt {
     /// Opens the LoRA-merged Qwen3-VL engine and vision tower.
-    #[allow(clippy::too_many_arguments)]
     pub fn open(
-        text_dir: &Path,
-        lora_dir: &Path,
-        weight_dtype: &str,
-        head_dtype: &str,
-        use_grammar: bool,
+        [text_dir, lora_dir]: [&Path; 2],
+        opts: &IdeogramOptions,
         overrides: &Overrides,
         settings: &Settings,
         progress: &Progress,
@@ -679,13 +682,16 @@ impl LocalMagicPrompt {
             .into());
         }
         let max_rows = max_positions(text_dir, overrides)?;
-        let base = base_context(&Hf::open_dir(lora_dir)?, &prompts)?.min(max_rows);
+        let system = system_rows(&Hf::open_dir(lora_dir)?, &prompts)?;
+        // Caption call rows: prompt, a full brief and answer.
+        let base = (system + 2 * DEFAULT_MAX_NEW_TOKENS).min(max_rows);
         let opener = Opener {
             text_dir: text_dir.to_path_buf(),
             lora_dir: lora_dir.to_path_buf(),
-            weight_dtype: weight_dtype.to_string(),
-            head_dtype: head_dtype.to_string(),
-            masked: use_grammar && cfg!(feature = "guided"),
+            spare: if opts.magic_prefix_cache { system } else { 0 },
+            weight_dtype: opts.magic_dtype.clone(),
+            head_dtype: opts.magic_head_dtype.clone(),
+            masked: opts.magic_grammar && cfg!(feature = "guided"),
             overrides: overrides.clone(),
             settings: settings.clone(),
         };

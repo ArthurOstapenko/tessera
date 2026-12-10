@@ -32,6 +32,7 @@ const IDEOGRAM_FLAGS: &[Flag] = &[
     Flag::text("--magic-prompt-url", "<url>"),
     Flag::text("--magic-prompt-model", "<name>"),
     Flag::switch("--no-magic-prompt-grammar"),
+    Flag::switch("--magic-prompt-prefix-cache"),
     Flag::switch("--fp8-attention"),
     Flag::switch("--no-snapback"),
     Flag::switch("--no-verify-caption"),
@@ -110,6 +111,7 @@ fn open_ideogram(load: &Load, settings: Settings) -> Result<(), String> {
     if load.on("--no-magic-prompt-grammar") {
         opts.magic_grammar = false;
     }
+    opts.magic_prefix_cache = load.on("--magic-prompt-prefix-cache");
     opts.fp8_attention = load.on("--fp8-attention");
     opts.shape = o.knobs();
     if load.on("--no-snapback") {
