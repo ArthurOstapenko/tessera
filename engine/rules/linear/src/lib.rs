@@ -77,20 +77,32 @@ pub fn find_mxfp8_siblings(
     min_n: usize,
     k_align: usize,
 ) -> Option<SiblingGroup> {
+    find_mxfp8_siblings_with(tree, at, min_n, k_align, false)
+}
+
+/// Collects sibling MXFP8 matmuls, optionally allowing BF16 downstream readers.
+pub fn find_mxfp8_siblings_with(
+    tree: &tessera_lower::Tree,
+    at: tessera_lower::T,
+    min_n: usize,
+    k_align: usize,
+    allow_bf16_readers: bool,
+) -> Option<SiblingGroup> {
     use tessera_lower::T;
     let first = check_mm_base_with(tree, at, true, false)?.ok()?;
+    let y_form = tree.node(at).form.name();
+    let y_bf16 = matches!(y_form, "bf16");
+    if !y_bf16 && y_form != "f32" {
+        return None;
+    }
+    let skip_fused = |t: T| !(allow_bf16_readers && y_bf16) && has_fused_reader(tree, t);
     if !io::mx8_weight(first.form)
         || first.x_mx8
         || first.n < min_n
         || !first.n.is_multiple_of(16)
         || !first.k.is_multiple_of(k_align)
-        || has_fused_reader(tree, at)
+        || skip_fused(at)
     {
-        return None;
-    }
-    let y_form = tree.node(at).form.name();
-    let y_bf16 = matches!(y_form, "bf16");
-    if !y_bf16 && y_form != "f32" {
         return None;
     }
     let want_c = tree.compute_at(at);
@@ -115,7 +127,7 @@ pub fn find_mxfp8_siblings(
             && !((t.0 + 1)..at.0)
                 .map(T)
                 .any(|u| tree.node(u).args.contains(&t))
-            && !has_fused_reader(tree, t)
+            && !skip_fused(t)
         {
             group.push((t, s.w, s.n));
             if group.len() == 3 {

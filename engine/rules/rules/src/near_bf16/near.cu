@@ -58,6 +58,23 @@ extern "C" __global__ __launch_bounds__(MM_NEAR_THREADS, MM_NEAR_BLK) void tesse
         (void)batch; return x + u64(bb + id) * cin + coff;
 #endif
     };
+    u32 cur_tap = 0u, cur_cs = 0u;
+    u32 cur_id0 = (steps > 0u && (okm & 4u)) ? ids[id0_off] : in_pixels;
+    u32 cur_id1 = (steps > 0u && (okm & 8u)) ? ids[id1_off] : in_pixels;
+    auto next_tap = [&](u32& coff, u32& id0, u32& id1) {
+        coff = (cur_cs << 5u) + (tc << 3u);
+        id0 = cur_id0;
+        id1 = cur_id1;
+        cur_cs++;
+        if (cur_cs == c_steps) {
+            cur_cs = 0u;
+            cur_tap++;
+            if (cur_tap < taps) {
+                cur_id0 = (okm & 4u) ? ids[id0_off + cur_tap] : in_pixels;
+                cur_id1 = (okm & 8u) ? ids[id1_off + cur_tap] : in_pixels;
+            }
+        }
+    };
     float acc[4][4][4] = {};
     auto issue = [&](u32 st, u32 si) {
         u32 off = si << 5u; bool kok = off + (tc << 3u) < k;
@@ -66,8 +83,8 @@ extern "C" __global__ __launch_bounds__(MM_NEAR_THREADS, MM_NEAR_BLK) void tesse
         matmul::cp16_evict(&sm.k.sw[st][tr][tsw], wpi, (okm & 1u) && kok, wp);
         matmul::cp16_evict(&sm.k.sw[st][tr + 64u][tsw], wpi + (u64(k) << 6u), (okm & 2u) && kok, wp);
 #if defined(X_BF16)
-        u32 tap = si / c_steps, coff = ((si - tap * c_steps) << 5u) + (tc << 3u);
-        u32 id0 = (okm & 4u) ? ids[id0_off + tap] : in_pixels, id1 = (okm & 8u) ? ids[id1_off + tap] : in_pixels;
+        u32 coff, id0, id1;
+        next_tap(coff, id0, id1);
         matmul::cp16(&sm.k.sx[st][tr][tsw], (id0 < in_pixels) ? x_ptr(batch0, b0, id0, coff) : x, id0 < in_pixels);
         matmul::cp16(&sm.k.sx[st][tr + 64u][tsw], (id1 < in_pixels) ? x_ptr(batch1, b1, id1, coff) : x, id1 < in_pixels);
 #endif
@@ -87,8 +104,8 @@ extern "C" __global__ __launch_bounds__(MM_NEAR_THREADS, MM_NEAR_BLK) void tesse
         if (p < steps) {
             issue(p, p);
 #if !defined(X_BF16)
-            u32 tap = p / c_steps, coff = ((p - tap * c_steps) << 5u) + (tc << 3u);
-            u32 id0 = (okm & 4u) ? ids[id0_off + tap] : in_pixels, id1 = (okm & 8u) ? ids[id1_off + tap] : in_pixels;
+            u32 coff, id0, id1;
+            next_tap(coff, id0, id1);
             float4 a0 = make_float4(0, 0, 0, 0), c0 = a0, a1 = a0, c1 = a0;
             ld8(batch0, b0, id0, coff, a0, c0); ld8(batch1, b1, id1, coff, a1, c1);
             st_sx(p, a0, c0, a1, c1);
@@ -102,8 +119,8 @@ extern "C" __global__ __launch_bounds__(MM_NEAR_THREADS, MM_NEAR_BLK) void tesse
 #if !defined(X_BF16)
         float4 a0 = make_float4(0, 0, 0, 0), c0 = a0, a1 = a0, c1 = a0;
         if (hn) {
-            u32 tap = nxt / c_steps, coff = ((nxt - tap * c_steps) << 5u) + (tc << 3u);
-            u32 id0 = (okm & 4u) ? ids[id0_off + tap] : in_pixels, id1 = (okm & 8u) ? ids[id1_off + tap] : in_pixels;
+            u32 coff, id0, id1;
+            next_tap(coff, id0, id1);
             ld8(batch0, b0, id0, coff, a0, c0); ld8(batch1, b1, id1, coff, a1, c1);
         }
         matmul::mma_stage<2u, 4u, 16u>(sm.k.sx[st], sm.k.sw[st], m_base, n_base, lane, acc);

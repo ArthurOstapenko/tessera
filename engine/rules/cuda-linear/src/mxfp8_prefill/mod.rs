@@ -217,7 +217,7 @@ const MIN_GROUPS_256: usize = 48;
 const MIN_GROUPS_128: usize = 48;
 const TARGET_SK_GROUPS: usize = 96;
 
-pub(crate) const fn is_k32(k: usize) -> bool {
+pub const fn is_k32(k: usize) -> bool {
     !k.is_multiple_of(256)
 }
 
@@ -288,7 +288,7 @@ pub fn prefill_knobs(tree: &Tree, rows: usize) -> PrefillKnobs {
     }
 }
 
-pub(crate) fn pre_len(m: usize, k: usize) -> usize {
+pub fn pre_len(m: usize, k: usize) -> usize {
     m.div_ceil(128) * (k.div_ceil(128) * 128) * 33
 }
 

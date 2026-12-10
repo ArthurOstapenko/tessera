@@ -6,7 +6,7 @@ use super::{
 };
 use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs};
 use tessera_graph::Order;
-use tessera_linear::find_mxfp8_siblings;
+use tessera_linear::find_mxfp8_siblings_with;
 use tessera_linear::io::x_accepts;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
@@ -219,7 +219,7 @@ fn propose_128_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if tree.compute_at(at) != Compute::Bf16 {
         return None;
     }
-    let (first, group, y_bf16) = find_mxfp8_siblings(tree, at, 16, 32)?;
+    let (first, group, y_bf16) = find_mxfp8_siblings_with(tree, at, 16, 32, true)?;
     let tune = prefill_knobs(tree, first.m);
     if first.form.name() != "mxfp8" || first.m < tune.min_rows_128 {
         return None;

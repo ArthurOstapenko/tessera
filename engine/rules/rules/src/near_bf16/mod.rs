@@ -157,7 +157,13 @@ fn near_site(tree: &Tree, mat: T) -> Option<NearSite> {
         "f16" => true,
         _ => return None,
     };
-    if (!w_f16 && m < 2) || !n.is_multiple_of(16) || m > MAX_MN || n > MAX_MN || k > MAX_K {
+    if (!w_f16 && m < 2)
+        || !n.is_multiple_of(16)
+        || m > MAX_MN
+        || m.div_ceil(128) > 65_535
+        || n > MAX_MN
+        || k > MAX_K
+    {
         return None;
     }
     let near: Near = tree.site(x)?;

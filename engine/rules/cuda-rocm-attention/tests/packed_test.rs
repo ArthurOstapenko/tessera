@@ -132,6 +132,14 @@ fn packed_gpu_selection() {
             check_single(&packed_graph(h, hk, d, c), 128, &dev, want);
         }
     }
+    assert!(packed_cuda_source().contains("fa2_packed_d256"));
+    let cu_dev = Device::default().on(mock_gpu("cuda", "sm_120"));
+    check_single(
+        &packed_graph(18, 18, 256, false),
+        128,
+        &cu_dev,
+        "flash_packed_cuda",
+    );
     for (be, arch, want, backend) in [
         ("cuda", "sm_120", "flash_packed_cuda", Backend::Cuda),
         ("rocm", "gfx1151", "flash_packed_rocm", Backend::Rocm),
@@ -178,13 +186,18 @@ fn packed_gpu_parity() {
         let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
         assert!(cos >= 0.99999, "{want_name} h={h} d={d} cos={cos}");
     }
-    for (h, d, lens, c) in [
+    let mut strided: Vec<(usize, usize, &[usize], bool)> = vec![
         (4usize, 16usize, &[13usize, 21][..], true),
         (16, 64, &[129, 73], false),
         (16, 72, &[196, 68], false),
         (16, 80, &[196, 68], false),
         (16, 128, &[64, 19, 45], true),
-    ] {
+    ];
+    if be == Backend::Cuda {
+        strided.push((18, 256, &[64, 73], false));
+        strided.push((18, 256, &[45, 37], true));
+    }
+    for (h, d, lens, c) in strided {
         let m: usize = lens.iter().sum();
         let bounds = row_bounds(lens);
         let qkv = common::draw_scaled(vec![m, 3 * h * d], 0.5, &mut rng);

@@ -322,7 +322,7 @@ fn propose_join(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let ok_src = |t: T, p: T| {
         let n = tree.node(t);
         n.form.dtype().is_float()
-            && n.form.name() == tree.node(p).form.name()
+            && tree.node(p).form.name() == node.form.name()
             && !matches!(
                 n.term,
                 Term::Leaf(Home::Weight(_) | Home::Part(..)) | Term::Op(Op::Append(_))

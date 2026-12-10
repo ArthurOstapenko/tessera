@@ -71,6 +71,14 @@ TESSERA_FN CmxIdx cmx_make_idx(u32 k) {
     return {tid, wm, g, t, N16 ? (wn << 4u) : (wn << 5u), N16 ? (wm << 7u) : (wm << 6u),
             (((k >> 8u) & 1u) & (g & 1u)) << 3u, ((lane >> 4u) << 3u) | (lane & 7u), (lane >> 3u) & 1u};
 }
+TESSERA_FN void cmx_swizzle(u32 nb, u32 mb, u32 ob_in, u32 by_in, u32& bx, u32& by) {
+    constexpr u32 sw = 8u;
+    u32 lin = by_in * nb + ob_in, grp_sz = sw * mb;
+    u32 gid = lin / grp_sz, rem = lin - gid * grp_sz;
+    u32 first_n = gid * sw, width = min(sw, nb - first_n);
+    by = rem / width;
+    bx = first_n + (rem - by * width);
+}
 TESSERA_FN void cmx_cp16_full(void* smem, const void* gmem) { asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(cmx_smem(smem)), "l"(gmem)); }
 TESSERA_FN void cmx_ldm4_off(u32 (&r)[4], u32 a) { asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a)); }
 template <u32 NI, u32 QN, u32 SH, u32 C_BASE, u16 BB>
@@ -96,7 +104,8 @@ TESSERA_FN void cmx_run_k32(const u32 (*sw_st)[CMX_SW_W], const u32 (*sx_st)[16]
         cmx_load_fa<SH>(sw0, sw1, w0, idx.t, fa[ni]);
 #endif
     }
-    u32 sx_base = cmx_smem(&sx_st[idx.m_base + idx.lb_row][lu_swiz16(idx.lb_row, C_BASE | idx.lb_half)]), fb[4];
+    u32 sx_base = cmx_smem(&sx_st[idx.m_base + idx.lb_row][lu_swiz16(idx.lb_row, C_BASE | idx.lb_half)]);
+    u32 fb[4];
 #pragma unroll
     for (u32 q = 0u; q < QN; q++) {
         cmx_ldm4_off(fb, sx_base + (q << 10u));
@@ -255,19 +264,20 @@ TESSERA_FN void cmx_256_loop(CmxSmem<3u, 256u>& sm, const CmxSrc& src, const Cmx
 }
 template <bool EPI>
 TESSERA_FN void cmx_256_run(const float* __restrict__ xpre, const u8* __restrict__ w, const mma::o_t* __restrict__ other, const u8* __restrict__ bias_p, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode) {
+    TESSERA_PDL();
     extern __shared__ uint4 raw_smem[];
     CmxSmem<3u, 256u>& sm = *reinterpret_cast<CmxSmem<3u, 256u>*>(raw_smem);
     u32 nb = (n + 127u) >> 7u, mb = (m + 255u) >> 8u;
     if (blockIdx.x >= nb || blockIdx.y >= mb) return;
     u32 bx = blockIdx.x, by = blockIdx.y;
-    matmul::swizzle(nb, mb, blockIdx.x, blockIdx.y, bx, by);
+    cmx_swizzle(nb, mb, blockIdx.x, blockIdx.y, bx, by);
     CmxIdx idx = cmx_make_idx<true>(k);
     CmxSrc src = cmx_make_src(xpre, w, m, n, k, by << 8u, bx << 7u);
     float acc[1][16][4] = {};
     cmx_256_loop<false>(sm, src, idx, cmx_kp(k) >> 7u, acc);
     u32 bxe = blockIdx.x, bye = blockIdx.y, bx2, by2;
     asm volatile("" : "+r"(bxe), "+r"(bye));
-    matmul::swizzle((n + 127u) >> 7u, (m + 255u) >> 8u, bxe, bye, bx2, by2);
+    cmx_swizzle((n + 127u) >> 7u, (m + 255u) >> 8u, bxe, bye, bx2, by2);
     prefill_store_2pass<1u, 16u, 132u, 128u, 16u, EPI ? 2u : 0u, false>(sm.out, acc, other, bias_p, out, m, n, by2 << 8u, bx2 << 7u, 0u, idx.wm << 1u, idx.n_base, idx.g, idx.t, idx.tid >> 5u, (idx.tid & 31u) << 2u, mode);
 }
 // 128x128x64 2-stage occ=2 MXFP8 prefill with 1D TMA.
@@ -431,21 +441,23 @@ TESSERA_FN void cmx_128_tile(CmxSmem<2u, 128u>& sm, const void* __restrict__ xp,
 }
 template <bool EPI, bool SPLIT, bool INLINE = false, bool X_EVICT = true>
 TESSERA_FN void cmx_128_run(const void* __restrict__ xp, const u8* __restrict__ w, const mma::o_t* __restrict__ other, const u8* __restrict__ bias_p, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode, u32 ks) {
+    TESSERA_PDL();
     __shared__ CmxSmem<2u, 128u> sm;
     u32 nb = (n + 127u) >> 7u, mb = (m + 127u) >> 7u, ob = SPLIT ? (blockIdx.x % nb) : blockIdx.x, p = SPLIT ? (blockIdx.x / nb) : 0u;
     if (ob >= nb || p >= ks || blockIdx.y >= mb) return;
     u32 bx = ob, by = blockIdx.y;
-    matmul::swizzle(nb, mb, ob, blockIdx.y, bx, by);
+    cmx_swizzle(nb, mb, ob, blockIdx.y, bx, by);
     cmx_128_tile<EPI, SPLIT, INLINE, X_EVICT>(sm, xp, w, other, bias_p, out, m, n, k, mode, by, bx, p, ks);
 }
 template <u32 COUNT, bool SPLIT>
 TESSERA_FN void cmx_128_multi_run(const float* __restrict__ xpre, const u8* __restrict__ w0, const u8* __restrict__ w1, const u8* __restrict__ w2, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, mma::y_t* __restrict__ y2, u32 m, u32 n0, u32 n1, u32 n2, u32 k, u32 ks) {
+    TESSERA_PDL();
     __shared__ CmxSmem<2u, 128u> sm;
     u32 nb0 = (n0 + 127u) >> 7u, nb1 = (n1 + 127u) >> 7u, nb2 = (COUNT == 3u) ? ((n2 + 127u) >> 7u) : 0u;
     u32 nb = nb0 + nb1 + nb2, mb = (m + 127u) >> 7u, ob = SPLIT ? (blockIdx.x % nb) : blockIdx.x, p = SPLIT ? (blockIdx.x / nb) : 0u;
     if (ob >= nb || p >= ks || blockIdx.y >= mb) return;
     u32 bx = ob, by = blockIdx.y;
-    matmul::swizzle(nb, mb, ob, blockIdx.y, bx, by);
+    cmx_swizzle(nb, mb, ob, blockIdx.y, bx, by);
     const u8* w;
     mma::y_t* out;
     u32 n, lbx;
@@ -488,6 +500,7 @@ TESSERA_FN void cmx_multi_reduce_run(const float* __restrict__ part, mma::y_t* _
 extern "C" __global__ __launch_bounds__(CMX_PREP_THREADS, CMX_PREP_MIN_BLK)
 void cuda_mxfp8_prep(const mma::x_t* __restrict__ x, float* __restrict__ out, u32 m, u32 k) {
 #if CMX_BLACKWELL
+    TESSERA_PDL();
     alignas(16) __shared__ u32 sm_xs[32];
     u32 pair = blockIdx.x, by = blockIdx.y >> 2u, r32 = (blockIdx.y & 3u) << 5u, tid = threadIdx.x;
     u32 row_in_32 = tid >> 3u, sub8 = tid & 7u, r_in_128 = r32 | row_in_32, row = (by << 7u) | r_in_128, e = 127u;

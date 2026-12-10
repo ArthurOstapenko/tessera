@@ -23,14 +23,16 @@ const PACKED_KERNEL: &str = include_str!("packed_gpu.cu");
 const FA2_BQ: usize = 64;
 const FA2_BK: usize = 64;
 const FA2_THREADS: usize = 128;
-const FA2_MAX_DIM: usize = 128;
+const FA2_CUDA_MAX_DIM: usize = 256;
+const FA2_ROCM_MAX_DIM: usize = 128;
 
 fn packed_hpad(width: usize) -> usize {
     match width {
         ..=16 => 16,
         17..=64 => 64,
         65..=80 => 80,
-        _ => 128,
+        81..=128 => 128,
+        _ => 256,
     }
 }
 
@@ -39,7 +41,8 @@ fn packed_entry(width: usize) -> &'static str {
         16 => "fa2_packed_d16",
         64 => "fa2_packed_d64",
         80 => "fa2_packed_d80",
-        _ => "fa2_packed_d128",
+        128 => "fa2_packed_d128",
+        _ => "fa2_packed_d256",
     }
 }
 
@@ -79,6 +82,9 @@ fn packed_source(
 }
 
 fn packed_cuda_cap(width: usize, arch: &str) -> usize {
+    if packed_hpad(width) == 256 {
+        return 2;
+    }
     if width > 16 {
         return 1;
     }
@@ -99,7 +105,8 @@ fn packed_bq(rocm: bool, width: usize) -> usize {
 }
 
 fn packed_bk(rocm: bool, width: usize) -> usize {
-    if rocm && packed_hpad(width) >= 80 {
+    let hpad = packed_hpad(width);
+    if (rocm && hpad >= 80) || (!rocm && hpad == 256) {
         32
     } else {
         FA2_BK
@@ -117,15 +124,20 @@ fn packed_threads(rocm: bool, width: usize) -> usize {
 fn packed_smem(rocm: bool, width: usize, x_bf16: bool) -> usize {
     let hpad = packed_hpad(width);
     let bq = packed_bq(rocm, width);
+    let bk = packed_bk(rocm, width);
     let warps = packed_threads(rocm, width) / 32;
     let bounds = (bq * 2 + warps * 2) * 4;
     if rocm {
-        let bk = packed_bk(true, width);
         let bufs = if hpad >= 64 { 2 } else { 1 };
         (bufs * bk * (2 * hpad + 8) * 2).max(bounds)
     } else {
         let bufs = if x_bf16 && hpad <= 80 { 2 } else { 1 };
-        bufs * 2 * FA2_BK * hpad * 2 + bounds + (warps * 4 + 4) * 4
+        let q_smem = if hpad >= 256 {
+            warps * 6 * 32 * 4 * 4
+        } else {
+            0
+        };
+        bufs * 2 * bk * hpad * 2 + q_smem + bounds + (warps * 4 + 4) * 4
     }
 }
 
@@ -197,17 +209,28 @@ fn packed_load(k: &PackedAttend, len: usize) -> Option<Load> {
     let x_w = if k.x_bf16 { 2 } else { 4 };
     let y_w = if k.y_bf16 { 2 } else { 4 };
     let q_bytes = (x_w * len) as f64;
-    let kv_bytes = (x_w * seen * a.kv_heads * a.width * blocks) as f64;
+    let kv_waves = if !k.rocm && a.width >= 256 {
+        blocks.min(4)
+    } else {
+        blocks
+    };
+    let kv_bytes = (x_w * seen * a.kv_heads * a.width * kv_waves) as f64;
+    let bk = packed_bk(k.rocm, a.width);
     let mut load = Load {
         threads: groups * threads,
         group: threads,
-        trips: seen.div_ceil(packed_bk(k.rocm, a.width)) as f64,
+        trips: seen.div_ceil(bk) as f64,
         reads: vec![q_bytes, kv_bytes, kv_bytes],
         written: (y_w * len) as f64,
         flight: 1024.0,
+        group_bytes: packed_smem(k.rocm, a.width, k.x_bf16) as f64,
         ..Load::default()
     };
     load.trip.fresh = 1.0;
+    if !k.rocm && a.width >= 256 {
+        load.trip.held = 255.0;
+        load.trip.bf16_flops = (4 * bq * bk * a.width) as f64 / threads as f64;
+    }
     Some(load)
 }
 
@@ -282,9 +305,14 @@ fn check_packed(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, Str
         "bf16" => true,
         _ => return Some(Err("packed fa2 requires f32 or bf16 out".into())),
     };
-    if a.width == 0 || a.width > FA2_MAX_DIM || !a.width.is_multiple_of(8) {
+    let max_dim = if rocm {
+        FA2_ROCM_MAX_DIM
+    } else {
+        FA2_CUDA_MAX_DIM
+    };
+    if a.width == 0 || a.width > max_dim || !a.width.is_multiple_of(8) {
         return Some(Err(format!(
-            "head width {} (requires 8..={FA2_MAX_DIM}, multiple of 8)",
+            "head width {} (requires 8..={max_dim}, multiple of 8)",
             a.width
         )));
     }

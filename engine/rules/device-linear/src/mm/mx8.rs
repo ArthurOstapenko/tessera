@@ -259,6 +259,11 @@ fn mx8_mm_load(k: &Mxfp8Mx8, _: usize) -> Option<Load> {
         k.form.bytes(k.n * k.k) as f64,
         (4 * mxfp8_pre_len(k.m, k.k)) as f64,
     ];
+    let m_tiles = k.m.div_ceil(tile);
+    if !k.r64 && k.ks == 1 && m_tiles > 1 {
+        let w_grp = k.form.bytes(k.n.min(1024) * k.k) as f64;
+        reads.resize(reads.len() + k.n.div_ceil(1024) * (m_tiles / 2), w_grp);
+    }
     push_epi_reads_sized(&mut reads, k.mode, o_elem, k.m, k.n);
     let k512 = k.r64 && r64_is_k512(k.k, k.ks);
     let step = if k512 { 512.0 } else { 128.0 };

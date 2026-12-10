@@ -41,6 +41,10 @@ impl Pattern for Attend {
         if tree.node(k).form.name() == "int4" || tree.node(v).form.name() == "int4" {
             return None;
         }
+        // Ragged and packed kernels skip sinks and relative bias.
+        if a.sinks || a.rel_bias {
+            return None;
+        }
         if a.packed() {
             let (&[queries, heads, width], &[_, kv_heads, _]) = (&wide(q)[..], &wide(k)[..]) else {
                 return None;
@@ -73,7 +77,7 @@ impl Pattern for Attend {
             });
         }
         // Ragged kernels read every key, not a list.
-        if a.sinks || a.rel_bias || a.ragged && a.picked {
+        if a.ragged && a.picked {
             return None;
         }
         if a.ragged {
