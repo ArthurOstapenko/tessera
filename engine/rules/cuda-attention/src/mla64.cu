@@ -237,6 +237,22 @@ static __device__ __forceinline__ u32 mla64_range_mask(u32 from, u32 to, u32 p0,
     return hi_m & ~((1u << lo_k) - 1u);
 }
 
+template <u32 K_DIM = 576u>
+static __device__ __forceinline__ void mla64_fp8_raw_issue(
+    const mla_args& a, const void* stage_kv, u32 slot, u32 j, u32 l32, u8* raw) {
+    bool h = false;
+    const u8* r = (j != 0xFFFFFFFFu) ? kv_row_ptr(a.kv, a.kv_host, stage_kv, a.page_table, slot, j, a.context, a.page_shift, u64(K_DIM), h) : static_cast<const u8*>(a.kv);
+#pragma unroll
+    for (u32 c = l32; c < (K_DIM >> 4u); c += 32u) {
+        if (h) *reinterpret_cast<uint4*>(raw + c * 16u) = __ldg(reinterpret_cast<const uint4*>(r + c * 16u));
+        else attn_cp_async16(raw + c * 16u, r + c * 16u, (j != 0xFFFFFFFFu) ? 16u : 0u);
+    }
+}
+template <u32 K_DIM = 576u>
+static __device__ __forceinline__ void mla64_fp8_raw_cvt(const u8* raw, u32 l32, u32 r7, u32* d) {
+#pragma unroll
+    for (u32 c = l32; c < (K_DIM >> 4u); c += 32u) attn_unpack_fp8_swz(*reinterpret_cast<const uint4*>(raw + c * 16u), d, c * 2u, r7);
+}
 template <u32 KV_FMT, u32 K_DIM = 576u>
 static __device__ __forceinline__ void mla64_stage_tile(
     const mla_args& a, u32 slot, u32 p_end, const void* stage_kv, u32 p0, bool has_hi, u32 tk,
@@ -445,15 +461,27 @@ static __device__ __forceinline__ void mla64_attend_body(const mla_args& a, mla6
     } else
 #endif
     {
+        u8* raw = reinterpret_cast<u8*>(sm.red);
+        auto fp8_issue = [&](u32 p) {
+            mla64_fp8_raw_issue<K_DIM>(a, st.kv, win.slot, mla_tile_id(a.from_list, sm.tile_ids, tk, p + tk, win.p_end), l32, raw + tk * K_DIM);
+            mla64_fp8_raw_issue<K_DIM>(a, st.kv, win.slot, mla_tile_id(a.from_list, sm.tile_ids, 16u + tk, p + 16u + tk, win.p_end), l32, raw + (16u + tk) * K_DIM);
+            attn_cp_commit();
+        };
+        if constexpr (KV_FMT == 0u) fp8_issue(win.p_begin);
         if constexpr (KV_FMT == 1u) st_bf16(0u, mla_tile_id(a.from_list, sm.tile_ids, tk, win.p_begin + tk, win.p_end));
         for (u32 p0 = win.p_begin; p0 < win.p_end; p0 += 32u) {
             bool has_next = (p0 + 32u < win.p_end);
             u32 vmask = (a.from_list != 0u) ? sm.valid_mask : ((p0 + 32u <= win.p_end) ? 0xFFFFFFFFu : ((1u << (win.p_end - p0)) - 1u));
-            mla64_stage_tile<KV_FMT, K_DIM>(a, win.slot, win.p_end, st.kv, p0, (vmask >> 16u) != 0u, tk, l32, sm);
+            if constexpr (KV_FMT == 0u) {
+                attn_cp_wait0();
+                mla64_fp8_raw_cvt<K_DIM>(raw + tk * K_DIM, l32, tk & 7u, reinterpret_cast<u32*>(sm.kv[0][tk]));
+                mla64_fp8_raw_cvt<K_DIM>(raw + (16u + tk) * K_DIM, l32, tk & 7u, reinterpret_cast<u32*>(sm.kv[1][tk]));
+            } else mla64_stage_tile<KV_FMT, K_DIM>(a, win.slot, win.p_end, st.kv, p0, (vmask >> 16u) != 0u, tk, l32, sm);
             prim::block_sync();
             if (vmask == 0u) {
                 if (has_next) {
                     if (a.from_list != 0u) { mla_load_ids(a.ids, st.ids, win.row, a.picks, sm.from, sm.to, p0 + 32u, win.p_end, tid, sm.tile_ids, &sm.valid_mask); prim::block_sync(); }
+                    if constexpr (KV_FMT == 0u) fp8_issue(p0 + 32u);
                     if constexpr (KV_FMT == 1u) st_bf16(0u, mla_tile_id(a.from_list, sm.tile_ids, tk, p0 + 32u + tk, win.p_end));
                 }
                 continue;
@@ -473,6 +501,7 @@ static __device__ __forceinline__ void mla64_attend_body(const mla_args& a, mla6
             }
             if (has_next && a.from_list != 0u) mla_load_ids(a.ids, st.ids, win.row, a.picks, sm.from, sm.to, p0 + 32u, win.p_end, tid, sm.tile_ids, &sm.valid_mask);
             prim::block_sync(); mla64_softmax<USE_BF16>(sm, vmask, a.scale * LOG2E, tid); prim::block_sync();
+            if constexpr (KV_FMT == 0u) if (has_next) fp8_issue(p0 + 32u);
             mla_rescale<NT>(o, sm.corr + (hg << 4u), g);
             u32 d_base = wl * (NT * 8u);
             if ((vmask & 0xFFFFu) != 0u) mla_pv_half<USE_BF16, NT, 576u, 20u, true, 0u>(sm.kv[0], sm.p16[hg], 0u, d_base, krow, kcol8, g, t, o);
