@@ -17,18 +17,15 @@ use tessera_testkit::{Noise, graphs::ragged_delta};
 
 type T7 = [Tensor; 7];
 const TWY: &str = "cuda_delta_tree_wy_128";
-const ALL: [&str; 2] = [
-    "cuda_delta_tree_wy:min_rows=2",
-    "cuda_delta_tree_wy:min_slot_rows=0",
-];
+const TWY_CM: &str = "cuda_delta_tree_wy_128_commit";
 fn dev(arch: &str, kb: usize, c: Compute, pins: Pins) -> Device {
     let mut p = Platform::preset("cuda", arch).unwrap();
     p.limits.group_bytes = kb * 1024;
     let d = Device::guess(&Settings::default()).on(p);
     d.with_compute(c).pinned(pins)
 }
-fn dg(seqs: u64, dims: [u64; 4], dt: DType, odt: DType) -> Graph {
-    retyped(ragged_delta(seqs, dims, 128), dt, odt)
+fn dg(s: u64, d: [u64; 4], dt: DType, odt: DType) -> Graph {
+    retyped(ragged_delta(s, d, 128), dt, odt)
 }
 fn pack(sh: &[usize], dt: DType, xs: &[f32]) -> (Tensor, Tensor) {
     let f = |x: f32| match dt {
@@ -66,13 +63,10 @@ fn take(rf: &T7, rs: &[usize]) -> T7 {
         Tensor::from_bytes(sh, rf[j].dtype(), &v)
     })
 }
-fn ok(g: &[f32], w: &[f32], t: &str) {
-    close(g, w, 8e-3, 0.999, t);
-}
 fn rok(r: &mut dyn Run, gr: &Graph, st: &mut Store, xy: &(T7, T7), t: &str) {
-    let vs: Vec<_> = xy.0.iter().map(Tensor::view).collect();
+    let g = to_f32(&r.run(&xy.0.each_ref().map(Tensor::view)).unwrap()[0]);
     let y = run_kept(gr, &[], st, 0, &xy.1).unwrap();
-    ok(&to_f32(&r.run(&vs).unwrap()[0]), y[0].floats().unwrap(), t);
+    close(&g, y[0].floats().unwrap(), 8e-3, 0.999, t);
 }
 
 #[test]
@@ -91,7 +85,7 @@ fn twy_cuda_parity() {
     assert!(!hit(&q4, 1, &s1, TWY) && !hit(&q4, 2, &s1, TWY));
     let pf16 = Pins::all(named("f16").unwrap()).outputs(BF16_FORM);
     let (d16, d_mx) = (d1(pf16.clone()), d1(pin(BF16_FORM, F32_FORM)));
-    let d4 = [4, 2, 128, 128];
+    let (d4, dm) = ([4, 2, 128, 128], [4, 2, 128, 128usize]);
     assert!(hit(&dg(2, [4, 2, 128, 24], Fh, Bf), 16, &d16, TWY));
     assert!(hit(&dg(1, [32, 16, 128, 128], Bf, F32), 16, &d_mx, TWY));
     let no_d = |a, kb, c| !hit(&q4, 16, &dev(a, kb, c, p_bf.clone()), TWY);
@@ -105,13 +99,15 @@ fn twy_cuda_parity() {
     let g_of = |g, sz, d| lo(g, sz, d).unwrap().steps[0].kernel.guess();
     assert!(g_of(&q30, &[(Rows, 8)], &s1) > g20 && g_of(&q30, &[(Rows, 17)], &s1) < g20);
     assert!(g_of(&q30, &[(Rows, 16), (PEEK, 1)], &s1) < g20 && g_of(&q4, &[(Rows, 4)], &s1) < g20);
-    let (td, d_all) = (|d, s| tuned(d, &[s]), tuned(&s1, &ALL));
+    let a0 = "cuda_delta_tree_wy:min_rows=2";
+    let all = [a0, "cuda_delta_tree_wy:min_slot_rows=0"];
+    let (td, d_all) = (|d, s| tuned(d, &[s]), tuned(&s1, &all));
     assert!(hit(&q4, 2, &d_all, TWY) && g_of(&q30, &[(Rows, 8)], &d_all) < g20);
     let pk = lo(&q4, &[(Rows, 16), (PEEK, 1)], &s1).unwrap();
     let cm = pk.commit().start;
     let av = |i: usize| pk.steps[i].kernel.launches(&pk.steps[i])[0].args[16].clone();
     let iv = |i, v: u32| matches!(av(i), Arg::Value(b) if b.as_slice() == v.to_ne_bytes());
-    assert!(step_entry(&pk.steps[0]) == TWY && step_entry(&pk.steps[cm]) == TWY);
+    assert!(step_entry(&pk.steps[0]) == TWY && step_entry(&pk.steps[cm]) == TWY_CM);
     assert!(iv(0, 0) && iv(cm, 1));
     let d_m = td(&s1, "cuda_delta_tree_wy:min_rows=8");
     let cap = "cuda_delta_tree_wy:max_rows=16,chip=sm_121";
@@ -123,10 +119,9 @@ fn twy_cuda_parity() {
     let Some(set) = gpu_runs(Backend::Cuda) else {
         return;
     };
-    let base = tuned(&Device::guess(&set).with_compute(Cbf), &ALL);
+    let base = tuned(&Device::guess(&set).with_compute(Cbf), &all);
     let (d_bf, d_f16) = (base.clone().pinned(p_bf), base.clone().pinned(pf16));
     let d_mx = base.pinned(pin(BF16_FORM, F32_FORM));
-    let dm = d4.map(|x| x as usize);
     let (g_bf, g_ref) = (dg(4, d4, Bf, Bf), ragged_delta(4, d4, 128));
     let lp = |n: usize| lo(&g_bf, &[(Rows, n as u64)], &d_bf).unwrap();
     let (mut st, mut run) = (Store::default(), open(lp(16), &set).unwrap());
@@ -141,28 +136,38 @@ fn twy_cuda_parity() {
         run.replan(&p).unwrap();
         rok(run.as_mut(), &g_ref, &mut st, &xy, &format!("ml_{i}_{n}"));
     }
-    let pk = batch(dm, &[0; 16], &seq(16, 200), Bf, 201);
-    let p_pk = lo(&g_bf, &[(Rows, 16), (PEEK, 1)], &d_bf).unwrap();
-    assert_eq!(step_entry(&p_pk.steps[0]), TWY);
-    run.replan(&p_pk).unwrap();
-    let pkv: Vec<_> = pk.0.iter().map(Tensor::view).collect();
-    run.feed(&pkv).unwrap();
-    run.submit(run.plan().forward()).unwrap();
-    let gp = to_f32(&run.read(run.plan().outputs[0].slot).unwrap());
-    let wp = run_kept(&g_ref, &[], &mut st.clone(), 0, &pk.1).unwrap();
-    ok(&gp, wp[0].floats().unwrap(), "peek");
-    run.bind(COMMIT, 6);
-    run.submit(p_pk.commit()).unwrap();
-    run_kept(&g_ref, &[], &mut st, 0, &take(&pk.1, &[0, 1, 2, 3, 4, 5])).unwrap();
     let (p4, b4) = (lp(4), |off, sd| batch(dm, &[0; 4], &seq(4, off), Bf, sd));
-    assert_eq!(step_entry(&p4.steps[0]), TWY);
-    run.replan(&p4).unwrap();
-    rok(run.as_mut(), &g_ref, &mut st, &b4(206, 202), "cm");
+    let ok = |g: &[f32], w: &[f32], t| close(g, w, 8e-3, 0.999, t);
+    let (p0, mut p1, p2) = (seq(16, 200), seq(24, 210), seq(16, 235));
+    p1[19] = p1[18];
+    for (pos, k, sd, tag) in [
+        (p0, 6, 201, "cm"),
+        (p1, 22, 205, "cm22"),
+        (p2, 2, 207, "cm2"),
+    ] {
+        let (n, rs) = (pos.len(), (0..k).collect::<Vec<_>>());
+        let bx = batch(dm, &vec![0; n], &pos, Bf, sd);
+        let px = lo(&g_bf, &[(Rows, n as u64), (PEEK, 1)], &d_bf).unwrap();
+        assert_eq!(step_entry(&px.steps[px.commit().start]), TWY_CM);
+        run.replan(&px).unwrap();
+        run.feed(&bx.0.each_ref().map(Tensor::view)).unwrap();
+        run.submit(run.plan().forward()).unwrap();
+        if k == 6 {
+            let gp = to_f32(&run.read(run.plan().outputs[0].slot).unwrap());
+            let wp = run_kept(&g_ref, &[], &mut st.clone(), 0, &bx.1).unwrap();
+            ok(&gp, wp[0].floats().unwrap(), "peek");
+        }
+        run.bind(COMMIT, k as u32);
+        run.submit(px.commit()).unwrap();
+        run_kept(&g_ref, &[], &mut st, 0, &take(&bx.1, &rs)).unwrap();
+        let nx = b4(pos[k - 1] + 1, sd + 1);
+        run.replan(&p4).unwrap();
+        rok(run.as_mut(), &g_ref, &mut st, &nx, tag);
+    }
     let (so, po) = ([1, u32::MAX, 2, u32::MAX], [u32::MAX, 0, 0, 0]);
     let oor = batch(dm, &so, &po, Bf, 301);
     let wo = run_kept(&g_ref, &[], &mut st, 0, &take(&oor.1, &[0, 2])).unwrap();
-    let ov: Vec<_> = oor.0.iter().map(Tensor::view).collect();
-    let oy = to_f32(&run.run(&ov).unwrap()[0]);
+    let oy = to_f32(&run.run(&oor.0.each_ref().map(Tensor::view)).unwrap()[0]);
     let wf = wo[0].floats().unwrap();
     ok(&oy[..512], &wf[..512], "oor0");
     ok(&oy[1024..1536], &wf[512..1024], "oor2");
@@ -171,15 +176,14 @@ fn twy_cuda_parity() {
     rok(run.as_mut(), &g_ref, &mut st, &fg, "fb_g");
     let mut qk = vec![0.0; 8 * 128];
     (0..4).for_each(|r| (qk[r * 256 + r], qk[r * 256 + 128 + r]) = (2.0, 2.0));
-    let (q1, q2) = pack(&[4, 2, 128], Bf, &qk);
-    (fk.0[0], fk.0[1], fk.1[0], fk.1[1]) = (q1.clone(), q1, q2.clone(), q2);
-    (fk.0[4], fk.1[4]) = pack(&[4, 4], Bf, &[1.0; 16]);
+    let ((q1, q2), (b1, b2)) = (pack(&[4, 2, 128], Bf, &qk), pack(&[4, 4], Bf, &[1.0; 16]));
+    (fk.0[0], fk.0[1], fk.1[0], fk.1[1], fk.0[4], fk.1[4]) =
+        (q1.clone(), q1, q2.clone(), q2, b1, b2);
     rok(run.as_mut(), &g_ref, &mut st, &fk, "fb_kk");
     rok(run.as_mut(), &g_ref, &mut st, &b4(218, 503), "fb_after");
     let mut hf = batch(dm, &[0; 32], &seq(32, 222), Bf, 504);
-    let hg =
-        |i: usize| [-120.0f32, -0.05, -0.05, -0.05][i % 4] - 200.0 * f32::from(i == 21 || i == 69);
-    (hf.0[3], hf.1[3]) = pack(&[32, 4], Bf, &(0..128).map(hg).collect::<Vec<_>>());
+    let hg = |i| [-120.0, -0.05, -0.05, -0.05][i % 4] - 200.0 * f32::from(i == 21 || i == 69);
+    (hf.0[3], hf.1[3]) = pack(&[32, 4], Bf, &(0..128usize).map(hg).collect::<Vec<_>>());
     run.replan(&lp(32)).unwrap();
     rok(run.as_mut(), &g_ref, &mut st, &hf, "hard_forget");
     let (q4d, f16d) = ([32u64, 16, 128, 128], [4, 2, 128, 24]);

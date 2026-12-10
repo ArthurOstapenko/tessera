@@ -13,6 +13,7 @@ const TWY_THREADS_DEF: usize = 128;
 const TWY_VTILE: usize = 16;
 const SSD_VTILE: usize = 32;
 const TWY_SMEM_BYTES: usize = 32_944;
+const TWY_COMMIT_SMEM_BYTES: usize = 21_168;
 const SSD_SMEM_BYTES: usize = 29_360;
 const DEC_FAST_MAX_ROWS: usize = 16;
 const MIN_ROWS_DEF: usize = 4;
@@ -44,6 +45,7 @@ kernel_file! {
     concrete {
         twy_threads: TWY_THREADS = 128;
         twy_groups: TWY_GROUPS = 3, knob 1..=3;
+        twy_commit_groups: TWY_COMMIT_GROUPS = 4, knob 1..=4;
         twy_wide: TWY_WIDE = 0, knob 0..=1;
     }
     entries {
@@ -100,13 +102,10 @@ pub(crate) fn check_twy_bounds(
     emits = twy_emits,
     needs = Needs {
         bf16_tile: true,
-        ..needs(Backend::Cuda, if self.erase { TWY_SMEM_BYTES } else { SSD_SMEM_BYTES }, TWY_THREADS_DEF)
+        ..needs(Backend::Cuda, twy_smem(self), TWY_THREADS_DEF)
     },
     order = Order::PerConfig,
-    source = PORT.source(
-        self.tune,
-        if self.erase { "cuda_delta_tree_wy_128" } else { "cuda_ssm_ssd_128" },
-    ),
+    source = PORT.source(self.tune, twy_entry(self)),
     launches = twy_launches,
     commit = twy_commit,
     load = twy_load,
@@ -121,6 +120,21 @@ struct CudaDeltaTreeWy {
     preferred: bool,
     tune: base::Tune,
     erase: bool,
+}
+
+fn twy_smem(k: &CudaDeltaTreeWy) -> usize {
+    match (k.erase, k.keeping == Keeping::Commits) {
+        (false, _) => SSD_SMEM_BYTES,
+        (true, true) => TWY_COMMIT_SMEM_BYTES,
+        (true, false) => TWY_SMEM_BYTES,
+    }
+}
+fn twy_entry(k: &CudaDeltaTreeWy) -> &'static str {
+    match (k.erase, k.keeping == Keeping::Commits) {
+        (false, _) => "cuda_ssm_ssd_128",
+        (true, true) => "cuda_delta_tree_wy_128_commit",
+        (true, false) => "cuda_delta_tree_wy_128",
+    }
 }
 
 fn twy_load_key(k: &CudaDeltaTreeWy) -> u64 {
