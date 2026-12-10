@@ -93,7 +93,7 @@ fn data() -> ([Vec<f32>; 3], Vec<u32>) {
     (x, bnd.collect())
 }
 
-/// The kernel's numerics for head `h`, with per-thread INT8 groups.
+/// The kernel's numerics for head `h`, INT8 scales per row.
 fn emulate(x: &[Vec<f32>; 3], bnd: &[u32], h: usize, smooth: bool, fp8: bool) -> Vec<f32> {
     let pad = ROWS.div_ceil(64) * 64;
     let mut mean = [0.0f32; D];
@@ -105,12 +105,7 @@ fn emulate(x: &[Vec<f32>; 3], bnd: &[u32], h: usize, smooth: bool, fp8: bool) ->
         v[r][t][c] = x[t][(r * H + h) * D + c] - if t == 1 { mean[c] } else { 0.0 };
     }
     let amax = |r: usize, t: usize| v[r][t].iter().fold(0.0f32, |a, x| a.max(x.abs()));
-    let qg = |r: usize| amax((r & !15) | (r & 7), 0).max(amax((r & !15) + (r & 7) + 8, 0));
-    let kg = |r: usize| {
-        let tok = |j: usize| (r & !63) + 8 * (j / 2) + (r & 6) + j % 2;
-        (0..16).fold(0.0f32, |a, j| a.max(amax(tok(j), 1)))
-    };
-    let g: Vec<[f32; 2]> = (0..ROWS).map(|r| [qg(r), kg(r)]).collect();
+    let g: Vec<[f32; 2]> = (0..ROWS).map(|r| [amax(r, 0), amax(r, 1)]).collect();
     let (mut qc, mut kc) = (vec![[0.0f32; D]; ROWS], vec![[0.0f32; D]; ROWS]);
     for (r, t, c) in (0..ROWS * 2 * D).map(|i| (i / 2 / D, i / D % 2, i % D)) {
         let code =

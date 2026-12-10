@@ -34,33 +34,6 @@ TESSERA_FN void sage_rows(const SageIn* src, u32 stride, u32 m, u32 k0, u32 warp
     }
 }
 
-// The INT8 group maximum of Q row `r`.
-TESSERA_FN float sage_qmax(const float* s_amax, u32 r) {
-    u32 s0 = r & ~15u;
-#ifdef SAGE_QK_WARP
-    float a = 0.0f;
-#pragma unroll
-    for (u32 j = 0u; j < 16u; j++) a = fmaxf(a, s_amax[s0 + j]);
-    return a;
-#else
-    return fmaxf(s_amax[s0 + (r & 7u)], s_amax[s0 + (r & 7u) + 8u]);
-#endif
-}
-
-// The INT8 group maximum of K group `t`.
-TESSERA_FN float sage_kmax(const float* s_amax, u32 t) {
-    float a = 0.0f;
-#pragma unroll
-    for (u32 j = 0u; j < 8u; j++) {
-#ifdef SAGE_QK_WARP
-        for (u32 u = 0u; u < 8u; u++) a = fmaxf(a, s_amax[j * 8u + u]);
-#else
-        a = fmaxf(a, fmaxf(s_amax[j * 8u + 2u * t], s_amax[j * 8u + 2u * t + 1u]));
-#endif
-    }
-    return a;
-}
-
 TESSERA_FN float sage_inv(float amax) {
     return amax > 0.0f ? 127.0f / amax : 0.0f;
 }
@@ -135,16 +108,14 @@ extern "C" __global__ __launch_bounds__(SG_THREADS) void sage_prep(
 #pragma unroll
     for (u32 i = 0u; i < 8u; i++) {
         u32 r = warp * 8u + i, row = r & 15u;
-        float inv = sage_inv(sage_qmax(s_amax, r));
+        float inv = sage_inv(s_amax[r]);
         u32 reg = (half << 1u) | (row >> 3u), base = (row & 7u) << 2u;
         sm.q[r >> 4u][ks][base + t0][reg] = sage_i8x4(&x[i][0], inv);
         sm.q[r >> 4u][ks][base + t0 + 1u][reg] = sage_i8x4(&x[i][4], inv);
     }
-    if (tid < 32u) {
-        u32 slab = tile * 4u + (tid >> 3u);
-        float* qs = reinterpret_cast<float*>(out + pk.qs) + u64(hq) * (pk.rows >> 4u) * 8u;
-        qs[u64(slab) * 8u + (tid & 7u)] = sage_qmax(s_amax, ((tid >> 3u) << 4u) | (tid & 7u))
-                                          * (scale * SG_LOG2E / 127.0f);
+    if (tid < SG_BK) {
+        float* qs = reinterpret_cast<float*>(out + pk.qs) + u64(hq) * pk.rows + k0;
+        qs[tid] = s_amax[tid] * (scale * SG_LOG2E / 127.0f);
     }
     prim::block_sync();
     const uint4* q_src = reinterpret_cast<const uint4*>(&sm.q[0][0][0][0]);
@@ -174,14 +145,14 @@ extern "C" __global__ __launch_bounds__(SG_THREADS) void sage_prep(
     u8* k_dst = out + pk.k + (u64(hkv) * pk.rows + k0) * SG_D + lane * 8u;
 #pragma unroll
     for (u32 i = 0u; i < 8u; i++) {
-        // Row `warp * 8 + i` is in K group `i / 2`.
-        float inv = sage_inv(sage_kmax(s_amax, i >> 1u));
-        *reinterpret_cast<uint2*>(k_dst + (warp * 8u + i) * SG_D) =
+        u32 r = warp * 8u + i;
+        float inv = sage_inv(s_amax[r]);
+        *reinterpret_cast<uint2*>(k_dst + r * SG_D) =
             make_uint2(sage_i8x4(&x[i][0], inv), sage_i8x4(&x[i][4], inv));
     }
-    if (tid < 4u) {
-        float* ks_dst = reinterpret_cast<float*>(out + pk.ks) + (u64(hkv) * pk.tiles + tile) * 4u;
-        ks_dst[tid] = sage_kmax(s_amax, tid) / 127.0f;
+    if (tid < SG_BK) {
+        float* ks = reinterpret_cast<float*>(out + pk.ks) + u64(hkv) * pk.rows + k0;
+        ks[tid] = s_amax[tid] / 127.0f;
     }
 
     // V rows as BF16, staged or stored as they are.

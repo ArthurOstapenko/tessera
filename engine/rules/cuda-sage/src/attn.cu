@@ -32,17 +32,28 @@ constexpr float SA_PEXP = -float(SAGE_RESCALE);
 constexpr float SA_PEXP = 8.807354922057604f - float(SAGE_RESCALE);
 #endif
 
-// K and V tiles of one stage, with their scales.
-struct alignas(16) SageStage {
+// A K tile with its INT8 row scales.
+struct alignas(16) SageK {
     u8 k[SG_BK][SG_D];
+    float ksc[SG_BK];
+};
+
+// A V tile, with MX scales in FP8.
+struct alignas(16) SageV {
 #ifdef SAGE_PV_BF16
     u16 v[SG_BK][SG_D];
 #else
     u8 v[SG_D][SG_BK];
     u16 vsc[SG_D];
 #endif
-    float ksc[4];
 };
+
+// BF16 V needs room: one K tile, reloaded after QK.
+#ifdef SAGE_PV_BF16
+constexpr u32 SA_KS = 1u;
+#else
+constexpr u32 SA_KS = 2u;
+#endif
 
 #if SAGE_ON
 
@@ -94,16 +105,19 @@ TESSERA_FN void sa_tile(u32 m, u32 heads, u32 kv_heads, u32& hq, u32& qt) {
     }
 }
 
-// Starts async copies of key tile `tile` into `s`.
-TESSERA_FN void sa_stage(SageStage& s, const u8* pack, const SagePack& pk, u32 hkv, u32 tile,
-                         u32 tid) {
-    u64 kt = u64(hkv) * pk.tiles + tile;
+// Starts async copies of K tile `kt` into `s`.
+TESSERA_FN void sa_load_k(SageK& s, const u8* pack, const SagePack& pk, u64 kt, u32 tid) {
     const u8* k_src = pack + pk.k + kt * (SG_BK * SG_D);
 #pragma unroll
     for (u32 i = 0u; i < 4u; i++) {
         u32 idx = tid + i * SG_THREADS, row = idx >> 4u, ch = idx & 15u;
         sage_cp16(&s.k[row][(ch ^ (row & 15u)) << 4u], k_src + idx * 16u);
     }
+    if (tid < SG_BK / 4u) sage_cp16(&s.ksc[tid * 4u], pack + pk.ks + kt * (SG_BK * 4u) + tid * 16u);
+}
+
+// Starts async copies of V tile `kt` into `s`.
+TESSERA_FN void sa_load_v(SageV& s, const u8* pack, const SagePack& pk, u64 kt, u32 tid) {
 #ifdef SAGE_PV_BF16
     const u8* v_src = pack + pk.v + kt * (SG_BK * SG_D * 2u);
 #pragma unroll
@@ -120,12 +134,11 @@ TESSERA_FN void sa_stage(SageStage& s, const u8* pack, const SagePack& pk, u32 h
     }
     if (tid < 32u) sage_cp16(&s.vsc[tid * 8u], pack + pk.vs + kt * (SG_D * 2u) + tid * 16u);
 #endif
-    if (tid == 32u) sage_cp16(s.ksc, pack + pk.ks + kt * 16u);
 }
 
 // INT8 scores of the warp's rows for one key tile.
 TESSERA_FN void sa_qk(int acc[8][4], const u32 q_reg[SA_QR > 0u ? SA_QR : 1u][4], const uint4* s_q,
-                      const SageStage& s, u32 warp, u32 lane) {
+                      const SageK& s, u32 warp, u32 lane) {
     u32 krow = ((lane >> 4u) << 3u) + (lane & 7u), kch = (lane >> 3u) & 1u;
 #pragma unroll
     for (u32 ks = 0u; ks < 8u; ks++) {
@@ -149,7 +162,7 @@ TESSERA_FN void sa_qk(int acc[8][4], const u32 q_reg[SA_QR > 0u ? SA_QR : 1u][4]
 
 #ifdef SAGE_PV_BF16
 // BF16 PV of one key tile, P in `p`.
-TESSERA_FN void sa_pv(float o[32][4], const float p[8][4], const SageStage& s, u32 lane) {
+TESSERA_FN void sa_pv(float o[32][4], const float p[8][4], const SageV& s, u32 lane) {
     u32 vr = lane & 15u, vch = lane >> 4u;
 #pragma unroll
     for (u32 ks = 0u; ks < 4u; ks++) {
@@ -170,7 +183,7 @@ TESSERA_FN void sa_pv(float o[32][4], const float p[8][4], const SageStage& s, u
 #else
 // FP8 PV of one 32-key step of the tile.
 template <u32 KS>
-TESSERA_FN void sa_pv(float o[32][4], const u32 a[4], const SageStage& s, u32 lane) {
+TESSERA_FN void sa_pv(float o[32][4], const u32 a[4], const SageV& s, u32 lane) {
     u32 vrow = ((lane >> 4u) << 3u) + (lane & 7u), vch = 2u * KS + ((lane >> 3u) & 1u);
     u32 g = lane >> 2u;
 #pragma unroll
@@ -206,8 +219,9 @@ extern "C" __global__ __launch_bounds__(SG_THREADS, 1) void sage_attn(
 #if SAGE_ON
     TESSERA_PDL();
     extern __shared__ __align__(16) uint4 sage_dyn[];
-    SageStage* st = reinterpret_cast<SageStage*>(sage_dyn);
-    uint4* s_q = sage_dyn + 2u * sizeof(SageStage) / 16u;
+    SageK* sk = reinterpret_cast<SageK*>(sage_dyn);
+    SageV* sv = reinterpret_cast<SageV*>(sk + SA_KS);
+    uint4* s_q = reinterpret_cast<uint4*>(sv + 2);
     __shared__ u32 s_from[SG_BQ], s_to[SG_BQ], s_win[SG_WARPS][4];
 
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
@@ -256,7 +270,7 @@ extern "C" __global__ __launch_bounds__(SG_THREADS, 1) void sage_attn(
     SagePack pk = sage_pack(m, heads, kv_heads);
     u32 slab = (q0 >> 4u) + warp, slabs = pk.rows >> 4u;
     u32 q_reg[SA_QR > 0u ? SA_QR : 1u][4] = {};
-    float dq = 0.0f;
+    float dq0 = 0.0f, dq1 = 0.0f;
     if (slab < slabs) {
         const uint4* qp = reinterpret_cast<const uint4*>(pack + pk.q)
                           + (u64(hq) * slabs + slab) * 256u + lane;
@@ -270,11 +284,15 @@ extern "C" __global__ __launch_bounds__(SG_THREADS, 1) void sage_attn(
                 s_q[((ks - SA_QR) * SG_WARPS + warp) * 32u + lane] = v;
             }
         }
-        dq = reinterpret_cast<const float*>(pack + pk.qs)[(u64(hq) * slabs + slab) * 8u + g];
+        const float* qs = reinterpret_cast<const float*>(pack + pk.qs) + u64(hq) * pk.rows;
+        dq0 = qs[slab * 16u + g];
+        dq1 = qs[slab * 16u + g + 8u];
     }
 
+    u64 kt0 = u64(hkv) * pk.tiles;
     if (kv_start < kv_end) {
-        sa_stage(st[0], pack, pk, hkv, kv_start / SG_BK, tid);
+        sa_load_k(sk[0], pack, pk, kt0 + kv_start / SG_BK, tid);
+        sa_load_v(sv[0], pack, pk, kt0 + kv_start / SG_BK, tid);
         sage_commit();
     }
     float o[32][4] = {};
@@ -283,23 +301,39 @@ extern "C" __global__ __launch_bounds__(SG_THREADS, 1) void sage_attn(
     for (u32 k0 = kv_start; k0 < kv_end; k0 += SG_BK, buf ^= 1u) {
         sage_wait0();
         prim::block_sync();
-        if (k0 + SG_BK < kv_end) {
-            sa_stage(st[buf ^ 1u], pack, pk, hkv, k0 / SG_BK + 1u, tid);
+        bool more = k0 + SG_BK < kv_end;
+        u64 next = kt0 + k0 / SG_BK + 1u;
+        if (more) {
+            sa_load_v(sv[buf ^ 1u], pack, pk, next, tid);
+            if constexpr (SA_KS == 2u) sa_load_k(sk[buf ^ 1u], pack, pk, next, tid);
             sage_commit();
         }
-        const SageStage& s = st[buf];
         u32 w_lo = s_win[warp][0], w_hi = s_win[warp][3];
-        if (!(w_lo < w_hi && k0 + SG_BK > w_lo && k0 < w_hi)) continue;
-
-        int acc[8][4] = {};
-        sa_qk(acc, q_reg, s_q, s, warp, lane);
-        float f = dq * s.ksc[t];
+        bool on = w_lo < w_hi && k0 + SG_BK > w_lo && k0 < w_hi;
         float sc[8][4];
+        if (on) {
+            const SageK& kt = sk[SA_KS == 2u ? buf : 0u];
+            int acc[8][4] = {};
+            sa_qk(acc, q_reg, s_q, kt, warp, lane);
 #pragma unroll
-        for (u32 nt = 0u; nt < 8u; nt++) {
-#pragma unroll
-            for (u32 j = 0u; j < 4u; j++) sc[nt][j] = float(acc[nt][j]) * f;
+            for (u32 nt = 0u; nt < 8u; nt++) {
+                float2 dk = *reinterpret_cast<const float2*>(&kt.ksc[nt * 8u + 2u * t]);
+                sc[nt][0] = float(acc[nt][0]) * (dq0 * dk.x);
+                sc[nt][1] = float(acc[nt][1]) * (dq0 * dk.y);
+                sc[nt][2] = float(acc[nt][2]) * (dq1 * dk.x);
+                sc[nt][3] = float(acc[nt][3]) * (dq1 * dk.y);
+            }
         }
+        if constexpr (SA_KS == 1u) {
+            // Every warp is done with the one K tile.
+            prim::block_sync();
+            if (more) {
+                sa_load_k(sk[0], pack, pk, next, tid);
+                sage_commit();
+            }
+        }
+        if (!on) continue;
+        const SageV& s = sv[buf];
         if (k0 < s_win[warp][1] || k0 + SG_BK > s_win[warp][2]) {
             u32 r0 = warp * 16u + g;
             u32 f0 = s_from[r0], e0 = s_to[r0], f1 = s_from[r0 + 8u], e1 = s_to[r0 + 8u];

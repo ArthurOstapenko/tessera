@@ -32,11 +32,10 @@ tessera_registry::knob_table! {
     kernel "flash_sage_d256" as SageTune;
     enable = 0, knob 0..=1;
     fp8_pv = 1, knob 0..=1;
-    per_thread = 1, knob 0..=1;
     smooth_k = 1, knob 0..=1;
     mean_chunks = 8, knob 1..=2147483647;
     q_smem = 2, knob 0..=8;
-    bf16_q_smem = 0, knob 0..=8;
+    bf16_q_smem = 2, knob 0..=8;
     l_codes = 0, knob 0..=1;
     rescale = 0, knob 0..=8;
 }
@@ -47,13 +46,16 @@ fn pack_bytes(m: usize, heads: usize, kv_heads: usize, fp8: bool) -> usize {
     let rows = tiles * BK;
     let kvt = kv_heads * tiles;
     let v = if fp8 { BK * D + 2 * D } else { 2 * BK * D };
-    heads * rows * (D + 2) + kv_heads * rows * D + kvt * (16 + v)
+    (heads + kv_heads) * rows * (D + 4) + kvt * v
 }
 
-/// Bytes of one K and V stage of the attention.
-fn stage_bytes(fp8: bool) -> usize {
-    let v = if fp8 { BK * D + 2 * D } else { 2 * BK * D };
-    BK * D + v + 16
+/// Shared bytes of the K and V tiles.
+fn tile_bytes(fp8: bool) -> usize {
+    let (k, v) = (
+        BK * D + 4 * BK,
+        if fp8 { BK * D + 2 * D } else { 2 * BK * D },
+    );
+    if fp8 { 2 * (k + v) } else { k + 2 * v }
 }
 
 fn in_form(bf16: bool) -> &'static str {
@@ -168,7 +170,7 @@ fn mean_load(k: &SageMean, len: usize) -> Option<Load> {
     load = prep_load,
     load_key = load_key((
         [self.m, self.heads, self.kv_heads, self.chunks],
-        [self.fp8, self.x_bf16, self.smooth, self.per_thread],
+        [self.fp8, self.x_bf16, self.smooth],
     )),
     unproven,
     pdl,
@@ -181,7 +183,6 @@ struct SagePrep {
     fp8: bool,
     x_bf16: bool,
     smooth: bool,
-    per_thread: bool,
     chunks: usize,
     strides: [usize; 3],
     offs: [usize; 3],
@@ -200,7 +201,6 @@ fn prep_source_of(k: &SagePrep) -> Source {
         (k.x_bf16, "SAGE_X_BF16"),
         (!k.fp8, "SAGE_PV_BF16"),
         (k.smooth, "SAGE_SMOOTH_K"),
-        (!k.per_thread, "SAGE_QK_WARP"),
     ];
     prep_with(
         "sage_prep",
@@ -277,7 +277,7 @@ struct SageAttend {
 }
 
 fn attn_dynamic(k: &SageAttend) -> usize {
-    2 * stage_bytes(k.fp8) + k.q_smem * 8 * 32 * 16
+    tile_bytes(k.fp8) + k.q_smem * 8 * 32 * 16
 }
 
 fn attn_accepts(_: &SageAttend, input: usize, form: &dyn Stored) -> bool {
@@ -434,7 +434,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             fp8,
             x_bf16,
             smooth,
-            per_thread: tune.per_thread() == 1,
             chunks,
             strides: [io.q.1, io.k.1, io.v.1],
             offs: [io.q.2, io.k.2, io.v.2],

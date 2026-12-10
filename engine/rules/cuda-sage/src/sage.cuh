@@ -34,7 +34,7 @@ struct SagePack {
     u32 tiles, rows;
 };
 
-// Q rows are 16-row slabs in MMA fragment order.
+// Fragment-order Q, then Q and K scales per row.
 TESSERA_FN SagePack sage_pack(u32 m, u32 heads, u32 kv_heads) {
     SagePack p;
     p.tiles = (m + SG_BK - 1u) / SG_BK;
@@ -42,9 +42,9 @@ TESSERA_FN SagePack sage_pack(u32 m, u32 heads, u32 kv_heads) {
     u64 rows = p.rows, kvt = u64(kv_heads) * p.tiles;
     p.q = 0ull;
     p.qs = u64(heads) * rows * SG_D;
-    p.k = p.qs + u64(heads) * rows * 2ull;
+    p.k = p.qs + u64(heads) * rows * 4ull;
     p.ks = p.k + u64(kv_heads) * rows * SG_D;
-    p.v = p.ks + kvt * 16ull;
+    p.v = p.ks + u64(kv_heads) * rows * 4ull;
 #ifdef SAGE_PV_BF16
     p.vs = p.v + kvt * SG_BK * SG_D * 2ull;
 #else
