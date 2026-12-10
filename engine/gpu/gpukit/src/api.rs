@@ -189,6 +189,7 @@ pub trait Api: Sync + Sized + 'static {
     fn destroy(&self, kind: Kind, handle: Handle);
     fn load(&self, image: &[u8]) -> Result<Handle, Error>;
     fn function(&self, module: Handle, name: &CStr) -> Result<Handle, Error>;
+    fn on_function(&self, _kernel: Handle) {}
     fn launch(&self, call: &Call) -> Result<(), Error>;
     /// Launches `kernel` with mutable argument inspection hook.
     fn launch_with(
@@ -923,6 +924,7 @@ impl<A: Api> Module<A> {
             Error::Rocm(msg) => A::error(format!("{msg} for entry {name:?}")),
             other => other,
         })?;
+        self.api.on_function(raw);
         Ok(Kernel {
             _module: Arc::clone(self),
             raw,
@@ -993,8 +995,6 @@ pub(crate) fn bandwidth(clock_khz: i32, bus_bits: i32) -> f64 {
 
 /// A device's memory. Integrated devices may use all host memory.
 pub(crate) fn device_memory(total: u64, integrated: bool) -> u64 {
-    match integrated {
-        true => total.max(crate::platform::host_memory()),
-        false => total,
-    }
+    let host = integrated.then(crate::platform::host_memory).unwrap_or(0);
+    total.max(host)
 }

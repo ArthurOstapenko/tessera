@@ -31,6 +31,11 @@ pub trait Form: Sync {
     /// `data` as the bytes of this form.
     fn pack(&self, data: &[f32]) -> Vec<u8>;
 
+    /// Packs `data` into `out` (whose length must equal `self.bytes(data.len())`).
+    fn pack_into(&self, data: &[f32], out: &mut [u8]) {
+        out.copy_from_slice(&self.pack(data));
+    }
+
     /// `data` with tensor `shape` as bytes of this form.
     fn pack_shape(&self, _shape: &[usize], data: &[f32]) -> Vec<u8> {
         self.pack(data)

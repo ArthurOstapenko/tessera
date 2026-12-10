@@ -22,7 +22,9 @@ pub(crate) fn alloc_buf<D: Device>(
         _ => DeviceBuffer::alloc(ctx, bytes)?,
     }
     .with_fence(Arc::clone(fence));
-    buffer.zero()?;
+    if holds != Holds::Weights {
+        buffer.zero()?;
+    }
     Ok(buffer)
 }
 

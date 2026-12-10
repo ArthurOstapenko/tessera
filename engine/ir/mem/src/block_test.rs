@@ -37,6 +37,9 @@ fn blocks_round_trip() {
         }
         let bytes = form.pack(&data);
         assert_eq!(bytes.len(), form.bytes(128));
+        let mut into = vec![0xA5u8; bytes.len()];
+        form.pack_into(&data, &mut into);
+        assert_eq!(into, bytes, "{}: pack_into diverged from pack", form.name());
         // A dot matches the plain sum over the unpacked elements.
         let x: Vec<f32> = (0..128).map(|i| (i % 7) as f32 - 3.0).collect();
         let want: f32 = (0..128).map(|i| x[i] * form.unpack(&bytes, i)).sum();

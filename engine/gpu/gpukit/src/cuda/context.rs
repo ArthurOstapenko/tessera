@@ -17,6 +17,7 @@ use super::driver::{
     CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK, CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE,
     CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, CU_DEVICE_ATTRIBUTE_VMM_SUPPORTED,
     CU_DEVICE_ATTRIBUTE_WARP_SIZE, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+    CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES,
     CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION, CU_LIMIT_PERSISTING_L2_CACHE_SIZE,
     CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW, CU_STREAM_CAPTURE_MODE_RELAXED,
     CU_STREAM_NON_BLOCKING, CUcontext, Driver, HostNuma, LaunchAttribute, LaunchConfig,
@@ -716,6 +717,22 @@ impl Api for Driver {
         self.check(code, "cuLaunchKernel")
     }
 
+    fn on_function(&self, kernel: Handle) {
+        let mut shared: c_int = 0;
+        let ok = unsafe {
+            (self.cu_func_get_attribute)(&mut shared, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, kernel)
+        };
+        if ok == driver::CUDA_SUCCESS && shared > 32 * 1024 {
+            let _ = unsafe {
+                (self.cu_func_set_attribute)(
+                    kernel,
+                    CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    100,
+                )
+            };
+        }
+    }
+
     fn allow_shared(&self, kernel: Handle, shared: u32) -> Result<(), Error> {
         let bytes = c_int::try_from(shared)
             .map_err(|_| Error::Cuda(format!("shared bytes {shared} out of range")))?;
@@ -726,7 +743,15 @@ impl Api for Driver {
                 bytes,
             )
         };
-        self.check(code, "cuFuncSetAttribute")
+        self.check(code, "cuFuncSetAttribute")?;
+        let _ = unsafe {
+            (self.cu_func_set_attribute)(
+                kernel,
+                CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                100,
+            )
+        };
+        Ok(())
     }
 
     fn upload(&self, ptr: u64, bytes: &[u8]) -> Result<(), Error> {

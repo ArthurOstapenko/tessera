@@ -475,6 +475,12 @@ impl<S: Scale, C: Encode, const B: usize, const HALVES: bool, const HEAD: bool> 
 
     fn pack(&self, data: &[f32]) -> Vec<u8> {
         let mut out = vec![0u8; self.bytes(data.len())];
+        self.pack_into(data, &mut out);
+        out
+    }
+
+    fn pack_into(&self, data: &[f32], out: &mut [u8]) {
+        debug_assert_eq!(out.len(), self.bytes(data.len()));
         let tensor = Self::tensor_scale(data);
         if HEAD {
             out[..4].copy_from_slice(&tensor.to_le_bytes());
@@ -489,7 +495,9 @@ impl<S: Scale, C: Encode, const B: usize, const HALVES: bool, const HEAD: bool> 
             if block.len() == B {
                 if stored == 0.0 {
                     let zero = C::encode(0.0);
-                    if zero != 0 {
+                    if zero == 0 {
+                        codes.fill(0);
+                    } else {
                         Self::pack_full(block, codes, |_| zero);
                     }
                 } else if Self::exact_pow2(stored) {
@@ -499,6 +507,7 @@ impl<S: Scale, C: Encode, const B: usize, const HALVES: bool, const HEAD: bool> 
                     Self::pack_full(block, codes, |x| C::encode(x / stored));
                 }
             } else {
+                codes.fill(0);
                 for (j, x) in block.iter().enumerate() {
                     let scaled = if stored == 0.0 { 0.0 } else { x / stored };
                     let (byte, shift) = Self::place(j);
@@ -506,7 +515,6 @@ impl<S: Scale, C: Encode, const B: usize, const HALVES: bool, const HEAD: bool> 
                 }
             }
         }
-        out
     }
 }
 
