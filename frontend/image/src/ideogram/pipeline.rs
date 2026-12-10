@@ -424,7 +424,8 @@ impl Ideogram46 {
             let lat_w = snapped.width / AE_SCALE_FACTOR;
             let budget = self.vae_budget.saturating_sub(self.vae_decoders.bytes());
             let (dir, settings, overrides) = (&self.dir, &self.settings, &self.overrides);
-            let open = || VaeEncoder::open(dir, [lat_h, lat_w], settings, overrides);
+            let shape = &self.opts.shape;
+            let open = || VaeEncoder::open(dir, [lat_h, lat_w], settings, overrides, shape);
             let enc = self.vae_encoders.get((lat_h, lat_w), budget, open)?;
             let (packed, gh, gw) = enc.encode(snapped)?;
             all.extend_from_slice(&packed);
@@ -709,7 +710,8 @@ impl Ideogram46 {
     fn vae_decoder(&mut self, grid_h: usize, grid_w: usize) -> Result<&mut VaeDecoder, Error> {
         let budget = self.vae_budget.saturating_sub(self.vae_encoders.bytes());
         let (dir, settings, overrides) = (&self.dir, &self.settings, &self.overrides);
-        let open = || VaeDecoder::open(dir, [grid_h, grid_w], settings, overrides);
+        let shape = &self.opts.shape;
+        let open = || VaeDecoder::open(dir, [grid_h, grid_w], settings, overrides, shape);
         self.vae_decoders.get((grid_h, grid_w), budget, open)
     }
 }

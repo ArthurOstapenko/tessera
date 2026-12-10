@@ -7,7 +7,7 @@ use tessera_bundle::family::vae;
 use tessera_engine::form::BF16_FORM;
 use tessera_engine::vae::{PatchOrder, TAPS, TOKEN, downsample_ids, neighbours_rect, upsample_ids};
 use tessera_engine::{
-    Compute, Graph, Input, Model, PathSeg, Pins, Recipe, Resident, Settings, Tensor, Weight,
+    Compute, Graph, Input, Knobs, Model, PathSeg, Pins, Recipe, Resident, Settings, Tensor, Weight,
 };
 use tessera_tasks::Error;
 use tessera_tasks::vision::RgbImage;
@@ -79,6 +79,7 @@ impl VaeDecoder {
         grid: [usize; 2],
         settings: &Settings,
         overrides: &Overrides,
+        shape: &Knobs,
     ) -> Result<Self, Error> {
         let d = vae::rect_decoder(
             dir,
@@ -88,7 +89,7 @@ impl VaeDecoder {
             Some((&LATENT_SHIFT, &LATENT_SCALE)),
             overrides,
         )?;
-        let (recipe, weights) = pack_vae_bf16(&d.graph, d.weights)?;
+        let (recipe, weights) = pack_vae_bf16(&d.graph, d.weights, shape)?;
         let mut model = Model::open(d.graph, &recipe, settings)?;
         model.load(&weights)?;
         let mut neighbours = Vec::with_capacity(d.sizes.len() * 2 - 1);
@@ -154,9 +155,10 @@ impl VaeEncoder {
         lat_hw: [usize; 2],
         settings: &Settings,
         overrides: &Overrides,
+        shape: &Knobs,
     ) -> Result<Self, Error> {
         let e = vae::encoder(dir, [lat_hw[0] as u64, lat_hw[1] as u64], 1, overrides)?;
-        let (recipe, weights) = pack_vae_bf16(&e.graph, e.weights)?;
+        let (recipe, weights) = pack_vae_bf16(&e.graph, e.weights, shape)?;
         let mut model = Model::open(e.graph, &recipe, settings)?;
         model.load(&weights)?;
         let mut ids = Vec::with_capacity(e.sizes.len() * 2 - 1);
@@ -199,7 +201,11 @@ impl VaeEncoder {
     }
 }
 
-fn pack_vae_bf16(graph: &Graph, weights: Vec<Weight>) -> Result<(Recipe, Vec<Weight>), Error> {
+fn pack_vae_bf16(
+    graph: &Graph,
+    weights: Vec<Weight>,
+    shape: &Knobs,
+) -> Result<(Recipe, Vec<Weight>), Error> {
     let mut pins = Pins::default().activations(BF16_FORM);
     let mut out = Vec::with_capacity(weights.len());
     for (meta, w) in graph.weights.iter().zip(weights) {
@@ -217,6 +223,7 @@ fn pack_vae_bf16(graph: &Graph, weights: Vec<Weight>) -> Result<(Recipe, Vec<Wei
     let recipe = Recipe {
         pins,
         compute: Compute::Bf16,
+        shape: shape.clone(),
         ..Recipe::default()
     };
     Ok((recipe, out))
