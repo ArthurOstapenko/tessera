@@ -58,6 +58,7 @@ tessera_registry::knob_table! {
     fc1_split_k_wide = 0, knob 0..=8;
     atomic_mix = 0, knob 0..=1;
     compact_one = 1, knob 0..=1;
+    evict, knob 0..=1, unset;
     chunk, knob 1..=4, unset;
     compact_chunk, knob 1..=8, unset;
     k3_min_blocks, knob 1..=16, unset;
@@ -75,6 +76,7 @@ tessera_registry::knob_table! {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DecKnobs {
     chunks: [Option<usize>; 2],
+    evict: Option<usize>,
     k3_blk: Option<usize>,
     fc1_k3_blk: Option<usize>,
     pmcgx_blk: Option<usize>,
@@ -85,6 +87,7 @@ impl DecKnobs {
     pub(crate) fn read(tune: &DecodeMoeTune<'_>) -> Self {
         Self {
             chunks: [tune.chunk(), tune.compact_chunk().or(tune.chunk())],
+            evict: tune.evict(),
             k3_blk: tune.k3_min_blocks(),
             fc1_k3_blk: tune.fc1_k3_min_blocks(),
             pmcgx_blk: tune.pmcgx_min_blocks(),
@@ -124,6 +127,9 @@ impl DecKnobs {
         }
         for (def, c) in std::iter::zip(["DEC_CHUNK", "DEC_COMPACT_CHUNK"], self.chunks) {
             defs.extend(c.and_then(|c| entry.starts_with("dec_fc1_").then_some((def, c))));
+        }
+        if let Some(ev) = self.evict {
+            defs.push(("DEC_EVICT", ev));
         }
     }
 }

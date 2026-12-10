@@ -353,6 +353,47 @@ fn decode_moe_knobs() {
         assert_eq!(plan_entries(&pm), [fc1.as_str(), dn.as_str()]);
         assert!(has_def(&pm, &fc1, P) && has_def(&pm, &dn, dn_def) && !has_def(&pm, &dn, absent));
     }
+
+    // Evict omits defines unset and routes fc1/down.
+    let prefix = |p: &tessera_lower::Plan, want: &str| {
+        p.steps
+            .iter()
+            .find_map(|s| match s.kernel.source() {
+                Source::Fixed { entry, text } if entry == want => text
+                    .0
+                    .iter()
+                    .find(|t| !t.is_empty())
+                    .map(|t| t.split("#line 1 ").next().unwrap()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(s_u.iter().all(|e| !prefix(&plan, e).contains("DEC_EVICT")));
+    let mut d_ev = dev_knobs(&[]);
+    assert!(d_ev.knobs.set("picked_trellis_decode:evict", 2).is_err());
+    for ev in [0u64, 1] {
+        let p_ev = low(&g, 1, &dev_knobs(&[("picked_trellis_decode:evict", ev)]));
+        let want = format!("#define DEC_EVICT {ev}");
+        assert!(s_u.iter().all(|e| prefix(&p_ev, e).contains(&want)));
+    }
+    let p_dual = low(
+        &g,
+        1,
+        &dev_knobs(&[
+            ("picked_trellis_decode:evict", 0),
+            ("picked_trellis_decode:dual_ob_min_rows", 1),
+        ]),
+    );
+    assert!(prefix(&p_dual, d_u[1]).contains("#define DEC_EVICT 0"));
+    d_ev.knobs
+        .parse("picked_trellis_decode:evict=0,rows=4..8")
+        .unwrap();
+    assert!(!prefix(&low(&g, 1, &d_ev), s_u[0]).contains("DEC_EVICT"));
+    let p_r4 = low(&g, 4, &d_ev);
+    assert!(
+        s_u.iter()
+            .all(|e| prefix(&p_r4, e).contains("#define DEC_EVICT 0"))
+    );
 }
 
 #[test]

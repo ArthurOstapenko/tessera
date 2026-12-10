@@ -73,6 +73,9 @@ static __device__ __forceinline__ void dec_store_compact(u32* tab, u32 lane, con
 #ifndef DEC_GEN_BLK
 #define DEC_GEN_BLK 2
 #endif
+#ifndef DEC_EVICT
+#define DEC_EVICT 1
+#endif
 // Names a hand entry from `DEC_ONLY_K`, as `dec_fc1_k4_pmul1x_v3`.
 #define DEC_CAT3(a, b, c) a##b##c
 #define DEC_NAME3(a, b, c) DEC_CAT3(a, b, c)
@@ -256,8 +259,8 @@ static __device__ __forceinline__ void dec_fc1_body(
     float* mid_part, u32 total_rows, u32 hidden, u32 ffn, u32 repeat, u32 sk, u32 flags, u32 c,
     u32 mat_id, u32 sk_idx, u32 slot, u32 raw, u32 row0, u32 nr, const u32 sm_rids[8],
     dec_fc1_smem<WT_WORDS>& sm) {
-    constexpr u32 TB = 16u * K2;
-    constexpr u32 CHUNK = DEC_CHUNK;
+    constexpr u32 TB = 16u * K2, CHUNK = DEC_CHUNK;
+    constexpr bool EVICT = DEC_EVICT != 0;
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
     bool grouped = (flags & DEC_GROUPED) != 0u;
     bool x_bf16 = (flags & DEC_X_BF16) != 0u;
@@ -277,7 +280,7 @@ static __device__ __forceinline__ void dec_fc1_body(
         const u8* gb = mat + local * TB + u64(k_start) * sG;
         bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
         u32 nw[trellis::blk_regs<K2>];
-        trellis::blk_load_k2<K2, true>(gb, tid, aligned, nw);
+        trellis::blk_load_k2<K2, EVICT>(gb, tid, aligned, nw);
         trellis::word_map wm = trellis::book_map<K2, BOOK>(lane);
 
         const float* sur = su + u64(raw) * hidden;
@@ -318,7 +321,7 @@ static __device__ __forceinline__ void dec_fc1_body(
                 prim::block_sync();
                 if (c0 + g + 1u < k_end) {
                     gb += sG;
-                    trellis::blk_load_k2<K2, true>(gb, tid, aligned, nw);
+                    trellis::blk_load_k2<K2, EVICT>(gb, tid, aligned, nw);
                 }
                 if (c_one) dec_mma_compact<K2, BOOK>(sm.k.wtiles[buf], xb, j, lane, wm, acc);
                 else trellis::blk_mma_k2<K2, BOOK, 1u>(sm.k.wtiles[buf], xb, nb * 512u, j, wm, acc);
@@ -660,6 +663,7 @@ static __device__ __forceinline__ void dec_down_body(
     u32 flags, u32 ob0, bool has1, u32 slot, u32 raw, u32 nr, const u32 sm_rids[8],
     dec_down_smem<WT_WORDS>& sm) {
     constexpr u32 TB = 16u * K2;
+    constexpr bool EVICT = DEC_EVICT != 0;
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
     u32 chunks = ffn >> 7u;
     bool grouped = (flags & DEC_GROUPED) != 0u;
@@ -676,7 +680,7 @@ static __device__ __forceinline__ void dec_down_body(
     const u32* bbase = down_btab + u64(slot) * chunks * bstride;
 
     u32 nw[trellis::blk_regs<K2>];
-    trellis::blk_load_k2<K2, true>(base0, tid, aln0, nw);
+    trellis::blk_load_k2<K2, EVICT>(base0, tid, aln0, nw);
 
     uint4 b4 = make_uint4(0u, 0u, 0u, 0u);
     if (tid < n_v4) b4 = reinterpret_cast<const uint4*>(bbase)[tid];
@@ -693,11 +697,11 @@ static __device__ __forceinline__ void dec_down_body(
         if (tid < n_v4) reinterpret_cast<uint4*>(sm.k.btab[bbuf])[tid] = b4;
         prim::block_sync();
         if (DUAL && has1) {
-            trellis::blk_load_k2<K2, true>(gb1, tid, aln1, nw);
+            trellis::blk_load_k2<K2, EVICT>(gb1, tid, aln1, nw);
             gb1 += sG;
         } else if (c + 1u < chunks) {
             gb0 += sG;
-            trellis::blk_load_k2<K2, true>(gb0, tid, aln0, nw);
+            trellis::blk_load_k2<K2, EVICT>(gb0, tid, aln0, nw);
         }
         if (c + 1u < chunks && tid < n_v4) {
             b4 = reinterpret_cast<const uint4*>(bbase + u64(c + 1u) * bstride)[tid];
@@ -709,7 +713,7 @@ static __device__ __forceinline__ void dec_down_body(
                 prim::block_sync();
                 if (c + 1u < chunks) {
                     gb0 += sG;
-                    trellis::blk_load_k2<K2, true>(gb0, tid, aln0, nw);
+                    trellis::blk_load_k2<K2, EVICT>(gb0, tid, aln0, nw);
                 }
                 dec_down_mma<K2, BOOK>(sm.k.wtiles[1], sm.k.btab[bbuf], j, lane, !compact, wm, acc1);
             } else if (c + 1u < chunks) {
