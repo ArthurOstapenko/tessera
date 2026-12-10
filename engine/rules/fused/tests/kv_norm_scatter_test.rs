@@ -1,5 +1,6 @@
 //! Verifies fused per-head norm, RoPE, and kept-cache scatter.
 
+use tessera_fused as _;
 use tessera_rule_cases::testing::scope;
 use tessera_rules as _;
 

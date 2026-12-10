@@ -2702,6 +2702,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-fused"
+version = "0.1.0"
+dependencies = [
+ "tessera-codegen",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-kernels",
+ "tessera-lower",
+ "tessera-registry",
+ "tessera-rule-cases",
+ "tessera-rules",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
 name = "tessera-glm53-moe-module"
 version = "0.1.0"
 dependencies = [
@@ -3384,6 +3403,7 @@ dependencies = [
  "tessera-cuda-rocm-trellis",
  "tessera-device",
  "tessera-device-linear",
+ "tessera-fused",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-hca",
