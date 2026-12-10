@@ -89,7 +89,7 @@ fn set_out(g: &mut Graph, node: NodeId) {
     });
 }
 
-fn ring_graph(heads: u64, kv_heads: u64, width: u64, mla: bool) -> Graph {
+fn ring_graph_sinks(heads: u64, kv_heads: u64, width: u64, mla: bool, sinks: bool) -> Graph {
     let mut g = base_graph(4, heads, kv_heads, width);
     let q_ty = f32_ty(&[Rows, Heads, HeadDim]);
     let kv_ty = f32_ty(&[Rows, KvHeads, HeadDim]);
@@ -119,18 +119,32 @@ fn ring_graph(heads: u64, kv_heads: u64, width: u64, mla: bool) -> Graph {
         g.kept.push(kept_ty.clone());
         push(&mut g, Op::Append(1), vec![v_in, sl, pos], kept_ty)
     };
+    let mut args = vec![ins[0], k, v, sl, pos];
+    if sinks {
+        let sink_ty = f32_ty(&[Heads]);
+        let si = g.weights.len() as u32;
+        g.weights.push(tessera_graph::Weight {
+            path: vec![tessera_graph::PathSeg::Field("sinks".into())],
+            ty: sink_ty.clone(),
+        });
+        args.push(push(&mut g, Op::Weight(si), vec![], sink_ty));
+    }
     let att = Attend {
         mask: Mask::Back(511),
         scale: 0.125,
         picked: false,
         ragged: true,
-        sinks: false,
+        sinks,
         rel_bias: false,
         tree: false,
     };
-    let out = push(&mut g, Op::Attend(att), vec![ins[0], k, v, sl, pos], q_ty);
+    let out = push(&mut g, Op::Attend(att), args, q_ty);
     set_out(&mut g, out);
     g
+}
+
+fn ring_graph(heads: u64, kv_heads: u64, width: u64, mla: bool) -> Graph {
+    ring_graph_sinks(heads, kv_heads, width, mla, false)
 }
 
 fn ring_tree<'a>(g: &'a Graph, dev: &Device, rows: u64) -> Tree<'a> {
@@ -262,31 +276,46 @@ fn mla_attend_knobs() {
 
 #[test]
 fn mla_fp8_opt() {
-    let mut g = ring_graph(32, 1, MLA_WIDTH as u64, true);
-    slice_latent(&mut g);
     let base = kept_dev(FP8_FORM);
     let opt = with_knob(base.clone(), "fast_mla_attend:fp8_q=1");
-    let mut g64 = ring_graph(64, 1, MLA_WIDTH as u64, true);
-    slice_latent(&mut g64);
     let opt64 = with_knob(base.clone(), "fast_mla_attend_64:fp8_q=1");
-    let gnp = ring_graph(64, 1, MLA_LATENT as u64, true);
-    let (m, m64): (Check, Check) = (check_mla, check_mla64);
-    for (gr, dev, rows, check, want) in [
-        (&g, &base, 4, m, "tessera_mla_attend_512_fp8"),
-        (&g, &opt, 4, m, "tessera_mla_attend_fp8_v512"),
-        (&g64, &base, 4, m64, "tessera_mla_attend_64_512_fp8"),
-        (&g64, &opt64, 4, m64, "tessera_mla_attend_64_fp8_v512"),
-        (&g, &opt64, 128, m64, "tessera_mla_attend_64_fp8_v512"),
-        (&gnp, &opt64, 4, m64, "tessera_mla_attend_64_nope_fp8_v512"),
-    ] {
-        assert_eq!(entry_of(&ring_tree(gr, dev, rows), check), want);
-    }
     let i4 = with_knob(kept_dev(INT4_FORM), "fast_mla_attend:fp8_q=1");
-    let ti = ring_tree(&g, &i4, 16);
-    let oi = ti.node(ti.outputs[0].0).args[0];
-    let d32 = check_mla(&ti, oi).unwrap().unwrap();
-    let d16 = check_mla_fallback(&ti, oi).unwrap().unwrap();
-    assert!(d32[0].kernel.needs().mxfp8_tile && !d16[0].kernel.needs().mxfp8_tile);
+    let (m, m64): (Check, Check) = (check_mla, check_mla64);
+    for sinks in [false, true] {
+        let mut g = ring_graph_sinks(32, 1, MLA_WIDTH as u64, true, sinks);
+        slice_latent(&mut g);
+        let mut g64 = ring_graph_sinks(64, 1, MLA_WIDTH as u64, true, sinks);
+        slice_latent(&mut g64);
+        let gnp = ring_graph_sinks(64, 1, MLA_LATENT as u64, true, sinks);
+        let gnp32 = ring_graph_sinks(32, 1, MLA_LATENT as u64, true, sinks);
+        for (gr, dev, rows, check, want) in [
+            (&g, &base, 4, m, "tessera_mla_attend_512_fp8"),
+            (&g, &opt, 4, m, "tessera_mla_attend_fp8_v512"),
+            (&gnp32, &opt, 4, m, "tessera_mla_attend_nope_fp8_v512"),
+            (&g64, &base, 4, m64, "tessera_mla_attend_64_512_fp8"),
+            (&g64, &opt64, 4, m64, "tessera_mla_attend_64_fp8_v512"),
+            (&g, &opt64, 128, m64, "tessera_mla_attend_64_fp8_v512"),
+            (&gnp, &opt64, 4, m64, "tessera_mla_attend_64_nope_fp8_v512"),
+        ] {
+            assert_eq!(entry_of(&ring_tree(gr, dev, rows), check), want);
+        }
+        let ti = ring_tree(&g, &i4, 16);
+        let oi = ti.node(ti.outputs[0].0).args[0];
+        let d32 = check_mla(&ti, oi).unwrap().unwrap();
+        let d16 = check_mla_fallback(&ti, oi).unwrap().unwrap();
+        assert_eq!(d32[0].kernel.source().entry(), MLA_I4_32_ENTRY);
+        assert_eq!(
+            d16[0].kernel.source().entry(),
+            "tessera_mla_attend_int4_v512"
+        );
+        assert!(d32[0].kernel.needs().mxfp8_tile && !d16[0].kernel.needs().mxfp8_tile);
+        let tn = ring_tree(&gnp32, &i4, 16);
+        assert_eq!(entry_of(&tn, m), MLA_NOPE_I4_32_ENTRY);
+        assert_eq!(
+            entry_of(&tn, check_mla_fallback),
+            "tessera_mla_attend_nope_int4_v512"
+        );
+    }
 }
 
 fn indexer_graph() -> Graph {

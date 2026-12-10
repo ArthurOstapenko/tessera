@@ -528,11 +528,8 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
     } else {
         ("int4", MLA_I4_32_ENTRY, "tessera_mla_attend_int4_v512")
     };
-    let i4_v512 = fp8_q
-        && kv == i4_kv
-        && out_width == MLA_LATENT
-        && !a.sinks
-        && rows >= tune.i4_v512_min_rows();
+    let i4_v512 =
+        fp8_q && kv == i4_kv && out_width == MLA_LATENT && rows >= tune.i4_v512_min_rows();
     let i4_32 = i4_v512 && heads >= tune.i4_wide_min_heads() && heads.is_multiple_of(32);
     if fb && !i4_32 {
         return None;
@@ -542,7 +539,7 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
     } else if i4_v512 {
         Some(i4_16_e)
     } else {
-        kind.kv_entry(kv, out_width, a.sinks, fp8_q)
+        kind.kv_entry(kv, out_width, fp8_q)
     };
     require!(
         entry.is_some(),

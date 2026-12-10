@@ -295,51 +295,41 @@ pub(super) fn wave_splits(
 }
 
 impl AttendKind {
-    pub(super) fn kv_entry(
-        self,
-        kv: &str,
-        w: usize,
-        sink: bool,
-        fp8: bool,
-    ) -> Option<&'static str> {
-        match (self, kv, w, sink, fp8) {
-            (Self::Mla, "fp8", MLA_LATENT, false, true) => Some("tessera_mla_attend_fp8_v512"),
-            (Self::Mla, "fp8", MLA_LATENT, _, _) => Some("tessera_mla_attend_512_fp8"),
-            (Self::Mla, "bf16", MLA_LATENT, _, _) => Some("tessera_mla_attend_512_bf16"),
-            (Self::Mla, "f32", MLA_LATENT, _, _) => Some("tessera_mla_attend_512_f32"),
-            (Self::Mla, "int4", MLA_LATENT, _, _) => Some("tessera_mla_attend_512_int4"),
-            (Self::Mla, "fp8", _, _, _) => Some("tessera_mla_attend_fp8"),
-            (Self::Mla, "bf16", _, _, _) => Some("tessera_mla_attend_bf16"),
-            (Self::Mla, "f32", _, _, _) => Some("tessera_mla_attend_f32"),
-            (Self::Mla, "int4", _, _, _) => Some("tessera_mla_attend_int4"),
-            (Self::MlaNoPe, "fp8", MLA_LATENT, false, true) => {
-                Some("tessera_mla_attend_nope_fp8_v512")
-            }
-            (Self::MlaNoPe, "fp8", MLA_LATENT, _, _) => Some("tessera_mla_attend_nope_fp8"),
-            (Self::MlaNoPe, "bf16", MLA_LATENT, _, _) => Some("tessera_mla_attend_nope_bf16"),
-            (Self::MlaNoPe, "f32", MLA_LATENT, _, _) => Some("tessera_mla_attend_nope_f32"),
-            (Self::MlaNoPe, "int4_512", MLA_LATENT, _, _) => Some("tessera_mla_attend_nope_int4"),
-            (Self::Mla64, "fp8", MLA_LATENT, false, true) => Some("tessera_mla_attend_64_fp8_v512"),
-            (Self::Mla64, "fp8", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_512_fp8"),
-            (Self::Mla64, "bf16", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_512_bf16"),
-            (Self::Mla64, "f32", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_512_f32"),
-            (Self::Mla64, "int4", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_512_int4"),
-            (Self::Mla64, "fp8", _, _, _) => Some("tessera_mla_attend_64_fp8"),
-            (Self::Mla64, "bf16", _, _, _) => Some("tessera_mla_attend_64_bf16"),
-            (Self::Mla64, "f32", _, _, _) => Some("tessera_mla_attend_64_f32"),
-            (Self::Mla64, "int4", _, _, _) => Some("tessera_mla_attend_64_int4"),
-            (Self::Mla64NoPe, "fp8", MLA_LATENT, false, true) => {
+    pub(super) fn kv_entry(self, kv: &str, w: usize, fp8: bool) -> Option<&'static str> {
+        match (self, kv, w, fp8) {
+            (Self::Mla, "fp8", MLA_LATENT, true) => Some("tessera_mla_attend_fp8_v512"),
+            (Self::Mla, "fp8", MLA_LATENT, _) => Some("tessera_mla_attend_512_fp8"),
+            (Self::Mla, "bf16", MLA_LATENT, _) => Some("tessera_mla_attend_512_bf16"),
+            (Self::Mla, "f32", MLA_LATENT, _) => Some("tessera_mla_attend_512_f32"),
+            (Self::Mla, "int4", MLA_LATENT, _) => Some("tessera_mla_attend_512_int4"),
+            (Self::Mla, "fp8", _, _) => Some("tessera_mla_attend_fp8"),
+            (Self::Mla, "bf16", _, _) => Some("tessera_mla_attend_bf16"),
+            (Self::Mla, "f32", _, _) => Some("tessera_mla_attend_f32"),
+            (Self::Mla, "int4", _, _) => Some("tessera_mla_attend_int4"),
+            (Self::MlaNoPe, "fp8", MLA_LATENT, true) => Some("tessera_mla_attend_nope_fp8_v512"),
+            (Self::MlaNoPe, "fp8", MLA_LATENT, _) => Some("tessera_mla_attend_nope_fp8"),
+            (Self::MlaNoPe, "bf16", MLA_LATENT, _) => Some("tessera_mla_attend_nope_bf16"),
+            (Self::MlaNoPe, "f32", MLA_LATENT, _) => Some("tessera_mla_attend_nope_f32"),
+            (Self::MlaNoPe, "int4_512", MLA_LATENT, _) => Some("tessera_mla_attend_nope_int4"),
+            (Self::Mla64, "fp8", MLA_LATENT, true) => Some("tessera_mla_attend_64_fp8_v512"),
+            (Self::Mla64, "fp8", MLA_LATENT, _) => Some("tessera_mla_attend_64_512_fp8"),
+            (Self::Mla64, "bf16", MLA_LATENT, _) => Some("tessera_mla_attend_64_512_bf16"),
+            (Self::Mla64, "f32", MLA_LATENT, _) => Some("tessera_mla_attend_64_512_f32"),
+            (Self::Mla64, "int4", MLA_LATENT, _) => Some("tessera_mla_attend_64_512_int4"),
+            (Self::Mla64, "fp8", _, _) => Some("tessera_mla_attend_64_fp8"),
+            (Self::Mla64, "bf16", _, _) => Some("tessera_mla_attend_64_bf16"),
+            (Self::Mla64, "f32", _, _) => Some("tessera_mla_attend_64_f32"),
+            (Self::Mla64, "int4", _, _) => Some("tessera_mla_attend_64_int4"),
+            (Self::Mla64NoPe, "fp8", MLA_LATENT, true) => {
                 Some("tessera_mla_attend_64_nope_fp8_v512")
             }
-            (Self::Mla64NoPe, "fp8", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_nope_fp8"),
-            (Self::Mla64NoPe, "bf16", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_nope_bf16"),
-            (Self::Mla64NoPe, "f32", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_nope_f32"),
-            (Self::Mla64NoPe, "int4_512", MLA_LATENT, _, _) => {
-                Some("tessera_mla_attend_64_nope_int4")
-            }
-            (Self::Gqa, "fp8", _, _, _) => Some("tessera_gqa_attend_fp8"),
-            (Self::Gqa, "bf16", _, _, _) => Some("tessera_gqa_attend_bf16"),
-            (Self::Gqa, "f32", _, _, _) => Some("tessera_gqa_attend_f32"),
+            (Self::Mla64NoPe, "fp8", MLA_LATENT, _) => Some("tessera_mla_attend_64_nope_fp8"),
+            (Self::Mla64NoPe, "bf16", MLA_LATENT, _) => Some("tessera_mla_attend_64_nope_bf16"),
+            (Self::Mla64NoPe, "f32", MLA_LATENT, _) => Some("tessera_mla_attend_64_nope_f32"),
+            (Self::Mla64NoPe, "int4_512", MLA_LATENT, _) => Some("tessera_mla_attend_64_nope_int4"),
+            (Self::Gqa, "fp8", _, _) => Some("tessera_gqa_attend_fp8"),
+            (Self::Gqa, "bf16", _, _) => Some("tessera_gqa_attend_bf16"),
+            (Self::Gqa, "f32", _, _) => Some("tessera_gqa_attend_f32"),
             _ => None,
         }
     }
