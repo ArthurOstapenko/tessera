@@ -4,15 +4,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    Act, DType, Dim, Entry, EntryKind, Graph, Node, NodeId, Op, Output, Port, Role, Row, Stage,
-    TensorType, Weight,
+    Act, DType, Dim, Entry, EntryKind, Graph, NodeId, Op, Output, Port, Role, Row, Stage,
+    TensorType,
 };
 use tessera_lower::kernels::{Map, MapStage};
 use tessera_lower::sites::Chain;
 use tessera_lower::{
-    ByBackend, Device, Kernel, KernelRef, Launch, Plan, Slot, Source, Step, Tree, Wants,
-    kernel_identity,
+    ByBackend, Device, Kernel, KernelRef, Launch, Needs, Plan, Shape, Slot, Source, Step, Tree,
+    Wants, define_prefix, kernel_identity, prefixed,
 };
+use tessera_testkit::graphs::push_node as push;
 
 struct CountingAlloc;
 
@@ -53,142 +54,85 @@ fn f32_ty(dims: Vec<tessera_graph::DimExpr>) -> TensorType {
     TensorType::new(dims, DType::F32)
 }
 
-fn push(g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType) -> NodeId {
-    let numerics = None;
-    g.nodes.push(Node {
-        op,
-        args,
-        ty,
-        numerics,
-    });
-    NodeId(g.nodes.len() as u32 - 1)
-}
-
 fn row(stage: Stage) -> Op {
     Op::Row(Row(vec![stage]))
 }
 
-#[test]
-fn chain_stops_turn() {
-    let mut g = Graph::new(vec![Dim::bounded(Rows, 8)]);
-    let x_ty = f32_ty(vec![Rows.into(), 128u64.into()]);
-    let w_ty = f32_ty(vec![128u64.into(), 128u64.into()]);
-    let v_ty = f32_ty(vec![128u64.into()]);
-    for ty in [&w_ty, &v_ty, &v_ty] {
-        let (path, ty) = (vec![], ty.clone());
-        g.weights.push(Weight { path, ty });
-    }
-    let g = &mut g;
-    let x = push(g, Op::Input { entry: 0, port: 0 }, vec![], x_ty.clone());
-    let up = push(g, Op::Input { entry: 0, port: 1 }, vec![], x_ty.clone());
-    let w = push(g, Op::Weight(0), vec![], w_ty);
-    let suh = push(g, Op::Weight(1), vec![], v_ty.clone());
-    let svh = push(g, Op::Weight(2), vec![], v_ty);
-    let turn = Stage::Hadamard { block: 128 };
-    let s1 = push(g, row(Stage::Mul), vec![x, suh], x_ty.clone());
-    let h1 = push(g, row(turn.clone()), vec![s1], x_ty.clone());
-    let mm = push(g, Op::Matmul, vec![h1, w], x_ty.clone());
-    let h2 = push(g, row(turn), vec![mm], x_ty.clone());
-    let gate = push(g, row(Stage::Mul), vec![h2, svh], x_ty.clone());
-    let act = push(g, row(Stage::Act(Act::Silu)), vec![gate], x_ty.clone());
-    let out = push(g, row(Stage::Mul), vec![act, up], x_ty.clone());
+/// A step entry with two `ty` token inputs.
+fn step_entry(g: &mut Graph, ty: &TensorType, outs: &[NodeId]) {
     let port = || Port {
         role: Role::Tokens,
-        ty: x_ty.clone(),
+        ty: ty.clone(),
+    };
+    let output = |&node: &NodeId| Output {
+        role: Role::Logits,
+        node,
     };
     g.entries.push(Entry {
         kind: EntryKind::Step,
         inputs: vec![port(), port()],
-        outputs: vec![Output {
-            role: Role::Logits,
-            node: out,
-        }],
+        outputs: outs.iter().map(output).collect(),
     });
+}
+
+/// The chain site at `g`'s first output, and its tree.
+fn chain_at(g: &Graph) -> (Chain, Tree<'_>) {
     let dev = Device::default();
     let parts = dev.division();
     let r = [(Rows, 1)];
     let tree = Tree::upto(g, 0, Wants::ALL, &r, &[], &dev.pins, dev.kept, &parts, 0).unwrap();
-    let root = tree.outputs[0].0;
-    let chain: Chain = tree.site(root).expect("chain matches");
+    (tree.site(tree.outputs[0].0).expect("chain matches"), tree)
+}
+
+#[test]
+fn chain_stops_turn() {
+    use tessera_testkit::graphs::{turned, with_stage};
+    let g = turned(&[Dim::bounded(Rows, 8)]);
+    let gate = g.entries[0].outputs[0].node;
+    let up = Some(g.nodes[gate.0 as usize].ty.clone());
+    let g = with_stage(with_stage(g, Stage::Act(Act::Silu), None), Stage::Mul, up);
+    let (chain, tree) = chain_at(&g);
     // Chain stops at gate rather than svh.
     assert_eq!(chain.stages.len(), 2);
     assert_eq!(chain.reads[0], tree.of(gate).unwrap());
 }
 
-struct SameNameKernel(&'static str, &'static str, f64);
-
-impl std::fmt::Debug for SameNameKernel {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("same_debug")
-    }
-}
-
-impl Kernel for SameNameKernel {
-    fn name(&self) -> &'static str {
-        "fast_mm_mxfp8"
-    }
-    fn sizes(&self) -> Vec<usize> {
-        vec![8, 640, 2560]
-    }
-    fn guess(&self) -> f64 {
-        self.2
-    }
-    fn source(&self) -> Source {
-        Source::Fixed {
-            text: ByBackend::from_fn(|_| self.1),
-            entry: self.0,
-        }
-    }
-    fn launches(&self, _: &Step) -> Vec<Launch> {
-        Vec::new()
-    }
-}
-
-#[test]
-fn memo_distinguishes_entry_source() {
-    let dev = Device::default();
-    let a = SameNameKernel("entry_a", "kernel_v1", 1e-6);
-    let b = SameNameKernel("entry_b", "kernel_v1", 9e-6);
-    let c = SameNameKernel("entry_a", "kernel_v2", 5e-6);
-    let (sa, sb, sc) = (
-        dev.seconds(&a, 16),
-        dev.seconds(&b, 16),
-        dev.seconds(&c, 16),
-    );
-    assert!((sa - sb).abs() > 1e-5, "{sa} vs {sb}");
-    assert!((sa - sc).abs() > 1e-5, "{sa} vs {sc}");
-    assert!((sb - sc).abs() > 1e-5, "{sb} vs {sc}");
-}
+/// Equal name and Debug text. Entry, source and guess differ.
+#[derive(Clone, Copy, Kernel)]
+#[launch(
+    name = "same_op",
+    sizes = [8, 640],
+    guess = self.2,
+    source = same_source,
+    launches = Vec::new(),
+)]
+struct Same(&'static str, Body, f64);
 
 #[derive(Clone, Copy)]
-struct SameMadeKernel(&'static str, MapStage, f64);
+enum Body {
+    Text(&'static str),
+    Made(MapStage),
+}
 
-impl std::fmt::Debug for SameMadeKernel {
+impl std::fmt::Debug for Same {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("same_made")
+        f.write_str("same")
     }
 }
 
-impl Kernel for SameMadeKernel {
-    fn name(&self) -> &'static str {
-        "made_op"
-    }
-    fn sizes(&self) -> Vec<usize> {
-        vec![8, 640]
-    }
-    fn guess(&self) -> f64 {
-        self.2
-    }
-    fn source(&self) -> Source {
-        let Source::Made(mut body) = Map::plain(vec![self.1]).source() else {
-            unreachable!();
-        };
-        body.entry = self.0.into();
-        Source::Made(body)
-    }
-    fn launches(&self, _: &Step) -> Vec<Launch> {
-        Vec::new()
-    }
+fn same_source(k: &Same) -> Source {
+    let stage = match k.1 {
+        Body::Text(text) => {
+            let (text, entry) = (ByBackend::from_fn(|_| text), k.0);
+            return Source::Fixed { text, entry };
+        }
+        Body::Made(stage) => stage,
+    };
+    let Source::Made(mut body) = Map::plain(vec![stage]).source() else {
+        unreachable!();
+    };
+    body.entry = k.0.into();
+    Source::Made(body)
 }
 
 fn step_of<K: Kernel + 'static>(k: K, len: usize) -> Step {
@@ -208,32 +152,38 @@ fn step_of<K: Kernel + 'static>(k: K, len: usize) -> Step {
 }
 
 #[test]
-fn made_source_identity() {
-    let dev = Device::default();
-    let a = SameMadeKernel("made_a", MapStage::Add, 1e-6);
-    let b = SameMadeKernel("made_b", MapStage::Add, 9e-6);
-    let c = SameMadeKernel("made_a", MapStage::Mul, 5e-6);
-    let (ia, ib, ic) = (
-        kernel_identity(&a),
-        kernel_identity(&b),
-        kernel_identity(&c),
-    );
-    assert_eq!((ia.0.as_ref(), ib.0.as_ref()), ("made_a", "made_b"));
-    assert!(ia != ib && ia != ic);
-    let (sa, sb, sc) = (
-        dev.seconds(&a, 16),
-        dev.seconds(&b, 16),
-        dev.seconds(&c, 16),
-    );
-    assert!((sa - sb).abs() > 1e-5 && (sa - sc).abs() > 1e-5 && (sb - sc).abs() > 1e-5);
+fn source_identity() {
+    use Body::{Made, Text};
+    let (add, mul) = (Made(MapStage::Add), Made(MapStage::Mul));
+    for [a, b, c] in [
+        [
+            ("entry_a", Text("v1")),
+            ("entry_b", Text("v1")),
+            ("entry_a", Text("v2")),
+        ],
+        [("made_a", add), ("made_b", add), ("made_a", mul)],
+    ] {
+        let dev = Device::default();
+        let (a, b, c) = (
+            Same(a.0, a.1, 1e-6),
+            Same(b.0, b.1, 9e-6),
+            Same(c.0, c.1, 5e-6),
+        );
+        let [ia, ib, ic] = [a, b, c].map(|k| kernel_identity(&k));
+        assert_eq!((ia.0.as_ref(), ib.0.as_ref()), (a.0, b.0));
+        assert!(ia != ib && ia != ic);
+        let [sa, sb, sc] = [a, b, c].map(|k| dev.seconds(&k, 16));
+        let far = |x: f64, y: f64| (x - y).abs() > 1e-5;
+        assert!(far(sa, sb) && far(sa, sc) && far(sb, sc), "{sa} {sb} {sc}");
+    }
 }
 
 #[test]
 fn timings_prefer_source() {
     let mut dev = Device::default();
-    let a = SameMadeKernel("made_a", MapStage::Add, 1e-6);
-    let b = SameMadeKernel("made_b", MapStage::Mul, 1e-6);
-    let c = SameMadeKernel("made_c", MapStage::Act(Act::Silu), 1e-6);
+    let a = Same("made_a", Body::Made(MapStage::Add), 1e-6);
+    let b = Same("made_b", Body::Made(MapStage::Mul), 1e-6);
+    let c = Same("made_c", Body::Made(MapStage::Act(Act::Silu)), 1e-6);
     let (sa, sb) = (step_of(a, 16), step_of(b, 16));
     dev.fit([(&sa, 1e-3), (&sb, 10e-3)]);
     assert_eq!(dev.samples(), 2);
@@ -524,21 +474,7 @@ fn gpu_skips_lacked_rules() {
         propose: &MetalOnly,
         module: module_path!(),
     };
-    let mut g = Graph::new(vec![Dim::bounded(Rows, 16)]);
-    let ty = TensorType::new([Rows], DType::F32);
-    g.entries.push(Entry {
-        kind: EntryKind::Forward,
-        inputs: vec![Port {
-            role: Role::Tokens,
-            ty: ty.clone(),
-        }],
-        outputs: vec![Output {
-            role: Role::Logits,
-            node: NodeId(1),
-        }],
-    });
-    let x = push(&mut g, Op::Input { entry: 0, port: 0 }, vec![], ty.clone());
-    push(&mut g, row(Stage::Act(Act::Silu)), vec![x], ty);
+    let g = tessera_testkit::graphs::scale_add_chain(1);
     PROBES.store(0, Ordering::Relaxed);
     let _ = select(&g, 0, &[(Rows, 8)], &gb10_device().adding(&RULE));
     assert_eq!(PROBES.load(Ordering::Relaxed), 0);
@@ -568,57 +504,36 @@ fn clamp_graph(min_first: bool, lo: f32, shared: bool) -> (Graph, [NodeId; 2]) {
     let hi = push(g, row(first), vec![up], x_ty.clone());
     let held = push(g, row(second), vec![hi], x_ty.clone());
     let out = push(g, row(Stage::Mul), vec![act, held], x_ty.clone());
-    let port = || Port {
-        role: Role::Tokens,
-        ty: x_ty.clone(),
-    };
-    g.entries.push(Entry {
-        kind: EntryKind::Step,
-        inputs: vec![port(), port()],
-        outputs: [out, held][..1 + usize::from(shared)]
-            .iter()
-            .map(|&node| Output {
-                role: Role::Logits,
-                node,
-            })
-            .collect(),
-    });
+    step_entry(g, &x_ty, &[out, held][..1 + usize::from(shared)]);
     (graph, [x, up])
 }
 
 fn clamp_chain(min_first: bool, lo: f32, shared: bool) -> (Chain, Vec<tessera_lower::T>) {
     let (g, ins) = clamp_graph(min_first, lo, shared);
-    let dev = Device::default();
-    let parts = dev.division();
-    let r = [(Rows, 1)];
-    let tree = Tree::upto(&g, 0, Wants::ALL, &r, &[], &dev.pins, dev.kept, &parts, 0).unwrap();
-    let chain: Chain = tree.site(tree.outputs[0].0).expect("chain matches");
+    let (chain, tree) = chain_at(&g);
     (chain, ins.iter().map(|n| tree.of(*n).unwrap()).collect())
 }
 
 #[test]
 fn chain_folds_clamp() {
-    let (chain, ins) = clamp_chain(true, -7.0, false);
-    let want = [
-        MapStage::Min(7.0),
-        MapStage::Act(Act::Silu),
-        MapStage::MulClamp(7.0),
-    ];
-    assert_eq!(chain.stages, want);
-    assert_eq!(chain.reads, ins);
-}
-
-#[test]
-fn chain_skips_unsafe_clamp() {
     // Max-first, near-bound and shared clamps must not fold.
     let near = (-7.0f32).next_down();
-    for (min_first, lo, shared) in [
-        (false, -7.0, false),
-        (true, near, false),
-        (true, -7.0, true),
+    for (min_first, lo, shared, folds) in [
+        (true, -7.0, false, true),
+        (false, -7.0, false, false),
+        (true, near, false, false),
+        (true, -7.0, true, false),
     ] {
-        let (chain, _) = clamp_chain(min_first, lo, shared);
-        assert!(!chain.stages.contains(&MapStage::MulClamp(7.0)));
+        let (chain, ins) = clamp_chain(min_first, lo, shared);
+        assert_eq!(chain.stages.contains(&MapStage::MulClamp(7.0)), folds);
+        if folds {
+            let want = [
+                MapStage::Min(7.0),
+                MapStage::Act(Act::Silu),
+                MapStage::MulClamp(7.0),
+            ];
+            assert_eq!((&chain.stages[..], chain.reads), (&want[..], ins));
+        }
     }
 }
 
@@ -639,4 +554,46 @@ fn mul_clamp_bits() {
     apply(RowCall::Mul, &mut split, &held, 0.0);
     let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
     assert_eq!(bits(&fused), bits(&split));
+}
+
+#[derive(Debug, Kernel)]
+#[launch(
+    name = "stub",
+    sizes = Vec::<usize>::new(),
+    source = Source::cuda(prefixed(self.prefix, "extern \"C\" __global__ void k() {}\n"), "k"),
+    launches = vec![Launch::plain(step, &[1], Shape::grid((4, 1), self.threads))],
+    needs = Needs {
+        dynamic_shared: self.shared,
+        ..Needs::default()
+    },
+)]
+struct Stub {
+    prefix: &'static str,
+    threads: usize,
+    shared: usize,
+}
+
+#[test]
+fn fingerprint_tracks_changes() {
+    let fp = |id, prefix, threads, shared| {
+        let stub = Stub {
+            prefix,
+            threads,
+            shared,
+        };
+        let (buffers, steps) = (vec![64], vec![step_of(stub, 16)]);
+        let plan = Plan {
+            id,
+            buffers,
+            steps,
+            ..Plan::default()
+        };
+        plan.fingerprint()
+    };
+    let base = fp(1, "", 128, 0);
+    assert_eq!(fp(99, "", 128, 0), base);
+    let mb = define_prefix([("MIN_BLOCKS", "4")]).unwrap();
+    assert_ne!(fp(2, Box::leak(mb.into_boxed_str()), 128, 0), base);
+    assert_ne!(fp(3, "", 256, 0), base);
+    assert_ne!(fp(4, "", 128, 4096), base);
 }

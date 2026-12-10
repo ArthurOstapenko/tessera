@@ -71,7 +71,7 @@ crate_test_limits = [
     { path = "engine/plan/comm/", max = 14, reason = "Frozen at measured 14. Target 15." },
     { path = "engine/plan/host/", max = 28, reason = "Measured 28. Target 15." },
     { path = "engine/plan/jit/", max = 7, reason = "Frozen at measured 7. Target 15." },
-    { path = "engine/plan/lower/", max = 13, reason = "Frozen at measured 13. Target 15." },
+    { path = "engine/plan/lower/", max = 12, reason = "Measured 12. Target 15." },
     { path = "engine/plan/profile/", max = 26, reason = "Measured 26. Target 15." },
     { path = "engine/plan/run-device/", max = 32, reason = "Measured 32. Target 15." },
     { path = "engine/plan/run/", max = 33, reason = "Measured 33. Target 15." },

@@ -2,8 +2,8 @@
 
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    Act, DType, Dim, Entry, EntryKind, Graph, Node, NodeId, Op, Output, Port, Role, Row, Select,
-    Shape, Stage, TensorType, View, Weight,
+    Act, DType, Dim, Entry, EntryKind, Graph, NodeId, Op, Output, Port, Role, Row, Select, Shape,
+    Stage, TensorType, View, Weight,
 };
 use tessera_lower::form::{Load as Stored, Pins, named};
 use tessera_lower::rule::ProposeFn;
@@ -11,6 +11,7 @@ use tessera_lower::sites::Coded;
 use tessera_lower::{
     ByBackend, Device, Draft, Kernel, Launch, Load, Needs, Rule, Source, Step, T, Term, Tree, lower,
 };
+use tessera_testkit::graphs::push_node;
 
 #[derive(Clone, Copy, Debug)]
 struct MockCoded(Coded);
@@ -48,46 +49,24 @@ impl Kernel for MockCoded {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = self.0,
+    source = Source::Fixed {
+        text: ByBackend::default(),
+        entry: self.0,
+    },
+    launches = Vec::new(),
+    needs = Needs::text(),
+    guess = self.1,
+)]
 struct MockOp(&'static str, f64);
-
-impl Kernel for MockOp {
-    fn name(&self) -> &'static str {
-        self.0
-    }
-    fn source(&self) -> Source {
-        Source::Fixed {
-            text: ByBackend::default(),
-            entry: self.0,
-        }
-    }
-    fn launches(&self, _: &Step) -> Vec<Launch> {
-        Vec::new()
-    }
-    fn needs(&self) -> Needs {
-        Needs::text()
-    }
-    fn guess(&self) -> f64 {
-        self.1
-    }
-}
 
 fn r(name: &'static str, f: ProposeFn) -> &'static Rule {
     Rule::made(name, "coded_expand_test", f)
 }
 fn f32t(shape: Vec<tessera_graph::DimExpr>) -> TensorType {
     TensorType::new(shape, DType::F32)
-}
-
-fn push_node(g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType) -> NodeId {
-    let id = NodeId(g.nodes.len() as u32);
-    g.nodes.push(Node {
-        op,
-        args,
-        ty,
-        numerics: None,
-    });
-    id
 }
 
 fn push_entry(g: &mut Graph, inputs: &[(Role, TensorType)], outs: &[NodeId]) {
@@ -206,18 +185,21 @@ fn propose_mock_fuse_root(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     )])
 }
 
-fn build_graph(extra_reader: bool, output_expand: bool) -> Graph {
+/// `Coded` must reject one id per row (`narrow_ids`).
+fn build_graph(extra_reader: bool, output_expand: bool, narrow_ids: bool) -> Graph {
     let (experts, top_k, k, n) = (8u64, 4u64, 128u64, 128u64);
     let mut g = Graph::new(vec![Dim::bounded(Rows, 64)]);
+    let picks = if narrow_ids { 1 } else { top_k };
+    let ids_dims = [Rows.into(), top_k.into()][..2 - usize::from(narrow_ids)].to_vec();
     let (w_ty, x_ty, ids_ty) = (
         f32t(vec![experts.into(), n.into(), k.into()]),
         f32t(vec![Rows.into(), k.into()]),
-        TensorType::new(vec![Rows.into(), top_k.into()], DType::U32),
+        TensorType::new(ids_dims, DType::U32),
     );
     let (x, ids) = (inp(&mut g, 0, x_ty.clone()), inp(&mut g, 1, ids_ty.clone()));
     let (w0, w1) = (add_w(&mut g, "w0", w_ty.clone()), add_w(&mut g, "w1", w_ty));
     let exp = expand_pair(&mut g, x, k, top_k);
-    let p_ty = f32t(vec![Rows.into(), top_k.into(), n.into(), k.into()]);
+    let p_ty = f32t(vec![Rows.into(), picks.into(), n.into(), k.into()]);
     let (pick0, pick1) = (
         gather(&mut g, w0, ids, p_ty.clone()),
         gather(&mut g, w1, ids, p_ty),
@@ -251,7 +233,7 @@ fn mock_device() -> Device {
 }
 
 fn check_plan(extra_reader: bool, output_expand: bool, want_views: usize, want_repeat: usize) {
-    let g = build_graph(extra_reader, output_expand);
+    let g = build_graph(extra_reader, output_expand, false);
     let plan = lower(&g, 0, &[(Rows, 8)], &mock_device()).unwrap();
     let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
     assert_eq!(count(&plan, "mock_strided"), want_views, "{names:?}");
@@ -281,28 +263,8 @@ fn peels_shared_expand() {
 
 #[test]
 fn rejects_smaller_ids_rows() {
-    let (experts, top_k, k, n) = (8u64, 4u64, 128u64, 128u64);
-    let mut g = Graph::new(vec![Dim::bounded(Rows, 64)]);
-    let (w_ty, x_ty, ids_ty) = (
-        f32t(vec![experts.into(), n.into(), k.into()]),
-        f32t(vec![Rows.into(), k.into()]),
-        TensorType::new([Rows], DType::U32),
-    );
-    let (x, ids) = (inp(&mut g, 0, x_ty.clone()), inp(&mut g, 1, ids_ty.clone()));
-    let (exp, w0) = (expand_pair(&mut g, x, k, top_k), add_w(&mut g, "w0", w_ty));
-    let p_ty = f32t(vec![Rows.into(), 1u64.into(), n.into(), k.into()]);
-    let (pick, o_ty) = (
-        gather(&mut g, w0, ids, p_ty),
-        f32t(vec![Rows.into(), top_k.into(), n.into()]),
-    );
-    let m_out = mm(&mut g, exp, pick, o_ty);
-    push_entry(
-        &mut g,
-        &[(Role::Tokens, x_ty), (Role::Positions, ids_ty)],
-        &[m_out],
-    );
     let dev = mock_device().adding(r("mock_fallback", propose_mock_fallback));
-    let plan = lower(&g, 0, &[(Rows, 8)], &dev).unwrap();
+    let plan = lower(&build_graph(false, false, true), 0, &[(Rows, 8)], &dev).unwrap();
     assert_eq!(count(&plan, "mock_coded"), 0);
 }
 
@@ -340,7 +302,7 @@ fn keeps_view_roots() {
 #[test]
 fn clamp_swiglu_posts() {
     for post_want in [6u32, 7] {
-        let mut g = build_graph(false, false);
+        let mut g = build_graph(false, false, false);
         let (x_exp, ids, w0) = (NodeId(5), NodeId(1), NodeId(2));
         let (k_ty, o_ty, p_ty) = (
             g.nodes[5].ty.clone(),
