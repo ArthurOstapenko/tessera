@@ -55,93 +55,129 @@ impl LogitNormalSchedule {
     pub fn eval(&self, u: f64) -> f32 {
         let t_min = 1.0 / (1.0 + (0.5 * self.logsnr_max).exp());
         let t_max = 1.0 / (1.0 + (0.5 * self.logsnr_min).exp());
-        if u <= 0.0 {
-            return t_max as f32;
-        }
-        if u >= 1.0 {
-            return t_min as f32;
-        }
-        let z = ndtri(u);
-        let y = self.mean + self.std * z;
-        let t_ = 1.0 - expit(y);
-        t_.clamp(t_min, t_max) as f32
+        let y = self.mean + self.std * ndtri(u);
+        (1.0 - expit(y)).clamp(t_min, t_max) as f32
     }
 
-    /// Returns `num_steps + 1` Euler timesteps ordered from `t_min` toward `t_max`.
-    pub fn timesteps(&self, num_steps: usize) -> Vec<f32> {
-        let mut out = Vec::with_capacity(num_steps + 1);
-        for i in (0..=num_steps).rev() {
-            let u = (i as f64) / (num_steps.max(1) as f64);
-            out.push(self.eval(u));
-        }
-        out
+    /// Time at Euler boundary `index` of `num_steps`, rising from `t_min`.
+    pub fn at(&self, index: usize, num_steps: usize) -> f32 {
+        self.eval(f64::from(linspace_f32(num_steps - index, num_steps)))
     }
 }
 
-#[inline]
-fn expit(x: f64) -> f64 {
-    if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
+/// Element `i` of `torch.linspace(0, 1, n + 1, dtype=float32)`.
+fn linspace_f32(i: usize, n: usize) -> f32 {
+    let step = 1.0f32 / n as f32;
+    if i < n.div_ceil(2) {
+        step * i as f32
     } else {
-        let e = x.exp();
-        e / (1.0 + e)
+        1.0 - step * (n - i) as f32
     }
 }
 
-/// Inverse standard normal CDF (`torch.special.ndtri`) via Acklam rational fit.
-fn ndtri(p: f64) -> f64 {
-    if p <= 0.0 {
+fn expit(x: f64) -> f64 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+fn polevl(x: f64, coef: &[f64]) -> f64 {
+    let mut acc = 0.0;
+    for &c in coef {
+        acc = acc * x + c;
+    }
+    acc
+}
+
+/// Inverse normal CDF, ported from Cephes `ndtri` as in torch.
+fn ndtri(y0: f64) -> f64 {
+    const P0: [f64; 5] = [
+        -5.996_335_010_141_079e1,
+        9.800_107_541_859_997e1,
+        -5.667_628_574_690_703e1,
+        1.393_126_093_872_796_8e1,
+        -1.239_165_838_673_812_6,
+    ];
+    const Q0: [f64; 9] = [
+        1.0,
+        1.954_488_583_381_417_6,
+        4.676_279_128_988_815,
+        8.636_024_213_908_906e1,
+        -2.254_626_878_541_193_7e2,
+        2.002_602_123_800_606_6e2,
+        -8.203_722_561_683_334e1,
+        1.590_562_251_262_117e1,
+        -1.183_316_211_213_3,
+    ];
+    const P1: [f64; 9] = [
+        4.055_448_923_059_624,
+        3.152_510_945_998_938_7e1,
+        5.716_281_922_464_213e1,
+        4.408_050_738_932_008e1,
+        1.468_495_619_288_580_2e1,
+        2.186_633_068_507_902_7,
+        -1.402_560_791_713_545e-1,
+        -3.504_246_268_278_482e-2,
+        -8.574_567_851_546_854e-4,
+    ];
+    const Q1: [f64; 9] = [
+        1.0,
+        1.577_998_832_564_667_5e1,
+        4.539_076_351_288_792e1,
+        4.131_720_382_546_72e1,
+        1.504_253_856_929_075e1,
+        2.504_649_462_083_094,
+        -1.421_829_228_547_877_9e-1,
+        -3.808_064_076_915_783e-2,
+        -9.332_594_808_954_574e-4,
+    ];
+    const P2: [f64; 9] = [
+        3.237_748_917_769_460_4,
+        6.915_228_890_689_842,
+        3.938_810_252_924_744_4,
+        1.333_034_608_158_075_4,
+        2.014_853_895_491_790_8e-1,
+        1.237_166_348_178_200_2e-2,
+        3.015_815_535_082_354e-4,
+        2.658_069_746_867_375_5e-6,
+        6.239_745_391_849_833e-9,
+    ];
+    const Q2: [f64; 9] = [
+        1.0,
+        6.024_270_393_647_42,
+        3.679_835_638_561_608_6,
+        1.377_020_994_890_813_3,
+        2.162_369_935_944_966_3e-1,
+        1.342_040_060_885_431_9e-2,
+        3.280_144_646_821_277_4e-4,
+        2.892_478_647_453_806_8e-6,
+        6.790_194_080_099_813e-9,
+    ];
+    const S2PI: f64 = 2.506_628_274_631_000_5;
+    const EXP_M2: f64 = 0.135_335_283_236_612_7;
+    if y0 <= 0.0 {
         return f64::NEG_INFINITY;
     }
-    if p >= 1.0 {
+    if y0 >= 1.0 {
         return f64::INFINITY;
     }
-    const A: [f64; 6] = [
-        -3.969_683_028_665_376e1,
-        2.209_460_984_245_205e2,
-        -2.759_285_104_469_687e2,
-        1.383_577_518_672_69e2,
-        -3.066_479_806_614_716e1,
-        2.506_628_277_459_239e0,
-    ];
-    const B: [f64; 5] = [
-        -5.447_609_879_822_406e1,
-        1.615_858_368_580_409e2,
-        -1.556_989_798_598_866e2,
-        6.680_131_188_771_972e1,
-        -1.328_068_155_288_572e1,
-    ];
-    const C: [f64; 6] = [
-        -7.784_894_002_430_293e-3,
-        -3.223_964_580_411_365e-1,
-        -2.400_758_277_161_838e0,
-        -2.549_732_539_343_734e0,
-        4.374_664_141_464_968e0,
-        2.938_163_982_698_783e0,
-    ];
-    const D: [f64; 4] = [
-        7.784_695_709_041_462e-3,
-        3.224_671_290_700_398e-1,
-        2.445_134_137_142_996e0,
-        3.754_408_661_907_416e0,
-    ];
-    const P_LOW: f64 = 0.02425;
-    const P_HIGH: f64 = 1.0 - P_LOW;
-
-    if p < P_LOW {
-        let q = (-2.0 * p.ln()).sqrt();
-        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    } else if p <= P_HIGH {
-        let q = p - 0.5;
-        let r = q * q;
-        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
-            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
+    let (y, negate) = if y0 > 1.0 - EXP_M2 {
+        (1.0 - y0, false)
     } else {
-        let q = (-2.0 * (1.0 - p).ln()).sqrt();
-        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+        (y0, true)
+    };
+    if y > EXP_M2 {
+        let y = y - 0.5;
+        let y2 = y * y;
+        return (y + y * (y2 * polevl(y2, &P0) / polevl(y2, &Q0))) * S2PI;
     }
+    let x = (-2.0 * y.ln()).sqrt();
+    let x0 = x - x.ln() / x;
+    let z = 1.0 / x;
+    let x1 = if x < 8.0 {
+        z * polevl(z, &P1) / polevl(z, &Q1)
+    } else {
+        z * polevl(z, &P2) / polevl(z, &Q2)
+    };
+    if negate { x1 - x0 } else { x0 - x1 }
 }
 
 /// Validates output or reference image dimensions against Ideogram 4.6 bounds.

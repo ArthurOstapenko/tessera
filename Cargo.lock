@@ -2817,6 +2817,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-image"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "serde",
+ "serde_json",
+ "tessera-bundle",
+ "tessera-checkpoint",
+ "tessera-engine",
+ "tessera-http",
+ "tessera-overlay",
+ "tessera-tasks",
+ "tessera-testkit",
+ "tessera-tokenize",
+ "ureq",
+]
+
+[[package]]
 name = "tessera-inspect"
 version = "0.1.0"
 dependencies = [
@@ -3480,6 +3498,7 @@ dependencies = [
  "tessera-frontend-comm",
  "tessera-frontend-settings",
  "tessera-http",
+ "tessera-image",
  "tessera-models",
  "tessera-realtime",
  "tessera-speech",

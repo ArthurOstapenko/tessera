@@ -5,7 +5,7 @@ use crate::wire::{self, Bag, Bagged, Refusal, bad, refuse};
 use crate::{Slot, reply};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tessera_tasks::api::{ImageRequest, Sizes, fresh};
+use tessera_tasks::api::{ImageRequest, Sizes, error_status, fresh};
 use tessera_tasks::png;
 
 /// The `/v1/images/generations` body with optional Ideogram knobs.
@@ -114,12 +114,12 @@ pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
             };
             paint
                 .generate_request(&req)
-                .map_err(|e| refuse(500, e.to_string(), None))?
+                .map_err(|e| refuse(error_status(&e), e.to_string(), None))?
         } else {
             let size = side(r.size.as_deref(), paint.sizes())?;
             paint
                 .generate(&r.prompt, n, seed, size)
-                .map_err(|e| refuse(500, e.to_string(), None))?
+                .map_err(|e| refuse(error_status(&e), e.to_string(), None))?
         };
         let data: Vec<Value> = (images.iter())
             .map(|i| json!({"b64_json": base64(&png::encode(i))}))
@@ -129,7 +129,7 @@ pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
 }
 
 fn rect_size(size: Option<&str>, s: Sizes) -> Result<(usize, usize), Refusal> {
-    let Some(size) = size else {
+    let Some(size) = size.filter(|v| *v != "auto") else {
         return Ok((s.default, s.default));
     };
     let wrong = || {

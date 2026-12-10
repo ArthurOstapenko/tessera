@@ -1,14 +1,56 @@
 use super::schedule::*;
 
+/// `LogitNormalSchedule` values from the PyTorch reference at 1024x1024 and 2048x2048.
 #[test]
-fn schedule_increases() {
-    let sched = LogitNormalSchedule::for_resolution(1024, 1024, TURBO_MU, TURBO_STD, TURBO_ALPHA);
-    let ts = sched.timesteps(TURBO_STEPS);
-    assert_eq!(ts.len(), 13);
-    assert!((ts[0] - 0.000_123_394_58).abs() < 1e-6);
-    assert!((ts[12] - 0.999_447_2).abs() < 1e-5);
-    for pair in ts.windows(2) {
-        assert!(pair[1] > pair[0], "expected strictly increasing {pair:?}");
+fn schedule_matches_reference() {
+    let cases: [(usize, [f64; 13]); 2] = [
+        (
+            1024,
+            [
+                0.00012339458044152707,
+                0.008939369581639767,
+                0.022460687905550003,
+                0.04252630099654198,
+                0.07137814909219742,
+                0.11204332113265991,
+                0.16846105456352234,
+                0.24543489515781403,
+                0.34809187054634094,
+                0.48026734590530396,
+                0.6410961151123047,
+                0.8198251128196716,
+                0.999447226524353,
+            ],
+        ),
+        (
+            2048,
+            [
+                0.00012339458044152707,
+                0.006337682716548443,
+                0.015987278893589973,
+                0.03044991008937359,
+                0.05154968425631523,
+                0.08191476762294769,
+                0.1253025084733963,
+                0.18699073791503906,
+                0.2740817964076996,
+                0.39519059658050537,
+                0.5581238865852356,
+                0.7628899812698364,
+                0.999447226524353,
+            ],
+        ),
+    ];
+    for (side, want) in cases {
+        let sched =
+            LogitNormalSchedule::for_resolution(side, side, TURBO_MU, TURBO_STD, TURBO_ALPHA);
+        for (i, w) in want.iter().enumerate() {
+            assert_eq!(
+                f64::from(sched.at(i, TURBO_STEPS)),
+                *w,
+                "side {side} step {i}"
+            );
+        }
     }
 }
 

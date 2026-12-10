@@ -230,6 +230,10 @@
           "takes": false
         },
         {
+          "flag": "--fp8-attention",
+          "takes": false
+        },
+        {
           "flag": "--no-snapback",
           "takes": false
         },
@@ -238,7 +242,15 @@
           "takes": false
         },
         {
-          "flag": "--hive-api-key",
+          "flag": "--magic-prompt-url-key",
+          "takes": true
+        },
+        {
+          "flag": "--hive-text-key",
+          "takes": true
+        },
+        {
+          "flag": "--hive-visual-key",
           "takes": true
         },
         {
@@ -604,6 +616,10 @@
           "takes": false
         },
         {
+          "flag": "--fp8-attention",
+          "takes": false
+        },
+        {
           "flag": "--no-snapback",
           "takes": false
         },
@@ -612,7 +628,15 @@
           "takes": false
         },
         {
-          "flag": "--hive-api-key",
+          "flag": "--magic-prompt-url-key",
+          "takes": true
+        },
+        {
+          "flag": "--hive-text-key",
+          "takes": true
+        },
+        {
+          "flag": "--hive-visual-key",
           "takes": true
         },
         {
@@ -1042,6 +1066,10 @@
           "takes": false
         },
         {
+          "flag": "--fp8-attention",
+          "takes": false
+        },
+        {
           "flag": "--no-snapback",
           "takes": false
         },
@@ -1050,7 +1078,15 @@
           "takes": false
         },
         {
-          "flag": "--hive-api-key",
+          "flag": "--magic-prompt-url-key",
+          "takes": true
+        },
+        {
+          "flag": "--hive-text-key",
+          "takes": true
+        },
+        {
+          "flag": "--hive-visual-key",
           "takes": true
         },
         {
@@ -1438,6 +1474,10 @@
           "takes": false
         },
         {
+          "flag": "--fp8-attention",
+          "takes": false
+        },
+        {
           "flag": "--no-snapback",
           "takes": false
         },
@@ -1446,7 +1486,15 @@
           "takes": false
         },
         {
-          "flag": "--hive-api-key",
+          "flag": "--magic-prompt-url-key",
+          "takes": true
+        },
+        {
+          "flag": "--hive-text-key",
+          "takes": true
+        },
+        {
+          "flag": "--hive-visual-key",
           "takes": true
         },
         {
@@ -1848,6 +1896,10 @@
           "takes": false
         },
         {
+          "flag": "--fp8-attention",
+          "takes": false
+        },
+        {
           "flag": "--no-snapback",
           "takes": false
         },
@@ -1856,7 +1908,15 @@
           "takes": false
         },
         {
-          "flag": "--hive-api-key",
+          "flag": "--magic-prompt-url-key",
+          "takes": true
+        },
+        {
+          "flag": "--hive-text-key",
+          "takes": true
+        },
+        {
+          "flag": "--hive-visual-key",
           "takes": true
         },
         {
@@ -2125,6 +2185,10 @@
               "takes": false
             },
             {
+              "flag": "--fp8-attention",
+              "takes": false
+            },
+            {
               "flag": "--no-snapback",
               "takes": false
             },
@@ -2133,7 +2197,15 @@
               "takes": false
             },
             {
-              "flag": "--hive-api-key",
+              "flag": "--magic-prompt-url-key",
+              "takes": true
+            },
+            {
+              "flag": "--hive-text-key",
+              "takes": true
+            },
+            {
+              "flag": "--hive-visual-key",
               "takes": true
             },
             {

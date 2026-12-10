@@ -445,6 +445,26 @@ pub fn fresh() -> u32 {
     since.map_or(0, |d| d.subsec_nanos())
 }
 
+/// A request the caller must change before it can run.
+#[derive(Debug)]
+pub struct InvalidRequest(pub String);
+
+impl std::fmt::Display for InvalidRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidRequest {}
+
+/// HTTP status: 400 for [`InvalidRequest`], else 500.
+pub fn error_status(e: &Error) -> u16 {
+    match e.downcast_ref::<InvalidRequest>() {
+        Some(_) => 400,
+        None => 500,
+    }
+}
+
 /// Rectangular image generation or edit request.
 #[derive(Clone, Debug, Default)]
 pub struct ImageRequest {

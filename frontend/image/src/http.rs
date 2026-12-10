@@ -1,8 +1,9 @@
 //! HTTP helpers for `/v1/images/generations` (rectangular) and `/v1/images/edits`.
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tessera_http::{Request, Response, base64};
-use tessera_tasks::api::{GenerateImage, ImageRequest, Sizes, fresh};
+use tessera_tasks::api::{GenerateImage, ImageRequest, Sizes, error_status, fresh};
 use tessera_tasks::audio::multipart_parts;
 use tessera_tasks::png;
 use tessera_tasks::vision::decode_uri;
@@ -37,7 +38,7 @@ pub fn parse_size(
     allow_rect: bool,
     allow_none: bool,
 ) -> Result<Option<(usize, usize)>, Response> {
-    let Some(size) = size else {
+    let Some(size) = size.filter(|v| *v != "auto") else {
         return Ok((!allow_none).then_some((s.default, s.default)));
     };
     let wrong = || {
@@ -103,7 +104,7 @@ pub fn edits(paint: &dyn GenerateImage, req: &Request, created: u64) -> Response
     };
     let images = match paint.generate_request(&img_req) {
         Ok(imgs) => imgs,
-        Err(e) => return fail(500, e.to_string(), None),
+        Err(e) => return fail(error_status(&e), e.to_string(), None),
     };
     let data: Vec<Value> = images
         .iter()
@@ -181,22 +182,10 @@ fn parse_multipart_edit(
                         .map_err(|_| bad("invalid `steps`", "steps"))?,
                 )
             }
-            "mu" => mu = Some(text()?.parse().map_err(|_| bad("invalid `mu`", "mu"))?),
-            "std" => std = Some(text()?.parse().map_err(|_| bad("invalid `std`", "std"))?),
-            "alpha" => {
-                alpha = Some(
-                    text()?
-                        .parse()
-                        .map_err(|_| bad("invalid `alpha`", "alpha"))?,
-                )
-            }
-            "guidance" => {
-                guidance = Some(
-                    text()?
-                        .parse()
-                        .map_err(|_| bad("invalid `guidance`", "guidance"))?,
-                );
-            }
+            "mu" => mu = Some(finite(text()?, "mu")?),
+            "std" => std = Some(finite(text()?, "std")?),
+            "alpha" => alpha = Some(finite(text()?, "alpha")?),
+            "guidance" => guidance = Some(finite(text()?, "guidance")? as f32),
             "model" | "user" => {}
             _ => {}
         }
@@ -228,83 +217,110 @@ fn parse_multipart_edit(
     })
 }
 
+/// A finite float form field.
+fn finite(text: &str, name: &str) -> Result<f64, Response> {
+    match text.parse::<f64>() {
+        Ok(v) if v.is_finite() => Ok(v),
+        _ => Err(bad(format!("`{name}` must be a finite number"), name)),
+    }
+}
+
+/// A data URI, base64 string or `image_url` object.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum JsonImage {
+    Uri(String),
+    Url { image_url: String },
+}
+
+impl JsonImage {
+    fn bytes(&self, name: &str) -> Result<Vec<u8>, Response> {
+        let (Self::Uri(s) | Self::Url { image_url: s }) = self;
+        decode_uri(s).map_err(|e| bad(e.to_string(), name))
+    }
+}
+
+/// One image or a list of them.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum JsonImages {
+    One(JsonImage),
+    Many(Vec<JsonImage>),
+}
+
+/// The JSON `/v1/images/edits` body.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JsonEdit {
+    prompt: String,
+    #[serde(alias = "images")]
+    image: JsonImages,
+    mask: Option<JsonImage>,
+    change_reference: Option<JsonImage>,
+    n: Option<usize>,
+    size: Option<String>,
+    seed: Option<u32>,
+    response_format: Option<String>,
+    magic_prompt: Option<bool>,
+    snapback: Option<bool>,
+    steps: Option<usize>,
+    mu: Option<f64>,
+    std: Option<f64>,
+    alpha: Option<f64>,
+    guidance: Option<f32>,
+    verify_caption: Option<bool>,
+    #[serde(rename = "model")]
+    _model: Option<String>,
+    #[serde(rename = "user")]
+    _user: Option<String>,
+}
+
 fn parse_json_edit(body: &[u8], sizes: Sizes, allow_rect: bool) -> Result<ImageRequest, Response> {
-    let val: Value = serde_json::from_slice(body).map_err(|e| fail(400, e.to_string(), None))?;
-    let obj = val
-        .as_object()
-        .ok_or_else(|| fail(400, "expected a JSON object", None))?;
-    let prompt = obj
-        .get("prompt")
-        .and_then(Value::as_str)
-        .ok_or_else(|| bad("missing `prompt`", "prompt"))?
-        .to_string();
-    let n = obj.get("n").and_then(Value::as_u64).unwrap_or(1) as usize;
+    let r: JsonEdit = serde_json::from_slice(body).map_err(|e| fail(400, e.to_string(), None))?;
+    let n = r.n.unwrap_or(1);
     if n == 0 || n > MOST_IMAGES {
         return Err(bad(format!("`n` must be 1 to {MOST_IMAGES}"), "n"));
     }
-    if obj
-        .get("response_format")
-        .and_then(Value::as_str)
+    if r.response_format
+        .as_deref()
         .is_some_and(|f| f != "b64_json")
     {
         return Err(bad("`b64_json` is the supported format", "response_format"));
     }
-    let mut references = Vec::new();
-    if let Some(arr) = obj
-        .get("images")
-        .or_else(|| obj.get("image"))
-        .and_then(Value::as_array)
-    {
-        for item in arr {
-            let s = item
-                .as_str()
-                .ok_or_else(|| bad("image entries must be base64/data URI strings", "image"))?;
-            references.push(decode_uri(s).map_err(|e| bad(e.to_string(), "image"))?);
-        }
-    } else if let Some(s) = obj.get("image").and_then(Value::as_str) {
-        references.push(decode_uri(s).map_err(|e| bad(e.to_string(), "image"))?);
-    }
+    let references = match &r.image {
+        JsonImages::One(one) => vec![one.bytes("image")?],
+        JsonImages::Many(many) => many
+            .iter()
+            .map(|i| i.bytes("image"))
+            .collect::<Result<_, _>>()?,
+    };
     if references.is_empty() {
         return Err(bad("at least one `image` is required", "image"));
     }
-    let mask = obj
-        .get("mask")
-        .and_then(Value::as_str)
-        .map(|s| decode_uri(s).map_err(|e| bad(e.to_string(), "mask")))
-        .transpose()?;
-    let change_reference = obj
-        .get("change_reference")
-        .and_then(Value::as_str)
-        .map(|s| decode_uri(s).map_err(|e| bad(e.to_string(), "change_reference")))
-        .transpose()?;
-    let size = parse_size(
-        obj.get("size").and_then(Value::as_str),
-        sizes,
-        allow_rect,
-        true,
-    )?;
+    let floats = [("mu", r.mu), ("std", r.std), ("alpha", r.alpha)];
+    if let Some((name, _)) = floats
+        .iter()
+        .find(|(_, v)| v.is_some_and(|v| !v.is_finite()))
+    {
+        return Err(bad(format!("`{name}` must be a finite number"), name));
+    }
     Ok(ImageRequest {
-        prompt,
+        prompt: r.prompt,
         n,
-        seed: obj
-            .get("seed")
-            .and_then(Value::as_u64)
-            .map(|v| v as u32)
-            .unwrap_or_else(fresh),
-        size,
+        seed: r.seed.unwrap_or_else(fresh),
+        size: parse_size(r.size.as_deref(), sizes, allow_rect, true)?,
         references,
-        mask,
-        change_reference,
-        magic_prompt: obj.get("magic_prompt").and_then(Value::as_bool),
-        snapback: obj.get("snapback").and_then(Value::as_bool),
-        steps: obj.get("steps").and_then(Value::as_u64).map(|v| v as usize),
-        mu: obj.get("mu").and_then(Value::as_f64),
-        std: obj.get("std").and_then(Value::as_f64),
-        alpha: obj.get("alpha").and_then(Value::as_f64),
-        guidance: obj
-            .get("guidance")
-            .and_then(Value::as_f64)
-            .map(|v| v as f32),
-        verify_caption: obj.get("verify_caption").and_then(Value::as_bool),
+        mask: r.mask.as_ref().map(|m| m.bytes("mask")).transpose()?,
+        change_reference: (r.change_reference.as_ref())
+            .map(|m| m.bytes("change_reference"))
+            .transpose()?,
+        magic_prompt: r.magic_prompt,
+        snapback: r.snapback,
+        steps: r.steps,
+        mu: r.mu,
+        std: r.std,
+        alpha: r.alpha,
+        guidance: r.guidance,
+        verify_caption: r.verify_caption,
     })
 }

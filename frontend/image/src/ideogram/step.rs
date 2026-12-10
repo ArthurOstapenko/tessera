@@ -3,9 +3,9 @@
 use crate::ideogram::schedule::{image_position_ids, reference_position_ids};
 use crate::snapback::GrayMask;
 use tessera_engine::ideogram46::{IN_CHANNELS, MAX_ADALN_STEPS, REF_CHANNELS, sinusoidal};
-use tessera_engine::{Model, Tensor};
+use tessera_engine::{Bf16, Model, Tensor};
 use tessera_tasks::Error;
-use tessera_tasks::api::Image;
+use tessera_tasks::api::{Image, InvalidRequest};
 use tessera_tasks::vision::RgbImage;
 
 const COND_BUCKET: usize = 64;
@@ -67,7 +67,8 @@ pub(super) fn compute_adaln_mods(
         let n = chunk.len();
         let mut t_sin = Vec::with_capacity(n * hidden);
         for &t in chunk {
-            t_sin.extend_from_slice(&sinusoidal(t, hidden));
+            // The reference casts `t` to the bf16 weight dtype first.
+            t_sin.extend_from_slice(&sinusoidal(f32::from(Bf16::from(t)), hidden));
         }
         let res = adaln_m.run(&[Tensor::f32(vec![n, hidden], t_sin)])?;
         let final_mod = res[layers].floats()?;
@@ -169,16 +170,40 @@ pub(super) fn run_step(
     Ok(step_m.run_refs(&inputs)?[0].floats()?.to_vec())
 }
 
-/// Decodes a grayscale mask from encoded image bytes.
+/// Decodes a mask: transparent or bright pixels mark changes.
 pub(super) fn decode_gray_mask(bytes: &[u8]) -> Result<GrayMask, Error> {
+    use image::DynamicImage as Img;
     let img = image::load_from_memory(bytes)
-        .map_err(|e| format!("failed to decode mask image: {e}"))?
-        .into_luma8();
+        .map_err(|e| InvalidRequest(format!("failed to decode mask image: {e}")))?;
+    let (width, height) = (img.width() as usize, img.height() as usize);
+    let transparent = img.color().has_alpha() && img.to_rgba8().pixels().any(|p| p.0[3] < 255);
+    // Pillow `convert("L")` for each layout, else inverted alpha.
+    let luma = match img {
+        alpha if transparent => alpha.into_rgba8().pixels().map(|p| 255 - p.0[3]).collect(),
+        Img::ImageLuma8(g) => g.into_raw(),
+        Img::ImageLumaA8(g) => g.pixels().map(|p| p.0[0]).collect(),
+        Img::ImageLuma16(g) => g.pixels().map(|p| p.0[0].min(255) as u8).collect(),
+        Img::ImageLumaA16(g) => g.pixels().map(|p| (p.0[0] >> 8) as u8).collect(),
+        wide @ (Img::ImageRgb16(_) | Img::ImageRgba16(_)) => (wide.into_rgb16().pixels())
+            .map(|p| pillow_luma(p.0.map(|v| (v >> 8) as u8)))
+            .collect(),
+        other => other
+            .into_rgb8()
+            .pixels()
+            .map(|p| pillow_luma(p.0))
+            .collect(),
+    };
     Ok(GrayMask {
-        width: img.width() as usize,
-        height: img.height() as usize,
-        luma: img.into_raw(),
+        width,
+        height,
+        luma,
     })
+}
+
+/// Pillow `rgb2l`: ITU-R 601 luma in 16.16 fixed point.
+fn pillow_luma(px: [u8; 3]) -> u8 {
+    let [r, g, b] = px.map(u32::from);
+    ((r * 19_595 + g * 38_470 + b * 7_471 + 0x8000) >> 16) as u8
 }
 
 /// Converts an RGB image into an opaque RGBA output [`Image`].

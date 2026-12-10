@@ -7,7 +7,7 @@ hf = "ideogram-ai/Ideogram-4.6-dev@3293483fef40536b15b2edbb9696ecb870432493"
 
 [serve]
 task = "image"
-image_size = 1024
+image_size = 2048
 steps = 12
 transformer_dtype = "bf16"
 text_encoder_dtype = "bf16"
@@ -16,21 +16,19 @@ magic_prompt_dtype = "int4_g32"
 magic_prompt_head_dtype = "mxfp8"
 
 [profile.blackwell]
-about = "NVIDIA Blackwell (sm_120+): MXFP8 DiT + MXINT8 encoder + INT4 Magic Prompt"
+about = "NVIDIA Blackwell (sm_120+): MXFP8 DiT + BF16 encoder + INT4 Magic Prompt"
 filter = { backend = "cuda", arch = "sm_12*", gpus = 1 }
 
 [profile.blackwell.serve]
 transformer_dtype = "mxfp8"
-text_encoder_dtype = "mxint8"
 
 [profile.gb10]
-about = "NVIDIA DGX Spark (GB10, 128 GB unified RAM): resident MXFP8 DiT + MXINT8 encoder + INT4 Magic Prompt"
+about = "NVIDIA DGX Spark (GB10, 128 GB unified RAM): resident MXFP8 DiT + BF16 encoder + INT4 Magic Prompt"
 filter = { backend = "cuda", arch = "sm_121*", gpus = 1, min_vram_gib = 100, integrated = true }
 
 [profile.gb10.serve]
-image_size = 2048
+image_size = 4096
 transformer_dtype = "mxfp8"
-text_encoder_dtype = "mxint8"
 magic_prompt = "local"
 magic_prompt_dtype = "int4_g32"
 magic_prompt_head_dtype = "mxfp8"

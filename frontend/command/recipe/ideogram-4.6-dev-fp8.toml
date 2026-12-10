@@ -7,7 +7,7 @@ hf = "ideogram-ai/Ideogram-4.6-dev-fp8@ba43c51b4e8d93cf5f191205be0aa7b4a4dd4e72"
 
 [serve]
 task = "image"
-image_size = 1024
+image_size = 2048
 steps = 12
 transformer_dtype = "bf16"
 text_encoder_dtype = "bf16"
@@ -16,9 +16,8 @@ magic_prompt_dtype = "int4_g32"
 magic_prompt_head_dtype = "mxfp8"
 
 [profile.blackwell]
-about = "NVIDIA Blackwell (sm_120+): MXFP8 DiT + MXINT8 encoder"
+about = "NVIDIA Blackwell (sm_120+): MXFP8 DiT + BF16 encoder"
 filter = { backend = "cuda", arch = "sm_12*", gpus = 1 }
 
 [profile.blackwell.serve]
 transformer_dtype = "mxfp8"
-text_encoder_dtype = "mxint8"

@@ -32,9 +32,12 @@ const IDEOGRAM_FLAGS: &[Flag] = &[
     Flag::text("--magic-prompt-url", "<url>"),
     Flag::text("--magic-prompt-model", "<name>"),
     Flag::switch("--no-magic-prompt-grammar"),
+    Flag::switch("--fp8-attention"),
     Flag::switch("--no-snapback"),
     Flag::switch("--no-verify-caption"),
-    Flag::text("--hive-api-key", "<key>"),
+    Flag::text("--magic-prompt-url-key", "<key>"),
+    Flag::text("--hive-text-key", "<key>"),
+    Flag::text("--hive-visual-key", "<key>"),
     Flag::text("--script", "<file.js>"),
 ];
 
@@ -65,15 +68,31 @@ fn parse_float<T: std::str::FromStr>(load: &Load, flag: &str, default: T) -> Res
     }
 }
 
+/// A secret from `flag`, else from the environment variable `var`.
+fn secret(load: &Load, flag: &str, var: &str) -> Option<String> {
+    load.given(flag)
+        .map(str::to_string)
+        .or_else(|| tessera_frontend_settings::env_secret(var))
+}
+
 fn open_ideogram(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
     let mut opts = IdeogramOptions::default();
     opts.largest = load.count("--image-size", opts.largest);
     opts.steps = load.count("--steps", opts.steps);
+    if opts.steps == 0 {
+        return Err("--steps must be at least 1".into());
+    }
     opts.mu = parse_float(load, "--mu", opts.mu)?;
     opts.std = parse_float(load, "--std", opts.std)?;
     opts.alpha = parse_float(load, "--alpha", opts.alpha)?;
     opts.guidance = parse_float(load, "--guidance", opts.guidance)?;
+    if !opts.mu.is_finite() || !opts.alpha.is_finite() || !opts.std.is_finite() || opts.std <= 0.0 {
+        return Err("--mu and --alpha must be finite and --std finite and > 0".into());
+    }
+    if !opts.guidance.is_finite() || opts.guidance < 0.0 {
+        return Err("--guidance must be finite and >= 0".into());
+    }
     if let Some(dt) = load.given("--transformer-dtype") {
         opts.transformer_dtype = dt.to_string();
     }
@@ -89,41 +108,43 @@ fn open_ideogram(load: &Load, settings: Settings) -> Result<(), String> {
     if load.on("--no-magic-prompt-grammar") {
         opts.magic_grammar = false;
     }
+    opts.fp8_attention = load.on("--fp8-attention");
     if load.on("--no-snapback") {
         opts.snapback = false;
     }
     if load.on("--no-verify-caption") {
         opts.verify_caption = false;
     }
-    opts.hive_api_key = load
-        .given("--hive-api-key")
-        .map(str::to_string)
-        .or_else(|| tessera_frontend_settings::env_secret("HIVE_API_KEY"));
+    opts.hive.text = secret(load, "--hive-text-key", "HIVE_TEXT_MODERATION_KEY");
+    opts.hive.visual = secret(load, "--hive-visual-key", "HIVE_VISUAL_MODERATION_KEY");
     opts.script = load.given("--script").map(PathBuf::from);
     opts.loras = o.overlay_config()?.overlays;
 
-    if let Some(url) = load.given("--magic-prompt-url") {
-        let model = load
-            .given("--magic-prompt-model")
-            .unwrap_or("magic-prompt-llm")
-            .to_string();
-        let api_key = tessera_frontend_settings::env_secret("MAGIC_PROMPT_API_KEY");
-        opts.magic_mode = MagicMode::Remote {
+    let mode = load.given("--magic-prompt").map(str::to_ascii_lowercase);
+    opts.magic_mode = match (load.given("--magic-prompt-url"), mode.as_deref()) {
+        (Some(_), Some("off" | "false" | "0")) => {
+            return Err("--magic-prompt-url conflicts with --magic-prompt off".into());
+        }
+        (Some(url), _) => MagicMode::Remote {
             url: url.to_string(),
-            model,
-            api_key,
-        };
-    } else if let Some(mode) = load.given("--magic-prompt") {
-        opts.magic_mode = match mode.to_ascii_lowercase().as_str() {
-            "off" | "false" | "0" => MagicMode::Off,
-            "local" | "on" | "true" | "1" | "qwen3-vl-lora" => MagicMode::Local,
-            "auto" => MagicMode::Auto,
-            other => {
-                return Err(format!(
-                    "unsupported --magic-prompt `{other}` (use off, auto, local, or --magic-prompt-url)"
-                ));
-            }
-        };
+            model: load
+                .given("--magic-prompt-model")
+                .unwrap_or("magic-prompt-llm")
+                .to_string(),
+            api_key: secret(load, "--magic-prompt-url-key", "MAGIC_PROMPT_URL_KEY"),
+        },
+        (None, None) => opts.magic_mode,
+        (None, Some("off" | "false" | "0")) => MagicMode::Off,
+        (None, Some("local" | "on" | "true" | "1" | "qwen3-vl-lora")) => MagicMode::Local,
+        (None, Some("auto")) => MagicMode::Auto,
+        (None, Some(other)) => {
+            return Err(format!(
+                "unsupported --magic-prompt `{other}` (use off, auto, local, or --magic-prompt-url)"
+            ));
+        }
+    };
+    if load.given("--magic-prompt-model").is_some() && load.given("--magic-prompt-url").is_none() {
+        return Err("--magic-prompt-model needs --magic-prompt-url".into());
     }
 
     let worker = spawn(

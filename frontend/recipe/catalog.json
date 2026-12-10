@@ -168,7 +168,7 @@
       },
       "serve": {
        "task": "image",
-       "image_size": 1024,
+       "image_size": 2048,
        "steps": 12,
        "transformer_dtype": "bf16",
        "text_encoder_dtype": "bf16",
@@ -205,7 +205,7 @@
       },
       "serve": {
        "task": "image",
-       "image_size": 1024,
+       "image_size": 2048,
        "steps": 12,
        "transformer_dtype": "bf16",
        "text_encoder_dtype": "bf16",

@@ -3,9 +3,7 @@
 use crate::ideogram::magic::{
     LocalMagicPrompt, MagicEngine, RemoteMagicPrompt, lowest_terms_aspect,
 };
-use crate::ideogram::safety::{
-    HIVE_TEXT_THRESHOLD, HIVE_VISUAL_THRESHOLD, moderate_image_png, moderate_prompt,
-};
+use crate::ideogram::safety::{HiveKeys, screen_image, screen_prompt};
 use crate::ideogram::schedule::{
     AE_SCALE_FACTOR, LogitNormalSchedule, MAX_REF_TOKENS, MAX_TEXT_TOKENS, PIXELS_PER_OUTPUT_TOKEN,
     QWEN3_VL_TAPS, TURBO_ALPHA, TURBO_MU, TURBO_STD, TURBO_STEPS, resolve_sizes,
@@ -16,25 +14,24 @@ use crate::ideogram::step::{
 };
 use crate::ideogram::vae::{VaeDecoder, VaeEncoder};
 use crate::ideogram::verifier::CaptionVerifier;
+use crate::snapback::GrayMask;
 use crate::snapback::{SnapbackParams, diff_snapback};
 use std::path::{Path, PathBuf};
 use tessera_bundle::Overrides;
 use tessera_bundle::family::ideogram46::transformer;
 use tessera_bundle::family::qwen3_vl::text_taps;
 use tessera_engine::form::BF16_FORM;
-use tessera_engine::ideogram46::{IN_CHANNELS, REF_ROWS, STEP_ROWS, TEXT_ROWS};
+use tessera_engine::ideogram46::{IN_CHANNELS, MAX_ADALN_STEPS, REF_ROWS, STEP_ROWS, TEXT_ROWS};
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::{Compute, Model, Recipe, Settings, Site, Tensor};
 use tessera_overlay::OverlaySpec;
-use tessera_tasks::api::{GenerateImage, Image, ImageRequest, Sizes, Tokens};
+use tessera_tasks::api::{GenerateImage, Image, ImageRequest, InvalidRequest, Sizes, Tokens};
 use tessera_tasks::flow::{Hook, Scripted, Step};
 use tessera_tasks::klein::noise;
 use tessera_tasks::vision::{RgbImage, decode_image, resize_bicubic};
-use tessera_tasks::{Error, Worker, png};
+use tessera_tasks::{Error, Worker};
 use tessera_tokenize::hf::Hf;
 
-const MAX_IMG_TOKENS_DEFAULT: usize = 4096;
-const MAX_COND_TOKENS_DEFAULT: usize = 4096;
 const MAX_VAE_CACHE: usize = 2;
 
 type RefEncoded = (Vec<f32>, Vec<(usize, usize)>);
@@ -42,9 +39,9 @@ type RefEncoded = (Vec<f32>, Vec<(usize, usize)>);
 /// Magic Prompt startup policy.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum MagicMode {
-    #[default]
     Off,
     Local,
+    #[default]
     Auto,
     Remote {
         url: String,
@@ -68,9 +65,11 @@ pub struct IdeogramOptions {
     pub magic_dtype: String,
     pub magic_head_dtype: String,
     pub magic_grammar: bool,
+    /// FP8 attention in the DiT: faster, with more drift.
+    pub fp8_attention: bool,
     pub snapback: bool,
     pub verify_caption: bool,
-    pub hive_api_key: Option<String>,
+    pub hive: HiveKeys,
     pub loras: Vec<OverlaySpec>,
     pub script: Option<PathBuf>,
 }
@@ -86,13 +85,14 @@ impl Default for IdeogramOptions {
             guidance: 1.0,
             transformer_dtype: "auto".into(),
             text_encoder_dtype: "auto".into(),
-            magic_mode: MagicMode::Off,
+            magic_mode: MagicMode::Auto,
             magic_dtype: "int4_g32".into(),
             magic_head_dtype: "mxfp8".into(),
             magic_grammar: true,
+            fp8_attention: false,
             snapback: true,
             verify_caption: true,
-            hive_api_key: None,
+            hive: HiveKeys::default(),
             loras: Vec::new(),
             script: None,
         }
@@ -226,7 +226,7 @@ impl Ideogram46 {
             )?;
         }
 
-        let s_recipe = Recipe {
+        let mut s_recipe = Recipe {
             pins: t
                 .step
                 .pins
@@ -235,6 +235,9 @@ impl Ideogram46 {
             compute: Compute::Bf16,
             ..Recipe::default()
         };
+        if self.opts.fp8_attention {
+            s_recipe.shape.set("flash_packed_d256_fp8:enable", 1)?;
+        }
         let s_cnt = t.step.graph.weights.len() as u32;
         let mut step_m = Model::open(t.step.graph, &s_recipe, &self.settings)?;
         if !dry {
@@ -268,9 +271,16 @@ impl Ideogram46 {
         progress: &Progress,
     ) -> Result<Self, Error> {
         let tokenizer = Hf::open(&dir.join("tokenizer/tokenizer.json"))?;
-        let side_tokens = (opts.largest / PIXELS_PER_OUTPUT_TOKEN).max(16);
-        let max_img = (side_tokens * side_tokens).max(MAX_IMG_TOKENS_DEFAULT);
-        let max_cond = (MAX_TEXT_TOKENS + max_img / 4).max(MAX_COND_TOKENS_DEFAULT);
+        let side_tokens = opts.largest / PIXELS_PER_OUTPUT_TOKEN;
+        if side_tokens == 0 {
+            return Err(format!(
+                "--image-size {} is below one {PIXELS_PER_OUTPUT_TOKEN} px token",
+                opts.largest
+            )
+            .into());
+        }
+        let max_img = side_tokens * side_tokens;
+        let max_cond = MAX_TEXT_TOKENS + MAX_REF_TOKENS;
 
         let platform = tessera_engine::sizer::platform(&settings);
         let mut opts = opts;
@@ -282,11 +292,7 @@ impl Ideogram46 {
             };
         }
         if opts.text_encoder_dtype == "auto" {
-            opts.text_encoder_dtype = if platform.backend == "cuda" {
-                "mxint8".into()
-            } else {
-                "bf16".into()
-            };
+            opts.text_encoder_dtype = "bf16".into();
         }
         let mut bytes = weight_bytes(&dir);
         if matches!(opts.magic_mode, MagicMode::Local | MagicMode::Auto)
@@ -362,11 +368,8 @@ impl Ideogram46 {
         }
         let ids = self.tokenizer.encode_special(&text)?;
         if ids.len() > MAX_TEXT_TOKENS {
-            return Err(format!(
-                "prompt has {} tokens, exceeds max {MAX_TEXT_TOKENS}",
-                ids.len()
-            )
-            .into());
+            let msg = format!("prompt has {} tokens, above {MAX_TEXT_TOKENS}", ids.len());
+            return Err(InvalidRequest(msg).into());
         }
         Ok(ids)
     }
@@ -467,67 +470,121 @@ impl Ideogram46 {
         Ok((all, grids))
     }
 
-    /// Generates `req.n` images for a T2I or multi-reference I2I [`ImageRequest`].
-    pub fn run_request(&mut self, req: &ImageRequest) -> Result<Vec<Image>, Error> {
-        let decoded_refs: Vec<RgbImage> = req
+    /// Whether a request without `magic_prompt` expands its prompt.
+    fn magic_by_default(&self) -> bool {
+        match &self.opts.magic_mode {
+            MagicMode::Off => false,
+            MagicMode::Local | MagicMode::Remote { .. } => true,
+            MagicMode::Auto => self.dir.join("magic_prompt_lora").is_dir(),
+        }
+    }
+
+    /// Checks a request before any model runs.
+    fn plan_request(&self, req: &ImageRequest) -> Result<Planned, Error> {
+        let invalid = |msg: String| -> Error { InvalidRequest(msg).into() };
+        let refs: Vec<RgbImage> = req
             .references
             .iter()
-            .map(|b| decode_image(b))
+            .enumerate()
+            .map(|(i, b)| decode_image(b).map_err(|e| invalid(format!("reference image {i}: {e}"))))
             .collect::<Result<_, _>>()?;
-        let ref_sizes: Vec<(usize, usize)> =
-            decoded_refs.iter().map(|r| (r.width, r.height)).collect();
+        let ref_sizes: Vec<(usize, usize)> = refs.iter().map(|r| (r.width, r.height)).collect();
         let default_side = self.opts.largest.min(1024);
         let ((gen_w, gen_h), exact_out) =
-            resolve_sizes(req.size, &ref_sizes, (default_side, default_side))?;
+            resolve_sizes(req.size, &ref_sizes, (default_side, default_side))
+                .map_err(|e| invalid(e.to_string()))?;
+        let img_rows = (gen_h / PIXELS_PER_OUTPUT_TOKEN) * (gen_w / PIXELS_PER_OUTPUT_TOKEN);
+        if img_rows > self.max_img {
+            return Err(invalid(format!(
+                "{gen_w}x{gen_h} needs {img_rows} image tokens, above the {} this server plans for (raise --image-size)",
+                self.max_img
+            )));
+        }
+        let steps = req.steps.unwrap_or(self.opts.steps);
+        if steps == 0 {
+            return Err(invalid("steps must be at least 1".into()));
+        }
+        let mu = req.mu.unwrap_or(self.opts.mu);
+        let std = req.std.unwrap_or(self.opts.std);
+        let alpha = req.alpha.unwrap_or(self.opts.alpha);
+        if !mu.is_finite() || !alpha.is_finite() || !std.is_finite() || std <= 0.0 {
+            return Err(invalid(format!(
+                "schedule needs finite mu and alpha and std > 0, got mu={mu} std={std} alpha={alpha}"
+            )));
+        }
+        let guidance = req.guidance.unwrap_or(self.opts.guidance);
+        if !guidance.is_finite() || guidance < 0.0 {
+            return Err(invalid(format!(
+                "guidance must be finite and >= 0, got {guidance}"
+            )));
+        }
+        let use_magic = req.magic_prompt.unwrap_or_else(|| self.magic_by_default());
+        if use_magic && !self.magic_by_default() {
+            return Err(invalid(match self.opts.magic_mode {
+                MagicMode::Off => "magic prompt is off on this server".into(),
+                _ => format!("no magic_prompt_lora under {}", self.dir.display()),
+            }));
+        }
+        let snapback = req.snapback.unwrap_or(self.opts.snapback);
+        let out_size = exact_out.unwrap_or((gen_w, gen_h));
+        let restores = snapback && ref_sizes.first() == Some(&out_size);
+        let mask = req.mask.as_deref().map(decode_gray_mask).transpose()?;
+        let change_ref = req
+            .change_reference
+            .as_deref()
+            .map(|b| decode_image(b).map_err(|e| invalid(format!("change_reference: {e}"))))
+            .transpose()?;
+        if (mask.is_some() || change_ref.is_some()) && !restores {
+            return Err(invalid(
+                "mask and change_reference need snapback on and the output at the first reference image size"
+                    .into(),
+            ));
+        }
+        Ok(Planned {
+            refs,
+            size: (gen_w, gen_h),
+            exact_out,
+            steps,
+            sched: LogitNormalSchedule::for_resolution(gen_h, gen_w, mu, std, alpha),
+            guidance,
+            use_magic,
+            verify: req.verify_caption.unwrap_or(self.opts.verify_caption),
+            restores,
+            mask,
+            change_ref,
+        })
+    }
 
+    /// Loads the Magic Prompt engine on first use.
+    fn magic_engine(&mut self) -> Result<&MagicEngine, Error> {
+        if self.magic.is_none() {
+            let quiet = Progress::default();
+            self.magic = self.open_magic(&quiet)?;
+        }
+        Ok(self.magic.as_ref().ok_or("magic prompt unavailable")?)
+    }
+
+    /// Generates `req.n` images for a T2I or multi-reference I2I [`ImageRequest`].
+    pub fn run_request(&mut self, req: &ImageRequest) -> Result<Vec<Image>, Error> {
+        let plan = self.plan_request(req)?;
+        let (gen_w, gen_h) = plan.size;
         let grid_h = gen_h / PIXELS_PER_OUTPUT_TOKEN;
         let grid_w = gen_w / PIXELS_PER_OUTPUT_TOKEN;
         let img_rows = grid_h * grid_w;
-        if img_rows > self.max_img {
-            return Err(format!(
-                "{gen_w}x{gen_h} needs {img_rows} tokens, exceeding configured --image-size bound {}",
-                self.max_img
-            )
-            .into());
+
+        screen_prompt(&self.opts.hive, &req.prompt)?;
+        for (i, r) in plan.refs.iter().enumerate() {
+            screen_image(&self.opts.hive, &format!("reference image {i}"), r)?;
         }
 
-        if let Some(key) = &self.opts.hive_api_key {
-            let flags = moderate_prompt(&req.prompt, key, HIVE_TEXT_THRESHOLD)?;
-            if !flags.is_empty() {
-                return Err(format!("prompt flagged by Hive safety moderation: {flags:?}").into());
-            }
-        }
-
-        let use_magic = req
-            .magic_prompt
-            .unwrap_or(!matches!(self.opts.magic_mode, MagicMode::Off));
         let mut active_prompt = req.prompt.clone();
-        if use_magic {
+        if plan.use_magic {
             let ar = lowest_terms_aspect(gen_w, gen_h)?;
-            if self.magic.is_none() {
-                let quiet = Progress::default();
-                let mut m = self.open_magic(&quiet)?;
-                if m.is_none() {
-                    let lora_dir = self.dir.join("magic_prompt_lora");
-                    m = Some(MagicEngine::Local(LocalMagicPrompt::open(
-                        &self.dir.join("text_encoder"),
-                        &lora_dir,
-                        &self.opts.magic_dtype,
-                        &self.opts.magic_head_dtype,
-                        self.opts.magic_grammar,
-                        &self.overrides.under("text_encoder"),
-                        &self.settings,
-                        &quiet,
-                    )?));
-                }
-                self.magic = m;
-            }
-            let engine = self.magic.as_ref().ok_or("magic prompt unavailable")?;
-            let exp = engine.expand(
+            let exp = self.magic_engine()?.expand(
                 &req.prompt,
                 &ar,
                 &req.references,
-                Some(&decoded_refs),
+                Some(&plan.refs),
                 Some(u64::from(req.seed)),
             )?;
             active_prompt = exp.caption;
@@ -535,47 +592,36 @@ impl Ideogram46 {
                 self.magic = None;
             }
         }
-
-        let verify = req.verify_caption.unwrap_or(self.opts.verify_caption);
         if active_prompt.trim_start().starts_with('{') {
             let issues = self.verifier.verify_raw(&active_prompt);
-            if !issues.is_empty() && verify {
-                return Err(
-                    format!("caption verifier rejected prompt:\n{}", issues.join("\n")).into(),
+            if !issues.is_empty() {
+                let text = format!(
+                    "caption verifier flagged the prompt:\n{}",
+                    issues.join("\n")
                 );
+                if plan.verify {
+                    return Err(InvalidRequest(text).into());
+                }
+                Progress::default().note(&text);
             }
         }
 
-        let has_refs = !decoded_refs.is_empty();
+        let has_refs = !plan.refs.is_empty();
         let token_ids = self.tokenize_prompt(&active_prompt, has_refs)?;
         let num_text = token_ids.len();
-        let guidance = req.guidance.unwrap_or(self.opts.guidance);
-        if !guidance.is_finite() || guidance < 0.0 {
-            return Err(format!("guidance must be finite and >= 0, got {guidance}").into());
-        }
-        let use_cfg = (guidance - 1.0).abs() > 1e-6;
-        let empty_ids = if use_cfg {
-            Some(self.tokenize_prompt("", has_refs)?)
-        } else {
-            None
+        let use_cfg = (plan.guidance - 1.0).abs() > 1e-6;
+        let empty_ids = match use_cfg {
+            true => Some(self.tokenize_prompt("", has_refs)?),
+            false => None,
         };
         let (llm_features, uncond_feat) =
             self.encode_text_pair(&token_ids, empty_ids.as_deref())?;
         let uncond_llm = empty_ids.zip(uncond_feat).map(|(ids, f)| (ids.len(), f));
-        let (ref_latents, ref_grids) = self.encode_references(&decoded_refs)?;
+        let (ref_latents, ref_grids) = self.encode_references(&plan.refs)?;
         let num_ref: usize = ref_grids.iter().map(|&(h, w)| h * w).sum();
-        if num_text + num_ref > self.max_cond {
-            return Err(format!(
-                "conditioning tokens {} exceed bound {}",
-                num_text + num_ref,
-                self.max_cond
-            )
-            .into());
-        }
 
-        let quiet = Progress::default();
         if self.cond_model.is_none() || self.adaln_model.is_none() || self.step_model.is_none() {
-            let (c, a, s, h, l) = self.open_transformer(&quiet)?;
+            let (c, a, s, h, l) = self.open_transformer(&Progress::default())?;
             self.cond_model = Some(c);
             self.adaln_model = Some(a);
             self.step_model = Some(s);
@@ -602,7 +648,6 @@ impl Ideogram46 {
             )?),
             None => None,
         };
-
         let (positions, bounds) =
             pack_step_meta(pad_len, num_text, &ref_grids, cond_bucket, grid_h, grid_w);
         let uncond_meta = uncond_pack.as_ref().map(|(ub, up, _, _)| {
@@ -610,69 +655,49 @@ impl Ideogram46 {
             pack_step_meta(*up, un_len, &ref_grids, *ub, grid_h, grid_w)
         });
 
-        let steps = req.steps.unwrap_or(self.opts.steps);
-        if steps == 0 {
-            return Err("steps must be at least 1".into());
-        }
-        let mu = req.mu.unwrap_or(self.opts.mu);
-        let std = req.std.unwrap_or(self.opts.std);
-        let alpha = req.alpha.unwrap_or(self.opts.alpha);
-        if !std.is_finite() || std <= 0.0 {
-            return Err(format!("schedule std must be finite and > 0, got {std}").into());
-        }
-        let sched = LogitNormalSchedule::for_resolution(gen_h, gen_w, mu, std, alpha);
-
-        let snapback_on = req.snapback.unwrap_or(self.opts.snapback);
-        let mask_gray = req.mask.as_deref().map(decode_gray_mask).transpose()?;
-        let change_ref = req
-            .change_reference
-            .as_deref()
-            .map(decode_image)
-            .transpose()?;
-
-        let count = req.n.max(1);
-        let base_ts = sched.timesteps(steps);
-        let precomputed_mods = if self.hook.is_none() {
-            let adaln_m = self.adaln_model.as_mut().expect("adaln model");
-            let mods = compute_adaln_mods(adaln_m, &base_ts[..steps], self.hidden, self.layers)?;
-            if self.offload {
-                self.adaln_model = None;
-            }
-            Some(mods)
-        } else {
-            None
-        };
-        let mut latents = Vec::with_capacity(count);
-        for sample_i in 0..count {
+        let steps = plan.steps;
+        let sched = plan.sched;
+        let chunk = MAX_ADALN_STEPS as usize;
+        let (hidden, layers) = (self.hidden, self.layers);
+        let mut mods: Vec<Tensor> = Vec::new();
+        let mut mods_from = usize::MAX;
+        let mut latents = Vec::with_capacity(req.n.max(1));
+        for sample_i in 0..req.n.max(1) {
             let mut z = noise(
                 u64::from(req.seed).wrapping_add(sample_i as u64),
                 img_rows * IN_CHANNELS as usize,
             );
-            let mut ts = base_ts.clone();
-            let hidden = self.hidden;
-            let layers = self.layers;
+            let mut moved: Option<f32> = None;
             for idx in 0..steps {
-                let (t_curr, t_next) = (ts[idx], ts[idx + 1]);
+                let t_curr = moved.take().unwrap_or_else(|| sched.at(idx, steps));
                 let mut step_ctx = Step {
                     index: idx,
                     steps,
                     sigma: t_curr,
-                    next: t_next,
+                    next: sched.at(idx + 1, steps),
                     side: grid_w.max(grid_h),
                     channels: IN_CHANNELS as usize,
                 };
                 if let Some(h) = self.hook.as_deref_mut() {
                     h.before(&step_ctx, &mut z)?;
                 }
-                let step_mod;
-                let mod_all = match &precomputed_mods {
-                    Some(mods) => &mods[idx],
-                    None => {
-                        let adaln_m = self.adaln_model.as_mut().expect("adaln model");
-                        step_mod = compute_adaln_mods(adaln_m, &[t_curr], hidden, layers)?
-                            .pop()
-                            .expect("single step mod");
-                        &step_mod
+                let adaln_m = self.adaln_model.as_mut().expect("adaln model");
+                let single;
+                let mod_all = match self.hook.is_none() {
+                    true => {
+                        let first = idx / chunk * chunk;
+                        if mods_from != first {
+                            let ts: Vec<f32> = (first..(first + chunk).min(steps))
+                                .map(|i| sched.at(i, steps))
+                                .collect();
+                            mods = compute_adaln_mods(adaln_m, &ts, hidden, layers)?;
+                            mods_from = first;
+                        }
+                        &mods[idx - first]
+                    }
+                    false => {
+                        single = compute_adaln_mods(adaln_m, &[t_curr], hidden, layers)?;
+                        &single[0]
                     }
                 };
                 let step_m = self.step_model.as_mut().expect("step model");
@@ -684,7 +709,7 @@ impl Ideogram46 {
                         let mut base =
                             run_step(step_m, uch, &z, img_rows, uind, mod_all, upos, ubnd)?;
                         for (b, p) in base.iter_mut().zip(&pos_v) {
-                            *b += guidance * (p - *b);
+                            *b += plan.guidance * (p - *b);
                         }
                         base
                     }
@@ -692,9 +717,9 @@ impl Ideogram46 {
                 };
                 if let Some(h) = self.hook.as_deref_mut() {
                     h.after(&mut step_ctx, &mut z, &mut v)?;
-                    ts[idx + 1] = step_ctx.next;
+                    moved = Some(step_ctx.next);
                 }
-                let dt = ts[idx + 1] - t_curr;
+                let dt = step_ctx.next - t_curr;
                 for (zi, vi) in z.iter_mut().zip(&v) {
                     *zi += dt * vi;
                 }
@@ -706,59 +731,65 @@ impl Ideogram46 {
             self.adaln_model = None;
             self.step_model = None;
         }
-        let mut images = Vec::with_capacity(count);
+        let mut images = Vec::with_capacity(latents.len());
         for z in latents {
-            let key = (grid_h, grid_w);
-            let dec = if let Some(pos) = self.vae_decoders.iter().position(|(k, _)| *k == key) {
-                let last = self.vae_decoders.len() - 1;
-                self.vae_decoders.swap(pos, last);
-                &mut self.vae_decoders[last].1
-            } else {
-                if self.vae_decoders.len() >= MAX_VAE_CACHE {
-                    self.vae_decoders.remove(0);
-                }
-                let created =
-                    VaeDecoder::open(&self.dir, [grid_h, grid_w], &self.settings, &self.overrides)?;
-                self.vae_decoders.push((key, created));
-                &mut self.vae_decoders.last_mut().expect("decoder").1
-            };
-            let mut rgb = dec.decode(&z)?;
-            if let Some((ow, oh)) = exact_out {
+            let mut rgb = self.vae_decoder(grid_h, grid_w)?.decode(&z)?;
+            if let Some((ow, oh)) = plan.exact_out {
                 rgb = RgbImage {
                     width: ow,
                     height: oh,
                     pixels: resize_bicubic(&rgb.pixels, rgb.width, rgb.height, ow, oh),
                 };
             }
-            if snapback_on
-                && let Some(ref0) = decoded_refs.first()
-                && ((rgb.width, rgb.height) == (ref0.width, ref0.height) || mask_gray.is_some())
-            {
+            if plan.restores {
                 rgb = diff_snapback(
                     &rgb,
-                    ref0,
-                    mask_gray.as_ref(),
-                    change_ref.as_ref(),
+                    &plan.refs[0],
+                    plan.mask.as_ref(),
+                    plan.change_ref.as_ref(),
                     SnapbackParams::default(),
                 );
             }
-            let img = rgb_image_to_rgba(&rgb);
-            if let Some(key) = &self.opts.hive_api_key {
-                let png_bytes = png::encode(&img);
-                let flags = moderate_image_png(&png_bytes, key, HIVE_VISUAL_THRESHOLD)?;
-                if !flags.is_empty() {
-                    return Err(
-                        format!("output image flagged by Hive moderation: {flags:?}").into(),
-                    );
-                }
-            }
-            images.push(img);
+            screen_image(&self.opts.hive, "output image", &rgb)?;
+            images.push(rgb_image_to_rgba(&rgb));
         }
         if self.offload {
             self.vae_decoders.clear();
         }
         Ok(images)
     }
+
+    /// The cached VAE decoder for one token grid.
+    fn vae_decoder(&mut self, grid_h: usize, grid_w: usize) -> Result<&mut VaeDecoder, Error> {
+        let key = (grid_h, grid_w);
+        if let Some(pos) = self.vae_decoders.iter().position(|(k, _)| *k == key) {
+            let last = self.vae_decoders.len() - 1;
+            self.vae_decoders.swap(pos, last);
+            return Ok(&mut self.vae_decoders[last].1);
+        }
+        if self.vae_decoders.len() >= MAX_VAE_CACHE {
+            self.vae_decoders.remove(0);
+        }
+        let created =
+            VaeDecoder::open(&self.dir, [grid_h, grid_w], &self.settings, &self.overrides)?;
+        self.vae_decoders.push((key, created));
+        Ok(&mut self.vae_decoders.last_mut().expect("decoder").1)
+    }
+}
+
+/// A checked request, resolved before any model runs.
+struct Planned {
+    refs: Vec<RgbImage>,
+    size: (usize, usize),
+    exact_out: Option<(usize, usize)>,
+    steps: usize,
+    sched: LogitNormalSchedule,
+    guidance: f32,
+    use_magic: bool,
+    verify: bool,
+    restores: bool,
+    mask: Option<GrayMask>,
+    change_ref: Option<RgbImage>,
 }
 
 fn open_magic_engine(

@@ -143,7 +143,7 @@ impl Config {
 pub fn sinusoidal(t: f32, dim: usize) -> Vec<f32> {
     let scaled = 1e4_f32 * t;
     let half = dim / 2;
-    let step = (1e4_f32).ln() / ((half - 1) as f32);
+    let step = (1e4_f64.ln() / (half - 1) as f64) as f32;
     let mut out = vec![0.0f32; dim];
     for i in 0..half {
         let freq = (-(i as f32) * step).exp();

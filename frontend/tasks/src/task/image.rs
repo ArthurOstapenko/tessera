@@ -87,8 +87,8 @@ impl Run<&Model> for Image {
                 (Some(_), None, _) | (None, Some(_), _) => {
                     return Err(Usage("pass both --width and --height, or neither".into()).into());
                 }
+                (None, None, _) if !self.refs.is_empty() => None,
                 (None, None, Some(s)) => Some((s, s)),
-                (None, None, None) if !self.refs.is_empty() => None,
                 (None, None, None) => Some((sizes.default, sizes.default)),
             };
             let references = self
