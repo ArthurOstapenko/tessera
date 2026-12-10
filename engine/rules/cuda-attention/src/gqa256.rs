@@ -15,9 +15,9 @@ use tessera_lower::{
 const GQA256_WIDTH: usize = 256;
 const GQA256_STRIDE: usize = GQA256_WIDTH + 4;
 const GQA256_SMEM: usize = 22_016;
-const GQA256_FP8_SMEM: usize = 27_952;
+const GQA256_FP8_SMEM: usize = 20_016;
 const GQA256_FP8_MMA_SMEM: usize = 19_504;
-const GQA256_NVFP4_SMEM: usize = 28_976;
+const GQA256_NVFP4_SMEM: usize = 29_232;
 const GQA256_F32_FP8_SMEM: usize = 8_208;
 const GQA256_F32_SMEM: usize = 16_400;
 const GQA256_THREADS: usize = 256;
@@ -226,7 +226,8 @@ fn gqa256_needs(k: &FastGqa256) -> Needs {
 fn gqa256_attn_source(k: &FastGqa256) -> Source {
     let (base, key) = match (k.exact, k.kv_form.name()) {
         (true, _) => (gqa256_f32_source(), "GQA256_F32_MIN_BLOCKS"),
-        (false, "fp8" | "nvfp4_g16") => (gqa256_source(), "GQA256_FP8_MIN_BLOCKS"),
+        (false, "fp8") => (gqa256_source(), "GQA256_FP8_MIN_BLOCKS"),
+        (false, "nvfp4_g16") => (gqa256_source(), "GQA256_NVFP4_MIN_BLOCKS"),
         (false, _) => (gqa256_source(), "GQA256_MIN_BLOCKS"),
     };
     let mut defs: Vec<(&'static str, usize)> = k
