@@ -144,8 +144,9 @@ fn tm_kernel_source(k: &TrellisMulti) -> Source {
 }
 
 fn tm_launches(k: &TrellisMulti, step: &Step) -> Vec<Launch> {
+    let pair = if k.swiglu && k.ks > 1 { 2 } else { 1 };
     let shape = Shape::Grid {
-        across: (k.total_n() / BLOCK) * k.ks,
+        across: (k.total_n() / BLOCK) * k.ks * pair,
         down: k.m.div_ceil(k.tile),
         threads: THREADS,
     };
@@ -203,7 +204,8 @@ fn tm_launches(k: &TrellisMulti, step: &Step) -> Vec<Launch> {
 
 fn tm_load(k: &TrellisMulti, _: usize) -> Option<Load> {
     let total_n = k.total_n();
-    let groups = (total_n / BLOCK) * k.ks * k.m.div_ceil(k.tile);
+    let pair = if k.swiglu && k.ks > 1 { 2 } else { 1 };
+    let groups = (total_n / BLOCK) * k.ks * pair * k.m.div_ceil(k.tile);
     let (xe, ye) = (elem(k.x_bf16), elem(k.y_bf16));
     let w_mult = if k.swiglu { 2 } else { 1 };
     let su_cnt = if k.swiglu { 2 } else { k.count as usize };
@@ -217,7 +219,7 @@ fn tm_load(k: &TrellisMulti, _: usize) -> Option<Load> {
     Some(Load {
         threads: groups * THREADS,
         group: THREADS,
-        trips: (w_mult * (k.k / BLOCK / k.ks)) as f64,
+        trips: ((w_mult / pair) * (k.k / BLOCK / k.ks)) as f64,
         trip: Ops {
             fresh: 1.0,
             ..Ops::default()
@@ -318,7 +320,7 @@ fn match_swiglu(tree: &Tree, at: T, tune: MultiTune<'_>, max_rows: usize) -> Opt
             continue;
         }
         let tile = if gd.m <= 8 { 8 } else { 16 };
-        let ks = pick_ks(gd.n, gd.k, tune);
+        let ks = pick_ks(2 * gd.n, gd.k, tune);
         let kernel = TrellisMulti {
             swiglu: true,
             count: 2,
