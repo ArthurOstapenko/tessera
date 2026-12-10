@@ -196,7 +196,7 @@ pub(super) fn run_step<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     ordered: &[&Step],
     sync: &LaneSync,
     split: &SplitPlan,
-    direct: &DirectPlan,
+    direct: &mut DirectPlan,
     waves: &mut tessera_steps::hazard::Waves,
     stamps: Option<&Stamps<D>>,
     at: usize,

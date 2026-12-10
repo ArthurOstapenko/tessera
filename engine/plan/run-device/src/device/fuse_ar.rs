@@ -4,10 +4,11 @@ use super::Runner;
 use super::split_ar::SplitPlan;
 use crate::lanes::LaneSync;
 use std::collections::HashMap;
+use std::ops::Range;
 use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::{KernelArgs, Launch};
-use tessera_lower::kernels::AllReduce;
-use tessera_lower::{Arg, Extent, Plan, Slot, Step};
+use tessera_lower::kernels::{AllReduce, GatherRows, Map, MapStage, ReduceScatter};
+use tessera_lower::{Arg, Extent, Kernel, Plan, Slot, Step};
 use tessera_run::rank::{Sum, wire};
 use tessera_run::{AddNorm, Error, HcPostSum};
 
@@ -34,6 +35,36 @@ impl DirectPlan {
     pub(super) fn ar_from(&self, at: usize) -> Option<u64> {
         self.ar_from.get(&at).copied()
     }
+
+    pub(super) fn set_ar_from(&mut self, at: usize, ptr: u64) {
+        self.ar_from.insert(at, ptr);
+    }
+}
+
+/// Scratch bytes needed to redirect aliased `ReduceScatter` norm outputs.
+pub(super) fn rs_scratch_bytes(plan: &Plan, steps: Range<usize>) -> usize {
+    let mut need = 0usize;
+    let end = steps.end.min(plan.steps.len());
+    for i in steps.start..end {
+        if !rs_aligned(plan, &plan.steps[i]) {
+            continue;
+        }
+        for skip in [2usize, 3] {
+            let (norm_i, gr_i) = (i + skip, i + skip + 1);
+            if gr_i >= end {
+                continue;
+            }
+            let (norm, gr) = (&plan.steps[norm_i], &plan.steps[gr_i]);
+            if matches!(norm.kernel.name(), "block_norm" | "lane_norm")
+                && gr.kernel.name() == GatherRows::NAME
+                && gr.reads.len() == 1
+                && slot_same(gr.reads[0], norm.write)
+            {
+                need = need.max(norm.write.bytes());
+            }
+        }
+    }
+    need
 }
 
 /// Runs one crossing step, fusing adjacent add-RMS-norm when legal.
@@ -41,7 +72,7 @@ pub(super) fn run_cross<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     runner: &Runner<D>,
     order: &[(usize, Option<usize>, &Step)],
     sync: &LaneSync,
-    direct: &DirectPlan,
+    direct: &mut DirectPlan,
     at: usize,
     grid: &mut dyn Sum,
 ) -> Result<Option<(usize, usize)>, tessera_run::rank::Capture> {
@@ -82,6 +113,15 @@ pub(super) fn run_cross<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
         if grid.sum_hc_post(args)? {
             return Ok(Some((1, next_rel)));
         }
+    }
+    if let Some((skip, next_rel, args, redirect)) =
+        match_rs_add_norm(runner, order, sync, direct, at, grid)?
+        && grid.reduce_scatter_add_norm(args)?
+    {
+        if let Some((gr_at, tmp)) = redirect {
+            direct.set_ar_from(gr_at, tmp);
+        }
+        return Ok(Some((skip, next_rel)));
     }
     let addr = |s: Slot| runner.buffer(s).device_ptr() + s.at(0) as u64;
     let from = direct.ar_from(at).unwrap_or_else(|| addr(step.reads[0]));
@@ -390,6 +430,222 @@ pub(super) fn match_narrow_add_norm<D: Device + Launch<Kernel = <D as Device>::K
     )
 }
 
+/// Matches `ReduceScatter` with optional `narrow` and add-RMS-norm.
+#[allow(clippy::type_complexity)]
+fn match_rs_add_norm<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
+    runner: &Runner<D>,
+    order: &[(usize, Option<usize>, &Step)],
+    sync: &LaneSync,
+    direct: &DirectPlan,
+    at: usize,
+    grid: &dyn Sum,
+) -> Result<Option<(usize, usize, AddNorm, Option<(usize, u64)>)>, Error> {
+    let (_, Some(_), step) = order[at] else {
+        return Ok(None);
+    };
+    let plan = &runner.base.plan;
+    if !rs_aligned(plan, step) {
+        return Ok(None);
+    }
+    let can = |skip: usize| -> Option<Vec<(usize, usize, &Step)>> {
+        let mut out = Vec::with_capacity(skip);
+        for k in 1..=skip {
+            if sync.has_wait(at + k) || direct.write_subst(at + k).is_some() {
+                return None;
+            }
+            let &(rel, Some(idx), st) = order.get(at + k)? else {
+                return None;
+            };
+            if !fusable_next(runner, step, st, idx, false) {
+                return None;
+            }
+            out.push((rel, idx, st));
+        }
+        Some(out)
+    };
+    let redirect = |skip: usize, out_slot: Slot| -> Option<(usize, u64)> {
+        let gr_at = at + skip + 1;
+        if sync.has_wait(gr_at) || direct.ar_from(gr_at).is_some() {
+            return None;
+        }
+        let &(_, Some(gr_i), gr) = order.get(gr_at)? else {
+            return None;
+        };
+        if gr.kernel.name() != GatherRows::NAME
+            || gr.lane != step.lane
+            || gr.reads.len() != 1
+            || !slot_same(gr.reads[0], out_slot)
+            || runner.resident[gr_i]
+            || runner.step_marked[gr_i]
+            || runner.has_override(gr_i)
+            || !slot_dead_after(plan, gr_i, out_slot)
+        {
+            return None;
+        }
+        grid.rs_scratch(out_slot.bytes()).map(|tmp| (gr_at, tmp))
+    };
+    let ptr = |s: Slot| runner.buffer(s).device_ptr() + s.at(0) as u64;
+    let u32s = |idx: usize| -> Result<Option<Vec<u32>>, Error> {
+        let launches = runner.base.launches(idx)?;
+        Ok((launches.len() == 1).then(|| launches[0].args.iter().filter_map(Arg::u32).collect()))
+    };
+    let try_map = |skip: usize,
+                   ar_val: (Slot, bool),
+                   add_i: usize,
+                   norm: (usize, usize, &Step),
+                   vals: &[u32]| {
+        if let Some(a) = check_map_norm_with(plan, step, ar_val, add_i, norm.1, vals, None, ptr) {
+            return Some((skip, norm.0, a, None));
+        }
+        let (gr_at, tmp) = redirect(skip, norm.2.write)?;
+        let a = check_map_norm_with(plan, step, ar_val, add_i, norm.1, vals, Some(tmp), ptr)?;
+        Some((skip, norm.0, a, Some((gr_at, tmp))))
+    };
+    if let Some(tail) = can(1)
+        && let Some(vals) = u32s(tail[0].1)?
+        && let Some(args) = check_add_norm(plan, step, tail[0].1, tail[0].2, &vals, ptr)
+    {
+        return Ok(Some((1, tail[0].0, args, None)));
+    }
+    if let Some(tail) = can(2)
+        && let Some(vals) = u32s(tail[1].1)?
+    {
+        if let Some(args) = check_narrow_add_norm(plan, step, tail[0].1, tail[1].1, &vals, ptr) {
+            return Ok(Some((2, tail[1].0, args, None)));
+        }
+        if let Some(hit) = try_map(2, (step.write, false), tail[0].1, tail[1], &vals) {
+            return Ok(Some(hit));
+        }
+    }
+    if let Some(tail) = can(3)
+        && let Some(vals) = u32s(tail[2].1)?
+        && let Some(nar) = check_narrow_step(plan, step, tail[0].1)
+        && let Some(hit) = try_map(3, (nar, true), tail[1].1, tail[2], &vals)
+    {
+        return Ok(Some(hit));
+    }
+    Ok(None)
+}
+
+fn rs_aligned(plan: &Plan, step: &Step) -> bool {
+    if step.kernel.name() != ReduceScatter::NAME || step.reads.len() != 1 {
+        return false;
+    }
+    let sizes = step.kernel.sizes();
+    let ranks = plan.ranks as usize;
+    let len = step.write.len;
+    sizes.len() >= 2
+        && ranks > 0
+        && len > 0
+        && sizes[0] == plan.rank as usize * len
+        && sizes[1] == len * ranks
+        && step.reads[0].len == sizes[1]
+}
+
+fn is_plain_add(step: &Step) -> bool {
+    if step.kernel.name() != "map" || step.reads.len() != 2 || !step.also.is_empty() {
+        return false;
+    }
+    let forms = vec![step.reads[0].form, step.reads[1].form];
+    let out = step.write.form;
+    [false, true].into_iter().any(|wide| {
+        let probe = Map(vec![MapStage::Add], vec![None], forms.clone(), out, wide);
+        step.kernel.source_key() == probe.source_key()
+    })
+}
+
+pub(super) fn check_narrow_step(plan: &Plan, step: &Step, nar_i: usize) -> Option<Slot> {
+    let nar = &plan.steps[nar_i];
+    (nar.kernel.name() == "narrow"
+        && nar.reads.len() == 1
+        && nar.also.is_empty()
+        && slot_same(nar.reads[0], step.write)
+        && nar.write.len == step.write.len
+        && step.reads[0].form.name() == "f32"
+        && step.write.form.name() == "f32"
+        && nar.write.form.name() == "bf16"
+        && slot_dead_after(plan, nar_i, step.write))
+    .then_some(nar.write)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_map_norm_with(
+    plan: &Plan,
+    step: &Step,
+    (ar_out, ar_round_bf16): (Slot, bool),
+    add_i: usize,
+    norm_i: usize,
+    vals: &[u32],
+    out_override: Option<u64>,
+    ptr: impl Fn(Slot) -> u64,
+) -> Option<AddNorm> {
+    let (add_s, norm_s) = (&plan.steps[add_i], &plan.steps[norm_i]);
+    if !is_plain_add(add_s)
+        || add_s.write.len != ar_out.len
+        || add_s.write.form.name() != "f32"
+        || !slot_dead_after(plan, add_i, ar_out)
+        || !matches!(norm_s.kernel.name(), "block_norm" | "lane_norm")
+        || norm_s.reads.len() != 2
+        || !norm_s.also.is_empty()
+        || !slot_same(norm_s.reads[0], add_s.write)
+        || slot_overlaps(norm_s.reads[1], add_s.write)
+        || vals.len() != 3
+    {
+        return None;
+    }
+    let src = step.reads[0];
+    let io_bf16 = match (src.form.name(), step.write.form.name()) {
+        ("f32", "f32") => false,
+        ("bf16", "bf16") => true,
+        _ => return None,
+    };
+    let form_bf16 = |s: Slot| match s.form.name() {
+        "f32" => Some(false),
+        "bf16" => Some(true),
+        _ => None,
+    };
+    let resid = if slot_same(add_s.reads[0], ar_out) && !slot_overlaps(add_s.reads[1], ar_out) {
+        add_s.reads[1]
+    } else if slot_same(add_s.reads[1], ar_out) && !slot_overlaps(add_s.reads[0], ar_out) {
+        add_s.reads[0]
+    } else {
+        return None;
+    };
+    let (weight, out) = (norm_s.reads[1], norm_s.write);
+    let save = (!slot_dead_after(plan, norm_i, add_s.write)).then_some(add_s.write);
+    let (resid_bf16, w_bf16, out_bf16) = (form_bf16(resid)?, form_bf16(weight)?, form_bf16(out)?);
+    if (out_override.is_none() && (slot_overlaps(out, resid) || slot_overlaps(out, weight)))
+        || save.is_some_and(|s| {
+            slot_overlaps(s, weight)
+                || (out_override.is_none() && slot_overlaps(s, out))
+                || (slot_overlaps(s, resid) && !slot_same(s, resid))
+        })
+    {
+        return None;
+    }
+    let (rows, width, eps) = (vals[0] as usize, vals[1] as usize, f32::from_bits(vals[2]));
+    if rows.checked_mul(width) != Some(ar_out.len) || weight.len != width {
+        return None;
+    }
+    Some(AddNorm {
+        from: ptr(src),
+        resid: ptr(resid),
+        weight: ptr(weight),
+        out: out_override.unwrap_or_else(|| ptr(out)),
+        save: save.map(ptr),
+        rows,
+        width,
+        eps,
+        wire: wire(step),
+        w_bf16,
+        io_bf16,
+        resid_bf16,
+        out_bf16,
+        save_bf16: false,
+        ar_round_bf16,
+    })
+}
+
 pub(super) fn check_narrow_add_norm(
     plan: &Plan,
     step: &Step,
@@ -398,20 +654,16 @@ pub(super) fn check_narrow_add_norm(
     vals: &[u32],
     ptr: impl Fn(Slot) -> u64,
 ) -> Option<AddNorm> {
-    let (nar, next) = (&plan.steps[nar_i], &plan.steps[next_i]);
-    if nar.kernel.name() != "narrow"
-        || nar.reads.len() != 1
-        || !nar.also.is_empty()
-        || !slot_same(nar.reads[0], step.write)
-        || nar.write.len != step.write.len
-        || step.reads[0].form.name() != "f32"
-        || step.write.form.name() != "f32"
-        || nar.write.form.name() != "bf16"
-        || !slot_dead_after(plan, nar_i, step.write)
-    {
-        return None;
-    }
-    check_add_norm_with(plan, step, (nar.write, true), next_i, next, vals, ptr)
+    let narrowed = check_narrow_step(plan, step, nar_i)?;
+    check_add_norm_with(
+        plan,
+        step,
+        (narrowed, true),
+        next_i,
+        &plan.steps[next_i],
+        vals,
+        ptr,
+    )
 }
 
 pub(super) fn check_add_norm(

@@ -340,13 +340,6 @@ TESSERA_FN void gather_rows_one_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl
 
 }  // namespace arx
 
-#define ARX_THREADS 256
-#ifdef ARX_MIN_BLOCKS
-#define ARX_BOUNDS __launch_bounds__(ARX_THREADS, ARX_MIN_BLOCKS)
-#else
-#define ARX_BOUNDS
-#endif
-
 #define ARX_DEF(NAME, BODY, WIRE, LOCAL_BF16)                                                   \
     extern "C" __global__ ARX_BOUNDS void NAME(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p,  \
                                                u64* state, u32* blocks, u64 from_p, u64 to_p,  \
@@ -513,14 +506,6 @@ ARX_AGU_DEF(tessera_arx_allgather_uneven_bf16io, true)
 
 
 
-#define ARX_NORM_DEF(NAME, BODY, WIRE, LOCAL_BF16) \
-    extern "C" __global__ ARX_BOUNDS void NAME(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, \
-        u64* state, u32* blocks, u64 from_p, u64 resid_p, u64 weight_p, u64 out_p, u64 save_p, \
-        u32 rows, u32 width, u32 eps_bits, u32 w_bf16_u, u32 me, u32 nr, u32 lanes, u64 timeout) { \
-        TESSERA_PDL_WAIT(); arx::BODY<arx::Wire::WIRE, LOCAL_BF16>(send_p, recv_p, flag_p, ctl_p, \
-        state, blocks, from_p, resid_p, weight_p, out_p, save_p, rows, width, eps_bits, w_bf16_u, \
-        me, nr, lanes, timeout); }
-
 ARX_NORM_DEF(tessera_arx_one_norm_bf16, one_add_norm_body, Bf16, false)
 ARX_NORM_DEF(tessera_arx_one_norm_f32, one_add_norm_body, F32, false)
 ARX_NORM_DEF(tessera_arx_one_norm_fp8, one_add_norm_body, Fp8, false)
@@ -533,6 +518,7 @@ ARX_NORM_DEF(tessera_arx_two_norm_fp8, two_add_norm_body, Fp8, false)
 ARX_NORM_DEF(tessera_arx_two_norm_bf16io_bf16, two_add_norm_body, Bf16, true)
 ARX_NORM_DEF(tessera_arx_two_norm_bf16io_f32, two_add_norm_body, F32, true)
 ARX_NORM_DEF(tessera_arx_two_norm_bf16io_fp8, two_add_norm_body, Fp8, true)
+ARX_NORM_SET(tessera_arx_rs_norm, rs_add_norm_body)
 
 extern "C" __global__ ARX_BOUNDS void tessera_arx_move_fwd(u64 src_p, u64 dst_p, u64 bytes) {
     TESSERA_PDL(); constexpr u64 TILE = 8192ull;

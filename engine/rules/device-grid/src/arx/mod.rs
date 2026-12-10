@@ -794,6 +794,12 @@ where
         }
         Ok(true)
     }
+
+    fn check_wire(&self, wire: DType) -> Result<(), tessera_run::Error> {
+        self.carries(wire)
+            .then_some(())
+            .ok_or(tessera_run::Error::Wire(wire))
+    }
 }
 
 impl<D> Sum for Arx<D>
@@ -847,9 +853,7 @@ where
         len: usize,
         wire: DType,
     ) -> Result<(), tessera_run::Error> {
-        if !self.carries(wire) {
-            return Err(tessera_run::Error::Wire(wire));
-        }
+        self.check_wire(wire)?;
         if self.broken {
             return Err(tessera_run::Error::Sums(Box::new(Error::Plan(
                 "an earlier arx sum failed".into(),
@@ -868,9 +872,7 @@ where
         len: usize,
         wire: DType,
     ) -> Result<bool, tessera_run::Error> {
-        if !self.carries(wire) {
-            return Err(tessera_run::Error::Wire(wire));
-        }
+        self.check_wire(wire)?;
         if self.broken {
             return Err(tessera_run::Error::Sums(Box::new(Error::Plan(
                 "an earlier arx sum failed".into(),
@@ -895,9 +897,7 @@ where
     }
 
     fn gather_rows(&mut self, op: SliceOp) -> Result<bool, tessera_run::Error> {
-        if !self.carries(op.wire) {
-            return Err(tessera_run::Error::Wire(op.wire));
-        }
+        self.check_wire(op.wire)?;
         arx_err(self.launch_gather_rows(op))
     }
 
@@ -917,17 +917,26 @@ where
     }
 
     fn reduce_scatter(&mut self, op: SliceOp) -> Result<bool, tessera_run::Error> {
-        if !self.carries(op.wire) {
-            return Err(tessera_run::Error::Wire(op.wire));
-        }
+        self.check_wire(op.wire)?;
         arx_err(self.launch_rs(op))
     }
 
     fn sum_add_norm(&mut self, args: AddNorm) -> Result<bool, tessera_run::Error> {
-        if !self.carries(args.wire) {
-            return Err(tessera_run::Error::Wire(args.wire));
-        }
+        self.check_wire(args.wire)?;
         arx_err(self.launch_add_norm_inner(args, false))
+    }
+
+    fn reduce_scatter_add_norm(&mut self, args: AddNorm) -> Result<bool, tessera_run::Error> {
+        self.check_wire(args.wire)?;
+        arx_err(self.launch_rs_add_norm(args))
+    }
+
+    fn prep_rs_scratch(&mut self, bytes: usize) -> Result<(), tessera_run::Error> {
+        arx_err(self.prep_rs_scratch_inner(bytes))
+    }
+
+    fn rs_scratch(&self, bytes: usize) -> Option<u64> {
+        self.rs_scratch_ptr(bytes)
     }
 
     fn supports_split_sum(&self, len: usize, wire: DType, _bf16: bool) -> bool {
@@ -935,23 +944,17 @@ where
     }
 
     fn sum_send(&mut self, op: SplitSum) -> Result<bool, tessera_run::Error> {
-        if !self.carries(op.wire) {
-            return Err(tessera_run::Error::Wire(op.wire));
-        }
+        self.check_wire(op.wire)?;
         arx_err(self.launch_sum_send(op))
     }
 
     fn sum_wait(&mut self, op: SplitSum) -> Result<bool, tessera_run::Error> {
-        if !self.carries(op.wire) {
-            return Err(tessera_run::Error::Wire(op.wire));
-        }
+        self.check_wire(op.wire)?;
         arx_err(self.launch_sum_wait(op))
     }
 
     fn sum_wait_add_norm(&mut self, args: AddNorm) -> Result<bool, tessera_run::Error> {
-        if !self.carries(args.wire) {
-            return Err(tessera_run::Error::Wire(args.wire));
-        }
+        self.check_wire(args.wire)?;
         arx_err(self.launch_wait_norm(args))
     }
 

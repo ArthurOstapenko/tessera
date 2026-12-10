@@ -592,7 +592,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if waves.active() {
             self.ctx.set_concurrent(true);
         }
-        let direct = fuse_ar::plan_direct(self, &order, &sync, &split, grid_ref)?;
+        let mut direct = fuse_ar::plan_direct(self, &order, &sync, &split, grid_ref)?;
         let bar = |ok: bool| if ok { self.ctx.barrier() } else { Ok(()) };
         let run = (|| -> Result<(), Capture> {
             let mut at = 0usize;
@@ -614,7 +614,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     &ordered,
                     &sync,
                     &split,
-                    &direct,
+                    &mut direct,
                     &mut waves,
                     stamps,
                     at,

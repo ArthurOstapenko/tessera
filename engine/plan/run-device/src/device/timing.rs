@@ -513,6 +513,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         mut sums: Option<&mut (dyn Sum + 'static)>,
         profiled: bool,
     ) -> Result<D::Graph, Capture> {
+        if cross && let Some(grid) = sums.as_deref_mut() {
+            let need = super::fuse_ar::rs_scratch_bytes(&self.base.plan, steps.clone());
+            if need > 0 {
+                grid.prep_rs_scratch(need).map_err(Capture::Err)?;
+            }
+        }
         let mut freed = false;
         loop {
             let captured = self.ctx.capture_l2(l2, || {

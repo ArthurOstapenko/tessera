@@ -1,4 +1,4 @@
-use super::split::{can_split_sum, can_two_norm, norm_flags};
+use super::split::{can_rs_norm, can_split_sum, can_two_norm, norm_flags};
 use crate::arx::{TWO_SHOT_BYTES, default_two_shot, resolve_knobs};
 use tessera_lower::Knobs;
 use tessera_mem::DType;
@@ -26,6 +26,11 @@ fn split_phase_eligibility() {
     assert!(!can_two_norm(2040, 6144, DType::Fp8, 4));
     assert!(!can_two_norm(2048, 6160, DType::Fp8, 4));
     assert!(!can_two_norm(2048, 8208, DType::Bf16, 4));
+    assert!(can_rs_norm(512, 6144, DType::Fp8, 4));
+    assert!(can_rs_norm(16, 6144, DType::Bf16, 4));
+    assert!(!can_rs_norm(510, 6144, DType::Fp8, 4));
+    assert!(!can_rs_norm(512, 6160, DType::Fp8, 4));
+    assert!(!can_rs_norm(512, 8208, DType::Bf16, 4));
     let a = AddNorm {
         from: 0,
         resid: 0,

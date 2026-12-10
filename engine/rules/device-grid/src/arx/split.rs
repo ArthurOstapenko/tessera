@@ -6,7 +6,7 @@ use super::{
 };
 use tessera_device::resident::Error;
 use tessera_engine_comm::ArxLink;
-use tessera_gpukit::device::Device;
+use tessera_gpukit::device::{Device, DeviceBuffer};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_mem::DType;
 use tessera_run::{AddNorm, SplitSum};
@@ -15,25 +15,35 @@ const TWO_NORM_MAX_WIDTH: usize = 8192;
 const ONE_PIECE_SLICE: usize = 256 << 10;
 const TWO_NORM_PIECES: usize = 16;
 
-/// Compiled one-shot and two-shot fused add-norm ARX kernels.
+fn compile_wired<D: Device>(ctx: &D, text: &str, base: &str) -> Result<[D::Kernel; 3], Error> {
+    let k = |w: &str| ctx.compile(text, &format!("tessera_arx_{base}_{w}"));
+    Ok([k("bf16")?, k("f32")?, k("fp8")?])
+}
+
+fn compile_pair<D: Device>(ctx: &D, text: &str, base: &str) -> Result<[[D::Kernel; 3]; 2], Error> {
+    Ok([
+        compile_wired(ctx, text, base)?,
+        compile_wired(ctx, text, &format!("{base}_bf16io"))?,
+    ])
+}
+
+/// Compiled one-shot, two-shot, and reduce-scatter fused add-norm ARX kernels.
 pub(super) struct NormKernels<D: Device> {
-    pub one: [D::Kernel; 3],
-    pub one_bf16: [D::Kernel; 3],
-    pub two: [D::Kernel; 3],
-    pub two_bf16: [D::Kernel; 3],
+    pub one: [[D::Kernel; 3]; 2],
+    pub two: [[D::Kernel; 3]; 2],
+    pub rs: [[D::Kernel; 3]; 2],
+    pub scratch: Option<(DeviceBuffer<D>, usize)>,
+    pub retired: Vec<DeviceBuffer<D>>,
 }
 
 impl<D: Device> NormKernels<D> {
     pub(super) fn compile(ctx: &D, text: &str) -> Result<Self, Error> {
-        let wired = |base: &str| -> Result<[D::Kernel; 3], Error> {
-            let k = |w: &str| ctx.compile(text, &format!("tessera_arx_{base}_{w}"));
-            Ok([k("bf16")?, k("f32")?, k("fp8")?])
-        };
         Ok(Self {
-            one: wired("one_norm")?,
-            one_bf16: wired("one_norm_bf16io")?,
-            two: wired("two_norm")?,
-            two_bf16: wired("two_norm_bf16io")?,
+            one: compile_pair(ctx, text, "one_norm")?,
+            two: compile_pair(ctx, text, "two_norm")?,
+            rs: compile_pair(ctx, text, "rs_norm")?,
+            scratch: None,
+            retired: Vec::new(),
         })
     }
 }
@@ -65,6 +75,29 @@ pub(crate) fn can_two_norm(rows: usize, width: usize, wire: DType, ranks: usize)
     let chunk_rows = rows / ranks;
     let slice = wire_bytes(wire, chunk_rows * width);
     slice <= ONE_PIECE_SLICE || chunk_rows.is_multiple_of(TWO_NORM_PIECES)
+}
+
+/// True when owned `rows x width` fits fused reduce-scatter add-norm.
+pub(crate) fn can_rs_norm(rows: usize, width: usize, wire: DType, ranks: usize) -> bool {
+    let Some(len) = rows.checked_mul(width) else {
+        return false;
+    };
+    let Some(total) = len.checked_mul(ranks) else {
+        return false;
+    };
+    if rows == 0
+        || width == 0
+        || width > TWO_NORM_MAX_WIDTH
+        || !width.is_multiple_of(16)
+        || total > send_fit(wire, ranks)
+    {
+        return false;
+    }
+    let slice = wire_bytes(wire, len);
+    let single = slice <= ONE_PIECE_SLICE;
+    let piece_rows = if single { rows } else { rows / TWO_NORM_PIECES };
+    (single || rows.is_multiple_of(TWO_NORM_PIECES))
+        && (wire != DType::Fp8 || (piece_rows * width).is_multiple_of(1024))
 }
 
 /// Compiled split-phase one-shot ARX send and wait-reduce kernels.
@@ -218,11 +251,10 @@ where
         if !fits {
             return Ok(false);
         }
+        let io = usize::from(a.io_bf16);
         let kernel = match (use_two, wait_only, a.io_bf16) {
-            (true, _, true) => &self.norm.two_bf16[slot(a.wire)],
-            (true, _, false) => &self.norm.two[slot(a.wire)],
-            (false, false, true) => &self.norm.one_bf16[slot(a.wire)],
-            (false, false, false) => &self.norm.one[slot(a.wire)],
+            (true, _, _) => &self.norm.two[io][slot(a.wire)],
+            (false, false, _) => &self.norm.one[io][slot(a.wire)],
             (false, true, true) => match self.split.as_ref() {
                 Some(sp) => &sp.one_wait_norm_bf16[slot(a.wire)],
                 None => return Ok(false),
@@ -268,6 +300,64 @@ where
             return Ok(false);
         }
         self.launch_sum_dispatch(op, false, true)?;
+        Ok(true)
+    }
+
+    pub(super) fn prep_rs_scratch_inner(&mut self, bytes: usize) -> Result<(), Error> {
+        if !self.mem.mesh || self.broken || bytes == 0 {
+            return Ok(());
+        }
+        if self.norm.scratch.as_ref().is_some_and(|(_, n)| *n >= bytes) {
+            return Ok(());
+        }
+        let buf = DeviceBuffer::alloc(&self.ctx, bytes)?;
+        if let Some((old, _)) = self.norm.scratch.replace((buf, bytes)) {
+            self.norm.retired.push(old);
+        }
+        Ok(())
+    }
+
+    pub(super) fn rs_scratch_ptr(&self, bytes: usize) -> Option<u64> {
+        if !self.mem.mesh || self.broken || bytes == 0 {
+            return None;
+        }
+        self.norm
+            .scratch
+            .as_ref()
+            .filter(|(_, n)| *n >= bytes)
+            .map(|(b, _)| b.device_ptr())
+    }
+
+    pub(super) fn launch_rs_add_norm(&mut self, a: AddNorm) -> Result<bool, Error> {
+        let ranks = self.mem.ranks as usize;
+        let Some(len) = a.rows.checked_mul(a.width) else {
+            return Ok(false);
+        };
+        let fits = !self.broken
+            && self.mem.mesh
+            && (a.from & 15) == 0
+            && u32::try_from(len).is_ok()
+            && can_rs_norm(a.rows, a.width, a.wire, ranks);
+        if !fits {
+            return Ok(false);
+        }
+        let kernel = &self.norm.rs[usize::from(a.io_bf16)][slot(a.wire)];
+        let mut args = self.base_args();
+        args.u64(a.from)
+            .u64(a.resid)
+            .u64(a.weight)
+            .u64(a.out)
+            .u64(a.save.unwrap_or(0))
+            .u32(a.rows as u32)
+            .u32(a.width as u32)
+            .u32(a.eps.to_bits())
+            .u32(norm_flags(&a));
+        self.finish_args_with(&mut args, self.mem.lanes);
+        let elems = (len * ranks) as u32;
+        let grid = self.grid(elems.div_ceil(pipe_step(a.wire)), self.max_grid_cap);
+        self.ctx.programmatic(self.pdl);
+        self.ctx
+            .launch(kernel, (grid, 1, 1), (THREADS, 1, 1), 0, &mut args)?;
         Ok(true)
     }
 
