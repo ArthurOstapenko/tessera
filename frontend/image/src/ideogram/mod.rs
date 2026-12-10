@@ -4,6 +4,9 @@ pub(crate) mod latent_norm;
 pub(crate) mod magic;
 #[cfg(test)]
 mod magic_test;
+mod overlap;
+#[cfg(test)]
+mod overlap_test;
 pub mod pipeline;
 pub(crate) mod safety;
 pub(crate) mod schedule;

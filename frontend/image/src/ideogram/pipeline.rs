@@ -2,6 +2,7 @@
 
 use crate::ideogram::magic::mode::{LORA_SUBFOLDER, has_adapter, open_engine};
 use crate::ideogram::magic::{Expansion, MagicEngine, lowest_terms_aspect};
+use crate::ideogram::overlap::pipelined;
 use crate::ideogram::safety::{HiveKeys, screen_image, screen_prompt};
 use crate::ideogram::schedule::{
     AE_SCALE_FACTOR, LogitNormalSchedule, MAX_REF_TOKENS, MAX_TEXT_TOKENS, PIXELS_PER_OUTPUT_TOKEN,
@@ -666,7 +667,6 @@ impl Ideogram46 {
         let (gen_w, gen_h) = plan.size;
         let grid_h = gen_h / PIXELS_PER_OUTPUT_TOKEN;
         let grid_w = gen_w / PIXELS_PER_OUTPUT_TOKEN;
-        let img_rows = grid_h * grid_w;
         let has_refs = !piece.refs.is_empty();
         let token_ids = self.tokenize_prompt(caption, has_refs)?;
         let num_text = token_ids.len();
@@ -710,105 +710,112 @@ impl Ideogram46 {
             None => None,
         };
 
-        let steps = plan.steps;
-        let sched = plan.sched;
-        let chunk = MAX_ADALN_STEPS as usize;
-        let (hidden, layers) = (self.hidden, self.layers);
-        let mut mods: Vec<Tensor> = Vec::new();
-        let mut mods_from = usize::MAX;
-        let mut latents = Vec::with_capacity(n);
-        for sample_i in 0..n {
-            let mut z = noise(
-                seed.wrapping_add(sample_i as u64),
-                img_rows * IN_CHANNELS as usize,
-            );
-            let mut moved: Option<f32> = None;
-            for idx in 0..steps {
-                let t_curr = moved.take().unwrap_or_else(|| sched.at(idx, steps));
-                let mut step_ctx = Step {
-                    index: idx,
-                    steps,
-                    sigma: t_curr,
-                    next: sched.at(idx + 1, steps),
-                    side: grid_w.max(grid_h),
-                    channels: IN_CHANNELS as usize,
-                };
-                if let Some(h) = self.hook.as_deref_mut() {
-                    h.before(&step_ctx, &mut z)?;
-                }
-                let adaln_m = self.adaln_model.as_mut().expect("adaln model");
-                let single;
-                let mod_all = match self.hook.is_none() {
-                    true => {
-                        let first = idx / chunk * chunk;
-                        if mods_from != first {
-                            let ts: Vec<f32> = (first..(first + chunk).min(steps))
-                                .map(|i| sched.at(i, steps))
-                                .collect();
-                            mods = compute_adaln_mods(adaln_m, &ts, hidden, layers)?;
-                            mods_from = first;
-                        }
-                        &mods[idx - first]
-                    }
-                    false => {
-                        single = compute_adaln_mods(adaln_m, &[t_curr], hidden, layers)?;
-                        &single[0]
-                    }
-                };
-                let step_m = self.step_model.as_mut().expect("step model");
-                let pos_v = run_step(step_m, &cond, &z, img_rows, mod_all)?;
-                let mut v = match &uncond {
-                    Some(uncond) => {
-                        let mut base = run_step(step_m, uncond, &z, img_rows, mod_all)?;
-                        for (b, p) in base.iter_mut().zip(&pos_v) {
-                            *b += plan.guidance * (p - *b);
-                        }
-                        base
-                    }
-                    None => pos_v,
-                };
-                if let Some(h) = self.hook.as_deref_mut() {
-                    h.after(&mut step_ctx, &mut z, &mut v)?;
-                    moved = Some(step_ctx.next);
-                }
-                let dt = step_ctx.next - t_curr;
-                for (zi, vi) in z.iter_mut().zip(&v) {
-                    *zi += dt * vi;
-                }
+        let denoise = Denoise {
+            cond,
+            uncond,
+            sched: plan.sched,
+            steps: plan.steps,
+            guidance: plan.guidance,
+            seed,
+            grid: (grid_h, grid_w),
+        };
+        let mut mods = Mods::default();
+        let hive = self.opts.hive.clone();
+        let finish = |rgb| plan.finish(piece, rgb, &hive);
+        let images = if self.offload {
+            let mut latents = Vec::with_capacity(n);
+            for sample_i in 0..n {
+                latents.push(self.denoise(&denoise, &mut mods, sample_i)?);
             }
-            latents.push(z);
-        }
-        if self.offload {
             self.cond_model = None;
             self.adaln_model = None;
             self.step_model = None;
-        }
-        let mut images = Vec::with_capacity(latents.len());
-        for z in latents {
-            let mut rgb = self.vae_decoder(grid_h, grid_w)?.decode(&z)?;
-            if let Some((ow, oh)) = plan.exact_out {
-                rgb = RgbImage {
-                    width: ow,
-                    height: oh,
-                    pixels: resize_bicubic(&rgb.pixels, rgb.width, rgb.height, ow, oh),
-                };
-            }
-            if piece.restores {
-                rgb = diff_snapback(
-                    &rgb,
-                    &piece.refs[0],
-                    plan.mask.as_ref(),
-                    plan.change_ref.as_ref(),
-                    SnapbackParams::default(),
-                );
-            }
-            screen_image(&self.opts.hive, "output image", &rgb)?;
-            images.push(rgb_image_to_rgba(&rgb));
-        }
+            let decode = |z: Vec<f32>| self.vae_decoder(grid_h, grid_w)?.decode(&z);
+            pipelined(latents, decode, finish)?
+        } else {
+            let make = |sample_i| {
+                let z = self.denoise(&denoise, &mut mods, sample_i)?;
+                self.vae_decoder(grid_h, grid_w)?.decode(&z)
+            };
+            pipelined(0..n, make, finish)?
+        };
         if self.offload {
             self.vae_decoders.clear();
         }
         Ok(images)
+    }
+
+    /// Denoises sample `sample_i` of one prompt from its seeded noise.
+    fn denoise(
+        &mut self,
+        d: &Denoise,
+        mods: &mut Mods,
+        sample_i: usize,
+    ) -> Result<Vec<f32>, Error> {
+        let (grid_h, grid_w) = d.grid;
+        let img_rows = grid_h * grid_w;
+        let (steps, sched) = (d.steps, d.sched);
+        let chunk = MAX_ADALN_STEPS as usize;
+        let (hidden, layers) = (self.hidden, self.layers);
+        let mut z = noise(
+            d.seed.wrapping_add(sample_i as u64),
+            img_rows * IN_CHANNELS as usize,
+        );
+        let mut moved: Option<f32> = None;
+        for idx in 0..steps {
+            let t_curr = moved.take().unwrap_or_else(|| sched.at(idx, steps));
+            let mut step_ctx = Step {
+                index: idx,
+                steps,
+                sigma: t_curr,
+                next: sched.at(idx + 1, steps),
+                side: grid_w.max(grid_h),
+                channels: IN_CHANNELS as usize,
+            };
+            if let Some(h) = self.hook.as_deref_mut() {
+                h.before(&step_ctx, &mut z)?;
+            }
+            let adaln_m = self.adaln_model.as_mut().expect("adaln model");
+            let single;
+            let mod_all = match self.hook.is_none() {
+                true => {
+                    let first = idx / chunk * chunk;
+                    if mods.from != first {
+                        let ts: Vec<f32> = (first..(first + chunk).min(steps))
+                            .map(|i| sched.at(i, steps))
+                            .collect();
+                        mods.all = compute_adaln_mods(adaln_m, &ts, hidden, layers)?;
+                        mods.from = first;
+                    }
+                    &mods.all[idx - first]
+                }
+                false => {
+                    single = compute_adaln_mods(adaln_m, &[t_curr], hidden, layers)?;
+                    &single[0]
+                }
+            };
+            let step_m = self.step_model.as_mut().expect("step model");
+            let pos_v = run_step(step_m, &d.cond, &z, img_rows, mod_all)?;
+            let mut v = match &d.uncond {
+                Some(uncond) => {
+                    let mut base = run_step(step_m, uncond, &z, img_rows, mod_all)?;
+                    for (b, p) in base.iter_mut().zip(&pos_v) {
+                        *b += d.guidance * (p - *b);
+                    }
+                    base
+                }
+                None => pos_v,
+            };
+            if let Some(h) = self.hook.as_deref_mut() {
+                h.after(&mut step_ctx, &mut z, &mut v)?;
+                moved = Some(step_ctx.next);
+            }
+            let dt = step_ctx.next - t_curr;
+            for (zi, vi) in z.iter_mut().zip(&v) {
+                *zi += dt * vi;
+            }
+        }
+        Ok(z)
     }
 
     /// The cached VAE decoder for one token grid.
@@ -841,6 +848,57 @@ struct Planned<'a> {
     verify: bool,
     mask: Option<GrayMask>,
     change_ref: Option<RgbImage>,
+}
+
+impl Planned<'_> {
+    /// Resizes, restores and screens one decoded image of `piece`.
+    fn finish(&self, piece: &Piece, rgb: RgbImage, hive: &HiveKeys) -> Result<Image, Error> {
+        let mut rgb = rgb;
+        if let Some((ow, oh)) = self.exact_out {
+            rgb = RgbImage {
+                width: ow,
+                height: oh,
+                pixels: resize_bicubic(&rgb.pixels, rgb.width, rgb.height, ow, oh),
+            };
+        }
+        if piece.restores {
+            rgb = diff_snapback(
+                &rgb,
+                &piece.refs[0],
+                self.mask.as_ref(),
+                self.change_ref.as_ref(),
+                SnapbackParams::default(),
+            );
+        }
+        screen_image(hive, "output image", &rgb)?;
+        Ok(rgb_image_to_rgba(&rgb))
+    }
+}
+
+/// What every sample of one prompt shares while denoising.
+struct Denoise {
+    cond: StepConds,
+    uncond: Option<StepConds>,
+    sched: LogitNormalSchedule,
+    steps: usize,
+    guidance: f32,
+    seed: u64,
+    grid: (usize, usize),
+}
+
+/// AdaLN modulations for one chunk of steps, from step `from`.
+struct Mods {
+    all: Vec<Tensor>,
+    from: usize,
+}
+
+impl Default for Mods {
+    fn default() -> Self {
+        Self {
+            all: Vec::new(),
+            from: usize::MAX,
+        }
+    }
 }
 
 /// Handle to an [`Ideogram46`] worker thread.
