@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{exec, gb10_host, live_runs, to_f32, typed};
+use common::{bf16_io, exec, gb10_host, live_runs, to_f32, typed};
 use std::slice::from_ref;
 use tessera_cuda_kernels as _;
 use tessera_gpukit::backend::Backend;
@@ -48,10 +48,7 @@ fn mk(sh: &[usize], dt: DType, sc: f32, rng: &mut Noise) -> Tensor {
 /// Non-finite pre/post scales decline the fused inject kernel.
 #[test]
 fn nonfinite_scale_declines() {
-    let pins = Pins::default()
-        .activations(BF16_FORM)
-        .outputs(BF16_FORM)
-        .pin("w_inj", BF16_FORM);
+    let pins = bf16_io(Pins::default()).pin("w_inj", BF16_FORM);
     let dev = Device::guess(&Settings::default())
         .pinned(pins)
         .on(gb10_host());
@@ -83,10 +80,8 @@ fn prescale_stability() {
             mk(&[kd], DType::F32, 0.5, &mut rng),
         ];
         let up = |t: &Tensor| {
-            Tensor::f32(
-                t.shape.to_vec(),
-                to_f32(t).iter().map(|x| x * 1e20).collect(),
-            )
+            let v = to_f32(t).iter().map(|x| x * 1e20).collect();
+            Tensor::f32(t.shape.to_vec(), v)
         };
         let big = [up(&b[0]), up(&b[1]), b[2].clone(), b[3].clone()];
         let wf = Tensor::f32(w.shape.to_vec(), to_f32(&w));
@@ -106,16 +101,11 @@ fn bf16_rne_and_sat() {
         return;
     };
     let mut rng = Noise(4242);
-    let pins = Pins::default()
-        .activations(BF16_FORM)
-        .outputs(BF16_FORM)
-        .pin("w_inj", BF16_FORM);
+    let pins = bf16_io(Pins::default()).pin("w_inj", BF16_FORM);
     let dev = Device::guess(&s).pinned(pins);
     let g = g_inj(2, 16, false, 2, true, 0.5, 2.0);
-    let (w, mut hv) = (
-        mk(&[2, 32], DType::Bf16, 0.25, &mut rng),
-        vec![1.0f32; 33 * 32],
-    );
+    let w = mk(&[2, 32], DType::Bf16, 0.25, &mut rng);
+    let mut hv = vec![1.0f32; 33 * 32];
     (hv[0], hv[1], hv[2]) = (1.0 + 1.0 / 256.0, 1.0 + 3.0 / 256.0, 3.4e38);
     let z = |sh: &[usize]| Tensor::f32(sh.to_vec(), vec![0.0; sh.iter().product()]);
     let x = [

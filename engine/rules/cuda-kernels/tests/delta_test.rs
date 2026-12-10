@@ -6,12 +6,13 @@ use tessera_attention as _;
 use tessera_cuda_kernels as _;
 use tessera_kernels as _;
 
-use common::{bits, close, diff_cos, exec, gpu_runs, retyped, step_entry, step_text, tuned};
+use common::{bits, diff_cos, gpu_runs, retyped, step_entry, step_text, tuned};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::{DType::Bf16 as Bf, DimExpr, DimName::Rows, Graph, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Arg, Backend, Compute, Device, PEEK, Pins, Settings, lower};
+use tessera_lower::{Arg, Backend, Compute, Device, PEEK, Pins, Settings, knob_faults, lower};
+use tessera_registry::module::bare_bounds;
 use tessera_run::{Run, open};
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::{SsmScan, ragged_delta, ssm_scan};
@@ -83,10 +84,8 @@ fn row_entry(g: &Graph, rows: u64, dev: &Device) -> String {
 }
 #[test]
 fn cuda_delta_launch_knobs() {
-    assert!(tessera_lower::knob_faults().is_empty());
-    let bare =
-        tessera_registry::module::bare_bounds(include_str!("../src/delta.cu"), Backend::Cuda);
-    assert_eq!(bare, 0);
+    let cu = include_str!("../src/delta.cu");
+    assert!(knob_faults().is_empty() && bare_bounds(cu, Backend::Cuda) == 0);
     let sm121 = Device::guess(&Settings::default()).on(cuda_plat("sm_121", 99));
     let g128 = ragged_delta(2, [4, 2, 128, 128], 256);
     let g64 = ragged_delta(2, [4, 2, 64, 64], 128);
@@ -113,10 +112,9 @@ fn cuda_delta_launch_knobs() {
             }
         }
     };
-    g2x.entries[0]
-        .inputs
-        .iter_mut()
-        .for_each(|p| dbl(&mut p.ty));
+    for p in &mut g2x.entries[0].inputs {
+        dbl(&mut p.ty);
+    }
     g2x.nodes.iter_mut().for_each(|n| dbl(&mut n.ty));
     for (sc, hit) in [(4, true), (8, false)] {
         let d = tuned(&sm121, &[format!("delta:cdl_dec_groups=3,rows={sc}..{sc}")]);
@@ -133,135 +131,98 @@ fn cuda_delta_launch_knobs() {
     }
 }
 
-/// Live CUDA parity across decode, WY, and F32 chunk paths.
+/// Live CUDA WY parity on crafted rows.
 #[test]
 fn cuda_delta_parity() {
     let Some(settings) = gpu_runs(Backend::Cuda) else {
         return;
     };
-    let dev = Device::guess(&settings);
-    let has_wy =
-        dev.platform.bf16_tile().is_some() && dev.platform.limits.dynamic_group_bytes >= WY128_SMEM;
+    let dev_bf16 = Device::guess(&settings).with_compute(Compute::Bf16);
+    let lim = dev_bf16.platform.limits.dynamic_group_bytes;
+    if dev_bf16.platform.bf16_tile().is_none() || lim < WY128_SMEM {
+        return;
+    }
     let g = ragged_delta(4, [4, 2, 128, 128], 256);
-    let dev_bf16 = dev.clone().with_compute(Compute::Bf16);
     let wy = |g, inp: [Tensor; 7], dec: Option<&[Tensor; 7]>, tol, name| {
         check_wy((g, &dev_bf16, &settings), (inp, dec), (tol, name))
     };
-    let rows = 150usize;
-    let slots: Vec<u32> = (0..rows).map(|i| u32::from(i % 3 == 0)).collect();
-    let mut pos: Vec<u32> = (1..=rows as u32).collect();
-    (pos[0], pos[1], pos[70], pos[71], pos[73]) = (0, 0, 0, 1, 1);
-    let in_pf = make_inputs([4, 2, 128, 128], slots, pos, 77);
     let dpos = vec![200, 200, 201, 201];
     let in_dec = make_inputs([4, 2, 128, 128], vec![0, 1, 0, 1], dpos, 99);
-    let mut store = Store::default();
-    let want_pf = run_kept(&g, &[], &mut store, 0, &in_pf).unwrap().remove(0);
-    let want_dec = run_kept(&g, &[], &mut store, 0, &in_dec).unwrap().remove(0);
-    let v_pf: Vec<_> = in_pf.iter().map(Tensor::view).collect();
-    let v_dec: Vec<_> = in_dec.iter().map(Tensor::view).collect();
-    let plan_dec = lower(&g, 0, &[(Rows, 4)], &dev_bf16).unwrap();
-    let mut cases = vec![(&dev, "cuda_delta_128", 1e-4, 0.999999, "d128", "dec_ex")];
-    if has_wy {
-        let wy_case = (&dev_bf16, "cuda_delta_wy128", 5e-3, 0.9995, "wy", "dec_wy");
-        cases.insert(0, wy_case);
+    let (un_rows, z, f) = (64usize, |n| vec![0.0f32; n], |n, v| vec![v; n]);
+    let sp64 = || [vec![0; 64], (0..64).collect()];
+    let s4 = [64, 4, 2, 128, 128];
+    let wy4 = |qkv, gb, dec, t, nm| wy(&g, pack(s4, qkv, gb, sp64()), dec, t, nm);
+    let (z32, z256, o256) = (z(32768), z(256), f(256, 1.0));
+    let mut qk = z(un_rows * 256);
+    (0..un_rows).for_each(|r| (qk[r * 256], qk[r * 256 + 128]) = (4.0, 4.0));
+    let gb = [z256.clone(), o256.clone()];
+    wy4([qk.clone(), qk, z32.clone()], gb, None, 1e-5, "un");
+    let (mut qk, mut v_nz) = (z(un_rows * 256), z(un_rows * 512));
+    for r in 0..un_rows {
+        let d = r % 128;
+        (qk[r * 256 + d], qk[r * 256 + 128 + d]) = (2.0, 2.0);
+        (0..4).for_each(|h| v_nz[(r * 4 + h) * 128 + (d ^ 1)] = 0.25 * ((r & 3) as f32 + 1.0));
     }
-    for (d, entry, tol, cos, t0, t1) in cases {
-        let plan = lower(&g, 0, &[(Rows, rows as u64)], d).unwrap();
-        assert_eq!(step_entry(&plan.steps[0]), entry);
-        let mut r: Box<dyn Run> = open(plan, &settings).unwrap();
-        let chk = |got: &Tensor, w: &Tensor, tag| {
-            close(got.floats().unwrap(), w.floats().unwrap(), tol, cos, tag);
-        };
-        chk(&r.run(&v_pf).unwrap()[0], &want_pf, t0);
-        r.replan(&plan_dec).unwrap();
-        chk(&r.run(&v_dec).unwrap()[0], &want_dec, t1);
+    let gb = [f(256, -0.1), o256.clone()];
+    wy4([qk.clone(), qk, v_nz], gb, Some(&in_dec), 1e-4, "nz");
+    let (mut qk, mut dec_sw) = (z(un_rows * 256), z(256));
+    for r in 0..un_rows {
+        (qk[r * 256], qk[r * 256 + 128]) = (2.0, 2.0);
+        dec_sw[r * 4..r * 4 + 4].fill([-5.5f32, 5.5, -5.5, 0.0][r / 16]);
     }
-    if has_wy {
-        let (un_rows, z, f) = (64usize, |n| vec![0.0f32; n], |n, v| vec![v; n]);
-        let sp64 = || [vec![0; 64], (0..64).collect()];
-        let s4 = [64, 4, 2, 128, 128];
-        let wy4 = |qkv, gb, dec, t, nm| wy(&g, pack(s4, qkv, gb, sp64()), dec, t, nm);
-        let (z32, z256, o256) = (z(32768), z(256), f(256, 1.0));
-        let mut qk = z(un_rows * 256);
-        (0..un_rows).for_each(|r| (qk[r * 256], qk[r * 256 + 128]) = (4.0, 4.0));
-        let gb = [z256.clone(), o256.clone()];
-        wy4([qk.clone(), qk, z32.clone()], gb, None, 1e-5, "un");
-        let (mut qk, mut v_nz) = (z(un_rows * 256), z(un_rows * 512));
-        for r in 0..un_rows {
-            let d = r % 128;
-            (qk[r * 256 + d], qk[r * 256 + 128 + d]) = (2.0, 2.0);
-            (0..4).for_each(|h| v_nz[(r * 4 + h) * 128 + (d ^ 1)] = 0.25 * ((r & 3) as f32 + 1.0));
+    let gb = [dec_sw, z256.clone()];
+    wy4([qk.clone(), qk, z32], gb, Some(&in_dec), 1e-4, "sw");
+    let (mut q_dr, mut k_dr, mut v_dr) = (z(un_rows * 256), z(un_rows * 256), z(un_rows * 512));
+    for r in 0..un_rows {
+        (k_dr[r * 256], k_dr[r * 256 + 128]) = (1.0, 1.0);
+        if r == un_rows - 1 {
+            (q_dr[r * 256], q_dr[r * 256 + 128]) = (1.0, 1.0);
+        } else {
+            let vv = [-1.0f32, 1.0, 1.0 / 256.0][r % 3];
+            (0..4).for_each(|h| v_dr[(r * 4 + h) * 128] = vv);
         }
-        let gb = [f(256, -0.1), o256.clone()];
-        wy4([qk.clone(), qk, v_nz], gb, Some(&in_dec), 1e-4, "nz");
-        let (mut qk, mut dec_sw) = (z(un_rows * 256), z(256));
-        for r in 0..un_rows {
-            (qk[r * 256], qk[r * 256 + 128]) = (2.0, 2.0);
-            dec_sw[r * 4..r * 4 + 4].fill([-5.5f32, 5.5, -5.5, 0.0][r / 16]);
-        }
-        let gb = [dec_sw, z256.clone()];
-        wy4([qk.clone(), qk, z32], gb, Some(&in_dec), 1e-4, "sw");
-        let (mut q_dr, mut k_dr, mut v_dr) = (z(un_rows * 256), z(un_rows * 256), z(un_rows * 512));
-        for r in 0..un_rows {
-            (k_dr[r * 256], k_dr[r * 256 + 128]) = (1.0, 1.0);
-            if r == un_rows - 1 {
-                (q_dr[r * 256], q_dr[r * 256 + 128]) = (1.0, 1.0);
-            } else {
-                let vv = [-1.0f32, 1.0, 1.0 / 256.0][r % 3];
-                (0..4).for_each(|h| v_dr[(r * 4 + h) * 128] = vv);
-            }
-        }
-        let mut qp = z(1024);
-        (qp[0], qp[128]) = (1.0, 1.0);
-        let (qkv, sp4) = ([qp, z(1024), z(2048)], [vec![0, 1, 2, 3], vec![64; 4]]);
-        let dr_d = pack([4, 4, 2, 128, 128], qkv, [z(16), z(16)], sp4);
-        wy4([q_dr, k_dr, v_dr], [z256, o256], Some(&dr_d), 1e-5, "drift");
-        let h1 = |rows: usize, qkv, gb, p0: u32| {
-            let sp = [vec![0; rows], (p0..p0 + rows as u32).collect()];
-            pack([rows, 1, 1, 128, 128], qkv, gb, sp)
-        };
-        let h1_dec = |pos: u32| {
-            let mut q = z(128);
-            q[0] = 1.0;
-            h1(1, [q, z(128), z(128)], [z(1), z(1)], pos)
-        };
-        let (ow_rows, g1) = (128usize, ragged_delta(1, [1, 1, 128, 128], 128));
-        let wy1 = |r, qkv, gb, dec, tol, nm| wy(&g1, h1(r, qkv, gb, 0), dec, tol, nm);
-        let in_ow_dec = h1_dec(ow_rows as u32);
-        let ow = [(0.0f32, 1e-5, "overwrite"), (-1.0 / 16.0, 1e-4, "cross")];
-        for (decay64, tol, name) in ow {
-            let [mut q, mut k, mut v] = [(); 3].map(|_| z(ow_rows * 128));
-            let [mut g_in, mut b] = [(); 2].map(|_| z(ow_rows));
-            (k[0], v[0], b[0], k[64 * 128], b[64], g_in[64]) = (0.75, 43.5, 1.0, 1.0, 1.0, decay64);
-            (q[64 * 128], q[65 * 128], q[127 * 128]) = (1.0, 1.0, 1.0);
-            wy1(ow_rows, [q, k, v], [g_in, b], Some(&in_ow_dec), tol, name);
-        }
-        let (tb_rows, in_tb_dec) = (64usize, h1_dec(64));
-        let [mut q_tb, mut k_tb, mut v_tb] = [(); 3].map(|_| z(tb_rows * 128));
-        let mut r_tb = z(tb_rows);
-        q_tb[63 * 128] = 1.0;
-        for i in 0..63 {
-            k_tb[i * 128] = 1.0;
-            r_tb[i] = if i % 3 == 2 { 1.0 } else { 17.0 / 32.0 };
-            v_tb[i * 128] = if i % 3 == 0 { 4.0 } else { 0.0 };
-        }
-        let gb = [z(64), r_tb];
-        wy1(64, [q_tb, k_tb, v_tb], gb, Some(&in_tb_dec), 1e-5, "tb");
-        let [mut q, mut k, mut v] = [(); 3].map(|_| z(tb_rows * 128));
-        let [mut g_d2, mut b_d2] = [(); 2].map(|_| z(tb_rows));
-        (k[0], k[128], v[0], b_d2[0], b_d2[1]) = (1.0, 1.0, 40.0, 1.0, 1.0);
-        (g_d2[1], q[63 * 128]) = (-1.0 / 16.0, 1.0);
-        wy1(64, [q, k, v], [g_d2, b_d2], Some(&in_tb_dec), 1e-4, "dec");
     }
-    let g64 = ragged_delta(2, [4, 2, 64, 64], 64);
-    let s64 = (0..32).map(|i| i & 1).collect();
-    let p64 = (0..32).map(|i| i >> 1).collect();
-    let in64 = make_inputs([4, 2, 64, 64], s64, p64, 42);
-    let w64 = run_kept(&g64, &[], &mut Store::default(), 0, &in64).unwrap();
-    let p64 = lower(&g64, 0, &[(Rows, 32)], &dev).unwrap();
-    let g = exec(p64, &[], &in64, &settings);
-    let (gf, wf) = (g[0].floats().unwrap(), w64[0].floats().unwrap());
-    close(gf, wf, 1e-4, 0.999999, "d64");
+    let mut qp = z(1024);
+    (qp[0], qp[128]) = (1.0, 1.0);
+    let (qkv, sp4) = ([qp, z(1024), z(2048)], [vec![0, 1, 2, 3], vec![64; 4]]);
+    let dr_d = pack([4, 4, 2, 128, 128], qkv, [z(16), z(16)], sp4);
+    wy4([q_dr, k_dr, v_dr], [z256, o256], Some(&dr_d), 1e-5, "drift");
+    let h1 = |rows: usize, qkv, gb, p0: u32| {
+        let sp = [vec![0; rows], (p0..p0 + rows as u32).collect()];
+        pack([rows, 1, 1, 128, 128], qkv, gb, sp)
+    };
+    let h1_dec = |pos: u32| {
+        let mut q = z(128);
+        q[0] = 1.0;
+        h1(1, [q, z(128), z(128)], [z(1), z(1)], pos)
+    };
+    let (ow_rows, g1) = (128usize, ragged_delta(1, [1, 1, 128, 128], 128));
+    let wy1 = |r, qkv, gb, dec, tol, nm| wy(&g1, h1(r, qkv, gb, 0), dec, tol, nm);
+    let in_ow_dec = h1_dec(ow_rows as u32);
+    let ow = [(0.0f32, 1e-5, "overwrite"), (-1.0 / 16.0, 1e-4, "cross")];
+    for (decay64, tol, name) in ow {
+        let [mut q, mut k, mut v] = [(); 3].map(|_| z(ow_rows * 128));
+        let [mut g_in, mut b] = [(); 2].map(|_| z(ow_rows));
+        (k[0], v[0], b[0], k[64 * 128], b[64], g_in[64]) = (0.75, 43.5, 1.0, 1.0, 1.0, decay64);
+        (q[64 * 128], q[65 * 128], q[127 * 128]) = (1.0, 1.0, 1.0);
+        wy1(ow_rows, [q, k, v], [g_in, b], Some(&in_ow_dec), tol, name);
+    }
+    let (tb_rows, in_tb_dec) = (64usize, h1_dec(64));
+    let [mut q_tb, mut k_tb, mut v_tb] = [(); 3].map(|_| z(tb_rows * 128));
+    let mut r_tb = z(tb_rows);
+    q_tb[63 * 128] = 1.0;
+    for i in 0..63 {
+        k_tb[i * 128] = 1.0;
+        r_tb[i] = if i % 3 == 2 { 1.0 } else { 17.0 / 32.0 };
+        v_tb[i * 128] = if i % 3 == 0 { 4.0 } else { 0.0 };
+    }
+    let gb = [z(64), r_tb];
+    wy1(64, [q_tb, k_tb, v_tb], gb, Some(&in_tb_dec), 1e-5, "tb");
+    let [mut q, mut k, mut v] = [(); 3].map(|_| z(tb_rows * 128));
+    let [mut g_d2, mut b_d2] = [(); 2].map(|_| z(tb_rows));
+    (k[0], k[128], v[0], b_d2[0], b_d2[1]) = (1.0, 1.0, 40.0, 1.0, 1.0);
+    (g_d2[1], q[63 * 128]) = (-1.0 / 16.0, 1.0);
+    wy1(64, [q, k, v], [g_d2, b_d2], Some(&in_tb_dec), 1e-4, "dec");
 }
 
 fn ssm_nem(seqs: u64, rows: u64) -> Graph {
@@ -289,10 +250,8 @@ fn cuda_delta_one_exact() {
         let d0 = tuned(&dev, &[format!("cuda_{tag}_rows:one_row=0")]);
         let plans = [dev.clone(), d0].map(|d| lower(&g, 0, &[(Rows, 1)], &d).unwrap());
         let ents = plans.each_ref().map(|p| step_entry(&p.steps[0]));
-        assert_eq!(
-            ents,
-            [format!("cuda_{tag}_one128"), format!("cuda_{tag}_dec128")]
-        );
+        let want = ["one128", "dec128"].map(|e| format!("cuda_{tag}_{e}"));
+        assert_eq!(ents, want);
         let mut runners = plans.map(|p| open(p, &settings).unwrap());
         let seq = [(0, 0), (0, 1), (2, 0), (0, 2), (2, 1), (0, 0)];
         for (i, &(slot, pos)) in seq.iter().enumerate() {

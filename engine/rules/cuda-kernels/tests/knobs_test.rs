@@ -5,7 +5,7 @@ mod common;
 use common::{gb10_host, sig_gate, smlp, step_entry, step_text, step_text_for, tuned};
 use tessera_cuda_kernels as _;
 use tessera_gpukit::{backend::Backend, platform::Platform};
-use tessera_graph::{DType::F32, Dim, DimExpr, DimName::Rows, Graph, TensorType};
+use tessera_graph::{Act, DType::F32, Dim, DimExpr, DimName::Rows, Graph, TensorType};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
@@ -86,21 +86,13 @@ fn mhc_g(kind: u8, r: u64, wp: bool) -> Graph {
         }
         3 => {
             let [h, s] = m.entry(EntryKind::Forward, [pt(&[r, 4, 16]), pt(&[r, 24])]);
-            let pre = s
-                .slice(1, 0u64, 4u64)
-                .act(tessera_graph::Act::Sigmoid)
-                .shift(1e-6);
+            let pre = s.slice(1, 0u64, 4u64).act(Act::Sigmoid).shift(1e-6);
             h.mix(1, &pre)
         }
         _ => {
-            let [h, s, g] = m.entry(
-                EntryKind::Forward,
-                [pt(&[r, 4, 16]), pt(&[r, 24]), pt(&[16])],
-            );
-            let pre = s
-                .slice(1, 0u64, 4u64)
-                .act(tessera_graph::Act::Sigmoid)
-                .shift(1e-6);
+            let ins = [pt(&[r, 4, 16]), pt(&[r, 24]), pt(&[16])];
+            let [h, s, g] = m.entry(EntryKind::Forward, ins);
+            let pre = s.slice(1, 0u64, 4u64).act(Act::Sigmoid).shift(1e-6);
             h.mix(1, &pre).rms_norm(&Norm::of(g), 1e-6)
         }
     };
@@ -118,14 +110,8 @@ fn mhc_launch_knobs() {
     let dev = Device::guess(&st).on(gb10_host());
     let (d75, d80) = (Device::guess(&st).on(t4), Device::guess(&st).on(a100));
     let macs = ["MHC_SINKHORN_MIN_BLOCKS", "MHC_MIX_MIN_BLOCKS"];
-    let ks = [
-        "cuda_mhc_sinkhorn",
-        "cuda_mhc_post_mix",
-        "cuda_mhc_scale_bias",
-        "cuda_mhc_pre_mix",
-        "cuda_mhc_pre_norm",
-    ];
-    for (k, kname) in ks.into_iter().enumerate() {
+    let ks = ["sinkhorn", "post_mix", "scale_bias", "pre_mix", "pre_norm"];
+    for (k, kname) in ks.map(|k| format!("cuda_mhc_{k}")).into_iter().enumerate() {
         let i = usize::from(k > 0);
         let name = ["sinkhorn_min_blocks", "mix_min_blocks"][i];
         let val = [12, 5][i];
@@ -145,7 +131,7 @@ fn mhc_launch_knobs() {
         let p80 = lower(&gd, 0, &[(Rows, 9)], &da).unwrap();
         let s0 = &p80.steps[0];
         assert_eq!(p80.steps.len(), 1);
-        assert_eq!((s0.rule, s0.kernel.name()), ("cuda_mhc", kname));
+        assert_eq!((s0.rule, s0.kernel.name()), ("cuda_mhc", kname.as_str()));
         assert!(s0.kernel.needs().bf16_tile && step_text(s0).contains(&ovr));
         let r80 = explain(&gd, 0, &[(Rows, 9)], &da).unwrap();
         let ok = |x: &tessera_lower::KnobRead| {

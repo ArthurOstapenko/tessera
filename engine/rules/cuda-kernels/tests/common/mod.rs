@@ -7,7 +7,8 @@ use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::{Act, Bf16, DType, Graph, Op};
 use tessera_interp::Tensor;
-use tessera_lower::{Device, Limits, Plan, Settings, Source, Step};
+use tessera_lower::form::BF16_FORM;
+use tessera_lower::{Device, Limits, Pins, Plan, Settings, Source, Step};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{MlpPart, NormGate, SharedMlp, norm_gate, shared_mlp};
@@ -66,6 +67,26 @@ pub fn typed(shape: Vec<usize>, dt: DType, vals: Vec<f32>) -> Tensor {
         .flat_map(|v| Bf16::from(v).0.to_le_bytes())
         .collect();
     Tensor::from_bytes(shape, DType::Bf16, &b)
+}
+
+/// `p` with BF16 activations and outputs.
+pub fn bf16_io(p: Pins) -> Pins {
+    p.activations(BF16_FORM).outputs(BF16_FORM)
+}
+
+/// Relative-error check. NaN and inf must match.
+pub fn assert_close(got: &[f32], want: &[f32], tol: f32, tag: &str) {
+    assert_eq!(got.len(), want.len(), "{tag}");
+    for (i, (&a, &b)) in got.iter().zip(want).enumerate() {
+        if b.is_nan() {
+            assert!(a.is_nan(), "{tag}[{i}]: {a}");
+        } else if b.is_infinite() {
+            assert_eq!(a, b, "{tag}[{i}]");
+        } else {
+            let err = (a - b).abs() / b.abs().max(1.0);
+            assert!(a.is_finite() && err <= tol, "{tag}[{i}]: {a} vs {b}");
+        }
+    }
 }
 
 /// A mock GB10 on the host platform.

@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{exec, live_runs, step_entry, step_text, to_f32, tuned, typed};
+use common::{assert_close, bf16_io, exec, live_runs, step_entry, step_text, to_f32, tuned, typed};
 use tessera_cuda_kernels::{PLAIN_BODIES, SITU_BODIES};
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::Rows;
@@ -10,9 +10,10 @@ use tessera_graph::{Act, DType, Dim, DimExpr, EntryKind, Graph, PathSeg, TensorT
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
-use tessera_lower::form::{BF16_FORM, Load, named};
+use tessera_lower::form::{Load, named};
 use tessera_lower::{Device, Pins, Platform, lower};
 use tessera_registry::Knobs;
+use tessera_rule_cases::testing::names;
 use tessera_testkit::{Noise, weights_with};
 use tessera_trace::{Linear, Model, Port, Role};
 
@@ -99,7 +100,7 @@ fn down_add_graph(k: u64, n: u64, dt: DType) -> Graph {
 fn pins_for(form: &'static dyn Load, act_bf16: bool) -> (DType, Pins) {
     let p = Pins::all(form);
     if act_bf16 {
-        (DType::Bf16, p.activations(BF16_FORM).outputs(BF16_FORM))
+        (DType::Bf16, bf16_io(p))
     } else {
         (DType::F32, p)
     }
@@ -112,28 +113,11 @@ fn rt_weights(g: &Graph, rng: &mut Noise, form: &dyn Load, dt: DType) -> Vec<Ten
         .collect()
 }
 
-fn assert_close(got: &[f32], want: &[f32], tol: f32, tag: &str) {
-    assert_eq!(got.len(), want.len(), "{tag}");
-    for (i, (&a, &b)) in got.iter().zip(want).enumerate() {
-        if b.is_nan() {
-            assert!(a.is_nan(), "{tag}[{i}]: {a}");
-        } else if b.is_infinite() {
-            assert_eq!(a, b, "{tag}[{i}]");
-        } else {
-            let err = (a - b).abs() / b.abs().max(1.0);
-            assert!(a.is_finite() && err <= tol, "{tag}[{i}]: {a} vs {b}");
-        }
-    }
-}
-
 #[test]
 fn situ_selection() {
     let gb10 = Platform::preset("cuda", "sm_121").unwrap();
+    let wide = [1, 2, 4, 8].map(|rows| (7168, 1024, 4.0, 25.0, false, rows));
     let cases = [
-        (7168, 1024, 4.0, 25.0, false, 1),
-        (7168, 1024, 4.0, 25.0, false, 2),
-        (7168, 1024, 4.0, 25.0, false, 4),
-        (7168, 1024, 4.0, 25.0, false, 8),
         (512, 33, 1.0, 25.0, false, 3),
         (512, 33, 1.0, 0.0, true, 5),
         (576, 33, 4.0, 0.0, true, 3),
@@ -145,13 +129,10 @@ fn situ_selection() {
         for bf16 in [false, true] {
             let (dt, pins) = pins_for(form, bf16);
             let dev = Device::default().on(gb10.clone()).pinned(pins);
-            for (k, n, beta, lb, split, rows) in cases {
+            for (k, n, beta, lb, split, rows) in wide.into_iter().chain(cases) {
                 let g = situ_graph(k, n, beta, lb, split, false, dt);
                 let p = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
-                assert_eq!(
-                    (p.steps.len(), p.steps[0].kernel.name()),
-                    (1, want.as_str())
-                );
+                assert_eq!(names(&p), [want.as_str()]);
                 if name == "mxfp8" && k % 512 == 0 {
                     assert_eq!(step_entry(&p.steps[0]).contains("_b_m"), bf16);
                     assert!(step_text(&p.steps[0]).starts_with("#define SMLP_EVICT 1\n"));
@@ -163,12 +144,8 @@ fn situ_selection() {
             if name == "mxfp8" {
                 let g_dn = down_add_graph(512, 128, dt);
                 let p_dn = lower(&g_dn, 0, &[(Rows, 1)], &dev).unwrap();
-                let s = &p_dn.steps[1];
-                assert_eq!(
-                    (p_dn.steps.len(), s.kernel.name()),
-                    (2, "shared_down_add_cuda_mxfp8")
-                );
-                assert_eq!(step_entry(s).ends_with("_b"), bf16);
+                assert_eq!(names(&p_dn)[1..], ["shared_down_add_cuda_mxfp8"]);
+                assert_eq!(step_entry(&p_dn.steps[1]).ends_with("_b"), bf16);
             }
         }
     }
@@ -180,11 +157,7 @@ fn situ_selection() {
         dev.knobs = Knobs::default();
         dev.knobs.set("shared_situ_cuda:max_rows", cap).unwrap();
         let p = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
-        assert!(
-            p.steps
-                .iter()
-                .all(|s| !s.kernel.name().starts_with("shared_situ"))
-        );
+        assert!(names(&p).iter().all(|s| !s.starts_with("shared_situ")));
     }
 }
 
@@ -220,8 +193,7 @@ fn situ_parity() {
                 }
                 let x = typed(vec![m as usize, k as usize], dt, xv);
                 let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
-                assert_eq!(plan.steps.len(), 1);
-                assert!(plan.steps[0].kernel.name().starts_with("shared_situ_cuda_"));
+                assert!(matches!(names(&plan)[..], [k] if k.starts_with("shared_situ_cuda_")));
                 let got = exec(plan, &ws, std::slice::from_ref(&x), &s);
                 let ref_p = lower(&g, 0, &[(Rows, m)], &off).unwrap();
                 let want = exec(ref_p, &ws, &[x], &s);
@@ -236,9 +208,7 @@ fn situ_parity() {
     // Saturation, Inf, NaN, and aligned large-x/small-scale finite range.
     let g_e = situ_graph(512, 4, 4.0, 0.0, false, false, DType::F32);
     let (mut wg, mut wu, mut xv) = (vec![0.0; 2048], vec![0.0; 2048], vec![0.0; 2048]);
-    for r in 0..3 {
-        (wg[r * 512], wu[r * 512]) = (1.0, 1.0);
-    }
+    (0..3).for_each(|r| (wg[r * 512], wu[r * 512]) = (1.0, 1.0));
     (wg[1536], wu[1536]) = (1.75, 2f32.powi(-8));
     (xv[0], xv[512], xv[1024], xv[1536]) =
         (-40.0, f32::INFINITY, f32::NAN, f32::from_bits(0x7f00_0000));
@@ -282,13 +252,9 @@ fn down_add_parity() {
             let g_ref = down_add_graph(k, n, DType::F32);
             let want = run(&g_ref, &widen(&ws), 0, &widen(&ins)).unwrap();
             let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
-            let step = &plan.steps[1];
-            assert_eq!(
-                (plan.steps.len(), step.kernel.name()),
-                (2, "shared_down_add_cuda_mxfp8")
-            );
+            assert_eq!(names(&plan)[1..], ["shared_down_add_cuda_mxfp8"]);
             if k % 512 == 0 {
-                assert_eq!(step_entry(step).ends_with("_b"), bf16);
+                assert_eq!(step_entry(&plan.steps[1]).ends_with("_b"), bf16);
             }
             let got = exec(plan, &ws, &ins, &s);
             let tol = if bf16 { 5e-2 } else { 2e-4 };

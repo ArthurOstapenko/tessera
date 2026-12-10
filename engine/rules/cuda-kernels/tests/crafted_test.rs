@@ -1,6 +1,6 @@
 //! Checks on crafted inputs, outside the JSON case format.
 mod common;
-use common::{bits, exec, gb10_host, live_platform, live_runs};
+use common::{assert_close, bf16_io, bits, exec, gb10_host, live_platform, live_runs};
 use common::{sig_gate, smlp, to_f32, tuned, typed};
 use tessera_cuda_kernels as _;
 use tessera_gpukit::backend::Backend;
@@ -12,6 +12,7 @@ use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Compute, Device, Pins, Plan, Recipe, Scoped, Settings, Site, lower};
 use tessera_rocm_kernels as _;
+use tessera_rule_cases::testing::names;
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::{Bias, Gates, Route, route};
 use tessera_testkit::graphs::{GateDown, HcMix, HcPart, MlpPart, Narrow, NarrowEpi};
@@ -30,9 +31,7 @@ fn spec(width: u64, top_k: u64, bf16: bool, bias: Bias, gates: Gates) -> Route {
 }
 fn device(settings: &Settings, bf16: bool, compute: Compute) -> Device {
     let pins = match bf16 {
-        true => Pins::all(BF16_FORM)
-            .activations(BF16_FORM)
-            .outputs(BF16_FORM),
+        true => bf16_io(Pins::all(BF16_FORM)),
         false => Pins::default(),
     };
     Device::guess(settings).pinned(pins).with_compute(compute)
@@ -58,10 +57,8 @@ fn check(settings: &Settings, spec: &Route, compute: Compute, scores: &[f32], sh
     let rows = scores.len() / spec.width as usize;
     let input = tensor(spec.bf16, vec![rows, spec.width as usize], scores);
     let wide = Tensor::f32(input.shape.to_vec(), to_f32(&input));
-    let f32_spec = Route {
-        bf16: false,
-        ..spec.clone()
-    };
+    let mut f32_spec = spec.clone();
+    f32_spec.bf16 = false;
     let want = run(&route(&f32_spec), &[], 0, &[wide]).unwrap();
     let mut plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
     assert_eq!(plan.steps.len(), 1, "{spec:?}");
@@ -80,10 +77,8 @@ fn check(settings: &Settings, spec: &Route, compute: Compute, scores: &[f32], sh
     for i in 0..wg.len() {
         let (g, w) = (gg[i], wg[i]);
         assert!(g.is_nan() == w.is_nan(), "{spec:?} slot {i}: {g} vs {w}");
-        assert!(
-            w.is_nan() || (g - w).abs() < tol,
-            "{spec:?} slot {i}: {g} vs {w}"
-        );
+        let near = w.is_nan() || (g - w).abs() < tol;
+        assert!(near, "{spec:?} slot {i}: {g} vs {w}");
         // A slot of zero weight may name any id.
         assert!(w == 0.0 || gi[i] == wi[i], "{spec:?} slot {i}");
     }
@@ -101,14 +96,8 @@ fn negative_zero_gate() {
     for (w, trips) in [(896u64, 20.0), (1280, 80.0)] {
         let g = route(&spec(w, 16, false, Bias::None, Gates::Sum));
         let st = &lower(&g, 0, &[(Rows, 1)], &gdev).unwrap().steps[0];
-        assert_eq!(
-            (
-                st.rule,
-                st.kernel.needs().group_bytes,
-                st.kernel.load(0).unwrap().trips
-            ),
-            ("cuda_route", 3104, trips)
-        );
+        let got = st.kernel.load(0).unwrap().trips;
+        assert!(st.rule == "cuda_route" && st.kernel.needs().group_bytes == 3104 && got == trips);
     }
     for settings in live() {
         for bf16 in [false, true] {
@@ -118,10 +107,7 @@ fn negative_zero_gate() {
             let dev = device(&settings, bf16, Compute::Exact);
             let plan = lower(&route(&s), 0, &[(Rows, 1)], &dev).unwrap();
             let got = to_f32(&exec(plan, &[], &[tensor(bf16, vec![1, 256], &sc)], &settings)[0]);
-            assert_eq!(
-                [got[0].to_bits(), got[1].to_bits()],
-                [0x3f80_0000, 0x8000_0000]
-            );
+            assert_eq!(bits(&got[..2]), [0x3f80_0000, 0x8000_0000]);
         }
         let mut sc = vec![-33_554_432.0f32; 896];
         (sc[0], sc[1], sc[2]) = (16_777_216.0, 1.0, -16_777_214.0);
@@ -150,15 +136,8 @@ fn bf16_bias_tie() {
 #[test]
 fn special_rows() {
     for settings in live() {
-        for (w, bf16) in [
-            (128usize, false),
-            (512, false),
-            (576, false),
-            (896, false),
-            (896, true),
-            (1280, false),
-            (512, true),
-        ] {
+        let f32w = [128, 512, 576, 896, 1280].map(|w| (w, false));
+        for (w, bf16) in f32w.into_iter().chain([(896, true), (512, true)]) {
             let mut sc = vec![-8.0f32; 6 * w];
             (sc[3], sc[5]) = (0.0, 1.0);
             sc[w..2 * w].fill(f32::NEG_INFINITY);
@@ -213,15 +192,9 @@ mod gate_down {
     }
     fn live() -> Option<(Settings, Device)> {
         let mx = |d: Device| d.pinned(pins()).with_compute(Compute::Bf16);
-        let (settings, platform) = live_platform(Backend::Cuda, |s| {
-            lower(
-                &graph([256, 256], 64),
-                0,
-                &[(Rows, 8)],
-                &mx(Device::guess(s)),
-            )
-            .unwrap()
-        })?;
+        let g = graph([256, 256], 64);
+        let probe = |s: &Settings| lower(&g, 0, &[(Rows, 8)], &mx(Device::guess(s))).unwrap();
+        let (settings, platform) = live_platform(Backend::Cuda, probe)?;
         platform.mxfp8_tile()?;
         let dev = mx(Device::guess(&settings).on(platform));
         Some((settings, dev))
@@ -229,9 +202,7 @@ mod gate_down {
     /// An mxfp8 weight of `shape`, zero outside `set`.
     fn sparse(shape: [usize; 2], set: &[(usize, f32)]) -> Tensor {
         let mut raw = vec![0.0f32; shape[0] * shape[1]];
-        for &(at, val) in set {
-            raw[at] = val;
-        }
+        set.iter().for_each(|&(at, val)| raw[at] = val);
         let mx = named("mxfp8").expect("mxfp8 form");
         Tensor::f32(shape.to_vec(), mx.roundtrip(&raw))
     }
@@ -267,9 +238,7 @@ mod gate_down {
         let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
         assert!(fused(&plan));
         let got = out(plan.clone(), &w, &[a, b.clone()], &settings);
-        for (&g, &w) in got.iter().zip(want[0].floats().unwrap()) {
-            assert!(g.is_finite() && rel(g, w) < 1e-4, "{g:e} vs {w:e}");
-        }
+        assert_close(&got, want[0].floats().unwrap(), 1e-4, "extreme");
         let a = row(1, 128, 2.0f32.powi(70));
         let got = out(plan, &half(1.0), &[a, b], &settings);
         assert!(got.iter().all(|&g| g == 0.0));
@@ -284,9 +253,7 @@ mod gate_down {
         let big = 2.0f32.powi(20);
         let w_row = sparse([64, 512], &[(0, big), (1, -big)]);
         let mut cols = Vec::new();
-        for col in 1..64 {
-            cols.extend([(col * 512, big), (col * 512 + 1, -big)]);
-        }
+        (1..64).for_each(|col| cols.extend([(col * 512, big), (col * 512 + 1, -big)]));
         let w_ord = sparse([64, 512], &cols);
         cols.push((0, 2.0f32.powi(110)));
         let w_mix = sparse([64, 512], &cols);
@@ -310,9 +277,7 @@ mod gate_down {
                 assert!(rel(base[0], want[0].floats().unwrap()[0]) < 1e-4);
             }
             let mut tree = vec![2.0f32.powi(50); rows * 256];
-            for r in 0..rows {
-                tree[r * 256] = 2.0f32.powi(64).next_down();
-            }
+            (0..rows).for_each(|r| tree[r * 256] = 2.0f32.powi(64).next_down());
             let tree = Tensor::f32(vec![rows, 256], tree);
             let w_one = sparse([64, 512], &[(0, 1.0)]);
             let got = out(plan.clone(), &w_one, &[tree, zero], &settings);
@@ -351,9 +316,7 @@ mod gate_down {
     fn overflow_rows(rows: usize, width: usize, lanes: &[usize]) -> Tensor {
         let mut a = vec![0.0f32; rows * width];
         a[0] = 2.0f32.powi(64).next_down();
-        for &l in lanes {
-            a[l] = 1.25 * 2.0f32.powi(51);
-        }
+        lanes.iter().for_each(|&l| a[l] = 1.25 * 2.0f32.powi(51));
         Tensor::f32(vec![rows, width], a)
     }
     /// Fused and declined plans match the unfused plan.
@@ -363,9 +326,7 @@ mod gate_down {
             return;
         };
         let mut a = vec![0.0f32; 16 * 256];
-        for r in 0..16 {
-            (a[r * 256], a[r * 256 + 1]) = (1.0, 1.0 + 1.0 / 32.0);
-        }
+        (0..16).for_each(|r| (a[r * 256], a[r * 256 + 1]) = (1.0, 1.0 + 1.0 / 32.0));
         let ins = [Tensor::f32(vec![16, 256], a), row(16, 384, 0.0)];
         let w = sparse([64, 640], &[(0, 1.0), (1, -1.0)]);
         let unequal = graph([256, 384], 64);
@@ -383,10 +344,8 @@ mod gate_down {
         let ins = [overflow_rows(1, 2304, &lanes), row(1, 2304, 0.0)];
         let w = sparse([64, 4608], &[(0, 1.0)]);
         let warps1 = tuned(&dev, &["pair_rms_concat:warps=1"]);
-        let barred = dev
-            .clone()
-            .without("pair_lane_rms")
-            .without("pair_block_rms");
+        let barred = dev.clone().without("pair_lane_rms");
+        let barred = barred.without("pair_block_rms");
         let site = barred.clone().pinned(pins().site(Site::Norm, BF16_FORM));
         let narrow = graph([512, 512], 64);
         let lanes: Vec<usize> = [1usize, 2, 4, 8, 16].iter().map(|l| 128 + 4 * l).collect();
@@ -455,12 +414,8 @@ mod hc_mix {
             max_rows: 2048,
             inject_first: false,
         });
-        let banned = [
-            "cuda_hc_down_inject",
-            "cuda_hc_down_inject",
-            "cuda_hc_up_mix",
-        ];
-        for (which, rule) in banned.into_iter().enumerate() {
+        let inject = "cuda_hc_down_inject";
+        for (which, rule) in [inject, inject, "cuda_hc_up_mix"].into_iter().enumerate() {
             let plan = lower(&scoped(pre.clone(), which), 0, &[(Rows, 2048)], &dev).unwrap();
             assert!(plan.steps.iter().all(|s| s.rule != rule), "matmul {which}");
         }
@@ -497,11 +452,8 @@ mod wide_top_k {
             let sizes = [(Rows, rows as u64), (Context, width as u64)];
             let plan = lower(&g, 0, &sizes, &dev).unwrap();
             let got = exec(plan, &[], &inputs, &settings);
-            assert_eq!(
-                got[0].indices().unwrap(),
-                want[0].indices().unwrap(),
-                "rows={rows} {knob:?}"
-            );
+            let same = got[0].indices().unwrap() == want[0].indices().unwrap();
+            assert!(same, "rows={rows} {knob:?}");
         }
     }
 }
@@ -521,11 +473,7 @@ mod narrow {
     }
     fn plan(g: &tessera_graph::Graph, rows: usize, pins: Pins, s: &Settings) -> Plan {
         let plan = lower(g, 0, &[(Rows, rows as u64)], &Device::guess(s).pinned(pins)).unwrap();
-        assert!(
-            plan.steps
-                .iter()
-                .any(|st| st.kernel.name() == "cuda_mm_bf16_narrow")
-        );
+        assert!(names(&plan).contains(&"cuda_mm_bf16_narrow"));
         plan
     }
     fn bf16(v: f32) -> f32 {
@@ -544,22 +492,17 @@ mod narrow {
                 x[r * 64..r * 64 + 4].copy_from_slice(&[131072.0, 2.0f32.powi(-25), 1.0e38, -1.0]);
             }
             let mut w = vec![0.0f32; 4 * 64];
-            for i in [0, 1, 65, 128, 131, 194] {
-                w[i] = 1.0;
-            }
+            [0, 1, 65, 128, 131, 194]
+                .into_iter()
+                .for_each(|i| w[i] = 1.0);
             let (x, w) = (Tensor::f32(vec![rows, 64], x), Tensor::f32(vec![4, 64], w));
             let want = run(&g, std::slice::from_ref(&w), 0, std::slice::from_ref(&x)).unwrap();
             let got = exec(plan(&g, rows, Pins::all(BF16_FORM), &s), &[w], &[x], &s);
             let [g, w] = [&got[0], &want[0]].map(|t| bits(t.floats().unwrap()));
             assert_eq!(g, w, "rows={rows}");
         }
-        for epi in [
-            NarrowEpi::HcInject,
-            NarrowEpi::Sigmoid,
-            NarrowEpi::Silu,
-            NarrowEpi::Tanh,
-            NarrowEpi::Relu,
-        ] {
+        use NarrowEpi::{HcInject, Relu, Sigmoid, Silu, Tanh};
+        for epi in [HcInject, Sigmoid, Silu, Tanh, Relu] {
             let g = narrow(&spec(epi));
             let (mut x, mut w) = (vec![0.0f32; 4 * 64], vec![0.0f32; 4 * 64]);
             for i in 0..4 {
@@ -621,14 +564,12 @@ mod shared_mlp {
         ] {
             let form = named(form).expect("a weight form");
             let dev = Device::guess(&s).pinned(Pins::all(form));
-            for (part, residual) in [
-                (MlpPart::Swiglu, false),
-                (MlpPart::Down, false),
-                (MlpPart::Down, true),
-            ] {
+            use MlpPart::{Down, Swiglu};
+            for (part, residual) in [(Swiglu, false), (Down, false), (Down, true)] {
                 let g = smlp(part, 32, 2, residual);
                 let mut x = vec![0.0f32; 32];
-                (x[0], x[1]) = (f32::from_bits(x_bits), 1.0);
+                let one = if part == Swiglu { 1.0 } else { 0.0 };
+                (x[0], x[1]) = (f32::from_bits(x_bits), one);
                 let mut ins = vec![Tensor::f32(vec![1, 32], x)];
                 let mut ws = Vec::new();
                 if part == MlpPart::Swiglu {
@@ -636,10 +577,6 @@ mod shared_mlp {
                     (wg[0], wg[33], wu[1], wu[32]) = (w, 1.0, 1.0, w);
                     ws.extend([wg, wu]);
                 } else {
-                    ins[0] = Tensor::f32(
-                        vec![1, 32],
-                        [&[f32::from_bits(x_bits)], &[0.0f32; 31][..]].concat(),
-                    );
                     let mut wd = vec![0.0f32; 64];
                     (wd[0], wd[32]) = (w, -w);
                     ws.push(wd);
@@ -657,12 +594,7 @@ mod shared_mlp {
                 assert_eq!(plan.steps.len(), 1, "{part:?}");
                 let got = exec(plan, &ws, &ins, &s);
                 let (gf, wf) = (got[0].floats().unwrap(), want[0].floats().unwrap());
-                for (a, b) in gf.iter().zip(wf) {
-                    assert!(
-                        a.is_finite() && (a - b).abs() / b.abs().max(1.0) <= 1e-5,
-                        "{part:?} {a} vs {b}"
-                    );
-                }
+                assert_close(gf, wf, 1e-5, &format!("{part:?}"));
             }
         }
     }
@@ -697,10 +629,7 @@ mod norm_gate {
         let Some(s) = live_runs(Backend::Cuda) else {
             return;
         };
-        let pins = Pins::default()
-            .activations(BF16_FORM)
-            .outputs(BF16_FORM)
-            .pin("norm", F32_FORM);
+        let pins = bf16_io(Pins::default()).pin("norm", F32_FORM);
         let w: Vec<f32> = (0..128).map(|i| f32::from_bits(PROBES[i % 8])).collect();
         let got = go(&s, pins, 0.0, [w.clone(), vec![1.0; 128], vec![100.0; 128]]);
         for (g, w) in got.iter().zip(&w) {
@@ -731,10 +660,7 @@ mod norm_gate {
                 1e-6,
                 [vec![3e38; wl], vec![0.5; wl], z.clone()],
             );
-            assert!(
-                got.iter()
-                    .all(|v| v.is_finite() && (v - 1.5e38).abs() < 1.5e33)
-            );
+            assert_close(&got, &vec![1.5e38; wl], 1e-5, "huge weight");
             let (mut nan, mut inf) = (vec![1.0; wl], vec![1.0; wl]);
             (nan[wl - 7], inf[17]) = (f32::NAN, f32::INFINITY);
             let got = go(&s, pins.clone(), 1e-6, [vec![1.0; wl], nan, z.clone()]);
