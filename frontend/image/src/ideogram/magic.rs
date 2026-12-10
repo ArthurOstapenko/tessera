@@ -6,8 +6,8 @@ mod schema;
 pub(super) mod thumb;
 
 use image::ImageEncoder;
+use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
-use jpeg_encoder::{ChromaSubsamplingMethod, ColorType, Encoder, SamplingFactor};
 pub use remote::{HostedMagicPrompt, PRESETS, Preset, RemoteMagicPrompt};
 use schema::{CallKind, GuideCache};
 use serde_json::{Map, Value};
@@ -214,14 +214,16 @@ fn shrink_all(references: &[Vec<u8>], decoded: &[RgbImage]) -> Result<Shrunk, Er
     Ok((shrunk, sizes))
 }
 
-/// Pillow `save(format="JPEG", quality=90)`: baseline, 4:2:0 averaged chroma.
+/// Quality 90 like Pillow, but with 4:4:4 chroma, not 4:2:0.
 pub(crate) fn encode_jpeg(im: &RgbImage) -> Result<Vec<u8>, Error> {
-    let (width, height) = (u16::try_from(im.width)?, u16::try_from(im.height)?);
     let mut out = Vec::new();
-    let mut enc = Encoder::new(&mut out, REFERENCE_JPEG_QUALITY);
-    enc.set_sampling_factor(SamplingFactor::R_4_2_0);
-    enc.set_chroma_subsampling_method(ChromaSubsamplingMethod::Average);
-    enc.encode(&im.pixels, width, height, ColorType::Rgb)
+    JpegEncoder::new_with_quality(&mut out, REFERENCE_JPEG_QUALITY)
+        .write_image(
+            &im.pixels,
+            im.width as u32,
+            im.height as u32,
+            image::ExtendedColorType::Rgb8,
+        )
         .map_err(|e| format!("jpeg encode failed: {e}"))?;
     Ok(out)
 }

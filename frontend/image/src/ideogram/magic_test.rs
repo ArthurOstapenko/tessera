@@ -77,8 +77,8 @@ fn jpeg_layout(jpeg: &[u8]) -> (Vec<u8>, u8) {
 #[test]
 fn reference_jpeg_layout() {
     let jpeg = encode_jpeg(&synthetic_rgb(70, 10, 3)).unwrap();
-    // 4:2:0 luma and chroma factors, and the quality 90 quantizer.
-    assert_eq!(jpeg_layout(&jpeg), (vec![0x22, 0x11, 0x11], 3));
+    // 4:4:4 sampling factors, and the quality 90 quantizer.
+    assert_eq!(jpeg_layout(&jpeg), (vec![0x11, 0x11, 0x11], 3));
     let back = decode_image(&jpeg).unwrap();
     assert_eq!((back.width, back.height), (70, 10));
 }
