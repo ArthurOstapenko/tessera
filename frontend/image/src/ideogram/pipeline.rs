@@ -58,6 +58,8 @@ pub struct IdeogramOptions {
     pub magic_prefix_cache: bool,
     /// FP8 attention in the DiT: faster, with more drift.
     pub fp8_attention: bool,
+    /// INT8 QK and FP8 PV attention in the DiT.
+    pub sage_attention: bool,
     pub snapback: bool,
     pub verify_caption: bool,
     pub hive: HiveKeys,
@@ -84,6 +86,7 @@ impl Default for IdeogramOptions {
             magic_grammar: true,
             magic_prefix_cache: false,
             fp8_attention: false,
+            sage_attention: false,
             snapback: true,
             verify_caption: true,
             hive: HiveKeys::default(),
@@ -241,6 +244,9 @@ impl Ideogram46 {
         } else {
             // BF16 attention output takes the plain prep for `o`.
             s_recipe.favor = Some("cuda_mm_mxfp8_ws_o".into());
+        }
+        if self.opts.sage_attention {
+            s_recipe.shape.set("flash_sage_d256:enable", 1)?;
         }
         let s_cnt = t.step.graph.weights.len() as u32;
         let mut step_m = Model::open(t.step.graph, &s_recipe, &self.settings)?;
