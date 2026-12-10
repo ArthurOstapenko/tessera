@@ -263,10 +263,8 @@ fn mla_attend_knobs() {
     }
     let db = draft_out(&ring_tree(&g, &base, 1), check_mla);
     let dt = draft_out(&ring_tree(&g, &tuned, 1), check_mla);
-    assert_eq!(
-        (db.len(), dt.len(), dt[0].kernel.sizes().last()),
-        (2, 2, Some(&2))
-    );
+    let got = (db.len(), dt.len(), dt[0].kernel.sizes().last().copied());
+    assert_eq!(got, (2, 2, Some(2)));
     assert_ne!(db[0].kernel.identity(), dt[0].kernel.identity());
     assert!(draft_cuda_text(&dt[0]).contains("#define MLA_MIN_BLOCKS 4"));
     assert_eq!(dt[1].kernel.needs().group_threads, 128);
@@ -416,10 +414,8 @@ GQA_DEF(tessera_gqa_attend_fp8,|GQA_DEF(tessera_gqa_attend_bf16,|GQA_DEF(tessera
     }
     let flat64 = super::mla64_source();
     for e in ["fp8,", "bf16,", "f32,", "int4,"] {
-        assert!(
-            flat64.contains(&format!("MLA64_DEF(tessera_mla_attend_64_{e}")),
-            "missing {e}"
-        );
+        let def = format!("MLA64_DEF(tessera_mla_attend_64_{e}");
+        assert!(flat64.contains(&def), "missing {e}");
     }
     assert!(flat64.contains("MLA64_FP8_MX8_DEF(tessera_mla_attend_64_fp8_v512,"));
     assert!(flat64.contains("MLA64_FP8_MX8_DEF(tessera_mla_attend_64_nope_fp8_v512,"));
@@ -494,10 +490,8 @@ fn double_rows_in(g: &mut Graph) {
 fn check_stage_knobs() {
     use super::stage_test::{cuda_dev, paged_tree, sparse_mla};
     assert!(tessera_lower::knob_faults().is_empty());
-    assert_eq!(
-        tessera_registry::module::bare_bounds(super::stage::STAGE_KERNEL, Backend::Cuda),
-        0
-    );
+    let bare = tessera_registry::module::bare_bounds(super::stage::STAGE_KERNEL, Backend::Cuda);
+    assert_eq!(bare, 0);
     let (sg, sdev) = (sparse_mla(64, 2048), cuda_dev());
     let has6 = |d: &[Draft]| draft_cuda_text(&d[0]).starts_with("#define MLA_STAGE_MIN_BLOCKS 6\n");
     for (rule, check) in [
@@ -520,10 +514,8 @@ fn check_stage_knobs() {
     for (sc, hit) in [(16, true), (32, false)] {
         let s = format!("fast_mla_attend_64:host_stage_min_blocks=6,rows={sc}..{sc}");
         let d = with_knob(sdev.clone(), &s);
-        assert_eq!(
-            has6(&draft_out(&paged_tree(&sg2, &d, 16), check_mla64)),
-            hit
-        );
+        let out = draft_out(&paged_tree(&sg2, &d, 16), check_mla64);
+        assert_eq!(has6(&out), hit);
     }
 }
 
@@ -582,10 +574,8 @@ fn sm121_mla_wave_splits() {
     let gs = [1, 2, 4, 8, 16, 32, 48, 64, 128, 256, 2, 4];
     let ws = [24, 16, 12, 12, 6, 3, 2, 3, 3, 1, 24, 24];
     for i in 0..gs.len() {
-        assert_eq!(
-            tune::wave_splits(gs[i], if i < 10 { 2048 } else { 8192 }, 96, 24, 128),
-            ws[i]
-        );
+        let ctx = if i < 10 { 2048 } else { 8192 };
+        assert_eq!(tune::wave_splits(gs[i], ctx, 96, 24, 128), ws[i]);
     }
 }
 
@@ -598,10 +588,8 @@ fn sm121_indexer_qt_plan() {
         d
     };
     let chk = |a: &str, f: &'static dyn Load, want: &str| {
-        assert_eq!(
-            entry_of(&ring_tree(&g, &dev_for(a, f), 1), check_indexer),
-            want
-        );
+        let got = entry_of(&ring_tree(&g, &dev_for(a, f), 1), check_indexer);
+        assert_eq!(got, want);
     };
     chk("sm_121", BF16_FORM, "tessera_indexer_qt_bf16");
     chk("sm_121", FP8_FORM, "tessera_indexer_mx8");
