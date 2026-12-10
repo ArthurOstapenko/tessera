@@ -930,7 +930,7 @@ fn generation_stops(dir: &Path, overrides: &Overrides) -> Result<Vec<u32>, Failu
 }
 
 /// The graph and weights with `dir`'s tokenizer, template, stops.
-fn dressed(
+pub fn dressed(
     dir: &Path,
     (graph, weights, pins): arch::Built,
     config: Option<String>,

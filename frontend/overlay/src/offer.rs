@@ -1,6 +1,7 @@
 //! Checkpoint `Offer` wrapper that merges float overlays on read.
 
 use crate::flux2::flux2_targets;
+use crate::ideogram46::ideogram46_targets;
 use crate::merge::{SliceOp, merge_floats, merge_packed};
 use crate::spec::glob_match;
 use crate::{Apply, Failure, OverlayFile, OverlaySpec, Term, fit_term, load_terms};
@@ -24,6 +25,15 @@ fn resolve_target(stem: &str, base_shapes: &HashMap<String, Vec<usize>>) -> Vec<
     let with_model = format!("model.{direct}");
     if base_shapes.contains_key(&with_model) {
         return vec![(with_model, SliceOp::Full)];
+    }
+    if let Some(bare) = direct.strip_prefix("model.")
+        && base_shapes.contains_key(bare)
+    {
+        return vec![(bare.to_string(), SliceOp::Full)];
+    }
+    let ideogram = ideogram46_targets(stem, base_shapes);
+    if !ideogram.is_empty() {
+        return ideogram;
     }
     flux2_targets(stem)
 }
@@ -171,7 +181,7 @@ impl Offer for OverlayOffer {
         if !self.terms.contains_key(name) {
             return self.base.packed_share(name, rows);
         }
-        self.packed(name)
+        self.packed_rows(name, rows)
     }
 
     fn packed_axis(
@@ -183,7 +193,12 @@ impl Offer for OverlayOffer {
         if !self.terms.contains_key(name) {
             return self.base.packed_axis(name, axis, range);
         }
-        self.packed(name)
+        if axis == 0 {
+            return self.packed_rows(name, range);
+        }
+        Err(CpError::Format(format!(
+            "{name}: axis-{axis} sharding unsupported on overlaid tensor"
+        )))
     }
 
     fn packed_axes(
@@ -195,7 +210,9 @@ impl Offer for OverlayOffer {
         if !self.terms.contains_key(name) {
             return self.base.packed_axes(name, axis0, inner);
         }
-        self.packed(name)
+        Err(CpError::Format(format!(
+            "{name}: multi-axis sharding unsupported on overlaid tensor"
+        )))
     }
 
     fn origin(&self) -> Option<String> {
@@ -207,6 +224,10 @@ impl Offer for OverlayOffer {
     }
 
     fn max_readers(&self) -> usize {
-        self.base.max_readers()
+        if self.terms.is_empty() {
+            self.base.max_readers()
+        } else {
+            1
+        }
     }
 }

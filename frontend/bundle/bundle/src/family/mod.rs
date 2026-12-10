@@ -3,12 +3,13 @@
 pub(crate) mod audio_codec;
 pub mod encoder;
 pub mod flux2;
+pub mod ideogram46;
 pub mod modded_dac;
 pub mod nemotron_asr_stream;
 pub mod nemotron_diar;
 pub mod nemotron_parse;
 pub mod qwen3_tts_codec;
-pub(crate) mod qwen3_vl;
+pub mod qwen3_vl;
 pub mod silero_vad;
 #[cfg(test)]
 mod silero_vad_test;

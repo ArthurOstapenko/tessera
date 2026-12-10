@@ -5,11 +5,12 @@ use tessera_engine::{Bf16, F16, Tensor, Weight, WeightShare};
 
 type Failure = Box<dyn Error + Send + Sync>;
 
-/// Row remapping when an overlay maps onto a split target.
+/// Row remapping for split or fused overlay targets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SliceOp {
     Full,
     Third(usize),
+    IntoThird(usize),
     SwapHalves,
 }
 
@@ -90,6 +91,7 @@ pub(crate) fn source_row(op: SliceOp, row: usize, out_rows: usize) -> usize {
     match op {
         SliceOp::Full => row,
         SliceOp::Third(part) => part * out_rows + row,
+        SliceOp::IntoThird(part) => row - part * (out_rows / 3),
         SliceOp::SwapHalves => {
             let half = out_rows / 2;
             if row < half { row + half } else { row - half }
@@ -107,6 +109,27 @@ fn add_lowrank(
     lr: &LowRankData,
 ) {
     let (a, b, rank, scale, op) = (&lr.a, &lr.b, lr.rank, lr.scale, lr.op);
+    if let SliceOp::IntoThird(part) = op {
+        let third = out_rows / 3;
+        let lo = part * third;
+        let hi = lo + third;
+        for i in 0..rows {
+            let r = row_base + i;
+            if r < lo || r >= hi {
+                continue;
+            }
+            let dst = &mut tile[i * in_cols..(i + 1) * in_cols];
+            let b_off = (r - lo) * rank;
+            for k in 0..rank {
+                let s = b[b_off + k] * scale;
+                let a_row = &a[k * in_cols..(k + 1) * in_cols];
+                for c in 0..in_cols {
+                    dst[c] += s * a_row[c];
+                }
+            }
+        }
+        return;
+    }
     if rows == 4 {
         let [b0, b1, b2, b3] = [
             source_row(op, row_base, out_rows) * rank,
@@ -117,21 +140,72 @@ fn add_lowrank(
         let (r01, r23) = tile.split_at_mut(2 * in_cols);
         let (r0, r1) = r01.split_at_mut(in_cols);
         let (r2, r3) = r23.split_at_mut(in_cols);
-        for k in 0..rank {
-            let [s0, s1, s2, s3] = [
-                b[b0 + k] * scale,
-                b[b1 + k] * scale,
-                b[b2 + k] * scale,
-                b[b3 + k] * scale,
-            ];
-            let a_row = &a[k * in_cols..(k + 1) * in_cols];
-            for c in 0..in_cols {
-                let av = a_row[c];
-                r0[c] += s0 * av;
-                r1[c] += s1 * av;
-                r2[c] += s2 * av;
-                r3[c] += s3 * av;
+        // 4 KiB L1 column tile with 4-way K unroll.
+        const CB: usize = 256;
+        let mut c0 = 0;
+        while c0 < in_cols {
+            let len = (in_cols - c0).min(CB);
+            let t0 = &mut r0[c0..c0 + len];
+            let t1 = &mut r1[c0..c0 + len];
+            let t2 = &mut r2[c0..c0 + len];
+            let t3 = &mut r3[c0..c0 + len];
+            let mut k = 0;
+            while k + 4 <= rank {
+                let (s00, s01, s02, s03) = (
+                    b[b0 + k] * scale,
+                    b[b0 + k + 1] * scale,
+                    b[b0 + k + 2] * scale,
+                    b[b0 + k + 3] * scale,
+                );
+                let (s10, s11, s12, s13) = (
+                    b[b1 + k] * scale,
+                    b[b1 + k + 1] * scale,
+                    b[b1 + k + 2] * scale,
+                    b[b1 + k + 3] * scale,
+                );
+                let (s20, s21, s22, s23) = (
+                    b[b2 + k] * scale,
+                    b[b2 + k + 1] * scale,
+                    b[b2 + k + 2] * scale,
+                    b[b2 + k + 3] * scale,
+                );
+                let (s30, s31, s32, s33) = (
+                    b[b3 + k] * scale,
+                    b[b3 + k + 1] * scale,
+                    b[b3 + k + 2] * scale,
+                    b[b3 + k + 3] * scale,
+                );
+                let a0 = &a[k * in_cols + c0..k * in_cols + c0 + len];
+                let a1 = &a[(k + 1) * in_cols + c0..(k + 1) * in_cols + c0 + len];
+                let a2 = &a[(k + 2) * in_cols + c0..(k + 2) * in_cols + c0 + len];
+                let a3 = &a[(k + 3) * in_cols + c0..(k + 3) * in_cols + c0 + len];
+                for j in 0..len {
+                    let (v0, v1, v2, v3) = (a0[j], a1[j], a2[j], a3[j]);
+                    t0[j] += (s00 * v0 + s01 * v1) + (s02 * v2 + s03 * v3);
+                    t1[j] += (s10 * v0 + s11 * v1) + (s12 * v2 + s13 * v3);
+                    t2[j] += (s20 * v0 + s21 * v1) + (s22 * v2 + s23 * v3);
+                    t3[j] += (s30 * v0 + s31 * v1) + (s32 * v2 + s33 * v3);
+                }
+                k += 4;
             }
+            while k < rank {
+                let [s0, s1, s2, s3] = [
+                    b[b0 + k] * scale,
+                    b[b1 + k] * scale,
+                    b[b2 + k] * scale,
+                    b[b3 + k] * scale,
+                ];
+                let a_row = &a[k * in_cols + c0..k * in_cols + c0 + len];
+                for j in 0..len {
+                    let av = a_row[j];
+                    t0[j] += s0 * av;
+                    t1[j] += s1 * av;
+                    t2[j] += s2 * av;
+                    t3[j] += s3 * av;
+                }
+                k += 1;
+            }
+            c0 += len;
         }
         return;
     }
@@ -205,10 +279,32 @@ fn apply_strip(
     }
 }
 
+static ACTIVE_MERGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct MergeSlot;
+
+impl MergeSlot {
+    fn enter() -> Self {
+        ACTIVE_MERGES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for MergeSlot {
+    fn drop(&mut self) {
+        ACTIVE_MERGES.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
 fn worker_count(out_rows: usize) -> usize {
-    std::thread::available_parallelism()
+    let active = ACTIVE_MERGES
+        .load(std::sync::atomic::Ordering::Acquire)
+        .max(1);
+    let budget = std::thread::available_parallelism()
         .map_or(1, usize::from)
-        .min(out_rows.div_ceil(16).max(1))
+        .div_ceil(active)
+        .max(1);
+    budget.min(out_rows.div_ceil(16).max(1))
 }
 
 /// Computes `Q^T W` across row chunks in parallel.
@@ -364,6 +460,7 @@ fn merge_2d<T: Send + Sync>(
     widen: impl Fn(&[T], &mut [f32]) + Sync,
     run_strip: impl Fn(&mut [T], usize, usize, usize, usize, &[LoadedTerm]) + Sync,
 ) {
+    let _slot = MergeSlot::enter();
     let mut start = 0;
     for (idx, term) in terms.iter().enumerate() {
         if let LoadedTerm::Spectral {

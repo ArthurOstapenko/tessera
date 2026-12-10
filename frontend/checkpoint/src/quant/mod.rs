@@ -5,8 +5,11 @@ mod pair;
 mod quant_test;
 
 use crate::file::{Error, File, Shards};
-use crate::offer::{Offer, Slice, Stored, narrow};
-use pair::{RawIndex, add_split, bare_expert, match_pair};
+use crate::offer::{Offer, Slice, Stored};
+use pair::{
+    FP4_MAP, NF4_MAP, RawIndex, add_split, bare_expert, decode_fp8_row, decode_nf4_row,
+    encode_fp8_bf16_row, encode_nf4_bf16_row, match_pair,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
@@ -29,24 +32,6 @@ const AUX_SUFFIXES: [&str; 6] = [
 /// Precomputed f32 table for every OCP E4M3 byte value.
 static E4M3_LUT: LazyLock<[f32; 256]> =
     LazyLock::new(|| std::array::from_fn(|b| f32::from(E4M3(b as u8))));
-
-/// Decodes one FP8 row into f32 using block scales.
-fn decode_fp8_row(lut: &[f32; 256], codes: &[u8], scales: &[f32], bk: usize, dst: &mut [f32]) {
-    for ((out_blk, code_blk), &scale) in dst.chunks_mut(bk).zip(codes.chunks(bk)).zip(scales) {
-        for (o, &c) in out_blk.iter_mut().zip(code_blk) {
-            *o = lut[usize::from(c)] * scale;
-        }
-    }
-}
-
-/// Encodes one FP8 row to BF16 using block scales.
-fn encode_fp8_bf16_row(lut: &[f32; 256], codes: &[u8], scales: &[f32], bk: usize, dst: &mut [u8]) {
-    for ((out_blk, code_blk), &scale) in dst.chunks_mut(bk * 2).zip(codes.chunks(bk)).zip(scales) {
-        for (pair, &c) in out_blk.as_chunks_mut::<2>().0.iter_mut().zip(code_blk) {
-            *pair = narrow(&(lut[usize::from(c)] * scale));
-        }
-    }
-}
 
 /// Runs `work` over contiguous row strips, in parallel when large.
 fn for_row_strips<T: Send>(
@@ -87,6 +72,8 @@ pub(crate) enum Scheme {
     MxFp4,
     /// NVFP4: E2M1 nibbles with per-16 E4M3 and global scales.
     NvFp4,
+    /// Bitsandbytes 4-bit NF4/FP4 with blockwise absmax.
+    Bnb,
     /// Mixed per-tensor quantization such as `compressed-tensors` or `modelopt`.
     Mixed,
 }
@@ -107,11 +94,25 @@ impl Scheme {
     /// Parses `quantization_config` from a Hugging Face `config.json` string.
     pub fn parse(config_json: &str) -> Option<Self> {
         let root: serde_json::Value = serde_json::from_str(config_json).ok()?;
+        if root
+            .get("ideogram_fp8_weight_only")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        {
+            return Some(Self::Fp8 { block: None });
+        }
         let qcfg = root.get("quantization_config").or_else(|| {
             root.get("text_config")
                 .and_then(|t| t.get("quantization_config"))
         })?;
         let obj = qcfg.as_object()?;
+        if obj
+            .get("ideogram_fp8_weight_only")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        {
+            return Some(Self::Fp8 { block: None });
+        }
         let method = obj.get("quant_method")?.as_str()?.to_ascii_lowercase();
         match method.as_str() {
             "fp8" => Some(Self::Fp8 {
@@ -120,6 +121,7 @@ impl Scheme {
             "mxfp8" => Some(Self::MxFp8),
             "mxfp4" => Some(Self::MxFp4),
             "nvfp4" => Some(Self::NvFp4),
+            "bitsandbytes" => Some(Self::Bnb),
             "modelopt" => Some(parse_algo(obj)),
             "compressed-tensors" => Some(Self::Mixed),
             _ => None,
@@ -155,6 +157,10 @@ impl Scheme {
         matches!(self, Self::NvFp4 | Self::Mixed)
     }
 
+    pub(crate) fn allows_nf4(&self) -> bool {
+        matches!(self, Self::Bnb | Self::Mixed)
+    }
+
     pub(crate) fn fp8_block(&self) -> Option<[usize; 2]> {
         match *self {
             Self::Fp8 { block } => block,
@@ -181,6 +187,15 @@ pub(crate) enum Split {
     Second,
 }
 
+/// Double-quantized bitsandbytes absmax metadata.
+#[derive(Clone)]
+pub(crate) struct NestedAbsmax {
+    pub absmax: String,
+    pub quant_map: String,
+    pub blocksize: usize,
+    pub offset: f32,
+}
+
 /// How one logical quantized or split weight is assembled.
 #[derive(Clone)]
 pub(crate) enum Recipe {
@@ -205,6 +220,17 @@ pub(crate) enum Recipe {
         per_outer: bool,
         split: Split,
     },
+    /// Bitsandbytes 4-bit NF4/FP4 packed nibbles with per-block absmax.
+    Nf4 {
+        shape: Vec<usize>,
+        codes: String,
+        absmax: String,
+        quant_map: Option<String>,
+        is_fp4: bool,
+        blocksize: usize,
+        nested: Option<NestedAbsmax>,
+        split: Split,
+    },
     /// Plain float tensor aliased or split from fused `gate_up_proj`.
     Plain {
         shape: Vec<usize>,
@@ -219,6 +245,7 @@ impl Recipe {
         match self {
             Recipe::Block { shape, .. }
             | Recipe::Fp8 { shape, .. }
+            | Recipe::Nf4 { shape, .. }
             | Recipe::Plain { shape, .. } => shape,
         }
     }
@@ -226,7 +253,7 @@ impl Recipe {
     pub(crate) fn stored(&self) -> Stored {
         match self {
             Recipe::Block { form, .. } => Stored::Form(*form),
-            Recipe::Fp8 { .. } => Stored::BF16,
+            Recipe::Fp8 { .. } | Recipe::Nf4 { .. } => Stored::BF16,
             Recipe::Plain { stored, .. } => *stored,
         }
     }
@@ -240,6 +267,11 @@ impl Recipe {
                 ..
             }
             | Recipe::Fp8 {
+                shape: s,
+                split: sp,
+                ..
+            }
+            | Recipe::Nf4 {
                 shape: s,
                 split: sp,
                 ..
@@ -659,14 +691,132 @@ impl Quant {
         Ok((*stored, out))
     }
 
+    fn read_nf4_absmax(
+        &self,
+        absmax: &str,
+        nested: Option<&NestedAbsmax>,
+    ) -> Result<Vec<f32>, Error> {
+        let Some(n) = nested else {
+            return self.shards.floats(absmax);
+        };
+        let q_bytes = self.shards.bytes_at(absmax, 0, None)?;
+        let n_abs = self.shards.floats(&n.absmax)?;
+        let n_map = self.shards.floats(&n.quant_map)?;
+        if n_map.len() < 256 {
+            return Err(Error::Format(format!(
+                "{}: nested_quant_map has {} entries, need 256",
+                n.quant_map,
+                n_map.len()
+            )));
+        }
+        let mut out = Vec::with_capacity(q_bytes.len());
+        for (i, &code) in q_bytes.iter().enumerate() {
+            let blk = i / n.blocksize;
+            let scale = *n_abs.get(blk).ok_or_else(|| {
+                Error::Format(format!("{}: missing nested absmax block {blk}", n.absmax))
+            })?;
+            out.push(n_map[usize::from(code)] * scale + n.offset);
+        }
+        Ok(out)
+    }
+
+    fn map_nf4_rows<T: Copy + Default + Send>(
+        &self,
+        recipe: &Recipe,
+        rows: Option<(usize, usize)>,
+        elem_stride: usize,
+        row_fn: impl Fn(&[f32; 16], &[u8], &[f32], usize, usize, usize, &mut [T]) + Sync,
+    ) -> Result<Vec<T>, Error> {
+        let Recipe::Nf4 {
+            shape,
+            codes,
+            absmax,
+            quant_map,
+            is_fp4,
+            blocksize,
+            nested,
+            split,
+        } = recipe
+        else {
+            unreachable!("checked nf4 recipe");
+        };
+        let dim0 = *shape.first().unwrap_or(&0);
+        let (first, count) = row_range(codes, dim0, rows)?;
+        let [mat_rows, inp] = match *shape.as_slice() {
+            [r, c] => [r, c],
+            _ => return Err(Error::Format(format!("{codes}: unsupported NF4 rank"))),
+        };
+        if count == 0 || mat_rows == 0 || inp == 0 {
+            return Ok(Vec::new());
+        }
+        let row_base = if *split == Split::Second { mat_rows } else { 0 };
+        let map = match quant_map {
+            Some(name) => {
+                let vals = self.shards.floats(name)?;
+                let arr: [f32; 16] = vals
+                    .try_into()
+                    .map_err(|_| Error::Format(format!("{name}: quant_map must have 16 floats")))?;
+                arr
+            }
+            None => {
+                if *is_fp4 {
+                    FP4_MAP
+                } else {
+                    NF4_MAP
+                }
+            }
+        };
+        let absmax_vals = self.read_nf4_absmax(absmax, nested.as_ref())?;
+        let need_abs = (row_base + first + count) * inp;
+        if need_abs > 0 && absmax_vals.len() <= (need_abs - 1) / *blocksize {
+            return Err(Error::Format(format!(
+                "{absmax}: absmax shorter than tensor"
+            )));
+        }
+        let elem_start = (row_base + first) * inp;
+        let elem_end = elem_start + count * inp;
+        let byte_start = elem_start / 2;
+        let byte_end = elem_end.div_ceil(2);
+        let code_raw = self.shards.bytes_at(
+            codes,
+            byte_start as u64,
+            Some((byte_end - byte_start) as u64),
+        )?;
+        let base_nib = byte_start * 2;
+        let bs = *blocksize;
+        let row_len = inp * elem_stride;
+        let mut out = vec![T::default(); count * row_len];
+        for_row_strips(&mut out, row_len, count, |start, chunk| {
+            for (dr, dst_row) in chunk.chunks_exact_mut(row_len).enumerate() {
+                let r = start + dr;
+                let e0 = elem_start + r * inp;
+                row_fn(
+                    &map,
+                    &code_raw,
+                    &absmax_vals,
+                    e0 - base_nib,
+                    e0,
+                    bs,
+                    dst_row,
+                );
+            }
+        });
+        Ok(out)
+    }
+
     fn decode_fp8(&self, recipe: &Recipe, rows: Option<(usize, usize)>) -> Result<Vec<f32>, Error> {
         self.map_fp8_rows(recipe, rows, 1, decode_fp8_row)
+    }
+
+    fn decode_nf4(&self, recipe: &Recipe, rows: Option<(usize, usize)>) -> Result<Vec<f32>, Error> {
+        self.map_nf4_rows(recipe, rows, 1, decode_nf4_row)
     }
 
     fn assemble(&self, recipe: &Recipe, rows: Option<(usize, usize)>) -> Result<Vec<u8>, Error> {
         match recipe {
             Recipe::Block { .. } => self.assemble_block(recipe, rows),
             Recipe::Fp8 { .. } => self.map_fp8_rows(recipe, rows, 2, encode_fp8_bf16_row),
+            Recipe::Nf4 { .. } => self.map_nf4_rows(recipe, rows, 2, encode_nf4_bf16_row),
             Recipe::Plain { weight, .. } => {
                 let (stored, bytes) = self.read_plain(recipe, rows)?;
                 if stored == Stored::F32 {
@@ -690,6 +840,7 @@ impl Offer for Quant {
         match recipe {
             Recipe::Block { form, .. } => Ok(form.unpack_all(&self.assemble_block(recipe, None)?)),
             Recipe::Fp8 { .. } => self.decode_fp8(recipe, None),
+            Recipe::Nf4 { .. } => self.decode_nf4(recipe, None),
             Recipe::Plain { .. } => {
                 let (stored, raw) = self.read_plain(recipe, None)?;
                 Ok(if stored == Stored::F32 {
@@ -716,10 +867,14 @@ impl Offer for Quant {
     }
 
     fn float_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<f32>, Error> {
-        if self.recipes.contains_key(name) {
-            return Err(Error::DType(format!("{name} cannot be read in float rows")));
+        let Some(recipe) = self.recipes.get(name) else {
+            return self.shards.float_rows(name, rows);
+        };
+        match recipe {
+            Recipe::Fp8 { .. } => self.decode_fp8(recipe, Some(rows)),
+            Recipe::Nf4 { .. } => self.decode_nf4(recipe, Some(rows)),
+            _ => Err(Error::DType(format!("{name} cannot be read in float rows"))),
         }
-        self.shards.float_rows(name, rows)
     }
 
     fn packed(&self, name: &str) -> Result<Vec<u8>, Error> {

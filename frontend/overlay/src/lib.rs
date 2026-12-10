@@ -1,6 +1,7 @@
 //! Generic weight overlays: LoRA, spectral edits, deltas and replacements.
 
 mod flux2;
+mod ideogram46;
 pub mod merge;
 mod offer;
 #[cfg(test)]
@@ -228,9 +229,16 @@ impl ExtraWeight {
             } => {
                 let b = files[*file].floats(name)?;
                 let mut out = vec![0.0f32; out_rows * rank];
-                for r in 0..*out_rows {
-                    let sr = source_row(*op, r, *out_rows);
-                    out[r * rank..(r + 1) * rank].copy_from_slice(&b[sr * rank..(sr + 1) * rank]);
+                if let SliceOp::IntoThird(part) = *op {
+                    let third = out_rows / 3;
+                    let dst = &mut out[part * third * rank..(part + 1) * third * rank];
+                    dst.copy_from_slice(&b[..third * rank]);
+                } else {
+                    for r in 0..*out_rows {
+                        let sr = source_row(*op, r, *out_rows);
+                        out[r * rank..(r + 1) * rank]
+                            .copy_from_slice(&b[sr * rank..(sr + 1) * rank]);
+                    }
                 }
                 Ok((vec![*out_rows, *rank], out))
             }
@@ -529,6 +537,7 @@ pub(crate) fn fit_term(
             let ok = match op {
                 SliceOp::Full => *out_dim == out_rows,
                 SliceOp::Third(_) => *out_dim == out_rows * 3,
+                SliceOp::IntoThird(_) => out_rows.is_multiple_of(3) && *out_dim == out_rows / 3,
                 SliceOp::SwapHalves => *out_dim == out_rows && out_rows.is_multiple_of(2),
             };
             if !ok {

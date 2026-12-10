@@ -1,6 +1,6 @@
 //! Tensor-pairing and virtual split matching for `Quant`.
 
-use super::{Recipe, Scheme, Split};
+use super::{NestedAbsmax, Recipe, Scheme, Split};
 use crate::file::Shards;
 use crate::offer::Slice;
 use std::collections::{HashMap, HashSet};
@@ -253,6 +253,89 @@ fn gguf_split_pair(
     Some((stem.to_string(), recipe, used))
 }
 
+/// Bitsandbytes 4-bit NF4/FP4 packed weight with `quant_state` sidecars.
+fn nf4_pair(
+    idx: &RawIndex<'_>,
+    raw_name: &str,
+    scheme: &Scheme,
+) -> Option<(String, Recipe, Vec<String>)> {
+    if !scheme.allows_nf4() || idx.dtype(raw_name) != Some("U8") {
+        return None;
+    }
+    let qstate = [
+        format!("{raw_name}.quant_state.bitsandbytes__nf4"),
+        format!("{raw_name}.quant_state.bitsandbytes__fp4"),
+    ]
+    .into_iter()
+    .find(|n| idx.has(n))?;
+    let absmax = format!("{raw_name}.absmax");
+    let abs_dt = idx.dtype(&absmax)?;
+    let raw_bytes = idx.shards.bytes_at(&qstate, 0, None).ok()?;
+    let state: serde_json::Value = serde_json::from_slice(&raw_bytes).ok()?;
+    let blocksize = state.get("blocksize")?.as_u64()? as usize;
+    let shape: Vec<usize> = state
+        .get("shape")?
+        .as_array()?
+        .iter()
+        .map(|v| v.as_u64().map(|n| n as usize))
+        .collect::<Option<Vec<_>>>()?;
+    let elems: usize = shape.iter().product();
+    if blocksize == 0 || shape.len() != 2 || elems == 0 {
+        return None;
+    }
+    let raw_len: usize = idx.shape(raw_name)?.iter().product();
+    if raw_len != elems.div_ceil(2) {
+        return None;
+    }
+    let is_fp4 = qstate.ends_with("__fp4");
+    let mut used = vec![raw_name.to_string(), absmax.clone(), qstate];
+    let qmap_name = format!("{raw_name}.quant_map");
+    let quant_map = idx.has(&qmap_name).then(|| {
+        used.push(qmap_name.clone());
+        qmap_name
+    });
+    let nested = if is_float_dtype(abs_dt) {
+        None
+    } else if abs_dt == "U8" {
+        let n_abs = format!("{raw_name}.nested_absmax");
+        let n_map = format!("{raw_name}.nested_quant_map");
+        if !idx.dtype(&n_abs).is_some_and(is_float_dtype)
+            || !idx.dtype(&n_map).is_some_and(is_float_dtype)
+        {
+            return None;
+        }
+        let nested_bs = state.get("nested_blocksize")?.as_u64()? as usize;
+        let offset = state
+            .get("nested_offset")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as f32;
+        if nested_bs == 0 {
+            return None;
+        }
+        used.push(n_abs.clone());
+        used.push(n_map.clone());
+        Some(NestedAbsmax {
+            absmax: n_abs,
+            quant_map: n_map,
+            blocksize: nested_bs,
+            offset,
+        })
+    } else {
+        return None;
+    };
+    let recipe = Recipe::Nf4 {
+        shape,
+        codes: raw_name.to_string(),
+        absmax,
+        quant_map,
+        is_fp4,
+        blocksize,
+        nested,
+        split: Split::Whole,
+    };
+    Some((raw_name.to_string(), recipe, used))
+}
+
 /// Matches a raw tensor as the codes of a pair.
 pub(crate) fn match_pair(
     idx: &RawIndex<'_>,
@@ -260,6 +343,9 @@ pub(crate) fn match_pair(
     scheme: &Scheme,
 ) -> Option<(String, Recipe, Vec<String>)> {
     if let Some(found) = gguf_split_pair(idx, raw_name, scheme) {
+        return Some(found);
+    }
+    if let Some(found) = nf4_pair(idx, raw_name, scheme) {
         return Some(found);
     }
     // OpenAI gpt-oss MXFP4 naming: `<stem>_blocks` + `<stem>_scales`.
@@ -416,5 +502,111 @@ pub(crate) fn add_split(
             stored: sub.stored(),
         });
         recipes.insert(name, sub);
+    }
+}
+
+/// Standard bitsandbytes 4-bit NF4 quantization codebook.
+pub(crate) const NF4_MAP: [f32; 16] = [
+    -1.0,
+    -0.696_192_8,
+    -0.525_073_05,
+    -0.394_917_5,
+    -0.284_441_38,
+    -0.184_773_43,
+    -0.091_050_04,
+    0.0,
+    0.079_580_3,
+    0.160_930_2,
+    0.246_112_3,
+    0.337_915_24,
+    0.440_709_83,
+    0.562_617,
+    0.722_956_84,
+    1.0,
+];
+
+/// Standard bitsandbytes 4-bit FP4 quantization codebook.
+pub(crate) const FP4_MAP: [f32; 16] = [
+    0.0,
+    0.005_208_333_5,
+    0.666_666_7,
+    1.0,
+    0.333_333_34,
+    0.5,
+    0.166_666_67,
+    0.25,
+    0.0,
+    -0.005_208_333_5,
+    -0.666_666_7,
+    -1.0,
+    -0.333_333_34,
+    -0.5,
+    -0.166_666_67,
+    -0.25,
+];
+
+/// Decodes one FP8 row into f32 using block scales.
+pub(crate) fn decode_fp8_row(
+    lut: &[f32; 256],
+    codes: &[u8],
+    scales: &[f32],
+    bk: usize,
+    dst: &mut [f32],
+) {
+    for ((out_blk, code_blk), &scale) in dst.chunks_mut(bk).zip(codes.chunks(bk)).zip(scales) {
+        for (o, &c) in out_blk.iter_mut().zip(code_blk) {
+            *o = lut[usize::from(c)] * scale;
+        }
+    }
+}
+
+/// Encodes one FP8 row to BF16 using block scales.
+pub(crate) fn encode_fp8_bf16_row(
+    lut: &[f32; 256],
+    codes: &[u8],
+    scales: &[f32],
+    bk: usize,
+    dst: &mut [u8],
+) {
+    for ((out_blk, code_blk), &scale) in dst.chunks_mut(bk * 2).zip(codes.chunks(bk)).zip(scales) {
+        for (pair, &c) in out_blk.as_chunks_mut::<2>().0.iter_mut().zip(code_blk) {
+            *pair = crate::offer::narrow(&(lut[usize::from(c)] * scale));
+        }
+    }
+}
+
+/// Decodes one packed NF4 row into f32 using blockwise absmax.
+pub(crate) fn decode_nf4_row(
+    map: &[f32; 16],
+    codes: &[u8],
+    absmax: &[f32],
+    code_nib0: usize,
+    abs_elem0: usize,
+    bs: usize,
+    dst: &mut [f32],
+) {
+    for (c, out) in dst.iter_mut().enumerate() {
+        let ci = code_nib0 + c;
+        let byte = codes[ci / 2];
+        let nib = if ci & 1 == 0 { byte >> 4 } else { byte & 0xf };
+        *out = map[usize::from(nib)] * absmax[(abs_elem0 + c) / bs];
+    }
+}
+
+/// Encodes one packed NF4 row to BF16 using blockwise absmax.
+pub(crate) fn encode_nf4_bf16_row(
+    map: &[f32; 16],
+    codes: &[u8],
+    absmax: &[f32],
+    code_nib0: usize,
+    abs_elem0: usize,
+    bs: usize,
+    dst: &mut [u8],
+) {
+    for (c, pair) in dst.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        let ci = code_nib0 + c;
+        let byte = codes[ci / 2];
+        let nib = if ci & 1 == 0 { byte >> 4 } else { byte & 0xf };
+        *pair = crate::offer::narrow(&(map[usize::from(nib)] * absmax[(abs_elem0 + c) / bs]));
     }
 }

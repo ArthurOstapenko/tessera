@@ -4,6 +4,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tessera_engine::progress::{self, Step};
 use tessera_engine::{Filed, Reads};
@@ -92,6 +93,28 @@ pub(crate) fn dir_max_readers(dir: &Path) -> usize {
 
 /// Maximum direct-read staging buffers retained across all open files.
 pub(crate) const MAX_POOLED_STAGES: usize = READERS * 2;
+
+static KEEP_CACHE: AtomicUsize = AtomicUsize::new(0);
+
+/// Guard that suspends OS page-cache eviction while held.
+pub struct KeepCacheGuard(());
+
+impl Drop for KeepCacheGuard {
+    fn drop(&mut self) {
+        KEEP_CACHE.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Suspends checkpoint page-cache eviction until the guard is dropped.
+pub fn keep_page_cache() -> KeepCacheGuard {
+    KEEP_CACHE.fetch_add(1, Ordering::AcqRel);
+    KeepCacheGuard(())
+}
+
+#[inline]
+fn keeping_page_cache() -> bool {
+    KEEP_CACHE.load(Ordering::Acquire) > 0
+}
 
 static GLOBAL_STAGES: Mutex<Weak<StagePool>> = Mutex::new(Weak::new());
 
@@ -339,7 +362,7 @@ impl Map {
                 step.add(take as u64);
             }
             let (evict_a, evict_b) = evict_bounds(cur, limit, self.len, page);
-            if evict_b > evict_a {
+            if !keeping_page_cache() && evict_b > evict_a {
                 let evict_n = evict_b - evict_a;
                 self.dontneed(evict_a, evict_n);
                 let fadv_len = if evict_b == self.len {
@@ -431,7 +454,9 @@ pub(crate) struct Disk {
 impl Disk {
     pub(crate) fn new(path: &Path, cached: fs::File) -> Self {
         let local = is_local(&cached);
-        evict_cache(&cached);
+        if !keeping_page_cache() {
+            evict_cache(&cached);
+        }
         Self {
             path: path.to_path_buf(),
             cached,
@@ -539,7 +564,7 @@ impl Disk {
                 done.map(|()| buffered)
             })?
         };
-        if buffered {
+        if buffered && !keeping_page_cache() {
             evict_range(&self.cached, at, total_len);
         }
         Ok(())
@@ -601,7 +626,9 @@ impl Drop for Disk {
     fn drop(&mut self) {
         // Unmap before eviction so Linux drops mapped boundary pages.
         let _ = self.mapped.take();
-        evict_cache(&self.cached);
+        if !keeping_page_cache() {
+            evict_cache(&self.cached);
+        }
     }
 }
 

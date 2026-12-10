@@ -876,7 +876,7 @@ fn repack_2d(
                 for (dr, dst) in floats.chunks_exact_mut(c_cnt).enumerate() {
                     src.row(start_r + bi * batch + dr, c0, stride, dst);
                 }
-                out_blk.copy_from_slice(&target.pack(floats));
+                target.pack_into(floats, out_blk);
             }
         },
     );

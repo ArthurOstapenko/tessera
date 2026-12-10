@@ -1,5 +1,6 @@
 {
   "embed": "model.language_model.embed_tokens",
+  "head": "lm_head",
   "norm": "model.language_model.norm",
   "layers.*.ln": "model.language_model.layers.*.input_layernorm",
   "layers.*.q": "model.language_model.layers.*.self_attn.q_proj",
