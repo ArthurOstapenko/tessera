@@ -4,6 +4,8 @@ pub(crate) mod audio_codec;
 pub mod encoder;
 pub mod flux2;
 pub mod ideogram46;
+#[cfg(test)]
+mod ideogram46_test;
 pub mod modded_dac;
 pub mod nemotron_asr_stream;
 pub mod nemotron_diar;

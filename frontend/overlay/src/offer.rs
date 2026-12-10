@@ -10,6 +10,9 @@ use std::sync::Arc;
 use tessera_checkpoint::{Error as CpError, Offer, Slice, Stored};
 use tessera_engine::Filed;
 
+/// Stems an unresolved-entry error names.
+const UNRESOLVED_SHOWN: usize = 8;
+
 fn resolve_target(stem: &str, base_shapes: &HashMap<String, Vec<usize>>) -> Vec<(String, SliceOp)> {
     let direct = if stem.ends_with(".bias") {
         stem.to_string()
@@ -68,6 +71,7 @@ impl OverlayOffer {
             let file = OverlayFile::open(spec)?;
             let idx = files.len();
             let mut added = 0usize;
+            let mut unresolved = Vec::new();
             let single_explicit = file.entries().len() == 1
                 && spec.tensor.as_deref().is_some_and(|t| !t.contains('*'));
             for entry in file.entries() {
@@ -83,14 +87,24 @@ impl OverlayOffer {
                         continue;
                     }
                 }
+                if targets.is_empty() || targets.iter().any(|(t, _)| !base_shapes.contains_key(t)) {
+                    unresolved.push(entry.stem.as_str());
+                    continue;
+                }
                 for (target, op) in targets {
-                    let base_shape = base_shapes.get(&target).ok_or_else(|| {
-                        format!("overlay `{}` targets missing `{target}`", entry.stem)
-                    })?;
-                    let term = fit_term(idx, entry, &target, base_shape, op, spec.side)?;
+                    let term = fit_term(idx, entry, &target, &base_shapes[&target], op, spec.side)?;
                     terms.entry(target).or_default().push(term);
                     added += 1;
                 }
+            }
+            if !unresolved.is_empty() {
+                let shown = unresolved[..unresolved.len().min(UNRESOLVED_SHOWN)].join(", ");
+                return Err(format!(
+                    "{}: {} overlay entries match no base weight: {shown}",
+                    spec.path.display(),
+                    unresolved.len()
+                )
+                .into());
             }
             if added == 0 {
                 return Err("no matching base weights in overlay file".into());

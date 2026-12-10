@@ -283,6 +283,34 @@ fn merges_flux2_loras() {
         )],
     );
     assert!(LoraOffer::open(base_file(), &[LoraSpec::new(bad, 1.0)]).is_err());
+
+    let stray = tessera_testkit::scratch("overlay_lora_stray.safetensors");
+    save_f32(
+        &stray,
+        BTreeMap::new(),
+        &[
+            (
+                "transformer_blocks.0.attn.to_q.lora_A.weight",
+                &[1, 2],
+                &[1.0, 1.0],
+            ),
+            (
+                "transformer_blocks.0.attn.to_q.lora_B.weight",
+                &[2, 1],
+                &[1.0, 1.0],
+            ),
+            ("visual.blocks.0.qkv.lora_A.weight", &[1, 2], &[1.0, 1.0]),
+            ("visual.blocks.0.qkv.lora_B.weight", &[6, 1], &[1.0; 6]),
+            ("visual.merger.fc1.lora_A.weight", &[1, 2], &[1.0, 1.0]),
+            ("visual.merger.fc1.lora_B.weight", &[2, 1], &[1.0, 1.0]),
+        ],
+    );
+    let err = LoraOffer::open(base_file(), &[LoraSpec::new(stray, 1.0)]).err();
+    let err = err.map(|e| e.to_string()).unwrap_or_default();
+    assert!(
+        err.contains("visual.blocks.0.qkv, visual.merger.fc1"),
+        "{err}"
+    );
 }
 
 #[test]

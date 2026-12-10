@@ -16,6 +16,7 @@ use tessera_engine::{Filed, Graph, PathSeg, Pins};
 use tessera_overlay::{OverlayOffer, OverlaySpec};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+type CpResult<T> = std::result::Result<T, CpError>;
 
 tessera_bundle_core::arch!(
     "ideogram46",
@@ -23,7 +24,7 @@ tessera_bundle_core::arch!(
     rules: include_str!("../../names/ideogram46.json"),
 );
 
-const NUM_LLM_TAPS: usize = 13;
+const TAP_TARGETS: [&str; 2] = ["llm_cond_norm.weight", "llm_cond_proj.weight"];
 
 /// Shared offer handle for conditioning and step weight streams.
 struct ArcOffer(Arc<dyn Offer>);
@@ -106,10 +107,16 @@ struct IdeogramOffer {
 
 impl IdeogramOffer {
     /// Wraps `inner` and permutes `llm_cond_*` tap axes.
-    fn new(inner: Box<dyn Offer>, num_taps: usize) -> Self {
+    fn new(inner: Box<dyn Offer>, num_taps: usize, features: usize) -> Result<Self> {
         let raw = inner.slices();
         let by_name: HashMap<String, Slice> =
             raw.iter().map(|s| (s.name.clone(), s.clone())).collect();
+        for name in TAP_TARGETS {
+            let shape = by_name.get(name).map(|s| s.shape.as_slice());
+            if shape.and_then(<[usize]>::last) != Some(&features) {
+                return Err(format!("{name} has shape {shape:?}, not ending in {features}").into());
+            }
+        }
         let mut fused_qkv = HashMap::new();
         let mut alias_o = HashMap::new();
         let mut extra = Vec::new();
@@ -151,24 +158,22 @@ impl IdeogramOffer {
         }
         let mut slices = raw;
         slices.extend(extra);
-        Self {
+        Ok(Self {
             inner,
             slices,
             fused_qkv,
             alias_o,
             num_taps,
-        }
+        })
     }
 
     fn permute_target(&self, name: &str) -> bool {
-        self.num_taps > 1 && matches!(name, "llm_cond_norm.weight" | "llm_cond_proj.weight")
+        self.num_taps > 1 && TAP_TARGETS.contains(&name)
     }
 
-    fn shape_of(&self, name: &str) -> Option<&[usize]> {
-        self.slices
-            .iter()
-            .find(|s| s.name == name)
-            .map(|s| s.shape.as_slice())
+    fn slice_of(&self, name: &str) -> CpResult<&Slice> {
+        let found = self.slices.iter().find(|s| s.name == name);
+        found.ok_or_else(|| CpError::Missing(name.into()))
     }
 
     fn stored_of(&self, name: &str) -> Option<Stored> {
@@ -177,10 +182,107 @@ impl IdeogramOffer {
             .find(|s| s.name == name)
             .map(|s| s.stored)
     }
+
+    /// Rows per fused part. Packed reads need plain storage.
+    fn fused_part(&self, name: &str, parts: &[String; 3], packed: bool) -> CpResult<usize> {
+        let fused = self.slice_of(name)?;
+        let plain = elem_width(fused.stored).is_some()
+            && parts
+                .iter()
+                .all(|p| self.stored_of(p) == Some(fused.stored));
+        if packed && !plain {
+            let form = fused.stored.name();
+            return Err(CpError::DType(format!("{name}: cannot fuse {form} bytes")));
+        }
+        Ok(fused.shape[0] / 3)
+    }
+
+    /// The tap target's row width. A vector reads only whole.
+    fn tap_cols(&self, name: &str, rows: Option<(usize, usize)>) -> CpResult<usize> {
+        let shape = &self.slice_of(name)?.shape;
+        if let ([len], Some(range)) = (shape.as_slice(), rows)
+            && range != (0, *len)
+        {
+            return Err(CpError::Format(format!("{name}: cannot permute a part")));
+        }
+        shape
+            .last()
+            .copied()
+            .ok_or_else(|| CpError::Format(format!("{name}: scalar tap target")))
+    }
+
+    /// Rows of fused `name`, read part by part with `read`.
+    fn fused_rows<T>(
+        &self,
+        name: &str,
+        parts: &[String; 3],
+        (first, count): (usize, usize),
+        packed: bool,
+        read: impl Fn(&str, (usize, usize)) -> CpResult<Vec<T>>,
+    ) -> CpResult<Vec<T>> {
+        let part = self.fused_part(name, parts, packed)?;
+        let end = first + count;
+        let mut out = Vec::new();
+        for (i, p) in parts.iter().enumerate() {
+            let p_lo = i * part;
+            let (lo, hi) = (first.max(p_lo), end.min(p_lo + part));
+            if lo < hi {
+                out.extend(read(p, (lo - p_lo, hi - lo))?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn permuted<T: Copy + Default + Send + Sync>(
+        &self,
+        name: &str,
+        vals: Vec<T>,
+        rows: Option<(usize, usize)>,
+    ) -> CpResult<Vec<T>> {
+        if !self.permute_target(name) {
+            return Ok(vals);
+        }
+        let cols = self.tap_cols(name, rows)?;
+        permute_cols(&vals, cols, self.num_taps)
+            .map_err(|e| CpError::Format(format!("{name}: {e}")))
+    }
+
+    fn permuted_bytes(
+        &self,
+        name: &str,
+        raw: Vec<u8>,
+        rows: Option<(usize, usize)>,
+    ) -> CpResult<Vec<u8>> {
+        if !self.permute_target(name) {
+            return Ok(raw);
+        }
+        let cols = self.tap_cols(name, rows)?;
+        let width = self.stored_of(name).and_then(elem_width).ok_or_else(|| {
+            CpError::Format(format!("{name}: unsupported stored form for tap permute"))
+        })?;
+        permute_bytes(&raw, cols, self.num_taps, width)
+            .map_err(|e| CpError::Format(format!("{name}: {e}")))
+    }
 }
 
 /// Permutes rows from `(h_dim, taps)` to `(taps, h_dim)` into `dst`.
-fn permute_cols_into<T: Copy + Send + Sync>(src: &[T], dst: &mut [T], cols: usize, taps: usize) {
+fn permute_cols_into<T: Copy + Send + Sync>(
+    src: &[T],
+    dst: &mut [T],
+    cols: usize,
+    taps: usize,
+) -> std::result::Result<(), String> {
+    if taps == 0
+        || cols == 0
+        || !cols.is_multiple_of(taps)
+        || src.len() != dst.len()
+        || !src.len().is_multiple_of(cols)
+    {
+        let n = src.len();
+        return Err(format!(
+            "cannot permute {n} values in rows of {cols} over {taps} taps"
+        ));
+    }
     let h_dim = cols / taps;
     let rows = src.len() / cols;
     let permute_rows = |s: &[T], d: &mut [T]| {
@@ -203,7 +305,7 @@ fn permute_cols_into<T: Copy + Send + Sync>(src: &[T], dst: &mut [T], cols: usiz
     };
     if threads <= 1 {
         permute_rows(src, dst);
-        return;
+        return Ok(());
     }
     let chunk_rows = rows.div_ceil(threads);
     let chunk_elems = chunk_rows * cols;
@@ -212,45 +314,49 @@ fn permute_cols_into<T: Copy + Send + Sync>(src: &[T], dst: &mut [T], cols: usiz
             scope.spawn(move || permute_rows(s, d));
         }
     });
+    Ok(())
 }
 
 /// Permutes rows from `(h_dim, taps)` to `(taps, h_dim)`.
-fn permute_cols<T: Copy + Default + Send + Sync>(src: &[T], cols: usize, taps: usize) -> Vec<T> {
-    if taps <= 1 || !cols.is_multiple_of(taps) {
-        return src.to_vec();
-    }
+pub(super) fn permute_cols<T: Copy + Default + Send + Sync>(
+    src: &[T],
+    cols: usize,
+    taps: usize,
+) -> std::result::Result<Vec<T>, String> {
     let mut dst = vec![T::default(); src.len()];
-    permute_cols_into(src, &mut dst, cols, taps);
-    dst
+    permute_cols_into(src, &mut dst, cols, taps)?;
+    Ok(dst)
 }
 
-fn permute_bytes(raw: &[u8], cols: usize, taps: usize, elem_bytes: usize) -> Vec<u8> {
-    if taps <= 1 || !cols.is_multiple_of(taps) {
-        return raw.to_vec();
+pub(super) fn permute_bytes(
+    raw: &[u8],
+    cols: usize,
+    taps: usize,
+    elem_bytes: usize,
+) -> std::result::Result<Vec<u8>, String> {
+    let mut dst = vec![0u8; raw.len()];
+    if !raw.len().is_multiple_of(elem_bytes) {
+        return Err(format!(
+            "{} bytes hold no whole {elem_bytes}-byte values",
+            raw.len()
+        ));
     }
     match elem_bytes {
-        2 => {
-            let mut dst = vec![0u8; raw.len()];
-            permute_cols_into(
-                raw.as_chunks::<2>().0,
-                dst.as_chunks_mut::<2>().0,
-                cols,
-                taps,
-            );
-            dst
-        }
-        4 => {
-            let mut dst = vec![0u8; raw.len()];
-            permute_cols_into(
-                raw.as_chunks::<4>().0,
-                dst.as_chunks_mut::<4>().0,
-                cols,
-                taps,
-            );
-            dst
-        }
-        _ => raw.to_vec(),
+        2 => permute_cols_into(
+            raw.as_chunks::<2>().0,
+            dst.as_chunks_mut::<2>().0,
+            cols,
+            taps,
+        )?,
+        4 => permute_cols_into(
+            raw.as_chunks::<4>().0,
+            dst.as_chunks_mut::<4>().0,
+            cols,
+            taps,
+        )?,
+        _ => return Err(format!("cannot permute {elem_bytes}-byte values")),
     }
+    Ok(dst)
 }
 
 fn elem_width(stored: Stored) -> Option<usize> {
@@ -289,52 +395,27 @@ impl Offer for IdeogramOffer {
             return self.inner.floats(src);
         }
         let vals = self.inner.floats(name)?;
-        if self.permute_target(name)
-            && let Some(&cols) = self.shape_of(name).and_then(|s| s.last())
-        {
-            return Ok(permute_cols(&vals, cols, self.num_taps));
-        }
-        Ok(vals)
+        self.permuted(name, vals, None)
     }
 
     fn float_rows(
         &self,
         name: &str,
-        (first, count): (usize, usize),
+        rows: (usize, usize),
     ) -> std::result::Result<Vec<f32>, CpError> {
         if let Some(parts) = self.fused_qkv.get(name) {
-            let total = self
-                .shape_of(name)
-                .and_then(|s| s.first())
-                .copied()
-                .unwrap_or(0);
-            let part = total / 3;
-            let end = first + count;
-            let mut out = Vec::new();
-            for (i, p) in parts.iter().enumerate() {
-                let p_lo = i * part;
-                let lo = first.max(p_lo);
-                let hi = end.min(p_lo + part);
-                if lo < hi {
-                    out.extend_from_slice(&self.inner.float_rows(p, (lo - p_lo, hi - lo))?);
-                }
-            }
-            return Ok(out);
+            return self.fused_rows(name, parts, rows, false, |p, r| self.inner.float_rows(p, r));
         }
         if let Some(src) = self.alias_o.get(name) {
-            return self.inner.float_rows(src, (first, count));
+            return self.inner.float_rows(src, rows);
         }
-        let vals = self.inner.float_rows(name, (first, count))?;
-        if self.permute_target(name)
-            && let Some(&cols) = self.shape_of(name).and_then(|s| s.last())
-        {
-            return Ok(permute_cols(&vals, cols, self.num_taps));
-        }
-        Ok(vals)
+        let vals = self.inner.float_rows(name, rows)?;
+        self.permuted(name, vals, Some(rows))
     }
 
     fn packed(&self, name: &str) -> std::result::Result<Vec<u8>, CpError> {
-        if let Some([q, k, v]) = self.fused_qkv.get(name) {
+        if let Some(parts @ [q, k, v]) = self.fused_qkv.get(name) {
+            self.fused_part(name, parts, true)?;
             let mut out = self.inner.packed(q)?;
             let part = out.len();
             out.reserve_exact(part * 2);
@@ -346,17 +427,7 @@ impl Offer for IdeogramOffer {
             return self.inner.packed(src);
         }
         let raw = self.inner.packed(name)?;
-        if self.permute_target(name) {
-            let cols = self
-                .shape_of(name)
-                .and_then(|s| s.last().copied())
-                .ok_or_else(|| CpError::Format(format!("{name}: missing shape")))?;
-            let width = self.stored_of(name).and_then(elem_width).ok_or_else(|| {
-                CpError::Format(format!("{name}: unsupported stored form for tap permute"))
-            })?;
-            return Ok(permute_bytes(&raw, cols, self.num_taps, width));
-        }
-        Ok(raw)
+        self.permuted_bytes(name, raw, None)
     }
 
     fn i64s(&self, name: &str) -> std::result::Result<Vec<i64>, CpError> {
@@ -376,42 +447,16 @@ impl Offer for IdeogramOffer {
     fn packed_rows(
         &self,
         name: &str,
-        (first, count): (usize, usize),
+        rows: (usize, usize),
     ) -> std::result::Result<Vec<u8>, CpError> {
         if let Some(parts) = self.fused_qkv.get(name) {
-            let total = self
-                .shape_of(name)
-                .and_then(|s| s.first())
-                .copied()
-                .unwrap_or(0);
-            let part = total / 3;
-            let end = first + count;
-            let mut out = Vec::new();
-            for (i, p) in parts.iter().enumerate() {
-                let p_lo = i * part;
-                let lo = first.max(p_lo);
-                let hi = end.min(p_lo + part);
-                if lo < hi {
-                    out.extend_from_slice(&self.inner.packed_rows(p, (lo - p_lo, hi - lo))?);
-                }
-            }
-            return Ok(out);
+            return self.fused_rows(name, parts, rows, true, |p, r| self.inner.packed_rows(p, r));
         }
         if let Some(src) = self.alias_o.get(name) {
-            return self.inner.packed_rows(src, (first, count));
+            return self.inner.packed_rows(src, rows);
         }
-        let raw = self.inner.packed_rows(name, (first, count))?;
-        if self.permute_target(name) {
-            let cols = self
-                .shape_of(name)
-                .and_then(|s| s.last().copied())
-                .ok_or_else(|| CpError::Format(format!("{name}: missing shape")))?;
-            let width = self.stored_of(name).and_then(elem_width).ok_or_else(|| {
-                CpError::Format(format!("{name}: unsupported stored form for tap permute"))
-            })?;
-            return Ok(permute_bytes(&raw, cols, self.num_taps, width));
-        }
-        Ok(raw)
+        let raw = self.inner.packed_rows(name, rows)?;
+        self.permuted_bytes(name, raw, Some(rows))
     }
 
     fn packed_share(
@@ -558,13 +603,23 @@ pub fn transformer(
     let config = overrides.read(FILE, Some(&dir.join(FILE)), |k| {
         Config::read(k, max_cond, max_img)
     })?;
+    const TEXT_FILE: &str = "text_encoder/config.json";
+    let text_hidden: u64 = overrides.read(TEXT_FILE, Some(&dir.join(TEXT_FILE)), |k| {
+        k.need(&["text_config.hidden_size", "hidden_size"])
+    })?;
+    let features = config.llm_features_dim;
+    if text_hidden == 0 || !features.is_multiple_of(text_hidden) {
+        let msg = format!("llm_features_dim {features} is not a multiple of {text_hidden}");
+        return Err(msg.into());
+    }
+    let taps = (features / text_hidden) as usize;
     let base = tessera_bundle_core::offer(&dir.join("transformer"), None)?;
     let with_lora: Box<dyn Offer> = if loras.is_empty() {
         base
     } else {
         Box::new(OverlayOffer::open(base, loras)?)
     };
-    let adapted: Arc<dyn Offer> = Arc::new(IdeogramOffer::new(with_lora, NUM_LLM_TAPS));
+    let adapted: Arc<dyn Offer> = Arc::new(IdeogramOffer::new(with_lora, taps, features as usize)?);
     let rules = repo("ideogram46").unwrap_or_default();
     let target = pick_repack(weight_dtype)?;
 

@@ -1,28 +1,36 @@
 //! Ideogram 4.6 Magic Prompt: local Qwen3-VL and remote clients.
 
+mod schema;
+pub(super) mod thumb;
+
+use image::ImageEncoder;
 use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::PngEncoder;
+use schema::{CallKind, GuideCache};
 use serde_json::{Map, Value, json};
 use std::io::Cursor;
-use std::path::Path;
-use std::sync::{Arc, Mutex, mpsc};
-use tessera_bundle::Overrides;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, mpsc};
+use std::time::Duration;
 use tessera_bundle::family::qwen3_vl::{load_magic_vision, magic_vlm};
+use tessera_bundle::{DecoderVision, Overrides};
 use tessera_engine::form::BF16_FORM;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::{
-    Batch, Compute, Engine, Event, Fair, Guide, Reason, Recipe, Request, Sampling, Settings, Site,
+    Batch, Compute, Engine, Event, Fair, Reason, Recipe, Request, Sampling, Settings, Site,
 };
 use tessera_http::base64;
-use tessera_tasks::api::Format;
-use tessera_tasks::guided::{Guides, guides};
-use tessera_tasks::vision::{RgbImage, decode_image, resize_bicubic};
+use tessera_tasks::guided::guides;
+use tessera_tasks::vision::{RgbImage, decode_image};
 use tessera_tasks::{Error, VisionTower};
 use tessera_tokenize::hf::Hf;
+use thumb::thumbnail;
 
 const DEFAULT_MAX_NEW_TOKENS: usize = 4096;
 const REFERENCE_MAX_SIDE_PX: usize = 1024;
 const REFERENCE_JPEG_QUALITY: u8 = 90;
 const MAX_ASPECT_QUOTIENT: usize = 6;
+const REMOTE_TIMEOUT: Duration = Duration::from_secs(600);
 
 const ELEM_KEY_ORDER_TEXT: &[&str] = &["type", "bbox", "text", "desc", "color_palette"];
 const ELEM_KEY_ORDER_OBJ: &[&str] = &["type", "bbox", "desc", "color_palette"];
@@ -68,6 +76,14 @@ impl SystemPrompts {
             image_to_image: get("image_to_image")?,
         })
     }
+
+    fn all(&self) -> [&str; 3] {
+        [
+            &self.text_to_image_brief,
+            &self.text_to_image_caption,
+            &self.image_to_image,
+        ]
+    }
 }
 
 /// Sampling parameters read from `magic_prompt_lora/generation_config.json`.
@@ -79,40 +95,38 @@ pub struct GenDefaults {
     pub repetition_penalty: f32,
 }
 
-impl Default for GenDefaults {
-    fn default() -> Self {
-        Self {
-            temperature: 0.7,
-            top_p: 0.8,
-            top_k: 20,
-            repetition_penalty: 1.0,
-        }
-    }
-}
-
 impl GenDefaults {
-    pub fn load(lora_dir: &Path) -> Self {
-        let Ok(raw) = std::fs::read_to_string(lora_dir.join("generation_config.json")) else {
-            return Self::default();
+    /// Reads the file as `GenerationConfig.from_pretrained` does.
+    pub fn load(lora_dir: &Path) -> Result<Self, Error> {
+        let path = lora_dir.join("generation_config.json");
+        let raw = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let v: Value =
+            serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
+        // Absent keys take `transformers` class defaults.
+        let num = |k: &str, absent: f64| -> Result<f64, Error> {
+            match v.get(k) {
+                None => Ok(absent),
+                Some(x) => x
+                    .as_f64()
+                    .ok_or_else(|| format!("{}: `{k}` is not a number", path.display()).into()),
+            }
         };
-        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
-            return Self::default();
+        let sample = match v.get("do_sample") {
+            None => false,
+            Some(x) => x
+                .as_bool()
+                .ok_or_else(|| format!("{}: `do_sample` is not a bool", path.display()))?,
         };
-        let do_sample = v.get("do_sample").and_then(Value::as_bool).unwrap_or(true);
-        let temp = if do_sample {
-            v.get("temperature").and_then(Value::as_f64).unwrap_or(0.7) as f32
-        } else {
-            0.0
-        };
-        Self {
-            temperature: temp,
-            top_p: v.get("top_p").and_then(Value::as_f64).unwrap_or(0.8) as f32,
-            top_k: v.get("top_k").and_then(Value::as_u64).unwrap_or(20) as usize,
-            repetition_penalty: v
-                .get("repetition_penalty")
-                .and_then(Value::as_f64)
-                .unwrap_or(1.0) as f32,
-        }
+        Ok(Self {
+            temperature: if sample {
+                num("temperature", 1.0)? as f32
+            } else {
+                0.0
+            },
+            top_p: num("top_p", 1.0)? as f32,
+            top_k: num("top_k", 50.0)? as usize,
+            repetition_penalty: num("repetition_penalty", 1.0)? as f32,
+        })
     }
 }
 
@@ -155,29 +169,52 @@ fn i2i_user_text(prompt: &str, sizes: &[(usize, usize)]) -> Result<String, Error
     ))
 }
 
-/// Downscales reference to <= 1024px longest side and JPEG-encodes it.
-fn shrink_reference_bytes(raw: &[u8]) -> Result<(Vec<u8>, (usize, usize)), Error> {
-    let im = decode_image(raw)?;
-    shrink_decoded_reference(raw, &im)
+/// Qwen chat text with one placeholder per image.
+fn chat_text(system_prompt: &str, user_text: &str, images: usize) -> String {
+    let mut out = String::with_capacity(system_prompt.len() + user_text.len() + 128);
+    out.push_str("<|im_start|>system\n");
+    out.push_str(system_prompt);
+    out.push_str("<|im_end|>\n<|im_start|>user\n");
+    for _ in 0..images {
+        out.push_str("<|vision_start|><|image_pad|><|vision_end|>");
+    }
+    out.push_str(user_text);
+    out.push_str("<|im_end|>\n<|im_start|>assistant\n");
+    out
 }
 
-/// Downscales an already-decoded reference to <= 1024px longest side.
-fn shrink_decoded_reference(raw: &[u8], im: &RgbImage) -> Result<(Vec<u8>, (usize, usize)), Error> {
-    let orig = (im.width, im.height);
-    let max_side = im.width.max(im.height);
-    if max_side <= REFERENCE_MAX_SIDE_PX {
-        return Ok((raw.to_vec(), orig));
+/// A reference as training shrank it, and its original size.
+fn shrink_reference(
+    raw: &[u8],
+    decoded: Option<&RgbImage>,
+) -> Result<(Vec<u8>, (usize, usize)), Error> {
+    let owned;
+    let im = match decoded {
+        Some(im) => im,
+        None => {
+            owned = decode_image(raw)?;
+            &owned
+        }
+    };
+    let size = (im.width, im.height);
+    if im.width.max(im.height) <= REFERENCE_MAX_SIDE_PX {
+        return Ok((raw.to_vec(), size));
     }
-    let scale = REFERENCE_MAX_SIDE_PX as f64 / max_side as f64;
-    let nw = ((im.width as f64 * scale).round() as usize).max(1);
-    let nh = ((im.height as f64 * scale).round() as usize).max(1);
-    let resized = resize_bicubic(&im.pixels, im.width, im.height, nw, nh);
-    let jpeg = encode_jpeg(&RgbImage {
-        width: nw,
-        height: nh,
-        pixels: resized,
-    })?;
-    Ok((jpeg, orig))
+    let small = thumbnail(im, REFERENCE_MAX_SIDE_PX);
+    Ok((encode_jpeg(&small)?, size))
+}
+
+type Shrunk = (Vec<Vec<u8>>, Vec<(usize, usize)>);
+
+fn shrink_all(references: &[Vec<u8>], decoded: Option<&[RgbImage]>) -> Result<Shrunk, Error> {
+    let mut shrunk = Vec::with_capacity(references.len());
+    let mut sizes = Vec::with_capacity(references.len());
+    for (i, raw) in references.iter().enumerate() {
+        let (bytes, size) = shrink_reference(raw, decoded.and_then(|d| d.get(i)))?;
+        shrunk.push(bytes);
+        sizes.push(size);
+    }
+    Ok((shrunk, sizes))
 }
 
 fn encode_jpeg(im: &RgbImage) -> Result<Vec<u8>, Error> {
@@ -191,6 +228,21 @@ fn encode_jpeg(im: &RgbImage) -> Result<Vec<u8>, Error> {
     )
     .map_err(|e| format!("jpeg encode failed: {e}"))?;
     Ok(out.into_inner())
+}
+
+/// `data:image/png` URL of `bytes` decoded to RGB.
+fn png_data_url(bytes: &[u8]) -> Result<String, Error> {
+    let im = decode_image(bytes)?;
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(
+            &im.pixels,
+            im.width as u32,
+            im.height as u32,
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|e| format!("png encode failed: {e}"))?;
+    Ok(format!("data:image/png;base64,{}", base64(&png)))
 }
 
 /// Drops surrounding markdown ``` fences if present.
@@ -214,7 +266,7 @@ fn preview_utf8(s: &str) -> &str {
 }
 
 /// Extracts `"prompt"` from a brief JSON response.
-fn parse_brief(response: &str) -> Result<String, Error> {
+pub(super) fn parse_brief(response: &str) -> Result<String, Error> {
     let clean = strip_code_fences(response);
     let val: Value = serde_json::from_str(&clean).map_err(|_| {
         format!(
@@ -222,13 +274,10 @@ fn parse_brief(response: &str) -> Result<String, Error> {
             preview_utf8(&clean)
         )
     })?;
-    let brief = val
-        .get("prompt")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("qwen3-vl-lora returned no brief: {}", preview_utf8(&clean)))?;
-    Ok(brief.to_string())
+    match val.get("prompt").and_then(Value::as_str) {
+        Some(brief) if !brief.trim().is_empty() => Ok(brief.to_string()),
+        _ => Err(format!("qwen3-vl-lora returned no brief: {}", preview_utf8(&clean)).into()),
+    }
 }
 
 /// Removes `aspect_ratio` and element `bbox` keys and reorders element keys.
@@ -321,46 +370,7 @@ fn extract_instruction_caption(response: &str) -> Result<String, Error> {
     Ok(serde_json::to_string(&Value::Object(wrapped))?)
 }
 
-#[derive(Clone, Copy)]
-enum CallKind {
-    Brief,
-    Caption,
-    Edit,
-}
-
-impl CallKind {
-    fn format(self) -> Format {
-        match self {
-            Self::Brief => brief_schema(),
-            Self::Caption => caption_schema(),
-            Self::Edit => i2i_schema(),
-        }
-    }
-}
-
-struct GuideCache {
-    brief: Box<dyn Guide>,
-    caption: Box<dyn Guide>,
-    edit: Box<dyn Guide>,
-}
-
-impl GuideCache {
-    fn build(g: &dyn Guides) -> Result<Self, Error> {
-        Ok(Self {
-            brief: g.guide(&brief_schema())?,
-            caption: g.guide(&caption_schema())?,
-            edit: g.guide(&i2i_schema())?,
-        })
-    }
-
-    fn fork(&self, kind: CallKind) -> Option<Box<dyn Guide>> {
-        match kind {
-            CallKind::Brief => self.brief.fork(),
-            CallKind::Caption => self.caption.fork(),
-            CallKind::Edit => self.edit.fork(),
-        }
-    }
-}
+type Reply = mpsc::Sender<Result<String, String>>;
 
 struct LocalCall {
     kind: CallKind,
@@ -368,104 +378,238 @@ struct LocalCall {
     user_text: String,
     images: Vec<Vec<u8>>,
     seed: Option<u64>,
-    reply: mpsc::Sender<Result<String, String>>,
+    reply: Reply,
 }
 
-fn brief_schema() -> Format {
-    Format::Schema(json!({
-        "type": "object",
-        "properties": {
-            "aspect_ratio": { "type": "string" },
-            "prompt": { "type": "string" }
-        },
-        "required": ["aspect_ratio", "prompt"],
-        "additionalProperties": false
-    }))
+/// The text model's `max_position_embeddings`.
+fn max_positions(text_dir: &Path, overrides: &Overrides) -> Result<usize, Error> {
+    let raw = overrides.merged("config.json", &text_dir.join("config.json"))?;
+    let cfg: Value = serde_json::from_str(&raw)?;
+    cfg.pointer("/text_config/max_position_embeddings")
+        .or_else(|| cfg.get("max_position_embeddings"))
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .ok_or_else(|| "text encoder config has no max_position_embeddings".into())
 }
 
-pub(super) fn caption_schema() -> Format {
-    let obj_elem = json!({
-        "type": "object",
-        "properties": {
-            "type": { "enum": ["obj"] },
-            "desc": { "type": "string" }
-        },
-        "required": ["type", "desc"],
-        "additionalProperties": false
-    });
-    let text_elem = json!({
-        "type": "object",
-        "properties": {
-            "type": { "enum": ["text"] },
-            "text": { "type": "string" },
-            "desc": { "type": "string" }
-        },
-        "required": ["type", "text", "desc"],
-        "additionalProperties": false
-    });
-    Format::Schema(json!({
-        "type": "object",
-        "properties": {
-            "aspect_ratio": { "type": "string" },
-            "high_level_description": { "type": "string" },
-            "compositional_deconstruction": {
-                "type": "object",
-                "properties": {
-                    "background": { "type": "string" },
-                    "elements": {
-                        "type": "array",
-                        "items": { "anyOf": [obj_elem, text_elem] }
+/// Caption call rows: prompt, a full brief and answer.
+fn base_context(tokenizer: &Hf, prompts: &SystemPrompts) -> Result<usize, Error> {
+    let mut longest = 0;
+    for system in prompts.all() {
+        longest = longest.max(tokenizer.encode_special(&chat_text(system, "", 0))?.len());
+    }
+    Ok(longest + 2 * DEFAULT_MAX_NEW_TOKENS)
+}
+
+/// Builds the LoRA-merged text engine for a given context.
+struct Opener {
+    text_dir: PathBuf,
+    lora_dir: PathBuf,
+    weight_dtype: String,
+    head_dtype: String,
+    masked: bool,
+    overrides: Overrides,
+    settings: Settings,
+}
+
+struct Opened {
+    engine: Engine,
+    tokenizer: Hf,
+    stop: Vec<u32>,
+    vision: DecoderVision,
+}
+
+impl Opener {
+    /// Opens the text engine with room for `context` rows.
+    fn open(&self, context: usize, progress: &Progress) -> Result<Opened, String> {
+        let checking = tessera_engine::check::active();
+        let dry = checking || tessera_engine::sizer::counting();
+        let loaded = magic_vlm(
+            &self.text_dir,
+            &self.lora_dir,
+            [1, context as u64],
+            Some(&self.weight_dtype),
+            Some(&self.head_dtype),
+            self.masked,
+            &self.overrides,
+        )
+        .map_err(|e| e.to_string())?;
+        let bundle = loaded.bundle;
+        let pins = bundle.pins.unwrap_or_default();
+        let mut recipe = Recipe {
+            pins: pins.native_activations().site(Site::Residual, BF16_FORM),
+            compute: Compute::Bf16,
+            kept: Engine::paged_layout(),
+            config: bundle.config.clone(),
+            ..Recipe::default()
+        };
+        tessera_engine::keep_bf16_kept(&mut recipe);
+        let count = bundle.graph.weights.len() as u32;
+        let mut engine = Engine::open(bundle.graph, context, &recipe, &self.settings)
+            .map_err(|e| e.to_string())?;
+        if checking {
+            engine.warm_at(64, true, 64).map_err(|e| e.to_string())?;
+            engine.warm_at(1, false, 64).map_err(|e| e.to_string())?;
+        }
+        if !dry {
+            bundle
+                .weights
+                .each_counted(progress, count, |_| None, |at, w| engine.load_weight(at, w))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(Opened {
+            engine,
+            tokenizer: bundle.tokenizer,
+            stop: bundle.stop,
+            vision: loaded.vision_desc,
+        })
+    }
+}
+
+/// Worker state that outlives engine reopens.
+struct Worker {
+    opener: Opener,
+    tokenizer: Hf,
+    stop: Vec<u32>,
+    vision: VisionTower,
+    guides: Option<GuideCache>,
+    defaults: GenDefaults,
+    max_rows: usize,
+}
+
+impl Worker {
+    fn prepare(&self, call: &LocalCall) -> Result<Request, String> {
+        let text = chat_text(&call.system_prompt, &call.user_text, call.images.len());
+        let ids = self
+            .tokenizer
+            .encode_special(&text)
+            .map_err(|e| e.to_string())?;
+        let (tokens, visual) = if call.images.is_empty() {
+            (ids, None)
+        } else {
+            let (exp, vis) = self
+                .vision
+                .encode(ids, &call.images)
+                .map_err(|e| e.to_string())?;
+            (exp, Some(vis))
+        };
+        let guide = match &self.guides {
+            Some(g) => Some(g.guide(call.kind).map_err(|e| e.to_string())?),
+            None => None,
+        };
+        Ok(Request {
+            tokens,
+            max_tokens: DEFAULT_MAX_NEW_TOKENS,
+            min_tokens: 0,
+            stop: self.stop.clone(),
+            guide,
+            reads: Vec::new(),
+            sampling: Sampling {
+                temperature: self.defaults.temperature,
+                think_temperature: None,
+                top_p: self.defaults.top_p,
+                top_k: self.defaults.top_k,
+                min_p: 0.0,
+                seed: call.seed,
+            },
+            logprobs: None,
+            visual,
+            think: None,
+            think_phase: None,
+        })
+    }
+
+    fn decode(
+        &self,
+        batch: &mut Batch<'_>,
+        request: Request,
+        context: usize,
+    ) -> Result<String, String> {
+        let (ev_tx, ev_rx) = mpsc::channel();
+        batch.submit(request, Box::new(move |e| ev_tx.send(e).is_ok()));
+        let mut ids = Vec::new();
+        let mut end = None;
+        loop {
+            let more = batch.step().map_err(|e| e.to_string())?;
+            for ev in ev_rx.try_iter() {
+                match ev {
+                    Event::Token(id) => ids.push(id),
+                    Event::Done(reason) => end = Some(reason),
+                    _ => {}
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        let stopped = ids.last().is_some_and(|id| self.stop.contains(id));
+        match end {
+            Some(Reason::Guide) => Err("magic prompt grammar rejected the answer".into()),
+            Some(Reason::Context) if !stopped => Err(format!(
+                "qwen3-vl-lora filled its {context}-row context; response cut off"
+            )),
+            Some(Reason::Length) if !stopped => Err(format!(
+                "qwen3-vl-lora hit max_new_tokens={DEFAULT_MAX_NEW_TOKENS}; response cut off"
+            )),
+            _ => Ok(self.tokenizer.decode(&ids)),
+        }
+    }
+
+    /// Answers calls, reopening the engine for longer requests.
+    fn serve(self, mut engine: Engine, mut context: usize, rx: mpsc::Receiver<LocalCall>) {
+        let mut held: Option<(Request, Reply)> = None;
+        loop {
+            // Keep one persistent Batch so Prefix KV Cache stays warm.
+            let (request, reply) = {
+                let mut batch = Batch::new(&mut engine, Box::new(Fair));
+                batch.reuse();
+                loop {
+                    let (request, reply) = match held.take() {
+                        Some(h) => h,
+                        None => {
+                            let Ok(call) = rx.recv() else {
+                                return;
+                            };
+                            match self.prepare(&call) {
+                                Ok(r) => (r, call.reply),
+                                Err(e) => {
+                                    let _ = call.reply.send(Err(e));
+                                    continue;
+                                }
+                            }
+                        }
+                    };
+                    let need = request.tokens.len() + request.max_tokens;
+                    if need > self.max_rows {
+                        let _ = reply.send(Err(format!(
+                            "magic prompt needs {need} rows, over max_position_embeddings {}",
+                            self.max_rows
+                        )));
+                    } else if need > context {
+                        break (request, reply);
+                    } else {
+                        let _ = reply.send(self.decode(&mut batch, request, context));
                     }
-                },
-                "required": ["background", "elements"],
-                "additionalProperties": false
-            }
-        },
-        "required": [
-            "aspect_ratio",
-            "high_level_description",
-            "compositional_deconstruction"
-        ],
-        "additionalProperties": false
-    }))
-}
-
-fn i2i_schema() -> Format {
-    let entry = json!({
-        "type": "object",
-        "properties": {
-            "type": { "type": "string" },
-            "desc": { "type": "string" }
-        },
-        "required": ["type", "desc"],
-        "additionalProperties": false
-    });
-    Format::Schema(json!({
-        "type": "object",
-        "properties": {
-            "target_canvas": { "type": "string" },
-            "instruction_caption": {
-                "type": "object",
-                "properties": {
-                    "high_level_instruction": { "type": "string" },
-                    "content_change_instructions": { "type": "array", "items": entry },
-                    "content_that_stay_the_same": { "type": "array", "items": entry },
-                    "style_change_instructions": { "type": "array", "items": entry },
-                    "style_that_stay_the_same": { "type": "array", "items": entry }
-                },
-                "required": [
-                    "high_level_instruction",
-                    "content_change_instructions",
-                    "content_that_stay_the_same",
-                    "style_change_instructions",
-                    "style_that_stay_the_same"
-                ],
-                "additionalProperties": false
-            }
-        },
-        "required": ["target_canvas", "instruction_caption"],
-        "additionalProperties": false
-    }))
+                }
+            };
+            let need = request.tokens.len() + request.max_tokens;
+            drop(engine);
+            engine = match self.opener.open(need, &Progress::default()) {
+                Ok(opened) => {
+                    context = need;
+                    held = Some((request, reply));
+                    opened.engine
+                }
+                Err(e) => {
+                    let _ = reply.send(Err(format!("magic prompt cannot open {need} rows: {e}")));
+                    match self.opener.open(context, &Progress::default()) {
+                        Ok(opened) => opened.engine,
+                        Err(_) => return,
+                    }
+                }
+            };
+        }
+    }
 }
 
 /// Local LoRA-merged Qwen3-VL Magic Prompt with persistent Prefix KV Cache.
@@ -500,14 +644,25 @@ impl LocalMagicPrompt {
         progress: &Progress,
     ) -> Result<Self, Error> {
         let prompts = SystemPrompts::load(lora_dir)?;
-        let defaults = GenDefaults::load(lora_dir);
-        let masked = use_grammar && cfg!(feature = "guided");
-        let text_owned = text_dir.to_path_buf();
-        let lora_owned = lora_dir.to_path_buf();
-        let w_dt = weight_dtype.to_string();
-        let h_dt = head_dtype.to_string();
-        let overrides = overrides.clone();
-        let settings = settings.clone();
+        let defaults = GenDefaults::load(lora_dir)?;
+        if defaults.repetition_penalty != 1.0 {
+            return Err(format!(
+                "local magic prompt cannot apply repetition_penalty={}",
+                defaults.repetition_penalty
+            )
+            .into());
+        }
+        let max_rows = max_positions(text_dir, overrides)?;
+        let base = base_context(&Hf::open_dir(lora_dir)?, &prompts)?.min(max_rows);
+        let opener = Opener {
+            text_dir: text_dir.to_path_buf(),
+            lora_dir: lora_dir.to_path_buf(),
+            weight_dtype: weight_dtype.to_string(),
+            head_dtype: head_dtype.to_string(),
+            masked: use_grammar && cfg!(feature = "guided"),
+            overrides: overrides.clone(),
+            settings: settings.clone(),
+        };
         let progress = progress.clone();
         let check_scope = tessera_engine::check::current_scope();
         let sizer_scope = tessera_engine::sizer::current_scope();
@@ -527,116 +682,55 @@ impl LocalMagicPrompt {
                     }
                 };
                 let init = move || -> Result<_, String> {
-                    let checking = tessera_engine::check::active();
-                    let dry = checking || tessera_engine::sizer::counting();
+                    let dry = tessera_engine::check::active() || tessera_engine::sizer::counting();
                     let step = progress.step("magic prompt", Unit::Items, None);
-                    let loaded = magic_vlm(
-                        &text_owned,
-                        &lora_owned,
-                        [1, 12_288],
-                        Some(&w_dt),
-                        Some(&h_dt),
-                        masked,
-                        &overrides,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    let mut pins = loaded.bundle.pins.unwrap_or_default();
-                    pins = pins.native_activations().site(Site::Residual, BF16_FORM);
-                    let mut recipe = Recipe {
-                        pins,
-                        compute: Compute::Bf16,
-                        kept: Engine::paged_layout(),
-                        config: loaded.bundle.config.clone(),
-                        ..Recipe::default()
-                    };
-                    tessera_engine::keep_bf16_kept(&mut recipe);
-                    let count = loaded.bundle.graph.weights.len() as u32;
-                    let mut engine = Engine::open(loaded.bundle.graph, 12_288, &recipe, &settings)
-                        .map_err(|e| e.to_string())?;
-                    if checking {
-                        engine.warm_at(64, true, 64).map_err(|e| e.to_string())?;
-                        engine.warm_at(1, false, 64).map_err(|e| e.to_string())?;
-                    }
-                    if !dry {
-                        loaded
-                            .bundle
-                            .weights
-                            .each_counted(
-                                &step.progress(),
-                                count,
-                                |_| None,
-                                |at, w| engine.load_weight(at, w),
-                            )
-                            .map_err(|e| e.to_string())?;
-                    }
+                    let opened = opener.open(base, &step.progress())?;
                     let vision = if dry {
                         None
                     } else {
-                        let desc = loaded.vision_desc;
-                        let desc_for_load = desc.clone();
-                        let lora_for_vis = lora_owned.clone();
-                        Some(
-                            VisionTower::open_with(desc, settings.clone(), move || {
-                                load_magic_vision(&desc_for_load, &lora_for_vis)
-                                    .map_err(|e| e.to_string())
-                            })
-                            .map_err(|e| e.to_string())?,
-                        )
+                        let desc = opened.vision.clone();
+                        let lora = opener.lora_dir.clone();
+                        let tower = VisionTower::open_with(
+                            opened.vision.clone(),
+                            opener.settings.clone(),
+                            move || load_magic_vision(&desc, &lora).map_err(|e| e.to_string()),
+                        );
+                        Some(tower.map_err(|e| e.to_string())?)
                     };
-                    let guide_vocab: Option<Arc<dyn Guides>> = if masked && !dry {
-                        engine.words().and_then(|w| {
-                            guides(&loaded.bundle.tokenizer, &loaded.bundle.stop, w).ok()
-                        })
+                    let cache = if opener.masked && !dry {
+                        let words = opened.engine.words().ok_or("magic graph takes no masks")?;
+                        let vocab = guides(&opened.tokenizer, &opened.stop, words)
+                            .map_err(|e| e.to_string())?;
+                        Some(GuideCache::build(vocab).map_err(|e| e.to_string())?)
                     } else {
                         None
                     };
-                    let guide_cache = guide_vocab
-                        .as_deref()
-                        .and_then(|g| GuideCache::build(g).ok());
                     step.finish();
-                    Ok((
-                        engine,
-                        vision,
-                        guide_vocab,
-                        guide_cache,
-                        loaded.bundle.tokenizer,
-                        loaded.bundle.stop,
-                    ))
+                    Ok((opener, opened, vision, cache))
                 };
-                let (mut engine, vision, guide_vocab, guide_cache, tokenizer, stop) =
-                    match run_scoped(Box::new(init)) {
-                        Ok(v) => {
-                            let _ = ready_tx.send(Ok(()));
-                            v
-                        }
-                        Err(e) => {
-                            let _ = ready_tx.send(Err(e));
-                            return;
-                        }
-                    };
+                let (opener, opened, vision, cache) = match run_scoped(Box::new(init)) {
+                    Ok(v) => {
+                        let _ = ready_tx.send(Ok(()));
+                        v
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
                 let Some(vision) = vision else {
                     return;
                 };
-                // Keep one persistent Batch so Prefix KV Cache stays warm.
-                let mut batch = Batch::new(&mut engine, Box::new(Fair));
-                batch.reuse();
-                while let Ok(call) = rx.recv() {
-                    let res = run_local_call(
-                        &mut batch,
-                        &tokenizer,
-                        &vision,
-                        guide_vocab.as_deref(),
-                        guide_cache.as_ref(),
-                        &stop,
-                        defaults,
-                        call.kind,
-                        &call.system_prompt,
-                        &call.user_text,
-                        &call.images,
-                        call.seed,
-                    );
-                    let _ = call.reply.send(res);
-                }
+                let worker = Worker {
+                    opener,
+                    tokenizer: opened.tokenizer,
+                    stop: opened.stop,
+                    vision,
+                    guides: cache,
+                    defaults,
+                    max_rows,
+                };
+                worker.serve(opened.engine, base, rx);
             })?;
         ready_rx
             .recv()
@@ -687,17 +781,8 @@ impl LocalMagicPrompt {
         seed: Option<u64>,
     ) -> Result<Expansion, Error> {
         if !references.is_empty() {
-            let mut shrunk = Vec::with_capacity(references.len());
-            let mut orig_sizes = Vec::with_capacity(references.len());
-            for (i, r) in references.iter().enumerate() {
-                let (bytes, sz) = match decoded_refs.and_then(|d| d.get(i)) {
-                    Some(im) => shrink_decoded_reference(r, im)?,
-                    None => shrink_reference_bytes(r)?,
-                };
-                shrunk.push(bytes);
-                orig_sizes.push(sz);
-            }
-            let user_text = i2i_user_text(prompt, &orig_sizes)?;
+            let (shrunk, sizes) = shrink_all(references, decoded_refs)?;
+            let user_text = i2i_user_text(prompt, &sizes)?;
             let resp = self.generate(
                 CallKind::Edit,
                 &self.prompts.image_to_image,
@@ -724,101 +809,12 @@ impl LocalMagicPrompt {
             &self.prompts.text_to_image_caption,
             &user2,
             Vec::new(),
-            seed.map(|s| s.wrapping_add(1)),
+            seed,
         )?;
         Ok(Expansion {
             caption: parse_t2i_caption(&cap_raw, true)?,
         })
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_local_call(
-    batch: &mut Batch<'_>,
-    tokenizer: &Hf,
-    vision: &VisionTower,
-    guides: Option<&dyn Guides>,
-    cache: Option<&GuideCache>,
-    stop: &[u32],
-    defaults: GenDefaults,
-    kind: CallKind,
-    system_prompt: &str,
-    user_text: &str,
-    images: &[Vec<u8>],
-    seed: Option<u64>,
-) -> Result<String, String> {
-    let mut formatted = String::with_capacity(system_prompt.len() + user_text.len() + 128);
-    formatted.push_str("<|im_start|>system\n");
-    formatted.push_str(system_prompt);
-    formatted.push_str("<|im_end|>\n<|im_start|>user\n");
-    for _ in images {
-        formatted.push_str("<|vision_start|><|image_pad|><|vision_end|>");
-    }
-    formatted.push_str(user_text);
-    formatted.push_str("<|im_end|>\n<|im_start|>assistant\n");
-
-    let raw_ids = tokenizer
-        .encode_special(&formatted)
-        .map_err(|e| e.to_string())?;
-    let (tokens, visual) = if images.is_empty() {
-        (raw_ids, None)
-    } else {
-        let (exp, vis) = vision.encode(raw_ids, images).map_err(|e| e.to_string())?;
-        (exp, Some(vis))
-    };
-    let guide = match cache.and_then(|c| c.fork(kind)) {
-        Some(g) => Some(g),
-        None => match guides {
-            Some(g) => Some(g.guide(&kind.format()).map_err(|e| e.to_string())?),
-            None => None,
-        },
-    };
-    let req = Request {
-        tokens,
-        max_tokens: DEFAULT_MAX_NEW_TOKENS,
-        min_tokens: 0,
-        stop: stop.to_vec(),
-        guide,
-        reads: Vec::new(),
-        sampling: Sampling {
-            temperature: defaults.temperature,
-            think_temperature: None,
-            top_p: defaults.top_p,
-            top_k: defaults.top_k,
-            min_p: 0.0,
-            seed,
-        },
-        logprobs: None,
-        visual,
-        think: None,
-        think_phase: None,
-    };
-    let (ev_tx, ev_rx) = mpsc::channel();
-    batch.submit(req, Box::new(move |e| ev_tx.send(e).is_ok()));
-    let mut out_ids = Vec::new();
-    let mut hit_length = false;
-    while batch.step().map_err(|e| e.to_string())? {
-        for ev in ev_rx.try_iter() {
-            match ev {
-                Event::Token(id) => out_ids.push(id),
-                Event::Done(Reason::Length | Reason::Context) => hit_length = true,
-                _ => {}
-            }
-        }
-    }
-    for ev in ev_rx.try_iter() {
-        match ev {
-            Event::Token(id) => out_ids.push(id),
-            Event::Done(Reason::Length | Reason::Context) => hit_length = true,
-            _ => {}
-        }
-    }
-    if hit_length && out_ids.last().is_none_or(|id| !stop.contains(id)) {
-        return Err(format!(
-            "qwen3-vl-lora hit max_new_tokens={DEFAULT_MAX_NEW_TOKENS}; response cut off"
-        ));
-    }
-    Ok(tokenizer.decode(&out_ids))
 }
 
 /// External OpenAI-compatible Magic Prompt server (`--magic-prompt-url`).
@@ -838,7 +834,7 @@ impl RemoteMagicPrompt {
         lora_dir: &Path,
     ) -> Result<Self, Error> {
         let prompts = SystemPrompts::load(lora_dir)?;
-        let defaults = GenDefaults::load(lora_dir);
+        let defaults = GenDefaults::load(lora_dir)?;
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             model,
@@ -872,11 +868,23 @@ impl RemoteMagicPrompt {
         let url = format!("{}/chat/completions", self.base_url);
         let mut req = tessera_http::client::AGENT
             .post(&url)
+            .timeout(REMOTE_TIMEOUT)
             .set("Content-Type", "application/json");
         if let Some(key) = &self.api_key {
             req = req.set("Authorization", &format!("Bearer {key}"));
         }
-        let resp = req.send_string(&serde_json::to_string(&body)?)?;
+        let resp = match req.send_string(&serde_json::to_string(&body)?) {
+            Ok(resp) => resp,
+            Err(ureq::Error::Status(code, resp)) => {
+                let text = resp.into_string()?;
+                let msg = format!(
+                    "magic-prompt server returned {code}: {}",
+                    preview_utf8(&text)
+                );
+                return Err(msg.into());
+            }
+            Err(e) => return Err(e.into()),
+        };
         let data: Value = serde_json::from_reader(resp.into_reader())?;
         let choice = data
             .get("choices")
@@ -904,23 +912,11 @@ impl RemoteMagicPrompt {
         seed: Option<u64>,
     ) -> Result<Expansion, Error> {
         if !references.is_empty() {
-            let mut parts = Vec::with_capacity(references.len() + 1);
-            let mut sizes = Vec::with_capacity(references.len());
-            for (i, r) in references.iter().enumerate() {
-                let (bytes, sz) = match decoded_refs.and_then(|d| d.get(i)) {
-                    Some(im) => shrink_decoded_reference(r, im)?,
-                    None => shrink_reference_bytes(r)?,
-                };
-                sizes.push(sz);
-                let mime = if bytes.starts_with(&[0xFF, 0xD8]) {
-                    "image/jpeg"
-                } else {
-                    "image/png"
-                };
-                parts.push(json!({
-                    "type": "image_url",
-                    "image_url": {"url": format!("data:{mime};base64,{}", base64(&bytes))},
-                }));
+            let (shrunk, sizes) = shrink_all(references, decoded_refs)?;
+            let mut parts = Vec::with_capacity(shrunk.len() + 1);
+            for bytes in &shrunk {
+                let url = png_data_url(bytes)?;
+                parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
             }
             parts.push(json!({"type": "text", "text": i2i_user_text(prompt, &sizes)?}));
             let resp = self.call(&self.prompts.image_to_image, Value::Array(parts), seed)?;
@@ -931,11 +927,7 @@ impl RemoteMagicPrompt {
         let user1 = json!([{"type": "text", "text": t2i_user_turn(aspect_ratio, prompt)}]);
         let brief = parse_brief(&self.call(&self.prompts.text_to_image_brief, user1, seed)?)?;
         let user2 = json!([{"type": "text", "text": t2i_user_turn(aspect_ratio, &brief)}]);
-        let resp = self.call(
-            &self.prompts.text_to_image_caption,
-            user2,
-            seed.map(|s| s.wrapping_add(1)),
-        )?;
+        let resp = self.call(&self.prompts.text_to_image_caption, user2, seed)?;
         Ok(Expansion {
             caption: parse_t2i_caption(&resp, true)?,
         })
