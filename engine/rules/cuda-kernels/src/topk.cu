@@ -40,31 +40,39 @@ static __device__ __forceinline__ void topk_hist_bin(u32* sm_hist, u32 d, u32& r
     }
 }
 
-static __device__ __forceinline__ void topk_hist_emit(u32* sm_hist, u32 key, u32& run_b, u32& run_c) {
-    if (key == 0u) return;
-    topk_hist_bin(sm_hist, key >> 21u, run_b, run_c);
+template <u32 SHIFT>
+static __device__ __forceinline__ void topk_hist_emit4(u32* sm_hist, float4 v, u32& run_b, u32& run_c) {
+    u32 ks[4] = {topk_float_key(v.x), topk_float_key(v.y), topk_float_key(v.z), topk_float_key(v.w)};
+#pragma unroll
+    for (u32 j = 0u; j < 4u; j++) {
+        if (ks[j] != 0u) topk_hist_bin(sm_hist, ks[j] >> SHIFT, run_b, run_c);
+    }
 }
 
+template <u32 SHIFT = 21u, u32 BINS = TOPK_BINS>
 static __device__ __forceinline__ void topk_hist_span(
     const float* xr, u32 lo, u32 hi, u32* sm_hist, u32 tid) {
-    u32 run_b = TOPK_BINS, run_c = 0u;
+    u32 run_b = BINS, run_c = 0u;
     if ((reinterpret_cast<u64>(xr) & 15ull) == 0ull) {
         u32 lo4 = lo >> 2u, hi4 = hi >> 2u;
         const float4* xr4 = reinterpret_cast<const float4*>(xr);
-        for (u32 q = lo4 + tid; q < hi4; q += TOPK_THREADS) {
-            float4 v = __ldg(xr4 + q);
-            topk_hist_emit(sm_hist, topk_float_key(v.x), run_b, run_c);
-            topk_hist_emit(sm_hist, topk_float_key(v.y), run_b, run_c);
-            topk_hist_emit(sm_hist, topk_float_key(v.z), run_b, run_c);
-            topk_hist_emit(sm_hist, topk_float_key(v.w), run_b, run_c);
+        u32 q = lo4 + tid;
+        for (; q + TOPK_THREADS < hi4; q += TOPK_THREADS * 2u) {
+            float4 v0 = __ldg(xr4 + q);
+            float4 v1 = __ldg(xr4 + q + TOPK_THREADS);
+            topk_hist_emit4<SHIFT>(sm_hist, v0, run_b, run_c);
+            topk_hist_emit4<SHIFT>(sm_hist, v1, run_b, run_c);
         }
+        if (q < hi4) topk_hist_emit4<SHIFT>(sm_hist, __ldg(xr4 + q), run_b, run_c);
         u32 tail = hi4 << 2u;
         if (tail + tid < hi) {
-            topk_hist_emit(sm_hist, topk_float_key(__ldg(xr + tail + tid)), run_b, run_c);
+            u32 k = topk_float_key(__ldg(xr + tail + tid));
+            if (k != 0u) topk_hist_bin(sm_hist, k >> SHIFT, run_b, run_c);
         }
     } else {
         for (u32 i = lo + tid; i < hi; i += TOPK_THREADS) {
-            topk_hist_emit(sm_hist, topk_float_key(__ldg(xr + i)), run_b, run_c);
+            u32 k = topk_float_key(__ldg(xr + i));
+            if (k != 0u) topk_hist_bin(sm_hist, k >> SHIFT, run_b, run_c);
         }
     }
     if (run_c > 0u) atomicAdd(sm_hist + run_b, run_c);
@@ -89,10 +97,10 @@ static __device__ __forceinline__ void topk_hist_masked(
         const float4* xr4 = reinterpret_cast<const float4*>(xr);
         for (u32 q = tid; q < w4; q += TOPK_THREADS) {
             float4 v = __ldg(xr4 + q);
-            topk_masked_key(sm_hist, topk_float_key(v.x), pfx, msk, shift, bmask, run_b, run_c, bmin, bmax);
-            topk_masked_key(sm_hist, topk_float_key(v.y), pfx, msk, shift, bmask, run_b, run_c, bmin, bmax);
-            topk_masked_key(sm_hist, topk_float_key(v.z), pfx, msk, shift, bmask, run_b, run_c, bmin, bmax);
-            topk_masked_key(sm_hist, topk_float_key(v.w), pfx, msk, shift, bmask, run_b, run_c, bmin, bmax);
+            float vs[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (u32 j = 0u; j < 4u; j++)
+                topk_masked_key(sm_hist, topk_float_key(vs[j]), pfx, msk, shift, bmask, run_b, run_c, bmin, bmax);
         }
         u32 tail = w4 << 2u;
         if (tail + tid < width) {
@@ -168,45 +176,59 @@ static __device__ __forceinline__ u32 topk_block_sum(const u32* w_sum) {
     return sum;
 }
 
+struct TopkFindSmem {
+    u32 w_sum[TOPK_WARPS];
+    u32 win_w, need_w, above_w, win_t, need_t, above_t;
+};
+
 static __device__ __forceinline__ bool topk_hist_find(
-    const u32* hist, u32* t_sum, u32* w_sum, u32 tid, u32 need_in,
+    const u32* hist, u32 per_t, TopkFindSmem& fs, u32 tid, u32 need_in,
     u32& out_fin, u32& out_b, u32& out_c, u32& out_need, u32& out_above) {
-    u32 base = tid << 3u;
-    u32 sum = 0u;
-#pragma unroll
-    for (u32 j = 0u; j < 8u; j++) sum += hist[base + j];
-    t_sum[tid] = sum;
-    topk_group_sums(sum, w_sum, tid);
-    if (tid != 0u) return false;
-    u32 fin = topk_block_sum(w_sum);
-    out_fin = fin;
-    if (fin < need_in || need_in == 0u) return false;
-    u32 need = need_in, above = 0u, win_w = 0u;
-    for (u32 rev = 0u; rev < TOPK_WARPS; rev++) {
-        u32 w = TOPK_WARPS - 1u - rev;
-        u32 c = w_sum[w];
-        if (need > c) { need -= c; above += c; }
-        else { win_w = w; break; }
+    u32 base = tid * per_t, sum = 0u;
+    const uint4* h4 = reinterpret_cast<const uint4*>(hist + base);
+    if ((per_t & 3u) == 0u) {
+        for (u32 j = 0u; j < (per_t >> 2u); j++) { uint4 v = h4[j]; sum += v.x + v.y + v.z + v.w; }
+    } else {
+        for (u32 j = 0u; j < per_t; j++) sum += hist[base + j];
     }
-    u32 wt = win_w << 5u, win_t = wt;
-    for (u32 rev = 0u; rev < 32u; rev++) {
-        u32 t = wt + 31u - rev;
-        u32 c = t_sum[t];
-        if (need > c) { need -= c; above += c; }
-        else { win_t = t; break; }
-    }
-    u32 b_base = win_t << 3u;
-    for (u32 rev = 0u; rev < 8u; rev++) {
-        u32 b = b_base + 7u - rev;
-        u32 c = hist[b];
-        if (need > c) { need -= c; above += c; }
-        else {
-            out_b = b;
-            out_c = c;
-            out_need = need;
-            out_above = above;
-            return true;
+    topk_group_sums(sum, fs.w_sum, tid);
+    if (tid == 0u) {
+        u32 fin = topk_block_sum(fs.w_sum);
+        fs.win_w = TOPK_WARPS; fs.need_w = fin;
+        if (fin >= need_in && need_in > 0u) {
+            u32 need = need_in, above = 0u, win_w = 0u;
+            for (u32 rev = 0u; rev < TOPK_WARPS; rev++) {
+                u32 w = TOPK_WARPS - 1u - rev, c = fs.w_sum[w];
+                if (need > c) { need -= c; above += c; } else { win_w = w; break; }
+            }
+            fs.win_w = win_w; fs.need_w = need; fs.above_w = above;
         }
+    }
+    prim::block_sync();
+    u32 win_w = fs.win_w;
+    if (win_w >= TOPK_WARPS) { if (tid == 0u) out_fin = fs.need_w; return false; }
+    if ((tid >> 5u) == win_w) {
+        u32 lane = tid & 31u, rev_s = sum;
+#pragma unroll
+        for (u32 off = 1u; off < 32u; off <<= 1u) {
+            u32 n = __shfl_down_sync(0xffffffffu, rev_s, off);
+            if (lane + off < 32u) rev_s += n;
+        }
+        u32 need_w = fs.need_w;
+        u32 win_lane = 31u - __clz(__ballot_sync(0xffffffffu, rev_s >= need_w));
+        if (lane == win_lane) {
+            u32 ab = rev_s - sum;
+            fs.win_t = (win_w << 5u) + win_lane; fs.need_t = need_w - ab; fs.above_t = fs.above_w + ab;
+        }
+    }
+    prim::block_sync();
+    if (tid != 0u) return false;
+    out_fin = topk_block_sum(fs.w_sum);
+    u32 need = fs.need_t, above = fs.above_t, b_base = fs.win_t * per_t;
+    for (u32 rev = 0u; rev < per_t; rev++) {
+        u32 b = b_base + (per_t - 1u) - rev, c = hist[b];
+        if (need > c) { need -= c; above += c; }
+        else { out_b = b; out_c = c; out_need = need; out_above = above; return true; }
     }
     return false;
 }
@@ -416,8 +438,7 @@ extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_FILTER_GROUPS) void t
 struct TopkFinishSmem {
     u64 pool_kv[TOPK_MAX_K];
     u32 hist[TOPK_BINS];
-    u32 t_sum[TOPK_THREADS];
-    u32 w_sum[TOPK_WARPS];
+    TopkFindSmem find;
     u32 prefix, mask, need, strict_min, thresh, need_eq, done;
 };
 
@@ -480,7 +501,7 @@ static __device__ __forceinline__ void topk_merge256_local(u64 v[8], u32 lane, b
 
 static __device__ __forceinline__ void topk_hist_reduce(TopkFinishSmem& sm, u32 tid, u32 shift, u32 bmask) {
     u32 fin = 0u, b = 0u, c = 0u, rem = 0u, above = 0u;
-    if (topk_hist_find(sm.hist, sm.t_sum, sm.w_sum, tid, sm.need, fin, b, c, rem, above)) {
+    if (topk_hist_find(sm.hist, 8u, sm.find, tid, sm.need, fin, b, c, rem, above)) {
         sm.prefix |= (b << shift);
         sm.mask |= (bmask << shift);
         sm.need = rem;
@@ -640,9 +661,40 @@ static __device__ __forceinline__ void topk_bitonic_sort(
     if (key != 0u && (key >> 21u) == b0) {                                                        \
         keys[J] = key;                                                                            \
         idxs[J] = IDX;                                                                            \
-        if (key >= smin) c_gt += 1u;                                                              \
-        else if (need_eq > 0u && key == th) c_eq += 1u;                                           \
     }
+
+// Block-scanned ordered gather for a 4-wide tile.
+static __device__ __forceinline__ void topk_emit_ordered4(
+    const u32 keys[4], const u32 idxs[4], u32 tid, u32 smin, u32 th, u32 k, u32 eq_base, u32 need_eq,
+    u32 first, u32* w_sum, u64* pool_kv, u32* out_row, u32& run_gt, u32& run_eq) {
+    u32 c_gt = 0u, c_eq = 0u;
+#pragma unroll
+    for (u32 j = 0u; j < 4u; j++) {
+        u32 key = keys[j];
+        if (key == 0u) continue;
+        if (key >= smin) c_gt += 1u;
+        else if (need_eq > 0u && key == th) c_eq += 1u;
+    }
+    if (!__syncthreads_or(c_gt | c_eq)) return;
+    u32 tile_tot = 0u;
+    u32 pre_p = topk_block_scan_packed(c_gt | (c_eq << 16u), tid, w_sum, tile_tot);
+    u32 pos_gt = run_gt + (pre_p & 0xffffu), pos_eq = run_eq + (pre_p >> 16u);
+#pragma unroll
+    for (u32 j = 0u; j < 4u; j++) {
+        u32 key = keys[j];
+        if (key == 0u) continue;
+        if (key >= smin) {
+            if (pos_gt < k) pool_kv[pos_gt] = topk_pack(key, idxs[j]);
+            pos_gt += 1u;
+        } else if (need_eq > 0u && key == th) {
+            if (pos_eq < need_eq) out_row[eq_base + pos_eq] = first + idxs[j];
+            pos_eq += 1u;
+        }
+    }
+    run_gt += tile_tot & 0xffffu;
+    run_eq += tile_tot >> 16u;
+    prim::block_sync();
+}
 
 // Stage 3: select tie-bucket winners and bitonic-sort top k.
 extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_FINISH_GROUPS) void tessera_topk_finish(
@@ -737,7 +789,6 @@ extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_FINISH_GROUPS) void t
                 u32 t_base = base + (tid << 2u);
                 u32 keys[4] = {0u, 0u, 0u, 0u};
                 u32 idxs[4] = {0u, 0u, 0u, 0u};
-                u32 c_gt = 0u, c_eq = 0u;
                 if (!from_cand) {
                     u32 ks[4];
                     topk_load_tile4(xr, t_base, span, aligned, ks);
@@ -756,26 +807,8 @@ extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_FINISH_GROUPS) void t
                         }
                     }
                 }
-                if (!__syncthreads_or(c_gt | c_eq)) continue;
-                u32 tile_tot = 0u;
-                u32 pre_p = topk_block_scan_packed(c_gt | (c_eq << 16u), tid, sm.w_sum, tile_tot);
-                u32 pos_gt = run_gt + (pre_p & 0xffffu);
-                u32 pos_eq = run_eq + (pre_p >> 16u);
-#pragma unroll
-                for (u32 j = 0u; j < 4u; j++) {
-                    u32 key = keys[j];
-                    if (key == 0u) continue;
-                    if (key >= smin) {
-                        if (pos_gt < k) sm.pool_kv[pos_gt] = topk_pack(key, idxs[j]);
-                        pos_gt += 1u;
-                    } else if (need_eq > 0u && key == th) {
-                        if (pos_eq < need_eq) out_row[eq_base + pos_eq] = first + idxs[j];
-                        pos_eq += 1u;
-                    }
-                }
-                run_gt += tile_tot & 0xffffu;
-                run_eq += tile_tot >> 16u;
-                prim::block_sync();
+                topk_emit_ordered4(keys, idxs, tid, smin, th, k, eq_base, need_eq, first, sm.find.w_sum,
+                                   sm.pool_kv, out_row, run_gt, run_eq);
             }
             above = run_gt;
         }
@@ -794,12 +827,52 @@ struct TopkRowSmem {
     union {
         u64 kv[TOPK_ROW_BUF];
         u32 hist[TOPK_BINS];
+        u32 hist0[4096u];
     };
-    u32 t_sum[TOPK_THREADS];
-    u32 w_sum[TOPK_WARPS];
+    TopkFindSmem find;
     u32 w_aux[TOPK_WARPS];
-    u32 prefix, mask, need, gt_count, eq_shift, eq_count, strict_min, thresh, need_eq, mode;
+    u32 prefix, mask, need, gt_count, eq_shift, eq_count, strict_min, thresh, need_eq, mode, run_packed;
 };
+
+static __device__ __forceinline__ u32 topk_warp_alloc_packed(u32 my_packed, u32 lane, u32* counter) {
+    u32 x = my_packed;
+#pragma unroll
+    for (u32 off = 1u; off < 32u; off <<= 1u) {
+        u32 n = __shfl_up_sync(0xffffffffu, x, off);
+        if (lane >= off) x += n;
+    }
+    u32 tot = __shfl_sync(0xffffffffu, x, 31u), base = 0u;
+    if (tot > 0u && lane == 0u) base = atomicAdd(counter, tot);
+    return __shfl_sync(0xffffffffu, base, 0u) + (x - my_packed);
+}
+
+static __device__ __forceinline__ void topk_count4(
+    const u32 keys[4], u32 mode, u32 eq_shift, u32 pfx_hi, u32 smin, u32& c_gt, u32& c_eq) {
+#pragma unroll
+    for (u32 j = 0u; j < 4u; j++) {
+        u32 key = keys[j];
+        if (key == 0u) continue;
+        if (mode == 3u) {
+            u32 kh = key >> eq_shift;
+            if (kh > pfx_hi) c_gt += 1u; else if (kh == pfx_hi) c_eq += 1u;
+        } else if (key >= smin) { c_gt += 1u; }
+    }
+}
+
+static __device__ __forceinline__ void topk_emit4(
+    const u32 keys[4], u32 t_base, u32 mode, u32 eq_shift, u32 pfx_hi, u32 smin,
+    u32 k, u32 eq_count, u32 eq_off, u64* kv, u32& pos_gt, u32& pos_eq) {
+#pragma unroll
+    for (u32 j = 0u; j < 4u; j++) {
+        u32 key = keys[j];
+        if (key == 0u) continue;
+        if (mode == 3u) {
+            u32 kh = key >> eq_shift;
+            if (kh > pfx_hi) { if (pos_gt < k) kv[pos_gt] = topk_pack(key, t_base + j); pos_gt += 1u; }
+            else if (kh == pfx_hi) { if (pos_eq < eq_count) kv[eq_off + pos_eq] = topk_pack(key, t_base + j); pos_eq += 1u; }
+        } else if (key >= smin) { if (pos_gt < k) kv[pos_gt] = topk_pack(key, t_base + j); pos_gt += 1u; }
+    }
+}
 
 // Single-launch 1-CTA-per-row vectorized radix top-k without global scratch.
 extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_ROW_GROUPS) void tessera_topk_row(
@@ -807,35 +880,40 @@ extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_ROW_GROUPS) void tess
     u32 row = blockIdx.x, tid = threadIdx.x;
     if (row >= rows) return;
     __shared__ TopkRowSmem sm;
-
     const float* xr = x + u64(row) * width;
     bool aligned = (reinterpret_cast<u64>(xr) & 15ull) == 0ull;
     u32* out_row = out + u64(row) * k;
 
     if (tid == 0u) {
-        sm.prefix = sm.mask = sm.gt_count = sm.eq_shift = sm.eq_count = sm.thresh = sm.need_eq = sm.mode = 0u;
+        sm.prefix = sm.mask = sm.gt_count = sm.eq_shift = sm.eq_count = sm.thresh = sm.need_eq = sm.mode = sm.run_packed = 0u;
         sm.need = k; sm.strict_min = 1u;
     }
     prim::block_sync();
 
     for (u32 pass = 0u; pass < 3u; pass++) {
         if (sm.mode != 0u) break;
-        u32 shift = (pass == 0u) ? 21u : ((pass == 1u) ? 10u : 0u), bmask = (pass < 2u) ? 2047u : 1023u;
-#pragma unroll
-        for (u32 j = 0u; j < 8u; j++) sm.hist[j * TOPK_THREADS + tid] = 0u;
+        u32 shift = (pass == 0u) ? 20u : ((pass == 1u) ? 10u : 0u);
+        u32 bmask = (pass == 0u) ? 4095u : 1023u;
+        u32 per_t = (pass == 0u) ? 16u : 4u;
+        uint4* h4 = reinterpret_cast<uint4*>(sm.hist0);
+        uint4 z = make_uint4(0u, 0u, 0u, 0u);
+        u32 quads = (pass == 0u) ? 4u : 1u;
+        for (u32 j = 0u; j < quads; j++) h4[j * TOPK_THREADS + tid] = z;
         prim::block_sync();
 
         u32 g_min = 0xffffffffu, g_max = 0u;
-        if (pass == 0u) { topk_hist_span(xr, 0u, width, sm.hist, tid); prim::block_sync(); }
-        else {
-            u32 bmin = 0xffffffffu, bmax = 0u;
-            topk_hist_masked(xr, width, aligned, sm.hist, sm.prefix, sm.mask, shift, bmask, tid, bmin, bmax);
+        if (pass == 0u) {
+            topk_hist_span<20u, 4096u>(xr, 0u, width, sm.hist0, tid);
             prim::block_sync();
-            if (pass == 1u) { topk_minmax_block(bmin, bmax, tid, sm.w_sum, sm.w_aux, g_min, g_max); prim::block_sync(); }
+        } else {
+            u32 bmin = 0xffffffffu, bmax = 0u;
+            topk_hist_masked(xr, width, aligned, sm.hist0, sm.prefix, sm.mask, shift, bmask, tid, bmin, bmax);
+            prim::block_sync();
+            if (pass == 1u) { topk_minmax_block(bmin, bmax, tid, sm.find.w_sum, sm.w_aux, g_min, g_max); prim::block_sync(); }
         }
 
         u32 fin = 0u, b = 0u, cnt = 0u, rem = 0u, above = 0u;
-        bool found = topk_hist_find(sm.hist, sm.t_sum, sm.w_sum, tid, sm.need, fin, b, cnt, rem, above);
+        bool found = topk_hist_find(sm.hist0, per_t, sm.find, tid, sm.need, fin, b, cnt, rem, above);
         if (tid == 0u) {
             if (pass == 0u && fin <= k) { sm.mode = 1u; sm.gt_count = fin; sm.strict_min = 1u; sm.need_eq = 0u; }
             else if (found) {
@@ -856,70 +934,43 @@ extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_ROW_GROUPS) void tess
         prim::block_sync();
     }
 
-    u32 mode = sm.mode;
-    u32 smin = sm.strict_min, th = sm.thresh, need_eq = sm.need_eq;
-    u32 eq_shift = sm.eq_shift, eq_count = sm.eq_count;
-    u32 pfx_hi = sm.prefix >> eq_shift;
-    u32 eq_off = TOPK_ROW_BUF - eq_count;
-    u32 eq_base = k - need_eq;
-    u32 want_gt = (mode == 2u) ? k : ((mode == 4u) ? eq_base : sm.gt_count);
-    u32 want_eq = (mode == 3u) ? eq_count : need_eq;
-    u32 run_gt = 0u, run_eq = 0u;
+    u32 mode = sm.mode, smin = sm.strict_min, th = sm.thresh, need_eq = sm.need_eq;
+    u32 eq_shift = sm.eq_shift, eq_count = sm.eq_count, pfx_hi = sm.prefix >> eq_shift;
+    u32 eq_off = TOPK_ROW_BUF - eq_count, eq_base = k - need_eq, above = 0u;
     constexpr u32 TILE = TOPK_THREADS * 4u;
-    for (u32 base = 0u; base < width; base += TILE) {
-        if (run_gt >= want_gt && run_eq >= want_eq) break;
-        u32 t_base = base + (tid << 2u);
-        u32 keys[4];
-        topk_load_tile4(xr, t_base, width, aligned, keys);
-        u32 c_gt = 0u, c_eq = 0u;
-#pragma unroll
-        for (u32 j = 0u; j < 4u; j++) {
-            u32 key = keys[j];
-            if (key == 0u) continue;
-            if (mode == 3u) {
-                u32 kh = key >> eq_shift;
-                if (kh > pfx_hi) c_gt += 1u;
-                else if (kh == pfx_hi) c_eq += 1u;
-            } else {
-                if (key >= smin) c_gt += 1u;
-                else if (need_eq > 0u && key == th) c_eq += 1u;
-            }
+
+    if (mode != 4u) {
+        u32 lane = tid & 31u;
+        for (u32 base = 0u; base < width; base += TILE * 2u) {
+            u32 t0 = base + (tid << 2u), t1 = t0 + TILE;
+            u32 keys0[4], keys1[4] = {0u, 0u, 0u, 0u};
+            topk_load_tile4(xr, t0, width, aligned, keys0);
+            if (t1 < width) topk_load_tile4(xr, t1, width, aligned, keys1);
+            u32 c_gt = 0u, c_eq = 0u;
+            topk_count4(keys0, mode, eq_shift, pfx_hi, smin, c_gt, c_eq);
+            topk_count4(keys1, mode, eq_shift, pfx_hi, smin, c_gt, c_eq);
+            u32 packed = c_gt | (c_eq << 16u);
+            if (!__any_sync(0xffffffffu, packed != 0u)) continue;
+            u32 pre = topk_warp_alloc_packed(packed, lane, &sm.run_packed);
+            u32 pos_gt = pre & 0xffffu, pos_eq = pre >> 16u;
+            topk_emit4(keys0, t0, mode, eq_shift, pfx_hi, smin, k, eq_count, eq_off, sm.kv, pos_gt, pos_eq);
+            topk_emit4(keys1, t1, mode, eq_shift, pfx_hi, smin, k, eq_count, eq_off, sm.kv, pos_gt, pos_eq);
         }
-        if (!__syncthreads_or(c_gt | c_eq)) continue;
-        u32 tile_tot = 0u;
-        u32 pre_p = topk_block_scan_packed(c_gt | (c_eq << 16u), tid, sm.w_sum, tile_tot);
-        u32 pos_gt = run_gt + (pre_p & 0xffffu);
-        u32 pos_eq = run_eq + (pre_p >> 16u);
-#pragma unroll
-        for (u32 j = 0u; j < 4u; j++) {
-            u32 key = keys[j];
-            if (key == 0u) continue;
-            u32 idx = t_base + j;
-            if (mode == 3u) {
-                u32 kh = key >> eq_shift;
-                if (kh > pfx_hi) {
-                    if (pos_gt < k) sm.kv[pos_gt] = topk_pack(key, idx);
-                    pos_gt += 1u;
-                } else if (kh == pfx_hi) {
-                    if (pos_eq < eq_count) sm.kv[eq_off + pos_eq] = topk_pack(key, idx);
-                    pos_eq += 1u;
-                }
-            } else {
-                if (key >= smin) {
-                    if (pos_gt < k) sm.kv[pos_gt] = topk_pack(key, idx);
-                    pos_gt += 1u;
-                } else if (need_eq > 0u && key == th) {
-                    if (pos_eq < need_eq) out_row[eq_base + pos_eq] = first + idx;
-                    pos_eq += 1u;
-                }
-            }
-        }
-        run_gt += tile_tot & 0xffffu;
-        run_eq += tile_tot >> 16u;
         prim::block_sync();
+        above = sm.run_packed & 0xffffu;
+    } else {
+        u32 run_gt = 0u, run_eq = 0u;
+        for (u32 base = 0u; base < width; base += TILE) {
+            if (run_gt >= eq_base && run_eq >= need_eq) break;
+            u32 t_base = base + (tid << 2u), keys[4];
+            topk_load_tile4(xr, t_base, width, aligned, keys);
+            u32 idxs[4] = {t_base, t_base + 1u, t_base + 2u, t_base + 3u};
+            topk_emit_ordered4(keys, idxs, tid, smin, th, k, eq_base, need_eq, first, sm.find.w_sum,
+                               sm.kv, out_row, run_gt, run_eq);
+        }
+        above = run_gt;
     }
 
-    u32 above = run_gt;
     if (above > 0u) {
         topk_bitonic_sort(sm.kv, above, width, tid);
         for (u32 p = tid; p < above; p += TOPK_THREADS) out_row[p] = first + (~u32(sm.kv[p]));

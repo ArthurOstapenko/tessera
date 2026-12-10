@@ -137,8 +137,8 @@ impl Text {
         match which {
             HIST => bins,
             FILTER => threads + 2 * warps + 8,
-            FINISH => 2 * self.tune.max_k() + bins + threads + warps + 8,
-            _ => (2 * self.tune.row_buf()).max(bins) + threads + 2 * warps + 10,
+            FINISH => 2 * self.tune.max_k() + bins + warps + 14,
+            _ => (2 * self.tune.row_buf()).max(4096) + 2 * warps + 18,
         }
     }
 
