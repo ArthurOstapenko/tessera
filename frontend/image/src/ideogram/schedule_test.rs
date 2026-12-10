@@ -64,3 +64,28 @@ fn ref_positions_anchor() {
     assert_eq!(pos[6], [14, 14, 14]);
     assert_eq!(pos[9], [14, 15, 15]);
 }
+
+#[test]
+fn batch_output_sizes() {
+    let square = (1024, 1024);
+    let one = resolve_sizes(None, &[Some((1000, 750)), Some((1000, 750))], square).unwrap();
+    assert_eq!(one, ((992, 736), Some((1000, 750))));
+    assert_eq!(
+        resolve_sizes(None, &[None, None], square).unwrap(),
+        (square, None)
+    );
+    let ask = Some((512, 256));
+    assert_eq!(
+        resolve_sizes(ask, &[Some((1000, 750)), None], square).unwrap(),
+        ((512, 256), None)
+    );
+    for firsts in [
+        [Some((1000, 750)), None],
+        [Some((1000, 750)), Some((800, 800))],
+    ] {
+        let err = resolve_sizes(None, &firsts, square)
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("width and height are required"), "{err}");
+    }
+}

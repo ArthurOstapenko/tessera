@@ -19,6 +19,8 @@ fn pictures() {
         ("size", json!("4x2")),
         ("n", json!(11)),
         ("response_format", json!("url")),
+        ("prompt", json!(["a square painter", "takes one prompt"])),
+        ("prompt", json!([])),
     ] {
         let body = json!({"prompt": "a", field: value});
         let (status, got) = json(&slot, "/v1/images/generations", Some(body));

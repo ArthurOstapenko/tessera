@@ -3,7 +3,9 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tessera_http::{Request, Response, base64};
-use tessera_tasks::api::{GenerateImage, ImageRequest, Painted, Sizes, error_status, fresh};
+use tessera_tasks::api::{
+    GenerateImage, ImageRequest, Painted, Prompts, Sizes, error_status, fresh,
+};
 use tessera_tasks::audio::multipart_parts;
 use tessera_tasks::png;
 use tessera_tasks::vision::decode_uri;
@@ -223,6 +225,7 @@ fn parse_multipart_edit(
         alpha,
         guidance,
         verify_caption,
+        batch: Vec::new(),
     })
 }
 
@@ -249,19 +252,46 @@ impl JsonImage {
     }
 }
 
-/// One image or a list of them.
+/// One image, a list, or one list per batch prompt.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum JsonImages {
     One(JsonImage),
     Many(Vec<JsonImage>),
+    Each(Vec<Vec<JsonImage>>),
+}
+
+impl JsonImages {
+    /// One list of reference bytes per prompt, for `prompts` prompts.
+    fn lists(&self, prompts: usize) -> Result<Vec<Vec<Vec<u8>>>, Response> {
+        let decode = |list: &[JsonImage]| -> Result<Vec<Vec<u8>>, Response> {
+            list.iter().map(|i| i.bytes("image")).collect()
+        };
+        let lists = match self {
+            Self::One(one) if prompts == 1 => vec![vec![one.bytes("image")?]],
+            Self::Many(many) if prompts == 1 => vec![decode(many)?],
+            Self::Each(each) if each.len() == prompts => {
+                each.iter().map(|l| decode(l)).collect::<Result<_, _>>()?
+            }
+            _ => {
+                return Err(bad(
+                    "a `prompt` list takes one image list per prompt",
+                    "image",
+                ));
+            }
+        };
+        if lists.iter().all(Vec::is_empty) {
+            return Err(bad("at least one `image` is required", "image"));
+        }
+        Ok(lists)
+    }
 }
 
 /// The JSON `/v1/images/edits` body.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct JsonEdit {
-    prompt: String,
+    prompt: Prompts,
     #[serde(alias = "images")]
     image: JsonImages,
     mask: Option<JsonImage>,
@@ -284,7 +314,11 @@ struct JsonEdit {
     _user: Option<String>,
 }
 
-fn parse_json_edit(body: &[u8], sizes: Sizes, allow_rect: bool) -> Result<ImageRequest, Response> {
+pub(crate) fn parse_json_edit(
+    body: &[u8],
+    sizes: Sizes,
+    allow_rect: bool,
+) -> Result<ImageRequest, Response> {
     let r: JsonEdit = serde_json::from_slice(body).map_err(|e| fail(400, e.to_string(), None))?;
     let n = r.n.unwrap_or(1);
     if n == 0 || n > MOST_IMAGES {
@@ -296,16 +330,10 @@ fn parse_json_edit(body: &[u8], sizes: Sizes, allow_rect: bool) -> Result<ImageR
     {
         return Err(bad("`b64_json` is the supported format", "response_format"));
     }
-    let references = match &r.image {
-        JsonImages::One(one) => vec![one.bytes("image")?],
-        JsonImages::Many(many) => many
-            .iter()
-            .map(|i| i.bytes("image"))
-            .collect::<Result<_, _>>()?,
-    };
-    if references.is_empty() {
-        return Err(bad("at least one `image` is required", "image"));
-    }
+    let prompts = r.prompt.list().map_err(|e| bad(e, "prompt"))?;
+    let lists = r.image.lists(prompts.len())?;
+    let mut batch = prompts.into_iter().zip(lists);
+    let (prompt, references) = batch.next().expect("a prompt list is not empty");
     let floats = [("mu", r.mu), ("std", r.std), ("alpha", r.alpha)];
     if let Some((name, _)) = floats
         .iter()
@@ -314,11 +342,12 @@ fn parse_json_edit(body: &[u8], sizes: Sizes, allow_rect: bool) -> Result<ImageR
         return Err(bad(format!("`{name}` must be a finite number"), name));
     }
     Ok(ImageRequest {
-        prompt: r.prompt,
+        prompt,
         n,
         seed: r.seed.unwrap_or_else(fresh),
         size: parse_size(r.size.as_deref(), sizes, allow_rect, true)?,
         references,
+        batch: batch.collect(),
         mask: r.mask.as_ref().map(|m| m.bytes("mask")).transpose()?,
         change_reference: (r.change_reference.as_ref())
             .map(|m| m.bytes("change_reference"))

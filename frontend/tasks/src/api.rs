@@ -475,6 +475,8 @@ pub struct ImageRequest {
     pub size: Option<(usize, usize)>,
     /// Encoded reference image bytes for image-to-image editing.
     pub references: Vec<Vec<u8>>,
+    /// More batch prompts, each with its own references.
+    pub batch: Vec<(String, Vec<Vec<u8>>)>,
     /// Optional binary edit mask bytes for snapback.
     pub mask: Option<Vec<u8>>,
     /// Optional alternate change-detection reference image for snapback.
@@ -487,6 +489,25 @@ pub struct ImageRequest {
     pub alpha: Option<f64>,
     pub guidance: Option<f32>,
     pub verify_caption: Option<bool>,
+}
+
+/// One prompt, or a batch, in a JSON image request.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(untagged)]
+pub enum Prompts {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Prompts {
+    /// The prompts in order. A batch must not be empty.
+    pub fn list(self) -> Result<Vec<String>, String> {
+        match self {
+            Self::One(p) => Ok(vec![p]),
+            Self::Many(all) if all.is_empty() => Err("`prompt` list is empty".into()),
+            Self::Many(all) => Ok(all),
+        }
+    }
 }
 
 /// A picture and the Magic Prompt rewrite of its prompt.
@@ -536,6 +557,9 @@ pub trait GenerateImage: Send + Sync {
     fn generate_request(&self, req: &ImageRequest) -> Result<Vec<Image>, Error> {
         if !req.references.is_empty() {
             return Err("this image model does not support reference image edits".into());
+        }
+        if !req.batch.is_empty() {
+            return Err(InvalidRequest("this image model takes one prompt".into()).into());
         }
         let s = self.sizes();
         let side = match req.size {

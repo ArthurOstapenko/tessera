@@ -210,16 +210,39 @@ pub(crate) fn snap_reference_size(width: usize, height: usize) -> (usize, usize)
 
 pub(crate) type ResolvedSizes = ((usize, usize), Option<(usize, usize)>);
 
-/// Resolves generation size `(gen_w, gen_h)` and optional final output size.
+/// The size every prompt's first reference has, as `_size_from_references`.
+fn batch_reference_size(firsts: &[Option<(usize, usize)>]) -> Result<(usize, usize), Error> {
+    let mut sizes = Vec::with_capacity(firsts.len());
+    for first in firsts {
+        let Some(size) = first else {
+            return Err(
+                "width and height are required for prompts without reference images".into(),
+            );
+        };
+        if !sizes.contains(size) {
+            sizes.push(*size);
+        }
+    }
+    sizes.sort_unstable();
+    match sizes[..] {
+        [one] => Ok(one),
+        _ => Err(format!(
+            "width and height are required when the prompts' first reference images differ in size: {sizes:?}"
+        )
+        .into()),
+    }
+}
+
+/// Generation size and exact output size, from each prompt's `firsts`.
 pub(crate) fn resolve_sizes(
     requested: Option<(usize, usize)>,
-    ref_sizes: &[(usize, usize)],
+    firsts: &[Option<(usize, usize)>],
     default_size: (usize, usize),
 ) -> Result<ResolvedSizes, Error> {
     let (gen_w, gen_h, exact_out) = match requested {
         Some((w, h)) => (w, h, None),
-        None if !ref_sizes.is_empty() => {
-            let (rw, rh) = ref_sizes[0];
+        None if firsts.iter().any(Option::is_some) => {
+            let (rw, rh) = batch_reference_size(firsts)?;
             let (sw, sh) = snap_reference_size(rw, rh);
             let exact = ((sw, sh) != (rw, rh)).then_some((rw, rh));
             (sw, sh, exact)
@@ -235,6 +258,11 @@ pub(crate) fn resolve_sizes(
         .into());
     }
     check_image_size("the output image", gen_w, gen_h)?;
+    Ok(((gen_w, gen_h), exact_out))
+}
+
+/// Checks one prompt's reference sizes and their token budget.
+pub(crate) fn check_references(ref_sizes: &[(usize, usize)]) -> Result<(), Error> {
     let mut ref_tokens = 0usize;
     for (i, &(rw, rh)) in ref_sizes.iter().enumerate() {
         let (sw, sh) = snap_reference_size(rw, rh);
@@ -248,7 +276,7 @@ pub(crate) fn resolve_sizes(
         )
         .into());
     }
-    Ok(((gen_w, gen_h), exact_out))
+    Ok(())
 }
 
 /// Computes `(t, h, w)` M-RoPE coordinates for reference latent grids.

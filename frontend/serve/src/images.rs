@@ -5,12 +5,12 @@ use crate::wire::{self, Bag, Bagged, Refusal, bad, refuse};
 use crate::{Slot, reply};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tessera_tasks::api::{ImageRequest, Painted, Sizes, error_status, fresh};
+use tessera_tasks::api::{ImageRequest, Painted, Prompts, Sizes, error_status, fresh};
 
 /// The `/v1/images/generations` body with optional Ideogram knobs.
 #[derive(Deserialize)]
 struct Images {
-    prompt: String,
+    prompt: Prompts,
     n: Option<usize>,
     size: Option<String>,
     response_format: Option<String>,
@@ -94,10 +94,14 @@ pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
             return Err(bad("`b64_json` is the supported format", "response_format"));
         }
         let seed = r.seed.unwrap_or_else(fresh);
+        let mut prompts = r.prompt.list().map_err(|e| bad(e, "prompt"))?.into_iter();
+        let prompt = prompts.next().expect("a prompt list is not empty");
+        let batch: Vec<_> = prompts.map(|p| (p, Vec::new())).collect();
         let painted = if paint.supports_rect() {
             let size = rect_size(r.size.as_deref(), paint.sizes())?;
             let req = ImageRequest {
-                prompt: r.prompt,
+                prompt,
+                batch,
                 n,
                 seed,
                 size: Some(size),
@@ -114,9 +118,11 @@ pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
             paint
                 .generate_painted(&req)
                 .map_err(|e| refuse(error_status(&e), e.to_string(), None))?
+        } else if !batch.is_empty() {
+            return Err(bad("the model takes one prompt", "prompt"));
         } else {
             let size = side(r.size.as_deref(), paint.sizes())?;
-            let images = (paint.generate(&r.prompt, n, seed, size))
+            let images = (paint.generate(&prompt, n, seed, size))
                 .map_err(|e| refuse(error_status(&e), e.to_string(), None))?;
             images.into_iter().map(Painted::from).collect()
         };
