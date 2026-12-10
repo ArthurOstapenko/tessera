@@ -646,7 +646,7 @@ fn fused_layer_norm() {
     assert_eq!(names(&big), ["block_add_ln_bsave"]);
 }
 
-/// Fused slice-rope and biased residual layer norm match the interpreter.
+/// Fused slice-rope, sliced norm-rope and biased ln match.
 #[test]
 fn fused_slice_ln() {
     use tessera_graph::DimName::Hidden;
@@ -659,6 +659,8 @@ fn fused_slice_ln() {
         nw: Norm,
         #[shape(Hidden)]
         nb: Vector,
+        #[shape(HeadDim)]
+        kn: Norm,
     }
     let qkv_dim = DimName::named("Qkv");
     let m = Model::new(vec![
@@ -686,10 +688,17 @@ fn fused_slice_ln() {
         .reshape(vec![Rows.into(), Heads.into(), HeadDim.into()])
         .mrope(&rot, 10_000.0, [18, 18, 0], false)
         .reshape(vec![Rows.into(), Hidden.into()]);
+    // Normed K slice at an odd column offset.
+    let k = qkv
+        .slice(1, 287u64, DimExpr::Dim(Hidden))
+        .reshape(vec![Rows.into(), Heads.into(), HeadDim.into()])
+        .rms_norm(&w.kn, 1e-6)
+        .mrope(&rot, 10_000.0, [18, 18, 0], false);
     let sum = res.add(&raw.add_vector(&w.ib));
     let ln = sum.center().rms_norm(&w.nw, 1e-6).add_vector(&w.nb);
     let g = m.finish([
         (Role::Logits, &q),
+        (Role::Logits, &k),
         (Role::Logits, &ln),
         (Role::Logits, &sum),
     ]);
@@ -706,6 +715,7 @@ fn fused_slice_ln() {
         noise.tensor(vec![144]),
         Tensor::f32(vec![144], (0..144).map(|_| 0.5 + noise.draw()).collect()),
         noise.tensor(vec![144]),
+        Tensor::f32(vec![72], (0..72).map(|_| 0.5 + noise.draw()).collect()),
     ];
     let inputs = [qkv_v, rot_v, res_v, raw_v];
     let want = run(&g, &ws, 0, &inputs).unwrap();
@@ -721,8 +731,9 @@ fn fused_slice_ln() {
             ns.contains(&"lane_add_ln_bsave"),
             "expected fused biased ln in {ns:?}"
         );
+        assert!(ns.contains(&"norm_rope"), "expected norm_rope in {ns:?}");
         assert!(
-            !ns.contains(&"strided_x4"),
+            !ns.iter().any(|n| n.starts_with("strided")),
             "strided_x4 should be fused in {ns:?}"
         );
         let off = testing::gap(plan, &settings, &ws, &inputs, &want);
