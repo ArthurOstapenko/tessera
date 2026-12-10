@@ -7,18 +7,8 @@ type Work<T> = Box<dyn FnOnce(&mut T) + Send>;
 
 /// `f`, run in this thread's check and sizing scopes.
 pub(crate) fn scoped<R>(f: impl FnOnce() -> R + Send) -> impl FnOnce() -> R + Send {
-    let check = tessera_engine::check::current_scope();
-    let sizer = tessera_engine::sizer::current_scope();
-    move || {
-        let f = || match sizer {
-            Some(scope) => scope.run(f),
-            None => f(),
-        };
-        match check {
-            Some(scope) => scope.run(f),
-            None => f(),
-        }
-    }
+    let scopes = tessera_engine::sizer::Scopes::current();
+    move || scopes.run(f)
 }
 
 /// Runs calls on `T` one at a time.

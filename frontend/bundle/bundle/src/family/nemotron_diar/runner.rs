@@ -334,15 +334,18 @@ impl NemotronDiarRunner {
         let manifest_owned = manifest.map(str::to_string);
         let cfg_clone = cfg.clone();
         let settings_clone = settings.clone();
+        let scopes = tessera_engine::sizer::Scopes::current();
         let join = std::thread::Builder::new()
             .name("tessera-diar".into())
             .spawn(move || {
-                let mut state = match WorkerState::open(
-                    &dir_owned,
-                    manifest_owned.as_deref(),
-                    cfg_clone,
-                    &settings_clone,
-                ) {
+                let mut state = match scopes.run(|| {
+                    WorkerState::open(
+                        &dir_owned,
+                        manifest_owned.as_deref(),
+                        cfg_clone,
+                        &settings_clone,
+                    )
+                }) {
                     Ok(s) => {
                         let _ = ready_tx.send(Ok((
                             s.model.device(),

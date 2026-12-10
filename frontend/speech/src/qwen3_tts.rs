@@ -712,11 +712,12 @@ impl Qwen3TtsScheduler {
         }
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<SpeechInfo, String>>(1);
+        let scopes = tessera_engine::sizer::Scopes::current();
         let handle = thread::Builder::new()
             .name("qwen3-tts-engine".into())
             .stack_size(8 << 20)
             .spawn(move || {
-                let (model, audio, info) = match init() {
+                let (model, audio, info) = match scopes.run(init) {
                     Ok(v) => v,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));

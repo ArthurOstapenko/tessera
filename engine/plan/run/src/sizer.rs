@@ -128,6 +128,35 @@ pub fn current_scope() -> Option<Scope> {
     top_active().map(Scope)
 }
 
+/// Captured check and sizing scopes for a spawned thread.
+#[derive(Clone)]
+pub struct Scopes {
+    check: Option<crate::check::Scope>,
+    sizer: Option<Scope>,
+}
+
+impl Scopes {
+    /// Captures the current thread's check and sizing scopes.
+    pub fn current() -> Self {
+        Self {
+            check: crate::check::current_scope(),
+            sizer: current_scope(),
+        }
+    }
+
+    /// Runs `f` inside the captured scopes.
+    pub fn run<R>(self, f: impl FnOnce() -> R) -> R {
+        let f = || match self.sizer {
+            Some(scope) => scope.run(f),
+            None => f(),
+        };
+        match self.check {
+            Some(scope) => scope.run(f),
+            None => f(),
+        }
+    }
+}
+
 /// Guard keeping byte-counting sizing mode active on this thread.
 #[must_use]
 pub struct SizerGuard {

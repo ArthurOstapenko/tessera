@@ -89,6 +89,12 @@ fn write_tiny_model(dir: &Path) {
 fn runner_parity() {
     let dir = Scratch::new("nemotron_asr_stream");
     write_tiny_model(&dir);
+    let sized = {
+        let guard = tessera_engine::sizer::sizing();
+        let _s = NemotronAsrStreamRunner::open(&dir, &Settings::default()).unwrap();
+        guard.sized()
+    };
+    assert!(sized.weights > 0 && sized.largest > 0);
     let r = NemotronAsrStreamRunner::open(&dir, &Settings::default()).unwrap();
     assert_eq!(r.info().model, "nemotron_asr_stream");
     assert_eq!((r.info().frame_ms, r.config().encoder.layers), (80, 2));

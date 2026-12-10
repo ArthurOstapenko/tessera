@@ -248,3 +248,20 @@ fn stage_var_disjoint() {
     .unwrap();
     assert_eq!(held.bytes(sa).unwrap(), small);
 }
+
+#[test]
+fn sizer_scoped_thread() {
+    let off = crate::sizer::Scopes::current();
+    assert!(
+        !std::thread::spawn(move || off.run(crate::sizer::counting))
+            .join()
+            .unwrap()
+    );
+    let _g = crate::sizer::sizing();
+    let on = crate::sizer::Scopes::current();
+    assert!(
+        std::thread::spawn(move || on.run(crate::sizer::counting))
+            .join()
+            .unwrap()
+    );
+}
