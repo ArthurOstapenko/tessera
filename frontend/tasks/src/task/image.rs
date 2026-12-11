@@ -40,6 +40,9 @@ pub struct Image {
     /// Flags the image pipelines own, passed to the load.
     #[arg(extra)]
     pub pipeline: Vec<String>,
+    /// Text for the negative guidance pass.
+    #[arg(flag = "--negative-prompt", value = "<text>", cli_only)]
+    pub negative_prompt: Option<String>,
     /// The PNG path. More pictures add a number to it.
     #[arg(flag = "-o", value = "<path>", cli_only)]
     pub out: Option<PathBuf>,
@@ -81,6 +84,7 @@ impl Run<&Model> for Image {
             || !self.refs.is_empty()
             || self.mask.is_some()
             || self.change_ref.is_some()
+            || self.negative_prompt.is_some()
         {
             let target_size = match (self.width, self.height, self.size) {
                 (Some(w), Some(h), _) => Some((w, h)),
@@ -104,6 +108,7 @@ impl Run<&Model> for Image {
                 seed,
                 size: target_size,
                 references,
+                negative_prompt: self.negative_prompt,
                 mask,
                 change_reference,
                 ..ImageRequest::default()

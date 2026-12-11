@@ -14,66 +14,107 @@ pub(crate) fn units(rows: usize, steps: usize, passes: usize) -> f64 {
     (steps * passes) as f64 * rows * (1.0 + rows / EVEN_ROWS)
 }
 
-/// Jobs waiting or running, and the seconds a unit took.
+/// Denoiser work and prompt expansions ahead of a request.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Work {
+    pub dit: f64,
+    pub prompts: usize,
+}
+
+/// Queued work and measured stage rates.
 pub(crate) struct Queue {
-    /// Longest planned wait for a new job. Zero: no bound.
     wait: Duration,
     state: Mutex<State>,
 }
 
 #[derive(Default)]
 struct State {
-    /// Units waiting or running.
-    held: f64,
-    /// Seconds and units of finished jobs.
-    ran: (f64, f64),
+    held: Work,
+    dit: Rate,
+    magic: Rate,
+}
+
+#[derive(Default)]
+struct Rate {
+    seconds: f64,
+    units: f64,
+}
+
+impl Rate {
+    fn record(&mut self, took: Duration, units: f64) {
+        if units > 0.0 {
+            self.seconds += took.as_secs_f64();
+            self.units += units;
+        }
+    }
+
+    fn seconds(&self, units: f64) -> f64 {
+        if self.units > 0.0 {
+            units * self.seconds / self.units
+        } else {
+            0.0
+        }
+    }
 }
 
 impl Queue {
     pub(crate) fn new(wait: Duration) -> Arc<Self> {
-        let state = Mutex::default();
-        Arc::new(Self { wait, state })
+        Arc::new(Self {
+            wait,
+            state: Mutex::default(),
+        })
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A place for `units` of work, else 429 past `wait`.
-    pub(crate) fn admit(self: &Arc<Self>, units: f64) -> Result<Ticket, Error> {
+    pub(super) fn admit(self: &Arc<Self>, work: Work) -> Result<Ticket, Error> {
         let mut state = self.state();
-        let (secs, done) = state.ran;
-        let ahead = state.held * secs / done;
+        let ahead =
+            state.dit.seconds(state.held.dit) + state.magic.seconds(state.held.prompts as f64);
+        self.check(ahead)?;
+        state.held.dit += work.dit;
+        state.held.prompts += work.prompts;
+        Ok(Ticket {
+            queue: self.clone(),
+            work,
+        })
+    }
+
+    fn check(&self, seconds: f64) -> Result<(), Error> {
         let most = self.wait.as_secs_f64();
-        if most > 0.0 && done > 0.0 && ahead > most {
-            let message = format!(
-                "the image queue holds about {ahead:.0} s of work, above --image-wait {most:.0}"
-            );
-            return Err(Refused::new(429, "rate_limit_exceeded", message).into());
+        if most > 0.0 && seconds > most {
+            let msg =
+                format!("image queue wait is about {seconds:.0} s, above --image-wait {most:.0}");
+            return Err(Refused::new(429, "rate_limit_exceeded", msg).into());
         }
-        state.held += units;
-        let queue = self.clone();
-        Ok(Ticket { queue, units })
+        Ok(())
     }
 }
 
 /// A job's place in the queue, given back on drop.
-pub(crate) struct Ticket {
+pub(super) struct Ticket {
     queue: Arc<Queue>,
-    units: f64,
+    work: Work,
 }
 
 impl Ticket {
-    /// Counts a finished run of `took` toward the rate.
-    pub(crate) fn ran(&self, took: Duration) {
+    pub(super) fn waited(&self, wait: Duration) -> Result<(), Error> {
+        self.queue.check(wait.as_secs_f64())
+    }
+
+    pub(super) fn ran(&self, total: Duration, magic: Duration) {
         let mut state = self.queue.state();
-        state.ran.0 += took.as_secs_f64();
-        state.ran.1 += self.units;
+        state.dit.record(total.saturating_sub(magic), self.work.dit);
+        state.magic.record(magic, self.work.prompts as f64);
     }
 }
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        self.queue.state().held -= self.units;
+        let mut state = self.queue.state();
+        state.held.dit -= self.work.dit;
+        state.held.prompts -= self.work.prompts;
     }
 }

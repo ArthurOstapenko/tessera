@@ -19,6 +19,8 @@ super::entry!(Entry {
 
 const IDEOGRAM_FLAGS: &[Flag] = &[
     Flag::count("--image-size", "<px>"),
+    Flag::count("--image-ref-cache-mib", "<MiB>"),
+    Flag::count("--image-output-pixels", "<pixels>"),
     Flag::count("--image-wait", "<s>"),
     Flag::count("--steps", "<n>"),
     Flag::text("--mu", "<f64>"),
@@ -35,6 +37,9 @@ const IDEOGRAM_FLAGS: &[Flag] = &[
     Flag::switch("--no-magic-prompt-grammar"),
     Flag::switch("--magic-prompt-prefix-cache"),
     Flag::switch("--fp8-attention"),
+    Flag::switch("--magic-prompt-cross-batch"),
+    Flag::count("--magic-prompt-lookahead", "<tokens>"),
+    Flag::count("--magic-prompt-slots", "<n>"),
     Flag::count("--fp8-attention-steps", "<n>"),
     Flag::switch("--no-snapback"),
     Flag::switch("--no-verify-caption"),
@@ -84,6 +89,11 @@ fn open_ideogram(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
     let mut opts = IdeogramOptions::default();
     opts.largest = load.count("--image-size", opts.largest);
+    let mib = load.count("--image-ref-cache-mib", opts.ref_cache_bytes >> 20);
+    opts.ref_cache_bytes = mib
+        .checked_mul(1 << 20)
+        .ok_or("reference cache size overflow")?;
+    opts.output_pixels = load.count("--image-output-pixels", opts.output_pixels);
     let wait = load.count("--image-wait", opts.wait.as_secs() as usize);
     opts.wait = std::time::Duration::from_secs(wait as u64);
     opts.steps = load.count("--steps", opts.steps);
@@ -115,6 +125,9 @@ fn open_ideogram(load: &Load, settings: Settings) -> Result<(), String> {
     if load.on("--no-magic-prompt-grammar") {
         opts.magic_grammar = false;
     }
+    opts.magic_cross_batch = load.on("--magic-prompt-cross-batch");
+    opts.magic_lookahead = load.count("--magic-prompt-lookahead", opts.magic_lookahead);
+    opts.magic_slots = load.count("--magic-prompt-slots", opts.magic_slots);
     opts.magic_prefix_cache = load.on("--magic-prompt-prefix-cache");
     opts.fp8_attention = load.on("--fp8-attention");
     opts.fp8_attention_steps = load.count("--fp8-attention-steps", opts.fp8_attention_steps);

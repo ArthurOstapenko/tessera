@@ -178,6 +178,14 @@
           "takes": true
         },
         {
+          "flag": "--image-ref-cache-mib",
+          "takes": true
+        },
+        {
+          "flag": "--image-output-pixels",
+          "takes": true
+        },
+        {
           "flag": "--image-wait",
           "takes": true
         },
@@ -240,6 +248,18 @@
         {
           "flag": "--fp8-attention",
           "takes": false
+        },
+        {
+          "flag": "--magic-prompt-cross-batch",
+          "takes": false
+        },
+        {
+          "flag": "--magic-prompt-lookahead",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt-slots",
+          "takes": true
         },
         {
           "flag": "--fp8-attention-steps",
@@ -584,6 +604,14 @@
           "takes": true
         },
         {
+          "flag": "--image-ref-cache-mib",
+          "takes": true
+        },
+        {
+          "flag": "--image-output-pixels",
+          "takes": true
+        },
+        {
           "flag": "--image-wait",
           "takes": true
         },
@@ -646,6 +674,18 @@
         {
           "flag": "--fp8-attention",
           "takes": false
+        },
+        {
+          "flag": "--magic-prompt-cross-batch",
+          "takes": false
+        },
+        {
+          "flag": "--magic-prompt-lookahead",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt-slots",
+          "takes": true
         },
         {
           "flag": "--fp8-attention-steps",
@@ -1054,6 +1094,14 @@
           "takes": true
         },
         {
+          "flag": "--image-ref-cache-mib",
+          "takes": true
+        },
+        {
+          "flag": "--image-output-pixels",
+          "takes": true
+        },
+        {
           "flag": "--image-wait",
           "takes": true
         },
@@ -1116,6 +1164,18 @@
         {
           "flag": "--fp8-attention",
           "takes": false
+        },
+        {
+          "flag": "--magic-prompt-cross-batch",
+          "takes": false
+        },
+        {
+          "flag": "--magic-prompt-lookahead",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt-slots",
+          "takes": true
         },
         {
           "flag": "--fp8-attention-steps",
@@ -1482,6 +1542,14 @@
           "takes": true
         },
         {
+          "flag": "--image-ref-cache-mib",
+          "takes": true
+        },
+        {
+          "flag": "--image-output-pixels",
+          "takes": true
+        },
+        {
           "flag": "--image-wait",
           "takes": true
         },
@@ -1544,6 +1612,18 @@
         {
           "flag": "--fp8-attention",
           "takes": false
+        },
+        {
+          "flag": "--magic-prompt-cross-batch",
+          "takes": false
+        },
+        {
+          "flag": "--magic-prompt-lookahead",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt-slots",
+          "takes": true
         },
         {
           "flag": "--fp8-attention-steps",
@@ -1924,6 +2004,14 @@
           "takes": true
         },
         {
+          "flag": "--image-ref-cache-mib",
+          "takes": true
+        },
+        {
+          "flag": "--image-output-pixels",
+          "takes": true
+        },
+        {
           "flag": "--image-wait",
           "takes": true
         },
@@ -1986,6 +2074,18 @@
         {
           "flag": "--fp8-attention",
           "takes": false
+        },
+        {
+          "flag": "--magic-prompt-cross-batch",
+          "takes": false
+        },
+        {
+          "flag": "--magic-prompt-lookahead",
+          "takes": true
+        },
+        {
+          "flag": "--magic-prompt-slots",
+          "takes": true
         },
         {
           "flag": "--fp8-attention-steps",
@@ -2233,6 +2333,14 @@
               "takes": true
             },
             {
+              "flag": "--image-ref-cache-mib",
+              "takes": true
+            },
+            {
+              "flag": "--image-output-pixels",
+              "takes": true
+            },
+            {
               "flag": "--image-wait",
               "takes": true
             },
@@ -2297,6 +2405,18 @@
               "takes": false
             },
             {
+              "flag": "--magic-prompt-cross-batch",
+              "takes": false
+            },
+            {
+              "flag": "--magic-prompt-lookahead",
+              "takes": true
+            },
+            {
+              "flag": "--magic-prompt-slots",
+              "takes": true
+            },
+            {
               "flag": "--fp8-attention-steps",
               "takes": true
             },
@@ -2330,6 +2450,10 @@
             },
             {
               "flag": "--clip",
+              "takes": true
+            },
+            {
+              "flag": "--negative-prompt",
               "takes": true
             },
             {

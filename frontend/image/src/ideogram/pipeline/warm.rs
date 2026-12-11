@@ -19,7 +19,7 @@ impl Ideogram46 {
         let (side, most) = (self.opts.largest.min(1024), self.opts.largest);
         let (hidden, layers, late) = (self.hidden, self.layers, self.late_steps() > 0);
         let ids = caption_ids(&self.rules.tokenizer, &[("", false, false)])?.remove(0);
-        let (bucket, pad, cond_h, img_ind) = self.condition(&ids, (&[], 0))?;
+        let (bucket, pad, cond_h, img_ind) = self.condition(&ids, (Vec::new(), 0))?;
         let none = "ideogram: no transformer to warm";
         let (mu, std, alpha) = (self.opts.mu, self.opts.std, self.opts.alpha);
         let sched = LogitNormalSchedule::for_resolution(side, side, mu, std, alpha);
@@ -51,7 +51,8 @@ impl Ideogram46 {
         let cond = StepConds::new(cond_h, img_ind, meta);
         if late {
             step_m.use_variant(1);
-            run_step(step_m, &cond, &zeros(grid), grid * grid, Input::Host(&mods))?;
+            let z = Tensor::f32(vec![grid * grid, IN_CHANNELS as usize], zeros(grid));
+            run_step(step_m, &cond, &z, Input::Host(&mods))?;
         }
         // The largest decoder first: the default one stays newest.
         if most > side {
@@ -67,9 +68,9 @@ impl Ideogram46 {
             seed: 0,
             grid: (grid, grid),
         };
-        let z = self.denoise(&d, 0)?;
-        self.vae_decode((grid, grid), &z)?;
-        if let Some(MagicEngine::Local(magic)) = &self.magic {
+        let z = self.denoise(&d, 0, None)?;
+        self.vae_decode((grid, grid), z.floats()?)?;
+        if let Some(MagicEngine::Local(magic)) = self.magic.get().as_deref() {
             magic.warm()?;
         }
         Ok(())

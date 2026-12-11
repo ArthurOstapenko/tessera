@@ -13,8 +13,9 @@ use super::schedule::MAX_TEXT_TOKENS;
 use image::ImageEncoder;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
-pub use local::LocalMagicPrompt;
-pub use remote::{HostedMagicPrompt, PRESETS, Preset, RemoteMagicPrompt};
+pub(crate) use local::LocalMagicPrompt;
+pub(crate) use remote::{HostedMagicPrompt, RemoteMagicPrompt};
+pub use remote::{PRESETS, Preset};
 use schema::CallKind;
 use serde_json::{Map, Value};
 use std::path::Path;
@@ -48,7 +49,7 @@ const INSTR_ENTRY_ORDER: &[&str] = &["type", "desc"];
 
 /// One expansion: the caption, and the brief it came from.
 #[derive(Clone, Debug)]
-pub struct Expansion {
+pub(crate) struct Expansion {
     pub caption: String,
     /// The text-to-image brief. `None` for edits and hosted presets.
     pub brief: Option<String>,
@@ -56,7 +57,7 @@ pub struct Expansion {
 
 /// System prompts loaded verbatim from `magic_prompt_lora/system_prompts.json`.
 #[derive(Clone, Debug, Default)]
-pub struct SystemPrompts {
+pub(crate) struct SystemPrompts {
     pub text_to_image_brief: String,
     pub text_to_image_caption: String,
     pub image_to_image: String,
@@ -93,7 +94,7 @@ impl SystemPrompts {
 
 /// Sampling parameters read from `magic_prompt_lora/generation_config.json`.
 #[derive(Clone, Copy, Debug)]
-pub struct GenDefaults {
+pub(crate) struct GenDefaults {
     pub temperature: f32,
     pub top_p: f32,
     pub top_k: usize,
@@ -202,23 +203,25 @@ fn chat_text(system_prompt: &str, user_text: &str, images: usize) -> String {
     out
 }
 
-type Shrunk = (Vec<Vec<u8>>, Vec<(usize, usize)>);
+/// Encoded references and their original sizes.
+#[derive(Default)]
+pub(super) struct MagicImages {
+    pub images: Vec<Vec<u8>>,
+    pub sizes: Vec<(usize, usize)>,
+}
 
-/// References as training shrank them, and their original sizes.
-fn shrink_all(references: &[Vec<u8>], decoded: &[RgbImage]) -> Result<Shrunk, Error> {
-    if references.len() != decoded.len() {
-        return Err("magic prompt needs every reference decoded".into());
+impl MagicImages {
+    /// Hosted presets take JPEGs. The local adapter keeps small uploads.
+    pub fn push(&mut self, raw: &[u8], im: &RgbImage, hosted: bool) -> Result<(), Error> {
+        let bytes = if hosted || im.width.max(im.height) > REFERENCE_MAX_SIDE_PX {
+            encode_jpeg(&thumbnail(im, REFERENCE_MAX_SIDE_PX))?
+        } else {
+            raw.to_vec()
+        };
+        self.images.push(bytes);
+        self.sizes.push((im.width, im.height));
+        Ok(())
     }
-    let mut shrunk = Vec::with_capacity(references.len());
-    let mut sizes = Vec::with_capacity(references.len());
-    for (raw, im) in references.iter().zip(decoded) {
-        sizes.push((im.width, im.height));
-        shrunk.push(match im.width.max(im.height) <= REFERENCE_MAX_SIDE_PX {
-            true => raw.clone(),
-            false => encode_jpeg(&thumbnail(im, REFERENCE_MAX_SIDE_PX))?,
-        });
-    }
-    Ok((shrunk, sizes))
 }
 
 /// Quality 90 like Pillow, but with 4:4:4 chroma, not 4:2:0.
@@ -444,7 +447,8 @@ pub struct Ask<'a> {
     pub prompt: &'a str,
     pub aspect_ratio: &'a str,
     pub references: &'a [Vec<u8>],
-    pub decoded: &'a [RgbImage],
+    pub sizes: &'a [(usize, usize)],
+    pub peer: Option<tessera_http::Peer>,
     pub seed: Option<u64>,
 }
 
@@ -493,10 +497,9 @@ pub(crate) fn expand_as_trained(
     ask: &Ask,
     accept: &Accept,
 ) -> Result<Expansion, Error> {
-    let shrunk = shrink_all(ask.references, ask.decoded)?;
     let edit = match ask.references.is_empty() {
         true => None,
-        false => Some(i2i_user_text(ask.prompt, &shrunk.1, true)?),
+        false => Some(i2i_user_text(ask.prompt, ask.sizes, true)?),
     };
     let first = t2i_user_turn(ask.aspect_ratio, ask.prompt);
     let mut calls = Budgeted {
@@ -507,11 +510,12 @@ pub(crate) fn expand_as_trained(
     let mut brief: Option<String> = None;
     let mut k = 0;
     loop {
+        super::wanted(ask.peer.as_ref())?;
         let seed = seed_of(ask.seed, k);
         let tried = match (&edit, &brief) {
             (Some(user), _) => {
                 let text = [prompts.image_to_image.as_str(), user];
-                let resp = calls.ask(CallKind::Edit, text, &shrunk.0, seed);
+                let resp = calls.ask(CallKind::Edit, text, ask.references, seed);
                 resp.and_then(|r| accepted(extract_instruction_caption(&r), accept))
             }
             (None, None) => {
@@ -553,7 +557,7 @@ pub(crate) fn expand_as_trained(
 }
 
 /// Active Magic Prompt backend: local Qwen3-VL, LoRA server or hosted.
-pub enum MagicEngine {
+pub(crate) enum MagicEngine {
     Local(LocalMagicPrompt),
     Remote(RemoteMagicPrompt),
     Hosted(HostedMagicPrompt),

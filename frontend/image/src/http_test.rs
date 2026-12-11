@@ -26,10 +26,16 @@ fn edit(body: Value) -> Result<ImageRequest, String> {
 #[test]
 fn json_edit_batches() {
     let (a, b) = ("data:image/png;base64,AAAA", "data:image/png;base64,AQID");
-    let req = edit(json!({"prompt": ["one", "two", "three"], "steps": 4,
-        "images": [[{"image_url": a}], [], [b, {"image_url": a}]]}))
+    let req = edit(
+        json!({"prompt": ["one", "two", "three"], "steps": 4, "negative_prompt":"haze", "guidance_scale":2.5,
+        "images": [[{"image_url": a}], [], [b, {"image_url": a}]]}),
+    )
     .unwrap();
     assert_eq!(req.steps, Some(4));
+    assert_eq!(
+        (req.negative_prompt.as_deref(), req.guidance),
+        (Some("haze"), Some(2.5))
+    );
     assert_eq!(
         (req.prompt.as_str(), req.references.clone()),
         ("one", vec![vec![0, 0, 0]])

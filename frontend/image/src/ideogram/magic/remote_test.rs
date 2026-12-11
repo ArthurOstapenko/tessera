@@ -13,7 +13,8 @@ fn hosted_prompt_messages() {
     assert!(system.ends_with("`on a transparent background`."));
     let user = "TARGET IMAGE ASPECT RATIO: 3:2 (width:height).\nUser idea: a cat";
     assert_eq!(t2i[1]["content"], user);
-    let i2i = i2i_messages("make it red", &[synthetic_rgb(70, 10, 3)]).unwrap();
+    let jpeg = encode_jpeg(&synthetic_rgb(70, 10, 3)).unwrap();
+    let i2i = i2i_messages("make it red", &[jpeg], &[(70, 10)]).unwrap();
     assert!(
         i2i[0]["content"]
             .as_str()
@@ -56,9 +57,7 @@ fn hosted_presets_openrouter() {
     let ask = |aspect_ratio| Ask {
         prompt: "a cat",
         aspect_ratio,
-        references: &[],
-        decoded: &[],
-        seed: None,
+        ..Ask::default()
     };
     let exp = exp.expand(&ask("16:9"), &|_| Ok(())).unwrap();
     let want = r#"{"high_level_description":"x","compositional_deconstruction":{"background":"b","elements":[{"desc":"d","type":"obj"}]}}"#;

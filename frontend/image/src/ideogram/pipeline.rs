@@ -1,12 +1,12 @@
 //! End-to-end Ideogram 4.6 dev text-to-image and image-to-image pipeline.
 
 use crate::http::Refused;
-use crate::ideogram::intake::{Finish, Job, Piece};
+use crate::ideogram::intake::{Job, Piece};
 use crate::ideogram::magic::mode::{fetch_adapter, has_adapter, open_engine, planned_bytes};
 use crate::ideogram::magic::{Ask, Expansion, Fault, MagicEngine, lowest_terms_aspect};
 use crate::ideogram::overlap::pipelined;
-use crate::ideogram::queue::Queue;
-use crate::ideogram::request::{Plan, Rules, caption_ids, check, drawable, prompt_ids};
+use crate::ideogram::queue::{Queue, Ticket, Work};
+use crate::ideogram::request::{Plan, Rules, caption_ids, check, drawable};
 use crate::ideogram::safety::HiveKeys;
 use crate::ideogram::schedule::{
     AE_SCALE_FACTOR, LogitNormalSchedule, MAX_REF_TOKENS, MAX_TEXT_TOKENS, PIXELS_PER_OUTPUT_TOKEN,
@@ -35,16 +35,19 @@ use tessera_tasks::api::{
 };
 use tessera_tasks::flow::{Hook, Scripted, Step};
 use tessera_tasks::klein::noise;
-use tessera_tasks::vision::{RgbImage, decode_image};
+use tessera_tasks::vision::RgbImage;
 use tessera_tasks::{Error, Worker};
 use tessera_tokenize::hf::Hf;
 
+mod expand;
+mod refs;
+mod sample;
 mod warm;
 
 type RefEncoded = (Vec<f32>, Vec<(usize, usize)>);
 
 /// Why an Auto mode server stopped running Magic Prompt.
-const MAGIC_FAILED: &str = "magic prompt could not open on this server";
+pub(super) const MAGIC_FAILED: &str = "magic prompt could not open on this server";
 
 pub use crate::ideogram::magic::mode::MagicMode;
 
@@ -57,6 +60,10 @@ const VAE_MARGIN: u64 = 10;
 #[derive(Clone, Debug)]
 pub struct IdeogramOptions {
     pub largest: usize,
+    /// Returned pixel limit. Zero permits the source dimensions.
+    pub output_pixels: usize,
+    /// Packed reference latents kept per model, in bytes.
+    pub ref_cache_bytes: usize,
     pub steps: usize,
     pub mu: f64,
     pub std: f64,
@@ -68,6 +75,12 @@ pub struct IdeogramOptions {
     pub magic_dtype: String,
     pub magic_head_dtype: String,
     pub magic_grammar: bool,
+    /// Concurrent local Magic Prompt generations.
+    pub magic_slots: usize,
+    /// Shares local slots across HTTP requests. Batching may change captions.
+    pub magic_cross_batch: bool,
+    /// Target-verified suffix tokens for single-slot Magic Prompt.
+    pub magic_lookahead: usize,
     /// Keeps system prompt rows between calls. Changes sampled text.
     pub magic_prefix_cache: bool,
     /// INT8 QK and FP8 PV attention in the DiT.
@@ -92,6 +105,10 @@ impl Default for IdeogramOptions {
         Self {
             // Plans OpenAI's 1536x1024 and 1024x1536 sizes.
             largest: 1536,
+            output_pixels: 0,
+            ref_cache_bytes: MAX_REF_TOKENS
+                * tessera_engine::ideogram46::REF_CHANNELS as usize
+                * size_of::<f32>(),
             steps: TURBO_STEPS,
             mu: TURBO_MU,
             std: TURBO_STD,
@@ -103,6 +120,9 @@ impl Default for IdeogramOptions {
             magic_dtype: "int4_g32".into(),
             magic_head_dtype: "mxfp8".into(),
             magic_grammar: true,
+            magic_slots: 1,
+            magic_cross_batch: false,
+            magic_lookahead: 0,
             magic_prefix_cache: false,
             fp8_attention: false,
             fp8_attention_steps: LATE_ATTENTION_STEPS,
@@ -136,10 +156,11 @@ pub struct Ideogram46 {
     max_cond: usize,
     max_img: usize,
     vae: Lru<Vae>,
+    encoded_refs: refs::RefCache,
     /// Free bytes the VAE cache leaves for other growth.
     vae_reserve: u64,
     mods: Mods,
-    magic: Option<MagicEngine>,
+    magic: expand::MagicSlot,
     offload: bool,
     /// Whether offload leaves Magic Prompt open between requests.
     keep_magic: bool,
@@ -299,7 +320,16 @@ impl Ideogram46 {
         opts: IdeogramOptions,
         progress: &Progress,
     ) -> Result<Self, Error> {
+        if opts.magic_cross_batch && opts.magic_slots < 2 {
+            return Err("--magic-prompt-cross-batch needs at least two local slots".into());
+        }
+        if opts.magic_lookahead > 0 && (opts.magic_slots != 1 || opts.magic_prefix_cache) {
+            return Err("Magic Prompt lookup needs one slot and a private KV cache".into());
+        }
         let max_img = plan_tokens(opts.largest)?;
+        if opts.magic_slots == 0 || u32::try_from(opts.magic_slots).is_err() {
+            return Err("--magic-prompt-slots needs a nonzero u32 slot count".into());
+        }
         fetch_adapter(&dir, &opts.magic_mode, &settings, progress)?;
         let tokenizer = Arc::new(Hf::open(&dir.join("tokenizer/tokenizer.json"))?);
         let max_cond = MAX_TEXT_TOKENS + MAX_REF_TOKENS;
@@ -307,11 +337,14 @@ impl Ideogram46 {
         let platform = tessera_engine::sizer::platform(&settings);
         let mut opts = opts;
         opts.shape = super::fused_knobs(&opts.shape)?;
+        let tiled = super::tiled_blocks(&opts.shape, &platform.arch);
         if opts.transformer_dtype == "auto" {
             // FP8 checkpoints keep their codes, others take MXFP8.
             opts.transformer_dtype = match platform.mxfp8_tile() {
-                Some(_) if fp8_rows(&dir)? => "fp8".into(),
-                Some(_) if super::tiled_blocks(&opts.shape, &platform.arch) => "mxfp8_tile".into(),
+                Some(_) if opts.loras.is_empty() && fp8_rows(&dir)? => {
+                    if tiled { "fp8_tile" } else { "fp8" }.into()
+                }
+                Some(_) if tiled => "mxfp8_tile".into(),
                 Some(_) => "mxfp8".into(),
                 None => "bf16".into(),
             };
@@ -321,7 +354,9 @@ impl Ideogram46 {
             return Err(msg.into());
         }
         // Only Blackwell MXFP8 tiles read per-row FP8 codes.
-        if opts.transformer_dtype == "fp8" && platform.mxfp8_tile().is_none() {
+        if matches!(opts.transformer_dtype.as_str(), "fp8" | "fp8_tile")
+            && platform.mxfp8_tile().is_none()
+        {
             let msg = "--transformer-dtype fp8 needs FP8 block-scaled MMA: CUDA sm_120 or sm_121 \
                        (pass mxfp8 or auto on this GPU)";
             return Err(msg.into());
@@ -332,8 +367,16 @@ impl Ideogram46 {
         let (dit, te) = (&opts.transformer_dtype, &opts.text_encoder_dtype);
         let stages = stage_bytes(&dir, dit, te)?;
         let mut magic = 0;
+        let mut magic_planned = true;
         if matches!(opts.magic_mode, MagicMode::Local | MagicMode::Auto) && has_adapter(&dir) {
-            magic = planned_bytes(&dir, &tokenizer, &opts, &overrides.under("text_encoder"))?;
+            match planned_bytes(&dir, &tokenizer, &opts, &overrides.under("text_encoder")) {
+                Ok(bytes) => magic = bytes,
+                Err(e) if opts.magic_mode == MagicMode::Auto => {
+                    progress.note(&format!("magic prompt off: {e}"));
+                    magic_planned = false;
+                }
+                Err(e) => return Err(e),
+            }
         }
         let bytes = stages.iter().sum::<u64>().saturating_add(magic);
         let offload = platform.integrated && bytes > 0 && platform.memory < bytes.saturating_mul(2);
@@ -355,6 +398,7 @@ impl Ideogram46 {
             .map(|s| Box::new(s) as Box<dyn Hook>);
 
         let magic = match opts.magic_mode {
+            _ if !magic_planned => Err(MAGIC_FAILED),
             MagicMode::Off => Err("magic prompt is off on this server"),
             MagicMode::Auto if !has_adapter(&dir) => Err("this server has no Magic Prompt adapter"),
             _ => Ok(()),
@@ -376,9 +420,10 @@ impl Ideogram46 {
             max_cond,
             max_img,
             vae: Lru::default(),
+            encoded_refs: refs::RefCache::default(),
             vae_reserve: platform.memory / VAE_MARGIN,
             mods: Mods::default(),
-            magic: None,
+            magic: Default::default(),
             offload,
             keep_magic,
             hook,
@@ -391,9 +436,11 @@ impl Ideogram46 {
             // Keep page cache warm across shared text_encoder and magic shards.
             let keep = (will_magic && !dry).then(|| tessera_checkpoint::keep_page_cache(&pipe.dir));
             pipe.text_encoder = Some(pipe.open_text_encoder(progress)?);
-            pipe.magic = pipe.open_magic(progress)?;
-            if will_magic && pipe.magic.is_none() {
-                pipe.rules.magic = Err(MAGIC_FAILED);
+            if pipe.rules.magic().is_ok() {
+                pipe.magic.set(pipe.open_magic(progress)?);
+            }
+            if will_magic && pipe.magic.get().is_none() {
+                pipe.rules.disable_magic(MAGIC_FAILED);
             }
             drop(keep);
             let (cond, adaln, step_m, hidden, layers) = pipe.open_transformer(progress)?;
@@ -435,7 +482,7 @@ impl Ideogram46 {
     }
 
     /// Conditioning rows for `ids`, text features kept on the device.
-    fn condition(&mut self, ids: &[u32], refs: (&[f32], usize)) -> Result<Projected, Error> {
+    fn condition(&mut self, ids: &[u32], refs: (Vec<f32>, usize)) -> Result<Projected, Error> {
         let te = self
             .text_encoder
             .as_mut()
@@ -452,11 +499,13 @@ impl Ideogram46 {
         &mut self,
         ids: &[u32],
         uncond_ids: Option<&[u32]>,
-        refs: (&[f32], usize),
+        refs: (Vec<f32>, usize),
     ) -> Result<(Projected, Option<Projected>), Error> {
         if !self.offload {
             let cond = self.condition(ids, refs)?;
-            let uncond = uncond_ids.map(|u| self.condition(u, refs)).transpose()?;
+            let uncond = uncond_ids
+                .map(|u| self.condition(u, (Vec::new(), 0)))
+                .transpose()?;
             return Ok((cond, uncond));
         }
         let (cond, uncond) = self.encode_text_pair(ids, uncond_ids)?;
@@ -464,7 +513,12 @@ impl Ideogram46 {
         let cond_m = self.cond_model.as_mut().expect("cond model");
         let cond = project_cond(cond_m, Input::Host(&cond), refs, self.hidden)?;
         let uncond = match uncond {
-            Some(u) => Some(project_cond(cond_m, Input::Host(&u), refs, self.hidden)?),
+            Some(u) => Some(project_cond(
+                cond_m,
+                Input::Host(&u),
+                (Vec::new(), 0),
+                self.hidden,
+            )?),
             None => None,
         };
         Ok((cond, uncond))
@@ -481,86 +535,6 @@ impl Ideogram46 {
             self.layers = l;
         }
         Ok(())
-    }
-
-    fn encode_references(&mut self, refs: &[Arc<RgbImage>]) -> Result<RefEncoded, Error> {
-        if refs.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        let mut all = Vec::new();
-        let mut grids = Vec::with_capacity(refs.len());
-        for snapped in refs {
-            let lat_h = snapped.height / AE_SCALE_FACTOR;
-            let lat_w = snapped.width / AE_SCALE_FACTOR;
-            let (dir, settings, overrides) = (&self.dir, &self.settings, &self.overrides);
-            let shape = &self.opts.shape;
-            let open = || {
-                VaeEncoder::open(dir, [lat_h, lat_w], settings, overrides, shape).map(Vae::Encoder)
-            };
-            let key = (Half::Encoder, lat_h, lat_w);
-            let budget = self.vae_budget();
-            let Vae::Encoder(enc) = self.vae.get(key, budget, open)? else {
-                return Err("VAE cache holds a decoder under an encoder key".into());
-            };
-            let encoded = enc.encode(snapped);
-            if encoded.is_err() {
-                self.vae.remove(key);
-            }
-            let (packed, gh, gw) = encoded?;
-            all.extend_from_slice(&packed);
-            grids.push((gh, gw));
-        }
-        if self.offload {
-            self.vae.clear_half(Half::Encoder);
-        }
-        Ok((all, grids))
-    }
-
-    /// The Magic Prompt rewrite of one prompt, if planned.
-    fn expand(
-        &mut self,
-        plan: &Plan,
-        (prompt, raw): (&str, &[Vec<u8>]),
-        refs: &[RgbImage],
-        seed: u32,
-    ) -> Result<Option<Expansion>, Error> {
-        // An Auto mode server whose engine failed draws raw prompts.
-        if !plan.use_magic || self.rules.magic.is_err() {
-            return Ok(None);
-        }
-        let ar = lowest_terms_aspect(plan.size.0, plan.size.1)?;
-        let ask = Ask {
-            prompt,
-            aspect_ratio: &ar,
-            references: raw,
-            decoded: refs,
-            seed: Some(u64::from(seed)),
-        };
-        // A stopped worker reopens, once for this prompt.
-        for again in [false, true] {
-            if self.magic.as_ref().is_some_and(|m| !m.alive()) {
-                Progress::default().note("magic prompt worker stopped; reopening it");
-                self.magic = None;
-            }
-            if self.magic.is_none() {
-                self.magic = self.open_magic(&Progress::default())?;
-            }
-            let Some(engine) = self.magic.as_ref() else {
-                self.rules.magic = Err(MAGIC_FAILED);
-                return Ok(None);
-            };
-            let tokenizer = &self.rules.tokenizer;
-            let accept = |caption: &str| {
-                let fits = caption_ids(tokenizer, &[(caption, !raw.is_empty(), true)]);
-                fits.map_err(|e| Fault::Long(e.to_string()))?;
-                drawable(tokenizer, &self.verifier, caption, plan.verify).map_err(Fault::Answer)
-            };
-            match engine.expand(&ask, &accept) {
-                Err(_) if !again && !engine.alive() => continue,
-                got => return got.map(Some),
-            }
-        }
-        unreachable!("the second pass returns")
     }
 
     /// Verifies JSON captions, each with whether Magic Prompt wrote it.
@@ -593,142 +567,45 @@ impl Ideogram46 {
     }
 
     /// Runs `job` for `client`, unless the server stops first.
-    fn serve(&mut self, mut job: Job, client: Option<Peer>) -> Result<Vec<Painted>, Error> {
+    fn serve(
+        &mut self,
+        mut job: Job,
+        client: Option<Peer>,
+        ticket: &Ticket,
+    ) -> Result<Vec<Painted>, Error> {
         if Drain::stopped() {
             let stopping = "the server is stopping: retry on another one";
             return Err(Refused::new(503, "server_shutting_down", stopping).into());
         }
         self.client = client;
-        let painted = self.run_job(&mut job);
+        let painted = self.run_job(&mut job, None, None, Some(ticket));
         self.client = None;
         painted
     }
 
     /// Fails once the client left: nobody reads the answer.
     fn wanted(&self) -> Result<(), Error> {
-        match self.client.as_ref().is_some_and(Peer::left) {
-            true => Err(Refused::new(499, "client_closed_request", "the client left").into()),
-            false => Ok(()),
-        }
-    }
-
-    /// Makes `job.n` images for each prompt, as its plan checked.
-    fn run_job(&mut self, job: &mut Job) -> Result<Vec<Painted>, Error> {
-        let plan = &job.plan;
-        let mut expansions = Vec::with_capacity(job.pieces.len());
-        for (piece, raw) in job.pieces.iter().zip(std::mem::take(&mut job.magic)) {
-            self.wanted()?;
-            // Magic Prompt reads a prompt's full references together.
-            let full: Result<Vec<_>, _> = raw.iter().map(|b| decode_image(b)).collect();
-            expansions.push(self.expand(plan, (&piece.prompt, &raw), &full?, job.seed)?);
-        }
-        self.wanted()?;
-        if self.offload && !self.keep_magic {
-            self.magic = None;
-        }
-        let mut captions = Vec::with_capacity(job.pieces.len());
-        for (piece, exp) in job.pieces.iter().zip(&expansions) {
-            let caption = exp
-                .as_ref()
-                .map_or(piece.prompt.as_str(), |e| e.caption.as_str());
-            captions.push((caption, !piece.refs.is_empty(), exp.is_some()));
-        }
-        let written: Vec<_> = captions.iter().map(|&(c, _, magic)| (c, magic)).collect();
-        self.verify_captions(&written, plan.verify)?;
-        let ids = caption_ids(&self.rules.tokenizer, &captions)?;
-        let n = job.n;
-        let mut painted = Vec::with_capacity(n * job.pieces.len());
-        for (k, (piece, exp)) in job.pieces.iter().zip(&expansions).enumerate() {
-            let seed = u64::from(job.seed).wrapping_add((k * n) as u64);
-            for image in self.paint(plan, piece, &ids[k], (seed, n), &job.finish)? {
-                painted.push(Painted {
-                    image,
-                    caption: exp.as_ref().map(|e| e.caption.clone()),
-                    brief: exp.as_ref().and_then(|e| e.brief.clone()),
-                });
-            }
-        }
-        Ok(painted)
-    }
-
-    /// Samples `n` images for one prompt, from noise seeds `seed..`.
-    fn paint(
-        &mut self,
-        plan: &Plan,
-        piece: &Piece,
-        token_ids: &[u32],
-        (seed, n): (u64, usize),
-        finish: &Finish,
-    ) -> Result<Vec<Image>, Error> {
-        let (gen_w, gen_h) = plan.size;
-        let grid_h = gen_h / PIXELS_PER_OUTPUT_TOKEN;
-        let grid_w = gen_w / PIXELS_PER_OUTPUT_TOKEN;
-        let has_refs = !piece.refs.is_empty();
-        let num_text = token_ids.len();
-        let use_cfg = (plan.guidance - 1.0).abs() > 1e-6;
-        let empty_ids = match use_cfg {
-            true => Some(prompt_ids(&self.rules.tokenizer, "", has_refs)?),
-            false => None,
-        };
-        let (ref_latents, ref_grids) = self.encode_references(&piece.refs)?;
-        let num_ref: usize = ref_grids.iter().map(|&(h, w)| h * w).sum();
-        let refs = (ref_latents.as_slice(), num_ref);
-        let (c, u) = self.condition_pair(token_ids, empty_ids.as_deref(), refs)?;
-        let conds = |(bucket, pad, cond_h, img_ind): Projected, text: usize| {
-            let meta = pack_step_meta(pad, text, &ref_grids, bucket, grid_h, grid_w);
-            StepConds::new(cond_h, img_ind, meta)
-        };
-        let cond = conds(c, num_text);
-        let uncond = empty_ids.zip(u).map(|(ids, u)| conds(u, ids.len()));
-
-        let denoise = Denoise {
-            cond,
-            uncond,
-            sched: plan.sched,
-            steps: plan.steps,
-            guidance: plan.guidance,
-            seed,
-            grid: (grid_h, grid_w),
-        };
-        let finish = |rgb| finish.finish(piece, rgb);
-        let images = if self.offload {
-            let mut latents = Vec::with_capacity(n);
-            for sample_i in 0..n {
-                latents.push(self.denoise(&denoise, sample_i)?);
-            }
-            self.cond_model = None;
-            self.adaln_model = None;
-            self.step_model = None;
-            let decode = |z: Vec<f32>| {
-                self.wanted()?;
-                self.vae_decode((grid_h, grid_w), &z)
-            };
-            pipelined(latents, decode, finish)?
-        } else {
-            let make = |sample_i| {
-                let z = self.denoise(&denoise, sample_i)?;
-                self.wanted()?;
-                self.vae_decode((grid_h, grid_w), &z)
-            };
-            pipelined(0..n, make, finish)?
-        };
-        if self.offload {
-            self.vae.clear_half(Half::Decoder);
-        }
-        Ok(images)
+        super::wanted(self.client.as_ref())
     }
 
     /// Denoises sample `sample_i` of one prompt from its seeded noise.
-    fn denoise(&mut self, d: &Denoise, sample_i: usize) -> Result<Vec<f32>, Error> {
+    fn denoise(
+        &mut self,
+        d: &Denoise,
+        sample_i: usize,
+        initial: Option<&[f32]>,
+    ) -> Result<Tensor, Error> {
         let (grid_h, grid_w) = d.grid;
         let img_rows = grid_h * grid_w;
         let (steps, sched) = (d.steps, d.sched);
         let chunk = MAX_ADALN_STEPS as usize;
         let (hidden, layers) = (self.hidden, self.layers);
-        let mut z = noise(
-            d.seed.wrapping_add(sample_i as u64),
-            img_rows * IN_CHANNELS as usize,
-        );
+        let width = img_rows * IN_CHANNELS as usize;
+        let values = match initial {
+            Some(batch) => batch[sample_i * width..(sample_i + 1) * width].to_vec(),
+            None => noise(d.seed.wrapping_add(sample_i as u64), width),
+        };
+        let mut z = Tensor::f32(vec![img_rows, IN_CHANNELS as usize], values);
         let mut moved: Option<f32> = None;
         for idx in 0..steps {
             self.wanted()?;
@@ -742,7 +619,7 @@ impl Ideogram46 {
                 channels: IN_CHANNELS as usize,
             };
             if let Some(h) = self.hook.as_deref_mut() {
-                h.before(&step_ctx, &mut z)?;
+                h.before(&step_ctx, z.view_mut().as_f32_mut()?)?;
             }
             let adaln_m = self.adaln_model.as_mut().expect("adaln model");
             let (single, cached);
@@ -764,11 +641,16 @@ impl Ideogram46 {
             let late = early < TURBO_STEPS && idx * TURBO_STEPS >= early * steps;
             let step_m = self.step_model.as_mut().expect("step model");
             step_m.use_variant(usize::from(late));
-            let pos_v = run_step(step_m, &d.cond, &z, img_rows, mod_all)?;
+            let pos_v = run_step(step_m, &d.cond, &z, mod_all)?;
             let mut v = match &d.uncond {
                 Some(uncond) => {
-                    let mut base = run_step(step_m, uncond, &z, img_rows, mod_all)?;
-                    for (b, p) in base.iter_mut().zip(&pos_v) {
+                    let mut base = run_step(step_m, uncond, &z, mod_all)?;
+                    for (b, p) in base
+                        .view_mut()
+                        .as_f32_mut()?
+                        .iter_mut()
+                        .zip(pos_v.floats()?)
+                    {
                         *b += d.guidance * (p - *b);
                     }
                     base
@@ -776,11 +658,15 @@ impl Ideogram46 {
                 None => pos_v,
             };
             if let Some(h) = self.hook.as_deref_mut() {
-                h.after(&mut step_ctx, &mut z, &mut v)?;
-                moved = Some(step_ctx.next);
+                h.after(
+                    &mut step_ctx,
+                    z.view_mut().as_f32_mut()?,
+                    v.view_mut().as_f32_mut()?,
+                )?;
+                moved = Some(step_ctx.checked_next()?);
             }
             let dt = step_ctx.next - t_curr;
-            for (zi, vi) in z.iter_mut().zip(&v) {
+            for (zi, vi) in z.view_mut().as_f32_mut()?.iter_mut().zip(v.floats()?) {
                 *zi += dt * vi;
             }
         }
@@ -834,6 +720,7 @@ pub struct Ideogram46Worker {
     /// Checks requests before they wait for the worker.
     rules: Rules,
     queue: Arc<Queue>,
+    shared: Option<expand::Shared>,
 }
 
 /// Spawns [`Ideogram46`] on a dedicated worker thread.
@@ -853,10 +740,16 @@ pub fn spawn(
         progress.note("ideogram-4.6 loaded");
         Ok(pipe)
     })?;
-    let rules = worker.run(|p| p.rules.clone())?;
+    let (rules, shared) = worker.run(|p| {
+        let local = matches!(p.magic.get().as_deref(), Some(MagicEngine::Local(_)));
+        let shared = (!p.offload && local && p.opts.magic_cross_batch)
+            .then(|| expand::Shared::new(p.magic.clone(), p.opts.magic_slots));
+        (p.rules.clone(), shared)
+    })?;
     let queue = Queue::new(rules.opts.wait);
     Ok(Ideogram46Worker {
         worker,
+        shared,
         rules,
         queue,
     })
@@ -904,17 +797,33 @@ impl GenerateImage for Ideogram46Worker {
 
     fn generate_painted(&self, req: &ImageRequest) -> Result<Vec<Painted>, Error> {
         let plan = check(req, &self.rules)?;
-        let ticket = self.queue.admit(plan.units)?;
+        let ticket = self.queue.admit(Work {
+            dit: plan.units,
+            // Shared expansions enforce their own FIFO wait deadline.
+            prompts: if plan.use_magic && self.shared.is_none() {
+                req.batch.len() + 1
+            } else {
+                0
+            },
+        })?;
         // Decoding and Hive run here, not on the worker.
-        let job = Job::prepare(req, plan, &self.rules.opts.hive)?;
+        let mut job = Job::prepare(
+            req,
+            plan,
+            &self.rules.opts.hive,
+            &self.rules.opts.magic_mode,
+        )?;
         let client = Peer::current();
+        let mut waited = Duration::ZERO;
+        if job.plan.use_magic
+            && let Some(shared) = &self.shared
+        {
+            waited = shared.prepare(&self.rules, &mut job, client.as_ref(), &ticket)?;
+        }
+        let ready = Instant::now();
         self.worker.run(move |p| {
-            let started = Instant::now();
-            let painted = p.serve(job, client);
-            if painted.is_ok() {
-                ticket.ran(started.elapsed());
-            }
-            painted
+            ticket.waited(waited + ready.elapsed())?;
+            p.serve(job, client, &ticket)
         })?
     }
 }

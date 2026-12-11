@@ -1,10 +1,8 @@
-use super::intake::{Job, Piece};
+use super::intake::{Finish, Job, Piece};
 use super::pipeline::IdeogramOptions;
-use super::queue::Queue;
-use super::request::{Rules, caption_ids, check};
+use super::request::{Rules, caption_ids, check, model_plan};
 use super::safety::HiveKeys;
 use std::sync::Arc;
-use std::time::Duration;
 use tessera_tasks::api::{ImageRequest, error_status};
 use tessera_tasks::vision::RgbImage;
 use tessera_tokenize::hf::Hf;
@@ -93,7 +91,12 @@ fn refuses_before_queueing() {
     assert_eq!(check(&fine, &rules()).unwrap().steps, 100);
     // A header without pixels fails before the queue.
     fine.references = photos(1);
-    let job = Job::prepare(&fine, check(&fine, &rules()).unwrap(), &HiveKeys::default());
+    let job = Job::prepare(
+        &fine,
+        check(&fine, &rules()).unwrap(),
+        &HiveKeys::default(),
+        &super::pipeline::MagicMode::Off,
+    );
     let err = job.err().unwrap();
     assert!(error_status(&err) == 400 && err.to_string().starts_with("reference image 0"));
 }
@@ -109,16 +112,28 @@ fn big_photo_edits() {
     let plan = check(&edit, &rules()).unwrap();
     let mut piece = Piece::new("p");
     for (width, height) in [(4032, 3024), (1024, 768)] {
-        let pixels = vec![0; width * height * 3];
+        let pixels = vec![100; width * height * 3];
         let im = RgbImage {
             width,
             height,
             pixels,
         };
-        piece.keep(&im, Some(plan.out()), &plan);
+        piece.keep(&Arc::new(im), Some(plan.out()), &plan);
     }
     let vae: Vec<_> = piece.refs.iter().map(|r| (r.width, r.height)).collect();
     assert_eq!(vae, [(1152, 864), (320, 256)]);
+    let small = &piece.refs[0];
+    let mut raw = (**small).clone();
+    raw.pixels.fill(101);
+    let finish = Finish::new(&cat(), &plan, &HiveKeys::default()).unwrap();
+    let got = finish.finish(&piece, raw).unwrap();
+    assert!(
+        got.rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [100, 100, 100, 255])
+    );
     let sizes = (plan.size, plan.exact_out, plan.restores);
     assert_eq!(sizes, ((1152, 864), Some((4032, 3024)), vec![true]));
     let asked = ImageRequest {
@@ -127,6 +142,35 @@ fn big_photo_edits() {
     };
     let err = check(&asked, &rules()).unwrap_err().to_string();
     assert!(err.contains("raise --image-size"), "{err}");
+}
+
+#[test]
+fn native_reference_budget() {
+    let rules = rules();
+    let mut req = cat();
+    req.references = photos(17);
+    req.guidance = Some(2.0);
+    req.negative_prompt = Some("plain background".into());
+    let plan = model_plan(&req, &rules, true).unwrap();
+    let ids = super::request::prompt_ids(&rules.tokenizer, "plain background", false).unwrap();
+    assert_eq!(plan.negative_ids, Some(ids));
+    assert!(check(&req, &rules).is_err());
+    let mut capped = rules.clone();
+    capped.opts.output_pixels = 256 * 256;
+    assert!(
+        model_plan(&req, &capped, true)
+            .unwrap_err()
+            .to_string()
+            .contains("output 512x512")
+    );
+    assert!(model_plan(&req, &capped, false).is_ok());
+    req.guidance = Some(1.0);
+    assert!(
+        model_plan(&req, &rules, true)
+            .unwrap()
+            .negative_ids
+            .is_none()
+    );
 }
 
 #[test]
@@ -139,17 +183,4 @@ fn caption_writer_picks_status() {
         assert!(err.to_string().contains("prompt[1]"), "{err}");
         assert_eq!(error_status(&err), status);
     }
-}
-
-/// Past the wait, at the measured rate, jobs get 429.
-#[test]
-fn queue_bounds_wait() {
-    let queue = Queue::new(Duration::from_secs(10));
-    let first = queue.admit(5.0).unwrap();
-    first.ran(Duration::from_secs(10));
-    let second = queue.admit(5.0).unwrap();
-    let busy = queue.admit(1.0).err().unwrap();
-    assert!(busy.to_string().contains("about 20 s of work"), "{busy}");
-    drop((first, second));
-    assert!(queue.admit(1.0).is_ok());
 }

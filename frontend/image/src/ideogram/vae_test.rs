@@ -61,6 +61,18 @@ fn user_knobs_win() {
     let knobs = crate::ideogram::fused_knobs(&user).unwrap();
     assert_eq!(knobs.get("cuda_swiglu_mxfp8", "enable"), Some(1));
     assert_eq!(knobs.get("cuda_group_norm", "enable"), Some(0));
+    let ws = "cuda_mm_mxfp8_ws";
+    user.set("cuda_mm_mxfp8_ws:group_square", 4).unwrap();
+    let (early, _) = crate::ideogram::step_knobs(&user, false).unwrap();
+    for (rows, chip, dual) in [
+        (4160, "sm_121", Some(8)),
+        (16448, "sm_121", None),
+        (4160, "sm_120", None),
+    ] {
+        let target = tessera_engine::Target { rows, chip };
+        assert_eq!(early.at(ws, "group_dual", &target), dual);
+        assert_eq!(early.at(ws, "group_square", &target), Some(4));
+    }
     // Redundant or opposing user knobs win on every step.
     user.set("flash_sage_d256:enable", 1).unwrap();
     for v in [0, 1] {

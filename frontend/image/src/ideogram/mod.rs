@@ -10,6 +10,8 @@ mod overlap;
 mod overlap_test;
 pub mod pipeline;
 pub(crate) mod queue;
+#[cfg(test)]
+mod queue_test;
 pub(crate) mod request;
 #[cfg(test)]
 mod request_test;
@@ -60,6 +62,12 @@ pub(crate) fn step_knobs(user: &Knobs, fp8: bool) -> Result<(Knobs, Knobs), Stri
     let mut early = Knobs::default();
     // Both attentions write BF16: `o` may take the ws GEMM.
     early.set("cuda_mm_mxfp8_ws:attn_out", 1)?;
+    for name in ["group_square", "group_dual"] {
+        early.set(
+            &format!("cuda_mm_mxfp8_ws:{name},rows=4160..4224,chip=sm_121"),
+            8,
+        )?;
+    }
     if fp8 {
         early.set("flash_sage_d256:enable", 1)?;
     }
@@ -78,4 +86,14 @@ pub(crate) fn tiled_blocks(user: &Knobs, chip: &str) -> bool {
     };
     let target = Target { rows: 0, chip };
     user.read_opt(WS, "tile_weights", Some(&target), table.entries) == Some(1)
+}
+
+/// Returns the request cancellation once the client has left.
+fn wanted(client: Option<&tessera_http::Peer>) -> Result<(), tessera_tasks::Error> {
+    if client.is_some_and(tessera_http::Peer::left) {
+        return Err(
+            crate::http::Refused::new(499, "client_closed_request", "the client left").into(),
+        );
+    }
+    Ok(())
 }

@@ -284,9 +284,20 @@ pub(crate) fn planned_bytes(
     let prompts = SystemPrompts::load(&dir.join(LORA_SUBFOLDER))?;
     // Edits may come, so count the largest call.
     let [_, rows] = planned_context(tokenizer, &prompts)?;
-    let kv_rows = rows * layers * 2 * kv;
+    let pool_slots = if opts.magic_prefix_cache {
+        1
+    } else {
+        opts.magic_slots
+    };
+    let kv_rows = (rows * layers * 2 * kv)
+        .checked_mul(pool_slots)
+        .ok_or("Magic Prompt KV size overflow")?;
     let bytes = form(&opts.magic_dtype)?.bytes(body)
         + form(&opts.magic_head_dtype)?.bytes(vocab * h)
-        + form("bf16")?.bytes(vocab * h + vision + kv_rows);
+        + form("bf16")?.bytes(
+            (vocab * h + vision)
+                .checked_add(kv_rows)
+                .ok_or("Magic Prompt size overflow")?,
+        );
     Ok(bytes as u64)
 }

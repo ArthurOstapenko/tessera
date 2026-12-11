@@ -1,11 +1,10 @@
 //! OpenAI-compatible Magic Prompt clients: a LoRA server and hosted presets.
 
 use super::schema::CallKind;
-use super::thumb::thumbnail;
 use super::{
-    Accept, Ask, Expansion, Fault, GenDefaults, REFERENCE_MAX_SIDE_PX, SystemPrompts, accepted,
-    encode_jpeg, expand_as_trained, extract_instruction_caption, i2i_user_text, png_data_url,
-    preview_utf8, strip_caption, strip_code_fences,
+    Accept, Ask, Expansion, Fault, GenDefaults, SystemPrompts, accepted, expand_as_trained,
+    extract_instruction_caption, i2i_user_text, png_data_url, preview_utf8, strip_caption,
+    strip_code_fences,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -15,7 +14,6 @@ use tessera_engine::progress::Progress;
 use tessera_http::base64;
 use tessera_tasks::Error;
 use tessera_tasks::api::Upstream;
-use tessera_tasks::vision::RgbImage;
 
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(600);
 const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
@@ -110,7 +108,7 @@ fn message_text(choice: &Value, who: &str) -> Result<String, Error> {
 }
 
 /// External OpenAI-compatible Magic Prompt server (`--magic-prompt-url`).
-pub struct RemoteMagicPrompt {
+pub(crate) struct RemoteMagicPrompt {
     base_url: String,
     model: String,
     api_key: Option<String>,
@@ -255,17 +253,18 @@ pub(crate) fn t2i_messages(prompt: &str, aspect_ratio: &str) -> Result<Value, Er
 }
 
 /// Image-to-image chat messages: reference JPEGs, then the request.
-pub(crate) fn i2i_messages(prompt: &str, refs: &[RgbImage]) -> Result<Value, Error> {
+pub(crate) fn i2i_messages(
+    prompt: &str,
+    refs: &[Vec<u8>],
+    sizes: &[(usize, usize)],
+) -> Result<Value, Error> {
     let s = sections(IMAGE_TO_IMAGE_V1)?;
     let mut user = Vec::with_capacity(refs.len() + 1);
-    let mut sizes = Vec::with_capacity(refs.len());
-    for im in refs {
-        let jpeg = encode_jpeg(&thumbnail(im, REFERENCE_MAX_SIDE_PX))?;
-        let url = format!("data:image/jpeg;base64,{}", base64(&jpeg));
+    for jpeg in refs {
+        let url = format!("data:image/jpeg;base64,{}", base64(jpeg));
         user.push(json!({"type": "image_url", "image_url": {"url": url}}));
-        sizes.push((im.width, im.height));
     }
-    user.push(json!({"type": "text", "text": i2i_user_text(prompt, &sizes, false)?}));
+    user.push(json!({"type": "text", "text": i2i_user_text(prompt, sizes, false)?}));
     Ok(json!([
         {"role": "system", "content": s["system"]},
         {"role": "user", "content": user},
@@ -273,7 +272,7 @@ pub(crate) fn i2i_messages(prompt: &str, refs: &[RgbImage]) -> Result<Value, Err
 }
 
 /// A hosted Magic Prompt preset, called through OpenRouter.
-pub struct HostedMagicPrompt {
+pub(crate) struct HostedMagicPrompt {
     preset: &'static Preset,
     api_key: String,
     strip_bboxes: bool,
@@ -324,8 +323,8 @@ impl HostedMagicPrompt {
                 Fault::Service(e) => e,
             }
         };
-        if !ask.decoded.is_empty() {
-            let resp = self.chat(i2i_messages(ask.prompt, ask.decoded)?)?;
+        if !ask.references.is_empty() {
+            let resp = self.chat(i2i_messages(ask.prompt, ask.references, ask.sizes)?)?;
             let caption = accepted(extract_instruction_caption(&resp), accept).map_err(fail)?;
             return Ok(Expansion {
                 caption,

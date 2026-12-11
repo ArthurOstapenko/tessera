@@ -103,6 +103,17 @@ pub struct Step {
     pub channels: usize,
 }
 
+impl Step {
+    /// Time returned by the hook, checked before Euler integration.
+    pub fn checked_next(&self) -> Result<f32, Error> {
+        if self.next.is_finite() {
+            Ok(self.next)
+        } else {
+            Err(format!("step {}: the hook set time {}", self.index, self.next).into())
+        }
+    }
+}
+
 /// Code that runs around each velocity call.
 pub trait Hook {
     fn before(&mut self, step: &Step, latents: &mut [f32]) -> Result<(), Error>;
@@ -140,10 +151,7 @@ pub(crate) fn euler(
         let mut v = velocity(x, sigma)?;
         if let Some(hook) = hook.as_deref_mut() {
             hook.after(&mut step, x, &mut v)?;
-            if !step.next.is_finite() {
-                return Err(format!("step {index}: the hook set time {}", step.next).into());
-            }
-            sigmas[index + 1] = step.next;
+            sigmas[index + 1] = step.checked_next()?;
         }
         x.iter_mut()
             .zip(&v)

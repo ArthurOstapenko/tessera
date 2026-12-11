@@ -1,0 +1,256 @@
+//! Image and latent sampling from the same denoiser.
+
+use super::*;
+use crate::ideogram::request::model_plan;
+
+/// Shape of the packed model latents, checked before allocating.
+fn latent_shape(plan: &Plan, req: &ImageRequest) -> Result<[usize; 3], Error> {
+    let batch = (req.batch.len() + 1)
+        .checked_mul(req.n.max(1))
+        .ok_or("too many samples")?;
+    let p = PIXELS_PER_OUTPUT_TOKEN;
+    let rows = (plan.size.0 / p) * (plan.size.1 / p);
+    let channels = IN_CHANNELS as usize;
+    let bytes = batch.checked_mul(rows * channels * size_of::<f32>());
+    if bytes.is_none_or(|b| b > isize::MAX as usize) {
+        return Err(InvalidRequest("latent batch exceeds the address space".into()).into());
+    }
+    Ok([batch, rows, channels])
+}
+
+impl Ideogram46 {
+    /// Generates pictures using optional packed F32 noise [batch, rows, 128].
+    pub fn generate_images(
+        &mut self,
+        req: &ImageRequest,
+        initial: Option<&Tensor>,
+    ) -> Result<Vec<Painted>, Error> {
+        let (mut job, _) = self.sample_inputs(req, initial, true)?;
+        self.run_job(
+            &mut job,
+            initial.map(Tensor::floats).transpose()?,
+            None,
+            None,
+        )
+    }
+
+    /// Final F32 latents [batch, rows, 128], in prompt order.
+    pub fn generate_latents(
+        &mut self,
+        req: &ImageRequest,
+        initial: Option<&Tensor>,
+    ) -> Result<Tensor, Error> {
+        let (mut job, shape) = self.sample_inputs(req, initial, false)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(shape.iter().product())?;
+        self.run_job(
+            &mut job,
+            initial.map(Tensor::floats).transpose()?,
+            Some(&mut out),
+            None,
+        )?;
+        Ok(Tensor::f32(shape.to_vec(), out))
+    }
+
+    fn sample_inputs(
+        &self,
+        req: &ImageRequest,
+        initial: Option<&Tensor>,
+        render: bool,
+    ) -> Result<(Job, [usize; 3]), Error> {
+        let mut plan = model_plan(req, &self.rules, render)?;
+        if !render {
+            plan.restores.fill(false);
+        }
+        let shape = latent_shape(&plan, req)?;
+        if let Some(z) = initial {
+            if z.shape != shape || !z.filled() || z.floats().is_err() {
+                return Err(InvalidRequest(format!(
+                    "initial latents must be F32 with shape {shape:?}"
+                ))
+                .into());
+            }
+            if z.floats()?.iter().any(|v| !v.is_finite()) {
+                return Err(InvalidRequest("initial latents must be finite".into()).into());
+            }
+        }
+        let job = Job::prepare(req, plan, &self.opts.hive, &self.opts.magic_mode)?;
+        Ok((job, shape))
+    }
+
+    /// Makes `job.n` images for each prompt, as its plan checked.
+    pub(super) fn run_job(
+        &mut self,
+        job: &mut Job,
+        initial: Option<&[f32]>,
+        mut latent_output: Option<&mut Vec<f32>>,
+        ticket: Option<&Ticket>,
+    ) -> Result<Vec<Painted>, Error> {
+        let start = Instant::now();
+        let plan = &job.plan;
+        let (expansions, magic_time, outside) = match job.expanded.take() {
+            Some((done, elapsed)) => (done, elapsed, elapsed),
+            None => {
+                let mut done = Vec::with_capacity(job.pieces.len());
+                let slots = match self.opts.magic_mode {
+                    MagicMode::Auto | MagicMode::Local => self.opts.magic_slots,
+                    _ => 1,
+                };
+                for pieces in job.pieces.chunks_mut(slots) {
+                    self.wanted()?;
+                    done.extend(self.expand(plan, pieces, job.seed)?);
+                    for piece in pieces {
+                        piece.magic = Default::default();
+                    }
+                }
+                let took = if plan.use_magic {
+                    start.elapsed()
+                } else {
+                    Duration::ZERO
+                };
+                (done, took, Duration::ZERO)
+            }
+        };
+        self.wanted()?;
+        if self.offload && !self.keep_magic {
+            self.magic.set(None);
+        }
+        let mut captions = Vec::with_capacity(job.pieces.len());
+        for (piece, exp) in job.pieces.iter().zip(&expansions) {
+            let caption = exp
+                .as_ref()
+                .map_or(piece.prompt.as_str(), |e| e.caption.as_str());
+            captions.push((caption, !piece.refs.is_empty(), exp.is_some()));
+        }
+        let written: Vec<_> = captions.iter().map(|&(c, _, magic)| (c, magic)).collect();
+        self.verify_captions(&written, plan.verify)?;
+        let ids = caption_ids(&self.rules.tokenizer, &captions)?;
+        let n = job.n;
+        let mut painted = Vec::new();
+        if latent_output.is_none() {
+            painted.try_reserve_exact(n * job.pieces.len())?;
+        }
+        for (k, (piece, exp)) in job.pieces.iter().zip(&expansions).enumerate() {
+            let seed = u64::from(job.seed).wrapping_add((k * n) as u64);
+            let d = self.condition_prompt(plan, piece, &ids[k], seed)?;
+            let stride = d.grid.0 * d.grid.1 * IN_CHANNELS as usize * n;
+            let input = initial.map(|all| &all[k * stride..(k + 1) * stride]);
+            if let Some(out) = latent_output.as_deref_mut() {
+                let start = out.len();
+                for sample in 0..n {
+                    let z = self.denoise(&d, sample, input)?;
+                    out.extend_from_slice(z.floats()?);
+                }
+                if self.offload {
+                    self.drop_dit();
+                }
+                if self.opts.hive.visual.is_some() {
+                    for z in out[start..].chunks_exact(stride / n) {
+                        let rgb = self.vae_decode(d.grid, z)?;
+                        crate::ideogram::safety::screen_image(
+                            &self.opts.hive,
+                            ("output image", "output"),
+                            &rgb,
+                        )?;
+                    }
+                    if self.offload {
+                        self.vae.clear_half(Half::Decoder);
+                    }
+                }
+                continue;
+            }
+            for image in self.paint(&d, (input, n), |rgb| job.finish.finish(piece, rgb))? {
+                painted.push(Painted {
+                    image,
+                    caption: exp.as_ref().map(|e| e.caption.clone()),
+                    brief: exp.as_ref().and_then(|e| e.brief.clone()),
+                });
+            }
+        }
+        if let Some(ticket) = ticket {
+            ticket.ran(start.elapsed() + outside, magic_time);
+        }
+        Ok(painted)
+    }
+
+    /// Conditions both guidance passes for one prompt.
+    fn condition_prompt(
+        &mut self,
+        plan: &Plan,
+        piece: &Piece,
+        token_ids: &[u32],
+        seed: u64,
+    ) -> Result<Denoise, Error> {
+        let (gen_w, gen_h) = plan.size;
+        let grid_h = gen_h / PIXELS_PER_OUTPUT_TOKEN;
+        let grid_w = gen_w / PIXELS_PER_OUTPUT_TOKEN;
+        let negative_ids = plan.negative_ids.as_deref();
+        let (token_ids, negative_ids, ref_latents, ref_grids) = if plan.guidance == 0.0 {
+            let ids = negative_ids.ok_or("zero guidance needs the negative prompt")?;
+            (ids, None, Vec::new(), Vec::new())
+        } else {
+            let (latents, grids) = self.encode_references(&piece.refs)?;
+            (token_ids, negative_ids, latents, grids)
+        };
+        let num_text = token_ids.len();
+        let num_ref: usize = ref_grids.iter().map(|&(h, w)| h * w).sum();
+        let refs = (ref_latents, num_ref);
+        let (c, u) = self.condition_pair(token_ids, negative_ids, refs)?;
+        let conds =
+            |(bucket, pad, cond_h, img_ind): Projected, text: usize, grids: &[(usize, usize)]| {
+                let meta = pack_step_meta(pad, text, grids, bucket, grid_h, grid_w);
+                StepConds::new(cond_h, img_ind, meta)
+            };
+        let cond = conds(c, num_text, &ref_grids);
+        let uncond = negative_ids.zip(u).map(|(ids, u)| conds(u, ids.len(), &[]));
+
+        Ok(Denoise {
+            cond,
+            uncond,
+            sched: plan.sched,
+            steps: plan.steps,
+            guidance: plan.guidance,
+            seed,
+            grid: (grid_h, grid_w),
+        })
+    }
+
+    fn drop_dit(&mut self) {
+        self.cond_model = None;
+        self.adaln_model = None;
+        self.step_model = None;
+    }
+
+    /// Denoises and decodes each sample in order.
+    fn paint(
+        &mut self,
+        denoise: &Denoise,
+        (input, n): (Option<&[f32]>, usize),
+        finish: impl Fn(RgbImage) -> Result<Image, Error> + Sync,
+    ) -> Result<Vec<Image>, Error> {
+        let (grid_h, grid_w) = denoise.grid;
+        let images = if self.offload {
+            let mut latents = Vec::with_capacity(n);
+            for sample_i in 0..n {
+                latents.push(self.denoise(denoise, sample_i, input)?);
+            }
+            self.drop_dit();
+            let decode = |z: Tensor| {
+                self.wanted()?;
+                self.vae_decode((grid_h, grid_w), z.floats()?)
+            };
+            pipelined(latents, decode, finish)?
+        } else {
+            let make = |sample_i| {
+                let z = self.denoise(denoise, sample_i, input)?;
+                self.wanted()?;
+                self.vae_decode((grid_h, grid_w), z.floats()?)
+            };
+            pipelined(0..n, make, finish)?
+        };
+        if self.offload {
+            self.vae.clear_half(Half::Decoder);
+        }
+        Ok(images)
+    }
+}

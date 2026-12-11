@@ -182,17 +182,12 @@ fn ndtri(y0: f64) -> f64 {
 
 /// Validates output or reference image dimensions against Ideogram 4.6 bounds.
 fn check_image_size(name: &str, width: usize, height: usize) -> Result<(), Error> {
-    check_bounds(name, width, height, MAX_ASPECT_RATIO)
-}
-
-/// [`check_image_size`] with the long side at most `aspect` short sides.
-fn check_bounds(name: &str, width: usize, height: usize, aspect: f64) -> Result<(), Error> {
     let lo = width.min(height);
     let hi = width.max(height);
     if lo < MIN_IMAGE_SIDE
         || hi > MAX_IMAGE_SIDE
         || width.saturating_mul(height) > MAX_IMAGE_PIXELS
-        || (hi as f64) > aspect * (lo as f64)
+        || (hi as f64) > MAX_ASPECT_RATIO * (lo as f64)
     {
         return Err(format!(
             "{name} is {width}x{height}, outside Ideogram 4.6 bounds ({MIN_IMAGE_SIDE}..={MAX_IMAGE_SIDE}, <= {MAX_IMAGE_PIXELS} px, <= 6:1)"
@@ -245,27 +240,6 @@ fn snap_size(width: usize, height: usize, most: usize) -> (usize, usize) {
     (nw, nh)
 }
 
-/// `(width, height)` scaled down into the output bounds, same aspect.
-fn bound_output(width: usize, height: usize) -> Result<(usize, usize), Error> {
-    let (w, h) = (width as f64, height as f64);
-    let scale = (MAX_IMAGE_PIXELS as f64 / (w * h))
-        .sqrt()
-        .min(MAX_IMAGE_SIDE as f64 / w.max(h))
-        .min(1.0);
-    let (mut ow, mut oh) = ((w * scale) as usize, (h * scale) as usize);
-    // Float rounding may leave one pixel row too many.
-    while ow * oh > MAX_IMAGE_PIXELS {
-        match ow >= oh {
-            true => ow -= 1,
-            false => oh -= 1,
-        }
-    }
-    let name = format!("the output image for a {width}x{height} reference");
-    // The aspect is checked on the snapped size, as reference.
-    check_bounds(&name, ow, oh, f64::INFINITY)?;
-    Ok((ow, oh))
-}
-
 pub(crate) type ResolvedSizes = ((usize, usize), Option<(usize, usize)>);
 
 /// The size every prompt's first reference has, as `_size_from_references`.
@@ -305,7 +279,14 @@ pub(crate) fn resolve_sizes(
             let (rw, rh) = batch_reference_size(firsts)?;
             let (sw, sh) = snap_size(rw, rh, most.min(MAX_IMAGE_PIXELS));
             name = format!("the generated image for a {rw}x{rh} reference under --image-size");
-            let out = bound_output(rw, rh)?;
+            // Flooring a smaller grid can exceed 6:1.
+            let (sw, sh) = if (sw, sh) != snap_reference_size(rw, rh) {
+                let ratio = MAX_ASPECT_RATIO as usize;
+                (sw.min(ratio * sh), sh.min(ratio * sw))
+            } else {
+                (sw, sh)
+            };
+            let out = (rw, rh);
             (sw, sh, (out != (sw, sh)).then_some(out))
         }
         None => (default_size.0, default_size.1, None),

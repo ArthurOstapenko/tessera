@@ -1,6 +1,6 @@
 //! HTTP helpers for `/v1/images/generations` (rectangular) and `/v1/images/edits`.
 
-use crate::ideogram::request::MOST_PROMPT_CHARS;
+use crate::ideogram::request::{MOST_IMAGES, MOST_PROMPT_CHARS};
 use crate::ideogram::safety::Moderated;
 use crate::ideogram::schedule::MAX_IMAGE_PIXELS;
 use serde::Deserialize;
@@ -13,8 +13,6 @@ use tessera_tasks::api::{
 use tessera_tasks::audio::multipart_parts;
 use tessera_tasks::png;
 use tessera_tasks::vision::decode_uri;
-
-const MOST_IMAGES: usize = 10;
 
 /// The largest PNG of `pixels` at `channels`: stored deflate blocks.
 const fn png_bound(pixels: usize, channels: usize) -> usize {
@@ -290,7 +288,9 @@ struct Knobs {
     mu: Option<f64>,
     std: Option<f64>,
     alpha: Option<f64>,
+    #[serde(alias = "guidance_scale")]
     guidance: Option<f32>,
+    negative_prompt: Option<String>,
     verify_caption: Option<bool>,
 }
 
@@ -312,6 +312,7 @@ impl Knobs {
             std: self.std,
             alpha: self.alpha,
             guidance: self.guidance,
+            negative_prompt: self.negative_prompt,
             verify_caption: self.verify_caption,
             ..req
         })
@@ -395,6 +396,7 @@ fn parse_multipart_edit(
     let mut std = None;
     let mut alpha = None;
     let mut guidance = None;
+    let mut negative_prompt = None;
     let mut verify_caption = None;
 
     for part in parts {
@@ -446,7 +448,8 @@ fn parse_multipart_edit(
             "mu" => mu = Some(finite(text()?, "mu")?),
             "std" => std = Some(finite(text()?, "std")?),
             "alpha" => alpha = Some(finite(text()?, "alpha")?),
-            "guidance" => guidance = Some(finite(text()?, "guidance")? as f32),
+            "negative_prompt" => negative_prompt = Some(text()?.to_owned()),
+            "guidance" | "guidance_scale" => guidance = Some(finite(text()?, part.name)? as f32),
             "model" => model = Some(text()?.to_string()),
             name => {
                 // Form values read as JSON where they parse, as `false`.
@@ -478,6 +481,7 @@ fn parse_multipart_edit(
         std,
         alpha,
         guidance,
+        negative_prompt,
         verify_caption,
         batch: Vec::new(),
     };

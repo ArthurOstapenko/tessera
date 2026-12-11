@@ -7,9 +7,11 @@ use super::{
 };
 use crate::ideogram::pipeline::IdeogramOptions;
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, mpsc};
-use std::time::Instant;
+
+mod decode;
 use tessera_bundle::family::qwen3_vl::{load_magic_vision, magic_vlm};
 use tessera_bundle::{DecoderVision, Overrides};
 use tessera_engine::form::BF16_FORM;
@@ -32,6 +34,7 @@ struct LocalCall {
     seed: Option<u64>,
     most: usize,
     reply: Reply,
+    peer: Option<tessera_http::Peer>,
 }
 
 /// The text model's `max_position_embeddings`.
@@ -60,6 +63,8 @@ struct Opener {
     lora_dir: PathBuf,
     /// Kept rows past one answer's context, for finished prompts.
     spare: usize,
+    slots: usize,
+    lookahead: usize,
     shape: Knobs,
     weight_dtype: String,
     head_dtype: String,
@@ -83,7 +88,7 @@ impl Opener {
         let loaded = magic_vlm(
             &self.text_dir,
             &self.lora_dir,
-            [1, context as u64],
+            [self.slots as u64, context as u64],
             Some(&self.weight_dtype),
             Some(&self.head_dtype),
             self.masked,
@@ -141,6 +146,7 @@ struct Worker {
 
 impl Worker {
     fn prepare(&self, call: &LocalCall) -> Result<Request, Error> {
+        crate::ideogram::wanted(call.peer.as_ref())?;
         let text = chat_text(&call.system_prompt, &call.user_text, call.images.len());
         let ids = self.tokenizer.encode_special(&text)?;
         let (tokens, visual) = if call.images.is_empty() {
@@ -175,70 +181,19 @@ impl Worker {
         })
     }
 
-    fn decode(
-        &self,
-        batch: &mut Batch<'_>,
-        (request, kind): (Request, CallKind),
-    ) -> Result<(String, usize), Fault> {
-        let (rows, most) = (request.tokens.len(), request.max_tokens);
-        let (ev_tx, ev_rx) = mpsc::channel();
-        batch.submit(request, Box::new(move |e| ev_tx.send(e).is_ok()));
-        let mut ids = Vec::new();
-        let (mut end, mut kept, mut first) = (None, 0, None);
-        let start = Instant::now();
-        loop {
-            let more = batch
-                .step()
-                .map_err(|e| Fault::Service(e.to_string().into()))?;
-            for ev in ev_rx.try_iter() {
-                match ev {
-                    Event::Kept(n) => kept = n,
-                    Event::Token(id) => {
-                        first.get_or_insert_with(|| start.elapsed());
-                        ids.push(id);
-                    }
-                    Event::Done(reason) => end = Some(reason),
-                    _ => {}
-                }
-            }
-            if !more {
-                break;
-            }
-        }
-        let first = first.unwrap_or_default().as_secs_f64();
-        let rest = start.elapsed().as_secs_f64() - first;
-        Progress::default().note(&format!(
-            "magic prompt {}: {rows} prompt rows, {kept} kept, {} tokens, first {first:.3} s, \
-             then {:.2} ms/token",
-            kind.name(),
-            ids.len(),
-            1e3 * rest / ids.len().saturating_sub(1).max(1) as f64
-        ));
-        let stopped = ids.last().is_some_and(|id| self.stop.contains(id));
-        let fault = match end {
-            Some(Reason::Guide) => "the grammar rejected the answer".into(),
-            Some(Reason::Context | Reason::Length) if !stopped => {
-                return Err(Fault::Long(format!("the answer passed {most} tokens")));
-            }
-            _ => {
-                let text = self.tokenizer.decode(&ids);
-                match control_token(&self.tokenizer, &text) {
-                    Some(token) => format!("the answer holds the control token {token}"),
-                    None => return Ok((text, ids.len())),
-                }
-            }
-        };
-        Err(Fault::Answer(fault))
-    }
-
     /// Answers calls. The engine grows once, for an edit.
     fn serve(mut self, mut engine: Engine, rx: mpsc::Receiver<LocalCall>) {
         let mut held = None;
+        let mut pending = VecDeque::new();
         loop {
             let grow = {
                 let mut batch = Batch::new(&mut engine, Box::new(Fair));
-                batch.reuse();
-                self.answer(&mut batch, &rx, held.take())
+                if self.opener.lookahead > 0 {
+                    batch.prompt_lookup(self.opener.lookahead);
+                } else if self.opener.slots == 1 || self.opener.spare > 0 {
+                    batch.reuse();
+                }
+                self.answer(&mut batch, &rx, held.take(), &mut pending)
             };
             let Some((call, request)) = grow else {
                 return;
@@ -265,12 +220,13 @@ impl Worker {
         batch: &mut Batch<'_>,
         rx: &mpsc::Receiver<LocalCall>,
         mut held: Option<(LocalCall, Request)>,
+        pending: &mut VecDeque<LocalCall>,
     ) -> Option<(LocalCall, Request)> {
         loop {
             let (call, request) = match held.take() {
                 Some(h) => h,
                 None => {
-                    let call = rx.recv().ok()?;
+                    let call = pending.pop_front().or_else(|| rx.recv().ok())?;
                     match self.prepare(&call) {
                         Ok(request) => (call, request),
                         Err(e) => {
@@ -282,20 +238,22 @@ impl Worker {
             };
             let need = request.tokens.len() + request.max_tokens;
             let [now, full] = self.context;
-            let reply = match need {
-                n if n <= now => self.decode(batch, (request, call.kind)),
-                n if n <= full => return Some((call, request)),
-                n => Err(Fault::Service(
-                    format!("magic prompt needs {n} rows, above {full}").into(),
-                )),
-            };
-            let _ = call.reply.send(reply);
+            if need <= now {
+                if self.decode(batch, (call, request), rx, pending).is_err() {
+                    return None;
+                }
+            } else if need <= full {
+                return Some((call, request));
+            } else {
+                let why = format!("magic prompt needs {need} rows, above {full}");
+                let _ = call.reply.send(Err(Fault::Service(why.into())));
+            }
         }
     }
 }
 
 /// Local LoRA-merged Qwen3-VL Magic Prompt with persistent Prefix KV Cache.
-pub struct LocalMagicPrompt {
+pub(crate) struct LocalMagicPrompt {
     prompts: SystemPrompts,
     tx: Mutex<Option<mpsc::Sender<LocalCall>>>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -344,6 +302,8 @@ impl LocalMagicPrompt {
         let opener = Opener {
             text_dir: text_dir.to_path_buf(),
             lora_dir: lora_dir.to_path_buf(),
+            slots: opts.magic_slots,
+            lookahead: opts.magic_lookahead,
             spare: if opts.magic_prefix_cache { system } else { 0 },
             shape: opts.shape.clone(),
             weight_dtype: opts.magic_dtype.clone(),
@@ -441,6 +401,7 @@ impl LocalMagicPrompt {
         [system_prompt, user_text]: [&str; 2],
         images: &[Vec<u8>],
         (seed, most): (Option<u64>, usize),
+        peer: Option<tessera_http::Peer>,
     ) -> Result<(String, usize), Fault> {
         let (tx, rx) = mpsc::channel();
         let stopped = || Fault::Service("magic prompt worker stopped".into());
@@ -453,6 +414,7 @@ impl LocalMagicPrompt {
             seed,
             most,
             reply: tx,
+            peer,
         };
         sender
             .as_ref()
@@ -473,7 +435,7 @@ impl LocalMagicPrompt {
             Vec::new(),
         );
         for (kind, system, images) in [brief, edit] {
-            match self.generate(kind, [system, "a cat"], &images, (Some(0), 2)) {
+            match self.generate(kind, [system, "a cat"], &images, (Some(0), 2), None) {
                 Err(Fault::Service(e)) => return Err(e),
                 _ => continue,
             }
@@ -489,7 +451,7 @@ impl LocalMagicPrompt {
     /// Expands a T2I or I2I prompt into Ideogram 4.6 JSON.
     pub fn expand(&self, ask: &Ask, accept: &Accept) -> Result<Expansion, Error> {
         let call = |kind, text: [&str; 2], images: &[Vec<u8>], seed, most| {
-            self.generate(kind, text, images, (seed, most))
+            self.generate(kind, text, images, (seed, most), ask.peer.clone())
         };
         expand_as_trained(&call, &self.prompts, ask, accept)
     }

@@ -503,6 +503,8 @@ pub struct ImageRequest {
     pub std: Option<f64>,
     pub alpha: Option<f64>,
     pub guidance: Option<f32>,
+    /// Text used by the independent CFG pass.
+    pub negative_prompt: Option<String>,
     pub verify_caption: Option<bool>,
 }
 
@@ -570,6 +572,11 @@ pub trait GenerateImage: Send + Sync {
 
     /// Generates or edits images from a full `ImageRequest`.
     fn generate_request(&self, req: &ImageRequest) -> Result<Vec<Image>, Error> {
+        if req.negative_prompt.is_some() {
+            return Err(
+                InvalidRequest("this model does not support negative prompts".into()).into(),
+            );
+        }
         if !req.references.is_empty() {
             return Err("this image model does not support reference image edits".into());
         }

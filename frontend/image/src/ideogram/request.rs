@@ -10,7 +10,7 @@ use crate::ideogram::schedule::{
     snap_reference_size,
 };
 use crate::ideogram::verifier::CaptionVerifier;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tessera_tasks::Error;
 use tessera_tasks::api::{ImageRequest, InvalidRequest};
 use tessera_tasks::vision::image_size;
@@ -31,8 +31,7 @@ pub(crate) struct Rules {
     pub(crate) opts: IdeogramOptions,
     /// Output image tokens the transformer plans for.
     pub(crate) max_img: usize,
-    /// Magic Prompt runs by default, or `Err` says why never.
-    pub(crate) magic: Result<(), &'static str>,
+    magic_failure: Arc<OnceLock<&'static str>>,
     pub(crate) tokenizer: Arc<Hf>,
     specials: Vec<String>,
 }
@@ -45,13 +44,25 @@ impl Rules {
         tokenizer: Arc<Hf>,
     ) -> Self {
         let specials = tokenizer.specials();
+        let magic_failure = Arc::new(OnceLock::new());
+        if let Err(why) = magic {
+            let _ = magic_failure.set(why);
+        }
         Self {
             opts,
             max_img,
-            magic,
+            magic_failure,
             tokenizer,
             specials,
         }
+    }
+
+    pub(crate) fn magic(&self) -> Result<(), &'static str> {
+        self.magic_failure.get().map_or(Ok(()), |why| Err(*why))
+    }
+
+    pub(crate) fn disable_magic(&self, why: &'static str) {
+        let _ = self.magic_failure.set(why);
     }
 }
 
@@ -70,6 +81,8 @@ pub(crate) struct Plan {
     pub(crate) sched: LogitNormalSchedule,
     pub(crate) guidance: f32,
     pub(crate) use_magic: bool,
+    pub(crate) require_magic: bool,
+    pub(crate) negative_ids: Option<Vec<u32>>,
     pub(crate) verify: bool,
     /// Planned work, in [`units`].
     pub(crate) units: f64,
@@ -145,12 +158,6 @@ fn check_prompt(
     prompt: &str,
     (refs, magic, verify): (bool, bool, bool),
 ) -> Result<(), Error> {
-    let chars = prompt.chars().count();
-    if chars > MOST_PROMPT_CHARS {
-        return Err(invalid(format!(
-            "{at} has {chars} characters, above {MOST_PROMPT_CHARS}"
-        )));
-    }
     if let Some(token) = (rules.specials.iter()).find(|t| prompt.contains(t.as_str())) {
         return Err(invalid(format!("{at} holds the control token `{token}`")));
     }
@@ -215,8 +222,8 @@ pub(crate) fn drawable(
 /// Sampler settings: the request's, else the server's.
 fn sampler(req: &ImageRequest, o: &IdeogramOptions, size: (usize, usize)) -> Result<Plan, Error> {
     let steps = req.steps.unwrap_or(o.steps);
-    if steps == 0 || req.steps.is_some_and(|s| s > MOST_STEPS) {
-        return Err(invalid(format!("`steps` must be 1 to {MOST_STEPS}")));
+    if steps == 0 {
+        return Err(invalid("`steps` must be at least one".into()));
     }
     let mu = req.mu.unwrap_or(o.mu);
     let std = req.std.unwrap_or(o.std);
@@ -241,25 +248,68 @@ fn sampler(req: &ImageRequest, o: &IdeogramOptions, size: (usize, usize)) -> Res
         sched: LogitNormalSchedule::for_resolution(size.1, size.0, mu, std, alpha),
         guidance,
         use_magic: false,
+        require_magic: false,
+        negative_ids: None,
         verify: req.verify_caption.unwrap_or(o.verify_caption),
         units: 0.0,
     })
 }
 
-/// Checks `req` from fields and image headers, without decoding.
-pub(crate) fn check(req: &ImageRequest, rules: &Rules) -> Result<Plan, Error> {
-    let all = prompts(req);
-    let n = req.n.max(1);
-    let total = n.saturating_mul(all.len());
-    if total > MOST_IMAGES {
-        let count = all.len();
+fn check_length(prompt: &str, at: &str) -> Result<(), Error> {
+    let chars = prompt.chars().count();
+    if chars > MOST_PROMPT_CHARS {
         return Err(invalid(format!(
-            "{count} prompts at `n` {n} make {total} images, above {MOST_IMAGES}"
+            "{at} has {chars} characters, above {MOST_PROMPT_CHARS}"
         )));
     }
-    let use_magic = match (req.magic_prompt, rules.magic) {
+    Ok(())
+}
+
+/// Checks `req` from fields and image headers, without decoding.
+pub(crate) fn check(req: &ImageRequest, rules: &Rules) -> Result<Plan, Error> {
+    let n = req.n.max(1);
+    let count = req.batch.len() + 1;
+    if n.saturating_mul(count) > MOST_IMAGES {
+        return Err(invalid(format!(
+            "{count} prompts at `n` {n} make {} images, above {MOST_IMAGES}",
+            n.saturating_mul(count)
+        )));
+    }
+    let marks = usize::from(req.mask.is_some()) + usize::from(req.change_reference.is_some());
+    if req.steps.is_some_and(|s| s > MOST_STEPS) {
+        return Err(invalid(format!("`steps` must be 1 to {MOST_STEPS}")));
+    }
+    if let Some(negative) = &req.negative_prompt {
+        check_length(negative, "negative_prompt")?;
+    }
+    for (k, (prompt, refs)) in prompts(req).into_iter().enumerate() {
+        let at = named(k, count);
+        check_length(prompt, &at)?;
+        let images = refs.len() + if k == 0 { marks } else { 0 };
+        if images > MOST_REFERENCES {
+            return Err(invalid(format!(
+                "{at} takes {images} images, above {MOST_REFERENCES}"
+            )));
+        }
+    }
+    model_plan(req, rules, true)
+}
+
+/// Validates an image request against the model and loaded engines.
+pub(crate) fn model_plan(req: &ImageRequest, rules: &Rules, render: bool) -> Result<Plan, Error> {
+    let all = prompts(req);
+    let n = req.n.max(1);
+    let use_magic = match (req.magic_prompt, rules.magic()) {
         (Some(false), _) | (None, Err(_)) => false,
         (_, Ok(())) => true,
+        (Some(true), Err(super::pipeline::MAGIC_FAILED)) => {
+            return Err(crate::http::Refused::new(
+                503,
+                "service_unavailable",
+                super::pipeline::MAGIC_FAILED,
+            )
+            .into());
+        }
         (Some(true), Err(why)) => return Err(invalid(why.into())),
     };
     let verify = req.verify_caption.unwrap_or(rules.opts.verify_caption);
@@ -270,12 +320,6 @@ pub(crate) fn check(req: &ImageRequest, rules: &Rules) -> Result<Plan, Error> {
     for (k, &(prompt, refs)) in all.iter().enumerate() {
         let at = named(k, all.len());
         check_prompt(rules, &at, prompt, (!refs.is_empty(), use_magic, verify))?;
-        let images = refs.len() + if k == 0 { marks } else { 0 };
-        if images > MOST_REFERENCES {
-            return Err(invalid(format!(
-                "{at} takes {images} images, above {MOST_REFERENCES}"
-            )));
-        }
         let mut sizes = Vec::with_capacity(refs.len());
         for (i, bytes) in refs.iter().enumerate() {
             let size = image_size(bytes);
@@ -313,14 +357,34 @@ pub(crate) fn check(req: &ImageRequest, rules: &Rules) -> Result<Plan, Error> {
     }
     let mut plan = sampler(req, o, (w, h))?;
     plan.exact_out = exact_out;
+    let out = plan.out();
+    if render && o.output_pixels != 0 && out.0.saturating_mul(out.1) > o.output_pixels {
+        return Err(invalid(format!(
+            "output {}x{} exceeds --image-output-pixels {}",
+            out.0, out.1, o.output_pixels
+        )));
+    }
     let own = |&(rw, rh): &(usize, usize)| snap_reference_size(rw, rh);
     plan.fitted = req.size.is_none() && firsts[0].as_ref().map(own).is_some_and(|s| s != (w, h));
     plan.use_magic = use_magic;
-    let passes = 1 + usize::from((plan.guidance - 1.0).abs() > 1e-6);
-    let each = |refs: &usize| units(rows + refs, plan.steps, passes) * n as f64;
+    plan.require_magic = req.magic_prompt == Some(true);
+    if plan.guidance != 1.0 {
+        let prompt = req.negative_prompt.as_deref().unwrap_or("");
+        check_prompt(rules, "negative_prompt", prompt, (false, false, false))?;
+        plan.negative_ids = Some(prompt_ids(&rules.tokenizer, prompt, false)?);
+    }
+    let negative = units(rows, plan.steps, 1);
+    let each = |refs: &usize| {
+        let positive = units(rows + refs, plan.steps, 1);
+        let work = match plan.guidance {
+            0.0 => negative,
+            1.0 => positive,
+            _ => positive + negative,
+        };
+        work * n as f64
+    };
     plan.units = cond.iter().map(each).sum();
     let snapback = req.snapback.unwrap_or(o.snapback);
-    let out = plan.out();
     let restores =
         |f: &Option<(usize, usize)>| snapback && f.is_some_and(|f| req.size.is_none() || f == out);
     plan.restores = firsts.iter().map(restores).collect();

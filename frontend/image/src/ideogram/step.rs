@@ -3,7 +3,7 @@
 use crate::ideogram::schedule::{MAX_TEXT_TOKENS, image_position_ids, reference_position_ids};
 use crate::snapback::GrayMask;
 use std::sync::Arc;
-use tessera_engine::ideogram46::{IN_CHANNELS, MAX_ADALN_STEPS, REF_CHANNELS, sinusoidal};
+use tessera_engine::ideogram46::{MAX_ADALN_STEPS, REF_CHANNELS, sinusoidal};
 use tessera_engine::{Bf16, Input, Model, Resident, Tensor};
 use tessera_tasks::Error;
 use tessera_tasks::api::{Image, InvalidRequest};
@@ -51,7 +51,7 @@ pub(super) type Projected = (usize, usize, Tensor, Tensor);
 pub(super) fn project_cond(
     cond_m: &mut Model,
     text: Input<'_>,
-    (ref_latents, num_ref): (&[f32], usize),
+    (ref_latents, num_ref): (Vec<f32>, usize),
     hidden: usize,
 ) -> Result<Projected, Error> {
     let ref_buf = match num_ref {
@@ -59,7 +59,7 @@ pub(super) fn project_cond(
             vec![1, REF_CHANNELS as usize],
             vec![0.0; REF_CHANNELS as usize],
         ),
-        n => Tensor::f32(vec![n, REF_CHANNELS as usize], ref_latents.to_vec()),
+        n => Tensor::f32(vec![n, REF_CHANNELS as usize], ref_latents),
     };
     let ids = Tensor::u32(vec![2], vec![0, 1]);
     let outs = cond_m.run_inputs(&[text, Input::Host(&ref_buf), Input::Host(&ids)])?;
@@ -241,20 +241,18 @@ impl StepConds {
 pub(super) fn run_step(
     step_m: &mut Model,
     conds: &StepConds,
-    z: &[f32],
-    img_rows: usize,
+    z: &Tensor,
     mod_all: Input<'_>,
-) -> Result<Vec<f32>, Error> {
-    let z_t = Tensor::f32(vec![img_rows, IN_CHANNELS as usize], z.to_vec());
+) -> Result<Tensor, Error> {
     let inputs = [
         Input::Resident(&conds.cond_h),
-        Input::Host(&z_t),
+        Input::Host(z),
         Input::Resident(&conds.img_ind),
         mod_all,
         Input::Resident(&conds.positions),
         Input::Resident(&conds.bounds),
     ];
-    Ok(step_m.run_inputs(&inputs)?[0].floats()?.to_vec())
+    Ok(step_m.run_inputs(&inputs)?.swap_remove(0))
 }
 
 /// 255 where `alpha` is 0, if any pixel is translucent.

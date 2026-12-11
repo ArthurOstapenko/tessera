@@ -217,7 +217,7 @@ impl VaeDecoder {
         par_rows(&mut pixels, w * 3, |row, chunk| {
             let src = &rgb_f[row * w * 3..];
             for (d, &v) in chunk.iter_mut().zip(src) {
-                *d = ((v.clamp(-1.0, 1.0) + 1.0) * 127.5).round() as u8;
+                *d = ((v.clamp(-1.0, 1.0) + 1.0) * 127.5).round_ties_even() as u8;
             }
         });
         Ok(RgbImage {
