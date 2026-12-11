@@ -2,6 +2,7 @@
 # Updates frontend/recipe/catalog.json from the published model catalog.
 # Keeps the file mtime intact when the downloaded bytes match.
 # Fails when the download fails or the file is not a catalog.
+# Families not yet published live in frontend/recipe/catalog-local.json.
 set -eu
 url=${CATALOG_URL:-https://github.com/kindlingai/tessera-models/releases/latest/download/catalog.json}
 cd "$(git rev-parse --show-toplevel)"

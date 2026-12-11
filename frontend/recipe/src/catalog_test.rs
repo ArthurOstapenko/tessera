@@ -14,6 +14,12 @@ fn finds_and_picks() {
     let low = family.pick(Some("0.4.8"), bytes - 1).err();
     assert_eq!(low, Some(Miss::Memory(bytes)));
     assert_eq!(family.pick(Some("0.0.9"), bytes).err(), Some(Miss::Version));
+    // Local families join, a published family of that name wins.
+    assert_eq!(catalog.find("ideogram").unwrap().family, "ideogram-4.6-dev");
+    let text = r#"{"families":[{"family":"ideogram-4.6-dev","aliases":[],"picks":[]}]}"#;
+    let published = Catalog::parse(text).unwrap().with_local();
+    let picks: Vec<usize> = published.families.iter().map(|f| f.picks.len()).collect();
+    assert_eq!(picks, [0, 1, 1]);
 }
 
 /// An unreadable pick is skipped, but not its version gate.

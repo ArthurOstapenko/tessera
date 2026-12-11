@@ -11,6 +11,9 @@ const URL: &str = "https://tessera.kindlingai.dev/catalog.json";
 /// The catalog at build time, for when `URL` fails.
 const EMBEDDED: &str = include_str!("../catalog.json");
 
+/// Families the published catalog lacks. `embed-catalog.sh` keeps them.
+const LOCAL: &str = include_str!("../catalog-local.json");
+
 /// Words dropped before a family match.
 const FILLER: [&str; 8] = ["a", "an", "the", "model", "models", "start", "run", "me"];
 
@@ -58,7 +61,18 @@ pub enum Miss {
 impl Catalog {
     /// The catalog built into this binary.
     pub fn embedded() -> Result<Self, Error> {
-        Self::parse(EMBEDDED)
+        Self::parse(EMBEDDED).map(Self::with_local)
+    }
+
+    /// Adds the local families this catalog lacks.
+    pub fn with_local(mut self) -> Self {
+        let local = Self::parse(LOCAL).expect("the local catalog reads");
+        for family in local.families {
+            if !self.families.iter().any(|f| f.family == family.family) {
+                self.families.push(family);
+            }
+        }
+        self
     }
 
     /// Reads catalog `text`.
@@ -71,7 +85,7 @@ impl Catalog {
         static CURRENT: OnceLock<Catalog> = OnceLock::new();
         CURRENT.get_or_init(|| {
             let fetched = fetch(URL).and_then(|text| Self::parse(&text));
-            fetched.unwrap_or_else(|e| {
+            fetched.map(Self::with_local).unwrap_or_else(|e| {
                 eprintln!("tesserax: {e}: using the catalog built into this binary");
                 Self::embedded().expect("the embedded catalog reads")
             })
