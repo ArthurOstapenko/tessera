@@ -39,6 +39,9 @@ mod warm;
 
 type RefEncoded = (Vec<f32>, Vec<(usize, usize)>);
 
+/// Why an Auto mode server stopped running Magic Prompt.
+const MAGIC_FAILED: &str = "magic prompt could not open on this server";
+
 pub use crate::ideogram::magic::mode::MagicMode;
 
 /// Default K: INT8 QK, BF16 PV held the PSNR gate.
@@ -367,6 +370,9 @@ impl Ideogram46 {
             let keep = (will_magic && !dry).then(|| tessera_checkpoint::keep_page_cache(&pipe.dir));
             pipe.text_encoder = Some(pipe.open_text_encoder(progress)?);
             pipe.magic = pipe.open_magic(progress)?;
+            if will_magic && pipe.magic.is_none() {
+                pipe.rules.magic = Err(MAGIC_FAILED);
+            }
             drop(keep);
             let (cond, adaln, step_m, hidden, layers) = pipe.open_transformer(progress)?;
             pipe.cond_model = Some(cond);
@@ -470,13 +476,10 @@ impl Ideogram46 {
         refs: &[RgbImage],
         seed: u32,
     ) -> Result<Option<Expansion>, Error> {
-        if !plan.use_magic {
+        // An Auto mode server whose engine failed draws raw prompts.
+        if !plan.use_magic || self.rules.magic.is_err() {
             return Ok(None);
         }
-        if self.magic.is_none() {
-            self.magic = self.open_magic(&Progress::default())?;
-        }
-        let engine = self.magic.as_ref().ok_or("magic prompt unavailable")?;
         let ar = lowest_terms_aspect(plan.size.0, plan.size.1)?;
         let ask = Ask {
             prompt,
@@ -485,13 +488,31 @@ impl Ideogram46 {
             decoded: refs,
             seed: Some(u64::from(seed)),
         };
-        let tokenizer = &self.rules.tokenizer;
-        let accept = |caption: &str| {
-            let fits = caption_ids(tokenizer, &[(caption, !raw.is_empty(), true)]);
-            fits.map_err(|e| Fault::Long(e.to_string()))?;
-            drawable(tokenizer, &self.verifier, caption, plan.verify).map_err(Fault::Answer)
-        };
-        Ok(Some(engine.expand(&ask, &accept)?))
+        // A stopped worker reopens, once for this prompt.
+        for again in [false, true] {
+            if self.magic.as_ref().is_some_and(|m| !m.alive()) {
+                Progress::default().note("magic prompt worker stopped; reopening it");
+                self.magic = None;
+            }
+            if self.magic.is_none() {
+                self.magic = self.open_magic(&Progress::default())?;
+            }
+            let Some(engine) = self.magic.as_ref() else {
+                self.rules.magic = Err(MAGIC_FAILED);
+                return Ok(None);
+            };
+            let tokenizer = &self.rules.tokenizer;
+            let accept = |caption: &str| {
+                let fits = caption_ids(tokenizer, &[(caption, !raw.is_empty(), true)]);
+                fits.map_err(|e| Fault::Long(e.to_string()))?;
+                drawable(tokenizer, &self.verifier, caption, plan.verify).map_err(Fault::Answer)
+            };
+            match engine.expand(&ask, &accept) {
+                Err(_) if !again && !engine.alive() => continue,
+                got => return got.map(Some),
+            }
+        }
+        unreachable!("the second pass returns")
     }
 
     /// Verifies JSON captions, each with whether Magic Prompt wrote it.

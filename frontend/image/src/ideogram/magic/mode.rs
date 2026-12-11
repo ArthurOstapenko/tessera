@@ -146,11 +146,10 @@ impl MagicMode {
     }
 }
 
-/// Whether `dir` holds the Magic Prompt adapter weights.
+/// Whether `dir` holds every adapter file the local engine reads.
 pub(crate) fn has_adapter(dir: &Path) -> bool {
-    dir.join(LORA_SUBFOLDER)
-        .join("adapter_model.safetensors")
-        .is_file()
+    let lora = dir.join(LORA_SUBFOLDER);
+    LORA_FILES.iter().all(|name| lora.join(name).is_file())
 }
 
 /// Fetches the adapter files `mode` reads into hub snapshot `dir`.
@@ -238,8 +237,15 @@ pub(crate) fn open_engine(
                 &overrides.under("text_encoder"),
                 settings,
                 progress,
-            )?;
-            Ok(Some(MagicEngine::Local(local)))
+            );
+            match (local, &opts.magic_mode) {
+                (Ok(local), _) => Ok(Some(MagicEngine::Local(local))),
+                (Err(e), MagicMode::Auto) => {
+                    progress.note(&format!("magic prompt off: {e}"));
+                    Ok(None)
+                }
+                (Err(e), _) => Err(e),
+            }
         }
     }
 }

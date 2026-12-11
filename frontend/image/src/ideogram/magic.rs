@@ -559,6 +559,14 @@ pub enum MagicEngine {
 }
 
 impl MagicEngine {
+    /// Whether the backend still answers. A local worker can stop.
+    pub fn alive(&self) -> bool {
+        match self {
+            Self::Local(l) => l.alive(),
+            Self::Remote(_) | Self::Hosted(_) => true,
+        }
+    }
+
     /// `expand_with_brief`: a caption `accept` takes, and any T2I brief.
     pub fn expand(&self, ask: &Ask, accept: &Accept) -> Result<Expansion, Error> {
         match self {

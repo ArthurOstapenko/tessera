@@ -411,6 +411,11 @@ impl LocalMagicPrompt {
         rx.recv().map_err(|_| stopped())?
     }
 
+    /// Whether the worker thread still runs.
+    pub fn alive(&self) -> bool {
+        self.worker.as_ref().is_some_and(|w| !w.is_finished())
+    }
+
     /// Expands a T2I or I2I prompt into Ideogram 4.6 JSON.
     pub fn expand(&self, ask: &Ask, accept: &Accept) -> Result<Expansion, Error> {
         let call = |kind, text: [&str; 2], images: &[Vec<u8>], seed, most| {
