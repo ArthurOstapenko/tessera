@@ -1,6 +1,6 @@
 //! Image request checks, from fields and image headers.
 
-use crate::ideogram::magic::{i2i_user_text, lowest_terms_aspect, t2i_user_turn};
+use crate::ideogram::magic::{control_token, i2i_user_text, lowest_terms_aspect, t2i_user_turn};
 use crate::ideogram::pipeline::IdeogramOptions;
 use crate::ideogram::schedule::{
     LogitNormalSchedule, MAX_TEXT_TOKENS, PIXELS_PER_OUTPUT_TOKEN, check_references, resolve_sizes,
@@ -182,6 +182,26 @@ fn check_magic(
         )));
     }
     Ok(())
+}
+
+/// Whether a caption is free of control tokens and verified.
+pub(crate) fn drawable(
+    tokenizer: &Hf,
+    verifier: &CaptionVerifier,
+    caption: &str,
+    strict: bool,
+) -> Result<(), String> {
+    if let Some(token) = control_token(tokenizer, caption) {
+        return Err(format!("the caption holds the control token {token}"));
+    }
+    let issues = match strict {
+        true => verifier.verify_raw(caption),
+        false => Vec::new(),
+    };
+    match issues.is_empty() {
+        true => Ok(()),
+        false => Err(format!("caption verifier: {}", issues.join("; "))),
+    }
 }
 
 /// Sampler settings: the request's, else the server's.

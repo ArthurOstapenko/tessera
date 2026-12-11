@@ -132,7 +132,14 @@ fn hosted_presets_openrouter() {
     let (url, seen) = chat_server(200, json!({"choices": [{"message": {"content": content}}]}));
     let gemini = Preset::named("gemini-flash-v1").unwrap();
     let exp = HostedMagicPrompt::at(&url, gemini, "or-key".into(), true);
-    let exp = exp.expand("a cat", "16:9", &[]).unwrap();
+    let ask = |aspect_ratio| Ask {
+        prompt: "a cat",
+        aspect_ratio,
+        references: &[],
+        decoded: &[],
+        seed: None,
+    };
+    let exp = exp.expand(&ask("16:9"), &|_| Ok(())).unwrap();
     let want = r#"{"high_level_description":"x","compositional_deconstruction":{"background":"b","elements":[{"desc":"d","type":"obj"}]}}"#;
     assert_eq!((exp.caption.as_str(), exp.brief), (want, None));
     let (auth, body) = seen.recv().unwrap();
@@ -145,7 +152,7 @@ fn hosted_presets_openrouter() {
     let claude = Preset::named("claude-opus-v1").unwrap();
     let kept = HostedMagicPrompt::at(&url, claude, "k".into(), false);
     assert!(
-        kept.expand("a cat", "1:1", &[])
+        kept.expand(&ask("1:1"), &|_| Ok(()))
             .unwrap()
             .caption
             .contains(r#""bbox":[1,2,3,4]"#)
@@ -153,10 +160,9 @@ fn hosted_presets_openrouter() {
     let (_, body) = seen.recv().unwrap();
     assert_eq!(body["model"], "anthropic/claude-opus-5.5");
     assert!(body.get("response_format").is_none());
-    // Upstream bodies stay in the log.
     let (url, _seen) = chat_server(429, json!({"error": {"message": "credits"}}));
     let hosted = HostedMagicPrompt::at(&url, claude, "k".into(), true);
-    let err = hosted.expand("x", "1:1", &[]).unwrap_err();
+    let err = hosted.expand(&ask("1:1"), &|_| Ok(())).unwrap_err();
     let got = (error_status(&err), err.to_string());
     assert_eq!(got, (503, "OpenRouter returned 429".to_string()));
 }

@@ -60,7 +60,7 @@ pub struct Expansion {
 }
 
 /// System prompts loaded verbatim from `magic_prompt_lora/system_prompts.json`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SystemPrompts {
     pub text_to_image_brief: String,
     pub text_to_image_caption: String,
@@ -392,6 +392,16 @@ fn extract_instruction_caption(response: &str) -> Result<String, Error> {
     Ok(serde_json::to_string(&Value::Object(wrapped))?)
 }
 
+/// Most tokens a call may answer.
+pub(crate) fn answer_rows(kind: CallKind) -> usize {
+    match kind {
+        // The reference cap. The brief feeds the caption call.
+        CallKind::Brief => DEFAULT_MAX_NEW_TOKENS,
+        // Longer captions or edits overflow the DiT text rows.
+        CallKind::Caption | CallKind::Edit => MAX_TEXT_TOKENS,
+    }
+}
+
 /// Rows the largest call needs, from the request limits.
 pub(crate) fn planned_context(tokenizer: &Hf, prompts: &SystemPrompts) -> Result<usize, Error> {
     let rows = |system: &str| -> Result<usize, Error> {
@@ -400,11 +410,12 @@ pub(crate) fn planned_context(tokenizer: &Hf, prompts: &SystemPrompts) -> Result
     // Each reference shrinks to 32 by 32 tokens, plus marks.
     let side = REFERENCE_MAX_SIDE_PX / VISION_TOKEN_PX;
     let images = MOST_REFERENCES * (side * side + IMAGE_MARK_ROWS);
-    // Each call takes its user text, then a full answer.
     let brief = rows(&prompts.text_to_image_brief)? + MAX_TEXT_TOKENS;
     let caption = rows(&prompts.text_to_image_caption)? + DEFAULT_MAX_NEW_TOKENS;
     let edit = rows(&prompts.image_to_image)? + MAX_TEXT_TOKENS + images;
-    Ok(brief.max(caption).max(edit) + DEFAULT_MAX_NEW_TOKENS)
+    Ok((brief + answer_rows(CallKind::Brief))
+        .max(caption + answer_rows(CallKind::Caption))
+        .max(edit + answer_rows(CallKind::Edit)))
 }
 
 /// A chat control token in `text`, such as `<|im_end|>`.
@@ -413,7 +424,132 @@ pub(crate) fn control_token(tokenizer: &Hf, text: &str) -> Option<String> {
     specials.into_iter().find(|t| text.contains(t.as_str()))
 }
 
-type Reply = mpsc::Sender<Result<String, String>>;
+/// Extra attempts after bad answers, each with a new seed.
+const RETRIES: u64 = 2;
+
+/// Why one Magic Prompt call failed.
+pub(crate) enum Fault {
+    /// An unusable answer. A new seed may help.
+    Answer(String),
+    /// A failed model or service. New seeds do not help.
+    Service(Error),
+}
+
+impl From<Error> for Fault {
+    fn from(e: Error) -> Self {
+        Self::Service(e)
+    }
+}
+
+/// Why the pipeline cannot draw a caption, if so.
+pub type Accept<'a> = dyn Fn(&str) -> Result<(), String> + 'a;
+
+/// One call: kind, system prompt, user text, images and seed.
+pub(crate) type Call<'a> =
+    dyn Fn(CallKind, &str, &str, &[Vec<u8>], Option<u64>) -> Result<String, Fault> + 'a;
+
+/// One prompt to expand.
+#[derive(Default)]
+pub struct Ask<'a> {
+    pub prompt: &'a str,
+    pub aspect_ratio: &'a str,
+    pub references: &'a [Vec<u8>],
+    pub decoded: &'a [RgbImage],
+    pub seed: Option<u64>,
+}
+
+/// The seed of attempt `k`: the request seed first.
+fn seed_of(seed: Option<u64>, k: u64) -> Option<u64> {
+    seed.map(|s| s ^ (k << 32))
+}
+
+/// `call` with the request seed, then new seeds on failure.
+fn retried<T>(
+    what: &str,
+    seed: Option<u64>,
+    call: impl Fn(Option<u64>) -> Result<T, Fault>,
+) -> Result<T, Error> {
+    let mut k = 0;
+    loop {
+        match call(seed_of(seed, k)) {
+            Ok(v) => return Ok(v),
+            Err(Fault::Service(e)) => return Err(e),
+            Err(Fault::Answer(why)) if k == RETRIES => {
+                let tries = k + 1;
+                return Err(format!("magic prompt {what} failed {tries} times: {why}").into());
+            }
+            Err(Fault::Answer(why)) => {
+                k += 1;
+                let next = seed_of(seed, k);
+                Progress::default().note(&format!(
+                    "magic prompt {what}: {why}; retry {k} with seed {next:?}"
+                ));
+            }
+        }
+    }
+}
+
+/// A parsed caption the pipeline accepts, else an answer fault.
+pub(crate) fn accepted(parsed: Result<String, Error>, accept: &Accept) -> Result<String, Fault> {
+    let caption = parsed.map_err(|e| Fault::Answer(e.to_string()))?;
+    accept(&caption).map_err(Fault::Answer)?;
+    Ok(caption)
+}
+
+/// `expand_as_trained`: brief then caption, or one edit call.
+pub(crate) fn expand_as_trained(
+    call: &Call,
+    prompts: &SystemPrompts,
+    ask: &Ask,
+    accept: &Accept,
+) -> Result<Expansion, Error> {
+    if !ask.references.is_empty() {
+        let (shrunk, sizes) = shrink_all(ask.references, ask.decoded)?;
+        let user = i2i_user_text(ask.prompt, &sizes, true)?;
+        let caption = retried("edit", ask.seed, |seed| {
+            let resp = call(
+                CallKind::Edit,
+                &prompts.image_to_image,
+                &user,
+                &shrunk,
+                seed,
+            )?;
+            accepted(extract_instruction_caption(&resp), accept)
+        })?;
+        return Ok(Expansion {
+            caption,
+            brief: None,
+        });
+    }
+    let user = t2i_user_turn(ask.aspect_ratio, ask.prompt);
+    let brief = retried("brief", ask.seed, |seed| {
+        let resp = call(
+            CallKind::Brief,
+            &prompts.text_to_image_brief,
+            &user,
+            &[],
+            seed,
+        )?;
+        parse_brief(&resp).map_err(|e| Fault::Answer(e.to_string()))
+    })?;
+    let user = t2i_user_turn(ask.aspect_ratio, &brief);
+    let caption = retried("caption", ask.seed, |seed| {
+        let resp = call(
+            CallKind::Caption,
+            &prompts.text_to_image_caption,
+            &user,
+            &[],
+            seed,
+        )?;
+        accepted(parse_t2i_caption(&resp), accept)
+    })?;
+    Ok(Expansion {
+        caption,
+        brief: Some(brief),
+    })
+}
+
+type Reply = mpsc::Sender<Result<String, Fault>>;
 
 struct LocalCall {
     kind: CallKind,
@@ -543,7 +679,7 @@ impl Worker {
         };
         Ok(Request {
             tokens,
-            max_tokens: DEFAULT_MAX_NEW_TOKENS,
+            max_tokens: answer_rows(call.kind),
             min_tokens: 0,
             stop: self.stop.clone(),
             guide,
@@ -567,7 +703,7 @@ impl Worker {
         &self,
         batch: &mut Batch<'_>,
         (request, kind): (Request, CallKind),
-    ) -> Result<String, String> {
+    ) -> Result<String, Fault> {
         let (rows, most) = (request.tokens.len(), request.max_tokens);
         let (ev_tx, ev_rx) = mpsc::channel();
         batch.submit(request, Box::new(move |e| ev_tx.send(e).is_ok()));
@@ -575,7 +711,9 @@ impl Worker {
         let (mut end, mut kept, mut first) = (None, 0, None);
         let start = Instant::now();
         loop {
-            let more = batch.step().map_err(|e| e.to_string())?;
+            let more = batch
+                .step()
+                .map_err(|e| Fault::Service(e.to_string().into()))?;
             for ev in ev_rx.try_iter() {
                 match ev {
                     Event::Kept(n) => kept = n,
@@ -614,7 +752,7 @@ impl Worker {
                 }
             }
         };
-        Err(format!("qwen3-vl-lora: {fault}"))
+        Err(Fault::Answer(fault))
     }
 
     /// Answers calls in one persistent batch, for the prefix cache.
@@ -623,11 +761,11 @@ impl Worker {
         batch.reuse();
         while let Ok(call) = rx.recv() {
             let reply = match self.prepare(&call) {
-                Err(e) => Err(e.to_string()),
+                Err(e) => Err(Fault::Service(e)),
                 Ok(request) if request.tokens.len() + request.max_tokens > self.context => {
                     let need = request.tokens.len() + request.max_tokens;
                     let msg = format!("magic prompt needs {need} rows, above {}", self.context);
-                    Err(msg)
+                    Err(Fault::Service(msg.into()))
                 }
                 Ok(request) => self.decode(&mut batch, (request, call.kind)),
             };
@@ -775,76 +913,36 @@ impl LocalMagicPrompt {
     fn generate(
         &self,
         kind: CallKind,
-        system_prompt: &str,
-        user_text: &str,
-        images: Vec<Vec<u8>>,
+        [system_prompt, user_text]: [&str; 2],
+        images: &[Vec<u8>],
         seed: Option<u64>,
-    ) -> Result<String, Error> {
+    ) -> Result<String, Fault> {
         let (tx, rx) = mpsc::channel();
-        self.tx
-            .lock()
-            .map_err(|_| "magic prompt worker poisoned")?
+        let stopped = || Fault::Service("magic prompt worker stopped".into());
+        let sender = self.tx.lock().map_err(|_| stopped())?;
+        let call = LocalCall {
+            kind,
+            system_prompt: system_prompt.to_string(),
+            user_text: user_text.to_string(),
+            images: images.to_vec(),
+            seed,
+            reply: tx,
+        };
+        sender
             .as_ref()
-            .ok_or("magic prompt worker stopped")?
-            .send(LocalCall {
-                kind,
-                system_prompt: system_prompt.to_string(),
-                user_text: user_text.to_string(),
-                images,
-                seed,
-                reply: tx,
-            })
-            .map_err(|_| "magic prompt worker stopped")?;
-        rx.recv()
-            .map_err(|_| "magic prompt worker dropped reply")?
-            .map_err(Error::from)
+            .ok_or_else(stopped)?
+            .send(call)
+            .map_err(|_| stopped())?;
+        drop(sender);
+        rx.recv().map_err(|_| stopped())?
     }
 
     /// Expands a T2I or I2I prompt into Ideogram 4.6 JSON.
-    pub fn expand(
-        &self,
-        prompt: &str,
-        aspect_ratio: &str,
-        references: &[Vec<u8>],
-        decoded: &[RgbImage],
-        seed: Option<u64>,
-    ) -> Result<Expansion, Error> {
-        if !references.is_empty() {
-            let (shrunk, sizes) = shrink_all(references, decoded)?;
-            let user_text = i2i_user_text(prompt, &sizes, true)?;
-            let resp = self.generate(
-                CallKind::Edit,
-                &self.prompts.image_to_image,
-                &user_text,
-                shrunk,
-                seed,
-            )?;
-            return Ok(Expansion {
-                caption: extract_instruction_caption(&resp)?,
-                brief: None,
-            });
-        }
-        let user1 = t2i_user_turn(aspect_ratio, prompt);
-        let brief_raw = self.generate(
-            CallKind::Brief,
-            &self.prompts.text_to_image_brief,
-            &user1,
-            Vec::new(),
-            seed,
-        )?;
-        let brief = parse_brief(&brief_raw)?;
-        let user2 = t2i_user_turn(aspect_ratio, &brief);
-        let cap_raw = self.generate(
-            CallKind::Caption,
-            &self.prompts.text_to_image_caption,
-            &user2,
-            Vec::new(),
-            seed,
-        )?;
-        Ok(Expansion {
-            caption: parse_t2i_caption(&cap_raw)?,
-            brief: Some(brief),
-        })
+    pub fn expand(&self, ask: &Ask, accept: &Accept) -> Result<Expansion, Error> {
+        let call = |kind, system: &str, user: &str, images: &[Vec<u8>], seed| {
+            self.generate(kind, [system, user], images, seed)
+        };
+        expand_as_trained(&call, &self.prompts, ask, accept)
     }
 }
 
@@ -856,19 +954,12 @@ pub enum MagicEngine {
 }
 
 impl MagicEngine {
-    /// `expand_with_brief`: the caption, and the T2I brief if any.
-    pub fn expand(
-        &self,
-        prompt: &str,
-        aspect_ratio: &str,
-        references: &[Vec<u8>],
-        decoded: &[RgbImage],
-        seed: Option<u64>,
-    ) -> Result<Expansion, Error> {
+    /// `expand_with_brief`: a caption `accept` takes, and any T2I brief.
+    pub fn expand(&self, ask: &Ask, accept: &Accept) -> Result<Expansion, Error> {
         match self {
-            Self::Local(l) => l.expand(prompt, aspect_ratio, references, decoded, seed),
-            Self::Remote(r) => r.expand(prompt, aspect_ratio, references, decoded, seed),
-            Self::Hosted(h) => h.expand(prompt, aspect_ratio, decoded),
+            Self::Local(l) => l.expand(ask, accept),
+            Self::Remote(r) => r.expand(ask, accept),
+            Self::Hosted(h) => h.expand(ask, accept),
         }
     }
 }

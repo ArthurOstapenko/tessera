@@ -2,9 +2,9 @@
 
 use crate::ideogram::intake::{Finish, Piece, reference};
 use crate::ideogram::magic::mode::{has_adapter, open_engine, planned_bytes};
-use crate::ideogram::magic::{Expansion, MagicEngine, lowest_terms_aspect};
+use crate::ideogram::magic::{Ask, Expansion, MagicEngine, lowest_terms_aspect};
 use crate::ideogram::overlap::pipelined;
-use crate::ideogram::request::{Plan, Rules, caption_ids, check, prompt_ids, prompts};
+use crate::ideogram::request::{Plan, Rules, caption_ids, check, drawable, prompt_ids, prompts};
 use crate::ideogram::safety::{HiveKeys, screen_prompt};
 use crate::ideogram::schedule::{
     AE_SCALE_FACTOR, LogitNormalSchedule, MAX_REF_TOKENS, MAX_TEXT_TOKENS, PIXELS_PER_OUTPUT_TOKEN,
@@ -439,15 +439,6 @@ impl Ideogram46 {
         Ok((all, grids))
     }
 
-    /// Loads the Magic Prompt engine on first use.
-    fn magic_engine(&mut self) -> Result<&MagicEngine, Error> {
-        if self.magic.is_none() {
-            let quiet = Progress::default();
-            self.magic = self.open_magic(&quiet)?;
-        }
-        Ok(self.magic.as_ref().ok_or("magic prompt unavailable")?)
-    }
-
     /// The Magic Prompt rewrite of one prompt, if planned.
     fn expand(
         &mut self,
@@ -459,10 +450,25 @@ impl Ideogram46 {
         if !plan.use_magic {
             return Ok(None);
         }
+        if self.magic.is_none() {
+            self.magic = self.open_magic(&Progress::default())?;
+        }
+        let engine = self.magic.as_ref().ok_or("magic prompt unavailable")?;
         let ar = lowest_terms_aspect(plan.size.0, plan.size.1)?;
-        let seed = Some(u64::from(seed));
-        let engine = self.magic_engine()?;
-        Ok(Some(engine.expand(prompt, &ar, raw, refs, seed)?))
+        let ask = Ask {
+            prompt,
+            aspect_ratio: &ar,
+            references: raw,
+            decoded: refs,
+            seed: Some(u64::from(seed)),
+        };
+        let tokenizer = &self.rules.tokenizer;
+        let accept = |caption: &str| {
+            let fits = caption_ids(tokenizer, &[(caption, !raw.is_empty(), true)]);
+            fits.map_err(|e| e.to_string())?;
+            drawable(tokenizer, &self.verifier, caption, plan.verify)
+        };
+        Ok(Some(engine.expand(&ask, &accept)?))
     }
 
     /// Verifies JSON captions, each with whether Magic Prompt wrote it.

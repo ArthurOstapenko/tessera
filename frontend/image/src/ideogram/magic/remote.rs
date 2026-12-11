@@ -1,10 +1,11 @@
 //! OpenAI-compatible Magic Prompt clients: a LoRA server and hosted presets.
 
+use super::schema::CallKind;
 use super::thumb::thumbnail;
 use super::{
-    DEFAULT_MAX_NEW_TOKENS, Expansion, GenDefaults, REFERENCE_MAX_SIDE_PX, SystemPrompts,
-    encode_jpeg, extract_instruction_caption, i2i_user_text, parse_brief, parse_t2i_caption,
-    png_data_url, preview_utf8, shrink_all, strip_caption, strip_code_fences, t2i_user_turn,
+    Accept, Ask, Expansion, Fault, GenDefaults, REFERENCE_MAX_SIDE_PX, SystemPrompts, accepted,
+    answer_rows, encode_jpeg, expand_as_trained, extract_instruction_caption, i2i_user_text,
+    png_data_url, preview_utf8, strip_caption, strip_code_fences,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -134,17 +135,25 @@ impl RemoteMagicPrompt {
 
     fn call(
         &self,
-        system_prompt: &str,
-        user_content: Value,
+        kind: CallKind,
+        [system_prompt, user_text]: [&str; 2],
+        images: &[Vec<u8>],
         seed: Option<u64>,
-    ) -> Result<String, Error> {
+    ) -> Result<String, Fault> {
+        let mut parts = Vec::with_capacity(images.len() + 1);
+        for bytes in images {
+            let url = png_data_url(bytes)?;
+            parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
+        }
+        parts.push(json!({"type": "text", "text": user_text}));
+        let most = answer_rows(kind);
         let mut body = json!({
             "model": self.model,
             "messages": [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
+                {"role": "user", "content": parts},
             ],
-            "max_tokens": DEFAULT_MAX_NEW_TOKENS,
+            "max_tokens": most,
             "temperature": self.defaults.temperature,
             "top_p": self.defaults.top_p,
             "top_k": self.defaults.top_k,
@@ -157,41 +166,16 @@ impl RemoteMagicPrompt {
         let who = "magic-prompt server";
         let choice = first_choice(&url, self.api_key.as_deref(), REMOTE_TIMEOUT, &body, who)?;
         if choice.get("finish_reason").and_then(Value::as_str) == Some("length") {
-            return Err("magic-prompt server hit max_tokens; response cut off".into());
+            return Err(Fault::Answer(format!("the answer passed {most} tokens")));
         }
-        message_text(&choice, who)
+        Ok(message_text(&choice, who)?)
     }
 
-    pub fn expand(
-        &self,
-        prompt: &str,
-        aspect_ratio: &str,
-        references: &[Vec<u8>],
-        decoded: &[RgbImage],
-        seed: Option<u64>,
-    ) -> Result<Expansion, Error> {
-        if !references.is_empty() {
-            let (shrunk, sizes) = shrink_all(references, decoded)?;
-            let mut parts = Vec::with_capacity(shrunk.len() + 1);
-            for bytes in &shrunk {
-                let url = png_data_url(bytes)?;
-                parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
-            }
-            parts.push(json!({"type": "text", "text": i2i_user_text(prompt, &sizes, true)?}));
-            let resp = self.call(&self.prompts.image_to_image, Value::Array(parts), seed)?;
-            return Ok(Expansion {
-                caption: extract_instruction_caption(&resp)?,
-                brief: None,
-            });
-        }
-        let user1 = json!([{"type": "text", "text": t2i_user_turn(aspect_ratio, prompt)}]);
-        let brief = parse_brief(&self.call(&self.prompts.text_to_image_brief, user1, seed)?)?;
-        let user2 = json!([{"type": "text", "text": t2i_user_turn(aspect_ratio, &brief)}]);
-        let resp = self.call(&self.prompts.text_to_image_caption, user2, seed)?;
-        Ok(Expansion {
-            caption: parse_t2i_caption(&resp)?,
-            brief: Some(brief),
-        })
+    pub fn expand(&self, ask: &Ask, accept: &Accept) -> Result<Expansion, Error> {
+        let call = |kind, system: &str, user: &str, images: &[Vec<u8>], seed| {
+            self.call(kind, [system, user], images, seed)
+        };
+        expand_as_trained(&call, &self.prompts, ask, accept)
     }
 }
 
@@ -327,23 +311,26 @@ impl HostedMagicPrompt {
         Ok(strip_code_fences(&message_text(&choice, "OpenRouter")?))
     }
 
-    /// Expands a T2I prompt, or an edit request over `refs`.
-    pub fn expand(
-        &self,
-        prompt: &str,
-        aspect_ratio: &str,
-        refs: &[RgbImage],
-    ) -> Result<Expansion, Error> {
-        if !refs.is_empty() {
-            let resp = self.chat(i2i_messages(prompt, refs)?)?;
+    /// Expands a T2I prompt, or an edit over its references.
+    pub fn expand(&self, ask: &Ask, accept: &Accept) -> Result<Expansion, Error> {
+        let fail = |f: Fault| -> Error {
+            match f {
+                Fault::Answer(why) => format!("magic prompt {}: {why}", self.preset.name).into(),
+                Fault::Service(e) => e,
+            }
+        };
+        if !ask.decoded.is_empty() {
+            let resp = self.chat(i2i_messages(ask.prompt, ask.decoded)?)?;
+            let caption = accepted(extract_instruction_caption(&resp), accept).map_err(fail)?;
             return Ok(Expansion {
-                caption: extract_instruction_caption(&resp)?,
+                caption,
                 brief: None,
             });
         }
-        let resp = self.chat(t2i_messages(prompt, aspect_ratio)?)?;
+        let resp = self.chat(t2i_messages(ask.prompt, ask.aspect_ratio)?)?;
+        let caption = accepted(strip_caption(&resp, self.strip_bboxes), accept).map_err(fail)?;
         Ok(Expansion {
-            caption: strip_caption(&resp, self.strip_bboxes)?,
+            caption,
             brief: None,
         })
     }
