@@ -1,0 +1,66 @@
+//! Replays packed noise and reference edits on a loaded device.
+
+use std::{env, path::PathBuf};
+use tessera_engine::{Pick, Settings, Tensor, gpu, progress::Progress};
+use tessera_image::ideogram::pipeline::{Ideogram46, IdeogramOptions, MagicMode};
+use tessera_tasks::{Error, api::ImageRequest, klein::noise, png};
+
+fn main() -> Result<(), Error> {
+    let dir = env::args_os().nth(1).ok_or("pass the weights directory")?;
+    let settings = Settings {
+        backend: Pick::Gpu(gpu().ok_or("a GPU is required")?),
+        ..Default::default()
+    };
+    let opts = IdeogramOptions {
+        largest: 512,
+        magic_mode: MagicMode::Off,
+        ..Default::default()
+    };
+    let mut pipe = Ideogram46::open(
+        PathBuf::from(dir),
+        settings,
+        Default::default(),
+        opts,
+        &Progress::default(),
+    )?;
+    let mut req = ImageRequest {
+        prompt: "A copper cup".into(),
+        batch: vec![("A blue box".into(), vec![])],
+        size: Some((384, 256)),
+        steps: Some(1),
+        n: 1,
+        seed: 18,
+        ..Default::default()
+    };
+    let rows = 24 * 16;
+    let mut data = noise(18, rows * 128);
+    data.extend(noise(19, rows * 128));
+    let input = Tensor::f32(vec![2, rows, 128], data);
+    let seeded = pipe.generate_latents(&req, None)?;
+    let pics = pipe.generate_images(&req, None)?;
+    req.seed = 112;
+    let replay = pipe.generate_latents(&req, Some(&input))?;
+    assert_eq!(seeded.shape, input.shape);
+    assert!(seeded.floats()?.iter().all(|v| v.is_finite()));
+    assert!(seeded.bytes() == replay.bytes());
+    assert!(pics == pipe.generate_images(&req, Some(&input))?);
+    req.batch.clear();
+    assert!(pipe.generate_latents(&req, Some(&input)).is_err());
+
+    let neg = "A plain green square".to_string();
+    req.prompt = neg.clone();
+    let expected = pipe.generate_images(&req, None)?.remove(0).image;
+    req.prompt = "Add a small star".into();
+    req.references = pics.iter().map(|p| png::encode(&p.image)).collect();
+    req.negative_prompt = Some(neg);
+    req.guidance = Some(0.0);
+    req.snapback = Some(false);
+    let raw = pipe.generate_images(&req, None)?.remove(0).image;
+    assert!(expected == raw);
+    req.snapback = Some(true);
+    req.change_reference = Some(png::encode(&raw));
+    let restored = pipe.generate_images(&req, None)?.remove(0).image;
+    assert!(restored == pics[0].image);
+    println!("Passed latent replay, image replay, CFG and multi-reference snapback.");
+    Ok(())
+}
