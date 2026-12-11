@@ -3214,6 +3214,7 @@ dependencies = [
  "tessera-engine",
  "tessera-engine-settings",
  "tessera-graph",
+ "tessera-http",
  "tessera-image",
  "tessera-interp",
  "tessera-lower",

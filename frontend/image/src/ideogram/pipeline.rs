@@ -456,6 +456,11 @@ impl Ideogram46 {
         Ok(pipe)
     }
 
+    /// Installs a native step hook, returning its predecessor.
+    pub fn replace_hook(&mut self, hook: Option<Box<dyn Hook>>) -> Option<Box<dyn Hook>> {
+        std::mem::replace(&mut self.hook, hook)
+    }
+
     pub fn tokenizer(&self) -> &Hf {
         &self.rules.tokenizer
     }
@@ -604,9 +609,21 @@ impl Ideogram46 {
         };
         let mut z = Tensor::f32(vec![img_rows, IN_CHANNELS as usize], values);
         let mut moved: Option<f32> = None;
+        let mut mods = None;
         for idx in 0..steps {
             self.wanted()?;
-            let t_curr = moved.take().unwrap_or_else(|| sched.at(idx, steps));
+            let first = idx / chunk * chunk;
+            if first == idx {
+                let ts: Vec<_> = (first..first.saturating_add(chunk).min(steps))
+                    .map(|k| sched.at(k, steps))
+                    .collect();
+                let model = self.adaln_model.as_mut().expect("adaln model");
+                let cache = self.mods.get(model, &ts, hidden, layers)?;
+                mods = Some((ts, cache));
+            }
+            let (times, cache) = mods.as_ref().expect("the current chunk");
+            let scheduled = times[idx - first];
+            let t_curr = moved.take().unwrap_or(scheduled);
             let mut step_ctx = Step {
                 index: idx,
                 steps,
@@ -621,21 +638,13 @@ impl Ideogram46 {
                 h.before(&step_ctx, z.view_mut().as_f32_mut()?)?;
                 finite(z.floats()?, "before hook")?;
             }
-            let adaln_m = self.adaln_model.as_mut().expect("adaln model");
-            let (single, cached);
-            let mod_all = match self.hook.is_none() {
-                true => {
-                    let first = idx / chunk * chunk;
-                    let ts: Vec<f32> = (first..(first + chunk).min(steps))
-                        .map(|i| sched.at(i, steps))
-                        .collect();
-                    cached = self.mods.get(adaln_m, &ts, hidden, layers)?;
-                    Input::Resident(&cached[idx - first])
-                }
-                false => {
-                    single = compute_adaln_mods(adaln_m, &[t_curr], hidden, layers)?;
-                    Input::Host(&single[0])
-                }
+            let single;
+            let mod_all = if t_curr.to_bits() == scheduled.to_bits() {
+                Input::Resident(&cache[idx - first])
+            } else {
+                let model = self.adaln_model.as_mut().expect("adaln model");
+                single = compute_adaln_mods(model, &[t_curr], hidden, layers)?;
+                Input::Host(&single[0])
             };
             let early = TURBO_STEPS.saturating_sub(self.late_steps());
             let late = early < TURBO_STEPS
