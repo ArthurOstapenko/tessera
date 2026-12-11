@@ -165,6 +165,9 @@ pub(crate) fn euler(
         x.iter_mut()
             .zip(&v)
             .for_each(|(x, v)| *x += (sigmas[index + 1] - sigma) * v);
+        if let Some(hook) = hook.as_deref_mut() {
+            hook.integrated(&step, x)?;
+        }
     }
     Ok(())
 }

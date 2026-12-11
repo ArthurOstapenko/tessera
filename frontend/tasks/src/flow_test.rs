@@ -54,8 +54,12 @@ fn hold_reaches_known() {
 
 #[test]
 fn script_holds() {
-    let source = "let start, runs = 0;
+    let source = "let start, runs = 0, completed=0;
+export function integrated(s) {
+  if (s.index!==completed++ || s.grid_width!==2 || s.grid_height!==2) throw new Error('step order');
+}
 export function step(s) {
+  if (s.index!==completed) throw new Error('missing integration');
   if (s.index == 0 && s.phase == 'before' && ++runs > 1) throw new Error('state kept');
   if (s.phase == 'before') { if (s.index == 0) start = s.latents.slice(); return; }
   for (const i of [0, 1, 2, 9, 10, 11]) s.velocity[i] = start[i] - 0.25;

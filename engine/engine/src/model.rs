@@ -145,14 +145,55 @@ impl<'a> Input<'a> {
     }
 }
 
+/// Two packed matrices and leading zero rows.
+struct Tail<'a> {
+    pad: usize,
+    first: usize,
+    rest: Box<Handoff<'a>>,
+    id: u64,
+}
+
 /// Leading rows of one output that [`Model::launch`] left in place.
 pub struct Handoff<'a> {
     model: &'a Model,
+    tail: Option<Tail<'a>>,
     at: usize,
     shape: Vec<usize>,
 }
 
-impl Handoff<'_> {
+impl<'a> Handoff<'a> {
+    /// Joins two F32 matrices, padding on the left.
+    pub fn stack(mut self, rest: Self, pad: usize) -> Result<Self, Error> {
+        if self.tail.is_some()
+            || rest.tail.is_some()
+            || self.shape.len() != 2
+            || rest.shape.len() != 2
+            || self.shape[1] != rest.shape[1]
+            || !std::ptr::eq(self.model, rest.model)
+        {
+            return Err(Error::Rows);
+        }
+        let first = self.shape[0];
+        let rows = first
+            .checked_add(rest.shape[0])
+            .and_then(|v| v.checked_add(pad))
+            .ok_or(Error::Rows)?;
+        if rows
+            .checked_mul(self.shape[1])
+            .is_none_or(|n| n > isize::MAX as usize / 4)
+        {
+            return Err(Error::Rows);
+        }
+        self.shape[0] = rows;
+        self.tail = Some(Tail {
+            pad,
+            first,
+            rest: Box::new(rest),
+            id: RESIDENT_IDS.fetch_add(1, Ordering::Relaxed),
+        });
+        Ok(self)
+    }
+
     /// The output's slot, address and device, if on a device.
     fn device(&self) -> Option<(Slot, u64, String)> {
         let (Executor::Planned(p), Some(Left::Planned(layout))) =
@@ -167,6 +208,17 @@ impl Handoff<'_> {
     /// The rows on the host.
     pub fn to_host(&self) -> Result<Tensor, Error> {
         let m = self.model;
+        if let Some(tail) = &self.tail {
+            let a = m.handoff(self.at, tail.first)?.to_host()?;
+            let b = tail.rest.to_host()?;
+            let mut rows = Vec::new();
+            rows.try_reserve_exact(self.shape[0] * self.shape[1])
+                .map_err(|_| Error::Rows)?;
+            rows.resize(tail.pad * self.shape[1], 0.);
+            rows.extend_from_slice(a.floats().map_err(|_| Error::Rows)?);
+            rows.extend_from_slice(b.floats().map_err(|_| Error::Rows)?);
+            return Ok(Tensor::f32(self.shape.clone(), rows));
+        }
         let full = match (&m.executor, &m.left) {
             (Executor::Planned(p), Some(Left::Planned(layout))) => {
                 let at = &m.graph.entries[0].outputs[self.at];
@@ -586,6 +638,7 @@ impl Model {
         }
         Ok(Handoff {
             model: self,
+            tail: None,
             at,
             shape,
         })
@@ -682,6 +735,9 @@ fn prepare_and_feed(
         }
         let holds = match input {
             Input::Resident(r) if plan.id != 0 => Some((r.id, plan.id, generation)),
+            Input::Handoff(h) if plan.id != 0 => {
+                h.tail.as_ref().map(|t| (t.id, plan.id, generation))
+            }
             _ => None,
         };
         if holds.is_some() && fed[at] == holds {
@@ -694,6 +750,7 @@ fn prepare_and_feed(
         if let Input::Handoff(h) = input
             && copy_handoff(p.runner.as_mut(), h, slot, &want)?
         {
+            fed[at] = holds;
             continue;
         }
         let t = input.host()?;
@@ -736,6 +793,28 @@ fn copy_handoff(
     }
     let row = slot.form.bytes(want[1..].iter().product());
     let rows = h.shape[0];
+    if let Some(tail) = &h.tail {
+        let Some((other, next, _)) = tail.rest.device() else {
+            return Ok(false);
+        };
+        let count = tail.rest.shape[0];
+        if !plain(other)
+            || other.form.name() != slot.form.name()
+            || slot.form.name() != "f32"
+            || rows != want[0]
+            || tail.first * row > from.form.bytes(from.len)
+            || count * row > other.form.bytes(other.len)
+        {
+            return Ok(false);
+        }
+        let offset = tail.pad * row;
+        if offset > 0 {
+            runner.held_mut().upload_at(slot, 0, &vec![0; offset])?;
+        }
+        runner.copy_from(slot, offset, addr, tail.first * row)?;
+        runner.copy_from(slot, offset + tail.first * row, next, count * row)?;
+        return Ok(true);
+    }
     runner.copy_from(slot, 0, addr, rows * row)?;
     if rows < want[0] {
         // One zero row from the host, doubled on the device.

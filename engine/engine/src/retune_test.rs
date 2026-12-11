@@ -69,6 +69,18 @@ fn variants_keep_weights() {
         model.use_variant(1);
         let y = model.run(std::slice::from_ref(&x)).unwrap();
         assert_eq!(y[0].floats().unwrap(), x.floats().unwrap());
+        model.launch(&[crate::Input::Host(&x)]).unwrap();
+        let top = model.handoff(0, 1).unwrap();
+        let full = model.handoff(0, 2).unwrap();
+        let joined = top.stack(full, 1).unwrap();
+        let mut next = Model::open(g.clone(), &Recipe::default(), &settings).unwrap();
+        next.load(&[Weight::Floats(eye.clone())]).unwrap();
+        let data = x.floats().unwrap();
+        let want = [&[0.; 4], &data[..4], data].concat();
+        for _ in 0..2 {
+            let y = next.run_inputs(&[crate::Input::Handoff(&joined)]).unwrap();
+            assert_eq!(y[0].floats().unwrap(), want);
+        }
         // Other weight forms would read holes in the loaded arena.
         let Executor::Planned(p) = &mut model.executor else {
             continue;
