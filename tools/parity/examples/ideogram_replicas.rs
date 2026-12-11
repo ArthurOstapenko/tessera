@@ -6,10 +6,16 @@ use std::sync::{LazyLock, mpsc};
 use std::time::{Duration, Instant};
 use std::{env, thread};
 use tessera_http::{base64_decode, client};
-use tessera_tasks::{Error, api::fresh, vision::image_size};
+use tessera_tasks::{
+    Error,
+    api::fresh,
+    vision::{decode_uri, image_size, load_image},
+};
 
-const USAGE: &str = "ideogram_replicas [--check-replay] [--timeout-s N] URL ... < request.json
+const USAGE: &str =
+    "ideogram_replicas [--check-replay] [--timeout-s N] [--slots N] URL ... < request.json
 Pass a single string prompt. Use magic_prompt=true or false to split n>1.
+Each URL accepts one concurrent request unless --slots is set.
 The first server runs Magic Prompt and optional replay. Edits take image or images.";
 
 static REQUEST_ID: LazyLock<String> =
@@ -19,16 +25,19 @@ struct Options {
     urls: Vec<String>,
     timeout: Duration,
     replay: bool,
+    slots: usize,
 }
 
 fn options() -> Result<Options, Error> {
     let mut urls = Vec::new();
     let mut timeout = Duration::from_secs(1800);
     let mut replay = false;
+    let mut slots = 1;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--check-replay" => replay = true,
+            "--slots" => slots = args.next().ok_or(USAGE)?.parse()?,
             "--timeout-s" => timeout = Duration::from_secs(args.next().ok_or(USAGE)?.parse()?),
             url if url.starts_with("http://") || url.starts_with("https://") => {
                 let base = url.trim_end_matches('/').to_owned();
@@ -40,17 +49,34 @@ fn options() -> Result<Options, Error> {
             _ => return Err(USAGE.into()),
         }
     }
-    if urls.is_empty() || timeout.is_zero() {
+    if urls.is_empty() || timeout.is_zero() || slots == 0 {
         return Err(USAGE.into());
     }
     Ok(Options {
         urls,
         timeout,
         replay,
+        slots,
     })
 }
 
-fn check(item: &Value, seed: u32, expand: bool) -> Result<(), Error> {
+fn output_size(body: &Value) -> Result<Option<(usize, usize)>, Error> {
+    if let Some(size) = body["size"].as_str().filter(|s| *s != "auto") {
+        let (w, h) = size.split_once('x').ok_or("expected WxH")?;
+        return Ok(Some((w.parse()?, h.parse()?)));
+    }
+    let Some(mut image) = body.get("image").or_else(|| body.get("images")) else {
+        return Ok(None);
+    };
+    while let Some(list) = image.as_array() {
+        image = list.first().ok_or("empty reference list")?;
+    }
+    let uri = image.as_str().or_else(|| image["image_url"].as_str());
+    let bytes = decode_uri(uri.ok_or("missing reference data")?)?;
+    Ok(Some(image_size(&bytes)?))
+}
+
+fn check(item: &Value, seed: u32, expand: bool, size: Option<(usize, usize)>) -> Result<(), Error> {
     if item["seed"] != seed {
         return Err(format!("expected seed {seed}, got {}", item["seed"]).into());
     }
@@ -62,10 +88,20 @@ fn check(item: &Value, seed: u32, expand: bool) -> Result<(), Error> {
     } else {
         let encoded = item["b64_json"].as_str().ok_or("missing b64_json")?;
         let bytes = base64_decode(encoded)?;
-        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            return Err("expected PNG data".into());
+        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+            || !bytes.ends_with(b"\0\0\0\0IEND\xae\x42\x60\x82")
+        {
+            return Err("expected a complete PNG".into());
         }
-        image_size(&bytes)?;
+        let expected = match size {
+            Some(size) => size,
+            None => serde_json::from_value(item["render"]["generated"].clone())?,
+        };
+        let image = load_image(&bytes)?;
+        let got = (image.width() as usize, image.height() as usize);
+        if got != expected {
+            return Err(format!("PNG dimensions {got:?}, expected {expected:?}").into());
+        }
         if let Some(render) = item.get("render")
             && render["seed"] != seed
         {
@@ -102,17 +138,18 @@ fn post(url: &str, timeout: Duration, body: &Value, seed: u32, n: usize) -> Resu
         return Err(format!("{url} sent {} results for n={n}", items.len()).into());
     }
     let expand = body["expand_only"] == true;
+    let size = if expand { None } else { output_size(body)? };
     for (i, item) in items.iter().enumerate() {
-        check(item, seed.wrapping_add(i as u32), expand)?;
+        check(item, seed.wrapping_add(i as u32), expand, size)?;
     }
     eprintln!("{url} seed={seed} n={n} expand_only={expand} http_s={http_s:.6}");
     Ok(reply)
 }
 
 fn distribute(opts: &Options, body: &Value, seed: u32, n: usize) -> Result<Value, Error> {
-    let count = opts.urls.len().min(n);
+    let count = opts.urls.len().saturating_mul(opts.slots).min(n);
     let (send, receive) = mpsc::channel();
-    for (i, url) in opts.urls.iter().take(count).enumerate() {
+    for (i, url) in opts.urls.iter().cycle().take(count).enumerate() {
         let start = i * n / count;
         let len = (i + 1) * n / count - start;
         let first = seed.wrapping_add(start as u32);
@@ -175,7 +212,7 @@ fn run(mut opts: Options, mut body: Value) -> Result<Value, Error> {
     };
     let magic = match &body["magic_prompt"] {
         Value::Null if expand => true,
-        Value::Null if n == 1 || opts.urls.len() == 1 => false,
+        Value::Null if n == 1 || (opts.urls.len() == 1 && opts.slots == 1) => false,
         value => value
             .as_bool()
             .ok_or("set magic_prompt explicitly to split n>1")?,
@@ -186,11 +223,18 @@ fn run(mut opts: Options, mut body: Value) -> Result<Value, Error> {
     let first = &opts.urls[0];
     let mut revision = Value::Null;
     if magic {
-        body["seed"] = json!(seed);
-        body["n"] = json!(1);
-        body["expand_only"] = json!(true);
-        body["magic_prompt"] = json!(true);
-        let mut reply = post(first, opts.timeout, &body, seed, 1)?;
+        let mut request = body.clone();
+        request["seed"] = json!(seed);
+        request["n"] = json!(1);
+        request["expand_only"] = json!(true);
+        request["magic_prompt"] = json!(true);
+        if !expand {
+            let fields = request.as_object_mut().ok_or("expected a request object")?;
+            for name in ["mask", "mask_mode", "change_reference"] {
+                fields.remove(name);
+            }
+        }
+        let mut reply = post(first, opts.timeout, &request, seed, 1)?;
         if expand {
             return Ok(reply);
         }

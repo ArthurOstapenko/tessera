@@ -57,6 +57,13 @@ fn main() -> Result<(), Error> {
         assert_eq!(duplicate.generator, "provided");
     }
     assert!(pipe.decode_latents(&replay, (256, 256)).is_err());
+    let mut broken = input.clone();
+    broken.shape[0] = 3;
+    assert!(pipe.decode_latents(&broken, (384, 256)).is_err());
+    broken.shape[0] = 2;
+    let mut flat = broken.reshaped(vec![input.len()]);
+    flat.shape.clone_from(&input.shape);
+    assert!(pipe.generate_latents(&req, Some(&flat)).is_err());
     req.batch.clear();
     assert!(pipe.generate_latents(&req, Some(&input)).is_err());
 
