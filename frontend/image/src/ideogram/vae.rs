@@ -9,6 +9,7 @@ use tessera_engine::form::BF16_FORM;
 use tessera_engine::vae::{PatchOrder, TAPS, TOKEN, downsample_ids, neighbours_rect, upsample_ids};
 use tessera_engine::{
     Compute, Graph, Input, Knobs, Model, PathSeg, Pins, Recipe, Resident, Settings, Tensor, Weight,
+    is_alloc_oom,
 };
 use tessera_tasks::Error;
 use tessera_tasks::vision::RgbImage;
@@ -26,15 +27,15 @@ pub(super) type Key = (Half, usize, usize);
 /// Models by key in one byte budget, oldest use first.
 pub(super) struct Lru<V> {
     items: Vec<(Key, V)>,
-    /// The most bytes per grid cell each half has held.
-    rates: Vec<(Half, u64)>,
+    /// Per half, `(cells, bytes)` of its smallest and largest model.
+    seen: Vec<(Half, [(u64, u64); 2])>,
 }
 
 impl<V> Default for Lru<V> {
     fn default() -> Self {
         Self {
             items: Vec::new(),
-            rates: Vec::new(),
+            seen: Vec::new(),
         }
     }
 }
@@ -61,25 +62,20 @@ impl<V: Held> Lru<V> {
             }
             None => {
                 // Make room first: a model allocates as it opens.
-                let rate = self.rates.iter().find(|(k, _)| *k == half).map(|r| r.1);
-                let need = rate.map_or(u64::MAX, |r| r.saturating_mul(cells));
+                let need = self.need(half, cells).unwrap_or(u64::MAX);
                 while !self.items.is_empty() && self.bytes().saturating_add(need) > budget {
                     self.items.remove(0);
                 }
                 let model = match open() {
                     Ok(m) => m,
-                    // Retry once with nothing else cached.
-                    Err(_) if !self.items.is_empty() => {
+                    // Out of memory: retry once with nothing else cached.
+                    Err(e) if !self.items.is_empty() && is_alloc_oom(&e) => {
                         self.items.clear();
                         open()?
                     }
                     Err(e) => return Err(e),
                 };
-                let seen = model.held_bytes().div_ceil(cells.max(1));
-                match self.rates.iter_mut().find(|(k, _)| *k == half) {
-                    Some(r) => r.1 = r.1.max(seen),
-                    None => self.rates.push((half, seen)),
-                }
+                self.saw(half, cells, model.held_bytes());
                 self.items.push((key, model));
             }
         }
@@ -88,6 +84,33 @@ impl<V: Held> Lru<V> {
             self.items.remove(0);
         }
         Ok(&mut self.items.last_mut().expect("the model in use").1)
+    }
+
+    /// Predicted bytes of a model: fixed plus per cell.
+    fn need(&self, half: Half, cells: u64) -> Option<u64> {
+        let &(_, [(c0, b0), (c1, b1)]) = self.seen.iter().find(|(k, _)| *k == half)?;
+        if c1 > c0 && b1 >= b0 {
+            let per = (b1 - b0).div_ceil(c1 - c0);
+            return Some(b0.saturating_sub(per * c0) + per * cells);
+        }
+        // One size seen: scale its bytes.
+        Some(b1.max(b0).div_ceil(c1.max(1)) * cells)
+    }
+
+    /// Records a `half` model of `cells` holding `bytes`.
+    fn saw(&mut self, half: Half, cells: u64, bytes: u64) {
+        let at = (cells, bytes);
+        match self.seen.iter_mut().find(|(k, _)| *k == half) {
+            Some((_, [lo, hi])) => {
+                if cells <= lo.0 {
+                    *lo = at;
+                }
+                if cells >= hi.0 {
+                    *hi = at;
+                }
+            }
+            None => self.seen.push((half, [at, at])),
+        }
     }
 
     /// Bytes of every cached model.
@@ -102,6 +125,11 @@ impl<V: Held> Lru<V> {
     /// Drops every model of `half`.
     pub(super) fn clear_half(&mut self, half: Half) {
         self.items.retain(|(k, _)| k.0 != half);
+    }
+
+    /// Drops the model for `key`, as after a failed run.
+    pub(super) fn remove(&mut self, key: Key) {
+        self.items.retain(|(k, _)| *k != key);
     }
 }
 

@@ -14,7 +14,7 @@ use tessera_graph::DimName::{
 use tessera_graph::EntryKind;
 use tessera_lower::{Cache, Device, PEEK};
 use tessera_run::{Run, open};
-use tessera_run_device as _;
+pub use tessera_run_device::is_alloc_oom;
 
 mod batch_dfly;
 mod model;

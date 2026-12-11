@@ -11,32 +11,47 @@ impl Held for Sized {
 
 #[test]
 fn lru_keeps_budget() {
-    let (mut lru, opened, fails) = (Lru::default(), Cell::new(0), Cell::new(0));
+    let (mut lru, opened, fails) = (Lru::default(), Cell::new(0), Cell::new(Vec::new()));
     let mut get = |half, cells: usize, budget| {
         let open = || {
             opened.set(opened.get() + 1);
-            if fails.get() > 0 {
-                fails.set(fails.get() - 1);
-                return Err("no room".into());
+            let mut left: Vec<&str> = fails.take();
+            let failed = left.pop();
+            fails.set(left);
+            match failed {
+                Some(why) => Err(why.into()),
+                None => Ok(Sized(100 + 4 * cells as u64)),
             }
-            Ok(Sized(4 * cells as u64))
         };
-        lru.get((half, 1, cells), budget, open).unwrap();
-        (opened.get(), lru.bytes())
+        let got = lru.get((half, 1, cells), budget, open).map(|_| ());
+        (got.is_ok(), opened.get(), lru.bytes())
     };
     let (dec, enc) = (Half::Decoder, Half::Encoder);
-    // One budget for both halves, room made before each open.
+    // Unseen halves empty the cache. Two sizes fit a line.
     let seen = [
-        get(dec, 1, 10),
-        get(dec, 1, 10),
-        get(enc, 1, 10),
-        get(dec, 1, 10),
-        get(dec, 2, 10),
+        get(dec, 1, 300),
+        get(dec, 1, 300),
+        get(enc, 1, 300),
+        get(dec, 3, 300),
+        get(dec, 1, 300),
+        get(dec, 10, 300),
     ];
-    assert_eq!(seen, [(1, 4), (1, 4), (2, 4), (3, 8), (4, 8)]);
-    // A failed open clears the cache and tries once more.
-    fails.set(1);
-    assert_eq!(get(dec, 3, 100), (6, 12));
+    let want = [
+        (true, 1, 104),
+        (true, 1, 104),
+        (true, 2, 104),
+        (true, 3, 112),
+        (true, 4, 216),
+        (true, 5, 244),
+    ];
+    assert_eq!(seen, want);
+    // Allocation failures empty the cache and retry. Others fail.
+    fails.set(vec!["cuMemAlloc: CUDA_ERROR_OUT_OF_MEMORY"]);
+    assert_eq!(get(dec, 5, 1000), (true, 7, 120));
+    fails.set(vec!["bad knob"]);
+    assert_eq!(get(dec, 6, 1000), (false, 8, 120));
+    lru.remove((dec, 1, 5));
+    assert_eq!(lru.bytes(), 0);
 }
 
 #[test]

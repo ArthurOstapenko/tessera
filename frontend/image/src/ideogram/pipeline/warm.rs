@@ -56,7 +56,7 @@ impl Ideogram46 {
         // The largest decoder first: the default one stays newest.
         if most > side {
             let grid = most / PIXELS_PER_OUTPUT_TOKEN;
-            self.vae_decoder(grid, grid)?.decode(&zeros(grid))?;
+            self.vae_decode((grid, grid), &zeros(grid))?;
         }
         let d = Denoise {
             cond,
@@ -68,7 +68,7 @@ impl Ideogram46 {
             grid: (grid, grid),
         };
         let z = self.denoise(&d, 0)?;
-        self.vae_decoder(grid, grid)?.decode(&z)?;
+        self.vae_decode((grid, grid), &z)?;
         if let Some(MagicEngine::Local(magic)) = &self.magic {
             magic.warm()?;
         }

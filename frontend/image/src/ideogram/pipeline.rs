@@ -27,7 +27,7 @@ use tessera_bundle::family::qwen3_vl::text_taps;
 use tessera_engine::form::BF16_FORM;
 use tessera_engine::ideogram46::{IN_CHANNELS, MAX_ADALN_STEPS, REF_ROWS, STEP_ROWS, TEXT_ROWS};
 use tessera_engine::progress::{Progress, Unit};
-use tessera_engine::{Compute, Input, Knobs, Model, Recipe, Settings, Site, Tensor};
+use tessera_engine::{Compute, Input, Knobs, Model, Recipe, Settings, Site, Tensor, sizer};
 use tessera_http::{Drain, Peer};
 use tessera_overlay::OverlaySpec;
 use tessera_tasks::api::{
@@ -50,6 +50,8 @@ pub use crate::ideogram::magic::mode::MagicMode;
 
 /// Default K: INT8 QK, BF16 PV held the PSNR gate.
 const LATE_ATTENTION_STEPS: usize = 5;
+/// The VAE cache leaves memory over this divisor free.
+const VAE_MARGIN: u64 = 10;
 
 /// Configuration for opening an [`Ideogram46`] pipeline.
 #[derive(Clone, Debug)]
@@ -134,8 +136,8 @@ pub struct Ideogram46 {
     max_cond: usize,
     max_img: usize,
     vae: Lru<Vae>,
-    /// Device bytes cached VAE models may hold together.
-    vae_budget: u64,
+    /// Free bytes the VAE cache leaves for other growth.
+    vae_reserve: u64,
     mods: Mods,
     magic: Option<MagicEngine>,
     offload: bool,
@@ -374,8 +376,7 @@ impl Ideogram46 {
             max_cond,
             max_img,
             vae: Lru::default(),
-            // Memory past twice the weights, the room `offload` keeps.
-            vae_budget: platform.memory.saturating_sub(bytes.saturating_mul(2)),
+            vae_reserve: platform.memory / VAE_MARGIN,
             mods: Mods::default(),
             magic: None,
             offload,
@@ -497,10 +498,15 @@ impl Ideogram46 {
                 VaeEncoder::open(dir, [lat_h, lat_w], settings, overrides, shape).map(Vae::Encoder)
             };
             let key = (Half::Encoder, lat_h, lat_w);
-            let Vae::Encoder(enc) = self.vae.get(key, self.vae_budget, open)? else {
+            let budget = self.vae_budget();
+            let Vae::Encoder(enc) = self.vae.get(key, budget, open)? else {
                 return Err("VAE cache holds a decoder under an encoder key".into());
             };
-            let (packed, gh, gw) = enc.encode(snapped)?;
+            let encoded = enc.encode(snapped);
+            if encoded.is_err() {
+                self.vae.remove(key);
+            }
+            let (packed, gh, gw) = encoded?;
             all.extend_from_slice(&packed);
             grids.push((gh, gw));
         }
@@ -695,14 +701,14 @@ impl Ideogram46 {
             self.step_model = None;
             let decode = |z: Vec<f32>| {
                 self.wanted()?;
-                self.vae_decoder(grid_h, grid_w)?.decode(&z)
+                self.vae_decode((grid_h, grid_w), &z)
             };
             pipelined(latents, decode, finish)?
         } else {
             let make = |sample_i| {
                 let z = self.denoise(&denoise, sample_i)?;
                 self.wanted()?;
-                self.vae_decoder(grid_h, grid_w)?.decode(&z)
+                self.vae_decode((grid_h, grid_w), &z)
             };
             pipelined(0..n, make, finish)?
         };
@@ -781,18 +787,33 @@ impl Ideogram46 {
         Ok(z)
     }
 
-    /// The cached VAE decoder for one token grid.
-    fn vae_decoder(&mut self, grid_h: usize, grid_w: usize) -> Result<&mut VaeDecoder, Error> {
+    /// VAE cache bytes allowed now: held plus free, less margin.
+    fn vae_budget(&self) -> u64 {
+        let free = sizer::free(&self.settings).unwrap_or_else(sizer::host_headroom);
+        (self.vae.bytes() + free).saturating_sub(self.vae_reserve)
+    }
+
+    /// Decodes latents `z` with the cached decoder for a grid.
+    fn vae_decode(
+        &mut self,
+        (grid_h, grid_w): (usize, usize),
+        z: &[f32],
+    ) -> Result<RgbImage, Error> {
         let (dir, settings, overrides) = (&self.dir, &self.settings, &self.overrides);
         let shape = &self.opts.shape;
         let open = || {
             VaeDecoder::open(dir, [grid_h, grid_w], settings, overrides, shape).map(Vae::Decoder)
         };
         let key = (Half::Decoder, grid_h, grid_w);
-        match self.vae.get(key, self.vae_budget, open)? {
-            Vae::Decoder(dec) => Ok(dec),
-            Vae::Encoder(_) => Err("VAE cache holds an encoder under a decoder key".into()),
+        let budget = self.vae_budget();
+        let Vae::Decoder(dec) = self.vae.get(key, budget, open)? else {
+            return Err("VAE cache holds an encoder under a decoder key".into());
+        };
+        let decoded = dec.decode(z);
+        if decoded.is_err() {
+            self.vae.remove(key);
         }
+        decoded
     }
 }
 
