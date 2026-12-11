@@ -209,14 +209,25 @@ fn add_lowrank(
         }
         return;
     }
+    // The 4-row order, so a row's sum ignores its tile.
     for i in 0..rows {
         let dst = &mut tile[i * in_cols..(i + 1) * in_cols];
         let b_off = source_row(op, row_base + i, out_rows) * rank;
-        for k in 0..rank {
-            let s = b[b_off + k] * scale;
-            let a_row = &a[k * in_cols..(k + 1) * in_cols];
+        let s = |k: usize| b[b_off + k] * scale;
+        let a_row = |k: usize| &a[k * in_cols..(k + 1) * in_cols];
+        let mut k = 0;
+        while k + 4 <= rank {
+            let (s0, s1, s2, s3) = (s(k), s(k + 1), s(k + 2), s(k + 3));
+            let (a0, a1, a2, a3) = (a_row(k), a_row(k + 1), a_row(k + 2), a_row(k + 3));
             for c in 0..in_cols {
-                dst[c] += s * a_row[c];
+                dst[c] += (s0 * a0[c] + s1 * a1[c]) + (s2 * a2[c] + s3 * a3[c]);
+            }
+            k += 4;
+        }
+        for k in k..rank {
+            let (sk, ak) = (s(k), a_row(k));
+            for c in 0..in_cols {
+                dst[c] += sk * ak[c];
             }
         }
     }
@@ -296,15 +307,18 @@ impl Drop for MergeSlot {
     }
 }
 
-/// Chunk rows, fixed per host, and the threads to use.
+/// Rows per chunk. A fixed split keeps sums host-independent.
+const CHUNK_ROWS: usize = 64;
+
+/// Chunk rows and the threads to use.
 fn split_rows(out_rows: usize) -> (usize, usize) {
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
-    let parts = cores.min(out_rows.div_ceil(16)).max(1);
+    let parts = out_rows.div_ceil(CHUNK_ROWS).max(1);
     let active = ACTIVE_MERGES
         .load(std::sync::atomic::Ordering::Acquire)
         .max(1);
-    // Concurrent merges share threads, so results never depend on them.
-    (out_rows.div_ceil(parts), parts.min(cores.div_ceil(active)))
+    // Neither cores nor concurrent merges change the split.
+    (CHUNK_ROWS, parts.min(cores.div_ceil(active)))
 }
 
 /// Runs `each` over `items` on `threads` threads, in item order.

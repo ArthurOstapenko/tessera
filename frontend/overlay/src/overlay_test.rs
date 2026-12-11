@@ -466,33 +466,40 @@ fn parses_overlay_specs() {
 #[test]
 fn merges_alike_under_load() {
     use crate::merge::{LoadedTerm, LowRankData, MergeSlot, SliceOp, merge_floats};
-    let (rows, cols, rank) = (150, 40, 3);
+    let (rows, cols, rank) = (150, 40, 7);
     let wave = |n: usize, k: usize| (0..n).map(|i| (i * k % 97) as f32 / 9.0 - 5.0).collect();
-    let (a, b, op) = (wave(rank * cols, 31), wave(rows * rank, 17), SliceOp::Full);
-    let low = LoadedTerm::LowRank(LowRankData {
-        a,
-        b,
-        rank,
-        scale: 0.3,
-        op,
-    });
-    let (q, alpha, side) = (wave(rows * rank, 13), 0.01, Side::Left);
-    let terms = [
-        low,
-        LoadedTerm::Spectral {
-            q,
+    let low = |b: Vec<f32>| {
+        let (a, scale, op) = (wave(rank * cols, 31), 0.3, SliceOp::Full);
+        LoadedTerm::LowRank(LowRankData {
+            a,
+            b,
             rank,
-            alpha,
-            side,
-        },
-    ];
-    let merged = || {
-        let mut w: Vec<f32> = wave(rows * cols, 7);
-        merge_floats(&mut w, &[rows, cols], &terms);
+            scale,
+            op,
+        })
+    };
+    let (q, alpha, side) = (wave(rows * rank, 13), 0.01, Side::Left);
+    let spectral = LoadedTerm::Spectral {
+        q,
+        rank,
+        alpha,
+        side,
+    };
+    let merged = |terms: &[LoadedTerm], rows: usize, mut w: Vec<f32>| {
+        merge_floats(&mut w, &[rows, cols], terms);
         w
     };
-    let alone = merged();
+    let terms = [low(wave(rows * rank, 17)), spectral];
+    let alone = merged(&terms, rows, wave(rows * cols, 7));
     // Merges in flight take threads, never the row split.
     let _busy: Vec<_> = (0..3).map(|_| MergeSlot::enter()).collect();
-    assert_eq!(merged(), alone);
+    assert_eq!(merged(&terms, rows, wave(rows * cols, 7)), alone);
+    // A row sums alike alone and inside a 4-row tile.
+    let (w, b): (Vec<f32>, Vec<f32>) = (wave(rows * cols, 7), wave(rows * rank, 17));
+    let tiled = merged(&[low(b.clone())], rows, w.clone());
+    for r in [0, 77, rows - 1] {
+        let one = low(b[r * rank..(r + 1) * rank].to_vec());
+        let row = merged(&[one], 1, w[r * cols..(r + 1) * cols].to_vec());
+        assert_eq!(row, tiled[r * cols..(r + 1) * cols], "row {r}");
+    }
 }
