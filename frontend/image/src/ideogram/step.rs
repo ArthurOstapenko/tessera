@@ -9,10 +9,16 @@ use tessera_tasks::api::{Image, InvalidRequest};
 use tessera_tasks::vision::RgbImage;
 
 const COND_BUCKET: usize = 64;
+/// Text encoder rows past this round up to its multiples.
+const TEXT_ROW_STEP: usize = 256;
 
-/// Text encoder rows for `n` tokens.
+/// Text encoder rows for `n` tokens: few plans, little padding.
 pub(super) fn text_rows(n: usize) -> usize {
-    n.next_power_of_two().clamp(64, MAX_TEXT_TOKENS)
+    let rows = match n <= TEXT_ROW_STEP {
+        true => n.next_power_of_two().max(64),
+        false => n.next_multiple_of(TEXT_ROW_STEP),
+    };
+    rows.min(MAX_TEXT_TOKENS)
 }
 
 /// Text encoder inputs: ids, positions and bounds, padded.
