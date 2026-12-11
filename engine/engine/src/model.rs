@@ -451,7 +451,9 @@ impl Model {
         };
         let inputs: Vec<Input<'_>> = inputs.iter().map(|t| Input::Host(t)).collect();
         self.fed.resize(inputs.len(), None);
-        let layout = prepare_and_feed(p, g, &self.buckets, sizes, &inputs, &mut self.fed)?;
+        let fed = prepare_and_feed(p, g, &self.buckets, sizes, &inputs, &mut self.fed);
+        // A feed that failed part-way leaves no slot trusted.
+        let layout = fed.inspect_err(|_| self.fed.fill(None))?;
         p.runner.record_lane(0, OVERLAP_EV_TAPS)?;
         p.runner.set_lane(OVERLAP_LANE);
         let res = (|| -> Result<(), Error> {

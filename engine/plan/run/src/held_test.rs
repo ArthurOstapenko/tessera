@@ -287,4 +287,16 @@ fn zero_gaps_keeps_loads() {
     want[256..276].fill(0x22);
     want[512..552].fill(0x33);
     assert_eq!(held.bytes(Slot::floats(0, 192)).unwrap(), want);
+    // The new arena copies weight 0, weight 3 reads zero.
+    let moved = Plan {
+        buffers: vec![512],
+        weights: vec![place(0, 0), place(3, 256)],
+        ..Plan::default()
+    };
+    held.bind_sized(&moved, |_, _| None, &mut Vec::new(), dirty)
+        .unwrap();
+    held.zero_gaps().unwrap();
+    want.truncate(512);
+    want[256..].fill(0);
+    assert_eq!(held.bytes(Slot::floats(0, 128)).unwrap(), want);
 }
