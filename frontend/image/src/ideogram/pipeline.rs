@@ -13,7 +13,7 @@ use crate::ideogram::schedule::{
     QWEN3_VL_TAPS, TURBO_ALPHA, TURBO_MU, TURBO_STD, TURBO_STEPS, plan_tokens,
 };
 use crate::ideogram::step::{
-    StepConds, compute_adaln_mods, pack_step_meta, project_cond, run_step,
+    Projected, StepConds, compute_adaln_mods, pack_step_meta, project_cond, run_step, text_inputs,
 };
 use crate::ideogram::vae::{Half, Lru, Vae, VaeDecoder, VaeEncoder};
 use crate::ideogram::verifier::CaptionVerifier;
@@ -26,7 +26,7 @@ use tessera_bundle::family::qwen3_vl::text_taps;
 use tessera_engine::form::BF16_FORM;
 use tessera_engine::ideogram46::{IN_CHANNELS, MAX_ADALN_STEPS, REF_ROWS, STEP_ROWS, TEXT_ROWS};
 use tessera_engine::progress::{Progress, Unit};
-use tessera_engine::{Compute, Knobs, Model, Recipe, Settings, Site, Tensor};
+use tessera_engine::{Compute, Input, Knobs, Model, Recipe, Settings, Site, Tensor};
 use tessera_http::{Drain, Peer};
 use tessera_overlay::OverlaySpec;
 use tessera_tasks::api::{
@@ -406,56 +406,77 @@ impl Ideogram46 {
         &self.rules.tokenizer
     }
 
+    /// Host text features for `ids` and `uncond_ids`, for offload.
     fn encode_text_pair(
         &mut self,
         cond_ids: &[u32],
         uncond_ids: Option<&[u32]>,
-    ) -> Result<(Vec<f32>, Option<Vec<f32>>), Error> {
-        let quiet = Progress::default();
-        if self.offload {
-            self.cond_model = None;
-            self.adaln_model = None;
-            self.step_model = None;
-            self.vae.clear();
-        }
-        let run_one = |m: &mut Model, ids: &[u32]| -> Result<Vec<f32>, Error> {
-            let n = ids.len();
-            let b = n.next_power_of_two().clamp(64, MAX_TEXT_TOKENS);
-            let mut pad_ids = vec![0u32; b];
-            pad_ids[..n].copy_from_slice(ids);
-            let mut positions = vec![0u32; b * 3];
-            let mut bounds = vec![0u32; b * 2];
-            for i in 0..n {
-                let p = i as u32;
-                positions[i * 3..i * 3 + 3].copy_from_slice(&[p, p, p]);
-                bounds[i * 2..i * 2 + 2].copy_from_slice(&[0, n as u32]);
-            }
-            for i in n..b {
-                bounds[i * 2..i * 2 + 2].copy_from_slice(&[n as u32, b as u32]);
-            }
-            let inputs = vec![
-                Tensor::u32(vec![b], pad_ids),
-                Tensor::u32(vec![b, 3], positions),
-                Tensor::u32(vec![b, 2], bounds),
-            ];
-            let out = m.run(&inputs)?;
-            let vals = out[0].floats()?;
-            let width = vals.len() / b.max(1);
-            Ok(vals[..n * width].to_vec())
+    ) -> Result<(Tensor, Option<Tensor>), Error> {
+        self.cond_model = None;
+        self.adaln_model = None;
+        self.step_model = None;
+        self.vae.clear();
+        let run_one = |m: &mut Model, ids: &[u32]| -> Result<Tensor, Error> {
+            let inputs = text_inputs(ids);
+            m.launch(&inputs.each_ref().map(Input::Host))?;
+            Ok(m.handoff(0, ids.len())?.to_host()?)
         };
-        if self.text_encoder.is_none() {
-            self.text_encoder = Some(self.open_text_encoder(&quiet)?);
-        }
-        let m = self.text_encoder.as_mut().expect("text encoder");
-        let cond = run_one(m, cond_ids)?;
+        let mut m = self.open_text_encoder(&Progress::default())?;
+        let cond = run_one(&mut m, cond_ids)?;
         let uncond = match uncond_ids {
-            Some(ids) => Some(run_one(m, ids)?),
+            Some(ids) => Some(run_one(&mut m, ids)?),
             None => None,
         };
-        if self.offload {
-            self.text_encoder = None;
-        }
         Ok((cond, uncond))
+    }
+
+    /// Conditioning rows for `ids`, text features kept on the device.
+    fn condition(&mut self, ids: &[u32], refs: (&[f32], usize)) -> Result<Projected, Error> {
+        let te = self
+            .text_encoder
+            .as_mut()
+            .ok_or("ideogram: no text encoder")?;
+        let inputs = text_inputs(ids);
+        te.launch(&inputs.each_ref().map(Input::Host))?;
+        let text = te.handoff(0, ids.len())?;
+        let cond_m = self.cond_model.as_mut().ok_or("ideogram: no transformer")?;
+        project_cond(cond_m, Input::Handoff(&text), refs, self.hidden)
+    }
+
+    /// Conditioning rows for the prompt and the guidance prompt.
+    fn condition_pair(
+        &mut self,
+        ids: &[u32],
+        uncond_ids: Option<&[u32]>,
+        refs: (&[f32], usize),
+    ) -> Result<(Projected, Option<Projected>), Error> {
+        if !self.offload {
+            let cond = self.condition(ids, refs)?;
+            let uncond = uncond_ids.map(|u| self.condition(u, refs)).transpose()?;
+            return Ok((cond, uncond));
+        }
+        let (cond, uncond) = self.encode_text_pair(ids, uncond_ids)?;
+        self.open_dit()?;
+        let cond_m = self.cond_model.as_mut().expect("cond model");
+        let cond = project_cond(cond_m, Input::Host(&cond), refs, self.hidden)?;
+        let uncond = match uncond {
+            Some(u) => Some(project_cond(cond_m, Input::Host(&u), refs, self.hidden)?),
+            None => None,
+        };
+        Ok((cond, uncond))
+    }
+
+    /// Opens the transformer's models if offload dropped them.
+    fn open_dit(&mut self) -> Result<(), Error> {
+        if self.cond_model.is_none() || self.adaln_model.is_none() || self.step_model.is_none() {
+            let (c, a, s, h, l) = self.open_transformer(&Progress::default())?;
+            self.cond_model = Some(c);
+            self.adaln_model = Some(a);
+            self.step_model = Some(s);
+            self.hidden = h;
+            self.layers = l;
+        }
+        Ok(())
     }
 
     fn encode_references(&mut self, refs: &[Arc<RgbImage>]) -> Result<RefEncoded, Error> {
@@ -640,39 +661,16 @@ impl Ideogram46 {
             true => Some(prompt_ids(&self.rules.tokenizer, "", has_refs)?),
             false => None,
         };
-        let (llm_features, uncond_feat) = self.encode_text_pair(token_ids, empty_ids.as_deref())?;
-        let uncond_llm = empty_ids.zip(uncond_feat).map(|(ids, f)| (ids.len(), f));
         let (ref_latents, ref_grids) = self.encode_references(&piece.refs)?;
         let num_ref: usize = ref_grids.iter().map(|&(h, w)| h * w).sum();
-
-        if self.cond_model.is_none() || self.adaln_model.is_none() || self.step_model.is_none() {
-            let (c, a, s, h, l) = self.open_transformer(&Progress::default())?;
-            self.cond_model = Some(c);
-            self.adaln_model = Some(a);
-            self.step_model = Some(s);
-            self.hidden = h;
-            self.layers = l;
-        }
-        let cond_m = self.cond_model.as_mut().expect("cond model");
-        let (cond_bucket, pad_len, cond_h, img_ind) = project_cond(
-            cond_m,
-            &llm_features,
-            num_text,
-            &ref_latents,
-            num_ref,
-            self.hidden,
-        )?;
-        let meta = pack_step_meta(pad_len, num_text, &ref_grids, cond_bucket, grid_h, grid_w);
-        let cond = StepConds::new(cond_h, img_ind, meta);
-        let uncond = match &uncond_llm {
-            Some((un_len, un_feat)) => {
-                let (ub, up, uch, uind) =
-                    project_cond(cond_m, un_feat, *un_len, &ref_latents, num_ref, self.hidden)?;
-                let meta = pack_step_meta(up, *un_len, &ref_grids, ub, grid_h, grid_w);
-                Some(StepConds::new(uch, uind, meta))
-            }
-            None => None,
+        let refs = (ref_latents.as_slice(), num_ref);
+        let (c, u) = self.condition_pair(token_ids, empty_ids.as_deref(), refs)?;
+        let conds = |(bucket, pad, cond_h, img_ind): Projected, text: usize| {
+            let meta = pack_step_meta(pad, text, &ref_grids, bucket, grid_h, grid_w);
+            StepConds::new(cond_h, img_ind, meta)
         };
+        let cond = conds(c, num_text);
+        let uncond = empty_ids.zip(u).map(|(ids, u)| conds(u, ids.len()));
 
         let denoise = Denoise {
             cond,

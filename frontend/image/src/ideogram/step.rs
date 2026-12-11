@@ -1,6 +1,6 @@
 //! Conditioning, batched AdaLN, and denoising step helpers for Ideogram 4.6.
 
-use crate::ideogram::schedule::{image_position_ids, reference_position_ids};
+use crate::ideogram::schedule::{MAX_TEXT_TOKENS, image_position_ids, reference_position_ids};
 use crate::snapback::GrayMask;
 use tessera_engine::ideogram46::{IN_CHANNELS, MAX_ADALN_STEPS, REF_CHANNELS, sinusoidal};
 use tessera_engine::{Bf16, Input, Model, Resident, Tensor};
@@ -10,41 +10,64 @@ use tessera_tasks::vision::RgbImage;
 
 const COND_BUCKET: usize = 64;
 
-/// Projects text and reference embeddings into padded conditioning tokens.
+/// Text encoder rows for `n` tokens.
+pub(super) fn text_rows(n: usize) -> usize {
+    n.next_power_of_two().clamp(64, MAX_TEXT_TOKENS)
+}
+
+/// Text encoder inputs: ids, positions and bounds, padded.
+pub(super) fn text_inputs(ids: &[u32]) -> [Tensor; 3] {
+    let (n, b) = (ids.len(), text_rows(ids.len()));
+    let mut pad_ids = vec![0u32; b];
+    pad_ids[..n].copy_from_slice(ids);
+    let mut positions = vec![0u32; b * 3];
+    let mut bounds = vec![0u32; b * 2];
+    for i in 0..n {
+        let p = i as u32;
+        positions[i * 3..i * 3 + 3].copy_from_slice(&[p, p, p]);
+        bounds[i * 2..i * 2 + 2].copy_from_slice(&[0, n as u32]);
+    }
+    for i in n..b {
+        bounds[i * 2..i * 2 + 2].copy_from_slice(&[n as u32, b as u32]);
+    }
+    [
+        Tensor::u32(vec![b], pad_ids),
+        Tensor::u32(vec![b, 3], positions),
+        Tensor::u32(vec![b, 2], bounds),
+    ]
+}
+
+/// Padded conditioning rows, their bucket and pad, and the indicator.
+pub(super) type Projected = (usize, usize, Tensor, Tensor);
+
+/// Projects text rows and the references into padded rows.
 pub(super) fn project_cond(
     cond_m: &mut Model,
-    llm_features: &[f32],
-    num_text: usize,
-    ref_latents: &[f32],
-    num_ref: usize,
+    text: Input<'_>,
+    (ref_latents, num_ref): (&[f32], usize),
     hidden: usize,
-) -> Result<(usize, usize, Tensor, Tensor), Error> {
-    let llm_dim = llm_features.len() / num_text.max(1);
-    let ref_rows = num_ref.max(1);
-    let ref_buf = if num_ref > 0 {
-        ref_latents.to_vec()
-    } else {
-        vec![0.0f32; REF_CHANNELS as usize]
+) -> Result<Projected, Error> {
+    let ref_buf = match num_ref {
+        0 => Tensor::f32(
+            vec![1, REF_CHANNELS as usize],
+            vec![0.0; REF_CHANNELS as usize],
+        ),
+        n => Tensor::f32(vec![n, REF_CHANNELS as usize], ref_latents.to_vec()),
     };
-    let inputs = vec![
-        Tensor::f32(vec![num_text, llm_dim], llm_features.to_vec()),
-        Tensor::f32(vec![ref_rows, REF_CHANNELS as usize], ref_buf),
-        Tensor::u32(vec![2], vec![0, 1]),
-    ];
-    let outs = cond_m.run(&inputs)?;
+    let ids = Tensor::u32(vec![2], vec![0, 1]);
+    let outs = cond_m.run_inputs(&[text, Input::Host(&ref_buf), Input::Host(&ids)])?;
     let text_h = outs[0].floats()?;
     let ref_h = outs[1].floats()?;
     let img_ind = Tensor::f32(vec![hidden], outs[2].floats()?.to_vec());
 
+    let num_text = outs[0].shape[0];
     let raw_cond = num_text + num_ref;
     let bucket = raw_cond.div_ceil(COND_BUCKET) * COND_BUCKET;
     let pad_len = bucket - raw_cond;
-    let mut cond_buf = vec![0.0f32; bucket * hidden];
-    cond_buf[pad_len * hidden..(pad_len + num_text) * hidden].copy_from_slice(text_h);
-    if num_ref > 0 {
-        let start = (pad_len + num_text) * hidden;
-        cond_buf[start..start + num_ref * hidden].copy_from_slice(&ref_h[..num_ref * hidden]);
-    }
+    let mut cond_buf = Vec::with_capacity(bucket * hidden);
+    cond_buf.resize(pad_len * hidden, 0.0f32);
+    cond_buf.extend_from_slice(text_h);
+    cond_buf.extend_from_slice(&ref_h[..num_ref * hidden]);
     Ok((
         bucket,
         pad_len,

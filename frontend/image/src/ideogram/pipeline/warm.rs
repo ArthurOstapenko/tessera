@@ -4,9 +4,7 @@ use super::{Denoise, Ideogram46, Mods};
 use crate::ideogram::magic::MagicEngine;
 use crate::ideogram::request::caption_ids;
 use crate::ideogram::schedule::{LogitNormalSchedule, PIXELS_PER_OUTPUT_TOKEN};
-use crate::ideogram::step::{
-    StepConds, compute_adaln_mods, pack_step_meta, project_cond, run_step,
-};
+use crate::ideogram::step::{StepConds, compute_adaln_mods, pack_step_meta, run_step};
 use tessera_engine::Tensor;
 use tessera_engine::ideogram46::IN_CHANNELS;
 use tessera_tasks::Error;
@@ -21,11 +19,8 @@ impl Ideogram46 {
         let (side, most) = (self.opts.largest.min(1024), self.opts.largest);
         let (hidden, layers, late) = (self.hidden, self.layers, self.late_steps() > 0);
         let ids = caption_ids(&self.rules.tokenizer, &[("", false, false)])?.remove(0);
-        let (features, _) = self.encode_text_pair(&ids, None)?;
+        let (bucket, pad, cond_h, img_ind) = self.condition(&ids, (&[], 0))?;
         let none = "ideogram: no transformer to warm";
-        let cond_m = self.cond_model.as_mut().ok_or(none)?;
-        let (bucket, pad, cond_h, img_ind) =
-            project_cond(cond_m, &features, ids.len(), &[], 0, hidden)?;
         let (mu, std, alpha) = (self.opts.mu, self.opts.std, self.opts.alpha);
         let sched = LogitNormalSchedule::for_resolution(side, side, mu, std, alpha);
         let adaln_m = self.adaln_model.as_mut().ok_or(none)?;

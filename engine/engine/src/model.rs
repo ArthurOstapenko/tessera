@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tessera_engine_hooks::{resolve_activations, stored_device};
 use tessera_graph::{DimExpr, DimName, Graph, Shape, Size};
 use tessera_interp::Tensor;
-use tessera_lower::{Cache, Device, Knobs, Plan, Recipe, Settings, Weight};
+use tessera_lower::{Cache, Device, Knobs, Plan, Recipe, Settings, Slot, Weight};
 use tessera_run::slice::{OVERLAP_EV_DONE, OVERLAP_EV_TAPS, OVERLAP_LANE};
 use tessera_run::{Run, open};
 
@@ -97,15 +97,74 @@ pub enum Input<'a> {
     Host(&'a Tensor),
     /// Fed when its slot does not hold it.
     Resident(&'a Resident),
+    /// Another model's output, copied on the device if it can.
+    Handoff(&'a Handoff<'a>),
 }
 
 impl<'a> Input<'a> {
-    fn tensor(self) -> &'a Tensor {
+    fn shape(self) -> &'a [usize] {
         match self {
-            Self::Host(t) => t,
-            Self::Resident(r) => &r.tensor,
+            Self::Host(t) => &t.shape,
+            Self::Resident(r) => &r.tensor.shape,
+            Self::Handoff(h) => &h.shape,
         }
     }
+
+    /// The input on the host.
+    fn host(self) -> Result<Cow<'a, Tensor>, Error> {
+        match self {
+            Self::Host(t) => Ok(Cow::Borrowed(t)),
+            Self::Resident(r) => Ok(Cow::Borrowed(&r.tensor)),
+            Self::Handoff(h) => h.to_host().map(Cow::Owned),
+        }
+    }
+}
+
+/// Leading rows of one output that [`Model::launch`] left in place.
+pub struct Handoff<'a> {
+    model: &'a Model,
+    at: usize,
+    shape: Vec<usize>,
+}
+
+impl Handoff<'_> {
+    /// The output's slot, address and device, if on a device.
+    fn device(&self) -> Option<(Slot, u64, String)> {
+        let (Executor::Planned(p), Some(Left::Planned(layout))) =
+            (&self.model.executor, &self.model.left)
+        else {
+            return None;
+        };
+        let slot = layout.plan.outputs[self.at].slot;
+        Some((slot, p.runner.address(slot)?, p.runner.device()))
+    }
+
+    /// The rows on the host.
+    pub fn to_host(&self) -> Result<Tensor, Error> {
+        let m = self.model;
+        let full = match (&m.executor, &m.left) {
+            (Executor::Planned(p), Some(Left::Planned(layout))) => {
+                let at = &m.graph.entries[0].outputs[self.at];
+                let axes = &m.graph.nodes[at.node.0 as usize].ty.shape;
+                let planned = extents(&m.graph, axes, &layout.planned);
+                cut(p, layout.plan.outputs[self.at].slot, &planned, &self.shape)?
+            }
+            (_, Some(Left::Host(outs))) => {
+                let t = &outs[self.at];
+                let row = t.len() / t.shape[0].max(1) * t.dtype().bytes();
+                let bytes = &t.bytes()[..self.shape[0] * row];
+                Tensor::from_bytes(self.shape.clone(), t.dtype(), bytes)
+            }
+            _ => unreachable!("a handoff needs a launch"),
+        };
+        Ok(full)
+    }
+}
+
+/// Outputs of the last [`Model::launch`], in place.
+enum Left {
+    Planned(Layout),
+    Host(Vec<Tensor>),
 }
 
 /// A slot's resident input: id, plan id, buffer generation.
@@ -130,6 +189,8 @@ pub struct Model {
     pending: Option<PendingRun>,
     /// What each input slot holds since the last launch.
     fed: Vec<Option<Fed>>,
+    /// Outputs of the last [`Model::launch`].
+    left: Option<Left>,
 }
 
 impl Drop for Model {
@@ -154,11 +215,11 @@ fn ported(g: &Graph, name: DimName) -> bool {
 fn sizes_of(
     g: &Graph,
     bounded: &[DimName],
-    inputs: &[&Tensor],
+    inputs: &[&[usize]],
 ) -> Result<Vec<(DimName, u64)>, Error> {
     let mut sizes: Vec<(DimName, u64)> = Vec::new();
-    for (port, t) in g.entries[0].inputs.iter().zip(inputs) {
-        for (axis, n) in port.ty.shape.0.iter().zip(&t.shape) {
+    for (port, shape) in g.entries[0].inputs.iter().zip(inputs) {
+        for (axis, n) in port.ty.shape.0.iter().zip(*shape) {
             if let DimExpr::Dim(name) = axis
                 && bounded.contains(name)
                 && !sizes.iter().any(|(d, _)| d == name)
@@ -301,6 +362,7 @@ impl Model {
             buckets: Vec::new(),
             pending: None,
             fed: Vec::new(),
+            left: None,
         })
     }
 
@@ -412,8 +474,8 @@ impl Model {
             return Ok(());
         };
         let g = &self.graph;
-        let refs: Vec<&Tensor> = inputs.iter().collect();
-        let sizes = sizes_of(g, &self.bounded, &refs)?;
+        let shapes: Vec<&[usize]> = inputs.iter().map(|t| t.shape.as_slice()).collect();
+        let sizes = sizes_of(g, &self.bounded, &shapes)?;
         let (plan, _) = p.plan(g, &sizes, &self.buckets)?;
         p.runner.replan_shared(plan)?;
         Ok(())
@@ -433,16 +495,35 @@ impl Model {
 
     /// One launch that feeds resident inputs only when needed.
     pub fn run_inputs(&mut self, inputs: &[Input<'_>]) -> Result<Vec<Tensor>, Error> {
+        self.launch(inputs)?;
+        match self.left.take().expect("a launch") {
+            Left::Host(outs) => Ok(outs),
+            Left::Planned(layout) => {
+                let Executor::Planned(p) = &self.executor else {
+                    unreachable!("a planned launch");
+                };
+                read_outputs(p, &self.graph, &layout)
+            }
+        }
+    }
+
+    /// One launch whose outputs stay for [`Model::handoff`].
+    pub fn launch(&mut self, inputs: &[Input<'_>]) -> Result<(), Error> {
         if self.pending.is_some() {
             let _ = self.finish_overlap()?;
         }
+        self.left = None;
         let g = &self.graph;
-        let tensors: Vec<&Tensor> = inputs.iter().map(|i| i.tensor()).collect();
-        let sizes = sizes_of(g, &self.bounded, &tensors)?;
+        let shapes: Vec<&[usize]> = inputs.iter().map(|i| i.shape()).collect();
+        let sizes = sizes_of(g, &self.bounded, &shapes)?;
         match &mut self.executor {
             Executor::Interpreted(weights, store) => {
-                let owned: Vec<Tensor> = tensors.iter().map(|t| (*t).clone()).collect();
-                tessera_interp::run_kept(g, weights, store, 0, &owned).map_err(Error::from)
+                let mut owned = Vec::with_capacity(inputs.len());
+                for i in inputs {
+                    owned.push(i.host()?.into_owned());
+                }
+                let outs = tessera_interp::run_kept(g, weights, store, 0, &owned)?;
+                self.left = Some(Left::Host(outs));
             }
             Executor::Planned(p) => {
                 self.fed.resize(inputs.len(), None);
@@ -450,14 +531,39 @@ impl Model {
                     let layout =
                         prepare_and_feed(p, g, &self.buckets, sizes, inputs, &mut self.fed)?;
                     p.runner.submit(0..layout.plan.steps.len())?;
-                    read_outputs(p, g, &self.buckets, &layout)
+                    Ok::<_, Error>(layout)
                 })();
-                if ran.is_err() {
-                    self.fed.fill(None);
+                match ran {
+                    Ok(layout) => self.left = Some(Left::Planned(layout)),
+                    Err(e) => {
+                        self.fed.fill(None);
+                        return Err(e);
+                    }
                 }
-                ran
             }
         }
+        Ok(())
+    }
+
+    /// The leading `rows` of output `at` from the last [`Model::launch`].
+    pub fn handoff(&self, at: usize, rows: usize) -> Result<Handoff<'_>, Error> {
+        let left = self.left.as_ref().ok_or(Error::Rows)?;
+        let entry = &self.graph.entries[0];
+        let port = entry.outputs.get(at).ok_or(Error::Rows)?;
+        let axes = &self.graph.nodes[port.node.0 as usize].ty.shape;
+        let mut shape = match left {
+            Left::Planned(layout) => extents(&self.graph, axes, &layout.sizes),
+            Left::Host(outs) => outs[at].shape.clone(),
+        };
+        match shape.first_mut() {
+            Some(first) if rows <= *first => *first = rows,
+            _ => return Err(Error::Rows),
+        }
+        Ok(Handoff {
+            model: self,
+            at,
+            shape,
+        })
     }
 
     /// Queues a forward launch on `OVERLAP_LANE` without blocking the host.
@@ -471,7 +577,8 @@ impl Model {
             return Ok(());
         }
         let g = &self.graph;
-        let sizes = sizes_of(g, &self.bounded, inputs)?;
+        let shapes: Vec<&[usize]> = inputs.iter().map(|t| t.shape.as_slice()).collect();
+        let sizes = sizes_of(g, &self.bounded, &shapes)?;
         let Executor::Planned(p) = &mut self.executor else {
             unreachable!("supports_overlap requires a planned runner");
         };
@@ -506,7 +613,7 @@ impl Model {
                     unreachable!("queued overlap requires a planned runner");
                 };
                 p.runner.wait_lane(0, OVERLAP_EV_DONE)?;
-                let outs = read_outputs(p, &self.graph, &self.buckets, &layout)?;
+                let outs = read_outputs(p, &self.graph, &layout)?;
                 Ok(Some(outs))
             }
         }
@@ -536,9 +643,12 @@ fn prepare_and_feed(
     let generation = p.runner.held().generation();
     let entry = &g.entries[0];
     for (at, (input, port)) in inputs.iter().zip(&entry.inputs).enumerate() {
-        let t = input.tensor();
         let axes = &port.ty.shape;
-        if !bound.is_empty() && (!t.filled() || t.shape != extents(g, axes, &sizes)) {
+        let filled = match input {
+            Input::Handoff(_) => true,
+            _ => input.host()?.filled(),
+        };
+        if !bound.is_empty() && (!filled || input.shape() != extents(g, axes, &sizes)) {
             return Err(tessera_run::Error::InputShape(at).into());
         }
         let holds = match input {
@@ -551,11 +661,17 @@ fn prepare_and_feed(
         fed[at] = None;
         // Inputs pad with zeros to the bucket.
         let want = extents(g, axes, &planned);
-        let t = match bound.is_empty() || t.shape == want {
-            true => Cow::Borrowed(t),
-            false => Cow::Owned(fitted(t, axes, &want, buckets)?),
-        };
         let slot = plan.inputs[at];
+        if let Input::Handoff(h) = input
+            && copy_handoff(p.runner.as_mut(), h, slot, &want)?
+        {
+            continue;
+        }
+        let t = input.host()?;
+        let t = match bound.is_empty() || t.shape == want {
+            true => t,
+            false => Cow::Owned(fitted(&t, axes, &want, buckets)?),
+        };
         if t.len() != slot.len || t.dtype() != slot.form.dtype() {
             return Err(tessera_run::Error::InputShape(at).into());
         }
@@ -570,13 +686,46 @@ fn prepare_and_feed(
     })
 }
 
+/// Copies `h` into `slot` on the device, zeroing later rows.
+fn copy_handoff(
+    runner: &mut dyn Run,
+    h: &Handoff<'_>,
+    slot: Slot,
+    want: &[usize],
+) -> Result<bool, Error> {
+    let Some((from, addr, device)) = h.device() else {
+        return Ok(false);
+    };
+    let plain = |s: Slot| s.form.block() == 1 && s.form.bytes(1) == s.form.dtype().bytes();
+    let same = from.form.name() == slot.form.name() && plain(slot) && plain(from);
+    let fits = want.len() == h.shape.len()
+        && h.shape[1..] == want[1..]
+        && h.shape[0] <= want[0]
+        && slot.len == want.iter().product::<usize>();
+    if !same || !fits || device != runner.device() || runner.address(slot).is_none() {
+        return Ok(false);
+    }
+    let row = slot.form.bytes(want[1..].iter().product());
+    let rows = h.shape[0];
+    runner.copy_from(slot, 0, addr, rows * row)?;
+    if rows < want[0] {
+        // One zero row from the host, doubled on the device.
+        runner
+            .held_mut()
+            .upload_at(slot, rows * row, &vec![0u8; row])?;
+        let (zero, mut have) = (runner.address(slot).expect("an address"), 1);
+        let zero = zero + (rows * row) as u64;
+        while rows + have < want[0] {
+            let n = have.min(want[0] - rows - have);
+            runner.copy_from(slot, (rows + have) * row, zero, n * row)?;
+            have += n;
+        }
+    }
+    Ok(true)
+}
+
 /// Reads and unpads outputs from `p.runner` after execution completes.
-fn read_outputs(
-    p: &Planned,
-    g: &Graph,
-    buckets: &[DimName],
-    layout: &Layout,
-) -> Result<Vec<Tensor>, Error> {
+fn read_outputs(p: &Planned, g: &Graph, layout: &Layout) -> Result<Vec<Tensor>, Error> {
     if !layout.bucketed {
         let read = |o: &tessera_lower::Output| Ok(p.runner.read(o.slot)?);
         return layout.plan.outputs.iter().map(read).collect();
@@ -585,15 +734,22 @@ fn read_outputs(
     let mut out = Vec::with_capacity(layout.plan.outputs.len());
     for (o, at) in layout.plan.outputs.iter().zip(&entry.outputs) {
         let axes = &g.nodes[at.node.0 as usize].ty.shape;
-        let view = p.runner.held().view(o.slot);
-        let view = view.reshape(extents(g, axes, &layout.planned));
-        let full = view.and_then(|v| v.to_tensor());
-        let full = full.map_err(tessera_run::Error::from)?;
         let want = extents(g, axes, &layout.sizes);
-        out.push(match full.shape == want {
-            true => full,
-            false => fitted(&full, axes, &want, buckets)?,
-        });
+        out.push(cut(p, o.slot, &extents(g, axes, &layout.planned), &want)?);
     }
     Ok(out)
+}
+
+/// The leading `want` of `slot` planned as `planned`.
+fn cut(p: &Planned, slot: Slot, planned: &[usize], want: &[usize]) -> Result<Tensor, Error> {
+    let read = || {
+        let mut view = p.runner.held().view(slot).reshape(planned.to_vec())?;
+        for (axis, &n) in want.iter().enumerate() {
+            if view.shape()[axis] != n {
+                view = view.slice(axis, 0, n);
+            }
+        }
+        view.to_tensor()
+    };
+    Ok(read().map_err(tessera_run::Error::from)?)
 }
