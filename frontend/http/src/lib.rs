@@ -244,6 +244,10 @@ impl Drop for Busy {
 pub struct Limits {
     /// Chooses the connections to serve.
     pub gate: Arc<dyn Gate>,
+    /// Connections past `gate` that may ask for `exempt` paths.
+    pub spare: Arc<dyn Gate>,
+    /// `GET` paths answered past `gate`, such as health checks.
+    pub exempt: &'static [&'static str],
     /// Stops requests for a shutdown.
     pub drain: Arc<Drain>,
     pub max_body: usize,
@@ -262,6 +266,9 @@ impl Default for Limits {
     fn default() -> Limits {
         Limits {
             gate: Arc::new(Capped::new(64)),
+            // Health checkers probe one at a time each.
+            spare: Arc::new(Capped::new(8)),
+            exempt: &[],
             drain: Arc::default(),
             max_body: 32 << 20,
             max_head: 64 << 10,
@@ -312,6 +319,25 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
+/// A refusal before routing, as an OpenAI error body.
+fn refusal(status: u16, limits: &Limits) -> Response {
+    let message = match status {
+        408 => "the request did not arrive in time".to_string(),
+        413 => format!("the request body is above {} bytes", limits.max_body),
+        431 => format!("the request head is above {} bytes", limits.max_head),
+        501 => "the transfer encoding is not supported".to_string(),
+        503 => "the server is at its connection limit or stopping".to_string(),
+        _ => "the request is malformed".to_string(),
+    };
+    let kind = match status {
+        503 => "ServiceUnavailableError",
+        _ => "BadRequestError",
+    };
+    let error =
+        serde_json::json!({"message": message, "type": kind, "param": null, "code": status});
+    Response::json(status, &serde_json::json!({ "error": error }))
+}
+
 /// Tells the gate when its connection ends.
 struct Held(Arc<dyn Gate>, Option<SocketAddr>);
 
@@ -340,27 +366,47 @@ where
             }
         };
         let peer = stream.peer_addr().ok();
-        if !limits.gate.enter(peer) {
+        let gate = limits.gate.enter(peer);
+        let spare = !gate && limits.spare.enter(peer);
+        if !gate {
             REFUSED.add(1);
+        }
+        if !gate && !spare {
             let _ = stream.set_write_timeout(Some(limits.write_timeout));
-            let _ = head(
-                &mut stream,
-                503,
-                "text/plain",
-                Some(0),
-                true,
-                limits.cors.as_deref(),
-            );
+            let _ = answer(&mut stream, refusal(503, &limits), true, &limits);
             continue;
         }
-        let held = Held(limits.gate.clone(), peer);
+        let held = Held(
+            if gate { &limits.gate } else { &limits.spare }.clone(),
+            peer,
+        );
         OPEN.add(1);
         let (limits, route) = (limits.clone(), route.clone());
         std::thread::spawn(move || {
             let _held = held;
-            connection(stream, &limits, &*route);
+            match gate {
+                true => connection(stream, &limits, &*route),
+                false => exempt(stream, &limits, &*route),
+            }
         });
     }
+}
+
+/// Answers one request past the gate: exempt paths, else 503.
+fn exempt(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -> Response) {
+    let _ = stream.set_write_timeout(Some(limits.write_timeout));
+    let response = match read(&mut stream, &mut Vec::new(), limits) {
+        Ok(Some((request, _))) => {
+            let path = request.path.as_str();
+            match request.method == "GET" && limits.exempt.contains(&path) {
+                true => route(&request),
+                false => refusal(503, limits),
+            }
+        }
+        Ok(None) | Err(Fail::Gone) => return,
+        Err(Fail::Status(status)) => refusal(status, limits),
+    };
+    let _ = answer(&mut stream, response, true, limits);
 }
 
 fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -> Response) {
@@ -373,14 +419,7 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
             Ok(None) | Err(Fail::Gone) => return,
             Err(Fail::Status(status)) => {
                 MALFORMED.add(1);
-                let _ = head(
-                    &mut stream,
-                    status,
-                    "text/plain",
-                    Some(0),
-                    true,
-                    limits.cors.as_deref(),
-                );
+                let _ = answer(&mut stream, refusal(status, limits), true, limits);
                 return;
             }
         };
@@ -395,14 +434,7 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
         }
         let Some(_busy) = limits.drain.enter() else {
             SERVER.add(1);
-            let _ = head(
-                &mut stream,
-                503,
-                "text/plain",
-                Some(0),
-                true,
-                limits.cors.as_deref(),
-            );
+            let _ = answer(&mut stream, refusal(503, limits), true, limits);
             return;
         };
         let response = route(&request);

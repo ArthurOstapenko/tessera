@@ -262,7 +262,7 @@ fn reply(slot: &Slot, f: impl FnOnce(&Model) -> Result<Value, Refusal>) -> Respo
 }
 
 /// Paths that answer `health`.
-const HEALTH: [&str; 4] = ["/health", "/v1/health", "/v1/health/ready", "/ping"];
+pub(crate) const HEALTH: [&str; 4] = ["/health", "/v1/health", "/v1/health/ready", "/ping"];
 
 /// Ready, loading, or failed, with open load steps.
 fn health(ready: bool, fault: Option<&str>, open: Option<&Open>) -> Response {

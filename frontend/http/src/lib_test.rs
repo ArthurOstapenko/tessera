@@ -117,6 +117,30 @@ fn refused_requests() {
     for (request, status) in cases {
         let out = exchange(request);
         assert!(out.starts_with(&format!("HTTP/1.1 {status} ")), "{out}");
+        assert!(out.contains(&format!(r#""code":{status}"#)), "{out}");
+    }
+}
+
+#[test]
+fn health_past_cap() {
+    let listener = tcp_bind().unwrap();
+    let address = listener.local_addr().unwrap();
+    let limits = Limits {
+        gate: Arc::new(Capped::new(1)),
+        exempt: &["/health"],
+        head_timeout: TCP_TIMEOUT,
+        ..Limits::default()
+    };
+    std::thread::spawn(move || run(listener, limits, stub));
+    let _held = tcp_connect(address).unwrap();
+    for (request, status) in [("GET /health", "200 OK"), ("GET /echo", "503 ")] {
+        let mut stream = tcp_connect(address).unwrap();
+        stream
+            .write_all(format!("{request} HTTP/1.1\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut out = String::new();
+        stream.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with(&format!("HTTP/1.1 {status}")), "{out}");
     }
 }
 

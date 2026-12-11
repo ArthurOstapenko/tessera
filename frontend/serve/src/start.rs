@@ -515,6 +515,7 @@ pub fn run(mut options: Options) -> Result<(), String> {
     let port_file = options.port_file.take();
     let limits = crate::http::Limits {
         gate: Arc::new(crate::http::Capped::new(options.max_connections)),
+        exempt: &crate::HEALTH,
         cors: options.cors_origin.clone(),
         ..Default::default()
     };
