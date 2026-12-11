@@ -18,7 +18,7 @@ use crate::ideogram::verifier::CaptionVerifier;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tessera_bundle::Overrides;
-use tessera_bundle::family::ideogram46::transformer;
+use tessera_bundle::family::ideogram46::{fp8_rows, transformer};
 use tessera_bundle::family::qwen3_vl::text_taps;
 use tessera_engine::form::BF16_FORM;
 use tessera_engine::ideogram46::{IN_CHANNELS, MAX_ADALN_STEPS, REF_ROWS, STEP_ROWS, TEXT_ROWS};
@@ -284,10 +284,11 @@ impl Ideogram46 {
         let platform = tessera_engine::sizer::platform(&settings);
         let mut opts = opts;
         if opts.transformer_dtype == "auto" {
-            opts.transformer_dtype = if platform.mxfp8_tile().is_some() {
-                "mxfp8".into()
-            } else {
-                "bf16".into()
+            // FP8 checkpoints keep their codes, others take MXFP8.
+            opts.transformer_dtype = match platform.mxfp8_tile() {
+                Some(_) if fp8_rows(&dir)? => "fp8".into(),
+                Some(_) => "mxfp8".into(),
+                None => "bf16".into(),
             };
         }
         if opts.transformer_dtype.starts_with("nvfp4") && platform.mxfp8_tile().is_none() {

@@ -679,12 +679,7 @@ impl Shards {
         self.holding(name).ok()?.location(name)
     }
 
-    pub(crate) fn bytes_at(
-        &self,
-        name: &str,
-        from: u64,
-        len: Option<u64>,
-    ) -> Result<Vec<u8>, Error> {
+    pub fn bytes_at(&self, name: &str, from: u64, len: Option<u64>) -> Result<Vec<u8>, Error> {
         self.holding(name)?.bytes_at(name, from, len)
     }
 }

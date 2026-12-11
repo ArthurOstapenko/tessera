@@ -8,11 +8,13 @@ use tessera_bundle_core::arch::Spot;
 use tessera_bundle_core::names::repo;
 use tessera_bundle_core::repack::{self, Repack};
 use tessera_bundle_core::{Overrides, Weights, streamed};
-use tessera_checkpoint::{Error as CpError, Offer, Slice, Stored};
+use tessera_checkpoint::{Error as CpError, Offer, Shards, Slice, Stored};
+use tessera_engine::Bf16;
 use tessera_engine::form::named;
 use tessera_engine::ideogram46::{
     Config, MAX_ADALN_STEPS, adaln_program, cond_program, step_program,
 };
+use tessera_engine::mxfp8_rs::{Mxfp8Rs, assemble};
 use tessera_engine::{Filed, Graph, PathSeg, Pins};
 use tessera_overlay::{OverlayOffer, OverlaySpec};
 
@@ -97,6 +99,59 @@ impl Offer for ArcOffer {
     }
 }
 
+/// Body matmul weights that may stay FP8 codes.
+const NATIVE_FP8: [&str; 5] = [
+    ".attention.qkv.weight",
+    ".attention.o.weight",
+    ".feed_forward.w1.weight",
+    ".feed_forward.w2.weight",
+    ".feed_forward.w3.weight",
+];
+
+/// Raw Ideogram FP8 codes with one F32 scale per row.
+pub(super) struct RowFp8(Shards);
+
+impl RowFp8 {
+    /// Reads `dir`, a folder of safetensors shards.
+    pub(super) fn open(dir: &Path) -> Result<Self> {
+        Ok(Self(Shards::open(dir)?))
+    }
+
+    /// The row width of `name` when it holds per-row FP8.
+    fn cols(&self, name: &str) -> Option<usize> {
+        let scale = format!("{}.weight_scale", name.strip_suffix(".weight")?);
+        let &[rows, cols] = self.0.shape(name)? else {
+            return None;
+        };
+        let fp8 = self.0.dtype(name)? == "F8_E4M3" && self.0.dtype(&scale)? == "F32";
+        (fp8 && self.0.shape(&scale)? == [rows] && cols.is_multiple_of(256)).then_some(cols)
+    }
+
+    /// Whether every body matmul weight is per-row FP8.
+    fn covers(&self) -> bool {
+        let body = |n: &str| NATIVE_FP8.iter().any(|b| n.ends_with(b));
+        let names: Vec<_> = self.0.slices().into_iter().map(|s| s.name).collect();
+        names.iter().any(|n| body(n))
+            && names
+                .iter()
+                .filter(|n| body(n))
+                .all(|n| self.cols(n).is_some())
+    }
+
+    /// `name` as `mxfp8_rs`, scales rounded to BF16 like the reference.
+    pub(super) fn bytes(&self, name: &str) -> CpResult<Vec<u8>> {
+        let cols = self
+            .cols(name)
+            .ok_or_else(|| CpError::Missing(name.into()))?;
+        let scale = name.replace(".weight", ".weight_scale");
+        let codes = self.0.bytes_at(name, 0, None)?;
+        let scales: Vec<f32> = (self.0.floats(&scale)?.into_iter())
+            .map(|s| f32::from(Bf16::from(s)))
+            .collect();
+        Ok(assemble(cols, &codes, &scales))
+    }
+}
+
 /// Adapts split attention weights to fused `qkv`/`o` and permutes cond.
 struct IdeogramOffer {
     inner: Box<dyn Offer>,
@@ -104,11 +159,18 @@ struct IdeogramOffer {
     fused_qkv: HashMap<String, [String; 3]>,
     alias_o: HashMap<String, String>,
     num_taps: usize,
+    /// FP8 codes kept as `mxfp8_rs` for these body weights.
+    native: Option<(RowFp8, Vec<String>)>,
 }
 
 impl IdeogramOffer {
     /// Wraps `inner` and permutes `llm_cond_*` tap axes.
-    fn new(inner: Box<dyn Offer>, num_taps: usize, features: usize) -> Result<Self> {
+    fn new(
+        inner: Box<dyn Offer>,
+        num_taps: usize,
+        features: usize,
+        rows: Option<RowFp8>,
+    ) -> Result<Self> {
         let raw = inner.slices();
         let by_name: HashMap<String, Slice> =
             raw.iter().map(|s| (s.name.clone(), s.clone())).collect();
@@ -159,12 +221,39 @@ impl IdeogramOffer {
         }
         let mut slices = raw;
         slices.extend(extra);
+        let native = rows.map(|rows| {
+            let mut names = Vec::new();
+            for s in &mut slices {
+                if NATIVE_FP8.iter().any(|b| s.name.ends_with(b)) && rows.cols(&s.name).is_some() {
+                    s.stored = Stored::Form(&Mxfp8Rs);
+                    names.push(s.name.clone());
+                }
+            }
+            (rows, names)
+        });
         Ok(Self {
             inner,
             slices,
             fused_qkv,
             alias_o,
             num_taps,
+            native,
+        })
+    }
+
+    fn is_native(&self, name: &str) -> bool {
+        (self.native.as_ref()).is_some_and(|(_, names)| names.iter().any(|n| n == name))
+    }
+
+    /// Whole `mxfp8_rs` bytes when `name` stays FP8.
+    fn native_bytes(&self, name: &str, rows: Option<(usize, usize)>) -> Option<CpResult<Vec<u8>>> {
+        let (src, _) = self.native.as_ref().filter(|_| self.is_native(name))?;
+        let whole = self.slice_of(name).ok()?.shape.first().map(|&n| (0, n));
+        Some(match rows {
+            Some(r) if Some(r) != whole => {
+                Err(CpError::Format(format!("{name}: FP8 rows read whole")))
+            }
+            _ => src.bytes(name),
         })
     }
 
@@ -415,6 +504,9 @@ impl Offer for IdeogramOffer {
     }
 
     fn packed(&self, name: &str) -> std::result::Result<Vec<u8>, CpError> {
+        if let Some(bytes) = self.native_bytes(name, None) {
+            return bytes;
+        }
         if let Some(parts @ [q, k, v]) = self.fused_qkv.get(name) {
             self.fused_part(name, parts, true)?;
             let mut out = self.inner.packed(q)?;
@@ -436,7 +528,7 @@ impl Offer for IdeogramOffer {
     }
 
     fn filed(&self, name: &str) -> Option<Arc<dyn Filed>> {
-        if self.fused_qkv.contains_key(name) || self.permute_target(name) {
+        if self.is_native(name) || self.fused_qkv.contains_key(name) || self.permute_target(name) {
             return None;
         }
         if let Some(src) = self.alias_o.get(name) {
@@ -450,6 +542,9 @@ impl Offer for IdeogramOffer {
         name: &str,
         rows: (usize, usize),
     ) -> std::result::Result<Vec<u8>, CpError> {
+        if let Some(bytes) = self.native_bytes(name, Some(rows)) {
+            return bytes;
+        }
         if let Some(parts) = self.fused_qkv.get(name) {
             return self.fused_rows(name, parts, rows, true, |p, r| self.inner.packed_rows(p, r));
         }
@@ -465,6 +560,9 @@ impl Offer for IdeogramOffer {
         name: &str,
         rows: (usize, usize),
     ) -> std::result::Result<Vec<u8>, CpError> {
+        if let Some(bytes) = self.native_bytes(name, Some(rows)) {
+            return bytes;
+        }
         if let Some(src) = self.alias_o.get(name) {
             return self.inner.packed_share(src, rows);
         }
@@ -480,6 +578,9 @@ impl Offer for IdeogramOffer {
         axis: u32,
         range: (usize, usize),
     ) -> std::result::Result<Vec<u8>, CpError> {
+        if self.is_native(name) {
+            return Err(CpError::Format(format!("{name}: FP8 rows read whole")));
+        }
         if let Some(src) = self.alias_o.get(name) {
             return self.inner.packed_axis(src, axis, range);
         }
@@ -500,6 +601,9 @@ impl Offer for IdeogramOffer {
         axis0: (usize, usize),
         inner: (u32, usize, usize),
     ) -> std::result::Result<Vec<u8>, CpError> {
+        if self.is_native(name) {
+            return Err(CpError::Format(format!("{name}: FP8 rows read whole")));
+        }
         if let Some(src) = self.alias_o.get(name) {
             return self.inner.packed_axes(src, axis0, inner);
         }
@@ -587,7 +691,7 @@ fn pick_repack(form: Option<&str>, layers: u64) -> Result<Picker> {
         layers,
     };
     let text = match form {
-        None | Some("mxfp8") => return Ok(plain(mxfp8()?)),
+        None | Some("mxfp8" | "fp8") => return Ok(plain(mxfp8()?)),
         Some("bf16") => return Ok(plain(None)),
         Some("mxint8") => {
             let r = Repack::body("mxint8").ok_or("mxint8 weight form unavailable")?;
@@ -660,6 +764,11 @@ fn build_stage(
     })
 }
 
+/// Whether `dir/transformer` holds every body matmul as per-row FP8.
+pub fn fp8_rows(dir: &Path) -> Result<bool> {
+    Ok(RowFp8::open(&dir.join("transformer"))?.covers())
+}
+
 /// Loads `dir/transformer` into split conditioning and denoising-step graphs.
 pub fn transformer(
     dir: &Path,
@@ -688,7 +797,17 @@ pub fn transformer(
     } else {
         Box::new(OverlayOffer::open(base, loras)?)
     };
-    let adapted: Arc<dyn Offer> = Arc::new(IdeogramOffer::new(with_lora, taps, features as usize)?);
+    // `fp8` keeps FP8 body codes, the text projection in BF16.
+    let native = weight_dtype == Some("fp8") && loras.is_empty();
+    let rows = native
+        .then(|| RowFp8::open(&dir.join("transformer")))
+        .transpose()?;
+    let adapted: Arc<dyn Offer> = Arc::new(IdeogramOffer::new(
+        with_lora,
+        taps,
+        features as usize,
+        rows,
+    )?);
     let rules = repo("ideogram46").unwrap_or_default();
     let target = Some(pick_repack(weight_dtype, config.layers)?);
 
@@ -700,7 +819,7 @@ pub fn transformer(
         Box::new(ArcOffer(Arc::clone(&adapted))),
         0,
         rules.clone(),
-        target.clone(),
+        target.clone().filter(|_| !native),
     )?;
     let adaln = build_stage(
         adaln_graph,

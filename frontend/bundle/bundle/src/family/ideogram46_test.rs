@@ -1,5 +1,8 @@
-//! Ideogram 4.6 tap permutation tests.
-use super::ideogram46::{permute_bytes, permute_cols};
+//! Ideogram 4.6 tap permutation and FP8 weight tests.
+use super::ideogram46::{RowFp8, fp8_rows, permute_bytes, permute_cols};
+use tessera_bundle_core::testing::St;
+use tessera_engine::mxfp8_rs::assemble;
+use tessera_testkit::Scratch;
 
 #[test]
 fn permutes_taps() {
@@ -10,4 +13,25 @@ fn permutes_taps() {
     assert!(permute_cols(&src, 6, 4).is_err());
     assert!(permute_cols(&src[..10], 6, 3).is_err());
     assert!(permute_bytes(&[0u8; 12], 6, 3, 3).is_err());
+}
+
+#[test]
+fn reads_fp8_rows() {
+    let dir = Scratch::new("ideo_rows");
+    let codes: Vec<u8> = (0..512).map(|i| (i % 120) as u8).collect();
+    let mut st = St::default();
+    st.raw("l.0.attention.qkv.weight", "F8_E4M3", &[2, 256], &codes);
+    st.f32(
+        "l.0.attention.qkv.weight_scale",
+        &[2],
+        &[1.0 + 3.0 / 512.0, 0.25],
+    );
+    st.write(&dir.join("transformer/a.safetensors"));
+    assert!(fp8_rows(&dir).unwrap());
+    let rows = RowFp8::open(&dir.join("transformer")).unwrap();
+    let want = assemble(256, &codes, &[1.0 + 1.0 / 128.0, 0.25]);
+    assert_eq!(rows.bytes("l.0.attention.qkv.weight").unwrap(), want);
+    st.zeros("l.0.feed_forward.w1.weight", "BF16", &[2, 256]);
+    st.write(&dir.join("transformer/a.safetensors"));
+    assert!(!fp8_rows(&dir).unwrap());
 }

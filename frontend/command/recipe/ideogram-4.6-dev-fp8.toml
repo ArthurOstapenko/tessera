@@ -16,8 +16,8 @@ magic_prompt_dtype = "int4_g32"
 magic_prompt_head_dtype = "mxfp8"
 
 [profile.blackwell]
-about = "NVIDIA Blackwell (sm_120+): MXFP8 DiT + BF16 encoder"
+about = "NVIDIA Blackwell (sm_120+): FP8 DiT codes on MXFP8 tiles + BF16 encoder"
 filter = { backend = "cuda", arch = "sm_12*", gpus = 1 }
 
 [profile.blackwell.serve]
-transformer_dtype = "mxfp8"
+transformer_dtype = "fp8"
