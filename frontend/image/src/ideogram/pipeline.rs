@@ -13,7 +13,7 @@ use crate::ideogram::schedule::{
 use crate::ideogram::step::{
     StepConds, compute_adaln_mods, pack_step_meta, project_cond, run_step,
 };
-use crate::ideogram::vae::{Lru, VaeDecoder, VaeEncoder};
+use crate::ideogram::vae::{Half, Lru, Vae, VaeDecoder, VaeEncoder};
 use crate::ideogram::verifier::CaptionVerifier;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -121,8 +121,7 @@ pub struct Ideogram46 {
     layers: usize,
     max_cond: usize,
     max_img: usize,
-    vae_decoders: Lru<VaeDecoder>,
-    vae_encoders: Lru<VaeEncoder>,
+    vae: Lru<Vae>,
     /// Device bytes cached VAE models may hold together.
     vae_budget: u64,
     magic: Option<MagicEngine>,
@@ -329,8 +328,7 @@ impl Ideogram46 {
             layers: 34,
             max_cond,
             max_img,
-            vae_decoders: Lru::default(),
-            vae_encoders: Lru::default(),
+            vae: Lru::default(),
             // Memory past twice the weights, the room `offload` keeps.
             vae_budget: platform.memory.saturating_sub(bytes.saturating_mul(2)),
             magic: None,
@@ -370,8 +368,7 @@ impl Ideogram46 {
             self.cond_model = None;
             self.adaln_model = None;
             self.step_model = None;
-            self.vae_decoders.clear();
-            self.vae_encoders.clear();
+            self.vae.clear();
         }
         let run_one = |m: &mut Model, ids: &[u32]| -> Result<Vec<f32>, Error> {
             let n = ids.len();
@@ -422,17 +419,21 @@ impl Ideogram46 {
         for snapped in refs {
             let lat_h = snapped.height / AE_SCALE_FACTOR;
             let lat_w = snapped.width / AE_SCALE_FACTOR;
-            let budget = self.vae_budget.saturating_sub(self.vae_decoders.bytes());
             let (dir, settings, overrides) = (&self.dir, &self.settings, &self.overrides);
             let shape = &self.opts.shape;
-            let open = || VaeEncoder::open(dir, [lat_h, lat_w], settings, overrides, shape);
-            let enc = self.vae_encoders.get((lat_h, lat_w), budget, open)?;
+            let open = || {
+                VaeEncoder::open(dir, [lat_h, lat_w], settings, overrides, shape).map(Vae::Encoder)
+            };
+            let key = (Half::Encoder, lat_h, lat_w);
+            let Vae::Encoder(enc) = self.vae.get(key, self.vae_budget, open)? else {
+                return Err("VAE cache holds a decoder under an encoder key".into());
+            };
             let (packed, gh, gw) = enc.encode(snapped)?;
             all.extend_from_slice(&packed);
             grids.push((gh, gw));
         }
         if self.offload {
-            self.vae_encoders.clear();
+            self.vae.clear_half(Half::Encoder);
         }
         Ok((all, grids))
     }
@@ -628,7 +629,7 @@ impl Ideogram46 {
             pipelined(0..n, make, finish)?
         };
         if self.offload {
-            self.vae_decoders.clear();
+            self.vae.clear_half(Half::Decoder);
         }
         Ok(images)
     }
@@ -708,11 +709,16 @@ impl Ideogram46 {
 
     /// The cached VAE decoder for one token grid.
     fn vae_decoder(&mut self, grid_h: usize, grid_w: usize) -> Result<&mut VaeDecoder, Error> {
-        let budget = self.vae_budget.saturating_sub(self.vae_encoders.bytes());
         let (dir, settings, overrides) = (&self.dir, &self.settings, &self.overrides);
         let shape = &self.opts.shape;
-        let open = || VaeDecoder::open(dir, [grid_h, grid_w], settings, overrides, shape);
-        self.vae_decoders.get((grid_h, grid_w), budget, open)
+        let open = || {
+            VaeDecoder::open(dir, [grid_h, grid_w], settings, overrides, shape).map(Vae::Decoder)
+        };
+        let key = (Half::Decoder, grid_h, grid_w);
+        match self.vae.get(key, self.vae_budget, open)? {
+            Vae::Decoder(dec) => Ok(dec),
+            Vae::Encoder(_) => Err("VAE cache holds an encoder under a decoder key".into()),
+        }
     }
 }
 

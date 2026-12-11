@@ -12,18 +12,33 @@ use tessera_engine::{
 use tessera_tasks::Error;
 use tessera_tasks::vision::RgbImage;
 
-/// Models by token grid, least recently used first.
+/// Which VAE half a cached model is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Half {
+    Decoder,
+    Encoder,
+}
+
+/// A cache key: the half and its `[h, w]` grid.
+pub(super) type Key = (Half, usize, usize);
+
+/// Models by key in one byte budget, oldest use first.
 pub(super) struct Lru<V> {
-    items: Vec<((usize, usize), V)>,
+    items: Vec<(Key, V)>,
+    /// The most bytes per grid cell each half has held.
+    rates: Vec<(Half, u64)>,
 }
 
 impl<V> Default for Lru<V> {
     fn default() -> Self {
-        Self { items: Vec::new() }
+        Self {
+            items: Vec::new(),
+            rates: Vec::new(),
+        }
     }
 }
 
-/// Device bytes a cached model holds.
+/// Device and host table bytes a cached model holds.
 pub(super) trait Held {
     fn held_bytes(&self) -> u64;
 }
@@ -32,16 +47,40 @@ impl<V: Held> Lru<V> {
     /// The model for `key`, the rest trimmed to `budget`.
     pub(super) fn get(
         &mut self,
-        key: (usize, usize),
+        key: Key,
         budget: u64,
-        open: impl FnOnce() -> Result<V, Error>,
+        open: impl Fn() -> Result<V, Error>,
     ) -> Result<&mut V, Error> {
+        let (half, h, w) = key;
+        let cells = (h * w) as u64;
         match self.items.iter().position(|(k, _)| *k == key) {
             Some(at) => {
                 let hit = self.items.remove(at);
                 self.items.push(hit);
             }
-            None => self.items.push((key, open()?)),
+            None => {
+                // Make room first: a model allocates as it opens.
+                let rate = self.rates.iter().find(|(k, _)| *k == half).map(|r| r.1);
+                let need = rate.map_or(u64::MAX, |r| r.saturating_mul(cells));
+                while !self.items.is_empty() && self.bytes().saturating_add(need) > budget {
+                    self.items.remove(0);
+                }
+                let model = match open() {
+                    Ok(m) => m,
+                    // Retry once with nothing else cached.
+                    Err(_) if !self.items.is_empty() => {
+                        self.items.clear();
+                        open()?
+                    }
+                    Err(e) => return Err(e),
+                };
+                let seen = model.held_bytes().div_ceil(cells.max(1));
+                match self.rates.iter_mut().find(|(k, _)| *k == half) {
+                    Some(r) => r.1 = r.1.max(seen),
+                    None => self.rates.push((half, seen)),
+                }
+                self.items.push((key, model));
+            }
         }
         // The model in use stays, whatever it holds.
         while self.items.len() > 1 && self.bytes() > budget {
@@ -50,7 +89,7 @@ impl<V: Held> Lru<V> {
         Ok(&mut self.items.last_mut().expect("the model in use").1)
     }
 
-    /// Device bytes of every cached model.
+    /// Bytes of every cached model.
     pub(super) fn bytes(&self) -> u64 {
         self.items.iter().map(|(_, v)| v.held_bytes()).sum()
     }
@@ -58,6 +97,31 @@ impl<V: Held> Lru<V> {
     pub(super) fn clear(&mut self) {
         self.items.clear();
     }
+
+    /// Drops every model of `half`.
+    pub(super) fn clear_half(&mut self, half: Half) {
+        self.items.retain(|(k, _)| k.0 != half);
+    }
+}
+
+/// A cached decoder or encoder.
+pub(super) enum Vae {
+    Decoder(VaeDecoder),
+    Encoder(VaeEncoder),
+}
+
+impl Held for Vae {
+    fn held_bytes(&self) -> u64 {
+        match self {
+            Vae::Decoder(d) => d.held_bytes(),
+            Vae::Encoder(e) => e.held_bytes(),
+        }
+    }
+}
+
+/// Host bytes of resident `u32` index tables.
+fn table_bytes(sizes: &[[u64; 2]]) -> u64 {
+    sizes.iter().map(|[h, w]| h * w * 4 * TAPS).sum()
 }
 
 pub(super) struct VaeDecoder {
@@ -65,11 +129,13 @@ pub(super) struct VaeDecoder {
     grid: [usize; 2],
     neighbours: Vec<Resident>,
     out_hw: [usize; 2],
+    /// Host bytes of the index tables.
+    tables: u64,
 }
 
 impl Held for VaeDecoder {
     fn held_bytes(&self) -> u64 {
-        self.model.held_bytes()
+        self.model.held_bytes() + self.tables
     }
 }
 
@@ -113,6 +179,7 @@ impl VaeDecoder {
             grid,
             neighbours,
             out_hw: [oh as usize, ow as usize],
+            tables: table_bytes(&d.sizes) + table_bytes(&d.sizes[1..]),
         })
     }
 
@@ -141,11 +208,13 @@ pub(super) struct VaeEncoder {
     in_hw: [usize; 2],
     lat_hw: [usize; 2],
     ids: Vec<Resident>,
+    /// Host bytes of the index tables.
+    tables: u64,
 }
 
 impl Held for VaeEncoder {
     fn held_bytes(&self) -> u64 {
-        self.model.held_bytes()
+        self.model.held_bytes() + self.tables
     }
 }
 
@@ -181,6 +250,7 @@ impl VaeEncoder {
             in_hw: [ih as usize, iw as usize],
             lat_hw,
             ids,
+            tables: table_bytes(&e.sizes) + table_bytes(&e.sizes[1..]),
         })
     }
 
