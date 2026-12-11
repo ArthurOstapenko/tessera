@@ -238,6 +238,10 @@
           "takes": false
         },
         {
+          "flag": "--fp8-attention-steps",
+          "takes": true
+        },
+        {
           "flag": "--no-snapback",
           "takes": false
         },
@@ -634,6 +638,10 @@
         {
           "flag": "--fp8-attention",
           "takes": false
+        },
+        {
+          "flag": "--fp8-attention-steps",
+          "takes": true
         },
         {
           "flag": "--no-snapback",
@@ -1098,6 +1106,10 @@
           "takes": false
         },
         {
+          "flag": "--fp8-attention-steps",
+          "takes": true
+        },
+        {
           "flag": "--no-snapback",
           "takes": false
         },
@@ -1516,6 +1528,10 @@
         {
           "flag": "--fp8-attention",
           "takes": false
+        },
+        {
+          "flag": "--fp8-attention-steps",
+          "takes": true
         },
         {
           "flag": "--no-snapback",
@@ -1952,6 +1968,10 @@
           "takes": false
         },
         {
+          "flag": "--fp8-attention-steps",
+          "takes": true
+        },
+        {
           "flag": "--no-snapback",
           "takes": false
         },
@@ -2251,6 +2271,10 @@
             {
               "flag": "--fp8-attention",
               "takes": false
+            },
+            {
+              "flag": "--fp8-attention-steps",
+              "takes": true
             },
             {
               "flag": "--no-snapback",

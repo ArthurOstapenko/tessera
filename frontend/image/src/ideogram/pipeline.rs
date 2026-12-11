@@ -60,6 +60,8 @@ pub struct IdeogramOptions {
     pub magic_prefix_cache: bool,
     /// INT8 QK and FP8 PV attention in the DiT.
     pub fp8_attention: bool,
+    /// That attention on the last K twelfths of the steps.
+    pub fp8_attention_steps: usize,
     pub snapback: bool,
     pub verify_caption: bool,
     pub hive: HiveKeys,
@@ -88,6 +90,7 @@ impl Default for IdeogramOptions {
             magic_grammar: true,
             magic_prefix_cache: false,
             fp8_attention: false,
+            fp8_attention_steps: 0,
             snapback: true,
             verify_caption: true,
             hive: HiveKeys::default(),
@@ -236,6 +239,11 @@ impl Ideogram46 {
         }
         let s_cnt = t.step.graph.weights.len() as u32;
         let mut step_m = Model::open(t.step.graph, &s_recipe, &self.settings)?;
+        if self.opts.fp8_attention_steps > 0 {
+            let mut late = Knobs::default();
+            late.set("flash_sage_d256:enable", 1)?;
+            step_m.add_variant(&late);
+        }
         if !dry {
             t.step.weights.each_counted(
                 &step.progress(),
@@ -691,7 +699,10 @@ impl Ideogram46 {
                     &single[0]
                 }
             };
+            let early = TURBO_STEPS.saturating_sub(self.opts.fp8_attention_steps);
+            let late = early < TURBO_STEPS && idx * TURBO_STEPS >= early * steps;
             let step_m = self.step_model.as_mut().expect("step model");
+            step_m.use_variant(usize::from(late));
             let pos_v = run_step(step_m, &d.cond, &z, img_rows, mod_all)?;
             let mut v = match &d.uncond {
                 Some(uncond) => {

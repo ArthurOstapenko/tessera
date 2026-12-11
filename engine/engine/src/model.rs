@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tessera_engine_hooks::{resolve_activations, stored_device};
 use tessera_graph::{DimExpr, DimName, Graph, Shape, Size};
 use tessera_interp::Tensor;
-use tessera_lower::{Cache, Device, Plan, Recipe, Settings, Weight};
+use tessera_lower::{Cache, Device, Knobs, Plan, Recipe, Settings, Weight};
 use tessera_run::slice::{OVERLAP_EV_DONE, OVERLAP_EV_TAPS, OVERLAP_LANE};
 use tessera_run::{Run, open};
 
@@ -17,6 +17,22 @@ struct Planned {
     runner: Box<dyn Run>,
     device: Device,
     plans: Cache,
+    /// Plans with other knobs, and the variant in use.
+    variants: Vec<(Device, Cache)>,
+    active: usize,
+}
+
+impl Planned {
+    /// The plan cache and device of the variant in use.
+    fn current(&mut self) -> (&mut Cache, &Device) {
+        match self.active {
+            0 => (&mut self.plans, &self.device),
+            i => {
+                let (d, c) = &mut self.variants[i - 1];
+                (c, d)
+            }
+        }
+    }
 }
 
 /// The graph's runner.
@@ -245,6 +261,8 @@ impl Model {
                     runner,
                     device,
                     plans,
+                    variants: Vec::new(),
+                    active: 0,
                 }))
             }
         };
@@ -263,6 +281,25 @@ impl Model {
     pub fn bucketed(mut self, dims: &[DimName]) -> Self {
         self.buckets = dims.to_vec();
         self
+    }
+
+    /// Adds plans with `knobs` on top, over the same weights.
+    pub fn add_variant(&mut self, knobs: &Knobs) -> usize {
+        let Executor::Planned(p) = &mut self.executor else {
+            return 0;
+        };
+        let mut device = p.device.clone();
+        device.knobs = device.knobs.then(knobs);
+        p.variants.push((device, Cache::default()));
+        p.variants.len()
+    }
+
+    /// Plans later launches with variant `at`, 0 the first.
+    pub fn use_variant(&mut self, at: usize) {
+        if let Executor::Planned(p) = &mut self.executor {
+            assert!(at <= p.variants.len(), "no plan variant {at}");
+            p.active = at;
+        }
     }
 
     /// Opens `graph` and loads `weights`, reporting both as steps.
@@ -350,9 +387,8 @@ impl Model {
         let g = &self.graph;
         let refs: Vec<&Tensor> = inputs.iter().collect();
         let sizes = sizes_of(g, &self.bounded, &refs)?;
-        let (plan, _) = p
-            .plans
-            .upto_shared(g, 0, &sizes, &self.buckets, &p.device)?;
+        let (plans, device) = p.current();
+        let (plan, _) = plans.upto_shared(g, 0, &sizes, &self.buckets, device)?;
         p.runner.replan_shared(plan)?;
         Ok(())
     }
@@ -458,7 +494,8 @@ fn prepare_and_feed(
     inputs: &[Input<'_>],
     fed: &mut [Option<Fed>],
 ) -> Result<Layout, Error> {
-    let (plan, bound) = p.plans.upto_shared(g, 0, &sizes, buckets, &p.device)?;
+    let (plans, device) = p.current();
+    let (plan, bound) = plans.upto_shared(g, 0, &sizes, buckets, device)?;
     p.runner.replan_shared(plan.clone())?;
     p.runner.bind_all(&bound);
     let mut planned = sizes.clone();

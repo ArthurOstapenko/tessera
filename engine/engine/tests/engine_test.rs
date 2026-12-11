@@ -751,3 +751,32 @@ fn resident_inputs_refeed() {
         }
     }
 }
+
+#[test]
+fn plan_variants_switch() {
+    use tessera_engine::{DType, Knobs, Model};
+    use tessera_graph::{Dim, EntryKind, Port, TensorType};
+    use tessera_trace::DimName::Rows;
+
+    let m = tessera_trace::Model::new(vec![Dim::bounded(Rows, 8)]);
+    let ty = TensorType::new(vec![Rows.into(), 4u64.into()], DType::F32);
+    let port = || Port {
+        role: Role::Tokens,
+        ty: ty.clone(),
+    };
+    let [a, b] = m.entry(EntryKind::Forward, [port(), port()]);
+    let g = m.finish([(Role::Logits, &a.add(&b))]);
+    let t = |v: f32| Tensor::f32(vec![2, 4], vec![v; 8]);
+    let mut knobs = Knobs::default();
+    knobs.set("batch:rows", 4).unwrap();
+    for settings in runs() {
+        let mut model = Model::open(g.clone(), &Recipe::default(), &settings).unwrap();
+        assert_eq!(model.add_variant(&knobs), 1);
+        // Each switch plans with the variant's knobs.
+        for (at, v) in [(1, 1.0), (0, 2.0), (1, 3.0)] {
+            model.use_variant(at);
+            let out = model.run(&[t(v), t(1.0)]).unwrap();
+            assert_eq!(out[0].floats().unwrap(), vec![v + 1.0; 8]);
+        }
+    }
+}
