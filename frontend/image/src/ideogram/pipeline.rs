@@ -424,6 +424,7 @@ impl Ideogram46 {
         };
         let mut rules = Rules::new(opts.clone(), max_img, magic, tokenizer);
         rules.dimensions(&weights.dit.config, offload);
+        rules.vae_host = weights.vae_host;
         rules.local = local;
         let mut pipe = Self {
             dir,

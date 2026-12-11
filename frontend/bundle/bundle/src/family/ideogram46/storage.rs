@@ -103,6 +103,33 @@ fn weight_bytes(graph: &Graph, pins: &Pins) -> Result<u64> {
     Ok(total)
 }
 
+#[derive(Clone, Copy, Default)]
+struct VaeBytes {
+    packed: u64,
+    floats: u64,
+    largest: u64,
+}
+
+impl VaeBytes {
+    fn add(&mut self, shape: &[usize]) -> Result<()> {
+        let n = shape
+            .iter()
+            .try_fold(1u64, |n, &d| n.checked_mul(d as u64))
+            .ok_or("invalid VAE weight shape")?;
+        let width = if shape.len() >= 2 { 2 } else { 4 };
+        self.packed = self.packed.saturating_add(n.saturating_mul(width));
+        let bytes = n.saturating_mul(size_of::<f32>() as u64);
+        self.floats = self.floats.saturating_add(bytes);
+        self.largest = self.largest.max(bytes);
+        Ok(())
+    }
+
+    fn peak(&self) -> u64 {
+        // Transposing the largest convolution can hold both layouts.
+        self.floats.saturating_add(self.largest)
+    }
+}
+
 /// Graphs and their checkpoint streams, reusable after offload.
 pub struct WeightPlan {
     pub dit: Transformer,
@@ -110,6 +137,8 @@ pub struct WeightPlan {
     pub dit_dtype: String,
     pub text_dtype: String,
     pub stages: [u64; 3],
+    /// Cold VAE host bytes for generation and editing respectively.
+    pub vae_host: [u64; 2],
     nf4: bool,
 }
 
@@ -151,15 +180,28 @@ impl WeightPlan {
         for stage in [&dit.cond, &dit.adaln, &dit.step] {
             stages[0] += weight_bytes(&stage.graph, &stage.pins)?;
         }
+        let mut vae = [VaeBytes::default(); 2];
         for slice in tessera_bundle_core::offer(&dir.join("vae"), None)?.slices() {
-            stages[2] += 2 * slice.elements() as u64;
+            let encoder =
+                slice.name.starts_with("encoder.") || slice.name.starts_with("quant_conv.");
+            vae[usize::from(encoder)].add(&slice.shape)?;
         }
+        let [decode, encode] = vae;
+        stages[2] = decode.packed.saturating_add(encode.packed);
+        let vae_host = [
+            decode.peak(),
+            decode
+                .peak()
+                .saturating_add(encode.packed)
+                .max(encode.peak().saturating_add(decode.packed)),
+        ];
         Ok(Self {
             dit,
             text,
             dit_dtype,
             text_dtype: text_dtype.into(),
             stages,
+            vae_host,
             nf4,
         })
     }

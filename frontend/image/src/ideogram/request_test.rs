@@ -245,4 +245,14 @@ fn cold_buffers() {
     assert!(bytes.inputs < bytes.decode);
     req.references = vec![png_claiming(1024, 1024); 16];
     assert!(check(&req, &rules()).unwrap().bytes.worker >= 2 * 16384 * 4608 * 4);
+    let mut r = rules();
+    r.vae_host = [200 << 20, 270 << 20];
+    req.steps = Some(1);
+    req.references = vec![png_claiming(256, 256)];
+    assert!(check(&req, &r).unwrap().bytes.worker >= r.vae_host[1]);
+    req.references.clear();
+    assert!(check(&req, &r).unwrap().bytes.worker < r.vae_host[1]);
+    req.steps = Some(100);
+    let peak = (64 + 2 * 36) * 137 * 4608 * 4;
+    assert!(check(&req, &r).unwrap().bytes.worker >= r.vae_host[0] + peak);
 }

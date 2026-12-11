@@ -1,6 +1,6 @@
 //! Image request checks, from fields and image headers.
 
-use super::step::COND_BUCKET;
+use super::step::{COND_BUCKET, modulation_rows};
 use crate::ideogram::magic::{
     LocalContext, REFERENCE_MAX_SIDE_PX, control_token, lowest_terms_aspect, thumb::thumbnail_size,
 };
@@ -12,7 +12,7 @@ use crate::ideogram::schedule::{
 };
 use crate::ideogram::verifier::CaptionVerifier;
 use std::sync::{Arc, OnceLock};
-use tessera_engine::ideogram46::{Config, IN_CHANNELS, MAX_ADALN_STEPS, REF_CHANNELS};
+use tessera_engine::ideogram46::{Config, IN_CHANNELS, REF_CHANNELS};
 use tessera_engine::vae::TAPS;
 use tessera_tasks::Error;
 use tessera_tasks::api::{ImageRequest, InvalidRequest};
@@ -37,6 +37,7 @@ pub(crate) struct Rules {
     magic_failure: Arc<OnceLock<&'static str>>,
     pub(crate) tokenizer: Arc<Hf>,
     pub(super) local: Option<Arc<LocalContext>>,
+    pub(super) vae_host: [u64; 2],
     hidden: usize,
     layers: usize,
     text_width: usize,
@@ -61,6 +62,7 @@ impl Rules {
             magic_failure,
             tokenizer,
             local: None,
+            vae_host: [0; 2],
             hidden: 4608,
             layers: 34,
             text_width: 0,
@@ -173,9 +175,7 @@ impl Plan {
                 * 5
                 * size_of::<u32>() as u64;
         let latent = rows * IN_CHANNELS * float;
-        let chunk = MAX_ADALN_STEPS.min(self.steps as u64);
-        // AdaLN readback and repacked layers coexist.
-        let mods = width * (4 * rules.layers as u64 + 1) * chunk * 2;
+        let mods = width * (4 * rules.layers as u64 + 1) * modulation_rows(self.steps);
         let step = metadata + conditions + mods + latent * 3;
         // Largest lazy neighbour table and F32 image.
         let table = TAPS * size_of::<u32>() as u64;
@@ -622,6 +622,10 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
             memory.worker.max(finish)
         };
     }
+    let encode = plan.guidance != 0. && plan.grids.iter().any(|g| !g.is_empty());
+    memory.worker = memory
+        .worker
+        .saturating_add(rules.vae_host[usize::from(encode)]);
     // RGBA, then three copies of the base64 PNG.
     let pictures = pixels
         .saturating_mul(n as u64)

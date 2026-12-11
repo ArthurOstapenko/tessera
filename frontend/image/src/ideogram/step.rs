@@ -127,6 +127,19 @@ pub(super) fn compute_adaln_mods(
 /// Schedules whose modulations stay cached.
 const MOD_SCHEDULES: usize = 4;
 
+/// Cached chunks coexist with readback and repacked rows.
+pub(super) fn modulation_rows(steps: usize) -> u64 {
+    let steps = steps as u64;
+    let chunk = MAX_ADALN_STEPS;
+    let kept = |n: u64| n.min(MOD_SCHEDULES as u64) * chunk;
+    let full = steps / chunk;
+    let tail_peak = kept(full) + 2 * (steps % chunk);
+    if full == 0 {
+        return tail_peak;
+    }
+    tail_peak.max(kept(full - 1) + 2 * chunk)
+}
+
 /// AdaLN modulations by the timesteps they hold, newest last.
 #[derive(Default)]
 pub(super) struct Mods {
