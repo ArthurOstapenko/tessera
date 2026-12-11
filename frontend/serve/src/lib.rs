@@ -93,12 +93,10 @@ impl Models {
 
     /// Answers one request. Health lists `open`'s load steps.
     pub(crate) fn route(&self, open: Option<&Open>, request: &Request) -> Response {
-        let mut slots = self.named.iter().map(|(_, slot)| slot);
+        let slots = self.named.iter().map(|(_, slot)| slot);
         let fault = self.fault.get().map(String::as_str);
         match (request.method.as_str(), request.path.as_str()) {
-            ("GET", path) if HEALTH.contains(&path) => {
-                health(slots.all(|s| s.get().is_some()), fault, open)
-            }
+            ("GET", path) if HEALTH.contains(&path) => health(slots, fault, open),
             ("GET", "/version" | "/metrics") => {
                 route_with(self.pick(request), &self.responses, request)
             }
@@ -265,10 +263,25 @@ fn reply(slot: &Slot, f: impl FnOnce(&Model) -> Result<Value, Refusal>) -> Respo
 pub(crate) const HEALTH: [&str; 4] = ["/health", "/v1/health", "/v1/health/ready", "/ping"];
 
 /// Ready, loading, or failed, with open load steps.
-fn health(ready: bool, fault: Option<&str>, open: Option<&Open>) -> Response {
+fn health<'a>(
+    slots: impl Iterator<Item = &'a Slot>,
+    fault: Option<&str>,
+    open: Option<&Open>,
+) -> Response {
     if let Some(message) = fault {
         let error = json!({"code": 500, "message": message, "type": "server_error"});
         return Response::json(500, &json!({"error": error}));
+    }
+    let mut ready = true;
+    for slot in slots {
+        let Some(model) = slot.get() else {
+            ready = false;
+            continue;
+        };
+        if model.image.as_ref().is_some_and(|p| !p.available()) {
+            let message = format!("image worker for {} stopped", model.info.name);
+            return refuse(503, message, None).into();
+        }
     }
     if ready {
         return Response::json(200, &json!({"status": "ok"}));
@@ -642,7 +655,7 @@ pub(crate) fn feed_stream(
 /// Answers one request.
 pub fn route(slot: &Slot, request: &Request) -> Response {
     match (request.method.as_str(), request.path.as_str()) {
-        ("GET", path) if HEALTH.contains(&path) => health(slot.get().is_some(), None, None),
+        ("GET", path) if HEALTH.contains(&path) => health(std::iter::once(slot), None, None),
         ("GET", "/v1/models") => cards(std::iter::once(slot), None),
         ("GET", path) if path.starts_with("/v1/models/") => {
             model_card(std::iter::once(slot), &path["/v1/models/".len()..], None)

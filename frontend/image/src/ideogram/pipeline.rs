@@ -712,6 +712,10 @@ pub fn spawn(
 }
 
 impl GenerateImage for Ideogram46Worker {
+    fn available(&self) -> bool {
+        self.worker.alive()
+    }
+
     fn sizes(&self) -> Sizes {
         let largest = self.rules.opts.largest;
         Sizes {
@@ -843,6 +847,9 @@ impl Queued {
 
 impl Ideogram46Worker {
     fn prepare(&self, req: &ImageRequest, only: bool) -> Result<Queued, Error> {
+        if !self.available() {
+            return Err(tessera_tasks::worker::Stopped("the image worker stopped").into());
+        }
         let client = Peer::current();
         super::wanted(client.as_ref())?;
         let plan = if only {

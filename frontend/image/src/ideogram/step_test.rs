@@ -74,6 +74,12 @@ fn strict_alpha() {
     let rules = super::request_test::rules();
     let plan = super::request::check(&req, &rules).unwrap();
     let job = Job::prepare(&req, plan, &rules.opts.hive, &rules.opts.magic_mode).unwrap();
+    let opaque = ImageRequest {
+        opaque: true,
+        ..req.clone()
+    };
+    let p = super::request::check(&opaque, &rules).unwrap();
+    assert!(Job::prepare(&opaque, p, &rules.opts.hive, &rules.opts.magic_mode).is_err());
     let edited = RgbImage {
         width: 256,
         height: 256,

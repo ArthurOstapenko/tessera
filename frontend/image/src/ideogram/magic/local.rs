@@ -193,6 +193,13 @@ struct Worker {
     context: usize,
 }
 
+pub(crate) fn vision_failure(e: Error, stopped: &AtomicBool) -> Unavailable {
+    if e.is::<tessera_tasks::worker::Stopped>() {
+        stopped.store(true, Ordering::Release);
+    }
+    Unavailable(format!("magic prompt vision failed: {e}"))
+}
+
 impl Worker {
     fn prepare(&self, call: &mut LocalCall) -> Result<Request, Error> {
         call.wanted()?;
@@ -203,7 +210,7 @@ impl Worker {
             let (exp, vis) = self
                 .vision
                 .encode(ids, &call.images)
-                .map_err(|e| Unavailable(format!("magic prompt vision failed: {e}")))?;
+                .map_err(|e| vision_failure(e, &self.stopped))?;
             call.wanted()?;
             (exp, Some(vis))
         };

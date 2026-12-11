@@ -45,6 +45,8 @@ pub struct ImageRequest {
     /// Snapback only: transparent (OpenAI), else bright, pixels mark changes.
     pub mask: Option<Vec<u8>>,
     pub mask_mode: MaskMode,
+    /// Reject protected transparency instead of flattening it.
+    pub opaque: bool,
     /// Refuse automatic downscaling below the model grid.
     pub exact_grid: bool,
     /// Explicit ascending Euler boundaries, including both endpoints.
@@ -109,6 +111,11 @@ pub type ReservedImages = (Vec<Painted>, Box<dyn Send>);
 
 /// Prompts to pictures. Calls can block.
 pub trait GenerateImage: Send + Sync {
+    /// Whether this painter can still serve requests.
+    fn available(&self) -> bool {
+        true
+    }
+
     fn sizes(&self) -> Sizes;
     /// `n` pictures, `size` a side, repeatable from `seed`.
     fn generate(&self, prompt: &str, n: usize, seed: u32, size: usize)

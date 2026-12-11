@@ -75,6 +75,23 @@ fn health_waits() {
 }
 
 #[test]
+fn stopped_painter() {
+    let worker = tessera_tasks::Worker::spawn(|| Ok(())).unwrap();
+    let slot = crate::mocks::loaded_as(&Arc::new(MockGenerator::default()), |m| {
+        m.image = Some(Arc::new(crate::mocks::MockImage(Some(worker))));
+    });
+    let ready = || json(&slot, "/v1/health/ready", None).0;
+    assert_eq!(ready(), 200);
+    for _ in 0..2 {
+        let body = json!({"prompt": "bird"});
+        let (status, reply) = json(&slot, "/v1/images/generations", Some(body));
+        assert_eq!(status, 503);
+        assert_eq!(reply["error"]["code"], "service_unavailable");
+        assert_eq!(ready(), 503);
+    }
+}
+
+#[test]
 fn small_routes() {
     let slot = loaded(&Arc::new(MockGenerator::default()), false);
     let (_, models) = json(&slot, "/v1/models", None);

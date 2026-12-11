@@ -166,6 +166,19 @@ fn magic_retries_bad_answers() {
 }
 
 #[test]
+fn vision_disconnect() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let stopped = AtomicBool::new(false);
+    let fail = |e| local::vision_failure(e, &stopped);
+    fail("invalid image".into());
+    assert!(!stopped.load(Ordering::Acquire));
+    let gone = tessera_tasks::worker::Stopped("vision worker stopped");
+    let failure = fail(gone.into());
+    assert!(failure.to_string().contains("vision worker stopped"));
+    assert!(stopped.load(Ordering::Acquire));
+}
+
+#[test]
 fn local_context() {
     use super::request::{Rules, model_plan};
     use std::sync::atomic::{AtomicBool, Ordering};

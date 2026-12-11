@@ -2,6 +2,7 @@
 
 use crate::Error;
 use crate::vision::{MERGE, PATCH, decode_image, resize_lanczos, smart_resize};
+use crate::worker::Stopped;
 pub(crate) use scattered_collect::declarative::{gather, scatter};
 use std::sync::{Mutex, mpsc};
 use tessera_bundle::{DecoderVision, LoadedVision};
@@ -47,6 +48,22 @@ pub(crate) type MakeInputs = Box<dyn FnOnce() -> Vec<Tensor> + Send>;
 pub(crate) type ModelReply = mpsc::Sender<Result<Vec<f32>, String>>;
 pub(crate) type ModelJob<I> = (I, ModelReply);
 pub(crate) type ModelJobs<I> = Mutex<mpsc::Sender<ModelJob<I>>>;
+
+/// Keeps channel failures distinct from model errors.
+pub(crate) fn vision_reply(
+    jobs: &ModelJobs<MakeInputs>,
+    make: MakeInputs,
+) -> Result<Vec<f32>, Error> {
+    let (tx, rx) = mpsc::channel();
+    jobs.lock()
+        .map_err(|_| Stopped("vision worker poisoned"))?
+        .send((make, tx))
+        .map_err(|_| Stopped("vision worker stopped"))?;
+    rx.recv()
+        .map_err(|_| Stopped("vision worker dropped reply"))?
+        .map_err(Error::from)
+}
+
 pub(crate) type LoadedParts<M> = (
     tessera_engine::Graph,
     Vec<tessera_engine::Weight>,
@@ -197,15 +214,7 @@ impl VisionTower {
     }
 
     pub(crate) fn run_batch(&self, make_inputs: MakeInputs) -> Result<Vec<f32>, Error> {
-        let (tx, rx) = mpsc::channel();
-        self.jobs
-            .lock()
-            .map_err(|_| "vision worker poisoned")?
-            .send((make_inputs, tx))
-            .map_err(|_| "vision worker stopped")?;
-        rx.recv()
-            .map_err(|_| "vision worker dropped reply")?
-            .map_err(Error::from)
+        vision_reply(&self.jobs, make_inputs)
     }
 
     /// Encodes images and expands placeholder tokens.

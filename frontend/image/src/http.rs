@@ -84,6 +84,9 @@ fn fail(status: u16, message: impl Into<String>, param: Option<&str>) -> Respons
 /// The OpenAI error answer for a failed image request.
 pub fn failure(e: &Error) -> Response {
     let message = e.to_string();
+    if e.is::<tessera_tasks::worker::Stopped>() {
+        return error(503, message, None, Some("service_unavailable"));
+    }
     if let Some(r) = e.downcast_ref::<Refused>() {
         return error(r.status, message, None, Some(r.code));
     }
@@ -343,6 +346,7 @@ fn respond(
         Some(Value::Bool(v)) => v,
         _ => return bad("expected a boolean", "expand_only"),
     };
+    req.opaque = extra.get("background").is_some_and(|v| v == "opaque");
     if let Err(resp) = check_fields(model.as_deref(), extra, served) {
         return resp;
     }
@@ -555,6 +559,7 @@ fn parse_multipart_edit(
         batch: Vec::new(),
         times,
         mask_mode,
+        opaque: false,
         exact_grid,
     };
     Ok((req, model, extra))

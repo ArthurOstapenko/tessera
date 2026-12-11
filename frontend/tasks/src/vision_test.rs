@@ -25,6 +25,24 @@ fn b64_enc(bytes: &[u8]) -> String {
 }
 
 #[test]
+fn tower_disconnect() {
+    use super::vision::tower::{ModelJobs, vision_reply};
+    use super::worker::Stopped;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let jobs = ModelJobs::new(tx);
+    let ask = || vision_reply(&jobs, Box::new(Vec::new)).unwrap_err();
+    let worker = std::thread::spawn(move || {
+        let (_, reply) = rx.recv().unwrap();
+        reply.send(Err("invalid input".into())).unwrap();
+        drop(rx.recv().unwrap());
+    });
+    assert!(!ask().is::<Stopped>());
+    assert!(ask().is::<Stopped>());
+    worker.join().unwrap();
+    assert!(ask().is::<Stopped>());
+}
+
+#[test]
 fn resize_and_decode() {
     assert_eq!(
         smart_resize(512, 512, MIN_PIXELS, MAX_PIXELS).unwrap(),

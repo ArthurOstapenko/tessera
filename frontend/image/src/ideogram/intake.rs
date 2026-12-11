@@ -129,6 +129,18 @@ impl Job {
                 }
                 .map_err(|e| InvalidRequest(format!("{what}: {e}")))?;
                 super::wanted(peer.as_ref())?;
+                if req.opaque
+                    && let (Some(alpha), Some(mask)) = (&piece.alpha, &finish.mask)
+                    && alpha
+                        .iter()
+                        .zip(&mask.luma)
+                        .any(|(&a, &m)| a < 255 && m < 255)
+                {
+                    return Err(InvalidRequest(
+                        "opaque background conflicts with protected source transparency".into(),
+                    )
+                    .into());
+                }
                 if plan.use_magic {
                     piece.magic.push(bytes, &im, hosted)?;
                 }

@@ -124,6 +124,9 @@ impl Worker {
                     Ok(req) => active.push(Answer::submit(batch, (call, req))),
                     Err(e) => {
                         let _ = call.reply.send(Err(e));
+                        if self.stopped.load(Ordering::Acquire) {
+                            return None;
+                        }
                     }
                 }
             }
