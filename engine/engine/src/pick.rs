@@ -184,7 +184,20 @@ impl Engine {
         params: &[tessera_run::SampleRow],
         allowed: Option<&[Allowed]>,
     ) -> Result<Vec<u32>, Error> {
-        let (picks, vocab) = (crate::ends(rows), self.vocab.ok_or(Error::Scores)?);
+        self.sample_picks(rows, &crate::ends(rows), params, allowed)
+    }
+
+    pub(crate) fn sample_picks(
+        &mut self,
+        rows: &[Row],
+        picks: &[u32],
+        params: &[tessera_run::SampleRow],
+        allowed: Option<&[Allowed]>,
+    ) -> Result<Vec<u32>, Error> {
+        if params.len() != picks.len() {
+            return Err(Error::Scores);
+        }
+        let vocab = self.vocab.ok_or(Error::Scores)?;
         let head = match allowed {
             Some(allowed) => {
                 if allowed.len() != picks.len() {
@@ -197,7 +210,7 @@ impl Engine {
             None => crate::Head::Full(None),
         };
         let wants = Wants::role(&self.graph, self.full, Role::Logits);
-        let out = self.run(rows, &picks, head, wants)?[0];
+        let out = self.run(rows, picks, head, wants)?[0];
         let ids = match self.runner.sample_rows(out, vocab, params)? {
             Some(ids) => ids,
             // Packed logits draw on the host, with the same units.

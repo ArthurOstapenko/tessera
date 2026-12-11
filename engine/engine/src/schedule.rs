@@ -15,6 +15,7 @@ use tessera_engine_settings::progress::Progress;
 use tessera_graph::Role;
 use tessera_lower::{PEEK, Report, Wants};
 
+mod lookup;
 mod marks;
 #[cfg(test)]
 mod marks_test;
@@ -252,6 +253,7 @@ impl Drop for Parked {
 
 /// Many answers over one engine, a step at a time.
 pub struct Batch<'a> {
+    lookup: lookup::Lookup,
     engine: &'a mut Engine,
     policy: Box<dyn Policy>,
     waiting: VecDeque<(Request, Sink)>,
@@ -399,6 +401,7 @@ impl<'a> Batch<'a> {
         let policy = Box::new(Hold::new(engine.ordered(policy), engine.decode_steps()));
         let mut batch = Self {
             engine,
+            lookup: Default::default(),
             policy,
             waiting: VecDeque::new(),
             paused: VecDeque::new(),
@@ -739,6 +742,7 @@ impl<'a> Batch<'a> {
     }
 
     fn finish(&mut self, i: usize) {
+        self.lookup.reset();
         let seq = self.active.swap_remove(i);
         self.retire(seq);
     }
@@ -785,13 +789,6 @@ impl<'a> Batch<'a> {
             (written, seq.request.visual.as_ref()),
         );
         self.maybe_shrink_kv_pool();
-    }
-
-    /// Publishes current active and waiting request gauges.
-    fn publish_load(&mut self) {
-        let w = self.waiting.len() + self.paused.len();
-        self.load
-            .set((self.active.len() + self.reading.len(), w), 0);
     }
 
     /// One step of the policy's rows. False when nothing ran.
@@ -848,6 +845,9 @@ impl<'a> Batch<'a> {
         while self.fit() {
             self.admit()?;
             read |= self.read()?;
+        }
+        if self.lookup.depth > 0 && self.lookup_turn()? {
+            return Ok(true);
         }
         let (budget, mixed) = self.rows();
         let rows = loop {

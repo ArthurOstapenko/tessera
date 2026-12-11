@@ -145,6 +145,13 @@ fn decoding(seqs: &[Seq]) -> usize {
 }
 
 impl Batch<'_> {
+    /// Publishes current active and waiting request gauges.
+    pub(super) fn publish_load(&mut self) {
+        let w = self.waiting.len() + self.paused.len();
+        self.load
+            .set((self.active.len() + self.reading.len(), w), 0);
+    }
+
     /// Ends each answer whose next row lies past the context.
     pub(super) fn fit(&mut self) -> bool {
         let (context, before, mut i) = (self.engine.context, self.active.len(), 0);

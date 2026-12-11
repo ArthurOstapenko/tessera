@@ -528,6 +528,12 @@ impl SuffixState {
         Ok(Some(drafts))
     }
 
+    /// Finds a continuation after the accepted pending rows.
+    pub fn after(&mut self, history: &[u32], tail: &[u32], limit: usize) -> Option<Vec<u32>> {
+        self.sync(history);
+        self.find(history, tail, self.cfg.min_len, limit.min(self.cfg.max_k))
+    }
+
     /// Proposes direct suffix drafts without mutating round counters.
     pub fn peek_direct(&mut self, history: &[u32], limit: usize) -> Option<Vec<u32>> {
         self.sync(history);
