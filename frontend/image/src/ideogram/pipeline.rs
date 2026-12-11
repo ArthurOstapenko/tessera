@@ -87,7 +87,8 @@ pub struct IdeogramOptions {
 impl Default for IdeogramOptions {
     fn default() -> Self {
         Self {
-            largest: 1024,
+            // Plans OpenAI's 1536x1024 and 1024x1536 sizes.
+            largest: 1536,
             steps: TURBO_STEPS,
             mu: TURBO_MU,
             std: TURBO_STD,
