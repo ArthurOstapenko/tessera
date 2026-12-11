@@ -1,6 +1,6 @@
 //! Weight forms whose header holds their rows and columns.
 
-/// `(rows, cols)` from a header that opens with `magic`.
+/// `(rows, cols)` from a `magic` header. Slot padding may follow.
 pub(crate) fn dims(
     bytes: &[u8],
     magic: u32,
@@ -12,7 +12,7 @@ pub(crate) fn dims(
         return None;
     }
     let (rows, cols) = (word(4)? as usize, word(8)? as usize);
-    (cols.is_multiple_of(align) && bytes.len() == total(rows, cols)).then_some((rows, cols))
+    (cols.is_multiple_of(align) && bytes.len() >= total(rows, cols)).then_some((rows, cols))
 }
 
 /// `Form` methods every headed 2D form shares.
@@ -39,19 +39,24 @@ macro_rules! headed_form {
         }
 
         fn fits(&self, elements: usize, bytes: &[u8]) -> bool {
-            self.count(bytes) == Some(elements)
+            self.fits_shape(&[elements], bytes)
         }
 
         fn narrow(&self) -> bool {
             true
         }
 
+        /// Only exact packed bytes, without padding.
         fn fits_shape(&self, shape: &[usize], bytes: &[u8]) -> bool {
-            match (shape, $dims(bytes)) {
-                (&[rows, cols], Some(got)) => got == (rows, cols),
-                (&[len], Some((rows, cols))) => len == rows * cols,
+            let Some((rows, cols)) = $dims(bytes) else {
+                return false;
+            };
+            let shaped = match *shape {
+                [r, c] => (r, c) == (rows, cols),
+                [len] => len == rows * cols,
                 _ => false,
-            }
+            };
+            shaped && bytes.len() == self.bytes_shape(&[rows, cols])
         }
 
         fn pack(&self, data: &[f32]) -> Vec<u8> {

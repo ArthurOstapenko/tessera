@@ -20,6 +20,11 @@ fn decodes_scaled_rows() {
         .map(|i| f32::from(E4M3(codes[i])) * if i < cols { 0.5 } else { -2.0 })
         .collect();
     assert_eq!(Mxfp8Rs.unpack_all(&bytes), want);
+    // A slot pads past the content. Files must not.
+    let mut slot = bytes.clone();
+    slot.resize(Mxfp8Rs.bytes(4 * cols), 0);
+    assert_eq!(Mxfp8Rs.unpack_all(&slot), want);
+    assert!(!Mxfp8Rs.fits_shape(&[2, cols], &slot));
     let data: Vec<f32> = (0..96).map(|i| (i as f32 - 40.0) * 0.03).collect();
     let back = Mxfp8Rs.unpack_all(&Mxfp8Rs.pack_shape(&[3, 32], &data));
     assert!(
