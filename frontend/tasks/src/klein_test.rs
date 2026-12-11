@@ -13,38 +13,31 @@ fn shifted_sigmas() {
 
 #[test]
 fn png_round_trip() {
+    let png = |width, height, rgba: Vec<u8>| {
+        encode(&Image {
+            width,
+            height,
+            rgba,
+        })
+    };
+    let decode = |bytes: &[u8]| image::load_from_memory(bytes).unwrap().into_rgba8();
     for (width, height) in [(1, 1), (7, 5), (128, 130)] {
         let rgba: Vec<u8> = (0..width * height * 4)
             .map(|i| if i % 4 == 3 { 255 } else { (i * 19 + 3) as u8 })
             .collect();
-        let bytes = encode(&Image {
-            width,
-            height,
-            rgba: rgba.clone(),
-        });
+        let bytes = png(width, height, rgba.clone());
         // Opaque images encode as 3-channel RGB (PNG color type 2).
         assert_eq!(bytes[25], 2);
-        let dec = crate::vision::decode_image(&bytes).unwrap();
-        assert_eq!((dec.width, dec.height), (width, height));
-        assert_eq!(
-            dec.pixels,
-            rgba.as_chunks::<4>()
-                .0
-                .iter()
-                .flat_map(|c| &c[..3])
-                .copied()
-                .collect::<Vec<_>>()
-        );
+        let dec = decode(&bytes);
+        assert_eq!((dec.width(), dec.height()), (width as u32, height as u32));
+        assert_eq!(dec.into_raw(), rgba);
     }
-    // Non-opaque images preserve alpha using RGBA (PNG color type 6).
+    // Translucent images keep alpha as RGBA (PNG color type 6).
     let mut translucent = vec![128u8; 4 * 4 * 4];
     translucent[3] = 64;
-    let bytes = encode(&Image {
-        width: 4,
-        height: 4,
-        rgba: translucent,
-    });
+    let bytes = png(4, 4, translucent.clone());
     assert_eq!(bytes[25], 6);
-    let dec = crate::vision::decode_image(&bytes).unwrap();
-    assert_eq!((dec.width, dec.height), (4, 4));
+    assert_eq!(decode(&bytes).into_raw(), translucent);
+    // Deflated: flat white 256x256 needs under 4 KB.
+    assert!(png(256, 256, vec![255; 1 << 18]).len() < 4096);
 }
