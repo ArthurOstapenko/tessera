@@ -1,5 +1,5 @@
 //! Ideogram 4.6 tap permutation and FP8 weight tests.
-use super::ideogram46::{RowFp8, fp8_rows, permute_bytes, permute_cols};
+use super::ideogram46::{RowFp8, fp8_rows, permute_bytes, permute_cols, resident_bytes};
 use tessera_bundle_core::testing::St;
 use tessera_engine::mxfp8_rs::assemble;
 use tessera_testkit::Scratch;
@@ -34,4 +34,15 @@ fn reads_fp8_rows() {
     st.zeros("l.0.feed_forward.w1.weight", "BF16", &[2, 256]);
     st.write(&dir.join("transformer/a.safetensors"));
     assert!(!fp8_rows(&dir).unwrap());
+    let mut te = St::default();
+    te.zeros("language_model.layers.0.q.weight", "BF16", &[2, 256]);
+    te.zeros("language_model.embed_tokens.weight", "BF16", &[2, 256]);
+    te.zeros("visual.blocks.0.w", "BF16", &[2, 256]);
+    te.write(&dir.join("text_encoder/a.safetensors"));
+    St::default()
+        .zeros("z", "BF16", &[4])
+        .write(&dir.join("vae/a.safetensors"));
+    // 33 bytes per 32 FP8 codes, no vision tower.
+    let got = ["fp8", "bf16"].map(|dit| resident_bytes(&dir, dit, "bf16").unwrap());
+    assert_eq!(got, [2 * 528 + 2 * 1024 + 8, 4 * 1024 + 8]);
 }

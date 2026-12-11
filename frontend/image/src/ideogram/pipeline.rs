@@ -15,10 +15,10 @@ use crate::ideogram::step::{
 };
 use crate::ideogram::vae::{Half, Lru, Vae, VaeDecoder, VaeEncoder};
 use crate::ideogram::verifier::CaptionVerifier;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tessera_bundle::Overrides;
-use tessera_bundle::family::ideogram46::{fp8_rows, transformer};
+use tessera_bundle::family::ideogram46::{fp8_rows, resident_bytes, transformer};
 use tessera_bundle::family::qwen3_vl::text_taps;
 use tessera_engine::form::BF16_FORM;
 use tessera_engine::ideogram46::{IN_CHANNELS, MAX_ADALN_STEPS, REF_ROWS, STEP_ROWS, TEXT_ROWS};
@@ -97,17 +97,6 @@ impl Default for IdeogramOptions {
             warm: false,
         }
     }
-}
-
-fn weight_bytes(dir: &Path) -> u64 {
-    ["text_encoder", "transformer", "vae"]
-        .into_iter()
-        .filter_map(|sub| std::fs::read_dir(dir.join(sub)).ok())
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "safetensors"))
-        .filter_map(|e| e.metadata().ok().map(|m| m.len()))
-        .fold(0u64, u64::saturating_add)
 }
 
 /// Complete Ideogram 4.6 dev inference pipeline.
@@ -298,7 +287,8 @@ impl Ideogram46 {
         if opts.text_encoder_dtype == "auto" {
             opts.text_encoder_dtype = "bf16".into();
         }
-        let mut bytes = weight_bytes(&dir);
+        let (dit, te) = (&opts.transformer_dtype, &opts.text_encoder_dtype);
+        let mut bytes = resident_bytes(&dir, dit, te)?;
         if matches!(opts.magic_mode, MagicMode::Local | MagicMode::Auto) && has_adapter(&dir) {
             let magic = planned_bytes(&dir, &tokenizer, &opts, &overrides.under("text_encoder"))?;
             bytes = bytes.saturating_add(magic);
