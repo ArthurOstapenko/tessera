@@ -199,12 +199,17 @@ impl Options {
         OverlayConfig::parse_all(&self.overlays)
     }
 
-    /// Optional `--manifest` value from recipe or flags.
-    pub fn manifest(&self) -> Option<&str> {
+    /// Last value of a task flag.
+    pub fn given(&self, flag: &str) -> Option<&str> {
         self.given
-            .get("--manifest")
+            .get(flag)
             .and_then(|v| v.last())
             .map(String::as_str)
+    }
+
+    /// Optional `--manifest` value from recipe or flags.
+    pub fn manifest(&self) -> Option<&str> {
+        self.given("--manifest")
     }
 
     /// Takes a flag with no value. `false` if unknown.

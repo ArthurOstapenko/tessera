@@ -109,6 +109,7 @@ impl Shared {
         job: &mut Job,
         peer: Option<&Peer>,
         ticket: &Ticket,
+        worker: &Worker<Ideogram46>,
     ) -> Result<Duration, Error> {
         let mut done = Vec::with_capacity(job.pieces.len());
         let mut waited = Duration::ZERO;
@@ -117,24 +118,72 @@ impl Shared {
             let since = Instant::now();
             let _permit = self.acquire(pieces.len(), since, waited, peer, ticket)?;
             waited += since.elapsed();
-            let Some(engine) = self.engine.get().filter(|e| e.alive()) else {
-                return Ok(waited);
-            };
             let start = Instant::now();
             let seeds = (
                 job.seed.wrapping_add((index * self.slots * job.n) as u32),
                 job.n,
             );
-            match group(&engine, rules, &job.plan, pieces, seeds, peer) {
-                Err(e) if e.is::<crate::ideogram::magic::Unavailable>() && !engine.alive() => {
-                    return Ok(waited);
+            let mut answer = None;
+            for attempt in 0..=1 {
+                let engine = match self.engine.get().filter(|e| e.alive()) {
+                    Some(e) => e,
+                    None => {
+                        let ready = Instant::now();
+                        let queue_time = worker.run_while(
+                            || {
+                                crate::ideogram::wanted(peer)?;
+                                ticket.waited(waited + ready.elapsed())
+                            },
+                            move |p| {
+                                let queue_time = ready.elapsed();
+                                p.restore_magic().map(|()| queue_time)
+                            },
+                        )??;
+                        waited += queue_time;
+                        ticket.waited(waited)?;
+                        let Some(e) = self.engine.get().filter(|e| e.alive()) else {
+                            break;
+                        };
+                        e
+                    }
+                };
+                match group(&engine, rules, &job.plan, pieces, seeds, peer) {
+                    Err(e) if e.is::<crate::ideogram::magic::Unavailable>() && !engine.alive() => {
+                        if attempt == 1 {
+                            break;
+                        }
+                    }
+                    result => {
+                        answer = Some(result?);
+                        break;
+                    }
                 }
-                result => done.extend(result?),
+            }
+            match answer {
+                Some(got) => done.extend(got),
+                None => done.extend(unavailable(rules, &job.plan, pieces.len())?),
             }
             ran += start.elapsed();
         }
         for piece in &mut job.pieces {
             piece.magic = Default::default();
+        }
+        ticket.expanded();
+        if !job.plan.only {
+            let captions: Vec<_> = job
+                .pieces
+                .iter()
+                .zip(&done)
+                .map(|(piece, exp)| {
+                    let text = exp
+                        .as_ref()
+                        .map_or(piece.prompt.as_str(), |e| e.caption.as_str());
+                    (text, !piece.refs.is_empty(), exp.is_some())
+                })
+                .collect();
+            let ids = caption_ids(&rules.tokenizer, &captions)?;
+            update_work(ticket, job, &ids);
+            job.tokens = Some(ids);
         }
         job.expanded = Some((done, ran));
         Ok(waited)
@@ -199,7 +248,30 @@ fn group(
     }
 }
 
+fn unavailable(rules: &Rules, plan: &Plan, n: usize) -> Result<Vec<Option<Expansion>>, Error> {
+    if plan.require_magic || (plan.use_magic && rules.opts.magic_mode != MagicMode::Auto) {
+        return Err(Refused::new(503, "service_unavailable", MAGIC_FAILED).into());
+    }
+    Ok(vec![None; n])
+}
+
 impl Ideogram46 {
+    fn restore_magic(&mut self) -> Result<(), Error> {
+        if self.magic.get().is_some_and(|m| m.alive()) || self.rules.magic().is_err() {
+            return Ok(());
+        }
+        self.magic.set(None);
+        let opened = self.open_magic(&Progress::default()).map_err(|e| {
+            Progress::default().note(&format!("Magic Prompt restart failed: {e}"));
+            Refused::new(503, "service_unavailable", MAGIC_FAILED)
+        })?;
+        if opened.is_none() {
+            self.rules.disable_magic(MAGIC_FAILED);
+        }
+        self.magic.set(opened);
+        Ok(())
+    }
+
     /// Rewrites a group of prompts, reopening a stopped worker once.
     pub(super) fn expand(
         &mut self,
@@ -207,25 +279,14 @@ impl Ideogram46 {
         pieces: &[Piece],
         seeds: (u32, usize),
     ) -> Result<Vec<Option<Expansion>>, Error> {
-        let unavailable = || {
-            if plan.require_magic || (plan.use_magic && self.opts.magic_mode != MagicMode::Auto) {
-                return Err(Refused::new(503, "service_unavailable", MAGIC_FAILED).into());
-            }
-            Ok((0..pieces.len()).map(|_| None).collect())
-        };
+        let fallback = || unavailable(&self.rules, plan, pieces.len());
         if !plan.use_magic || self.rules.magic().is_err() {
-            return unavailable();
+            return fallback();
         }
         for again in [false, true] {
-            if self.magic.get().is_some_and(|m| !m.alive()) {
-                self.magic.set(None);
-            }
-            if self.magic.get().is_none() {
-                self.magic.set(self.open_magic(&Progress::default())?);
-            }
+            self.restore_magic()?;
             let Some(engine) = self.magic.get() else {
-                self.rules.disable_magic(MAGIC_FAILED);
-                return unavailable();
+                return unavailable(&self.rules, plan, pieces.len());
             };
             let result = group(
                 &engine,
@@ -238,7 +299,7 @@ impl Ideogram46 {
             match result {
                 Err(e) if e.is::<crate::ideogram::magic::Unavailable>() && !engine.alive() => {
                     if again {
-                        return unavailable();
+                        return unavailable(&self.rules, plan, pieces.len());
                     }
                     continue;
                 }
@@ -247,4 +308,18 @@ impl Ideogram46 {
         }
         unreachable!("the second pass returns")
     }
+}
+
+/// Account for caption lengths before entering the image queue.
+pub(super) fn update_work(ticket: &Ticket, job: &Job, ids: &[Vec<u32>]) {
+    let patch = crate::ideogram::schedule::PIXELS_PER_REF_TOKEN;
+    let per_image: f64 = ids
+        .iter()
+        .zip(&job.plan.grids)
+        .map(|(text, grids)| {
+            let refs = grids.iter().map(|(x, y)| x * y / patch.pow(2)).sum();
+            job.plan.work(text.len(), refs)
+        })
+        .sum();
+    ticket.projected(per_image * job.n as f64);
 }

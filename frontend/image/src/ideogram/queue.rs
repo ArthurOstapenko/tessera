@@ -2,6 +2,7 @@
 
 use crate::http::Refused;
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tessera_tasks::Error;
@@ -20,7 +21,41 @@ pub(crate) fn units(rows: usize, steps: usize, passes: usize) -> f64 {
 pub(super) struct Work {
     pub dit: f64,
     pub prompts: usize,
-    pub bytes: u64,
+    pub bytes: Memory,
+}
+
+/// Future host allocations until a ticket finishes.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(super) struct Memory {
+    pub inputs: u64,
+    pub decode: u64,
+    pub screen: u64,
+    pub magic: u64,
+    pub worker: u64,
+    pub rgba: u64,
+    pub wire: u64,
+}
+
+impl Memory {
+    /// One decoder and one worker can run on separate jobs.
+    pub(super) fn peak(jobs: impl Iterator<Item = Self>) -> u64 {
+        let (mut decode, mut worker, mut peak) = (0u64, 0u64, 0u64);
+        let mut sum = 0u64;
+        for job in jobs {
+            // A job expands, paints and serializes in order.
+            let reply = job.rgba.saturating_add(job.wire);
+            let other = reply.max(job.magic).max(job.screen);
+            let cpu = job.decode.saturating_sub(other);
+            let gpu = job.worker.saturating_add(job.rgba).saturating_sub(other);
+            peak = peak
+                .max(decode.saturating_add(gpu))
+                .max(worker.saturating_add(cpu));
+            decode = decode.max(cpu);
+            worker = worker.max(gpu);
+            sum = sum.saturating_add(job.inputs).saturating_add(other);
+        }
+        sum.saturating_add(peak)
+    }
 }
 
 /// Queued work and measured stage rates.
@@ -33,6 +68,8 @@ pub(crate) struct Queue {
 #[derive(Default)]
 struct State {
     held: Work,
+    next: u64,
+    memory: BTreeMap<u64, Memory>,
     dit: Rate,
     magic: Rate,
 }
@@ -75,10 +112,17 @@ impl Queue {
 
     pub(super) fn admit(self: &Arc<Self>, work: Work) -> Result<Ticket, Error> {
         let mut state = self.state();
-        let ahead =
-            state.dit.seconds(state.held.dit) + state.magic.seconds(state.held.prompts as f64);
-        self.check(ahead)?;
-        let bytes = state.held.bytes.saturating_add(work.bytes);
+        if work.dit > 0.0 || work.prompts > 0 {
+            let ahead =
+                state.dit.seconds(state.held.dit) + state.magic.seconds(state.held.prompts as f64);
+            self.check(ahead)?;
+        }
+        let mut memory = work.bytes;
+        if work.prompts > 0 {
+            memory.worker = memory.worker.max(memory.magic);
+            memory.magic = 0;
+        }
+        let bytes = Memory::peak(state.memory.values().copied().chain([memory]));
         let free = tessera_engine::sizer::host_headroom();
         if bytes > free.saturating_sub(self.reserve) {
             return Err(Refused::new(
@@ -88,10 +132,13 @@ impl Queue {
             )
             .into());
         }
-        state.held.bytes = bytes;
+        let id = state.next;
+        state.next = id.wrapping_add(1);
+        state.memory.insert(id, memory);
         state.held.dit += work.dit;
         state.held.prompts += work.prompts;
         Ok(Ticket {
+            id,
             queue: self.clone(),
             total: Cell::new(work),
             left: Cell::new(work),
@@ -118,12 +165,27 @@ pub(super) fn deadline(wait: Duration, elapsed: Duration) -> Result<(), Error> {
 
 /// A job's place in the queue, given back on drop.
 pub(super) struct Ticket {
+    id: u64,
     queue: Arc<Queue>,
     total: Cell<Work>,
     left: Cell<Work>,
 }
 
 impl Ticket {
+    /// Allocated inputs are already reflected in live headroom.
+    pub(super) fn prepared(&self) {
+        let mut state = self.queue.state();
+        let memory = state.memory.get_mut(&self.id).expect("live ticket");
+        memory.inputs = 0;
+        memory.decode = 0;
+        memory.screen = 0;
+    }
+
+    pub(super) fn expanded(&self) {
+        let mut state = self.queue.state();
+        state.memory.get_mut(&self.id).expect("live ticket").magic = 0;
+    }
+
     pub(super) fn waited(&self, wait: Duration) -> Result<(), Error> {
         self.queue.check(wait.as_secs_f64())
     }
@@ -133,6 +195,9 @@ impl Ticket {
         let mut state = self.queue.state();
         let mut left = self.left.get();
         let mut total = self.total.get();
+        if left.prompts > 0 {
+            state.memory.get_mut(&self.id).expect("live ticket").worker = total.bytes.worker;
+        }
         state.held.dit = (state.held.dit - left.dit).max(0.0) + dit;
         state.held.prompts -= left.prompts;
         left.prompts = 0;
@@ -152,6 +217,11 @@ impl Ticket {
 
     pub(super) fn ran(&self, total: Duration, magic: Duration) {
         let mut state = self.queue.state();
+        let memory = state.memory.get_mut(&self.id).expect("live ticket");
+        *memory = Memory {
+            wire: memory.wire,
+            ..Memory::default()
+        };
         state
             .dit
             .record(total.saturating_sub(magic), self.total.get().dit);
@@ -165,6 +235,6 @@ impl Drop for Ticket {
         let left = self.left.get();
         state.held.dit = (state.held.dit - left.dit).max(0.0);
         state.held.prompts -= left.prompts;
-        state.held.bytes -= left.bytes;
+        state.memory.remove(&self.id);
     }
 }

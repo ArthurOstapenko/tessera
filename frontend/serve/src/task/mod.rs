@@ -182,11 +182,7 @@ impl<'a> Load<'a> {
 
     /// The value of a flag an entry owns.
     pub fn given(&self, flag: &str) -> Option<&str> {
-        self.options
-            .given
-            .get(flag)
-            .and_then(|v| v.last())
-            .map(String::as_str)
+        self.options.given(flag)
     }
 
     /// Whether a switch is given.

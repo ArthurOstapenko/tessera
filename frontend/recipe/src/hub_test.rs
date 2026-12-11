@@ -22,6 +22,7 @@ fn diffusers_folders() {
         "model_index.json",
         "magic_prompt_lora/adapter_config.json",
         "magic_prompt_lora/lm_head.safetensors",
+        "magic_prompt_lora/adapter_model.safetensors",
         "magic_prompt_lora/system_prompts.json",
         "text_encoder/model-00001-of-00002.safetensors",
         "tokenizer/merges.txt",
@@ -40,8 +41,28 @@ fn diffusers_folders() {
     let folders = owned(&["text_encoder", "tokenizer", "transformer", "vae"]);
     assert_eq!(wanted(&names, Some(&folders), true), keep);
     // Without a local adapter, its weights stay remote.
-    let light = wanted(&names, Some(&folders), false);
-    assert_eq!(light, [&keep[..2], &keep[3..]].concat());
+    let light = wanted(
+        &names,
+        Some(&folders),
+        crate::local_adapter(Some("off"), false),
+    );
+    assert_eq!(light, [&keep[..2], &keep[4..]].concat());
+}
+
+#[test]
+fn adapter_cache_coverage() {
+    let dir = tessera_testkit::scratch(&format!("{}-magic-cache", std::process::id()));
+    let complete = |local| crate::hub::complete_snapshot(&dir, ".complete", ".light", local);
+    let folder = dir.join("magic_prompt_lora");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(dir.join(".light"), []).unwrap();
+    assert!(complete(false) && !complete(true));
+    std::fs::write(dir.join(".complete"), []).unwrap();
+    std::fs::write(folder.join("adapter_config.json"), []).unwrap();
+    assert!(!complete(true));
+    std::fs::write(folder.join("adapter_model.safetensors"), []).unwrap();
+    std::fs::write(folder.join("lm_head.safetensors"), []).unwrap();
+    assert!(complete(true));
 }
 
 #[test]

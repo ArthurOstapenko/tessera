@@ -69,10 +69,31 @@ struct Opened {
 }
 
 impl Opener {
+    fn new(
+        [text_dir, lora_dir]: [&Path; 2],
+        opts: &IdeogramOptions,
+        overrides: &Overrides,
+        settings: &Settings,
+        plan: Arc<LocalContext>,
+    ) -> Self {
+        Self {
+            text_dir: text_dir.to_path_buf(),
+            lora_dir: lora_dir.to_path_buf(),
+            slots: opts.magic_slots,
+            lookahead: opts.magic_lookahead,
+            plan,
+            shape: opts.shape.clone(),
+            weight_dtype: opts.magic_dtype.clone(),
+            head_dtype: opts.magic_head_dtype.clone(),
+            masked: opts.magic_grammar && cfg!(feature = "guided"),
+            overrides: overrides.clone(),
+            settings: settings.clone(),
+        }
+    }
+
     /// Opens the text engine with room for `context` rows.
     fn open(&self, context: usize, progress: &Progress) -> Result<Opened, String> {
-        let checking = tessera_engine::check::active();
-        let dry = checking || tessera_engine::sizer::counting();
+        let dry = tessera_engine::sizer::counting();
         let loaded = magic_vlm(
             &self.text_dir,
             &self.lora_dir,
@@ -101,11 +122,15 @@ impl Opener {
         let count = bundle.graph.weights.len() as u32;
         let mut engine = Engine::open(bundle.graph, context, &recipe, &self.settings)
             .map_err(|e| e.to_string())?;
-        if checking {
-            engine.warm_at(64, true, 64).map_err(|e| e.to_string())?;
-            engine.warm_at(1, false, 64).map_err(|e| e.to_string())?;
-        }
-        if !dry {
+        if dry {
+            let rows = engine.chunk(None).min(context);
+            engine
+                .warm_at(rows, true, context)
+                .map_err(|e| e.to_string())?;
+            engine
+                .warm_at(self.slots, false, context)
+                .map_err(|e| e.to_string())?;
+        } else {
             bundle
                 .weights
                 .each_counted(progress, count, |_| None, |at, w| engine.load_weight(at, w))
@@ -118,6 +143,42 @@ impl Opener {
             vision: loaded.vision_desc,
         })
     }
+}
+
+/// Plans both local runners from checkpoint headers.
+pub(crate) fn plan(
+    dir: &Path,
+    opts: &IdeogramOptions,
+    overrides: &Overrides,
+    settings: &Settings,
+    progress: &Progress,
+    context: Arc<LocalContext>,
+) -> Result<(Engine, tessera_engine::Model), Error> {
+    use tessera_bundle::family::qwen3_vl::rules_for;
+    use tessera_engine::qwen3_vl::{VisionConfig, vision_stacked_program};
+    use tessera_engine::{Dtype, Linear, Model};
+    let text = dir.join("text_encoder");
+    let lora = dir.join(super::mode::LORA_SUBFOLDER);
+    let opener = Opener::new([&text, &lora], opts, overrides, settings, context);
+    let opened = opener.open(opener.plan.initial, progress)?;
+    let config = overrides
+        .config(&text, |k| VisionConfig::read(k, IMAGE_TOKENS as u64))?
+        .ok_or("missing Magic Prompt vision_config")?;
+    let graph = vision_stacked_program::<Linear>(&config);
+    let offer = tessera_checkpoint::open(&text, None)?;
+    let rules = rules_for(&offer.slices());
+    let pins = tessera_bundle::pins(&graph, &*offer, config.depth, &[&rules])?;
+    let mut recipe = Recipe {
+        pins,
+        ..Recipe::default()
+    };
+    if recipe.pins.is_native() {
+        recipe.dtype.push(Dtype::new(":operand", "f32")?);
+        recipe.settle();
+    }
+    let mut tower = Model::open(graph.clone(), &recipe, settings)?;
+    crate::ideogram::pipeline::warm::plan_max(&mut tower, &graph)?;
+    Ok((opened.engine, tower))
 }
 
 /// The Magic Prompt worker thread's state.
@@ -183,7 +244,7 @@ impl Worker {
                 let mut batch = Batch::new(&mut engine, Box::new(Fair));
                 if self.opener.lookahead > 0 {
                     batch.prompt_lookup(self.opener.lookahead);
-                } else if self.opener.slots == 1 || self.opener.plan.spare > 0 {
+                } else if self.opener.plan.spare > 0 {
                     batch.reuse();
                 }
                 self.answer(&mut batch, &rx, pending.take())
@@ -277,22 +338,14 @@ impl LocalMagicPrompt {
             .into());
         }
         let context = plan.initial;
-        let opener = Opener {
-            text_dir: text_dir.to_path_buf(),
-            lora_dir: lora_dir.to_path_buf(),
-            slots: opts.magic_slots,
-            lookahead: opts.magic_lookahead,
-            plan: plan.clone(),
-            shape: opts.shape.clone(),
-            weight_dtype: opts.magic_dtype.clone(),
-            head_dtype: opts.magic_head_dtype.clone(),
-            masked: opts.magic_grammar && cfg!(feature = "guided"),
-            overrides: overrides.clone(),
-            settings: settings.clone(),
-        };
+        let opener = Opener::new(
+            [text_dir, lora_dir],
+            opts,
+            overrides,
+            settings,
+            plan.clone(),
+        );
         let progress = progress.clone();
-        let check_scope = tessera_engine::check::current_scope();
-        let sizer_scope = tessera_engine::sizer::current_scope();
         let (tx, rx) = mpsc::channel::<LocalCall>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
         let stopped = Arc::new(AtomicBool::new(false));
@@ -300,23 +353,10 @@ impl LocalMagicPrompt {
         let handle = std::thread::Builder::new()
             .name("tessera-magic-prompt".into())
             .spawn(move || {
-                let run_scoped = move |f: Box<dyn FnOnce() -> Result<_, String>>| {
-                    let f = || match sizer_scope {
-                        Some(scope) => scope.run(f),
-                        None => f(),
-                    };
-                    match check_scope {
-                        Some(scope) => scope.run(f),
-                        None => f(),
-                    }
-                };
                 let init = move || -> Result<_, String> {
-                    let dry = tessera_engine::check::active() || tessera_engine::sizer::counting();
                     let step = progress.step("magic prompt", Unit::Items, None);
                     let opened = opener.open(context, &step.progress())?;
-                    let vision = if dry {
-                        None
-                    } else {
+                    let vision = {
                         // References shrink to 1024 px, so plan no larger.
                         let mut desc = opened.vision.clone();
                         desc.max_pixels = desc.max_pixels.min(REFERENCE_MAX_SIDE_PX.pow(2));
@@ -327,9 +367,9 @@ impl LocalMagicPrompt {
                             opener.settings.clone(),
                             move || load_magic_vision(&desc, &lora).map_err(|e| e.to_string()),
                         );
-                        Some(tower.map_err(|e| e.to_string())?)
+                        tower.map_err(|e| e.to_string())?
                     };
-                    let cache = if opener.masked && !dry {
+                    let cache = if opener.masked {
                         let words = opened.engine.words().ok_or("magic graph takes no masks")?;
                         let vocab = guides(&opened.tokenizer, &opened.stop, words)
                             .map_err(|e| e.to_string())?;
@@ -340,7 +380,7 @@ impl LocalMagicPrompt {
                     step.finish();
                     Ok((opener, opened, vision, cache))
                 };
-                let (opener, opened, vision, cache) = match run_scoped(Box::new(init)) {
+                let (opener, opened, vision, cache) = match init() {
                     Ok(v) => {
                         let _ = ready_tx.send(Ok(()));
                         v
@@ -349,9 +389,6 @@ impl LocalMagicPrompt {
                         let _ = ready_tx.send(Err(e));
                         return;
                     }
-                };
-                let Some(vision) = vision else {
-                    return;
                 };
                 let worker = Worker {
                     stopped: status,

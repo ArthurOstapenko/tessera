@@ -74,15 +74,8 @@ fn pairs_model_override() {
     assert_eq!(options.model, std::path::Path::new("local/weights"));
     assert_eq!(options.lower.unwrap().favor.as_deref(), Some("glm53_moe"));
     assert!(options.module.is_some());
-    assert!(
-        split(&words(&[
-            "--recipe",
-            "gemma-4-e4b",
-            "--recipe",
-            "qwen3-0.6b"
-        ]))
-        .is_err()
-    );
+    let repeated = words(&["--recipe", "gemma-4-e4b", "--recipe", "qwen3-0.6b"]);
+    assert!(split(&repeated).is_err());
     assert!(split(&words(&["--model", "a", "--model", "b"])).is_err());
 }
 
@@ -110,4 +103,15 @@ fn parses_router_origin() {
     ));
     assert!(matches!(router_origin(GLM53), Ok(Origin::Recipe(_))));
     assert!(matches!(router_origin("models/qwen"), Ok(Origin::Model(_))));
+}
+
+#[test]
+fn magic_weight_flags() {
+    let args = words(&["--recipe", "ideogram-4.6-dev", "--model", "local"]);
+    let source = Source::open(split(&args).unwrap().0, Progress::default()).unwrap();
+    let local =
+        |args: &[&str]| crate::source::needs_adapter(&source.options(&words(args)).unwrap());
+    assert!(local(&[]));
+    assert!(!local(&["--magic-prompt", "off"]));
+    assert!(!local(&["--magic-prompt-url", "http://localhost/v1"]));
 }

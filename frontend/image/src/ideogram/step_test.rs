@@ -54,23 +54,39 @@ fn text_rows_step() {
 
 #[test]
 fn strict_alpha() {
+    use super::intake::Job;
+    use tessera_tasks::api::ImageRequest;
     use tessera_tasks::vision::RgbImage;
-    let input = RgbImage {
-        width: 4,
-        height: 1,
-        pixels: vec![255; 12],
+    let png = |alpha: [u8; 4]| {
+        let image = RgbaImage::from_fn(256, 256, |x, _| {
+            Rgba([255, 255, 255, alpha[x as usize % 4]])
+        });
+        let mut out = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut out, ImageFormat::Png).unwrap();
+        out.into_inner()
     };
-    let mut edited = RgbImage {
-        pixels: vec![0; 12],
-        ..input.clone()
+    let req = ImageRequest {
+        references: vec![png([0, 24, 0, 131])],
+        mask: Some(png([255, 0, 128, 255])),
+        mask_mode: MaskMode::Strict,
+        ..Default::default()
     };
-    let mask = mask_png([[255; 4], [0; 4], [0, 0, 0, 128], [0, 0, 0, 255]]);
-    let marks = decode_gray_mask(&mask, MaskMode::Strict).unwrap();
-    super::intake::apply_alpha(&mut edited, &input, &marks);
+    let rules = super::request_test::rules();
+    let plan = super::request::check(&req, &rules).unwrap();
+    let job = Job::prepare(&req, plan, &rules.opts.hive, &rules.opts.magic_mode).unwrap();
+    let edited = RgbImage {
+        width: 256,
+        height: 256,
+        pixels: vec![0; 256 * 256 * 3],
+    };
+    let out = job.finish.finish(&job.pieces[0], edited).unwrap();
     assert_eq!(
-        edited.pixels,
-        [255, 255, 255, 0, 0, 0, 128, 128, 128, 255, 255, 255]
+        &out.rgba[..16],
+        &[
+            255, 255, 255, 0, 0, 0, 0, 255, 128, 128, 128, 127, 255, 255, 255, 131
+        ]
     );
+    let mask = mask_png([[255; 4], [0; 4], [0, 0, 0, 128], [0, 0, 0, 255]]);
     assert_eq!(
         decode_gray_mask(&mask, MaskMode::Luma).unwrap().luma,
         [255, 0, 0, 0]

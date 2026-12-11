@@ -1,15 +1,19 @@
 //! Image request checks, from fields and image headers.
 
 use super::step::COND_BUCKET;
-use crate::ideogram::magic::{LocalContext, control_token, lowest_terms_aspect};
+use crate::ideogram::magic::{
+    LocalContext, REFERENCE_MAX_SIDE_PX, control_token, lowest_terms_aspect, thumb::thumbnail_size,
+};
 use crate::ideogram::pipeline::IdeogramOptions;
-use crate::ideogram::queue::units;
+use crate::ideogram::queue::{Memory, units};
 use crate::ideogram::schedule::{
     LogitNormalSchedule, MAX_TEXT_TOKENS, PIXELS_PER_OUTPUT_TOKEN, PIXELS_PER_REF_TOKEN,
     check_references, fitted_reference, resolve_sizes, snap_reference_size,
 };
 use crate::ideogram::verifier::CaptionVerifier;
 use std::sync::{Arc, OnceLock};
+use tessera_engine::ideogram46::{Config, IN_CHANNELS, MAX_ADALN_STEPS, REF_CHANNELS};
+use tessera_engine::vae::TAPS;
 use tessera_tasks::Error;
 use tessera_tasks::api::{ImageRequest, InvalidRequest};
 use tessera_tasks::vision::image_size;
@@ -33,6 +37,9 @@ pub(crate) struct Rules {
     magic_failure: Arc<OnceLock<&'static str>>,
     pub(crate) tokenizer: Arc<Hf>,
     pub(super) local: Option<Arc<LocalContext>>,
+    hidden: usize,
+    layers: usize,
+    text_width: usize,
     specials: Vec<String>,
 }
 
@@ -54,8 +61,21 @@ impl Rules {
             magic_failure,
             tokenizer,
             local: None,
+            hidden: 4608,
+            layers: 34,
+            text_width: 0,
             specials,
         }
+    }
+
+    pub(super) fn dimensions(&mut self, config: &Config, offload: bool) {
+        self.hidden = config.hidden as usize;
+        self.layers = config.layers as usize;
+        self.text_width = if offload {
+            config.llm_features_dim as usize
+        } else {
+            0
+        };
     }
 
     pub(crate) fn magic(&self) -> Result<(), &'static str> {
@@ -88,7 +108,7 @@ pub(crate) struct Plan {
     /// Planned work, in [`units`].
     pub(crate) units: f64,
     pub(super) grids: Vec<Vec<(usize, usize)>>,
-    pub(super) bytes: u64,
+    pub(super) bytes: Memory,
     pub(super) only: bool,
     pub(super) strict_mask: bool,
 }
@@ -129,6 +149,45 @@ impl Plan {
     /// The size of every output image.
     pub(crate) fn out(&self) -> (usize, usize) {
         self.exact_out.unwrap_or(self.size)
+    }
+
+    /// Peak host buffers on a cold image worker.
+    fn worker_bytes(&self, rules: &Rules, text: usize, refs: usize, largest: u64, n: usize) -> u64 {
+        let float = size_of::<f32>() as u64;
+        let pixels = (self.size.0 * self.size.1) as u64;
+        let rows = pixels / PIXELS_PER_OUTPUT_TOKEN.pow(2) as u64;
+        let guided = self.guidance != 0.;
+        let refs = if guided { refs } else { 0 };
+        let text = if guided { text } else { 0 };
+        let neg = self.negative_ids.as_ref().map_or(0, Vec::len);
+        let padded = |rows: usize| rows.next_multiple_of(COND_BUCKET) as u64;
+        let (pos, neg_rows) = (padded(text + refs), padded(neg));
+        let width = rules.hidden as u64 * float;
+        let packed = refs as u64 * REF_CHANNELS * float;
+        // Text features, both projections and their padded copies.
+        let features = (text + neg) as u64 * rules.text_width as u64 * float;
+        let conditions = (pos + neg_rows) * width;
+        let project = features + packed + conditions + pos.max(neg_rows) * width;
+        let metadata =
+            (pos + neg_rows + rows * u64::from(pos > 0) + rows * u64::from(neg_rows > 0))
+                * 5
+                * size_of::<u32>() as u64;
+        let latent = rows * IN_CHANNELS * float;
+        let chunk = MAX_ADALN_STEPS.min(self.steps as u64);
+        // AdaLN readback and repacked layers coexist.
+        let mods = width * (4 * rules.layers as u64 + 1) * chunk * 2;
+        let step = metadata + conditions + mods + latent * 3;
+        // Largest lazy neighbour table and F32 image.
+        let table = TAPS * size_of::<u32>() as u64;
+        let encode = if guided {
+            largest * (table + 3 * float) + packed
+        } else {
+            0
+        };
+        let batch = if rules.text_width > 0 { n as u64 } else { 1 };
+        let decode =
+            (conditions + metadata + pixels * table).saturating_add(latent.saturating_mul(batch));
+        project.max(step).max(encode).max(decode)
     }
 }
 
@@ -294,7 +353,7 @@ fn sampler(req: &ImageRequest, o: &IdeogramOptions, size: (usize, usize)) -> Res
         verify: req.verify_caption.unwrap_or(o.verify_caption),
         units: 0.0,
         grids: Vec::new(),
-        bytes: 0,
+        bytes: Memory::default(),
         only: false,
         strict_mask: req.mask_mode == tessera_tasks::api::MaskMode::Strict,
     })
@@ -375,14 +434,15 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
     let verify = req.verify_caption.unwrap_or(rules.opts.verify_caption);
     let marks = usize::from(req.mask.is_some()) + usize::from(req.change_reference.is_some());
     let mut firsts = Vec::with_capacity(all.len());
-    let mut source_bytes = 0u64;
+    let mut memory = Memory::default();
     let mut ref_sizes = Vec::with_capacity(all.len());
     for &(_, refs) in &all {
         let mut sizes = Vec::with_capacity(refs.len());
         for (i, bytes) in refs.iter().enumerate() {
-            source_bytes = source_bytes.saturating_add(bytes.len() as u64);
-            let size = image_size(bytes);
-            sizes.push(size.map_err(|e| invalid(format!("reference image {i}: {e}")))?);
+            let size =
+                image_size(bytes).map_err(|e| invalid(format!("reference image {i}: {e}")))?;
+            memory.decode = memory.decode.max(decode_bytes(size));
+            sizes.push(size);
         }
         check_references(&sizes).map_err(|e| invalid(e.to_string()))?;
         firsts.push(sizes.first().copied());
@@ -395,10 +455,11 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
     ] {
         if let Some(bytes) = bytes {
             let (x, y) = image_size(bytes).map_err(|e| invalid(format!("{name}: {e}")))?;
+            memory.decode = memory.decode.max(decode_bytes((x, y)));
             if name == "mask" {
                 mask_size = Some((x, y));
+                memory.inputs += (x * y) as u64;
             }
-            source_bytes = source_bytes.saturating_add((x * y * 8) as u64);
         }
     }
     let o = &rules.opts;
@@ -423,16 +484,6 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
                 }
                 return Err(invalid(e.to_string()));
             }
-        }
-    }
-    if use_magic && let Some(local) = &rules.local {
-        let mut visual = ref_sizes
-            .iter()
-            .map(|sizes| local.visual_bytes(sizes))
-            .collect::<Result<Vec<_>, _>>()?;
-        visual.sort_unstable_by(|a, b| b.cmp(a));
-        for bytes in visual.into_iter().take(o.magic_slots) {
-            source_bytes = source_bytes.saturating_add(bytes);
         }
     }
     let mut plan = sampler(req, o, (w, h))?;
@@ -469,7 +520,12 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
         check_prompt(rules, "negative_prompt", prompt, (false, false, false))?;
         plan.negative_ids = Some(prompt_ids(&rules.tokenizer, prompt, false)?);
     }
-    for (k, (&(prompt, _), sizes)) in all.iter().zip(&ref_sizes).enumerate() {
+    let snapback = req.snapback.unwrap_or(o.snapback);
+    let restores =
+        |f: &Option<(usize, usize)>| snapback && f.is_some_and(|f| req.size.is_none() || f == out);
+    plan.restores = firsts.iter().map(restores).collect();
+    let mut visual = Vec::new();
+    for (k, (&(prompt, raw), sizes)) in all.iter().zip(&ref_sizes).enumerate() {
         let has_refs = !sizes.is_empty();
         let text = check_prompt(
             rules,
@@ -482,19 +538,49 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
             .iter()
             .map(|(x, y)| x * y / PIXELS_PER_REF_TOKEN.pow(2))
             .sum::<usize>();
-        let rgb = if only {
-            sizes.iter().map(|(x, y)| x * y).max().unwrap_or(0)
-        } else {
-            refs * PIXELS_PER_REF_TOKEN.pow(2)
-        };
-        source_bytes = source_bytes.saturating_add((rgb * 3) as u64);
-        plan.units += plan.work(text, refs) * n as f64;
+        memory.inputs += prompt.len() as u64;
+        if use_magic {
+            let mut images = 0;
+            let mut thumbnails = 0;
+            for (&(w, h), bytes) in sizes.iter().zip(raw) {
+                let thumb = thumbnail_size(w, h, REFERENCE_MAX_SIDE_PX);
+                let (x, y) = thumb.unwrap_or((w, h));
+                let pixels = (x * y) as u64;
+                let jpeg = thumb.is_some()
+                    || matches!(o.magic_mode, super::pipeline::MagicMode::Hosted { .. });
+                images += if jpeg { pixels * 3 } else { bytes.len() as u64 };
+                thumbnails += pixels;
+            }
+            memory.inputs += images;
+            // Local image copies or remote base64 JSON buffers.
+            visual.push(match &rules.local {
+                Some(local) => local.visual_bytes(sizes)? + images,
+                None => thumbnails * 4 * 3,
+            });
+        }
+        let largest = grids.iter().map(|(x, y)| (x * y) as u64).max().unwrap_or(0);
+        if o.hive.visual.is_some() {
+            // Input PNG and multipart body may outlive decoding.
+            let screen = if only {
+                sizes.iter().map(|(x, y)| (x * y) as u64).max().unwrap_or(0) * 9
+            } else if plan.restores[k] {
+                largest.max((out.0 * out.1) as u64) * 6
+            } else {
+                largest * 6
+            };
+            memory.screen = memory.screen.max(screen);
+        }
+        if !only {
+            memory.inputs += (refs * PIXELS_PER_REF_TOKEN.pow(2) * 3) as u64;
+            memory.worker = memory
+                .worker
+                .max(plan.worker_bytes(rules, text, refs, largest, n));
+            plan.units += plan.work(text, refs) * n as f64;
+        }
         plan.grids.push(grids);
     }
-    let snapback = req.snapback.unwrap_or(o.snapback);
-    let restores =
-        |f: &Option<(usize, usize)>| snapback && f.is_some_and(|f| req.size.is_none() || f == out);
-    plan.restores = firsts.iter().map(restores).collect();
+    visual.sort_unstable_by(|a, b| b.cmp(a));
+    memory.magic = visual.into_iter().take(o.magic_slots).sum();
     if marks > 0 && all.len() > 1 {
         return Err(invalid("mask and change_reference take one prompt".into()));
     }
@@ -506,17 +592,47 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
     }
     if only {
         plan.restores.fill(false);
-        plan.bytes = source_bytes;
-        plan.units = 0.;
+        plan.bytes = memory;
         return Ok(plan);
     }
-    // Retained RGB, mask, RGBA outputs, PNG and JSON copies.
     let pixels = (out.0 * out.1) as u64;
-    let retained = plan.restores.iter().filter(|&&b| b).count() as u64 * 3;
-    let copies = (n as u64)
-        .saturating_mul(all.len() as u64)
-        .saturating_mul(16);
-    plan.bytes =
-        source_bytes.saturating_add(pixels.saturating_mul(copies.saturating_add(retained)));
+    let generated = (w * h) as u64;
+    for (restore, grids) in plan.restores.iter().zip(&plan.grids) {
+        if *restore {
+            if grids.first() != Some(&out) {
+                memory.inputs += pixels * 3;
+            }
+            if plan.strict_mask {
+                memory.inputs += pixels;
+            } else if plan.fitted {
+                memory.inputs += generated * 3;
+            }
+        }
+    }
+    if req.change_reference.is_some() {
+        memory.inputs += 3 * if plan.fitted { generated } else { pixels };
+    }
+    if plan.restores.contains(&true) && !plan.strict_mask {
+        // RGB copies, change map, distance and shade indices.
+        let channels = 6 + 1 + size_of::<f32>() + 3 * size_of::<usize>();
+        let finish = pixels * channels as u64;
+        memory.worker = if n > 1 {
+            memory.worker.saturating_add(finish)
+        } else {
+            memory.worker.max(finish)
+        };
+    }
+    // RGBA, then three copies of the base64 PNG.
+    let pictures = pixels
+        .saturating_mul(n as u64)
+        .saturating_mul(all.len() as u64);
+    memory.rgba = pictures.saturating_mul(4);
+    memory.wire = pictures.saturating_mul(if plan.strict_mask { 16 } else { 12 });
+    plan.bytes = memory;
     Ok(plan)
+}
+
+/// RGBA16 and its rotated copy can coexist.
+fn decode_bytes((w, h): (usize, usize)) -> u64 {
+    (w * h) as u64 * size_of::<[u16; 4]>() as u64 * 2
 }

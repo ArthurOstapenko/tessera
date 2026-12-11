@@ -6,10 +6,117 @@ use crate::ideogram::request::caption_ids;
 use crate::ideogram::schedule::{LogitNormalSchedule, PIXELS_PER_OUTPUT_TOKEN};
 use crate::ideogram::step::{StepConds, compute_adaln_mods, pack_step_meta, run_step};
 use tessera_engine::ideogram46::IN_CHANNELS;
-use tessera_engine::{Input, Tensor};
+use tessera_engine::progress::Progress;
+use tessera_engine::{Engine, Graph, Input, Model, Tensor};
 use tessera_tasks::Error;
 
+/// Shape-only inputs at the graph's upper bounds.
+pub(in crate::ideogram) fn plan_max(model: &mut Model, graph: &Graph) -> Result<(), Error> {
+    let bound = |name| {
+        graph
+            .dims
+            .iter()
+            .find(|d| d.name == name)
+            .map(|d| d.size.max())
+    };
+    let mut inputs = Vec::new();
+    for port in &graph.entries[0].inputs {
+        let mut shape = Vec::new();
+        for axis in &port.ty.shape.0 {
+            let n = axis
+                .value(&graph.dims, &bound)
+                .ok_or("unresolved Ideogram input dimension")?;
+            shape.push(n as usize);
+        }
+        inputs.push(Tensor::from_bytes(shape, port.ty.dtype, &[]));
+    }
+    Ok(model.plan_for(&inputs)?)
+}
+
+pub(super) struct Probes {
+    _magic: Option<(Engine, Model)>,
+    stages: Vec<Model>,
+}
+
 impl Ideogram46 {
+    /// Keep resident runners together when measuring peak memory.
+    pub(super) fn plan_stages(&self, progress: &Progress) -> Result<Box<Probes>, Error> {
+        let magic = match &self.rules.local {
+            Some(context) => Some(crate::ideogram::magic::local::plan(
+                &self.dir,
+                &self.opts,
+                &self.overrides.under("text_encoder"),
+                &self.settings,
+                progress,
+                context.clone(),
+            )?),
+            None => None,
+        };
+        let mut probes = Box::new(Probes {
+            _magic: magic.filter(|_| !self.offload || self.keep_magic),
+            stages: Vec::new(),
+        });
+        let mut keep = |model| {
+            if !self.offload {
+                probes.stages.push(model);
+            }
+        };
+        let mut text = self.open_text_encoder(progress)?;
+        plan_max(&mut text, &self.weights.text.graph)?;
+        keep(text);
+        let (mut cond, mut adaln, mut step, _, _) = self.open_transformer(progress)?;
+        let dit = &self.weights.dit;
+        plan_max(&mut cond, &dit.cond.graph)?;
+        plan_max(&mut adaln, &dit.adaln.graph)?;
+        for variant in 0..=usize::from(self.late_steps() > 0) {
+            step.use_variant(variant);
+            plan_max(&mut step, &dit.step.graph)?;
+        }
+        for model in [cond, adaln, step] {
+            keep(model);
+        }
+        keep(self.plan_vae(true)?);
+        keep(self.plan_vae(false)?);
+        Ok(probes)
+    }
+
+    fn plan_vae(&self, encode: bool) -> Result<Model, Error> {
+        use super::{AE_SCALE_FACTOR, MAX_REF_TOKENS};
+        use crate::ideogram::schedule::{PIXELS_PER_REF_TOKEN, snap_reference_size};
+        use tessera_engine::form::BF16_FORM;
+        use tessera_engine::vae::{Config, PatchOrder, encode_program, program};
+        use tessera_engine::{Compute, PathSeg, Pins, Recipe};
+        const FILE: &str = "vae/config.json";
+        let config = self.overrides.read(FILE, Some(&self.dir.join(FILE)), |k| {
+            if encode {
+                let limit = MAX_REF_TOKENS.isqrt() * PIXELS_PER_REF_TOKEN;
+                let side = snap_reference_size(limit, limit).0 / AE_SCALE_FACTOR;
+                Config::read_encode(k, [side as u64; 2], 1)
+            } else {
+                let side = self.opts.largest / PIXELS_PER_OUTPUT_TOKEN;
+                Config::read_rect(k, [side as u64; 2], PatchOrder::SpatialFirst, 1)
+            }
+        })?;
+        let graph = if encode {
+            encode_program(&config)
+        } else {
+            program(&config)
+        };
+        let mut pins = Pins::default().activations(BF16_FORM);
+        for w in &graph.weights {
+            if w.ty.shape.0.len() >= 2 {
+                pins = pins.pin(&PathSeg::dotted(&w.path), BF16_FORM);
+            }
+        }
+        let recipe = Recipe {
+            pins,
+            compute: Compute::Bf16,
+            shape: self.opts.shape.clone(),
+            ..Recipe::default()
+        };
+        Ok(Model::open(graph, &recipe, &self.settings)?)
+    }
+
     /// Plans and decodes the largest size, then runs the default.
     pub(super) fn warm(&mut self) -> Result<(), Error> {
         // Offload drops models per request. Hooks would see the step.
@@ -52,7 +159,7 @@ impl Ideogram46 {
         if late {
             step_m.use_variant(1);
             let z = Tensor::f32(vec![grid * grid, IN_CHANNELS as usize], zeros(grid));
-            run_step(step_m, &cond, &z, Input::Host(&mods))?;
+            run_step(step_m, &cond, &z, Input::Host(&mods), None)?;
         }
         // The largest decoder first: the default one stays newest.
         if most > side {

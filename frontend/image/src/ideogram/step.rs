@@ -4,7 +4,7 @@ use crate::ideogram::schedule::{MAX_TEXT_TOKENS, image_position_ids, reference_p
 use crate::snapback::GrayMask;
 use std::sync::Arc;
 use tessera_engine::ideogram46::{MAX_ADALN_STEPS, REF_CHANNELS, sinusoidal};
-use tessera_engine::{Bf16, Input, Model, Resident, Tensor};
+use tessera_engine::{Bf16, Handoff, Input, Model, Resident, Tensor};
 use tessera_tasks::Error;
 use tessera_tasks::api::{Image, InvalidRequest};
 use tessera_tasks::vision::RgbImage;
@@ -47,6 +47,16 @@ pub(super) fn text_inputs(ids: &[u32]) -> [Tensor; 3] {
 /// Padded conditioning rows, their bucket and pad, and the indicator.
 pub(super) type Projected = (usize, usize, Tensor, Tensor);
 
+fn reference_tensor(ref_latents: Vec<f32>, num_ref: usize) -> Tensor {
+    match num_ref {
+        0 => Tensor::f32(
+            vec![1, REF_CHANNELS as usize],
+            vec![0.0; REF_CHANNELS as usize],
+        ),
+        n => Tensor::f32(vec![n, REF_CHANNELS as usize], ref_latents),
+    }
+}
+
 /// Projects text rows and the references into padded rows.
 pub(super) fn project_cond(
     cond_m: &mut Model,
@@ -54,13 +64,7 @@ pub(super) fn project_cond(
     (ref_latents, num_ref): (Vec<f32>, usize),
     hidden: usize,
 ) -> Result<Projected, Error> {
-    let ref_buf = match num_ref {
-        0 => Tensor::f32(
-            vec![1, REF_CHANNELS as usize],
-            vec![0.0; REF_CHANNELS as usize],
-        ),
-        n => Tensor::f32(vec![n, REF_CHANNELS as usize], ref_latents),
-    };
+    let ref_buf = reference_tensor(ref_latents, num_ref);
     let ids = Tensor::u32(vec![2], vec![0, 1]);
     let outs = cond_m.run_inputs(&[text, Input::Host(&ref_buf), Input::Host(&ids)])?;
     let text_h = outs[0].floats()?;
@@ -220,16 +224,65 @@ pub(super) fn pack_step_meta(
 
 /// One prompt's step inputs, resident for a whole request.
 pub(super) struct StepConds {
-    cond_h: Resident,
+    cond_h: Features,
     img_ind: Resident,
     positions: Resident,
     bounds: Resident,
 }
 
+enum Features {
+    Host(Resident),
+    Projected {
+        text: usize,
+        refs: usize,
+        pad: usize,
+    },
+}
+
 impl StepConds {
+    /// Keep reference projections in the conditioning model.
+    pub(super) fn project(
+        model: &mut Model,
+        text: (&Handoff<'_>, usize),
+        refs: (Vec<f32>, usize),
+        hidden: usize,
+        grids: &[(usize, usize)],
+        grid: (usize, usize),
+    ) -> Result<Self, Error> {
+        let (features, text) = text;
+        let (values, refs) = refs;
+        let buf = reference_tensor(values, refs);
+        let ids = Tensor::u32(vec![2], vec![0, 1]);
+        model.launch(&[
+            Input::Handoff(features),
+            Input::Host(&buf),
+            Input::Host(&ids),
+        ])?;
+        let indicator = model.handoff(2, hidden)?.to_host()?;
+        let bucket = (text + refs).next_multiple_of(COND_BUCKET);
+        let pad = bucket - text - refs;
+        let (positions, bounds) = pack_step_meta(pad, text, grids, bucket, grid.0, grid.1);
+        Ok(Self {
+            cond_h: Features::Projected { text, refs, pad },
+            img_ind: Resident::new(indicator),
+            positions: Resident::new(positions),
+            bounds: Resident::new(bounds),
+        })
+    }
+
+    pub(super) fn held<'a>(&self, model: Option<&'a Model>) -> Result<Option<Handoff<'a>>, Error> {
+        match self.cond_h {
+            Features::Host(_) => Ok(None),
+            Features::Projected { text, refs, pad } => {
+                let m = model.ok_or("no reference projection")?;
+                Ok(Some(m.handoff(0, text)?.stack(m.handoff(1, refs)?, pad)?))
+            }
+        }
+    }
+
     pub(super) fn new(cond_h: Tensor, img_ind: Tensor, meta: (Tensor, Tensor)) -> Self {
         Self {
-            cond_h: Resident::new(cond_h),
+            cond_h: Features::Host(Resident::new(cond_h)),
             img_ind: Resident::new(img_ind),
             positions: Resident::new(meta.0),
             bounds: Resident::new(meta.1),
@@ -243,8 +296,9 @@ pub(super) fn run_step(
     conds: &StepConds,
     z: &Tensor,
     mod_all: Input<'_>,
+    held: Option<&Handoff<'_>>,
 ) -> Result<Tensor, Error> {
-    let inputs = step_inputs(conds, Input::Host(z), mod_all);
+    let inputs = step_inputs(conds, Input::Host(z), mod_all, held)?;
     Ok(step_m.run_inputs(&inputs)?.swap_remove(0))
 }
 
@@ -252,15 +306,20 @@ pub(super) fn step_inputs<'a>(
     conds: &'a StepConds,
     z: Input<'a>,
     mod_all: Input<'a>,
-) -> [Input<'a>; 6] {
-    [
-        Input::Resident(&conds.cond_h),
+    held: Option<&'a Handoff<'a>>,
+) -> Result<[Input<'a>; 6], Error> {
+    let features = match &conds.cond_h {
+        Features::Host(r) => Input::Resident(r),
+        Features::Projected { .. } => Input::Handoff(held.ok_or("no conditioning handoff")?),
+    };
+    Ok([
+        features,
         z,
         Input::Resident(&conds.img_ind),
         mod_all,
         Input::Resident(&conds.positions),
         Input::Resident(&conds.bounds),
-    ]
+    ])
 }
 
 /// 255 where `alpha` is 0, if any pixel is translucent.
@@ -337,6 +396,20 @@ pub(super) fn decode_gray_mask(
 fn pillow_luma(px: [u8; 3]) -> u8 {
     let [r, g, b] = px.map(u32::from);
     ((r * 19_595 + g * 38_470 + b * 7_471 + 0x8000) >> 16) as u8
+}
+
+/// Keeps the original alpha plane for strict compositing.
+pub(super) fn decode_source(bytes: &[u8], alpha: &mut Option<Vec<u8>>) -> Result<RgbImage, Error> {
+    let image = tessera_tasks::vision::load_image(bytes)?;
+    if image.color().has_alpha() {
+        *alpha = Some(image.to_rgba8().pixels().map(|p| p[3]).collect());
+    }
+    let rgb = image.into_rgb8();
+    Ok(RgbImage {
+        width: rgb.width() as usize,
+        height: rgb.height() as usize,
+        pixels: rgb.into_raw(),
+    })
 }
 
 /// Converts an RGB image into an opaque RGBA output [`Image`].

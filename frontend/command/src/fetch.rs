@@ -1,6 +1,6 @@
 //! `fetch`: download a recipe and its weights.
 
-use crate::source::{Source, Stop};
+use crate::source::Source;
 use std::path::PathBuf;
 use tessera_tasks::Error;
 use tessera_tasks::task::{Run, Shown, Sink, Task};
@@ -15,20 +15,15 @@ impl Run<Source> for Fetch {
         let mut paths: Vec<(String, PathBuf)> = Vec::new();
         if let Some(recipe) = &source.recipe {
             paths.push(("recipe".into(), recipe.dir.clone()));
+        }
+        let weights = source.weights(source.recipe.as_ref(), None)?;
+        paths.push(("weights".into(), weights));
+        if let Some(recipe) = &source.recipe {
             let (cache, token) = (source.cache.as_deref(), source.token.as_deref());
             let progress = &source.progress;
-            let weights = match source.override_weights() {
-                Some(dir) => dir,
-                None => recipe.weights(cache, token, progress)?,
-            };
-            paths.push(("weights".into(), weights));
             for (flag, dir) in recipe.extras(cache, token, progress)? {
                 paths.push((flag.trim_start_matches('-').into(), dir));
             }
-        } else if let Some(dir) = &source.fetched {
-            paths.push(("weights".into(), dir.clone()));
-        } else {
-            return Err(Stop::Usage.into());
         }
         if !sink.show(Shown::Paths(&paths)) {
             for (key, dir) in &paths {

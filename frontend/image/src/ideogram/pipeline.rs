@@ -41,9 +41,12 @@ use tessera_tasks::{Error, Worker};
 use tessera_tokenize::hf::Hf;
 
 mod expand;
+use expand::update_work;
 mod refs;
 mod sample;
-mod warm;
+pub(super) mod warm;
+#[cfg(test)]
+mod warm_test;
 
 type RefEncoded = (Vec<f32>, Vec<(usize, usize)>);
 
@@ -171,6 +174,8 @@ pub struct Ideogram46 {
     offload: bool,
     /// Whether offload leaves Magic Prompt open between requests.
     keep_magic: bool,
+    /// Resident plans kept for other models in the same load.
+    probes: Option<Box<warm::Probes>>,
     pub hook: Option<Box<dyn Hook>>,
     /// The running job's client: the job stops once it leaves.
     client: Option<Peer>,
@@ -328,6 +333,9 @@ impl Ideogram46 {
             return Err("--magic-prompt-slots needs a nonzero u32 slot count".into());
         }
         fetch_adapter(&dir, &opts.magic_mode, &settings, progress)?;
+        if opts.magic_mode == MagicMode::Local && !has_adapter(&dir) {
+            return Err(format!("missing Magic Prompt adapter under {}", dir.display()).into());
+        }
         let tokenizer = Arc::new(Hf::open(&dir.join("tokenizer/tokenizer.json"))?);
         let max_cond = MAX_TEXT_TOKENS + MAX_REF_TOKENS;
 
@@ -415,6 +423,7 @@ impl Ideogram46 {
             _ => Ok(()),
         };
         let mut rules = Rules::new(opts.clone(), max_img, magic, tokenizer);
+        rules.dimensions(&weights.dit.config, offload);
         rules.local = local;
         let mut pipe = Self {
             dir,
@@ -444,10 +453,13 @@ impl Ideogram46 {
             magic: Default::default(),
             offload,
             keep_magic,
+            probes: None,
             hook,
             client: None,
         };
-        if !offload {
+        if dry {
+            pipe.probes = Some(pipe.plan_stages(progress)?);
+        } else if !offload {
             pipe.text_encoder = Some(pipe.open_text_encoder(progress)?);
             if pipe.rules.magic().is_ok() {
                 pipe.magic.set(pipe.open_magic(progress)?);
@@ -671,7 +683,7 @@ pub fn spawn(
     opts.hive.warn_missing(&progress);
     let worker = Worker::spawn(move || {
         let mut pipe = Ideogram46::open(dir, settings, overrides, opts, &progress)?;
-        if pipe.opts.warm {
+        if pipe.opts.warm && !sizer::counting() {
             pipe.warm()?;
         }
         progress.note("ideogram-4.6 loaded");
@@ -855,11 +867,18 @@ impl Ideogram46Worker {
             &self.rules.opts.hive,
             &self.rules.opts.magic_mode,
         )?;
+        ticket.prepared();
         let mut waited = Duration::ZERO;
         if job.plan.use_magic
             && let Some(shared) = &self.shared
         {
-            waited = shared.prepare(&self.rules, &mut job, client.as_ref(), &ticket)?;
+            waited = shared.prepare(
+                &self.rules,
+                &mut job,
+                client.as_ref(),
+                &ticket,
+                &self.worker,
+            )?;
         }
         Ok(Queued {
             job,

@@ -18,6 +18,24 @@ fn latent_shape(plan: &Plan, req: &ImageRequest) -> Result<[usize; 3], Error> {
     Ok([batch, rows, channels])
 }
 
+fn checked_latents(t: &Tensor, shape: [usize; 3]) -> Result<&[f32], Error> {
+    let len = shape.into_iter().try_fold(1usize, usize::checked_mul);
+    if shape[0] == 0
+        || t.shape != shape
+        || t.view().shape() != shape
+        || len != Some(t.len())
+        || !t.filled()
+        || t.floats().is_err()
+    {
+        return Err(InvalidRequest(format!("expected F32 latents with shape {shape:?}")).into());
+    }
+    let values = t.floats()?;
+    if values.iter().any(|v| !v.is_finite()) {
+        return Err(InvalidRequest("latents must be finite".into()).into());
+    }
+    Ok(values)
+}
+
 impl Ideogram46 {
     /// Generates pictures using optional packed F32 noise [batch, rows, 128].
     pub fn generate_images(
@@ -68,24 +86,20 @@ impl Ideogram46 {
         let grid = (plan.size.1 / p, plan.size.0 / p);
         let rows = grid.0 * grid.1;
         let channels = IN_CHANNELS as usize;
-        let [n, r, c] = *latents.shape.as_slice() else {
-            return Err(InvalidRequest("expected [batch,rows,channels] latents".into()).into());
-        };
-        if n == 0 || (r, c) != (rows, channels) || !latents.filled() || latents.floats().is_err() {
-            return Err(
-                InvalidRequest(format!("expected F32 latents [batch,{rows},{channels}]")).into(),
-            );
+        let n = latents.shape.first().copied().unwrap_or(0);
+        let values = checked_latents(latents, [n, rows, channels])?;
+        let decoded = self.decode_batch(values, grid, n);
+        if self.offload {
+            self.vae.clear_half(Half::Decoder);
         }
-        let values = latents.floats()?;
-        finite(values, "decoder input")?;
+        decoded
+    }
+
+    fn decode_batch(&mut self, values: &[f32], grid: Grid, n: usize) -> Result<Vec<Image>, Error> {
         let mut images = Vec::new();
         images.try_reserve_exact(n)?;
-        for z in values.chunks_exact(rows * channels) {
-            let decoded = self.vae_decode(grid, z);
-            if self.offload {
-                self.vae.clear_half(Half::Decoder);
-            }
-            let rgb = decoded?;
+        for z in values.chunks_exact(values.len() / n) {
+            let rgb = self.vae_decode(grid, z)?;
             crate::ideogram::safety::screen_image(
                 &self.opts.hive,
                 ("output image", "output"),
@@ -108,15 +122,7 @@ impl Ideogram46 {
         }
         let shape = latent_shape(&plan, req)?;
         if let Some(z) = initial {
-            if z.shape != shape || !z.filled() || z.floats().is_err() {
-                return Err(InvalidRequest(format!(
-                    "initial latents must be F32 with shape {shape:?}"
-                ))
-                .into());
-            }
-            if z.floats()?.iter().any(|v| !v.is_finite()) {
-                return Err(InvalidRequest("initial latents must be finite".into()).into());
-            }
+            checked_latents(z, shape)?;
         }
         let job = Job::prepare(req, plan, &self.opts.hive, &self.opts.magic_mode)?;
         Ok((job, shape))
@@ -201,24 +207,18 @@ impl Ideogram46 {
         }
         let written: Vec<_> = captions.iter().map(|&(c, _, magic)| (c, magic)).collect();
         self.verify_captions(&written, plan.verify)?;
-        let ids = caption_ids(&self.rules.tokenizer, &captions)?;
+        let ids = match job.tokens.take() {
+            Some(ids) => ids,
+            None => {
+                let ids = caption_ids(&self.rules.tokenizer, &captions)?;
+                if let Some(t) = ticket {
+                    t.expanded();
+                    update_work(t, job, &ids);
+                }
+                ids
+            }
+        };
         let n = job.n;
-        if let Some(t) = ticket {
-            let per_image: f64 = ids
-                .iter()
-                .zip(&plan.grids)
-                .map(|(text, grids)| {
-                    let refs = grids
-                        .iter()
-                        .map(|(x, y)| {
-                            x * y / crate::ideogram::schedule::PIXELS_PER_REF_TOKEN.pow(2)
-                        })
-                        .sum();
-                    plan.work(text.len(), refs)
-                })
-                .sum();
-            t.projected(per_image * n as f64);
-        }
         let mut painted = Vec::new();
         if latent_output.is_none() {
             painted.try_reserve_exact(n * job.pieces.len())?;
@@ -313,14 +313,30 @@ impl Ideogram46 {
                     .map(|(ids, u)| inputs(u, ids.len(), &[], grid)),
             )
         } else {
-            let c = if ref_grids.is_empty() {
-                self.text_cond(token_ids, grid)?
-            } else {
-                inputs(self.condition(token_ids, refs)?, num_text, &ref_grids, grid)
-            };
+            // The positive reference projection must remain the last launch.
             let u = negative_ids
                 .map(|ids| self.text_cond(ids, grid))
                 .transpose()?;
+            let c = if ref_grids.is_empty() {
+                self.text_cond(token_ids, grid)?
+            } else {
+                let te = self
+                    .text_encoder
+                    .as_mut()
+                    .ok_or("ideogram: no text encoder")?;
+                let inputs = text_inputs(token_ids);
+                te.launch(&inputs.each_ref().map(Input::Host))?;
+                let text = te.handoff(0, num_text)?;
+                let cond = self.cond_model.as_mut().ok_or("ideogram: no transformer")?;
+                Rc::new(StepConds::project(
+                    cond,
+                    (&text, num_text),
+                    refs,
+                    self.hidden,
+                    &ref_grids,
+                    grid,
+                )?)
+            };
             (c, u)
         };
         Ok(Denoise {
@@ -470,6 +486,7 @@ impl Ideogram46 {
             let open = |graph| Model::open(graph, &recipe, &self.settings);
             self.integration = Some([open(scale)?, open(add.clone())?, open(add)?]);
         }
+        let held = d.cond.held(self.cond_model.as_ref())?;
         for idx in 0..steps {
             self.wanted()?;
             let first = idx / chunk * chunk;
@@ -521,7 +538,8 @@ impl Ideogram46 {
                     Some(read.handoff(0, img_rows)?)
                 };
                 let current = prior.as_ref().map_or(Input::Host(&z), Input::Handoff);
-                let inputs = crate::ideogram::step::step_inputs(&d.cond, current, mod_all);
+                let inputs =
+                    crate::ideogram::step::step_inputs(&d.cond, current, mod_all, held.as_ref())?;
                 step_m.launch(&inputs)?;
                 let velocity = step_m.handoff(0, img_rows)?;
                 let dt = Tensor::f32(
@@ -540,10 +558,10 @@ impl Ideogram46 {
                 }
                 continue;
             }
-            let pos_v = run_step(step_m, &d.cond, &z, mod_all)?;
+            let pos_v = run_step(step_m, &d.cond, &z, mod_all, held.as_ref())?;
             let mut v = match &d.uncond {
                 Some(uncond) => {
-                    let mut base = run_step(step_m, uncond, &z, mod_all)?;
+                    let mut base = run_step(step_m, uncond, &z, mod_all, None)?;
                     for (b, p) in base
                         .view_mut()
                         .as_f32_mut()?

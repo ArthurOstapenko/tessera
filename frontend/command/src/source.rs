@@ -270,24 +270,16 @@ pub(crate) fn peers_count(flags: &[String]) -> Option<u32> {
 /// Opens the raw recipe and explicit `--profile` name.
 pub(crate) fn open_recipe(origin: &Origin) -> Result<(Option<Recipe>, Option<String>), Stop> {
     let cache = tessera_frontend_settings::read().recipes;
-    let side = match origin {
-        Origin::Paired(r, _) => Some(r.as_ref()),
-        Origin::Profiled(_, _)
-        | Origin::Recipe(_)
-        | Origin::Builtin(_)
-        | Origin::Catalog(_)
-        | Origin::Kindling(_) => Some(origin),
-        Origin::Model(_) | Origin::Hub(_) => None,
-    };
-    open_recipe_side(side, cache.as_deref())
+    open_recipe_side(origin, cache.as_deref())
 }
 
 fn open_recipe_side(
-    side: Option<&Origin>,
+    origin: &Origin,
     cache: Option<&Path>,
 ) -> Result<(Option<Recipe>, Option<String>), Stop> {
-    let Some(side) = side else {
-        return Ok((None, None));
+    let side = match origin {
+        Origin::Paired(recipe, _) => recipe.as_ref(),
+        other => other,
     };
     let (inner, profile) = unwrap_profile(side);
     let recipe = match inner {
@@ -307,8 +299,7 @@ pub struct Source {
     pub profile: Option<String>,
     pub cache: Option<PathBuf>,
     pub token: Option<String>,
-    /// The snapshot directory, for a Hugging Face origin.
-    pub fetched: Option<PathBuf>,
+    manifest: Option<String>,
     dump_sites: Option<PathBuf>,
     /// Where downloads and the model load report.
     pub progress: Progress,
@@ -322,7 +313,7 @@ impl Source {
         Self::open_as(origin, progress, (Files::Whole, None))
     }
 
-    /// As `open`, fetching `files` of remote weights for `manifest`.
+    /// As `open`, selecting `files` of remote weights for `manifest`.
     pub fn open_as(
         origin: Option<Origin>,
         progress: Progress,
@@ -331,16 +322,7 @@ impl Source {
         let origin = origin.ok_or(Stop::Usage)?;
         let settings = tessera_frontend_settings::read();
         let (cache, token, dump_sites) = (settings.recipes, settings.hf_token, settings.dump_sites);
-        let (recipe_side, model_side) = match &origin {
-            Origin::Paired(r, m) => (Some(r.as_ref()), Some(m.as_ref())),
-            Origin::Profiled(_, _)
-            | Origin::Recipe(_)
-            | Origin::Builtin(_)
-            | Origin::Catalog(_)
-            | Origin::Kindling(_) => (Some(&origin), None),
-            Origin::Model(_) | Origin::Hub(_) => (None, Some(&origin)),
-        };
-        let (raw_recipe, profile) = open_recipe_side(recipe_side, cache.as_deref())?;
+        let (raw_recipe, profile) = open_recipe_side(&origin, cache.as_deref())?;
         let recipe = match (raw_recipe, profile.as_deref()) {
             (Some(r), Some(p)) => Some(r.apply_profile(p)?),
             (r, _) => r,
@@ -351,26 +333,14 @@ impl Source {
                 .and_then(|r| r.serve.get("manifest"))
                 .and_then(|v| v.as_str())
         });
-        let fetched = match model_side {
-            Some(Origin::Hub(spec)) => {
-                let dir = cache.as_deref().ok_or(tessera_recipe::Error::NoCache)?;
-                Some(tessera_recipe::fetch_hf(
-                    spec,
-                    dir,
-                    token.as_deref(),
-                    &progress,
-                    (files, manifest),
-                )?)
-            }
-            _ => None,
-        };
+        let manifest = manifest.map(str::to_owned);
         Ok(Source {
             origin,
             recipe,
             profile,
             cache,
             token,
-            fetched,
+            manifest,
             dump_sites,
             progress,
             files,
@@ -406,7 +376,7 @@ impl Source {
         };
         let mut options = self.one(&rest[..at])?;
         let (origin, flags) = split(&rest[at + 1..])?;
-        let more = Source::open(origin, self.progress.clone())?;
+        let more = Source::open_as(origin, self.progress.clone(), (self.files, None))?;
         let mut more = more.options(&flags)?;
         let further = std::mem::take(&mut more.also);
         options.also.push(more);
@@ -414,18 +384,43 @@ impl Source {
         Ok(options)
     }
 
-    /// Explicit weights directory from `--model`, if given.
-    pub fn override_weights(&self) -> Option<PathBuf> {
-        if let Some(dir) = &self.fetched {
-            return Some(dir.clone());
-        }
-        match &self.origin {
-            Origin::Model(dir) => Some(PathBuf::from(dir)),
-            Origin::Paired(_, m) => match m.as_ref() {
-                Origin::Model(dir) => Some(PathBuf::from(dir)),
-                _ => None,
-            },
-            _ => None,
+    /// Resolves the model after the profile and command flags.
+    pub fn weights(
+        &self,
+        recipe: Option<&Recipe>,
+        opts: Option<&Options>,
+    ) -> Result<PathBuf, Stop> {
+        let origin = match &self.origin {
+            Origin::Paired(_, model) => model.as_ref(),
+            other => other,
+        };
+        let adapters = match opts {
+            Some(options) => needs_adapter(options),
+            None => recipe.is_none_or(Recipe::local_adapter),
+        };
+        let (cache, token) = (self.cache.as_deref(), self.token.as_deref());
+        match origin {
+            Origin::Model(dir) if opts.is_some() || recipe.is_some() => Ok(PathBuf::from(dir)),
+            Origin::Hub(spec) => {
+                let manifest = opts
+                    .and_then(Options::manifest)
+                    .or(self.manifest.as_deref());
+                let dir = cache.ok_or(tessera_recipe::Error::NoCache)?;
+                Ok(tessera_recipe::fetch_selected(
+                    spec,
+                    dir,
+                    token,
+                    &self.progress,
+                    (self.files, manifest),
+                    adapters,
+                )?)
+            }
+            _ => Ok(recipe.ok_or(Stop::Usage)?.weights_for(
+                (self.files, adapters),
+                cache,
+                token,
+                &self.progress,
+            )?),
         }
     }
 
@@ -433,7 +428,6 @@ impl Source {
     fn one(&self, rest: &[String]) -> Result<Options, Stop> {
         let mut options = Options::default();
         options.progress = self.progress.clone();
-        let custom = self.override_weights();
         let resolved = match &self.recipe {
             Some(r) if !r.profile.is_empty() => {
                 let settings = tessera_frontend_settings::read();
@@ -448,9 +442,6 @@ impl Source {
         };
         if let Some(r) = &resolved {
             let (cache, token) = (self.cache.as_deref(), self.token.as_deref());
-            if custom.is_none() {
-                options.model = r.weights_as(self.files, cache, token, &self.progress)?;
-            }
             options.name = Some(r.name.clone());
             options.lower = r.lower.clone();
             options.lower_kept = r.kept();
@@ -485,9 +476,7 @@ impl Source {
             let value = given.next().ok_or(Stop::Usage)?;
             apply(&mut options, &flag, Some(value))?;
         }
-        if let Some(dir) = custom {
-            options.model = dir;
-        }
+        options.model = self.weights(resolved.as_ref(), Some(&options))?;
         Ok(options)
     }
 }
@@ -506,4 +495,11 @@ fn apply(options: &mut Options, flag: &str, value: Option<String>) -> Result<(),
         },
         None => Err(Stop::Usage),
     }
+}
+
+pub(crate) fn needs_adapter(options: &Options) -> bool {
+    tessera_recipe::local_adapter(
+        options.given("--magic-prompt"),
+        options.given("--magic-prompt-url").is_some(),
+    )
 }

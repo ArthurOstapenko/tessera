@@ -24,7 +24,10 @@ mod source;
 mod source_test;
 
 pub use catalog::{Catalog, DEFAULT_BUILTIN, Miss, Pick, builtins};
-pub use hub::{Files, check_hf, fetch as fetch_hf, fetch_as, safe_path, search_hf, snapshot_spec};
+pub use hub::{
+    Files, check_hf, fetch as fetch_hf, fetch_as, fetch_selected, safe_path, search_hf,
+    snapshot_spec,
+};
 pub use profile::{Filter, Host, Profile, Resolved, Selection};
 pub use source::Source;
 pub use tessera_engine::progress;
@@ -36,6 +39,11 @@ use tessera_engine::progress::Progress;
 
 /// `magic_prompt` serve values that run its adapter locally.
 const LOCAL_MAGIC: [&str; 6] = ["auto", "local", "on", "true", "1", "qwen3-vl-lora"];
+
+/// Whether Magic Prompt needs local adapter weights.
+pub fn local_adapter(mode: Option<&str>, remote: bool) -> bool {
+    !remote && mode.is_none_or(|m| LOCAL_MAGIC.iter().any(|name| m.eq_ignore_ascii_case(name)))
+}
 
 /// Errors that stop a recipe from opening.
 #[derive(Debug, thiserror::Error)]
@@ -199,34 +207,35 @@ impl Recipe {
         token: Option<&str>,
         progress: &Progress,
     ) -> Result<PathBuf, Error> {
+        self.weights_for((files, self.local_adapter()), cache, token, progress)
+    }
+
+    /// Fetches weights for the final serve flags.
+    pub fn weights_for(
+        &self,
+        selection: (Files, bool),
+        cache: Option<&Path>,
+        token: Option<&str>,
+        progress: &Progress,
+    ) -> Result<PathBuf, Error> {
         match (&self.weights.path, &self.weights.hf) {
             (Some(path), None) => Ok(self.dir.join(path)),
             (None, Some(hf)) => {
                 let manifest = self.serve.get("manifest").and_then(toml::Value::as_str);
                 let cache = cache.ok_or(Error::NoCache)?;
                 let pick = (self.weights.width, manifest);
-                hub::snapshot(
-                    hf,
-                    cache,
-                    token,
-                    progress,
-                    pick,
-                    (files, self.local_adapter()),
-                )
+                hub::snapshot(hf, cache, token, progress, pick, selection)
             }
             _ => Err(Error::Weights),
         }
     }
 
     /// Whether serving runs an adapter, as local Magic Prompt does.
-    pub(crate) fn local_adapter(&self) -> bool {
-        if self.serve.contains_key("magic_prompt_url") {
-            return false;
-        }
+    pub fn local_adapter(&self) -> bool {
+        let remote = self.serve.contains_key("magic_prompt_url");
         match self.serve.get("magic_prompt") {
-            Some(toml::Value::String(mode)) => LOCAL_MAGIC.contains(&mode.as_str()),
-            Some(toml::Value::Boolean(on)) => *on,
-            _ => true,
+            Some(toml::Value::Boolean(on)) => *on && !remote,
+            mode => local_adapter(mode.and_then(toml::Value::as_str), remote),
         }
     }
 
@@ -290,6 +299,9 @@ impl Recipe {
         for (key, value) in &self.serve {
             let flag = format!("--{}", key.replace('_', "-"));
             match value {
+                toml::Value::Boolean(on) if key == "magic_prompt" => {
+                    flags.push((flag, Some(on.to_string())));
+                }
                 toml::Value::Boolean(false) => {}
                 toml::Value::Boolean(true) => flags.push((flag, None)),
                 toml::Value::String(s) => flags.push((flag, Some(s.clone()))),

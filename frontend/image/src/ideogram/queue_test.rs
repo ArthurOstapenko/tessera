@@ -1,4 +1,4 @@
-use super::queue::{Queue, Work};
+use super::queue::{Memory, Queue, Work};
 use std::time::Duration;
 
 /// Past the wait, at the measured rate, jobs get 429.
@@ -8,7 +8,7 @@ fn queue_bounds_wait() {
     let work = Work {
         dit: 5.0,
         prompts: 1,
-        bytes: 0,
+        bytes: Default::default(),
     };
     let first = queue.admit(work).unwrap();
     assert!(first.waited(Duration::from_secs(11)).is_err());
@@ -16,8 +16,33 @@ fn queue_bounds_wait() {
     let second = queue.admit(work).unwrap();
     let busy = queue.admit(work).err().unwrap();
     assert!(busy.to_string().contains("about 20 s"), "{busy}");
+    assert!(queue.admit(Work::default()).is_ok());
     drop((first, second));
     assert!(queue.admit(work).is_ok());
+}
+
+#[test]
+fn overlapping_buffers() {
+    let a = Memory {
+        inputs: 2,
+        worker: 20,
+        decode: 15,
+        ..Default::default()
+    };
+    let b = Memory {
+        worker: 10,
+        decode: 6,
+        ..a
+    };
+    assert_eq!(Memory::peak([a].into_iter()), 22);
+    assert_eq!(Memory::peak([a, b].into_iter()), 30);
+    let c = Memory {
+        worker: 0,
+        wire: 8,
+        magic: 7,
+        ..b
+    };
+    assert_eq!(Memory::peak([c, b, a].into_iter()), 40);
 }
 
 #[test]

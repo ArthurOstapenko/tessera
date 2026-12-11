@@ -16,7 +16,7 @@ pub(super) const TOKENIZER: &str = r#"{"added_tokens": [
  "model": {"type": "WordLevel", "unk_token": "a",
    "vocab": {"a": 0, "<|im_start|>": 1, "<|im_end|>": 2, "<think>": 3}}}"#;
 
-fn rules() -> Rules {
+pub(super) fn rules() -> Rules {
     let tokenizer = Arc::new(Hf::from_json(TOKENIZER.as_bytes()).unwrap());
     let off = Err("magic prompt is off on this server");
     Rules::new(IdeogramOptions::default(), 64 * 64, off, tokenizer)
@@ -230,5 +230,19 @@ fn expand_without_output() {
     let req = cat();
     assert!(check(&req, &r).is_err());
     let p = super::request::server_plan(&req, &r, true).unwrap();
-    assert!(p.require_magic && p.only && p.bytes == 0 && p.units == 0.);
+    assert!(p.require_magic && p.only && p.bytes.worker == 0 && p.units == 0.);
+}
+
+#[test]
+fn cold_buffers() {
+    let mut req = ImageRequest {
+        references: vec![png_claiming(8192, 8192)],
+        size: Some((256, 256)),
+        ..cat()
+    };
+    let bytes = check(&req, &rules()).unwrap().bytes;
+    assert!(bytes.decode >= 8192 * 8192 * 8);
+    assert!(bytes.inputs < bytes.decode);
+    req.references = vec![png_claiming(1024, 1024); 16];
+    assert!(check(&req, &rules()).unwrap().bytes.worker >= 2 * 16384 * 4608 * 4);
 }

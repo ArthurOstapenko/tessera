@@ -3,7 +3,7 @@
 use crate::ideogram::magic::{MagicImages, mode::MagicMode};
 use crate::ideogram::request::{Plan, prompts};
 use crate::ideogram::safety::{HiveKeys, screen_image, screen_prompt};
-use crate::ideogram::step::{decode_gray_mask, rgb_image_to_rgba};
+use crate::ideogram::step::{decode_gray_mask, decode_source, rgb_image_to_rgba};
 use crate::snapback::{GrayMask, SnapbackParams, diff_snapback, small_snapback};
 use std::sync::{Arc, Mutex, PoisonError};
 use tessera_tasks::Error;
@@ -23,6 +23,7 @@ pub(crate) struct Piece {
     pub(crate) refs: Vec<Arc<RgbImage>>,
     /// The first reference at the output size, for snapback.
     restore: Option<Arc<RgbImage>>,
+    alpha: Option<Vec<u8>>,
     /// The first reference at a fitted generation size.
     probe: Option<RgbImage>,
 }
@@ -43,6 +44,7 @@ impl Piece {
             magic: MagicImages::default(),
             refs: Vec::new(),
             restore: None,
+            alpha: None,
             probe: None,
         }
     }
@@ -85,6 +87,7 @@ pub(crate) struct Job {
     pub(crate) seed: u32,
     pub(crate) pieces: Vec<Piece>,
     pub(crate) finish: Finish,
+    pub(crate) tokens: Option<Vec<Vec<u32>>>,
     pub(crate) expanded: Option<(Vec<Option<super::magic::Expansion>>, std::time::Duration)>,
 }
 
@@ -119,10 +122,18 @@ impl Job {
                 // One whole decode at a time bounds request memory.
                 let lock = DECODING.lock().unwrap_or_else(PoisonError::into_inner);
                 super::wanted(peer.as_ref())?;
-                let im = decode_image(bytes).map_err(|e| InvalidRequest(format!("{what}: {e}")))?;
+                let im = if plan.strict_mask && i == 0 {
+                    decode_source(bytes, &mut piece.alpha)
+                } else {
+                    decode_image(bytes)
+                }
+                .map_err(|e| InvalidRequest(format!("{what}: {e}")))?;
                 super::wanted(peer.as_ref())?;
                 if plan.use_magic {
                     piece.magic.push(bytes, &im, hosted)?;
+                }
+                if plan.only && hive.visual.is_none() {
+                    continue;
                 }
                 let im = Arc::new(im);
                 let used = if plan.only {
@@ -130,7 +141,7 @@ impl Job {
                 } else {
                     piece.keep(&im, restore, &plan, k)
                 };
-                drop((lock, im));
+                drop((im, lock));
                 // Hive sees the largest copy used, not the upload.
                 super::wanted(peer.as_ref())?;
                 screen_image(hive, (&what, "input"), &used)?;
@@ -144,6 +155,7 @@ impl Job {
             seed,
             pieces,
             finish,
+            tokens: None,
             expanded: None,
         })
     }
@@ -166,6 +178,8 @@ impl Finish {
     pub(crate) fn new(req: &ImageRequest, plan: &Plan, hive: &HiveKeys) -> Result<Self, Error> {
         let restore = plan.restores.contains(&true);
         let strict = req.mask_mode == MaskMode::Strict;
+        let _decode = (req.mask.is_some() || req.change_reference.is_some())
+            .then(|| DECODING.lock().unwrap_or_else(PoisonError::into_inner));
         let mask = req
             .mask
             .as_deref()
@@ -236,12 +250,24 @@ impl Finish {
         };
         super::wanted(self.peer.as_ref())?;
         screen_image(&self.hive, ("output image", "output"), &rgb)?;
-        Ok(rgb_image_to_rgba(&rgb))
+        let mut image = rgb_image_to_rgba(&rgb);
+        if let (Some(alpha), Some(mask)) = (&piece.alpha, mask) {
+            let pixels = image.rgba.as_chunks_mut::<4>().0;
+            for ((p, &src), &w) in pixels.iter_mut().zip(alpha).zip(&mask.luma) {
+                p[3] = blend(255, src, w);
+            }
+        }
+        Ok(image)
     }
 }
 
+fn blend(new: u8, old: u8, weight: u8) -> u8 {
+    let w = u32::from(weight);
+    ((u32::from(new) * w + u32::from(old) * (255 - w) + 127) / 255) as u8
+}
+
 /// Composites in byte space, preserving unedited pixels exactly.
-pub(super) fn apply_alpha(rgb: &mut RgbImage, original: &RgbImage, mask: &GrayMask) {
+fn apply_alpha(rgb: &mut RgbImage, original: &RgbImage, mask: &GrayMask) {
     for ((dst, src), &a) in rgb
         .pixels
         .as_chunks_mut::<3>()
@@ -250,9 +276,8 @@ pub(super) fn apply_alpha(rgb: &mut RgbImage, original: &RgbImage, mask: &GrayMa
         .zip(original.pixels.as_chunks::<3>().0)
         .zip(&mask.luma)
     {
-        let w = u32::from(a);
         for (c, &s) in dst.iter_mut().zip(src) {
-            *c = ((u32::from(*c) * w + u32::from(s) * (255 - w) + 127) / 255) as u8;
+            *c = blend(*c, s, a);
         }
     }
 }

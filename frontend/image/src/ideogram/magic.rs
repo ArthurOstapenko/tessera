@@ -26,7 +26,7 @@ use tessera_tasks::vision::{RgbImage, decode_image, smart_resize};
 use tessera_tokenize::hf::Hf;
 use thumb::thumbnail;
 
-const REFERENCE_MAX_SIDE_PX: usize = 1024;
+pub(super) const REFERENCE_MAX_SIDE_PX: usize = 1024;
 const MERGED_PATCH: usize = 32;
 /// Merged vision tokens of a reference shrunk to 1024 px.
 pub(crate) const IMAGE_TOKENS: usize = (REFERENCE_MAX_SIDE_PX / MERGED_PATCH).pow(2);

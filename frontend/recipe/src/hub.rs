@@ -77,6 +77,18 @@ pub fn fetch(
     progress: &Progress,
     (files, manifest): (Files, Option<&str>),
 ) -> Result<PathBuf, Error> {
+    fetch_selected(spec, cache, token, progress, (files, manifest), true)
+}
+
+/// Fetches a Hub origin with optional PEFT weights.
+pub fn fetch_selected(
+    spec: &str,
+    cache: &Path,
+    token: Option<&str>,
+    progress: &Progress,
+    (files, manifest): (Files, Option<&str>),
+    adapters: bool,
+) -> Result<PathBuf, Error> {
     let (repo, revision) = spec.split_once('@').unwrap_or((spec, "main"));
     let pinned = match pinned(revision) {
         true => format!("{repo}@{revision}"),
@@ -86,14 +98,13 @@ pub fn fetch(
             pinned
         }
     };
-    // Without a recipe, Magic Prompt style adapters run locally.
     snapshot(
         &pinned,
         cache,
         token,
         progress,
         (None, manifest),
-        (files, true),
+        (files, adapters),
     )
 }
 
@@ -373,8 +384,10 @@ pub(crate) fn snapshot(
         (None, Some(k)) => format!(".complete.k{k}"),
         (None, None) => ".complete".into(),
     };
+    let light = format!(".no-adapters{marker}");
+    let complete = |dir: &Path| complete_snapshot(dir, &marker, &light, adapters);
     let dir = cache.join("hf").join(repo).join(commit);
-    if dir.join(&marker).is_file() {
+    if complete(&dir) {
         return Ok(dir);
     }
     // Apart, so header files never pass as whole.
@@ -382,10 +395,10 @@ pub(crate) fn snapshot(
         Files::Whole => dir,
         Files::Headers => cache.join("hf-headers").join(repo).join(commit),
     };
-    let done = dir.join(&marker);
-    if done.is_file() {
+    if complete(&dir) {
         return Ok(dir);
     }
+    let done = dir.join(if adapters { marker } else { light });
     let info = lookup(repo, commit, token)?;
     std::fs::create_dir_all(&dir).map_err(io(&dir))?;
     let mut sizes = BTreeMap::new();
@@ -461,6 +474,18 @@ pub(crate) fn snapshot(
     whole.finish();
     std::fs::write(&done, b"").map_err(io(&done))?;
     Ok(dir)
+}
+
+/// A smaller snapshot cannot satisfy a later local load.
+pub(crate) fn complete_snapshot(dir: &Path, marker: &str, light: &str, adapters: bool) -> bool {
+    if !adapters {
+        return dir.join(marker).is_file() || dir.join(light).is_file();
+    }
+    let folder = dir.join("magic_prompt_lora");
+    dir.join(marker).is_file()
+        && (!folder.join("adapter_config.json").is_file()
+            || (folder.join("adapter_model.safetensors").is_file()
+                && folder.join("lm_head.safetensors").is_file()))
 }
 
 /// The repository and commit of a `snapshot` directory under `cache`.
