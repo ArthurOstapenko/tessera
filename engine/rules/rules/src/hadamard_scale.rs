@@ -321,8 +321,10 @@ fn propose_join(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (a, b) = (tree.node(pa).args[0], tree.node(pb).args[0]);
     let ok_src = |t: T, p: T| {
         let n = tree.node(t);
+        // One conversion, at the view or at the concat.
         n.form.dtype().is_float()
-            && tree.node(p).form.name() == node.form.name()
+            && (n.form.name() == tree.node(p).form.name()
+                || tree.node(p).form.name() == node.form.name())
             && !matches!(
                 n.term,
                 Term::Leaf(Home::Weight(_) | Home::Part(..)) | Term::Op(Op::Append(_))
