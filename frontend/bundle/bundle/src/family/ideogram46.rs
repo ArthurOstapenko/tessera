@@ -764,37 +764,70 @@ fn build_stage(
     })
 }
 
-/// Checkpoint suffixes of DiT matmuls that the DiT form repacks.
-const DIT_BODY: [&str; 9] = [
-    ".qkv.weight",
-    ".o.weight",
-    ".to_q.weight",
-    ".to_k.weight",
-    ".to_v.weight",
-    ".to_out.0.weight",
-    ".w1.weight",
-    ".w2.weight",
-    ".w3.weight",
+/// Checkpoint suffixes of DiT matmuls, and their step graph fields.
+const DIT_BODY: [(&str, &str); 9] = [
+    (".qkv.weight", "qkv"),
+    (".o.weight", "o"),
+    (".to_q.weight", "qkv"),
+    (".to_k.weight", "qkv"),
+    (".to_v.weight", "qkv"),
+    (".to_out.0.weight", "o"),
+    (".w1.weight", "w1"),
+    (".w2.weight", "w2"),
+    (".w3.weight", "w3"),
 ];
+
+/// The block index of checkpoint weight `name`.
+fn layer_of(name: &str) -> Option<u32> {
+    name.strip_prefix("layers.")?
+        .split('.')
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// The graph path that `Picker` reads for DiT matmul `name`.
+fn body_path(name: &str) -> Option<Vec<PathSeg>> {
+    if name == "llm_cond_proj.weight" {
+        return Some(vec![PathSeg::Field("llm_cond_proj".into())]);
+    }
+    let (_, field) = DIT_BODY.iter().find(|(b, _)| name.ends_with(b))?;
+    let mut path = vec![PathSeg::Field("layers".into())];
+    path.extend(layer_of(name).map(PathSeg::Index));
+    path.push(PathSeg::Field((*field).into()));
+    Some(path)
+}
 
 /// Resident bytes of transformer, text encoder and VAE weights.
 pub fn stage_bytes(dir: &Path, dit: &str, te: &str) -> Result<[u64; 3]> {
     let size = |form: &str| -> Result<f64> {
         let name = if form == "fp8" { "mxfp8_rs" } else { form };
-        let load = tessera_engine::form::named(name).ok_or(format!("no weight form `{form}`"))?;
+        let load = named(name).ok_or(format!("no weight form `{form}`"))?;
         Ok(load.element_bytes())
     };
-    let (dit_b, te_b) = (size(dit)?, size(te)?);
+    let te_b = size(te)?;
+    let dit_slices = tessera_bundle_core::offer(&dir.join("transformer"), None)?.slices();
+    let layers = dit_slices.iter().filter_map(|s| layer_of(&s.name)).max();
+    // The load's picker: edge blocks, `mx=` fields and `llm_cond_proj`.
+    let picker = pick_repack(Some(dit), layers.map_or(0, |l| u64::from(l) + 1))?;
+    // Native FP8 keeps body codes and a BF16 text projection.
+    let native = (dit == "fp8").then(|| size(dit)).transpose()?;
     let mut stages = [0; 3];
-    for (stage, sub) in stages
-        .iter_mut()
-        .zip(["transformer", "text_encoder", "vae"])
-    {
+    let mut total = 0.0;
+    for s in &dit_slices {
+        let per = match (body_path(&s.name), native) {
+            (Some(_), Some(_)) if s.name == "llm_cond_proj.weight" => 2.0,
+            (Some(_), Some(rs)) => rs,
+            (Some(path), None) => picker.at(&path).map_or(2.0, |r| r.form.element_bytes()),
+            (None, _) => 2.0,
+        };
+        total += per * s.shape.iter().product::<usize>() as f64;
+    }
+    stages[0] = total as u64;
+    for (stage, sub) in stages[1..].iter_mut().zip(["text_encoder", "vae"]) {
         let mut total = 0.0;
         for s in tessera_bundle_core::offer(&dir.join(sub), None)?.slices() {
-            let cond = s.name == "llm_cond_proj.weight" && dit != "fp8";
             let per = match sub {
-                "transformer" if cond || DIT_BODY.iter().any(|b| s.name.ends_with(b)) => dit_b,
                 "text_encoder" if s.name.starts_with("visual.") => 0.0,
                 "text_encoder" if s.name.contains(".layers.") => te_b,
                 _ => 2.0,

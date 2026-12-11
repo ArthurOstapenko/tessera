@@ -47,3 +47,43 @@ fn reads_fp8_rows() {
         ["fp8", "bf16"].map(|dit| stage_bytes(&dir, dit, "bf16").unwrap().iter().sum::<u64>());
     assert_eq!(got, [2 * 528 + 2 * 1024 + 8, 4 * 1024 + 8]);
 }
+
+#[test]
+fn sizes_nvfp4_options() {
+    let dir = Scratch::new("ideo_fp4");
+    let mut st = St::default();
+    for l in 0..4 {
+        st.zeros(
+            &format!("layers.{l}.attention.qkv.weight"),
+            "BF16",
+            &[16, 256],
+        );
+        st.zeros(
+            &format!("layers.{l}.feed_forward.w2.weight"),
+            "BF16",
+            &[16, 256],
+        );
+    }
+    st.zeros("llm_cond_proj.weight", "BF16", &[16, 256]);
+    st.write(&dir.join("transformer/a.safetensors"));
+    for sub in ["text_encoder", "vae"] {
+        let mut z = St::default();
+        z.zeros("z", "BF16", &[4]);
+        z.write(&dir.join(sub).join("a.safetensors"));
+    }
+    // 4096 elements: 2304 bytes as NVFP4, 4224 as MXFP8.
+    let opts = [
+        ("nvfp4", 4),
+        ("nvfp4:edge=0:mx=w2", 4),
+        ("nvfp4:edge=2", 0),
+        ("nvfp4:edge=0", 8),
+    ];
+    for (dit, fp4) in opts {
+        let want = fp4 * 2304 + (9 - fp4) * 4224 + 16;
+        let got: u64 = stage_bytes(&dir, dit, "bf16").unwrap().iter().sum();
+        assert_eq!(got, want, "{dit}");
+    }
+    for bad in ["nvfp4:edge=x", "nvfp4:mx=q", "nvfp4:fast", "fp4"] {
+        assert!(stage_bytes(&dir, bad, "bf16").is_err(), "{bad}");
+    }
+}
