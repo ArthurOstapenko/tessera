@@ -1,7 +1,7 @@
 //! End-to-end Ideogram 4.6 dev text-to-image and image-to-image pipeline.
 
 use crate::ideogram::intake::{Finish, Piece, reference};
-use crate::ideogram::magic::mode::{has_adapter, open_engine, planned_bytes};
+use crate::ideogram::magic::mode::{fetch_adapter, has_adapter, open_engine, planned_bytes};
 use crate::ideogram::magic::{Ask, Expansion, Fault, MagicEngine, lowest_terms_aspect};
 use crate::ideogram::overlap::pipelined;
 use crate::ideogram::request::{Plan, Rules, caption_ids, check, drawable, prompt_ids, prompts};
@@ -288,6 +288,7 @@ impl Ideogram46 {
         progress: &Progress,
     ) -> Result<Self, Error> {
         let max_img = plan_tokens(opts.largest)?;
+        fetch_adapter(&dir, &opts.magic_mode, &settings, progress)?;
         let tokenizer = Arc::new(Hf::open(&dir.join("tokenizer/tokenizer.json"))?);
         let max_cond = MAX_TEXT_TOKENS + MAX_REF_TOKENS;
 

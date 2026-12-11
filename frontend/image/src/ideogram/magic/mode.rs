@@ -6,7 +6,7 @@ use super::{
 };
 use crate::ideogram::pipeline::IdeogramOptions;
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tessera_bundle::Overrides;
 use tessera_engine::Settings;
 use tessera_engine::form::{Load, named};
@@ -20,6 +20,15 @@ const LORA_MAGIC_PROMPT: &str = "qwen3-vl-lora";
 const SERVER_MODEL_NAME: &str = "magic-prompt-llm";
 /// Files a LoRA server client reads from the adapter folder.
 const SERVER_FILES: [&str; 2] = ["system_prompts.json", "generation_config.json"];
+/// Files the local engine reads. The weights come last.
+const LORA_FILES: [&str; 6] = [
+    "adapter_config.json",
+    "generation_config.json",
+    "system_prompts.json",
+    "tokenizer.json",
+    "lm_head.safetensors",
+    "adapter_model.safetensors",
+];
 
 /// Magic Prompt startup policy.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -144,24 +153,40 @@ pub(crate) fn has_adapter(dir: &Path) -> bool {
         .is_file()
 }
 
-/// The adapter folder. Hub snapshots fetch missing server files.
-fn server_lora(dir: &Path, settings: &Settings, progress: &Progress) -> Result<PathBuf, Error> {
-    let lora = dir.join(LORA_SUBFOLDER);
+/// Fetches the adapter files `mode` reads into hub snapshot `dir`.
+pub(crate) fn fetch_adapter(
+    dir: &Path,
+    mode: &MagicMode,
+    settings: &Settings,
+    progress: &Progress,
+) -> Result<(), Error> {
+    let names: &[&str] = match mode {
+        MagicMode::Local | MagicMode::Auto => &LORA_FILES,
+        MagicMode::Remote { .. } => &SERVER_FILES,
+        MagicMode::Off | MagicMode::Hosted { .. } => &[],
+    };
     let cache = settings.recipes.as_deref();
     let Some((repo, commit)) = cache.and_then(|c| tessera_recipe::snapshot_spec(c, dir)) else {
-        return Ok(lora);
+        return Ok(());
     };
-    for name in SERVER_FILES {
+    for name in names {
         let file = format!("{LORA_SUBFOLDER}/{name}");
         let path = dir.join(&file);
         if path.is_file() {
             continue;
         }
         let token = settings.hf_token.as_deref();
-        tessera_recipe::fetch_as(&repo, &commit, &file, &path, token, progress)
-            .map_err(|e| format!("{repo} has no {file}: {e}"))?;
+        let Err(e) = tessera_recipe::fetch_as(&repo, &commit, &file, &path, token, progress) else {
+            continue;
+        };
+        let why = format!("{repo} has no {file}: {e}");
+        match mode {
+            MagicMode::Auto => progress.note(&format!("magic prompt off: {why}")),
+            _ => return Err(why.into()),
+        }
+        return Ok(());
     }
-    Ok(lora)
+    Ok(())
 }
 
 /// Opens the backend `opts.magic_mode` picks, or `None`.
@@ -192,7 +217,7 @@ pub(crate) fn open_engine(
             url.clone(),
             model.clone(),
             api_key.clone(),
-            &server_lora(dir, settings, progress)?,
+            &lora_dir,
         )?))),
         MagicMode::Local | MagicMode::Auto => {
             if !has_adapter(dir) {
