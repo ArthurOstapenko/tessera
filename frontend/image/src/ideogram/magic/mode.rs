@@ -191,6 +191,10 @@ pub(crate) fn open_engine(
         MagicMode::Local | MagicMode::Auto => {
             if !has_adapter(dir) {
                 if opts.magic_mode == MagicMode::Auto {
+                    let dir = dir.display();
+                    progress.note(&format!(
+                        "magic prompt off: no {LORA_SUBFOLDER} under {dir}"
+                    ));
                     return Ok(None);
                 }
                 return Err(

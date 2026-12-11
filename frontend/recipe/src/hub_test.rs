@@ -20,6 +20,8 @@ fn owned(list: &[&str]) -> Vec<String> {
 fn diffusers_folders() {
     let keep = [
         "model_index.json",
+        "magic_prompt_lora/adapter_config.json",
+        "magic_prompt_lora/lm_head.safetensors",
         "text_encoder/model-00001-of-00002.safetensors",
         "tokenizer/merges.txt",
         "transformer/config.json",
@@ -31,6 +33,7 @@ fn diffusers_folders() {
         "vae/x.bin",
         "assets/a.png",
         "extra/a.json",
+        "magic_prompt_lora/README.md",
     ];
     names.extend(owned(&drop));
     let folders = owned(&["text_encoder", "tokenizer", "transformer", "vae"]);

@@ -532,6 +532,13 @@ fn components(index: &Path) -> Result<Vec<String>, Error> {
 pub(crate) fn wanted<'a>(names: &'a [String], folders: Option<&[String]>) -> Vec<&'a str> {
     let ends = |name: &str, kinds: &[&str]| kinds.iter().any(|k| name.ends_with(k));
     let safe = names.iter().any(|n| n.ends_with(".safetensors"));
+    // Top folders holding a PEFT adapter, such as `magic_prompt_lora`.
+    let mut adapters = Vec::new();
+    for name in names {
+        if let Some((top, "adapter_config.json")) = name.split_once('/') {
+            adapters.push(top);
+        }
+    }
     let mut out = Vec::new();
     for name in names {
         if !(ends(name, &KEEP) || (!safe && ends(name, &PICKLED))) {
@@ -540,7 +547,9 @@ pub(crate) fn wanted<'a>(names: &'a [String], folders: Option<&[String]>) -> Vec
         let keep = match (name.split_once('/'), folders) {
             (None, None) => true,
             (None, Some(_)) => ends(name, &[".json"]),
-            (Some((top, _)), Some(folders)) => folders.iter().any(|f| f == top),
+            (Some((top, _)), Some(folders)) => {
+                folders.iter().any(|f| f == top) || adapters.contains(&top)
+            }
             (Some(("tokenizer-compat", "tokenizer.json" | "chat_template.jinja")), None) => true,
             (Some(_), None) => false,
         };
