@@ -11,7 +11,7 @@ use tessera_device::epilogue::{
 };
 use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs};
 use tessera_graph::{Op, Order};
-use tessera_linear::io::{epi_accepts, push_epi_reads, x_accepts};
+use tessera_linear::io::{epi_accepts, mxfp8_weight, push_epi_reads, rs_def, x_accepts};
 use tessera_linear::{Epi, MatmulBase, MmDims, check_mm_base_with, match_mm_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
@@ -399,7 +399,7 @@ fn prep_load(p: &CudaMxfp8Prep, _: usize) -> Option<Load> {
     emits = x_accepts(self.y_bf16, form),
     needs = mm_needs(self),
     order = Order::PerConfig,
-    source = mm128_source(mm_entry(self), self.k, self.inline_x && self.x_bf16, self.y_bf16, self.o_bf16, self.min_blocks, self.inline_x.then_some(self.evict).flatten()),
+    source = mm128_source(mm_entry(self), self.k, self.form, [self.inline_x && self.x_bf16, self.y_bf16, self.o_bf16], self.min_blocks, self.inline_x.then_some(self.evict).flatten()),
     launches = mm_launches,
     shape = mm_shape(self),
     load = mm_load,
@@ -429,9 +429,8 @@ pub struct CudaMxfp8Mm {
 pub(crate) fn mm128_source(
     entry: &'static str,
     k: usize,
-    x_bf16: bool,
-    y_bf16: bool,
-    o_bf16: bool,
+    form: &dyn Stored,
+    [x_bf16, y_bf16, o_bf16]: [bool; 3],
     min_blocks: Option<u32>,
     evict: Option<u32>,
 ) -> Source {
@@ -439,6 +438,7 @@ pub(crate) fn mm128_source(
         min_blocks.map(|v| ("CMX_128_MIN_BLK", v as usize)),
         is_k32(k).then_some(("CMX_K32", 1)),
         evict.map(|v| ("CMX_EVICT", v as usize)),
+        rs_def(form),
     ];
     mxfp8_prefill_source_with(
         entry,
@@ -563,7 +563,7 @@ fn pick_site(tree: &Tree, mat: T, big: bool) -> Option<PrefillSite> {
         return None;
     }
     let b = check_mm_base_with(tree, mat, true, false)?.ok()?;
-    if b.x_mx8 || b.form.name() != "mxfp8" || b.n < if big { 256 } else { 16 } {
+    if b.x_mx8 || !mxfp8_weight(b.form) || b.n < if big { 256 } else { 16 } {
         return None;
     }
     let tune = PrefillTune::at(
@@ -604,7 +604,7 @@ fn pick_site(tree: &Tree, mat: T, big: bool) -> Option<PrefillSite> {
                 .node(u)
                 .args
                 .get(1)
-                .is_some_and(|&w| tree.node(w).form.name() == "mxfp8")
+                .is_some_and(|&w| mxfp8_weight(tree.node(w).form))
     });
     let inline_x =
         !big && !is_k32(b.k) && b.k >= 512 && b.n <= tune.inline_max_n() && !has_siblings;

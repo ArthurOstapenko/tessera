@@ -16,6 +16,9 @@ pub mod mxfp8;
 pub mod nvfp4;
 #[cfg(test)]
 mod nvfp4_test;
+pub mod mxfp8_rs;
+#[cfg(test)]
+mod mxfp8_rs_test;
 pub mod ops;
 pub mod screen;
 #[cfg(test)]

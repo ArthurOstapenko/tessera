@@ -24,6 +24,18 @@ namespace {
 
 constexpr u32 DSW_SW_W = 20u;
 
+#if defined(MX_RS)
+// `mxfp8_rs` row scales follow a 256-byte head and blocks.
+TESSERA_FN const float* dsw_rs(const u8* w, u32 n, u32 k) {
+    return reinterpret_cast<const float*>(w + 256ull + ((u64(n) * ((k >> 5u) * 33u) + 15ull) & ~15ull));
+}
+#define DSW_W(w) ((w) + 256)
+#define DSW_RS(v, s) ((v) * (s))
+#else
+#define DSW_W(w) (w)
+#define DSW_RS(v, s) (v)
+#endif
+
 TESSERA_FN u32 dsw_smem(const void* p) {
     return static_cast<u32>(__cvta_generic_to_shared(p));
 }
@@ -278,8 +290,8 @@ void cuda_mxfp8_dual_swiglu_prep(
     if (threadIdx.x == 0u) {
         epi = {
             reinterpret_cast<const u8*>(xpre),
-            w1,
-            w3,
+            DSW_W(w1),
+            DSW_W(w3),
             out,
             m,
             n_ffn,
@@ -330,13 +342,19 @@ void cuda_mxfp8_dual_swiglu_prep(
         u32 et = threadIdx.x, ew = et >> 5u, el = et & 31u;
         u32 c0 = ((ew & 3u) << 4u) + (el >> 2u), c1 = c0 + 8u;
         u32 mb0 = (ew >> 2u) << 6u, lt2 = (el & 3u) << 1u;
+#if defined(MX_RS)
+        const float* sg = dsw_rs(w1, n_ffn, k);
+        const float* su = dsw_rs(w3, n_ffn, k);
+        u32 f0 = (ep->bx << 6u) + c0;
+        float g0 = sg[f0], g1 = sg[f0 + 8u], u0 = su[f0], u1 = su[f0 + 8u];
+#endif
 #pragma unroll
         for (u32 mi = 0u; mi < 8u; mi++) {
             u32 lr = mb0 + (mi << 3u) + lt2;
-            sm.e.out[lr][c0] = dsw_silu(acc[0][mi][0]) * acc[1][mi][0];
-            sm.e.out[lr][c1] = dsw_silu(acc[0][mi][2]) * acc[1][mi][2];
-            sm.e.out[lr + 1u][c0] = dsw_silu(acc[0][mi][1]) * acc[1][mi][1];
-            sm.e.out[lr + 1u][c1] = dsw_silu(acc[0][mi][3]) * acc[1][mi][3];
+            sm.e.out[lr][c0] = dsw_silu(DSW_RS(acc[0][mi][0], g0)) * DSW_RS(acc[1][mi][0], u0);
+            sm.e.out[lr][c1] = dsw_silu(DSW_RS(acc[0][mi][2], g1)) * DSW_RS(acc[1][mi][2], u1);
+            sm.e.out[lr + 1u][c0] = dsw_silu(DSW_RS(acc[0][mi][1], g0)) * DSW_RS(acc[1][mi][1], u0);
+            sm.e.out[lr + 1u][c1] = dsw_silu(DSW_RS(acc[0][mi][3], g1)) * DSW_RS(acc[1][mi][3], u1);
         }
     }
     prim::block_sync();

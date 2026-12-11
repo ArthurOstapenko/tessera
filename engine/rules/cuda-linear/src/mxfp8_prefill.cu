@@ -152,13 +152,13 @@ TESSERA_FN void cmx_256_run(const float* __restrict__ xpre, const u8* __restrict
     u32 bx = blockIdx.x, by = blockIdx.y;
     cmx_swizzle(nb, mb, blockIdx.x, blockIdx.y, bx, by);
     CmxIdx idx = cmx_make_idx<true>(k);
-    CmxSrc src = cmx_make_src(xpre, w, m, n, k, by << 8u, bx << 7u);
+    CmxSrc src = cmx_make_src(xpre, MX_RS_W(w), m, n, k, by << 8u, bx << 7u);
     float acc[1][16][4] = {};
     cmx_256_loop<false>(sm, src, idx, cmx_kp(k) >> 7u, acc);
     u32 bxe = blockIdx.x, bye = blockIdx.y, bx2, by2;
     asm volatile("" : "+r"(bxe), "+r"(bye));
     cmx_swizzle((n + 127u) >> 7u, (m + 255u) >> 8u, bxe, bye, bx2, by2);
-    prefill_store_2pass<1u, 16u, 132u, 128u, 16u, EPI ? 2u : 0u, false>(sm.out, acc, other, bias_p, out, m, n, by2 << 8u, bx2 << 7u, 0u, idx.wm << 1u, idx.n_base, idx.g, idx.t, idx.tid >> 5u, (idx.tid & 31u) << 2u, mode);
+    prefill_store_2pass<1u, 16u, 132u, 128u, 16u, EPI ? 2u : 0u, false>(sm.out, acc, other, bias_p, out, m, n, by2 << 8u, bx2 << 7u, 0u, idx.wm << 1u, idx.n_base, idx.g, idx.t, idx.tid >> 5u, (idx.tid & 31u) << 2u, mode MX_RS_CS(w, n, k));
 }
 // 128x128x64 2-stage occ=2 MXFP8 prefill with 1D TMA.
 template <bool FULL>
@@ -301,7 +301,7 @@ TESSERA_FN void cmx_128_tile(CmxSmem<2u, 128u>& sm, const void* __restrict__ xp,
     __shared__ CmxEpi epi;
     u32 n0 = bx << 7u, r0 = by << 7u, pairs = cmx_kp(k) >> 7u;
     u32 pair0 = SPLIT ? ((p * pairs) / ks) : 0u, pair1 = SPLIT ? (((p + 1u) * pairs) / ks) : pairs;
-    if (threadIdx.x == 0u) { epi = {xp, w, out, other, bias_p, m, n, k, r0, n0, p, mode, pair1 << 1u}; }
+    if (threadIdx.x == 0u) { epi = {xp, MX_RS_W(w), out, other, bias_p, m, n, k, r0, n0, p, mode, pair1 << 1u}; }
     if constexpr (INLINE) prim::block_sync();
     float acc[2][8][4] = {};
     const volatile CmxEpi* ep = &epi;
@@ -309,7 +309,7 @@ TESSERA_FN void cmx_128_tile(CmxSmem<2u, 128u>& sm, const void* __restrict__ xp,
         if (n0 + 128u <= n) cmx_128_inline_loop<true, X_EVICT>(sm, ep, pair0 << 1u, acc);
         else cmx_128_inline_loop<false, X_EVICT>(sm, ep, pair0 << 1u, acc);
     } else {
-        CmxSrc src = cmx_make_src(static_cast<const float*>(xp), w, m, n, k, r0, n0);
+        CmxSrc src = cmx_make_src(static_cast<const float*>(xp), MX_RS_W(w), m, n, k, r0, n0);
         CmxIdx idx = cmx_make_idx<false>(k);
         if (n0 + 128u <= n) cmx_128_loop<true>(sm, src, idx, pair0, pair1, acc);
         else cmx_128_loop<false>(sm, src, idx, pair0, pair1, acc);
@@ -317,7 +317,7 @@ TESSERA_FN void cmx_128_tile(CmxSmem<2u, 128u>& sm, const void* __restrict__ xp,
     mma::y_t* eo = ep->out; const mma::o_t* eot = ep->other; const u8* eb = ep->bias_p;
     u32 em = ep->m, en = ep->n, er0 = ep->r0, en0 = ep->n0, epp = ep->p, emode = ep->mode;
     u32 et = threadIdx.x, ew = et >> 5u, el = et & 31u;
-    prefill_store_2pass<2u, 8u, 132u, 64u, 8u, EPI ? 2u : 0u, SPLIT>(sm.out, acc, eot, eb, eo, em, en, er0, en0, epp, (ew >> 2u) << 1u, (ew & 3u) << 5u, el >> 2u, el & 3u, ew, el << 2u, emode);
+    prefill_store_2pass<2u, 8u, 132u, 64u, 8u, EPI ? 2u : 0u, SPLIT>(sm.out, acc, eot, eb, eo, em, en, er0, en0, epp, (ew >> 2u) << 1u, (ew & 3u) << 5u, el >> 2u, el & 3u, ew, el << 2u, emode MX_RS_CS(w, n, k));
 }
 template <bool EPI, bool SPLIT, bool INLINE = false, bool X_EVICT = true>
 TESSERA_FN void cmx_128_run(const void* __restrict__ xp, const u8* __restrict__ w, const mma::o_t* __restrict__ other, const u8* __restrict__ bias_p, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode, u32 ks) {

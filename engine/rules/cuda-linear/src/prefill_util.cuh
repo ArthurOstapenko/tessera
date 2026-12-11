@@ -15,6 +15,21 @@ using namespace tessera;
 
 namespace {
 
+#if defined(MX_RS)
+// `mxfp8_rs`: a 256-byte head, MXFP8 rows, then row scales.
+TESSERA_FN const float* mx_rs_scales(const u8* w, u32 n, u32 k) {
+    u64 body = (u64(n) * ((k >> 5u) * 33u) + 15ull) & ~15ull;
+    return reinterpret_cast<const float*>(w + 256ull + body);
+}
+#define MX_RS_W(w) ((w) + 256)
+#define MX_RS_CS(w, n, k) , mx_rs_scales(w, n, k)
+#define MX_RS_PARAM , const float* __restrict__ cs
+#else
+#define MX_RS_W(w) (w)
+#define MX_RS_CS(w, n, k)
+#define MX_RS_PARAM
+#endif
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
 TESSERA_FN void prefill_cp4(void* smem, const void* gmem, bool pred) {
 #if __CUDA_ARCH__ >= 800
@@ -92,9 +107,13 @@ TESSERA_FN void prefill_store_2pass(
     u32 t,
     u32 sr,
     u32 sc4,
-    u32 mode) {
+    u32 mode MX_RS_PARAM) {
     u32 col = n0 + sc4;
     float b[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#if defined(MX_RS)
+    float4 cs4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (col < n) cs4 = *reinterpret_cast<const float4*>(cs + col);
+#endif
     if constexpr (OUT_MODE == 2u && !SPLIT) {
         if (col < n && mode != 0u) {
             u32 code = epi::code(mode);
@@ -126,6 +145,9 @@ TESSERA_FN void prefill_store_2pass(
             u32 row = r0 + pass * PASS_ROWS + sr + dr;
             if (row < m && col < n) {
                 float4 v = *reinterpret_cast<const float4*>(&out_sm[sr + dr][sc4]);
+#if defined(MX_RS)
+                v = make_float4(v.x * cs4.x, v.y * cs4.y, v.z * cs4.z, v.w * cs4.w);
+#endif
                 u64 off = u64(SPLIT ? (p * m + row) : row) * n + col;
                 if constexpr (SPLIT) {
                     prefill_st_l2_4(out + off, v);

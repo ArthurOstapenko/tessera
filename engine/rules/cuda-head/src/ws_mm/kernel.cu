@@ -318,11 +318,11 @@ TESSERA_FN void cws_mm_run(
     u32 nb = (n + 127u) >> 7u, mb = (m + 255u) >> 8u, bx, by;
     if (blockIdx.x >= nb || blockIdx.y >= mb) return;
     cws_swizzle(nb, mb, bx, by);
-    CwsSrc src = {reinterpret_cast<const u8*>(xpre), w, w, m, k, by << 8u, bx << 7u, min(128u, n - (bx << 7u)), (k >> 5u) * 33u};
+    CwsSrc src = {reinterpret_cast<const u8*>(xpre), MX_RS_W(w), MX_RS_W(w), m, k, by << 8u, bx << 7u, min(128u, n - (bx << 7u)), (k >> 5u) * 33u};
     cws_tile<CWS_STAGES, false>(sm, src, [&](const float (&acc)[4][8][4], const CmxIdx& idx) {
         prefill_store_2pass<4u, 8u, 132u, 128u, 8u, EPI ? 2u : 0u, false, 256u>(
             sm.out, acc, other, bias_p, out, m, n, src.r0, src.n0, 0u, idx.wm, idx.n_base, idx.g, idx.t,
-            idx.tid >> 5u, (idx.tid & 31u) << 2u, mode);
+            idx.tid >> 5u, (idx.tid & 31u) << 2u, mode MX_RS_CS(w, n, k));
     });
 }
 
@@ -333,19 +333,31 @@ TESSERA_FN float cws_silu(float x) {
     return x * r;
 }
 
+#if defined(MX_RS)
+#define CWS_RS(v, s) ((v) * (s))
+#define CWS_RS_DUAL , const float* __restrict__ sg, const float* __restrict__ su
+#else
+#define CWS_RS(v, s) (v)
+#define CWS_RS_DUAL
+#endif
+
 // SwiGLU of 64 FFN columns, quantized as `w2` xpre.
-TESSERA_FN void cws_dual_store(CwsSmem<CWS_STAGES>& sm, const float acc[4][8][4], const CmxIdx& idx, float* out, u32 m, u32 n_ffn, u32 r0, u32 bx) {
+TESSERA_FN void cws_dual_store(CwsSmem<CWS_STAGES>& sm, const float acc[4][8][4], const CmxIdx& idx, float* out, u32 m, u32 n_ffn, u32 r0, u32 bx CWS_RS_DUAL) {
     asm volatile("bar.sync 1, 256;" ::: "memory");
 #pragma unroll
     for (u32 ni = 0u; ni < 2u; ni++) {
         u32 c0 = (idx.n_base >> 1u) + (ni << 4u) + idx.g;
+#if defined(MX_RS)
+        u32 f0 = (bx << 6u) + c0;
+        float g0 = sg[f0], g1 = sg[f0 + 8u], u0 = su[f0], u1 = su[f0 + 8u];
+#endif
 #pragma unroll
         for (u32 mi = 0u; mi < 8u; mi++) {
             u32 lr = idx.m_base + (mi << 3u) + (idx.t << 1u);
-            sm.dout[lr][c0] = cws_silu(acc[ni][mi][0]) * acc[ni + 2u][mi][0];
-            sm.dout[lr + 1u][c0] = cws_silu(acc[ni][mi][1]) * acc[ni + 2u][mi][1];
-            sm.dout[lr][c0 + 8u] = cws_silu(acc[ni][mi][2]) * acc[ni + 2u][mi][2];
-            sm.dout[lr + 1u][c0 + 8u] = cws_silu(acc[ni][mi][3]) * acc[ni + 2u][mi][3];
+            sm.dout[lr][c0] = cws_silu(CWS_RS(acc[ni][mi][0], g0)) * CWS_RS(acc[ni + 2u][mi][0], u0);
+            sm.dout[lr + 1u][c0] = cws_silu(CWS_RS(acc[ni][mi][1], g0)) * CWS_RS(acc[ni + 2u][mi][1], u0);
+            sm.dout[lr][c0 + 8u] = cws_silu(CWS_RS(acc[ni][mi][2], g1)) * CWS_RS(acc[ni + 2u][mi][2], u1);
+            sm.dout[lr + 1u][c0 + 8u] = cws_silu(CWS_RS(acc[ni][mi][3], g1)) * CWS_RS(acc[ni + 2u][mi][3], u1);
         }
     }
     asm volatile("bar.sync 1, 256;" ::: "memory");
@@ -381,9 +393,9 @@ TESSERA_FN void cws_dual_run(const float* __restrict__ xpre, const u8* __restric
     u32 nb = n_ffn >> 6u, mb = (m + 255u) >> 8u, bx, by;
     if (blockIdx.x >= nb || blockIdx.y >= mb) return;
     cws_swizzle(nb, mb, bx, by);
-    CwsSrc src = {reinterpret_cast<const u8*>(xpre), w1, w3, m, k, by << 8u, bx << 6u, 128u, (k >> 5u) * 33u};
+    CwsSrc src = {reinterpret_cast<const u8*>(xpre), MX_RS_W(w1), MX_RS_W(w3), m, k, by << 8u, bx << 6u, 128u, (k >> 5u) * 33u};
     cws_tile<CWS_STAGES, true>(sm, src, [&](const float (&acc)[4][8][4], const CmxIdx& idx) {
-        cws_dual_store(sm, acc, idx, out, m, n_ffn, src.r0, bx);
+        cws_dual_store(sm, acc, idx, out, m, n_ffn, src.r0, bx MX_RS_CS(w1, n_ffn, k) MX_RS_CS(w3, n_ffn, k));
     });
 }
 

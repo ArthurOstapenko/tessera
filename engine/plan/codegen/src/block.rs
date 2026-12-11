@@ -10,6 +10,7 @@ use tessera_mem::block::{Block, Crumb, Encode, F32Scale, I8, I8Sym, Nibble, Scal
 use tessera_mem::ec_mxfp8::EcMxfp8;
 use tessera_mem::form::{MlaInt4, MlaInt4NoPe};
 use tessera_mem::nvfp4::Nvfp4Mma;
+use tessera_mem::mxfp8_rs::Mxfp8Rs;
 use tessera_mem::screen::{Int4Bf16, Screen};
 
 /// A code, typed for kernel text.
@@ -484,7 +485,51 @@ impl Load for Nvfp4Mma {
     }
 }
 
+/// Element `i` of an `mxfp8_rs` buffer, for generic reads.
+#[helper("form_mxfp8_rs")]
+fn mxfp8_rs_elem(p: Buf<U8>, i: u64) -> f32 {
+    let rows = p.word(4) as u64;
+    let cols = p.word(8) as u64;
+    let at = 256 + (i / 32) * 33;
+    let eb = p[at] as u32;
+    let sc = f32::from_bits(if eb == 0 {
+        0x0040_0000
+    } else if eb == 255 {
+        0x7FC0_0000
+    } else {
+        eb << 23
+    });
+    let q = p[at + 1 + i % 32] as u32;
+    let body = (rows * (cols / 32) * 33 + 15) / 16 * 16;
+    let rs = f32::from_bits((p + 256 + body).word(((i / cols) * 4) as u32));
+    sc * q.e4m3(0) * rs
+}
+
+/// Elements `i..i+4` of an `mxfp8_rs` buffer.
+#[helper("form_mxfp8_rs_x4")]
+fn mxfp8_rs_four(p: Buf<U8>, i: u64) -> F32x4 {
+    F32x4::new(
+        mxfp8_rs_elem(p, i),
+        mxfp8_rs_elem(p, i + 1),
+        mxfp8_rs_elem(p, i + 2),
+        mxfp8_rs_elem(p, i + 3),
+    )
+}
+
+impl Load for Mxfp8Rs {
+    fn ty(&self) -> &'static str {
+        "u8"
+    }
+    fn load(&self, name: &str, index: &str) -> String {
+        format!("form_mxfp8_rs({name}, {index})")
+    }
+    fn header(&self) -> Vec<Helper> {
+        vec![mxfp8_rs_elem_ir(), mxfp8_rs_four_ir()]
+    }
+}
+
 form!(EcMxfp8);
+form!(Mxfp8Rs);
 form!(Int4Bf16);
 form!(Nvfp4Mma);
 form!(Screen);

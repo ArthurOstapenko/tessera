@@ -3,6 +3,7 @@
 use tessera_cuda_linear::mxfp8_prefill as pf;
 use tessera_device::{Backend, cuda_rule, f32_only, needs};
 use tessera_graph::{Act, Op, Order, Stage};
+use tessera_linear::io::{mxfp8_weight, rs_def};
 use tessera_linear::{MatmulBase, MmDims, check_mm_base_with, match_mm_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
@@ -63,13 +64,11 @@ fn dual_accepts(k: &CudaDualSwigluMxfp8, input: usize, form: &dyn Stored) -> boo
 
 fn dual_source(k: &CudaDualSwigluMxfp8) -> Source {
     if let Some(st) = k.ws {
-        return crate::ws_mm::ws_source_with("cuda_mxfp8_ws_dual", st.defs(3));
+        let defs: Vec<_> = st.defs(3).into_iter().chain(rs_def(k.form)).collect();
+        return crate::ws_mm::ws_source_with("cuda_mxfp8_ws_dual", defs);
     }
-    let defs: Vec<(&str, usize)> = k
-        .min_blocks
-        .map(|v| ("DSW_MIN_BLK", v as usize))
-        .into_iter()
-        .collect();
+    let blocks = k.min_blocks.map(|v| ("DSW_MIN_BLK", v as usize));
+    let defs: Vec<(&str, usize)> = blocks.into_iter().chain(rs_def(k.form)).collect();
     dual_swiglu_source_with("cuda_mxfp8_dual_swiglu_prep", defs)
 }
 
@@ -155,7 +154,7 @@ fn pick_site(tree: &Tree, mat: T) -> Option<DualSite> {
         return None;
     }
     let w2 = check_mm_base_with(tree, mat, true, false)?.ok()?;
-    if w2.x_mx8 || w2.form.name() != "mxfp8" || !w2.k.is_multiple_of(128) {
+    if w2.x_mx8 || !mxfp8_weight(w2.form) || !w2.k.is_multiple_of(128) {
         return None;
     }
     let mul_t = w2.x;
@@ -195,8 +194,8 @@ fn pick_site(tree: &Tree, mat: T) -> Option<DualSite> {
             || u.n != w2.k
             || g.k != u.k
             || g.x_mx8
-            || g.form.name() != "mxfp8"
-            || u.form.name() != "mxfp8"
+            || g.form.name() != w2.form.name()
+            || u.form.name() != w2.form.name()
             || !g.k.is_multiple_of(256)
         {
             continue;

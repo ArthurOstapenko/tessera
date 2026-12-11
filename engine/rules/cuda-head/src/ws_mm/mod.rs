@@ -4,7 +4,7 @@ use tessera_cuda_linear::mxfp8_prefill as pf;
 use tessera_device::epilogue::{has_other, per_out};
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::Order;
-use tessera_linear::io::{epi_accepts, x_accepts};
+use tessera_linear::io::{epi_accepts, mxfp8_weight, rs_def, x_accepts};
 use tessera_linear::{MatmulBase, MmDims, check_mm_base_with, match_mm_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
@@ -135,7 +135,8 @@ fn ws_mm_source(k: &CudaWsMm) -> Source {
     } else {
         ("cuda_mxfp8_ws_epi", 2)
     };
-    ws_source_with(entry, io_defs(k.cfg.defs(id), false, k.y_bf16, k.o_bf16))
+    let defs = k.cfg.defs(id).into_iter().chain(rs_def(k.form));
+    ws_source_with(entry, io_defs(defs, false, k.y_bf16, k.o_bf16))
 }
 
 fn ws_accepts(k: &CudaWsMm, input: usize, form: &dyn Stored) -> bool {
@@ -192,7 +193,7 @@ fn pick_attn_out(tree: &Tree, mat: T) -> Option<AttnOut> {
         return None;
     }
     let b = check_mm_base_with(tree, mat, true, false)?.ok()?;
-    if b.x_mx8 || b.form.name() != "mxfp8" {
+    if b.x_mx8 || !mxfp8_weight(b.form) {
         return None;
     }
     let attn = crate::packed_d256_fp8::peel_single_reshape(tree, b.x, mat)?;
