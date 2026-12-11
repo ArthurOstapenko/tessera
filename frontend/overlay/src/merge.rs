@@ -281,10 +281,10 @@ fn apply_strip(
 
 static ACTIVE_MERGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-struct MergeSlot;
+pub(crate) struct MergeSlot;
 
 impl MergeSlot {
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         ACTIVE_MERGES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Self
     }
@@ -296,15 +296,36 @@ impl Drop for MergeSlot {
     }
 }
 
-fn worker_count(out_rows: usize) -> usize {
+/// Chunk rows, fixed per host, and the threads to use.
+fn split_rows(out_rows: usize) -> (usize, usize) {
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let parts = cores.min(out_rows.div_ceil(16)).max(1);
     let active = ACTIVE_MERGES
         .load(std::sync::atomic::Ordering::Acquire)
         .max(1);
-    let budget = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .div_ceil(active)
-        .max(1);
-    budget.min(out_rows.div_ceil(16).max(1))
+    // Concurrent merges share threads, so results never depend on them.
+    (out_rows.div_ceil(parts), parts.min(cores.div_ceil(active)))
+}
+
+/// Runs `each` over `items` on `threads` threads, in item order.
+fn deal<I: Send, R: Send>(items: Vec<I>, threads: usize, each: impl Fn(I) -> R + Sync) -> Vec<R> {
+    let mut hands: Vec<Vec<(usize, I)>> = (0..threads).map(|_| Vec::new()).collect();
+    for (at, item) in items.into_iter().enumerate() {
+        hands[at % threads].push((at, item));
+    }
+    let each = &each;
+    let mut out: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = hands
+            .into_iter()
+            .map(|hand| {
+                scope.spawn(move || hand.into_iter().map(|(at, i)| (at, each(i))).collect())
+            })
+            .collect();
+        let joined = handles.into_iter().map(|h| h.join().expect("merge thread"));
+        joined.flat_map(|v: Vec<(usize, R)>| v).collect()
+    });
+    out.sort_unstable_by_key(|(at, _)| *at);
+    out.into_iter().map(|(_, r)| r).collect()
 }
 
 /// Computes `Q^T W` across row chunks in parallel.
@@ -317,35 +338,25 @@ fn project_rows<T: Sync>(
     rank: usize,
     widen: impl Fn(&[T], &mut [f32]) + Sync,
 ) -> Vec<f32> {
-    let threads = worker_count(out_rows);
-    let rows_per = out_rows.div_ceil(threads);
-    let widen = &widen;
-    let partials: Vec<Vec<f32>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(threads);
-        for (chunk_idx, chunk) in data.chunks(rows_per * row_stride).enumerate() {
-            let start_row = chunk_idx * rows_per;
-            handles.push(scope.spawn(move || {
-                let rows = chunk.len() / row_stride;
-                let mut m = vec![0.0f32; rank * in_cols];
-                let mut buf = vec![0.0f32; in_cols];
-                for r in 0..rows {
-                    widen(&chunk[r * row_stride..(r + 1) * row_stride], &mut buf);
-                    let q_row = &q[(start_row + r) * rank..(start_row + r + 1) * rank];
-                    for k in 0..rank {
-                        let qv = q_row[k];
-                        let m_row = &mut m[k * in_cols..(k + 1) * in_cols];
-                        for c in 0..in_cols {
-                            m_row[c] += qv * buf[c];
-                        }
-                    }
+    let (rows_per, threads) = split_rows(out_rows);
+    let chunks = data.chunks(rows_per * row_stride).enumerate().collect();
+    let partials = deal(chunks, threads, |(chunk_idx, chunk): (usize, &[T])| {
+        let start_row = chunk_idx * rows_per;
+        let rows = chunk.len() / row_stride;
+        let mut m = vec![0.0f32; rank * in_cols];
+        let mut buf = vec![0.0f32; in_cols];
+        for r in 0..rows {
+            widen(&chunk[r * row_stride..(r + 1) * row_stride], &mut buf);
+            let q_row = &q[(start_row + r) * rank..(start_row + r + 1) * rank];
+            for k in 0..rank {
+                let qv = q_row[k];
+                let m_row = &mut m[k * in_cols..(k + 1) * in_cols];
+                for c in 0..in_cols {
+                    m_row[c] += qv * buf[c];
                 }
-                m
-            }));
+            }
         }
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("project"))
-            .collect()
+        m
     });
     let mut total = vec![0.0f32; rank * in_cols];
     for p in partials {
@@ -396,17 +407,11 @@ fn apply_matrix<T: Send>(
     if terms.is_empty() {
         return;
     }
-    let threads = worker_count(out_rows);
-    let rows_per = out_rows.div_ceil(threads);
-    let run_strip = &run_strip;
-    std::thread::scope(|scope| {
-        for (chunk_idx, chunk) in data.chunks_mut(rows_per * row_stride).enumerate() {
-            let start_row = chunk_idx * rows_per;
-            scope.spawn(move || {
-                let rows = chunk.len() / row_stride;
-                run_strip(chunk, rows, in_cols, start_row, out_rows, terms);
-            });
-        }
+    let (rows_per, threads) = split_rows(out_rows);
+    let chunks = data.chunks_mut(rows_per * row_stride).enumerate().collect();
+    deal(chunks, threads, |(chunk_idx, chunk): (usize, &mut [T])| {
+        let rows = chunk.len() / row_stride;
+        run_strip(chunk, rows, in_cols, chunk_idx * rows_per, out_rows, terms);
     });
 }
 

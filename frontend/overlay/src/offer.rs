@@ -207,12 +207,11 @@ impl Offer for OverlayOffer {
         if !self.terms.contains_key(name) {
             return self.base.packed_axis(name, axis, range);
         }
-        if axis == 0 {
-            return self.packed_rows(name, range);
+        match axis {
+            0 => self.packed_rows(name, range),
+            // The whole tensor: the loader cuts the rank's share.
+            _ => self.packed(name),
         }
-        Err(CpError::Format(format!(
-            "{name}: axis-{axis} sharding unsupported on overlaid tensor"
-        )))
     }
 
     fn packed_axes(
@@ -224,9 +223,7 @@ impl Offer for OverlayOffer {
         if !self.terms.contains_key(name) {
             return self.base.packed_axes(name, axis0, inner);
         }
-        Err(CpError::Format(format!(
-            "{name}: multi-axis sharding unsupported on overlaid tensor"
-        )))
+        self.packed(name)
     }
 
     fn origin(&self) -> Option<String> {
@@ -238,10 +235,6 @@ impl Offer for OverlayOffer {
     }
 
     fn max_readers(&self) -> usize {
-        if self.terms.is_empty() {
-            self.base.max_readers()
-        } else {
-            1
-        }
+        self.base.max_readers()
     }
 }

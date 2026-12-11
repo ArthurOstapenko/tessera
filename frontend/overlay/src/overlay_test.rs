@@ -265,12 +265,15 @@ fn merges_flux2_loras() {
             .is_none()
     );
     assert!(merged.filed("proj_out.weight").is_some());
-    assert_eq!(
-        merged
-            .packed("single_transformer_blocks.0.attn.to_out.weight")
-            .unwrap(),
-        bf16_bytes(&[1.5; 10])
-    );
+    let to_out = "single_transformer_blocks.0.attn.to_out.weight";
+    let whole = bf16_bytes(&[1.5; 10]);
+    assert_eq!(merged.packed(to_out).unwrap(), whole);
+    // Rank shares: rows on axis 0, else the whole tensor.
+    let share = |axis, rows| merged.packed_axis(to_out, axis, rows).unwrap();
+    assert_eq!(share(0, (1, 2)), whole[4..12]);
+    assert_eq!(share(1, (0, 1)), whole);
+    let both = merged.packed_axes(to_out, (0, 5), (1, 0, 1)).unwrap();
+    assert_eq!(both, whole);
 
     let bad = tessera_testkit::scratch("overlay_lora_bad.safetensors");
     save_f32(
@@ -458,4 +461,38 @@ fn parses_overlay_specs() {
         ],
     );
     assert!(OverlayFile::open(&OverlaySpec::new(&mixed, 1.0)).is_err());
+}
+
+#[test]
+fn merges_alike_under_load() {
+    use crate::merge::{LoadedTerm, LowRankData, MergeSlot, SliceOp, merge_floats};
+    let (rows, cols, rank) = (150, 40, 3);
+    let wave = |n: usize, k: usize| (0..n).map(|i| (i * k % 97) as f32 / 9.0 - 5.0).collect();
+    let (a, b, op) = (wave(rank * cols, 31), wave(rows * rank, 17), SliceOp::Full);
+    let low = LoadedTerm::LowRank(LowRankData {
+        a,
+        b,
+        rank,
+        scale: 0.3,
+        op,
+    });
+    let (q, alpha, side) = (wave(rows * rank, 13), 0.01, Side::Left);
+    let terms = [
+        low,
+        LoadedTerm::Spectral {
+            q,
+            rank,
+            alpha,
+            side,
+        },
+    ];
+    let merged = || {
+        let mut w: Vec<f32> = wave(rows * cols, 7);
+        merge_floats(&mut w, &[rows, cols], &terms);
+        w
+    };
+    let alone = merged();
+    // Merges in flight take threads, never the row split.
+    let _busy: Vec<_> = (0..3).map(|_| MergeSlot::enter()).collect();
+    assert_eq!(merged(), alone);
 }
