@@ -315,6 +315,12 @@ impl Ideogram46 {
             let msg = "--transformer-dtype nvfp4 needs FP4 block-scaled MMA: CUDA sm_120 or sm_121";
             return Err(msg.into());
         }
+        // Only Blackwell MXFP8 tiles read per-row FP8 codes.
+        if opts.transformer_dtype == "fp8" && platform.mxfp8_tile().is_none() {
+            let msg = "--transformer-dtype fp8 needs FP8 block-scaled MMA: CUDA sm_120 or sm_121 \
+                       (pass mxfp8 or auto on this GPU)";
+            return Err(msg.into());
+        }
         if opts.text_encoder_dtype == "auto" {
             opts.text_encoder_dtype = "bf16".into();
         }
