@@ -73,7 +73,7 @@ pub(crate) fn push_mxfp8_mm_drafts(
         .into_iter()
         .chain(epi.other.map(Read::Node))
         .chain(epi.bias2.map(Read::Node));
-    if let Some(cfg) = ws_mm::pick(tree, b.m, b.n, b.k, b.form).filter(|_| ks == 1) {
+    if let Some(cfg) = ws_mm::pick(tree, b.m, b.n, b.k, b.form, false).filter(|_| ks == 1) {
         let mm = ws_mm::CudaWsMm {
             m: b.m,
             n: b.n,

@@ -14,7 +14,7 @@ use tessera_engine::form::named;
 use tessera_engine::ideogram46::{
     Config, MAX_ADALN_STEPS, adaln_program, cond_program, step_program,
 };
-use tessera_engine::mxfp8_rs::{Mxfp8Rs, assemble};
+use tessera_engine::mxfp8_rs::{Mxfp8Rs, Mxfp8TileRs, assemble, assemble_tiled};
 use tessera_engine::{Filed, Graph, PathSeg, Pins};
 use tessera_overlay::{OverlayOffer, OverlaySpec};
 
@@ -109,28 +109,34 @@ const NATIVE_FP8: [&str; 5] = [
 ];
 
 /// Raw Ideogram FP8 codes with one F32 scale per row.
-pub(super) struct RowFp8(Shards);
+pub(super) struct RowFp8 {
+    shards: Shards,
+    tiled: bool,
+}
 
 impl RowFp8 {
     /// Reads `dir`, a folder of safetensors shards.
     pub(super) fn open(dir: &Path) -> Result<Self> {
-        Ok(Self(Shards::open(dir)?))
+        Ok(Self {
+            shards: Shards::open(dir)?,
+            tiled: false,
+        })
     }
 
     /// The row width of `name` when it holds per-row FP8.
     fn cols(&self, name: &str) -> Option<usize> {
         let scale = format!("{}.weight_scale", name.strip_suffix(".weight")?);
-        let &[rows, cols] = self.0.shape(name)? else {
+        let &[rows, cols] = self.shards.shape(name)? else {
             return None;
         };
-        let fp8 = self.0.dtype(name)? == "F8_E4M3" && self.0.dtype(&scale)? == "F32";
-        (fp8 && self.0.shape(&scale)? == [rows] && cols.is_multiple_of(256)).then_some(cols)
+        let fp8 = self.shards.dtype(name)? == "F8_E4M3" && self.shards.dtype(&scale)? == "F32";
+        (fp8 && self.shards.shape(&scale)? == [rows] && cols.is_multiple_of(256)).then_some(cols)
     }
 
     /// Whether every body matmul weight is per-row FP8.
     fn covers(&self) -> bool {
         let body = |n: &str| NATIVE_FP8.iter().any(|b| n.ends_with(b));
-        let names: Vec<_> = self.0.slices().into_iter().map(|s| s.name).collect();
+        let names: Vec<_> = self.shards.slices().into_iter().map(|s| s.name).collect();
         names.iter().any(|n| body(n))
             && names
                 .iter()
@@ -138,17 +144,21 @@ impl RowFp8 {
                 .all(|n| self.cols(n).is_some())
     }
 
-    /// `name` as `mxfp8_rs`, scales rounded to BF16 like the reference.
+    /// Native FP8 codes with BF16-rounded row scales.
     pub(super) fn bytes(&self, name: &str) -> CpResult<Vec<u8>> {
         let cols = self
             .cols(name)
             .ok_or_else(|| CpError::Missing(name.into()))?;
         let scale = name.replace(".weight", ".weight_scale");
-        let codes = self.0.bytes_at(name, 0, None)?;
-        let scales: Vec<f32> = (self.0.floats(&scale)?.into_iter())
+        let codes = self.shards.bytes_at(name, 0, None)?;
+        let scales: Vec<f32> = (self.shards.floats(&scale)?.into_iter())
             .map(|s| f32::from(Bf16::from(s)))
             .collect();
-        Ok(assemble(cols, &codes, &scales))
+        Ok(if self.tiled {
+            assemble_tiled(cols, &codes, &scales)
+        } else {
+            assemble(cols, &codes, &scales)
+        })
     }
 }
 
@@ -159,7 +169,7 @@ struct IdeogramOffer {
     fused_qkv: HashMap<String, [String; 3]>,
     alias_o: HashMap<String, String>,
     num_taps: usize,
-    /// FP8 codes kept as `mxfp8_rs` for these body weights.
+    /// Body weights kept as row-scaled FP8.
     native: Option<(RowFp8, Vec<String>)>,
 }
 
@@ -225,7 +235,11 @@ impl IdeogramOffer {
             let mut names = Vec::new();
             for s in &mut slices {
                 if NATIVE_FP8.iter().any(|b| s.name.ends_with(b)) && rows.cols(&s.name).is_some() {
-                    s.stored = Stored::Form(&Mxfp8Rs);
+                    s.stored = if rows.tiled {
+                        Stored::Form(&Mxfp8TileRs)
+                    } else {
+                        Stored::Form(&Mxfp8Rs)
+                    };
                     names.push(s.name.clone());
                 }
             }
@@ -245,7 +259,7 @@ impl IdeogramOffer {
         (self.native.as_ref()).is_some_and(|(_, names)| names.iter().any(|n| n == name))
     }
 
-    /// Whole `mxfp8_rs` bytes when `name` stays FP8.
+    /// Whole row-scaled bytes for native FP8 weights.
     fn native_bytes(&self, name: &str, rows: Option<(usize, usize)>) -> Option<CpResult<Vec<u8>>> {
         let (src, _) = self.native.as_ref().filter(|_| self.is_native(name))?;
         let whole = self.slice_of(name).ok()?.shape.first().map(|&n| (0, n));
@@ -695,7 +709,7 @@ fn pick_repack(form: Option<&str>, layers: u64) -> Result<Picker> {
         layers,
     };
     let text = match form {
-        None | Some("mxfp8" | "fp8") => return Ok(plain(mxfp8()?)),
+        None | Some("mxfp8" | "fp8" | "fp8_tile") => return Ok(plain(mxfp8()?)),
         Some("mxfp8_tile") => {
             let tile = Repack {
                 form: named("mxfp8_tile").ok_or("mxfp8_tile weight form unavailable")?,
@@ -817,7 +831,11 @@ fn body_path(name: &str) -> Option<Vec<PathSeg>> {
 /// Resident bytes of transformer, text encoder and VAE weights.
 pub fn stage_bytes(dir: &Path, dit: &str, te: &str) -> Result<[u64; 3]> {
     let size = |form: &str| -> Result<f64> {
-        let name = if form == "fp8" { "mxfp8_rs" } else { form };
+        let name = match form {
+            "fp8" => "mxfp8_rs",
+            "fp8_tile" => "mxfp8_tile_rs",
+            _ => form,
+        };
         let load = named(name).ok_or(format!("no weight form `{form}`"))?;
         Ok(load.element_bytes())
     };
@@ -827,7 +845,9 @@ pub fn stage_bytes(dir: &Path, dit: &str, te: &str) -> Result<[u64; 3]> {
     // The load's picker: edge blocks, `mx=` fields and `llm_cond_proj`.
     let picker = pick_repack(Some(dit), layers.map_or(0, |l| u64::from(l) + 1))?;
     // Native FP8 keeps body codes and a BF16 text projection.
-    let native = (dit == "fp8").then(|| size(dit)).transpose()?;
+    let native = matches!(dit, "fp8" | "fp8_tile")
+        .then(|| size(dit))
+        .transpose()?;
     let mut stages = [0; 3];
     let mut total = 0.0;
     for s in &dit_slices {
@@ -889,10 +909,13 @@ pub fn transformer(
         Box::new(OverlayOffer::open(base, loras)?)
     };
     // `fp8` keeps FP8 body codes, the text projection in BF16.
-    let native = weight_dtype == Some("fp8") && loras.is_empty();
-    let rows = native
+    let native = matches!(weight_dtype, Some("fp8" | "fp8_tile")) && loras.is_empty();
+    let mut rows = native
         .then(|| RowFp8::open(&dir.join("transformer")))
         .transpose()?;
+    if let Some(rows) = &mut rows {
+        rows.tiled = weight_dtype == Some("fp8_tile");
+    }
     let adapted: Arc<dyn Offer> = Arc::new(IdeogramOffer::new(
         with_lora,
         taps,

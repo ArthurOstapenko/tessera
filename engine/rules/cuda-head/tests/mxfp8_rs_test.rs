@@ -61,9 +61,14 @@ fn weight(seed: &mut u64, rows: usize, cols: usize) -> Vec<f32> {
 fn row_scaled_mlp_parity() {
     let run = runs().into_iter().find(|s| s.gpu() == Some(Cuda));
     let gpu = run.filter(|_| picked() == Some(Cuda));
-    let rs: &'static dyn Load = named("mxfp8_rs").unwrap();
     // Plain 128x128 kernels, then warp-specialized dense and copied rows.
-    for ws in [None, Some(8192), Some(0)] {
+    for (form, ws) in [
+        ("mxfp8_rs", None),
+        ("mxfp8_rs", Some(8192)),
+        ("mxfp8_rs", Some(0)),
+        ("mxfp8_tile_rs", Some(0)),
+    ] {
+        let rs: &'static dyn Load = named(form).unwrap();
         let pins = Pins::all(rs).activations(BF16_FORM).outputs(BF16_FORM);
         let gb10 = || Device::default().on(Platform::preset("cuda", "sm_121").unwrap());
         let dev = gpu.as_ref().map_or_else(gb10, Device::guess);

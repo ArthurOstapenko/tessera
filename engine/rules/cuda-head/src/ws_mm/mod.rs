@@ -26,6 +26,11 @@ tessera_registry::knob_table! {
     kernel "cuda_mm_mxfp8_ws" as WsTune;
     min_rows = 0, knob 0..=65536;
     stages = 3, knob 2..=3;
+    group = 6, knob 1..=4294967295;
+    group_square, knob 1..=4294967295, unset;
+    group_down, knob 1..=4294967295, unset;
+    group_dual, knob 1..=4294967295, unset;
+    producer_octets, knob 3..=21, unset;
     dense_max_k = 0, knob 0..=1048576;
     gain_dense = 1000, knob 1..=4000;
     gain_raw = 1000, knob 1..=4000;
@@ -53,6 +58,8 @@ tessera_registry::knob_table! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct WsCfg {
     pub stages: u32,
+    pub group: u32,
+    pub pregs: u32,
     pub dense: bool,
     /// Matrix rate per 1000 of other tile kernels.
     pub gain: u32,
@@ -64,9 +71,11 @@ pub(crate) struct WsCfg {
 
 impl WsCfg {
     /// Defines for one entry: 1 plain, 2 epilogue, 3 dual.
-    pub(crate) fn defs(self, entry: usize) -> [(&'static str, usize); 6] {
+    pub(crate) fn defs(self, entry: usize) -> [(&'static str, usize); 8] {
         [
             ("CWS_STAGES", self.stages as usize),
+            ("CWS_GROUP", self.group as usize),
+            ("CWS_PREGS", self.pregs as usize),
             ("CWS_DENSE", usize::from(self.dense)),
             ("CWS_TILE", usize::from(self.tile)),
             ("CWS_PAIRS", usize::from(self.pairs)),
@@ -89,7 +98,14 @@ pub(crate) const fn smem(cfg: WsCfg) -> usize {
 }
 
 /// This kernel's configuration, any rows for tiled weights.
-pub(crate) fn pick(tree: &Tree, m: usize, n: usize, k: usize, form: &dyn Stored) -> Option<WsCfg> {
+pub(crate) fn pick(
+    tree: &Tree,
+    m: usize,
+    n: usize,
+    k: usize,
+    form: &dyn Stored,
+    dual: bool,
+) -> Option<WsCfg> {
     let tune = WsTune::at(
         &tree.knobs,
         Target {
@@ -106,8 +122,22 @@ pub(crate) fn pick(tree: &Tree, m: usize, n: usize, k: usize, form: &dyn Stored)
         (false, true) => tune.gain_dense(),
         (false, false) => tune.gain_raw(),
     };
+    let group = if dual {
+        tune.group_dual()
+    } else if n == k {
+        tune.group_square()
+    } else if n < k {
+        tune.group_down()
+    } else {
+        None
+    }
+    .unwrap_or_else(|| tune.group());
+    let groups = n.div_ceil(128).max(1);
+    let mb = m.div_ceil(256).max(1);
     on.then_some(WsCfg {
         stages: tune.stages() as u32,
+        group: group.min(groups).min(u32::MAX as usize / mb) as u32,
+        pregs: (tune.producer_octets().unwrap_or(if dense { 12 } else { 7 }) * 8) as u32,
         dense,
         gain: gain as u32,
         tile,
@@ -230,7 +260,7 @@ fn pick_attn_out(tree: &Tree, mat: T) -> Option<AttnOut> {
 fn propose_attn_out(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (site, epi) = match_mm_site(tree, at, pick_attn_out)?;
     let b = &site.b;
-    pick(tree, b.m, b.n, b.k, b.form)?;
+    pick(tree, b.m, b.n, b.k, b.form, false)?;
     let target = Target {
         rows: b.m as u64,
         chip: &tree.chip,

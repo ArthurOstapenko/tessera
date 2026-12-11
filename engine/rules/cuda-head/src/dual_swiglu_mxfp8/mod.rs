@@ -248,8 +248,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             knobs.prep_blk,
         )
     });
-    let ws = crate::ws_mm::pick(tree, b.m, 2 * b.k, site.k_in, b.form)
-        .filter(|_| b.k.is_multiple_of(64));
+    let ws = crate::ws_mm::pick(tree, b.m, 2 * b.k, site.k_in, b.form, true)
+        .filter(|_| b.k.is_multiple_of(if tile { 128 } else { 64 }));
     if tile && ws.is_none() {
         return None;
     }
