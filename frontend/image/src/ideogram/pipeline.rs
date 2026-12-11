@@ -18,7 +18,7 @@ use crate::ideogram::verifier::CaptionVerifier;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tessera_bundle::Overrides;
-use tessera_bundle::family::ideogram46::{fp8_rows, resident_bytes, transformer};
+use tessera_bundle::family::ideogram46::{fp8_rows, stage_bytes, transformer};
 use tessera_bundle::family::qwen3_vl::text_taps;
 use tessera_engine::form::BF16_FORM;
 use tessera_engine::ideogram46::{IN_CHANNELS, MAX_ADALN_STEPS, REF_ROWS, STEP_ROWS, TEXT_ROWS};
@@ -129,6 +129,8 @@ pub struct Ideogram46 {
     vae_budget: u64,
     magic: Option<MagicEngine>,
     offload: bool,
+    /// Whether offload leaves Magic Prompt open between requests.
+    keep_magic: bool,
     pub hook: Option<Box<dyn Hook>>,
 }
 
@@ -314,12 +316,16 @@ impl Ideogram46 {
             opts.text_encoder_dtype = "bf16".into();
         }
         let (dit, te) = (&opts.transformer_dtype, &opts.text_encoder_dtype);
-        let mut bytes = resident_bytes(&dir, dit, te)?;
+        let stages = stage_bytes(&dir, dit, te)?;
+        let mut magic = 0;
         if matches!(opts.magic_mode, MagicMode::Local | MagicMode::Auto) && has_adapter(&dir) {
-            let magic = planned_bytes(&dir, &tokenizer, &opts, &overrides.under("text_encoder"))?;
-            bytes = bytes.saturating_add(magic);
+            magic = planned_bytes(&dir, &tokenizer, &opts, &overrides.under("text_encoder"))?;
         }
+        let bytes = stages.iter().sum::<u64>().saturating_add(magic);
         let offload = platform.integrated && bytes > 0 && platform.memory < bytes.saturating_mul(2);
+        // Offload keeps Magic Prompt open beside the largest stage.
+        let largest = stages.iter().max().copied().unwrap_or(0);
+        let keep_magic = platform.memory >= magic.saturating_add(largest).saturating_mul(2);
         if offload && !settings.weight_streaming {
             return Err(format!(
                 "ideogram-4.6 exceeds resident RAM ({} bytes available); pass --allow-weight-streaming",
@@ -360,6 +366,7 @@ impl Ideogram46 {
             vae_budget: platform.memory.saturating_sub(bytes.saturating_mul(2)),
             magic: None,
             offload,
+            keep_magic,
             hook,
         };
         let will_magic = matches!(pipe.opts.magic_mode, MagicMode::Local | MagicMode::Auto)
@@ -572,7 +579,7 @@ impl Ideogram46 {
             }
             pieces.push(piece);
         }
-        if self.offload {
+        if self.offload && !self.keep_magic {
             self.magic = None;
         }
         let mut captions = Vec::with_capacity(pieces.len());

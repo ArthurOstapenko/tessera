@@ -777,16 +777,20 @@ const DIT_BODY: [&str; 9] = [
     ".w3.weight",
 ];
 
-/// Resident weight bytes for DiT form `dit`, encoder form `te`.
-pub fn resident_bytes(dir: &Path, dit: &str, te: &str) -> Result<u64> {
+/// Resident bytes of transformer, text encoder and VAE weights.
+pub fn stage_bytes(dir: &Path, dit: &str, te: &str) -> Result<[u64; 3]> {
     let size = |form: &str| -> Result<f64> {
         let name = if form == "fp8" { "mxfp8_rs" } else { form };
         let load = tessera_engine::form::named(name).ok_or(format!("no weight form `{form}`"))?;
         Ok(load.element_bytes())
     };
     let (dit_b, te_b) = (size(dit)?, size(te)?);
-    let mut total = 0.0;
-    for sub in ["transformer", "text_encoder", "vae"] {
+    let mut stages = [0; 3];
+    for (stage, sub) in stages
+        .iter_mut()
+        .zip(["transformer", "text_encoder", "vae"])
+    {
+        let mut total = 0.0;
         for s in tessera_bundle_core::offer(&dir.join(sub), None)?.slices() {
             let cond = s.name == "llm_cond_proj.weight" && dit != "fp8";
             let per = match sub {
@@ -797,8 +801,9 @@ pub fn resident_bytes(dir: &Path, dit: &str, te: &str) -> Result<u64> {
             };
             total += per * s.shape.iter().product::<usize>() as f64;
         }
+        *stage = total as u64;
     }
-    Ok(total as u64)
+    Ok(stages)
 }
 
 /// Whether `dir/transformer` holds every body matmul as per-row FP8.
