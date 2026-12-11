@@ -648,6 +648,8 @@ const BODY: [&str; 5] = ["qkv", "o", "w1", "w2", "w3"];
 #[derive(Clone)]
 struct Picker {
     base: Option<Repack>,
+    /// Block matmuls in `mxfp8_tile`, for the warp-specialized GEMM.
+    tile: Option<Repack>,
     /// NVFP4, its MXFP8 edge layers, and the fields kept MXFP8.
     fp4: Option<(Repack, u64, Vec<&'static str>)>,
     layers: u64,
@@ -662,7 +664,8 @@ impl Picker {
             return None;
         }
         let Some((fp4, edge, kept)) = &self.fp4 else {
-            return self.base;
+            let block = field != "llm_cond_proj";
+            return self.tile.filter(|_| block).or(self.base);
         };
         let layer = path.iter().find_map(|s| match s {
             PathSeg::Index(i) => Some(u64::from(*i)),
@@ -687,11 +690,23 @@ fn mxfp8() -> Result<Option<Repack>> {
 fn pick_repack(form: Option<&str>, layers: u64) -> Result<Picker> {
     let plain = |base| Picker {
         base,
+        tile: None,
         fp4: None,
         layers,
     };
     let text = match form {
         None | Some("mxfp8" | "fp8") => return Ok(plain(mxfp8()?)),
+        Some("mxfp8_tile") => {
+            let tile = Repack {
+                form: named("mxfp8_tile").ok_or("mxfp8_tile weight form unavailable")?,
+                align: [16, 256],
+                min_cols: 256,
+            };
+            return Ok(Picker {
+                tile: Some(tile),
+                ..plain(mxfp8()?)
+            });
+        }
         Some("bf16") => return Ok(plain(None)),
         Some("mxint8") => {
             let r = Repack::body("mxint8").ok_or("mxint8 weight form unavailable")?;
@@ -728,6 +743,7 @@ fn pick_repack(form: Option<&str>, layers: u64) -> Result<Picker> {
     }
     Ok(Picker {
         base: mxfp8()?,
+        tile: None,
         fp4: Some((fp4, edge, kept)),
         layers,
     })

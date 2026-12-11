@@ -29,7 +29,7 @@ pub(crate) mod verifier;
 #[cfg(test)]
 mod verifier_test;
 
-use tessera_engine::Knobs;
+use tessera_engine::{KNOB_TABLES, Knobs, Target};
 
 /// Fused kernels every Ideogram engine opts in to.
 const FUSED: [&str; 11] = [
@@ -68,4 +68,14 @@ pub(crate) fn step_knobs(user: &Knobs, fp8: bool) -> Result<(Knobs, Knobs), Stri
     late.set("flash_sage_d256:enable", 1)?;
     late.set("flash_sage_d256:fp8_pv", 0)?;
     Ok((early.then(user), late.then(user)))
+}
+
+/// Whether `chip` tiles block weights for the ws GEMM.
+pub(crate) fn tiled_blocks(user: &Knobs, chip: &str) -> bool {
+    const WS: &str = "cuda_mm_mxfp8_ws";
+    let Some(table) = KNOB_TABLES.iter().find(|t| t.kernel == WS) else {
+        return false;
+    };
+    let target = Target { rows: 0, chip };
+    user.read_opt(WS, "tile_weights", Some(&target), table.entries) == Some(1)
 }

@@ -10,6 +10,7 @@ use tessera_mem::block::{Block, Crumb, Encode, F32Scale, I8, I8Sym, Nibble, Scal
 use tessera_mem::ec_mxfp8::EcMxfp8;
 use tessera_mem::form::{MlaInt4, MlaInt4NoPe};
 use tessera_mem::mxfp8_rs::Mxfp8Rs;
+use tessera_mem::mxfp8_tile::Mxfp8Tile;
 use tessera_mem::nvfp4::Nvfp4Mma;
 use tessera_mem::screen::{Int4Bf16, Screen};
 
@@ -528,8 +529,96 @@ impl Load for Mxfp8Rs {
     }
 }
 
+/// Where element `i` of an `mxfp8_tile` buffer lies.
+// Bits 0-39 step, 40-47 row, 48-55 step rows, 56-62 column.
+#[helper("form_mxfp8_tile_at")]
+fn mxfp8_tile_at(p: Buf<U8>, i: u64) -> u64 {
+    let rows = p.word(4) as u64;
+    let cols = p.word(8) as u64;
+    let r = i / cols;
+    let c = i % cols;
+    let g0 = r / 128u64 * 128u64;
+    let g = if rows - g0 < 128u64 {
+        rows - g0
+    } else {
+        128u64
+    };
+    let t = 16u64 + g0 * (cols / 64u64) * 66u64 + c / 64u64 * g * 66u64;
+    t | ((r - g0) << 40u64) | (g << 48u64) | ((c % 64u64) << 56u64)
+}
+
+/// The E8M0 block scale of element `at`.
+#[helper("form_mxfp8_tile_scale")]
+fn mxfp8_tile_scale(p: Buf<U8>, at: u64) -> f32 {
+    let t = p + (at & 0xFF_FFFF_FFFFu64);
+    let rr = (at >> 40u64) & 255u64;
+    let g = (at >> 48u64) & 255u64;
+    let eb = t[g * 64u64 + rr * 2u64 + (at >> 56u64) / 32u64] as u32;
+    f32::from_bits(if eb == 0 {
+        0x0040_0000
+    } else if eb == 255 {
+        0x7FC0_0000
+    } else {
+        eb << 23
+    })
+}
+
+/// The byte offset of element `at`'s code, in its step.
+#[helper("form_mxfp8_tile_code")]
+fn mxfp8_tile_code(at: u64) -> u64 {
+    let rr = (at >> 40u64) & 255u64;
+    let cc = at >> 56u64;
+    (at & 0xFF_FFFF_FFFFu64)
+        + rr * 64u64
+        + (((cc / 16u64) ^ ((rr >> 1u64) & 3u64)) * 16u64)
+        + cc % 16u64
+}
+
+/// Element `i` of an `mxfp8_tile` buffer, for generic reads.
+#[helper("form_mxfp8_tile")]
+fn mxfp8_tile_elem(p: Buf<U8>, i: u64) -> f32 {
+    let at = mxfp8_tile_at(p, i);
+    mxfp8_tile_scale(p, at) * (p[mxfp8_tile_code(at)] as u32).e4m3(0)
+}
+
+/// Elements `i..i+4` of an `mxfp8_tile` buffer: one scale, four codes.
+#[helper("form_mxfp8_tile_x4")]
+fn mxfp8_tile_four(p: Buf<U8>, i: u64) -> F32x4 {
+    let at = mxfp8_tile_at(p, i);
+    let s = mxfp8_tile_scale(p, at);
+    let b = mxfp8_tile_code(at);
+    F32x4::new(
+        s * (p[b] as u32).e4m3(0),
+        s * (p[b + 1u64] as u32).e4m3(0),
+        s * (p[b + 2u64] as u32).e4m3(0),
+        s * (p[b + 3u64] as u32).e4m3(0),
+    )
+}
+
+impl Load for Mxfp8Tile {
+    fn header(&self) -> Vec<Helper> {
+        vec![
+            mxfp8_tile_at_ir(),
+            mxfp8_tile_scale_ir(),
+            mxfp8_tile_code_ir(),
+            mxfp8_tile_elem_ir(),
+            mxfp8_tile_four_ir(),
+        ]
+    }
+    fn ty(&self) -> &'static str {
+        "u8"
+    }
+    fn load(&self, name: &str, index: &str) -> String {
+        format!("form_mxfp8_tile({name}, {index})")
+    }
+    fn load4(&self, name: &str, index: &str) -> String {
+        format!("form_mxfp8_tile_x4({name}, {index})")
+    }
+}
+
 form!(EcMxfp8);
 form!(Mxfp8Rs);
+form!(Mxfp8Tile);
 form!(Int4Bf16);
 form!(Nvfp4Mma);
 form!(Screen);

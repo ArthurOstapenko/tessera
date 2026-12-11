@@ -1,6 +1,7 @@
 //! MXFP8 rows times one f32 scale per row.
 
 use crate::form::{Form, Read, form};
+use crate::headed::headed_form;
 use tessera_graph::{Bf16, DType, E4M3, E8M0};
 
 /// Form name in registries and plans.
@@ -27,12 +28,7 @@ fn total(rows: usize, cols: usize) -> usize {
 
 /// `(rows, cols)` from a valid header.
 pub fn dims(bytes: &[u8]) -> Option<(usize, usize)> {
-    let word = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
-    if word(0)? != MAGIC {
-        return None;
-    }
-    let (rows, cols) = (word(4)? as usize, word(8)? as usize);
-    (cols.is_multiple_of(BLOCK) && bytes.len() == total(rows, cols)).then_some((rows, cols))
+    crate::headed::dims(bytes, MAGIC, BLOCK, total)
 }
 
 /// E4M3 `codes` of `scales.len()` rows, each times its scale.
@@ -61,6 +57,8 @@ pub fn assemble(cols: usize, codes: &[u8], scales: &[f32]) -> Vec<u8> {
 pub struct Mxfp8Rs;
 
 impl Form for Mxfp8Rs {
+    headed_form!(HEAD, dims);
+
     fn name(&self) -> &'static str {
         NAME
     }
@@ -85,48 +83,8 @@ impl Form for Mxfp8Rs {
         }
     }
 
-    fn dtype(&self) -> DType {
-        DType::F32
-    }
-
-    fn count(&self, bytes: &[u8]) -> Option<usize> {
-        dims(bytes).map(|(rows, cols)| rows * cols)
-    }
-
-    fn read(&self) -> Read {
-        Read::Decode
-    }
-
-    fn fits_size(&self, elements: usize, bytes: usize) -> bool {
-        bytes > HEAD && bytes <= self.bytes(elements)
-    }
-
-    fn checks_bytes(&self) -> bool {
-        true
-    }
-
-    fn fits(&self, elements: usize, bytes: &[u8]) -> bool {
-        self.count(bytes) == Some(elements)
-    }
-
-    fn narrow(&self) -> bool {
-        true
-    }
-
-    fn fits_shape(&self, shape: &[usize], bytes: &[u8]) -> bool {
-        match (shape, dims(bytes)) {
-            (&[rows, cols], Some(got)) => got == (rows, cols),
-            (&[len], Some((rows, cols))) => len == rows * cols,
-            _ => false,
-        }
-    }
-
     fn element_bytes(&self) -> f64 {
         BLOCK_BYTES as f64 / BLOCK as f64
-    }
-
-    fn pack(&self, data: &[f32]) -> Vec<u8> {
-        self.pack_shape(&[1, data.len()], data)
     }
 
     /// Per-row FP8 with BF16 scales, as Ideogram 4.6 stores weights.
@@ -149,19 +107,6 @@ impl Form for Mxfp8Rs {
         let s_at = scales_at(rows, cols) + index / cols * 4;
         let scale = f32::from_le_bytes(bytes[s_at..s_at + 4].try_into().expect("4 bytes"));
         f32::from(E8M0(bytes[at])) * f32::from(E4M3(bytes[at + 1 + index % BLOCK])) * scale
-    }
-
-    fn unpack_all(&self, bytes: &[u8]) -> Vec<f32> {
-        let count = self.count(bytes).expect("valid mxfp8_rs header");
-        (0..count).map(|i| self.unpack(bytes, i)).collect()
-    }
-
-    fn share(&self, _: &[u8], _: [usize; 3], _: [usize; 2]) -> Option<Vec<u8>> {
-        None
-    }
-
-    fn shares(&self, _: &[usize], _: usize, _: usize) -> bool {
-        false
     }
 }
 

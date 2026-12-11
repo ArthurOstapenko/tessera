@@ -3,7 +3,7 @@
 use tessera_cuda_linear::mxfp8_prefill as pf;
 use tessera_device::{Backend, cuda_rule, f32_only, needs};
 use tessera_graph::{Act, Op, Order, Stage};
-use tessera_linear::io::{mxfp8_weight, rs_def};
+use tessera_linear::io::{mxfp8_weight, rs_def, tile_weight};
 use tessera_linear::{MatmulBase, MmDims, check_mm_base_with, match_mm_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
@@ -154,7 +154,7 @@ fn pick_site(tree: &Tree, mat: T) -> Option<DualSite> {
         return None;
     }
     let w2 = check_mm_base_with(tree, mat, true, false)?.ok()?;
-    if w2.x_mx8 || !mxfp8_weight(w2.form) || !w2.k.is_multiple_of(128) {
+    if w2.x_mx8 || !(mxfp8_weight(w2.form) || tile_weight(w2.form)) || !w2.k.is_multiple_of(128) {
         return None;
     }
     let mul_t = w2.x;
@@ -225,7 +225,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let knobs = pf::prefill_knobs(tree, b.m);
-    if b.m < knobs.min_rows_128 {
+    let tile = tile_weight(b.form);
+    if b.m < knobs.min_rows_128 && !tile {
         return None;
     }
     pf::check_bounds(b.m, b.k, site.k_in, 1)?;
@@ -247,6 +248,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             knobs.prep_blk,
         )
     });
+    let ws = crate::ws_mm::pick(tree, b.m, 2 * b.k, site.k_in, b.form)
+        .filter(|_| b.k.is_multiple_of(64));
+    if tile && ws.is_none() {
+        return None;
+    }
     let dual = Draft::new(
         CudaDualSwigluMxfp8 {
             m: b.m,
@@ -254,8 +260,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             k_in: site.k_in,
             form: b.form,
             min_blocks: knobs.mm_blk,
-            ws: crate::ws_mm::pick(tree, b.m, 2 * b.k, site.k_in)
-                .filter(|_| b.k.is_multiple_of(64)),
+            ws,
         },
         [Read::Draft(0), Read::Node(site.w1), Read::Node(site.w3)],
         pf::pre_len(b.m, b.k),

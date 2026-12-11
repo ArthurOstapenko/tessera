@@ -4,7 +4,7 @@ use tessera_cuda_linear::mxfp8_prefill as pf;
 use tessera_device::epilogue::{has_other, per_out};
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::Order;
-use tessera_linear::io::{epi_accepts, mxfp8_weight, rs_def, x_accepts};
+use tessera_linear::io::{epi_accepts, mxfp8_weight, rs_def, tile_weight, x_accepts};
 use tessera_linear::{MatmulBase, MmDims, check_mm_base_with, match_mm_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
@@ -29,14 +29,20 @@ tessera_registry::knob_table! {
     dense_max_k = 0, knob 0..=1048576;
     gain_dense = 1000, knob 1..=4000;
     gain_raw = 1000, knob 1..=4000;
+    gain_tile = 1000, knob 1..=4000;
     // Pipelines opt in. Other models keep their `o` kernels.
     attn_out = 0, knob 0..=1;
+    // Pipelines load block weights as `mxfp8_tile` for this kernel.
+    tile_weights = 0, knob 0..=1;
     min_rows = 1024, chip "sm_121";
     // Packing loses at w2's K=12288: 144 vs 163 TFLOPS.
     dense_max_k = 8192, chip "sm_121";
     // Measured TFLOPS per 1000 of the 128-row kernel's.
     gain_dense = 1250, chip "sm_121";
     gain_raw = 1140, chip "sm_121";
+    // Only this kernel reads tiles: priced as packed rows.
+    gain_tile = 1250, chip "sm_121";
+    tile_weights = 1, chip "sm_121";
 }
 
 /// Pipeline stages, and whether producers pack weight rows for `ldmatrix`.
@@ -46,14 +52,18 @@ pub(crate) struct WsCfg {
     pub dense: bool,
     /// Matrix rate per 1000 of other tile kernels.
     pub gain: u32,
+    /// Weights in `mxfp8_tile` steps, copied whole.
+    pub tile: bool,
 }
 
 impl WsCfg {
     /// Defines for one entry: 1 plain, 2 epilogue, 3 dual.
-    pub(crate) fn defs(self, entry: usize) -> [(&'static str, usize); 3] {
+    pub(crate) fn defs(self, entry: usize) -> [(&'static str, usize); 5] {
         [
             ("CWS_STAGES", self.stages as usize),
             ("CWS_DENSE", usize::from(self.dense)),
+            ("CWS_TILE", usize::from(self.tile)),
+            ("CWS_TILE_HEAD", tessera_mem::mxfp8_tile::HEAD),
             ("CWS_ENTRY", entry),
         ]
     }
@@ -61,14 +71,18 @@ impl WsCfg {
 
 /// Dynamic shared bytes: pipeline stages or the epilogue tile.
 pub(crate) const fn smem(cfg: WsCfg) -> usize {
-    let w = if cfg.dense { 128 * 64 + 256 } else { 128 * 80 };
+    let w = if cfg.dense || cfg.tile {
+        128 * 64 + 256
+    } else {
+        128 * 80
+    };
     let pipe = cfg.stages as usize * (256 * 64 + w + 1024 + 16);
     let out = 256 * 68 * 4;
     if pipe > out { pipe } else { out }
 }
 
-/// The configuration when this kernel takes the GEMM.
-pub(crate) fn pick(tree: &Tree, m: usize, n: usize, k: usize) -> Option<WsCfg> {
+/// This kernel's configuration, any rows for tiled weights.
+pub(crate) fn pick(tree: &Tree, m: usize, n: usize, k: usize, form: &dyn Stored) -> Option<WsCfg> {
     let tune = WsTune::at(
         &tree.knobs,
         Target {
@@ -76,17 +90,20 @@ pub(crate) fn pick(tree: &Tree, m: usize, n: usize, k: usize) -> Option<WsCfg> {
             chip: &tree.chip,
         },
     );
-    let on = tune.min_rows() > 0 && m >= tune.min_rows() && n >= 128 && k.is_multiple_of(256);
-    let dense = k <= tune.dense_max_k();
-    let gain = if dense {
-        tune.gain_dense()
-    } else {
-        tune.gain_raw()
+    let tile = tile_weight(form);
+    let tall = tune.min_rows() > 0 && m >= tune.min_rows();
+    let on = (tile || tall) && n >= 128 && k.is_multiple_of(256);
+    let dense = !tile && k <= tune.dense_max_k();
+    let gain = match (tile, dense) {
+        (true, _) => tune.gain_tile(),
+        (false, true) => tune.gain_dense(),
+        (false, false) => tune.gain_raw(),
     };
     on.then_some(WsCfg {
         stages: tune.stages() as u32,
         dense,
         gain: gain as u32,
+        tile,
     })
 }
 
@@ -193,7 +210,7 @@ fn pick_attn_out(tree: &Tree, mat: T) -> Option<AttnOut> {
         return None;
     }
     let b = check_mm_base_with(tree, mat, true, false)?.ok()?;
-    if b.x_mx8 || !mxfp8_weight(b.form) {
+    if b.x_mx8 || !(mxfp8_weight(b.form) || tile_weight(b.form)) {
         return None;
     }
     let attn = crate::packed_d256_fp8::peel_single_reshape(tree, b.x, mat)?;
@@ -205,7 +222,7 @@ fn pick_attn_out(tree: &Tree, mat: T) -> Option<AttnOut> {
 fn propose_attn_out(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (site, epi) = match_mm_site(tree, at, pick_attn_out)?;
     let b = &site.b;
-    pick(tree, b.m, b.n, b.k)?;
+    pick(tree, b.m, b.n, b.k, b.form)?;
     let target = Target {
         rows: b.m as u64,
         chip: &tree.chip,

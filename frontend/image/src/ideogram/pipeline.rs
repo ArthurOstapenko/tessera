@@ -307,6 +307,7 @@ impl Ideogram46 {
             // FP8 checkpoints keep their codes, others take MXFP8.
             opts.transformer_dtype = match platform.mxfp8_tile() {
                 Some(_) if fp8_rows(&dir)? => "fp8".into(),
+                Some(_) if super::tiled_blocks(&opts.shape, &platform.arch) => "mxfp8_tile".into(),
                 Some(_) => "mxfp8".into(),
                 None => "bf16".into(),
             };

@@ -65,12 +65,15 @@ pub(crate) fn push_mxfp8_mm_drafts(
         b.m,
         b.n,
     );
+    // Only the warp-specialized GEMM reads tiled weights.
+    let tile = tessera_linear::io::tile_weight(b.form);
+    let ks = if tile { 1 } else { ks };
     pf::check_bounds(b.m, b.n, b.k, ks)?;
     let reads = [Read::Draft(x_draft), Read::Node(b.w)]
         .into_iter()
         .chain(epi.other.map(Read::Node))
         .chain(epi.bias2.map(Read::Node));
-    if let Some(cfg) = ws_mm::pick(tree, b.m, b.n, b.k).filter(|_| ks == 1) {
+    if let Some(cfg) = ws_mm::pick(tree, b.m, b.n, b.k, b.form).filter(|_| ks == 1) {
         let mm = ws_mm::CudaWsMm {
             m: b.m,
             n: b.n,
@@ -83,6 +86,9 @@ pub(crate) fn push_mxfp8_mm_drafts(
         };
         drafts.push(Draft::new(mm, reads, b.m * b.n));
         return Some(());
+    }
+    if tile {
+        return None;
     }
     let strip = [knobs.min_rows_128.max(256), (b.k / 512).min(8).max(ks)];
     let mk_mm = |ks, e: Option<&Epi>| pf::CudaMxfp8Mm {

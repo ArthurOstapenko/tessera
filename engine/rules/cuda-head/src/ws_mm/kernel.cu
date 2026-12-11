@@ -19,10 +19,16 @@ using namespace tessera;
 #ifndef CWS_DENSE
 #define CWS_DENSE 0
 #endif
+// Weights in `mxfp8_tile` steps: one bulk copy per stage.
+#ifndef CWS_TILE
+#define CWS_TILE 0
+#endif
 // Producer registers: packing weight rows needs three loaded stages.
 #ifndef CWS_PREGS
-#define CWS_PREGS (CWS_DENSE ? 96 : 56)
+#define CWS_PREGS ((CWS_DENSE && !CWS_TILE) ? 96 : 56)
 #endif
+// Packed weight rows feed `ldmatrix`.
+#define CWS_LDM (CWS_DENSE || CWS_TILE)
 // Registers per thread at launch, rounded down to 8.
 #define CWS_POOL ((65536 / CWS_THREADS) / 8 * 8)
 #define CWS_CREGS ((CWS_POOL * CWS_THREADS - 128 * CWS_PREGS) / 256 / 8 * 8)
@@ -38,7 +44,10 @@ template <u32 ST>
 union alignas(16) CwsSmem {
     struct {
         u32 sx[ST][256][16];
-#if CWS_DENSE
+#if CWS_TILE
+        // Codes of 128 rows, then their u16 scale pairs.
+        u32 swt[ST][2112];
+#elif CWS_DENSE
         u32 swd[ST][128][16];
         u16 sws[ST][128];
 #else
@@ -82,7 +91,58 @@ TESSERA_FN void cws_swizzle(u32 nb, u32 mb, u32& bx, u32& by) {
     if (gid & 1u) by = mb - 1u - by;
 }
 
-#if CWS_DENSE
+#if CWS_LDM
+#if CWS_TILE
+// A weight step: codes to `img`, scales to `sc`.
+template <bool DUAL>
+TESSERA_FN void cws_wstep(u8* img, u8* sc, const u8* w0, const u8* w1, u32 rr, u32 g, u64* bar) {
+    if (DUAL) {
+        // Per 64 tile rows: 32 gate, then 32 up rows.
+#pragma unroll
+        for (u32 h = 0u; h < 2u; h++) {
+            u32 r = rr + (h << 5u);
+            cmx_tma_1d(img + (h << 12u), w0 + r * 64u, 2048u, bar);
+            cmx_tma_1d(img + (h << 12u) + 2048u, w1 + r * 64u, 2048u, bar);
+            cmx_tma_1d(sc + (h << 7u), w0 + 8192u + r * 2u, 64u, bar);
+            cmx_tma_1d(sc + (h << 7u) + 64u, w1 + 8192u + r * 2u, 64u, bar);
+        }
+    } else if (g == 128u && sc == img + 8192u) {
+        cmx_tma_1d(img, w0, 8448u, bar);
+    } else {
+        cmx_tma_1d(img, w0, g * 64u, bar);
+        cmx_tma_1d(sc, w0 + g * 64u, g * 2u, bar);
+    }
+}
+
+// Thread 0 bulk-copies xpre tiles and weight steps.
+template <u32 ST, bool DUAL>
+TESSERA_FN void cws_produce(CwsSmem<ST>& sm, const CwsSrc& src, u32 pt) {
+    if (pt != 0u) return;
+    u32 ns = src.k >> 6u, np = src.k >> 7u, by0 = src.r0 >> 7u, slot = 0u, ph = 0u;
+    bool hi = src.r0 + 128u < src.m;
+    const u32* xs = reinterpret_cast<const u32*>(src.xq + u64((src.m + 127u) & ~127u) * src.k) + u64(by0) * np * 128ull;
+    const u8* xt = src.xq + u64(by0) * ns * 8192ull;
+    // A step of `g` rows: codes, then scale pairs.
+    u32 g = DUAL ? 128u : src.rows, rr = src.n0 & 127u, rb = g * 66u;
+    u64 skip = CWS_TILE_HEAD + u64(src.n0 & ~127u) * ns * 66ull;
+#pragma unroll 1
+    for (u32 s = 0u; s < ns; s++) {
+        u64* bar = &sm.k.full[slot];
+        cws_wait(&sm.k.empty[slot], ph ^ 1u);
+        u8* img = reinterpret_cast<u8*>(sm.k.swt[slot]);
+        cmx_mbar_expect_tx(bar, (hi ? 17408u : 8704u) + rb);
+        cmx_tma_1d(&sm.k.sx[slot][0][0], xt + u64(s) * 8192ull, 8192u, bar);
+        cmx_tma_1d(&sm.k.sxs[slot][0], xs + (s >> 1u) * 128u, 512u, bar);
+        if (hi) {
+            cmx_tma_1d(&sm.k.sx[slot][128][0], xt + (u64(ns) + s) * 8192ull, 8192u, bar);
+            cmx_tma_1d(&sm.k.sxs[slot][128], xs + (np + (s >> 1u)) * 128u, 512u, bar);
+        }
+        cws_wstep<DUAL>(img, img + 8192u, src.w0 + skip + u64(s) * rb, src.w1 + skip + u64(s) * rb, rr, g, bar);
+        if (++slot == ST) { slot = 0u; ph ^= 1u; }
+    }
+}
+
+#else
 // Thread 0 sends xpre tiles. Threads pack weight rows.
 template <u32 O>
 TESSERA_FN void cws_pack(const u32 (&r)[20], u32 (&d)[16], u32& sc) {
@@ -166,6 +226,7 @@ TESSERA_FN void cws_produce(CwsSmem<ST>& sm, const CwsSrc& src, u32 pt) {
         if (++slot == ST) { slot = 0u; ph ^= 1u; }
     }
 }
+#endif
 
 // One k32 step on packed weight rows.
 template <u16 BB>
@@ -193,12 +254,22 @@ TESSERA_FN void cws_k32(const u32 (*swd)[16], const u16* sws, const u32 (*sx)[16
     }
 }
 
+#if CWS_TILE
+#define CWS_SWD(slot) reinterpret_cast<const u32(*)[16]>(sm.k.swt[slot])
+#define CWS_SWS(slot) reinterpret_cast<const u16*>(&sm.k.swt[slot][2048])
+#else
+#define CWS_SWD(slot) sm.k.swd[slot]
+#define CWS_SWS(slot) sm.k.sws[slot]
+#endif
+
 template <u32 ST, u32 P>
 TESSERA_FN void cws_step(CwsSmem<ST>& sm, const CmxIdx& idx, u32 s, u32& slot, u32& ph, float acc[4][8][4]) {
     (void)s;
     cws_wait(&sm.k.full[slot], ph);
-    cws_k32<u16(2u * P)>(sm.k.swd[slot], sm.k.sws[slot], sm.k.sx[slot], sm.k.sxs[slot], idx, 0u, acc);
-    cws_k32<u16(2u * P + 1u)>(sm.k.swd[slot], sm.k.sws[slot], sm.k.sx[slot], sm.k.sxs[slot], idx, 1u, acc);
+    const u32 (*swd)[16] = CWS_SWD(slot);
+    const u16* sws = CWS_SWS(slot);
+    cws_k32<u16(2u * P)>(swd, sws, sm.k.sx[slot], sm.k.sxs[slot], idx, 0u, acc);
+    cws_k32<u16(2u * P + 1u)>(swd, sws, sm.k.sx[slot], sm.k.sxs[slot], idx, 1u, acc);
     // TMA refills the slot: order this warp's reads before it.
     cmx_fence_tma_init();
     __syncwarp();
@@ -272,7 +343,7 @@ TESSERA_FN void cws_tile(CwsSmem<ST>& sm, const CwsSrc& src, Epi&& epi) {
     u32 tid = threadIdx.x, warp = tid >> 5u;
     if (tid == 0u) {
         for (u32 s = 0u; s < ST; s++) {
-            cmx_mbar_init(&sm.k.full[s], 129u);
+            cmx_mbar_init(&sm.k.full[s], CWS_TILE ? 1u : 129u);
             cmx_mbar_init(&sm.k.empty[s], 8u);
         }
         cmx_fence_tma_init();

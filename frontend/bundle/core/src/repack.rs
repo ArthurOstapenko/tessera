@@ -824,6 +824,11 @@ fn repack_2d(
     if target.name() == "ec_mxfp8" && c_cnt.is_multiple_of(tessera_engine::ec_mxfp8::CHUNK) {
         return repack_ec_mxfp8(src, stride, [r0, r_cnt, c0, c_cnt]);
     }
+    if target.name() == tessera_engine::mxfp8_tile::NAME && c_cnt.is_multiple_of(64) {
+        return tessera_engine::mxfp8_tile::assemble(r_cnt, c_cnt, |r, blocks| {
+            src.pack_mxfp8_row(r0 + r, c0, stride, c_cnt, blocks.as_flattened_mut());
+        });
+    }
     if target.bytes(0) != 0 || !c_cnt.is_multiple_of(target.block()) {
         // Rows widen on all cores, then pack whole.
         let mut all = vec![0.0f32; r_cnt * c_cnt];

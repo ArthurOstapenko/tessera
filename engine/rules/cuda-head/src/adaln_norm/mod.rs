@@ -3,7 +3,7 @@
 use tessera_cuda_linear::mxfp8_prefill as pf;
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Act, Op, Order, Stage, View};
-use tessera_linear::io::{cuda_needs, mxfp8_weight};
+use tessera_linear::io::{cuda_needs, mxfp8_weight, tile_weight};
 use tessera_linear::{MatmulBase, MmDims, check_mm_base_with, match_mm_site};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, writable};
 use tessera_lower::{
@@ -932,7 +932,11 @@ fn pick_adaln_mm(tree: &Tree, mat: T) -> Option<AdalnMmSite> {
         return None;
     }
     let b = check_mm_base_with(tree, mat, true, false)?.ok()?;
-    if b.x_mx8 || !mxfp8_weight(b.form) || b.n < 16 || !b.k.is_multiple_of(128) {
+    if b.x_mx8
+        || !(mxfp8_weight(b.form) || tile_weight(b.form))
+        || b.n < 16
+        || !b.k.is_multiple_of(128)
+    {
         return None;
     }
     Some(AdalnMmSite { mat, b })

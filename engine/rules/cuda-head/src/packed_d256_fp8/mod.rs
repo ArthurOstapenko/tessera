@@ -3,7 +3,7 @@
 use tessera_cuda_linear::mxfp8_prefill as pf;
 use tessera_device::{Backend, cuda_rule, f32_only, needs};
 use tessera_graph::{DType, DimName, Op, Order, View};
-use tessera_linear::io::mxfp8_weight;
+use tessera_linear::io::{mxfp8_weight, tile_weight};
 use tessera_linear::{MatmulBase, MmDims, check_mm_base_with, match_mm_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
@@ -670,7 +670,11 @@ fn pick_attn_o(tree: &Tree, mat: T) -> Option<AttnOSite> {
         return None;
     }
     let b = check_mm_base_with(tree, mat, true, false)?.ok()?;
-    if b.x_mx8 || !mxfp8_weight(b.form) || b.n < 16 || !b.k.is_multiple_of(256) {
+    if b.x_mx8
+        || !(mxfp8_weight(b.form) || tile_weight(b.form))
+        || b.n < 16
+        || !b.k.is_multiple_of(256)
+    {
         return None;
     }
     let attn_t = peel_single_reshape(tree, b.x, mat)?;
