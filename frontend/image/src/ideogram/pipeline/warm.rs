@@ -1,12 +1,12 @@
 //! Throwaway steps at load warm first requests.
 
-use super::{Denoise, Ideogram46, Mods};
+use super::{Denoise, Ideogram46};
 use crate::ideogram::magic::MagicEngine;
 use crate::ideogram::request::caption_ids;
 use crate::ideogram::schedule::{LogitNormalSchedule, PIXELS_PER_OUTPUT_TOKEN};
 use crate::ideogram::step::{StepConds, compute_adaln_mods, pack_step_meta, run_step};
-use tessera_engine::Tensor;
 use tessera_engine::ideogram46::IN_CHANNELS;
+use tessera_engine::{Input, Tensor};
 use tessera_tasks::Error;
 
 impl Ideogram46 {
@@ -51,7 +51,7 @@ impl Ideogram46 {
         let cond = StepConds::new(cond_h, img_ind, meta);
         if late {
             step_m.use_variant(1);
-            run_step(step_m, &cond, &zeros(grid), grid * grid, &mods)?;
+            run_step(step_m, &cond, &zeros(grid), grid * grid, Input::Host(&mods))?;
         }
         // The largest decoder first: the default one stays newest.
         if most > side {
@@ -67,7 +67,7 @@ impl Ideogram46 {
             seed: 0,
             grid: (grid, grid),
         };
-        let z = self.denoise(&d, &mut Mods::default(), 0)?;
+        let z = self.denoise(&d, 0)?;
         self.vae_decoder(grid, grid)?.decode(&z)?;
         if let Some(MagicEngine::Local(magic)) = &self.magic {
             magic.warm()?;

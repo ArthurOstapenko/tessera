@@ -13,7 +13,8 @@ use crate::ideogram::schedule::{
     QWEN3_VL_TAPS, TURBO_ALPHA, TURBO_MU, TURBO_STD, TURBO_STEPS, plan_tokens,
 };
 use crate::ideogram::step::{
-    Projected, StepConds, compute_adaln_mods, pack_step_meta, project_cond, run_step, text_inputs,
+    Mods, Projected, StepConds, compute_adaln_mods, pack_step_meta, project_cond, run_step,
+    text_inputs,
 };
 use crate::ideogram::vae::{Half, Lru, Vae, VaeDecoder, VaeEncoder};
 use crate::ideogram::verifier::CaptionVerifier;
@@ -135,6 +136,7 @@ pub struct Ideogram46 {
     vae: Lru<Vae>,
     /// Device bytes cached VAE models may hold together.
     vae_budget: u64,
+    mods: Mods,
     magic: Option<MagicEngine>,
     offload: bool,
     /// Whether offload leaves Magic Prompt open between requests.
@@ -374,6 +376,7 @@ impl Ideogram46 {
             vae: Lru::default(),
             // Memory past twice the weights, the room `offload` keeps.
             vae_budget: platform.memory.saturating_sub(bytes.saturating_mul(2)),
+            mods: Mods::default(),
             magic: None,
             offload,
             keep_magic,
@@ -681,12 +684,11 @@ impl Ideogram46 {
             seed,
             grid: (grid_h, grid_w),
         };
-        let mut mods = Mods::default();
         let finish = |rgb| finish.finish(piece, rgb);
         let images = if self.offload {
             let mut latents = Vec::with_capacity(n);
             for sample_i in 0..n {
-                latents.push(self.denoise(&denoise, &mut mods, sample_i)?);
+                latents.push(self.denoise(&denoise, sample_i)?);
             }
             self.cond_model = None;
             self.adaln_model = None;
@@ -698,7 +700,7 @@ impl Ideogram46 {
             pipelined(latents, decode, finish)?
         } else {
             let make = |sample_i| {
-                let z = self.denoise(&denoise, &mut mods, sample_i)?;
+                let z = self.denoise(&denoise, sample_i)?;
                 self.wanted()?;
                 self.vae_decoder(grid_h, grid_w)?.decode(&z)
             };
@@ -711,12 +713,7 @@ impl Ideogram46 {
     }
 
     /// Denoises sample `sample_i` of one prompt from its seeded noise.
-    fn denoise(
-        &mut self,
-        d: &Denoise,
-        mods: &mut Mods,
-        sample_i: usize,
-    ) -> Result<Vec<f32>, Error> {
+    fn denoise(&mut self, d: &Denoise, sample_i: usize) -> Result<Vec<f32>, Error> {
         let (grid_h, grid_w) = d.grid;
         let img_rows = grid_h * grid_w;
         let (steps, sched) = (d.steps, d.sched);
@@ -742,22 +739,19 @@ impl Ideogram46 {
                 h.before(&step_ctx, &mut z)?;
             }
             let adaln_m = self.adaln_model.as_mut().expect("adaln model");
-            let single;
+            let (single, cached);
             let mod_all = match self.hook.is_none() {
                 true => {
                     let first = idx / chunk * chunk;
-                    if mods.from != first {
-                        let ts: Vec<f32> = (first..(first + chunk).min(steps))
-                            .map(|i| sched.at(i, steps))
-                            .collect();
-                        mods.all = compute_adaln_mods(adaln_m, &ts, hidden, layers)?;
-                        mods.from = first;
-                    }
-                    &mods.all[idx - first]
+                    let ts: Vec<f32> = (first..(first + chunk).min(steps))
+                        .map(|i| sched.at(i, steps))
+                        .collect();
+                    cached = self.mods.get(adaln_m, &ts, hidden, layers)?;
+                    Input::Resident(&cached[idx - first])
                 }
                 false => {
                     single = compute_adaln_mods(adaln_m, &[t_curr], hidden, layers)?;
-                    &single[0]
+                    Input::Host(&single[0])
                 }
             };
             let early = TURBO_STEPS.saturating_sub(self.late_steps());
@@ -811,21 +805,6 @@ struct Denoise {
     guidance: f32,
     seed: u64,
     grid: (usize, usize),
-}
-
-/// AdaLN modulations for one chunk of steps, from step `from`.
-struct Mods {
-    all: Vec<Tensor>,
-    from: usize,
-}
-
-impl Default for Mods {
-    fn default() -> Self {
-        Self {
-            all: Vec::new(),
-            from: usize::MAX,
-        }
-    }
 }
 
 /// Handle to an [`Ideogram46`] worker thread.

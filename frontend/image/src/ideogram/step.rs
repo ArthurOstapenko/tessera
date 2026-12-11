@@ -2,6 +2,7 @@
 
 use crate::ideogram::schedule::{MAX_TEXT_TOKENS, image_position_ids, reference_position_ids};
 use crate::snapback::GrayMask;
+use std::sync::Arc;
 use tessera_engine::ideogram46::{IN_CHANNELS, MAX_ADALN_STEPS, REF_CHANNELS, sinusoidal};
 use tessera_engine::{Bf16, Input, Model, Resident, Tensor};
 use tessera_tasks::Error;
@@ -119,6 +120,43 @@ pub(super) fn compute_adaln_mods(
     Ok(out)
 }
 
+/// Schedules whose modulations stay cached.
+const MOD_SCHEDULES: usize = 4;
+
+/// AdaLN modulations by the timesteps they hold, newest last.
+#[derive(Default)]
+pub(super) struct Mods {
+    items: Vec<(Vec<u32>, Arc<[Resident]>)>,
+}
+
+impl Mods {
+    /// Each step's modulations for timesteps `ts`, computed on a miss.
+    pub(super) fn get(
+        &mut self,
+        adaln_m: &mut Model,
+        ts: &[f32],
+        hidden: usize,
+        layers: usize,
+    ) -> Result<Arc<[Resident]>, Error> {
+        let key: Vec<u32> = ts.iter().map(|t| t.to_bits()).collect();
+        match self.items.iter().position(|(k, _)| *k == key) {
+            Some(at) => {
+                let hit = self.items.remove(at);
+                self.items.push(hit);
+            }
+            None => {
+                let all = compute_adaln_mods(adaln_m, ts, hidden, layers)?;
+                if self.items.len() == MOD_SCHEDULES {
+                    self.items.remove(0);
+                }
+                self.items
+                    .push((key, all.into_iter().map(Resident::new).collect()));
+            }
+        }
+        Ok(self.items.last().expect("the entry in use").1.clone())
+    }
+}
+
 /// Step `s` of every layer's modulations, with `tanh` gates.
 fn repack_step(buf: &mut [f32], vals: &[&[f32]], s: usize, hidden: usize) {
     for (l, vals) in vals.iter().enumerate() {
@@ -205,14 +243,14 @@ pub(super) fn run_step(
     conds: &StepConds,
     z: &[f32],
     img_rows: usize,
-    mod_all: &Tensor,
+    mod_all: Input<'_>,
 ) -> Result<Vec<f32>, Error> {
     let z_t = Tensor::f32(vec![img_rows, IN_CHANNELS as usize], z.to_vec());
     let inputs = [
         Input::Resident(&conds.cond_h),
         Input::Host(&z_t),
         Input::Resident(&conds.img_ind),
-        Input::Host(mod_all),
+        mod_all,
         Input::Resident(&conds.positions),
         Input::Resident(&conds.bounds),
     ];
