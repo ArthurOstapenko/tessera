@@ -520,7 +520,14 @@ impl Source {
 fn apply(options: &mut Options, flag: &str, value: Option<String>) -> Result<(), Stop> {
     match value {
         None if options.switch(flag) => Ok(()),
-        Some(value) => options.flag(flag, value).ok_or(Stop::Usage),
+        Some(value) => match options.flag(flag, value.clone()) {
+            Some(()) => Ok(()),
+            // A task flag whose value fails its check.
+            None if tessera_serve::task::owned(flag).is_some() => {
+                Err(Stop::Failed(format!("invalid value `{value}` for {flag}")))
+            }
+            None => Err(Stop::Usage),
+        },
         None => Err(Stop::Usage),
     }
 }

@@ -1,4 +1,4 @@
-use crate::source::{Origin, Source, router_origin, split};
+use crate::source::{Origin, Source, Stop, router_origin, split};
 use tessera_engine::progress::Progress;
 
 const GLM53: &str = concat!(
@@ -39,6 +39,8 @@ fn options_carry_rules() {
     assert_eq!(names, ["glm53_moe"]);
     assert_eq!(lower.favor.as_deref(), Some("glm53_moe"));
     assert!(options.module.is_some());
+    let bad = source.options(&words(&["--steps", "off"])).err();
+    assert!(matches!(bad, Some(Stop::Failed(m)) if m.contains("--steps")));
 }
 
 /// The built-in recipe reads, with its weights and a manifest.
