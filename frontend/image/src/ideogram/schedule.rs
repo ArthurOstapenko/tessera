@@ -197,6 +197,19 @@ fn check_image_size(name: &str, width: usize, height: usize) -> Result<(), Error
     Ok(())
 }
 
+/// Output tokens a `--image-size` of `px` plans for.
+pub(crate) fn plan_tokens(px: usize) -> Result<usize, Error> {
+    let most = MAX_IMAGE_PIXELS.isqrt();
+    let p = PIXELS_PER_OUTPUT_TOKEN;
+    if !px.is_multiple_of(p) || !(MIN_IMAGE_SIDE..=most).contains(&px) {
+        return Err(format!(
+            "--image-size {px} must be a multiple of {p} from {MIN_IMAGE_SIDE} to {most}"
+        )
+        .into());
+    }
+    Ok((px / p) * (px / p))
+}
+
 /// Snaps `(width, height)` down to multiples of 32 and <= 4096^2.
 pub(crate) fn snap_reference_size(width: usize, height: usize) -> (usize, usize) {
     let p = PIXELS_PER_REF_TOKEN;

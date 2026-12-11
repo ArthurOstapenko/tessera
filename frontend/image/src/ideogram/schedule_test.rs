@@ -89,3 +89,12 @@ fn batch_output_sizes() {
         assert!(err.starts_with("width and height are required"), "{err}");
     }
 }
+
+#[test]
+fn image_size_flag() {
+    assert_eq!(plan_tokens(1024).unwrap(), 4096);
+    assert_eq!(plan_tokens(4096).unwrap(), 65_536);
+    for bad in [0, 128, 1000, 4112] {
+        assert!(plan_tokens(bad).is_err(), "{bad}");
+    }
+}

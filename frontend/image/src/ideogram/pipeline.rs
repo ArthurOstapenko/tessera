@@ -6,8 +6,8 @@ use crate::ideogram::overlap::pipelined;
 use crate::ideogram::safety::{HiveKeys, screen_image, screen_prompt};
 use crate::ideogram::schedule::{
     AE_SCALE_FACTOR, LogitNormalSchedule, MAX_REF_TOKENS, MAX_TEXT_TOKENS, PIXELS_PER_OUTPUT_TOKEN,
-    QWEN3_VL_TAPS, TURBO_ALPHA, TURBO_MU, TURBO_STD, TURBO_STEPS, check_references, resolve_sizes,
-    snap_reference_size,
+    QWEN3_VL_TAPS, TURBO_ALPHA, TURBO_MU, TURBO_STD, TURBO_STEPS, check_references, plan_tokens,
+    resolve_sizes, snap_reference_size,
 };
 use crate::ideogram::step::{
     StepConds, compute_adaln_mods, decode_gray_mask, pack_step_meta, project_cond,
@@ -274,15 +274,7 @@ impl Ideogram46 {
         progress: &Progress,
     ) -> Result<Self, Error> {
         let tokenizer = Hf::open(&dir.join("tokenizer/tokenizer.json"))?;
-        let side_tokens = opts.largest / PIXELS_PER_OUTPUT_TOKEN;
-        if side_tokens == 0 {
-            return Err(format!(
-                "--image-size {} is below one {PIXELS_PER_OUTPUT_TOKEN} px token",
-                opts.largest
-            )
-            .into());
-        }
-        let max_img = side_tokens * side_tokens;
+        let max_img = plan_tokens(opts.largest)?;
         let max_cond = MAX_TEXT_TOKENS + MAX_REF_TOKENS;
 
         let platform = tessera_engine::sizer::platform(&settings);
