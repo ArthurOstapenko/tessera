@@ -96,7 +96,8 @@ fn near_narrow_parity() {
         .into_iter()
         .find(|s| s.gpu() == Some(Cuda))
         .filter(|_| picked() == Some(Cuda));
-    let (h, w) = (8usize, 6usize);
+    // 50 rows: half-warps of the last warp straddle the end.
+    let (h, w) = (10usize, 5usize);
     let pixels = h * w;
     let ids = Tensor::u32(vec![pixels, 9], neighbours(h, w));
 

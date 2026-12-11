@@ -38,6 +38,7 @@ TESSERA_FN void near_narrow_out_bf16_vec8(
     u32 taps,
     u32 k,
     u32 hlane,
+    bool live,
     bool y_bf16,
     bool has_bias,
     bool b_bf16) {
@@ -50,7 +51,7 @@ TESSERA_FN void near_narrow_out_bf16_vec8(
 #pragma unroll
     for (u32 co = 0u; co < MAX_CO; co++) acc[co] = 0.0f;
 
-    for (u32 t = 0u; t < taps; t++) {
+    for (u32 t = 0u; live && t < taps; t++) {
         const u32 id = ids[id_off + t];
         if (id >= in_pixels) continue;
         const u64 x_row = base + u64(id) * u64(cin);
@@ -93,7 +94,7 @@ TESSERA_FN void near_narrow_out_bf16_vec8(
             for (u32 mask = 8u; mask >= 1u; mask >>= 1u) {
                 v += __shfl_xor_sync(0xffffffffu, v, mask);
             }
-            if (hlane == 0u) {
+            if (live && hlane == 0u) {
                 if (has_bias) v += nn_ld(bias, u64(co), b_bf16);
                 nn_st(out, u64(row) * u64(cout) + u64(co), v, y_bf16);
             }
@@ -195,17 +196,19 @@ extern "C" __global__ __launch_bounds__(NN_THREADS, NN_MIN_BLK) void near_narrow
         const u32 hw = tid >> 4u;
         const u32 hlane = tid & 15u;
         const u32 base = blockIdx.x * NN_OUT_ROWS + hw * 4u;
+        // Both half-warps reach every shuffle, live rows or not.
         for (u32 pr = 0u; pr < 4u; pr++) {
             const u32 row = base + pr;
-            if (row >= rows) break;
+            const bool live = row < rows;
+            if (!__any_sync(0xffffffffu, live)) break;
             if (cout <= 4u) {
                 near_narrow_out_bf16_vec8<4u>(
                     static_cast<const u16*>(x), sw, ids, bias, out, row, pixels, in_pixels, cin,
-                    cout, taps, k, hlane, y_bf16, has_bias, b_bf16);
+                    cout, taps, k, hlane, live, y_bf16, has_bias, b_bf16);
             } else {
                 near_narrow_out_bf16_vec8<16u>(
                     static_cast<const u16*>(x), sw, ids, bias, out, row, pixels, in_pixels, cin,
-                    cout, taps, k, hlane, y_bf16, has_bias, b_bf16);
+                    cout, taps, k, hlane, live, y_bf16, has_bias, b_bf16);
             }
         }
         return;
