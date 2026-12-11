@@ -27,9 +27,16 @@ tessera_registry::knob_table! {
     min_rows = 0, knob 0..=65536;
     stages = 3, knob 2..=3;
     dense_max_k = 0, knob 0..=1048576;
+    gain_dense = 1000, knob 1..=4000;
+    gain_raw = 1000, knob 1..=4000;
+    // Pipelines opt in. Other models keep their `o` kernels.
+    attn_out = 0, knob 0..=1;
     min_rows = 1024, chip "sm_121";
     // Packing loses at w2's K=12288: 144 vs 163 TFLOPS.
     dense_max_k = 8192, chip "sm_121";
+    // Measured TFLOPS per 1000 of the 128-row kernel's.
+    gain_dense = 1250, chip "sm_121";
+    gain_raw = 1140, chip "sm_121";
 }
 
 /// Pipeline stages, and whether producers pack weight rows for `ldmatrix`.
@@ -37,6 +44,8 @@ tessera_registry::knob_table! {
 pub(crate) struct WsCfg {
     pub stages: u32,
     pub dense: bool,
+    /// Matrix rate per 1000 of other tile kernels.
+    pub gain: u32,
 }
 
 impl WsCfg {
@@ -68,9 +77,16 @@ pub(crate) fn pick(tree: &Tree, m: usize, n: usize, k: usize) -> Option<WsCfg> {
         },
     );
     let on = tune.min_rows() > 0 && m >= tune.min_rows() && n >= 128 && k.is_multiple_of(256);
+    let dense = k <= tune.dense_max_k();
+    let gain = if dense {
+        tune.gain_dense()
+    } else {
+        tune.gain_raw()
+    };
     on.then_some(WsCfg {
         stages: tune.stages() as u32,
-        dense: k <= tune.dense_max_k(),
+        dense,
+        gain: gain as u32,
     })
 }
 
@@ -156,6 +172,7 @@ fn ws_load(k: &CudaWsMm, rows: usize) -> Option<Load> {
     };
     let mut load = big.load(rows)?;
     load.group_bytes = smem(k.cfg) as f64;
+    load.trip.mma = f64::from(k.cfg.gain) / 1000.0;
     Some(load)
 }
 
@@ -188,7 +205,13 @@ fn propose_attn_out(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (site, epi) = match_mm_site(tree, at, pick_attn_out)?;
     let b = &site.b;
     pick(tree, b.m, b.n, b.k)?;
-    if !pf::epi_supported(tree, at, site.mat, &epi) {
+    let target = Target {
+        rows: b.m as u64,
+        chip: &tree.chip,
+    };
+    if WsTune::at(&tree.knobs, target).attn_out() == 0
+        || !pf::epi_supported(tree, at, site.mat, &epi)
+    {
         return None;
     }
     let knobs = pf::prefill_knobs(tree, b.m);

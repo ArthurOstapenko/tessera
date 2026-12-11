@@ -35,6 +35,8 @@ pub struct Ops {
     pub e2m1: f64,
     /// Whether cache loads wait for memory loads to finish.
     pub serial: bool,
+    /// Matrix rate over other tile kernels. Zero means equal.
+    pub mma: f64,
 }
 
 /// Decode instructions one probed trip costs, fitted on trellis kernels.

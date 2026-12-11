@@ -309,7 +309,8 @@ impl Nvidia {
             true => l.threads as f64 * l.trips * t.fp8_flops / fp8_rate,
             false => 0.0,
         };
-        let compute = (tiled / s.fp16.value + fp8) * share;
+        let gain = if t.mma > 0.0 { t.mma } else { 1.0 };
+        let compute = (tiled / s.fp16.value + fp8) * share / gain;
         let limits = [
             (Limit::Issue, seconds(issue)),
             (Limit::Pipe, seconds(pipe)),

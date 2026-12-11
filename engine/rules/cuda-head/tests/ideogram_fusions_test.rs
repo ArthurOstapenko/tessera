@@ -120,8 +120,8 @@ fn has(plan: &Plan, kernel: &str) -> bool {
 
 /// Warp-specialized GEMMs under `rule`, on small tiles too.
 fn ws_dev(mut dev: Device, rule: &str, dense_max_k: usize) -> Device {
-    let kvs = format!("ws:min_rows=128 ws:dense_max_k={dense_max_k} prefill:min_groups_128=1");
-    for kv in kvs.split(' ') {
+    let kvs = format!("ws:min_rows=128 ws:attn_out=1 ws:dense_max_k={dense_max_k}");
+    for kv in kvs.split(' ').chain(["prefill:min_groups_128=1"]) {
         dev.knobs.parse(&format!("cuda_mm_mxfp8_{kv}")).unwrap();
     }
     dev.favoring(rule)

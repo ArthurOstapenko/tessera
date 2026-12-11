@@ -122,6 +122,7 @@ fn dual_load(k: &CudaDualSwigluMxfp8, _: usize) -> Option<Load> {
     load.trip.loads = 10_240.0 / (group as f64 * 16.0);
     load.trip.width = 16.0;
     load.trip.fp8_flops = (2 * bm * 128 * 64 / group) as f64;
+    load.trip.mma = k.ws.map_or(0.0, |cfg| f64::from(cfg.gain) / 1000.0);
     Some(load)
 }
 

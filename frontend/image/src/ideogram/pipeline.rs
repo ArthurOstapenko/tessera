@@ -235,8 +235,8 @@ impl Ideogram46 {
             shape: self.opts.shape.clone(),
             ..Recipe::default()
         };
-        // Both attentions output BF16, so `o` takes the plain prep.
-        s_recipe.favor = Some("cuda_mm_mxfp8_ws_o".into());
+        // Both attentions write BF16: `o` may take the ws GEMM.
+        s_recipe.shape.set("cuda_mm_mxfp8_ws:attn_out", 1)?;
         if self.opts.fp8_attention {
             s_recipe.shape.set("flash_sage_d256:enable", 1)?;
         }
