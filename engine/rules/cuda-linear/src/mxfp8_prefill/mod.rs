@@ -346,6 +346,7 @@ pub fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
     row_plan = Some(tessera_lower::RowPlan { rows: self.m, align: 128, min_rows: 128, row_reads: 1, packed_reads: 0, packed_writes: 1, stream_reads: 0, stream_writes: 0 }),
     slice_rows = Some((tessera_lower::KernelRef::new(Self { m: rows, evict: if rows <= 512 { self.evict.or(Some(0)) } else { self.evict }, ..*self }), vec![pre_len(rows, self.k)])),
     unproven,
+    pdl,
 )]
 struct CudaMxfp8Prep {
     m: usize,

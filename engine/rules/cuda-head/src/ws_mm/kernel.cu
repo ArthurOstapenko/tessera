@@ -285,10 +285,21 @@ TESSERA_FN void cws_tile(CwsSmem<ST>& sm, const CwsSrc& src, Epi&& epi) {
            (((src.k >> 8u) & 1u) & (g & 1u)) << 3u, ((lane >> 4u) << 3u) | (lane & 7u), (lane >> 3u) & 1u};
     u32 slot = 0u, ph = 0u;
     float acc[4][8][4] = {};
+    if (src.r0 + idx.m_base < src.m) {
 #pragma unroll 1
-    for (u32 s = 0u; s < (src.k >> 6u); s += 2u) {
-        cws_step<ST, 0u>(sm, idx, s, slot, ph, acc);
-        cws_step<ST, 1u>(sm, idx, s + 1u, slot, ph, acc);
+        for (u32 s = 0u; s < (src.k >> 6u); s += 2u) {
+            cws_step<ST, 0u>(sm, idx, s, slot, ph, acc);
+            cws_step<ST, 1u>(sm, idx, s + 1u, slot, ph, acc);
+        }
+    } else {
+        // Rows all past `m`: keep only the stage handshakes.
+#pragma unroll 1
+        for (u32 s = 0u; s < (src.k >> 6u); s++) {
+            cws_wait(&sm.k.full[slot], ph);
+            __syncwarp();
+            if ((idx.tid & 31u) == 0u) cws_arrive(&sm.k.empty[slot]);
+            if (++slot == ST) { slot = 0u; ph ^= 1u; }
+        }
     }
     epi(acc, idx);
 }

@@ -28,6 +28,7 @@ tessera_registry::knob_table! {
     stages = 3, knob 2..=3;
     dense_max_k = 0, knob 0..=1048576;
     min_rows = 1024, chip "sm_121";
+    // Packing loses at w2's K=12288: 144 vs 163 TFLOPS.
     dense_max_k = 8192, chip "sm_121";
 }
 
@@ -99,6 +100,7 @@ pub(crate) fn ws_needs(cfg: WsCfg) -> Needs {
     row_plan = Some(tessera_lower::RowPlan { rows: self.m, align: 256, min_rows: 256, row_reads: if has_other(self.mode) && per_out(self.mode) { 4 } else { 0 }, packed_reads: 1, packed_writes: 0, stream_reads: 0, stream_writes: 0 }),
     slice_rows = pf::check_bounds(rows, self.n, self.k, 1).map(|()| (tessera_lower::KernelRef::new(Self { m: rows, ..*self }), vec![rows * self.n])),
     unproven,
+    pdl,
 )]
 pub(crate) struct CudaWsMm {
     pub m: usize,
