@@ -247,7 +247,11 @@ fn packed_load(k: &PackedAttend, len: usize) -> Option<Load> {
         reads: vec![q_bytes, kv_bytes, kv_bytes],
         written: (y_w * len) as f64,
         flight: 1024.0,
-        group_bytes: packed_smem(k.rocm, a.width, k.x_bf16, k.wide) as f64,
+        group_bytes: if packed_hpad(a.width) == 256 {
+            packed_smem(k.rocm, a.width, k.x_bf16, k.wide) as f64
+        } else {
+            0.0
+        },
         ..Load::default()
     };
     load.trip.fresh = 1.0;
@@ -334,9 +338,11 @@ fn check_packed(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, Str
     } else {
         FA2_CUDA_MAX_DIM
     };
-    if a.width == 0 || a.width > max_dim || !a.width.is_multiple_of(8) {
+    // Past 128, only width 256 has parity tests.
+    let tested = a.width <= FA2_ROCM_MAX_DIM || a.width == max_dim;
+    if a.width == 0 || !tested || !a.width.is_multiple_of(8) {
         return Some(Err(format!(
-            "head width {} (requires 8..={max_dim}, multiple of 8)",
+            "head width {} (requires 8..={FA2_ROCM_MAX_DIM} or {max_dim}, multiple of 8)",
             a.width
         )));
     }

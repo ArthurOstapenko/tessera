@@ -140,6 +140,9 @@ fn packed_gpu_selection() {
         &cu_dev,
         "flash_packed_cuda",
     );
+    // Widths between 128 and 256 have no parity test yet.
+    let mid = lower(&packed_graph(4, 4, 192, false), 0, &[(Rows, 128)], &cu_dev).unwrap();
+    assert!(mid.steps.iter().all(|s| s.rule != "flash_packed_cuda"));
     for (be, arch, want, backend) in [
         ("cuda", "sm_120", "flash_packed_cuda", Backend::Cuda),
         ("rocm", "gfx1151", "flash_packed_rocm", Backend::Rocm),
