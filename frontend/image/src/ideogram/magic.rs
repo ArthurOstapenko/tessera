@@ -41,8 +41,6 @@ const PROMPT_BUDGET: usize = 12_288;
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(600);
 const RETRIES: u64 = 2;
 
-const ELEM_KEY_ORDER_TEXT: &[&str] = &["type", "bbox", "text", "desc", "color_palette"];
-const ELEM_KEY_ORDER_OBJ: &[&str] = &["type", "bbox", "desc", "color_palette"];
 const INSTR_KEY_ORDER: &[&str] = &[
     "high_level_instruction",
     "content_change_instructions",
@@ -322,27 +320,30 @@ fn stripped(response: &str, strip_bboxes: bool) -> Result<Value, Error> {
     Ok(val)
 }
 
-/// Hosted T2I caption: `strip_aspect_ratio_and_bboxes`, keys kept in order.
-pub(super) fn strip_caption(response: &str, strip_bboxes: bool) -> Result<String, Error> {
-    Ok(serde_json::to_string(&stripped(response, strip_bboxes)?)?)
+/// Keep provider order unless the verifier rejects it.
+fn hosted_caption(response: &str, strip_bboxes: bool, accept: &Accept) -> Result<String, Fault> {
+    let mut val = stripped(response, strip_bboxes).map_err(|e| Fault::Answer(e.to_string()))?;
+    let raw = val.to_string();
+    match accept(&raw) {
+        Ok(()) => Ok(raw),
+        Err(Fault::Answer(why)) => {
+            super::verifier::order_caption(&mut val);
+            let ordered = val.to_string();
+            if raw == ordered {
+                return Err(Fault::Answer(why));
+            }
+            accept(&ordered)?;
+            Ok(ordered)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// LoRA T2I caption: stripped, element keys in verifier order.
 pub(super) fn parse_t2i_caption(response: &str) -> Result<String, Error> {
     let mut val = stripped(response, true)?;
     for obj in elements(&mut val) {
-        let mut reordered = Map::new();
-        for &k in ELEM_KEY_ORDER_TEXT.iter().chain(ELEM_KEY_ORDER_OBJ.iter()) {
-            if !reordered.contains_key(k)
-                && let Some(v) = obj.shift_remove(k)
-            {
-                reordered.insert(k.to_string(), v);
-            }
-        }
-        for (k, v) in std::mem::take(obj) {
-            reordered.insert(k, v);
-        }
-        *obj = reordered;
+        super::verifier::order_element(obj);
     }
     Ok(serde_json::to_string(&val)?)
 }

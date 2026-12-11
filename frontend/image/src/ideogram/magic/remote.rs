@@ -3,8 +3,8 @@
 use super::schema::CallKind;
 use super::{
     Accept, Allowance, Ask, Completion, Expansion, Fault, GenDefaults, SystemPrompts, accepted,
-    expand_as_trained, extract_instruction_caption, i2i_user_text, png_data_url, preview_utf8,
-    strip_caption, strip_code_fences,
+    expand_as_trained, extract_instruction_caption, hosted_caption, i2i_user_text, png_data_url,
+    preview_utf8, strip_code_fences,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -336,7 +336,7 @@ impl HostedMagicPrompt {
             });
         }
         let resp = self.chat(t2i_messages(ask.prompt, ask.aspect_ratio)?)?;
-        let caption = accepted(strip_caption(&resp, self.strip_bboxes), accept).map_err(fail)?;
+        let caption = hosted_caption(&resp, self.strip_bboxes, accept).map_err(fail)?;
         Ok(Expansion {
             caption,
             brief: None,

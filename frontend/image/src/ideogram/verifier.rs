@@ -39,6 +39,47 @@ const INSTR_ENTRY_ORDER: &[&str] = &["type", "desc"];
 const STYLE_PALETTE_MAX: usize = 16;
 const ELEM_PALETTE_MAX: usize = 5;
 
+fn reorder(obj: &mut Map<String, Value>, order: &[&str]) {
+    let mut sorted = Map::new();
+    for &key in order {
+        if let Some(value) = obj.shift_remove(key) {
+            sorted.insert(key.to_owned(), value);
+        }
+    }
+    sorted.append(obj);
+    *obj = sorted;
+}
+
+pub(super) fn order_element(obj: &mut Map<String, Value>) {
+    reorder(obj, ELEM_ORDER_TEXT);
+}
+
+/// Reorder a provider response, preserving unknown keys for validation.
+pub(super) fn order_caption(val: &mut Value) {
+    if let Some(style) = val
+        .get_mut("style_description")
+        .and_then(Value::as_object_mut)
+    {
+        let keys = if style.contains_key("photo") {
+            STYLE_ORDER_PHOTO
+        } else {
+            STYLE_ORDER_NON_PHOTO
+        };
+        reorder(style, keys);
+    }
+    if let Some(comp) = val
+        .get_mut("compositional_deconstruction")
+        .and_then(Value::as_object_mut)
+    {
+        reorder(comp, COMP_ORDER);
+        if let Some(elements) = comp.get_mut("elements").and_then(Value::as_array_mut) {
+            for elem in elements.iter_mut().filter_map(Value::as_object_mut) {
+                order_element(elem);
+            }
+        }
+    }
+}
+
 /// Verifies T2I and I2I captions against the Ideogram 4.6 schema.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct CaptionVerifier;

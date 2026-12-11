@@ -71,12 +71,22 @@ fn hosted_presets_openrouter() {
     assert!(body.get("temperature").is_none());
     let claude = Preset::named("claude-opus-v1").unwrap();
     let kept = HostedMagicPrompt::at(&url, claude, "k".into(), false);
+    let verify = |s: &str| {
+        let issues = crate::ideogram::verifier::CaptionVerifier.verify_raw(s);
+        if issues.is_empty() {
+            Ok(())
+        } else {
+            Err(super::Fault::Answer(issues.join(", ")))
+        }
+    };
     assert!(
-        kept.expand(&ask("1:1"), &|_| Ok(()))
+        kept.expand(&ask("1:1"), &verify)
             .unwrap()
             .caption
-            .contains(r#""bbox":[1,2,3,4]"#)
+            .contains(r#""type":"obj","bbox":[1,2,3,4],"desc":"d""#)
     );
+    let invalid = content.replace(r#""desc":"d""#, r#""desc":42"#);
+    assert!(super::hosted_caption(&invalid, true, &verify).is_err());
     let (_, body) = seen.recv().unwrap();
     assert_eq!(body["model"], "anthropic/claude-opus-5.5");
     assert!(body.get("response_format").is_none());
