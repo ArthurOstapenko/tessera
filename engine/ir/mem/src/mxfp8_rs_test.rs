@@ -1,5 +1,5 @@
 use crate::form::{Form, named};
-use crate::mxfp8_rs::{Mxfp8Rs, assemble, dims};
+use crate::mxfp8_rs::{Mxfp8Rs, Mxfp8TileRs, assemble, assemble_tiled, dims};
 use tessera_graph::E4M3;
 
 #[test]
@@ -20,6 +20,9 @@ fn decodes_scaled_rows() {
         .map(|i| f32::from(E4M3(codes[i])) * if i < cols { 0.5 } else { -2.0 })
         .collect();
     assert_eq!(Mxfp8Rs.unpack_all(&bytes), want);
+    let tiled = assemble_tiled(cols, &codes, &[0.5, -2.0]);
+    assert!(Mxfp8TileRs.fits_shape(&[2, cols], &tiled));
+    assert_eq!(Mxfp8TileRs.unpack_all(&tiled), want);
     // A slot pads past the content. Files must not.
     let mut slot = bytes.clone();
     slot.resize(Mxfp8Rs.bytes(4 * cols), 0);

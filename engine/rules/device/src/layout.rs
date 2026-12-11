@@ -205,6 +205,11 @@ const HEAD_KINDS: &[Kind] = &[
     ("FORM_EC_MXFP8", &tessera_mem::ec_mxfp8::EcMxfp8, 48),
     ("FORM_NVFP4_MMA", &tessera_mem::nvfp4::Nvfp4Mma, 54),
     ("FORM_MXFP8_RS", &tessera_mem::mxfp8_rs::Mxfp8Rs, 55),
+    (
+        "FORM_MXFP8_TILE_RS",
+        &tessera_mem::mxfp8_rs::Mxfp8TileRs,
+        57,
+    ),
     ("FORM_MXFP8_TILE", &tessera_mem::mxfp8_tile::Mxfp8Tile, 56),
 ];
 

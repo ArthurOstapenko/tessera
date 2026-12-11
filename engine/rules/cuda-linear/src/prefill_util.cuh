@@ -16,12 +16,17 @@ using namespace tessera;
 namespace {
 
 #if defined(MX_RS)
-// `mxfp8_rs`: a 256-byte head, MXFP8 rows, then row scales.
+#if MX_RS == 2
+#define MX_RS_HEAD CWS_TILE_HEAD
+#define MX_RS_W(w) (w)
+#else
+#define MX_RS_HEAD 256u
+#define MX_RS_W(w) ((w) + MX_RS_HEAD)
+#endif
 TESSERA_FN const float* mx_rs_scales(const u8* w, u32 n, u32 k) {
     u64 body = (u64(n) * ((k >> 5u) * 33u) + 15ull) & ~15ull;
-    return reinterpret_cast<const float*>(w + 256ull + body);
+    return reinterpret_cast<const float*>(w + MX_RS_HEAD + body);
 }
-#define MX_RS_W(w) ((w) + 256)
 #define MX_RS_CS(w, n, k) , mx_rs_scales(w, n, k)
 #define MX_RS_PARAM , const float* __restrict__ cs
 #else

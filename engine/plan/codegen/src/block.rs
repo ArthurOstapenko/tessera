@@ -9,7 +9,7 @@ use tessera_graph::{E2M1, E4M3, E8M0, F16};
 use tessera_mem::block::{Block, Crumb, Encode, F32Scale, I8, I8Sym, Nibble, Scale};
 use tessera_mem::ec_mxfp8::EcMxfp8;
 use tessera_mem::form::{MlaInt4, MlaInt4NoPe};
-use tessera_mem::mxfp8_rs::Mxfp8Rs;
+use tessera_mem::mxfp8_rs::{Mxfp8Rs, Mxfp8TileRs};
 use tessera_mem::mxfp8_tile::Mxfp8Tile;
 use tessera_mem::nvfp4::Nvfp4Mma;
 use tessera_mem::screen::{Int4Bf16, Screen};
@@ -595,6 +595,20 @@ fn mxfp8_tile_four(p: Buf<U8>, i: u64) -> F32x4 {
     )
 }
 
+macro_rules! tile_reads {
+    ($name:literal) => {
+        fn ty(&self) -> &'static str {
+            "u8"
+        }
+        fn load(&self, name: &str, index: &str) -> String {
+            format!(concat!($name, "({}, {})"), name, index)
+        }
+        fn load4(&self, name: &str, index: &str) -> String {
+            format!(concat!($name, "_x4({}, {})"), name, index)
+        }
+    };
+}
+
 impl Load for Mxfp8Tile {
     fn header(&self) -> Vec<Helper> {
         vec![
@@ -605,17 +619,39 @@ impl Load for Mxfp8Tile {
             mxfp8_tile_code_ir(),
         ]
     }
-    fn ty(&self) -> &'static str {
-        "u8"
-    }
-    fn load(&self, name: &str, index: &str) -> String {
-        format!("form_mxfp8_tile({name}, {index})")
-    }
-    fn load4(&self, name: &str, index: &str) -> String {
-        format!("form_mxfp8_tile_x4({name}, {index})")
+    tile_reads!("form_mxfp8_tile");
+}
+
+/// Tiled FP8 element times its output row scale.
+#[helper("form_mxfp8_tile_rs")]
+fn tile_rs_elem(p: Buf<U8>, i: u64) -> f32 {
+    let rows = p.word(4) as u64;
+    let cols = p.word(8) as u64;
+    let body = ((rows * (cols / 32u64) * 33u64 + 15u64) / 16u64) * 16u64;
+    let rs = f32::from_bits((p + 16u64 + body).word(((i / cols) * 4u64) as u32));
+    mxfp8_tile_elem(p, i) * rs
+}
+
+#[helper("form_mxfp8_tile_rs_x4")]
+fn tile_rs_four(p: Buf<U8>, i: u64) -> F32x4 {
+    F32x4::new(
+        tile_rs_elem(p, i),
+        tile_rs_elem(p, i + 1),
+        tile_rs_elem(p, i + 2),
+        tile_rs_elem(p, i + 3),
+    )
+}
+
+impl Load for Mxfp8TileRs {
+    tile_reads!("form_mxfp8_tile_rs");
+    fn header(&self) -> Vec<Helper> {
+        let mut helpers = vec![tile_rs_elem_ir(), tile_rs_four_ir()];
+        helpers.extend(Mxfp8Tile.header());
+        helpers
     }
 }
 
+form!(Mxfp8TileRs);
 form!(EcMxfp8);
 form!(Mxfp8Rs);
 form!(Mxfp8Tile);

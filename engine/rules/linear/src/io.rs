@@ -43,12 +43,16 @@ pub fn mxfp8_weight(form: &dyn Stored) -> bool {
 
 /// MXFP8 weights in load-time tiles, for bulk-copy GEMMs.
 pub fn tile_weight(form: &dyn Stored) -> bool {
-    form.name() == "mxfp8_tile"
+    matches!(form.name(), "mxfp8_tile" | "mxfp8_tile_rs")
 }
 
 /// The define that scales outputs by an `mxfp8_rs` weight.
 pub fn rs_def(form: &dyn Stored) -> Option<(&'static str, usize)> {
-    (form.name() == "mxfp8_rs").then_some(("MX_RS", 1))
+    match form.name() {
+        "mxfp8_rs" => Some(("MX_RS", 1)),
+        "mxfp8_tile_rs" => Some(("MX_RS", 2)),
+        _ => None,
+    }
 }
 
 /// An 8-bit MX weight form: `mxfp8` or `mxint8`.
