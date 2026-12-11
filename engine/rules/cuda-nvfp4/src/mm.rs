@@ -18,8 +18,9 @@ const SRC: &str = include_str!("mm.cu");
 pub(crate) const THREADS: usize = 384;
 /// Shared bytes of one stage: codes and scales of both.
 const STAGE: usize = 256 * 72 + 128 * 72;
-/// The epilogue tile: 128 rows of 132 floats.
-const OUT: usize = 128 * 132 * 4;
+/// The dual's epilogue tile: 256 rows of 68 floats.
+const OUT: usize = 256 * 68 * 4;
+const _: () = assert!(OUT >= 128 * 132 * 4);
 
 tessera_device::device_module!(
     mm_text,

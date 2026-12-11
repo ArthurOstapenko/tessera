@@ -93,9 +93,12 @@ fn graph(k: usize, n: usize, ffn: Option<usize>, mode: u8) -> Graph {
 }
 
 /// `dev` with the opt-in NVFP4 and AdaLN rules on.
-fn opted(mut dev: Device) -> Device {
+fn opted(mut dev: Device, stages: u32) -> Device {
     let on = ["cuda_adaln", "cuda_nvfp4_dual", "cuda_nvfp4_mm"].map(|k| format!("{k}:enable=1"));
-    on.iter().for_each(|kv| dev.knobs.parse(kv).unwrap());
+    let st = format!("cuda_nvfp4_mm:stages={stages}");
+    for kv in on.iter().chain((stages != 3).then_some(&st)) {
+        dev.knobs.parse(kv).unwrap();
+    }
     dev
 }
 
@@ -115,7 +118,7 @@ fn nvfp4_mm_cuda() {
         let opt_in = |p: Plan| p.steps.iter().any(|s| s.rule.contains("nvfp4"));
         let ran = lower(&g, 0, &[(Rows, 300)], &d).is_ok_and(opt_in);
         assert!(!ran, "{arch}: NVFP4 rules ran without their knobs");
-        let steps = lower(&g, 0, &[(Rows, 300)], &opted(d)).map(|p| p.steps);
+        let steps = lower(&g, 0, &[(Rows, 300)], &opted(d, 3)).map(|p| p.steps);
         let names: Vec<_> = steps.iter().flatten().map(|s| s.kernel.name()).collect();
         assert_eq!(names == want, on, "{arch}: {names:?}");
     }
@@ -128,13 +131,14 @@ fn nvfp4_mm_cuda() {
     }
     let mut rng = Noise(4711);
     // Partial row and weight tiles, pipeline wrap, fused MLP.
-    for (m, n, k, ffn, mode) in [
-        (300, 144, 512, None, 1),
-        (129, 128, 768, None, 0),
-        (40, 400, 1024, Some(512), 1),
-        (300, 256, 256, Some(1280), 0),
-        (300, 144, 512, None, 2),
-        (200, 256, 256, Some(512), 2),
+    for (m, n, k, ffn, mode, stages) in [
+        (300, 144, 512, None, 1, 3),
+        (129, 128, 768, None, 0, 3),
+        (40, 400, 1024, Some(512), 1, 3),
+        (300, 256, 256, Some(1280), 0, 3),
+        (300, 144, 512, None, 2, 3),
+        (200, 256, 256, Some(512), 2, 3),
+        (300, 256, 512, Some(1024), 0, 2),
     ] {
         let mut draw = |n: usize, s: &[f32]| -> Vec<f32> {
             (0..n)
@@ -172,16 +176,12 @@ fn nvfp4_mm_cuda() {
             }
             None => mm(&xq, &wd[0], k),
         };
-        let p = if mode > 0 {
-            pins.clone().activations(BF16)
-        } else {
-            pins.clone()
-        };
+        let p = [pins.clone(), pins.clone().activations(BF16)][usize::from(mode > 0)].clone();
         let plan = lower(
             &graph(k, n, ffn, mode),
             0,
             &[(Rows, m as u64)],
-            &opted(Device::guess(&s).pinned(p)),
+            &opted(Device::guess(&s).pinned(p), stages),
         )
         .unwrap();
         let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
