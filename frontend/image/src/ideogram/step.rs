@@ -195,8 +195,8 @@ pub(super) fn run_step(
 /// Decodes a mask: bright pixels mark changes, alpha is ignored.
 pub(super) fn decode_gray_mask(bytes: &[u8]) -> Result<GrayMask, Error> {
     use image::DynamicImage as Img;
-    let img = image::load_from_memory(bytes)
-        .map_err(|e| InvalidRequest(format!("failed to decode mask image: {e}")))?;
+    let img = tessera_tasks::vision::load_image(bytes)
+        .map_err(|e| InvalidRequest(format!("mask image: {e}")))?;
     let (width, height) = (img.width() as usize, img.height() as usize);
     // Pillow `convert("L")` for each layout, as `snapback.py` reads masks.
     let luma = match img {

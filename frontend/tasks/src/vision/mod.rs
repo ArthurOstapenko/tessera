@@ -1,5 +1,6 @@
 //! Qwen3-VL vision preprocessing, M-RoPE positions, and multimodal chat formatting.
 
+mod decode;
 pub(crate) mod glm53;
 #[cfg(test)]
 mod glm53_test;
@@ -13,6 +14,8 @@ use std::borrow::Cow;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 use tessera_engine::{DType, Tensor};
+
+pub use decode::{decode_image, load_image};
 
 pub(crate) const PATCH: usize = 16;
 pub(crate) const MERGE: usize = 2;
@@ -309,22 +312,6 @@ pub fn decode_uri(uri: &str) -> Result<Vec<u8>, Error> {
         return Err("remote image URLs are not fetched; pass a data URI".into());
     }
     decode_base64(trimmed)
-}
-
-/// Decodes PNG, JPEG, WebP, or GIF bytes into packed RGB.
-pub fn decode_image(bytes: &[u8]) -> Result<RgbImage, Error> {
-    let img = image::load_from_memory(bytes)
-        .map_err(|e| format!("failed to decode image: {e}"))?
-        .into_rgb8();
-    let (width, height) = (img.width() as usize, img.height() as usize);
-    if width == 0 || height == 0 {
-        return Err("image has zero dimension".into());
-    }
-    Ok(RgbImage {
-        width,
-        height,
-        pixels: img.into_raw(),
-    })
 }
 
 /// Deterministic synthetic RGB image for benchmarks and tests.
