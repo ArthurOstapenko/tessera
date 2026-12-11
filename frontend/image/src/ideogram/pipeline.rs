@@ -24,6 +24,7 @@ use tessera_engine::form::BF16_FORM;
 use tessera_engine::ideogram46::{IN_CHANNELS, MAX_ADALN_STEPS, REF_ROWS, STEP_ROWS, TEXT_ROWS};
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::{Compute, Knobs, Model, Recipe, Settings, Site, Tensor};
+use tessera_http::Peer;
 use tessera_overlay::OverlaySpec;
 use tessera_tasks::api::{
     GenerateImage, Image, ImageRequest, InvalidRequest, Painted, Sizes, Tokens,
@@ -806,8 +807,12 @@ impl GenerateImage for Ideogram46Worker {
 
     fn generate_painted(&self, req: &ImageRequest) -> Result<Vec<Painted>, Error> {
         let plan = check(req, &self.rules)?;
-        let req = req.clone();
-        self.worker.run(move |p| p.run_request(&req, &plan))?
+        let (req, peer) = (req.clone(), Peer::current());
+        self.worker
+            .run(move |p| match peer.as_ref().is_some_and(Peer::left) {
+                true => Err("the client closed the connection while queued".into()),
+                false => p.run_request(&req, &plan),
+            })?
     }
 }
 

@@ -28,6 +28,7 @@ pub fn decode_pct(raw: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
 }
 
+use std::cell::RefCell;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -107,6 +108,40 @@ impl Response {
                 bytes,
             },
         }
+    }
+}
+
+thread_local! {
+    /// The connection this thread routes requests from.
+    static ROUTING: RefCell<Option<Peer>> = const { RefCell::new(None) };
+}
+
+/// The client of a request, to learn whether it left.
+#[derive(Clone)]
+pub struct Peer(Arc<TcpStream>);
+
+impl Peer {
+    /// The client whose request this thread routes, if any.
+    pub fn current() -> Option<Peer> {
+        ROUTING.with(|r| r.borrow().clone())
+    }
+
+    /// Whether the client closed its connection. Reads nothing.
+    #[cfg(unix)]
+    pub fn left(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        let mut byte = 0u8;
+        let peek = libc::MSG_PEEK | libc::MSG_DONTWAIT;
+        // A one-byte peek into a live local buffer.
+        let got = unsafe { libc::recv(self.0.as_raw_fd(), (&raw mut byte).cast(), 1, peek) };
+        let waiting = || io::Error::last_os_error().kind() == ErrorKind::WouldBlock;
+        got == 0 || (got < 0 && !waiting())
+    }
+
+    /// Never known outside Unix.
+    #[cfg(not(unix))]
+    pub fn left(&self) -> bool {
+        false
     }
 }
 
@@ -412,6 +447,8 @@ fn exempt(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -> Re
 fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -> Response) {
     let _ = stream.set_write_timeout(Some(limits.write_timeout));
     let _ = stream.set_nodelay(true);
+    let peer = stream.try_clone().ok().map(|s| Peer(Arc::new(s)));
+    ROUTING.with(|r| *r.borrow_mut() = peer);
     let mut buffer = Vec::new();
     loop {
         let (request, close) = match read(&mut stream, &mut buffer, limits) {

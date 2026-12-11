@@ -1,4 +1,4 @@
-use crate::{Body, Capped, Drain, Gate, Limits, Request, Response, run};
+use crate::{Body, Capped, Drain, Gate, Limits, Peer, Request, Response, run};
 use serde_json::json;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -274,4 +274,30 @@ Connection: close
         unsafe { libc::raise(libc::SIGTERM) };
         assert!(Drain::stopped());
     }
+}
+
+#[test]
+fn peer_leaves() {
+    let listener = tcp_bind().unwrap();
+    let address = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let route = move |_: &Request| {
+        let peer = Peer::current().unwrap();
+        tx.send(peer.left()).unwrap();
+        for _ in 0..1000 {
+            if peer.left() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        tx.send(peer.left()).unwrap();
+        Response::json(200, &json!({}))
+    };
+    std::thread::spawn(move || run(listener, Limits::default(), route));
+    let mut stream = tcp_connect(address).unwrap();
+    stream.write_all(b"GET /work HTTP/1.1\r\n\r\n").unwrap();
+    assert!(!rx.recv().unwrap());
+    drop(stream);
+    assert!(rx.recv().unwrap());
+    assert!(Peer::current().is_none());
 }
