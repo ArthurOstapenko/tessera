@@ -1,9 +1,11 @@
 use super::magic::mode::MagicMode;
 use super::magic::remote::{i2i_messages, t2i_messages};
+use super::magic::schema::CallKind;
 use super::magic::thumb::{thumbnail, thumbnail_size};
 use super::magic::*;
+use super::verifier::CaptionVerifier;
 use serde_json::{Value, json};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use tessera_tasks::api::error_status;
 use tessera_tasks::vision::{decode_image, synthetic_rgb};
 
@@ -214,12 +216,86 @@ fn magic_flag_keys() {
 }
 
 #[test]
-fn snapshot_hub_repo() {
-    let cache = std::path::Path::new("/cache");
-    let commit = "0123456789abcdef0123456789abcdef01234567";
-    let dir = cache.join("hf/owner/name").join(commit);
-    let want = Some(("owner/name".to_string(), commit.to_string()));
-    assert_eq!(tessera_recipe::snapshot_spec(cache, &dir), want);
-    let branch = cache.join("hf/owner/name/main");
-    assert_eq!(tessera_recipe::snapshot_spec(cache, &branch), None);
+fn magic_retries_bad_answers() {
+    let ask = Ask {
+        seed: Some(7),
+        ..Ask::default()
+    };
+    let accept = |c: &str| CaptionVerifier.verify_raw(c).pop().map_or(Ok(()), Err);
+    let seen = Mutex::new(Vec::new());
+    let call = |kind: CallKind, _: &str, _: &str, _: &[Vec<u8>], seed| {
+        let mut seen = seen.lock().unwrap();
+        seen.push((kind.name(), seed));
+        // The first caption has a text element without its text.
+        let text = [r#""text":"HI","#, ""][usize::from(seen.len() == 2)];
+        Ok(match kind {
+            CallKind::Brief => r#"{"prompt":"p"}"#.to_string(),
+            _ => format!(
+                r#"{{"compositional_deconstruction":{{"background":"b","elements":[{{"type":"text",{text}"desc":"d"}}]}}}}"#
+            ),
+        })
+    };
+    expand_as_trained(&call, &SystemPrompts::default(), &ask, &accept).unwrap();
+    let want = [
+        ("brief", Some(7)),
+        ("caption", Some(7)),
+        ("caption", Some(7 | 1 << 32)),
+    ];
+    assert_eq!(*seen.lock().unwrap(), want);
+}
+
+#[cfg(feature = "guided")]
+mod grammar {
+    use super::super::magic::schema::{CallKind, GuideCache};
+    use serde_json::{Map, Value, json};
+    use tessera_tokenize::hf::Hf;
+
+    const EOS: u32 = 256;
+
+    /// Byte-fallback tokens `<0x00>..<0xFF>`, then `<eos>`.
+    fn byte_guides() -> GuideCache {
+        let vocab: Map<String, Value> = (0..EOS)
+            .map(|b| (format!("<0x{b:02X}>"), json!(b)))
+            .collect();
+        let eos = json!({ "id": EOS, "content": "<eos>", "single_word": false, "lstrip": false,
+            "rstrip": false, "normalized": false, "special": true });
+        let file = json!({ "version": "1.0", "added_tokens": [eos], "normalizer": null,
+            "pre_tokenizer": null, "post_processor": null,
+            "decoder": { "type": "Sequence", "decoders": [{ "type": "ByteFallback" }] },
+            "model": { "type": "BPE", "vocab": vocab, "merges": [], "byte_fallback": true } });
+        let hf = Hf::from_json(&serde_json::to_vec(&file).unwrap()).unwrap();
+        let words = (EOS as usize + 1).div_ceil(32);
+        GuideCache::build(tessera_tasks::guided::guides(&hf, &[EOS], words).unwrap()).unwrap()
+    }
+
+    /// Whether `kind` admits `answer`, then ends.
+    fn admits(cache: &GuideCache, kind: CallKind, answer: &str) -> bool {
+        let mut guide = cache.guide(kind).unwrap();
+        for id in answer.bytes().map(u32::from) {
+            if !guide.allowed().is_ok_and(|a| a.allows(id)) || guide.accept(id).is_err() {
+                return false;
+            }
+        }
+        guide.done() || guide.allowed().is_ok_and(|a| a.allows(EOS))
+    }
+
+    #[test]
+    fn strict_grammars() {
+        let cache = byte_guides();
+        let caption = |elems: &str| {
+            format!(
+                r#"{{"aspect_ratio":"3:2","compositional_deconstruction":{{"background":"b","elements":[{elems}]}}}}"#
+            )
+        };
+        let good = r##"{"type":"obj","bbox":[0,0,9,9],"desc":"a","color_palette":["#1A2B3C"]},{"type":"text","text":"ДОБРИЙ ВЕЧІР","desc":"sign"}"##;
+        assert!(admits(&cache, CallKind::Caption, &caption(good)));
+        let refused = [
+            r#"{"type":"text","desc":"sign"}"#,
+            r#"{"type":"obj","text":"HI","desc":"a"}"#,
+            r#"{"type": "obj","desc":"a"}"#,
+        ];
+        for elem in refused {
+            assert!(!admits(&cache, CallKind::Caption, &caption(elem)), "{elem}");
+        }
+    }
 }

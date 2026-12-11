@@ -102,7 +102,7 @@ fn compact(mut schema: Value) -> Value {
 
 impl CallKind {
     /// The call's name in logs.
-    pub(super) fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Brief => "brief",
             Self::Caption => "caption",
