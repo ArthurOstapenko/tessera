@@ -1,6 +1,8 @@
 //! HTTP helpers for `/v1/images/generations` (rectangular) and `/v1/images/edits`.
 
+use crate::ideogram::request::MOST_PROMPT_CHARS;
 use crate::ideogram::safety::Moderated;
+use crate::ideogram::schedule::MAX_IMAGE_PIXELS;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tessera_http::{Request, Response, base64};
@@ -13,6 +15,25 @@ use tessera_tasks::png;
 use tessera_tasks::vision::decode_uri;
 
 const MOST_IMAGES: usize = 10;
+
+/// The largest PNG of `pixels` at `channels`: stored deflate blocks.
+const fn png_bound(pixels: usize, channels: usize) -> usize {
+    let side = pixels.isqrt();
+    // One filter byte a row.
+    let raw = side * (1 + side * channels);
+    // 5 bytes per stored block of 65,535, zlib header, checksum.
+    let zlib = raw + raw.div_ceil(65_535) * 5 + 6;
+    // Per-8 KiB IDAT overhead, as libpng, plus header chunks.
+    zlib + zlib.div_ceil(8192) * 12 + 45
+}
+
+/// Bytes for a 4096^2 edit: RGBA image and mask, base64.
+pub const EDIT_BODY: usize = 2 * png_bound(MAX_IMAGE_PIXELS, 4).div_ceil(3) * 4
+    // Each prompt character as a six-byte JSON escape.
+    + MOST_PROMPT_CHARS * 6;
+
+/// The routes that take [`EDIT_BODY`] bytes: uploads of images.
+pub const UPLOADS: &[&str] = &["/v1/images/edits"];
 
 /// A refusal with its HTTP status and OpenAI error `code`.
 #[derive(Debug)]

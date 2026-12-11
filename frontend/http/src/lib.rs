@@ -4,8 +4,11 @@ mod base64;
 pub mod client;
 #[cfg(test)]
 mod lib_test;
+mod peer;
 
 pub use base64::{decode as base64_decode, encode as base64};
+pub use peer::Peer;
+use peer::ROUTING;
 
 /// Decodes `%XX` escapes in a URL path segment.
 pub fn decode_pct(raw: &str) -> String {
@@ -44,7 +47,6 @@ pub fn log_names<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
     }
 }
 
-use std::cell::RefCell;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -125,94 +127,6 @@ impl Response {
             },
         }
     }
-}
-
-thread_local! {
-    /// The connection this thread routes requests from.
-    static ROUTING: RefCell<Option<Peer>> = const { RefCell::new(None) };
-}
-
-/// The client of a request, to learn whether it left.
-#[derive(Clone)]
-pub struct Peer(Arc<Client>);
-
-struct Client {
-    stream: TcpStream,
-    /// The request said `Connection: close`: FIN may be half-close.
-    single: AtomicBool,
-    /// The client left. Resets show once, so this latches.
-    gone: AtomicBool,
-}
-
-impl Peer {
-    fn new(stream: TcpStream) -> Self {
-        let single = AtomicBool::new(false);
-        let gone = AtomicBool::new(false);
-        Peer(Arc::new(Client {
-            stream,
-            single,
-            gone,
-        }))
-    }
-
-    /// The client whose request this thread routes, if any.
-    pub fn current() -> Option<Peer> {
-        ROUTING.with(|r| r.borrow().clone())
-    }
-
-    /// Whether the client left: reset, or FIN on keep-alive.
-    pub fn left(&self) -> bool {
-        let client = &self.0;
-        if !client.gone.load(Ordering::Relaxed) && self.closed() {
-            client.gone.store(true, Ordering::Relaxed);
-        }
-        client.gone.load(Ordering::Relaxed)
-    }
-
-    /// Peeks one byte, reading nothing. Linux also polls hang-ups.
-    #[cfg(unix)]
-    fn closed(&self) -> bool {
-        use std::os::fd::AsRawFd;
-        let fd = self.0.stream.as_raw_fd();
-        let fin = || !self.0.single.load(Ordering::Relaxed);
-        let mut byte = 0u8;
-        let peek = libc::MSG_PEEK | libc::MSG_DONTWAIT;
-        // A one-byte peek into a live local buffer.
-        let got = unsafe { libc::recv(fd, (&raw mut byte).cast(), 1, peek) };
-        match got {
-            0 => fin(),
-            ..0 => io::Error::last_os_error().kind() != ErrorKind::WouldBlock,
-            // Bytes wait: a hang-up behind them shows in a poll.
-            _ => hung_up(fd).is_some_and(|reset| reset || fin()),
-        }
-    }
-
-    /// Never known outside Unix.
-    #[cfg(not(unix))]
-    fn closed(&self) -> bool {
-        false
-    }
-}
-
-/// `Some(reset)` once the peer hung up, where Linux tells.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn hung_up(fd: std::os::fd::RawFd) -> Option<bool> {
-    let events = libc::POLLRDHUP;
-    let mut poll = libc::pollfd {
-        fd,
-        events,
-        revents: 0,
-    };
-    // One live descriptor, no wait.
-    let ready = unsafe { libc::poll(&mut poll, 1, 0) };
-    let reset = poll.revents & (libc::POLLERR | libc::POLLHUP) != 0;
-    (ready > 0 && (reset || poll.revents & events != 0)).then_some(reset)
-}
-
-/// Unknown on other Unix systems.
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-fn hung_up(_fd: std::os::fd::RawFd) -> Option<bool> {
-    None
 }
 
 /// Chooses the connections to serve. Threads share one gate.
@@ -361,6 +275,9 @@ pub struct Limits {
     /// Stops requests for a shutdown.
     pub drain: Arc<Drain>,
     pub max_body: usize,
+    /// Paths whose bodies may reach `max_upload` bytes instead.
+    pub uploads: &'static [&'static str],
+    pub max_upload: usize,
     pub max_head: usize,
     /// Time to read one request head, or to wait idle.
     pub head_timeout: Duration,
@@ -384,6 +301,8 @@ impl Default for Limits {
             exempt: &[],
             drain: Arc::default(),
             max_body: 32 << 20,
+            uploads: &[],
+            max_upload: 32 << 20,
             max_head: 64 << 10,
             head_timeout: Duration::from_secs(60),
             // Health probes send their head at once.
@@ -396,12 +315,36 @@ impl Default for Limits {
     }
 }
 
+impl Limits {
+    /// The most body bytes a request to `path` may send.
+    fn body_cap(&self, path: &str) -> usize {
+        match self.uploads.contains(&path) {
+            true => self.max_upload.max(self.max_body),
+            false => self.max_body,
+        }
+    }
+}
+
 /// A transport failure that ends the connection.
 enum Fail {
     /// Answer with this status, then close.
     Status(u16),
+    /// Answer 413: the body is above this many bytes.
+    Large(usize),
     /// Close without an answer.
     Gone,
+}
+
+/// The answer to a failed read, unless the client left.
+fn failed(fail: Fail, limits: &Limits) -> Option<Response> {
+    match fail {
+        Fail::Status(status) => Some(refusal(status, limits)),
+        Fail::Large(cap) => Some(refused(
+            413,
+            format!("the request body is above {cap} bytes"),
+        )),
+        Fail::Gone => None,
+    }
 }
 
 impl From<io::Error> for Fail {
@@ -438,12 +381,16 @@ fn reason(status: u16) -> &'static str {
 fn refusal(status: u16, limits: &Limits) -> Response {
     let message = match status {
         408 => "the request did not arrive in time".to_string(),
-        413 => format!("the request body is above {} bytes", limits.max_body),
         431 => format!("the request head is above {} bytes", limits.max_head),
         501 => "the transfer encoding is not supported".to_string(),
         503 => "the server is at its connection limit or stopping".to_string(),
         _ => "the request is malformed".to_string(),
     };
+    refused(status, message)
+}
+
+/// An OpenAI error body for `status`.
+fn refused(status: u16, message: String) -> Response {
     let kind = match status {
         503 => "ServiceUnavailableError",
         _ => "BadRequestError",
@@ -520,8 +467,11 @@ fn exempt(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -> Re
                 false => refusal(503, limits),
             }
         }
-        Ok(None) | Err(Fail::Gone) => return,
-        Err(Fail::Status(status)) => refusal(status, limits),
+        Ok(None) => return,
+        Err(fail) => match failed(fail, limits) {
+            Some(response) => response,
+            None => return,
+        },
     };
     let _ = answer(&mut stream, response, true, limits);
 }
@@ -535,15 +485,17 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
     loop {
         let (request, close) = match read(&mut stream, &mut buffer, limits) {
             Ok(Some(read)) => read,
-            Ok(None) | Err(Fail::Gone) => return,
-            Err(Fail::Status(status)) => {
-                MALFORMED.add(1);
-                let _ = answer(&mut stream, refusal(status, limits), true, limits);
+            Ok(None) => return,
+            Err(fail) => {
+                if let Some(response) = failed(fail, limits) {
+                    MALFORMED.add(1);
+                    let _ = answer(&mut stream, response, true, limits);
+                }
                 return;
             }
         };
         if let Some(peer) = &peer {
-            peer.0.single.store(close, Ordering::Relaxed);
+            peer.answers(close);
         }
         if request.method == "OPTIONS"
             && let Some(origin) = limits.cors.as_deref()
@@ -659,6 +611,8 @@ fn fill(stream: &mut TcpStream, buffer: &mut Vec<u8>, wait: Wait) -> io::Result<
 struct Head {
     request: Request,
     length: usize,
+    /// The most body bytes its path takes.
+    cap: usize,
     chunked: bool,
     expect: bool,
     close: bool,
@@ -677,14 +631,10 @@ fn read(
     if got.expect && (got.chunked || got.length > buffer.len()) {
         head(stream, 100, "", None, false, None)?;
     }
-    let most = if got.chunked {
-        limits.max_body
-    } else {
-        got.length
-    };
+    let most = if got.chunked { got.cap } else { got.length };
     let wait = Wait::body(limits.body_timeout, most);
     got.request.body = match got.chunked {
-        true => read_chunked(stream, buffer, limits, wait)?,
+        true => read_chunked(stream, buffer, (limits.max_head, got.cap), wait)?,
         false => read_body(stream, buffer, got.length, wait)?,
     };
     Ok(Some((got.request, got.close)))
@@ -754,11 +704,12 @@ fn read_head(
             return Err(Fail::Status(400));
         }
         let length = length.unwrap_or(0);
-        if length > limits.max_body {
-            return Err(Fail::Status(413));
-        }
         let target = parsed.path.unwrap_or("/");
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let cap = limits.body_cap(path);
+        if length > cap {
+            return Err(Fail::Large(cap));
+        }
         let request = Request {
             method: parsed.method.unwrap_or("").to_string(),
             path: path.to_string(),
@@ -770,6 +721,7 @@ fn read_head(
         return Ok(Some(Head {
             request,
             length,
+            cap,
             chunked,
             expect,
             close,
@@ -799,35 +751,35 @@ fn read_line(
     }
 }
 
-/// Decodes an HTTP/1.1 chunked body up to `limits.max_body`.
+/// Decodes an HTTP/1.1 chunked body of at most `cap` bytes.
 fn read_chunked(
     stream: &mut TcpStream,
     buffer: &mut Vec<u8>,
-    limits: &Limits,
+    (max_head, cap): (usize, usize),
     wait: Wait,
 ) -> Result<Vec<u8>, Fail> {
     let mut body = Vec::new();
     loop {
-        let line = read_line(stream, buffer, limits.max_head, wait)?;
+        let line = read_line(stream, buffer, max_head, wait)?;
         let line = std::str::from_utf8(&line).map_err(|_| Fail::Status(400))?;
         let hex = line.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(hex, 16).map_err(|_| Fail::Status(400))?;
         if size == 0 {
             let mut trailer_bytes = 0usize;
             loop {
-                let line = read_line(stream, buffer, limits.max_head, wait)?;
+                let line = read_line(stream, buffer, max_head, wait)?;
                 if line.is_empty() {
                     return Ok(body);
                 }
                 trailer_bytes = trailer_bytes.saturating_add(line.len() + 2);
-                if trailer_bytes > limits.max_head {
+                if trailer_bytes > max_head {
                     return Err(Fail::Status(431));
                 }
             }
         }
-        let next = body.len().checked_add(size).ok_or(Fail::Status(413))?;
-        if next > limits.max_body {
-            return Err(Fail::Status(413));
+        let next = body.len().checked_add(size).ok_or(Fail::Large(cap))?;
+        if next > cap {
+            return Err(Fail::Large(cap));
         }
         let start = body.len();
         body.resize(next, 0);

@@ -513,9 +513,19 @@ fn spawn_all(mut options: Options, default_source: SamplingSource) -> (Models, R
 pub fn run(mut options: Options) -> Result<(), String> {
     let (host, port) = (options.host.clone(), options.port);
     let port_file = options.port_file.take();
+    // Image servers alone take 4096^2 PNG edits on uploads.
+    let images = std::iter::once(&options)
+        .chain(&options.also)
+        .any(|o| o.task == "image");
     let limits = crate::http::Limits {
         gate: Arc::new(crate::http::Capped::new(options.max_connections)),
         exempt: &crate::HEALTH,
+        uploads: if images {
+            tessera_image::http::UPLOADS
+        } else {
+            &[]
+        },
+        max_upload: tessera_image::http::EDIT_BODY,
         cors: options.cors_origin.clone(),
         ..Default::default()
     };

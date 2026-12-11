@@ -43,6 +43,8 @@ fn server(cors: Option<&str>) -> TcpStream {
     let address = listener.local_addr().unwrap();
     let limits = Limits {
         max_body: 64,
+        uploads: &["/echo"],
+        max_upload: 128,
         head_timeout: TCP_TIMEOUT,
         body_timeout: TCP_TIMEOUT,
         write_timeout: TCP_TIMEOUT,
@@ -101,9 +103,10 @@ fn keep_alive_stream() {
 fn refused_requests() {
     let cases = [
         (
-            "POST /echo HTTP/1.1\r\nContent-Length: 65\r\nExpect: 100-continue\r\n\r\n",
+            "POST /stream HTTP/1.1\r\nContent-Length: 65\r\nExpect: 100-continue\r\n\r\n",
             "413",
         ),
+        ("POST /echo HTTP/1.1\r\nContent-Length: 129\r\n\r\n", "413"),
         (
             "POST /echo HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n",
             "501",
@@ -119,6 +122,16 @@ fn refused_requests() {
         assert!(out.starts_with(&format!("HTTP/1.1 {status} ")), "{out}");
         assert!(out.contains(&format!(r#""code":{status}"#)), "{out}");
     }
+    // Upload paths take `max_upload`, others `max_body`.
+    let fits = format!(
+        "POST /echo HTTP/1.1\r\nConnection: close\r\nContent-Length: 100\r\n\r\n{:100}",
+        ""
+    );
+    assert!(exchange(&fits).contains(r#"{"len":100}"#));
+    assert!(
+        exchange(cases[0].0).contains("above 64 bytes")
+            && exchange(cases[1].0).contains("above 128 bytes")
+    );
 }
 
 /// Spare connections answer from the head: health, else 503.
@@ -171,8 +184,8 @@ fn chunked_request_body() {
     let too_big = format!(
         "POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\
          {:x}\r\n{}\r\n0\r\n\r\n",
-        65,
-        "a".repeat(65)
+        129,
+        "a".repeat(129)
     );
     assert!(exchange(&too_big).starts_with("HTTP/1.1 413 "));
 }

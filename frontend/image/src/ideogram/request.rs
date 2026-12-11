@@ -21,7 +21,7 @@ pub(crate) const MOST_IMAGES: usize = 10;
 /// Images one prompt reads, as OpenAI edits allow.
 pub(crate) const MOST_REFERENCES: usize = 16;
 /// Characters in one prompt, as OpenAI image prompts allow.
-const MOST_PROMPT_CHARS: usize = 32_000;
+pub(crate) const MOST_PROMPT_CHARS: usize = 32_000;
 /// Sampling steps one request may ask for.
 pub(crate) const MOST_STEPS: usize = 100;
 
