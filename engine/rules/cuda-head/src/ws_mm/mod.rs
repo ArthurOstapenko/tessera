@@ -34,6 +34,8 @@ tessera_registry::knob_table! {
     attn_out = 0, knob 0..=1;
     // Pipelines load block weights as `mxfp8_tile` for this kernel.
     tile_weights = 0, knob 0..=1;
+    // Tail CTAs of at most 64 rows take two tiles.
+    tail_pairs_max_k = 0, knob 0..=1048576;
     min_rows = 1024, chip "sm_121";
     // Packing loses at w2's K=12288: 144 vs 163 TFLOPS.
     dense_max_k = 8192, chip "sm_121";
@@ -43,6 +45,8 @@ tessera_registry::knob_table! {
     // Only this kernel reads tiles: priced as packed rows.
     gain_tile = 1250, chip "sm_121";
     tile_weights = 1, chip "sm_121";
+    // Pairs lose 2.6% at w2's K=12288, gain 1-2% below.
+    tail_pairs_max_k = 8192, chip "sm_121";
 }
 
 /// Pipeline stages, and whether producers pack weight rows for `ldmatrix`.
@@ -54,15 +58,18 @@ pub(crate) struct WsCfg {
     pub gain: u32,
     /// Weights in `mxfp8_tile` steps, copied whole.
     pub tile: bool,
+    /// Tail CTAs pair column tiles. Tiled weights only.
+    pub pairs: bool,
 }
 
 impl WsCfg {
     /// Defines for one entry: 1 plain, 2 epilogue, 3 dual.
-    pub(crate) fn defs(self, entry: usize) -> [(&'static str, usize); 5] {
+    pub(crate) fn defs(self, entry: usize) -> [(&'static str, usize); 6] {
         [
             ("CWS_STAGES", self.stages as usize),
             ("CWS_DENSE", usize::from(self.dense)),
             ("CWS_TILE", usize::from(self.tile)),
+            ("CWS_PAIRS", usize::from(self.pairs)),
             ("CWS_TILE_HEAD", tessera_mem::mxfp8_tile::HEAD),
             ("CWS_ENTRY", entry),
         ]
@@ -104,6 +111,7 @@ pub(crate) fn pick(tree: &Tree, m: usize, n: usize, k: usize, form: &dyn Stored)
         dense,
         gain: gain as u32,
         tile,
+        pairs: tile && k <= tune.tail_pairs_max_k(),
     })
 }
 

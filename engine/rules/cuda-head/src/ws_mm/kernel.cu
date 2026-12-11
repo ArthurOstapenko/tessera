@@ -23,6 +23,9 @@ using namespace tessera;
 #ifndef CWS_TILE
 #define CWS_TILE 0
 #endif
+#ifndef CWS_PAIRS
+#define CWS_PAIRS 0
+#endif
 // Producer registers: packing weight rows needs three loaded stages.
 #ifndef CWS_PREGS
 #define CWS_PREGS ((CWS_DENSE && !CWS_TILE) ? 96 : 56)
@@ -67,6 +70,8 @@ struct CwsSrc {
     const u8* w0;
     const u8* w1;
     u32 m, k, r0, n0, rows, row_bytes;
+    // Tail CTAs: column tiles taken, 0 elsewhere.
+    u32 tail, rows1;
 };
 
 TESSERA_FN void cws_wait(u64* bar, u32 ph) {
@@ -125,12 +130,16 @@ TESSERA_FN void cws_produce(CwsSmem<ST>& sm, const CwsSrc& src, u32 pt) {
     // A step of `g` rows: codes, then scale pairs.
     u32 g = DUAL ? 128u : src.rows, rr = src.n0 & 127u, rb = g * 66u;
     u64 skip = CWS_TILE_HEAD + u64(src.n0 & ~127u) * ns * 66ull;
+    // A tail CTA's second column tile follows the first.
+    u32 n1 = src.n0 + (DUAL ? 64u : 128u), g1 = DUAL ? 128u : src.rows1, rr1 = n1 & 127u, rb1 = g1 * 66u;
+    u64 skip1 = CWS_TILE_HEAD + u64(n1 & ~127u) * ns * 66ull;
+    u32 wbytes = rb + (src.tail == 2u ? rb1 : 0u);
 #pragma unroll 1
     for (u32 s = 0u; s < ns; s++) {
         u64* bar = &sm.k.full[slot];
         cws_wait(&sm.k.empty[slot], ph ^ 1u);
         u8* img = reinterpret_cast<u8*>(sm.k.swt[slot]);
-        cmx_mbar_expect_tx(bar, (hi ? 17408u : 8704u) + rb);
+        cmx_mbar_expect_tx(bar, (hi ? 17408u : 8704u) + wbytes);
         cmx_tma_1d(&sm.k.sx[slot][0][0], xt + u64(s) * 8192ull, 8192u, bar);
         cmx_tma_1d(&sm.k.sxs[slot][0], xs + (s >> 1u) * 128u, 512u, bar);
         if (hi) {
@@ -138,6 +147,12 @@ TESSERA_FN void cws_produce(CwsSmem<ST>& sm, const CwsSrc& src, u32 pt) {
             cmx_tma_1d(&sm.k.sxs[slot][128], xs + (np + (s >> 1u)) * 128u, 512u, bar);
         }
         cws_wstep<DUAL>(img, img + 8192u, src.w0 + skip + u64(s) * rb, src.w1 + skip + u64(s) * rb, rr, g, bar);
+        if (src.tail == 2u) {
+            // Into the activation stage's high half, unused here.
+            u8* img1 = reinterpret_cast<u8*>(&sm.k.sx[slot][128][0]);
+            u8* sc1 = reinterpret_cast<u8*>(&sm.k.sxs[slot][128]);
+            cws_wstep<DUAL>(img1, sc1, src.w0 + skip1 + u64(s) * rb1, src.w1 + skip1 + u64(s) * rb1, rr1, g1, bar);
+        }
         if (++slot == ST) { slot = 0u; ph ^= 1u; }
     }
 }
@@ -255,19 +270,21 @@ TESSERA_FN void cws_k32(const u32 (*swd)[16], const u16* sws, const u32 (*sx)[16
 }
 
 #if CWS_TILE
-#define CWS_SWD(slot) reinterpret_cast<const u32(*)[16]>(sm.k.swt[slot])
-#define CWS_SWS(slot) reinterpret_cast<const u16*>(&sm.k.swt[slot][2048])
+// Second-tile tail warps read the high activation half.
+#define CWS_SWD(slot, wt) ((wt) ? reinterpret_cast<const u32(*)[16]>(&sm.k.sx[slot][128][0]) : reinterpret_cast<const u32(*)[16]>(sm.k.swt[slot]))
+#define CWS_SWS(slot, wt) ((wt) ? reinterpret_cast<const u16*>(&sm.k.sxs[slot][128]) : reinterpret_cast<const u16*>(&sm.k.swt[slot][2048]))
 #else
-#define CWS_SWD(slot) sm.k.swd[slot]
-#define CWS_SWS(slot) sm.k.sws[slot]
+#define CWS_SWD(slot, wt) sm.k.swd[slot]
+#define CWS_SWS(slot, wt) sm.k.sws[slot]
 #endif
 
 template <u32 ST, u32 P>
-TESSERA_FN void cws_step(CwsSmem<ST>& sm, const CmxIdx& idx, u32 s, u32& slot, u32& ph, float acc[4][8][4]) {
+TESSERA_FN void cws_step(CwsSmem<ST>& sm, const CmxIdx& idx, u32 s, u32& slot, u32& ph, float acc[4][8][4], u32 wt) {
     (void)s;
+    (void)wt;
     cws_wait(&sm.k.full[slot], ph);
-    const u32 (*swd)[16] = CWS_SWD(slot);
-    const u16* sws = CWS_SWS(slot);
+    const u32 (*swd)[16] = CWS_SWD(slot, wt);
+    const u16* sws = CWS_SWS(slot, wt);
     cws_k32<u16(2u * P)>(swd, sws, sm.k.sx[slot], sm.k.sxs[slot], idx, 0u, acc);
     cws_k32<u16(2u * P + 1u)>(swd, sws, sm.k.sx[slot], sm.k.sxs[slot], idx, 1u, acc);
     // TMA refills the slot: order this warp's reads before it.
@@ -325,7 +342,8 @@ TESSERA_FN void cws_produce(CwsSmem<ST>& sm, const CwsSrc& src, u32 pt) {
 }
 
 template <u32 ST, u32 P>
-TESSERA_FN void cws_step(CwsSmem<ST>& sm, const CmxIdx& idx, u32 s, u32& slot, u32& ph, float acc[4][8][4]) {
+TESSERA_FN void cws_step(CwsSmem<ST>& sm, const CmxIdx& idx, u32 s, u32& slot, u32& ph, float acc[4][8][4], u32 wt) {
+    (void)wt;
     cws_wait(&sm.k.full[slot], ph);
     cmx_compute_k64<4u, 4u, P, u16(2u * P), u16(2u * P + 1u)>(sm.k.sw[slot], sm.k.sx[slot], sm.k.sxs[slot], s, 0u, idx, acc);
     // TMA refills the slot: order this warp's reads before it.
@@ -360,11 +378,15 @@ TESSERA_FN void cws_tile(CwsSmem<ST>& sm, const CwsSrc& src, Epi&& epi) {
            (((src.k >> 8u) & 1u) & (g & 1u)) << 3u, ((lane >> 4u) << 3u) | (lane & 7u), (lane >> 3u) & 1u};
     u32 slot = 0u, ph = 0u;
     float acc[4][8][4] = {};
-    if (src.r0 + idx.m_base < src.m) {
+    // Tail CTAs: warps 0-3 take 64 rows each.
+    u32 wt = src.tail ? (warp >> 1u) & 1u : 0u;
+    bool live = src.tail ? warp < (src.tail << 1u) : src.r0 + idx.m_base < src.m;
+    if (src.tail) idx.m_base = 0u;
+    if (live) {
 #pragma unroll 1
         for (u32 s = 0u; s < (src.k >> 6u); s += 2u) {
-            cws_step<ST, 0u>(sm, idx, s, slot, ph, acc);
-            cws_step<ST, 1u>(sm, idx, s + 1u, slot, ph, acc);
+            cws_step<ST, 0u>(sm, idx, s, slot, ph, acc, wt);
+            cws_step<ST, 1u>(sm, idx, s + 1u, slot, ph, acc, wt);
         }
     } else {
         // Rows all past `m`: keep only the stage handshakes.
@@ -379,6 +401,51 @@ TESSERA_FN void cws_tile(CwsSmem<ST>& sm, const CwsSrc& src, Epi&& epi) {
     epi(acc, idx);
 }
 
+// Tail: 64 rows of two column tiles, a pass each.
+TESSERA_FN void cws_tail_store(CwsSmem<CWS_STAGES>& sm, const float (&acc)[4][8][4], const CmxIdx& idx, mma::y_t* out, u32 m, u32 n, u32 r0, u32 n0, u32 tiles) {
+    u32 warp = idx.tid >> 5u, wt = (warp >> 1u) & 1u, sc4 = (idx.tid & 31u) << 2u;
+#pragma unroll 1
+    for (u32 pass = 0u; pass < 2u; pass++) {
+        prefill_sync<256u>();
+        if (warp < (tiles << 1u) && wt == pass) {
+#pragma unroll
+            for (u32 ni = 0u; ni < 4u; ni++) {
+                u32 c0 = idx.n_base + (ni << 4u) + idx.g, c1 = c0 + 8u;
+#pragma unroll
+                for (u32 mi = 0u; mi < 8u; mi++) {
+                    u32 lr = (mi << 3u) + (idx.t << 1u);
+                    sm.out[lr][c0] = acc[ni][mi][0];
+                    sm.out[lr][c1] = acc[ni][mi][2];
+                    sm.out[lr + 1u][c0] = acc[ni][mi][1];
+                    sm.out[lr + 1u][c1] = acc[ni][mi][3];
+                }
+            }
+        }
+        prefill_sync<256u>();
+        u32 col = n0 + (pass << 7u) + sc4;
+#pragma unroll 1
+        for (u32 dr = warp; dr < 64u; dr += 8u) {
+            if (r0 + dr < m && col < n && pass < tiles) {
+                prefill_st_cs4(out + u64(r0 + dr) * n + col, *reinterpret_cast<const float4*>(&sm.out[dr][sc4]));
+            }
+        }
+    }
+}
+
+// Even last-row CTAs of at most 64 rows: two tiles.
+TESSERA_FN bool cws_tail(u32 m, u32 mb, u32 nb, u32 bx, u32 by, u32& tail) {
+    tail = 0u;
+#if CWS_TILE && CWS_PAIRS && !defined(MX_RS)
+    if (by + 1u == mb && m - (by << 8u) <= 64u) {
+        if (bx & 1u) return false;
+        tail = bx + 1u < nb ? 2u : 1u;
+    }
+#else
+    (void)m; (void)mb; (void)nb; (void)bx; (void)by;
+#endif
+    return true;
+}
+
 template <bool EPI>
 TESSERA_FN void cws_mm_run(
     const float* __restrict__ xpre, const u8* __restrict__ w, const mma::o_t* __restrict__ other,
@@ -389,8 +456,15 @@ TESSERA_FN void cws_mm_run(
     u32 nb = (n + 127u) >> 7u, mb = (m + 255u) >> 8u, bx, by;
     if (blockIdx.x >= nb || blockIdx.y >= mb) return;
     cws_swizzle(nb, mb, bx, by);
-    CwsSrc src = {reinterpret_cast<const u8*>(xpre), MX_RS_W(w), MX_RS_W(w), m, k, by << 8u, bx << 7u, min(128u, n - (bx << 7u)), (k >> 5u) * 33u};
+    u32 tail = 0u, n1 = (bx + 1u) << 7u;
+    if (!EPI && !cws_tail(m, mb, nb, bx, by, tail)) return;
+    CwsSrc src = {reinterpret_cast<const u8*>(xpre), MX_RS_W(w), MX_RS_W(w), m, k, by << 8u, bx << 7u, min(128u, n - (bx << 7u)), (k >> 5u) * 33u,
+                  tail, tail == 2u ? min(128u, n - n1) : 0u};
     cws_tile<CWS_STAGES, false>(sm, src, [&](const float (&acc)[4][8][4], const CmxIdx& idx) {
+        if (src.tail) {
+            cws_tail_store(sm, acc, idx, out, m, n, src.r0, src.n0, src.tail);
+            return;
+        }
         prefill_store_2pass<4u, 8u, 132u, 128u, 8u, EPI ? 2u : 0u, false, 256u>(
             sm.out, acc, other, bias_p, out, m, n, src.r0, src.n0, 0u, idx.wm, idx.n_base, idx.g, idx.t,
             idx.tid >> 5u, (idx.tid & 31u) << 2u, mode MX_RS_CS(w, n, k));
@@ -413,8 +487,11 @@ TESSERA_FN float cws_silu(float x) {
 #endif
 
 // SwiGLU of 64 FFN columns, quantized as `w2` xpre.
-TESSERA_FN void cws_dual_store(CwsSmem<CWS_STAGES>& sm, const float acc[4][8][4], const CmxIdx& idx, float* out, u32 m, u32 n_ffn, u32 r0, u32 bx CWS_RS_DUAL) {
+TESSERA_FN void cws_dual_store(CwsSmem<CWS_STAGES>& sm, const float acc[4][8][4], const CmxIdx& idx, float* out, u32 m, u32 n_ffn, u32 r0, u32 bx, u32 tail CWS_RS_DUAL) {
     asm volatile("bar.sync 1, 256;" ::: "memory");
+    // Tail CTAs stage the second column tile in rows 64-127.
+    u32 warp = idx.tid >> 5u, wt = tail ? (warp >> 1u) & 1u : 0u, drow = wt << 6u;
+    bool put = !tail || warp < (tail << 1u);
 #pragma unroll
     for (u32 ni = 0u; ni < 2u; ni++) {
         u32 c0 = (idx.n_base >> 1u) + (ni << 4u) + idx.g;
@@ -423,8 +500,8 @@ TESSERA_FN void cws_dual_store(CwsSmem<CWS_STAGES>& sm, const float acc[4][8][4]
         float g0 = sg[f0], g1 = sg[f0 + 8u], u0 = su[f0], u1 = su[f0 + 8u];
 #endif
 #pragma unroll
-        for (u32 mi = 0u; mi < 8u; mi++) {
-            u32 lr = idx.m_base + (mi << 3u) + (idx.t << 1u);
+        for (u32 mi = 0u; mi < 8u && put; mi++) {
+            u32 lr = idx.m_base + drow + (mi << 3u) + (idx.t << 1u);
             sm.dout[lr][c0] = cws_silu(CWS_RS(acc[ni][mi][0], g0)) * CWS_RS(acc[ni + 2u][mi][0], u0);
             sm.dout[lr + 1u][c0] = cws_silu(CWS_RS(acc[ni][mi][1], g0)) * CWS_RS(acc[ni + 2u][mi][1], u0);
             sm.dout[lr][c0 + 8u] = cws_silu(CWS_RS(acc[ni][mi][2], g1)) * CWS_RS(acc[ni + 2u][mi][2], u1);
@@ -436,23 +513,25 @@ TESSERA_FN void cws_dual_store(CwsSmem<CWS_STAGES>& sm, const float acc[4][8][4]
     u16* xs16 = reinterpret_cast<u16*>(reinterpret_cast<u8*>(out) + u64(mb128 << 7u) * n_ffn);
 #pragma unroll 1
     for (u32 r = idx.tid >> 2u; r < 256u; r += 64u) {
-        u32 by128 = (r0 + r) >> 7u, rt = r & 127u;
-        const float4* rp = reinterpret_cast<const float4*>(&sm.dout[r][sub4 << 4u]);
+        // Tail rows: 64 per column tile, then padding.
+        u32 xr = tail ? (r & 63u) | ((r >> 7u) << 6u) : r, bt = tail ? bx + ((r >> 6u) & 1u) : bx;
+        u32 by128 = (r0 + xr) >> 7u, rt = xr & 127u;
+        const float4* rp = reinterpret_cast<const float4*>(&sm.dout[tail ? r & 127u : r][sub4 << 4u]);
         float4 v0 = rp[0], v1 = rp[1], v2 = rp[2], v3 = rp[3];
         u32 uam = max(max(lu_f4_umax(v0), lu_f4_umax(v1)), max(lu_f4_umax(v2), lu_f4_umax(v3)));
         uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 1u));
         u32 e = 127u;
         uint4 q = make_uint4(0u, 0u, 0u, 0u);
-        if (r0 + r < m) {
+        if (r0 + xr < m) {
             float inv = 1.0f;
             e = (uam > 0x7F800000u) ? 0xFFu : mma::mx_scale(__uint_as_float(uam), inv);
             q = make_uint4(lu_f4_e4m3(v0, inv), lu_f4_e4m3(v1, inv), lu_f4_e4m3(v2, inv), lu_f4_e4m3(v3, inv));
         }
         u32 e_hi = __shfl_down_sync(0xFFFFFFFFu, e, 2u);
-        if (by128 < mb128) {
-            u32* tile = reinterpret_cast<u32*>(out) + (u64(by128) * ns + bx) * 2048ull;
+        if (by128 < mb128 && bt < ns) {
+            u32* tile = reinterpret_cast<u32*>(out) + (u64(by128) * ns + bt) * 2048ull;
             *reinterpret_cast<uint4*>(&tile[(rt << 4u) + lu_swiz16(rt, sub4)]) = q;
-            if (sub4 == 0u) xs16[((u64(by128) * np + (bx >> 1u)) * 128ull + rt) * 2ull + (bx & 1u)] = u16((e & 0xFFu) | ((e_hi & 0xFFu) << 8u));
+            if (sub4 == 0u) xs16[((u64(by128) * np + (bt >> 1u)) * 128ull + rt) * 2ull + (bt & 1u)] = u16((e & 0xFFu) | ((e_hi & 0xFFu) << 8u));
         }
     }
 }
@@ -464,9 +543,11 @@ TESSERA_FN void cws_dual_run(const float* __restrict__ xpre, const u8* __restric
     u32 nb = n_ffn >> 6u, mb = (m + 255u) >> 8u, bx, by;
     if (blockIdx.x >= nb || blockIdx.y >= mb) return;
     cws_swizzle(nb, mb, bx, by);
-    CwsSrc src = {reinterpret_cast<const u8*>(xpre), MX_RS_W(w1), MX_RS_W(w3), m, k, by << 8u, bx << 6u, 128u, (k >> 5u) * 33u};
+    u32 tail = 0u;
+    if (!cws_tail(m, mb, nb, bx, by, tail)) return;
+    CwsSrc src = {reinterpret_cast<const u8*>(xpre), MX_RS_W(w1), MX_RS_W(w3), m, k, by << 8u, bx << 6u, 128u, (k >> 5u) * 33u, tail, 128u};
     cws_tile<CWS_STAGES, true>(sm, src, [&](const float (&acc)[4][8][4], const CmxIdx& idx) {
-        cws_dual_store(sm, acc, idx, out, m, n_ffn, src.r0, bx MX_RS_CS(w1, n_ffn, k) MX_RS_CS(w3, n_ffn, k));
+        cws_dual_store(sm, acc, idx, out, m, n_ffn, src.r0, bx, src.tail MX_RS_CS(w1, n_ffn, k) MX_RS_CS(w3, n_ffn, k));
     });
 }
 
