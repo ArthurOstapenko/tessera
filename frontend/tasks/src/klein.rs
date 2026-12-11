@@ -43,18 +43,67 @@ pub(crate) fn sigmas(tokens: usize, steps: usize) -> Vec<f32> {
 
 /// Standard normal values from a seed, by Box-Muller.
 pub fn noise(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let start = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut out = vec![0.0f32; n];
+    let threads = std::thread::available_parallelism().map_or(1, |t| t.get());
+    let per = n.div_ceil(threads).max(NOISE_CHUNK);
+    std::thread::scope(|s| {
+        for (k, chunk) in out.chunks_mut(per).enumerate() {
+            // Two uniforms per value, so skip twice the values before.
+            let state = xorshift_skip(start, 2 * (k * per) as u64);
+            s.spawn(move || normals(state, chunk));
+        }
+    });
+    out
+}
+
+/// Values one noise thread draws at least.
+const NOISE_CHUNK: usize = 1 << 15;
+
+/// Fills `out` with Box-Muller values from xorshift state `s`.
+fn normals(mut s: u64, out: &mut [f32]) {
     let mut uniform = || {
         s ^= s << 13;
         s ^= s >> 7;
         s ^= s << 17;
         ((s >> 11) as f64 + 0.5) / (1u64 << 53) as f64
     };
-    let one = |u: &mut dyn FnMut() -> f64| {
-        let (r, a) = ((-2.0 * u().ln()).sqrt(), std::f64::consts::TAU * u());
-        (r * a.cos()) as f32
+    for o in out {
+        let (r, a) = (
+            (-2.0 * uniform().ln()).sqrt(),
+            std::f64::consts::TAU * uniform(),
+        );
+        *o = (r * a.cos()) as f32;
+    }
+}
+
+/// The xorshift state `steps` draws after `s`.
+pub(crate) fn xorshift_skip(s: u64, steps: u64) -> u64 {
+    // The step is linear over bits: square its matrix.
+    let apply = |m: &[u64; 64], v: u64| {
+        let mut out = 0;
+        for (j, col) in m.iter().enumerate() {
+            out ^= col & 0u64.wrapping_sub((v >> j) & 1);
+        }
+        out
     };
-    (0..n).map(|_| one(&mut uniform)).collect()
+    let mut step = [0u64; 64];
+    for (j, col) in step.iter_mut().enumerate() {
+        let mut v = 1u64 << j;
+        v ^= v << 13;
+        v ^= v >> 7;
+        v ^= v << 17;
+        *col = v;
+    }
+    let (mut v, mut k) = (s, steps);
+    while k > 0 {
+        if k & 1 == 1 {
+            v = apply(&step, v);
+        }
+        step = step.map(|col| apply(&step, col));
+        k >>= 1;
+    }
+    v
 }
 
 /// The recipe's `[config.pipeline]` table.
