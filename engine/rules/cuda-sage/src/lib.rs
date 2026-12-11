@@ -41,6 +41,7 @@ tessera_registry::knob_table! {
     bf16_q_smem = 2, knob 0..=8;
     l_codes = 0, knob 0..=1;
     rescale = 0, knob 0..=8;
+    xpre = 1, knob 0..=1;
 }
 
 /// Bytes of a pack, as `sage_pack` lays it out.
@@ -317,7 +318,7 @@ fn prep_load(k: &SagePrep, _: usize) -> Option<Load> {
     load = attn_load,
     load_key = load_key((
         self.attn.load_key(),
-        [self.fp8, self.y_bf16, self.l_codes],
+        [self.fp8, self.y_bf16, self.l_codes, self.xpre],
         [self.q_smem, self.rescale],
     )),
     unproven,
@@ -330,6 +331,8 @@ struct SageAttend {
     l_codes: bool,
     q_smem: usize,
     rescale: usize,
+    /// Writes the `o` GEMM's MXFP8 tiles, not rows.
+    xpre: bool,
 }
 
 fn attn_dynamic(k: &SageAttend) -> usize {
@@ -345,7 +348,7 @@ fn attn_accepts(_: &SageAttend, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn attn_emits(k: &SageAttend, form: &dyn Stored) -> bool {
-    form.name() == in_form(k.y_bf16)
+    form.name() == in_form(k.y_bf16 && !k.xpre)
 }
 
 fn attn_source_of(k: &SageAttend) -> Source {
@@ -354,6 +357,7 @@ fn attn_source_of(k: &SageAttend) -> Source {
         (!k.fp8, "SAGE_PV_BF16"),
         (k.y_bf16, "SAGE_Y_BF16"),
         (k.fp8 && k.l_codes, "SAGE_L_CODES"),
+        (k.xpre, "SAGE_XPRE"),
     ];
     defs.extend(flags.into_iter().filter_map(|(on, d)| on.then_some((d, 1))));
     attn_with("sage_attn", defs)
@@ -385,7 +389,11 @@ fn attn_load(k: &SageAttend, len: usize) -> Option<Load> {
     let q_bytes = (a.queries * a.heads * (D + 2)) as f64;
     let kv_bytes = ((1 + v_w) * seen * a.kv_heads * D * blocks.min(4)) as f64;
     let reads = vec![q_bytes + kv_bytes, (8 * a.queries) as f64];
-    let written = in_bytes(k.y_bf16) * len;
+    let written = if k.xpre {
+        4 * len
+    } else {
+        in_bytes(k.y_bf16) * len
+    };
     let smem = (2 * BQ + 32) * 4 + attn_dynamic(k);
     let mut load = fresh(
         blocks * a.heads * THREADS,
@@ -429,12 +437,31 @@ fn inputs(tree: &Tree, site: &sites::Attend, fused: Option<&QkvRope>) -> Inputs 
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let ways = sage_ways(tree, at, None)?;
+    let choices = ways.into_iter().enumerate();
+    Some(
+        choices
+            .flat_map(|(c, way)| way.into_iter().map(move |d| d.choice(c)))
+            .collect(),
+    )
+}
+
+/// Sage under the `o` GEMM, writing its MXFP8 tiles.
+fn propose_o(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    tessera_cuda_head::xpre_o_drafts(tree, at, |attn, mkl| sage_ways(tree, attn, Some(mkl)))
+}
+
+/// Prep and attention ways. With `xpre`, MXFP8 tiles for `o`.
+fn sage_ways(tree: &Tree, at: T, xpre: Option<[usize; 3]>) -> Option<Vec<Vec<Draft>>> {
     if tree.compute_at(at) != Compute::Bf16 {
         return None;
     }
     let site: sites::Attend = tree.site(at)?;
     let bounds = site.packed?;
     let a = site.sizes;
+    if xpre.is_some_and(|[m, k, _]| m != a.queries || k != a.heads * D) {
+        return None;
+    }
     // Bidirectional packed rows only: one key range per query.
     if a.width != D
         || a.mask.causal()
@@ -450,7 +477,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         chip: &tree.chip,
     };
     let tune = SageTune::at(&tree.knobs, target);
-    if tune.enable() == 0 {
+    if tune.enable() == 0 || (xpre.is_some() && tune.xpre() == 0) {
         return None;
     }
     let x_bf16 = match (site.q_form.name(), a.k_form.name(), a.v_form.name()) {
@@ -481,8 +508,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         &[false]
     };
-    let mut drafts = Vec::with_capacity(3 * modes.len());
-    for (choice, &fp8) in modes.iter().enumerate() {
+    let mut ways = Vec::with_capacity(modes.len());
+    for &fp8 in modes {
         let mut way = Vec::with_capacity(3);
         let mut reads = vec![Read::Node(io.q.0), Read::Node(io.k.0), Read::Node(io.v.0)];
         if let Some(r) = &fused {
@@ -535,12 +562,15 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 tune.bf16_q_smem()
             },
             rescale: tune.rescale(),
+            xpre: xpre.is_some(),
         };
-        let pack_at = Read::Draft(way.len() - 1);
-        way.push(Draft::new(attn, [pack_at, Read::Node(bounds)], site.out()));
-        drafts.extend(way.into_iter().map(|d| d.choice(choice)));
+        let reads = [Read::Draft(way.len() - 1), Read::Node(bounds)];
+        let len = xpre.map_or(site.out(), |[.., len]| len);
+        way.push(Draft::new(attn, reads, len));
+        ways.push(way);
     }
-    Some(drafts)
+    Some(ways)
 }
 
 cuda_rule!("flash_sage_d256", propose);
+cuda_rule!("flash_sage_d256_o", propose_o);

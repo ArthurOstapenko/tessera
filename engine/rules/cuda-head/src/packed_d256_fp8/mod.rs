@@ -708,5 +708,28 @@ fn propose_o(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     Some(drafts)
 }
 
+/// The `o` GEMM over attention ways writing its MXFP8 tiles.
+pub fn xpre_o_drafts(
+    tree: &Tree,
+    at: T,
+    // The attention node and `[m, k, tiles length]`.
+    ways: impl FnOnce(T, [usize; 3]) -> Option<Vec<Vec<Draft>>>,
+) -> Option<Vec<Draft>> {
+    let (site, epi) = match_mm_site(tree, at, pick_attn_o)?;
+    let b = &site.b;
+    let knobs = pf::prefill_knobs(tree, b.m);
+    if !pf::epi_supported(tree, at, site.mat, &epi) || b.m < knobs.min_rows_128 {
+        return None;
+    }
+    let mut drafts = Vec::new();
+    let mkl = [b.m, b.k, pf::pre_len(b.m, b.k)];
+    for (choice, mut way) in ways(site.attn_t, mkl)?.into_iter().enumerate() {
+        let x = way.len() - 1;
+        crate::push_mxfp8_mm_drafts(tree, &mut way, x, b, &epi, &knobs)?;
+        drafts.extend(way.into_iter().map(|d| d.choice(choice)));
+    }
+    Some(drafts)
+}
+
 cuda_rule!("flash_packed_d256_fp8", propose);
 cuda_rule!("flash_packed_d256_fp8_o", propose_o);

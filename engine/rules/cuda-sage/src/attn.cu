@@ -136,6 +136,93 @@ TESSERA_FN void sa_load_v(SageV& s, const u8* pack, const SagePack& pk, u64 kt, 
 #endif
 }
 
+#ifdef SAGE_XPRE
+// An output as the prep reads it, plus magnitude bits.
+TESSERA_FN float sa_xval(float v, u32& mag) {
+#ifdef SAGE_Y_BF16
+    u32 b = mma::f32x2_to_bf16x2(v, v) & 0xffff0000u;
+    mag = (b >> 16u) & 0x7fffu;
+    return __uint_as_float(b);
+#else
+    mag = __float_as_uint(v) & 0x7fffffffu;
+    return v;
+#endif
+}
+
+// Block rows as the prep's MXFP8 tiles and scales.
+TESSERA_FN void sa_xpre(const float o[32][4], float i0, float i1, bool ok0, bool ok1, u8* xbuf,
+                        u32 m, u32 by, u32 hq, u32 heads) {
+    extern __shared__ __align__(16) uint4 sage_dyn[];
+    u8 (*stage)[SG_D] = reinterpret_cast<u8 (*)[SG_D]>(sage_dyn);
+    u32* sc = reinterpret_cast<u32*>(stage + SG_BQ);
+    u32 tid = threadIdx.x, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
+    u32 r0 = (tid >> 5u) * 16u + g;
+#ifdef SAGE_Y_BF16
+    const u32 nan_mag = 0x7f80u;
+#else
+    const u32 nan_mag = 0x7f800000u;
+#endif
+    prim::block_sync();
+    u32 sc0[2] = {}, sc1[2] = {};
+#pragma unroll
+    for (u32 j = 0u; j < 8u; j++) {
+#pragma unroll
+        for (u32 h = 0u; h < 2u; h++) {
+            // Two passes over `o`: the block maximum, then the codes.
+            bool ok = h == 0u ? ok0 : ok1;
+            float ii = h == 0u ? i0 : i1;
+            u32 mg = 0u, a = 0u;
+#pragma unroll
+            for (u32 c = 0u; c < 8u; c++) {
+                sa_xval(o[4u * j + (c >> 1u)][2u * h + (c & 1u)] * ii, a);
+                mg = max(mg, a);
+            }
+            mg = ok ? mg : 0u;
+#pragma unroll
+            for (u32 sh = 1u; sh <= 2u; sh <<= 1u) mg = max(mg, __shfl_xor_sync(0xffffffffu, mg, sh));
+            float inv = 1.0f;
+#ifdef SAGE_Y_BF16
+            float amax = __uint_as_float(mg << 16u);
+#else
+            float amax = __uint_as_float(mg);
+#endif
+            u32 e = !ok ? 127u : (mg > nan_mag ? 0xffu : mma::mx_scale(amax, inv));
+            inv = ok ? inv : 0.0f;
+            u32* dst = h == 0u ? sc0 : sc1;
+            dst[j >> 2u] |= (e & 0xffu) << ((j & 3u) << 3u);
+#pragma unroll
+            for (u32 c = 0u; c < 4u; c++) {
+                const float* oc = o[4u * j + c];
+                float x0 = ok ? sa_xval(oc[2u * h] * ii, a) : 0.0f;
+                float x1 = ok ? sa_xval(oc[2u * h + 1u] * ii, a) : 0.0f;
+                *reinterpret_cast<u16*>(&stage[r0 + 8u * h][(4u * j + c) * 8u + 2u * t]) =
+                    u16(mma::f2_e4m3x2(x0 * inv, x1 * inv));
+            }
+        }
+    }
+    if (t == 0u) {
+        sc[r0 * 2u] = sc0[0]; sc[r0 * 2u + 1u] = sc0[1];
+        sc[(r0 + 8u) * 2u] = sc1[0]; sc[(r0 + 8u) * 2u + 1u] = sc1[1];
+    }
+    prim::block_sync();
+    // 128-row, 64-byte tiles, swizzled like the prep.
+    u64 k = u64(heads) * SG_D, ns = k >> 6u, np = k >> 7u;
+    u32* xq = reinterpret_cast<u32*>(xbuf);
+#pragma unroll
+    for (u32 i = 0u; i < 8u; i++) {
+        u32 idx = tid + i * SG_THREADS, row = idx >> 4u, sl = (idx >> 2u) & 3u, c16 = idx & 3u;
+        u32* tile = xq + (u64(by) * ns + hq * 4u + sl) * 2048ull;
+        *reinterpret_cast<uint4*>(&tile[(row << 4u) + ((c16 ^ ((row >> 1u) & 3u)) << 2u)]) =
+            *reinterpret_cast<const uint4*>(&stage[row][sl * 64u + c16 * 16u]);
+    }
+    u32* xs = reinterpret_cast<u32*>(xbuf + u64((m + 127u) & ~127u) * k);
+    if (tid < SG_BQ) {
+        xs[(u64(by) * np + hq * 2u) * 128ull + tid] = sc[tid * 2u];
+        xs[(u64(by) * np + hq * 2u + 1u) * 128ull + tid] = sc[tid * 2u + 1u];
+    }
+}
+#endif
+
 // INT8 scores of the warp's rows for one key tile.
 TESSERA_FN void sa_qk(int acc[8][4], const u32 q_reg[SA_QR > 0u ? SA_QR : 1u][4], const uint4* s_q,
                       const SageK& s, u32 warp, u32 lane) {
@@ -414,6 +501,10 @@ extern "C" __global__ __launch_bounds__(SG_THREADS, SG_ATTN_BLOCKS) void sage_at
     sa_tile(m, heads, kv_heads, hq, qt);
     u32 r0 = qt * SG_BQ + warp * 16u + g, r1 = r0 + 8u;
     float i0 = (l0 > 0.0f) ? 1.0f / l0 : 0.0f, i1 = (l1 > 0.0f) ? 1.0f / l1 : 0.0f;
+#ifdef SAGE_XPRE
+    sa_xpre(o, i0, i1, r0 < m, r1 < m, reinterpret_cast<u8*>(out), m, qt, hq, heads);
+    return;
+#endif
     SageOut* p0 = out + (u64(r0) * heads + hq) * SG_D + 2u * t;
     SageOut* p1 = out + (u64(r1) * heads + hq) * SG_D + 2u * t;
 #pragma unroll
