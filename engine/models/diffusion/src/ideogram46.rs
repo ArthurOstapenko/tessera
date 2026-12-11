@@ -368,6 +368,8 @@ pub fn step_program(c: &Config) -> Graph {
     let h = c.hidden;
 
     for (i, blk) in w.layers.iter().enumerate() {
+        // The last layer's MLP runs on image rows only.
+        let last = i + 1 == w.layers.len();
         let [next_x] = m.composite(Composite::Layer, || {
             let base = (i as u64) * 4 * h;
             let scale_msa = Vector::of(mod_all.slice(0, base, h));
@@ -395,6 +397,13 @@ pub fn step_program(c: &Config) -> Graph {
                     .reshape(flat_shape.clone());
                 [o.matmul(&blk.o)]
             });
+            let (x, attn) = match last {
+                true => (
+                    x.slice(0, COND_ROWS, IMG_ROWS),
+                    attn.slice(0, COND_ROWS, IMG_ROWS),
+                ),
+                false => (x.clone(), attn),
+            };
             let mid = x.add(
                 &attn
                     .rms_norm(&blk.attn_norm2, c.norm_eps)
@@ -416,7 +425,10 @@ pub fn step_program(c: &Config) -> Graph {
         x = next_x;
     }
 
-    let img_out = x.slice(0, COND_ROWS, IMG_ROWS);
+    let img_out = match c.layers {
+        0 => x.slice(0, COND_ROWS, IMG_ROWS),
+        _ => x,
+    };
     let f_scale = Vector::of(mod_all.slice(0, c.layers * 4 * h, h));
     let normed = img_out.center().rms(1e-6);
     let velocity = normed
