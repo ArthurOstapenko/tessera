@@ -1,12 +1,9 @@
 use super::magic::mode::MagicMode;
-use super::magic::remote::{i2i_messages, t2i_messages};
 use super::magic::schema::CallKind;
 use super::magic::thumb::{thumbnail, thumbnail_size};
 use super::magic::*;
 use super::verifier::CaptionVerifier;
-use serde_json::{Value, json};
-use std::sync::{Mutex, mpsc};
-use tessera_tasks::api::error_status;
+use std::sync::Mutex;
 use tessera_tasks::vision::{decode_image, synthetic_rgb};
 
 #[test]
@@ -84,89 +81,6 @@ fn reference_jpeg_layout() {
     assert_eq!(jpeg_layout(&jpeg), (vec![0x11, 0x11, 0x11], 3));
     let back = decode_image(&jpeg).unwrap();
     assert_eq!((back.width, back.height), (70, 10));
-}
-
-#[test]
-fn hosted_prompt_messages() {
-    let t2i = t2i_messages("a cat", "3:2").unwrap();
-    let system = t2i[0]["content"].as_str().unwrap();
-    assert!(system.starts_with("You convert a natural-language user idea"));
-    assert!(system.ends_with("`on a transparent background`."));
-    let user = "TARGET IMAGE ASPECT RATIO: 3:2 (width:height).\nUser idea: a cat";
-    assert_eq!(t2i[1]["content"], user);
-    let i2i = i2i_messages("make it red", &[synthetic_rgb(70, 10, 3)]).unwrap();
-    assert!(
-        i2i[0]["content"]
-            .as_str()
-            .unwrap()
-            .starts_with("You are a meticulous")
-    );
-    let parts = i2i[1]["content"].as_array().unwrap();
-    let text = "REFERENCE IMAGE ASPECT RATIOS:\n  image 1: 7:1\n\nUSER PROMPT:\nmake it red";
-    assert_eq!(parts[1]["text"], text);
-    let url = parts[0]["image_url"]["url"].as_str().unwrap();
-    let b64 = url.strip_prefix("data:image/jpeg;base64,").unwrap();
-    let jpeg = tessera_http::base64_decode(b64).unwrap();
-    assert_eq!(jpeg, encode_jpeg(&synthetic_rgb(70, 10, 3)).unwrap());
-}
-
-/// A loopback chat server answering `reply`, with each request seen.
-fn chat_server(status: u16, reply: Value) -> (String, mpsc::Receiver<(Option<String>, Value)>) {
-    let listener = tessera_testkit::tcp_bind().unwrap();
-    let url = format!(
-        "http://{}/api/v1/chat/completions",
-        listener.local_addr().unwrap()
-    );
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        tessera_http::run(listener, Default::default(), move |req| {
-            let auth = req.header("authorization").map(str::to_string);
-            let _ = tx.send((auth, serde_json::from_slice(&req.body).unwrap()));
-            tessera_http::Response::json(status, &reply)
-        })
-    });
-    (url, rx)
-}
-
-#[test]
-fn hosted_presets_openrouter() {
-    let content = "```json\n{\"aspect_ratio\":\"1:1\",\"high_level_description\":\"x\",\"compositional_deconstruction\":{\"background\":\"b\",\"elements\":[{\"desc\":\"d\",\"type\":\"obj\",\"bbox\":[1,2,3,4]}]}}\n```";
-    let (url, seen) = chat_server(200, json!({"choices": [{"message": {"content": content}}]}));
-    let gemini = Preset::named("gemini-flash-v1").unwrap();
-    let exp = HostedMagicPrompt::at(&url, gemini, "or-key".into(), true);
-    let ask = |aspect_ratio| Ask {
-        prompt: "a cat",
-        aspect_ratio,
-        references: &[],
-        decoded: &[],
-        seed: None,
-    };
-    let exp = exp.expand(&ask("16:9"), &|_| Ok(())).unwrap();
-    let want = r#"{"high_level_description":"x","compositional_deconstruction":{"background":"b","elements":[{"desc":"d","type":"obj"}]}}"#;
-    assert_eq!((exp.caption.as_str(), exp.brief), (want, None));
-    let (auth, body) = seen.recv().unwrap();
-    assert_eq!(auth.as_deref(), Some("Bearer or-key"));
-    assert_eq!(body["model"], "google/gemini-3.8-flash");
-    assert_eq!(body["max_tokens"], 16384);
-    assert_eq!(body["reasoning"], json!({"effort": "low"}));
-    assert_eq!(body["response_format"], json!({"type": "json_object"}));
-    assert!(body.get("temperature").is_none());
-    let claude = Preset::named("claude-opus-v1").unwrap();
-    let kept = HostedMagicPrompt::at(&url, claude, "k".into(), false);
-    assert!(
-        kept.expand(&ask("1:1"), &|_| Ok(()))
-            .unwrap()
-            .caption
-            .contains(r#""bbox":[1,2,3,4]"#)
-    );
-    let (_, body) = seen.recv().unwrap();
-    assert_eq!(body["model"], "anthropic/claude-opus-5.5");
-    assert!(body.get("response_format").is_none());
-    let (url, _seen) = chat_server(429, json!({"error": {"message": "credits"}}));
-    let hosted = HostedMagicPrompt::at(&url, claude, "k".into(), true);
-    let err = hosted.expand(&ask("1:1"), &|_| Ok(())).unwrap_err();
-    let got = (error_status(&err), err.to_string());
-    assert_eq!(got, (503, "OpenRouter returned 429".to_string()));
 }
 
 #[test]

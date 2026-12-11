@@ -9,8 +9,8 @@ use tessera_graph::{E2M1, E4M3, E8M0, F16};
 use tessera_mem::block::{Block, Crumb, Encode, F32Scale, I8, I8Sym, Nibble, Scale};
 use tessera_mem::ec_mxfp8::EcMxfp8;
 use tessera_mem::form::{MlaInt4, MlaInt4NoPe};
-use tessera_mem::nvfp4::Nvfp4Mma;
 use tessera_mem::mxfp8_rs::Mxfp8Rs;
+use tessera_mem::nvfp4::Nvfp4Mma;
 use tessera_mem::screen::{Int4Bf16, Screen};
 
 /// A code, typed for kernel text.
