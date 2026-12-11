@@ -1,10 +1,11 @@
 //! Where the model comes from, and the options it gives.
 
-use include_dir::{Dir, include_dir};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tessera_engine::progress::Progress;
 use tessera_engine::wasm::{Module, Trace};
+use tessera_recipe::DEFAULT_BUILTIN as DEFAULT;
+pub(crate) use tessera_recipe::builtins;
 use tessera_recipe::kindling::Machine;
 use tessera_recipe::{Catalog, Files, Miss, Pick, Recipe};
 use tessera_serve::start::Options;
@@ -54,31 +55,6 @@ pub enum Origin {
     Profiled(Box<Origin>, String),
     /// A recipe paired with overriding weights.
     Paired(Box<Origin>, Box<Origin>),
-}
-
-/// One TOML file per built-in recipe, keyed by stem.
-static RECIPES: Dir = include_dir!("$CARGO_MANIFEST_DIR/recipe");
-
-/// Default built-in recipe name.
-const DEFAULT: &str = "gemma-4-e4b";
-
-/// Built-in recipes by name, default first, then sorted.
-pub(crate) fn builtins() -> Vec<(&'static str, &'static str)> {
-    let mut out = Vec::new();
-    for file in RECIPES.files() {
-        let Some(name) = file.path().file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if file.path().extension().and_then(|e| e.to_str()) != Some("toml") {
-            continue;
-        }
-        let Some(text) = file.contents_utf8() else {
-            continue;
-        };
-        out.push((name, text));
-    }
-    out.sort_by_key(|(name, _)| (*name != DEFAULT, *name));
-    out
 }
 
 /// The `--recipe` prefix that names a model catalog family.

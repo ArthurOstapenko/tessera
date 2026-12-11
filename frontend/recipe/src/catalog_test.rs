@@ -33,3 +33,17 @@ fn unreadable_pick_skips() {
     assert_eq!((pick.needs.bytes, recipe.name.as_str()), (2, "a"));
     assert!(catalog.families[0].pick(Some("0.5.12"), 9).is_err());
 }
+
+#[test]
+fn builtin_recipes_match() {
+    let catalog = super::Catalog::embedded().unwrap();
+    for (name, text) in super::builtins() {
+        let builtin = super::Recipe::parse(text, std::path::Path::new(name)).unwrap();
+        let pick = catalog.find(name).unwrap().picks[0].recipe().unwrap();
+        assert_eq!(pick.weights, builtin.weights, "{name}");
+        assert_eq!(pick.serve, builtin.serve, "{name}");
+        assert_eq!(pick.config, builtin.config, "{name}");
+        assert_eq!(pick.profile, builtin.profile, "{name}");
+        assert_eq!(pick.default_profile, builtin.default_profile, "{name}");
+    }
+}

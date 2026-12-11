@@ -7,6 +7,7 @@ publish.workspace = true
 description = "A model, weights, and plan and serve settings, from disk or git"
 
 [dependencies]
+include_dir = "0.7"
 thiserror = "2"
 tessera-checkpoint = { workspace = true }
 tessera-engine = { workspace = true }

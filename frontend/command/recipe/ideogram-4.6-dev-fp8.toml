@@ -2,6 +2,10 @@
 name = "ideogram-4.6-dev-fp8"
 about = "Ideogram 4.6 dev (FP8): image generation, editing, and Magic Prompt"
 
+default_profile = "base"
+
+[profile.base]
+
 [weights]
 hf = "ideogram-ai/Ideogram-4.6-dev-fp8@ba43c51b4e8d93cf5f191205be0aa7b4a4dd4e72"
 
@@ -20,4 +24,4 @@ about = "NVIDIA Blackwell (sm_120+): FP8 DiT codes on MXFP8 tiles + BF16 encoder
 filter = { backend = "cuda", arch = "sm_12*", gpus = 1 }
 
 [profile.blackwell.serve]
-transformer_dtype = "fp8"
+transformer_dtype = "auto"

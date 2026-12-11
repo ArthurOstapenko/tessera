@@ -1,7 +1,9 @@
 //! The model catalog: vetted picks for each model family.
 
 use crate::{Error, Recipe};
+use include_dir::{Dir, include_dir};
 use serde::Deserialize;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -16,6 +18,30 @@ const LOCAL: &str = include_str!("../catalog-local.json");
 
 /// Words dropped before a family match.
 const FILLER: [&str; 8] = ["a", "an", "the", "model", "models", "start", "run", "me"];
+
+static RECIPES: Dir = include_dir!("$CARGO_MANIFEST_DIR/../command/recipe");
+
+/// First built-in recipe.
+pub const DEFAULT_BUILTIN: &str = "gemma-4-e4b";
+
+/// Built-in recipes by name, default first, then sorted.
+pub fn builtins() -> Vec<(&'static str, &'static str)> {
+    let mut out = Vec::new();
+    for file in RECIPES.files() {
+        let Some(name) = file.path().file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if file.path().extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        let Some(text) = file.contents_utf8() else {
+            continue;
+        };
+        out.push((name, text));
+    }
+    out.sort_by_key(|(name, _)| (*name != DEFAULT_BUILTIN, *name));
+    out
+}
 
 /// The whole catalog.
 #[derive(Debug, Deserialize)]
@@ -109,6 +135,14 @@ impl Catalog {
 impl Pick {
     /// The recipe, read on demand.
     pub fn recipe(&self) -> Result<Recipe, Error> {
+        if let Some(name) = self.recipe.as_str() {
+            let path = PathBuf::from(format!("{name}.toml"));
+            let text = RECIPES
+                .get_file(&path)
+                .and_then(|f| f.contents_utf8())
+                .ok_or_else(|| Error::Catalog(format!("unknown built-in recipe {name}")))?;
+            return Recipe::parse(text, &PathBuf::from("builtin").join(path));
+        }
         Recipe::deserialize(&self.recipe).map_err(|e| Error::Catalog(e.to_string()))
     }
 }

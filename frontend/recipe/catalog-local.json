@@ -13,23 +13,7 @@
    "gated": true,
    "picks": [
     {
-     "recipe": {
-      "name": "ideogram-4.6-dev",
-      "about": "Ideogram 4.6 dev: rectangular image generation, editing, and Magic Prompt",
-      "weights": {
-       "hf": "ideogram-ai/Ideogram-4.6-dev@3293483fef40536b15b2edbb9696ecb870432493"
-      },
-      "serve": {
-       "task": "image",
-       "image_size": 2048,
-       "steps": 12,
-       "transformer_dtype": "bf16",
-       "text_encoder_dtype": "bf16",
-       "magic_prompt": "auto",
-       "magic_prompt_dtype": "int4_g32",
-       "magic_prompt_head_dtype": "mxfp8"
-      }
-     },
+     "recipe": "ideogram-4.6-dev",
      "needs": {
       "bytes": 37978447532,
       "arch": "ideogram46",
@@ -50,23 +34,7 @@
    "gated": true,
    "picks": [
     {
-     "recipe": {
-      "name": "ideogram-4.6-dev-fp8",
-      "about": "Ideogram 4.6 dev (FP8): image generation, editing, and Magic Prompt",
-      "weights": {
-       "hf": "ideogram-ai/Ideogram-4.6-dev-fp8@ba43c51b4e8d93cf5f191205be0aa7b4a4dd4e72"
-      },
-      "serve": {
-       "task": "image",
-       "image_size": 2048,
-       "steps": 12,
-       "transformer_dtype": "bf16",
-       "text_encoder_dtype": "bf16",
-       "magic_prompt": "auto",
-       "magic_prompt_dtype": "int4_g32",
-       "magic_prompt_head_dtype": "mxfp8"
-      }
-     },
+     "recipe": "ideogram-4.6-dev-fp8",
      "needs": {
       "bytes": 34000000000,
       "arch": "ideogram46",
@@ -87,23 +55,7 @@
    "gated": true,
    "picks": [
     {
-     "recipe": {
-      "name": "ideogram-4.6-dev-nf4",
-      "about": "Ideogram 4.6 dev (NF4): image generation, editing, and Magic Prompt",
-      "weights": {
-       "hf": "ideogram-ai/Ideogram-4.6-dev-nf4@9de727a4a8b9a99fc1af7cabea5eeef5e132f1bf"
-      },
-      "serve": {
-       "task": "image",
-       "image_size": 1024,
-       "steps": 12,
-       "transformer_dtype": "int4_g32",
-       "text_encoder_dtype": "int4_g32",
-       "magic_prompt": "off",
-       "magic_prompt_dtype": "int4_g32",
-       "magic_prompt_head_dtype": "mxfp8"
-      }
-     },
+     "recipe": "ideogram-4.6-dev-nf4",
      "needs": {
       "bytes": 11100000000,
       "arch": "ideogram46",

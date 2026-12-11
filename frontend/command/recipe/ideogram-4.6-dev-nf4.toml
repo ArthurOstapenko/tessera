@@ -2,6 +2,10 @@
 name = "ideogram-4.6-dev-nf4"
 about = "Ideogram 4.6 dev (NF4): image generation, editing, and Magic Prompt"
 
+default_profile = "base"
+
+[profile.base]
+
 [weights]
 hf = "ideogram-ai/Ideogram-4.6-dev-nf4@9de727a4a8b9a99fc1af7cabea5eeef5e132f1bf"
 
@@ -20,5 +24,5 @@ about = "NVIDIA Blackwell (sm_120+), 32 GB or more: MXFP8 DiT + BF16 encoder"
 filter = { backend = "cuda", arch = "sm_12*", gpus = 1, min_vram_gib = 32 }
 
 [profile.blackwell.serve]
-transformer_dtype = "mxfp8"
+transformer_dtype = "auto"
 text_encoder_dtype = "bf16"

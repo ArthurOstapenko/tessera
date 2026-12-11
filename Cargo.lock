@@ -2322,7 +2322,6 @@ dependencies = [
 name = "tessera-command"
 version = "0.1.0"
 dependencies = [
- "include_dir",
  "scattered-collect",
  "serde_json",
  "tessera-bundle",
@@ -3315,6 +3314,7 @@ dependencies = [
 name = "tessera-recipe"
 version = "0.1.0"
 dependencies = [
+ "include_dir",
  "serde",
  "serde_json",
  "tessera-checkpoint",

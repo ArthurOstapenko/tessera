@@ -2,6 +2,10 @@
 name = "ideogram-4.6-dev"
 about = "Ideogram 4.6 dev: rectangular image generation, editing, and Magic Prompt"
 
+default_profile = "base"
+
+[profile.base]
+
 [weights]
 hf = "ideogram-ai/Ideogram-4.6-dev@3293483fef40536b15b2edbb9696ecb870432493"
 
@@ -20,7 +24,7 @@ about = "NVIDIA Blackwell (sm_120+): MXFP8 DiT + BF16 encoder + INT4 Magic Promp
 filter = { backend = "cuda", arch = "sm_12*", gpus = 1 }
 
 [profile.blackwell.serve]
-transformer_dtype = "mxfp8"
+transformer_dtype = "auto"
 
 [profile.gb10]
 about = "NVIDIA DGX Spark (GB10, 128 GB unified RAM): resident MXFP8 DiT + BF16 encoder + INT4 Magic Prompt"
@@ -28,7 +32,7 @@ filter = { backend = "cuda", arch = "sm_121*", gpus = 1, min_vram_gib = 100, int
 
 [profile.gb10.serve]
 image_size = 4096
-transformer_dtype = "mxfp8"
+transformer_dtype = "auto"
 magic_prompt = "local"
 magic_prompt_dtype = "int4_g32"
 magic_prompt_head_dtype = "mxfp8"
