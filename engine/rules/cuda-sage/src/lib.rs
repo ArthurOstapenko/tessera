@@ -15,8 +15,10 @@ const D: usize = 256;
 const BK: usize = 64;
 const BQ: usize = 128;
 const THREADS: usize = 256;
-/// Prep shared bytes: Q codes, V rows, tables.
-const PREP_SMEM: usize = BK * D + BK * D * 2 + D * 4;
+/// Prep shared bytes: Q codes, tables, FP8 V rows.
+fn prep_smem(fp8: bool) -> usize {
+    BK * D + D * 4 + if fp8 { BK * D * 2 } else { 0 }
+}
 const LOCAL: &[(&str, &str)] = &[("sage.cuh", include_str!("sage.cuh"))];
 
 tessera_device::device_module!(
@@ -202,7 +204,7 @@ fn prep_name(k: &SagePrep) -> &'static str {
     work = self.m * (self.heads + 2 * self.kv_heads) * D,
     accepts = prep_accepts,
     emits = f32_only,
-    needs = tile_needs(self.fp8, 0, PREP_SMEM),
+    needs = tile_needs(self.fp8, 0, prep_smem(self.fp8)),
     order = Order::PerConfig,
     source = prep_source_of(self),
     launches = prep_launches,
@@ -296,7 +298,8 @@ fn prep_load(k: &SagePrep, _: usize) -> Option<Load> {
     ];
     let written = pack_bytes(k.m, k.heads, k.kv_heads, k.fp8);
     let groups = k.m.div_ceil(BK) * k.heads;
-    Some(fresh(groups * THREADS, 1, reads, written, PREP_SMEM))
+    let smem = prep_smem(k.fp8);
+    Some(fresh(groups * THREADS, 1, reads, written, smem))
 }
 
 /// The attention over one pack, 128 query rows per block.

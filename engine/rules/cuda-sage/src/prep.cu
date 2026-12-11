@@ -25,8 +25,10 @@ union SageTab {
 // The prep block's shared storage: two blocks fit an SM.
 struct alignas(16) SagePrepSmem {
     u32 q[4][8][32][4];
-    u16 v[SG_BK][SG_D];
     SageTab tab;
+#ifndef SAGE_PV_BF16
+    u16 v[SG_BK][SG_D];
+#endif
 };
 
 // 2 pi in three parts, the first exact times turns.
