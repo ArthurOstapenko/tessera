@@ -162,7 +162,20 @@ fn group(
                 .map_err(|e| Fault::Long(e.to_string()))?;
             drawable(tokenizer, verifier, caption, plan.verify).map_err(Fault::Answer)
         };
-        engine.expand(&ask, &accept).map(Some)
+        match engine.expand(&ask, &accept) {
+            Err(e) if e.is::<crate::ideogram::magic::Unavailable>() && engine.alive() => {
+                if plan.require_magic || rules.opts.magic_mode != MagicMode::Auto {
+                    return Err(Refused::new(503, "service_unavailable", e.to_string()).into());
+                }
+                crate::ideogram::wanted(peer)?;
+                let prompt = &piece.prompt;
+                let strict = plan.verify && prompt.trim_start().starts_with('{');
+                drawable(tokenizer, verifier, prompt, strict).map_err(InvalidRequest)?;
+                caption_ids(tokenizer, &[(prompt, !piece.refs.is_empty(), false)])?;
+                Ok(None)
+            }
+            result => result.map(Some),
+        }
     };
     if pieces.len() == 1 {
         one(&pieces[0]).map(|e| vec![e])
@@ -185,7 +198,7 @@ impl Ideogram46 {
         seed: u32,
     ) -> Result<Vec<Option<Expansion>>, Error> {
         let unavailable = || {
-            if plan.require_magic {
+            if plan.require_magic || (plan.use_magic && self.opts.magic_mode != MagicMode::Auto) {
                 return Err(Refused::new(503, "service_unavailable", MAGIC_FAILED).into());
             }
             Ok((0..pieces.len()).map(|_| None).collect())
@@ -213,7 +226,12 @@ impl Ideogram46 {
                 self.client.as_ref(),
             );
             match result {
-                Err(_) if !again && !engine.alive() => continue,
+                Err(_) if !engine.alive() => {
+                    if again {
+                        return unavailable();
+                    }
+                    continue;
+                }
                 got => return got,
             }
         }

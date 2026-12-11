@@ -1,12 +1,15 @@
-//! Ideogram 4.6 tap permutation and FP8 weight tests.
-use super::ideogram46::{RowFp8, fp8_rows, permute_bytes, permute_cols, stage_bytes};
-use tessera_bundle_core::testing::St;
-use tessera_engine::mxfp8_rs::assemble;
+//! Ideogram 4.6 storage, fusion and LoRA checks.
+use super::ideogram46::{Layout, WeightPlan, permute_bytes, permute_cols, stage_bytes};
+use crate::names::repo;
+use tessera_bundle_core::arch::parse_keys;
+use tessera_bundle_core::testing::{St, pin_form, rule_slices};
+use tessera_checkpoint::Stored;
+use tessera_engine::{Bf16, Linear, Weight, form::named, ideogram46::*, qwen3_vl};
+use tessera_overlay::OverlaySpec;
 use tessera_testkit::Scratch;
 
 #[test]
 fn permutes_taps() {
-    // Two rows of `(h_dim=2, taps=3)` become `(taps, h_dim)`.
     let src: Vec<u32> = (0..12).collect();
     let want = [0, 3, 1, 4, 2, 5, 6, 9, 7, 10, 8, 11];
     assert_eq!(permute_cols(&src, 6, 3).unwrap(), want);
@@ -15,75 +18,159 @@ fn permutes_taps() {
     assert!(permute_bytes(&[0u8; 12], 6, 3, 3).is_err());
 }
 
-#[test]
-fn reads_fp8_rows() {
-    let dir = Scratch::new("ideo_rows");
-    let codes: Vec<u8> = (0..512).map(|i| (i % 120) as u8).collect();
+const QKV: &str = "layers.0.attention.qkv.weight";
+
+fn fixture(kind: &str, split: bool) -> Scratch {
+    let dir = Scratch::new(kind);
     let mut st = St::default();
-    st.raw("l.0.attention.qkv.weight", "F8_E4M3", &[2, 256], &codes);
-    st.f32(
-        "l.0.attention.qkv.weight_scale",
-        &[2],
-        &[1.0 + 3.0 / 512.0, 0.25],
-    );
-    st.write(&dir.join("transformer/a.safetensors"));
-    assert!(fp8_rows(&dir).unwrap());
-    let rows = RowFp8::open(&dir.join("transformer")).unwrap();
-    let want = assemble(256, &codes, &[1.0 + 1.0 / 128.0, 0.25]);
-    assert_eq!(rows.bytes("l.0.attention.qkv.weight").unwrap(), want);
-    st.zeros("l.0.feed_forward.w1.weight", "BF16", &[2, 256]);
-    st.write(&dir.join("transformer/a.safetensors"));
-    assert!(!fp8_rows(&dir).unwrap());
+    let write = |st: &mut St, name: &str, shape: &[usize]| {
+        let n = shape.iter().product::<usize>();
+        match kind {
+            "fp8" => {
+                st.raw(name, "F8_E4M3", shape, &vec![56; n]);
+                let r = shape[0];
+                st.f32(&format!("{name}_scale"), &[r], &vec![1.0 + 3.0 / 512.0; r]);
+            }
+            "nf4" => {
+                let state = format!(r#"{{"shape":{shape:?},"blocksize":64}}"#);
+                let key = format!("{name}.quant_state.bitsandbytes__nf4");
+                st.raw(name, "U8", &[n / 2, 1], &vec![0xf0; n / 2]);
+                st.raw(&key, "U8", &[state.len()], state.as_bytes());
+                st.f32(&format!("{name}.absmax"), &[n / 64], &vec![1.0; n / 64]);
+            }
+            _ => {
+                st.zeros(name, "BF16", shape);
+            }
+        }
+    };
+    let config = r#"{"_class_name":"Ideogram46Transformer2DModel","num_attention_heads":2,
+        "attention_head_dim":128,"intermediate_size":256,"num_layers":3,"llm_features_dim":3328}"#;
+    let c = parse_keys(config, |k| Config::read(k, 2, 1)).unwrap();
+    let expand = |family, count| {
+        let mut rules = Vec::new();
+        for (k, v) in repo(family).unwrap() {
+            for i in 0..count {
+                let id = i.to_string();
+                rules.push((k.replace('*', &id), v.replace('*', &id)));
+            }
+        }
+        rules
+    };
+    let rules = expand("ideogram46", 3);
+    let prep = adaln_program(&c, 1);
+    for g in [cond_program(&c, 1, 1), prep, step_program(&c)] {
+        for s in rule_slices(&g, &rules, Stored::BF16, |n| n.ends_with(".bias")) {
+            let name = &s.name;
+            if split && name == QKV {
+                for part in ["to_q", "to_k", "to_v"] {
+                    write(&mut st, &name.replace("qkv", part), &[256, 256]);
+                }
+            } else if name.starts_with("layers.") && s.shape.len() == 2 && s.shape[1] == 256 {
+                write(&mut st, name, &s.shape);
+            } else {
+                st.zeros(name, "BF16", &s.shape);
+            }
+        }
+    }
+    st.write(&dir.join("transformer/t.safetensors"));
+    std::fs::write(dir.join("transformer/config.json"), config).unwrap();
+    let text = r#"{"image_token_id":1,"vision_config":{"depth":1,"hidden_size":64,"num_heads":1,"intermediate_size":64},
+        "text_config":{"vocab_size":16,"hidden_size":256,"num_hidden_layers":36,"num_attention_heads":2,
+        "num_key_value_heads":1,"intermediate_size":32,"rms_norm_eps":0.000001}}"#;
+    let cfg = parse_keys(text, |k| qwen3_vl::Config::read(k, 1, 1, 1)).unwrap();
+    let g = qwen3_vl::text_taps_program::<Linear>(&cfg.text, &[35]);
     let mut te = St::default();
-    te.zeros("language_model.layers.0.q.weight", "BF16", &[2, 256]);
-    te.zeros("language_model.embed_tokens.weight", "BF16", &[2, 256]);
-    te.zeros("visual.blocks.0.w", "BF16", &[2, 256]);
-    te.write(&dir.join("text_encoder/a.safetensors"));
-    St::default()
-        .zeros("z", "BF16", &[4])
-        .write(&dir.join("vae/a.safetensors"));
-    // 33 bytes per 32 FP8 codes, no vision tower.
-    let got =
-        ["fp8", "bf16"].map(|dit| stage_bytes(&dir, dit, "bf16").unwrap().iter().sum::<u64>());
-    assert_eq!(got, [2 * 528 + 2 * 1024 + 8, 4 * 1024 + 8]);
+    for s in rule_slices(&g, &expand("qwen3_vl", 36), Stored::BF16, |_| false) {
+        te.zeros(&s.name, "BF16", &s.shape);
+    }
+    te.write(&dir.join("text_encoder/t.safetensors"));
+    std::fs::write(dir.join("text_encoder/config.json"), text).unwrap();
+    let vae = dir.join("vae/t.safetensors");
+    St::default().zeros("z", "BF16", &[4]).write(&vae);
+    dir
 }
 
 #[test]
-fn sizes_nvfp4_options() {
-    let dir = Scratch::new("ideo_fp4");
-    let mut st = St::default();
-    for l in 0..4 {
-        st.zeros(
-            &format!("layers.{l}.attention.qkv.weight"),
-            "BF16",
-            &[16, 256],
-        );
-        st.zeros(
-            &format!("layers.{l}.feed_forward.w2.weight"),
-            "BF16",
-            &[16, 256],
-        );
+fn plans_lora() {
+    let ov = Default::default();
+    for split in [true, false] {
+        let dir = fixture("fp8", split);
+        let path = dir.join("lora.safetensors");
+        let target = if split { "qkv" } else { "to_k" };
+        let stem = format!("transformer.layers.0.attention.{target}");
+        let mut b = vec![0.; if split { 768 } else { 256 }];
+        b[if split { 256 } else { 0 }] = 2.;
+        St::default()
+            .f32(&format!("{stem}.lora_A.weight"), &[1, 256], &[1.; 256])
+            .f32(&format!("{stem}.lora_B.weight"), &[b.len(), 1], &b)
+            .write(&path);
+        let open = |dt, layout, scale| {
+            let adapters = [OverlaySpec::new(&path, scale)];
+            WeightPlan::open(&dir, [1, 1, 2, 1], [dt, "bf16"], layout, &ov, &adapters)
+        };
+        assert!(open("fp8", Layout::Portable, 0.).is_err());
+        assert!(open("fp8_tile", Layout::Tiled, 1.).is_err());
+        let mx = "mxfp8_tile";
+        let [native, repacked] = ["fp8_tile", mx].map(|dt| stage_bytes(&dir, dt, "bf16").unwrap());
+        assert!(native[0] > repacked[0]);
+        for (scale, name) in [(0., "mxfp8_tile_rs"), (0.7, mx), (1., mx)] {
+            let plan = open("auto", Layout::Tiled, scale).unwrap();
+            assert_eq!(plan.stages, if scale == 0. { native } else { repacked });
+            let step = &plan.dit.step;
+            let pin = pin_form(&step.graph, &step.pins, "layers.0.qkv");
+            assert_eq!(pin, Some(name));
+            let raw = step.weights.offer().unwrap().packed(QKV).unwrap();
+            let form = named(if scale == 0. { name } else { "bf16" }).unwrap();
+            let base = 1.0 + 1.0 / 128.;
+            assert_eq!(form.unpack(&raw, 0), base);
+            let expected = f32::from(Bf16::from(base + 2. * scale));
+            assert_eq!(form.unpack(&raw, 256 * 256), expected);
+            assert_eq!(form.unpack(&raw, 512 * 256), base);
+        }
     }
-    st.zeros("llm_cond_proj.weight", "BF16", &[16, 256]);
-    st.write(&dir.join("transformer/a.safetensors"));
-    for sub in ["text_encoder", "vae"] {
-        let mut z = St::default();
-        z.zeros("z", "BF16", &[4]);
-        z.write(&dir.join(sub).join("a.safetensors"));
-    }
-    // 4096 elements: 2304 bytes as NVFP4, 4224 as MXFP8.
-    let opts = [
-        ("nvfp4", 4),
-        ("nvfp4:edge=0:mx=w2", 4),
-        ("nvfp4:edge=2", 0),
-        ("nvfp4:edge=0", 8),
-    ];
-    for (dit, fp4) in opts {
-        let want = fp4 * 2304 + (9 - fp4) * 4224 + 16;
-        let got: u64 = stage_bytes(&dir, dit, "bf16").unwrap().iter().sum();
-        assert_eq!(got, want, "{dit}");
-    }
-    for bad in ["nvfp4:edge=x", "nvfp4:mx=q", "nvfp4:fast", "fp4"] {
-        assert!(stage_bytes(&dir, bad, "bf16").is_err(), "{bad}");
+}
+
+#[test]
+fn sizes_formats() {
+    for kind in ["bf16", "nf4"] {
+        let dir = fixture(kind, false);
+        let bad_opts = ["nvfp4:edge=x", "nvfp4:mx=q", "nvfp4:fast"];
+        for bad in ["fp8", "fp8_tile", "fp4"].into_iter().chain(bad_opts) {
+            assert!(stage_bytes(&dir, bad, "bf16").is_err(), "{bad}");
+        }
+        let bytes = |dt| stage_bytes(&dir, dt, "bf16").unwrap()[0];
+        let mx = bytes("mxfp8");
+        let ov = Default::default();
+        let flat = Layout::Flat;
+        let plan = |dt| WeightPlan::open(&dir, [1, 1, 2, 1], [dt, "auto"], flat, &ov, &[]).unwrap();
+        assert_eq!(plan("auto").stages[0], mx);
+        for (dt, n, headers) in [
+            ("nvfp4", 7, 5),
+            ("nvfp4:edge=0:mx=w2", 18, 12),
+            ("nvfp4:edge=2", 0, 0),
+            ("nvfp4:edge=0", 21, 15),
+        ] {
+            let saved = n * 256 * 256 * 15 / 32 - headers * 16;
+            assert_eq!(bytes(dt), mx - saved, "{dt}");
+        }
+        if kind == "nf4" {
+            let p = plan("int4_g32");
+            assert!(p.summary().contains("NF4 via BF16"));
+            let step = p.dit.step;
+            let raw = step.weights.offer().unwrap().floats(QKV).unwrap();
+            assert_eq!(&raw[..2], &[1., -1.]);
+            let mut matrices = 0;
+            let check = |_, w: &Weight| {
+                if let Weight::Packed(form, data) = w
+                    && form.name() == "int4_g32"
+                {
+                    assert_eq!([0, 1].map(|i| form.unpack(data, i)), [1., -0.875]);
+                    matrices += 1;
+                }
+                Ok::<_, String>(())
+            };
+            step.weights.each(check).unwrap();
+            assert_eq!(matrices, 15);
+        }
     }
 }

@@ -14,7 +14,6 @@ const MAX_IMAGE_SIDE: usize = 8192;
 pub(crate) const MAX_IMAGE_PIXELS: usize = 4096 * 4096;
 const MAX_ASPECT_RATIO: f64 = 6.0;
 const IMAGE_POSITION_OFFSET: u32 = 65_536;
-pub(crate) const QWEN3_VL_TAPS: [u64; 13] = [0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 35];
 
 /// Default `V4_6_TURBO_12` sampler preset.
 pub(crate) const TURBO_STEPS: usize = 12;
@@ -23,8 +22,9 @@ pub(crate) const TURBO_STD: f64 = 2.25;
 pub(crate) const TURBO_ALPHA: f64 = 0.25;
 
 /// Resolution-shifted logit-normal timestep schedule.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct LogitNormalSchedule {
+    pub times: Option<std::sync::Arc<[f32]>>,
     pub mean: f64,
     pub std: f64,
     pub logsnr_min: f64,
@@ -44,6 +44,7 @@ impl LogitNormalSchedule {
         let known_pixels = 512.0 * 512.0;
         let mean = known_mean + alpha * (num_pixels / known_pixels).ln();
         Self {
+            times: None,
             mean,
             std,
             logsnr_min: -15.0,
@@ -61,7 +62,10 @@ impl LogitNormalSchedule {
 
     /// Time at Euler boundary `index` of `num_steps`, rising from `t_min`.
     pub fn at(&self, index: usize, num_steps: usize) -> f32 {
-        self.eval(f64::from(linspace_f32(num_steps - index, num_steps)))
+        match &self.times {
+            Some(times) => times[index],
+            None => self.eval(f64::from(linspace_f32(num_steps - index, num_steps))),
+        }
     }
 }
 
@@ -277,10 +281,15 @@ pub(crate) fn resolve_sizes(
         Some((w, h)) => (w, h, None),
         None if firsts.iter().any(Option::is_some) => {
             let (rw, rh) = batch_reference_size(firsts)?;
-            let (sw, sh) = snap_size(rw, rh, most.min(MAX_IMAGE_PIXELS));
+            let own = snap_reference_size(rw, rh);
+            let (sw, sh) = if own.0 * own.1 <= most {
+                own
+            } else {
+                snap_size(rw, rh, most)
+            };
             name = format!("the generated image for a {rw}x{rh} reference under --image-size");
             // Flooring a smaller grid can exceed 6:1.
-            let (sw, sh) = if (sw, sh) != snap_reference_size(rw, rh) {
+            let (sw, sh) = if (sw, sh) != own {
                 let ratio = MAX_ASPECT_RATIO as usize;
                 (sw.min(ratio * sh), sh.min(ratio * sw))
             } else {

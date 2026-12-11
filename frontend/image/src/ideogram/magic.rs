@@ -8,8 +8,6 @@ mod remote_test;
 pub(crate) mod schema;
 pub(super) mod thumb;
 
-use super::request::MOST_REFERENCES;
-use super::schedule::MAX_TEXT_TOKENS;
 use image::ImageEncoder;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
@@ -19,22 +17,29 @@ pub use remote::{PRESETS, Preset};
 use schema::CallKind;
 use serde_json::{Map, Value};
 use std::path::Path;
+use std::time::{Duration, Instant};
+use tessera_bundle::family::qwen3_vl::CHAT_MIN_PIXELS;
 use tessera_engine::progress::Progress;
 use tessera_http::base64;
 use tessera_tasks::Error;
-use tessera_tasks::vision::{RgbImage, decode_image};
+use tessera_tasks::vision::{RgbImage, decode_image, smart_resize};
 use tessera_tokenize::hf::Hf;
 use thumb::thumbnail;
 
 const REFERENCE_MAX_SIDE_PX: usize = 1024;
+const MERGED_PATCH: usize = 32;
 /// Merged vision tokens of a reference shrunk to 1024 px.
-pub(crate) const IMAGE_TOKENS: usize = (REFERENCE_MAX_SIDE_PX / 32).pow(2);
-/// Rows of one reference: its tokens, vision start and end.
-const IMAGE_ROWS: usize = IMAGE_TOKENS + 2;
+pub(crate) const IMAGE_TOKENS: usize = (REFERENCE_MAX_SIDE_PX / MERGED_PATCH).pow(2);
 const REFERENCE_JPEG_QUALITY: u8 = 90;
-/// User text rows of a T2I call. Captions outgrow briefs.
-pub(crate) const T2I_USER_ROWS: usize = MAX_TEXT_TOKENS / 2;
 const MAX_ASPECT_QUOTIENT: usize = 6;
+
+/// Adapter generation limits before parsing and stripping.
+const BRIEF_TOKENS: usize = 4096;
+const RAW_TOKENS: usize = 4096;
+/// Cumulative answer tokens, including rejected attempts.
+const PROMPT_BUDGET: usize = 12_288;
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(600);
+const RETRIES: u64 = 2;
 
 const ELEM_KEY_ORDER_TEXT: &[&str] = &["type", "bbox", "text", "desc", "color_palette"];
 const ELEM_KEY_ORDER_OBJ: &[&str] = &["type", "bbox", "desc", "color_palette"];
@@ -390,21 +395,108 @@ fn extract_instruction_caption(response: &str) -> Result<String, Error> {
     Ok(serde_json::to_string(&Value::Object(wrapped))?)
 }
 
-/// Rows the largest T2I call, and the largest call, need.
-pub(crate) fn planned_context(
-    tokenizer: &Hf,
-    prompts: &SystemPrompts,
-) -> Result<[usize; 2], Error> {
-    let rows = |system: &str, user: &str| -> Result<usize, Error> {
-        Ok(tokenizer.encode_special(&chat_text(system, user, 0))?.len())
-    };
-    let turn = t2i_user_turn(&format!("{MAX_ASPECT_QUOTIENT}:1"), "");
-    // Each call takes its user text, then one answer.
-    let brief = rows(&prompts.text_to_image_brief, "")? + T2I_USER_ROWS;
-    let caption = rows(&prompts.text_to_image_caption, &turn)? + MAX_TEXT_TOKENS;
-    let edit = rows(&prompts.image_to_image, "")? + MAX_TEXT_TOKENS + MOST_REFERENCES * IMAGE_ROWS;
-    let t2i = brief.max(caption) + MAX_TEXT_TOKENS;
-    Ok([t2i, t2i.max(edit + MAX_TEXT_TOKENS)])
+/// Local service or context unavailable for this request.
+#[derive(Debug)]
+pub(crate) struct Unavailable(pub String);
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unavailable {}
+
+/// Adapter templates, tokenizer and per-sequence KV capacity.
+pub(crate) struct LocalContext {
+    pub(crate) tokenizer: Hf,
+    pub(crate) prompts: SystemPrompts,
+    pub(crate) initial: usize,
+    pub(crate) limit: usize,
+    pub(crate) spare: usize,
+    pub(crate) row_bytes: u64,
+}
+
+impl LocalContext {
+    /// Merged tokens replacing each image placeholder.
+    fn image_rows((w, h): (usize, usize)) -> Result<usize, Error> {
+        let side = REFERENCE_MAX_SIDE_PX;
+        let (w, h) = thumb::thumbnail_size(w, h, side).unwrap_or((w, h));
+        let (h, w) = smart_resize(h, w, CHAT_MIN_PIXELS, side * side)?;
+        let merged = (h / MERGED_PATCH) * (w / MERGED_PATCH);
+        if merged > IMAGE_TOKENS {
+            return Err(format!("image needs {merged} merged tokens, above {IMAGE_TOKENS}").into());
+        }
+        Ok(merged)
+    }
+
+    fn turn(
+        &self,
+        [system, user]: [&str; 2],
+        refs: &[(usize, usize)],
+        most: usize,
+    ) -> Result<(Vec<u32>, usize), Error> {
+        let text = chat_text(system, user, refs.len());
+        let ids = self.tokenizer.encode_special(&text)?;
+        let mut rows = ids.len() + most;
+        for &size in refs {
+            rows += Self::image_rows(size)? - 1;
+        }
+        if rows > self.limit {
+            return Err(Unavailable(format!(
+                "local Magic Prompt needs {rows} rows including {most} answer tokens, above {} available",
+                self.limit
+            )).into());
+        }
+        Ok((ids, rows))
+    }
+
+    /// Check the first call before decoding references.
+    pub(crate) fn check(
+        &self,
+        prompt: &str,
+        aspect_ratio: &str,
+        refs: &[(usize, usize)],
+    ) -> Result<usize, Error> {
+        let (system, user, most) = if refs.is_empty() {
+            (
+                &self.prompts.text_to_image_brief,
+                t2i_user_turn(aspect_ratio, prompt),
+                BRIEF_TOKENS,
+            )
+        } else {
+            (
+                &self.prompts.image_to_image,
+                i2i_user_text(prompt, refs, true)?,
+                RAW_TOKENS,
+            )
+        };
+        Ok(self.turn([system, &user], refs, most)?.1)
+    }
+
+    /// Round growth to one image when memory allows.
+    pub(super) fn capacity(
+        &self,
+        now: usize,
+        need: usize,
+        free: Option<u64>,
+    ) -> Result<usize, Unavailable> {
+        if need <= now {
+            return Ok(now);
+        }
+        let limit = match free {
+            Some(bytes) => self
+                .limit
+                .min(now.saturating_add((bytes / self.row_bytes) as usize)),
+            None => self.limit,
+        };
+        if need > limit {
+            return Err(Unavailable(format!(
+                "magic prompt needs {need} KV rows, only {limit} available"
+            )));
+        }
+        Ok(need.next_multiple_of(IMAGE_TOKENS).min(limit))
+    }
 }
 
 /// A chat control token in `text`, such as `<|im_end|>`.
@@ -412,11 +504,6 @@ pub(crate) fn control_token(tokenizer: &Hf, text: &str) -> Option<String> {
     let specials = tokenizer.specials();
     specials.into_iter().find(|t| text.contains(t.as_str()))
 }
-
-/// Extra attempts after bad answers, each with a new seed.
-const RETRIES: u64 = 2;
-/// Answer tokens one prompt may decode, all attempts together.
-const PROMPT_BUDGET: usize = (RETRIES as usize + 1) * MAX_TEXT_TOKENS;
 
 /// Why one Magic Prompt call failed.
 pub enum Fault {
@@ -437,9 +524,30 @@ impl From<Error> for Fault {
 /// Why the pipeline cannot draw a caption, if so.
 pub type Accept<'a> = dyn Fn(&str) -> Result<(), Fault> + 'a;
 
-/// One call. Gives the answer and the tokens it took.
-pub(crate) type Call<'a> = dyn Fn(CallKind, [&str; 2], &[Vec<u8>], Option<u64>, usize) -> Result<(String, usize), Fault>
-    + 'a;
+#[derive(Clone, Copy)]
+pub(crate) struct Allowance {
+    pub(super) tokens: usize,
+    deadline: Instant,
+}
+
+impl Allowance {
+    fn remaining(self) -> Result<Duration, Error> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("magic prompt time budget exhausted".into());
+        }
+        Ok(left)
+    }
+}
+
+/// Rejected answers still count towards the budget.
+pub(crate) struct Completion {
+    pub(super) text: Result<String, Fault>,
+    pub(super) used: usize,
+}
+
+pub(crate) type Call<'a> =
+    dyn Fn(CallKind, [&str; 2], Option<u64>, Allowance) -> Result<Completion, Error> + 'a;
 
 /// One prompt to expand.
 #[derive(Default)]
@@ -468,25 +576,32 @@ pub(crate) fn accepted(parsed: Result<String, Error>, accept: &Accept) -> Result
 struct Budgeted<'a> {
     call: &'a Call<'a>,
     left: usize,
+    deadline: Instant,
 }
 
 impl Budgeted<'_> {
-    fn ask(
-        &mut self,
-        kind: CallKind,
-        text: [&str; 2],
-        images: &[Vec<u8>],
-        seed: Option<u64>,
-    ) -> Result<String, Fault> {
+    fn ask(&mut self, kind: CallKind, text: [&str; 2], seed: Option<u64>) -> Result<String, Fault> {
         if self.left == 0 {
             let spent = format!("magic prompt spent its {PROMPT_BUDGET}-token budget");
             return Err(Fault::Service(spent.into()));
         }
-        let most = self.left.min(MAX_TEXT_TOKENS);
-        let got = (self.call)(kind, text, images, seed, most);
-        let used = got.as_ref().map_or(most, |(_, n)| *n);
-        self.left = self.left.saturating_sub(used);
-        got.map(|(answer, _)| answer)
+        let cap = match kind {
+            CallKind::Brief => BRIEF_TOKENS,
+            CallKind::Caption | CallKind::Edit => RAW_TOKENS,
+        };
+        let limit = Allowance {
+            tokens: self.left.min(cap),
+            deadline: self.deadline,
+        };
+        limit.remaining()?;
+        let got = (self.call)(kind, text, seed, limit)?;
+        if got.used > limit.tokens {
+            return Err(Fault::Service(
+                "magic prompt exceeded its token allowance".into(),
+            ));
+        }
+        self.left -= got.used;
+        got.text
     }
 }
 
@@ -505,6 +620,7 @@ pub(crate) fn expand_as_trained(
     let mut calls = Budgeted {
         call,
         left: PROMPT_BUDGET,
+        deadline: Instant::now() + PROMPT_TIMEOUT,
     };
     // A caption too long to draw needs a new brief.
     let mut brief: Option<String> = None;
@@ -515,12 +631,12 @@ pub(crate) fn expand_as_trained(
         let tried = match (&edit, &brief) {
             (Some(user), _) => {
                 let text = [prompts.image_to_image.as_str(), user];
-                let resp = calls.ask(CallKind::Edit, text, ask.references, seed);
+                let resp = calls.ask(CallKind::Edit, text, seed);
                 resp.and_then(|r| accepted(extract_instruction_caption(&r), accept))
             }
             (None, None) => {
                 let text = [prompts.text_to_image_brief.as_str(), &first];
-                let resp = calls.ask(CallKind::Brief, text, &[], seed);
+                let resp = calls.ask(CallKind::Brief, text, seed);
                 match resp.and_then(|r| parse_brief(&r).map_err(|e| Fault::Answer(e.to_string()))) {
                     Ok(b) => {
                         brief = Some(b);
@@ -532,7 +648,7 @@ pub(crate) fn expand_as_trained(
             (None, Some(b)) => {
                 let user = t2i_user_turn(ask.aspect_ratio, b);
                 let text = [prompts.text_to_image_caption.as_str(), &user];
-                let resp = calls.ask(CallKind::Caption, text, &[], seed);
+                let resp = calls.ask(CallKind::Caption, text, seed);
                 resp.and_then(|r| accepted(parse_t2i_caption(&r), accept))
             }
         };

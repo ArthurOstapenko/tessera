@@ -99,6 +99,8 @@ pub struct Step {
     pub next: f32,
     /// Latent tokens a side.
     pub side: usize,
+    pub grid_width: usize,
+    pub grid_height: usize,
     /// Values per latent token.
     pub channels: usize,
 }
@@ -116,6 +118,11 @@ impl Step {
 
 /// Code that runs around each velocity call.
 pub trait Hook {
+    /// Receives integrated latents after a step.
+    fn integrated(&mut self, _: &Step, _: &mut [f32]) -> Result<(), Error> {
+        Ok(())
+    }
+
     fn before(&mut self, step: &Step, latents: &mut [f32]) -> Result<(), Error>;
     fn after(
         &mut self,
@@ -143,6 +150,8 @@ pub(crate) fn euler(
             sigma,
             next,
             side,
+            grid_width: side,
+            grid_height: side,
             channels,
         };
         if let Some(hook) = hook.as_deref_mut() {
@@ -224,13 +233,27 @@ impl Scripted {
             "sigma": step.sigma,
             "next": step.next,
             "side": step.side,
+            "grid_width": step.grid_width,
+            "grid_height": step.grid_height,
             "channels": step.channels,
         });
-        Ok(self.0.call("step", &context, arrays)?)
+        let export = if phase == "integrated" {
+            "integrated"
+        } else {
+            "step"
+        };
+        Ok(self.0.call(export, &context, arrays)?)
     }
 }
 
 impl Hook for Scripted {
+    fn integrated(&mut self, step: &Step, x: &mut [f32]) -> Result<(), Error> {
+        if self.0.has("integrated") {
+            self.call("integrated", step, &mut [("latents", x)])?;
+        }
+        Ok(())
+    }
+
     fn before(&mut self, step: &Step, latents: &mut [f32]) -> Result<(), Error> {
         // Each picture starts with fresh script state.
         if step.index == 0 {

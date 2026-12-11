@@ -78,6 +78,29 @@ impl Ideogram46 {
         Ok((job, shape))
     }
 
+    pub(super) fn expand_job(&mut self, job: &mut Job) -> Result<Vec<Option<Expansion>>, Error> {
+        let plan = &job.plan;
+        let mut done = Vec::with_capacity(job.pieces.len());
+        let slots = match self.opts.magic_mode {
+            MagicMode::Auto | MagicMode::Local => self.opts.magic_slots,
+            _ => 1,
+        };
+        for pieces in job.pieces.chunks_mut(slots) {
+            self.wanted()?;
+            done.extend(self.expand(plan, pieces, job.seed)?);
+            for piece in pieces {
+                piece.magic = Default::default();
+            }
+        }
+        if self.offload
+            && !self.keep_magic
+            && matches!(self.opts.magic_mode, MagicMode::Local | MagicMode::Auto)
+        {
+            self.magic.set(None);
+        }
+        Ok(done)
+    }
+
     /// Makes `job.n` images for each prompt, as its plan checked.
     pub(super) fn run_job(
         &mut self,
@@ -87,23 +110,11 @@ impl Ideogram46 {
         ticket: Option<&Ticket>,
     ) -> Result<Vec<Painted>, Error> {
         let start = Instant::now();
-        let plan = &job.plan;
         let (expansions, magic_time, outside) = match job.expanded.take() {
             Some((done, elapsed)) => (done, elapsed, elapsed),
             None => {
-                let mut done = Vec::with_capacity(job.pieces.len());
-                let slots = match self.opts.magic_mode {
-                    MagicMode::Auto | MagicMode::Local => self.opts.magic_slots,
-                    _ => 1,
-                };
-                for pieces in job.pieces.chunks_mut(slots) {
-                    self.wanted()?;
-                    done.extend(self.expand(plan, pieces, job.seed)?);
-                    for piece in pieces {
-                        piece.magic = Default::default();
-                    }
-                }
-                let took = if plan.use_magic {
+                let done = self.expand_job(job)?;
+                let took = if job.plan.use_magic {
                     start.elapsed()
                 } else {
                     Duration::ZERO
@@ -112,9 +123,7 @@ impl Ideogram46 {
             }
         };
         self.wanted()?;
-        if self.offload && !self.keep_magic {
-            self.magic.set(None);
-        }
+        let plan = &job.plan;
         let mut captions = Vec::with_capacity(job.pieces.len());
         for (piece, exp) in job.pieces.iter().zip(&expansions) {
             let caption = exp
@@ -126,19 +135,35 @@ impl Ideogram46 {
         self.verify_captions(&written, plan.verify)?;
         let ids = caption_ids(&self.rules.tokenizer, &captions)?;
         let n = job.n;
+        if let Some(t) = ticket {
+            let per_image: f64 = ids
+                .iter()
+                .zip(&plan.grids)
+                .map(|(text, grids)| {
+                    let refs = grids
+                        .iter()
+                        .map(|(x, y)| {
+                            x * y / crate::ideogram::schedule::PIXELS_PER_REF_TOKEN.pow(2)
+                        })
+                        .sum();
+                    plan.work(text.len(), refs)
+                })
+                .sum();
+            t.projected(per_image * n as f64);
+        }
         let mut painted = Vec::new();
         if latent_output.is_none() {
             painted.try_reserve_exact(n * job.pieces.len())?;
         }
         for (k, (piece, exp)) in job.pieces.iter().zip(&expansions).enumerate() {
-            let seed = u64::from(job.seed).wrapping_add((k * n) as u64);
+            let seed = job.seed.wrapping_add((k * n) as u32);
             let d = self.condition_prompt(plan, piece, &ids[k], seed)?;
             let stride = d.grid.0 * d.grid.1 * IN_CHANNELS as usize * n;
             let input = initial.map(|all| &all[k * stride..(k + 1) * stride]);
             if let Some(out) = latent_output.as_deref_mut() {
                 let start = out.len();
                 for sample in 0..n {
-                    let z = self.denoise(&d, sample, input)?;
+                    let z = self.denoise(&d, sample, input, ticket)?;
                     out.extend_from_slice(z.floats()?);
                 }
                 if self.offload {
@@ -159,9 +184,24 @@ impl Ideogram46 {
                 }
                 continue;
             }
-            for image in self.paint(&d, (input, n), |rgb| job.finish.finish(piece, rgb))? {
+            for (index, image) in self
+                .paint(&d, (input, n), ticket, |rgb| job.finish.finish(piece, rgb))?
+                .into_iter()
+                .enumerate()
+            {
                 painted.push(Painted {
                     image,
+                    render: Some(RenderInfo {
+                        seed: seed.wrapping_add(index as u32),
+                        generator: if initial.is_some() {
+                            "provided"
+                        } else {
+                            "xorshift64-box-muller-v1"
+                        },
+                        generated: plan.size,
+                        references: plan.grids[k].clone(),
+                        snapback: plan.restores[k],
+                    }),
                     caption: exp.as_ref().map(|e| e.caption.clone()),
                     brief: exp.as_ref().and_then(|e| e.brief.clone()),
                 });
@@ -179,7 +219,7 @@ impl Ideogram46 {
         plan: &Plan,
         piece: &Piece,
         token_ids: &[u32],
-        seed: u64,
+        seed: u32,
     ) -> Result<Denoise, Error> {
         let (gen_w, gen_h) = plan.size;
         let grid_h = gen_h / PIXELS_PER_OUTPUT_TOKEN;
@@ -207,7 +247,8 @@ impl Ideogram46 {
         Ok(Denoise {
             cond,
             uncond,
-            sched: plan.sched,
+            sched: plan.sched.clone(),
+            work: plan.work(num_text, num_ref) / plan.steps as f64,
             steps: plan.steps,
             guidance: plan.guidance,
             seed,
@@ -226,13 +267,14 @@ impl Ideogram46 {
         &mut self,
         denoise: &Denoise,
         (input, n): (Option<&[f32]>, usize),
+        ticket: Option<&Ticket>,
         finish: impl Fn(RgbImage) -> Result<Image, Error> + Sync,
     ) -> Result<Vec<Image>, Error> {
         let (grid_h, grid_w) = denoise.grid;
         let images = if self.offload {
             let mut latents = Vec::with_capacity(n);
             for sample_i in 0..n {
-                latents.push(self.denoise(denoise, sample_i, input)?);
+                latents.push(self.denoise(denoise, sample_i, input, ticket)?);
             }
             self.drop_dit();
             let decode = |z: Tensor| {
@@ -242,7 +284,7 @@ impl Ideogram46 {
             pipelined(latents, decode, finish)?
         } else {
             let make = |sample_i| {
-                let z = self.denoise(denoise, sample_i, input)?;
+                let z = self.denoise(denoise, sample_i, input, ticket)?;
                 self.wanted()?;
                 self.vae_decode((grid_h, grid_w), z.floats()?)
             };

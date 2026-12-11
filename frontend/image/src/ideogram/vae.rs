@@ -212,6 +212,7 @@ impl VaeDecoder {
         inputs.extend(self.neighbours.iter().map(Input::Resident));
         let out = self.model.run_inputs(&inputs)?;
         let rgb_f = out[0].floats()?;
+        super::pipeline::finite(rgb_f, "VAE decoder")?;
         let [h, w] = self.out_hw;
         let mut pixels = vec![0u8; rgb_f.len()];
         par_rows(&mut pixels, w * 3, |row, chunk| {
@@ -286,6 +287,7 @@ impl VaeEncoder {
         inputs.push(Input::Host(&img_t));
         inputs.extend(self.ids.iter().map(Input::Resident));
         let mean = self.model.run_inputs(&inputs)?[0].floats()?.to_vec();
+        super::pipeline::finite(&mean, "VAE encoder")?;
         Ok(pack_ref_latents(&mean, self.lat_hw[0], self.lat_hw[1]))
     }
 }

@@ -9,7 +9,7 @@ use tessera_tasks::Error;
 use tessera_tasks::api::{Image, InvalidRequest};
 use tessera_tasks::vision::RgbImage;
 
-const COND_BUCKET: usize = 64;
+pub(super) const COND_BUCKET: usize = 64;
 /// Text encoder rows past this round up to its multiples.
 const TEXT_ROW_STEP: usize = 256;
 
@@ -267,13 +267,29 @@ fn transparent(alpha: impl Iterator<Item = u16>, opaque: u16) -> Option<Vec<u8>>
 }
 
 /// Decodes a mask: transparent, else bright, pixels mark changes.
-pub(super) fn decode_gray_mask(bytes: &[u8]) -> Result<GrayMask, Error> {
+pub(super) fn decode_gray_mask(
+    bytes: &[u8],
+    mode: tessera_tasks::api::MaskMode,
+) -> Result<GrayMask, Error> {
     use image::DynamicImage as Img;
+    use tessera_tasks::api::MaskMode;
     let img = tessera_tasks::vision::load_image(bytes)
         .map_err(|e| InvalidRequest(format!("mask image: {e}")))?;
     let (width, height) = (img.width() as usize, img.height() as usize);
+    if mode == MaskMode::Strict {
+        if !img.color().has_alpha() {
+            return Err(InvalidRequest("strict mask needs an alpha channel".into()).into());
+        }
+        let luma = img.into_rgba8().pixels().map(|p| 255 - p[3]).collect();
+        return Ok(GrayMask {
+            width,
+            height,
+            luma,
+        });
+    }
     // OpenAI edits: alpha 0 marks the area to edit.
     let clear = match &img {
+        _ if mode == MaskMode::Luma => None,
         Img::ImageLumaA8(g) => transparent(g.pixels().map(|p| u16::from(p.0[1])), 255),
         Img::ImageRgba8(g) => transparent(g.pixels().map(|p| u16::from(p.0[3])), 255),
         Img::ImageLumaA16(g) => transparent(g.pixels().map(|p| p.0[1]), u16::MAX),

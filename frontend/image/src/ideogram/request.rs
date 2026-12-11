@@ -1,13 +1,12 @@
 //! Image request checks, from fields and image headers.
 
-use crate::ideogram::magic::{
-    T2I_USER_ROWS, control_token, i2i_user_text, lowest_terms_aspect, t2i_user_turn,
-};
+use super::step::COND_BUCKET;
+use crate::ideogram::magic::{LocalContext, control_token, lowest_terms_aspect};
 use crate::ideogram::pipeline::IdeogramOptions;
 use crate::ideogram::queue::units;
 use crate::ideogram::schedule::{
-    LogitNormalSchedule, MAX_TEXT_TOKENS, PIXELS_PER_OUTPUT_TOKEN, check_references, resolve_sizes,
-    snap_reference_size,
+    LogitNormalSchedule, MAX_TEXT_TOKENS, PIXELS_PER_OUTPUT_TOKEN, PIXELS_PER_REF_TOKEN,
+    check_references, fitted_reference, resolve_sizes, snap_reference_size,
 };
 use crate::ideogram::verifier::CaptionVerifier;
 use std::sync::{Arc, OnceLock};
@@ -33,6 +32,7 @@ pub(crate) struct Rules {
     pub(crate) max_img: usize,
     magic_failure: Arc<OnceLock<&'static str>>,
     pub(crate) tokenizer: Arc<Hf>,
+    pub(super) local: Option<Arc<LocalContext>>,
     specials: Vec<String>,
 }
 
@@ -53,6 +53,7 @@ impl Rules {
             max_img,
             magic_failure,
             tokenizer,
+            local: None,
             specials,
         }
     }
@@ -86,9 +87,43 @@ pub(crate) struct Plan {
     pub(crate) verify: bool,
     /// Planned work, in [`units`].
     pub(crate) units: f64,
+    pub(super) grids: Vec<Vec<(usize, usize)>>,
+    pub(super) bytes: u64,
 }
 
 impl Plan {
+    fn reference_grids(&self, sizes: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        let mut scale = None;
+        let mut grids = Vec::with_capacity(sizes.len());
+        for &(x, y) in sizes {
+            let grid = if !self.fitted {
+                snap_reference_size(x, y)
+            } else if let Some(factor) = scale {
+                fitted_reference(x, y, factor)
+            } else {
+                scale = Some(((self.size.0 * self.size.1) as f64 / (x * y) as f64).sqrt());
+                self.size
+            };
+            grids.push(grid);
+        }
+        grids
+    }
+
+    pub(super) fn work(&self, text: usize, refs: usize) -> f64 {
+        let rows = self.size.0 * self.size.1 / PIXELS_PER_OUTPUT_TOKEN.pow(2);
+        let branch = |n: usize| units(rows + n.next_multiple_of(COND_BUCKET), self.steps, 1);
+        let negative = self
+            .negative_ids
+            .as_ref()
+            .map_or(0.0, |ids| branch(ids.len()));
+        negative
+            + if self.guidance == 0.0 {
+                0.0
+            } else {
+                branch(text + refs)
+            }
+    }
+
     /// The size of every output image.
     pub(crate) fn out(&self) -> (usize, usize) {
         self.exact_out.unwrap_or(self.size)
@@ -157,46 +192,26 @@ fn check_prompt(
     at: &str,
     prompt: &str,
     (refs, magic, verify): (bool, bool, bool),
-) -> Result<(), Error> {
+) -> Result<usize, Error> {
     if let Some(token) = (rules.specials.iter()).find(|t| prompt.contains(t.as_str())) {
         return Err(invalid(format!("{at} holds the control token `{token}`")));
     }
     if magic {
-        return Ok(());
+        return Ok(MAX_TEXT_TOKENS);
     }
-    within(prompt_ids(&rules.tokenizer, prompt, refs)?, at, false)?;
+    let text = within(prompt_ids(&rules.tokenizer, prompt, refs)?, at, false)?.len();
     let strict = verify && prompt.trim_start().starts_with('{');
     let issues = match strict {
         true => CaptionVerifier.verify_raw(prompt),
         false => Vec::new(),
     };
     match issues.is_empty() {
-        true => Ok(()),
+        true => Ok(text),
         false => Err(invalid(format!(
             "caption verifier flagged {at}:\n{}",
             issues.join("\n")
         ))),
     }
-}
-
-/// Refuses user text the planned Magic Prompt context cannot hold.
-fn check_magic(
-    tokenizer: &Hf,
-    prompt: &str,
-    aspect_ratio: &str,
-    refs: &[(usize, usize)],
-) -> Result<(), Error> {
-    let (user, most) = match refs.is_empty() {
-        true => (t2i_user_turn(aspect_ratio, prompt), T2I_USER_ROWS),
-        false => (i2i_user_text(prompt, refs, true)?, MAX_TEXT_TOKENS),
-    };
-    let rows = tokenizer.encode(&user)?.len();
-    if rows > most {
-        return Err(invalid(format!(
-            "magic prompt text has {rows} tokens, above {most}"
-        )));
-    }
-    Ok(())
 }
 
 /// Whether a caption is free of control tokens and verified.
@@ -221,7 +236,10 @@ pub(crate) fn drawable(
 
 /// Sampler settings: the request's, else the server's.
 fn sampler(req: &ImageRequest, o: &IdeogramOptions, size: (usize, usize)) -> Result<Plan, Error> {
-    let steps = req.steps.unwrap_or(o.steps);
+    let custom = req.times.as_deref();
+    let steps = req
+        .steps
+        .unwrap_or_else(|| custom.map_or(o.steps, |v| v.len().saturating_sub(1)));
     if steps == 0 {
         return Err(invalid("`steps` must be at least one".into()));
     }
@@ -232,6 +250,27 @@ fn sampler(req: &ImageRequest, o: &IdeogramOptions, size: (usize, usize)) -> Res
         return Err(invalid(format!(
             "schedule needs finite mu and alpha and std > 0, got mu={mu} std={std} alpha={alpha}"
         )));
+    }
+    let mut sched = LogitNormalSchedule::for_resolution(size.1, size.0, mu, std, alpha);
+    if !sched.mean.is_finite() {
+        return Err(invalid(
+            "non-finite resolution-adjusted schedule mean".into(),
+        ));
+    }
+    if let Some(times) = custom {
+        if req.mu.is_some() || req.std.is_some() || req.alpha.is_some() {
+            return Err(invalid("times conflicts with mu, std and alpha".into()));
+        }
+        if steps.checked_add(1) != Some(times.len())
+            || times.iter().any(|t| !(0.0..=1.0).contains(t))
+            || times.windows(2).any(|p| p[0] > p[1])
+            || times.first() == times.last()
+        {
+            return Err(invalid(
+                "times needs steps + 1 rising boundaries in [0,1]".into(),
+            ));
+        }
+        sched.times = Some(times.into());
     }
     let guidance = req.guidance.unwrap_or(o.guidance);
     if !guidance.is_finite() || guidance < 0.0 {
@@ -245,13 +284,15 @@ fn sampler(req: &ImageRequest, o: &IdeogramOptions, size: (usize, usize)) -> Res
         fitted: false,
         restores: Vec::new(),
         steps,
-        sched: LogitNormalSchedule::for_resolution(size.1, size.0, mu, std, alpha),
+        sched,
         guidance,
         use_magic: false,
         require_magic: false,
         negative_ids: None,
         verify: req.verify_caption.unwrap_or(o.verify_caption),
         units: 0.0,
+        grids: Vec::new(),
+        bytes: 0,
     })
 }
 
@@ -275,8 +316,9 @@ pub(crate) fn check(req: &ImageRequest, rules: &Rules) -> Result<Plan, Error> {
             n.saturating_mul(count)
         )));
     }
-    let marks = usize::from(req.mask.is_some()) + usize::from(req.change_reference.is_some());
-    if req.steps.is_some_and(|s| s > MOST_STEPS) {
+    if req.steps.is_some_and(|s| s > MOST_STEPS)
+        || req.times.as_ref().is_some_and(|t| t.len() > MOST_STEPS + 1)
+    {
         return Err(invalid(format!("`steps` must be 1 to {MOST_STEPS}")));
     }
     if let Some(negative) = &req.negative_prompt {
@@ -285,7 +327,7 @@ pub(crate) fn check(req: &ImageRequest, rules: &Rules) -> Result<Plan, Error> {
     for (k, (prompt, refs)) in prompts(req).into_iter().enumerate() {
         let at = named(k, count);
         check_length(prompt, &at)?;
-        let images = refs.len() + if k == 0 { marks } else { 0 };
+        let images = refs.len();
         if images > MOST_REFERENCES {
             return Err(invalid(format!(
                 "{at} takes {images} images, above {MOST_REFERENCES}"
@@ -299,7 +341,7 @@ pub(crate) fn check(req: &ImageRequest, rules: &Rules) -> Result<Plan, Error> {
 pub(crate) fn model_plan(req: &ImageRequest, rules: &Rules, render: bool) -> Result<Plan, Error> {
     let all = prompts(req);
     let n = req.n.max(1);
-    let use_magic = match (req.magic_prompt, rules.magic()) {
+    let mut use_magic = match (req.magic_prompt, rules.magic()) {
         (Some(false), _) | (None, Err(_)) => false,
         (_, Ok(())) => true,
         (Some(true), Err(super::pipeline::MAGIC_FAILED)) => {
@@ -315,26 +357,30 @@ pub(crate) fn model_plan(req: &ImageRequest, rules: &Rules, render: bool) -> Res
     let verify = req.verify_caption.unwrap_or(rules.opts.verify_caption);
     let marks = usize::from(req.mask.is_some()) + usize::from(req.change_reference.is_some());
     let mut firsts = Vec::with_capacity(all.len());
-    let mut cond = Vec::with_capacity(all.len());
+    let mut source_bytes = 0u64;
     let mut ref_sizes = Vec::with_capacity(all.len());
-    for (k, &(prompt, refs)) in all.iter().enumerate() {
-        let at = named(k, all.len());
-        check_prompt(rules, &at, prompt, (!refs.is_empty(), use_magic, verify))?;
+    for &(_, refs) in &all {
         let mut sizes = Vec::with_capacity(refs.len());
         for (i, bytes) in refs.iter().enumerate() {
+            source_bytes = source_bytes.saturating_add(bytes.len() as u64);
             let size = image_size(bytes);
             sizes.push(size.map_err(|e| invalid(format!("reference image {i}: {e}")))?);
         }
-        cond.push(check_references(&sizes).map_err(|e| invalid(e.to_string()))?);
+        check_references(&sizes).map_err(|e| invalid(e.to_string()))?;
         firsts.push(sizes.first().copied());
         ref_sizes.push(sizes);
     }
+    let mut mask_size = None;
     for (name, bytes) in [
         ("mask", &req.mask),
         ("change_reference", &req.change_reference),
     ] {
         if let Some(bytes) = bytes {
-            image_size(bytes).map_err(|e| invalid(format!("{name}: {e}")))?;
+            let (x, y) = image_size(bytes).map_err(|e| invalid(format!("{name}: {e}")))?;
+            if name == "mask" {
+                mask_size = Some((x, y));
+            }
+            source_bytes = source_bytes.saturating_add((x * y * 8) as u64);
         }
     }
     let o = &rules.opts;
@@ -349,10 +395,16 @@ pub(crate) fn model_plan(req: &ImageRequest, rules: &Rules, render: bool) -> Res
             rules.max_img
         )));
     }
-    if use_magic {
+    if use_magic && let Some(local) = &rules.local {
         let ar = lowest_terms_aspect(w, h)?;
         for (&(prompt, _), sizes) in all.iter().zip(&ref_sizes) {
-            check_magic(&rules.tokenizer, prompt, &ar, sizes)?;
+            if let Err(e) = local.check(prompt, &ar, sizes) {
+                if req.magic_prompt.is_none() && o.magic_mode == super::pipeline::MagicMode::Auto {
+                    use_magic = false;
+                    break;
+                }
+                return Err(invalid(e.to_string()));
+            }
         }
     }
     let mut plan = sampler(req, o, (w, h))?;
@@ -366,6 +418,21 @@ pub(crate) fn model_plan(req: &ImageRequest, rules: &Rules, render: bool) -> Res
     }
     let own = |&(rw, rh): &(usize, usize)| snap_reference_size(rw, rh);
     plan.fitted = req.size.is_none() && firsts[0].as_ref().map(own).is_some_and(|s| s != (w, h));
+    if req.exact_grid && plan.fitted {
+        return Err(invalid(
+            "the full reference grid needs a larger --image-size".into(),
+        ));
+    }
+    if req.mask_mode != tessera_tasks::api::MaskMode::Auto && req.mask.is_none() {
+        return Err(invalid("mask_mode requires a mask".into()));
+    }
+    if req.mask_mode == tessera_tasks::api::MaskMode::Strict
+        && (mask_size != Some(out) || req.change_reference.is_some())
+    {
+        return Err(invalid(
+            "strict mask must match the output size and excludes change_reference".into(),
+        ));
+    }
     plan.use_magic = use_magic;
     plan.require_magic = req.magic_prompt == Some(true);
     if plan.guidance != 1.0 {
@@ -373,17 +440,23 @@ pub(crate) fn model_plan(req: &ImageRequest, rules: &Rules, render: bool) -> Res
         check_prompt(rules, "negative_prompt", prompt, (false, false, false))?;
         plan.negative_ids = Some(prompt_ids(&rules.tokenizer, prompt, false)?);
     }
-    let negative = units(rows, plan.steps, 1);
-    let each = |refs: &usize| {
-        let positive = units(rows + refs, plan.steps, 1);
-        let work = match plan.guidance {
-            0.0 => negative,
-            1.0 => positive,
-            _ => positive + negative,
-        };
-        work * n as f64
-    };
-    plan.units = cond.iter().map(each).sum();
+    for (k, (&(prompt, _), sizes)) in all.iter().zip(&ref_sizes).enumerate() {
+        let has_refs = !sizes.is_empty();
+        let text = check_prompt(
+            rules,
+            &named(k, all.len()),
+            prompt,
+            (has_refs, use_magic, verify),
+        )?;
+        let grids = plan.reference_grids(sizes);
+        let refs = grids
+            .iter()
+            .map(|(x, y)| x * y / PIXELS_PER_REF_TOKEN.pow(2))
+            .sum::<usize>();
+        source_bytes = source_bytes.saturating_add((refs * PIXELS_PER_REF_TOKEN.pow(2) * 3) as u64);
+        plan.units += plan.work(text, refs) * n as f64;
+        plan.grids.push(grids);
+    }
     let snapback = req.snapback.unwrap_or(o.snapback);
     let restores =
         |f: &Option<(usize, usize)>| snapback && f.is_some_and(|f| req.size.is_none() || f == out);
@@ -397,5 +470,13 @@ pub(crate) fn model_plan(req: &ImageRequest, rules: &Rules, render: bool) -> Res
                 .into(),
         ));
     }
+    // Retained RGB, mask, RGBA outputs, PNG and JSON copies.
+    let pixels = (out.0 * out.1) as u64;
+    let retained = plan.restores.iter().filter(|&&b| b).count() as u64 * 3;
+    let copies = (n as u64)
+        .saturating_mul(all.len() as u64)
+        .saturating_mul(16);
+    plan.bytes =
+        source_bytes.saturating_add(pixels.saturating_mul(copies.saturating_add(retained)));
     Ok(plan)
 }

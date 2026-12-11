@@ -50,18 +50,60 @@ impl<T: 'static> Worker<T> {
         &self,
         f: impl FnOnce(&mut T) -> R + Send + 'static,
     ) -> Result<R, Error> {
+        let (task, response) = Self::task(f);
+        self.send(task)?;
+        Ok(response.recv().map_err(|_| "the model stopped")?)
+    }
+
+    /// Waits for the worker before handing over the input.
+    pub fn run_while<R: Send + 'static>(
+        &self,
+        check: impl Fn() -> Result<(), Error>,
+        f: impl FnOnce(&mut T) -> R + Send + 'static,
+    ) -> Result<R, Error> {
+        check()?;
+        let (invite, receive) = mpsc::sync_channel(0);
+        self.send(Box::new(move |model| {
+            let (send, input) = mpsc::channel::<Work<T>>();
+            if invite.send(send).is_ok()
+                && let Ok(work) = input.recv()
+            {
+                work(model);
+            }
+        }))?;
+        let poll = std::time::Duration::from_millis(50);
+        let send = loop {
+            match receive.recv_timeout(poll) {
+                Ok(send) => break send,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err("the model stopped".into()),
+                Err(mpsc::RecvTimeoutError::Timeout) => check()?,
+            }
+        };
+        check()?;
+        let (task, response) = Self::task(f);
+        send.send(task).map_err(|_| "the model stopped")?;
+        Ok(response.recv().map_err(|_| "the model stopped")?)
+    }
+
+    fn send(&self, task: Work<T>) -> Result<(), Error> {
+        let worker = self.work.lock().map_err(|_| "the model stopped")?;
+        worker
+            .send(task)
+            .map_err(|_| Error::from("the model stopped"))
+    }
+
+    fn task<R: Send + 'static>(
+        f: impl FnOnce(&mut T) -> R + Send + 'static,
+    ) -> (Work<T>, mpsc::Receiver<R>) {
         let (answer, answered) = mpsc::channel();
         let scope = tessera_engine::check::current_scope();
-        let work = self.work.lock().map_err(|_| "the model stopped")?;
-        work.send(Box::new(move |m| {
+        let task: Work<T> = Box::new(move |m| {
             let out = match scope {
                 Some(scope) => scope.run(|| f(m)),
                 None => f(m),
             };
             drop(answer.send(out));
-        }))
-        .map_err(|_| "the model stopped")?;
-        drop(work);
-        Ok(answered.recv().map_err(|_| "the model stopped")?)
+        });
+        (task, answered)
     }
 }

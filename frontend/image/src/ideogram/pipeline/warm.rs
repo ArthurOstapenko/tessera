@@ -66,9 +66,10 @@ impl Ideogram46 {
             steps: 1,
             guidance: 1.0,
             seed: 0,
+            work: 0.,
             grid: (grid, grid),
         };
-        let z = self.denoise(&d, 0, None)?;
+        let z = self.denoise(&d, 0, None, None)?;
         self.vae_decode((grid, grid), z.floats()?)?;
         if let Some(MagicEngine::Local(magic)) = self.magic.get().as_deref() {
             magic.warm()?;

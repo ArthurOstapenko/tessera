@@ -339,7 +339,7 @@ fn py_round(x: f64) -> usize {
 }
 
 /// Qwen3-VL `smart_resize` returning `(target_h, target_w)`.
-pub(crate) fn smart_resize(
+pub fn smart_resize(
     height: usize,
     width: usize,
     min_pixels: usize,

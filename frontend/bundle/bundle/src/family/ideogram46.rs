@@ -1,5 +1,9 @@
 //! Ideogram 4.6 transformer loader with QKV fusion and permutation.
 
+mod storage;
+use storage::Format;
+pub use storage::{Layout, WeightPlan, stage_bytes};
+
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::Path;
@@ -32,6 +36,14 @@ const TAP_TARGETS: [&str; 2] = ["llm_cond_norm.weight", "llm_cond_proj.weight"];
 /// Shared offer handle for conditioning and step weight streams.
 struct ArcOffer(Arc<dyn Offer>);
 
+macro_rules! offer_reader {
+    ($name:ident, $result:ty $(,$arg:ident:$ty:ty)*) => {
+        fn $name(&self,name:&str,$($arg:$ty),*) -> CpResult<$result> {
+            self.0.$name(name,$($arg),*)
+        }
+    };
+}
+
 impl Offer for ArcOffer {
     fn slices(&self) -> Vec<Slice> {
         self.0.slices()
@@ -39,55 +51,17 @@ impl Offer for ArcOffer {
     fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
         self.0.mixed_widths(name)
     }
-    fn floats(&self, name: &str) -> std::result::Result<Vec<f32>, CpError> {
-        self.0.floats(name)
-    }
-    fn float_rows(
-        &self,
-        name: &str,
-        rows: (usize, usize),
-    ) -> std::result::Result<Vec<f32>, CpError> {
-        self.0.float_rows(name, rows)
-    }
-    fn packed(&self, name: &str) -> std::result::Result<Vec<u8>, CpError> {
-        self.0.packed(name)
-    }
-    fn i64s(&self, name: &str) -> std::result::Result<Vec<i64>, CpError> {
-        self.0.i64s(name)
-    }
     fn filed(&self, name: &str) -> Option<Arc<dyn Filed>> {
         self.0.filed(name)
     }
-    fn packed_rows(
-        &self,
-        name: &str,
-        rows: (usize, usize),
-    ) -> std::result::Result<Vec<u8>, CpError> {
-        self.0.packed_rows(name, rows)
-    }
-    fn packed_share(
-        &self,
-        name: &str,
-        rows: (usize, usize),
-    ) -> std::result::Result<Vec<u8>, CpError> {
-        self.0.packed_share(name, rows)
-    }
-    fn packed_axis(
-        &self,
-        name: &str,
-        axis: u32,
-        range: (usize, usize),
-    ) -> std::result::Result<Vec<u8>, CpError> {
-        self.0.packed_axis(name, axis, range)
-    }
-    fn packed_axes(
-        &self,
-        name: &str,
-        axis0: (usize, usize),
-        inner: (u32, usize, usize),
-    ) -> std::result::Result<Vec<u8>, CpError> {
-        self.0.packed_axes(name, axis0, inner)
-    }
+    offer_reader!(floats, Vec<f32>);
+    offer_reader!(float_rows, Vec<f32>, rows:(usize,usize));
+    offer_reader!(packed, Vec<u8>);
+    offer_reader!(i64s, Vec<i64>);
+    offer_reader!(packed_rows, Vec<u8>, rows:(usize,usize));
+    offer_reader!(packed_share, Vec<u8>, rows:(usize,usize));
+    offer_reader!(packed_axis, Vec<u8>, axis:u32, range:(usize,usize));
+    offer_reader!(packed_axes, Vec<u8>, axis0:(usize,usize), inner:(u32,usize,usize));
     fn origin(&self) -> Option<String> {
         self.0.origin()
     }
@@ -109,14 +83,14 @@ const NATIVE_FP8: [&str; 5] = [
 ];
 
 /// Raw Ideogram FP8 codes with one F32 scale per row.
-pub(super) struct RowFp8 {
+struct RowFp8 {
     shards: Shards,
     tiled: bool,
 }
 
 impl RowFp8 {
     /// Reads `dir`, a folder of safetensors shards.
-    pub(super) fn open(dir: &Path) -> Result<Self> {
+    fn open(dir: &Path) -> Result<Self> {
         Ok(Self {
             shards: Shards::open(dir)?,
             tiled: false,
@@ -130,30 +104,76 @@ impl RowFp8 {
             return None;
         };
         let fp8 = self.shards.dtype(name)? == "F8_E4M3" && self.shards.dtype(&scale)? == "F32";
-        (fp8 && self.shards.shape(&scale)? == [rows] && cols.is_multiple_of(256)).then_some(cols)
+        let code_bytes = rows.checked_mul(cols)? as u64;
+        let scale_bytes = rows.checked_mul(size_of::<f32>())? as u64;
+        (fp8 && rows > 0
+            && cols > 0
+            && cols.is_multiple_of(256)
+            && self.shards.shape(&scale)? == [rows]
+            && self.shards.location(name)?.2 == code_bytes
+            && self.shards.location(&scale)?.2 == scale_bytes)
+            .then_some(cols)
     }
 
-    /// Whether every body matmul weight is per-row FP8.
+    fn has_nf4(&self) -> bool {
+        self.shards
+            .slices()
+            .iter()
+            .any(|s| s.name.ends_with(".quant_state.bitsandbytes__nf4"))
+    }
+
+    /// Check all five matrices in each layer, including split QKV.
     fn covers(&self) -> bool {
-        let body = |n: &str| NATIVE_FP8.iter().any(|b| n.ends_with(b));
-        let names: Vec<_> = self.shards.slices().into_iter().map(|s| s.name).collect();
-        names.iter().any(|n| body(n))
-            && names
-                .iter()
-                .filter(|n| body(n))
-                .all(|n| self.cols(n).is_some())
+        let slices = self.shards.slices();
+        let layers = slices.iter().filter_map(|s| {
+            let (index, _) = s.name.strip_prefix("layers.")?.split_once('.')?;
+            index.parse::<usize>().ok()
+        });
+        let Some(last) = layers.max() else {
+            return false;
+        };
+        (0..=last).all(|i| {
+            NATIVE_FP8.iter().all(|suffix| {
+                let name = format!("layers.{i}{suffix}");
+                if self.shards.shape(&name).is_some() {
+                    return self.cols(&name).is_some();
+                }
+                let split =
+                    |field: &str| self.cols(&format!("layers.{i}.attention.{field}.weight"));
+                match *suffix {
+                    ".attention.qkv.weight" => {
+                        ["to_q", "to_k", "to_v"].iter().all(|k| split(k).is_some())
+                    }
+                    ".attention.o.weight" => split("to_out.0").is_some(),
+                    _ => false,
+                }
+            })
+        })
     }
 
-    /// Native FP8 codes with BF16-rounded row scales.
-    pub(super) fn bytes(&self, name: &str) -> CpResult<Vec<u8>> {
+    /// Preserve FP8 codes and round each scale once.
+    fn bytes(&self, names: &[&str]) -> CpResult<Vec<u8>> {
+        let mut codes = self.shards.bytes_at(names[0], 0, None)?;
+        codes.reserve_exact((names.len() - 1) * codes.len());
+        let mut scales = Vec::new();
         let cols = self
-            .cols(name)
-            .ok_or_else(|| CpError::Missing(name.into()))?;
-        let scale = name.replace(".weight", ".weight_scale");
-        let codes = self.shards.bytes_at(name, 0, None)?;
-        let scales: Vec<f32> = (self.shards.floats(&scale)?.into_iter())
-            .map(|s| f32::from(Bf16::from(s)))
-            .collect();
+            .cols(names[0])
+            .ok_or_else(|| CpError::Missing(names[0].into()))?;
+        for (i, &name) in names.iter().enumerate() {
+            if i > 0 {
+                codes.extend(self.shards.bytes_at(name, 0, None)?);
+            }
+            let scale = name.replace(".weight", ".weight_scale");
+            for s in self.shards.floats(&scale)? {
+                let rounded = f32::from(Bf16::from(s));
+                if !rounded.is_finite() {
+                    return Err(CpError::Format(format!(
+                        "{scale}: non-finite FP8 row scale"
+                    )));
+                }
+                scales.push(rounded);
+            }
+        }
         Ok(if self.tiled {
             assemble_tiled(cols, &codes, &scales)
         } else {
@@ -170,7 +190,7 @@ struct IdeogramOffer {
     alias_o: HashMap<String, String>,
     num_taps: usize,
     /// Body weights kept as row-scaled FP8.
-    native: Option<(RowFp8, Vec<String>)>,
+    native: Option<RowFp8>,
 }
 
 impl IdeogramOffer {
@@ -194,11 +214,30 @@ impl IdeogramOffer {
         let mut alias_o = HashMap::new();
         let mut extra = Vec::new();
         for s in &raw {
-            let Some(prefix) = s.name.strip_suffix(".attention.to_q.weight") else {
+            if let Some(prefix) = s.name.strip_suffix(".attention.to_out.0.weight") {
+                let name = format!("{prefix}.attention.o.weight");
+                if by_name.contains_key(&name) {
+                    return Err(format!("ambiguous output weights: {name} and {}", s.name).into());
+                }
+                extra.push(Slice {
+                    name: name.clone(),
+                    ..s.clone()
+                });
+                alias_o.insert(name, s.name.clone());
+            }
+            let Some((prefix, part)) = s.name.rsplit_once(".attention.to_") else {
                 continue;
             };
+            if !matches!(part, "q.weight" | "k.weight" | "v.weight") {
+                continue;
+            }
             let qkv_name = format!("{prefix}.attention.qkv.weight");
             if by_name.contains_key(&qkv_name) {
+                return Err(
+                    format!("ambiguous attention weights: {qkv_name} and {}", s.name).into(),
+                );
+            }
+            if part != "q.weight" {
                 continue;
             }
             let k_name = format!("{prefix}.attention.to_k.weight");
@@ -212,62 +251,54 @@ impl IdeogramOffer {
                 extra.push(Slice {
                     name: qkv_name.clone(),
                     shape,
-                    stored: s.stored,
+                    stored: if ks.stored == s.stored && vs.stored == s.stored {
+                        s.stored
+                    } else {
+                        Stored::F32
+                    },
                 });
                 fused_qkv.insert(qkv_name, [s.name.clone(), k_name, v_name]);
-            }
-            let o_src = format!("{prefix}.attention.to_out.0.weight");
-            let o_dst = format!("{prefix}.attention.o.weight");
-            if !by_name.contains_key(&o_dst)
-                && let Some(os) = by_name.get(&o_src)
-            {
-                extra.push(Slice {
-                    name: o_dst.clone(),
-                    shape: os.shape.clone(),
-                    stored: os.stored,
-                });
-                alias_o.insert(o_dst, o_src);
             }
         }
         let mut slices = raw;
         slices.extend(extra);
-        let native = rows.map(|rows| {
-            let mut names = Vec::new();
+        if let Some(src) = &rows {
             for s in &mut slices {
-                if NATIVE_FP8.iter().any(|b| s.name.ends_with(b)) && rows.cols(&s.name).is_some() {
-                    s.stored = if rows.tiled {
+                if NATIVE_FP8.iter().any(|b| s.name.ends_with(b)) {
+                    s.stored = if src.tiled {
                         Stored::Form(&Mxfp8TileRs)
                     } else {
                         Stored::Form(&Mxfp8Rs)
                     };
-                    names.push(s.name.clone());
                 }
             }
-            (rows, names)
-        });
+        }
         Ok(Self {
             inner,
             slices,
             fused_qkv,
             alias_o,
             num_taps,
-            native,
+            native: rows,
         })
     }
 
     fn is_native(&self, name: &str) -> bool {
-        (self.native.as_ref()).is_some_and(|(_, names)| names.iter().any(|n| n == name))
+        self.native.is_some() && NATIVE_FP8.iter().any(|suffix| name.ends_with(suffix))
     }
 
     /// Whole row-scaled bytes for native FP8 weights.
     fn native_bytes(&self, name: &str, rows: Option<(usize, usize)>) -> Option<CpResult<Vec<u8>>> {
-        let (src, _) = self.native.as_ref().filter(|_| self.is_native(name))?;
+        let src = self.native.as_ref().filter(|_| self.is_native(name))?;
         let whole = self.slice_of(name).ok()?.shape.first().map(|&n| (0, n));
         Some(match rows {
             Some(r) if Some(r) != whole => {
                 Err(CpError::Format(format!("{name}: FP8 rows read whole")))
             }
-            _ => src.bytes(name),
+            _ => match self.fused_qkv.get(name) {
+                Some(parts) => src.bytes(&parts.each_ref().map(String::as_str)),
+                None => src.bytes(&[self.alias_o.get(name).map_or(name, String::as_str)]),
+            },
         })
     }
 
@@ -686,7 +717,11 @@ impl Picker {
             PathSeg::Field(_) => None,
         });
         match layer {
-            Some(i) if i >= *edge && i + edge < self.layers && !kept.contains(&field.as_str()) => {
+            Some(i)
+                if i >= *edge
+                    && i < self.layers.saturating_sub(*edge)
+                    && !kept.contains(&field.as_str()) =>
+            {
                 Some(*fp4)
             }
             _ => self.base,
@@ -701,7 +736,7 @@ fn mxfp8() -> Result<Option<Repack>> {
 }
 
 /// Parses `nvfp4[:edge=N][:mx=w2+o]` and the plain forms.
-fn pick_repack(form: Option<&str>, layers: u64) -> Result<Picker> {
+fn pick_repack(form: &str, layers: u64) -> Result<Picker> {
     let plain = |base| Picker {
         base,
         tile: None,
@@ -709,8 +744,8 @@ fn pick_repack(form: Option<&str>, layers: u64) -> Result<Picker> {
         layers,
     };
     let text = match form {
-        None | Some("mxfp8" | "fp8" | "fp8_tile") => return Ok(plain(mxfp8()?)),
-        Some("mxfp8_tile") => {
+        "mxfp8" => return Ok(plain(mxfp8()?)),
+        "mxfp8_tile" => {
             let tile = Repack {
                 form: named("mxfp8_tile").ok_or("mxfp8_tile weight form unavailable")?,
                 align: [16, 256],
@@ -721,16 +756,16 @@ fn pick_repack(form: Option<&str>, layers: u64) -> Result<Picker> {
                 ..plain(mxfp8()?)
             });
         }
-        Some("bf16") => return Ok(plain(None)),
-        Some("mxint8") => {
+        "bf16" => return Ok(plain(None)),
+        "mxint8" => {
             let r = Repack::body("mxint8").ok_or("mxint8 weight form unavailable")?;
             return Ok(plain(Some(r)));
         }
-        Some("int4_g32") => {
+        "int4_g32" => {
             let r = Repack::int4_g32().ok_or("int4_g32 weight form unavailable")?;
             return Ok(plain(Some(r)));
         }
-        Some(text) => text,
+        text => text,
     };
     let mut parts = text.split(':');
     if parts.next() != Some("nvfp4") {
@@ -794,97 +829,23 @@ fn build_stage(
     })
 }
 
-/// Checkpoint suffixes of DiT matmuls, and their step graph fields.
-const DIT_BODY: [(&str, &str); 9] = [
-    (".qkv.weight", "qkv"),
-    (".o.weight", "o"),
-    (".to_q.weight", "qkv"),
-    (".to_k.weight", "qkv"),
-    (".to_v.weight", "qkv"),
-    (".to_out.0.weight", "o"),
-    (".w1.weight", "w1"),
-    (".w2.weight", "w2"),
-    (".w3.weight", "w3"),
-];
-
-/// The block index of checkpoint weight `name`.
-fn layer_of(name: &str) -> Option<u32> {
-    name.strip_prefix("layers.")?
-        .split('.')
-        .next()?
-        .parse()
-        .ok()
-}
-
-/// The graph path that `Picker` reads for DiT matmul `name`.
-fn body_path(name: &str) -> Option<Vec<PathSeg>> {
-    if name == "llm_cond_proj.weight" {
-        return Some(vec![PathSeg::Field("llm_cond_proj".into())]);
-    }
-    let (_, field) = DIT_BODY.iter().find(|(b, _)| name.ends_with(b))?;
-    let mut path = vec![PathSeg::Field("layers".into())];
-    path.extend(layer_of(name).map(PathSeg::Index));
-    path.push(PathSeg::Field((*field).into()));
-    Some(path)
-}
-
-/// Resident bytes of transformer, text encoder and VAE weights.
-pub fn stage_bytes(dir: &Path, dit: &str, te: &str) -> Result<[u64; 3]> {
-    let size = |form: &str| -> Result<f64> {
-        let name = match form {
-            "fp8" => "mxfp8_rs",
-            "fp8_tile" => "mxfp8_tile_rs",
-            _ => form,
-        };
-        let load = named(name).ok_or(format!("no weight form `{form}`"))?;
-        Ok(load.element_bytes())
-    };
-    let te_b = size(te)?;
-    let dit_slices = tessera_bundle_core::offer(&dir.join("transformer"), None)?.slices();
-    let layers = dit_slices.iter().filter_map(|s| layer_of(&s.name)).max();
-    // The load's picker: edge blocks, `mx=` fields and `llm_cond_proj`.
-    let picker = pick_repack(Some(dit), layers.map_or(0, |l| u64::from(l) + 1))?;
-    // Native FP8 keeps body codes and a BF16 text projection.
-    let native = matches!(dit, "fp8" | "fp8_tile")
-        .then(|| size(dit))
-        .transpose()?;
-    let mut stages = [0; 3];
-    let mut total = 0.0;
-    for s in &dit_slices {
-        let per = match (body_path(&s.name), native) {
-            (Some(_), Some(_)) if s.name == "llm_cond_proj.weight" => 2.0,
-            (Some(_), Some(rs)) => rs,
-            (Some(path), None) => picker.at(&path).map_or(2.0, |r| r.form.element_bytes()),
-            (None, _) => 2.0,
-        };
-        total += per * s.shape.iter().product::<usize>() as f64;
-    }
-    stages[0] = total as u64;
-    for (stage, sub) in stages[1..].iter_mut().zip(["text_encoder", "vae"]) {
-        let mut total = 0.0;
-        for s in tessera_bundle_core::offer(&dir.join(sub), None)?.slices() {
-            let per = match sub {
-                "text_encoder" if s.name.starts_with("visual.") => 0.0,
-                "text_encoder" if s.name.contains(".layers.") => te_b,
-                _ => 2.0,
-            };
-            total += per * s.shape.iter().product::<usize>() as f64;
-        }
-        *stage = total as u64;
-    }
-    Ok(stages)
-}
-
-/// Whether `dir/transformer` holds every body matmul as per-row FP8.
-pub fn fp8_rows(dir: &Path) -> Result<bool> {
-    Ok(RowFp8::open(&dir.join("transformer"))?.covers())
-}
-
 /// Loads `dir/transformer` into split conditioning and denoising-step graphs.
 pub fn transformer(
     dir: &Path,
-    [max_text, max_ref, max_cond, max_img]: [u64; 4],
+    sizes: [u64; 4],
     weight_dtype: Option<&str>,
+    overrides: &Overrides,
+    loras: &[OverlaySpec],
+) -> Result<Transformer> {
+    let dtype = weight_dtype.unwrap_or("mxfp8");
+    let format = Format::resolve(dir, dtype, Layout::explicit(dtype)?, loras)?;
+    build_transformer(dir, sizes, format, overrides, loras)
+}
+
+fn build_transformer(
+    dir: &Path,
+    [max_text, max_ref, max_cond, max_img]: [u64; 4],
+    format: Format<'_>,
     overrides: &Overrides,
     loras: &[OverlaySpec],
 ) -> Result<Transformer> {
@@ -908,22 +869,17 @@ pub fn transformer(
     } else {
         Box::new(OverlayOffer::open(base, loras)?)
     };
-    // `fp8` keeps FP8 body codes, the text projection in BF16.
-    let native = matches!(weight_dtype, Some("fp8" | "fp8_tile")) && loras.is_empty();
-    let mut rows = native
-        .then(|| RowFp8::open(&dir.join("transformer")))
-        .transpose()?;
-    if let Some(rows) = &mut rows {
-        rows.tiled = weight_dtype == Some("fp8_tile");
-    }
+    let target = match format.native {
+        Some(_) => None,
+        None => Some(pick_repack(format.dtype, config.layers)?),
+    };
     let adapted: Arc<dyn Offer> = Arc::new(IdeogramOffer::new(
         with_lora,
         taps,
         features as usize,
-        rows,
+        format.native,
     )?);
-    let rules = repo("ideogram46").unwrap_or_default();
-    let target = Some(pick_repack(weight_dtype, config.layers)?);
+    let rules = repo("ideogram46").ok_or("missing Ideogram weight rules")?;
 
     let cond_graph = cond_program(&config, max_text, max_ref);
     let adaln_graph = adaln_program(&config, MAX_ADALN_STEPS);
@@ -933,7 +889,7 @@ pub fn transformer(
         Box::new(ArcOffer(Arc::clone(&adapted))),
         0,
         rules.clone(),
-        target.clone().filter(|_| !native),
+        target.clone(),
     )?;
     let adaln = build_stage(
         adaln_graph,

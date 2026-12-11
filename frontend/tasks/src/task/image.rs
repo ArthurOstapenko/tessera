@@ -2,7 +2,7 @@
 
 use super::{Run, Sink, Task, Usage};
 use crate::Error;
-use crate::api::{ImageRequest, Model, fresh};
+use crate::api::{ImageRequest, MaskMode, Model, fresh};
 use crate::png;
 use std::path::PathBuf;
 
@@ -40,7 +40,19 @@ pub struct Image {
     /// Flags the image pipelines own, passed to the load.
     #[arg(extra)]
     pub pipeline: Vec<String>,
-    /// Text for the negative guidance pass.
+    /// Return the expanded prompt without rendering.
+    #[arg(flag = "--expand-only", cli_only)]
+    pub expand_only: bool,
+    /// Keep the full reference grid.
+    #[arg(flag = "--exact-grid", cli_only)]
+    pub exact_grid: bool,
+    /// Mask interpretation: auto, luma or strict alpha.
+    #[arg(flag = "--mask-mode", value = "<mode>", cli_only)]
+    pub mask_mode: Option<String>,
+    /// Euler time boundaries as a JSON list.
+    #[arg(flag = "--times", value = "<json>", cli_only)]
+    pub times: Option<String>,
+    /// Negative text, ignored at guidance 1.
     #[arg(flag = "--negative-prompt", value = "<text>", cli_only)]
     pub negative_prompt: Option<String>,
     /// The PNG path. More pictures add a number to it.
@@ -84,6 +96,10 @@ impl Run<&Model> for Image {
             || !self.refs.is_empty()
             || self.mask.is_some()
             || self.change_ref.is_some()
+            || self.expand_only
+            || self.exact_grid
+            || self.mask_mode.is_some()
+            || self.times.is_some()
             || self.negative_prompt.is_some()
         {
             let target_size = match (self.width, self.height, self.size) {
@@ -102,7 +118,20 @@ impl Run<&Model> for Image {
                 .collect::<Result<Vec<_>, _>>()?;
             let mask = self.mask.as_ref().map(read_file).transpose()?;
             let change_reference = self.change_ref.as_ref().map(read_file).transpose()?;
+            let mask_mode = match self.mask_mode.as_deref() {
+                None | Some("auto") => MaskMode::Auto,
+                Some("luma") => MaskMode::Luma,
+                Some("strict") => MaskMode::Strict,
+                Some(m) => return Err(Usage(format!("unknown --mask-mode {m}")).into()),
+            };
             let req = ImageRequest {
+                mask_mode,
+                exact_grid: self.exact_grid,
+                times: self
+                    .times
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?,
                 prompt: prompt.to_string(),
                 n,
                 seed,
@@ -113,6 +142,17 @@ impl Run<&Model> for Image {
                 change_reference,
                 ..ImageRequest::default()
             };
+            if self.expand_only {
+                for revision in image.expand(&req)? {
+                    sink.record(serde_json::to_value(revision)?);
+                }
+                return Ok(());
+            }
+            if !image.supports_rect()
+                && (req.exact_grid || req.times.is_some() || self.mask_mode.is_some())
+            {
+                return Err(Usage("these flags need a rectangular image model".into()).into());
+            }
             image.generate_request(&req)?
         } else {
             let size = sizes.square(self.size.unwrap_or(sizes.default))?;

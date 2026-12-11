@@ -93,7 +93,9 @@ impl OverlayOffer {
                 }
                 for (target, op) in targets {
                     let term = fit_term(idx, entry, &target, &base_shapes[&target], op, spec.side)?;
-                    terms.entry(target).or_default().push(term);
+                    if spec.scale != 0.0 {
+                        terms.entry(target).or_default().push(term);
+                    }
                     added += 1;
                 }
             }

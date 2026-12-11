@@ -2,14 +2,14 @@
 
 use super::schema::{CallKind, GuideCache};
 use super::{
-    Accept, Ask, Expansion, Fault, GenDefaults, IMAGE_TOKENS, SystemPrompts, chat_text,
-    control_token, encode_jpeg, expand_as_trained, planned_context,
+    Accept, Allowance, Ask, Completion, Expansion, Fault, GenDefaults, IMAGE_TOKENS, LocalContext,
+    PROMPT_TIMEOUT, REFERENCE_MAX_SIDE_PX, Unavailable, control_token, encode_jpeg,
+    expand_as_trained,
 };
 use crate::ideogram::pipeline::IdeogramOptions;
-use serde_json::Value;
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Instant;
 
 mod decode;
 use tessera_bundle::family::qwen3_vl::{load_magic_vision, magic_vlm};
@@ -24,45 +24,32 @@ use tessera_tasks::vision::synthetic_rgb;
 use tessera_tasks::{Error, VisionTower};
 use tessera_tokenize::hf::Hf;
 
-type Reply = mpsc::Sender<Result<(String, usize), Fault>>;
+type Reply = mpsc::Sender<Result<Completion, Error>>;
 
 struct LocalCall {
     kind: CallKind,
-    system_prompt: String,
-    user_text: String,
+    ids: Vec<u32>,
+    rows: usize,
     images: Vec<Vec<u8>>,
     seed: Option<u64>,
-    most: usize,
+    limit: Allowance,
     reply: Reply,
     peer: Option<tessera_http::Peer>,
 }
 
-/// The text model's `max_position_embeddings`.
-fn max_positions(text_dir: &Path, overrides: &Overrides) -> Result<usize, Error> {
-    let raw = overrides.merged("config.json", &text_dir.join("config.json"))?;
-    let cfg: Value = serde_json::from_str(&raw)?;
-    cfg.pointer("/text_config/max_position_embeddings")
-        .or_else(|| cfg.get("max_position_embeddings"))
-        .and_then(Value::as_u64)
-        .map(|n| n as usize)
-        .ok_or_else(|| "text encoder config has no max_position_embeddings".into())
-}
-
-/// Rows of the longest system prompt turn.
-fn system_rows(tokenizer: &Hf, prompts: &SystemPrompts) -> Result<usize, Error> {
-    let mut longest = 0;
-    for system in prompts.all() {
-        longest = longest.max(tokenizer.encode_special(&chat_text(system, "", 0))?.len());
+impl LocalCall {
+    fn wanted(&self) -> Result<(), Error> {
+        crate::ideogram::wanted(self.peer.as_ref())?;
+        self.limit.remaining()?;
+        Ok(())
     }
-    Ok(longest)
 }
 
 /// Builds the LoRA-merged text engine for a given context.
 struct Opener {
     text_dir: PathBuf,
     lora_dir: PathBuf,
-    /// Kept rows past one answer's context, for finished prompts.
-    spare: usize,
+    plan: Arc<LocalContext>,
     slots: usize,
     lookahead: usize,
     shape: Knobs,
@@ -107,8 +94,8 @@ impl Opener {
         };
         tessera_engine::keep_bf16_kept(&mut recipe);
         // Spare rows let a new answer share kept prompt rows.
-        if self.spare > 0 {
-            recipe.share_kept(context + self.spare);
+        if self.plan.spare > 0 {
+            recipe.share_kept(context + self.plan.spare);
         }
         let count = bundle.graph.weights.len() as u32;
         let mut engine = Engine::open(bundle.graph, context, &recipe, &self.settings)
@@ -140,28 +127,33 @@ struct Worker {
     vision: VisionTower,
     guides: Option<GuideCache>,
     defaults: GenDefaults,
-    /// Rows the engine holds now, and the most calls need.
-    context: [usize; 2],
+    context: usize,
 }
 
 impl Worker {
-    fn prepare(&self, call: &LocalCall) -> Result<Request, Error> {
-        crate::ideogram::wanted(call.peer.as_ref())?;
-        let text = chat_text(&call.system_prompt, &call.user_text, call.images.len());
-        let ids = self.tokenizer.encode_special(&text)?;
+    fn prepare(&self, call: &mut LocalCall) -> Result<Request, Error> {
+        call.wanted()?;
+        let ids = std::mem::take(&mut call.ids);
         let (tokens, visual) = if call.images.is_empty() {
             (ids, None)
         } else {
-            let (exp, vis) = self.vision.encode(ids, &call.images)?;
+            let (exp, vis) = self
+                .vision
+                .encode(ids, &call.images)
+                .map_err(|e| Unavailable(format!("magic prompt vision failed: {e}")))?;
+            call.wanted()?;
             (exp, Some(vis))
         };
+        if tokens.len() + call.limit.tokens != call.rows {
+            return Err("magic prompt vision rows changed after planning".into());
+        }
         let guide = match &self.guides {
             Some(g) => Some(g.guide(call.kind)?),
             None => None,
         };
         Ok(Request {
             tokens,
-            max_tokens: call.most,
+            max_tokens: call.limit.tokens,
             min_tokens: 0,
             stop: self.stop.clone(),
             guide,
@@ -181,80 +173,71 @@ impl Worker {
         })
     }
 
-    /// Answers calls. The engine grows once, for an edit.
+    /// Grow before vision. Restore the previous engine on failure.
     fn serve(mut self, mut engine: Engine, rx: mpsc::Receiver<LocalCall>) {
-        let mut held = None;
-        let mut pending = VecDeque::new();
+        let mut pending = None;
         loop {
             let grow = {
                 let mut batch = Batch::new(&mut engine, Box::new(Fair));
                 if self.opener.lookahead > 0 {
                     batch.prompt_lookup(self.opener.lookahead);
-                } else if self.opener.slots == 1 || self.opener.spare > 0 {
+                } else if self.opener.slots == 1 || self.opener.plan.spare > 0 {
                     batch.reuse();
                 }
-                self.answer(&mut batch, &rx, held.take(), &mut pending)
+                self.answer(&mut batch, &rx, pending.take())
             };
-            let Some((call, request)) = grow else {
+            let Some(call) = grow else {
                 return;
             };
-            drop(engine);
-            let [_, full] = self.context;
-            engine = match self.opener.open(full, &Progress::default()) {
-                Ok(opened) => opened.engine,
+            let plan = &self.opener.plan;
+            let free = tessera_engine::sizer::free(&self.opener.settings);
+            let next = match plan.capacity(self.context, call.rows, free) {
+                Ok(next) => next,
                 Err(e) => {
-                    let why = format!("magic prompt cannot grow to {full} rows: {e}");
-                    let _ = call.reply.send(Err(Fault::Service(why.into())));
-                    return;
+                    let _ = call.reply.send(Err(e.into()));
+                    continue;
                 }
             };
-            Progress::default().note(&format!("magic prompt grew to {full} rows for edits"));
-            self.context[0] = full;
-            held = Some((call, request));
-        }
-    }
-
-    /// Answers calls until one needs a larger engine.
-    fn answer(
-        &self,
-        batch: &mut Batch<'_>,
-        rx: &mpsc::Receiver<LocalCall>,
-        mut held: Option<(LocalCall, Request)>,
-        pending: &mut VecDeque<LocalCall>,
-    ) -> Option<(LocalCall, Request)> {
-        loop {
-            let (call, request) = match held.take() {
-                Some(h) => h,
-                None => {
-                    let call = pending.pop_front().or_else(|| rx.recv().ok())?;
-                    match self.prepare(&call) {
-                        Ok(request) => (call, request),
-                        Err(e) => {
-                            let _ = call.reply.send(Err(Fault::Service(e)));
-                            continue;
-                        }
-                    }
+            drop(engine);
+            let progress = Progress::default();
+            let open = |rows| self.opener.open(rows, &progress).map(|o| o.engine);
+            match reopen(self.context, next, open) {
+                Ok(grown) => {
+                    engine = grown;
+                    self.context = next;
+                    progress.note(&format!("magic prompt grew to {next} rows"));
+                    pending = Some(call);
                 }
-            };
-            let need = request.tokens.len() + request.max_tokens;
-            let [now, full] = self.context;
-            if need <= now {
-                if self.decode(batch, (call, request), rx, pending).is_err() {
-                    return None;
+                Err((why, restored)) => {
+                    let _ = call.reply.send(Err(why.into()));
+                    let Some(old) = restored else { return };
+                    engine = old;
                 }
-            } else if need <= full {
-                return Some((call, request));
-            } else {
-                let why = format!("magic prompt needs {need} rows, above {full}");
-                let _ = call.reply.send(Err(Fault::Service(why.into())));
             }
         }
     }
 }
 
+pub(crate) fn reopen<T>(
+    now: usize,
+    next: usize,
+    open: impl Fn(usize) -> Result<T, String>,
+) -> Result<T, (Unavailable, Option<T>)> {
+    open(next).map_err(|e| {
+        let why = format!("magic prompt cannot grow to {next} rows: {e}");
+        match open(now) {
+            Ok(old) => (Unavailable(why), Some(old)),
+            Err(e) => (
+                Unavailable(format!("{why}, cannot restore {now} rows: {e}")),
+                None,
+            ),
+        }
+    })
+}
+
 /// Local LoRA-merged Qwen3-VL Magic Prompt with persistent Prefix KV Cache.
 pub(crate) struct LocalMagicPrompt {
-    prompts: SystemPrompts,
+    plan: Arc<LocalContext>,
     tx: Mutex<Option<mpsc::Sender<LocalCall>>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -278,8 +261,8 @@ impl LocalMagicPrompt {
         overrides: &Overrides,
         settings: &Settings,
         progress: &Progress,
+        plan: Arc<LocalContext>,
     ) -> Result<Self, Error> {
-        let prompts = SystemPrompts::load(lora_dir)?;
         let defaults = GenDefaults::load(lora_dir)?;
         if defaults.repetition_penalty != 1.0 {
             return Err(format!(
@@ -288,23 +271,13 @@ impl LocalMagicPrompt {
             )
             .into());
         }
-        let max_rows = max_positions(text_dir, overrides)?;
-        let tokenizer = Hf::open_dir(lora_dir)?;
-        let system = system_rows(&tokenizer, &prompts)?;
-        let context = planned_context(&tokenizer, &prompts)?;
-        let [t2i, full] = context;
-        if full > max_rows {
-            return Err(format!(
-                "magic prompt plans {full} rows, above max_position_embeddings {max_rows}"
-            )
-            .into());
-        }
+        let context = plan.initial;
         let opener = Opener {
             text_dir: text_dir.to_path_buf(),
             lora_dir: lora_dir.to_path_buf(),
             slots: opts.magic_slots,
             lookahead: opts.magic_lookahead,
-            spare: if opts.magic_prefix_cache { system } else { 0 },
+            plan: plan.clone(),
             shape: opts.shape.clone(),
             weight_dtype: opts.magic_dtype.clone(),
             head_dtype: opts.magic_head_dtype.clone(),
@@ -333,13 +306,13 @@ impl LocalMagicPrompt {
                 let init = move || -> Result<_, String> {
                     let dry = tessera_engine::check::active() || tessera_engine::sizer::counting();
                     let step = progress.step("magic prompt", Unit::Items, None);
-                    let opened = opener.open(t2i, &step.progress())?;
+                    let opened = opener.open(context, &step.progress())?;
                     let vision = if dry {
                         None
                     } else {
                         // References shrink to 1024 px, so plan no larger.
                         let mut desc = opened.vision.clone();
-                        desc.max_pixels = desc.max_pixels.min(IMAGE_TOKENS * 32 * 32);
+                        desc.max_pixels = desc.max_pixels.min(REFERENCE_MAX_SIDE_PX.pow(2));
                         desc.max_merged = desc.max_merged.min(IMAGE_TOKENS);
                         let lora = opener.lora_dir.clone();
                         let tower = VisionTower::open_with(
@@ -389,7 +362,7 @@ impl LocalMagicPrompt {
             .map_err(|_| Error::from("magic prompt thread exited during startup"))?
             .map_err(Error::from)?;
         Ok(Self {
-            prompts,
+            plan,
             tx: Mutex::new(Some(tx)),
             worker: Some(handle),
         })
@@ -398,47 +371,64 @@ impl LocalMagicPrompt {
     fn generate(
         &self,
         kind: CallKind,
-        [system_prompt, user_text]: [&str; 2],
-        images: &[Vec<u8>],
-        (seed, most): (Option<u64>, usize),
-        peer: Option<tessera_http::Peer>,
-    ) -> Result<(String, usize), Fault> {
+        text: [&str; 2],
+        ask: &Ask,
+        (seed, limit): (Option<u64>, Allowance),
+    ) -> Result<Completion, Error> {
+        if ask.sizes.len() != ask.references.len() {
+            return Err("magic prompt reference sizes do not match the images".into());
+        }
+        let (ids, rows) = self.plan.turn(text, ask.sizes, limit.tokens)?;
         let (tx, rx) = mpsc::channel();
-        let stopped = || Fault::Service("magic prompt worker stopped".into());
-        let sender = self.tx.lock().map_err(|_| stopped())?;
+        let stopped = || Unavailable("magic prompt worker stopped".into());
         let call = LocalCall {
             kind,
-            system_prompt: system_prompt.to_string(),
-            user_text: user_text.to_string(),
-            images: images.to_vec(),
+            ids,
+            rows,
+            images: ask.references.to_vec(),
             seed,
-            most,
+            limit,
             reply: tx,
-            peer,
+            peer: ask.peer.clone(),
         };
+        let sender = self.tx.lock().map_err(|_| stopped())?;
         sender
             .as_ref()
             .ok_or_else(stopped)?
             .send(call)
             .map_err(|_| stopped())?;
         drop(sender);
-        rx.recv().map_err(|_| stopped())?
+        match rx.recv_timeout(limit.remaining()?) {
+            Ok(got) => got,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(stopped().into()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                Err("magic prompt time budget exhausted".into())
+            }
+        }
     }
 
     /// Runs two-token brief and edit calls, to warm both.
     pub fn warm(&self) -> Result<(), Error> {
         let image = encode_jpeg(&synthetic_rgb(256, 256, 0))?;
-        let edit = (CallKind::Edit, &self.prompts.image_to_image, vec![image]);
-        let brief = (
-            CallKind::Brief,
-            &self.prompts.text_to_image_brief,
-            Vec::new(),
-        );
-        for (kind, system, images) in [brief, edit] {
-            match self.generate(kind, [system, "a cat"], &images, (Some(0), 2), None) {
-                Err(Fault::Service(e)) => return Err(e),
-                _ => continue,
-            }
+        let edit = Ask {
+            references: &[image],
+            sizes: &[(256, 256)],
+            ..Ask::default()
+        };
+        let prompts = &self.plan.prompts;
+        for (kind, system, ask) in [
+            (
+                CallKind::Brief,
+                &prompts.text_to_image_brief,
+                Ask::default(),
+            ),
+            (CallKind::Edit, &prompts.image_to_image, edit),
+        ] {
+            let limit = Allowance {
+                tokens: 2,
+                deadline: Instant::now() + PROMPT_TIMEOUT,
+            };
+            self.generate(kind, [system, "a cat"], &ask, (Some(0), limit))?;
         }
         Ok(())
     }
@@ -450,9 +440,8 @@ impl LocalMagicPrompt {
 
     /// Expands a T2I or I2I prompt into Ideogram 4.6 JSON.
     pub fn expand(&self, ask: &Ask, accept: &Accept) -> Result<Expansion, Error> {
-        let call = |kind, text: [&str; 2], images: &[Vec<u8>], seed, most| {
-            self.generate(kind, text, images, (seed, most), ask.peer.clone())
-        };
-        expand_as_trained(&call, &self.prompts, ask, accept)
+        let call =
+            |kind, text: [&str; 2], seed, limit| self.generate(kind, text, ask, (seed, limit));
+        expand_as_trained(&call, &self.plan.prompts, ask, accept)
     }
 }

@@ -1,12 +1,13 @@
 //! Magic Prompt startup policy, from flags to an open backend.
 
 use super::{
-    HostedMagicPrompt, LocalMagicPrompt, MagicEngine, PRESETS, Preset, RemoteMagicPrompt,
-    SystemPrompts, planned_context,
+    BRIEF_TOKENS, HostedMagicPrompt, IMAGE_TOKENS, LocalContext, LocalMagicPrompt, MagicEngine,
+    PRESETS, Preset, RAW_TOKENS, RemoteMagicPrompt, SystemPrompts, chat_text,
 };
 use crate::ideogram::pipeline::IdeogramOptions;
 use serde_json::Value;
 use std::path::Path;
+use std::sync::Arc;
 use tessera_bundle::Overrides;
 use tessera_engine::Settings;
 use tessera_engine::form::{Load, named};
@@ -195,6 +196,7 @@ pub(crate) fn open_engine(
     overrides: &Overrides,
     settings: &Settings,
     progress: &Progress,
+    context: Option<Arc<LocalContext>>,
 ) -> Result<Option<MagicEngine>, Error> {
     let lora_dir = dir.join(LORA_SUBFOLDER);
     match &opts.magic_mode {
@@ -237,6 +239,7 @@ pub(crate) fn open_engine(
                 &overrides.under("text_encoder"),
                 settings,
                 progress,
+                context.ok_or("local Magic Prompt needs a context plan")?,
             );
             match (local, &opts.magic_mode) {
                 (Ok(local), _) => Ok(Some(MagicEngine::Local(local))),
@@ -250,13 +253,13 @@ pub(crate) fn open_engine(
     }
 }
 
-/// Local Magic Prompt device bytes: weights and planned KV rows.
+/// Initial local allocation and bounds for lazy KV growth.
 pub(crate) fn planned_bytes(
     dir: &Path,
-    tokenizer: &Hf,
+    (memory, integrated, stages): (u64, bool, &[u64]),
     opts: &IdeogramOptions,
     overrides: &Overrides,
-) -> Result<u64, Error> {
+) -> Result<(u64, LocalContext), Error> {
     let text_dir = dir.join("text_encoder");
     let cfg: Value =
         serde_json::from_str(&overrides.merged("config.json", &text_dir.join("config.json"))?)?;
@@ -281,23 +284,55 @@ pub(crate) fn planned_bytes(
     let mergers = 1 + v["deepstack_visual_indexes"].as_array().map_or(0, Vec::len);
     let blocks = depth * (4 * vh * vh + 2 * vh * n(v, "intermediate_size")?);
     let vision = blocks + mergers * merged * (merged + n(v, "out_hidden_size")?);
-    let prompts = SystemPrompts::load(&dir.join(LORA_SUBFOLDER))?;
-    // Edits may come, so count the largest call.
-    let [_, rows] = planned_context(tokenizer, &prompts)?;
-    let pool_slots = if opts.magic_prefix_cache {
-        1
-    } else {
-        opts.magic_slots
+    let adapter = dir.join(LORA_SUBFOLDER);
+    let prompts = SystemPrompts::load(&adapter)?;
+    let tokenizer = Hf::open_dir(&adapter)?;
+    let mut system = 0;
+    for text in prompts.all() {
+        system = system.max(tokenizer.encode_special(&chat_text(text, "", 0))?.len());
+    }
+    let (slots, spare) = match opts.magic_prefix_cache {
+        true => (1, system),
+        false => (opts.magic_slots, 0),
     };
-    let kv_rows = (rows * layers * 2 * kv)
-        .checked_mul(pool_slots)
+    let row = form("bf16")?.bytes(layers * 2 * kv) as u64;
+    let row_bytes = row
+        .checked_mul(slots as u64)
         .ok_or("Magic Prompt KV size overflow")?;
-    let bytes = form(&opts.magic_dtype)?.bytes(body)
+    let weights = form(&opts.magic_dtype)?.bytes(body)
         + form(&opts.magic_head_dtype)?.bytes(vocab * h)
-        + form("bf16")?.bytes(
-            (vocab * h + vision)
-                .checked_add(kv_rows)
-                .ok_or("Magic Prompt size overflow")?,
-        );
-    Ok(bytes as u64)
+        + form("bf16")?.bytes(vocab * h + vision);
+    let fixed = weights as u64 + spare as u64 * row;
+    let max = n(t, "max_position_embeddings")?;
+    let base = (system + BRIEF_TOKENS.max(RAW_TOKENS))
+        .next_multiple_of(IMAGE_TOKENS)
+        .min(max);
+    let initial_bytes = fixed.saturating_add(row_bytes.saturating_mul(base as u64));
+    // Match the pipeline's resident and offload decisions.
+    let budget = if integrated { memory / 2 } else { memory };
+    let all = stages.iter().sum::<u64>();
+    let largest = stages.iter().max().copied().unwrap_or(0);
+    let resident = match integrated && all.saturating_add(initial_bytes) > budget {
+        false => all,
+        true if largest.saturating_add(initial_bytes) <= budget => largest,
+        true => 0,
+    };
+    let available = budget.saturating_sub(resident).saturating_sub(fixed);
+    let rows = available
+        .checked_div(row_bytes)
+        .ok_or("empty Magic Prompt KV layout")?;
+    let limit = max.min(rows as usize);
+    if limit <= BRIEF_TOKENS.min(RAW_TOKENS) {
+        return Err(format!("local Magic Prompt has only {limit} context rows").into());
+    }
+    let initial = base.min(limit);
+    let context = LocalContext {
+        tokenizer,
+        prompts,
+        initial,
+        limit,
+        spare,
+        row_bytes,
+    };
+    Ok((fixed + initial as u64 * row_bytes, context))
 }

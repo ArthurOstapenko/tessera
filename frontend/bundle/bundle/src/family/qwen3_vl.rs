@@ -27,7 +27,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 const DEFAULT_MIN_PIXELS: usize = 4_096;
 const DEFAULT_MAX_PIXELS: usize = 1_310_720;
-const CHAT_MIN_PIXELS: usize = 65_536;
+pub const CHAT_MIN_PIXELS: usize = 65_536;
 const CHAT_MAX_PIXELS: usize = 16_777_216;
 const MAX_MERGED: u64 = 4_096;
 const BARE_VISION_PATCH: &str = "visual.patch_embed.proj.weight";
@@ -357,7 +357,7 @@ fn pick_taps_repack(form: Option<&str>) -> Result<Option<Repack>> {
 }
 
 /// Loads text-only Qwen3-VL tapping 0-indexed `taps` layers.
-pub fn text_taps(
+pub(crate) fn text_taps(
     dir: &Path,
     max_rows: u64,
     taps: &[u64],
@@ -365,10 +365,20 @@ pub fn text_taps(
     overrides: &Overrides,
 ) -> Result<TextTaps> {
     let cfg = overrides.config(dir, |k| Config::read(k, 1, max_rows, 1))?;
+    let Some(last) = taps.iter().copied().max() else {
+        return Err("Qwen3-VL text encoder requires at least one tap".into());
+    };
+    if last >= cfg.text.layers {
+        return Err(format!(
+            "Qwen3-VL tap {last} outside {} text layers",
+            cfg.text.layers
+        )
+        .into());
+    }
     let graph = text_taps_program::<Linear>(&cfg.text, taps);
     let offer = tessera_bundle_core::offer(dir, None)?;
     let rules = rules_for(&offer.slices());
-    let layers = taps.iter().copied().max().map_or(0, |m| m + 1);
+    let layers = last + 1;
     let Some(target) = pick_taps_repack(weight_dtype)? else {
         let (graph, weights, pins) = streamed(graph, offer, layers, rules)?;
         return Ok(TextTaps {

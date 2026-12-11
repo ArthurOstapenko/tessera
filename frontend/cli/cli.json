@@ -2453,6 +2453,22 @@
               "takes": true
             },
             {
+              "flag": "--expand-only",
+              "takes": false
+            },
+            {
+              "flag": "--exact-grid",
+              "takes": false
+            },
+            {
+              "flag": "--mask-mode",
+              "takes": true
+            },
+            {
+              "flag": "--times",
+              "takes": true
+            },
+            {
               "flag": "--negative-prompt",
               "takes": true
             },

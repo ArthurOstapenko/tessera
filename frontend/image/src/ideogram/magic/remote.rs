@@ -2,9 +2,9 @@
 
 use super::schema::CallKind;
 use super::{
-    Accept, Ask, Expansion, Fault, GenDefaults, SystemPrompts, accepted, expand_as_trained,
-    extract_instruction_caption, i2i_user_text, png_data_url, preview_utf8, strip_caption,
-    strip_code_fences,
+    Accept, Allowance, Ask, Completion, Expansion, Fault, GenDefaults, SystemPrompts, accepted,
+    expand_as_trained, extract_instruction_caption, i2i_user_text, png_data_url, preview_utf8,
+    strip_caption, strip_code_fences,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -15,7 +15,6 @@ use tessera_http::base64;
 use tessera_tasks::Error;
 use tessera_tasks::api::Upstream;
 
-const REMOTE_TIMEOUT: Duration = Duration::from_secs(600);
 const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
 const HOSTED_TIMEOUT: Duration = Duration::from_secs(120);
 const HOSTED_MAX_TOKENS: usize = 16384;
@@ -138,8 +137,9 @@ impl RemoteMagicPrompt {
         &self,
         [system_prompt, user_text]: [&str; 2],
         images: &[Vec<u8>],
-        (seed, most): (Option<u64>, usize),
-    ) -> Result<(String, usize), Fault> {
+        (seed, limit): (Option<u64>, Allowance),
+    ) -> Result<Completion, Error> {
+        let most = limit.tokens;
         let mut parts = Vec::with_capacity(images.len() + 1);
         for bytes in images {
             let url = png_data_url(bytes)?;
@@ -164,17 +164,21 @@ impl RemoteMagicPrompt {
         let url = format!("{}/chat/completions", self.base_url);
         let who = "magic-prompt server";
         let key = self.api_key.as_deref();
-        let (choice, tokens) = first_choice(&url, key, REMOTE_TIMEOUT, &body, who)?;
-        if choice.get("finish_reason").and_then(Value::as_str) == Some("length") {
-            return Err(Fault::Long(format!("the answer passed {most} tokens")));
-        }
+        let (choice, tokens) = first_choice(&url, key, limit.remaining()?, &body, who)?;
+        let text = match choice.get("finish_reason").and_then(Value::as_str) {
+            Some("length") => Err(Fault::Long(format!("the answer passed {most} tokens"))),
+            _ => Ok(message_text(&choice, who)?),
+        };
         // A server that reports no usage is charged the cap.
-        Ok((message_text(&choice, who)?, tokens.unwrap_or(most)))
+        Ok(Completion {
+            text,
+            used: tokens.unwrap_or(most),
+        })
     }
 
     pub fn expand(&self, ask: &Ask, accept: &Accept) -> Result<Expansion, Error> {
-        let call = |_: CallKind, text: [&str; 2], images: &[Vec<u8>], seed, most| {
-            self.call(text, images, (seed, most))
+        let call = |_: CallKind, text: [&str; 2], seed, limit| {
+            self.call(text, ask.references, (seed, limit))
         };
         expand_as_trained(&call, &self.prompts, ask, accept)
     }

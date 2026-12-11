@@ -10,7 +10,7 @@ use crate::ideogram::request::{Plan, Rules, caption_ids, check, drawable};
 use crate::ideogram::safety::HiveKeys;
 use crate::ideogram::schedule::{
     AE_SCALE_FACTOR, LogitNormalSchedule, MAX_REF_TOKENS, MAX_TEXT_TOKENS, PIXELS_PER_OUTPUT_TOKEN,
-    QWEN3_VL_TAPS, TURBO_ALPHA, TURBO_MU, TURBO_STD, TURBO_STEPS, plan_tokens,
+    TURBO_ALPHA, TURBO_MU, TURBO_STD, TURBO_STEPS, plan_tokens,
 };
 use crate::ideogram::step::{
     Mods, Projected, StepConds, compute_adaln_mods, pack_step_meta, project_cond, run_step,
@@ -22,8 +22,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tessera_bundle::Overrides;
-use tessera_bundle::family::ideogram46::{fp8_rows, stage_bytes, transformer};
-use tessera_bundle::family::qwen3_vl::text_taps;
+use tessera_bundle::family::ideogram46::{Layout, WeightPlan};
 use tessera_engine::form::BF16_FORM;
 use tessera_engine::ideogram46::{IN_CHANNELS, MAX_ADALN_STEPS, REF_ROWS, STEP_ROWS, TEXT_ROWS};
 use tessera_engine::progress::{Progress, Unit};
@@ -31,7 +30,8 @@ use tessera_engine::{Compute, Input, Knobs, Model, Recipe, Settings, Site, Tenso
 use tessera_http::{Drain, Peer};
 use tessera_overlay::OverlaySpec;
 use tessera_tasks::api::{
-    GenerateImage, Image, ImageRequest, InvalidRequest, Painted, Sizes, Tokens,
+    GenerateImage, Image, ImageRequest, InvalidRequest, Painted, RenderInfo, Revision, Sizes,
+    Tokens,
 };
 use tessera_tasks::flow::{Hook, Scripted, Step};
 use tessera_tasks::klein::noise;
@@ -153,8 +153,7 @@ pub struct Ideogram46 {
     step_model: Option<Model>,
     hidden: usize,
     layers: usize,
-    max_cond: usize,
-    max_img: usize,
+    weights: WeightPlan,
     vae: Lru<Vae>,
     encoded_refs: refs::RefCache,
     /// Free bytes the VAE cache leaves for other growth.
@@ -172,14 +171,12 @@ pub struct Ideogram46 {
 impl Ideogram46 {
     fn open_text_encoder(&self, progress: &Progress) -> Result<Model, Error> {
         let step = progress.step("text encoder", Unit::Items, None);
-        let t = text_taps(
-            &self.dir.join("text_encoder"),
-            MAX_TEXT_TOKENS as u64,
-            &QWEN3_VL_TAPS,
-            Some(&self.opts.text_encoder_dtype),
-            &self.overrides.under("text_encoder"),
-        )?;
-        let pins = t.pins.native_activations().site(Site::Residual, BF16_FORM);
+        let t = &self.weights.text;
+        let pins = t
+            .pins
+            .clone()
+            .native_activations()
+            .site(Site::Residual, BF16_FORM);
         let recipe = Recipe {
             pins,
             compute: Compute::Bf16,
@@ -187,7 +184,7 @@ impl Ideogram46 {
             ..Recipe::default()
         };
         let count = t.graph.weights.len() as u32;
-        let mut model = Model::open(t.graph, &recipe, &self.settings)?;
+        let mut model = Model::open(t.graph.clone(), &recipe, &self.settings)?;
         if !tessera_engine::check::active() && !tessera_engine::sizer::counting() {
             t.weights.each_counted(
                 &step.progress(),
@@ -205,25 +202,14 @@ impl Ideogram46 {
         progress: &Progress,
     ) -> Result<(Model, Model, Model, usize, usize), Error> {
         let step = progress.step("transformer", Unit::Items, None);
-        let max_ref = self.max_cond.min(MAX_REF_TOKENS) as u64;
-        let t = transformer(
-            &self.dir,
-            [
-                MAX_TEXT_TOKENS as u64,
-                max_ref,
-                self.max_cond as u64,
-                self.max_img as u64,
-            ],
-            Some(&self.opts.transformer_dtype),
-            &self.overrides,
-            &self.opts.loras,
-        )?;
+        let t = &self.weights.dit;
         let hidden = t.config.hidden as usize;
         let layers = t.config.layers as usize;
         let c_recipe = Recipe {
             pins: t
                 .cond
                 .pins
+                .clone()
                 .native_activations()
                 .site(Site::Residual, BF16_FORM),
             compute: Compute::Bf16,
@@ -232,8 +218,8 @@ impl Ideogram46 {
         };
         let dry = tessera_engine::check::active() || tessera_engine::sizer::counting();
         let c_cnt = t.cond.graph.weights.len() as u32;
-        let mut cond =
-            Model::open(t.cond.graph, &c_recipe, &self.settings)?.bucketed(&[TEXT_ROWS, REF_ROWS]);
+        let mut cond = Model::open(t.cond.graph.clone(), &c_recipe, &self.settings)?
+            .bucketed(&[TEXT_ROWS, REF_ROWS]);
         if !dry {
             t.cond.weights.each_counted(
                 &step.progress(),
@@ -247,6 +233,7 @@ impl Ideogram46 {
             pins: t
                 .adaln
                 .pins
+                .clone()
                 .native_activations()
                 .site(Site::Residual, BF16_FORM),
             compute: Compute::Bf16,
@@ -255,7 +242,7 @@ impl Ideogram46 {
         };
         let a_cnt = t.adaln.graph.weights.len() as u32;
         let mut adaln =
-            Model::open(t.adaln.graph, &a_recipe, &self.settings)?.bucketed(&[STEP_ROWS]);
+            Model::open(t.adaln.graph.clone(), &a_recipe, &self.settings)?.bucketed(&[STEP_ROWS]);
         if !dry {
             t.adaln.weights.each_counted(
                 &step.progress(),
@@ -270,6 +257,7 @@ impl Ideogram46 {
             pins: t
                 .step
                 .pins
+                .clone()
                 .native_activations()
                 .site(Site::Residual, BF16_FORM),
             compute: Compute::Bf16,
@@ -277,7 +265,7 @@ impl Ideogram46 {
             ..Recipe::default()
         };
         let s_cnt = t.step.graph.weights.len() as u32;
-        let mut step_m = Model::open(t.step.graph, &s_recipe, &self.settings)?;
+        let mut step_m = Model::open(t.step.graph.clone(), &s_recipe, &self.settings)?;
         if self.late_steps() > 0 {
             step_m.add_variant(&late);
         }
@@ -309,6 +297,7 @@ impl Ideogram46 {
             &self.overrides,
             &self.settings,
             progress,
+            self.rules.local.clone(),
         )
     }
 
@@ -337,40 +326,54 @@ impl Ideogram46 {
         let platform = tessera_engine::sizer::platform(&settings);
         let mut opts = opts;
         opts.shape = super::fused_knobs(&opts.shape)?;
-        let tiled = super::tiled_blocks(&opts.shape, &platform.arch);
-        if opts.transformer_dtype == "auto" {
-            // FP8 checkpoints keep their codes, others take MXFP8.
-            opts.transformer_dtype = match platform.mxfp8_tile() {
-                Some(_) if opts.loras.is_empty() && fp8_rows(&dir)? => {
-                    if tiled { "fp8_tile" } else { "fp8" }.into()
-                }
-                Some(_) if tiled => "mxfp8_tile".into(),
-                Some(_) => "mxfp8".into(),
-                None => "bf16".into(),
-            };
-        }
-        if opts.transformer_dtype.starts_with("nvfp4") && platform.mxfp8_tile().is_none() {
-            let msg = "--transformer-dtype nvfp4 needs FP4 block-scaled MMA: CUDA sm_120 or sm_121";
-            return Err(msg.into());
-        }
-        // Only Blackwell MXFP8 tiles read per-row FP8 codes.
-        if matches!(opts.transformer_dtype.as_str(), "fp8" | "fp8_tile")
-            && platform.mxfp8_tile().is_none()
-        {
-            let msg = "--transformer-dtype fp8 needs FP8 block-scaled MMA: CUDA sm_120 or sm_121 \
-                       (pass mxfp8 or auto on this GPU)";
-            return Err(msg.into());
-        }
-        if opts.text_encoder_dtype == "auto" {
-            opts.text_encoder_dtype = "bf16".into();
-        }
-        let (dit, te) = (&opts.transformer_dtype, &opts.text_encoder_dtype);
-        let stages = stage_bytes(&dir, dit, te)?;
+        let layout = match platform.mxfp8_tile() {
+            None => Layout::Portable,
+            Some(_) if super::tiled_blocks(&opts.shape, &platform.arch) => Layout::Tiled,
+            Some(_) => Layout::Flat,
+        };
+        let will_magic =
+            matches!(opts.magic_mode, MagicMode::Local | MagicMode::Auto) && has_adapter(&dir);
+        let dry = tessera_engine::check::active() || tessera_engine::sizer::counting();
+        // Keep shared text shards warm until Magic Prompt loads.
+        let keep = (will_magic && !dry)
+            .then(|| tessera_checkpoint::keep_page_cache(&dir.join("text_encoder")));
+        let weights = WeightPlan::open(
+            &dir,
+            [
+                MAX_TEXT_TOKENS as u64,
+                MAX_REF_TOKENS as u64,
+                max_cond as u64,
+                max_img as u64,
+            ],
+            [&opts.transformer_dtype, &opts.text_encoder_dtype],
+            layout,
+            &overrides,
+            &opts.loras,
+        )?;
+        let stages = weights.stages;
+        opts.transformer_dtype.clone_from(&weights.dit_dtype);
+        opts.text_encoder_dtype.clone_from(&weights.text_dtype);
+        progress.note(&weights.summary());
+        let attention = match (opts.fp8_attention, opts.fp8_attention_steps) {
+            (true, _) => "INT8 QK / FP8 PV".into(),
+            (false, 0) => "BF16".into(),
+            (false, k) => format!("BF16, late INT8 QK / BF16 PV ({k}/{TURBO_STEPS})"),
+        };
+        progress.note(&format!("Ideogram attention policy: {attention}"));
         let mut magic = 0;
+        let mut local = None;
         let mut magic_planned = true;
         if matches!(opts.magic_mode, MagicMode::Local | MagicMode::Auto) && has_adapter(&dir) {
-            match planned_bytes(&dir, &tokenizer, &opts, &overrides.under("text_encoder")) {
-                Ok(bytes) => magic = bytes,
+            match planned_bytes(
+                &dir,
+                (platform.memory, platform.integrated, &stages),
+                &opts,
+                &overrides.under("text_encoder"),
+            ) {
+                Ok((bytes, context)) => {
+                    magic = bytes;
+                    local = Some(Arc::new(context));
+                }
                 Err(e) if opts.magic_mode == MagicMode::Auto => {
                     progress.note(&format!("magic prompt off: {e}"));
                     magic_planned = false;
@@ -403,7 +406,8 @@ impl Ideogram46 {
             MagicMode::Auto if !has_adapter(&dir) => Err("this server has no Magic Prompt adapter"),
             _ => Ok(()),
         };
-        let rules = Rules::new(opts.clone(), max_img, magic, tokenizer);
+        let mut rules = Rules::new(opts.clone(), max_img, magic, tokenizer);
+        rules.local = local;
         let mut pipe = Self {
             dir,
             settings,
@@ -415,10 +419,9 @@ impl Ideogram46 {
             cond_model: None,
             adaln_model: None,
             step_model: None,
-            hidden: 4608,
-            layers: 34,
-            max_cond,
-            max_img,
+            hidden: weights.dit.config.hidden as usize,
+            layers: weights.dit.config.layers as usize,
+            weights,
             vae: Lru::default(),
             encoded_refs: refs::RefCache::default(),
             vae_reserve: platform.memory / VAE_MARGIN,
@@ -429,12 +432,7 @@ impl Ideogram46 {
             hook,
             client: None,
         };
-        let will_magic = matches!(pipe.opts.magic_mode, MagicMode::Local | MagicMode::Auto)
-            && has_adapter(&pipe.dir);
-        let dry = tessera_engine::check::active() || tessera_engine::sizer::counting();
         if !offload {
-            // Keep page cache warm across shared text_encoder and magic shards.
-            let keep = (will_magic && !dry).then(|| tessera_checkpoint::keep_page_cache(&pipe.dir));
             pipe.text_encoder = Some(pipe.open_text_encoder(progress)?);
             if pipe.rules.magic().is_ok() {
                 pipe.magic.set(pipe.open_magic(progress)?);
@@ -594,16 +592,17 @@ impl Ideogram46 {
         d: &Denoise,
         sample_i: usize,
         initial: Option<&[f32]>,
+        ticket: Option<&Ticket>,
     ) -> Result<Tensor, Error> {
         let (grid_h, grid_w) = d.grid;
         let img_rows = grid_h * grid_w;
-        let (steps, sched) = (d.steps, d.sched);
+        let (steps, sched) = (d.steps, &d.sched);
         let chunk = MAX_ADALN_STEPS as usize;
         let (hidden, layers) = (self.hidden, self.layers);
         let width = img_rows * IN_CHANNELS as usize;
         let values = match initial {
             Some(batch) => batch[sample_i * width..(sample_i + 1) * width].to_vec(),
-            None => noise(d.seed.wrapping_add(sample_i as u64), width),
+            None => noise(u64::from(d.seed.wrapping_add(sample_i as u32)), width),
         };
         let mut z = Tensor::f32(vec![img_rows, IN_CHANNELS as usize], values);
         let mut moved: Option<f32> = None;
@@ -616,10 +615,13 @@ impl Ideogram46 {
                 sigma: t_curr,
                 next: sched.at(idx + 1, steps),
                 side: grid_w.max(grid_h),
+                grid_width: grid_w,
+                grid_height: grid_h,
                 channels: IN_CHANNELS as usize,
             };
             if let Some(h) = self.hook.as_deref_mut() {
                 h.before(&step_ctx, z.view_mut().as_f32_mut()?)?;
+                finite(z.floats()?, "before hook")?;
             }
             let adaln_m = self.adaln_model.as_mut().expect("adaln model");
             let (single, cached);
@@ -638,7 +640,8 @@ impl Ideogram46 {
                 }
             };
             let early = TURBO_STEPS.saturating_sub(self.late_steps());
-            let late = early < TURBO_STEPS && idx * TURBO_STEPS >= early * steps;
+            let late = early < TURBO_STEPS
+                && (idx as u128) * TURBO_STEPS as u128 >= early as u128 * steps as u128;
             let step_m = self.step_model.as_mut().expect("step model");
             step_m.use_variant(usize::from(late));
             let pos_v = run_step(step_m, &d.cond, &z, mod_all)?;
@@ -664,10 +667,21 @@ impl Ideogram46 {
                     v.view_mut().as_f32_mut()?,
                 )?;
                 moved = Some(step_ctx.checked_next()?);
+                finite(v.floats()?, "velocity hook")?;
+                finite(z.floats()?, "after hook")?;
             }
             let dt = step_ctx.next - t_curr;
             for (zi, vi) in z.view_mut().as_f32_mut()?.iter_mut().zip(v.floats()?) {
                 *zi += dt * vi;
+            }
+            if let Some(h) = self.hook.as_deref_mut() {
+                h.integrated(&step_ctx, z.view_mut().as_f32_mut()?)?;
+            }
+            if self.hook.is_some() || idx + 1 == steps || d.uncond.is_some() {
+                finite(z.floats()?, "Euler integration")?;
+            }
+            if let Some(t) = ticket {
+                t.completed(d.work);
             }
         }
         Ok(z)
@@ -703,6 +717,13 @@ impl Ideogram46 {
     }
 }
 
+pub(super) fn finite(x: &[f32], stage: &str) -> Result<(), Error> {
+    if x.iter().any(|v| !v.is_finite()) {
+        return Err(format!("non-finite output from {stage}").into());
+    }
+    Ok(())
+}
+
 /// What every sample of one prompt shares while denoising.
 struct Denoise {
     cond: StepConds,
@@ -710,7 +731,8 @@ struct Denoise {
     sched: LogitNormalSchedule,
     steps: usize,
     guidance: f32,
-    seed: u64,
+    seed: u32,
+    work: f64,
     grid: (usize, usize),
 }
 
@@ -740,13 +762,20 @@ pub fn spawn(
         progress.note("ideogram-4.6 loaded");
         Ok(pipe)
     })?;
-    let (rules, shared) = worker.run(|p| {
+    let (rules, shared, reserve) = worker.run(|p| {
         let local = matches!(p.magic.get().as_deref(), Some(MagicEngine::Local(_)));
-        let shared = (!p.offload && local && p.opts.magic_cross_batch)
+        let remote = matches!(
+            p.opts.magic_mode,
+            MagicMode::Remote { .. } | MagicMode::Hosted { .. }
+        );
+        if remote && p.magic.get().is_none() {
+            p.magic.set(p.open_magic(&Progress::default())?);
+        }
+        let shared = (remote || (!p.offload && local && p.opts.magic_cross_batch))
             .then(|| expand::Shared::new(p.magic.clone(), p.opts.magic_slots));
-        (p.rules.clone(), shared)
-    })?;
-    let queue = Queue::new(rules.opts.wait);
+        Ok::<_, Error>((p.rules.clone(), shared, p.vae_reserve))
+    })??;
+    let queue = Queue::new(rules.opts.wait, reserve);
     Ok(Ideogram46Worker {
         worker,
         shared,
@@ -796,9 +825,102 @@ impl GenerateImage for Ideogram46Worker {
     }
 
     fn generate_painted(&self, req: &ImageRequest) -> Result<Vec<Painted>, Error> {
-        let plan = check(req, &self.rules)?;
+        let queued = self.prepare(req, false)?;
+        queued.run(&self.worker, |p, job, client, ticket| {
+            p.serve(job, client, ticket)
+        })
+    }
+
+    fn expand(&self, req: &ImageRequest) -> Result<Vec<Revision>, Error> {
+        if req.magic_prompt == Some(false) || req.n > 1 {
+            return Err(InvalidRequest("expand_only requires Magic Prompt and n=1".into()).into());
+        }
+        let mut queued = self.prepare(req, true)?;
+        let seed = req.seed;
+        if let Some((expanded, _)) = queued.job.expanded.take() {
+            return revisions(expanded, seed);
+        }
+        queued.run(&self.worker, move |p, mut job, client, ticket| {
+            p.client = client;
+            let start = Instant::now();
+            let result = p.expand_job(&mut job);
+            p.client = None;
+            let elapsed = start.elapsed();
+            ticket.ran(elapsed, elapsed);
+            revisions(result?, seed)
+        })
+    }
+}
+
+fn revisions(expanded: Vec<Option<Expansion>>, seed: u32) -> Result<Vec<Revision>, Error> {
+    expanded
+        .into_iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let e = e.ok_or_else(|| Refused::new(503, "service_unavailable", MAGIC_FAILED))?;
+            Ok(Revision {
+                seed: seed.wrapping_add(i as u32),
+                revised_prompt: e.caption,
+                brief: e.brief,
+            })
+        })
+        .collect()
+}
+
+struct Queued {
+    job: Job,
+    ticket: Ticket,
+    client: Option<Peer>,
+    waited: Duration,
+    wait: Duration,
+}
+
+impl Queued {
+    fn run<R: Send + 'static>(
+        self,
+        worker: &Worker<Ideogram46>,
+        f: impl FnOnce(&mut Ideogram46, Job, Option<Peer>, &Ticket) -> Result<R, Error> + Send + 'static,
+    ) -> Result<R, Error> {
+        let Self {
+            job,
+            ticket,
+            client,
+            waited,
+            wait,
+        } = self;
+        let peer = client.clone();
+        let ready = Instant::now();
+        worker.run_while(
+            || {
+                super::wanted(peer.as_ref())?;
+                if Drain::stopped() {
+                    return Err(Refused::new(
+                        503,
+                        "server_shutting_down",
+                        "the server is stopping",
+                    )
+                    .into());
+                }
+                crate::ideogram::queue::deadline(wait, waited + ready.elapsed())
+            },
+            move |p| f(p, job, client, &ticket),
+        )?
+    }
+}
+
+impl Ideogram46Worker {
+    fn prepare(&self, req: &ImageRequest, only: bool) -> Result<Queued, Error> {
+        let mut plan = check(req, &self.rules)?;
+        if only {
+            if !plan.use_magic {
+                return Err(Refused::new(503, "service_unavailable", MAGIC_FAILED).into());
+            }
+            plan.require_magic = true;
+            plan.restores.fill(false);
+        }
         let ticket = self.queue.admit(Work {
-            dit: plan.units,
+            dit: if only { 0.0 } else { plan.units },
+            bytes: plan.bytes,
             // Shared expansions enforce their own FIFO wait deadline.
             prompts: if plan.use_magic && self.shared.is_none() {
                 req.batch.len() + 1
@@ -820,11 +942,13 @@ impl GenerateImage for Ideogram46Worker {
         {
             waited = shared.prepare(&self.rules, &mut job, client.as_ref(), &ticket)?;
         }
-        let ready = Instant::now();
-        self.worker.run(move |p| {
-            ticket.waited(waited + ready.elapsed())?;
-            p.serve(job, client, &ticket)
-        })?
+        Ok(Queued {
+            job,
+            ticket,
+            client,
+            waited,
+            wait: self.rules.opts.wait,
+        })
     }
 }
 

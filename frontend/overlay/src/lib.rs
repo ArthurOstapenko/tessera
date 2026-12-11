@@ -125,6 +125,9 @@ pub struct OverlayFile {
 impl OverlayFile {
     /// Opens `spec` and parses all overlay entries.
     pub fn open(spec: &OverlaySpec) -> Result<Self, Failure> {
+        if !spec.scale.is_finite() {
+            return Err(format!("non-finite overlay scale: {}", spec.scale).into());
+        }
         let path = spec.resolve()?;
         let src = Source::open(&path)?;
         let meta = MetaAlpha::read(&src, &path);
@@ -892,6 +895,10 @@ fn parse_entries(
             } else {
                 rank as f32
             };
+            let scale = spec.scale * alpha / denom;
+            if !scale.is_finite() {
+                return Err(format!("non-finite LoRA scale for `{stem}`").into());
+            }
             has_other = true;
             EntryKind::LowRank {
                 a: a.clone(),
@@ -899,7 +906,7 @@ fn parse_entries(
                 rank,
                 in_dim: a_sh[1],
                 out_dim: b_sh[0],
-                scale: spec.scale * alpha / denom,
+                scale,
             }
         } else if let Some(rep) = &e.replace {
             let shape = src.shape(rep).ok_or("missing replace shape")?.to_vec();

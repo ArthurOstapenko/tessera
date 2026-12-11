@@ -2,9 +2,12 @@ use super::magic::mode::MagicMode;
 use super::magic::schema::CallKind;
 use super::magic::thumb::{thumbnail, thumbnail_size};
 use super::magic::*;
+use super::request_test::TOKENIZER;
 use super::verifier::CaptionVerifier;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use tessera_tasks::api::ImageRequest;
 use tessera_tasks::vision::{decode_image, synthetic_rgb};
+use tessera_tokenize::hf::Hf;
 
 #[test]
 fn reorders_element_keys() {
@@ -83,6 +86,14 @@ fn reference_jpeg_layout() {
     assert_eq!((back.width, back.height), (70, 10));
 }
 
+fn remote() -> MagicMode {
+    MagicMode::Remote {
+        url: "http://h/v1".into(),
+        model: "magic-prompt-llm".into(),
+        api_key: Some("key of --magic-prompt-url-key".into()),
+    }
+}
+
 #[test]
 fn magic_flag_keys() {
     let secret = |flag: &str, _: &str| Some(format!("key of {flag}"));
@@ -91,39 +102,19 @@ fn magic_flag_keys() {
         let given = move |f: &str| flags.iter().find(|(k, _)| *k == f).map(|(_, v)| *v);
         MagicMode::from_flags(&given, &secret)
     };
-    let Ok(MagicMode::Hosted {
-        preset,
-        api_key,
-        strip_bboxes,
-    }) = pick(&[
-        ("--magic-prompt", "claude-opus-v1"),
-        ("--no-strip-bboxes", ""),
-    ])
-    else {
-        panic!("hosted mode")
+    let mode = ("--magic-prompt", "claude-opus-v1");
+    let keep = ("--no-strip-bboxes", "");
+    let hosted = MagicMode::Hosted {
+        preset: Preset::named(mode.1).unwrap(),
+        api_key: "key of --magic-prompt-key".into(),
+        strip_bboxes: false,
     };
-    let hosted = (preset.name, api_key.as_str(), strip_bboxes);
-    assert_eq!(
-        hosted,
-        ("claude-opus-v1", "key of --magic-prompt-key", false)
-    );
-    let remote = MagicMode::Remote {
-        url: "http://h/v1".into(),
-        model: "magic-prompt-llm".into(),
-        api_key: Some("key of --magic-prompt-url-key".into()),
-    };
-    assert_eq!(pick(&[("--magic-prompt-url", "http://h/v1")]), Ok(remote));
-    let refused = [
-        &[
-            ("--magic-prompt", "gemini-flash-v1"),
-            ("--magic-prompt-url", "u"),
-        ][..],
-        &[("--no-strip-bboxes", "")],
-        &[("--magic-prompt", "gpt-v1")],
-    ];
-    for flags in refused {
-        assert!(pick(flags).is_err(), "{flags:?}");
-    }
+    let url = ("--magic-prompt-url", "http://h/v1");
+    assert_eq!(pick(&[mode, keep]), Ok(hosted));
+    assert_eq!(pick(&[url]), Ok(remote()));
+    assert!(pick(&[mode, url]).is_err());
+    assert!(pick(&[keep]).is_err());
+    assert!(pick(&[("--magic-prompt", "gpt-v1")]).is_err());
     let given = |f: &str| (f == "--magic-prompt").then_some("gemini-flash-v1");
     let err = MagicMode::from_flags(&given, &|_, _| None).unwrap_err();
     assert!(err.starts_with("magic prompt is enabled but no API key was found"));
@@ -131,49 +122,94 @@ fn magic_flag_keys() {
 
 #[test]
 fn magic_retries_bad_answers() {
+    let tokenizer = Hf::from_json(TOKENIZER.as_bytes()).unwrap();
     let ask = Ask {
         seed: Some(7),
         ..Ask::default()
     };
     let accept = |c: &str| {
-        CaptionVerifier
-            .verify_raw(c)
-            .pop()
-            .map_or(Ok(()), |w| Err(Fault::Answer(w)))
+        super::request::caption_ids(&tokenizer, &[(c, false, true)])?;
+        super::request::drawable(&tokenizer, &CaptionVerifier, c, true).map_err(Fault::Answer)
     };
     let seen = Mutex::new(Vec::new());
-    // Caption 1 lacks text. Caption 2 overflows: new brief.
-    let call = |kind: CallKind, _: [&str; 2], _: &[Vec<u8>], seed: Option<u64>, most| {
+    // Invalid caption, overflow, new brief, then removable boxes.
+    let call = |kind: CallKind, _: [&str; 2], seed: Option<u64>, limit: Allowance| {
         let mut seen = seen.lock().unwrap();
-        seen.push((kind.name(), seed.map(|s| s >> 32), most));
-        let text = [r#""text":"HI","#, ""][usize::from(seen.len() == 2)];
-        match (kind, seen.len()) {
-            (CallKind::Brief, _) => Ok((r#"{"prompt":"p"}"#.to_string(), 1000)),
-            (_, 3) => Err(Fault::Long("long".into())),
-            _ => Ok((
-                format!(
-                    r#"{{"compositional_deconstruction":{{"background":"b","elements":[{{"type":"text",{text}"desc":"d"}}]}}}}"#
-                ),
-                200,
-            )),
-        }
+        seen.push((kind.name(), seed.unwrap() >> 32, limit.tokens));
+        let (text, used) = match (kind, seen.len()) {
+            (CallKind::Brief, _) => (Ok(r#"{"prompt":"p"}"#.to_string()), 2000),
+            (_, 2) => (Ok("{}".into()), 1600),
+            (_, 3) => (Err(Fault::Long("long".into())), 3000),
+            _ => {
+                let elem = r#"{"type":"obj","bbox":[ 100 , 200 , 300 , 400 ],"desc":"a dot"}"#;
+                let elems = vec![elem; 300].join(",");
+                let raw = format!(
+                    r#"{{"compositional_deconstruction":{{"background":"paper","elements":[{elems}]}}}}"#
+                );
+                let used = tokenizer.encode(&raw)?.len();
+                assert!(used > 2048 && used <= limit.tokens);
+                (Ok(raw), used)
+            }
+        };
+        Ok(Completion { text, used })
     };
-    expand_as_trained(&call, &SystemPrompts::default(), &ask, &accept).unwrap();
-    // Attempts 0 to 2, in a 3 x 2048-token budget.
+    let result = expand_as_trained(&call, &SystemPrompts::default(), &ask, &accept).unwrap();
+    assert!(!result.caption.contains("bbox"));
     let want = [
-        ("brief", 0, 2048),
-        ("caption", 0, 2048),
-        ("caption", 1, 2048),
-        ("brief", 2, 2048),
-        ("caption", 2, 1896),
+        ("brief", 0, 4096),
+        ("caption", 0, 4096),
+        ("caption", 1, 4096),
+        ("brief", 2, 4096),
+        ("caption", 2, 3688),
     ];
-    let seen: Vec<_> = seen
-        .into_inner()
-        .unwrap()
-        .into_iter()
-        .map(|(k, s, m)| (k, s.unwrap(), m))
-        .collect();
-    assert_eq!(seen, want);
+    assert_eq!(seen.into_inner().unwrap(), want);
+}
+
+#[test]
+fn local_context() {
+    use super::request::{Rules, model_plan};
+    let tokenizer = || Hf::from_json(TOKENIZER.as_bytes()).unwrap();
+    let mut plan = LocalContext {
+        tokenizer: tokenizer(),
+        prompts: SystemPrompts::default(),
+        initial: 5120,
+        limit: 32768,
+        spare: 0,
+        row_bytes: 8,
+    };
+    let check = |text: &str, n| plan.check(text, "1:1", &vec![(1024, 1024); n]).unwrap();
+    let now = plan.initial;
+    assert_eq!(plan.capacity(now, check("cat", 0), Some(0)).unwrap(), now);
+    assert!(check(&" cat".repeat(1200), 0) > now);
+    for n in 16..=20 {
+        let rows = check("edit", n);
+        assert!(rows > n * 1024 + 4096);
+        let free = (rows - now) as u64 * plan.row_bytes;
+        assert_eq!(plan.capacity(now, rows, Some(free)).unwrap(), rows);
+        assert!(plan.capacity(now, rows, Some(free - 1)).is_err());
+    }
+    let rows = check("edit", 1);
+    let wide = plan.check("edit", "1:1", &[(4096, 2048)]).unwrap();
+    assert_eq!(wide, rows - 512);
+    let open = |n| (n == now).then_some(n).ok_or("out of memory".into());
+    assert_eq!(local::reopen(now, rows, open).unwrap_err().1, Some(now));
+    plan.limit = rows - 1;
+    let mut rules = Rules::new(Default::default(), 4096, Ok(()), Arc::new(tokenizer()));
+    rules.local = Some(Arc::new(plan));
+    let mut req = ImageRequest {
+        prompt: " cat".repeat(1200),
+        ..Default::default()
+    };
+    assert!(!model_plan(&req, &rules, true).unwrap().use_magic);
+    req.magic_prompt = Some(true);
+    let err = model_plan(&req, &rules, true).unwrap_err();
+    assert!(err.to_string().contains("rows"));
+    req.magic_prompt = None;
+    req.prompt = " cat".repeat(2100);
+    assert!(model_plan(&req, &rules, true).is_err());
+    rules.opts.magic_mode = remote();
+    rules.local = None;
+    assert!(model_plan(&req, &rules, true).unwrap().use_magic);
 }
 
 #[cfg(feature = "guided")]

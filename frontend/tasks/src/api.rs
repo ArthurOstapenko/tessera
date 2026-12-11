@@ -480,6 +480,35 @@ pub fn error_status(e: &Error) -> u16 {
     }
 }
 
+/// How an edit mask affects the final picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskMode {
+    #[default]
+    Auto,
+    Luma,
+    Strict,
+}
+
+/// The expansion of one prompt, before painting.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Revision {
+    pub revised_prompt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brief: Option<String>,
+    pub seed: u32,
+}
+
+/// The grids and seed used for one rendered picture.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct RenderInfo {
+    pub seed: u32,
+    pub generator: &'static str,
+    pub generated: (usize, usize),
+    pub references: Vec<(usize, usize)>,
+    pub snapback: bool,
+}
+
 /// Rectangular image generation or edit request.
 #[derive(Clone, Debug, Default)]
 pub struct ImageRequest {
@@ -494,6 +523,11 @@ pub struct ImageRequest {
     pub batch: Vec<(String, Vec<Vec<u8>>)>,
     /// Snapback only: transparent (OpenAI), else bright, pixels mark changes.
     pub mask: Option<Vec<u8>>,
+    pub mask_mode: MaskMode,
+    /// Refuse automatic downscaling below the model grid.
+    pub exact_grid: bool,
+    /// Explicit ascending Euler boundaries, including both endpoints.
+    pub times: Option<Vec<f32>>,
     /// Optional alternate change-detection reference image for snapback.
     pub change_reference: Option<Vec<u8>>,
     pub magic_prompt: Option<bool>,
@@ -531,6 +565,7 @@ impl Prompts {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Painted {
     pub image: Image,
+    pub render: Option<RenderInfo>,
     /// The caption the model read, when Magic Prompt wrote one.
     pub caption: Option<String>,
     /// The text-to-image brief the caption came from.
@@ -541,6 +576,7 @@ impl From<Image> for Painted {
     fn from(image: Image) -> Self {
         Self {
             image,
+            render: None,
             caption: None,
             brief: None,
         }
@@ -562,6 +598,11 @@ pub trait GenerateImage: Send + Sync {
     /// Whether this painter supports image-to-image reference edits.
     fn supports_edits(&self) -> bool {
         false
+    }
+
+    /// Rewrites prompts without sampling pictures.
+    fn expand(&self, _: &ImageRequest) -> Result<Vec<Revision>, Error> {
+        Err(InvalidRequest("this model cannot expand prompts".into()).into())
     }
 
     /// [`Self::generate_request`], with the caption Magic Prompt wrote for each picture.

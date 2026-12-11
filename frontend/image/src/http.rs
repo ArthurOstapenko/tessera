@@ -211,6 +211,16 @@ fn check_fields(
         let message = format!("The model `{model}` does not exist.");
         return Err(error(404, message, Some("model"), Some("model_not_found")));
     }
+    if served.strict {
+        for name in ["quality", "input_fidelity", "output_compression", "style"] {
+            if extra
+                .get(name)
+                .is_some_and(|v| !v.is_null() && !(name == "quality" && v == "auto"))
+            {
+                return Err(bad(format!("{name} is not available on this model"), name));
+            }
+        }
+    }
     take_ignored(&mut extra).map_err(|(message, key)| bad(message, &key))?;
     let unknown: Vec<&str> = extra.keys().map(String::as_str).collect();
     match (unknown.first(), served.strict) {
@@ -242,10 +252,8 @@ struct JsonGeneration {
 /// Handles `POST /v1/images/generations` for rectangle painters.
 pub fn generations(paint: &dyn GenerateImage, body: &[u8], served: &Served) -> Response {
     let parsed = parse_generation(body, paint.sizes());
-    match parsed
-        .and_then(|(r, model, extra)| check_fields(model.as_deref(), extra, served).map(|()| r))
-    {
-        Ok(req) => answer(paint, &req, served),
+    match parsed {
+        Ok(edit) => respond(paint, edit, served),
         Err(resp) => resp,
     }
 }
@@ -282,6 +290,9 @@ fn count(n: Option<usize>, format: Option<&str>) -> Result<usize, Response> {
 /// Ideogram sampler and pipeline fields, past OpenAI's.
 #[derive(Deserialize)]
 struct Knobs {
+    times: Option<Vec<f32>>,
+    exact_grid: Option<bool>,
+    mask_mode: Option<tessera_tasks::api::MaskMode>,
     magic_prompt: Option<bool>,
     snapback: Option<bool>,
     steps: Option<usize>,
@@ -305,6 +316,9 @@ impl Knobs {
             return Err(bad(format!("`{name}` must be a finite number"), name));
         }
         Ok(ImageRequest {
+            times: self.times,
+            exact_grid: self.exact_grid.unwrap_or(false),
+            mask_mode: self.mask_mode.unwrap_or_default(),
             magic_prompt: self.magic_prompt,
             snapback: self.snapback,
             steps: self.steps,
@@ -316,6 +330,32 @@ impl Knobs {
             verify_caption: self.verify_caption,
             ..req
         })
+    }
+}
+
+fn respond(
+    paint: &dyn GenerateImage,
+    (mut req, model, mut extra): Edit,
+    served: &Served,
+) -> Response {
+    let expand = match extra.shift_remove("expand_only") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(v)) => v,
+        _ => return bad("expected a boolean", "expand_only"),
+    };
+    if let Err(resp) = check_fields(model.as_deref(), extra, served) {
+        return resp;
+    }
+    if !expand {
+        return answer(paint, &req, served);
+    }
+    if req.magic_prompt == Some(false) || req.n != 1 {
+        return bad("expand_only requires Magic Prompt and n=1", "expand_only");
+    }
+    req.magic_prompt = Some(true);
+    match paint.expand(&req) {
+        Ok(data) => Response::json(200, &json!({"created":served.created,"data":data})),
+        Err(e) => failure(&e),
     }
 }
 
@@ -353,10 +393,8 @@ pub fn edits(paint: &dyn GenerateImage, req: &Request, served: &Served) -> Respo
     } else {
         parse_json_edit(&req.body, paint.sizes(), paint.supports_rect())
     };
-    match parsed
-        .and_then(|(r, model, extra)| check_fields(model.as_deref(), extra, served).map(|()| r))
-    {
-        Ok(req) => answer(paint, &req, served),
+    match parsed {
+        Ok(edit) => respond(paint, edit, served),
         Err(resp) => resp,
     }
 }
@@ -364,6 +402,10 @@ pub fn edits(paint: &dyn GenerateImage, req: &Request, served: &Served) -> Respo
 /// One images response entry, with any Magic Prompt rewrite.
 pub fn picture(painted: &Painted) -> Value {
     let mut item = json!({"b64_json": base64(&png::encode(&painted.image))});
+    if let Some(info) = &painted.render {
+        item["seed"] = json!(info.seed);
+        item["render"] = json!(info);
+    }
     if let Some(caption) = &painted.caption {
         item["revised_prompt"] = json!(caption);
     }
@@ -398,6 +440,9 @@ fn parse_multipart_edit(
     let mut guidance = None;
     let mut negative_prompt = None;
     let mut verify_caption = None;
+    let mut times = None;
+    let mut exact_grid = false;
+    let mut mask_mode = Default::default();
 
     for part in parts {
         let text = || {
@@ -420,6 +465,23 @@ fn parse_multipart_edit(
                 if !part.data.is_empty() {
                     change_reference = Some(part.data.to_vec());
                 }
+            }
+            "times" => {
+                times = Some(
+                    serde_json::from_str(text()?)
+                        .map_err(|_| bad("expected a list of times", "times"))?,
+                )
+            }
+            "mask_mode" => {
+                mask_mode = serde_json::from_value(Value::from(text()?))
+                    .map_err(|_| bad("expected auto, luma or strict", "mask_mode"))?
+            }
+            "exact_grid" => exact_grid = parse_bool_field(text()?, "exact_grid")?,
+            "expand_only" => {
+                extra.insert(
+                    part.name.into(),
+                    Value::Bool(parse_bool_field(text()?, "expand_only")?),
+                );
             }
             "prompt" => prompt = Some(text()?.to_string()),
             "size" => size_str = Some(text()?.to_string()),
@@ -484,6 +546,9 @@ fn parse_multipart_edit(
         negative_prompt,
         verify_caption,
         batch: Vec::new(),
+        times,
+        mask_mode,
+        exact_grid,
     };
     Ok((req, model, extra))
 }

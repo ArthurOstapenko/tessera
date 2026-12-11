@@ -8,7 +8,7 @@ use tessera_tasks::vision::RgbImage;
 use tessera_tokenize::hf::Hf;
 
 /// Words become `a`. Three added tokens stay whole.
-const TOKENIZER: &str = r#"{"added_tokens": [
+pub(super) const TOKENIZER: &str = r#"{"added_tokens": [
   {"id": 1, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
   {"id": 2, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
   {"id": 3, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false}],
@@ -59,16 +59,13 @@ fn photos(count: usize) -> Vec<Vec<u8>> {
 /// Each case gets a 400 whose message says why.
 #[test]
 fn refuses_before_queueing() {
-    let cases: [(&str, Change); 10] = [
+    let cases: [(&str, Change); 9] = [
         ("make 20 images", |r| {
             (r.n, r.batch) = (10, vec![("b".into(), vec![])])
         }),
         ("steps` must be", |r| r.steps = Some(101)),
         ("steps` must be", |r| r.steps = Some(0)),
         ("takes 17 images", |r| r.references = photos(17)),
-        ("takes 17 images", |r| {
-            (r.mask, r.references) = (photos(1).pop(), photos(16))
-        }),
         ("32001 characters", |r| r.prompt = "x".repeat(32_001)),
         ("token `<|im_end|>`", |r| r.prompt = "a<|im_end|>b".into()),
         ("tokens, above the 2048", |r| {
@@ -105,7 +102,7 @@ fn refuses_before_queueing() {
 fn big_photo_edits() {
     let photo = Some(png_claiming(4032, 3024));
     let edit = ImageRequest {
-        references: vec![photo.clone().unwrap()],
+        references: vec![photo.clone().unwrap(), png_claiming(1024, 768)],
         mask: photo,
         ..cat()
     };
@@ -118,7 +115,7 @@ fn big_photo_edits() {
             height,
             pixels,
         };
-        piece.keep(&Arc::new(im), Some(plan.out()), &plan);
+        piece.keep(&Arc::new(im), Some(plan.out()), &plan, 0);
     }
     let vae: Vec<_> = piece.refs.iter().map(|r| (r.width, r.height)).collect();
     assert_eq!(vae, [(1152, 864), (320, 256)]);
@@ -165,12 +162,8 @@ fn native_reference_budget() {
     );
     assert!(model_plan(&req, &capped, false).is_ok());
     req.guidance = Some(1.0);
-    assert!(
-        model_plan(&req, &rules, true)
-            .unwrap()
-            .negative_ids
-            .is_none()
-    );
+    let single = model_plan(&req, &rules, true).unwrap();
+    assert!(single.negative_ids.is_none());
 }
 
 #[test]
@@ -183,4 +176,48 @@ fn caption_writer_picks_status() {
         assert!(err.to_string().contains("prompt[1]"), "{err}");
         assert_eq!(error_status(&err), status);
     }
+}
+
+#[test]
+fn grid_and_work() {
+    let mut r = rules();
+    let mut req = ImageRequest {
+        references: vec![png_claiming(1025, 1024)],
+        exact_grid: true,
+        ..cat()
+    };
+    let p = check(&req, &r).unwrap();
+    assert_eq!(p.size, (1024, 1024));
+    assert!(!p.fitted);
+    r.max_img = 512 * 512 / 256;
+    assert!(check(&req, &r).is_err());
+    req.references = vec![png_claiming(1055, 256)];
+    assert_eq!(check(&req, &r).unwrap().size, (1024, 256));
+    req.references = photos(16);
+    req.mask = photos(1).pop();
+    let short = check(&req, &r).unwrap();
+    req.prompt = "a ".repeat(1200);
+    assert!(check(&req, &r).unwrap().units > short.units);
+    req.guidance = Some(0.0);
+    let bare = check(&req, &r).unwrap();
+    req.negative_prompt = Some(req.prompt.clone());
+    assert!(check(&req, &r).unwrap().units > bare.units);
+}
+
+#[test]
+fn sampler_boundaries() {
+    let mut req = ImageRequest {
+        mu: Some(1e308),
+        alpha: Some(1e308),
+        ..cat()
+    };
+    assert!(check(&req, &rules()).is_err());
+    req = cat();
+    for times in [vec![0.], vec![0., f32::NAN], vec![1., 0.], vec![0., 1.1]] {
+        req.times = Some(times);
+        assert!(check(&req, &rules()).is_err());
+    }
+    req.times = Some(vec![0., 0.3, 1.]);
+    let p = check(&req, &rules()).unwrap();
+    assert_eq!((p.steps, p.sched.at(1, p.steps)), (2, 0.3));
 }
