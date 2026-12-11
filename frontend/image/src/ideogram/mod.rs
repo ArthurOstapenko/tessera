@@ -1,5 +1,6 @@
 //! Ideogram 4.6 pipeline, Magic Prompt, verifier, and safety hooks.
 
+pub(crate) mod intake;
 pub(crate) mod latent_norm;
 pub(crate) mod magic;
 #[cfg(test)]
@@ -8,6 +9,9 @@ mod overlap;
 #[cfg(test)]
 mod overlap_test;
 pub mod pipeline;
+pub(crate) mod request;
+#[cfg(test)]
+mod request_test;
 pub(crate) mod safety;
 #[cfg(test)]
 mod safety_test;

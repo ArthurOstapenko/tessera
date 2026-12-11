@@ -1,0 +1,272 @@
+//! Image request checks, from fields and image headers.
+
+use crate::ideogram::pipeline::IdeogramOptions;
+use crate::ideogram::schedule::{
+    LogitNormalSchedule, MAX_TEXT_TOKENS, PIXELS_PER_OUTPUT_TOKEN, check_references, resolve_sizes,
+};
+use crate::ideogram::verifier::CaptionVerifier;
+use std::sync::Arc;
+use tessera_tasks::Error;
+use tessera_tasks::api::{ImageRequest, InvalidRequest};
+use tessera_tasks::vision::image_size;
+use tessera_tokenize::hf::Hf;
+
+/// Images one request makes: OpenAI's most for `n`.
+pub(crate) const MOST_IMAGES: usize = 10;
+/// Images one prompt reads, as OpenAI edits allow.
+const MOST_REFERENCES: usize = 16;
+/// Characters in one prompt, as OpenAI image prompts allow.
+const MOST_PROMPT_CHARS: usize = 32_000;
+/// Sampling steps one request may ask for.
+pub(crate) const MOST_STEPS: usize = 100;
+
+/// Server settings for request checks, fixed when the pipeline opens.
+#[derive(Clone)]
+pub(crate) struct Rules {
+    pub(crate) opts: IdeogramOptions,
+    /// Output image tokens the transformer plans for.
+    pub(crate) max_img: usize,
+    /// Magic Prompt runs by default, or `Err` says why never.
+    pub(crate) magic: Result<(), &'static str>,
+    pub(crate) tokenizer: Arc<Hf>,
+    specials: Vec<String>,
+}
+
+impl Rules {
+    pub(crate) fn new(
+        opts: IdeogramOptions,
+        max_img: usize,
+        magic: Result<(), &'static str>,
+        tokenizer: Arc<Hf>,
+    ) -> Self {
+        let specials = tokenizer.specials();
+        Self {
+            opts,
+            max_img,
+            magic,
+            tokenizer,
+            specials,
+        }
+    }
+}
+
+/// A checked request: sizes and settings, before any decode.
+#[derive(Clone, Debug)]
+pub(crate) struct Plan {
+    /// The size the model generates.
+    pub(crate) size: (usize, usize),
+    /// The size outputs are resized to, when not `size`.
+    pub(crate) exact_out: Option<(usize, usize)>,
+    /// For each prompt, whether snapback restores its first reference.
+    pub(crate) restores: Vec<bool>,
+    pub(crate) steps: usize,
+    pub(crate) sched: LogitNormalSchedule,
+    pub(crate) guidance: f32,
+    pub(crate) use_magic: bool,
+    pub(crate) verify: bool,
+}
+
+impl Plan {
+    /// The size of every output image.
+    pub(crate) fn out(&self) -> (usize, usize) {
+        self.exact_out.unwrap_or(self.size)
+    }
+}
+
+/// Each prompt of `req` with its encoded references.
+pub(crate) fn prompts(req: &ImageRequest) -> Vec<(&str, &[Vec<u8>])> {
+    let first = (req.prompt.as_str(), req.references.as_slice());
+    let rest = (req.batch.iter()).map(|(p, refs)| (p.as_str(), refs.as_slice()));
+    std::iter::once(first).chain(rest).collect()
+}
+
+fn invalid(message: String) -> Error {
+    InvalidRequest(message).into()
+}
+
+/// The DiT text ids of one caption, as `_tokenize` builds.
+pub(crate) fn prompt_ids(tokenizer: &Hf, prompt: &str, has_refs: bool) -> Result<Vec<u32>, Error> {
+    let mut text = format!("<|im_start|>user\n{prompt}<|im_end|>\n");
+    if !has_refs {
+        text.push_str("<|im_start|>assistant\n");
+    }
+    tokenizer.encode_special(&text)
+}
+
+/// How messages name prompt `k` of `count`.
+fn named(k: usize, count: usize) -> String {
+    match count {
+        1 => "the prompt".into(),
+        _ => format!("prompt[{k}]"),
+    }
+}
+
+/// `ids`, unless longer than the model reads.
+fn within(ids: Vec<u32>, at: &str, magic: bool) -> Result<Vec<u32>, Error> {
+    if ids.len() <= MAX_TEXT_TOKENS {
+        return Ok(ids);
+    }
+    let over = format!(
+        "{} tokens, above the {MAX_TEXT_TOKENS} the model reads",
+        ids.len()
+    );
+    match magic {
+        false => Err(invalid(format!("{at} has {over}"))),
+        true => Err(format!("Magic Prompt wrote {at} with {over}").into()),
+    }
+}
+
+/// Caption ids, checked before painting. Items: `(text, refs, magic)`.
+pub(crate) fn caption_ids(
+    tokenizer: &Hf,
+    captions: &[(&str, bool, bool)],
+) -> Result<Vec<Vec<u32>>, Error> {
+    let mut all = Vec::with_capacity(captions.len());
+    for (k, &(caption, has_refs, magic)) in captions.iter().enumerate() {
+        let ids = prompt_ids(tokenizer, caption, has_refs)?;
+        all.push(within(ids, &named(k, captions.len()), magic)?);
+    }
+    Ok(all)
+}
+
+/// Checks one raw prompt: length, control tokens, JSON caption.
+fn check_prompt(
+    rules: &Rules,
+    at: &str,
+    prompt: &str,
+    (refs, magic, verify): (bool, bool, bool),
+) -> Result<(), Error> {
+    let chars = prompt.chars().count();
+    if chars > MOST_PROMPT_CHARS {
+        return Err(invalid(format!(
+            "{at} has {chars} characters, above {MOST_PROMPT_CHARS}"
+        )));
+    }
+    if let Some(token) = (rules.specials.iter()).find(|t| prompt.contains(t.as_str())) {
+        return Err(invalid(format!("{at} holds the control token `{token}`")));
+    }
+    if magic {
+        return Ok(());
+    }
+    within(prompt_ids(&rules.tokenizer, prompt, refs)?, at, false)?;
+    let strict = verify && prompt.trim_start().starts_with('{');
+    let issues = match strict {
+        true => CaptionVerifier.verify_raw(prompt),
+        false => Vec::new(),
+    };
+    match issues.is_empty() {
+        true => Ok(()),
+        false => Err(invalid(format!(
+            "caption verifier flagged {at}:\n{}",
+            issues.join("\n")
+        ))),
+    }
+}
+
+/// Sampler settings: the request's, else the server's.
+fn sampler(req: &ImageRequest, o: &IdeogramOptions, size: (usize, usize)) -> Result<Plan, Error> {
+    let steps = req.steps.unwrap_or(o.steps);
+    if steps == 0 || req.steps.is_some_and(|s| s > MOST_STEPS) {
+        return Err(invalid(format!("`steps` must be 1 to {MOST_STEPS}")));
+    }
+    let mu = req.mu.unwrap_or(o.mu);
+    let std = req.std.unwrap_or(o.std);
+    let alpha = req.alpha.unwrap_or(o.alpha);
+    if !mu.is_finite() || !alpha.is_finite() || !std.is_finite() || std <= 0.0 {
+        return Err(invalid(format!(
+            "schedule needs finite mu and alpha and std > 0, got mu={mu} std={std} alpha={alpha}"
+        )));
+    }
+    let guidance = req.guidance.unwrap_or(o.guidance);
+    if !guidance.is_finite() || guidance < 0.0 {
+        return Err(invalid(format!(
+            "guidance must be finite and >= 0, got {guidance}"
+        )));
+    }
+    Ok(Plan {
+        size,
+        exact_out: None,
+        restores: Vec::new(),
+        steps,
+        sched: LogitNormalSchedule::for_resolution(size.1, size.0, mu, std, alpha),
+        guidance,
+        use_magic: false,
+        verify: req.verify_caption.unwrap_or(o.verify_caption),
+    })
+}
+
+/// Checks `req` from fields and image headers, without decoding.
+pub(crate) fn check(req: &ImageRequest, rules: &Rules) -> Result<Plan, Error> {
+    let all = prompts(req);
+    let n = req.n.max(1);
+    let total = n.saturating_mul(all.len());
+    if total > MOST_IMAGES {
+        let count = all.len();
+        return Err(invalid(format!(
+            "{count} prompts at `n` {n} make {total} images, above {MOST_IMAGES}"
+        )));
+    }
+    let use_magic = match (req.magic_prompt, rules.magic) {
+        (Some(false), _) | (None, Err(_)) => false,
+        (_, Ok(())) => true,
+        (Some(true), Err(why)) => return Err(invalid(why.into())),
+    };
+    let verify = req.verify_caption.unwrap_or(rules.opts.verify_caption);
+    let marks = usize::from(req.mask.is_some()) + usize::from(req.change_reference.is_some());
+    let mut firsts = Vec::with_capacity(all.len());
+    for (k, &(prompt, refs)) in all.iter().enumerate() {
+        let at = named(k, all.len());
+        check_prompt(rules, &at, prompt, (!refs.is_empty(), use_magic, verify))?;
+        let images = refs.len() + if k == 0 { marks } else { 0 };
+        if images > MOST_REFERENCES {
+            return Err(invalid(format!(
+                "{at} takes {images} images, above {MOST_REFERENCES}"
+            )));
+        }
+        let mut sizes = Vec::with_capacity(refs.len());
+        for (i, bytes) in refs.iter().enumerate() {
+            let size = image_size(bytes);
+            sizes.push(size.map_err(|e| invalid(format!("reference image {i}: {e}")))?);
+        }
+        check_references(&sizes).map_err(|e| invalid(e.to_string()))?;
+        firsts.push(sizes.first().copied());
+    }
+    for (name, bytes) in [
+        ("mask", &req.mask),
+        ("change_reference", &req.change_reference),
+    ] {
+        if let Some(bytes) = bytes {
+            image_size(bytes).map_err(|e| invalid(format!("{name}: {e}")))?;
+        }
+    }
+    let o = &rules.opts;
+    let default = o.largest.min(1024);
+    let most = rules.max_img * PIXELS_PER_OUTPUT_TOKEN * PIXELS_PER_OUTPUT_TOKEN;
+    let ((w, h), exact_out) = resolve_sizes(req.size, &firsts, (default, default), most)
+        .map_err(|e| invalid(e.to_string()))?;
+    let rows = (w / PIXELS_PER_OUTPUT_TOKEN) * (h / PIXELS_PER_OUTPUT_TOKEN);
+    if rows > rules.max_img {
+        return Err(invalid(format!(
+            "{w}x{h} needs {rows} image tokens, above the {} this server plans for (raise --image-size)",
+            rules.max_img
+        )));
+    }
+    let mut plan = sampler(req, o, (w, h))?;
+    plan.exact_out = exact_out;
+    plan.use_magic = use_magic;
+    let snapback = req.snapback.unwrap_or(o.snapback);
+    let out = plan.out();
+    let restores =
+        |f: &Option<(usize, usize)>| snapback && f.is_some_and(|f| req.size.is_none() || f == out);
+    plan.restores = firsts.iter().map(restores).collect();
+    if marks > 0 && all.len() > 1 {
+        return Err(invalid("mask and change_reference take one prompt".into()));
+    }
+    if marks > 0 && !plan.restores[0] {
+        return Err(invalid(
+            "mask and change_reference need snapback on and the output at the first reference image size"
+                .into(),
+        ));
+    }
+    Ok(plan)
+}

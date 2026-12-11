@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 use tessera_engine::{DType, Tensor};
 
-pub use decode::{decode_image, load_image};
+pub use decode::{decode_image, image_size, load_image};
 
 pub(crate) const PATCH: usize = 16;
 pub(crate) const MERGE: usize = 2;

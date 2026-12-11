@@ -190,6 +190,12 @@ impl Hf {
         added.into_iter().map(|(_, t)| t.content).collect()
     }
 
+    /// The text of every special added token.
+    pub fn specials(&self) -> Vec<String> {
+        let added = self.0.get_added_tokens_decoder().into_values();
+        added.filter(|t| t.special).map(|t| t.content).collect()
+    }
+
     /// The id of one token, such as `<|endoftext|>`.
     pub fn id(&self, token: &str) -> Option<u32> {
         self.0.token_to_id(token)

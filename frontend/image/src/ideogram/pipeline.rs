@@ -1,23 +1,22 @@
 //! End-to-end Ideogram 4.6 dev text-to-image and image-to-image pipeline.
 
-use crate::ideogram::magic::mode::{LORA_SUBFOLDER, has_adapter, open_engine};
+use crate::ideogram::intake::{Finish, Piece, reference};
+use crate::ideogram::magic::mode::{has_adapter, open_engine};
 use crate::ideogram::magic::{Expansion, MagicEngine, lowest_terms_aspect};
 use crate::ideogram::overlap::pipelined;
-use crate::ideogram::safety::{HiveKeys, screen_image, screen_prompt};
+use crate::ideogram::request::{Plan, Rules, caption_ids, check, prompt_ids, prompts};
+use crate::ideogram::safety::{HiveKeys, screen_prompt};
 use crate::ideogram::schedule::{
     AE_SCALE_FACTOR, LogitNormalSchedule, MAX_REF_TOKENS, MAX_TEXT_TOKENS, PIXELS_PER_OUTPUT_TOKEN,
-    QWEN3_VL_TAPS, TURBO_ALPHA, TURBO_MU, TURBO_STD, TURBO_STEPS, check_references, plan_tokens,
-    resolve_sizes, snap_reference_size,
+    QWEN3_VL_TAPS, TURBO_ALPHA, TURBO_MU, TURBO_STD, TURBO_STEPS, plan_tokens,
 };
 use crate::ideogram::step::{
-    StepConds, compute_adaln_mods, decode_gray_mask, pack_step_meta, project_cond,
-    rgb_image_to_rgba, run_step,
+    StepConds, compute_adaln_mods, pack_step_meta, project_cond, run_step,
 };
 use crate::ideogram::vae::{Lru, VaeDecoder, VaeEncoder};
 use crate::ideogram::verifier::CaptionVerifier;
-use crate::snapback::GrayMask;
-use crate::snapback::{SnapbackParams, diff_snapback};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tessera_bundle::Overrides;
 use tessera_bundle::family::ideogram46::transformer;
 use tessera_bundle::family::qwen3_vl::text_taps;
@@ -31,7 +30,7 @@ use tessera_tasks::api::{
 };
 use tessera_tasks::flow::{Hook, Scripted, Step};
 use tessera_tasks::klein::noise;
-use tessera_tasks::vision::{RgbImage, decode_image, resize_bicubic};
+use tessera_tasks::vision::RgbImage;
 use tessera_tasks::{Error, Worker};
 use tessera_tokenize::hf::Hf;
 
@@ -111,7 +110,7 @@ pub struct Ideogram46 {
     settings: Settings,
     overrides: Overrides,
     opts: IdeogramOptions,
-    tokenizer: Hf,
+    rules: Rules,
     verifier: CaptionVerifier,
     text_encoder: Option<Model>,
     cond_model: Option<Model>,
@@ -273,8 +272,8 @@ impl Ideogram46 {
         opts: IdeogramOptions,
         progress: &Progress,
     ) -> Result<Self, Error> {
-        let tokenizer = Hf::open(&dir.join("tokenizer/tokenizer.json"))?;
         let max_img = plan_tokens(opts.largest)?;
+        let tokenizer = Arc::new(Hf::open(&dir.join("tokenizer/tokenizer.json"))?);
         let max_cond = MAX_TEXT_TOKENS + MAX_REF_TOKENS;
 
         let platform = tessera_engine::sizer::platform(&settings);
@@ -308,12 +307,18 @@ impl Ideogram46 {
             .transpose()?
             .map(|s| Box::new(s) as Box<dyn Hook>);
 
+        let magic = match opts.magic_mode {
+            MagicMode::Off => Err("magic prompt is off on this server"),
+            MagicMode::Auto if !has_adapter(&dir) => Err("this server has no Magic Prompt adapter"),
+            _ => Ok(()),
+        };
+        let rules = Rules::new(opts.clone(), max_img, magic, tokenizer);
         let mut pipe = Self {
             dir,
             settings,
             overrides,
             opts,
-            tokenizer,
+            rules,
             verifier: CaptionVerifier,
             text_encoder: None,
             cond_model: None,
@@ -351,20 +356,7 @@ impl Ideogram46 {
     }
 
     pub fn tokenizer(&self) -> &Hf {
-        &self.tokenizer
-    }
-
-    fn tokenize_prompt(&self, prompt: &str, has_refs: bool) -> Result<Vec<u32>, Error> {
-        let mut text = format!("<|im_start|>user\n{prompt}<|im_end|>\n");
-        if !has_refs {
-            text.push_str("<|im_start|>assistant\n");
-        }
-        let ids = self.tokenizer.encode_special(&text)?;
-        if ids.len() > MAX_TEXT_TOKENS {
-            let msg = format!("prompt has {} tokens, above {MAX_TEXT_TOKENS}", ids.len());
-            return Err(InvalidRequest(msg).into());
-        }
-        Ok(ids)
+        &self.rules.tokenizer
     }
 
     fn encode_text_pair(
@@ -420,30 +412,20 @@ impl Ideogram46 {
         Ok((cond, uncond))
     }
 
-    fn encode_references(&mut self, refs: &[RgbImage]) -> Result<RefEncoded, Error> {
+    fn encode_references(&mut self, refs: &[Arc<RgbImage>]) -> Result<RefEncoded, Error> {
         if refs.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
         let mut all = Vec::new();
         let mut grids = Vec::with_capacity(refs.len());
-        for r in refs {
-            let (sw, sh) = snap_reference_size(r.width, r.height);
-            let snapped = if (sw, sh) == (r.width, r.height) {
-                r.clone()
-            } else {
-                RgbImage {
-                    width: sw,
-                    height: sh,
-                    pixels: resize_bicubic(&r.pixels, r.width, r.height, sw, sh),
-                }
-            };
-            let lat_h = sh / AE_SCALE_FACTOR;
-            let lat_w = sw / AE_SCALE_FACTOR;
+        for snapped in refs {
+            let lat_h = snapped.height / AE_SCALE_FACTOR;
+            let lat_w = snapped.width / AE_SCALE_FACTOR;
             let budget = self.vae_budget.saturating_sub(self.vae_decoders.bytes());
             let (dir, settings, overrides) = (&self.dir, &self.settings, &self.overrides);
             let open = || VaeEncoder::open(dir, [lat_h, lat_w], settings, overrides);
             let enc = self.vae_encoders.get((lat_h, lat_w), budget, open)?;
-            let (packed, gh, gw) = enc.encode(&snapped)?;
+            let (packed, gh, gw) = enc.encode(snapped)?;
             all.extend_from_slice(&packed);
             grids.push((gh, gw));
         }
@@ -451,116 +433,6 @@ impl Ideogram46 {
             self.vae_encoders.clear();
         }
         Ok((all, grids))
-    }
-
-    /// Whether a request without `magic_prompt` expands its prompt.
-    fn magic_by_default(&self) -> bool {
-        match &self.opts.magic_mode {
-            MagicMode::Off => false,
-            MagicMode::Local | MagicMode::Remote { .. } | MagicMode::Hosted { .. } => true,
-            MagicMode::Auto => has_adapter(&self.dir),
-        }
-    }
-
-    /// Checks a request before any model runs.
-    fn plan_request<'a>(&self, req: &'a ImageRequest) -> Result<Planned<'a>, Error> {
-        let invalid = |msg: String| -> Error { InvalidRequest(msg).into() };
-        let first = (req.prompt.as_str(), req.references.as_slice());
-        let rest = (req.batch.iter()).map(|(p, refs)| (p.as_str(), refs.as_slice()));
-        let mut pieces = Vec::with_capacity(1 + req.batch.len());
-        for (prompt, raw) in std::iter::once(first).chain(rest) {
-            let mut refs = Vec::with_capacity(raw.len());
-            for (i, b) in raw.iter().enumerate() {
-                let im =
-                    decode_image(b).map_err(|e| invalid(format!("reference image {i}: {e}")))?;
-                refs.push(im);
-            }
-            let restores = false;
-            pieces.push(Piece {
-                prompt,
-                raw,
-                refs,
-                restores,
-            });
-        }
-        let firsts: Vec<_> = (pieces.iter())
-            .map(|p| p.refs.first().map(|r| (r.width, r.height)))
-            .collect();
-        for piece in &pieces {
-            let sizes: Vec<_> = piece.refs.iter().map(|r| (r.width, r.height)).collect();
-            check_references(&sizes).map_err(|e| invalid(e.to_string()))?;
-        }
-        let default_side = self.opts.largest.min(1024);
-        let most = self.max_img * PIXELS_PER_OUTPUT_TOKEN * PIXELS_PER_OUTPUT_TOKEN;
-        let ((gen_w, gen_h), exact_out) =
-            resolve_sizes(req.size, &firsts, (default_side, default_side), most)
-                .map_err(|e| invalid(e.to_string()))?;
-        let img_rows = (gen_h / PIXELS_PER_OUTPUT_TOKEN) * (gen_w / PIXELS_PER_OUTPUT_TOKEN);
-        if img_rows > self.max_img {
-            return Err(invalid(format!(
-                "{gen_w}x{gen_h} needs {img_rows} image tokens, above the {} this server plans for (raise --image-size)",
-                self.max_img
-            )));
-        }
-        let steps = req.steps.unwrap_or(self.opts.steps);
-        if steps == 0 {
-            return Err(invalid("steps must be at least 1".into()));
-        }
-        let mu = req.mu.unwrap_or(self.opts.mu);
-        let std = req.std.unwrap_or(self.opts.std);
-        let alpha = req.alpha.unwrap_or(self.opts.alpha);
-        if !mu.is_finite() || !alpha.is_finite() || !std.is_finite() || std <= 0.0 {
-            return Err(invalid(format!(
-                "schedule needs finite mu and alpha and std > 0, got mu={mu} std={std} alpha={alpha}"
-            )));
-        }
-        let guidance = req.guidance.unwrap_or(self.opts.guidance);
-        if !guidance.is_finite() || guidance < 0.0 {
-            return Err(invalid(format!(
-                "guidance must be finite and >= 0, got {guidance}"
-            )));
-        }
-        let use_magic = req.magic_prompt.unwrap_or_else(|| self.magic_by_default());
-        if use_magic && !self.magic_by_default() {
-            return Err(invalid(match self.opts.magic_mode {
-                MagicMode::Off => "magic prompt is off on this server".into(),
-                _ => format!("no {LORA_SUBFOLDER} adapter under {}", self.dir.display()),
-            }));
-        }
-        let snapback = req.snapback.unwrap_or(self.opts.snapback);
-        let out_size = exact_out.unwrap_or((gen_w, gen_h));
-        for piece in &mut pieces {
-            let first = piece.refs.first().map(|r| (r.width, r.height));
-            // An output sized from the references restores them.
-            piece.restores = snapback && first.is_some_and(|f| req.size.is_none() || f == out_size);
-        }
-        let mask = req.mask.as_deref().map(decode_gray_mask).transpose()?;
-        let change_ref = req
-            .change_reference
-            .as_deref()
-            .map(|b| decode_image(b).map_err(|e| invalid(format!("change_reference: {e}"))))
-            .transpose()?;
-        if (mask.is_some() || change_ref.is_some()) && pieces.len() > 1 {
-            return Err(invalid("mask and change_reference take one prompt".into()));
-        }
-        if (mask.is_some() || change_ref.is_some()) && !pieces[0].restores {
-            return Err(invalid(
-                "mask and change_reference need snapback on and the output at the first reference image size"
-                    .into(),
-            ));
-        }
-        Ok(Planned {
-            pieces,
-            size: (gen_w, gen_h),
-            exact_out,
-            steps,
-            sched: LogitNormalSchedule::for_resolution(gen_h, gen_w, mu, std, alpha),
-            guidance,
-            use_magic,
-            verify: req.verify_caption.unwrap_or(self.opts.verify_caption),
-            mask,
-            change_ref,
-        })
     }
 
     /// Loads the Magic Prompt engine on first use.
@@ -575,8 +447,9 @@ impl Ideogram46 {
     /// The Magic Prompt rewrite of one prompt, if planned.
     fn expand(
         &mut self,
-        plan: &Planned,
-        piece: &Piece,
+        plan: &Plan,
+        (prompt, raw): (&str, &[Vec<u8>]),
+        refs: &[RgbImage],
         seed: u32,
     ) -> Result<Option<Expansion>, Error> {
         if !plan.use_magic {
@@ -585,19 +458,14 @@ impl Ideogram46 {
         let ar = lowest_terms_aspect(plan.size.0, plan.size.1)?;
         let seed = Some(u64::from(seed));
         let engine = self.magic_engine()?;
-        Ok(Some(engine.expand(
-            piece.prompt,
-            &ar,
-            piece.raw,
-            &piece.refs,
-            seed,
-        )?))
+        Ok(Some(engine.expand(prompt, &ar, raw, refs, seed)?))
     }
 
-    /// Runs each JSON caption through the verifier, as `_verify_prompts` does.
-    fn verify_captions(&self, captions: &[&str], strict: bool) -> Result<(), Error> {
+    /// Verifies JSON captions, each with whether Magic Prompt wrote it.
+    fn verify_captions(&self, captions: &[(&str, bool)], strict: bool) -> Result<(), Error> {
         let mut messages = Vec::new();
-        for (i, caption) in captions.iter().enumerate() {
+        let mut client = false;
+        for (i, &(caption, magic)) in captions.iter().enumerate() {
             if !caption.trim_start().starts_with('{') {
                 continue;
             }
@@ -605,45 +473,67 @@ impl Ideogram46 {
             if !issues.is_empty() {
                 let issues = issues.join("\n");
                 messages.push(format!("caption verifier flagged prompt[{i}]:\n{issues}"));
+                client |= !magic;
             }
         }
         if messages.is_empty() {
             return Ok(());
         }
         let text = messages.join("\n");
-        if strict {
-            return Err(InvalidRequest(text).into());
-        }
-        Progress::default().note(&text);
-        Ok(())
-    }
-
-    /// Generates `req.n` images for each prompt of `req`.
-    pub fn run_request(&mut self, req: &ImageRequest) -> Result<Vec<Painted>, Error> {
-        let plan = self.plan_request(req)?;
-        for piece in &plan.pieces {
-            screen_prompt(&self.opts.hive, piece.prompt)?;
-            for (i, r) in piece.refs.iter().enumerate() {
-                screen_image(&self.opts.hive, &format!("reference image {i}"), r)?;
+        match (strict, client) {
+            (true, true) => Err(InvalidRequest(text).into()),
+            (true, false) => Err(format!("Magic Prompt wrote an invalid caption: {text}").into()),
+            (false, _) => {
+                Progress::default().note(&text);
+                Ok(())
             }
         }
-        let mut expansions = Vec::with_capacity(plan.pieces.len());
-        for piece in &plan.pieces {
-            expansions.push(self.expand(&plan, piece, req.seed)?);
+    }
+
+    /// Makes `req.n` images for each prompt, as `plan` checked.
+    fn run_request(&mut self, req: &ImageRequest, plan: &Plan) -> Result<Vec<Painted>, Error> {
+        let all = prompts(req);
+        let hive = self.opts.hive.clone();
+        for (prompt, _) in &all {
+            screen_prompt(&hive, prompt)?;
+        }
+        let finish = Finish::new(req, plan, &hive)?;
+        let mut pieces = Vec::with_capacity(all.len());
+        let mut expansions = Vec::with_capacity(all.len());
+        for (k, &(prompt, raw)) in all.iter().enumerate() {
+            let restore = plan.restores[k].then(|| plan.out());
+            let mut piece = Piece::new(prompt);
+            // Magic Prompt reads a prompt's full references together.
+            let mut full = Vec::new();
+            for (i, bytes) in raw.iter().enumerate() {
+                let im = reference(i, bytes, &hive)?;
+                match plan.use_magic {
+                    true => full.push(im),
+                    false => piece.keep(im, restore),
+                }
+            }
+            expansions.push(self.expand(plan, (prompt, raw), &full, req.seed)?);
+            for im in full {
+                piece.keep(im, restore);
+            }
+            pieces.push(piece);
         }
         if self.offload {
             self.magic = None;
         }
-        let mut captions = Vec::with_capacity(plan.pieces.len());
-        for (piece, exp) in plan.pieces.iter().zip(&expansions) {
-            captions.push(exp.as_ref().map_or(piece.prompt, |e| e.caption.as_str()));
+        let mut captions = Vec::with_capacity(pieces.len());
+        for (piece, exp) in pieces.iter().zip(&expansions) {
+            let caption = exp.as_ref().map_or(piece.prompt, |e| e.caption.as_str());
+            captions.push((caption, !piece.refs.is_empty(), exp.is_some()));
         }
-        self.verify_captions(&captions, plan.verify)?;
+        let written: Vec<_> = captions.iter().map(|&(c, _, magic)| (c, magic)).collect();
+        self.verify_captions(&written, plan.verify)?;
+        let ids = caption_ids(&self.rules.tokenizer, &captions)?;
         let n = req.n.max(1);
-        let mut painted = Vec::with_capacity(n * plan.pieces.len());
-        for (k, (piece, exp)) in plan.pieces.iter().zip(&expansions).enumerate() {
+        let mut painted = Vec::with_capacity(n * pieces.len());
+        for (k, (piece, exp)) in pieces.iter().zip(&expansions).enumerate() {
             let seed = u64::from(req.seed).wrapping_add((k * n) as u64);
-            for image in self.paint(&plan, piece, captions[k], seed, n)? {
+            for image in self.paint(plan, piece, &ids[k], (seed, n), &finish)? {
                 painted.push(Painted {
                     image,
                     caption: exp.as_ref().map(|e| e.caption.clone()),
@@ -657,25 +547,23 @@ impl Ideogram46 {
     /// Samples `n` images for one prompt, from noise seeds `seed..`.
     fn paint(
         &mut self,
-        plan: &Planned,
+        plan: &Plan,
         piece: &Piece,
-        caption: &str,
-        seed: u64,
-        n: usize,
+        token_ids: &[u32],
+        (seed, n): (u64, usize),
+        finish: &Finish,
     ) -> Result<Vec<Image>, Error> {
         let (gen_w, gen_h) = plan.size;
         let grid_h = gen_h / PIXELS_PER_OUTPUT_TOKEN;
         let grid_w = gen_w / PIXELS_PER_OUTPUT_TOKEN;
         let has_refs = !piece.refs.is_empty();
-        let token_ids = self.tokenize_prompt(caption, has_refs)?;
         let num_text = token_ids.len();
         let use_cfg = (plan.guidance - 1.0).abs() > 1e-6;
         let empty_ids = match use_cfg {
-            true => Some(self.tokenize_prompt("", has_refs)?),
+            true => Some(prompt_ids(&self.rules.tokenizer, "", has_refs)?),
             false => None,
         };
-        let (llm_features, uncond_feat) =
-            self.encode_text_pair(&token_ids, empty_ids.as_deref())?;
+        let (llm_features, uncond_feat) = self.encode_text_pair(token_ids, empty_ids.as_deref())?;
         let uncond_llm = empty_ids.zip(uncond_feat).map(|(ids, f)| (ids.len(), f));
         let (ref_latents, ref_grids) = self.encode_references(&piece.refs)?;
         let num_ref: usize = ref_grids.iter().map(|&(h, w)| h * w).sum();
@@ -719,8 +607,7 @@ impl Ideogram46 {
             grid: (grid_h, grid_w),
         };
         let mut mods = Mods::default();
-        let hive = self.opts.hive.clone();
-        let finish = |rgb| plan.finish(piece, rgb, &hive);
+        let finish = |rgb| finish.finish(piece, rgb);
         let images = if self.offload {
             let mut latents = Vec::with_capacity(n);
             for sample_i in 0..n {
@@ -826,54 +713,6 @@ impl Ideogram46 {
     }
 }
 
-/// One prompt of a request, with its decoded references.
-struct Piece<'a> {
-    prompt: &'a str,
-    raw: &'a [Vec<u8>],
-    refs: Vec<RgbImage>,
-    /// Snapback restores the first reference's unchanged pixels.
-    restores: bool,
-}
-
-/// A checked request, resolved before any model runs.
-struct Planned<'a> {
-    pieces: Vec<Piece<'a>>,
-    size: (usize, usize),
-    exact_out: Option<(usize, usize)>,
-    steps: usize,
-    sched: LogitNormalSchedule,
-    guidance: f32,
-    use_magic: bool,
-    verify: bool,
-    mask: Option<GrayMask>,
-    change_ref: Option<RgbImage>,
-}
-
-impl Planned<'_> {
-    /// Resizes, restores and screens one decoded image of `piece`.
-    fn finish(&self, piece: &Piece, rgb: RgbImage, hive: &HiveKeys) -> Result<Image, Error> {
-        let mut rgb = rgb;
-        if let Some((ow, oh)) = self.exact_out {
-            rgb = RgbImage {
-                width: ow,
-                height: oh,
-                pixels: resize_bicubic(&rgb.pixels, rgb.width, rgb.height, ow, oh),
-            };
-        }
-        if piece.restores {
-            rgb = diff_snapback(
-                &rgb,
-                &piece.refs[0],
-                self.mask.as_ref(),
-                self.change_ref.as_ref(),
-                SnapbackParams::default(),
-            );
-        }
-        screen_image(hive, "output image", &rgb)?;
-        Ok(rgb_image_to_rgba(&rgb))
-    }
-}
-
 /// What every sample of one prompt shares while denoising.
 struct Denoise {
     cond: StepConds,
@@ -901,7 +740,11 @@ impl Default for Mods {
 }
 
 /// Handle to an [`Ideogram46`] worker thread.
-pub struct Ideogram46Worker(pub Worker<Ideogram46>);
+pub struct Ideogram46Worker {
+    worker: Worker<Ideogram46>,
+    /// Checks requests before they wait for the worker.
+    rules: Rules,
+}
 
 /// Spawns [`Ideogram46`] on a dedicated worker thread.
 pub fn spawn(
@@ -917,12 +760,13 @@ pub fn spawn(
         progress.note("ideogram-4.6 loaded");
         Ok(pipe)
     })?;
-    Ok(Ideogram46Worker(worker))
+    let rules = worker.run(|p| p.rules.clone())?;
+    Ok(Ideogram46Worker { worker, rules })
 }
 
 impl GenerateImage for Ideogram46Worker {
     fn sizes(&self) -> Sizes {
-        let largest = self.0.run(|p| p.opts.largest).unwrap_or(1024);
+        let largest = self.rules.opts.largest;
         Sizes {
             step: PIXELS_PER_OUTPUT_TOKEN,
             largest,
@@ -961,21 +805,18 @@ impl GenerateImage for Ideogram46Worker {
     }
 
     fn generate_painted(&self, req: &ImageRequest) -> Result<Vec<Painted>, Error> {
+        let plan = check(req, &self.rules)?;
         let req = req.clone();
-        self.0.run(move |p| p.run_request(&req))?
+        self.worker.run(move |p| p.run_request(&req, &plan))?
     }
 }
 
 impl Tokens for Ideogram46Worker {
     fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
-        let text = text.to_string();
-        self.0.run(move |p| p.tokenizer().encode_special(&text))?
+        self.rules.tokenizer.encode_special(text)
     }
 
     fn decode(&self, ids: &[u32]) -> String {
-        let ids = ids.to_vec();
-        self.0
-            .run(move |p| p.tokenizer().decode(&ids))
-            .unwrap_or_default()
+        self.rules.tokenizer.decode(ids)
     }
 }

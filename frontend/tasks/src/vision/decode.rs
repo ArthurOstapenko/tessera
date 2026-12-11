@@ -34,7 +34,7 @@ fn reader(bytes: &[u8], limits: Limits) -> Result<ImageReader<Cursor<&[u8]>>, Er
 }
 
 /// Width and height from the image header, without decoding pixels.
-pub(crate) fn image_size(bytes: &[u8]) -> Result<(usize, usize), Error> {
+pub fn image_size(bytes: &[u8]) -> Result<(usize, usize), Error> {
     let read = reader(bytes, limits(None))?.into_dimensions();
     let (w, h) = read.map_err(|e| format!("failed to read image: {e}"))?;
     let (w, h) = (w as usize, h as usize);
