@@ -15,8 +15,8 @@ use tessera_graph::DimName::{self, Context};
 use tessera_kv::Move;
 use tessera_lower::kernels::AllReduce;
 use tessera_lower::{
-    Arg, COMMIT, Extent, KeptInfo, Kernel, KernelRef, Launch as Call, Needs, Plan, Resident, Shape,
-    Slot, Source, Step,
+    Arg, COMMIT, Extent, KeptInfo, Kernel, KernelRef, Launch as Call, Loaded, Needs, Plan,
+    Resident, Shape, Slot, Source, Step,
 };
 use tessera_mem::DType;
 use tessera_run::{
@@ -431,6 +431,36 @@ fn assert_dirty(r: &mut dyn Run, slot: Slot, data: &tessera_mem::Tensor) {
         r.write(slot, data.view()),
         Err(RunError::Inconsistent)
     ));
+}
+
+#[test]
+fn zeroed_weight_holes() {
+    // Discrete arenas take one memset, unified ones fill holes.
+    for unified in [false, true] {
+        let (_g, ctx) = lock_ctx();
+        (ctx.state().unified, ctx.state().fill) = (unified, 0xAA);
+        let slot = Slot::floats(0, 4);
+        let mut plan = make_plan(
+            vec![64, 64],
+            vec![make_step(plain_kernel("hz", "hz_k", None), 1, 16)],
+        );
+        plan.weights = vec![Loaded {
+            weight: 0,
+            slot,
+            share: None,
+            part: None,
+            bytes: None,
+        }];
+        let mut runner = open_runner(plan, false);
+        runner.upload_weight(0, slot, &[0x11; 16]).unwrap();
+        let uploads = ctx.state().uploads;
+        runner.submit(0..1).unwrap();
+        assert_eq!(ctx.state().uploads, uploads, "unified={unified}");
+        let mut want = vec![0u8; 64];
+        want[..16].fill(0x11);
+        let got = runner.read(Slot::floats(0, 16)).unwrap();
+        assert_eq!(got.bytes(), want, "unified={unified}");
+    }
 }
 
 #[test]

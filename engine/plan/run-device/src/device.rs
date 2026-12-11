@@ -168,6 +168,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         ctx.bind_numa();
         let files = |dir: &PathBuf| Overrides::new(dir.clone(), D::BACKEND);
         let mut base = Base::new(settings.memory, &ctx.platform());
+        base.held.zero_lazily(ctx.unified());
         base.streams = settings.weight_streaming;
         base.stages = settings.weight_staging;
         if settings.memory == Memory::Device {

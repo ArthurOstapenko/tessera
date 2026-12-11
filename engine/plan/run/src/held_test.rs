@@ -272,6 +272,7 @@ fn zero_gaps_keeps_loads() {
         Ok(buf)
     };
     let mut held = Held::default();
+    held.zero_lazily(true);
     held.bind_sized(&plan, |_, _| None, &mut Vec::new(), dirty)
         .unwrap();
     // Whole, short, and after-launch loads keep their bytes.

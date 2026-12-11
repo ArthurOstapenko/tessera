@@ -7,9 +7,16 @@ use crate::Error;
 const ZEROS: usize = 1 << 20;
 
 impl Held {
+    /// When `on`, new weight arenas stay unzeroed until `zero_gaps`.
+    pub fn zero_lazily(&mut self, on: bool) {
+        self.lazy_zero = on;
+    }
+
     /// Tracks writes into the new weight arena at `at`.
     pub(super) fn track_fill(&mut self, at: usize, written: Vec<(usize, usize)>) {
-        self.filling.insert(at, written);
+        if self.lazy_zero {
+            self.filling.insert(at, written);
+        }
     }
 
     /// Notes `len` bytes written at `start` of buffer `at`.

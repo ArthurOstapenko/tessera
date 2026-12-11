@@ -100,6 +100,8 @@ pub struct Held {
     pub(crate) generation: u64,
     /// Spans written in new weight arenas, by `all` index.
     pub(crate) filling: HashMap<usize, Vec<(usize, usize)>>,
+    /// New weight arenas come unzeroed, so `zero_gaps` fills holes.
+    pub(crate) lazy_zero: bool,
     /// True once any weight bytes have been uploaded into `all`.
     weights_loaded: bool,
 }

@@ -52,6 +52,9 @@ pub struct MockState {
     pub downloads: usize,
     pub d2d_copies: usize,
     pub unified: bool,
+    /// The byte fresh allocations hold.
+    pub fill: u8,
+    pub uploads: usize,
     pub compiles: usize,
     pub captures: usize,
     pub replays: usize,
@@ -181,7 +184,7 @@ impl MockState {
         assert!(!self.grid_running, "alloc while grid ran");
         let ptr = self.next_ptr;
         self.next_ptr += (size.max(4096) as u64).next_multiple_of(4096) + 4096;
-        self.mem.insert(ptr, vec![0u8; size.max(1)]);
+        self.mem.insert(ptr, vec![self.fill; size.max(1)]);
         self.allocs += 1;
         self.events.push(format!("alloc:{ptr:#x}"));
         Ok(ptr)
@@ -441,7 +444,7 @@ impl Device for TinyDevice {
         self.state().free_buf(ptr);
     }
     fn pin(&self, size: usize) -> Result<(u64, u64), GpuError> {
-        let mut buf = vec![0u8; size.max(1)].into_boxed_slice();
+        let mut buf = vec![self.state().fill; size.max(1)].into_boxed_slice();
         let ptr = buf.as_mut_ptr() as u64;
         self.state().pinned.insert(ptr, buf);
         Ok((ptr, ptr))
@@ -452,6 +455,7 @@ impl Device for TinyDevice {
     fn upload(&self, ptr: u64, bytes: &[u8]) -> Result<(), GpuError> {
         let mut s = self.state();
         assert!(!s.gated, "upload while gated");
+        s.uploads += 1;
         if let Some(slot) = s.globals.get_mut(&ptr) {
             *slot = u64::from_ne_bytes(bytes.try_into().unwrap());
             return Ok(());
