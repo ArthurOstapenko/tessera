@@ -212,13 +212,38 @@ pub(crate) fn plan_tokens(px: usize) -> Result<usize, Error> {
 
 /// Snaps `(width, height)` down to multiples of 32 and <= 4096^2.
 pub(crate) fn snap_reference_size(width: usize, height: usize) -> (usize, usize) {
+    snap_size(width, height, MAX_IMAGE_PIXELS)
+}
+
+/// Scales to `most` pixels, then floors to multiples of 32.
+fn snap_size(width: usize, height: usize, most: usize) -> (usize, usize) {
     let p = PIXELS_PER_REF_TOKEN;
-    let scale = (MAX_IMAGE_PIXELS as f64 / (width.max(1) as f64 * height.max(1) as f64))
+    let scale = (most as f64 / (width.max(1) as f64 * height.max(1) as f64))
         .sqrt()
         .min(1.0);
     let nw = (((width as f64 * scale) as usize / p) * p).max(p);
     let nh = (((height as f64 * scale) as usize / p) * p).max(p);
     (nw, nh)
+}
+
+/// `(width, height)` scaled down into the output bounds, same aspect.
+fn bound_output(width: usize, height: usize) -> Result<(usize, usize), Error> {
+    let (w, h) = (width as f64, height as f64);
+    let scale = (MAX_IMAGE_PIXELS as f64 / (w * h))
+        .sqrt()
+        .min(MAX_IMAGE_SIDE as f64 / w.max(h))
+        .min(1.0);
+    let (mut ow, mut oh) = ((w * scale) as usize, (h * scale) as usize);
+    // Float rounding may leave one pixel row too many.
+    while ow * oh > MAX_IMAGE_PIXELS {
+        match ow >= oh {
+            true => ow -= 1,
+            false => oh -= 1,
+        }
+    }
+    let name = format!("the output image for a {width}x{height} reference");
+    check_image_size(&name, ow, oh)?;
+    Ok((ow, oh))
 }
 
 pub(crate) type ResolvedSizes = ((usize, usize), Option<(usize, usize)>);
@@ -246,19 +271,22 @@ fn batch_reference_size(firsts: &[Option<(usize, usize)>]) -> Result<(usize, usi
     }
 }
 
-/// Generation size and exact output size, from each prompt's `firsts`.
+/// Generation and output sizes. References generate at most `most` pixels.
 pub(crate) fn resolve_sizes(
     requested: Option<(usize, usize)>,
     firsts: &[Option<(usize, usize)>],
     default_size: (usize, usize),
+    most: usize,
 ) -> Result<ResolvedSizes, Error> {
+    let mut name = "the output image".to_string();
     let (gen_w, gen_h, exact_out) = match requested {
         Some((w, h)) => (w, h, None),
         None if firsts.iter().any(Option::is_some) => {
             let (rw, rh) = batch_reference_size(firsts)?;
-            let (sw, sh) = snap_reference_size(rw, rh);
-            let exact = ((sw, sh) != (rw, rh)).then_some((rw, rh));
-            (sw, sh, exact)
+            let (sw, sh) = snap_size(rw, rh, most.min(MAX_IMAGE_PIXELS));
+            name = format!("the generated image for a {rw}x{rh} reference under --image-size");
+            let out = bound_output(rw, rh)?;
+            (sw, sh, (out != (sw, sh)).then_some(out))
         }
         None => (default_size.0, default_size.1, None),
     };
@@ -270,7 +298,7 @@ pub(crate) fn resolve_sizes(
         )
         .into());
     }
-    check_image_size("the output image", gen_w, gen_h)?;
+    check_image_size(&name, gen_w, gen_h)?;
     Ok(((gen_w, gen_h), exact_out))
 }
 

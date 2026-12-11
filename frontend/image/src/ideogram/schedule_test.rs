@@ -67,27 +67,43 @@ fn ref_positions_anchor() {
 
 #[test]
 fn batch_output_sizes() {
-    let square = (1024, 1024);
-    let one = resolve_sizes(None, &[Some((1000, 750)), Some((1000, 750))], square).unwrap();
-    assert_eq!(one, ((992, 736), Some((1000, 750))));
+    let (square, full) = ((1024, 1024), 4096 * 4096);
+    let one = resolve_sizes(None, &[Some((1000, 750)), Some((1000, 750))], square, full);
+    assert_eq!(one.unwrap(), ((992, 736), Some((1000, 750))));
     assert_eq!(
-        resolve_sizes(None, &[None, None], square).unwrap(),
+        resolve_sizes(None, &[None, None], square, full).unwrap(),
         (square, None)
     );
     let ask = Some((512, 256));
     assert_eq!(
-        resolve_sizes(ask, &[Some((1000, 750)), None], square).unwrap(),
+        resolve_sizes(ask, &[Some((1000, 750)), None], square, full).unwrap(),
         ((512, 256), None)
     );
     for firsts in [
         [Some((1000, 750)), None],
         [Some((1000, 750)), Some((800, 800))],
     ] {
-        let err = resolve_sizes(None, &firsts, square)
+        let err = resolve_sizes(None, &firsts, square, full)
             .unwrap_err()
             .to_string();
         assert!(err.starts_with("width and height are required"), "{err}");
     }
+}
+
+/// Big references fit the plan, and outputs the bounds.
+#[test]
+fn reference_output_sizes() {
+    let cases = [
+        ((4032, 3024), 1024 * 1024, (1152, 864), (4032, 3024)),
+        ((6000, 4000), 1024 * 1024, (1248, 832), (5016, 3344)),
+        ((8200, 1400), 4096 * 4096, (8192, 1376), (8192, 1398)),
+    ];
+    for (reference, most, generated, out) in cases {
+        let got = resolve_sizes(None, &[Some(reference)], (1024, 1024), most).unwrap();
+        assert_eq!(got, (generated, Some(out)), "{reference:?}");
+    }
+    let small = resolve_sizes(None, &[Some((4032, 3024))], (256, 256), 256 * 256);
+    assert!(small.unwrap_err().to_string().contains("--image-size"));
 }
 
 #[test]

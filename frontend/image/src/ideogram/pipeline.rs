@@ -486,14 +486,15 @@ impl Ideogram46 {
         let firsts: Vec<_> = (pieces.iter())
             .map(|p| p.refs.first().map(|r| (r.width, r.height)))
             .collect();
-        let default_side = self.opts.largest.min(1024);
-        let ((gen_w, gen_h), exact_out) =
-            resolve_sizes(req.size, &firsts, (default_side, default_side))
-                .map_err(|e| invalid(e.to_string()))?;
         for piece in &pieces {
             let sizes: Vec<_> = piece.refs.iter().map(|r| (r.width, r.height)).collect();
             check_references(&sizes).map_err(|e| invalid(e.to_string()))?;
         }
+        let default_side = self.opts.largest.min(1024);
+        let most = self.max_img * PIXELS_PER_OUTPUT_TOKEN * PIXELS_PER_OUTPUT_TOKEN;
+        let ((gen_w, gen_h), exact_out) =
+            resolve_sizes(req.size, &firsts, (default_side, default_side), most)
+                .map_err(|e| invalid(e.to_string()))?;
         let img_rows = (gen_h / PIXELS_PER_OUTPUT_TOKEN) * (gen_w / PIXELS_PER_OUTPUT_TOKEN);
         if img_rows > self.max_img {
             return Err(invalid(format!(
@@ -530,7 +531,8 @@ impl Ideogram46 {
         let out_size = exact_out.unwrap_or((gen_w, gen_h));
         for piece in &mut pieces {
             let first = piece.refs.first().map(|r| (r.width, r.height));
-            piece.restores = snapback && first == Some(out_size);
+            // An output sized from the references restores them.
+            piece.restores = snapback && first.is_some_and(|f| req.size.is_none() || f == out_size);
         }
         let mask = req.mask.as_deref().map(decode_gray_mask).transpose()?;
         let change_ref = req
