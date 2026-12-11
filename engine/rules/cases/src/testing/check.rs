@@ -271,7 +271,8 @@ fn feed(case: &Case, g: &Graph) -> Result<Feeds, String> {
         if !form.packs() {
             return Err(format!("form {} cannot pack floats", form.name()));
         }
-        let raw = form.pack(floats(&t)?);
+        // Some forms store rows and columns: pack by shape.
+        let raw = form.pack_shape(&t.shape, floats(&t)?);
         ws.push(Tensor::f32(t.shape.to_vec(), form.unpack_all(&raw)));
         packed.push((form, raw));
     }
