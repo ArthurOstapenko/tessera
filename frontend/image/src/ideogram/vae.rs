@@ -262,11 +262,13 @@ impl VaeEncoder {
     pub(super) fn encode(&mut self, img: &RgbImage) -> Result<(Vec<f32>, usize, usize), Error> {
         let [ih, iw] = self.in_hw;
         assert_eq!((img.height, img.width), (ih, iw));
-        let floats: Vec<f32> = img
-            .pixels
-            .iter()
-            .map(|&u| (u as f32) / 127.5 - 1.0)
-            .collect();
+        // The reference feeds BF16 pixels to the encoder.
+        let mut floats = vec![0.0f32; img.pixels.len()];
+        par_rows(&mut floats, iw * 3, |row, chunk| {
+            let src = &img.pixels[row * iw * 3..][..chunk.len()];
+            let scaled: Vec<f32> = src.iter().map(|&u| (u as f32) / 127.5 - 1.0).collect();
+            chunk.copy_from_slice(&BF16_FORM.roundtrip(&scaled));
+        });
         let img_t = Tensor::f32(vec![1, ih * iw, 3], floats);
         let mut inputs = Vec::with_capacity(1 + self.ids.len());
         inputs.push(Input::Host(&img_t));
