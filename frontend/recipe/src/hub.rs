@@ -86,7 +86,15 @@ pub fn fetch(
             pinned
         }
     };
-    snapshot(&pinned, cache, token, progress, None, manifest, files)
+    // Without a recipe, Magic Prompt style adapters run locally.
+    snapshot(
+        &pinned,
+        cache,
+        token,
+        progress,
+        (None, manifest),
+        (files, true),
+    )
 }
 
 /// Whether `owner/name[@revision]` exists with safetensors files.
@@ -347,9 +355,8 @@ pub(crate) fn snapshot(
     cache: &Path,
     token: Option<&str>,
     progress: &Progress,
-    width: Option<u32>,
-    manifest: Option<&str>,
-    files: Files,
+    (width, manifest): (Option<u32>, Option<&str>),
+    (files, adapters): (Files, bool),
 ) -> Result<PathBuf, Error> {
     let refuse = || Error::Source(spec.into(), "hf weights are owner/name@<commit>");
     let (repo, commit) = spec.split_once('@').ok_or_else(refuse)?;
@@ -411,7 +418,7 @@ pub(crate) fn snapshot(
     };
     let mut want = match exlr8 {
         true => exlr8_files(&names, width.unwrap_or(WIDTH), picked, &read),
-        false => wanted(&names, folders.as_deref()),
+        false => wanted(&names, folders.as_deref(), adapters),
     };
     let widths = read.dense();
     if !want.iter().all(|name| safe_path(name)) {
@@ -528,15 +535,19 @@ fn components(index: &Path) -> Result<Vec<String>, Error> {
     Ok(folders)
 }
 
-/// Files to fetch. With `folders`, root weights stay remote.
-pub(crate) fn wanted<'a>(names: &'a [String], folders: Option<&[String]>) -> Vec<&'a str> {
+/// Files to fetch, minus diffusers root or unused adapter weights.
+pub(crate) fn wanted<'a>(
+    names: &'a [String],
+    folders: Option<&[String]>,
+    adapters: bool,
+) -> Vec<&'a str> {
     let ends = |name: &str, kinds: &[&str]| kinds.iter().any(|k| name.ends_with(k));
     let safe = names.iter().any(|n| n.ends_with(".safetensors"));
-    // PEFT adapter folders, whole: offline servers need the weights.
-    let mut adapters = Vec::new();
+    // PEFT adapter folders, such as `magic_prompt_lora`.
+    let mut peft = Vec::new();
     for name in names {
         if let Some((top, "adapter_config.json")) = name.split_once('/') {
-            adapters.push(top);
+            peft.push(top);
         }
     }
     let mut out = Vec::new();
@@ -547,9 +558,10 @@ pub(crate) fn wanted<'a>(names: &'a [String], folders: Option<&[String]>) -> Vec
         let keep = match (name.split_once('/'), folders) {
             (None, None) => true,
             (None, Some(_)) => ends(name, &[".json"]),
-            (Some((top, _)), Some(folders)) => {
-                folders.iter().any(|f| f == top) || adapters.contains(&top)
+            (Some((top, _)), Some(_)) if peft.contains(&top) => {
+                adapters || !ends(name, &[".safetensors"])
             }
+            (Some((top, _)), Some(folders)) => folders.iter().any(|f| f == top),
             (Some(("tokenizer-compat", "tokenizer.json" | "chat_template.jinja")), None) => true,
             (Some(_), None) => false,
         };

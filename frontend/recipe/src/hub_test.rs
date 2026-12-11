@@ -38,7 +38,10 @@ fn diffusers_folders() {
     ];
     names.extend(owned(&drop));
     let folders = owned(&["text_encoder", "tokenizer", "transformer", "vae"]);
-    assert_eq!(wanted(&names, Some(&folders)), keep);
+    assert_eq!(wanted(&names, Some(&folders), true), keep);
+    // Without a local adapter, its weights stay remote.
+    let light = wanted(&names, Some(&folders), false);
+    assert_eq!(light, [&keep[..2], &keep[3..]].concat());
 }
 
 #[test]
@@ -54,7 +57,7 @@ fn plain_repo() {
         "onnx/config.json",
     ]);
     assert_eq!(
-        wanted(&names, None),
+        wanted(&names, None, true),
         [
             "config.json",
             "model.safetensors",
@@ -63,7 +66,7 @@ fn plain_repo() {
         ]
     );
     let pt_only = owned(&["config.json", "model.pt", "README.md"]);
-    assert_eq!(wanted(&pt_only, None), ["config.json", "model.pt"]);
+    assert_eq!(wanted(&pt_only, None, true), ["config.json", "model.pt"]);
     assert!(has_weights(&["config.json", "model.pt"]));
     assert!(!has_weights(&["config.json", "README.md"]));
     assert!(safe_path("vae/config.json"));

@@ -34,6 +34,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tessera_engine::progress::Progress;
 
+/// `magic_prompt` serve values that run its adapter locally.
+const LOCAL_MAGIC: [&str; 6] = ["auto", "local", "on", "true", "1", "qwen3-vl-lora"];
+
 /// Errors that stop a recipe from opening.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -200,17 +203,30 @@ impl Recipe {
             (Some(path), None) => Ok(self.dir.join(path)),
             (None, Some(hf)) => {
                 let manifest = self.serve.get("manifest").and_then(toml::Value::as_str);
+                let cache = cache.ok_or(Error::NoCache)?;
+                let pick = (self.weights.width, manifest);
                 hub::snapshot(
                     hf,
-                    cache.ok_or(Error::NoCache)?,
+                    cache,
                     token,
                     progress,
-                    self.weights.width,
-                    manifest,
-                    files,
+                    pick,
+                    (files, self.local_adapter()),
                 )
             }
             _ => Err(Error::Weights),
+        }
+    }
+
+    /// Whether serving runs an adapter, as local Magic Prompt does.
+    pub(crate) fn local_adapter(&self) -> bool {
+        if self.serve.contains_key("magic_prompt_url") {
+            return false;
+        }
+        match self.serve.get("magic_prompt") {
+            Some(toml::Value::String(mode)) => LOCAL_MAGIC.contains(&mode.as_str()),
+            Some(toml::Value::Boolean(on)) => *on,
+            _ => true,
         }
     }
 
@@ -235,7 +251,7 @@ impl Recipe {
         let mut flags = Vec::new();
         for (name, spec) in &self.weights.extra {
             let cache = cache.ok_or(Error::NoCache)?;
-            let dir = hub::snapshot(spec, cache, token, progress, None, None, files)?;
+            let dir = hub::snapshot(spec, cache, token, progress, (None, None), (files, false))?;
             flags.push((format!("--{}", name.replace('_', "-")), dir));
         }
         Ok(flags)
