@@ -183,9 +183,8 @@ fn find_vision(ask: &Ask) -> Result<Option<DecoderVision>> {
     let Some((vision_path, _)) = found else {
         return Ok(None);
     };
-    let (min_pixels, max_pixels) = pixel_bounds(ask.dir, (CHAT_MIN_PIXELS, CHAT_MAX_PIXELS));
     let factor = (vcfg.patch_size * vcfg.merge_size) as usize;
-    let max_merged = (max_pixels / (factor * factor).max(1)).clamp(1, MAX_MERGED as usize);
+    let (min_pixels, max_pixels, max_merged) = chat_pixels(ask.dir, factor);
     Ok(Some(DecoderVision {
         kind: "qwen3_vl",
         dir: ask.dir.to_path_buf(),
@@ -198,6 +197,15 @@ fn find_vision(ask: &Ask) -> Result<Option<DecoderVision>> {
         image_token: vcfg.image_token,
         max_merged,
     }))
+}
+
+/// Chat pixel bounds and merged tokens for `factor`-pixel merged patches.
+pub(crate) fn chat_pixels(dir: &Path, factor: usize) -> (usize, usize, usize) {
+    let (min_pixels, max_pixels) = pixel_bounds(dir, (CHAT_MIN_PIXELS, CHAT_MAX_PIXELS));
+    let area = (factor * factor).max(1);
+    let max_merged = (max_pixels / area).clamp(1, MAX_MERGED as usize);
+    // Big photos shrink to the merged cap, as `magic_vlm` does.
+    (min_pixels, max_pixels.min(max_merged * area), max_merged)
 }
 
 tessera_bundle_core::vision!("qwen3_vl", load_vision);
