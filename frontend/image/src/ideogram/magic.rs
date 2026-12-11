@@ -6,6 +6,8 @@ pub(crate) mod schema;
 pub(super) mod thumb;
 
 use super::pipeline::IdeogramOptions;
+use super::request::MOST_REFERENCES;
+use super::schedule::MAX_TEXT_TOKENS;
 use image::ImageEncoder;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
@@ -31,6 +33,10 @@ use thumb::thumbnail;
 
 const DEFAULT_MAX_NEW_TOKENS: usize = 4096;
 const REFERENCE_MAX_SIDE_PX: usize = 1024;
+/// Pixels a side of one merged Qwen3-VL vision token.
+const VISION_TOKEN_PX: usize = 32;
+/// Rows around each image: vision start and end.
+const IMAGE_MARK_ROWS: usize = 2;
 const REFERENCE_JPEG_QUALITY: u8 = 90;
 const MAX_ASPECT_QUOTIENT: usize = 6;
 
@@ -163,12 +169,16 @@ pub(crate) fn lowest_terms_aspect(width: usize, height: usize) -> Result<String,
     Ok(reduced(width, height))
 }
 
-fn t2i_user_turn(aspect_ratio: &str, text: &str) -> String {
+pub(crate) fn t2i_user_turn(aspect_ratio: &str, text: &str) -> String {
     format!("Aspect ratio: {aspect_ratio}\nPrompt: {text}")
 }
 
 /// The edit request text. LoRA calls `clamp` the ratios.
-fn i2i_user_text(prompt: &str, sizes: &[(usize, usize)], clamp: bool) -> Result<String, Error> {
+pub(crate) fn i2i_user_text(
+    prompt: &str,
+    sizes: &[(usize, usize)],
+    clamp: bool,
+) -> Result<String, Error> {
     let mut lines = Vec::with_capacity(sizes.len());
     for (i, &(w, h)) in sizes.iter().enumerate() {
         let ratio = match clamp {
@@ -382,6 +392,27 @@ fn extract_instruction_caption(response: &str) -> Result<String, Error> {
     Ok(serde_json::to_string(&Value::Object(wrapped))?)
 }
 
+/// Rows the largest call needs, from the request limits.
+pub(crate) fn planned_context(tokenizer: &Hf, prompts: &SystemPrompts) -> Result<usize, Error> {
+    let rows = |system: &str| -> Result<usize, Error> {
+        Ok(tokenizer.encode_special(&chat_text(system, "", 0))?.len())
+    };
+    // Each reference shrinks to 32 by 32 tokens, plus marks.
+    let side = REFERENCE_MAX_SIDE_PX / VISION_TOKEN_PX;
+    let images = MOST_REFERENCES * (side * side + IMAGE_MARK_ROWS);
+    // Each call takes its user text, then a full answer.
+    let brief = rows(&prompts.text_to_image_brief)? + MAX_TEXT_TOKENS;
+    let caption = rows(&prompts.text_to_image_caption)? + DEFAULT_MAX_NEW_TOKENS;
+    let edit = rows(&prompts.image_to_image)? + MAX_TEXT_TOKENS + images;
+    Ok(brief.max(caption).max(edit) + DEFAULT_MAX_NEW_TOKENS)
+}
+
+/// A chat control token in `text`, such as `<|im_end|>`.
+pub(crate) fn control_token(tokenizer: &Hf, text: &str) -> Option<String> {
+    let specials = tokenizer.specials();
+    specials.into_iter().find(|t| text.contains(t.as_str()))
+}
+
 type Reply = mpsc::Sender<Result<String, String>>;
 
 struct LocalCall {
@@ -486,35 +517,28 @@ impl Opener {
     }
 }
 
-/// Worker state that outlives engine reopens.
+/// The Magic Prompt worker thread's state.
 struct Worker {
-    opener: Opener,
     tokenizer: Hf,
     stop: Vec<u32>,
     vision: VisionTower,
     guides: Option<GuideCache>,
     defaults: GenDefaults,
-    max_rows: usize,
+    context: usize,
 }
 
 impl Worker {
-    fn prepare(&self, call: &LocalCall) -> Result<Request, String> {
+    fn prepare(&self, call: &LocalCall) -> Result<Request, Error> {
         let text = chat_text(&call.system_prompt, &call.user_text, call.images.len());
-        let ids = self
-            .tokenizer
-            .encode_special(&text)
-            .map_err(|e| e.to_string())?;
+        let ids = self.tokenizer.encode_special(&text)?;
         let (tokens, visual) = if call.images.is_empty() {
             (ids, None)
         } else {
-            let (exp, vis) = self
-                .vision
-                .encode(ids, &call.images)
-                .map_err(|e| e.to_string())?;
+            let (exp, vis) = self.vision.encode(ids, &call.images)?;
             (exp, Some(vis))
         };
         let guide = match &self.guides {
-            Some(g) => Some(g.guide(call.kind).map_err(|e| e.to_string())?),
+            Some(g) => Some(g.guide(call.kind)?),
             None => None,
         };
         Ok(Request {
@@ -543,9 +567,8 @@ impl Worker {
         &self,
         batch: &mut Batch<'_>,
         (request, kind): (Request, CallKind),
-        context: usize,
     ) -> Result<String, String> {
-        let rows = request.tokens.len();
+        let (rows, most) = (request.tokens.len(), request.max_tokens);
         let (ev_tx, ev_rx) = mpsc::channel();
         batch.submit(request, Box::new(move |e| ev_tx.send(e).is_ok()));
         let mut ids = Vec::new();
@@ -578,71 +601,37 @@ impl Worker {
             1e3 * rest / ids.len().saturating_sub(1).max(1) as f64
         ));
         let stopped = ids.last().is_some_and(|id| self.stop.contains(id));
-        match end {
-            Some(Reason::Guide) => Err("magic prompt grammar rejected the answer".into()),
-            Some(Reason::Context) if !stopped => Err(format!(
-                "qwen3-vl-lora filled its {context}-row context; response cut off"
-            )),
-            Some(Reason::Length) if !stopped => Err(format!(
-                "qwen3-vl-lora hit max_new_tokens={DEFAULT_MAX_NEW_TOKENS}; response cut off"
-            )),
-            _ => Ok(self.tokenizer.decode(&ids)),
-        }
+        let fault = match end {
+            Some(Reason::Guide) => "the grammar rejected the answer".into(),
+            Some(Reason::Context | Reason::Length) if !stopped => {
+                format!("the answer passed {most} tokens")
+            }
+            _ => {
+                let text = self.tokenizer.decode(&ids);
+                match control_token(&self.tokenizer, &text) {
+                    Some(token) => format!("the answer holds the control token {token}"),
+                    None => return Ok(text),
+                }
+            }
+        };
+        Err(format!("qwen3-vl-lora: {fault}"))
     }
 
-    /// Answers calls, reopening the engine for longer requests.
-    fn serve(self, mut engine: Engine, mut context: usize, rx: mpsc::Receiver<LocalCall>) {
-        let mut held: Option<(Request, CallKind, Reply)> = None;
-        loop {
-            // Keep one persistent Batch so Prefix KV Cache stays warm.
-            let (request, kind, reply) = {
-                let mut batch = Batch::new(&mut engine, Box::new(Fair));
-                batch.reuse();
-                loop {
-                    let (request, kind, reply) = match held.take() {
-                        Some(h) => h,
-                        None => {
-                            let Ok(call) = rx.recv() else {
-                                return;
-                            };
-                            match self.prepare(&call) {
-                                Ok(r) => (r, call.kind, call.reply),
-                                Err(e) => {
-                                    let _ = call.reply.send(Err(e));
-                                    continue;
-                                }
-                            }
-                        }
-                    };
+    /// Answers calls in one persistent batch, for the prefix cache.
+    fn serve(self, mut engine: Engine, rx: mpsc::Receiver<LocalCall>) {
+        let mut batch = Batch::new(&mut engine, Box::new(Fair));
+        batch.reuse();
+        while let Ok(call) = rx.recv() {
+            let reply = match self.prepare(&call) {
+                Err(e) => Err(e.to_string()),
+                Ok(request) if request.tokens.len() + request.max_tokens > self.context => {
                     let need = request.tokens.len() + request.max_tokens;
-                    if need > self.max_rows {
-                        let _ = reply.send(Err(format!(
-                            "magic prompt needs {need} rows, over max_position_embeddings {}",
-                            self.max_rows
-                        )));
-                    } else if need > context {
-                        break (request, kind, reply);
-                    } else {
-                        let _ = reply.send(self.decode(&mut batch, (request, kind), context));
-                    }
+                    let msg = format!("magic prompt needs {need} rows, above {}", self.context);
+                    Err(msg)
                 }
+                Ok(request) => self.decode(&mut batch, (request, call.kind)),
             };
-            let need = request.tokens.len() + request.max_tokens;
-            drop(engine);
-            engine = match self.opener.open(need, &Progress::default()) {
-                Ok(opened) => {
-                    context = need;
-                    held = Some((request, kind, reply));
-                    opened.engine
-                }
-                Err(e) => {
-                    let _ = reply.send(Err(format!("magic prompt cannot open {need} rows: {e}")));
-                    match self.opener.open(context, &Progress::default()) {
-                        Ok(opened) => opened.engine,
-                        Err(_) => return,
-                    }
-                }
-            };
+            let _ = call.reply.send(reply);
         }
     }
 }
@@ -684,9 +673,15 @@ impl LocalMagicPrompt {
             .into());
         }
         let max_rows = max_positions(text_dir, overrides)?;
-        let system = system_rows(&Hf::open_dir(lora_dir)?, &prompts)?;
-        // Caption call rows: prompt, a full brief and answer.
-        let base = (system + 2 * DEFAULT_MAX_NEW_TOKENS).min(max_rows);
+        let tokenizer = Hf::open_dir(lora_dir)?;
+        let system = system_rows(&tokenizer, &prompts)?;
+        let context = planned_context(&tokenizer, &prompts)?;
+        if context > max_rows {
+            return Err(format!(
+                "magic prompt plans {context} rows, above max_position_embeddings {max_rows}"
+            )
+            .into());
+        }
         let opener = Opener {
             text_dir: text_dir.to_path_buf(),
             lora_dir: lora_dir.to_path_buf(),
@@ -719,7 +714,7 @@ impl LocalMagicPrompt {
                 let init = move || -> Result<_, String> {
                     let dry = tessera_engine::check::active() || tessera_engine::sizer::counting();
                     let step = progress.step("magic prompt", Unit::Items, None);
-                    let opened = opener.open(base, &step.progress())?;
+                    let opened = opener.open(context, &step.progress())?;
                     let vision = if dry {
                         None
                     } else {
@@ -741,9 +736,9 @@ impl LocalMagicPrompt {
                         None
                     };
                     step.finish();
-                    Ok((opener, opened, vision, cache))
+                    Ok((opened, vision, cache))
                 };
-                let (opener, opened, vision, cache) = match run_scoped(Box::new(init)) {
+                let (opened, vision, cache) = match run_scoped(Box::new(init)) {
                     Ok(v) => {
                         let _ = ready_tx.send(Ok(()));
                         v
@@ -757,15 +752,14 @@ impl LocalMagicPrompt {
                     return;
                 };
                 let worker = Worker {
-                    opener,
                     tokenizer: opened.tokenizer,
                     stop: opened.stop,
                     vision,
                     guides: cache,
                     defaults,
-                    max_rows,
+                    context,
                 };
-                worker.serve(opened.engine, base, rx);
+                worker.serve(opened.engine, rx);
             })?;
         ready_rx
             .recv()

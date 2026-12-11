@@ -1,12 +1,18 @@
 //! Magic Prompt startup policy, from flags to an open backend.
 
-use super::{HostedMagicPrompt, LocalMagicPrompt, MagicEngine, PRESETS, Preset, RemoteMagicPrompt};
+use super::{
+    HostedMagicPrompt, LocalMagicPrompt, MagicEngine, PRESETS, Preset, RemoteMagicPrompt,
+    SystemPrompts, planned_context,
+};
 use crate::ideogram::pipeline::IdeogramOptions;
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use tessera_bundle::Overrides;
 use tessera_engine::Settings;
+use tessera_engine::form::{Load, named};
 use tessera_engine::progress::Progress;
 use tessera_tasks::Error;
+use tessera_tokenize::hf::Hf;
 
 /// The adapter folder inside the weights repository.
 pub(crate) const LORA_SUBFOLDER: &str = "magic_prompt_lora";
@@ -211,4 +217,43 @@ pub(crate) fn open_engine(
             Ok(Some(MagicEngine::Local(local)))
         }
     }
+}
+
+/// Local Magic Prompt device bytes: weights and planned KV rows.
+pub(crate) fn planned_bytes(
+    dir: &Path,
+    tokenizer: &Hf,
+    opts: &IdeogramOptions,
+    overrides: &Overrides,
+) -> Result<u64, Error> {
+    let text_dir = dir.join("text_encoder");
+    let cfg: Value =
+        serde_json::from_str(&overrides.merged("config.json", &text_dir.join("config.json"))?)?;
+    let (t, v) = (&cfg["text_config"], &cfg["vision_config"]);
+    let n = |c: &Value, key: &str| -> Result<usize, Error> {
+        let got = c.get(key).and_then(Value::as_u64);
+        Ok(got.ok_or_else(|| format!("text encoder config has no {key}"))? as usize)
+    };
+    let form = |dtype: &str| -> Result<&dyn Load, Error> {
+        Ok(named(dtype).ok_or_else(|| format!("unknown magic prompt dtype {dtype}"))?)
+    };
+    let (h, layers, vocab) = (
+        n(t, "hidden_size")?,
+        n(t, "num_hidden_layers")?,
+        n(t, "vocab_size")?,
+    );
+    let (q, kv) = (n(t, "num_attention_heads")?, n(t, "num_key_value_heads")?);
+    let (q, kv) = (q * n(t, "head_dim")?, kv * n(t, "head_dim")?);
+    let body = layers * (2 * h * (q + kv) + 3 * h * n(t, "intermediate_size")?);
+    let (vh, depth) = (n(v, "hidden_size")?, n(v, "depth")?);
+    let merged = vh * n(v, "spatial_merge_size")?.pow(2);
+    let mergers = 1 + v["deepstack_visual_indexes"].as_array().map_or(0, Vec::len);
+    let blocks = depth * (4 * vh * vh + 2 * vh * n(v, "intermediate_size")?);
+    let vision = blocks + mergers * merged * (merged + n(v, "out_hidden_size")?);
+    let prompts = SystemPrompts::load(&dir.join(LORA_SUBFOLDER))?;
+    let kv_rows = planned_context(tokenizer, &prompts)? * layers * 2 * kv;
+    let bytes = form(&opts.magic_dtype)?.bytes(body)
+        + form(&opts.magic_head_dtype)?.bytes(vocab * h)
+        + form("bf16")?.bytes(vocab * h + vision + kv_rows);
+    Ok(bytes as u64)
 }

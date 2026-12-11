@@ -1,5 +1,6 @@
 //! Image request checks, from fields and image headers.
 
+use crate::ideogram::magic::{i2i_user_text, lowest_terms_aspect, t2i_user_turn};
 use crate::ideogram::pipeline::IdeogramOptions;
 use crate::ideogram::schedule::{
     LogitNormalSchedule, MAX_TEXT_TOKENS, PIXELS_PER_OUTPUT_TOKEN, check_references, resolve_sizes,
@@ -14,7 +15,7 @@ use tessera_tokenize::hf::Hf;
 /// Images one request makes: OpenAI's most for `n`.
 pub(crate) const MOST_IMAGES: usize = 10;
 /// Images one prompt reads, as OpenAI edits allow.
-const MOST_REFERENCES: usize = 16;
+pub(crate) const MOST_REFERENCES: usize = 16;
 /// Characters in one prompt, as OpenAI image prompts allow.
 const MOST_PROMPT_CHARS: usize = 32_000;
 /// Sampling steps one request may ask for.
@@ -163,6 +164,26 @@ fn check_prompt(
     }
 }
 
+/// Refuses user text the planned Magic Prompt context cannot hold.
+fn check_magic(
+    tokenizer: &Hf,
+    prompt: &str,
+    aspect_ratio: &str,
+    refs: &[(usize, usize)],
+) -> Result<(), Error> {
+    let user = match refs.is_empty() {
+        true => t2i_user_turn(aspect_ratio, prompt),
+        false => i2i_user_text(prompt, refs, true)?,
+    };
+    let rows = tokenizer.encode(&user)?.len();
+    if rows > MAX_TEXT_TOKENS {
+        return Err(invalid(format!(
+            "magic prompt text has {rows} tokens, above {MAX_TEXT_TOKENS}"
+        )));
+    }
+    Ok(())
+}
+
 /// Sampler settings: the request's, else the server's.
 fn sampler(req: &ImageRequest, o: &IdeogramOptions, size: (usize, usize)) -> Result<Plan, Error> {
     let steps = req.steps.unwrap_or(o.steps);
@@ -214,6 +235,7 @@ pub(crate) fn check(req: &ImageRequest, rules: &Rules) -> Result<Plan, Error> {
     let verify = req.verify_caption.unwrap_or(rules.opts.verify_caption);
     let marks = usize::from(req.mask.is_some()) + usize::from(req.change_reference.is_some());
     let mut firsts = Vec::with_capacity(all.len());
+    let mut ref_sizes = Vec::with_capacity(all.len());
     for (k, &(prompt, refs)) in all.iter().enumerate() {
         let at = named(k, all.len());
         check_prompt(rules, &at, prompt, (!refs.is_empty(), use_magic, verify))?;
@@ -230,6 +252,7 @@ pub(crate) fn check(req: &ImageRequest, rules: &Rules) -> Result<Plan, Error> {
         }
         check_references(&sizes).map_err(|e| invalid(e.to_string()))?;
         firsts.push(sizes.first().copied());
+        ref_sizes.push(sizes);
     }
     for (name, bytes) in [
         ("mask", &req.mask),
@@ -250,6 +273,12 @@ pub(crate) fn check(req: &ImageRequest, rules: &Rules) -> Result<Plan, Error> {
             "{w}x{h} needs {rows} image tokens, above the {} this server plans for (raise --image-size)",
             rules.max_img
         )));
+    }
+    if use_magic {
+        let ar = lowest_terms_aspect(w, h)?;
+        for (&(prompt, _), sizes) in all.iter().zip(&ref_sizes) {
+            check_magic(&rules.tokenizer, prompt, &ar, sizes)?;
+        }
     }
     let mut plan = sampler(req, o, (w, h))?;
     plan.exact_out = exact_out;

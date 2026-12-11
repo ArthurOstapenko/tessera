@@ -1,7 +1,7 @@
 //! End-to-end Ideogram 4.6 dev text-to-image and image-to-image pipeline.
 
 use crate::ideogram::intake::{Finish, Piece, reference};
-use crate::ideogram::magic::mode::{has_adapter, open_engine};
+use crate::ideogram::magic::mode::{has_adapter, open_engine, planned_bytes};
 use crate::ideogram::magic::{Expansion, MagicEngine, lowest_terms_aspect};
 use crate::ideogram::overlap::pipelined;
 use crate::ideogram::request::{Plan, Rules, caption_ids, check, prompt_ids, prompts};
@@ -290,7 +290,8 @@ impl Ideogram46 {
         }
         let mut bytes = weight_bytes(&dir);
         if matches!(opts.magic_mode, MagicMode::Local | MagicMode::Auto) && has_adapter(&dir) {
-            bytes = bytes.saturating_add(9 * 1024 * 1024 * 1024);
+            let magic = planned_bytes(&dir, &tokenizer, &opts, &overrides.under("text_encoder"))?;
+            bytes = bytes.saturating_add(magic);
         }
         let offload = platform.integrated && bytes > 0 && platform.memory < bytes.saturating_mul(2);
         if offload && !settings.weight_streaming {
