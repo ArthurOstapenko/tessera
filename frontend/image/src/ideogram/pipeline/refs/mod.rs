@@ -61,7 +61,7 @@ impl Ideogram46 {
             let encoded = self.encode_reference(im)?;
             if let Some(key) = key {
                 let room = (self.encoded_refs.bytes as u64 + sizer::host_headroom())
-                    .saturating_sub(self.vae_reserve);
+                    .saturating_sub(self.host_reserve);
                 self.encoded_refs
                     .keep(key, &encoded, limit.min(room as usize));
             }
@@ -82,13 +82,8 @@ impl Ideogram46 {
     fn encode_reference(&mut self, snapped: &RgbImage) -> Result<Encoded, Error> {
         let lat_h = snapped.height / AE_SCALE_FACTOR;
         let lat_w = snapped.width / AE_SCALE_FACTOR;
-        let (dir, settings, overrides) = (&self.dir, &self.settings, &self.overrides);
-        let shape = &self.opts.shape;
-        let open =
-            || VaeEncoder::open(dir, [lat_h, lat_w], settings, overrides, shape).map(Vae::Encoder);
         let key = (Half::Encoder, lat_h, lat_w);
-        let budget = self.vae_budget();
-        let Vae::Encoder(enc) = self.vae.get(key, budget, open)? else {
+        let Vae::Encoder(enc) = self.open_vae(key)? else {
             return Err("VAE cache holds a decoder under an encoder key".into());
         };
         let encoded = enc.encode(snapped);

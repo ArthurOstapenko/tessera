@@ -52,6 +52,50 @@ impl Ideogram46 {
         Ok(Tensor::f32(shape.to_vec(), out))
     }
 
+    /// Decodes packed F32 latents before resizing or Snapback.
+    pub fn decode_latents(
+        &mut self,
+        latents: &Tensor,
+        size: (usize, usize),
+    ) -> Result<Vec<Image>, Error> {
+        let req = ImageRequest {
+            size: Some(size),
+            magic_prompt: Some(false),
+            ..Default::default()
+        };
+        let plan = model_plan(&req, &self.rules, true)?;
+        let p = PIXELS_PER_OUTPUT_TOKEN;
+        let grid = (plan.size.1 / p, plan.size.0 / p);
+        let rows = grid.0 * grid.1;
+        let channels = IN_CHANNELS as usize;
+        let [n, r, c] = *latents.shape.as_slice() else {
+            return Err(InvalidRequest("expected [batch,rows,channels] latents".into()).into());
+        };
+        if n == 0 || (r, c) != (rows, channels) || !latents.filled() || latents.floats().is_err() {
+            return Err(
+                InvalidRequest(format!("expected F32 latents [batch,{rows},{channels}]")).into(),
+            );
+        }
+        let values = latents.floats()?;
+        finite(values, "decoder input")?;
+        let mut images = Vec::new();
+        images.try_reserve_exact(n)?;
+        for z in values.chunks_exact(rows * channels) {
+            let decoded = self.vae_decode(grid, z);
+            if self.offload {
+                self.vae.clear_half(Half::Decoder);
+            }
+            let rgb = decoded?;
+            crate::ideogram::safety::screen_image(
+                &self.opts.hive,
+                ("output image", "output"),
+                &rgb,
+            )?;
+            images.push(crate::ideogram::step::rgb_image_to_rgba(&rgb));
+        }
+        Ok(images)
+    }
+
     fn sample_inputs(
         &self,
         req: &ImageRequest,
@@ -79,30 +123,54 @@ impl Ideogram46 {
     }
 
     pub(super) fn expand_job(&mut self, job: &mut Job) -> Result<Vec<Option<Expansion>>, Error> {
-        let plan = &job.plan;
-        let mut done = Vec::with_capacity(job.pieces.len());
-        let slots = match self.opts.magic_mode {
-            MagicMode::Auto | MagicMode::Local => self.opts.magic_slots,
-            _ => 1,
-        };
-        for pieces in job.pieces.chunks_mut(slots) {
-            self.wanted()?;
-            done.extend(self.expand(plan, pieces, job.seed)?);
-            for piece in pieces {
-                piece.magic = Default::default();
-            }
-        }
+        let result = self.expand_parts(job);
         if self.offload
             && !self.keep_magic
             && matches!(self.opts.magic_mode, MagicMode::Local | MagicMode::Auto)
         {
             self.magic.set(None);
         }
+        result
+    }
+
+    fn expand_parts(&mut self, job: &mut Job) -> Result<Vec<Option<Expansion>>, Error> {
+        let plan = &job.plan;
+        let mut done = Vec::with_capacity(job.pieces.len());
+        let slots = match self.opts.magic_mode {
+            MagicMode::Auto | MagicMode::Local => self.opts.magic_slots,
+            _ => 1,
+        };
+        for (index, pieces) in job.pieces.chunks_mut(slots).enumerate() {
+            self.wanted()?;
+            done.extend(self.expand(
+                plan,
+                pieces,
+                (job.seed.wrapping_add((index * slots * job.n) as u32), job.n),
+            )?);
+            for piece in pieces {
+                piece.magic = Default::default();
+            }
+        }
         Ok(done)
     }
 
     /// Makes `job.n` images for each prompt, as its plan checked.
     pub(super) fn run_job(
+        &mut self,
+        job: &mut Job,
+        initial: Option<&[f32]>,
+        latent_output: Option<&mut Vec<f32>>,
+        ticket: Option<&Ticket>,
+    ) -> Result<Vec<Painted>, Error> {
+        let result = self.render(job, initial, latent_output, ticket);
+        if self.offload {
+            self.drop_dit();
+            self.vae.clear();
+        }
+        result
+    }
+
+    fn render(
         &mut self,
         job: &mut Job,
         initial: Option<&[f32]>,
@@ -268,6 +336,7 @@ impl Ideogram46 {
     }
 
     fn drop_dit(&mut self) {
+        self.integration = None;
         self.cond_model = None;
         self.adaln_model = None;
         self.step_model = None;
@@ -351,7 +420,7 @@ impl Ideogram46 {
         let budget = self.opts.text_cache_bytes;
         let cache = &mut self.text_cache;
         if bytes <= budget
-            && bytes as u64 <= sizer::host_headroom().saturating_sub(self.vae_reserve)
+            && bytes as u64 <= sizer::host_headroom().saturating_sub(self.host_reserve)
         {
             while cache.bytes > budget - bytes {
                 cache.bytes -= cache.entries.pop_front().expect("nonempty cache").bytes;
@@ -365,5 +434,152 @@ impl Ideogram46 {
             cache.bytes += bytes;
         }
         Ok(value)
+    }
+}
+
+impl Ideogram46 {
+    /// Denoises sample `sample_i` of one prompt from its seeded noise.
+    pub(super) fn denoise(
+        &mut self,
+        d: &Denoise,
+        sample_i: usize,
+        initial: Option<&[f32]>,
+        ticket: Option<&Ticket>,
+    ) -> Result<Tensor, Error> {
+        let (grid_h, grid_w) = d.grid;
+        let img_rows = grid_h * grid_w;
+        let (steps, sched) = (d.steps, &d.sched);
+        let chunk = MAX_ADALN_STEPS as usize;
+        let (hidden, layers) = (self.hidden, self.layers);
+        let width = img_rows * IN_CHANNELS as usize;
+        let values = match initial {
+            Some(batch) => batch[sample_i * width..(sample_i + 1) * width].to_vec(),
+            None => noise(u64::from(d.seed.wrapping_add(sample_i as u32)), width),
+        };
+        let mut z = Tensor::f32(vec![img_rows, IN_CHANNELS as usize], values);
+        let mut moved: Option<f32> = None;
+        let mut mods = None;
+        let on_device =
+            self.opts.device_euler && self.hook.is_none() && d.uncond.is_none() && steps > 1;
+        if on_device && self.integration.is_none() {
+            let [scale, add] = tessera_engine::ideogram46::euler_program(self.rules.max_img as u64);
+            let recipe = Recipe {
+                pins: tessera_engine::Pins::default().activations(tessera_engine::form::F32_FORM),
+                ..Default::default()
+            };
+            let open = |graph| Model::open(graph, &recipe, &self.settings);
+            self.integration = Some([open(scale)?, open(add.clone())?, open(add)?]);
+        }
+        for idx in 0..steps {
+            self.wanted()?;
+            let first = idx / chunk * chunk;
+            if first == idx {
+                let ts: Vec<_> = (first..first.saturating_add(chunk).min(steps))
+                    .map(|k| sched.at(k, steps))
+                    .collect();
+                let model = self.adaln_model.as_mut().expect("adaln model");
+                let cache = self.mods.get(model, &ts, hidden, layers)?;
+                mods = Some((ts, cache));
+            }
+            let (times, cache) = mods.as_ref().expect("the current chunk");
+            let scheduled = times[idx - first];
+            let t_curr = moved.take().unwrap_or(scheduled);
+            let mut step_ctx = Step {
+                index: idx,
+                steps,
+                sigma: t_curr,
+                next: sched.at(idx + 1, steps),
+                side: grid_w.max(grid_h),
+                grid_width: grid_w,
+                grid_height: grid_h,
+                channels: IN_CHANNELS as usize,
+            };
+            if let Some(h) = self.hook.as_deref_mut() {
+                h.before(&step_ctx, z.view_mut().as_f32_mut()?)?;
+                finite(z.floats()?, "before hook")?;
+            }
+            let single;
+            let mod_all = if t_curr.to_bits() == scheduled.to_bits() {
+                Input::Resident(&cache[idx - first])
+            } else {
+                let model = self.adaln_model.as_mut().expect("adaln model");
+                single = compute_adaln_mods(model, &[t_curr], hidden, layers)?;
+                Input::Host(&single[0])
+            };
+            let early = TURBO_STEPS.saturating_sub(self.late_steps());
+            let late = early < TURBO_STEPS
+                && (idx as u128) * TURBO_STEPS as u128 >= early as u128 * steps as u128;
+            let step_m = self.step_model.as_mut().expect("step model");
+            step_m.use_variant(usize::from(late));
+            if on_device {
+                let buffers = self.integration.as_mut().expect("opened Euler models");
+                let [scale, a, b] = buffers;
+                let (read, write) = if idx % 2 == 0 { (a, b) } else { (b, a) };
+                let prior = if idx == 0 {
+                    None
+                } else {
+                    Some(read.handoff(0, img_rows)?)
+                };
+                let current = prior.as_ref().map_or(Input::Host(&z), Input::Handoff);
+                let inputs = crate::ideogram::step::step_inputs(&d.cond, current, mod_all);
+                step_m.launch(&inputs)?;
+                let velocity = step_m.handoff(0, img_rows)?;
+                let dt = Tensor::f32(
+                    vec![step_ctx.channels],
+                    vec![step_ctx.next - t_curr; step_ctx.channels],
+                );
+                scale.launch(&[Input::Handoff(&velocity), Input::Host(&dt)])?;
+                let delta = scale.handoff(0, img_rows)?;
+                write.launch(&[current, Input::Handoff(&delta)])?;
+                if idx + 1 == steps {
+                    z = write.handoff(0, img_rows)?.to_host()?;
+                    finite(z.floats()?, "device Euler integration")?;
+                }
+                if let Some(t) = ticket {
+                    t.completed(d.work);
+                }
+                continue;
+            }
+            let pos_v = run_step(step_m, &d.cond, &z, mod_all)?;
+            let mut v = match &d.uncond {
+                Some(uncond) => {
+                    let mut base = run_step(step_m, uncond, &z, mod_all)?;
+                    for (b, p) in base
+                        .view_mut()
+                        .as_f32_mut()?
+                        .iter_mut()
+                        .zip(pos_v.floats()?)
+                    {
+                        *b += d.guidance * (p - *b);
+                    }
+                    base
+                }
+                None => pos_v,
+            };
+            if let Some(h) = self.hook.as_deref_mut() {
+                h.after(
+                    &mut step_ctx,
+                    z.view_mut().as_f32_mut()?,
+                    v.view_mut().as_f32_mut()?,
+                )?;
+                moved = Some(step_ctx.checked_next()?);
+                finite(v.floats()?, "velocity hook")?;
+                finite(z.floats()?, "after hook")?;
+            }
+            let dt = step_ctx.next - t_curr;
+            for (zi, vi) in z.view_mut().as_f32_mut()?.iter_mut().zip(v.floats()?) {
+                *zi += dt * vi;
+            }
+            if let Some(h) = self.hook.as_deref_mut() {
+                h.integrated(&step_ctx, z.view_mut().as_f32_mut()?)?;
+            }
+            if self.hook.is_some() || idx + 1 == steps || d.uncond.is_some() {
+                finite(z.floats()?, "Euler integration")?;
+            }
+            if let Some(t) = ticket {
+                t.completed(d.work);
+            }
+        }
+        Ok(z)
     }
 }

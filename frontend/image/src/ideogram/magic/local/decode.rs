@@ -130,6 +130,7 @@ impl Worker {
             let more = batch
                 .step()
                 .map_err(|e| {
+                    self.stopped.store(true, Ordering::Release);
                     for a in &active {
                         let _ = a.call.reply.send(Err(Unavailable(e.to_string()).into()));
                     }

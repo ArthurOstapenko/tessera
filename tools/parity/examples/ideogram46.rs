@@ -43,7 +43,20 @@ fn main() -> Result<(), Error> {
     assert_eq!(seeded.shape, input.shape);
     assert!(seeded.floats()?.iter().all(|v| v.is_finite()));
     assert!(seeded.bytes() == replay.bytes());
-    assert!(pics == pipe.generate_images(&req, Some(&input))?);
+    let repeated = pipe.generate_images(&req, Some(&input))?;
+    let decoded = pipe.decode_latents(&replay, (384, 256))?;
+    assert_eq!((pics.len(), repeated.len(), decoded.len()), (2, 2, 2));
+    for (i, picture) in pics.iter().enumerate() {
+        assert!(picture.image == repeated[i].image && decoded[i] == picture.image);
+        let actual = picture.render.as_ref().ok_or("missing seeded metadata")?;
+        let duplicate = repeated[i]
+            .render
+            .as_ref()
+            .ok_or("missing replay metadata")?;
+        assert_eq!(actual.seed, 18 + i as u32);
+        assert_eq!(duplicate.generator, "provided");
+    }
+    assert!(pipe.decode_latents(&replay, (256, 256)).is_err());
     req.batch.clear();
     assert!(pipe.generate_latents(&req, Some(&input)).is_err());
 

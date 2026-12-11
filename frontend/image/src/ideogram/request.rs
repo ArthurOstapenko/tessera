@@ -89,6 +89,8 @@ pub(crate) struct Plan {
     pub(crate) units: f64,
     pub(super) grids: Vec<Vec<(usize, usize)>>,
     pub(super) bytes: u64,
+    pub(super) only: bool,
+    pub(super) strict_mask: bool,
 }
 
 impl Plan {
@@ -293,6 +295,8 @@ fn sampler(req: &ImageRequest, o: &IdeogramOptions, size: (usize, usize)) -> Res
         units: 0.0,
         grids: Vec::new(),
         bytes: 0,
+        only: false,
+        strict_mask: req.mask_mode == tessera_tasks::api::MaskMode::Strict,
     })
 }
 
@@ -308,6 +312,10 @@ fn check_length(prompt: &str, at: &str) -> Result<(), Error> {
 
 /// Checks `req` from fields and image headers, without decoding.
 pub(crate) fn check(req: &ImageRequest, rules: &Rules) -> Result<Plan, Error> {
+    server_plan(req, rules, false)
+}
+
+pub(super) fn server_plan(req: &ImageRequest, rules: &Rules, only: bool) -> Result<Plan, Error> {
     let n = req.n.max(1);
     let count = req.batch.len() + 1;
     if n.saturating_mul(count) > MOST_IMAGES {
@@ -334,14 +342,24 @@ pub(crate) fn check(req: &ImageRequest, rules: &Rules) -> Result<Plan, Error> {
             )));
         }
     }
-    model_plan(req, rules, true)
+    resolve(req, rules, !only, only)
 }
 
 /// Validates an image request against the model and loaded engines.
 pub(crate) fn model_plan(req: &ImageRequest, rules: &Rules, render: bool) -> Result<Plan, Error> {
+    resolve(req, rules, render, false)
+}
+
+fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Result<Plan, Error> {
+    if only && (req.mask.is_some() || req.change_reference.is_some()) {
+        return Err(invalid(
+            "expand_only does not use a mask or change_reference".into(),
+        ));
+    }
     let all = prompts(req);
     let n = req.n.max(1);
-    let mut use_magic = match (req.magic_prompt, rules.magic()) {
+    let magic = if only { Some(true) } else { req.magic_prompt };
+    let mut use_magic = match (magic, rules.magic()) {
         (Some(false), _) | (None, Err(_)) => false,
         (_, Ok(())) => true,
         (Some(true), Err(super::pipeline::MAGIC_FAILED)) => {
@@ -399,7 +417,7 @@ pub(crate) fn model_plan(req: &ImageRequest, rules: &Rules, render: bool) -> Res
         let ar = lowest_terms_aspect(w, h)?;
         for (&(prompt, _), sizes) in all.iter().zip(&ref_sizes) {
             if let Err(e) = local.check(prompt, &ar, sizes) {
-                if req.magic_prompt.is_none() && o.magic_mode == super::pipeline::MagicMode::Auto {
+                if magic.is_none() && o.magic_mode == super::pipeline::MagicMode::Auto {
                     use_magic = false;
                     break;
                 }
@@ -407,7 +425,18 @@ pub(crate) fn model_plan(req: &ImageRequest, rules: &Rules, render: bool) -> Res
             }
         }
     }
+    if use_magic && let Some(local) = &rules.local {
+        let mut visual = ref_sizes
+            .iter()
+            .map(|sizes| local.visual_bytes(sizes))
+            .collect::<Result<Vec<_>, _>>()?;
+        visual.sort_unstable_by(|a, b| b.cmp(a));
+        for bytes in visual.into_iter().take(o.magic_slots) {
+            source_bytes = source_bytes.saturating_add(bytes);
+        }
+    }
     let mut plan = sampler(req, o, (w, h))?;
+    plan.only = only;
     plan.exact_out = exact_out;
     let out = plan.out();
     if render && o.output_pixels != 0 && out.0.saturating_mul(out.1) > o.output_pixels {
@@ -434,7 +463,7 @@ pub(crate) fn model_plan(req: &ImageRequest, rules: &Rules, render: bool) -> Res
         ));
     }
     plan.use_magic = use_magic;
-    plan.require_magic = req.magic_prompt == Some(true);
+    plan.require_magic = magic == Some(true);
     if plan.guidance != 1.0 {
         let prompt = req.negative_prompt.as_deref().unwrap_or("");
         check_prompt(rules, "negative_prompt", prompt, (false, false, false))?;
@@ -453,7 +482,12 @@ pub(crate) fn model_plan(req: &ImageRequest, rules: &Rules, render: bool) -> Res
             .iter()
             .map(|(x, y)| x * y / PIXELS_PER_REF_TOKEN.pow(2))
             .sum::<usize>();
-        source_bytes = source_bytes.saturating_add((refs * PIXELS_PER_REF_TOKEN.pow(2) * 3) as u64);
+        let rgb = if only {
+            sizes.iter().map(|(x, y)| x * y).max().unwrap_or(0)
+        } else {
+            refs * PIXELS_PER_REF_TOKEN.pow(2)
+        };
+        source_bytes = source_bytes.saturating_add((rgb * 3) as u64);
         plan.units += plan.work(text, refs) * n as f64;
         plan.grids.push(grids);
     }
@@ -469,6 +503,12 @@ pub(crate) fn model_plan(req: &ImageRequest, rules: &Rules, render: bool) -> Res
             "mask and change_reference need snapback on and the output at the first reference image size"
                 .into(),
         ));
+    }
+    if only {
+        plan.restores.fill(false);
+        plan.bytes = source_bytes;
+        plan.units = 0.;
+        return Ok(plan);
     }
     // Retained RGB, mask, RGBA outputs, PNG and JSON copies.
     let pixels = (out.0 * out.1) as u64;

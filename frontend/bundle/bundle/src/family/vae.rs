@@ -30,6 +30,7 @@ fn part(_: &Arch, cut: &Cut) -> Result<Part> {
 tessera_bundle_core::arch!("vae", [Spot::Class("AutoencoderKLFlux2")], part: part);
 
 pub struct Decoder {
+    pub config: Config,
     pub graph: Graph,
     pub weights: Vec<Weight>,
     /// Pixels a side at each level, square callers only.
@@ -39,6 +40,7 @@ pub struct Decoder {
 }
 
 pub struct Encoder {
+    pub config: Config,
     pub graph: Graph,
     pub weights: Vec<Weight>,
     /// `[h, w]` at each level, RGB image first.
@@ -89,6 +91,7 @@ pub fn rect_decoder(
     let sides = config.sides();
     let sizes = config.sizes();
     Ok(Decoder {
+        config,
         graph,
         weights,
         sides,
@@ -106,6 +109,7 @@ pub fn encoder(dir: &Path, latent: [u64; 2], seqs: u64, overrides: &Overrides) -
     let weights = weights(dir, config.bn_eps, None, &graph)?;
     let sizes = config.enc_sizes();
     Ok(Encoder {
+        config,
         graph,
         weights,
         sizes,

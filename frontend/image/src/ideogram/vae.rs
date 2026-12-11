@@ -6,7 +6,10 @@ use std::path::Path;
 use tessera_bundle::Overrides;
 use tessera_bundle::family::vae;
 use tessera_engine::form::BF16_FORM;
-use tessera_engine::vae::{PatchOrder, TAPS, TOKEN, downsample_ids, neighbours_rect, upsample_ids};
+use tessera_engine::vae::{
+    Config, PatchOrder, TAPS, TOKEN, downsample_ids, encode_program, neighbours_rect, program,
+    upsample_ids,
+};
 use tessera_engine::{
     Compute, Graph, Input, Knobs, Model, PathSeg, Pins, Recipe, Resident, Settings, Tensor, Weight,
     is_alloc_oom,
@@ -24,34 +27,79 @@ pub(super) enum Half {
 /// A cache key: the half and its `[h, w]` grid.
 pub(super) type Key = (Half, usize, usize);
 
-/// Models by key in one byte budget, oldest use first.
-pub(super) struct Lru<V> {
+/// Models by grid and packed weights by half, oldest first.
+pub(super) struct Lru<V, P = Packed> {
     items: Vec<(Key, V)>,
+    packs: Vec<(Half, P)>,
+    shared: bool,
     /// Per half, `(cells, bytes)` of its smallest and largest model.
     seen: Vec<(Half, [(u64, u64); 2])>,
 }
 
-impl<V> Default for Lru<V> {
-    fn default() -> Self {
+impl<V, P> Lru<V, P> {
+    pub(super) fn new(shared: bool) -> Self {
         Self {
             items: Vec::new(),
+            packs: Vec::new(),
+            shared,
             seen: Vec::new(),
         }
     }
 }
 
-/// The device bytes of a cached model.
+/// Storage held by a model or its host weights.
 pub(super) trait Held {
     fn held_bytes(&self) -> u64;
 }
 
-impl<V: Held> Lru<V> {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Budget {
+    Shared(u64),
+    Separate { models: u64, packs: u64 },
+}
+
+impl<V: Held, P: Held> Lru<V, P> {
+    /// Count shared memory once, respecting both reserves.
+    pub(super) fn budget(
+        &self,
+        (free, reserve): (Option<u64>, u64),
+        (host, margin): (u64, u64),
+    ) -> Budget {
+        let available =
+            |held: u64, free, reserve| held.saturating_add(free).saturating_sub(reserve);
+        if let Some(device) = free
+            && !self.shared
+        {
+            return Budget::Separate {
+                models: available(self.bytes(), device, reserve),
+                packs: available(self.packed_bytes(), host, margin),
+            };
+        }
+        let held = self.bytes() + self.packed_bytes();
+        let device = available(held, free.unwrap_or(host), reserve);
+        Budget::Shared(device.min(available(held, host, margin)))
+    }
+
+    fn trim(&mut self, budget: Budget, need: u64, keep: usize) {
+        let (Budget::Shared(models) | Budget::Separate { models, .. }) = budget;
+        while self.items.len() > keep && self.bytes().saturating_add(need) > models {
+            self.items.remove(0);
+        }
+        let room = match budget {
+            Budget::Shared(all) => all.saturating_sub(self.bytes()).saturating_sub(need),
+            Budget::Separate { packs, .. } => packs,
+        };
+        while self.packed_bytes() > room {
+            self.packs.remove(0);
+        }
+    }
+
     /// The model for `key`, the rest trimmed to `budget`.
     pub(super) fn get(
         &mut self,
         key: Key,
-        budget: u64,
-        open: impl Fn() -> Result<V, Error>,
+        budget: Budget,
+        open: impl Fn(&mut Option<P>) -> Result<V, Error>,
     ) -> Result<&mut V, Error> {
         let (half, h, w) = key;
         let cells = (h * w) as u64;
@@ -61,28 +109,34 @@ impl<V: Held> Lru<V> {
                 self.items.push(hit);
             }
             None => {
-                // Make room first: a model allocates as it opens.
-                let need = self.need(half, cells).unwrap_or(u64::MAX);
-                while !self.items.is_empty() && self.bytes().saturating_add(need) > budget {
-                    self.items.remove(0);
-                }
-                let model = match open() {
+                let mut pack = self
+                    .packs
+                    .iter()
+                    .position(|(k, _)| *k == half)
+                    .map(|at| self.packs.remove(at).1);
+                // Unknown sizes use actual bytes after opening.
+                self.trim(budget, self.need(half, cells).unwrap_or(0), 0);
+                let model = match open(&mut pack) {
                     Ok(m) => m,
-                    // Out of memory: retry once with nothing else cached.
-                    Err(e) if !self.items.is_empty() && is_alloc_oom(&e) => {
-                        self.items.clear();
-                        open()?
+                    // Retry once with only the required weights.
+                    Err(e)
+                        if (!self.items.is_empty() || !self.packs.is_empty())
+                            && is_alloc_oom(&e) =>
+                    {
+                        self.clear();
+                        open(&mut pack)?
                     }
                     Err(e) => return Err(e),
                 };
                 self.saw(half, cells, model.held_bytes());
                 self.items.push((key, model));
+                if let Some(pack) = pack {
+                    self.packs.push((half, pack));
+                }
             }
         }
         // The model in use stays, whatever it holds.
-        while self.items.len() > 1 && self.bytes() > budget {
-            self.items.remove(0);
-        }
+        self.trim(budget, 0, 1);
         Ok(&mut self.items.last_mut().expect("the model in use").1)
     }
 
@@ -118,18 +172,25 @@ impl<V: Held> Lru<V> {
         self.items.iter().map(|(_, v)| v.held_bytes()).sum()
     }
 
+    pub(super) fn packed_bytes(&self) -> u64 {
+        self.packs.iter().map(|(_, p)| p.held_bytes()).sum()
+    }
+
     pub(super) fn clear(&mut self) {
         self.items.clear();
+        self.packs.clear();
     }
 
     /// Drops every model of `half`.
     pub(super) fn clear_half(&mut self, half: Half) {
         self.items.retain(|(k, _)| k.0 != half);
+        self.packs.retain(|(k, _)| *k != half);
     }
 
     /// Drops the model for `key`, as after a failed run.
     pub(super) fn remove(&mut self, key: Key) {
         self.items.retain(|(k, _)| *k != key);
+        self.packs.retain(|(k, _)| *k != key.0);
     }
 }
 
@@ -145,6 +206,78 @@ impl Held for Vae {
             Vae::Decoder(d) => d.held_bytes(),
             Vae::Encoder(e) => e.held_bytes(),
         }
+    }
+}
+
+/// One pipeline's weights, independent of the image grid.
+pub(super) struct Packed {
+    config: Config,
+    recipe: Recipe,
+    weights: Vec<Weight>,
+    bytes: u64,
+}
+
+impl Held for Packed {
+    fn held_bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+impl Lru<Vae> {
+    pub(super) fn open(
+        &mut self,
+        key: Key,
+        budget: Budget,
+        dir: &Path,
+        settings: &Settings,
+        overrides: &Overrides,
+        shape: &Knobs,
+    ) -> Result<&mut Vae, Error> {
+        let (half, h, w) = key;
+        let grid = [h as u64, w as u64];
+        let build = match half {
+            Half::Decoder => program,
+            Half::Encoder => encode_program,
+        };
+        self.get(key, budget, |slot| {
+            let (graph, packed) = match slot {
+                Some(p) => {
+                    p.config.grid = grid;
+                    (build(&p.config), p)
+                }
+                None => {
+                    let (config, graph, weights) = match half {
+                        Half::Decoder => {
+                            let d = vae::rect_decoder(
+                                dir,
+                                grid,
+                                1,
+                                PatchOrder::SpatialFirst,
+                                Some((&LATENT_SHIFT, &LATENT_SCALE)),
+                                overrides,
+                            )?;
+                            (d.config, d.graph, d.weights)
+                        }
+                        Half::Encoder => {
+                            let e = vae::encoder(dir, grid, 1, overrides)?;
+                            (e.config, e.graph, e.weights)
+                        }
+                    };
+                    let packed = pack_vae_bf16(config, &graph, weights, shape)?;
+                    (graph, slot.insert(packed))
+                }
+            };
+            let mut model = Model::open(graph, &packed.recipe, settings)?;
+            model.load(&packed.weights)?;
+            match half {
+                Half::Decoder => {
+                    VaeDecoder::new(model, [h, w], &packed.config.sizes()).map(Vae::Decoder)
+                }
+                Half::Encoder => {
+                    VaeEncoder::new(model, [h, w], &packed.config.enc_sizes()).map(Vae::Encoder)
+                }
+            }
+        })
     }
 }
 
@@ -168,34 +301,17 @@ impl Held for VaeDecoder {
 }
 
 impl VaeDecoder {
-    pub(super) fn open(
-        dir: &Path,
-        grid: [usize; 2],
-        settings: &Settings,
-        overrides: &Overrides,
-        shape: &Knobs,
-    ) -> Result<Self, Error> {
-        let d = vae::rect_decoder(
-            dir,
-            [grid[0] as u64, grid[1] as u64],
-            1,
-            PatchOrder::SpatialFirst,
-            Some((&LATENT_SHIFT, &LATENT_SCALE)),
-            overrides,
-        )?;
-        let (recipe, weights) = pack_vae_bf16(&d.graph, d.weights, shape)?;
-        let mut model = Model::open(d.graph, &recipe, settings)?;
-        model.load(&weights)?;
-        let mut neighbours = Vec::with_capacity(d.sizes.len() * 2 - 1);
-        for &[h, w] in &d.sizes {
+    fn new(model: Model, grid: [usize; 2], sizes: &[[u64; 2]]) -> Result<Self, Error> {
+        let mut neighbours = Vec::with_capacity(sizes.len() * 2 - 1);
+        for &[h, w] in sizes {
             let (h, w) = (h as usize, w as usize);
             neighbours.push(table(h * w, move || neighbours_rect([h, w])));
         }
-        for &[h, w] in &d.sizes[..d.sizes.len() - 1] {
+        for &[h, w] in &sizes[..sizes.len() - 1] {
             let (h, w) = (h as usize, w as usize);
             neighbours.push(table(4 * h * w, move || upsample_ids([h, w])));
         }
-        let &[oh, ow] = d.sizes.last().ok_or("VAE decoder has no levels")?;
+        let &[oh, ow] = sizes.last().ok_or("VAE decoder has no levels")?;
         Ok(Self {
             model,
             grid,
@@ -243,27 +359,17 @@ impl Held for VaeEncoder {
 }
 
 impl VaeEncoder {
-    pub(super) fn open(
-        dir: &Path,
-        lat_hw: [usize; 2],
-        settings: &Settings,
-        overrides: &Overrides,
-        shape: &Knobs,
-    ) -> Result<Self, Error> {
-        let e = vae::encoder(dir, [lat_hw[0] as u64, lat_hw[1] as u64], 1, overrides)?;
-        let (recipe, weights) = pack_vae_bf16(&e.graph, e.weights, shape)?;
-        let mut model = Model::open(e.graph, &recipe, settings)?;
-        model.load(&weights)?;
-        let mut ids = Vec::with_capacity(e.sizes.len() * 2 - 1);
-        for &[h, w] in &e.sizes {
+    fn new(model: Model, lat_hw: [usize; 2], sizes: &[[u64; 2]]) -> Result<Self, Error> {
+        let mut ids = Vec::with_capacity(sizes.len() * 2 - 1);
+        for &[h, w] in sizes {
             let (h, w) = (h as usize, w as usize);
             ids.push(table(h * w, move || neighbours_rect([h, w])));
         }
-        for &[h, w] in &e.sizes[..e.sizes.len() - 1] {
+        for &[h, w] in &sizes[..sizes.len() - 1] {
             let (h, w) = (h as usize, w as usize);
             ids.push(table((h / 2) * (w / 2), move || downsample_ids([h, w])));
         }
-        let &[ih, iw] = e.sizes.first().ok_or("VAE encoder has no levels")?;
+        let &[ih, iw] = sizes.first().ok_or("VAE encoder has no levels")?;
         Ok(Self {
             model,
             in_hw: [ih as usize, iw as usize],
@@ -293,10 +399,11 @@ impl VaeEncoder {
 }
 
 fn pack_vae_bf16(
+    config: Config,
     graph: &Graph,
     weights: Vec<Weight>,
     shape: &Knobs,
-) -> Result<(Recipe, Vec<Weight>), Error> {
+) -> Result<Packed, Error> {
     let mut pins = Pins::default().activations(BF16_FORM);
     let mut out = Vec::with_capacity(weights.len());
     for (meta, w) in graph.weights.iter().zip(weights) {
@@ -317,5 +424,18 @@ fn pack_vae_bf16(
         shape: shape.clone(),
         ..Recipe::default()
     };
-    Ok((recipe, out))
+    let bytes = out
+        .iter()
+        .map(|w| match w {
+            Weight::Floats(t) => t.bytes().len() as u64,
+            Weight::Packed(_, v) => v.capacity() as u64,
+            Weight::Filed(_, _) => 0,
+        })
+        .sum();
+    Ok(Packed {
+        config,
+        recipe,
+        weights: out,
+        bytes,
+    })
 }

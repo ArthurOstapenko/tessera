@@ -1,0 +1,163 @@
+//! Image requests and results.
+use super::{Error, Image, InvalidRequest, Sizes};
+
+/// How an edit mask affects the final picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskMode {
+    #[default]
+    Auto,
+    Luma,
+    Strict,
+}
+
+/// The expansion of one prompt, before painting.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Revision {
+    pub revised_prompt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brief: Option<String>,
+    pub seed: u32,
+}
+
+/// The grids and seed used for one rendered picture.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct RenderInfo {
+    pub seed: u32,
+    pub generator: &'static str,
+    pub generated: (usize, usize),
+    pub references: Vec<(usize, usize)>,
+    pub snapback: bool,
+}
+
+/// Rectangular image generation or edit request.
+#[derive(Clone, Debug, Default)]
+pub struct ImageRequest {
+    pub prompt: String,
+    pub n: usize,
+    pub seed: u32,
+    /// Target `(width, height)` in pixels, or `None` for model default.
+    pub size: Option<(usize, usize)>,
+    /// Encoded reference image bytes for image-to-image editing.
+    pub references: Vec<Vec<u8>>,
+    /// More batch prompts, each with its own references.
+    pub batch: Vec<(String, Vec<Vec<u8>>)>,
+    /// Snapback only: transparent (OpenAI), else bright, pixels mark changes.
+    pub mask: Option<Vec<u8>>,
+    pub mask_mode: MaskMode,
+    /// Refuse automatic downscaling below the model grid.
+    pub exact_grid: bool,
+    /// Explicit ascending Euler boundaries, including both endpoints.
+    pub times: Option<Vec<f32>>,
+    /// Optional alternate change-detection reference image for snapback.
+    pub change_reference: Option<Vec<u8>>,
+    pub magic_prompt: Option<bool>,
+    pub snapback: Option<bool>,
+    pub steps: Option<usize>,
+    pub mu: Option<f64>,
+    pub std: Option<f64>,
+    pub alpha: Option<f64>,
+    pub guidance: Option<f32>,
+    /// Text used by the independent CFG pass.
+    pub negative_prompt: Option<String>,
+    pub verify_caption: Option<bool>,
+}
+
+/// One prompt, or a batch, in a JSON image request.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(untagged)]
+pub enum Prompts {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Prompts {
+    /// The prompts in order. A batch must not be empty.
+    pub fn list(self) -> Result<Vec<String>, String> {
+        match self {
+            Self::One(p) => Ok(vec![p]),
+            Self::Many(all) if all.is_empty() => Err("`prompt` list is empty".into()),
+            Self::Many(all) => Ok(all),
+        }
+    }
+}
+
+/// A picture and the Magic Prompt rewrite of its prompt.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Painted {
+    pub image: Image,
+    pub render: Option<RenderInfo>,
+    /// The caption the model read, when Magic Prompt wrote one.
+    pub caption: Option<String>,
+    /// The text-to-image brief the caption came from.
+    pub brief: Option<String>,
+}
+
+impl From<Image> for Painted {
+    fn from(image: Image) -> Self {
+        Self {
+            image,
+            render: None,
+            caption: None,
+            brief: None,
+        }
+    }
+}
+
+/// Results with their memory reservation, held through serialization.
+pub type ReservedImages = (Vec<Painted>, Box<dyn Send>);
+
+/// Prompts to pictures. Calls can block.
+pub trait GenerateImage: Send + Sync {
+    fn sizes(&self) -> Sizes;
+    /// `n` pictures, `size` a side, repeatable from `seed`.
+    fn generate(&self, prompt: &str, n: usize, seed: u32, size: usize)
+    -> Result<Vec<Image>, Error>;
+
+    /// Whether this painter accepts arbitrary `WxH` rectangular sizes.
+    fn supports_rect(&self) -> bool {
+        false
+    }
+
+    /// Whether this painter supports image-to-image reference edits.
+    fn supports_edits(&self) -> bool {
+        false
+    }
+
+    /// Rewrites prompts without sampling pictures.
+    fn expand(&self, _: &ImageRequest) -> Result<Vec<Revision>, Error> {
+        Err(InvalidRequest("this model cannot expand prompts".into()).into())
+    }
+
+    /// [`Self::generate_request`], with the caption Magic Prompt wrote for each picture.
+    fn generate_painted(&self, req: &ImageRequest) -> Result<Vec<Painted>, Error> {
+        let images = self.generate_request(req)?;
+        Ok(images.into_iter().map(Painted::from).collect())
+    }
+
+    fn reserved_images(&self, req: &ImageRequest) -> Result<ReservedImages, Error> {
+        Ok((self.generate_painted(req)?, Box::new(())))
+    }
+
+    /// Generates or edits images from a full `ImageRequest`.
+    fn generate_request(&self, req: &ImageRequest) -> Result<Vec<Image>, Error> {
+        if req.negative_prompt.is_some() {
+            return Err(
+                InvalidRequest("this model does not support negative prompts".into()).into(),
+            );
+        }
+        if !req.references.is_empty() {
+            return Err("this image model does not support reference image edits".into());
+        }
+        if !req.batch.is_empty() {
+            return Err(InvalidRequest("this image model takes one prompt".into()).into());
+        }
+        let s = self.sizes();
+        let side = match req.size {
+            Some((w, h)) if w == h => s.square(w).map_err(Error::from)?,
+            Some(_) => return Err("this image model only supports square sizes".into()),
+            None => s.default,
+        };
+        self.generate(&req.prompt, req.n, req.seed, side)
+    }
+}

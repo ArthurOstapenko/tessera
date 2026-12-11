@@ -38,6 +38,7 @@ const IDEOGRAM_FLAGS: &[Flag] = &[
     Flag::switch("--no-magic-prompt-grammar"),
     Flag::switch("--magic-prompt-prefix-cache"),
     Flag::switch("--fp8-attention"),
+    Flag::switch("--device-euler"),
     Flag::switch("--magic-prompt-cross-batch"),
     Flag::count("--magic-prompt-lookahead", "<tokens>"),
     Flag::count("--magic-prompt-slots", "<n>"),
@@ -132,6 +133,7 @@ fn open_ideogram(load: &Load, settings: Settings) -> Result<(), String> {
     opts.magic_lookahead = load.count("--magic-prompt-lookahead", opts.magic_lookahead);
     opts.magic_slots = load.count("--magic-prompt-slots", opts.magic_slots);
     opts.magic_prefix_cache = load.on("--magic-prompt-prefix-cache");
+    opts.device_euler = load.on("--device-euler");
     opts.fp8_attention = load.on("--fp8-attention");
     opts.fp8_attention_steps = load.count("--fp8-attention-steps", opts.fp8_attention_steps);
     opts.shape = o.knobs();

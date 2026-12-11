@@ -22,11 +22,12 @@ const SERVER_MODEL_NAME: &str = "magic-prompt-llm";
 /// Files a LoRA server client reads from the adapter folder.
 const SERVER_FILES: [&str; 2] = ["system_prompts.json", "generation_config.json"];
 /// Files the local engine reads. The weights come last.
-const LORA_FILES: [&str; 6] = [
+const LORA_FILES: [&str; 7] = [
     "adapter_config.json",
     "generation_config.json",
     "system_prompts.json",
     "tokenizer.json",
+    "tokenizer_config.json",
     "lm_head.safetensors",
     "adapter_model.safetensors",
 ];
@@ -283,7 +284,8 @@ pub(crate) fn planned_bytes(
     let merged = vh * n(v, "spatial_merge_size")?.pow(2);
     let mergers = 1 + v["deepstack_visual_indexes"].as_array().map_or(0, Vec::len);
     let blocks = depth * (4 * vh * vh + 2 * vh * n(v, "intermediate_size")?);
-    let vision = blocks + mergers * merged * (merged + n(v, "out_hidden_size")?);
+    let hidden = n(v, "out_hidden_size")?;
+    let vision = blocks + mergers * merged * (merged + hidden);
     let adapter = dir.join(LORA_SUBFOLDER);
     let prompts = SystemPrompts::load(&adapter)?;
     let tokenizer = Hf::open_dir(&adapter)?;
@@ -333,6 +335,7 @@ pub(crate) fn planned_bytes(
         limit,
         spare,
         row_bytes,
+        visual_width: (mergers * hidden) as u64,
     };
     Ok((fixed + initial as u64 * row_bytes, context))
 }

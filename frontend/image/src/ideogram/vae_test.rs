@@ -1,4 +1,4 @@
-use crate::ideogram::vae::{Half, Held, Lru};
+use crate::ideogram::vae::{Budget, Half, Held, Lru};
 use std::cell::Cell;
 
 struct Sized(u64);
@@ -11,10 +11,15 @@ impl Held for Sized {
 
 #[test]
 fn lru_keeps_budget() {
-    let (mut lru, opened, fails) = (Lru::default(), Cell::new(0), Cell::new(Vec::new()));
+    let mut lru = Lru::<Sized, Sized>::new(true);
+    let (opened, packed, fails) = (Cell::new(0), Cell::new(0), Cell::new(Vec::new()));
     let mut get = |half, cells: usize, budget| {
-        let open = || {
+        let open = |slot: &mut Option<Sized>| {
             opened.set(opened.get() + 1);
+            slot.get_or_insert_with(|| {
+                packed.set(packed.get() + 1);
+                Sized(10)
+            });
             let mut left: Vec<&str> = fails.take();
             let failed = left.pop();
             fails.set(left);
@@ -23,35 +28,86 @@ fn lru_keeps_budget() {
                 None => Ok(Sized(100 + 4 * cells as u64)),
             }
         };
-        let got = lru.get((half, 1, cells), budget, open).map(|_| ());
-        (got.is_ok(), opened.get(), lru.bytes())
+        let got = lru
+            .get((half, 1, cells), Budget::Shared(budget), open)
+            .map(|_| ());
+        (
+            got.is_ok(),
+            opened.get(),
+            packed.get(),
+            lru.bytes(),
+            lru.packed_bytes(),
+        )
     };
     let (dec, enc) = (Half::Decoder, Half::Encoder);
-    // Unseen halves empty the cache. Two sizes fit a line.
+    // Both halves stay warm across grid changes.
     let seen = [
         get(dec, 1, 300),
-        get(dec, 1, 300),
         get(enc, 1, 300),
-        get(dec, 3, 300),
+        get(dec, 1, 300),
+        get(dec, 3, 600),
         get(dec, 1, 300),
         get(dec, 10, 300),
     ];
     let want = [
-        (true, 1, 104),
-        (true, 1, 104),
-        (true, 2, 104),
-        (true, 3, 112),
-        (true, 4, 216),
-        (true, 5, 244),
+        (true, 1, 1, 104, 10),
+        (true, 2, 2, 208, 20),
+        (true, 2, 2, 208, 20),
+        (true, 3, 2, 320, 20),
+        (true, 3, 2, 216, 20),
+        (true, 4, 2, 244, 20),
     ];
     assert_eq!(seen, want);
     // Allocation failures empty the cache and retry. Others fail.
     fails.set(vec!["cuMemAlloc: CUDA_ERROR_OUT_OF_MEMORY"]);
-    assert_eq!(get(dec, 5, 1000), (true, 7, 120));
+    assert_eq!(get(dec, 5, 1000), (true, 6, 2, 120, 10));
     fails.set(vec!["bad knob"]);
-    assert_eq!(get(dec, 6, 1000), (false, 8, 120));
+    assert_eq!(get(enc, 6, 1000), (false, 7, 3, 120, 10));
     lru.remove((dec, 1, 5));
     assert_eq!(lru.bytes(), 0);
+    assert_eq!(lru.packed_bytes(), 0);
+}
+
+#[test]
+fn weight_budget() {
+    let mut lru = Lru::<Sized, Sized>::new(false);
+    let key = (Half::Decoder, 4, 5);
+    let open = |p: &mut Option<Sized>| {
+        *p = Some(Sized(20));
+        Ok(Sized(100))
+    };
+    let budget = lru.budget((Some(105), 5), (40, 20));
+    lru.get(key, budget, open).unwrap();
+    assert_eq!((lru.bytes(), lru.packed_bytes()), (100, 20));
+    let shared = lru.budget((None, 5), (10, 15));
+    assert_eq!(shared, Budget::Shared(115));
+    lru.get(key, shared, open).unwrap();
+    assert_eq!((lru.bytes(), lru.packed_bytes()), (100, 0));
+    lru.get((Half::Encoder, 1, 1), budget, open).unwrap();
+    lru.clear_half(Half::Encoder);
+    assert_eq!((lru.bytes(), lru.packed_bytes()), (0, 0));
+    let shared = Lru::<Sized, Sized>::new(true);
+    assert_eq!(shared.budget((Some(105), 5), (40, 20)), Budget::Shared(20));
+}
+
+#[test]
+fn grid_weights() {
+    use tessera_engine::vae::{Config, PatchOrder, encode_program, program};
+    let mut c = Config {
+        grid: [64, 64],
+        widths: vec![512, 512, 256, 128],
+        layers: 2,
+        depth: 3,
+        bn_eps: 1e-4,
+        order: PatchOrder::SpatialFirst,
+        max_seqs: 1,
+    };
+    for build in [program, encode_program] {
+        let weights = build(&c).weights;
+        c.grid = [96, 48];
+        assert_eq!(build(&c).weights, weights);
+        c.grid = [64, 64];
+    }
 }
 
 #[test]

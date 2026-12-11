@@ -83,6 +83,14 @@ impl Run<&Model> for Image {
         if prompt.is_empty() || n == 0 {
             return Err(Usage("image needs a prompt and an --n above 0".into()).into());
         }
+        if self.times.is_some()
+            && self
+                .pipeline
+                .iter()
+                .any(|flag| matches!(flag.as_str(), "--steps" | "--mu" | "--alpha" | "--std"))
+        {
+            return Err(Usage("--times conflicts with sampler flags".into()).into());
+        }
         let image = model.image.as_ref();
         let image = image.ok_or("the model cannot make pictures")?;
         let sizes = image.sizes();

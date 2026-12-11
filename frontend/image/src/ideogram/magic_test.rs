@@ -168,6 +168,7 @@ fn magic_retries_bad_answers() {
 #[test]
 fn local_context() {
     use super::request::{Rules, model_plan};
+    use std::sync::atomic::{AtomicBool, Ordering};
     let tokenizer = || Hf::from_json(TOKENIZER.as_bytes()).unwrap();
     let mut plan = LocalContext {
         tokenizer: tokenizer(),
@@ -176,6 +177,7 @@ fn local_context() {
         limit: 32768,
         spare: 0,
         row_bytes: 8,
+        visual_width: 4 * 4096,
     };
     let check = |text: &str, n| plan.check(text, "1:1", &vec![(1024, 1024); n]).unwrap();
     let now = plan.initial;
@@ -191,8 +193,15 @@ fn local_context() {
     let rows = check("edit", 1);
     let wide = plan.check("edit", "1:1", &[(4096, 2048)]).unwrap();
     assert_eq!(wide, rows - 512);
+    let bytes = plan.visual_bytes(&[(4096, 2048), (1024, 1024)]).unwrap();
+    assert_eq!(bytes, (512 + 1024) * 4 * 4096 * 8);
     let open = |n| (n == now).then_some(n).ok_or("out of memory".into());
-    assert_eq!(local::reopen(now, rows, open).unwrap_err().1, Some(now));
+    let stopped = AtomicBool::new(false);
+    let retry = |n| local::reopen(n, rows, open, &stopped).unwrap_err().1;
+    assert_eq!(retry(now), Some(now));
+    assert!(!stopped.load(Ordering::Acquire));
+    assert_eq!(retry(now - 1), None);
+    assert!(stopped.load(Ordering::Acquire));
     plan.limit = rows - 1;
     let mut rules = Rules::new(Default::default(), 4096, Ok(()), Arc::new(tokenizer()));
     rules.local = Some(Arc::new(plan));

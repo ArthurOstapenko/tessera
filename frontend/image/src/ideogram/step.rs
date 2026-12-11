@@ -244,15 +244,23 @@ pub(super) fn run_step(
     z: &Tensor,
     mod_all: Input<'_>,
 ) -> Result<Tensor, Error> {
-    let inputs = [
+    let inputs = step_inputs(conds, Input::Host(z), mod_all);
+    Ok(step_m.run_inputs(&inputs)?.swap_remove(0))
+}
+
+pub(super) fn step_inputs<'a>(
+    conds: &'a StepConds,
+    z: Input<'a>,
+    mod_all: Input<'a>,
+) -> [Input<'a>; 6] {
+    [
         Input::Resident(&conds.cond_h),
-        Input::Host(z),
+        z,
         Input::Resident(&conds.img_ind),
         mod_all,
         Input::Resident(&conds.positions),
         Input::Resident(&conds.bounds),
-    ];
-    Ok(step_m.run_inputs(&inputs)?.swap_remove(0))
+    ]
 }
 
 /// 255 where `alpha` is 0, if any pixel is translucent.

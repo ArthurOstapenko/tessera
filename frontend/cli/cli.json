@@ -254,6 +254,10 @@
           "takes": false
         },
         {
+          "flag": "--device-euler",
+          "takes": false
+        },
+        {
           "flag": "--magic-prompt-cross-batch",
           "takes": false
         },
@@ -681,6 +685,10 @@
         },
         {
           "flag": "--fp8-attention",
+          "takes": false
+        },
+        {
+          "flag": "--device-euler",
           "takes": false
         },
         {
@@ -1178,6 +1186,10 @@
           "takes": false
         },
         {
+          "flag": "--device-euler",
+          "takes": false
+        },
+        {
           "flag": "--magic-prompt-cross-batch",
           "takes": false
         },
@@ -1627,6 +1639,10 @@
         },
         {
           "flag": "--fp8-attention",
+          "takes": false
+        },
+        {
+          "flag": "--device-euler",
           "takes": false
         },
         {
@@ -2096,6 +2112,10 @@
           "takes": false
         },
         {
+          "flag": "--device-euler",
+          "takes": false
+        },
+        {
           "flag": "--magic-prompt-cross-batch",
           "takes": false
         },
@@ -2426,6 +2446,10 @@
             },
             {
               "flag": "--fp8-attention",
+              "takes": false
+            },
+            {
+              "flag": "--device-euler",
               "takes": false
             },
             {

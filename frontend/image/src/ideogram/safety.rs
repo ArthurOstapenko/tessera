@@ -201,7 +201,9 @@ pub(crate) fn screen_prompt(keys: &HiveKeys, prompt: &str) -> Result<(), Error> 
         return Ok(());
     };
     // Hive reads 1024 units, so longer prompts go in windows.
+    let peer = tessera_http::Peer::current();
     for window in text_windows(prompt).into_iter().filter(|w| !w.is_empty()) {
+        super::wanted(peer.as_ref())?;
         let body = serde_json::to_string(&json!({"input": [{"text": window}]}))?;
         let sent = tessera_http::client::AGENT
             .post(HIVE_TEXT_URL)

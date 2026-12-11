@@ -8,7 +8,8 @@ use super::{
 };
 use crate::ideogram::pipeline::IdeogramOptions;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
 mod decode;
@@ -121,6 +122,7 @@ impl Opener {
 
 /// The Magic Prompt worker thread's state.
 struct Worker {
+    stopped: Arc<AtomicBool>,
     opener: Opener,
     tokenizer: Hf,
     stop: Vec<u32>,
@@ -201,7 +203,7 @@ impl Worker {
             drop(engine);
             let progress = Progress::default();
             let open = |rows| self.opener.open(rows, &progress).map(|o| o.engine);
-            match reopen(self.context, next, open) {
+            match reopen(self.context, next, open, &self.stopped) {
                 Ok(grown) => {
                     engine = grown;
                     self.context = next;
@@ -222,15 +224,19 @@ pub(crate) fn reopen<T>(
     now: usize,
     next: usize,
     open: impl Fn(usize) -> Result<T, String>,
+    stopped: &AtomicBool,
 ) -> Result<T, (Unavailable, Option<T>)> {
     open(next).map_err(|e| {
         let why = format!("magic prompt cannot grow to {next} rows: {e}");
         match open(now) {
             Ok(old) => (Unavailable(why), Some(old)),
-            Err(e) => (
-                Unavailable(format!("{why}, cannot restore {now} rows: {e}")),
-                None,
-            ),
+            Err(e) => {
+                stopped.store(true, Ordering::Release);
+                (
+                    Unavailable(format!("{why}, cannot restore {now} rows: {e}")),
+                    None,
+                )
+            }
         }
     })
 }
@@ -238,15 +244,14 @@ pub(crate) fn reopen<T>(
 /// Local LoRA-merged Qwen3-VL Magic Prompt with persistent Prefix KV Cache.
 pub(crate) struct LocalMagicPrompt {
     plan: Arc<LocalContext>,
-    tx: Mutex<Option<mpsc::Sender<LocalCall>>>,
+    stopped: Arc<AtomicBool>,
+    tx: Option<mpsc::Sender<LocalCall>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for LocalMagicPrompt {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.tx.lock() {
-            guard.take();
-        }
+        self.tx.take();
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -290,6 +295,8 @@ impl LocalMagicPrompt {
         let sizer_scope = tessera_engine::sizer::current_scope();
         let (tx, rx) = mpsc::channel::<LocalCall>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let status = stopped.clone();
         let handle = std::thread::Builder::new()
             .name("tessera-magic-prompt".into())
             .spawn(move || {
@@ -347,6 +354,7 @@ impl LocalMagicPrompt {
                     return;
                 };
                 let worker = Worker {
+                    stopped: status,
                     opener,
                     tokenizer: opened.tokenizer,
                     stop: opened.stop,
@@ -363,7 +371,8 @@ impl LocalMagicPrompt {
             .map_err(Error::from)?;
         Ok(Self {
             plan,
-            tx: Mutex::new(Some(tx)),
+            stopped,
+            tx: Some(tx),
             worker: Some(handle),
         })
     }
@@ -380,7 +389,10 @@ impl LocalMagicPrompt {
         }
         let (ids, rows) = self.plan.turn(text, ask.sizes, limit.tokens)?;
         let (tx, rx) = mpsc::channel();
-        let stopped = || Unavailable("magic prompt worker stopped".into());
+        let stopped = || {
+            self.stopped.store(true, Ordering::Release);
+            Unavailable("magic prompt worker stopped".into())
+        };
         let call = LocalCall {
             kind,
             ids,
@@ -391,13 +403,11 @@ impl LocalMagicPrompt {
             reply: tx,
             peer: ask.peer.clone(),
         };
-        let sender = self.tx.lock().map_err(|_| stopped())?;
-        sender
+        self.tx
             .as_ref()
             .ok_or_else(stopped)?
             .send(call)
             .map_err(|_| stopped())?;
-        drop(sender);
         match rx.recv_timeout(limit.remaining()?) {
             Ok(got) => got,
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(stopped().into()),
@@ -435,7 +445,8 @@ impl LocalMagicPrompt {
 
     /// Whether the worker thread still runs.
     pub fn alive(&self) -> bool {
-        self.worker.as_ref().is_some_and(|w| !w.is_finished())
+        !self.stopped.load(Ordering::Acquire)
+            && self.worker.as_ref().is_some_and(|w| !w.is_finished())
     }
 
     /// Expands a T2I or I2I prompt into Ideogram 4.6 JSON.

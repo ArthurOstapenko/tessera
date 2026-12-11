@@ -334,6 +334,29 @@ struct StepWeights {
     final_linear_bias: Vector,
 }
 
+/// Separate launches keep the Euler product rounded to F32.
+pub fn euler_program(max_rows: u64) -> [Graph; 2] {
+    let model = || {
+        Model::new(vec![
+            Dim::bounded(IMG_ROWS, max_rows),
+            Dim::fixed(IN_CH, IN_CHANNELS),
+        ])
+    };
+    let row = || port(Role::Tokens, [IMG_ROWS, IN_CH], DType::F32);
+    let scale = model();
+    let [v, dt] = scale.entry(
+        EntryKind::Forward,
+        [row(), port(Role::Keys, [IN_CH], DType::F32)],
+    );
+    let delta = v.mul_vector(&Vector::of(dt));
+    let add = model();
+    let [z, d] = add.entry(EntryKind::Forward, [row(), row()]);
+    [
+        scale.finish([(Role::Logits, &delta)]),
+        add.finish([(Role::Logits, &z.add(&d))]),
+    ]
+}
+
 /// Single Euler denoising step graph with precomputed conditioning and AdaLN.
 pub fn step_program(c: &Config) -> Graph {
     let m = Model::new(c.step_dims());

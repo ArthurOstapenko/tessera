@@ -221,3 +221,14 @@ fn sampler_boundaries() {
     let p = check(&req, &rules()).unwrap();
     assert_eq!((p.steps, p.sched.at(1, p.steps)), (2, 0.3));
 }
+
+#[test]
+fn expand_without_output() {
+    let mut r = rules();
+    r.opts.output_pixels = 1;
+    let r = Rules::new(r.opts, r.max_img, Ok(()), r.tokenizer);
+    let req = cat();
+    assert!(check(&req, &r).is_err());
+    let p = super::request::server_plan(&req, &r, true).unwrap();
+    assert!(p.require_magic && p.only && p.bytes == 0 && p.units == 0.);
+}

@@ -361,9 +361,16 @@ fn respond(
 
 /// Paints `req`: the images JSON, or an OpenAI error.
 fn answer(paint: &dyn GenerateImage, req: &ImageRequest, served: &Served) -> Response {
-    match paint.generate_painted(req) {
-        Ok(painted) => {
-            let data: Vec<Value> = painted.iter().map(picture).collect();
+    match paint.reserved_images(req) {
+        Ok((painted, _guard)) => {
+            let mut data = Vec::with_capacity(painted.len());
+            let peer = tessera_http::Peer::current();
+            for item in painted {
+                if let Err(e) = crate::ideogram::wanted(peer.as_ref()) {
+                    return failure(&e);
+                }
+                data.push(picture(&item));
+            }
             Response::json(200, &json!({"created": served.created, "data": data}))
         }
         Err(e) => failure(&e),

@@ -59,7 +59,7 @@ impl Piece {
         let first = self.refs.is_empty();
         let snap = plan.grids[prompt_index][self.refs.len()];
         let restore = restore.filter(|_| first);
-        if restore.is_some() && plan.fitted {
+        if restore.is_some() && plan.fitted && !plan.strict_mask {
             self.probe = Some(fit(im, plan.size, resize_lanczos));
         }
         let at = |to: (usize, usize), resize: Resize| match to == size {
@@ -96,8 +96,10 @@ impl Job {
         hive: &HiveKeys,
         mode: &MagicMode,
     ) -> Result<Job, Error> {
+        let peer = tessera_http::Peer::current();
         let all = prompts(req);
         for (prompt, _) in &all {
+            super::wanted(peer.as_ref())?;
             screen_prompt(hive, prompt)?;
         }
         if plan.negative_ids.is_some()
@@ -105,6 +107,7 @@ impl Job {
         {
             screen_prompt(hive, prompt)?;
         }
+        super::wanted(peer.as_ref())?;
         let finish = Finish::new(req, &plan, hive)?;
         let mut pieces = Vec::with_capacity(all.len());
         let hosted = matches!(mode, MagicMode::Hosted { .. });
@@ -115,14 +118,21 @@ impl Job {
                 let what = format!("reference image {i}");
                 // One whole decode at a time bounds request memory.
                 let lock = DECODING.lock().unwrap_or_else(PoisonError::into_inner);
+                super::wanted(peer.as_ref())?;
                 let im = decode_image(bytes).map_err(|e| InvalidRequest(format!("{what}: {e}")))?;
+                super::wanted(peer.as_ref())?;
                 if plan.use_magic {
                     piece.magic.push(bytes, &im, hosted)?;
                 }
                 let im = Arc::new(im);
-                let used = piece.keep(&im, restore, &plan, k);
+                let used = if plan.only {
+                    im.clone()
+                } else {
+                    piece.keep(&im, restore, &plan, k)
+                };
                 drop((lock, im));
                 // Hive sees the largest copy used, not the upload.
+                super::wanted(peer.as_ref())?;
                 screen_image(hive, (&what, "input"), &used)?;
             }
             pieces.push(piece);
@@ -148,6 +158,7 @@ pub(crate) struct Finish {
     /// `change_ref` at a fitted generation size.
     change_probe: Option<RgbImage>,
     hive: HiveKeys,
+    peer: Option<tessera_http::Peer>,
 }
 
 impl Finish {
@@ -169,11 +180,13 @@ impl Finish {
                     .map_err(|e| InvalidRequest(format!("change_reference: {e}")))?;
                 if plan.fitted {
                     change_probe = Some(fit(&im, plan.size, resize_lanczos));
-                }
-                let out = plan.out();
-                match (im.width, im.height) == out {
-                    true => Some(im),
-                    false => Some(fit(&im, out, resize_lanczos)),
+                    None
+                } else {
+                    let out = plan.out();
+                    match (im.width, im.height) == out {
+                        true => Some(im),
+                        false => Some(fit(&im, out, resize_lanczos)),
+                    }
                 }
             }
         };
@@ -184,11 +197,13 @@ impl Finish {
             change_ref,
             change_probe,
             hive: hive.clone(),
+            peer: tessera_http::Peer::current(),
         })
     }
 
     /// Resizes, restores and screens one decoded image of `piece`.
     pub(crate) fn finish(&self, piece: &Piece, rgb: RgbImage) -> Result<Image, Error> {
+        super::wanted(self.peer.as_ref())?;
         let (small, mut rgb) = match self.exact_out {
             Some(out) => {
                 let big = fit(&rgb, out, resize_bicubic);
@@ -219,6 +234,7 @@ impl Finish {
             }
             (None, _, _) => rgb,
         };
+        super::wanted(self.peer.as_ref())?;
         screen_image(&self.hive, ("output image", "output"), &rgb)?;
         Ok(rgb_image_to_rgba(&rgb))
     }

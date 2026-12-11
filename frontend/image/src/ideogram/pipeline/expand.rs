@@ -113,7 +113,7 @@ impl Shared {
         let mut done = Vec::with_capacity(job.pieces.len());
         let mut waited = Duration::ZERO;
         let mut ran = Duration::ZERO;
-        for pieces in job.pieces.chunks(self.slots) {
+        for (index, pieces) in job.pieces.chunks(self.slots).enumerate() {
             let since = Instant::now();
             let _permit = self.acquire(pieces.len(), since, waited, peer, ticket)?;
             waited += since.elapsed();
@@ -121,8 +121,14 @@ impl Shared {
                 return Ok(waited);
             };
             let start = Instant::now();
-            match group(&engine, rules, &job.plan, pieces, job.seed, peer) {
-                Err(_) if !engine.alive() => return Ok(waited),
+            let seeds = (
+                job.seed.wrapping_add((index * self.slots * job.n) as u32),
+                job.n,
+            );
+            match group(&engine, rules, &job.plan, pieces, seeds, peer) {
+                Err(e) if e.is::<crate::ideogram::magic::Unavailable>() && !engine.alive() => {
+                    return Ok(waited);
+                }
                 result => done.extend(result?),
             }
             ran += start.elapsed();
@@ -140,14 +146,14 @@ fn group(
     rules: &Rules,
     plan: &Plan,
     pieces: &[Piece],
-    seed: u32,
+    (seed, stride): (u32, usize),
     peer: Option<&Peer>,
 ) -> Result<Vec<Option<Expansion>>, Error> {
     let ar = lowest_terms_aspect(plan.size.0, plan.size.1)?;
     let tokenizer = &rules.tokenizer;
     let verifier = &CaptionVerifier;
 
-    let one = |piece: &Piece| {
+    let one = |index: usize, piece: &Piece| {
         crate::ideogram::wanted(peer)?;
         let ask = Ask {
             prompt: &piece.prompt,
@@ -155,10 +161,10 @@ fn group(
             references: &piece.magic.images,
             sizes: &piece.magic.sizes,
             peer: peer.cloned(),
-            seed: Some(u64::from(seed)),
+            seed: Some(u64::from(seed.wrapping_add((index * stride) as u32))),
         };
         let accept = |caption: &str| {
-            caption_ids(tokenizer, &[(caption, !piece.refs.is_empty(), true)])
+            caption_ids(tokenizer, &[(caption, !piece.magic.sizes.is_empty(), true)])
                 .map_err(|e| Fault::Long(e.to_string()))?;
             drawable(tokenizer, verifier, caption, plan.verify).map_err(Fault::Answer)
         };
@@ -171,17 +177,21 @@ fn group(
                 let prompt = &piece.prompt;
                 let strict = plan.verify && prompt.trim_start().starts_with('{');
                 drawable(tokenizer, verifier, prompt, strict).map_err(InvalidRequest)?;
-                caption_ids(tokenizer, &[(prompt, !piece.refs.is_empty(), false)])?;
+                caption_ids(tokenizer, &[(prompt, !piece.magic.sizes.is_empty(), false)])?;
                 Ok(None)
             }
             result => result.map(Some),
         }
     };
     if pieces.len() == 1 {
-        one(&pieces[0]).map(|e| vec![e])
+        one(0, &pieces[0]).map(|e| vec![e])
     } else {
         std::thread::scope(|s| {
-            let jobs: Vec<_> = pieces.iter().map(|p| s.spawn(|| one(p))).collect();
+            let jobs: Vec<_> = pieces
+                .iter()
+                .enumerate()
+                .map(|(i, p)| s.spawn(move || one(i, p)))
+                .collect();
             jobs.into_iter()
                 .map(|j| j.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
                 .collect()
@@ -195,7 +205,7 @@ impl Ideogram46 {
         &mut self,
         plan: &Plan,
         pieces: &[Piece],
-        seed: u32,
+        seeds: (u32, usize),
     ) -> Result<Vec<Option<Expansion>>, Error> {
         let unavailable = || {
             if plan.require_magic || (plan.use_magic && self.opts.magic_mode != MagicMode::Auto) {
@@ -222,11 +232,11 @@ impl Ideogram46 {
                 &self.rules,
                 plan,
                 pieces,
-                seed,
+                seeds,
                 self.client.as_ref(),
             );
             match result {
-                Err(_) if !engine.alive() => {
+                Err(e) if e.is::<crate::ideogram::magic::Unavailable>() && !engine.alive() => {
                     if again {
                         return unavailable();
                     }

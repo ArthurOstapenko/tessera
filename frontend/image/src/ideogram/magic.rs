@@ -415,6 +415,7 @@ pub(crate) struct LocalContext {
     pub(crate) limit: usize,
     pub(crate) spare: usize,
     pub(crate) row_bytes: u64,
+    pub(crate) visual_width: u64,
 }
 
 impl LocalContext {
@@ -428,6 +429,19 @@ impl LocalContext {
             return Err(format!("image needs {merged} merged tokens, above {IMAGE_TOKENS}").into());
         }
         Ok(merged)
+    }
+
+    /// Two F32 embedding copies, including deepstack features.
+    pub(super) fn visual_bytes(&self, refs: &[(usize, usize)]) -> Result<u64, Error> {
+        let mut rows = 0u64;
+        for &size in refs {
+            rows = rows
+                .checked_add(Self::image_rows(size)? as u64)
+                .ok_or("Magic Prompt vision row overflow")?;
+        }
+        rows.checked_mul(self.visual_width)
+            .and_then(|n| n.checked_mul(2 * size_of::<f32>() as u64))
+            .ok_or_else(|| "Magic Prompt embedding size overflow".into())
     }
 
     fn turn(

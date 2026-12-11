@@ -16,7 +16,7 @@ use crate::ideogram::step::{
     Mods, Projected, StepConds, compute_adaln_mods, pack_step_meta, project_cond, run_step,
     text_inputs,
 };
-use crate::ideogram::vae::{Half, Lru, Vae, VaeDecoder, VaeEncoder};
+use crate::ideogram::vae::{Half, Key, Lru, Vae};
 use crate::ideogram::verifier::CaptionVerifier;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -31,8 +31,8 @@ use tessera_engine::{Compute, Input, Knobs, Model, Recipe, Settings, Site, Tenso
 use tessera_http::{Drain, Peer};
 use tessera_overlay::OverlaySpec;
 use tessera_tasks::api::{
-    GenerateImage, Image, ImageRequest, InvalidRequest, Painted, RenderInfo, Revision, Sizes,
-    Tokens,
+    GenerateImage, Image, ImageRequest, InvalidRequest, Painted, RenderInfo, ReservedImages,
+    Revision, Sizes, Tokens,
 };
 use tessera_tasks::flow::{Hook, Scripted, Step};
 use tessera_tasks::klein::noise;
@@ -66,6 +66,7 @@ pub struct IdeogramOptions {
     /// Packed reference latents kept per model, in bytes.
     pub ref_cache_bytes: usize,
     pub text_cache_bytes: usize,
+    pub device_euler: bool,
     pub steps: usize,
     pub mu: f64,
     pub std: f64,
@@ -108,6 +109,7 @@ impl Default for IdeogramOptions {
             // Plans OpenAI's 1536x1024 and 1024x1536 sizes.
             largest: 1536,
             output_pixels: 0,
+            device_euler: false,
             text_cache_bytes: 2 * MAX_TEXT_TOKENS * 4608 * size_of::<f32>(),
             ref_cache_bytes: MAX_REF_TOKENS
                 * tessera_engine::ideogram46::REF_CHANNELS as usize
@@ -162,7 +164,9 @@ pub struct Ideogram46 {
     text_cache: sample::TextCache,
     /// Free bytes the VAE cache leaves for other growth.
     vae_reserve: u64,
+    host_reserve: u64,
     mods: Mods,
+    integration: Option<[Model; 3]>,
     magic: expand::MagicSlot,
     offload: bool,
     /// Whether offload leaves Magic Prompt open between requests.
@@ -426,11 +430,17 @@ impl Ideogram46 {
             hidden: weights.dit.config.hidden as usize,
             layers: weights.dit.config.layers as usize,
             weights,
-            vae: Lru::default(),
+            vae: Lru::new(platform.integrated),
             encoded_refs: refs::RefCache::default(),
             text_cache: Default::default(),
             vae_reserve: platform.memory / VAE_MARGIN,
+            host_reserve: if platform.integrated {
+                platform.memory.min(sizer::host_headroom())
+            } else {
+                sizer::host_headroom()
+            } / VAE_MARGIN,
             mods: Mods::default(),
+            integration: None,
             magic: Default::default(),
             offload,
             keep_magic,
@@ -589,115 +599,19 @@ impl Ideogram46 {
         super::wanted(self.client.as_ref())
     }
 
-    /// Denoises sample `sample_i` of one prompt from its seeded noise.
-    fn denoise(
-        &mut self,
-        d: &Denoise,
-        sample_i: usize,
-        initial: Option<&[f32]>,
-        ticket: Option<&Ticket>,
-    ) -> Result<Tensor, Error> {
-        let (grid_h, grid_w) = d.grid;
-        let img_rows = grid_h * grid_w;
-        let (steps, sched) = (d.steps, &d.sched);
-        let chunk = MAX_ADALN_STEPS as usize;
-        let (hidden, layers) = (self.hidden, self.layers);
-        let width = img_rows * IN_CHANNELS as usize;
-        let values = match initial {
-            Some(batch) => batch[sample_i * width..(sample_i + 1) * width].to_vec(),
-            None => noise(u64::from(d.seed.wrapping_add(sample_i as u32)), width),
-        };
-        let mut z = Tensor::f32(vec![img_rows, IN_CHANNELS as usize], values);
-        let mut moved: Option<f32> = None;
-        let mut mods = None;
-        for idx in 0..steps {
-            self.wanted()?;
-            let first = idx / chunk * chunk;
-            if first == idx {
-                let ts: Vec<_> = (first..first.saturating_add(chunk).min(steps))
-                    .map(|k| sched.at(k, steps))
-                    .collect();
-                let model = self.adaln_model.as_mut().expect("adaln model");
-                let cache = self.mods.get(model, &ts, hidden, layers)?;
-                mods = Some((ts, cache));
-            }
-            let (times, cache) = mods.as_ref().expect("the current chunk");
-            let scheduled = times[idx - first];
-            let t_curr = moved.take().unwrap_or(scheduled);
-            let mut step_ctx = Step {
-                index: idx,
-                steps,
-                sigma: t_curr,
-                next: sched.at(idx + 1, steps),
-                side: grid_w.max(grid_h),
-                grid_width: grid_w,
-                grid_height: grid_h,
-                channels: IN_CHANNELS as usize,
-            };
-            if let Some(h) = self.hook.as_deref_mut() {
-                h.before(&step_ctx, z.view_mut().as_f32_mut()?)?;
-                finite(z.floats()?, "before hook")?;
-            }
-            let single;
-            let mod_all = if t_curr.to_bits() == scheduled.to_bits() {
-                Input::Resident(&cache[idx - first])
-            } else {
-                let model = self.adaln_model.as_mut().expect("adaln model");
-                single = compute_adaln_mods(model, &[t_curr], hidden, layers)?;
-                Input::Host(&single[0])
-            };
-            let early = TURBO_STEPS.saturating_sub(self.late_steps());
-            let late = early < TURBO_STEPS
-                && (idx as u128) * TURBO_STEPS as u128 >= early as u128 * steps as u128;
-            let step_m = self.step_model.as_mut().expect("step model");
-            step_m.use_variant(usize::from(late));
-            let pos_v = run_step(step_m, &d.cond, &z, mod_all)?;
-            let mut v = match &d.uncond {
-                Some(uncond) => {
-                    let mut base = run_step(step_m, uncond, &z, mod_all)?;
-                    for (b, p) in base
-                        .view_mut()
-                        .as_f32_mut()?
-                        .iter_mut()
-                        .zip(pos_v.floats()?)
-                    {
-                        *b += d.guidance * (p - *b);
-                    }
-                    base
-                }
-                None => pos_v,
-            };
-            if let Some(h) = self.hook.as_deref_mut() {
-                h.after(
-                    &mut step_ctx,
-                    z.view_mut().as_f32_mut()?,
-                    v.view_mut().as_f32_mut()?,
-                )?;
-                moved = Some(step_ctx.checked_next()?);
-                finite(v.floats()?, "velocity hook")?;
-                finite(z.floats()?, "after hook")?;
-            }
-            let dt = step_ctx.next - t_curr;
-            for (zi, vi) in z.view_mut().as_f32_mut()?.iter_mut().zip(v.floats()?) {
-                *zi += dt * vi;
-            }
-            if let Some(h) = self.hook.as_deref_mut() {
-                h.integrated(&step_ctx, z.view_mut().as_f32_mut()?)?;
-            }
-            if self.hook.is_some() || idx + 1 == steps || d.uncond.is_some() {
-                finite(z.floats()?, "Euler integration")?;
-            }
-            if let Some(t) = ticket {
-                t.completed(d.work);
-            }
-        }
-        Ok(z)
-    }
-
-    /// VAE cache bytes allowed now: held plus free, less margin.
-    fn vae_budget(&self) -> u64 {
-        let free = sizer::free(&self.settings).unwrap_or_else(sizer::host_headroom);
-        (self.vae.bytes() + free).saturating_sub(self.vae_reserve)
+    fn open_vae(&mut self, key: Key) -> Result<&mut Vae, Error> {
+        let budget = self.vae.budget(
+            (sizer::free(&self.settings), self.vae_reserve),
+            (sizer::host_headroom(), self.host_reserve),
+        );
+        self.vae.open(
+            key,
+            budget,
+            &self.dir,
+            &self.settings,
+            &self.overrides,
+            &self.opts.shape,
+        )
     }
 
     /// Decodes latents `z` with the cached decoder for a grid.
@@ -706,14 +620,8 @@ impl Ideogram46 {
         (grid_h, grid_w): (usize, usize),
         z: &[f32],
     ) -> Result<RgbImage, Error> {
-        let (dir, settings, overrides) = (&self.dir, &self.settings, &self.overrides);
-        let shape = &self.opts.shape;
-        let open = || {
-            VaeDecoder::open(dir, [grid_h, grid_w], settings, overrides, shape).map(Vae::Decoder)
-        };
         let key = (Half::Decoder, grid_h, grid_w);
-        let budget = self.vae_budget();
-        let Vae::Decoder(dec) = self.vae.get(key, budget, open)? else {
+        let Vae::Decoder(dec) = self.open_vae(key)? else {
             return Err("VAE cache holds an encoder under a decoder key".into());
         };
         let decoded = dec.decode(z);
@@ -780,7 +688,7 @@ pub fn spawn(
         }
         let shared = (remote || (!p.offload && local && p.opts.magic_cross_batch))
             .then(|| expand::Shared::new(p.magic.clone(), p.opts.magic_slots));
-        Ok::<_, Error>((p.rules.clone(), shared, p.vae_reserve))
+        Ok::<_, Error>((p.rules.clone(), shared, p.host_reserve))
     })??;
     let queue = Queue::new(rules.opts.wait, reserve);
     Ok(Ideogram46Worker {
@@ -832,9 +740,15 @@ impl GenerateImage for Ideogram46Worker {
     }
 
     fn generate_painted(&self, req: &ImageRequest) -> Result<Vec<Painted>, Error> {
+        Ok(self.reserved_images(req)?.0)
+    }
+
+    fn reserved_images(&self, req: &ImageRequest) -> Result<ReservedImages, Error> {
         let queued = self.prepare(req, false)?;
         queued.run(&self.worker, |p, job, client, ticket| {
-            p.serve(job, client, ticket)
+            let painted = p.serve(job, client, &ticket)?;
+            let guard: Box<dyn Send> = Box::new(ticket);
+            Ok((painted, guard))
         })
     }
 
@@ -886,7 +800,7 @@ impl Queued {
     fn run<R: Send + 'static>(
         self,
         worker: &Worker<Ideogram46>,
-        f: impl FnOnce(&mut Ideogram46, Job, Option<Peer>, &Ticket) -> Result<R, Error> + Send + 'static,
+        f: impl FnOnce(&mut Ideogram46, Job, Option<Peer>, Ticket) -> Result<R, Error> + Send + 'static,
     ) -> Result<R, Error> {
         let Self {
             job,
@@ -910,23 +824,22 @@ impl Queued {
                 }
                 crate::ideogram::queue::deadline(wait, waited + ready.elapsed())
             },
-            move |p| f(p, job, client, &ticket),
+            move |p| f(p, job, client, ticket),
         )?
     }
 }
 
 impl Ideogram46Worker {
     fn prepare(&self, req: &ImageRequest, only: bool) -> Result<Queued, Error> {
-        let mut plan = check(req, &self.rules)?;
-        if only {
-            if !plan.use_magic {
-                return Err(Refused::new(503, "service_unavailable", MAGIC_FAILED).into());
-            }
-            plan.require_magic = true;
-            plan.restores.fill(false);
-        }
+        let client = Peer::current();
+        super::wanted(client.as_ref())?;
+        let plan = if only {
+            super::request::server_plan(req, &self.rules, true)?
+        } else {
+            check(req, &self.rules)?
+        };
         let ticket = self.queue.admit(Work {
-            dit: if only { 0.0 } else { plan.units },
+            dit: plan.units,
             bytes: plan.bytes,
             // Shared expansions enforce their own FIFO wait deadline.
             prompts: if plan.use_magic && self.shared.is_none() {
@@ -942,7 +855,6 @@ impl Ideogram46Worker {
             &self.rules.opts.hive,
             &self.rules.opts.magic_mode,
         )?;
-        let client = Peer::current();
         let mut waited = Duration::ZERO;
         if job.plan.use_magic
             && let Some(shared) = &self.shared
