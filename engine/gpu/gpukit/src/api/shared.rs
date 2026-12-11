@@ -720,3 +720,15 @@ impl<A: Api> crate::launch::Apart for Apart<A> {
         })
     }
 }
+
+/// Bytes a second from clock in kHz and bus bits.
+pub(crate) fn bandwidth(clock_khz: i32, bus_bits: i32) -> f64 {
+    // Memory moves on both clock edges.
+    2.0 * clock_khz as f64 * 1e3 * bus_bits as f64 / 8.0
+}
+
+/// A device's memory. Integrated devices may use all host memory.
+pub(crate) fn device_memory(total: u64, integrated: bool) -> u64 {
+    let host = integrated.then(crate::platform::host_memory).unwrap_or(0);
+    total.max(host)
+}
