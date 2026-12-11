@@ -143,3 +143,32 @@ fn snapback_matches_reference() {
         }
     }
 }
+
+/// A fitted edit restores detail the upscale lost.
+#[test]
+fn fitted_edits_detail() {
+    use tessera_tasks::vision::{resize_bicubic as cubic, resize_lanczos as lanczos};
+    let (w, h, sw, sh) = (720, 450, 320, 200);
+    // Small dark glyph dots on white, as text.
+    let ink = |i: usize| i / w % 12 < 9 && i % w % 7 < 5 && mix(i % w, i / w, 0) % 3 == 0;
+    let px = (0..w * h).flat_map(|i| [if ink(i) { 30 } else { 250 }; 3]);
+    let page = image(w, h, px.collect());
+    let fit = |px: Vec<u8>, (w, h)| image(w, h, px.into_iter().map(i32::from).collect());
+    let probe = fit(lanczos(&page.pixels, w, h, sw, sh), (sw, sh));
+    let mut small = fit(cubic(&page.pixels, w, h, sw, sh), (sw, sh));
+    for y in 80..110 {
+        small.pixels[(y * sw + 200) * 3..][..120].copy_from_slice(&[230, 20, 20].repeat(40));
+    }
+    let out = fit(cubic(&small.pixels, sw, sh, w, h), (w, h));
+    let kept = |res: &RgbImage| {
+        let far = (0..w * h).filter(|i| i % w < 300 || i / w > 360);
+        let same = far.filter(|&i| res.pixels[i * 3..][..3] == page.pixels[i * 3..][..3]);
+        same.count() as f64 / (w * h - (w - 300) * 361) as f64
+    };
+    let params = SnapbackParams::default();
+    let res = small_snapback(&out, &page, None, (&small, &probe), params);
+    let edit = &res.pixels[(214 * w + 495) * 3..][..3];
+    assert!(kept(&res) == 1.0 && edit[0] > 200 && edit[1] < 60);
+    let full = diff_snapback(&out, &page, None, None, params);
+    assert!(kept(&full) < 0.5, "{}", kept(&full));
+}

@@ -6,6 +6,7 @@ use crate::ideogram::magic::{
 use crate::ideogram::pipeline::IdeogramOptions;
 use crate::ideogram::schedule::{
     LogitNormalSchedule, MAX_TEXT_TOKENS, PIXELS_PER_OUTPUT_TOKEN, check_references, resolve_sizes,
+    snap_reference_size,
 };
 use crate::ideogram::verifier::CaptionVerifier;
 use std::sync::Arc;
@@ -60,6 +61,8 @@ pub(crate) struct Plan {
     pub(crate) size: (usize, usize),
     /// The size outputs are resized to, when not `size`.
     pub(crate) exact_out: Option<(usize, usize)>,
+    /// `size` is below the first references' own snapped size.
+    pub(crate) fitted: bool,
     /// For each prompt, whether snapback restores its first reference.
     pub(crate) restores: Vec<bool>,
     pub(crate) steps: usize,
@@ -229,6 +232,7 @@ fn sampler(req: &ImageRequest, o: &IdeogramOptions, size: (usize, usize)) -> Res
     Ok(Plan {
         size,
         exact_out: None,
+        fitted: false,
         restores: Vec::new(),
         steps,
         sched: LogitNormalSchedule::for_resolution(size.1, size.0, mu, std, alpha),
@@ -304,6 +308,8 @@ pub(crate) fn check(req: &ImageRequest, rules: &Rules) -> Result<Plan, Error> {
     }
     let mut plan = sampler(req, o, (w, h))?;
     plan.exact_out = exact_out;
+    let own = |&(rw, rh): &(usize, usize)| snap_reference_size(rw, rh);
+    plan.fitted = req.size.is_none() && firsts[0].as_ref().map(own).is_some_and(|s| s != (w, h));
     plan.use_magic = use_magic;
     let snapback = req.snapback.unwrap_or(o.snapback);
     let out = plan.out();

@@ -570,12 +570,12 @@ impl Ideogram46 {
                 let im = reference(i, bytes, &hive)?;
                 match plan.use_magic {
                     true => full.push(im),
-                    false => piece.keep(im, restore),
+                    false => piece.keep(im, restore, plan),
                 }
             }
             expansions.push(self.expand(plan, (prompt, raw), &full, req.seed)?);
             for im in full {
-                piece.keep(im, restore);
+                piece.keep(im, restore, plan);
             }
             pieces.push(piece);
         }

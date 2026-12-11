@@ -4,7 +4,7 @@ use crate::ideogram::request::Plan;
 use crate::ideogram::safety::{HiveKeys, screen_image};
 use crate::ideogram::schedule::snap_reference_size;
 use crate::ideogram::step::{decode_gray_mask, rgb_image_to_rgba};
-use crate::snapback::{GrayMask, SnapbackParams, diff_snapback};
+use crate::snapback::{GrayMask, SnapbackParams, diff_snapback, small_snapback};
 use std::sync::Arc;
 use tessera_tasks::Error;
 use tessera_tasks::api::{Image, ImageRequest, InvalidRequest};
@@ -19,6 +19,8 @@ pub(crate) struct Piece<'a> {
     pub(crate) refs: Vec<Arc<RgbImage>>,
     /// The first reference at the output size, for snapback.
     restore: Option<Arc<RgbImage>>,
+    /// The first reference at a fitted generation size.
+    probe: Option<RgbImage>,
 }
 
 /// `im` resized to `size` with `resize`.
@@ -36,17 +38,21 @@ impl<'a> Piece<'a> {
             prompt,
             refs: Vec::new(),
             restore: None,
+            probe: None,
         }
     }
 
     /// Keeps reference `im` snapped, and first at `restore` size.
-    pub(crate) fn keep(&mut self, im: RgbImage, restore: Option<(usize, usize)>) {
+    pub(crate) fn keep(&mut self, im: RgbImage, restore: Option<(usize, usize)>, plan: &Plan) {
         let size = (im.width, im.height);
         let snap = snap_reference_size(size.0, size.1);
         let restore = restore.filter(|_| self.refs.is_empty());
         // Snapback fits its reference with Lanczos, as here.
         let restored = restore.filter(|&r| r != size);
         let restored = restored.map(|r| Arc::new(fit(&im, r, resize_lanczos)));
+        if restore.is_some() && plan.fitted {
+            self.probe = Some(fit(&im, plan.size, resize_lanczos));
+        }
         let snapped = (snap != size).then(|| Arc::new(fit(&im, snap, resize_bicubic)));
         let im = Arc::new(im);
         if restore.is_some() {
@@ -69,6 +75,8 @@ pub(crate) struct Finish {
     exact_out: Option<(usize, usize)>,
     mask: Option<GrayMask>,
     change_ref: Option<RgbImage>,
+    /// `change_ref` at a fitted generation size.
+    change_probe: Option<RgbImage>,
     hive: HiveKeys,
 }
 
@@ -76,11 +84,15 @@ impl Finish {
     /// Decodes the request's mask and change reference.
     pub(crate) fn new(req: &ImageRequest, plan: &Plan, hive: &HiveKeys) -> Result<Self, Error> {
         let mask = req.mask.as_deref().map(decode_gray_mask).transpose()?;
+        let mut change_probe = None;
         let change_ref = match req.change_reference.as_deref() {
             None => None,
             Some(bytes) => {
                 let im = decode_image(bytes)
                     .map_err(|e| InvalidRequest(format!("change_reference: {e}")))?;
+                if plan.fitted {
+                    change_probe = Some(fit(&im, plan.size, resize_lanczos));
+                }
                 let out = plan.out();
                 match (im.width, im.height) == out {
                     true => Some(im),
@@ -92,29 +104,33 @@ impl Finish {
             exact_out: plan.exact_out,
             mask,
             change_ref,
+            change_probe,
             hive: hive.clone(),
         })
     }
 
     /// Resizes, restores and screens one decoded image of `piece`.
     pub(crate) fn finish(&self, piece: &Piece, rgb: RgbImage) -> Result<Image, Error> {
-        let mut rgb = rgb;
-        if let Some((ow, oh)) = self.exact_out {
-            rgb = RgbImage {
-                width: ow,
-                height: oh,
-                pixels: resize_bicubic(&rgb.pixels, rgb.width, rgb.height, ow, oh),
-            };
-        }
-        if let Some(restore) = &piece.restore {
-            rgb = diff_snapback(
-                &rgb,
-                restore,
-                self.mask.as_ref(),
-                self.change_ref.as_ref(),
-                SnapbackParams::default(),
-            );
-        }
+        let (small, mut rgb) = match self.exact_out {
+            Some(out) => {
+                let big = fit(&rgb, out, resize_bicubic);
+                (Some(rgb), big)
+            }
+            None => (None, rgb),
+        };
+        let params = SnapbackParams::default();
+        let mask = self.mask.as_ref();
+        rgb = match (&piece.restore, &piece.probe, &small) {
+            // Upscaling loses detail: look for changes before it.
+            (Some(restore), Some(probe), Some(small)) => {
+                let cref = self.change_probe.as_ref().unwrap_or(probe);
+                small_snapback(&rgb, restore, mask, (small, cref), params)
+            }
+            (Some(restore), _, _) => {
+                diff_snapback(&rgb, restore, mask, self.change_ref.as_ref(), params)
+            }
+            (None, _, _) => rgb,
+        };
         screen_image(&self.hive, "output image", &rgb)?;
         Ok(rgb_image_to_rgba(&rgb))
     }

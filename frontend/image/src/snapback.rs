@@ -686,14 +686,37 @@ fn pil_nearest(src: usize, dst: usize) -> Vec<usize> {
     out
 }
 
-fn nearest_mask(mask: &GrayMask, w: usize, h: usize) -> Vec<bool> {
-    let xs = pil_nearest(mask.width, w);
+/// Pillow `resize(NEAREST)` of a `sw` by `sh` plane.
+fn nearest<T: Copy>(plane: &[T], (sw, sh): (usize, usize), w: usize, h: usize) -> Vec<T> {
+    let xs = pil_nearest(sw, w);
     let mut out = Vec::with_capacity(w * h);
-    for sy in pil_nearest(mask.height, h) {
-        let row = &mask.luma[sy * mask.width..(sy + 1) * mask.width];
-        out.extend(xs.iter().map(|&sx| row[sx] > 127));
+    for sy in pil_nearest(sh, h) {
+        let row = &plane[sy * sw..(sy + 1) * sw];
+        out.extend(xs.iter().map(|&sx| row[sx]));
     }
     out
+}
+
+fn nearest_mask(mask: &GrayMask, w: usize, h: usize) -> Vec<bool> {
+    let luma = nearest(&mask.luma, (mask.width, mask.height), w, h);
+    luma.into_iter().map(|v| v > 127).collect()
+}
+
+/// Pixels whose blurred mean difference reaches `thr`.
+fn changed(out: &[u8], cref: &[u8], w: usize, h: usize, thr: f32, blur: f32) -> Vec<bool> {
+    let mut diff = vec![0.0f32; w * h];
+    for ((d, o), c) in diff
+        .iter_mut()
+        .zip(out.as_chunks::<3>().0)
+        .zip(cref.as_chunks::<3>().0)
+    {
+        let sum: u16 = (0..3).map(|k| u16::from(o[k].abs_diff(c[k]))).sum();
+        *d = f32::from(sum) / 3.0;
+    }
+    if blur > 0.0 {
+        diff = gaussian_blur(&diff, w, h, blur);
+    }
+    diff.iter().map(|&v| v >= thr).collect()
 }
 
 /// Restores pixels unchanged by the edit from `reference`.
@@ -705,24 +728,55 @@ pub(crate) fn diff_snapback(
     params: SnapbackParams,
 ) -> RgbImage {
     let (w, h) = (output.width, output.height);
-    let n = w * h;
     let ref_rgb = fit_rgb(reference, w, h);
     let cref_owned = change_reference.map(|cr| fit_rgb(cr, w, h));
     let cref_rgb = cref_owned.as_deref().unwrap_or(&ref_rgb);
+    let core = changed(
+        &output.pixels,
+        cref_rgb,
+        w,
+        h,
+        params.change_thr,
+        params.blur,
+    );
+    restore(output, ref_rgb, core, mask, params)
+}
 
-    let mut diff = vec![0.0f32; n];
-    for ((d, o), c) in diff
-        .iter_mut()
-        .zip(output.pixels.as_chunks::<3>().0)
-        .zip(cref_rgb.as_chunks::<3>().0)
-    {
-        let sum: u16 = (0..3).map(|k| u16::from(o[k].abs_diff(c[k]))).sum();
-        *d = f32::from(sum) / 3.0;
-    }
-    if params.blur > 0.0 {
-        diff = gaussian_blur(&diff, w, h, params.blur);
-    }
-    let mut core: Vec<bool> = diff.iter().map(|&v| v >= params.change_thr).collect();
+/// [`diff_snapback`], finding changes in `small`: `output` before upscaling.
+pub(crate) fn small_snapback(
+    output: &RgbImage,
+    reference: &RgbImage,
+    mask: Option<&GrayMask>,
+    (small, cref): (&RgbImage, &RgbImage),
+    params: SnapbackParams,
+) -> RgbImage {
+    let (w, h) = (output.width, output.height);
+    let (sw, sh) = (small.width, small.height);
+    let cref_rgb = fit_rgb(cref, sw, sh);
+    // The same blur in output pixels.
+    let scale = ((sw * sh) as f64 / (w * h) as f64).sqrt() as f32;
+    let found = changed(
+        &small.pixels,
+        &cref_rgb,
+        sw,
+        sh,
+        params.change_thr,
+        params.blur * scale,
+    );
+    let core = nearest(&found, (sw, sh), w, h);
+    restore(output, fit_rgb(reference, w, h), core, mask, params)
+}
+
+/// Blends `output` over `ref_rgb` around `core` and the mask.
+fn restore(
+    output: &RgbImage,
+    ref_rgb: Vec<u8>,
+    mut core: Vec<bool>,
+    mask: Option<&GrayMask>,
+    params: SnapbackParams,
+) -> RgbImage {
+    let (w, h) = (output.width, output.height);
+    let n = w * h;
     if let Some(m) = mask
         && m.width > 0
         && m.height > 0
