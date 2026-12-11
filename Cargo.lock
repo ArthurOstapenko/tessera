@@ -2404,6 +2404,7 @@ name = "tessera-cuda-head"
 version = "0.1.0"
 dependencies = [
  "tessera-cuda-linear",
+ "tessera-cuda-nvfp4",
  "tessera-device",
  "tessera-gpukit",
  "tessera-graph",
@@ -2475,6 +2476,24 @@ dependencies = [
  "tessera-lower",
  "tessera-mem",
  "tessera-registry",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
+name = "tessera-cuda-nvfp4"
+version = "0.1.0"
+dependencies = [
+ "tessera-device",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-linear",
+ "tessera-lower",
+ "tessera-mem",
+ "tessera-rules",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
@@ -3413,6 +3432,7 @@ dependencies = [
  "tessera-cuda-int8",
  "tessera-cuda-kernels",
  "tessera-cuda-linear",
+ "tessera-cuda-nvfp4",
  "tessera-cuda-relu2",
  "tessera-cuda-rocm-attention",
  "tessera-cuda-rocm-trellis",

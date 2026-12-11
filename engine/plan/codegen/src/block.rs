@@ -9,6 +9,7 @@ use tessera_graph::{E2M1, E4M3, E8M0, F16};
 use tessera_mem::block::{Block, Crumb, Encode, F32Scale, I8, I8Sym, Nibble, Scale};
 use tessera_mem::ec_mxfp8::EcMxfp8;
 use tessera_mem::form::{MlaInt4, MlaInt4NoPe};
+use tessera_mem::nvfp4::Nvfp4Mma;
 use tessera_mem::screen::{Int4Bf16, Screen};
 
 /// A code, typed for kernel text.
@@ -406,8 +407,86 @@ impl Load for EcMxfp8 {
     }
 }
 
+/// Where element `i` of an `nvfp4_mma` buffer lies, in bits.
+// Bits 0-39 tile, 40-47 row, 48-55 group rows, 56-62 column.
+#[helper("form_nvfp4_mma_at")]
+fn nvfp4_mma_at(p: Buf<U8>, i: u64) -> u64 {
+    let k = p.word(4) as u64;
+    let rows = p.word(8) as u64;
+    let r = i / k;
+    let c = i % k;
+    let g0 = r / 128u64 * 128u64;
+    let g = if rows - g0 < 128u64 {
+        rows - g0
+    } else {
+        128u64
+    };
+    let t = 16u64 + g0 * k / 128u64 * 72u64 + c / 128u64 * g * 72u64;
+    t | ((r - g0) << 40u64) | (g << 48u64) | ((c % 128u64) << 56u64)
+}
+
+/// The block scale times the tensor scale.
+#[helper("form_nvfp4_mma_scale")]
+fn nvfp4_mma_scale(p: Buf<U8>, at: u64) -> f32 {
+    let t = p + (at & 0xFF_FFFF_FFFFu64);
+    let rr = (at >> 40u64) & 255u64;
+    let g = (at >> 48u64) & 255u64;
+    let cc = at >> 56u64;
+    f32::from_bits(p.word(0)) * (t[g * 64u64 + rr * 8u64 + cc / 16u64] as u32).e4m3(0)
+}
+
+/// Two code bytes at element `at`, low first.
+#[helper("form_nvfp4_mma_codes")]
+fn nvfp4_mma_codes(p: Buf<U8>, at: u64) -> u32 {
+    let t = p + (at & 0xFF_FFFF_FFFFu64);
+    let rr = (at >> 40u64) & 255u64;
+    let cc = at >> 56u64;
+    let b = rr * 64u64 + (((cc / 32u64) ^ ((rr >> 1u64) & 3u64)) * 16u64) + (cc % 32u64) / 2u64;
+    t[b] as u32 | ((t[b + 1u64] as u32) << 8)
+}
+
+/// Element `i` of an `nvfp4_mma` buffer.
+#[helper("form_nvfp4_mma")]
+fn nvfp4_mma_elem(p: Buf<U8>, i: u64) -> f32 {
+    let at = nvfp4_mma_at(p, i);
+    let lo = (((at >> 56u64) & 1u64) * 4u64) as u32;
+    nvfp4_mma_scale(p, at) * nvfp4_mma_codes(p, at).e2m1(lo)
+}
+
+/// Elements `i..i+4`, which share a block and two code bytes.
+#[helper("form_nvfp4_mma_x4")]
+fn nvfp4_mma_four(p: Buf<U8>, i: u64) -> F32x4 {
+    let at = nvfp4_mma_at(p, i);
+    let s = nvfp4_mma_scale(p, at);
+    let w = nvfp4_mma_codes(p, at);
+    F32x4::new(s * w.e2m1(0), s * w.e2m1(4), s * w.e2m1(8), s * w.e2m1(12))
+}
+
+impl Load for Nvfp4Mma {
+    fn header(&self) -> Vec<Helper> {
+        let parts = [
+            nvfp4_mma_at_ir(),
+            nvfp4_mma_scale_ir(),
+            nvfp4_mma_codes_ir(),
+        ];
+        let mut all = vec![nvfp4_mma_elem_ir(), nvfp4_mma_four_ir()];
+        all.extend(parts);
+        all
+    }
+    fn ty(&self) -> &'static str {
+        "u8"
+    }
+    fn load(&self, name: &str, index: &str) -> String {
+        format!("form_nvfp4_mma({name}, {index})")
+    }
+    fn load4(&self, name: &str, index: &str) -> String {
+        format!("form_nvfp4_mma_x4({name}, {index})")
+    }
+}
+
 form!(EcMxfp8);
 form!(Int4Bf16);
+form!(Nvfp4Mma);
 form!(Screen);
 
 macro_rules! register_blocks {

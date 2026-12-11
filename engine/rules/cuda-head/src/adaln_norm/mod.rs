@@ -16,7 +16,9 @@ const THREADS: usize = 256;
 const VEC: usize = 4;
 const SMEM_BYTES: usize = 36;
 
-tessera_device::device_module!(adaln_source = Cuda("adaln_norm.kernel", SRC));
+tessera_device::device_module!(
+    adaln_source = Cuda("adaln_norm.kernel", SRC, tessera_cuda_nvfp4::NV4_UTIL)
+);
 
 const F_X_BF16: u32 = 1 << 0;
 const F_B_BF16: u32 = 1 << 1;
@@ -607,15 +609,16 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 cuda_rule!("cuda_adaln_norm", propose);
 
-/// Fused AdaLN writing Blackwell TMA MXFP8 `xpre` directly.
+/// Fused AdaLN writing MXFP8 `xpre` or NVFP4 tiles directly.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = if self.fused && self.save_sum {
-        "cuda_adaln_mxfp8_prep_save"
-    } else if self.fused {
-        "cuda_adaln_mxfp8_prep_fused"
-    } else {
-        "cuda_adaln_mxfp8_prep_pre"
+    name = match (self.nvfp4, self.fused, self.save_sum) {
+        (false, true, true) => "cuda_adaln_mxfp8_prep_save",
+        (false, true, false) => "cuda_adaln_mxfp8_prep_fused",
+        (false, false, _) => "cuda_adaln_mxfp8_prep_pre",
+        (true, true, true) => "cuda_adaln_nvfp4_prep_save",
+        (true, true, false) => "cuda_adaln_nvfp4_prep_fused",
+        (true, false, _) => "cuda_adaln_nvfp4_prep_pre",
     },
     sizes = [self.rows, self.width],
     work = self.rows * self.width,
@@ -627,7 +630,7 @@ cuda_rule!("cuda_adaln_norm", propose);
         ..needs(Backend::Cuda, SMEM_BYTES, THREADS)
     },
     order = Order::PerConfig,
-    source = Source::cuda(adaln_source(), "cuda_adaln_mxfp8_prep_k"),
+    source = self.source_of(),
     launches = self.build_launches(step),
     load = self.load_of(),
     load_key = load_key((
@@ -638,11 +641,15 @@ cuda_rule!("cuda_adaln_norm", propose);
         self.eps_post.to_bits(),
         self.eps_pre.to_bits(),
         self.flags(),
+        (self.nvfp4, self.search),
     )),
     unproven,
     pdl,
 )]
 struct AdalnMxfp8Prep {
+    nvfp4: bool,
+    /// NVFP4 only: search block scales for least squared error.
+    search: bool,
     fused: bool,
     rows: usize,
     width: usize,
@@ -658,6 +665,24 @@ struct AdalnMxfp8Prep {
 }
 
 impl AdalnMxfp8Prep {
+    fn source_of(&self) -> Source {
+        let text = adaln_source();
+        match self.nvfp4 {
+            true => {
+                let defs = [("NV4_SEARCH", usize::from(self.search))];
+                tessera_device::cuda_source_with(text, "cuda_adaln_nvfp4_prep_k", defs)
+            }
+            false => Source::cuda(text, "cuda_adaln_mxfp8_prep_k"),
+        }
+    }
+
+    fn out_len(&self) -> usize {
+        match self.nvfp4 {
+            true => tessera_cuda_nvfp4::quant_len(self.rows, self.width),
+            false => pf::pre_len(self.rows, self.width),
+        }
+    }
+
     fn flags(&self) -> u32 {
         crate::pack_flags(&[
             (self.g_bf16, F_G_BF16),
@@ -750,7 +775,7 @@ impl AdalnMxfp8Prep {
         }
         reads.push((self.width * 2) as f64);
         reads.push((self.width * bytes_of(self.s_bf16)) as f64);
-        let mut written = (4 * pf::pre_len(self.rows, self.width)) as f64;
+        let mut written = (4 * self.out_len()) as f64;
         if self.fused && self.save_sum {
             written += (elems * 2) as f64;
         }
@@ -775,7 +800,19 @@ pub(crate) fn match_adaln_prep_draft(
     k: usize,
     readers: &[T],
 ) -> Option<Draft> {
-    if !k.is_multiple_of(128) {
+    match_adaln_prep(tree, at, (x, m, k), readers, false)
+}
+
+/// The fused AdaLN quantizer for `x`, MXFP8 or `nvfp4`.
+fn match_adaln_prep(
+    tree: &Tree,
+    at: T,
+    (x, m, k): (T, usize, usize),
+    readers: &[T],
+    nvfp4: bool,
+) -> Option<Draft> {
+    // NVFP4 holds each row in registers: two groups per thread.
+    if !k.is_multiple_of(128) || (nvfp4 && k > THREADS * 16 * 2) {
         return None;
     }
     if tree.outputs.iter().any(|(o, _)| *o == x)
@@ -790,7 +827,10 @@ pub(crate) fn match_adaln_prep_draft(
     if is_bf16(tree.node(pre.w_pre).form) != Some(true) {
         return None;
     }
-    let pre_out = pf::pre_len(m, k);
+    let pre_out = match nvfp4 {
+        true => tessera_cuda_nvfp4::quant_len(m, k),
+        false => pf::pre_len(m, k),
+    };
     if let Some(post) = match_post_add(tree, pre.x)
         && post.rows == m
         && post.width == k
@@ -811,6 +851,8 @@ pub(crate) fn match_adaln_prep_draft(
                 .any(|u| u != pre.norm_node);
         if !save_sum || is_bf16(writable(tree.node(pre.x).form)) == Some(true) {
             let kernel = AdalnMxfp8Prep {
+                nvfp4,
+                search: nvfp4 && tessera_cuda_nvfp4::search_at(tree, m),
                 fused: true,
                 rows: m,
                 width: k,
@@ -843,6 +885,8 @@ pub(crate) fn match_adaln_prep_draft(
         return None;
     }
     let kernel = AdalnMxfp8Prep {
+        nvfp4,
+        search: nvfp4 && tessera_cuda_nvfp4::search_at(tree, m),
         fused: false,
         rows: m,
         width: k,
@@ -906,3 +950,21 @@ fn propose_adaln_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 }
 
 cuda_rule!("cuda_adaln_mxfp8_mm", propose_adaln_mm);
+
+/// The fused AdaLN quantizer, then the NVFP4 launches of `site`.
+fn adaln_nvfp4(tree: &Tree, at: T, site: Option<tessera_cuda_nvfp4::Site>) -> Option<Vec<Draft>> {
+    let s = site?;
+    let prep = match_adaln_prep(tree, at, (s.x, s.m, s.k), &s.readers, true)?;
+    Some(s.with(prep))
+}
+
+fn propose_nvfp4_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    adaln_nvfp4(tree, at, tessera_cuda_nvfp4::plain_site(tree, at))
+}
+
+fn propose_nvfp4_dual(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    adaln_nvfp4(tree, at, tessera_cuda_nvfp4::dual_site(tree, at))
+}
+
+cuda_rule!("cuda_adaln_nvfp4_mm", propose_nvfp4_mm);
+cuda_rule!("cuda_adaln_nvfp4_dual", propose_nvfp4_dual);

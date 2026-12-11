@@ -13,6 +13,9 @@ mod ec_mxfp8_test;
 pub mod form;
 mod layout;
 pub mod mxfp8;
+pub mod nvfp4;
+#[cfg(test)]
+mod nvfp4_test;
 pub mod ops;
 pub mod screen;
 #[cfg(test)]

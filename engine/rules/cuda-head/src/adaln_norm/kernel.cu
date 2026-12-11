@@ -2,6 +2,7 @@
 
 #include <tessera/1/core>
 #include <tessera/1/mma>
+#include "nvfp4.cuh"
 
 #if defined(TESSERA_CUDA)
 using namespace tessera;
@@ -9,6 +10,7 @@ using namespace tessera;
 #define AD_THREADS 256u
 #define AD_MIN_BLK 4u
 #define AD_WARPS 8u
+#define AD_PREP_BLK 3
 
 namespace {
 
@@ -498,37 +500,137 @@ TESSERA_FN uint4 ad_post_sum8(
 
 #endif  // __CUDA_ARCH__ >= 1200
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+namespace {
+
+// The prep entries' inputs.
+struct AdIn {
+    const uint4* x;
+    const uint4* branch;
+    const uint4* w_post;
+    const void* gate;
+    const uint4* w_pre;
+    const void* scale;
+    uint4* sum_out;
+    u32 width, gate_off8, scale_off8, flags;
+    float eps_post, eps_pre;
+};
+
+// Row sum and norm. Threads cache two 16-wide groups.
+struct AdRow {
+    uint4 c0a, c0b, c1a, c1b;
+    float inv_s, inv_b;
+};
+
+// Keeps groups 0 and 1 in registers, not local memory.
+TESSERA_FN void ad_keep(AdRow& r, u32 slot, uint4 a, uint4 b) {
+    if (slot == 0u) { r.c0a = a; r.c0b = b; }
+    else if (slot == 1u) { r.c1a = a; r.c1b = b; }
+}
+
+TESSERA_FN AdRow ad_prep_row(const AdIn& in, u32 row) {
+    u32 tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5u, vecs16 = in.width >> 4u;
+    u64 row8 = u64(row) * u64(in.width >> 3u);
+    bool g_bf16 = (in.flags & AD_G_BF16) != 0u, g_tanh = (in.flags & AD_GATE_TANH) != 0u;
+    bool save_sum = (in.flags & AD_SAVE_SUM) != 0u;
+    uint4 z = make_uint4(0u, 0u, 0u, 0u);
+    AdRow out = {z, z, z, z, 1.0f, 1.0f};
+    __shared__ float sm_red[AD_WARPS];
+    __shared__ float sm_inv;
+    float ss_s = 0.0f;
+    if ((in.flags & AD_FUSED) != 0u) {
+        float ss_b = 0.0f;
+        u32 slot = 0u;
+        for (u32 v = tid; v < vecs16; v += AD_THREADS) {
+            u32 v2 = v << 1u;
+            uint4 ha = __ldcs(in.branch + row8 + u64(v2));
+            uint4 hb = __ldcs(in.branch + row8 + u64(v2 + 1u));
+            float4 f0, f1, f2, f3;
+            ad_unpack_u4(ha, f0, f1);
+            ad_unpack_u4(hb, f2, f3);
+            ss_b = ad_ss4(f3, ad_ss4(f2, ad_ss4(f1, ad_ss4(f0, ss_b))));
+            ad_keep(out, slot++, ha, hb);
+        }
+        out.inv_b = ad_block_rsqrt(ss_b, in.width, in.eps_post, warp, lane, sm_red, &sm_inv);
+        slot = 0u;
+        for (u32 v = tid; v < vecs16; v += AD_THREADS) {
+            u32 v2 = v << 1u;
+            uint4 bha = slot == 0u ? out.c0a : (slot == 1u ? out.c1a : in.branch[row8 + u64(v2)]);
+            uint4 bhb = slot == 0u ? out.c0b : (slot == 1u ? out.c1b : in.branch[row8 + u64(v2 + 1u)]);
+            uint4 xha = __ldcs(in.x + row8 + u64(v2));
+            uint4 xhb = __ldcs(in.x + row8 + u64(v2 + 1u));
+            u64 g0 = u64(in.gate_off8) + u64(v2);
+            uint4 sa = ad_post_sum8(bha, xha, in.w_post[v2], in.gate, g0, g_bf16, g_tanh, out.inv_b, ss_s);
+            uint4 sb = ad_post_sum8(bhb, xhb, in.w_post[v2 + 1u], in.gate, g0 + 1u, g_bf16, g_tanh, out.inv_b, ss_s);
+            if (save_sum) {
+                ad_st_cs_u4(in.sum_out + row8 + u64(v2), sa);
+                ad_st_cs_u4(in.sum_out + row8 + u64(v2 + 1u), sb);
+            }
+            ad_keep(out, slot++, sa, sb);
+        }
+    } else {
+        u32 slot = 0u;
+        for (u32 v = tid; v < vecs16; v += AD_THREADS) {
+            u32 v2 = v << 1u;
+            uint4 ha = __ldcs(in.x + row8 + u64(v2));
+            uint4 hb = __ldcs(in.x + row8 + u64(v2 + 1u));
+            float4 f0, f1, f2, f3;
+            ad_unpack_u4(ha, f0, f1);
+            ad_unpack_u4(hb, f2, f3);
+            ss_s = ad_ss4(f3, ad_ss4(f2, ad_ss4(f1, ad_ss4(f0, ss_s))));
+            ad_keep(out, slot++, ha, hb);
+        }
+    }
+    out.inv_s = ad_block_rsqrt(ss_s, in.width, in.eps_pre, warp, lane, sm_red, &sm_inv);
+    return out;
+}
+
+// Pair `v2` past the cache: saved, else recomputed.
+TESSERA_FN uint4 ad_sum8(const AdIn& in, const AdRow& r, u64 row8, u64 v2) {
+    if ((in.flags & AD_FUSED) == 0u) return in.x[row8 + v2];
+    if ((in.flags & AD_SAVE_SUM) != 0u) return in.sum_out[row8 + v2];
+    float unused = 0.0f;
+    bool g_bf16 = (in.flags & AD_G_BF16) != 0u, g_tanh = (in.flags & AD_GATE_TANH) != 0u;
+    return ad_post_sum8(in.branch[row8 + v2], in.x[row8 + v2], in.w_post[v2], in.gate,
+                        u64(in.gate_off8) + v2, g_bf16, g_tanh, r.inv_b, unused);
+}
+
+// The modulated output of group `v`, this thread's `slot`-th.
+TESSERA_FN void ad_prep_y(const AdIn& in, const AdRow& r, u32 slot, u32 v, u32 row, float4 (&y)[4]) {
+    u64 row8 = u64(row) * u64(in.width >> 3u), v2 = u64(v) << 1u;
+    bool s_bf16 = (in.flags & AD_S_BF16) != 0u, s_tanh = (in.flags & AD_SCALE_TANH) != 0u;
+    uint4 sa = slot == 0u ? r.c0a : (slot == 1u ? r.c1a : ad_sum8(in, r, row8, v2));
+    uint4 sb = slot == 0u ? r.c0b : (slot == 1u ? r.c1b : ad_sum8(in, r, row8, v2 + 1u));
+    u64 s0 = u64(in.scale_off8) + v2;
+    ad_norm_mod8(sa, in.w_pre[v2], in.scale, s0, s_bf16, s_tanh, r.inv_s, y[0], y[1]);
+    ad_norm_mod8(sb, in.w_pre[v2 + 1u], in.scale, s0 + 1u, s_bf16, s_tanh, r.inv_s, y[2], y[3]);
+}
+
+}  // namespace
+#endif  // __CUDA_ARCH__ >= 1200
+
+#define AD_PREP_PARAMS                                                                          \
+    const uint4 *__restrict__ x, const uint4 *__restrict__ branch, const uint4 *__restrict__ w_post, \
+        const void *__restrict__ gate, const uint4 *__restrict__ w_pre, const void *__restrict__ scale, \
+        float *__restrict__ out_q, uint4 *__restrict__ sum_out, u32 rows, u32 width, u32 gate_off8,   \
+        u32 scale_off8, float eps_post, float eps_pre, u32 flags
+
 // Fused AdaLN directly into Blackwell TMA MXFP8 `xpre`.
-extern "C" __global__ __launch_bounds__(AD_THREADS, 3) void cuda_adaln_mxfp8_prep_k(
-    const uint4* __restrict__ x,
-    const uint4* __restrict__ branch,
-    const uint4* __restrict__ w_post,
-    const void* __restrict__ gate,
-    const uint4* __restrict__ w_pre,
-    const void* __restrict__ scale,
-    float* __restrict__ out_xpre,
-    uint4* __restrict__ sum_out,
-    u32 rows,
-    u32 width,
-    u32 gate_off8,
-    u32 scale_off8,
-    float eps_post,
-    float eps_pre,
-    u32 flags) {
+extern "C" __global__ __launch_bounds__(AD_THREADS, AD_PREP_BLK) void cuda_adaln_mxfp8_prep_k(AD_PREP_PARAMS) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     TESSERA_PDL();
     u32 m_pad = (rows + 127u) & ~127u;
     u32 row = blockIdx.x;
     if (row >= m_pad) return;
 
-    u32 tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5u;
+    u32 tid = threadIdx.x;
     u32 vecs16 = width >> 4u;
     u32 ns = width >> 6u;
     u32 np = width >> 7u;
     u32 by = row >> 7u;
     u32 r_in_128 = row & 127u;
-    u32* xq = reinterpret_cast<u32*>(out_xpre);
-    u32* xs = reinterpret_cast<u32*>(reinterpret_cast<u8*>(out_xpre) + u64(m_pad) * u64(width));
+    u32* xq = reinterpret_cast<u32*>(out_q);
+    u32* xs = reinterpret_cast<u32*>(reinterpret_cast<u8*>(out_q) + u64(m_pad) * u64(width));
 
     if (row >= rows) {
         for (u32 v = tid; v < vecs16; v += AD_THREADS) {
@@ -544,100 +646,18 @@ extern "C" __global__ __launch_bounds__(AD_THREADS, 3) void cuda_adaln_mxfp8_pre
         }
         return;
     }
-
-    u32 vecs8 = width >> 3u;
-    u64 row8 = u64(row) * u64(vecs8);
-    bool fused = (flags & AD_FUSED) != 0u;
-    bool g_bf16 = (flags & AD_G_BF16) != 0u;
-    bool s_bf16 = (flags & AD_S_BF16) != 0u;
-    bool g_tanh = (flags & AD_GATE_TANH) != 0u;
-    bool s_tanh = (flags & AD_SCALE_TANH) != 0u;
-    bool save_sum = (flags & AD_SAVE_SUM) != 0u;
-
-    uint4 z = make_uint4(0u, 0u, 0u, 0u);
-    uint4 c0a = z, c0b = z, c1a = z, c1b = z;
-    __shared__ float sm_red[AD_WARPS];
-    __shared__ float sm_inv;
-    float inv_s = 1.0f, inv_b = 1.0f;
-
-    if (fused) {
-        float ss_b = 0.0f;
-        u32 slot = 0u;
-        for (u32 v = tid; v < vecs16; v += AD_THREADS) {
-            u32 v2 = v << 1u;
-            uint4 ha = __ldcs(branch + row8 + u64(v2));
-            uint4 hb = __ldcs(branch + row8 + u64(v2 + 1u));
-            float4 f0, f1, f2, f3;
-            ad_unpack_u4(ha, f0, f1);
-            ad_unpack_u4(hb, f2, f3);
-            ss_b = ad_ss4(f3, ad_ss4(f2, ad_ss4(f1, ad_ss4(f0, ss_b))));
-            if (slot == 0u) { c0a = ha; c0b = hb; }
-            else if (slot == 1u) { c1a = ha; c1b = hb; }
-            slot++;
-        }
-        inv_b = ad_block_rsqrt(ss_b, width, eps_post, warp, lane, sm_red, &sm_inv);
-
-        float ss_s = 0.0f;
-        slot = 0u;
-        for (u32 v = tid; v < vecs16; v += AD_THREADS) {
-            u32 v2 = v << 1u;
-            uint4 bha = (slot == 0u) ? c0a : ((slot == 1u) ? c1a : branch[row8 + u64(v2)]);
-            uint4 bhb = (slot == 0u) ? c0b : ((slot == 1u) ? c1b : branch[row8 + u64(v2 + 1u)]);
-            uint4 xha = __ldcs(x + row8 + u64(v2));
-            uint4 xhb = __ldcs(x + row8 + u64(v2 + 1u));
-            uint4 sa = ad_post_sum8(
-                bha, xha, w_post[v2], gate, u64(gate_off8) + u64(v2), g_bf16, g_tanh, inv_b, ss_s);
-            uint4 sb = ad_post_sum8(
-                bhb, xhb, w_post[v2 + 1u], gate, u64(gate_off8) + u64(v2 + 1u), g_bf16, g_tanh, inv_b, ss_s);
-            if (save_sum) {
-                ad_st_cs_u4(sum_out + row8 + u64(v2), sa);
-                ad_st_cs_u4(sum_out + row8 + u64(v2 + 1u), sb);
-            }
-            if (slot == 0u) { c0a = sa; c0b = sb; }
-            else if (slot == 1u) { c1a = sa; c1b = sb; }
-            slot++;
-        }
-        inv_s = ad_block_rsqrt(ss_s, width, eps_pre, warp, lane, sm_red, &sm_inv);
-    } else {
-        float ss_s = 0.0f;
-        u32 slot = 0u;
-        for (u32 v = tid; v < vecs16; v += AD_THREADS) {
-            u32 v2 = v << 1u;
-            uint4 ha = __ldcs(x + row8 + u64(v2));
-            uint4 hb = __ldcs(x + row8 + u64(v2 + 1u));
-            float4 f0, f1, f2, f3;
-            ad_unpack_u4(ha, f0, f1);
-            ad_unpack_u4(hb, f2, f3);
-            ss_s = ad_ss4(f3, ad_ss4(f2, ad_ss4(f1, ad_ss4(f0, ss_s))));
-            if (slot == 0u) { c0a = ha; c0b = hb; }
-            else if (slot == 1u) { c1a = ha; c1b = hb; }
-            slot++;
-        }
-        inv_s = ad_block_rsqrt(ss_s, width, eps_pre, warp, lane, sm_red, &sm_inv);
-    }
-
-    // Sums past the cache: saved, else recomputed from `branch`, `x`.
-    auto sum8 = [&](u32 v2) {
-        float unused = 0.0f;
-        if (save_sum) return sum_out[row8 + u64(v2)];
-        return ad_post_sum8(branch[row8 + u64(v2)], x[row8 + u64(v2)], w_post[v2], gate,
-                            u64(gate_off8) + u64(v2), g_bf16, g_tanh, inv_b, unused);
-    };
+    AdIn in = {x, branch, w_post, gate, w_pre, scale, sum_out, width, gate_off8, scale_off8, flags, eps_post, eps_pre};
+    AdRow r = ad_prep_row(in, row);
     // Converged loop keeps warp shuffles active across all lanes.
     u32 slot = 0u;
     for (u32 base = 0u; base < vecs16; base += AD_THREADS) {
         u32 v = base + tid;
         bool active = v < vecs16;
-        float4 y0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        float4 y1 = y0, y2 = y0, y3 = y0;
+        float4 y[4] = {};
         u32 uam = 0u;
         if (active) {
-            u32 v2 = v << 1u;
-            uint4 sa = (slot == 0u) ? c0a : ((slot == 1u) ? c1a : (fused ? sum8(v2) : x[row8 + u64(v2)]));
-            uint4 sb = (slot == 0u) ? c0b : ((slot == 1u) ? c1b : (fused ? sum8(v2 + 1u) : x[row8 + u64(v2 + 1u)]));
-            ad_norm_mod8(sa, w_pre[v2], scale, u64(scale_off8) + u64(v2), s_bf16, s_tanh, inv_s, y0, y1);
-            ad_norm_mod8(sb, w_pre[v2 + 1u], scale, u64(scale_off8) + u64(v2 + 1u), s_bf16, s_tanh, inv_s, y2, y3);
-            uam = max(max(ad_f4_umax(y0), ad_f4_umax(y1)), max(ad_f4_umax(y2), ad_f4_umax(y3)));
+            ad_prep_y(in, r, slot, v, row, y);
+            uam = max(max(ad_f4_umax(y[0]), ad_f4_umax(y[1])), max(ad_f4_umax(y[2]), ad_f4_umax(y[3])));
         }
         uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 1u));
         u32 e = 127u;
@@ -646,10 +666,10 @@ extern "C" __global__ __launch_bounds__(AD_THREADS, 3) void cuda_adaln_mxfp8_pre
             float inv = 1.0f;
             e = (uam > 0x7F800000u) ? 0xFFu : mma::mx_scale(__uint_as_float(uam), inv);
             q = make_uint4(
-                ad_f4_e4m3(y0, inv),
-                ad_f4_e4m3(y1, inv),
-                ad_f4_e4m3(y2, inv),
-                ad_f4_e4m3(y3, inv));
+                ad_f4_e4m3(y[0], inv),
+                ad_f4_e4m3(y[1], inv),
+                ad_f4_e4m3(y[2], inv),
+                ad_f4_e4m3(y[3], inv));
         }
         u32 e1 = __shfl_down_sync(0xFFFFFFFFu, e, 2u);
         u32 e2 = __shfl_down_sync(0xFFFFFFFFu, e, 4u);
@@ -669,7 +689,58 @@ extern "C" __global__ __launch_bounds__(AD_THREADS, 3) void cuda_adaln_mxfp8_pre
     }
 #else
     (void)x; (void)branch; (void)w_post; (void)gate; (void)w_pre; (void)scale;
-    (void)out_xpre; (void)sum_out; (void)rows; (void)width;
+    (void)out_q; (void)sum_out; (void)rows; (void)width;
+    (void)gate_off8; (void)scale_off8; (void)eps_post; (void)eps_pre; (void)flags;
+#endif
+}
+
+// Fused AdaLN into NVFP4 MMA tiles, under one row scale.
+extern "C" __global__ __launch_bounds__(AD_THREADS, AD_PREP_BLK) void cuda_adaln_nvfp4_prep_k(AD_PREP_PARAMS) {
+#if NV4_LIVE
+    TESSERA_PDL();
+    u32 m_pad = (rows + 127u) & ~127u, row = blockIdx.x, tid = threadIdx.x, vecs16 = width >> 4u;
+    if (row >= m_pad) return;
+    u8* q = reinterpret_cast<u8*>(out_q);
+    u64 sc0 = u64(m_pad) * (width >> 1u);
+    float4 y[2][4] = {};
+    float amax = 0.0f;
+    AdIn in = {x, branch, w_post, gate, w_pre, scale, sum_out, width, gate_off8, scale_off8, flags, eps_post, eps_pre};
+    AdRow r = {};
+    if (row < rows) {
+        r = ad_prep_row(in, row);
+#pragma unroll
+        for (u32 slot = 0u; slot < 2u; slot++) {
+            if (tid + slot * AD_THREADS >= vecs16) continue;
+            ad_prep_y(in, r, slot, tid + slot * AD_THREADS, row, y[slot]);
+            amax = fmaxf(amax, __uint_as_float(max(max(ad_f4_umax(y[slot][0]), ad_f4_umax(y[slot][1])),
+                                                    max(ad_f4_umax(y[slot][2]), ad_f4_umax(y[slot][3])))));
+        }
+    }
+    __shared__ float sm_max[AD_WARPS];
+#pragma unroll
+    for (u32 o = 16u; o; o >>= 1u) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, o));
+    if ((tid & 31u) == 0u) sm_max[tid >> 5u] = amax;
+    prim::block_sync();
+#pragma unroll
+    for (u32 w = 0u; w < AD_WARPS; w++) amax = fmaxf(amax, sm_max[w]);
+    float rs = amax > 0.0f ? __fdiv_rn(amax, NV4_RANGE) : 0.0f, six_rs = __fmul_rn(6.0f, rs);
+#pragma unroll
+    for (u32 slot = 0u; slot < 2u; slot++) {
+        if (tid + slot * AD_THREADS >= vecs16) continue;
+        float v[16];
+#pragma unroll
+        for (u32 i = 0u; i < 4u; i++) {
+            v[4u * i] = y[slot][i].x; v[4u * i + 1u] = y[slot][i].y;
+            v[4u * i + 2u] = y[slot][i].z; v[4u * i + 3u] = y[slot][i].w;
+        }
+        uint2 codes;
+        u32 s = nv4_block(v, rs, six_rs, codes);
+        nv4_put(q, row, tid + slot * AD_THREADS, width >> 7u, sc0, codes, s);
+    }
+    if (tid == 0u) reinterpret_cast<float*>(q + sc0 + u64(m_pad) * (width >> 4u))[row] = rs;
+#else
+    (void)x; (void)branch; (void)w_post; (void)gate; (void)w_pre; (void)scale;
+    (void)out_q; (void)sum_out; (void)rows; (void)width;
     (void)gate_off8; (void)scale_off8; (void)eps_post; (void)eps_pre; (void)flags;
 #endif
 }
