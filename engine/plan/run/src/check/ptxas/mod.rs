@@ -48,24 +48,45 @@ impl PtxStats {
 /// Extracts `.entry <name>` symbols from compiled PTX text.
 pub(super) fn ptx_entries(ptx: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for line in ptx.lines() {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed
-            .strip_prefix(".visible .entry ")
-            .or_else(|| trimmed.strip_prefix(".entry "))
-        else {
-            continue;
-        };
-        let name: String = rest
-            .trim_start()
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
-            .collect();
-        if !name.is_empty() && !out.contains(&name) {
+    for name in ptx.lines().filter_map(entry_name) {
+        if !out.contains(&name) {
             out.push(name);
         }
     }
     out
+}
+
+/// The kernel a PTX `.entry` line opens.
+fn entry_name(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let rest = trimmed
+        .strip_prefix(".visible .entry ")
+        .or_else(|| trimmed.strip_prefix(".entry "))?;
+    let name: String = rest
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+        .collect();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Entries that run `setmaxnreg`. A `.func` with it marks all.
+pub(super) fn pooled_entries(ptx: &str) -> Vec<String> {
+    let (mut out, mut at, mut every) = (Vec::new(), None, false);
+    for line in ptx.lines() {
+        if let Some(name) = entry_name(line) {
+            at = Some(name);
+        } else if line.contains(".func ") {
+            at = None;
+        } else if line.contains("setmaxnreg") {
+            match &at {
+                Some(name) if !out.contains(name) => out.push(name.clone()),
+                Some(_) => {}
+                None => every = true,
+            }
+        }
+    }
+    if every { ptx_entries(ptx) } else { out }
 }
 
 pub(super) fn resolve_ptxas(cfg: &CheckConfig) -> Result<Option<PathBuf>, Error> {

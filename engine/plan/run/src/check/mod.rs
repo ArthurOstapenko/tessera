@@ -5,7 +5,7 @@ mod check_test;
 mod ptxas;
 
 pub use ptxas::PtxStats;
-use ptxas::{ptx_entries, resolve_ptxas, run_ptxas};
+use ptxas::{pooled_entries, ptx_entries, resolve_ptxas, run_ptxas};
 
 use crate::Error;
 use crate::kernels::group;
@@ -597,9 +597,9 @@ fn verify_group(
                 .ptxas
                 .as_deref()
                 .map(|bin| run_ptxas(bin, &tools.sm, &ptx, cfg.temp.as_deref()));
-            (ptx.len(), found, asm, None, text.contains("setmaxnreg"))
+            (ptx.len(), found, asm, None, pooled_entries(&text))
         }
-        Err(e) => (0, Vec::new(), None, Some(e), false),
+        Err(e) => (0, Vec::new(), None, Some(e), Vec::new()),
     };
     indices
         .iter()
@@ -616,6 +616,7 @@ fn verify_group(
                         assembled.as_ref(),
                         cfg.max_spills,
                     );
+                    let pooled = pooled.contains(&item.entry);
                     let regs = stats.and_then(|s| s.regs).filter(|_| pooled);
                     let pool = regs.and_then(|r| pool_error(&item.entry, item.threads, r));
                     (stats, error.or(pool))
