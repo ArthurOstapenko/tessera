@@ -322,8 +322,8 @@ pub(crate) fn resolve_sizes(
     Ok(((gen_w, gen_h), exact_out))
 }
 
-/// Checks one prompt's reference sizes and their token budget.
-pub(crate) fn check_references(ref_sizes: &[(usize, usize)]) -> Result<(), Error> {
+/// Checks one prompt's reference sizes. Returns their tokens.
+pub(crate) fn check_references(ref_sizes: &[(usize, usize)]) -> Result<usize, Error> {
     let mut ref_tokens = 0usize;
     for (i, &(rw, rh)) in ref_sizes.iter().enumerate() {
         let (sw, sh) = snap_reference_size(rw, rh);
@@ -337,7 +337,7 @@ pub(crate) fn check_references(ref_sizes: &[(usize, usize)]) -> Result<(), Error
         )
         .into());
     }
-    Ok(())
+    Ok(ref_tokens)
 }
 
 /// Computes `(t, h, w)` M-RoPE coordinates for reference latent grids.

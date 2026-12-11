@@ -4,6 +4,7 @@ use crate::ideogram::magic::{
     T2I_USER_ROWS, control_token, i2i_user_text, lowest_terms_aspect, t2i_user_turn,
 };
 use crate::ideogram::pipeline::IdeogramOptions;
+use crate::ideogram::queue::units;
 use crate::ideogram::schedule::{
     LogitNormalSchedule, MAX_TEXT_TOKENS, PIXELS_PER_OUTPUT_TOKEN, check_references, resolve_sizes,
     snap_reference_size,
@@ -70,6 +71,8 @@ pub(crate) struct Plan {
     pub(crate) guidance: f32,
     pub(crate) use_magic: bool,
     pub(crate) verify: bool,
+    /// Planned work, in [`units`].
+    pub(crate) units: f64,
 }
 
 impl Plan {
@@ -239,6 +242,7 @@ fn sampler(req: &ImageRequest, o: &IdeogramOptions, size: (usize, usize)) -> Res
         guidance,
         use_magic: false,
         verify: req.verify_caption.unwrap_or(o.verify_caption),
+        units: 0.0,
     })
 }
 
@@ -261,6 +265,7 @@ pub(crate) fn check(req: &ImageRequest, rules: &Rules) -> Result<Plan, Error> {
     let verify = req.verify_caption.unwrap_or(rules.opts.verify_caption);
     let marks = usize::from(req.mask.is_some()) + usize::from(req.change_reference.is_some());
     let mut firsts = Vec::with_capacity(all.len());
+    let mut cond = Vec::with_capacity(all.len());
     let mut ref_sizes = Vec::with_capacity(all.len());
     for (k, &(prompt, refs)) in all.iter().enumerate() {
         let at = named(k, all.len());
@@ -276,7 +281,7 @@ pub(crate) fn check(req: &ImageRequest, rules: &Rules) -> Result<Plan, Error> {
             let size = image_size(bytes);
             sizes.push(size.map_err(|e| invalid(format!("reference image {i}: {e}")))?);
         }
-        check_references(&sizes).map_err(|e| invalid(e.to_string()))?;
+        cond.push(check_references(&sizes).map_err(|e| invalid(e.to_string()))?);
         firsts.push(sizes.first().copied());
         ref_sizes.push(sizes);
     }
@@ -311,6 +316,9 @@ pub(crate) fn check(req: &ImageRequest, rules: &Rules) -> Result<Plan, Error> {
     let own = |&(rw, rh): &(usize, usize)| snap_reference_size(rw, rh);
     plan.fitted = req.size.is_none() && firsts[0].as_ref().map(own).is_some_and(|s| s != (w, h));
     plan.use_magic = use_magic;
+    let passes = 1 + usize::from((plan.guidance - 1.0).abs() > 1e-6);
+    let each = |refs: &usize| units(rows + refs, plan.steps, passes) * n as f64;
+    plan.units = cond.iter().map(each).sum();
     let snapback = req.snapback.unwrap_or(o.snapback);
     let out = plan.out();
     let restores =

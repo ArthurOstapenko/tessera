@@ -178,6 +178,10 @@
           "takes": true
         },
         {
+          "flag": "--image-wait",
+          "takes": true
+        },
+        {
           "flag": "--steps",
           "takes": true
         },
@@ -577,6 +581,10 @@
         },
         {
           "flag": "--script",
+          "takes": true
+        },
+        {
+          "flag": "--image-wait",
           "takes": true
         },
         {
@@ -1046,6 +1054,10 @@
           "takes": true
         },
         {
+          "flag": "--image-wait",
+          "takes": true
+        },
+        {
           "flag": "--steps",
           "takes": true
         },
@@ -1467,6 +1479,10 @@
         },
         {
           "flag": "--script",
+          "takes": true
+        },
+        {
+          "flag": "--image-wait",
           "takes": true
         },
         {
@@ -1908,6 +1924,10 @@
           "takes": true
         },
         {
+          "flag": "--image-wait",
+          "takes": true
+        },
+        {
           "flag": "--steps",
           "takes": true
         },
@@ -2210,6 +2230,10 @@
             },
             {
               "flag": "--script",
+              "takes": true
+            },
+            {
+              "flag": "--image-wait",
               "takes": true
             },
             {

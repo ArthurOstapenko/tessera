@@ -19,6 +19,7 @@ super::entry!(Entry {
 
 const IDEOGRAM_FLAGS: &[Flag] = &[
     Flag::count("--image-size", "<px>"),
+    Flag::count("--image-wait", "<s>"),
     Flag::count("--steps", "<n>"),
     Flag::text("--mu", "<f64>"),
     Flag::text("--std", "<f64>"),
@@ -83,6 +84,8 @@ fn open_ideogram(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
     let mut opts = IdeogramOptions::default();
     opts.largest = load.count("--image-size", opts.largest);
+    let wait = load.count("--image-wait", opts.wait.as_secs() as usize);
+    opts.wait = std::time::Duration::from_secs(wait as u64);
     opts.steps = load.count("--steps", opts.steps);
     if opts.steps == 0 {
         return Err("--steps must be at least 1".into());

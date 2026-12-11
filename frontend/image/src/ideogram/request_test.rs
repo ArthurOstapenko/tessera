@@ -1,8 +1,10 @@
 use super::intake::{Job, Piece};
 use super::pipeline::IdeogramOptions;
+use super::queue::Queue;
 use super::request::{Rules, caption_ids, check};
 use super::safety::HiveKeys;
 use std::sync::Arc;
+use std::time::Duration;
 use tessera_tasks::api::{ImageRequest, error_status};
 use tessera_tasks::vision::RgbImage;
 use tessera_tokenize::hf::Hf;
@@ -137,4 +139,17 @@ fn caption_writer_picks_status() {
         assert!(err.to_string().contains("prompt[1]"), "{err}");
         assert_eq!(error_status(&err), status);
     }
+}
+
+/// Past the wait, at the measured rate, jobs get 429.
+#[test]
+fn queue_bounds_wait() {
+    let queue = Queue::new(Duration::from_secs(10));
+    let first = queue.admit(5.0).unwrap();
+    first.ran(Duration::from_secs(10));
+    let second = queue.admit(5.0).unwrap();
+    let busy = queue.admit(1.0).err().unwrap();
+    assert!(busy.to_string().contains("about 20 s of work"), "{busy}");
+    drop((first, second));
+    assert!(queue.admit(1.0).is_ok());
 }

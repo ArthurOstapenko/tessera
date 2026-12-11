@@ -5,6 +5,7 @@ use crate::ideogram::intake::{Finish, Job, Piece};
 use crate::ideogram::magic::mode::{fetch_adapter, has_adapter, open_engine, planned_bytes};
 use crate::ideogram::magic::{Ask, Expansion, Fault, MagicEngine, lowest_terms_aspect};
 use crate::ideogram::overlap::pipelined;
+use crate::ideogram::queue::Queue;
 use crate::ideogram::request::{Plan, Rules, caption_ids, check, drawable, prompt_ids};
 use crate::ideogram::safety::HiveKeys;
 use crate::ideogram::schedule::{
@@ -18,6 +19,7 @@ use crate::ideogram::vae::{Half, Lru, Vae, VaeDecoder, VaeEncoder};
 use crate::ideogram::verifier::CaptionVerifier;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tessera_bundle::Overrides;
 use tessera_bundle::family::ideogram46::{fp8_rows, stage_bytes, transformer};
 use tessera_bundle::family::qwen3_vl::text_taps;
@@ -78,6 +80,8 @@ pub struct IdeogramOptions {
     pub shape: Knobs,
     /// Runs one default-size step at load, for servers.
     pub warm: bool,
+    /// Longest planned queue wait before 429. Zero: no bound.
+    pub wait: Duration,
 }
 
 impl Default for IdeogramOptions {
@@ -105,6 +109,8 @@ impl Default for IdeogramOptions {
             script: None,
             shape: Knobs::default(),
             warm: false,
+            // openai-python waits 600 s for an answer by default.
+            wait: Duration::from_secs(600),
         }
     }
 }
@@ -828,6 +834,7 @@ pub struct Ideogram46Worker {
     worker: Worker<Ideogram46>,
     /// Checks requests before they wait for the worker.
     rules: Rules,
+    queue: Arc<Queue>,
 }
 
 /// Spawns [`Ideogram46`] on a dedicated worker thread.
@@ -848,7 +855,12 @@ pub fn spawn(
         Ok(pipe)
     })?;
     let rules = worker.run(|p| p.rules.clone())?;
-    Ok(Ideogram46Worker { worker, rules })
+    let queue = Queue::new(rules.opts.wait);
+    Ok(Ideogram46Worker {
+        worker,
+        rules,
+        queue,
+    })
 }
 
 impl GenerateImage for Ideogram46Worker {
@@ -893,10 +905,18 @@ impl GenerateImage for Ideogram46Worker {
 
     fn generate_painted(&self, req: &ImageRequest) -> Result<Vec<Painted>, Error> {
         let plan = check(req, &self.rules)?;
+        let ticket = self.queue.admit(plan.units)?;
         // Decoding and Hive run here, not on the worker.
         let job = Job::prepare(req, plan, &self.rules.opts.hive)?;
         let client = Peer::current();
-        self.worker.run(move |p| p.serve(job, client))?
+        self.worker.run(move |p| {
+            let started = Instant::now();
+            let painted = p.serve(job, client);
+            if painted.is_ok() {
+                ticket.ran(started.elapsed());
+            }
+            painted
+        })?
     }
 }
 

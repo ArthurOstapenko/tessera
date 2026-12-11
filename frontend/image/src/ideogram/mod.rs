@@ -9,6 +9,7 @@ mod overlap;
 #[cfg(test)]
 mod overlap_test;
 pub mod pipeline;
+pub(crate) mod queue;
 pub(crate) mod request;
 #[cfg(test)]
 mod request_test;
