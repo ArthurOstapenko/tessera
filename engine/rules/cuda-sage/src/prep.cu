@@ -13,14 +13,26 @@ constexpr u32 SP_WQ_BF16 = 1u << 0u;
 constexpr u32 SP_WK_BF16 = 1u << 1u;
 constexpr u32 SP_INTERLEAVED = 1u << 2u;
 
-// The prep block's shared storage.
+// K means, or MRoPE frequencies and axes.
+union SageTab {
+    float mean[SG_D];
+    struct {
+        float invf[SG_D / 2u];
+        u32 axis[SG_D / 2u];
+    } rope;
+};
+
+// The prep block's shared storage: two blocks fit an SM.
 struct alignas(16) SagePrepSmem {
     u32 q[4][8][32][4];
     u16 v[SG_BK][SG_D];
-    float mean[SG_D];
-    float invf[SG_D / 2u];
-    u32 axis[SG_D / 2u];
+    SageTab tab;
 };
+
+// 2 pi in three parts, the first exact times turns.
+constexpr float SP_PI2_A = 6.28125f;
+constexpr float SP_PI2_B = 1.93530717e-3f;
+constexpr float SP_PI2_C = 1.02531317e-11f;
 
 // RMSNorm and MRoPE inputs of a fused QKV row.
 struct SageRope {
@@ -71,12 +83,13 @@ TESSERA_FN void sage_angles(const SagePrepSmem& sm, const SageRope& rp, u32 row,
     float c4[4], s4[4];
 #pragma unroll
     for (u32 j = 0u; j < 4u; j++) {
-        u32 p = lane * 4u + j, axis = sm.axis[p];
+        u32 p = lane * 4u + j, axis = sm.tab.rope.axis[p];
         float pos = (live && axis < rp.axes) ? float(rp.coords[u64(row) * rp.axes + axis]) : 0.0f;
-        // The BF16 path reduces the f32 angle in f64.
-        double angle = double(pos * sm.invf[p]);
-        double turns = rint(angle * 0.15915494309189533577);
-        __sincosf(float(angle - turns * 6.28318530717958647692), &s4[j], &c4[j]);
+        // Cody-Waite reduction in f32 of the f32 angle.
+        float angle = pos * sm.tab.rope.invf[p], turns = rintf(angle * 0.159154943f);
+        float red = fmaf(-turns, SP_PI2_A, angle);
+        red = fmaf(-turns, SP_PI2_C, fmaf(-turns, SP_PI2_B, red));
+        __sincosf(red, &s4[j], &c4[j]);
     }
 #pragma unroll
     for (u32 j = 0u; j < 8u; j++) {
@@ -105,7 +118,12 @@ TESSERA_FN void sage_rotate(float x[8], const float w[8], const float cs[8], con
 
 // Row maximum and the eight INT8 codes of a lane.
 TESSERA_FN uint2 sage_codes(const float x[8], float& amax) {
+    u32 bad = 0u;
+#pragma unroll
+    for (u32 j = 0u; j < 8u; j++) bad |= u32((__float_as_uint(x[j]) & 0x7f800000u) == 0x7f800000u);
     amax = sage_wmax(sage_amax8(x));
+    // A NaN scale keeps Inf and NaN rows visible.
+    amax = __any_sync(0xffffffffu, bad != 0u) ? __uint_as_float(0x7fffffffu) : amax;
     float inv = sage_inv(amax);
     return make_uint2(sage_i8x4(&x[0], inv), sage_i8x4(&x[4], inv));
 }
@@ -158,12 +176,12 @@ TESSERA_FN void sage_tile(const SageIn* q, const SageIn* k, const SageIn* v, con
     u32 group = heads / kv_heads, hkv = hq / group, k0 = tile * SG_BK;
     bool kv = hq == hkv * group;
     SagePack pk = sage_pack(m, heads, kv_heads);
-    if (ROPE && tid < SG_D / 2u) sage_pair(rp, tid, sm.axis[tid], sm.invf[tid]);
+    if (ROPE && tid < SG_D / 2u) sage_pair(rp, tid, sm.tab.rope.axis[tid], sm.tab.rope.invf[tid]);
 #ifdef SAGE_SMOOTH_K
     if (kv) {
         float s = 0.0f;
         for (u32 c = 0u; c < chunks; c++) s += part[(u64(hkv) * chunks + c) * SG_D + tid];
-        sm.mean[tid] = s / float(m);
+        sm.tab.mean[tid] = s / float(m);
     }
 #else
     (void)part; (void)chunks;
@@ -200,7 +218,7 @@ TESSERA_FN void sage_tile(const SageIn* q, const SageIn* k, const SageIn* v, con
         if (ROPE) sage_rotate(x, wk, cs, sn, rp.eps_k, lane);
 #ifdef SAGE_SMOOTH_K
 #pragma unroll
-        for (u32 j = 0u; j < 8u; j++) x[j] -= live ? sm.mean[lane * 8u + j] : 0.0f;
+        for (u32 j = 0u; j < 8u; j++) x[j] -= live ? sm.tab.mean[lane * 8u + j] : 0.0f;
 #endif
         *reinterpret_cast<uint2*>(k_dst + r * SG_D) = sage_codes(x, amax);
         if (lane == 0u) kss[r] = amax / 127.0f;
@@ -252,7 +270,7 @@ TESSERA_FN void sage_tile(const SageIn* q, const SageIn* k, const SageIn* v, con
 #endif  // SAGE_ON
 
 // Packs a tile from separate Q, K and V.
-extern "C" __global__ __launch_bounds__(SG_THREADS) void sage_prep(
+extern "C" __global__ __launch_bounds__(SG_THREADS, SG_PREP_BLOCKS) void sage_prep(
     const SageIn* __restrict__ q,
     const SageIn* __restrict__ k,
     const SageIn* __restrict__ v,
@@ -281,7 +299,7 @@ extern "C" __global__ __launch_bounds__(SG_THREADS) void sage_prep(
 }
 
 // Packs a tile from QKV rows with RMSNorm and MRoPE.
-extern "C" __global__ __launch_bounds__(SG_THREADS) void sage_prep_rope(
+extern "C" __global__ __launch_bounds__(SG_THREADS, SG_PREP_BLOCKS) void sage_prep_rope(
     const SageIn* __restrict__ qkv,
     const void* __restrict__ wq,
     const void* __restrict__ wk,

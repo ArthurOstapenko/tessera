@@ -30,25 +30,24 @@ fn graph(dt: DType, causal: bool) -> Graph {
     m.finish([(Role::Logits, &o)])
 }
 
-/// Attention over RMSNorm and MRoPE of QKV rows.
-fn fused() -> Graph {
+/// Attention over RMSNorm and MRoPE rows, plus Q and K.
+fn fused(dt: DType, parts: bool) -> Graph {
     let m = Model::new(vec![Dim::bounded(Rows, 1024)]);
     let tt = |n: u64, dt| TT::new(vec![Rows.into(), n.into()], dt);
     let port = |role, ty| Port { role, ty };
-    let w = port(Role::Keys, TT::new(vec![256u64.into()], DType::Bf16));
-    let x = port(Role::Keys, tt(1536, DType::Bf16));
+    let w = port(Role::Keys, TT::new(vec![256u64.into()], dt));
+    let x = port(Role::Keys, tt(1536, dt));
     let at = port(Role::Positions, tt(3, DType::U32));
     let b = port(Role::Positions, tt(2, DType::U32));
     let [x, wq, wk, at, b] = m.entry(Forward, [x, w.clone(), w, at, b]);
     let sh = vec![Rows.into(), 2u64.into(), 256u64.into()];
     let part = |i: u64| x.slice(1, 512 * i, 512).reshape(sh.clone());
-    let rope = |i, w| {
-        part(i)
-            .rms_norm(&Norm::of(w), 1e-5)
-            .mrope(&at, 5e6, [88, 20, 20], true)
-    };
-    let o = m.attend_packed(false, SCALE, [&rope(0, wq), &rope(1, wk), &part(2)], &b);
-    m.finish([(Role::Logits, &o)])
+    let normed = |i, w| part(i).rms_norm(&Norm::of(w), 1e-5);
+    let rope = |i, w| normed(i, w).mrope(&at, 5e6, [88, 20, 20], true);
+    let (q, k) = (rope(0, wq), rope(1, wk));
+    let o = m.attend_packed(false, SCALE, [&q, &k, &part(2)], &b);
+    let outs = [(Role::Logits, &o), (Role::Logits, &q), (Role::Logits, &k)];
+    m.finish_many(&outs[..1 + 2 * usize::from(parts)])
 }
 
 fn device(gpu: Option<&Settings>, knobs: &[&str]) -> Device {
@@ -64,8 +63,7 @@ fn device(gpu: Option<&Settings>, knobs: &[&str]) -> Device {
 }
 
 fn steps(knobs: &[&str], g: Graph) -> Vec<&'static str> {
-    let at = [(Rows, ROWS as u64)];
-    let plan = lower(&g, 0, &at, &device(None, knobs)).unwrap();
+    let plan = lower(&g, 0, &[(Rows, ROWS as u64)], &device(None, knobs)).unwrap();
     let names = plan.steps.iter().map(|s| s.kernel.name());
     names
         .filter_map(|n| n.strip_prefix("flash_sage_d256"))
@@ -75,17 +73,13 @@ fn steps(knobs: &[&str], g: Graph) -> Vec<&'static str> {
 #[test]
 fn sage_plans() {
     let g = |causal| graph(DType::Bf16, causal);
-    assert_eq!(steps(&[], g(false)), [""; 0], "opt-in");
+    let open = |k: &[&str]| steps(k, g(false));
+    assert_eq!(open(&[]), [""; 0], "opt-in");
     assert_eq!(steps(&["enable=1"], g(true)), [""; 0], "causal");
-    assert_eq!(
-        steps(&["enable=1", "smooth_k=1"], g(false)),
-        ["_mean", "_prep", ""]
-    );
-    assert_eq!(
-        steps(&["enable=1", "fp8_pv=0"], g(false)),
-        ["_prep_bf16pv", "_bf16pv"]
-    );
-    assert_eq!(steps(&["enable=1"], fused()), ["_qkv", ""]);
+    assert_eq!(open(&["enable=1", "smooth_k=1"]), ["_mean", "_prep", ""]);
+    assert_eq!(open(&["enable=1", "fp8_pv=0"]), ["_prep_bf16pv", "_bf16pv"]);
+    let fq = fused(DType::Bf16, false);
+    assert_eq!(steps(&["enable=1"], fq), ["_qkv", ""]);
 }
 
 fn bf16(x: f32) -> f32 {
@@ -136,16 +130,15 @@ fn emulate(x: &[Vec<f32>; 3], bnd: &[u32], h: usize, smooth: bool, fp8: bool) ->
     let g: Vec<[f32; 2]> = (0..ROWS).map(|r| [amax(r, 0), amax(r, 1)]).collect();
     let (mut qc, mut kc) = (vec![[0.0f32; D]; ROWS], vec![[0.0f32; D]; ROWS]);
     for (r, t, c) in (0..ROWS * 2 * D).map(|i| (i / 2 / D, i / D % 2, i % D)) {
-        let code =
-            (v[r][t][c] * if g[r][t] > 0.0 { 127.0 / g[r][t] } else { 0.0 }).round_ties_even();
-        [&mut qc, &mut kc][t][r][c] = code.clamp(-127.0, 127.0);
+        let inv = if g[r][t] > 0.0 { 127.0 / g[r][t] } else { 0.0 };
+        [&mut qc, &mut kc][t][r][c] = (v[r][t][c] * inv).round_ties_even().clamp(-127.0, 127.0);
     }
     for (c, b) in (0..D * pad / 32).map(|i| (i % D, i / D)).filter(|_| fp8) {
         let a = (b * 32..b * 32 + 32).fold(0.0f32, |a, r| a.max(v[r][2][c].abs()));
         // The E8M0 exponent rule of `mma::mx_scale`.
         let u = (a * 0.002_232_143).to_bits();
-        let e = ((u >> 23) as i32 - 127 + i32::from(u & 0x7fffff != 0)).max(-126);
-        let s = if a == 0.0 { 1.0 } else { (e as f32).exp2() };
+        let s = ((u >> 23) as i32 - 127 + i32::from(u & 0x7fffff != 0)).max(-126) as f32;
+        let s = if a == 0.0 { 1.0 } else { s.exp2() };
         (b * 32..b * 32 + 32).for_each(|r| v[r][2][c] = e4m3(v[r][2][c] / s) * s);
     }
     let shift = if fp8 { 448f32.log2() } else { 0.0 };
@@ -191,41 +184,61 @@ fn head(t: &[f32], h: usize) -> Vec<f32> {
 #[test]
 fn sage_parity() {
     let ((x, bnd), sh) = (data(), vec![ROWS, H, D]);
-    let mut ins: Vec<_> = x
-        .iter()
-        .map(|v| Tensor::f32(sh.clone(), v.clone()))
-        .collect();
+    let mut ins = x.clone().map(|v| Tensor::f32(sh.clone(), v)).to_vec();
     ins.push(Tensor::u32(vec![ROWS, 2], bnd.clone()));
     let want = interp_run(&graph(DType::F32, false), &[], 0, &ins).unwrap();
     let want = want[0].floats().unwrap();
     let cos = |smooth, fp8| worst(&emulate(&x, &bnd, 0, smooth, fp8), &head(want, 0));
-    let (fp8, plain, bf16_pv) = (cos(true, true), cos(false, true), cos(true, false));
-    eprintln!("worst row cos: fp8 {fp8:.6}, unsmoothed {plain:.6}, bf16 {bf16_pv:.6}");
+    let (fp8, plain) = (cos(true, true), cos(false, true));
     assert!(fp8 >= 0.99 && fp8 >= plain, "K smoothing loses");
+    let g = graph(DType::Bf16, false);
+    on_cuda(&g, ins, (&x, &bnd, want), true, 0.9999);
+}
+
+/// Fused prep at far image positions, where CPU frequencies differ.
+#[test]
+fn sage_fused_parity() {
+    let (x, bnd) = data();
+    let w = |s: f32| (0..D).map(move |c| 1.0 + s * (c % 8) as f32 / 8.0);
+    let row = (0..ROWS).flat_map(|r| x.iter().flat_map(move |t| t[r * H * D..][..H * D].to_vec()));
+    let grid = |i| [65536, 65536 + i / 16, 65536 + i % 16];
+    let at = (0..ROWS as u32).flat_map(|r| r.checked_sub(150).map_or([r; 3], grid));
+    let mut ins = vec![Tensor::f32(vec![ROWS, 3 * H * D], row.collect())];
+    ins.extend([w(1.0), w(-0.25)].map(|w| Tensor::f32(vec![D], w.collect())));
+    ins.push(Tensor::u32(vec![ROWS, 3], at.collect()));
+    ins.push(Tensor::u32(vec![ROWS, 2], bnd.clone()));
+    let out = interp_run(&fused(DType::F32, true), &[], 0, &ins).unwrap();
+    let qk = |i: usize| out[i].floats().unwrap().to_vec();
+    let (xs, want) = ([qk(1), qk(2), x[2].clone()], out[0].floats().unwrap());
+    let g = fused(DType::Bf16, false);
+    on_cuda(&g, ins, (&xs, &bnd, want), false, 0.999);
+}
+
+/// Emulation inputs, bounds and output: kernel, interpreter, emulation agree.
+type Emu<'a> = (&'a [Vec<f32>; 3], &'a [u32], &'a [f32]);
+fn on_cuda(g: &Graph, mut ins: Vec<Tensor>, (x, bnd, want): Emu, smooth: bool, tol: f32) {
     let run = runs().into_iter().find(|s| s.gpu() == Some(Cuda));
     let Some(s) = run.filter(|_| picked() == Some(Cuda)) else {
         return eprintln!("skip: no CUDA device");
     };
-    for (t, v) in ins.iter_mut().zip(&x) {
-        let raw = v
-            .iter()
-            .flat_map(|f| f.to_bits().to_le_bytes()[2..].to_vec());
-        *t = Tensor::from_bytes(sh.clone(), DType::Bf16, &raw.collect::<Vec<u8>>());
+    for t in ins.iter_mut().filter(|t| t.dtype() == DType::F32) {
+        let half = |f: &f32| ((f.to_bits() >> 16) as u16).to_le_bytes();
+        let raw: Vec<u8> = t.floats().unwrap().iter().flat_map(half).collect();
+        *t = Tensor::from_bytes(t.shape.clone(), DType::Bf16, &raw);
     }
     let views: Vec<_> = ins.iter().map(Tensor::view).collect();
     for fp8 in [true, false] {
-        let knobs = [["smooth_k=1", "fp8_pv=1"], ["smooth_k=1", "fp8_pv=0"]][usize::from(!fp8)];
-        let knobs = [&["enable=1"][..], &knobs].concat();
-        let (at, dev) = ([(Rows, ROWS as u64)], device(Some(&s), &knobs));
-        let plan = lower(&graph(DType::Bf16, false), 0, &at, &dev).unwrap();
-        let out = open(plan, &s).unwrap().run(&views).unwrap();
-        let got = floats(&out[0]);
+        let pv = ["fp8_pv=0", "fp8_pv=1"][usize::from(fp8)];
+        let sm = ["smooth_k=0", "smooth_k=1"][usize::from(smooth)];
+        let knobs = ["enable=1", pv, sm];
+        let plan = lower(g, 0, &[(Rows, ROWS as u64)], &device(Some(&s), &knobs)).unwrap();
+        let got = floats(&open(plan, &s).unwrap().run(&views).unwrap()[0]);
         for h in 0..H {
             let (g, w) = (head(&got, h), head(want, h));
-            let e = emulate(&x, &bnd, h, true, fp8);
+            let e = emulate(x, bnd, h, smooth, fp8);
             let (emu, kernel, model) = (worst(&g, &e), worst(&g, &w), worst(&e, &w));
-            eprintln!("fp8 {fp8} head {h}: worst row cos {kernel:.6}, model {model:.6}, {emu:.6}");
-            assert!(emu >= 0.9999 && kernel >= model - 1e-3, "head {h} drifts");
+            eprintln!("smooth {smooth} fp8 {fp8} head {h}: {kernel:.6} {model:.6} {emu:.6}");
+            assert!(emu >= tol && kernel >= model - 1e-3, "head {h} drifts");
         }
     }
 }

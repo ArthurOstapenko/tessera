@@ -16,7 +16,7 @@ const BK: usize = 64;
 const BQ: usize = 128;
 const THREADS: usize = 256;
 /// Prep shared bytes: Q codes, V rows, tables.
-const PREP_SMEM: usize = BK * D + BK * D * 2 + D * 4 + D * 4;
+const PREP_SMEM: usize = BK * D + BK * D * 2 + D * 4;
 const LOCAL: &[(&str, &str)] = &[("sage.cuh", include_str!("sage.cuh"))];
 
 tessera_device::device_module!(
