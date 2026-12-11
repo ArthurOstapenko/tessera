@@ -105,7 +105,7 @@
       }
      },
      "needs": {
-      "bytes": 13500000000,
+      "bytes": 11100000000,
       "arch": "ideogram46",
       "tesserax": ">=0.4.8"
      },

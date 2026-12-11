@@ -14,3 +14,11 @@ text_encoder_dtype = "int4_g32"
 magic_prompt = "off"
 magic_prompt_dtype = "int4_g32"
 magic_prompt_head_dtype = "mxfp8"
+
+[profile.blackwell]
+about = "NVIDIA Blackwell (sm_120+), 32 GB or more: MXFP8 DiT + BF16 encoder"
+filter = { backend = "cuda", arch = "sm_12*", gpus = 1, min_vram_gib = 32 }
+
+[profile.blackwell.serve]
+transformer_dtype = "mxfp8"
+text_encoder_dtype = "bf16"
