@@ -334,6 +334,10 @@ TESSERA_FN S& fa2_smem() {
     }
 }
 
+#ifndef FA2_WIDE_Q
+#define FA2_WIDE_Q 6
+#endif
+
 template <u32 HPAD, u32 WARPS, u32 BK = 64u>
 TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, const u32* bounds,
                              Fa2Out* o, float scale, u32 m, u32 heads, u32 kv_heads, u32 hd,
@@ -341,7 +345,7 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
                              u32 v_stride, u32 v_off) {
     constexpr u32 BQ = WARPS * 16u, NT = WARPS * 32u, KS = HPAD / 16u, DT = HPAD / 8u;
     constexpr u32 NP = BK / 16u, NTILES = BK / 8u;
-    constexpr u32 Q_SK = (HPAD >= 256u) ? (WARPS >= 8u ? 6u : 7u) : 0u, Q_RK = KS - Q_SK;
+    constexpr u32 Q_SK = (HPAD >= 256u) ? (WARPS >= 8u ? FA2_WIDE_Q : 7u) : 0u, Q_RK = KS - Q_SK;
 #ifdef FA2_X_BF16
     constexpr bool DBUF = (HPAD <= 80u) || (HPAD >= 256u && WARPS >= 8u);
 #else

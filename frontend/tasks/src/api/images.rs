@@ -153,8 +153,11 @@ pub trait GenerateImage: Send + Sync {
                 InvalidRequest("this model does not support negative prompts".into()).into(),
             );
         }
-        if !req.references.is_empty() {
-            return Err("this image model does not support reference image edits".into());
+        if !req.references.is_empty() || req.mask.is_some() || req.change_reference.is_some() {
+            return Err(InvalidRequest(
+                "this image model does not support reference image edits".into(),
+            )
+            .into());
         }
         if !req.batch.is_empty() {
             return Err(InvalidRequest("this image model takes one prompt".into()).into());

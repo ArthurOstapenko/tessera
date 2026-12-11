@@ -182,6 +182,12 @@ fn distribute(opts: &Options, body: &Value, seed: u32, n: usize) -> Result<Value
     if data.iter().any(Value::is_null) {
         return Err("a replica worker stopped without a reply".into());
     }
+    for key in ["generated", "references", "snapback", "generator"] {
+        let first = &data[0]["render"][key];
+        if data.iter().skip(1).any(|x| x["render"][key] != *first) {
+            return Err(format!("replicas disagree on render.{key}").into());
+        }
+    }
     answer["data"] = Value::Array(data);
     Ok(answer)
 }

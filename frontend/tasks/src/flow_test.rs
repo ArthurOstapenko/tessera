@@ -45,6 +45,16 @@ fn hold() -> crate::flow::Hold {
 
 #[test]
 fn hold_reaches_known() {
+    let mut rising = [1.; 12];
+    crate::flow::euler(
+        &mut rising,
+        &mut [0., 0.4, 1.],
+        2,
+        Some(&mut hold()),
+        |_, _| Ok(vec![0.; 12]),
+    )
+    .unwrap();
+    assert!((rising[0] - 0.25).abs() < 1e-6 && rising[3] == 1.);
     let (free, held) = (mock(None), mock(Some(&mut hold())));
     for (i, (f, h)) in free.iter().zip(&held).enumerate() {
         let want = if !(3..9).contains(&i) { 0.25 } else { *f };

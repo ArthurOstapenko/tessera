@@ -95,6 +95,7 @@ pub struct Step {
     pub index: usize,
     pub steps: usize,
     pub sigma: f32,
+    pub end: f32,
     /// The time this step moves to, which `after` may change.
     pub next: f32,
     /// Latent tokens a side.
@@ -148,6 +149,7 @@ pub(crate) fn euler(
             index,
             steps,
             sigma,
+            end: sigmas[steps],
             next,
             side,
             grid_width: side,
@@ -192,16 +194,24 @@ impl Hold {
 impl Hook for Hold {
     fn before(&mut self, step: &Step, latents: &mut [f32]) -> Result<(), Error> {
         if step.index == 0 {
-            self.start = (step.sigma, latents.to_vec());
+            let span = step.end - step.sigma;
+            if !span.is_finite()
+                || span == 0.0
+                || self.known.len() != latents.len()
+                || self.mask.len().checked_mul(step.channels) != Some(latents.len())
+            {
+                return Err("invalid hold interval or latent shape".into());
+            }
+            self.start = (span, latents.to_vec());
         }
         Ok(())
     }
 
     fn after(&mut self, step: &mut Step, _: &mut [f32], v: &mut [f32]) -> Result<(), Error> {
-        let (sigma, start) = (self.start.0, &self.start.1);
+        let (span, start) = (self.start.0, &self.start.1);
         for (token, _) in self.mask.iter().enumerate().filter(|m| *m.1) {
             for i in token * step.channels..(token + 1) * step.channels {
-                v[i] = (start[i] - self.known[i]) / sigma;
+                v[i] = (self.known[i] - start[i]) / span;
             }
         }
         Ok(())
@@ -234,6 +244,7 @@ impl Scripted {
             "index": step.index,
             "steps": step.steps,
             "sigma": step.sigma,
+            "end":step.end,
             "next": step.next,
             "side": step.side,
             "grid_width": step.grid_width,

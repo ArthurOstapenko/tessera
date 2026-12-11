@@ -503,6 +503,7 @@ impl Ideogram46 {
                 index: idx,
                 steps,
                 sigma: t_curr,
+                end: sched.at(steps, steps),
                 next: sched.at(idx + 1, steps),
                 side: grid_w.max(grid_h),
                 grid_width: grid_w,

@@ -742,7 +742,9 @@ fn prepare_and_feed(
             }) => t.filled(),
             _ => true,
         };
-        if !bound.is_empty() && (!filled || input.shape() != extents(g, axes, &sizes)) {
+        if (!bound.is_empty() || matches!(input, Input::Handoff(_)))
+            && (!filled || input.shape() != extents(g, axes, &sizes))
+        {
             return Err(tessera_run::Error::InputShape(at).into());
         }
         let holds = match input {

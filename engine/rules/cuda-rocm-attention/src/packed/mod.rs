@@ -12,6 +12,8 @@ tessera_registry::knob_table! {
     min_blocks, knob 1..=5, unset;
     full_tiles = 0, knob 0..=1;
     xpre = 0, knob 0..=1;
+    q_smem = 6, knob 6..=8;
+    q_smem = 7, chip "sm_121";
     wide_rows = WIDE_ROWS, knob 1..=4294967295;
 }
 
@@ -67,17 +69,18 @@ fn packed_source(k: &PackedAttend) -> Source {
         };
         defs.push((key, v));
     }
-    if k.x_bf16 {
-        defs.push(("FA2_X_BF16", 1));
+    for (enabled, key) in [
+        (k.x_bf16, "FA2_X_BF16"),
+        (k.y_bf16, "FA2_Y_BF16"),
+        (k.full_tiles, "FA2_FULL_TILES"),
+        (k.xpre, "FA2_XPRE"),
+    ] {
+        if enabled {
+            defs.push((key, 1));
+        }
     }
-    if k.y_bf16 {
-        defs.push(("FA2_Y_BF16", 1));
-    }
-    if k.full_tiles {
-        defs.push(("FA2_FULL_TILES", 1));
-    }
-    if k.xpre {
-        defs.push(("FA2_XPRE", 1));
+    if k.wide_q != 6 {
+        defs.push(("FA2_WIDE_Q", k.wide_q));
     }
     if k.rocm {
         Source::rocm(cuda_prefixed(packed_rocm_source(), defs), entry)
@@ -123,7 +126,8 @@ fn packed_threads(rocm: bool, width: usize, wide: bool) -> usize {
     packed_bq(rocm, width, wide) * 2
 }
 
-fn packed_smem(rocm: bool, width: usize, x_bf16: bool, wide: bool) -> usize {
+fn packed_smem(k: &PackedAttend) -> usize {
+    let (rocm, width, wide) = (k.rocm, k.attn.width, k.wide);
     let hpad = packed_hpad(width);
     let bq = packed_bq(rocm, width, wide);
     let bk = packed_bk(rocm, width);
@@ -133,12 +137,13 @@ fn packed_smem(rocm: bool, width: usize, x_bf16: bool, wide: bool) -> usize {
         let bufs = if hpad >= 64 { 2 } else { 1 };
         (bufs * bk * (2 * hpad + 8) * 2).max(bounds)
     } else {
-        bounds + (warps * 4 + 4) * 4 + packed_kv_smem(width, x_bf16, wide)
+        bounds + (warps * 4 + 4) * 4 + packed_kv_smem(k)
     }
 }
 
 /// CUDA K, V and spilled Q tile bytes.
-fn packed_kv_smem(width: usize, x_bf16: bool, wide: bool) -> usize {
+fn packed_kv_smem(k: &PackedAttend) -> usize {
+    let (width, x_bf16, wide) = (k.attn.width, k.x_bf16, k.wide);
     let hpad = packed_hpad(width);
     let bufs = if x_bf16 && (hpad <= 80 || (hpad == 256 && wide)) {
         2
@@ -146,7 +151,7 @@ fn packed_kv_smem(width: usize, x_bf16: bool, wide: bool) -> usize {
         1
     };
     let q_smem = if hpad >= 256 {
-        let q_steps = if wide { 6 } else { 7 };
+        let q_steps = if wide { k.wide_q } else { 7 };
         packed_threads(false, width, wide) / 32 * q_steps * 32 * 4 * 4
     } else {
         0
@@ -175,6 +180,7 @@ struct PackedAttend {
     rocm: bool,
     min_blocks: Option<usize>,
     wide: bool,
+    wide_q: usize,
     full_tiles: bool,
     xpre: bool,
     x_bf16: bool,
@@ -197,9 +203,9 @@ fn packed_emits(k: &PackedAttend, form: &dyn Stored) -> bool {
 
 fn packed_needs(k: &PackedAttend) -> Needs {
     let bf16 = !k.rocm && (k.x_bf16 || k.y_bf16);
-    let total = packed_smem(k.rocm, k.attn.width, k.x_bf16, k.wide);
+    let total = packed_smem(k);
     let dynamic = match !k.rocm && packed_hpad(k.attn.width) == 256 && k.wide {
-        true => packed_kv_smem(k.attn.width, k.x_bf16, k.wide),
+        true => packed_kv_smem(k),
         false => 0,
     };
     Needs {
@@ -241,7 +247,7 @@ fn packed_load(k: &PackedAttend, len: usize) -> Option<Load> {
         written: (y_w * len) as f64,
         flight: 1024.0,
         group_bytes: if packed_hpad(a.width) == 256 {
-            packed_smem(k.rocm, a.width, k.x_bf16, k.wide) as f64
+            packed_smem(k) as f64
         } else {
             0.0
         },
@@ -344,13 +350,17 @@ fn check_packed(
     let (q, qs, qo) = peel(site.q, qw);
     let (k, ks, ko) = peel(site.k, kvw);
     let (v, vs, vo) = peel(site.v, kvw);
+    let full_tiles = d256 && tune.full_tiles() == 1;
+    let packed = full_tiles && xpre.is_some();
+    let wide_q = if packed { tune.q_smem() } else { 6 };
     let kernel = PackedAttend {
         attn: a,
         scale: site.scale,
         rocm,
         min_blocks,
         wide,
-        full_tiles: d256 && tune.full_tiles() == 1,
+        wide_q,
+        full_tiles,
         xpre: xpre.is_some(),
         x_bf16,
         y_bf16,

@@ -93,6 +93,9 @@ impl Run<&Model> for Image {
         }
         let image = model.image.as_ref();
         let image = image.ok_or("the model cannot make pictures")?;
+        if !image.supports_edits() && (self.mask.is_some() || self.change_ref.is_some()) {
+            return Err(Usage("mask and change-ref require an editing model".into()).into());
+        }
         let sizes = image.sizes();
         let seed = self.seed.unwrap_or_else(fresh);
         let read_file = |p: &PathBuf| -> Result<Vec<u8>, Error> {
