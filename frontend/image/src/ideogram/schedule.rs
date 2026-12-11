@@ -215,6 +215,20 @@ pub(crate) fn snap_reference_size(width: usize, height: usize) -> (usize, usize)
     snap_size(width, height, MAX_IMAGE_PIXELS)
 }
 
+/// A reference scaled by `scale`, snapped, within model bounds.
+pub(crate) fn fitted_reference(width: usize, height: usize, scale: f64) -> (usize, usize) {
+    let own = snap_reference_size(width, height);
+    let p = PIXELS_PER_REF_TOKEN;
+    let scale = scale.max(MIN_IMAGE_SIDE as f64 / width.min(height) as f64);
+    // The margin keeps 256 from flooring to 224.
+    let side = |v: usize| ((v as f64 * scale + 1e-6) as usize / p * p).max(p);
+    let (w, h) = (side(width), side(height));
+    match w * h < own.0 * own.1 && check_image_size("", w, h).is_ok() {
+        true => (w, h),
+        false => own,
+    }
+}
+
 /// Scales to `most` pixels, then floors to multiples of 32.
 fn snap_size(width: usize, height: usize, most: usize) -> (usize, usize) {
     let p = PIXELS_PER_REF_TOKEN;

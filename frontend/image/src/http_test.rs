@@ -120,32 +120,18 @@ fn post(content_type: &str, body: Vec<u8>, strict: bool) -> (u16, Value) {
 fn edit_fields() {
     let image = json!("data:image/png;base64,AAAA");
     let cases = [
-        (json!({"stream": true}), false, 400, "stream"),
-        (
-            json!({"background": "transparent"}),
-            false,
-            400,
-            "background",
-        ),
-        (
-            json!({"output_format": "webp"}),
-            false,
-            400,
-            "output_format",
-        ),
-        (json!({"model": "dall-e-2"}), false, 404, "model"),
-        (json!({"unheard": 1}), true, 400, "unheard"),
+        ("stream", json!(true), false, 400),
+        ("background", json!("transparent"), false, 400),
+        ("output_format", json!("webp"), false, 400),
+        ("model", json!("dall-e-2"), false, 404),
+        ("unheard", json!(1), true, 400),
     ];
-    for (extra, strict, status, param) in cases {
+    for (key, value, strict, status) in cases {
         let mut body = json!({"prompt": "p", "image": image});
-        body.as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
+        body[key] = value;
         let got = post("application/json", body.to_string().into_bytes(), strict);
-        assert_eq!(
-            (got.0, got.1["error"]["param"].as_str()),
-            (status, Some(param))
-        );
+        let param = got.1["error"]["param"].as_str();
+        assert_eq!((got.0, param), (status, Some(key)));
     }
     let neutral = json!({"prompt": "p", "images": [image], "model": "ideogram", "unheard": 1,
         "stream": false, "background": "opaque", "output_format": "png", "quality": "high"});

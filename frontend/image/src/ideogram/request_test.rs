@@ -1,7 +1,9 @@
+use super::intake::Piece;
 use super::pipeline::IdeogramOptions;
 use super::request::{Rules, caption_ids, check};
 use std::sync::Arc;
 use tessera_tasks::api::{ImageRequest, error_status};
+use tessera_tasks::vision::RgbImage;
 use tessera_tokenize::hf::Hf;
 
 /// Words become `a`. Three added tokens stay whole.
@@ -97,6 +99,21 @@ fn big_photo_edits() {
         ..cat()
     };
     let plan = check(&edit, &rules()).unwrap();
+    let mut piece = Piece::new("p");
+    for (width, height) in [(4032, 3024), (1024, 768)] {
+        let pixels = vec![0; width * height * 3];
+        piece.keep(
+            RgbImage {
+                width,
+                height,
+                pixels,
+            },
+            Some(plan.out()),
+            &plan,
+        );
+    }
+    let vae: Vec<_> = piece.refs.iter().map(|r| (r.width, r.height)).collect();
+    assert_eq!(vae, [(1152, 864), (320, 256)]);
     let sizes = (plan.size, plan.exact_out, plan.restores);
     assert_eq!(sizes, ((1152, 864), Some((4032, 3024)), vec![true]));
     let asked = ImageRequest {

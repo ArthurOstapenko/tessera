@@ -2,7 +2,7 @@
 
 use crate::ideogram::request::Plan;
 use crate::ideogram::safety::{HiveKeys, screen_image};
-use crate::ideogram::schedule::snap_reference_size;
+use crate::ideogram::schedule::{fitted_reference, snap_reference_size};
 use crate::ideogram::step::{decode_gray_mask, rgb_image_to_rgba};
 use crate::snapback::{GrayMask, SnapbackParams, diff_snapback, small_snapback};
 use std::sync::Arc;
@@ -15,12 +15,14 @@ type Resize = fn(&[u8], usize, usize, usize, usize) -> Vec<u8>;
 /// One prompt's references, at the sizes painting reads.
 pub(crate) struct Piece<'a> {
     pub(crate) prompt: &'a str,
-    /// Each reference at its snapped size, for the VAE.
+    /// Each reference at the size the VAE encodes.
     pub(crate) refs: Vec<Arc<RgbImage>>,
     /// The first reference at the output size, for snapback.
     restore: Option<Arc<RgbImage>>,
     /// The first reference at a fitted generation size.
     probe: Option<RgbImage>,
+    /// Linear scale of a fitted first reference, for the others.
+    scale: Option<f64>,
 }
 
 /// `im` resized to `size` with `resize`.
@@ -39,14 +41,25 @@ impl<'a> Piece<'a> {
             refs: Vec::new(),
             restore: None,
             probe: None,
+            scale: None,
         }
     }
 
     /// Keeps reference `im` snapped, and first at `restore` size.
     pub(crate) fn keep(&mut self, im: RgbImage, restore: Option<(usize, usize)>, plan: &Plan) {
         let size = (im.width, im.height);
-        let snap = snap_reference_size(size.0, size.1);
-        let restore = restore.filter(|_| self.refs.is_empty());
+        let first = self.refs.is_empty();
+        // A fitted plan scales references as the output, as unfitted.
+        let snap = match (first && plan.fitted, self.scale) {
+            (true, _) => {
+                let area = (plan.size.0 * plan.size.1) as f64 / (size.0 * size.1) as f64;
+                self.scale = Some(area.sqrt());
+                plan.size
+            }
+            (false, Some(scale)) => fitted_reference(size.0, size.1, scale),
+            (false, None) => snap_reference_size(size.0, size.1),
+        };
+        let restore = restore.filter(|_| first);
         // Snapback fits its reference with Lanczos, as here.
         let restored = restore.filter(|&r| r != size);
         let restored = restored.map(|r| Arc::new(fit(&im, r, resize_lanczos)));
