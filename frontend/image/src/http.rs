@@ -1,7 +1,7 @@
 //! HTTP helpers for `/v1/images/generations` (rectangular) and `/v1/images/edits`.
 
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tessera_http::{Request, Response, base64};
 use tessera_tasks::api::{
     GenerateImage, ImageRequest, Painted, Prompts, Sizes, error_status, fresh,
@@ -77,8 +77,84 @@ fn parse_bool_field(s: &str, name: &str) -> Result<bool, Response> {
     }
 }
 
+/// An ignored OpenAI field: `Ok(false)` if unknown, `Err` if unhonoured.
+fn openai_field(key: &str, value: &Value) -> Result<bool, String> {
+    let is = |neutral: &[Value]| value.is_null() || neutral.contains(value);
+    let (honoured, needs) = match key {
+        "user" | "safety_identifier" | "moderation" | "quality" | "style" => (true, ""),
+        "input_fidelity" | "output_compression" => (true, ""),
+        "stream" => (is(&[json!(false)]), "false: answers are one JSON body"),
+        "partial_images" => (is(&[json!(0)]), "0: answers are one JSON body"),
+        "background" => (is(&[json!("auto"), json!("opaque")]), "auto or opaque"),
+        "output_format" => (is(&[json!("png")]), "png"),
+        _ => return Ok(false),
+    };
+    match honoured {
+        true => Ok(true),
+        false => Err(format!("`{key}` must be {needs}, not {value}")),
+    }
+}
+
+/// Removes the fields `openai_field` ignores, refusing the others.
+fn take_ignored(body: &mut Map<String, Value>) -> Result<(), (String, String)> {
+    let mut ignored = Vec::new();
+    for (key, value) in body.iter() {
+        match openai_field(key, value) {
+            Ok(true) => ignored.push(key.clone()),
+            Ok(false) => {}
+            Err(message) => return Err((message, key.clone())),
+        }
+    }
+    for key in ignored {
+        body.remove(&key);
+    }
+    Ok(())
+}
+
+/// A JSON object body without the fields `openai_field` ignores.
+pub fn drop_ignored(body: &[u8]) -> Result<Vec<u8>, (String, String)> {
+    let Ok(Value::Object(mut map)) = serde_json::from_slice(body) else {
+        return Ok(body.to_vec());
+    };
+    take_ignored(&mut map)?;
+    Ok(Value::Object(map).to_string().into_bytes())
+}
+
+/// The served model name and its field policy, for edits.
+pub struct Served<'a> {
+    pub name: &'a str,
+    /// Unknown fields refuse the request. Else they warn.
+    pub strict: bool,
+    pub created: u64,
+}
+
+/// An edit body: the request, `model`, and other fields.
+type Edit = (ImageRequest, Option<String>, Map<String, Value>);
+
+/// Refuses another model's name and fields this server cannot honour.
+fn check_fields(
+    model: Option<&str>,
+    mut extra: Map<String, Value>,
+    served: &Served,
+) -> Result<(), Response> {
+    if let Some(model) = model.filter(|m| *m != served.name) {
+        let message = format!("The model `{model}` does not exist.");
+        return Err(fail(404, message, Some("model")));
+    }
+    take_ignored(&mut extra).map_err(|(message, key)| bad(message, &key))?;
+    let unknown: Vec<&str> = extra.keys().map(String::as_str).collect();
+    match (unknown.first(), served.strict) {
+        (None, _) => Ok(()),
+        (Some(first), true) => Err(bad(format!("`{first}` is not supported"), first)),
+        (Some(_), false) => {
+            eprintln!("tessera-serve: ignored fields: {}", unknown.join(", "));
+            Ok(())
+        }
+    }
+}
+
 /// Handles `POST /v1/images/edits` (multipart/form-data or JSON body).
-pub fn edits(paint: &dyn GenerateImage, req: &Request, created: u64) -> Response {
+pub fn edits(paint: &dyn GenerateImage, req: &Request, served: &Served) -> Response {
     if !paint.supports_edits() {
         return fail(
             404,
@@ -101,7 +177,10 @@ pub fn edits(paint: &dyn GenerateImage, req: &Request, created: u64) -> Response
         parse_json_edit(&req.body, paint.sizes(), paint.supports_rect())
     };
     let img_req = match parsed {
-        Ok(r) => r,
+        Ok((r, model, extra)) => match check_fields(model.as_deref(), extra, served) {
+            Ok(()) => r,
+            Err(resp) => return resp,
+        },
         Err(resp) => return resp,
     };
     let painted = match paint.generate_painted(&img_req) {
@@ -109,7 +188,7 @@ pub fn edits(paint: &dyn GenerateImage, req: &Request, created: u64) -> Response
         Err(e) => return fail(error_status(&e), e.to_string(), None),
     };
     let data: Vec<Value> = painted.iter().map(picture).collect();
-    Response::json(200, &json!({"created": created, "data": data}))
+    Response::json(200, &json!({"created": served.created, "data": data}))
 }
 
 /// One images response entry, with any Magic Prompt rewrite.
@@ -129,8 +208,10 @@ fn parse_multipart_edit(
     body: &[u8],
     sizes: Sizes,
     allow_rect: bool,
-) -> Result<ImageRequest, Response> {
+) -> Result<Edit, Response> {
     let parts = multipart_parts(content_type, body).map_err(|e| bad(e, "image"))?;
+    let mut model = None;
+    let mut extra = Map::new();
     let mut prompt: Option<String> = None;
     let mut n = 1usize;
     let mut seed: Option<u32> = None;
@@ -197,8 +278,14 @@ fn parse_multipart_edit(
             "std" => std = Some(finite(text()?, "std")?),
             "alpha" => alpha = Some(finite(text()?, "alpha")?),
             "guidance" => guidance = Some(finite(text()?, "guidance")? as f32),
-            "model" | "user" => {}
-            _ => {}
+            "model" => model = Some(text()?.to_string()),
+            name => {
+                // Form values read as JSON where they parse, as `false`.
+                let value = text().map_or(Value::Null, |t| {
+                    serde_json::from_str(t).unwrap_or_else(|_| Value::from(t))
+                });
+                extra.insert(name.to_string(), value);
+            }
         }
     }
     let prompt = prompt.ok_or_else(|| bad("missing `prompt`", "prompt"))?;
@@ -209,7 +296,7 @@ fn parse_multipart_edit(
         return Err(bad(format!("`n` must be 1 to {MOST_IMAGES}"), "n"));
     }
     let size = parse_size(size_str.as_deref(), sizes, allow_rect, true)?;
-    Ok(ImageRequest {
+    let req = ImageRequest {
         prompt,
         n,
         seed: seed.unwrap_or_else(fresh),
@@ -226,7 +313,8 @@ fn parse_multipart_edit(
         guidance,
         verify_caption,
         batch: Vec::new(),
-    })
+    };
+    Ok((req, model, extra))
 }
 
 /// A finite float form field.
@@ -309,7 +397,6 @@ impl JsonImages {
 
 /// The JSON `/v1/images/edits` body.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct JsonEdit {
     prompt: Prompts,
     #[serde(alias = "images")]
@@ -329,17 +416,16 @@ struct JsonEdit {
     alpha: Option<f64>,
     guidance: Option<f32>,
     verify_caption: Option<bool>,
-    #[serde(rename = "model")]
-    _model: Option<String>,
-    #[serde(rename = "user")]
-    _user: Option<String>,
+    model: Option<String>,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
 }
 
 pub(crate) fn parse_json_edit(
     body: &[u8],
     sizes: Sizes,
     allow_rect: bool,
-) -> Result<ImageRequest, Response> {
+) -> Result<Edit, Response> {
     let r: JsonEdit = serde_json::from_slice(body).map_err(|e| fail(400, e.to_string(), None))?;
     let n = r.n.unwrap_or(1);
     if n == 0 || n > MOST_IMAGES {
@@ -362,7 +448,7 @@ pub(crate) fn parse_json_edit(
     {
         return Err(bad(format!("`{name}` must be a finite number"), name));
     }
-    Ok(ImageRequest {
+    let req = ImageRequest {
         prompt,
         n,
         seed: r.seed.unwrap_or_else(fresh),
@@ -381,5 +467,6 @@ pub(crate) fn parse_json_edit(
         alpha: r.alpha,
         guidance: r.guidance,
         verify_caption: r.verify_caption,
-    })
+    };
+    Ok((req, r.model, r.extra))
 }

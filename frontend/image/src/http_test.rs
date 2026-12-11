@@ -1,7 +1,8 @@
-use super::http::parse_json_edit;
+use super::http::{Served, edits, parse_json_edit};
 use serde_json::{Value, json};
-use tessera_http::{Body, Response};
-use tessera_tasks::api::Sizes;
+use tessera_http::{Body, Request, Response};
+use tessera_tasks::Error;
+use tessera_tasks::api::{GenerateImage, Image, ImageRequest, Painted, Sizes};
 
 const SIZES: Sizes = Sizes {
     step: 16,
@@ -9,9 +10,10 @@ const SIZES: Sizes = Sizes {
     default: 1024,
 };
 
-fn edit(body: Value) -> Result<tessera_tasks::api::ImageRequest, String> {
+fn edit(body: Value) -> Result<ImageRequest, String> {
     let bytes = body.to_string().into_bytes();
-    parse_json_edit(&bytes, SIZES, true).map_err(|r: Response| match r.body {
+    let parsed = parse_json_edit(&bytes, SIZES, true).map(|(req, _, _)| req);
+    parsed.map_err(|r: Response| match r.body {
         Body::Full { bytes, .. } => {
             let v: Value = serde_json::from_slice(&bytes).unwrap();
             v["error"]["message"].as_str().unwrap().to_string()
@@ -60,4 +62,116 @@ fn json_edit_batches() {
         let err = edit(body.clone()).unwrap_err();
         assert!(err.contains(want), "{body}: {err}");
     }
+}
+
+/// Paints one black pixel for every edit.
+struct Pixel;
+
+impl GenerateImage for Pixel {
+    fn sizes(&self) -> Sizes {
+        SIZES
+    }
+
+    fn generate(&self, _: &str, _: usize, _: u32, _: usize) -> Result<Vec<Image>, Error> {
+        unreachable!("edits paint rectangles")
+    }
+
+    fn supports_rect(&self) -> bool {
+        true
+    }
+
+    fn supports_edits(&self) -> bool {
+        true
+    }
+
+    fn generate_painted(&self, _: &ImageRequest) -> Result<Vec<Painted>, Error> {
+        let rgba = vec![0, 0, 0, 255];
+        Ok(vec![Painted::from(Image {
+            width: 1,
+            height: 1,
+            rgba,
+        })])
+    }
+}
+
+fn post(content_type: &str, body: Vec<u8>, strict: bool) -> (u16, Value) {
+    let headers = vec![("content-type".into(), content_type.into())];
+    let (method, path, query) = ("POST".into(), "/v1/images/edits".into(), String::new());
+    let req = Request {
+        method,
+        path,
+        query,
+        headers,
+        body,
+    };
+    let served = Served {
+        name: "ideogram",
+        strict,
+        created: 0,
+    };
+    let resp = edits(&Pixel, &req, &served);
+    let Body::Full { bytes, .. } = resp.body else {
+        panic!("JSON body")
+    };
+    (resp.status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[test]
+fn edit_fields() {
+    let image = json!("data:image/png;base64,AAAA");
+    let cases = [
+        (json!({"stream": true}), false, 400, "stream"),
+        (
+            json!({"background": "transparent"}),
+            false,
+            400,
+            "background",
+        ),
+        (
+            json!({"output_format": "webp"}),
+            false,
+            400,
+            "output_format",
+        ),
+        (json!({"model": "dall-e-2"}), false, 404, "model"),
+        (json!({"unheard": 1}), true, 400, "unheard"),
+    ];
+    for (extra, strict, status, param) in cases {
+        let mut body = json!({"prompt": "p", "image": image});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let got = post("application/json", body.to_string().into_bytes(), strict);
+        assert_eq!(
+            (got.0, got.1["error"]["param"].as_str()),
+            (status, Some(param))
+        );
+    }
+    let neutral = json!({"prompt": "p", "images": [image], "model": "ideogram", "unheard": 1,
+        "stream": false, "background": "opaque", "output_format": "png", "quality": "high"});
+    assert_eq!(
+        post("application/json", neutral.to_string().into_bytes(), false).0,
+        200
+    );
+    let form = |fields: &[(&str, &str)]| {
+        let mut body = String::new();
+        for (name, value) in fields {
+            let head = format!("Content-Disposition: form-data; name=\"{name}\"");
+            body += &format!("--b\r\n{head}\r\n\r\n{value}\r\n");
+        }
+        post(
+            "multipart/form-data; boundary=b",
+            (body + "--b--\r\n").into(),
+            true,
+        )
+        .0
+    };
+    let edit = [("prompt", "p"), ("image[]", "png")];
+    assert_eq!(
+        form(&[edit[0], edit[1], ("stream", "false"), ("n", "2")]),
+        200
+    );
+    assert_eq!(form(&[edit[0], edit[1], ("stream", "true")]), 400);
+    assert_eq!(form(&[edit[0], edit[1], ("model", "gpt-image-1")]), 404);
+    assert_eq!(form(&[edit[0], edit[1], ("unheard", "1")]), 400);
 }

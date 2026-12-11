@@ -66,6 +66,14 @@ struct Named {
     model: Option<String>,
 }
 
+/// The `model` part of a multipart form body.
+fn form_model(request: &Request) -> Option<String> {
+    let body = &request.body;
+    let parts = tessera_tasks::audio::multipart_parts(request.header("content-type")?, body);
+    let part = parts.ok()?.into_iter().find(|p| p.name == "model")?;
+    Some(std::str::from_utf8(part.data).ok()?.trim().to_string())
+}
+
 impl Models {
     /// The slot named by query or body, else the first.
     fn pick(&self, request: &Request) -> &Slot {
@@ -77,6 +85,7 @@ impl Models {
             serde_json::from_slice::<Named>(&request.body)
                 .ok()
                 .and_then(|n| n.model)
+                .or_else(|| form_model(request))
         });
         let found = asked.and_then(|m| self.named.iter().find(|(name, _)| *name == m));
         found.map_or(first, |(_, slot)| slot)

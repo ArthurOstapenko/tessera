@@ -73,7 +73,13 @@ pub(crate) fn edits(slot: &Slot, request: &crate::http::Request) -> Response {
     let Some(paint) = m.image.as_ref() else {
         return refuse(404, "the model does not paint pictures", None).into();
     };
-    tessera_image::http::edits(paint.as_ref(), request, wire::now())
+    let name = &m.info.name;
+    let served = tessera_image::http::Served {
+        name,
+        strict: m.strict,
+        created: wire::now(),
+    };
+    tessera_image::http::edits(paint.as_ref(), request, &served)
 }
 
 pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
@@ -82,7 +88,8 @@ pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
             .image
             .as_ref()
             .ok_or_else(|| refuse(404, "the model does not paint pictures", None))?;
-        let r: Images = wire::parse(m, body)?;
+        let body = tessera_image::http::drop_ignored(body).map_err(|(e, key)| bad(e, &key))?;
+        let r: Images = wire::parse(m, &body)?;
         let n = r.n.unwrap_or(1);
         if n == 0 || n > MOST {
             return Err(bad(format!("`n` must be 1 to {MOST}"), "n"));
