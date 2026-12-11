@@ -295,6 +295,7 @@ extern "C" __global__ __launch_bounds__(SG_THREADS, SG_PREP_BLOCKS) void sage_pr
     (void)q; (void)k; (void)v; (void)part; (void)out; (void)scale; (void)m; (void)heads;
     (void)kv_heads; (void)q_stride; (void)q_off; (void)k_stride; (void)k_off; (void)v_stride;
     (void)v_off; (void)chunks;
+    __trap();
 #endif
 }
 
@@ -330,6 +331,7 @@ extern "C" __global__ __launch_bounds__(SG_THREADS, SG_PREP_BLOCKS) void sage_pr
     (void)qkv; (void)wq; (void)wk; (void)coords; (void)out; (void)scale; (void)m; (void)heads;
     (void)kv_heads; (void)stride; (void)q_off; (void)k_off; (void)v_off; (void)axes; (void)s0;
     (void)s1; (void)s2; (void)theta; (void)eps_q; (void)eps_k; (void)flags;
+    __trap();
 #endif
 }
 

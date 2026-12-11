@@ -423,6 +423,7 @@ extern "C" __global__ __launch_bounds__(SG_THREADS, SG_ATTN_BLOCKS) void sage_at
     }
 #else
     (void)pack; (void)bounds; (void)out; (void)m; (void)heads; (void)kv_heads;
+    __trap();
 #endif
 }
 

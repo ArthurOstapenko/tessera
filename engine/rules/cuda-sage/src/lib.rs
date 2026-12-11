@@ -461,13 +461,19 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         _ => return None,
     };
     let smooth = tune.smooth_k() == 1;
-    // Fused rows have no K means.
+    // Fused: no K means, BF16 Q, K offsets on 8.
     let fused = (!smooth)
         .then(|| match_qkv_rope(tree, at, &site, x_bf16))
-        .flatten();
+        .flatten()
+        .filter(|r| !x_bf16 || (r.q.col_off4 | r.k.col_off4).is_multiple_of(2));
     let io = inputs(tree, &site, fused.as_ref());
     let chunks = tune.mean_chunks();
-    let modes: &[bool] = if tune.fp8_pv() == 1 {
+    // FP8 PV bodies compile from sm_120 on: see `SAGE_ON`.
+    let sm = tree
+        .chip
+        .strip_prefix("sm_")
+        .and_then(|s| s.get(..3)?.parse::<u32>().ok());
+    let modes: &[bool] = if tune.fp8_pv() == 1 && sm.is_some_and(|v| v >= 120) {
         &[true, false]
     } else {
         &[false]
