@@ -314,6 +314,7 @@ struct JsonEdit {
     prompt: Prompts,
     #[serde(alias = "images")]
     image: JsonImages,
+    /// Steers snapback only. It does not confine the edit.
     mask: Option<JsonImage>,
     change_reference: Option<JsonImage>,
     n: Option<usize>,

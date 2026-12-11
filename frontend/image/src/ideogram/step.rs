@@ -192,16 +192,14 @@ pub(super) fn run_step(
     Ok(step_m.run_inputs(&inputs)?[0].floats()?.to_vec())
 }
 
-/// Decodes a mask: transparent or bright pixels mark changes.
+/// Decodes a mask: bright pixels mark changes, alpha is ignored.
 pub(super) fn decode_gray_mask(bytes: &[u8]) -> Result<GrayMask, Error> {
     use image::DynamicImage as Img;
     let img = image::load_from_memory(bytes)
         .map_err(|e| InvalidRequest(format!("failed to decode mask image: {e}")))?;
     let (width, height) = (img.width() as usize, img.height() as usize);
-    let transparent = img.color().has_alpha() && img.to_rgba8().pixels().any(|p| p.0[3] < 255);
-    // Pillow `convert("L")` for each layout, else inverted alpha.
+    // Pillow `convert("L")` for each layout, as `snapback.py` reads masks.
     let luma = match img {
-        alpha if transparent => alpha.into_rgba8().pixels().map(|p| 255 - p.0[3]).collect(),
         Img::ImageLuma8(g) => g.into_raw(),
         Img::ImageLumaA8(g) => g.pixels().map(|p| p.0[0]).collect(),
         Img::ImageLuma16(g) => g.pixels().map(|p| p.0[0].min(255) as u8).collect(),

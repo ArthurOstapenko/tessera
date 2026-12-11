@@ -15,6 +15,8 @@ pub(crate) mod schedule;
 #[cfg(test)]
 mod schedule_test;
 pub(crate) mod step;
+#[cfg(test)]
+mod step_test;
 pub(crate) mod vae;
 #[cfg(test)]
 mod vae_test;
