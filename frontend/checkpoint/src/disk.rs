@@ -4,7 +4,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tessera_engine::progress::{self, Step};
 use tessera_engine::{Filed, Reads};
@@ -94,26 +94,56 @@ pub(crate) fn dir_max_readers(dir: &Path) -> usize {
 /// Maximum direct-read staging buffers retained across all open files.
 pub(crate) const MAX_POOLED_STAGES: usize = READERS * 2;
 
-static KEEP_CACHE: AtomicUsize = AtomicUsize::new(0);
+/// A kept directory and the files opened under it.
+pub(crate) struct Kept {
+    dir: PathBuf,
+    active: AtomicBool,
+    files: Mutex<Vec<PathBuf>>,
+}
 
-/// Guard that suspends OS page-cache eviction while held.
-pub struct KeepCacheGuard(());
+static KEPT: Mutex<Vec<Arc<Kept>>> = Mutex::new(Vec::new());
+
+/// Guard that suspends page-cache eviction for one directory.
+pub struct KeepCacheGuard(Arc<Kept>);
 
 impl Drop for KeepCacheGuard {
     fn drop(&mut self) {
-        KEEP_CACHE.fetch_sub(1, Ordering::Release);
+        self.0.active.store(false, Ordering::Release);
+        KEPT.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k| !Arc::ptr_eq(k, &self.0));
+        let files = std::mem::take(&mut *self.0.files.lock().unwrap_or_else(|e| e.into_inner()));
+        for path in files {
+            if let Ok(file) = fs::File::open(&path) {
+                evict_cache(&file);
+            }
+        }
     }
 }
 
-/// Suspends checkpoint page-cache eviction until the guard is dropped.
-pub fn keep_page_cache() -> KeepCacheGuard {
-    KEEP_CACHE.fetch_add(1, Ordering::AcqRel);
-    KeepCacheGuard(())
+/// Keeps page cache under `dir` until the guard drops.
+pub fn keep_page_cache(dir: &Path) -> KeepCacheGuard {
+    let kept = Arc::new(Kept {
+        dir: fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()),
+        active: AtomicBool::new(true),
+        files: Mutex::new(Vec::new()),
+    });
+    KEPT.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Arc::clone(&kept));
+    KeepCacheGuard(kept)
 }
 
-#[inline]
-fn keeping_page_cache() -> bool {
-    KEEP_CACHE.load(Ordering::Acquire) > 0
+/// The live keep covering `path`, which then records the file.
+fn kept_for(path: &Path) -> Option<Arc<Kept>> {
+    let full = fs::canonicalize(path).ok()?;
+    let all = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let kept = all.iter().find(|k| full.starts_with(&k.dir))?;
+    kept.files
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(full);
+    Some(Arc::clone(kept))
 }
 
 static GLOBAL_STAGES: Mutex<Weak<StagePool>> = Mutex::new(Weak::new());
@@ -331,7 +361,7 @@ impl Map {
     /// Prefaults, copies and evicts complete interior pages per window.
     fn copy_out(
         &self,
-        cached: &fs::File,
+        (cached, keep): (&fs::File, bool),
         at: u64,
         into: &mut [u8],
         track: Option<&Step>,
@@ -362,7 +392,7 @@ impl Map {
                 step.add(take as u64);
             }
             let (evict_a, evict_b) = evict_bounds(cur, limit, self.len, page);
-            if !keeping_page_cache() && evict_b > evict_a {
+            if !keep && evict_b > evict_a {
                 let evict_n = evict_b - evict_a;
                 self.dontneed(evict_a, evict_n);
                 let fadv_len = if evict_b == self.len {
@@ -449,15 +479,19 @@ pub(crate) struct Disk {
     mapped: OnceLock<Result<Map, (io::ErrorKind, String)>>,
     /// Shared pool of direct-read staging buffers.
     stages: OnceLock<Arc<StagePool>>,
+    /// The keep guard live when this file opened.
+    kept: Option<Arc<Kept>>,
 }
 
 impl Disk {
     pub(crate) fn new(path: &Path, cached: fs::File) -> Self {
         let local = is_local(&cached);
-        if !keeping_page_cache() {
+        let kept = kept_for(path);
+        if kept.is_none() {
             evict_cache(&cached);
         }
         Self {
+            kept,
             path: path.to_path_buf(),
             cached,
             local,
@@ -469,6 +503,11 @@ impl Disk {
 
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Whether a live guard keeps this file's page cache.
+    pub(crate) fn keeping(&self) -> bool {
+        (self.kept.as_ref()).is_some_and(|k| k.active.load(Ordering::Acquire))
     }
 
     /// Opens an independent descriptor pinned to `self.cached`'s inode.
@@ -564,7 +603,7 @@ impl Disk {
                 done.map(|()| buffered)
             })?
         };
-        if buffered && !keeping_page_cache() {
+        if buffered && !self.keeping() {
             evict_range(&self.cached, at, total_len);
         }
         Ok(())
@@ -600,7 +639,7 @@ impl Disk {
                 return Ok(true);
             }
             Backing::Mapped(map) => {
-                map.copy_out(&self.cached, at, into, track)?;
+                map.copy_out((&self.cached, self.keeping()), at, into, track)?;
                 return Ok(false);
             }
             Backing::Uncached(file) => file,
@@ -626,7 +665,7 @@ impl Drop for Disk {
     fn drop(&mut self) {
         // Unmap before eviction so Linux drops mapped boundary pages.
         let _ = self.mapped.take();
-        if !keeping_page_cache() {
+        if !self.keeping() {
             evict_cache(&self.cached);
         }
     }

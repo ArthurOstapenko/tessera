@@ -363,7 +363,7 @@ impl Ideogram46 {
         let dry = tessera_engine::check::active() || tessera_engine::sizer::counting();
         if !offload {
             // Keep page cache warm across shared text_encoder and magic shards.
-            let keep = (will_magic && !dry).then(tessera_checkpoint::keep_page_cache);
+            let keep = (will_magic && !dry).then(|| tessera_checkpoint::keep_page_cache(&pipe.dir));
             pipe.text_encoder = Some(pipe.open_text_encoder(progress)?);
             pipe.magic = pipe.open_magic(progress)?;
             drop(keep);

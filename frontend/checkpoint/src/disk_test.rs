@@ -135,3 +135,23 @@ fn stage_pool_cap() {
     trim_read_buffers();
     assert!(pool.0.lock().unwrap().is_empty());
 }
+
+#[test]
+fn keeps_cache_under_dir() {
+    use crate::disk::{Disk, keep_page_cache};
+    let (inner, outer) = (
+        tessera_testkit::scratch("kept_in"),
+        tessera_testkit::scratch("kept_out"),
+    );
+    let open = |dir: &std::path::Path| {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("w.bin");
+        std::fs::write(&path, [7u8; 64]).unwrap();
+        Disk::new(&path, std::fs::File::open(&path).unwrap())
+    };
+    let guard = keep_page_cache(&inner);
+    let (kept, other) = (open(&inner), open(&outer));
+    assert!(kept.keeping() && !other.keeping());
+    drop(guard);
+    assert!(!kept.keeping());
+}
