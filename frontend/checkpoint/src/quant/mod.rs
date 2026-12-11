@@ -7,12 +7,13 @@ mod quant_test;
 use crate::file::{Error, File, Shards};
 use crate::offer::{Offer, Slice, Stored};
 use pair::{
-    FP4_MAP, NF4_MAP, RawIndex, add_split, bare_expert, decode_fp8_row, decode_nf4_row,
-    encode_fp8_bf16_row, encode_nf4_bf16_row, is_ideogram, match_pair, round_bf16,
+    RawIndex, add_split, bare_expert, decode_fp8_row, encode_fp8_bf16_row, is_ideogram, match_pair,
+    round_bf16,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
+use tessera_engine::bnb::{FP4_MAP, NF4_MAP, decode_nf4_row, encode_nf4_bf16_row};
 use tessera_engine::storage::Form;
 use tessera_engine::{Bf16, E4M3, F16, Filed};
 

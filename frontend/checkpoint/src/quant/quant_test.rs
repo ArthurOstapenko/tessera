@@ -530,7 +530,7 @@ fn pairs_nf4_and_fp8() {
         Scheme::parse(r#"{"quantization_config":{"quant_method":"bitsandbytes"}}"#),
         Some(Scheme::Bnb)
     );
-    let qmap = crate::quant::pair::NF4_MAP;
+    let qmap = tessera_engine::bnb::NF4_MAP;
     // Shape [4, 4], blocksize 8. High nibble holds even element.
     let nibs: [u8; 16] = [0, 15, 7, 8, 1, 14, 2, 13, 3, 12, 4, 11, 5, 10, 6, 9];
     let packed: Vec<u8> = nibs
