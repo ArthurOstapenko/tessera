@@ -4,6 +4,7 @@ use tessera_device::{cuda_rule, f32_only};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_linear::io::cuda_needs;
 use tessera_lower::form::{Load as Stored, plain, writable};
+use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Term, Tree, load_key,
 };
@@ -21,7 +22,7 @@ const F_B_BF16: u32 = 1 << 2;
 const F_Y_BF16: u32 = 1 << 3;
 const F_SILU: u32 = 1 << 4;
 
-tessera_device::device_module!(gn_module = Cuda("group_norm.kernel", SRC));
+tessera_device::device_module!(gn_module, gn_module_with = Cuda("group_norm.kernel", SRC));
 
 fn form_bf16(form: &dyn Stored) -> Option<bool> {
     match form.name() {
@@ -211,6 +212,160 @@ fn apply_load(k: &GroupNormApply, _: usize) -> Option<Load> {
     })
 }
 
+/// Per-channel scale and shift rows from group statistics.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "cuda_group_norm_coef",
+    sizes = [self.gn.seqs, self.gn.width, self.gn.groups, self.gn.tiles],
+    work = self.gn.seqs * self.gn.width * self.gn.tiles,
+    order = Order::PerConfig,
+    needs = cuda_needs(APPLY_SMEM),
+    accepts = coef_accepts,
+    emits = f32_only,
+    source = Source::cuda(gn_module(), "cuda_group_norm_coef_k"),
+    launches = coef_launches,
+    shape = Shape::grid((self.gn.seqs, 1), GN_THREADS),
+    load = coef_load,
+    load_key = load_key((
+        self.gn.seqs,
+        self.gn.width,
+        self.gn.groups,
+        self.gn.tiles,
+        self.gn.eps.to_bits(),
+        self.gn.flags & (F_W_BF16 | F_B_BF16),
+    )),
+    unproven,
+    pdl,
+)]
+struct GroupNormCoef {
+    gn: GroupNormApply,
+}
+
+fn coef_accepts(k: &GroupNormCoef, input: usize, form: &dyn Stored) -> bool {
+    apply_accepts(&k.gn, input + 1, form)
+}
+
+fn coef_launches(k: &GroupNormCoef, step: &Step) -> Vec<Launch> {
+    let g = &k.gn;
+    vec![Launch {
+        shape: Shape::grid((g.seqs, 1), GN_THREADS),
+        args: vec![
+            step.read(0),
+            step.read(1),
+            step.read(2),
+            step.out(),
+            Arg::count(g.seqs),
+            Arg::count(g.width),
+            Arg::count(g.groups),
+            Arg::count(g.tiles),
+            Arg::value(&g.eps),
+            Arg::value(&g.flags),
+        ],
+    }]
+}
+
+fn coef_load(k: &GroupNormCoef, _: usize) -> Option<Load> {
+    let g = &k.gn;
+    let st_bytes = 4 * g.seqs * g.tiles * g.groups * 3;
+    let wb_bytes = 4 * g.width;
+    Some(Load {
+        threads: g.seqs * GN_THREADS,
+        group: GN_THREADS,
+        trips: g.tiles.div_ceil(32) as f64,
+        trip: Ops {
+            float: 8.0,
+            loads: 3.0,
+            fresh: 1.0,
+            ..Ops::default()
+        },
+        reads: vec![st_bytes as f64, wb_bytes as f64, wb_bytes as f64],
+        written: (8 * g.seqs * g.width) as f64,
+        flight: 512.0,
+        group_bytes: APPLY_SMEM as f64,
+    })
+}
+
+tessera_lower::knob_table! {
+    kernel "cuda_group_norm" as GnTune;
+    unroll = 4, knob 1..=8;
+}
+
+/// Streams `act(x * scale + shift)` over BF16 rows from coefficient rows.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = if (self.flags & F_SILU) != 0 { "cuda_group_norm_silu" } else { "cuda_group_norm" },
+    sizes = [self.seqs, self.pixels, self.width],
+    work = self.seqs * self.pixels * self.width,
+    order = Order::PerConfig,
+    needs = cuda_needs(0),
+    accepts = scale_accepts,
+    emits = form.name() == "bf16",
+    source = gn_module_with("cuda_group_norm_scale_k", [("GN_UNROLL", self.unroll)]),
+    launches = scale_launches,
+    shape = Shape::grid((self.blocks(), self.seqs), GN_THREADS),
+    load = scale_load,
+    load_key = load_key((self.seqs, self.pixels, self.width, self.flags, self.unroll)),
+    unproven,
+    pdl,
+)]
+struct GroupNormScale {
+    seqs: usize,
+    pixels: usize,
+    width: usize,
+    flags: u32,
+    /// Rows each thread keeps in flight.
+    unroll: usize,
+}
+
+impl GroupNormScale {
+    fn blocks(&self) -> usize {
+        let rows = GN_THREADS / (self.width / 8);
+        self.pixels.div_ceil(rows * self.unroll)
+    }
+}
+
+fn scale_accepts(_: &GroupNormScale, input: usize, form: &dyn Stored) -> bool {
+    match input {
+        0 => form.name() == "bf16",
+        1 => form.name() == "f32",
+        _ => false,
+    }
+}
+
+fn scale_launches(k: &GroupNormScale, step: &Step) -> Vec<Launch> {
+    vec![Launch {
+        shape: Shape::grid((k.blocks(), k.seqs), GN_THREADS),
+        args: vec![
+            step.read(0),
+            step.read(1),
+            step.out(),
+            Arg::count(k.pixels),
+            Arg::count(k.width),
+            Arg::value(&k.flags),
+        ],
+    }]
+}
+
+fn scale_load(k: &GroupNormScale, _: usize) -> Option<Load> {
+    let bytes = 2 * k.seqs * k.pixels * k.width;
+    Some(Load {
+        threads: k.seqs * k.blocks() * GN_THREADS,
+        group: GN_THREADS,
+        trips: k.unroll as f64,
+        trip: Ops {
+            float: if (k.flags & F_SILU) != 0 { 32.0 } else { 16.0 },
+            loads: 1.0,
+            width: 16.0,
+            fresh: 1.0,
+            ..Ops::default()
+        },
+        reads: vec![bytes as f64, (8 * k.seqs * k.width) as f64],
+        written: bytes as f64,
+        flight: 512.0,
+        group_bytes: 0.0,
+    })
+}
+
 fn peel_reshapes(tree: &Tree, mut t: T) -> T {
     while !tree.root(t) && matches!(tree.node(t).term, Term::Op(Op::View(View::Reshape(_)))) {
         t = tree.node(t).args[0];
@@ -240,7 +395,51 @@ fn peel_vec_op(tree: &Tree, at: T, stage: Stage, len: usize, width: usize) -> Op
     }
 }
 
-fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+/// An NHWC GroupNorm (+ SiLU) ending at one node.
+struct GnSite {
+    x: T,
+    weight: T,
+    bias: T,
+    seqs: usize,
+    pixels: usize,
+    width: usize,
+    groups: usize,
+    eps: f32,
+    flags: u32,
+}
+
+impl GnSite {
+    fn tiles(&self) -> usize {
+        tile_count(self.pixels)
+    }
+
+    fn stats(&self) -> Draft {
+        let kernel = GroupNormStats {
+            seqs: self.seqs,
+            pixels: self.pixels,
+            width: self.width,
+            groups: self.groups,
+            tiles: self.tiles(),
+            flags: self.flags,
+        };
+        let len = self.seqs * self.tiles() * self.groups * 3;
+        Draft::new(kernel, [Read::Node(self.x)], len)
+    }
+
+    fn apply(&self) -> GroupNormApply {
+        GroupNormApply {
+            seqs: self.seqs,
+            pixels: self.pixels,
+            width: self.width,
+            groups: self.groups,
+            tiles: self.tiles(),
+            eps: self.eps,
+            flags: self.flags,
+        }
+    }
+}
+
+fn gn_site(tree: &Tree, at: T) -> Option<GnSite> {
     let (add_t, silu) = if tree.node(at).term == Term::Stage(Stage::Act(Act::Silu)) {
         let inner = *tree.node(at).args.first()?;
         if !only_reader(tree, inner, at) {
@@ -316,8 +515,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let w_bf16 = form_bf16(plain(tree.node(weight_t).form))?;
     let b_bf16 = form_bf16(plain(tree.node(bias_t).form))?;
     let y_bf16 = form_bf16(writable(tree.node(at).form))?;
-    let tiles = tile_count(pixels);
-    for v in [seqs, pixels, width, groups, tiles] {
+    for v in [seqs, pixels, width, groups, tile_count(pixels)] {
         u32::try_from(v).ok()?;
     }
     let flags = (u32::from(x_bf16) * F_X_BF16)
@@ -325,39 +523,52 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         | (u32::from(b_bf16) * F_B_BF16)
         | (u32::from(y_bf16) * F_Y_BF16)
         | (u32::from(silu) * F_SILU);
+    Some(GnSite {
+        x: x_t,
+        weight: weight_t,
+        bias: bias_t,
+        seqs,
+        pixels,
+        width,
+        groups,
+        eps,
+        flags,
+    })
+}
 
-    let stats_len = seqs * tiles * groups * 3;
-    let stats = Draft::new(
-        GroupNormStats {
-            seqs,
-            pixels,
-            width,
-            groups,
-            tiles,
-            flags,
-        },
-        [Read::Node(x_t)],
-        stats_len,
-    );
-    let apply = Draft::new(
-        GroupNormApply {
-            seqs,
-            pixels,
-            width,
-            groups,
-            tiles,
-            eps,
-            flags,
-        },
-        [
-            Read::Node(x_t),
-            Read::Draft(0),
-            Read::Node(weight_t),
-            Read::Node(bias_t),
-        ],
-        len,
-    );
-    Some(vec![stats, apply])
+fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let s = gn_site(tree, at)?;
+    let len = s.seqs * s.pixels * s.width;
+    let vecs = s.width / 8;
+    let bf16 = F_X_BF16 | F_Y_BF16;
+    // BF16 rows a block splits into whole 16-byte vectors stream.
+    if (s.flags & bf16) == bf16 && s.width.is_multiple_of(8) && GN_THREADS.is_multiple_of(vecs) {
+        let target = Target {
+            rows: (s.seqs * s.pixels) as u64,
+            chip: &tree.chip,
+        };
+        let scale = GroupNormScale {
+            seqs: s.seqs,
+            pixels: s.pixels,
+            width: s.width,
+            flags: s.flags,
+            unroll: GnTune::at(&tree.knobs, target).unroll(),
+        };
+        let coef = GroupNormCoef { gn: s.apply() };
+        let coef_reads = [Read::Draft(0), Read::Node(s.weight), Read::Node(s.bias)];
+        return Some(vec![
+            s.stats(),
+            Draft::new(coef, coef_reads, s.seqs * 2 * s.width),
+            Draft::new(scale, [Read::Node(s.x), Read::Draft(1)], len),
+        ]);
+    }
+    let reads = [
+        Read::Node(s.x),
+        Read::Draft(0),
+        Read::Node(s.weight),
+        Read::Node(s.bias),
+    ];
+    Some(vec![s.stats(), Draft::new(s.apply(), reads, len)])
 }
 
 cuda_rule!("cuda_group_norm", propose);

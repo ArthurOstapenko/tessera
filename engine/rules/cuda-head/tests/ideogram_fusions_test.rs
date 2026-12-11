@@ -614,6 +614,7 @@ fn cuda_group_norm_parity() {
             DType::Bf16,
         ),
         (512, 512, 32, false, true, BF16_FORM, DType::Bf16),
+        (1000, 256, 32, true, true, BF16_FORM, DType::Bf16),
         (256, 128, 32, true, false, F32_FORM, DType::F32),
     ];
     for (pixels, width, groups, silu, bf16, form, dt) in cases {

@@ -17,6 +17,10 @@ constexpr u32 GN_B_BF16 = 1u << 2u;
 constexpr u32 GN_Y_BF16 = 1u << 3u;
 constexpr u32 GN_SILU = 1u << 4u;
 
+#ifndef GN_UNROLL
+#define GN_UNROLL 4
+#endif
+
 TESSERA_FN float gn_ld1(const void* p, u64 idx, bool bf16) {
     if (bf16) return prim::from_bf16(__ldg(static_cast<const u16*>(p) + idx));
     return __ldg(static_cast<const float*>(p) + idx);
@@ -81,6 +85,33 @@ TESSERA_FN void gn_finalize_shift(float cnt, float ref, float s1, float s2, floa
     float inv = __frcp_rn(cnt);
     mean = ref + s1 * inv;
     m2 = fmaxf(0.0f, s2 - s1 * s1 * inv);
+}
+
+// Merges tile statistics into group means and inverse spreads.
+TESSERA_FN void gn_groups(
+    const float* stats, u32 seq, u32 groups, u32 tiles, float eps, float* sm_mean, float* sm_inv) {
+    u32 warp = threadIdx.x >> 5u;
+    u32 lane = threadIdx.x & 31u;
+    const float* seq_stats = stats + u64(seq) * u64(tiles) * u64(groups) * 3ull;
+    for (u32 g = warp; g < groups; g += GN_WARPS) {
+        float n = 0.0f, mean = 0.0f, m2 = 0.0f;
+        for (u32 t = lane; t < tiles; t += 32u) {
+            const float* sp = seq_stats + (u64(t) * u64(groups) + u64(g)) * 3ull;
+            gn_merge(n, mean, m2, sp[0], sp[1], sp[2]);
+        }
+#pragma unroll
+        for (u32 sh = 16u; sh > 0u; sh >>= 1u) {
+            float on = __shfl_down_sync(0xffffffffu, n, sh);
+            float om = __shfl_down_sync(0xffffffffu, mean, sh);
+            float om2 = __shfl_down_sync(0xffffffffu, m2, sh);
+            if (lane < sh) gn_merge(n, mean, m2, on, om, om2);
+        }
+        if (lane == 0u) {
+            sm_mean[g] = mean;
+            sm_inv[g] = rsqrtf(((n > 0.0f) ? (m2 / n) : 0.0f) + eps);
+        }
+    }
+    prim::block_sync();
 }
 
 }  // namespace
@@ -278,29 +309,7 @@ extern "C" __global__ __launch_bounds__(GN_THREADS, 4) void cuda_group_norm_appl
     __shared__ float sm_inv[GN_MAX_GROUPS];
 
     u32 tid = threadIdx.x;
-    u32 warp = tid >> 5u;
-    u32 lane = tid & 31u;
-    const float* seq_stats = stats + u64(seq) * u64(tiles) * u64(groups) * 3ull;
-
-    for (u32 g = warp; g < groups; g += GN_WARPS) {
-        float n = 0.0f, mean = 0.0f, m2 = 0.0f;
-        for (u32 t = lane; t < tiles; t += 32u) {
-            const float* sp = seq_stats + (u64(t) * u64(groups) + u64(g)) * 3ull;
-            gn_merge(n, mean, m2, sp[0], sp[1], sp[2]);
-        }
-#pragma unroll
-        for (u32 sh = 16u; sh > 0u; sh >>= 1u) {
-            float on = __shfl_down_sync(0xffffffffu, n, sh);
-            float om = __shfl_down_sync(0xffffffffu, mean, sh);
-            float om2 = __shfl_down_sync(0xffffffffu, m2, sh);
-            if (lane < sh) gn_merge(n, mean, m2, on, om, om2);
-        }
-        if (lane == 0u) {
-            sm_mean[g] = mean;
-            sm_inv[g] = rsqrtf(((n > 0.0f) ? (m2 / n) : 0.0f) + eps);
-        }
-    }
-    prim::block_sync();
+    gn_groups(stats, seq, groups, tiles, eps, sm_mean, sm_inv);
 
     u32 per = width / groups;
     u32 p0 = u32((u64(tile) * u64(pixels)) / u64(tiles));
@@ -357,6 +366,82 @@ extern "C" __global__ __launch_bounds__(GN_THREADS, 4) void cuda_group_norm_appl
             if (do_silu) y = gn_silu(y);
             gn_st1(out, row + u64(c), y, y_bf16);
         }
+    }
+}
+
+// Per-channel `[scale, shift]` rows, one block per sequence.
+extern "C" __global__ __launch_bounds__(GN_THREADS) void cuda_group_norm_coef_k(
+    const float* __restrict__ stats,
+    const void* __restrict__ weight,
+    const void* __restrict__ bias,
+    float* __restrict__ coef,
+    u32 seqs,
+    u32 width,
+    u32 groups,
+    u32 tiles,
+    float eps,
+    u32 flags) {
+    TESSERA_PDL();
+    u32 seq = blockIdx.x;
+    if (seq >= seqs) return;
+    __shared__ float sm_mean[GN_MAX_GROUPS];
+    __shared__ float sm_inv[GN_MAX_GROUPS];
+    gn_groups(stats, seq, groups, tiles, eps, sm_mean, sm_inv);
+    u32 per = width / groups;
+    bool w_bf16 = (flags & GN_W_BF16) != 0u;
+    bool b_bf16 = (flags & GN_B_BF16) != 0u;
+    float* dst = coef + u64(seq) * 2ull * u64(width);
+    for (u32 c = threadIdx.x; c < width; c += GN_THREADS) {
+        u32 g = c / per;
+        float s = sm_inv[g] * gn_ld1(weight, u64(c), w_bf16);
+        dst[c] = s;
+        dst[width + c] = gn_ld1(bias, u64(c), b_bf16) - sm_mean[g] * s;
+    }
+}
+
+// Streams BF16 rows through per-channel scale, shift and SiLU.
+extern "C" __global__ __launch_bounds__(GN_THREADS) void cuda_group_norm_scale_k(
+    const uint4* __restrict__ x,
+    const float* __restrict__ coef,
+    uint4* __restrict__ out,
+    u32 pixels,
+    u32 width,
+    u32 flags) {
+    TESSERA_PDL();
+    u32 seq = blockIdx.y;
+    u32 vecs8 = width >> 3u;
+    u32 rows = GN_THREADS / vecs8;
+    u32 lv = threadIdx.x % vecs8;
+    u32 p0 = blockIdx.x * rows * u32(GN_UNROLL) + threadIdx.x / vecs8;
+    const float* cf = coef + u64(seq) * 2ull * u64(width) + (lv << 3u);
+    float sc[8], off[8];
+#pragma unroll
+    for (u32 h = 0u; h < 2u; h++) {
+        float4 a = __ldg(reinterpret_cast<const float4*>(cf + 4u * h));
+        float4 b = __ldg(reinterpret_cast<const float4*>(cf + width + 4u * h));
+        sc[4u * h] = a.x; sc[4u * h + 1u] = a.y; sc[4u * h + 2u] = a.z; sc[4u * h + 3u] = a.w;
+        off[4u * h] = b.x; off[4u * h + 1u] = b.y; off[4u * h + 2u] = b.z; off[4u * h + 3u] = b.w;
+    }
+    u64 base = u64(seq) * u64(pixels) * u64(vecs8) + lv;
+    uint4 h[GN_UNROLL];
+#pragma unroll
+    for (u32 u = 0u; u < u32(GN_UNROLL); u++) {
+        u32 p = p0 + u * rows;
+        h[u] = (p < pixels) ? __ldcs(x + base + u64(p) * vecs8) : make_uint4(0u, 0u, 0u, 0u);
+    }
+    bool silu = (flags & GN_SILU) != 0u;
+#pragma unroll
+    for (u32 u = 0u; u < u32(GN_UNROLL); u++) {
+        u32 p = p0 + u * rows;
+        if (p >= pixels) continue;
+        float v[8];
+        gn_unpack8(h[u], v);
+#pragma unroll
+        for (u32 i = 0u; i < 8u; i++) {
+            float y = fmaf(v[i], sc[i], off[i]);
+            v[i] = silu ? gn_silu(y) : y;
+        }
+        gn_st_cs_u4(out + base + u64(p) * vecs8, gn_pack8(v));
     }
 }
 
