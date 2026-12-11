@@ -273,7 +273,8 @@ fn helpers_read_exact_bytes() {
                 packed(inp, out, side, &entries)
             };
             let n = if mixed { 3 * n } else { n };
-            assert!(bytes.len() == form.bytes(n) || mixed || ec, "{form:?}");
+            let sized = bytes.len() == form.bytes(n) || form.checks_bytes();
+            assert!(sized, "{form:?}");
             let want: Vec<f32> = (0..n).map(|i| form.unpack(&bytes, i)).collect();
             // Large shapes: every eighth element, and the last four.
             let step = (n / 2048).max(1);

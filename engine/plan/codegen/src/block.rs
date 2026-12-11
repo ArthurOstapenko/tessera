@@ -598,11 +598,11 @@ fn mxfp8_tile_four(p: Buf<U8>, i: u64) -> F32x4 {
 impl Load for Mxfp8Tile {
     fn header(&self) -> Vec<Helper> {
         vec![
+            mxfp8_tile_elem_ir(),
+            mxfp8_tile_four_ir(),
             mxfp8_tile_at_ir(),
             mxfp8_tile_scale_ir(),
             mxfp8_tile_code_ir(),
-            mxfp8_tile_elem_ir(),
-            mxfp8_tile_four_ir(),
         ]
     }
     fn ty(&self) -> &'static str {
