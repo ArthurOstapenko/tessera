@@ -130,7 +130,10 @@ TESSERA_FN void nv4q_fix(u8* __restrict__ buf, u32 m, u32 k) {
         float f = d < 127u ? __uint_as_float((127u - d) << 23u) : 0.0f;
         u32 w = *word, out = 0u;
 #pragma unroll
-        for (u32 i = 0u; i < 32u; i += 8u) out |= nv4_to_e4m3(nv4_e4m3((w >> i) & 0xFFu) * f) << i;
+        for (u32 i = 0u; i < 32u; i += 8u) {
+            u32 b = (w >> i) & 0xFFu;
+            out |= (b == NV4_NAN_SCALE ? b : nv4_to_e4m3(nv4_e4m3(b) * f)) << i;
+        }
         *word = out;
     }
     if (lane == 0u) reinterpret_cast<float*>(buf + rs0)[r] = top ? __uint_as_float(top << 23u) : 0.0f;

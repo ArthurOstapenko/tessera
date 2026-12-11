@@ -123,11 +123,18 @@ TESSERA_FN float nv4_err(const float (&v)[16], float d) {
     return err;
 }
 
+// e4m3 NaN: blocks with Inf or NaN decode as NaN.
+#define NV4_NAN_SCALE 0x7Fu
+
 // Quantizes 16 values on row scale `rs` into `codes`.
 TESSERA_FN u32 nv4_block(const float (&v)[16], float rs, float six_rs, uint2& codes) {
     float bm = 0.0f;
+    u32 bad = 0u;
 #pragma unroll
-    for (u32 i = 0u; i < 16u; i++) bm = fmaxf(bm, fabsf(v[i]));
+    for (u32 i = 0u; i < 16u; i++) {
+        bm = fmaxf(bm, fabsf(v[i]));
+        bad |= u32((__float_as_uint(v[i]) & 0x7f800000u) == 0x7f800000u);
+    }
     u32 s = 0u;
     float inv = 0.0f;
     if (bm > 0.0f && rs > 0.0f) {
@@ -148,8 +155,8 @@ TESSERA_FN u32 nv4_block(const float (&v)[16], float rs, float six_rs, uint2& co
     float q[16];
 #pragma unroll
     for (u32 i = 0u; i < 16u; i++) q[i] = __fmul_rn(v[i], inv);
-    codes = make_uint2(nv4_e2m1x8(q), nv4_e2m1x8(q + 8));
-    return s;
+    codes = bad ? make_uint2(0u, 0u) : make_uint2(nv4_e2m1x8(q), nv4_e2m1x8(q + 8));
+    return bad ? NV4_NAN_SCALE : s;
 }
 
 // Writes codes and scale of block `b` in row `r`.

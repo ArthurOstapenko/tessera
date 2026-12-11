@@ -33,6 +33,17 @@ fn nvfp4_mma_layout() {
     }
     let flat = NVFP4_MMA.pack(&data[..200]);
     assert_eq!(flat.len(), NVFP4_MMA.bytes(200));
+    assert_eq!(NVFP4_MMA.pack(&[]).len(), NVFP4_MMA.bytes(0));
+    // A NaN turns only its block of 16 into NaN.
+    data[17] = f32::NAN;
+    let bytes = NVFP4_MMA.pack_shape(&[rows, k], &data);
+    let nan: Vec<bool> = (0..48)
+        .map(|i| NVFP4_MMA.unpack(&bytes, i).is_nan())
+        .collect();
+    assert_eq!(
+        nan,
+        (0..48).map(|i| (16..32).contains(&i)).collect::<Vec<_>>()
+    );
 }
 
 #[test]

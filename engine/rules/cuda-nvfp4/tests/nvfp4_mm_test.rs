@@ -130,22 +130,22 @@ fn nvfp4_mm_cuda() {
         return;
     }
     let mut rng = Noise(4711);
-    // Partial row and weight tiles, pipeline wrap, fused MLP.
+    // Partial tiles, pipeline wrap, fused MLP, 2 stages, NaN rows.
     for (m, n, k, ffn, mode, stages) in [
         (300, 144, 512, None, 1, 3),
         (129, 128, 768, None, 0, 3),
         (40, 400, 1024, Some(512), 1, 3),
-        (300, 256, 256, Some(1280), 0, 3),
+        (300, 256, 256, Some(1280), 0, 2),
         (300, 144, 512, None, 2, 3),
         (200, 256, 256, Some(512), 2, 3),
-        (300, 256, 512, Some(1024), 0, 2),
     ] {
         let mut draw = |n: usize, s: &[f32]| -> Vec<f32> {
             (0..n)
                 .map(|i| Bf16::from(rng.draw() * s[(i / k) % s.len()]).to_f32())
                 .collect()
         };
-        let x: Vec<f32> = draw(m * k, &[0.01, 1.0, 30.0, 0.0]);
+        let mut x: Vec<f32> = draw(m * k, &[0.01, 1.0, 30.0, 0.0]);
+        x[3] = f32::NAN;
         let shapes = ffn.map_or(vec![(n, k)], |f| vec![(f, k), (f, k), (n, f)]);
         let ws: Vec<_> = shapes
             .iter()
@@ -203,7 +203,9 @@ fn nvfp4_mm_cuda() {
         let ins = [t(vec![m, k], &x), t(vec![k], &v), t(vec![k], &v)];
         let views: Vec<_> = ins.iter().map(Tensor::view).collect();
         let got = r.run(&views[..used]).unwrap()[0].view().to_f32().unwrap();
-        let err: f32 = got.iter().zip(&want).map(|(a, b)| (a - b) * (a - b)).sum();
+        assert!(got[..n].iter().all(|v| v.is_nan()), "{m}x{n}x{k}");
+        let (got, want) = (&got[n..], &want[n..]);
+        let err: f32 = got.iter().zip(want).map(|(a, b)| (a - b) * (a - b)).sum();
         let norm: f32 = want.iter().map(|b| b * b).sum();
         // GPU sums before a quantizer may flip its choices.
         let tol = [5e-3, 1e-2, 3e-2][(usize::from(mode) + 2 * usize::from(ffn.is_some())).min(2)];

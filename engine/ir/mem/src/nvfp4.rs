@@ -58,6 +58,10 @@ fn codes_at(x: &[f32], s: u8, tensor: f32, codes: &mut [u8; 8]) -> f32 {
 
 /// The scale byte and codes of least squared error.
 pub fn fit_block(x: &[f32], tensor: f32) -> (u8, [u8; 8]) {
+    // A NaN scale keeps a block with NaN visible.
+    if x.iter().any(|v| v.is_nan()) {
+        return (0x7F, [0; 8]);
+    }
     let amax = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     let mut best = (f32::INFINITY, 0u8, [0u8; 8]);
     if !(amax > 0.0 && tensor > 0.0) {
@@ -173,6 +177,10 @@ impl Form for Nvfp4Mma {
 
     fn pack_shape(&self, shape: &[usize], data: &[f32]) -> Vec<u8> {
         let k = shape.last().copied().unwrap_or(0);
+        if data.is_empty() {
+            return vec![0; HEAD];
+        }
+        // Other widths pack as one row, padded to whole tiles.
         if k == 0 || !k.is_multiple_of(TILE) {
             return self.pack(data);
         }
