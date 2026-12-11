@@ -4,6 +4,7 @@ use super::magic::thumb::{thumbnail, thumbnail_size};
 use super::magic::*;
 use serde_json::{Value, json};
 use std::sync::mpsc;
+use tessera_tasks::api::error_status;
 use tessera_tasks::vision::{decode_image, synthetic_rgb};
 
 #[test]
@@ -152,13 +153,12 @@ fn hosted_presets_openrouter() {
     let (_, body) = seen.recv().unwrap();
     assert_eq!(body["model"], "anthropic/claude-opus-5.5");
     assert!(body.get("response_format").is_none());
-    let (url, _seen) = chat_server(401, json!({"error": {"code": 401, "message": "no"}}));
-    let err = HostedMagicPrompt::at(&url, claude, "k".into(), true).expand("x", "1:1", &[]);
-    assert!(
-        err.unwrap_err()
-            .to_string()
-            .starts_with("OpenRouter returned 401: ")
-    );
+    // Upstream bodies stay in the log.
+    let (url, _seen) = chat_server(429, json!({"error": {"message": "credits"}}));
+    let hosted = HostedMagicPrompt::at(&url, claude, "k".into(), true);
+    let err = hosted.expand("x", "1:1", &[]).unwrap_err();
+    let got = (error_status(&err), err.to_string());
+    assert_eq!(got, (503, "OpenRouter returned 429".to_string()));
 }
 
 #[test]

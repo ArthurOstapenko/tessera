@@ -10,8 +10,10 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
+use tessera_engine::progress::Progress;
 use tessera_http::base64;
 use tessera_tasks::Error;
+use tessera_tasks::api::Upstream;
 use tessera_tasks::vision::RgbImage;
 
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -20,6 +22,32 @@ const HOSTED_TIMEOUT: Duration = Duration::from_secs(120);
 const HOSTED_MAX_TOKENS: usize = 16384;
 const TEXT_TO_IMAGE_V1: &str = include_str!("system_prompts/text_to_image_v1.txt");
 const IMAGE_TO_IMAGE_V1: &str = include_str!("system_prompts/image_to_image_v1.txt");
+
+/// A gateway error. Details go to the log only.
+fn upstream(status: u16, what: String, detail: &str) -> Error {
+    Progress::default().note(&format!("{what}: {}", preview_utf8(detail)));
+    Upstream(status, what).into()
+}
+
+/// The gateway status for an upstream HTTP status.
+fn gateway(code: u16) -> u16 {
+    match code {
+        429 | 503 => 503,
+        408 | 504 => 504,
+        _ => 502,
+    }
+}
+
+/// Whether a transport error is a timeout.
+fn timed_out(e: &ureq::Transport) -> bool {
+    let io = std::error::Error::source(e).and_then(|s| s.downcast_ref::<std::io::Error>());
+    io.is_some_and(|io| {
+        matches!(
+            io.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        )
+    })
+}
 
 /// Posts a chat `body` to `url`, returning the first choice.
 fn first_choice(
@@ -39,16 +67,29 @@ fn first_choice(
     let resp = match req.send_string(&serde_json::to_string(body)?) {
         Ok(resp) => resp,
         Err(ureq::Error::Status(code, resp)) => {
-            let text = resp.into_string()?;
-            return Err(format!("{who} returned {code}: {}", preview_utf8(&text)).into());
+            let text = resp.into_string().unwrap_or_default();
+            return Err(upstream(
+                gateway(code),
+                format!("{who} returned {code}"),
+                &text,
+            ));
         }
-        Err(e) => return Err(e.into()),
+        Err(ureq::Error::Transport(t)) => {
+            let status = if timed_out(&t) { 504 } else { 502 };
+            return Err(upstream(
+                status,
+                format!("{who} did not answer"),
+                &t.to_string(),
+            ));
+        }
     };
-    let text = resp.into_string()?;
-    let data: Value = serde_json::from_str(&text)?;
+    let unread = |e: std::io::Error| upstream(502, format!("{who} reply cut off"), &e.to_string());
+    let text = resp.into_string().map_err(unread)?;
+    let data: Value = serde_json::from_str(&text)
+        .map_err(|_| upstream(502, format!("{who} returned no JSON"), &text))?;
     match data.pointer("/choices/0") {
         Some(choice) => Ok(choice.clone()),
-        None => Err(format!("{who} returned no choices: {}", preview_utf8(&text)).into()),
+        None => Err(upstream(502, format!("{who} returned no choices"), &text)),
     }
 }
 
@@ -56,7 +97,11 @@ fn first_choice(
 fn message_text(choice: &Value, who: &str) -> Result<String, Error> {
     match choice.pointer("/message/content").and_then(Value::as_str) {
         Some(text) if !text.is_empty() => Ok(text.to_string()),
-        _ => Err(format!("{who} returned an empty message: {choice}").into()),
+        _ => Err(upstream(
+            502,
+            format!("{who} returned an empty message"),
+            &choice.to_string(),
+        )),
     }
 }
 

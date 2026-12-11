@@ -457,8 +457,23 @@ impl std::fmt::Display for InvalidRequest {
 
 impl std::error::Error for InvalidRequest {}
 
-/// HTTP status: 400 for [`InvalidRequest`], else 500.
+/// A failed call to another service, with its gateway status.
+#[derive(Debug)]
+pub struct Upstream(pub u16, pub String);
+
+impl std::fmt::Display for Upstream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+
+impl std::error::Error for Upstream {}
+
+/// HTTP status: 400 for [`InvalidRequest`], an [`Upstream`] status, else 500.
 pub fn error_status(e: &Error) -> u16 {
+    if let Some(Upstream(status, _)) = e.downcast_ref::<Upstream>() {
+        return *status;
+    }
     match e.downcast_ref::<InvalidRequest>() {
         Some(_) => 400,
         None => 500,
