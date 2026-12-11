@@ -31,6 +31,53 @@ fn drain(batch: &mut Batch<'_>) -> usize {
     std::iter::from_fn(|| batch.step().unwrap().then_some(())).count()
 }
 
+fn run_tokens(batch: &mut Batch<'_>, req: Request) -> (usize, Vec<u32>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    batch.submit(req, Box::new(move |e| tx.send(e).is_ok()));
+    drain(batch);
+    let events: Vec<_> = rx.try_iter().collect();
+    let kept = crate::testing::kept_k(&events).unwrap_or_default();
+    (kept, crate::testing::collect_ids(&events))
+}
+
+fn uniform_engine() -> Engine {
+    let mut cfg = Config::toy(2, 64);
+    cfg.stack.steps = Steps::Scored;
+    let g = stepper::<Norm, Swiglu>(&cfg);
+    let mut w = weights(&g, &mut Noise(19));
+    crate::testing::zero_last(&mut w);
+    open_target(&g, &w, 64, &host_settings())
+}
+
+#[test]
+fn seeded_prefill() {
+    let mut engine = uniform_engine();
+    let mut run = |budget, reuse, mixed| {
+        let mut batch = Batch::new(&mut engine, Box::new(Fair));
+        batch.budget(budget);
+        let mut req = plain_req(toks(24), 6);
+        req.sampling.temperature = 1.0;
+        req.sampling.seed = Some(42);
+        if reuse {
+            batch.reuse();
+            crate::testing::batch_events(&mut batch, &req.tokens, 1);
+        }
+        if mixed {
+            let mut other = plain_req(vec![1], 12);
+            other.sampling = req.sampling;
+            batch.submit(other, Box::new(|_| true));
+        }
+        let (kept, ids) = run_tokens(&mut batch, req);
+        assert_eq!(kept > 0, reuse);
+        ids
+    };
+    let want = run(64, false, false);
+    assert_eq!(want.len(), 6);
+    assert_eq!(run(4, false, false), want);
+    assert_eq!(run(4, false, true), want);
+    assert_eq!(run(4, true, false), want);
+}
+
 fn plain_req(tokens: Vec<u32>, max_tokens: usize) -> Request {
     Request {
         tokens,
@@ -157,36 +204,18 @@ fn visual_kv_isolated() {
         visual,
         ..plain_req(prompt.clone(), 2)
     };
-    let run = |batch: &mut Batch<'_>, r: Request| -> (usize, Vec<u32>) {
-        let out = Arc::new(Mutex::new((0usize, Vec::new())));
-        let seen = out.clone();
-        batch.submit(
-            r,
-            Box::new(move |ev| {
-                let mut g = seen.lock().unwrap();
-                match ev {
-                    Event::Kept(n) => g.0 = n,
-                    Event::Token(t) => g.1.push(t),
-                    _ => {}
-                }
-                true
-            }),
-        );
-        drain(batch);
-        out.lock().unwrap().clone()
-    };
     let fresh = |v: Option<VisualPrompt>| {
         let mut e = open_target(&step, &w, 16, &host_settings());
-        run(&mut Batch::new(&mut e, Box::new(Fair)), ask(v)).1
+        run_tokens(&mut Batch::new(&mut e, Box::new(Fair)), ask(v)).1
     };
     let (want_b, want_txt) = (fresh(Some(vis(-3.0))), fresh(None));
     let mut eng = open_target(&step, &w, 16, &host_settings());
     let mut batch = Batch::new(&mut eng, Box::new(Fair));
     batch.reuse();
-    let (ka, ga) = run(&mut batch, ask(Some(vis(3.0))));
-    let (ka2, ga2) = run(&mut batch, ask(Some(vis(3.0))));
-    let (kb, gb) = run(&mut batch, ask(Some(vis(-3.0))));
-    let (kt, gt) = run(&mut batch, ask(None));
+    let (ka, ga) = run_tokens(&mut batch, ask(Some(vis(3.0))));
+    let (ka2, ga2) = run_tokens(&mut batch, ask(Some(vis(3.0))));
+    let (kb, gb) = run_tokens(&mut batch, ask(Some(vis(-3.0))));
+    let (kt, gt) = run_tokens(&mut batch, ask(None));
     assert_eq!((ka, &ga2, &gb, &gt), (0, &ga, &want_b, &want_txt));
     assert!(ka2 > 2 && kb <= 2 && ga != gb && kt <= 2);
 }

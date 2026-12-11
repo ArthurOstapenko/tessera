@@ -425,32 +425,6 @@ fn parses_overlay_specs() {
         vec![3.0, 2.0, 9.0, 4.0]
     );
 
-    // PEFT multi-adapter key and mixed replace+adapter rejection.
-    let peft = tessera_testkit::scratch("overlay_peft.safetensors");
-    save_f32(
-        &peft,
-        BTreeMap::new(),
-        &[
-            (
-                "layers.0.attention.wo.lora_A.default.weight",
-                &[1, 2],
-                &[1.0, 0.0],
-            ),
-            (
-                "layers.0.attention.wo.lora_B.default.weight",
-                &[2, 1],
-                &[2.0, 0.0],
-            ),
-        ],
-    );
-    let f =
-        OverlayFile::open(&OverlaySpec::parse_lora(&peft.display().to_string()).unwrap()).unwrap();
-    assert_eq!(f.entries().len(), 1);
-    assert!(matches!(
-        f.entries()[0].kind,
-        EntryKind::LowRank { rank: 1, .. }
-    ));
-
     let mixed = tessera_testkit::scratch("overlay_mixed_bad.safetensors");
     save_f32(
         &mixed,
@@ -461,6 +435,39 @@ fn parses_overlay_specs() {
         ],
     );
     assert!(OverlayFile::open(&OverlaySpec::new(&mixed, 1.0)).is_err());
+}
+
+#[test]
+fn peft_pairs() {
+    let path = tessera_testkit::scratch("overlay_peft.safetensors");
+    let spec = OverlaySpec::parse_lora(&path.display().to_string()).unwrap();
+    let stem = "layers.0.attention.to_q";
+    let a = format!("{stem}.lora_A.red.weight");
+    let alias = format!("transformer.{a}");
+    let load = |up: &str, duplicate: bool| {
+        let b = format!("{stem}.lora_B{up}.weight");
+        let mut keys: Vec<(&str, &[usize], &[f32])> =
+            vec![(&a, &[8, 1], &[1.; 8]), (&b, &[1, 8], &[1.; 8])];
+        if duplicate {
+            keys.push((&alias, &[8, 1], &[1.; 8]));
+        }
+        let pats = json!({"alpha_pattern":{"to_q":4, (stem):16}});
+        let meta = BTreeMap::from([("lora_adapter_metadata".into(), pats.to_string())]);
+        save_f32(&path, meta, &keys);
+        OverlayFile::open(&spec)
+    };
+    assert!(load(".blue", false).is_err());
+    assert!(load("", false).is_err());
+    assert!(load(".red", true).is_err());
+    let f = load(".red", false).unwrap();
+    assert!(matches!(
+        f.entries()[0].kind,
+        EntryKind::LowRank {
+            rank: 8,
+            scale: 2.,
+            ..
+        }
+    ));
 }
 
 #[test]

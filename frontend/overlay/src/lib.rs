@@ -600,9 +600,9 @@ pub(crate) fn load_terms(
     Ok(out)
 }
 
-enum Part {
-    Down,
-    Up,
+enum Part<'a> {
+    Down(Option<&'a str>),
+    Up(Option<&'a str>),
     Alpha,
     Diff,
     SpectralQ,
@@ -612,6 +612,7 @@ enum Part {
 
 #[derive(Default)]
 struct RawEntry {
+    adapter: Option<String>,
     down: Option<String>,
     up: Option<String>,
     alpha: Option<String>,
@@ -619,6 +620,35 @@ struct RawEntry {
     spec_q: Option<String>,
     spec_s: Option<String>,
     replace: Option<String>,
+}
+
+impl RawEntry {
+    /// Each stem accepts one adapter and one tensor per part.
+    fn insert(&mut self, part: Part<'_>, name: &str) -> Result<(), Failure> {
+        if let Part::Down(adapter) | Part::Up(adapter) = part {
+            if let Some(first) = self.down.as_ref().or(self.up.as_ref()) {
+                if adapter != self.adapter.as_deref() {
+                    return Err(format!("different LoRA adapters in `{first}` and `{name}`").into());
+                }
+            } else {
+                self.adapter = adapter.map(str::to_owned);
+            }
+        }
+        let slot = match part {
+            Part::Down(_) => &mut self.down,
+            Part::Up(_) => &mut self.up,
+            Part::Alpha => &mut self.alpha,
+            Part::Diff => &mut self.diff,
+            Part::SpectralQ => &mut self.spec_q,
+            Part::SpectralS => &mut self.spec_s,
+            Part::Replace => &mut self.replace,
+        };
+        if let Some(first) = slot {
+            return Err(format!("duplicate overlay tensors `{first}` and `{name}`").into());
+        }
+        *slot = Some(name.to_owned());
+        Ok(())
+    }
 }
 
 struct MetaAlpha {
@@ -679,13 +709,17 @@ impl MetaAlpha {
         }
     }
 
-    fn alpha_for(&self, stem: &str) -> Option<f32> {
-        for (pat, &val) in &self.patterns {
-            if stem == pat || stem.ends_with(&format!(".{pat}")) {
-                return Some(val);
+    /// Prefer the full stem, then the longest matching suffix.
+    fn alpha_for(&self, mut stem: &str) -> Option<f32> {
+        loop {
+            if let Some(&value) = self.patterns.get(stem) {
+                return Some(value);
             }
+            let Some((_, suffix)) = stem.split_once('.') else {
+                return self.default;
+            };
+            stem = suffix;
         }
-        self.default
     }
 }
 
@@ -704,19 +738,22 @@ fn strip_prefix(mut name: &str) -> &str {
 }
 
 /// Parses PEFT adapter-named keys like `<stem>.lora_A.<adapter>.weight`.
-fn peft_adapter_key(name: &str) -> Option<(&str, Part)> {
+fn peft_adapter_key(name: &str) -> Option<(&str, Part<'_>)> {
     let head = name.strip_suffix(".weight")?;
-    let (prefix, _adapter) = head.rsplit_once('.')?;
+    let (prefix, adapter) = head.rsplit_once('.')?;
+    if adapter.is_empty() {
+        return None;
+    }
     if let Some(stem) = prefix.strip_suffix(".lora_A") {
-        return Some((stem, Part::Down));
+        return Some((stem, Part::Down(Some(adapter))));
     }
     if let Some(stem) = prefix.strip_suffix(".lora_B") {
-        return Some((stem, Part::Up));
+        return Some((stem, Part::Up(Some(adapter))));
     }
     None
 }
 
-fn parse_suffix(name: &str, mode: Mode) -> Result<(&str, Part), Failure> {
+fn parse_suffix(name: &str, mode: Mode) -> Result<(&str, Part<'_>), Failure> {
     let unsupported = [
         ".dora_scale",
         ".lokr_",
@@ -731,12 +768,12 @@ fn parse_suffix(name: &str, mode: Mode) -> Result<(&str, Part), Failure> {
         }
     }
     let pairs = [
-        (".lora_A.weight", Part::Down),
-        (".lora_B.weight", Part::Up),
-        (".lora_down.weight", Part::Down),
-        (".lora_up.weight", Part::Up),
-        (".lora.down.weight", Part::Down),
-        (".lora.up.weight", Part::Up),
+        (".lora_A.weight", Part::Down(None)),
+        (".lora_B.weight", Part::Up(None)),
+        (".lora_down.weight", Part::Down(None)),
+        (".lora_up.weight", Part::Up(None)),
+        (".lora.down.weight", Part::Down(None)),
+        (".lora.up.weight", Part::Up(None)),
         (".alpha", Part::Alpha),
         (".diff", Part::Diff),
         (".Q", Part::SpectralQ),
@@ -815,16 +852,9 @@ fn parse_entries(
     for slice in src.slices() {
         let (stem, part) = parse_suffix(strip_prefix(&slice.name), spec.mode)?;
         let stem = stem.strip_suffix(".weight").unwrap_or(stem);
-        let e = raw.entry(stem.to_string()).or_default();
-        match part {
-            Part::Down => e.down = Some(slice.name),
-            Part::Up => e.up = Some(slice.name),
-            Part::Alpha => e.alpha = Some(slice.name),
-            Part::Diff => e.diff = Some(slice.name),
-            Part::SpectralQ => e.spec_q = Some(slice.name),
-            Part::SpectralS => e.spec_s = Some(slice.name),
-            Part::Replace => e.replace = Some(slice.name),
-        }
+        raw.entry(stem.to_string())
+            .or_default()
+            .insert(part, &slice.name)?;
     }
     let mut keys: Vec<String> = raw.keys().cloned().collect();
     keys.sort();
