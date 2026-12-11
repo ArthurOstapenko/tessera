@@ -31,7 +31,7 @@ pub struct Image {
     /// Reference image path(s) for image-to-image editing.
     #[arg(flag = "--ref", value = "<path>", cli_only)]
     pub refs: Vec<PathBuf>,
-    /// Mask steering snapback only: bright pixels count as changed.
+    /// Snapback mask: transparent (OpenAI), else bright, pixels mark changes.
     #[arg(flag = "--mask", value = "<path>", cli_only)]
     pub mask: Option<PathBuf>,
     /// Optional alternate reference image path for snapback change detection.

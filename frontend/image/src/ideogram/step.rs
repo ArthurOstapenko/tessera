@@ -190,12 +190,38 @@ pub(super) fn run_step(
     Ok(step_m.run_inputs(&inputs)?[0].floats()?.to_vec())
 }
 
-/// Decodes a mask: bright pixels mark changes, alpha is ignored.
+/// 255 where `alpha` is 0, if any pixel is translucent.
+fn transparent(alpha: impl Iterator<Item = u16>, opaque: u16) -> Option<Vec<u8>> {
+    let mut seen = false;
+    let marks = alpha.map(|a| {
+        seen |= a < opaque;
+        if a == 0 { 255 } else { 0 }
+    });
+    let marks = marks.collect();
+    seen.then_some(marks)
+}
+
+/// Decodes a mask: transparent, else bright, pixels mark changes.
 pub(super) fn decode_gray_mask(bytes: &[u8]) -> Result<GrayMask, Error> {
     use image::DynamicImage as Img;
     let img = tessera_tasks::vision::load_image(bytes)
         .map_err(|e| InvalidRequest(format!("mask image: {e}")))?;
     let (width, height) = (img.width() as usize, img.height() as usize);
+    // OpenAI edits: alpha 0 marks the area to edit.
+    let clear = match &img {
+        Img::ImageLumaA8(g) => transparent(g.pixels().map(|p| u16::from(p.0[1])), 255),
+        Img::ImageRgba8(g) => transparent(g.pixels().map(|p| u16::from(p.0[3])), 255),
+        Img::ImageLumaA16(g) => transparent(g.pixels().map(|p| p.0[1]), u16::MAX),
+        Img::ImageRgba16(g) => transparent(g.pixels().map(|p| p.0[3]), u16::MAX),
+        _ => None,
+    };
+    if let Some(luma) = clear {
+        return Ok(GrayMask {
+            width,
+            height,
+            luma,
+        });
+    }
     // Pillow `convert("L")` for each layout, as `snapback.py` reads masks.
     let luma = match img {
         Img::ImageLuma8(g) => g.into_raw(),

@@ -492,7 +492,7 @@ pub struct ImageRequest {
     pub references: Vec<Vec<u8>>,
     /// More batch prompts, each with its own references.
     pub batch: Vec<(String, Vec<Vec<u8>>)>,
-    /// Steers snapback only: bright pixels count as changed, alpha ignored.
+    /// Snapback only: transparent (OpenAI), else bright, pixels mark changes.
     pub mask: Option<Vec<u8>>,
     /// Optional alternate change-detection reference image for snapback.
     pub change_reference: Option<Vec<u8>>,

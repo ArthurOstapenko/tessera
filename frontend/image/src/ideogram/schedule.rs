@@ -182,12 +182,17 @@ fn ndtri(y0: f64) -> f64 {
 
 /// Validates output or reference image dimensions against Ideogram 4.6 bounds.
 fn check_image_size(name: &str, width: usize, height: usize) -> Result<(), Error> {
+    check_bounds(name, width, height, MAX_ASPECT_RATIO)
+}
+
+/// [`check_image_size`] with the long side at most `aspect` short sides.
+fn check_bounds(name: &str, width: usize, height: usize, aspect: f64) -> Result<(), Error> {
     let lo = width.min(height);
     let hi = width.max(height);
     if lo < MIN_IMAGE_SIDE
         || hi > MAX_IMAGE_SIDE
         || width.saturating_mul(height) > MAX_IMAGE_PIXELS
-        || (hi as f64) > MAX_ASPECT_RATIO * (lo as f64)
+        || (hi as f64) > aspect * (lo as f64)
     {
         return Err(format!(
             "{name} is {width}x{height}, outside Ideogram 4.6 bounds ({MIN_IMAGE_SIDE}..={MAX_IMAGE_SIDE}, <= {MAX_IMAGE_PIXELS} px, <= 6:1)"
@@ -256,7 +261,8 @@ fn bound_output(width: usize, height: usize) -> Result<(usize, usize), Error> {
         }
     }
     let name = format!("the output image for a {width}x{height} reference");
-    check_image_size(&name, ow, oh)?;
+    // The aspect is checked on the snapped size, as reference.
+    check_bounds(&name, ow, oh, f64::INFINITY)?;
     Ok((ow, oh))
 }
 
