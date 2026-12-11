@@ -2,7 +2,10 @@
 
 use crate::ideogram::step::rgb_image_to_rgba;
 use serde_json::{Value, json};
+use std::fmt;
+use std::hash::BuildHasher;
 use std::time::Duration;
+use tessera_engine::progress::Progress;
 use tessera_tasks::api::InvalidRequest;
 use tessera_tasks::vision::RgbImage;
 use tessera_tasks::{Error, png};
@@ -14,7 +17,7 @@ const HIVE_VISUAL_THRESHOLD: f64 = 0.9;
 const TEXT_TIMEOUT: Duration = Duration::from_secs(30);
 const VISUAL_TIMEOUT: Duration = Duration::from_secs(60);
 
-const TEXT_CLASSES: &[&str] = &[
+pub(crate) const TEXT_CLASSES: &[&str] = &[
     "bullying",
     "child_exploitation",
     "child_safety",
@@ -28,7 +31,7 @@ const TEXT_CLASSES: &[&str] = &[
     "violent_description",
 ];
 
-const VISUAL_CLASSES: &[&str] = &[
+pub(crate) const VISUAL_CLASSES: &[&str] = &[
     "general_nsfw",
     "general_suggestive",
     "yes_sexual_activity",
@@ -42,35 +45,77 @@ const VISUAL_CLASSES: &[&str] = &[
     "yes_nazi",
 ];
 
-fn parse_flags(payload: &Value, allowed: &[&str], threshold: f64) -> Vec<(String, f64)> {
-    let mut out = Vec::new();
-    let Some(outputs) = payload.get("output").and_then(Value::as_array) else {
-        return out;
-    };
+/// Flagged classes, by `class_name` (Hive v3) or `class`.
+pub(crate) fn parse_flags(
+    payload: &Value,
+    allowed: &[&str],
+    threshold: f64,
+) -> Result<Vec<(String, f64)>, Error> {
+    let unusable = |why: &str| -> Error { format!("Hive moderation reply {why}").into() };
+    let outputs = (payload.get("output").and_then(Value::as_array))
+        .ok_or_else(|| unusable("has no `output` list"))?;
+    let (mut flags, mut scored) = (Vec::new(), 0usize);
     for entry in outputs {
-        let Some(classes) = entry.get("classes").and_then(Value::as_array) else {
-            continue;
-        };
+        let classes = (entry.get("classes").and_then(Value::as_array))
+            .ok_or_else(|| unusable("has an output without `classes`"))?;
         for cls in classes {
-            let Some(name) = cls.get("class").and_then(Value::as_str) else {
-                continue;
+            let name = (cls.get("class_name").or_else(|| cls.get("class"))).and_then(Value::as_str);
+            let value = cls.get("value").and_then(Value::as_f64);
+            let (Some(name), Some(value)) = (name, value) else {
+                return Err(unusable("has a class without a name or value"));
             };
-            let Some(val) = cls.get("value").and_then(Value::as_f64) else {
+            // Hive scores heads it cannot run, as -1.
+            if !allowed.contains(&name) || value < 0.0 {
                 continue;
-            };
-            if val >= threshold && allowed.contains(&name) {
-                out.push((name.to_string(), val));
+            }
+            scored += 1;
+            if value >= threshold {
+                flags.push((name.to_string(), value));
             }
         }
     }
-    out
+    // A reply that screened nothing fails closed.
+    match scored {
+        0 => Err(unusable("scores none of the screened classes")),
+        _ => Ok(flags),
+    }
 }
 
 /// Hive keys: text moderation for prompts, visual moderation for images.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct HiveKeys {
     pub text: Option<String>,
     pub visual: Option<String>,
+}
+
+/// Shows whether each key is set, never the key.
+impl fmt::Debug for HiveKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let set = |key: &Option<String>| if key.is_some() { "<set>" } else { "<unset>" };
+        f.debug_struct("HiveKeys")
+            .field("text", &set(&self.text))
+            .field("visual", &set(&self.visual))
+            .finish()
+    }
+}
+
+impl HiveKeys {
+    /// Warns for each missing key, as the reference does.
+    pub fn warn_missing(&self, progress: &Progress) {
+        let keys = [
+            (&self.text, "text", "prompt"),
+            (&self.visual, "visual", "image"),
+        ];
+        for (key, kind, what) in keys {
+            if key.is_none() {
+                let var = format!("HIVE_{}_MODERATION_KEY", kind.to_ascii_uppercase());
+                progress.note(&format!(
+                    "WARNING: no Hive {kind} moderation key configured -- {what} safety \
+                     screening is DISABLED. Set {var} or pass --hive-{kind}-key to enable."
+                ));
+            }
+        }
+    }
 }
 
 fn rejected(what: &str, flags: &[(String, f64)]) -> Error {
@@ -82,6 +127,7 @@ pub(crate) fn screen_prompt(keys: &HiveKeys, prompt: &str) -> Result<(), Error> 
     let Some(key) = keys.text.as_deref() else {
         return Ok(());
     };
+    // Whole, as the reference sends it, past Hive's 1024-character limit.
     let body = serde_json::to_string(&json!({"input": [{"text": prompt}]}))?;
     let resp = tessera_http::client::AGENT
         .post(HIVE_TEXT_URL)
@@ -90,20 +136,23 @@ pub(crate) fn screen_prompt(keys: &HiveKeys, prompt: &str) -> Result<(), Error> 
         .set("Content-Type", "application/json")
         .send_string(&body)?;
     let val: Value = serde_json::from_reader(resp.into_reader())?;
-    let flags = parse_flags(&val, TEXT_CLASSES, HIVE_TEXT_THRESHOLD);
+    let flags = parse_flags(&val, TEXT_CLASSES, HIVE_TEXT_THRESHOLD)?;
     match flags.is_empty() {
         true => Ok(()),
         false => Err(rejected("prompt", &flags)),
     }
 }
 
-/// Rejects `image` when Hive visual moderation flags it.
-pub(crate) fn screen_image(keys: &HiveKeys, what: &str, image: &RgbImage) -> Result<(), Error> {
-    let Some(key) = keys.visual.as_deref() else {
-        return Ok(());
-    };
-    let png_bytes = png::encode(&rgb_image_to_rgba(image));
-    let boundary = "----TesseraHiveBoundary7MA4YWxkTrZu0gW";
+/// A fresh multipart boundary with 128 unpredictable bits.
+pub(crate) fn boundary() -> String {
+    let random =
+        || std::collections::hash_map::RandomState::new().hash_one(std::time::Instant::now());
+    format!("----TesseraHive{:016x}{:016x}", random(), random())
+}
+
+/// One `media` form part around `png_bytes`, and its content type.
+pub(crate) fn media_form(png_bytes: &[u8]) -> (Vec<u8>, String) {
+    let boundary = boundary();
     let mut payload = Vec::with_capacity(png_bytes.len() + 256);
     payload.extend_from_slice(
         format!(
@@ -111,19 +160,25 @@ pub(crate) fn screen_image(keys: &HiveKeys, what: &str, image: &RgbImage) -> Res
         )
         .as_bytes(),
     );
-    payload.extend_from_slice(&png_bytes);
+    payload.extend_from_slice(png_bytes);
     payload.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (payload, format!("multipart/form-data; boundary={boundary}"))
+}
+
+/// Rejects `image` when Hive visual moderation flags it.
+pub(crate) fn screen_image(keys: &HiveKeys, what: &str, image: &RgbImage) -> Result<(), Error> {
+    let Some(key) = keys.visual.as_deref() else {
+        return Ok(());
+    };
+    let (payload, content_type) = media_form(&png::encode(&rgb_image_to_rgba(image)));
     let resp = tessera_http::client::AGENT
         .post(HIVE_VISUAL_URL)
         .timeout(VISUAL_TIMEOUT)
         .set("Authorization", &format!("Bearer {key}"))
-        .set(
-            "Content-Type",
-            &format!("multipart/form-data; boundary={boundary}"),
-        )
+        .set("Content-Type", &content_type)
         .send_bytes(&payload)?;
     let val: Value = serde_json::from_reader(resp.into_reader())?;
-    let flags = parse_flags(&val, VISUAL_CLASSES, HIVE_VISUAL_THRESHOLD);
+    let flags = parse_flags(&val, VISUAL_CLASSES, HIVE_VISUAL_THRESHOLD)?;
     match flags.is_empty() {
         true => Ok(()),
         false => Err(rejected(what, &flags)),

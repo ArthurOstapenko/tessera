@@ -200,6 +200,10 @@ pub fn env_vars() -> Vec<String> {
         "HF_HOME",
         "HF_HUB_CACHE",
         "HF_TOKEN",
+        "HIVE_TEXT_MODERATION_KEY",
+        "HIVE_VISUAL_MODERATION_KEY",
+        "MAGIC_PROMPT_API_KEY",
+        "MAGIC_PROMPT_URL_KEY",
         "SPARK_ATTIC_KEY_FILE",
         "SPARK_ATTIC_SOCK",
     ] {

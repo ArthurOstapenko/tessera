@@ -16,7 +16,7 @@ const SERVER_MODEL_NAME: &str = "magic-prompt-llm";
 const SERVER_FILES: [&str; 2] = ["system_prompts.json", "generation_config.json"];
 
 /// Magic Prompt startup policy.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub enum MagicMode {
     Off,
     Local,
@@ -33,6 +33,36 @@ pub enum MagicMode {
         api_key: String,
         strip_bboxes: bool,
     },
+}
+
+/// Names the mode and hides any API key.
+impl std::fmt::Debug for MagicMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let hidden = |key: Option<&String>| key.map(|_| "<set>");
+        match self {
+            Self::Off => f.write_str("Off"),
+            Self::Local => f.write_str("Local"),
+            Self::Auto => f.write_str("Auto"),
+            Self::Remote {
+                url,
+                model,
+                api_key,
+            } => (f.debug_struct("Remote"))
+                .field("url", url)
+                .field("model", model)
+                .field("api_key", &hidden(api_key.as_ref()))
+                .finish(),
+            Self::Hosted {
+                preset,
+                api_key,
+                strip_bboxes,
+            } => (f.debug_struct("Hosted"))
+                .field("preset", &preset.name)
+                .field("api_key", &hidden(Some(api_key)))
+                .field("strip_bboxes", strip_bboxes)
+                .finish(),
+        }
+    }
 }
 
 /// A flag's value by name. Switches give an empty value.

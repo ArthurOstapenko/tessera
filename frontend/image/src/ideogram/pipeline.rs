@@ -917,6 +917,7 @@ pub fn spawn(
     opts: IdeogramOptions,
     progress: Progress,
 ) -> Result<Ideogram46Worker, Error> {
+    opts.hive.warn_missing(&progress);
     let worker = Worker::spawn(move || {
         let pipe = Ideogram46::open(dir, settings, overrides, opts, &progress)?;
         progress.note("ideogram-4.6 loaded");

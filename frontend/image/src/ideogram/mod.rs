@@ -9,6 +9,8 @@ mod overlap;
 mod overlap_test;
 pub mod pipeline;
 pub(crate) mod safety;
+#[cfg(test)]
+mod safety_test;
 pub(crate) mod schedule;
 #[cfg(test)]
 mod schedule_test;
