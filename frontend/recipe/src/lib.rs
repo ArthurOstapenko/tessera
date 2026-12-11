@@ -47,6 +47,9 @@ pub enum Error {
     Command(String, String),
     #[error("{0}: {1}")]
     Http(String, String),
+    /// A refusal that more tries cannot fix.
+    #[error("{0}: {1}")]
+    Refused(String, String),
     #[error("model catalog: {0}")]
     Catalog(String),
     #[error("kindling recipes: {0}")]

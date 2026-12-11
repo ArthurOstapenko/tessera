@@ -1,6 +1,6 @@
 //! Dense exlr8 shards with only the tensors a manifest reads.
 
-use crate::hub::{Get, TRIES, get_range, http, in_lanes, part_of};
+use crate::hub::{Get, TRIES, get_range, in_lanes, part_of, refused};
 use crate::{Error, io};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -234,7 +234,7 @@ fn copy(
             return Ok(());
         };
         tries = if at > before { 1 } else { tries + 1 };
-        if tries >= TRIES {
+        if tries >= TRIES || matches!(e, Error::Refused(..)) {
             return Err(e);
         }
         note!(get.progress, "tesserax: {e}: resuming");
@@ -250,7 +250,7 @@ fn copy_from(
     get: Get,
 ) -> Result<(), Error> {
     let range = format!("bytes={at}-{}", to - 1);
-    let response = get_range(url, get.token, Some(&range)).map_err(|e| http(url)(*e))?;
+    let response = get_range(url, get.token, Some(&range)).map_err(|e| refused(url)(*e))?;
     if response.status() != 206 {
         return Err(Error::Http(
             url.into(),

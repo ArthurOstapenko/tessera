@@ -1,5 +1,5 @@
 use crate::hub::{
-    Files, Get, exlr8_files, has_weights, header_only, part_of, read_manifest, safe_path,
+    Files, Get, exlr8_files, has_weights, header_only, part_of, pull, read_manifest, safe_path,
     small_spans, sole_manifest, wanted,
 };
 use crate::manifest::{
@@ -7,9 +7,10 @@ use crate::manifest::{
 };
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use tessera_checkpoint::exlr8::Manifest;
-use tessera_engine::progress::Progress;
+use tessera_engine::progress::{Progress, Unit};
 
 fn owned(list: &[&str]) -> Vec<String> {
     list.iter().map(|n| n.to_string()).collect()
@@ -436,28 +437,17 @@ fn serve_range(data: Vec<u8>, size: u64, fault: RangeFault) -> (String, JoinHand
 
 fn check_sparse_ranges() {
     let size: u64 = 16 << 20;
-    assert!(header_only(
-        Files::Headers,
-        "dense/exlr8-dense-000.safetensors",
-        size
-    ));
-    assert!(header_only(Files::Headers, "ple/exlr8-ple-L001.bin", size));
-    assert!(!header_only(
-        Files::Headers,
-        "ple/exlr8-ple-L001.json",
-        size
-    ));
-    assert!(header_only(
-        Files::Headers,
-        "drafter/dflash.q4_0.pack",
-        size
-    ));
-    assert!(!header_only(
-        Files::Whole,
-        "dense/exlr8-dense-000.safetensors",
-        size
-    ));
-    assert!(!header_only(Files::Whole, "drafter/dflash.q4_0.pack", size));
+    let cases = [
+        (Files::Headers, "dense/exlr8-dense-000.safetensors", true),
+        (Files::Headers, "ple/exlr8-ple-L001.bin", true),
+        (Files::Headers, "ple/exlr8-ple-L001.json", false),
+        (Files::Headers, "drafter/dflash.q4_0.pack", true),
+        (Files::Whole, "dense/exlr8-dense-000.safetensors", false),
+        (Files::Whole, "drafter/dflash.q4_0.pack", false),
+    ];
+    for (files, name, want) in cases {
+        assert_eq!(header_only(files, name, size), want, "{name}");
+    }
     let scale_bytes: Vec<u8> = [1.5f32, 2.5, 3.5, 4.5]
         .iter()
         .flat_map(|v| v.to_le_bytes())
@@ -571,4 +561,33 @@ fn check_sparse_ranges() {
     srv.join().unwrap();
 
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Refusals are final: a retry here would succeed.
+#[test]
+fn gated_fails_fast() {
+    let first = AtomicBool::new(true);
+    let (base, _server) = tessera_testkit::http_serve(move |_, _| {
+        let status = match first.swap(false, Ordering::SeqCst) {
+            true => "403 Forbidden",
+            false => "200 OK",
+        };
+        let (headers, body) = (Vec::new(), b"{}".to_vec());
+        tessera_testkit::HttpReply {
+            status,
+            headers,
+            body,
+        }
+    });
+    let progress = Progress::default();
+    let get = Get {
+        token: None,
+        progress: &progress,
+        whole: None,
+    };
+    let file = progress.step("f", Unit::Bytes, None);
+    let path = tessera_testkit::scratch(&format!("{}-recipe-403", std::process::id()));
+    let url = format!("{base}/o/n/resolve/main/f");
+    let err = pull(&url, &path, get, &file).unwrap_err().to_string();
+    assert!(err.contains(&format!("terms on {base}/o/n with")), "{err}");
 }

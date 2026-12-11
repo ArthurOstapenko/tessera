@@ -145,6 +145,10 @@ fn lookup(repo: &str, revision: &str, token: Option<&str>) -> Result<Info, Error
             let why = "not found, or gated: set HF_TOKEN";
             Error::Http(repo.into(), why.into())
         }
+        ureq::Error::Status(403, _) => {
+            let page = format!("https://{HUB}/{repo}");
+            Error::Refused(repo.into(), format!("access denied: {}", terms(&page)))
+        }
         ureq::Error::Transport(_) => Error::Http(repo.into(), "no network".into()),
         other => http(&api)(other),
     })?;
@@ -692,7 +696,7 @@ pub(crate) fn part_of(path: &Path) -> PathBuf {
     PathBuf::from(part)
 }
 
-/// Streams `name` to `path` through a `.part` file.
+/// `name` from `repo` at `revision`, saved as `path`.
 fn download(
     repo: &str,
     revision: &str,
@@ -701,19 +705,28 @@ fn download(
     get: Get,
     size: Option<u64>,
 ) -> Result<(), Error> {
-    let url = resolve(repo, revision, name);
-    let part = part_of(path);
     let file = get
         .progress
         .step(format!("{repo}/{name}"), Unit::Bytes, size);
+    pull(&resolve(repo, revision, name), path, get, &file)?;
+    file.finish();
+    Ok(())
+}
+
+/// Streams `url` to `path` through a `.part` file.
+pub(crate) fn pull(url: &str, path: &Path, get: Get, file: &Step) -> Result<(), Error> {
+    let part = part_of(path);
     file.set(held(&part));
     // Tries since the file last grew.
     let mut tries = 1;
     loop {
         let before = held(&part);
-        let Err(e) = resume(&url, &part, get, &file) else {
+        let Err(e) = resume(url, &part, get, file) else {
             break;
         };
+        if matches!(e, Error::Refused(..)) {
+            return Err(e);
+        }
         if held(&part) > before {
             tries = 0;
         } else if tries == TRIES {
@@ -723,9 +736,7 @@ fn download(
         std::thread::sleep(Duration::from_secs(tries.into()));
         tries += 1;
     }
-    std::fs::rename(&part, path).map_err(io(path))?;
-    file.finish();
-    Ok(())
+    std::fs::rename(&part, path).map_err(io(path))
 }
 
 fn held(part: &Path) -> u64 {
@@ -737,7 +748,7 @@ fn resume(url: &str, part: &Path, get: Get, file: &Step) -> Result<(), Error> {
     let have = held(part);
     let response = match get_from(url, get.token, have) {
         Err(e) if matches!(*e, ureq::Error::Status(416, _)) => return Ok(()),
-        other => other.map_err(|e| http(url)(*e))?,
+        other => other.map_err(|e| refused(url)(*e))?,
     };
     let mut out = match response.status() {
         206 => std::fs::OpenOptions::new().append(true).open(part),
@@ -772,4 +783,25 @@ fn resume(url: &str, part: &Path, get: Get, file: &Step) -> Result<(), Error> {
 
 pub(crate) fn http(url: &str) -> impl FnOnce(ureq::Error) -> Error + '_ {
     move |e| Error::Http(url.into(), e.to_string())
+}
+
+/// Like `http`, but final for statuses more tries cannot fix.
+pub(crate) fn refused(url: &str) -> impl FnOnce(ureq::Error) -> Error + '_ {
+    move |e| {
+        let page = url.split("/resolve/").next().unwrap_or(url);
+        let why = match e {
+            ureq::Error::Status(401, _) => {
+                format!("gated or private: set HF_TOKEN, {}", terms(page))
+            }
+            ureq::Error::Status(403, _) => format!("access denied: {}", terms(page)),
+            ureq::Error::Status(404, _) => "not found".into(),
+            other => return http(url)(other),
+        };
+        Error::Refused(url.into(), why)
+    }
+}
+
+/// What a gated repository at `page` asks of HF_TOKEN.
+fn terms(page: &str) -> String {
+    format!("accept the model's terms on {page} with the account HF_TOKEN belongs to")
 }
