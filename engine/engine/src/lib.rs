@@ -186,6 +186,8 @@ pub struct Engine {
     pending_copies: Vec<(usize, tessera_kv::PageCopy, Option<bool>)>,
     /// Mask words per pick, if the graph takes masks.
     words: Option<usize>,
+    /// Whether the full step's logits come out masked.
+    device_masks: bool,
     /// The most edits per pick, if the graph takes edits.
     edit_cap: Option<usize>,
     /// The step entry that reads every vocabulary row.
@@ -392,6 +394,7 @@ impl Engine {
         let device = resolve_engine(&device, &graph, full, &sizes)?;
         let words = graph.dims.iter().find(|d| d.name == VocabWords);
         let words = words.map(|d| d.size.max() as usize);
+        let device_masks = words.is_some() && pick::masks_logits(&graph, full);
         let edit_cap = graph.dims.iter().find(|d| d.name == EditWords);
         let edit_cap = edit_cap.map(|d| d.size.max() as usize / 3);
         let taps = width(&graph, full, Role::Taps);
@@ -440,6 +443,7 @@ impl Engine {
             min_pool_pages,
             max_pool_pages,
             words,
+            device_masks,
             edit_cap,
             full,
             sparse,

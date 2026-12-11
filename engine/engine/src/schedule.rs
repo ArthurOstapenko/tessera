@@ -916,7 +916,7 @@ impl<'a> Batch<'a> {
             (true, false, allowed)
                 if !need_lp
                     && self.engine.can_sample_rows()
-                    && (allowed.is_none() || self.engine.words().is_some()) =>
+                    && (allowed.is_none() || self.engine.device_masks()) =>
             {
                 let mut params = Vec::with_capacity(owners.len());
                 for &(at, _) in &owners {

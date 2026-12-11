@@ -6,6 +6,33 @@ use tessera_graph::{DimExpr, Graph, Op, Role, Select, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Slot, Wants};
 
+/// Whether every logits output of `entry` reads its Allowed mask.
+pub(crate) fn masks_logits(graph: &Graph, entry: usize) -> bool {
+    let e = &graph.entries[entry];
+    let is_mask = |op: &Op| match op {
+        Op::Input { entry: at, port } if *at as usize == entry => e
+            .inputs
+            .get(*port as usize)
+            .is_some_and(|p| p.role == Role::Allowed),
+        _ => false,
+    };
+    let reads_mask = |from: tessera_graph::NodeId| {
+        let (mut seen, mut todo) = (vec![false; graph.nodes.len()], vec![from]);
+        while let Some(at) = todo.pop() {
+            if std::mem::replace(&mut seen[at.0 as usize], true) {
+                continue;
+            }
+            if is_mask(&graph.node(at).op) {
+                return true;
+            }
+            todo.extend(graph.node(at).args.iter().copied());
+        }
+        false
+    };
+    let mut logits = e.outputs.iter().filter(|o| o.role == Role::Logits);
+    logits.all(|o| reads_mask(o.node))
+}
+
 /// Whether `entry`'s token output is its logits' top 1.
 pub(crate) fn top_of_logits(graph: &Graph, entry: usize) -> bool {
     let outputs = &graph.entries[entry].outputs;
@@ -143,6 +170,11 @@ impl Engine {
     /// Whether the runner draws sampled tokens on the device.
     pub(crate) fn can_sample_rows(&self) -> bool {
         self.vocab.is_some() && self.runner.can_sample_rows()
+    }
+
+    /// Whether guided rows may draw on the device.
+    pub(crate) fn device_masks(&self) -> bool {
+        self.device_masks
     }
 
     /// Draws each row's last token on device with optional mask.

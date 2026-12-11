@@ -1,5 +1,6 @@
+use crate::pick::{masks_logits, top_of_logits};
 use crate::testing::{host_settings, open_engine, row};
-use crate::{Allowed, Steps, pick::top_of_logits};
+use crate::{Allowed, Steps};
 use tessera_graph::Role;
 use tessera_lower::Recipe;
 use tessera_models::decoder::{Config, stepper};
@@ -45,4 +46,20 @@ fn tight_budget_picks() {
     base.budget = Some(base.plan.buffers.iter().map(|&b| b as u64).sum());
     assert_eq!(engine.last_guided(&rows, &sets).unwrap(), want);
     assert_eq!(engine.runner.base().plan.outputs.len(), 1);
+}
+
+#[test]
+fn device_masks_need_mask() {
+    let mut c = Config::toy(1, 16);
+    c.stack.steps = Steps::Masked;
+    let mut g = stepper::<Norm, Swiglu>(&c);
+    assert!(masks_logits(&g, 0));
+    // Logits taken before the mask would leak banned tokens.
+    let out = g.entries[0]
+        .outputs
+        .iter_mut()
+        .find(|o| o.role == Role::Logits);
+    let out = out.unwrap();
+    out.node = g.nodes[out.node.0 as usize].args[0];
+    assert!(!masks_logits(&g, 0));
 }
