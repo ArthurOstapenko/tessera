@@ -182,7 +182,7 @@ fn lin(m: &Model, nm: &str, r: usize, c: usize, dt: DType) -> Linear {
 }
 
 fn adaln_build(w: usize, n_out: usize, dt: DType, kind: u8) -> Graph {
-    let m = Model::new(vec![Dim::bounded(Rows, 256)]);
+    let m = Model::new(vec![Dim::bounded(Rows, 512)]);
     let ws = match kind {
         1 => (None, None, Some(lin(&m, "w", n_out, w, dt))),
         2 => (
@@ -220,7 +220,7 @@ fn adaln_build(w: usize, n_out: usize, dt: DType, kind: u8) -> Graph {
         (_, _, Some(wo)) => h.matmul(&wo),
         _ => h,
     };
-    m.finish([(Role::Logits, &out), (Role::Taps, &mid)])
+    m.finish_many(&[(Role::Logits, &out), (Role::Taps, &mid)][..2 - usize::from(kind == 1)])
 }
 
 fn check_attn_rel(got: &[f32], want: &[f32], hd: usize, min_cos: f32, max_rel: f32, tag: &str) {
@@ -706,8 +706,8 @@ fn dual_swiglu_mxfp8_parity() {
     for (rows, bf16, form, dt, ws) in [
         (193usize, true, BF16_FORM, DType::Bf16, None),
         (193, false, F32_FORM, DType::F32, None),
-        (193, true, BF16_FORM, DType::Bf16, Some(8192)),
-        (193, true, BF16_FORM, DType::Bf16, Some(0)),
+        (320, true, BF16_FORM, DType::Bf16, Some(8192)),
+        (320, true, BF16_FORM, DType::Bf16, Some(0)),
     ] {
         let Some((dev, mx8)) = mxfp8_dev(gpu.as_ref(), form) else {
             return;
@@ -773,11 +773,11 @@ fn adaln_mxfp8_mm_parity() {
     let Some((dev, mx8)) = mxfp8_dev(gpu.as_ref(), BF16_FORM) else {
         return;
     };
-    // Warp-specialized GEMMs on a tall tile with a 193-row tail.
-    let dev_mm = ws_dev(dev.clone(), "cuda_adaln_mxfp8_mm", 8192);
-    let (rows, w, n_out) = (193usize, 4608usize, 256usize);
+    // Wide ws GEMMs, 64-row tail. Kind 1 recomputes sums.
+    let dev_mm = ws_dev(dev.clone(), "cuda_adaln_mxfp8_mm", 16384);
+    let (rows, w, n_out) = (320usize, 8704usize, 128usize);
     let mk_pre = |dt: DType| {
-        let m = Model::new(vec![Dim::bounded(Rows, 256)]);
+        let m = Model::new(vec![Dim::bounded(Rows, 512)]);
         let wo = lin(&m, "w", n_out, w, dt);
         let [x, w_pre, scale] = m.entry(
             Forward,
@@ -798,7 +798,7 @@ fn adaln_mxfp8_mm_parity() {
         &adaln_build(w, n_out, DType::Bf16, 1),
         &dims,
         &dev_mm,
-        "cuda_mm_mxfp8_ws",
+        "cuda_adaln_mxfp8_prep_fused",
     );
     let plan_pre = lower_has(&mk_pre(DType::Bf16), &dims, &dev_mm, "cuda_mm_mxfp8_ws");
     let plan_mlp = lower_has(
@@ -807,7 +807,7 @@ fn adaln_mxfp8_mm_parity() {
         &ws_dev(dev, "cuda_dual_swiglu_mxfp8", 8192),
         "cuda_adaln_mxfp8_prep_save",
     );
-    assert!(has(&plan_mlp, "cuda_dual_swiglu_mxfp8_ws"));
+    assert!(has(&plan_mlp, "cuda_dual_swiglu_mxfp8_ws") && has(&plan_mm, "cuda_mm_mxfp8_ws"));
     let Some(s) = &gpu else { return };
     let mut rng = Rng(0xAD88_2026);
     let (xv, bv, wpv, wnv, m4v, wv, sv, w1v, w3v, w2v) = (
@@ -855,7 +855,7 @@ fn adaln_mxfp8_mm_parity() {
         let w_refs: Vec<&[f32]> = ws.iter().map(|(v, _)| v.as_slice()).collect();
         let got = run_mx8(plan, s, mx8, &w_refs, &b_ins);
         check_out(&got, &want, 0, 0.995, max_r, tag);
-        check_out(&got, &want, 1, 0.999_5, 0.06, "adaln sum");
+        (1..want.len()).for_each(|o| check_out(&got, &want, o, 0.999_5, 0.06, "adaln sum"));
     }
     let want_pre = interp_run(
         &mk_pre(DType::F32),

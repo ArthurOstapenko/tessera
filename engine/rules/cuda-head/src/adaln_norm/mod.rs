@@ -775,7 +775,7 @@ pub(crate) fn match_adaln_prep_draft(
     k: usize,
     readers: &[T],
 ) -> Option<Draft> {
-    if !k.is_multiple_of(128) || k > THREADS * 16 * 2 {
+    if !k.is_multiple_of(128) {
         return None;
     }
     if tree.outputs.iter().any(|(o, _)| *o == x)

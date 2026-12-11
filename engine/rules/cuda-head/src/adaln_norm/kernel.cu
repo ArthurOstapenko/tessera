@@ -558,7 +558,7 @@ extern "C" __global__ __launch_bounds__(AD_THREADS, 3) void cuda_adaln_mxfp8_pre
     uint4 c0a = z, c0b = z, c1a = z, c1b = z;
     __shared__ float sm_red[AD_WARPS];
     __shared__ float sm_inv;
-    float inv_s = 1.0f;
+    float inv_s = 1.0f, inv_b = 1.0f;
 
     if (fused) {
         float ss_b = 0.0f;
@@ -575,7 +575,7 @@ extern "C" __global__ __launch_bounds__(AD_THREADS, 3) void cuda_adaln_mxfp8_pre
             else if (slot == 1u) { c1a = ha; c1b = hb; }
             slot++;
         }
-        float inv_b = ad_block_rsqrt(ss_b, width, eps_post, warp, lane, sm_red, &sm_inv);
+        inv_b = ad_block_rsqrt(ss_b, width, eps_post, warp, lane, sm_red, &sm_inv);
 
         float ss_s = 0.0f;
         slot = 0u;
@@ -616,6 +616,13 @@ extern "C" __global__ __launch_bounds__(AD_THREADS, 3) void cuda_adaln_mxfp8_pre
         inv_s = ad_block_rsqrt(ss_s, width, eps_pre, warp, lane, sm_red, &sm_inv);
     }
 
+    // Sums past the cache: saved, else recomputed from `branch`, `x`.
+    auto sum8 = [&](u32 v2) {
+        float unused = 0.0f;
+        if (save_sum) return sum_out[row8 + u64(v2)];
+        return ad_post_sum8(branch[row8 + u64(v2)], x[row8 + u64(v2)], w_post[v2], gate,
+                            u64(gate_off8) + u64(v2), g_bf16, g_tanh, inv_b, unused);
+    };
     // Converged loop keeps warp shuffles active across all lanes.
     u32 slot = 0u;
     for (u32 base = 0u; base < vecs16; base += AD_THREADS) {
@@ -626,8 +633,8 @@ extern "C" __global__ __launch_bounds__(AD_THREADS, 3) void cuda_adaln_mxfp8_pre
         u32 uam = 0u;
         if (active) {
             u32 v2 = v << 1u;
-            uint4 sa = (slot == 0u) ? c0a : ((slot == 1u) ? c1a : (fused ? sum_out[row8 + u64(v2)] : x[row8 + u64(v2)]));
-            uint4 sb = (slot == 0u) ? c0b : ((slot == 1u) ? c1b : (fused ? sum_out[row8 + u64(v2 + 1u)] : x[row8 + u64(v2 + 1u)]));
+            uint4 sa = (slot == 0u) ? c0a : ((slot == 1u) ? c1a : (fused ? sum8(v2) : x[row8 + u64(v2)]));
+            uint4 sb = (slot == 0u) ? c0b : ((slot == 1u) ? c1b : (fused ? sum8(v2 + 1u) : x[row8 + u64(v2 + 1u)]));
             ad_norm_mod8(sa, w_pre[v2], scale, u64(scale_off8) + u64(v2), s_bf16, s_tanh, inv_s, y0, y1);
             ad_norm_mod8(sb, w_pre[v2 + 1u], scale, u64(scale_off8) + u64(v2 + 1u), s_bf16, s_tanh, inv_s, y2, y3);
             uam = max(max(ad_f4_umax(y0), ad_f4_umax(y1)), max(ad_f4_umax(y2), ad_f4_umax(y3)));
