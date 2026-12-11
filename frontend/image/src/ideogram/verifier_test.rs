@@ -13,6 +13,11 @@ fn verifies_captions() {
     let escaped = r#"{"compositional_deconstruction":{"background":"\u041a\u0438\u0457\u0432","elements":[]}}"#;
     assert!(!v.verify_raw(escaped).is_empty());
 
+    let literal = r#"{"compositional_deconstruction":{"background":"\\u041a","elements":[]}}"#;
+    assert!(v.verify_raw(literal).is_empty());
+    let bad = r#"{"compositional_deconstruction":{"background":"sky","elements":[{"type":"text","text":42,"desc":null},{"type":"obj","desc":[]}]}}"#;
+    assert_eq!(v.verify_raw(bad).len(), 3);
+
     // Wrong element key order triggers warning.
     let bad_order = r#"{"compositional_deconstruction":{"background":"sky","elements":[{"type":"text","desc":"bold","text":"HI"}]}}"#;
     assert!(!v.verify_raw(bad_order).is_empty());

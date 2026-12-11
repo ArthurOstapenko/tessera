@@ -79,6 +79,20 @@ fn multipart(fields: &[(&str, Option<&str>, &[u8])]) -> (String, Vec<u8>) {
 }
 
 #[test]
+fn boundary_lines() {
+    let prompt = b"Print --B on a poster\r\n--Blue\n--B--more";
+    let image = b"\xff--B--\x00\r\n";
+    let (ct, body) = multipart(&[("prompt", None, prompt), ("image", Some("x.png"), image)]);
+    let fields = multipart_parts(&ct, &body).unwrap();
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields[0].data, prompt);
+    assert_eq!(fields[1].data, image);
+    assert!(multipart_parts(&ct, &body[..body.len() - 7]).is_err());
+    let lf = b"--B\nContent-Disposition: form-data; name=image\n\nA\r\n\r\nB\n--B--";
+    assert_eq!(multipart_parts(&ct, lf).unwrap()[0].data, b"A\r\n\r\nB");
+}
+
+#[test]
 fn diarize_forms() {
     let wav = make_wav(8_000, 8_000);
     let (ct, body) = multipart(&[

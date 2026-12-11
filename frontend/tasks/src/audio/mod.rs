@@ -647,13 +647,6 @@ fn normalize_language(raw: &str) -> Option<&'static str> {
     None
 }
 
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
 fn parse_param<'a>(header: &'a str, key: &str) -> Option<&'a str> {
     for line in header.lines() {
         let Some((hdr, val)) = line.split_once(':') else {
@@ -703,42 +696,51 @@ pub fn multipart_parts<'a>(
         .ok_or("missing multipart boundary")?;
     let delim = format!("--{boundary}").into_bytes();
     let mut parts = Vec::new();
-    let mut pos = find_bytes(body, &delim).ok_or("malformed multipart body")?;
-    while pos < body.len() {
-        pos += delim.len();
-        if body[pos..].starts_with(b"--") {
-            break;
-        }
-        if body[pos..].starts_with(b"\r\n") {
-            pos += 2;
-        } else if body[pos..].starts_with(b"\n") {
-            pos += 1;
-        }
-        let next = find_bytes(&body[pos..], &delim).unwrap_or(body.len() - pos);
-        let mut part = &body[pos..pos + next];
-        pos += next;
-        part = part
-            .strip_suffix(b"\r\n")
-            .or_else(|| part.strip_suffix(b"\n"))
-            .unwrap_or(part);
-        let Some((hdr_end, sep_len)) = find_bytes(part, b"\r\n\r\n")
-            .map(|i| (i, 4))
-            .or_else(|| find_bytes(part, b"\n\n").map(|i| (i, 2)))
-        else {
+    let mut start = None;
+    let mut offset = 0;
+    for line in body.split_inclusive(|&b| b == b'\n') {
+        let end = offset;
+        offset += line.len();
+        let Some(suffix) = line.strip_prefix(delim.as_slice()) else {
             continue;
         };
-        let hdr = std::str::from_utf8(&part[..hdr_end]).unwrap_or_default();
-        let data = &part[hdr_end + sep_len..];
-        let Some(name) = parse_param(hdr, "name") else {
-            continue;
+        let last = match suffix.trim_ascii_end() {
+            b"" => false,
+            b"--" => true,
+            _ => continue,
         };
-        parts.push(FormPart {
-            name,
-            filename: parse_param(hdr, "filename"),
-            data,
-        });
+        if let Some(prev) = start.replace(offset)
+            && let Some(field) = form_field(&body[prev..end])
+        {
+            parts.push(field);
+        }
+        if last {
+            return Ok(parts);
+        }
     }
-    Ok(parts)
+    Err("missing closing multipart boundary")
+}
+
+fn form_field(part: &[u8]) -> Option<FormPart<'_>> {
+    let part = part
+        .strip_suffix(b"\r\n")
+        .or_else(|| part.strip_suffix(b"\n"))
+        .unwrap_or(part);
+    let mut end = 0;
+    let blank = part.split_inclusive(|&b| b == b'\n').find(|line| {
+        if matches!(*line, b"\n" | b"\r\n") {
+            return true;
+        }
+        end += line.len();
+        false
+    })?;
+    let hdr = std::str::from_utf8(&part[..end]).ok()?;
+    let data = &part[end + blank.len()..];
+    Some(FormPart {
+        name: parse_param(hdr, "name")?,
+        filename: parse_param(hdr, "filename"),
+        data,
+    })
 }
 
 /// Trimmed non-empty UTF-8 form field value.

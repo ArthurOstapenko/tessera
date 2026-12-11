@@ -90,6 +90,10 @@ fn check_ensure_ascii_false(raw: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut i = 0usize;
     while i + 6 <= bytes.len() {
+        if bytes[i..].starts_with(br"\\") {
+            i += 2;
+            continue;
+        }
         if bytes[i] == b'\\'
             && bytes[i + 1] == b'u'
             && let Ok(hex) = std::str::from_utf8(&bytes[i + 2..i + 6])
@@ -287,6 +291,11 @@ fn verify_element(i: usize, elem: &Value, out: &mut Vec<String>) {
         .filter(|&k| !matches!(k, "bbox" | "color_palette") || obj.contains_key(k))
         .collect();
     check_order(obj, &expected, &path, out);
+    for key in ["text", "desc"] {
+        if obj.get(key).is_some_and(|v| !v.is_string()) {
+            out.push(format!("{path}.{key}: expected a string"));
+        }
+    }
     if let Some(bbox) = obj.get("bbox") {
         verify_bbox(i, bbox, out);
     }

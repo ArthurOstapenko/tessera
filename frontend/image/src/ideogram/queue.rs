@@ -110,7 +110,20 @@ impl Queue {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn admit(self: &Arc<Self>, work: Work) -> Result<Ticket, Error> {
+    pub(super) fn admit(
+        self: &Arc<Self>,
+        work: Work,
+        reclaim: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<Ticket, Error> {
+        self.admit_with(work, tessera_engine::sizer::host_headroom, reclaim)
+    }
+
+    pub(super) fn admit_with(
+        self: &Arc<Self>,
+        work: Work,
+        free: impl Fn() -> u64,
+        reclaim: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<Ticket, Error> {
         let mut state = self.state();
         if work.dit > 0.0 || work.prompts > 0 {
             let ahead =
@@ -123,8 +136,14 @@ impl Queue {
             memory.magic = 0;
         }
         let bytes = Memory::peak(state.memory.values().copied().chain([memory]));
-        let free = tessera_engine::sizer::host_headroom();
-        if bytes > free.saturating_sub(self.reserve) {
+        let short = || bytes > free().saturating_sub(self.reserve);
+        let mut full = short();
+        if full && state.memory.is_empty() {
+            // Reclaim under the admission lock while the worker is idle.
+            reclaim()?;
+            full = short();
+        }
+        if full {
             return Err(Refused::new(
                 429,
                 "rate_limit_exceeded",

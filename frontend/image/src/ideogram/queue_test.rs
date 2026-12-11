@@ -8,17 +8,35 @@ fn queue_bounds_wait() {
     let work = Work {
         dit: 5.0,
         prompts: 1,
-        bytes: Default::default(),
+        bytes: Memory::default(),
     };
-    let first = queue.admit(work).unwrap();
+    let first = queue.admit(work, || Ok(())).unwrap();
     assert!(first.waited(Duration::from_secs(11)).is_err());
     first.ran(Duration::from_secs(10), Duration::from_secs(8));
-    let second = queue.admit(work).unwrap();
-    let busy = queue.admit(work).err().unwrap();
+    let second = queue.admit(work, || Ok(())).unwrap();
+    let busy = queue.admit(work, || Ok(())).err().unwrap();
     assert!(busy.to_string().contains("about 20 s"), "{busy}");
-    assert!(queue.admit(Work::default()).is_ok());
+    assert!(queue.admit(Work::default(), || Ok(())).is_ok());
     drop((first, second));
-    assert!(queue.admit(work).is_ok());
+    assert!(queue.admit(work, || Ok(())).is_ok());
+}
+
+#[test]
+fn idle_reclaim() {
+    let queue = Queue::new(Duration::ZERO, 10);
+    let mut work = Work::default();
+    work.bytes.inputs = 4;
+    let free = std::cell::Cell::new(11);
+    let read = || free.get();
+    let reclaim = || {
+        free.set(14);
+        Ok(())
+    };
+    let first = queue.admit_with(work, read, reclaim).unwrap();
+    assert!(queue.admit_with(work, read, || panic!("busy")).is_err());
+    drop(first);
+    free.set(11);
+    assert!(queue.admit_with(work, read, || Ok(())).is_err());
 }
 
 #[test]
@@ -29,19 +47,15 @@ fn overlapping_buffers() {
         decode: 15,
         ..Default::default()
     };
-    let b = Memory {
-        worker: 10,
-        decode: 6,
-        ..a
-    };
+    let mut b = a;
+    b.worker = 10;
+    b.decode = 6;
     assert_eq!(Memory::peak([a].into_iter()), 22);
     assert_eq!(Memory::peak([a, b].into_iter()), 30);
-    let c = Memory {
-        worker: 0,
-        wire: 8,
-        magic: 7,
-        ..b
-    };
+    let mut c = b;
+    c.worker = 0;
+    c.wire = 8;
+    c.magic = 7;
     assert_eq!(Memory::peak([c, b, a].into_iter()), 40);
 }
 
@@ -53,26 +67,19 @@ fn expired_job_drops() {
     let (release, wait) = mpsc::channel();
     let (start, ready) = mpsc::channel();
     std::thread::scope(|s| {
-        s.spawn(|| {
-            worker
-                .run(move |_| {
-                    start.send(()).unwrap();
-                    wait.recv().unwrap()
-                })
-                .unwrap()
-        });
+        let hold = move |_: &mut usize| {
+            start.send(()).unwrap();
+            wait.recv().unwrap()
+        };
+        s.spawn(|| worker.run(hold).unwrap());
         ready.recv().unwrap();
-        let calls = std::cell::Cell::new(0);
-        let got = worker.run_while(
-            || {
-                if calls.replace(1) == 0 {
-                    Ok(())
-                } else {
-                    Err("expired".into())
-                }
-            },
-            |n| *n += 1,
-        );
+        let checked = std::cell::Cell::new(false);
+        let check = || {
+            (!checked.replace(true))
+                .then_some(())
+                .ok_or_else(|| "expired".into())
+        };
+        let got = worker.run_while(check, |n| *n += 1);
         assert!(got.is_err());
         release.send(()).unwrap();
     });

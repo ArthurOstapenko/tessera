@@ -858,7 +858,7 @@ impl Ideogram46Worker {
         } else {
             check(req, &self.rules)?
         };
-        let ticket = self.queue.admit(Work {
+        let work = Work {
             dit: plan.units,
             bytes: plan.bytes,
             // Shared expansions enforce their own FIFO wait deadline.
@@ -867,6 +867,14 @@ impl Ideogram46Worker {
             } else {
                 0
             },
+        };
+        let ticket = self.queue.admit(work, || {
+            self.worker.run(|p| {
+                p.vae.clear();
+                p.mods = Mods::default();
+                p.text_cache = sample::TextCache::default();
+                p.encoded_refs = refs::RefCache::default();
+            })
         })?;
         // Decoding and Hive run here, not on the worker.
         let mut job = Job::prepare(
