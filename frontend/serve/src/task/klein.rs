@@ -114,7 +114,7 @@ fn open_ideogram(load: &Load, settings: Settings) -> Result<(), String> {
     }
     opts.magic_prefix_cache = load.on("--magic-prompt-prefix-cache");
     opts.fp8_attention = load.on("--fp8-attention");
-    opts.fp8_attention_steps = load.count("--fp8-attention-steps", 0);
+    opts.fp8_attention_steps = load.count("--fp8-attention-steps", opts.fp8_attention_steps);
     opts.shape = o.knobs();
     opts.warm = o.warm && !tessera_engine::check::active();
     if load.on("--no-snapback") {
