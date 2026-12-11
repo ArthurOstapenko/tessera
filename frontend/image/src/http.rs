@@ -1,8 +1,10 @@
 //! HTTP helpers for `/v1/images/generations` (rectangular) and `/v1/images/edits`.
 
+use crate::ideogram::safety::Moderated;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tessera_http::{Request, Response, base64};
+use tessera_tasks::Error;
 use tessera_tasks::api::{
     GenerateImage, ImageRequest, Painted, Prompts, Sizes, error_status, fresh,
 };
@@ -12,21 +14,70 @@ use tessera_tasks::vision::decode_uri;
 
 const MOST_IMAGES: usize = 10;
 
+/// A refusal with its HTTP status and OpenAI error `code`.
+#[derive(Debug)]
+pub struct Refused {
+    pub status: u16,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl Refused {
+    pub fn new(status: u16, code: &'static str, message: impl Into<String>) -> Self {
+        let message = message.into();
+        Self {
+            status,
+            code,
+            message,
+        }
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// OpenAI's error `type` for an HTTP status.
+fn kind(status: u16) -> &'static str {
+    match status {
+        429 => "rate_limit_error",
+        503 => "service_unavailable_error",
+        500.. => "server_error",
+        _ => "invalid_request_error",
+    }
+}
+
+/// An OpenAI error object: `code` is a string or null.
+fn error(status: u16, message: String, param: Option<&str>, code: Option<&str>) -> Response {
+    let kind = kind(status);
+    let error = json!({"message": message, "type": kind, "param": param, "code": code});
+    Response::json(status, &json!({ "error": error }))
+}
+
 fn fail(status: u16, message: impl Into<String>, param: Option<&str>) -> Response {
-    let kind = match status {
-        404 => "NotFoundError",
-        500 => "InternalServerError",
-        _ => "BadRequestError",
-    };
-    Response::json(
-        status,
-        &json!({"error": {
-            "message": message.into(),
-            "type": kind,
-            "param": param,
-            "code": status,
-        }}),
-    )
+    error(status, message.into(), param, None)
+}
+
+/// The OpenAI error answer for a failed image request.
+pub fn failure(e: &Error) -> Response {
+    let message = e.to_string();
+    if let Some(r) = e.downcast_ref::<Refused>() {
+        return error(r.status, message, None, Some(r.code));
+    }
+    if let Some(m) = e.downcast_ref::<Moderated>() {
+        let categories: Vec<&str> = m.flags.iter().map(|(c, _)| c.as_str()).collect();
+        let details = json!({"moderation_stage": m.stage, "categories": categories});
+        let error = json!({"message": message, "type": "image_generation_user_error",
+            "param": null, "code": "moderation_blocked", "moderation_details": details});
+        return Response::json(400, &json!({ "error": error }));
+    }
+    let status = error_status(e);
+    let code = (502..=504).contains(&status).then_some("upstream_error");
+    error(status, message, None, code)
 }
 
 fn bad(message: impl Into<String>, param: &str) -> Response {
@@ -139,7 +190,7 @@ fn check_fields(
 ) -> Result<(), Response> {
     if let Some(model) = model.filter(|m| *m != served.name) {
         let message = format!("The model `{model}` does not exist.");
-        return Err(fail(404, message, Some("model")));
+        return Err(error(404, message, Some("model"), Some("model_not_found")));
     }
     take_ignored(&mut extra).map_err(|(message, key)| bad(message, &key))?;
     let unknown: Vec<&str> = extra.keys().map(String::as_str).collect();
@@ -147,9 +198,113 @@ fn check_fields(
         (None, _) => Ok(()),
         (Some(first), true) => Err(bad(format!("`{first}` is not supported"), first)),
         (Some(_), false) => {
-            eprintln!("tessera-serve: ignored fields: {}", unknown.join(", "));
+            let names = tessera_http::log_names(unknown);
+            eprintln!("tessera-serve: ignored fields: {names}");
             Ok(())
         }
+    }
+}
+
+/// The JSON `/v1/images/generations` body for rectangle painters.
+#[derive(Deserialize)]
+struct JsonGeneration {
+    prompt: Prompts,
+    n: Option<usize>,
+    size: Option<String>,
+    seed: Option<u32>,
+    response_format: Option<String>,
+    #[serde(flatten)]
+    knobs: Knobs,
+    model: Option<String>,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
+}
+
+/// Handles `POST /v1/images/generations` for rectangle painters.
+pub fn generations(paint: &dyn GenerateImage, body: &[u8], served: &Served) -> Response {
+    let parsed = parse_generation(body, paint.sizes());
+    match parsed
+        .and_then(|(r, model, extra)| check_fields(model.as_deref(), extra, served).map(|()| r))
+    {
+        Ok(req) => answer(paint, &req, served),
+        Err(resp) => resp,
+    }
+}
+
+fn parse_generation(body: &[u8], sizes: Sizes) -> Result<Edit, Response> {
+    let r: JsonGeneration =
+        serde_json::from_slice(body).map_err(|e| fail(400, e.to_string(), None))?;
+    let n = count(r.n, r.response_format.as_deref())?;
+    let mut prompts = r.prompt.list().map_err(|e| bad(e, "prompt"))?.into_iter();
+    let prompt = prompts.next().expect("a prompt list is not empty");
+    let req = ImageRequest {
+        prompt,
+        batch: prompts.map(|p| (p, Vec::new())).collect(),
+        n,
+        seed: r.seed.unwrap_or_else(fresh),
+        size: parse_size(r.size.as_deref(), sizes, true, false)?,
+        ..ImageRequest::default()
+    };
+    Ok((r.knobs.apply(req)?, r.model, r.extra))
+}
+
+/// `n`, checked, and only base64 answers.
+fn count(n: Option<usize>, format: Option<&str>) -> Result<usize, Response> {
+    let n = n.unwrap_or(1);
+    if n == 0 || n > MOST_IMAGES {
+        return Err(bad(format!("`n` must be 1 to {MOST_IMAGES}"), "n"));
+    }
+    if format.is_some_and(|f| f != "b64_json") {
+        return Err(bad("`b64_json` is the supported format", "response_format"));
+    }
+    Ok(n)
+}
+
+/// Ideogram sampler and pipeline fields, past OpenAI's.
+#[derive(Deserialize)]
+struct Knobs {
+    magic_prompt: Option<bool>,
+    snapback: Option<bool>,
+    steps: Option<usize>,
+    mu: Option<f64>,
+    std: Option<f64>,
+    alpha: Option<f64>,
+    guidance: Option<f32>,
+    verify_caption: Option<bool>,
+}
+
+impl Knobs {
+    /// `req` with these fields, which must be finite.
+    fn apply(self, req: ImageRequest) -> Result<ImageRequest, Response> {
+        let floats = [("mu", self.mu), ("std", self.std), ("alpha", self.alpha)];
+        let mut infinite = floats
+            .iter()
+            .filter(|(_, v)| v.is_some_and(|v| !v.is_finite()));
+        if let Some((name, _)) = infinite.next() {
+            return Err(bad(format!("`{name}` must be a finite number"), name));
+        }
+        Ok(ImageRequest {
+            magic_prompt: self.magic_prompt,
+            snapback: self.snapback,
+            steps: self.steps,
+            mu: self.mu,
+            std: self.std,
+            alpha: self.alpha,
+            guidance: self.guidance,
+            verify_caption: self.verify_caption,
+            ..req
+        })
+    }
+}
+
+/// Paints `req`: the images JSON, or an OpenAI error.
+fn answer(paint: &dyn GenerateImage, req: &ImageRequest, served: &Served) -> Response {
+    match paint.generate_painted(req) {
+        Ok(painted) => {
+            let data: Vec<Value> = painted.iter().map(picture).collect();
+            Response::json(200, &json!({"created": served.created, "data": data}))
+        }
+        Err(e) => failure(&e),
     }
 }
 
@@ -176,19 +331,12 @@ pub fn edits(paint: &dyn GenerateImage, req: &Request, served: &Served) -> Respo
     } else {
         parse_json_edit(&req.body, paint.sizes(), paint.supports_rect())
     };
-    let img_req = match parsed {
-        Ok((r, model, extra)) => match check_fields(model.as_deref(), extra, served) {
-            Ok(()) => r,
-            Err(resp) => return resp,
-        },
-        Err(resp) => return resp,
-    };
-    let painted = match paint.generate_painted(&img_req) {
-        Ok(painted) => painted,
-        Err(e) => return fail(error_status(&e), e.to_string(), None),
-    };
-    let data: Vec<Value> = painted.iter().map(picture).collect();
-    Response::json(200, &json!({"created": served.created, "data": data}))
+    match parsed
+        .and_then(|(r, model, extra)| check_fields(model.as_deref(), extra, served).map(|()| r))
+    {
+        Ok(req) => answer(paint, &req, served),
+        Err(resp) => resp,
+    }
 }
 
 /// One images response entry, with any Magic Prompt rewrite.
@@ -292,9 +440,7 @@ fn parse_multipart_edit(
     if references.is_empty() {
         return Err(bad("at least one `image` is required", "image"));
     }
-    if n == 0 || n > MOST_IMAGES {
-        return Err(bad(format!("`n` must be 1 to {MOST_IMAGES}"), "n"));
-    }
+    count(Some(n), None)?;
     let size = parse_size(size_str.as_deref(), sizes, allow_rect, true)?;
     let req = ImageRequest {
         prompt,
@@ -408,14 +554,8 @@ struct JsonEdit {
     size: Option<String>,
     seed: Option<u32>,
     response_format: Option<String>,
-    magic_prompt: Option<bool>,
-    snapback: Option<bool>,
-    steps: Option<usize>,
-    mu: Option<f64>,
-    std: Option<f64>,
-    alpha: Option<f64>,
-    guidance: Option<f32>,
-    verify_caption: Option<bool>,
+    #[serde(flatten)]
+    knobs: Knobs,
     model: Option<String>,
     #[serde(flatten)]
     extra: Map<String, Value>,
@@ -427,27 +567,11 @@ pub(crate) fn parse_json_edit(
     allow_rect: bool,
 ) -> Result<Edit, Response> {
     let r: JsonEdit = serde_json::from_slice(body).map_err(|e| fail(400, e.to_string(), None))?;
-    let n = r.n.unwrap_or(1);
-    if n == 0 || n > MOST_IMAGES {
-        return Err(bad(format!("`n` must be 1 to {MOST_IMAGES}"), "n"));
-    }
-    if r.response_format
-        .as_deref()
-        .is_some_and(|f| f != "b64_json")
-    {
-        return Err(bad("`b64_json` is the supported format", "response_format"));
-    }
+    let n = count(r.n, r.response_format.as_deref())?;
     let prompts = r.prompt.list().map_err(|e| bad(e, "prompt"))?;
     let lists = r.image.lists(prompts.len())?;
     let mut batch = prompts.into_iter().zip(lists);
     let (prompt, references) = batch.next().expect("a prompt list is not empty");
-    let floats = [("mu", r.mu), ("std", r.std), ("alpha", r.alpha)];
-    if let Some((name, _)) = floats
-        .iter()
-        .find(|(_, v)| v.is_some_and(|v| !v.is_finite()))
-    {
-        return Err(bad(format!("`{name}` must be a finite number"), name));
-    }
     let req = ImageRequest {
         prompt,
         n,
@@ -459,14 +583,7 @@ pub(crate) fn parse_json_edit(
         change_reference: (r.change_reference.as_ref())
             .map(|m| m.bytes("change_reference"))
             .transpose()?,
-        magic_prompt: r.magic_prompt,
-        snapback: r.snapback,
-        steps: r.steps,
-        mu: r.mu,
-        std: r.std,
-        alpha: r.alpha,
-        guidance: r.guidance,
-        verify_caption: r.verify_caption,
+        ..ImageRequest::default()
     };
-    Ok((req, r.model, r.extra))
+    Ok((r.knobs.apply(req)?, r.model, r.extra))
 }

@@ -1,8 +1,9 @@
-use super::http::{Served, edits, parse_json_edit};
+use super::http::{Refused, Served, edits, failure, generations, parse_json_edit};
+use super::ideogram::safety::verdict;
 use serde_json::{Value, json};
 use tessera_http::{Body, Request, Response};
 use tessera_tasks::Error;
-use tessera_tasks::api::{GenerateImage, Image, ImageRequest, Painted, Sizes};
+use tessera_tasks::api::{GenerateImage, Image, ImageRequest, Painted, Sizes, Upstream};
 
 const SIZES: Sizes = Sizes {
     step: 16,
@@ -25,9 +26,10 @@ fn edit(body: Value) -> Result<ImageRequest, String> {
 #[test]
 fn json_edit_batches() {
     let (a, b) = ("data:image/png;base64,AAAA", "data:image/png;base64,AQID");
-    let req = edit(json!({"prompt": ["one", "two", "three"],
+    let req = edit(json!({"prompt": ["one", "two", "three"], "steps": 4,
         "images": [[{"image_url": a}], [], [b, {"image_url": a}]]}))
     .unwrap();
+    assert_eq!(req.steps, Some(4));
     assert_eq!(
         (req.prompt.as_str(), req.references.clone()),
         ("one", vec![vec![0, 0, 0]])
@@ -94,6 +96,42 @@ impl GenerateImage for Pixel {
     }
 }
 
+fn json_of(resp: Response) -> (u16, Value) {
+    let Body::Full { bytes, .. } = resp.body else {
+        panic!("JSON body")
+    };
+    (resp.status, serde_json::from_slice(&bytes).unwrap())
+}
+
+/// Failures carry OpenAI error types and string codes.
+#[test]
+fn failures_name_codes() {
+    let moderated = verdict("prompt", "input", vec![("hate".into(), 3.0)]).unwrap_err();
+    let busy = Refused::new(429, "rate_limit_exceeded", "busy");
+    let mut got = String::new();
+    for e in [moderated, Upstream(503, "Hive".into()).into(), busy.into()] {
+        let (status, body) = json_of(failure(&e));
+        got += &format!(
+            "{status} {} {} ",
+            body["error"]["type"], body["error"]["code"]
+        );
+    }
+    let want = concat!(
+        r#"400 "image_generation_user_error" "moderation_blocked" "#,
+        r#"503 "service_unavailable_error" "upstream_error" "#,
+        r#"429 "rate_limit_error" "rate_limit_exceeded" "#,
+    );
+    assert_eq!(got, want);
+    let generated = generations(&Pixel, br#"{"prompt": "p", "steps": 3}"#, &SERVED);
+    assert_eq!(generated.status, 200);
+}
+
+const SERVED: Served = Served {
+    name: "ideogram",
+    strict: true,
+    created: 0,
+};
+
 fn post(content_type: &str, body: Vec<u8>, strict: bool) -> (u16, Value) {
     let headers = vec![("content-type".into(), content_type.into())];
     let (method, path, query) = ("POST".into(), "/v1/images/edits".into(), String::new());
@@ -104,16 +142,7 @@ fn post(content_type: &str, body: Vec<u8>, strict: bool) -> (u16, Value) {
         headers,
         body,
     };
-    let served = Served {
-        name: "ideogram",
-        strict,
-        created: 0,
-    };
-    let resp = edits(&Pixel, &req, &served);
-    let Body::Full { bytes, .. } = resp.body else {
-        panic!("JSON body")
-    };
-    (resp.status, serde_json::from_slice(&bytes).unwrap())
+    json_of(edits(&Pixel, &req, &Served { strict, ..SERVED }))
 }
 
 #[test]

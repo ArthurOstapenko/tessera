@@ -28,6 +28,22 @@ pub fn decode_pct(raw: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
 }
 
+/// Client-sent names for a log line: escaped, cut and counted.
+pub fn log_names<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    let (mut shown, mut count) = (Vec::new(), 0usize);
+    for name in names {
+        count += 1;
+        if shown.len() < 4 {
+            shown.push(format!("{:?}", name.chars().take(40).collect::<String>()));
+        }
+    }
+    let more = count - shown.len();
+    match more {
+        0 => shown.join(", "),
+        _ => format!("{} and {more} more", shown.join(", ")),
+    }
+}
+
 use std::cell::RefCell;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};

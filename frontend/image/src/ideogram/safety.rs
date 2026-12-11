@@ -1,12 +1,13 @@
 //! Optional Hive v3 text and visual moderation hooks.
 
+use crate::ideogram::magic::remote::{gateway, timed_out};
 use crate::ideogram::step::rgb_image_to_rgba;
 use serde_json::{Value, json};
 use std::fmt;
 use std::hash::BuildHasher;
 use std::time::Duration;
 use tessera_engine::progress::Progress;
-use tessera_tasks::api::InvalidRequest;
+use tessera_tasks::api::Upstream;
 use tessera_tasks::vision::RgbImage;
 use tessera_tasks::{Error, png};
 
@@ -118,8 +119,52 @@ impl HiveKeys {
     }
 }
 
-fn rejected(what: &str, flags: &[(String, f64)]) -> Error {
-    InvalidRequest(format!("{what} flagged by Hive moderation: {flags:?}")).into()
+/// Hive flagged a request input or an output image.
+#[derive(Debug)]
+pub(crate) struct Moderated {
+    pub(crate) what: String,
+    /// `input` or `output`, as OpenAI's `moderation_stage`.
+    pub(crate) stage: &'static str,
+    pub(crate) flags: Vec<(String, f64)>,
+}
+
+impl fmt::Display for Moderated {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (what, flags) = (&self.what, &self.flags);
+        write!(f, "{what} flagged by Hive moderation: {flags:?}")
+    }
+}
+
+impl std::error::Error for Moderated {}
+
+/// Flags from one Hive call. Failures are gateway errors.
+fn hive_flags(
+    sent: Result<ureq::Response, ureq::Error>,
+    classes: &[&str],
+    threshold: f64,
+) -> Result<Vec<(String, f64)>, Error> {
+    let down = |status: u16, why: String| Upstream(status, format!("Hive moderation: {why}"));
+    let resp = sent.map_err(|e| match &e {
+        ureq::Error::Status(code, _) => down(gateway(*code), e.to_string()),
+        ureq::Error::Transport(t) if timed_out(t) => down(504, e.to_string()),
+        ureq::Error::Transport(_) => down(502, e.to_string()),
+    })?;
+    let val: Value = serde_json::from_reader(resp.into_reader())
+        .map_err(|e| down(502, format!("reply is not JSON: {e}")))?;
+    parse_flags(&val, classes, threshold).map_err(|e| down(502, e.to_string()).into())
+}
+
+/// Fails when `flags` is not empty.
+pub(crate) fn verdict(
+    what: &str,
+    stage: &'static str,
+    flags: Vec<(String, f64)>,
+) -> Result<(), Error> {
+    if flags.is_empty() {
+        return Ok(());
+    }
+    let what = what.to_string();
+    Err(Moderated { what, stage, flags }.into())
 }
 
 /// Rejects `prompt` when Hive text moderation flags it.
@@ -129,18 +174,14 @@ pub(crate) fn screen_prompt(keys: &HiveKeys, prompt: &str) -> Result<(), Error> 
     };
     // Whole, as the reference sends it, past Hive's 1024-character limit.
     let body = serde_json::to_string(&json!({"input": [{"text": prompt}]}))?;
-    let resp = tessera_http::client::AGENT
+    let sent = tessera_http::client::AGENT
         .post(HIVE_TEXT_URL)
         .timeout(TEXT_TIMEOUT)
         .set("Authorization", &format!("Bearer {key}"))
         .set("Content-Type", "application/json")
-        .send_string(&body)?;
-    let val: Value = serde_json::from_reader(resp.into_reader())?;
-    let flags = parse_flags(&val, TEXT_CLASSES, HIVE_TEXT_THRESHOLD)?;
-    match flags.is_empty() {
-        true => Ok(()),
-        false => Err(rejected("prompt", &flags)),
-    }
+        .send_string(&body);
+    let flags = hive_flags(sent, TEXT_CLASSES, HIVE_TEXT_THRESHOLD)?;
+    verdict("prompt", "input", flags)
 }
 
 /// A fresh multipart boundary with 128 unpredictable bits.
@@ -166,21 +207,21 @@ pub(crate) fn media_form(png_bytes: &[u8]) -> (Vec<u8>, String) {
 }
 
 /// Rejects `image` when Hive visual moderation flags it.
-pub(crate) fn screen_image(keys: &HiveKeys, what: &str, image: &RgbImage) -> Result<(), Error> {
+pub(crate) fn screen_image(
+    keys: &HiveKeys,
+    (what, stage): (&str, &'static str),
+    image: &RgbImage,
+) -> Result<(), Error> {
     let Some(key) = keys.visual.as_deref() else {
         return Ok(());
     };
     let (payload, content_type) = media_form(&png::encode(&rgb_image_to_rgba(image)));
-    let resp = tessera_http::client::AGENT
+    let sent = tessera_http::client::AGENT
         .post(HIVE_VISUAL_URL)
         .timeout(VISUAL_TIMEOUT)
         .set("Authorization", &format!("Bearer {key}"))
         .set("Content-Type", &content_type)
-        .send_bytes(&payload)?;
-    let val: Value = serde_json::from_reader(resp.into_reader())?;
-    let flags = parse_flags(&val, VISUAL_CLASSES, HIVE_VISUAL_THRESHOLD)?;
-    match flags.is_empty() {
-        true => Ok(()),
-        false => Err(rejected(what, &flags)),
-    }
+        .send_bytes(&payload);
+    let flags = hive_flags(sent, VISUAL_CLASSES, HIVE_VISUAL_THRESHOLD)?;
+    verdict(what, stage, flags)
 }

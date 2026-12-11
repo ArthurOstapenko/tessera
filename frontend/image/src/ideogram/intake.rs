@@ -79,7 +79,7 @@ impl<'a> Piece<'a> {
 pub(crate) fn reference(i: usize, bytes: &[u8], hive: &HiveKeys) -> Result<RgbImage, Error> {
     let what = format!("reference image {i}");
     let im = decode_image(bytes).map_err(|e| InvalidRequest(format!("{what}: {e}")))?;
-    screen_image(hive, &what, &im)?;
+    screen_image(hive, (&what, "input"), &im)?;
     Ok(im)
 }
 
@@ -144,7 +144,7 @@ impl Finish {
             }
             (None, _, _) => rgb,
         };
-        screen_image(&self.hive, "output image", &rgb)?;
+        screen_image(&self.hive, ("output image", "output"), &rgb)?;
         Ok(rgb_image_to_rgba(&rgb))
     }
 }

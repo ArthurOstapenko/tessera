@@ -5,9 +5,9 @@ use crate::wire::{self, Bag, Bagged, Refusal, bad, refuse};
 use crate::{Slot, reply};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tessera_tasks::api::{ImageRequest, Painted, Prompts, Sizes, error_status, fresh};
+use tessera_tasks::api::{Painted, Prompts, Sizes, error_status, fresh};
 
-/// The `/v1/images/generations` body with optional Ideogram knobs.
+/// The `/v1/images/generations` body for square painters.
 #[derive(Deserialize)]
 struct Images {
     prompt: Prompts,
@@ -15,14 +15,6 @@ struct Images {
     size: Option<String>,
     response_format: Option<String>,
     seed: Option<u32>,
-    magic_prompt: Option<bool>,
-    snapback: Option<bool>,
-    steps: Option<usize>,
-    mu: Option<f64>,
-    std: Option<f64>,
-    alpha: Option<f64>,
-    guidance: Option<f32>,
-    verify_caption: Option<bool>,
     #[serde(flatten)]
     extra: Bag,
 }
@@ -66,6 +58,16 @@ fn side(size: Option<&str>, s: Sizes) -> Result<usize, Refusal> {
 crate::endpoint!("POST", "/v1/images/generations", "tessera:image_requests_total", "Requests to /v1/images/generations." => |ctx| generations(ctx.slot, &ctx.request.body));
 crate::endpoint!("POST", "/v1/images/edits", "tessera:image_edit_requests_total", "Requests to /v1/images/edits." => |ctx| edits(ctx.slot, ctx.request));
 
+/// The model name and field policy image routes answer with.
+fn served(m: &crate::Model) -> tessera_image::http::Served<'_> {
+    let (name, strict, created) = (&m.info.name, m.strict, wire::now());
+    tessera_image::http::Served {
+        name,
+        strict,
+        created,
+    }
+}
+
 pub(crate) fn edits(slot: &Slot, request: &crate::http::Request) -> Response {
     let Some(m) = slot.get() else {
         return refuse(503, "the model is loading", None).into();
@@ -73,16 +75,15 @@ pub(crate) fn edits(slot: &Slot, request: &crate::http::Request) -> Response {
     let Some(paint) = m.image.as_ref() else {
         return refuse(404, "the model does not paint pictures", None).into();
     };
-    let name = &m.info.name;
-    let served = tessera_image::http::Served {
-        name,
-        strict: m.strict,
-        created: wire::now(),
-    };
-    tessera_image::http::edits(paint.as_ref(), request, &served)
+    tessera_image::http::edits(paint.as_ref(), request, &served(m))
 }
 
 pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
+    if let Some(m) = slot.get()
+        && let Some(paint) = m.image.as_ref().filter(|p| p.supports_rect())
+    {
+        return tessera_image::http::generations(paint.as_ref(), body, &served(m));
+    }
     reply(slot, |m| {
         let paint = m
             .image
@@ -101,62 +102,17 @@ pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
             return Err(bad("`b64_json` is the supported format", "response_format"));
         }
         let seed = r.seed.unwrap_or_else(fresh);
-        let mut prompts = r.prompt.list().map_err(|e| bad(e, "prompt"))?.into_iter();
-        let prompt = prompts.next().expect("a prompt list is not empty");
-        let batch: Vec<_> = prompts.map(|p| (p, Vec::new())).collect();
-        let painted = if paint.supports_rect() {
-            let size = rect_size(r.size.as_deref(), paint.sizes())?;
-            let req = ImageRequest {
-                prompt,
-                batch,
-                n,
-                seed,
-                size: Some(size),
-                magic_prompt: r.magic_prompt,
-                snapback: r.snapback,
-                steps: r.steps,
-                mu: r.mu,
-                std: r.std,
-                alpha: r.alpha,
-                guidance: r.guidance,
-                verify_caption: r.verify_caption,
-                ..ImageRequest::default()
-            };
-            paint
-                .generate_painted(&req)
-                .map_err(|e| refuse(error_status(&e), e.to_string(), None))?
-        } else if !batch.is_empty() {
-            return Err(bad("the model takes one prompt", "prompt"));
-        } else {
-            let size = side(r.size.as_deref(), paint.sizes())?;
-            let images = (paint.generate(&prompt, n, seed, size))
-                .map_err(|e| refuse(error_status(&e), e.to_string(), None))?;
-            images.into_iter().map(Painted::from).collect()
+        let prompt = match r.prompt.list().map_err(|e| bad(e, "prompt"))?.as_slice() {
+            [one] => one.clone(),
+            _ => return Err(bad("the model takes one prompt", "prompt")),
         };
+        let size = side(r.size.as_deref(), paint.sizes())?;
+        let images = (paint.generate(&prompt, n, seed, size))
+            .map_err(|e| refuse(error_status(&e), e.to_string(), None))?;
+        let painted: Vec<Painted> = images.into_iter().map(Painted::from).collect();
         let data: Vec<Value> = painted.iter().map(tessera_image::http::picture).collect();
         Ok(json!({"created": wire::now(), "data": data}))
     })
-}
-
-fn rect_size(size: Option<&str>, s: Sizes) -> Result<(usize, usize), Refusal> {
-    let Some(size) = size.filter(|v| *v != "auto") else {
-        return Ok((s.default, s.default));
-    };
-    let wrong = || {
-        bad(
-            format!("`size` must be WxH, multiples of {}", s.step),
-            "size",
-        )
-    };
-    let (w, h) = size.split_once('x').ok_or_else(wrong)?;
-    let (w, h): (usize, usize) = (
-        w.parse().map_err(|_| wrong())?,
-        h.parse().map_err(|_| wrong())?,
-    );
-    if w == 0 || h == 0 || !w.is_multiple_of(s.step) || !h.is_multiple_of(s.step) {
-        return Err(wrong());
-    }
-    Ok((w, h))
 }
 
 /// One OpenAI `image_url` object inside a chat content array.

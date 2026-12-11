@@ -163,7 +163,8 @@ pub(crate) fn check_bag(model: &Model, top: &Bag, nested: Vec<String>) -> Result
         (None, _) => Ok(()),
         (Some(first), true) => Err(bad(format!("`{first}` is not supported"), first)),
         (Some(_), false) => {
-            eprintln!("tessera-serve: ignored fields: {}", unknown.join(", "));
+            let names = crate::http::log_names(unknown.iter().map(String::as_str));
+            eprintln!("tessera-serve: ignored fields: {names}");
             Ok(())
         }
     }

@@ -31,7 +31,7 @@ fn upstream(status: u16, what: String, detail: &str) -> Error {
 }
 
 /// The gateway status for an upstream HTTP status.
-fn gateway(code: u16) -> u16 {
+pub(crate) fn gateway(code: u16) -> u16 {
     match code {
         429 | 503 => 503,
         408 | 504 => 504,
@@ -40,7 +40,7 @@ fn gateway(code: u16) -> u16 {
 }
 
 /// Whether a transport error is a timeout.
-fn timed_out(e: &ureq::Transport) -> bool {
+pub(crate) fn timed_out(e: &ureq::Transport) -> bool {
     let io = std::error::Error::source(e).and_then(|s| s.downcast_ref::<std::io::Error>());
     io.is_some_and(|io| {
         matches!(
