@@ -240,28 +240,21 @@ impl Ideogram46 {
             )?;
         }
 
-        let mut s_recipe = Recipe {
+        let (early, late) = super::step_knobs(&self.opts.shape, self.opts.fp8_attention)?;
+        let s_recipe = Recipe {
             pins: t
                 .step
                 .pins
                 .native_activations()
                 .site(Site::Residual, BF16_FORM),
             compute: Compute::Bf16,
-            shape: self.opts.shape.clone(),
+            shape: early,
             ..Recipe::default()
         };
-        // Both attentions write BF16: `o` may take the ws GEMM.
-        s_recipe.shape.set("cuda_mm_mxfp8_ws:attn_out", 1)?;
-        if self.opts.fp8_attention {
-            s_recipe.shape.set("flash_sage_d256:enable", 1)?;
-        }
         let s_cnt = t.step.graph.weights.len() as u32;
         let mut step_m = Model::open(t.step.graph, &s_recipe, &self.settings)?;
         if self.late_steps() > 0 {
-            let mut late = Knobs::default();
-            late.set("flash_sage_d256:enable", 1)?;
-            late.set("flash_sage_d256:fp8_pv", 0)?;
-            step_m.add_variant(&late.then(&self.opts.shape));
+            step_m.add_variant(&late);
         }
         if !dry {
             t.step.weights.each_counted(

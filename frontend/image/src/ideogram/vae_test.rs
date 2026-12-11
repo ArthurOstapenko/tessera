@@ -46,4 +46,14 @@ fn user_knobs_win() {
     let knobs = crate::ideogram::fused_knobs(&user).unwrap();
     assert_eq!(knobs.get("cuda_swiglu_mxfp8", "enable"), Some(1));
     assert_eq!(knobs.get("cuda_group_norm", "enable"), Some(0));
+    // Redundant or opposing user knobs win on every step.
+    user.set("flash_sage_d256:enable", 1).unwrap();
+    for v in [0, 1] {
+        user.set("cuda_mm_mxfp8_ws:attn_out", v).unwrap();
+        let (early, late) = crate::ideogram::step_knobs(&user, v == 1).unwrap();
+        for k in [&early, &early.then(&late)] {
+            assert_eq!(k.get("cuda_mm_mxfp8_ws", "attn_out"), Some(v as usize));
+        }
+        assert_eq!(early.then(&late).get("flash_sage_d256", "fp8_pv"), Some(0));
+    }
 }

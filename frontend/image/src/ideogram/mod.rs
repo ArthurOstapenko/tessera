@@ -54,3 +54,18 @@ pub(crate) fn fused_knobs(user: &Knobs) -> Result<Knobs, String> {
     }
     Ok(on.then(user))
 }
+
+/// Early and late step plan knobs, `user`'s on top.
+pub(crate) fn step_knobs(user: &Knobs, fp8: bool) -> Result<(Knobs, Knobs), String> {
+    let mut early = Knobs::default();
+    // Both attentions write BF16: `o` may take the ws GEMM.
+    early.set("cuda_mm_mxfp8_ws:attn_out", 1)?;
+    if fp8 {
+        early.set("flash_sage_d256:enable", 1)?;
+    }
+    // The late variant: INT8 QK, BF16 PV.
+    let mut late = Knobs::default();
+    late.set("flash_sage_d256:enable", 1)?;
+    late.set("flash_sage_d256:fp8_pv", 0)?;
+    Ok((early.then(user), late.then(user)))
+}
