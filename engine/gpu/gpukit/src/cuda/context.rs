@@ -732,8 +732,8 @@ impl Api for Driver {
     }
 
     fn wide_carveout(&self, own: &Own) -> bool {
-        // Measured on GB10 only, so kept to sm_12x.
-        own.compute_capability.0 == 12
+        // Measured on GB10 (sm_121) only.
+        own.compute_capability == (12, 1)
     }
 
     fn on_function(&self, kernel: Handle, wide: bool) {
