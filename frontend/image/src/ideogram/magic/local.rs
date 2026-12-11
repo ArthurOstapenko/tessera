@@ -3,7 +3,7 @@
 use super::schema::{CallKind, GuideCache};
 use super::{
     Accept, Ask, Expansion, Fault, GenDefaults, IMAGE_TOKENS, SystemPrompts, chat_text,
-    control_token, expand_as_trained, planned_context,
+    control_token, encode_jpeg, expand_as_trained, planned_context,
 };
 use crate::ideogram::pipeline::IdeogramOptions;
 use serde_json::Value;
@@ -18,6 +18,7 @@ use tessera_engine::{
     Batch, Compute, Engine, Event, Fair, Knobs, Reason, Recipe, Request, Sampling, Settings, Site,
 };
 use tessera_tasks::guided::guides;
+use tessera_tasks::vision::synthetic_rgb;
 use tessera_tasks::{Error, VisionTower};
 use tessera_tokenize::hf::Hf;
 
@@ -460,6 +461,24 @@ impl LocalMagicPrompt {
             .map_err(|_| stopped())?;
         drop(sender);
         rx.recv().map_err(|_| stopped())?
+    }
+
+    /// Runs two-token brief and edit calls, to warm both.
+    pub fn warm(&self) -> Result<(), Error> {
+        let image = encode_jpeg(&synthetic_rgb(256, 256, 0))?;
+        let edit = (CallKind::Edit, &self.prompts.image_to_image, vec![image]);
+        let brief = (
+            CallKind::Brief,
+            &self.prompts.text_to_image_brief,
+            Vec::new(),
+        );
+        for (kind, system, images) in [brief, edit] {
+            match self.generate(kind, [system, "a cat"], &images, (Some(0), 2)) {
+                Err(Fault::Service(e)) => return Err(e),
+                _ => continue,
+            }
+        }
+        Ok(())
     }
 
     /// Whether the worker thread still runs.

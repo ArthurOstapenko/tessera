@@ -1,6 +1,7 @@
 //! One throwaway default-size step at load warms first requests.
 
 use super::{Denoise, Ideogram46, Mods};
+use crate::ideogram::magic::MagicEngine;
 use crate::ideogram::request::caption_ids;
 use crate::ideogram::schedule::{LogitNormalSchedule, PIXELS_PER_OUTPUT_TOKEN};
 use crate::ideogram::step::{StepConds, pack_step_meta, project_cond};
@@ -36,6 +37,9 @@ impl Ideogram46 {
         };
         let z = self.denoise(&d, &mut Mods::default(), 0)?;
         self.vae_decoder(grid, grid)?.decode(&z)?;
+        if let Some(MagicEngine::Local(magic)) = &self.magic {
+            magic.warm()?;
+        }
         Ok(())
     }
 }
