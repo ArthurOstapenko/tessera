@@ -1,0 +1,44 @@
+[
+ {
+  "kind": "brief",
+  "admit": true,
+  "from": "unguided int4 brief",
+  "answer": "{\"aspect_ratio\":\"16:9\",\"prompt\":\"medium: illustration\\nscene: A solitary white lighthouse perched on a windswept cliff at first light, the sea still and the air heavy with the cold of a new day.\\nelements:\\n  - Tall white lighthouse with a black lantern room and red accent band, weathered wood siding, small iron door, narrow window glowing faint amber from within\\n  - Jagged grey cliff face rising from the water, dark fissures and tufts of hardy grass clinging to the ledges\\n  - Low coastal fog curling around the base of the cliff and drifting past the lighthouse legs\\n  - Dark slate-grey sea stretching to a low horizon, faint horizontal ripple lines catching the first light\\n  - Distant rocky outcrop silhouetted in the far background\\n  - A single gull mid-glide in the upper-left sky, wings spread\\n  - Loose tufts of sea grass and a weathered wooden post leaning at the cliff's edge in the foreground\\ntext: []\\ndescription: Watercolor illustration, wet-on-wet washes with visible paper grain and cold-press texture showing through. Horizontal composition with the lighthouse anchored slightly right of center, cliff rising from the lower-left, horizon line set in the upper-third. Soft dawn palette of dusty rose, pale lavender, muted teal, and cool grey, with the warm amber window glow as the only saturated note. Loose confident brushwork on the cliff edges, more granular pigment pooling in the sea and sky. Subtle pigment bleeds where the fog meets the cliff. No hard digital edges, no outlines, no gradients — pure watercolor transparency and paper tooth throughout.\"}"
+ },
+ {
+  "kind": "caption",
+  "admit": true,
+  "from": "unguided bf16 caption",
+  "answer": "{\"aspect_ratio\":\"16:9\",\"high_level_description\":\"A loose watercolor illustration of a solitary stone lighthouse crowning a jagged cliff at the first pale light of dawn above a calm sea, with a single seabird gliding low across the water and a distant headland barely lifting above the horizon.\",\"compositional_deconstruction\":{\"background\":\"Loose watercolor scene on cold-press paper with visible grain and soft pigment bleeds at every edge. The upper half is a pale dawn sky in cool blue and silver washes, with wet-on-wet transitions where sky meets sea. The sea occupies the lower half, stretching to the horizon set at the lower third, rendered in soft horizontal washes of pale blue and silver with a few thin ripples catching the first light. A low coastal fog drifts along the base of the cliff, softening the lower edge of the rock face with granulated texture. Restrained palette of cool dawn blues, pale silver, muted slate, and umber, with no hard digital edges, no outlines, and no gradients beyond natural pigment wash.\",\"elements\":[{\"type\":\"obj\",\"desc\":\"Distant headland silhouette on the far horizon, barely lifting above the water at the lower-third line, rendered as a thin soft-edged shape in muted slate blue-grey wash, low and hazy.\"},{\"type\":\"obj\",\"desc\":\"Jagged dark cliff face dropping steeply from the lighthouse base toward the sea, occupying the left and center of the frame. Fractured rock in muted slate and umber tones, dry-brush strokes defining the fractured texture, tufts of hardy grass clinging to the crevices in small green accents.\"},{\"type\":\"obj\",\"desc\":\"Weathered stone lighthouse anchored on the cliff's upper edge slightly right of center, occupying the upper third of the frame. Conical cap and small lantern room in muted stone grey with a single warm amber pool spilling downward from the lantern as the only saturated note. Loose watercolor washes with soft pigment bleeds.\"},{\"type\":\"obj\",\"desc\":\"A single seabird gliding low across the water just left of the lighthouse, small dark silhouette in profile with wings extended, rendered as a soft-edged wash against the pale sea.\"},{\"type\":\"obj\",\"desc\":\"Foreground tuft of pale sea grass and a few scattered pebbles along the cliff's lower edge, cropped at the bottom of the frame. Pale straw-colored grass blades in loose washes with small umber and grey pebbles, soft pigment bleeds at the edges.\"}]}}"
+ },
+ {
+  "kind": "edit",
+  "admit": true,
+  "from": "unguided int4 edit, two references",
+  "answer": "{\"target_canvas\":{\"aspect_ratio\":\"1:1\"},\"instruction_caption\":{\"high_level_instruction\":\"Place the beige ceramic mug with the brass plaque from image 2 onto the wooden tabletop scene from image 1.\",\"content_change_instructions\":[{\"type\":\"object_reference:object_move\",\"desc\":\"Place the beige ceramic mug with the rectangular brass plaque engraved with \\\"TESSERA\\\" from image 2 into the center of the wooden tabletop scene from image 1, resting on the wooden surface in the same position as shown in image 2.\"}],\"content_that_stay_the_same\":[{\"type\":\"background_reference\",\"desc\":\"The polished reddish-brown wooden tabletop surface and the dark wood paneled wall in the background from image 1.\"}],\"style_change_instructions\":[],\"style_that_stay_the_same\":[{\"type\":\"style_reference\",\"desc\":\"The warm, moody studio lighting, soft shadows, and rich brown color palette from image 1.\"}]}}"
+ },
+ {
+  "kind": "edit",
+  "admit": true,
+  "from": "unguided bf16 edit",
+  "answer": "{\"target_canvas\":{\"aspect_ratio\":\"1:1\"},\"instruction_caption\":{\"high_level_instruction\":\"Replace the indoor wooden setting with an outdoor stormy sky and add a red kite in the top-left area.\",\"content_change_instructions\":[{\"type\":\"background_variation\",\"desc\":\"Replace the dark wood paneling and wooden tabletop from image 1 with an expansive, dramatic sky filled with dark grey and charcoal storm clouds.\"},{\"type\":\"object_add\",\"desc\":\"Add a bright red diamond-shaped kite with a thin white tail flying in the top-left sky.\"}],\"content_that_stay_the_same\":[{\"type\":\"object_reference:object_same\",\"desc\":\"The beige ceramic mug with its rounded handle and the small brass plaque engraved with \\\"TESSERA\\\" from image 1.\"}],\"style_change_instructions\":[{\"type\":\"color_palette\",\"desc\":\"Shift the lighting from warm indoor studio illumination to cool, overcast, moody storm lighting.\"}],\"style_that_stay_the_same\":[{\"type\":\"style_reference\",\"desc\":\"The realistic photographic style and sharp focus on the mug from image 1.\"}]}}"
+ },
+ {
+  "kind": "caption",
+  "admit": false,
+  "from": "reference test fixture: _CAPTION minified",
+  "answer": "{\"aspect_ratio\":\"16:9\",\"high_level_description\":\"A dog on a beach.\",\"compositional_deconstruction\":{\"background\":\"A beach.\",\"elements\":[{\"desc\":\"A sign.\",\"text\":\"SURF\",\"type\":\"text\"},{\"type\":\"obj\",\"bbox\":[0,0,500,500],\"desc\":\"A dog.\"}]}}"
+ },
+ {
+  "kind": "edit",
+  "admit": true,
+  "from": "reference test fixture: _INSTRUCTION minified",
+  "answer": "{\"target_canvas\":{\"aspect_ratio\":\"3:2\"},\"instruction_caption\":{\"high_level_instruction\":\"Make the car red.\",\"content_change_instructions\":[{\"type\":\"obj\",\"desc\":\"The car is red.\"}],\"content_that_stay_the_same\":[{\"type\":\"obj\",\"desc\":\"The street.\"}],\"style_change_instructions\":[],\"style_that_stay_the_same\":[{\"type\":\"style\",\"desc\":\"Photo.\"}]}}"
+ },
+ {
+  "kind": "edit",
+  "admit": false,
+  "from": "reference test fixture: _INSTRUCTION spaced",
+  "answer": "{\"target_canvas\": {\"aspect_ratio\": \"3:2\"}, \"instruction_caption\": {\"high_level_instruction\": \"Make the car red.\", \"content_change_instructions\": [{\"type\": \"obj\", \"desc\": \"The car is red.\"}], \"content_that_stay_the_same\": [{\"type\": \"obj\", \"desc\": \"The street.\"}], \"style_change_instructions\": [], \"style_that_stay_the_same\": [{\"type\": \"style\", \"desc\": \"Photo.\"}]}}"
+ }
+]

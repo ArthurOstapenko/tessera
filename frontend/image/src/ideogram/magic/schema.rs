@@ -87,10 +87,10 @@ fn edit_schema() -> Value {
         fields.push((key, list.clone()));
     }
     let caption = object(fields, INSTR_KEY_ORDER);
-    let props = vec![
-        ("target_canvas", string()),
-        ("instruction_caption", caption),
-    ];
+    // The adapter writes an object, unlike its prompt's string.
+    let ratio = object(vec![("aspect_ratio", string())], &["aspect_ratio"]);
+    let canvas = json!({ "anyOf": [ratio, string()] });
+    let props = vec![("target_canvas", canvas), ("instruction_caption", caption)];
     object(props, &["instruction_caption"])
 }
 

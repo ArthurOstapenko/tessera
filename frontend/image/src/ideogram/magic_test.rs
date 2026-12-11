@@ -230,4 +230,20 @@ mod grammar {
             assert!(!admits(&cache, CallKind::Caption, &caption(elem)), "{elem}");
         }
     }
+
+    /// Unguided adapter answers and the reference fixtures.
+    #[test]
+    fn grammar_cases() {
+        let cache = byte_guides();
+        let cases: Value = serde_json::from_str(include_str!("magic/grammar_cases.json")).unwrap();
+        for case in cases.as_array().unwrap() {
+            let kind = match case["kind"].as_str().unwrap() {
+                "brief" => CallKind::Brief,
+                "caption" => CallKind::Caption,
+                _ => CallKind::Edit,
+            };
+            let got = admits(&cache, kind, case["answer"].as_str().unwrap());
+            assert_eq!(Some(got), case["admit"].as_bool(), "{}", case["from"]);
+        }
+    }
 }
