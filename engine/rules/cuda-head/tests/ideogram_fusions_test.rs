@@ -211,7 +211,7 @@ fn adaln_build(w: usize, n_out: usize, dt: DType, kind: u8) -> Graph {
     );
     let m4 = mod4.reshape(vec![((4 * w) as u64).into()]);
     let raw_g = m4.slice(0, w as u64, w as u64);
-    let gate = Vector::of(if kind == 2 {
+    let gate = Vector::of(if kind >= 2 {
         raw_g
     } else {
         raw_g.act(Act::Tanh)
@@ -250,14 +250,34 @@ fn check_attn_rel(got: &[f32], want: &[f32], hd: usize, min_cos: f32, max_rel: f
 }
 
 fn cuda_run() -> Option<Settings> {
-    let run = runs()
+    runs()
         .into_iter()
-        .find(|s| s.gpu() == Some(Cuda))
-        .filter(|_| picked() == Some(Cuda));
-    if run.is_none() {
-        eprintln!("skip: no CUDA device, plans only");
+        .find(|s| s.gpu() == Some(Cuda) && picked() == Some(Cuda))
+}
+
+#[test]
+fn adaln_residual() {
+    let gpu = cuda_run();
+    let w = 4608;
+    let graph = adaln_build(w, 0, DType::Bf16, 3);
+    let mut dev = test_dev(gpu.as_ref(), BF16_FORM);
+    let x = pt(&[1, w], &vec![1.0; w], true);
+    let weight = pt(&[w], &vec![1.0; w], true);
+    let mut scales = vec![0.0; 4 * w];
+    scales[w..2 * w].fill(197.0 / 65536.0);
+    let m = pt(&[1, 4 * w], &scales, true);
+    let inputs = [x.clone(), x, weight.clone(), weight, m];
+    for (legacy, expected) in [(false, 1.0), (true, 255.0 / 256.0)] {
+        if legacy {
+            dev.knobs.set("cuda_adaln:legacy_rms", 1).unwrap();
+        }
+        let plan = lower_has(&graph, &[(Rows, 1)], &dev, "cuda_adaln_fused_save");
+        if let Some(s) = &gpu {
+            let got = run_gpu(plan, s, &inputs);
+            assert!(as_f32(&got[0]).iter().all(|&y| y == expected));
+            assert!(as_f32(&got[1]).iter().all(|&y| y == 1.0));
+        }
     }
-    run
 }
 
 #[test]
@@ -876,19 +896,10 @@ fn ideogram_dispatch() {
         }
         let plan = lower(&g, 0, &[(Rows, 4160)], &dev).unwrap();
         let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-        let (prep, attn, flag) = if late {
-            (
-                "flash_sage_d256_qkv_bf16pv",
-                "flash_sage_d256_bf16pv",
-                "SAGE_XPRE",
-            )
-        } else {
-            (
-                "cuda_qkv_norm_mrope_qk",
-                "flash_packed_cuda_xpre",
-                "FA2_FULL_TILES",
-            )
-        };
+        let early = ["cuda_qkv_norm_mrope_qk", "flash_packed_cuda_xpre"];
+        let sage = ["flash_sage_d256_qkv_bf16pv", "flash_sage_d256_bf16pv"];
+        let [prep, attn] = if late { sage } else { early };
+        let flag = if late { "SAGE_XPRE" } else { "FA2_FULL_TILES" };
         assert_eq!(names, [prep, attn, "cuda_mm_mxfp8_ws"]);
         let tessera_lower::Source::Fixed { text, .. } = plan.steps[1].kernel.source() else {
             panic!("expected fixed CUDA attention");

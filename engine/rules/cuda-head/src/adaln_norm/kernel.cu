@@ -199,6 +199,19 @@ extern "C" __global__ __launch_bounds__(AD_THREADS, AD_MIN_BLK) void cuda_adaln_
         O* __restrict__ RESULT, V* __restrict__ sum_out, u32 rows, u32 width, u32 G_OFF, u32 S_OFF, \
         float eps_post, float eps_pre, u32 flags
 
+TESSERA_FN float4 ad_residual4(float4 b, float4 x, float4 w, float4 g, float inv, bool bf16) {
+    float4 sum = make_float4(
+        fmaf(b.x * inv * w.x, g.x, x.x), fmaf(b.y * inv * w.y, g.y, x.y),
+        fmaf(b.z * inv * w.z, g.z, x.z), fmaf(b.w * inv * w.w, g.w, x.w));
+#ifndef AD_LEGACY_RMS
+    if (bf16) {
+        uint2 bits = make_uint2(prim::to_bf16x2(sum.x, sum.y), prim::to_bf16x2(sum.z, sum.w));
+        return ad_ld4(&bits, 0u, true);
+    }
+#endif
+    return sum;
+}
+
 // Fused post-norm residual and next pre-norm modulation.
 extern "C" __global__ __launch_bounds__(AD_THREADS, AD_MIN_BLK) void cuda_adaln_fused_k(
     AD_FUSED_ARGS(void, void, out, gate_off4, scale_off4)) {
@@ -238,11 +251,7 @@ extern "C" __global__ __launch_bounds__(AD_THREADS, AD_MIN_BLK) void cuda_adaln_
         float4 xv = ad_ld4(x, row_vec + u64(v), x_bf16);
         float4 wv = ad_ld4(w_post, u64(v), wp_bf16);
         float4 gv = ad_tanh4(ad_ld4(gate, u64(gate_off4 + v), g_bf16), g_tanh);
-        float4 sv = make_float4(
-            fmaf(bv.x * inv_b * wv.x, gv.x, xv.x),
-            fmaf(bv.y * inv_b * wv.y, gv.y, xv.y),
-            fmaf(bv.z * inv_b * wv.z, gv.z, xv.z),
-            fmaf(bv.w * inv_b * wv.w, gv.w, xv.w));
+        float4 sv = ad_residual4(bv, xv, wv, gv, inv_b, sum_bf16);
         if (save_sum) {
             ad_st4(sum_out, row_vec + u64(v), sv, sum_bf16);
         }
@@ -262,11 +271,7 @@ extern "C" __global__ __launch_bounds__(AD_THREADS, AD_MIN_BLK) void cuda_adaln_
                 float4 xv = ad_ld4(x, row_vec + u64(v), x_bf16);
                 float4 wv = ad_ld4(w_post, u64(v), wp_bf16);
                 float4 gv = ad_tanh4(ad_ld4(gate, u64(gate_off4 + v), g_bf16), g_tanh);
-                sv = make_float4(
-                    fmaf(bv.x * inv_b * wv.x, gv.x, xv.x),
-                    fmaf(bv.y * inv_b * wv.y, gv.y, xv.y),
-                    fmaf(bv.z * inv_b * wv.z, gv.z, xv.z),
-                    fmaf(bv.w * inv_b * wv.w, gv.w, xv.w));
+                sv = ad_residual4(bv, xv, wv, gv, inv_b, sum_bf16);
             }
         }
         float4 wv = ad_ld4(w_pre, u64(v), wn_bf16);
@@ -311,6 +316,50 @@ TESSERA_FN void ad_st_cs_u4(uint4* p, uint4 v) {
                  :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
 }
 
+TESSERA_FN void ad_norm_mod8(
+    uint4 sh, uint4 wh, const void* scale, u64 s_idx8, bool s_bf16, bool s_tanh,
+    float inv_s, float4& ylo, float4& yhi) {
+    float4 slo, shi, wlo, whi, mlo, mhi;
+    ad_unpack_u4(sh, slo, shi);
+    ad_unpack_u4(wh, wlo, whi);
+    ad_ld8(scale, s_idx8, s_bf16, mlo, mhi);
+    mlo = ad_tanh4(mlo, s_tanh);
+    mhi = ad_tanh4(mhi, s_tanh);
+    float4 nlo = make_float4(slo.x * inv_s * wlo.x, slo.y * inv_s * wlo.y, slo.z * inv_s * wlo.z, slo.w * inv_s * wlo.w);
+    float4 nhi = make_float4(shi.x * inv_s * whi.x, shi.y * inv_s * whi.y, shi.z * inv_s * whi.z, shi.w * inv_s * whi.w);
+    ylo = make_float4(fmaf(nlo.x, mlo.x, nlo.x), fmaf(nlo.y, mlo.y, nlo.y), fmaf(nlo.z, mlo.z, nlo.z), fmaf(nlo.w, mlo.w, nlo.w));
+    yhi = make_float4(fmaf(nhi.x, mhi.x, nhi.x), fmaf(nhi.y, mhi.y, nhi.y), fmaf(nhi.z, mhi.z, nhi.z), fmaf(nhi.w, mhi.w, nhi.w));
+}
+
+TESSERA_FN uint4 ad_post_sum8(
+    uint4 bh, uint4 xh, uint4 wh, const void* gate, u64 g_idx8, bool g_bf16, bool g_tanh,
+    float inv_b, float& ss_s) {
+    float4 blo, bhi, xlo, xhi, wlo, whi, glo, ghi;
+    ad_unpack_u4(bh, blo, bhi);
+    ad_unpack_u4(xh, xlo, xhi);
+    ad_unpack_u4(wh, wlo, whi);
+    ad_ld8(gate, g_idx8, g_bf16, glo, ghi);
+    glo = ad_tanh4(glo, g_tanh);
+    ghi = ad_tanh4(ghi, g_tanh);
+    float4 slo = make_float4(
+        fmaf(blo.x * inv_b * wlo.x, glo.x, xlo.x),
+        fmaf(blo.y * inv_b * wlo.y, glo.y, xlo.y),
+        fmaf(blo.z * inv_b * wlo.z, glo.z, xlo.z),
+        fmaf(blo.w * inv_b * wlo.w, glo.w, xlo.w));
+    float4 shi = make_float4(
+        fmaf(bhi.x * inv_b * whi.x, ghi.x, xhi.x),
+        fmaf(bhi.y * inv_b * whi.y, ghi.y, xhi.y),
+        fmaf(bhi.z * inv_b * whi.z, ghi.z, xhi.z),
+        fmaf(bhi.w * inv_b * whi.w, ghi.w, xhi.w));
+    uint4 packed = ad_pack_u4(slo, shi);
+#ifndef AD_LEGACY_RMS
+    // Use the same residual for RMS and normalization.
+    ad_unpack_u4(packed, slo, shi);
+#endif
+    ss_s = ad_ss4(shi, ad_ss4(slo, ss_s));
+    return packed;
+}
+
 // Fast 16-byte vectorized all-BF16 fused AdaLN kernel.
 extern "C" __global__ __launch_bounds__(AD_THREADS, AD_MIN_BLK) void cuda_adaln_fused_bf16_k(
     AD_FUSED_ARGS(uint4, uint4, out, gate_off8, scale_off8)) {
@@ -350,28 +399,10 @@ extern "C" __global__ __launch_bounds__(AD_THREADS, AD_MIN_BLK) void cuda_adaln_
         uint4 bh = (slot == 0u) ? c0 : ((slot == 1u) ? c1 : ((slot == 2u) ? c2 : branch[row8 + u64(v)]));
         uint4 xh = __ldcs(x + row8 + u64(v));
         uint4 wh = w_post[v];
-        float4 blo, bhi, xlo, xhi, wlo, whi, glo, ghi;
-        ad_unpack_u4(bh, blo, bhi);
-        ad_unpack_u4(xh, xlo, xhi);
-        ad_unpack_u4(wh, wlo, whi);
-        ad_ld8(gate, u64(gate_off8) + u64(v), g_bf16, glo, ghi);
-        glo = ad_tanh4(glo, g_tanh);
-        ghi = ad_tanh4(ghi, g_tanh);
-        float4 slo = make_float4(
-            fmaf(blo.x * inv_b * wlo.x, glo.x, xlo.x),
-            fmaf(blo.y * inv_b * wlo.y, glo.y, xlo.y),
-            fmaf(blo.z * inv_b * wlo.z, glo.z, xlo.z),
-            fmaf(blo.w * inv_b * wlo.w, glo.w, xlo.w));
-        float4 shi = make_float4(
-            fmaf(bhi.x * inv_b * whi.x, ghi.x, xhi.x),
-            fmaf(bhi.y * inv_b * whi.y, ghi.y, xhi.y),
-            fmaf(bhi.z * inv_b * whi.z, ghi.z, xhi.z),
-            fmaf(bhi.w * inv_b * whi.w, ghi.w, xhi.w));
-        uint4 sh = ad_pack_u4(slo, shi);
+        uint4 sh = ad_post_sum8(bh, xh, wh, gate, u64(gate_off8) + v, g_bf16, g_tanh, inv_b, ss_s);
         if (save_sum) {
             ad_st_cs_u4(sum_out + row8 + u64(v), sh);
         }
-        ss_s = ad_ss4(shi, ad_ss4(slo, ss_s));
         if (slot == 0u) c0 = sh;
         else if (slot == 1u) c1 = sh;
         else if (slot == 2u) c2 = sh;
@@ -383,16 +414,8 @@ extern "C" __global__ __launch_bounds__(AD_THREADS, AD_MIN_BLK) void cuda_adaln_
     for (u32 v = tid; v < vecs8; v += AD_THREADS) {
         uint4 sh = (slot == 0u) ? c0 : ((slot == 1u) ? c1 : ((slot == 2u) ? c2 : sum_out[row8 + u64(v)]));
         uint4 wh = w_pre[v];
-        float4 slo, shi, wlo, whi, mlo, mhi;
-        ad_unpack_u4(sh, slo, shi);
-        ad_unpack_u4(wh, wlo, whi);
-        ad_ld8(scale, u64(scale_off8) + u64(v), s_bf16, mlo, mhi);
-        mlo = ad_tanh4(mlo, s_tanh);
-        mhi = ad_tanh4(mhi, s_tanh);
-        float4 nlo = make_float4(slo.x * inv_s * wlo.x, slo.y * inv_s * wlo.y, slo.z * inv_s * wlo.z, slo.w * inv_s * wlo.w);
-        float4 nhi = make_float4(shi.x * inv_s * whi.x, shi.y * inv_s * whi.y, shi.z * inv_s * whi.z, shi.w * inv_s * whi.w);
-        float4 ylo = make_float4(fmaf(nlo.x, mlo.x, nlo.x), fmaf(nlo.y, mlo.y, nlo.y), fmaf(nlo.z, mlo.z, nlo.z), fmaf(nlo.w, mlo.w, nlo.w));
-        float4 yhi = make_float4(fmaf(nhi.x, mhi.x, nhi.x), fmaf(nhi.y, mhi.y, nhi.y), fmaf(nhi.z, mhi.z, nhi.z), fmaf(nhi.w, mhi.w, nhi.w));
+        float4 ylo, yhi;
+        ad_norm_mod8(sh, wh, scale, u64(scale_off8) + v, s_bf16, s_tanh, inv_s, ylo, yhi);
         out[row8 + u64(v)] = ad_pack_u4(ylo, yhi);
         slot++;
     }
@@ -418,48 +441,6 @@ TESSERA_FN u32 ad_f4_e4m3(float4 v, float inv) {
     return u32(q0) | (u32(q1) << 16u);
 }
 
-TESSERA_FN void ad_norm_mod8(
-    uint4 sh, uint4 wh, const void* scale, u64 s_idx8, bool s_bf16, bool s_tanh,
-    float inv_s, float4& ylo, float4& yhi) {
-    float4 slo, shi, wlo, whi, mlo, mhi;
-    ad_unpack_u4(sh, slo, shi);
-    ad_unpack_u4(wh, wlo, whi);
-    ad_ld8(scale, s_idx8, s_bf16, mlo, mhi);
-    mlo = ad_tanh4(mlo, s_tanh);
-    mhi = ad_tanh4(mhi, s_tanh);
-    float4 nlo = make_float4(slo.x * inv_s * wlo.x, slo.y * inv_s * wlo.y, slo.z * inv_s * wlo.z, slo.w * inv_s * wlo.w);
-    float4 nhi = make_float4(shi.x * inv_s * whi.x, shi.y * inv_s * whi.y, shi.z * inv_s * whi.z, shi.w * inv_s * whi.w);
-    ylo = make_float4(fmaf(nlo.x, mlo.x, nlo.x), fmaf(nlo.y, mlo.y, nlo.y), fmaf(nlo.z, mlo.z, nlo.z), fmaf(nlo.w, mlo.w, nlo.w));
-    yhi = make_float4(fmaf(nhi.x, mhi.x, nhi.x), fmaf(nhi.y, mhi.y, nhi.y), fmaf(nhi.z, mhi.z, nhi.z), fmaf(nhi.w, mhi.w, nhi.w));
-}
-
-TESSERA_FN uint4 ad_post_sum8(
-    uint4 bh, uint4 xh, uint4 wh, const void* gate, u64 g_idx8, bool g_bf16, bool g_tanh,
-    float inv_b, float& ss_s) {
-    float4 blo, bhi, xlo, xhi, wlo, whi, glo, ghi;
-    ad_unpack_u4(bh, blo, bhi);
-    ad_unpack_u4(xh, xlo, xhi);
-    ad_unpack_u4(wh, wlo, whi);
-    ad_ld8(gate, g_idx8, g_bf16, glo, ghi);
-    glo = ad_tanh4(glo, g_tanh);
-    ghi = ad_tanh4(ghi, g_tanh);
-    float4 slo = make_float4(
-        fmaf(blo.x * inv_b * wlo.x, glo.x, xlo.x),
-        fmaf(blo.y * inv_b * wlo.y, glo.y, xlo.y),
-        fmaf(blo.z * inv_b * wlo.z, glo.z, xlo.z),
-        fmaf(blo.w * inv_b * wlo.w, glo.w, xlo.w));
-    float4 shi = make_float4(
-        fmaf(bhi.x * inv_b * whi.x, ghi.x, xhi.x),
-        fmaf(bhi.y * inv_b * whi.y, ghi.y, xhi.y),
-        fmaf(bhi.z * inv_b * whi.z, ghi.z, xhi.z),
-        fmaf(bhi.w * inv_b * whi.w, ghi.w, xhi.w));
-    ss_s = ad_ss4(shi, ad_ss4(slo, ss_s));
-    return ad_pack_u4(slo, shi);
-}
-
-#endif  // __CUDA_ARCH__ >= 1200
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 namespace {
 
 // The prep entries' inputs.

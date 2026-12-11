@@ -59,20 +59,17 @@ fn bytes_of(bf16: bool) -> usize {
     launches = self.build_launches(step),
     load = self.load_of(),
     load_key = load_key((
-        self.mode,
-        self.rows,
-        self.width,
-        self.gate_off4,
-        self.scale_off4,
-        self.eps_post.to_bits(),
-        self.eps_pre.to_bits(),
-        self.flags(),
+        (self.mode, self.legacy_rms, self.flags()),
+        [self.rows, self.width],
+        [self.gate_off4, self.scale_off4],
+        [self.eps_post.to_bits(), self.eps_pre.to_bits()],
     )),
     unproven,
     pdl,
 )]
 struct AdalnNorm {
     mode: Mode,
+    legacy_rms: bool,
     rows: usize,
     width: usize,
     gate_off4: u32,
@@ -129,7 +126,7 @@ impl AdalnNorm {
             && self.wpost_bf16
             && self.wpre_bf16
             && self.out_bf16
-            && (!self.save_sum || self.sum_bf16)
+            && (self.sum_bf16 || (self.legacy_rms && !self.save_sum))
     }
 
     fn source_of(&self) -> Source {
@@ -139,7 +136,8 @@ impl AdalnNorm {
             Mode::Fused if self.fast_bf16_fused() => "cuda_adaln_fused_bf16_k",
             Mode::Fused => "cuda_adaln_fused_k",
         };
-        Source::cuda(adaln_source(), entry)
+        let legacy = self.legacy_rms.then_some(("AD_LEGACY_RMS", 1));
+        tessera_device::cuda_source_with(adaln_source(), entry, legacy)
     }
 
     fn accepts_at(&self, input: usize, form: &dyn Stored) -> bool {
@@ -463,13 +461,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                     .readers_of(pre.x)
                     .into_iter()
                     .any(|u| u != pre.norm_node);
-            let sum_bf16 = if save_sum {
-                is_bf16(writable(tree.node(pre.x).form))?
-            } else {
-                false
-            };
+            let sum_bf16 = is_bf16(writable(tree.node(pre.x).form))?;
             let kernel = AdalnNorm {
                 mode: Mode::Fused,
+                legacy_rms: legacy_rms(tree, pre.rows),
                 rows: pre.rows,
                 width: pre.width,
                 gate_off4: post.gate.off4,
@@ -505,6 +500,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         let x_bf16 = is_bf16(tree.node(pre.x).form)?;
         let kernel = AdalnNorm {
             mode: Mode::Pre,
+            legacy_rms: false,
             rows: pre.rows,
             width: pre.width,
             gate_off4: 0,
@@ -537,6 +533,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let out_bf16 = is_bf16(writable(tree.node(at).form))?;
     let kernel = AdalnNorm {
         mode: Mode::Post,
+        legacy_rms: false,
         rows: post.rows,
         width: post.width,
         gate_off4: post.gate.off4,
@@ -562,7 +559,23 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     )])
 }
 
-opt_in!("cuda_adaln");
+tessera_registry::knob_table! {
+    kernel "cuda_adaln" as AdTune;
+    enable = 0, knob 0..=1;
+    legacy_rms = 0, knob 0..=1;
+}
+
+fn opted_in(tree: &Tree) -> bool {
+    AdTune::of(&tree.knobs).enable() == 1
+}
+
+fn legacy_rms(tree: &Tree, rows: usize) -> bool {
+    let target = tessera_lower::module::Target {
+        rows: rows as u64,
+        chip: &tree.chip,
+    };
+    AdTune::at(&tree.knobs, target).legacy_rms() == 1
+}
 
 tessera_registry::knob_table! {
     kernel "cuda_adaln_mxfp8" as PrepTune;
@@ -603,13 +616,14 @@ cuda_rule!("cuda_adaln_norm", propose);
         self.eps_post.to_bits(),
         self.eps_pre.to_bits(),
         self.flags(),
-        (self.nvfp4, self.search, self.specialize),
+        (self.nvfp4, self.search, self.specialize, self.legacy_rms),
     )),
     unproven,
     pdl,
 )]
 struct AdalnMxfp8Prep {
     specialize: bool,
+    legacy_rms: bool,
     nvfp4: bool,
     /// NVFP4 only: search block scales for least squared error.
     search: bool,
@@ -664,26 +678,21 @@ fn fused_args(
 
 impl AdalnMxfp8Prep {
     fn source_of(&self) -> Source {
-        let text = adaln_source();
-        match self.nvfp4 {
-            true => {
-                let defs = [("NV4_SEARCH", usize::from(self.search))];
-                tessera_device::cuda_source_with(text, "cuda_adaln_nvfp4_prep_k", defs)
-            }
-            false => {
-                let defs = self.specialize.then(|| {
-                    [
-                        ("AD_PREP_WIDTH", self.width),
-                        ("AD_PREP_FLAGS", self.flags() as usize),
-                    ]
-                });
-                tessera_device::cuda_source_with(
-                    text,
-                    "cuda_adaln_mxfp8_prep_k",
-                    defs.into_iter().flatten(),
-                )
-            }
+        let mut defs = Vec::new();
+        if self.legacy_rms {
+            defs.push(("AD_LEGACY_RMS", 1));
         }
+        let entry = if self.nvfp4 {
+            defs.push(("NV4_SEARCH", usize::from(self.search)));
+            "cuda_adaln_nvfp4_prep_k"
+        } else {
+            if self.specialize {
+                defs.push(("AD_PREP_WIDTH", self.width));
+                defs.push(("AD_PREP_FLAGS", self.flags() as usize));
+            }
+            "cuda_adaln_mxfp8_prep_k"
+        };
+        tessera_device::cuda_source_with(adaln_source(), entry, defs)
     }
 
     fn out_len(&self) -> usize {
@@ -829,9 +838,11 @@ fn match_adaln_prep(
                 .readers_of(pre.x)
                 .into_iter()
                 .any(|u| u != pre.norm_node);
-        if !save_sum || is_bf16(writable(tree.node(pre.x).form)) == Some(true) {
+        let legacy_rms = legacy_rms(tree, m);
+        if (legacy_rms && !save_sum) || is_bf16(writable(tree.node(pre.x).form)) == Some(true) {
             let kernel = AdalnMxfp8Prep {
                 specialize,
+                legacy_rms,
                 nvfp4,
                 search: nvfp4 && tessera_cuda_nvfp4::search_at(tree, m),
                 fused: true,
@@ -867,6 +878,7 @@ fn match_adaln_prep(
     }
     let kernel = AdalnMxfp8Prep {
         specialize,
+        legacy_rms: false,
         nvfp4,
         search: nvfp4 && tessera_cuda_nvfp4::search_at(tree, m),
         fused: false,
