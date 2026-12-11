@@ -12,9 +12,7 @@ fn pipelined_orders_errors() {
     // An earlier `finish` error wins over a later `make` error.
     let make = |i: usize| (i != 3).then_some(i).ok_or_else(|| Error::from("make"));
     let finish = |x: usize| (x != 1).then_some(x).ok_or_else(|| Error::from("finish"));
-    assert_eq!(
-        pipelined(0..5, make, finish).unwrap_err().to_string(),
-        "finish"
-    );
+    let err = pipelined(0..5, make, finish).unwrap_err();
+    assert_eq!(err.to_string(), "finish");
     assert_eq!(pipelined(0..5, make, Ok).unwrap_err().to_string(), "make");
 }

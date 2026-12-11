@@ -2,7 +2,8 @@
 
 use crate::Error;
 use crate::vision::RgbImage;
-use image::{DynamicImage, ImageReader, Limits};
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 use std::io::Cursor;
 
 /// Pixels Pillow opens before its `DecompressionBombError`.
@@ -33,10 +34,16 @@ fn reader(bytes: &[u8], limits: Limits) -> Result<ImageReader<Cursor<&[u8]>>, Er
     Ok(reader)
 }
 
-/// Width and height from the image header, without decoding pixels.
-pub fn image_size(bytes: &[u8]) -> Result<(usize, usize), Error> {
-    let read = reader(bytes, limits(None))?.into_dimensions();
-    let (w, h) = read.map_err(|e| format!("failed to read image: {e}"))?;
+/// A decoder of `bytes` under `limits`.
+fn decoder(bytes: &[u8], limits: Limits) -> Result<impl ImageDecoder + '_, Error> {
+    let decoder = reader(bytes, limits)?.into_decoder();
+    Ok(decoder.map_err(|e| format!("failed to read image: {e}"))?)
+}
+
+/// Stored width and height, and the EXIF orientation.
+fn header(bytes: &[u8]) -> Result<((usize, usize), Orientation), Error> {
+    let mut decoder = decoder(bytes, limits(None))?;
+    let (w, h) = decoder.dimensions();
     let (w, h) = (w as usize, h as usize);
     if w == 0 || h == 0 {
         return Err("image has zero dimension".into());
@@ -44,14 +51,38 @@ pub fn image_size(bytes: &[u8]) -> Result<(usize, usize), Error> {
     if w.saturating_mul(h) > MAX_DECODE_PIXELS {
         return Err(format!("image is {w}x{h}, above {MAX_DECODE_PIXELS} pixels").into());
     }
-    Ok((w, h))
+    let turn = decoder.orientation();
+    Ok((
+        (w, h),
+        turn.map_err(|e| format!("failed to read image: {e}"))?,
+    ))
 }
 
-/// Decodes an image no larger than its header and [`MAX_DECODE_PIXELS`].
+/// Upright width and height from the header, without decoding pixels.
+pub fn image_size(bytes: &[u8]) -> Result<(usize, usize), Error> {
+    let ((w, h), turn) = header(bytes)?;
+    let sideways = matches!(
+        turn,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    );
+    Ok(if sideways { (h, w) } else { (w, h) })
+}
+
+/// Decodes an image within its header and [`MAX_DECODE_PIXELS`], upright.
 pub fn load_image(bytes: &[u8]) -> Result<DynamicImage, Error> {
-    let size = image_size(bytes)?;
-    let img = reader(bytes, limits(Some(size)))?.decode();
-    Ok(img.map_err(|e| format!("failed to decode image: {e}"))?)
+    let (size, turn) = header(bytes)?;
+    let failed = |e: image::ImageError| format!("failed to decode image: {e}");
+    let mut decoder = decoder(bytes, limits(Some(size)))?;
+    // As `ImageReader::decode`: the pixels count against the limits.
+    let mut left = limits(Some(size));
+    left.reserve(decoder.total_bytes()).map_err(failed)?;
+    decoder.set_limits(left).map_err(failed)?;
+    let mut img = DynamicImage::from_decoder(decoder).map_err(failed)?;
+    img.apply_orientation(turn);
+    Ok(img)
 }
 
 /// Decodes PNG, JPEG, WebP, or GIF bytes into packed RGB.

@@ -99,10 +99,7 @@ fn hive_hides_keys() {
     .unwrap();
     assert!(matches!(hosted, MagicMode::Hosted { .. }));
     let shown = format!("{keys:?} {hosted:?}");
-    assert!(
-        !shown.contains("secret") && shown.contains("<set>"),
-        "{shown}"
-    );
+    assert!(!shown.contains("secret") && shown.contains("<set>"));
     let (body, kind) = media_form(b"\x89PNG");
     let fence = kind.split_once("boundary=").unwrap().1;
     assert!(body.ends_with(format!("\r\n--{fence}--\r\n").as_bytes()));

@@ -23,3 +23,21 @@ fn mask_reads_alpha() {
     ]));
     assert_eq!(opaque.unwrap().luma, [255, 0, 255, 29]);
 }
+
+/// Phone photos turn upright: EXIF orientation 6 swaps the sides.
+#[test]
+fn exif_turns_photos() {
+    let mut jpeg = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(4, 2)
+        .write_to(&mut jpeg, ImageFormat::Jpeg)
+        .unwrap();
+    let tiff = b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+    let mut bytes = jpeg.into_inner();
+    bytes.splice(
+        2..2,
+        [&[0xff, 0xe1, 0, tiff.len() as u8 + 2][..], tiff].concat(),
+    );
+    let upright = tessera_tasks::vision::decode_image(&bytes).unwrap();
+    let size = tessera_tasks::vision::image_size(&bytes).unwrap();
+    assert_eq!((size, upright.width, upright.height), ((2, 4), 2, 4));
+}
