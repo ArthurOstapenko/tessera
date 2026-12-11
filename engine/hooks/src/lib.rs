@@ -404,6 +404,8 @@ pub enum Error {
     Stateful,
     #[error("guides need a single-rank speculative loop")]
     Guided,
+    #[error("plan variant {0} places weights unlike the loaded plan")]
+    VariantWeights(usize),
 }
 
 /// A token at a position, in a slot's sequence.

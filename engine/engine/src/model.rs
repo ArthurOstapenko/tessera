@@ -1,6 +1,7 @@
 //! A forward graph with its weights, launched as a whole.
 
 use crate::progress::{Progress, Unit};
+use crate::retune::Loaded;
 use crate::{Error, Reads};
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -12,13 +13,18 @@ use tessera_lower::{Cache, Device, Knobs, Plan, Recipe, Settings, Weight};
 use tessera_run::slice::{OVERLAP_EV_DONE, OVERLAP_EV_TAPS, OVERLAP_LANE};
 use tessera_run::{Run, open};
 
+/// Bounded dimensions and their values for one launch.
+type Bound = Vec<(DimName, u32)>;
+
 /// Plans on a runner, lowered once per launch sizes.
-struct Planned {
+pub(crate) struct Planned {
     runner: Box<dyn Run>,
-    device: Device,
+    pub(crate) device: Device,
     plans: Cache,
+    /// Weight places of the plan the weights load under.
+    loaded: Loaded,
     /// Plans with other knobs, and the variant in use.
-    variants: Vec<(Device, Cache)>,
+    pub(crate) variants: Vec<(Device, Cache)>,
     active: usize,
 }
 
@@ -33,10 +39,27 @@ impl Planned {
             }
         }
     }
+
+    /// The plan in use for `sizes`, and its bound dimensions.
+    fn plan(
+        &mut self,
+        g: &Graph,
+        sizes: &[(DimName, u64)],
+        buckets: &[DimName],
+    ) -> Result<(Arc<Plan>, Bound), Error> {
+        let at = self.active;
+        let (plans, device) = self.current();
+        let (plan, bound) = plans.upto_shared(g, 0, sizes, buckets, device)?;
+        // A variant reads the weights the first plan loaded.
+        if at > 0 && !self.loaded.covers(&plan) {
+            return Err(Error::VariantWeights(at));
+        }
+        Ok((plan, bound))
+    }
 }
 
 /// The graph's runner.
-enum Executor {
+pub(crate) enum Executor {
     Planned(Box<Planned>),
     /// The interpreter, for graphs without a lowering rule yet.
     Interpreted(Vec<Tensor>, tessera_interp::Store),
@@ -96,7 +119,7 @@ enum PendingRun {
 
 pub struct Model {
     graph: Graph,
-    executor: Executor,
+    pub(crate) executor: Executor,
     /// How filed weights are read on the interpreter path.
     reads: Reads,
     /// Dimensions each launch sizes from its inputs.
@@ -245,12 +268,15 @@ impl Model {
                 Executor::Interpreted(Vec::new(), tessera_interp::Store::default())
             }
             planned => {
-                let mut runner = open(planned?, settings)?;
+                let plan = planned?;
+                let mut loaded = Loaded::from_plan(&plan);
+                let mut runner = open(plan, settings)?;
                 let device = stored_device(runner.as_mut(), recipe, settings, None, false)?;
                 let device = resolve_activations(&device, &graph, 0, &probe)?;
                 if recipe.pins.needs_resolve() {
                     plans = Cache::default();
                     let plan = plans.lower(&graph, 0, &least, &device)?;
+                    loaded = Loaded::from_plan(&plan);
                     runner.replan(&plan)?;
                     if tessera_run::check::active() && probe != least {
                         let full = plans.lower(&graph, 0, &probe, &device)?;
@@ -261,6 +287,7 @@ impl Model {
                     runner,
                     device,
                     plans,
+                    loaded,
                     variants: Vec::new(),
                     active: 0,
                 }))
@@ -387,8 +414,7 @@ impl Model {
         let g = &self.graph;
         let refs: Vec<&Tensor> = inputs.iter().collect();
         let sizes = sizes_of(g, &self.bounded, &refs)?;
-        let (plans, device) = p.current();
-        let (plan, _) = plans.upto_shared(g, 0, &sizes, &self.buckets, device)?;
+        let (plan, _) = p.plan(g, &sizes, &self.buckets)?;
         p.runner.replan_shared(plan)?;
         Ok(())
     }
@@ -496,8 +522,7 @@ fn prepare_and_feed(
     inputs: &[Input<'_>],
     fed: &mut [Option<Fed>],
 ) -> Result<Layout, Error> {
-    let (plans, device) = p.current();
-    let (plan, bound) = plans.upto_shared(g, 0, &sizes, buckets, device)?;
+    let (plan, bound) = p.plan(g, &sizes, buckets)?;
     p.runner.replan_shared(plan.clone())?;
     p.runner.bind_all(&bound);
     let mut planned = sizes.clone();
