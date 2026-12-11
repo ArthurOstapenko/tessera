@@ -2,7 +2,7 @@
 
 pub(super) mod mode;
 pub(super) mod remote;
-mod schema;
+pub(crate) mod schema;
 pub(super) mod thumb;
 
 use super::pipeline::IdeogramOptions;
