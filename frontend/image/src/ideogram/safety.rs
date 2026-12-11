@@ -54,7 +54,7 @@ pub(crate) fn parse_flags(
     let unusable = |why: &str| -> Error { format!("Hive moderation reply {why}").into() };
     let outputs = (payload.get("output").and_then(Value::as_array))
         .ok_or_else(|| unusable("has no `output` list"))?;
-    let (mut flags, mut scored) = (Vec::new(), 0usize);
+    let (mut flags, mut seen) = (Vec::new(), 0usize);
     for entry in outputs {
         let classes = (entry.get("classes").and_then(Value::as_array))
             .ok_or_else(|| unusable("has an output without `classes`"))?;
@@ -64,19 +64,19 @@ pub(crate) fn parse_flags(
             let (Some(name), Some(value)) = (name, value) else {
                 return Err(unusable("has a class without a name or value"));
             };
-            // Hive scores heads it cannot run, as -1.
-            if !allowed.contains(&name) || value < 0.0 {
+            if !allowed.contains(&name) {
                 continue;
             }
-            scored += 1;
+            seen += 1;
+            // Hive scores unrunnable heads -1: a pass, as reference does.
             if value >= threshold {
                 flags.push((name.to_string(), value));
             }
         }
     }
-    // A reply that screened nothing fails closed.
-    match scored {
-        0 => Err(unusable("scores none of the screened classes")),
+    // No screened class at all means the reply format changed.
+    match seen {
+        0 => Err(unusable("names none of the screened classes")),
         _ => Ok(flags),
     }
 }

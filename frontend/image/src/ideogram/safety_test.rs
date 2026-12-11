@@ -65,20 +65,22 @@ fn hive_documented_replies_flag() {
     assert_eq!(flags(&legacy, false).unwrap(), ["hate"]);
     let clean = one(json!({"class_name": "hate", "value": 0}));
     assert_eq!(flags(&clean, false).unwrap(), Vec::<String>::new());
+    // Unsupported languages score -1, which passes as in the reference.
+    let unscored = one(json!({"class_name": "hate", "value": -1}));
+    assert_eq!(flags(&unscored, false).unwrap(), Vec::<String>::new());
 }
 
 /// Replies that screen nothing are errors, not passes.
 #[test]
 fn hive_fails_closed() {
     let empty = json!({"output": [{"classes": []}]});
-    let unscored = one(json!({"class_name": "hate", "value": -1}));
     let unknown = one(json!({"class_name": "spam", "value": 3}));
     let nameless = one(json!({"name": "hate", "value": 3}));
     let wordy = one(json!({"class_name": "hate", "value": "3"}));
     for reply in [json!({}), json!({"output": []}), json!({"output": [{}]})] {
         assert!(flags(&reply, false).is_none(), "{reply}");
     }
-    for reply in [empty, unscored, unknown, nameless, wordy] {
+    for reply in [empty, unknown, nameless, wordy] {
         assert!(flags(&reply, false).is_none(), "{reply}");
     }
 }
