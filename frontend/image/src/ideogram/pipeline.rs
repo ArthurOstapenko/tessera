@@ -272,6 +272,7 @@ impl Ideogram46 {
 
         let platform = tessera_engine::sizer::platform(&settings);
         let mut opts = opts;
+        opts.shape = super::fused_knobs(&opts.shape)?;
         if opts.transformer_dtype == "auto" {
             // FP8 checkpoints keep their codes, others take MXFP8.
             opts.transformer_dtype = match platform.mxfp8_tile() {

@@ -58,14 +58,27 @@ fn as_f32(t: &Tensor) -> Vec<f32> {
         .collect()
 }
 
+/// Knobs the Ideogram recipes set, as `kernel:knob`.
+const IDEOGRAM: &str = "cuda_adaln:enable cuda_dual_swiglu_mxfp8:enable cuda_flash_d512:enable \
+    cuda_group_norm:enable cuda_mm_mxfp8_128_multi:fused_readers \
+    cuda_qkv_norm_mrope:enable cuda_swiglu_mxfp8:enable fast_mm_mxfp8_mx8:tile_rereads \
+    near_narrow_cuda:enable";
+
+/// `dev` with every Ideogram knob at `value`.
+fn ideogram(mut dev: Device, value: u8) -> Device {
+    for spot in IDEOGRAM.split_whitespace() {
+        dev.knobs.parse(&format!("{spot}={value}")).unwrap();
+    }
+    dev
+}
+
 fn test_dev(gpu: Option<&Settings>, form: &'static dyn Load) -> Device {
     let pins = Pins::default().activations(form).outputs(form);
-    gpu.map_or_else(
+    let dev = gpu.map_or_else(
         || Device::default().on(Platform::preset("cuda", "sm_121").unwrap()),
         Device::guess,
-    )
-    .pinned(pins)
-    .with_compute(Compute::Bf16)
+    );
+    ideogram(dev.pinned(pins).with_compute(Compute::Bf16), 1)
 }
 
 fn kp(shape: Vec<DimExpr>, dt: DType) -> Port {
@@ -76,6 +89,15 @@ fn kp(shape: Vec<DimExpr>, dt: DType) -> Port {
 }
 
 fn lower_has(g: &Graph, dims: &[(DimName, u64)], dev: &Device, want: &str) -> Plan {
+    // Other models, without the knobs, get no opt-in rule.
+    let plain = lower(g, 0, dims, &ideogram(dev.clone(), 0)).unwrap();
+    let gates = IDEOGRAM
+        .split_whitespace()
+        .filter_map(|s| s.strip_suffix(":enable"));
+    let opted: Vec<_> = (plain.steps.iter())
+        .filter(|s| gates.clone().any(|k| s.rule.starts_with(k)))
+        .collect();
+    assert!(opted.is_empty(), "{want}: opt-in rules ran unasked");
     let plan = lower(g, 0, dims, dev).unwrap();
     let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
     assert!(names.contains(&want), "expected {want}, got {names:?}");
@@ -293,20 +315,10 @@ fn adaln_fused_cuda_parity() {
             pack_tensor(vec![1, 4 * width], &m4, bf16),
         ];
         let got = run_gpu(plan, s, &ins);
-        check_close(
-            &as_f32(&got[0]),
-            want[0].floats().unwrap(),
-            min_cos,
-            max_rel,
-            "adaln out",
-        );
-        check_close(
-            &as_f32(&got[1]),
-            want[1].floats().unwrap(),
-            min_cos,
-            max_rel,
-            "adaln sum",
-        );
+        for (i, tag) in [(0, "adaln out"), (1, "adaln sum")] {
+            let (g, w) = (as_f32(&got[i]), want[i].floats().unwrap());
+            check_close(&g, w, min_cos, max_rel, tag);
+        }
     }
 }
 
@@ -385,20 +397,10 @@ fn qkv_mrope_parity() {
             Tensor::u32(vec![rows, 3], coords),
         ];
         let got = run_gpu(plan, s, &ins);
-        check_close(
-            &as_f32(&got[0]),
-            want[0].floats().unwrap(),
-            min_cos,
-            max_rel,
-            "qkv q",
-        );
-        check_close(
-            &as_f32(&got[1]),
-            want[1].floats().unwrap(),
-            min_cos,
-            max_rel,
-            "qkv k",
-        );
+        for (i, tag) in [(0, "qkv q"), (1, "qkv k")] {
+            let (g, w) = (as_f32(&got[i]), want[i].floats().unwrap());
+            check_close(&g, w, min_cos, max_rel, tag);
+        }
     }
 }
 

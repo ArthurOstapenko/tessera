@@ -491,6 +491,9 @@ fn match_post_add(tree: &Tree, at: T) -> Option<PostAdd> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if !opted_in(tree) {
+        return None;
+    }
     if let Some(pre) = match_pre_norm(tree, at) {
         let len = pre.rows * pre.width;
         let out_bf16 = is_bf16(writable(tree.node(at).form))?;
@@ -606,6 +609,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         len,
     )])
 }
+
+opt_in!("cuda_adaln");
 
 cuda_rule!("cuda_adaln_norm", propose);
 
@@ -934,6 +939,9 @@ fn pick_adaln_mm(tree: &Tree, mat: T) -> Option<AdalnMmSite> {
 }
 
 fn propose_adaln_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if !opted_in(tree) {
+        return None;
+    }
     let (site, epi) = match_mm_site(tree, at, pick_adaln_mm)?;
     let b = &site.b;
     if !pf::epi_supported(tree, at, site.mat, &epi) {
@@ -953,6 +961,9 @@ cuda_rule!("cuda_adaln_mxfp8_mm", propose_adaln_mm);
 
 /// The fused AdaLN quantizer, then the NVFP4 launches of `site`.
 fn adaln_nvfp4(tree: &Tree, at: T, site: Option<tessera_cuda_nvfp4::Site>) -> Option<Vec<Draft>> {
+    if !opted_in(tree) {
+        return None;
+    }
     let s = site?;
     let prep = match_adaln_prep(tree, at, (s.x, s.m, s.k), &s.readers, true)?;
     Some(s.with(prep))

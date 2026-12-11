@@ -38,3 +38,12 @@ fn lru_keeps_budget() {
     fails.set(1);
     assert_eq!(get(dec, 3, 100), (6, 12));
 }
+
+#[test]
+fn user_knobs_win() {
+    let mut user = tessera_engine::Knobs::default();
+    user.set("cuda_group_norm:enable", 0).unwrap();
+    let knobs = crate::ideogram::fused_knobs(&user).unwrap();
+    assert_eq!(knobs.get("cuda_swiglu_mxfp8", "enable"), Some(1));
+    assert_eq!(knobs.get("cuda_group_norm", "enable"), Some(0));
+}

@@ -14,9 +14,11 @@ use tessera_lower::{
 use tessera_mem::form::Form;
 use tessera_mem::nvfp4::NVFP4_MMA;
 
+// Off by default: a recipe turns it on with `enable=1`.
 tessera_lower::knob_table! {
     kernel "cuda_nvfp4_dual" as DualTune;
     search = 0, knob 0..=1;
+    enable = 0, knob 0..=1;
 }
 
 /// f32 elements of `w2` tiles, one exponent per 64 columns.
@@ -188,6 +190,9 @@ fn gate_up(tree: &Tree, w2: &MatmulBase, mat: T) -> Option<[(T, MatmulBase); 2]>
 
 /// A SwiGLU MLP into `w2`: dual GEMM, fix-up, then `w2`.
 pub fn dual_site(tree: &Tree, at: T) -> Option<Site> {
+    if DualTune::of(&tree.knobs).enable() == 0 {
+        return None;
+    }
     let w2 = nvfp4(tree, at)?;
     let [(gate, g), (up, u)] = gate_up(tree, &w2, at)?;
     let nf = w2.k;

@@ -181,6 +181,9 @@ fn pick_site(tree: &Tree, mat: T) -> Option<SwigluSite> {
 }
 
 fn propose(tree: &Tree, at: T, big: bool) -> Option<Vec<Draft>> {
+    if !opted_in(tree) {
+        return None;
+    }
     let (site, epi) = match_mm_site(tree, at, pick_site)?;
     let b = &site.b;
     if b.n < if big { 256 } else { 16 } || !pf::epi_supported(tree, at, site.mat, &epi) {
@@ -264,6 +267,8 @@ fn propose_128(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 fn propose_256(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     propose(tree, at, true)
 }
+
+opt_in!("cuda_swiglu_mxfp8");
 
 cuda_rule!("cuda_swiglu_mxfp8_128", propose_128);
 cuda_rule!("cuda_swiglu_mxfp8_256", propose_256);

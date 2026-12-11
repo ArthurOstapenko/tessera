@@ -115,13 +115,14 @@ fn near_narrow_parity() {
             if bf16 {
                 pins = pins.pin("w", BF16_FORM).pin("b", BF16_FORM);
             }
-            let dev = gpu
+            let mut dev = gpu
                 .as_ref()
                 .map_or_else(
                     || Device::default().on(Platform::preset("cuda", "sm_121").unwrap()),
                     Device::guess,
                 )
                 .pinned(pins);
+            dev.knobs.parse("near_narrow_cuda:enable=1").unwrap();
             let g = near_conv_graph(pixels as u64, cin as u64, cout as u64, dt);
             let plan = lower(&g, 0, &[(Seqs, 1)], &dev).unwrap();
             assert!(

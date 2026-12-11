@@ -299,6 +299,9 @@ fn find_sibling_q(tree: &Tree, at: T, k: &MropeHead) -> Option<(T, MropeHead)> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if !opted_in(tree) {
+        return None;
+    }
     let cur = match_mrope_head(tree, at)?;
     let len = cur.positions * cur.heads * cur.width;
     let mut drafts = Vec::with_capacity(2);
@@ -353,5 +356,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     drafts.push(Draft::new(single, [cur.src, cur.weight, cur.coords], len).choice(1));
     Some(drafts)
 }
+
+opt_in!("cuda_qkv_norm_mrope");
 
 cuda_rule!("cuda_qkv_norm_mrope", propose);

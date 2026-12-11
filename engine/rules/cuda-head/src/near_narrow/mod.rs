@@ -187,6 +187,9 @@ fn peel_bias(tree: &Tree, at: T) -> (T, Option<T>) {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if !opted_in(tree) {
+        return None;
+    }
     let (mat, bias) = peel_bias(tree, at);
     let mnode = tree.node(mat);
     if mnode.term != Term::Op(Op::Matmul) || mnode.args.len() != 2 {
@@ -257,5 +260,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     Some(vec![Draft::new(kernel, reads, len)])
 }
+
+opt_in!("near_narrow_cuda");
 
 cuda_rule!("near_narrow_cuda", propose);

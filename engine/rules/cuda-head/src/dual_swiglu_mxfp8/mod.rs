@@ -216,6 +216,9 @@ fn pick_site(tree: &Tree, mat: T) -> Option<DualSite> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if !opted_in(tree) {
+        return None;
+    }
     let (site, epi) = match_mm_site(tree, at, pick_site)?;
     let b = &site.w2;
     if b.n < 16 || !pf::epi_supported(tree, at, site.mat, &epi) {
@@ -261,5 +264,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     crate::push_mxfp8_mm_drafts(tree, &mut drafts, 1, b, &epi, &knobs)?;
     Some(drafts)
 }
+
+opt_in!("cuda_dual_swiglu_mxfp8");
 
 cuda_rule!("cuda_dual_swiglu_mxfp8", propose);

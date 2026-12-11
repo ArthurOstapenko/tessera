@@ -4,7 +4,7 @@ use tessera_cuda_nvfp4 as _;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::{Act, Bf16, DType, Dim, DimName::Rows, E4M3, Graph, TensorType as TT};
 use tessera_interp::Tensor;
-use tessera_lower::{Device, Pins, Platform, form, form::BF16_FORM as BF16, lower};
+use tessera_lower::{Device, Pins, Plan, Platform, form, form::BF16_FORM as BF16, lower};
 use tessera_mem::form::Form;
 use tessera_mem::nvfp4::{NVFP4_MMA, e2m1, e2m1_value, fit_block};
 use tessera_rules as _;
@@ -92,6 +92,13 @@ fn graph(k: usize, n: usize, ffn: Option<usize>, mode: u8) -> Graph {
     m.finish([(Role::Logits, &y)])
 }
 
+/// `dev` with the opt-in NVFP4 and AdaLN rules on.
+fn opted(mut dev: Device) -> Device {
+    let on = ["cuda_adaln", "cuda_nvfp4_dual", "cuda_nvfp4_mm"].map(|k| format!("{k}:enable=1"));
+    on.iter().for_each(|kv| dev.knobs.parse(kv).unwrap());
+    dev
+}
+
 #[test]
 fn nvfp4_mm_cuda() {
     let pins = Pins::all(form::named("nvfp4_mma").unwrap());
@@ -105,7 +112,10 @@ fn nvfp4_mm_cuda() {
     for (arch, on) in [("sm_121", true), ("sm_89", false)] {
         let d = Device::default().on(Platform::preset("cuda", arch).unwrap());
         let d = d.pinned(pins.clone().activations(BF16));
-        let steps = lower(&g, 0, &[(Rows, 300)], &d).map(|p| p.steps);
+        let opt_in = |p: Plan| p.steps.iter().any(|s| s.rule.contains("nvfp4"));
+        let ran = lower(&g, 0, &[(Rows, 300)], &d).is_ok_and(opt_in);
+        assert!(!ran, "{arch}: NVFP4 rules ran without their knobs");
+        let steps = lower(&g, 0, &[(Rows, 300)], &opted(d)).map(|p| p.steps);
         let names: Vec<_> = steps.iter().flatten().map(|s| s.kernel.name()).collect();
         assert_eq!(names == want, on, "{arch}: {names:?}");
     }
@@ -171,7 +181,7 @@ fn nvfp4_mm_cuda() {
             &graph(k, n, ffn, mode),
             0,
             &[(Rows, m as u64)],
-            &Device::guess(&s).pinned(p),
+            &opted(Device::guess(&s).pinned(p)),
         )
         .unwrap();
         let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();

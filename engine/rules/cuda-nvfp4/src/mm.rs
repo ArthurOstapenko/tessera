@@ -26,10 +26,12 @@ tessera_device::device_module!(
     pub(crate) mm_text_with = Cuda("nvfp4_mm.kernel", SRC, crate::NV4_UTIL)
 );
 
+// Off by default: a recipe turns it on with `enable=1`.
 tessera_lower::knob_table! {
     kernel "cuda_nvfp4_mm" as MmTune;
     stages = 3, knob 2..=3;
     group = 8, knob 1..=64;
+    enable = 0, knob 0..=1;
 }
 
 /// Pipeline stages, and column tiles per swizzle group.
@@ -173,6 +175,9 @@ pub(crate) fn fits(m: usize, n: usize, k: usize) -> bool {
 
 /// The plain NVFP4 matmul at `at`.
 pub fn plain_site(tree: &Tree, at: T) -> Option<Site> {
+    if MmTune::of(&tree.knobs).enable() == 0 {
+        return None;
+    }
     let b = check_mm_base_with(tree, at, true, false)?.ok()?;
     if b.form.name() != NVFP4_MMA.name() || !fits(b.m, b.n, b.k) {
         return None;

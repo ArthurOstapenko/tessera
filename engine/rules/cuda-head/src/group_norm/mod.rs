@@ -285,9 +285,11 @@ fn coef_load(k: &GroupNormCoef, _: usize) -> Option<Load> {
     })
 }
 
+// Off by default: a recipe turns it on with `enable=1`.
 tessera_lower::knob_table! {
     kernel "cuda_group_norm" as GnTune;
     unroll = 4, knob 1..=8;
+    enable = 0, knob 0..=1;
 }
 
 /// Streams `act(x * scale + shift)` over BF16 rows from coefficient rows.
@@ -537,6 +539,9 @@ fn gn_site(tree: &Tree, at: T) -> Option<GnSite> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if GnTune::of(&tree.knobs).enable() == 0 {
+        return None;
+    }
     let s = gn_site(tree, at)?;
     let len = s.seqs * s.pixels * s.width;
     let vecs = s.width / 8;

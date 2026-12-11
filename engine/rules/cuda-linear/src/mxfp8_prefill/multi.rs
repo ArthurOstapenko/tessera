@@ -13,6 +13,12 @@ use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree, load_key,
 };
 
+// Off by default: group siblings whose BF16 outputs feed fusions.
+tessera_registry::knob_table! {
+    kernel "cuda_mm_mxfp8_128_multi" as MultiTune;
+    fused_readers = 0, knob 0..=1;
+}
+
 /// Sibling MXFP8 prefill projections on one 128x128 grid.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -219,7 +225,8 @@ fn propose_128_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if tree.compute_at(at) != Compute::Bf16 {
         return None;
     }
-    let (first, group, y_bf16) = find_mxfp8_siblings_with(tree, at, 16, 32, true)?;
+    let fused = MultiTune::of(&tree.knobs).fused_readers() == 1;
+    let (first, group, y_bf16) = find_mxfp8_siblings_with(tree, at, 16, 32, fused)?;
     let tune = prefill_knobs(tree, first.m);
     if first.form.name() != "mxfp8" || first.m < tune.min_rows_128 {
         return None;

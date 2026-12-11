@@ -68,6 +68,13 @@ fn row_scaled_mlp_parity() {
         let gb10 = || Device::default().on(Platform::preset("cuda", "sm_121").unwrap());
         let dev = gpu.as_ref().map_or_else(gb10, Device::guess);
         let mut dev = dev.pinned(pins).with_compute(Compute::Bf16);
+        // The Ideogram recipes turn these on.
+        for kv in [
+            "cuda_dual_swiglu_mxfp8:enable",
+            "cuda_mm_mxfp8_128_multi:fused_readers",
+        ] {
+            dev.knobs.parse(&format!("{kv}=1")).unwrap();
+        }
         if dev.platform.mxfp8_tile().is_none() {
             eprintln!("skip: the device has no MXFP8 tiles");
             return;

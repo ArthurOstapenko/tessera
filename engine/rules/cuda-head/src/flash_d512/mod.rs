@@ -16,9 +16,11 @@ const ROW: usize = 512 + 8;
 const THREADS: usize = 256;
 const WARPS: usize = THREADS / 32;
 
+// Off by default: a recipe turns it on with `enable=1`.
 tessera_lower::knob_table! {
     kernel "cuda_flash_d512" as D512Tune;
     key_tiles = 2, knob 1..=2;
+    enable = 0, knob 0..=1;
 }
 
 tessera_device::device_module!(
@@ -142,6 +144,9 @@ fn d512_load(k: &FlashD512, len: usize) -> Option<Load> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if D512Tune::of(&tree.knobs).enable() == 0 {
+        return None;
+    }
     let site: sites::Attend = tree.site(at)?;
     if site.packed.is_some() || site.rows.is_some() {
         return None;

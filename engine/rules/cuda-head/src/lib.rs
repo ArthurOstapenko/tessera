@@ -1,5 +1,20 @@
 //! CUDA LM head picks, screened by an INT4 copy.
 
+/// An off-by-default rule: `<kernel>:enable=1` turns it on.
+macro_rules! opt_in {
+    ($kernel:literal) => {
+        tessera_registry::knob_table! {
+            kernel $kernel as OptIn;
+            enable = 0, knob 0..=1;
+        }
+
+        /// Whether the recipe turned this rule on.
+        fn opted_in(tree: &tessera_lower::Tree) -> bool {
+            OptIn::of(&tree.knobs).enable() == 1
+        }
+    };
+}
+
 mod adaln_norm;
 mod dual_swiglu_mxfp8;
 mod dualhead;
