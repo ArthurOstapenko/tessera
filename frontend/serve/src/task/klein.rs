@@ -114,6 +114,7 @@ fn open_ideogram(load: &Load, settings: Settings) -> Result<(), String> {
     opts.magic_prefix_cache = load.on("--magic-prompt-prefix-cache");
     opts.fp8_attention = load.on("--fp8-attention");
     opts.shape = o.knobs();
+    opts.warm = o.warm && !tessera_engine::check::active();
     if load.on("--no-snapback") {
         opts.snapback = false;
     }

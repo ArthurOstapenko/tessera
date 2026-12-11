@@ -35,6 +35,8 @@ use tessera_tasks::vision::RgbImage;
 use tessera_tasks::{Error, Worker};
 use tessera_tokenize::hf::Hf;
 
+mod warm;
+
 type RefEncoded = (Vec<f32>, Vec<(usize, usize)>);
 
 pub use crate::ideogram::magic::mode::MagicMode;
@@ -65,6 +67,8 @@ pub struct IdeogramOptions {
     pub script: Option<PathBuf>,
     /// Kernel knobs from `--shape` for every Ideogram engine.
     pub shape: Knobs,
+    /// Runs one default-size step at load, for servers.
+    pub warm: bool,
 }
 
 impl Default for IdeogramOptions {
@@ -90,6 +94,7 @@ impl Default for IdeogramOptions {
             loras: Vec::new(),
             script: None,
             shape: Knobs::default(),
+            warm: false,
         }
     }
 }
@@ -772,7 +777,10 @@ pub fn spawn(
 ) -> Result<Ideogram46Worker, Error> {
     opts.hive.warn_missing(&progress);
     let worker = Worker::spawn(move || {
-        let pipe = Ideogram46::open(dir, settings, overrides, opts, &progress)?;
+        let mut pipe = Ideogram46::open(dir, settings, overrides, opts, &progress)?;
+        if pipe.opts.warm {
+            pipe.warm()?;
+        }
         progress.note("ideogram-4.6 loaded");
         Ok(pipe)
     })?;

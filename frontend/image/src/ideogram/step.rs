@@ -72,29 +72,15 @@ pub(super) fn compute_adaln_mods(
         }
         let res = adaln_m.run(&[Tensor::f32(vec![n, hidden], t_sin)])?;
         let final_mod = res[layers].floats()?;
+        let vals = (res[..layers].iter().map(Tensor::floats)).collect::<Result<Vec<_>, _>>()?;
         let mut bufs: Vec<Vec<f32>> = (0..n).map(|_| vec![0.0f32; all_mod]).collect();
-        for (l, layer_out) in res[..layers].iter().enumerate() {
-            let vals = layer_out.floats()?;
-            let dst_base = l * 4 * hidden;
+        // One thread per step. Values match the serial loop.
+        std::thread::scope(|scope| {
             for (s, buf) in bufs.iter_mut().enumerate() {
-                let src = &vals[s * 4 * hidden..(s + 1) * 4 * hidden];
-                buf[dst_base..dst_base + hidden].copy_from_slice(&src[..hidden]);
-                for (d, &v) in buf[dst_base + hidden..dst_base + 2 * hidden]
-                    .iter_mut()
-                    .zip(&src[hidden..2 * hidden])
-                {
-                    *d = v.tanh();
-                }
-                buf[dst_base + 2 * hidden..dst_base + 3 * hidden]
-                    .copy_from_slice(&src[2 * hidden..3 * hidden]);
-                for (d, &v) in buf[dst_base + 3 * hidden..dst_base + 4 * hidden]
-                    .iter_mut()
-                    .zip(&src[3 * hidden..4 * hidden])
-                {
-                    *d = v.tanh();
-                }
+                let vals = &vals;
+                scope.spawn(move || repack_step(buf, vals, s, hidden));
             }
-        }
+        });
         let f_base = layers * 4 * hidden;
         for (s, mut buf) in bufs.into_iter().enumerate() {
             buf[f_base..f_base + hidden].copy_from_slice(&final_mod[s * hidden..(s + 1) * hidden]);
@@ -102,6 +88,18 @@ pub(super) fn compute_adaln_mods(
         }
     }
     Ok(out)
+}
+
+/// Step `s` of every layer's modulations, with `tanh` gates.
+fn repack_step(buf: &mut [f32], vals: &[&[f32]], s: usize, hidden: usize) {
+    for (l, vals) in vals.iter().enumerate() {
+        let src = &vals[s * 4 * hidden..(s + 1) * 4 * hidden];
+        let dst = &mut buf[l * 4 * hidden..(l + 1) * 4 * hidden];
+        for (i, (d, &v)) in dst.iter_mut().zip(src).enumerate() {
+            // Gates are the second and fourth quarters.
+            *d = if (i / hidden) % 2 == 1 { v.tanh() } else { v };
+        }
+    }
 }
 
 /// Packs 3D MRoPE positions and packed-attention bounds for one step.
