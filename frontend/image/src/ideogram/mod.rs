@@ -60,6 +60,11 @@ pub(crate) fn fused_knobs(user: &Knobs) -> Result<Knobs, String> {
 /// Early and late step plan knobs, `user`'s on top.
 pub(crate) fn step_knobs(user: &Knobs, fp8: bool) -> Result<(Knobs, Knobs), String> {
     let mut early = Knobs::default();
+    if !fp8 {
+        for field in ["full_tiles", "xpre"] {
+            early.set(&format!("flash_packed_cuda:{field},chip=sm_121"), 1)?;
+        }
+    }
     // Both attentions write BF16: `o` may take the ws GEMM.
     early.set("cuda_mm_mxfp8_ws:attn_out", 1)?;
     for name in ["group_square", "group_dual"] {

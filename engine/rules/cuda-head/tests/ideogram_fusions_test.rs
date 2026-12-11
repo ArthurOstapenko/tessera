@@ -551,12 +551,8 @@ fn packed_fp8_parity() {
         if !mx_tiles(&dev) {
             return;
         }
-        let plan = lower_has(
-            &mk_graph(dt, false),
-            &[(Rows, rows as u64)],
-            &dev,
-            "flash_packed_d256_fp8",
-        );
+        let name = "flash_packed_d256_fp8";
+        let plan = lower_has(&mk_graph(dt, false), &[(Rows, rows as u64)], &dev, name);
         let Some(s) = &gpu else { continue };
         let mut rng = Rng(0xF825_6001);
         let len = rows * heads * hd;
@@ -915,10 +911,8 @@ fn qkv_mrope_fp8_parity() {
             .mrope(&coords, 5_000_000.0, [88, 20, 20], true);
         let v = qkv.slice(1, (2 * h) as u64, h as u64).reshape(sh);
         let o = m.attend_packed(false, 1.0 / (hd as f32).sqrt(), [&q, &k, &v], &bounds);
-        let out = match wo {
-            Some(wo) => o.reshape(vec![Rows.into(), (h as u64).into()]).matmul(&wo),
-            None => o,
-        };
+        let project = |wo| o.reshape(vec![Rows.into(), (h as u64).into()]).matmul(&wo);
+        let out = wo.map(project).unwrap_or(o);
         m.finish([(Role::Logits, &out)])
     };
     let coords: Vec<u32> = (0..rows as u32)
@@ -963,12 +957,8 @@ fn qkv_mrope_fp8_parity() {
         if !mx_tiles(&dev) {
             return;
         }
-        let plan = lower_has(
-            &mk_graph(dt, false),
-            &at,
-            &dev,
-            "flash_packed_d256_fp8_qkv_prep",
-        );
+        let name = "flash_packed_d256_fp8_qkv_prep";
+        let plan = lower_has(&mk_graph(dt, false), &at, &dev, name);
         let Some(s) = &gpu else { continue };
         let want = interp_run(&mk_graph(DType::F32, false), &[], 0, &f_ins).unwrap();
         let got = run_gpu(plan, s, &mk_ins(bf16));
@@ -985,13 +975,19 @@ fn qkv_mrope_fp8_parity() {
         return;
     };
     let ws_o = ws_dev(dev_o.clone(), "cuda_mm_mxfp8_ws_o", 8192);
+    let mut packed = ws_dev(dev_o.clone(), "flash_packed_cuda_o", 8192);
+    for knob in ["wide_rows", "xpre", "full_tiles"] {
+        let key = format!("flash_packed_cuda:{knob}");
+        packed.knobs.set(&key, 1).unwrap();
+    }
     for (dev, want) in [
+        (packed, "flash_packed_cuda_xpre"),
         (ws_o, "cuda_mm_mxfp8_ws"),
         (fp8_on(dev_o), "flash_packed_d256_fp8_xpre"),
     ] {
         let plan = lower_has(&mk_graph(DType::Bf16, true), &at, &dev, want);
         assert_eq!(has(&plan, "cuda_mm_mxfp8_prep"), want == "cuda_mm_mxfp8_ws");
-        let Some(s) = &gpu else { return };
+        let Some(s) = &gpu else { continue };
         let wo = [mx_ref(mx8, &[n_out, h], &wov)];
         let want_o = interp_run(&mk_graph(DType::F32, true), &wo, 0, &f_ins).unwrap();
         let got = run_mx8(plan, s, mx8, &[&wov], &mk_ins(true));

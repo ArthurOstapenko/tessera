@@ -2,6 +2,7 @@
 
 #include <tessera/1/core>
 #include <tessera/1/mma>
+#include "attn_xpre.cuh"
 
 using namespace tessera;
 #if defined(TESSERA_CUDA)
@@ -56,17 +57,6 @@ TESSERA_FN void d512_store_pair(D512Out* p, float a, float b) {
 #endif
 }
 
-TESSERA_FN void d512_cp16(void* dst, const void* src, u32 bytes) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    u32 a = u32(__cvta_generic_to_shared(dst));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(a), "l"(src), "r"(bytes)
-                 : "memory");
-#else
-    *reinterpret_cast<uint4*>(dst) =
-        bytes ? *reinterpret_cast<const uint4*>(src) : make_uint4(0u, 0u, 0u, 0u);
-#endif
-}
-
 TESSERA_FN void d512_cp_commit() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.commit_group;\n" ::: "memory");
@@ -101,7 +91,7 @@ TESSERA_FN void d512_issue_kv(
         u32 col = (idx & 63u) << 3u;
         u32 kr = k0 + r;
         const u16* gp = src + (u64(kr < k_len ? kr : 0u) * kv_heads + hkv) * D512_HD + col;
-        d512_cp16(&dst[r][col], gp, (kr < k_len) ? 16u : 0u);
+        attn_cp16(&dst[r][col], gp, (kr < k_len) ? 16u : 0u);
     }
     d512_cp_commit();
 }

@@ -138,103 +138,70 @@ TESSERA_FN float ad_load_rsqrt(
     return ad_block_rsqrt(ss, width, eps, warp, lane, sm_red, sm_inv);
 }
 
+// Pre-norm scales the normalized input. Post-norm adds the residual.
+template <bool POST>
+TESSERA_FN void ad_modulate(const void* x, const void* src, const void* weight,
+                            const void* mod, void* out, u32 rows, u32 width,
+                            u32 off4, float eps, u32 flags) {
+    TESSERA_PDL();
+    u32 row = blockIdx.x;
+    if (row >= rows) return;
+    u32 tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5u, vecs = width >> 2u;
+    u64 row_vec = u64(row) * u64(vecs);
+    bool bf16 = ad_has(flags, POST ? AD_B_BF16 : AD_X_BF16);
+    bool w_bf16 = ad_has(flags, POST ? AD_WPOST_BF16 : AD_WPRE_BF16);
+    bool m_bf16 = ad_has(flags, POST ? AD_G_BF16 : AD_S_BF16);
+    bool tanh = ad_has(flags, POST ? AD_GATE_TANH : AD_SCALE_TANH);
+
+    float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 c0 = z, c1 = z, c2 = z, c3 = z, c4 = z;
+    __shared__ float sm_red[AD_WARPS];
+    __shared__ float sm_inv;
+    float inv = ad_load_rsqrt(
+        src, row_vec, vecs, width, eps, bf16, tid, warp, lane, sm_red, &sm_inv, c0, c1, c2, c3, c4);
+
+    u32 slot = 0u;
+    for (u32 v = tid; v < vecs; v += AD_THREADS) {
+        float4 val;
+        u64 at = row_vec + u64(v);
+        if (!ad_get(slot++, val, c0, c1, c2, c3, c4)) {
+            val = ad_ld4(src, at, bf16);
+        }
+        float4 w = ad_ld4(weight, u64(v), w_bf16);
+        float4 m = ad_tanh4(ad_ld4(mod, u64(off4 + v), m_bf16), tanh);
+        float4 n = make_float4(val.x * inv * w.x, val.y * inv * w.y, val.z * inv * w.z, val.w * inv * w.w);
+        float4 residual = POST ? ad_ld4(x, at, ad_has(flags, AD_X_BF16)) : n;
+        float4 y = make_float4(
+            fmaf(n.x, m.x, residual.x), fmaf(n.y, m.y, residual.y),
+            fmaf(n.z, m.z, residual.z), fmaf(n.w, m.w, residual.w));
+        ad_st4(out, at, y, ad_has(flags, AD_OUT_BF16));
+    }
+}
+
 }  // namespace
 
-// Pre-norm modulation: out = rms_norm(x, w_pre, eps) * (1 + scale).
 extern "C" __global__ __launch_bounds__(AD_THREADS, AD_MIN_BLK) void cuda_adaln_pre_k(
-    const void* __restrict__ x,
-    const void* __restrict__ w_pre,
-    const void* __restrict__ scale,
-    void* __restrict__ out,
-    u32 rows, u32 width, u32 scale_off4, float eps, u32 flags) {
-    TESSERA_PDL();
-    u32 row = blockIdx.x;
-    if (row >= rows) return;
-    u32 tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5u, vecs = width >> 2u;
-    u64 row_vec = u64(row) * u64(vecs);
-    bool x_bf16 = ad_has(flags, AD_X_BF16), w_bf16 = ad_has(flags, AD_WPRE_BF16);
-    bool s_bf16 = ad_has(flags, AD_S_BF16), out_bf16 = ad_has(flags, AD_OUT_BF16);
-    bool s_tanh = ad_has(flags, AD_SCALE_TANH);
-
-    float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float4 c0 = z, c1 = z, c2 = z, c3 = z, c4 = z;
-    __shared__ float sm_red[AD_WARPS];
-    __shared__ float sm_inv;
-    float inv = ad_load_rsqrt(
-        x, row_vec, vecs, width, eps, x_bf16, tid, warp, lane, sm_red, &sm_inv, c0, c1, c2, c3, c4);
-
-    u32 slot = 0u;
-    for (u32 v = tid; v < vecs; v += AD_THREADS) {
-        float4 xv;
-        if (!ad_get(slot++, xv, c0, c1, c2, c3, c4)) {
-            xv = ad_ld4(x, row_vec + u64(v), x_bf16);
-        }
-        float4 wv = ad_ld4(w_pre, u64(v), w_bf16);
-        float4 sv = ad_tanh4(ad_ld4(scale, u64(scale_off4 + v), s_bf16), s_tanh);
-        float4 n = make_float4(xv.x * inv * wv.x, xv.y * inv * wv.y, xv.z * inv * wv.z, xv.w * inv * wv.w);
-        float4 y = make_float4(
-            fmaf(n.x, sv.x, n.x),
-            fmaf(n.y, sv.y, n.y),
-            fmaf(n.z, sv.z, n.z),
-            fmaf(n.w, sv.w, n.w));
-        ad_st4(out, row_vec + u64(v), y, out_bf16);
-    }
+    const void* __restrict__ x, const void* __restrict__ w_pre, const void* __restrict__ scale,
+    void* __restrict__ out, u32 rows, u32 width, u32 scale_off4, float eps, u32 flags) {
+    ad_modulate<false>(nullptr, x, w_pre, scale, out, rows, width, scale_off4, eps, flags);
 }
 
-// Post-norm gated residual: out = x + rms_norm(branch, w_post, eps) * gate.
 extern "C" __global__ __launch_bounds__(AD_THREADS, AD_MIN_BLK) void cuda_adaln_post_k(
-    const void* __restrict__ x,
-    const void* __restrict__ branch,
-    const void* __restrict__ w_post,
-    const void* __restrict__ gate,
-    void* __restrict__ out,
-    u32 rows, u32 width, u32 gate_off4, float eps, u32 flags) {
-    TESSERA_PDL();
-    u32 row = blockIdx.x;
-    if (row >= rows) return;
-    u32 tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5u, vecs = width >> 2u;
-    u64 row_vec = u64(row) * u64(vecs);
-    bool x_bf16 = ad_has(flags, AD_X_BF16), b_bf16 = ad_has(flags, AD_B_BF16);
-    bool w_bf16 = ad_has(flags, AD_WPOST_BF16), g_bf16 = ad_has(flags, AD_G_BF16);
-    bool out_bf16 = ad_has(flags, AD_OUT_BF16), g_tanh = ad_has(flags, AD_GATE_TANH);
-
-    float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float4 c0 = z, c1 = z, c2 = z, c3 = z, c4 = z;
-    __shared__ float sm_red[AD_WARPS];
-    __shared__ float sm_inv;
-    float inv = ad_load_rsqrt(
-        branch, row_vec, vecs, width, eps, b_bf16, tid, warp, lane, sm_red, &sm_inv,
-        c0, c1, c2, c3, c4);
-
-    u32 slot = 0u;
-    for (u32 v = tid; v < vecs; v += AD_THREADS) {
-        float4 bv;
-        if (!ad_get(slot++, bv, c0, c1, c2, c3, c4)) {
-            bv = ad_ld4(branch, row_vec + u64(v), b_bf16);
-        }
-        float4 xv = ad_ld4(x, row_vec + u64(v), x_bf16);
-        float4 wv = ad_ld4(w_post, u64(v), w_bf16);
-        float4 gv = ad_tanh4(ad_ld4(gate, u64(gate_off4 + v), g_bf16), g_tanh);
-        float4 y = make_float4(
-            fmaf(bv.x * inv * wv.x, gv.x, xv.x),
-            fmaf(bv.y * inv * wv.y, gv.y, xv.y),
-            fmaf(bv.z * inv * wv.z, gv.z, xv.z),
-            fmaf(bv.w * inv * wv.w, gv.w, xv.w));
-        ad_st4(out, row_vec + u64(v), y, out_bf16);
-    }
+    const void* __restrict__ x, const void* __restrict__ branch, const void* __restrict__ w_post,
+    const void* __restrict__ gate, void* __restrict__ out, u32 rows, u32 width, u32 gate_off4,
+    float eps, u32 flags) {
+    ad_modulate<true>(x, branch, w_post, gate, out, rows, width, gate_off4, eps, flags);
 }
 
-// Fused post-norm residual plus next pre-norm modulation in one pass.
+#define AD_FUSED_ARGS(V, O, RESULT, G_OFF, S_OFF)                                               \
+    const V* __restrict__ x, const V* __restrict__ branch, const V* __restrict__ w_post,           \
+        const void* __restrict__ gate, const V* __restrict__ w_pre, const void* __restrict__ scale, \
+        O* __restrict__ RESULT, V* __restrict__ sum_out, u32 rows, u32 width, u32 G_OFF, u32 S_OFF, \
+        float eps_post, float eps_pre, u32 flags
+
+// Fused post-norm residual and next pre-norm modulation.
 extern "C" __global__ __launch_bounds__(AD_THREADS, AD_MIN_BLK) void cuda_adaln_fused_k(
-    const void* __restrict__ x,
-    const void* __restrict__ branch,
-    const void* __restrict__ w_post,
-    const void* __restrict__ gate,
-    const void* __restrict__ w_pre,
-    const void* __restrict__ scale,
-    void* __restrict__ out,
-    void* __restrict__ sum_out,
-    u32 rows, u32 width, u32 gate_off4, u32 scale_off4, float eps_post, float eps_pre, u32 flags) {
+    AD_FUSED_ARGS(void, void, out, gate_off4, scale_off4)) {
     TESSERA_PDL();
     u32 row = blockIdx.x;
     if (row >= rows) return;
@@ -346,15 +313,7 @@ TESSERA_FN void ad_st_cs_u4(uint4* p, uint4 v) {
 
 // Fast 16-byte vectorized all-BF16 fused AdaLN kernel.
 extern "C" __global__ __launch_bounds__(AD_THREADS, AD_MIN_BLK) void cuda_adaln_fused_bf16_k(
-    const uint4* __restrict__ x,
-    const uint4* __restrict__ branch,
-    const uint4* __restrict__ w_post,
-    const void* __restrict__ gate,
-    const uint4* __restrict__ w_pre,
-    const void* __restrict__ scale,
-    uint4* __restrict__ out,
-    uint4* __restrict__ sum_out,
-    u32 rows, u32 width, u32 gate_off8, u32 scale_off8, float eps_post, float eps_pre, u32 flags) {
+    AD_FUSED_ARGS(uint4, uint4, out, gate_off8, scale_off8)) {
     TESSERA_PDL();
     u32 row = blockIdx.x;
     if (row >= rows) return;
@@ -609,16 +568,17 @@ TESSERA_FN void ad_prep_y(const AdIn& in, const AdRow& r, u32 slot, u32 v, u32 r
 }  // namespace
 #endif  // __CUDA_ARCH__ >= 1200
 
-#define AD_PREP_PARAMS                                                                          \
-    const uint4 *__restrict__ x, const uint4 *__restrict__ branch, const uint4 *__restrict__ w_post, \
-        const void *__restrict__ gate, const uint4 *__restrict__ w_pre, const void *__restrict__ scale, \
-        float *__restrict__ out_q, uint4 *__restrict__ sum_out, u32 rows, u32 width, u32 gate_off8,   \
-        u32 scale_off8, float eps_post, float eps_pre, u32 flags
+#define AD_PREP_PARAMS AD_FUSED_ARGS(uint4, float, out_q, gate_off8, scale_off8)
 
 // Fused AdaLN directly into Blackwell TMA MXFP8 `xpre`.
 extern "C" __global__ __launch_bounds__(AD_THREADS, AD_PREP_BLK) void cuda_adaln_mxfp8_prep_k(AD_PREP_PARAMS) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     TESSERA_PDL();
+#ifdef AD_PREP_WIDTH
+    width = AD_PREP_WIDTH;
+    flags = AD_PREP_FLAGS;
+    static_assert(AD_PREP_WIDTH % (32u * 16u) == 0u, "complete warps");
+#endif
     u32 m_pad = (rows + 127u) & ~127u;
     u32 row = blockIdx.x;
     if (row >= m_pad) return;
@@ -648,11 +608,18 @@ extern "C" __global__ __launch_bounds__(AD_THREADS, AD_PREP_BLK) void cuda_adaln
     }
     AdIn in = {x, branch, w_post, gate, w_pre, scale, sum_out, width, gate_off8, scale_off8, flags, eps_post, eps_pre};
     AdRow r = ad_prep_row(in, row);
-    // Converged loop keeps warp shuffles active across all lanes.
     u32 slot = 0u;
+#ifdef AD_PREP_WIDTH
+#pragma unroll
+#endif
     for (u32 base = 0u; base < vecs16; base += AD_THREADS) {
         u32 v = base + tid;
+#ifdef AD_PREP_WIDTH
+        if (v >= vecs16) break;
+        constexpr bool active = true;
+#else
         bool active = v < vecs16;
+#endif
         float4 y[4] = {};
         u32 uam = 0u;
         if (active) {

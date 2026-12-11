@@ -31,6 +31,8 @@ mod swiglu_mxfp8;
 mod trellis_multi;
 mod ws_mm;
 
+pub const ATTN_XPRE: (&str, &str) = ("attn_xpre.cuh", include_str!("attn_xpre.cuh"));
+
 pub use dualhead::SCREEN_KERNEL;
 pub use packed_d256_fp8::{QkvRope, match_qkv_rope, xpre_o_drafts};
 pub use qkv_norm_rope::MropeHead;
@@ -69,10 +71,11 @@ pub(crate) fn push_mxfp8_mm_drafts(
     let tile = tessera_linear::io::tile_weight(b.form);
     let ks = if tile { 1 } else { ks };
     pf::check_bounds(b.m, b.n, b.k, ks)?;
+    let fused = if ks == 1 { *epi } else { Epi::default() };
     let reads = [Read::Draft(x_draft), Read::Node(b.w)]
         .into_iter()
-        .chain(epi.other.map(Read::Node))
-        .chain(epi.bias2.map(Read::Node));
+        .chain(fused.other.map(Read::Node))
+        .chain(fused.bias2.map(Read::Node));
     if let Some(cfg) = ws_mm::pick(tree, b.m, b.n, b.k, b.form, false).filter(|_| ks == 1) {
         let mm = ws_mm::CudaWsMm {
             m: b.m,
@@ -91,16 +94,16 @@ pub(crate) fn push_mxfp8_mm_drafts(
         return None;
     }
     let strip = [knobs.min_rows_128.max(256), (b.k / 512).min(8).max(ks)];
-    let mk_mm = |ks, e: Option<&Epi>| pf::CudaMxfp8Mm {
+    let kernel = pf::CudaMxfp8Mm {
         big: false,
         m: b.m,
         n: b.n,
         k: b.k,
         ks,
         strip,
-        mode: e.map_or(0, |x| x.mode),
-        y_bf16: e.is_some_and(|x| x.y_bf16),
-        o_bf16: e.is_some_and(|x| x.o_bf16),
+        mode: fused.mode,
+        y_bf16: fused.y_bf16,
+        o_bf16: fused.o_bf16,
         w_f32: false,
         inline_x: false,
         x_bf16: false,
@@ -108,13 +111,9 @@ pub(crate) fn push_mxfp8_mm_drafts(
         form: b.form,
         min_blocks: knobs.mm_blk,
     };
+    drafts.push(Draft::new(kernel, reads, ks * b.m * b.n));
     if ks > 1 {
-        let mm = Draft::new(
-            mk_mm(ks, None),
-            [Read::Draft(x_draft), Read::Node(b.w)],
-            ks * b.m * b.n,
-        );
-        let red = pf::split_red_draft(
+        drafts.push(pf::split_red_draft(
             true,
             b.m,
             b.n,
@@ -122,12 +121,8 @@ pub(crate) fn push_mxfp8_mm_drafts(
             epi,
             x_draft + 1,
             knobs.red_blk,
-        );
-        drafts.push(mm);
-        drafts.push(red);
-        return Some(());
+        ));
     }
-    drafts.push(Draft::new(mk_mm(1, Some(epi)), reads, b.m * b.n));
     Some(())
 }
 

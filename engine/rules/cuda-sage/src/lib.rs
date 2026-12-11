@@ -19,7 +19,10 @@ const THREADS: usize = 256;
 fn prep_smem(fp8: bool) -> usize {
     BK * D + D * 4 + if fp8 { BK * D * 2 } else { 0 }
 }
-const LOCAL: &[(&str, &str)] = &[("sage.cuh", include_str!("sage.cuh"))];
+const LOCAL: &[(&str, &str)] = &[
+    ("sage.cuh", include_str!("sage.cuh")),
+    tessera_cuda_head::ATTN_XPRE,
+];
 
 tessera_device::device_module!(
     prep_source,
@@ -311,7 +314,7 @@ fn prep_load(k: &SagePrep, _: usize) -> Option<Load> {
     work = self.attn.heads * self.attn.queries * self.attn.seen() * D,
     accepts = attn_accepts,
     emits = attn_emits,
-    needs = tile_needs(self.fp8, (2 * BQ + 32) * 4, attn_dynamic(self)),
+    needs = attn_needs(self),
     order = Order::PerConfig,
     source = attn_source_of(self),
     launches = attn_launches,
@@ -333,6 +336,12 @@ struct SageAttend {
     rescale: usize,
     /// Writes the `o` GEMM's MXFP8 tiles, not rows.
     xpre: bool,
+}
+
+fn attn_needs(k: &SageAttend) -> Needs {
+    let mut needs = tile_needs(k.fp8, (2 * BQ + 32) * 4, attn_dynamic(k));
+    needs.mxfp8_tile |= k.xpre;
+    needs
 }
 
 fn attn_dynamic(k: &SageAttend) -> usize {
@@ -451,6 +460,15 @@ fn propose_o(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     tessera_cuda_head::xpre_o_drafts(tree, at, |attn, mkl| sage_ways(tree, attn, Some(mkl)))
 }
 
+fn sage_shape(a: &Attn) -> bool {
+    a.width == D
+        && !a.mask.causal()
+        && a.queries > 0
+        && a.queries == a.seen()
+        && a.kv_heads > 0
+        && a.heads.is_multiple_of(a.kv_heads)
+}
+
 /// Prep and attention ways. With `xpre`, MXFP8 tiles for `o`.
 fn sage_ways(tree: &Tree, at: T, xpre: Option<[usize; 3]>) -> Option<Vec<Vec<Draft>>> {
     if tree.compute_at(at) != Compute::Bf16 {
@@ -462,14 +480,7 @@ fn sage_ways(tree: &Tree, at: T, xpre: Option<[usize; 3]>) -> Option<Vec<Vec<Dra
     if xpre.is_some_and(|[m, k, _]| m != a.queries || k != a.heads * D) {
         return None;
     }
-    // Bidirectional packed rows only: one key range per query.
-    if a.width != D
-        || a.mask.causal()
-        || a.queries == 0
-        || a.queries != a.seen()
-        || a.kv_heads == 0
-        || !a.heads.is_multiple_of(a.kv_heads)
-    {
+    if !sage_shape(&a) {
         return None;
     }
     let target = Target {

@@ -1,11 +1,11 @@
 //! Fused CUDA AdaLN pre-norm modulation and post-norm gated residual rules.
 
-use tessera_cuda_linear::mxfp8_prefill as pf;
+use tessera_cuda_linear::{mxfp8_prefill as pf, plain_bf16 as is_bf16};
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Act, Op, Order, Stage, View};
-use tessera_linear::io::{cuda_needs, mxfp8_weight, tile_weight};
+use tessera_linear::io::{cuda_needs, mxfp8_weight, tile_weight, x_accepts};
 use tessera_linear::{MatmulBase, MmDims, check_mm_base_with, match_mm_site};
-use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, writable};
+use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term,
     Tree, load_key, sites,
@@ -40,18 +40,6 @@ enum Mode {
     Fused,
 }
 
-fn is_bf16(form: &dyn Stored) -> Option<bool> {
-    match form.name() {
-        "bf16" => Some(true),
-        "f32" => Some(false),
-        _ => None,
-    }
-}
-
-fn form_of(bf16: bool) -> &'static dyn Stored {
-    if bf16 { BF16_FORM } else { F32_FORM }
-}
-
 fn bytes_of(bf16: bool) -> usize {
     if bf16 { 2 } else { 4 }
 }
@@ -63,7 +51,7 @@ fn bytes_of(bf16: bool) -> usize {
     sizes = [self.rows, self.width],
     work = self.rows * self.width,
     accepts = self.accepts_at(input, form),
-    emits = form.name() == form_of(self.out_bf16).name(),
+    emits = x_accepts(self.out_bf16, form),
     emits_at = self.emits_slot(output, form),
     needs = cuda_needs(SMEM_BYTES),
     order = Order::PerConfig,
@@ -171,26 +159,20 @@ impl AdalnNorm {
             (Mode::Fused, 5) => self.s_bf16,
             _ => return false,
         };
-        form.name() == form_of(want).name()
+        x_accepts(want, form)
     }
 
     fn emits_slot(&self, output: usize, form: &dyn Stored) -> bool {
         match output {
-            0 => form.name() == form_of(self.out_bf16).name(),
-            1 if self.mode == Mode::Fused && self.save_sum => {
-                form.name() == form_of(self.sum_bf16).name()
-            }
+            0 => x_accepts(self.out_bf16, form),
+            1 if self.mode == Mode::Fused && self.save_sum => x_accepts(self.sum_bf16, form),
             _ => false,
         }
     }
 
     fn build_launches(&self, step: &Step) -> Vec<Launch> {
         let flags = self.flags();
-        let shape = Shape::Grid {
-            across: self.rows,
-            down: 1,
-            threads: THREADS,
-        };
+        let shape = Shape::grid((self.rows, 1), THREADS);
         let args = match self.mode {
             Mode::Pre => vec![
                 step.read(0),
@@ -216,37 +198,16 @@ impl AdalnNorm {
                 Arg::value(&flags),
             ],
             Mode::Fused => {
-                let g_off = if self.fast_bf16_fused() {
-                    self.gate_off4 / 2
-                } else {
-                    self.gate_off4
-                };
-                let s_off = if self.fast_bf16_fused() {
-                    self.scale_off4 / 2
-                } else {
-                    self.scale_off4
-                };
-                vec![
-                    step.read(0),
-                    step.read(1),
-                    step.read(2),
-                    step.read(3),
-                    step.read(4),
-                    step.read(5),
-                    step.out(),
-                    if self.save_sum {
-                        step.out_at(1)
-                    } else {
-                        step.out()
-                    },
-                    Arg::count(self.rows),
-                    Arg::count(self.width),
-                    Arg::value(&g_off),
-                    Arg::value(&s_off),
-                    Arg::value(&self.eps_post),
-                    Arg::value(&self.eps_pre),
-                    Arg::value(&flags),
-                ]
+                let divisor = if self.fast_bf16_fused() { 2 } else { 1 };
+                fused_args(
+                    step,
+                    true,
+                    self.save_sum,
+                    [self.rows, self.width],
+                    [self.gate_off4 / divisor, self.scale_off4 / divisor],
+                    [self.eps_post, self.eps_pre],
+                    flags,
+                )
             }
         };
         vec![Launch { args, shape }]
@@ -256,23 +217,14 @@ impl AdalnNorm {
         let elems = self.rows * self.width;
         let mut reads = Vec::with_capacity(6);
         reads.push((elems * bytes_of(self.x_bf16)) as f64);
-        match self.mode {
-            Mode::Pre => {
-                reads.push((self.width * bytes_of(self.wpre_bf16)) as f64);
-                reads.push((self.width * bytes_of(self.s_bf16)) as f64);
-            }
-            Mode::Post => {
-                reads.push((elems * bytes_of(self.b_bf16)) as f64);
-                reads.push((self.width * bytes_of(self.wpost_bf16)) as f64);
-                reads.push((self.width * bytes_of(self.g_bf16)) as f64);
-            }
-            Mode::Fused => {
-                reads.push((elems * bytes_of(self.b_bf16)) as f64);
-                reads.push((self.width * bytes_of(self.wpost_bf16)) as f64);
-                reads.push((self.width * bytes_of(self.g_bf16)) as f64);
-                reads.push((self.width * bytes_of(self.wpre_bf16)) as f64);
-                reads.push((self.width * bytes_of(self.s_bf16)) as f64);
-            }
+        if self.mode != Mode::Pre {
+            reads.push((elems * bytes_of(self.b_bf16)) as f64);
+            reads.push((self.width * bytes_of(self.wpost_bf16)) as f64);
+            reads.push((self.width * bytes_of(self.g_bf16)) as f64);
+        }
+        if self.mode != Mode::Post {
+            reads.push((self.width * bytes_of(self.wpre_bf16)) as f64);
+            reads.push((self.width * bytes_of(self.s_bf16)) as f64);
         }
         let mut written = (elems * bytes_of(self.out_bf16)) as f64;
         if self.mode == Mode::Fused && self.save_sum {
@@ -612,6 +564,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 opt_in!("cuda_adaln");
 
+tessera_registry::knob_table! {
+    kernel "cuda_adaln_mxfp8" as PrepTune;
+    specialize = 0, knob 0..=1;
+}
+
 cuda_rule!("cuda_adaln_norm", propose);
 
 /// Fused AdaLN writing MXFP8 `xpre` or NVFP4 tiles directly.
@@ -646,12 +603,13 @@ cuda_rule!("cuda_adaln_norm", propose);
         self.eps_post.to_bits(),
         self.eps_pre.to_bits(),
         self.flags(),
-        (self.nvfp4, self.search),
+        (self.nvfp4, self.search, self.specialize),
     )),
     unproven,
     pdl,
 )]
 struct AdalnMxfp8Prep {
+    specialize: bool,
     nvfp4: bool,
     /// NVFP4 only: search block scales for least squared error.
     search: bool,
@@ -669,6 +627,41 @@ struct AdalnMxfp8Prep {
     save_sum: bool,
 }
 
+fn fused_args(
+    step: &Step,
+    fused: bool,
+    save_sum: bool,
+    [rows, width]: [usize; 2],
+    [gate_off, scale_off]: [u32; 2],
+    [eps_post, eps_pre]: [f32; 2],
+    flags: u32,
+) -> Vec<Arg> {
+    let inputs = if fused {
+        [1, 2, 3, 4, 5]
+    } else {
+        [0, 0, 0, 1, 2]
+    };
+    let [branch, w_post, gate, w_pre, scale] = inputs.map(|i| step.read(i));
+    let sum_out = if save_sum { step.out_at(1) } else { step.out() };
+    vec![
+        step.read(0),
+        branch,
+        w_post,
+        gate,
+        w_pre,
+        scale,
+        step.out(),
+        sum_out,
+        Arg::count(rows),
+        Arg::count(width),
+        Arg::value(&gate_off),
+        Arg::value(&scale_off),
+        Arg::value(&eps_post),
+        Arg::value(&eps_pre),
+        Arg::value(&flags),
+    ]
+}
+
 impl AdalnMxfp8Prep {
     fn source_of(&self) -> Source {
         let text = adaln_source();
@@ -677,7 +670,19 @@ impl AdalnMxfp8Prep {
                 let defs = [("NV4_SEARCH", usize::from(self.search))];
                 tessera_device::cuda_source_with(text, "cuda_adaln_nvfp4_prep_k", defs)
             }
-            false => Source::cuda(text, "cuda_adaln_mxfp8_prep_k"),
+            false => {
+                let defs = self.specialize.then(|| {
+                    [
+                        ("AD_PREP_WIDTH", self.width),
+                        ("AD_PREP_FLAGS", self.flags() as usize),
+                    ]
+                });
+                tessera_device::cuda_source_with(
+                    text,
+                    "cuda_adaln_mxfp8_prep_k",
+                    defs.into_iter().flatten(),
+                )
+            }
         }
     }
 
@@ -708,7 +713,7 @@ impl AdalnMxfp8Prep {
             (true, 5) => self.s_bf16,
             _ => return false,
         };
-        form.name() == form_of(want_bf16).name()
+        x_accepts(want_bf16, form)
     }
 
     fn emits_slot(&self, output: usize, form: &dyn Stored) -> bool {
@@ -722,51 +727,16 @@ impl AdalnMxfp8Prep {
     fn build_launches(&self, step: &Step) -> Vec<Launch> {
         let flags = self.flags();
         let m_pad = self.rows.next_multiple_of(128);
-        let shape = Shape::Grid {
-            across: m_pad,
-            down: 1,
-            threads: THREADS,
-        };
-        let (branch, w_post, gate, w_pre, scale, sum_out) = if self.fused {
-            (
-                step.read(1),
-                step.read(2),
-                step.read(3),
-                step.read(4),
-                step.read(5),
-                if self.save_sum {
-                    step.out_at(1)
-                } else {
-                    step.out()
-                },
-            )
-        } else {
-            (
-                step.read(0),
-                step.read(0),
-                step.read(0),
-                step.read(1),
-                step.read(2),
-                step.out(),
-            )
-        };
-        let args = vec![
-            step.read(0),
-            branch,
-            w_post,
-            gate,
-            w_pre,
-            scale,
-            step.out(),
-            sum_out,
-            Arg::count(self.rows),
-            Arg::count(self.width),
-            Arg::value(&self.gate_off8),
-            Arg::value(&self.scale_off8),
-            Arg::value(&self.eps_post),
-            Arg::value(&self.eps_pre),
-            Arg::value(&flags),
-        ];
+        let shape = Shape::grid((m_pad, 1), THREADS);
+        let args = fused_args(
+            step,
+            self.fused,
+            self.save_sum,
+            [self.rows, self.width],
+            [self.gate_off8, self.scale_off8],
+            [self.eps_post, self.eps_pre],
+            flags,
+        );
         vec![Launch { args, shape }]
     }
 
@@ -816,6 +786,11 @@ fn match_adaln_prep(
     readers: &[T],
     nvfp4: bool,
 ) -> Option<Draft> {
+    let target = tessera_lower::module::Target {
+        rows: m as u64,
+        chip: &tree.chip,
+    };
+    let specialize = !nvfp4 && k == 4608 && PrepTune::at(&tree.knobs, target).specialize() == 1;
     // NVFP4 holds each row in registers: two groups per thread.
     if !k.is_multiple_of(128) || (nvfp4 && k > THREADS * 16 * 2) {
         return None;
@@ -856,6 +831,7 @@ fn match_adaln_prep(
                 .any(|u| u != pre.norm_node);
         if !save_sum || is_bf16(writable(tree.node(pre.x).form)) == Some(true) {
             let kernel = AdalnMxfp8Prep {
+                specialize,
                 nvfp4,
                 search: nvfp4 && tessera_cuda_nvfp4::search_at(tree, m),
                 fused: true,
@@ -890,6 +866,7 @@ fn match_adaln_prep(
         return None;
     }
     let kernel = AdalnMxfp8Prep {
+        specialize,
         nvfp4,
         search: nvfp4 && tessera_cuda_nvfp4::search_at(tree, m),
         fused: false,

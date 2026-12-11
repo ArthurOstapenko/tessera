@@ -1,17 +1,17 @@
 //! Native packed varlen FlashAttention-2 rules for CUDA and ROCm.
 
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, needs, rocm_rule};
-use tessera_graph::{DimName, Op, Order, View};
+use tessera_graph::{DimName, Order};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::sites;
-use tessera_lower::{
-    Arg, Attn, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree,
-};
+use tessera_lower::{Arg, Attn, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree};
 
 tessera_registry::knob_table! {
     kernel "flash_packed_cuda" as CudaTune;
     min_blocks, knob 1..=5, unset;
+    full_tiles = 0, knob 0..=1;
+    xpre = 0, knob 0..=1;
     wide_rows = WIDE_ROWS, knob 1..=4294967295;
 }
 
@@ -56,29 +56,30 @@ tessera_device::device_module!(
 );
 tessera_device::device_module!(pub packed_rocm_source = Rocm("packed.kernel", PACKED_KERNEL, crate::LOCAL));
 
-fn packed_source(
-    rocm: bool,
-    entry: &'static str,
-    bound: Option<usize>,
-    x_bf16: bool,
-    y_bf16: bool,
-) -> Source {
+fn packed_source(k: &PackedAttend) -> Source {
+    let entry = packed_entry(k.attn.width, k.wide);
     let mut defs = Vec::new();
-    if let Some(v) = bound {
-        let key = if rocm {
+    if let Some(v) = k.min_blocks {
+        let key = if k.rocm {
             "FA2_PACKED_WAVES"
         } else {
             "FA2_PACKED_MIN_BLOCKS"
         };
         defs.push((key, v));
     }
-    if x_bf16 {
+    if k.x_bf16 {
         defs.push(("FA2_X_BF16", 1));
     }
-    if y_bf16 {
+    if k.y_bf16 {
         defs.push(("FA2_Y_BF16", 1));
     }
-    if rocm {
+    if k.full_tiles {
+        defs.push(("FA2_FULL_TILES", 1));
+    }
+    if k.xpre {
+        defs.push(("FA2_XPRE", 1));
+    }
+    if k.rocm {
         Source::rocm(cuda_prefixed(packed_rocm_source(), defs), entry)
     } else {
         packed_cuda_source_with(entry, defs)
@@ -119,12 +120,7 @@ fn packed_bk(rocm: bool, width: usize) -> usize {
 }
 
 fn packed_threads(rocm: bool, width: usize, wide: bool) -> usize {
-    match (rocm, packed_hpad(width)) {
-        (true, 64 | 80 | 128) => 512,
-        (false, 64 | 80 | 128) => 256,
-        (false, 256) if wide => 256,
-        _ => FA2_THREADS,
-    }
+    packed_bq(rocm, width, wide) * 2
 }
 
 fn packed_smem(rocm: bool, width: usize, x_bf16: bool, wide: bool) -> usize {
@@ -161,20 +157,14 @@ fn packed_kv_smem(width: usize, x_bf16: bool, wide: bool) -> usize {
 /// Native packed varlen FlashAttention-2 kernel.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = if self.rocm { "flash_packed_rocm" } else { "flash_packed_cuda" },
+    name = if self.rocm { "flash_packed_rocm" } else if self.xpre { "flash_packed_cuda_xpre" } else { "flash_packed_cuda" },
     sizes = self.attn.sizes(),
     work = self.attn.heads * self.attn.queries * self.attn.seen() * self.attn.width,
     accepts = packed_accepts,
     emits = packed_emits,
     needs = packed_needs(self),
     order = Order::PerConfig,
-    source = packed_source(
-        self.rocm,
-        packed_entry(self.attn.width, self.wide),
-        self.min_blocks,
-        self.x_bf16,
-        self.y_bf16,
-    ),
+    source = packed_source(self),
     launches = packed_launches,
     load = packed_load,
     unproven,
@@ -185,6 +175,8 @@ struct PackedAttend {
     rocm: bool,
     min_blocks: Option<usize>,
     wide: bool,
+    full_tiles: bool,
+    xpre: bool,
     x_bf16: bool,
     y_bf16: bool,
     strides: [usize; 3],
@@ -200,7 +192,7 @@ fn packed_accepts(k: &PackedAttend, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn packed_emits(k: &PackedAttend, form: &dyn Stored) -> bool {
-    form.name() == if k.y_bf16 { "bf16" } else { "f32" }
+    form.name() == if k.y_bf16 && !k.xpre { "bf16" } else { "f32" }
 }
 
 fn packed_needs(k: &PackedAttend) -> Needs {
@@ -214,6 +206,7 @@ fn packed_needs(k: &PackedAttend) -> Needs {
         tile: k.rocm,
         fp16_tile: !k.rocm && !bf16,
         bf16_tile: bf16,
+        mxfp8_tile: k.xpre,
         dynamic_shared: dynamic,
         ..needs(
             if k.rocm { Backend::Rocm } else { Backend::Cuda },
@@ -231,8 +224,8 @@ fn packed_load(k: &PackedAttend, len: usize) -> Option<Load> {
     let groups = blocks * a.heads;
     let seen = a.seen().max(1);
     let x_w = if k.x_bf16 { 2 } else { 4 };
-    let y_w = if k.y_bf16 { 2 } else { 4 };
-    let q_bytes = (x_w * len) as f64;
+    let y_w = if k.y_bf16 && !k.xpre { 2 } else { 4 };
+    let q_bytes = (x_w * a.heads * a.queries * a.width) as f64;
     let kv_waves = if !k.rocm && a.width >= 256 {
         blocks.min(4)
     } else {
@@ -290,35 +283,12 @@ fn packed_launches(k: &PackedAttend, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
-fn peel_row_slice(tree: &Tree, orig: T, rows: usize, row_w: usize) -> (T, usize, usize) {
-    let form = tree.node(orig).form.name();
-    let mut cur = orig;
-    while !tree.root(cur) && matches!(tree.node(cur).term, Term::Op(Op::View(View::Reshape(_)))) {
-        cur = tree.node(cur).args[0];
-    }
-    if !tree.root(cur)
-        && let Term::Op(Op::View(View::Slice { axis, start, len })) = &tree.node(cur).term
-    {
-        let src = tree.node(cur).args[0];
-        let sh = &tree.node(src).shape;
-        let last = sh.last().copied().unwrap_or(0);
-        if (*axis as usize) + 1 == sh.len()
-            && tree.node(src).form.name() == form
-            && tree.elements(src) == rows * last
-            && last.is_multiple_of(8)
-            && let Some(st) = tree.eval(start).and_then(|v| usize::try_from(v).ok())
-            && let Some(ln) = tree.eval(len).and_then(|v| usize::try_from(v).ok())
-            && ln == row_w
-            && st.is_multiple_of(8)
-            && st + row_w <= last
-        {
-            return (src, last, st);
-        }
-    }
-    (orig, row_w, 0)
-}
-
-fn check_packed(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, String>> {
+fn check_packed(
+    tree: &Tree,
+    at: T,
+    rocm: bool,
+    xpre: Option<[usize; 3]>,
+) -> Option<Result<Vec<Draft>, String>> {
     let site: sites::Attend = tree.site(at)?;
     let bounds = site.packed?;
     let a = site.sizes;
@@ -353,43 +323,58 @@ fn check_packed(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, Str
         rows: tree.size(DimName::Rows).unwrap_or(a.queries as u64),
         chip: &tree.chip,
     };
-    let wide = !rocm
-        && packed_hpad(a.width) == 256
-        && a.queries >= CudaTune::at(&tree.knobs, target).wide_rows();
+    let tune = CudaTune::at(&tree.knobs, target);
+    let wide = !rocm && a.width == 256 && a.queries >= tune.wide_rows();
+    let d256 = wide && x_bf16 && !a.mask.causal();
+    if let Some([m, k, _]) = xpre
+        && (!d256 || !y_bf16 || m != a.queries || k != a.heads * a.width || tune.xpre() == 0)
+    {
+        return None;
+    }
     let min_blocks = if rocm {
         RocmTune::at(&tree.knobs, target).waves_per_eu()
     } else {
         let cap = packed_cuda_cap(a.width, wide, &tree.chip);
-        CudaTune::at(&tree.knobs, target)
-            .min_blocks()
-            .map(|v| v.min(cap))
+        tune.min_blocks().map(|v| v.min(cap))
     };
     let qw = a.heads * a.width;
     let kvw = a.kv_heads * a.width;
-    let (q, qs, qo) = peel_row_slice(tree, site.q, a.queries, qw);
-    let (k, ks, ko) = peel_row_slice(tree, site.k, a.queries, kvw);
-    let (v, vs, vo) = peel_row_slice(tree, site.v, a.queries, kvw);
+    let peel =
+        |t, w| tessera_cuda_head::peel_row_slice(tree, t, a.queries, w, 8).unwrap_or((t, w, 0));
+    let (q, qs, qo) = peel(site.q, qw);
+    let (k, ks, ko) = peel(site.k, kvw);
+    let (v, vs, vo) = peel(site.v, kvw);
     let kernel = PackedAttend {
         attn: a,
         scale: site.scale,
         rocm,
         min_blocks,
         wide,
+        full_tiles: d256 && tune.full_tiles() == 1,
+        xpre: xpre.is_some(),
         x_bf16,
         y_bf16,
         strides: [qs, ks, vs],
         offs: [qo, ko, vo],
     };
-    Some(Ok(vec![Draft::new(kernel, [q, k, v, bounds], site.out())]))
+    let len = xpre.map_or(site.out(), |[.., len]| len);
+    Some(Ok(vec![Draft::new(kernel, [q, k, v, bounds], len)]))
 }
 
 fn check_cuda(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    check_packed(tree, at, false)
+    check_packed(tree, at, false, None)
 }
 
 fn check_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    check_packed(tree, at, true)
+    check_packed(tree, at, true, None)
 }
 
+fn propose_o(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    tessera_cuda_head::xpre_o_drafts(tree, at, |attn, mkl| {
+        Some(vec![check_packed(tree, attn, false, Some(mkl))?.ok()?])
+    })
+}
+
+cuda_rule!("flash_packed_cuda_o", propose_o);
 cuda_rule!("flash_packed_cuda", check = check_cuda);
 rocm_rule!("flash_packed_rocm", check = check_rocm);

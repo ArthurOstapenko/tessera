@@ -197,7 +197,7 @@ fn packed_gpu_parity() {
         (16, 128, &[64, 19, 45], true),
     ];
     if be == Backend::Cuda {
-        strided.push((18, 256, &[64, 73], false));
+        strided.push((18, 256, &[31, 257], false));
         strided.push((18, 256, &[45, 37], true));
     }
     for (h, d, lens, c) in strided {
@@ -207,7 +207,13 @@ fn packed_gpu_parity() {
         let g_ref = fused_qkv_graph(h as u64, d as u64, c, DType::F32);
         let want = run(&g_ref, &[], 0, &[qkv.clone(), bounds.clone()]).unwrap();
         // Width 256 also runs the 8-warp tile here.
-        let wide = common::with_knobs(&dev, &["flash_packed_cuda:wide_rows=1"]);
+        let wide = common::with_knobs(
+            &dev,
+            &[
+                "flash_packed_cuda:wide_rows=1",
+                "flash_packed_cuda:full_tiles=1",
+            ],
+        );
         let devs = if d == 256 {
             vec![&dev, &wide]
         } else {

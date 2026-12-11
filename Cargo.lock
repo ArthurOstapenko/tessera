@@ -2526,6 +2526,7 @@ version = "0.1.0"
 dependencies = [
  "tessera-attention",
  "tessera-cuda-attention",
+ "tessera-cuda-head",
  "tessera-device",
  "tessera-gpukit",
  "tessera-graph",

@@ -17,6 +17,7 @@ pub use sunk::{cuda_sunk_source, qsa_dense_ok, qsa_unique_ids, rocm_sunk_source}
 pub const ROCM_FLASH_CUH: &str = include_str!("rocm_flash.cuh");
 
 const LOCAL: &[(&str, &str)] = &[
+    tessera_cuda_head::ATTN_XPRE,
     ("rocm_flash.cuh", ROCM_FLASH_CUH),
     ("decode.cuh", include_str!("decode.cuh")),
     ("decode_grp.cuh", include_str!("decode_grp.cuh")),
