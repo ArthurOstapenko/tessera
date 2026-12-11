@@ -108,7 +108,8 @@ TESSERA_FN void d512_issue_kv(
 
 }  // namespace
 
-extern "C" __global__ __launch_bounds__(D512_THREADS, 1) void cuda_flash_d512_k(
+#define D512_MIN_BLK 1
+extern "C" __global__ __launch_bounds__(D512_THREADS, D512_MIN_BLK) void cuda_flash_d512_k(
     const D512In* __restrict__ q,
     const D512In* __restrict__ k,
     const D512In* __restrict__ v,

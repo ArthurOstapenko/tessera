@@ -408,8 +408,9 @@ TESSERA_FN void cws_dual_run(const float* __restrict__ xpre, const u8* __restric
 #else
 #define CWS_BODY(LIVE, STUB) STUB
 #endif
+#define CWS_MIN_BLK 1
 #define CWS_KERNEL(NAME, PARAMS, LIVE, STUB) \
-    extern "C" __global__ __launch_bounds__(CWS_THREADS, 1) void NAME PARAMS { CWS_BODY(LIVE, STUB); }
+    extern "C" __global__ __launch_bounds__(CWS_THREADS, CWS_MIN_BLK) void NAME PARAMS { CWS_BODY(LIVE, STUB); }
 #if !defined(CWS_ENTRY) || CWS_ENTRY == 1
 CWS_KERNEL(cuda_mxfp8_ws_plain, (const float* __restrict__ xpre, const u8* __restrict__ w, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k), (cws_mm_run<false>(xpre, w, nullptr, nullptr, out, m, n, k, 0u)), ((void)xpre, (void)w, (void)out, (void)m, (void)n, (void)k))
 #endif

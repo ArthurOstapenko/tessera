@@ -117,7 +117,8 @@ TESSERA_FN void gn_groups(
 }  // namespace
 
 // Pass 1: per-(seq, tile, group) Chan statistics `(n, mean, m2)`.
-extern "C" __global__ __launch_bounds__(GN_THREADS, 4) void cuda_group_norm_stats_k(
+#define GN_MIN_BLK 4
+extern "C" __global__ __launch_bounds__(GN_THREADS, GN_MIN_BLK) void cuda_group_norm_stats_k(
     const void* __restrict__ x,
     float* __restrict__ stats,
     u32 seqs,
@@ -287,7 +288,7 @@ extern "C" __global__ __launch_bounds__(GN_THREADS, 4) void cuda_group_norm_stat
 }
 
 // Pass 2: finalize group stats and apply affine (+ SiLU).
-extern "C" __global__ __launch_bounds__(GN_THREADS, 4) void cuda_group_norm_apply_k(
+extern "C" __global__ __launch_bounds__(GN_THREADS, GN_MIN_BLK) void cuda_group_norm_apply_k(
     const void* __restrict__ x,
     const float* __restrict__ stats,
     const void* __restrict__ weight,

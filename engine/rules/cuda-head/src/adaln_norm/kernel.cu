@@ -345,7 +345,7 @@ TESSERA_FN void ad_st_cs_u4(uint4* p, uint4 v) {
 }
 
 // Fast 16-byte vectorized all-BF16 fused AdaLN kernel.
-extern "C" __global__ __launch_bounds__(AD_THREADS, 4) void cuda_adaln_fused_bf16_k(
+extern "C" __global__ __launch_bounds__(AD_THREADS, AD_MIN_BLK) void cuda_adaln_fused_bf16_k(
     const uint4* __restrict__ x,
     const uint4* __restrict__ branch,
     const uint4* __restrict__ w_post,

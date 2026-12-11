@@ -168,7 +168,8 @@ TESSERA_FN void qp_norm_rot_quant(
 
 }  // namespace
 
-extern "C" __global__ __launch_bounds__(QP_THREADS, 3) void fa2_qkv_mrope_fp8_prep(
+#define QP_MIN_BLK 3
+extern "C" __global__ __launch_bounds__(QP_THREADS, QP_MIN_BLK) void fa2_qkv_mrope_fp8_prep(
     const void* __restrict__ qkv,
     const void* __restrict__ w_q,
     const void* __restrict__ w_k,

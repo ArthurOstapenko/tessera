@@ -331,7 +331,8 @@ TESSERA_FN void fp8_pv_kstep(
 }  // namespace
 
 // Quantizes K and transposes V into MXFP8 tiles.
-extern "C" __global__ __launch_bounds__(FP8_THREADS, 3) void fa2_fp8_prep_kv(
+#define FP8_PREP_MIN_BLK 3
+extern "C" __global__ __launch_bounds__(FP8_THREADS, FP8_PREP_MIN_BLK) void fa2_fp8_prep_kv(
     const Fa2Fp8In* __restrict__ k,
     const Fa2Fp8In* __restrict__ v,
     u8* __restrict__ out,
@@ -471,7 +472,8 @@ union alignas(16) Fa2Fp8Smem {
 #endif
 
 // Pipelined Blackwell MXFP8 FlashAttention-2 for head_dim = 256.
-extern "C" __global__ __launch_bounds__(FP8_THREADS, 2) void fa2_packed_d256_fp8(
+#define FP8_ATTN_MIN_BLK 2
+extern "C" __global__ __launch_bounds__(FP8_THREADS, FP8_ATTN_MIN_BLK) void fa2_packed_d256_fp8(
     const Fa2Fp8In* __restrict__ q,
     const u8* __restrict__ packed_kv,
     const u32* __restrict__ bounds,
