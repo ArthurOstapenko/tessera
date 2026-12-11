@@ -7,14 +7,16 @@ use tessera_bundle::Overrides;
 use tessera_bundle::family::vae::decoder;
 use tessera_engine::form::BF16_FORM;
 use tessera_engine::vae::{TAPS, TOKEN, upsample_ids};
-use tessera_engine::{Compute, Model, PathSeg, Pins, Recipe, Settings, Tensor, Weight};
+use tessera_engine::{
+    Compute, Input, Model, PathSeg, Pins, Recipe, Resident, Settings, Tensor, Weight,
+};
 
 pub struct Pictures {
     model: Model,
     /// Transformer tokens a side.
     side: usize,
-    /// Precomputed 3x3 neighbour index tensors for each level.
-    neighbours: Vec<Tensor>,
+    /// 3x3 neighbour index tables for each level, fed once.
+    neighbours: Vec<Resident>,
     /// Pixels a side of the final decoded image.
     out_side: Option<usize>,
 }
@@ -163,15 +165,14 @@ impl Pictures {
         let mut tables = Vec::with_capacity(d.sides.len() * 2 - 1);
         for &s in &d.sides {
             let s = s as usize;
-            tables.push(Tensor::u32(vec![s * s, TAPS as usize], neighbours(s)));
+            let ids = Tensor::u32(vec![s * s, TAPS as usize], neighbours(s));
+            tables.push(Resident::new(ids));
         }
         for &s in &d.sides[..d.sides.len() - 1] {
             let s = s as usize;
             let o = 2 * s;
-            tables.push(Tensor::u32(
-                vec![o * o, TAPS as usize],
-                upsample_ids([s, s]),
-            ));
+            let ids = Tensor::u32(vec![o * o, TAPS as usize], upsample_ids([s, s]));
+            tables.push(Resident::new(ids));
         }
         let out_side = d.sides.last().map(|&s| s as usize);
         Ok(Self {
@@ -186,10 +187,11 @@ impl Pictures {
     pub fn decode(&mut self, tokens: &[f32]) -> Result<Vec<Image>, Error> {
         let rows = self.side * self.side;
         let n = tokens.len() / (rows * TOKEN as usize);
+        let latents = Tensor::f32(vec![n, rows, TOKEN as usize], tokens.to_vec());
         let mut inputs = Vec::with_capacity(1 + self.neighbours.len());
-        inputs.push(Tensor::f32(vec![n, rows, TOKEN as usize], tokens.to_vec()));
-        inputs.extend(self.neighbours.iter().cloned());
-        let rgb = self.model.run(&inputs)?[0].floats()?.to_vec();
+        inputs.push(Input::Host(&latents));
+        inputs.extend(self.neighbours.iter().map(Input::Resident));
+        let rgb = self.model.run_inputs(&inputs)?[0].floats()?.to_vec();
         let side = self.out_side.ok_or("a decoder with no levels")?;
         let picture = |px: &[f32]| Image {
             width: side,

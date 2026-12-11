@@ -7,3 +7,5 @@ pub mod ideogram46;
 mod ideogram46_test;
 pub mod sprite;
 pub mod vae;
+#[cfg(test)]
+mod vae_test;
