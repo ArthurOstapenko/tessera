@@ -5,6 +5,22 @@ use tessera_engine::{Pick, Settings, Tensor, gpu, progress::Progress};
 use tessera_image::ideogram::pipeline::{Ideogram46, IdeogramOptions, MagicMode};
 use tessera_tasks::{Error, api::ImageRequest, klein::noise, png};
 
+struct Observe;
+
+impl tessera_tasks::flow::Hook for Observe {
+    fn before(&mut self, _: &tessera_tasks::flow::Step, _: &mut [f32]) -> Result<(), Error> {
+        Ok(())
+    }
+    fn after(
+        &mut self,
+        _: &mut tessera_tasks::flow::Step,
+        _: &mut [f32],
+        _: &mut [f32],
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
 fn main() -> Result<(), Error> {
     let dir = env::args_os().nth(1).ok_or("pass the weights directory")?;
     let settings = Settings {
@@ -13,6 +29,7 @@ fn main() -> Result<(), Error> {
     };
     let opts = IdeogramOptions {
         largest: 512,
+        device_euler: true,
         magic_mode: MagicMode::Off,
         ..Default::default()
     };
@@ -73,6 +90,19 @@ fn main() -> Result<(), Error> {
     req.prompt = "Add a small star".into();
     req.references = pics.iter().map(|p| png::encode(&p.image)).collect();
     req.negative_prompt = Some(neg);
+    req.guidance = Some(1.);
+    for steps in [2, 3, 12] {
+        req.steps = Some(steps);
+        let device = pipe.generate_latents(&req, None)?;
+        let saved = pipe.replace_hook(Some(Box::new(Observe)));
+        let host = pipe.generate_latents(&req, None)?;
+        pipe.replace_hook(saved);
+        assert!(
+            device.bytes() == host.bytes(),
+            "Euler mismatch at {steps} steps"
+        );
+    }
+    req.steps = Some(1);
     req.guidance = Some(0.0);
     req.snapback = Some(false);
     let raw = pipe.generate_images(&req, None)?.remove(0).image;
@@ -81,6 +111,6 @@ fn main() -> Result<(), Error> {
     req.change_reference = Some(png::encode(&raw));
     let restored = pipe.generate_images(&req, None)?.remove(0).image;
     assert!(restored == pics[0].image);
-    println!("Passed latent replay, image replay, CFG and multi-reference snapback.");
+    println!("Passed latent replay, image replay, device Euler, CFG and multi-reference snapback.");
     Ok(())
 }

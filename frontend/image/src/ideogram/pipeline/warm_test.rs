@@ -16,4 +16,6 @@ fn sizes_resident_stages() {
     plan_max(&mut model, &step).unwrap();
     let peak = guard.sized();
     assert!(peak.weights > first.weights && peak.scratch > first.scratch);
+    let _updates = super::warm::integrators(4096, &settings, true).unwrap();
+    assert!(guard.sized().scratch > peak.scratch);
 }

@@ -81,6 +81,12 @@ fn variants_keep_weights() {
             let y = next.run_inputs(&[crate::Input::Handoff(&joined)]).unwrap();
             assert_eq!(y[0].floats().unwrap(), want);
         }
+        model.plan_for(std::slice::from_ref(&x)).unwrap();
+        assert!(model.handoff(0, 1).is_err());
+        model.launch(&[crate::Input::Host(&x)]).unwrap();
+        model.launch_overlap(&[&x]).unwrap();
+        assert!(model.handoff(0, 1).is_err());
+        model.finish_overlap().unwrap();
         // Other weight forms would read holes in the loaded arena.
         let Executor::Planned(p) = &mut model.executor else {
             continue;

@@ -478,13 +478,11 @@ impl Ideogram46 {
         let on_device =
             self.opts.device_euler && self.hook.is_none() && d.uncond.is_none() && steps > 1;
         if on_device && self.integration.is_none() {
-            let [scale, add] = tessera_engine::ideogram46::euler_program(self.rules.max_img as u64);
-            let recipe = Recipe {
-                pins: tessera_engine::Pins::default().activations(tessera_engine::form::F32_FORM),
-                ..Default::default()
-            };
-            let open = |graph| Model::open(graph, &recipe, &self.settings);
-            self.integration = Some([open(scale)?, open(add.clone())?, open(add)?]);
+            self.integration = Some(super::warm::integrators(
+                self.rules.max_img as u64,
+                &self.settings,
+                false,
+            )?);
         }
         let held = d.cond.held(self.cond_model.as_ref())?;
         for idx in 0..steps {

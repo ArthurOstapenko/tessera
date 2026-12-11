@@ -201,6 +201,15 @@ impl<'a> Handoff<'a> {
         else {
             return None;
         };
+        if layout.bucketed {
+            let at = &self.model.graph.entries[0].outputs[self.at];
+            let axes = &self.model.graph.nodes[at.node.0 as usize].ty.shape;
+            let stored = extents(&self.model.graph, axes, &layout.planned);
+            // A padded inner dimension changes the row stride.
+            if stored[1..] != self.shape[1..] {
+                return None;
+            }
+        }
         let slot = layout.plan.outputs[self.at].slot;
         Some((slot, p.runner.address(slot)?, p.runner.device()))
     }
@@ -544,6 +553,8 @@ impl Model {
 
     /// Plans a launch on `inputs` without running it.
     pub fn plan_for(&mut self, inputs: &[Tensor]) -> Result<(), Error> {
+        self.left = None;
+        self.fed.fill(None);
         if self.pending.is_some() {
             let _ = self.finish_overlap()?;
         }
@@ -646,6 +657,7 @@ impl Model {
 
     /// Queues a forward launch on `OVERLAP_LANE` without blocking the host.
     pub fn launch_overlap(&mut self, inputs: &[&Tensor]) -> Result<(), Error> {
+        self.left = None;
         if self.pending.is_some() {
             let _ = self.finish_overlap()?;
         }

@@ -33,6 +33,26 @@ pub(in crate::ideogram) fn plan_max(model: &mut Model, graph: &Graph) -> Result<
     Ok(model.plan_for(&inputs)?)
 }
 
+pub(super) fn integrators(
+    max_rows: u64,
+    settings: &tessera_engine::Settings,
+    plan: bool,
+) -> Result<[Model; 3], Error> {
+    let [scale, add] = tessera_engine::ideogram46::euler_program(max_rows);
+    let recipe = tessera_engine::Recipe {
+        pins: tessera_engine::Pins::default().activations(tessera_engine::form::F32_FORM),
+        ..Default::default()
+    };
+    let open = |graph: &Graph| -> Result<Model, Error> {
+        let mut model = Model::open(graph.clone(), &recipe, settings)?;
+        if plan {
+            plan_max(&mut model, graph)?;
+        }
+        Ok(model)
+    };
+    Ok([open(&scale)?, open(&add)?, open(&add)?])
+}
+
 pub(super) struct Probes {
     _magic: Option<(Engine, Model)>,
     stages: Vec<Model>,
@@ -71,6 +91,11 @@ impl Ideogram46 {
         for variant in 0..=usize::from(self.late_steps() > 0) {
             step.use_variant(variant);
             plan_max(&mut step, &dit.step.graph)?;
+        }
+        if self.opts.device_euler && self.hook.is_none() {
+            for model in integrators(self.rules.max_img as u64, &self.settings, true)? {
+                keep(model);
+            }
         }
         for model in [cond, adaln, step] {
             keep(model);
@@ -170,7 +195,7 @@ impl Ideogram46 {
             cond: cond.into(),
             uncond: None,
             sched,
-            steps: 1,
+            steps: if self.opts.device_euler { 2 } else { 1 },
             guidance: 1.0,
             seed: 0,
             work: 0.,
