@@ -9,6 +9,7 @@ use tessera_bundle_core::names::repo;
 use tessera_bundle_core::repack::{self, Repack};
 use tessera_bundle_core::{Overrides, Weights, streamed};
 use tessera_checkpoint::{Error as CpError, Offer, Slice, Stored};
+use tessera_engine::form::named;
 use tessera_engine::ideogram46::{
     Config, MAX_ADALN_STEPS, adaln_program, cond_program, step_program,
 };
@@ -536,28 +537,95 @@ pub struct Transformer {
     pub config: Config,
 }
 
-fn pick_repack(form: Option<&str>) -> Result<Option<Repack>> {
-    match form {
-        None | Some("mxfp8") => Ok(Some(
-            Repack::mxfp8().ok_or("mxfp8 weight form unavailable")?,
-        )),
-        Some("bf16") => Ok(None),
-        Some("mxint8") => Ok(Some(
-            Repack::body("mxint8").ok_or("mxint8 weight form unavailable")?,
-        )),
-        Some("int4_g32") => Ok(Some(
-            Repack::int4_g32().ok_or("int4_g32 weight form unavailable")?,
-        )),
-        Some(other) => Err(format!("unsupported transformer dtype `{other}`").into()),
+/// The block matmuls that may store NVFP4.
+const BODY: [&str; 5] = ["qkv", "o", "w1", "w2", "w3"];
+
+/// Weight forms for the body matmuls of each stage.
+#[derive(Clone)]
+struct Picker {
+    base: Option<Repack>,
+    /// NVFP4, its MXFP8 edge layers, and the fields kept MXFP8.
+    fp4: Option<(Repack, u64, Vec<&'static str>)>,
+    layers: u64,
+}
+
+impl Picker {
+    fn at(&self, path: &[PathSeg]) -> Option<Repack> {
+        let Some(PathSeg::Field(field)) = path.last() else {
+            return None;
+        };
+        if !BODY.contains(&field.as_str()) && field != "llm_cond_proj" {
+            return None;
+        }
+        let Some((fp4, edge, kept)) = &self.fp4 else {
+            return self.base;
+        };
+        let layer = path.iter().find_map(|s| match s {
+            PathSeg::Index(i) => Some(u64::from(*i)),
+            PathSeg::Field(_) => None,
+        });
+        match layer {
+            Some(i) if i >= *edge && i + edge < self.layers && !kept.contains(&field.as_str()) => {
+                Some(*fp4)
+            }
+            _ => self.base,
+        }
     }
 }
 
-fn is_body_matmul(path: &[PathSeg]) -> bool {
-    matches!(
-        path.last(),
-        Some(PathSeg::Field(f))
-            if matches!(f.as_str(), "qkv" | "o" | "w1" | "w2" | "w3" | "llm_cond_proj")
-    )
+fn mxfp8() -> Result<Option<Repack>> {
+    Ok(Some(
+        Repack::mxfp8().ok_or("mxfp8 weight form unavailable")?,
+    ))
+}
+
+/// Parses `nvfp4[:edge=N][:mx=w2+o]` and the plain forms.
+fn pick_repack(form: Option<&str>, layers: u64) -> Result<Picker> {
+    let plain = |base| Picker {
+        base,
+        fp4: None,
+        layers,
+    };
+    let text = match form {
+        None | Some("mxfp8") => return Ok(plain(mxfp8()?)),
+        Some("bf16") => return Ok(plain(None)),
+        Some("mxint8") => {
+            let r = Repack::body("mxint8").ok_or("mxint8 weight form unavailable")?;
+            return Ok(plain(Some(r)));
+        }
+        Some("int4_g32") => {
+            let r = Repack::int4_g32().ok_or("int4_g32 weight form unavailable")?;
+            return Ok(plain(Some(r)));
+        }
+        Some(text) => text,
+    };
+    let mut parts = text.split(':');
+    if parts.next() != Some("nvfp4") {
+        return Err(format!("unsupported transformer dtype `{text}`").into());
+    }
+    let fp4 = Repack {
+        form: named("nvfp4_mma").ok_or("nvfp4_mma weight form unavailable")?,
+        align: [16, 256],
+        min_cols: 256,
+    };
+    let (mut edge, mut kept): (u64, Vec<&'static str>) = (0, Vec::new());
+    for part in parts {
+        match part.split_once('=') {
+            Some(("edge", n)) => edge = n.parse().map_err(|e| format!("`{part}`: {e}"))?,
+            Some(("mx", fields)) => {
+                for f in fields.split('+') {
+                    let at = BODY.iter().find(|b| **b == f);
+                    kept.push(at.ok_or_else(|| format!("`{f}` is not one of {BODY:?}"))?);
+                }
+            }
+            _ => return Err(format!("unknown nvfp4 option `{part}` in `{text}`").into()),
+        }
+    }
+    Ok(Picker {
+        base: mxfp8()?,
+        fp4: Some((fp4, edge, kept)),
+        layers,
+    })
 }
 
 fn build_stage(
@@ -565,9 +633,9 @@ fn build_stage(
     offer: Box<dyn Offer>,
     layers: u64,
     rules: Vec<(String, String)>,
-    target: Option<Repack>,
+    target: Option<Picker>,
 ) -> Result<Stage> {
-    let Some(repack_to) = target else {
+    let Some(picker) = target.filter(|p| p.base.is_some() || p.fp4.is_some()) else {
         let (graph, weights, pins) = streamed(graph, offer, layers, rules)?;
         return Ok(Stage {
             graph,
@@ -576,7 +644,7 @@ fn build_stage(
         });
     };
     let pins = repack::pins(&graph, offer.as_ref(), layers, &[&rules], |path, _| {
-        is_body_matmul(path).then_some(repack_to)
+        picker.at(path)
     })?;
     let stream = repack::Streamed {
         graph: graph.clone(),
@@ -621,7 +689,7 @@ pub fn transformer(
     };
     let adapted: Arc<dyn Offer> = Arc::new(IdeogramOffer::new(with_lora, taps, features as usize)?);
     let rules = repo("ideogram46").unwrap_or_default();
-    let target = pick_repack(weight_dtype)?;
+    let target = Some(pick_repack(weight_dtype, config.layers)?);
 
     let cond_graph = cond_program(&config, max_text, max_ref);
     let adaln_graph = adaln_program(&config, MAX_ADALN_STEPS);
@@ -631,7 +699,7 @@ pub fn transformer(
         Box::new(ArcOffer(Arc::clone(&adapted))),
         0,
         rules.clone(),
-        target,
+        target.clone(),
     )?;
     let adaln = build_stage(
         adaln_graph,

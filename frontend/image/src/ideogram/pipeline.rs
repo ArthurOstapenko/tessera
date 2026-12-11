@@ -290,6 +290,10 @@ impl Ideogram46 {
                 "bf16".into()
             };
         }
+        if opts.transformer_dtype.starts_with("nvfp4") && platform.mxfp8_tile().is_none() {
+            let msg = "--transformer-dtype nvfp4 needs FP4 block-scaled MMA: CUDA sm_120 or sm_121";
+            return Err(msg.into());
+        }
         if opts.text_encoder_dtype == "auto" {
             opts.text_encoder_dtype = "bf16".into();
         }

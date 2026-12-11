@@ -1,12 +1,13 @@
 //! Generic Pins-driven load-time weight repacking for streamed bundles.
 
 use crate::names::Rule;
+use crate::stream::unpack_fp8_g128_slice;
 use crate::{Bundle, Failure, Stream, Weights, numbered};
 use tessera_checkpoint::Offer;
 use tessera_engine::form::{BF16_FORM, Load, named};
 use tessera_engine::mxfp8::{pack_f32_row, pack_mxfp8_scalar, pack_u16_row, widen_f16};
 use tessera_engine::{
-    DimExpr, E4M3, EpPart, Graph, MoeShard, Outer, Parts, PathSeg, Pins, Placement, Reads, Weight,
+    DimExpr, EpPart, Graph, MoeShard, Outer, Parts, PathSeg, Pins, Placement, Reads, Weight,
     WeightShare, shard_mode,
 };
 
@@ -629,22 +630,6 @@ enum Source<'a> {
     Form(&'static dyn Load, &'a [u8]),
 }
 
-/// Decodes `dst.len()` contiguous elements starting at `first` from `fp8_g128` bytes.
-fn unpack_fp8_g128_slice(bytes: &[u8], mut first: usize, mut dst: &mut [f32]) {
-    while !dst.is_empty() {
-        let blk = first / 128;
-        let off = first % 128;
-        let take = (128 - off).min(dst.len());
-        let raw = &bytes[blk * 132..blk * 132 + 132];
-        let scale = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-        for (o, &code) in dst[..take].iter_mut().zip(&raw[4 + off..4 + off + take]) {
-            *o = E4M3(code).to_f32() * scale;
-        }
-        first += take;
-        dst = &mut dst[take..];
-    }
-}
-
 impl Source<'_> {
     /// Copies `count` elements from `row` starting at `col` into `dst`.
     fn row(&self, row: usize, col: usize, stride: usize, dst: &mut [f32]) {
@@ -840,11 +825,19 @@ fn repack_2d(
         return repack_ec_mxfp8(src, stride, [r0, r_cnt, c0, c_cnt]);
     }
     if target.bytes(0) != 0 || !c_cnt.is_multiple_of(target.block()) {
+        // Rows widen on all cores, then pack whole.
         let mut all = vec![0.0f32; r_cnt * c_cnt];
-        for r in 0..r_cnt {
-            src.row(r0 + r, c0, stride, &mut all[r * c_cnt..(r + 1) * c_cnt]);
-        }
-        return target.pack(&all);
+        let rows = r_cnt.div_ceil(std::thread::available_parallelism().map_or(4, |n| n.get()));
+        std::thread::scope(|s| {
+            for (i, part) in all.chunks_mut(rows * c_cnt).enumerate() {
+                s.spawn(move || {
+                    for (j, row) in part.chunks_mut(c_cnt).enumerate() {
+                        src.row(r0 + i * rows + j, c0, stride, row);
+                    }
+                });
+            }
+        });
+        return target.pack_shape(&[r_cnt, c_cnt], &all);
     }
     let row_out = target.bytes(c_cnt);
     let mut out = vec![0u8; r_cnt * row_out];
