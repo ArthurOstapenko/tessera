@@ -1,20 +1,23 @@
-//! Request images decoded one at a time, at used sizes.
+//! Request images, decoded and screened before the queue.
 
-use crate::ideogram::request::Plan;
-use crate::ideogram::safety::{HiveKeys, screen_image};
+use crate::ideogram::request::{Plan, prompts};
+use crate::ideogram::safety::{HiveKeys, screen_image, screen_prompt};
 use crate::ideogram::schedule::{fitted_reference, snap_reference_size};
 use crate::ideogram::step::{decode_gray_mask, rgb_image_to_rgba};
 use crate::snapback::{GrayMask, SnapbackParams, diff_snapback, small_snapback};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use tessera_tasks::Error;
 use tessera_tasks::api::{Image, ImageRequest, InvalidRequest};
 use tessera_tasks::vision::{RgbImage, decode_image, resize_bicubic, resize_lanczos};
 
 type Resize = fn(&[u8], usize, usize, usize, usize) -> Vec<u8>;
 
+/// Held while a request image decodes whole.
+static DECODING: Mutex<()> = Mutex::new(());
+
 /// One prompt's references, at the sizes painting reads.
-pub(crate) struct Piece<'a> {
-    pub(crate) prompt: &'a str,
+pub(crate) struct Piece {
+    pub(crate) prompt: String,
     /// Each reference at the size the VAE encodes.
     pub(crate) refs: Vec<Arc<RgbImage>>,
     /// The first reference at the output size, for snapback.
@@ -34,10 +37,10 @@ fn fit(im: &RgbImage, size: (usize, usize), resize: Resize) -> RgbImage {
     }
 }
 
-impl<'a> Piece<'a> {
-    pub(crate) fn new(prompt: &'a str) -> Self {
+impl Piece {
+    pub(crate) fn new(prompt: &str) -> Self {
         Self {
-            prompt,
+            prompt: prompt.to_string(),
             refs: Vec::new(),
             restore: None,
             probe: None,
@@ -45,8 +48,13 @@ impl<'a> Piece<'a> {
         }
     }
 
-    /// Keeps reference `im` snapped, and first at `restore` size.
-    pub(crate) fn keep(&mut self, im: RgbImage, restore: Option<(usize, usize)>, plan: &Plan) {
+    /// Keeps `im` snapped, first also at `restore`. Returns the largest.
+    pub(crate) fn keep(
+        &mut self,
+        im: &RgbImage,
+        restore: Option<(usize, usize)>,
+        plan: &Plan,
+    ) -> Arc<RgbImage> {
         let size = (im.width, im.height);
         let first = self.refs.is_empty();
         // A fitted plan scales references as the output, as unfitted.
@@ -60,27 +68,69 @@ impl<'a> Piece<'a> {
             (false, None) => snap_reference_size(size.0, size.1),
         };
         let restore = restore.filter(|_| first);
-        // Snapback fits its reference with Lanczos, as here.
-        let restored = restore.filter(|&r| r != size);
-        let restored = restored.map(|r| Arc::new(fit(&im, r, resize_lanczos)));
         if restore.is_some() && plan.fitted {
-            self.probe = Some(fit(&im, plan.size, resize_lanczos));
+            self.probe = Some(fit(im, plan.size, resize_lanczos));
         }
-        let snapped = (snap != size).then(|| Arc::new(fit(&im, snap, resize_bicubic)));
-        let im = Arc::new(im);
-        if restore.is_some() {
-            self.restore = Some(restored.unwrap_or_else(|| im.clone()));
-        }
-        self.refs.push(snapped.unwrap_or(im));
+        let whole = (snap == size || restore == Some(size)).then(|| Arc::new(im.clone()));
+        let at = |to: (usize, usize), resize: Resize| match (&whole, to == size) {
+            (Some(whole), true) => whole.clone(),
+            _ => Arc::new(fit(im, to, resize)),
+        };
+        let snapped = at(snap, resize_bicubic);
+        self.refs.push(snapped.clone());
+        // Snapback fits its reference with Lanczos, as here.
+        self.restore = restore.map(|r| at(r, resize_lanczos));
+        self.restore.clone().unwrap_or(snapped)
     }
 }
 
-/// Decodes and screens reference `i` of a prompt.
-pub(crate) fn reference(i: usize, bytes: &[u8], hive: &HiveKeys) -> Result<RgbImage, Error> {
-    let what = format!("reference image {i}");
-    let im = decode_image(bytes).map_err(|e| InvalidRequest(format!("{what}: {e}")))?;
-    screen_image(hive, (&what, "input"), &im)?;
-    Ok(im)
+/// One request, decoded and screened before it waits.
+pub(crate) struct Job {
+    pub(crate) plan: Plan,
+    pub(crate) n: usize,
+    pub(crate) seed: u32,
+    pub(crate) pieces: Vec<Piece>,
+    /// Each prompt's encoded references, for Magic Prompt.
+    pub(crate) magic: Vec<Vec<Vec<u8>>>,
+    pub(crate) finish: Finish,
+}
+
+impl Job {
+    /// Screens prompts and references, decoding each at used sizes.
+    pub(crate) fn prepare(req: &ImageRequest, plan: Plan, hive: &HiveKeys) -> Result<Job, Error> {
+        let all = prompts(req);
+        for (prompt, _) in &all {
+            screen_prompt(hive, prompt)?;
+        }
+        let finish = Finish::new(req, &plan, hive)?;
+        let mut pieces = Vec::with_capacity(all.len());
+        let mut magic = Vec::with_capacity(all.len());
+        for (k, &(prompt, raw)) in all.iter().enumerate() {
+            let restore = plan.restores[k].then(|| plan.out());
+            let mut piece = Piece::new(prompt);
+            for (i, bytes) in raw.iter().enumerate() {
+                let what = format!("reference image {i}");
+                // One whole decode at a time bounds request memory.
+                let lock = DECODING.lock().unwrap_or_else(PoisonError::into_inner);
+                let im = decode_image(bytes).map_err(|e| InvalidRequest(format!("{what}: {e}")))?;
+                let used = piece.keep(&im, restore, &plan);
+                drop((lock, im));
+                // Hive sees the largest copy used, not the upload.
+                screen_image(hive, (&what, "input"), &used)?;
+            }
+            magic.push(raw.iter().filter(|_| plan.use_magic).cloned().collect());
+            pieces.push(piece);
+        }
+        let (n, seed) = (req.n.max(1), req.seed);
+        Ok(Job {
+            plan,
+            n,
+            seed,
+            pieces,
+            magic,
+            finish,
+        })
+    }
 }
 
 /// Steps every decoded output of one request goes through.

@@ -1,11 +1,12 @@
 //! End-to-end Ideogram 4.6 dev text-to-image and image-to-image pipeline.
 
-use crate::ideogram::intake::{Finish, Piece, reference};
+use crate::http::Refused;
+use crate::ideogram::intake::{Finish, Job, Piece};
 use crate::ideogram::magic::mode::{fetch_adapter, has_adapter, open_engine, planned_bytes};
 use crate::ideogram::magic::{Ask, Expansion, Fault, MagicEngine, lowest_terms_aspect};
 use crate::ideogram::overlap::pipelined;
-use crate::ideogram::request::{Plan, Rules, caption_ids, check, drawable, prompt_ids, prompts};
-use crate::ideogram::safety::{HiveKeys, screen_prompt};
+use crate::ideogram::request::{Plan, Rules, caption_ids, check, drawable, prompt_ids};
+use crate::ideogram::safety::HiveKeys;
 use crate::ideogram::schedule::{
     AE_SCALE_FACTOR, LogitNormalSchedule, MAX_REF_TOKENS, MAX_TEXT_TOKENS, PIXELS_PER_OUTPUT_TOKEN,
     QWEN3_VL_TAPS, TURBO_ALPHA, TURBO_MU, TURBO_STD, TURBO_STEPS, plan_tokens,
@@ -24,14 +25,14 @@ use tessera_engine::form::BF16_FORM;
 use tessera_engine::ideogram46::{IN_CHANNELS, MAX_ADALN_STEPS, REF_ROWS, STEP_ROWS, TEXT_ROWS};
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::{Compute, Knobs, Model, Recipe, Settings, Site, Tensor};
-use tessera_http::Peer;
+use tessera_http::{Drain, Peer};
 use tessera_overlay::OverlaySpec;
 use tessera_tasks::api::{
     GenerateImage, Image, ImageRequest, InvalidRequest, Painted, Sizes, Tokens,
 };
 use tessera_tasks::flow::{Hook, Scripted, Step};
 use tessera_tasks::klein::noise;
-use tessera_tasks::vision::RgbImage;
+use tessera_tasks::vision::{RgbImage, decode_image};
 use tessera_tasks::{Error, Worker};
 use tessera_tokenize::hf::Hf;
 
@@ -132,6 +133,8 @@ pub struct Ideogram46 {
     /// Whether offload leaves Magic Prompt open between requests.
     keep_magic: bool,
     pub hook: Option<Box<dyn Hook>>,
+    /// The running job's client: the job stops once it leaves.
+    client: Option<Peer>,
 }
 
 impl Ideogram46 {
@@ -368,6 +371,7 @@ impl Ideogram46 {
             offload,
             keep_magic,
             hook,
+            client: None,
         };
         let will_magic = matches!(pipe.opts.magic_mode, MagicMode::Local | MagicMode::Auto)
             && has_adapter(&pipe.dir);
@@ -551,50 +555,55 @@ impl Ideogram46 {
         }
     }
 
-    /// Makes `req.n` images for each prompt, as `plan` checked.
-    fn run_request(&mut self, req: &ImageRequest, plan: &Plan) -> Result<Vec<Painted>, Error> {
-        let all = prompts(req);
-        let hive = self.opts.hive.clone();
-        for (prompt, _) in &all {
-            screen_prompt(&hive, prompt)?;
+    /// Runs `job` for `client`, unless the server stops first.
+    fn serve(&mut self, mut job: Job, client: Option<Peer>) -> Result<Vec<Painted>, Error> {
+        if Drain::stopped() {
+            let stopping = "the server is stopping: retry on another one";
+            return Err(Refused::new(503, "server_shutting_down", stopping).into());
         }
-        let finish = Finish::new(req, plan, &hive)?;
-        let mut pieces = Vec::with_capacity(all.len());
-        let mut expansions = Vec::with_capacity(all.len());
-        for (k, &(prompt, raw)) in all.iter().enumerate() {
-            let restore = plan.restores[k].then(|| plan.out());
-            let mut piece = Piece::new(prompt);
+        self.client = client;
+        let painted = self.run_job(&mut job);
+        self.client = None;
+        painted
+    }
+
+    /// Fails once the client left: nobody reads the answer.
+    fn wanted(&self) -> Result<(), Error> {
+        match self.client.as_ref().is_some_and(Peer::left) {
+            true => Err(Refused::new(499, "client_closed_request", "the client left").into()),
+            false => Ok(()),
+        }
+    }
+
+    /// Makes `job.n` images for each prompt, as its plan checked.
+    fn run_job(&mut self, job: &mut Job) -> Result<Vec<Painted>, Error> {
+        let plan = &job.plan;
+        let mut expansions = Vec::with_capacity(job.pieces.len());
+        for (piece, raw) in job.pieces.iter().zip(std::mem::take(&mut job.magic)) {
+            self.wanted()?;
             // Magic Prompt reads a prompt's full references together.
-            let mut full = Vec::new();
-            for (i, bytes) in raw.iter().enumerate() {
-                let im = reference(i, bytes, &hive)?;
-                match plan.use_magic {
-                    true => full.push(im),
-                    false => piece.keep(im, restore, plan),
-                }
-            }
-            expansions.push(self.expand(plan, (prompt, raw), &full, req.seed)?);
-            for im in full {
-                piece.keep(im, restore, plan);
-            }
-            pieces.push(piece);
+            let full: Result<Vec<_>, _> = raw.iter().map(|b| decode_image(b)).collect();
+            expansions.push(self.expand(plan, (&piece.prompt, &raw), &full?, job.seed)?);
         }
+        self.wanted()?;
         if self.offload && !self.keep_magic {
             self.magic = None;
         }
-        let mut captions = Vec::with_capacity(pieces.len());
-        for (piece, exp) in pieces.iter().zip(&expansions) {
-            let caption = exp.as_ref().map_or(piece.prompt, |e| e.caption.as_str());
+        let mut captions = Vec::with_capacity(job.pieces.len());
+        for (piece, exp) in job.pieces.iter().zip(&expansions) {
+            let caption = exp
+                .as_ref()
+                .map_or(piece.prompt.as_str(), |e| e.caption.as_str());
             captions.push((caption, !piece.refs.is_empty(), exp.is_some()));
         }
         let written: Vec<_> = captions.iter().map(|&(c, _, magic)| (c, magic)).collect();
         self.verify_captions(&written, plan.verify)?;
         let ids = caption_ids(&self.rules.tokenizer, &captions)?;
-        let n = req.n.max(1);
-        let mut painted = Vec::with_capacity(n * pieces.len());
-        for (k, (piece, exp)) in pieces.iter().zip(&expansions).enumerate() {
-            let seed = u64::from(req.seed).wrapping_add((k * n) as u64);
-            for image in self.paint(plan, piece, &ids[k], (seed, n), &finish)? {
+        let n = job.n;
+        let mut painted = Vec::with_capacity(n * job.pieces.len());
+        for (k, (piece, exp)) in job.pieces.iter().zip(&expansions).enumerate() {
+            let seed = u64::from(job.seed).wrapping_add((k * n) as u64);
+            for image in self.paint(plan, piece, &ids[k], (seed, n), &job.finish)? {
                 painted.push(Painted {
                     image,
                     caption: exp.as_ref().map(|e| e.caption.clone()),
@@ -677,11 +686,15 @@ impl Ideogram46 {
             self.cond_model = None;
             self.adaln_model = None;
             self.step_model = None;
-            let decode = |z: Vec<f32>| self.vae_decoder(grid_h, grid_w)?.decode(&z);
+            let decode = |z: Vec<f32>| {
+                self.wanted()?;
+                self.vae_decoder(grid_h, grid_w)?.decode(&z)
+            };
             pipelined(latents, decode, finish)?
         } else {
             let make = |sample_i| {
                 let z = self.denoise(&denoise, &mut mods, sample_i)?;
+                self.wanted()?;
                 self.vae_decoder(grid_h, grid_w)?.decode(&z)
             };
             pipelined(0..n, make, finish)?
@@ -710,6 +723,7 @@ impl Ideogram46 {
         );
         let mut moved: Option<f32> = None;
         for idx in 0..steps {
+            self.wanted()?;
             let t_curr = moved.take().unwrap_or_else(|| sched.at(idx, steps));
             let mut step_ctx = Step {
                 index: idx,
@@ -879,12 +893,10 @@ impl GenerateImage for Ideogram46Worker {
 
     fn generate_painted(&self, req: &ImageRequest) -> Result<Vec<Painted>, Error> {
         let plan = check(req, &self.rules)?;
-        let (req, peer) = (req.clone(), Peer::current());
-        self.worker
-            .run(move |p| match peer.as_ref().is_some_and(Peer::left) {
-                true => Err("the client closed the connection while queued".into()),
-                false => p.run_request(&req, &plan),
-            })?
+        // Decoding and Hive run here, not on the worker.
+        let job = Job::prepare(req, plan, &self.rules.opts.hive)?;
+        let client = Peer::current();
+        self.worker.run(move |p| p.serve(job, client))?
     }
 }
 

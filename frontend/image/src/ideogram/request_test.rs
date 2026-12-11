@@ -1,6 +1,7 @@
-use super::intake::Piece;
+use super::intake::{Job, Piece};
 use super::pipeline::IdeogramOptions;
 use super::request::{Rules, caption_ids, check};
+use super::safety::HiveKeys;
 use std::sync::Arc;
 use tessera_tasks::api::{ImageRequest, error_status};
 use tessera_tasks::vision::RgbImage;
@@ -88,6 +89,11 @@ fn refuses_before_queueing() {
     let mut fine = cat();
     (fine.steps, fine.prompt) = (Some(100), "a <think> b".into());
     assert_eq!(check(&fine, &rules()).unwrap().steps, 100);
+    // A header without pixels fails before the queue.
+    fine.references = photos(1);
+    let job = Job::prepare(&fine, check(&fine, &rules()).unwrap(), &HiveKeys::default());
+    let err = job.err().unwrap();
+    assert!(error_status(&err) == 400 && err.to_string().starts_with("reference image 0"));
 }
 
 #[test]
@@ -102,15 +108,12 @@ fn big_photo_edits() {
     let mut piece = Piece::new("p");
     for (width, height) in [(4032, 3024), (1024, 768)] {
         let pixels = vec![0; width * height * 3];
-        piece.keep(
-            RgbImage {
-                width,
-                height,
-                pixels,
-            },
-            Some(plan.out()),
-            &plan,
-        );
+        let im = RgbImage {
+            width,
+            height,
+            pixels,
+        };
+        piece.keep(&im, Some(plan.out()), &plan);
     }
     let vae: Vec<_> = piece.refs.iter().map(|r| (r.width, r.height)).collect();
     assert_eq!(vae, [(1152, 864), (320, 256)]);
