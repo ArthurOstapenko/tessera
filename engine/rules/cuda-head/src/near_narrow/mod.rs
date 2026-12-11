@@ -86,7 +86,8 @@ impl NearNarrow {
     fn smem(self) -> usize {
         let k = self.taps * self.cin;
         let w = self.cout * k;
-        let extra = if self.narrow_out { 0 } else { NN_WARPS * k };
+        // Narrow outputs pad one word per eight weights.
+        let extra = if self.narrow_out { w / 8 } else { NN_WARPS * k };
         (w + extra) * 4
     }
 }

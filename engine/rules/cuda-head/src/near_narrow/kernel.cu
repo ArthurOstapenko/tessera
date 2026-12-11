@@ -70,7 +70,7 @@ TESSERA_FN void near_narrow_out_bf16_vec8(
 #pragma unroll
             for (u32 co = 0u; co < MAX_CO; co++) {
                 if (co < cout) {
-                    const float* wp = sw + co * k + col;
+                    const float* wp = sw + (co * k + col) / 8u * 9u;
                     float a = acc[co];
                     a = fmaf(x0, wp[0], a);
                     a = fmaf(x1, wp[1], a);
@@ -187,12 +187,14 @@ extern "C" __global__ __launch_bounds__(NN_THREADS, NN_MIN_BLK) void near_narrow
     const u32 k = taps * cin;
     const u32 w_elems = cout * k;
     const u32 tid = threadIdx.x;
+    // Padding a word per 8 weights spreads lanes over banks.
+    const bool vec8 = x_bf16 && (cin & 7u) == 0u;
     for (u32 i = tid; i < w_elems; i += NN_THREADS) {
-        sw[i] = nn_ld(w, u64(i), w_bf16);
+        sw[vec8 ? i + (i >> 3u) : i] = nn_ld(w, u64(i), w_bf16);
     }
     __syncthreads();
 
-    if (x_bf16 && (cin & 7u) == 0u) {
+    if (vec8) {
         const u32 hw = tid >> 4u;
         const u32 hlane = tid & 15u;
         const u32 base = blockIdx.x * NN_OUT_ROWS + hw * 4u;
