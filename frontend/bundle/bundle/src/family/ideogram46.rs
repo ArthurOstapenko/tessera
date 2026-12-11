@@ -608,7 +608,8 @@ fn pick_repack(form: Option<&str>, layers: u64) -> Result<Picker> {
         align: [16, 256],
         min_cols: 256,
     };
-    let (mut edge, mut kept): (u64, Vec<&'static str>) = (0, Vec::new());
+    // The first and last blocks keep MXFP8 unless `edge=0`.
+    let (mut edge, mut kept): (u64, Vec<&'static str>) = (1, Vec::new());
     for part in parts {
         match part.split_once('=') {
             Some(("edge", n)) => edge = n.parse().map_err(|e| format!("`{part}`: {e}"))?,
