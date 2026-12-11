@@ -40,7 +40,7 @@ impl<V> Default for Lru<V> {
     }
 }
 
-/// Device and host table bytes a cached model holds.
+/// The device bytes of a cached model.
 pub(super) trait Held {
     fn held_bytes(&self) -> u64;
 }
@@ -148,9 +148,10 @@ impl Held for Vae {
     }
 }
 
-/// Host bytes of resident `u32` index tables.
-fn table_bytes(sizes: &[[u64; 2]]) -> u64 {
-    sizes.iter().map(|[h, w]| h * w * 4 * TAPS).sum()
+/// A `u32` index table for `pixels` outputs, built when fed.
+fn table(pixels: usize, make: impl Fn() -> Vec<u32> + Send + 'static) -> Resident {
+    let shape = vec![pixels, TAPS as usize];
+    Resident::lazy(shape.clone(), move || Tensor::u32(shape.clone(), make()))
 }
 
 pub(super) struct VaeDecoder {
@@ -158,13 +159,11 @@ pub(super) struct VaeDecoder {
     grid: [usize; 2],
     neighbours: Vec<Resident>,
     out_hw: [usize; 2],
-    /// Host bytes of the index tables.
-    tables: u64,
 }
 
 impl Held for VaeDecoder {
     fn held_bytes(&self) -> u64 {
-        self.model.held_bytes() + self.tables
+        self.model.held_bytes()
     }
 }
 
@@ -190,17 +189,11 @@ impl VaeDecoder {
         let mut neighbours = Vec::with_capacity(d.sizes.len() * 2 - 1);
         for &[h, w] in &d.sizes {
             let (h, w) = (h as usize, w as usize);
-            neighbours.push(Resident::new(Tensor::u32(
-                vec![h * w, TAPS as usize],
-                neighbours_rect([h, w]),
-            )));
+            neighbours.push(table(h * w, move || neighbours_rect([h, w])));
         }
         for &[h, w] in &d.sizes[..d.sizes.len() - 1] {
             let (h, w) = (h as usize, w as usize);
-            neighbours.push(Resident::new(Tensor::u32(
-                vec![(2 * h) * (2 * w), TAPS as usize],
-                upsample_ids([h, w]),
-            )));
+            neighbours.push(table(4 * h * w, move || upsample_ids([h, w])));
         }
         let &[oh, ow] = d.sizes.last().ok_or("VAE decoder has no levels")?;
         Ok(Self {
@@ -208,7 +201,6 @@ impl VaeDecoder {
             grid,
             neighbours,
             out_hw: [oh as usize, ow as usize],
-            tables: table_bytes(&d.sizes) + table_bytes(&d.sizes[1..]),
         })
     }
 
@@ -241,13 +233,11 @@ pub(super) struct VaeEncoder {
     in_hw: [usize; 2],
     lat_hw: [usize; 2],
     ids: Vec<Resident>,
-    /// Host bytes of the index tables.
-    tables: u64,
 }
 
 impl Held for VaeEncoder {
     fn held_bytes(&self) -> u64 {
-        self.model.held_bytes() + self.tables
+        self.model.held_bytes()
     }
 }
 
@@ -266,16 +256,11 @@ impl VaeEncoder {
         let mut ids = Vec::with_capacity(e.sizes.len() * 2 - 1);
         for &[h, w] in &e.sizes {
             let (h, w) = (h as usize, w as usize);
-            ids.push(Resident::new(Tensor::u32(
-                vec![h * w, TAPS as usize],
-                neighbours_rect([h, w]),
-            )));
+            ids.push(table(h * w, move || neighbours_rect([h, w])));
         }
         for &[h, w] in &e.sizes[..e.sizes.len() - 1] {
             let (h, w) = (h as usize, w as usize);
-            let ds = downsample_ids([h, w]);
-            let ds = Tensor::u32(vec![(h / 2) * (w / 2), TAPS as usize], ds);
-            ids.push(Resident::new(ds));
+            ids.push(table((h / 2) * (w / 2), move || downsample_ids([h, w])));
         }
         let &[ih, iw] = e.sizes.first().ok_or("VAE encoder has no levels")?;
         Ok(Self {
@@ -283,7 +268,6 @@ impl VaeEncoder {
             in_hw: [ih as usize, iw as usize],
             lat_hw,
             ids,
-            tables: table_bytes(&e.sizes) + table_bytes(&e.sizes[1..]),
         })
     }
 

@@ -77,16 +77,41 @@ struct Layout {
 
 /// An input whose bytes never change, fed once per plan.
 pub struct Resident {
-    tensor: Tensor,
+    bytes: Bytes,
+    shape: Vec<usize>,
     id: u64,
+}
+
+/// Where a resident input's bytes come from.
+enum Bytes {
+    Kept(Tensor),
+    /// Built for each feed, then dropped.
+    Made(Box<dyn Fn() -> Tensor + Send>),
 }
 
 static RESIDENT_IDS: AtomicU64 = AtomicU64::new(1);
 
 impl Resident {
     pub fn new(tensor: Tensor) -> Self {
+        let shape = tensor.shape.clone();
+        Self::with(Bytes::Kept(tensor), shape)
+    }
+
+    /// An input of `shape` that `make` builds for each feed.
+    pub fn lazy(shape: Vec<usize>, make: impl Fn() -> Tensor + Send + 'static) -> Self {
+        Self::with(Bytes::Made(Box::new(make)), shape)
+    }
+
+    fn with(bytes: Bytes, shape: Vec<usize>) -> Self {
         let id = RESIDENT_IDS.fetch_add(1, Ordering::Relaxed);
-        Self { tensor, id }
+        Self { bytes, shape, id }
+    }
+
+    fn host(&self) -> Cow<'_, Tensor> {
+        match &self.bytes {
+            Bytes::Kept(t) => Cow::Borrowed(t),
+            Bytes::Made(make) => Cow::Owned(make()),
+        }
     }
 }
 
@@ -105,7 +130,7 @@ impl<'a> Input<'a> {
     fn shape(self) -> &'a [usize] {
         match self {
             Self::Host(t) => &t.shape,
-            Self::Resident(r) => &r.tensor.shape,
+            Self::Resident(r) => &r.shape,
             Self::Handoff(h) => &h.shape,
         }
     }
@@ -114,7 +139,7 @@ impl<'a> Input<'a> {
     fn host(self) -> Result<Cow<'a, Tensor>, Error> {
         match self {
             Self::Host(t) => Ok(Cow::Borrowed(t)),
-            Self::Resident(r) => Ok(Cow::Borrowed(&r.tensor)),
+            Self::Resident(r) => Ok(r.host()),
             Self::Handoff(h) => h.to_host().map(Cow::Owned),
         }
     }
@@ -644,9 +669,13 @@ fn prepare_and_feed(
     let entry = &g.entries[0];
     for (at, (input, port)) in inputs.iter().zip(&entry.inputs).enumerate() {
         let axes = &port.ty.shape;
-        let filled = match input {
-            Input::Handoff(_) => true,
-            _ => input.host()?.filled(),
+        let filled = match *input {
+            Input::Host(t)
+            | Input::Resident(Resident {
+                bytes: Bytes::Kept(t),
+                ..
+            }) => t.filled(),
+            _ => true,
         };
         if !bound.is_empty() && (!filled || input.shape() != extents(g, axes, &sizes)) {
             return Err(tessera_run::Error::InputShape(at).into());
