@@ -228,14 +228,14 @@ fn on_cuda(g: &Graph, mut ins: Vec<Tensor>, (x, bnd, want): Emu, smooth: bool, t
     for fp8 in [true, false] {
         let pv = ["fp8_pv=0", "fp8_pv=1"][usize::from(fp8)];
         let sm = ["smooth_k=0", "smooth_k=1"][usize::from(smooth)];
-        let knobs = ["enable=1", pv, sm];
-        let plan = lower(
-            g,
-            0,
-            &[(Rows, ROWS as u64)],
-            &device(Some(&s), &knobs, true),
-        )
-        .unwrap();
+        let tiles = if smooth {
+            "full_tiles=0"
+        } else {
+            "full_tiles=1"
+        };
+        let knobs = ["enable=1", pv, sm, tiles];
+        let dev = device(Some(&s), &knobs, true);
+        let plan = lower(g, 0, &[(Rows, ROWS as u64)], &dev).unwrap();
         let got = floats(&open(plan, &s).unwrap().run(&views).unwrap()[0]);
         for h in 0..H {
             let (g, w) = (head(&got, h), head(want, h));

@@ -45,6 +45,7 @@ tessera_registry::knob_table! {
     l_codes = 0, knob 0..=1;
     rescale = 0, knob 0..=8;
     xpre = 1, knob 0..=1;
+    full_tiles = 0, knob 0..=1;
 }
 
 /// Bytes of a pack, as `sage_pack` lays it out.
@@ -321,7 +322,7 @@ fn prep_load(k: &SagePrep, _: usize) -> Option<Load> {
     load = attn_load,
     load_key = load_key((
         self.attn.load_key(),
-        [self.fp8, self.y_bf16, self.l_codes, self.xpre],
+        [self.fp8, self.y_bf16, self.l_codes, self.xpre, self.full_tiles],
         [self.q_smem, self.rescale],
     )),
     unproven,
@@ -332,6 +333,7 @@ struct SageAttend {
     fp8: bool,
     y_bf16: bool,
     l_codes: bool,
+    full_tiles: bool,
     q_smem: usize,
     rescale: usize,
     /// Writes the `o` GEMM's MXFP8 tiles, not rows.
@@ -367,6 +369,7 @@ fn attn_source_of(k: &SageAttend) -> Source {
         (k.y_bf16, "SAGE_Y_BF16"),
         (k.fp8 && k.l_codes, "SAGE_L_CODES"),
         (k.xpre, "SAGE_XPRE"),
+        (k.full_tiles, "SAGE_FULL_TILES"),
     ];
     defs.extend(flags.into_iter().filter_map(|(on, d)| on.then_some((d, 1))));
     attn_with("sage_attn", defs)
@@ -567,6 +570,7 @@ fn sage_ways(tree: &Tree, at: T, xpre: Option<[usize; 3]>) -> Option<Vec<Vec<Dra
             fp8,
             y_bf16,
             l_codes: tune.l_codes() == 1,
+            full_tiles: !fp8 && tune.full_tiles() == 1,
             q_smem: if fp8 {
                 tune.q_smem()
             } else {

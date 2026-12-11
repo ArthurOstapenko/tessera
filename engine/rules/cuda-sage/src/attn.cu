@@ -261,10 +261,17 @@ extern "C" __global__ __launch_bounds__(SG_THREADS, SG_ATTN_BLOCKS) void sage_at
     }
     prim::block_sync();
     u32 kv_start = m, kv_end = 0u;
+#ifdef SAGE_FULL_TILES
+    u32 full_from = 0u, full_to = m;
+#endif
 #pragma unroll
     for (u32 w = 0u; w < SG_WARPS; w++) {
         kv_start = min(kv_start, s_win[w][0]);
         kv_end = max(kv_end, s_win[w][3]);
+#ifdef SAGE_FULL_TILES
+        full_from = max(full_from, s_win[w][1]);
+        full_to = min(full_to, s_win[w][2]);
+#endif
     }
     kv_start &= ~(SG_BK - 1u);
 
@@ -299,10 +306,10 @@ extern "C" __global__ __launch_bounds__(SG_THREADS, SG_ATTN_BLOCKS) void sage_at
     float o[32][4] = {};
     float m0 = SA_NEG, m1 = SA_NEG, l0 = 0.0f, l1 = 0.0f;
     u32 buf = 0u;
-    for (u32 k0 = kv_start; k0 < kv_end; k0 += SG_BK, buf ^= 1u) {
+    auto step = [&](u32 k0, bool full) {
         sage_wait0();
         prim::block_sync();
-        bool more = k0 + SG_BK < kv_end;
+        bool more = full || k0 + SG_BK < kv_end;
         u64 next = kt0 + k0 / SG_BK + 1u;
         if (more) {
             sa_load_v(sv[buf ^ 1u], pack, pk, next, tid);
@@ -310,7 +317,7 @@ extern "C" __global__ __launch_bounds__(SG_THREADS, SG_ATTN_BLOCKS) void sage_at
             sage_commit();
         }
         u32 w_lo = s_win[warp][0], w_hi = s_win[warp][3];
-        bool on = w_lo < w_hi && k0 + SG_BK > w_lo && k0 < w_hi;
+        bool on = full || (w_lo < w_hi && k0 + SG_BK > w_lo && k0 < w_hi);
         float sc[8][4];
         if (on) {
             const SageK& kt = sk[SA_KS == 2u ? buf : 0u];
@@ -333,9 +340,9 @@ extern "C" __global__ __launch_bounds__(SG_THREADS, SG_ATTN_BLOCKS) void sage_at
                 sage_commit();
             }
         }
-        if (!on) continue;
+        if (!on) return;
         const SageV& s = sv[buf];
-        if (k0 < s_win[warp][1] || k0 + SG_BK > s_win[warp][2]) {
+        if (!full && (k0 < s_win[warp][1] || k0 + SG_BK > s_win[warp][2])) {
             u32 r0 = warp * 16u + g;
             u32 f0 = s_from[r0], e0 = s_to[r0], f1 = s_from[r0 + 8u], e1 = s_to[r0 + 8u];
 #pragma unroll
@@ -410,7 +417,15 @@ extern "C" __global__ __launch_bounds__(SG_THREADS, SG_ATTN_BLOCKS) void sage_at
 #endif
         l0 += sa_quad(s0, true);
         l1 += sa_quad(s1, true);
-    }
+    };
+    u32 k0 = kv_start;
+#ifdef SAGE_FULL_TILES
+    // Keep the pack's aligned K origin across partial tiles.
+    for (; k0 < kv_end && k0 < full_from; k0 += SG_BK, buf ^= 1u) step(k0, false);
+    // Every query sees this tile. Another tile follows.
+    for (; k0 + SG_BK < full_to; k0 += SG_BK, buf ^= 1u) step(k0, true);
+#endif
+    for (; k0 < kv_end; k0 += SG_BK, buf ^= 1u) step(k0, false);
 
     sa_tile(m, heads, kv_heads, hq, qt);
     u32 r0 = qt * SG_BQ + warp * 16u + g, r1 = r0 + 8u;

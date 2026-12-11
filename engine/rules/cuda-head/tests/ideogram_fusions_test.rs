@@ -31,36 +31,21 @@ impl Rng {
 }
 
 fn pack_tensor(shape: Vec<usize>, vals: &[f32], bf16: bool) -> Tensor {
-    match bf16 {
-        false => Tensor::f32(shape, vals.to_vec()),
-        true => {
-            let mut bytes = Vec::with_capacity(vals.len() * 2);
-            for &v in vals {
-                let bits = v.to_bits();
-                let lsb = (bits >> 16) & 1;
-                let h = ((bits.wrapping_add(0x7FFF + lsb)) >> 16) as u16;
-                bytes.extend_from_slice(&h.to_le_bytes());
-            }
-            Tensor::from_bytes(shape, DType::Bf16, &bytes)
-        }
+    if bf16 {
+        Tensor::from_bytes(shape, DType::Bf16, &BF16_FORM.pack(vals))
+    } else {
+        Tensor::f32(shape, vals.to_vec())
     }
 }
 
 fn as_f32(t: &Tensor) -> Vec<f32> {
-    if t.dtype() == DType::F32 {
-        return t.floats().unwrap().to_vec();
-    }
-    t.bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&[lo, hi]| f32::from_bits(u32::from(u16::from_le_bytes([lo, hi])) << 16))
-        .collect()
+    t.view().to_f32().unwrap()
 }
 
 /// Knobs the Ideogram recipes set, as `kernel:knob`.
 const IDEOGRAM: &str = "cuda_adaln:enable cuda_dual_swiglu_mxfp8:enable cuda_flash_d512:enable \
     cuda_group_norm:enable cuda_mm_mxfp8_128_multi:fused_readers \
+    cuda_nvfp4_dual:enable cuda_nvfp4_mm:enable \
     cuda_qkv_norm_mrope:enable cuda_swiglu_mxfp8:enable fast_mm_mxfp8_mx8:tile_rereads \
     near_narrow_cuda:enable";
 
@@ -299,22 +284,18 @@ fn adaln_fused_cuda_parity() {
             rng.vec(width, 0.7),
             rng.vec(4 * width, 0.7),
         );
-        let f_ins = [
-            Tensor::f32(vec![rows, width], x.clone()),
-            Tensor::f32(vec![rows, width], b.clone()),
-            Tensor::f32(vec![width], wp.clone()),
-            Tensor::f32(vec![width], wn.clone()),
-            Tensor::f32(vec![1, 4 * width], m4.clone()),
-        ];
-        let want = interp_run(&adaln_build(width, 0, DType::F32, 0), &[], 0, &f_ins).unwrap();
-        let ins = [
-            pack_tensor(vec![rows, width], &x, bf16),
-            pack_tensor(vec![rows, width], &b, bf16),
-            pack_tensor(vec![width], &wp, bf16),
-            pack_tensor(vec![width], &wn, bf16),
-            pack_tensor(vec![1, 4 * width], &m4, bf16),
-        ];
-        let got = run_gpu(plan, s, &ins);
+        let inputs = |mode| {
+            [
+                pt(&[rows, width], &x, mode),
+                pt(&[rows, width], &b, mode),
+                pt(&[width], &wp, mode),
+                pt(&[width], &wn, mode),
+                pt(&[1, 4 * width], &m4, mode),
+            ]
+        };
+        let g = adaln_build(width, 0, DType::F32, 0);
+        let want = interp_run(&g, &[], 0, &inputs(false)).unwrap();
+        let got = run_gpu(plan, s, &inputs(bf16));
         for (i, tag) in [(0, "adaln out"), (1, "adaln sum")] {
             let (g, w) = (as_f32(&got[i]), want[i].floats().unwrap());
             check_close(&g, w, min_cos, max_rel, tag);
@@ -329,28 +310,16 @@ fn qkv_mrope_graph(heads: u64, hd: u64, dt: DType) -> Graph {
         role: Role::Positions,
         ty: TT::new(vec![Rows.into(), 3u64.into()], DType::U32),
     };
-    let [qkv, wq, wk, coords] = m.entry(
-        Forward,
-        [
-            kp(vec![Rows.into(), (3 * h).into()], dt),
-            kp(vec![hd.into()], dt),
-            kp(vec![hd.into()], dt),
-            p_coords,
-        ],
-    );
-    let (qn, kn) = (Norm::of(wq), Norm::of(wk));
-    let sh = vec![Rows.into(), heads.into(), hd.into()];
-    let q = qkv
-        .slice(1, 0u64, h)
-        .reshape(sh.clone())
-        .rms_norm(&qn, 1e-5)
-        .mrope(&coords, 5_000_000.0, [88, 20, 20], true);
-    let k = qkv.slice(1, h, h).reshape(sh).rms_norm(&kn, 1e-5).mrope(
-        &coords,
-        5_000_000.0,
-        [88, 20, 20],
-        true,
-    );
+    let x = kp(vec![Rows.into(), (3 * h).into()], dt);
+    let w = kp(vec![hd.into()], dt);
+    let [qkv, wq, wk, coords] = m.entry(Forward, [x, w.clone(), w, p_coords]);
+    let rotate = |off: u64, weight| {
+        qkv.slice(1, off, h)
+            .reshape(vec![Rows.into(), heads.into(), hd.into()])
+            .rms_norm(&Norm::of(weight), 1e-5)
+            .mrope(&coords, 5e6, [88, 20, 20], true)
+    };
+    let (q, k) = (rotate(0, wq), rotate(h, wk));
     m.finish([(Role::Logits, &q), (Role::Taps, &k)])
 }
 
@@ -378,25 +347,17 @@ fn qkv_mrope_parity() {
         let coords: Vec<u32> = (0..rows as u32)
             .flat_map(|r| [r, 65536 + r * 3, 65536 + r * 5])
             .collect();
-        let want = interp_run(
-            &qkv_mrope_graph(heads as u64, hd as u64, DType::F32),
-            &[],
-            0,
-            &[
-                Tensor::f32(vec![rows, 3 * h], qkv.clone()),
-                Tensor::f32(vec![hd], wq.clone()),
-                Tensor::f32(vec![hd], wk.clone()),
+        let inputs = |mode| {
+            [
+                pt(&[rows, 3 * h], &qkv, mode),
+                pt(&[hd], &wq, mode),
+                pt(&[hd], &wk, mode),
                 Tensor::u32(vec![rows, 3], coords.clone()),
-            ],
-        )
-        .unwrap();
-        let ins = [
-            pack_tensor(vec![rows, 3 * h], &qkv, bf16),
-            pack_tensor(vec![hd], &wq, bf16),
-            pack_tensor(vec![hd], &wk, bf16),
-            Tensor::u32(vec![rows, 3], coords),
-        ];
-        let got = run_gpu(plan, s, &ins);
+            ]
+        };
+        let g = qkv_mrope_graph(heads as u64, hd as u64, DType::F32);
+        let want = interp_run(&g, &[], 0, &inputs(false)).unwrap();
+        let got = run_gpu(plan, s, &inputs(bf16));
         for (i, tag) in [(0, "qkv q"), (1, "qkv k")] {
             let (g, w) = (as_f32(&got[i]), want[i].floats().unwrap());
             check_close(&g, w, min_cos, max_rel, tag);
@@ -565,28 +526,17 @@ fn packed_fp8_parity() {
         }
         let sh = vec![rows, heads, hd];
         let bt = Tensor::u32(vec![rows, 2], bnd.clone());
-        let want = interp_run(
-            &mk_graph(DType::F32, false),
-            &[],
-            0,
-            &[
-                Tensor::f32(sh.clone(), qv.clone()),
-                Tensor::f32(sh.clone(), kv.clone()),
-                Tensor::f32(sh.clone(), vv.clone()),
+        let inputs = |mode| {
+            [
+                pt(&sh, &qv, mode),
+                pt(&sh, &kv, mode),
+                pt(&sh, &vv, mode),
                 bt.clone(),
-            ],
-        )
-        .unwrap();
-        let got = run_gpu(
-            plan,
-            s,
-            &[
-                pack_tensor(sh.clone(), &qv, bf16),
-                pack_tensor(sh.clone(), &kv, bf16),
-                pack_tensor(sh, &vv, bf16),
-                bt,
-            ],
-        );
+            ]
+        };
+        let g = mk_graph(DType::F32, false);
+        let want = interp_run(&g, &[], 0, &inputs(false)).unwrap();
+        let got = run_gpu(plan, s, &inputs(bf16));
         check_attn_rel(
             &as_f32(&got[0]),
             want[0].floats().unwrap(),
@@ -876,45 +826,83 @@ fn adaln_mxfp8_mm_parity() {
     check_out(&got_pre, &want_pre, 0, 0.996, 0.16, "adaln_pre_mm");
 }
 
+fn projected_qkv(dt: DType, heads: usize, rows: usize, output: Option<usize>) -> Graph {
+    let h = heads * 256;
+    let m = Model::new(vec![Dim::bounded(Rows, rows as u64)]);
+    let wo = output.map(|n| lin(&m, "o", n, h, dt));
+    let pos = |c: u64| Port {
+        role: Role::Positions,
+        ty: TT::new(vec![Rows.into(), c.into()], DType::U32),
+    };
+    let w = kp(vec![256u64.into()], dt);
+    let x = kp(vec![Rows.into(), (3 * h as u64).into()], dt);
+    let [qkv, wq, wk, at, b] = m.entry(Forward, [x, w.clone(), w, pos(3), pos(2)]);
+    let cols = h as u64;
+    let sh = vec![Rows.into(), (heads as u64).into(), 256u64.into()];
+    let part = |i: u64| qkv.slice(1, i * cols, cols).reshape(sh.clone());
+    let rotate = |i, w| {
+        part(i)
+            .rms_norm(&Norm::of(w), 1e-5)
+            .mrope(&at, 5e6, [88, 20, 20], true)
+    };
+    let (q, k) = (rotate(0, wq), rotate(1, wk));
+    let o = m.attend_packed(false, 0.0625, [&q, &k, &part(2)], &b);
+    let project = |wo| o.reshape(vec![Rows.into(), cols.into()]).matmul(&wo);
+    let out = wo.map(project).unwrap_or(o);
+    m.finish([(Role::Logits, &out)])
+}
+
+#[test]
+fn ideogram_dispatch() {
+    let g = projected_qkv(DType::Bf16, 18, 4160, Some(4608));
+    let pins = Pins::all(named("mxfp8_tile").unwrap())
+        .activations(BF16_FORM)
+        .outputs(BF16_FORM)
+        .site(tessera_lower::form::Site::Residual, BF16_FORM);
+    let mut dev = test_dev(None, BF16_FORM).pinned(pins);
+    for knob in [
+        "flash_packed_cuda:full_tiles=1,chip=sm_121",
+        "flash_packed_cuda:xpre=1,chip=sm_121",
+        "cuda_mm_mxfp8_ws:attn_out=1",
+        "cuda_mm_mxfp8_ws:group_square=8,rows=4160..4224,chip=sm_121",
+        "cuda_mm_mxfp8_ws:group_dual=8,rows=4160..4224,chip=sm_121",
+    ] {
+        dev.knobs.parse(knob).unwrap();
+    }
+    for late in [false, true] {
+        if late {
+            dev.knobs.parse("flash_sage_d256:enable=1").unwrap();
+            dev.knobs.parse("flash_sage_d256:fp8_pv=0").unwrap();
+        }
+        let plan = lower(&g, 0, &[(Rows, 4160)], &dev).unwrap();
+        let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+        let (prep, attn, flag) = if late {
+            (
+                "flash_sage_d256_qkv_bf16pv",
+                "flash_sage_d256_bf16pv",
+                "SAGE_XPRE",
+            )
+        } else {
+            (
+                "cuda_qkv_norm_mrope_qk",
+                "flash_packed_cuda_xpre",
+                "FA2_FULL_TILES",
+            )
+        };
+        assert_eq!(names, [prep, attn, "cuda_mm_mxfp8_ws"]);
+        let tessera_lower::Source::Fixed { text, .. } = plan.steps[1].kernel.source() else {
+            panic!("expected fixed CUDA attention");
+        };
+        assert!(text[Cuda].contains(&format!("#define {flag} 1")));
+    }
+}
+
 #[test]
 fn qkv_mrope_fp8_parity() {
     let gpu = cuda_run();
     let (rows, heads, hd, n_out) = (389usize, 12usize, 256usize, 1536usize);
     let h = heads * hd;
-    let mk_graph = |dt: DType, with_o: bool| {
-        let m = Model::new(vec![Dim::bounded(Rows, 512)]);
-        let wo = with_o.then(|| lin(&m, "o", n_out, h, dt));
-        let p_pos = |c: u64| Port {
-            role: Role::Positions,
-            ty: TT::new(vec![Rows.into(), c.into()], DType::U32),
-        };
-        let [qkv, wq, wk, coords, bounds] = m.entry(
-            Forward,
-            [
-                kp(vec![Rows.into(), (3 * h as u64).into()], dt),
-                kp(vec![(hd as u64).into()], dt),
-                kp(vec![(hd as u64).into()], dt),
-                p_pos(3),
-                p_pos(2),
-            ],
-        );
-        let sh = vec![Rows.into(), (heads as u64).into(), (hd as u64).into()];
-        let q = qkv
-            .slice(1, 0u64, h as u64)
-            .reshape(sh.clone())
-            .rms_norm(&Norm::of(wq), 1e-5)
-            .mrope(&coords, 5_000_000.0, [88, 20, 20], true);
-        let k = qkv
-            .slice(1, h as u64, h as u64)
-            .reshape(sh.clone())
-            .rms_norm(&Norm::of(wk), 1e-5)
-            .mrope(&coords, 5_000_000.0, [88, 20, 20], true);
-        let v = qkv.slice(1, (2 * h) as u64, h as u64).reshape(sh);
-        let o = m.attend_packed(false, 1.0 / (hd as f32).sqrt(), [&q, &k, &v], &bounds);
-        let project = |wo| o.reshape(vec![Rows.into(), (h as u64).into()]).matmul(&wo);
-        let out = wo.map(project).unwrap_or(o);
-        m.finish([(Role::Logits, &out)])
-    };
+    let mk_graph = |dt, with_o: bool| projected_qkv(dt, heads, rows, with_o.then_some(n_out));
     let coords: Vec<u32> = (0..rows as u32)
         .flat_map(|r| [r, 65536 + r * 3, 65536 + r * 5])
         .collect();
