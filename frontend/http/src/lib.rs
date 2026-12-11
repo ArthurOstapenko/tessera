@@ -118,31 +118,85 @@ thread_local! {
 
 /// The client of a request, to learn whether it left.
 #[derive(Clone)]
-pub struct Peer(Arc<TcpStream>);
+pub struct Peer(Arc<Client>);
+
+struct Client {
+    stream: TcpStream,
+    /// The request said `Connection: close`: FIN may be half-close.
+    single: AtomicBool,
+    /// The client left. Resets show once, so this latches.
+    gone: AtomicBool,
+}
 
 impl Peer {
+    fn new(stream: TcpStream) -> Self {
+        let single = AtomicBool::new(false);
+        let gone = AtomicBool::new(false);
+        Peer(Arc::new(Client {
+            stream,
+            single,
+            gone,
+        }))
+    }
+
     /// The client whose request this thread routes, if any.
     pub fn current() -> Option<Peer> {
         ROUTING.with(|r| r.borrow().clone())
     }
 
-    /// Whether the client closed its connection. Reads nothing.
-    #[cfg(unix)]
+    /// Whether the client left: reset, or FIN on keep-alive.
     pub fn left(&self) -> bool {
+        let client = &self.0;
+        if !client.gone.load(Ordering::Relaxed) && self.closed() {
+            client.gone.store(true, Ordering::Relaxed);
+        }
+        client.gone.load(Ordering::Relaxed)
+    }
+
+    /// Peeks one byte, reading nothing. Linux also polls hang-ups.
+    #[cfg(unix)]
+    fn closed(&self) -> bool {
         use std::os::fd::AsRawFd;
+        let fd = self.0.stream.as_raw_fd();
+        let fin = || !self.0.single.load(Ordering::Relaxed);
         let mut byte = 0u8;
         let peek = libc::MSG_PEEK | libc::MSG_DONTWAIT;
         // A one-byte peek into a live local buffer.
-        let got = unsafe { libc::recv(self.0.as_raw_fd(), (&raw mut byte).cast(), 1, peek) };
-        let waiting = || io::Error::last_os_error().kind() == ErrorKind::WouldBlock;
-        got == 0 || (got < 0 && !waiting())
+        let got = unsafe { libc::recv(fd, (&raw mut byte).cast(), 1, peek) };
+        match got {
+            0 => fin(),
+            ..0 => io::Error::last_os_error().kind() != ErrorKind::WouldBlock,
+            // Bytes wait: a hang-up behind them shows in a poll.
+            _ => hung_up(fd).is_some_and(|reset| reset || fin()),
+        }
     }
 
     /// Never known outside Unix.
     #[cfg(not(unix))]
-    pub fn left(&self) -> bool {
+    fn closed(&self) -> bool {
         false
     }
+}
+
+/// `Some(reset)` once the peer hung up, where Linux tells.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn hung_up(fd: std::os::fd::RawFd) -> Option<bool> {
+    let events = libc::POLLRDHUP;
+    let mut poll = libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    // One live descriptor, no wait.
+    let ready = unsafe { libc::poll(&mut poll, 1, 0) };
+    let reset = poll.revents & (libc::POLLERR | libc::POLLHUP) != 0;
+    (ready > 0 && (reset || poll.revents & events != 0)).then_some(reset)
+}
+
+/// Unknown on other Unix systems.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn hung_up(_fd: std::os::fd::RawFd) -> Option<bool> {
+    None
 }
 
 /// Chooses the connections to serve. Threads share one gate.
@@ -223,6 +277,11 @@ impl Drain {
         !self.closed.swap(true, Ordering::SeqCst)
     }
 
+    /// Whether requests are refused.
+    pub fn closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
     /// Whether no request is being answered.
     pub fn idle(&self) -> bool {
         self.busy.load(Ordering::SeqCst) == 0
@@ -289,6 +348,9 @@ pub struct Limits {
     pub max_head: usize,
     /// Time to read one request head, or to wait idle.
     pub head_timeout: Duration,
+    /// Time to read a request head past `gate`.
+    pub spare_timeout: Duration,
+    /// Time a body may pause, and per MiB in all.
     pub body_timeout: Duration,
     pub write_timeout: Duration,
     /// Time between `: keep-alive` lines in a quiet stream.
@@ -308,6 +370,8 @@ impl Default for Limits {
             max_body: 32 << 20,
             max_head: 64 << 10,
             head_timeout: Duration::from_secs(60),
+            // Health probes send their head at once.
+            spare_timeout: Duration::from_secs(5),
             body_timeout: Duration::from_secs(60),
             write_timeout: Duration::from_secs(60),
             keep_alive: Duration::from_secs(5),
@@ -427,14 +491,16 @@ where
     }
 }
 
-/// Answers one request past the gate: exempt paths, else 503.
+/// Answers a spare connection from its head: health, else 503.
 fn exempt(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -> Response) {
     let _ = stream.set_write_timeout(Some(limits.write_timeout));
-    let response = match read(&mut stream, &mut Vec::new(), limits) {
-        Ok(Some((request, _))) => {
-            let path = request.path.as_str();
-            match request.method == "GET" && limits.exempt.contains(&path) {
-                true => route(&request),
+    let deadline = Instant::now() + limits.spare_timeout;
+    let response = match read_head(&mut stream, &mut Vec::new(), limits, deadline) {
+        Ok(Some(head)) => {
+            let path = head.request.path.as_str();
+            let health = head.request.method == "GET" && limits.exempt.contains(&path);
+            match health && head.length == 0 && !head.chunked && !limits.drain.closed() {
+                true => route(&head.request),
                 false => refusal(503, limits),
             }
         }
@@ -447,8 +513,8 @@ fn exempt(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -> Re
 fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -> Response) {
     let _ = stream.set_write_timeout(Some(limits.write_timeout));
     let _ = stream.set_nodelay(true);
-    let peer = stream.try_clone().ok().map(|s| Peer(Arc::new(s)));
-    ROUTING.with(|r| *r.borrow_mut() = peer);
+    let peer = stream.try_clone().ok().map(Peer::new);
+    ROUTING.with(|r| *r.borrow_mut() = peer.clone());
     let mut buffer = Vec::new();
     loop {
         let (request, close) = match read(&mut stream, &mut buffer, limits) {
@@ -460,6 +526,9 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
                 return;
             }
         };
+        if let Some(peer) = &peer {
+            peer.0.single.store(close, Ordering::Relaxed);
+        }
         if request.method == "OPTIONS"
             && let Some(origin) = limits.cors.as_deref()
         {
@@ -494,14 +563,40 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
     }
 }
 
-/// Reads `dst` completely from `stream` before `deadline`.
-fn read_into(stream: &mut TcpStream, mut dst: &mut [u8], deadline: Instant) -> Result<(), Fail> {
-    while !dst.is_empty() {
-        let left = deadline.saturating_duration_since(Instant::now());
+/// Reads stop after a `gap` pause, or at `end`.
+#[derive(Clone, Copy)]
+struct Wait {
+    gap: Duration,
+    end: Instant,
+}
+
+impl Wait {
+    fn until(end: Instant) -> Self {
+        let gap = Duration::MAX;
+        Wait { gap, end }
+    }
+
+    /// A `bytes` body: `gap` a pause, and per MiB.
+    fn body(gap: Duration, bytes: usize) -> Self {
+        let mibs = u32::try_from(1 + bytes / (1 << 20)).unwrap_or(u32::MAX);
+        let end = Instant::now() + gap.saturating_mul(mibs);
+        Wait { gap, end }
+    }
+
+    /// Sets the read timeout to the time left.
+    fn arm(self, stream: &TcpStream) -> io::Result<()> {
+        let left = self.end.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(io::Error::from(ErrorKind::TimedOut).into());
+            return Err(ErrorKind::TimedOut.into());
         }
-        stream.set_read_timeout(Some(left))?;
+        stream.set_read_timeout(Some(left.min(self.gap)))
+    }
+}
+
+/// Reads `dst` completely from `stream` within `wait`.
+fn read_into(stream: &mut TcpStream, mut dst: &mut [u8], wait: Wait) -> Result<(), Fail> {
+    while !dst.is_empty() {
+        wait.arm(stream)?;
         let n = stream.read(dst)?;
         if n == 0 {
             return Err(Fail::Gone);
@@ -516,7 +611,7 @@ fn read_body(
     stream: &mut TcpStream,
     buffer: &mut Vec<u8>,
     length: usize,
-    deadline: Instant,
+    wait: Wait,
 ) -> Result<Vec<u8>, Fail> {
     if length == 0 {
         return Ok(Vec::new());
@@ -531,21 +626,26 @@ fn read_body(
     let have = buffer.len();
     body[..have].copy_from_slice(buffer);
     buffer.clear();
-    read_into(stream, &mut body[have..], deadline)?;
+    read_into(stream, &mut body[have..], wait)?;
     Ok(body)
 }
 
-/// Reads until `deadline`. `Ok(0)`: the peer closed.
-fn fill(stream: &mut TcpStream, buffer: &mut Vec<u8>, deadline: Instant) -> io::Result<usize> {
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        return Err(ErrorKind::TimedOut.into());
-    }
-    stream.set_read_timeout(Some(left))?;
+/// Reads within `wait`. `Ok(0)`: the peer closed.
+fn fill(stream: &mut TcpStream, buffer: &mut Vec<u8>, wait: Wait) -> io::Result<usize> {
+    wait.arm(stream)?;
     let mut chunk = [0u8; 8192];
     let n = stream.read(&mut chunk)?;
     buffer.extend_from_slice(&chunk[..n]);
     Ok(n)
+}
+
+/// A request without its body, and the body framing.
+struct Head {
+    request: Request,
+    length: usize,
+    chunked: bool,
+    expect: bool,
+    close: bool,
 }
 
 /// The next request, and whether to close after it.
@@ -555,6 +655,33 @@ fn read(
     limits: &Limits,
 ) -> Result<Option<(Request, bool)>, Fail> {
     let deadline = Instant::now() + limits.head_timeout;
+    let Some(mut got) = read_head(stream, buffer, limits, deadline)? else {
+        return Ok(None);
+    };
+    if got.expect && (got.chunked || got.length > buffer.len()) {
+        head(stream, 100, "", None, false, None)?;
+    }
+    let most = if got.chunked {
+        limits.max_body
+    } else {
+        got.length
+    };
+    let wait = Wait::body(limits.body_timeout, most);
+    got.request.body = match got.chunked {
+        true => read_chunked(stream, buffer, limits, wait)?,
+        false => read_body(stream, buffer, got.length, wait)?,
+    };
+    Ok(Some((got.request, got.close)))
+}
+
+/// The next request head, read before `deadline`.
+fn read_head(
+    stream: &mut TcpStream,
+    buffer: &mut Vec<u8>,
+    limits: &Limits,
+    deadline: Instant,
+) -> Result<Option<Head>, Fail> {
+    let wait = Wait::until(deadline);
     loop {
         let mut headers = [httparse::EMPTY_HEADER; 64];
         let mut parsed = httparse::Request::new(&mut headers);
@@ -565,7 +692,7 @@ fn read(
             }
             Ok(httparse::Status::Partial) => {
                 let idle = buffer.is_empty();
-                match fill(stream, buffer, deadline) {
+                match fill(stream, buffer, wait) {
                     Ok(0) if idle => return Ok(None),
                     Ok(0) => return Err(Fail::Gone),
                     Ok(_) => continue,
@@ -616,7 +743,7 @@ fn read(
         }
         let target = parsed.path.unwrap_or("/");
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
-        let mut request = Request {
+        let request = Request {
             method: parsed.method.unwrap_or("").to_string(),
             path: path.to_string(),
             query: query.to_string(),
@@ -624,15 +751,13 @@ fn read(
             body: Vec::new(),
         };
         buffer.drain(..used);
-        if expect && (chunked || length > buffer.len()) {
-            head(stream, 100, "", None, false, None)?;
-        }
-        let deadline = Instant::now() + limits.body_timeout;
-        request.body = match chunked {
-            true => read_chunked(stream, buffer, limits, deadline)?,
-            false => read_body(stream, buffer, length, deadline)?,
-        };
-        return Ok(Some((request, close)));
+        return Ok(Some(Head {
+            request,
+            length,
+            chunked,
+            expect,
+            close,
+        }));
     }
 }
 
@@ -641,7 +766,7 @@ fn read_line(
     stream: &mut TcpStream,
     buffer: &mut Vec<u8>,
     max: usize,
-    deadline: Instant,
+    wait: Wait,
 ) -> Result<Vec<u8>, Fail> {
     loop {
         if let Some(at) = buffer.windows(2).position(|w| w == b"\r\n") {
@@ -652,7 +777,7 @@ fn read_line(
         if buffer.len() >= max {
             return Err(Fail::Status(400));
         }
-        if fill(stream, buffer, deadline)? == 0 {
+        if fill(stream, buffer, wait)? == 0 {
             return Err(Fail::Gone);
         }
     }
@@ -663,18 +788,18 @@ fn read_chunked(
     stream: &mut TcpStream,
     buffer: &mut Vec<u8>,
     limits: &Limits,
-    deadline: Instant,
+    wait: Wait,
 ) -> Result<Vec<u8>, Fail> {
     let mut body = Vec::new();
     loop {
-        let line = read_line(stream, buffer, limits.max_head, deadline)?;
+        let line = read_line(stream, buffer, limits.max_head, wait)?;
         let line = std::str::from_utf8(&line).map_err(|_| Fail::Status(400))?;
         let hex = line.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(hex, 16).map_err(|_| Fail::Status(400))?;
         if size == 0 {
             let mut trailer_bytes = 0usize;
             loop {
-                let line = read_line(stream, buffer, limits.max_head, deadline)?;
+                let line = read_line(stream, buffer, limits.max_head, wait)?;
                 if line.is_empty() {
                     return Ok(body);
                 }
@@ -694,10 +819,10 @@ fn read_chunked(
         body[start..start + take].copy_from_slice(&buffer[..take]);
         buffer.drain(..take);
         if take < size {
-            read_into(stream, &mut body[start + take..], deadline)?;
+            read_into(stream, &mut body[start + take..], wait)?;
         }
         while buffer.len() < 2 {
-            if fill(stream, buffer, deadline)? == 0 {
+            if fill(stream, buffer, wait)? == 0 {
                 return Err(Fail::Gone);
             }
         }

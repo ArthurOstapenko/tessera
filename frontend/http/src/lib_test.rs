@@ -121,19 +121,28 @@ fn refused_requests() {
     }
 }
 
+/// Spare connections answer from the head: health, else 503.
 #[test]
 fn health_past_cap() {
     let listener = tcp_bind().unwrap();
     let address = listener.local_addr().unwrap();
+    let drain = Arc::new(Drain::default());
     let limits = Limits {
         gate: Arc::new(Capped::new(1)),
         exempt: &["/health"],
-        head_timeout: TCP_TIMEOUT,
+        drain: drain.clone(),
         ..Limits::default()
     };
     std::thread::spawn(move || run(listener, limits, stub));
     let _held = tcp_connect(address).unwrap();
-    for (request, status) in [("GET /health", "200 OK"), ("GET /echo", "503 ")] {
+    let upload = "POST /echo HTTP/1.1\r\nContent-Length: 9000000\r\nExpect: 100-continue";
+    let cases = [
+        ("GET /health", "200 OK"),
+        ("GET /echo", "503 "),
+        (upload, "503 "),
+    ];
+    for (request, status) in cases.into_iter().chain([("GET /health", "503 ")]) {
+        let _ = (status == "503 " && request == "GET /health").then(|| drain.close());
         let mut stream = tcp_connect(address).unwrap();
         stream
             .write_all(format!("{request} HTTP/1.1\r\n\r\n").as_bytes())
@@ -284,7 +293,7 @@ fn peer_leaves() {
     let route = move |_: &Request| {
         let peer = Peer::current().unwrap();
         tx.send(peer.left()).unwrap();
-        for _ in 0..1000 {
+        for _ in 0..200 {
             if peer.left() {
                 break;
             }
@@ -300,4 +309,14 @@ fn peer_leaves() {
     drop(stream);
     assert!(rx.recv().unwrap());
     assert!(Peer::current().is_none());
+    // A half-closed one-request client still waits for its answer.
+    let mut stream = tcp_connect(address).unwrap();
+    stream
+        .write_all(b"GET /work HTTP/1.1\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    assert!(!rx.recv().unwrap() && !rx.recv().unwrap());
+    let mut out = String::new();
+    stream.read_to_string(&mut out).unwrap();
+    assert!(out.starts_with("HTTP/1.1 200"), "{out}");
 }
