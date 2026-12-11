@@ -1,21 +1,26 @@
 //! Optional Hive v3 text and visual moderation hooks.
 
 use crate::ideogram::magic::remote::{gateway, timed_out};
-use crate::ideogram::step::rgb_image_to_rgba;
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{ExtendedColorType, ImageEncoder};
 use serde_json::{Value, json};
 use std::fmt;
 use std::hash::BuildHasher;
 use std::time::Duration;
 use tessera_engine::progress::Progress;
+use tessera_tasks::Error;
 use tessera_tasks::api::Upstream;
 use tessera_tasks::vision::RgbImage;
-use tessera_tasks::{Error, png};
 
 const HIVE_TEXT_URL: &str = "https://api.thehive.ai/api/v3/hive/text-moderation";
 const HIVE_VISUAL_URL: &str = "https://api.thehive.ai/api/v3/hive/visual-moderation";
 const HIVE_TEXT_THRESHOLD: f64 = 1.0;
 const HIVE_VISUAL_THRESHOLD: f64 = 0.9;
 const TEXT_TIMEOUT: Duration = Duration::from_secs(30);
+/// UTF-16 units Hive text moderation reads at most.
+const HIVE_TEXT_UNITS: usize = 1024;
+/// Units windows share: phrases this long sit whole in one.
+const HIVE_TEXT_OVERLAP: usize = 256;
 const VISUAL_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) const TEXT_CLASSES: &[&str] = &[
@@ -167,21 +172,47 @@ pub(crate) fn verdict(
     Err(Moderated { what, stage, flags }.into())
 }
 
-/// Rejects `prompt` when Hive text moderation flags it.
+/// `text` in overlapping windows of at most 1024 UTF-16 units.
+pub(crate) fn text_windows(text: &str) -> Vec<&str> {
+    // Each char boundary, with the UTF-16 units before it.
+    let mut marks = Vec::with_capacity(text.len() + 1);
+    let mut units = 0;
+    for (at, c) in text.char_indices() {
+        marks.push((at, units));
+        units += c.len_utf16();
+    }
+    marks.push((text.len(), units));
+    let (mut windows, mut first) = (Vec::new(), 0);
+    loop {
+        let most = marks[first].1 + HIVE_TEXT_UNITS;
+        let last = marks.partition_point(|&(_, u)| u <= most) - 1;
+        windows.push(&text[marks[first].0..marks[last].0]);
+        if last + 1 == marks.len() {
+            return windows;
+        }
+        let back = marks[last].1 - HIVE_TEXT_OVERLAP;
+        first = marks.partition_point(|&(_, u)| u < back).max(first + 1);
+    }
+}
+
+/// Rejects `prompt` when Hive flags any window of it.
 pub(crate) fn screen_prompt(keys: &HiveKeys, prompt: &str) -> Result<(), Error> {
     let Some(key) = keys.text.as_deref() else {
         return Ok(());
     };
-    // Whole, as the reference sends it, past Hive's 1024-character limit.
-    let body = serde_json::to_string(&json!({"input": [{"text": prompt}]}))?;
-    let sent = tessera_http::client::AGENT
-        .post(HIVE_TEXT_URL)
-        .timeout(TEXT_TIMEOUT)
-        .set("Authorization", &format!("Bearer {key}"))
-        .set("Content-Type", "application/json")
-        .send_string(&body);
-    let flags = hive_flags(sent, TEXT_CLASSES, HIVE_TEXT_THRESHOLD)?;
-    verdict("prompt", "input", flags)
+    // Hive reads 1024 units, so longer prompts go in windows.
+    for window in text_windows(prompt).into_iter().filter(|w| !w.is_empty()) {
+        let body = serde_json::to_string(&json!({"input": [{"text": window}]}))?;
+        let sent = tessera_http::client::AGENT
+            .post(HIVE_TEXT_URL)
+            .timeout(TEXT_TIMEOUT)
+            .set("Authorization", &format!("Bearer {key}"))
+            .set("Content-Type", "application/json")
+            .send_string(&body);
+        let flags = hive_flags(sent, TEXT_CLASSES, HIVE_TEXT_THRESHOLD)?;
+        verdict("prompt", "input", flags)?;
+    }
+    Ok(())
 }
 
 /// A fresh multipart boundary with 128 unpredictable bits.
@@ -215,7 +246,13 @@ pub(crate) fn screen_image(
     let Some(key) = keys.visual.as_deref() else {
         return Ok(());
     };
-    let (payload, content_type) = media_form(&png::encode(&rgb_image_to_rgba(image)));
+    let mut png = Vec::new();
+    // fdeflate on RGB, as `png::encode` writes opaque images.
+    let fast = PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Adaptive);
+    let (w, h) = (image.width as u32, image.height as u32);
+    fast.write_image(&image.pixels, w, h, ExtendedColorType::Rgb8)
+        .map_err(|e| format!("png encode failed: {e}"))?;
+    let (payload, content_type) = media_form(&png);
     let sent = tessera_http::client::AGENT
         .post(HIVE_VISUAL_URL)
         .timeout(VISUAL_TIMEOUT)

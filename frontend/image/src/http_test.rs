@@ -164,10 +164,8 @@ fn edit_fields() {
     }
     let neutral = json!({"prompt": "p", "images": [image], "model": "ideogram", "unheard": 1,
         "stream": false, "background": "opaque", "output_format": "png", "quality": "high"});
-    assert_eq!(
-        post("application/json", neutral.to_string().into_bytes(), false).0,
-        200
-    );
+    let neutral = post("application/json", neutral.to_string().into_bytes(), false);
+    assert_eq!(neutral.0, 200);
     let form = |fields: &[(&str, &str)]| {
         let mut body = String::new();
         for (name, value) in fields {
@@ -182,10 +180,8 @@ fn edit_fields() {
         .0
     };
     let edit = [("prompt", "p"), ("image[]", "png")];
-    assert_eq!(
-        form(&[edit[0], edit[1], ("stream", "false"), ("n", "2")]),
-        200
-    );
+    let fine = form(&[edit[0], edit[1], ("stream", "false"), ("n", "2")]);
+    assert_eq!(fine, 200);
     assert_eq!(form(&[edit[0], edit[1], ("stream", "true")]), 400);
     assert_eq!(form(&[edit[0], edit[1], ("model", "gpt-image-1")]), 404);
     assert_eq!(form(&[edit[0], edit[1], ("unheard", "1")]), 400);

@@ -77,10 +77,8 @@ fn hive_fails_closed() {
     let unknown = one(json!({"class_name": "spam", "value": 3}));
     let nameless = one(json!({"name": "hate", "value": 3}));
     let wordy = one(json!({"class_name": "hate", "value": "3"}));
-    for reply in [json!({}), json!({"output": []}), json!({"output": [{}]})] {
-        assert!(flags(&reply, false).is_none(), "{reply}");
-    }
-    for reply in [empty, unknown, nameless, wordy] {
+    let odd = [json!({}), json!({"output": []}), json!({"output": [{}]})];
+    for reply in odd.into_iter().chain([empty, unknown, nameless, wordy]) {
         assert!(flags(&reply, false).is_none(), "{reply}");
     }
 }
@@ -104,4 +102,19 @@ fn hive_hides_keys() {
     let fence = kind.split_once("boundary=").unwrap().1;
     assert!(body.ends_with(format!("\r\n--{fence}--\r\n").as_bytes()));
     assert_ne!(boundary(), boundary());
+}
+
+/// 1024-unit windows overlap by 256 and cover the text.
+#[test]
+fn hive_text_windows() {
+    let text = "Київ 🌻 ".repeat(400);
+    let windows = text_windows(&text);
+    let units = |w: &str| w.encode_utf16().count();
+    let at = |w: &str| w.as_ptr() as usize - text.as_ptr() as usize;
+    let last = windows[windows.len() - 1];
+    assert!(windows.len() == 4 && at(windows[0]) == 0 && at(last) + last.len() == text.len());
+    for pair in windows.windows(2) {
+        let shared = &text[at(pair[1])..at(pair[0]) + pair[0].len()];
+        assert!(units(pair[0]) <= 1024 && (256..258).contains(&units(shared)));
+    }
 }

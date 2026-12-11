@@ -70,15 +70,11 @@ fn batch_output_sizes() {
     let (square, full) = ((1024, 1024), 4096 * 4096);
     let one = resolve_sizes(None, &[Some((1000, 750)), Some((1000, 750))], square, full);
     assert_eq!(one.unwrap(), ((992, 736), Some((1000, 750))));
-    assert_eq!(
-        resolve_sizes(None, &[None, None], square, full).unwrap(),
-        (square, None)
-    );
+    let none = resolve_sizes(None, &[None, None], square, full).unwrap();
+    assert_eq!(none, (square, None));
     let ask = Some((512, 256));
-    assert_eq!(
-        resolve_sizes(ask, &[Some((1000, 750)), None], square, full).unwrap(),
-        ((512, 256), None)
-    );
+    let asked = resolve_sizes(ask, &[Some((1000, 750)), None], square, full).unwrap();
+    assert_eq!(asked, ((512, 256), None));
     for firsts in [
         [Some((1000, 750)), None],
         [Some((1000, 750)), Some((800, 800))],
