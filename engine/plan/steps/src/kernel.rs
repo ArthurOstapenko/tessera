@@ -188,6 +188,10 @@ pub trait Kernel: fmt::Debug + Send + Sync {
     fn overwrites(&self) -> bool {
         false
     }
+    /// Whether its output may take its dying first input's place.
+    fn in_place(&self) -> bool {
+        false
+    }
     /// Whether equal launches on equal inputs may share a result.
     fn shared(&self) -> bool {
         false

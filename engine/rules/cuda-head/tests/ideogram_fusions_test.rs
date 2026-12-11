@@ -638,6 +638,7 @@ fn cuda_group_norm_parity() {
                 ],
             );
             let back = x
+                .add(&x)
                 .reshape(vec![Seqs.into(), p_d.clone(), g_d.clone(), per_d.clone()])
                 .permute(&[0, 2, 1, 3])
                 .reshape(vec![
@@ -660,6 +661,9 @@ fn cuda_group_norm_parity() {
         };
         let dev = test_dev(gpu.as_ref(), form);
         let plan = lower_has(&mk_graph(dt), &[(Seqs, 1)], &dev, want_k);
+        for s in plan.steps.iter().filter(|s| s.kernel.name() == want_k) {
+            assert!((s.write.at(0) == s.reads[0].at(0)) == bf16, "w={width}");
+        }
         let Some(s) = &gpu else { continue };
         let mut rng = Rng(0x6900_4099 ^ (width as u64));
         let xv: Vec<f32> = rng

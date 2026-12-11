@@ -307,6 +307,7 @@ tessera_lower::knob_table! {
     shape = Shape::grid((self.blocks(), self.seqs), GN_THREADS),
     load = scale_load,
     load_key = load_key((self.seqs, self.pixels, self.width, self.flags, self.unroll)),
+    in_place,
     unproven,
     pdl,
 )]
