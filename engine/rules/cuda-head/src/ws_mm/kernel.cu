@@ -23,10 +23,14 @@ using namespace tessera;
 #ifndef CWS_PREGS
 #define CWS_PREGS (CWS_DENSE ? 96 : 56)
 #endif
-// The CTA holds 168 registers per thread at launch.
-#define CWS_CREGS ((168 * CWS_THREADS - 128 * CWS_PREGS) / 256 / 8 * 8)
+// Registers per thread at launch, rounded down to 8.
+#define CWS_POOL ((65536 / CWS_THREADS) / 8 * 8)
+#define CWS_CREGS ((CWS_POOL * CWS_THREADS - 128 * CWS_PREGS) / 256 / 8 * 8)
 
 namespace {
+
+static_assert(128 * CWS_PREGS + 256 * CWS_CREGS <= CWS_POOL * CWS_THREADS, "setmaxnreg would wait forever");
+static_assert(CWS_CREGS >= CWS_PREGS && CWS_CREGS <= 256, "MMA warps need the larger share");
 
 #if CMX_BLACKWELL && !CMX_K32
 

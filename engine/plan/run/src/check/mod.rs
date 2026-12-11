@@ -589,16 +589,17 @@ fn verify_group(
     }
     let flags: Vec<&str> = first.flags.iter().map(String::as_str).collect();
     let unit = nvrtc_compile(&cfg.arch, &first.entry, &first.source, &flags);
-    let (ptx_bytes, found, assembled, nvrtc_err) = match unit {
+    let (ptx_bytes, found, assembled, nvrtc_err, pooled) = match unit {
         Ok(ptx) => {
-            let found = ptx_entries(&String::from_utf8_lossy(&ptx));
+            let text = String::from_utf8_lossy(&ptx);
+            let found = ptx_entries(&text);
             let asm = tools
                 .ptxas
                 .as_deref()
                 .map(|bin| run_ptxas(bin, &tools.sm, &ptx, cfg.temp.as_deref()));
-            (ptx.len(), found, asm, None)
+            (ptx.len(), found, asm, None, text.contains("setmaxnreg"))
         }
-        Err(e) => (0, Vec::new(), None, Some(e)),
+        Err(e) => (0, Vec::new(), None, Some(e), false),
     };
     indices
         .iter()
@@ -608,18 +609,27 @@ fn verify_group(
                 Some(e) => (None, Some(e.clone())),
                 None => {
                     let missing = !found.iter().any(|e| e == &item.entry);
-                    eval_entry(
+                    let (stats, error) = eval_entry(
                         &item.entry,
                         missing,
                         &found,
                         assembled.as_ref(),
                         cfg.max_spills,
-                    )
+                    );
+                    let regs = stats.and_then(|s| s.regs).filter(|_| pooled);
+                    let pool = regs.and_then(|r| pool_error(&item.entry, item.threads, r));
+                    (stats, error.or(pool))
                 }
             };
             (idx, item_result(item, ptx_bytes, stats, error))
         })
         .collect()
+}
+
+/// `setmaxnreg.inc` waits forever unless launch holds the whole pool.
+fn pool_error(entry: &str, threads: usize, regs: u32) -> Option<String> {
+    let pool = (65536 / threads.max(1) as u32) / 8 * 8;
+    (regs != pool).then(|| format!("`{entry}` uses setmaxnreg on {regs} registers, not {pool}"))
 }
 
 fn eval_entry(

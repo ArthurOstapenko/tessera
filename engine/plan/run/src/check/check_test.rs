@@ -1,6 +1,6 @@
 use super::{
-    ACTIVE, CheckConfig, Collected, check_file, check_source, compile_groups, sm_target, start,
-    target_platform, verify_collected,
+    ACTIVE, CheckConfig, Collected, check_file, check_source, compile_groups, pool_error,
+    sm_target, start, target_platform, verify_collected,
 };
 use crate::Run;
 use crate::overrides::Overrides;
@@ -280,4 +280,9 @@ fn checks_override_headers_flags() {
         matches!(check_file(&dir, None, &cfg), Err(crate::Error::KernelFile(p, _)) if p == dir)
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn setmaxnreg_pool() {
+    assert!(pool_error("k", 384, 168).is_none() && pool_error("k", 384, 160).is_some());
 }
