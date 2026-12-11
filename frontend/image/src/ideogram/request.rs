@@ -1,6 +1,8 @@
 //! Image request checks, from fields and image headers.
 
-use crate::ideogram::magic::{control_token, i2i_user_text, lowest_terms_aspect, t2i_user_turn};
+use crate::ideogram::magic::{
+    T2I_USER_ROWS, control_token, i2i_user_text, lowest_terms_aspect, t2i_user_turn,
+};
 use crate::ideogram::pipeline::IdeogramOptions;
 use crate::ideogram::schedule::{
     LogitNormalSchedule, MAX_TEXT_TOKENS, PIXELS_PER_OUTPUT_TOKEN, check_references, resolve_sizes,
@@ -171,14 +173,14 @@ fn check_magic(
     aspect_ratio: &str,
     refs: &[(usize, usize)],
 ) -> Result<(), Error> {
-    let user = match refs.is_empty() {
-        true => t2i_user_turn(aspect_ratio, prompt),
-        false => i2i_user_text(prompt, refs, true)?,
+    let (user, most) = match refs.is_empty() {
+        true => (t2i_user_turn(aspect_ratio, prompt), T2I_USER_ROWS),
+        false => (i2i_user_text(prompt, refs, true)?, MAX_TEXT_TOKENS),
     };
     let rows = tokenizer.encode(&user)?.len();
-    if rows > MAX_TEXT_TOKENS {
+    if rows > most {
         return Err(invalid(format!(
-            "magic prompt text has {rows} tokens, above {MAX_TEXT_TOKENS}"
+            "magic prompt text has {rows} tokens, above {most}"
         )));
     }
     Ok(())

@@ -2,8 +2,8 @@
 
 use super::schema::{CallKind, GuideCache};
 use super::{
-    Accept, Ask, Expansion, Fault, GenDefaults, SystemPrompts, answer_rows, chat_text,
-    control_token, expand_as_trained, planned_context,
+    Accept, Ask, Expansion, Fault, GenDefaults, SystemPrompts, chat_text, control_token,
+    expand_as_trained, planned_context,
 };
 use crate::ideogram::pipeline::IdeogramOptions;
 use serde_json::Value;
@@ -21,7 +21,7 @@ use tessera_tasks::guided::guides;
 use tessera_tasks::{Error, VisionTower};
 use tessera_tokenize::hf::Hf;
 
-type Reply = mpsc::Sender<Result<String, Fault>>;
+type Reply = mpsc::Sender<Result<(String, usize), Fault>>;
 
 struct LocalCall {
     kind: CallKind,
@@ -29,6 +29,7 @@ struct LocalCall {
     user_text: String,
     images: Vec<Vec<u8>>,
     seed: Option<u64>,
+    most: usize,
     reply: Reply,
 }
 
@@ -151,7 +152,7 @@ impl Worker {
         };
         Ok(Request {
             tokens,
-            max_tokens: answer_rows(call.kind),
+            max_tokens: call.most,
             min_tokens: 0,
             stop: self.stop.clone(),
             guide,
@@ -175,7 +176,7 @@ impl Worker {
         &self,
         batch: &mut Batch<'_>,
         (request, kind): (Request, CallKind),
-    ) -> Result<String, Fault> {
+    ) -> Result<(String, usize), Fault> {
         let (rows, most) = (request.tokens.len(), request.max_tokens);
         let (ev_tx, ev_rx) = mpsc::channel();
         batch.submit(request, Box::new(move |e| ev_tx.send(e).is_ok()));
@@ -214,13 +215,13 @@ impl Worker {
         let fault = match end {
             Some(Reason::Guide) => "the grammar rejected the answer".into(),
             Some(Reason::Context | Reason::Length) if !stopped => {
-                format!("the answer passed {most} tokens")
+                return Err(Fault::Long(format!("the answer passed {most} tokens")));
             }
             _ => {
                 let text = self.tokenizer.decode(&ids);
                 match control_token(&self.tokenizer, &text) {
                     Some(token) => format!("the answer holds the control token {token}"),
-                    None => return Ok(text),
+                    None => return Ok((text, ids.len())),
                 }
             }
         };
@@ -387,8 +388,8 @@ impl LocalMagicPrompt {
         kind: CallKind,
         [system_prompt, user_text]: [&str; 2],
         images: &[Vec<u8>],
-        seed: Option<u64>,
-    ) -> Result<String, Fault> {
+        (seed, most): (Option<u64>, usize),
+    ) -> Result<(String, usize), Fault> {
         let (tx, rx) = mpsc::channel();
         let stopped = || Fault::Service("magic prompt worker stopped".into());
         let sender = self.tx.lock().map_err(|_| stopped())?;
@@ -398,6 +399,7 @@ impl LocalMagicPrompt {
             user_text: user_text.to_string(),
             images: images.to_vec(),
             seed,
+            most,
             reply: tx,
         };
         sender
@@ -411,8 +413,8 @@ impl LocalMagicPrompt {
 
     /// Expands a T2I or I2I prompt into Ideogram 4.6 JSON.
     pub fn expand(&self, ask: &Ask, accept: &Accept) -> Result<Expansion, Error> {
-        let call = |kind, system: &str, user: &str, images: &[Vec<u8>], seed| {
-            self.generate(kind, [system, user], images, seed)
+        let call = |kind, text: [&str; 2], images: &[Vec<u8>], seed, most| {
+            self.generate(kind, text, images, (seed, most))
         };
         expand_as_trained(&call, &self.prompts, ask, accept)
     }

@@ -25,13 +25,14 @@ use tessera_tasks::vision::{RgbImage, decode_image};
 use tessera_tokenize::hf::Hf;
 use thumb::thumbnail;
 
-const DEFAULT_MAX_NEW_TOKENS: usize = 4096;
 const REFERENCE_MAX_SIDE_PX: usize = 1024;
 /// Pixels a side of one merged Qwen3-VL vision token.
 const VISION_TOKEN_PX: usize = 32;
 /// Rows around each image: vision start and end.
 const IMAGE_MARK_ROWS: usize = 2;
 const REFERENCE_JPEG_QUALITY: u8 = 90;
+/// User text rows of a T2I call. Captions outgrow briefs.
+pub(crate) const T2I_USER_ROWS: usize = MAX_TEXT_TOKENS / 2;
 const MAX_ASPECT_QUOTIENT: usize = 6;
 
 const ELEM_KEY_ORDER_TEXT: &[&str] = &["type", "bbox", "text", "desc", "color_palette"];
@@ -386,30 +387,20 @@ fn extract_instruction_caption(response: &str) -> Result<String, Error> {
     Ok(serde_json::to_string(&Value::Object(wrapped))?)
 }
 
-/// Most tokens a call may answer.
-pub(crate) fn answer_rows(kind: CallKind) -> usize {
-    match kind {
-        // The reference cap. The brief feeds the caption call.
-        CallKind::Brief => DEFAULT_MAX_NEW_TOKENS,
-        // Longer captions or edits overflow the DiT text rows.
-        CallKind::Caption | CallKind::Edit => MAX_TEXT_TOKENS,
-    }
-}
-
 /// Rows the largest call needs, from the request limits.
 pub(crate) fn planned_context(tokenizer: &Hf, prompts: &SystemPrompts) -> Result<usize, Error> {
-    let rows = |system: &str| -> Result<usize, Error> {
-        Ok(tokenizer.encode_special(&chat_text(system, "", 0))?.len())
+    let rows = |system: &str, user: &str| -> Result<usize, Error> {
+        Ok(tokenizer.encode_special(&chat_text(system, user, 0))?.len())
     };
+    let turn = t2i_user_turn(&format!("{MAX_ASPECT_QUOTIENT}:1"), "");
     // Each reference shrinks to 32 by 32 tokens, plus marks.
     let side = REFERENCE_MAX_SIDE_PX / VISION_TOKEN_PX;
     let images = MOST_REFERENCES * (side * side + IMAGE_MARK_ROWS);
-    let brief = rows(&prompts.text_to_image_brief)? + MAX_TEXT_TOKENS;
-    let caption = rows(&prompts.text_to_image_caption)? + DEFAULT_MAX_NEW_TOKENS;
-    let edit = rows(&prompts.image_to_image)? + MAX_TEXT_TOKENS + images;
-    Ok((brief + answer_rows(CallKind::Brief))
-        .max(caption + answer_rows(CallKind::Caption))
-        .max(edit + answer_rows(CallKind::Edit)))
+    // Each call takes its user text, then one answer.
+    let brief = rows(&prompts.text_to_image_brief, "")? + T2I_USER_ROWS;
+    let caption = rows(&prompts.text_to_image_caption, &turn)? + MAX_TEXT_TOKENS;
+    let edit = rows(&prompts.image_to_image, "")? + MAX_TEXT_TOKENS + images;
+    Ok(brief.max(caption).max(edit) + MAX_TEXT_TOKENS)
 }
 
 /// A chat control token in `text`, such as `<|im_end|>`.
@@ -420,11 +411,15 @@ pub(crate) fn control_token(tokenizer: &Hf, text: &str) -> Option<String> {
 
 /// Extra attempts after bad answers, each with a new seed.
 const RETRIES: u64 = 2;
+/// Answer tokens one prompt may decode, all attempts together.
+const PROMPT_BUDGET: usize = (RETRIES as usize + 1) * MAX_TEXT_TOKENS;
 
 /// Why one Magic Prompt call failed.
-pub(crate) enum Fault {
+pub enum Fault {
     /// An unusable answer. A new seed may help.
     Answer(String),
+    /// An answer too long to draw. Needs a new brief.
+    Long(String),
     /// A failed model or service. New seeds do not help.
     Service(Error),
 }
@@ -436,11 +431,11 @@ impl From<Error> for Fault {
 }
 
 /// Why the pipeline cannot draw a caption, if so.
-pub type Accept<'a> = dyn Fn(&str) -> Result<(), String> + 'a;
+pub type Accept<'a> = dyn Fn(&str) -> Result<(), Fault> + 'a;
 
-/// One call: kind, system prompt, user text, images and seed.
-pub(crate) type Call<'a> =
-    dyn Fn(CallKind, &str, &str, &[Vec<u8>], Option<u64>) -> Result<String, Fault> + 'a;
+/// One call. Gives the answer and the tokens it took.
+pub(crate) type Call<'a> = dyn Fn(CallKind, [&str; 2], &[Vec<u8>], Option<u64>, usize) -> Result<(String, usize), Fault>
+    + 'a;
 
 /// One prompt to expand.
 #[derive(Default)]
@@ -457,37 +452,37 @@ fn seed_of(seed: Option<u64>, k: u64) -> Option<u64> {
     seed.map(|s| s ^ (k << 32))
 }
 
-/// `call` with the request seed, then new seeds on failure.
-fn retried<T>(
-    what: &str,
-    seed: Option<u64>,
-    call: impl Fn(Option<u64>) -> Result<T, Fault>,
-) -> Result<T, Error> {
-    let mut k = 0;
-    loop {
-        match call(seed_of(seed, k)) {
-            Ok(v) => return Ok(v),
-            Err(Fault::Service(e)) => return Err(e),
-            Err(Fault::Answer(why)) if k == RETRIES => {
-                let tries = k + 1;
-                return Err(format!("magic prompt {what} failed {tries} times: {why}").into());
-            }
-            Err(Fault::Answer(why)) => {
-                k += 1;
-                let next = seed_of(seed, k);
-                Progress::default().note(&format!(
-                    "magic prompt {what}: {why}; retry {k} with seed {next:?}"
-                ));
-            }
-        }
-    }
-}
-
 /// A parsed caption the pipeline accepts, else an answer fault.
 pub(crate) fn accepted(parsed: Result<String, Error>, accept: &Accept) -> Result<String, Fault> {
     let caption = parsed.map_err(|e| Fault::Answer(e.to_string()))?;
-    accept(&caption).map_err(Fault::Answer)?;
+    accept(&caption)?;
     Ok(caption)
+}
+
+/// The calls of one prompt, within its token budget.
+struct Budgeted<'a> {
+    call: &'a Call<'a>,
+    left: usize,
+}
+
+impl Budgeted<'_> {
+    fn ask(
+        &mut self,
+        kind: CallKind,
+        text: [&str; 2],
+        images: &[Vec<u8>],
+        seed: Option<u64>,
+    ) -> Result<String, Fault> {
+        if self.left == 0 {
+            let spent = format!("magic prompt spent its {PROMPT_BUDGET}-token budget");
+            return Err(Fault::Service(spent.into()));
+        }
+        let most = self.left.min(MAX_TEXT_TOKENS);
+        let got = (self.call)(kind, text, images, seed, most);
+        let used = got.as_ref().map_or(most, |(_, n)| *n);
+        self.left = self.left.saturating_sub(used);
+        got.map(|(answer, _)| answer)
+    }
 }
 
 /// `expand_as_trained`: brief then caption, or one edit call.
@@ -497,50 +492,63 @@ pub(crate) fn expand_as_trained(
     ask: &Ask,
     accept: &Accept,
 ) -> Result<Expansion, Error> {
-    if !ask.references.is_empty() {
-        let (shrunk, sizes) = shrink_all(ask.references, ask.decoded)?;
-        let user = i2i_user_text(ask.prompt, &sizes, true)?;
-        let caption = retried("edit", ask.seed, |seed| {
-            let resp = call(
-                CallKind::Edit,
-                &prompts.image_to_image,
-                &user,
-                &shrunk,
-                seed,
-            )?;
-            accepted(extract_instruction_caption(&resp), accept)
-        })?;
-        return Ok(Expansion {
-            caption,
-            brief: None,
-        });
+    let shrunk = shrink_all(ask.references, ask.decoded)?;
+    let edit = match ask.references.is_empty() {
+        true => None,
+        false => Some(i2i_user_text(ask.prompt, &shrunk.1, true)?),
+    };
+    let first = t2i_user_turn(ask.aspect_ratio, ask.prompt);
+    let mut calls = Budgeted {
+        call,
+        left: PROMPT_BUDGET,
+    };
+    // A caption too long to draw needs a new brief.
+    let mut brief: Option<String> = None;
+    let mut k = 0;
+    loop {
+        let seed = seed_of(ask.seed, k);
+        let tried = match (&edit, &brief) {
+            (Some(user), _) => {
+                let text = [prompts.image_to_image.as_str(), user];
+                let resp = calls.ask(CallKind::Edit, text, &shrunk.0, seed);
+                resp.and_then(|r| accepted(extract_instruction_caption(&r), accept))
+            }
+            (None, None) => {
+                let text = [prompts.text_to_image_brief.as_str(), &first];
+                let resp = calls.ask(CallKind::Brief, text, &[], seed);
+                match resp.and_then(|r| parse_brief(&r).map_err(|e| Fault::Answer(e.to_string()))) {
+                    Ok(b) => {
+                        brief = Some(b);
+                        continue;
+                    }
+                    Err(f) => Err(f),
+                }
+            }
+            (None, Some(b)) => {
+                let user = t2i_user_turn(ask.aspect_ratio, b);
+                let text = [prompts.text_to_image_caption.as_str(), &user];
+                let resp = calls.ask(CallKind::Caption, text, &[], seed);
+                resp.and_then(|r| accepted(parse_t2i_caption(&r), accept))
+            }
+        };
+        let why = match tried {
+            Ok(caption) => return Ok(Expansion { caption, brief }),
+            Err(Fault::Service(e)) => return Err(e),
+            Err(Fault::Long(why)) => {
+                brief = None;
+                why
+            }
+            Err(Fault::Answer(why)) => why,
+        };
+        if k == RETRIES {
+            return Err(format!("magic prompt failed {} times: {why}", k + 1).into());
+        }
+        k += 1;
+        let next = seed_of(ask.seed, k);
+        Progress::default().note(&format!(
+            "magic prompt: {why}; retry {k} with seed {next:?}"
+        ));
     }
-    let user = t2i_user_turn(ask.aspect_ratio, ask.prompt);
-    let brief = retried("brief", ask.seed, |seed| {
-        let resp = call(
-            CallKind::Brief,
-            &prompts.text_to_image_brief,
-            &user,
-            &[],
-            seed,
-        )?;
-        parse_brief(&resp).map_err(|e| Fault::Answer(e.to_string()))
-    })?;
-    let user = t2i_user_turn(ask.aspect_ratio, &brief);
-    let caption = retried("caption", ask.seed, |seed| {
-        let resp = call(
-            CallKind::Caption,
-            &prompts.text_to_image_caption,
-            &user,
-            &[],
-            seed,
-        )?;
-        accepted(parse_t2i_caption(&resp), accept)
-    })?;
-    Ok(Expansion {
-        caption,
-        brief: Some(brief),
-    })
 }
 
 /// Active Magic Prompt backend: local Qwen3-VL, LoRA server or hosted.

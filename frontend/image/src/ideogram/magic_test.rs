@@ -135,27 +135,45 @@ fn magic_retries_bad_answers() {
         seed: Some(7),
         ..Ask::default()
     };
-    let accept = |c: &str| CaptionVerifier.verify_raw(c).pop().map_or(Ok(()), Err);
+    let accept = |c: &str| {
+        CaptionVerifier
+            .verify_raw(c)
+            .pop()
+            .map_or(Ok(()), |w| Err(Fault::Answer(w)))
+    };
     let seen = Mutex::new(Vec::new());
-    let call = |kind: CallKind, _: &str, _: &str, _: &[Vec<u8>], seed| {
+    // Caption 1 lacks text. Caption 2 overflows: new brief.
+    let call = |kind: CallKind, _: [&str; 2], _: &[Vec<u8>], seed: Option<u64>, most| {
         let mut seen = seen.lock().unwrap();
-        seen.push((kind.name(), seed));
-        // The first caption has a text element without its text.
+        seen.push((kind.name(), seed.map(|s| s >> 32), most));
         let text = [r#""text":"HI","#, ""][usize::from(seen.len() == 2)];
-        Ok(match kind {
-            CallKind::Brief => r#"{"prompt":"p"}"#.to_string(),
-            _ => format!(
-                r#"{{"compositional_deconstruction":{{"background":"b","elements":[{{"type":"text",{text}"desc":"d"}}]}}}}"#
-            ),
-        })
+        match (kind, seen.len()) {
+            (CallKind::Brief, _) => Ok((r#"{"prompt":"p"}"#.to_string(), 1000)),
+            (_, 3) => Err(Fault::Long("long".into())),
+            _ => Ok((
+                format!(
+                    r#"{{"compositional_deconstruction":{{"background":"b","elements":[{{"type":"text",{text}"desc":"d"}}]}}}}"#
+                ),
+                200,
+            )),
+        }
     };
     expand_as_trained(&call, &SystemPrompts::default(), &ask, &accept).unwrap();
+    // Attempts 0 to 2, in a 3 x 2048-token budget.
     let want = [
-        ("brief", Some(7)),
-        ("caption", Some(7)),
-        ("caption", Some(7 | 1 << 32)),
+        ("brief", 0, 2048),
+        ("caption", 0, 2048),
+        ("caption", 1, 2048),
+        ("brief", 2, 2048),
+        ("caption", 2, 1896),
     ];
-    assert_eq!(*seen.lock().unwrap(), want);
+    let seen: Vec<_> = seen
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|(k, s, m)| (k, s.unwrap(), m))
+        .collect();
+    assert_eq!(seen, want);
 }
 
 #[cfg(feature = "guided")]

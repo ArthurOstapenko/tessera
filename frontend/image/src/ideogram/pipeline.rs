@@ -2,7 +2,7 @@
 
 use crate::ideogram::intake::{Finish, Piece, reference};
 use crate::ideogram::magic::mode::{has_adapter, open_engine, planned_bytes};
-use crate::ideogram::magic::{Ask, Expansion, MagicEngine, lowest_terms_aspect};
+use crate::ideogram::magic::{Ask, Expansion, Fault, MagicEngine, lowest_terms_aspect};
 use crate::ideogram::overlap::pipelined;
 use crate::ideogram::request::{Plan, Rules, caption_ids, check, drawable, prompt_ids, prompts};
 use crate::ideogram::safety::{HiveKeys, screen_prompt};
@@ -487,8 +487,8 @@ impl Ideogram46 {
         let tokenizer = &self.rules.tokenizer;
         let accept = |caption: &str| {
             let fits = caption_ids(tokenizer, &[(caption, !raw.is_empty(), true)]);
-            fits.map_err(|e| e.to_string())?;
-            drawable(tokenizer, &self.verifier, caption, plan.verify)
+            fits.map_err(|e| Fault::Long(e.to_string()))?;
+            drawable(tokenizer, &self.verifier, caption, plan.verify).map_err(Fault::Answer)
         };
         Ok(Some(engine.expand(&ask, &accept)?))
     }

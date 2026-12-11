@@ -4,8 +4,8 @@ use super::schema::CallKind;
 use super::thumb::thumbnail;
 use super::{
     Accept, Ask, Expansion, Fault, GenDefaults, REFERENCE_MAX_SIDE_PX, SystemPrompts, accepted,
-    answer_rows, encode_jpeg, expand_as_trained, extract_instruction_caption, i2i_user_text,
-    png_data_url, preview_utf8, strip_caption, strip_code_fences,
+    encode_jpeg, expand_as_trained, extract_instruction_caption, i2i_user_text, png_data_url,
+    preview_utf8, strip_caption, strip_code_fences,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -50,14 +50,14 @@ fn timed_out(e: &ureq::Transport) -> bool {
     })
 }
 
-/// Posts a chat `body` to `url`, returning the first choice.
+/// Posts `body`. Gives the first choice and its tokens.
 fn first_choice(
     url: &str,
     api_key: Option<&str>,
     timeout: Duration,
     body: &Value,
     who: &str,
-) -> Result<Value, Error> {
+) -> Result<(Value, Option<usize>), Error> {
     let mut req = tessera_http::client::AGENT
         .post(url)
         .timeout(timeout)
@@ -88,8 +88,11 @@ fn first_choice(
     let text = resp.into_string().map_err(unread)?;
     let data: Value = serde_json::from_str(&text)
         .map_err(|_| upstream(502, format!("{who} returned no JSON"), &text))?;
+    let tokens = data
+        .pointer("/usage/completion_tokens")
+        .and_then(Value::as_u64);
     match data.pointer("/choices/0") {
-        Some(choice) => Ok(choice.clone()),
+        Some(choice) => Ok((choice.clone(), tokens.map(|n| n as usize))),
         None => Err(upstream(502, format!("{who} returned no choices"), &text)),
     }
 }
@@ -135,18 +138,16 @@ impl RemoteMagicPrompt {
 
     fn call(
         &self,
-        kind: CallKind,
         [system_prompt, user_text]: [&str; 2],
         images: &[Vec<u8>],
-        seed: Option<u64>,
-    ) -> Result<String, Fault> {
+        (seed, most): (Option<u64>, usize),
+    ) -> Result<(String, usize), Fault> {
         let mut parts = Vec::with_capacity(images.len() + 1);
         for bytes in images {
             let url = png_data_url(bytes)?;
             parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
         }
         parts.push(json!({"type": "text", "text": user_text}));
-        let most = answer_rows(kind);
         let mut body = json!({
             "model": self.model,
             "messages": [
@@ -164,16 +165,18 @@ impl RemoteMagicPrompt {
         }
         let url = format!("{}/chat/completions", self.base_url);
         let who = "magic-prompt server";
-        let choice = first_choice(&url, self.api_key.as_deref(), REMOTE_TIMEOUT, &body, who)?;
+        let key = self.api_key.as_deref();
+        let (choice, tokens) = first_choice(&url, key, REMOTE_TIMEOUT, &body, who)?;
         if choice.get("finish_reason").and_then(Value::as_str) == Some("length") {
-            return Err(Fault::Answer(format!("the answer passed {most} tokens")));
+            return Err(Fault::Long(format!("the answer passed {most} tokens")));
         }
-        Ok(message_text(&choice, who)?)
+        // A server that reports no usage is charged the cap.
+        Ok((message_text(&choice, who)?, tokens.unwrap_or(most)))
     }
 
     pub fn expand(&self, ask: &Ask, accept: &Accept) -> Result<Expansion, Error> {
-        let call = |kind, system: &str, user: &str, images: &[Vec<u8>], seed| {
-            self.call(kind, [system, user], images, seed)
+        let call = |_: CallKind, text: [&str; 2], images: &[Vec<u8>], seed, most| {
+            self.call(text, images, (seed, most))
         };
         expand_as_trained(&call, &self.prompts, ask, accept)
     }
@@ -307,7 +310,7 @@ impl HostedMagicPrompt {
             body["response_format"] = json!({"type": "json_object"});
         }
         let key = Some(self.api_key.as_str());
-        let choice = first_choice(&self.url, key, HOSTED_TIMEOUT, &body, "OpenRouter")?;
+        let (choice, _) = first_choice(&self.url, key, HOSTED_TIMEOUT, &body, "OpenRouter")?;
         Ok(strip_code_fences(&message_text(&choice, "OpenRouter")?))
     }
 
@@ -315,7 +318,9 @@ impl HostedMagicPrompt {
     pub fn expand(&self, ask: &Ask, accept: &Accept) -> Result<Expansion, Error> {
         let fail = |f: Fault| -> Error {
             match f {
-                Fault::Answer(why) => format!("magic prompt {}: {why}", self.preset.name).into(),
+                Fault::Answer(why) | Fault::Long(why) => {
+                    format!("magic prompt {}: {why}", self.preset.name).into()
+                }
                 Fault::Service(e) => e,
             }
         };
