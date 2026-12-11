@@ -100,7 +100,7 @@ fn worker_count(pixels: usize, units: usize) -> usize {
 }
 
 /// Runs `f(first_row, rows)` over row chunks of `out`.
-fn par_rows<T: Send>(out: &mut [T], row_len: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+pub(crate) fn par_rows<T: Send>(out: &mut [T], row_len: usize, f: impl Fn(usize, &mut [T]) + Sync) {
     let rows = out.len() / row_len.max(1);
     let threads = worker_count(out.len(), rows);
     if threads <= 1 {

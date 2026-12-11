@@ -1,6 +1,7 @@
 //! Cached rectangular BF16 VAE encoder and decoder wrappers.
 
 use crate::ideogram::latent_norm::{LATENT_SCALE, LATENT_SHIFT, pack_ref_latents};
+use crate::snapback::par_rows;
 use std::path::Path;
 use tessera_bundle::Overrides;
 use tessera_bundle::family::vae;
@@ -189,12 +190,16 @@ impl VaeDecoder {
         let mut inputs = Vec::with_capacity(1 + self.neighbours.len());
         inputs.push(Input::Host(&lat));
         inputs.extend(self.neighbours.iter().map(Input::Resident));
-        let rgb_f = self.model.run_inputs(&inputs)?[0].floats()?.to_vec();
+        let out = self.model.run_inputs(&inputs)?;
+        let rgb_f = out[0].floats()?;
         let [h, w] = self.out_hw;
-        let pixels: Vec<u8> = rgb_f
-            .iter()
-            .map(|&v| ((v.clamp(-1.0, 1.0) + 1.0) * 127.5).round() as u8)
-            .collect();
+        let mut pixels = vec![0u8; rgb_f.len()];
+        par_rows(&mut pixels, w * 3, |row, chunk| {
+            let src = &rgb_f[row * w * 3..];
+            for (d, &v) in chunk.iter_mut().zip(src) {
+                *d = ((v.clamp(-1.0, 1.0) + 1.0) * 127.5).round() as u8;
+            }
+        });
         Ok(RgbImage {
             width: w,
             height: h,
