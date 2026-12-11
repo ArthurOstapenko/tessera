@@ -2,8 +2,8 @@
 
 use super::schema::{CallKind, GuideCache};
 use super::{
-    Accept, Ask, Expansion, Fault, GenDefaults, SystemPrompts, chat_text, control_token,
-    expand_as_trained, planned_context,
+    Accept, Ask, Expansion, Fault, GenDefaults, IMAGE_TOKENS, SystemPrompts, chat_text,
+    control_token, expand_as_trained, planned_context,
 };
 use crate::ideogram::pipeline::IdeogramOptions;
 use serde_json::Value;
@@ -128,12 +128,14 @@ impl Opener {
 
 /// The Magic Prompt worker thread's state.
 struct Worker {
+    opener: Opener,
     tokenizer: Hf,
     stop: Vec<u32>,
     vision: VisionTower,
     guides: Option<GuideCache>,
     defaults: GenDefaults,
-    context: usize,
+    /// Rows the engine holds now, and the most calls need.
+    context: [usize; 2],
 }
 
 impl Worker {
@@ -228,19 +230,63 @@ impl Worker {
         Err(Fault::Answer(fault))
     }
 
-    /// Answers calls in one persistent batch, for the prefix cache.
-    fn serve(self, mut engine: Engine, rx: mpsc::Receiver<LocalCall>) {
-        let mut batch = Batch::new(&mut engine, Box::new(Fair));
-        batch.reuse();
-        while let Ok(call) = rx.recv() {
-            let reply = match self.prepare(&call) {
-                Err(e) => Err(Fault::Service(e)),
-                Ok(request) if request.tokens.len() + request.max_tokens > self.context => {
-                    let need = request.tokens.len() + request.max_tokens;
-                    let msg = format!("magic prompt needs {need} rows, above {}", self.context);
-                    Err(Fault::Service(msg.into()))
+    /// Answers calls. The engine grows once, for an edit.
+    fn serve(mut self, mut engine: Engine, rx: mpsc::Receiver<LocalCall>) {
+        let mut held = None;
+        loop {
+            let grow = {
+                let mut batch = Batch::new(&mut engine, Box::new(Fair));
+                batch.reuse();
+                self.answer(&mut batch, &rx, held.take())
+            };
+            let Some((call, request)) = grow else {
+                return;
+            };
+            drop(engine);
+            let [_, full] = self.context;
+            engine = match self.opener.open(full, &Progress::default()) {
+                Ok(opened) => opened.engine,
+                Err(e) => {
+                    let why = format!("magic prompt cannot grow to {full} rows: {e}");
+                    let _ = call.reply.send(Err(Fault::Service(why.into())));
+                    return;
                 }
-                Ok(request) => self.decode(&mut batch, (request, call.kind)),
+            };
+            Progress::default().note(&format!("magic prompt grew to {full} rows for edits"));
+            self.context[0] = full;
+            held = Some((call, request));
+        }
+    }
+
+    /// Answers calls until one needs a larger engine.
+    fn answer(
+        &self,
+        batch: &mut Batch<'_>,
+        rx: &mpsc::Receiver<LocalCall>,
+        mut held: Option<(LocalCall, Request)>,
+    ) -> Option<(LocalCall, Request)> {
+        loop {
+            let (call, request) = match held.take() {
+                Some(h) => h,
+                None => {
+                    let call = rx.recv().ok()?;
+                    match self.prepare(&call) {
+                        Ok(request) => (call, request),
+                        Err(e) => {
+                            let _ = call.reply.send(Err(Fault::Service(e)));
+                            continue;
+                        }
+                    }
+                }
+            };
+            let need = request.tokens.len() + request.max_tokens;
+            let [now, full] = self.context;
+            let reply = match need {
+                n if n <= now => self.decode(batch, (request, call.kind)),
+                n if n <= full => return Some((call, request)),
+                n => Err(Fault::Service(
+                    format!("magic prompt needs {n} rows, above {full}").into(),
+                )),
             };
             let _ = call.reply.send(reply);
         }
@@ -287,9 +333,10 @@ impl LocalMagicPrompt {
         let tokenizer = Hf::open_dir(lora_dir)?;
         let system = system_rows(&tokenizer, &prompts)?;
         let context = planned_context(&tokenizer, &prompts)?;
-        if context > max_rows {
+        let [t2i, full] = context;
+        if full > max_rows {
             return Err(format!(
-                "magic prompt plans {context} rows, above max_position_embeddings {max_rows}"
+                "magic prompt plans {full} rows, above max_position_embeddings {max_rows}"
             )
             .into());
         }
@@ -325,14 +372,17 @@ impl LocalMagicPrompt {
                 let init = move || -> Result<_, String> {
                     let dry = tessera_engine::check::active() || tessera_engine::sizer::counting();
                     let step = progress.step("magic prompt", Unit::Items, None);
-                    let opened = opener.open(context, &step.progress())?;
+                    let opened = opener.open(t2i, &step.progress())?;
                     let vision = if dry {
                         None
                     } else {
-                        let desc = opened.vision.clone();
+                        // References shrink to 1024 px, so plan no larger.
+                        let mut desc = opened.vision.clone();
+                        desc.max_pixels = desc.max_pixels.min(IMAGE_TOKENS * 32 * 32);
+                        desc.max_merged = desc.max_merged.min(IMAGE_TOKENS);
                         let lora = opener.lora_dir.clone();
                         let tower = VisionTower::open_with(
-                            opened.vision.clone(),
+                            desc.clone(),
                             opener.settings.clone(),
                             move || load_magic_vision(&desc, &lora).map_err(|e| e.to_string()),
                         );
@@ -347,9 +397,9 @@ impl LocalMagicPrompt {
                         None
                     };
                     step.finish();
-                    Ok((opened, vision, cache))
+                    Ok((opener, opened, vision, cache))
                 };
-                let (opened, vision, cache) = match run_scoped(Box::new(init)) {
+                let (opener, opened, vision, cache) = match run_scoped(Box::new(init)) {
                     Ok(v) => {
                         let _ = ready_tx.send(Ok(()));
                         v
@@ -363,6 +413,7 @@ impl LocalMagicPrompt {
                     return;
                 };
                 let worker = Worker {
+                    opener,
                     tokenizer: opened.tokenizer,
                     stop: opened.stop,
                     vision,

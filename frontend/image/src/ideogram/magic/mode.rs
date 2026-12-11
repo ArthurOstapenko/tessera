@@ -282,7 +282,9 @@ pub(crate) fn planned_bytes(
     let blocks = depth * (4 * vh * vh + 2 * vh * n(v, "intermediate_size")?);
     let vision = blocks + mergers * merged * (merged + n(v, "out_hidden_size")?);
     let prompts = SystemPrompts::load(&dir.join(LORA_SUBFOLDER))?;
-    let kv_rows = planned_context(tokenizer, &prompts)? * layers * 2 * kv;
+    // Edits may come, so count the largest call.
+    let [_, rows] = planned_context(tokenizer, &prompts)?;
+    let kv_rows = rows * layers * 2 * kv;
     let bytes = form(&opts.magic_dtype)?.bytes(body)
         + form(&opts.magic_head_dtype)?.bytes(vocab * h)
         + form("bf16")?.bytes(vocab * h + vision + kv_rows);

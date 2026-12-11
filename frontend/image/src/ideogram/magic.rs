@@ -26,10 +26,10 @@ use tessera_tokenize::hf::Hf;
 use thumb::thumbnail;
 
 const REFERENCE_MAX_SIDE_PX: usize = 1024;
-/// Pixels a side of one merged Qwen3-VL vision token.
-const VISION_TOKEN_PX: usize = 32;
-/// Rows around each image: vision start and end.
-const IMAGE_MARK_ROWS: usize = 2;
+/// Merged vision tokens of a reference shrunk to 1024 px.
+pub(crate) const IMAGE_TOKENS: usize = (REFERENCE_MAX_SIDE_PX / 32).pow(2);
+/// Rows of one reference: its tokens, vision start and end.
+const IMAGE_ROWS: usize = IMAGE_TOKENS + 2;
 const REFERENCE_JPEG_QUALITY: u8 = 90;
 /// User text rows of a T2I call. Captions outgrow briefs.
 pub(crate) const T2I_USER_ROWS: usize = MAX_TEXT_TOKENS / 2;
@@ -387,20 +387,21 @@ fn extract_instruction_caption(response: &str) -> Result<String, Error> {
     Ok(serde_json::to_string(&Value::Object(wrapped))?)
 }
 
-/// Rows the largest call needs, from the request limits.
-pub(crate) fn planned_context(tokenizer: &Hf, prompts: &SystemPrompts) -> Result<usize, Error> {
+/// Rows the largest T2I call, and the largest call, need.
+pub(crate) fn planned_context(
+    tokenizer: &Hf,
+    prompts: &SystemPrompts,
+) -> Result<[usize; 2], Error> {
     let rows = |system: &str, user: &str| -> Result<usize, Error> {
         Ok(tokenizer.encode_special(&chat_text(system, user, 0))?.len())
     };
     let turn = t2i_user_turn(&format!("{MAX_ASPECT_QUOTIENT}:1"), "");
-    // Each reference shrinks to 32 by 32 tokens, plus marks.
-    let side = REFERENCE_MAX_SIDE_PX / VISION_TOKEN_PX;
-    let images = MOST_REFERENCES * (side * side + IMAGE_MARK_ROWS);
     // Each call takes its user text, then one answer.
     let brief = rows(&prompts.text_to_image_brief, "")? + T2I_USER_ROWS;
     let caption = rows(&prompts.text_to_image_caption, &turn)? + MAX_TEXT_TOKENS;
-    let edit = rows(&prompts.image_to_image, "")? + MAX_TEXT_TOKENS + images;
-    Ok(brief.max(caption).max(edit) + MAX_TEXT_TOKENS)
+    let edit = rows(&prompts.image_to_image, "")? + MAX_TEXT_TOKENS + MOST_REFERENCES * IMAGE_ROWS;
+    let t2i = brief.max(caption) + MAX_TEXT_TOKENS;
+    Ok([t2i, t2i.max(edit + MAX_TEXT_TOKENS)])
 }
 
 /// A chat control token in `text`, such as `<|im_end|>`.
