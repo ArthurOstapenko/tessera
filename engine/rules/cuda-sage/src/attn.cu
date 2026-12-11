@@ -209,7 +209,7 @@ TESSERA_FN float sa_e4m3_sum(u32 e) {
 }  // namespace
 
 // A block holds 128 query rows of one head.
-extern "C" __global__ __launch_bounds__(SG_THREADS, 1) void sage_attn(
+extern "C" __global__ __launch_bounds__(SG_THREADS, SG_ATTN_BLOCKS) void sage_attn(
     const u8* __restrict__ pack,
     const u32* __restrict__ bounds,
     SageOut* __restrict__ out,

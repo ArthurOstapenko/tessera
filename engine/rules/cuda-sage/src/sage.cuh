@@ -20,6 +20,8 @@ constexpr u32 SG_BK = 64u;
 constexpr u32 SG_BQ = 128u;
 constexpr u32 SG_WARPS = 8u;
 constexpr u32 SG_THREADS = SG_WARPS * 32u;
+// Blocks per SM of the attention.
+constexpr u32 SG_ATTN_BLOCKS = 1u;
 constexpr float SG_LOG2E = 1.4426950408889634f;
 
 #ifdef SAGE_X_BF16
