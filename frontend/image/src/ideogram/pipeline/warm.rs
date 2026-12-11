@@ -60,7 +60,7 @@ impl Ideogram46 {
             self.vae_decode((grid, grid), &zeros(grid))?;
         }
         let d = Denoise {
-            cond,
+            cond: cond.into(),
             uncond: None,
             sched,
             steps: 1,

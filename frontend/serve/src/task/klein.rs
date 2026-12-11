@@ -20,6 +20,7 @@ super::entry!(Entry {
 const IDEOGRAM_FLAGS: &[Flag] = &[
     Flag::count("--image-size", "<px>"),
     Flag::count("--image-ref-cache-mib", "<MiB>"),
+    Flag::count("--image-text-cache-mib", "<MiB>"),
     Flag::count("--image-output-pixels", "<pixels>"),
     Flag::count("--image-wait", "<s>"),
     Flag::count("--steps", "<n>"),
@@ -93,6 +94,8 @@ fn open_ideogram(load: &Load, settings: Settings) -> Result<(), String> {
     opts.ref_cache_bytes = mib
         .checked_mul(1 << 20)
         .ok_or("reference cache size overflow")?;
+    let mib = load.count("--image-text-cache-mib", opts.text_cache_bytes >> 20);
+    opts.text_cache_bytes = mib.checked_mul(1 << 20).ok_or("text cache size overflow")?;
     opts.output_pixels = load.count("--image-output-pixels", opts.output_pixels);
     let wait = load.count("--image-wait", opts.wait.as_secs() as usize);
     opts.wait = std::time::Duration::from_secs(wait as u64);

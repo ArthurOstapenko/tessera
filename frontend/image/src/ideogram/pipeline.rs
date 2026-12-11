@@ -19,6 +19,7 @@ use crate::ideogram::step::{
 use crate::ideogram::vae::{Half, Lru, Vae, VaeDecoder, VaeEncoder};
 use crate::ideogram::verifier::CaptionVerifier;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tessera_bundle::Overrides;
@@ -64,6 +65,7 @@ pub struct IdeogramOptions {
     pub output_pixels: usize,
     /// Packed reference latents kept per model, in bytes.
     pub ref_cache_bytes: usize,
+    pub text_cache_bytes: usize,
     pub steps: usize,
     pub mu: f64,
     pub std: f64,
@@ -106,6 +108,7 @@ impl Default for IdeogramOptions {
             // Plans OpenAI's 1536x1024 and 1024x1536 sizes.
             largest: 1536,
             output_pixels: 0,
+            text_cache_bytes: 2 * MAX_TEXT_TOKENS * 4608 * size_of::<f32>(),
             ref_cache_bytes: MAX_REF_TOKENS
                 * tessera_engine::ideogram46::REF_CHANNELS as usize
                 * size_of::<f32>(),
@@ -156,6 +159,7 @@ pub struct Ideogram46 {
     weights: WeightPlan,
     vae: Lru<Vae>,
     encoded_refs: refs::RefCache,
+    text_cache: sample::TextCache,
     /// Free bytes the VAE cache leaves for other growth.
     vae_reserve: u64,
     mods: Mods,
@@ -424,6 +428,7 @@ impl Ideogram46 {
             weights,
             vae: Lru::default(),
             encoded_refs: refs::RefCache::default(),
+            text_cache: Default::default(),
             vae_reserve: platform.memory / VAE_MARGIN,
             mods: Mods::default(),
             magic: Default::default(),
@@ -499,13 +504,6 @@ impl Ideogram46 {
         uncond_ids: Option<&[u32]>,
         refs: (Vec<f32>, usize),
     ) -> Result<(Projected, Option<Projected>), Error> {
-        if !self.offload {
-            let cond = self.condition(ids, refs)?;
-            let uncond = uncond_ids
-                .map(|u| self.condition(u, (Vec::new(), 0)))
-                .transpose()?;
-            return Ok((cond, uncond));
-        }
         let (cond, uncond) = self.encode_text_pair(ids, uncond_ids)?;
         self.open_dit()?;
         let cond_m = self.cond_model.as_mut().expect("cond model");
@@ -726,8 +724,8 @@ pub(super) fn finite(x: &[f32], stage: &str) -> Result<(), Error> {
 
 /// What every sample of one prompt shares while denoising.
 struct Denoise {
-    cond: StepConds,
-    uncond: Option<StepConds>,
+    cond: Rc<StepConds>,
+    uncond: Option<Rc<StepConds>>,
     sched: LogitNormalSchedule,
     steps: usize,
     guidance: f32,

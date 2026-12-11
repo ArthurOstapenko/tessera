@@ -235,15 +235,26 @@ impl Ideogram46 {
         let num_text = token_ids.len();
         let num_ref: usize = ref_grids.iter().map(|&(h, w)| h * w).sum();
         let refs = (ref_latents, num_ref);
-        let (c, u) = self.condition_pair(token_ids, negative_ids, refs)?;
-        let conds =
-            |(bucket, pad, cond_h, img_ind): Projected, text: usize, grids: &[(usize, usize)]| {
-                let meta = pack_step_meta(pad, text, grids, bucket, grid_h, grid_w);
-                StepConds::new(cond_h, img_ind, meta)
+        let grid = (grid_h, grid_w);
+        let (cond, uncond) = if self.offload {
+            let (c, u) = self.condition_pair(token_ids, negative_ids, refs)?;
+            (
+                inputs(c, num_text, &ref_grids, grid),
+                negative_ids
+                    .zip(u)
+                    .map(|(ids, u)| inputs(u, ids.len(), &[], grid)),
+            )
+        } else {
+            let c = if ref_grids.is_empty() {
+                self.text_cond(token_ids, grid)?
+            } else {
+                inputs(self.condition(token_ids, refs)?, num_text, &ref_grids, grid)
             };
-        let cond = conds(c, num_text, &ref_grids);
-        let uncond = negative_ids.zip(u).map(|(ids, u)| conds(u, ids.len(), &[]));
-
+            let u = negative_ids
+                .map(|ids| self.text_cond(ids, grid))
+                .transpose()?;
+            (c, u)
+        };
         Ok(Denoise {
             cond,
             uncond,
@@ -294,5 +305,65 @@ impl Ideogram46 {
             self.vae.clear_half(Half::Decoder);
         }
         Ok(images)
+    }
+}
+
+type Grid = (usize, usize);
+
+fn inputs(projected: Projected, text: usize, refs: &[Grid], grid: Grid) -> Rc<StepConds> {
+    let (bucket, pad, cond, indicator) = projected;
+    let meta = pack_step_meta(pad, text, refs, bucket, grid.0, grid.1);
+    Rc::new(StepConds::new(cond, indicator, meta))
+}
+
+struct CachedText {
+    ids: Vec<u32>,
+    grid: Grid,
+    value: Rc<StepConds>,
+    bytes: usize,
+}
+
+/// Each open model owns its cache and adapters.
+#[derive(Default)]
+pub(super) struct TextCache {
+    entries: std::collections::VecDeque<CachedText>,
+    bytes: usize,
+}
+
+impl Ideogram46 {
+    fn text_cond(&mut self, ids: &[u32], grid: Grid) -> Result<Rc<StepConds>, Error> {
+        let cache = &mut self.text_cache;
+        if let Some(at) = cache
+            .entries
+            .iter()
+            .position(|v| v.grid == grid && v.ids == ids)
+        {
+            let hit = cache.entries.remove(at).expect("matching entry");
+            let value = Rc::clone(&hit.value);
+            cache.entries.push_back(hit);
+            return Ok(value);
+        }
+        let p = self.condition(ids, (Vec::new(), 0))?;
+        let bytes = p.2.bytes().len()
+            + p.3.bytes().len()
+            + ((p.0 + grid.0 * grid.1) * 5 + ids.len()) * size_of::<u32>();
+        let value = inputs(p, ids.len(), &[], grid);
+        let budget = self.opts.text_cache_bytes;
+        let cache = &mut self.text_cache;
+        if bytes <= budget
+            && bytes as u64 <= sizer::host_headroom().saturating_sub(self.vae_reserve)
+        {
+            while cache.bytes > budget - bytes {
+                cache.bytes -= cache.entries.pop_front().expect("nonempty cache").bytes;
+            }
+            cache.entries.push_back(CachedText {
+                ids: ids.to_vec(),
+                grid,
+                value: Rc::clone(&value),
+                bytes,
+            });
+            cache.bytes += bytes;
+        }
+        Ok(value)
     }
 }

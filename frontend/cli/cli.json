@@ -182,6 +182,10 @@
           "takes": true
         },
         {
+          "flag": "--image-text-cache-mib",
+          "takes": true
+        },
+        {
           "flag": "--image-output-pixels",
           "takes": true
         },
@@ -605,6 +609,10 @@
         },
         {
           "flag": "--image-ref-cache-mib",
+          "takes": true
+        },
+        {
+          "flag": "--image-text-cache-mib",
           "takes": true
         },
         {
@@ -1098,6 +1106,10 @@
           "takes": true
         },
         {
+          "flag": "--image-text-cache-mib",
+          "takes": true
+        },
+        {
           "flag": "--image-output-pixels",
           "takes": true
         },
@@ -1543,6 +1555,10 @@
         },
         {
           "flag": "--image-ref-cache-mib",
+          "takes": true
+        },
+        {
+          "flag": "--image-text-cache-mib",
           "takes": true
         },
         {
@@ -2008,6 +2024,10 @@
           "takes": true
         },
         {
+          "flag": "--image-text-cache-mib",
+          "takes": true
+        },
+        {
           "flag": "--image-output-pixels",
           "takes": true
         },
@@ -2334,6 +2354,10 @@
             },
             {
               "flag": "--image-ref-cache-mib",
+              "takes": true
+            },
+            {
+              "flag": "--image-text-cache-mib",
               "takes": true
             },
             {
