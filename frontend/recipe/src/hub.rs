@@ -532,7 +532,7 @@ fn components(index: &Path) -> Result<Vec<String>, Error> {
 pub(crate) fn wanted<'a>(names: &'a [String], folders: Option<&[String]>) -> Vec<&'a str> {
     let ends = |name: &str, kinds: &[&str]| kinds.iter().any(|k| name.ends_with(k));
     let safe = names.iter().any(|n| n.ends_with(".safetensors"));
-    // PEFT adapter folders. Users of the adapter fetch its weights.
+    // PEFT adapter folders, whole: offline servers need the weights.
     let mut adapters = Vec::new();
     for name in names {
         if let Some((top, "adapter_config.json")) = name.split_once('/') {
@@ -547,8 +547,9 @@ pub(crate) fn wanted<'a>(names: &'a [String], folders: Option<&[String]>) -> Vec
         let keep = match (name.split_once('/'), folders) {
             (None, None) => true,
             (None, Some(_)) => ends(name, &[".json"]),
-            (Some((top, _)), Some(_)) if adapters.contains(&top) => !ends(name, &[".safetensors"]),
-            (Some((top, _)), Some(folders)) => folders.iter().any(|f| f == top),
+            (Some((top, _)), Some(folders)) => {
+                folders.iter().any(|f| f == top) || adapters.contains(&top)
+            }
             (Some(("tokenizer-compat", "tokenizer.json" | "chat_template.jinja")), None) => true,
             (Some(_), None) => false,
         };

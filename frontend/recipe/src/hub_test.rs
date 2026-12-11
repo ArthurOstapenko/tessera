@@ -21,6 +21,7 @@ fn diffusers_folders() {
     let keep = [
         "model_index.json",
         "magic_prompt_lora/adapter_config.json",
+        "magic_prompt_lora/lm_head.safetensors",
         "magic_prompt_lora/system_prompts.json",
         "text_encoder/model-00001-of-00002.safetensors",
         "tokenizer/merges.txt",
@@ -34,7 +35,6 @@ fn diffusers_folders() {
         "assets/a.png",
         "extra/a.json",
         "magic_prompt_lora/README.md",
-        "magic_prompt_lora/lm_head.safetensors",
     ];
     names.extend(owned(&drop));
     let folders = owned(&["text_encoder", "tokenizer", "transformer", "vae"]);
