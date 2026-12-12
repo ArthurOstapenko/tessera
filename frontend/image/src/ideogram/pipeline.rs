@@ -166,7 +166,7 @@ pub struct Ideogram46 {
     layers: usize,
     weights: WeightPlan,
     variants: tessera_overlay::adapters::Pool<adapters::Variant>,
-    dynamic: Option<tessera_overlay::adapters::Dynamic>,
+    dynamic: Option<adapters::Branches>,
     disk_key: Option<(String, tessera_overlay::adapters::Selection)>,
     disk_hit: std::cell::Cell<bool>,
     vae: Lru<Vae>,
@@ -249,29 +249,7 @@ impl Ideogram46 {
             )?;
         }
 
-        let a_recipe = Recipe {
-            pins: t
-                .adaln
-                .pins
-                .clone()
-                .native_activations()
-                .site(Site::Residual, BF16_FORM),
-            compute: Compute::Bf16,
-            shape: self.opts.shape.clone(),
-            ..Recipe::default()
-        };
-        let a_cnt = t.adaln.graph.weights.len() as u32;
-        let mut adaln =
-            Model::open(t.adaln.graph.clone(), &a_recipe, &self.settings)?.bucketed(&[STEP_ROWS]);
-        if !dry {
-            t.adaln.weights.each_counted(
-                &step.progress(),
-                a_cnt,
-                |_| None,
-                |at, w| adaln.load_one(at, w),
-            )?;
-        }
-
+        let adaln = self.open_adaln(&step.progress(), dry)?;
         let step_m = self.open_step(&step.progress(), dry)?;
         step.finish();
         Ok((cond, adaln, step_m, hidden, layers))

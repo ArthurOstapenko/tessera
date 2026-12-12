@@ -286,8 +286,18 @@ fn clear_graph_weight(
 /// Plans overlays against `graph` using `resolve` for stem matching.
 pub fn plan(
     graph: &Graph,
+    pins: Pins,
+    specs: &[OverlaySpec],
+    resolve: impl Fn(&str) -> Vec<(usize, SliceOp)>,
+) -> Result<Plan, Failure> {
+    plan_stage(graph, pins, specs, |_| true, resolve)
+}
+
+fn plan_stage(
+    graph: &Graph,
     mut pins: Pins,
     specs: &[OverlaySpec],
+    select: impl Fn(&str) -> bool,
     resolve: impl Fn(&str) -> Vec<(usize, SliceOp)>,
 ) -> Result<Plan, Failure> {
     let files = Arc::new(
@@ -314,9 +324,14 @@ pub fn plan(
 
     for (file_idx, (file, spec)) in files.iter().zip(specs).enumerate() {
         let mut matched = false;
+        let mut eligible = false;
         let single_explicit =
             file.entries().len() == 1 && spec.tensor.as_deref().is_some_and(|t| !t.contains('*'));
         for entry in file.entries() {
+            if !select(&entry.stem) {
+                continue;
+            }
+            eligible = true;
             let mut targets = resolve(&entry.stem);
             if let Some(pat) = spec.tensor.as_deref() {
                 targets
@@ -384,7 +399,7 @@ pub fn plan(
                 }
             }
         }
-        if !matched {
+        if !matched && (eligible || file.entries().is_empty()) {
             return Err("no matching model weights in overlay file".into());
         }
     }

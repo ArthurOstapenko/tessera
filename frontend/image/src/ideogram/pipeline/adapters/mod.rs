@@ -6,11 +6,39 @@ use std::mem::swap;
 use tessera_bundle::family::ideogram46::Transformer;
 use tessera_overlay::adapters::{Archive, Command, Dynamic, Policy, Receipt, Selection};
 
+pub(super) struct Branches {
+    step: Dynamic,
+    time: Option<Dynamic>,
+}
+
+impl Branches {
+    fn compatible(&self, other: &Self) -> bool {
+        self.step.compatible(&other.step)
+            && match (&self.time, &other.time) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.compatible(b),
+                _ => false,
+            }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.step
+            .bytes()
+            .saturating_add(self.time.as_ref().map_or(0, Dynamic::bytes))
+    }
+
+    fn prepared(&self) -> u64 {
+        self.step
+            .prepared_bytes()
+            .saturating_add(self.time.as_ref().map_or(0, Dynamic::prepared_bytes))
+    }
+}
+
 /// Parked weights and models for one selection.
 #[derive(Default)]
 pub(super) struct Variant {
     merged: Option<Transformer>,
-    dynamic: Option<Dynamic>,
+    dynamic: Option<Branches>,
     disk_key: Option<(String, Selection)>,
     setup: Duration,
     uses: u32,
@@ -23,12 +51,17 @@ pub(super) struct Variant {
 
 impl Variant {
     fn swap(&mut self, p: &mut Ideogram46) {
+        if self.merged.is_some()
+            || self.dynamic.as_ref().is_some_and(|d| d.time.is_some())
+            || p.dynamic.as_ref().is_some_and(|d| d.time.is_some())
+        {
+            swap(&mut self.adaln, &mut p.adaln_model);
+            swap(&mut self.mods, &mut p.mods);
+        }
         if let Some(t) = &mut self.merged {
             swap(t, &mut p.weights.dit);
             swap(&mut self.cond, &mut p.cond_model);
-            swap(&mut self.adaln, &mut p.adaln_model);
             swap(&mut self.text, &mut p.text_cache);
-            swap(&mut self.mods, &mut p.mods);
         }
         swap(&mut self.dynamic, &mut p.dynamic);
         swap(&mut self.disk_key, &mut p.disk_key);
@@ -53,10 +86,36 @@ fn limited(msg: &str) -> Error {
 }
 
 impl Ideogram46 {
+    pub(super) fn open_adaln(&self, progress: &Progress, dry: bool) -> Result<Model, Error> {
+        let stage = &self.weights.dit.adaln;
+        let factors = self.dynamic.as_ref().and_then(|d| d.time.as_ref());
+        let (graph, pins) = match factors {
+            Some(d) => d.graph(&stage.graph)?,
+            None => (stage.graph.clone(), stage.pins.clone()),
+        };
+        let recipe = Recipe {
+            pins: pins.native_activations().site(Site::Residual, BF16_FORM),
+            compute: Compute::Bf16,
+            shape: self.opts.shape.clone(),
+            ..Recipe::default()
+        };
+        let mut model = Model::open(graph, &recipe, &self.settings)?.bucketed(&[STEP_ROWS]);
+        if !dry {
+            let count = stage.graph.weights.len() as u32;
+            stage
+                .weights
+                .each_counted(progress, count, |_| None, |at, w| model.load_one(at, w))?;
+            if let Some(d) = factors {
+                d.load(&mut model)?;
+            }
+        }
+        Ok(model)
+    }
+
     pub(super) fn open_step(&self, progress: &Progress, dry: bool) -> Result<Model, Error> {
         let stage = &self.weights.dit.step;
         let (graph, pins) = match &self.dynamic {
-            Some(d) => d.graph(&stage.graph)?,
+            Some(d) => d.step.graph(&stage.graph)?,
             None => (stage.graph.clone(), stage.pins.clone()),
         };
         let (early, late) = crate::ideogram::step_knobs(&self.opts.shape, self.opts.fp8_attention)?;
@@ -118,7 +177,7 @@ impl Ideogram46 {
                 save.finish()?;
             }
             if let Some(d) = &self.dynamic {
-                d.load(&mut model)?;
+                d.step.load(&mut model)?;
             }
         }
         Ok(model)
@@ -148,12 +207,19 @@ impl Ideogram46 {
             let factors = match v.dynamic.take() {
                 Some(saved) => saved,
                 None => {
-                    let d = self.weights.dynamic(&s.specs).map_err(invalid)?;
-                    let mut d = if self.opts.adapters.bf16 { d.bf16() } else { d };
+                    let (step, time) = self.weights.branches(&s.specs).map_err(invalid)?;
+                    let convert = |d: Dynamic| if self.opts.adapters.bf16 { d.bf16() } else { d };
+                    let mut d = Branches {
+                        step: convert(step),
+                        time: time.map(convert),
+                    };
                     let size = d.bytes();
                     let bound = self.weights.stages[0].saturating_add(size.saturating_mul(2));
                     if !self.offload && bound <= self.variants.limit && bound <= self.room() {
-                        d.prepare().map_err(invalid)?;
+                        d.step.prepare().map_err(invalid)?;
+                        if let Some(time) = &mut d.time {
+                            time.prepare().map_err(invalid)?;
+                        }
                     }
                     d
                 }
@@ -163,12 +229,17 @@ impl Ideogram46 {
             });
             if let Some((receipt, mut parked)) = previous {
                 let mut step = parked.step.take().expect("resident denoiser");
-                let held = parked.dynamic.as_ref().map_or(0, Dynamic::prepared_bytes);
+                let mut adaln = parked.adaln.take();
+                let held = parked.dynamic.as_ref().map_or(0, Branches::prepared);
                 if held > 0 {
                     let saved = parked.setup.saturating_mul(parked.uses);
                     self.variants.keep(receipt, held, saved, parked);
                 }
-                factors.load(&mut step)?;
+                factors.step.load(&mut step)?;
+                if let Some(time) = &factors.time {
+                    time.load(adaln.as_mut().ok_or("missing AdaLN model")?)?;
+                }
+                v.adaln = adaln;
                 v.step = Some(step);
             }
             v.dynamic = Some(factors);
@@ -222,7 +293,7 @@ impl Ideogram46 {
         self.variants.refresh(&s.choices);
         let (mut slot, hit) = self.variant(s, mode)?;
         let estimate =
-            self.weights.stages[0].saturating_add(slot.dynamic.as_ref().map_or(0, Dynamic::bytes));
+            self.weights.stages[0].saturating_add(slot.dynamic.as_ref().map_or(0, Branches::bytes));
         if slot.step.is_none() && !self.offload {
             let total = self.room().saturating_add(self.variants.held());
             self.variants.trim(total.saturating_sub(estimate));
@@ -242,6 +313,9 @@ impl Ideogram46 {
         let result = (|| {
             if !self.offload && self.step_model.is_none() {
                 if self.dynamic.is_some() {
+                    if self.adaln_model.is_none() {
+                        self.adaln_model = Some(self.open_adaln(&Progress::default(), false)?);
+                    }
                     self.step_model = Some(self.open_step(&Progress::default(), false)?);
                 } else {
                     self.open_dit()?;
@@ -276,7 +350,7 @@ impl Ideogram46 {
             let bytes = slot
                 .bytes()
                 .max(estimate)
-                .saturating_add(slot.dynamic.as_ref().map_or(0, Dynamic::prepared_bytes));
+                .saturating_add(slot.dynamic.as_ref().map_or(0, Branches::prepared));
             if !hit && !factor_hit {
                 slot.setup = setup;
             }

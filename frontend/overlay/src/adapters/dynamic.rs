@@ -1,7 +1,7 @@
 //! LoRA branches with reusable graph shapes.
 
 use crate::merge::SliceOp;
-use crate::{Apply, ExtraWeight, Failure, Mode, OverlaySpec, Plan, Source, plan};
+use crate::{Apply, ExtraWeight, Failure, Mode, OverlaySpec, Plan, Source, plan_stage};
 use tessera_checkpoint::Offer;
 use tessera_engine::form::BF16_FORM;
 use tessera_engine::{Graph, GraphOverlay, Model, Pins, Tensor, Weight, apply_overlays};
@@ -23,6 +23,17 @@ impl Dynamic {
         specs: &[OverlaySpec],
         resolve: impl Fn(&str) -> Vec<(usize, SliceOp)>,
     ) -> Result<Self, Failure> {
+        Self::stage(graph, pins, specs, |_| true, resolve)
+    }
+
+    /// The caller assigns each stem to exactly one stage.
+    pub fn stage(
+        graph: &Graph,
+        pins: Pins,
+        specs: &[OverlaySpec],
+        select: impl Fn(&str) -> bool,
+        resolve: impl Fn(&str) -> Vec<(usize, SliceOp)>,
+    ) -> Result<Self, Failure> {
         if specs.is_empty() {
             return Err("dynamic LoRA needs an adapter".into());
         }
@@ -31,7 +42,7 @@ impl Dynamic {
             spec.mode = Mode::Lora;
             spec.apply = Apply::Graph;
         }
-        let mut plan = plan(graph, pins, &specs, resolve)?;
+        let mut plan = plan_stage(graph, pins, &specs, select, resolve)?;
         let mut scales = Vec::new();
         let mut bytes = 0u64;
         for op in &mut plan.graph_ops {

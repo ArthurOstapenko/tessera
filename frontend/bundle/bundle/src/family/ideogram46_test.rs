@@ -98,11 +98,14 @@ fn plans_lora() {
         let path = dir.join("lora.safetensors");
         let target = if split { "qkv" } else { "to_k" };
         let stem = format!("transformer.layers.0.attention.{target}");
+        let time = "transformer.layers.0.adaln_modulation";
         let mut b = vec![0.; if split { 768 } else { 256 }];
         b[if split { 256 } else { 0 }] = 2.;
         St::default()
             .f32(&format!("{stem}.lora_A.weight"), &[1, 256], &[1.; 256])
             .f32(&format!("{stem}.lora_B.weight"), &[b.len(), 1], &b)
+            .zeros(&format!("{time}.lora_A.weight"), "BF16", &[1, 512])
+            .zeros(&format!("{time}.lora_B.weight"), "BF16", &[1024, 1])
             .write(&path);
         let open = |dt, layout, scale| {
             let adapters = [OverlaySpec::new(&path, scale)];
@@ -119,7 +122,11 @@ fn plans_lora() {
             let step = &plan.dit.step;
             if scale == 0. {
                 let spec = OverlaySpec::new(&path, 0.5);
-                let d = plan.dynamic(&[spec]).unwrap();
+                assert!(plan.dynamic(std::slice::from_ref(&spec)).is_err());
+                let (d, time) = plan.branches(&[spec]).unwrap();
+                let stage = &plan.dit.adaln.graph;
+                let (rewritten, _) = time.unwrap().graph(stage).unwrap();
+                assert_eq!(rewritten.weights.len(), stage.weights.len() + 2);
                 let (graph, pins) = d.graph(&step.graph).unwrap();
                 assert_eq!(pin_form(&graph, &pins, "layers.0.qkv"), Some(name));
                 assert_eq!(graph.weights.len(), step.graph.weights.len() + 2);

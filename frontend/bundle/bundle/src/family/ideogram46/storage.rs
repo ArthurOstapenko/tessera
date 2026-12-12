@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use tessera_engine::{Graph, Pins};
 use tessera_overlay::OverlaySpec;
+use tessera_overlay::adapters::Dynamic;
+use tessera_overlay::merge::SliceOp;
 
 const QWEN3_VL_TAPS: [u64; 13] = [0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 35];
 
@@ -263,8 +265,34 @@ impl WeightPlan {
 
     /// Resolve checkpoint stems against the fused denoiser graph.
     pub fn dynamic(&self, specs: &[OverlaySpec]) -> Result<tessera_overlay::adapters::Dynamic> {
-        use tessera_overlay::merge::SliceOp;
         let stage = &self.dit.step;
+        let names = Self::targets(stage)?;
+        Dynamic::new(&stage.graph, stage.pins.clone(), specs, |stem| {
+            names.get(stem).copied().into_iter().collect()
+        })
+    }
+
+    /// Split LoRA files between denoising and timestep projections.
+    pub fn branches(&self, specs: &[OverlaySpec]) -> Result<(Dynamic, Option<Dynamic>)> {
+        let step = &self.dit.step;
+        let time = &self.dit.adaln;
+        let step_names = Self::targets(step)?;
+        let time_names = Self::targets(time)?;
+        let is_time = |stem: &str| time_names.contains_key(stem);
+        let denoise = Dynamic::stage(
+            &step.graph,
+            step.pins.clone(),
+            specs,
+            |stem| !is_time(stem),
+            |stem| step_names.get(stem).copied().into_iter().collect(),
+        )?;
+        let schedule = Dynamic::stage(&time.graph, time.pins.clone(), specs, is_time, |stem| {
+            time_names.get(stem).copied().into_iter().collect()
+        })?;
+        Ok((denoise, (schedule.bytes() > 0).then_some(schedule)))
+    }
+
+    fn targets(stage: &super::Stage) -> Result<BTreeMap<String, (usize, SliceOp)>> {
         let mut names = BTreeMap::new();
         let rules = super::repo("ideogram46").ok_or("missing Ideogram weight rules")?;
         for (index, w) in stage.graph.weights.iter().enumerate() {
@@ -289,8 +317,6 @@ impl WeightPlan {
                 add(stem.clone(), SliceOp::Full);
             }
         }
-        tessera_overlay::adapters::Dynamic::new(&stage.graph, stage.pins.clone(), specs, |stem| {
-            names.get(stem).copied().into_iter().collect()
-        })
+        Ok(names)
     }
 }
