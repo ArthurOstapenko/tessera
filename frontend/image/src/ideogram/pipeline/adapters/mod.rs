@@ -11,7 +11,9 @@ use tessera_overlay::adapters::{Archive, Command, Dynamic, Policy, Receipt, Sele
 pub(super) struct Variant {
     merged: Option<Transformer>,
     dynamic: Option<Dynamic>,
-    disk_key: Option<String>,
+    disk_key: Option<(String, Selection)>,
+    setup: Duration,
+    uses: u32,
     cond: Option<Model>,
     adaln: Option<Model>,
     step: Option<Model>,
@@ -71,7 +73,7 @@ impl Ideogram46 {
         if !dry {
             let count = stage.graph.weights.len() as u32;
             let disk = match (&self.opts.adapters.disk, &self.disk_key) {
-                (Some(root), Some(key)) => Some(Archive::new(
+                (Some(root), Some((key, _))) => Some(Archive::new(
                     root,
                     self.opts.adapters.disk_bytes,
                     &self.dir.join("transformer"),
@@ -110,6 +112,9 @@ impl Ideogram46 {
                 },
             )?;
             if let Some(save) = writer {
+                if let Some((_, selection)) = &self.disk_key {
+                    selection.check().map_err(invalid)?;
+                }
                 save.finish()?;
             }
             if let Some(d) = &self.dynamic {
@@ -138,6 +143,11 @@ impl Ideogram46 {
         let mut v = Variant::default();
         if mode == Policy::Dynamic {
             let factors = self.weights.dynamic(&s.specs).map_err(invalid)?;
+            let factors = if self.opts.adapters.bf16 {
+                factors.bf16()
+            } else {
+                factors
+            };
             let previous = self
                 .variants
                 .take(|_, v| v.dynamic.as_ref().is_some_and(|d| d.compatible(&factors)));
@@ -158,7 +168,7 @@ impl Ideogram46 {
             );
             if mode == Policy::Cached && self.opts.adapters.disk.is_some() {
                 let key = s.storage_key(&self.opts.loras)?;
-                v.disk_key = Some(format!("ideogram46/{key}/{:?}", self.overrides));
+                v.disk_key = Some((format!("ideogram46/{key}/{:?}", self.overrides), s.clone()));
             }
         }
         Ok((v, false))
@@ -194,6 +204,8 @@ impl Ideogram46 {
             )
             .into());
         }
+        let started = Instant::now();
+        self.variants.refresh(&s.choices);
         let (mut slot, hit) = self.variant(s, mode)?;
         let estimate =
             self.weights.stages[0].saturating_add(slot.dynamic.as_ref().map_or(0, Dynamic::bytes));
@@ -210,6 +222,7 @@ impl Ideogram46 {
         self.wanted()?;
         let reused = !hit && slot.step.is_some();
         self.disk_hit.set(false);
+        let mut setup = Duration::ZERO;
         slot.swap(self);
         let result = (|| {
             if !self.offload && self.step_model.is_none() {
@@ -221,6 +234,7 @@ impl Ideogram46 {
             }
             s.check().map_err(invalid)?;
             self.wanted()?;
+            setup = started.elapsed();
             run(self)
         })();
         if self.offload {
@@ -232,12 +246,24 @@ impl Ideogram46 {
         s.check().map_err(invalid)?;
         let mut receipt = s.receipt(mode, hit);
         receipt.reused_graph = reused;
+        if mode == Policy::Dynamic {
+            receipt.factor_dtype = Some(if self.opts.adapters.bf16 {
+                "bf16"
+            } else {
+                "f32"
+            });
+        }
         receipt.disk_hit = self.disk_hit.replace(false);
         if !self.offload && mode != Policy::Merged {
             slot.text = Default::default();
             slot.mods = Default::default();
             let bytes = slot.bytes().max(estimate);
-            let held = self.variants.keep(receipt.clone(), bytes, slot);
+            if !hit {
+                slot.setup = setup;
+            }
+            slot.uses = slot.uses.saturating_add(1);
+            let saved = slot.setup.saturating_mul(slot.uses);
+            let held = self.variants.keep(receipt.clone(), bytes, saved, slot);
             if !held && warm {
                 return Err(limited("variant exceeds the resident LoRA cache budget"));
             }
@@ -266,7 +292,10 @@ impl Ideogram46 {
         let resident: Vec<_> = self
             .variants
             .list()
-            .map(|(r, b)| json!({"mode":r.mode,"loras":r.loras,"bytes":b}))
+            .map(|(r, b, v)| {
+                json!({"mode":r.mode,"loras":r.loras,"bytes":b,"factor_dtype":r.factor_dtype,
+                "uses":v.uses,"setup_ms":v.setup.as_secs_f64()*1000.})
+            })
             .collect();
         Ok(json!({"available":catalog.names()?, "resident":resident,
             "limit_bytes":self.variants.limit,"held_bytes":self.variants.held()}))

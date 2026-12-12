@@ -37,6 +37,7 @@ fn catalog_versions() {
 #[test]
 fn evict_by_name() {
     let mut store = Pool::new(10);
+    let t = std::time::Duration::from_secs(1);
     let first = Choice {
         name: "a".into(),
         scale: 1.,
@@ -48,16 +49,26 @@ fn evict_by_name() {
         cache_hit: false,
         disk_hit: false,
         reused_graph: false,
+        factor_dtype: None,
     };
     let mut other = one.clone();
     other.loras[0].name = "b".into();
-    assert!(store.keep(one.clone(), 6, 1));
-    assert!(store.keep(other, 6, 2));
+    assert!(store.keep(one.clone(), 6, t, 1));
+    assert!(store.keep(other.clone(), 6, t, 2));
     assert!(store.take(|_, v| *v == 1).is_none());
-    assert!(!store.keep(one.clone(), 11, 3));
-    assert!(store.keep(one, 3, 4));
+    assert!(!store.keep(one.clone(), 11, t, 3));
+    assert!(store.keep(one.clone(), 3, t, 4));
     store.evict(Some("a"));
     assert_eq!(store.held(), 6);
     assert_eq!(store.take(|_, _| true), Some(2));
+    assert_eq!(store.held(), 0);
+    store.keep(one, 5, t * 10, 5);
+    store.keep(other.clone(), 5, t, 6);
+    store.trim(5);
+    assert_eq!(store.take(|_, _| true), Some(5));
+    let mut newer = other.loras.clone();
+    newer[0].revision = Some("v2".into());
+    store.keep(other, 5, t, 7);
+    store.refresh(&newer);
     assert_eq!(store.held(), 0);
 }

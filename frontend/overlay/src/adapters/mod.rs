@@ -70,6 +70,8 @@ pub struct Receipt {
     pub cache_hit: bool,
     pub disk_hit: bool,
     pub reused_graph: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub factor_dtype: Option<&'static str>,
 }
 
 #[derive(Deserialize)]
@@ -134,6 +136,7 @@ impl Selection {
             cache_hit,
             disk_hit: false,
             reused_graph: false,
+            factor_dtype: None,
         }
     }
 }
@@ -316,9 +319,17 @@ impl Catalog {
     }
 }
 
-/// Loaded models or factors, most recently used last.
+struct Entry<T> {
+    receipt: Receipt,
+    size: u64,
+    priority: f64,
+    value: T,
+}
+
+/// Resident variants, ranked by avoided setup time per byte.
 pub struct Pool<T> {
-    entries: VecDeque<(Receipt, u64, T)>,
+    entries: VecDeque<Entry<T>>,
+    floor: f64,
     pub limit: u64,
 }
 
@@ -326,6 +337,7 @@ impl<T> Pool<T> {
     pub fn new(limit: u64) -> Self {
         Self {
             entries: VecDeque::new(),
+            floor: 0.,
             limit,
         }
     }
@@ -333,36 +345,70 @@ impl<T> Pool<T> {
     pub fn held(&self) -> u64 {
         self.entries
             .iter()
-            .fold(0u64, |sum, e| sum.saturating_add(e.1))
+            .fold(0u64, |sum, e| sum.saturating_add(e.size))
     }
 
-    pub fn list(&self) -> impl Iterator<Item = (&Receipt, u64)> {
-        self.entries.iter().map(|(r, b, _)| (r, *b))
+    pub fn list(&self) -> impl Iterator<Item = (&Receipt, u64, &T)> {
+        self.entries.iter().map(|e| (&e.receipt, e.size, &e.value))
     }
 
     pub fn take(&mut self, matches: impl Fn(&Receipt, &T) -> bool) -> Option<T> {
-        let at = self.entries.iter().rposition(|(r, _, t)| matches(r, t))?;
-        self.entries.remove(at).map(|e| e.2)
+        let at = self
+            .entries
+            .iter()
+            .rposition(|e| matches(&e.receipt, &e.value))?;
+        self.entries.remove(at).map(|e| e.value)
     }
 
     pub fn trim(&mut self, room: u64) {
         while self.held() > room.min(self.limit) {
-            self.entries.pop_front();
+            let at = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1.priority.total_cmp(&b.1.priority))
+                .expect("over budget")
+                .0;
+            self.floor = self.entries.remove(at).expect("victim").priority;
         }
     }
 
-    pub fn keep(&mut self, receipt: Receipt, bytes: u64, value: T) -> bool {
-        if bytes > self.limit || self.limit == 0 {
+    /// GreedyDual-Size with frequency and aging.
+    pub fn keep(
+        &mut self,
+        receipt: Receipt,
+        size: u64,
+        saved: std::time::Duration,
+        value: T,
+    ) -> bool {
+        if size > self.limit || self.limit == 0 {
             return false;
         }
-        self.trim(self.limit - bytes);
-        self.entries.push_back((receipt, bytes, value));
+        self.trim(self.limit - size);
+        let priority = self.floor + saved.as_secs_f64() / size.max(1) as f64;
+        self.entries.push_back(Entry {
+            receipt,
+            size,
+            priority,
+            value,
+        });
         true
     }
 
     pub fn evict(&mut self, name: Option<&str>) {
         self.entries
-            .retain(|(r, _, _)| name.is_some_and(|n| !r.loras.iter().any(|c| c.name == n)));
+            .retain(|e| name.is_some_and(|n| !e.receipt.loras.iter().any(|c| c.name == n)));
+    }
+
+    /// New revisions supersede every mix with an outdated file.
+    pub fn refresh(&mut self, choices: &[Choice]) {
+        self.entries.retain(|e| {
+            !e.receipt.loras.iter().any(|old| {
+                choices
+                    .iter()
+                    .any(|new| old.name == new.name && old.revision != new.revision)
+            })
+        });
     }
 }
 
@@ -371,6 +417,7 @@ impl<T> Pool<T> {
 pub struct Options {
     pub directory: Option<PathBuf>,
     pub resident: Option<u64>,
+    pub bf16: bool,
     pub disk: Option<PathBuf>,
     pub disk_bytes: u64,
 }
@@ -388,13 +435,22 @@ impl Options {
                 .transpose()
         };
         self.directory = given("--image-lora-dir").map(PathBuf::from);
+        self.bf16 = match given("--image-lora-dtype") {
+            Some("bf16") => true,
+            Some("f32") | None => false,
+            Some(_) => return Err("--image-lora-dtype needs bf16 or f32".into()),
+        };
         self.resident = mib("--image-lora-cache-mib")?;
         self.disk = given("--image-lora-disk").map(PathBuf::from);
         self.disk_bytes = mib("--image-lora-disk-mib")?.unwrap_or(0);
         if self.disk.is_some() != (self.disk_bytes > 0) {
             return Err("use --image-lora-disk with a positive --image-lora-disk-mib".into());
         }
-        if self.directory.is_none() && (self.disk.is_some() || self.resident.is_some()) {
+        if self.directory.is_none()
+            && (self.disk.is_some()
+                || self.resident.is_some()
+                || given("--image-lora-dtype").is_some())
+        {
             return Err("LoRA caching needs --image-lora-dir".into());
         }
         Ok(())

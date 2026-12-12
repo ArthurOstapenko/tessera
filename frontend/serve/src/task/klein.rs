@@ -20,6 +20,7 @@ super::entry!(Entry {
 const IDEOGRAM_FLAGS: &[Flag] = &[
     Flag::count("--image-size", "<px>"),
     Flag::text("--image-lora-dir", "<dir>"),
+    Flag::text("--image-lora-dtype", "<form>"),
     Flag::count("--image-lora-cache-mib", "<MiB>"),
     Flag::text("--image-lora-disk", "<dir>"),
     Flag::count("--image-lora-disk-mib", "<MiB>"),

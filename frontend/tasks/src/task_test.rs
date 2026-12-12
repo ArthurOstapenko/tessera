@@ -23,6 +23,10 @@ fn flags_and_words() {
         "7",
         "--clip",
         "c",
+        "--loras",
+        r#"[{"name":"ink"}]"#,
+        "--lora-mode",
+        "dynamic",
         "--negative-prompt",
         "fog",
         "-o",
@@ -36,10 +40,12 @@ fn flags_and_words() {
         (Some(2), Some(7), "big pizza")
     );
     assert_eq!(got.negative_prompt.as_deref(), Some("fog"));
+    assert_eq!(got.loras.as_deref(), Some(r#"[{"name":"ink"}]"#));
+    assert_eq!(got.lora_mode.as_deref(), Some("dynamic"));
     assert_eq!(got.load_flags(), ["--clip", "c"]);
     assert!(Image::parse(&args(&["--n", "x", "a"]), &clip).is_err());
     assert!(Image::parse(&args(&["--bad", "1", "a"]), &clip).is_err());
-    let usage = "image [--n <k>] [--seed <s>] [--image-size <px>] [--width <px>] [--height <px>] [--ref <path>] [--mask <path>] [--change-ref <path>] [--clip <dir>] [--expand-only] [--exact-grid] [--mask-mode <mode>] [--times <json>] [--negative-prompt <text>] [-o <path>] [prompt...]";
+    let usage = "image [--n <k>] [--seed <s>] [--image-size <px>] [--width <px>] [--height <px>] [--ref <path>] [--mask <path>] [--change-ref <path>] [--clip <dir>] [--expand-only] [--exact-grid] [--mask-mode <mode>] [--loras <json>] [--lora-mode <mode>] [--times <json>] [--negative-prompt <text>] [-o <path>] [prompt...]";
     assert_eq!(Image::usage("[--clip <dir>]"), usage);
     assert!(
         Image::parse(&args(&["--help"]), &clip)

@@ -167,7 +167,7 @@ pub struct Ideogram46 {
     weights: WeightPlan,
     variants: tessera_overlay::adapters::Pool<adapters::Variant>,
     dynamic: Option<tessera_overlay::adapters::Dynamic>,
-    disk_key: Option<String>,
+    disk_key: Option<(String, tessera_overlay::adapters::Selection)>,
     disk_hit: std::cell::Cell<bool>,
     vae: Lru<Vae>,
     encoded_refs: refs::RefCache,

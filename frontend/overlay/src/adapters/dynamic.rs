@@ -10,6 +10,7 @@ pub struct Dynamic {
     plan: Plan,
     scales: Vec<f32>,
     bytes: u64,
+    bf16: bool,
 }
 
 impl Dynamic {
@@ -49,15 +50,32 @@ impl Dynamic {
             plan,
             scales,
             bytes,
+            bf16: false,
         })
     }
 
+    /// Round factors after folding scales into the up projections.
+    pub fn bf16(mut self) -> Self {
+        self.plan.pins = self
+            .plan
+            .pins
+            .pin("*.overlay.*", tessera_engine::form::BF16_FORM);
+        self.bf16 = true;
+        self
+    }
+
     pub fn bytes(&self) -> u64 {
-        self.bytes
+        if self.bf16 {
+            self.bytes / 2
+        } else {
+            self.bytes
+        }
     }
 
     pub fn compatible(&self, other: &Self) -> bool {
-        self.base == other.base && self.plan.graph_ops == other.plan.graph_ops
+        self.bf16 == other.bf16
+            && self.base == other.base
+            && self.plan.graph_ops == other.plan.graph_ops
     }
 
     pub fn graph(&self, base: &Graph) -> Result<(Graph, Pins), Failure> {
@@ -82,7 +100,10 @@ impl Dynamic {
                     *v *= scale;
                 }
             }
-            if vals.iter().any(|v| !v.is_finite()) {
+            if vals.iter().any(|&v| {
+                !v.is_finite()
+                    || (self.bf16 && !f32::from(tessera_engine::Bf16::from(v)).is_finite())
+            }) {
                 return Err("non-finite LoRA factor".into());
             }
             take(

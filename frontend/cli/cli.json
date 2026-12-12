@@ -182,6 +182,10 @@
           "takes": true
         },
         {
+          "flag": "--image-lora-dtype",
+          "takes": true
+        },
+        {
           "flag": "--image-lora-cache-mib",
           "takes": true
         },
@@ -629,6 +633,10 @@
         },
         {
           "flag": "--image-lora-dir",
+          "takes": true
+        },
+        {
+          "flag": "--image-lora-dtype",
           "takes": true
         },
         {
@@ -1146,6 +1154,10 @@
           "takes": true
         },
         {
+          "flag": "--image-lora-dtype",
+          "takes": true
+        },
+        {
           "flag": "--image-lora-cache-mib",
           "takes": true
         },
@@ -1615,6 +1627,10 @@
         },
         {
           "flag": "--image-lora-dir",
+          "takes": true
+        },
+        {
+          "flag": "--image-lora-dtype",
           "takes": true
         },
         {
@@ -2104,6 +2120,10 @@
           "takes": true
         },
         {
+          "flag": "--image-lora-dtype",
+          "takes": true
+        },
+        {
           "flag": "--image-lora-cache-mib",
           "takes": true
         },
@@ -2454,6 +2474,10 @@
             },
             {
               "flag": "--image-lora-dir",
+              "takes": true
+            },
+            {
+              "flag": "--image-lora-dtype",
               "takes": true
             },
             {

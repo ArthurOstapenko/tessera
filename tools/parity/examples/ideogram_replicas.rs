@@ -111,6 +111,44 @@ fn check(item: &Value, seed: u32, expand: bool, size: Option<(usize, usize)>) ->
     Ok(())
 }
 
+fn check_adapters(body: &Value, item: &Value) -> Result<(), Error> {
+    let used = &item["render"]["adapters"];
+    let scale = |v: &Value| v["scale"].as_f64().unwrap_or(1.) as f32;
+    let requested: Vec<_> = body["loras"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|v| scale(v) != 0.)
+        .collect();
+    if requested.is_empty() && used.is_null() {
+        return Ok(());
+    }
+    let Some(actual) = used["loras"].as_array() else {
+        return Err("missing LoRA metadata".into());
+    };
+    let mode = body["lora_mode"].as_str().unwrap_or("auto");
+    if requested.is_empty()
+        || actual.len() != requested.len()
+        || !matches!(used["mode"].as_str(), Some("dynamic" | "cached" | "merged"))
+        || (mode != "auto" && used["mode"] != mode)
+    {
+        return Err("replica used a different LoRA stack".into());
+    }
+    for (a, b) in requested.into_iter().zip(actual) {
+        let version = b["revision"].as_str().ok_or("missing adapter revision")?;
+        if version.len() != 64
+            || !version.bytes().all(|v| v.is_ascii_hexdigit())
+            || a["name"] != b["name"]
+            || !b["scale"].is_number()
+            || scale(a) != scale(b)
+            || (!a["revision"].is_null() && a["revision"] != version)
+        {
+            return Err("replica used a different adapter".into());
+        }
+    }
+    Ok(())
+}
+
 fn post(url: &str, timeout: Duration, body: &Value, seed: u32, n: usize) -> Result<Value, Error> {
     let start = Instant::now();
     let client = client::builder().redirects(0).timeout(timeout).build();
@@ -141,6 +179,9 @@ fn post(url: &str, timeout: Duration, body: &Value, seed: u32, n: usize) -> Resu
     let size = if expand { None } else { output_size(body)? };
     for (i, item) in items.iter().enumerate() {
         check(item, seed.wrapping_add(i as u32), expand, size)?;
+        if !expand {
+            check_adapters(body, item)?;
+        }
     }
     eprintln!("{url} seed={seed} n={n} expand_only={expand} http_s={http_s:.6}");
     Ok(reply)
@@ -188,7 +229,7 @@ fn distribute(opts: &Options, body: &Value, seed: u32, n: usize) -> Result<Value
             return Err(format!("replicas disagree on render.{key}").into());
         }
     }
-    for key in ["loras", "mode"] {
+    for key in ["loras", "mode", "factor_dtype"] {
         let first = &data[0]["render"]["adapters"][key];
         if data
             .iter()
