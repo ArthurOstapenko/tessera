@@ -49,6 +49,12 @@ pub struct Image {
     /// Mask interpretation: auto, luma or strict alpha.
     #[arg(flag = "--mask-mode", value = "<mode>", cli_only)]
     pub mask_mode: Option<String>,
+    /// Named adapters as a JSON list.
+    #[arg(flag = "--loras", value = "<json>", cli_only)]
+    pub loras: Option<String>,
+    /// Adapter execution policy.
+    #[arg(flag = "--lora-mode", value = "<mode>", cli_only)]
+    pub lora_mode: Option<String>,
     /// Euler time boundaries as a JSON list.
     #[arg(flag = "--times", value = "<json>", cli_only)]
     pub times: Option<String>,
@@ -96,6 +102,9 @@ impl Run<&Model> for Image {
         if !image.supports_edits() && (self.mask.is_some() || self.change_ref.is_some()) {
             return Err(Usage("mask and change-ref require an editing model".into()).into());
         }
+        if !image.supports_rect() && (self.loras.is_some() || self.lora_mode.is_some()) {
+            return Err(Usage("these flags need an adapter catalog".into()).into());
+        }
         let sizes = image.sizes();
         let seed = self.seed.unwrap_or_else(fresh);
         let read_file = |p: &PathBuf| -> Result<Vec<u8>, Error> {
@@ -136,6 +145,17 @@ impl Run<&Model> for Image {
                 Some(m) => return Err(Usage(format!("unknown --mask-mode {m}")).into()),
             };
             let req = ImageRequest {
+                loras: self
+                    .loras
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?
+                    .unwrap_or_default(),
+                lora_mode: self
+                    .lora_mode
+                    .map(|s| serde_json::from_value(s.into()))
+                    .transpose()?
+                    .unwrap_or_default(),
                 mask_mode,
                 exact_grid: self.exact_grid,
                 times: self

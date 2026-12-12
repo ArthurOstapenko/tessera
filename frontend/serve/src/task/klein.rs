@@ -19,6 +19,10 @@ super::entry!(Entry {
 
 const IDEOGRAM_FLAGS: &[Flag] = &[
     Flag::count("--image-size", "<px>"),
+    Flag::text("--image-lora-dir", "<dir>"),
+    Flag::count("--image-lora-cache-mib", "<MiB>"),
+    Flag::text("--image-lora-disk", "<dir>"),
+    Flag::count("--image-lora-disk-mib", "<MiB>"),
     Flag::count("--image-ref-cache-mib", "<MiB>"),
     Flag::count("--image-text-cache-mib", "<MiB>"),
     Flag::count("--image-output-pixels", "<pixels>"),
@@ -94,6 +98,7 @@ fn open_ideogram(load: &Load, settings: Settings) -> Result<(), String> {
     }
     let mut opts = IdeogramOptions::default();
     opts.largest = load.count("--image-size", opts.largest);
+    opts.adapters.configure(|key| load.given(key))?;
     let mib = load.count("--image-ref-cache-mib", opts.ref_cache_bytes >> 20);
     opts.ref_cache_bytes = mib
         .checked_mul(1 << 20)

@@ -139,6 +139,9 @@ pub struct WeightPlan {
     pub stages: [u64; 3],
     /// Cold VAE host bytes for generation and editing respectively.
     pub vae_host: [u64; 2],
+    sizes: [u64; 4],
+    layout: Layout,
+    requested: String,
     nf4: bool,
 }
 
@@ -152,6 +155,7 @@ impl WeightPlan {
         overrides: &Overrides,
         loras: &[OverlaySpec],
     ) -> Result<Self> {
+        let requested = dit_dtype.to_owned();
         let format = Format::resolve(dir, dit_dtype, layout, loras)?;
         let dit_dtype = format.dtype.to_owned();
         let nf4 = format.nf4;
@@ -202,6 +206,9 @@ impl WeightPlan {
             text_dtype: text_dtype.into(),
             stages,
             vae_host,
+            sizes,
+            layout,
+            requested,
             nf4,
         })
     }
@@ -240,4 +247,50 @@ pub fn stage_bytes(dir: &Path, dit: &str, te: &str) -> Result<[u64; 3]> {
         &[],
     )?
     .stages)
+}
+
+impl WeightPlan {
+    /// Build a separate transformer without reopening text or vision.
+    pub fn merged(
+        &self,
+        dir: &Path,
+        overrides: &Overrides,
+        specs: &[OverlaySpec],
+    ) -> Result<Transformer> {
+        let format = Format::resolve(dir, &self.requested, self.layout, specs)?;
+        build_transformer(dir, self.sizes, format, overrides, specs)
+    }
+
+    /// Resolve checkpoint stems against the fused denoiser graph.
+    pub fn dynamic(&self, specs: &[OverlaySpec]) -> Result<tessera_overlay::adapters::Dynamic> {
+        use tessera_overlay::merge::SliceOp;
+        let stage = &self.dit.step;
+        let mut names = BTreeMap::new();
+        let rules = super::repo("ideogram46").ok_or("missing Ideogram weight rules")?;
+        for (index, w) in stage.graph.weights.iter().enumerate() {
+            let path = tessera_engine::PathSeg::dotted(&w.path);
+            let mut add = |name, op| {
+                names.insert(name, (index, op));
+            };
+            if let Some((id, kind)) = path.strip_prefix("layers.").and_then(|s| s.split_once('.')) {
+                let key = format!("layers.*.{kind}");
+                if let Some((_, stem)) = rules.iter().find(|r| r.0 == key) {
+                    add(stem.replace('*', id), SliceOp::Full);
+                }
+                let prefix = format!("layers.{id}.attention");
+                if kind == "qkv" {
+                    for (n, letter) in ["q", "k", "v"].iter().enumerate() {
+                        add(format!("{prefix}.to_{letter}"), SliceOp::IntoThird(n));
+                    }
+                } else if kind == "o" {
+                    add(format!("{prefix}.to_out.0"), SliceOp::Full);
+                }
+            } else if let Some((_, stem)) = rules.iter().find(|r| r.0 == path) {
+                add(stem.clone(), SliceOp::Full);
+            }
+        }
+        tessera_overlay::adapters::Dynamic::new(&stage.graph, stage.pins.clone(), specs, |stem| {
+            names.get(stem).copied().into_iter().collect()
+        })
+    }
 }

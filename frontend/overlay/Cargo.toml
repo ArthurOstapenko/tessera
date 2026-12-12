@@ -7,6 +7,8 @@ publish.workspace = true
 description = "Weight overlays for LoRA, spectral edits, deltas and replacements"
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.11"
 serde_json = "1"
 tessera-checkpoint = { workspace = true }
 tessera-engine = { workspace = true }

@@ -40,6 +40,7 @@ use tessera_tasks::vision::RgbImage;
 use tessera_tasks::{Error, Worker};
 use tessera_tokenize::hf::Hf;
 
+mod adapters;
 mod expand;
 use expand::update_work;
 mod refs;
@@ -97,6 +98,7 @@ pub struct IdeogramOptions {
     pub verify_caption: bool,
     pub hive: HiveKeys,
     pub loras: Vec<OverlaySpec>,
+    pub adapters: tessera_overlay::adapters::Options,
     pub script: Option<PathBuf>,
     /// Kernel knobs from `--shape` for every Ideogram engine.
     pub shape: Knobs,
@@ -138,6 +140,7 @@ impl Default for IdeogramOptions {
             verify_caption: true,
             hive: HiveKeys::default(),
             loras: Vec::new(),
+            adapters: Default::default(),
             script: None,
             shape: Knobs::default(),
             warm: false,
@@ -162,6 +165,10 @@ pub struct Ideogram46 {
     hidden: usize,
     layers: usize,
     weights: WeightPlan,
+    variants: tessera_overlay::adapters::Pool<adapters::Variant>,
+    dynamic: Option<tessera_overlay::adapters::Dynamic>,
+    disk_key: Option<String>,
+    disk_hit: std::cell::Cell<bool>,
     vae: Lru<Vae>,
     encoded_refs: refs::RefCache,
     text_cache: sample::TextCache,
@@ -265,31 +272,7 @@ impl Ideogram46 {
             )?;
         }
 
-        let (early, late) = super::step_knobs(&self.opts.shape, self.opts.fp8_attention)?;
-        let s_recipe = Recipe {
-            pins: t
-                .step
-                .pins
-                .clone()
-                .native_activations()
-                .site(Site::Residual, BF16_FORM),
-            compute: Compute::Bf16,
-            shape: early,
-            ..Recipe::default()
-        };
-        let s_cnt = t.step.graph.weights.len() as u32;
-        let mut step_m = Model::open(t.step.graph.clone(), &s_recipe, &self.settings)?;
-        if self.late_steps() > 0 {
-            step_m.add_variant(&late);
-        }
-        if !dry {
-            t.step.weights.each_counted(
-                &step.progress(),
-                s_cnt,
-                |_| None,
-                |at, w| step_m.load_one(at, w),
-            )?;
-        }
+        let step_m = self.open_step(&step.progress(), dry)?;
         step.finish();
         Ok((cond, adaln, step_m, hidden, layers))
     }
@@ -426,6 +409,13 @@ impl Ideogram46 {
         rules.dimensions(&weights.dit.config, offload);
         rules.vae_host = weights.vae_host;
         rules.local = local;
+        rules.catalog = opts
+            .adapters
+            .directory
+            .as_deref()
+            .map(tessera_overlay::adapters::Catalog::open)
+            .transpose()?;
+        let limit = opts.adapters.resident.unwrap_or(platform.memory / 4);
         let mut pipe = Self {
             dir,
             settings,
@@ -440,6 +430,10 @@ impl Ideogram46 {
             hidden: weights.dit.config.hidden as usize,
             layers: weights.dit.config.layers as usize,
             weights,
+            variants: tessera_overlay::adapters::Pool::new(limit),
+            dynamic: None,
+            disk_key: None,
+            disk_hit: std::cell::Cell::new(false),
             vae: Lru::new(platform.integrated),
             encoded_refs: refs::RefCache::default(),
             text_cache: Default::default(),
@@ -713,6 +707,13 @@ pub fn spawn(
 }
 
 impl GenerateImage for Ideogram46Worker {
+    fn adapters(
+        &self,
+        cmd: tessera_overlay::adapters::Command,
+    ) -> Result<serde_json::Value, Error> {
+        self.worker.run(move |p| p.manage(cmd))?
+    }
+
     fn available(&self) -> bool {
         self.worker.alive()
     }
@@ -870,6 +871,7 @@ impl Ideogram46Worker {
         };
         let ticket = self.queue.admit(work, || {
             self.worker.run(|p| {
+                p.variants.evict(None);
                 p.vae.clear();
                 p.mods = Mods::default();
                 p.text_cache = sample::TextCache::default();

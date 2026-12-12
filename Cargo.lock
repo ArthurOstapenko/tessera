@@ -3191,7 +3191,9 @@ dependencies = [
 name = "tessera-overlay"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "serde_json",
+ "sha2",
  "tessera-bundle",
  "tessera-checkpoint",
  "tessera-engine",
@@ -3688,6 +3690,7 @@ dependencies = [
  "tessera-engine",
  "tessera-frontend-settings",
  "tessera-grammar",
+ "tessera-overlay",
  "tessera-recipe",
  "tessera-script",
  "tessera-task-derive",

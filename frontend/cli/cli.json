@@ -178,6 +178,22 @@
           "takes": true
         },
         {
+          "flag": "--image-lora-dir",
+          "takes": true
+        },
+        {
+          "flag": "--image-lora-cache-mib",
+          "takes": true
+        },
+        {
+          "flag": "--image-lora-disk",
+          "takes": true
+        },
+        {
+          "flag": "--image-lora-disk-mib",
+          "takes": true
+        },
+        {
           "flag": "--image-ref-cache-mib",
           "takes": true
         },
@@ -609,6 +625,22 @@
         },
         {
           "flag": "--script",
+          "takes": true
+        },
+        {
+          "flag": "--image-lora-dir",
+          "takes": true
+        },
+        {
+          "flag": "--image-lora-cache-mib",
+          "takes": true
+        },
+        {
+          "flag": "--image-lora-disk",
+          "takes": true
+        },
+        {
+          "flag": "--image-lora-disk-mib",
           "takes": true
         },
         {
@@ -1110,6 +1142,22 @@
           "takes": true
         },
         {
+          "flag": "--image-lora-dir",
+          "takes": true
+        },
+        {
+          "flag": "--image-lora-cache-mib",
+          "takes": true
+        },
+        {
+          "flag": "--image-lora-disk",
+          "takes": true
+        },
+        {
+          "flag": "--image-lora-disk-mib",
+          "takes": true
+        },
+        {
           "flag": "--image-ref-cache-mib",
           "takes": true
         },
@@ -1563,6 +1611,22 @@
         },
         {
           "flag": "--script",
+          "takes": true
+        },
+        {
+          "flag": "--image-lora-dir",
+          "takes": true
+        },
+        {
+          "flag": "--image-lora-cache-mib",
+          "takes": true
+        },
+        {
+          "flag": "--image-lora-disk",
+          "takes": true
+        },
+        {
+          "flag": "--image-lora-disk-mib",
           "takes": true
         },
         {
@@ -2036,6 +2100,22 @@
           "takes": true
         },
         {
+          "flag": "--image-lora-dir",
+          "takes": true
+        },
+        {
+          "flag": "--image-lora-cache-mib",
+          "takes": true
+        },
+        {
+          "flag": "--image-lora-disk",
+          "takes": true
+        },
+        {
+          "flag": "--image-lora-disk-mib",
+          "takes": true
+        },
+        {
           "flag": "--image-ref-cache-mib",
           "takes": true
         },
@@ -2373,6 +2453,22 @@
               "takes": true
             },
             {
+              "flag": "--image-lora-dir",
+              "takes": true
+            },
+            {
+              "flag": "--image-lora-cache-mib",
+              "takes": true
+            },
+            {
+              "flag": "--image-lora-disk",
+              "takes": true
+            },
+            {
+              "flag": "--image-lora-disk-mib",
+              "takes": true
+            },
+            {
               "flag": "--image-ref-cache-mib",
               "takes": true
             },
@@ -2510,6 +2606,14 @@
             },
             {
               "flag": "--mask-mode",
+              "takes": true
+            },
+            {
+              "flag": "--loras",
+              "takes": true
+            },
+            {
+              "flag": "--lora-mode",
               "takes": true
             },
             {

@@ -117,6 +117,13 @@ fn plans_lora() {
             let plan = open("auto", Layout::Tiled, scale).unwrap();
             assert_eq!(plan.stages, if scale == 0. { native } else { repacked });
             let step = &plan.dit.step;
+            if scale == 0. {
+                let spec = OverlaySpec::new(&path, 0.5);
+                let d = plan.dynamic(&[spec]).unwrap();
+                let (graph, pins) = d.graph(&step.graph).unwrap();
+                assert_eq!(pin_form(&graph, &pins, "layers.0.qkv"), Some(name));
+                assert_eq!(graph.weights.len(), step.graph.weights.len() + 2);
+            }
             let pin = pin_form(&step.graph, &step.pins, "layers.0.qkv");
             assert_eq!(pin, Some(name));
             let raw = step.weights.offer().unwrap().packed(QKV).unwrap();

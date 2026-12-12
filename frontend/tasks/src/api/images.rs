@@ -28,12 +28,16 @@ pub struct RenderInfo {
     pub generated: (usize, usize),
     pub references: Vec<(usize, usize)>,
     pub snapback: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapters: Option<tessera_overlay::adapters::Receipt>,
 }
 
 /// Rectangular image generation or edit request.
 #[derive(Clone, Debug, Default)]
 pub struct ImageRequest {
     pub prompt: String,
+    pub loras: Vec<tessera_overlay::adapters::Choice>,
+    pub lora_mode: tessera_overlay::adapters::Policy,
     pub n: usize,
     pub seed: u32,
     /// Target `(width, height)` in pixels, or `None` for model default.
@@ -116,6 +120,11 @@ pub trait GenerateImage: Send + Sync {
         true
     }
 
+    /// Lists, warms or evicts registered image adapters.
+    fn adapters(&self, _: tessera_overlay::adapters::Command) -> Result<serde_json::Value, Error> {
+        Err(InvalidRequest("this model does not support adapter selection".into()).into())
+    }
+
     fn sizes(&self) -> Sizes;
     /// `n` pictures, `size` a side, repeatable from `seed`.
     fn generate(&self, prompt: &str, n: usize, seed: u32, size: usize)
@@ -148,6 +157,9 @@ pub trait GenerateImage: Send + Sync {
 
     /// Generates or edits images from a full `ImageRequest`.
     fn generate_request(&self, req: &ImageRequest) -> Result<Vec<Image>, Error> {
+        if !req.loras.is_empty() || req.lora_mode != Default::default() {
+            return Err(InvalidRequest("this model does not support adapters".into()).into());
+        }
         if req.negative_prompt.is_some() {
             return Err(
                 InvalidRequest("this model does not support negative prompts".into()).into(),

@@ -6,6 +6,7 @@ use crate::ideogram::schedule::MAX_IMAGE_PIXELS;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tessera_http::{Request, Response, base64};
+use tessera_overlay::adapters::{Choice, Command, Policy};
 use tessera_tasks::Error;
 use tessera_tasks::api::{
     GenerateImage, ImageRequest, Painted, Prompts, Sizes, error_status, fresh,
@@ -293,6 +294,10 @@ fn count(n: Option<usize>, format: Option<&str>) -> Result<usize, Response> {
 /// Ideogram sampler and pipeline fields, past OpenAI's.
 #[derive(Deserialize)]
 struct Knobs {
+    #[serde(default)]
+    loras: Vec<Choice>,
+    #[serde(default)]
+    lora_mode: Policy,
     times: Option<Vec<f32>>,
     exact_grid: Option<bool>,
     mask_mode: Option<tessera_tasks::api::MaskMode>,
@@ -320,6 +325,8 @@ impl Knobs {
         }
         Ok(ImageRequest {
             times: self.times,
+            loras: self.loras,
+            lora_mode: self.lora_mode,
             exact_grid: self.exact_grid.unwrap_or(false),
             mask_mode: self.mask_mode.unwrap_or_default(),
             magic_prompt: self.magic_prompt,
@@ -452,6 +459,8 @@ fn parse_multipart_edit(
     let mut negative_prompt = None;
     let mut verify_caption = None;
     let mut times = None;
+    let mut loras = None;
+    let mut lora_mode = None;
     let mut exact_grid = false;
     let mut mask_mode = Default::default();
 
@@ -476,6 +485,24 @@ fn parse_multipart_edit(
                 if !part.data.is_empty() {
                     change_reference = Some(part.data.to_vec());
                 }
+            }
+            "loras" => {
+                if loras.is_some() {
+                    return Err(bad("duplicate loras", "loras"));
+                }
+                loras = Some(
+                    serde_json::from_str::<Vec<Choice>>(text()?)
+                        .map_err(|e| bad(e.to_string(), "loras"))?,
+                );
+            }
+            "lora_mode" => {
+                if lora_mode.is_some() {
+                    return Err(bad("duplicate lora_mode", "lora_mode"));
+                }
+                lora_mode = Some(
+                    serde_json::from_value::<Policy>(Value::from(text()?))
+                        .map_err(|e| bad(e.to_string(), "lora_mode"))?,
+                );
             }
             "times" => {
                 times = Some(
@@ -558,6 +585,8 @@ fn parse_multipart_edit(
         verify_caption,
         batch: Vec::new(),
         times,
+        loras: loras.unwrap_or_default(),
+        lora_mode: lora_mode.unwrap_or_default(),
         mask_mode,
         opaque: false,
         exact_grid,
@@ -688,4 +717,19 @@ pub(crate) fn parse_json_edit(
         ..ImageRequest::default()
     };
     Ok((r.knobs.apply(req)?, r.model, r.extra))
+}
+
+/// Catalog discovery and model-cache management.
+pub fn adapters(paint: &dyn GenerateImage, body: Option<&[u8]>) -> Response {
+    let cmd = match body {
+        None => Command::List,
+        Some(body) => match serde_json::from_slice(body) {
+            Ok(cmd) => cmd,
+            Err(e) => return fail(400, e.to_string(), None),
+        },
+    };
+    match paint.adapters(cmd) {
+        Ok(value) => Response::json(200, &value),
+        Err(e) => failure(&e),
+    }
 }

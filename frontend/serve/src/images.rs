@@ -58,6 +58,19 @@ fn side(size: Option<&str>, s: Sizes) -> Result<usize, Refusal> {
 crate::endpoint!("POST", "/v1/images/generations", "tessera:image_requests_total", "Requests to /v1/images/generations." => |ctx| generations(ctx.slot, &ctx.request.body));
 crate::endpoint!("POST", "/v1/images/edits", "tessera:image_edit_requests_total", "Requests to /v1/images/edits." => |ctx| edits(ctx.slot, ctx.request));
 
+crate::endpoint!("GET", "/v1/images/loras", "tessera:image_lora_list_total", "List image adapters." => |ctx| adapters(ctx.slot, None));
+crate::endpoint!("POST", "/v1/images/loras", "tessera:image_lora_total", "Manage image adapters." => |ctx| adapters(ctx.slot, Some(&ctx.request.body)));
+
+fn adapters(slot: &Slot, body: Option<&[u8]>) -> Response {
+    let Some(m) = slot.get() else {
+        return refuse(503, "the model is loading", None).into();
+    };
+    let Some(paint) = m.image.as_ref() else {
+        return refuse(404, "the model does not paint pictures", None).into();
+    };
+    tessera_image::http::adapters(paint.as_ref(), body)
+}
+
 /// The model name and field policy image routes answer with.
 fn served(m: &crate::Model) -> tessera_image::http::Served<'_> {
     let (name, strict, created) = (&m.info.name, m.strict, wire::now());
@@ -91,6 +104,9 @@ pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
             .ok_or_else(|| refuse(404, "the model does not paint pictures", None))?;
         let body = tessera_image::http::drop_ignored(body).map_err(|(e, key)| bad(e, &key))?;
         let r: Images = wire::parse(m, &body)?;
+        if r.extra.contains_key("loras") || r.extra.contains_key("lora_mode") {
+            return Err(bad("this model does not support adapters", "loras"));
+        }
         let n = r.n.unwrap_or(1);
         if n == 0 || n > MOST {
             return Err(bad(format!("`n` must be 1 to {MOST}"), "n"));

@@ -1,5 +1,6 @@
 //! Generic weight overlays: LoRA, spectral edits, deltas and replacements.
 
+pub mod adapters;
 mod flux2;
 mod ideogram46;
 pub mod merge;

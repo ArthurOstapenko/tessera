@@ -168,6 +168,17 @@ impl Ideogram46 {
         latent_output: Option<&mut Vec<f32>>,
         ticket: Option<&Ticket>,
     ) -> Result<Vec<Painted>, Error> {
+        if let Some(selected) = job.plan.selection.take() {
+            let (mut output, receipt) = self.adapt(&selected, false, |p| {
+                p.render(job, initial, latent_output, ticket)
+            })?;
+            for picture in &mut output {
+                if let Some(info) = &mut picture.render {
+                    info.adapters = Some(receipt.clone());
+                }
+            }
+            return Ok(output);
+        }
         let result = self.render(job, initial, latent_output, ticket);
         if self.offload {
             self.drop_dit();
@@ -267,6 +278,7 @@ impl Ideogram46 {
                             "xorshift64-box-muller-v1"
                         },
                         generated: plan.size,
+                        adapters: None,
                         references: plan.grids[k].clone(),
                         snapback: plan.restores[k],
                     }),
@@ -351,7 +363,7 @@ impl Ideogram46 {
         })
     }
 
-    fn drop_dit(&mut self) {
+    pub(super) fn drop_dit(&mut self) {
         self.integration = None;
         self.cond_model = None;
         self.adaln_model = None;

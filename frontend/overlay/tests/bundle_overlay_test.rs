@@ -175,3 +175,94 @@ fn host_embed_overlay() {
         assert!(apply_overlays(b, &[s]).is_err());
     }
 }
+
+#[test]
+fn swap_factors() {
+    use tessera_engine::{Model, Tensor, ideogram46};
+    use tessera_overlay::adapters::{Archive, Dynamic};
+    use tessera_overlay::merge::SliceOp;
+    let dir = tessera_testkit::Scratch::new("cached-adapter");
+    let g = ideogram46::step_program(&ideogram46::Config::small());
+    let pins = Pins::all(F32_FORM);
+    let at = |stem: &str| {
+        g.weights
+            .iter()
+            .position(|w| PathSeg::dotted(&w.path) == stem)
+            .map(|n| (n, SliceOp::Full))
+            .into_iter()
+            .collect()
+    };
+    let adapter = |name: &str, rows, cols| {
+        let path = dir.join(format!("{name}.safetensors"));
+        let mut a = vec![0.; cols];
+        a[0] = 1.;
+        let mut b = vec![0.; rows];
+        b[0] = 1.;
+        write_st(
+            &path,
+            &[
+                (&format!("{name}.lora_A.weight"), &[1, cols], &a),
+                (&format!("{name}.lora_B.weight"), &[rows, 1], &b),
+            ],
+        );
+        OverlaySpec::new(path, 1.)
+    };
+    let mut specs = [
+        adapter("input_proj", 128, 32),
+        adapter("final_linear", 32, 128),
+    ];
+    let plan = |s: &[OverlaySpec]| Dynamic::new(&g, pins.clone(), s, at).unwrap();
+    let d = plan(&specs);
+    let (graph, layout) = d.graph(&g).unwrap();
+    let settings = Settings {
+        backend: Pick::Cpu,
+        ..Default::default()
+    };
+    let mut m = Model::open(
+        graph,
+        &Recipe {
+            pins: layout,
+            ..Default::default()
+        },
+        &settings,
+    )
+    .unwrap();
+    let root = dir.join("packed");
+    let arch = Archive::new(&root, u64::MAX, &dir, "ink", &g, &pins).unwrap();
+    let mut writer = arch.writer().unwrap().unwrap();
+    for (i, mut t) in weights(&g, &mut Noise(7)).into_iter().enumerate() {
+        t.bytes_mut().fill(0);
+        writer.push(i as u32, &Weight::Floats(t)).unwrap();
+    }
+    writer.finish().unwrap();
+    assert!(arch.restore(&mut m).unwrap());
+    let args = [
+        Tensor::f32(vec![1, 128], vec![0.; 128]),
+        Tensor::f32(vec![1, 32], vec![1.; 32]),
+        Tensor::f32(vec![128], vec![0.; 128]),
+        Tensor::f32(vec![9 * 128], vec![0.; 9 * 128]),
+        Tensor::u32(vec![2, 3], vec![0; 6]),
+        Tensor::u32(vec![2, 2], vec![0, 2, 0, 2]),
+    ];
+    let mut run = |multiplier| {
+        specs[1].scale = multiplier;
+        let next = plan(&specs);
+        assert!(next.compatible(&d));
+        next.load(&mut m).unwrap();
+        m.run(&args).unwrap()[0].floats().unwrap()[0]
+    };
+    let first = run(1.);
+    assert!(first > 10.);
+    assert_eq!(run(-0.5), -0.5 * first);
+    assert_eq!(run(1.), first);
+    let path = std::fs::read_dir(root)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|s| s == "tessera-weights-v1"))
+        .unwrap();
+    let mut data = std::fs::read(&path).unwrap();
+    *data.last_mut().unwrap() ^= 1;
+    std::fs::write(path, data).unwrap();
+    assert!(!arch.restore(&mut m).unwrap());
+}

@@ -27,11 +27,14 @@ fn edit(body: Value) -> Result<ImageRequest, String> {
 fn json_edit_batches() {
     let (a, b) = ("data:image/png;base64,AAAA", "data:image/png;base64,AQID");
     let req = edit(
-        json!({"prompt": ["one", "two", "three"], "steps": 4, "negative_prompt":"haze", "guidance_scale":2.5,
+        json!({"prompt": ["one", "two", "three"], "steps": 4,
+        "loras": [{"name":"ink"},{"name":"grain","scale":-0.25}], "lora_mode":"cached", "negative_prompt":"haze", "guidance_scale":2.5,
         "images": [[{"image_url": a}], [], [b, {"image_url": a}]]}),
     )
     .unwrap();
     assert_eq!(req.steps, Some(4));
+    assert_eq!(req.lora_mode, tessera_overlay::adapters::Policy::Cached);
+    assert_eq!([req.loras[0].scale, req.loras[1].scale], [1., -0.25]);
     assert_eq!(
         (req.negative_prompt.as_deref(), req.guidance),
         (Some("haze"), Some(2.5))

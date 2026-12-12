@@ -188,6 +188,16 @@ fn distribute(opts: &Options, body: &Value, seed: u32, n: usize) -> Result<Value
             return Err(format!("replicas disagree on render.{key}").into());
         }
     }
+    for key in ["loras", "mode"] {
+        let first = &data[0]["render"]["adapters"][key];
+        if data
+            .iter()
+            .skip(1)
+            .any(|x| x["render"]["adapters"][key] != *first)
+        {
+            return Err(format!("replicas disagree on adapter {key}").into());
+        }
+    }
     answer["data"] = Value::Array(data);
     Ok(answer)
 }
@@ -236,7 +246,13 @@ fn run(mut opts: Options, mut body: Value) -> Result<Value, Error> {
         request["magic_prompt"] = json!(true);
         if !expand {
             let fields = request.as_object_mut().ok_or("expected a request object")?;
-            for name in ["mask", "mask_mode", "change_reference"] {
+            for name in [
+                "mask",
+                "mask_mode",
+                "change_reference",
+                "loras",
+                "lora_mode",
+            ] {
                 fields.remove(name);
             }
         }

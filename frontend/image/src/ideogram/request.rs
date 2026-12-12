@@ -37,6 +37,7 @@ pub(crate) struct Rules {
     magic_failure: Arc<OnceLock<&'static str>>,
     pub(crate) tokenizer: Arc<Hf>,
     pub(super) local: Option<Arc<LocalContext>>,
+    pub(super) catalog: Option<tessera_overlay::adapters::Catalog>,
     pub(super) vae_host: [u64; 2],
     hidden: usize,
     layers: usize,
@@ -62,6 +63,7 @@ impl Rules {
             magic_failure,
             tokenizer,
             local: None,
+            catalog: None,
             vae_host: [0; 2],
             hidden: 4608,
             layers: 34,
@@ -111,6 +113,7 @@ pub(crate) struct Plan {
     pub(crate) units: f64,
     pub(super) grids: Vec<Vec<(usize, usize)>>,
     pub(super) bytes: Memory,
+    pub(super) selection: Option<tessera_overlay::adapters::Selection>,
     pub(super) only: bool,
     pub(super) strict_mask: bool,
 }
@@ -354,6 +357,7 @@ fn sampler(req: &ImageRequest, o: &IdeogramOptions, size: (usize, usize)) -> Res
         units: 0.0,
         grids: Vec::new(),
         bytes: Memory::default(),
+        selection: None,
         only: false,
         strict_mask: req.mask_mode == tessera_tasks::api::MaskMode::Strict,
     })
@@ -410,6 +414,9 @@ pub(crate) fn model_plan(req: &ImageRequest, rules: &Rules, render: bool) -> Res
 }
 
 fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Result<Plan, Error> {
+    if only && (!req.loras.is_empty() || req.lora_mode != Default::default()) {
+        return Err(invalid("expand_only does not run DiT adapters".into()));
+    }
     if only && (req.mask.is_some() || req.change_reference.is_some()) {
         return Err(invalid(
             "expand_only does not use a mask or change_reference".into(),
@@ -512,6 +519,20 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
         return Err(invalid(
             "strict mask must match the output size and excludes change_reference".into(),
         ));
+    }
+    if !req.loras.is_empty() {
+        let catalog = rules
+            .catalog
+            .as_ref()
+            .ok_or_else(|| invalid("configure --image-lora-dir to select adapters".into()))?;
+        let selection = catalog
+            .select(&req.loras, req.lora_mode)
+            .map_err(|e| invalid(e.to_string()))?;
+        if !selection.specs.is_empty() {
+            plan.selection = Some(selection);
+        }
+    } else if req.lora_mode != Default::default() {
+        return Err(invalid("lora_mode requires loras".into()));
     }
     plan.use_magic = use_magic;
     plan.require_magic = magic == Some(true);

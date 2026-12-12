@@ -1,0 +1,274 @@
+//! Isolated DiT variants, switched only between jobs.
+
+use super::*;
+use serde_json::{Value, json};
+use std::mem::swap;
+use tessera_bundle::family::ideogram46::Transformer;
+use tessera_overlay::adapters::{Archive, Command, Dynamic, Policy, Receipt, Selection};
+
+/// Parked weights and models for one selection.
+#[derive(Default)]
+pub(super) struct Variant {
+    merged: Option<Transformer>,
+    dynamic: Option<Dynamic>,
+    disk_key: Option<String>,
+    cond: Option<Model>,
+    adaln: Option<Model>,
+    step: Option<Model>,
+    text: sample::TextCache,
+    mods: Mods,
+}
+
+impl Variant {
+    fn swap(&mut self, p: &mut Ideogram46) {
+        if let Some(t) = &mut self.merged {
+            swap(t, &mut p.weights.dit);
+            swap(&mut self.cond, &mut p.cond_model);
+            swap(&mut self.adaln, &mut p.adaln_model);
+            swap(&mut self.text, &mut p.text_cache);
+            swap(&mut self.mods, &mut p.mods);
+        }
+        swap(&mut self.dynamic, &mut p.dynamic);
+        swap(&mut self.disk_key, &mut p.disk_key);
+        swap(&mut self.step, &mut p.step_model);
+    }
+
+    fn bytes(&self) -> u64 {
+        [&self.cond, &self.adaln, &self.step]
+            .into_iter()
+            .flatten()
+            .map(Model::held_bytes)
+            .sum()
+    }
+}
+
+fn invalid(e: Error) -> Error {
+    InvalidRequest(format!("invalid DiT adapter: {e}")).into()
+}
+
+fn limited(msg: &str) -> Error {
+    Refused::new(429, "rate_limit_exceeded", msg).into()
+}
+
+impl Ideogram46 {
+    pub(super) fn open_step(&self, progress: &Progress, dry: bool) -> Result<Model, Error> {
+        let stage = &self.weights.dit.step;
+        let (graph, pins) = match &self.dynamic {
+            Some(d) => d.graph(&stage.graph)?,
+            None => (stage.graph.clone(), stage.pins.clone()),
+        };
+        let (early, late) = crate::ideogram::step_knobs(&self.opts.shape, self.opts.fp8_attention)?;
+        let recipe = Recipe {
+            pins: pins.native_activations().site(Site::Residual, BF16_FORM),
+            compute: Compute::Bf16,
+            shape: early,
+            ..Recipe::default()
+        };
+        let mut model = Model::open(graph, &recipe, &self.settings)?;
+        if self.late_steps() > 0 {
+            model.add_variant(&late);
+        }
+        if !dry {
+            let count = stage.graph.weights.len() as u32;
+            let disk = match (&self.opts.adapters.disk, &self.disk_key) {
+                (Some(root), Some(key)) => Some(Archive::new(
+                    root,
+                    self.opts.adapters.disk_bytes,
+                    &self.dir.join("transformer"),
+                    key,
+                    &stage.graph,
+                    &stage.pins,
+                )?),
+                _ => None,
+            };
+            if let Some(archive) = &disk
+                && archive.restore(&mut model)?
+            {
+                self.disk_hit.set(true);
+                return Ok(model);
+            }
+            let mut writer = match &disk {
+                Some(archive) => archive.writer()?,
+                None => None,
+            };
+            stage.weights.each_counted(
+                progress,
+                count,
+                |_| None,
+                |at, w| {
+                    let held = if writer.is_some() {
+                        w.held(Default::default())?
+                    } else {
+                        None
+                    };
+                    let value = held.as_ref().unwrap_or(w);
+                    model.load_one(at, value)?;
+                    if let Some(save) = &mut writer {
+                        save.push(at, value)?;
+                    }
+                    Ok::<_, Error>(())
+                },
+            )?;
+            if let Some(save) = writer {
+                save.finish()?;
+            }
+            if let Some(d) = &self.dynamic {
+                d.load(&mut model)?;
+            }
+        }
+        Ok(model)
+    }
+
+    fn room(&self) -> u64 {
+        let host = sizer::host_headroom().saturating_sub(self.host_reserve);
+        match sizer::free(&self.settings) {
+            Some(device) => host.min(device.saturating_sub(self.vae_reserve)),
+            None => host,
+        }
+    }
+
+    fn variant(&mut self, s: &Selection, mode: Policy) -> Result<(Variant, bool), Error> {
+        if mode != Policy::Merged
+            && let Some(v) = self
+                .variants
+                .take(|r, _| r.mode == mode && r.loras == s.choices)
+        {
+            return Ok((v, true));
+        }
+        let mut v = Variant::default();
+        if mode == Policy::Dynamic {
+            let factors = self.weights.dynamic(&s.specs).map_err(invalid)?;
+            let previous = self
+                .variants
+                .take(|_, v| v.dynamic.as_ref().is_some_and(|d| d.compatible(&factors)));
+            if let Some(mut slot) = previous {
+                if let Some(step) = &mut slot.step {
+                    factors.load(step)?;
+                }
+                v.step = slot.step;
+            }
+            v.dynamic = Some(factors);
+        } else {
+            let mut specs = self.opts.loras.clone();
+            specs.extend_from_slice(&s.specs);
+            v.merged = Some(
+                self.weights
+                    .merged(&self.dir, &self.overrides, &specs)
+                    .map_err(invalid)?,
+            );
+            if mode == Policy::Cached && self.opts.adapters.disk.is_some() {
+                let key = s.storage_key(&self.opts.loras)?;
+                v.disk_key = Some(format!("ideogram46/{key}/{:?}", self.overrides));
+            }
+        }
+        Ok((v, false))
+    }
+
+    fn mode(&self, selection: &Selection) -> Policy {
+        match selection.policy {
+            Policy::Auto if matches!(self.weights.dit_dtype.as_str(), "fp8" | "fp8_tile") => {
+                Policy::Dynamic
+            }
+            Policy::Auto
+                if self.variants.limit >= self.weights.stages[0]
+                    || self.opts.adapters.disk.is_some() =>
+            {
+                Policy::Cached
+            }
+            Policy::Auto => Policy::Merged,
+            explicit => explicit,
+        }
+    }
+
+    pub(super) fn adapt<T>(
+        &mut self,
+        s: &Selection,
+        warm: bool,
+        run: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<(T, Receipt), Error> {
+        s.check().map_err(invalid)?;
+        let mode = self.mode(s);
+        if warm && (mode == Policy::Merged || self.offload || self.variants.limit == 0) {
+            return Err(InvalidRequest(
+                "preloading needs a resident dynamic or cached model".into(),
+            )
+            .into());
+        }
+        let (mut slot, hit) = self.variant(s, mode)?;
+        let estimate =
+            self.weights.stages[0].saturating_add(slot.dynamic.as_ref().map_or(0, Dynamic::bytes));
+        if slot.step.is_none() && !self.offload {
+            let total = self.room().saturating_add(self.variants.held());
+            self.variants.trim(total.saturating_sub(estimate));
+            if estimate > self.room() {
+                self.vae.clear();
+                if estimate > self.room() {
+                    return Err(limited("insufficient memory for a second DiT"));
+                }
+            }
+        }
+        self.wanted()?;
+        let reused = !hit && slot.step.is_some();
+        self.disk_hit.set(false);
+        slot.swap(self);
+        let result = (|| {
+            if !self.offload && self.step_model.is_none() {
+                if self.dynamic.is_some() {
+                    self.step_model = Some(self.open_step(&Progress::default(), false)?);
+                } else {
+                    self.open_dit()?;
+                }
+            }
+            s.check().map_err(invalid)?;
+            self.wanted()?;
+            run(self)
+        })();
+        if self.offload {
+            self.drop_dit();
+            self.vae.clear();
+        }
+        slot.swap(self);
+        let out = result?;
+        s.check().map_err(invalid)?;
+        let mut receipt = s.receipt(mode, hit);
+        receipt.reused_graph = reused;
+        receipt.disk_hit = self.disk_hit.replace(false);
+        if !self.offload && mode != Policy::Merged {
+            slot.text = Default::default();
+            slot.mods = Default::default();
+            let bytes = slot.bytes().max(estimate);
+            let held = self.variants.keep(receipt.clone(), bytes, slot);
+            if !held && warm {
+                return Err(limited("variant exceeds the resident LoRA cache budget"));
+            }
+        }
+        Ok((out, receipt))
+    }
+
+    /// Manage loaded variants. Unloading preserves the catalog files.
+    pub fn manage(&mut self, cmd: Command) -> Result<Value, Error> {
+        let catalog = self.rules.catalog.clone().ok_or_else(|| {
+            InvalidRequest("configure --image-lora-dir to select adapters".into())
+        })?;
+        match cmd {
+            Command::List => {}
+            Command::Unload { name } => self.variants.evict(Some(&name)),
+            Command::Clear => self.variants.evict(None),
+            Command::Load { loras, lora_mode } => {
+                let s = catalog.select(&loras, lora_mode).map_err(invalid)?;
+                if s.specs.is_empty() {
+                    return Err(InvalidRequest("load needs a nonzero adapter".into()).into());
+                }
+                let (_, info) = self.adapt(&s, true, |_| Ok(()))?;
+                return Ok(json!({"loaded": info}));
+            }
+        }
+        let resident: Vec<_> = self
+            .variants
+            .list()
+            .map(|(r, b)| json!({"mode":r.mode,"loras":r.loras,"bytes":b}))
+            .collect();
+        Ok(json!({"available":catalog.names()?, "resident":resident,
+            "limit_bytes":self.variants.limit,"held_bytes":self.variants.held()}))
+    }
+}
