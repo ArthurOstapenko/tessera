@@ -133,29 +133,43 @@ impl Ideogram46 {
     }
 
     fn variant(&mut self, s: &Selection, mode: Policy) -> Result<(Variant, bool), Error> {
+        let mut v = Variant::default();
         if mode != Policy::Merged
-            && let Some(v) = self
+            && let Some(previous) = self
                 .variants
                 .take(|r, _| r.mode == mode && r.loras == s.choices)
         {
-            return Ok((v, true));
+            if previous.step.is_some() {
+                return Ok((previous, true));
+            }
+            v = previous;
         }
-        let mut v = Variant::default();
         if mode == Policy::Dynamic {
-            let factors = self.weights.dynamic(&s.specs).map_err(invalid)?;
-            let factors = if self.opts.adapters.bf16 {
-                factors.bf16()
-            } else {
-                factors
-            };
-            let previous = self
-                .variants
-                .take(|_, v| v.dynamic.as_ref().is_some_and(|d| d.compatible(&factors)));
-            if let Some(mut slot) = previous {
-                if let Some(step) = &mut slot.step {
-                    factors.load(step)?;
+            let factors = match v.dynamic.take() {
+                Some(saved) => saved,
+                None => {
+                    let d = self.weights.dynamic(&s.specs).map_err(invalid)?;
+                    let mut d = if self.opts.adapters.bf16 { d.bf16() } else { d };
+                    let size = d.bytes();
+                    let bound = self.weights.stages[0].saturating_add(size.saturating_mul(2));
+                    if !self.offload && bound <= self.variants.limit && bound <= self.room() {
+                        d.prepare().map_err(invalid)?;
+                    }
+                    d
                 }
-                v.step = slot.step;
+            };
+            let previous = self.variants.remove(|_, v| {
+                v.step.is_some() && v.dynamic.as_ref().is_some_and(|d| d.compatible(&factors))
+            });
+            if let Some((receipt, mut parked)) = previous {
+                let mut step = parked.step.take().expect("resident denoiser");
+                let held = parked.dynamic.as_ref().map_or(0, Dynamic::prepared_bytes);
+                if held > 0 {
+                    let saved = parked.setup.saturating_mul(parked.uses);
+                    self.variants.keep(receipt, held, saved, parked);
+                }
+                factors.load(&mut step)?;
+                v.step = Some(step);
             }
             v.dynamic = Some(factors);
         } else {
@@ -221,6 +235,7 @@ impl Ideogram46 {
         }
         self.wanted()?;
         let reused = !hit && slot.step.is_some();
+        let factor_hit = !hit && slot.uses > 0;
         self.disk_hit.set(false);
         let mut setup = Duration::ZERO;
         slot.swap(self);
@@ -246,6 +261,7 @@ impl Ideogram46 {
         s.check().map_err(invalid)?;
         let mut receipt = s.receipt(mode, hit);
         receipt.reused_graph = reused;
+        receipt.factor_hit = factor_hit;
         if mode == Policy::Dynamic {
             receipt.factor_dtype = Some(if self.opts.adapters.bf16 {
                 "bf16"
@@ -257,8 +273,11 @@ impl Ideogram46 {
         if !self.offload && mode != Policy::Merged {
             slot.text = Default::default();
             slot.mods = Default::default();
-            let bytes = slot.bytes().max(estimate);
-            if !hit {
+            let bytes = slot
+                .bytes()
+                .max(estimate)
+                .saturating_add(slot.dynamic.as_ref().map_or(0, Dynamic::prepared_bytes));
+            if !hit && !factor_hit {
                 slot.setup = setup;
             }
             slot.uses = slot.uses.saturating_add(1);
@@ -294,7 +313,7 @@ impl Ideogram46 {
             .list()
             .map(|(r, b, v)| {
                 json!({"mode":r.mode,"loras":r.loras,"bytes":b,"factor_dtype":r.factor_dtype,
-                "uses":v.uses,"setup_ms":v.setup.as_secs_f64()*1000.})
+                "model_loaded":v.step.is_some(),"uses":v.uses,"setup_ms":v.setup.as_secs_f64()*1000.})
             })
             .collect();
         Ok(json!({"available":catalog.names()?, "resident":resident,

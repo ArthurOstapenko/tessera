@@ -47,6 +47,7 @@ fn evict_by_name() {
         loras: vec![first],
         mode: Policy::Cached,
         cache_hit: false,
+        factor_hit: false,
         disk_hit: false,
         reused_graph: false,
         factor_dtype: None,

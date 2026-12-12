@@ -1,7 +1,9 @@
 //! LoRA branches with reusable graph shapes.
 
 use crate::merge::SliceOp;
-use crate::{Apply, Failure, Mode, OverlaySpec, Plan, plan};
+use crate::{Apply, ExtraWeight, Failure, Mode, OverlaySpec, Plan, Source, plan};
+use tessera_checkpoint::Offer;
+use tessera_engine::form::BF16_FORM;
 use tessera_engine::{Graph, GraphOverlay, Model, Pins, Tensor, Weight, apply_overlays};
 
 /// Factors and their positions in a model's graph.
@@ -11,6 +13,7 @@ pub struct Dynamic {
     scales: Vec<f32>,
     bytes: u64,
     bf16: bool,
+    prepared: Vec<Weight>,
 }
 
 impl Dynamic {
@@ -51,6 +54,7 @@ impl Dynamic {
             scales,
             bytes,
             bf16: false,
+            prepared: Vec::new(),
         })
     }
 
@@ -83,34 +87,105 @@ impl Dynamic {
         Ok((graph, self.plan.pins.clone()))
     }
 
-    /// The caller discards the candidate on a failed upload.
-    pub fn load(&self, model: &mut Model) -> Result<(), Failure> {
-        self.each(|at, weight| Ok(model.load_one(at, &weight)?))
-    }
-
-    pub fn each(
-        &self,
-        mut take: impl FnMut(u32, Weight) -> Result<(), Failure>,
-    ) -> Result<(), Failure> {
-        for (i, factor) in self.plan.extra.iter().enumerate() {
-            let (shape, mut vals) = factor.load(&self.plan.files)?;
-            if i % 2 == 1 {
-                let scale = self.scales[i / 2];
-                for v in &mut vals {
-                    *v *= scale;
-                }
-            }
-            if vals.iter().any(|&v| {
-                !v.is_finite()
-                    || (self.bf16 && !f32::from(tessera_engine::Bf16::from(v)).is_finite())
-            }) {
-                return Err("non-finite LoRA factor".into());
-            }
-            take(
-                (self.base + i).try_into()?,
-                Weight::Floats(Tensor::f32(shape, vals)),
-            )?;
+    /// Materialize factors once when the cache has room.
+    pub fn prepare(&mut self) -> Result<(), Failure> {
+        if self.prepared.is_empty() {
+            self.prepared = (0..self.plan.extra.len())
+                .map(|i| self.factor(i))
+                .collect::<Result<_, _>>()?;
         }
         Ok(())
     }
+
+    pub fn prepared_bytes(&self) -> u64 {
+        if self.prepared.is_empty() {
+            0
+        } else {
+            self.bytes()
+        }
+    }
+
+    /// The caller discards the candidate on a failed upload.
+    pub fn load(&self, model: &mut Model) -> Result<(), Failure> {
+        for i in 0..self.plan.extra.len() {
+            let at = (self.base + i).try_into()?;
+            if let Some(w) = self.prepared.get(i) {
+                model.load_one(at, w)?;
+            } else {
+                model.load_one(at, &self.factor(i)?)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn factor(&self, i: usize) -> Result<Weight, Failure> {
+        let factor = &self.plan.extra[i];
+        let scale = if i % 2 == 1 { self.scales[i / 2] } else { 1. };
+        if self.bf16
+            && scale == 1.
+            && let Some(data) = self.raw(factor)?
+        {
+            return Ok(Weight::Packed(BF16_FORM, data));
+        }
+        let (shape, mut vals) = factor.load(&self.plan.files)?;
+        if scale != 1. {
+            for v in &mut vals {
+                *v *= scale;
+            }
+        }
+        if self.bf16 {
+            let data = BF16_FORM.pack(&vals);
+            finite(&data)?;
+            return Ok(Weight::Packed(BF16_FORM, data));
+        }
+        if vals.iter().any(|v| !v.is_finite()) {
+            return Err("non-finite LoRA factor".into());
+        }
+        Ok(Weight::Floats(Tensor::f32(shape, vals)))
+    }
+
+    /// Keep BF16 bytes through QKV insertion when scaling is unity.
+    fn raw(&self, factor: &ExtraWeight) -> Result<Option<Vec<u8>>, Failure> {
+        let (file, name, op) = match factor {
+            ExtraWeight::Direct { file, name, .. } => (file, name, SliceOp::Full),
+            ExtraWeight::Sliced { file, name, op, .. } => (file, name, *op),
+            _ => return Ok(None),
+        };
+        let Source::Safetensors(src) = &self.plan.files[*file].src else {
+            return Ok(None);
+        };
+        let Some(span) = src.raw_span(name)? else {
+            return Ok(None);
+        };
+        if span.dtype != "BF16" {
+            return Ok(None);
+        }
+        let len = span.shape.iter().try_fold(2usize, |n, d| n.checked_mul(*d));
+        if len != Some(span.bytes as usize) {
+            return Err("invalid BF16 LoRA length".into());
+        }
+        let data = src.bytes(name)?;
+        finite(&data)?;
+        match op {
+            SliceOp::Full => Ok(Some(data)),
+            SliceOp::IntoThird(part) => {
+                let mut out = vec![0; data.len() * 3];
+                out[part * data.len()..][..data.len()].copy_from_slice(&data);
+                Ok(Some(out))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+fn finite(data: &[u8]) -> Result<(), Failure> {
+    if data
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .any(|b| u16::from_le_bytes(*b) & 0x7f80 == 0x7f80)
+    {
+        return Err("non-finite BF16 LoRA factor".into());
+    }
+    Ok(())
 }

@@ -246,8 +246,12 @@ fn swap_factors() {
     ];
     let mut run = |multiplier| {
         specs[1].scale = multiplier;
-        let next = plan(&specs);
+        let mut next = plan(&specs);
         assert!(next.compatible(&d));
+        if multiplier < 0. {
+            next.prepare().unwrap();
+            assert_eq!(next.prepared_bytes(), next.bytes());
+        }
         next.load(&mut m).unwrap();
         m.run(&args).unwrap()[0].floats().unwrap()[0]
     };
@@ -255,6 +259,10 @@ fn swap_factors() {
     assert!(first > 10.);
     assert_eq!(run(-0.5), -0.5 * first);
     assert_eq!(run(1.), first);
+    let mut half = plan(&specs).bf16();
+    half.prepare().unwrap();
+    assert_eq!(half.prepared_bytes() * 2, d.bytes());
+    assert!(!half.compatible(&d));
     let path = std::fs::read_dir(root)
         .unwrap()
         .flatten()

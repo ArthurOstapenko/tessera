@@ -68,6 +68,7 @@ pub struct Receipt {
     pub loras: Vec<Choice>,
     pub mode: Policy,
     pub cache_hit: bool,
+    pub factor_hit: bool,
     pub disk_hit: bool,
     pub reused_graph: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -134,6 +135,7 @@ impl Selection {
             loras: self.choices.clone(),
             mode,
             cache_hit,
+            factor_hit: false,
             disk_hit: false,
             reused_graph: false,
             factor_dtype: None,
@@ -353,11 +355,15 @@ impl<T> Pool<T> {
     }
 
     pub fn take(&mut self, matches: impl Fn(&Receipt, &T) -> bool) -> Option<T> {
+        self.remove(matches).map(|(_, value)| value)
+    }
+
+    pub fn remove(&mut self, matches: impl Fn(&Receipt, &T) -> bool) -> Option<(Receipt, T)> {
         let at = self
             .entries
             .iter()
             .rposition(|e| matches(&e.receipt, &e.value))?;
-        self.entries.remove(at).map(|e| e.value)
+        self.entries.remove(at).map(|e| (e.receipt, e.value))
     }
 
     pub fn trim(&mut self, room: u64) {
