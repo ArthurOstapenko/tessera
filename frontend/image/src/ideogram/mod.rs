@@ -65,6 +65,9 @@ pub(crate) fn step_knobs(user: &Knobs, fp8: bool) -> Result<(Knobs, Knobs), Stri
             early.set(&format!("flash_packed_cuda:{field},chip=sm_121"), 1)?;
         }
     }
+    for field in ["projection", "expand"] {
+        early.set(&format!("cuda_lora:{field},chip=sm_121"), 1)?;
+    }
     // Both attentions write BF16: `o` may take the ws GEMM.
     early.set("cuda_mm_mxfp8_ws:attn_out", 1)?;
     for name in ["group_square", "group_dual"] {

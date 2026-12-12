@@ -251,23 +251,29 @@ fn pick_attn_out(tree: &Tree, mat: T) -> Option<AttnOut> {
     if b.x_mx8 || !(mxfp8_weight(b.form) || tile_weight(b.form)) {
         return None;
     }
-    let attn = crate::packed_d256_fp8::peel_single_reshape(tree, b.x, mat)?;
-    tree.site::<sites::Attend>(attn)?;
+    let tune = WsTune::at(
+        &tree.knobs,
+        Target {
+            rows: b.m as u64,
+            chip: &tree.chip,
+        },
+    );
+    if !(tile_weight(b.form) && tessera_cuda_lora::packed_input(tree, b.x, b.w, b.m)) {
+        if tune.attn_out() == 0 {
+            return None;
+        }
+        let attn = crate::packed_d256_fp8::peel_single_reshape(tree, b.x, mat)?;
+        tree.site::<sites::Attend>(attn)?;
+    }
     Some(AttnOut { mat, b })
 }
 
-/// The projection after attention, behind the plain prep.
+/// Separate activation packing when the producing operation cannot fuse.
 fn propose_attn_out(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (site, epi) = match_mm_site(tree, at, pick_attn_out)?;
     let b = &site.b;
     pick(tree, b.m, b.n, b.k, b.form, false)?;
-    let target = Target {
-        rows: b.m as u64,
-        chip: &tree.chip,
-    };
-    if WsTune::at(&tree.knobs, target).attn_out() == 0
-        || !pf::epi_supported(tree, at, site.mat, &epi)
-    {
+    if !pf::epi_supported(tree, at, site.mat, &epi) {
         return None;
     }
     let knobs = pf::prefill_knobs(tree, b.m);

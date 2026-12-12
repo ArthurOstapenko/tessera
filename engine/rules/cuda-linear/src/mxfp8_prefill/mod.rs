@@ -491,7 +491,7 @@ fn mm_launches(k: &CudaMxfp8Mm, step: &Step) -> Vec<Launch> {
     mm_prefill_launches(step, shape, k.m, k.n, k.k, k.ks, k.mode)
 }
 
-pub(crate) fn prefill_base_load(
+pub fn prefill_base_load(
     groups: usize,
     group: usize,
     reads: Vec<f64>,
