@@ -101,4 +101,25 @@ impl Engine {
         }
         Ok(())
     }
+
+    /// Uploads pending page table updates for `tables`.
+    pub(crate) fn upload_tables(
+        &mut self,
+        tables: (Option<tessera_lower::Slot>, Option<tessera_lower::Slot>),
+    ) -> Result<(), Error> {
+        let Some(lanes) = &mut self.lanes else {
+            return Ok(());
+        };
+        if let Some(table) = tables.0 {
+            for (offset, bytes) in lanes.take_dirty() {
+                self.runner.held_mut().upload_at(table, offset, &bytes)?;
+            }
+        }
+        if let Some(idx) = tables.1 {
+            for (offset, bytes) in lanes.take_index_dirty() {
+                self.runner.held_mut().upload_at(idx, offset, &bytes)?;
+            }
+        }
+        Ok(())
+    }
 }

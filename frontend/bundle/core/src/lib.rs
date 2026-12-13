@@ -5,6 +5,7 @@ pub mod family;
 pub mod names;
 #[cfg(test)]
 mod names_test;
+mod overlay;
 #[cfg(test)]
 mod overrides_test;
 pub mod parts;
@@ -18,9 +19,10 @@ mod stream_test;
 pub mod testing;
 
 pub use arch::architectures;
-pub use repack::{apply_overlays, overlays_touch_embed, prepare_bundle, repack_head};
+pub use overlay::{apply_overlays, overlays_touch_embed};
+pub use repack::{prepare_bundle, repack_head};
 use stream::RawData;
-pub use stream::{Loaded, Pager};
+pub use stream::{Loaded, Pager, streamed};
 pub use tessera_overlay::{LoraSpec, OverlayConfig};
 
 use names::Rule;
@@ -69,6 +71,10 @@ pub trait Stream: Send + Sync {
     /// Underlying checkpoint offer, when streamed from one.
     fn offer(&self) -> Option<&dyn Offer> {
         None
+    }
+    /// Graph weights decoded from quantized slices.
+    fn decoded_float(&self) -> Vec<bool> {
+        Vec::new()
     }
 }
 
@@ -315,7 +321,9 @@ pub struct Overrides {
     files: serde_json::Map<String, serde_json::Value>,
     trust_template: bool,
     device_embed: bool,
+    tree_verify: bool,
     vision_path: Option<PathBuf>,
+    target_vocab: Option<PathBuf>,
     embed_shape: Option<arch::Shape>,
 }
 
@@ -337,6 +345,11 @@ impl Overrides {
         self.device_embed = true;
     }
 
+    /// Enables tree-mask verification entries on supported target graphs.
+    pub fn enable_tree_verify(&mut self) {
+        self.tree_verify = true;
+    }
+
     /// Sets an explicit sidecar vision checkpoint path override.
     pub fn set_vision_path(&mut self, path: PathBuf) {
         self.vision_path = Some(path);
@@ -356,12 +369,26 @@ impl Overrides {
         self.vision_path.as_deref()
     }
 
+    /// Sets an explicit target vocabulary shard override path.
+    pub fn set_target_vocab(&mut self, path: PathBuf) {
+        self.target_vocab = Some(path);
+    }
+
+    /// Explicit target vocabulary shard override path, when set.
+    pub fn target_vocab(&self) -> Option<&Path> {
+        self.target_vocab.as_deref()
+    }
+
     pub fn trusts_template(&self) -> bool {
         self.trust_template
     }
 
     pub fn uses_device_embed(&self) -> bool {
         self.device_embed
+    }
+
+    pub fn uses_tree_verify(&self) -> bool {
+        self.tree_verify
     }
 
     /// Overridden chat template from `tokenizer_config.json`, if set.
@@ -389,10 +416,7 @@ impl Overrides {
         };
         Self {
             files: self.files.iter().filter_map(keep).collect(),
-            trust_template: self.trust_template,
-            device_embed: self.device_embed,
-            vision_path: self.vision_path.clone(),
-            embed_shape: self.embed_shape,
+            ..self.clone()
         }
     }
 
@@ -744,6 +768,19 @@ pub fn offer(
     Ok(tessera_checkpoint::open(dir, manifest)?)
 }
 
+/// As `offer`, honoring `overrides.target_vocab()` when set.
+pub fn offer_for(
+    dir: &Path,
+    manifest: Option<&str>,
+    overrides: &Overrides,
+) -> Result<Box<dyn Offer>, Box<dyn Error + Send + Sync>> {
+    Ok(tessera_checkpoint::open_with_vocab(
+        dir,
+        manifest,
+        overrides.target_vocab(),
+    )?)
+}
+
 /// Reads a model directory: `slots` sequences of `context` rows.
 pub fn load(dir: &Path, slots: u64, context: u64) -> Result<Bundle, Box<dyn Error + Send + Sync>> {
     load_named(
@@ -799,49 +836,6 @@ pub fn load_tapped(
     dressed(dir, built, Some(json), ple, vision, audio, overrides)
 }
 
-/// Weights streamed one tensor at a time from an `Offer`.
-struct Staged {
-    graph: Graph,
-    offer: Box<dyn Offer>,
-    rules: Vec<Rule>,
-}
-
-impl Stream for Staged {
-    fn stream(
-        &self,
-        shares: &dyn Fn(u32) -> Option<WeightShare>,
-        take: &mut dyn FnMut(u32, Weight) -> Result<(), Failure>,
-    ) -> Result<(), Failure> {
-        numbered(
-            &self.graph,
-            self.offer.as_ref(),
-            &[&self.rules],
-            shares,
-            take,
-        )
-    }
-
-    fn offer(&self) -> Option<&dyn Offer> {
-        Some(self.offer.as_ref())
-    }
-}
-
-/// Streams `graph`'s weights from `offer` with `rules`.
-pub fn streamed(
-    graph: Graph,
-    offer: Box<dyn Offer>,
-    layers: u64,
-    rules: Vec<Rule>,
-) -> Result<arch::Built, Box<dyn Error + Send + Sync>> {
-    let pins = pins(&graph, offer.as_ref(), layers, &[&rules])?;
-    let stream = Staged {
-        graph: graph.clone(),
-        offer,
-        rules,
-    };
-    Ok((graph, Weights::Streamed(Box::new(stream)), pins))
-}
-
 /// `graph`'s weights streamed from `ask`'s folder, `rules` first.
 pub fn held(
     ask: &arch::Ask,
@@ -849,7 +843,7 @@ pub fn held(
     layers: u64,
     rules: &[Rule],
 ) -> Result<arch::Built, Box<dyn Error + Send + Sync>> {
-    let offer = offer(ask.dir, ask.manifest)?;
+    let offer = offer_for(ask.dir, ask.manifest, ask.overrides)?;
     let mut combined = rules.to_vec();
     combined.extend_from_slice(ask.user);
     streamed(graph, offer, layers, combined)

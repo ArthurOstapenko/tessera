@@ -5,6 +5,7 @@ use tessera_interp::Tensor;
 use tessera_lower::{Backend, Device, Limits, Plan, Platform, Settings};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
+use tessera_testkit::Noise;
 
 /// The first Metal GPU run, if any.
 pub fn metal() -> Option<Settings> {
@@ -54,6 +55,13 @@ pub fn rows(segs: &[(u32, u32, u32)]) -> (Vec<u32>, Vec<u32>) {
         positions.extend(start..start + count);
     }
     (slots, positions)
+}
+
+/// Sink logits, the last one `-inf`: no sink there.
+pub fn sink_logits(shape: Vec<usize>, draws: &mut Noise) -> Tensor {
+    let mut data: Vec<f32> = (0..shape.iter().product()).map(|_| draws.draw()).collect();
+    *data.last_mut().unwrap() = f32::NEG_INFINITY;
+    Tensor::f32(shape, data)
 }
 
 /// Runs `plan`. New runners load `weight` and reversed tables.

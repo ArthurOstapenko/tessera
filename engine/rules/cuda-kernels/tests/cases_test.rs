@@ -1,16 +1,12 @@
 //! JSON lowering cases under `tests/cases` for `tessera-cuda-kernels`.
-
 use tessera_attention as _;
 use tessera_cuda_kernels as _;
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_rocm_kernels as _;
-
 const KERNELS: &[&str] = &[
     "attn_res_cuda",
     "attn_res_rocm",
-    "cuda_delta",
-    "cuda_delta_wy",
     "cuda_gate",
     "cuda_gate_down_mxfp8",
     "cuda_hc_down_inject",
@@ -20,7 +16,6 @@ const KERNELS: &[&str] = &[
     "cuda_hc_up_mix",
     "cuda_mm_bf16_narrow",
     "cuda_route",
-    "cuda_ssm",
     "cuda_ssm_gate_norm",
     "fast_top_k",
     "norm_gate_cuda",
@@ -30,7 +25,6 @@ const KERNELS: &[&str] = &[
     "shared_down_scaled_cuda",
     "shared_swiglu_cuda",
 ];
-
 #[test]
 fn cuda_kernels_cases_match() {
     let cases_dir = tessera_rule_cases::testing::cases_dir(env!("CARGO_MANIFEST_DIR"));

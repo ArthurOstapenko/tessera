@@ -21,11 +21,31 @@ namespace {
 #define CBF_TC 0
 #endif
 #if CBF_TC
-// 128x256x32 3-stage dynamic SMEM: 73,728 B (72 KiB).
+#ifndef CBF_STAGES
+#define CBF_STAGES 3
+#endif
 union alignas(16) cbf_smem {
+#if CBF_STAGES == 2
+#if defined(W_I8)
+    struct { u32 sx[2][128][16]; u32 raw[2][256][matmul::MX8_ROW_W]; u32 wide[256][16]; } k;
+#else
+    struct { u32 sx[2][128][16]; u32 sw[2][256][16]; } k;
+#endif
+    float out[32][260];
+#else
     struct { u32 sx[3][128][16]; u32 sw[3][256][16]; } k;
     float out[64][260];
+#endif
 };
+#if CBF_STAGES == 2
+#if defined(W_I8)
+static_assert(sizeof(cbf_smem) == 53248u, "cbf_smem 2-stage mx8 size");
+#else
+static_assert(sizeof(cbf_smem) == 49152u, "cbf_smem 2-stage bf16 size");
+#endif
+#else
+static_assert(sizeof(cbf_smem) == 73728u, "cbf_smem 3-stage size");
+#endif
 TESSERA_FN void cbf_mma_stage(
     const u32 (*sx)[16], const u32 (*sw)[16], u32 m_base, u32 n_base, u32 lane, float acc[4][4][4]) {
     u32 lar = lane & 15u, lah = lane >> 4u, lbr = (lah << 3u) | (lane & 7u), lbh = (lane >> 3u) & 1u;
@@ -77,6 +97,7 @@ TESSERA_FN void cbf_ld8_cs(const float* __restrict__ x, u32 row, u32 k, u32 kk, 
 TESSERA_FN void cbf_cp16(void* dst, const void* src, bool pred) {
     matmul::cp16_bf16(dst, src, pred);
 }
+#if !defined(W_I8)
 TESSERA_FN void cbf_issue(
     cbf_smem& sm, u32 st, u32 si, const mma::x_t* __restrict__ xp,
     const u16* __restrict__ w0, const u16* __restrict__ w1, u32 k, u32 tr, u32 tc, u32 tsw, u32 okm) {
@@ -91,6 +112,7 @@ TESSERA_FN void cbf_issue(
 #endif
     matmul::cp_commit();
 }
+#endif
 template <u32 OUT_MODE, bool SPLIT>
 TESSERA_FN void cbf_n256_run(
     const mma::x_t* __restrict__ x, const void* __restrict__ w, const mma::o_t* __restrict__ other,
@@ -105,8 +127,12 @@ TESSERA_FN void cbf_n256_run(
     u32 tr = tid >> 2u, tc = tid & 3u, tsw = lu_swiz16(tr, tc);
     u32 okm = u32(tr < n) | (u32(tr + 128u < n) << 1u) | (u32(r0 + tr < m) << 2u);
     const mma::x_t* xp = x + u64(r0 + tr) * k;
-#if defined(W_I8)  // Raw MXINT8 stages and one BF16 tile share `sw`.
+#if defined(W_I8)
+#if CBF_STAGES == 2
+    auto raw = sm.k.raw; auto wide = sm.k.wide;
+#else
     auto raw = reinterpret_cast<u32 (*)[256][matmul::MX8_ROW_W]>(&sm.k.sw[0][0][0]); auto wide = reinterpret_cast<u32 (*)[16]>(&raw[3][0][0]);
+#endif
     u32 cr = tid >> 1u, ch = tid & 1u, kx = (tc << 3u);
     auto issue = [&](u32 st, u32 si) {
         matmul::mx8_stage<256u, CBF_THREADS>(raw[st], static_cast<const u8*>(w), 0u, n, u64(k >> 5u) * 33ull, si, steps, tid);
@@ -123,8 +149,9 @@ TESSERA_FN void cbf_n256_run(
     for (u32 ni = 0u; ni < 4u; ni++)
 #pragma unroll
         for (u32 mi = 0u; mi < 4u; mi++) acc[ni][mi][0] = acc[ni][mi][1] = acc[ni][mi][2] = acc[ni][mi][3] = 0.0f;
+    constexpr u32 PRE = u32(CBF_STAGES - 1);
 #pragma unroll
-    for (u32 pr = 0u; pr < 2u; pr++) {
+    for (u32 pr = 0u; pr < PRE; pr++) {
         u32 si = s0 + pr;
         if (si < s1) {
             issue(pr, si);
@@ -135,14 +162,15 @@ TESSERA_FN void cbf_n256_run(
             cbf_ld8_cs(x, r0 + tr, k, kk, xok, v0, v1);
             *reinterpret_cast<uint4*>(&sm.k.sx[pr][tr][tsw]) = xok ? cbf_pk8(v0, v1) : make_uint4(0u, 0u, 0u, 0u);
 #endif
-        } else { matmul::cp_commit(); }
+        } else if constexpr (CBF_STAGES == 3) { matmul::cp_commit(); }
     }
-    u32 st = 0u, ns = 2u;
+    u32 st = 0u, ns = PRE;
 #pragma unroll 1
     for (u32 s = s0; s < s1; s++) {
-        u32 nxt = s + 2u;
+        u32 nxt = s + PRE;
         bool hn = nxt < s1;
-        matmul::cp_wait1();
+        if constexpr (CBF_STAGES == 2) matmul::cp_wait0();
+        else matmul::cp_wait1();
         prim::block_sync();
 #if defined(W_I8)
         matmul::mx8_widen(raw[st][cr], wide[cr], cr, s, ch); prim::block_sync();
@@ -151,7 +179,7 @@ TESSERA_FN void cbf_n256_run(
         const u32 (*sw)[16] = sm.k.sw[st];
 #endif
         if (hn) issue(ns, nxt);
-        else matmul::cp_commit();
+        else if constexpr (CBF_STAGES == 3) matmul::cp_commit();
 #if !defined(X_BF16)
         u32 kn = (nxt << 5u) + (tc << 3u);
         bool xok = hn && ((okm & 4u) != 0u) && (kn < k);
@@ -162,11 +190,12 @@ TESSERA_FN void cbf_n256_run(
 #else
         cbf_mma_stage(sm.k.sx[st], sw, m_base, n_base, lane, acc);
 #endif
-        st = (st == 2u) ? 0u : (st + 1u); ns = (ns == 2u) ? 0u : (ns + 1u);
+        st = (st + 1u == u32(CBF_STAGES)) ? 0u : (st + 1u);
+        ns = (ns + 1u == u32(CBF_STAGES)) ? 0u : (ns + 1u);
     }
-    matmul::cp_wait0();
+    if constexpr (CBF_STAGES == 3) matmul::cp_wait0();
     u32 g = lane >> 2u, t = lane & 3u, sr = tid >> 6u, sc4 = (tid & 63u) << 2u;
-    prefill_store_2pass<4u, 4u, 260u, 64u, 8u, OUT_MODE, SPLIT>(
+    prefill_store_2pass<4u, 4u, 260u, (CBF_STAGES == 2) ? 32u : 64u, 8u, OUT_MODE, SPLIT, (CBF_STAGES == 2) ? 4u : 2u>(
         sm.out, acc, other, bias_p, out, m, n, r0, 0u, p, wm, n_base, g, t, sr, sc4, mode);
 }
 template <u32 OUT_MODE>

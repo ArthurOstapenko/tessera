@@ -4,7 +4,7 @@ mod fused;
 #[cfg(test)]
 mod test;
 
-use crate::{WARPS, WIDE_COLS, WIDE_THREADS, cuda_rule, io_defs, trip};
+use crate::{WARPS, WIDE_COLS, WIDE_THREADS, cuda_rule, io_defs, one_launch, trip};
 use tessera_graph::{DType, DimExpr, Op, Order, Pairs, Stage, View};
 use tessera_linear::io::{THREADS, cuda_needs, x_accepts};
 use tessera_lower::form::Load as Stored;
@@ -18,25 +18,27 @@ const LANES: &str = include_str!("lanes.cu");
 tessera_registry::knob_table! {
     kernel "fast_stacked_wide" as WideTune;
     tiled64_min_rows = 17, knob 1..=4096;
-    tiled128_min_rows = 128, knob 64..=4096;
+    tiled128_min_rows = 128, knob 64..=usize::MAX as u64;
     i8g64_min_rows, knob 1..=4096, unset;
     wide512_min_groups, knob 1..=1024, unset;
     min_blocks, knob 1..=16, unset;
     w64_min_blocks, knob 1..=16, unset;
     i8g64_min_rows = 12, chip "sm_121";
     wide512_min_groups = 48, chip "sm_121";
+    tiled128_min_rows = usize::MAX, rows 256..=u64::MAX, chip "sm_121";
 }
 
 tessera_registry::knob_table! {
     kernel "fast_stacked_lanes" as LanesTune;
     tiled64_min_rows = 32, knob 1..=4096;
-    tiled128_min_rows = 128, knob 64..=4096;
+    tiled128_min_rows = 128, knob 64..=usize::MAX as u64;
     lanes16_min_rows = 5, knob 1..=64;
     i8g64_min_rows, knob 1..=4096, unset;
     min_blocks, knob 1..=16, unset;
     tc_min_blocks, knob 1..=16, unset;
     l64_min_blocks, knob 1..=16, unset;
     i8g64_min_rows = 5, chip "sm_121";
+    tiled128_min_rows = usize::MAX, rows 2048..=4096, chip "sm_121";
 }
 
 tessera_device::device_module!(pub(crate) stacked_source, stacked_source_with = Cuda("stacked.kernel", STACKED, crate::LOCAL));
@@ -187,17 +189,9 @@ pub(crate) fn stacked_needs(k: &FastStacked) -> Needs {
 
 pub(crate) fn stacked_source_for(k: &FastStacked) -> Source {
     let extra = |blk_name: &'static str| {
-        let mut defs = Vec::new();
-        if let Some(v) = k.min_blocks {
-            defs.push((blk_name, v as usize));
-        }
-        if k.i8g > 0 {
-            defs.push(("ST_I8G", k.i8g));
-        }
-        if k.i8g64_bn > 0 {
-            defs.push(("ST_I8G64_BN", k.i8g64_bn));
-        }
-        defs
+        let i8g = [("ST_I8G", k.i8g), ("ST_I8G64_BN", k.i8g64_bn)];
+        let blk = k.min_blocks.map(|v| (blk_name, v as usize));
+        blk.into_iter().chain(i8g.into_iter().filter(|d| d.1 > 0))
     };
     let (entry, blk, o_bf16, src) = match (k.wide, k.tiled_64(), k.lanes_tc(), k.lanes_16()) {
         (true, true, _, _) => ("tessera_stacked_wide_64", "ST_WIDE64_BLK", k.o_bf16, true),
@@ -381,14 +375,7 @@ fn stacked_launches(k: &FastStacked, step: &Step) -> Vec<Launch> {
             Arg::count(usize::from(r.adjacent)),
             Arg::value(&r.theta),
         ]);
-        return vec![Launch {
-            args,
-            shape: Shape::Grid {
-                across,
-                down,
-                threads,
-            },
-        }];
+        return one_launch(args, Shape::grid((across, down), threads));
     }
     let tc = k.lanes_tc() || k.lanes_64() || k.lanes_16();
     let bn = k.batches * k.n;
@@ -409,14 +396,7 @@ fn stacked_launches(k: &FastStacked, step: &Step) -> Vec<Launch> {
     args.extend((!tc).then(|| Arg::count(bn)));
     args.extend(k.lanes_64().then(|| Arg::count(k.batches)));
     args.extend(dims.map(Arg::count));
-    vec![Launch {
-        args,
-        shape: Shape::Grid {
-            across,
-            down,
-            threads,
-        },
-    }]
+    one_launch(args, Shape::grid((across, down), threads))
 }
 
 fn peel_input(tree: &Tree, x: T, batches: usize, rows: usize, k: usize) -> (T, [usize; 2]) {
@@ -567,14 +547,10 @@ pub(crate) fn check_stacked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
     }
     let y_bf16 = outer.form.name() == "bf16";
     let x_name = tree.node(x).form.name();
-    let x_bf16 = match x_name {
-        "f32" => false,
-        "bf16" => true,
-        _ => {
-            return Some(Err(format!(
-                "stacked input form {x_name} (requires f32 or bf16)"
-            )));
-        }
+    let Some(x_bf16) = tessera_device::form_bf16(tree.node(x).form) else {
+        return Some(Err(format!(
+            "stacked input form {x_name} (requires f32 or bf16)"
+        )));
     };
     let wide =
         matches!(&tree.node(w).term, Term::Op(Op::View(View::Permute(p))) if p[..] == [0, 2, 1]);
@@ -660,15 +636,7 @@ pub(crate) fn check_stacked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
         WideTune::at(&tree.knobs, target),
         LanesTune::at(&tree.knobs, target),
     );
-    let sm80 = tree
-        .chip
-        .strip_prefix("sm_")
-        .and_then(|s| {
-            s.trim_end_matches(|c: char| !c.is_ascii_digit())
-                .parse::<u32>()
-                .ok()
-        })
-        .is_some_and(|v| v >= 80);
+    let sm80 = tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 80);
     let i8g64_fast = i8g == 64 && x_bf16 && k.is_multiple_of(64) && n.is_multiple_of(64) && sm80;
     let (tiled64_min_rows, tiled128_min_rows) = if wide {
         let t64 = i8g64_fast

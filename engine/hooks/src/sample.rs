@@ -52,6 +52,18 @@ impl Sampling {
             .unwrap_or(self.temperature)
     }
 
+    /// Proposal temperature for `inside`, capped by optional `cap`.
+    pub fn draft_temp_for(&self, inside: bool, cap: Option<f32>) -> f32 {
+        let target = self.temp_for(inside);
+        if target <= 0.0 {
+            return target;
+        }
+        match cap {
+            Some(c) if c.is_finite() && c >= 0.0 => target.min(c),
+            _ => target,
+        }
+    }
+
     /// Resolves an omitted seed once so all ranks sample alike.
     pub fn seeded(self) -> Self {
         match self.greedy() || self.seed.is_some() {
@@ -108,6 +120,8 @@ pub struct Sampler {
     state: u64,
     /// Optional `(seed, pos)` for Philox Gumbel-Max coupled sampling.
     pub gumbel: Option<(u64, u64)>,
+    /// Optional cap on speculative drafter proposal temperature (`T_draft = min(T_target, cap)`).
+    pub draft_temp_cap: Option<f32>,
     /// The thinking limit, and where the answer stands.
     pub think: Option<(ThinkLimit, Thought)>,
     /// Think block phase tracker for phase-aware temperature.
@@ -122,6 +136,7 @@ impl Sampler {
             cfg,
             state: cfg.seed.unwrap_or_else(fresh_seed),
             gumbel: None,
+            draft_temp_cap: None,
             think: None,
             think_phase: None,
             stop: Vec::new(),
@@ -131,6 +146,12 @@ impl Sampler {
     /// Enables or disables Philox Gumbel-Max coupled sampling.
     pub fn with_gumbel(mut self, on: bool) -> Self {
         self.gumbel = (on && !self.cfg.greedy()).then_some((self.state, 0));
+        self
+    }
+
+    /// Caps proposal temperature (`T_draft = min(T_target, cap)`).
+    pub fn with_draft_temp_cap(mut self, cap: Option<f32>) -> Self {
+        self.draft_temp_cap = cap.filter(|c| c.is_finite() && *c >= 0.0);
         self
     }
 
@@ -157,6 +178,7 @@ impl Sampler {
             think_phase: self.think_phase,
             seed,
             pos: pos.wrapping_add(offset),
+            draft_temp_cap: self.draft_temp_cap,
         })
     }
 
@@ -518,6 +540,16 @@ impl Weights {
     pub fn holds(&self, id: u32, unit: f32) -> bool {
         let on = self.cands.iter().filter(|c| c.0 == id);
         self.target(unit) < on.map(|c| fixed(c.1, self.scale)).sum::<u64>()
+    }
+
+    /// Remaps candidate ids through `map`.
+    pub fn remap(self, map: &[u32]) -> Self {
+        let cands = self
+            .cands
+            .into_iter()
+            .map(|(id, w)| (map[id as usize], w))
+            .collect();
+        Self::ordered(cands, self.scale)
     }
 
     /// Permutation-invariant Gumbel-Max draw for `(seed, pos)`.

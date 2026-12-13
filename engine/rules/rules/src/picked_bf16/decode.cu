@@ -32,6 +32,12 @@ using namespace tessera;
 #ifndef PBF16_DEC_EVICT
 #define PBF16_DEC_EVICT 0
 #endif
+#ifndef PBF16_SORT_THREADS
+#define PBF16_SORT_THREADS 256u
+#endif
+#ifndef PBF16_SORT_BLK
+#define PBF16_SORT_BLK 2
+#endif
 
 static constexpr u32 PBF16_DEC_THREADS = PBF16_DEC_WARPS * 32u;
 
@@ -70,14 +76,21 @@ TESSERA_FN float pbf16_e8m0(u32 eb) {
 
 TESSERA_FN u64 pbf16_evict_pol() {
     u64 pol = 0ull;
-#if PBF16_DEC_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if PBF16_DEC_EVICT == 1 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
 #endif
     return pol;
 }
 
 TESSERA_FN uint4 pbf16_ld4(const u8* ptr, u64 pol) {
-#if PBF16_DEC_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if PBF16_DEC_EVICT == 2
+    (void)pol;
+    uint4 out;
+    asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+        : "l"(ptr));
+    return out;
+#elif PBF16_DEC_EVICT == 1 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint4 out;
     asm("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
         : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
@@ -408,6 +421,148 @@ TESSERA_FN void pbf16_dec_batch_run(const u8* __restrict__ x, const u8* __restri
     }
 }
 
+template <bool X_BF16, u32 NR>
+TESSERA_FN void pbf16_mx8_dot256_nr(float acc[NR], const u8* __restrict__ x, const u32 x_row[NR],
+                                    u32 k, u32 k_col, const u32* sm, u32 off0, u32 lane) {
+    u32 b_off = off0 + (lane >> 2u) * 33u, q_off = b_off + 1u + ((lane & 3u) << 3u);
+    float sc = pbf16_e8m0(reinterpret_cast<const u8*>(sm)[b_off]);
+    uint2 qw = pbf16_sm_u64(sm, q_off >> 2u, (q_off & 3u) << 3u);
+    float2 w0 = mma::e4m3x2_to_f32x2(qw.x), w1 = mma::e4m3x2_to_f32x2(qw.x >> 16u);
+    float2 w2 = mma::e4m3x2_to_f32x2(qw.y), w3 = mma::e4m3x2_to_f32x2(qw.y >> 16u);
+#pragma unroll
+    for (u32 r = 0u; r < NR; r++) {
+        float xv[8];
+        pbf16_load_x8<X_BF16>(x, u64(x_row[r]) * u64(k) + u64(k_col), xv);
+        float s0 = fmaf(xv[0], w0.x, fmaf(xv[2], w1.x, fmaf(xv[4], w2.x, xv[6] * w3.x)));
+        float s1 = fmaf(xv[1], w0.y, fmaf(xv[3], w1.y, fmaf(xv[5], w2.y, xv[7] * w3.y)));
+        acc[r] = fmaf(s0 + s1, sc, acc[r]);
+    }
+}
+
+template <bool X_BF16, u32 NR>
+TESSERA_FN void pbf16_mx8_step_nr(float acc[NR], const u8* __restrict__ x, const u32 x_row[NR],
+                                  u32 k, u32 k_col, const u8* __restrict__ ptr, u32 n_bytes,
+                                  u32 lane, bool active, u32* sm, u64 pol) {
+    u64 addr = reinterpret_cast<u64>(ptr), aligned = addr & ~15ull;
+    u32 rem = static_cast<u32>(addr - aligned), chunks = (rem + n_bytes + 15u) >> 4u;
+    if (lane < chunks) {
+        *reinterpret_cast<uint4*>(sm + (lane << 2u)) =
+            pbf16_ld4(reinterpret_cast<const u8*>(aligned) + u64(lane) * 16ull, pol);
+    }
+    __syncwarp();
+    if (active) pbf16_mx8_dot256_nr<X_BF16, NR>(acc, x, x_row, k, k_col, sm, rem, lane);
+    __syncwarp();
+}
+
+template <bool X_BF16, bool Y_BF16, bool FUSED, u32 NR>
+TESSERA_FN void pbf16_mx8_grp_finish(u32* sm_w, const u8* __restrict__ x, const u8* __restrict__ w0,
+                                     const u8* __restrict__ w1, u8* __restrict__ out,
+                                     const u32* __restrict__ order, u32 start, u32 n, u32 k,
+                                     u64 w_row, u32 repeat, u32 col, u32 lane) {
+    u32 x_row[NR];
+#pragma unroll
+    for (u32 r = 0u; r < NR; r++) {
+        u32 row = order[start + r];
+        x_row[r] = (repeat == 1u) ? row : (row / repeat);
+    }
+    float ga[NR], ua[NR];
+#pragma unroll
+    for (u32 r = 0u; r < NR; r++) {
+        ga[r] = 0.0f;
+        if constexpr (FUSED) ua[r] = 0.0f;
+    }
+    u64 pol = pbf16_evict_pol(), row_bytes = u64(k >> 5u) * 33ull, base_off = w_row * row_bytes;
+    u32 k512 = k & ~511u;
+    if (k512 > 0u) {
+        Pbf16Mx512 cur = pbf16_mx8_pre512(w0 + base_off, lane, pol);
+#pragma unroll 1
+        for (u32 i0 = 0u; i0 < k512; i0 += 512u) {
+            u64 w_off = base_off + u64(i0 >> 5u) * 33ull;
+            pbf16_mx8_st512(cur, lane, sm_w);
+            Pbf16Mx512 nxt;
+            if constexpr (FUSED) nxt = pbf16_mx8_pre512(w1 + w_off, lane, pol);
+            else if (i0 + 512u < k512) nxt = pbf16_mx8_pre512(w0 + w_off + 528ull, lane, pol);
+            pbf16_mx8_dot256_nr<X_BF16, NR>(ga, x, x_row, k, i0 + (lane << 3u), sm_w,
+                                            cur.rc & 255u, lane);
+            pbf16_mx8_dot256_nr<X_BF16, NR>(ga, x, x_row, k, i0 + 256u + (lane << 3u), sm_w,
+                                            (cur.rc & 255u) + 264u, lane);
+            __syncwarp();
+            if constexpr (FUSED) {
+                pbf16_mx8_st512(nxt, lane, sm_w);
+                if (i0 + 512u < k512) cur = pbf16_mx8_pre512(w0 + w_off + 528ull, lane, pol);
+                pbf16_mx8_dot256_nr<X_BF16, NR>(ua, x, x_row, k, i0 + 256u + (lane << 3u), sm_w,
+                                                (nxt.rc & 255u) + 264u, lane);
+                pbf16_mx8_dot256_nr<X_BF16, NR>(ua, x, x_row, k, i0 + (lane << 3u), sm_w,
+                                                nxt.rc & 255u, lane);
+                __syncwarp();
+            } else {
+                cur = nxt;
+            }
+        }
+    }
+    for (u32 i0 = k512; i0 < k; i0 += 256u) {
+        u32 i = i0 + (lane << 3u), n_bytes = (min(k - i0, 256u) >> 5u) * 33u;
+        bool active = i < k;
+        u64 w_off = base_off + u64(i0 >> 5u) * 33ull;
+        pbf16_mx8_step_nr<X_BF16, NR>(ga, x, x_row, k, i, w0 + w_off, n_bytes, lane, active, sm_w,
+                                      pol);
+        if constexpr (FUSED) {
+            pbf16_mx8_step_nr<X_BF16, NR>(ua, x, x_row, k, i, w1 + w_off, n_bytes, lane, active,
+                                          sm_w, pol);
+        }
+    }
+#pragma unroll
+    for (u32 r = 0u; r < NR; r++) {
+        float gs = pbf16_warp_sum(ga[r]);
+        if constexpr (FUSED) {
+            float us = pbf16_warp_sum(ua[r]);
+            if (lane == 0u) {
+                pbf16_store_y<Y_BF16>(out, u64(order[start + r]) * u64(n) + u64(col),
+                                      pbf16_silu(gs) * us);
+            }
+        } else if (lane == 0u) {
+            pbf16_store_y<Y_BF16>(out, u64(order[start + r]) * u64(n) + u64(col), gs);
+        }
+    }
+}
+
+template <bool X_BF16, bool Y_BF16, bool FUSED>
+TESSERA_FN void pbf16_mx8_grp4_body(const u8* __restrict__ x, const u8* __restrict__ w0,
+                                    const u8* __restrict__ w1, const u32* __restrict__ meta,
+                                    u8* __restrict__ out, u32 n, u32 k, u32 count, u32 stride,
+                                    u32 offset, u32 repeat, u32 max_tiles) {
+    __shared__ alignas(16) u32 sm_buf[PBF16_DEC_WARPS][136];
+    u32 tile_idx = blockIdx.y;
+    if (tile_idx >= meta[0]) return;
+    u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+    u32 col = blockIdx.x * PBF16_DEC_WARPS + warp;
+    if (col >= n) return;
+    u32 e = meta[1u + 3u * tile_idx], start = meta[2u + 3u * tile_idx], nr = meta[3u + 3u * tile_idx];
+    const u32* order = meta + 1u + 3u * max_tiles;
+    if (e == count) {
+        if (lane < nr) pbf16_store_y<Y_BF16>(out, u64(order[start + lane]) * u64(n) + u64(col), 0.0f);
+        return;
+    }
+    u64 w_row = u64(e) * u64(stride) + u64(offset) + u64(col);
+    if (nr == 1u) pbf16_mx8_grp_finish<X_BF16, Y_BF16, FUSED, 1u>(sm_buf[warp], x, w0, w1, out, order, start, n, k, w_row, repeat, col, lane);
+    else if (nr == 2u) pbf16_mx8_grp_finish<X_BF16, Y_BF16, FUSED, 2u>(sm_buf[warp], x, w0, w1, out, order, start, n, k, w_row, repeat, col, lane);
+    else if (nr == 3u) pbf16_mx8_grp_finish<X_BF16, Y_BF16, FUSED, 3u>(sm_buf[warp], x, w0, w1, out, order, start, n, k, w_row, repeat, col, lane);
+    else pbf16_mx8_grp_finish<X_BF16, Y_BF16, FUSED, 4u>(sm_buf[warp], x, w0, w1, out, order, start, n, k, w_row, repeat, col, lane);
+}
+
+TESSERA_FN u32 pbf16_bucket(u32 raw, u32 first, u32 count) {
+    return (raw >= first && (raw - first) < count) ? (raw - first) : count;
+}
+
+template <u32 W>
+TESSERA_FN void pbf16_scan2(u32& a, u32& b, u32 lane) {
+#pragma unroll
+    for (u32 off = 1u; off < W; off <<= 1u) {
+        u32 pa = __shfl_up_sync(0xFFFFFFFFu, a, off), pb = __shfl_up_sync(0xFFFFFFFFu, b, off);
+        if (lane >= off) { a += pa; b += pb; }
+    }
+}
+
 }  // namespace
 
 extern "C" __global__ __launch_bounds__(PBF16_DEC_THREADS, PBF16_DEC_MIN_BLK) void
@@ -442,6 +597,74 @@ cuda_picked_bf16_mix(const u8* __restrict__ x, const u8* __restrict__ w,
     pbf16_mix_run<PBF16_DEC_X_BF16 != 0, PBF16_DEC_Y_BF16 != 0, PBF16_DEC_G_BF16 != 0,
                   PBF16_DEC_W_MXFP8 != 0, PBF16_DEC_RN>(x, w, ids, gates, out, n, k, count, stride,
                                                         offset, topk, first);
+}
+
+extern "C" __global__ __launch_bounds__(PBF16_SORT_THREADS, PBF16_SORT_BLK) void
+cuda_picked_mxfp8_group(const u32* __restrict__ ids, u32* __restrict__ meta, u32 rows, u32 count,
+                        u32 first, u32 bm) {
+    __shared__ u32 sh[2048], wc_tot[8], wt_tot[8];
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, buckets = count + 1u;
+    u32 max_tiles = min(rows, (rows / bm) + buckets);
+    u32* tiles = meta + 1u;
+    u32* order = tiles + 3u * max_tiles;
+    u32* counts = (buckets <= 1024u) ? sh : (order + rows);
+    u32* cursor = (buckets <= 1024u) ? (sh + buckets) : (counts + buckets);
+    for (u32 b = tid; b < buckets; b += PBF16_SORT_THREADS) counts[b] = 0u;
+    prim::block_sync();
+    for (u32 r = tid; r < rows; r += PBF16_SORT_THREADS) {
+        atomicAdd(counts + pbf16_bucket(ids[r], first, count), 1u);
+    }
+    prim::block_sync();
+    u32 c_carry = 0u, t_carry = 0u;
+    for (u32 base = 0u; base < buckets; base += PBF16_SORT_THREADS) {
+        u32 b = base + tid, c = (b < buckets) ? counts[b] : 0u;
+        u32 tbm = (b == count) ? 32u : bm;
+        u32 nt_b = (c > 0u) ? ((c + tbm - 1u) / tbm) : 0u;
+        u32 c_sc = c, t_sc = nt_b;
+        pbf16_scan2<32u>(c_sc, t_sc, lane);
+        if (lane == 31u) { wc_tot[warp] = c_sc; wt_tot[warp] = t_sc; }
+        prim::block_sync();
+        if (warp == 0u) {
+            u32 vc = (lane < 8u) ? wc_tot[lane] : 0u, vt = (lane < 8u) ? wt_tot[lane] : 0u;
+            pbf16_scan2<8u>(vc, vt, lane);
+            if (lane < 8u) { wc_tot[lane] = vc; wt_tot[lane] = vt; }
+        }
+        prim::block_sync();
+        u32 c_pre = c_carry + c_sc - c + (warp > 0u ? wc_tot[warp - 1u] : 0u);
+        u32 t_pre = t_carry + t_sc - nt_b + (warp > 0u ? wt_tot[warp - 1u] : 0u);
+        if (b < buckets) {
+            cursor[b] = c_pre;
+            for (u32 i = 0u; i < nt_b; i++) {
+                u32 off = i * tbm, *dst = tiles + 3u * (t_pre + i);
+                dst[0] = b; dst[1] = c_pre + off; dst[2] = min(tbm, c - off);
+            }
+        }
+        c_carry += wc_tot[7];
+        t_carry += wt_tot[7];
+        if (base + PBF16_SORT_THREADS < buckets) prim::block_sync();
+    }
+    if (tid == 0u) meta[0] = t_carry;
+    prim::block_sync();
+    for (u32 r = tid; r < rows; r += PBF16_SORT_THREADS) {
+        order[atomicAdd(cursor + pbf16_bucket(ids[r], first, count), 1u)] = r;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(PBF16_DEC_THREADS, PBF16_DEC_MIN_BLK) void
+cuda_picked_mxfp8_grp4(const u8* __restrict__ x, const u8* __restrict__ w,
+                       const u32* __restrict__ meta, u8* __restrict__ out, u32 n, u32 k, u32 count,
+                       u32 stride, u32 offset, u32 repeat, u32 max_tiles) {
+    pbf16_mx8_grp4_body<PBF16_DEC_X_BF16 != 0, PBF16_DEC_Y_BF16 != 0, false>(
+        x, w, nullptr, meta, out, n, k, count, stride, offset, repeat, max_tiles);
+}
+
+extern "C" __global__ __launch_bounds__(PBF16_DEC_THREADS, PBF16_DEC_MIN_BLK) void
+cuda_picked_mxfp8_gu_grp4(const u8* __restrict__ x, const u8* __restrict__ wg,
+                          const u8* __restrict__ wu, const u32* __restrict__ meta,
+                          u8* __restrict__ out, u32 n, u32 k, u32 count, u32 stride, u32 offset,
+                          u32 repeat, u32 max_tiles) {
+    pbf16_mx8_grp4_body<PBF16_DEC_X_BF16 != 0, PBF16_DEC_Y_BF16 != 0, true>(
+        x, wg, wu, meta, out, n, k, count, stride, offset, repeat, max_tiles);
 }
 
 #endif

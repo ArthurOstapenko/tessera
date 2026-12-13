@@ -1,7 +1,8 @@
 //! Warp-parallel entropy-coded MXFP8 (`ec_mxfp8`) CUDA matmul rule.
 
 use tessera_device::epilogue::{
-    self, EPI_BIAS_ADD, EPI_GELU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD, has_bias2, has_other,
+    self, EPI_BIAS_ADD, EPI_BIAS_SILU, EPI_GELU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD, has_bias2,
+    has_other,
 };
 use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs};
 use tessera_graph::{Op, Order};
@@ -30,13 +31,27 @@ tessera_device::device_module!(
     ec_mxfp8_source_with = Cuda("ec_mxfp8.kernel", SRC)
 );
 
+const EC_M8_BASE_BLK: usize = 3;
+const EC_MN_BASE_BLK: usize = 4;
+
 tessera_registry::knob_table! {
     kernel "cuda_ec_mxfp8" as EcTune;
     evict, knob 0..=1, unset;
     m1_min_blocks, knob 1..=12, unset;
     mn_min_blocks, knob 1..=7, unset;
+    mn_min_blocks = 6, rows 9..=65536, chip "sm_121";
     m8_min_blocks, knob 1..=6, unset;
-    prefill_min_rows = 32, knob 16..=4096;
+    m8_min_blocks = 4, chip "sm_121";
+    occ_wave_sms = 0, knob 0..=512;
+    occ_wave_sms = 48, chip "sm_121";
+    prefill_min_rows = 32, knob 9..=4096;
+    prefill_min_rows = 9, chip "sm_121";
+}
+
+fn pick_min_blocks(groups: usize, sms: usize, base: usize, want: Option<usize>) -> Option<u32> {
+    let hi = want?;
+    let use_hi = sms == 0 || hi <= base || groups.div_ceil(sms * hi) < groups.div_ceil(sms * base);
+    use_hi.then_some(hi as u32)
 }
 
 /// Matched `ec_mxfp8` matmul site.
@@ -264,17 +279,20 @@ fn draft_ec(tree: &Tree, at: T, site: EcSite, epi: Epi, tune: EcTune<'_>) -> Opt
     let c = epilogue::code(epi.mode);
     let bad = matches!(
         c,
-        EPI_BIAS_ADD | EPI_GELU | EPI_GELU_TANH | EPI_ROW_SCALE_ADD
+        EPI_BIAS_ADD | EPI_BIAS_SILU | EPI_GELU | EPI_GELU_TANH | EPI_ROW_SCALE_ADD
     );
     if epi.y_mx8 || epi.o_mx8 || has_bias2(epi.mode) || bad {
         return None;
     }
     let mid_bf16 =
         epi.mode != 0 && epi_mid_bf16(tree, at, [Some(site.x), Some(site.w), epi.other])?;
+    let down = if site.m <= 8 { 1 } else { site.m.div_ceil(4) };
+    let groups = site.n.div_ceil(WARPS) * down;
+    let sms = tune.occ_wave_sms();
     let min_blocks = match site.m {
         1 => tune.m1_min_blocks().map(|v| v as u32),
-        5..=8 => tune.m8_min_blocks().map(|v| v as u32),
-        _ => tune.mn_min_blocks().map(|v| v as u32),
+        5..=8 => pick_min_blocks(groups, sms, EC_M8_BASE_BLK, tune.m8_min_blocks()),
+        _ => pick_min_blocks(groups, sms, EC_MN_BASE_BLK, tune.mn_min_blocks()),
     };
     let kernel = CudaEcMxfp8 {
         dims: [site.m, site.n, site.k],

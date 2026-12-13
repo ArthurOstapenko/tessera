@@ -5,6 +5,7 @@ use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::Order;
 use tessera_linear::io::{weight_x_accepts, x_accepts};
 use tessera_lower::form::Load as Stored;
+use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Tree, load_key,
 };
@@ -15,6 +16,17 @@ const TILE_COLS_16: usize = 16;
 const TILE_COLS_64: usize = 64;
 const WIDE_TILE_ROWS: usize = 32;
 const MAX_GRID_X: usize = 2_147_483_647;
+
+tessera_registry::knob_table! {
+    kernel "cuda_fp8_g128_mma" as Tune;
+    min_rows = 5, knob 1..=16;
+    min_rows = 3, chip "sm_121";
+    mma8_blk = 2, knob 1..=3;
+    mma16_blk = 2, knob 1..=3;
+    mma32_blk = 2, knob 1..=2;
+    mma32_b1_max_ctas = 0, knob 0..=64;
+    mma32_b1_max_ctas = 32, chip "sm_121";
+}
 
 tessera_device::device_module!(
     cuda_text,
@@ -39,7 +51,7 @@ tessera_device::device_module!(
     launches = Fp8G128Mma::build_launches,
     shape = self.grid(),
     load = Fp8G128Mma::cost_load,
-    load_key = load_key((self.m, self.n, self.k, self.x_bf16, self.y_bf16)),
+    load_key = load_key((self.m, self.n, self.k, self.x_bf16, self.y_bf16, self.blk)),
 )]
 struct Fp8G128Mma {
     m: usize,
@@ -47,6 +59,7 @@ struct Fp8G128Mma {
     k: usize,
     x_bf16: bool,
     y_bf16: bool,
+    blk: usize,
     form: &'static dyn Stored,
 }
 
@@ -84,12 +97,12 @@ impl Fp8G128Mma {
     }
 
     fn source(&self) -> Source {
-        let entry = match self.m {
-            0..=8 => "tessera_fp8_g128_mma8",
-            9..=16 => "tessera_fp8_g128_mma16",
-            _ => "tessera_fp8_g128_mma32",
+        let (entry, mac) = match self.m {
+            0..=8 => ("tessera_fp8_g128_mma8", "FG128_MMA8_BLK"),
+            9..=16 => ("tessera_fp8_g128_mma16", "FG128_MMA16_BLK"),
+            _ => ("tessera_fp8_g128_mma32", "FG128_MMA32_BLK"),
         };
-        cuda_source(entry, [])
+        cuda_source(entry, [(mac, self.blk)])
     }
 
     fn build_launches(&self, step: &Step) -> Vec<Launch> {
@@ -140,7 +153,14 @@ impl Fp8G128Mma {
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let site = match_matmul(tree, at, "fp8_g128", 512)?;
-    if site.m < 5 {
+    let tune = Tune::at(
+        &tree.knobs,
+        Target {
+            rows: site.m as u64,
+            chip: &tree.chip,
+        },
+    );
+    if site.m < tune.min_rows() {
         return None;
     }
     let tile_cols = if site.m <= 16 {
@@ -157,6 +177,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if ctas > MAX_GRID_X {
         return None;
     }
+    let blk = match site.m {
+        0..=8 => tune.mma8_blk(),
+        9..=16 => tune.mma16_blk(),
+        _ if ctas <= tune.mma32_b1_max_ctas() => 1,
+        _ => tune.mma32_blk(),
+    };
     u32::try_from(site.m).ok()?;
     u32::try_from(site.n).ok()?;
     u32::try_from(site.k).ok()?;
@@ -170,6 +196,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             k: site.k,
             x_bf16: site.x_bf16,
             y_bf16: site.y_bf16,
+            blk,
             form: site.form,
         },
         [site.x_t, site.w_t],

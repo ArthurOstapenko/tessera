@@ -30,6 +30,16 @@ fn reads_or_fails() {
     assert_eq!(read(&Overrides::new(files)).unwrap(), 2560);
     let none = Overrides::default().merged("config.json", absent);
     assert!(none.unwrap_err().to_string().contains("[config.\""));
+    let mut tv = Overrides::default();
+    assert!(!tv.uses_tree_verify());
+    tv.enable_tree_verify();
+    assert!(tv.uses_tree_verify() && tv.under("draft").uses_tree_verify());
+    tv.set_embed_shape(crate::arch::Shape {
+        max_tokens: 16,
+        seqs: 1,
+        rows: 16,
+    });
+    assert_eq!(tv.embed_shape().map(|s| s.rows), Some(16));
 }
 
 #[test]
@@ -57,12 +67,12 @@ fn module_picks_manifest() {
     assert!(err.to_string().contains("pick one"), "got: {err}");
     let picked = crate::module_ask(&dir, [1, 16], &[], &overrides, "{}", Some("a"));
     assert!(crate::offer(picked.dir, picked.manifest).is_ok());
-    let qh = json!({"format": "exlr8-v4-manifest", "manifest": "{}"});
-    meta(qh, "manifests/exlr8-manifest-qh.safetensors");
-    let safe = crate::module_ask(&dir, [1, 16], &[], &overrides, "{}", Some("qh"));
+    let ov = json!({"format": "exlr8-v4-manifest", "manifest": "{}"});
+    meta(ov, "manifests/exlr8-manifest-ov.safetensors");
+    let safe = crate::module_ask(&dir, [1, 16], &[], &overrides, "{}", Some("ov"));
     assert!(crate::offer(safe.dir, safe.manifest).is_ok());
-    std::fs::write(dir.join("manifests/exlr8-manifest-qh.json"), "{}").unwrap();
-    let dup = crate::module_ask(&dir, [1, 16], &[], &overrides, "{}", Some("qh"));
+    std::fs::write(dir.join("manifests/exlr8-manifest-ov.json"), "{}").unwrap();
+    let dup = crate::module_ask(&dir, [1, 16], &[], &overrides, "{}", Some("ov"));
     let err = crate::offer(dup.dir, dup.manifest).err().unwrap();
     assert!(err.to_string().contains("ambiguous manifest"), "got: {err}");
 }

@@ -19,6 +19,9 @@ using namespace tessera;
 #ifndef BM_ROWS
 #define BM_ROWS 1u
 #endif
+#ifndef BM_UNROLL2
+#define BM_UNROLL2 0
+#endif
 #if defined(TESSERA_HIP) && defined(BM_WAVES)
 #define BM_BOUNDS(TH) __launch_bounds__((TH)) __attribute__((amdgpu_waves_per_eu(BM_WAVES, 16)))
 #elif defined(TESSERA_HIP)
@@ -163,7 +166,16 @@ TESSERA_FN void bm_run_wide(const void* xp, BmSlot s, u32 k) {
         float acc[BM_ROWS];
 #pragma unroll
         for (u32 r = 0u; r < BM_ROWS; r++) acc[r] = 0.0f;
-        for (u32 i = lane << 3u; i < k; i += 256u) {
+        u32 i = lane << 3u;
+#if BM_UNROLL2
+        for (; i + 256u < k; i += 512u) {
+            uint4 h0 = bm_ld_nc4(wr + i);
+            uint4 h1 = bm_ld_nc4(wr + i + 256u);
+            bm_accum_rows<X_BF16>(acc, xp, h0, i, k);
+            bm_accum_rows<X_BF16>(acc, xp, h1, i + 256u, k);
+        }
+#endif
+        for (; i < k; i += 256u) {
             bm_accum_rows<X_BF16>(acc, xp, bm_ld_nc4(wr + i), i, k);
         }
 #pragma unroll
@@ -208,7 +220,16 @@ TESSERA_FN void bm_run_narrow(const void* xp, BmSlot s, u32 k) {
         float acc[BM_ROWS];
 #pragma unroll
         for (u32 r = 0u; r < BM_ROWS; r++) acc[r] = 0.0f;
-        for (u32 i = tid << 3u; i < k; i += BM_NARROW_STEP) {
+        u32 i = tid << 3u;
+#if BM_UNROLL2
+        for (; i + BM_NARROW_STEP < k; i += BM_NARROW_STEP << 1u) {
+            uint4 h0 = bm_ld_nc4(wr + i);
+            uint4 h1 = bm_ld_nc4(wr + i + BM_NARROW_STEP);
+            bm_accum_rows<X_BF16>(acc, xp, h0, i, k);
+            bm_accum_rows<X_BF16>(acc, xp, h1, i + BM_NARROW_STEP, k);
+        }
+#endif
+        for (; i < k; i += BM_NARROW_STEP) {
             bm_accum_rows<X_BF16>(acc, xp, bm_ld_nc4(wr + i), i, k);
         }
         u32 warp = tid >> 5u;
@@ -272,6 +293,21 @@ TESSERA_FN void bm_dispatch(const void* xp, BM_SLOTS_PARMS) {
 }
 
 template <bool X_BF16>
+TESSERA_FN void bm_swiglu_accum(
+    float (&ag)[BM_ROWS], float (&au)[BM_ROWS], const void* xp, uint4 hg, uint4 hu, u32 i, u32 k) {
+#pragma unroll
+    for (u32 r = 0u; r < BM_ROWS; r++) {
+        u64 xoff = u64(r) * u64(k) + i;
+        float4 x0 = bm_load_x4<X_BF16>(xp, xoff);
+        float4 x1 = bm_load_x4<X_BF16>(xp, xoff + 4u);
+        ag[r] = bm_dot4(ag[r], hg.x, hg.y, x0);
+        ag[r] = bm_dot4(ag[r], hg.z, hg.w, x1);
+        au[r] = bm_dot4(au[r], hu.x, hu.y, x0);
+        au[r] = bm_dot4(au[r], hu.z, hu.w, x1);
+    }
+}
+
+template <bool X_BF16>
 TESSERA_FN void bm_swiglu_run(const void* xp, const u16* wg, const u16* wu, void* y, u32 n, u32 k,
                               u32 y_bf16) {
     u32 row = blockIdx.x * BM_WARPS + (threadIdx.x >> 5u);
@@ -287,18 +323,7 @@ TESSERA_FN void bm_swiglu_run(const void* xp, const u16* wg, const u16* wu, void
         au[r] = 0.0f;
     }
     for (u32 i = lane << 3u; i < k; i += 256u) {
-        uint4 hg = bm_ld_nc4(wrg + i);
-        uint4 hu = bm_ld_nc4(wru + i);
-#pragma unroll
-        for (u32 r = 0u; r < BM_ROWS; r++) {
-            u64 xoff = u64(r) * u64(k) + i;
-            float4 x0 = bm_load_x4<X_BF16>(xp, xoff);
-            float4 x1 = bm_load_x4<X_BF16>(xp, xoff + 4u);
-            ag[r] = bm_dot4(ag[r], hg.x, hg.y, x0);
-            ag[r] = bm_dot4(ag[r], hg.z, hg.w, x1);
-            au[r] = bm_dot4(au[r], hu.x, hu.y, x0);
-            au[r] = bm_dot4(au[r], hu.z, hu.w, x1);
-        }
+        bm_swiglu_accum<X_BF16>(ag, au, xp, bm_ld_nc4(wrg + i), bm_ld_nc4(wru + i), i, k);
     }
 #pragma unroll
     for (u32 r = 0u; r < BM_ROWS; r++) {
@@ -308,6 +333,50 @@ TESSERA_FN void bm_swiglu_run(const void* xp, const u16* wg, const u16* wu, void
             float v = (g / (1.0f + expf(-g))) * u;
             bm_store(y, u64(r) * u64(n) + row, v, y_bf16 != 0u);
         }
+    }
+}
+
+template <bool X_BF16>
+TESSERA_FN void bm_swiglu_narrow(
+    const void* xp, const u16* wg, const u16* wu, void* y, u32 n, u32 k, u32 y_bf16) {
+    __shared__ float pg[BM_NARROW_WARPS * BM_ROWS];
+    __shared__ float pu[BM_NARROW_WARPS * BM_ROWS];
+    u32 row = blockIdx.x;
+    if (row >= n) return;
+    u32 tid = threadIdx.x;
+    const u16* wrg = wg + u64(row) * u64(k);
+    const u16* wru = wu + u64(row) * u64(k);
+    float ag[BM_ROWS];
+    float au[BM_ROWS];
+#pragma unroll
+    for (u32 r = 0u; r < BM_ROWS; r++) {
+        ag[r] = 0.0f;
+        au[r] = 0.0f;
+    }
+    for (u32 i = tid << 3u; i < k; i += BM_NARROW_STEP) {
+        bm_swiglu_accum<X_BF16>(ag, au, xp, bm_ld_nc4(wrg + i), bm_ld_nc4(wru + i), i, k);
+    }
+    u32 warp = tid >> 5u;
+    u32 lane = tid & 31u;
+#pragma unroll
+    for (u32 r = 0u; r < BM_ROWS; r++) {
+        float gs = bm_warp_sum(ag[r]);
+        float us = bm_warp_sum(au[r]);
+        if (lane == 0u) {
+            pg[warp * BM_ROWS + r] = gs;
+            pu[warp * BM_ROWS + r] = us;
+        }
+    }
+    prim::block_sync();
+    if (tid < BM_ROWS) {
+        float g = 0.0f, u = 0.0f;
+#pragma unroll
+        for (u32 wi = 0u; wi < BM_NARROW_WARPS; wi++) {
+            g += pg[wi * BM_ROWS + tid];
+            u += pu[wi * BM_ROWS + tid];
+        }
+        float v = (g / (1.0f + expf(-g))) * u;
+        bm_store(y, u64(tid) * u64(n) + row, v, y_bf16 != 0u);
     }
 }
 
@@ -420,6 +489,18 @@ extern "C" __global__ BM_BOUNDS(BM_WARPS * 32) void bm_swiglu_bf16(
     const void* __restrict__ xp, const u16* __restrict__ wg, const u16* __restrict__ wu,
     void* __restrict__ y, u32 n, u32 k, u32 y_bf16) {
     bm_swiglu_run<true>(xp, wg, wu, y, n, k, y_bf16);
+}
+
+extern "C" __global__ BM_BOUNDS(BM_NARROW_WARPS * 32) void bm_swiglu_narrow_f32(
+    const void* __restrict__ xp, const u16* __restrict__ wg, const u16* __restrict__ wu,
+    void* __restrict__ y, u32 n, u32 k, u32 y_bf16) {
+    bm_swiglu_narrow<false>(xp, wg, wu, y, n, k, y_bf16);
+}
+
+extern "C" __global__ BM_BOUNDS(BM_NARROW_WARPS * 32) void bm_swiglu_narrow_bf16(
+    const void* __restrict__ xp, const u16* __restrict__ wg, const u16* __restrict__ wu,
+    void* __restrict__ y, u32 n, u32 k, u32 y_bf16) {
+    bm_swiglu_narrow<true>(xp, wg, wu, y, n, k, y_bf16);
 }
 
 #define BM_ENTRY(NAME, NARROW, XB, TH)                                                             \

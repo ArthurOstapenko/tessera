@@ -21,11 +21,12 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Shape, Step, T, Tree};
     launches = picked_launches,
     shape = Shape::Line(self.product.m * self.product.n),
     load = picked_load,
-    load_key = self.product.load_key(),
+    load_key = self.product.key_with(self.width),
     unproven,
 )]
 pub(crate) struct Picked {
     pub product: Product,
+    width: u32,
 }
 
 /// One thread per output element, along its row's matrix.
@@ -46,6 +47,7 @@ fn picked(
     #[build] x_form: &'static dyn Stored,
     #[build] form: &'static dyn Stored,
     #[build] out_form: &'static dyn Stored,
+    #[build] width: u32,
 ) {
     if gid() >= rows * n {
         return;
@@ -59,8 +61,20 @@ fn picked(
     if ids[row as u64] >= first && id < count {
         let at = (id as u64 * stride as u64 + offset as u64 + col as u64) * k as u64;
         let from = (row / repeat) as u64 * k as u64;
-        for i in 0..k {
-            sums[0] += x[from + i as u64] * w[at + i as u64];
+        if width == 4 {
+            // Share the tile lookup but keep accumulation order.
+            for i in (0..k).by(width) {
+                let v = x.load4(from + i as u64);
+                let c = w.load4(at + i as u64);
+                sums[0] += v.x * c.x;
+                sums[0] += v.y * c.y;
+                sums[0] += v.z * c.z;
+                sums[0] += v.w * c.w;
+            }
+        } else {
+            for i in 0..k {
+                sums[0] += x[from + i as u64] * w[at + i as u64];
+            }
         }
     }
 }
@@ -73,7 +87,7 @@ impl Picked {
 
     /// Variant key shared by IR and loop-trip caches.
     fn variant(&self) -> Variant {
-        self.product.variant("picked", 0, 0, 0)
+        self.product.variant("picked", 0, 0, self.width as usize)
     }
 
     /// The kernel with the chain's operands and its store added.
@@ -84,9 +98,9 @@ impl Picked {
             out_form,
             ..
         } = self.product;
-        let mut body = self
-            .product
-            .tree(self.variant(), || picked_ir(x_form, form, out_form));
+        let mut body = self.product.tree(self.variant(), || {
+            picked_ir(x_form, form, out_form, self.width)
+        });
         let gid = Expr::Call(Intrinsic::Gid, Vec::new());
         let at = Expr::cast(Ty::U64, gid);
         let sum = Expr::index(Expr::var("sums"), Expr::Int(0));
@@ -117,7 +131,7 @@ fn picked_load(k: &Picked, _: usize) -> Option<Load> {
     Some(Load {
         threads: m * n,
         group: 256,
-        trips: depth as f64,
+        trips: depth as f64 / f64::from(k.width),
         trip: k.product.trip(k.variant(), || k.tree()),
         reads,
         written: out_form.bytes(m * n) as f64,
@@ -146,7 +160,15 @@ fn picked_launches(k: &Picked, step: &Step) -> Vec<Launch> {
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (product, reads) = Product::find_if(tree, at, |m| m.picked.is_some())?;
     let len = product.outputs();
-    Some(vec![Draft::new(Picked { product }, reads, len)])
+    let width = if tree.chip.starts_with("gfx9")
+        && product.form.name().starts_with("trellis_")
+        && product.k.is_multiple_of(4)
+    {
+        4
+    } else {
+        1
+    };
+    Some(vec![Draft::new(Picked { product, width }, reads, len)])
 }
 
 tessera_lower::rule!("picked", propose);

@@ -89,6 +89,7 @@ Other weights can be automatically loaded with `tessera --model hf:<owner>/<name
 
 | Architecture | `model_type` | `architectures` or `_class_name` |
 | --- | --- | --- |
+| `bailing` | `bailing_moe_v3_vl`, `bailing_hybrid` | `BailingMoeV3VLForConditionalGeneration` |
 | `drama3` | `fish_omni`, `fish_omni_text` | `FishOmniModel` |
 | `eg2` |  | `EmbeddingGemma2Model` |
 | `ergo` | `ergo` | `ErgoForCausalLM` |
@@ -117,6 +118,7 @@ Other weights can be automatically loaded with `tessera --model hf:<owner>/<name
 | `qwen4_exp` | `qwen4_exp`, `qwen4_exp_text`, `qwen4`, `qwen4_text`, `qwen4_moe`, `qwen4_moe_text` | `Qwen4ExpForConditionalGeneration`, `Qwen4ExpForCausalLM`, `Qwen4ForConditionalGeneration`, `Qwen4ForCausalLM`, `Qwen4MoeForConditionalGeneration`, `Qwen4MoeForCausalLM` |
 | `silero_vad` | `silero_vad` | `SileroVad` |
 | `vae` |  | `AutoencoderKLFlux2` |
+| `yolo26` | `yolo26` | `Yolo26` |
 | `spacy` | a spaCy pipeline folder, for `task tag` | |
 
 ## Development
@@ -141,6 +143,15 @@ for offline analysis.
 <table>
 <tr><th>Folder</th><th>Crate</th><th>Description</th></tr>
 <tr><td colspan="3"><a href="engine"><b>engine/</b></a></td></tr>
+<tr><td colspan="3">&emsp;<a href="engine/codecs"><b>codecs/</b></a></td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/codecs/codec">codec/</a></td><td>tessera-codec</td><td>Vision and audio codec traits, their registries and shared code</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/codecs/glm53">glm53/</a></td><td>tessera-codec-glm53</td><td>The GLM-5.3 vision codec</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/codecs/hy4">hy4/</a></td><td>tessera-codec-hy4</td><td>The Hy4 vision codec</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/codecs/inkling2">inkling2/</a></td><td>tessera-codec-inkling2</td><td>The Inkling-2 vision codec</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/codecs/nemotron-parse">nemotron-parse/</a></td><td>tessera-codec-nemotron-parse</td><td>The Nemotron-3.5-Parse vision codec</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/codecs/nemotron-transcribe">nemotron-transcribe/</a></td><td>tessera-codec-nemotron-transcribe</td><td>The Nemotron transcription audio codec and its diarization</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/codecs/qwen3-asr">qwen3-asr/</a></td><td>tessera-codec-qwen3-asr</td><td>The Qwen3-ASR audio codec</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/codecs/qwen35">qwen35/</a></td><td>tessera-codec-qwen35</td><td>The Qwen3-VL vision codec and its embedding input packing</td></tr>
 <tr><td>&emsp;<a href="engine/engine">engine/</a></td><td>tessera-engine</td><td>Runs graphs: a decode loop over a stepper, or one forward launch</td></tr>
 <tr><td colspan="3">&emsp;<a href="engine/gpu"><b>gpu/</b></a></td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/gpu/dl">dl/</a></td><td>tessera-dl</td><td>dlopen for the runtimes that load at run time</td></tr>
@@ -182,8 +193,10 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/rules/cases">cases/</a></td><td>tessera-rule-cases</td><td>Runs JSON lowering cases: pick checks and GPU parity</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/composites">composites/</a></td><td>tessera-composites</td><td>Named composites: the ports and values a rule reads, checked against traces</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cpu">cpu/</a></td><td>tessera-cpu</td><td>CPU kernels for matmuls: short bodies over a dot primitive</td></tr>
-<tr><td>&emsp;&emsp;<a href="engine/rules/cuda-attention">cuda-attention/</a></td><td>tessera-cuda-attention</td><td>CUDA MLA, GQA, QSA, and indexer kernels, registered as lowering rules</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/cuda-attention">cuda-attention/</a></td><td>tessera-cuda-attention</td><td>CUDA MLA, GQA, and indexer kernels, registered as lowering rules</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/cuda-delta">cuda-delta/</a></td><td>tessera-cuda-delta</td><td>CUDA Gated DeltaNet and Mamba-2 SSM kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-dflash">cuda-dflash/</a></td><td>tessera-cuda-dflash</td><td>CUDA fused DFlash bridge, refine, and selector kernels</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/cuda-gqa256">cuda-gqa256/</a></td><td>tessera-cuda-gqa256</td><td>CUDA listed GQA-256 attention kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-head">cuda-head/</a></td><td>tessera-cuda-head</td><td>CUDA screened LM head: INT4 screen, exact BF16 pick</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-int8">cuda-int8/</a></td><td>tessera-cuda-int8</td><td>CUDA decode and Tensor-Core matmul for int8 group weights</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-kernels">cuda-kernels/</a></td><td>tessera-cuda-kernels</td><td>CUDA kernel files and their lowering rules</td></tr>
@@ -192,11 +205,14 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-nvfp4">cuda-nvfp4/</a></td><td>tessera-cuda-nvfp4</td><td>CUDA NVFP4 activation quantizers and block-scaled FP4 matmuls</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-relu2">cuda-relu2/</a></td><td>tessera-cuda-relu2</td><td>CUDA fused ReLU^2 rotated trellis MoE kernels</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-rocm-attention">cuda-rocm-attention/</a></td><td>tessera-cuda-rocm-attention</td><td>CUDA and ROCm attention kernels, registered as lowering rules</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/cuda-rocm-qsa">cuda-rocm-qsa/</a></td><td>tessera-cuda-rocm-qsa</td><td>CUDA and ROCm QSA kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-rocm-trellis">cuda-rocm-trellis/</a></td><td>tessera-cuda-rocm-trellis</td><td>CUDA and ROCm trellis matmul kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-sage">cuda-sage/</a></td><td>tessera-cuda-sage</td><td>CUDA packed attention with INT8 QK and FP8 or BF16 PV</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/cuda-trellis-a8">cuda-trellis-a8/</a></td><td>tessera-cuda-trellis-a8</td><td>CUDA int8 activation path for rotated pmul1x-f16 trellis prefill</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/device">device/</a></td><td>tessera-device</td><td>Device headers, import scanner, host proxy and launcher for recipe kernels</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/device-grid">device-grid/</a></td><td>tessera-device-grid</td><td>Persistent-grid collectives and the resident whole-step decoder</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/device-linear">device-linear/</a></td><td>tessera-device-linear</td><td>CUDA and ROCm dense, GEMV, stacked and grouped matmul rules</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/fused">fused/</a></td><td>tessera-fused</td><td>DSL fused row kernels</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/guest">guest/</a></td><td>tessera-guest</td><td>The recipe module ABI: memory hand-off and the table format</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/hca">hca/</a></td><td>tessera-hca</td><td>Hierarchical compressed attention kernels registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/intel-linear">intel-linear/</a></td><td>tessera-intel-linear</td><td>Intel Xe2 OpenCL C linear matmul and GEMV lowering rules</td></tr>
@@ -217,6 +233,7 @@ for offline analysis.
 <tr><td colspan="3">&emsp;<a href="engine/speculate"><b>speculate/</b></a></td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/speculate/cases">cases/</a></td><td>tessera-speculate-cases</td><td>Runs JSON speculative decoding cases against greedy target answers</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/speculate/core">core/</a></td><td>tessera-speculate-core</td><td>Draft length, guided verify and draft policy state shared by speculative decoders</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/speculate/draft">draft/</a></td><td>tessera-speculate-draft</td><td>Draft model runners for DFlash, MTP and DFly speculative decoders</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/speculate/tree">tree/</a></td><td>tessera-speculate-tree</td><td>Best-first Markov speculative trees and exact lossless verification</td></tr>
 <tr><td colspan="3"><a href="examples"><b>examples/</b></a></td></tr>
 <tr><td colspan="3">&emsp;<a href="examples/recipes"><b>recipes/</b></a></td></tr>
@@ -237,7 +254,10 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="frontend/bundle/dense">dense/</a></td><td>tessera-bundle-dense</td><td>Dense decoder families, GGUF files and step taps</td></tr>
 <tr><td>&emsp;&emsp;<a href="frontend/bundle/draft">draft/</a></td><td>tessera-bundle-draft</td><td>Draft models that speculate for a target model</td></tr>
 <tr><td>&emsp;&emsp;<a href="frontend/bundle/moe">moe/</a></td><td>tessera-bundle-moe</td><td>Latent-attention and routed-expert families</td></tr>
-<tr><td>&emsp;<a href="frontend/chat">chat/</a></td><td>tessera-chat</td><td>Chat templates and the replies a model writes back</td></tr>
+<tr><td colspan="3">&emsp;<a href="frontend/chat"><b>chat/</b></a></td></tr>
+<tr><td>&emsp;&emsp;<a href="frontend/chat/chat">chat/</a></td><td>tessera-chat</td><td>Chat templates and the replies a model writes back</td></tr>
+<tr><td>&emsp;&emsp;<a href="frontend/chat/formats">formats/</a></td><td>tessera-chat-formats</td><td>Built-in reply formats for model families</td></tr>
+<tr><td>&emsp;&emsp;<a href="frontend/chat/kimi">kimi/</a></td><td>tessera-chat-kimi</td><td>Kimi K3 chat renderer and reply format</td></tr>
 <tr><td>&emsp;<a href="frontend/checkpoint">checkpoint/</a></td><td>tessera-checkpoint</td><td>Reads weights from safetensors files</td></tr>
 <tr><td>&emsp;<a href="frontend/cli">cli/</a></td><td>tessera-cli</td><td>Installs the tesserax command from the tessera-command release it names</td></tr>
 <tr><td>&emsp;<a href="frontend/comm">comm/</a></td><td>tessera-frontend-comm</td><td>Joins ranks over TCP or a shared file for the engine</td></tr>
@@ -247,6 +267,7 @@ for offline analysis.
 <tr><td>&emsp;<a href="frontend/http">http/</a></td><td>tessera-http</td><td>HTTP/1.1 server with keep-alive and SSE, and HTTPS client agents</td></tr>
 <tr><td>&emsp;<a href="frontend/image">image/</a></td><td>tessera-image</td><td>Ideogram 4.6 image generation, editing, Magic Prompt, Snapback, and HTTP routes</td></tr>
 <tr><td>&emsp;<a href="frontend/overlay">overlay/</a></td><td>tessera-overlay</td><td>Weight overlays for LoRA, spectral edits, deltas and replacements</td></tr>
+<tr><td>&emsp;<a href="frontend/pagecache">pagecache/</a></td><td>tessera-pagecache</td><td>Maps files and evicts their pages from the OS cache</td></tr>
 <tr><td>&emsp;<a href="frontend/realtime">realtime/</a></td><td>tessera-realtime</td><td>OpenAI Realtime WebSocket sessions for streaming transcription and speech</td></tr>
 <tr><td>&emsp;<a href="frontend/recipe">recipe/</a></td><td>tessera-recipe</td><td>A model, weights, and plan and serve settings, from disk or git</td></tr>
 <tr><td>&emsp;<a href="frontend/script">script/</a></td><td>tessera-script</td><td>Operator scripts called with plain data and float arrays</td></tr>

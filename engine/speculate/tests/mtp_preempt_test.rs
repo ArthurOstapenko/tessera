@@ -5,7 +5,7 @@ mod common;
 use common::{
     asks, collect_ids, gen_events, gen_ids, greedy_answers, host_settings, ids_of, kept_count,
     mla_cfg, open_drafter, open_engine, open_mtp_on, open_mtp_pair, open_target, req, run_all,
-    run_each, ssd_stores, target_spec, tight_paged,
+    run_each, sink, ssd_stores, target_spec, tight_paged,
 };
 use tessera_engine::kv::KvConfig;
 use tessera_engine::{
@@ -74,12 +74,8 @@ fn batch_mtp_preempts() {
             .with_prefill_chunk(page / 2 + 1)
             .with_admit_headroom(headroom);
         batch.reuse();
-        run_and_check(
-            &mut batch,
-            &prompts,
-            &expected,
-            &format!("headroom={headroom}"),
-        );
+        let tag = format!("headroom={headroom}");
+        run_and_check(&mut batch, &prompts, &expected, &tag);
         if headroom == 0 {
             let (mut sp, mut pen) = (Sampling::default(), Penalties::default());
             (sp.temperature, sp.top_p, sp.top_k, sp.seed, pen.presence) =
@@ -111,23 +107,14 @@ fn batch_mtp_preempts() {
 #[test]
 fn batch_mtp_ssd_restore() {
     let (paged, page, ctx) = tight_paged(3, 3);
-    let mut t_cfg = mla_cfg(true, 512);
-    (t_cfg.stack.vocab, t_cfg.stack.max_seqs) = (128, 2);
-    t_cfg.stack.max_context = ctx as u64;
-    let t_graph = mla::stepper::<mla::Moe>(&t_cfg);
-    let m_graph = mtp::stepper::<mla::Moe>(&mtp::config(&t_cfg, true));
+    let (t_graph, m_graph) = common::ssd_pair(ctx);
     let settings = host_settings();
     let (_tmp, t_kv, m_kv) = ssd_stores("mtp-ssd");
     let t_weights = weights(&t_graph, &mut Noise(227));
     let mut baseline = open_target(&t_graph, &t_weights, ctx, &settings);
 
     // A spills, B evicts RAM, A2 restores, A_diff0 misses.
-    let a: Vec<u32> = (0..(page * 2 + 3) as u32)
-        .map(|i| (i * 5 + 1) % 64)
-        .collect();
-    let b: Vec<u32> = (0..(page * 2 + 5) as u32)
-        .map(|i| (i * 11 + 65) % 128)
-        .collect();
+    let (a, b) = common::spill_prompts(page);
     let mut a2 = a.clone();
     a2.extend_from_slice(&[9, 13, 17]);
     let mut a_diff0 = a2.clone();
@@ -227,13 +214,52 @@ fn tp_asym_store_preempt() {
     );
 }
 
+type Check = fn(&mut BatchMtp<'_>, &[(Vec<u32>, usize)], &[Vec<u32>], &str);
+
+/// Steps `prompts` and checks drafts in rounds with two answers.
+fn step_shared(
+    batch: &mut BatchMtp<'_>,
+    prompts: &[(Vec<u32>, usize)],
+    expected: &[Vec<u32>],
+    tag: &str,
+) {
+    let mut rxs = Vec::new();
+    for r in asks(prompts) {
+        let (s, rx) = sink();
+        batch.submit(r, s);
+        rxs.push(rx);
+    }
+    let mut got = vec![Vec::new(); rxs.len()];
+    while batch.step().unwrap() {
+        let (mut writers, mut drafted) = (0, 0);
+        for (rx, out) in rxs.iter().zip(&mut got) {
+            let mut wrote = false;
+            for e in rx.try_iter() {
+                match e {
+                    Event::Spec { drafted: n, .. } => drafted = drafted.max(n),
+                    Event::Token(_) => wrote = true,
+                    _ => {}
+                }
+                out.push(e);
+            }
+            writers += usize::from(wrote);
+        }
+        // A shared round drafts at most the MTP depth.
+        assert!(
+            writers < 2 || drafted <= 2,
+            "{tag}: shared round drafted {drafted}"
+        );
+    }
+    assert_eq!(ids_of(&got), expected, "{tag}");
+}
+
 fn run_dual_preempt(
     d_seqs: u64,
     ctx_pages: usize,
     window: Option<u64>,
-    p2_len: usize,
-    lens: [usize; 3],
+    (p2_len, lens): (usize, [usize; 3]),
     tag: &str,
+    check: Check,
 ) -> (u64, usize) {
     let (paged, page, ctx) = tight_paged(2, ctx_pages);
     let settings = host_settings();
@@ -274,7 +300,7 @@ fn run_dual_preempt(
         .with_prefill_chunk(page / 2 + 1)
         .with_admit_headroom(0);
     batch.reuse();
-    run_and_check(&mut batch, &prompts, &expected, tag);
+    check(&mut batch, &prompts, &expected, tag);
     dflash_dr.tap_stats()
 }
 
@@ -282,28 +308,26 @@ fn run_dual_preempt(
 fn dual_preempt_resume() {
     let (_, page, _) = tight_paged(2, 3);
     for d_seqs in [1u64, 3u64] {
-        run_dual_preempt(
-            d_seqs,
-            3,
-            None,
-            page + 2,
-            [10, 10, 8],
-            &format!("dual d_seqs={d_seqs}"),
-        );
+        let tag = format!("dual d_seqs={d_seqs}");
+        let lens = (page + 2, [10, 10, 8]);
+        run_dual_preempt(d_seqs, 3, None, lens, &tag, run_and_check);
     }
+}
+
+#[test]
+fn dual_resume_beside_solo() {
+    let (_, page, _) = tight_paged(2, 3);
+    let lens = (page + 2, [20, 6, 8]);
+    run_dual_preempt(1, 3, None, lens, "resume beside solo", step_shared);
 }
 
 #[test]
 fn dual_preempt_sliding_window() {
     let (_, page, _) = tight_paged(2, 4);
-    let (tap_rows, max_tap_end) = run_dual_preempt(
-        3,
-        4,
-        Some(6),
-        (page * 2 - 2).max(28),
-        [8, 8, 6],
-        "dual sliding preempt",
-    );
+    let p2_len = (page * 2 - 2).max(28);
+    let tag = "dual sliding preempt";
+    let lens = (p2_len, [8, 8, 6]);
+    let (tap_rows, max_tap_end) = run_dual_preempt(3, 4, Some(6), lens, tag, run_and_check);
     assert!(
         max_tap_end <= 6 + 8 && tap_rows <= 18 + 22,
         "paused-prefill resume must preserve sliding window, got taps={tap_rows} max_tap_end={max_tap_end}"
@@ -313,8 +337,7 @@ fn dual_preempt_sliding_window() {
 fn visual_fixture() -> (Recipe, usize, usize, Graph, Graph, Vec<u32>, VisualPrompt) {
     let (paged, page, ctx) = tight_paged(2, 3);
     let mut t_cfg = mla_cfg(true, 16);
-    t_cfg.stack.max_seqs = 2;
-    t_cfg.stack.max_context = ctx as u64;
+    (t_cfg.stack.max_seqs, t_cfg.stack.max_context) = (2, ctx as u64);
     t_cfg.multimodal = true;
     let hidden = t_cfg.stack.hidden as usize;
     let t_graph = mla::stepper::<mla::Moe>(&t_cfg);
@@ -381,17 +404,17 @@ fn visual_skip_preempt() {
 }
 
 fn count_kv_files(dir: &std::path::Path) -> usize {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return 0;
-    };
     let mut n = 0;
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            n += count_kv_files(&p);
-        } else if p.extension().is_some_and(|e| e == "kv") {
-            n += 1;
-        }
+    for p in std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+    {
+        n += match p.is_dir() {
+            true => count_kv_files(&p),
+            false => usize::from(p.extension().is_some_and(|e| e == "kv")),
+        };
     }
     n
 }
@@ -426,8 +449,7 @@ fn two_visual_preempt() {
 fn headless_shared_preempt_spill() {
     let (paged, page, ctx) = tight_paged(3, 3);
     let mut t_cfg = mla_cfg(true, 128);
-    t_cfg.stack.max_seqs = 3;
-    t_cfg.stack.max_context = ctx as u64;
+    (t_cfg.stack.max_seqs, t_cfg.stack.max_context) = (3, ctx as u64);
     let t_graph = mla::stepper::<mla::Moe>(&t_cfg);
     let m_graph = mtp::headless_stepper::<mla::Moe>(&mtp::config(&t_cfg, true));
     let settings = host_settings();

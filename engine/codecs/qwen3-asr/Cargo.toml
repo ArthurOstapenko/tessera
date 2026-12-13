@@ -1,0 +1,12 @@
+[package]
+name = "tessera-codec-qwen3-asr"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The Qwen3-ASR audio codec"
+
+[dependencies]
+tessera-codec = { workspace = true }
+tessera-mem = { workspace = true }
+tessera-models-encoders = { workspace = true }

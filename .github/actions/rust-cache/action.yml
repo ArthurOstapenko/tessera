@@ -117,7 +117,7 @@ runs:
 
     - id: restore
       if: inputs.mode == 'restore'
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ${{ steps.prep.outputs.cargo_home }}/registry
@@ -191,7 +191,7 @@ runs:
           done < "$tmp/deleted"
         fi
 
-    # Prune linked binaries, temporary outputs, and credentials before saving on main.
+    # Prune linked binaries, workspace crates, temporary outputs, and credentials before saving on main.
     - if: inputs.mode == 'save' && inputs.save-if == 'true' && github.ref == 'refs/heads/main' && inputs.cache-hit != 'true'
       shell: bash
       env:
@@ -229,6 +229,9 @@ runs:
           fi
         done
 
+        # Keep only third-party crates. sccache covers workspace crate rebuilds.
+        "$ACTION_PATH/prune-workspace.sh" "$TARGET_DIR"
+
         # Drop artifacts older than GitHub Actions' 7-day cache retention after a lockfile change.
         if [ "$LOCK_MATCH" != true ]; then
           find "$TARGET_DIR" -type f -mtime +7 -delete
@@ -240,7 +243,7 @@ runs:
         fi
 
     - if: inputs.mode == 'save' && inputs.save-if == 'true' && github.ref == 'refs/heads/main' && inputs.cache-hit != 'true' && inputs.cache-key != ''
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ${{ steps.prep.outputs.cargo_home }}/registry

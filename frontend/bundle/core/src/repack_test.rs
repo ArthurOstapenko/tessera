@@ -20,7 +20,7 @@ fn pack_bytes(w: Weight, d: MatrixDims, s: Option<WeightShare>, to: &'static dyn
 
 fn col_slice(src: &[f32], rows: usize, cols: usize, start: usize, len: usize) -> Vec<f32> {
     (0..rows)
-        .flat_map(|r| &src[r * cols + start..r * cols + start + len])
+        .flat_map(|r| &src[r * cols + start..][..len])
         .copied()
         .collect()
 }
@@ -137,7 +137,6 @@ fn repacks_forms() {
     let rs = Some(WeightShare::axis(0, 8, 16));
     let wf = Weight::Floats(Tensor::f32(vec![rows, cols], f32s.clone()));
     assert_eq!(pack_bytes(wf, (None, dims), rs, mxfp8), r_slice);
-
     // 3D `[experts, rows, cols]` MXFP8 repacking across EP/TP shares.
     let e3 = (Some(4), [8, cols]);
     let s3 = |axis, first, count| {
@@ -185,7 +184,6 @@ fn repacks_mxfp8_edges() {
             );
         }
     }
-
     // Edge values through the whole `Floats` path.
     let mut edge = [448.0, -0.0, f32::NAN, 1.5 / 512.0].repeat(8);
     for v in [-3.0e38, 0.0, f32::INFINITY, f32::NAN, f32::MAX] {
@@ -240,11 +238,8 @@ fn repacks_head_and_body() {
         let out = repack_weights(b, Some("mxfp8"), None, &Parts::even(r), ep).unwrap();
         assert_eq!(forms(&out, [&q, &o, &dn]), [wq, wo, wd], "h={h} r={r}");
     }
-    // Ragged head and split body repack on six ranks.
-    let (p6, up) = (
-        Parts::even(6),
-        [f("layers"), PathSeg::Index(0), f("mlp"), f("up")],
-    );
+    let p6 = Parts::even(6);
+    let up = [f("layers"), PathSeg::Index(0), f("mlp"), f("up")];
     for (h, heads, wh) in [(192, 6, "bf16"), (384, 6, "mxfp8"), (512, 4, "mxfp8")] {
         let b = toy_sized(1600, h, heads, 384);
         let out = repack_weights(b, Some("mxfp8"), Some("mxfp8"), &p6, ep).unwrap();
@@ -252,7 +247,6 @@ fn repacks_head_and_body() {
         assert_eq!(forms(&out, [&head, &up, &dn]), [wh, wu, "mxfp8"]);
         assert_sharded(&out, &p6, ep, &[&head, &up, &dn]);
     }
-    // Uneven parts fit mxfp8_body but not int4_g32.
     let uneven = Parts(vec![1, 2]);
     for (form, want) in [("mxfp8", "mxfp8"), ("int4_g32", "bf16")] {
         let b = toy_sized(32, 512, 4, 384);
@@ -269,12 +263,19 @@ fn repacks_head_and_body() {
             ws[hi] = Weight::Packed(fp8, fp8.pack(&BF16_FORM.unpack_all(raw)));
         }
         b.pins.as_mut().unwrap().named.push(("head".into(), fp8));
-        let out = repack_weights(b, None, Some(want), &p1, ep).unwrap();
-        assert_eq!(out.pins.as_ref().unwrap().form(&head).name(), want);
+        let p = repack_weights(b, None, Some(want), &p1, ep).unwrap().pins;
+        assert_eq!(p.unwrap().form(&head).name(), want);
     }
+    let nat = repack_weights(toy(), Some("mxfp8"), Some("native"), &p1, ep).unwrap();
+    assert_eq!(forms(&nat, [&head, &q, &dn]), ["bf16", "mxfp8", "mxfp8"]);
+    let g = toy().graph;
+    let tags = g.weights.iter().map(|w| w.path == dn).collect();
+    let fp8 = bundle_of(g, Weights::Streamed(Box::new(NoStream(tags))));
+    let out = repack_weights(fp8, Some("mxfp8"), None, &p1, ep).unwrap();
+    assert_eq!(forms(&out, [&head, &q, &dn]), ["bf16", "bf16", "mxfp8"]);
 }
 
-struct NoStream;
+struct NoStream(Vec<bool>);
 impl Stream for NoStream {
     fn stream(
         &self,
@@ -282,6 +283,9 @@ impl Stream for NoStream {
         _: &mut dyn FnMut(u32, Weight) -> Result<(), crate::Failure>,
     ) -> Result<(), crate::Failure> {
         Ok(())
+    }
+    fn decoded_float(&self) -> Vec<bool> {
+        self.0.clone()
     }
 }
 
@@ -306,7 +310,10 @@ fn repacks_moe_modes() {
         cfg.stack = Stack::sized([64, 512, 2, 4, 128, ffn], 1, 16);
         (cfg.routed_hidden, cfg.experts) = (512, exp);
         cfg.layers = vec![Mixing::Kda, Mixing::Kda];
-        let b = bundle_of(kstep::<Moe>(&cfg), Weights::Streamed(Box::new(NoStream)));
+        let b = bundle_of(
+            kstep::<Moe>(&cfg),
+            Weights::Streamed(Box::new(NoStream(Vec::new()))),
+        );
         let parts = Parts::even(r);
         let out = repack_weights(b, Some("mxfp8"), None, &parts, moe).unwrap();
         assert_eq!(forms(&out, [&gate, &down, &dp]), [wg, wd, "mxfp8"]);
@@ -315,7 +322,10 @@ fn repacks_moe_modes() {
     let mut cfg = KCfg::kimi_k31_small();
     cfg.stack = Stack::sized([64, 512, 2, 4, 128, 512], 1, 16);
     (cfg.routed_hidden, cfg.experts, cfg.layers) = (512, 4, vec![Mixing::Kda; 2]);
-    let b = bundle_of(kstep::<Moe>(&cfg), Weights::Streamed(Box::new(NoStream)));
+    let b = bundle_of(
+        kstep::<Moe>(&cfg),
+        Weights::Streamed(Box::new(NoStream(Vec::new()))),
+    );
     let ec = repack_weights(b, Some("ec_mxfp8"), None, &Parts::even(1), MoeShard::Ep).unwrap();
     let res = [f("layers"), PathSeg::Index(1), f("attn_res")];
     let o = [f("layers"), PathSeg::Index(1), f("kda"), f("o")];

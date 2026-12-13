@@ -2,7 +2,7 @@
 
 use crate::dims::{DimExpr, DimName};
 use crate::infer::TypeError;
-use crate::node::{Composite, Graph, Node, NodeId, Op, Region, Row};
+use crate::node::{Composite, Graph, Node, NodeId, Op, Region, Role, Row};
 use crate::numerics::Numerics;
 use crate::shard::{open, retype_node};
 use crate::stages::Stage;
@@ -21,18 +21,27 @@ fn owned(g: &Graph, id: NodeId) -> bool {
     g.node(id).ty.placement == Placement::Owned { axis: 0 }
 }
 
-/// A gather of `from`: one before `before`, else new.
+/// Whether `id` is visible at `use_at` without region leak.
+fn visible(g: &Graph, id: NodeId, use_at: u32) -> bool {
+    !g.regions
+        .iter()
+        .any(|r| r.start <= id && id < r.end && use_at >= r.end.0 && !r.outputs.contains(&id))
+}
+
+/// Reuses a visible gather of `from`, else inserts one.
 fn gathered(
     g: &mut Graph,
     from: NodeId,
     at: usize,
     before: usize,
+    use_at: u32,
     wire: Option<DType>,
 ) -> (NodeId, bool) {
     let op = gather_op();
     let found = g.nodes[..before]
         .iter()
-        .position(|n| n.op == op && n.args == [from]);
+        .enumerate()
+        .position(|(i, n)| n.op == op && n.args == [from] && visible(g, NodeId(i as u32), use_at));
     if let Some(found) = found {
         return (NodeId(found as u32), false);
     }
@@ -56,24 +65,34 @@ fn gathered(
     (new, true)
 }
 
-/// Whether `r` can run ragged attention on owned rows.
-fn can_own_attn(g: &Graph, r: &Region) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttnOwn {
+    None,
+    /// Replicated weights on replicated rows (tree-mask attention).
+    Replicate,
+    /// Replicated weights on row-owned slices.
+    Owned,
+}
+
+/// Whether `r` can unshard weights or own attention rows.
+fn attn_own(g: &Graph, r: &Region) -> AttnOwn {
     if r.kind != Composite::Attention {
-        return false;
+        return AttnOwn::None;
     }
-    let mut has_attend = false;
+    let (mut has_attend, mut tree) = (false, false);
     for i in r.start.0 as usize..r.end.0 as usize {
         match &g.nodes[i].op {
             Op::Attend(a) => {
-                if !a.ragged || a.tree {
-                    return false;
+                if !a.ragged {
+                    return AttnOwn::None;
                 }
+                tree |= a.tree;
                 has_attend = true;
             }
-            Op::Compact(_) => return false,
+            Op::Compact(_) => return AttnOwn::None,
             Op::Append(k) => {
                 if g.kept[*k as usize].placement != Placement::Replicated {
-                    return false;
+                    return AttnOwn::None;
                 }
             }
             Op::GroupIndex(gi) if gi.raw_state.is_some() => {
@@ -82,25 +101,31 @@ fn can_own_attn(g: &Graph, r: &Region) -> bool {
                 if g.kept[rk].placement != Placement::Replicated
                     || g.kept[gk].placement != Placement::Replicated
                 {
-                    return false;
+                    return AttnOwn::None;
                 }
             }
             op if op.facts().state.is_some() => {
                 let k = op.facts().state.expect("checked") as usize;
                 if g.kept[k].placement != Placement::Replicated {
-                    return false;
+                    return AttnOwn::None;
                 }
             }
             Op::Qsa(qsa) if qsa.block_cache.is_some() => {
                 let bk = qsa.block_cache.expect("checked") as usize;
                 if g.kept[bk].placement != Placement::Replicated {
-                    return false;
+                    return AttnOwn::None;
                 }
             }
             _ => {}
         }
     }
-    has_attend
+    if !has_attend {
+        AttnOwn::None
+    } else if tree {
+        AttnOwn::Replicate
+    } else {
+        AttnOwn::Owned
+    }
 }
 
 /// Removes dropped pass-through nodes and remaps ids.
@@ -164,10 +189,11 @@ fn weight_of(g: &Graph, mut id: NodeId) -> Option<u32> {
 
 /// Replicates weights in row-ownable attention regions and drops their sums.
 fn unshard_attn(g: &mut Graph) -> Vec<bool> {
-    let mut eligible: Vec<bool> = g.regions.iter().map(|r| can_own_attn(g, r)).collect();
-    if !eligible.iter().any(|&ok| ok) {
-        return eligible;
+    let modes: Vec<AttnOwn> = g.regions.iter().map(|r| attn_own(g, r)).collect();
+    if !modes.contains(&AttnOwn::Owned) {
+        return vec![false; g.regions.len()];
     }
+    let mut eligible: Vec<bool> = modes.iter().map(|&m| m != AttnOwn::None).collect();
     let sum = Op::Row(Row(vec![Stage::AllReduce]));
     let join = Op::Row(Row(vec![Stage::AllGather]));
     loop {
@@ -282,6 +308,14 @@ fn unshard_attn(g: &mut Graph) -> Vec<bool> {
             break;
         }
     }
+    let mut owned_attn: Vec<bool> = eligible
+        .iter()
+        .zip(&modes)
+        .map(|(&ok, &m)| ok && m == AttnOwn::Owned)
+        .collect();
+    if !owned_attn.iter().any(|&ok| ok) {
+        return owned_attn;
+    }
     let mut drop = vec![false; g.nodes.len()];
     let mut dropped = false;
     for (ri, r) in g.regions.iter().enumerate() {
@@ -302,9 +336,9 @@ fn unshard_attn(g: &mut Graph) -> Vec<bool> {
         }
     }
     if dropped {
-        compact(g, &drop, &mut eligible);
+        compact(g, &drop, &mut owned_attn);
     }
-    eligible
+    owned_attn
 }
 
 /// Whether a region's ops split their rows among ranks.
@@ -328,7 +362,7 @@ fn enter_regions(g: &mut Graph, at: usize, wire: Option<DType>, owned_attn: &[bo
     let Some(from) = found else {
         return false;
     };
-    let (whole, new) = gathered(g, from, at, at, wire);
+    let (whole, new) = gathered(g, from, at, at, at as u32, wire);
     let first = at + usize::from(new);
     for ri in 0..g.regions.len() {
         if g.regions[ri].start.0 as usize != first || !splits(ri, &g.regions[ri], owned_attn) {
@@ -470,7 +504,7 @@ fn own_rows_with(g: &Graph, attn: bool) -> Result<Graph, VerifyError> {
                 retyped.expect_err("non-float owned needs owned arg"),
             ));
         };
-        let (whole, new) = gathered(&mut out, from, at, at, wire);
+        let (whole, new) = gathered(&mut out, from, at, at, at as u32, wire);
         let reader = at + usize::from(new);
         let args = &mut out.nodes[reader].args;
         args.iter_mut()
@@ -483,8 +517,21 @@ fn own_rows_with(g: &Graph, attn: bool) -> Result<Graph, VerifyError> {
             if !owned(&out, from) {
                 continue;
             }
+            let calib = matches!(out.entries[e].outputs[o].role, Role::Calib(_));
+            let at = if calib {
+                from.0 as usize + 1
+            } else {
+                out.regions
+                    .iter()
+                    .filter(|r| r.start <= from && from < r.end)
+                    .map(|r| r.end.0 as usize)
+                    .max()
+                    .unwrap_or(from.0 as usize + 1)
+            };
+            // Calib outputs are exempt from region leak checks.
+            let use_at = if calib { 0 } else { u32::MAX };
             let all = out.nodes.len();
-            let (whole, new) = gathered(&mut out, from, from.0 as usize + 1, all, wire);
+            let (whole, new) = gathered(&mut out, from, at, all, use_at, wire);
             if new {
                 retype_node(&mut out, whole.0 as usize).map_err(|e| failed(whole.0 as usize, e))?;
             }

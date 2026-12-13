@@ -16,6 +16,8 @@ use tessera_lower::{
 
 pub(crate) const SRC: &str = include_str!("bf16_n256.cu");
 const SMEM_BYTES: usize = 73_728;
+const SMEM_2STAGE_BF16: usize = 49_152;
+const SMEM_2STAGE_MX8: usize = 53_248;
 pub(crate) const MIN_ROWS: usize = 256;
 pub(crate) const MIN_N: usize = 144;
 pub(crate) const MAX_N_TILE: usize = 256;
@@ -37,10 +39,14 @@ tessera_registry::knob_table! {
     kernel "cuda_mm_bf16_n256" as Bf16N256Tune;
     evict, knob 0..=1, unset;
     min_rows = MIN_ROWS, knob 16..=4096;
+    bf16_max_rows = MAX_M, knob 256..=4_294_967_167;
+    bf16_max_rows = 6144, chip "sm_121";
     min_n = MIN_N, knob 16..=256;
     max_n_tile = MAX_N_TILE, knob 16..=256;
     target_groups = TARGET_GROUPS, knob 1..=1024;
     red_min_blocks, knob 1..=6, unset;
+    stages = 3, knob 2..=3;
+    stages = 2, chip "sm_121";
 }
 
 struct Bf16N256Site {
@@ -49,6 +55,7 @@ struct Bf16N256Site {
     ks: usize,
     evict: Option<u32>,
     red_blk: Option<u32>,
+    stages: u32,
 }
 
 impl MmDims for Bf16N256Site {
@@ -115,7 +122,11 @@ pub(crate) fn check_bounds(
     emits = x_accepts(self.y_bf16, form),
     needs = Needs {
         fp16_tile: true,
-        dynamic_shared: SMEM_BYTES,
+        dynamic_shared: if self.stages == 2 {
+            if self.form.name() == "mxint8" { SMEM_2STAGE_MX8 } else { SMEM_2STAGE_BF16 }
+        } else {
+            SMEM_BYTES
+        },
         ..needs(Backend::Cuda, 0, 512)
     },
     order = Order::PerConfig,
@@ -129,7 +140,10 @@ pub(crate) fn check_bounds(
                 _ => "cuda_bf16_n256_epi",
             }
         },
-        io_defs(self.evict.map(|v| ("CBF_EVICT", v as usize)), self.x_bf16, self.y_bf16, self.o_bf16).into_iter().chain(mx8_code(self.form)),
+        io_defs(self.evict.map(|v| ("CBF_EVICT", v as usize)), self.x_bf16, self.y_bf16, self.o_bf16)
+            .into_iter()
+            .chain((self.stages != 3).then_some(("CBF_STAGES", self.stages as usize)))
+            .chain(mx8_code(self.form)),
     ),
     launches = bf_launches,
     shape = Shape::grid((self.ks, self.m.div_ceil(128)), 512),
@@ -143,6 +157,7 @@ pub(crate) fn check_bounds(
         [self.x_bf16, self.y_bf16, self.o_bf16],
         self.form.name(),
         self.evict,
+        self.stages,
     )),
     unproven,
 )]
@@ -157,6 +172,7 @@ struct CudaBf16N256 {
     o_bf16: bool,
     form: &'static dyn Stored,
     evict: Option<u32>,
+    stages: u32,
 }
 
 fn bf_accepts(k: &CudaBf16N256, input: usize, form: &dyn Stored) -> bool {
@@ -210,6 +226,9 @@ fn pick_site_for<const TARGET: usize>(tree: &Tree, mat: T) -> Option<Bf16N256Sit
         chip: &tree.chip,
     };
     let tune = Bf16N256Tune::at(&tree.knobs, target);
+    if b.x_bf16 && b.n == MAX_N_TILE && b.m > tune.bf16_max_rows() {
+        return None;
+    }
     let base_ks = pick_sk(b.m, b.n, b.k, tune.target_groups());
     let ks = if TARGET == 0 {
         base_ks
@@ -230,12 +249,14 @@ fn pick_site_for<const TARGET: usize>(tree: &Tree, mat: T) -> Option<Bf16N256Sit
     let red_blk = (ks > 1)
         .then(|| tune.red_min_blocks().map(|v| v as u32))
         .flatten();
+    let stages = tune.stages() as u32;
     Some(Bf16N256Site {
         mat,
         b,
         ks,
         evict,
         red_blk,
+        stages,
     })
 }
 
@@ -256,6 +277,7 @@ fn propose_for<const TARGET: usize>(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         o_bf16: !sk && epi.o_bf16,
         form: b.form,
         evict: site.evict,
+        stages: site.stages,
     };
     if sk {
         return Some(vec![

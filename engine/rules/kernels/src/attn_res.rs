@@ -37,6 +37,7 @@ tessera_lower::kernel_base! {
         // The bound of the three-query entry alone.
         min_groups_n3: AR_MIN_GROUPS_N3 = 0, knob 1..=32, unset;
         min_groups_n3 = 3, chip "sm_100";
+        min_groups_n3 = 3, rows 1..=64, chip "sm_121";
     }
 }
 

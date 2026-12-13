@@ -300,3 +300,50 @@ fn zero_gaps_keeps_loads() {
     want[256..].fill(0);
     assert_eq!(held.bytes(Slot::floats(0, 128)).unwrap(), want);
 }
+
+#[test]
+fn sizer_scoped_thread() {
+    let off = crate::sizer::Scopes::current();
+    assert!(
+        !std::thread::spawn(move || off.run(crate::sizer::counting))
+            .join()
+            .unwrap()
+    );
+    let _g = crate::sizer::sizing();
+    let on = crate::sizer::Scopes::current();
+    assert!(
+        std::thread::spawn(move || on.run(crate::sizer::counting))
+            .join()
+            .unwrap()
+    );
+}
+
+#[test]
+fn passive_sizing_io() {
+    let slot = tessera_lower::Slot::floats(1, 4);
+    let plan = Plan {
+        inputs: vec![slot],
+        buffers: vec![16, 16],
+        ..Plan::default()
+    };
+    let _g = crate::sizer::sizing();
+    let mut run = crate::sizer::Sizer::open(&plan, &tessera_engine_settings::Settings::default())
+        .expect("sizing runner");
+    assert!(run.upload_weight(0, slot, &[0u8; 16]).is_ok());
+    assert!(
+        run.upload_held_weight(0, None, slot, 16, &[0u8; 16])
+            .is_ok()
+    );
+    assert!(run.load_packed(0, &[0u8; 16]).is_ok());
+    let input = tessera_lower::Tensor::f32(vec![4], vec![0.0; 4]);
+    assert!(matches!(
+        run.write(slot, input.view()),
+        Err(crate::Error::Sizing)
+    ));
+    assert!(matches!(
+        run.feed(&[input.view()]),
+        Err(crate::Error::Sizing)
+    ));
+    assert!(matches!(run.read(slot), Err(crate::Error::Sizing)));
+    assert!(matches!(run.ids(slot), Err(crate::Error::Sizing)));
+}

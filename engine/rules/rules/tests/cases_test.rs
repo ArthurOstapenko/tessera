@@ -14,12 +14,8 @@ fn cases_match() {
             "cuda_gdn_ab",
             "cuda_picked_bf16",
             "fast_mm_near",
-            "hc_mix",
-            "hc_post",
             "cuda_resid_gate_norm",
             "cuda_resid_gate_small",
-            "resid_gate",
-            "rms_gather_mix",
         ],
     );
 }

@@ -37,25 +37,26 @@ pub const INPUT_SIDE: u32 = 2;
 /// Channels one entry holds on its sharded side.
 const ENTRY: usize = 128;
 
-/// `K2 / 2`-bit trellis codes. Rotated files append `suh`, `svh`.
-pub struct Trellis<const K2: u32> {
+/// `K4 / 4`-bit trellis codes. Rotated files append `suh`, `svh`.
+pub struct Trellis<const K4: u32> {
     pub name: &'static str,
     pub rotated: bool,
     pub codebook: Codebook,
 }
 
 /// Expands `$each` over all codebooks.
-// Row: variant, name, suffix, state bits, pairs, weight function.
+// Row: variant, name, suffix, state bits, group, weight function.
 #[macro_export]
 macro_rules! codebooks {
     ($each:ident) => {
         $each! {
-            (Mcg, "mcg", "", 16, false, mcg),
-            (Mul1, "mul1", ".mul1", 16, false, mul1),
-            (Pmcgx, "pmcgx", ".pmcgx", 20, true, pmcgx),
-            (Pmul1xF16, "pmul1x-f16", ".pmul1x-f16", 20, true, pmul1x_f16),
-            (Pmul1x, "pmul1x", ".pmul1x", 20, true, pmul1x),
-            (Mul1F16, "mul1-f16", ".mul1-f16", 16, false, mul1_f16),
+            (Mcg, "mcg", "", 16, 1, mcg),
+            (Mul1, "mul1", ".mul1", 16, 1, mul1),
+            (Pmcgx, "pmcgx", ".pmcgx", 20, 2, pmcgx),
+            (Pmul1xF16, "pmul1x-f16", ".pmul1x-f16", 20, 2, pmul1x_f16),
+            (Pmul1x, "pmul1x", ".pmul1x", 20, 2, pmul1x),
+            (Mul1F16, "mul1-f16", ".mul1-f16", 16, 1, mul1_f16),
+            (Q7x, "q7x", ".q7x", 20, 4, q7x),
         }
     };
 }
@@ -124,6 +125,18 @@ macro_rules! trellis_fns {
                 round_e4m3(round_f16((1024 + sum) as f32 * MUL1_SCALE + MUL1_OFFSET))
             }
 
+            /// Weight `lane` of a q7x quad.
+            "trellis_q7x"
+            fn q7x(state: u32, lane: u32) -> f32 {
+                let x = ((state & 0xF_FFFF) << 12) as u64;
+                let m = if lane >= 2 { PMUL1X_2 } else { PMUL1X_1 };
+                let w = ((x * m as u64) >> 32) as u32;
+                let b = if (lane & 1) != 0 { (w >> 8) & 0x3F } else { w & 0x3F };
+                let s = (b & 0x09) + ((b >> 1) & 0x09) + ((b >> 2) & 0x09);
+                let c = (s + (s >> 3)) & 0x07;
+                c as f32 - 3.0
+            }
+
             /// Stream position of tile element `(r, c)`.
             "trellis_slot"
             fn slot(r: u32, c: u32) -> u32 {
@@ -131,16 +144,10 @@ macro_rules! trellis_fns {
             }
 
             /// The first bit of code `j`'s state, wrapping.
-            "trellis_start_k2{K2}_s{bits}_p{pairs}"
-            fn start<const K2: u32>(#[build] bits: u32, #[build] pairs: bool, j: u32) -> u32 {
-                if pairs {
-                    // A pair's state ends at bit K2*(p+1).
-                    (K2 * (j / 2 + 1) + 128 * K2 - bits) % (128 * K2)
-                } else {
-                    // A state spans `bits / K` codes, rounded up.
-                    ((j + (256 - (bits - 1) / (K2 / 2))) % 256) * (K2 / 2)
-                        + (((bits - 1) / (K2 / 2) + 1) * (K2 / 2) - bits)
-                }
+            "trellis_start_k4{K4}_s{bits}_g{group}"
+            fn start<const K4: u32>(#[build] bits: u32, #[build] group: u32, j: u32) -> u32 {
+                let step = K4 * group / 4;
+                (step * (j / group + 1) + 64 * K4 - bits) % (64 * K4)
             }
 
             /// The tile of `T[row][col]` within one matrix.
@@ -164,10 +171,13 @@ macro_rules! trellis_fns {
 crate::trellis_fns!(host_fns);
 
 mod parse;
-pub use parse::{MUL1_F16_BOOK, parse_form, parse_form_half, parse_mix_form, parse_mix_half};
+pub use parse::{
+    MUL1_F16_BOOK, Q7X_BOOK, parse_form, parse_form_cuda, parse_form_half, parse_mix_form,
+    parse_mix_half,
+};
 
 macro_rules! define_codebook {
-    ($(($book:ident, $name:literal, $suffix:literal, $bits:literal, $pairs:literal,
+    ($(($book:ident, $name:literal, $suffix:literal, $bits:literal, $group:literal,
         $weight:ident),)*) => {
         /// The hash from a trellis state to its weight.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,17 +211,17 @@ macro_rules! define_codebook {
                 }
             }
 
-            /// Whether a state holds two weights.
-            pub fn pairs(self) -> bool {
+            /// Weights one state holds: 1, 2, or 4.
+            pub fn group(self) -> u32 {
                 match self {
-                    $(Codebook::$book => $pairs,)*
+                    $(Codebook::$book => $group,)*
                 }
             }
 
-            /// Weight `odd` of a state's pair, or its only weight.
-            pub fn weight(self, state: u32, odd: bool) -> f32 {
+            /// Weight `sub` of a state's group.
+            pub fn weight_at(self, state: u32, sub: u32) -> f32 {
                 match self {
-                    $(Codebook::$book => $weight(state, u32::from(odd)),)*
+                    $(Codebook::$book => $weight(state, sub),)*
                 }
             }
         }
@@ -277,10 +287,10 @@ fn position(r: usize, c: usize) -> usize {
 }
 
 /// 32 stream bits of a tile from bit `s`.
-fn window(k2: u32, tile: &[u8], s: u32) -> u32 {
+fn window(k4: u32, tile: &[u8], s: u32) -> u32 {
     // Little-endian words hold 32 stream bits, high first.
     let word = |q: u32| {
-        let at = 4 * (q % (4 * k2)) as usize;
+        let at = 4 * (q % (2 * k4)) as usize;
         u64::from(u32::from_le_bytes(
             tile[at..at + 4].try_into().expect("4 bytes"),
         ))
@@ -289,7 +299,7 @@ fn window(k2: u32, tile: &[u8], s: u32) -> u32 {
     (((word(q) << 32 | word(q + 1)) << sh) >> 32) as u32
 }
 
-impl<const K2: u32> Trellis<K2> {
+impl<const K4: u32> Trellis<K4> {
     pub const fn named(name: &'static str, codebook: Codebook) -> Self {
         Self {
             name,
@@ -310,7 +320,7 @@ impl<const K2: u32> Trellis<K2> {
     /// A rotated matrix's codes, then its `suh` and `svh`.
     fn parts(bytes: &[u8]) -> (&[u8], Vec<f32>, Vec<f32>) {
         let shape = Shape::read(bytes);
-        let end = HEAD + shape.inp * shape.out * K2 as usize / 16;
+        let end = HEAD + shape.inp * shape.out * K4 as usize / 32;
         let (suh, svh) = bytes[end..].split_at(2 * shape.inp);
         (
             &bytes[..end],
@@ -320,7 +330,7 @@ impl<const K2: u32> Trellis<K2> {
     }
 
     /// The size of one tile of 256 codes, in bytes.
-    const TILE: usize = 16 * K2 as usize;
+    const TILE: usize = 8 * K4 as usize;
 
     /// Element `index` of a `[out][in]` matrix in `bytes`.
     fn decode(&self, bytes: &[u8], index: usize) -> f32 {
@@ -328,18 +338,18 @@ impl<const K2: u32> Trellis<K2> {
         let (col, row) = (index / shape.inp, index % shape.inp);
         let at = HEAD + shape.tile(row, col) * Self::TILE;
         let j = position(row % 16, col % 16) as u32;
-        code::<K2>(self.codebook, &bytes[at..at + Self::TILE], j)
+        code::<K4>(self.codebook, &bytes[at..at + Self::TILE], j)
     }
 }
 
 /// Code `j` of a tile, as its weight.
-fn code<const K2: u32>(book: Codebook, tile: &[u8], j: u32) -> f32 {
-    let (bits, pairs) = (book.state_bits(), book.pairs());
-    let state = window(K2, tile, start::<K2>(bits, pairs, j)) >> (32 - bits);
-    book.weight(state, pairs && j % 2 == 1)
+fn code<const K4: u32>(book: Codebook, tile: &[u8], j: u32) -> f32 {
+    let (bits, group) = (book.state_bits(), book.group());
+    let state = window(K4, tile, start::<K4>(bits, group, j)) >> (32 - bits);
+    book.weight_at(state, if group > 1 { j % group } else { 0 })
 }
 
-/// `n` elements. `place` gives tile start and half-bits.
+/// `n` elements. `place` gives tile start and quarter-bits.
 fn decode_tiles(
     book: Codebook,
     bytes: &[u8],
@@ -347,12 +357,13 @@ fn decode_tiles(
     place: impl Fn(usize, usize) -> (usize, usize) + Sync,
 ) -> Vec<f32> {
     let mut t = vec![0.0; n];
+    let group = book.group() as usize;
     // Sixteen outputs a piece: one column of tiles.
     spread(&mut t, 16 * inp, |c16, piece| {
         for r16 in 0..inp / 16 {
-            let (at, k2) = place(16 * r16, 16 * c16);
-            let tile = &bytes[at..at + 16 * k2];
-            let w = stream(k2, book.pairs(), tile, |s, odd| book.weight(s, odd));
+            let (at, k4) = place(16 * r16, 16 * c16);
+            let tile = &bytes[at..at + 8 * k4];
+            let w = stream(k4, group, tile, |s, sub| book.weight_at(s, sub));
             for c in 0..16 {
                 for r in 0..16 {
                     piece[c * inp + 16 * r16 + r] = w[position(r, c)];
@@ -410,12 +421,12 @@ fn runs(out: &mut Vec<u8>, bytes: &[u8], base: usize, tile: usize, [n, per, at, 
 }
 
 /// A tile's 256 weights in stream order.
-fn stream(k2: usize, pairs: bool, tile: &[u8], weight: impl Fn(u32, bool) -> f32) -> [f32; 256] {
+fn stream(k4: usize, group: usize, tile: &[u8], weight: impl Fn(u32, u32) -> f32) -> [f32; 256] {
     // Little-endian words hold 32 stream bits, high first.
     let word = |w: usize| u32::from_le_bytes(tile[4 * w..4 * w + 4].try_into().expect("4 bytes"));
-    let step = if pairs { k2 } else { k2 / 2 };
+    let step = k4 * group / 4;
     // The ring wraps: its last bits lead the first state.
-    let mut bits = u64::from(word(4 * k2 - 1));
+    let mut bits = u64::from(word(2 * k4 - 1));
     let (mut held, mut next, mut n) = (0, 0, 0);
     let mut out = [0.0; 256];
     while n < 256 {
@@ -425,13 +436,116 @@ fn stream(k2: usize, pairs: bool, tile: &[u8], weight: impl Fn(u32, bool) -> f32
         }
         held -= step;
         let state = (bits >> held) as u32;
-        out[n] = weight(state, false);
-        if pairs {
-            out[n + 1] = weight(state, true);
+        for sub in 0..group {
+            out[n + sub] = weight(state, sub as u32);
         }
-        n += 1 + usize::from(pairs);
+        n += group;
     }
     out
+}
+
+fn row_bytes_quarter(k4: u32, codebook: Codebook, width: usize) -> Option<usize> {
+    form_for_quarter(k4, codebook)?;
+    if width == 0 || !width.is_multiple_of(256) {
+        return None;
+    }
+    Some(width / 256 * (8 * k4 as usize))
+}
+
+/// Encoded bytes per row for a row-trellis matrix.
+pub fn row_bytes(k: u32, codebook: Codebook, width: usize) -> Option<usize> {
+    row_bytes_quarter(k.checked_mul(4)?, codebook, width)
+}
+
+fn decode_one(
+    k4: usize,
+    group: usize,
+    codes: &[u8],
+    suh: &[f32],
+    svh: f32,
+    weight: impl Fn(u32, u32) -> f32,
+    dst: &mut [f32],
+) {
+    let tile = 8 * k4;
+    for (t, part) in dst.chunks_mut(256).enumerate() {
+        part.copy_from_slice(&stream(
+            k4,
+            group,
+            &codes[t * tile..(t + 1) * tile],
+            &weight,
+        ));
+    }
+    for block in 0..dst.len() / ENTRY {
+        hadamard(dst, ENTRY * block, 1);
+    }
+    for (o, s) in dst.iter_mut().zip(suh) {
+        *o *= *s * svh;
+    }
+}
+
+/// Decodes one row-trellis row into `dst`.
+pub fn decode_row(
+    k: u32,
+    codebook: Codebook,
+    codes: &[u8],
+    suh: &[f32],
+    svh: f32,
+    dst: &mut [f32],
+) -> Option<()> {
+    let k4 = k.checked_mul(4)?;
+    let bytes = row_bytes_quarter(k4, codebook, suh.len())?;
+    if codes.len() != bytes || dst.len() != suh.len() {
+        return None;
+    }
+    decode_one(
+        k4 as usize,
+        codebook.group() as usize,
+        codes,
+        suh,
+        svh,
+        |s, sub| codebook.weight_at(s, sub),
+        dst,
+    );
+    Some(())
+}
+
+/// Row trellis rows `suh[c] (H v_r)[c] svh[r]`, quarter-bit width `k4`.
+pub fn rows_quarter<T: Clone + Send>(
+    k4: u32,
+    codebook: Codebook,
+    codes: &[u8],
+    [suh, svh]: [&[f32]; 2],
+    each: impl Fn(&f32) -> T + Sync,
+) -> Option<Vec<T>> {
+    let width = suh.len();
+    let bytes = row_bytes_quarter(k4, codebook, width)?;
+    if codes.len() != svh.len() * bytes {
+        return None;
+    }
+    let (k4, group) = (k4 as usize, codebook.group() as usize);
+    // Every state's weights, so a value is one lookup.
+    let mask = (1u32 << codebook.state_bits()) - 1;
+    let all = |s: u32| {
+        [0, 1, 2, 3].map(|sub| {
+            if (sub as usize) < group {
+                codebook.weight_at(s, sub)
+            } else {
+                0.0
+            }
+        })
+    };
+    let table: Vec<[f32; 4]> = (0..=mask).map(all).collect();
+    let weight = |s: u32, sub: u32| table[(s & mask) as usize][sub as usize];
+    let mut out = vec![each(&0.0); width * svh.len()];
+    spread(&mut out, width, |r, row| {
+        let mut values = vec![0.0; width];
+        let row_codes = &codes[r * bytes..(r + 1) * bytes];
+        decode_one(k4, group, row_codes, suh, svh[r], weight, &mut values);
+        for (o, v) in row.iter_mut().zip(values) {
+            *o = each(&v);
+        }
+    });
+    Some(out)
 }
 
 /// Row trellis rows `suh[c] (H v_r)[c] svh[r]`, through `each`.
@@ -439,38 +553,10 @@ pub fn rows<T: Clone + Send>(
     k: u32,
     codebook: Codebook,
     codes: &[u8],
-    [suh, svh]: [&[f32]; 2],
+    scales: [&[f32]; 2],
     each: impl Fn(&f32) -> T + Sync,
 ) -> Option<Vec<T>> {
-    // None for a width or codebook this engine lacks.
-    form_for(k, codebook)?;
-    let (k2, width) = (2 * k as usize, suh.len());
-    let (tile, pairs) = (16 * k2, codebook.pairs());
-    let bytes = width / 256 * tile;
-    // Each row must hold whole tiles, else None.
-    if !width.is_multiple_of(256) || codes.len() != svh.len() * bytes {
-        return None;
-    }
-    // Every state's weights, so a value is one lookup.
-    let mask = (1u32 << codebook.state_bits()) - 1;
-    let both = |s: u32| [false, true].map(|odd| codebook.weight(s, odd));
-    let table: Vec<[f32; 2]> = (0..=mask).map(both).collect();
-    let weight = |s: u32, odd: bool| table[(s & mask) as usize][usize::from(odd)];
-    let mut out = vec![each(&0.0); width * svh.len()];
-    spread(&mut out, width, |r, row| {
-        let mut values = vec![0.0; width];
-        let codes = &codes[r * bytes..(r + 1) * bytes];
-        for (t, part) in values.chunks_mut(256).enumerate() {
-            part.copy_from_slice(&stream(k2, pairs, &codes[t * tile..(t + 1) * tile], weight));
-        }
-        for block in 0..width / ENTRY {
-            hadamard(&mut values, ENTRY * block, 1);
-        }
-        for ((o, v), s) in row.iter_mut().zip(values).zip(suh) {
-            *o = each(&(v * s * svh[r]));
-        }
-    });
-    Some(out)
+    rows_quarter(k.checked_mul(4)?, codebook, codes, scales, each)
 }
 
 /// Runs `work` on each `size` piece, over all cores.
@@ -529,27 +615,27 @@ macro_rules! coded_form {
     };
 }
 
-impl<const K2: u32> Form for Trellis<K2> {
+impl<const K4: u32> Form for Trellis<K4> {
     coded_form!();
     fn bytes(&self, elements: usize) -> usize {
-        HEAD + elements * K2 as usize / 16
+        HEAD + elements * K4 as usize / 32
     }
     fn offset(&self, index: usize) -> usize {
         if index == 0 {
             0
         } else {
-            HEAD + index * K2 as usize / 16
+            HEAD + index * K4 as usize / 32
         }
     }
     fn elements(&self, offset: usize) -> usize {
         if offset == 0 {
             0
         } else {
-            (offset - HEAD) * 16 / K2 as usize
+            (offset - HEAD) * 32 / K4 as usize
         }
     }
     fn element_bytes(&self) -> f64 {
-        f64::from(K2) / 16.0
+        f64::from(K4) / 32.0
     }
     /// A rotated element needs the whole matrix decoded.
     fn unpack(&self, bytes: &[u8], index: usize) -> f32 {
@@ -566,7 +652,7 @@ impl<const K2: u32> Form for Trellis<K2> {
         } else {
             self.elements(bytes.len())
         };
-        let place = |row, col| (HEAD + shape.tile(row, col) * Self::TILE, K2 as usize);
+        let place = |row, col| (HEAD + shape.tile(row, col) * Self::TILE, K4 as usize);
         let t = decode_tiles(self.codebook, bytes, [shape.inp, n], place);
         if !self.rotated {
             return t;
@@ -594,7 +680,7 @@ impl<const K2: u32> Form for Trellis<K2> {
             return None;
         }
         let shape = Shape::read(bytes);
-        let matrix = shape.inp * shape.out * K2 as usize / 16;
+        let matrix = shape.inp * shape.out * K4 as usize / 32;
         if (outer, inner) == (1, shape.inp * shape.out) {
             let at = HEAD + first * matrix;
             let set = &bytes[at..at + count * matrix];
@@ -642,65 +728,76 @@ pub fn alloc_packed(inp: usize, out: usize, side: u32, body: usize) -> Vec<u8> {
     bytes
 }
 
-/// All trellis forms: half-bits `k2 = 2K`, tag, `form_kind`.
+/// All trellis forms: quarter-bits `k4 = 4K`, tag, `form_kind`.
 #[macro_export]
 macro_rules! trellis_forms {
     ($each:ident) => {
         $each! {
-            (Mcg, "", 4, "2", TRELLIS_K2, TRELLIS_K2_ROT, 8),
-            (Mcg, "", 6, "3", TRELLIS_K3, TRELLIS_K3_ROT, 9),
-            (Mcg, "", 8, "4", TRELLIS_K4, TRELLIS_K4_ROT, 10),
-            (Mul1, "_mul1", 4, "2", TRELLIS_K2_MUL1, TRELLIS_K2_MUL1_ROT, 11),
-            (Mul1, "_mul1", 6, "3", TRELLIS_K3_MUL1, TRELLIS_K3_MUL1_ROT, 12),
-            (Mul1, "_mul1", 8, "4", TRELLIS_K4_MUL1, TRELLIS_K4_MUL1_ROT, 13),
-            (Pmcgx, "_pmcgx", 4, "2", TRELLIS_K2_PMCGX, TRELLIS_K2_PMCGX_ROT, 14),
-            (Pmcgx, "_pmcgx", 6, "3", TRELLIS_K3_PMCGX, TRELLIS_K3_PMCGX_ROT, 15),
-            (Pmcgx, "_pmcgx", 8, "4", TRELLIS_K4_PMCGX, TRELLIS_K4_PMCGX_ROT, 16),
-            (Pmul1xF16, "_pmul1x_f16", 4, "2", TRELLIS_K2_PMUL1X_F16, TRELLIS_K2_PMUL1X_F16_ROT, 23),
-            (Pmul1xF16, "_pmul1x_f16", 6, "3", TRELLIS_K3_PMUL1X_F16, TRELLIS_K3_PMUL1X_F16_ROT, 24),
-            (Pmul1xF16, "_pmul1x_f16", 8, "4", TRELLIS_K4_PMUL1X_F16, TRELLIS_K4_PMUL1X_F16_ROT, 25),
-            (Pmcgx, "_pmcgx", 3, "1p5", TRELLIS_K1P5_PMCGX, TRELLIS_K1P5_PMCGX_ROT, 27),
-            (Pmcgx, "_pmcgx", 5, "2p5", TRELLIS_K2P5_PMCGX, TRELLIS_K2P5_PMCGX_ROT, 28),
-            (Pmul1xF16, "_pmul1x_f16", 3, "1p5", TRELLIS_K1P5_PMUL1X_F16, TRELLIS_K1P5_PMUL1X_F16_ROT, 29),
-            (Pmul1xF16, "_pmul1x_f16", 5, "2p5", TRELLIS_K2P5_PMUL1X_F16, TRELLIS_K2P5_PMUL1X_F16_ROT, 30),
-            (Pmul1x, "_pmul1x", 4, "2", TRELLIS_K2_PMUL1X, TRELLIS_K2_PMUL1X_ROT, 33),
-            (Pmul1x, "_pmul1x", 6, "3", TRELLIS_K3_PMUL1X, TRELLIS_K3_PMUL1X_ROT, 34),
-            (Pmul1x, "_pmul1x", 8, "4", TRELLIS_K4_PMUL1X, TRELLIS_K4_PMUL1X_ROT, 35),
-            (Pmul1x, "_pmul1x", 3, "1p5", TRELLIS_K1P5_PMUL1X, TRELLIS_K1P5_PMUL1X_ROT, 36),
-            (Pmul1x, "_pmul1x", 5, "2p5", TRELLIS_K2P5_PMUL1X, TRELLIS_K2P5_PMUL1X_ROT, 37),
-            (Mul1F16, "_mul1_f16", 4, "2", TRELLIS_K2_MUL1_F16, TRELLIS_K2_MUL1_F16_ROT, 43),
-            (Mul1F16, "_mul1_f16", 6, "3", TRELLIS_K3_MUL1_F16, TRELLIS_K3_MUL1_F16_ROT, 44),
-            (Mul1F16, "_mul1_f16", 8, "4", TRELLIS_K4_MUL1_F16, TRELLIS_K4_MUL1_F16_ROT, 45),
-            (Mul1F16, "_mul1_f16", 10, "5", TRELLIS_K5_MUL1_F16, TRELLIS_K5_MUL1_F16_ROT, 46),
-            (Mul1F16, "_mul1_f16", 12, "6", TRELLIS_K6_MUL1_F16, TRELLIS_K6_MUL1_F16_ROT, 47),
-            (Pmul1xF16, "_pmul1x_f16", 9, "4p5", TRELLIS_K4P5_PMUL1X_F16, TRELLIS_K4P5_PMUL1X_F16_ROT, 52),
+            (Mcg, "", 8, "2", TRELLIS_K2, TRELLIS_K2_ROT, 8),
+            (Mcg, "", 12, "3", TRELLIS_K3, TRELLIS_K3_ROT, 9),
+            (Mcg, "", 16, "4", TRELLIS_K4, TRELLIS_K4_ROT, 10),
+            (Mul1, "_mul1", 8, "2", TRELLIS_K2_MUL1, TRELLIS_K2_MUL1_ROT, 11),
+            (Mul1, "_mul1", 12, "3", TRELLIS_K3_MUL1, TRELLIS_K3_MUL1_ROT, 12),
+            (Mul1, "_mul1", 16, "4", TRELLIS_K4_MUL1, TRELLIS_K4_MUL1_ROT, 13),
+            (Pmcgx, "_pmcgx", 8, "2", TRELLIS_K2_PMCGX, TRELLIS_K2_PMCGX_ROT, 14),
+            (Pmcgx, "_pmcgx", 12, "3", TRELLIS_K3_PMCGX, TRELLIS_K3_PMCGX_ROT, 15),
+            (Pmcgx, "_pmcgx", 16, "4", TRELLIS_K4_PMCGX, TRELLIS_K4_PMCGX_ROT, 16),
+            (Pmul1xF16, "_pmul1x_f16", 8, "2", TRELLIS_K2_PMUL1X_F16, TRELLIS_K2_PMUL1X_F16_ROT, 23),
+            (Pmul1xF16, "_pmul1x_f16", 12, "3", TRELLIS_K3_PMUL1X_F16, TRELLIS_K3_PMUL1X_F16_ROT, 24),
+            (Pmul1xF16, "_pmul1x_f16", 16, "4", TRELLIS_K4_PMUL1X_F16, TRELLIS_K4_PMUL1X_F16_ROT, 25),
+            (Pmcgx, "_pmcgx", 6, "1p5", TRELLIS_K1P5_PMCGX, TRELLIS_K1P5_PMCGX_ROT, 27),
+            (Pmcgx, "_pmcgx", 10, "2p5", TRELLIS_K2P5_PMCGX, TRELLIS_K2P5_PMCGX_ROT, 28),
+            (Pmul1xF16, "_pmul1x_f16", 6, "1p5", TRELLIS_K1P5_PMUL1X_F16, TRELLIS_K1P5_PMUL1X_F16_ROT, 29),
+            (Pmul1xF16, "_pmul1x_f16", 10, "2p5", TRELLIS_K2P5_PMUL1X_F16, TRELLIS_K2P5_PMUL1X_F16_ROT, 30),
+            (Pmul1x, "_pmul1x", 8, "2", TRELLIS_K2_PMUL1X, TRELLIS_K2_PMUL1X_ROT, 33),
+            (Pmul1x, "_pmul1x", 12, "3", TRELLIS_K3_PMUL1X, TRELLIS_K3_PMUL1X_ROT, 34),
+            (Pmul1x, "_pmul1x", 16, "4", TRELLIS_K4_PMUL1X, TRELLIS_K4_PMUL1X_ROT, 35),
+            (Pmul1x, "_pmul1x", 6, "1p5", TRELLIS_K1P5_PMUL1X, TRELLIS_K1P5_PMUL1X_ROT, 36),
+            (Pmul1x, "_pmul1x", 10, "2p5", TRELLIS_K2P5_PMUL1X, TRELLIS_K2P5_PMUL1X_ROT, 37),
+            (Mul1F16, "_mul1_f16", 8, "2", TRELLIS_K2_MUL1_F16, TRELLIS_K2_MUL1_F16_ROT, 43),
+            (Mul1F16, "_mul1_f16", 12, "3", TRELLIS_K3_MUL1_F16, TRELLIS_K3_MUL1_F16_ROT, 44),
+            (Mul1F16, "_mul1_f16", 16, "4", TRELLIS_K4_MUL1_F16, TRELLIS_K4_MUL1_F16_ROT, 45),
+            (Mul1F16, "_mul1_f16", 20, "5", TRELLIS_K5_MUL1_F16, TRELLIS_K5_MUL1_F16_ROT, 46),
+            (Mul1F16, "_mul1_f16", 24, "6", TRELLIS_K6_MUL1_F16, TRELLIS_K6_MUL1_F16_ROT, 47),
+            (Pmul1xF16, "_pmul1x_f16", 18, "4p5", TRELLIS_K4P5_PMUL1X_F16, TRELLIS_K4P5_PMUL1X_F16_ROT, 52),
+            (Q7x, "_q7x", 3, "0p75", TRELLIS_K0P75_Q7X, TRELLIS_K0P75_Q7X_ROT, 54),
+            (Q7x, "_q7x", 4, "1", TRELLIS_K1_Q7X, TRELLIS_K1_Q7X_ROT, 55),
+            (Q7x, "_q7x", 5, "1p25", TRELLIS_K1P25_Q7X, TRELLIS_K1P25_Q7X_ROT, 56),
         }
     };
 }
 
 macro_rules! lookup_trellis {
-    ($(($book:ident, $suffix:literal, $k2:literal, $kname:literal, $plain:ident, $turned:ident, $kind:literal),)*) => {
-        /// The form for half-bit width `k2` in `codebook`.
-        pub fn form_for_half(k2: u32, codebook: Codebook) -> Option<&'static dyn Form> {
-            match (k2, codebook) {
-                $(($k2, Codebook::$book) => Some(&$plain),)*
+    ($(($book:ident, $suffix:literal, $k4:literal, $kname:literal, $plain:ident, $turned:ident, $kind:literal),)*) => {
+        /// The form for quarter-bit width `k4` in `codebook`.
+        pub fn form_for_quarter(k4: u32, codebook: Codebook) -> Option<&'static dyn Form> {
+            match (k4, codebook) {
+                $(($k4, Codebook::$book) => Some(&$plain),)*
                 _ => None,
             }
+        }
+        /// The rotated form for quarter-bit width `k4` in `codebook`.
+        pub fn turned_for_quarter(k4: u32, codebook: Codebook) -> Option<&'static dyn Form> {
+            match (k4, codebook) {
+                $(($k4, Codebook::$book) => Some(&$turned),)*
+                _ => None,
+            }
+        }
+        /// The form for half-bit width `k2` in `codebook`.
+        pub fn form_for_half(k2: u32, codebook: Codebook) -> Option<&'static dyn Form> {
+            form_for_quarter(k2.checked_mul(2)?, codebook)
         }
         /// The rotated form for half-bit width `k2` in `codebook`.
         pub fn turned_for_half(k2: u32, codebook: Codebook) -> Option<&'static dyn Form> {
-            match (k2, codebook) {
-                $(($k2, Codebook::$book) => Some(&$turned),)*
-                _ => None,
-            }
+            turned_for_quarter(k2.checked_mul(2)?, codebook)
         }
         /// The form for `k` bits a weight in `codebook`.
         pub fn form_for(k: u32, codebook: Codebook) -> Option<&'static dyn Form> {
-            form_for_half(k.checked_mul(2)?, codebook)
+            form_for_quarter(k.checked_mul(4)?, codebook)
         }
         /// The rotated form for `k` bits a weight in `codebook`.
         pub fn turned_for(k: u32, codebook: Codebook) -> Option<&'static dyn Form> {
-            turned_for_half(k.checked_mul(2)?, codebook)
+            turned_for_quarter(k.checked_mul(4)?, codebook)
         }
     };
 }
@@ -753,12 +850,12 @@ pub fn rotated(t: &[f32], inp: usize, out: usize, suh: &[f32], svh: &[f32]) -> V
 }
 
 macro_rules! define_trellis {
-    ($(($book:ident, $suffix:literal, $k2:literal, $kname:literal, $plain:ident, $turned:ident, $kind:literal),)*) => {$(
+    ($(($book:ident, $suffix:literal, $k4:literal, $kname:literal, $plain:ident, $turned:ident, $kind:literal),)*) => {$(
         #[doc = concat!("exlr8 at k", $kname, " bits a weight, ", stringify!($book), ".")]
-        pub const $plain: Trellis<$k2> =
+        pub const $plain: Trellis<$k4> =
             Trellis::named(concat!("trellis_k", $kname, $suffix), Codebook::$book);
         #[doc = concat!("exlr8 at k", $kname, " bits, ", stringify!($book), ", between rotations.")]
-        pub const $turned: Trellis<$k2> =
+        pub const $turned: Trellis<$k4> =
             Trellis::turned(concat!("trellis_k", $kname, $suffix, "_rot"), Codebook::$book);
         form!($plain);
         form!($turned);
@@ -771,3 +868,5 @@ mod mix;
 pub use mix::*;
 #[cfg(test)]
 mod mix_test;
+#[cfg(test)]
+mod q7x_test;

@@ -14,10 +14,10 @@ constexpr u32 DTR_TILE = 512u;
 #endif
 constexpr u32 DTR_STRIDE = 8u * DTR_TILE;
 
-template <u32 NT, u32 W = 2048u>
+template <u32 NT, u32 W = 2048u, bool SPLIT = false>
 union alignas(16) dtr_pre_smem {
     static constexpr bool HALF = (!DTR_MX8 && ((NT >= 8u && W > 2048u) || (NT == 16u && W == 2048u && __CUDA_ARCH__ >= 1200)));
-    static constexpr bool W_DIR = (DTR_MX8 && W >= 2048u && NT >= 8u);
+    static constexpr bool W_DIR = (DTR_MX8 && ((W > 2048u && NT >= 8u) || (W == 2048u && (NT >= 16u || SPLIT))));
     static constexpr u32 BS = (HALF || W_DIR) ? 2u : ((NT <= 4u || (NT <= 8u && W <= 2048u) || (DTR_MX8 && NT == 16u && W <= 1024u)) ? 2u : 1u);
     static constexpr u32 WS = (HALF || (DTR_MX8 && !W_DIR)) ? 2u : ((W_DIR || (NT == 16u && W > 2048u)) ? 1u : 2u);
     static constexpr u32 BW = NT * (HALF ? (DTR_TILE / 2u) : DTR_TILE), WW = W_DIR ? 4u : (HALF ? (W / 2u) : W);
@@ -121,4 +121,55 @@ static __device__ __forceinline__ void dtr_load_x(
     }
 }
 #endif
+
+// Streaming load of four epilogue-other elements.
+static __device__ __forceinline__ void dtr_load_o4_cs(const mma::o_t* p, float out[4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#if defined(O_BF16)
+    uint2 b2;
+    asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(b2.x), "=r"(b2.y) : "l"(p));
+    out[0] = __uint_as_float((b2.x & 0xFFFFu) << 16u);
+    out[1] = __uint_as_float(b2.x & 0xFFFF0000u);
+    out[2] = __uint_as_float((b2.y & 0xFFFFu) << 16u);
+    out[3] = __uint_as_float(b2.y & 0xFFFF0000u);
+#else
+    asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(out[0]), "=f"(out[1]), "=f"(out[2]), "=f"(out[3]) : "l"(p));
+#endif
+#else
+    mma::load_o4(p, out);
+#endif
+}
+
+// Applies epilogue with optional streaming load for per-output residual.
+static __device__ __forceinline__ void dtr_apply_epi4(
+    const mma::o_t* other, u64 off, const float b[4], float v[4], u32 mode, bool cs) {
+    u32 code = epi::code(mode);
+    float o[4] = {b[0], b[1], b[2], b[3]};
+    if (epi::per_out(code)) {
+        if (cs) dtr_load_o4_cs(other + off, o);
+        else mma::load_o4(other + off, o);
+        if (code == EPI_BIAS_ADD) {
+#pragma unroll
+            for (u32 i = 0u; i < 4u; i++) o[i] = b[i] + o[i];
+        }
+    }
+#pragma unroll
+    for (u32 i = 0u; i < 4u; i++) v[i] = epi::apply(v[i], code, o[i]);
+}
+
+// Streaming store of four output elements.
+static __device__ __forceinline__ void dtr_store_y4_cs(mma::y_t* p, float4 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#if defined(Y_BF16)
+    u32 b0 = mma::f32x2_to_bf16x2(v.x, v.y), b1 = mma::f32x2_to_bf16x2(v.z, v.w);
+    asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(p), "r"(b0), "r"(b1) : "memory");
+#else
+    asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
+#endif
+#else
+    mma::store_y4(p, v);
+#endif
+}
 #endif

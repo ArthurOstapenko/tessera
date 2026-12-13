@@ -2,13 +2,15 @@
 
 mod common;
 
+use tessera_rule_cases::testing::{
+    cuda::cuda_settings, cuda::ref_out, cuda::step_text, cuda::without_prefix, names,
+};
+
 use tessera_cuda_linear as _;
 
 use tessera_device_linear as _;
 
-use common::{
-    assert_close, cuda_settings, gpu_out, names, rand_tensor, ref_out, step_text, without_prefix,
-};
+use common::{act_in, assert_close, gpu_out, rand_tensor};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
     Act, DType, Dim, DimExpr, Graph, Node, NodeId, Op, PathSeg, Row, Stage, TensorType,
@@ -127,9 +129,12 @@ fn mxfp8_narrow_lower() {
     for epi in [0u8, 1] {
         assert!(!lower_names(gb10, 1, &[256], 8192, epi == 0, epi).contains(&"lanes_mxfp8"));
     }
-    for (p, want) in [(sm120, "cuda_mxfp8_decode"), (gb10, "fast_gemv_mxfp8")] {
+    for (p, want, is_narrow) in [
+        (sm120, "fast_gemv_mxfp8", false),
+        (gb10, "cuda_gemv_mxfp8_narrow", true),
+    ] {
         let wide = lower_names(p, 1, &[2048], 8192, true, 0);
-        assert!(wide.contains(&want) && !wide.contains(&"cuda_gemv_mxfp8_narrow"));
+        assert!(wide.contains(&want) && wide.contains(&"cuda_gemv_mxfp8_narrow") == is_narrow);
         assert!(!lower_names(p, 2, &[256], 8192, true, 0).contains(&"cuda_gemv_mxfp8_narrow"));
         for (ns, k, bf16) in [
             (&[2048u64, 256, 256][..], 8192, true),
@@ -143,7 +148,7 @@ fn mxfp8_narrow_lower() {
         let four = lower_names(p, 1, &[1024; 4], 1536, true, 0);
         let cnt = |k| four.iter().filter(|&&n| n == k).count();
         assert_eq!(
-            (cnt("cuda_gemv_mxfp8_multi"), cnt("cuda_mxfp8_decode")),
+            (cnt("cuda_gemv_mxfp8_multi"), cnt("fast_gemv_mxfp8")),
             (1, 1)
         );
         // Five siblings emit two disjoint multi groups (3 + 2).
@@ -163,15 +168,9 @@ fn mxfp8_narrow_lower() {
         .pinned(pin_projs(2, BF16_FORM, named("mxfp8").unwrap()))
         .with_compute(Compute::Bf16)
         .without("cuda_gemv_mxfp8_multi");
-    for k in [256u64, 3584] {
+    for (k, want) in [(256u64, "cuda_mxfp8_decode"), (3584, "fast_gemv_mxfp8")] {
         let p = lower(&proj_graph(&[2048, 2048], k, 0), 0, &[(Rows, 1)], &dev).unwrap();
-        assert_eq!(
-            names(&p)
-                .iter()
-                .filter(|&&n| n == "cuda_mxfp8_decode")
-                .count(),
-            2
-        );
+        assert_eq!(names(&p).iter().filter(|&&n| n == want).count(), 2);
     }
 }
 
@@ -235,7 +234,7 @@ fn narrow_knobs() {
     let gb10 = dev.clone().on(narrow_plat("sm_121", None, 48, 273e9));
     let p121 = lower(&proj_graph(&[256], 2048, 0), 0, &[(Rows, 1)], &gb10).unwrap();
     let p120 = lower(&proj_graph(&[256], 2048, 0), 0, &[(Rows, 1)], &dev).unwrap();
-    assert!(step_text(&p121.steps[0]).contains("#define MN_LOAD 2\n"));
+    assert!(step_text(&p121.steps[0]).contains("#define MN_LOAD 1\n"));
     assert!(step_text(&p120.steps[0]).contains("#define MN_LOAD 0\n"));
 }
 
@@ -345,6 +344,90 @@ fn mxfp8_narrow_parity() {
             }
             let out = rt.run(&[x1.view()]).unwrap().remove(0);
             assert!(out.view().to_f32().unwrap()[0].is_nan(), "{kn} blk={blk}");
+        }
+    }
+}
+
+#[test]
+fn hc_down_inject_parity() {
+    use tessera_interp::run;
+    use tessera_testkit::graphs::{HcMix, HcPart, hc_mix};
+    let mx8 = named("mxfp8").unwrap();
+    let plat = narrow_plat("sm_120", Some("NVIDIA RTX PRO 6000"), 188, 1792e9);
+    let mut rng = Noise(0x4843_4449);
+    for (inject_first, bf16_io, hidden, rank, inject) in [
+        (false, false, 512u64, 64u64, 4u64),
+        (true, false, 576u64, 32u64, 4u64),
+        (false, true, 512u64, 64u64, 4u64),
+    ] {
+        let mk_g = |bf16| {
+            let mut g = hc_mix(&HcMix {
+                part: HcPart::DownInject,
+                hidden,
+                rank,
+                inject,
+                batch: 0,
+                bf16_down: false,
+                bf16_hn: bf16,
+                bf16_weights: false,
+                max_rows: 1,
+                inject_first,
+            });
+            g.weights[0].path = vec![PathSeg::Field("down".into())];
+            g.weights[1].path = vec![PathSeg::Field("inject".into())];
+            g
+        };
+        let g = mk_g(bf16_io);
+        let act = if bf16_io { BF16_FORM } else { F32_FORM };
+        let mut pins = Pins::all(act);
+        pins.weights = BF16_FORM;
+        let pins = pins.pin("down", mx8);
+        let dev = Device::guess(&Settings::default())
+            .on(plat.clone())
+            .pinned(pins.clone());
+        let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
+        assert!(
+            names(&plan).contains(&"cuda_hc_down_inject_mxfp8"),
+            "missing cuda_hc_down_inject_mxfp8: {:?}",
+            names(&plan)
+        );
+        let Some(s) = cuda_settings() else {
+            continue;
+        };
+        let dev = Device::guess(&s).pinned(pins);
+        let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
+        let st = plan
+            .steps
+            .iter()
+            .find(|st| st.rule == "cuda_hc_down_inject_mxfp8")
+            .unwrap();
+        assert_eq!(step_text(st).contains("#define X_BF16 1"), bf16_io);
+        assert!(!step_text(st).contains("#define DN_BF16 1"));
+        let k = (4 * hidden) as usize;
+        let w_dn = rand_tensor(&mut rng, vec![rank as usize, k], 0.25, mx8);
+        let w_inj = rand_tensor(&mut rng, vec![inject as usize, k], 0.25, BF16_FORM);
+        let x_f32 = rand_tensor(&mut rng, vec![1, k], 0.5, act);
+        let x_gpu = act_in(vec![1, k], x_f32.floats().unwrap(), bf16_io);
+        let want = run(
+            &mk_g(false),
+            &[w_dn.clone(), w_inj.clone()],
+            0,
+            std::slice::from_ref(&x_f32),
+        )
+        .unwrap();
+        let mut rt = tessera_run::open(plan, &s).unwrap();
+        rt.load(0, w_dn.view()).unwrap();
+        rt.load(1, w_inj.view()).unwrap();
+        let got = rt.run(&[x_gpu.view()]).unwrap();
+        let tol = if bf16_io { 5e-2 } else { 2e-3 };
+        for (i, (g_t, w_t)) in got.iter().zip(&want).enumerate() {
+            assert_close(
+                &w_t.view().to_f32().unwrap(),
+                &g_t.view().to_f32().unwrap(),
+                0.9999,
+                tol,
+                &format!("hc_di if={inject_first} bf16={bf16_io} out={i}"),
+            );
         }
     }
 }

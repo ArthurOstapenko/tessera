@@ -128,3 +128,84 @@ fn host_embed_parity() {
         assert!(oh.iter().zip(&od).all(|(a, b)| a.bytes() == b.bytes()));
     }
 }
+
+#[test]
+fn d2t_stepper_runs() {
+    let spec = TargetSpec {
+        vocab: 64,
+        hidden: 128,
+        layers: 2,
+        tied: false,
+    };
+    let mut cfg = Config::toy(&spec, 4, 63, 1, 32);
+    cfg.stack.head_dim = 32;
+    cfg.kv_heads = 4;
+    cfg.stack.ffn = 128;
+    cfg.tied = false;
+    cfg.draft_vocab = Some(16);
+    let gd = stepper::<Norm>(&cfg);
+    let gh = stepper_host_embed::<Norm>(&cfg);
+    let gr = stepper_rotated::<Norm>(&cfg);
+    for g in [&gd, &gh, &gr] {
+        assert!(tessera_graph::verify(g).is_ok());
+        assert!(
+            g.dims.iter().any(
+                |d| d.name == tessera_graph::DimName::named("DraftVocab") && d.size.max() == 16
+            )
+        );
+    }
+    let ws = tessera_testkit::weights(&gd, &mut tessera_testkit::Noise(7));
+    let mut st = Store::default();
+    let bp: Vec<u32> = (4..8).collect();
+    let kp: Vec<u32> = (0..8).collect();
+    let taps = (0..4 * cfg.tap_width() as usize)
+        .map(|i| (i as f32 * 0.02).sin())
+        .collect();
+    let feeds = vec![
+        Tensor::u32(vec![4], vec![5, 63, 63, 63]),
+        Tensor::u32(vec![4], bp.clone()),
+        Tensor::u32(vec![4], vec![0; 4]),
+        Tensor::u32(vec![4], bp),
+        Tensor::f32(vec![4, cfg.tap_width() as usize], taps),
+        Tensor::u32(vec![8], kp),
+        Tensor::u32(vec![8], vec![0; 8]),
+    ];
+    let out = run_kept(&gd, &ws, &mut st, 0, &feeds).unwrap();
+    let ids: Vec<u32> = out[0]
+        .bytes()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_le_bytes(c))
+        .collect();
+    assert_eq!(ids.len(), 3);
+    assert!(ids.iter().all(|&id| id < 16));
+    cfg.selector = Some(SelectorConfig {
+        rank: 8,
+        top_k: 4,
+        svd_rank: None,
+    });
+    let (gs, gsh) = (stepper::<Norm>(&cfg), stepper_host_embed::<Norm>(&cfg));
+    assert!(tessera_graph::verify(&gs).is_ok() && tessera_graph::verify(&gsh).is_ok());
+    assert!(
+        tessera_models_core::dflash_shard::shard(
+            &gs,
+            &tessera_graph::Parts::even(2),
+            &|_, _, _, _| true,
+        )
+        .is_ok()
+    );
+    let w_s = tessera_testkit::weights(&gs, &mut tessera_testkit::Noise(9));
+    let mut s_f = feeds.clone();
+    s_f.push(Tensor::u32(vec![1], vec![16]));
+    let os = run_kept(&gs, &w_s, &mut Store::default(), 0, &s_f).unwrap();
+    let cands: Vec<u32> = os[0]
+        .bytes()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_le_bytes(c))
+        .collect();
+    assert_eq!(cands.len(), 12);
+    assert!(cands.iter().all(|&id| id < 16));
+}

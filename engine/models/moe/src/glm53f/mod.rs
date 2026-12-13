@@ -1,12 +1,13 @@
 //! GLM-5.3-Flash: mHC, KDA, NoPE MLA, and clamped-SwiGLU MoE.
 
+use crate::kda;
 use crate::mla::MoeOf;
 use tessera_models_core::keys::{At, Keys};
+use tessera_models_core::shared::NormGate;
 use tessera_models_core::shared::{
     CalibTaps, CodedExperts, ExpertSet, HyperWeights, NOPE, PlainExperts, Stack, Steps, Swiglu,
     TapSink, cat, declare_parts, hc_post, part, push_visual, rows, step_ports_vis,
 };
-use tessera_models_core::shared::{NormGate, norm_gate};
 use tessera_trace::DimName::*;
 use tessera_trace::hf::{EPS, HEADS, HIDDEN, LAYERS, TIED, TOP_K, VOCAB};
 use tessera_trace::{
@@ -35,7 +36,6 @@ const DSA_LAYERS: DimName = DimName::named("DsaLayers");
 const DENSE_LAYERS: DimName = DimName::named("DenseLayers");
 const MOE_LAYERS: DimName = DimName::named("MoeLayers");
 
-const L2_EPS: f32 = 1e-6;
 const IDX_NORM_EPS: f32 = 1e-6;
 
 /// Compressed group DSA indexer dimensions.
@@ -364,31 +364,20 @@ impl KdaAttn {
         c: &Config,
         h: &Tensor,
         lead: &[DimExpr],
-        step: Option<([&Kept; 3], &Kept, [&Tensor; 2])>,
+        step: kda::Step,
     ) -> Tensor {
         let pair = [KDA_HEADS.into(), KDA_DIM.into()];
-        let filter = |proj: &Linear, taps: &Taps, idx: usize| {
-            let raw = h.matmul(proj);
-            match step {
-                Some((conv_st, _, ids)) => raw.conv_rows(taps, 1, conv_st[idx], ids),
-                None => raw.conv(taps),
-            }
-            .act(Act::Silu)
-            .reshape(cat(lead, pair.clone()))
-        };
-        let q = filter(&self.q_proj, &self.conv_q, 0);
-        let k = filter(&self.k_proj, &self.conv_k, 1);
-        let v = filter(&self.v_proj, &self.conv_v, 2);
-
+        let heads = (lead, [KDA_HEADS, KDA_DIM]);
         let width = c.kda.head_dim as f32;
-        let q = q.rms(L2_EPS / width);
-        let k = k.rms(L2_EPS / width).scale(width.sqrt().recip());
+        let proj = [&self.q_proj, &self.k_proj, &self.v_proj];
+        let taps = [&self.conv_q, &self.conv_k, &self.conv_v];
+        let [q, k, v] = kda::qkv(h, proj, taps, heads, width, step);
 
         let fg = h
             .matmul(&self.f_a)
             .matmul(&self.f_b)
             .add_vector(&self.dt_bias)
-            .reshape(cat(lead, pair.clone()));
+            .reshape(cat(lead, pair));
         let a_exp = self
             .a_log
             .stored()
@@ -401,13 +390,6 @@ impl KdaAttn {
             .scale(c.kda.gate_lower_bound);
         let rate = h.matmul(&self.b_proj).act(Act::Sigmoid);
 
-        let out = match step {
-            Some((_, delta_st, ids)) => {
-                m.delta_rows(width.recip(), delta_st, [&q, &k, &v], [&decay, &rate], ids)
-            }
-            None => m.delta(width.recip(), [&q, &k, &v], [&decay, &rate]),
-        };
-
         let by = NormGate {
             norm: &self.o_norm,
             eps: c.eps,
@@ -415,9 +397,17 @@ impl KdaAttn {
             gate_first: true,
         };
         let z = h.matmul(&self.g_a).matmul(&self.g_b);
-        norm_gate(m, &by, &out, &z, cat(lead, pair))
-            .reshape(cat(lead, [KDA_HEADS * KDA_DIM]))
-            .matmul(&self.o_proj)
+        let gates = [&decay, &rate];
+        kda::mix(
+            m,
+            [&q, &k, &v],
+            gates,
+            heads,
+            (&by, &z),
+            &self.o_proj,
+            width,
+            step,
+        )
     }
 }
 
@@ -580,7 +570,7 @@ impl DsaAttn {
 }
 
 /// Clamped SwiGLU: `silu(min(gate, lim)) * clamp(up, -lim, lim)`.
-fn clamped_swiglu(gate: Tensor, up: Tensor, limit: Option<f32>) -> Tensor {
+pub(crate) fn clamped_swiglu(gate: Tensor, up: Tensor, limit: Option<f32>) -> Tensor {
     match limit {
         Some(lim) => gate.min(lim).act(Act::Silu).mul(&up.min(lim).max(-lim)),
         None => gate.act(Act::Silu).mul(&up),

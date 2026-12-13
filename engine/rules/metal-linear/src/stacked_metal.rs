@@ -28,43 +28,19 @@ struct Entry {
     tile: bool,
 }
 
+macro_rules! st_row {
+    ($p:literal) => {
+        names!([$p] "_f32" "_bf16" "_f16" "_fp8")
+    };
+}
+
 const ENTRIES: [[&str; 4]; 6] = [
-    [
-        "st_dec_nt_f32",
-        "st_dec_nt_bf16",
-        "st_dec_nt_f16",
-        "st_dec_nt_fp8",
-    ],
-    [
-        "st_dec_t_f32",
-        "st_dec_t_bf16",
-        "st_dec_t_f16",
-        "st_dec_t_fp8",
-    ],
-    [
-        "st_pf16_nt_f32",
-        "st_pf16_nt_bf16",
-        "st_pf16_nt_f16",
-        "st_pf16_nt_fp8",
-    ],
-    [
-        "st_pf16_t_f32",
-        "st_pf16_t_bf16",
-        "st_pf16_t_f16",
-        "st_pf16_t_fp8",
-    ],
-    [
-        "st_pf32_nt_f32",
-        "st_pf32_nt_bf16",
-        "st_pf32_nt_f16",
-        "st_pf32_nt_fp8",
-    ],
-    [
-        "st_pf32_t_f32",
-        "st_pf32_t_bf16",
-        "st_pf32_t_f16",
-        "st_pf32_t_fp8",
-    ],
+    st_row!("st_dec_nt"),
+    st_row!("st_dec_t"),
+    st_row!("st_pf16_nt"),
+    st_row!("st_pf16_t"),
+    st_row!("st_pf32_nt"),
+    st_row!("st_pf32_t"),
 ];
 
 fn pick_entry(k: &MetalStacked) -> Entry {
@@ -228,28 +204,10 @@ fn metal_launches(k: &MetalStacked, step: &Step) -> Vec<Launch> {
     let o_fmt = act_fmt(k.out_form).expect("verified out_form");
     let flags = x_fmt | (o_fmt << 2);
     let mut args = vec![step.read(0), step.read(1), step.out()];
-    args.extend(
-        [
-            k.batches,
-            k.rows,
-            k.n,
-            k.k,
-            k.block,
-            k.first,
-            k.step,
-            flags,
-            k.x_stride[0],
-            k.x_stride[1],
-            k.o_stride[0],
-            k.o_stride[1],
-        ]
-        .map(Arg::count),
-    );
-    let shape = Shape::Grid {
-        across: n_tiles,
-        down: k.batches * r_tiles,
-        threads: e.threads,
-    };
+    args.extend([k.batches, k.rows, k.n, k.k].map(Arg::count));
+    args.extend([k.block, k.first, k.step, flags].map(Arg::count));
+    args.extend(k.x_stride.into_iter().chain(k.o_stride).map(Arg::count));
+    let shape = Shape::grid((n_tiles, k.batches * r_tiles), e.threads);
     vec![Launch { args, shape }]
 }
 

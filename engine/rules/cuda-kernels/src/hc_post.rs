@@ -1,6 +1,8 @@
 //! Fused CUDA HyperConn residual injection and grouped RMSNorm.
 
-use crate::kit::{flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target, strip_reshapes};
+use crate::kit::{
+    flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target, strip_reshapes, with_cuda_define,
+};
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, needs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::Load as Stored;
@@ -10,8 +12,20 @@ use tessera_lower::{
 
 const THREADS: usize = 256;
 pub(super) const NORM_THREADS: usize = 320;
-const NORM_SMEM: usize = 40;
 pub(super) const NORM_INJ_SMEM: usize = 160;
+fn norm_threads(hidden: usize, rocm: bool) -> usize {
+    if !rocm && hidden.is_multiple_of(8) && hidden <= THREADS * 8 {
+        THREADS
+    } else {
+        NORM_THREADS
+    }
+}
+fn norm_smem(nt: usize) -> usize {
+    (nt / 32) * 4
+}
+fn norm_stream(hidden: usize, slots: usize, rocm: bool) -> u16 {
+    u16::from((hidden & 7) == 0 && hidden <= slots * norm_threads(hidden, rocm) * 8)
+}
 const MAX_HC: usize = 16;
 pub(super) const MAX_INJ: usize = 16;
 
@@ -27,13 +41,27 @@ tessera_lower::knob_table! {
     inject_min_rows = inject::INJECT_MIN_ROWS, knob 1..=4096;
 }
 
+tessera_lower::knob_table! {
+    kernel "hc_post_slots" as HcSlotsTune;
+    fast_slots = 1, knob 0..=1;
+    max_slots = 4, knob 1..=4;
+}
+
+pub(super) fn pick_norm_slots(hidden: usize, rocm: bool, t: HcSlotsTune) -> usize {
+    let need = hidden.div_ceil(norm_threads(hidden, rocm) * 8);
+    if !rocm && t.fast_slots() != 0 && hidden.is_multiple_of(8) && need <= t.max_slots() {
+        need.max(1)
+    } else {
+        1
+    }
+}
+
 kernel_file! {
     file = "hc_post.cu",
     rule = "cuda_hc_post",
     check = check_hc_post,
     concrete {
         hcp_threads: HCP_THREADS = 256;
-        hcp_norm_threads: HCP_NORM_THREADS = 320;
         norm_inj_min_blocks: HCP_NORM_INJ_MIN_BLOCKS = 3, knob 1..=3;
     }
     optional {
@@ -70,7 +98,7 @@ fn post_items(rows: usize, hidden: usize) -> usize {
     accepts = hc_post_accepts,
     emits = hc_post_emits,
     needs = needs(if self.rocm { Backend::Rocm } else { Backend::Cuda }, 0, THREADS),
-    source = hc_source(self.tune, "HCP_WAVES", self.rocm_waves, entry_name(false, self.gated, self.flags)),
+    source = hc_source(self.tune, "HCP_WAVES", self.rocm_waves, entry_name(false, self.gated, self.flags), 1, NORM_THREADS, None),
     launches = hc_post_launches,
     load = hc_post_load,
     load_key = load_key((self.rows, self.hc, self.hidden, self.flags, self.gated, self.tune, self.rocm, self.rocm_waves)),
@@ -93,14 +121,27 @@ pub(super) fn hc_source(
     rocm_def: &'static str,
     rocm_waves: Option<usize>,
     entry: &'static str,
+    slots: usize,
+    nt: usize,
+    flags: Option<u8>,
 ) -> Source {
-    match tune {
-        Some(t) => PORT.source(t, entry),
-        None => Source::rocm(
+    let Some(t) = tune else {
+        return Source::rocm(
             cuda_prefixed(rocm_text(), rocm_waves.map(|v| (rocm_def, v))),
             entry,
-        ),
+        );
+    };
+    let mut s = PORT.source(t, entry);
+    if slots > 1 {
+        s = with_cuda_define(s, "HCP_SLOTS", slots);
     }
+    if nt != NORM_THREADS {
+        s = with_cuda_define(s, "HCP_NORM_THREADS", nt);
+    }
+    if let Some(f) = flags.filter(|_| entry.ends_with("_mixed")) {
+        s = with_cuda_define(s, "HCP_FLAGS", usize::from(f));
+    }
+    s
 }
 
 fn entry_name(norm: bool, gated: bool, flags: u8) -> &'static str {
@@ -403,11 +444,9 @@ fn check_hc_post(
 ) -> Option<Result<Vec<Draft>, String>> {
     check_post_with(tree, at, port, false, true)
 }
-
 fn check_post_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     check_post_with(tree, at, &PORT, true, true)
 }
-
 fn check_post_plain(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     check_post_with(tree, at, &PORT, true, false)
 }
@@ -423,12 +462,12 @@ fn check_post_plain(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     accepts = hc_pn_accepts,
     emits = hc_pn_emits,
     emits_at = hc_pn_emits_at,
-    needs = needs(if self.rocm { Backend::Rocm } else { Backend::Cuda }, NORM_SMEM, NORM_THREADS),
-    source = hc_source(self.tune, "HCP_NORM_WAVES", self.rocm_waves, entry_name(true, self.gated, self.flags)),
+    needs = needs(if self.rocm { Backend::Rocm } else { Backend::Cuda }, norm_smem(norm_threads(self.hidden, self.rocm)), norm_threads(self.hidden, self.rocm)),
+    source = hc_source(self.tune, "HCP_NORM_WAVES", self.rocm_waves, entry_name(true, self.gated, self.flags), self.slots, norm_threads(self.hidden, self.rocm), Some(self.flags)),
     launches = hc_pn_launches,
     load = hc_pn_load,
-    load_key = load_key((self.rows, self.hc, self.hidden, self.flags, self.gated, self.tune, self.rocm, self.rocm_waves)),
-    row_slice = (rows, 1, 1, 0b11_0111, 0, 0), stream_io = (if (self.hidden & 7) == 0 && self.hidden <= 2560 { 0b01_0011 } else { 0 }, if (self.hidden & 7) == 0 && self.hidden <= 2560 { 2 } else { 0 }),
+    load_key = load_key((self.rows, self.hc, self.hidden, self.flags, self.gated, self.tune, self.rocm, self.rocm_waves, self.slots)),
+    row_slice = (rows, 1, 1, 0b11_0111, 0, 0), stream_io = (norm_stream(self.hidden, self.slots, self.rocm) * 0b01_0011, norm_stream(self.hidden, self.slots, self.rocm) * 2),
     pdl,
 )]
 struct HcPostNorm {
@@ -442,6 +481,7 @@ struct HcPostNorm {
     tune: Option<base::Tune>,
     rocm: bool,
     rocm_waves: Option<usize>,
+    slots: usize,
 }
 
 fn hc_pn_accepts(k: &HcPostNorm, i: usize, f: &dyn Stored) -> bool {
@@ -463,7 +503,7 @@ fn hc_pn_emits_at(k: &HcPostNorm, output: usize, f: &dyn Stored) -> bool {
 }
 
 fn hc_pn_launches(k: &HcPostNorm, step: &Step) -> Vec<Launch> {
-    let shape = Shape::grid((k.rows * k.hc, 1), NORM_THREADS);
+    let shape = Shape::grid((k.rows * k.hc, 1), norm_threads(k.hidden, k.rocm));
     let mut args: Vec<Arg> = (0..if k.gated { 6 } else { 4 })
         .map(|i| step.read(i))
         .collect();
@@ -491,14 +531,15 @@ fn hc_pn_load(k: &HcPostNorm, _: usize) -> Option<Load> {
         reads.push(flag_bytes(k.flags, 6, k.rows * k.hidden));
         reads.push(flag_bytes(k.flags, 7, k.rows));
     }
+    let nt = norm_threads(k.hidden, k.rocm);
     Some(Load {
-        threads: k.rows * k.hc * NORM_THREADS,
-        group: NORM_THREADS,
-        trips: k.hidden.div_ceil(NORM_THREADS * 8) as f64,
+        threads: k.rows * k.hc * nt,
+        group: nt,
+        trips: k.hidden.div_ceil(nt * 8) as f64,
         reads,
         written: flag_bytes(k.flags, 4, h_elems) + flag_bytes(k.flags, 5, h_elems),
-        flight: NORM_THREADS as f64,
-        group_bytes: NORM_SMEM as f64,
+        flight: nt as f64,
+        group_bytes: norm_smem(nt) as f64,
         ..Load::default()
     })
 }
@@ -608,19 +649,19 @@ fn match_post_norm(tree: &Tree, at: T, peel: bool) -> Option<PostNormMatch> {
 fn match_hc_post_norm(tree: &Tree, at: T) -> Option<PostNormMatch> {
     match_post_norm(tree, at, true)
 }
-
 fn check_pn_with(tree: &Tree, at: T, rocm: bool, peel: bool) -> Option<Result<Vec<Draft>, String>> {
     let m = match_post_norm(tree, at, peel)?;
-    let reads = match m.pm.gated {
-        Some((y2, gate, _, _)) => vec![m.pm.hyper, m.pm.y, m.pm.inj, m.gain_id, y2, gate],
-        None => vec![m.pm.hyper, m.pm.y, m.pm.inj, m.gain_id],
-    };
+    let mut reads = vec![m.pm.hyper, m.pm.y, m.pm.inj, m.gain_id];
+    if let Some((y2, gate, _, _)) = m.pm.gated {
+        reads.extend([y2, gate]);
+    }
     let target = plan_target(tree, m.pm.rows);
     let (tune, rocm_waves) = if rocm {
         (None, RocmTune::at(&tree.knobs, target).norm_waves_per_eu())
     } else {
         (Some(PORT.tune(&tree.knobs, &target)), None)
     };
+    let slots = pick_norm_slots(m.pm.hidden, rocm, HcSlotsTune::at(&tree.knobs, target));
     let kernel = HcPostNorm {
         rows: m.pm.rows,
         hc: m.pm.hc,
@@ -631,19 +672,18 @@ fn check_pn_with(tree: &Tree, at: T, rocm: bool, peel: bool) -> Option<Result<Ve
         tune,
         rocm,
         rocm_waves,
+        slots,
     };
-    let draft = Draft::new(kernel, reads, m.pm.total).also(m.post_id, m.pm.total);
-    Some(Ok(vec![draft]))
+    Some(Ok(vec![
+        Draft::new(kernel, reads, m.pm.total).also(m.post_id, m.pm.total),
+    ]))
 }
-
 fn check_hc_post_norm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     check_pn_with(tree, at, false, true)
 }
-
 fn check_pn_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     check_pn_with(tree, at, true, true)
 }
-
 fn check_pn_plain(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     check_pn_with(tree, at, true, false)
 }

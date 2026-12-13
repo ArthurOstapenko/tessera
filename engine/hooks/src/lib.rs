@@ -31,15 +31,14 @@ mod taps_test;
 pub mod visual;
 
 pub use coalesce::{
-    CoalesceCfg, CoalesceCuts, CoalesceLeader, coalesce_len, pick_waiting, replay_mtp_admit,
-    take_cut, trim_slot_rows,
+    CoalesceCfg, CoalesceCuts, CoalesceLeader, coalesce_len, pick_waiting, take_cut, trim_slot_rows,
 };
 pub use guide::{Allowed, Edit, Guide, Rules};
 pub use gumbel::GumbelKey;
 pub use kept::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, ExactAdopt, Kept, SnapTrack};
 pub use lanes::Lanes;
 pub use place::{Place, open_rank, resolve_activations, resolve_engine, stored_device};
-pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable};
+pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable, TrellisScales};
 pub use sample::{PhaseState, Sampler, ThinkLimit, ThinkPhase, Thought, TokenSeq};
 pub use slot_snaps::{SlotSnaps, release_snaps, snap_need};
 pub use taps::{Pick, TapsBuf, TapsIn, VerifyOut, VerifyRows, read_dev_cols, split_taps};
@@ -406,6 +405,8 @@ pub enum Error {
     Guided,
     #[error("plan variant {0} places weights unlike the loaded plan")]
     VariantWeights(usize),
+    #[error("a rank message does not decode")]
+    Wire,
 }
 
 /// A token at a position, in a slot's sequence.
@@ -445,7 +446,9 @@ pub fn row_bucket(n: usize) -> usize {
     } else if n <= tessera_engine_settings::FAST_MAX_ROWS {
         n.div_ceil(256) * 256
     } else {
-        n.next_power_of_two()
+        let p = n.next_power_of_two();
+        let mid = p - (p >> 2);
+        if n <= mid { mid } else { p }
     }
 }
 
@@ -560,6 +563,12 @@ pub trait Hooks {
     fn moe_shape(&self) -> Option<(usize, usize)> {
         None
     }
+    /// Reads a runtime knob from the active recipe.
+    fn knob(&self, _kernel: &str, _name: &str) -> Option<usize> {
+        None
+    }
+    /// Swaps runtime knobs without relowering plans.
+    fn set_knobs(&mut self, _knobs: &tessera_lower::Knobs) {}
     /// This engine's rank, when launches cross ranks.
     fn rank(&self) -> Option<u32>;
     /// The page table, when kept rows are paged.
@@ -697,6 +706,29 @@ pub trait Hooks {
     ) -> Result<(VerifyOut, TapsBuf), Error> {
         let pick = if sampling { Pick::Host } else { Pick::Top };
         self.step_verify_rows(rows, &vec![pick; rows.len()])
+    }
+    /// Whether this target exposes tree verification and KV compaction.
+    fn has_tree_verify(&self) -> bool {
+        false
+    }
+    /// Runs tree-mask verification on `rows` with `rope_pos` and `tree_meta`.
+    fn step_tree_verify(
+        &mut self,
+        _rows: &[Row],
+        _rope_pos: &[u32],
+        _tree_meta: &[u32],
+        _picks: &[Pick],
+    ) -> Result<(VerifyOut, TapsBuf), Error> {
+        Err(Error::Rows)
+    }
+    /// Compacts accepted tree KV rows from `src_pos` to `dst_pos`.
+    fn compact_kv(
+        &mut self,
+        _slots: &[u32],
+        _src_pos: &[u32],
+        _dst_pos: &[u32],
+    ) -> Result<(), Error> {
+        Err(Error::Rows)
     }
     /// Picks the final prefill anchor with optional logprobs.
     fn pick_anchor(

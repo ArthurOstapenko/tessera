@@ -12,6 +12,9 @@ use tessera_lower::{Draft, T, Tree};
 
 const ROCM_TRELLIS: &str = include_str!("trellis.cu");
 
+/// The pmul1x-f16 book, which ROCm also decodes at odd widths.
+const ROCM_PAIR_BOOK: u32 = 3;
+
 /// Packed f16 dot helpers that trellis and MoE kernels share.
 pub(crate) const DOT_CUH: (&str, &str) = ("dot.cuh", include_str!("dot.cuh"));
 const TRELLIS_LOCAL: &[(&str, &str)] = &[DOT_CUH];
@@ -28,38 +31,35 @@ tessera_registry::knob_table! {
     reduce_waves_per_eu, knob 1..=16, unset;
 }
 
-fn trellis_slice(m: usize, bits: u32, book: u32, turned: bool) -> (usize, usize, usize) {
+type Defs = [Option<(&'static str, usize)>; 7];
+
+/// Phase, entry set and generic variant defines for one site.
+fn trellis_slice(m: usize, k2: u32, book: u32, turned: bool, split: bool) -> Defs {
     let phase = if m >= 33 { 2 } else { 1 };
-    let spec = match (phase, bits, book, turned) {
-        (1, 4, 0..=2, true) => true,
-        (1, 4, 0, false) | (1, 2 | 3, 1 | 2, true) => m <= 16,
-        (2, 4, 0, true) | (2, 2..=4, 1 | 2, true) => true,
+    let spec = match (phase, k2, book, turned) {
+        (1, 8, 0..=2, true) => true,
+        (1, 8, 0, false) | (1, 4 | 6, 1 | 2, true) | (1, _, ROCM_PAIR_BOOK, true) => m <= 16,
+        (2, 8, 0, true) | (2, 4 | 6 | 8, 1 | 2, true) | (2, _, ROCM_PAIR_BOOK, true) => true,
         _ => false,
     };
-    if spec {
-        (phase, book as usize, bits as usize)
+    let (k2, book) = (k2 as usize, book as usize);
+    let (set, generic) = if spec {
+        ((book, k2), None)
     } else {
-        (phase, 99, 0)
-    }
-}
-
-fn trellis_text(
-    slice: (usize, usize, usize),
-    epi: Option<usize>,
-    waves: Option<usize>,
-    prep_waves: Option<usize>,
-    red_waves: Option<usize>,
-) -> &'static str {
-    let defs = [
-        Some(("TRELLIS_PHASE", slice.0)),
-        Some(("TRELLIS_BOOK", slice.1)),
-        Some(("TRELLIS_BITS", slice.2)),
-        epi.map(|v| ("DTR_EPI", v)),
-        waves.map(|v| ("ROCM_DTR_WAVES", v)),
-        prep_waves.map(|v| ("ROCM_DTR_PREP_WAVES", v)),
-        red_waves.map(|v| ("ROCM_DTR_RED_WAVES", v)),
-    ];
-    cuda_prefixed(rocm_trellis_source(), defs.into_iter().flatten())
+        (
+            (99, 0),
+            Some([k2, book, usize::from(turned), usize::from(split)]),
+        )
+    };
+    [
+        Some(("TRELLIS_PHASE", phase)),
+        Some(("TRELLIS_BOOK", set.0)),
+        Some(("TRELLIS_K2", set.1)),
+        generic.map(|g| ("TRELLIS_GEN_K2", g[0])),
+        generic.map(|g| ("TRELLIS_GEN_BOOK", g[1])),
+        generic.map(|g| ("TRELLIS_GEN_TURNED", g[2])),
+        generic.map(|g| ("TRELLIS_GEN_SPLIT", g[3])),
+    ]
 }
 
 fn dtr_ks_for(m: usize, n: usize, k: usize, narrow_m: usize, targets: [usize; 2]) -> usize {
@@ -88,24 +88,29 @@ fn eval_rocm_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         return None;
     }
     let tune = Tune::at(&tree.knobs, plan_target(tree, m));
-    let rocm = RocmSource(Some(trellis_text(
-        trellis_slice(m, d.bits, d.book, turned),
-        (m < 33 && epi.mode != 0).then_some((epi.mode & 15) as usize),
-        tune.waves_per_eu(),
-        tune.prep_waves_per_eu(),
-        tune.reduce_waves_per_eu(),
-    )));
+    let targets = [tune.target_small(), tune.target_large()];
+    let ks = dtr_ks_for(m, n, k, tune.narrow_rows(), targets);
+    let tail = [
+        (m < 33 && epi.mode != 0).then_some(("DTR_EPI", (epi.mode & 15) as usize)),
+        tune.waves_per_eu().map(|v| ("ROCM_DTR_WAVES", v)),
+        tune.prep_waves_per_eu().map(|v| ("ROCM_DTR_PREP_WAVES", v)),
+        tune.reduce_waves_per_eu()
+            .map(|v| ("ROCM_DTR_RED_WAVES", v)),
+    ];
+    let defs = trellis_slice(m, d.k2, d.book, turned, ks > 1)
+        .into_iter()
+        .chain(tail);
+    let rocm = RocmSource(Some(cuda_prefixed(rocm_trellis_source(), defs.flatten())));
     if m >= 33 {
         let cfg = PrepCfg {
             mx8: false,
+            a8: 0,
             rocm,
             prep_blk: tune.prep_waves_per_eu().map(|v| v as u32),
             red_blk: None,
         };
         return Some(plan_trellis_pre(tree, at, &d, epi, cfg));
     }
-    let targets = [tune.target_small(), tune.target_large()];
-    let ks = dtr_ks_for(m, n, k, tune.narrow_rows(), targets);
     let mma = TrellisMma {
         m,
         n,
@@ -113,7 +118,7 @@ fn eval_rocm_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         ks,
         tile: if m <= 16 { 16 } else { 32 },
         min_blocks: None,
-        bits: d.bits,
+        bits: d.k2,
         book: d.book,
         turned,
         x_bf16: d.x_bf16,

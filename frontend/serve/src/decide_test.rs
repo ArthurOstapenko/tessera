@@ -1,12 +1,10 @@
 use crate::decide::{Kind, answer, answers, questions, system, template};
-use crate::mocks::{MockGenerator, MockTokens, json, loaded};
+use crate::mocks::{MockGenerator, MockTokens, json, loaded, refused};
 use serde_json::{Value, json};
 use std::sync::Arc;
-
 fn asked(value: Value) -> Result<Vec<crate::decide::Question>, String> {
     questions(Some(&value)).map_err(|r| r.message)
 }
-
 #[test]
 fn questions_check() {
     let got = asked(json!({
@@ -44,7 +42,6 @@ fn questions_check() {
         assert!(message.contains(want), "{message}");
     }
 }
-
 #[test]
 fn layout_and_slots() {
     let qs = asked(json!({
@@ -67,7 +64,6 @@ fn layout_and_slots() {
     assert_eq!(places[0].at, ids.len() - 1);
     assert_eq!(places[0].ids, [u32::from('A'), u32::from('B')]);
 }
-
 #[test]
 fn shapes_answers() {
     let qs = asked(json!({
@@ -85,8 +81,7 @@ fn shapes_answers() {
     let body = json!({"model": "jev", "state": {"k": 1},
         "questions": {"c": {"type": "choice", "criteria": {"x": null, "y": null}}}});
     // The prompt passes the mocks' 16-token context.
-    let (status, got) = json(&slot, "/v1/systemone", Some(body));
-    assert_eq!((status, &got["error"]["param"]), (400, &json!("state")));
+    refused(&slot, "/v1/systemone", body, "state");
     let (status, _) = json(&slot, "/v1/systemone", Some(json!({"questions": {}})));
     assert_eq!(status, 422);
 }

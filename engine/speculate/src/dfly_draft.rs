@@ -1,161 +1,15 @@
-//! Hy4-flash built-in 0.85B DFly2 speculative drafter and loop.
+//! Hy4-flash DFly2 speculative decoding over a tapped target.
 
 use crate::SpecStats;
+use crate::solo::{Prefilled, SoloDraft, SpecReq, run_solo};
 use crate::spec_len::{CostModel, SpecLen};
-use crate::spec_loop::{SpecReq, run_speculate, spec_entry};
-use crate::speculate::{DraftCore, draft_methods};
-use tessera_engine_comm::Transport;
-use tessera_engine_hooks::{Error, Event, Hooks, Lanes, Place, TapsBuf, open_rank};
-use tessera_graph::{Graph, Role};
-use tessera_lower::{Recipe, Settings, Wants, Weight};
-use tessera_run::{Run, open};
-use tessera_speculate_core::dfly::{DflyBatchArgs, DflySeq, pack_step_batch, prepare_graph};
-
-/// Runs Hy4-flash's 5-layer DFly2 drafter with kept KV.
-pub struct DflyDrafter {
-    core: DraftCore,
-    draft_k: usize,
-    mask_token: u32,
-    kv_width: usize,
-    hidden: usize,
-}
-
-draft_methods!(DflyDrafter);
-
-impl DflyDrafter {
-    /// Opens a single-rank Hy4 DFly2 stepper graph.
-    pub fn open(
-        graph: Graph,
-        context: usize,
-        mask_token: u32,
-        recipe: &Recipe,
-        settings: &Settings,
-    ) -> Result<Self, Error> {
-        Self::build(graph, context, mask_token, (recipe, settings), None, |p| {
-            Ok(open(p, settings)?)
-        })
-    }
-
-    /// Opens one rank of a TP-sharded Hy4 DFly2 drafter.
-    pub fn open_ranked<T: Transport + 'static>(
-        graph: Graph,
-        context: usize,
-        mask_token: u32,
-        opts: (&Recipe, &Settings),
-        mut place: Place,
-        sums: T,
-    ) -> Result<Self, Error> {
-        place.rank = sums.rank();
-        let grid = place.grid.take();
-        place.settle(grid.as_deref(), &opts.0.pins);
-        Self::build(graph, context, mask_token, opts, Some(&place), |p| {
-            open_rank(p, opts.1, sums, grid)
-        })
-    }
-
-    fn build(
-        graph: Graph,
-        context: usize,
-        mask_token: u32,
-        (recipe, settings): (&Recipe, &Settings),
-        place: Option<&Place>,
-        make: impl FnOnce(tessera_lower::Plan) -> Result<Box<dyn Run>, Error>,
-    ) -> Result<Self, Error> {
-        tessera_run::configure(settings);
-        let (graph, dims) = prepare_graph(graph, context, recipe, place)?;
-        let wants = Wants::roles(&graph, 0, &[Role::Tokens]);
-        let core = DraftCore::open(
-            graph, context, 1, wants, recipe, settings, place, "dfly", make,
-        )?;
-        let (draft_k, kv_width, hidden) = (dims.draft_k, dims.kv_width, dims.hidden);
-        Ok(Self {
-            core,
-            draft_k,
-            mask_token,
-            kv_width,
-            hidden,
-        })
-    }
-
-    pub fn lanes(&self) -> Option<&Lanes> {
-        self.core.lanes.as_ref()
-    }
-
-    pub fn lanes_mut(&mut self) -> Option<&mut Lanes> {
-        self.core.lanes.as_mut()
-    }
-
-    pub fn max_pool_pages(&self) -> usize {
-        self.core.max_pool_pages
-    }
-
-    pub fn resize_kv_pool(&mut self, target: usize) -> Result<usize, Error> {
-        self.core.resize_kv_pool(target)
-    }
-
-    pub fn copy_kept_pages(
-        &mut self,
-        page: usize,
-        copies: &[tessera_kv::PageCopy],
-    ) -> Result<bool, Error> {
-        Ok(self.core.runner.copy_kept_pages(page, copies, None)?)
-    }
-
-    pub fn draft_wants(&self) -> Wants {
-        Wants::roles(&self.core.graph, 0, &[Role::Tokens])
-    }
-
-    /// Peak bytes this DFly2 drafter needs across launches.
-    pub fn peak_bytes(&self, max_prefill: Option<usize>) -> u64 {
-        self.core
-            .peak_bytes(self.draft_wants(), self.draft_k + 1, max_prefill)
-    }
-
-    /// Draft tokens produced per DFly2 launch (`Block - 1`).
-    pub fn mask_token(&self) -> u32 {
-        self.mask_token
-    }
-
-    pub fn draft_k(&self) -> usize {
-        self.draft_k
-    }
-
-    /// Expected target tap width (`kv_width + hidden`).
-    pub fn tap_width(&self) -> usize {
-        self.kv_width + self.hidden
-    }
-
-    pub fn step_batch(
-        &mut self,
-        seqs: &[DflySeq<'_>],
-        wants: Wants,
-        wait: bool,
-    ) -> Result<Vec<Vec<u32>>, Error> {
-        let packed = pack_step_batch(DflyBatchArgs {
-            slots: self.core.slots,
-            context: self.core.context,
-            draft_k: self.draft_k,
-            mask_token: self.mask_token,
-            kv_width: self.kv_width,
-            hidden: self.hidden,
-            seqs,
-        })?;
-        let outs = self
-            .core
-            .exec_tap(&packed.feeds, &packed.copies, &packed.sizes, wants, wait)?;
-        let n = seqs.len();
-        let mut per_seq = vec![Vec::with_capacity(outs.len()); n];
-        if !outs.is_empty() {
-            for &s in &outs {
-                let ids = self.core.runner.ids(s)?;
-                for (b, row) in per_seq.iter_mut().enumerate() {
-                    row.push(ids[b]);
-                }
-            }
-        }
-        Ok(per_seq)
-    }
-}
+use crate::spec_loop::spec_entry;
+use std::time::Instant;
+use tessera_engine_hooks::{Error, Event, GumbelKey, Hooks, TapsBuf};
+use tessera_graph::Role;
+use tessera_lower::Wants;
+use tessera_speculate_core::dfly::DflySeq;
+use tessera_speculate_draft::DflyDrafter;
 
 /// Built-in Hy4-flash DFly2 speculative decoding over a tapped target.
 pub struct DflySpeculate<'a> {
@@ -185,6 +39,11 @@ impl<'a> DflySpeculate<'a> {
     }
 }
 
+/// Max tokens past a boundary before the drafter ring wraps.
+pub fn dfly_ring_slack(drafter: &DflyDrafter) -> usize {
+    tessera_lower::sliding_ring_slack(&drafter.core.graph)
+}
+
 spec_entry!(DflySpeculate<'a>, SpecLen, spec_len => with_spec_len, |s, target, req, spec, emit| run_dfly(target, s.drafter, req, spec, emit));
 
 struct DflyState {
@@ -193,6 +52,14 @@ struct DflyState {
     pending_taps: TapsBuf,
     mrope_delta: i32,
     spec: SpecLen,
+}
+
+struct DflySolo<'a> {
+    d: &'a mut DflyDrafter,
+    max_ctx: usize,
+    mrope_delta: i32,
+    wants: Wants,
+    spec: Option<SpecLen>,
 }
 
 fn run_dfly(
@@ -210,85 +77,123 @@ fn run_dfly(
         .map_or(0, |v| v.mrope_at(p_len)[0] as i32 - p_len as i32);
     target.set_visual(0, visual);
     let wants = Wants::roles(&drafter.core.graph, 0, &[Role::Tokens]);
-    let res = run_speculate(
-        target,
-        drafter,
-        req,
-        emit,
-        |_, d, pos, prompt, len, taps| {
-            if prompt.len() <= max_ctx && len > 0 {
-                let p = (pos + len - 1) as u32;
-                let seq = DflySeq {
-                    slot: 0,
-                    ctx_start: pos as u32,
-                    ctx_len: len,
-                    taps: taps.as_in(),
-                    anchor_row: len - 1,
-                    anchor_pos: p,
-                    mrope_delta,
-                    bonus_tok: d.mask_token,
-                };
-                d.step_batch(&[seq], Wants::NONE, true)?;
-            }
-            Ok(())
-        },
-        |_, _, pos, prompt, _, taps| {
-            Ok(DflyState {
-                pending_start: pos as u32,
-                pending_len: prompt.len() - pos,
-                pending_taps: taps,
-                mrope_delta,
-                spec,
-            })
-        },
-        |_, d, st, start, bonus_tok, rem| {
-            if rem == 0 {
-                if st.pending_len > 0 && st.pending_start as usize + st.pending_len <= max_ctx {
-                    let seq = DflySeq {
-                        slot: 0,
-                        ctx_start: st.pending_start,
-                        ctx_len: st.pending_len,
-                        taps: st.pending_taps.as_in(),
-                        anchor_row: st.pending_len - 1,
-                        anchor_pos: start as u32,
-                        mrope_delta: st.mrope_delta,
-                        bonus_tok: d.mask_token,
-                    };
-                    d.step_batch(&[seq], Wants::NONE, true)?;
-                }
-                return Ok(None);
-            }
-            let avail = d
-                .draft_k()
-                .min(st.spec.max_k())
-                .min(rem.saturating_sub(1))
-                .min(max_ctx.saturating_sub(start + 1));
-            if avail == 0 || start + d.draft_k() + 1 > max_ctx {
-                return Ok(None);
-            }
-            let seq = DflySeq {
-                slot: 0,
-                ctx_start: st.pending_start,
-                ctx_len: st.pending_len,
-                taps: st.pending_taps.as_in(),
-                anchor_row: st.pending_len - 1,
-                anchor_pos: start as u32,
-                mrope_delta: st.mrope_delta,
-                bonus_tok,
-            };
-            let mut ids = d.step_batch(&[seq], wants, true)?.pop().unwrap_or_default();
-            ids.truncate(avail);
-            Ok(Some(ids))
-        },
-        |_, _, st, start, _, commit, _, taps, _| {
-            st.pending_start = start as u32;
-            st.pending_len = commit;
-            st.pending_taps = taps;
-            Ok(())
-        },
-    );
+    let mut solo = DflySolo {
+        d: drafter,
+        max_ctx,
+        mrope_delta,
+        wants,
+        spec: Some(spec),
+    };
+    let res = run_solo(target, &mut solo, req, emit);
     target.set_visual(0, None);
     res
 }
 
-crate::batch_dual::impl_kept_peer!(DflyDrafter);
+impl SoloDraft for DflySolo<'_> {
+    type State = DflyState;
+
+    fn on_chunk(
+        &mut self,
+        _: &mut dyn Hooks,
+        pos: usize,
+        prompt: &[u32],
+        len: usize,
+        taps: TapsBuf,
+    ) -> Result<(), Error> {
+        let d = &mut *self.d;
+        if prompt.len() <= self.max_ctx && len > 0 {
+            let p = (pos + len - 1) as u32;
+            let seq = DflySeq {
+                slot: 0,
+                ctx_start: pos as u32,
+                ctx_len: len,
+                taps: taps.as_in(),
+                anchor_row: len - 1,
+                anchor_pos: p,
+                mrope_delta: self.mrope_delta,
+                bonus_tok: d.mask_token,
+            };
+            d.step_batch(&[seq], Wants::NONE, true)?;
+        }
+        Ok(())
+    }
+
+    fn init(&mut self, _: &mut dyn Hooks, at: Prefilled<'_>) -> Result<DflyState, Error> {
+        Ok(DflyState {
+            pending_start: at.pos as u32,
+            pending_len: at.prompt.len() - at.pos,
+            pending_taps: at.taps,
+            mrope_delta: self.mrope_delta,
+            spec: self.spec.take().expect("init runs once per request"),
+        })
+    }
+
+    fn draft(
+        &mut self,
+        t: &mut dyn Hooks,
+        st: &mut DflyState,
+        (start, bonus_tok, rem): (usize, u32, usize),
+        _: Option<GumbelKey>,
+    ) -> Result<Option<Vec<u32>>, Error> {
+        let (d, max_ctx) = (&mut *self.d, self.max_ctx);
+        if rem == 0 {
+            if st.pending_len > 0 && st.pending_start as usize + st.pending_len <= max_ctx {
+                let seq = DflySeq {
+                    slot: 0,
+                    ctx_start: st.pending_start,
+                    ctx_len: st.pending_len,
+                    taps: st.pending_taps.as_in(),
+                    anchor_row: st.pending_len - 1,
+                    anchor_pos: start as u32,
+                    mrope_delta: st.mrope_delta,
+                    bonus_tok: d.mask_token,
+                };
+                d.step_batch(&[seq], Wants::NONE, true)?;
+            }
+            return Ok(None);
+        }
+        let avail = d
+            .draft_k()
+            .min(st.spec.max_k())
+            .min(rem.saturating_sub(1))
+            .min(max_ctx.saturating_sub(start + 1));
+        if avail == 0 || start + d.draft_k() + 1 > max_ctx {
+            return Ok(None);
+        }
+        let seq = DflySeq {
+            slot: 0,
+            ctx_start: st.pending_start,
+            ctx_len: st.pending_len,
+            taps: st.pending_taps.as_in(),
+            anchor_row: st.pending_len - 1,
+            anchor_pos: start as u32,
+            mrope_delta: st.mrope_delta,
+            bonus_tok,
+        };
+        let t0 = Instant::now();
+        let mut ids = d
+            .step_batch(&[seq], self.wants, true)?
+            .pop()
+            .unwrap_or_default();
+        if crate::is_lead(t) {
+            SpecStats::record_draft_ms(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        ids.truncate(avail);
+        Ok(Some(ids))
+    }
+
+    fn advance(
+        &mut self,
+        _: &mut dyn Hooks,
+        st: &mut DflyState,
+        (start, _, commit, _): (usize, (usize, usize), usize, f64),
+        (_, taps): (&[u32], TapsBuf),
+        _: &mut SpecStats,
+        _: Option<(&[f32], usize)>,
+    ) -> Result<(), Error> {
+        st.pending_start = start as u32;
+        st.pending_len = commit;
+        st.pending_taps = taps;
+        Ok(())
+    }
+}

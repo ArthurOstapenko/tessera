@@ -82,6 +82,12 @@ fn diar_runner_streams() {
         )
         .is_ok()
     );
+    let sized = {
+        let guard = tessera_engine::sizer::sizing();
+        let _s = NemotronDiarRunner::open(&dir, &Settings::default()).unwrap();
+        guard.sized()
+    };
+    assert!(sized.weights > 0 && sized.largest > 0);
     let runner = NemotronDiarRunner::open(&dir, &Settings::default()).unwrap();
     assert_eq!(runner.config().diar.num_speakers, 4);
     assert!(!runner.device().is_empty());

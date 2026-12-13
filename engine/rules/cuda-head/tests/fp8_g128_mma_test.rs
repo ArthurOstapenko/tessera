@@ -17,7 +17,7 @@ fn fp8_mma_guards() {
     let f = form::named("fp8_g128").unwrap();
     let pf = Pins::default().pin("w", f);
     let g = linear(&[Dim::bounded(Rows, 16)], 512, 64);
-    for (arch, m) in [("sm_121", 4u64), ("sm_70", 8u64)] {
+    for (arch, m) in [("sm_121", 2u64), ("sm_90", 4u64), ("sm_70", 8u64)] {
         let p = Platform::preset("cuda", arch).unwrap();
         let d = Device::default().on(p).pinned(pf.clone());
         let steps = lower(&g, 0, &[(Rows, m)], &d).unwrap().steps;
@@ -32,6 +32,8 @@ fn fp8_mma_guards() {
     };
     let mut rng = Noise(9128);
     for (m, n, k, bf16, spike) in [
+        (3, 67, 512, true, false),
+        (4, 67, 512, false, false),
         (9, 67, 512, false, true),
         (5, 17, 1024, true, false),
         (16, 67, 1536, true, false),

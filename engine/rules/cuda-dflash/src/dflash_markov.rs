@@ -36,8 +36,13 @@ pub const MARKOV_ENTRIES: [&str; 10] = [
 tessera_lower::knob_table! {
     kernel "dspark_markov" as MarkovTune;
     single_max = 4096, knob 1..=1_048_576;
+    single_max = 16384, chip "sm_121";
     peaks_parts = 128, knob 1..=1024;
+    peaks_parts = 48, chip "sm_121";
     step_parts = 512, knob 1..=1024;
+    step_parts = 480, chip "sm_121";
+    step_p_tile = 8, knob 1..=16;
+    step_p_tile = 16, chip "sm_121";
     step_fuse = 1, knob 0..=1;
     enabled = 1, knob 0..=1;
 }
@@ -68,6 +73,7 @@ pub(crate) struct MarkovCfg {
     pub single_max: usize,
     pub peaks_parts: usize,
     pub step_parts: usize,
+    pub step_p_tile: usize,
     pub step_fuse: bool,
 }
 
@@ -105,7 +111,7 @@ impl Kind {
                 DM_WARPS * 8
             }
             Self::Conf => DM_WARPS * 4,
-            Self::StepPeaks => 1024 * 4 + DM_WARPS * 8,
+            Self::StepPeaks => DM_WARPS * 16 * 8,
             _ => 0,
         }
     }
@@ -131,6 +137,7 @@ impl Kind {
         self.whole,
         self.n_reads,
         self.flags,
+        self.p_tile,
         self.tune,
     )),
 )]
@@ -141,10 +148,35 @@ pub(crate) struct DSparkMarkov {
     pub whole: usize,
     pub n_reads: u8,
     pub flags: u8,
+    pub p_tile: u8,
     pub tune: base::Tune,
 }
 
 impl DSparkMarkov {
+    fn step_p_tile(&self) -> usize {
+        usize::from(self.p_tile.max(1)).min(self.dims[0].max(1))
+    }
+
+    fn step_dyn_smem(&self) -> usize {
+        if self.kind == Kind::StepPeaks {
+            let pt = self.step_p_tile();
+            let rank = self.dims[2];
+            let p_pad = if pt <= 8 { 8 } else { 16 };
+            let sm_x = (p_pad * ((rank >> 1) + 1) * 4).next_multiple_of(16);
+            let w_stride = if rank.is_multiple_of(64) {
+                64
+            } else if rank.is_multiple_of(32) {
+                32
+            } else {
+                24
+            };
+            let sm_w = DM_WARPS * 16 * w_stride * 2;
+            sm_w + sm_x
+        } else {
+            0
+        }
+    }
+
     fn work_elems(&self) -> usize {
         let [d0, d1, d2, d3] = self.dims;
         match self.kind {
@@ -166,13 +198,16 @@ impl DSparkMarkov {
             Kind::Winner => d0.div_ceil(WINNER_THREADS),
             Kind::Pack => (d0 * d1).div_ceil(PACK_THREADS),
             Kind::Conf => d0 * d1,
-            Kind::StepPeaks => d0 * d3,
+            Kind::StepPeaks => d0.div_ceil(self.step_p_tile()) * d3,
         }
     }
 }
 
 fn dm_needs(k: &DSparkMarkov) -> Needs {
-    PORT.module.needs(k.kind.smem_bytes(), k.kind.threads())
+    Needs {
+        dynamic_shared: k.step_dyn_smem(),
+        ..PORT.module.needs(k.kind.smem_bytes(), k.kind.threads())
+    }
 }
 
 fn dm_accepts(k: &DSparkMarkov, i: usize, f: &dyn Stored) -> bool {
@@ -303,6 +338,7 @@ fn dm_launches(k: &DSparkMarkov, step: &Step) -> Vec<Launch> {
             Arg::count(k.whole),
             Arg::count(k.first),
             Arg::count(d3),
+            Arg::count(k.step_p_tile()),
             Arg::count(usize::from(k.flags)),
         ]),
     }
@@ -355,11 +391,19 @@ fn dm_load(k: &DSparkMarkov, _: usize) -> Option<Load> {
             (d2 + d3).div_ceil(DM_THREADS * 4) as f64,
         ),
         Kind::StepPeaks => {
-            let rows_per_warp = d1.div_ceil(d3.max(1)).div_ceil(DM_THREADS / 32).max(1);
+            let p_blocks = d0.div_ceil(k.step_p_tile());
+            let g = (d2 / 8).next_power_of_two().clamp(1, 32);
+            let rows_per_warp = 32 / g;
+            let rows_per_cta = (DM_THREADS / 32) * rows_per_warp;
+            let iters = d1.div_ceil(d3.max(1)).div_ceil(rows_per_cta).max(1);
             (
-                vec![b(0, d0 * d2), (d1 * d2 * 2) as f64, b(1, d0 * d1)],
+                vec![
+                    b(0, d0 * d2),
+                    (p_blocks * d1 * d2 * 2) as f64,
+                    b(1, d0 * d1),
+                ],
                 (d0 * d3 * 8) as f64,
-                (rows_per_warp * d2.div_ceil(256)) as f64,
+                (iters * d2.div_ceil(g * 8)) as f64,
             )
         }
     };
@@ -406,6 +450,7 @@ fn check_markov(
         single_max: mt.single_max(),
         peaks_parts: mt.peaks_parts(),
         step_parts: mt.step_parts(),
+        step_p_tile: mt.step_p_tile(),
         step_fuse: mt.step_fuse() != 0,
     };
     let tune = port.tune(&tree.knobs, &target);

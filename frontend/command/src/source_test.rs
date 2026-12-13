@@ -1,4 +1,4 @@
-use crate::source::{Origin, Source, Stop, needs_adapter, router_origin, split};
+use crate::source::{Origin, Source, Stop, needs_adapter, peers_count, router_origin, split};
 use tessera_engine::progress::Progress;
 
 const GLM53: &str = concat!(
@@ -26,6 +26,15 @@ fn parses_hub_models() {
     for bad in ["hf:", "hf:a", "hf:a/", "hf:a/b/c", "hf:a/b@"] {
         assert!(origin(bad).is_none(), "{bad}");
     }
+}
+
+#[test]
+fn recipe_room() {
+    use crate::size::check_room;
+    let free = 6 << 30;
+    assert!(check_room(free, free).is_ok());
+    let error = check_room(15_910_108_672, free).unwrap_err();
+    assert!(error.to_string().contains("15.91 GB"));
 }
 
 /// A recipe's module rules ride in the serve options.
@@ -103,6 +112,9 @@ fn parses_router_origin() {
     ));
     assert!(matches!(router_origin(GLM53), Ok(Origin::Recipe(_))));
     assert!(matches!(router_origin("models/qwen"), Ok(Origin::Model(_))));
+    assert_eq!(peers_count(&words(&["--peers", "a:1,b:2"])), Some(2));
+    assert_eq!(peers_count(&words(&["--ranks", "4"])), Some(4));
+    assert_eq!(peers_count(&words(&["--ranks", "0"])), None);
 }
 
 #[test]

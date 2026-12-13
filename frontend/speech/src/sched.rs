@@ -673,11 +673,12 @@ impl Scheduler {
         let queue = Arc::new(Queue::new());
         let q = queue.clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<SpeechInfo, String>>(1);
+        let scopes = tessera_engine::sizer::Scopes::current();
         let handle = thread::Builder::new()
             .name("speech-engine".into())
             .stack_size(8 << 20)
             .spawn(move || {
-                let (runner, codec, info) = match init() {
+                let (runner, codec, info) = match scopes.run(init) {
                     Ok(v) => v,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));

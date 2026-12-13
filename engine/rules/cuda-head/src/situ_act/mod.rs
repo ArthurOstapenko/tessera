@@ -14,11 +14,13 @@ const SRC: &str = include_str!("kernel.cu");
 const ACT_THREADS: usize = 256;
 const ALL_BF16: u32 = 1 | 2 | 256;
 
-tessera_device::device_module!(act_module = Cuda("situ_act.kernel", SRC));
+tessera_device::device_module!(act_module, act_module_with = Cuda("situ_act.kernel", SRC));
 
 tessera_lower::knob_table! {
     kernel "situ_act_cuda" as ActTune;
     enable = 1, knob 0..=1;
+    fast_tanh = 0, knob 0..=1;
+    fast_tanh = 1, rows 1..=256;
 }
 
 fn form_bf16(form: &dyn Stored) -> Option<bool> {
@@ -55,6 +57,7 @@ fn elem_bytes(bf16: bool) -> usize {
         self.g_half.to_bits(),
         self.u_inv.to_bits(),
         self.u_cap.to_bits(),
+        self.fast_tanh,
     )),
     row_slice = (rows, 1, 1, 3, 0, 0),
     pdl,
@@ -68,6 +71,7 @@ struct SituActCuda {
     g_half: f32,
     u_inv: f32,
     u_cap: f32,
+    fast_tanh: bool,
 }
 
 impl SituActCuda {
@@ -98,7 +102,8 @@ fn act_source(k: &SituActCuda) -> Source {
     } else {
         "situ_act_gen"
     };
-    Source::cuda(act_module(), entry)
+    let fast_tanh = k.fast_tanh && k.all_bf16();
+    act_module_with(entry, [("SITU_FAST_TANH", usize::from(fast_tanh))])
 }
 
 fn act_load(k: &SituActCuda, _: usize) -> Option<Load> {
@@ -265,9 +270,11 @@ fn propose_act(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         rows: rows as u64,
         chip: &tree.chip,
     };
-    if ActTune::at(&tree.knobs, tgt).enable() == 0 {
+    let tune = ActTune::at(&tree.knobs, tgt);
+    if tune.enable() == 0 {
         return None;
     }
+    let fast_tanh = tune.fast_tanh() != 0;
     u32::try_from(len).ok()?;
     for (g_t, u_t) in [(a, b), (b, a)] {
         let Some(g) = match_gate(tree, g_t) else {
@@ -300,6 +307,7 @@ fn propose_act(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             g_half: g.g_half,
             u_inv,
             u_cap,
+            fast_tanh,
         };
         u32::try_from(len.div_ceil(kernel.block_elems())).ok()?;
         return Some(vec![Draft::new(kernel, [g.gate, up], len)]);

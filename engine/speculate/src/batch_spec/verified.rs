@@ -127,10 +127,13 @@ impl ActiveSeq {
         if spec_n > 0
             && !self.cancelled
             && let Some(cb) = &mut self.sink
-            && !SpecStats::emit(spec_n, spec_acc, cb)
         {
-            self.cancelled = true;
-            let _ = cb(Event::Done(Reason::Stop));
+            let (drafter, suffix) = self.suffix.split_counts(spec_n, spec_acc);
+            SpecStats::record_source_metrics(drafter, suffix);
+            if !SpecStats::emit(spec_n, spec_acc, cb) {
+                self.cancelled = true;
+                let _ = cb(Event::Done(Reason::Stop));
+            }
         }
         let (done, sent) = match (gv, &mut self.guided) {
             (Some(gv), Some(g)) => {

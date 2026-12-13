@@ -2,29 +2,32 @@
 
 use crate::http::{Body, Request, Response};
 use crate::wire::{self, Chat, Common, Completion, Prompt, Refusal, ResponseFormat, bad, refuse};
-use crate::{Model, Slot, Usage, feed_stream, take_meta, with_model};
+use crate::{Fed, Model, Slot, Usage, take_meta, with_model};
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use tessera_chat::{ResponseEvent, ResponseParser, ToolCall};
-use tessera_engine::{Ask, Sampling};
+use tessera_engine::Ask;
 use tessera_tasks::api::watch::watched;
 use tessera_tasks::api::{Finish, Params, Refused, Step, StepLogprob, ToolChoice, text_logprobs};
 
-/// Validates raw sampling knobs. `model` fills unset ones.
-pub(crate) fn sampling(
-    model: &tessera_tasks::api::SamplingDefaults,
-    temperature: Option<f32>,
-    think_temperature: Option<f32>,
-    top_p: Option<f32>,
-    top_k: Option<i64>,
-    min_p: Option<f32>,
-    seed: Option<i64>,
-) -> Result<Sampling, Refusal> {
-    model
-        .resolve(temperature, think_temperature, top_p, top_k, min_p, seed)
-        .map_err(|(msg, field)| bad(msg, field))
+/// Validates a body's raw sampling knobs. `model` fills unset ones.
+macro_rules! sampling {
+    ($model:expr, $c:expr) => {
+        $model
+            .default_sampling
+            .resolve(
+                $c.temperature,
+                $c.think_temperature,
+                $c.top_p,
+                $c.top_k,
+                $c.min_p,
+                $c.seed,
+            )
+            .map_err(|(msg, field)| $crate::wire::bad(msg, field))
+    };
 }
+pub(crate) use sampling;
 
 /// An answer's OpenAI shape.
 #[derive(Clone, Copy, PartialEq)]
@@ -59,6 +62,7 @@ struct Started {
     logprobs: bool,
     parsing: Parsing,
     steps: mpsc::Receiver<Step>,
+    ask: AskHold,
 }
 
 fn finish(f: Finish, called: bool) -> &'static str {
@@ -138,15 +142,51 @@ pub(crate) fn budget(
     }
 }
 
+/// Shared handle releasing a request's profile hold once.
+#[derive(Clone)]
+pub(crate) struct AskHold(Option<Arc<Mutex<Option<Ask>>>>);
+impl AskHold {
+    pub(crate) fn release(&self) {
+        let ask = self
+            .0
+            .as_ref()
+            .and_then(|a| a.lock().unwrap_or_else(|e| e.into_inner()).take());
+        drop(ask);
+    }
+}
+impl Drop for AskHold {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+/// Sends steps to `sink`, releasing `ask` before `Done`.
+pub(crate) fn sender(
+    sink: mpsc::Sender<Step>,
+    ask: Option<Ask>,
+) -> (impl FnMut(Step) -> bool, AskHold) {
+    let shared = ask.map(|a| Arc::new(Mutex::new(Some(a))));
+    let hold = AskHold(shared.clone());
+    let emit = move |step: Step| {
+        if matches!(step, Step::Done { .. }) {
+            hold.release();
+        }
+        let sent = sink.send(step).is_ok();
+        if !sent {
+            hold.release();
+        }
+        sent
+    };
+    (emit, AskHold(shared))
+}
+
 /// Starts the answer to `prompt` on the model's generator.
 fn start(
     model: &Model,
     kind: Kind,
     (prompt, images): (Vec<u32>, Vec<Vec<u8>>),
-    asked: Option<usize>,
     common: Common,
     parsing: Parsing,
-    mut ask: Option<Ask>,
+    ask: Option<Ask>,
 ) -> Result<Started, Refusal> {
     let generator = model
         .generator
@@ -155,15 +195,7 @@ fn start(
     if prompt.is_empty() {
         return Err(bad("the prompt is empty", "prompt"));
     }
-    let sampling = sampling(
-        &model.default_sampling,
-        common.temperature,
-        common.think_temperature,
-        common.top_p,
-        common.top_k,
-        common.min_p,
-        common.seed,
-    )?;
+    let sampling = sampling!(model, common)?;
     let penalties = common.penalties()?;
     let thinking = common.thinking()?;
     let sequence = common.sequence()?;
@@ -175,7 +207,7 @@ fn start(
             .map_err(|e| bad(e.to_string(), "messages"))?;
         (expanded, Some(vis))
     };
-    let max_tokens = budget(model, prompt.len(), asked, "max_tokens")?;
+    let max_tokens = budget(model, prompt.len(), common.max_tokens, "max_tokens")?;
     let min_tokens = common.min_tokens.unwrap_or(0);
     if min_tokens > max_tokens {
         return Err(bad("min_tokens must not exceed max_tokens", "min_tokens"));
@@ -201,15 +233,7 @@ fn start(
     let (sink, steps) = mpsc::channel();
     let prompt_tokens = prompt.len();
     let (id, route) = fresh_id(kind);
-    let each = move |step: Step| {
-        let last = matches!(step, Step::Done { .. });
-        let sent = sink.send(step).is_ok();
-        // The answer ended, or the client left.
-        if last || !sent {
-            drop(ask.take());
-        }
-        sent
-    };
+    let (each, ask) = sender(sink, ask);
     let each = watched(&id, route, &model.info.name, prompt_tokens, each);
     generator
         .generate_visual(prompt, visual, params, Box::new(each))
@@ -227,6 +251,7 @@ fn start(
         logprobs: logprobs.is_some(),
         parsing,
         steps,
+        ask,
     })
 }
 
@@ -247,19 +272,11 @@ fn complete(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Ref
             _ => return Err(bad("give one prompt per request", "prompt")),
         },
     };
-    start(
-        model,
-        Kind::Text,
-        (prompt, Vec::new()),
-        c.common.max_tokens,
-        c.common,
-        parsing,
-        ask,
-    )
+    start(model, Kind::Text, (prompt, vec![]), c.common, parsing, ask)
 }
 
 fn chat(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Refusal> {
-    let c: Chat = wire::parse(model, body)?;
+    let mut c: Chat = wire::parse(model, body)?;
     let given_tools = c.messages.tools.as_deref().unwrap_or(&[]);
     let allowed_tools: Vec<String> = given_tools
         .iter()
@@ -295,7 +312,7 @@ fn chat(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Refusal
         .tokens
         .encode_chat(&prompt)
         .map_err(|e| bad(e.to_string(), "messages"))?;
-    let asked = c.max_completion_tokens.or(c.common.max_tokens);
+    c.common.max_tokens = c.max_completion_tokens.or(c.common.max_tokens);
     let parsing = Parsing {
         parser,
         tools: has_tools,
@@ -308,15 +325,7 @@ fn chat(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Refusal
         forced_prefix,
         thinking_budget,
     };
-    start(
-        model,
-        Kind::Chat,
-        (prompt, images),
-        asked,
-        c.common,
-        parsing,
-        ask,
-    )
+    start(model, Kind::Chat, (prompt, images), c.common, parsing, ask)
 }
 
 impl Started {
@@ -356,22 +365,6 @@ impl Started {
         json!({"index": 0, "delta": delta, "logprobs": logprobs, "finish_reason": reason})
     }
 
-    fn missing_call(&self) -> Refusal {
-        missing_call(&self.parsing.tool_choice)
-    }
-
-    fn check_call_name(&self, name: &str) -> Result<(), Refusal> {
-        check_call_name(&self.parsing.tool_choice, &self.parsing.allowed_tools, name)
-    }
-
-    fn check_calls(&self, calls: &[ToolCall]) -> Result<(), Refusal> {
-        check_calls(
-            &self.parsing.tool_choice,
-            &self.parsing.allowed_tools,
-            calls,
-        )
-    }
-
     fn chat_choice(
         &self,
         text: &str,
@@ -399,7 +392,7 @@ impl Started {
             false => 1.min(parsed.tool_calls.len()),
         };
         let chosen = &parsed.tool_calls[..limit];
-        self.check_calls(chosen)?;
+        check_calls(&p.tool_choice, &p.allowed_tools, chosen)?;
         let called = !chosen.is_empty();
         let mut msg = Map::new();
         msg.insert("role".into(), json!("assistant"));
@@ -455,7 +448,7 @@ impl Started {
         let Some((text, finish, usage, logprobs)) =
             collect_steps(&self.steps, p.parser.as_ref(), flags, &p.forced_prefix)
         else {
-            return refuse(500, "the inference worker stopped", None).into();
+            return refuse(500, STOPPED, None).into();
         };
         let choice = match self.choice(&text, Some(finish), &logprobs) {
             Ok(choice) => choice,
@@ -504,11 +497,7 @@ impl Started {
             };
             let choice = match self.choice(&text, end.as_ref().map(|(f, _)| *f), &chunk_lps) {
                 Ok(choice) => choice,
-                Err(refused) => {
-                    send(refused.body());
-                    let _ = out.send("[DONE]".into());
-                    return;
-                }
+                Err(refused) => return self.done(out, Some(refused.body())),
             };
             if !send(self.body(json!([choice]), None)) {
                 return;
@@ -517,13 +506,11 @@ impl Started {
                 if self.usage {
                     send(self.body(json!([]), Some(&usage)));
                 }
-                let _ = out.send("[DONE]".into());
-                return;
+                return self.done(out, None);
             }
         }
         // The steps stopped before `Done`.
-        send(refuse(500, "the inference worker stopped", None).body());
-        let _ = out.send("[DONE]".into());
+        self.done(out, Some(refuse(500, STOPPED, None).body()));
     }
 
     /// Streams parsed content, reasoning and tool calls.
@@ -551,23 +538,16 @@ impl Started {
             send(self.body(json!([choice]), None))
         };
         let p = &self.parsing;
+        let check = |name: &str| check_call_name(&p.tool_choice, &p.allowed_tools, name);
         let mut stream = parser.stream_with(p.tools, p.thinking, p.content);
-        let mut events = Vec::new();
+        let mut fed = Fed::default();
         let mut pending_content: Vec<String> = Vec::new();
         let mut calls = 0usize;
         let mut active_call: Option<usize> = None;
         let mut suppress_call = false;
-        let mut reasoning = 0usize;
         let mut seen = 0usize;
         if !p.forced_prefix.is_empty() {
-            feed_stream(
-                &mut stream,
-                Some(0),
-                &p.forced_prefix,
-                false,
-                &mut events,
-                &mut reasoning,
-            );
+            fed.feed(&mut stream, Some(0), &p.forced_prefix, false);
         }
         let mut step_lp: Vec<StepLogprob> = Vec::new();
         let mut spec = None;
@@ -576,15 +556,8 @@ impl Started {
                 continue;
             };
             let (tok, text, end) = next_step(step, &mut seen);
-            feed_stream(
-                &mut stream,
-                tok,
-                &text,
-                end.is_some(),
-                &mut events,
-                &mut reasoning,
-            );
-            for event in events.drain(..) {
+            fed.feed(&mut stream, tok, &text, end.is_some());
+            for event in fed.events.drain(..) {
                 let delta = match event {
                     ResponseEvent::Content(s) => {
                         if forced && calls == 0 {
@@ -598,10 +571,8 @@ impl Started {
                         if !self.parsing.parallel_tools && calls > 0 {
                             continue;
                         }
-                        if let Err(refused) = self.check_call_name(&tc.function.name) {
-                            send(refused.body());
-                            let _ = out.send("[DONE]".into());
-                            return;
+                        if let Err(refused) = check(&tc.function.name) {
+                            return self.done(out, Some(refused.body()));
                         }
                         for held in pending_content.drain(..) {
                             if !send_delta(json!({"content": held}), None, &[]) {
@@ -617,10 +588,8 @@ impl Started {
                             suppress_call = true;
                             continue;
                         }
-                        if let Err(refused) = self.check_call_name(&name) {
-                            send(refused.body());
-                            let _ = out.send("[DONE]".into());
-                            return;
+                        if let Err(refused) = check(&name) {
+                            return self.done(out, Some(refused.body()));
                         }
                         for held in pending_content.drain(..) {
                             if !send_delta(json!({"content": held}), None, &[]) {
@@ -664,23 +633,28 @@ impl Started {
             }
             if let Some((reason, tokens, cached)) = end {
                 if forced && calls == 0 {
-                    send(self.missing_call().body());
-                    let _ = out.send("[DONE]".into());
-                    return;
+                    return self.done(out, Some(missing_call(&p.tool_choice).body()));
                 }
                 let chunk_lps = std::mem::take(&mut step_lp);
                 if !send_delta(json!({}), Some(finish(reason, calls > 0)), &chunk_lps) {
                     return;
                 }
                 if self.usage {
-                    let u = (tokens, reasoning.min(tokens), cached, spec.take());
+                    let u = (tokens, fed.reasoning.min(tokens), cached, spec.take());
                     send(self.body(json!([]), Some(&u)));
                 }
-                let _ = out.send("[DONE]".into());
-                return;
+                return self.done(out, None);
             }
         }
-        send(refuse(500, "the inference worker stopped", None).body());
+        self.done(out, Some(refuse(500, STOPPED, None).body()));
+    }
+
+    /// Releases any profile hold, then sends `last` and `[DONE]`.
+    fn done(&self, out: &mpsc::Sender<String>, last: Option<Value>) {
+        self.ask.release();
+        if let Some(v) = last {
+            let _ = out.send(v.to_string());
+        }
         let _ = out.send("[DONE]".into());
     }
 
@@ -689,13 +663,17 @@ impl Started {
             return self.whole();
         }
         let (out, events) = mpsc::channel();
+        let guard = self.ask.clone();
         std::thread::spawn(move || self.forward(&out));
         Response {
             status: 200,
-            body: Body::Events(events),
+            body: Body::Events(crate::http::Events::guarded(events, guard)),
         }
     }
 }
+
+/// The error when steps end before `Done`.
+pub(crate) const STOPPED: &str = "the inference worker stopped";
 
 /// Asks to profile launches while the answer runs.
 const PROFILE: &str = "x-tessera-profile";
@@ -888,24 +866,16 @@ pub(crate) fn collect_steps(
     forced_prefix: &str,
 ) -> Option<(String, Finish, Usage, Vec<StepLogprob>)> {
     let mut text = forced_prefix.to_string();
-    let mut reasoning = 0usize;
     let mut stream = parser.map(|p| p.stream_with(tools, thinking, content));
-    let mut events = Vec::new();
+    let mut fed = Fed::default();
     let mut seen = 0usize;
     let mut logprobs = Vec::new();
     let mut spec = None;
     if !forced_prefix.is_empty()
         && let Some(s) = &mut stream
     {
-        feed_stream(
-            s,
-            Some(0),
-            forced_prefix,
-            false,
-            &mut events,
-            &mut reasoning,
-        );
-        events.clear();
+        fed.feed(s, Some(0), forced_prefix, false);
+        fed.events.clear();
     }
     while let Ok(step) = steps.recv() {
         let Some(step) = take_meta(step, &mut logprobs, &mut spec) else {
@@ -913,8 +883,8 @@ pub(crate) fn collect_steps(
         };
         let (tok, piece, end) = next_step(step, &mut seen);
         if let Some(s) = &mut stream {
-            events.clear();
-            feed_stream(s, tok, &piece, end.is_some(), &mut events, &mut reasoning);
+            fed.events.clear();
+            fed.feed(s, tok, &piece, end.is_some());
         }
         text += &piece;
         if let Some((finish, tokens, cached)) = end {
@@ -923,14 +893,10 @@ pub(crate) fn collect_steps(
                     .as_ref()
                     .is_some_and(|s| s.unclosed_initial_thinking())
             {
-                reasoning = 0;
+                fed.reasoning = 0;
             }
-            return Some((
-                text,
-                finish,
-                (tokens, reasoning.min(tokens), cached, spec),
-                logprobs,
-            ));
+            let usage = (tokens, fed.reasoning.min(tokens), cached, spec);
+            return Some((text, finish, usage, logprobs));
         }
     }
     None

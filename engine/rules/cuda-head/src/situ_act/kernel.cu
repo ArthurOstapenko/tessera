@@ -6,13 +6,24 @@ using namespace tessera;
 
 #if defined(TESSERA_CUDA)
 
+#if !defined(SITU_FAST_TANH)
+#define SITU_FAST_TANH 1
+#endif
+
 namespace {
 
 constexpr u32 SITU_ACT_THREADS = 256u;
 constexpr u32 SITU_ACT_MIN_BLK = 2u;
 
 TESSERA_FN float situ_ctanh(float v) {
-    return tanhf(fminf(fmaxf(v, -8.0f), 8.0f));
+    float c = fminf(fmaxf(v, -8.0f), 8.0f);
+#if SITU_FAST_TANH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    float y;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(c));
+    return y;
+#else
+    return tanhf(c);
+#endif
 }
 
 TESSERA_FN float situ_eval(

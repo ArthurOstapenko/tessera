@@ -71,6 +71,10 @@ impl Offer for CpShapeOffer<'_> {
     fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
         self.inner.mixed_widths(name)
     }
+
+    fn is_decoded_float(&self, name: &str) -> bool {
+        self.inner.is_decoded_float(name)
+    }
     fn packed_rows(&self, name: &str, rows: (usize, usize)) -> Read<Vec<u8>> {
         match self.overrides.get(name) {
             Some(&(_, cols, Stored::Form(form))) => Ok(vec![0u8; rows.1 * form.bytes(cols)]),

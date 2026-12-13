@@ -50,9 +50,9 @@ static inline float round_io1(float v, bool io_bf16) {
 
 // Scalar peer slot read for widths off the vec4 grid.
 static inline float norm_peer1(ulong slot_ptr, uint idx, const uint wire) {
-    if (wire == WIRE_BF16) return from_bf16_u16(((__global const ushort*)slot_ptr)[idx]);
-    if (wire == WIRE_FP16) return from_fp16_u16(((__global const ushort*)slot_ptr)[idx]);
-    return ((__global const float*)slot_ptr)[idx];
+    if (wire == WIRE_BF16) return from_bf16_u16(load_u16_at(slot_ptr, idx));
+    if (wire == WIRE_FP16) return from_fp16_u16(load_u16_at(slot_ptr, idx));
+    return load_fresh_f32(((__global const float*)slot_ptr) + idx);
 }
 
 static inline float norm_sq4(float4 v) {
@@ -70,7 +70,9 @@ static inline float norm_wg_sum(float v, __local float* red, uint nt) {
         red[0] = total;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    return red[0];
+    float res = red[0];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return res;
 }
 
 // Rank-ordered fp32 sum of one vec4 column.
@@ -231,7 +233,11 @@ static inline void hc_post_body(
 static inline bool fused_push(
     __global const ulong* areas, ulong mine, ulong seq, uint me, uint nr,
     ulong src, uint n, bool io_bf16, const uint wire,
-    ulong max_spins, __global uint* fault, __local int* stop) {
+    ulong max_spins, __global uint* fault, __local int* stop, __local int* sh_last) {
+    if (!spin_peers(areas, mine, seq, me, nr, seq - (ulong)2, true,
+                    max_spins, fault, stop, sh_last)) {
+        return false;
+    }
     uint vec4s, lo4, hi4;
     chunk_slice(n, group_blocks(), &vec4s, &lo4, &hi4, wire);
     bool src_al = io_aligned(src, io_bf16);
@@ -275,6 +281,7 @@ static inline void fused_finish(
         uint rows, uint width, uint eps_bits, uint w_bf16,                                  \
         uint nr, uint me, uint sched, ulong timeout_ticks) {                                \
         __local int stop[1];                                                                \
+        __local int sh_last[1];                                                             \
         __local ulong sh_seq[1];                                                            \
         __local float red[P2P_FUSED_THREADS];                                               \
         ulong seq = 0ul;                                                                    \
@@ -282,7 +289,7 @@ static inline void fused_finish(
         bool io_bf16 = (sched & SCHED_IO_BF16) != 0u;                                       \
         uint n = rows * width;                                                              \
         if (!fused_push(areas, areas[me], seq, me, nr, src, n, io_bf16, (WIRE), max_spins,  \
-                        fault, stop)) return;                                               \
+                        fault, stop, sh_last)) return;                                      \
         sum_norm_body(areas, seq, me, nr, src, resid, weight, out, save, rows, width,       \
                       eps_bits, w_bf16, io_bf16, (WIRE), red);                              \
         fused_finish(areas, seq_ptr, seq, me, nr);                                          \
@@ -297,13 +304,14 @@ static inline void fused_finish(
         uint rows, uint hc, uint hidden, uint flags,                                        \
         uint nr, uint me, uint sched, ulong timeout_ticks) {                                \
         __local int stop[1];                                                                \
+        __local int sh_last[1];                                                             \
         __local ulong sh_seq[1];                                                            \
         ulong seq = 0ul;                                                                    \
         P2P_BEGIN(fault, seq_ptr, timeout_ticks, seq);                                      \
         bool io_bf16 = (sched & SCHED_IO_BF16) != 0u;                                       \
         uint n = rows * hidden;                                                             \
         if (!fused_push(areas, areas[me], seq, me, nr, src, n, io_bf16, (WIRE), max_spins,  \
-                        fault, stop)) return;                                               \
+                        fault, stop, sh_last)) return;                                      \
         hc_post_body(areas, seq, me, nr, src, hyper, inj, out, rows, hc, hidden, flags,     \
                      io_bf16, (WIRE));                                                      \
         fused_finish(areas, seq_ptr, seq, me, nr);                                          \

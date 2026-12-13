@@ -13,10 +13,16 @@ mod depth;
 #[cfg(test)]
 mod depth_test;
 mod length;
+#[cfg(test)]
+mod length_test;
+mod tuned;
 
-pub use length::{DFlashState, DFlashTiming, DraftAction, SkipCooldown, StepTiming};
+pub use length::{
+    DFlashState, DFlashTiming, DraftAction, SkipCooldown, SkipEvent, SkipState, StepTiming,
+};
 use length::{pow2_levels, row_bucket_levels};
 pub use tessera_run::StagedTaps;
+pub use tuned::SkipCfg;
 
 tessera_engine_settings::declare_registry!(SPEC = "speculative");
 tessera_engine_settings::declare_metric!(
@@ -31,6 +37,49 @@ tessera_engine_settings::declare_metric!(
     ACCEPTED in SPEC = Counter "tessera:spec_accepted_tokens_total",
     "Draft tokens accepted by the target model."
 );
+macro_rules! spec_source {
+    ($s:ident = $sn:literal, $sh:literal; $d:ident = $dn:literal, $dh:literal; $a:ident = $an:literal, $ah:literal) => {
+        tessera_engine_settings::declare_metric!($s in SPEC = Counter $sn, $sh);
+        tessera_engine_settings::declare_metric!($d in SPEC = Counter $dn, $dh);
+        tessera_engine_settings::declare_metric!($a in SPEC = Counter $an, $ah);
+    };
+}
+spec_source!(
+    DRAFTER_STEPS = "tessera:spec_drafter_steps_total", "Verify steps with model-drafter tokens.";
+    DRAFTER_DRAFTED = "tessera:spec_drafter_draft_tokens_total", "Model-drafter tokens verified by the target model.";
+    DRAFTER_ACCEPTED = "tessera:spec_drafter_accepted_tokens_total", "Model-drafter tokens accepted by the target model."
+);
+spec_source!(
+    SUFFIX_STEPS = "tessera:spec_suffix_steps_total", "Verify steps with suffix-matched draft tokens.";
+    SUFFIX_DRAFTED = "tessera:spec_suffix_draft_tokens_total", "Suffix-matched draft tokens verified by the target model.";
+    SUFFIX_ACCEPTED = "tessera:spec_suffix_accepted_tokens_total", "Suffix-matched draft tokens accepted by the target model."
+);
+tessera_engine_settings::declare_metric!(
+    SUFFIX_BYPASS_STEPS in SPEC = Counter "tessera:spec_suffix_bypass_steps_total",
+    "Verify steps served purely by suffix bypass."
+);
+tessera_engine_settings::declare_metric!(
+    SKIP_STEPS in SPEC = Counter "tessera:spec_skip_steps_total",
+    "Draft steps skipped by adaptive skip-drafting."
+);
+tessera_engine_settings::declare_metric!(
+    DRAFT_US in SPEC = Counter "tessera:spec_draft_us_total",
+    "Cumulative drafter forward time in microseconds."
+);
+tessera_engine_settings::declare_metric!(
+    VERIFY_US in SPEC = Counter "tessera:spec_verify_us_total",
+    "Cumulative target verify time in microseconds."
+);
+tessera_engine_settings::declare_metric!(
+    TREE_NODES in SPEC = Counter "tessera:spec_tree_nodes_total",
+    "Speculative tree draft nodes verified by the target model."
+);
+
+fn add_ms(metric: &tessera_engine_settings::metrics::Metric, ms: f64) {
+    if ms.is_finite() && ms > 0.0 {
+        metric.add((ms * 1e3).round() as u64);
+    }
+}
 
 /// Speculative decoding telemetry for one generation call.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +119,53 @@ impl SpecStats {
         STEPS.add(1);
         DRAFTED.add(drafted as u64);
         ACCEPTED.add(accepted as u64);
+    }
+
+    /// Updates per-source Prometheus counters for one verify step.
+    pub fn record_source_metrics(
+        (drafter_n, drafter_acc): (usize, usize),
+        (suffix_n, suffix_acc): (usize, usize),
+    ) {
+        if drafter_n > 0 {
+            DRAFTER_STEPS.add(1);
+            DRAFTER_DRAFTED.add(drafter_n as u64);
+            DRAFTER_ACCEPTED.add(drafter_acc as u64);
+        }
+        if suffix_n > 0 {
+            SUFFIX_STEPS.add(1);
+            SUFFIX_DRAFTED.add(suffix_n as u64);
+            SUFFIX_ACCEPTED.add(suffix_acc as u64);
+            if drafter_n == 0 {
+                SUFFIX_BYPASS_STEPS.add(1);
+            }
+        }
+    }
+
+    /// Starts a process-global delta window over the speculative counter registry.
+    pub fn metrics_window() -> tessera_engine_settings::metrics::CounterWindow {
+        tessera_engine_settings::metrics::CounterWindow::start(&SPEC)
+    }
+
+    /// Records one adaptively skipped draft step in Prometheus metrics.
+    pub fn record_skip() {
+        SKIP_STEPS.add(1);
+    }
+
+    /// Records drafter forward time (in milliseconds) in microsecond metrics.
+    pub fn record_draft_ms(ms: f64) {
+        add_ms(&DRAFT_US, ms);
+    }
+
+    /// Records target verify time (in milliseconds) in microsecond metrics.
+    pub fn record_verify_ms(ms: f64) {
+        add_ms(&VERIFY_US, ms);
+    }
+
+    /// Records verified speculative tree draft nodes in Prometheus metrics.
+    pub fn record_tree_nodes(nodes: usize) {
+        if nodes > 0 {
+            TREE_NODES.add(nodes as u64);
+        }
     }
 
     /// Records one verify step, updates metrics, and sends `Event::Spec`.
@@ -229,6 +325,7 @@ pub struct SpecLen {
     seed_cost: CostModel,
     timing: StepTiming,
     verify_tbl: [f64; MAX_K + 2],
+    verify_curve: (f64, f64, f64),
     pub seed: [f64; MAX_K + 1],
     pn: [f64; MAX_K + 1],
     pk: [f64; MAX_K + 1],
@@ -243,6 +340,10 @@ pub struct SpecLen {
     pub(super) allow_zero: bool,
     /// True for single-pass block drafters, false for chained drafters.
     block_draft: bool,
+    /// Draft log-prob sharpening divisor in milli (`1000` = `1.0`).
+    pub(super) lp_scale_milli: u32,
+    /// Cooldown thresholds for `k = 0` skip-drafting.
+    pub(super) skip: SkipCfg,
 }
 
 impl SpecLen {
@@ -262,6 +363,7 @@ impl SpecLen {
             seed_cost: cost,
             timing,
             verify_tbl: timing.verify_table(cost),
+            verify_curve: timing.fit_curve(cost),
             seed: DEFAULT_SEEDS,
             pn: [0.0; MAX_K + 1],
             pk: [0.0; MAX_K + 1],
@@ -273,6 +375,8 @@ impl SpecLen {
             conf_prior: false,
             allow_zero: false,
             block_draft: false,
+            lp_scale_milli: 1000,
+            skip: SkipCfg::default(),
         }
     }
 
@@ -394,7 +498,7 @@ impl SpecLen {
         if b <= MAX_K + 1 {
             return self.verify_tbl[b];
         }
-        let (base, slope, gamma) = self.timing.fit_curve(self.seed_cost);
+        let (base, slope, gamma) = self.verify_curve;
         let tail = base + slope * ((b - 1) as f64).powf(gamma);
         tail.max(self.verify_tbl[MAX_K + 1])
     }
@@ -406,6 +510,7 @@ impl SpecLen {
             self.seed_cost
         };
         self.verify_tbl = self.timing.verify_table(self.seed_cost);
+        self.verify_curve = self.timing.fit_curve(self.seed_cost);
     }
 
     /// Effective drafting latency for `drafted` tokens.
@@ -501,6 +606,23 @@ impl SpecLen {
         &self.levels
     }
 
+    /// Draft log-prob sharpening divisor in milli (`1000` = identity).
+    pub fn lp_scale_milli(&self) -> u32 {
+        self.lp_scale_milli
+    }
+
+    /// Cooldown thresholds for `k = 0` skip-drafting.
+    pub fn skip_cfg(&self) -> SkipCfg {
+        self.skip
+    }
+
+    fn eff(&self, lp: f32) -> f32 {
+        if self.lp_scale_milli == 1000 || !lp.is_finite() {
+            return lp;
+        }
+        lp / (self.lp_scale_milli as f32 / 1000.0)
+    }
+
     /// Maps a draft log-probability to its confidence bucket.
     pub fn bucket(lp: f32) -> usize {
         if !lp.is_finite() {
@@ -530,6 +652,7 @@ impl SpecLen {
         if lp.is_nan() {
             return r;
         }
+        let lp = self.eff(lp);
         let b = Self::bucket(lp);
         let (mut n, mut k) = (0.0, 0.0);
         for i in 1..=MAX_K {
@@ -612,7 +735,7 @@ impl SpecLen {
                 && let Some(&v) = lps.get(j - 1)
                 && !v.is_nan()
             {
-                let b = Self::bucket(v);
+                let b = Self::bucket(self.eff(v));
                 self.bn[j][b] += 1.0;
                 self.bk[j][b] += acc;
             }
@@ -643,6 +766,10 @@ impl SpecLen {
             .f64(self.prior)
             .u32(flags);
         self.timing.encode(w);
+        w.u32(self.lp_scale_milli)
+            .u32(self.skip.min as u32)
+            .u32(self.skip.max as u32)
+            .u32(u32::from(self.skip.zero_streak));
     }
 
     /// Decodes static policy settings sent by rank 0.
@@ -670,6 +797,18 @@ impl SpecLen {
         let prior = r.f64()?;
         let flags = r.u32()?;
         let timing = StepTiming::decode(r)?;
+        let lp_scale_milli = r.u32()?;
+        let smin = r.u32()? as usize;
+        let smax = r.u32()? as usize;
+        let streak = r.u32()?;
+        if !(250..=4000).contains(&lp_scale_milli)
+            || !(1..=64).contains(&smin)
+            || !(smin..=256).contains(&smax)
+            || !(1..=64).contains(&streak)
+        {
+            return None;
+        }
+        let zero_streak = streak as u8;
         let mut s = Self::fixed(max_k);
         s.length = length;
         s.levels = levels;
@@ -683,7 +822,14 @@ impl SpecLen {
         s.conf_prior = (flags & 1) != 0;
         s.allow_zero = (flags & 2) != 0;
         s.block_draft = (flags & 4) != 0;
+        s.lp_scale_milli = lp_scale_milli;
+        s.skip = SkipCfg {
+            min: smin,
+            max: smax,
+            zero_streak,
+        };
         s.verify_tbl = s.timing.verify_table(s.seed_cost);
+        s.verify_curve = s.timing.fit_curve(s.seed_cost);
         Some(s)
     }
 }

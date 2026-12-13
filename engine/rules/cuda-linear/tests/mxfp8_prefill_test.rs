@@ -2,19 +2,15 @@
 
 mod common;
 
+use common::*;
 use tessera_cuda_linear as _;
 use tessera_device_linear as _;
-
-use common::lin_graph;
-use common::{
-    Epi, act_in, assert_close, avoids, cuda_gb10, cuda_host, cuda_settings, exact_layer0,
-};
-use common::{gpu_out, names, rand_tensor, ref_out, step_text, with_knobs, with_matmul_layer};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
 use tessera_lower::{Compute, Device, Pins, Plan, Platform, Settings, Shape, Site, explain, lower};
+use tessera_rule_cases::testing::{cuda::*, names};
 use tessera_testkit::Noise;
 use tessera_trace::{EntryKind, Linear, Model, Port, Role};
 
@@ -361,6 +357,19 @@ fn prefill_knobs() {
     let ov = with_knobs(gb, "cuda_mm_mxfp8_prefill", &["wide_min_rows_128=128"]);
     let p_ov = low(&mm_graph(1536, 4096, false, DType::Bf16), 256, &ov);
     assert!(has(p_ov, "cuda_mm_mxfp8_128_sk"));
+    // sm_120 splits narrow 128-group prefill matmuls across 188 SMs.
+    let sm120 = dev_on(
+        cuda_platform("sm_120", "NVIDIA RTX PRO 6000", 99 * 1024),
+        BF16_FORM,
+        BF16_FORM,
+        Compute::Bf16,
+    );
+    let g_nar = mm_graph(256, 2048, false, DType::Bf16);
+    assert!(has(low(&g_nar, 4096, &sm120), "cuda_mm_mxfp8_128_sk"));
+    assert!(has(
+        low(&g_nar, 4096, &gb10_dev(BF16_FORM, BF16_FORM)),
+        K128
+    ));
 }
 
 #[test]

@@ -33,25 +33,33 @@ tessera_lower::knob_table! {
     min_row_rows = MIN_ROW_ROWS, knob 1..=1024;
     row_max_width = 0, knob 0..=1_048_576;
     mid_row_max_width = 0, knob 0..=1_048_576;
+    row_wide_min_width = 0, knob 0..=1_048_576;
+    row_wide_max_rows = 0, knob 0..=1024;
+    row_full_min_width = 0, knob 0..=1_048_576;
     small_target_ctas = 64, chip "sm_121";
     target_splits = 16, chip "sm_121";
     min_width = 2048, chip "sm_121";
     min_row_width = 2048, chip "sm_121";
     min_row_rows = 1, chip "sm_121";
-    row_max_width = 6144, chip "sm_121";
-    mid_row_max_width = 8192, chip "sm_121";
+    row_max_width = 12_288, chip "sm_121";
+    mid_row_max_width = 16_384, chip "sm_121";
+    row_wide_min_width = 16_384, chip "sm_121";
+    row_wide_max_rows = 96, chip "sm_121";
+    row_full_min_width = 49_152, chip "sm_121";
 }
 
 tessera_lower::kernel_base! {
     abstract {
-        // Names for the histogram, filter, finish and row kernels.
-        names: [&'static str; 4],
-        entries: [&'static str; 4],
+        // Names for hist, filter, finish, row, wide and full.
+        names: [&'static str; 6],
+        entries: [&'static str; 6],
     }
     concrete {
         // Each thread owns eight bins of one digit.
         bins: TOPK_BINS = 2048;
         threads: TOPK_THREADS = 256;
+        wide_threads: TOPK_WIDE_THREADS = 512;
+        full_threads: TOPK_FULL_THREADS = 1024;
         max_splits: TOPK_MAX_SPLITS = MAX_SPLITS;
         // Tied entries one row keeps in scratch.
         cand_cap: TOPK_CAND_CAP = 65536;
@@ -63,6 +71,8 @@ tessera_lower::kernel_base! {
         filter_groups: TOPK_FILTER_GROUPS = 4;
         finish_groups: TOPK_FINISH_GROUPS = 2;
         row_groups: TOPK_ROW_GROUPS = 3;
+        wide_groups: TOPK_WIDE_GROUPS = 2;
+        full_groups: TOPK_FULL_GROUPS = 1;
     }
 }
 
@@ -71,6 +81,8 @@ const fn required(_: &Port) -> &'static [&'static str] {
     &[
         "bins",
         "threads",
+        "wide_threads",
+        "full_threads",
         "max_splits",
         "cand_cap",
         "row_buf",
@@ -82,6 +94,8 @@ const HIST: usize = 0;
 const FILTER: usize = 1;
 const FINISH: usize = 2;
 const ROW: usize = 3;
+const ROW_WIDE: usize = 4;
+const ROW_FULL: usize = 5;
 
 /// One backend's file and its values after knobs.
 #[derive(Clone, Copy, Debug)]
@@ -91,12 +105,16 @@ struct Text {
 }
 
 impl Text {
-    fn threads(&self) -> usize {
-        self.tune.threads()
+    fn threads(&self, which: usize) -> usize {
+        match which {
+            ROW_FULL => self.tune.full_threads(),
+            ROW_WIDE => self.tune.wide_threads(),
+            _ => self.tune.threads(),
+        }
     }
 
-    fn warps(&self) -> usize {
-        self.threads() / LANES
+    fn warps(&self, which: usize) -> usize {
+        self.threads(which) / LANES
     }
 
     /// Header words of one candidate row.
@@ -116,14 +134,22 @@ impl Text {
     /// The load of one group for each split.
     fn split_load(
         &self,
+        which: usize,
         rows: usize,
         width: usize,
         splits: usize,
         read_words: &[usize],
         written_words: usize,
     ) -> Option<Load> {
-        let trips = self.trips(width.div_ceil(splits));
-        self.load(rows * splits, trips, 1024.0, read_words, written_words)
+        let trips = self.trips(which, width.div_ceil(splits));
+        self.load(
+            which,
+            rows * splits,
+            trips,
+            1024.0,
+            read_words,
+            written_words,
+        )
     }
 
     /// Candidate words a typical load moves for `rows`.
@@ -133,19 +159,19 @@ impl Text {
 
     /// Shared words of the kernel `which`.
     fn shared(&self, which: usize) -> usize {
-        let (bins, threads, warps) = (self.tune.bins(), self.threads(), self.warps());
+        let (bins, threads, warps) = (self.tune.bins(), self.threads(which), self.warps(which));
         match which {
             HIST => bins,
             FILTER => threads + 2 * warps + 8,
-            FINISH => 2 * self.tune.max_k() + bins + threads + warps + 8,
-            _ => (2 * self.tune.row_buf()).max(bins) + threads + 2 * warps + 10,
+            FINISH => 2 * self.tune.max_k() + bins + warps + 14,
+            _ => (2 * self.tune.row_buf()).max(4096) + 2 * warps + 18,
         }
     }
 
     fn needs(&self, which: usize) -> Needs {
         self.port
             .module
-            .needs(4 * self.shared(which), self.threads())
+            .needs(4 * self.shared(which), self.threads(which))
     }
 
     fn source(&self, which: usize) -> Source {
@@ -154,15 +180,17 @@ impl Text {
 
     fn load(
         &self,
+        which: usize,
         groups: usize,
         trips: f64,
         flight: f64,
         read_words: &[usize],
         written_words: usize,
     ) -> Option<Load> {
+        let group = self.threads(which);
         let mut load = Load {
-            threads: groups * self.threads(),
-            group: self.threads(),
+            threads: groups * group,
+            group,
             trips,
             flight,
             written: (4 * written_words) as f64,
@@ -172,14 +200,21 @@ impl Text {
         Some(load)
     }
 
-    fn launch(&self, step: &Step, across: usize, down: usize, counts: &[usize]) -> Vec<Launch> {
-        let shape = Shape::grid((across, down), self.threads());
+    fn launch(
+        &self,
+        which: usize,
+        step: &Step,
+        across: usize,
+        down: usize,
+        counts: &[usize],
+    ) -> Vec<Launch> {
+        let shape = Shape::grid((across, down), self.threads(which));
         vec![Launch::plain(step, counts, shape)]
     }
 
     /// Passes over `width` entries, four for each thread.
-    fn trips(&self, width: usize) -> f64 {
-        width.div_ceil(self.threads() * 4) as f64
+    fn trips(&self, which: usize, width: usize) -> f64 {
+        width.div_ceil(self.threads(which) * 4) as f64
     }
 }
 
@@ -255,12 +290,12 @@ fn topk_load(k: &Topk, _: usize) -> Option<Load> {
     let cand = text.cand_words(k.rows, k.k);
     let picked = k.rows * k.k;
     match k.stage {
-        HIST => text.split_load(k.rows, k.width, k.splits, &[whole], hist),
-        FILTER => text.split_load(k.rows, k.width, k.splits, &[whole, hist], cand),
-        FINISH => text.load(k.rows, 32.0, 256.0, &[cand], picked),
+        HIST => text.split_load(k.stage, k.rows, k.width, k.splits, &[whole], hist),
+        FILTER => text.split_load(k.stage, k.rows, k.width, k.splits, &[whole, hist], cand),
+        FINISH => text.load(k.stage, k.rows, 32.0, 256.0, &[cand], picked),
         _ => {
-            let trips = text.trips(k.width * 2);
-            text.load(k.rows, trips, 1024.0, &[whole, whole], picked)
+            let trips = text.trips(k.stage, k.width * 2);
+            text.load(k.stage, k.rows, trips, 1024.0, &[whole, whole], picked)
         }
     }
 }
@@ -270,7 +305,7 @@ fn topk_launches(k: &Topk, step: &Step) -> Vec<Launch> {
         HIST | FILTER => (k.splits, k.rows),
         _ => (k.rows, 1),
     };
-    k.text.launch(step, across, down, &k.counts())
+    k.text.launch(k.stage, step, across, down, &k.counts())
 }
 
 /// Drafts the split or row kernels with `port`'s file.
@@ -334,7 +369,17 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
         if rows < plan.min_row_rows() || width < plan.min_row_width() {
             return None;
         }
-        let row = stage(ROW, 1);
+        let full_min = plan.row_full_min_width();
+        let wide_min = plan.row_wide_min_width();
+        let wide_rows = plan.row_wide_max_rows();
+        let kind = if full_min > 0 && width >= full_min {
+            ROW_FULL
+        } else if (wide_min > 0 && width >= wide_min) || (wide_rows > 0 && rows <= wide_rows) {
+            ROW_WIDE
+        } else {
+            ROW
+        };
+        let row = stage(kind, 1);
         return Some(Ok(vec![Draft::new(row, [Read::Node(x)], rows * k)]));
     }
     let hist_len = text.hist_words(rows, splits);

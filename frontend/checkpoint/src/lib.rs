@@ -89,6 +89,31 @@ pub fn open(path: &Path, manifest: Option<&str>) -> Result<Box<dyn Offer>, Error
     open_with(path, manifest, tessera_frontend_settings::current_reads())
 }
 
+/// Opens weights, replacing an exlr8 vocabulary shard.
+pub fn open_with_vocab(
+    path: &Path,
+    manifest: Option<&str>,
+    vocab: Option<&Path>,
+) -> Result<Box<dyn Offer>, Error> {
+    let Some(vocab) = vocab else {
+        return open(path, manifest);
+    };
+    if !exlr8::is_release(path) {
+        return Err(Error::Format(format!(
+            "{}: target vocab override ({}) requires an exlr8 target checkpoint",
+            path.display(),
+            vocab.display()
+        )));
+    }
+    let reads = tessera_frontend_settings::current_reads();
+    Ok(Box::new(exlr8::open_with_vocab(
+        path,
+        manifest,
+        Some(vocab),
+        reads,
+    )?))
+}
+
 /// As `open`, using `reads` for local safetensors reads.
 pub fn open_with(
     path: &Path,

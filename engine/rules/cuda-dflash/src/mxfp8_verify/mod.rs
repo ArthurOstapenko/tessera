@@ -2,7 +2,8 @@
 
 use crate::kit::plan_target;
 use tessera_device::epilogue::{
-    self, EPI_BIAS_ADD, EPI_GELU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD, has_bias2, has_other,
+    self, EPI_BIAS_ADD, EPI_BIAS_SILU, EPI_GELU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD, has_bias2,
+    has_other,
 };
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::{Op, Order};
@@ -14,9 +15,14 @@ use tessera_lower::{
     load_key,
 };
 
+mod hc_down_inject;
+mod swiglu;
+
+pub use hc_down_inject::SRC as HC_DI_SRC;
+pub use swiglu::SRC as SWIGLU_SRC;
 pub const SRC: &str = include_str!("verify.cu");
-const BN: usize = 16;
-const THREADS: usize = 128;
+pub(super) const BN: usize = 16;
+pub(super) const THREADS: usize = 128;
 pub const MIN_M: usize = 5;
 pub const MAX_M: usize = 16;
 pub const MAX_N: usize = (u32::MAX as usize) - BN;
@@ -32,14 +38,24 @@ tessera_registry::knob_table! {
     evict, knob 0..=1, unset;
     splits, knob 1..=16, unset;
     min_groups = 128, knob 1..=2048;
+    min_groups = 192, chip "sm_120";
     target_groups = 192, knob 1..=2048;
+    target_groups = 512, chip "sm_120";
+    target_groups = 1024, rows 5..=8, chip "sm_120";
+    min_chunks = 1, knob 1..=4;
     m8_min_blocks, knob 1..=6, unset;
+    m8_min_blocks = 4, chip "sm_120";
+    m8_min_blocks = 4, chip "sm_121";
     m16_min_blocks, knob 1..=5, unset;
+    m16_min_blocks = 4, chip "sm_120";
+    m16_min_blocks = 4, chip "sm_121";
     sk_m8_min_blocks, knob 1..=6, unset;
+    sk_m8_min_blocks = 4, chip "sm_120";
+    sk_m8_min_blocks = 4, chip "sm_121";
     sk_m16_min_blocks, knob 1..=5, unset;
 }
 
-fn plain_bf16(form: &dyn Stored) -> Option<bool> {
+pub(super) fn plain_bf16(form: &dyn Stored) -> Option<bool> {
     match form.name() {
         n if n == F32_FORM.name() => Some(false),
         n if n == BF16_FORM.name() => Some(true),
@@ -47,16 +63,22 @@ fn plain_bf16(form: &dyn Stored) -> Option<bool> {
     }
 }
 
-fn smem_bytes(k: usize, split: bool) -> usize {
-    let base = if k.is_multiple_of(512) {
+pub(super) fn one_chunk(k: usize, ks: usize) -> bool {
+    ks > 1 && k.is_multiple_of(512) && ks == k / 512
+}
+
+pub(super) fn smem_bytes(k: usize, ks: usize) -> usize {
+    let base = if one_chunk(k, ks) {
+        16 * 140 * 4
+    } else if k.is_multiple_of(512) {
         2 * 16 * 140 * 4
     } else {
         2 * 16 * 140 * 4 + 32
     };
-    base + if split { 16 } else { 0 }
+    base + if ks > 1 { 16 } else { 0 }
 }
 
-fn pick_ks(n: usize, k: usize, tune: &VerifyTune<'_>) -> usize {
+pub(super) fn pick_ks(n: usize, k: usize, tune: &VerifyTune<'_>) -> usize {
     let nchunks = (k / 32).div_ceil(16);
     if nchunks <= 1 {
         return 1;
@@ -68,11 +90,10 @@ fn pick_ks(n: usize, k: usize, tune: &VerifyTune<'_>) -> usize {
     if nb == 0 || nb >= tune.min_groups() || nchunks < 4 {
         return 1;
     }
-    tune.target_groups()
-        .div_ceil(nb)
-        .min(16)
-        .min(nchunks / 2)
-        .max(1)
+    let cap = (nchunks / tune.min_chunks()).clamp(1, 16);
+    let want = tune.target_groups().div_ceil(nb).clamp(1, cap);
+    let max_chunks = nchunks.div_ceil(want);
+    nchunks.div_ceil(max_chunks)
 }
 
 /// Validates dimensions and 32-bit index bounds for `cuda_mxfp8_verify`.
@@ -118,7 +139,7 @@ pub fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
     emits = x_accepts(self.bf16[1], form),
     needs = Needs {
         mxfp8_tile: true,
-        ..needs(Backend::Cuda, smem_bytes(self.dims[2], self.ks > 1), THREADS)
+        ..needs(Backend::Cuda, smem_bytes(self.dims[2], self.ks), THREADS)
     },
     order = Order::PerConfig,
     source = ver_source(self),
@@ -142,13 +163,34 @@ struct CudaMxfp8Verify {
     min_blocks: Option<u32>,
 }
 
-fn ver_entry(m: usize, ks: usize) -> &'static str {
-    match (m <= 8, ks > 1) {
-        (true, false) => "cuda_mxfp8_verify_m8",
-        (false, false) => "cuda_mxfp8_verify_m16",
-        (true, true) => "cuda_mxfp8_verify_m8_sk",
-        (false, true) => "cuda_mxfp8_verify_m16_sk",
+pub(super) const BLK_DEFS: [&str; 4] = ["MV_M8_BLK", "MV_M16_BLK", "MV_SK_M8_BLK", "MV_SK_M16_BLK"];
+const VER_ENTRIES: [&str; 4] = [
+    "cuda_mxfp8_verify_m8",
+    "cuda_mxfp8_verify_m16",
+    "cuda_mxfp8_verify_m8_sk",
+    "cuda_mxfp8_verify_m16_sk",
+];
+
+pub(super) fn variant(m: usize, ks: usize) -> usize {
+    usize::from(m > 8) + 2 * usize::from(ks > 1)
+}
+
+pub(super) fn pick_min_blocks(
+    tune: &VerifyTune<'_>,
+    m: usize,
+    k: usize,
+    ks: usize,
+    w_bytes: usize,
+) -> Option<u32> {
+    match variant(m, ks) {
+        0 => tune.m8_min_blocks(),
+        1 => tune
+            .m16_min_blocks()
+            .or_else(|| (!k.is_multiple_of(512) || w_bytes <= 20 * 1024 * 1024).then_some(5)),
+        2 => tune.sk_m8_min_blocks(),
+        _ => tune.sk_m16_min_blocks(),
     }
+    .map(|v| v as u32)
 }
 
 fn ver_source(k: &CudaMxfp8Verify) -> Source {
@@ -157,21 +199,15 @@ fn ver_source(k: &CudaMxfp8Verify) -> Source {
         (k.mode == 0, "MV_PLAIN"),
         (k.mid_bf16, "MV_MID_BF16"),
         (k.dims[2].is_multiple_of(512), "MV_K512"),
+        (one_chunk(k.dims[2], k.ks), "MV_ONE_CHUNK"),
     ] {
         defs.extend(on.then_some((name, 1)));
     }
     defs.extend(k.evict.map(|v| ("MV_EVICT", v as usize)));
-    if let Some(blk) = k.min_blocks {
-        let name = match (k.dims[0] <= 8, k.ks > 1) {
-            (true, false) => "MV_M8_BLK",
-            (false, false) => "MV_M16_BLK",
-            (true, true) => "MV_SK_M8_BLK",
-            (false, true) => "MV_SK_M16_BLK",
-        };
-        defs.push((name, blk as usize));
-    }
+    let v = variant(k.dims[0], k.ks);
+    defs.extend(k.min_blocks.map(|blk| (BLK_DEFS[v], blk as usize)));
     let io = io_defs(defs, k.bf16[0], k.bf16[1], k.bf16[2]);
-    verify_source_with(ver_entry(k.dims[0], k.ks), io)
+    verify_source_with(VER_ENTRIES[v], io)
 }
 
 fn ver_accepts(k: &CudaMxfp8Verify, input: usize, form: &dyn Stored) -> bool {
@@ -202,28 +238,24 @@ fn ver_launches(k: &CudaMxfp8Verify, step: &Step) -> Vec<Launch> {
     }]
 }
 
-fn ver_load(k: &CudaMxfp8Verify, _: usize) -> Option<Load> {
-    let (m, n, kk) = (k.dims[0], k.dims[1], k.dims[2]);
-    let (x_bf16, y_bf16, o_bf16) = (k.bf16[0], k.bf16[1], k.bf16[2]);
-    let nb = n.div_ceil(BN);
-    let groups = nb * k.ks;
-    let (x_e, y_e) = (if x_bf16 { 2 } else { 4 }, if y_bf16 { 2 } else { 4 });
-    let mut reads = vec![k.form.bytes(n * kk) as f64, (x_e * m * kk) as f64];
-    push_epi_reads(&mut reads, k.mode, o_bf16, m, n);
-    let mut written = (y_e * m * n) as f64;
-    if k.ks > 1 {
-        let sk_bytes = (4 * k.ks * m * nb * BN) as f64;
-        reads.push(sk_bytes);
-        written += sk_bytes;
-    }
+pub(super) fn mv_load(
+    m: usize,
+    kk: usize,
+    ks: usize,
+    groups: usize,
+    x_bf16: bool,
+    reads: Vec<f64>,
+    written: f64,
+) -> Option<Load> {
+    let x_e = if x_bf16 { 2 } else { 4 };
     let (m_pad, k512) = (if m <= 8 { 8 } else { 16 }, kk.is_multiple_of(512));
-    let trips = (kk as f64 / (512.0 * k.ks as f64)).max(1.0);
+    let trips = (kk as f64 / (512.0 * ks as f64)).max(1.0);
     let nt = if m <= 8 { 1.0 } else { 2.0 };
     let x_loads = 8.0 * nt * (m as f64 / m_pad as f64);
     let w_loads = if k512 { 4.125 } else { 4.25 };
-    let (sk_st, sk_fl, sk_sp) = if k.ks > 1 {
+    let (sk_st, sk_fl, sk_sp) = if ks > 1 {
         let pe = (m * BN) as f64 / (THREADS as f64 * trips);
-        (pe, pe * k.ks as f64, 1.0 / (THREADS as f64 * trips))
+        (pe, pe, 1.0 / (THREADS as f64 * trips))
     } else {
         (0.0, 0.0, 0.0)
     };
@@ -231,13 +263,13 @@ fn ver_load(k: &CudaMxfp8Verify, _: usize) -> Option<Load> {
         float: 8.0 * nt + sk_fl,
         int: 8.0 + if k512 { 4.0 } else { 8.0 },
         special: sk_sp,
-        loads: w_loads + x_loads + sk_fl * 0.25,
+        loads: w_loads + x_loads,
         stores: sk_st,
         width: (w_loads * 16.0 + x_loads * (4 * x_e) as f64) / (w_loads + x_loads),
         fresh: 1.0,
         shared: if k512 { 4.0 } else { 6.0 },
         held: if m <= 8 {
-            if k.ks > 1 { 96.0 } else { 77.0 }
+            if ks > 1 { 96.0 } else { 77.0 }
         } else {
             113.0
         },
@@ -252,11 +284,27 @@ fn ver_load(k: &CudaMxfp8Verify, _: usize) -> Option<Load> {
         reads,
         written,
         flight: 512.0,
-        group_bytes: smem_bytes(kk, k.ks > 1) as f64,
+        group_bytes: smem_bytes(kk, ks) as f64,
     })
 }
 
-fn has_blocking_knobs(tree: &Tree, m: usize, n: usize, k: usize) -> bool {
+fn ver_load(k: &CudaMxfp8Verify, _: usize) -> Option<Load> {
+    let (m, n, kk) = (k.dims[0], k.dims[1], k.dims[2]);
+    let (x_bf16, y_bf16, o_bf16) = (k.bf16[0], k.bf16[1], k.bf16[2]);
+    let nb = n.div_ceil(BN);
+    let (x_e, y_e) = (if x_bf16 { 2 } else { 4 }, if y_bf16 { 2 } else { 4 });
+    let mut reads = vec![k.form.bytes(n * kk) as f64, (x_e * m * kk) as f64];
+    push_epi_reads(&mut reads, k.mode, o_bf16, m, n);
+    let mut written = (y_e * m * n) as f64;
+    if k.ks > 1 {
+        let sk_bytes = (4 * k.ks * m * nb * BN) as f64;
+        reads.push(sk_bytes);
+        written += sk_bytes;
+    }
+    mv_load(m, kk, k.ks, nb * k.ks, x_bf16, reads, written)
+}
+
+pub(super) fn has_blocking_knobs(tree: &Tree, m: usize, n: usize, k: usize) -> bool {
     if !n.is_multiple_of(16) || !k.is_multiple_of(256) {
         return false;
     }
@@ -378,7 +426,7 @@ fn propose_verify(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let code = epilogue::code(epi.mode);
     let bad = matches!(
         code,
-        EPI_BIAS_ADD | EPI_GELU | EPI_GELU_TANH | EPI_ROW_SCALE_ADD
+        EPI_BIAS_ADD | EPI_BIAS_SILU | EPI_GELU | EPI_GELU_TANH | EPI_ROW_SCALE_ADD
     );
     if epi.y_mx8 || epi.o_mx8 || has_bias2(epi.mode) || bad {
         return None;
@@ -388,15 +436,7 @@ fn propose_verify(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let ks = pick_ks(site.n, site.k, &tune);
     check_bounds(site.m, site.n, site.k, ks)?;
     let w_bytes = site.form.bytes(site.n * site.k);
-    let min_blocks = match (site.m <= 8, ks > 1) {
-        (true, false) => tune.m8_min_blocks(),
-        (false, false) => tune
-            .m16_min_blocks()
-            .or_else(|| (!site.k.is_multiple_of(512) || w_bytes <= 20 * 1024 * 1024).then_some(5)),
-        (true, true) => tune.sk_m8_min_blocks(),
-        (false, true) => tune.sk_m16_min_blocks(),
-    }
-    .map(|v| v as u32);
+    let min_blocks = pick_min_blocks(&tune, site.m, site.k, ks, w_bytes);
     let kernel = CudaMxfp8Verify {
         dims: [site.m, site.n, site.k],
         ks,

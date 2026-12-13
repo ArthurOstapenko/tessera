@@ -279,7 +279,7 @@ fn rocm_e4m3_pf_parity() {
     let widths = [2u32, 3, 4, 3, 2, 4, 3, 4];
     let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
     let u32_bytes = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-    let make_uni = |bits, r: &mut Noise| trellis_bytes(bits, ex, [k, n], 2, false, r);
+    let make_uni = |bits: usize, r: &mut Noise| trellis_bytes(2 * bits, ex, [k, n], 2, false, r);
 
     for (bits, bytes) in [
         (0u32, mixed_bytes([k, n], 2, &widths, &mut rng)),

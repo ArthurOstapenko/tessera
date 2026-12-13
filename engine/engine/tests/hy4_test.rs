@@ -1,4 +1,4 @@
-//! Hy4 forward vs stepper parity with multi-table Engram PLE.
+//! Hy4 step parity with Engram PLE, and the vision graph.
 
 use tessera_engine::hy4::{Config, Engram, PlainLatent, program, stepper};
 use tessera_engine::testing::{argmax_rows, engram_tables, host_settings, open_target, row};
@@ -101,4 +101,47 @@ fn sparse_step_matches_forward() {
             assert_eq!(eng.step(&rows[t..t + 1]).unwrap()[0], want[t]);
         }
     }
+}
+
+#[test]
+fn hy4_vision_runs() {
+    use tessera_engine::hy4::{VisionConfig, vision_program};
+    use tessera_engine::progress::Progress;
+    use tessera_engine::{Linear, Model, Pick, Recipe, Settings, Tensor, Weight};
+
+    let vc = VisionConfig::small();
+    let g = vision_program::<Linear>(&vc);
+    let ws: Vec<Weight> = g
+        .weights
+        .iter()
+        .map(|w| {
+            let shape: Vec<usize> =
+                w.ty.shape
+                    .0
+                    .iter()
+                    .map(|d| d.value(&g.dims, &|_| None).unwrap() as usize)
+                    .collect();
+            Weight::Floats(Tensor::f32(
+                shape.clone(),
+                vec![0.01f32; shape.iter().product()],
+            ))
+        })
+        .collect();
+    let host = Settings {
+        backend: Pick::Host,
+        ..Settings::default()
+    };
+    let mut model =
+        Model::open_loaded(g, &Recipe::default(), &host, &ws, &Progress::default()).unwrap();
+    let d = vc.patch_dim() as usize;
+    let ins = [
+        Tensor::f32(vec![2, 4, d], vec![0.1f32; 8 * d]),
+        Tensor::u32(vec![2, 4, 4], vec![1u32; 32]),
+        Tensor::f32(vec![2, 4, 4], vec![0.25f32; 32]),
+        Tensor::u32(vec![2, 4, 2], (0..8).flat_map(|_| [0u32, 8]).collect()),
+    ];
+    assert_eq!(
+        model.run(&ins).unwrap()[0].floats().unwrap().len(),
+        2 * vc.out_hidden as usize
+    );
 }

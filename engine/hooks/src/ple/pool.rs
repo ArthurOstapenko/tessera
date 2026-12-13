@@ -2,9 +2,9 @@
 
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use tessera_kv::file_at::FileExt;
 
 /// Persistent reader workers (plus caller) saturating NVMe queue depth.
 const READ_WORKERS: usize = 31;
@@ -501,6 +501,7 @@ pub fn ple_table_in(dir: &std::path::Path) -> (std::path::PathBuf, super::PleCon
         token_map: None,
         row_dim: None,
         cache_rows: None,
+        trellis: None,
     };
     (path, super::PleConfig::single(table, 15, row_dim, 64))
 }
@@ -542,6 +543,7 @@ pub fn engram_tables(dir: &std::path::Path, n_tables: usize) -> super::PleConfig
             token_map: Some(token_map),
             row_dim: None,
             cache_rows: None,
+            trellis: None,
         });
     }
     super::PleConfig {

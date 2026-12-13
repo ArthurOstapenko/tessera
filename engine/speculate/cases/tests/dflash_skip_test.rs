@@ -42,13 +42,21 @@ fn dflash_skip_resume() {
         let mut target = open_target(&t_graph, &t_w, 48, &settings);
         let mut dr = open_dr(dg, dw, 48, &settings);
         let sl = fast_skip_policy(3, true);
+        let win = tessera_engine::SpecStats::metrics_window();
         let (got, _) = spec_events(|e| {
             Speculate::new(&mut target, &mut dr)
                 .unwrap()
                 .with_spec_len(sl)
                 .generate(req(prompt, 24), e)
         });
+        let m = win.finish();
         assert_eq!(collect_ids(&got), want);
+        assert!(
+            m["tessera:spec_skip_steps_total"] > 0
+                && m["tessera:spec_draft_us_total"] > 0
+                && m["tessera:spec_verify_us_total"] > 0,
+            "{m:?}"
+        );
         assert!((2..=11).contains(&dr.launches()), "{}", dr.launches());
         if exact_rows {
             let (tap_rows, max_end) = dr.tap_stats();
@@ -111,7 +119,16 @@ fn dflash_batch_skip() {
                 .unwrap()
                 .with_spec_len(fast_skip_policy(3, allow_zero))
                 .with_prefill_chunk(3);
+            let win = tessera_engine::SpecStats::metrics_window();
             run_checked(&mut batch, &prompts[..count], &wants[..count]);
+            let m = win.finish();
+            assert!(
+                m["tessera:spec_draft_us_total"] > 0 && m["tessera:spec_verify_us_total"] > 0,
+                "{m:?}"
+            );
+            if allow_zero {
+                assert!(m["tessera:spec_skip_steps_total"] > 0, "{m:?}");
+            }
             dr.launches()
         };
         let (skip_n, base_n) = (run_one(true), run_one(false));
@@ -428,4 +445,203 @@ fn host_embed_gpu_variants() {
 #[test]
 fn dflash_suffix_stitch() {
     tessera_speculate_cases::testing::run_suffix_checks();
+}
+
+#[test]
+fn mla_kfly_tree_parity() {
+    tessera_speculate_cases::testing::run_tree_checks();
+}
+
+/// Target hooks shim starting a paged pool below `max_pages`.
+struct DynamicKvHooks<'a> {
+    inner: &'a mut tessera_engine::Engine,
+    view: tessera_engine_hooks::Lanes,
+    min_pages: usize,
+    max_pages: usize,
+    resizes: Vec<usize>,
+}
+
+impl<'a> DynamicKvHooks<'a> {
+    fn new(inner: &'a mut tessera_engine::Engine, min_pages: usize) -> Self {
+        use tessera_engine_hooks::Hooks;
+        let l = inner.lanes().expect("paged target");
+        let max_pages = l.pages();
+        let view = tessera_engine_hooks::Lanes::new(l.page, max_pages, inner.slots(), min_pages);
+        Self {
+            inner,
+            view,
+            min_pages,
+            max_pages,
+            resizes: Vec::new(),
+        }
+    }
+}
+
+macro_rules! pass_hooks {
+    () => {};
+    (fn $name:ident(&self $(, $a:ident: $t:ty)*) -> $r:ty; $($rest:tt)*) => {
+        fn $name(&self $(, $a: $t)*) -> $r {
+            tessera_engine_hooks::Hooks::$name(self.inner $(, $a)*)
+        }
+        pass_hooks!($($rest)*);
+    };
+    (fn $name:ident(&mut self $(, $a:ident: $t:ty)*) -> $r:ty; $($rest:tt)*) => {
+        fn $name(&mut self $(, $a: $t)*) -> $r {
+            tessera_engine_hooks::Hooks::$name(self.inner $(, $a)*)
+        }
+        pass_hooks!($($rest)*);
+    };
+}
+
+impl tessera_engine_hooks::Hooks for DynamicKvHooks<'_> {
+    pass_hooks! {
+        fn context(&self) -> usize;
+        fn slots(&self) -> usize;
+        fn words(&self) -> Option<usize>;
+        fn edits_fit(&self, n: usize) -> bool;
+        fn stateful(&self) -> bool;
+        fn tap_width(&self) -> Option<usize>;
+        fn draft_taps(&self) -> Result<usize, tessera_engine_hooks::Error>;
+        fn draft_vocab_cap(&self) -> Option<usize>;
+        fn rank(&self) -> Option<u32>;
+        fn lanes_mut(&mut self) -> Option<&mut tessera_engine_hooks::Lanes>;
+        fn runner(&self) -> &dyn tessera_run::Run;
+        fn copy_from(&mut self, dst: tessera_lower::Slot, off: usize, src: u64, n: usize) -> Result<(), tessera_engine_hooks::Error>;
+        fn edited(&self, a: &[&tessera_engine_hooks::Allowed], e: &[&[tessera_engine_hooks::Edit]]) -> Result<tessera_engine_hooks::Head, tessera_engine_hooks::Error>;
+        fn settle(&mut self) -> Result<(), tessera_engine_hooks::Error>;
+        fn told(&mut self, m: &[u8]) -> Result<Option<Vec<u8>>, tessera_engine_hooks::Error>;
+        fn set_slot_visual(&mut self, s: u32, v: Option<tessera_engine_hooks::VisualPrompt>) -> ();
+        fn set_slot_visual_local(&mut self, s: u32, v: Option<tessera_engine_hooks::VisualPrompt>) -> ();
+        fn take_slot_visual_local(&mut self, s: u32) -> Option<tessera_engine_hooks::VisualPrompt>;
+        fn clear_slot_visual_local(&mut self, s: u32) -> ();
+        fn has_slot_visual(&self, s: u32) -> bool;
+        fn slot_visual_cut(&self, s: u32, len: usize) -> usize;
+        fn take_held(&mut self) -> Option<tessera_run::Profile>;
+        fn sync(&mut self, stop: bool, h: u32) -> Result<bool, tessera_engine_hooks::Error>;
+        fn commit(&mut self, rows: usize) -> Result<(), tessera_engine_hooks::Error>;
+        fn commit_rows(&mut self, keep: &[bool]) -> Result<(), tessera_engine_hooks::Error>;
+        fn grow_kept(&mut self, k: &mut tessera_engine_hooks::Kept, rows: &[tessera_engine_hooks::Row]) -> Result<(), tessera_engine_hooks::Error>;
+        fn copy_kept_pages(&mut self, page: usize, copies: &[tessera_kv::PageCopy], sparse: Option<bool>) -> Result<(), tessera_engine_hooks::Error>;
+        fn restore_kv(&mut self, k: Option<&mut tessera_engine_hooks::Kept>, s: u32, t: &[u32], sk: usize, lead: bool) -> Result<usize, tessera_engine_hooks::Error>;
+        fn spill_kv(&mut self, k: Option<&tessera_engine_hooks::Kept>, s: u32, h: &[u32], lead: bool) -> ();
+        fn sync_min(&mut self, v: usize) -> Result<usize, tessera_engine_hooks::Error>;
+        fn kv_prefix_local(&self, t: &[u32], sk: usize) -> Option<(usize, usize)>;
+        fn fill_local(&mut self, rows: &[tessera_engine_hooks::Row]) -> Result<(), tessera_engine_hooks::Error>;
+        fn step_taps_only(&mut self, rows: &[tessera_engine_hooks::Row]) -> Result<tessera_engine_hooks::TapsBuf, tessera_engine_hooks::Error>;
+        fn step_verify_rows(&mut self, rows: &[tessera_engine_hooks::Row], p: &[tessera_engine_hooks::Pick]) -> Result<(tessera_engine_hooks::VerifyOut, tessera_engine_hooks::TapsBuf), tessera_engine_hooks::Error>;
+        fn prefill_pick(&mut self, rows: &[tessera_engine_hooks::Row], sm: &mut tessera_engine_hooks::sample::Sampler) -> Result<(u32, tessera_engine_hooks::TapsBuf), tessera_engine_hooks::Error>;
+        fn logits_local(&mut self, rows: &[tessera_engine_hooks::Row], p: &[u32], t: bool, pk: bool) -> Result<(Vec<f32>, usize, Option<tessera_engine_hooks::TapsBuf>), tessera_engine_hooks::Error>;
+        fn launch_local(&mut self, rows: &[tessera_engine_hooks::Row], p: &[u32], hd: tessera_engine_hooks::Head, t: bool, pk: bool) -> Result<(Vec<u32>, Option<tessera_engine_hooks::TapsBuf>), tessera_engine_hooks::Error>;
+        fn pick_last(&mut self, rows: &[tessera_engine_hooks::Row], r: &tessera_engine_hooks::Rules, t: bool) -> Result<(u32, Option<tessera_engine_hooks::TapsBuf>), tessera_engine_hooks::Error>;
+    }
+    fn lanes(&self) -> Option<&tessera_engine_hooks::Lanes> {
+        Some(&self.view)
+    }
+    fn min_pool_pages(&self) -> usize {
+        self.min_pages
+    }
+    fn max_pool_pages(&self) -> usize {
+        self.max_pages
+    }
+    fn resize_kv_pool(
+        &mut self,
+        target_pages: usize,
+    ) -> Result<usize, tessera_engine_hooks::Error> {
+        let got = target_pages.clamp(self.min_pages, self.max_pages);
+        self.view = tessera_engine_hooks::Lanes::new(
+            self.view.page,
+            self.max_pages,
+            self.inner.slots(),
+            got,
+        );
+        self.resizes.push(got);
+        Ok(got)
+    }
+}
+
+/// `BatchDFlash` grows paged KV mid-decode and on follower admit.
+#[test]
+fn dflash_grows_kv_pool() {
+    use tessera_engine::testing::open_engine;
+    use tessera_engine::{Recipe, Sampling, Settings};
+    use tessera_speculate::SlotDraft;
+    use tessera_speculate_cases::testing::{open_drafter, run_each};
+
+    let mut cfg = Config::toy(2, 64);
+    cfg.tied = false;
+    cfg.stack.taps = vec![1, 2];
+    let spec = target_spec(cfg.stack.vocab, cfg.stack.hidden, cfg.stack.layers, false);
+    let t_graph = stepper::<Norm, Swiglu>(&cfg);
+    let d_graph = dflash::stepper::<Norm>(&dflash::Config::toy(&spec, 4, 0, 2, 64));
+    let (tw, dw) = (
+        weights(&t_graph, &mut Noise(197)),
+        weights(&d_graph, &mut Noise(199)),
+    );
+    let settings = Settings::default();
+    let p_edge: Vec<u32> = (0..14).map(|i| (i % 7) + 1).collect();
+    let p_long: Vec<u32> = (0..22).map(|i| ((i * 3) % 7) + 1).collect();
+    let mut base = open_engine(&t_graph, &tw, 64, &Recipe::default(), &settings);
+    let want_edge = gen_ids(&mut base, req(&p_edge, 10));
+    let want_long = gen_ids(&mut base, req(&p_long, 8));
+
+    let mut recipe = Recipe {
+        kept: &tessera_lower::kept::PAGED16,
+        ..Recipe::default()
+    };
+    recipe.shape.parse("kv:keep_percent=100").unwrap();
+    let mut te = open_engine(&t_graph, &tw, 64, &recipe, &settings);
+    let mut dr = open_drafter(&d_graph, &dw, 64, 4, 0, &settings);
+    let knob = te.knob_reader();
+    let mut hooks = DynamicKvHooks::new(&mut te, 1);
+    {
+        let mut batch = BatchDFlash::new(&mut hooks, &mut dr)
+            .unwrap()
+            .with_knobs(knob);
+        let mut sampled_edge = req(&p_edge, 10);
+        sampled_edge.sampling = Sampling {
+            temperature: 0.9,
+            top_k: 1,
+            seed: Some(7),
+            ..Default::default()
+        };
+        let got = ids_of(&run_each(
+            &mut batch,
+            vec![req(&p_edge, 10), sampled_edge, req(&p_long, 8)],
+        ));
+        assert_eq!(got, vec![want_edge.clone(), want_edge, want_long]);
+    }
+    // Grows past 1 page on decode, shrinks when idle.
+    assert!(hooks.resizes.iter().any(|&p| p >= 2), "{:?}", hooks.resizes);
+    assert_eq!(
+        hooks.resizes.last().copied(),
+        Some(1),
+        "{:?}",
+        hooks.resizes
+    );
+
+    // Follower rank grows when admitting prompts past initial pool.
+    let mut te_l = open_engine(&t_graph, &tw, 64, &recipe, &settings);
+    let mut dr_l = open_drafter(&d_graph, &dw, 64, 4, 0, &settings);
+    let mut te_f = open_engine(&t_graph, &tw, 64, &recipe, &settings);
+    let mut dr_f = open_drafter(&d_graph, &dw, 64, 4, 0, &settings);
+    let mut hooks_l = DynamicKvHooks::new(&mut te_l, 1);
+    let mut hooks_f = DynamicKvHooks::new(&mut te_f, 1);
+    {
+        let mut lead = BatchDFlash::new(&mut hooks_l, &mut dr_l).unwrap();
+        let mut follower = BatchDFlash::new(&mut hooks_f, &mut dr_f).unwrap();
+        lead.submit(req(&p_long, 4), Box::new(|_| true));
+        let admitted = SlotDraft::admit_local(&mut lead, false);
+        assert_eq!(admitted.len(), 1);
+        SlotDraft::admit(&mut follower, admitted, true).unwrap();
+    }
+    assert!(
+        hooks_l.resizes.iter().any(|&p| p >= 2),
+        "{:?}",
+        hooks_l.resizes
+    );
+    assert!(
+        hooks_f.resizes.iter().any(|&p| p >= 2),
+        "{:?}",
+        hooks_f.resizes
+    );
 }

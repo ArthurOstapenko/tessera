@@ -4,7 +4,7 @@ use crate::start::Options;
 use crate::task::Load;
 use crate::task::draft::{SpecBatch, drive_batch, drive_tuned};
 use crate::task::intake::{Arrival, Feed};
-use crate::task::tune::{Served, Tuner};
+use crate::task::tune::{ReloadMode, Served, Tuner};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
@@ -19,7 +19,6 @@ use tessera_tasks::api::{Info, Params};
 use tessera_tasks::{Generate, Job, Steer};
 use tessera_testkit::{Noise, weights};
 use tessera_tokenize::hf::Hf;
-
 fn auth_status(method: &str, path: &str, hdr: Option<(&str, &str)>) -> Option<u16> {
     let headers = hdr.into_iter().map(|(a, b)| (a.into(), b.into())).collect();
     let req = crate::http::Request {
@@ -31,12 +30,16 @@ fn auth_status(method: &str, path: &str, hdr: Option<(&str, &str)>) -> Option<u1
     };
     crate::start::check_auth("k", &req).map(|r| r.status)
 }
-
 #[test]
 fn api_key_auth() {
     let mut o = crate::start::Options::default();
     assert!(o.flag("--api-key", String::new()).is_none());
     assert!(o.flag("--api-key", "k".into()).is_some());
+    let key = "--api-key-file";
+    assert!(o.flag(key, "Cargo.toml".into()).is_none());
+    let mut file = crate::start::Options::default();
+    assert!(file.flag(key, "Cargo.toml".into()).is_some());
+    assert!(file.flag("--api-key", "k".into()).is_none());
     let (chat, messages) = ("/v1/chat/completions", "/v1/messages");
     let ws = (
         "sec-websocket-protocol",
@@ -58,7 +61,6 @@ fn api_key_auth() {
     assert_eq!(json(&slot, "/tune/schema", None).0, 404);
     assert_eq!(json(&slot, "/tune/apply", Some(json!({}))).0, 404);
 }
-
 #[test]
 fn health_waits() {
     let empty: Slot = Arc::new(OnceLock::new());
@@ -73,7 +75,6 @@ fn health_waits() {
     let (_, version) = json(&slot, "/version", None);
     assert_eq!(version["version"], env!("CARGO_PKG_VERSION"));
 }
-
 #[test]
 fn stopped_painter() {
     let worker = tessera_tasks::Worker::spawn(|| Ok(())).unwrap();
@@ -95,11 +96,9 @@ fn stopped_painter() {
 fn small_routes() {
     let slot = loaded(&Arc::new(MockGenerator::default()), false);
     let (_, models) = json(&slot, "/v1/models", None);
+    let first = &models["data"][0];
     assert_eq!(
-        (
-            &models["data"][0]["id"],
-            &models["data"][0]["max_model_len"]
-        ),
+        (&first["id"], &first["max_model_len"]),
         (&json!("m"), &json!(16))
     );
     let (_, tokens) = json(&slot, "/tokenize", Some(json!({"prompt": "ab"})));
@@ -109,32 +108,30 @@ fn small_routes() {
     );
     let (_, text) = json(&slot, "/detokenize", Some(json!({"tokens": [97, 98]})));
     assert_eq!(text["prompt"], "ab");
-    let (_, embedded) = json(
-        &slot,
-        "/v1/embeddings",
-        Some(json!({"input": ["a", "bcd"]})),
-    );
+    let inputs = json!({"input": ["a", "bcd"]});
+    let (_, embedded) = json(&slot, "/v1/embeddings", Some(inputs));
     assert_eq!(embedded["data"][1]["embedding"], json!([3.0]));
     assert_eq!(embedded["usage"]["prompt_tokens"], 2);
     assert_eq!(call(&slot, "/v1/diarize", Some(json!({}))).0, 404);
 }
-
 #[test]
 fn metrics_text() {
     let slot = loaded(&Arc::new(MockGenerator::default()), false);
     let (status, text) = call(&slot, "/metrics", None);
-    let has = |line: &str| text.lines().any(|l| l == line);
+    let has = |line: String| assert!(text.lines().any(|l| l == line), "{line}");
     assert_eq!(status, 200);
-    assert!(has("# TYPE vllm:kv_cache_size_tokens gauge"));
-    assert!(has("# TYPE tessera:requests_running gauge"));
-    assert!(has("# TYPE tessera:http_connections_open gauge"));
-    assert!(has("# TYPE tessera:completion_requests_total counter"));
-    assert!(has("# TYPE tessera:diarize_requests_total counter"));
-    assert!(has("# TYPE tessera:spec_verify_steps_total counter"));
-    assert!(has("# TYPE tessera:spec_draft_tokens_total counter"));
-    assert!(has("# TYPE tessera:spec_accepted_tokens_total counter"));
+    let gauges = "vllm:kv_cache_size_tokens tessera:requests_running tessera:http_connections_open";
+    for name in gauges.split(' ') {
+        has(format!("# TYPE {name} gauge"));
+    }
+    let counters = "completion_requests diarize_requests spec_verify_steps spec_draft_tokens
+        spec_accepted_tokens spec_drafter_steps spec_drafter_draft_tokens
+        spec_drafter_accepted_tokens spec_suffix_steps spec_suffix_bypass_steps
+        spec_suffix_draft_tokens spec_suffix_accepted_tokens";
+    for name in counters.split_whitespace() {
+        has(format!("# TYPE tessera:{name}_total counter"));
+    }
 }
-
 /// Speculative stats appear under `usage.speculative` on all endpoints.
 #[test]
 fn speculative_usage() {
@@ -153,10 +150,8 @@ fn speculative_usage() {
         ("/v1/responses", json!({"input": "hi"})),
         ("/v1/messages", json!({"max_tokens": 4, "messages": msgs})),
     ] {
-        assert_eq!(
-            json(&slot, path, Some(body)).1["usage"]["speculative"],
-            want
-        );
+        let (_, got) = json(&slot, path, Some(body));
+        assert_eq!(got["usage"]["speculative"], want);
     }
     let stream =
         json!({"messages": msgs, "stream": true, "stream_options": {"include_usage": true}});
@@ -164,7 +159,6 @@ fn speculative_usage() {
     let last = crate::mocks::events(&sse).pop().unwrap();
     assert_eq!(last["usage"]["speculative"], want);
 }
-
 #[test]
 fn retrieve_model() {
     let empty: Slot = Arc::new(OnceLock::new());
@@ -182,7 +176,6 @@ fn retrieve_model() {
     assert_eq!(status, 404);
     assert_eq!(missing["error"]["type"], "NotFoundError");
     assert_eq!(missing["error"]["param"], "model");
-
     let (status, card) = json(&crate::mocks::glm53v(&[], None), "/v1/models/m", None);
     assert_eq!(
         (status, &card["vision"], &card["vision_model"]),
@@ -191,7 +184,6 @@ fn retrieve_model() {
     let reordered = crate::reorder_images(vec![vec![1], vec![2]], &[1, 0]).unwrap();
     assert_eq!(reordered, vec![vec![2], vec![1]]);
 }
-
 #[test]
 fn warm_rows_buckets() {
     use crate::task::{warm_prefill_rows, warm_rows};
@@ -215,32 +207,39 @@ fn warm_rows_buckets() {
         warm_prefill_rows(2048),
         vec![2048, 1024, 512, 256, 128, 64, 48, 32]
     );
+    assert_eq!(crate::task::spec_warm_rows(1, 7, 64, 0, 256), 8);
+    assert_eq!(crate::task::spec_warm_rows(1, 7, 64, 15, 256), 16);
+    assert_eq!(crate::task::spec_warm_rows(4, 15, 64, 15, 256), 64);
+    assert_eq!(crate::task::spec_warm_rows(4, 15, 64, 64, 256), 65);
+    assert_eq!(crate::task::spec_warm_rows(4, 15, 64, 128, 256), 129);
+    assert_eq!(crate::task::spec_warm_rows(4, 15, 64, 128, 64), 64);
 }
-
 /// A plain batch for a speculative one. Fails once stopped.
-struct Plain<'a>(Batch<'a>, &'a AtomicBool);
-
+struct Plain<'a>(Batch<'a>, &'a AtomicBool, bool);
 impl SpecBatch for Plain<'_> {
     fn busy(&self) -> bool {
         self.0.busy()
     }
-
-    fn submit(&mut self, request: Request, sink: Sink) {
+    fn submit(&mut self, request: Request, mut sink: Sink) {
+        if self.2 {
+            sink(tessera_engine::Event::Done(tessera_engine::Reason::Context));
+            return;
+        }
         self.0.submit(request, sink);
     }
-
+    fn settle(&mut self) -> Result<(), Error> {
+        self.0.settle()
+    }
     fn step(&mut self) -> Result<bool, Error> {
         match self.1.load(Ordering::Acquire) {
             true => Err(Error::Stateful),
             false => self.0.step(),
         }
     }
-
     fn follow(&mut self) -> Result<(), Error> {
         Ok(())
     }
 }
-
 /// A generator over 32 one-word tokens.
 fn words() -> Generate {
     let vocab: Vec<String> = (0..32).map(|i| format!("\"w{i}\": {i}")).collect();
@@ -260,13 +259,6 @@ fn words() -> Generate {
         loop_guard: None,
     }
 }
-
-/// Serves `served` on `engine` in the loop draft servers use.
-fn serving(load: &Load, engine: &mut Engine, served: Served, stop: &AtomicBool) -> String {
-    let mut batch = Plain(Batch::new(engine, Box::new(Fair)), stop);
-    drive_batch(load, &mut batch, served).unwrap_err()
-}
-
 /// A `--tune` host engine at `shape`, its load and slot.
 fn spec_load(
     shape: &[&str],
@@ -293,7 +285,6 @@ fn spec_load(
     let load = Load::new(&options, INFO, &slot, step, None, &turns);
     check(&load, &mut engine, (&g, &recipe), &slot);
 }
-
 /// Answers that each take three steps.
 #[derive(Default)]
 struct Answers {
@@ -301,17 +292,17 @@ struct Answers {
     submitted: usize,
     steps: usize,
 }
-
 impl SpecBatch for Answers {
     fn busy(&self) -> bool {
         !self.left.is_empty()
     }
-
     fn submit(&mut self, _: Request, _: Sink) {
         self.left.push(3);
         self.submitted += 1;
     }
-
+    fn settle(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
     fn step(&mut self) -> Result<bool, Error> {
         self.steps += 1;
         for left in &mut self.left {
@@ -320,12 +311,10 @@ impl SpecBatch for Answers {
         self.left.retain(|&l| l > 0);
         Ok(true)
     }
-
     fn follow(&mut self) -> Result<(), Error> {
         Ok(())
     }
 }
-
 /// Verifies `drive_tuned` drains running answers while an apply waits.
 fn drain_on_apply(tuner: &Tuner) {
     let (queue, jobs) = mpsc::channel();
@@ -345,38 +334,59 @@ fn drain_on_apply(tuner: &Tuner) {
     drop(queue);
     assert!(drive_tuned(&mut batch, &mut feed, None).unwrap().is_none());
 }
-
-#[test]
-fn spec_measures() {
+fn check_spec(immediate: bool) {
     spec_load(&[], None, |load, engine, at, slot| {
-        let (live, tuner) = Served::reloadable(load, words(), engine, Some(at), true);
-        let body = br#"{"recipe": {"shape": [["attn_res:warps", 4]]}}"#;
-        assert!(live.tune.unwrap().apply(body).is_ok());
-        drain_on_apply(&tuner.unwrap());
-        let served = Served::new(load, words(), engine, Some(at), true);
+        if !immediate {
+            let (live, tuner) = Served::new(load, words(), engine, Some(at), None, true, FULL);
+            let b = br#"{"recipe":{"shape":[["attn_res:warps",4]]}}"#;
+            assert!(live.tune.unwrap().apply(b).is_ok());
+            drain_on_apply(&tuner.unwrap());
+        }
+        let served = Served::new(load, words(), engine, Some(at), None, true, None).0;
         let stop = AtomicBool::new(false);
         let (ended, (got, refused)) = std::thread::scope(|s| {
             let asked = s.spawn(|| ask(slot, &stop));
-            (serving(load, engine, served, &stop), asked.join().unwrap())
+            let mut b = Plain(Batch::new(engine, Box::new(Fair)), &stop, immediate);
+            let e = drive_batch(load, &mut b, served).unwrap_err();
+            (e, asked.join().unwrap())
         });
         let got = got.unwrap();
-        let made = got["launches"].as_u64() > Some(0) && got["tokens"] == 2;
-        assert!(made, "{got}");
+        let l = got["launches"].as_u64();
+        let ok = if immediate { l == Some(0) } else { l > Some(0) };
+        let tok = if immediate { 0 } else { 2 };
+        assert!(ok && got["tokens"] == tok, "{got}");
         assert!(refused.unwrap_err().contains("cannot reload"));
         assert_eq!(ended, Error::Stateful.to_string());
+        let (m, mock) = (slot.wait(), crate::mocks::MockGenerator::default());
+        let (t, tk) = (m.tune.as_deref().unwrap(), m.tokens.as_ref());
+        let b = br#"{"prompt_tokens":3,"tokens":1}"#;
+        assert_eq!(t.measure(b, tk, &mock).unwrap_err(), ended);
     });
 }
-
+#[test]
+fn spec_measures() {
+    [false, true].into_iter().for_each(check_spec);
+    let (asks, (tx, rx)) = (tessera_engine::Asks::default(), mpsc::channel());
+    let rx = Arc::new(std::sync::Mutex::new(rx));
+    let saw = Arc::new(AtomicBool::new(false));
+    let (r2, s2) = (rx.clone(), saw.clone());
+    asks.on_empty(move || s2.store(r2.lock().unwrap().try_recv().is_err(), Ordering::SeqCst));
+    let (mut emit, _h) = crate::answer::sender(tx, Some(asks.hold()));
+    assert!(emit(crate::mocks::token(1, "a")) && asks.state() == (true, 0));
+    assert!(rx.lock().unwrap().try_recv().is_ok() && emit(crate::mocks::done("a", 1)));
+    assert!(saw.load(Ordering::SeqCst) && asks.state() == (false, 1));
+    assert!(rx.lock().unwrap().try_recv().is_ok());
+}
 #[test]
 fn spec_schema() {
     let peers = Some("127.0.0.1:12001,127.0.0.1:12002");
     spec_load(&["batch:rows=2"], peers, |load, engine, at, _| {
-        let (fixed, live) = Served::reloadable(load, words(), engine, Some(at), true);
+        let (fixed, live) = Served::new(load, words(), engine, Some(at), None, true, FULL);
         assert!(live.is_none());
         let refused = fixed.tune.unwrap().apply(br#"{"recipe": {}}"#).unwrap_err();
         assert!(refused.contains("cannot reload"), "{refused}");
         let mut schema = |batched| {
-            let served = Served::new(load, words(), engine, Some(at), batched);
+            let served = Served::new(load, words(), engine, Some(at), None, batched, None).0;
             served.tune.unwrap().schema()
         };
         let (one, many) = (schema(false), schema(true));
@@ -386,7 +396,6 @@ fn spec_schema() {
         assert_eq!([&one["slots"], &many["slots"]], [&json!(1), &json!(4)]);
     });
 }
-
 /// Measures and applies through `slot`, then stops the loop.
 fn ask(slot: &Slot, stop: &AtomicBool) -> (Result<Value, String>, Result<Value, String>) {
     let model = slot.wait();
@@ -401,7 +410,7 @@ fn ask(slot: &Slot, stop: &AtomicBool) -> (Result<Value, String>, Result<Value, 
         .generate(vec![1], Params::default(), Box::new(|_| true));
     (got, refused)
 }
-
+const FULL: Option<ReloadMode> = Some(ReloadMode::SpecFull);
 const INFO: Info = Info {
     name: String::new(),
     context: 32,

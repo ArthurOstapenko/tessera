@@ -7,7 +7,8 @@ pub(crate) use multi::check_multi_bounds;
 
 use crate::bf16_n256;
 use tessera_device::epilogue::{
-    self, EPI_BIAS_ADD, EPI_GELU_TANH, EPI_ROW_SCALE_ADD, EPI_SIGMOID, has_bias2, has_other,
+    self, EPI_BIAS_ADD, EPI_BIAS_SILU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD, EPI_SIGMOID, has_bias2,
+    has_other,
 };
 use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs};
 use tessera_graph::{Op, Order};
@@ -258,6 +259,8 @@ tessera_registry::knob_table! {
     inline_max_n = 1024, chip "sm_121";
     min_rows_256 = 385, chip "sm_121";
     wide_min_rows_128 = 385, chip "sm_121";
+    min_groups_128 = 192, chip "sm_120";
+    target_sk_groups = 376, chip "sm_120";
 }
 
 pub struct PrefillKnobs {
@@ -713,7 +716,8 @@ fn propose_128(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let mx8_epi = !epi.y_mx8
         && !epi.o_mx8
         && !has_bias2(epi.mode)
-        && !(EPI_GELU_TANH..=EPI_BIAS_ADD).contains(&code);
+        && !(EPI_GELU_TANH..=EPI_BIAS_ADD).contains(&code)
+        && code != EPI_BIAS_SILU;
     if !is_k32(s.b.k)
         && s.b.k >= 1024
         && s.b.n > 512

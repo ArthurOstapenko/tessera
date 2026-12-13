@@ -6,9 +6,9 @@ use crate::ideogram::safety::{HiveKeys, screen_image, screen_prompt};
 use crate::ideogram::step::{decode_gray_mask, decode_source, rgb_image_to_rgba};
 use crate::snapback::{GrayMask, SnapbackParams, diff_snapback, small_snapback};
 use std::sync::{Arc, Mutex, PoisonError};
+use tessera_engine::codec::{RgbImage, decode_image, resize_bicubic, resize_lanczos};
 use tessera_tasks::Error;
 use tessera_tasks::api::{Image, ImageRequest, InvalidRequest, MaskMode};
-use tessera_tasks::vision::{RgbImage, decode_image, resize_bicubic, resize_lanczos};
 
 type Resize = fn(&[u8], usize, usize, usize, usize) -> Vec<u8>;
 

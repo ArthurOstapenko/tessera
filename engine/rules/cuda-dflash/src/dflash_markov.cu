@@ -9,6 +9,13 @@ using namespace tessera;
 #ifndef DM_THREADS
 #define DM_THREADS 128u
 #endif
+#ifndef DM_STEP_MIN_BLOCKS
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+#define DM_STEP_MIN_BLOCKS 4u
+#else
+#define DM_STEP_MIN_BLOCKS 6u
+#endif
+#endif
 
 #define DM_WARPS (DM_THREADS >> 5u)
 #define DM_NEG_INF (__uint_as_float(0xff800000u))
@@ -80,15 +87,17 @@ TESSERA_FN float dm_warp_sum0(float v) {
     return v;
 }
 
-TESSERA_FN float dm_dot_bf16x8(uint4 r, const float* smem_x, u32 c, float acc) {
-    acc = fmaf(prim::from_bf16(u16(r.x)), smem_x[c], acc);
-    acc = fmaf(prim::from_bf16(u16(r.x >> 16u)), smem_x[c + 1u], acc);
-    acc = fmaf(prim::from_bf16(u16(r.y)), smem_x[c + 2u], acc);
-    acc = fmaf(prim::from_bf16(u16(r.y >> 16u)), smem_x[c + 3u], acc);
-    acc = fmaf(prim::from_bf16(u16(r.z)), smem_x[c + 4u], acc);
-    acc = fmaf(prim::from_bf16(u16(r.z >> 16u)), smem_x[c + 5u], acc);
-    acc = fmaf(prim::from_bf16(u16(r.w)), smem_x[c + 6u], acc);
-    return fmaf(prim::from_bf16(u16(r.w >> 16u)), smem_x[c + 7u], acc);
+TESSERA_FN float dm_dot_bf16x8_x(
+    float w0, float w1, float w2, float w3, float w4, float w5, float w6, float w7,
+    uint4 xv, float acc) {
+    acc = fmaf(w0, prim::from_bf16(u16(xv.x)), acc);
+    acc = fmaf(w1, prim::from_bf16(u16(xv.x >> 16u)), acc);
+    acc = fmaf(w2, prim::from_bf16(u16(xv.y)), acc);
+    acc = fmaf(w3, prim::from_bf16(u16(xv.y >> 16u)), acc);
+    acc = fmaf(w4, prim::from_bf16(u16(xv.z)), acc);
+    acc = fmaf(w5, prim::from_bf16(u16(xv.z >> 16u)), acc);
+    acc = fmaf(w6, prim::from_bf16(u16(xv.w)), acc);
+    return fmaf(w7, prim::from_bf16(u16(xv.w >> 16u)), acc);
 }
 
 TESSERA_FN void dm_better(float& bv, u32& bi, float v, u32 i) {
@@ -549,7 +558,7 @@ extern "C" __global__ __launch_bounds__(DM_THREADS) void cuda_dspark_conf(
         if (tid == 0u) {
             const float d = (picks * steps > 1u) ? dm_maybe_bf16(tot, dot_bf16) : tot;
             const float b = dm_ld1(bias, 0ull, bias_bf16);
-            const float prob = 1.0f / (1.0f + expf(-(d + b)));
+            const float prob = __frcp_rn(1.0f + __expf(-(d + b)));
             if (out_bf16) {
                 static_cast<u16*>(out)[row] = prim::to_bf16(prob);
             } else {
@@ -559,8 +568,279 @@ extern "C" __global__ __launch_bounds__(DM_THREADS) void cuda_dspark_conf(
     }
 }
 
+struct DmStepArgs {
+    const void* emb;
+    const u16* w2;
+    const void* base3;
+    u32* out;
+    u32 p0, p_cnt, part, from, to, width, rank, n_steps, step_idx, parts, flags;
+};
+
+template <u32 PT>
+TESSERA_FN void dm_step_peaks_body(const DmStepArgs& a, const u16* smem_x) {
+    const u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    const bool base_bf16 = (a.flags & 2u) != 0u, out_bf16 = (a.flags & 8u) != 0u;
+    u32 g_shift = 0u;
+    while (g_shift < 5u && (8u << g_shift) < a.rank) g_shift++;
+    const u32 g = 1u << g_shift, rows_per_warp = 32u >> g_shift;
+    const u32 stride_v = DM_WARPS * rows_per_warp;
+    const u32 row_in_warp = lane >> g_shift, sub_lane = lane & (g - 1u);
+    const u32 c_init = sub_lane << 3u, c_stride = g << 3u;
+
+    float best[PT];
+    u32 arg[PT];
+#pragma unroll
+    for (u32 ip = 0u; ip < PT; ip++) { best[ip] = DM_NEG_INF; arg[ip] = a.width; }
+
+    for (u32 v_base = a.from + warp * rows_per_warp; v_base < a.to; v_base += stride_v) {
+        const u32 v = v_base + row_in_warp;
+        const bool active = (v < a.to);
+        float acc[PT];
+#pragma unroll
+        for (u32 ip = 0u; ip < PT; ip++) acc[ip] = 0.0f;
+        if (active) {
+            const u64 w_row = static_cast<u64>(v) * static_cast<u64>(a.rank);
+            for (u32 c = c_init; c < a.rank; c += c_stride) {
+                const uint4 raw = *reinterpret_cast<const uint4*>(a.w2 + w_row + c);
+                const float w0 = prim::from_bf16(u16(raw.x)), w1 = prim::from_bf16(u16(raw.x >> 16u));
+                const float w2v = prim::from_bf16(u16(raw.y)), w3 = prim::from_bf16(u16(raw.y >> 16u));
+                const float w4 = prim::from_bf16(u16(raw.z)), w5 = prim::from_bf16(u16(raw.z >> 16u));
+                const float w6 = prim::from_bf16(u16(raw.w)), w7 = prim::from_bf16(u16(raw.w >> 16u));
+#pragma unroll
+                for (u32 ip = 0u; ip < PT; ip++) if (ip < a.p_cnt) {
+                    const uint4 xv = *reinterpret_cast<const uint4*>(
+                        smem_x + static_cast<u64>(ip) * static_cast<u64>(a.rank) + c);
+                    acc[ip] = dm_dot_bf16x8_x(w0, w1, w2v, w3, w4, w5, w6, w7, xv, acc[ip]);
+                }
+            }
+        }
+        for (u32 off = 1u; off < g; off <<= 1u) {
+#pragma unroll
+            for (u32 ip = 0u; ip < PT; ip++) {
+                acc[ip] += __shfl_down_sync(0xffffffffu, acc[ip], static_cast<int>(off));
+            }
+        }
+        if (sub_lane == 0u && active) {
+#pragma unroll
+            for (u32 ip = 0u; ip < PT; ip++) if (ip < a.p_cnt) {
+                const u64 b_off =
+                    (static_cast<u64>(a.p0 + ip) * static_cast<u64>(a.n_steps) +
+                     static_cast<u64>(a.step_idx)) * static_cast<u64>(a.width) + v;
+                const float val = dm_maybe_bf16(dm_ld1(a.base3, b_off, base_bf16) + acc[ip], out_bf16);
+                if (val > best[ip]) { best[ip] = val; arg[ip] = v; }
+            }
+        }
+    }
+
+    __shared__ float smem_v[DM_WARPS];
+    __shared__ u32 smem_i[DM_WARPS];
+#pragma unroll
+    for (u32 ip = 0u; ip < PT; ip++) if (ip < a.p_cnt) {
+        dm_block_max(best[ip], arg[ip], smem_v, smem_i);
+        if (tid == 0u) {
+            const u64 dst = (static_cast<u64>(a.p0 + ip) * static_cast<u64>(a.parts) + a.part) * 2ull;
+            a.out[dst] = __float_as_uint(best[ip]);
+            a.out[dst + 1ull] = arg[ip];
+        }
+    }
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+
+TESSERA_FN u32 dm_smem_ptr(const void* p) {
+    return static_cast<u32>(__cvta_generic_to_shared(p));
+}
+
+TESSERA_FN u64 dm_evict_pol() {
+    u64 pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
+}
+
+TESSERA_FN uint4 dm_ld_evict4(const void* p, u64 pol) {
+    uint4 v;
+    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p), "l"(pol));
+    return v;
+}
+
+TESSERA_FN void dm_ldm_x4(u32 a[4], const void* p) {
+    u32 addr = dm_smem_ptr(p);
+    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
+                 : "r"(addr));
+}
+
+TESSERA_FN void dm_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+template <u32 KC>
+TESSERA_FN u32 dm_swz(u32 r, u32 c) {
+    if constexpr (KC == 64u) return c ^ (r & 7u);
+    if constexpr (KC == 32u) return c ^ ((r >> 1u) & 3u);
+    return c;
+}
+
+TESSERA_FN void dm_tc_update(
+    const DmStepArgs& a, u32 pick_off, u32 v0, u32 v1, bool ok0, bool ok1,
+    float d0, float d1, bool base_bf16, bool out_bf16, float& best, u32& arg) {
+    if (pick_off >= a.p_cnt) return;
+    const u64 row_base =
+        (static_cast<u64>(a.p0 + pick_off) * static_cast<u64>(a.n_steps) +
+         static_cast<u64>(a.step_idx)) * static_cast<u64>(a.width);
+    if (ok0) {
+        const float val = dm_maybe_bf16(dm_ld1(a.base3, row_base + v0, base_bf16) + d0, out_bf16);
+        if (val > best) { best = val; arg = v0; }
+    }
+    if (ok1) {
+        const float val = dm_maybe_bf16(dm_ld1(a.base3, row_base + v1, base_bf16) + d1, out_bf16);
+        if (val > best) { best = val; arg = v1; }
+    }
+}
+
+template <u32 NT, u32 KC>
+TESSERA_FN void dm_step_peaks_tc(
+    const DmStepArgs& a, u8* raw_smem, float smem_v[DM_WARPS][16], u32 smem_i[DM_WARPS][16]) {
+    constexpr u32 P_PAD = NT * 8u, W_STRIDE = (KC == 16u) ? 24u : KC;
+    constexpr u32 W_STAGE_ELEMS = DM_WARPS * 16u * W_STRIDE;
+    constexpr u32 C8 = KC >> 3u, ROWS_PER_CP = 32u / C8, N_LD = 16u / ROWS_PER_CP;
+    const u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    const u32 g = lane >> 2u, t = lane & 3u;
+    const bool emb_bf16 = (a.flags & 1u) != 0u, base_bf16 = (a.flags & 2u) != 0u;
+    const bool out_bf16 = (a.flags & 8u) != 0u;
+
+    u16* sm_w = reinterpret_cast<u16*>(raw_smem);
+    u32* sm_x32 = reinterpret_cast<u32*>(raw_smem + W_STAGE_ELEMS * sizeof(u16));
+    const u32 rank_u32 = a.rank >> 1u, x_stride = rank_u32 + 1u, total_x = P_PAD * rank_u32;
+    for (u32 idx = tid; idx < total_x; idx += DM_THREADS) {
+        const u32 ip = idx / rank_u32, c2 = idx - ip * rank_u32;
+        u32 val = 0u;
+        if (ip < a.p_cnt) {
+            const u64 e_off = static_cast<u64>(a.p0 + ip) * static_cast<u64>(a.rank) + (c2 << 1u);
+            if (emb_bf16) {
+                val = *reinterpret_cast<const u32*>(static_cast<const u16*>(a.emb) + e_off);
+            } else {
+                const float* ef = static_cast<const float*>(a.emb) + e_off;
+                val = prim::to_bf16x2(ef[0], ef[1]);
+            }
+        }
+        sm_x32[ip * x_stride + c2] = val;
+    }
+    __syncthreads();
+
+    float best[NT * 2u];
+    u32 arg[NT * 2u];
+#pragma unroll
+    for (u32 i = 0u; i < NT * 2u; i++) { best[i] = DM_NEG_INF; arg[i] = a.width; }
+
+    const u32 stride_v = DM_WARPS * 16u;
+    const u32 cp_r0 = lane / C8, cp_c = lane & (C8 - 1u);
+    const u32 ldm_row = lane & 15u, ldm_cbit = lane >> 4u;
+    u16* w_warp = sm_w + warp * 16u * W_STRIDE;
+    const u64 pol = dm_evict_pol();
+    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+
+    auto load_w = [&](u32 vb, u32 k, uint4 cur[N_LD]) {
+#pragma unroll
+        for (u32 i = 0u; i < N_LD; i++) {
+            const u32 vr = vb + i * ROWS_PER_CP + cp_r0;
+            const u16* src =
+                a.w2 + static_cast<u64>(vr) * static_cast<u64>(a.rank) + k + (cp_c << 3u);
+            cur[i] = (vr < a.to) ? dm_ld_evict4(src, pol) : z4;
+        }
+    };
+
+    const u32 v_init = a.from + warp * 16u;
+    uint4 cur[N_LD];
+    if (v_init < a.to) load_w(v_init, 0u, cur);
+
+    for (u32 v_base = v_init; v_base < a.to; v_base += stride_v) {
+        float acc[NT][4] = {};
+        for (u32 k = 0u; k < a.rank; k += KC) {
+#pragma unroll
+            for (u32 i = 0u; i < N_LD; i++) {
+                const u32 r = i * ROWS_PER_CP + cp_r0, sc = dm_swz<KC>(r, cp_c);
+                *reinterpret_cast<uint4*>(w_warp + r * W_STRIDE + (sc << 3u)) = cur[i];
+            }
+            __syncwarp();
+            if (k + KC < a.rank) load_w(v_base, k + KC, cur);
+            else if (v_base + stride_v < a.to) load_w(v_base + stride_v, 0u, cur);
+
+            const u16* w_row = w_warp + ldm_row * W_STRIDE;
+#pragma unroll
+            for (u32 ks = 0u; ks < (KC >> 4u); ks++) {
+                const u32 lc = dm_swz<KC>(ldm_row, (ks << 1u) + ldm_cbit);
+                u32 av[4];
+                dm_ldm_x4(av, w_row + (lc << 3u));
+                const u32 kc2 = ((k + (ks << 4u)) >> 1u) + t;
+#pragma unroll
+                for (u32 nt = 0u; nt < NT; nt++) {
+                    const u32 p_row = nt * 8u + g;
+                    const u32 b[2] = {
+                        sm_x32[p_row * x_stride + kc2],
+                        sm_x32[p_row * x_stride + kc2 + 4u],
+                    };
+                    dm_mma_bf16(acc[nt], av, b);
+                }
+            }
+            __syncwarp();
+        }
+        const u32 v0 = v_base + g, v1 = v0 + 8u;
+        const bool ok0 = (v0 < a.to), ok1 = (v1 < a.to);
+#pragma unroll
+        for (u32 nt = 0u; nt < NT; nt++) {
+            const u32 pa = nt * 8u + (t << 1u);
+            dm_tc_update(a, pa, v0, v1, ok0, ok1, acc[nt][0], acc[nt][2],
+                         base_bf16, out_bf16, best[nt * 2u], arg[nt * 2u]);
+            dm_tc_update(a, pa + 1u, v0, v1, ok0, ok1, acc[nt][1], acc[nt][3],
+                         base_bf16, out_bf16, best[nt * 2u + 1u], arg[nt * 2u + 1u]);
+        }
+    }
+
+#pragma unroll
+    for (u32 i = 0u; i < NT * 2u; i++) {
+        float bv = best[i];
+        u32 bi = arg[i];
+#pragma unroll
+        for (u32 d = 4u; d <= 16u; d <<= 1u) {
+            dm_better(bv, bi, __shfl_xor_sync(0xffffffffu, bv, static_cast<int>(d)),
+                      __shfl_xor_sync(0xffffffffu, bi, static_cast<int>(d)));
+        }
+        if (g == 0u) {
+            const u32 ip = (i >> 1u) * 8u + (t << 1u) + (i & 1u);
+            smem_v[warp][ip] = bv;
+            smem_i[warp][ip] = bi;
+        }
+    }
+    __syncthreads();
+    if (tid < a.p_cnt) {
+        float bv = smem_v[0][tid];
+        u32 bi = smem_i[0][tid];
+#pragma unroll
+        for (u32 w = 1u; w < DM_WARPS; w++) dm_better(bv, bi, smem_v[w][tid], smem_i[w][tid]);
+        const u64 dst = (static_cast<u64>(a.p0 + tid) * static_cast<u64>(a.parts) + a.part) * 2ull;
+        a.out[dst] = __float_as_uint(bv);
+        a.out[dst + 1ull] = bi;
+    }
+}
+
+template <u32 KC>
+TESSERA_FN void dm_dispatch_tc(
+    const DmStepArgs& a, u8* raw_smem, float smem_v[DM_WARPS][16], u32 smem_i[DM_WARPS][16]) {
+    if (a.p_cnt <= 8u) dm_step_peaks_tc<1u, KC>(a, raw_smem, smem_v, smem_i);
+    else dm_step_peaks_tc<2u, KC>(a, raw_smem, smem_v, smem_i);
+}
+
+#endif
+
 // Fused Markov BF16 GEMV, base add, and chunked peaks.
-extern "C" __global__ __launch_bounds__(DM_THREADS) void cuda_dspark_step_peaks(
+extern "C" __global__ __launch_bounds__(DM_THREADS, DM_STEP_MIN_BLOCKS) void cuda_dspark_step_peaks(
     const void* __restrict__ emb,
     const void* __restrict__ w2,
     const void* __restrict__ base3,
@@ -571,132 +851,58 @@ extern "C" __global__ __launch_bounds__(DM_THREADS) void cuda_dspark_step_peaks(
     u32 n_steps,
     u32 step_idx,
     u32 parts,
+    u32 p_tile,
     u32 flags) {
-    const u32 blk = blockIdx.x;
-    const u32 p = blk / parts;
-    const u32 part = blk % parts;
-    if (p >= picks) {
+    const u32 blk = blockIdx.x, p_blk = blk / parts, part = blk % parts;
+    const u32 p0 = p_blk * p_tile;
+    if (p0 >= picks) return;
+    const u32 p_cnt = (p0 + p_tile <= picks) ? p_tile : (picks - p0);
+
+    extern __shared__ u8 raw_smem[];
+    __shared__ float smem_v[DM_WARPS][16];
+    __shared__ u32 smem_i[DM_WARPS][16];
+    u32 from, to;
+    dm_chunk_bounds(width, parts, part, false, from, to);
+    DmStepArgs a{emb, static_cast<const u16*>(w2), base3, out, p0, p_cnt, part, from, to,
+                 width, rank, n_steps, step_idx, parts, flags};
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if ((rank & 15u) == 0u && p_cnt <= 16u) {
+        const u32 tiles = (width + 63u) >> 6u;
+        const u32 base_t = tiles / parts, rem_t = tiles % parts;
+        const u32 t0 = part * base_t + ((part < rem_t) ? part : rem_t);
+        const u32 t1 = t0 + base_t + ((part < rem_t) ? 1u : 0u);
+        a.from = (t0 << 6u < width) ? (t0 << 6u) : width;
+        a.to = (t1 << 6u < width) ? (t1 << 6u) : width;
+        if ((rank & 63u) == 0u) dm_dispatch_tc<64u>(a, raw_smem, smem_v, smem_i);
+        else if ((rank & 31u) == 0u) dm_dispatch_tc<32u>(a, raw_smem, smem_v, smem_i);
+        else dm_dispatch_tc<16u>(a, raw_smem, smem_v, smem_i);
         return;
     }
-    __shared__ float smem_x[1024];
-    const u32 tid = threadIdx.x;
-    const u32 warp = tid >> 5u;
-    const u32 lane = tid & 31u;
+#endif
 
-    const u64 emb_off = static_cast<u64>(p) * static_cast<u64>(rank);
-    for (u32 c = tid * 4u; c < rank; c += DM_THREADS * 4u) {
-        const float4 ev = dm_ld4(emb, emb_off + c, (flags & 1u) != 0u);
-        smem_x[c] = ev.x;
-        smem_x[c + 1u] = ev.y;
-        smem_x[c + 2u] = ev.z;
-        smem_x[c + 3u] = ev.w;
+    u16* smem_x = reinterpret_cast<u16*>(raw_smem);
+    const u32 tid = threadIdx.x, total = p_cnt * rank;
+    if ((flags & 1u) != 0u) {
+        const uint4* emb_u4 = reinterpret_cast<const uint4*>(
+            static_cast<const u16*>(emb) + static_cast<u64>(p0) * static_cast<u64>(rank));
+        uint4* sm_u4 = reinterpret_cast<uint4*>(smem_x);
+        for (u32 idx = tid; idx < (total >> 3u); idx += DM_THREADS) sm_u4[idx] = emb_u4[idx];
+    } else {
+        const float* emb_f =
+            static_cast<const float*>(emb) + static_cast<u64>(p0) * static_cast<u64>(rank);
+        for (u32 idx = tid; idx < total; idx += DM_THREADS) smem_x[idx] = prim::to_bf16(emb_f[idx]);
     }
     __syncthreads();
 
-    u32 from;
-    u32 to;
-    dm_chunk_bounds(width, parts, part, false, from, to);
-    const u64 b_off =
-        (static_cast<u64>(p) * static_cast<u64>(n_steps) + static_cast<u64>(step_idx)) *
-        static_cast<u64>(width);
-    const void* base_row =
-        static_cast<const u8*>(base3) + b_off * (((flags & 2u) != 0u) ? 2ull : 4ull);
-    const u16* w2_u16 = static_cast<const u16*>(w2);
-
-    float best = DM_NEG_INF;
-    u32 arg = width;
-    u32 v = from + warp;
-    for (; v + DM_WARPS < to; v += DM_WARPS * 2u) {
-        const u64 w_row0 = static_cast<u64>(v) * static_cast<u64>(rank);
-        const u64 w_row1 = static_cast<u64>(v + DM_WARPS) * static_cast<u64>(rank);
-        float acc0 = 0.0f;
-        float acc1 = 0.0f;
-        for (u32 c = lane * 8u; c < rank; c += 256u) {
-            const uint4 r0 = *reinterpret_cast<const uint4*>(w2_u16 + w_row0 + c);
-            const uint4 r1 = *reinterpret_cast<const uint4*>(w2_u16 + w_row1 + c);
-            {
-                const float x0 = smem_x[c];
-                const float x1 = smem_x[c + 1u];
-                acc0 = fmaf(prim::from_bf16(u16(r0.x)), x0, acc0);
-                acc0 = fmaf(prim::from_bf16(u16(r0.x >> 16u)), x1, acc0);
-                acc1 = fmaf(prim::from_bf16(u16(r1.x)), x0, acc1);
-                acc1 = fmaf(prim::from_bf16(u16(r1.x >> 16u)), x1, acc1);
-            }
-            {
-                const float x0 = smem_x[c + 2u];
-                const float x1 = smem_x[c + 3u];
-                acc0 = fmaf(prim::from_bf16(u16(r0.y)), x0, acc0);
-                acc0 = fmaf(prim::from_bf16(u16(r0.y >> 16u)), x1, acc0);
-                acc1 = fmaf(prim::from_bf16(u16(r1.y)), x0, acc1);
-                acc1 = fmaf(prim::from_bf16(u16(r1.y >> 16u)), x1, acc1);
-            }
-            {
-                const float x0 = smem_x[c + 4u];
-                const float x1 = smem_x[c + 5u];
-                acc0 = fmaf(prim::from_bf16(u16(r0.z)), x0, acc0);
-                acc0 = fmaf(prim::from_bf16(u16(r0.z >> 16u)), x1, acc0);
-                acc1 = fmaf(prim::from_bf16(u16(r1.z)), x0, acc1);
-                acc1 = fmaf(prim::from_bf16(u16(r1.z >> 16u)), x1, acc1);
-            }
-            {
-                const float x0 = smem_x[c + 6u];
-                const float x1 = smem_x[c + 7u];
-                acc0 = fmaf(prim::from_bf16(u16(r0.w)), x0, acc0);
-                acc0 = fmaf(prim::from_bf16(u16(r0.w >> 16u)), x1, acc0);
-                acc1 = fmaf(prim::from_bf16(u16(r1.w)), x0, acc1);
-                acc1 = fmaf(prim::from_bf16(u16(r1.w >> 16u)), x1, acc1);
-            }
-        }
-        acc0 = dm_warp_sum0(acc0);
-        acc1 = dm_warp_sum0(acc1);
-        if (lane == 0u) {
-            const float bv0 = dm_ld1(base_row, static_cast<u64>(v), (flags & 2u) != 0u);
-            const float val0 = dm_maybe_bf16(bv0 + acc0, (flags & 8u) != 0u);
-            if (val0 > best) {
-                best = val0;
-                arg = v;
-            }
-            const u32 v1 = v + DM_WARPS;
-            const float bv1 = dm_ld1(base_row, static_cast<u64>(v1), (flags & 2u) != 0u);
-            const float val1 = dm_maybe_bf16(bv1 + acc1, (flags & 8u) != 0u);
-            if (val1 > best) {
-                best = val1;
-                arg = v1;
-            }
-        }
-    }
-    for (; v < to; v += DM_WARPS) {
-        const u64 w_row = static_cast<u64>(v) * static_cast<u64>(rank);
-        float acc = 0.0f;
-        for (u32 c = lane * 8u; c < rank; c += 256u) {
-            const uint4 raw = *reinterpret_cast<const uint4*>(w2_u16 + w_row + c);
-            acc = dm_dot_bf16x8(raw, smem_x, c, acc);
-        }
-        acc = dm_warp_sum0(acc);
-        if (lane == 0u) {
-            const float bv = dm_ld1(base_row, static_cast<u64>(v), (flags & 2u) != 0u);
-            const float val = dm_maybe_bf16(bv + acc, (flags & 8u) != 0u);
-            if (val > best) {
-                best = val;
-                arg = v;
-            }
-        }
-    }
-    __shared__ float smem_v[DM_WARPS];
-    __shared__ u32 smem_i[DM_WARPS];
-    if (lane == 0u) {
-        smem_v[warp] = best;
-        smem_i[warp] = arg;
-    }
-    __syncthreads();
-    if (warp == 0u) {
-        float wv = (lane < DM_WARPS) ? smem_v[lane] : DM_NEG_INF;
-        u32 wi = (lane < DM_WARPS) ? smem_i[lane] : 0xffffffffu;
-        dm_warp_max(wv, wi);
-        if (lane == 0u) {
-            const u64 dst = static_cast<u64>(blockIdx.x) * 2ull;
-            out[dst] = __float_as_uint(wv);
-            out[dst + 1ull] = wi;
+    if (p_cnt == 1u) {
+        dm_step_peaks_body<1u>(a, smem_x);
+    } else {
+        for (u32 off = 0u; off < p_cnt; off += 4u) {
+            DmStepArgs sub = a;
+            sub.p0 = p0 + off;
+            sub.p_cnt = (off + 4u <= p_cnt) ? 4u : (p_cnt - off);
+            dm_step_peaks_body<4u>(sub, smem_x + static_cast<u64>(off) * static_cast<u64>(rank));
         }
     }
 }

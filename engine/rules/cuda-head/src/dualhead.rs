@@ -48,6 +48,11 @@ tessera_lower::kernel_module! {
     file = "dualhead.cu",
     base = base,
     rule = "cuda_screened_head",
+    over = [
+        rows = 4, rows 3..=4, chip "sm_121";
+        warps = 16, rows 3..=8, chip "sm_121";
+        vrows = 2, rows 3..=8, chip "sm_121";
+    ],
 }
 
 /// The screen's kernel: plans holding it pick through the screen.

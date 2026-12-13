@@ -83,7 +83,7 @@ fn mul1_values() {
         (0x0F0F, 0.6875),
     ];
     for (state, v) in want {
-        assert_eq!(Codebook::Mul1.weight(state, false), v, "state {state:#x}");
+        assert_eq!(Codebook::Mul1.weight_at(state, 0), v, "state {state:#x}");
     }
 }
 
@@ -98,7 +98,7 @@ fn pmcgx_values() {
         (782069, [-1.25, 2.25]),
     ];
     for (state, pair) in want {
-        let got = [false, true].map(|odd| Codebook::Pmcgx.weight(state, odd));
+        let got = [0, 1].map(|sub| Codebook::Pmcgx.weight_at(state, sub));
         assert_eq!(got, pair, "state {state}");
     }
 }
@@ -117,7 +117,7 @@ fn pmul1x_f16_values() {
     ];
     for (state, ints) in want {
         let want_pair = ints.map(|v| v as f32 * crate::trellis::MUL1_SCALE);
-        let got = [false, true].map(|odd| Codebook::Pmul1xF16.weight(state, odd));
+        let got = [0, 1].map(|sub| Codebook::Pmul1xF16.weight_at(state, sub));
         assert_eq!(
             got.map(f32::to_bits),
             want_pair.map(f32::to_bits),

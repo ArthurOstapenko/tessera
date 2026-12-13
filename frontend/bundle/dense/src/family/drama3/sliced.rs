@@ -18,6 +18,9 @@ impl Offer for ArcOffer {
     fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
         self.0.mixed_widths(name)
     }
+    fn is_decoded_float(&self, name: &str) -> bool {
+        self.0.is_decoded_float(name)
+    }
     fn floats(&self, name: &str) -> Read<Vec<f32>> {
         self.0.floats(name)
     }
@@ -220,6 +223,9 @@ impl Offer for SlicedHeadOffer {
     }
     fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
         self.inner.mixed_widths(name)
+    }
+    fn is_decoded_float(&self, name: &str) -> bool {
+        self.inner.is_decoded_float(name)
     }
     fn filed(&self, name: &str) -> Option<Arc<dyn Filed>> {
         match self.specs.contains_key(name) {

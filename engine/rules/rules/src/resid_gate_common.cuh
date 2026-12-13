@@ -35,15 +35,29 @@ TESSERA_FN float rgn_warp_sum(float v) {
     return v;
 }
 
+#if !defined(RGN_FAST_MATH)
+#define RGN_FAST_MATH 1
+#endif
+
 // Single-exp branchless residual gate blend for four channels.
 TESSERA_FN float4 rgn_blend4(float4 br, float4 rv, float4 gv) {
     auto blend = [](float branch, float resid, float w) {
+#if RGN_FAST_MATH
+        float e = __expf(-0.5f * fabsf(w));
+        float e2 = e * e;
+        float d = __frcp_rn(1.0f + e2);
+        bool pos = w >= 0.0f;
+        float b = pos ? d : (e2 * d);
+        float t = d * (1.0f + b);
+        float r = (pos ? e : 1.0f) * (t * rsqrtf(t));
+#else
         float e = expf(-0.5f * fabsf(w));
         float e2 = e * e;
         float d = 1.0f / (1.0f + e2);
         bool pos = w >= 0.0f;
         float b = pos ? d : (e2 * d);
         float r = (pos ? e : 1.0f) * sqrtf(d * (1.0f + b));
+#endif
         return fmaf(branch, b, resid * r);
     };
     return make_float4(
@@ -88,11 +102,16 @@ TESSERA_FN float4 rgn_unpack4(u32 w0, u32 w1) {
         __uint_as_float(w1 << 16u), __uint_as_float(w1 & 0xFFFF0000u));
 }
 
+#ifndef RGN_STREAM
+#define RGN_STREAM 0
+#endif
+
 template <bool MIX>
 TESSERA_FN void rgn_ld8(const u8* p, u64 elem_off, bool bf16, float4& a, float4& b) {
     if constexpr (MIX) {
         if (bf16) {
-            uint4 pk = *reinterpret_cast<const uint4*>(reinterpret_cast<const u16*>(p) + elem_off);
+            const uint4* qp = reinterpret_cast<const uint4*>(reinterpret_cast<const u16*>(p) + elem_off);
+            uint4 pk = RGN_STREAM ? __ldcs(qp) : *qp;
             a = rgn_unpack4(pk.x, pk.y);
             b = rgn_unpack4(pk.z, pk.w);
             return;
@@ -100,8 +119,8 @@ TESSERA_FN void rgn_ld8(const u8* p, u64 elem_off, bool bf16, float4& a, float4&
     }
     (void)bf16;
     const float4* fp = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(p) + elem_off);
-    a = fp[0];
-    b = fp[1];
+    a = RGN_STREAM ? __ldcs(fp) : fp[0];
+    b = RGN_STREAM ? __ldcs(fp + 1u) : fp[1];
 }
 
 template <bool MIX>
@@ -142,14 +161,15 @@ template <u32 IO_MODE>
 TESSERA_FN void rgn_ld8_act(const u8* p, u64 elem_off, u32 flags, u32 bit, float4& a, float4& b) {
     if constexpr (IO_MODE == 1u) {
         (void)flags; (void)bit;
-        uint4 pk = *reinterpret_cast<const uint4*>(reinterpret_cast<const u16*>(p) + elem_off);
+        const uint4* qp = reinterpret_cast<const uint4*>(reinterpret_cast<const u16*>(p) + elem_off);
+        uint4 pk = RGN_STREAM ? __ldcs(qp) : *qp;
         a = rgn_unpack4(pk.x, pk.y);
         b = rgn_unpack4(pk.z, pk.w);
     } else if constexpr (IO_MODE == 0u) {
         (void)flags; (void)bit;
         const float4* fp = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(p) + elem_off);
-        a = fp[0];
-        b = fp[1];
+        a = RGN_STREAM ? __ldcs(fp) : fp[0];
+        b = RGN_STREAM ? __ldcs(fp + 1u) : fp[1];
     } else {
         rgn_ld8<true>(p, elem_off, (flags & bit) != 0u, a, b);
     }

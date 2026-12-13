@@ -786,7 +786,7 @@ mod scores {
     }
 }
 
-pub use listed::{Listed, listed};
+pub use listed::{Listed, Queries, listed};
 pub use qsa::{QsaIndex, qsa_index};
 pub use scores::{
     AbsorbedQ, Attend, Lightning, MlaKv, PartialQ, QsaAttend, absorbed_q, attend, lightning,

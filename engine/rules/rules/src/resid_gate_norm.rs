@@ -28,6 +28,8 @@ tessera_registry::knob_table! {
     min_rows = MIN_ROWS, knob 1..=64;
     max_rows = 0, knob 0..=65536;
     min_blocks, knob 1..=2, unset;
+    fast_math = 1, knob 0..=1;
+    stream = 1, knob 0..=1;
 }
 
 /// Validates prefill `(rows, width)` bounds and returns trip count.
@@ -65,7 +67,14 @@ pub(crate) fn check_bounds(
     shape = Shape::grid((self.rows, 1), RGN_PF_THREADS),
     load = cuda_rgn_load,
     load_key = load_key((
-        (self.rows, self.width, self.flags, self.min_blocks),
+        (
+            self.rows,
+            self.width,
+            self.flags,
+            self.min_blocks,
+            self.fast_math,
+            self.stream,
+        ),
         (self.eps.map(f32::to_bits), self.forms.map(|f| f.name())),
     )),
     unproven, pdl,
@@ -77,6 +86,8 @@ struct CudaResidGateNorm {
     eps: [f32; 3],
     forms: [&'static dyn Stored; 9],
     min_blocks: Option<usize>,
+    fast_math: bool,
+    stream: bool,
 }
 
 fn cuda_rgn_name(k: &CudaResidGateNorm) -> &'static str {
@@ -127,7 +138,10 @@ fn cuda_rgn_source(k: &CudaResidGateNorm) -> Source {
         (_, 0xFC, _) => "cuda_rgn_pf_t2_add_mix",
         _ => "cuda_rgn_pf_t2_gen_mix",
     };
-    let mut defs = Vec::new();
+    let mut defs = vec![
+        ("RGN_FAST_MATH", usize::from(k.fast_math)),
+        ("RGN_STREAM", usize::from(k.stream)),
+    ];
     if let Some(mb) = k.min_blocks
         && entry != "cuda_rgn_pf_t2_gen_mix"
     {
@@ -179,6 +193,8 @@ fn propose_cuda(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         eps: [c.eps_inner, c.eps_post, c.eps_next],
         forms,
         min_blocks: tune.min_blocks(),
+        fast_math: tune.fast_math() != 0,
+        stream: tune.stream() != 0,
     };
     let mut draft = Draft::new(kernel, reads, len);
     if let Some(x) = c.save_x {

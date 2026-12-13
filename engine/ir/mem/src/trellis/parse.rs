@@ -6,6 +6,9 @@ const PMUL1X_BOOK: u32 = 4;
 /// Book 5 of `parse_form_half`: mul1-f16.
 pub const MUL1_F16_BOOK: u32 = 5;
 
+/// Book 6 of `parse_form_cuda`: q7x quad codebook.
+pub const Q7X_BOOK: u32 = 6;
+
 /// Parses `trellis_k{2,3,4}[_{mul1,pmcgx,pmul1x}]` for whole-width E4M3 decoders.
 pub fn parse_form(name: &str) -> Option<(u32, u32)> {
     let (k2, book) = parse_form_half(name)?;
@@ -47,6 +50,21 @@ pub fn parse_form_half(name: &str) -> Option<(u32, u32)> {
         .into_iter()
         .find_map(|(s, v)| (s == k && fits(v)).then_some(v))?;
     Some((k2, book))
+}
+
+/// Parses `trellis_k{0p75,1,1p25}_q7x` as `(4*k, Q7X_BOOK)`.
+fn parse_form_q7x(name: &str) -> Option<(u32, u32)> {
+    match name {
+        "trellis_k0p75_q7x" => Some((3, Q7X_BOOK)),
+        "trellis_k1_q7x" => Some((4, Q7X_BOOK)),
+        "trellis_k1p25_q7x" => Some((5, Q7X_BOOK)),
+        _ => None,
+    }
+}
+
+/// Parses half-bit forms as `(2*k, book)`, q7x as `(4*k, 6)`.
+pub fn parse_form_cuda(name: &str) -> Option<(u32, u32)> {
+    parse_form_half(name).or_else(|| parse_form_q7x(name))
 }
 
 /// Parses `trellis_mix[_{mul1,pmcgx,pmul1x}]` for E4M3 GPU decoders.

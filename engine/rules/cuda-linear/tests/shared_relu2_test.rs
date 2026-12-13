@@ -1,10 +1,14 @@
 mod common;
 
+use tessera_rule_cases::testing::{
+    cuda::cuda_runner, cuda::opt_bf16_x, cuda::push_f32_weight, cuda::step_entry,
+    cuda::without_prefix, names,
+};
+
 use tessera_cuda_linear as _;
 
-use common::without_prefix;
-use common::{cuda_asked, cuda_runner, names, opt_bf16_x, push_f32_weight, push_relu2};
-use common::{rule_steps, step_entry};
+use common::rule_steps;
+use common::{cuda_asked, push_relu2};
 use tessera_cuda_rocm_trellis as _;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
@@ -562,5 +566,70 @@ fn sr2_evict_knob() {
                 ok && st.rule == "trellis_shared_relu2" && st.launches()[0].args.len() == want.1
             );
         }
+    }
+}
+
+#[test]
+fn sr2_pmul1x_f16() {
+    let f = named("trellis_k4_pmul1x_f16_rot").unwrap();
+    let g = opt_bf16_x(r2_graph(256, 256, true), true);
+    let mut base = Device::default()
+        .on(plat("sm_121a", 96 * 1024))
+        .pinned(
+            Pins::all(f)
+                .site(Site::Matmul, BF16_FORM)
+                .outputs(BF16_FORM),
+        )
+        .with_compute(Compute::Bf16)
+        .favoring("trellis_shared_relu2");
+    assert!(sr2_steps(&g, 1, &base).is_empty());
+    assert!(sr2_steps(&g, 64, &base).is_empty());
+    base.knobs.set("trellis_turned:mx8_f16", 1).unwrap();
+    assert!(sr2_steps(&g, 1, &base).is_empty());
+    let pre = sr2_steps(&g, 64, &base);
+    assert_eq!(pre.len(), 2);
+    assert!(pre[0].1.contains("#define SR2_BOOK 3"));
+
+    let Some((set, gpu)) = cuda_runner() else {
+        return;
+    };
+    if gpu.mxfp8_tile().is_none() {
+        return;
+    }
+    let mut rng = Noise(0x5A2E_2048);
+    let make = |k: usize, n: usize, side: u32, r: &mut Noise| -> (Vec<u8>, Tensor) {
+        let codes: Vec<_> = (0..n * k / 2).map(|_| r.word() as u8).collect();
+        let mut b = trellis::packed(k, n, side, &codes);
+        b.extend((0..k + n).flat_map(|i| F16::from(0.75 + (i % 7) as f32 / 8.0).0.to_le_bytes()));
+        (b.clone(), Tensor::f32(vec![n, k], f.unpack_all(&b)))
+    };
+    let (b0, w0) = make(256, 256, 0, &mut rng);
+    let (b1, w1) = make(256, 256, 2, &mut rng);
+    let pk = [Weight::Packed(f, b0), Weight::Packed(f, b1)];
+    let ws = [w0, w1];
+    let mut dev = Device::default()
+        .on(gpu.clone())
+        .pinned(
+            Pins::all(f)
+                .site(Site::Matmul, BF16_FORM)
+                .outputs(BF16_FORM),
+        )
+        .with_compute(Compute::Bf16)
+        .favoring("trellis_shared_relu2");
+    dev.knobs.set("trellis_turned:mx8_f16", 1).unwrap();
+    for m in [32u64, 64, 128] {
+        let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+        assert!(plan.steps.iter().any(|s| s.rule == "trellis_shared_relu2"));
+        let (xr, xg) = x_pair(m as usize, 256, true, &mut rng);
+        let ry = run(&r2_graph(256, 256, true), &ws, 0, &[xr])
+            .unwrap()
+            .remove(0);
+        let got = eval_packed(plan, &set, &pk, &xg);
+        let gf = got.floats().unwrap();
+        let cos = cosine_f32(gf, ry.floats().unwrap());
+        assert!(
+            gf.iter().all(|v| v.is_finite()) && cos > 0.99,
+            "pmul1x m={m} cos={cos}"
+        );
     }
 }

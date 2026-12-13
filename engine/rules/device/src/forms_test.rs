@@ -87,13 +87,18 @@ extern "C" __global__ void trellis_k2_words(const u32* tiles, float* out, u32* k
 }
 "#;
 
-/// Both weights of each of `n` states.
+/// Every weight of each of `n` states.
 #[kernel]
 fn weights<B: LoadBook>(mut out: BufMut<F32>, n: u32) {
     let s = gid();
     if s < n {
-        out[2 * s as u64] = B::weight(s, 0);
-        out[2 * s as u64 + 1] = B::weight(s, 1);
+        let stride = if B::GROUP == 4 { 4u64 } else { 2u64 };
+        out[stride * s as u64] = B::weight(s, 0);
+        out[stride * s as u64 + 1] = B::weight(s, 1);
+        if B::GROUP == 4 {
+            out[stride * s as u64 + 2] = B::weight(s, 2);
+            out[stride * s as u64 + 3] = B::weight(s, 3);
+        }
     }
 }
 
@@ -147,11 +152,12 @@ fn trellis_states_match() {
     };
     let half = |w: u32, high: bool| f32::from(F16((w >> (16 * u32::from(high))) as u16));
     macro_rules! each_book {
-        ($(($b:ident, $name:literal, $suffix:literal, $bits:literal, $pairs:literal,
+        ($(($b:ident, $name:literal, $suffix:literal, $bits:literal, $group:literal,
             $weight:ident),)*) => {$({
             let codebook = Codebook::$b;
             let n = 1u32 << $bits;
-            let mut out = vec![0u8; 8 * n as usize];
+            let stride: u32 = if $group == 4 { 4 } else { 2 };
+            let mut out = vec![0u8; 4 * stride as usize * n as usize];
             let args = [
                 ArgVal::Buf { at: 0, skip: 0, form: F32_FORM },
                 ArgVal::U32(n),
@@ -161,10 +167,10 @@ fn trellis_states_match() {
             exec::run(&body, &args, &mut [&mut out], grid, LANES, Precision::EXACT);
             let (got, _) = out.as_chunks::<4>();
             for s in 0..n {
-                for odd in 0..2 {
-                    let want = codebook.weight(s, odd == 1 && $pairs);
-                    let kernel = f32::from_le_bytes(got[(2 * s + odd) as usize]);
-                    assert_eq!(kernel.to_bits(), want.to_bits(), "{codebook:?} {s:#x} {odd}");
+                for sub in 0..stride {
+                    let want = codebook.weight_at(s, if $group > 1 { sub } else { 0 });
+                    let kernel = f32::from_le_bytes(got[(stride * s + sub) as usize]);
+                    assert_eq!(kernel.to_bits(), want.to_bits(), "{codebook:?} {s:#x} {sub}");
                 }
                 let Some(words) = &hand else { continue };
                 let (at, other, scale) = match codebook {
@@ -178,8 +184,12 @@ fn trellis_states_match() {
                     Codebook::Mul1F16 => {
                         ((3 << 20) + 2 * (1 << 16) + s as usize, 65535 - s, MUL1_SCALE)
                     }
+                    Codebook::Q7x => continue,
                 };
-                let pair = [codebook.weight(s, false), codebook.weight(other, $pairs)];
+                let pair = [
+                    codebook.weight_at(s, 0),
+                    codebook.weight_at(other, u32::from($group == 2)),
+                ];
                 let cuda = [
                     half(words[at], false) * scale,
                     half(words[at], true) * scale,

@@ -136,10 +136,9 @@ pub fn print(out: &mut String, decl: &Decl) {
 pub fn text() -> &'static str {
     static TEXT: LazyLock<String> = LazyLock::new(|| {
         let mut out = String::new();
-        line(
-            &mut out,
-            &["// Generated from ", crate::layout::SOURCE, "."],
-        );
+        // `file!()` uses backslashes on Windows.
+        let source = crate::layout::SOURCE.replace('\\', "/");
+        line(&mut out, &["// Generated from ", &source, "."]);
         line(&mut out, &["\nnamespace tessera {"]);
         for h in &HEADERS {
             let decls = (h.abi)();

@@ -38,15 +38,15 @@
     uint2 w1 = pack_wire4(add4(h1, unpack_wire4(((uint2)(r1.z, r1.w)), wire)), wire); \
     uint4 pk = u4_of(w0.x, w0.y, w1.x, w1.y); \
     store_u4_at(rem1, q, pk); \
-    if (wire == WIRE_FP16 && io_bf16) P2P_CAST(P2P_GLOBAL uint4*, self_slot)[q] = pk; \
+    if (wire == WIRE_FP16 && io_bf16) store_u4_at(self_slot, q, pk); \
     store_io4(dst, j, unpack_wire4(w0, wire), aligned_dst, io_bf16); \
     store_io4(dst, j + 1u, unpack_wire4(w1, wire), aligned_dst, io_bf16); \
 } while (0)
 
 // ag_copy pair body: pure copy, wire format untouched.
 #define P2P_AG_ONE(j) do { \
-    uint2 raw = ((__global const uint2*)peer)[(j)]; \
-    if (write_remote) ((__global uint2*)remote)[(j)] = raw; \
+    uint2 raw = load_fresh_u2_at(peer, (j)); \
+    if (write_remote) store_u2_at(remote, (j), raw); \
     if (write_dst) store_io4(dst, (j), unpack_wire4(raw, wire), aligned_dst, io_bf16); \
 } while (0)
 #define P2P_AG_PAIR(q) do { \

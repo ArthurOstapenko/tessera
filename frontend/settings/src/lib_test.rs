@@ -17,9 +17,33 @@ fn reads_variables() {
         std::env::set_var("TESSERA_SPLIT_ROWS", "2048");
         std::env::set_var("TESSERA_OWN_ROWS", "32");
         std::env::set_var("TESSERA_ROUTER_MODEL", "qwen3-0.6b");
+        std::env::set_var("TESSERA_MENTAT", "10.0.0.1:6379");
+        std::env::set_var("TESSERA_MENTAT_GROUP", "gpu-cluster");
+        std::env::set_var("TESSERA_MENTAT_HEAD", "10.0.0.1");
+        std::env::set_var("TESSERA_MENTAT_RANKS", "4");
+        std::env::set_var("TESSERA_MENTAT_SHAPE", "ring");
+        std::env::set_var("TESSERA_MENTAT_PORT", "9100");
+        std::env::set_var("TESSERA_MENTAT_TIMEOUT", "45");
     }
     let s = crate::read();
     assert_eq!(crate::router_model().as_deref(), Some("qwen3-0.6b"));
+    let crate::MentatEnv {
+        addr,
+        group,
+        head,
+        ranks,
+        shape,
+        port,
+        timeout,
+    } = crate::mentat();
+    assert_eq!(
+        (addr.as_deref(), group.as_deref(), head.as_deref()),
+        (Some("10.0.0.1:6379"), Some("gpu-cluster"), Some("10.0.0.1"))
+    );
+    assert_eq!(
+        (ranks, shape.as_deref(), port, timeout),
+        (Some(4), Some("ring"), Some(9100), Some(45))
+    );
     assert_eq!(s.host_lanes, 8);
     assert_eq!(s.emulate, Some(tessera_engine::Backend::Cuda));
     assert_eq!(s.gpu(), None);
@@ -77,7 +101,7 @@ fn decide_stops_unbuilt_gpu() {
     assert!(err.contains("--features cuda"), "{err}");
     assert_eq!(decide(Some(Pick::Host), || None, cuda), Ok(Pick::Host));
     assert_eq!(decide(Some(Pick::Cpu), || None, cuda), Ok(Pick::Cpu));
-    assert_eq!(decide(None, || None, || None), Ok(Pick::Host));
+    assert_eq!(decide(None, || None, || None), Ok(Pick::Cpu));
     assert_eq!(decide(None, cuda, || None), Ok(Pick::Gpu(Backend::Cuda)));
 }
 

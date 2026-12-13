@@ -78,6 +78,10 @@
           "takes": true
         },
         {
+          "flag": "--draft-shape",
+          "takes": true
+        },
+        {
           "flag": "--overlay",
           "takes": true
         },
@@ -171,6 +175,14 @@
         },
         {
           "flag": "--image-size",
+          "takes": true
+        },
+        {
+          "flag": "--clip",
+          "takes": true
+        },
+        {
+          "flag": "--classes",
           "takes": true
         },
         {
@@ -322,10 +334,6 @@
           "takes": true
         },
         {
-          "flag": "--clip",
-          "takes": true
-        },
-        {
           "flag": "--voc-strides",
           "takes": true
         },
@@ -351,6 +359,10 @@
         },
         {
           "flag": "--api-key",
+          "takes": true
+        },
+        {
+          "flag": "--api-key-file",
           "takes": true
         },
         {
@@ -447,6 +459,34 @@
         },
         {
           "flag": "--moe",
+          "takes": true
+        },
+        {
+          "flag": "--mentat",
+          "takes": true
+        },
+        {
+          "flag": "--group",
+          "takes": true
+        },
+        {
+          "flag": "--ranks",
+          "takes": true
+        },
+        {
+          "flag": "--head",
+          "takes": true
+        },
+        {
+          "flag": "--mentat-shape",
+          "takes": true
+        },
+        {
+          "flag": "--peer-port",
+          "takes": true
+        },
+        {
+          "flag": "--join-timeout",
           "takes": true
         }
       ],
@@ -532,6 +572,10 @@
           "takes": true
         },
         {
+          "flag": "--draft-shape",
+          "takes": true
+        },
+        {
           "flag": "--overlay",
           "takes": true
         },
@@ -625,6 +669,14 @@
         },
         {
           "flag": "--image-size",
+          "takes": true
+        },
+        {
+          "flag": "--clip",
+          "takes": true
+        },
+        {
+          "flag": "--classes",
           "takes": true
         },
         {
@@ -776,10 +828,6 @@
           "takes": true
         },
         {
-          "flag": "--clip",
-          "takes": true
-        },
-        {
           "flag": "--voc-strides",
           "takes": true
         },
@@ -805,6 +853,10 @@
         },
         {
           "flag": "--api-key",
+          "takes": true
+        },
+        {
+          "flag": "--api-key-file",
           "takes": true
         },
         {
@@ -901,6 +953,34 @@
         },
         {
           "flag": "--moe",
+          "takes": true
+        },
+        {
+          "flag": "--mentat",
+          "takes": true
+        },
+        {
+          "flag": "--group",
+          "takes": true
+        },
+        {
+          "flag": "--ranks",
+          "takes": true
+        },
+        {
+          "flag": "--head",
+          "takes": true
+        },
+        {
+          "flag": "--mentat-shape",
+          "takes": true
+        },
+        {
+          "flag": "--peer-port",
+          "takes": true
+        },
+        {
+          "flag": "--join-timeout",
           "takes": true
         }
       ],
@@ -1050,6 +1130,10 @@
           "takes": true
         },
         {
+          "flag": "--draft-shape",
+          "takes": true
+        },
+        {
           "flag": "--overlay",
           "takes": true
         },
@@ -1143,6 +1227,14 @@
         },
         {
           "flag": "--image-size",
+          "takes": true
+        },
+        {
+          "flag": "--clip",
+          "takes": true
+        },
+        {
+          "flag": "--classes",
           "takes": true
         },
         {
@@ -1294,10 +1386,6 @@
           "takes": true
         },
         {
-          "flag": "--clip",
-          "takes": true
-        },
-        {
           "flag": "--voc-strides",
           "takes": true
         },
@@ -1323,6 +1411,10 @@
         },
         {
           "flag": "--api-key",
+          "takes": true
+        },
+        {
+          "flag": "--api-key-file",
           "takes": true
         },
         {
@@ -1419,6 +1511,34 @@
         },
         {
           "flag": "--moe",
+          "takes": true
+        },
+        {
+          "flag": "--mentat",
+          "takes": true
+        },
+        {
+          "flag": "--group",
+          "takes": true
+        },
+        {
+          "flag": "--ranks",
+          "takes": true
+        },
+        {
+          "flag": "--head",
+          "takes": true
+        },
+        {
+          "flag": "--mentat-shape",
+          "takes": true
+        },
+        {
+          "flag": "--peer-port",
+          "takes": true
+        },
+        {
+          "flag": "--join-timeout",
           "takes": true
         }
       ],
@@ -1526,6 +1646,10 @@
           "takes": true
         },
         {
+          "flag": "--draft-shape",
+          "takes": true
+        },
+        {
           "flag": "--overlay",
           "takes": true
         },
@@ -1619,6 +1743,14 @@
         },
         {
           "flag": "--image-size",
+          "takes": true
+        },
+        {
+          "flag": "--clip",
+          "takes": true
+        },
+        {
+          "flag": "--classes",
           "takes": true
         },
         {
@@ -1770,10 +1902,6 @@
           "takes": true
         },
         {
-          "flag": "--clip",
-          "takes": true
-        },
-        {
           "flag": "--voc-strides",
           "takes": true
         },
@@ -1799,6 +1927,10 @@
         },
         {
           "flag": "--api-key",
+          "takes": true
+        },
+        {
+          "flag": "--api-key-file",
           "takes": true
         },
         {
@@ -1895,6 +2027,34 @@
         },
         {
           "flag": "--moe",
+          "takes": true
+        },
+        {
+          "flag": "--mentat",
+          "takes": true
+        },
+        {
+          "flag": "--group",
+          "takes": true
+        },
+        {
+          "flag": "--ranks",
+          "takes": true
+        },
+        {
+          "flag": "--head",
+          "takes": true
+        },
+        {
+          "flag": "--mentat-shape",
+          "takes": true
+        },
+        {
+          "flag": "--peer-port",
+          "takes": true
+        },
+        {
+          "flag": "--join-timeout",
           "takes": true
         }
       ],
@@ -2020,6 +2180,10 @@
           "takes": true
         },
         {
+          "flag": "--draft-shape",
+          "takes": true
+        },
+        {
           "flag": "--overlay",
           "takes": true
         },
@@ -2113,6 +2277,14 @@
         },
         {
           "flag": "--image-size",
+          "takes": true
+        },
+        {
+          "flag": "--clip",
+          "takes": true
+        },
+        {
+          "flag": "--classes",
           "takes": true
         },
         {
@@ -2260,10 +2432,6 @@
           "takes": true
         },
         {
-          "flag": "--clip",
-          "takes": true
-        },
-        {
           "flag": "--voc-strides",
           "takes": true
         },
@@ -2289,6 +2457,10 @@
         },
         {
           "flag": "--api-key",
+          "takes": true
+        },
+        {
+          "flag": "--api-key-file",
           "takes": true
         },
         {
@@ -2385,6 +2557,34 @@
         },
         {
           "flag": "--moe",
+          "takes": true
+        },
+        {
+          "flag": "--mentat",
+          "takes": true
+        },
+        {
+          "flag": "--group",
+          "takes": true
+        },
+        {
+          "flag": "--ranks",
+          "takes": true
+        },
+        {
+          "flag": "--head",
+          "takes": true
+        },
+        {
+          "flag": "--mentat-shape",
+          "takes": true
+        },
+        {
+          "flag": "--peer-port",
+          "takes": true
+        },
+        {
+          "flag": "--join-timeout",
           "takes": true
         }
       ],
@@ -2675,6 +2875,11 @@
     "HIVE_VISUAL_MODERATION_KEY",
     "MAGIC_PROMPT_API_KEY",
     "MAGIC_PROMPT_URL_KEY",
+    "MODEL_LOADER",
+    "MODEL_LOADER_LOCAL_OWNER",
+    "MODEL_LOADER_LOCAL_TOKEN",
+    "MODEL_LOADER_MODEL",
+    "MODEL_LOADER_STORE",
     "ROCM_PATH",
     "SPARK_ATTIC_KEY_FILE",
     "SPARK_ATTIC_SOCK",
@@ -2693,6 +2898,13 @@
     "TESSERA_LANES",
     "TESSERA_LOWER_REPORT",
     "TESSERA_MEMORY",
+    "TESSERA_MENTAT",
+    "TESSERA_MENTAT_GROUP",
+    "TESSERA_MENTAT_HEAD",
+    "TESSERA_MENTAT_PORT",
+    "TESSERA_MENTAT_RANKS",
+    "TESSERA_MENTAT_SHAPE",
+    "TESSERA_MENTAT_TIMEOUT",
     "TESSERA_NAMES",
     "TESSERA_NVRTC",
     "TESSERA_PROFILE",

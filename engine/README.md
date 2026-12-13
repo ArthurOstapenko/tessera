@@ -6,6 +6,15 @@ and tokens.
 <!-- crate table -->
 <table>
 <tr><th>Folder</th><th>Crate</th><th>Description</th></tr>
+<tr><td colspan="3"><a href="codecs"><b>codecs/</b></a></td></tr>
+<tr><td>&emsp;<a href="codecs/codec">codec/</a></td><td>tessera-codec</td><td>Vision and audio codec traits, their registries and shared code</td></tr>
+<tr><td>&emsp;<a href="codecs/glm53">glm53/</a></td><td>tessera-codec-glm53</td><td>The GLM-5.3 vision codec</td></tr>
+<tr><td>&emsp;<a href="codecs/hy4">hy4/</a></td><td>tessera-codec-hy4</td><td>The Hy4 vision codec</td></tr>
+<tr><td>&emsp;<a href="codecs/inkling2">inkling2/</a></td><td>tessera-codec-inkling2</td><td>The Inkling-2 vision codec</td></tr>
+<tr><td>&emsp;<a href="codecs/nemotron-parse">nemotron-parse/</a></td><td>tessera-codec-nemotron-parse</td><td>The Nemotron-3.5-Parse vision codec</td></tr>
+<tr><td>&emsp;<a href="codecs/nemotron-transcribe">nemotron-transcribe/</a></td><td>tessera-codec-nemotron-transcribe</td><td>The Nemotron transcription audio codec and its diarization</td></tr>
+<tr><td>&emsp;<a href="codecs/qwen3-asr">qwen3-asr/</a></td><td>tessera-codec-qwen3-asr</td><td>The Qwen3-ASR audio codec</td></tr>
+<tr><td>&emsp;<a href="codecs/qwen35">qwen35/</a></td><td>tessera-codec-qwen35</td><td>The Qwen3-VL vision codec and its embedding input packing</td></tr>
 <tr><td><a href="engine">engine/</a></td><td>tessera-engine</td><td>Runs graphs: a decode loop over a stepper, or one forward launch</td></tr>
 <tr><td colspan="3"><a href="gpu"><b>gpu/</b></a></td></tr>
 <tr><td>&emsp;<a href="gpu/dl">dl/</a></td><td>tessera-dl</td><td>dlopen for the runtimes that load at run time</td></tr>
@@ -47,8 +56,10 @@ and tokens.
 <tr><td>&emsp;<a href="rules/cases">cases/</a></td><td>tessera-rule-cases</td><td>Runs JSON lowering cases: pick checks and GPU parity</td></tr>
 <tr><td>&emsp;<a href="rules/composites">composites/</a></td><td>tessera-composites</td><td>Named composites: the ports and values a rule reads, checked against traces</td></tr>
 <tr><td>&emsp;<a href="rules/cpu">cpu/</a></td><td>tessera-cpu</td><td>CPU kernels for matmuls: short bodies over a dot primitive</td></tr>
-<tr><td>&emsp;<a href="rules/cuda-attention">cuda-attention/</a></td><td>tessera-cuda-attention</td><td>CUDA MLA, GQA, QSA, and indexer kernels, registered as lowering rules</td></tr>
+<tr><td>&emsp;<a href="rules/cuda-attention">cuda-attention/</a></td><td>tessera-cuda-attention</td><td>CUDA MLA, GQA, and indexer kernels, registered as lowering rules</td></tr>
+<tr><td>&emsp;<a href="rules/cuda-delta">cuda-delta/</a></td><td>tessera-cuda-delta</td><td>CUDA Gated DeltaNet and Mamba-2 SSM kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-dflash">cuda-dflash/</a></td><td>tessera-cuda-dflash</td><td>CUDA fused DFlash bridge, refine, and selector kernels</td></tr>
+<tr><td>&emsp;<a href="rules/cuda-gqa256">cuda-gqa256/</a></td><td>tessera-cuda-gqa256</td><td>CUDA listed GQA-256 attention kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-head">cuda-head/</a></td><td>tessera-cuda-head</td><td>CUDA screened LM head: INT4 screen, exact BF16 pick</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-int8">cuda-int8/</a></td><td>tessera-cuda-int8</td><td>CUDA decode and Tensor-Core matmul for int8 group weights</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-kernels">cuda-kernels/</a></td><td>tessera-cuda-kernels</td><td>CUDA kernel files and their lowering rules</td></tr>
@@ -57,11 +68,14 @@ and tokens.
 <tr><td>&emsp;<a href="rules/cuda-nvfp4">cuda-nvfp4/</a></td><td>tessera-cuda-nvfp4</td><td>CUDA NVFP4 activation quantizers and block-scaled FP4 matmuls</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-relu2">cuda-relu2/</a></td><td>tessera-cuda-relu2</td><td>CUDA fused ReLU^2 rotated trellis MoE kernels</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-rocm-attention">cuda-rocm-attention/</a></td><td>tessera-cuda-rocm-attention</td><td>CUDA and ROCm attention kernels, registered as lowering rules</td></tr>
+<tr><td>&emsp;<a href="rules/cuda-rocm-qsa">cuda-rocm-qsa/</a></td><td>tessera-cuda-rocm-qsa</td><td>CUDA and ROCm QSA kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-rocm-trellis">cuda-rocm-trellis/</a></td><td>tessera-cuda-rocm-trellis</td><td>CUDA and ROCm trellis matmul kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-sage">cuda-sage/</a></td><td>tessera-cuda-sage</td><td>CUDA packed attention with INT8 QK and FP8 or BF16 PV</td></tr>
+<tr><td>&emsp;<a href="rules/cuda-trellis-a8">cuda-trellis-a8/</a></td><td>tessera-cuda-trellis-a8</td><td>CUDA int8 activation path for rotated pmul1x-f16 trellis prefill</td></tr>
 <tr><td>&emsp;<a href="rules/device">device/</a></td><td>tessera-device</td><td>Device headers, import scanner, host proxy and launcher for recipe kernels</td></tr>
 <tr><td>&emsp;<a href="rules/device-grid">device-grid/</a></td><td>tessera-device-grid</td><td>Persistent-grid collectives and the resident whole-step decoder</td></tr>
 <tr><td>&emsp;<a href="rules/device-linear">device-linear/</a></td><td>tessera-device-linear</td><td>CUDA and ROCm dense, GEMV, stacked and grouped matmul rules</td></tr>
+<tr><td>&emsp;<a href="rules/fused">fused/</a></td><td>tessera-fused</td><td>DSL fused row kernels</td></tr>
 <tr><td>&emsp;<a href="rules/guest">guest/</a></td><td>tessera-guest</td><td>The recipe module ABI: memory hand-off and the table format</td></tr>
 <tr><td>&emsp;<a href="rules/hca">hca/</a></td><td>tessera-hca</td><td>Hierarchical compressed attention kernels registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/intel-linear">intel-linear/</a></td><td>tessera-intel-linear</td><td>Intel Xe2 OpenCL C linear matmul and GEMV lowering rules</td></tr>
@@ -82,5 +96,6 @@ and tokens.
 <tr><td colspan="3"><a href="speculate"><b>speculate/</b></a></td></tr>
 <tr><td>&emsp;<a href="speculate/cases">cases/</a></td><td>tessera-speculate-cases</td><td>Runs JSON speculative decoding cases against greedy target answers</td></tr>
 <tr><td>&emsp;<a href="speculate/core">core/</a></td><td>tessera-speculate-core</td><td>Draft length, guided verify and draft policy state shared by speculative decoders</td></tr>
+<tr><td>&emsp;<a href="speculate/draft">draft/</a></td><td>tessera-speculate-draft</td><td>Draft model runners for DFlash, MTP and DFly speculative decoders</td></tr>
 <tr><td>&emsp;<a href="speculate/tree">tree/</a></td><td>tessera-speculate-tree</td><td>Best-first Markov speculative trees and exact lossless verification</td></tr>
 </table>

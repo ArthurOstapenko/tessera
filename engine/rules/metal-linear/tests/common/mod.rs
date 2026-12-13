@@ -5,6 +5,7 @@ use tessera_gpukit::platform::Asked;
 use tessera_graph::DimName::{self, Ffn, Hidden, Rows};
 use tessera_graph::{Act, Composite};
 use tessera_interp::Tensor;
+use tessera_linear as _;
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
@@ -81,6 +82,11 @@ pub fn asked(backend: &'static str, arch: &str) -> Platform {
 pub fn noise(shape: Vec<usize>, draws: &mut Noise) -> Tensor {
     let data = (0..shape.iter().product()).map(|_| draws.draw()).collect();
     Tensor::f32(shape, data)
+}
+
+/// Random code bytes for `len` bytes.
+pub fn codes(len: usize, draws: &mut Noise) -> Vec<u8> {
+    (0..len).map(|_| (draws.draw() * 256.0) as u8).collect()
 }
 
 /// `t` rounded through `form`.

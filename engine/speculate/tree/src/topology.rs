@@ -189,6 +189,15 @@ impl SpecTree {
             .collect()
     }
 
+    /// Per-node `[base, mask_lo, mask_hi]` metadata for tree-verify kernels.
+    pub fn meta_u32(&self, base: u32) -> Vec<u32> {
+        let mut out = Vec::with_capacity(self.ancestor_mask.len() * 3);
+        for &m in &self.ancestor_mask {
+            out.extend_from_slice(&[base, m as u32, (m >> 32) as u32]);
+        }
+        out
+    }
+
     /// Validates all topological, mask, and sibling-uniqueness invariants.
     pub fn validate(&self) -> Result<(), TreeError> {
         let len = self.tokens.len();

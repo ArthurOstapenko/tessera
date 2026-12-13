@@ -1,5 +1,6 @@
 use tessera_graph::{
-    EntryKind, Graph, MoeShard, Op, Parts, PathSeg, Placement, Role, Row, Stage, shard_mode, verify,
+    EntryKind, Graph, MoeShard, NodeId, Op, Parts, PathSeg, Placement, Role, Row, Stage, View,
+    own_rows, own_rows_attn, shard_mode, trim, verify,
 };
 use tessera_models_moe::mla::{Config, Moe, RotatedMoe, stepper, stepper_host_embed};
 use tessera_models_moe::mtp::{config, headless_host_embed, headless_stepper, shard, tap_layer};
@@ -87,5 +88,36 @@ fn headless_mtp_shards() {
         }
         let sh = shard(&g, &parts, &|_, _, _, _| true, MoeShard::Tp).unwrap();
         verify(&sh.graph).unwrap();
+    }
+}
+
+#[test]
+fn tapped_mla_own_rows() {
+    let (parts, rs) = (Parts::even(2), Op::Row(Row(vec![Stage::ReduceScatter])));
+    let (gr, mtp) = (
+        Op::Row(Row(vec![Stage::GatherRows])),
+        tap_layer(&Config::glm53_small()),
+    );
+    for taps in [vec![], vec![1, 2], vec![mtp]] {
+        let mut c = Config::glm53_small();
+        c.stack.taps = taps;
+        let tr = trim(&stepper::<RotatedMoe>(&c), 0).unwrap();
+        let sh = shard_mode(&tr, &parts, &|_, _, _, _| true, MoeShard::Ep).unwrap();
+        for g in [own_rows(&sh.graph), own_rows_attn(&sh.graph)].map(Result::unwrap) {
+            verify(&g).unwrap();
+            assert!(g.nodes.iter().any(|n| n.op == rs));
+            if let Some(o) = g.entries[0].outputs.iter().find(|o| o.role == Role::Taps) {
+                let (tap, n) = (o.node, g.node(o.node));
+                let src = n.args[0];
+                assert_eq!((&n.op, n.ty.placement), (&gr, Placement::Replicated));
+                assert!(c.stack.taps.len() < 2 || g.node(src).op == Op::View(View::Concat));
+                let in_reg = |id| g.regions.iter().any(|r| r.start <= id && id < r.end);
+                let dup = |i| {
+                    let id = NodeId(i as u32);
+                    id != tap && g.node(id).op == gr && g.node(id).args == [src] && in_reg(id)
+                };
+                assert!(!in_reg(tap) && (c.stack.taps != [mtp] || (0..g.nodes.len()).any(dup)));
+            }
+        }
     }
 }

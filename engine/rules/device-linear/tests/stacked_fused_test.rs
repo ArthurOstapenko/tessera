@@ -1,44 +1,34 @@
 //! Lowering and launch-arg tests for CUDA stacked_fused BF16 matmul.
-
 mod common;
-
-use common::{cuda_platform, packed_weight, parity, same, tuned};
+use common::{cuda_platform, fixed_meta, packed_weight, parity, same, tuned};
 use tessera_device_linear as _;
-use tessera_kernels as _;
-use tessera_linear as _;
-
 use tessera_graph::DimName::{Context, Rows};
 use tessera_graph::{
     DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, Port, Role, TensorType, View,
     Weight,
 };
+use tessera_kernels as _;
+use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{
-    Backend, Compute, Device, Limits, Pins, Plan, Platform, Shape as GridShape, Site, Source, kept,
-    lower,
+    Compute, Device, Limits, Pins, Plan, Platform, Shape as GridShape, Site, kept, lower,
 };
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::push_node;
-
 type Spec = (u64, u64, u64, u64, u64, bool, bool, bool, DType);
 const F32: DType = DType::F32;
-
 fn ty(dtype: DType, dims: Vec<DimExpr>) -> TensorType {
     TensorType::new(dims, dtype)
 }
-
 fn d3(a: impl Into<DimExpr>, b: impl Into<DimExpr>, c: impl Into<DimExpr>) -> Vec<DimExpr> {
     vec![a.into(), b.into(), c.into()]
 }
-
 fn perm(g: &mut Graph, x: NodeId, order: Vec<u32>, dt: DType, dims: Vec<DimExpr>) -> NodeId {
     push_node(g, Op::View(View::Permute(order)), vec![x], ty(dt, dims))
 }
-
 fn rsh(g: &mut Graph, x: NodeId, t: TensorType) -> NodeId {
     push_node(g, Op::View(View::Reshape(t.shape.clone())), vec![x], t)
 }
-
 fn add_w(g: &mut Graph, t: TensorType) -> NodeId {
     g.weights.push(Weight {
         path: vec![],
@@ -46,7 +36,6 @@ fn add_w(g: &mut Graph, t: TensorType) -> NodeId {
     });
     push_node(g, Op::Weight(0), vec![], t)
 }
-
 fn finish(g: &mut Graph, ins: Vec<TensorType>, node: NodeId) {
     let inputs = ins
         .into_iter()
@@ -65,7 +54,6 @@ fn finish(g: &mut Graph, ins: Vec<TensorType>, node: NodeId) {
         outputs,
     });
 }
-
 fn stacked_graph(s: Spec) -> Graph {
     let (b, n, k, xw, xo, sw, pin, pout, dt) = s;
     let mut g = Graph::new(vec![Dim::bounded(Rows, 4096)]);
@@ -97,17 +85,14 @@ fn stacked_graph(s: Spec) -> Graph {
     finish(&mut g, vec![in_ty], out);
     g
 }
-
 fn sf(s: &str) -> String {
     format!("stacked_fused_{s}")
 }
-
 /// `dev` with each `stacked_fused_` knob of `sp`.
 fn tuned_sf(dev: &Device, sp: &[&str]) -> Device {
     let full: Vec<String> = sp.iter().map(|s| sf(s)).collect();
     tuned(dev.clone(), &full)
 }
-
 fn cuda_plat(arch: &str) -> Platform {
     Platform {
         backend: "cuda".into(),
@@ -118,7 +103,6 @@ fn cuda_plat(arch: &str) -> Platform {
         ..Platform::host(Limits::assumed())
     }
 }
-
 fn dev_on(plat: Platform, bf16: bool) -> Device {
     let d = Device::default().on(plat).pinned(Pins::all(BF16_FORM));
     let d = d.favoring("stacked_fused");
@@ -128,30 +112,18 @@ fn dev_on(plat: Platform, bf16: bool) -> Device {
         d
     }
 }
-
 fn plan_at(g: &Graph, rows: u64, dev: &Device) -> Plan {
     lower(g, 0, &[(Rows, rows)], dev).unwrap()
 }
-
 /// Asserts `p` is one `stacked_fused_{sfx}` step.
 fn only(p: &Plan, sfx: &str) {
-    assert_eq!(
-        (p.steps.len(), p.steps[0].kernel.name()),
-        (1, sf(sfx).as_str())
-    );
+    let got = (p.steps.len(), p.steps[0].kernel.name());
+    assert_eq!(got, (1, sf(sfx).as_str()));
 }
-
 fn has_fused(p: &Plan) -> bool {
     p.steps
         .iter()
         .any(|s| s.kernel.name().starts_with("stacked_fused"))
-}
-
-fn cuda_src(p: &Plan) -> (&'static str, &'static str) {
-    let Source::Fixed { entry, text, .. } = p.steps[0].kernel.source() else {
-        panic!("fixed")
-    };
-    (entry, text[Backend::Cuda])
 }
 #[test]
 fn stacked_fused_variants() {
@@ -162,18 +134,16 @@ fn stacked_fused_variants() {
         (false, 8, "mma16", 128, 16),
         (true, 8, "mma16_t", 128, 16),
         (false, 1, "lanes", 256, 17),
-        (true, 1, "wide", 256, 16),
+        (true, 1, "mma16_t", 128, 16),
     ] {
         let g = stacked_graph((16, 128, 512, 576, 64, sw, !sw, sw, F32));
         let p = plan_at(&g, rows, &dev);
         let st = &p.steps[0];
         only(&p, sfx);
-        assert_eq!(cuda_src(&p).0, format!("tessera_sf_{sfx}"));
+        assert_eq!(fixed_meta(st).0, format!("tessera_sf_{sfx}"));
         let ls = st.kernel.launches(st);
-        let GridShape::Grid { threads, .. } = ls[0].shape else {
-            panic!("grid")
-        };
-        assert_eq!((ls.len(), threads, ls[0].args.len()), (1, thr, args));
+        assert!(matches!(ls[0].shape, GridShape::Grid { threads, .. } if threads == thr));
+        assert_eq!((ls.len(), ls[0].args.len()), (1, args));
     }
 }
 #[test]
@@ -231,7 +201,6 @@ fn stacked_fused_precision() {
         assert!(!has_fused(&p) && p.steps.iter().any(|s| s.write.form.name() == "bf16"));
     }
 }
-
 #[test]
 fn stacked_fused_kept_reject() {
     for alias in [false, true] {
@@ -261,7 +230,6 @@ fn stacked_fused_kept_reject() {
         assert!(!has_fused(&p));
     }
 }
-
 #[test]
 fn stacked_fused_overflow() {
     let dev = dev_on(cuda_plat("sm_121"), true);
@@ -307,18 +275,18 @@ fn stacked_fused_knobs() {
     let (gl, gw, gw1k) = (mk(false, 512), mk(true, 512), mk(true, 1024));
     let s0 = ["mma:min_rows=128", "mma16:max_rows=16"];
     let s1 = ["mma_t:min_rows=128", "mma16_t:max_rows=16"];
-    let s2 = ["mma16:min_rows=16"];
-    let s3 = ["wide:max_k=1024"];
+    let (s2, m2) = (["mma16:min_rows=16"], tuned(&["mma16_t:min_rows=2"]));
+    let s3 = ["wide:max_k=1024", "mma16_t:min_rows=2"];
     for (g, rows, sp, want) in [
         (&gl, 64u64, &s0[..], "lanes"),
         (&gw, 64, &s1[..], "wide"),
         (&gl, 8, &s2[..], "lanes"),
         (&gw1k, 1, &s3[..], "wide"),
     ] {
-        let p = plan_at(g, rows, &tuned(sp));
-        assert_eq!(p.steps[0].kernel.name(), sf(want));
+        only(&plan_at(g, rows, &tuned(sp)), want);
     }
-    assert!(!has_fused(&plan_at(&gw, 1, &tuned(&["wide:max_k=256"]))));
+    let w0 = tuned_sf(&m2, &["wide:max_k=256"]);
+    assert!(!has_fused(&plan_at(&gw, 1, &w0)));
     for (g, rows, sfx, mac, val) in [
         (&gl, 64u64, "mma", "SF_MMA_BLK", 3usize),
         (&gw, 64, "mma_t", "SF_MMA_T_BLK", 3),
@@ -327,24 +295,28 @@ fn stacked_fused_knobs() {
         (&gl, 1, "lanes", "SF_LANES_BLK", 4),
         (&gw, 1, "wide", "SF_WIDE_BLK", 4),
     ] {
-        let bp = plan_at(g, rows, &base);
-        let tp = plan_at(g, rows, &tuned(&[&format!("{sfx}:min_blocks={val}")]));
-        assert_eq!(tp.steps[0].kernel.name(), sf(sfx));
+        let d0 = if sfx == "wide" { &m2 } else { &base };
+        let (bp, sp) = (plan_at(g, rows, d0), format!("{sfx}:min_blocks={val}"));
+        let tp = plan_at(g, rows, &tuned_sf(d0, &[&sp]));
+        only(&tp, sfx);
+        let def = format!("#define {mac} {val}");
         assert_ne!(bp.steps[0].kernel.load_key(), tp.steps[0].kernel.load_key());
-        assert!(cuda_src(&tp).1.contains(&format!("#define {mac} {val}")));
+        assert!(fixed_meta(&tp.steps[0]).1.contains(&def));
     }
     // Qualified rows= and chip= entries resolve via knob_table! at().
     let qd = tuned(&[
         "mma:min_blocks=3,rows=64..127",
         "mma:min_blocks=4,rows=128..255,chip=sm_121",
     ]);
-    let has = |r, d: &Device, s| cuda_src(&plan_at(&gl, r, d)).1.contains(s);
-    assert!(has(64, &qd, "#define SF_MMA_BLK 3") && has(128, &qd, "#define SF_MMA_BLK 4"));
-    assert!(!has(256, &qd, "#define SF_MMA_BLK 3") && !has(256, &qd, "#define SF_MMA_BLK 4"));
+    let has = |g, r, d: &Device, s| fixed_meta(&plan_at(g, r, d).steps[0]).1.contains(s);
+    let (m4, t4) = ("#define SF_MMA_BLK 4", "#define SF_MMA_T_BLK 4");
+    assert!(has(&gl, 64, &qd, "#define SF_MMA_BLK 3") && has(&gl, 128, &qd, m4));
+    assert!(!has(&gl, 256, &qd, "#define SF_MMA_BLK 3") && !has(&gl, 256, &qd, m4));
+    assert!(has(&gl, 512, &base, m4) && !has(&gl, 256, &base, m4));
+    assert!(has(&gw, 256, &base, t4) && has(&gw, 32, &base, t4));
     let sm90 = qd.on(cuda_plat("sm_90"));
-    assert!(!has(128, &sm90, "#define SF_MMA_BLK 4"));
+    assert!(!has(&gl, 128, &sm90, m4) && !has(&gl, 512, &sm90, m4) && !has(&gw, 256, &sm90, t4));
 }
-
 #[test]
 fn stacked_fused_parity() {
     let Some((set, plat)) = cuda_platform().filter(|(_, p)| p.fp16_tile().is_some()) else {
@@ -380,10 +352,11 @@ fn stacked_fused_parity() {
         (true, 64, "mma_t", 4),
     ] {
         let f = format!("{sfx}:min_blocks={mb}");
-        check(mk(sw, 256), rows, &[], &[], sfx, &mut rng);
-        check(mk(sw, 256), rows, &[&f], &[], sfx, &mut rng);
+        let b: &[&str] = if sfx == "wide" { &["mma16_t"] } else { &[] };
+        check(mk(sw, 256), rows, &[], b, sfx, &mut rng);
+        check(mk(sw, 256), rows, &[&f], b, sfx, &mut rng);
     }
-    let w1 = ["wide:max_k=1024"];
+    let w1 = ["wide:max_k=1024", "mma16_t:min_rows=2"];
     let w3 = [w1[0], "mma16_t:min_rows=16", "mma_t:min_rows=64"];
     check(mk(true, 1024), 1, &w1, &[], "wide", &mut rng);
     check(mk(true, 1024), 3, &w3, &[], "wide", &mut rng);
@@ -401,7 +374,6 @@ fn stacked_fused_parity() {
         check(mk(sw, 256), 33, &[&mhi, &s3], &[bar], m6, &mut rng);
     }
 }
-
 #[test]
 fn fast_stacked_int8_parity() {
     let Some((set, _)) = cuda_platform() else {
@@ -429,18 +401,13 @@ fn fast_stacked_int8_parity() {
             let dev = Device::guess(&set).pinned(Pins::all(form).activations(io));
             let p = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
             let rules: Vec<&str> = p.steps.iter().map(|s| s.rule).collect();
-            assert!(
-                rules.contains(&"fast_stacked"),
-                "{fname} sw={sw} r={rows} rules={rules:?}"
-            );
+            let hit = rules.contains(&"fast_stacked");
+            assert!(hit, "{fname} sw={sw} r={rows} rules={rules:?}");
             let (wr, wc) = if sw { (k, n) } else { (n, k) };
             let w = packed_weight(form, vec![(b * wr) as usize, wc as usize], &mut rng);
             let x = same(vec![b as usize, rows as usize, k as usize], 0.5, &mut rng);
             let (cos, _) = parity(&set, p, &g, &[w], &[x], bf16);
-            assert!(
-                cos > 0.9999,
-                "{fname} sw={sw} r={rows} bf16={bf16}: cos={cos}"
-            );
+            assert!(cos > 0.9999, "{fname} sw={sw} r={rows} bf16={bf16}: {cos}");
         }
     }
 }

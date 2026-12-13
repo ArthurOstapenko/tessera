@@ -17,14 +17,15 @@ use tessera_engine::progress::{Open, Progress, Unit};
 use tessera_engine::turns::{Rules, Turns};
 use tessera_engine::wasm::Module;
 use tessera_engine::{Memory, Recipe};
+use tessera_frontend_comm::mentat::ClusterSession;
 use tessera_tasks::api::{Info, SamplingSource};
 use tessera_tasks::loopguard::Spec as LoopGuard;
 
 /// The flags for `Options::flag` and `Options::switch`.
 pub fn flags() -> String {
     let head = "[--host <addr>] [--port <n>] [--port-file <path>] [--max-model-len <tokens>] [--slots <n>] \
-[--max-batch-rows <n>] [--layers <n>] [--kv-dtype <f32|bf16|fp8|int4|nvfp4>] [--head-dtype <form>] [--dtype <spot>=<dtype>]... [--shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]... [--overlay <spec>]... [--lora <spec>]... [--kv-cache-tokens <tokens>] [--kv-store <spec>]... [--kv-keep <system|sessions|all>] [--kv-system-after <n>] [--loop-guard <spec>]... [--served-model-name <name>] [--default-reasoning-effort <effort>] [--default-thinking-budget <tokens>] [--sampling-defaults <model|greedy>]";
-    let tail = "[--max-connections <n>] [--api-key <key>] [--cors-origin <origin>] [--reject-unknown-fields] [--require-favored] [--explain-lowering] [--require-fast-path] [--allow-weight-streaming] [--stage-weights] [--reads <cached|direct|mmap>] [--read-threads <n>] [--no-host-embed] [--trust-chat-template] [--attic] [--kernel-cache <dir|off>] \
+[--max-batch-rows <n>] [--layers <n>] [--kv-dtype <f32|bf16|fp8|int4|nvfp4>] [--head-dtype <form>] [--dtype <spot>=<dtype>]... [--shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]... [--draft-shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]... [--overlay <spec>]... [--lora <spec>]... [--kv-cache-tokens <tokens>] [--kv-store <spec>]... [--kv-keep <system|sessions|all>] [--kv-system-after <n>] [--loop-guard <spec>]... [--served-model-name <name>] [--default-reasoning-effort <effort>] [--default-thinking-budget <tokens>] [--sampling-defaults <model|greedy>]";
+    let tail = "[--max-connections <n>] [--api-key <key>] [--api-key-file <path>] [--cors-origin <origin>] [--reject-unknown-fields] [--require-favored] [--explain-lowering] [--require-fast-path] [--allow-weight-streaming] [--stage-weights] [--reads <cached|direct|mmap>] [--read-threads <n>] [--no-host-embed] [--trust-chat-template] [--attic] [--kernel-cache <dir|off>] \
 [--priority <n>] [--swap-quantum <x>] [--also <model and its flags>]...";
     format!("{head} {} {tail}", task::usage())
 }
@@ -49,6 +50,8 @@ pub struct Options {
     pub dtypes: Vec<tessera_engine::Dtype>,
     /// Kernel shape values, after the recipe's.
     pub shapes: tessera_engine::Knobs,
+    /// Drafter kernel shape values, after `[draft.lower]`.
+    pub draft_shapes: tessera_engine::Knobs,
     /// Repeatable `--overlay` / `--lora` specs, or `off`/`none`.
     pub overlays: Vec<String>,
     /// Optional shared paged KV row pool across all slots.
@@ -97,12 +100,16 @@ pub struct Options {
     pub max_connections: usize,
     /// Optional API key required on non-health routes.
     pub api_key: Option<String>,
+    /// `api_key` came from `--api-key-file`.
+    pub key_from_file: bool,
     /// Optional `Access-Control-Allow-Origin` response header value.
     pub cors_origin: Option<String>,
     /// A recipe module that may build the model's graph.
     pub module: Option<Arc<Module>>,
     /// Lowering choices. Empty pins take the model's own.
     pub lower: Option<Recipe>,
+    /// Drafter lowering choices from `[draft.lower]`. `None` inherits target defaults.
+    pub draft_lower: Option<Recipe>,
     /// The kept form `lower` names. `None` takes the model's own.
     pub lower_kept: Option<&'static dyn tessera_engine::form::Load>,
     /// Weight-name rules, ahead of `TESSERA_NAMES`.
@@ -137,6 +144,7 @@ impl Default for Options {
             head_dtype: None,
             dtypes: Vec::new(),
             shapes: Default::default(),
+            draft_shapes: Default::default(),
             overlays: Vec::new(),
             kv_cache_tokens: None,
             kv_stores: Vec::new(),
@@ -162,9 +170,11 @@ impl Default for Options {
             kernel_cache: None,
             max_connections: 64,
             api_key: None,
+            key_from_file: false,
             cors_origin: None,
             module: None,
             lower: None,
+            draft_lower: None,
             lower_kept: None,
             names: None,
             ranks: Default::default(),
@@ -187,6 +197,29 @@ impl Options {
             let _ = knobs.set("batch:rows", rows as u64);
         }
         knobs
+    }
+
+    /// Drafter shape values: `[draft.lower.shape]` when set, else target's, then `--draft-shape`.
+    pub fn draft_knobs(&self) -> tessera_engine::Knobs {
+        let base = match &self.draft_lower {
+            Some(dl) => dl.shape.clone(),
+            None => self.knobs(),
+        };
+        base.then(&self.draft_shapes)
+    }
+
+    /// Drafter dtype rules: `[draft.lower.dtype]` when set, else target's and `--dtype`.
+    pub fn draft_dtypes(&self) -> Vec<tessera_engine::Dtype> {
+        match &self.draft_lower {
+            Some(dl) => dl.dtype.clone(),
+            None => self
+                .lower
+                .iter()
+                .flat_map(|r| r.dtype.iter())
+                .chain(&self.dtypes)
+                .cloned()
+                .collect(),
+        }
     }
 
     /// Lowering choices from recipe, flags and model `pins`.
@@ -243,31 +276,23 @@ impl Options {
             "--max-model-len" => self.max_model_len = value.parse().ok()?,
             "--slots" => self.slots = value.parse().ok()?,
             "--max-batch-rows" => {
-                let n: usize = value.parse().ok()?;
-                if n == 0 {
-                    return None;
-                }
-                self.max_batch_rows = Some(n);
+                self.max_batch_rows = Some(value.parse().ok().filter(|&n| n > 0)?)
             }
             "--kv-dtype" => {
-                if value == "native" {
-                    self.kv_dtype = Some("native".into());
-                } else {
-                    let form = tessera_engine::form::named(&value)?;
-                    if !tessera_engine::form::kept_writable(form) {
-                        return None;
-                    }
-                    self.kv_dtype = Some(form.name().into());
-                }
+                self.kv_dtype = Some(form_name(&value, tessera_engine::form::kept_writable)?)
             }
             "--head-dtype" => {
-                let form = tessera_engine::form::named(&value)?;
-                if (!form.packs() && form.name() != "ec_mxfp8") || form.name() == "int4" {
-                    return None;
-                }
-                self.head_dtype = Some(form.name().into());
+                let ok = |f: Form| (f.packs() || f.name() == "ec_mxfp8") && f.name() != "int4";
+                self.head_dtype = Some(form_name(&value, ok)?)
             }
             "--shape" => self.shapes.parse(&value).ok()?,
+            "--draft-shape" => {
+                let (kernel, _, _) = tessera_engine::Knobs::split_flag(&value).ok()?;
+                if kernel == "spec" {
+                    return None;
+                }
+                self.draft_shapes.parse(&value).ok()?;
+            }
             "--dtype" => self.dtypes.push(tessera_engine::Dtype::parse(&value).ok()?),
             "--overlay" => {
                 let mut trial = self.overlays.clone();
@@ -284,11 +309,7 @@ impl Options {
                 self.overlays.push(next);
             }
             "--kv-cache-tokens" => {
-                let n: usize = value.parse().ok()?;
-                if n == 0 {
-                    return None;
-                }
-                self.kv_cache_tokens = Some(n);
+                self.kv_cache_tokens = Some(value.parse().ok().filter(|&n| n > 0)?)
             }
             "--kv-store" => {
                 let mut trial = self.kv_stores.clone();
@@ -300,12 +321,18 @@ impl Options {
                 self.kv_keep = Some(tessera_engine::kv::Keep::parse(&value).ok()?);
             }
             "--kv-system-after" => {
-                let n: u32 = value.parse().ok().filter(|&n| n > 0)?;
-                self.kv_system_after = Some(n);
+                self.kv_system_after = Some(value.parse().ok().filter(|&n| n > 0)?)
             }
             "--loop-guard" => LoopGuard::add(&mut self.loop_guards, value)?,
             "--max-connections" => self.max_connections = value.parse().ok()?,
-            "--api-key" => self.api_key = Some((!value.is_empty()).then_some(value)?),
+            "--api-key" if !self.key_from_file => {
+                self.api_key = Some((!value.is_empty()).then_some(value)?)
+            }
+            "--api-key-file" if self.api_key.is_none() => {
+                let key = std::fs::read_to_string(value).ok()?;
+                self.api_key = Some((!key.trim().is_empty()).then(|| key.trim().to_owned())?);
+                self.key_from_file = true;
+            }
             "--cors-origin" => {
                 let ok = !value.is_empty() && !value.contains(['\r', '\n']);
                 self.cors_origin = Some(ok.then_some(value)?);
@@ -514,6 +541,17 @@ fn spawn_all(mut options: Options, default_source: SamplingSource) -> (Models, R
     )
 }
 
+/// Stops the active mentat session when `run` exits.
+struct SessionGuard(Option<Arc<ClusterSession>>);
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        if let Some(session) = &self.0 {
+            session.stop();
+        }
+    }
+}
+
 /// Loads the models, then answers requests until SIGTERM or SIGINT.
 pub fn run(mut options: Options) -> Result<(), String> {
     let (host, port) = (options.host.clone(), options.port);
@@ -534,14 +572,26 @@ pub fn run(mut options: Options) -> Result<(), String> {
         cors: options.cors_origin.clone(),
         ..Default::default()
     };
+    let mentat_env = tessera_frontend_settings::mentat();
+    options.ranks.apply_mentat(&mentat_env)?;
+    for more in &mut options.also {
+        more.ranks.validate_mentat()?;
+    }
     let alone = options.ranks.alone() && options.also.iter().all(|o| o.ranks.alone());
     if !options.also.is_empty() && !alone {
         return Err("--also cannot combine with ranks".into());
     }
     let settings = tessera_frontend_settings::read();
+    let served = options.served();
+    let session = SessionGuard(options.ranks.start_mentat(
+        &served,
+        &settings,
+        &options.progress,
+    )?);
     if options.ranks.follows() {
         let turns = Turns::new(options.seating());
         let followed = load(options, Slot::default(), &turns);
+        drop(session);
         return followed.and(tessera_engine::close_gpu(&settings));
     }
     tessera_http::Drain::catch_stop();
@@ -579,12 +629,25 @@ pub fn run(mut options: Options) -> Result<(), String> {
     if let Some(res) = drain.wait_stop(
         Duration::from_millis(20),
         &failed,
-        || !serving.is_finished(),
+        || {
+            if let Some(s) = &session.0
+                && slots.iter().all(|slot| slot.get().is_some())
+            {
+                s.announce_serving(bound.port());
+            }
+            !serving.is_finished()
+        },
         || slots.iter().all(|s| s.get().is_some()),
-        || tessera_engine::close_gpu(&settings),
+        || {
+            if let Some(s) = &session.0 {
+                s.stop();
+            }
+            tessera_engine::close_gpu(&settings)
+        },
     ) {
         return res;
     }
+    drop(session);
     serving
         .join()
         .map_err(|p| format!("worker serve-http panicked: {}", panic_message(p.as_ref())))
@@ -606,17 +669,23 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+type Form = &'static dyn tessera_engine::form::Load;
+
+/// A form name `ok` takes, or `native`.
+fn form_name(value: &str, ok: impl Fn(Form) -> bool) -> Option<String> {
+    if value == "native" {
+        return Some(value.into());
+    }
+    let form = tessera_engine::form::named(value).filter(|&f| ok(f))?;
+    Some(form.name().into())
+}
+
 /// Checks `Authorization: Bearer` or `x-api-key` on non-health routes.
 pub(crate) fn check_auth(
     expected: &str,
     request: &crate::http::Request,
 ) -> Option<crate::http::Response> {
-    if request.method == "GET"
-        && matches!(
-            request.path.as_str(),
-            "/health" | "/v1/health" | "/v1/health/ready" | "/ping"
-        )
-    {
+    if request.method == "GET" && crate::HEALTH.contains(&request.path.as_str()) {
         return None;
     }
     let bearer = request.header("authorization").and_then(|v| {
@@ -654,6 +723,9 @@ pub(crate) fn check_auth(
 /// Loads the model into `slot`.
 fn load(mut options: Options, slot: Slot, turns: &Arc<Turns>) -> Result<(), String> {
     let mut settings = tessera_frontend_settings::read();
+    if settings.asks.is_some() {
+        settings.asks = Some(tessera_engine::Asks::default());
+    }
     settings.names = options.names.clone().or(settings.names);
     settings.weight_streaming |= options.allow_weight_streaming;
     settings.weight_staging |= options.stage_weights;

@@ -8,7 +8,7 @@ use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, Load, named};
-use tessera_lower::{Compute, Device, Pins, Weight};
+use tessera_lower::{Compute, Device, Pins, Plan, Weight};
 use tessera_rule_cases::testing::trellis::{
     entry_of, fill_f32, gpu_platform, live_cuda, low, pack_form, push_weight, sm120, wrap_x,
 };
@@ -17,37 +17,33 @@ use tessera_testkit::graphs::{picked_trellis, push_node};
 use tessera_testkit::{Noise, cosine_f32};
 
 fn append_turned_down(g: &mut Graph, inner: NodeId, ids: NodeId, dims: [u64; 4]) -> NodeId {
-    let [experts, top_k, hidden, ffn] = dims;
-    let (r, tk, h, f) = (
-        DimExpr::from(Rows),
-        DimExpr::Const(top_k),
-        DimExpr::Const(hidden),
-        DimExpr::Const(ffn),
-    );
-    let ex = DimExpr::Const(experts);
-    let add_w =
-        |g: &mut Graph, name: &str, shape| push_weight(g, name, TensorType::new(shape, DType::F32));
+    let [ex, tk, h, f] = dims.map(DimExpr::Const);
+    let r = DimExpr::from(Rows);
+    let ty = |shape| TensorType::new(shape, DType::F32);
+    let add_w = |g: &mut Graph, name: &str, shape| push_weight(g, name, ty(shape));
     let w_d = add_w(g, "w_d", vec![ex.clone(), h.clone(), f.clone()]);
     let su_d = add_w(g, "su_d", vec![ex.clone(), f.clone()]);
     let sv_d = add_w(g, "sv_d", vec![ex, h.clone()]);
     let sg_out = add_w(g, "signs_out", vec![h.clone()]);
-    let row_f = TensorType::new(vec![r.clone(), tk.clone(), f.clone()], DType::F32);
-    let row_h = TensorType::new(vec![r.clone(), tk.clone(), h.clone()], DType::F32);
-    let scale_turn = |g: &mut Graph, src: NodeId, vec_w: NodeId, ty: &TensorType, pre: bool| {
-        let gathered = push_node(g, Op::Select(Select::Gather), vec![vec_w, ids], ty.clone());
+    let (row_f, row_h) = (
+        ty(vec![r.clone(), tk.clone(), f.clone()]),
+        ty(vec![r.clone(), tk.clone(), h.clone()]),
+    );
+    let scale_turn = |g: &mut Graph, src: NodeId, vec_w: NodeId, t: &TensorType, pre: bool| {
+        let gathered = push_node(g, Op::Select(Select::Gather), vec![vec_w, ids], t.clone());
         let had = Op::Row(Row(vec![Stage::Hadamard { block: 128 }]));
         let mul = Op::Row(Row(vec![Stage::Mul]));
         if pre {
-            let m = push_node(g, mul, vec![src, gathered], ty.clone());
-            push_node(g, had, vec![m], ty.clone())
+            let m = push_node(g, mul, vec![src, gathered], t.clone());
+            push_node(g, had, vec![m], t.clone())
         } else {
-            let t = push_node(g, had, vec![src], ty.clone());
-            push_node(g, mul, vec![t, gathered], ty.clone())
+            let turned = push_node(g, had, vec![src], t.clone());
+            push_node(g, mul, vec![turned, gathered], t.clone())
         }
     };
     let rot_in = scale_turn(g, inner, su_d, &row_f, true);
-    let w_ty = TensorType::new(vec![r, tk, h, f], DType::F32);
-    let pick_d = push_node(g, Op::Select(Select::Gather), vec![w_d, ids], w_ty);
+    let gather = Op::Select(Select::Gather);
+    let pick_d = push_node(g, gather, vec![w_d, ids], ty(vec![r, tk, h, f]));
     let mm_d = push_node(g, Op::Matmul, vec![rot_in, pick_d], row_h.clone());
     let scaled = scale_turn(g, mm_d, sv_d, &row_h, false);
     push_node(
@@ -85,6 +81,14 @@ fn plain_relu2_graph(dims: [u64; 4]) -> Graph {
     g
 }
 
+/// Kernel names of `plan`. Both decode kernels must be present.
+fn dec_names(plan: &Plan, tag: &str) -> Vec<&'static str> {
+    let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+    let dec = ["picked_trellis_dec_fc1", "picked_trellis_dec_down"];
+    assert!(dec.iter().all(|d| names.contains(d)), "{tag}: {names:?}");
+    names
+}
+
 #[test]
 fn plain_relu2_decode_selection() {
     let g = plain_relu2_graph([256, 8, 8192, 1024]);
@@ -96,12 +100,9 @@ fn plain_relu2_decode_selection() {
         .with_compute(Compute::Bf16)
         .pinned(pins);
     for rows in [1u64, 2, 4, 8] {
-        let plan = low(&g, rows, &dev);
-        let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+        let names = dec_names(&low(&g, rows, &dev), &format!("rows={rows}"));
         assert!(
-            names.contains(&"picked_trellis_dec_fc1")
-                && names.contains(&"picked_trellis_dec_down")
-                && !names.iter().any(|nm| nm.starts_with("map")),
+            !names.iter().any(|nm| nm.starts_with("map")),
             "rows={rows}: {names:?}"
         );
     }
@@ -151,12 +152,7 @@ fn plain_relu2_decode_parity() {
             );
             let want = run(&g, &weights_f32, 0, &[x_t.clone(), ids_t.clone()]).unwrap();
             let plan = low(&g, rows as u64, &dev);
-            let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-            assert!(
-                names.contains(&"picked_trellis_dec_fc1")
-                    && names.contains(&"picked_trellis_dec_down"),
-                "bf16={bf16} rows={rows}: {names:?}"
-            );
+            dec_names(&plan, &format!("bf16={bf16} rows={rows}"));
             let mut exe = open(plan, &settings).unwrap();
             for (i, w) in weights_f32.iter().enumerate() {
                 match i {
@@ -183,22 +179,14 @@ fn plain_decode_scoped() {
         .with_compute(Compute::Bf16)
         .pinned(pins);
     // Plan Rows=1 drives scoping (not total_rows=4).
-    for (spec, want_dual) in [
-        (
-            "picked_trellis_decode:dual_ob_min_rows=1,rows=1..1,chip=sm_120",
-            true,
-        ),
-        (
-            "picked_trellis_decode:dual_ob_min_rows=1,rows=4..4,chip=sm_120",
-            false,
-        ),
-        (
-            "picked_trellis_decode:dual_ob_min_rows=1,rows=1..1,chip=sm_121",
-            false,
-        ),
+    for (scope, want_dual) in [
+        ("rows=1..1,chip=sm_120", true),
+        ("rows=4..4,chip=sm_120", false),
+        ("rows=1..1,chip=sm_121", false),
     ] {
+        let spec = format!("picked_trellis_decode:dual_ob_min_rows=1,{scope}");
         let mut dev = base.clone();
-        dev.knobs.parse(spec).unwrap();
+        dev.knobs.parse(&spec).unwrap();
         let plan = low(&g, 1, &dev);
         let down = plan
             .steps

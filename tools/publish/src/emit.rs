@@ -224,7 +224,7 @@ fn emit_regular(
 ) -> std::result::Result<MemberOut, String> {
     let m = &out.members[index];
     let from = meta.packages[m.pkg].dir();
-    let manifest_rel = m.to.to_string_lossy().into_owned();
+    let manifest_rel = slash(&m.to);
     let ctx = RewriteCtx {
         meta,
         out,
@@ -332,7 +332,7 @@ fn emit_lint(
     let mut exports = BTreeSet::new();
     let mut owner_root = None;
     let owner_mod = owner.map(|i| format!("{}::{}", lint::LIBS, out.members[i].module));
-    let manifest_rel = pkg_to.to_string_lossy().into_owned();
+    let manifest_rel = slash(pkg_to);
     let owner_ctx = owner_mod.as_deref().map(|module| RewriteCtx {
         meta,
         out,
@@ -488,7 +488,7 @@ impl LintPkg<'_> {
         included: &RefCell<Vec<(PathBuf, PathBuf)>>,
     ) -> std::result::Result<PathBuf, String> {
         let module = format!("{}::{}", lint::LIBS, m.module);
-        let manifest_rel = self.pkg_to.to_string_lossy().into_owned();
+        let manifest_rel = slash(self.pkg_to);
         let ctx = RewriteCtx {
             meta: self.meta,
             out: self.out,
@@ -822,6 +822,11 @@ pub(crate) fn clean(path: &Path) -> PathBuf {
     out
 }
 
+/// `path` as generated text, with `/` on every OS.
+pub(crate) fn slash(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
 pub(crate) fn relative(from: &Path, to: &Path) -> String {
     let common = from
         .components()
@@ -834,7 +839,7 @@ pub(crate) fn relative(from: &Path, to: &Path) -> String {
     for _ in 0..ups {
         out.push("..");
     }
-    out.join(rest).to_string_lossy().into_owned()
+    slash(&out.join(rest))
 }
 
 /// Exported macros stay reachable through their crate's module.
@@ -866,7 +871,7 @@ pub(crate) fn mod_items(mods: &[Mod], under: &str) -> Result<Vec<TokenStream>> {
     let mut items = Vec::new();
     for m in mods {
         let ident = format_ident!("{}", m.name);
-        let path = m.path.strip_prefix(under)?.to_string_lossy().into_owned();
+        let path = slash(m.path.strip_prefix(under)?);
         let cfg = (m.role == Role::Test).then(|| quote! { #[cfg(test)] });
         items.push(quote! {
             #cfg

@@ -8,6 +8,8 @@ use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Term, Tree, load_key,
 };
 
+mod grouped;
+
 const SRC: &str = include_str!("decode.cu");
 
 tessera_device::device_module!(
@@ -21,10 +23,19 @@ tessera_registry::knob_table! {
     warps, knob 1..=8, unset;
     rn, knob 1..=4, unset;
     min_blocks = 4, knob 1..=8;
-    evict, knob 0..=1, unset;
+    mix_min_blocks, knob 1..=8, unset;
+    mix_min_blocks = 2, chip "sm_121";
+    evict, knob 0..=2, unset;
+    rn = 1, chip "sm_121";
+    evict = 2, chip "sm_121";
+    grp_min_rows = 49, knob 0..=1024;
+    grp_max_rpe = 0, knob 0..=64;
+    grp_max_rpe = 6, chip "sm_121";
+    grp_warps = 4, knob 1..=8;
+    grp_min_blocks = 4, knob 1..=8;
 }
 
-fn plain_bf16(form: &dyn Stored) -> Option<bool> {
+pub(crate) fn plain_bf16(form: &dyn Stored) -> Option<bool> {
     match form.name() {
         n if n == F32_FORM.name() => Some(false),
         n if n == BF16_FORM.name() => Some(true),
@@ -73,7 +84,7 @@ fn check_bounds(site: &sites::Matmul, pick: &sites::Picked, w_mxfp8: bool) -> Op
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum PickKind {
+pub(crate) enum PickKind {
     Plain,
     Swiglu,
     Mix,
@@ -316,16 +327,36 @@ fn make_draft(
     } else {
         site.m / pick.repeat
     };
-    let tune = PickedBf16Tune::at(&tree.knobs, crate::plan_target(tree, tok_rows));
+    let target = crate::plan_target(tree, tok_rows);
+    let tune = PickedBf16Tune::at(&tree.knobs, target);
     let max_rows = tune.max_rows();
+    if max_rows == 0 {
+        return None;
+    }
+    if w_mxfp8
+        && let Some(drafts) =
+            grouped::make_grouped_draft(site, pick, x_bf16, y_bf16, kind, extra, &tune)
+    {
+        return Some(drafts);
+    }
     // Skip `down + mix` above `max_rows` so `down` selects grouped.
-    if max_rows == 0 || (kind == PickKind::Mix && site.m > max_rows) {
+    if kind == PickKind::Mix && site.m > max_rows {
         return None;
     }
     let over_cap = site.m > max_rows;
     let rm = batch_rm(w_mxfp8, kind, pick.repeat, site.m, site.n);
     let warps = tune.warps().unwrap_or(if w_mxfp8 { 8 } else { 4 });
     let rn = tune.rn().unwrap_or(if w_mxfp8 || rm > 1 { 1 } else { 2 });
+    let has = |k| tree.knobs.at("cuda_picked_bf16", k, &target).is_some();
+    let use_mix = w_mxfp8
+        && kind == PickKind::Mix
+        && site.k >= 512
+        && (has("mix_min_blocks") || !has("min_blocks"));
+    let min_blocks = if use_mix {
+        tune.mix_min_blocks().unwrap_or(tune.min_blocks())
+    } else {
+        tune.min_blocks()
+    };
     u32::try_from(site.n.div_ceil(warps * rn)).ok()?;
     let dec = CudaPickedBf16 {
         rows: site.m,
@@ -346,7 +377,7 @@ fn make_draft(
         warps,
         rn,
         rm,
-        min_blocks: tune.min_blocks(),
+        min_blocks,
         evict: if w_mxfp8 { tune.evict() } else { None },
     };
     let (reads, out_len) = match kind {
@@ -379,7 +410,6 @@ fn match_down_mix(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
     let out_dim = xs[ax + 1];
     let total_rows = toks.checked_mul(topk)?;
     if toks == 0
-        || toks > 16
         || topk <= 1
         || tree.elements(gates_t) != total_rows
         || tree.elements(at) != toks.checked_mul(out_dim)?

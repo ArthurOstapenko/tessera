@@ -328,3 +328,29 @@ fn peaks_chunk_parity() {
         }
     }
 }
+
+#[test]
+fn wide_grid_peaks() {
+    let width = 65_520u64;
+    let m = Model::new(vec![
+        Dim::bounded(Rows, 32_769),
+        Dim::bounded(Context, width),
+    ]);
+    let [x] = m.entry(EntryKind::Forward, [floats([Rows, Context])]);
+    let g = m.finish([(Role::Tokens, &x.top_k(1u64))]);
+    let mut dev = Device::guess(&host());
+    dev.knobs.parse("argmax:parts=4095").unwrap();
+    // Each row takes 1024 groups of 128 threads.
+    for (rows, want) in [(32_768, "peaks_chunk"), (32_769, "peaks")] {
+        let plan = lower(&g, 0, &[(Rows, rows), (Context, width)], &dev).unwrap();
+        assert_eq!(plan.steps[0].kernel.name(), want, "rows={rows}");
+    }
+    let gb10 = Device::default().on(Platform::preset("cuda", "sm_121").unwrap());
+    let gr = top_k_graph(64, 16_384, 2048, false);
+    for (rows, want_rt, want_p) in [(1u64, 1024usize, 192usize), (32, 1024, 192), (33, 512, 384)] {
+        let pr = lower(&gr, 0, &[(Rows, rows), (Context, 16_384)], &gb10).unwrap();
+        assert_eq!(pr.steps[0].kernel.needs().group_threads, want_rt);
+        let pa = lower(&g, 0, &[(Rows, rows), (Context, width)], &gb10).unwrap();
+        assert_eq!(pa.steps[0].kernel.sizes()[2], want_p);
+    }
+}

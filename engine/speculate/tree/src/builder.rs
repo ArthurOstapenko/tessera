@@ -341,26 +341,19 @@ pub fn build_logits(
     build_markov(root, &steps, cfg)
 }
 
-/// Computes full-support Gumbel candidate probabilities matching `Sampler::weights`.
-fn gumbel_probs(
-    row: &[f32],
-    key: GumbelKey,
+/// Ranks Gumbel-scored candidates, normalizes with `tau`, and keeps `backbone`.
+fn rank_gumbel(
+    mut scored: Vec<(u32, f64, usize)>,
+    temp: f32,
     k: usize,
     tau: f32,
     backbone: Option<u32>,
+    reindex: bool,
 ) -> Vec<(u32, f64, usize)> {
-    let mut buf = row.to_vec();
-    let w = Sampler::new(key.sampling).weights_with_temp(key.active_temp(), &mut buf, None, &[]);
-    let mut scored: Vec<(u32, f64)> = w
-        .fixed_weights()
-        .filter(|&(_, q)| q > 0)
-        .map(|(id, q)| (id, (q as f64).ln() + noise(key.seed, key.pos, id)))
-        .collect();
     if scored.is_empty() {
         return Vec::new();
     }
     scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let temp = key.active_temp();
     let tau_eff = if temp.is_finite() && temp > 0.0 {
         (tau / temp).clamp(0.05, 10.0)
     } else {
@@ -370,27 +363,52 @@ fn gumbel_probs(
     let max_s = scored[0].1;
     let sum: f64 = scored
         .iter()
-        .map(|&(_, s)| ((s - max_s) * inv_tau).exp())
+        .map(|&(_, s, _)| ((s - max_s) * inv_tau).exp())
         .sum();
     if sum <= 0.0 || !sum.is_finite() {
         return Vec::new();
     }
     let extra = backbone.and_then(|bt| {
         let head = k.min(scored.len());
-        if scored[..head].iter().any(|&(id, _)| id == bt) {
+        if scored[..head].iter().any(|&(id, _, _)| id == bt) {
             return None;
         }
-        scored[head..].iter().copied().find(|&(id, _)| id == bt)
+        scored[head..].iter().copied().find(|&(id, _, _)| id == bt)
     });
     scored.truncate(k);
-    if let Some(pair) = extra {
-        scored.push(pair);
+    if let Some(item) = extra {
+        scored.push(item);
     }
     scored
         .into_iter()
         .enumerate()
-        .map(|(idx, (id, s))| (id, ((s - max_s) * inv_tau).exp() / sum, idx))
+        .map(|(pos, (id, s, idx))| {
+            (
+                id,
+                ((s - max_s) * inv_tau).exp() / sum,
+                if reindex { pos } else { idx },
+            )
+        })
         .collect()
+}
+
+/// Computes full-support Gumbel candidate probabilities matching `Sampler::weights`.
+fn gumbel_probs(
+    row: &[f32],
+    key: GumbelKey,
+    k: usize,
+    tau: f32,
+    backbone: Option<u32>,
+) -> Vec<(u32, f64, usize)> {
+    let mut buf = row.to_vec();
+    let temp = key.active_draft_temp();
+    let w = Sampler::new(key.sampling).weights_with_temp(temp, &mut buf, None, &[]);
+    let scored = w
+        .fixed_weights()
+        .filter(|&(_, q)| q > 0)
+        .map(|(id, q)| (id, (q as f64).ln() + noise(key.seed, key.pos, id), 0))
+        .collect();
+    rank_gumbel(scored, temp, k, tau, backbone, true)
 }
 
 /// Builds a Gumbel-margin-aware best-first tree synchronized with `key`.
@@ -422,5 +440,83 @@ pub fn build_gumbel(
         .collect();
     build_from_fn(root, rows.len(), &unit_cfg, |depth, _, _| {
         rows[depth].clone()
+    })
+}
+
+/// Computes Gumbel-coupled candidate probabilities for one Markov step.
+fn markov_gumbel_probs(
+    step: &MarkovStep,
+    prev_idx: usize,
+    key: GumbelKey,
+    temp: f32,
+    k: usize,
+    tau: f32,
+) -> Vec<(u32, f64, usize)> {
+    if step.candidates.is_empty() {
+        return Vec::new();
+    }
+    let bias = step
+        .transitions
+        .as_ref()
+        .and_then(|t| t.get(prev_idx).or_else(|| t.first()));
+    let mut pairs: Vec<(u32, f32, usize)> = Vec::with_capacity(step.candidates.len());
+    for (idx, &(tok, raw)) in step.candidates.iter().enumerate() {
+        if !raw.is_finite() || (!step.is_logits && raw <= 0.0) {
+            continue;
+        }
+        let b = bias.and_then(|r| r.get(idx)).copied().unwrap_or(0.0);
+        let b = if b.is_finite() { b } else { 0.0 };
+        let s = if step.is_logits {
+            raw + b
+        } else {
+            raw.ln() + b
+        };
+        if s.is_finite() {
+            pairs.push((tok, s, idx));
+        }
+    }
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
+    pairs.dedup_by_key(|p| p.0);
+    let mut logits: Vec<f32> = pairs.iter().map(|p| p.1).collect();
+    let w = Sampler::new(key.sampling).weights_with_temp(temp, &mut logits, None, &[]);
+    let scored = w
+        .fixed_weights()
+        .filter(|&(_, q)| q > 0)
+        .map(|(local, q)| {
+            let (tok, _, orig_idx) = pairs[local as usize];
+            (
+                tok,
+                (q as f64).ln() + noise(key.seed, key.pos, tok),
+                orig_idx,
+            )
+        })
+        .collect();
+    rank_gumbel(scored, temp, k, tau, step.backbone, false)
+}
+
+/// Builds a Gumbel-coupled best-first tree from Markov step candidates.
+pub fn build_markov_gumbel(
+    root: u32,
+    steps: &[MarkovStep],
+    key: GumbelKey,
+    cfg: &TreeConfig,
+) -> SpecTree {
+    let temp = key.active_draft_temp();
+    if temp <= 0.0 || temp.is_nan() {
+        return build_markov(root, steps, cfg);
+    }
+    let keep = cfg.max_width.max(1);
+    let unit_cfg = TreeConfig { temp: 1.0, ..*cfg };
+    build_from_fn(root, steps.len(), &unit_cfg, |depth, prev_idx, _| {
+        let step = &steps[depth];
+        let step_key = GumbelKey {
+            pos: key.pos.wrapping_add(depth as u64),
+            ..key
+        };
+        let probs = markov_gumbel_probs(step, prev_idx, step_key, temp, keep, cfg.gumbel_tau);
+        (probs, step.backbone)
     })
 }

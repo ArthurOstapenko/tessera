@@ -1,4 +1,4 @@
-use crate::mocks::{call, glm53v, json};
+use crate::mocks::{glm53v, json, stream};
 use crate::start::Options;
 use crate::task::generate::{config_with_vision, open_towers};
 use crate::task::{Pick, flags_of, pick};
@@ -7,7 +7,6 @@ use std::path::Path;
 use tessera_bundle::DecoderVision;
 use tessera_engine::Settings;
 use tessera_tasks::api::Finish;
-
 #[test]
 fn glm53_vision_chat() {
     let slot = glm53v(&["Red square, ", "blue circle."], None);
@@ -28,9 +27,7 @@ fn glm53_vision_chat() {
     // Multimodal reasoning_effort=low closes <think> for whole and SSE content.
     let low_req = msg(json!({"reasoning_effort": "low"}));
     check_direct(low_req.clone());
-    let mut low_sse = low_req;
-    low_sse["stream"] = json!(true);
-    let (s_status, sse) = call(&slot, "/v1/chat/completions", Some(low_sse));
+    let (s_status, sse) = stream(&slot, "/v1/chat/completions", low_req);
     assert!(s_status == 200 && sse.contains("\"content\":\"Red square, \""));
     assert!(sse.contains("\"content\":\"blue circle.\"") && !sse.contains("reasoning_content"));
     // Explicit enable_thinking=true without </think> recovers content on clean stop.
@@ -50,7 +47,6 @@ fn glm53_vision_chat() {
     let tm = &t_got["choices"][0]["message"];
     assert!(t_st == 200 && tm["reasoning_content"] == "2+2=4" && tm["content"] == "4");
 }
-
 #[test]
 fn vision_path_spec_flags() {
     let vp = "/models/vis.safetensors";
@@ -61,12 +57,10 @@ fn vision_path_spec_flags() {
     assert!(matches!(pick(&o).map(|e| e.pick), Ok(Pick::Given(f)) if f == ["--draft"]));
     o.flag("--mtp", "2".into()).unwrap();
     assert!(matches!(pick(&o).map(|e| e.pick), Ok(Pick::Given(f)) if f == ["--draft", "--mtp"]));
-
     let mut mtp = Options::default();
     mtp.flag("--vision-path", vp.into()).unwrap();
     mtp.flag("--mtp", "2".into()).unwrap();
     assert!(matches!(pick(&mtp).map(|e| e.pick), Ok(Pick::Given(f)) if f == ["--mtp"]));
-
     // Explicit `--vision-path` overrides `TESSERA_VISION_PATH`.
     let env = Settings {
         vision_path: Some("/env/vis.safetensors".into()),

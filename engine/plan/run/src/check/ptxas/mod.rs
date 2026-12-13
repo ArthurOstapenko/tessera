@@ -168,6 +168,7 @@ impl TempDir {
             let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
             let tag = RandomState::new().hash_one((pid, seq, attempt));
             let dir = base.join(format!("tessera-check-{pid}-{tag:016x}"));
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {

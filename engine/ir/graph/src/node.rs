@@ -616,4 +616,12 @@ pub enum Role {
     VisualMask,
     /// Per-layer Hessian calibration tap.
     Calib(CalibTap),
+    /// Per-row RoPE position when distinct from KV position.
+    RopePositions,
+    /// Per-row `[base, mask_lo, mask_hi]` tree ancestor mask.
+    TreeMeta,
+    /// Source KV positions for snapshot compaction.
+    CompactSrc,
+    /// Destination KV positions for snapshot compaction.
+    CompactDst,
 }

@@ -7,5 +7,5 @@ fn norm_gates_lower() {
     let names = ["norm_sigmoid_gate", "norm_silu_gate"];
     let sizes = |rows| vec![(Seqs, 1), (Rows, rows), (Context, 64), (Picks, 4)];
     let models = steppers_fuse(&names, "norm_gate_cuda", &[sizes(1), sizes(64)]);
-    assert_eq!(models, 6);
+    assert_eq!(models, 7);
 }

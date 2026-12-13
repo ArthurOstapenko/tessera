@@ -2,16 +2,14 @@
 
 mod common;
 
-use tessera_kernels as _;
-use tessera_linear as _;
-use tessera_metal_linear as _;
-
 use common::*;
 use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, Seqs, TopK};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Role, TensorType};
 use tessera_interp::{Tensor, run};
+use tessera_kernels as _;
 use tessera_lower::form::{Load, named};
 use tessera_lower::{Compute, Device, Pins, Settings, lower};
+use tessera_metal_linear as _;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, fill, graphs, max_abs_diff, weights};
 use tessera_trace::{Linears, Model, Weights};

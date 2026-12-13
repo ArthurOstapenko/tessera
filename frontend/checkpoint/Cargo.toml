@@ -10,6 +10,7 @@ description = "Reads weights from safetensors files"
 scattered-collect = "0.22"
 thiserror = "2"
 tessera-engine = { workspace = true }
+tessera-pagecache = { workspace = true }
 tessera-frontend-settings = { workspace = true }
 tessera-http = { workspace = true }
 serde = { version = "1", features = ["derive"] }

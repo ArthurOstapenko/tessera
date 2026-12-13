@@ -282,3 +282,57 @@ fn p2p_grid_and_packer() {
     let bits = (598.5_f32 / 448.0_f32).to_bits();
     assert_eq!(((bits + 0xFFFF) >> 16) as u16, 0x3FAB);
 }
+
+#[test]
+fn intel_one_shot_dispatch() {
+    use std::{fs, process::Command};
+    let intel = intel_source();
+    assert!(intel.contains("else if (sched == 4u && blocks == 1u"));
+    assert_eq!(intel.matches("spin_peers(areas, mine").count(), 3);
+    // Post-broadcast barrier prevents multi-row SLM WAR hazard.
+    let wg = intel.find("norm_wg_sum(").unwrap();
+    assert!(intel[wg..wg + 500].contains("res = red[0];\n    barrier(CLK_LOCAL_MEM_FENCE);"));
+    // Peer ack wait precedes slot writes in `fused_push`.
+    let p = &intel[intel.find("fused_push(").unwrap()..][..1024];
+    let ack = p.find("spin_peers(areas, mine, seq, me, nr, seq - (ulong)2, true");
+    assert!(ack.unwrap() < p.find("write_slice(").unwrap());
+    let c = crate::p2p::ONE_SHOT_MAX;
+    assert_eq!(crate::p2p::intel_sched(true, 0, 1, 4, 5120, c), 4);
+    assert_eq!(crate::p2p::intel_sched(true, 0, 1, 4, 8192, c), 4);
+    // Verify Xe2 LSC coherence ISA when `ocloc` is installed.
+    let run = |s: &str| Command::new("ocloc").args(s.split_whitespace()).output();
+    if run("--version").is_err() {
+        return;
+    }
+    let d = format!("/tmp/p2p_lsc_{}", std::process::id());
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    fs::write(format!("{d}/k.cl"), &intel).unwrap();
+    let b = run(&format!(
+        "compile -file {d}/k.cl -device 0xe223 -output {d}/k -options -cl-std=CL2.0"
+    ))
+    .unwrap();
+    let dis = b.status.success()
+        && run(&format!(
+            "disasm -file {d}/k_bmg.bin -device 0xe223 -dump {d} -q"
+        ))
+        .unwrap()
+        .status
+        .success();
+    let rd = |f| fs::read_to_string(format!("{d}/{f}")).unwrap_or_default();
+    let (ze, a0, a1) = (
+        rd(".ze_info"),
+        rd(".text.tessera_p2p_sum_bf16.asm"),
+        rd(".text.tessera_p2p_sum_norm_bf16.asm"),
+    );
+    let _ = fs::remove_dir_all(&d);
+    let log = String::from_utf8_lossy(&b.stdout).into_owned() + &String::from_utf8_lossy(&b.stderr);
+    assert!(dis && !log.contains("warning:"), "ocloc:\n{log}");
+    assert!(!ze.contains("spill_mem_size:") && !ze.contains("scratch_mem_size:"));
+    let ops = "fence.ugm.evict.sysrel fence.ugm.invalidate.gpus load.ugm.d32x2.a64.uc.uc store.ugm.d32x2.a64.uc.uc";
+    for asm in [a0, a1] {
+        for op in ops.split(' ') {
+            assert!(asm.contains(op), "missing {op}");
+        }
+    }
+}

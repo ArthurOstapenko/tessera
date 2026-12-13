@@ -11,6 +11,19 @@ use tessera_run::Error as Re;
 use tessera_testkit::{Noise, tcp_pair, tcp_timeouts, weights};
 
 type P = Result<usize, Error>;
+fn row(slot: u32, token: u32, position: u32) -> Row {
+    Row {
+        slot,
+        token,
+        position,
+    }
+}
+fn float_weights(g: &Graph, seed: u64) -> Vec<Weight> {
+    weights(g, &mut Noise(seed))
+        .into_iter()
+        .map(Weight::Floats)
+        .collect()
+}
 fn socks() -> [Sockets; 2] {
     let (a, b) = tcp_pair().unwrap();
     tcp_timeouts(&a, Duration::from_secs(5)).unwrap();
@@ -46,10 +59,7 @@ fn ranked_plan_votes() {
 }
 
 fn open_rank(g: Graph, s: Sockets, c: Sockets) -> Engine {
-    let w: Vec<_> = weights(&g, &mut Noise(7))
-        .into_iter()
-        .map(Weight::Floats)
-        .collect();
+    let w = float_weights(&g, 7);
     let (r, cfg) = (Recipe::default(), Settings::default());
     let p = Place::new(Cluster::two("a", "b"), Parts::even(2));
     let mut e = Engine::open_ranked(g, 16, (&r, &cfg), p, Box::new(s), Box::new(c)).unwrap();
@@ -63,11 +73,7 @@ fn ranked_taps_plans() {
     (cfg.stack.max_seqs, cfg.stack.max_context) = (1, 16);
     cfg.stack.taps = vec![mtp::tap_layer(&cfg)];
     let g = mla::stepper::<mla::Moe>(&cfg);
-    let r = |i| Row {
-        slot: 0,
-        token: i + 1,
-        position: i,
-    };
+    let r = |i| row(0, i + 1, i);
     let (rows, [s0, s1], [c0, c1]) = (vec![r(0), r(1), r(2), r(3)], socks(), socks());
     let (g1, r1) = (g.clone(), rows.clone());
     let t = std::thread::spawn(move || {
@@ -102,23 +108,12 @@ fn cached_prefill_plans() {
     (cfg.stack.max_seqs, cfg.stack.max_context) = (1, 1024);
     cfg.stack.taps = vec![mtp::tap_layer(&cfg)];
     let g = mla::stepper::<mla::Moe>(&cfg);
-    let w: Vec<_> = weights(&g, &mut Noise(11))
-        .into_iter()
-        .map(Weight::Floats)
-        .collect();
+    let w = float_weights(&g, 11);
     let mut e = Engine::open(g, 1024, &Recipe::default(), &Settings::default()).unwrap();
     e.load(&w).unwrap();
     e.warm(4, true).unwrap();
     let warmed = e.plans.len();
-    let span = |base: u32| -> Vec<Row> {
-        (0..4)
-            .map(|i| Row {
-                slot: 0,
-                token: i + 1,
-                position: base + i,
-            })
-            .collect()
-    };
+    let span = |base: u32| -> Vec<Row> { (0..4).map(|i| row(0, i + 1, base + i)).collect() };
     // Warmed Context=256 reuses Taps for fill and taps.
     e.fill_local(&span(0)).unwrap();
     let _ = e.step_taps_only(&span(4)).unwrap();
@@ -136,22 +131,14 @@ fn warm_stateful_verify() {
     (cfg.stack.max_seqs, cfg.stack.max_context) = (10, 64);
     cfg.stack.taps = vec![1];
     let g = qwen4_exp::stepper::<Moe>(&cfg);
-    let w: Vec<_> = weights(&g, &mut Noise(17))
-        .into_iter()
-        .map(Weight::Floats)
-        .collect();
+    let w = float_weights(&g, 17);
     let mut e = Engine::open(g, 64, &Recipe::default(), &Settings::default()).unwrap();
     e.load(&w).unwrap();
     e.set_ple(crate::PleStore::open(crate::testing::ple_table().1).unwrap());
     e.warm(9, false).unwrap();
     e.warm(16, false).unwrap();
     let warmed = e.plans.len();
-    let row = |s: u32, i: u32| Row {
-        slot: i % s,
-        token: i + 1,
-        position: i / s,
-    };
-    let batch = |s, n| -> Vec<Row> { (0..n).map(|i| row(s, i)).collect() };
+    let batch = |s, n| -> Vec<Row> { (0..n).map(|i| row(i % s, i + 1, i / s)).collect() };
     e.step_taps(&batch(10, 16)).unwrap();
     for (s, n) in [(10, 16), (1, 9), (2, 16), (4, 16), (8, 16)] {
         let rows = batch(s, n);
@@ -291,4 +278,32 @@ fn unfilled_port_refuses() {
             role: Role::Keys
         })
     ));
+}
+
+#[test]
+fn warm_suffix_verify() {
+    use tessera_models::{decoder, shared::Swiglu};
+    let mut cfg = decoder::Config::toy(4, 128);
+    cfg.stack.taps = vec![1];
+    let g = decoder::stepper::<tessera_trace::Norm, Swiglu>(&cfg);
+    let w = float_weights(&g, 29);
+    for (suf_max, count, bucket) in [(32, 33, 40), (64, 65, 96)] {
+        let mut r = Recipe::default();
+        r.shape
+            .parse(&format!("spec:suffix_max={suf_max}"))
+            .unwrap();
+        let mut e = Engine::open(g.clone(), 128, &r, &tessera_run::testing::host()).unwrap();
+        e.load(&w).unwrap();
+        assert_eq!(e.launch_bucket(count), bucket);
+        e.warm(bucket, false).unwrap();
+        let warmed = e.plans.len();
+        for s in [1, 2, 4] {
+            let rows: Vec<_> = (0..count as u32)
+                .map(|i| row(i % s, i + 1, i / s))
+                .collect();
+            e.step_verify_local(&rows, false).unwrap();
+            e.step_verify_local(&rows, true).unwrap();
+        }
+        assert_eq!(e.plans.len(), warmed, "suf_max={suf_max}");
+    }
 }

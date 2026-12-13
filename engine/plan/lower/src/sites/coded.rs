@@ -60,7 +60,8 @@ fn gather_of(tree: &Tree, t: T) -> Option<(T, T)> {
     Some((node.args[0], node.args[1]))
 }
 
-fn match_clamp(tree: &Tree, at: T) -> Option<(T, f32)> {
+/// `clamp(x, -hi, hi)` at `at`, as `x` and `hi`.
+pub(super) fn match_clamp(tree: &Tree, at: T) -> Option<(T, f32)> {
     let outer = tree.node(at);
     let inner_n = *outer.args.first()?;
     if tree.root(inner_n) {

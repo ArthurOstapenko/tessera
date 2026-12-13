@@ -243,14 +243,6 @@ pub struct Parked {
     load: LoadGauge,
 }
 
-impl Drop for Parked {
-    fn drop(&mut self) {
-        if let Some(mut profile) = self.profile.take() {
-            profile.flush();
-        }
-    }
-}
-
 /// Many answers over one engine, a step at a time.
 pub struct Batch<'a> {
     lookup: lookup::Lookup,
@@ -365,9 +357,10 @@ impl Engine {
                     push(&sample, &picks, wants, true);
                     push(&sample, &picks, logits_wants, true);
                 }
+                let per_slot = self.warm_per_slot();
                 let mut segs = 1usize;
                 while segs < self.slots {
-                    if rows > segs && rows <= segs.saturating_mul(16) {
+                    if rows > segs && rows <= self.launch_bucket(segs.saturating_mul(per_slot)) {
                         let (seg_rows, seg_picks) =
                             crate::probe::sample_at(rows, false, segs, self.context, context);
                         push(&seg_rows, &seg_picks, wants, peek);
@@ -789,6 +782,11 @@ impl<'a> Batch<'a> {
             (written, seq.request.visual.as_ref()),
         );
         self.maybe_shrink_kv_pool();
+    }
+
+    /// Starts or flushes dynamic profiling on the engine.
+    pub fn settle(&mut self) -> Result<(), Error> {
+        self.engine.settle()
     }
 
     /// One step of the policy's rows. False when nothing ran.

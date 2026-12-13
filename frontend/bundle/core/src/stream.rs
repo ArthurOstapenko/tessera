@@ -1,9 +1,12 @@
 //! Parallel byte-budgeted weight streaming and background paging.
 
-use crate::{Failure, Weights};
+use crate::names::Rule;
+use crate::{Failure, Stream, Weights, arch, names, numbered, pins};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
+use tessera_checkpoint::Offer;
+use tessera_engine::Graph;
 use tessera_engine::form::{F32_FORM, Load};
 use tessera_engine::progress::{self, Progress, Step, Unit};
 use tessera_engine::{Batch, E4M3, Engine, Filed, Reads, Tensor, Weight, WeightShare};
@@ -422,4 +425,50 @@ pub(crate) fn unpack_fp8_g128_slice(bytes: &[u8], mut first: usize, mut dst: &mu
         first += take;
         dst = &mut dst[take..];
     }
+}
+
+/// Weights streamed one tensor at a time from an `Offer`.
+struct Staged {
+    graph: Graph,
+    offer: Box<dyn Offer>,
+    rules: Vec<Rule>,
+}
+
+impl Stream for Staged {
+    fn stream(
+        &self,
+        shares: &dyn Fn(u32) -> Option<WeightShare>,
+        take: &mut dyn FnMut(u32, Weight) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        numbered(
+            &self.graph,
+            self.offer.as_ref(),
+            &[&self.rules],
+            shares,
+            take,
+        )
+    }
+
+    fn offer(&self) -> Option<&dyn Offer> {
+        Some(self.offer.as_ref())
+    }
+    fn decoded_float(&self) -> Vec<bool> {
+        names::decoded_float(&self.graph, self.offer.as_ref(), &[&self.rules])
+    }
+}
+
+/// Streams `graph`'s weights from `offer` with `rules`.
+pub fn streamed(
+    graph: Graph,
+    offer: Box<dyn Offer>,
+    layers: u64,
+    rules: Vec<Rule>,
+) -> Result<arch::Built, Failure> {
+    let pins = pins(&graph, offer.as_ref(), layers, &[&rules])?;
+    let stream = Staged {
+        graph: graph.clone(),
+        offer,
+        rules,
+    };
+    Ok((graph, Weights::Streamed(Box::new(stream)), pins))
 }

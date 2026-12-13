@@ -9,8 +9,8 @@ use tessera_lower::{
 };
 
 use super::{
-    MAX_INJ, NORM_INJ_SMEM, NORM_THREADS, PORT, RocmTune, base, flag_bf16, flag_bytes, flag_form,
-    form_bf16, hc_source, match_hc_post_norm,
+    HcSlotsTune, MAX_INJ, NORM_INJ_SMEM, NORM_THREADS, PORT, RocmTune, base, flag_bf16, flag_bytes,
+    flag_form, form_bf16, hc_source, match_hc_post_norm, pick_norm_slots,
 };
 
 /// Minimum rows where 1 block/row beats parallel small-M kernels.
@@ -38,17 +38,17 @@ fn inject_entry(gated: bool, flags: u8, n_inj: usize) -> &'static str {
     emits = pni_emits,
     emits_at = pni_emits_at,
     needs = needs(if self.rocm { Backend::Rocm } else { Backend::Cuda }, NORM_INJ_SMEM, NORM_THREADS),
-    source = hc_source(self.tune, "HCP_NORM_INJ_WAVES", self.rocm_waves, inject_entry(self.gated, self.flags, self.n_inj)),
+    source = hc_source(self.tune, "HCP_NORM_INJ_WAVES", self.rocm_waves, inject_entry(self.gated, self.flags, self.n_inj), self.slots, NORM_THREADS, Some(self.flags)),
     launches = pni_launches,
     load = pni_load,
     load_key = load_key((
         self.rows, self.hc, self.hidden, self.n_inj, self.flags, self.inj_flags,
-        self.gated, self.s1.to_bits(), self.s2.to_bits(), (self.tune, self.rocm, self.rocm_waves),
+        self.gated, self.s1.to_bits(), self.s2.to_bits(), (self.tune, self.rocm, self.rocm_waves, self.slots),
     )),
     row_slice = (rows, 1, 33, 0b110_0111, 0, 0),
     stream_io = (
-        if (self.hidden & 7) == 0 && self.hidden <= 2560 { 0b010_0011 } else { 0 },
-        if (self.hidden & 7) == 0 && self.hidden <= 2560 { 4 } else { 0 },
+        if (self.hidden & 7) == 0 && self.hidden <= self.slots * 2560 { 0b010_0011 } else { 0 },
+        if (self.hidden & 7) == 0 && self.hidden <= self.slots * 2560 { 4 } else { 0 },
     ),
     pdl,
 )]
@@ -66,6 +66,7 @@ struct HcPostNormInject {
     tune: Option<base::Tune>,
     rocm: bool,
     rocm_waves: Option<usize>,
+    slots: usize,
 }
 
 fn pni_accepts(k: &HcPostNormInject, i: usize, f: &dyn Stored) -> bool {
@@ -230,6 +231,7 @@ fn check_pni_with(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, S
     } else {
         (Some(PORT.tune(&tree.knobs, &target)), None)
     };
+    let slots = pick_norm_slots(m.pm.hidden, rocm, HcSlotsTune::at(&tree.knobs, target));
     let kernel = HcPostNormInject {
         rows: m.pm.rows,
         hc: m.pm.hc,
@@ -244,6 +246,7 @@ fn check_pni_with(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, S
         tune,
         rocm,
         rocm_waves,
+        slots,
     };
     Some(Ok(vec![
         Draft::new(kernel, reads, m.pm.rows * n_inj)

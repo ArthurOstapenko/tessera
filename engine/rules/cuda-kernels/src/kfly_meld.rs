@@ -10,6 +10,7 @@ use tessera_lower::{
 
 const THREADS: usize = 128;
 const BLOCK_W: usize = 128;
+const TC_SMEM: usize = 16 * 136 * 2;
 const MAX_WIDTH: usize = (u32::MAX as usize) - THREADS;
 const MAX_GRID_X: usize = i32::MAX as usize;
 
@@ -17,13 +18,20 @@ kernel_file! {
     file = "kfly_meld.cu",
     rule = "cuda_kfly_meld",
     check = check_kfly_meld,
-    concrete { km_threads: KM_THREADS = 128; }
+    concrete {
+        km_threads: KM_THREADS = 128;
+        km_tc: KM_TC = 1, knob 0..=1;
+        km_tc_blocks: KM_TC_BLOCKS = 4, knob 1..=8;
+    }
 }
 
-const ENTRIES: [&str; 3] = [
+const ENTRIES: [&str; 6] = [
     "cuda_kfly_meld_linear",
     "cuda_kfly_meld_l3",
     "cuda_kfly_meld_l3_sign",
+    "cuda_kfly_meld_linear_tc",
+    "cuda_kfly_meld_l3_tc",
+    "cuda_kfly_meld_l3_sign_tc",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -34,8 +42,25 @@ enum Kind {
 }
 
 impl Kind {
-    fn grid_x(self, rows: usize, meld_w: usize) -> usize {
-        rows * (meld_w / (BLOCK_W << usize::from(self != Self::Linear)))
+    fn grid_x(self, rows: usize, meld_w: usize, tc: bool) -> usize {
+        let raw = rows * (meld_w / (BLOCK_W << usize::from(self != Self::Linear)));
+        if tc {
+            raw.div_ceil(if self == Self::Linear { 16 } else { 8 })
+        } else {
+            raw
+        }
+    }
+}
+
+fn km_needs(k: &KflyMeld) -> tessera_lower::Needs {
+    let smem = if k.tc {
+        TC_SMEM
+    } else {
+        BLOCK_W * (4 << usize::from(k.kind != Kind::Linear))
+    };
+    tessera_lower::Needs {
+        bf16_tile: k.tc,
+        ..needs(Backend::Cuda, smem, THREADS)
     }
 }
 
@@ -44,15 +69,15 @@ impl Kind {
     name = "cuda_kfly_meld",
     sizes = [self.rows, self.meld_w, self.total_w],
     work = self.rows * (self.meld_w * BLOCK_W + self.total_w),
-    guess = GUESS * 0.1,
+    guess = GUESS * if self.tc { 0.05 } else { 0.1 },
     order = Order::PerConfig,
     accepts = km_accepts,
     emits = km_emits,
-    needs = needs(Backend::Cuda, BLOCK_W * (4 << usize::from(self.kind != Kind::Linear)), THREADS),
-    source = PORT.source(self.tune, ENTRIES[self.kind as usize]),
+    needs = km_needs(self),
+    source = PORT.source(self.tune, ENTRIES[usize::from(self.tc) * 3 + self.kind as usize]),
     launches = km_launches,
     load = km_load,
-    load_key = load_key((self.kind, self.rows, self.meld_w, self.total_w, self.topk, self.experts, self.flags, self.tune)),
+    load_key = load_key((self.kind, self.rows, self.meld_w, self.total_w, self.topk, self.experts, self.flags, self.tc, self.tune)),
 )]
 struct KflyMeld {
     kind: Kind,
@@ -62,6 +87,7 @@ struct KflyMeld {
     topk: usize,
     experts: usize,
     flags: u8,
+    tc: bool,
     tune: base::Tune,
 }
 
@@ -94,7 +120,7 @@ fn km_launches(k: &KflyMeld, step: &Step) -> Vec<Launch> {
     args.push(Arg::count(usize::from(k.flags)));
     vec![Launch {
         args,
-        shape: Shape::grid((k.kind.grid_x(k.rows, k.meld_w), 1), THREADS),
+        shape: Shape::grid((k.kind.grid_x(k.rows, k.meld_w, k.tc), 1), THREADS),
     }]
 }
 
@@ -111,7 +137,7 @@ fn km_load(k: &KflyMeld, _: usize) -> Option<Load> {
         reads.push(flag_bytes(k.flags, 5, k.rows * k.meld_w));
     }
     Some(Load {
-        threads: k.kind.grid_x(k.rows, k.meld_w) * THREADS,
+        threads: k.kind.grid_x(k.rows, k.meld_w, k.tc) * THREADS,
         group: THREADS,
         trips: 1.0,
         reads,
@@ -293,7 +319,7 @@ fn check_kfly_meld(
         } else {
             match_inner(tree, at)?
         };
-    let gx = kind.grid_x(rows, meld_w);
+    let gx = kind.grid_x(rows, meld_w, false);
     let ok = total_w.is_multiple_of(4)
         && total_w <= MAX_WIDTH
         && (1..=MAX_GRID_X).contains(&gx)
@@ -310,7 +336,7 @@ fn check_kfly_meld(
             flags |= u8::from(bf(t)?) << bit;
         }
     }
-    let k = KflyMeld {
+    let base = KflyMeld {
         kind,
         rows,
         meld_w,
@@ -318,7 +344,15 @@ fn check_kfly_meld(
         topk,
         experts,
         flags,
+        tc: false,
         tune: port.tune(&tree.knobs, &plan_target(tree, rows)),
     };
-    Some(Ok(vec![Draft::new(k, reads, rows * total_w)]))
+    let mut drafts = Vec::with_capacity(2);
+    if base.tune.km_tc() != 0 && flag_bf16(flags, 0) {
+        drafts.push(
+            Draft::new(KflyMeld { tc: true, ..base }, reads.clone(), rows * total_w).choice(0),
+        );
+    }
+    drafts.push(Draft::new(base, reads, rows * total_w).choice(1));
+    Some(Ok(drafts))
 }

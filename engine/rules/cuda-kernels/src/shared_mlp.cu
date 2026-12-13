@@ -684,6 +684,9 @@ extern "C" __global__ __launch_bounds__(SMLP_THREADS, SMLP_DOWN_MIN_GROUPS) void
 #ifndef SMLP_SITU_M4_BLK
 #define SMLP_SITU_M4_BLK 4
 #endif
+#ifndef SMLP_SITU_B_M4_BLK
+#define SMLP_SITU_B_M4_BLK SMLP_SITU_M4_BLK
+#endif
 #ifndef SMLP_SITU_M8_BLK
 #define SMLP_SITU_M8_BLK 2
 #endif
@@ -707,7 +710,7 @@ SMLP_SITU_MX_DEF(smlp_situ_mxfp8_m8, false, 8u, SMLP_SITU_M8_BLK)
 
 SMLP_SITU_MX_DEF(smlp_situ_mxfp8_b_m1, true, 1u, SMLP_SITU_M1_BLK)
 SMLP_SITU_MX_DEF(smlp_situ_mxfp8_b_m2, true, 2u, SMLP_SITU_M1_BLK)
-SMLP_SITU_MX_DEF(smlp_situ_mxfp8_b_m4, true, 4u, SMLP_SITU_M4_BLK)
+SMLP_SITU_MX_DEF(smlp_situ_mxfp8_b_m4, true, 4u, SMLP_SITU_B_M4_BLK)
 SMLP_SITU_MX_DEF(smlp_situ_mxfp8_b_m8, true, 8u, SMLP_SITU_M8_BLK)
 
 #define SMLP_SITU_DEF(NAME, WTYPE, RUN, MCAP, BLK) \

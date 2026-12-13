@@ -2,7 +2,8 @@
 
 use crate::{MatmulSite, match_matmul_with};
 use tessera_device::epilogue::{
-    self, EPI_BIAS_ADD, EPI_GELU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD, has_bias2, has_other,
+    self, EPI_BIAS_ADD, EPI_BIAS_SILU, EPI_GELU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD, has_bias2,
+    has_other,
 };
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::Order;
@@ -31,14 +32,18 @@ tessera_device::device_module!(
 
 tessera_registry::knob_table! {
     kernel "cuda_mxfp8_decode" as DecodeTune;
-    evict, knob 0..=1, unset;
+    max_rows = MAX_M, knob 0..=4;
+    max_rows = 2, chip "sm_120";
+    evict, knob 0..=2, unset;
+    evict = 2, chip "sm_121";
     wide_warps = WIDE_WARPS, knob 1..=8;
-    narrow_max_n = 512, knob 0..=8192;
-    narrow_max_n = 768, chip "sm_121";
+    narrow_max_n = 512, knob 0..=u32::MAX as u64;
+    narrow_max_n = u32::MAX as usize, rows 2..=4, chip "sm_121";
     narrow_min_k = 2048, knob 256..=16384;
-    narrow8_max_n = 512, knob 0..=8192;
-    narrow8_max_n = 1536, chip "sm_121";
+    narrow8_max_n = 512, knob 0..=u32::MAX as u64;
+    narrow8_max_n = u32::MAX as usize, rows 2..=4, chip "sm_121";
     narrow8_min_k = 4096, knob 256..=16384;
+    narrow8_min_k = 6144, rows 3..=4, chip "sm_121";
     wide_m1_min_blocks, knob 1..=12, unset;
     wide_mn_min_blocks, knob 1..=7, unset;
     nar4_min_blocks, knob 1..=8, unset;
@@ -117,7 +122,7 @@ pub(crate) fn check_bounds(m: usize, n: usize, k: usize) -> Option<()> {
     ),
     load = dec_load,
     load_key = load_key((
-        (self.kind, self.dims, self.mode, self.bf16, self.gb10, self.early),
+        (self.kind, self.dims, self.mode, self.bf16, self.sm12x, self.early),
         (self.mid_bf16, self.form.name(), self.wide_warps, self.evict, self.min_blocks),
     )),
     unproven,
@@ -133,7 +138,7 @@ struct CudaMxfp8Decode {
     wide_warps: usize,
     evict: Option<u32>,
     min_blocks: Option<u32>,
-    gb10: bool,
+    sm12x: bool,
     early: bool,
 }
 
@@ -213,8 +218,8 @@ fn dec_load(k: &CudaMxfp8Decode, _: usize) -> Option<Load> {
         DecKind::Nar8 => (2, 4096.0),
     };
     let held = HELD[ki][(m - 1).min(3) * 2 + usize::from(!x_bf16)];
-    let gb10_m1 = k.gb10 && m == 1 && kk.is_multiple_of(1024);
-    let x_vl = [0.03125 * m as f64, [4.0, 2.0][usize::from(x_bf16)]][usize::from(gb10_m1)];
+    let sm12x_m1 = k.sm12x && m == 1 && kk >= 1024 && kk.is_multiple_of(512);
+    let x_vl = [0.03125 * m as f64, [4.0, 2.0][usize::from(x_bf16)]][usize::from(sm12x_m1)];
     let (tail, wpg) = (!kk.is_multiple_of(512), step_k / 512.0);
     let (vt, tt) = ((kk / 512) as f64 / wpg, if tail { 1.0 / wpg } else { 0.0 });
     let (trips, tail_r) = ((vt + tt).max(0.125), tt / (vt + tt).max(0.125));
@@ -225,7 +230,7 @@ fn dec_load(k: &CudaMxfp8Decode, _: usize) -> Option<Load> {
         int: 16.0 + 24.0 * tail_r,
         loads: tot / trips,
         width: (vt * vl * 16.0 + tt * tb) / tot,
-        fresh: [1.0, 0.9][usize::from(gb10_m1)],
+        fresh: [1.0, 0.9][usize::from(sm12x_m1)],
         shared: 1.0 - tail_r,
         held,
         e4m3: 16.0 * (1.0 - tail_r) + 8.0 * tail_r,
@@ -292,7 +297,7 @@ fn draft_mm(
     let (base, c) = (site.0, epilogue::code(epi.mode));
     let bad = matches!(
         c,
-        EPI_BIAS_ADD | EPI_GELU | EPI_GELU_TANH | EPI_ROW_SCALE_ADD
+        EPI_BIAS_ADD | EPI_BIAS_SILU | EPI_GELU | EPI_GELU_TANH | EPI_ROW_SCALE_ADD
     );
     if epi.y_mx8 || epi.o_mx8 || has_bias2(epi.mode) || bad {
         return None;
@@ -317,7 +322,7 @@ fn draft_mm(
         wide_warps,
         evict: tune.evict().map(|v| v as u32),
         min_blocks,
-        gb10: tree.chip.starts_with("sm_121"),
+        sm12x: tree.chip.starts_with("sm_120") || tree.chip.starts_with("sm_121"),
         early: tree.weighed(base.w_t),
     };
     let reads = [base.x_t, base.w_t].into_iter().chain(epi.other);
@@ -334,6 +339,7 @@ fn propose_mode<const NARROW: bool>(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (tune, has) = (DecodeTune::at(&tree.knobs, t), |nm| {
         tree.knobs.at("cuda_mxfp8_decode", nm, &t).is_some()
     });
+    (m <= tune.max_rows()).then_some(())?;
     let max_n = tune.narrow_max_n();
     let n8 =
         [tune.narrow8_max_n(), max_n][usize::from(has("narrow_max_n") && !has("narrow8_max_n"))];

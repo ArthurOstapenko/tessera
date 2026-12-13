@@ -145,7 +145,7 @@ pub(crate) fn write_manifest(dir: &Path, name: &str, json: &str) {
     std::fs::write(path, json).unwrap();
 }
 
-/// Synthetic multi-format release with `bit225` and `qh225` manifests.
+/// Synthetic multi-format release with `bit225` and `ov225` manifests.
 pub(crate) fn make_overlay_release(dir: &Path) {
     let fp8 = ramp(2 * 128, 7);
     let side = halves(&[0.5; 128]);
@@ -226,14 +226,14 @@ pub(crate) fn make_overlay_release(dir: &Path) {
     );
     let base_json = r#"{"format":"exlr8-v4-manifest","name":"bit225","dense":{"0":{"q":3}}}"#;
     write_manifest(dir, "bit225", base_json);
-    let qh_json = r#"{"format":"exlr8-v4-manifest","name":"qh225","set_id":"s1","requires":{"trellis":["k3 pmcgx"]},"dense":{"0":{"q":3}}}"#;
+    let ov_json = r#"{"format":"exlr8-v4-manifest","name":"ov225","set_id":"s1","requires":{"trellis":["k3 pmcgx"]},"dense":{"0":{"q":3}}}"#;
     write_overlay(
         dir,
-        "qh225",
+        "ov225",
         &[
             ("format", "exlr8-v4-manifest"),
-            ("manifest", qh_json),
-            ("name", "qh225"),
+            ("manifest", ov_json),
+            ("name", "ov225"),
             ("set_id", "s1"),
             ("slices", "{}"),
         ],

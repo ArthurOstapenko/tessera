@@ -4,20 +4,69 @@ use crate::{io_match, match_kda};
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
+use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, ByBackend, Draft, Extent, GUESS, Keeping, Kernel, KernelRef, Launch, Shape, Source, Step,
-    T, Tree,
+    Arg, ByBackend, Draft, Extent, GUESS, Keeping, Kernel, KernelRef, Launch, Needs, Shape, Source,
+    Step, T, Tree,
 };
 
-const TKDA_THREADS: usize = 32;
-const TKDA_SMEM: usize = 22_528;
+tessera_lower::knob_table! {
+    kernel "cuda_tree_kda" as TreeKdaTune;
+    v_tile = 8, knob 8..=32;
+    v_tile = 32, chip "sm_121";
+    cow_slots = 5, knob 2..=5;
+    cow_slots = 2, chip "sm_121";
+    min_blocks = 4, knob 1..=8;
+    min_blocks = 2, chip "sm_121";
+}
 
 tessera_device::device_module!(kda_text = Cuda("tree_kda.cu", include_str!("tree_kda.cu"), &[]));
 
-fn kda_source() -> Source {
+fn norm_v_tile(v: usize, width: usize) -> usize {
+    let v = if v >= 32 {
+        32
+    } else if v >= 16 {
+        16
+    } else {
+        8
+    };
+    if width < 16 {
+        8
+    } else if width < 32 && v > 16 {
+        16
+    } else {
+        v
+    }
+}
+
+fn kda_smem(v_tile: usize, cow_slots: usize) -> usize {
+    let threads = 4 * v_tile;
+    let cow = cow_slots * 32 * threads * 4;
+    let qkg = 3 * 4 * 32 * 4;
+    let red = 2 * 4 * v_tile * 4;
+    let meta = 2 * 4 + 7 * 32;
+    (cow + qkg + red + meta).next_multiple_of(16)
+}
+
+fn kda_source(v_tile: usize, cow_slots: usize, min_blocks: usize) -> Source {
+    let text = tessera_device::cuda_prefixed(
+        kda_text(),
+        [
+            ("TKDA_V_TILE", v_tile),
+            ("TKDA_MAX_SLOTS", cow_slots),
+            ("TKDA_MIN_BLOCKS", min_blocks),
+        ],
+    );
     Source::Fixed {
-        text: ByBackend::from_fn(|_| kda_text()),
+        text: ByBackend::from_fn(move |_| text),
         entry: "tessera_tree_kda_rows",
+    }
+}
+
+fn kda_needs(k: &CudaTreeKda) -> Needs {
+    Needs {
+        dynamic_shared: kda_smem(k.v_tile, k.cow_slots),
+        ..needs(Backend::Cuda, 0, 4 * k.v_tile)
     }
 }
 
@@ -30,8 +79,8 @@ fn kda_source() -> Source {
     order = if self.fast_math { Order::PerConfig } else { Order::Fixed },
     accepts = kda_accepts,
     emits = kda_emits,
-    needs = needs(Backend::Cuda, TKDA_SMEM, TKDA_THREADS),
-    source = kda_source(),
+    needs = kda_needs(self),
+    source = kda_source(self.v_tile, self.cow_slots, self.min_blocks),
     launches = kda_launches,
     commit = kda_commit,
     no_spare,
@@ -48,6 +97,9 @@ struct CudaTreeKda {
     fast_math: bool,
     keeping: Keeping,
     bf16_mask: u32,
+    v_tile: usize,
+    cow_slots: usize,
+    min_blocks: usize,
 }
 
 impl CudaTreeKda {
@@ -102,14 +154,24 @@ fn kda_launches(k: &CudaTreeKda, step: &Step) -> Vec<Launch> {
         args,
         shape: Shape::Grid {
             across: (k.seqs * k.heads).max(1),
-            down: k.width.div_ceil(8).clamp(1, 65_535),
-            threads: TKDA_THREADS,
+            down: k.width.div_ceil(k.v_tile).clamp(1, 65_535),
+            threads: 4 * k.v_tile,
         },
     }]
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let sp = match_kda(tree, at, false)?;
+    let tune = TreeKdaTune::at(
+        &tree.knobs,
+        Target {
+            rows: sp.rows.most() as u64,
+            chip: &tree.chip,
+        },
+    );
+    let v_tile = norm_v_tile(tune.v_tile(), sp.width);
+    let cow_slots = tune.cow_slots().clamp(2, 5);
+    let min_blocks = tune.min_blocks().clamp(1, 8);
     let kernel = CudaTreeKda {
         scale: sp.scale,
         seqs: sp.seqs,
@@ -122,6 +184,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         fast_math: sp.fast_math,
         keeping: sp.keeping,
         bf16_mask: sp.bf16_mask,
+        v_tile,
+        cow_slots,
+        min_blocks,
     };
     Some(vec![Draft::new(kernel, sp.reads, kernel.out())])
 }

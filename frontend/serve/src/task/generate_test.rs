@@ -7,6 +7,7 @@ use super::{Pick, pick};
 use crate::ranks::Ranks;
 use crate::ranks_test::pair;
 use crate::start::{Options, flags};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tessera_engine::form::{BF16_FORM, F32_FORM};
 use tessera_engine::progress::{Event, Open, Progress, Report, State};
@@ -15,7 +16,6 @@ use tessera_engine::{Backend, Compute, DType, Dtype, Engine, Pick as DevicePick,
 use tessera_engine::{Norm, Settings, Site, mla};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::shared::Swiglu;
-
 /// Owned flags parse, and the most given flags pick.
 #[test]
 fn flags_pick_entries() {
@@ -45,8 +45,10 @@ fn flags_pick_entries() {
     for bad in ["bogus", "int4"] {
         assert!(o.flag("--head-dtype", bad.into()).is_none());
     }
-    let _ = ["ec_mxfp8", "int4_g32"].map(|d| o.flag("--head-dtype", d.into()).unwrap());
+    let _ = ["native", "ec_mxfp8", "int4_g32"].map(|d| o.flag("--head-dtype", d.into()).unwrap());
     assert_eq!(o.head_dtype.as_deref(), Some("int4_g32"));
+    o.flag("--head-dtype", "native".into()).unwrap();
+    assert_eq!(o.head_dtype.as_deref(), Some("native"));
     let base = Pins::all(BF16_FORM).pin("*.down", BF16_FORM);
     let pinned = |pins| {
         Some(Recipe {
@@ -87,10 +89,7 @@ fn flags_pick_entries() {
     }
     assert!(asp(false, Some((128, 8))) && !asp(true, Some((128, 8))) && !asp(false, Some((8, 8))));
     assert!(ad(1, false, None, true) && !ad(1, true, None, true));
-    let (model, d) = (
-        std::path::Path::new("/models/qwen"),
-        std::path::Path::new("/d"),
-    );
+    let (model, d) = (Path::new("/models/qwen"), Path::new("/d"));
     assert_eq!(super::draft::draft_path(Some("auto"), model), model);
     assert_eq!(super::draft::draft_path(Some("/d"), model), d);
     let mut page = Options::default();
@@ -99,7 +98,6 @@ fn flags_pick_entries() {
     let pr = lowering(&page, None);
     assert_eq!((pr.kept.name(), pr.kept_rows), ("paged", Some(1024)));
 }
-
 #[test]
 fn dtypes_fold() {
     let mut lower = Recipe::default();
@@ -160,15 +158,48 @@ fn dtypes_fold() {
     assert!(!set(&mut opts, "--shape", "p2p_sum:lanes=64"));
     let sh = lowering(&opts, None).shape;
     assert_eq!(sh.get("p2p_sum", "threads"), Some(256));
+    assert!(!set(&mut opts, "--draft-shape", "spec:suffix_max=8"));
+    assert!(set(&mut opts, "--draft-shape", "p2p_sum:threads=128"));
+    assert_eq!(opts.draft_knobs().get("p2p_sum", "threads"), Some(128));
+    let mut dl = Recipe::default();
+    dl.shape.set("p2p_sum:threads", 64).unwrap();
+    opts.draft_lower = Some(dl.clone());
+    assert_eq!(opts.draft_knobs().get("p2p_sum", "threads"), Some(128));
+    assert!(opts.draft_dtypes().is_empty());
+    opts.draft_shapes = Default::default();
+    let dr = draft_recipe(&opts, Pins::default(), dl.clone());
+    assert_eq!(dr.shape.get("p2p_sum", "threads"), Some(64));
+    assert!(dr.dtype.is_empty());
+    // Explicit `[draft.lower].pins` still honors CLI `--kv-dtype`.
+    let mut dl_pins = dl;
+    dl_pins.pins.weights = tessera_engine::form::named("fp8").unwrap();
+    opts.flag("--kv-dtype", "int4".into()).unwrap();
+    assert_eq!(
+        draft_recipe(&opts, Pins::default(), dl_pins)
+            .pins
+            .kept
+            .name(),
+        "fp8"
+    );
+    let dl_f32 = Recipe {
+        pins: Pins::all(F32_FORM).kept(BF16_FORM),
+        ..Recipe::default()
+    };
+    opts.flag("--kv-dtype", "f32".into()).unwrap();
+    assert_eq!(
+        draft_recipe(&opts, Pins::all(BF16_FORM), dl_f32)
+            .pins
+            .kept
+            .name(),
+        "f32"
+    );
 }
-
 fn with_backend(backend: DevicePick) -> Settings {
     Settings {
         backend,
         ..Settings::default()
     }
 }
-
 #[test]
 fn deep_warm_fails_offline() {
     let mut cfg = mla::Config::glm53_small();
@@ -214,7 +245,6 @@ fn deep_warm_fails_offline() {
         ]
     );
     assert_eq!(*warm.lock().unwrap(), (2, 2));
-
     // Shallow warm passes while deep warm fails offline checks.
     let _session = tessera_engine::check::start("sm_121").unwrap();
     let cuda = with_backend(DevicePick::Gpu(Backend::Cuda));
@@ -227,76 +257,10 @@ fn deep_warm_fails_offline() {
         "{err}"
     );
 }
-
-#[test]
-fn host_tier_ratio() {
-    let mut cfg = mla::Config::glm53_small();
-    (cfg.stack.layers, cfg.dense_layers) = (8, 1);
-    (cfg.stack.max_seqs, cfg.stack.max_context) = (4, 4096);
-    cfg.index.as_mut().unwrap().every = 4;
-    let g = mla::stepper::<mla::RotatedMoe>(&cfg);
-    let (kv_w, idx_w) = tessera_engine::kept_row_widths(&g);
-    let want_kv = 8 * (cfg.latent + cfg.rope) as usize;
-    let want_idx = (g.kept.len() - 8) * cfg.index.as_ref().unwrap().dim as usize;
-    assert_eq!((kv_w, idx_w), (want_kv, want_idx));
-
-    let _session = tessera_engine::check::start("sm_120").unwrap();
-    let cuda = with_backend(DevicePick::Gpu(Backend::Cuda));
-    let opts = Options {
-        slots: 4,
-        max_model_len: 262_144,
-        kv_cache_tokens: Some(262_144),
-        ..Options::default()
-    };
-    let mut recipe = Recipe::default();
-    super::generate::apply_host_tier(&opts, &cuda, &g, &mut recipe, false);
-    let (kv_vram, cap) = recipe.index_rows.expect("host tier split set");
-    assert_eq!(cap, 1_048_576);
-    assert_eq!(kv_vram, (262_144 * (kv_w + idx_w) - cap * idx_w) / kv_w);
-    assert!(kv_vram >= 131_072, "got kv_vram={kv_vram}");
-
-    // Explicit large RAM scales past 2.5x within VRAM budget.
-    let fp8 = tessera_engine::form::named("fp8").unwrap();
-    let big = Options {
-        slots: 32,
-        kv_stores: vec!["ram:,size=500G".into()],
-        max_batch_rows: Some(2048),
-        ..opts
-    };
-    let mut r_big = Recipe::default();
-    r_big.pins = r_big.pins.kept(fp8);
-    super::generate::apply_host_tier(&big, &cuda, &g, &mut r_big, false);
-    let (kv_b, cap_b) = r_big.index_rows.expect("explicit ram split");
-    assert_eq!(cap_b, (262_144 * (kv_w + idx_w) - 16_384 * kv_w) / idx_w);
-    assert_eq!(kv_b, 16_384);
-    assert!(kv_b * kv_w + cap_b * idx_w <= 262_144 * (kv_w + idx_w));
-
-    // Smaller explicit RAM caps index rows within the budget.
-    let small_mb = (500_000 * kv_w).div_ceil(1 << 20);
-    let small = Options {
-        kv_stores: vec![format!("ram:,size={small_mb}M")],
-        ..big
-    };
-    let mut r_small = Recipe::default();
-    r_small.pins = r_small.pins.kept(fp8);
-    super::generate::apply_host_tier(&small, &cuda, &g, &mut r_small, false);
-    let (kv_s, cap_s) = r_small.index_rows.expect("small ram split");
-    assert!(cap_s < cap_b && cap_s >= 262_144 && kv_s > kv_b);
-
-    // Stateful (sliding-ring) graphs skip host-tier VRAM shrinking.
-    let mut hcfg = tessera_models::hy4::Config::hy4_small_sparse();
-    (hcfg.stack.max_seqs, hcfg.stack.max_context) = (4, 4096);
-    let hg = tessera_models::hy4::stepper::<tessera_models::hy4::PlainLatent>(&hcfg);
-    let mut r_hy4 = Recipe::default();
-    super::generate::apply_host_tier(&small, &cuda, &hg, &mut r_hy4, false);
-    assert!(tessera_engine::graph_stateful(&hg) && r_hy4.index_rows.is_none());
-}
-
 /// Reopens as `Source::reload` does, over a faux model.
 fn reloaded(o: &Options, now: &Recipe) -> (Opened, Recipe, Option<String>) {
     reopen(now, Recipe::default(), |r: &Recipe| opened(o, r)).unwrap()
 }
-
 /// Opens a faux model under `r`, as `Source::engine_as` does.
 fn opened(o: &Options, r: &Recipe) -> Result<Opened, String> {
     let settings = host_settings();
@@ -308,7 +272,6 @@ fn opened(o: &Options, r: &Recipe) -> Result<Opened, String> {
     let kv_on = kv_ready(o, &settings, &mut engine, &Progress::default())?;
     Ok((engine, kv_on))
 }
-
 #[test]
 fn kv_rolls_back() {
     let [lead, other] = pair();
@@ -338,7 +301,6 @@ fn kv_rolls_back() {
     let (kv_on, paged, failed) = follower.join().unwrap();
     assert!(kv_on && paged && failed.contains("kv store"), "{failed}");
 }
-
 #[test]
 fn kv_kinds_differ() {
     let [lead, other] = pair();
@@ -358,7 +320,6 @@ fn kv_kinds_differ() {
         assert!(failed.contains("ranks differ, kinds [0, 2]"), "{failed}");
     }
 }
-
 /// Options for `ranks`, with `kv_stores`.
 fn ranked(ranks: Ranks, kv_stores: Vec<String>) -> Options {
     Options {

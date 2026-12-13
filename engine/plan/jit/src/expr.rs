@@ -639,10 +639,15 @@ impl Lowerer<'_, '_> {
                             None,
                         );
                     }
-                    Read::Fp8 => {
+                    Read::F16 | Read::Fp8 => {
+                        let st = if form.read() == Read::F16 {
+                            "st_f16"
+                        } else {
+                            "st_fp8"
+                        };
                         for (k, part) in v.into_iter().enumerate() {
                             let pos = self.b.ins().iadd_imm_u(at, k as i64);
-                            self.call("st_fp8", &[ptr, len, pos, part]);
+                            self.call(st, &[ptr, len, pos, part]);
                         }
                     }
                     other => return Err(format!("cannot store4 into {other:?}")),
@@ -921,6 +926,12 @@ impl Lowerer<'_, '_> {
                 let lo = self.b.ins().ushr_imm_u(lo, 16);
                 Val::S(self.b.ins().bor(hi, lo))
             }
+            Intrinsic::NearDots => self.emit_near_dots(args, t)?,
+            Intrinsic::DwConv => self.emit_dw_conv(args, t)?,
+            Intrinsic::SoftmaxRows => self.emit_softmax_rows(args, t)?,
+            Intrinsic::BatchedDots => self.emit_batched_dots(args, t)?,
+            Intrinsic::CopyJoin => self.emit_copy_join(args, t)?,
+            Intrinsic::CopyStrided => self.emit_copy_strided(args, t)?,
             Intrinsic::F16 | Intrinsic::E4M3 | Intrinsic::E2M1 => {
                 let v = self.u32s(args, t)?;
                 let f = match i {

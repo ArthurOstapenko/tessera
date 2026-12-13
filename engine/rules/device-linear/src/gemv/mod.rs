@@ -10,10 +10,13 @@ use tessera_lower::{Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step
 
 tessera_registry::knob_table! {
     kernel "fast_gemv_bf16" as Bf16Tune;
-    narrow_max_n = 64, knob 1..=1024;
+    narrow_max_n = 64, knob 1..=u32::MAX as u64;
     narrow_min_k = 1024, knob 256..=131072;
     warps, knob 1..=32, unset;
     min_blocks, knob 1..=16, unset;
+    min_blocks = 4, chip "sm_120";
+    evict, knob 0..=1, unset;
+    narrow_max_n = u32::MAX as usize, chip "sm_121";
 }
 
 tessera_registry::knob_table! {
@@ -24,6 +27,7 @@ tessera_registry::knob_table! {
     narrow_warps = 4, knob 1..=16;
     prefetch, knob 0..=1, unset;
     load_hint, knob 0..=2, unset;
+    load_hint = 1, chip "sm_121";
     unroll, knob 1..=8, unset;
 }
 
@@ -115,6 +119,9 @@ fn rocm_trip(float: f64, int: f64, shared: f64, e4m3: f64) -> Ops {
 }
 
 macro_rules! warp_entries {
+    ($base:literal) => {
+        warp_entries!($base; 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
+    };
     ($base:literal; $($w:literal),+) => {[
         $([
             concat!($base, "_w", $w, "_f32_f32"),
@@ -125,20 +132,9 @@ macro_rules! warp_entries {
     ]};
 }
 
-const MXFP8_ENTRIES: [[&str; 4]; 16] = warp_entries!(
-    "tessera_gemv_mxfp8";
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
-);
-
-const INT4_ENTRIES: [[&str; 4]; 16] = warp_entries!(
-    "tessera_gemv_int4";
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
-);
-
-const INT4_K256_ENTRIES: [[&str; 4]; 16] = warp_entries!(
-    "tessera_gemv_int4_k256";
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
-);
+const MXFP8_ENTRIES: [[&str; 4]; 16] = warp_entries!("tessera_gemv_mxfp8");
+const INT4_ENTRIES: [[&str; 4]; 16] = warp_entries!("tessera_gemv_int4");
+const INT4_K256_ENTRIES: [[&str; 4]; 16] = warp_entries!("tessera_gemv_int4_k256");
 
 fn warped_entry(
     base: &'static str,
@@ -173,14 +169,20 @@ fn spec(k: &FastGemv) -> Spec {
             } else {
                 ("tessera_gemv_bf16", 0, n.div_ceil(warps))
             };
-            (entry, "fast_gemv_bf16", smem, groups, trip(8, 8, 3, 48))
+            (
+                entry,
+                "fast_gemv_bf16",
+                smem,
+                groups,
+                trip(8, 8, 3, if x_bf16 { 32 } else { 48 }),
+            )
         }
         (false, F32 | F32Narrow) => (
             "tessera_gemv_f32_narrow",
             "fast_gemv_f32",
             warps * 4,
             n,
-            trip(4, 4, 2, 32),
+            trip(4, 4, 2, if x_bf16 { 24 } else { 32 }),
         ),
         (false, Mxfp8) => (
             warped_entry("tessera_gemv_mxfp8", &MXFP8_ENTRIES, warps, x_bf16, y_bf16),
@@ -284,11 +286,7 @@ fn blk_def(kind: GemvKind) -> &'static str {
     order = Order::PerConfig,
     source = gemv_source(self),
     launches = gemv_launches,
-    shape = Shape::Grid {
-        across: self.spec().groups,
-        down: 1,
-        threads: self.warps * 32,
-    },
+    shape = Shape::grid((self.spec().groups, 1), self.warps * 32),
     load = gemv_load,
     load_key = tessera_lower::load_key((
         self.n, self.k, self.mode, self.a.to_bits(), self.b.to_bits(),
@@ -340,11 +338,14 @@ fn gemv_accepts(k: &FastGemv, input: usize, form: &dyn Stored) -> bool {
 
 fn gemv_needs(k: &FastGemv) -> Needs {
     let smem = k.spec().smem + usize::from(k.rms_eps.is_some()) * k.warps * 4;
-    needs(
-        if k.rocm { Backend::Rocm } else { Backend::Cuda },
-        smem,
-        k.warps * 32,
-    )
+    Needs {
+        bf16_tile: !k.rocm,
+        ..needs(
+            if k.rocm { Backend::Rocm } else { Backend::Cuda },
+            smem,
+            k.warps * 32,
+        )
+    }
 }
 
 fn gemv_source(k: &FastGemv) -> Source {
@@ -369,7 +370,8 @@ fn gemv_source(k: &FastGemv) -> Source {
     for (name, val) in [
         (blk_def(k.kind), k.min_blocks),
         ("GEMV_MXFP8_PREFETCH", k.prefetch),
-        ("GEMV_MXFP8_LOAD", k.load_hint),
+        ("GEMV_MXFP8_LOAD", k.load_hint.filter(|_| !k.kind.is_bf16())),
+        ("GEMV_BF16_EVICT", k.load_hint.filter(|_| k.kind.is_bf16())),
         ("GEMV_MXFP8_UNROLL", k.unroll),
         (
             "GEMV_INT4_K256",
@@ -458,11 +460,14 @@ fn cuda_kind(tree: &Tree, mat: T, n: usize, k: usize) -> Option<Result<GemvPick,
     let (raw_x, w) = (node.args[0], node.args[1]);
     let bf16_tune = Bf16Tune::at(&tree.knobs, crate::plan_target(tree, 1));
     let narrow_max_n = bf16_tune.narrow_max_n();
-    let (x, rms_eps) = if tree.node(w).form.name() == "f32"
-        && k.is_multiple_of(4)
-        && n <= narrow_max_n
-        && k >= 256
-    {
+    let narrow_min_k = bf16_tune.narrow_min_k();
+    let rms_max_n = narrow_max_n.min(64);
+    let can_rms = match tree.node(w).form.name() {
+        "f32" => k.is_multiple_of(4) && n <= rms_max_n && k >= 256,
+        "bf16" => k.is_multiple_of(8) && n <= rms_max_n && k >= narrow_min_k,
+        _ => false,
+    };
+    let (x, rms_eps) = if can_rms {
         peel_rms(tree, raw_x, k).map_or((raw_x, None), |(xi, eps)| (xi, Some(eps)))
     } else {
         (raw_x, None)
@@ -477,17 +482,14 @@ fn cuda_kind(tree: &Tree, mat: T, n: usize, k: usize) -> Option<Result<GemvPick,
         return Some(Err("weight is not a direct leaf".into()));
     }
     let x_name = tree.node(x).form.name();
-    let x_bf16 = match x_name {
-        "f32" => false,
-        "bf16" => true,
-        _ => return Some(Err(format!("input form {x_name} (requires f32 or bf16)"))),
+    let Some(x_bf16) = tessera_device::form_bf16(tree.node(x).form) else {
+        return Some(Err(format!("input form {x_name} (requires f32 or bf16)")));
     };
-    let narrow_min_k = bf16_tune.narrow_min_k();
     let kind = match tree.node(w).form.name() {
         "bf16" if k.is_multiple_of(8) && n <= narrow_max_n && k >= narrow_min_k => {
             GemvKind::Bf16Narrow
         }
-        "bf16" if k.is_multiple_of(256) => GemvKind::Bf16,
+        "bf16" if k.is_multiple_of(128) => GemvKind::Bf16,
         // A part trip leaves warp lanes idle: lanes is faster.
         "bf16" if k.is_multiple_of(8) => return None,
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 8 for bf16"))),
@@ -500,7 +502,7 @@ fn cuda_kind(tree: &Tree, mat: T, n: usize, k: usize) -> Option<Result<GemvPick,
             return Some(Err(format!("k={k} is not a multiple of 256 for int4_g32")));
         }
         "int4_g32" => return Some(Err(format!("n={n} is not even for int4_g32"))),
-        "f32" if k.is_multiple_of(4) && n <= narrow_max_n && k >= 256 => GemvKind::F32Narrow,
+        "f32" if k.is_multiple_of(4) && n <= rms_max_n && k >= 256 => GemvKind::F32Narrow,
         "f32" if n <= 128 => return None,
         other => {
             return Some(Err(format!(
@@ -579,7 +581,7 @@ fn check_gemv(
     let [n, k] = tree.node(w).shape[..] else {
         return None;
     };
-    if tree.elements(x) != k || n == 0 {
+    if tree.elements(x) != k || n == 0 || u32::try_from(n).is_err() || u32::try_from(k).is_err() {
         return None;
     }
     if let Some(o) = other
@@ -635,6 +637,7 @@ fn check_gemv(
             Some(w) if bf16 => (w, true),
             _ => (WARPS, false),
         };
+        load_hint = u(t.evict()).filter(|_| bf16);
         (w, custom, u(t.min_blocks()))
     };
     let max_groups = if rocm {
@@ -700,16 +703,18 @@ fn propose_with<const ROCM: bool>(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 /// Shared epilogues, `tanh`, and gated `sigmoid` or `tanh`.
 pub fn gemv_epi(tree: &Tree, at: T) -> Option<GemvSite> {
+    let f32_at = |t| tree.node(t).form.name() == "f32";
     let node = tree.node(at);
     if node.term == Term::Stage(Stage::Mul)
         && let Some(&b) = node.args.get(1)
     {
-        let a = node.args[0];
-        for (cand, other) in [(a, b), (b, a)] {
-            if cand == other || tree.root(cand) || tree.node(other).form.name() != "f32" {
-                continue;
-            }
-            if tree.node(other).shape != node.shape {
+        for (cand, other) in [(node.args[0], b), (b, node.args[0])] {
+            if cand == other
+                || tree.root(cand)
+                || !f32_at(cand)
+                || !f32_at(other)
+                || tree.node(other).shape != node.shape
+            {
                 continue;
             }
             let cnode = tree.node(cand);
@@ -720,18 +725,29 @@ pub fn gemv_epi(tree: &Tree, at: T) -> Option<GemvSite> {
                 _ => continue,
             };
             let mat = cnode.args[0];
-            if mat != other && !tree.root(mat) && tree.node(mat).term == Term::Op(Op::Matmul) {
+            if mat != other
+                && !tree.root(mat)
+                && tree.node(mat).term == Term::Op(Op::Matmul)
+                && f32_at(mat)
+            {
                 return Some((mat, mode, 1.0, 1.0, Some(other)));
             }
         }
     }
     if node.term == Term::Stage(Stage::Act(Act::Tanh)) {
         let mat = node.args[0];
-        if !tree.root(mat) {
+        if !tree.root(mat) && f32_at(mat) {
             return Some((mat, 3, 1.0, 1.0, None));
         }
     }
     let (mat, mode, a, b) = gemv_epilogue(tree, at)?;
+    let mut cur = at;
+    while cur != mat {
+        cur = tree.node(cur).args[0];
+        if !f32_at(cur) {
+            return None;
+        }
+    }
     Some((mat, mode, a, b, None))
 }
 

@@ -2,10 +2,14 @@
 
 mod common;
 
+use tessera_rule_cases::testing::{
+    cuda::cuda_runner, cuda::ref_out, cuda::step_entry, cuda::step_text, names,
+};
+
 use tessera_cuda_linear as _;
 
-use common::{assert_close, cuda_asked, gpu_out, names, rand_tensor, ref_out, step_entry};
-use common::{cuda_runner, step_text, with_knobs};
+use common::with_knobs;
+use common::{assert_close, cuda_asked, gpu_out, rand_tensor};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, PathSeg, TensorType};
@@ -304,11 +308,17 @@ fn hc_up_mxfp8_parity() {
         (1, 4, 256, 320, Compute::Exact, false),
         (1, 4, 256, 320, Compute::Bf16, true),
         (3, 4, 256, 320, Compute::Bf16, true),
+        (2, 3, 64, 96, Compute::Exact, false),
+        (3, 4, 256, 256, Compute::Bf16, true),
         (4, 4, 48, 96, Compute::Exact, false),
+        (4, 4, 2048, 256, Compute::Bf16, true),
         (8, 4, 64, 160, Compute::Bf16, false),
         (12, 4, 48, 320, Compute::Bf16, true),
+        (16, 4, 2048, 256, Compute::Bf16, true),
         (17, 4, 48, 320, Compute::Bf16, true),
+        (32, 4, 64, 288, Compute::Bf16, false),
         (64, 4, 64, 320, Compute::Bf16, true),
+        (64, 4, 2048, 256, Compute::Bf16, true),
         (65, 4, 64, 320, Compute::Bf16, true),
         (129, 4, 64, 320, Compute::Bf16, true),
         (129, 4, 16, 384, Compute::Bf16, false),
@@ -365,7 +375,7 @@ fn check_hc4_tc_rounding(settings: &Settings) {
     };
 
     let ref_m1 = run_rows(1);
-    for m in [17usize, 65] {
+    for m in [7usize, 16, 17, 32, 48, 64, 65] {
         let got = run_rows(m);
         for row in 0..m {
             let slice = &got[row * h as usize..(row + 1) * h as usize];
@@ -424,13 +434,13 @@ fn mxfp8_k32_knobs_scope() {
     let tuned = with_knobs(
         base.clone(),
         "mxfp8_k32",
-        &["str_min=4", "m16_min=6", "tc_min=1"],
+        &["str_min=4", "m16_min=6", "tc_min=1", "n16_min=6"],
     );
     for g in [&g_hc, &g_mm] {
         let (s0, s1) = (step(g, 1, &base), step(g, 1, &tuned));
-        for (s, vals) in [(&s0, [8, 2, 2]), (&s1, [4, 6, 1])] {
+        for (s, vals) in [(&s0, [8, 2, 2, 5]), (&s1, [4, 6, 1, 6])] {
             let txt = step_text(s);
-            for (k, v) in ["MK_STR_MIN", "MK_M16_MIN", "MK_TC_MIN"]
+            for (k, v) in ["MK_STR_MIN", "MK_M16_MIN", "MK_TC_MIN", "MK_N16_MIN"]
                 .into_iter()
                 .zip(vals)
             {
@@ -440,17 +450,37 @@ fn mxfp8_k32_knobs_scope() {
         assert_ne!(s0.kernel.load_key(), s1.kernel.load_key());
     }
 
-    let dev_lo = with_knobs(base.clone(), "mxfp8_k32", &["m128_min_rows=33"]);
-    let dev_hi = with_knobs(base.clone(), "mxfp8_k32", &["m128_min_rows=128"]);
-    for (g, e64, e128) in [
-        (&g_hc, "mk_hc4_tc", "mk_hc4_128_tc"),
-        (&g_mm, "mk_mm_tc", "mk_mm128_tc"),
+    assert_eq!(
+        [16u64, 32, 64].map(|r| step_entry(&step(&g_hc, r, &base))),
+        ["mk_hc4_m16_tc", "mk_hc4_m32_tc", "mk_hc4_tc"]
+    );
+    let dev_no_n16 = with_knobs(base.clone(), "mxfp8_k32", &["hc4_n16_max_m=0"]);
+    assert_eq!(
+        [16u64, 32, 64].map(|r| step_entry(&step(&g_hc, r, &dev_no_n16))),
+        ["mk_hc4_tc", "mk_hc4_tc", "mk_hc4_tc"]
+    );
+    let dev_n16_64 = with_knobs(base.clone(), "mxfp8_k32", &["hc4_n16_max_m=64"]);
+    assert_eq!(step_entry(&step(&g_hc, 64, &dev_n16_64)), "mk_hc4_m64_tc");
+
+    let g_mm_wide = mm_graph(6144, 320);
+    assert_eq!(
+        [8u64, 24, 65].map(|r| step_entry(&step(&g_mm_wide, r, &base))),
+        ["mk_mm_m16", "mk_mm_tc", "mk_mm128_tc"]
+    );
+    assert_eq!(step_entry(&step(&g_mm, 65, &base)), "mk_mm_tc");
+
+    let base_mm128 = with_knobs(base.clone(), "mxfp8_k32", &["mm_128_min_ctas=0"]);
+    let dev_lo = with_knobs(base_mm128.clone(), "mxfp8_k32", &["m128_min_rows=33"]);
+    let dev_hi = with_knobs(base_mm128.clone(), "mxfp8_k32", &["m128_min_rows=128"]);
+    for (g, e64, e65_hi, e128) in [
+        (&g_hc, "mk_hc4_tc", "mk_hc4_tc", "mk_hc4_128_tc"),
+        (&g_mm, "mk_mm_tc", "mk_mm_tc", "mk_mm128_tc"),
     ] {
-        let (s64, s65) = (step(g, 64, &base), step(g, 65, &base));
+        let (s64, s65) = (step(g, 64, &base_mm128), step(g, 65, &base_mm128));
         let (s64_lo, s65_hi) = (step(g, 64, &dev_lo), step(g, 65, &dev_hi));
         assert_eq!(
             [&s64, &s65, &s64_lo, &s65_hi].map(step_entry),
-            [e64, e128, e128, e64]
+            [e64, e128, e128, e65_hi]
         );
         assert_ne!(s64.kernel.load_key(), s64_lo.kernel.load_key());
         assert_ne!(s65.kernel.load_key(), s65_hi.kernel.load_key());
@@ -461,7 +491,7 @@ fn mxfp8_k32_knobs_scope() {
         mm_graph_batch(256, 320, Some(2)),
     );
     let dev_sc = with_knobs(
-        base,
+        base_mm128,
         "mxfp8_k32",
         &["str_min=4,rows=1..16", "m128_min_rows=33,rows=1..20"],
     );

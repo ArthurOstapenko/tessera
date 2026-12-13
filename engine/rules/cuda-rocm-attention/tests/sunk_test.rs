@@ -1,7 +1,5 @@
 //! Load, knob and I/O tests for the sunk flash rules.
-
 use tessera_attention as _;
-
 mod common;
 use std::collections::HashSet;
 use tessera_cuda_rocm_attention::{cuda_sunk_source, rocm_sunk_source};
@@ -43,13 +41,8 @@ fn cuda_sunk_selection() {
     // Modeled BK and load_key match native FP8 vs fallback arch.
     let sizes128 = [(Context, 128), (Rows, 128)];
     let pick_step = |plat: Platform, rule: &str| {
-        let dev = cuda_dev(plat, bf, FP8_FORM);
-        lower(&g256, 0, &sizes128, &dev)
-            .unwrap()
-            .steps
-            .into_iter()
-            .find(|s| s.rule == rule)
-            .unwrap()
+        let p = lower(&g256, 0, &sizes128, &cuda_dev(plat, bf, FP8_FORM)).unwrap();
+        common::rule_step(&p, rule, None).clone()
     };
     let mut gb10 = cuda_gpu("sm_121");
     gb10.name = "NVIDIA GB10".into();
@@ -58,22 +51,21 @@ fn cuda_sunk_selection() {
         pick_step(cuda_gpu("sm_80"), r_fb),
         pick_step(cuda_gpu("sm_89"), r_fb),
     );
-    assert_eq!(&*s_fp8.kernel.entry(), "cuda_flash_sunk_256_fp8");
-    assert_eq!(&*s_fb.kernel.entry(), "cuda_flash_sunk_256_fp8_bf16");
-    assert_eq!(&*s_ada.kernel.entry(), "cuda_flash_sunk_256_fp8_bf16");
+    assert_eq!(&*s_fp8.kernel.entry(), "cuda_flash_sunk_v2_256_fp8");
+    assert_eq!(&*s_fb.kernel.entry(), "cuda_flash_sunk_v2_256_fp8_bf16");
+    assert_eq!(&*s_ada.kernel.entry(), "cuda_flash_sunk_v2_256_fp8_bf16");
     assert_eq!(s_fp8.kernel.load(128 * 24 * 256).unwrap().trips, 2.0);
     assert_eq!(s_fb.kernel.load(128 * 24 * 256).unwrap().trips, 8.0);
     assert_eq!(s_ada.kernel.load(128 * 24 * 256).unwrap().trips, 8.0);
     assert_ne!(s_fp8.kernel.load_key(), s_fb.kernel.load_key());
     assert_eq!(s_fb.kernel.load_key(), s_ada.kernel.load_key());
-
     // Distinct keys across 4 I/O ABIs for BF16/FP8 KV.
     for (dim, kv, prefix) in [
-        (64u64, BF16_FORM, "cuda_flash_sunk_64_bf16"),
-        (128u64, BF16_FORM, "cuda_flash_sunk_128_bf16"),
-        (128u64, FP8_FORM, "cuda_flash_sunk_128_fp8"),
-        (256u64, BF16_FORM, "cuda_flash_sunk_256_bf16"),
-        (256u64, FP8_FORM, "cuda_flash_sunk_256_fp8"),
+        (64u64, BF16_FORM, "cuda_flash_sunk_v2_64_bf16"),
+        (128u64, BF16_FORM, "cuda_flash_sunk_v2_128_bf16"),
+        (128u64, FP8_FORM, "cuda_flash_sunk_v2_128_fp8"),
+        (256u64, BF16_FORM, "cuda_flash_sunk_v2_256_bf16"),
+        (256u64, FP8_FORM, "cuda_flash_sunk_v2_256_fp8"),
     ] {
         let g_base = common::kept_graph_seqs(2, Mask::Causal, 256, 256, dim, true);
         let g_xbf16 = with_bf16_x(g_base.clone());
@@ -92,7 +84,7 @@ fn cuda_sunk_selection() {
             let dev_io = cuda_dev(gb10.clone(), bf, kv).pinned(pins);
             let g = if x_bf16 { &g_xbf16 } else { &g_base };
             let plan_io = lower(g, 0, &sizes128, &dev_io).unwrap();
-            let k = &common::find_step(&plan_io, r_cu, None).kernel;
+            let k = &common::rule_step(&plan_io, r_cu, None).kernel;
             let src = k.source();
             let ovr = overrides::entry(&src);
             assert_eq!((&*k.entry(), ovr), (&*want_entry, &*want_entry));
@@ -105,7 +97,6 @@ fn cuda_sunk_selection() {
         }
         assert_eq!((seen_ovr.len(), seen_keys.len()), (4, 4));
     }
-
     // BF16 I/O stays off F32 and older FP8 entries.
     for (dim, arch, kv_forms) in [
         (64u64, "sm_121", &[F32_FORM, FP8_FORM][..]),
@@ -131,7 +122,6 @@ fn cuda_sunk_selection() {
             }
         }
     }
-
     // Decode rows=1 must stay off flash_sunk_cuda.
     let dec = cuda_dev(gb10, bf, FP8_FORM);
     let plan_dec = lower(&g256, 0, &[(Context, 128), (Rows, 1)], &dec).unwrap();
@@ -144,13 +134,8 @@ fn rocm_rdna4_bk_smem() {
     let r4 = common::test_platform("rocm", "gfx1201", 64 << 10);
     let g256 = sunk_graph(1024, 16, 4, 256, Mask::Causal, 0, false);
     let low = |g: &Graph, rows, plat| {
-        lower(
-            g,
-            0,
-            &[(Context, 1024), (Rows, rows)],
-            &Device::default().on(plat),
-        )
-        .unwrap()
+        let dev = Device::default().on(plat);
+        lower(g, 0, &[(Context, 1024), (Rows, rows)], &dev).unwrap()
     };
     for (plat, want) in [
         (r3.clone(), (49_152.0, 64.0)),
@@ -164,12 +149,11 @@ fn rocm_rdna4_bk_smem() {
     let gk256 = common::kept_graph_seqs(2, Mask::Causal, 1024, 64, 256, false);
     for (plat, want_smem) in [(r3, 42_240), (r4, 50_688)] {
         let p = low(&gk256, 8, plat);
-        let step = p
+        let dec = p
             .steps
             .iter()
-            .find(|s| s.kernel.name().starts_with("rocm_decode"))
-            .unwrap();
-        assert_eq!(step.kernel.needs().group_bytes, want_smem);
+            .find(|s| s.kernel.name().starts_with("rocm_decode"));
+        assert_eq!(dec.unwrap().kernel.needs().group_bytes, want_smem);
     }
 }
 
@@ -182,11 +166,13 @@ fn cuda_sunk_fp8_knobs() {
     let sizes = [(Context, 128), (Rows, 128)];
     let lower_flash = |g: &Graph, sz: &[(DimName, u64)], d: &Device| {
         let p = lower(g, 0, sz, d).unwrap();
-        common::find_step(&p, "flash_sunk_cuda", None).clone()
+        common::rule_step(&p, "flash_sunk_cuda", None).clone()
     };
     let csrc = |s: &tessera_lower::Step| common::fixed_src(s.kernel.source(), Backend::Cuda);
     let mb_def = "#define CS_FP8_MIN_BLOCKS";
-
+    let fp8_mb = |d: &Device, mb: u32| {
+        common::with_knobs(d, &[&format!("flash_sunk_cuda:fp8_min_blocks={mb}")])
+    };
     // D=64 and D=128 FP8 emit CS_FP8_MIN_BLOCKS only on override.
     let base121 = cuda_dev(cuda_gpu("sm_121"), Compute::Bf16, FP8_FORM);
     for g in [&g64, &g128] {
@@ -194,31 +180,26 @@ fn cuda_sunk_fp8_knobs() {
         assert!(!csrc(&s_def).starts_with(mb_def));
         let mut keys = HashSet::from([s_def.kernel.load_key().unwrap()]);
         for mb in 1..=3 {
-            let d =
-                common::with_knobs(&base121, &[&format!("flash_sunk_cuda:fp8_min_blocks={mb}")]);
-            let s = lower_flash(g, &sizes, &d);
+            let s = lower_flash(g, &sizes, &fp8_mb(&base121, mb));
             assert!(csrc(&s).starts_with(&format!("{mb_def} {mb}\n")));
             assert!(keys.insert(s.kernel.load_key().unwrap()));
         }
         assert_eq!(keys.len(), 4);
     }
-
     // sm_80 and sm_90 cap fp8_min_blocks=3 to 2 to avoid spills.
     for arch in ["sm_80", "sm_90"] {
         let base = cuda_dev(cuda_gpu(arch), Compute::Bf16, FP8_FORM);
-        let [s2, s3] = [2, 3].map(|mb| {
-            let d = common::with_knobs(&base, &[&format!("flash_sunk_cuda:fp8_min_blocks={mb}")]);
-            lower_flash(&g128, &sizes, &d)
-        });
+        let [s2, s3] = [2, 3].map(|mb| lower_flash(&g128, &sizes, &fp8_mb(&base, mb)));
         assert!(csrc(&s3).starts_with("#define CS_FP8_MIN_BLOCKS 2\n"));
         assert_eq!(s2.kernel.load_key(), s3.kernel.load_key());
     }
-
     // D=256 FP8 and D=128 BF16 ignore fp8_min_blocks.
     for (g, kv) in [(&g256, FP8_FORM), (&g128, BF16_FORM)] {
         let base = cuda_dev(cuda_gpu("sm_121"), Compute::Bf16, kv);
-        let ovr = common::with_knobs(&base, &["flash_sunk_cuda:fp8_min_blocks=2"]);
-        let (s0, s1) = (lower_flash(g, &sizes, &base), lower_flash(g, &sizes, &ovr));
+        let (s0, s1) = (
+            lower_flash(g, &sizes, &base),
+            lower_flash(g, &sizes, &fp8_mb(&base, 2)),
+        );
         assert!(!csrc(&s1).starts_with(mb_def) && s0.kernel.load_key() == s1.kernel.load_key());
     }
 }
@@ -256,36 +237,24 @@ fn sunk_bounds_knobs() {
         kt(g, &sz, base, Backend::Cuda, rule).check_prefix(&[mb1], p_cu, hit);
     }
     let rocm = Device::guess(&Settings::default()).on(rocm_rdna3());
-    let (w2, p_rc) = (
-        "flash_sunk_rocm:waves_per_eu=2",
-        "#define ROCM_SUNK_WAVES 2\n",
-    );
-    kt(&g128, &sz, &rocm, Backend::Rocm, "flash_sunk_rocm").check_prefix(&[w2], p_rc, true);
-
+    let (rs, w2) = ("flash_sunk_rocm", "flash_sunk_rocm:waves_per_eu=2");
+    let p_rc = "#define ROCM_SUNK_WAVES 2\n";
+    kt(&g128, &sz, &rocm, Backend::Rocm, rs).check_prefix(&[w2], p_rc, true);
     // Plan Rows=64 drives rows= and chip= scoping on 2*Rows graph.
     let g2 = common::doubled_kept_graph(16, 256, 128, 128);
     let sz2 = [(Context, 128), (Rows, 64), (Segments, 8)];
+    let cs = "flash_sunk_cuda";
     for (base, be, rule, spec, pfx, chip) in [
-        (
-            &cu_bf,
-            Backend::Cuda,
-            "flash_sunk_cuda",
-            mb1,
-            p_cu,
-            "sm_121",
-        ),
-        (&rocm, Backend::Rocm, "flash_sunk_rocm", w2, p_rc, "gfx1151"),
+        (&cu_bf, Backend::Cuda, cs, mb1, p_cu, "sm_121"),
+        (&rocm, Backend::Rocm, rs, w2, p_rc, "gfx1151"),
     ] {
         let hit = format!("rows=64..64,chip={chip}");
         let miss = format!("rows=128..128,chip={chip}");
-        kt(&g2, &sz2, base, be, rule).check_scoped(
-            spec,
-            pfx,
-            &[
-                (&hit, true),
-                (&miss, false),
-                ("rows=64..64,chip=sm_89", false),
-            ],
-        );
+        let cases = [
+            (&*hit, true),
+            (&miss, false),
+            ("rows=64..64,chip=sm_89", false),
+        ];
+        kt(&g2, &sz2, base, be, rule).check_scoped(spec, pfx, &cases);
     }
 }

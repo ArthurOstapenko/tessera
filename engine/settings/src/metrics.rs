@@ -1,5 +1,6 @@
 //! Counters and gauges, declared at their call sites, gathered here.
 
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -102,6 +103,39 @@ pub fn text() -> String {
         }
     }
     out
+}
+
+/// Process-global snapshot of one registry's counters for delta reporting.
+pub struct CounterWindow {
+    metrics: &'static ScatteredSortedReferencedSlice<Metric>,
+    start: Vec<(&'static str, u64)>,
+}
+
+impl CounterWindow {
+    /// Captures every `Kind::Counter` registered in `metrics`.
+    pub fn start(metrics: &'static ScatteredSortedReferencedSlice<Metric>) -> Self {
+        Self {
+            metrics,
+            start: Self::read(metrics),
+        }
+    }
+
+    /// Per-counter deltas since `start`, keyed by metric name.
+    pub fn finish(self) -> BTreeMap<&'static str, u64> {
+        Self::read(self.metrics)
+            .into_iter()
+            .zip(self.start)
+            .map(|((name, end), (_, begin))| (name, end.saturating_sub(begin)))
+            .collect()
+    }
+
+    fn read(metrics: &'static ScatteredSortedReferencedSlice<Metric>) -> Vec<(&'static str, u64)> {
+        metrics
+            .iter()
+            .filter(|m| m.kind == Kind::Counter)
+            .map(|m| (m.name, m.get()))
+            .collect()
+    }
 }
 
 /// Declares a registry: `declare_registry!(NAME = "name")`.

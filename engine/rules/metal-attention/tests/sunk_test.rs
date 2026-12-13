@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{advance, kernels, m4_pro, metal_bf16, rows};
+use common::{advance, kernels, m4_pro, metal_bf16, rows, sink_logits};
 use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
@@ -99,13 +99,6 @@ fn graph_with(c: Case, scale: f32, picked: bool) -> Graph {
     ];
     let out = m.attend_rows_biased(c.mask, scale, [&ins[0], &k, &v], by, ins.get(7), extra);
     m.finish([(Role::Logits, &out)])
-}
-
-/// Sink logits, the last one `-inf`: no sink there.
-fn sink_logits(shape: Vec<usize>, draws: &mut Noise) -> Tensor {
-    let mut data: Vec<f32> = (0..shape.iter().product()).map(|_| draws.draw()).collect();
-    *data.last_mut().unwrap() = f32::NEG_INFINITY;
-    Tensor::f32(shape, data)
 }
 
 /// Feeds for `runs` of (slot, first position, count).
@@ -287,12 +280,8 @@ fn sunk_reads_rings() {
     let text = body.text().render(Dialect::Metal);
     assert!(text.contains("flash_sunk_64_ring") && text.contains("kept_ring"));
     let whole = lower(&graph(CASES[0]), 0, &sizes(LAUNCHES[0]), &device).unwrap();
-    let step = whole
-        .steps
-        .iter()
-        .find(|s| s.kernel.name() == RULE)
-        .unwrap();
-    assert_eq!(&*step.kernel.identity().0, "flash_sunk_64_dense");
+    let step = whole.steps.iter().find(|s| s.kernel.name() == RULE);
+    assert_eq!(&*step.unwrap().kernel.identity().0, "flash_sunk_64_dense");
 }
 
 /// Metal prefill takes the tiles. Few rows do not.
@@ -661,18 +650,10 @@ fn huge_logit_stays_finite() {
     for settings in runs() {
         let dev = Device::guess(&settings).favoring(METAL);
         let plan = lower(&g, 0, &sizes(&run), &dev).unwrap();
-        let got = open(plan, &settings)
-            .unwrap()
-            .run(&views)
-            .unwrap()
-            .remove(0);
-        let got = got.floats().unwrap();
-        assert!(
-            alike(got, &expected, 2e-2),
-            "on {}: got {:?}",
-            dev.platform.backend,
-            &got[..4]
-        );
+        let mut runner = open(plan, &settings).unwrap();
+        let got = runner.run(&views).unwrap().remove(0);
+        let (got, on) = (got.floats().unwrap(), &dev.platform.backend);
+        assert!(alike(got, &expected, 2e-2), "on {on}: got {:?}", &got[..4]);
     }
 }
 
@@ -794,11 +775,8 @@ fn empty_picks_zero() {
                 let dev = Device::guess(&settings).favoring("listed_fused");
                 let plan = lower(&g, 0, &sizes(&run), &dev).unwrap();
                 assert!(kernels(&plan).contains(&"listed_attend"));
-                let got = open(plan, &settings)
-                    .unwrap()
-                    .run(&views)
-                    .unwrap()
-                    .remove(0);
+                let mut runner = open(plan, &settings).unwrap();
+                let got = runner.run(&views).unwrap().remove(0);
                 let got = got.floats().unwrap();
                 let on = format!("w={width} pick0={pick_row0} on {}", dev.platform.backend);
                 assert!(alike(got, want, 1e-4), "{on}: got {got:?} want {want:?}");

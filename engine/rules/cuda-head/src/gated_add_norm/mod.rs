@@ -10,11 +10,23 @@ use tessera_lower::{
 };
 
 const SRC: &str = include_str!("kernel.cu");
-const THREADS: usize = 256;
 const VEC: usize = 4;
-const SMEM_BYTES: usize = 36;
 
-tessera_device::device_module!(gan_source = Cuda("gated_add_norm.kernel", SRC));
+tessera_device::device_module!(
+    gan_source,
+    gan_source_with = Cuda("gated_add_norm.kernel", SRC)
+);
+
+tessera_lower::knob_table! {
+    kernel "cuda_gated_add_norm" as GanTune;
+    warps = 8, knob 4..=16;
+    warps = 16, rows 1..=48;
+    warps = 16, rows 1..=96, chip "sm_121";
+    min_blocks, knob 1..=8, unset;
+    vec = 8, knob 4..=8;
+    cache_slots = 4, knob 1..=8;
+    stream = 1, knob 0..=1;
+}
 
 const F_X_BF16: u32 = 1 << 0;
 const F_R_BF16: u32 = 1 << 1;
@@ -61,6 +73,7 @@ fn bytes_of(bf16: bool) -> usize {
     load = self.load_of(),
     load_key = load_key((
         (self.rows, self.width, self.eps.to_bits(), self.has_norm),
+        (self.warps, self.min_blocks, self.vec, self.slots, self.full_cache, self.stream),
         self.flags(),
     )),
     unproven,
@@ -69,6 +82,12 @@ struct GatedAddNorm {
     rows: usize,
     width: usize,
     eps: f32,
+    warps: usize,
+    min_blocks: usize,
+    vec: usize,
+    slots: usize,
+    full_cache: bool,
+    stream: bool,
     has_norm: bool,
     has_routed: bool,
     gate_sigmoid: bool,
@@ -116,8 +135,23 @@ impl GatedAddNorm {
         f
     }
 
+    fn threads(&self) -> usize {
+        self.warps * 32
+    }
+
+    fn smem_bytes(&self) -> usize {
+        if self.has_norm {
+            (self.warps + 1) * 4
+        } else {
+            0
+        }
+    }
+
     fn needs_of(&self) -> Needs {
-        cuda_needs(if self.has_norm { SMEM_BYTES } else { 0 })
+        Needs {
+            group_threads: self.threads(),
+            ..cuda_needs(self.smem_bytes())
+        }
     }
 
     fn source_of(&self) -> Source {
@@ -126,7 +160,15 @@ impl GatedAddNorm {
         } else {
             "cuda_gated_add_k"
         };
-        Source::cuda(gan_source(), entry)
+        let defs = [
+            ("GAN_WARPS", self.warps),
+            ("GAN_MIN_BLK", self.min_blocks),
+            ("GAN_VEC", self.vec),
+            ("GAN_SLOTS", self.slots),
+            ("GAN_FULL_CACHE", usize::from(self.full_cache)),
+            ("GAN_STREAM", usize::from(self.stream)),
+        ];
+        gan_source_with(entry, defs)
     }
 
     fn accepts_at(&self, input: usize, form: &dyn Stored) -> bool {
@@ -194,7 +236,7 @@ impl GatedAddNorm {
             let shape = Shape::Grid {
                 across: self.rows,
                 down: 1,
-                threads: THREADS,
+                threads: self.threads(),
             };
             vec![Launch { args, shape }]
         } else {
@@ -209,9 +251,9 @@ impl GatedAddNorm {
                 Arg::value(&flags),
             ];
             let shape = Shape::Grid {
-                across: (self.width / VEC).div_ceil(THREADS),
+                across: (self.width / self.vec).div_ceil(self.threads()),
                 down: self.rows,
-                threads: THREADS,
+                threads: self.threads(),
             };
             vec![Launch { args, shape }]
         }
@@ -219,6 +261,7 @@ impl GatedAddNorm {
 
     fn load_of(&self) -> Option<Load> {
         let elems = self.rows * self.width;
+        let threads = self.threads();
         let mut reads = vec![
             (elems * bytes_of(self.x_bf16)) as f64,
             (elems * bytes_of(self.d_bf16)) as f64,
@@ -234,14 +277,15 @@ impl GatedAddNorm {
         if self.has_norm && self.save_sum {
             written += (elems * bytes_of(self.sum_bf16)) as f64;
         }
-        let cached = self.width <= THREADS * VEC * 2;
+        let trips_per_row = (self.width / self.vec).div_ceil(threads);
+        let cached = trips_per_row <= self.slots;
         let groups = if self.has_norm {
             self.rows
         } else {
-            self.rows * (self.width / VEC).div_ceil(THREADS)
+            self.rows * trips_per_row
         };
         let trips = if self.has_norm && !cached {
-            (self.width / VEC).div_ceil(THREADS) as f64
+            trips_per_row as f64
         } else {
             1.0
         };
@@ -252,20 +296,16 @@ impl GatedAddNorm {
             } else {
                 0
             }) as f64
-            * (VEC as f64 * 2.0);
+            * (self.vec as f64 * 2.0);
         Some(Load {
-            threads: groups * THREADS,
-            group: THREADS,
+            threads: groups * threads,
+            group: threads,
             trips,
             trip: Ops::default(),
             reads,
             written,
             flight,
-            group_bytes: if self.has_norm {
-                SMEM_BYTES as f64
-            } else {
-                0.0
-            },
+            group_bytes: self.smem_bytes() as f64,
         })
     }
 }
@@ -480,10 +520,43 @@ fn make_draft(
     if let Some(w) = weight {
         reads.push(w);
     }
+    let tune = GanTune::at(&tree.knobs, tessera_lower::plan_target(tree, rows));
+    let vec = if tune.vec() >= 8 && width.is_multiple_of(8) {
+        8
+    } else {
+        4
+    };
+    let warps = if !has_norm || width < 4096 {
+        tune.warps().min(8)
+    } else {
+        tune.warps()
+    }
+    .next_power_of_two()
+    .clamp(4, 16);
+    let trips = (width / vec).div_ceil(warps * 32);
+    let max_slots = tune.cache_slots();
+    let slots = trips.min(max_slots).max(1);
+    let full_cache = has_norm && trips <= max_slots;
+    let default_blk = if !has_norm {
+        4
+    } else if warps >= 16 {
+        if slots == 1 { 3 } else { 2 }
+    } else if slots * vec <= 16 {
+        4
+    } else {
+        3
+    };
+    let min_blocks = tune.min_blocks().unwrap_or(default_blk);
     let kernel = GatedAddNorm {
         rows,
         width,
         eps,
+        warps,
+        min_blocks,
+        vec,
+        slots,
+        full_cache,
+        stream: tune.stream() != 0,
         has_norm,
         has_routed: comb.routed.is_some(),
         gate_sigmoid: comb.gate_sigmoid,

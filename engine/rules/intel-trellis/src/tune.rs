@@ -8,6 +8,8 @@ tessera_lower::knob_table! {
 tessera_lower::knob_table! {
     kernel "intel_picked_trellis_prefill" as PickedPrefillTune;
     pre_min_rows = 64, knob 1..=65536;
+    // Two same-expert tiles per weight decode.
+    pair = 1, knob 0..=1;
 }
 
 tessera_lower::knob_table! {

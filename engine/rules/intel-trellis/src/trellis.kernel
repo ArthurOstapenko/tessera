@@ -216,6 +216,82 @@ static inline float tweight_any(uint st, uint odd, uint book) {
     return tweight(st, odd, book);
 }
 
+// e4m3 narrow of one f16 pattern, branchless and inlined.
+static inline float te4m3_fast_f16(uint h) {
+    uint r = (h + 0x003Fu + ((h >> 7u) & 1u)) & 0xFF80u;
+    half x = as_half((ushort)h);
+    half s = copysign(fabs(x) + (half)2.0f - (half)2.0f, x);
+    return (float)(((h & 0x7C00u) < 0x2400u) ? s : as_half((ushort)r));
+}
+
+// The same narrow for two f16 patterns, one shared round.
+static inline float2 te4m3_fast_f16x2(uint h01) {
+    uint r = (h01 + 0x003F003Fu + ((h01 >> 7u) & 0x00010001u)) & 0xFF80FF80u;
+    uint h0 = h01 & 0xFFFFu, h1 = h01 >> 16u;
+    half x0 = as_half((ushort)h0), x1 = as_half((ushort)h1);
+    half s0 = copysign(fabs(x0) + (half)2.0f - (half)2.0f, x0);
+    half s1 = copysign(fabs(x1) + (half)2.0f - (half)2.0f, x1);
+    float v0 = (float)(((h0 & 0x7C00u) < 0x2400u) ? s0 : as_half((ushort)r));
+    float v1 = (float)(((h1 & 0x7C00u) < 0x2400u) ? s1 : as_half((ushort)(r >> 16u)));
+    return (float2)(v0, v1);
+}
+
+// mul1's narrowed weight, no call.
+static inline float tmul1_fast(uint st) {
+    uint z = st * TRELLIS_MUL1;
+    uint sum = (z & 255u) + ((z >> 8u) & 255u) + ((z >> 16u) & 255u) + (z >> 24u);
+    return te4m3_fast_f16(
+        tf16b((float)(1024u + sum) * TRELLIS_MUL1_SCALE + TRELLIS_MUL1_OFFSET));
+}
+
+// Byte sums of a pmul1x state, per parity.
+static inline uint tpmul1x_sum(uint st, uint odd) {
+    uint a = st * TRELLIS_PMUL1X1;
+    uint b = st * TRELLIS_PMUL1X2;
+    return odd ? (((a >> 16u) & 255u) + (a >> 24u) + (b & 255u) + ((b >> 8u) & 255u))
+               : ((a & 255u) + ((a >> 8u) & 255u) + ((b >> 16u) & 255u) + (b >> 24u));
+}
+
+// pmul1x-f16's weight, exact.
+static inline float tpmul1x_f16_fast(uint st, uint odd) {
+    return (float)((int)tpmul1x_sum(st, odd) - 510) * TRELLIS_MUL1_SCALE;
+}
+
+// pmul1x's narrowed weight, no call.
+static inline float tpmul1x_fast(uint st, uint odd) {
+    return te4m3_fast_f16(tf16b((float)(1024u + tpmul1x_sum(st, odd)) * TRELLIS_MUL1_SCALE +
+                                TRELLIS_MUL1_OFFSET));
+}
+
+// 128-point WHT per SIMD16 sub-group.
+static inline void mix_wht128_reg(float v[8]) {
+    uint lane = (uint)get_sub_group_local_id();
+#pragma unroll
+    for (uint b = 1u; b < 8u; b <<= 1u) {
+        float t[8];
+#pragma unroll
+        for (uint i = 0u; i < 8u; i++) {
+            t[i] = v[i];
+        }
+#pragma unroll
+        for (uint i = 0u; i < 8u; i++) {
+            v[i] = t[i ^ b] + (((i & b) != 0u) ? -t[i] : t[i]);
+        }
+    }
+#pragma unroll
+    for (uint m = 1u; m < 16u; m <<= 1u) {
+        float s = ((lane & m) != 0u) ? -1.0f : 1.0f;
+#pragma unroll
+        for (uint i = 0u; i < 8u; i++) {
+            v[i] = intel_sub_group_shuffle_xor(v[i], m) + s * v[i];
+        }
+    }
+#pragma unroll
+    for (uint i = 0u; i < 8u; i++) {
+        v[i] *= TRELLIS_INV_SQRT128;
+    }
+}
+
 // 128-point Walsh-Hadamard over one value per work-item.
 static inline float twht(float v, local float *sm, uint lid) {
     for (uint mask = 1u; mask < 16u; mask <<= 1u) {

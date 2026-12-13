@@ -169,6 +169,9 @@ fn open_code_predictor(
     let mut runner = open_step_runner(
         cp_graph, &shaped, cfg.layers, &cp_rules, repack, cp_ctx, settings, &skip_load,
     )?;
+    if tessera_engine::sizer::counting() {
+        return Ok(runner);
+    }
 
     let proj_entry = 1 + groups;
     let vocab = cfg.vocab as usize;

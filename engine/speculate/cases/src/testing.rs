@@ -13,12 +13,13 @@ pub mod ple;
 pub mod sampling;
 mod spec_len;
 mod suffix;
+mod tree;
 mod ttt;
 pub mod vision;
 
 pub use beam::run_beam_checks;
 pub use build::stored;
-pub use drive::{Many, asks, ids_of, run_all, run_each, sink};
+pub use drive::{asks, ids_of, run_all, run_each, sink};
 pub use gumbel::run_gumbel_checks;
 pub use helpers::{
     greedy_answers, open_dflash, open_drafter, open_mtp, open_mtp_on, open_mtp_pair,
@@ -26,6 +27,7 @@ pub use helpers::{
 };
 pub use spec_len::run_spec_len_checks;
 pub use suffix::run_suffix_checks;
+pub use tree::run_tree_checks;
 pub use ttt::run_ttt_checks;
 
 use build::{Built, build, open_drafters, open_ranked, open_target};

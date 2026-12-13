@@ -14,8 +14,7 @@ TESSERA_FN bool scatter_round_ring(ctl* c, const u64* flag, u64* state, u32* blo
                                    const typename Local<LOCAL_BF16>::type* src,
                                    typename Local<LOCAL_BF16>::type* dst, u64 seq0, u64 seq1,
                                    u32 part_stride, u32 chunk, u32 me, u32 nr, u32 lanes,
-                                   u64 timeout, bool direct_self, bool direct_dst = false,
-                                   bool src_al = true) {
+                                   u64 timeout, bool direct_self, bool src_al = true) {
     u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
     u32 stride = gridDim.x * blockDim.x;
     u64 par0 = seq0 & 1ull;
@@ -50,20 +49,19 @@ TESSERA_FN bool scatter_round_ring(ctl* c, const u64* flag, u64* state, u32* blo
         u32 p = single_piece ? (PIECES - 1u) : pi;
         u64 lo, hi, p_lo, p_hi;
         piece_span<W>(slice, slice_chunks, p, single_piece, lo, hi, p_lo, p_hi);
+        pack_slice_piece<W, LOCAL_BF16>(src_pair, send_pair, lo, hi, p_lo, p_hi, tid, stride,
+                                        src_al);
         if (!wait_flags(c, flag, state, flag_of(seq0, p), me, nr, lanes, timeout, false, nullptr,
                         0ull, 0ull, 1u << me))
             return false;
         reduce_pack_pair<W, LOCAL_BF16>(src_cross, recv_me, send_cross, lo, hi, p_lo, p_hi, tid,
                                         stride, src_al);
-        pack_slice_piece<W, LOCAL_BF16>(src_pair, send_pair, lo, hi, p_lo, p_hi, tid, stride,
-                                        src_al);
         publish_piece(c, blocks, state, BLK_HOP2 + p, MODE_RS_RING_HOP2, seq0, PIECES + p, slice,
                       lo, hi);
     }
 
     const u8* own_rs = send0 + u64(me) * slice;
     const auto* own_ptr = src + u64(me) * part_stride;
-    auto* dst_me = dst + u64(me) * part_stride;
     const u8* recv_pair = recv + recv_off(par0, pair, nr);
     const u8* recv_cross = recv + recv_off(par0, cross, nr);
     u32 hop2_mask = (1u << pair) | (1u << cross);
@@ -75,8 +73,8 @@ TESSERA_FN bool scatter_round_ring(ctl* c, const u64* flag, u64* state, u32* blo
                         nullptr, 0ull, 0ull, hop2_mask))
             return false;
         reduce_ring3_store<W, GATHER, LOCAL_BF16>(own_rs, own_ptr, recv_pair, recv_cross, send1,
-                                                  dst, dst_me, lo, hi, p_lo, p_hi, tid, stride,
-                                                  direct_self, direct_dst);
+                                                  dst, lo, hi, p_lo, p_hi, tid, stride,
+                                                  direct_self);
         if constexpr (GATHER) {
             publish_piece(c, blocks, state, PIECES + p, MODE_GATHER_PIECE, seq1, p, slice, lo, hi);
         }
@@ -84,7 +82,7 @@ TESSERA_FN bool scatter_round_ring(ctl* c, const u64* flag, u64* state, u32* blo
     return true;
 }
 
-// Pipelined two-shot reduce-scatter followed by all-gather.
+// Pipelined two-shot all-reduce followed by all-gather.
 template <Wire W, bool LOCAL_BF16 = false>
 TESSERA_FN void two_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64* state, u32* blocks,
                          u64 from_p, u64 to_p, u32 n, u32 me, u32 nr, u32 lanes, u64 timeout) {
@@ -107,21 +105,69 @@ TESSERA_FN void two_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64* sta
     u64 n_bytes = u64(n) * Local<LOCAL_BF16>::BYTES;
     bool src_al = (from_p & 15ull) == 0ull, dst_al = (to_p & 15ull) == 0ull;
     bool safe_dst = (to_p == from_p) || ranges_disjoint(to_p, n_bytes, from_p, n_bytes);
-    bool direct_dst = single_piece && dst_al && safe_dst;
 #if defined(ARX_RING_RS)
     if (!scatter_round_ring<W, true, LOCAL_BF16>(c, flag, state, blocks, send0, send1, recv, src,
                                                  dst, seq0, seq1, chunk, chunk, me, nr, lanes,
-                                                 timeout, src_al, direct_dst, src_al))
+                                                 timeout, src_al, src_al))
         return;
 #else
     if (!scatter_round<W, true, LOCAL_BF16>(c, flag, state, blocks, send0, send1, recv, src, dst,
                                             seq0, seq1, chunk, chunk, me, nr, lanes, timeout,
-                                            src_al, direct_dst, src_al))
+                                            src_al, src_al))
         return;
 #endif
     two_finish_gather<W, LOCAL_BF16>(c, flag, state, blocks, send1, recv, dst, seq1, par1, slice,
-                                     slice_chunks, chunk, me, nr, lanes, timeout, direct_dst,
-                                     single_piece, safe_dst, dst_al);
+                                     slice_chunks, chunk, me, nr, lanes, timeout, single_piece,
+                                     safe_dst, dst_al);
+}
+
+// Pipelined two-shot all-reduce fused with residual add and RMS norm.
+template <Wire W, bool LOCAL_BF16 = false>
+TESSERA_FN void two_add_norm_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64* state,
+                                  u32* blocks, u64 from_p, u64 resid_p, u64 weight_p, u64 out_p,
+                                  u64 save_p, u32 rows, u32 width, u32 eps_bits, u32 norm_flags,
+                                  u32 me, u32 nr, u32 lanes, u64 timeout) {
+    using Elem = typename Local<LOCAL_BF16>::type;
+    if (prim::leader()) prim::timing_begin(timing_of(state));
+    u32 chunk_rows = rows / nr;
+    u32 chunk = chunk_rows * width;
+    u64 seq0 = state[ST_SEQ] + 1ull, seq1 = seq0 + 1ull;
+    u64 par0 = seq0 & 1ull, par1 = seq1 & 1ull;
+    u8* send0 = reinterpret_cast<u8*>(send_p) + par0 * SEND_BYTES;
+    u8* send1 = reinterpret_cast<u8*>(send_p) + par1 * SEND_BYTES;
+    const u8* recv = reinterpret_cast<const u8*>(recv_p);
+    const u64* flag = reinterpret_cast<const u64*>(flag_p);
+    ctl* c = reinterpret_cast<ctl*>(ctl_p);
+    const Elem* src = reinterpret_cast<const Elem*>(from_p);
+    u64 slice_chunks = u64(chunk >> 10);
+    u64 slice = (W == Wire::Fp8) ? (slice_chunks * FP8_CHUNK_BYTES)
+                                 : (u64(chunk) * (W == Wire::Bf16 ? 2ull : 4ull));
+    bool single_piece = slice <= ONE_PIECE_SLICE;
+    bool src_al = (from_p & 15ull) == 0ull;
+    bool mixed = (norm_flags & NORM_MIXED) != 0u;
+    u64 o_eb = (mixed ? ((norm_flags & NORM_OUT_BF16) != 0u) : LOCAL_BF16) ? 2ull : 4ull;
+    u64 s_eb = (mixed ? ((norm_flags & NORM_SAVE_BF16) != 0u) : LOCAL_BF16) ? 2ull : 4ull;
+    u64 n_elems = u64(rows) * width;
+    u64 n_bytes = n_elems * Local<LOCAL_BF16>::BYTES;
+    bool safe_dst = ranges_disjoint(out_p, n_elems * o_eb, from_p, n_bytes) &&
+                    (save_p == 0ull || ranges_disjoint(save_p, n_elems * s_eb, from_p, n_bytes));
+#if defined(ARX_RING_RS)
+    if (!scatter_round_ring<W, true, LOCAL_BF16>(c, flag, state, blocks, send0, send1, recv, src,
+                                                 nullptr, seq0, seq1, chunk, chunk, me, nr, lanes,
+                                                 timeout, src_al, src_al))
+        return;
+#else
+    if (!scatter_round<W, true, LOCAL_BF16>(c, flag, state, blocks, send0, send1, recv, src,
+                                            nullptr, seq0, seq1, chunk, chunk, me, nr, lanes,
+                                            timeout, src_al, src_al))
+        return;
+#endif
+    if (!single_piece && !safe_dst && prim::blocks() > 1u &&
+        !wait_all_published(c, state, seq1, timeout))
+        return;
+    finish_gather_add_norm<W, LOCAL_BF16>(c, flag, state, blocks, send1, recv, resid_p, weight_p,
+                                          out_p, save_p, seq1, par1, chunk_rows, width, eps_bits,
+                                          norm_flags, me, nr, lanes, timeout, single_piece);
 }
 
 // Multi-chunk pipelined reduce-scatter with direct local reduction.
@@ -200,12 +246,7 @@ TESSERA_FN void gather_rows_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, 
             for (u32 j = b_lo + tid; j < b_hi; j += stride) {
                 float4 v0, v1, v2, v3;
                 load_local16<LOCAL_BF16>(src, j, true, v0, v1, v2, v3);
-                prim::Fp8Blk blk = pack_fp8_16(v0, v1, v2, v3);
-                store_fp8_blk(send, j, blk);
-                if (direct_self) {
-                    prim::unpack_fp8_blk(blk, v0, v1, v2, v3);
-                    store_local16<LOCAL_BF16>(dst_me, j, true, v0, v1, v2, v3);
-                }
+                store_fp8_blk(send, j, pack_fp8_16(v0, v1, v2, v3));
             }
         } else {
             piece_bounds(slice, p, lo, hi);
@@ -214,34 +255,29 @@ TESSERA_FN void gather_rows_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, 
             for (u32 j = v_lo + tid; j < v_hi; j += stride) {
                 if constexpr (W == Wire::Bf16) {
                     if constexpr (LOCAL_BF16) {
-                        uint4 pk = reinterpret_cast<const uint4*>(src)[j];
-                        *reinterpret_cast<uint4*>(send + u64(j) * 16ull) = pk;
-                        if (direct_self) reinterpret_cast<uint4*>(dst_me)[j] = pk;
+                        *reinterpret_cast<uint4*>(send + u64(j) * 16ull) =
+                            reinterpret_cast<const uint4*>(src)[j];
                     } else {
                         float4 a = reinterpret_cast<const float4*>(src)[u64(j) * 2ull];
                         float4 b = reinterpret_cast<const float4*>(src)[u64(j) * 2ull + 1ull];
-                        uint4 pk = pack_bf16x8(a, b);
-                        *reinterpret_cast<uint4*>(send + u64(j) * 16ull) = pk;
-                        if (direct_self) {
-                            unpack_bf16x8(pk, a, b);
-                            reinterpret_cast<float4*>(dst_me)[u64(j) * 2ull] = a;
-                            reinterpret_cast<float4*>(dst_me)[u64(j) * 2ull + 1ull] = b;
-                        }
+                        *reinterpret_cast<uint4*>(send + u64(j) * 16ull) = pack_bf16x8(a, b);
                     }
                 } else {
                     if constexpr (LOCAL_BF16) {
                         uint2 pk = reinterpret_cast<const uint2*>(src)[j];
                         *reinterpret_cast<float4*>(send + u64(j) * 16ull) = unpack_bf16x4(pk);
-                        if (direct_self) reinterpret_cast<uint2*>(dst_me)[j] = pk;
                     } else {
-                        float4 v = reinterpret_cast<const float4*>(src)[j];
-                        *reinterpret_cast<float4*>(send + u64(j) * 16ull) = v;
-                        if (direct_self) reinterpret_cast<float4*>(dst_me)[j] = v;
+                        *reinterpret_cast<float4*>(send + u64(j) * 16ull) =
+                            reinterpret_cast<const float4*>(src)[j];
                     }
                 }
             }
         }
         publish_piece(c, blocks, state, p, MODE_GATHER_PIECE, seq, p, slice, lo, hi);
+    }
+
+    if (direct_self) {
+        unpack_self_pieces<W, LOCAL_BF16>(send, dst_me, slice, slice_chunks, false, true);
     }
 
     finish_gather<W, LOCAL_BF16>(c, flag, state, blocks, send, recv, dst, seq, par, slice,
@@ -290,13 +326,6 @@ TESSERA_FN void gather_rows_one_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl
 }
 
 }  // namespace arx
-
-#define ARX_THREADS 256
-#ifdef ARX_MIN_BLOCKS
-#define ARX_BOUNDS __launch_bounds__(ARX_THREADS, ARX_MIN_BLOCKS)
-#else
-#define ARX_BOUNDS
-#endif
 
 #define ARX_DEF(NAME, BODY, WIRE, LOCAL_BF16)                                                   \
     extern "C" __global__ ARX_BOUNDS void NAME(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p,  \
@@ -464,20 +493,19 @@ ARX_AGU_DEF(tessera_arx_allgather_uneven_bf16io, true)
 
 
 
-#define ARX_NORM_DEF(NAME, BODY, WIRE, LOCAL_BF16) \
-    extern "C" __global__ ARX_BOUNDS void NAME(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, \
-        u64* state, u32* blocks, u64 from_p, u64 resid_p, u64 weight_p, u64 out_p, u64 save_p, \
-        u32 rows, u32 width, u32 eps_bits, u32 w_bf16_u, u32 me, u32 nr, u32 lanes, u64 timeout) { \
-        TESSERA_PDL_WAIT(); arx::BODY<arx::Wire::WIRE, LOCAL_BF16>(send_p, recv_p, flag_p, ctl_p, \
-        state, blocks, from_p, resid_p, weight_p, out_p, save_p, rows, width, eps_bits, w_bf16_u, \
-        me, nr, lanes, timeout); }
-
 ARX_NORM_DEF(tessera_arx_one_norm_bf16, one_add_norm_body, Bf16, false)
 ARX_NORM_DEF(tessera_arx_one_norm_f32, one_add_norm_body, F32, false)
 ARX_NORM_DEF(tessera_arx_one_norm_fp8, one_add_norm_body, Fp8, false)
 ARX_NORM_DEF(tessera_arx_one_norm_bf16io_bf16, one_add_norm_body, Bf16, true)
 ARX_NORM_DEF(tessera_arx_one_norm_bf16io_f32, one_add_norm_body, F32, true)
 ARX_NORM_DEF(tessera_arx_one_norm_bf16io_fp8, one_add_norm_body, Fp8, true)
+ARX_NORM_DEF(tessera_arx_two_norm_bf16, two_add_norm_body, Bf16, false)
+ARX_NORM_DEF(tessera_arx_two_norm_f32, two_add_norm_body, F32, false)
+ARX_NORM_DEF(tessera_arx_two_norm_fp8, two_add_norm_body, Fp8, false)
+ARX_NORM_DEF(tessera_arx_two_norm_bf16io_bf16, two_add_norm_body, Bf16, true)
+ARX_NORM_DEF(tessera_arx_two_norm_bf16io_f32, two_add_norm_body, F32, true)
+ARX_NORM_DEF(tessera_arx_two_norm_bf16io_fp8, two_add_norm_body, Fp8, true)
+ARX_NORM_SET(tessera_arx_rs_norm, rs_add_norm_body)
 
 extern "C" __global__ ARX_BOUNDS void tessera_arx_move_fwd(u64 src_p, u64 dst_p, u64 bytes) {
     TESSERA_PDL(); constexpr u64 TILE = 8192ull;

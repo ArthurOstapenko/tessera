@@ -4,14 +4,12 @@
 mod lookup_test;
 
 use super::*;
-use tessera_engine_hooks::sample::plan::WalkPlan;
-use tessera_speculate_core::guided::walk_ff;
-use tessera_speculate_core::suffix::{SuffixCfg, SuffixState};
+use tessera_speculate::PromptLookup;
 
 #[derive(Default)]
 pub(super) struct Lookup {
     pub(super) depth: usize,
-    suffix: Option<SuffixState>,
+    suffix: Option<PromptLookup>,
     stats: [u64; 3],
 }
 
@@ -71,30 +69,13 @@ impl Batch<'_> {
         if limit == 0 || fixed == 0 {
             return Ok(false);
         }
-        let suffix = self.lookup.suffix.get_or_insert_with(|| {
-            SuffixState::new(
-                SuffixCfg {
-                    max_k: self.lookup.depth,
-                    ..SuffixCfg::default()
-                },
-                &seq.history,
-            )
-        });
-        let Some(drafts) = suffix.after(&seq.history, seq.pending.make_contiguous(), limit) else {
+        let depth = self.lookup.depth;
+        let suffix =
+            (self.lookup.suffix).get_or_insert_with(|| PromptLookup::new(depth, &seq.history));
+        let guide = (req.guide.as_ref()).map(|g| (&**g, seq.next.clone(), req.stop.as_slice()));
+        let pending: &[u32] = seq.pending.make_contiguous();
+        let Some(plan) = suffix.plan((seq.history.as_slice(), pending), limit, guide) else {
             return Ok(false);
-        };
-        let plan = match &req.guide {
-            Some(guide) => walk_ff(
-                &**guide,
-                (seq.next.clone(), Vec::new()),
-                &drafts,
-                limit,
-                &req.stop,
-                0,
-                None,
-                |r| r.1.is_empty(),
-            ),
-            None => WalkPlan::unguided(drafts),
         };
         if !plan.has_spec() {
             return Ok(false);

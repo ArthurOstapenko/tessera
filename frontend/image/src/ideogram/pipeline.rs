@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tessera_bundle::Overrides;
 use tessera_bundle::family::ideogram46::{Layout, WeightPlan};
+use tessera_engine::codec::RgbImage;
 use tessera_engine::form::BF16_FORM;
 use tessera_engine::ideogram46::{IN_CHANNELS, MAX_ADALN_STEPS, REF_ROWS, STEP_ROWS, TEXT_ROWS};
 use tessera_engine::progress::{Progress, Unit};
@@ -36,7 +37,6 @@ use tessera_tasks::api::{
 };
 use tessera_tasks::flow::{Hook, Scripted, Step};
 use tessera_tasks::klein::noise;
-use tessera_tasks::vision::RgbImage;
 use tessera_tasks::{Error, Worker};
 use tessera_tokenize::hf::Hf;
 

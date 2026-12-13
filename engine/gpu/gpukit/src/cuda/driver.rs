@@ -125,7 +125,7 @@ type CuGetErrorString = unsafe extern "C" fn(CUresult, *mut *const c_char) -> CU
 
 tessera_dl::library! {
     /// Resolved driver entry points. The dlopen handle stays open.
-    pub struct Driver as "CUDA driver" in ["libcuda.so.1"] {
+    pub struct Driver as "CUDA driver" in [if cfg!(windows) { "nvcuda.dll" } else { "libcuda.so.1" }] {
         pub(crate) cu_init: entry::Init = "cuInit",
         pub(crate) cu_driver_get_version: entry::Int = "cuDriverGetVersion",
         pub(crate) cu_device_get_count: entry::Int = "cuDeviceGetCount",
@@ -234,12 +234,31 @@ pub(crate) static NVRTC: Rtc = Rtc {
     name: "NVRTC",
     prefix: "nvrtc",
     code: "PTX",
+    #[cfg(windows)]
+    libraries: &[],
+    #[cfg(not(windows))]
     libraries: &[
         "libnvrtc.so",
         "libnvrtc.so.13",
         "libnvrtc.so.12",
         "libnvrtc.so.11",
     ],
+    #[cfg(windows)]
+    search: Search {
+        noun: "CUDA toolkit",
+        homes: &["CUDA_PATH", "CUDA_HOME"],
+        roots: &[
+            Root::Exe,
+            Root::Versions {
+                parent: r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA",
+                prefix: "v",
+            },
+        ],
+        subdirs: &[".", "bin/x64", "bin"],
+        library: "nvrtc64_",
+        builtins: "nvrtc-builtins64_",
+    },
+    #[cfg(not(windows))]
     search: Search {
         noun: "CUDA toolkit",
         homes: &["CUDA_HOME", "CUDA_PATH"],
@@ -314,7 +333,7 @@ mod vmm_dl {
 
     tessera_dl::library! {
         /// Optional CUDA virtual-memory symbols for display carveout.
-        pub(crate) struct VmmTable as "CUDA VMM" in ["libcuda.so.1"] {
+        pub(crate) struct VmmTable as "CUDA VMM" in [if cfg!(windows) { "nvcuda.dll" } else { "libcuda.so.1" }] {
             pub(crate) cu_mem_granularity: CuMemGranularity = "cuMemGetAllocationGranularity",
             pub(crate) cu_mem_import: CuMemImport = "cuMemImportFromShareableHandle",
             pub(crate) cu_mem_create: CuMemCreate = "cuMemCreate",
@@ -488,7 +507,7 @@ pub mod nvml {
 
     tessera_dl::library! {
         /// NVML entry points. A missing library means unknown.
-        struct Nvml as "NVML" in ["libnvidia-ml.so.1"] {
+        struct Nvml as "NVML" in [if cfg!(windows) { "nvml.dll" } else { "libnvidia-ml.so.1" }] {
             init: Init = "nvmlInit_v2",
             by_bus: ByBus = "nvmlDeviceGetHandleByPciBusId_v2",
             compute: Running = "nvmlDeviceGetComputeRunningProcesses_v3",
@@ -522,7 +541,7 @@ pub mod nvml {
                 return None;
             }
             let path = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy();
-            let name = path.rsplit('/').next().unwrap_or_default();
+            let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
             Some(name.to_string()).filter(|n| !n.is_empty())
         }
     }

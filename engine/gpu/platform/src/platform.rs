@@ -275,6 +275,8 @@ impl Platform {
         let mut host = Self {
             backend: Self::HOST.into(),
             arch: "cpu".into(),
+            name: "CPU".into(),
+            integrated: true,
             memory: host_memory(),
             ..Self::assumed(limits)
         };
@@ -393,7 +395,7 @@ pub fn host_available() -> u64 {
 }
 
 /// One `/proc/meminfo` field in bytes, or zero when unknown.
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 pub(crate) fn meminfo(field: &str) -> u64 {
     let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let line = info.lines().find_map(|l| l.strip_prefix(field));
@@ -401,34 +403,51 @@ pub(crate) fn meminfo(field: &str) -> u64 {
     kib.unwrap_or(0) * 1024
 }
 
-/// Physical memory on this machine, or zero when unknown.
-#[cfg(not(target_os = "macos"))]
+/// Memory this process may use, or zero when unknown.
+#[cfg(target_os = "linux")]
 pub fn host_memory() -> u64 {
-    meminfo("MemTotal:")
+    let total = meminfo("MemTotal:");
+    match cgroup_num("memory.max") {
+        Some(max) if total == 0 => max,
+        Some(max) => total.min(max),
+        None => total,
+    }
+}
+
+/// This process's cgroup v2 directory, if it has one.
+#[cfg(target_os = "linux")]
+fn cgroup_dir() -> Option<std::path::PathBuf> {
+    let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let group = own.lines().find_map(|l| l.strip_prefix("0::"))?;
+    Some(std::path::Path::new("/sys/fs/cgroup").join(group.trim_start_matches('/')))
+}
+
+/// A cgroup v2 file's text. `memory.max` reads `max` when unlimited.
+#[cfg(target_os = "linux")]
+fn cgroup_read(name: &str) -> Option<String> {
+    std::fs::read_to_string(cgroup_dir()?.join(name)).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_num(name: &str) -> Option<u64> {
+    cgroup_read(name)?.trim().parse().ok()
 }
 
 /// Host memory free without swapping, or zero when unknown.
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 pub fn host_available() -> u64 {
     meminfo("MemAvailable:")
 }
 
 /// Free host memory, under any cgroup v2 limit.
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 pub fn host_headroom() -> u64 {
     let free = host_available();
-    let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-    let Some(group) = own.lines().find_map(|l| l.strip_prefix("0::")) else {
-        return free;
-    };
-    let dir = std::path::Path::new("/sys/fs/cgroup").join(group.trim_start_matches('/'));
-    let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
-    let num = |name: &str| read(name)?.trim().parse::<u64>().ok();
-    let (Some(max), Some(used)) = (num("memory.max"), num("memory.current")) else {
+    let (Some(max), Some(used)) = (cgroup_num("memory.max"), cgroup_num("memory.current")) else {
         return free;
     };
     // Inactive page cache is reclaimable, as in `MemAvailable`.
-    let stat = read("memory.stat").unwrap_or_default();
+    let stat = cgroup_read("memory.stat").unwrap_or_default();
     let cache = stat.lines().find_map(|l| l.strip_prefix("inactive_file "));
     let cache = cache
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -438,7 +457,57 @@ pub fn host_headroom() -> u64 {
 }
 
 /// Free host memory.
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "linux"))]
 pub fn host_headroom() -> u64 {
     host_available()
+}
+
+/// `(total, available)` physical bytes, or zeros when unknown.
+#[cfg(windows)]
+fn memory_status() -> (u64, u64) {
+    #[repr(C)]
+    #[allow(non_snake_case, dead_code)]
+    struct MemoryStatusEx {
+        dwLength: u32,
+        dwMemoryLoad: u32,
+        ullTotalPhys: u64,
+        ullAvailPhys: u64,
+        ullTotalPageFile: u64,
+        ullAvailPageFile: u64,
+        ullTotalVirtual: u64,
+        ullAvailVirtual: u64,
+        ullAvailExtendedVirtual: u64,
+    }
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        dwLength: size_of::<MemoryStatusEx>() as u32,
+        dwMemoryLoad: 0,
+        ullTotalPhys: 0,
+        ullAvailPhys: 0,
+        ullTotalPageFile: 0,
+        ullAvailPageFile: 0,
+        ullTotalVirtual: 0,
+        ullAvailVirtual: 0,
+        ullAvailExtendedVirtual: 0,
+    };
+    // SAFETY: `status` is writable and its `dwLength` is set.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        (0, 0)
+    } else {
+        (status.ullTotalPhys, status.ullAvailPhys)
+    }
+}
+
+/// Physical memory on this machine, or zero when unknown.
+#[cfg(windows)]
+pub fn host_memory() -> u64 {
+    memory_status().0
+}
+
+/// Host memory free without swapping, or zero when unknown.
+#[cfg(windows)]
+pub fn host_available() -> u64 {
+    memory_status().1
 }

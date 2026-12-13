@@ -15,6 +15,16 @@ static __device__ __forceinline__ float gi_load_f(const void* p, u64 idx, u32 fm
     return static_cast<const float*>(p)[idx];
 }
 
+static __device__ __forceinline__ float4 gi_load_f4(const void* p, u64 idx, u32 is_bf16) {
+    if (is_bf16 != 0u) {
+        uint2 u = *reinterpret_cast<const uint2*>(static_cast<const u16*>(p) + idx);
+        return make_float4(
+            __int_as_float(u.x << 16u), __int_as_float(u.x & 0xFFFF0000u),
+            __int_as_float(u.y << 16u), __int_as_float(u.y & 0xFFFF0000u));
+    }
+    return *reinterpret_cast<const float4*>(static_cast<const float*>(p) + idx);
+}
+
 static __device__ __forceinline__ u32 gi_load_bf16x2(const void* p, u64 idx, u32 is_bf16) {
     if (is_bf16 != 0u) {
         return *reinterpret_cast<const u32*>(static_cast<const u16*>(p) + idx);
@@ -185,6 +195,8 @@ extern "C" __global__ GI_POOL_BOUNDS void tessera_group_pool(
         if (g >= max_groups) return;
         u32 s = slots[r];
         if (s >= seqs) return;
+        // Only the last of repeated rows writes.
+        if (r + 1u < rows && slots[r + 1u] == s && positions[r + 1u] == p) return;
         __shared__ float s_sum[4];
         __shared__ float s_pool[128];
         __shared__ int s_row_idx[16];
@@ -244,6 +256,7 @@ extern "C" __global__ GI_POOL_BOUNDS void tessera_group_pool(
             u32 left = ratio;
             for (int r = int(rows) - 1; r >= 0 && left > 0u; r--) {
                 if (slots[r] != s) continue;
+                if (u32(r) + 1u < rows && slots[r + 1] == s && positions[r + 1] == positions[r]) continue;
                 u32 sub = positions[r] % ratio;
                 u64 bit = 1ull << sub;
                 if ((seen & bit) != 0ull) continue;
@@ -259,6 +272,7 @@ extern "C" __global__ GI_POOL_BOUNDS void tessera_group_pool(
         } else {
             for (u32 r = 0u; r < rows; r++) {
                 if (slots[r] != s) continue;
+                if (r + 1u < rows && slots[r + 1u] == s && positions[r + 1u] == positions[r]) continue;
                 u32 sub = positions[r] % ratio;
                 u64 rbase = raw_slot + u64(sub) * 2ull * u64(dim);
                 u64 src = u64(r) * u64(dim);
@@ -285,6 +299,7 @@ extern "C" __global__ GI_POOL_BOUNDS void tessera_group_pool(
     __shared__ float s_pool[128];
     for (u32 r = 0u; r < rows; r++) {
         if (slots[r] != s) continue;
+        if (r + 1u < rows && slots[r + 1u] == s && positions[r + 1u] == positions[r]) continue;
         u32 p = positions[r];
         u32 sub = p % ratio;
         u64 rbase = raw_slot + u64(sub) * 2ull * u64(dim);
@@ -327,6 +342,58 @@ struct alignas(16) gi_qt_smem {
     u16 k[2][32][136];
     u32 my_comp[8], max_comp, same_slot, r0, nr, j_begin, j_end, cur_slot, lim, j_lim;
 };
+
+struct alignas(16) gi_qt_mx8_smem {
+    u8 k[2][32][128];
+    u32 my_comp[8], max_comp, same_slot, r0, nr, j_begin, j_end, cur_slot, lim, j_lim;
+};
+
+template <typename SM>
+static __device__ __forceinline__ bool gi_qt_init(
+    SM& sm, const u32* slots, const u32* positions, u32 m0, u32 nm, u32 max_groups,
+    u32 ratio, u32 group_topk, u32 tile_groups, u32 tid, u32& r0) {
+    r0 = blockIdx.y << 3u;
+    u32 j_begin = blockIdx.x * tile_groups;
+    u32 j_end = min(j_begin + tile_groups, max_groups);
+    if (r0 >= nm || j_begin >= j_end) return false;
+    u32 nr = min(nm - r0, 8u);
+    if (tid < 8u) {
+        u32 ok = tid < nr;
+        u32 m = m0 + r0 + tid;
+        u32 cg = ok ? min(positions[m] / ratio, max_groups) : 0u;
+        u32 comp = (cg >= group_topk) ? cg : 0u;
+        sm.my_comp[tid] = comp;
+        u32 same = ok ? (slots[m] == slots[m0 + r0] ? 1u : 0u) : 1u;
+        for (u32 o = 1u; o < 8u; o <<= 1u) {
+            comp = max(comp, __shfl_xor_sync(0xFFu, comp, o));
+            same &= __shfl_xor_sync(0xFFu, same, o);
+        }
+        if (tid == 0u) {
+            sm.max_comp = comp;
+            sm.same_slot = same;
+            sm.r0 = r0;
+            sm.nr = nr;
+            sm.j_begin = j_begin;
+            sm.j_end = j_end;
+        }
+    }
+    prim::block_sync();
+    return sm.max_comp >= group_topk && sm.j_begin < sm.max_comp;
+}
+
+static __device__ __forceinline__ void gi_qt_load_k_fp8(
+    const void* grp, u8 dst[32][128], u32 slot, u32 ratio, u32 ctx_param, u32 page_shift,
+    const u32* page_table, u32 j0, u32 lim, u32 tid) {
+    u32 kr = tid >> 3u;
+    u32 c = tid & 7u;
+    u32 g = j0 + kr;
+    uint4 val = make_uint4(0u, 0u, 0u, 0u);
+    if (g < lim) {
+        u64 off = kv_row_at(page_table, slot, g * ratio, ctx_param, page_shift) * (128ull / u64(ratio));
+        val = __ldg(reinterpret_cast<const uint4*>(static_cast<const u8*>(grp) + off + u64(c) * 16ull));
+    }
+    *reinterpret_cast<uint4*>(&dst[kr][(c ^ (kr & 7u)) << 4u]) = val;
+}
 
 static __device__ __forceinline__ void gi_qt_load_k(
     const void* grp, u16 dst[32][136], u32 slot, u32 ratio, u32 ctx_param, u32 page_shift,
@@ -409,34 +476,10 @@ static __device__ __forceinline__ void gi_score_tc_body(
     u32 tid = threadIdx.x;
     u32 warp = tid >> 5u;
     u32 lane = tid & 31u;
-    u32 r0 = blockIdx.y << 3u;
+    u32 r0 = 0u;
+    if (!gi_qt_init(sm, slots, positions, m0, nm, max_groups, ratio, group_topk, tile_groups, tid, r0))
+        return;
     u32 lm = r0 + warp;
-    u32 j_begin = blockIdx.x * tile_groups;
-    u32 j_end = min(j_begin + tile_groups, max_groups);
-    if (r0 >= nm || j_begin >= j_end) return;
-    u32 nr = min(nm - r0, 8u);
-    if (tid < 8u) {
-        u32 ok = tid < nr;
-        u32 m = m0 + r0 + tid;
-        u32 cg = ok ? min(positions[m] / ratio, max_groups) : 0u;
-        u32 comp = (cg >= group_topk) ? cg : 0u;
-        sm.my_comp[tid] = comp;
-        u32 same = ok ? (slots[m] == slots[m0 + r0] ? 1u : 0u) : 1u;
-        for (u32 o = 1u; o < 8u; o <<= 1u) {
-            comp = max(comp, __shfl_xor_sync(0xFFu, comp, o));
-            same &= __shfl_xor_sync(0xFFu, same, o);
-        }
-        if (tid == 0u) {
-            sm.max_comp = comp;
-            sm.same_slot = same;
-            sm.r0 = r0;
-            sm.nr = nr;
-            sm.j_begin = j_begin;
-            sm.j_end = j_end;
-        }
-    }
-    prim::block_sync();
-    if (sm.max_comp < group_topk || sm.j_begin >= sm.max_comp) return;
 
     u32 rg = lane >> 2u;
     u32 t = lane & 3u;
@@ -547,6 +590,134 @@ static __device__ __forceinline__ void gi_score_tc_body(
     }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+static __device__ __forceinline__ void gi_load_q_mx8(
+    const void* q, const void* hw, u32 m, u32 heads, u32 h0, u32 rg, u32 t, u32 lane,
+    u32 q_bf16, u32 hw_bf16, u32 qr[4][4], u32 qsc[4], float& w0, float& w8) {
+    u64 qb = u64(m) * u64(heads) * 128ull + u64(h0) * 128ull;
+    u64 qr0 = qb + u64(rg) * 128ull;
+    u64 qr8 = qb + u64(rg + 8u) * 128ull;
+#pragma unroll
+    for (u32 ds = 0u; ds < 4u; ds++) {
+        u32 k0 = (ds << 5u) + (t << 2u);
+        float4 a0 = gi_load_f4(q, qr0 + k0, q_bf16);
+        float4 b0 = gi_load_f4(q, qr0 + k0 + 16u, q_bf16);
+        float4 a1 = gi_load_f4(q, qr8 + k0, q_bf16);
+        float4 b1 = gi_load_f4(q, qr8 + k0 + 16u, q_bf16);
+        float inv0, inv1;
+        u32 sc0 = mla_max4_scale(a0, b0, inv0);
+        u32 sc1 = mla_max4_scale(a1, b1, inv1);
+        qsc[ds] = (lane & 1u) ? sc1 : sc0;
+        qr[ds][0] = mla_pack4_fp8(a0, inv0);
+        qr[ds][1] = mla_pack4_fp8(a1, inv1);
+        qr[ds][2] = mla_pack4_fp8(b0, inv0);
+        qr[ds][3] = mla_pack4_fp8(b1, inv1);
+    }
+    w0 = gi_load_f(hw, u64(m) * u64(heads) + h0 + rg, hw_bf16);
+    w8 = gi_load_f(hw, u64(m) * u64(heads) + h0 + rg + 8u, hw_bf16);
+}
+
+static __device__ __forceinline__ void gi_mma_mx8_16h(
+    const u8 k_smem[32][128], const u32 qr[4][4], const u32 qsc[4], float w0, float w8,
+    u32 krow0, u32 k_ch_bit, u32 l_row7, float acc[8], bool first) {
+    float s0[4] = {}, s1[4] = {}, s2[4] = {}, s3[4] = {};
+#pragma unroll
+    for (u32 ds = 0u; ds < 4u; ds++) {
+        u32 k_sw = (((ds << 1u) | k_ch_bit) ^ l_row7) << 4u;
+        u32 kb[4];
+        attn_ldm_x4(kb, &k_smem[krow0][k_sw]);
+        mma::mma_mx8(s0, qr[ds], kb, qsc[ds], 0x7F7F7F7Fu);
+        mma::mma_mx8(s1, qr[ds], kb + 2u, qsc[ds], 0x7F7F7F7Fu);
+        attn_ldm_x4(kb, &k_smem[krow0 + 16u][k_sw]);
+        mma::mma_mx8(s2, qr[ds], kb, qsc[ds], 0x7F7F7F7Fu);
+        mma::mma_mx8(s3, qr[ds], kb + 2u, qsc[ds], 0x7F7F7F7Fu);
+    }
+    float part[8];
+    gi_relu_pair(part + 0u, s0, w0, w8);
+    gi_relu_pair(part + 2u, s1, w0, w8);
+    gi_relu_pair(part + 4u, s2, w0, w8);
+    gi_relu_pair(part + 6u, s3, w0, w8);
+#pragma unroll
+    for (u32 u = 0u; u < 8u; u++) acc[u] = first ? part[u] : (acc[u] + part[u]);
+}
+
+static __device__ __forceinline__ void gi_score_mx8_body(
+    const void* q, const void* hw, const void* grp,
+    const u32* slots, const u32* positions, float* scores,
+    const u32* page_table, u32 m0, u32 nm, u32 max_groups,
+    u32 ratio, u32 heads, u32 group_topk, u32 tile_groups, u32 ctx_param, u32 page_shift,
+    u32 q_bf16, u32 hw_bf16) {
+    __shared__ gi_qt_mx8_smem sm;
+    u32 tid = threadIdx.x;
+    u32 warp = tid >> 5u;
+    u32 lane = tid & 31u;
+    u32 r0 = 0u;
+    if (!gi_qt_init(sm, slots, positions, m0, nm, max_groups, ratio, group_topk, tile_groups, tid, r0))
+        return;
+    u32 lm = r0 + warp;
+    u32 rg = lane >> 2u;
+    u32 t = lane & 3u;
+    u32 qr[2][4][4];
+    u32 qsc[2][4];
+    float w0[2] = {}, w8[2] = {};
+    u32 my_comp = (warp < sm.nr) ? sm.my_comp[warp] : 0u;
+    if (my_comp >= group_topk && sm.j_begin < my_comp) {
+        u32 m = m0 + lm;
+        gi_load_q_mx8(q, hw, m, heads, 0u, rg, t, lane, q_bf16, hw_bf16, qr[0], qsc[0], w0[0], w8[0]);
+        if (heads >= 32u) {
+            gi_load_q_mx8(q, hw, m, heads, 16u, rg, t, lane, q_bf16, hw_bf16, qr[1], qsc[1], w0[1], w8[1]);
+        }
+    }
+    u32 krow0 = ((lane >> 4u) << 3u) + (lane & 7u);
+    u32 k_ch_bit = (lane >> 3u) & 1u;
+    u32 l_row7 = lane & 7u;
+    u32 passes = sm.same_slot ? 1u : sm.nr;
+    for (u32 pass = 0u; pass < passes; pass++) {
+        if (tid == 0u) {
+            sm.cur_slot = slots[m0 + sm.r0 + pass];
+            sm.lim = sm.same_slot ? sm.max_comp : sm.my_comp[pass];
+            sm.j_lim = min(sm.lim, sm.j_end);
+        }
+        prim::block_sync();
+        u32 st = 0u;
+        u32 j0 = sm.j_begin;
+        if (j0 < sm.j_lim) {
+            gi_qt_load_k_fp8(grp, sm.k[0], sm.cur_slot, ratio, ctx_param, page_shift, page_table, j0, sm.lim, tid);
+        }
+        prim::block_sync();
+        for (; j0 < sm.j_lim; j0 += 32u) {
+            u32 nst = st ^ 1u;
+            bool has_next = (j0 + 32u < sm.j_lim);
+            if (has_next) {
+                gi_qt_load_k_fp8(grp, sm.k[nst], sm.cur_slot, ratio, ctx_param, page_shift, page_table, j0 + 32u, sm.lim, tid);
+            }
+            bool active = sm.same_slot ? (my_comp >= group_topk && j0 < my_comp)
+                                       : (warp == pass && my_comp >= group_topk && j0 < my_comp);
+            if (active) {
+                float acc[8];
+                gi_mma_mx8_16h(sm.k[st], qr[0], qsc[0], w0[0], w8[0], krow0, k_ch_bit, l_row7, acc, true);
+                if (heads >= 32u) {
+                    gi_mma_mx8_16h(sm.k[st], qr[1], qsc[1], w0[1], w8[1], krow0, k_ch_bit, l_row7, acc, false);
+                }
+                if (heads > 32u) {
+                    u32 m = m0 + lm;
+                    for (u32 h0 = 32u; h0 < heads; h0 += 16u) {
+                        u32 qh[4][4], hsc[4];
+                        float hw0, hw8;
+                        gi_load_q_mx8(q, hw, m, heads, h0, rg, t, lane, q_bf16, hw_bf16, qh, hsc, hw0, hw8);
+                        gi_mma_mx8_16h(sm.k[st], qh, hsc, hw0, hw8, krow0, k_ch_bit, l_row7, acc, false);
+                    }
+                }
+                gi_qt_reduce_store(acc, scores, u64(lm) * u64(max_groups), j0, sm.j_end, my_comp, rg, t);
+            }
+            if (has_next) prim::block_sync();
+            st = nst;
+        }
+        if (pass + 1u < passes) prim::block_sync();
+    }
+}
+#endif
+
 static __device__ __forceinline__ void gi_score_gen_body(
     const void* q, const void* hw, const void* grp,
     const u32* slots, const u32* positions, float* scores,
@@ -640,17 +811,26 @@ static __device__ __forceinline__ void gi_topk_body(
             }
         }
         prim::block_sync();
-        if (tid == 0u) {
-            u32 rem = s_rem;
-            for (int b = 255; b >= 0; b--) {
-                u32 c = hist[b];
-                if (rem <= c) {
-                    s_prefix = pref | (u32(b) << shift);
-                    s_rem = rem;
-                    break;
-                }
-                rem -= c;
-            }
+        u32 c = hist[255u - tid];
+        u32 wsum = c;
+#pragma unroll
+        for (u32 o = 1u; o < 32u; o <<= 1u) {
+            u32 v = __shfl_up_sync(0xFFFFFFFFu, wsum, o);
+            if (lane >= o) wsum += v;
+        }
+        if (lane == 31u) s_scan[warp] = wsum;
+        prim::block_sync();
+        u32 wb = 0u;
+#pragma unroll
+        for (u32 w = 0u; w < 8u; w++) {
+            if (w < warp) wb += s_scan[w];
+        }
+        u32 incl = wb + wsum;
+        u32 excl = incl - c;
+        u32 rem = s_rem;
+        if (rem == 0u ? (tid == 0u) : (excl < rem && rem <= incl)) {
+            s_prefix = pref | ((255u - tid) << shift);
+            s_rem = (rem == 0u) ? 0u : (rem - excl);
         }
         prim::block_sync();
     }
@@ -691,25 +871,45 @@ static __device__ __forceinline__ void gi_topk_body(
 }
 
 #define GI_BATCH_THREADS 256
-extern "C" __global__ __launch_bounds__(GI_BATCH_THREADS) void tessera_group_batch(
-    const void* q, const void* hw, const void* grp,
-    const u32* slots, const u32* positions, float* scores, u32* out,
-    const u32* page_table, u32 mode, u32 m0, u32 nm, u32 max_groups,
-    u32 ratio, u32 heads, u32 dim, u32 group_topk, u32 cand_topk, u32 tile_groups,
-    u32 ctx_param, u32 page_shift, u32 q_bf16, u32 hw_bf16, u32 g_bf16) {
-    if (mode == 0u) {
-        gi_score_tc_body(
-            q, hw, grp, slots, positions, scores, page_table,
-            m0, nm, max_groups, ratio, heads, group_topk, tile_groups, ctx_param, page_shift,
-            q_bf16, hw_bf16, g_bf16);
-    } else if (mode == 1u) {
-        gi_score_gen_body(
-            q, hw, grp, slots, positions, scores, page_table,
-            m0, nm, max_groups, ratio, heads, dim, group_topk, ctx_param, page_shift,
-            q_bf16, hw_bf16, g_bf16);
-    } else {
-        gi_topk_body(scores, positions, out, m0, nm, max_groups, ratio, group_topk, cand_topk);
+#ifdef GI_BATCH_MIN_BLOCKS
+#define GI_BATCH_BOUNDS __launch_bounds__(GI_BATCH_THREADS, GI_BATCH_MIN_BLOCKS)
+#else
+#define GI_BATCH_BOUNDS __launch_bounds__(GI_BATCH_THREADS)
+#endif
+#define GI_BATCH_ENTRY(NAME, SCORE_BODY)                                                           \
+    extern "C" __global__ GI_BATCH_BOUNDS void NAME(                                               \
+        const void* q, const void* hw, const void* grp, const u32* slots, const u32* positions,    \
+        float* scores, u32* out, const u32* page_table, u32 mode, u32 m0, u32 nm, u32 max_groups,  \
+        u32 ratio, u32 heads, u32 dim, u32 group_topk, u32 cand_topk, u32 tile_groups,             \
+        u32 ctx_param, u32 page_shift, u32 q_bf16, u32 hw_bf16, u32 g_bf16) {                      \
+        if (mode == 0u) {                                                                          \
+            SCORE_BODY;                                                                            \
+        } else if (mode == 1u) {                                                                   \
+            gi_score_gen_body(q, hw, grp, slots, positions, scores, page_table, m0, nm,            \
+                              max_groups, ratio, heads, dim, group_topk, ctx_param, page_shift,    \
+                              q_bf16, hw_bf16, g_bf16);                                            \
+        } else {                                                                                   \
+            gi_topk_body(scores, positions, out, m0, nm, max_groups, ratio, group_topk,            \
+                         cand_topk);                                                               \
+        }                                                                                          \
     }
-}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#define GI_MX8_SCORE_CALL                                                                          \
+    gi_score_mx8_body(q, hw, grp, slots, positions, scores, page_table, m0, nm, max_groups, ratio, \
+                      heads, group_topk, tile_groups, ctx_param, page_shift, q_bf16, hw_bf16)
+#else
+#define GI_MX8_SCORE_CALL                                                                          \
+    gi_score_tc_body(q, hw, grp, slots, positions, scores, page_table, m0, nm, max_groups, ratio,  \
+                     heads, group_topk, tile_groups, ctx_param, page_shift, q_bf16, hw_bf16,       \
+                     g_bf16)
+#endif
+
+GI_BATCH_ENTRY(
+    tessera_group_batch,
+    gi_score_tc_body(q, hw, grp, slots, positions, scores, page_table, m0, nm, max_groups, ratio,
+                     heads, group_topk, tile_groups, ctx_param, page_shift, q_bf16, hw_bf16,
+                     g_bf16))
+GI_BATCH_ENTRY(tessera_group_batch_mx8, GI_MX8_SCORE_CALL)
 
 #endif

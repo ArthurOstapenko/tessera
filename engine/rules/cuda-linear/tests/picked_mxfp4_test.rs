@@ -2,12 +2,17 @@
 
 mod common;
 
+use tessera_rule_cases::testing::{
+    cuda::cuda_settings, cuda::cuda_sized, cuda::push_weight, cuda::ref_out, cuda::step_entry,
+    cuda::step_text,
+};
+
 use tessera_cuda_linear as _;
 
 use tessera_device_linear as _;
 
-use common::{act_in, assert_close, cuda_settings, cuda_settings_strict, cuda_sized, gpu_out};
-use common::{push_relu2, push_weight, rand_tensor, ref_out, step_entry, step_text};
+use common::{act_in, assert_close, cuda_settings_strict, gpu_out};
+use common::{push_relu2, rand_tensor};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
     DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, Placement, Port, Role,
@@ -356,6 +361,21 @@ fn picked_mxfp4_lowers() {
         assert_eq!(step_entry(&pm.steps[1]), GRP4);
         assert_eq!(pm.steps[1].kernel.load_key(), base_grp);
     }
+
+    // sm_121 defaults: evict=2 and bf16 narrow up to N=1024.
+    let gb10 = cuda_platform("sm_121", "NVIDIA GB10", 48, 273e9);
+    for (bf16, want) in [(true, NAR8), (false, WIDE)] {
+        let g512 = picked_graph(PickSpec::new(16, 8, 512, 4096).fl(u8::from(bf16)));
+        let d512 = mxfp4_dev(&gb10, bf16, Compute::Bf16);
+        let p512 = lower(&g512, 0, &[(Rows, 1)], &d512).unwrap();
+        assert_eq!(step_entry(&p512.steps[0]), want);
+        assert!(step_text(&p512.steps[0]).contains("#define MX4_EVICT 2"));
+    }
+    let mut ov = mxfp4_dev(&gb10, true, Compute::Bf16);
+    ov.knobs.parse("cuda_picked_mxfp4:narrow_max_n=0").unwrap();
+    let g512 = picked_graph(PickSpec::new(16, 8, 512, 4096).fl(1));
+    let pov = lower(&g512, 0, &[(Rows, 1)], &ov).unwrap();
+    assert_eq!(step_entry(&pov.steps[0]), WIDE);
 }
 
 #[test]
@@ -526,7 +546,7 @@ fn picked_mxfp4_cuda_parity() {
         (p(8, 4, 67, 32).sl(80, 7), 2, None, 0, WIDE),
         (p(8, 4, 131, 1056).sl(140, 5).fl(3), 2, None, 0, WIDE),
         (p(16, 4, 300, 1536).fl(8), 2, None, 0, WIDE),
-        (p(32, 4, 512, 2048).fl(7), 2, e4(2), 2, WIDE),
+        (p(32, 4, 1028, 2048).fl(7), 2, e4(2), 2, WIDE),
         (p(32, 4, 512, 2048).fl(14), 2, e4(1), 1, WIDE),
         (p(32, 4, 64, 2080).sl(72, 4).fl(6), 2, e4(2), 1, NAR4),
         (p(8, 4, 64, 4096).fl(1), 2, None, 0, NAR8),
@@ -656,7 +676,7 @@ fn picked_mxfp4_codes_scale() {
 
     let configs = [
         (1usize, 4u64, 300u64, 128u64, WIDE),
-        (1, 4, 300, 2048, WIDE),
+        (1, 4, 1028, 2048, WIDE),
         (1, 4, 64, 2048, NAR4),
         (1, 4, 64, 4096, NAR8),
         (6, 4, 300, 2048, GRP4),

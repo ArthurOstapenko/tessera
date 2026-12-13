@@ -65,7 +65,8 @@ TESSERA_FN void dh_x8(const u8* x, u32 x_bf16, u64 at, float (&v)[8]) {
 
 // Row `i`'s dots, summed in fast_gemv's order.
 TESSERA_FN void dh_exact(
-    const u16* w, const u8* x, u32 x_bf16, u32 rows, u32 k, u32 i, float (&acc)[DH_ROWS]) {
+    const u16* w, const u8* x, u32 x_bf16, u32 rows, u32 rmask, u32 k, u32 i,
+    float (&acc)[DH_ROWS]) {
     const u16* wr = w + u64(i) * k;
 #pragma unroll
     for (u32 r = 0u; r < DH_ROWS; r++) acc[r] = 0.0f;
@@ -80,9 +81,16 @@ TESSERA_FN void dh_exact(
             u32 e = c0 + c * 256u;
             if (e >= k) break;
             u32 ws[4] = {q[c].x, q[c].y, q[c].z, q[c].w};
+            float wv[8];
+#pragma unroll
+            for (u32 j = 0u; j < 8u; j++) {
+                u32 h = ws[j >> 1u];
+                wv[j] = __uint_as_float(j & 1u ? h & 0xffff0000u : h << 16u);
+            }
 #pragma unroll
             for (u32 r = 0u; r < DH_ROWS; r++) {
                 if (r >= rows) break;
+                if (((rmask >> r) & 1u) == 0u) continue;
                 float xv[8];
                 dh_x8(x, x_bf16, u64(r) * k + e, xv);
                 // The decode GEMV's order: each four elements last to first.
@@ -90,16 +98,16 @@ TESSERA_FN void dh_exact(
                 for (u32 q4 = 0u; q4 < 8u; q4 += 4u) {
 #pragma unroll
                     for (u32 j = q4 + 3u; j + 1u > q4; j--) {
-                        u32 h = ws[j >> 1u];
-                        float wv = __uint_as_float(j & 1u ? h & 0xffff0000u : h << 16u);
-                        acc[r] = fmaf(wv, xv[j], acc[r]);
+                        acc[r] = fmaf(wv[j], xv[j], acc[r]);
                     }
                 }
             }
         }
     }
 #pragma unroll
-    for (u32 r = 0u; r < DH_ROWS; r++) acc[r] = dh_warp_sum(acc[r]);
+    for (u32 r = 0u; r < DH_ROWS; r++) {
+        if (r < rows && ((rmask >> r) & 1u) != 0u) acc[r] = dh_warp_sum(acc[r]);
+    }
 }
 
 }  // namespace
@@ -238,11 +246,12 @@ extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_rescore(
             u32 j = __ffs(any) - 1u;
             u32 rmask = __shfl_sync(0xffffffffu, want, j);
             for (u32 r0 = 0u; r0 < rows; r0 += DH_ROWS) {
-                if (((rmask >> r0) & (DH_ROWS >= 32u ? ~0u : (1u << DH_ROWS) - 1u)) == 0u) continue;
+                u32 sub = (rmask >> r0) & (DH_ROWS >= 32u ? ~0u : (1u << DH_ROWS) - 1u);
+                if (sub == 0u) continue;
                 float acc[DH_ROWS];
-                dh_exact(w, x + r0 * xr, x_bf16, min(rows - r0, u32(DH_ROWS)), k, g + j, acc);
+                dh_exact(w, x + r0 * xr, x_bf16, min(rows - r0, u32(DH_ROWS)), sub, k, g + j, acc);
                 for (u32 r = 0u; r < DH_ROWS && r0 + r < rows && lane == 0u; r++) {
-                    if ((rmask >> (r0 + r)) & 1u) dh_better(acc[r], g + j, bv[r0 + r], bi[r0 + r]);
+                    if ((sub >> r) & 1u) dh_better(acc[r], g + j, bv[r0 + r], bi[r0 + r]);
                 }
             }
         }

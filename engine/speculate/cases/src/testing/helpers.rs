@@ -6,6 +6,7 @@ use tessera_engine::comm::Transport;
 use tessera_engine::kv::KvConfig;
 use tessera_engine::testing::{float_weights, gen_ids, open_ranked_target, req, two_place};
 use tessera_engine::{Engine, PleConfig, PleRowFormat, Recipe};
+use tessera_engine_hooks::sample::Weights;
 use tessera_graph::Graph;
 use tessera_interp::Tensor;
 use tessera_lower::Settings;
@@ -256,4 +257,25 @@ pub fn greedy_answers<P: AsRef<[u32]>>(base: &mut Engine, prompts: &[(P, usize)]
         .iter()
         .map(|(toks, max_tokens)| gen_ids(base, req(toks.as_ref(), *max_tokens)))
         .collect()
+}
+
+/// Exact probability mass assigned to `id` under `p`.
+pub(crate) fn prob(p: &Weights, id: u32) -> f64 {
+    let d = p.drawn(id, 0.0);
+    d.held as f64 / d.total as f64
+}
+
+/// Checks sample counts match `p` under chi-squared.
+pub(crate) fn assert_chi2(label: &str, counts: &[usize], n: usize, p: &Weights) {
+    let mut chi2 = 0.0f64;
+    for (id, &c) in counts.iter().enumerate() {
+        let pr = prob(p, id as u32);
+        if pr == 0.0 {
+            assert_eq!(c, 0, "{label}: nonzero count on zero-prob token {id}");
+        } else {
+            let exp = pr * n as f64;
+            chi2 += (c as f64 - exp).powi(2) / exp;
+        }
+    }
+    assert!(chi2 < 24.32, "{label}: chi2={chi2:.2}");
 }

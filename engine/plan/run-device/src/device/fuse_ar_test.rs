@@ -1,7 +1,10 @@
-use super::fuse_ar::{bind_args, check_add_norm, check_hc_post, direct_slot, slot_dead_after};
+use super::fuse_ar::{
+    bind_args, check_add_norm, check_hc_post, check_map_norm_with, check_narrow_add_norm,
+    check_narrow_step, direct_slot, slot_dead_after,
+};
 use tessera_gpukit::launch::Bound;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::kernels::AllReduce;
+use tessera_lower::kernels::{AllReduce, Map, MapStage, ReduceScatter};
 use tessera_lower::{
     Arg, ByBackend, Extent, Kernel, KernelRef, Launch, Needs, Output, Plan, Slot, Source, Step,
 };
@@ -144,9 +147,25 @@ fn fuse_ar_checks() {
     assert!(alias(8256, true, slot(5, 8256, true)).is_some());
     assert!(alias(8192, true, slot(2, 8192, true)).is_some());
     assert!(alias(8256, false, slot(2, 8256, false)).is_some());
-    // The fused kernel re-reads `src` while writing `out` and `save`.
-
-    // The unfused consumer reads `src` once.
+    let [a, b, c, d] = [0, 1, 3, 4].map(|i| slot(i, 6144, true));
+    let mp = two(
+        st(&[a], b, &[], ""),
+        st(&[b, s2, c], d, &[s2], "block_add_norm_save"),
+    );
+    let mg = check_add_norm(&mp, &mp.steps[0], 1, &mp.steps[1], &v, p_id).unwrap();
+    assert!(mg.io_bf16 && !mg.resid_bf16 && mg.w_bf16 && mg.out_bf16 && !mg.save_bf16);
+    assert!(!mg.ar_round_bf16);
+    let (nar_b, out_b) = (slot(5, 6144, true), slot(4, 6144, true));
+    let cn = |p: &Plan| check_narrow_add_norm(p, &p.steps[0], 1, 2, &v, p_id);
+    let ns = vec![
+        st(&[s0], s1, &[], ""),
+        st(&[s1], nar_b, &[], "narrow"),
+        st(&[nar_b, s2, c], out_b, &[s2], "block_add_norm_save"),
+    ];
+    let ng = cn(&pl(ns.clone(), None)).unwrap();
+    assert!(!ng.io_bf16 && ng.ar_round_bf16 && !ng.resid_bf16 && ng.out_bf16 && !ng.save_bf16);
+    assert!(cn(&pl(ns.clone(), Some(s1))).is_none());
+    assert!(cn(&pl(ns, Some(nar_b))).is_none());
     let over = |write: Slot, also: Slot| {
         let p = two(
             st(&[s0], s1, &[], ""),
@@ -154,8 +173,8 @@ fn fuse_ar_checks() {
         );
         check_add_norm(&p, &p.steps[0], 1, &p.steps[1], &v, p_id)
     };
-    assert!(over(s0, Slot::floats(4, 6144)).is_none());
-    assert!(over(Slot::floats(4, 6144), s0).is_none());
+    assert!(over(s0, Slot::floats(4, 6144)).is_some());
+    assert!(over(Slot::floats(4, 6144), s0).is_some());
     // Three-slot direct schedule avoids consecutive and wrap-around reuse.
     for count in [2usize, 3, 4, 5, 17, 278] {
         let sched: Vec<usize> = (0..count).map(|i| direct_slot(i, count)).collect();
@@ -273,4 +292,74 @@ fn hc_post_gates() {
     // A live all-reduce output blocks the fold.
     let live = pl(p.steps, Some(Slot::floats(1, hidden)));
     assert!(post(&live, &live.steps[1], &vals).is_none());
+}
+
+#[test]
+fn rs_map_norm_checks() {
+    let (rows, width) = (512usize, 6144usize);
+    let (len, total) = (rows * width, rows * width * 4);
+    let (rs_f32, nar_b, resid, sum) = (
+        slot(1, len, false),
+        slot(2, len, true),
+        slot(3, len, false),
+        slot(4, len, false),
+    );
+    let (w, out) = (slot(5, width, true), slot(6, len, true));
+    let mk_rs = |bf16, dst| {
+        let mut s = base(
+            KernelRef::new(ReduceScatter {
+                start: 0,
+                total,
+                wire: DType::Fp8,
+                bf16,
+            }),
+            dst,
+        );
+        s.reads = vec![slot(0, total, bf16)];
+        s
+    };
+    let mk_map = |stage| {
+        let mut s = base(
+            KernelRef::new(Map(
+                vec![stage],
+                vec![None],
+                vec![F32_FORM, BF16_FORM],
+                F32_FORM,
+                true,
+            )),
+            sum,
+        );
+        s.reads = vec![resid, nar_b];
+        s
+    };
+    let (rs, add) = (mk_rs(false, rs_f32), mk_map(MapStage::Add));
+    let (norm, nar) = (
+        st(&[sum, w], out, &[], "block_norm"),
+        st(&[rs_f32], nar_b, &[], "narrow"),
+    );
+    let vals = [rows as u32, width as u32, 1e-5f32.to_bits()];
+    let addr = |s: Slot| (s.buffer as u64 + 1) * 1000;
+    let run =
+        |p: &Plan, ar, a, n, ov| check_map_norm_with(p, &p.steps[0], ar, a, n, &vals, ov, addr);
+    let plan = pl(vec![rs.clone(), nar, add.clone(), norm.clone()], Some(sum));
+    let narrowed = check_narrow_step(&plan, &plan.steps[0], 1).unwrap();
+    let got = run(&plan, (narrowed, true), 2, 3, None).unwrap();
+    assert_eq!(
+        (got.rows, got.width, got.save, got.ar_round_bf16),
+        (rows, width, Some(5000), true)
+    );
+    // Aliased output over residual requires a scratch redirect.
+    let norm_alias = st(&[sum, w], slot(3, len, true), &[], "block_norm");
+    let aliased = pl(vec![rs.clone(), add.clone(), norm_alias], Some(sum));
+    assert!(run(&aliased, (nar_b, false), 1, 2, None).is_none());
+    assert_eq!(
+        run(&aliased, (nar_b, false), 1, 2, Some(9999)).unwrap().out,
+        9999
+    );
+    // Dead sum elides save and non-add map is rejected.
+    let p2 = pl(vec![mk_rs(true, nar_b), add, norm.clone()], None);
+    let g2 = run(&p2, (nar_b, false), 1, 2, None).unwrap();
+    assert_eq!((g2.save, g2.io_bf16, g2.ar_round_bf16), (None, true, false));
+    let bad = pl(vec![rs, mk_map(MapStage::Mul), norm], None);
+    assert!(run(&bad, (nar_b, false), 1, 2, None).is_none());
 }

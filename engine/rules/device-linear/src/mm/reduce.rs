@@ -86,11 +86,7 @@ fn mm_red_load(r: &FastMmReduce, _: usize) -> Option<Load> {
 }
 
 fn mm_red_launches(r: &FastMmReduce, step: &Step) -> Vec<Launch> {
-    let shape = Shape::Grid {
-        across: (r.m * r.n).div_ceil(256),
-        down: 1,
-        threads: 256,
-    };
+    let shape = Shape::grid(((r.m * r.n).div_ceil(256), 1), 256);
     let pick = |ok, i| step.read(if ok { i } else { 0 });
     let args = vec![
         step.read(0),
@@ -102,7 +98,7 @@ fn mm_red_launches(r: &FastMmReduce, step: &Step) -> Vec<Launch> {
         Arg::count(r.ks),
         Arg::value(&r.mode),
     ];
-    vec![Launch { args, shape }]
+    crate::one_launch(args, shape)
 }
 
 /// Drafts a matmul and, when split, its reduction.

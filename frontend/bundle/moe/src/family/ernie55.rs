@@ -227,6 +227,10 @@ impl Offer for ErnieOffer {
         self.inner.mixed_widths(name)
     }
 
+    fn is_decoded_float(&self, name: &str) -> bool {
+        !self.synthetic.contains_key(name) && self.inner.is_decoded_float(name)
+    }
+
     fn i64s(&self, name: &str) -> Read<Vec<i64>> {
         self.inner.i64s(name)
     }

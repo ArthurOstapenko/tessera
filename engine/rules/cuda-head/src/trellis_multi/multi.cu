@@ -36,6 +36,9 @@ constexpr u32 TM_THREADS = 256u;
 #ifndef TM_MIN_BLK
 #define TM_MIN_BLK TM_BLK_DEF
 #endif
+#ifndef TM_EVICT
+#define TM_EVICT 1
+#endif
 
 namespace {
 
@@ -48,13 +51,52 @@ union alignas(16) tm_smem {
 using tm_smem = trellis::stage_smem<float[8u * TM_NT][128], 256u * TM_K2>;
 #endif
 
-#if TM_SWIGLU && TM_DIRECT && TM_K2 == 8u
+#if TM_SWIGLU && !TM_SPLIT && TM_DIRECT && TM_K2 == 8u
 static __device__ __forceinline__ u64 tm_evict_pol() {
     u64 pol = 0ull;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if TM_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
 #endif
     return pol;
+}
+
+static __device__ __forceinline__ u32 tm_ld_k4(const u8* p, u64 pol) {
+#if TM_EVICT
+    return trellis::ld_k4_evict(p, pol);
+#else
+    (void)pol;
+    return trellis::ld_nc_u32(p);
+#endif
+}
+#endif
+
+#if !TM_EVICT && (!TM_SWIGLU || TM_SPLIT) && TM_DIRECT && TM_K2 == 8u
+template <u32 BOOK, u32 NT, typename StageX, typename Acc>
+static __device__ __forceinline__ void tm_direct_k4_noevict(
+    const u8* gb, u32 j, u32 lane, const trellis::word_map& wm, const u32* btab,
+    StageX&& stage_x, Acc* acc) {
+    const u8* wg = gb + (j << 7u) + (lane << 2u);
+    u32 raw[4];
+#pragma unroll
+    for (u32 u = 0u; u < 4u; u++) raw[u] = trellis::ld_nc_u32(wg + (u << 10u));
+    stage_x();
+    prim::block_sync();
+    const u32* xb = btab + (lane << 1u);
+TESSERA_SM70_U1
+    for (u32 u = 0u; u < 8u; u++) {
+        u32 wv = raw[u & 3u], fa[4];
+        if (u < 4u) raw[u] = trellis::ld_nc_u32(wg + ((u + 4u) << 10u));
+        trellis::decode_word<4u, BOOK>(wv, wm, fa);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+        trellis::sm70_btab_mma<NT>(fa, xb, 512u, u * 64u, lane, acc);
+#else
+#pragma unroll
+        for (u32 ti = 0u; ti < NT; ti++) {
+            uint2 b2 = *reinterpret_cast<const uint2*>(xb + ti * 512u + u * 64u);
+            u32 fb[2] = {b2.x, b2.y}; trellis::mma_m16n8k16(acc[ti], fa, fb);
+        }
+#endif
+    }
 }
 #endif
 
@@ -133,7 +175,11 @@ static __device__ __forceinline__ void tm_mma_tile(
 #endif
 #if TM_DIRECT && TM_K2 == 8u
     (void)blk_per;
+#if TM_EVICT || (TM_SWIGLU && !TM_SPLIT)
     trellis::blk_direct_k4<BOOK, NT>(gb, j, lane, wm, sm.k.btab, [&]() {
+#else
+    tm_direct_k4_noevict<BOOK, NT>(gb, j, lane, wm, sm.k.btab, [&]() {
+#endif
         if (j < nr) {
             u32 col = (ib0 << 7u) + (lane << 2u);
             float sc[4]; trellis::load4(su + col, sc);
@@ -143,8 +189,9 @@ static __device__ __forceinline__ void tm_mma_tile(
     }, dst_acc);
 #else
     constexpr u32 CHUNK = 4u / NT;
+    constexpr bool EVICT = TM_EVICT != 0;
     bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
-    u32 nw[trellis::blk_regs<K2>]; trellis::blk_load_k2<K2, true>(gb, tid, aligned, nw);
+    u32 nw[trellis::blk_regs<K2>]; trellis::blk_load_k2<K2, EVICT>(gb, tid, aligned, nw);
     for (u32 c0 = 0u; c0 < blk_per; c0 += CHUNK) {
         u32 nb = min(CHUNK, blk_per - c0);
         if (c0 > 0u) prim::block_sync();
@@ -155,7 +202,7 @@ static __device__ __forceinline__ void tm_mma_tile(
             for (u32 r = rb; r < nr; r += wpb)
                 tm_stage_row(x + u64(r0 + r) * k + col, sc, sm.k.btab + ((r >> 3u) * nb + b) * 512u, r & 7u, lane);
         }
-        trellis::blk_stream_k2<K2, BOOK, NT, true>(
+        trellis::blk_stream_k2<K2, BOOK, NT, EVICT>(
             gb, sG, c0, nb, blk_per, tid, j, aligned, wm, nw, sm.k.wtiles, sm.k.btab + (lane << 1u), nb * 512u, dst_acc);
     }
 #endif
@@ -165,7 +212,7 @@ static __device__ __forceinline__ void tm_mma_tile(
     trellis::scale_acc<BOOK, NT>(acc);
 }
 
-#if TM_SWIGLU && TM_DIRECT && TM_K2 == 8u
+#if TM_SWIGLU && !TM_SPLIT && TM_DIRECT && TM_K2 == 8u
 template <u32 BOOK, u32 NT>
 static __device__ __forceinline__ void tm_direct_swiglu(
     const trellis::x_t* x, const u8* wg_w, const float* sug, const u8* wu_w, const float* suu,
@@ -178,7 +225,7 @@ static __device__ __forceinline__ void tm_direct_swiglu(
     u64 pol = tm_evict_pol();
     u32 rg[4], ru[4];
 #pragma unroll
-    for (u32 u = 0u; u < 4u; u++) rg[u] = trellis::ld_k4_evict(pg + (u << 10u), pol);
+    for (u32 u = 0u; u < 4u; u++) rg[u] = tm_ld_k4(pg + (u << 10u), pol);
     u32 col = (ib0 << 7u) + (lane << 2u);
     if (j < nr) {
         float sc[4]; trellis::load4(sug + col, sc);
@@ -201,8 +248,8 @@ static __device__ __forceinline__ void tm_direct_swiglu(
 TESSERA_SM70_U1
     for (u32 u = 0u; u < 8u; u++) {
         u32 wv = rg[u & 3u], fa[4];
-        if (u < 4u) rg[u] = trellis::ld_k4_evict(pg + ((u + 4u) << 10u), pol);
-        else ru[u - 4u] = trellis::ld_k4_evict(pu + ((u - 4u) << 10u), pol);
+        if (u < 4u) rg[u] = tm_ld_k4(pg + ((u + 4u) << 10u), pol);
+        else ru[u - 4u] = tm_ld_k4(pu + ((u - 4u) << 10u), pol);
         trellis::decode_word<4u, BOOK>(wv, wm, fa);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
         trellis::sm70_btab_mma<NT>(fa, xb, 512u, u * 64u, lane, dg);
@@ -226,7 +273,7 @@ TESSERA_SM70_U1
 TESSERA_SM70_U1
     for (u32 u = 0u; u < 8u; u++) {
         u32 wv = ru[u & 3u], fa[4];
-        if (u < 4u) ru[u] = trellis::ld_k4_evict(pu + ((u + 4u) << 10u), pol);
+        if (u < 4u) ru[u] = tm_ld_k4(pu + ((u + 4u) << 10u), pol);
         trellis::decode_word<4u, BOOK>(wv, wm, fa);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
         trellis::sm70_btab_mma<NT>(fa, xb, 512u, u * 64u, lane, du);
@@ -313,26 +360,23 @@ extern "C" __global__ __launch_bounds__(TM_THREADS, TM_MIN_BLK) void tm_swiglu(
 #if TM_SPLIT
     __shared__ u32 is_last;
 #endif
-    u32 nblk = n >> 7u, ob = blockIdx.x % nblk, p = blockIdx.x / nblk, r0 = blockIdx.y * (8u * TM_NT);
+    u32 nblk = n >> 7u, r0 = blockIdx.y * (8u * TM_NT);
+#if TM_SPLIT
+    u32 pair = blockIdx.x & 1u, idx = blockIdx.x >> 1u, ob = idx % nblk, p = idx / nblk;
+#else
+    u32 ob = blockIdx.x % nblk, p = blockIdx.x / nblk;
+#endif
     if (ob >= nblk || p >= ks || r0 >= m) return;
     u32 nr = min(8u * TM_NT, m - r0), tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
     u32 blk_per = (k >> 7u) / ks, ib0 = p * blk_per;
-    float ag[TM_NT][4], au[TM_NT][4];
-#if TM_DIRECT && TM_K2 == 8u
-    (void)blk_per;
-    tm_direct_swiglu<TM_BOOK, TM_NT>(x, wg, sug, wu, suu, ib0, ob, n, k, r0, nr, sm, ag, au);
-#else
-    tm_mma_tile<TM_K2, TM_BOOK, TM_NT>(x, wg, sug, ib0, blk_per, ob, n, k, r0, nr, sm, ag);
-    prim::block_sync();
-    tm_mma_tile<TM_K2, TM_BOOK, TM_NT>(x, wu, suu, ib0, blk_per, ob, n, k, r0, nr, sm, au);
-#endif
     u32 col = (j << 4u) + (lane >> 2u), c = lane & 3u, base = (ob << 7u) + (lane << 2u);
 #if TM_SPLIT
+    float acc[TM_NT][4];
+    tm_mma_tile<TM_K2, TM_BOOK, TM_NT>(
+        x, pair ? wu : wg, pair ? suu : sug, ib0, blk_per, ob, n, k, r0, nr, sm, acc);
     u64 pstride = u64(m) * 128u;
-    float* ppg = part + (u64(ob) * ks + p) * pstride * 2u;
-    tm_store_part<TM_NT>(ag, ppg, r0, m, col, c);
-    tm_store_part<TM_NT>(au, ppg + pstride, r0, m, col, c);
-    if (!tm_split_arrive(cnt, blockIdx.y * nblk + ob, ks, tid, is_last)) return;
+    tm_store_part<TM_NT>(acc, part + ((u64(ob) * ks + p) * 2u + pair) * pstride, r0, m, col, c);
+    if (!tm_split_arrive(cnt, blockIdx.y * nblk + ob, 2u * ks, tid, is_last)) return;
     float sg[4], su[4]; trellis::load4(svg + base, sg); trellis::load4(svu + base, su);
     u64 ob_base = u64(ob) * ks * pstride * 2u + (lane << 2u);
     for (u32 dr = j; dr < nr; dr += 8u) {
@@ -354,6 +398,15 @@ extern "C" __global__ __launch_bounds__(TM_THREADS, TM_MIN_BLK) void tm_swiglu(
         trellis::store_y4(out + u64(r) * n + base, make_float4(vu[0], vu[1], vu[2], vu[3]));
     }
 #else
+    float ag[TM_NT][4], au[TM_NT][4];
+#if TM_DIRECT && TM_K2 == 8u
+    (void)blk_per;
+    tm_direct_swiglu<TM_BOOK, TM_NT>(x, wg, sug, wu, suu, ib0, ob, n, k, r0, nr, sm, ag, au);
+#else
+    tm_mma_tile<TM_K2, TM_BOOK, TM_NT>(x, wg, sug, ib0, blk_per, ob, n, k, r0, nr, sm, ag);
+    prim::block_sync();
+    tm_mma_tile<TM_K2, TM_BOOK, TM_NT>(x, wu, suu, ib0, blk_per, ob, n, k, r0, nr, sm, au);
+#endif
     (void)part; (void)cnt;
     float sg[4], su[4]; trellis::load4(svg + base, sg); trellis::load4(svu + base, su);
     tm_stage_acc<TM_NT>(ag, nr, col, c, sm.out);

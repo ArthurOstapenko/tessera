@@ -1,11 +1,9 @@
 use super::interleave::{Cooldown, Interleave};
-use crate::batch_spec::{ActiveSeq, Admitted, BatchCore, KeepRule, Verified};
-use crate::mtp_draft::MtpDrafter;
+use crate::batch_spec::{ActiveSeq, Admitted, BatchCore};
 use crate::spec_len::{CostModel, SpecLen};
-use tessera_engine_hooks::{
-    Error, ExactAdopt, Hooks, Kept, Lanes, Row, TapsBuf, TapsIn, VerifyOut,
-};
+use tessera_engine_hooks::{Error, ExactAdopt, Hooks, Kept, Lanes, Row, TapsBuf, TapsIn};
 use tessera_speculate_core::adaptive::{BatchAdaptive, SlotRates};
+use tessera_speculate_draft::{DflyDrafter, MtpDrafter};
 
 /// Paged drafter peer synchronized with target kept KV growth.
 pub trait KeptPeer {
@@ -45,9 +43,31 @@ macro_rules! impl_kept_peer {
         }
     };
 }
-pub(crate) use impl_kept_peer;
 
 impl_kept_peer!(MtpDrafter);
+impl_kept_peer!(DflyDrafter);
+
+impl KeptPeer for () {
+    fn peer_lanes(&self) -> Option<&Lanes> {
+        None
+    }
+    fn peer_lanes_mut(&mut self) -> Option<&mut Lanes> {
+        None
+    }
+    fn peer_max_pages(&self) -> usize {
+        usize::MAX
+    }
+    fn peer_resize(&mut self, target: usize) -> Result<usize, Error> {
+        Ok(target)
+    }
+    fn peer_copy_pages(
+        &mut self,
+        _page: usize,
+        _copies: &[tessera_kv::PageCopy],
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+}
 
 pub(crate) fn dual_max_pool_pages(core: &BatchCore<'_>, peer: &impl KeptPeer) -> usize {
     let base = core.target.max_pool_pages();
@@ -79,7 +99,7 @@ pub(crate) fn dual_grow_kv_pool(
     Ok(got > cur)
 }
 
-fn dual_with_growth<P: KeptPeer>(
+pub(crate) fn dual_with_growth<P: KeptPeer>(
     core: &mut BatchCore<'_>,
     peer: &mut P,
     mut grow: impl FnMut(&mut BatchCore<'_>, &mut P) -> Result<(), Error>,
@@ -128,7 +148,7 @@ fn sync_kept_copies(
     })
 }
 
-pub fn dual_ensure_pages(
+pub(crate) fn dual_ensure_pages(
     core: &mut BatchCore<'_>,
     peer: &mut impl KeptPeer,
     rows: &[Row],
@@ -143,7 +163,7 @@ pub fn dual_ensure_pages(
     })
 }
 
-pub fn dual_ensure_slot_pages(
+pub(crate) fn dual_ensure_slot_pages(
     core: &mut BatchCore<'_>,
     peer: &mut impl KeptPeer,
     slot: u32,
@@ -161,7 +181,7 @@ pub fn dual_ensure_slot_pages(
     })
 }
 
-pub fn taps_slice(buf: &TapsBuf, row_off: usize, rows: usize, width: usize) -> TapsIn<'_> {
+pub(crate) fn taps_slice(buf: &TapsBuf, row_off: usize, rows: usize, width: usize) -> TapsIn<'_> {
     match buf {
         TapsBuf::Device { addr, .. } => TapsIn::Device {
             addr: *addr + (row_off * width * 4) as u64,
@@ -172,57 +192,12 @@ pub fn taps_slice(buf: &TapsBuf, row_off: usize, rows: usize, width: usize) -> T
     }
 }
 
-type DualInit<'a> = (
-    BatchCore<'a>,
-    SpecLen,
-    BatchAdaptive,
-    Option<(usize, usize)>,
-    usize,
-);
-pub(crate) fn open_dual_core<'a>(
-    target: &'a mut dyn Hooks,
-    peer_width: usize,
-    peer_slots: usize,
-    peer_ctx: Option<usize>,
-    draft_k: usize,
-    cost: CostModel,
-) -> Result<DualInit<'a>, Error> {
-    let tap_width = target.tap_width().ok_or(Error::Taps)?;
-    if tap_width != peer_width {
-        return Err(Error::Rows);
-    }
-    let slots = target.slots().min(peer_slots);
-    let max_ctx = peer_ctx.map_or(target.context(), |c| target.context().min(c));
-    let moe = target.moe_shape();
-    let spec_len = SpecLen::fixed(draft_k).with_cost(cost);
-    let adaptive = init_adaptive(&spec_len, moe);
-    Ok((
-        BatchCore::new(target, slots, max_ctx, true),
-        spec_len,
-        adaptive,
-        moe,
-        tap_width,
-    ))
-}
-
 pub(crate) fn init_adaptive(sl: &SpecLen, moe: Option<(usize, usize)>) -> BatchAdaptive {
     let c = &sl.cost;
     BatchAdaptive::new(sl.max_k(), (c.base_ms, c.per_row_ms, c.draft_round_ms), moe)
 }
 
-pub fn set_spec_len(
-    adaptive: &mut BatchAdaptive,
-    spec_ref: &mut SpecLen,
-    spec_len: SpecLen,
-    moe: Option<(usize, usize)>,
-) {
-    let tokens = adaptive.tokens().clone();
-    *adaptive = init_adaptive(&spec_len, moe);
-    adaptive.set_tokens(tokens);
-    *spec_ref = spec_len;
-}
-
-pub fn admit_dual_queue<T: Default>(
+pub(crate) fn admit_dual_queue<T: Default>(
     core: &mut BatchCore<'_>,
     already_busy: bool,
     reuse: bool,
@@ -252,28 +227,18 @@ pub fn admit_dual_queue<T: Default>(
     out
 }
 
-/// Verifies one DFlash or DFly slot and marks kept rows.
-pub fn step_verified_seq(
-    core: &mut BatchCore<'_>,
-    adaptive: &mut BatchAdaptive,
-    (seq, rates, spec): (&mut ActiveSeq, &mut SlotRates, &mut SpecLen),
-    span: (usize, usize),
-    out: &mut VerifyOut,
-    keep: &mut [bool],
-    (ranked, observe_spec, last_lp): (bool, bool, Option<&[f32]>),
-) -> Verified {
-    let rule = KeepRule::taken(ranked);
-    let v = seq.verified(span, out, (core.max_ctx, &mut core.hash), rule);
-    v.mark(keep);
-    let tally = (span.1, v.accepted);
-    observe_verified(
-        adaptive,
-        (seq, rates, spec),
-        tally,
-        (observe_spec, last_lp),
-        &v.committed,
-    );
-    v
+/// Admits waiting requests with their kept adopts.
+pub(crate) fn admit_kept_queue(core: &mut BatchCore<'_>, busy: bool, reuse: bool) -> Vec<Admitted> {
+    let exact = reuse && core.target.exact_tail_reusable();
+    let rows = admit_dual_queue(core, busy, reuse, |kept, tokens, limit| {
+        kept.admit_any(tokens, limit, (exact, 0))
+            .map(|a| (a.slot, a))
+    });
+    let mut out = Vec::with_capacity(rows.len());
+    for (item, adopt) in rows {
+        out.push(Admitted { adopt, ..item });
+    }
+    out
 }
 
 /// Feeds one verified round to the draft trackers.
@@ -302,6 +267,8 @@ pub(crate) fn observe_verified(
 
 pub struct DualCfg {
     pub spec_len: SpecLen,
+    pub(crate) boot_spec: SpecLen,
+    pub(crate) spec_sync: bool,
     pub adaptive: BatchAdaptive,
     pub(crate) moe: Option<(usize, usize)>,
     pub pending_timing: Option<(u32, f64)>,
@@ -318,65 +285,49 @@ impl DualCfg {
         max_k: usize,
         cost: CostModel,
     ) -> Result<(BatchCore<'_>, Self), Error> {
-        let (core, spec_len, adaptive, moe, tap_width) = open_dual_core(
-            target,
-            drafter_taps,
-            drafter_slots,
-            drafter_ctx,
-            max_k,
-            cost,
-        )?;
-        let interleave = Box::new(Cooldown::default());
-        Ok((
-            core,
-            Self {
-                spec_len,
-                adaptive,
-                moe,
-                pending_timing: None,
-                tap_width,
-                interleave,
-            },
-        ))
+        let tap_width = target.tap_width().ok_or(Error::Taps)?;
+        if tap_width != drafter_taps {
+            return Err(Error::Rows);
+        }
+        let slots = target.slots().min(drafter_slots);
+        let max_ctx = drafter_ctx.map_or(target.context(), |c| target.context().min(c));
+        let spec_len = SpecLen::fixed(max_k).with_cost(cost);
+        let mut cfg = Self::of(spec_len, target.moe_shape());
+        cfg.tap_width = tap_width;
+        Ok((BatchCore::new(target, slots, max_ctx, true), cfg))
+    }
+
+    pub(crate) fn of(spec_len: SpecLen, moe: Option<(usize, usize)>) -> Self {
+        let adaptive = init_adaptive(&spec_len, moe);
+        Self {
+            boot_spec: spec_len.clone(),
+            spec_len,
+            spec_sync: false,
+            adaptive,
+            moe,
+            pending_timing: None,
+            tap_width: 0,
+            interleave: Box::new(Cooldown::default()),
+        }
     }
 
     pub fn set_spec_len(&mut self, spec_len: SpecLen) {
-        set_spec_len(&mut self.adaptive, &mut self.spec_len, spec_len, self.moe);
+        self.boot_spec = spec_len.clone();
+        self.apply_spec_len(spec_len);
     }
-}
 
-pub fn record_round_timing(
-    pending: &mut Option<(u32, f64)>,
-    adaptive: bool,
-    steady: bool,
-    target: &dyn Hooks,
-    rows: usize,
-    started: std::time::Instant,
-) {
-    if adaptive && steady && target.rank().is_none_or(|r| r == 0) {
-        *pending = Some((rows as u32, started.elapsed().as_secs_f64() * 1e3));
+    /// Re-derives `spec_len` from the boot policy, keeping learned timing.
+    pub(crate) fn tune_spec_len(&mut self, knob: &dyn Fn(&str, &str) -> Option<usize>) {
+        let timing = *self.spec_len.timing();
+        let mut next = self.boot_spec.tuned(knob);
+        next.sync_timing(&timing);
+        self.apply_spec_len(next);
     }
-}
 
-/// `RoundHost` basics for hosts with `core`, `active` and `prefilling`.
-#[macro_export]
-macro_rules! dual_round_basics {
-    () => {
-        fn core(&mut self) -> &mut $crate::dfly_host::BatchCore<'a> {
-            &mut self.core
-        }
-        fn counts(&self) -> (usize, usize) {
-            let running = self.active.len() + self.prefilling.len();
-            (running, self.core.waiting.len())
-        }
-        fn collect_cancelled(&self) -> Vec<u32> {
-            let mut out = Vec::new();
-            for s in &self.active {
-                if s.seq.cancelled {
-                    out.push(s.seq.slot);
-                }
-            }
-            out
-        }
-    };
+    pub(crate) fn apply_spec_len(&mut self, spec_len: SpecLen) {
+        let tokens = self.adaptive.tokens().clone();
+        self.adaptive = init_adaptive(&spec_len, self.moe);
+        self.adaptive.set_tokens(tokens);
+        self.spec_len = spec_len;
+    }
 }

@@ -247,6 +247,30 @@ pub fn split_batch(g: &Graph, entry: usize) -> Result<Graph, VerifyError> {
             map_b[i] = id;
         }
     }
+    for (ri, r) in g.regions.iter().enumerate() {
+        if split_regions[ri] || r.kind == Composite::Model || r.start >= r.end {
+            continue;
+        }
+        let span = r.start.0 as usize..r.end.0 as usize;
+        if span
+            .clone()
+            .any(|i| clone_node[i] || post_split[i] || row_input[i])
+        {
+            continue;
+        }
+        let start = map_post[r.start.0 as usize];
+        let end = NodeId(map_post[r.end.0 as usize - 1].0 + 1);
+        let outputs = r.outputs.iter().map(|o| map_post[o.0 as usize]).collect();
+        let inputs = out.reads(start, end);
+        out.regions.push(Region {
+            kind: r.kind,
+            start,
+            end,
+            inputs,
+            outputs,
+            named: r.named.clone(),
+        });
+    }
 
     // Emit half A, then half B, duplicating regions.
     for half in 0..2 {

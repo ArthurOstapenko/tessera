@@ -239,11 +239,7 @@ fn load(t: &TiledMetal, _: usize) -> Option<Load> {
 }
 
 fn grid1d(across: usize) -> Shape {
-    Shape::Grid {
-        across,
-        down: 1,
-        threads: THREADS,
-    }
+    Shape::grid((across, 1), THREADS)
 }
 
 fn launches(t: &TiledMetal, step: &Step) -> Vec<Launch> {
@@ -544,28 +540,15 @@ struct ThinMetal {
     product: Product,
 }
 
-const THIN_F32: [&str; 8] = [
-    "thin_metal_f32_n1",
-    "thin_metal_f32_n2",
-    "thin_metal_f32_n3",
-    "thin_metal_f32_n4",
-    "thin_metal_f32_n5",
-    "thin_metal_f32_n6",
-    "thin_metal_f32_n7",
-    "thin_metal_f32_n8",
-];
-const THIN_BF16: [&str; 8] = [
-    "thin_metal_bf16_n1",
-    "thin_metal_bf16_n2",
-    "thin_metal_bf16_n3",
-    "thin_metal_bf16_n4",
-    "thin_metal_bf16_n5",
-    "thin_metal_bf16_n6",
-    "thin_metal_bf16_n7",
-    "thin_metal_bf16_n8",
-];
+macro_rules! thin_set {
+    ($f:literal) => {
+        names!(["thin_metal_" $f] "_n1" "_n2" "_n3" "_n4" "_n5" "_n6" "_n7" "_n8")
+    };
+}
 
 fn thin_source(t: &ThinMetal) -> Source {
+    const THIN_F32: [&str; 8] = thin_set!("f32");
+    const THIN_BF16: [&str; 8] = thin_set!("bf16");
     let f = t.product.form.name() == BF16_FORM.name();
     Source::metal(
         SOURCE,
@@ -675,7 +658,7 @@ fn peel_row_slice(
 }
 
 /// Peels optional row slices from both K-concat RMS branches.
-pub(crate) fn peel_cat_slices(
+fn peel_cat_slices(
     tree: &Tree,
     xa: T,
     xb: T,
@@ -787,45 +770,37 @@ fn push_cat_drafts(
         return;
     }
     let kb = product.k - ka;
-    let cat_rms = TiledMetalCatRms {
+    let make = |[a_off, a_stride, b_off, b_stride]: [usize; 4]| TiledMetalCatRms {
         m: product.m,
         n: product.n,
         k: product.k,
         ka,
         post,
         eps: eps_a,
-        a_off: 0,
-        a_stride: ka,
-        b_off: 0,
-        b_stride: kb,
+        a_off,
+        a_stride,
+        b_off,
+        b_stride,
     };
-    drafts.push(
-        Draft::new(
-            cat_rms,
-            vec![Read::Node(xa), Read::Node(xb), reads[1]],
-            outputs,
-        )
-        .choice(2),
-    );
-    if let Some((xa_base, xb_base, [a_off, a_stride, b_off, b_stride])) =
-        peel_cat_slices(tree, xa, xb, product.m, ka, kb)
-    {
-        let strided = TiledMetalCatRms {
-            a_off,
-            a_stride,
-            b_off,
-            b_stride,
-            ..cat_rms
-        };
-        drafts.push(
-            Draft::new(
-                strided,
-                vec![Read::Node(xa_base), Read::Node(xb_base), reads[1]],
-                outputs,
-            )
-            .choice(3),
-        );
+    let sizes = [product.m, ka, kb, outputs, 2];
+    drafts.extend(cat_rms_drafts(tree, [xa, xb], reads[1], sizes, make));
+}
+
+/// Plain and row-sliced K-concat RMS drafts from `choice`.
+pub(crate) fn cat_rms_drafts<K: Kernel + 'static>(
+    tree: &Tree,
+    [xa, xb]: [T; 2],
+    w: Read,
+    [m, ka, kb, outputs, choice]: [usize; 5],
+    make: impl Fn([usize; 4]) -> K,
+) -> Vec<Draft> {
+    let reads = [Read::Node(xa), Read::Node(xb), w];
+    let mut drafts = vec![Draft::new(make([0, ka, 0, kb]), reads, outputs).choice(choice)];
+    if let Some((xa_base, xb_base, strides)) = peel_cat_slices(tree, xa, xb, m, ka, kb) {
+        let reads = [Read::Node(xa_base), Read::Node(xb_base), w];
+        drafts.push(Draft::new(make(strides), reads, outputs).choice(choice + 1));
     }
+    drafts
 }
 
 /// Matches dual-projection residual gate when gain term is unshared.
@@ -890,31 +865,26 @@ fn match_gate2(tree: &Tree, product: &Product, reads: &[Read], small: bool) -> O
         small,
     };
     let mut drafts = vec![Draft::new(plain_kernel, fused_reads, product.outputs()).choice(0)];
-    let (h_read, h_off, h_stride, h_peeled) = match reads[2] {
-        Read::Node(h_node) => match peel_row_slice(tree, h_node, product.m, product.n, true) {
-            Some((base, off, stride)) => (Read::Node(base), off, stride, true),
-            None => (reads[2], 0, product.n, false),
-        },
-        r => (r, 0, product.n, false),
+    let peel = |r: Read, top: bool| match r {
+        Read::Node(t) => peel_row_slice(tree, t, product.m, product.n, top),
+        _ => None,
     };
-    let (m_read, m_off, m_stride, m_peeled) = match gain_reads[2] {
-        Read::Node(m_node) => match peel_row_slice(tree, m_node, product.m, product.n, false) {
-            Some((base, off, stride)) => (Read::Node(base), off, stride, true),
-            None => (gain_reads[2], 0, product.n, false),
-        },
-        r => (r, 0, product.n, false),
+    let (h_read, h_off, h_stride, h_peeled) = match peel(reads[2], true) {
+        Some((base, off, stride)) => (Read::Node(base), off, stride, true),
+        None => (reads[2], 0, product.n, false),
+    };
+    let (m_read, m_off, m_stride, m_peeled) = match peel(gain_reads[2], false) {
+        Some((base, off, stride)) => (Read::Node(base), off, stride, true),
+        None => (gain_reads[2], 0, product.n, false),
     };
     if h_peeled || m_peeled {
         let strided_reads = vec![reads[0], reads[1], gain_reads[1], h_read, m_read];
         let strided_kernel = TiledMetalGate2 {
-            m: product.m,
-            n: product.n,
-            k: product.k,
             h_off,
             h_stride,
             m_off,
             m_stride,
-            small,
+            ..plain_kernel
         };
         drafts.push(Draft::new(strided_kernel, strided_reads, product.outputs()).choice(1));
     }

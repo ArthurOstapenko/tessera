@@ -1,35 +1,38 @@
 //! Intel Xe2 SIMD16 decode GEMV lowering rule.
 
-use tessera_device::epilogue::rocm_o_bf16;
-use tessera_device::f32_only;
+use tessera_device::epilogue::{bias_bf16, per_col};
 use tessera_graph::{Op, Order};
-use tessera_linear::io::{epi_accepts, push_epi_reads, weight_x_accepts};
-use tessera_linear::{MmDims, match_epi_site};
+use tessera_linear::io::{epi_accepts, push_epi_reads, weight_x_accepts, x_accepts};
+use tessera_linear::{MmDims, match_cuda_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Backend, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term, Tree,
 };
 
 const COMMON: &str = include_str!("common.kernel");
+const DOTS: &str = include_str!("gemv_dots.kernel");
 const SOURCE: &str = include_str!("gemv.kernel");
 const INTEL_LACKS: &[Backend] = Backend::Intel.others();
 const GUESS: f64 = 1.0e-12;
-const SG_LANES: usize = 16;
 const SG_COUNT: usize = 8;
-const SG_MAX: usize = 16;
-const COLS_MAX: usize = 8;
-const R2_COLS_SCALED: usize = 4;
 
 tessera_registry::knob_table! {
     kernel "intel_gemv";
-    max_m = 8, knob 1..=16;
+    // Rows 1..=16 ride GEMV, rows >= 17 ride XMX.
+    max_m = 16, knob 1..=64;
     narrow_max_n = 512, knob 0..=2048;
     r2_min_n = 2048, knob 512..=32768;
+    // Scaled forms split rows at a lower width.
+    wide_min_n = 1024, knob 256..=8192;
     split_k = 4, knob 1..=4;
+    split_k_scaled = 8, knob 1..=8;
+    // MXFP8 Split-K shares weight loads across ROW_CHUNK rows.
+    row_chunk = 4, knob 1..=4;
     reg_dot = 1, knob 0..=1;
-    resident_sgs = 2048, knob 256..=8192;
-    coop_sg = 0, knob 0..=16;
-    r2_cols = 0, knob 0..=8;
+    // MXFP8 defaults to hoisted register-dot word loads.
+    mxfp8_reg = 1, knob 0..=1;
+    // MXFP8 hands off to XMX tiles at this row count.
+    mxfp8_mm_min_m = 17, knob 0..=64;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,7 +84,6 @@ impl GemvForm {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sched {
-    WideR1,
     WideR2,
     Coop,
     WideM,
@@ -91,7 +93,6 @@ enum Sched {
 impl Sched {
     fn info(self) -> (&'static str, &'static str) {
         match self {
-            Sched::WideR1 => ("r1", "SCHED_WIDE_R1"),
             Sched::WideR2 => ("r2", "SCHED_WIDE_R2"),
             Sched::Coop => ("coop", "SCHED_COOP"),
             Sched::WideM => ("m", "SCHED_WIDE_M"),
@@ -99,111 +100,131 @@ impl Sched {
         }
     }
 
-    /// Sub-groups per work-group, wave-budget sized or `coop_sg`-pinned.
-    fn sg(self, kind: GemvForm, n: usize, tune: &Tune) -> usize {
-        match self {
-            Sched::Coop => match tune.coop_sg() {
-                0 => (tune.resident_sgs() / n.max(1)).clamp(2, SG_COUNT),
-                v => v.clamp(2, SG_MAX),
-            },
-            Sched::WideR2 | Sched::SplitK if kind.scaled() => SG_MAX,
-            _ => SG_COUNT,
+    fn sg_count(self, form: GemvForm, split: usize, chunk: usize) -> usize {
+        // Keep split=2 chunked Split-K at 8 sub-groups for zero spill.
+        if self == Sched::SplitK && form.scaled() && split == 2 && chunk >= 4 {
+            SG_COUNT
+        } else if matches!(self, Sched::WideR2 | Sched::SplitK) && form.scaled() {
+            16
+        } else {
+            SG_COUNT
         }
     }
 
-    /// Columns per sub-group, wave-budget sized or `r2_cols`-pinned.
-    fn cols(self, kind: GemvForm, n: usize, tune: &Tune) -> usize {
-        match self {
-            Sched::WideR2 | Sched::SplitK => {
-                if kind.scaled() {
-                    R2_COLS_SCALED
-                } else if kind == GemvForm::Fp8 {
-                    4
-                } else if self == Sched::SplitK {
-                    2
-                } else {
-                    match tune.r2_cols() {
-                        0 => n.div_ceil(tune.resident_sgs()).clamp(1, COLS_MAX),
-                        v => v.clamp(1, COLS_MAX),
-                    }
-                }
-            }
-            _ => 1,
+    fn threads(self, form: GemvForm, split: usize, chunk: usize) -> usize {
+        self.sg_count(form, split, chunk) * 16
+    }
+
+    fn cols(self, form: GemvForm) -> usize {
+        if form.scaled() || form == GemvForm::Fp8 {
+            4
+        } else {
+            2
         }
     }
 
-    fn groups(self, n: usize, sg: usize, cols: usize, split: usize) -> usize {
+    fn groups(self, n: usize, form: GemvForm, split: usize, chunk: usize) -> usize {
+        let sg = self.sg_count(form, split, chunk);
         match self {
             Sched::Coop => n,
-            Sched::WideR2 => n.div_ceil(sg * cols),
-            Sched::SplitK => n.div_ceil((sg / split.max(1)).max(1) * cols),
-            Sched::WideR1 | Sched::WideM => n.div_ceil(sg),
+            Sched::WideR2 => n.div_ceil(sg * self.cols(form)),
+            Sched::SplitK => n.div_ceil((sg / split.max(1)) * self.cols(form)),
+            Sched::WideM => n.div_ceil(sg),
         }
     }
 
-    fn threads(self, sg: usize) -> usize {
-        sg * SG_LANES
-    }
-
-    fn smem(self, kind: GemvForm, reg: bool, sg: usize, cols: usize) -> usize {
-        let sbuf = if kind.scaled() && !reg {
-            sg * kind.info().3 * 4
+    fn smem(self, form: GemvForm, split: usize, chunk: usize, reg: bool, maxm: usize) -> usize {
+        let sg = self.sg_count(form, split, chunk);
+        // Register dots keep blocks in registers, bypassing SLM.
+        let sbuf = if form.scaled() && !reg {
+            sg * form.info().3 * 4
         } else {
             0
         };
         match self {
-            Sched::Coop => sbuf + sg * 4,
-            Sched::SplitK => sbuf + sg * cols * 4,
+            // Coop stores one partial per sub-group and row.
+            Sched::Coop => sbuf + sg * maxm * 4,
+            Sched::SplitK => sbuf + sg * self.cols(form) * 4,
             _ => sbuf,
         }
     }
 }
 
+/// Largest Split-K strip count dividing `sg` without idle strips.
+fn balanced_split(split: usize, blocks: usize, sg: usize) -> usize {
+    let mut s = split.min(blocks.max(1));
+    while s >= 2 && !sg.is_multiple_of(s) {
+        s -= 1;
+    }
+    s.max(1)
+}
+
 type GemvCache = std::sync::Mutex<
-    std::collections::HashMap<
-        (u8, u8, usize, bool, usize, usize, usize),
-        (&'static str, &'static str),
-    >,
+    std::collections::HashMap<(u8, u8, usize, bool, usize, u8, u8), (&'static str, &'static str)>,
 >;
 
+#[allow(clippy::too_many_arguments)]
 fn gemv_source(
     form: GemvForm,
     sched: Sched,
     split: usize,
     reg: bool,
     maxm: usize,
-    sg: usize,
-    cols: usize,
+    chunk: usize,
+    x_bf16: bool,
+    y_bf16: bool,
 ) -> Source {
     // Cache one specialized source per (form, sched, knobs) tuple.
     static CACHE: std::sync::OnceLock<GemvCache> = std::sync::OnceLock::new();
     let map = CACHE.get_or_init(Default::default);
-    let key = (form as u8, sched as u8, split, reg, maxm, sg, cols);
+    let key = (
+        form as u8,
+        sched as u8,
+        split,
+        reg,
+        maxm,
+        chunk as u8,
+        x_bf16 as u8 | ((y_bf16 as u8) << 1),
+    );
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     let (text, entry) = *guard.entry(key).or_insert_with(|| {
         let (ftag, fdef, _, _) = form.info();
         let (stag, sdef) = sched.info();
-        let tag = match sched {
-            Sched::SplitK => format!("sk{split}"),
-            Sched::WideR2 => format!("r2_{sg}x{cols}"),
-            Sched::Coop => format!("coop_{sg}x1"),
-            Sched::WideR1 | Sched::WideM => stag.to_string(),
+        let sg = sched.sg_count(form, split, chunk);
+        let act = match (x_bf16, y_bf16) {
+            (false, false) => "",
+            (true, false) => "_x",
+            (false, true) => "_y",
+            (true, true) => "_a",
         };
-        let entry: &'static str = Box::leak(format!("intel_gemv_{ftag}_{tag}").into_boxed_str());
+        let tag = if sched == Sched::SplitK {
+            format!("sk{split}")
+        } else {
+            stag.to_string()
+        };
+        let entry: &'static str =
+            Box::leak(format!("intel_gemv_{ftag}{act}_{tag}").into_boxed_str());
         let mut prefix = format!(
             "#define {fdef} 1\n#define {sdef} 1\n#define SG_COUNT {sg}u\n\
              #define INTEL_GEMV_ENTRY {entry}\n#define MAX_M {maxm}\n"
         );
         if sched == Sched::SplitK {
             prefix.push_str(&format!("#define SPLIT_K {split}u\n"));
-        }
-        if sched == Sched::WideR2 && !form.scaled() && form != GemvForm::Fp8 {
-            prefix.push_str(&format!("#define R2_COLS {cols}u\n"));
+            // Multi-row Split-K shares weight loads across row chunks.
+            if form.scaled() && chunk > 1 && maxm > 1 {
+                prefix.push_str(&format!("#define ROW_CHUNK {chunk}\n"));
+            }
         }
         if form.scaled() && reg {
             prefix.push_str("#define REG_DOT 1\n");
         }
-        let full = Box::leak(format!("{prefix}{COMMON}{SOURCE}").into_boxed_str());
+        if x_bf16 {
+            prefix.push_str("#define X_BF16 1\n");
+        }
+        if y_bf16 {
+            prefix.push_str("#define Y_BF16 1\n");
+        }
+        let full = Box::leak(format!("{prefix}{COMMON}{DOTS}{SOURCE}").into_boxed_str());
         (full, entry)
     });
     Source::only(Backend::Intel, text, entry)
@@ -217,10 +238,19 @@ fn gemv_source(
     work = self.m * self.n * self.k,
     guess = GUESS,
     accepts = gemv_accepts,
-    emits = f32_only,
+    emits = gemv_emits,
     needs = gemv_needs(self),
     order = Order::PerConfig,
-    source = gemv_source(self.kind, self.sched, self.split, self.reg, self.maxm, self.sg, self.cols),
+    source = gemv_source(
+        self.kind,
+        self.sched,
+        self.split,
+        self.reg,
+        self.maxm,
+        self.chunk,
+        self.x_bf16,
+        self.y_bf16,
+    ),
     launches = gemv_launches,
     shape = gemv_shape(self),
     load = gemv_load,
@@ -230,21 +260,22 @@ struct IntelGemv {
     n: usize,
     k: usize,
     mode: u32,
+    x_bf16: bool,
+    y_bf16: bool,
     sched: Sched,
     kind: GemvForm,
     form: &'static dyn Stored,
     split: usize,
     reg: bool,
     maxm: usize,
-    sg: usize,
-    cols: usize,
+    chunk: usize,
 }
 
 fn gemv_needs(k: &IntelGemv) -> Needs {
     Needs {
         lanes: 0,
-        group_bytes: k.sched.smem(k.kind, k.reg, k.sg, k.cols),
-        group_threads: k.sched.threads(k.sg),
+        group_bytes: k.sched.smem(k.kind, k.split, k.chunk, k.reg, k.maxm),
+        group_threads: k.sched.threads(k.kind, k.split, k.chunk),
         compiler: true,
         lacks: INTEL_LACKS,
         ..Needs::default()
@@ -253,22 +284,38 @@ fn gemv_needs(k: &IntelGemv) -> Needs {
 
 fn gemv_shape(k: &IntelGemv) -> Shape {
     Shape::grid(
-        (k.sched.groups(k.n, k.sg, k.cols, k.split), 1),
-        k.sched.threads(k.sg),
+        (k.sched.groups(k.n, k.kind, k.split, k.chunk), 1),
+        k.sched.threads(k.kind, k.split, k.chunk),
     )
+}
+
+pub(crate) fn accepts_epi(mode: u32, y_bf16: bool, input: usize, form: &dyn Stored) -> bool {
+    let o_bf16 = if per_col(mode) {
+        bias_bf16(mode)
+    } else {
+        y_bf16
+    };
+    epi_accepts(mode, input, 2, o_bf16, form)
 }
 
 fn gemv_accepts(k: &IntelGemv, input: usize, form: &dyn Stored) -> bool {
     if input >= 2 {
-        return epi_accepts(k.mode, input, 2, rocm_o_bf16(k.mode), form);
+        // Per-column operands follow `bias_bf16`, others follow `y_bf16`.
+        return accepts_epi(k.mode, k.y_bf16, input, form);
     }
-    weight_x_accepts(input, false, k.form, form)
+    weight_x_accepts(input, k.x_bf16, k.form, form)
+}
+
+fn gemv_emits(k: &IntelGemv, form: &dyn Stored) -> bool {
+    x_accepts(k.y_bf16, form)
 }
 
 fn gemv_load(k: &IntelGemv, _: usize) -> Option<Load> {
-    let groups = k.sched.groups(k.n, k.sg, k.cols, k.split);
-    let mut reads = vec![k.form.bytes(k.n * k.k) as f64, (4 * k.m * k.k) as f64];
-    push_epi_reads(&mut reads, k.mode, rocm_o_bf16(k.mode), k.m, k.n);
+    let groups = k.sched.groups(k.n, k.kind, k.split, k.chunk);
+    let x_elem = if k.x_bf16 { 2 } else { 4 };
+    let y_elem = if k.y_bf16 { 2 } else { 4 };
+    let mut reads = vec![k.form.bytes(k.n * k.k) as f64, (x_elem * k.m * k.k) as f64];
+    push_epi_reads(&mut reads, k.mode, k.y_bf16, k.m, k.n);
     let step_k = if k.kind.scaled() { 512 } else { 128 };
     let trip = Ops {
         float: 8.0,
@@ -278,21 +325,21 @@ fn gemv_load(k: &IntelGemv, _: usize) -> Option<Load> {
         fresh: 1.0,
         ..Ops::default()
     };
-    let threads = k.sched.threads(k.sg);
+    let threads = k.sched.threads(k.kind, k.split, k.chunk);
     let div = match k.sched {
-        Sched::Coop => k.sg,
+        Sched::Coop => SG_COUNT,
         Sched::SplitK => k.split.max(1),
         _ => 1,
     };
-    let base_trips = (k.k.div_ceil(step_k) as f64 / div as f64).max(1.0);
+    let base_trips = k.k.div_ceil(step_k) as f64 / div as f64;
     Some(Load {
         threads: groups * threads,
         group: threads,
         trips: base_trips,
         reads,
-        written: (4 * k.m * k.n) as f64,
+        written: (y_elem * k.m * k.n) as f64,
         flight: 1024.0,
-        group_bytes: k.sched.smem(k.kind, k.reg, k.sg, k.cols) as f64,
+        group_bytes: k.sched.smem(k.kind, k.split, k.chunk, k.reg, k.maxm) as f64,
         trip,
     })
 }
@@ -311,14 +358,15 @@ struct GemvSite {
     m: usize,
     n: usize,
     k: usize,
+    x_bf16: bool,
+    y_bf16: bool,
     sched: Sched,
     kind: GemvForm,
     form: &'static dyn Stored,
     split: usize,
     reg: bool,
     maxm: usize,
-    sg: usize,
-    cols: usize,
+    chunk: usize,
 }
 
 impl MmDims for GemvSite {
@@ -344,13 +392,31 @@ fn check_gemv(tree: &Tree, mat: T) -> Option<Result<GemvSite, String>> {
         return None;
     }
     let m = elems / k;
-    let tune = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, m));
-    let (split, reg, maxm) = (tune.split_k(), tune.reg_dot() == 1, tune.max_m());
-    if m == 0 || m > maxm {
+    let target = tessera_lower::plan_target(tree, m);
+    let tune = Tune::at(&tree.knobs, target);
+    if m == 0 || m > tune.max_m() {
         return None;
     }
-    if node.form.name() != "f32" || tree.node(x).form.name() != "f32" || !tree.leaf(w) {
-        return Some(Err("intel_gemv requires f32 io and leaf weight".into()));
+    // Cap compiled tile rows at power-of-two <= 16.
+    let maxm = m.min(16).next_power_of_two();
+    let x_bf16 = match tree.node(x).form.name() {
+        "f32" => false,
+        "bf16" => true,
+        other => {
+            return Some(Err(format!("intel_gemv needs f32 or bf16 x, got {other}")));
+        }
+    };
+    let y_bf16 = match node.form.name() {
+        "f32" => false,
+        "bf16" => true,
+        other => {
+            return Some(Err(format!(
+                "intel_gemv needs f32 or bf16 out, got {other}"
+            )));
+        }
+    };
+    if !tree.leaf(w) {
+        return Some(Err("intel_gemv requires a leaf weight".into()));
     }
     let form = tree.node(w).form;
     let kind = match form.name() {
@@ -372,34 +438,65 @@ fn check_gemv(tree: &Tree, mat: T) -> Option<Result<GemvSite, String>> {
             )));
         }
     };
-    let strips = split >= 2 && Sched::SplitK.sg(kind, n, &tune).is_multiple_of(split);
-    let wide = n >= tune.r2_min_n() || (kind.scaled() && n >= 2048);
-    let sched = if m > 1 {
-        Sched::WideM
-    } else if n <= tune.narrow_max_n() && k >= 256 {
+    let chunk = tune.row_chunk();
+    let sg_base = Sched::SplitK.sg_count(kind, 8, 1);
+    // Cap split to whole depth strips dividing `sg_base`.
+    let blocks = if kind.scaled() { (k >> 5) / 16 } else { k >> 8 };
+    let (split, reg) = if kind.scaled() {
+        // MXFP8 defaults to hoisted register-dot word loads.
+        let reg = if kind == GemvForm::Mxfp8 {
+            tune.mxfp8_reg() == 1
+        } else {
+            tune.reg_dot() == 1
+        };
+        (balanced_split(tune.split_k_scaled(), blocks, sg_base), reg)
+    } else {
+        (
+            balanced_split(tune.split_k(), blocks, sg_base),
+            tune.reg_dot() == 1,
+        )
+    };
+    let sg = Sched::SplitK.sg_count(kind, split, chunk);
+    let strips = split >= 2 && sg.is_multiple_of(split);
+    let wide = n >= tune.r2_min_n() || (kind.scaled() && n >= tune.wide_min_n());
+    // Schedule depends on `(n, k)` alone.
+    let narrow = n <= tune.narrow_max_n() && k >= 512;
+    let sched = if kind.scaled() {
+        if wide && strips {
+            Sched::SplitK
+        } else if narrow {
+            Sched::Coop
+        } else {
+            Sched::WideM
+        }
+    } else if narrow {
         Sched::Coop
-    } else if wide && strips {
-        Sched::SplitK
     } else if wide {
         Sched::WideR2
     } else {
-        Sched::WideR1
+        Sched::WideM
     };
-    let (sg, cols) = (sched.sg(kind, n, &tune), sched.cols(kind, n, &tune));
+    // Defer MXFP8 to XMX only when `intel_mm` accepts.
+    let mm_min = tune.mxfp8_mm_min_m();
+    if kind == GemvForm::Mxfp8 && mm_min > 0 && m >= mm_min && crate::mm::mm_site_accepts(tree, mat)
+    {
+        return None;
+    }
     Some(Ok(GemvSite {
         x,
         w,
         m,
         n,
         k,
+        x_bf16,
+        y_bf16,
         sched,
         kind,
         form,
         split,
         reg,
         maxm,
-        sg,
-        cols,
+        chunk,
     }))
 }
 
@@ -408,28 +505,31 @@ fn gemv_site(tree: &Tree, mat: T) -> Option<GemvSite> {
 }
 
 fn propose_intel_gemv(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (site, epi) = match_epi_site(tree, at, gemv_site)?;
+    // `match_cuda_site` handles bf16 fused epilogues via `store_epi_1`.
+    let (site, epi) = match_cuda_site(tree, at, gemv_site)?;
+    let (m, n, k) = (site.m, site.n, site.k);
     let kernel = IntelGemv {
-        m: site.m,
-        n: site.n,
-        k: site.k,
+        m,
+        n,
+        k,
         mode: epi.mode,
+        x_bf16: site.x_bf16,
+        y_bf16: if epi.mode == 0 {
+            site.y_bf16
+        } else {
+            epi.y_bf16
+        },
         sched: site.sched,
         kind: site.kind,
         form: site.form,
         split: site.split,
         reg: site.reg,
         maxm: site.maxm,
-        sg: site.sg,
-        cols: site.cols,
+        chunk: site.chunk,
     };
     let mut reads = vec![Read::Node(site.x), Read::Node(site.w)];
-    if let Some(other) = epi.other {
-        reads.push(Read::Node(other));
-    }
-    if let Some(bias2) = epi.bias2 {
-        reads.push(Read::Node(bias2));
-    }
+    reads.extend(epi.other.map(Read::Node));
+    reads.extend(epi.bias2.map(Read::Node));
     Some(vec![Draft::new(kernel, reads, site.m * site.n)])
 }
 

@@ -11,6 +11,7 @@ use tessera_bundle::family::nemotron_diar::{
     DiarError, DiarOutput, DiarStep, DiarStreamMode, NemotronDiarRunner, NemotronDiarSession,
 };
 use tessera_bundle::family::silero_vad::{SileroVad, SileroVadState};
+use tessera_engine::codec::audio::push_word;
 use tessera_engine::nemotron_transcribe::align::DiarSpan;
 use tessera_engine::progress::Progress;
 use tessera_engine::{Settings, note};
@@ -388,31 +389,8 @@ pub(crate) fn assemble_diarization(
             &diar.segments,
         );
         let label = format!("SPEAKER_{spk:02}");
-        speakers.insert(label.clone());
-        let wt = WordTimestamp {
-            word: w.word.clone(),
-            start: w.start,
-            end: w.end,
-            speaker: Some(label.clone()),
-        };
-        if let Some(last) = segments.last_mut().filter(|s| s.speaker == label) {
-            last.end = last.end.max(w.end);
-            if let Some(t) = &mut last.text {
-                t.push(' ');
-                t.push_str(&w.word);
-            }
-            if let Some(ws) = &mut last.words {
-                ws.push(wt);
-            }
-        } else {
-            segments.push(SpeakerSegment {
-                speaker: label,
-                start: w.start,
-                end: w.end,
-                text: Some(w.word),
-                words: Some(vec![wt]),
-            });
-        }
+        push_word(&mut segments, &label, w.word, [w.start, w.end], true);
+        speakers.insert(label);
     }
     Diarization {
         text: Some(text),

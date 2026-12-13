@@ -1,11 +1,10 @@
 use crate::mocks::{
-    MockGenerator, MockTokens, call, json, loaded, loaded_as, loaded_with, tags_parser,
+    MockGenerator, MockTokens, json, loaded, loaded_as, loaded_with, refused, stream, tags_parser,
 };
 use crate::wire::{ResponseFormat, parse_args};
 use serde_json::json;
 use std::sync::Arc;
 use tessera_tasks::api::{Format, Tokens};
-
 #[test]
 fn formats_parse() {
     let schema = json!({"type": "object"});
@@ -23,30 +22,22 @@ fn formats_parse() {
         assert_eq!(parsed.format(), want);
     }
 }
-
 #[test]
 fn bad_schemas_refused() {
     let slot = loaded(&Arc::new(MockGenerator::default()), false);
     let format = json!({"type": "json_schema", "json_schema": {"schema": true}});
     let body = json!({"prompt": "a", "response_format": format});
-    let (status, error) = json(&slot, "/v1/completions", Some(body));
-    assert_eq!(
-        (status, &error["error"]["param"]),
-        (400, &json!("response_format"))
-    );
+    refused(&slot, "/v1/completions", body, "response_format");
 }
-
 #[test]
 fn tool_wire_checks() {
     let slot = loaded(&Arc::new(MockGenerator::default()), true);
     let tool = json!({"type": "function", "function": {"name": "ping"}});
+    let hi = json!([{"role": "user", "content": "hi"}]);
     let cases = [
+        (json!({"messages": hi, "tools": [tool]}), "tools"),
         (
-            json!({"messages": [{"role": "user", "content": "hi"}], "tools": [tool]}),
-            "tools",
-        ),
-        (
-            json!({"messages": [{"role": "user", "content": "hi"}], "tool_choice": "required"}),
+            json!({"messages": hi, "tool_choice": "required"}),
             "tool_choice",
         ),
         (
@@ -56,15 +47,10 @@ fn tool_wire_checks() {
             "messages",
         ),
     ];
-    for (body, param) in cases {
-        let (status, error) = json(&slot, "/v1/chat/completions", Some(body));
-        assert_eq!((status, &error["error"]["param"]), (400, &json!(param)));
+    for (body, want) in cases {
+        refused(&slot, "/v1/chat/completions", body, want);
     }
-    let none_body = json!({
-        "messages": [{"role": "user", "content": "hi"}],
-        "tool_choice": "none",
-        "tools": [tool],
-    });
+    let none_body = json!({"messages": hi, "tool_choice": "none", "tools": [tool]});
     assert_eq!(json(&slot, "/v1/chat/completions", Some(none_body)).0, 200);
     let history = json!({"messages": [
         {"role": "user", "content": "hi"},
@@ -74,8 +60,13 @@ fn tool_wire_checks() {
         {"role": "tool", "tool_call_id": "c1", "name": "ping", "content": "ok"}
     ]});
     assert_eq!(json(&slot, "/tokenize", Some(history)).0, 200);
-    // `truncated_args_recover` covers each argument form.
-    for (args, want) in [("{\"a\":1,\"b\":", 200), ("{\"a\":1} trailing", 400)] {
+    // `malformed_args_recover` covers each argument form.
+    for (args, want) in [
+        ("{\"a\":1,\"b\":", 200),
+        ("{\"pattern\":\"x\",\"\",\"path\":\".\"}", 200),
+        ("{\"path\":\"a\",\"end_line\":2\"}}", 200),
+        ("[1,2]", 400),
+    ] {
         let call = json!({"id": "c2", "type": "function", "function": {"name": "submit", "arguments": args}});
         let turns = json!([{"role": "user", "content": "hi"}, {"role": "assistant", "content": null, "tool_calls": [call]}]);
         let (status, error) = json(&slot, "/tokenize", Some(json!({"messages": turns})));
@@ -83,9 +74,8 @@ fn tool_wire_checks() {
         assert_eq!(want == 400, error["error"]["param"] == "messages");
     }
 }
-
 #[test]
-fn truncated_args_recover() {
+fn malformed_args_recover() {
     let cases = [
         ("{\"text\":\"cut", json!({"text": "cut"})),
         ("{\"text\":\"ok   ", json!({"text": "ok   "})),
@@ -98,23 +88,26 @@ fn truncated_args_recover() {
         ("{\"a\":[1,2,", json!({"a": [1, 2]})),
         ("{\"a\":{\"b\":\"x", json!({"a": {"b": "x"}})),
         ("{\"a\":tru", json!({"_raw": "{\"a\":tru"})),
+        (
+            "{\"pattern\":\"foo\",\"\",\"path\":\".\"}",
+            json!({"_raw": "{\"pattern\":\"foo\",\"\",\"path\":\".\"}"}),
+        ),
+        (
+            "{\"path\":\"a.rs\",\"end_line\":1700\"}}",
+            json!({"_raw": "{\"path\":\"a.rs\",\"end_line\":1700\"}}"}),
+        ),
+        ("{\"a\":1} trailing", json!({"_raw": "{\"a\":1} trailing"})),
+        ("{\"a\":[1}", json!({"_raw": "{\"a\":[1}"})),
+        ("{\"a\":1,}", json!({"_raw": "{\"a\":1,}"})),
     ];
     for (raw, want) in cases {
         let got = parse_args(json!(raw)).expect(raw);
         assert_eq!(got, want, "{raw}");
     }
-    for invalid in [
-        "bad",
-        "[1,2]",
-        "[1,2",
-        "{\"a\":1} trailing",
-        "{\"a\":[1}",
-        "{\"a\":1,}",
-    ] {
+    for invalid in ["bad", "[1,2]", "[1,2"] {
         assert!(parse_args(json!(invalid)).is_err(), "{invalid}");
     }
 }
-
 #[test]
 fn clear_thinking_forwards() {
     for strict in [false, true] {
@@ -149,18 +142,13 @@ fn clear_thinking_forwards() {
         ] {
             let body = json!({"messages": msg, "chat_template_kwargs": bad});
             for path in ["/tokenize", "/v1/chat/completions"] {
-                let (status, err) = json(&slot, path, Some(body.clone()));
-                assert_eq!(
-                    (status, &err["error"]["param"]),
-                    (400, &json!("chat_template_kwargs"))
-                );
+                refused(&slot, path, body.clone(), "chat_template_kwargs");
             }
         }
         let bad = json!({"messages": msg, "chat_template_kwargs": {"preserve_thinking": "no"}});
         assert_eq!(json(&slot, "/v1/chat/completions", Some(bad)).0, 400);
     }
 }
-
 #[test]
 fn thinking_keys() {
     let mock = Arc::new(MockGenerator::default());
@@ -169,7 +157,7 @@ fn thinking_keys() {
         "thinking_frequency_penalty": 0.5, "think_end_boost": "start=8|0.5x,per1k=2,max=10",
         "sequence_penalty": "answer=1:1.5:8:10"});
     assert_eq!(json(&slot, "/v1/completions", Some(body)).0, 200);
-    let asked = mock.asked.lock().unwrap().clone().unwrap();
+    let asked = mock.took();
     let thinking = asked.thinking;
     assert!(thinking.frequency == 0.5 && thinking.boost.is_some());
     assert!(asked.sequence.answer.is_some());
@@ -181,55 +169,29 @@ fn thinking_keys() {
         ("sequence_penalty", json!("guard=1:1.5:8:10")),
     ];
     for (key, value) in bad {
-        let (status, error) = json(
-            &slot,
-            "/v1/completions",
-            Some(json!({"prompt": "a", key: value})),
-        );
-        assert_eq!((status, &error["error"]["param"]), (400, &json!(key)));
+        let body = json!({"prompt": "a", key: value});
+        refused(&slot, "/v1/completions", body, key);
     }
 }
-
 #[test]
 fn tool_choice_validation() {
     let slot = loaded(&Arc::new(MockGenerator::default()), true);
-    let tool = json!({"type": "function", "function": {"name": "ping"}});
+    let named = |name: &str| json!({"type": "function", "function": {"name": name}});
+    let (tool, hi) = (named("ping"), json!([{"role": "user", "content": "hi"}]));
+    let json_object = json!({"type": "json_object"});
     let bad_cases = [
-        json!({"messages": [{"role": "user", "content": "hi"}], "tool_choice": "bogus"}),
-        json!({
-            "messages": [{"role": "user", "content": "hi"}],
-            "tools": [tool],
-            "tool_choice": {"type": "function", "function": {"name": "other"}},
-        }),
-        json!({
-            "messages": [{"role": "user", "content": "hi"}],
-            "tools": [tool],
-            "tool_choice": {"type": "function", "function": {"name": ""}},
-        }),
-        json!({
-            "messages": [{"role": "user", "content": "hi"}],
-            "tools": [tool],
-            "tool_choice": "required",
-            "response_format": {"type": "json_object"},
-        }),
+        json!({"messages": hi, "tool_choice": "bogus"}),
+        json!({"messages": hi, "tools": [tool], "tool_choice": named("other")}),
+        json!({"messages": hi, "tools": [tool], "tool_choice": named("")}),
+        json!({"messages": hi, "tools": [tool], "tool_choice": "required", "response_format": json_object}),
     ];
     for body in bad_cases {
-        let (status, error) = json(&slot, "/v1/chat/completions", Some(body));
-        assert_eq!(
-            (status, &error["error"]["param"]),
-            (400, &json!("tool_choice"))
-        );
+        refused(&slot, "/v1/chat/completions", body, "tool_choice");
     }
     // Model without tool parser still rejects forced tool_choice on tools.
-    let req_body = json!({
-        "messages": [{"role": "user", "content": "hi"}],
-        "tools": [tool],
-        "tool_choice": {"type": "function", "function": {"name": "ping"}},
-    });
-    let (status, error) = json(&slot, "/v1/chat/completions", Some(req_body));
-    assert_eq!((status, &error["error"]["param"]), (400, &json!("tools")));
+    let req_body = json!({"messages": hi, "tools": [tool], "tool_choice": tool});
+    refused(&slot, "/v1/chat/completions", req_body, "tools");
 }
-
 #[test]
 fn caps_parallel_calls() {
     let mock = Arc::new(MockGenerator::saying(&[
@@ -238,11 +200,8 @@ fn caps_parallel_calls() {
     ]));
     let slot = loaded_with(&mock, true, Some(tags_parser(false)));
     let tool = json!({"type": "function", "function": {"name": "ping"}});
-    let mut body = json!({
-        "messages": [{"role": "user", "content": "hi"}],
-        "tools": [tool],
-        "parallel_tool_calls": false,
-    });
+    let body = json!({"messages": [{"role": "user", "content": "hi"}], "tools": [tool],
+        "parallel_tool_calls": false});
     let (status, got) = json(&slot, "/v1/chat/completions", Some(body.clone()));
     assert_eq!(status, 200);
     let calls = got["choices"][0]["message"]["tool_calls"]
@@ -250,19 +209,17 @@ fn caps_parallel_calls() {
         .unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0]["function"]["arguments"], "{\"a\":\"one\"}");
-    body["stream"] = json!(true);
-    let (s_status, sse) = call(&slot, "/v1/chat/completions", Some(body));
+    let (s_status, sse) = stream(&slot, "/v1/chat/completions", body);
     assert_eq!(s_status, 200);
     assert!(sse.contains(r#"\"one\""#) && !sse.contains(r#"\"two\""#));
 }
-
 #[test]
 fn openai_neutral_fields() {
     let slot = loaded(&Arc::new(MockGenerator::default()), true);
     let ok = json!({"messages": [{"role": "user", "content": "hi"}], "store": false, "metadata": {}, "service_tier": "auto", "prompt_cache_key": "session-1", "safety_identifier": "acct-1", "top_logprobs": null, "modalities": ["text"]});
     assert_eq!(json(&slot, "/v1/chat/completions", Some(ok)).0, 200);
-    let default_tier =
-        json!({"messages": [{"role": "user", "content": "hi"}], "service_tier": "default"});
+    let hi = json!([{"role": "user", "content": "hi"}]);
+    let default_tier = json!({"messages": hi, "service_tier": "default"});
     assert_eq!(
         json(&slot, "/v1/chat/completions", Some(default_tier)).0,
         200
@@ -278,16 +235,14 @@ fn openai_neutral_fields() {
     ];
     // `top_logprobs` needs `logprobs`.
     for (flag, want) in [(true, 200), (false, 400)] {
-        let body = json!({"messages": [{"role": "user", "content": "hi"}], "logprobs": flag, "top_logprobs": 3});
+        let body = json!({"messages": hi, "logprobs": flag, "top_logprobs": 3});
         assert_eq!(json(&slot, "/v1/chat/completions", Some(body)).0, want);
     }
     for (key, value) in bad {
-        let body = json!({"messages": [{"role": "user", "content": "hi"}], key: value});
-        let (status, error) = json(&slot, "/v1/chat/completions", Some(body));
-        assert_eq!((status, &error["error"]["param"]), (400, &json!(key)));
+        let body = json!({"messages": hi, key: value});
+        refused(&slot, "/v1/chat/completions", body, key);
     }
 }
-
 #[test]
 fn embeddings_mrl_and_multimodal() {
     let slot = loaded(&Arc::new(MockGenerator::default()), true);

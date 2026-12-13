@@ -5,6 +5,7 @@ mod conv;
 mod delta;
 mod gemv;
 mod mm;
+mod mm_bf16_narrow;
 mod qsa_keys;
 
 #[cfg(any(test, feature = "testutil"))]

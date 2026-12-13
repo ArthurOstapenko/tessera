@@ -2,19 +2,16 @@
 
 mod common;
 
-// The other matmul rules come from here.
-use tessera_kernels as _;
-use tessera_linear as _;
-use tessera_metal_linear as _;
-
 use common::*;
 use tessera_codegen::trellis::{INPUT_SIDE, alloc_mixed, packed};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::Act;
 use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK};
 use tessera_interp::{Tensor, run};
+use tessera_kernels as _;
 use tessera_lower::form::{Load, named};
 use tessera_lower::{Device, Pins, Plan, Settings, Shape, Weight, lower};
+use tessera_metal_linear as _;
 use tessera_run_device::testing::host;
 use tessera_testkit::Noise;
 use tessera_trace::{
@@ -123,14 +120,9 @@ fn picked_graph_sized(
     m.finish([(Role::Logits, &out)])
 }
 
-/// Default-count picked graph. `post`: 0, 1 signs, 2 gate.
-fn picked_graph(rotated: bool, post: u32, repeat: usize) -> Graph {
-    picked_graph_experts(COUNT, rotated, post, repeat)
-}
-
 /// Rows on picked experts. `post` scales rotated rows by signs.
 fn picked(rotated: bool, post: bool) -> Graph {
-    picked_graph(rotated, u32::from(post), 1)
+    picked_graph_experts(COUNT, rotated, u32::from(post), 1)
 }
 
 fn plan_rows(g: &Graph, form: &str, rows: u64, on: Platform) -> Plan {
@@ -172,11 +164,13 @@ fn uniform_takes_general_entry() {
         let want = if rotated { MIXED } else { GENERAL };
         assert_eq!(entries(&plan), [want], "rotated {rotated}");
         let args = plan.steps[0].kernel.launches(&plan.steps[0]).remove(0).args;
-        assert_eq!(args[13].u32(), Some(3));
+        assert_eq!(args[13].u32(), Some(6));
         assert_eq!(args[15].u32(), Some(u32::from(rotated)));
     }
     let plain = plan(&picked(false, false), "trellis_mix_pmcgx", apple());
     assert_eq!(entries(&plain), [GENERAL]);
+    let p = plan(&picked(true, false), "trellis_mix_pmul1x_f16", apple());
+    assert_eq!(entries(&p), ["tm_pickmix_pmul1xf16_t"]);
 }
 
 #[test]
@@ -222,15 +216,8 @@ fn grouped_decode_select() {
         assert_eq!(entries(&p), GRP, "m={m}");
         let grouped = p.steps.iter().filter(|s| s.rule == RULE).nth(1).unwrap();
         let launch = grouped.kernel.launches(grouped).remove(0);
-        assert_eq!(
-            launch.shape,
-            Shape::Grid {
-                across: (m * 8) as usize,
-                down: OUT / 128,
-                threads: 256,
-            },
-            "tight max_pick_tiles for m={m}"
-        );
+        let want = Shape::grid(((m * 8) as usize, OUT / 128), 256);
+        assert_eq!(launch.shape, want, "tight max_pick_tiles for m={m}");
     }
     let plain = picked_graph_experts(128, false, 0, 8);
     for (g, form, m, want) in [
@@ -256,11 +243,6 @@ fn other_backends_skip() {
             assert!(entries(&plan).is_empty(), "{backend} {form}");
         }
     }
-}
-
-/// Random code bytes for `len` bytes.
-fn codes(len: usize, draws: &mut Noise) -> Vec<u8> {
-    (0..len).map(|_| (draws.draw() * 256.0) as u8).collect()
 }
 
 /// Packs `count` expert matrices, mixed or uniform.
@@ -600,4 +582,9 @@ fn mul1_split_matches_cpu() {
 fn pmul1x_f16_matches_cpu() {
     check_ways("trellis_k4_pmul1x_f16", "pmul1xf16", 0x9f16_0004);
     check_ways("trellis_k2_pmul1x_f16", "pmul1xf16", 0x9f16_0002);
+    check_ways("trellis_k4p5_pmul1x_f16", "pmul1xf16", 0x9f16_0009);
+    check_ways("trellis_k2p5_pmul1x_f16", "pmul1xf16", 0x9f16_0005);
+    check_ways("trellis_k1p5_pmul1x_f16", "pmul1xf16", 0x9f16_0003);
+    check_ways("trellis_k2p5_pmcgx", "pmcgx", 0x9f16_0105);
+    check_ways("trellis_k1p5_pmul1x", "pmul1x", 0x9f16_0203);
 }

@@ -1,5 +1,4 @@
 //! Integration test for sliding-window drafter tap capping and `--draft`.
-
 use tessera_engine::decoder::stepper;
 use tessera_engine::shared::Swiglu;
 use tessera_engine::testing::{
@@ -10,12 +9,10 @@ use tessera_models::decoder;
 use tessera_models::dflash::{self, TargetSpec};
 use tessera_serve::start::Options;
 use tessera_testkit::{Noise, weights};
-
 #[test]
 fn window_caps_taps() {
     let mut opts = Options::default();
     assert!(opts.flag("--draft", "/tmp/drafter".into()).is_some());
-
     let mut t_cfg = decoder::Config::toy(1, 48);
     t_cfg.tied = false;
     t_cfg.stack.taps = vec![1, 2];

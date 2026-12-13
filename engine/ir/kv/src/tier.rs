@@ -182,6 +182,7 @@ fn mem_available() -> Option<u64> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
+        // shortcut: no Windows probe, so tiering stays off.
         None
     }
 }

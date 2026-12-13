@@ -9,7 +9,7 @@ use tessera_lower::{
     Arg, ByBackend, Extent, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree,
 };
 
-pub(super) struct KeptSpan {
+pub struct KeptSpan {
     pub rows: usize,
     pub queries: usize,
     pub heads: usize,
@@ -20,7 +20,7 @@ pub(super) struct KeptSpan {
     pub positions: T,
 }
 
-pub(super) fn parse_span(
+pub fn parse_span(
     tree: &Tree,
     ragged: bool,
     args: &[T],
@@ -78,7 +78,7 @@ pub(super) fn parse_span(
     })
 }
 
-pub(super) fn page_shift(kept: &'static dyn Layout) -> usize {
+pub fn page_shift(kept: &'static dyn Layout) -> usize {
     if kept.name() == "ring" {
         RING_SHIFT
     } else {

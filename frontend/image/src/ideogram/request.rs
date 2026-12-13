@@ -12,11 +12,11 @@ use crate::ideogram::schedule::{
 };
 use crate::ideogram::verifier::CaptionVerifier;
 use std::sync::{Arc, OnceLock};
+use tessera_engine::codec::image_size;
 use tessera_engine::ideogram46::{Config, IN_CHANNELS, REF_CHANNELS};
 use tessera_engine::vae::TAPS;
 use tessera_tasks::Error;
 use tessera_tasks::api::{ImageRequest, InvalidRequest};
-use tessera_tasks::vision::image_size;
 use tessera_tokenize::hf::Hf;
 
 /// Images one request makes: OpenAI's most for `n`.

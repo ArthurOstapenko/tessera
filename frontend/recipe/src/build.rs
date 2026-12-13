@@ -9,7 +9,8 @@ const TARGET: &str = "wasm32-unknown-unknown";
 /// The crate's package name, as cargo names its output.
 fn package(manifest: &Path) -> Result<String, Error> {
     let text = std::fs::read_to_string(manifest).map_err(io(manifest))?;
-    let table: toml::Table = toml::from_str(&text).map_err(|e| Error::Toml(manifest.into(), e))?;
+    let table: toml::Table =
+        toml::from_str(&text).map_err(|e| Error::Toml(manifest.into(), Box::new(e)))?;
     let name = table.get("package").and_then(|p| p.get("name"));
     let name = name.and_then(|n| n.as_str());
     let name =

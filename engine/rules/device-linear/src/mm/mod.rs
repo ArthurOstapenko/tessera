@@ -2,19 +2,25 @@
 
 use crate::epi::{SplitK, has_bias2, has_other, r64_ks};
 use crate::{Backend, f32_only, io_defs, needs};
-use tessera_device::epilogue::{self, EPI_BIAS_ADD, EPI_GELU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD};
-use tessera_linear::io::{
-    RocmSource, epi_accepts, mx8_code, pick_divisor, push_epi_reads, push_epi_reads_sized,
-    weight_x_accepts, x_accepts,
+use tessera_device::epilogue::{
+    self, EPI_BIAS_ADD, EPI_BIAS_SILU, EPI_GELU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD,
 };
-use tessera_linear::{Epi, MatmulBase, MmDims, check_mm_base_rows, match_cuda_site, match_mm_site};
+use tessera_linear::io::{
+    RocmSource, epi_f16_accepts, f16_io_accepts, mx8_code, push_epi_reads_sized, x_accepts,
+};
+use tessera_linear::{
+    Epi, MatmulBase, MmDims, check_mm_base_f16, match_cuda_site, match_f16_site, match_mm_site,
+};
 mod multi;
 mod mx8;
 mod norm;
 mod reduce;
 mod tune;
 
-use tune::{Bf16SkTune, Bf16Tune, Int4SkTune, Mxfp8SkTune, Mxfp8Tune, fit_splits};
+use tune::{
+    Bf16SkTune, Bf16Tune, Int4SkTune, Int4Tune, Mxfp8SkTune, Mxfp8Tune, bf16_ks, fit_splits,
+    mxi8_ks,
+};
 
 #[cfg(test)]
 pub(crate) use multi::propose_mm_multi_mx8;
@@ -72,13 +78,14 @@ pub(super) enum MmKind {
     Int4Tall,
     Int4TallSplit,
     F32Narrow,
+    Bf16Narrow,
 }
 
 impl MmKind {
     fn name(self) -> &'static str {
         use MmKind::*;
         match self {
-            Bf16 | Bf16Split | Bf16Tall | Bf16Wide | Bf16Big => "fast_mm_bf16",
+            Bf16 | Bf16Split | Bf16Tall | Bf16Wide | Bf16Big | Bf16Narrow => "fast_mm_bf16",
             Bf16SplitK | Bf16TallSplit => "fast_mm_bf16_sk",
             Mxint8 | Mxint8Big => "fast_mm_mxint8",
             Mxint8Split => "fast_mm_mxint8_sk",
@@ -92,37 +99,42 @@ impl MmKind {
         }
     }
 
-    fn entry(self) -> &'static str {
+    fn entry_blk(self) -> (&'static str, &'static str) {
         use MmKind::*;
         match self {
-            Bf16 => "tessera_mm_bf16",
-            Bf16Split => "tessera_mm_bf16_ks2",
-            Bf16SplitK => "tessera_mm_bf16_sk",
-            Bf16Tall => "tessera_mm_bf64",
-            Bf16TallSplit => "tessera_mm_bf64_sk",
-            Bf16Wide => "tessera_mm_bf128",
-            Bf16Big => "tessera_mm_bf128x128",
-            Mxint8 => "tessera_mm_mxi8",
-            Mxint8Split => "tessera_mm_mxi8_sk",
-            Mxint8Big => "tessera_mm_mxi8_128",
-            Mxfp8 => "tessera_mm_mxfp8_r8",
-            Mxfp8Split => "tessera_mm_mxfp8_r8_sk",
-            Mxfp8Wide => "tessera_mm_mxfp8_r16",
-            Mxfp8WideSplit => "tessera_mm_mxfp8_r16_sk",
-            Mxfp8Mid => "tessera_mm_mxfp8_r32",
-            Mxfp8MidSplit => "tessera_mm_mxfp8_r32_sk",
-            Mxfp8Tall => "tessera_mm_mxfp8_r64",
-            Mxfp8TallSplit => "tessera_mm_mxfp8_r64_sk",
-            Mxfp8TallDbuf => "tessera_mm_mxfp8_r64_dbuf",
-            Mxfp8TallDbufSplit => "tessera_mm_mxfp8_r64_dbuf_sk",
-            Int4 => "tessera_mm_int4_r8",
-            Int4Split => "tessera_mm_int4_r8_sk",
-            Int4Wide => "tessera_mm_int4_r16",
-            Int4WideSplit => "tessera_mm_int4_r16_sk",
-            Int4Tall => "tessera_mm_int4_r64",
-            Int4TallSplit => "tessera_mm_int4_r64_sk",
-            F32Narrow => "tessera_mm_f32_narrow",
+            Bf16 => ("tessera_mm_bf16", "MM_BF16_BLK"),
+            Bf16Split => ("tessera_mm_bf16_ks2", "MM_BF16_KS2_BLK"),
+            Bf16SplitK => ("tessera_mm_bf16_sk", "MM_BF16_SK_BLK"),
+            Bf16Tall => ("tessera_mm_bf64", "MM_BF64_BLK"),
+            Bf16TallSplit => ("tessera_mm_bf64_sk", "MM_BF64_SK_BLK"),
+            Bf16Wide => ("tessera_mm_bf128", "MM_BF128_BLK"),
+            Bf16Big => ("tessera_mm_bf128x128", "MM_BF128X128_BLK"),
+            Mxint8 => ("tessera_mm_mxi8", "MM_MXI8_BLK"),
+            Mxint8Split => ("tessera_mm_mxi8_sk", "MM_MXI8_SK_BLK"),
+            Mxint8Big => ("tessera_mm_mxi8_128", "MM_MXI8_BIG_BLK"),
+            Mxfp8 => ("tessera_mm_mxfp8_r8", "MM_MX_R8_BLK"),
+            Mxfp8Split => ("tessera_mm_mxfp8_r8_sk", "MM_MX_R8_SK_BLK"),
+            Mxfp8Wide => ("tessera_mm_mxfp8_r16", "MM_MX_R16_BLK"),
+            Mxfp8WideSplit => ("tessera_mm_mxfp8_r16_sk", "MM_MX_R16_SK_BLK"),
+            Mxfp8Mid => ("tessera_mm_mxfp8_r32", "MM_MX_R32_BLK"),
+            Mxfp8MidSplit => ("tessera_mm_mxfp8_r32_sk", "MM_MX_R32_SK_BLK"),
+            Mxfp8Tall => ("tessera_mm_mxfp8_r64", "MM_MX_R64_BLK"),
+            Mxfp8TallSplit => ("tessera_mm_mxfp8_r64_sk", "MM_MX_R64_SK_BLK"),
+            Mxfp8TallDbuf => ("tessera_mm_mxfp8_r64_dbuf", "MM_MX_R64_DBUF_BLK"),
+            Mxfp8TallDbufSplit => ("tessera_mm_mxfp8_r64_dbuf_sk", "MM_MX_R64_DBUF_SK_BLK"),
+            Int4 => ("tessera_mm_int4_r8", "MM_I4_R8_BLK"),
+            Int4Split => ("tessera_mm_int4_r8_sk", "MM_I4_R8_SK_BLK"),
+            Int4Wide => ("tessera_mm_int4_r16", "MM_I4_R16_BLK"),
+            Int4WideSplit => ("tessera_mm_int4_r16_sk", "MM_I4_R16_SK_BLK"),
+            Int4Tall => ("tessera_mm_int4_r64", "MM_I4_R64_BLK"),
+            Int4TallSplit => ("tessera_mm_int4_r64_sk", "MM_I4_R64_SK_BLK"),
+            F32Narrow => ("tessera_mm_f32_narrow", "MM_F32_NARROW_BLK"),
+            Bf16Narrow => ("tessera_mm_bf16_narrow", "MM_BF16_NARROW_BLK"),
         }
+    }
+
+    fn entry(self) -> &'static str {
+        self.entry_blk().0
     }
 
     fn in_bf16_mm(self) -> bool {
@@ -133,13 +145,16 @@ impl MmKind {
         )
     }
 
-    fn takes_bias2(self) -> bool {
+    pub(super) fn is_int4(self) -> bool {
         use MmKind::*;
-        self.in_bf16_mm()
-            || matches!(
-                self,
-                Int4 | Int4Split | Int4Wide | Int4WideSplit | Int4Tall | Int4TallSplit
-            )
+        matches!(
+            self,
+            Int4 | Int4Split | Int4Wide | Int4WideSplit | Int4Tall | Int4TallSplit
+        )
+    }
+
+    fn takes_bias2(self) -> bool {
+        self.in_bf16_mm() || self.is_int4()
     }
 
     fn is_mx_small(self) -> bool {
@@ -150,21 +165,32 @@ impl MmKind {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn source(
         self,
-        blk: Option<u32>,
+        [blk, evict]: [Option<u32>; 2],
         [xb, yb, ob]: [bool; 3],
+        [xf, yf, of]: [bool; 3],
         [dbuf, w8a16, w_f16]: [bool; 3],
         mode: u32,
         rms_eps: Option<f32>,
         form: &dyn Stored,
     ) -> tessera_lower::Source {
+        let blk_def = blk.map(|v| (self.entry_blk().1, v as usize));
         if self.in_bf16_mm() {
-            let blk_def = mm_blk_def(self).and_then(|d| blk.map(|v| (d, v as usize)));
             let mut defs = io_defs(blk_def, xb, yb, ob);
-            if w_f16 {
-                defs.push(("W_F16", 1));
-            }
+            let f16_defs = [
+                (w_f16, "W_F16"),
+                (xf, "X_F16"),
+                (yf, "Y_F16"),
+                (of, "O_F16"),
+            ];
+            defs.extend(
+                f16_defs
+                    .into_iter()
+                    .filter(|(on, _)| *on)
+                    .map(|(_, s)| (s, 1)),
+            );
             let entry = if epilogue::code(mode) == EPI_ROW_SCALE_ADD {
                 defs.push(("MM_ROW_SCALE_ADD", 1));
                 match self {
@@ -178,10 +204,14 @@ impl MmKind {
             };
             return bf16_source_with(entry, defs);
         }
-        let Some(def) = mm_blk_def(self) else {
-            return int4_source_with(self.entry(), io_defs(None, xb, yb, ob));
-        };
-        let mut defs = io_defs(blk.map(|v| (def, v as usize)), xb, yb, ob);
+        if self.is_int4() {
+            let mut defs = io_defs(blk_def, xb, yb, ob);
+            if let Some(ev) = evict {
+                defs.push(("MM_I4_EVICT", ev as usize));
+            }
+            return int4_source_with(self.entry(), defs);
+        }
+        let mut defs = io_defs(blk_def, xb, yb, ob);
         if self.is_mx_small() {
             if dbuf {
                 defs.push(("MM_MX_DBUF", 1));
@@ -202,7 +232,7 @@ impl MmKind {
         match self {
             Bf16Tall | Bf16TallSplit | Bf16Wide | Bf16Big | Mxint8 | Mxint8Split | Mxint8Big
             | Mxfp8Tall | Mxfp8TallSplit | Mxfp8TallDbuf | Mxfp8TallDbufSplit | Int4Tall
-            | Int4TallSplit | F32Narrow => 256,
+            | Int4TallSplit | F32Narrow | Bf16Narrow => 256,
             _ => 128,
         }
     }
@@ -227,6 +257,7 @@ impl MmKind {
             Int4 | Int4Split | Int4Wide | Int4WideSplit => 16 * 76 * 4,
             Int4Tall | Int4TallSplit => (128 * 36 + 2 * 64 * 32) * 4,
             F32Narrow => 8 * 17 * 4,
+            Bf16Narrow => 8 * 2 * 4,
         }
     }
 
@@ -281,6 +312,7 @@ impl MmKind {
                     (m, 1)
                 }
             }
+            Bf16Narrow => (n, m),
         }
     }
 
@@ -291,6 +323,7 @@ impl MmKind {
             Bf16Split | Bf16SplitK => 128.0,
             Bf16Big | Mxint8 | Mxint8Split | Mxint8Big => 32.0,
             F32Narrow => 1024.0,
+            Bf16Narrow => 2048.0,
             _ => 256.0,
         }
     }
@@ -319,43 +352,6 @@ impl MmKind {
     }
 }
 
-fn mm_blk_def(kind: MmKind) -> Option<&'static str> {
-    use MmKind::*;
-    Some(match kind {
-        Bf16 => "MM_BF16_BLK",
-        Bf16Split => "MM_BF16_KS2_BLK",
-        Bf16SplitK => "MM_BF16_SK_BLK",
-        Bf16Tall => "MM_BF64_BLK",
-        Bf16TallSplit => "MM_BF64_SK_BLK",
-        Bf16Wide => "MM_BF128_BLK",
-        Bf16Big => "MM_BF128X128_BLK",
-        Mxint8 => "MM_MXI8_BLK",
-        Mxint8Split => "MM_MXI8_SK_BLK",
-        Mxint8Big => "MM_MXI8_BIG_BLK",
-        Mxfp8 => "MM_MX_R8_BLK",
-        Mxfp8Split => "MM_MX_R8_SK_BLK",
-        Mxfp8Wide => "MM_MX_R16_BLK",
-        Mxfp8WideSplit => "MM_MX_R16_SK_BLK",
-        Mxfp8Mid => "MM_MX_R32_BLK",
-        Mxfp8MidSplit => "MM_MX_R32_SK_BLK",
-        Mxfp8Tall => "MM_MX_R64_BLK",
-        Mxfp8TallSplit => "MM_MX_R64_SK_BLK",
-        Mxfp8TallDbuf => "MM_MX_R64_DBUF_BLK",
-        Mxfp8TallDbufSplit => "MM_MX_R64_DBUF_SK_BLK",
-        F32Narrow => "MM_F32_NARROW_BLK",
-        _ => return None,
-    })
-}
-
-fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
-    let aligned = n.is_multiple_of(16);
-    let chunks = if aligned { k / 128 } else { k / 256 };
-    let base = n.div_ceil(16) * m.div_ceil(16);
-    SplitK::new(192, 48, [6, 16], target)
-        .halved(aligned)
-        .ks(chunks, base)
-}
-
 /// Streaming BF16 and MXFP8 Tensor-Core small-batch matmul.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -363,12 +359,13 @@ fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
     sizes = [self.m, self.n, self.k],
     work = self.m * self.n * self.k,
     accepts = mm_accepts,
-    emits = x_accepts(self.y_bf16, form),
+    emits = f16_io_accepts(self.y_bf16, self.f16_io[1], form),
     needs = mm_needs(self),
     order = Order::PerConfig,
     source = self.kind.source(
-        self.min_blocks,
-        [self.x_bf16, self.y_bf16, self.o_bf16],
+        [self.min_blocks, self.evict],
+        [self.x_bf16 || self.x_pairs, self.y_bf16, self.o_bf16],
+        self.f16_io,
         [self.k.is_multiple_of(512), self.w8a16, is_f16(self.form)],
         self.mode,
         self.rms_eps,
@@ -381,8 +378,9 @@ fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
     ),
     load = mm_load,
     load_key = tessera_lower::load_key((
-        self.m, self.n, self.k, self.ks, self.mode, self.min_blocks, self.kind, self.form.name(),
-        (self.x_bf16, self.y_bf16, self.o_bf16, self.w8a16, self.rms_eps.map(f32::to_bits)),
+        self.m, self.n, self.k, self.ks, self.mode, self.min_blocks, self.evict, self.kind,
+        self.form.name(), self.f16_io,
+        (self.x_bf16, self.x_pairs, self.y_bf16, self.o_bf16, self.w8a16, self.rms_eps.map(f32::to_bits)),
     )),
     unproven,
 )]
@@ -393,13 +391,17 @@ struct FastMm {
     ks: usize,
     mode: u32,
     min_blocks: Option<u32>,
+    evict: Option<u32>,
     pub(super) kind: MmKind,
     rms_eps: Option<f32>,
     x_bf16: bool,
     y_bf16: bool,
     o_bf16: bool,
+    f16_io: [bool; 3],
     w8a16: bool,
     form: &'static dyn Stored,
+    /// Input 0 holds BF16 pairs in an f32 scratch buffer.
+    x_pairs: bool,
 }
 
 fn is_f16(form: &dyn Stored) -> bool {
@@ -407,23 +409,25 @@ fn is_f16(form: &dyn Stored) -> bool {
 }
 
 fn mm_accepts(k: &FastMm, input: usize, form: &dyn Stored) -> bool {
-    if input >= 2 {
-        return epi_accepts(k.mode, input, 2, k.o_bf16, form);
+    match input {
+        0 => f16_io_accepts(k.x_bf16, k.f16_io[0], form),
+        1 => form.name() == k.form.name(),
+        _ => epi_f16_accepts(k.mode, input, 2, [k.o_bf16, k.f16_io[2]], form),
     }
-    weight_x_accepts(input, k.x_bf16, k.form, form)
 }
 
 fn mm_needs(k: &FastMm) -> Needs {
     let w_f16 = is_f16(k.form);
     let mxfp8 = k.kind.needs_mxfp8_tile();
     Needs {
-        fp16_tile: !mxfp8 && k.kind != MmKind::F32Narrow,
-        bf16_tile: w_f16,
+        fp16_tile: !mxfp8 && !matches!(k.kind, MmKind::F32Narrow | MmKind::Bf16Narrow),
+        bf16_tile: false,
         mxfp8_tile: mxfp8,
         dynamic_shared: k.kind.dynamic_smem(),
         ..needs(
             Backend::Cuda,
-            k.kind.smem(k.x_bf16 || w_f16, k.k.is_multiple_of(512)),
+            k.kind
+                .smem(k.x_bf16 || k.f16_io[0] || w_f16, k.k.is_multiple_of(512)),
             k.kind.threads(),
         )
     }
@@ -432,11 +436,14 @@ fn mm_needs(k: &FastMm) -> Needs {
 fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
     use MmKind::*;
     let w_f16 = is_f16(k.form);
+    let x_half = k.x_bf16 || k.f16_io[0] || k.x_pairs;
     let ((across, down), threads) = (k.kind.grid(k.m, k.n, k.k, k.ks), k.kind.threads());
-    let x_bytes = (if k.x_bf16 { 2 } else { 4 } * k.m * k.k) as f64;
+    let x_bytes = (if x_half { 2 } else { 4 } * k.m * k.k) as f64;
+    let tall_f16 = w_f16 && k.m > k.n * 8;
+    let tall_wide = tall_f16 || (k.form.name() == "bf16" && k.m > k.n * 8 && k.k >= 512);
     let (xt, xc) = match k.kind {
-        Bf16Tall | Bf16TallSplit => (64, if w_f16 && k.m > k.n * 8 { 0 } else { 2 }),
-        Bf16Wide | Bf16Big => (128, if w_f16 && k.m > k.n * 8 { 0 } else { 2 }),
+        Bf16Tall | Bf16TallSplit => (64, if tall_f16 { 0 } else { 2 }),
+        Bf16Wide | Bf16Big => (128, if tall_wide { 0 } else { 2 }),
         Mxint8 | Mxint8Split | Mxint8Big => (128, 2),
         Mxfp8Tall | Mxfp8TallSplit | Mxfp8TallDbuf | Mxfp8TallDbufSplit if k.m > 64 => (64, 63),
         _ => (0, 0),
@@ -445,14 +452,16 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
     if xt > 0 && xc > 0 {
         reads.resize(2 + k.n.div_ceil(xt).saturating_sub(1).min(xc), x_bytes);
     }
-    push_epi_reads(&mut reads, k.mode, k.o_bf16, k.m, k.n);
+    let o_elem = if k.o_bf16 || k.f16_io[2] { 2.0 } else { 4.0 };
+    push_epi_reads_sized(&mut reads, k.mode, o_elem, k.m, k.n);
     let out_mult = if k.kind.is_fused_split() { 1 } else { k.ks };
+    let y_elem = if k.y_bf16 || k.f16_io[1] { 2 } else { 4 };
     let mut load = Load {
         threads: across * down * threads,
         group: threads,
         trips: k.k as f64 / (k.kind.step() * k.ks as f64),
         reads,
-        written: (if k.y_bf16 { 2 } else { 4 } * out_mult * k.m * k.n) as f64,
+        written: (y_elem * out_mult * k.m * k.n) as f64,
         flight: 1024.0,
         ..Load::default()
     };
@@ -461,7 +470,11 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
     let set = |t: &mut tessera_lower::Ops, f: usize, ld: f64| {
         (t.bf16_flops, t.loads, t.width) = (f as f64, ld, 16.0);
     };
-    let bf16_f = if k.x_bf16 || w_f16 { 512 } else { 1024 };
+    let bf16_f = if k.x_bf16 || k.f16_io[0] || w_f16 {
+        512
+    } else {
+        1024
+    };
     match k.kind {
         Bf16 => set(t, bf16_f, 4.0),
         Bf16Split | Bf16SplitK => set(t, bf16_f, 6.0),
@@ -483,22 +496,8 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
         }
         Mxfp8Tall | Mxfp8TallSplit | Mxfp8TallDbuf | Mxfp8TallDbufSplit => {
             let dbuf = matches!(k.kind, Mxfp8TallDbuf | Mxfp8TallDbufSplit);
-            let (fl, e4, sh) = if dbuf {
-                (192.0, 128.0, 32.0)
-            } else {
-                (320.0, 256.0, 48.0)
-            };
-            load.group_bytes = k.kind.smem(k.x_bf16, k.k.is_multiple_of(512)) as f64;
-            (t.fresh, t.serial) = (0.0, xt > 0);
-            (
-                t.held,
-                t.bf16_flops,
-                t.loads,
-                t.width,
-                t.float,
-                t.e4m3,
-                t.shared,
-            ) = (133.0, 8192.0, 20.25, 16.0, fl, e4, sh);
+            let smem = k.kind.smem(k.x_bf16, k.k.is_multiple_of(512));
+            mx8::mx64_tile_ops(&mut load, dbuf, smem, xt > 0);
         }
         Int4 | Int4Split => set(t, 1024, 9.0),
         Int4Wide | Int4WideSplit => set(t, 2048, 9.0),
@@ -506,6 +505,9 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
         F32Narrow => {
             let cols = if k.m <= 32 { 1 } else { k.n };
             (t.loads, t.width, t.float) = ((1 + cols) as f64, 16.0, (4 * cols) as f64);
+        }
+        Bf16Narrow => {
+            (t.loads, t.width, t.float) = (3.0, 16.0, 16.0);
         }
     }
     Some(load)
@@ -530,10 +532,7 @@ fn mm_launches(k: &FastMm, step: &Step) -> Vec<Launch> {
     if k.kind.is_fused_split() {
         args.extend([step.out_at(1), step.out_at(2)]);
     }
-    vec![Launch {
-        args,
-        shape: k.shape().expect("a grid"),
-    }]
+    crate::one_launch(args, k.shape().expect("a grid"))
 }
 
 pub(super) struct MmSite {
@@ -550,9 +549,12 @@ pub(super) struct MmSite {
     pub(super) evict: Option<u32>,
     pub(super) rms_eps: Option<f32>,
     pub(super) x_bf16: bool,
+    pub(super) x_f16: bool,
     pub(super) x_mx8: bool,
     pub(super) w8a16: bool,
     pub(super) form: &'static dyn Stored,
+    /// Convert f32 input to BF16 once before an MXINT8 tile.
+    pub(super) x_pairs: bool,
 }
 
 impl MmDims for MmSite {
@@ -568,6 +570,7 @@ impl MmSite {
         self.w8a16 = kind.is_mx_small() && tune::mx_w8a16(&tree.knobs, target, self.m);
         self.min_blocks = kind.min_blocks(&tree.knobs, target);
         self.reduce_min_blocks = kind.reduce_min_blocks(&tree.knobs, target);
+        self.evict = kind.evict(&tree.knobs, target);
     }
 
     pub(super) fn reduce_draft(&self, prev: usize, epi: Epi) -> Draft {
@@ -612,24 +615,36 @@ impl MmSite {
             ks,
             mode: if direct { epi.mode } else { 0 },
             min_blocks: self.min_blocks,
+            evict: self.evict,
             kind: self.kind,
             rms_eps: self.rms_eps,
             x_bf16: self.x_bf16,
             y_bf16: direct && epi.y_bf16,
             o_bf16: direct && epi.o_bf16,
+            f16_io: [self.x_f16, direct && epi.y_f16, direct && epi.o_f16],
             w8a16: self.w8a16,
             form: self.form,
+            x_pairs: self.x_pairs,
         };
+        let len = self.m * self.k;
+        let mut out: Vec<Draft> = match self.x_pairs {
+            true => vec![Draft::new(mx8::XBf16 { len }, [self.x], len / 2)],
+            false => Vec::new(),
+        };
+        let x = out.first().map_or(Read::Node(self.x), |_| Read::Draft(0));
         if !direct {
-            return vec![
-                Draft::new(mm, [self.x, self.w], ks * self.m * self.n),
-                self.reduce_draft(0, epi),
-            ];
+            out.push(Draft::new(
+                mm,
+                [x, Read::Node(self.w)],
+                ks * self.m * self.n,
+            ));
+            out.push(self.reduce_draft(out.len() - 1, epi));
+            return out;
         }
-        let reads = [self.x, self.w]
+        let reads = [x, Read::Node(self.w)]
             .into_iter()
-            .chain(epi.other)
-            .chain(epi.bias2);
+            .chain(epi.other.map(Read::Node))
+            .chain(epi.bias2.map(Read::Node));
         let mut d = Draft::new(mm, reads, self.m * self.n);
         if fused {
             let (_, down) = self.kind.grid(self.m, self.n, self.k, ks);
@@ -637,19 +652,11 @@ impl MmSite {
                 .scratch(ks * self.m * self.n)
                 .counters((self.n / 16) * down);
         }
-        vec![d]
+        out.push(d);
+        out
     }
 }
 
-/// Split-K count that fills the device with MXINT8 tiles.
-fn mxi8_ks(m: usize, n: usize, steps: usize) -> usize {
-    let base = n.div_ceil(128) * m.div_ceil(64);
-    if steps < 8 || base >= 96 {
-        return 1;
-    }
-    let cap = if base >= 32 { 4 } else { 8 }.min(steps / 4);
-    pick_divisor(steps, 96usize.div_ceil(base).clamp(1, cap), cap)
-}
 /// Validates a multi-row 2D matmul site or explains its rejection.
 fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, String>> {
     let MatmulBase {
@@ -659,20 +666,39 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         n,
         k,
         mut x_bf16,
+        x_f16,
         x_mx8,
         form,
-    } = match check_mm_base_rows(tree, mat, true, allow_mx8, 1)? {
+    } = match check_mm_base_f16(tree, mat, allow_mx8, 1)? {
         Ok(b) => b,
         Err(e) => return Some(Err(e)),
     };
-    if !is_f16(form) && m < 2 {
+    if (!is_f16(form) && (m < 2 || x_f16)) || (is_f16(form) && x_bf16) {
         return None;
     }
     let mut rms_eps = None;
     let target = crate::plan_target(tree, m);
     let bf16_tune = Bf16Tune::at(&tree.knobs, target);
-    let split_groups = bf16_tune.split_groups();
+    let split_groups = if x_bf16 {
+        bf16_tune
+            .bf16_split_groups()
+            .unwrap_or_else(|| bf16_tune.split_groups())
+    } else {
+        bf16_tune.split_groups()
+    };
     let (kind, ks) = match form.name() {
+        "bf16"
+            if m <= 32
+                && n <= 64
+                && k.is_multiple_of(8)
+                && k >= 256
+                && let Some((xi, eps)) = crate::gemv::peel_rms(tree, x, k) =>
+        {
+            x = xi;
+            x_bf16 = tree.node(xi).form.name() == "bf16";
+            rms_eps = Some(eps);
+            (MmKind::Bf16Narrow, 1)
+        }
         "bf16"
             if m <= 16
                 && (n.is_multiple_of(16) || (n.is_multiple_of(8) && k.is_multiple_of(256)))
@@ -706,7 +732,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             let big = x_bf16
                 && n.is_multiple_of(16)
                 && m >= 256
-                && n >= 256
+                && n >= bf16_tune.bf128x128_min_n()
                 && m.div_ceil(128) * n.div_ceil(128) >= 48;
             let knd = match (ks > 1, big) {
                 (true, _) => MmKind::Bf16TallSplit,
@@ -716,18 +742,19 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             (knd, ks)
         }
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 16 for bf16"))),
-        "f16" if x_bf16 => return None,
         "f16" if k.is_multiple_of(16) => {
             let big = n.is_multiple_of(16)
                 && m >= 128
                 && n >= 128
                 && m.div_ceil(128) * n.div_ceil(128) >= 48;
-            let knd = if big {
-                MmKind::Bf16Big
-            } else {
-                MmKind::Bf16Tall
-            };
-            (knd, 1)
+            (
+                if big {
+                    MmKind::Bf16Big
+                } else {
+                    MmKind::Bf16Tall
+                },
+                1,
+            )
         }
         "f16" => return Some(Err(format!("k={k} is not a multiple of 16 for f16"))),
         f @ ("mxfp8" | "mxint8") if n.is_multiple_of(16) && k.is_multiple_of(256) => {
@@ -784,11 +811,12 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         }
         "int4_g32" if n.is_multiple_of(16) && k.is_multiple_of(256) => {
             let chunks = k / 256;
+            let i4 = Int4Tune::at(&tree.knobs, target);
             let set = fit_splits(Int4SkTune::at(&tree.knobs, target).splits(), chunks);
-            if m <= 16 {
-                let nb = n / 16;
+            if m <= i4.tall_rows() {
+                let nb = (n / 16) * m.div_ceil(16);
                 let ks = set.unwrap_or_else(|| SplitK::new(112, 32, [6, 12], 320).ks(chunks, nb));
-                let kind = match (m > 8, ks > 1) {
+                let kind = match (m > i4.wide_rows(), ks > 1) {
                     (false, true) => MmKind::Int4Split,
                     (false, false) => MmKind::Int4,
                     (true, true) => MmKind::Int4WideSplit,
@@ -842,12 +870,18 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         min_blocks,
         prep_min_blocks: None,
         reduce_min_blocks,
-        evict: None,
+        evict: kind.evict(&tree.knobs, target),
         rms_eps,
         x_bf16,
+        x_f16,
         x_mx8,
         w8a16: kind.is_mx_small() && tune::mx_w8a16(&tree.knobs, target, m),
         form,
+        x_pairs: matches!(
+            kind,
+            MmKind::Mxint8 | MmKind::Mxint8Split | MmKind::Mxint8Big
+        ) && !x_bf16
+            && Mxfp8Tune::at(&tree.knobs, target).mxint8_bf16_x() == 1,
     }))
 }
 
@@ -859,12 +893,27 @@ pub(super) fn mm_site_mx8(tree: &Tree, mat: T) -> Option<MmSite> {
     check_mm(tree, mat, true)?.ok()
 }
 
+fn match_site_io(
+    tree: &Tree,
+    at: T,
+    pick: fn(&Tree, T) -> Option<MmSite>,
+) -> Option<(MmSite, Epi)> {
+    let (site, epi) = match_f16_site(tree, at, pick, true)?;
+    if !is_f16(site.form) && (epi.y_f16 || epi.o_f16) {
+        return None;
+    }
+    Some((site, epi))
+}
+
 pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     use MmKind::*;
-    let (mut site, epi) = tessera_linear::match_cuda_scaled_site(tree, at, mm_site)?;
+    let (mut site, epi) = match_site_io(tree, at, mm_site)?;
     let code = epilogue::code(epi.mode);
     if (site.kind.is_mx_small()
-        && (matches!(code, EPI_GELU_TANH | EPI_GELU | EPI_BIAS_ADD) || has_bias2(epi.mode)))
+        && (matches!(
+            code,
+            EPI_GELU_TANH | EPI_GELU | EPI_BIAS_ADD | EPI_BIAS_SILU
+        ) || has_bias2(epi.mode)))
         || (code == EPI_ROW_SCALE_ADD && !matches!(site.form.name(), "bf16" | "f16"))
     {
         return None;
@@ -891,11 +940,18 @@ pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 fn bf128_site(tree: &Tree, mat: T) -> Option<MmSite> {
     let mut site = mm_site(tree, mat)?;
+    let tune = Bf16Tune::at(&tree.knobs, crate::plan_target(tree, site.m));
+    let tall_cnn = site.m > site.n * 8 && site.k >= 512;
+    let min_n = if site.x_bf16 || site.x_f16 || tall_cnn {
+        tune.bf128_min_n()
+    } else {
+        512
+    };
     if !matches!(site.form.name(), "bf16" | "f16")
         || site.kind == MmKind::Bf16Big
         || !site.n.is_multiple_of(16)
         || site.m <= 64
-        || site.n < if site.x_bf16 { 256 } else { 512 }
+        || site.n < min_n
         || site.m.div_ceil(64) * site.n.div_ceil(128) < 32
     {
         return None;
@@ -905,12 +961,12 @@ fn bf128_site(tree: &Tree, mat: T) -> Option<MmSite> {
 }
 
 pub(crate) fn propose_mm_bf128(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (site, epi) = tessera_linear::match_cuda_scaled_site(tree, at, bf128_site)?;
+    let (site, epi) = match_site_io(tree, at, bf128_site)?;
     Some(site.draft(epi))
 }
 
 pub(crate) fn propose_mm_r64_fallback(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (mut site, epi) = tessera_linear::match_cuda_scaled_site(tree, at, mm_site)?;
+    let (mut site, epi) = match_site_io(tree, at, mm_site)?;
     let kind = site.kind.fallback_r64()?;
     if has_bias2(epi.mode) && (!kind.takes_bias2() || !matches!(site.form.name(), "bf16" | "f16")) {
         return None;

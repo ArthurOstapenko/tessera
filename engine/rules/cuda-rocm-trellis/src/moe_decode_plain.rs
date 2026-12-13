@@ -1,7 +1,7 @@
 //! Fused CUDA decode rotated trellis MoE for non-gated ReLU^2 blocks.
 
-use super::cast_kernel;
-use super::moe::{BLOCK, coded_compute, group_draft, parse_trellis, prefill_min_rows};
+use super::chain::CodedChain;
+use super::moe::{coded_compute, group_draft, parse_trellis, prefill_min_rows};
 use super::moe_decode::{
     DEC_BM, DEC_COMPACT_ONE, DEC_DOWN_COMPACT_ONE, DEC_DOWN_Y_BF16, DEC_FIXED_MIX, DEC_GATE_CLAMP,
     DEC_GATE_SOFTCAP, DEC_GROUPED, DEC_HAS_SIGNS_IN, DEC_HAS_SIGNS_OUT, DEC_INNER_BF16, DEC_NO_MIX,
@@ -9,6 +9,8 @@ use super::moe_decode::{
     DEC_UP_SOFTCAP, DEC_UP_Y_BF16, DEC_W_BF16, DEC_X_BF16, DEC_X_ROUND_BF16, DecDown, DecFc1,
     DecKnobs, DecodeMoeTune, MoeChain, btab_chunk_words, decode_slots, match_signs_in,
 };
+use super::{BLOCK, cast_kernel};
+use tessera_linear::trellis_form::global_experts;
 use tessera_lower::sites::Coded;
 use tessera_lower::{Compute, Draft, Read, T, Tree};
 
@@ -24,24 +26,18 @@ pub(crate) struct DecodeChain {
 pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeTune) -> Vec<Draft> {
     let c = &dc.chain;
     let plain = dc.mix.is_none();
-    let mut fc1_flags = if plain { DEC_PLAIN_RELU2 } else { 0 };
-    if dc.grouped {
-        fc1_flags |= DEC_GROUPED;
-    }
-    if c.x_bf16 {
-        fc1_flags |= DEC_X_BF16;
-    }
-    if let Some((_, sg_bf16)) = c.signs_in {
-        fc1_flags |= DEC_HAS_SIGNS_IN;
-        if sg_bf16 {
-            fc1_flags |= DEC_SIGNS_IN_BF16;
-        }
-        if c.gate.x_bf16 {
-            fc1_flags |= DEC_X_ROUND_BF16;
-        }
-    }
     let bit = |on: bool, f: u32| if on { f } else { 0 };
     let compact_one = tune.compact_one() != 0;
+    let mut fc1_flags = bit(plain, DEC_PLAIN_RELU2)
+        | bit(dc.grouped, DEC_GROUPED)
+        | bit(c.x_bf16, DEC_X_BF16)
+        | bit(c.down.x_bf16, DEC_INNER_BF16)
+        | bit(compact_one, DEC_COMPACT_ONE);
+    if let Some((_, sg_bf16)) = c.signs_in {
+        fc1_flags |= DEC_HAS_SIGNS_IN
+            | bit(sg_bf16, DEC_SIGNS_IN_BF16)
+            | bit(c.gate.x_bf16, DEC_X_ROUND_BF16);
+    }
     if !plain {
         fc1_flags |= bit(c.up.post == 3, DEC_UP_SOFTCAP)
             | bit(c.up.post == 6, DEC_UP_CLAMP)
@@ -49,7 +45,6 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
             | bit(c.gate.post == 4, DEC_GATE_SOFTCAP)
             | bit(c.gate.post == 7, DEC_GATE_CLAMP);
     }
-    fc1_flags |= bit(c.down.x_bf16, DEC_INNER_BF16) | bit(compact_one, DEC_COMPACT_ONE);
 
     let atomic = !plain && tune.atomic_mix() != 0;
     let fixed_mix = !plain && !atomic;
@@ -201,20 +196,15 @@ fn pick_plain_split_k(hidden: usize, ffn: usize, max_slots: usize, knob_sk: usiz
         return blk_per.div_ceil(k_per);
     }
     let base_ctas = (ffn / BLOCK) * max_slots;
-    let target = if base_ctas <= 640 {
-        8
-    } else if base_ctas <= 1280 {
-        4
-    } else {
-        2
+    let target = match base_ctas {
+        ..=640 => 8,
+        641..=1280 => 4,
+        _ => 2,
     };
-    let mut best = 1;
-    for sk in [2usize, 4, 8] {
-        if sk <= target && blk_per >= sk * 2 && blk_per.is_multiple_of(sk) {
-            best = sk;
-        }
-    }
-    best
+    [2, 4, 8]
+        .into_iter()
+        .rfind(|&sk| sk <= target && blk_per >= sk * 2 && blk_per.is_multiple_of(sk))
+        .unwrap_or(1)
 }
 
 /// Fuses non-gated decode rotated trellis `up(relu^2) -> down(+signs_out)`.
@@ -242,11 +232,12 @@ pub(crate) fn propose_plain_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let total_rows = down.rows;
     let k_top = up.repeat;
     let rows = total_rows / k_top;
-    let pre_min = prefill_min_rows(tree, rows, down.count);
+    let ex = global_experts(tree, down_reads[1], down.count);
+    let pre_min = prefill_min_rows(tree, rows, ex);
     let tgt = crate::plan_target(tree, rows);
     let tune = DecodeMoeTune::at(&tree.knobs, tgt);
     let max_rpe = tune.max_rows_per_expert();
-    let rpe_cap = (rows > 8 && max_rpe > 0).then(|| down.count.saturating_mul(max_rpe));
+    let rpe_cap = (rows > 8 && max_rpe > 0).then(|| ex.saturating_mul(max_rpe));
     if rows == 0
         || rows > tune.max_rows()
         || down.rows >= pre_min
@@ -267,12 +258,8 @@ pub(crate) fn propose_plain_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (grouped, max_slots) = decode_slots(&tune, rows, total_rows, down.count);
     let knob_sk = super::moe_decode::eff_split_k(tree, tgt, &tune, (up.n / BLOCK) * max_slots);
     let split_k = pick_plain_split_k(up.k, up.n, max_slots, knob_sk);
-    let chain = MoeChain {
-        w_t: down_reads[4],
-        rows,
-        k_top,
-        out_dim: down.n,
-        total_rows,
+    let (w_t, out_dim) = (down_reads[4], down.n);
+    let coded = CodedChain {
         down,
         down_reads,
         dk2,
@@ -285,6 +272,15 @@ pub(crate) fn propose_plain_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         up_reads,
         uk2,
         ubook,
+        compute: Compute::Bf16,
+    };
+    let chain = MoeChain {
+        w_t,
+        rows,
+        k_top,
+        out_dim,
+        total_rows,
+        coded,
         x_in,
         x_bf16,
         signs_in,

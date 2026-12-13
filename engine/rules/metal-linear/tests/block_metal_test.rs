@@ -2,16 +2,14 @@
 
 mod common;
 
-use tessera_kernels as _;
-use tessera_linear as _;
-use tessera_metal_linear as _;
-
 use common::*;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Dim, Graph};
 use tessera_interp::{Tensor, run};
+use tessera_kernels as _;
 use tessera_lower::form::named;
 use tessera_lower::{Device, Pins, Plan, Settings, Shape, Source, lower};
+use tessera_metal_linear as _;
 use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, cosine_f32, graphs, max_abs_diff};
 
@@ -119,6 +117,7 @@ fn split_k_matches() {
         true,
         &[
             (131, G32, &[(2080, 577), (2304, 576)], &[5, 6, 7, 8], &[]),
+            (137, &["mxfp8"], &[(2080, 128), (2048, 67)], &[1, 4], &[]),
             (353, FP8, &[(2176, 577), (2560, 576)], &[5, 6, 7, 8], &[]),
             (389, FP8, &[(512, 577)], &[5, 8], &["splits=3"]),
             (273, INT4, &[(2080, 577)], &[5], &["splits=4"]),
@@ -210,7 +209,6 @@ fn knobs_override_schedule() {
         first_launch(1, 1024, 256, "apple9", &["block_metal:small_n=512"]),
         ("bm_int4_g32_m1", 32, 1)
     );
-
     // Direct splits, then the auto split-K thresholds.
     for (n, k, spec, want) in [
         (576, 2304, "splits=4", 4),

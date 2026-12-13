@@ -1,4 +1,5 @@
 use super::Pattern;
+use super::coded::match_clamp;
 use crate::kernels::MapStage;
 use crate::tree::{T, Term, Tree, map_stage};
 use tessera_graph::Stage;
@@ -37,6 +38,9 @@ impl Pattern for Chain {
             };
             if is_square(n) {
                 stages.push(MapStage::Square);
+            } else if let Some((inner, hi)) = clamped(tree, n, via, len) {
+                stages.push(MapStage::MulClamp(hi));
+                reads.push(inner);
             } else {
                 stages.push(map_stage(stage)?);
                 let others = n.args.iter().enumerate().filter(|(i, _)| *i != via);
@@ -57,6 +61,24 @@ impl Pattern for Chain {
             spans: spans?,
         })
     }
+}
+
+/// A product's unshared clamped operand: its input and bound.
+fn clamped(tree: &Tree, n: &crate::tree::Node, via: usize, len: usize) -> Option<(T, f32)> {
+    if n.term != Term::Stage(Stage::Mul) || n.args.len() != 2 {
+        return None;
+    }
+    let other = n.args[1 - via];
+    // Min first: NaN maps to `hi`, as unfused.
+    let Term::Stage(Stage::Max(lo)) = tree.node(other).term else {
+        return None;
+    };
+    if other == n.args[via] || !tree.joins(other) {
+        return None;
+    }
+    let (inner, hi) = match_clamp(tree, other)?;
+    // MulClamp uses `-hi`, so the bound must match exactly.
+    (lo == -hi && tree.elements(inner) == len).then_some((inner, hi))
 }
 
 /// Whether `node` multiplies one tensor by itself (`x * x`).

@@ -1,5 +1,7 @@
 //! End-to-end DFlash suffix bypass, tail-stitching, and TP lockstep harness.
 
+mod dirac;
+
 use crate::testing::{open_dflash, spec_events, target_spec};
 use tessera_engine::comm::Transport;
 use tessera_engine::testing::{
@@ -54,6 +56,13 @@ fn flat_policy(max_k: usize) -> SpecLen {
     })
 }
 
+fn metric_val(name: &str) -> u64 {
+    tessera_engine::settings::metrics::text()
+        .lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
+        .unwrap_or(0)
+}
+
 /// Verifies Mode A bypass, Mode B tail-stitching, and TP=2 lockstep.
 pub fn run_suffix_checks() {
     let settings = host_settings();
@@ -95,9 +104,23 @@ pub fn run_suffix_checks() {
             .unwrap_or(0);
         (collect_ids(&evs), dr.launches(), peak_d)
     };
+    let (d0, s0, b0) = (
+        metric_val("tessera:spec_drafter_draft_tokens_total"),
+        metric_val("tessera:spec_suffix_draft_tokens_total"),
+        metric_val("tessera:spec_suffix_bypass_steps_total"),
+    );
     let (got_off, launches_off, peak_off) = run_solo(0, 0);
+    let d1 = metric_val("tessera:spec_drafter_draft_tokens_total");
     let (got_byp, launches_byp, peak_byp) = run_solo(12, 6);
+    let (s2, b2) = (
+        metric_val("tessera:spec_suffix_draft_tokens_total"),
+        metric_val("tessera:spec_suffix_bypass_steps_total"),
+    );
     let (got_st, launches_st, peak_st) = run_solo(12, 0);
+    let (d3, s3) = (
+        metric_val("tessera:spec_drafter_draft_tokens_total"),
+        metric_val("tessera:spec_suffix_draft_tokens_total"),
+    );
     assert_eq!(got_off, want);
     assert_eq!(got_byp, want);
     assert_eq!(got_st, want);
@@ -106,6 +129,12 @@ pub fn run_suffix_checks() {
     assert!(peak_byp > 3, "Mode A bypass drafts > draft_k: {peak_byp}");
     assert!(launches_st >= 1 && launches_st < launches_off);
     assert!(peak_st > 3, "Mode B stitches past block_size: {peak_st}");
+    assert!(d1 > d0, "suffix OFF must record drafter tokens");
+    assert!(s2 > s0 && b2 > b0, "Mode A must record suffix bypass");
+    assert!(
+        d3 > d1 && s3 > s2,
+        "Mode B must record both drafter & suffix"
+    );
 
     // TP=2 BatchDFlash lockstep with mixed bypass + non-bypass slots.
     let short_prompt = [3u32, 5, 7, 9];
@@ -170,6 +199,15 @@ pub fn run_suffix_checks() {
         te.dismiss().unwrap();
         h.join().unwrap();
     };
+    let (bd0, bs0, bb0) = (
+        metric_val("tessera:spec_drafter_steps_total"),
+        metric_val("tessera:spec_suffix_steps_total"),
+        metric_val("tessera:spec_suffix_bypass_steps_total"),
+    );
     run_tp(true);
+    assert!(metric_val("tessera:spec_drafter_steps_total") > bd0);
+    assert!(metric_val("tessera:spec_suffix_steps_total") > bs0);
+    assert!(metric_val("tessera:spec_suffix_bypass_steps_total") > bb0);
     run_tp(false);
+    dirac::run_dirac_checks();
 }

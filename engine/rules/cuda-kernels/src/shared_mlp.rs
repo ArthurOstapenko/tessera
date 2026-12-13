@@ -33,8 +33,13 @@ kernel_file! {
         min_groups: SMLP_MIN_GROUPS = 8, knob 1..=16;
         situ_m1_blk: SMLP_SITU_M1_BLK = 4, knob 1..=8;
         situ_m4_blk: SMLP_SITU_M4_BLK = 4, knob 1..=8;
+        situ_b_m4_blk: SMLP_SITU_B_M4_BLK = 4, knob 1..=8;
         situ_m8_blk: SMLP_SITU_M8_BLK = 2, knob 1..=4;
         down_add_blk: SMLP_DOWN_ADD_BLK = 4, knob 1..=8;
+    }
+    entries {
+        situ_m1_blk = 6, chip "sm_121";
+        situ_b_m4_blk = 6, chip "sm_121";
     }
 }
 

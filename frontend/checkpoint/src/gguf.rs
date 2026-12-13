@@ -5,9 +5,9 @@ use crate::offer::{Offer, Slice, Stored};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, Read};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use tessera_engine::block;
+use tessera_engine::kv::file_at::FileExt;
 use tessera_engine::storage::{self, Form};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -335,7 +335,7 @@ impl Gguf {
             .ok_or_else(|| format("truncated GGUF data"))?;
         let file = reader.file.into_inner();
         check_layout(&file, (end, data, available, alignment), &entries)?;
-        crate::disk::evict_cache(&file);
+        tessera_pagecache::evict_cache(&file);
         Ok(Self {
             path: path.to_path_buf(),
             file,
@@ -429,7 +429,7 @@ impl Gguf {
         self.file
             .read_exact_at(&mut bytes, self.data + entry.offset)
             .map_err(format)?;
-        crate::disk::evict_cache(&self.file);
+        tessera_pagecache::evict_cache(&self.file);
         Ok((entry.ty, entry.elements, bytes))
     }
 
@@ -461,7 +461,7 @@ impl Gguf {
             }
             off += n;
         }
-        crate::disk::evict_cache(&self.file);
+        tessera_pagecache::evict_cache(&self.file);
         Ok(same)
     }
 
@@ -492,7 +492,7 @@ impl Gguf {
         let mut bytes = vec![0; count * stride];
         let at = self.data + entry.offset + (first * stride) as u64;
         self.file.read_exact_at(&mut bytes, at).map_err(format)?;
-        crate::disk::evict_cache(&self.file);
+        tessera_pagecache::evict_cache(&self.file);
         Ok((entry.ty, bytes))
     }
 
@@ -528,12 +528,12 @@ impl Gguf {
             let raw =
                 unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), elems * 4) };
             self.file.read_exact_at(raw, at).map_err(format)?;
-            crate::disk::evict_cache(&self.file);
+            tessera_pagecache::evict_cache(&self.file);
             return Ok(out);
         }
         let mut bytes = vec![0; count * stride];
         self.file.read_exact_at(&mut bytes, at).map_err(format)?;
-        crate::disk::evict_cache(&self.file);
+        tessera_pagecache::evict_cache(&self.file);
         Ok(match entry.ty {
             GgufType::F32 => bytes
                 .as_chunks::<4>()

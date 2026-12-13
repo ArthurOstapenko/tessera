@@ -7,6 +7,7 @@ use tessera_lower::form::Load;
 use tessera_lower::{Device, Plan, Settings, Source, Weight, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::lockstep;
+use tessera_testkit::graphs::QsaIndex;
 use tessera_testkit::{Noise, Placed, fill_port, max_abs_diff, weights_with, x_pair_of};
 
 /// Lowers on the case's mock. Returns the rules that won.
@@ -204,6 +205,35 @@ pub fn reverse_pages(exe: &mut dyn Run) -> Result<(), String> {
             .map_err(|e| format!("page table: {e}"))?;
     }
     Ok(())
+}
+
+/// Opens `plan` with reversed page tables and `w` loaded.
+pub fn opened(plan: Plan, settings: &Settings, w: &[Tensor]) -> Box<dyn Run> {
+    let mut runner = open(plan, settings).unwrap();
+    reverse_pages(runner.as_mut()).unwrap();
+    for (i, t) in w.iter().enumerate() {
+        runner.load(i as u32, t.view()).unwrap();
+    }
+    runner
+}
+
+/// A QSA graph with `[compress, budget, rotary]` and theta `1e4`.
+pub fn qsa_spec(seqs: u64, ctx: u64, rows: Option<u64>, [c, b, r]: [u32; 3]) -> QsaIndex {
+    QsaIndex {
+        seqs,
+        context: ctx,
+        max_rows: rows,
+        row_scale: 1,
+        heads: 4,
+        dim: 128,
+        compress: c,
+        budget: b,
+        rotary: r,
+        theta: 1e4,
+        eps: 1e-6,
+        mrope: None,
+        block_cache: false,
+    }
 }
 
 /// The rule of a step with `kernel` and any `entry`.

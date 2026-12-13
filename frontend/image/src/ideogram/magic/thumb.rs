@@ -1,6 +1,6 @@
 //! Pillow `Image.thumbnail` on RGB with its default `reducing_gap`.
 
-use tessera_tasks::vision::{RgbImage, resize_bicubic};
+use tessera_engine::codec::{RgbImage, resize_bicubic};
 
 const PRECISION: u32 = 22;
 const REDUCING_GAP: f64 = 2.0;

@@ -101,26 +101,7 @@ impl Mode {
 
     fn kernel_tag(self) -> usize {
         match self {
-            Self::WideN {
-                pair: false,
-                single: false,
-                ..
-            } => 6,
-            Self::WideN {
-                pair: true,
-                single: false,
-                ..
-            } => 7,
-            Self::WideN {
-                pair: false,
-                single: true,
-                ..
-            } => 8,
-            Self::WideN {
-                pair: true,
-                single: true,
-                ..
-            } => 9,
+            Self::WideN { pair, single, .. } => 6 + usize::from(pair) + 2 * usize::from(single),
             other => other.tag() as usize,
         }
     }
@@ -168,11 +149,7 @@ impl Mode {
     }
 
     fn shape(self, m: usize, n: usize) -> Shape {
-        Shape::Grid {
-            across: self.groups(m, n),
-            down: 1,
-            threads: self.threads(m),
-        }
+        Shape::grid((self.groups(m, n), 1), self.threads(m))
     }
 }
 
@@ -469,19 +446,10 @@ fn lanes_metal_load(k: &LanesMetal, _: usize) -> Option<Load> {
     let group = k.mode.threads(m);
     let threads = k.mode.total_threads(m, n)?;
     let elems = if k.mode.pair() { 2 * WIDE } else { WIDE } as usize;
-    let (trips, flight) = match k.mode {
-        Mode::SmallK { .. } => (
-            depth.div_ceil(SUB as usize * elems) as f64,
-            (form.bytes(elems) * 4) as f64,
-        ),
-        Mode::SmallN { simds, .. } => (
-            depth.div_ceil(simds as usize * LANES * elems) as f64,
-            (form.bytes(elems) * 4) as f64,
-        ),
-        Mode::WideN { .. } => (
-            depth.div_ceil(LANES * elems) as f64,
-            (form.bytes(elems) * WIDE_COLS as usize * 2) as f64,
-        ),
+    let trips = depth.div_ceil(k.mode.k_step()) as f64;
+    let flight = match k.mode {
+        Mode::WideN { .. } => (form.bytes(elems) * WIDE_COLS as usize * 2) as f64,
+        _ => (form.bytes(elems) * 4) as f64,
     };
     let mut trip = k.tree().trip();
     // Hardware bf16 loads overlap `m` rows with cached `x`.

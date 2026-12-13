@@ -242,7 +242,12 @@ TESSERA_FN void cmx_q_f32(const float* fp, bool ok, uint4& q, u32& e) {
         q = make_uint4(lu_f4_e4m3(v0, inv), lu_f4_e4m3(v1, inv), lu_f4_e4m3(v2, inv), lu_f4_e4m3(v3, inv));
     }
 }
-struct CmxEpi { const void* xp; const u8* w; mma::y_t* out; const mma::o_t* other; const u8* bias_p; u32 m, n, k, r0, n0, p, mode, s_end; };
+struct CmxEpi {
+    const void* xp; const u8* w; mma::y_t* out; const mma::o_t* other; const u8* bias_p; u32 m, n, k, r0, n0, p, mode, s_end, pair0;
+#if defined(MX_RS)
+    const float* cs;
+#endif
+};
 template <bool X_EVICT>
 TESSERA_FN void cmx_quant_x(u32 (*sx_st)[16], u32* sxs_st, const volatile CmxEpi* ep, u32 s) {
     u32 tid = threadIdx.x, r_base = tid >> 2u, sub4 = tid & 3u, col = (s << 6u) + (sub4 << 4u);
@@ -279,29 +284,42 @@ TESSERA_FN void cmx_128_inline_loop(CmxSmem<2u, 128u>& sm, const volatile CmxEpi
     if (s0_init < ep->s_end) {
         cmx_copy_w<256u, FULL>(sm.k.sw[0], mk_src(), cp, threadIdx.x, s0_init);
         cmx_quant_x<X_EVICT>(sm.k.sx[0], sm.k.sxs[0], ep, s0_init);
+        cmx_copy_w<256u, FULL>(sm.k.sw[1], mk_src(), cp, threadIdx.x, s0_init + 1u);
+        matmul::cp_wait1(); prim::block_sync();
     }
 #pragma unroll 1
     for (u32 s = s0_init; s < ep->s_end; s += 2u) {
-        cmx_copy_w<256u, FULL>(sm.k.sw[1], mk_src(), cp, threadIdx.x, s + 1u);
-        matmul::cp_wait1(); prim::block_sync();
+        cmx_quant_x<X_EVICT>(sm.k.sx[1], sm.k.sxs[1], ep, s + 1u);
         cmx_compute_k64<2u, 4u, 0u, 0u, 1u>(sm.k.sw[0], sm.k.sx[0], sm.k.sxs[0], s, 0u, cmx_make_idx<false>(ep->k), acc);
-        __syncwarp(); cmx_quant_x<X_EVICT>(sm.k.sx[1], sm.k.sxs[1], ep, s + 1u); prim::block_sync();
-        if (s + 2u < ep->s_end) { cmx_copy_w<256u, FULL>(sm.k.sw[0], mk_src(), cp, threadIdx.x, s + 2u); matmul::cp_wait1(); }
-        else matmul::cp_wait0();
-        prim::block_sync();
+        matmul::cp_wait0(); prim::block_sync();
+        bool has_nxt = (s + 2u) < ep->s_end;
+        if (has_nxt) {
+            cmx_copy_w<256u, FULL>(sm.k.sw[0], mk_src(), cp, threadIdx.x, s + 2u);
+            cmx_quant_x<X_EVICT>(sm.k.sx[0], sm.k.sxs[0], ep, s + 2u);
+        }
         cmx_compute_k64<2u, 4u, 1u, 0u, 1u>(sm.k.sw[1], sm.k.sx[1], sm.k.sxs[1], s + 1u, 0u, cmx_make_idx<false>(ep->k), acc);
-        if (s + 2u < ep->s_end) { __syncwarp(); cmx_quant_x<X_EVICT>(sm.k.sx[0], sm.k.sxs[0], ep, s + 2u); prim::block_sync(); }
+        if (has_nxt) {
+            matmul::cp_wait0(); prim::block_sync();
+            cmx_copy_w<256u, FULL>(sm.k.sw[1], mk_src(), cp, threadIdx.x, s + 3u);
+        }
     }
 #else
     (void)sm; (void)ep; (void)s0_init; (void)acc;
 #endif
+}
+template <bool EPI, bool SPLIT>
+TESSERA_FN void cmx_128_epilogue(CmxSmem<2u, 128u>& sm, const volatile CmxEpi* ep, float acc[2][8][4]) {
+    mma::y_t* eo = ep->out; const mma::o_t* eot = ep->other; const u8* eb = ep->bias_p;
+    u32 em = ep->m, en = ep->n, er0 = ep->r0, en0 = ep->n0, epp = ep->p, emode = ep->mode;
+    u32 et = threadIdx.x, ew = et >> 5u, el = et & 31u;
+    prefill_store_2pass<2u, 8u, 132u, 64u, 8u, EPI ? 2u : 0u, SPLIT>(sm.out, acc, eot, eb, eo, em, en, er0, en0, epp, (ew >> 2u) << 1u, (ew & 3u) << 5u, el >> 2u, el & 3u, ew, el << 2u, emode MX_RS_FWD(ep->cs));
 }
 template <bool EPI, bool SPLIT, bool INLINE = false, bool X_EVICT = true>
 TESSERA_FN void cmx_128_tile(CmxSmem<2u, 128u>& sm, const void* __restrict__ xp, const u8* __restrict__ w, const mma::o_t* __restrict__ other, const u8* __restrict__ bias_p, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode, u32 by, u32 bx, u32 p, u32 ks) {
     __shared__ CmxEpi epi;
     u32 n0 = bx << 7u, r0 = by << 7u, pairs = cmx_kp(k) >> 7u;
     u32 pair0 = SPLIT ? ((p * pairs) / ks) : 0u, pair1 = SPLIT ? (((p + 1u) * pairs) / ks) : pairs;
-    if (threadIdx.x == 0u) { epi = {xp, MX_RS_W(w), out, other, bias_p, m, n, k, r0, n0, p, mode, pair1 << 1u}; }
+    if (threadIdx.x == 0u) { epi = {xp, MX_RS_W(w), out, other, bias_p, m, n, k, r0, n0, p, mode, pair1 << 1u, pair0 MX_RS_CS(w, n, k)}; }
     if constexpr (INLINE) prim::block_sync();
     float acc[2][8][4] = {};
     const volatile CmxEpi* ep = &epi;
@@ -314,10 +332,7 @@ TESSERA_FN void cmx_128_tile(CmxSmem<2u, 128u>& sm, const void* __restrict__ xp,
         if (n0 + 128u <= n) cmx_128_loop<true>(sm, src, idx, pair0, pair1, acc);
         else cmx_128_loop<false>(sm, src, idx, pair0, pair1, acc);
     }
-    mma::y_t* eo = ep->out; const mma::o_t* eot = ep->other; const u8* eb = ep->bias_p;
-    u32 em = ep->m, en = ep->n, er0 = ep->r0, en0 = ep->n0, epp = ep->p, emode = ep->mode;
-    u32 et = threadIdx.x, ew = et >> 5u, el = et & 31u;
-    prefill_store_2pass<2u, 8u, 132u, 64u, 8u, EPI ? 2u : 0u, SPLIT>(sm.out, acc, eot, eb, eo, em, en, er0, en0, epp, (ew >> 2u) << 1u, (ew & 3u) << 5u, el >> 2u, el & 3u, ew, el << 2u, emode MX_RS_CS(w, n, k));
+    cmx_128_epilogue<EPI, SPLIT>(sm, ep, acc);
 }
 template <bool EPI, bool SPLIT, bool INLINE = false, bool X_EVICT = true>
 TESSERA_FN void cmx_128_run(const void* __restrict__ xp, const u8* __restrict__ w, const mma::o_t* __restrict__ other, const u8* __restrict__ bias_p, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode, u32 ks) {
@@ -333,22 +348,40 @@ template <u32 COUNT, bool SPLIT>
 TESSERA_FN void cmx_128_multi_run(const float* __restrict__ xpre, const u8* __restrict__ w0, const u8* __restrict__ w1, const u8* __restrict__ w2, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, mma::y_t* __restrict__ y2, u32 m, u32 n0, u32 n1, u32 n2, u32 k, u32 ks) {
     TESSERA_PDL();
     __shared__ CmxSmem<2u, 128u> sm;
-    u32 nb0 = (n0 + 127u) >> 7u, nb1 = (n1 + 127u) >> 7u, nb2 = (COUNT == 3u) ? ((n2 + 127u) >> 7u) : 0u;
-    u32 nb = nb0 + nb1 + nb2, mb = (m + 127u) >> 7u, ob = SPLIT ? (blockIdx.x % nb) : blockIdx.x, p = SPLIT ? (blockIdx.x / nb) : 0u;
-    if (ob >= nb || p >= ks || blockIdx.y >= mb) return;
-    u32 bx = ob, by = blockIdx.y;
-    cmx_swizzle(nb, mb, ob, blockIdx.y, bx, by);
-    const u8* w;
-    mma::y_t* out;
-    u32 n, lbx;
-    if (bx < nb0) {
-        w = w0; out = y0; n = n0; lbx = bx;
-    } else if (COUNT == 2u || bx < nb0 + nb1) {
-        w = w1; out = SPLIT ? (y0 + u64(ks) * m * n0) : y1; n = n1; lbx = bx - nb0;
-    } else {
-        w = w2; out = SPLIT ? (y0 + u64(ks) * m * (u64(n0) + n1)) : y2; n = n2; lbx = bx - nb0 - nb1;
+    __shared__ CmxEpi epi;
+    if (threadIdx.x == 0u) {
+        u32 nb0 = (n0 + 127u) >> 7u, nb1 = (n1 + 127u) >> 7u, nb2 = (COUNT == 3u) ? ((n2 + 127u) >> 7u) : 0u;
+        u32 nb = nb0 + nb1 + nb2, mb = (m + 127u) >> 7u, ob = SPLIT ? (blockIdx.x % nb) : blockIdx.x, p = SPLIT ? (blockIdx.x / nb) : 0u;
+        if (ob >= nb || p >= ks || blockIdx.y >= mb) {
+            epi.n = 0u;
+        } else {
+            u32 bx = ob, by = blockIdx.y;
+            cmx_swizzle(nb, mb, ob, blockIdx.y, bx, by);
+            const u8* w;
+            mma::y_t* out;
+            u32 n, lbx;
+            if (bx < nb0) {
+                w = w0; out = y0; n = n0; lbx = bx;
+            } else if (COUNT == 2u || bx < nb0 + nb1) {
+                w = w1; out = SPLIT ? (y0 + u64(ks) * m * n0) : y1; n = n1; lbx = bx - nb0;
+            } else {
+                w = w2; out = SPLIT ? (y0 + u64(ks) * m * (u64(n0) + n1)) : y2; n = n2; lbx = bx - nb0 - nb1;
+            }
+            u32 pairs = cmx_kp(k) >> 7u;
+            u32 pair0 = SPLIT ? ((p * pairs) / ks) : 0u, pair1 = SPLIT ? (((p + 1u) * pairs) / ks) : pairs;
+            epi = {xpre, MX_RS_W(w), out, nullptr, nullptr, m, n, k, by << 7u, lbx << 7u, p, 0u, pair1 << 1u, pair0 MX_RS_CS(w, n, k)};
+        }
     }
-    cmx_128_tile<false, SPLIT>(sm, xpre, w, nullptr, nullptr, out, m, n, k, 0u, by, lbx, p, ks);
+    prim::block_sync();
+    const volatile CmxEpi* ep = &epi;
+    if (ep->n == 0u) return;
+    float acc[2][8][4] = {};
+    u32 ek = ep->k, en = ep->n, en0 = ep->n0;
+    CmxSrc src = cmx_make_src(static_cast<const float*>(ep->xp), ep->w, ep->m, en, ek, ep->r0, en0);
+    CmxIdx idx = cmx_make_idx<false>(ek);
+    if (en0 + 128u <= en) cmx_128_loop<true>(sm, src, idx, ep->pair0, ep->s_end >> 1u, acc);
+    else cmx_128_loop<false>(sm, src, idx, ep->pair0, ep->s_end >> 1u, acc);
+    cmx_128_epilogue<false, SPLIT>(sm, ep, acc);
 }
 template <u32 COUNT>
 TESSERA_FN void cmx_multi_reduce_run(const float* __restrict__ part, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, mma::y_t* __restrict__ y2, u32 m, u32 n0, u32 n1, u32 n2, u32 ks) {

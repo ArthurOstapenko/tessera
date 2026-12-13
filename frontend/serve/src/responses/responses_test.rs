@@ -1,33 +1,26 @@
 use super::{MemoryStore, ResponseStore, StoreError, StoredResponse, to_messages};
 use crate::mocks::{
-    MockGenerator, MockTokens, TemplateChat, call, chat_slot, events, exchange, loaded_glm53,
-    on_chat, tags_parser,
+    MockGenerator, MockTokens, TemplateChat, call, chat_slot, events, exchange, glm53v,
+    loaded_glm53, on_chat, tags_parser,
 };
 use crate::{Slot, route_with};
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
-use tessera_tasks::api::Tokens;
-
+use tessera_tasks::api::{Finish, Tokens};
 type Route<'a> = (&'a Slot, &'a Arc<dyn ResponseStore>);
-
 fn send((slot, store): Route<'_>, method: &str, path: &str, body: Option<Value>) -> (u16, String) {
     exchange(method, path, body, |r| route_with(slot, store, r))
 }
-
 fn send_json(rt: Route<'_>, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
     let (status, text) = send(rt, method, path, body);
     (status, serde_json::from_str(&text).unwrap())
 }
-
 #[test]
 fn responses_crud_and_chain() {
     let store: Arc<dyn ResponseStore> = Arc::new(MemoryStore::default());
     let empty: Slot = Arc::new(OnceLock::new());
-    let req_empty = Some(json!({}));
-    assert_eq!(
-        send_json((&empty, &store), "POST", "/v1/responses", req_empty).0,
-        503
-    );
+    let (status, _) = send_json((&empty, &store), "POST", "/v1/responses", Some(json!({})));
+    assert_eq!(status, 503);
     let slot = chat_slot(Arc::new(MockGenerator::default()), None);
     let req = json!({
         "model": "m", "instructions": "be brief", "input": "hi", "max_output_tokens": 2,
@@ -82,7 +75,6 @@ fn responses_crud_and_chain() {
         assert_eq!(post(bad_body).0, want);
     }
 }
-
 #[test]
 fn responses_tools_and_stream() {
     let history = json!([
@@ -146,14 +138,10 @@ fn responses_tools_and_stream() {
     let get_path = format!("/v1/responses/{completed_id}");
     assert_eq!(send_json((&slot, &store), "GET", &get_path, None).0, 200);
     let bad = Some(json!({"model": "m", "input": "hi", "tools": [{"type": "bogus"}]}));
-    assert_eq!(
-        send_json((&slot, &store), "POST", "/v1/responses", bad).0,
-        400
-    );
+    let (status, _) = send_json((&slot, &store), "POST", "/v1/responses", bad);
+    assert_eq!(status, 400);
 }
-
 struct FailingStore;
-
 impl ResponseStore for FailingStore {
     fn save(&self, _: StoredResponse) -> Result<(), StoreError> {
         Err("disk full".into())
@@ -165,7 +153,6 @@ impl ResponseStore for FailingStore {
         Err("db offline".into())
     }
 }
-
 #[test]
 fn pluggable_store_errors() {
     let slot = chat_slot(Arc::new(MockGenerator::default()), None);
@@ -179,7 +166,6 @@ fn pluggable_store_errors() {
         assert_eq!(send_json((&slot, &store), m, p, b).0, 500);
     }
 }
-
 /// `--sampling-defaults model` values fill knobs a request leaves out.
 #[test]
 fn model_sampling_fills() {
@@ -195,7 +181,7 @@ fn model_sampling_fills() {
     };
     let heard = |s: &Slot, path: &str, body: Value| {
         assert_eq!(crate::mocks::call(s, path, Some(body)).0, 200, "{path}");
-        generator.asked.lock().unwrap().take().unwrap()
+        generator.took()
     };
     let said = json!([{"role": "user", "content": "hi"}]);
     let routes = [
@@ -238,7 +224,6 @@ fn model_sampling_fills() {
         assert_eq!(heard(&tslot, "/v1/completions", b).starts_thinking, want);
     }
 }
-
 /// Guided JSON closes thinking on unframed-content models.
 #[test]
 fn guided_disables_thinking() {
@@ -252,14 +237,12 @@ fn guided_disables_thinking() {
     let (qwen, glm) = (Arc::new(OnceLock::from(m)), loaded_glm53(&mock));
     let ask = |slot: &Slot, path: &str, body: Value| {
         let (st, got) = call(slot, path, Some(body));
-        let asked = mock.asked.lock().unwrap().take().unwrap();
+        let asked = mock.took();
         let prompt = MockTokens.decode(&mock.prompt.lock().unwrap());
         (st, prompt, got, asked)
     };
-    let (chat, msgs) = (
-        "/v1/chat/completions",
-        json!([{"role": "user", "content": "hi"}]),
-    );
+    let chat = "/v1/chat/completions";
+    let msgs = json!([{"role": "user", "content": "hi"}]);
     let text_req = json!({"messages": msgs, "response_format": {"type": "text"}});
     let (_, pp, _, plain) = ask(&qwen, chat, text_req);
     assert!(pp.ends_with("<think>\n") && plain.starts_thinking);
@@ -284,4 +267,42 @@ fn guided_disables_thinking() {
     let g_req = json!({"messages": msgs, "response_format": {"type": "json_object"}});
     let (gs, gp, _, ga) = ask(&glm, chat, g_req);
     assert!(gs == 200 && gp.ends_with("</think>") && !ga.starts_thinking);
+}
+/// Unclosed initial thinking obeys stop reason in `/v1/responses`.
+#[test]
+fn responses_unclosed_thinking() {
+    let store: Arc<dyn ResponseStore> = Arc::new(MemoryStore::default());
+    let post = |s: &Slot, b| send_json((s, &store), "POST", "/v1/responses", Some(b));
+    let rtok = |v: &Value| v["usage"]["output_tokens_details"]["reasoning_tokens"].as_u64();
+    let stop = glm53v(&["Direct ", "answer."], None);
+    let req = json!({"model": "m", "input": "hi"});
+    let (st, w) = post(&stop, req.clone());
+    assert!(st == 200 && w["status"] == "completed" && rtok(&w) == Some(0));
+    assert_eq!(w["output"][0]["type"], "message");
+    assert_eq!(w["output"][0]["content"][0]["text"], "Direct answer.");
+    let xml = "<tool_call>save<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>";
+    let treq = json!({
+        "model": "m", "input": "hi",
+        "tools": [{"type": "function", "name": "save", "parameters": {"type": "object"}}],
+        "tool_choice": {"type": "function", "name": "save"}
+    });
+    let (tst, t) = post(&glm53v(&[xml], None), treq);
+    assert!(tst == 200 && t["output"][0]["type"] == "function_call" && rtok(&t) == Some(0));
+    assert!(t["output"][0]["name"] == "save" && t["output"][0]["arguments"] == r#"{"k":"v"}"#);
+    let (cst, inc) = post(&glm53v(&["Think ", "more"], Some(Finish::Length)), req);
+    assert!(cst == 200 && inc["status"] == "incomplete" && rtok(&inc) == Some(2));
+    assert_eq!(inc["output"][0]["type"], "reasoning");
+    assert_eq!(inc["output"][0]["content"][0]["text"], "Think more");
+    let sreq = json!({"model": "m", "input": "hi", "stream": true});
+    let (ss, sse) = send((&stop, &store), "POST", "/v1/responses", Some(sreq));
+    let evs = events(&sse);
+    let r = &evs
+        .iter()
+        .find(|v| v["type"] == "response.completed")
+        .unwrap()["response"];
+    assert!(ss == 200 && r["output"][0]["type"] == "reasoning");
+    assert_eq!(
+        (r["output"][0]["content"][0]["text"].as_str(), rtok(r)),
+        (Some("Direct answer."), Some(2))
+    );
 }

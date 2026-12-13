@@ -26,6 +26,17 @@ pub(super) struct HeadCheck {
 const PREBUILD_BATCH: usize = 32;
 
 impl Engine {
+    /// Max decode verify rows per slot warmed for sub-slot batches.
+    pub(super) fn warm_per_slot(&self) -> usize {
+        let knob = self.knob_reader();
+        let suf_max = if knob("spec", "suffix_min").unwrap_or(4) > 0 {
+            knob("spec", "suffix_max").unwrap_or(15)
+        } else {
+            0
+        };
+        suf_max.max(15).saturating_add(1).min(self.context.max(16))
+    }
+
     /// Builds the kernels of every `(rows, prefill, context)` at once.
     pub fn prebuild(
         &mut self,

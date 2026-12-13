@@ -6,8 +6,10 @@ use super::shard::Dense;
 use crate::file::{Error, File};
 use crate::offer::Offer;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 use tessera_engine::trellis::{self, Codebook};
 
 const FORMAT: &str = "exlr8-v4-manifest";
@@ -285,13 +287,14 @@ pub(crate) fn apply_meta(
         let need = need.as_str().unwrap_or_default();
         let known = need.split_once(' ').is_some_and(|(width, book)| {
             let found = experts::parse_tag(width).zip(Codebook::named(book));
-            found.is_some_and(|(k2, book)| trellis::form_for_half(k2, book).is_some())
+            found.is_some_and(|(k4, book)| trellis::form_for_quarter(k4, book).is_some())
         });
         if !known {
             return Err(bad(format!("needs trellis {need}: this engine lacks it")));
         }
     }
     let manifest = Manifest::read(m).map_err(bad)?;
+    dense.overrides = manifest.dense_overrides;
     dense.widths.clear();
     for (layer, matrices) in manifest.dense {
         for (matrix, k) in matrices {
@@ -350,6 +353,7 @@ impl Overlay {
         source: &str,
         dense: &Dense,
         eager_finite: bool,
+        resolve: impl Fn(&str) -> String,
     ) -> Result<Built, Error> {
         let mut shards: HashMap<String, HashMap<String, String>> = HashMap::new();
         let mut stems: HashSet<String> = HashSet::new();
@@ -382,12 +386,12 @@ impl Overlay {
                     }
                     match &dense.single {
                         Some(single) => (
-                            single.clone(),
+                            resolve(single),
                             format!("{}{layer}.{local}", dense.prefix),
                             Kind::Single,
                         ),
                         None => (
-                            format!("dense/exlr8-dense-{layer:03}"),
+                            resolve(&format!("dense/exlr8-dense-{layer:03}")),
                             dense.layer_key(layer, local),
                             Kind::Dense(layer),
                         ),
@@ -404,9 +408,9 @@ impl Overlay {
                     }
                     match &dense.single {
                         Some(single) if dense.plain => {
-                            (single.clone(), local.to_string(), Kind::Single)
+                            (resolve(single), local.to_string(), Kind::Single)
                         }
-                        _ => (VOCAB.to_string(), local.to_string(), Kind::Vocab),
+                        _ => (resolve(VOCAB), local.to_string(), Kind::Vocab),
                     }
                 }
                 Entry::Extra(extra, local) => {
@@ -415,7 +419,7 @@ impl Overlay {
                             "{source}: overlay {full}: not an eligible dense scale or vector"
                         )));
                     }
-                    let shard = format!("dense/exlr8-extra-{extra}");
+                    let shard = resolve(&format!("dense/exlr8-extra-{extra}"));
                     if !extras.contains(&shard) {
                         extras.push(shard.clone());
                     }
@@ -466,6 +470,54 @@ impl Overlay {
         })
     }
 
+    /// Rejects overrides targeting the same vocab tensor changed by `vocab`.
+    pub(crate) fn check_vocab_conflict(
+        &self,
+        shard: &str,
+        base: &File,
+        vocab: &File,
+        vocab_path: &Path,
+    ) -> Result<(), Error> {
+        let Some(map) = self.shards.get(shard) else {
+            return Ok(());
+        };
+        let mut pairs: Vec<_> = map.iter().collect();
+        pairs.sort_unstable();
+        for (stored, full) in pairs {
+            let (Some(v_dt), Some(v_sh)) = (vocab.dtype(stored), vocab.shape(stored)) else {
+                return Err(Error::Format(format!(
+                    "overlay {full}: absent from target vocab override {}",
+                    vocab_path.display()
+                )));
+            };
+            if Some(v_dt) != base.dtype(stored) || Some(v_sh) != base.shape(stored) {
+                return Err(Error::Format(format!(
+                    "overlay {full}: shape or dtype mismatch in target vocab override {}",
+                    vocab_path.display()
+                )));
+            }
+            if base.bytes(stored)? != vocab.bytes(stored)? {
+                return Err(Error::Format(format!(
+                    "conflict on {shard}.safetensors tensor '{stored}': both manifest ({full}) and target vocab override ({}) modify it",
+                    vocab_path.display()
+                )));
+            }
+            if let Some((stem, _)) = stored.rsplit_once('.') {
+                let cksum = format!("{stem}.checksum");
+                if base.shape(&cksum).is_some()
+                    && vocab.shape(&cksum).is_some()
+                    && base.bytes(&cksum)? != vocab.bytes(&cksum)?
+                {
+                    return Err(Error::Format(format!(
+                        "conflict on {shard}.safetensors matrix '{stem}': both manifest ({full}) and target vocab override ({}) modify it",
+                        vocab_path.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Validates all overrides targeting `shard` against `base`.
     pub(crate) fn check_shard(
         &self,
@@ -477,7 +529,9 @@ impl Overlay {
         let Some(map) = self.shards.get(shard) else {
             return Ok(());
         };
-        for (stored, full) in map {
+        let mut pairs: Vec<_> = map.iter().collect();
+        pairs.sort_unstable();
+        for (stored, full) in pairs {
             let (Some(b_dt), Some(b_sh)) = (base.dtype(stored), base.shape(stored)) else {
                 return Err(Error::Format(format!(
                     "overlay {full}: absent from {shard}.safetensors"
@@ -691,9 +745,13 @@ fn parse_key(full: &str) -> Option<Entry<'_>> {
     }
 }
 
-/// Whether `w` is an integer or half-integer width tag.
+/// Whether `w` is an integer, half, or quarter width tag.
 fn is_width(w: &str) -> bool {
-    let digits = w.strip_suffix("p5").unwrap_or(w);
+    let digits = w
+        .strip_suffix("p25")
+        .or_else(|| w.strip_suffix("p5"))
+        .or_else(|| w.strip_suffix("p75"))
+        .unwrap_or(w);
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
@@ -801,4 +859,77 @@ fn parse_expert(local: &str) -> Option<(bool, u32, experts::Proj)> {
 
 fn expert_key(layer: usize, shared: bool, k: u32, proj: experts::Proj) -> String {
     format!("expert:{layer}:{shared}:{k}:{}", proj.name())
+}
+
+type ShaKey = (PathBuf, u64, Option<SystemTime>);
+
+fn sha256_file_cached(path: &Path) -> Result<String, Error> {
+    static CACHE: OnceLock<Mutex<HashMap<ShaKey, String>>> = OnceLock::new();
+    let meta = std::fs::metadata(path)?;
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let key = (canon, meta.len(), meta.modified().ok());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().expect("sha256 cache").get(&key).cloned() {
+        return Ok(hit);
+    }
+    use sha2::Digest as _;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    cache.lock().expect("sha256 cache").insert(key, hex.clone());
+    Ok(hex)
+}
+
+/// Relative name and path of the vocabulary shard.
+pub fn vocab_file(dir: &Path) -> Option<(&'static str, PathBuf)> {
+    for rel in ["dense/exlr8-vocab.safetensors", "exlr8-vocab.safetensors"] {
+        let path = dir.join(rel);
+        if path.is_file() {
+            return Some((rel, path));
+        }
+    }
+    None
+}
+
+/// Verifies `path` exists and matches lowercase hex `expected` SHA-256.
+pub fn verify_sha256(path: &Path, expected: &str, sidecar: Option<&Path>) -> Result<(), Error> {
+    if !path.is_file() {
+        return Err(Error::Format(format!("{}: file not found", path.display())));
+    }
+    if let Some(sc) = sidecar
+        && sc.is_file()
+        && let Ok(text) = std::fs::read_to_string(sc)
+        && let Some(tok) = text.split_whitespace().next()
+        && tok.len() == 64
+        && tok.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        let recorded = tok.to_ascii_lowercase();
+        if recorded != expected {
+            return Err(Error::Format(format!(
+                "{} (recorded in {}): sha256 {recorded} does not match expected {expected}",
+                path.display(),
+                sc.display()
+            )));
+        }
+    }
+    let got = sha256_file_cached(path)?;
+    if got != expected {
+        return Err(Error::Format(format!(
+            "{}: sha256 {got} does not match expected {expected}",
+            path.display()
+        )));
+    }
+    Ok(())
 }

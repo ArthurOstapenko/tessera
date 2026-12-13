@@ -136,11 +136,8 @@ fn specs_compose() {
         let e = all(&bad).expect_err(why);
         assert!(e.contains(why), "{bad:?}: {e}");
     }
-    assert!(
-        ask(json!("@lg.yaml"))
-            .unwrap_err()
-            .contains("--loop-guard only")
-    );
+    let e = ask(json!("@lg.yaml")).unwrap_err();
+    assert!(e.contains("--loop-guard only"), "{e}");
     assert!(ask(json!(3)).is_err());
 }
 
@@ -164,25 +161,16 @@ fn requests_override() {
 
 #[test]
 fn yaml_files_compose() {
-    let file = concat!(
-        "@",
-        env!("CARGO_MANIFEST_DIR"),
-        "/src/loopguard/loop_guard.yaml"
-    );
-    let s = Spec::parse_all(&[file.into(), "copies=5".into()])
-        .unwrap()
-        .unwrap();
+    let at = |name: &str| format!("@{}/src/loopguard/{name}", env!("CARGO_MANIFEST_DIR"));
+    let file = at("loop_guard.yaml");
+    let s = Spec::parse_all(&[file.clone(), "copies=5".into()]);
+    let s = s.unwrap().unwrap();
     assert_eq!(
         (s.mode, s.min, s.copies, s.text.as_str()),
         (Mode::PhraseClose, 16, 5, "a \"b\"\n")
     );
-    let e = Spec::parse_all(&[file.into(), file.into()]).unwrap_err();
+    let e = Spec::parse_all(&[file.clone(), file]).unwrap_err();
     assert!(e.contains("given twice"), "{e}");
-    let bad = concat!(
-        "@",
-        env!("CARGO_MANIFEST_DIR"),
-        "/src/loopguard/loop_guard_bad.yaml"
-    );
-    let e = Spec::parse_all(&[bad.into()]).unwrap_err();
+    let e = Spec::parse_all(&[at("loop_guard_bad.yaml")]).unwrap_err();
     assert!(e.contains("after the closing"), "{e}");
 }

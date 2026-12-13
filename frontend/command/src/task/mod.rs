@@ -339,6 +339,7 @@ pub(crate) fn terminal() -> Box<dyn Sink> {
 }
 
 /// Closes the terminal's views before the process is replaced.
+#[cfg(unix)]
 pub(crate) fn leave() {
     #[cfg(feature = "tern")]
     tessera_tern::leave();

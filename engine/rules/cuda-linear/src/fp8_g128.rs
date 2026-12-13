@@ -22,6 +22,7 @@ tessera_device::device_module!(
 tessera_registry::knob_table! {
     kernel "fp8_g128_mv" as Tune;
     warps = 4, knob 1..=8;
+    warps = 6, rows 3..=16, chip "sm_121";
     rn, knob 1..=4, dynamic;
 }
 

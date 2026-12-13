@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::fs::File;
 use std::io::Read;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tessera_checkpoint::{Error as CkptError, Offer, RawSpan, Slice, Stored};
@@ -12,6 +11,7 @@ use tessera_engine::Bf16;
 use tessera_engine::block::Q4_0;
 use tessera_engine::dflash::{Config, TargetSpec, default_layers};
 use tessera_engine::keys::{Keys, Offered};
+use tessera_engine::kv::file_at::{FileExt, file_id};
 use tessera_engine::storage::Form;
 
 const DF2P_MAGIC: &[u8; 4] = b"DF2P";
@@ -531,13 +531,10 @@ impl Offer for Df2pOffer {
             .map(|s| s.shape.clone())
             .unwrap_or_else(|| vec![e.rows, e.cols]);
         let file = {
-            use std::os::unix::fs::MetadataExt;
-            let want = self.file.metadata()?;
+            let want = file_id(&self.file.metadata()?);
             match File::open(&self.path) {
                 Ok(fresh)
-                    if fresh
-                        .metadata()
-                        .is_ok_and(|g| (g.dev(), g.ino()) == (want.dev(), want.ino())) =>
+                    if want.is_some() && fresh.metadata().is_ok_and(|g| file_id(&g) == want) =>
                 {
                     Arc::new(fresh)
                 }

@@ -12,16 +12,20 @@ pub fn configure(settings: &Settings) {
 }
 
 /// Target folder names under a toolkit root on this CPU.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(not(windows), target_arch = "aarch64"))]
 const ARCHES: &[&str] = &["sbsa-linux", "aarch64-linux"];
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(not(windows), target_arch = "x86_64"))]
 const ARCHES: &[&str] = &["x86_64-linux"];
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[cfg(any(windows, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
 const ARCHES: &[&str] = &[];
 
 /// One place a toolkit root can be.
 pub(crate) enum Root {
+    #[cfg_attr(windows, allow(dead_code))]
     Fixed(&'static str),
+    /// The folder of the running executable.
+    #[cfg(windows)]
+    Exe,
     /// Folders `<parent>/<prefix><version>`, newest first.
     Versions {
         parent: &'static str,
@@ -87,6 +91,34 @@ pub(crate) fn versions(parent: &Path, prefix: &str) -> Vec<PathBuf> {
     found.into_iter().map(|(_, path)| path).collect()
 }
 
+/// The newest builtins DLL with its compiler DLL beside it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn pair_windows(dir: &Path, library: &str, builtins: &str) -> Option<Pair> {
+    let files = names(dir);
+    let mut best: Option<(u32, Pair)> = None;
+    for file in &files {
+        let Some(digits) = file
+            .strip_prefix(builtins)
+            .and_then(|r| r.strip_suffix(".dll"))
+            .filter(|d| d.len() > 1 && d.bytes().all(|b| b.is_ascii_digit()))
+        else {
+            continue;
+        };
+        let (major, _) = digits.split_at(digits.len() - 1);
+        let compiler = format!("{library}{major}0_0.dll");
+        let key: u32 = digits.parse().unwrap_or(0);
+        if !files.contains(&compiler) || best.as_ref().is_some_and(|b| b.0 >= key) {
+            continue;
+        }
+        let pair = Pair {
+            library: dir.join(compiler).display().to_string(),
+            builtins: dir.join(file).display().to_string(),
+        };
+        best = Some((key, pair));
+    }
+    best.map(|b| b.1)
+}
+
 /// File names in `dir`.
 fn names(dir: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -113,6 +145,12 @@ impl Search {
         for root in self.roots {
             match root {
                 Root::Fixed(dir) => out.push(PathBuf::from(dir)),
+                #[cfg(windows)]
+                Root::Exe => out.extend(
+                    std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(Path::to_path_buf)),
+                ),
                 Root::Versions { parent, prefix } => {
                     out.extend(versions(Path::new(parent), prefix))
                 }
@@ -128,6 +166,13 @@ impl Search {
     }
 
     /// The newest library in `dir` with same-major builtins.
+    #[cfg(windows)]
+    pub(crate) fn pair(&self, dir: &Path) -> Option<Pair> {
+        pair_windows(dir, self.library, self.builtins)
+    }
+
+    /// The newest library in `dir` with same-major builtins.
+    #[cfg(not(windows))]
     pub(crate) fn pair(&self, dir: &Path) -> Option<Pair> {
         let files = names(dir);
         let mut best: Option<(Vec<u32>, Pair)> = None;
@@ -190,7 +235,10 @@ impl Search {
 
     /// Words the failure: what was tried, and the fix.
     pub(crate) fn failure(&self, libs: &[&str], roots: &[PathBuf], cause: Option<&str>) -> String {
-        let mut msg = format!("tried {} on the library path; ", libs.join(", "));
+        let mut msg = match libs.is_empty() {
+            true => String::new(),
+            false => format!("tried {} on the library path; ", libs.join(", ")),
+        };
         if roots.is_empty() {
             msg += &format!("{} folder missing", self.noun);
         } else {
@@ -200,7 +248,12 @@ impl Search {
         if let Some(cause) = cause {
             msg += &format!("; last error: {cause}");
         }
-        let var = self.homes.first().copied().unwrap_or("LD_LIBRARY_PATH");
-        msg + &format!("; set {var} or LD_LIBRARY_PATH to the {}", self.noun)
+        let path = if cfg!(windows) {
+            "PATH"
+        } else {
+            "LD_LIBRARY_PATH"
+        };
+        let var = self.homes.first().copied().unwrap_or(path);
+        msg + &format!("; set {var} or {path} to the {}", self.noun)
     }
 }

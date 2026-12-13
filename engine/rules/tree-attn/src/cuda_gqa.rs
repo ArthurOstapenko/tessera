@@ -1,127 +1,246 @@
 //! CUDA tree-topology GQA/MHA attention (head_dim <= 256, sinks, split-K, F32/BF16/FP8).
 
 use crate::common::{
-    LOCAL, TreeAttendSite, form_bf16, io_match, kept_stride, match_tree_attend, page_shift,
-    split_count,
+    AttendSpec, LOCAL, TreeAttendSite, io_match, match_tree_attend, split_count, tree_tune,
+    wave_splits,
 };
-use crate::cuda_mla::CudaTreeAttnReduce;
-use tessera_codegen::kept::Layout;
+use crate::cuda_mla::attend_drafts;
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::Order;
-use tessera_lower::form::{F32_FORM, Load as Stored};
+use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, ByBackend, Draft, Extent, GUESS, Kernel, Launch, Load, Read, Shape, Source, Step, T, Tree,
+    Arg, ByBackend, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Tree,
 };
 
 const GQA_THREADS: usize = 128;
+const GQA_TC_BM: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GqaMode {
+    Scalar,
+    Bf16Tc,
+    Mx8Fp8,
+}
+
+impl GqaMode {
+    fn tag(self) -> usize {
+        self as usize
+    }
+
+    fn is_tc(self) -> bool {
+        self != Self::Scalar
+    }
+
+    fn smem(self, dim: usize) -> usize {
+        match (self, dim) {
+            (Self::Mx8Fp8, 64) => 6_144,
+            (Self::Mx8Fp8, 128) => 10_240,
+            (Self::Mx8Fp8, 256) => 34_816,
+            (Self::Bf16Tc, 64) => 10_240,
+            (Self::Bf16Tc, 128) => 18_432,
+            (Self::Bf16Tc, 256) => 50_464,
+            _ => 0,
+        }
+    }
+}
 
 tessera_device::device_module!(
     tree_gqa_text = Cuda("tree_gqa.cu", include_str!("tree_gqa.cu"), LOCAL)
 );
+tessera_device::device_module!(
+    tree_gqa_tc_text = Cuda("tree_gqa_tc.cu", include_str!("tree_gqa_tc.cu"), LOCAL)
+);
 
-fn gqa_entry(kv_name: &str) -> Option<&'static str> {
-    match kv_name {
-        "fp8" => Some("tree_gqa_attend_fp8"),
-        "bf16" => Some("tree_gqa_attend_bf16"),
-        "f32" => Some("tree_gqa_attend_f32"),
-        _ => None,
+fn gqa_entry(kv_name: &str, dim: usize, mode: GqaMode) -> Option<&'static str> {
+    if mode.is_tc() {
+        match (kv_name, dim) {
+            ("fp8", 64) => Some("tree_gqa_tc_fp8_d64"),
+            ("bf16", 64) => Some("tree_gqa_tc_bf16_d64"),
+            ("fp8", 128) => Some("tree_gqa_tc_fp8_d128"),
+            ("bf16", 128) => Some("tree_gqa_tc_bf16_d128"),
+            ("fp8", 256) => Some("tree_gqa_tc_fp8_d256"),
+            ("bf16", 256) => Some("tree_gqa_tc_bf16_d256"),
+            _ => None,
+        }
+    } else {
+        match kv_name {
+            "fp8" => Some("tree_gqa_attend_fp8"),
+            "bf16" => Some("tree_gqa_attend_bf16"),
+            "f32" => Some("tree_gqa_attend_f32"),
+            _ => None,
+        }
     }
 }
 
-fn gqa_source(entry: &'static str) -> Source {
+fn gqa_source(
+    entry: &'static str,
+    mode: GqaMode,
+    min_blocks: Option<usize>,
+    fast_exp2: bool,
+) -> Source {
+    let text = if mode.is_tc() {
+        let mut defs: Vec<(&'static str, usize)> = Vec::new();
+        if let Some(v) = min_blocks {
+            defs.push(("TREE_GQA_TC_MIN_BLOCKS", v));
+        }
+        if mode == GqaMode::Bf16Tc {
+            defs.push(("TREE_GQA_MX8", 0));
+        }
+        if !fast_exp2 {
+            defs.push(("TREE_FAST_EXP2", 0));
+        }
+        tessera_device::cuda_prefixed(tree_gqa_tc_text(), defs)
+    } else {
+        tessera_device::cuda_prefixed(
+            tree_gqa_text(),
+            min_blocks.map(|v| ("TREE_GQA_MIN_BLOCKS", v)),
+        )
+    };
     Source::Fixed {
-        text: ByBackend::from_fn(|_| tree_gqa_text()),
+        text: ByBackend::from_fn(move |_| text),
         entry,
     }
+}
+
+fn gqa_needs(k: &CudaTreeGqaAttend) -> Needs {
+    match k.mode {
+        GqaMode::Scalar => needs(Backend::Cuda, 0, GQA_THREADS),
+        GqaMode::Bf16Tc => Needs {
+            dynamic_shared: k.mode.smem(k.s.k_dim),
+            bf16_tile: true,
+            ..needs(Backend::Cuda, 0, GQA_THREADS)
+        },
+        GqaMode::Mx8Fp8 => Needs {
+            dynamic_shared: k.mode.smem(k.s.k_dim),
+            bf16_tile: true,
+            mxfp8_tile: true,
+            ..needs(Backend::Cuda, 0, GQA_THREADS)
+        },
+    }
+}
+
+fn gqa_tc_across(rows: usize, heads: usize, kv_heads: usize, from_list: bool) -> usize {
+    let group = heads / kv_heads;
+    if from_list {
+        rows * kv_heads * group.div_ceil(GQA_TC_BM)
+    } else {
+        kv_heads * (rows * group).div_ceil(GQA_TC_BM)
+    }
+}
+
+fn gqa_tc_splits(
+    across: usize,
+    keys_hint: usize,
+    wave: usize,
+    cap: usize,
+    min_keys: usize,
+) -> usize {
+    if keys_hint <= min_keys {
+        return 1;
+    }
+    if wave > 0 {
+        return wave_splits(across, keys_hint, wave, cap, min_keys);
+    }
+    let target = 48usize;
+    let raw = target.div_ceil(across.max(1));
+    let max_splits = (keys_hint / min_keys.max(1)).clamp(1, cap);
+    raw.min(max_splits).max(1)
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "cuda_tree_gqa_attend",
-    sizes = [self.rows, self.heads, self.k_dim, self.v_dim],
-    work = self.rows * self.heads * self.keys.most() * self.k_dim,
-    guess = GUESS * 0.18,
+    sizes = [self.s.rows, self.s.heads, self.s.k_dim, self.s.out_dim],
+    work = self.s.rows * self.s.heads * self.s.keys.most() * self.s.k_dim,
+    guess = GUESS * match self.mode {
+        GqaMode::Mx8Fp8 => 0.05,
+        GqaMode::Bf16Tc => 0.08,
+        GqaMode::Scalar => 0.18,
+    },
     accepts = gqa_accepts,
     emits = gqa_emits,
-    needs = needs(Backend::Cuda, 0, GQA_THREADS),
+    needs = gqa_needs(self),
     order = Order::PerConfig,
-    source = gqa_source(self.entry),
+    source = gqa_source(self.s.entry, self.mode, self.s.min_blocks, self.fast_exp2),
     launches = gqa_launches,
     load = gqa_load,
-    load_key = tessera_lower::load_key((
-        (self.rows, self.heads, self.kv_heads, self.k_dim, self.v_dim, self.keys),
-        (self.context, self.picks, self.from_list, self.splits, self.kept.name()),
-        (self.kv_form.name(), self.q_bf16, self.sink_bf16, self.y_bf16),
-    )),
+    load_key = self.s.load_key((self.kv_heads << 3) | (self.mode.tag() << 1) | usize::from(self.fast_exp2)),
 )]
 struct CudaTreeGqaAttend {
-    rows: usize,
-    heads: usize,
+    s: AttendSpec,
     kv_heads: usize,
-    k_dim: usize,
-    v_dim: usize,
-    keys: Extent,
-    context: usize,
-    picks: usize,
-    from_list: bool,
-    back_win: u32,
-    splits: usize,
-    scale: f32,
-    sink_mode: usize,
-    kept: &'static dyn Layout,
-    sparse: bool,
-    kv_form: &'static dyn Stored,
-    q_bf16: bool,
-    sink_bf16: bool,
-    y_bf16: bool,
-    entry: &'static str,
+    mode: GqaMode,
+    fast_exp2: bool,
 }
 
 fn gqa_accepts(k: &CudaTreeGqaAttend, input: usize, form: &dyn Stored) -> bool {
     match input {
-        0 => io_match(k.q_bf16, form),
-        1 | 2 => form.name() == k.kv_form.name(),
-        6 => io_match(k.sink_bf16, form),
+        0 => io_match(k.s.q_bf16, form),
+        1 | 2 => form.name() == k.s.kv_form.name(),
+        6 => io_match(k.s.sink_bf16, form),
         _ => !form.narrow(),
     }
 }
 
 fn gqa_emits(k: &CudaTreeGqaAttend, form: &dyn Stored) -> bool {
-    if k.splits > 1 {
-        form.name() == F32_FORM.name()
-    } else {
-        io_match(k.y_bf16, form)
-    }
+    k.s.emits(form)
 }
 
 fn gqa_load(k: &CudaTreeGqaAttend, _: usize) -> Option<Load> {
-    let across = k.rows * k.heads.div_ceil(4);
-    let kv_rows = if k.from_list { k.picks } else { k.keys.most() };
-    let kv_bytes = k
-        .kv_form
-        .bytes(k.rows * k.kv_heads * kv_rows * (k.k_dim + k.v_dim)) as f64;
-    let out_bytes = (if k.splits > 1 {
-        4 * k.rows * k.heads * k.splits * (k.v_dim + 2)
+    let s = &k.s;
+    let across = if k.mode.is_tc() {
+        gqa_tc_across(s.rows, s.heads, k.kv_heads, s.from_list)
     } else {
-        (if k.y_bf16 { 2 } else { 4 }) * k.rows * k.heads * k.v_dim
-    }) as f64;
-    Some(Load {
-        threads: across * k.splits * GQA_THREADS,
-        group: GQA_THREADS,
-        trips: (kv_rows / k.splits.max(1)).max(1) as f64,
-        reads: vec![kv_bytes],
-        written: out_bytes,
-        flight: 512.0,
-        ..Load::default()
-    })
+        s.rows * s.heads.div_ceil(4)
+    };
+    let kv_rows = s.kv_rows();
+    let kv_bytes = s.kv_form.bytes(across * kv_rows * (s.k_dim + s.out_dim)) as f64;
+    let (trips, trip) = if k.mode.is_tc() {
+        let bn = if k.mode == GqaMode::Bf16Tc && s.k_dim == 256 {
+            16
+        } else {
+            32
+        };
+        let t = (kv_rows / (s.splits.max(1) * bn)).max(1) as f64;
+        let q_blk = (s.rows * (s.heads / k.kv_heads)).min(GQA_TC_BM);
+        let tc = (q_blk * bn * 2 * (s.k_dim + s.out_dim)) as f64 / GQA_THREADS as f64;
+        let ops = if k.mode == GqaMode::Mx8Fp8 {
+            Ops {
+                bf16_flops: tc * 0.5,
+                ..Ops::default()
+            }
+        } else {
+            Ops {
+                bf16_flops: tc,
+                ..Ops::default()
+            }
+        };
+        (t, ops)
+    } else {
+        let t = (kv_rows / s.splits.max(1)).max(1) as f64;
+        let fl = (2 * (s.k_dim + s.out_dim)) as f64 / 32.0;
+        (
+            t,
+            Ops {
+                float: fl,
+                ..Ops::default()
+            },
+        )
+    };
+    Some(s.load(across, GQA_THREADS, trips, trip, kv_bytes))
 }
 
 fn gqa_launches(k: &CudaTreeGqaAttend, step: &Step) -> Vec<Launch> {
-    let across = k.rows * k.heads.div_ceil(4);
+    let s = &k.s;
+    let across = if k.mode.is_tc() {
+        gqa_tc_across(s.rows, s.heads, k.kv_heads, s.from_list)
+    } else {
+        s.rows * s.heads.div_ceil(4)
+    };
     let table = step
-        .kept_for(k.kept, !k.sparse)
+        .kept_for(s.kept, !s.sparse)
         .unwrap_or_else(|| step.read(4));
-    let args = vec![
+    let mut args = vec![
         step.read(0),
         step.read(1),
         step.read(2),
@@ -133,90 +252,102 @@ fn gqa_launches(k: &CudaTreeGqaAttend, step: &Step) -> Vec<Launch> {
         step.read(6),
         step.read(7),
         step.out(),
-        Arg::value(&k.scale),
-        Arg::count(k.rows),
-        Arg::size(k.keys),
-        Arg::count(k.context),
-        Arg::count(k.heads),
+        Arg::value(&s.scale),
+        Arg::count(s.rows),
+        Arg::size(s.keys),
+        Arg::count(s.context),
+        Arg::count(s.heads),
         Arg::count(k.kv_heads),
-        Arg::count(k.k_dim),
-        Arg::count(k.v_dim),
-        Arg::count(k.picks),
-        Arg::count(usize::from(k.from_list)),
-        Arg::count(k.back_win as usize),
-        Arg::count(k.splits),
-        table,
-        Arg::count(page_shift(k.kept)),
-        Arg::count(k.sink_mode),
-        Arg::count(usize::from(k.q_bf16)),
-        Arg::count(usize::from(k.sink_bf16)),
-        Arg::count(usize::from(k.y_bf16)),
+        Arg::count(s.k_dim),
+        Arg::count(s.out_dim),
     ];
+    s.push_tail_args(&mut args, table);
     let shape = Shape::Grid {
         across,
-        down: k.splits,
+        down: s.splits,
         threads: GQA_THREADS,
     };
     vec![Launch { args, shape }]
 }
 
-fn check_tree_gqa(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+fn check_gqa(tree: &Tree, at: T, mode: GqaMode) -> Option<Result<Vec<Draft>, String>> {
     let s: TreeAttendSite = match_tree_attend(tree, at, false)?;
     if s.k_dim > 256 || s.v_dim > 256 || s.k_form.name() != s.v_form.name() {
         return None;
     }
-    let entry = gqa_entry(s.k_form.name())?;
-    let q_bf16 = form_bf16(s.q_form)?;
-    let sink_bf16 = form_bf16(s.sink_form)?;
-    let y_bf16 = form_bf16(s.out_form)?;
-    let (context, kept) = kept_stride(s.kept, s.context)?;
+    let tune = tree_tune(tree, s.rows);
+    if mode.is_tc() {
+        if tune.gqa_tc() == 0
+            || s.k_dim != s.v_dim
+            || !matches!(s.k_dim, 64 | 128 | 256)
+            || s.kv_heads == 0
+            || !s.heads.is_multiple_of(s.kv_heads)
+        {
+            return None;
+        }
+        if mode == GqaMode::Mx8Fp8 && (s.k_form.name() != "fp8" || tune.gqa_mx8() == 0) {
+            return None;
+        }
+    }
+    let entry = gqa_entry(s.k_form.name(), s.k_dim, mode)?;
     let keys_hint = if s.ids.is_some() {
         s.picks
     } else {
         s.keys.most()
     };
-    let splits = split_count(s.rows, s.heads, keys_hint, 4);
+    let splits = if mode.is_tc() {
+        let across = gqa_tc_across(s.rows, s.heads, s.kv_heads, s.ids.is_some());
+        gqa_tc_splits(
+            across,
+            keys_hint,
+            tune.gqa_tc_split_wave(),
+            tune.split_cap(),
+            tune.gqa_tc_min_keys(),
+        )
+    } else {
+        let w = tune.gqa_split_wave();
+        if w > 0 {
+            wave_splits(
+                s.rows * s.heads.div_ceil(4),
+                keys_hint,
+                w,
+                tune.split_cap(),
+                tune.split_min_keys(),
+            )
+        } else {
+            split_count(s.rows, s.heads, keys_hint, 4)
+        }
+    };
+    let min_blocks = if mode.is_tc() {
+        tune.gqa_tc_min_blocks()
+    } else {
+        tune.gqa_min_blocks()
+    };
+    let spec = AttendSpec::from_site(&s, s.v_dim, splits, entry, min_blocks)?;
     let ids = s.ids.unwrap_or(s.slots);
     let sinks = s.sinks.unwrap_or(s.q);
     let reads = [s.q, s.k, s.v, ids, s.slots, s.positions, sinks, s.tree_meta];
-
     let attend = CudaTreeGqaAttend {
-        rows: s.rows,
-        heads: s.heads,
+        s: spec,
         kv_heads: s.kv_heads,
-        k_dim: s.k_dim,
-        v_dim: s.v_dim,
-        keys: s.keys,
-        context,
-        picks: s.picks,
-        from_list: s.ids.is_some(),
-        back_win: s.back_win,
-        splits,
-        scale: s.scale,
-        sink_mode: s.sink_mode,
-        kept,
-        sparse: s.sparse,
-        kv_form: s.k_form,
-        q_bf16,
-        sink_bf16,
-        y_bf16,
-        entry,
+        mode,
+        fast_exp2: tune.fast_exp2() != 0,
     };
-    let out_len = s.rows * s.heads * s.v_dim;
-    if splits == 1 {
-        return Some(Ok(vec![Draft::new(attend, reads, out_len)]));
-    }
-    let part_len = s.rows * s.heads * splits * (s.v_dim + 2);
-    let reduce = CudaTreeAttnReduce {
-        total_heads: s.rows * s.heads,
-        splits,
-        v_dim: s.v_dim,
-        y_bf16,
-    };
-    Some(Ok(vec![
-        Draft::new(attend, reads, part_len),
-        Draft::new(reduce, [Read::Draft(0)], out_len),
-    ]))
+    Some(Ok(attend_drafts(attend, reads, &spec)))
+}
+
+fn check_tree_gqa(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    check_gqa(tree, at, GqaMode::Scalar)
+}
+
+fn check_tree_gqa_tc(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    check_gqa(tree, at, GqaMode::Bf16Tc)
+}
+
+fn check_tree_gqa_mx8(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    check_gqa(tree, at, GqaMode::Mx8Fp8)
 }
 
 cuda_rule!("cuda_tree_gqa", check = check_tree_gqa);
+cuda_rule!("cuda_tree_gqa_tc", check = check_tree_gqa_tc);
+cuda_rule!("cuda_tree_gqa_mx8", check = check_tree_gqa_mx8);

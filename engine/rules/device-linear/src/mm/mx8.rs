@@ -158,10 +158,7 @@ fn mx8_prep_load(p: &Mxfp8Prep, _: usize) -> Option<Load> {
 
 fn mx8_prep_launches(p: &Mxfp8Prep, step: &Step) -> Vec<Launch> {
     let args = vec![step.read(0), step.out(), Arg::count(p.m), Arg::count(p.k)];
-    vec![Launch {
-        args,
-        shape: p.shape().expect("a grid"),
-    }]
+    crate::one_launch(args, p.shape().expect("a grid"))
 }
 
 /// Blackwell native block-scaled MXFP8 Tensor-Core matmul (128x128 or 64x64).
@@ -316,10 +313,7 @@ fn mx8_mm_launches(k: &Mxfp8Mx8, step: &Step) -> Vec<Launch> {
     if k.ks > 1 {
         args.push(Arg::count(k.ks));
     }
-    vec![Launch {
-        args,
-        shape: k.shape().expect("a grid"),
-    }]
+    crate::one_launch(args, k.shape().expect("a grid"))
 }
 
 /// Split-K reduction with optional MXFP8 epilogue and output quantization.
@@ -386,10 +380,7 @@ fn mx8_red_launches(r: &Mxfp8Reduce, step: &Step) -> Vec<Launch> {
         Arg::count(r.ks),
         Arg::value(&r.mode),
     ];
-    vec![Launch {
-        args,
-        shape: r.shape().expect("a grid"),
-    }]
+    crate::one_launch(args, r.shape().expect("a grid"))
 }
 
 fn draft_mx8(site: MmSite, epi: Epi, r64: bool, rereads: bool) -> Vec<Draft> {
@@ -642,6 +633,20 @@ pub(super) fn mxfp8_tile_ops(load: &mut Load, rows: usize, m: usize, x_bf16: boo
     load.trip.width = bytes / loads;
 }
 
+/// One 64-row MXFP8 tile step, with optional double buffering.
+pub(super) fn mx64_tile_ops(load: &mut Load, dbuf: bool, group_bytes: usize, serial: bool) {
+    let (fl, e4, sh) = if dbuf {
+        (192.0, 128.0, 32.0)
+    } else {
+        (320.0, 256.0, 48.0)
+    };
+    load.group_bytes = group_bytes as f64;
+    let t = &mut load.trip;
+    (t.fresh, t.serial) = (0.0, serial);
+    (t.held, t.bf16_flops, t.loads, t.width) = (133.0, 8192.0, 20.25, 16.0);
+    (t.float, t.e4m3, t.shared) = (fl, e4, sh);
+}
+
 pub(super) fn mxfp8_small_load(
     load: &mut Load,
     kind: MmKind,
@@ -733,7 +738,10 @@ pub(crate) fn propose_mm_mxfp8_wide(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if matches!(
         site.kind,
         MmKind::Mxfp8Split | MmKind::Mxfp8WideSplit | MmKind::Mxfp8MidSplit
-    ) && (matches!(code, EPI_GELU_TANH | EPI_GELU | EPI_BIAS_ADD) || has_bias2(epi.mode))
+    ) && (matches!(
+        code,
+        EPI_GELU_TANH | EPI_GELU | EPI_BIAS_ADD | EPI_BIAS_SILU
+    ) || has_bias2(epi.mode))
     {
         return None;
     }
@@ -748,3 +756,44 @@ pub(crate) fn propose_mxfp8_wide_fallback(tree: &Tree, at: T) -> Option<Vec<Draf
 
 crate::cuda_rule!("fast_mm_mxfp8_wide", propose_mm_mxfp8_wide);
 crate::cuda_rule!("fast_mm_mxfp8_wide_fallback", propose_mxfp8_wide_fallback);
+
+/// f32 rows to BF16 pairs once for the MXINT8 tiles.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "fast_mm_x_bf16",
+    sizes = [self.len],
+    work = self.len,
+    emits = super::f32_only,
+    needs = needs(Backend::Cuda, 0, 256),
+    order = Order::PerConfig,
+    source = super::bf16_source_with("tessera_mm_x_bf16", Vec::new()),
+    launches = x_bf16_launches,
+    shape = Shape::grid(((self.len / 4).div_ceil(256), 1), 256),
+    load = x_bf16_load,
+    load_key = tessera_lower::load_key(self.len),
+    unproven,
+)]
+pub(super) struct XBf16 {
+    pub(super) len: usize,
+}
+
+fn x_bf16_launches(k: &XBf16, step: &Step) -> Vec<Launch> {
+    let args = vec![step.read(0), step.out(), Arg::value(&((k.len / 4) as u64))];
+    vec![Launch {
+        args,
+        shape: k.shape().expect("a grid"),
+    }]
+}
+
+fn x_bf16_load(k: &XBf16, _: usize) -> Option<Load> {
+    let reads = vec![(4 * k.len) as f64];
+    let written = (2 * k.len) as f64;
+    Some(Load {
+        threads: k.len / 4,
+        group: 256,
+        trips: 1.0,
+        reads,
+        written,
+        ..Load::default()
+    })
+}

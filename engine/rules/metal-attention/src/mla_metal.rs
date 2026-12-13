@@ -3,7 +3,7 @@
 use crate::indexer_metal::{k_fmt_idx, kept_params, plain_fmt};
 use tessera_codegen::kept::{Dense, Layout};
 use tessera_graph::{Op, Order, View};
-use tessera_lower::form::{F32_FORM, Load as Stored, kv_read, plain, writable};
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, kv_read, plain, writable};
 use tessera_lower::{
     Arg, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
 };
@@ -13,6 +13,7 @@ tessera_registry::knob_table! {
     splits, knob 1..=32, unset;
     split_goal, knob 1..=256, dynamic;
     split_min_keys = 256, knob 64..=4096;
+    bk32_min_rows = 128, knob 1..=65536;
 }
 
 const MMA_THREADS: usize = 512;
@@ -24,7 +25,9 @@ const SOURCE: &str = concat!(include_str!("kv.metal"), include_str!("mla_metal.m
 const SOURCE_M4: &str = concat!(
     "// tessera:safe_math\n// tessera:metal4\n",
     include_str!("kv.metal"),
-    include_str!("mla_metal.metal")
+    include_str!("mla_metal.metal"),
+    "\n",
+    include_str!("mla_metal_tx.metal")
 );
 /// Low default guess so Metal prefers native MLA attention.
 const GUESS: f64 = 1.0e-12;
@@ -155,7 +158,9 @@ impl Spec {
     }
 
     fn tile_keys(&self) -> usize {
-        if self.group_heads >= 16 {
+        if self.entry.contains("_bk32_") {
+            32
+        } else if self.group_heads >= 16 {
             if self.kv_form.name() == "f32" { 8 } else { 16 }
         } else {
             4
@@ -357,6 +362,65 @@ fn red_launches(r: &MetalMlaReduce, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "mla_metal_cast_q",
+    source = Source::metal(SOURCE_M4, "mla_cast_q_bf16"),
+    order = Order::PerConfig,
+    sizes = [self.n],
+    work = self.n,
+    guess = GUESS,
+    accepts = cast_accepts,
+    emits = cast_emits,
+    needs = cast_needs(),
+    load = cast_load,
+    launches = cast_launches,
+)]
+struct MetalMlaCastQ {
+    n: usize,
+}
+
+fn cast_accepts(_: &MetalMlaCastQ, _: usize, form: &dyn Stored) -> bool {
+    form.name() == "f32"
+}
+
+fn cast_emits(_: &MetalMlaCastQ, form: &dyn Stored) -> bool {
+    form.name() == "f32"
+}
+
+fn cast_needs() -> Needs {
+    Needs {
+        msl_bfloat: true,
+        tensor_ops: true,
+        ..Needs::metal(GEN_THREADS, 0)
+    }
+}
+
+fn cast_load(c: &MetalMlaCastQ, _: usize) -> Option<Load> {
+    let n4 = c.n / 4;
+    Some(Load {
+        threads: n4.div_ceil(GEN_THREADS) * GEN_THREADS,
+        group: GEN_THREADS,
+        trips: 1.0,
+        reads: vec![(4 * c.n) as f64],
+        written: (2 * c.n) as f64,
+        flight: 128.0,
+        ..Load::default()
+    })
+}
+
+fn cast_launches(c: &MetalMlaCastQ, step: &Step) -> Vec<Launch> {
+    let n4 = c.n / 4;
+    vec![Launch {
+        args: vec![step.read(0), step.out(), Arg::count(n4)],
+        shape: Shape::Grid {
+            across: n4.div_ceil(GEN_THREADS),
+            down: 1,
+            threads: GEN_THREADS,
+        },
+    }]
+}
+
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let outer = tree.node(at);
     let (attend_t, sliced_out) = if let Term::Op(Op::View(View::Slice { axis: 2, start, .. })) =
@@ -425,12 +489,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let window = a.mask.window(most);
     let span = window.0.saturating_add(window.1).saturating_add(1);
     let seen = picks.min(keys.most()).min(span).max(1);
-    let splits = split_kv(
-        Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows)),
-        rows,
-        hgroups,
-        seen,
-    );
+    let tune = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows));
+    let splits = split_kv(tune, rows, hgroups, seen);
     let spec = Spec {
         rows,
         keys,
@@ -457,11 +517,27 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let lists = rows * heads;
     let out_len = lists * out_width;
-    let reads = [q, k, ids, slots, positions, sinks];
+    let reads: [Read; 6] = [
+        Read::Node(q),
+        Read::Node(k),
+        Read::Node(ids),
+        Read::Node(slots),
+        Read::Node(positions),
+        Read::Node(sinks),
+    ];
     let mut drafts = Vec::new();
-    let mut emit = |sp: Spec, choice: usize| {
+    let mut emit = |sp: Spec, choice: usize, cast_q: bool| {
+        let mut r = reads;
+        let mla_draft = if cast_q {
+            let n = sp.rows * sp.heads * sp.width;
+            drafts.push(Draft::new(MetalMlaCastQ { n }, [q], n / 2).choice(choice));
+            r[0] = Read::Draft(0);
+            1
+        } else {
+            0
+        };
         if sp.splits == 1 {
-            drafts.push(Draft::new(MetalMla(sp), reads, out_len).choice(choice));
+            drafts.push(Draft::new(MetalMla(sp), r, out_len).choice(choice));
         } else {
             let part_len = lists * sp.splits * (out_width + 2);
             let reduce = MetalMlaReduce {
@@ -470,11 +546,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 out_width,
                 out_form,
             };
-            drafts.push(Draft::new(MetalMla(sp), reads, part_len).choice(choice));
-            drafts.push(Draft::new(reduce, [Read::Draft(0)], out_len).choice(choice));
+            drafts.push(Draft::new(MetalMla(sp), r, part_len).choice(choice));
+            drafts.push(Draft::new(reduce, [Read::Draft(mla_draft)], out_len).choice(choice));
         }
     };
-    emit(spec, 0);
+    emit(spec, 0, false);
+    let bk32 = rows >= tune.bk32_min_rows();
     let tx_entry = match (width, out_width, heads <= 32, kv_form.name()) {
         (MLA_WIDTH, MLA_LATENT, true, "bf16") => Some((32, 256, 22_528, "mla_tx32_512_bf16")),
         (MLA_WIDTH, MLA_LATENT, true, "f16") => Some((32, 256, 22_528, "mla_tx32_512_f16")),
@@ -490,6 +567,18 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         (MLA_LATENT, MLA_LATENT, true, "int4_512") => {
             Some((32, 256, 20_480, "mla_tx32_nope_512_int4"))
         }
+        (MLA_LATENT, MLA_LATENT, false, "bf16") if bk32 => {
+            Some((64, 512, 30_720, "mla_tx_nope_512_bk32_bf16"))
+        }
+        (MLA_LATENT, MLA_LATENT, false, "f16") if bk32 => {
+            Some((64, 512, 30_720, "mla_tx_nope_512_bk32_f16"))
+        }
+        (MLA_LATENT, MLA_LATENT, false, "fp8") if bk32 => {
+            Some((64, 512, 30_720, "mla_tx_nope_512_bk32_fp8"))
+        }
+        (MLA_LATENT, MLA_LATENT, false, "int4_512") if bk32 => {
+            Some((64, 512, 30_720, "mla_tx_nope_512_bk32_int4"))
+        }
         (MLA_LATENT, MLA_LATENT, false, "bf16") => Some((64, 512, 24_576, "mla_tx_nope_512_bf16")),
         (MLA_LATENT, MLA_LATENT, false, "f16") => Some((64, 512, 24_576, "mla_tx_nope_512_f16")),
         (MLA_LATENT, MLA_LATENT, false, "fp8") => Some((64, 512, 24_576, "mla_tx_nope_512_fp8")),
@@ -501,23 +590,20 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if let Some((tx_gh, tx_threads, tx_smem, te)) = tx_entry
         && matches!(q_form.name(), "f32" | "bf16")
     {
-        let tx_splits = split_kv(
-            Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows)),
-            rows,
-            heads.div_ceil(tx_gh),
-            seen,
-        );
+        let tx_splits = split_kv(tune, rows, heads.div_ceil(tx_gh), seen);
         if tx_gh > 32 || tx_splits <= 2 {
+            let cast_q = q_form.name() == "f32" && (rows >= 8 || seen >= 1024);
             let tx_spec = Spec {
                 splits: tx_splits,
                 group_heads: tx_gh,
                 threads: tx_threads,
                 smem: tx_smem,
+                q_form: if cast_q { BF16_FORM } else { q_form },
                 entry: te,
                 tensor: true,
                 ..spec
             };
-            emit(tx_spec, 1);
+            emit(tx_spec, 1, cast_q);
         }
     }
     Some(drafts)

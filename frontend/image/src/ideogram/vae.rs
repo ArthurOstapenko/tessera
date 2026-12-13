@@ -5,6 +5,7 @@ use crate::snapback::par_rows;
 use std::path::Path;
 use tessera_bundle::Overrides;
 use tessera_bundle::family::vae;
+use tessera_engine::codec::RgbImage;
 use tessera_engine::form::BF16_FORM;
 use tessera_engine::vae::{
     Config, PatchOrder, TAPS, TOKEN, downsample_ids, encode_program, neighbours_rect, program,
@@ -15,7 +16,6 @@ use tessera_engine::{
     is_alloc_oom,
 };
 use tessera_tasks::Error;
-use tessera_tasks::vision::RgbImage;
 
 /// Which VAE half a cached model is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

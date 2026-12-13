@@ -1,8 +1,8 @@
 //! Fused CUDA/ROCm trellis prep (norm + multi-output) and direct xpre chains.
 
 use super::{
-    DtrTune, TrellisPreMma, TrellisPrep, TrellisRedEpi, cuda_pre_ks, dense_pick, dtr_needs,
-    dtr_pre_tile, elem, is_k2_form, plan_target, prefill_defs,
+    DtrTune, TrellisPreMma, TrellisPrep, TrellisRedEpi, cuda_pre_ks, dense_pick, dense_pick_cuda,
+    dtr_needs, dtr_pre_tile, elem, is_k2_form, plan_target, prefill_defs,
 };
 use crate::{f32_only, io_defs};
 use tessera_device::cuda_prefixed;
@@ -35,19 +35,23 @@ fn prep_fuse_source(p: &TrellisPrepFused) -> Source {
             "dtr_prep_fused",
         );
     }
+    let mut defs = prefill_defs(
+        false,
+        p.mx8,
+        false,
+        p.min_blocks.map(|v| ("DTR_PREP_BLK", v)),
+        [p.x_bf16, false, false],
+    );
+    if p.stream_out {
+        defs.push(("DTR_PREP_STREAM", 1));
+    }
     prep_fuse_source_with(
         if p.mx8 {
             "dtr_prep_fused"
         } else {
             "dtr_prep_fused_f16"
         },
-        prefill_defs(
-            false,
-            p.mx8,
-            false,
-            p.min_blocks.map(|v| ("DTR_PREP_BLK", v)),
-            [p.x_bf16, false, false],
-        ),
+        defs,
     )
 }
 
@@ -56,20 +60,23 @@ fn pre_len(m: usize, k: usize) -> usize {
 }
 
 fn prep_fused_name(p: &TrellisPrepFused) -> &'static str {
-    match (p.rocm, p.flags & 32 != 0, p.flags & 16 != 0, p.count) {
-        (true, true, true, _) => "rocm_trellis_prep_ln",
-        (true, true, false, 1) => "rocm_trellis_prep_rms",
-        (true, true, false, 2) => "rocm_trellis_prep_rms2",
-        (true, true, false, _) => "rocm_trellis_prep_rms3",
-        (true, false, _, 2) => "rocm_trellis_prep_pair",
-        (true, false, _, _) => "rocm_trellis_prep_multi",
-        (false, true, true, _) => "trellis_prep_ln",
-        (false, true, false, 1) => "trellis_prep_rms",
-        (false, true, false, 2) => "trellis_prep_rms2",
-        (false, true, false, _) => "trellis_prep_rms3",
-        (false, false, _, 2) => "trellis_prep_pair",
-        (false, false, _, _) => "trellis_prep_multi",
-    }
+    let names = [
+        ["trellis_prep_ln", "rocm_trellis_prep_ln"],
+        ["trellis_prep_rms", "rocm_trellis_prep_rms"],
+        ["trellis_prep_rms2", "rocm_trellis_prep_rms2"],
+        ["trellis_prep_rms3", "rocm_trellis_prep_rms3"],
+        ["trellis_prep_pair", "rocm_trellis_prep_pair"],
+        ["trellis_prep_multi", "rocm_trellis_prep_multi"],
+    ];
+    let row = match (p.flags & 32 != 0, p.flags & 16 != 0, p.count) {
+        (true, true, _) => 0,
+        (true, false, 1) => 1,
+        (true, false, 2) => 2,
+        (true, false, _) => 3,
+        (false, _, 2) => 4,
+        (false, _, _) => 5,
+    };
+    names[row][usize::from(p.rocm)]
 }
 
 /// Fused norm and multi-output trellis input rotation.
@@ -80,13 +87,14 @@ fn prep_fused_name(p: &TrellisPrepFused) -> &'static str {
     work = self.m * self.k * self.count,
     accepts = prep_fused_accepts,
     emits = f32_only,
-    needs = if self.rocm { rocm_needs(4096, THREADS, true) } else { dtr_needs(4096) },
+    needs = if self.rocm { rocm_needs(8192, THREADS, true) } else { dtr_needs(if self.mx8 { 4352 } else { 8192 }) },
     order = Order::PerConfig,
     source = prep_fuse_source(self),
     launches = prep_fused_launches,
     load = prep_fused_load,
     load_key = tessera_lower::load_key((
-        self.m, self.k, self.count, self.flags, self.min_blocks, self.mx8, self.x_bf16, self.rocm,
+        self.m, self.k, self.count, self.flags, self.min_blocks, self.mx8, self.x_bf16,
+        self.stream_out, self.rocm,
     )),
     shared,
     unproven,
@@ -100,6 +108,7 @@ struct TrellisPrepFused {
     min_blocks: Option<u32>,
     mx8: bool,
     x_bf16: bool,
+    stream_out: bool,
     rocm: bool,
 }
 
@@ -148,49 +157,32 @@ fn prep_fused_load(p: &TrellisPrepFused, _: usize) -> Option<Load> {
 
 fn prep_fused_launches(p: &TrellisPrepFused, step: &Step) -> Vec<Launch> {
     let across = if (p.flags & 32) != 0 { 1 } else { p.k / BLOCK };
-    let shape = Shape::Grid {
-        across,
-        down: p.m.div_ceil(8),
-        threads: THREADS,
-    };
+    let shape = Shape::grid((across, p.m.div_ceil(8)), THREADS);
     let mut idx = 1;
-    let w_norm = if (p.flags & 1) != 0 {
-        let a = step.read(idx);
-        idx += 1;
-        a
-    } else {
-        step.read(0)
+    let mut next_if = |mask: u32| {
+        if (p.flags & mask) != 0 {
+            let a = step.read(idx);
+            idx += 1;
+            a
+        } else {
+            step.read(0)
+        }
     };
-    let b_norm = if (p.flags & 4) != 0 {
-        let a = step.read(idx);
-        idx += 1;
-        a
-    } else {
-        step.read(0)
-    };
-    let turned = (p.flags & 64) != 0;
-    let suh0 = if turned { step.read(idx) } else { step.read(0) };
-    let suh1 = if turned && p.count >= 2 {
-        step.read(idx + 1)
-    } else if turned {
-        step.read(idx)
-    } else {
-        step.read(0)
-    };
-    let suh2 = if turned && p.count >= 3 {
-        step.read(idx + 2)
-    } else if turned {
-        step.read(idx)
-    } else {
-        step.read(0)
+    let (w_norm, b_norm) = (next_if(1), next_if(4));
+    let suh = |i: usize| {
+        if (p.flags & 64) == 0 {
+            step.read(0)
+        } else {
+            step.read(idx + if p.count > i { i } else { 0 })
+        }
     };
     let args = vec![
         step.read(0),
         w_norm,
         b_norm,
-        suh0,
-        suh1,
-        suh2,
+        suh(0),
+        suh(1),
+        suh(2),
         step.out(),
         Arg::count(p.m),
         Arg::count(p.k),
@@ -198,13 +190,14 @@ fn prep_fused_launches(p: &TrellisPrepFused, step: &Step) -> Vec<Launch> {
         Arg::count(p.count),
         Arg::value(&p.flags),
     ];
-    vec![Launch { args, shape }]
+    crate::one_launch(args, shape)
 }
 
 /// Prefill trellis plan settings.
 #[derive(Clone, Copy)]
 pub struct PrepCfg {
     pub mx8: bool,
+    pub a8: u32,
     pub rocm: RocmSource,
     pub prep_blk: Option<u32>,
     pub red_blk: Option<u32>,
@@ -325,33 +318,36 @@ fn build_fused_prep(
     let mut flags = 64u32;
     let mut reads = Vec::with_capacity(3 + suhs.len());
     let (eps, x_bf16) = if let Some(ns) = norm {
-        flags |= 32;
-        if ns.center {
-            flags |= 16;
-        }
+        flags |= 32 | if ns.center { 16 } else { 0 };
         reads.push(Read::Node(ns.x));
-        if let Some(w) = ns.w {
-            flags |= 1;
-            if tree.node(w).form.name() == "bf16" {
-                flags |= 2;
+        for (opt, bit_has, bit_bf) in [(ns.w, 1, 2), (ns.b, 4, 8)] {
+            if let Some(t) = opt {
+                flags |= bit_has
+                    | if tree.node(t).form.name() == "bf16" {
+                        bit_bf
+                    } else {
+                        0
+                    };
+                reads.push(Read::Node(t));
             }
-            reads.push(Read::Node(w));
-        }
-        if let Some(b) = ns.b {
-            flags |= 4;
-            if tree.node(b).form.name() == "bf16" {
-                flags |= 8;
-            }
-            reads.push(Read::Node(b));
         }
         (ns.eps, ns.x_bf16)
     } else {
         reads.push(Read::Node(h));
         (0.0, tree.node(h).form.name() == "bf16")
     };
-    for &s in suhs {
-        reads.push(Read::Node(s));
-    }
+    reads.extend(suhs.iter().copied().map(Read::Node));
+    let mx8 = !cfg.rocm.is_some() && cfg.mx8;
+    let stream_mb =
+        DtrTune::at(&tree.knobs, plan_target(tree, m), "trellis_turned").prep_stream_mb();
+    let x_bytes = m * k * elem(x_bf16);
+    let out_bytes = suhs.len() * m * k * if mx8 { 1 } else { 2 };
+    let stream_bytes = if norm.is_some() {
+        x_bytes.saturating_add(out_bytes)
+    } else {
+        out_bytes
+    };
+    let stream_out = !cfg.rocm.is_some() && stream_mb > 0 && stream_bytes >= (stream_mb << 20);
     let kernel = TrellisPrepFused {
         m,
         k,
@@ -359,8 +355,9 @@ fn build_fused_prep(
         eps,
         flags,
         min_blocks: cfg.prep_blk,
-        mx8: !cfg.rocm.is_some() && cfg.mx8,
+        mx8,
         x_bf16,
+        stream_out,
         rocm: cfg.rocm.is_some(),
     };
     Draft::new(kernel, reads, suhs.len() * pre_len(m, k))
@@ -410,9 +407,9 @@ fn shared_prep_plan(
             continue;
         }
         let found_d = if cfg.rocm.is_some() {
-            Dense::find_with(tree, t, BLOCK, true)
+            rocm_dense_pick(tree, t).map(Ok)
         } else {
-            Dense::find_half(tree, t, BLOCK, true)
+            Dense::find_cuda(tree, t, BLOCK, true)
         };
         let Some(Ok(c)) = found_d else {
             continue;
@@ -456,7 +453,7 @@ fn shared_prep_plan(
 
 fn plain_prep_draft(d: &Dense, cfg: PrepCfg) -> Draft {
     let suh = d.turn.map(|[u, _]| u);
-    let reads = [d.x].into_iter().chain(suh).map(Read::Node);
+    let reads = [d.x].into_iter().chain(suh).map(Read::Node).collect();
     let prep = TrellisPrep {
         m: d.m,
         k: d.k,
@@ -466,7 +463,8 @@ fn plain_prep_draft(d: &Dense, cfg: PrepCfg) -> Draft {
         x_bf16: d.x_bf16,
         rocm: cfg.rocm,
     };
-    Draft::new(prep, reads, pre_len(d.m, d.k))
+    let plain = |reads| Draft::new(prep, reads, pre_len(d.m, d.k));
+    tessera_cuda_trellis_a8::prep_or(d, cfg.a8, cfg.prep_blk, reads, plain)
 }
 
 fn rocm_pre_tile(m: usize, n: usize, k: usize) -> usize {
@@ -493,21 +491,12 @@ fn rocm_pre_ks(m: usize, n: usize, k: usize) -> usize {
     pick_divisor(ibs, want, cap)
 }
 
-/// Dense trellis site for ROCm rules.
+/// ROCm sites: whole widths, or book 3 to `k2` 8.
 pub fn rocm_dense_pick(tree: &Tree, at: T) -> Option<Dense> {
-    Dense::find_with(tree, at, BLOCK, true)?.ok()
+    dense_pick(tree, at).filter(|d| !is_k2_form(d.k2, d.book) || (d.book == 3 && d.k2 <= 8))
 }
 
-pub fn resolve_tile(
-    tree: &Tree,
-    rule: &str,
-    m: usize,
-    n: usize,
-    rocm: bool,
-) -> Result<usize, String> {
-    if rocm {
-        return Ok(rocm_pre_tile(m, n, 1024));
-    }
+pub fn resolve_tile(tree: &Tree, rule: &str, m: usize, n: usize) -> Result<usize, String> {
     match crate::tune::DtrTune::at(&tree.knobs, crate::plan_target(tree, m), rule).prefill_tile() {
         Some(32) => Ok(32),
         Some(64) => Ok(64),
@@ -553,7 +542,7 @@ fn append_trellis_drafts(
     let mut tile = if cfg.rocm.is_some() {
         rocm_pre_tile(m, n, k)
     } else {
-        resolve_tile(tree, rule, m, n, false)?
+        resolve_tile(tree, rule, m, n)?
     };
     // Downshift tile on small-K narrow-N CUDA sites.
     if !cfg.rocm.is_some() && k / BLOCK < 8 {
@@ -572,9 +561,7 @@ fn append_trellis_drafts(
     }
     let ks = if !cfg.rocm.is_some() {
         cuda_pre_ks(tree, rule, m, n, k, tile)
-    } else if turned
-        && ((matches!(d.book, 1 | 2) && matches!(d.bits, 2..=4)) || (d.bits == 4 && d.book == 0))
-    {
+    } else if turned && matches!((d.book, d.bits), (1 | 2, 2..=4) | (0, 4) | (3, _)) {
         rocm_pre_ks(m, n, k)
     } else {
         1
@@ -589,7 +576,6 @@ fn append_trellis_drafts(
     let slot_bits = xslot << EPI_SLOT_SHIFT;
     let mx8 = !cfg.rocm.is_some() && cfg.mx8;
     let swizzle = DtrTune::at(&tree.knobs, plan_target(tree, m), rule).prefill_swizzle();
-    let bits = if cfg.rocm.is_some() { d.bits } else { d.k2 };
     let split = TrellisPreMma {
         m,
         n,
@@ -597,7 +583,7 @@ fn append_trellis_drafts(
         ks,
         tile,
         min_blocks: pre_blk,
-        bits,
+        bits: d.k2,
         book: d.book,
         turned,
         y_bf16: false,
@@ -607,40 +593,41 @@ fn append_trellis_drafts(
         o_bf16: false,
         rot_out: false,
         swizzle,
+        a8: cfg.a8,
         form: d.form,
+    };
+    let tail_reads = |head: &[Read]| {
+        head.iter()
+            .copied()
+            .chain(svh)
+            .chain(epi.other)
+            .chain(epi.bias2)
+            .chain(rot_out.map(Read::Node))
+            .collect::<Vec<_>>()
     };
     if ks > 1 {
         let mma_idx = drafts.len();
         drafts.push(Draft::new(split, [xpre, Read::Node(d.w)], ks * m * n));
-        let r_mode = epi.mode | if rot_out.is_some() { EPI_ROT_OUT } else { 0 };
         let red = TrellisRedEpi {
             m,
             n,
             ks,
             turned,
-            mode: r_mode,
+            mode: epi.mode | if rot_out.is_some() { EPI_ROT_OUT } else { 0 },
             mx8,
             min_blocks: cfg.red_blk,
             y_bf16: rot_out.is_none() && epi.y_bf16,
             o_bf16: epi.o_bf16,
             rocm: cfg.rocm,
         };
-        let r_reads = [Read::Draft(mma_idx)]
-            .into_iter()
-            .chain(svh)
-            .chain(epi.other)
-            .chain(epi.bias2)
-            .chain(rot_out.map(Read::Node));
         let red_idx = drafts.len();
-        drafts.push(Draft::new(red, r_reads, out_len));
+        drafts.push(Draft::new(
+            red,
+            tail_reads(&[Read::Draft(mma_idx)]),
+            out_len,
+        ));
         return Ok(red_idx);
     }
-    let m_reads = [xpre, Read::Node(d.w)]
-        .into_iter()
-        .chain(svh)
-        .chain(epi.other)
-        .chain(epi.bias2)
-        .chain(rot_out.map(Read::Node));
     let mma_idx = drafts.len();
     let mma = TrellisPreMma {
         ks: 1,
@@ -650,7 +637,11 @@ fn append_trellis_drafts(
         rot_out: rot_out.is_some(),
         ..split
     };
-    drafts.push(Draft::new(mma, m_reads, out_len));
+    drafts.push(Draft::new(
+        mma,
+        tail_reads(&[xpre, Read::Node(d.w)]),
+        out_len,
+    ));
     Ok(mma_idx)
 }
 
@@ -660,22 +651,27 @@ fn try_fuse_chain(
     d: &Dense,
     d_epi: Epi,
     cfg: PrepCfg,
-) -> Option<Result<Vec<Draft>, String>> {
-    let [d_suh, _] = d.turn?;
+) -> Result<Option<Vec<Draft>>, String> {
+    let Some([d_suh, _]) = d.turn else {
+        return Ok(None);
+    };
     if tree.root(d.x) || tree.compute_at(d.x) != tree.compute_at(at) {
-        return None;
+        return Ok(None);
     }
     let rocm = cfg.rocm.is_some();
-    let pick = if rocm { rocm_dense_pick } else { dense_pick };
-    let (p, p_epi) = match_cuda_site(tree, d.x, pick)?;
+    let pick = if rocm {
+        rocm_dense_pick
+    } else {
+        dense_pick_cuda
+    };
+    let Some((p, p_epi)) = match_cuda_site(tree, d.x, pick) else {
+        return Ok(None);
+    };
     let same = (p.bits, p.book) == (d.bits, d.book);
     let mul1 = matches!(p.book, 1 | 2) && matches!(p.bits, 2..=4) && (!rocm || same);
     let ok = mul1 || (p.bits == 4 && p.book == 0 && (!rocm || same));
     let sr2_owned = !rocm
-        && p.book == 1
-        && p.bits == 4
-        && d.book == 1
-        && d.bits == 4
+        && (p.book, p.bits, d.book, d.bits) == (1, 4, 1, 4)
         && epilogue::code(p_epi.mode) == EPI_RELU2
         && d_epi.mode == 0
         && matches!(tree.compute_at(at), Compute::Bf16);
@@ -686,10 +682,13 @@ fn try_fuse_chain(
         || is_k2_form(d.k2, d.book)
         || (p.m, p.n) != (d.m, d.k)
     {
-        return None;
+        return Ok(None);
     }
-    let [p_suh, _] = p.turn?;
+    let Some([p_suh, _]) = p.turn else {
+        return Ok(None);
+    };
     let mut drafts = Vec::with_capacity(6);
+    let slot_of = |suhs: &[T], target: T| suhs.iter().position(|&s| s == target).map(|i| i as u32);
     let (p_slot, p_read) = if epilogue::code(p_epi.mode) == EPI_SILU_MUL
         && let Some(up_t) = p_epi.other
         && !tree.root(up_t)
@@ -702,16 +701,19 @@ fn try_fuse_chain(
     {
         let (prep_d, up_slot, gate_slot) =
             if let Some((pd, suhs)) = shared_prep_plan(tree, d.x, p.x, [p.m, p.k], cfg, true) {
-                let us = suhs.iter().position(|&s| s == up_suh)? as u32;
-                let gs = suhs.iter().position(|&s| s == p_suh)? as u32;
+                let (Some(us), Some(gs)) = (slot_of(&suhs, up_suh), slot_of(&suhs, p_suh)) else {
+                    return Ok(None);
+                };
                 (pd, us, gs)
             } else if up_suh == p_suh {
                 (plain_prep_draft(&up, cfg), 0, 0)
             } else {
-                let mut suhs = vec![up_suh, p_suh];
+                let mut suhs = [up_suh, p_suh];
                 suhs.sort_by_key(|t| t.0);
-                let us = suhs.iter().position(|&s| s == up_suh)? as u32;
-                let gs = suhs.iter().position(|&s| s == p_suh)? as u32;
+                let (us, gs) = (
+                    slot_of(&suhs, up_suh).unwrap(),
+                    slot_of(&suhs, p_suh).unwrap(),
+                );
                 (
                     build_fused_prep(tree, p.x, None, &suhs, [p.m, p.k], cfg),
                     us,
@@ -719,7 +721,7 @@ fn try_fuse_chain(
                 )
             };
         drafts.push(prep_d);
-        let up_idx = match append_trellis_drafts(
+        let up_idx = append_trellis_drafts(
             &mut drafts,
             tree,
             &up,
@@ -728,23 +730,20 @@ fn try_fuse_chain(
             EpiRead::default(),
             None,
             cfg,
-        ) {
-            Ok(i) => i,
-            Err(e) => return Some(Err(e)),
-        };
+        )?;
         let gate_epi = EpiRead {
             mode: p_epi.mode,
             other: Some(Read::Draft(up_idx)),
-            bias2: None,
-            y_bf16: false,
-            o_bf16: false,
+            ..EpiRead::default()
         };
         (gate_slot, gate_epi)
     } else {
         let (prep_d, p_slot) = if let Some((pd, suhs)) =
             shared_prep_plan(tree, d.x, p.x, [p.m, p.k], cfg, !tree.root(p.x))
         {
-            let ps = suhs.iter().position(|&s| s == p_suh)? as u32;
+            let Some(ps) = slot_of(&suhs, p_suh) else {
+                return Ok(None);
+            };
             (pd, ps)
         } else {
             (plain_prep_draft(&p, cfg), 0)
@@ -753,13 +752,12 @@ fn try_fuse_chain(
         let p_read = EpiRead {
             mode: p_epi.mode,
             other: p_epi.other.map(Read::Node),
-            bias2: None,
-            y_bf16: false,
             o_bf16: p_epi.o_bf16,
+            ..EpiRead::default()
         };
         (p_slot, p_read)
     };
-    let xpre_next = match append_trellis_drafts(
+    let xpre_next = append_trellis_drafts(
         &mut drafts,
         tree,
         &p,
@@ -768,23 +766,19 @@ fn try_fuse_chain(
         p_read,
         Some(d_suh),
         cfg,
-    ) {
-        Ok(i) => i,
-        Err(e) => return Some(Err(e)),
-    };
-    if let Err(e) = append_trellis_drafts(
+    )?;
+    let epi = EpiRead::from_epi(d_epi);
+    append_trellis_drafts(
         &mut drafts,
         tree,
         d,
         Read::Draft(xpre_next),
         0,
-        EpiRead::from_epi(d_epi),
+        epi,
         None,
         cfg,
-    ) {
-        return Some(Err(e));
-    }
-    Some(Ok(drafts))
+    )?;
+    Ok(Some(drafts))
 }
 
 /// Plans prefill trellis drafts with fused prep and chains.
@@ -795,10 +789,10 @@ pub fn plan_trellis_pre(
     epi: Epi,
     cfg: PrepCfg,
 ) -> Result<Vec<Draft>, String> {
-    if let Some(fused) = try_fuse_chain(tree, at, d, epi, cfg) {
-        return fused;
+    if let Some(fused) = try_fuse_chain(tree, at, d, epi, cfg)? {
+        return Ok(fused);
     }
-    let (prep_d, slot) = if let Some([my_suh, _]) = d.turn
+    let (prep_d, slot) = if let Some([my_suh, _]) = d.turn.filter(|_| cfg.a8 == 0)
         && let Some((pd, suhs)) = shared_prep_plan(tree, at, d.x, [d.m, d.k], cfg, !tree.root(d.x))
         && let Some(pos) = suhs.iter().position(|&s| s == my_suh)
     {

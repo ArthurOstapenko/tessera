@@ -219,6 +219,10 @@ impl Offer for AsrStreamOffer<'_> {
     fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
         self.inner.mixed_widths(self.real_name(name))
     }
+
+    fn is_decoded_float(&self, name: &str) -> bool {
+        self.inner.is_decoded_float(self.real_name(name))
+    }
 }
 
 /// Weight mapping rules for `subsampling_program`.

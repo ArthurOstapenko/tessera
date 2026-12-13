@@ -1,4 +1,4 @@
-//! Output role pinning and f32 preservation for masked top-k scores.
+//! Output role pinning and f32 top-k score preservation.
 
 use crate::form::{F32_FORM, Load};
 use crate::tree::{Node as TreeNode, T, Term, Tree, own};
@@ -73,7 +73,7 @@ fn role_form(role: Role, p: &Pins) -> &'static dyn Load {
 }
 
 /// Scoped pins for graph node `id`, cached by label.
-fn pins_for<'s, 'l>(
+pub(super) fn pins_for<'s, 'l>(
     id: usize,
     base: &'s Pins,
     labels: Option<&'l [String]>,
@@ -135,21 +135,42 @@ fn copy_stage(s: &Stage) -> bool {
     matches!(s, Stage::OwnRows | Stage::GatherRows | Stage::AllGather)
 }
 
-/// Scans `stages` backwards for a trailing mask/copy suffix.
-fn scan_row(stages: &[Stage], ranks: usize) -> (Option<usize>, bool) {
-    let (mut first_mask, mut blocked) = (None, false);
+/// Whether stage `j` adds a 1D bias vector.
+fn is_bias_add(g: &Graph, node: &Node, stages: &[Stage], j: usize) -> bool {
+    if !matches!(stages[j], Stage::Add) {
+        return false;
+    }
+    let op_idx = 1 + stages[..j].iter().filter(|s| s.operands() == 1).count();
+    node.args
+        .get(op_idx)
+        .is_some_and(|&b| g.node(b).ty.shape.0.len() == 1)
+}
+
+/// Scans `stages` backwards for trailing mask or bias stages.
+fn scan_row(
+    g: &Graph,
+    node: &Node,
+    stages: &[Stage],
+    ranks: usize,
+    allow_bias: bool,
+) -> (Option<usize>, bool) {
+    let (mut first_f32, mut blocked) = (None, false);
     for (j, s) in stages.iter().enumerate().rev() {
         if !emits_stage(s, ranks) || copy_stage(s) {
             continue;
         }
         if mask_stage(s) {
-            first_mask = Some(j);
+            first_f32 = Some(j);
+        } else if allow_bias && is_bias_add(g, node, stages, j) {
+            first_f32 = Some(j);
+            blocked = true;
+            break;
         } else {
             blocked = true;
             break;
         }
     }
-    (first_mask, blocked)
+    (first_f32, blocked)
 }
 
 /// Starting stage index per node kept in f32 for `Select::TopK`.
@@ -178,8 +199,29 @@ pub(super) fn masked_topk_f32(g: &Graph, live: &[bool], ranks: usize) -> Vec<Opt
             Op::Mask(_) | Op::Select(Select::Gather | Select::Take) => {
                 feeds[node.args[0].0 as usize] = true;
             }
-            Op::Row(r) if !scan_row(&r.0, ranks).1 => feeds[node.args[0].0 as usize] = true,
+            Op::Row(r) if !scan_row(g, node, &r.0, ranks, false).1 => {
+                feeds[node.args[0].0 as usize] = true;
+            }
             _ => {}
+        }
+    }
+    // Keep pinned form when read outside `TopK`.
+    let mut non_topk = vec![false; n];
+    for e in &g.entries {
+        for o in &e.outputs {
+            non_topk[o.node.0 as usize] = true;
+        }
+    }
+    for i in (0..n).rev() {
+        if !live[i] {
+            continue;
+        }
+        let node = &g.nodes[i];
+        let is_topk = matches!(node.op, Op::Select(Select::TopK { .. }));
+        if !is_topk && (non_topk[i] || !feeds[i]) {
+            for &a in &node.args {
+                non_topk[a.0 as usize] = true;
+            }
         }
     }
     let mut keep = vec![None; n];
@@ -198,10 +240,10 @@ pub(super) fn masked_topk_f32(g: &Graph, live: &[bool], ranks: usize) -> Vec<Opt
                 keep[node.args[0].0 as usize].is_some().then_some(0)
             }
             Op::Row(r) => {
-                let (first_mask, blocked) = scan_row(&r.0, ranks);
+                let (first_f32, blocked) = scan_row(g, node, &r.0, ranks, !non_topk[i]);
                 match !blocked && keep[node.args[0].0 as usize].is_some() {
                     true => Some(0),
-                    false => first_mask,
+                    false => first_f32,
                 }
             }
             _ => None,
@@ -262,12 +304,7 @@ pub(super) fn kept_forms<'a>(
         if let Op::Append(k) = n.op
             && g.kept.get(k as usize).is_some_and(|kt| kt.dtype.is_float())
         {
-            let p = match labels {
-                Some(l) => spotted
-                    .entry(l[i].as_str())
-                    .or_insert_with(|| base_pins.at(&l[i])),
-                None => base_pins,
-            };
+            let p = pins_for(i, base_pins, labels, spotted);
             let form = if matches!(p.kept.name(), "int4" | "nvfp4") {
                 kept_quant(mla_int4, k, p.kept)
             } else {

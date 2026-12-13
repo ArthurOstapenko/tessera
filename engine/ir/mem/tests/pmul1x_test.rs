@@ -24,7 +24,7 @@ fn pmul1x_values() {
         (0xfffff, [0xad80, 0x3980]),
     ];
     for (state, pair) in want {
-        let got = [false, true].map(|odd| Codebook::Pmul1x.weight(state, odd));
+        let got = [0, 1].map(|sub| Codebook::Pmul1x.weight_at(state, sub));
         assert_eq!(got, pair.map(|h| F16(h).to_f32()), "state {state:#x}");
     }
 }
@@ -34,8 +34,8 @@ fn pmul1x_values() {
 fn pmul1x_table() {
     let mut table = Vec::with_capacity(2 << 20);
     for state in 0..1u32 << 20 {
-        for odd in [false, true] {
-            table.push(E4M3::from(Codebook::Pmul1x.weight(state, odd)).0);
+        for sub in [0, 1] {
+            table.push(E4M3::from(Codebook::Pmul1x.weight_at(state, sub)).0);
         }
     }
     let want = "b6973dd205d4bc1b87469240f73cac8c05898ac7e12fd37abcb7e0411928d300";

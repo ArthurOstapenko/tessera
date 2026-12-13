@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{advance, apple, kernels, m4_pro, metal_bf16, rows};
+use common::{advance, apple, kernels, m4_pro, metal_bf16, rows, sink_logits};
 use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
@@ -157,19 +157,14 @@ fn make_inputs_pos(
 ) -> Vec<Tensor> {
     let n = slot_ids.len();
     let (sink_shape, rel_shape) = extra_shapes(c, n);
-    let mut sink_vals: Vec<f32> = (0..sink_shape.iter().product())
-        .map(|_| draws.draw())
-        .collect();
-    if let Some(last) = sink_vals.last_mut() {
-        *last = f32::NEG_INFINITY;
-    }
+    let sinks = sink_logits(sink_shape, draws);
     vec![
         draws.tensor(vec![n, c.heads, 128]),
         draws.tensor(vec![n, c.kv_heads, 128]),
         draws.tensor(vec![n, c.kv_heads, 128]),
         Tensor::u32(vec![n], slot_ids),
         Tensor::u32(vec![n], pos_ids),
-        Tensor::f32(sink_shape, sink_vals),
+        sinks,
         draws.tensor(rel_shape),
     ]
 }
@@ -211,26 +206,17 @@ fn sunk_dec_metal_selection() {
             for dev in [&apple, &apple_kv_bf16] {
                 let plan = lower(&g, 0, &step_dims(&[(0, 320, rows)], 512), dev).unwrap();
                 let names = kernels(&plan);
-                assert!(names.contains(&KERNEL), "{c:?} m={rows}: {names:?}");
-                assert!(names.contains(&REDUCE), "{c:?} m={rows}: {names:?}");
-                assert!(
-                    !names.contains(&"listed_split"),
-                    "{c:?} m={rows}: {names:?}"
-                );
+                let split = names.contains(&"listed_split");
+                let took = names.contains(&KERNEL) && names.contains(&REDUCE) && !split;
+                assert!(took, "{c:?} m={rows}: {names:?}");
                 let expect_entry = if matches!(rows, 1 | 4 | 16) {
                     "sunk_dec_metal_q16"
                 } else {
                     "sunk_dec_metal_q32"
                 };
                 assert_eq!(decode_spec(&plan).1, expect_entry, "{c:?} m={rows}");
-                if c.peel {
-                    assert!(
-                        !names
-                            .iter()
-                            .any(|n| n.contains("tiled") || n.contains("lanes")),
-                        "rel_proj not absorbed for {c:?} m={rows}: {names:?}"
-                    );
-                }
+                let stray = c.peel && unfused(&names);
+                assert!(!stray, "rel_proj kept for {c:?} m={rows}: {names:?}");
             }
         }
         if c.peel {
@@ -305,6 +291,7 @@ fn sunk_dec_metal_parity() {
         let g = trace_decode(c, 384);
         let forms: &[&dyn Load] = &[F32_FORM, BF16_FORM];
         for &form in forms {
+            let tag = format!("{c:?} {}", form.name());
             let weights: Vec<Tensor> = c
                 .peel
                 .then(|| rel_weight(c.win, form, &mut draws))
@@ -351,11 +338,7 @@ fn sunk_dec_metal_parity() {
                 let got = advance(&mut runner, plan, &settings, weights.first(), &inputs);
                 let got = &got[0];
                 let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
-                assert!(
-                    cos > 0.999,
-                    "{c:?} {} on {segs:?} ctx={ctx}: cos {cos}",
-                    form.name()
-                );
+                assert!(cos > 0.999, "{tag} on {segs:?} ctx={ctx}: cos {cos}");
             }
             // Non-contiguous same-slot positions (span >= 16) exercise un-staged `sd_rel_dot`.
             if c.peel && matches!(c.mask, Mask::Causal) {
@@ -366,11 +349,7 @@ fn sunk_dec_metal_parity() {
                 assert!(kernels(&plan).contains(&KERNEL));
                 let got = advance(&mut runner, plan, &settings, None, &inputs).remove(0);
                 let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
-                assert!(
-                    cos > 0.999,
-                    "{c:?} {} non-contig rel_dot: cos {cos}",
-                    form.name()
-                );
+                assert!(cos > 0.999, "{tag} non-contig rel_dot: cos {cos}");
             }
         }
     }
@@ -406,7 +385,7 @@ fn sunk_dec_metal_edges() {
                 let off = (row * heads + h) * 128;
                 if row < 2 {
                     assert!(
-                        got[off..off + 128].iter().all(|x| (x - 1.0).abs() < 2e-2),
+                        ones(&got[off..off + 128]),
                         "odd_values_masked leaked into row={row} h={h} kv={kv_heads}: {:?}",
                         &got[off..off + 4]
                     );
@@ -414,11 +393,7 @@ fn sunk_dec_metal_edges() {
                     assert!(got[off].is_infinite() && got[off].is_sign_positive());
                     assert!(got[off + 1].is_infinite() && got[off + 1].is_sign_negative());
                     assert!(got[off + 2].is_nan());
-                    assert!(
-                        got[off + 3..off + 128]
-                            .iter()
-                            .all(|x| (x - 1.0).abs() < 2e-2)
-                    );
+                    assert!(ones(&got[off + 3..off + 128]));
                 }
             }
         }
@@ -510,12 +485,13 @@ fn sunk_dec_metal_edges() {
         assert!(got[0].is_nan() && got[128].is_nan() && got[2 * 128].is_nan());
         assert!(got[2 * 128 + 1..3 * 128].iter().all(|x| *x == 0.0));
         assert!(got[3 * 128].is_nan() && got[4 * 128].is_nan());
-        assert!(
-            got[3 * 128 + 1..4 * 128]
-                .iter()
-                .all(|x| (x - 1.0).abs() < 2e-2)
-        );
+        assert!(ones(&got[3 * 128 + 1..4 * 128]));
     }
+}
+
+/// Whether each value is near one.
+fn ones(got: &[f32]) -> bool {
+    got.iter().all(|x| (x - 1.0).abs() < 2e-2)
 }
 
 /// Metal and interpreter outputs of `dec` after prefills `pf`.
@@ -660,6 +636,7 @@ fn knobs_tuned_parity() {
     let mut draws = Noise(313);
     let forms: &[&dyn Load] = &[F32_FORM, BF16_FORM];
     for &form in forms {
+        let name = form.name();
         let weights = vec![rel_weight(c.win, form, &mut draws)];
         let base_dev = Device::guess(&settings)
             .pinned(Pins::all(form).kept(form))
@@ -675,25 +652,14 @@ fn knobs_tuned_parity() {
             let inputs = make_inputs(c, segs, &mut draws);
             let want = run_kept(&g, &weights, &mut store, 0, &inputs).unwrap();
             let plan = lower(&g, 0, &step_dims(segs, ctx), &dev).unwrap();
-            let got = advance(
-                &mut runner,
-                plan.clone(),
-                &settings,
-                Some(&weights[0]),
-                &inputs,
-            );
-            let got = &got[0];
-            let got_f = got.floats().unwrap();
-            let want_f = want[0].floats().unwrap();
+            let w = weights.first();
+            let got = advance(&mut runner, plan.clone(), &settings, w, &inputs);
+            let (got_f, want_f) = (got[0].floats().unwrap(), want[0].floats().unwrap());
             assert_eq!(got_f.len(), want_f.len());
             assert!(got_f.iter().all(|v| v.is_finite()), "non-finite {specs:?}");
             assert!(want_f.iter().all(|v| v.is_finite()));
             let cos = cosine_f32(got_f, want_f);
-            assert!(
-                cos > 0.999,
-                "{specs:?} {} ctx={ctx}: cos {cos}",
-                form.name()
-            );
+            assert!(cos > 0.999, "{specs:?} {name} ctx={ctx}: cos {cos}");
             plan
         };
 
@@ -746,10 +712,7 @@ fn sunk_fuses_rel_proj() {
             let names = kernels(&lower(&g, 0, &step_dims(REL_LAUNCHES[0], 96), &apple).unwrap());
             let tag = format!("{c:?} w={} kv={}", form.name(), kv_form.name());
             assert!(names.contains(&METAL), "{tag}: {names:?}");
-            let unfused = names
-                .iter()
-                .any(|n| n.contains("tiled") || n.contains("lanes"));
-            assert!(!unfused, "{tag}: {names:?}");
+            assert!(!unfused(&names), "{tag}: {names:?}");
         }
     }
     let Some(settings) = metal_bf16() else {
@@ -763,6 +726,13 @@ fn sunk_fuses_rel_proj() {
             rel_launches(&settings, c, &weights, pins, None, 0.9999, &mut draws);
         }
     }
+}
+
+/// Whether a separate step projects the relative bias.
+fn unfused(names: &[&str]) -> bool {
+    names
+        .iter()
+        .any(|n| n.contains("tiled") || n.contains("lanes"))
 }
 
 fn rel_launches(

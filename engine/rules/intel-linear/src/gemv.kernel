@@ -1,478 +1,14 @@
-// Intel Xe2 SIMD16 decode GEMV kernels.
-
-#ifndef SG_COUNT
-#define SG_COUNT 8u
-#endif
-#ifndef MAX_M
-#define MAX_M 8
-#endif
-#ifndef SPLIT_K
-#define SPLIT_K 4u
-#endif
-#ifndef R2_COLS
-#define R2_COLS 2u
-#endif
-
-#define PRIM_CAT(a, b) a##b
-#define CAT(a, b) PRIM_CAT(a, b)
-#define REP(n) CAT(REP_, n)
-#define REP_0(M)
-#define REP_1(M) REP_0(M) M(0)
-#define REP_2(M) REP_1(M) M(1)
-#define REP_3(M) REP_2(M) M(2)
-#define REP_4(M) REP_3(M) M(3)
-#define REP_5(M) REP_4(M) M(4)
-#define REP_6(M) REP_5(M) M(5)
-#define REP_7(M) REP_6(M) M(6)
-#define REP_8(M) REP_7(M) M(7)
-#define REP_9(M) REP_8(M) M(8)
-#define REP_10(M) REP_9(M) M(9)
-#define REP_11(M) REP_10(M) M(10)
-#define REP_12(M) REP_11(M) M(11)
-#define REP_13(M) REP_12(M) M(12)
-#define REP_14(M) REP_13(M) M(13)
-#define REP_15(M) REP_14(M) M(14)
-#define REP_16(M) REP_15(M) M(15)
-
-#define GEMV_SIG \
-__attribute__((intel_reqd_sub_group_size(16))) \
-kernel void INTEL_GEMV_ENTRY( \
-    global const float *x, \
-    global const uchar *w_raw, \
-    global const float *other, \
-    global const uchar *bias_p, \
-    global float *out, \
-    uint m, \
-    uint n, \
-    uint k, \
-    uint mode)
-
-constant float E4M3_LUT[256] = {
-    0.0f, 0.001953125f, 0.00390625f, 0.005859375f, 0.0078125f, 0.009765625f, 0.01171875f, 0.013671875f,
-    0.015625f, 0.017578125f, 0.01953125f, 0.021484375f, 0.0234375f, 0.025390625f, 0.02734375f, 0.029296875f,
-    0.03125f, 0.03515625f, 0.0390625f, 0.04296875f, 0.046875f, 0.05078125f, 0.0546875f, 0.05859375f,
-    0.0625f, 0.0703125f, 0.078125f, 0.0859375f, 0.09375f, 0.1015625f, 0.109375f, 0.1171875f,
-    0.125f, 0.140625f, 0.15625f, 0.171875f, 0.1875f, 0.203125f, 0.21875f, 0.234375f,
-    0.25f, 0.28125f, 0.3125f, 0.34375f, 0.375f, 0.40625f, 0.4375f, 0.46875f,
-    0.5f, 0.5625f, 0.625f, 0.6875f, 0.75f, 0.8125f, 0.875f, 0.9375f,
-    1.0f, 1.125f, 1.25f, 1.375f, 1.5f, 1.625f, 1.75f, 1.875f,
-    2.0f, 2.25f, 2.5f, 2.75f, 3.0f, 3.25f, 3.5f, 3.75f,
-    4.0f, 4.5f, 5.0f, 5.5f, 6.0f, 6.5f, 7.0f, 7.5f,
-    8.0f, 9.0f, 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, 15.0f,
-    16.0f, 18.0f, 20.0f, 22.0f, 24.0f, 26.0f, 28.0f, 30.0f,
-    32.0f, 36.0f, 40.0f, 44.0f, 48.0f, 52.0f, 56.0f, 60.0f,
-    64.0f, 72.0f, 80.0f, 88.0f, 96.0f, 104.0f, 112.0f, 120.0f,
-    128.0f, 144.0f, 160.0f, 176.0f, 192.0f, 208.0f, 224.0f, 240.0f,
-    256.0f, 288.0f, 320.0f, 352.0f, 384.0f, 416.0f, 448.0f, 0.0f,
-    -0.0f, -0.001953125f, -0.00390625f, -0.005859375f, -0.0078125f, -0.009765625f, -0.01171875f, -0.013671875f,
-    -0.015625f, -0.017578125f, -0.01953125f, -0.021484375f, -0.0234375f, -0.025390625f, -0.02734375f, -0.029296875f,
-    -0.03125f, -0.03515625f, -0.0390625f, -0.04296875f, -0.046875f, -0.05078125f, -0.0546875f, -0.05859375f,
-    -0.0625f, -0.0703125f, -0.078125f, -0.0859375f, -0.09375f, -0.1015625f, -0.109375f, -0.1171875f,
-    -0.125f, -0.140625f, -0.15625f, -0.171875f, -0.1875f, -0.203125f, -0.21875f, -0.234375f,
-    -0.25f, -0.28125f, -0.3125f, -0.34375f, -0.375f, -0.40625f, -0.4375f, -0.46875f,
-    -0.5f, -0.5625f, -0.625f, -0.6875f, -0.75f, -0.8125f, -0.875f, -0.9375f,
-    -1.0f, -1.125f, -1.25f, -1.375f, -1.5f, -1.625f, -1.75f, -1.875f,
-    -2.0f, -2.25f, -2.5f, -2.75f, -3.0f, -3.25f, -3.5f, -3.75f,
-    -4.0f, -4.5f, -5.0f, -5.5f, -6.0f, -6.5f, -7.0f, -7.5f,
-    -8.0f, -9.0f, -10.0f, -11.0f, -12.0f, -13.0f, -14.0f, -15.0f,
-    -16.0f, -18.0f, -20.0f, -22.0f, -24.0f, -26.0f, -28.0f, -30.0f,
-    -32.0f, -36.0f, -40.0f, -44.0f, -48.0f, -52.0f, -56.0f, -60.0f,
-    -64.0f, -72.0f, -80.0f, -88.0f, -96.0f, -104.0f, -112.0f, -120.0f,
-    -128.0f, -144.0f, -160.0f, -176.0f, -192.0f, -208.0f, -224.0f, -240.0f,
-    -256.0f, -288.0f, -320.0f, -352.0f, -384.0f, -416.0f, -448.0f, 0.0f,
-};
-
-#define DEFINE_DOT8(NAME, VEC_TY, CONV) \
-static inline float NAME(VEC_TY wv, float4 x0, float4 x1) { \
-    float s = CONV(wv.s0) * x0.x; \
-    s = fma(CONV(wv.s1), x0.y, s); \
-    s = fma(CONV(wv.s2), x0.z, s); \
-    s = fma(CONV(wv.s3), x0.w, s); \
-    s = fma(CONV(wv.s4), x1.x, s); \
-    s = fma(CONV(wv.s5), x1.y, s); \
-    s = fma(CONV(wv.s6), x1.z, s); \
-    return fma(CONV(wv.s7), x1.w, s); \
-}
-
-#define CONV_F16(v) ((float)(v))
-#define CONV_FP8(v) (E4M3_LUT[(v)])
-#define CONV_F32(v) (v)
-
-DEFINE_DOT8(dot8_bf16, ushort8, bf2f)
-DEFINE_DOT8(dot8_f16, half8, CONV_F16)
-DEFINE_DOT8(dot8_fp8, uchar8, CONV_FP8)
-DEFINE_DOT8(dot8_f32, float8, CONV_F32)
-
-static inline float dot2_bf16_u32(uint u, float2 xv) {
-    return fma(bf2f((ushort)(u & 0xffffu)), xv.x, bf2f((ushort)(u >> 16u)) * xv.y);
-}
-
-static inline float dot2_f16_u32(uint u, float2 xv) {
-    float lo = (float)as_half((ushort)(u & 0xffffu));
-    float hi = (float)as_half((ushort)(u >> 16u));
-    return fma(lo, xv.x, hi * xv.y);
-}
-
-static inline float dot4_fp8_u32(uint u, float4 xv) {
-    float s = E4M3_LUT[u & 255u] * xv.x;
-    s = fma(E4M3_LUT[(u >> 8u) & 255u], xv.y, s);
-    s = fma(E4M3_LUT[(u >> 16u) & 255u], xv.z, s);
-    return fma(E4M3_LUT[u >> 24u], xv.w, s);
-}
-
-static inline void stage_blocks(
-    global const uchar *src,
-    local uint *dst_u32,
-    uint rem,
-    uint blk_bytes,
-    uint full_u32,
-    uint lane) {
-    if (rem == 16u && (((ulong)src) & 3ul) == 0ul) {
-        global const uint *s32 = (global const uint *)src;
-        if (full_u32 == 72u) {
-            uint4 v0 = intel_sub_group_block_read4(s32);
-            intel_sub_group_block_write4(dst_u32, v0);
-            if (lane < 8u) {
-                dst_u32[64u + lane] = s32[64u + lane];
-            }
-        } else {
-            uint8 v0 = intel_sub_group_block_read8(s32);
-            intel_sub_group_block_write8(dst_u32, v0);
-            uint tail = full_u32 - 128u;
-            if (lane < tail) {
-                dst_u32[128u + lane] = s32[128u + lane];
-            }
-        }
-    } else {
-        local uchar *dst_u8 = (local uchar *)dst_u32;
-        uint total = rem * blk_bytes;
-        for (uint idx = lane; idx < total; idx += 16u) {
-            dst_u8[idx] = src[idx];
-        }
-    }
-    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-}
-
-#define DEFINE_DOT_INT4(NAME, SPACE, XP_A, LOAD_X, Q4) \
-static inline float NAME(SPACE const uchar *bp, XP_A xp) { \
-    SPACE const ushort *u16 = (SPACE const ushort *)bp; \
-    float sc = (float)as_half(u16[0]); \
-    float part = 0.0f; \
-    _Pragma("unroll") \
-    for (uint q = 0u; q < 4u; q++) { \
-        uchar b0 = bp[2u + q * 4u + 0u]; \
-        uchar b1 = bp[2u + q * 4u + 1u]; \
-        uchar b2 = bp[2u + q * 4u + 2u]; \
-        uchar b3 = bp[2u + q * 4u + 3u]; \
-        float4 x0 = LOAD_X(xp + (Q4 ? q * 4u : q * 8u)); \
-        float4 x1 = LOAD_X(xp + (Q4 ? (16u + q * 4u) : (q * 8u + 4u))); \
-        if (Q4) { \
-            part = fma((float)((int)(b0 & 15u) - 8), x0.x, part); \
-            part = fma((float)((int)(b1 & 15u) - 8), x0.y, part); \
-            part = fma((float)((int)(b2 & 15u) - 8), x0.z, part); \
-            part = fma((float)((int)(b3 & 15u) - 8), x0.w, part); \
-            part = fma((float)((int)(b0 >> 4u) - 8), x1.x, part); \
-            part = fma((float)((int)(b1 >> 4u) - 8), x1.y, part); \
-            part = fma((float)((int)(b2 >> 4u) - 8), x1.z, part); \
-            part = fma((float)((int)(b3 >> 4u) - 8), x1.w, part); \
-        } else { \
-            part = fma((float)((int)(b0 & 15u) - 8), x0.x, part); \
-            part = fma((float)((int)(b0 >> 4u) - 8), x0.y, part); \
-            part = fma((float)((int)(b1 & 15u) - 8), x0.z, part); \
-            part = fma((float)((int)(b1 >> 4u) - 8), x0.w, part); \
-            part = fma((float)((int)(b2 & 15u) - 8), x1.x, part); \
-            part = fma((float)((int)(b2 >> 4u) - 8), x1.y, part); \
-            part = fma((float)((int)(b3 & 15u) - 8), x1.z, part); \
-            part = fma((float)((int)(b3 >> 4u) - 8), x1.w, part); \
-        } \
-    } \
-    return sc * part; \
-}
-
-#define DEFINE_DOT_BYTE32(NAME, SPACE, XP_A, LOAD_X, SCALE_E, OFF, VAL_E) \
-static inline float NAME(SPACE const uchar *bp, XP_A xp) { \
-    float sc = (SCALE_E); \
-    float part = 0.0f; \
-    _Pragma("unroll") \
-    for (uint q = 0u; q < 8u; q++) { \
-        float4 xv = LOAD_X(xp + q * 4u); \
-        uint base = (OFF) + q * 4u; \
-        part = fma(VAL_E(bp[base + 0u]), xv.x, part); \
-        part = fma(VAL_E(bp[base + 1u]), xv.y, part); \
-        part = fma(VAL_E(bp[base + 2u]), xv.z, part); \
-        part = fma(VAL_E(bp[base + 3u]), xv.w, part); \
-    } \
-    return sc * part; \
-}
-
-#define ACC4_U(part, u, xv) { \
-    uint w_ = (uint)(u); \
-    (part) = fma((float)(w_ & 15u), (xv).x, (part)); \
-    (part) = fma((float)((w_ >> 4u) & 15u), (xv).y, (part)); \
-    (part) = fma((float)((w_ >> 8u) & 15u), (xv).z, (part)); \
-    (part) = fma((float)(w_ >> 12u), (xv).w, (part)); \
-}
-
-#define ACC4_Q4(part, u0, u1, lo_x, hi_x) { \
-    uint a_ = (uint)(u0); \
-    uint b_ = (uint)(u1); \
-    (part) = fma((float)(a_ & 15u), (lo_x).x, (part)); \
-    (part) = fma((float)((a_ >> 8u) & 15u), (lo_x).y, (part)); \
-    (part) = fma((float)(b_ & 15u), (lo_x).z, (part)); \
-    (part) = fma((float)((b_ >> 8u) & 15u), (lo_x).w, (part)); \
-    (part) = fma((float)((a_ >> 4u) & 15u), (hi_x).x, (part)); \
-    (part) = fma((float)(a_ >> 12u), (hi_x).y, (part)); \
-    (part) = fma((float)((b_ >> 4u) & 15u), (hi_x).z, (part)); \
-    (part) = fma((float)(b_ >> 12u), (hi_x).w, (part)); \
-}
-
-static inline float dot_int4_x(
-    local const uchar *bp,
-    float sx,
-    float4 x0, float4 x1, float4 x2, float4 x3,
-    float4 x4, float4 x5, float4 x6, float4 x7) {
-    local const ushort *u16 = (local const ushort *)bp;
-    float sc = (float)as_half(u16[0]);
-    ushort8 q = vload8(0, u16 + 1u);
-    float part = sx;
-    ACC4_U(part, q.s0, x0); ACC4_U(part, q.s1, x1);
-    ACC4_U(part, q.s2, x2); ACC4_U(part, q.s3, x3);
-    ACC4_U(part, q.s4, x4); ACC4_U(part, q.s5, x5);
-    ACC4_U(part, q.s6, x6); ACC4_U(part, q.s7, x7);
-    return sc * part;
-}
-
-static inline float dot_q4_0_x(
-    local const uchar *bp,
-    float sx,
-    float4 x0, float4 x1, float4 x2, float4 x3,
-    float4 x4, float4 x5, float4 x6, float4 x7) {
-    local const ushort *u16 = (local const ushort *)bp;
-    float sc = (float)as_half(u16[0]);
-    ushort8 q = vload8(0, u16 + 1u);
-    float part = sx;
-    ACC4_Q4(part, q.s0, q.s1, x0, x4);
-    ACC4_Q4(part, q.s2, q.s3, x1, x5);
-    ACC4_Q4(part, q.s4, q.s5, x2, x6);
-    ACC4_Q4(part, q.s6, q.s7, x3, x7);
-    return sc * part;
-}
-
-#define DEFINE_DOT_BYTE32_X(NAME, SCALE_E, OFF, VAL_E) \
-static inline float NAME( \
-    local const uchar *bp, float sx, \
-    float4 x0, float4 x1, float4 x2, float4 x3, \
-    float4 x4, float4 x5, float4 x6, float4 x7) { \
-    (void)sx; \
-    float sc = (SCALE_E); \
-    float part = 0.0f; \
-    float4 xs[8] = {x0, x1, x2, x3, x4, x5, x6, x7}; \
-    _Pragma("unroll") \
-    for (uint q = 0u; q < 8u; q++) { \
-        uint base = (OFF) + q * 4u; \
-        part = fma(VAL_E(bp[base + 0u]), xs[q].x, part); \
-        part = fma(VAL_E(bp[base + 1u]), xs[q].y, part); \
-        part = fma(VAL_E(bp[base + 2u]), xs[q].z, part); \
-        part = fma(VAL_E(bp[base + 3u]), xs[q].w, part); \
-    } \
-    return sc * part; \
-}
-
-#define VL4(p) vload4(0, p)
-#define Q8_VAL(b) ((float)(char)(b))
-#define MX_VAL(b) (E4M3_LUT[(b)])
-
-DEFINE_DOT_INT4(dot_int4_g, local, global const float *, VL4, 0)
-DEFINE_DOT_INT4(dot_q4_0_g, local, global const float *, VL4, 1)
-DEFINE_DOT_BYTE32(dot_q8_0_g, local, global const float *, VL4, load_f16_le_local(bp), 2u, Q8_VAL)
-DEFINE_DOT_BYTE32(dot_mxfp8_g, local, global const float *, VL4, as_float((uint)bp[0] << 23u), 1u, MX_VAL)
-DEFINE_DOT_BYTE32_X(dot_q8_0_x, load_f16_le_local(bp), 2u, Q8_VAL)
-DEFINE_DOT_BYTE32_X(dot_mxfp8_x, as_float((uint)bp[0] << 23u), 1u, MX_VAL)
-DEFINE_DOT_INT4(dot_int4_r, global, global const float *, VL4, 0)
-DEFINE_DOT_INT4(dot_q4_0_r, global, global const float *, VL4, 1)
-DEFINE_DOT_BYTE32(dot_q8_0_r, global, global const float *, VL4, load_f16_le(bp), 2u, Q8_VAL)
-DEFINE_DOT_BYTE32(dot_mxfp8_r, global, global const float *, VL4, as_float((uint)bp[0] << 23u), 1u, MX_VAL)
-
-#if defined(FORM_BF16)
-#define UNSCALED_FORM 1
-#define W_ELEM ushort
-#define W_VEC ushort8
-#define VEC_ELEMS 8u
-#define W_LOAD(p) vload8(0, p)
-#define W_SCALAR(v) bf2f(v)
-#define W_DOT(wv, xptr) dot8_bf16(wv, vload4(0, xptr), vload4(0, (xptr) + 4u))
-#define FAST_BLK_PAIR 1
-#define DOT_U32_PAIR(u, xv) dot2_bf16_u32(u, xv)
-#elif defined(FORM_F16)
-#define UNSCALED_FORM 1
-#define W_ELEM half
-#define W_VEC half8
-#define VEC_ELEMS 8u
-#define W_LOAD(p) vload8(0, p)
-#define W_SCALAR(v) ((float)(v))
-#define W_DOT(wv, xptr) dot8_f16(wv, vload4(0, xptr), vload4(0, (xptr) + 4u))
-#define FAST_BLK_PAIR 1
-#define DOT_U32_PAIR(u, xv) dot2_f16_u32(u, xv)
-#elif defined(FORM_FP8)
-#define UNSCALED_FORM 1
-#define W_ELEM uchar
-#define W_VEC uchar8
-#define VEC_ELEMS 8u
-#define W_LOAD(p) vload8(0, p)
-#define W_SCALAR(v) E4M3_LUT[v]
-#define W_DOT(wv, xptr) dot8_fp8(wv, vload4(0, xptr), vload4(0, (xptr) + 4u))
-#define FAST_BLK_FP8 1
-#elif defined(FORM_F32)
-#define UNSCALED_FORM 1
-#define W_ELEM float
-#define W_VEC float8
-#define VEC_ELEMS 8u
-#define W_LOAD(p) vload8(0, p)
-#define W_SCALAR(v) (v)
-#define W_DOT(wv, xptr) dot8_f32(wv, vload4(0, xptr), vload4(0, (xptr) + 4u))
-#elif defined(FORM_INT4)
-#define UNSCALED_FORM 0
-#define BLK_BYTES 18u
-#define SBUF_U32 72u
-#define DOT_BLK_G(bp, xp) dot_int4_g(bp, xp)
-#define DOT_BLK_R(bp, xp) dot_int4_r(bp, xp)
-#define DOT_BLK_X(bp, sx, x0, x1, x2, x3, x4, x5, x6, x7) \
-    dot_int4_x(bp, sx, x0, x1, x2, x3, x4, x5, x6, x7)
-#elif defined(FORM_Q4_0)
-#define UNSCALED_FORM 0
-#define BLK_BYTES 18u
-#define SBUF_U32 72u
-#define DOT_BLK_G(bp, xp) dot_q4_0_g(bp, xp)
-#define DOT_BLK_R(bp, xp) dot_q4_0_r(bp, xp)
-#define DOT_BLK_X(bp, sx, x0, x1, x2, x3, x4, x5, x6, x7) \
-    dot_q4_0_x(bp, sx, x0, x1, x2, x3, x4, x5, x6, x7)
-#elif defined(FORM_Q8_0)
-#define UNSCALED_FORM 0
-#define BLK_BYTES 34u
-#define SBUF_U32 136u
-#define DOT_BLK_G(bp, xp) dot_q8_0_g(bp, xp)
-#define DOT_BLK_R(bp, xp) dot_q8_0_r(bp, xp)
-#define DOT_BLK_X(bp, sx, x0, x1, x2, x3, x4, x5, x6, x7) \
-    dot_q8_0_x(bp, sx, x0, x1, x2, x3, x4, x5, x6, x7)
-#elif defined(FORM_MXFP8)
-#define UNSCALED_FORM 0
-#define BLK_BYTES 33u
-#define SBUF_U32 132u
-#define DOT_BLK_G(bp, xp) dot_mxfp8_g(bp, xp)
-#define DOT_BLK_R(bp, xp) dot_mxfp8_r(bp, xp)
-#define DOT_BLK_X(bp, sx, x0, x1, x2, x3, x4, x5, x6, x7) \
-    dot_mxfp8_x(bp, sx, x0, x1, x2, x3, x4, x5, x6, x7)
-#endif
-
-#define GEMV_STORE_4(a0, a1, a2, a3) \
-    a0 = sub_group_reduce_add(a0); \
-    a1 = sub_group_reduce_add(a1); \
-    a2 = sub_group_reduce_add(a2); \
-    a3 = sub_group_reduce_add(a3); \
-    if (lane == 0u) { \
-        store_epi_1(a0, other, bias_p, out, 0u, col0, n, mode); \
-        if (col0 + 1u < n) { store_epi_1(a1, other, bias_p, out, 0u, col0 + 1u, n, mode); } \
-        if (col0 + 2u < n) { store_epi_1(a2, other, bias_p, out, 0u, col0 + 2u, n, mode); } \
-        if (col0 + 3u < n) { store_epi_1(a3, other, bias_p, out, 0u, col0 + 3u, n, mode); } \
-    }
-
-#define WM_DECL(r) float wm##r = 0.0f;
-#define WM_ADD(r) if ((uint)(r) < m) { wm##r += W_DOT(wv, x + (ulong)r * k + kk); }
-#define WM_TAIL(r) if ((uint)(r) < m) { wm##r = fma(wf, x[(ulong)r * k + tail], wm##r); }
-#define WM_OUT(r) \
-    if ((uint)(r) < m) { \
-        float v = sub_group_reduce_add(wm##r); \
-        if (lane == 0u) { store_epi_1(v, other, bias_p, out, (uint)r, col, n, mode); } \
-    }
-
-#if defined(REG_DOT)
-#define SM_BLK(bp, xo) DOT_BLK_R(bp, xo)
-#else
-#define SM_BLK(bp, xo) DOT_BLK_G(bp, xo)
-#endif
-#define SM_DECL(r) float sm##r = 0.0f;
-#define SM_ADD(r) if ((uint)(r) < m) { sm##r += SM_BLK(bp, x + (ulong)r * k + k_off); }
-#define SM_OUT(r) \
-    if ((uint)(r) < m) { \
-        float v = sub_group_reduce_add(sm##r); \
-        if (lane == 0u) { store_epi_1(v, other, bias_p, out, (uint)r, col, n, mode); } \
-    }
-
-#if UNSCALED_FORM
-
-static inline float dot_unscaled_range(
-    global const float *x,
-    global const W_ELEM *wr,
-    uint k,
-    uint sg_off,
-    uint sg_step,
-    uint lane) {
-    float acc = 0.0f;
-#if defined(FAST_BLK_PAIR) || defined(FAST_BLK_FP8)
-#if defined(FAST_BLK_PAIR)
-    const uint align_mask = 1u;
-#else
-    const uint align_mask = 3u;
-#endif
-    if ((k & align_mask) == 0u) {
-        global const uint *u = (global const uint *)wr;
-#if defined(FAST_BLK_PAIR)
-        uint ku = k >> 1u;
-        for (uint p = sg_off * 128u; p + 128u <= ku; p += sg_step * 128u) {
-            uint8 v = intel_sub_group_block_read8(u + p);
-            uint d[8] = {v.s0, v.s1, v.s2, v.s3, v.s4, v.s5, v.s6, v.s7};
-            #pragma unroll
-            for (uint j = 0u; j < 8u; j++) {
-                acc += DOT_U32_PAIR(d[j], vload2(0, x + ((p + j * 16u + lane) << 1u)));
-            }
-        }
-#else
-        uint ku = k >> 2u;
-        for (uint p = sg_off * 64u; p + 64u <= ku; p += sg_step * 64u) {
-            uint4 v = intel_sub_group_block_read4(u + p);
-            uint d[4] = {v.x, v.y, v.z, v.w};
-            #pragma unroll
-            for (uint j = 0u; j < 4u; j++) {
-                acc += dot4_fp8_u32(d[j], vload4(0, x + ((p + j * 16u + lane) << 2u)));
-            }
-        }
-#endif
-        if (sg_off == 0u) {
-            for (uint i = (k & ~255u) + lane; i < k; i += 16u) {
-                acc = fma(W_SCALAR(wr[i]), x[i], acc);
-            }
-        }
-        return sub_group_reduce_add(acc);
-    }
-#endif
-    uint step = sg_step * 16u * VEC_ELEMS;
-    uint kk = (sg_off * 16u + lane) * VEC_ELEMS;
-    for (; kk + VEC_ELEMS <= k; kk += step) {
-        W_VEC wv = W_LOAD(wr + kk);
-        acc += W_DOT(wv, x + kk);
-    }
-    if (sg_off == 0u) {
-        uint tail = (k & ~(VEC_ELEMS - 1u)) + lane;
-        if (tail < k) {
-            acc = fma(W_SCALAR(wr[tail]), x[tail], acc);
-        }
-    }
-    return sub_group_reduce_add(acc);
-}
-
 #if defined(SCHED_WIDE_R2) && defined(FAST_BLK_FP8)
 
-GEMV_SIG {
-    uint sg = get_sub_group_id();
-    uint lane = get_sub_group_local_id();
-    uint col0 = (get_group_id(0) * SG_COUNT + sg) * 4u;
-    if (col0 >= n) {
-        return;
-    }
-    global const uchar *r0 = w_raw + (ulong)col0 * k;
-    global const uchar *r1 = (col0 + 1u < n) ? (r0 + k) : r0;
-    global const uchar *r2 = (col0 + 2u < n) ? (r0 + 2ul * k) : r0;
-    global const uchar *r3 = (col0 + 3u < n) ? (r0 + 3ul * k) : r0;
+// One row's four column partials, before the sub-group reduce.
+static inline float4 wide_r2_quad(
+    A_PTR x,
+    global const uchar *r0,
+    global const uchar *r1,
+    global const uchar *r2,
+    global const uchar *r3,
+    uint k,
+    uint lane) {
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     uint kk = 0u;
     if ((k & 3u) == 0u) {
@@ -493,7 +29,7 @@ GEMV_SIG {
             uint p3[4] = {v3.x, v3.y, v3.z, v3.w};
             #pragma unroll
             for (uint j = 0u; j < 4u; j++) {
-                float4 xv = vload4(0, x + ((kk4 + j * 16u + lane) << 2u));
+                float4 xv = A_LD4(x + ((kk4 + j * 16u + lane) << 2u));
                 a0 += dot4_fp8_u32(p0[j], xv);
                 a1 += dot4_fp8_u32(p1[j], xv);
                 a2 += dot4_fp8_u32(p2[j], xv);
@@ -503,85 +39,264 @@ GEMV_SIG {
         kk = kk4 << 2u;
     }
     for (uint i = kk + lane; i < k; i += 16u) {
-        float xv = x[i];
+        float xv = A_AT(x, i);
         a0 = fma(E4M3_LUT[r0[i]], xv, a0);
         a1 = fma(E4M3_LUT[r1[i]], xv, a1);
         a2 = fma(E4M3_LUT[r2[i]], xv, a2);
         a3 = fma(E4M3_LUT[r3[i]], xv, a3);
     }
-    GEMV_STORE_4(a0, a1, a2, a3)
+    return (float4)(a0, a1, a2, a3);
 }
-
-#elif defined(SCHED_WIDE_R2)
 
 GEMV_SIG {
     uint sg = get_sub_group_id();
     uint lane = get_sub_group_local_id();
-    uint col0 = (get_group_id(0) * SG_COUNT + sg) * R2_COLS;
+    uint col0 = (get_group_id(0) * SG_COUNT + sg) * 4u;
     if (col0 >= n) {
         return;
     }
-    global const W_ELEM *w = (global const W_ELEM *)w_raw;
-    global const W_ELEM *wr[R2_COLS];
-    float a[R2_COLS];
-    #pragma unroll
-    for (uint r = 0u; r < R2_COLS; r++) {
-        wr[r] = w + (ulong)min(col0 + r, n - 1u) * k;
-        a[r] = 0.0f;
+    global const uchar *r0 = w_raw + (ulong)col0 * k;
+    global const uchar *r1 = (col0 + 1u < n) ? (r0 + k) : r0;
+    global const uchar *r2 = (col0 + 2u < n) ? (r0 + 2ul * k) : r0;
+    global const uchar *r3 = (col0 + 3u < n) ? (r0 + 3ul * k) : r0;
+#if MAX_M > 1
+    for (uint r = 0u; r < m; r++) {
+        float4 a = wide_r2_quad(x + (ulong)r * k, r0, r1, r2, r3, k, lane);
+        GEMV_STORE_4(a.x, a.y, a.z, a.w, r)
     }
+#else
+    float4 a = wide_r2_quad(x, r0, r1, r2, r3, k, lane);
+    GEMV_STORE_4(a.x, a.y, a.z, a.w, 0u)
+#endif
+}
+
+#elif defined(SCHED_WIDE_R2)
+
+// One row's two column partials, before the sub-group reduce.
+static inline float2 wide_r2_pair(
+    A_PTR x,
+    global const W_ELEM *wr0,
+    global const W_ELEM *wr1,
+    uint k,
+    uint lane) {
+    float a0 = 0.0f;
+    float a1 = 0.0f;
 #if defined(FAST_BLK_PAIR)
     uint kk = 0u;
     if ((k & 1u) == 0u) {
-        global const uint *u[R2_COLS];
-        #pragma unroll
-        for (uint r = 0u; r < R2_COLS; r++) {
-            u[r] = (global const uint *)wr[r];
-        }
-        uint k2 = k >> 1u;
-        uint kk2 = 0u;
-        for (; kk2 + 128u <= k2; kk2 += 128u) {
-            uint8 v[R2_COLS];
-            #pragma unroll
-            for (uint r = 0u; r < R2_COLS; r++) {
-                v[r] = intel_sub_group_block_read8(u[r] + kk2);
-            }
+        global const uint *u0 = (global const uint *)wr0;
+        global const uint *u1 = (global const uint *)wr1;
+        uint ku = k >> 1u;
+        uint p = 0u;
+        for (; p + 128u <= ku; p += 128u) {
+            uint8 v0 = intel_sub_group_block_read8(u0 + p);
+            uint8 v1 = intel_sub_group_block_read8(u1 + p);
+            uint p0[8] = {v0.s0, v0.s1, v0.s2, v0.s3, v0.s4, v0.s5, v0.s6, v0.s7};
+            uint p1[8] = {v1.s0, v1.s1, v1.s2, v1.s3, v1.s4, v1.s5, v1.s6, v1.s7};
             #pragma unroll
             for (uint j = 0u; j < 8u; j++) {
-                float2 xv = vload2(0, x + ((kk2 + j * 16u + lane) << 1u));
-                #pragma unroll
-                for (uint r = 0u; r < R2_COLS; r++) {
-                    a[r] += DOT_U32_PAIR(v[r][j], xv);
-                }
+                float2 xv = A_LD2(x + ((p + j * 16u + lane) << 1u));
+                a0 += DOT_U32_PAIR(p0[j], xv);
+                a1 += DOT_U32_PAIR(p1[j], xv);
             }
         }
-        kk = kk2 << 1u;
-    }
-    #pragma unroll
-    for (uint r = 0u; r < R2_COLS; r++) {
-        for (uint i = kk + lane; i < k; i += 16u) {
-            a[r] = fma(W_SCALAR(wr[r][i]), x[i], a[r]);
+        // Coalesced 64-byte block reads for remaining 32-element chunks.
+        for (; p + 16u <= ku; p += 16u) {
+            uint w0 = intel_sub_group_block_read(u0 + p);
+            uint w1 = intel_sub_group_block_read(u1 + p);
+            float2 xv = A_LD2(x + ((p + lane) << 1u));
+            a0 += DOT_U32_PAIR(w0, xv);
+            a1 += DOT_U32_PAIR(w1, xv);
         }
+        kk = p << 1u;
+    }
+    for (uint i = kk + lane; i < k; i += 16u) {
+        float xv = A_AT(x, i);
+        a0 = fma(W_SCALAR(wr0[i]), xv, a0);
+        a1 = fma(W_SCALAR(wr1[i]), xv, a1);
     }
 #else
     uint step = 16u * VEC_ELEMS;
-    #pragma unroll
-    for (uint r = 0u; r < R2_COLS; r++) {
-        for (uint kk = lane * VEC_ELEMS; kk + VEC_ELEMS <= k; kk += step) {
-            a[r] += W_DOT(W_LOAD(wr[r] + kk), x + kk);
-        }
-        uint tail = (k & ~(VEC_ELEMS - 1u)) + lane;
-        if (tail < k) {
-            a[r] = fma(W_SCALAR(wr[r][tail]), x[tail], a[r]);
-        }
+    for (uint kk = lane * VEC_ELEMS; kk + VEC_ELEMS <= k; kk += step) {
+        W_VEC w0 = W_LOAD(wr0 + kk);
+        W_VEC w1 = W_LOAD(wr1 + kk);
+        a0 += W_DOT(w0, x + kk);
+        a1 += W_DOT(w1, x + kk);
+    }
+    uint tail = (k & ~(VEC_ELEMS - 1u)) + lane;
+    if (tail < k) {
+        float xv = A_AT(x, tail);
+        a0 = fma(W_SCALAR(wr0[tail]), xv, a0);
+        a1 = fma(W_SCALAR(wr1[tail]), xv, a1);
     }
 #endif
-    #pragma unroll
-    for (uint r = 0u; r < R2_COLS; r++) {
-        float acc = sub_group_reduce_add(a[r]);
-        if (lane == 0u && col0 + r < n) {
-            store_epi_1(acc, other, bias_p, out, 0u, col0 + r, n, mode);
+    return (float2)(a0, a1);
+}
+
+#if MAX_M >= 4
+// Four rows share one weight read in identical order.
+static inline void wide_r2_pair4(
+    A_PTR x,
+    global const W_ELEM *wr0,
+    global const W_ELEM *wr1,
+    uint k,
+    uint lane,
+    float *r0a, float *r0b,
+    float *r1a, float *r1b,
+    float *r2a, float *r2b,
+    float *r3a, float *r3b) {
+    float a00 = 0.0f, a01 = 0.0f, a10 = 0.0f, a11 = 0.0f;
+    float a20 = 0.0f, a21 = 0.0f, a30 = 0.0f, a31 = 0.0f;
+    A_PTR x1 = x + (ulong)k;
+    A_PTR x2 = x + (ulong)2u * k;
+    A_PTR x3 = x + (ulong)3u * k;
+    uint kk = 0u;
+#if defined(FAST_BLK_PAIR)
+    if ((k & 1u) == 0u) {
+        global const uint *u0 = (global const uint *)wr0;
+        global const uint *u1 = (global const uint *)wr1;
+        uint ku = k >> 1u;
+        uint p = 0u;
+        for (; p + 128u <= ku; p += 128u) {
+            uint8 v0 = intel_sub_group_block_read8(u0 + p);
+            uint8 v1 = intel_sub_group_block_read8(u1 + p);
+            uint p0[8] = {v0.s0, v0.s1, v0.s2, v0.s3, v0.s4, v0.s5, v0.s6, v0.s7};
+            uint p1[8] = {v1.s0, v1.s1, v1.s2, v1.s3, v1.s4, v1.s5, v1.s6, v1.s7};
+            #pragma unroll
+            for (uint j = 0u; j < 8u; j++) {
+                uint o = (p + j * 16u + lane) << 1u;
+                float2 xv0 = A_LD2(x + o);
+                float2 xv1 = A_LD2(x1 + o);
+                float2 xv2 = A_LD2(x2 + o);
+                float2 xv3 = A_LD2(x3 + o);
+                a00 += DOT_U32_PAIR(p0[j], xv0);
+                a01 += DOT_U32_PAIR(p1[j], xv0);
+                a10 += DOT_U32_PAIR(p0[j], xv1);
+                a11 += DOT_U32_PAIR(p1[j], xv1);
+                a20 += DOT_U32_PAIR(p0[j], xv2);
+                a21 += DOT_U32_PAIR(p1[j], xv2);
+                a30 += DOT_U32_PAIR(p0[j], xv3);
+                a31 += DOT_U32_PAIR(p1[j], xv3);
+            }
         }
+        for (; p + 16u <= ku; p += 16u) {
+            uint w0 = intel_sub_group_block_read(u0 + p);
+            uint w1 = intel_sub_group_block_read(u1 + p);
+            uint o = (p + lane) << 1u;
+            float2 xv0 = A_LD2(x + o);
+            float2 xv1 = A_LD2(x1 + o);
+            float2 xv2 = A_LD2(x2 + o);
+            float2 xv3 = A_LD2(x3 + o);
+            a00 += DOT_U32_PAIR(w0, xv0);
+            a01 += DOT_U32_PAIR(w1, xv0);
+            a10 += DOT_U32_PAIR(w0, xv1);
+            a11 += DOT_U32_PAIR(w1, xv1);
+            a20 += DOT_U32_PAIR(w0, xv2);
+            a21 += DOT_U32_PAIR(w1, xv2);
+            a30 += DOT_U32_PAIR(w0, xv3);
+            a31 += DOT_U32_PAIR(w1, xv3);
+        }
+        kk = p << 1u;
     }
+    for (uint i = kk + lane; i < k; i += 16u) {
+        float w0 = W_SCALAR(wr0[i]);
+        float w1 = W_SCALAR(wr1[i]);
+        float v0 = A_AT(x, i);
+        float v1 = A_AT(x1, i);
+        float v2 = A_AT(x2, i);
+        float v3 = A_AT(x3, i);
+        a00 = fma(w0, v0, a00);
+        a01 = fma(w1, v0, a01);
+        a10 = fma(w0, v1, a10);
+        a11 = fma(w1, v1, a11);
+        a20 = fma(w0, v2, a20);
+        a21 = fma(w1, v2, a21);
+        a30 = fma(w0, v3, a30);
+        a31 = fma(w1, v3, a31);
+    }
+#else
+    uint step = 16u * VEC_ELEMS;
+    for (uint kx = lane * VEC_ELEMS; kx + VEC_ELEMS <= k; kx += step) {
+        W_VEC w0 = W_LOAD(wr0 + kx);
+        W_VEC w1 = W_LOAD(wr1 + kx);
+        a00 += W_DOT(w0, x + kx);
+        a01 += W_DOT(w1, x + kx);
+        a10 += W_DOT(w0, x1 + kx);
+        a11 += W_DOT(w1, x1 + kx);
+        a20 += W_DOT(w0, x2 + kx);
+        a21 += W_DOT(w1, x2 + kx);
+        a30 += W_DOT(w0, x3 + kx);
+        a31 += W_DOT(w1, x3 + kx);
+    }
+    uint tail = (k & ~(VEC_ELEMS - 1u)) + lane;
+    if (tail < k) {
+        float w0 = W_SCALAR(wr0[tail]);
+        float w1 = W_SCALAR(wr1[tail]);
+        float v0 = A_AT(x, tail);
+        float v1 = A_AT(x1, tail);
+        float v2 = A_AT(x2, tail);
+        float v3 = A_AT(x3, tail);
+        a00 = fma(w0, v0, a00);
+        a01 = fma(w1, v0, a01);
+        a10 = fma(w0, v1, a10);
+        a11 = fma(w1, v1, a11);
+        a20 = fma(w0, v2, a20);
+        a21 = fma(w1, v2, a21);
+        a30 = fma(w0, v3, a30);
+        a31 = fma(w1, v3, a31);
+    }
+#endif
+    *r0a = a00;
+    *r0b = a01;
+    *r1a = a10;
+    *r1b = a11;
+    *r2a = a20;
+    *r2b = a21;
+    *r3a = a30;
+    *r3b = a31;
+}
+#endif
+
+GEMV_SIG {
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    uint col0 = (get_group_id(0) * SG_COUNT + sg) * 2u;
+    if (col0 >= n) {
+        return;
+    }
+    uint col1 = col0 + 1u;
+    bool has1 = col1 < n;
+    global const W_ELEM *w = (global const W_ELEM *)w_raw;
+    global const W_ELEM *wr0 = w + (ulong)col0 * k;
+    global const W_ELEM *wr1 = has1 ? (w + (ulong)col1 * k) : wr0;
+#if MAX_M > 1
+#if MAX_M >= 4
+    // Four rows per weight read, scalar tail for remainder.
+    uint r0 = 0u;
+    for (; r0 + 4u <= m; r0 += 4u) {
+        float a00, a01, a10, a11, a20, a21, a30, a31;
+        wide_r2_pair4(x + (ulong)r0 * k, wr0, wr1, k, lane,
+                      &a00, &a01, &a10, &a11, &a20, &a21, &a30, &a31);
+        float2 q0 = (float2)(a00, a01);
+        GEMV_STORE_PAIR(q0, r0)
+        float2 q1 = (float2)(a10, a11);
+        GEMV_STORE_PAIR(q1, r0 + 1u)
+        float2 q2 = (float2)(a20, a21);
+        GEMV_STORE_PAIR(q2, r0 + 2u)
+        float2 q3 = (float2)(a30, a31);
+        GEMV_STORE_PAIR(q3, r0 + 3u)
+    }
+#else
+    uint r0 = 0u;
+#endif
+    for (uint r = r0; r < m; r++) {
+        float2 a = wide_r2_pair(x + (ulong)r * k, wr0, wr1, k, lane);
+        GEMV_STORE_PAIR(a, r)
+    }
+#else
+    float2 a = wide_r2_pair(x, wr0, wr1, k, lane);
+    GEMV_STORE_PAIR(a, 0u)
+#endif
 }
 
 #elif defined(SCHED_SPLIT_K)
@@ -639,57 +354,35 @@ GEMV_SIG {
         return;
     }
     global const W_ELEM *wr = ((global const W_ELEM *)w_raw) + (ulong)col * k;
-    REP(MAX_M)(WM_DECL)
-    uint step = 16u * VEC_ELEMS;
-    for (uint kk = lane * VEC_ELEMS; kk + VEC_ELEMS <= k; kk += step) {
-        W_VEC wv = W_LOAD(wr + kk);
-        REP(MAX_M)(WM_ADD)
+#if MAX_M > 1
+    // Repeat tile for rows above `MAX_M`.
+    for (uint r0 = 0u; r0 < m; r0 += (uint)MAX_M) {
+        uint mt = min((uint)MAX_M, m - r0);
+        A_PTR xb = x + (ulong)r0 * k;
+#else
+    {
+        uint r0 = 0u;
+        uint mt = 1u;
+        A_PTR xb = x;
+#endif
+        REP(MAX_M)(WM_DECL)
+        uint step = 16u * VEC_ELEMS;
+        for (uint kk = lane * VEC_ELEMS; kk + VEC_ELEMS <= k; kk += step) {
+            W_VEC wv = W_LOAD(wr + kk);
+            REP(MAX_M)(WM_ADD)
+        }
+        uint tail = (k & ~(VEC_ELEMS - 1u)) + lane;
+        if (tail < k) {
+            float wf = W_SCALAR(wr[tail]);
+            REP(MAX_M)(WM_TAIL)
+        }
+        REP(MAX_M)(WM_OUT)
     }
-    uint tail = (k & ~(VEC_ELEMS - 1u)) + lane;
-    if (tail < k) {
-        float wf = W_SCALAR(wr[tail]);
-        REP(MAX_M)(WM_TAIL)
-    }
-    REP(MAX_M)(WM_OUT)
 }
 
 #endif
 
 #else
-
-static inline float dot_scaled_range(
-    global const float *x,
-    global const uchar *wr,
-    local uint *sbuf,
-    uint ng,
-    uint sg_off,
-    uint sg_step,
-    uint lane) {
-    float acc = 0.0f;
-#if defined(REG_DOT)
-    (void)sbuf;
-    for (uint g = sg_off * 16u; g < ng; g += sg_step * 16u) {
-        uint rem = min(16u, ng - g);
-        if (lane < rem) {
-            acc += DOT_BLK_R(wr + (ulong)(g + lane) * BLK_BYTES,
-                             x + ((ulong)(g + lane) << 5u));
-        }
-    }
-#else
-    local const uchar *sb_u8 = (local const uchar *)sbuf;
-    for (uint g = sg_off * 16u; g < ng; g += sg_step * 16u) {
-        uint rem = min(16u, ng - g);
-        stage_blocks(wr + (ulong)g * BLK_BYTES, sbuf, rem, BLK_BYTES, SBUF_U32, lane);
-        if (lane < rem) {
-            acc += DOT_BLK_G(sb_u8 + lane * BLK_BYTES, x + ((ulong)(g + lane) << 5u));
-        }
-        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-    }
-#endif
-    return sub_group_reduce_add(acc);
-}
-
-#if defined(SCHED_WIDE_R2)
 
 #if SBUF_U32 == 72u
 #define PREFETCH_ROW(src_p, v_reg, t_reg, lane) \
@@ -711,57 +404,113 @@ static inline float dot_scaled_range(
     sub_group_barrier(CLK_LOCAL_MEM_FENCE);
 #endif
 
-GEMV_SIG {
-    uint sg = get_sub_group_id();
-    uint lane = get_sub_group_local_id();
-    uint col0 = (get_group_id(0) * SG_COUNT + sg) * 4u;
-    if (col0 >= n) {
-        return;
-    }
-    uint ng = k >> 5u;
-    ulong stride = (ulong)ng * BLK_BYTES;
-    global const uchar *wp0 = w_raw + (ulong)col0 * stride;
-    global const uchar *wp1 = w_raw + (ulong)min(col0 + 1u, n - 1u) * stride;
-    global const uchar *wp2 = w_raw + (ulong)min(col0 + 2u, n - 1u) * stride;
-    global const uchar *wp3 = w_raw + (ulong)min(col0 + 3u, n - 1u) * stride;
+static inline float dot_scaled_range(
+    A_PTR x,
+    global const uchar *wr,
+    local uint *sbuf,
+    uint ng,
+    uint sg_off,
+    uint sg_step,
+    uint lane) {
+    float acc = 0.0f;
 #if defined(REG_DOT)
-    float a0 = 0.0f;
-    float a1 = 0.0f;
-    float a2 = 0.0f;
-    float a3 = 0.0f;
-    for (uint g = 0u; g < ng; g += 16u) {
+    (void)sbuf;
+    for (uint g = sg_off * 16u; g < ng; g += sg_step * 16u) {
         uint rem = min(16u, ng - g);
+#if defined(DOT_BLK_R_FULL)
+        if (rem == 16u && ((((ulong)wr) + (ulong)g * BLK_BYTES) & 3ul) == 0ul
+            && (g + 16u) < ng) {
+            // Aligned full group uses coalesced word reads.
+            A_PTR xp = x + ((ulong)(g + lane) << 5u);
+            MX_REGS_LOAD(xp);
+            acc += DOT_BLK_R_FULL(wr + (ulong)(g + lane) * BLK_BYTES,
+                                  lane, x0, x1, x2, x3, x4, x5, x6, x7);
+            continue;
+        }
+#endif
+        if (lane < rem) {
+            acc += DOT_BLK_R(wr + (ulong)(g + lane) * BLK_BYTES,
+                             x + ((ulong)(g + lane) << 5u));
+        }
+    }
+#else
+    local const uchar *sb_u8 = (local const uchar *)sbuf;
+    for (uint g = sg_off * 16u; g < ng; g += sg_step * 16u) {
+        uint rem = min(16u, ng - g);
+        stage_blocks(wr + (ulong)g * BLK_BYTES, sbuf, rem, BLK_BYTES, SBUF_U32, lane);
+        if (lane < rem) {
+            acc += DOT_BLK_G(sb_u8 + lane * BLK_BYTES, x + ((ulong)(g + lane) << 5u));
+        }
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+    }
+#endif
+    return sub_group_reduce_add(acc);
+}
+
+// Four rows summed over one block strip.
+static inline void dot_scaled_rows4(
+    A_PTR x,
+    global const uchar *wp0,
+    global const uchar *wp1,
+    global const uchar *wp2,
+    global const uchar *wp3,
+    local uint *my_sw,
+    uint ng,
+    uint sg_off,
+    uint sg_step,
+    uint lane,
+    float *r0,
+    float *r1,
+    float *r2,
+    float *r3) {
+    ulong stride = (ulong)ng * BLK_BYTES;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    // Check 4-byte alignment on row base and stride.
+    bool aligned = ((((ulong)wp0) & 3ul) == 0ul) && ((stride & 3ul) == 0ul);
+#if defined(REG_DOT)
+    (void)my_sw;
+    for (uint g = sg_off * 16u; g < ng; g += sg_step * 16u) {
+        uint rem = min(16u, ng - g);
+#if defined(DOT_BLK_R_FULL)
+        // Aligned full group stays within buffer bounds.
+        if (rem == 16u && aligned && ((g * BLK_BYTES) & 3u) == 0u && (g + 16u) < ng) {
+            ulong boff = (ulong)(g + lane) * BLK_BYTES;
+            // Share one activation window across four weight rows.
+            A_PTR xp = x + ((ulong)(g + lane) << 5u);
+            MX_REGS_LOAD(xp);
+            a0 += DOT_BLK_R_FULL(wp0 + boff, lane, x0, x1, x2, x3, x4, x5, x6, x7);
+            a1 += DOT_BLK_R_FULL(wp1 + boff, lane, x0, x1, x2, x3, x4, x5, x6, x7);
+            a2 += DOT_BLK_R_FULL(wp2 + boff, lane, x0, x1, x2, x3, x4, x5, x6, x7);
+            a3 += DOT_BLK_R_FULL(wp3 + boff, lane, x0, x1, x2, x3, x4, x5, x6, x7);
+            continue;
+        }
+#endif
         if (lane < rem) {
             ulong boff = (ulong)(g + lane) * BLK_BYTES;
-            global const float *xp = x + ((ulong)(g + lane) << 5u);
+            A_PTR xp = x + ((ulong)(g + lane) << 5u);
             a0 += DOT_BLK_R(wp0 + boff, xp);
             a1 += DOT_BLK_R(wp1 + boff, xp);
             a2 += DOT_BLK_R(wp2 + boff, xp);
             a3 += DOT_BLK_R(wp3 + boff, xp);
         }
     }
-    GEMV_STORE_4(a0, a1, a2, a3)
 #else
-    local uint sw[SG_COUNT * SBUF_U32];
-    local uint *my_sw = sw + sg * SBUF_U32;
     local const uchar *my_u8 = (local const uchar *)my_sw;
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    bool aligned = ((((ulong)w_raw) & 3ul) == 0ul) && ((stride & 3ul) == 0ul);
-    for (uint g = 0u; g < ng; g += 16u) {
+    for (uint g = sg_off * 16u; g < ng; g += sg_step * 16u) {
         uint rem = min(16u, ng - g);
         float4 x0 = (float4)(0.0f), x1 = x0, x2 = x0, x3 = x0;
         float4 x4 = x0, x5 = x0, x6 = x0, x7 = x0;
         if (lane < rem) {
-            global const float *xp = x + ((ulong)(g + lane) << 5u);
-            x0 = vload4(0, xp);       x1 = vload4(0, xp + 4u);
-            x2 = vload4(0, xp + 8u);  x3 = vload4(0, xp + 12u);
-            x4 = vload4(0, xp + 16u); x5 = vload4(0, xp + 20u);
-            x6 = vload4(0, xp + 24u); x7 = vload4(0, xp + 28u);
+            A_PTR xp = x + ((ulong)(g + lane) << 5u);
+            x0 = A_LD4(xp);       x1 = A_LD4(xp + 4u);
+            x2 = A_LD4(xp + 8u);  x3 = A_LD4(xp + 12u);
+            x4 = A_LD4(xp + 16u); x5 = A_LD4(xp + 20u);
+            x6 = A_LD4(xp + 24u); x7 = A_LD4(xp + 28u);
         }
         float4 xs = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
         float sx = -8.0f * ((xs.x + xs.y) + (xs.z + xs.w));
         ulong off = (ulong)g * BLK_BYTES;
-        if (rem == 16u && aligned) {
+        if (rem == 16u && aligned && ((g * BLK_BYTES) & 3u) == 0u) {
 #if SBUF_U32 == 72u
             uint4 pv;
 #else
@@ -799,12 +548,44 @@ GEMV_SIG {
             a0 += ds[0]; a1 += ds[1]; a2 += ds[2]; a3 += ds[3];
         }
     }
-    GEMV_STORE_4(a0, a1, a2, a3)
 #endif
+    *r0 = sub_group_reduce_add(a0);
+    *r1 = sub_group_reduce_add(a1);
+    *r2 = sub_group_reduce_add(a2);
+    *r3 = sub_group_reduce_add(a3);
+}
+
+#if defined(SCHED_WIDE_R2)
+
+GEMV_SIG {
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    uint col0 = (get_group_id(0) * SG_COUNT + sg) * 4u;
+    if (col0 >= n) {
+        return;
+    }
+    uint ng = k >> 5u;
+    ulong stride = (ulong)ng * BLK_BYTES;
+    global const uchar *wp0 = w_raw + (ulong)col0 * stride;
+    global const uchar *wp1 = w_raw + (ulong)min(col0 + 1u, n - 1u) * stride;
+    global const uchar *wp2 = w_raw + (ulong)min(col0 + 2u, n - 1u) * stride;
+    global const uchar *wp3 = w_raw + (ulong)min(col0 + 3u, n - 1u) * stride;
+#if defined(REG_DOT)
+    float a0, a1, a2, a3;
+    dot_scaled_rows4(x, wp0, wp1, wp2, wp3, (local uint *)0, ng, 0u, 1u, lane,
+                     &a0, &a1, &a2, &a3);
+#else
+    local uint sw[SG_COUNT * SBUF_U32];
+    float a0, a1, a2, a3;
+    dot_scaled_rows4(x, wp0, wp1, wp2, wp3, sw + sg * SBUF_U32, ng, 0u, 1u, lane,
+                     &a0, &a1, &a2, &a3);
+#endif
+    GEMV_STORE_4_REDUCED(a0, a1, a2, a3, 0u)
 }
 
 #elif defined(SCHED_SPLIT_K)
 
+// Multi-row Split-K keeps the exact `m == 1` reduction order.
 GEMV_SIG {
     uint sg = get_sub_group_id();
     uint lane = get_sub_group_local_id();
@@ -818,38 +599,213 @@ GEMV_SIG {
     global const uchar *wp1 = w_raw + (ulong)min(col0 + 1u, n - 1u) * stride;
     global const uchar *wp2 = w_raw + (ulong)min(col0 + 2u, n - 1u) * stride;
     global const uchar *wp3 = w_raw + (ulong)min(col0 + 3u, n - 1u) * stride;
-#if defined(REG_DOT)
-    float a0 = dot_scaled_range(x, wp0, (local uint *)0, ng, strip, SPLIT_K, lane);
-    float a1 = dot_scaled_range(x, wp1, (local uint *)0, ng, strip, SPLIT_K, lane);
-    float a2 = dot_scaled_range(x, wp2, (local uint *)0, ng, strip, SPLIT_K, lane);
-    float a3 = dot_scaled_range(x, wp3, (local uint *)0, ng, strip, SPLIT_K, lane);
-#else
+#if !defined(REG_DOT)
     local uint sbuf[SG_COUNT * SBUF_U32];
-    local uint *my_buf = sbuf + sg * SBUF_U32;
-    float a0 = dot_scaled_range(x, wp0, my_buf, ng, strip, SPLIT_K, lane);
-    float a1 = dot_scaled_range(x, wp1, my_buf, ng, strip, SPLIT_K, lane);
-    float a2 = dot_scaled_range(x, wp2, my_buf, ng, strip, SPLIT_K, lane);
-    float a3 = dot_scaled_range(x, wp3, my_buf, ng, strip, SPLIT_K, lane);
 #endif
     local float pbuf[SG_COUNT * 4u];
-    if (lane == 0u && blk * 4u < n) {
-        pbuf[sg * 4u + 0u] = a0;
-        pbuf[sg * 4u + 1u] = a1;
-        pbuf[sg * 4u + 2u] = a2;
-        pbuf[sg * 4u + 3u] = a3;
+#if ROW_CHUNK > 1 && MAX_M > 1 && defined(REG_DOT) && defined(DOT_BLK_R_FULL)
+    // Share one funnel-shifted weight block across `ROW_CHUNK` rows.
+#define MX_CHUNK_WORDS(WP) \
+    ulong boff_ = (ulong)(g + lane) * BLK_BYTES; \
+    global const uchar *bp_ = (WP) + boff_; \
+    uint off_ = (33u * lane + 1u) & 3u; \
+    uint sh_ = off_ * 8u; \
+    global const uint *wp_ = (global const uint *)((ulong)(bp_ + 1u) & ~3ul); \
+    uint w0_, w1_, w2_, w3_, w4_, w5_, w6_, w7_; \
+    if (off_ == 0u) { \
+        w0_ = wp_[0]; \
+        w1_ = wp_[1]; \
+        w2_ = wp_[2]; \
+        w3_ = wp_[3]; \
+        w4_ = wp_[4]; \
+        w5_ = wp_[5]; \
+        w6_ = wp_[6]; \
+        w7_ = wp_[7]; \
+    } else { \
+        w0_ = (wp_[0] >> sh_) | (wp_[1] << (32u - sh_)); \
+        w1_ = (wp_[1] >> sh_) | (wp_[2] << (32u - sh_)); \
+        w2_ = (wp_[2] >> sh_) | (wp_[3] << (32u - sh_)); \
+        w3_ = (wp_[3] >> sh_) | (wp_[4] << (32u - sh_)); \
+        w4_ = (wp_[4] >> sh_) | (wp_[5] << (32u - sh_)); \
+        w5_ = (wp_[5] >> sh_) | (wp_[6] << (32u - sh_)); \
+        w6_ = (wp_[6] >> sh_) | (wp_[7] << (32u - sh_)); \
+        w7_ = (wp_[7] >> sh_) | (wp_[8] << (32u - sh_)); \
+    } \
+    float sc_ = as_float((uint)bp_[0] << 23u);
+#define MX_CHUNK_X(ROW) (x + (ulong)(r0 + (ROW)) * k + ((ulong)(g + lane) << 5u))
+#define MX_CHUNK_ROW(XP, P) \
+    { \
+        float part_ = 0.0f; \
+        part_ = dot4_mxfp8_u32(part_, w0_, A_LD4((XP))); \
+        part_ = dot4_mxfp8_u32(part_, w1_, A_LD4((XP) + 4u)); \
+        part_ = dot4_mxfp8_u32(part_, w2_, A_LD4((XP) + 8u)); \
+        part_ = dot4_mxfp8_u32(part_, w3_, A_LD4((XP) + 12u)); \
+        part_ = dot4_mxfp8_u32(part_, w4_, A_LD4((XP) + 16u)); \
+        part_ = dot4_mxfp8_u32(part_, w5_, A_LD4((XP) + 20u)); \
+        part_ = dot4_mxfp8_u32(part_, w6_, A_LD4((XP) + 24u)); \
+        part_ = dot4_mxfp8_u32(part_, w7_, A_LD4((XP) + 28u)); \
+        float prod_ = sc_ * part_; \
+        (P) += prod_; \
     }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    uint total = nb * 4u;
-    for (uint cl = lane; cl < total; cl += 16u) {
-        uint b2 = cl >> 2u;
-        uint c2 = cl & 3u;
-        float tot = 0.0f;
-        for (uint s = 0u; s < SPLIT_K; s++) {
-            tot += pbuf[(b2 * SPLIT_K + s) * 4u + c2];
+#define MX_CHUNK_GATHER4(WP, P0, P1, P2, P3) \
+    { \
+        ulong boff_ = (ulong)(g + lane) * BLK_BYTES; \
+        global const uchar *bp_ = (WP) + boff_; \
+        (P0) += DOT_BLK_R(bp_, MX_CHUNK_X(0u)); \
+        (P1) += DOT_BLK_R(bp_, MX_CHUNK_X(1u)); \
+        (P2) += DOT_BLK_R(bp_, MX_CHUNK_X(2u)); \
+        (P3) += DOT_BLK_R(bp_, MX_CHUNK_X(3u)); \
+    }
+#define MX_CHUNK_GATHER2(WP, P0, P1) \
+    { \
+        ulong boff_ = (ulong)(g + lane) * BLK_BYTES; \
+        global const uchar *bp_ = (WP) + boff_; \
+        (P0) += DOT_BLK_R(bp_, MX_CHUNK_X(0u)); \
+        (P1) += DOT_BLK_R(bp_, MX_CHUNK_X(1u)); \
+    }
+    // Reduce chunk partials across strips and store per column.
+#define MX_STORE_COL(P0, P1, P2, P3, C) \
+    { \
+        float v0_ = sub_group_reduce_add(P0); \
+        float v1_ = sub_group_reduce_add(P1); \
+        float v2_ = sub_group_reduce_add(P2); \
+        float v3_ = sub_group_reduce_add(P3); \
+        if (lane == 0u && blk * 4u < n) { \
+            pbuf[sg * 4u + 0u] = v0_; \
+            pbuf[sg * 4u + 1u] = v1_; \
+            pbuf[sg * 4u + 2u] = v2_; \
+            pbuf[sg * 4u + 3u] = v3_; \
+        } \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        if (sg == 0u) { \
+            uint total_ = nb * 4u; \
+            for (uint cl_ = lane; cl_ < total_; cl_ += 16u) { \
+                uint b2_ = cl_ >> 2u; \
+                uint r2_ = cl_ & 3u; \
+                float tot_ = 0.0f; \
+                for (uint s_ = 0u; s_ < SPLIT_K; s_++) { \
+                    tot_ += pbuf[(b2_ * SPLIT_K + s_) * 4u + r2_]; \
+                } \
+                uint col_ = (get_group_id(0) * nb + b2_) * 4u + (C); \
+                if (col_ < n) { \
+                    store_epi_1(tot_, other, bias_p, out, r0 + r2_, col_, n, mode); \
+                } \
+            } \
+        } \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+    }
+#define MX_STORE_COL2(P0, P1, C) \
+    { \
+        float v0_ = sub_group_reduce_add(P0); \
+        float v1_ = sub_group_reduce_add(P1); \
+        if (lane == 0u && blk * 4u < n) { \
+            pbuf[sg * 4u + 0u] = v0_; \
+            pbuf[sg * 4u + 1u] = v1_; \
+        } \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        if (sg == 0u) { \
+            uint total_ = nb * 2u; \
+            for (uint cl_ = lane; cl_ < total_; cl_ += 16u) { \
+                uint b2_ = cl_ >> 1u; \
+                uint r2_ = cl_ & 1u; \
+                float tot_ = 0.0f; \
+                for (uint s_ = 0u; s_ < SPLIT_K; s_++) { \
+                    tot_ += pbuf[(b2_ * SPLIT_K + s_) * 4u + r2_]; \
+                } \
+                uint col_ = (get_group_id(0) * nb + b2_) * 4u + (C); \
+                if (col_ < n) { \
+                    store_epi_1(tot_, other, bias_p, out, r0 + r2_, col_, n, mode); \
+                } \
+            } \
+        } \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+    }
+    bool aligned = ((((ulong)wp0) & 3ul) == 0ul) && ((stride & 3ul) == 0ul);
+    uint r0 = 0u;
+#if ROW_CHUNK >= 4
+#define MX_CHUNK_PASS(WP, C) \
+    { \
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f; \
+        for (uint g = strip * 16u; g < ng; g += SPLIT_K * 16u) { \
+            uint rem = min(16u, ng - g); \
+            if (rem == 16u && aligned && ((g * BLK_BYTES) & 3u) == 0u && (g + 16u) < ng) { \
+                MX_CHUNK_WORDS(WP) \
+                MX_CHUNK_ROW(MX_CHUNK_X(0u), a0) \
+                MX_CHUNK_ROW(MX_CHUNK_X(1u), a1) \
+                MX_CHUNK_ROW(MX_CHUNK_X(2u), a2) \
+                MX_CHUNK_ROW(MX_CHUNK_X(3u), a3) \
+            } else if (lane < rem) { \
+                MX_CHUNK_GATHER4(WP, a0, a1, a2, a3) \
+            } \
+        } \
+        MX_STORE_COL(a0, a1, a2, a3, C) \
+    }
+    for (; r0 + 4u <= m; r0 += 4u) {
+        MX_CHUNK_PASS(wp0, 0u)
+        MX_CHUNK_PASS(wp1, 1u)
+        MX_CHUNK_PASS(wp2, 2u)
+        MX_CHUNK_PASS(wp3, 3u)
+    }
+#else
+#define MX_CHUNK_PASS(WP, C) \
+    { \
+        float a0 = 0.0f, a1 = 0.0f; \
+        for (uint g = strip * 16u; g < ng; g += SPLIT_K * 16u) { \
+            uint rem = min(16u, ng - g); \
+            if (rem == 16u && aligned && ((g * BLK_BYTES) & 3u) == 0u && (g + 16u) < ng) { \
+                MX_CHUNK_WORDS(WP) \
+                MX_CHUNK_ROW(MX_CHUNK_X(0u), a0) \
+                MX_CHUNK_ROW(MX_CHUNK_X(1u), a1) \
+            } else if (lane < rem) { \
+                MX_CHUNK_GATHER2(WP, a0, a1) \
+            } \
+        } \
+        MX_STORE_COL2(a0, a1, C) \
+    }
+    for (; r0 + 2u <= m; r0 += 2u) {
+        MX_CHUNK_PASS(wp0, 0u)
+        MX_CHUNK_PASS(wp1, 1u)
+        MX_CHUNK_PASS(wp2, 2u)
+        MX_CHUNK_PASS(wp3, 3u)
+    }
+#endif
+    for (uint r = r0; r < m; r++) {
+#else
+    for (uint r = 0u; r < m; r++) {
+#endif
+        float a0, a1, a2, a3;
+#if defined(REG_DOT)
+        dot_scaled_rows4(x + (ulong)r * k, wp0, wp1, wp2, wp3, (local uint *)0, ng,
+                         strip, SPLIT_K, lane, &a0, &a1, &a2, &a3);
+#else
+        dot_scaled_rows4(x + (ulong)r * k, wp0, wp1, wp2, wp3, sbuf + sg * SBUF_U32, ng,
+                         strip, SPLIT_K, lane, &a0, &a1, &a2, &a3);
+#endif
+        if (lane == 0u && blk * 4u < n) {
+            pbuf[sg * 4u + 0u] = a0;
+            pbuf[sg * 4u + 1u] = a1;
+            pbuf[sg * 4u + 2u] = a2;
+            pbuf[sg * 4u + 3u] = a3;
         }
-        uint col = (get_group_id(0) * nb + b2) * 4u + c2;
-        if (col < n) {
-            store_epi_1(tot, other, bias_p, out, 0u, col, n, mode);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        // Sub-group 0 combines strip partials and stores.
+        if (sg == 0u) {
+            uint total = nb * 4u;
+            for (uint cl = lane; cl < total; cl += 16u) {
+                uint b2 = cl >> 2u;
+                uint c2 = cl & 3u;
+                float tot = 0.0f;
+                for (uint s = 0u; s < SPLIT_K; s++) {
+                    tot += pbuf[(b2 * SPLIT_K + s) * 4u + c2];
+                }
+                uint col = (get_group_id(0) * nb + b2) * 4u + c2;
+                if (col < n) {
+                    store_epi_1(tot, other, bias_p, out, r, col, n, mode);
+                }
+            }
+        }
+        if (r + 1u < m) {
+            barrier(CLK_LOCAL_MEM_FENCE);
         }
     }
 }
@@ -865,32 +821,46 @@ GEMV_SIG {
     }
     uint ng = k >> 5u;
     global const uchar *wr = w_raw + (ulong)col * ng * BLK_BYTES;
-    REP(MAX_M)(SM_DECL)
-#if defined(REG_DOT)
-    for (uint g = 0u; g < ng; g += 16u) {
-        uint rem = min(16u, ng - g);
-        if (lane < rem) {
-            global const uchar *bp = wr + (ulong)(g + lane) * BLK_BYTES;
-            ulong k_off = (ulong)(g + lane) << 5u;
-            REP(MAX_M)(SM_ADD)
-        }
-    }
-#else
+#if !defined(REG_DOT)
     local uint sbuf[SG_COUNT * SBUF_U32];
-    local uint *my_buf = sbuf + sg * SBUF_U32;
-    local const uchar *sb_u8 = (local const uchar *)my_buf;
-    for (uint g = 0u; g < ng; g += 16u) {
-        uint rem = min(16u, ng - g);
-        stage_blocks(wr + (ulong)g * BLK_BYTES, my_buf, rem, BLK_BYTES, SBUF_U32, lane);
-        if (lane < rem) {
-            local const uchar *bp = sb_u8 + lane * BLK_BYTES;
-            ulong k_off = (ulong)(g + lane) << 5u;
-            REP(MAX_M)(SM_ADD)
-        }
-        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-    }
 #endif
-    REP(MAX_M)(SM_OUT)
+#if MAX_M > 1
+    // Repeat 16-row tile for rows above `MAX_M`.
+    for (uint r0 = 0u; r0 < m; r0 += (uint)MAX_M) {
+        uint mt = min((uint)MAX_M, m - r0);
+        A_PTR xb = x + (ulong)r0 * k;
+#else
+    {
+        uint r0 = 0u;
+        uint mt = 1u;
+        A_PTR xb = x;
+#endif
+        REP(MAX_M)(SM_DECL)
+#if defined(REG_DOT)
+        for (uint g = 0u; g < ng; g += 16u) {
+            uint rem = min(16u, ng - g);
+            if (lane < rem) {
+                global const uchar *bp = wr + (ulong)(g + lane) * BLK_BYTES;
+                ulong k_off = (ulong)(g + lane) << 5u;
+                REP(MAX_M)(SM_ADD)
+            }
+        }
+#else
+        local uint *my_buf = sbuf + sg * SBUF_U32;
+        local const uchar *sb_u8 = (local const uchar *)my_buf;
+        for (uint g = 0u; g < ng; g += 16u) {
+            uint rem = min(16u, ng - g);
+            stage_blocks(wr + (ulong)g * BLK_BYTES, my_buf, rem, BLK_BYTES, SBUF_U32, lane);
+            if (lane < rem) {
+                local const uchar *bp = sb_u8 + lane * BLK_BYTES;
+                ulong k_off = (ulong)(g + lane) << 5u;
+                REP(MAX_M)(SM_ADD)
+            }
+            sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+        }
+#endif
+        REP(MAX_M)(SM_OUT)
+    }
 }
 
 #endif
@@ -900,7 +870,7 @@ GEMV_SIG {
 #if defined(SCHED_COOP)
 
 GEMV_SIG {
-    local float sm[SG_COUNT];
+    local float sm[SG_COUNT * MAX_M];
     uint col = get_group_id(0);
     if (col >= n) {
         return;
@@ -909,28 +879,51 @@ GEMV_SIG {
     uint lane = get_sub_group_local_id();
 #if UNSCALED_FORM
     global const W_ELEM *wr = ((global const W_ELEM *)w_raw) + (ulong)col * k;
-    float v = dot_unscaled_range(x, wr, k, sg, SG_COUNT, lane);
 #else
     uint ng = k >> 5u;
     global const uchar *wr = w_raw + (ulong)col * ng * BLK_BYTES;
-#if defined(REG_DOT)
-    float v = dot_scaled_range(x, wr, (local uint *)0, ng, sg, SG_COUNT, lane);
+#endif
+    // One partial per sub-group and row matches decode order.
+#if UNSCALED_FORM
+#define COOP_DOT(r) dot_unscaled_range(xb + (ulong)(r) * k, wr, k, sg, SG_COUNT, lane)
+#elif defined(REG_DOT)
+#define COOP_DOT(r) dot_scaled_range(xb + (ulong)(r) * k, wr, (local uint *)0, ng, sg, SG_COUNT, lane)
 #else
     local uint sbuf[SG_COUNT * SBUF_U32];
-    float v = dot_scaled_range(x, wr, sbuf + sg * SBUF_U32, ng, sg, SG_COUNT, lane);
+#define COOP_DOT(r) \
+    dot_scaled_range(xb + (ulong)(r) * k, wr, sbuf + sg * SBUF_U32, ng, sg, SG_COUNT, lane)
 #endif
-#endif
-    if (lane == 0u) {
-        sm[sg] = v;
+#define COOP_ROW(r) \
+    if ((uint)(r) < mt) { \
+        float v = COOP_DOT(r); \
+        if (lane == 0u) { sm[sg * MAX_M + (r)] = v; } \
     }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (sg == 0u && lane == 0u) {
-        float tot = 0.0f;
-        #pragma unroll
-        for (uint i = 0u; i < SG_COUNT; i++) {
-            tot += sm[i];
+#if MAX_M > 1
+    for (uint r0 = 0u; r0 < m; r0 += (uint)MAX_M) {
+        uint mt = min((uint)MAX_M, m - r0);
+        A_PTR xb = x + (ulong)r0 * k;
+#else
+    {
+        uint r0 = 0u;
+        uint mt = 1u;
+        A_PTR xb = x;
+#endif
+        REP(MAX_M)(COOP_ROW)
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (sg == 0u && lane == 0u) {
+            for (uint r = 0u; r < mt; r++) {
+                float tot = 0.0f;
+                #pragma unroll
+                for (uint i = 0u; i < SG_COUNT; i++) {
+                    tot += sm[i * MAX_M + r];
+                }
+                store_epi_1(tot, other, bias_p, out, r0 + r, col, n, mode);
+            }
         }
-        store_epi_1(tot, other, bias_p, out, 0u, col, n, mode);
+        // Barrier protects `sm` before the next tile overwrites it.
+        if (r0 + (uint)MAX_M < m) {
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
     }
 }
 

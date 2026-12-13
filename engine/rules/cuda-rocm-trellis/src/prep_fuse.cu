@@ -15,7 +15,11 @@ constexpr u32 DTR_TILE = 512u;
 #endif
 #define DTR_THREADS 256
 #ifndef DTR_PREP_BLK
+#if defined(DTR_MX8) && DTR_MX8
+#define DTR_PREP_BLK 6
+#else
 #define DTR_PREP_BLK 4
+#endif
 #endif
 #if defined(TESSERA_HIP) && defined(DTR_PREP_WAVES)
 #define DTR_PREP_BOUNDS __launch_bounds__(DTR_THREADS) __attribute__((amdgpu_waves_per_eu(DTR_PREP_WAVES, 16)))
@@ -51,7 +55,11 @@ static __device__ __forceinline__ void pf_write_v4(float* out, const u32* src, u
 #else
     uint4* dst =
         reinterpret_cast<uint4*>(reinterpret_cast<u32*>(out) + slot_off + blk_off + ti * DTR_TILE);
+#if defined(DTR_PREP_STREAM) && DTR_PREP_STREAM
+    trellis::store_cs_v4(dst + idx, reinterpret_cast<const uint4*>(src)[idx]);
+#else
     dst[idx] = reinterpret_cast<const uint4*>(src)[idx];
+#endif
 #endif
 }
 
@@ -108,7 +116,8 @@ extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_fused(
             mean = pf_warp_sum(s) / float(k);
         }
         float sq = 0.0f;
-        for (u32 c0 = 0u; c0 < nblk; c0++) {
+        for (u32 ci = 0u; ci < nblk; ci++) {
+            u32 c0 = center ? (nblk - 1u - ci) : ci;
             float v[4];
             trellis::load_x4(xr + (c0 << 7u), v);
             v[0] -= mean;
@@ -119,12 +128,14 @@ extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_fused(
         }
         inv = rsqrtf(pf_warp_sum(sq) / float(k) + eps);
     }
-    __shared__ alignas(16) u32 sm[2][DTR_TILE];
+    __shared__ alignas(16) u32 sm[4][DTR_TILE];
     u32 rt = blockIdx.y >> 3u, ti = blockIdx.y & 7u, buf = 0u;
     u64 slot_stride = u64((m + 63u) >> 6u) * nblk * DTR_STRIDE;
     constexpr u32 NV4 = DTR_TILE >> 2u;
     u32 c_start = do_norm ? 0u : blockIdx.x, c_end = do_norm ? nblk : (blockIdx.x + 1u);
-    for (u32 c0 = c_start; c0 < c_end; c0++) {
+    bool rev = do_norm && !center;
+    for (u32 ci = 0u; ci < c_end - c_start; ci++) {
+        u32 c0 = rev ? (c_end - 1u - ci) : (c_start + ci);
         u32 col = (c0 << 7u) + (lane << 2u);
         float vn[4] = {};
         if (valid) {
@@ -170,12 +181,13 @@ extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_fused(
                     trellis::wht128(t1, trellis::INV_SQRT128);
                 }
             }
-            pf_store_frag(sm[0], j, lane, valid, t0);
-            pf_store_frag(sm[1], j, lane, valid, t1);
+            u32 base = buf << 1u;
+            pf_store_frag(sm[base], j, lane, valid, t0);
+            pf_store_frag(sm[base + 1u], j, lane, valid, t1);
             prim::block_sync();
             u32 s = tid >> 7u, idx = tid & 127u;
-            if (idx < NV4) pf_write_v4(out, sm[s], u64(s) * slot_stride, blk_off, ti, idx);
-            if (c0 + 1u < c_end) prim::block_sync();
+            if (idx < NV4) pf_write_v4(out, sm[base + s], u64(s) * slot_stride, blk_off, ti, idx);
+            buf ^= 1u;
             continue;
         }
         for (u32 s = 0u; s < count; s++) {

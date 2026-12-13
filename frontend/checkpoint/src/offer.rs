@@ -72,6 +72,10 @@ pub trait Offer: Send + Sync {
     fn mixed_widths(&self, _name: &str) -> Option<Vec<u32>> {
         None
     }
+    /// True if `name` decodes quantized bytes to float.
+    fn is_decoded_float(&self, _name: &str) -> bool {
+        false
+    }
     /// Slice `name` widened to f32.
     fn floats(&self, name: &str) -> Result<Vec<f32>, Error>;
     /// Rows `first..first + count` of `name`, widened to f32.
@@ -207,6 +211,9 @@ impl Offer for OfferOverlay {
     }
     fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
         self.pick(name).mixed_widths(name)
+    }
+    fn is_decoded_float(&self, name: &str) -> bool {
+        self.pick(name).is_decoded_float(name)
     }
     fn floats(&self, name: &str) -> Result<Vec<f32>, Error> {
         self.pick(name).floats(name)

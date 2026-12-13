@@ -383,6 +383,36 @@
     "want": {"decline": "cuda_hc_post_norm_inject"}
   },
   {
+    "name": "norm_bf16_hc4_h2048_r8",
+    "graph": {"hc_post": {"hc": 4, "hidden": 2048, "bf16": true, "swap_add": false, "swap_mul": false, "gated": false, "norm": true, "export_mul": false, "export_rms": false, "max_rows": 18446744073709551615}},
+    "sizes": {"Rows": 8},
+    "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16]}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 1.0},
+    "spread": [],
+    "want": {"pick": {"kernel": "cuda_hc_post_norm", "entry": "cuda_hc_post_norm_mixed"}},
+    "tol": {"abs": 0.03, "peak": 0.0}
+  },
+  {
+    "name": "norm_bf16_out16_hc4_h2048_r8",
+    "graph": {"hc_post": {"hc": 4, "hidden": 2048, "bf16": true, "swap_add": false, "swap_mul": false, "gated": false, "norm": true, "export_mul": false, "export_rms": false, "max_rows": 18446744073709551615}},
+    "sizes": {"Rows": 8},
+    "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16]}},
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 1.0},
+    "spread": [],
+    "want": {"pick": {"kernel": "cuda_hc_post_norm", "entry": "cuda_hc_post_norm_bf16"}},
+    "tol": {"abs": 0.03, "peak": 0.0}
+  },
+  {
     "name": "norm_f32_hc4_h13_r8",
     "reason": "hidden 13 is not a multiple of 8: the strided loop, not the vector path",
     "graph": {"hc_post": {"hc": 4, "hidden": 13, "bf16": false, "swap_add": false, "swap_mul": false, "gated": false, "norm": true, "export_mul": false, "export_rms": false, "max_rows": 18446744073709551615}},
@@ -414,6 +444,22 @@
     "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
+    "name": "norm_gated_bf16_out16_hc4_h2048_r8",
+    "reason": "hidden 2048 hits the 256-thread gated non-inject norm bf16 path",
+    "graph": {"hc_post": {"hc": 4, "hidden": 2048, "bf16": true, "swap_add": false, "swap_mul": false, "gated": true, "norm": true, "export_mul": false, "export_rms": false, "max_rows": 18446744073709551615}},
+    "sizes": {"Rows": 8},
+    "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16]}},
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 1.0},
+    "spread": [],
+    "want": {"pick": {"kernel": "cuda_hc_post_norm", "entry": "cuda_hc_post_norm_gated_bf16"}},
+    "tol": {"abs": 0.03, "peak": 0.0}
+  },
+  {
     "name": "norm_gated_bf16_out16_hc4_h2560_r8",
     "graph": {"hc_post": {"hc": 4, "hidden": 2560, "bf16": true, "swap_add": false, "swap_mul": false, "gated": true, "norm": true, "export_mul": false, "export_rms": false, "max_rows": 18446744073709551615}},
     "sizes": {"Rows": 8},
@@ -442,6 +488,22 @@
     "spread": [],
     "want": {"pick": {"kernel": "cuda_hc_post_norm", "entry": "cuda_hc_post_norm_gated_mixed"}},
     "tol": {"abs": 0.0001, "peak": 0.0}
+  },
+  {
+    "name": "norm_gated_f32_out16_hc4_h2048_r4",
+    "reason": "hidden 2048 hits the 256-thread gated non-inject norm mixed-flags path",
+    "graph": {"hc_post": {"hc": 4, "hidden": 2048, "bf16": false, "swap_add": false, "swap_mul": false, "gated": true, "norm": true, "export_mul": false, "export_rms": false, "max_rows": 18446744073709551615}},
+    "sizes": {"Rows": 4},
+    "platform": {"mock": {"backend": "cuda", "arch": "sm_121", "name": "NVIDIA GB10", "units": 48, "bandwidth": 273000000000.0, "bf16_tile": [16, 8, 16]}},
+    "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 1.0},
+    "spread": [],
+    "want": {"pick": {"kernel": "cuda_hc_post_norm", "entry": "cuda_hc_post_norm_gated_mixed"}},
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "norm_gated_f32_out16_hc4_h2560_r4",

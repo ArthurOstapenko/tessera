@@ -210,13 +210,8 @@ fn render(
     let images = reorder_images(images, &order).map_err(|e| bad(e, "messages"))?;
     *parser = parser.take().map(|p| p.with_tools(&tools));
     let off = think == Some(false) && *choice == ToolChoice::Auto;
-    let budget = skip_thinking(
-        model,
-        (off, !tools.is_empty() && !guided_format),
-        &mut prompt,
-        asked,
-    )
-    .filter(|_| !guided_format);
+    let off = (off, !tools.is_empty() && !guided_format);
+    let budget = skip_thinking(model, off, &mut prompt, asked).filter(|_| !guided_format);
     Ok((prompt, images, budget))
 }
 
@@ -253,10 +248,16 @@ pub(crate) fn thinking_budget<'de, D: serde::Deserializer<'de>>(
 
 /// A JSON answer, or the refusal.
 fn reply(slot: &Slot, f: impl FnOnce(&Model) -> Result<Value, Refusal>) -> Response {
-    match with_model(slot, f) {
-        Ok(v) => Response::json(200, &v),
-        Err(refused) => refused.into(),
-    }
+    with_model(slot, f).map_or_else(Into::into, |v| Response::json(200, &v))
+}
+
+/// A 200 answer of `bytes`.
+pub(crate) fn full(content_type: &'static str, bytes: Vec<u8>) -> Response {
+    let body = Body::Full {
+        content_type,
+        bytes,
+    };
+    Response { status: 200, body }
 }
 
 /// Paths that answer `health`.
@@ -354,6 +355,13 @@ fn card(m: &Model, turns: Option<&Turns>) -> Value {
             out["vad"] = "silero_vad".into();
         }
     }
+    if let Some(d) = m.detect.as_deref() {
+        let info = d.info();
+        out["detect"] = true.into();
+        out["image_size"] = info.image_size.into();
+        out["detect_task"] = info.task.into();
+        out["classes"] = info.classes.into();
+    }
     if let Some(seat) = turns.and_then(|t| t.status(&m.info.name)) {
         out["resident"] = seat.resident.into();
         out["bytes"] = seat.bytes.into();
@@ -408,15 +416,8 @@ fn tokenize(slot: &Slot, body: &[u8]) -> Response {
         let tokens = match wire::parse(m, body)? {
             Tokenize::Prompt { prompt, .. } => m.tokens.encode(&prompt),
             Tokenize::Chat { messages, .. } => {
-                let text = render(
-                    m,
-                    messages,
-                    (true, false),
-                    &ToolChoice::Auto,
-                    None,
-                    &mut None,
-                )?
-                .0;
+                let auto = &ToolChoice::Auto;
+                let text = render(m, messages, (true, false), auto, None, &mut None)?.0;
                 m.tokens.encode_chat(&text)
             }
         };
@@ -461,7 +462,7 @@ struct EmbedBody<'a> {
 }
 
 fn embeddings(slot: &Slot, body: &[u8]) -> Response {
-    let built = with_model(slot, |m| {
+    with_model(slot, |m| {
         let embed = m
             .embed
             .as_ref()
@@ -504,18 +505,9 @@ fn embeddings(slot: &Slot, body: &[u8]) -> Response {
         };
         let bytes = serde_json::to_vec(&reply)
             .map_err(|err| refuse(500, format!("encode embeddings: {err}"), None))?;
-        Ok(Response {
-            status: 200,
-            body: Body::Full {
-                content_type: "application/json",
-                bytes,
-            },
-        })
-    });
-    match built {
-        Ok(resp) => resp,
-        Err(refused) => refused.into(),
-    }
+        Ok(full("application/json", bytes))
+    })
+    .unwrap_or_else(Into::into)
 }
 
 tessera_engine::metric_registry!(pub(crate) API = "api");
@@ -632,24 +624,32 @@ pub(crate) fn take_meta(
     }
 }
 
-/// Feeds one token's text to `stream` and updates reasoning count.
-pub(crate) fn feed_stream(
-    stream: &mut tessera_chat::ResponseStream<'_>,
-    token: Option<usize>,
-    text: &str,
-    done: bool,
-    events: &mut Vec<tessera_chat::ResponseEvent>,
-    reasoning: &mut usize,
-) {
-    if let Some(id) = token
-        && (!done || !text.is_empty())
-    {
-        stream.push_for(id, text, events);
+/// Parsed events, and the reasoning tokens so far.
+#[derive(Default)]
+pub(crate) struct Fed {
+    pub(crate) events: Vec<tessera_chat::ResponseEvent>,
+    pub(crate) reasoning: usize,
+}
+
+impl Fed {
+    /// Feeds one token's text to `stream` and updates reasoning count.
+    pub(crate) fn feed(
+        &mut self,
+        stream: &mut tessera_chat::ResponseStream<'_>,
+        token: Option<usize>,
+        text: &str,
+        done: bool,
+    ) {
+        if let Some(id) = token
+            && (!done || !text.is_empty())
+        {
+            stream.push_for(id, text, &mut self.events);
+        }
+        if done {
+            stream.finish(&mut self.events);
+        }
+        self.reasoning = stream.reasoning_tokens();
     }
-    if done {
-        stream.finish(events);
-    }
-    *reasoning = stream.reasoning_tokens();
 }
 
 /// Answers one request.

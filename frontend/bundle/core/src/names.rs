@@ -625,3 +625,21 @@ pub fn pins(graph: &Graph, forms: &[&'static dyn Load], layers: u64) -> Pins {
     }
     pins
 }
+
+/// Graph weights decoded from quantized checkpoint slices.
+pub fn decoded_float(graph: &Graph, offer: &dyn Offer, rules: &[&[Rule]]) -> Vec<bool> {
+    let slices = offer.slices();
+    let Ok(claims) = resolve_offer(graph, offer, &slices, rules) else {
+        return Vec::new();
+    };
+    claims
+        .iter()
+        .map(|c| {
+            if c.parts.is_empty() {
+                offer.is_decoded_float(&c.name)
+            } else {
+                c.parts.iter().all(|p| offer.is_decoded_float(p))
+            }
+        })
+        .collect()
+}

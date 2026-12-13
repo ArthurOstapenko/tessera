@@ -145,6 +145,7 @@ fn kindling(spec: &str, cache: Option<&Path>) -> Result<Recipe, Stop> {
     let specs = crate::size::specs(&tessera_frontend_settings::read());
     let machine = Machine {
         backend: &specs.backend,
+        arch: &specs.arch,
         version: release(),
         bytes: crate::size::room(&specs),
     };
@@ -292,12 +293,22 @@ pub(crate) fn unwrap_profile(origin: &Origin) -> (&Origin, Option<&str>) {
     }
 }
 
-/// Counts ranks given by `--peers`.
+/// Counts ranks given by `--peers`, `--ranks`, or mentat env.
 pub(crate) fn peers_count(flags: &[String]) -> Option<u32> {
-    let idx = flags.iter().position(|f| f == "--peers")?;
-    let val = flags.get(idx + 1)?;
-    let n = val.split(',').filter(|s| !s.trim().is_empty()).count();
-    (n > 0).then_some(n as u32)
+    if let Some(idx) = flags.iter().position(|f| f == "--peers")
+        && let Some(val) = flags.get(idx + 1)
+    {
+        let n = val.split(',').filter(|s| !s.trim().is_empty()).count();
+        return (n > 0).then_some(n as u32);
+    }
+    if let Some(idx) = flags.iter().position(|f| f == "--ranks")
+        && let Some(val) = flags.get(idx + 1)
+    {
+        return val.parse::<u32>().ok().filter(|&n| n > 0);
+    }
+    let env = tessera_frontend_settings::mentat();
+    let active = env.addr.is_some() || flags.iter().any(|f| f == "--mentat");
+    active.then(|| env.ranks.filter(|&n| n > 0)).flatten()
 }
 
 /// Opens the raw recipe and explicit `--profile` name.
@@ -402,6 +413,24 @@ impl Source {
         Err(Stop::Failed(none))
     }
 
+    /// Check local recipes before fetching full weights.
+    pub(crate) fn serve_options(mut self, flags: &[String]) -> Result<Options, Stop> {
+        if matches!(unwrap_profile(&self.origin).0, Origin::Recipe(_))
+            && let Some(recipe) = &self.recipe
+            && (recipe.weights.hf.is_some() || !recipe.profile.is_empty())
+        {
+            let end = flags
+                .iter()
+                .position(|f| f == "--also")
+                .unwrap_or(flags.len());
+            let flags = &flags[..end];
+            self.files = Files::Headers;
+            crate::size::preflight(self.one(flags)?)?;
+            self.files = Files::Whole;
+        }
+        self.options(flags)
+    }
+
     /// Serve options. Each `--also` starts one more model.
     pub fn options(&self, rest: &[String]) -> Result<Options, Stop> {
         let Some(at) = rest.iter().position(|flag| flag == "--also") else {
@@ -477,6 +506,7 @@ impl Source {
             let (cache, token) = (self.cache.as_deref(), self.token.as_deref());
             options.name = Some(r.name.clone());
             options.lower = r.lower.clone();
+            options.draft_lower = r.draft.as_ref().and_then(|d| d.lower.clone());
             options.lower_kept = r.kept();
             options.names = r.names();
             options.config = tessera_bundle::Overrides::new(r.overrides());

@@ -107,11 +107,7 @@ fn cred_load(r: &TrellisRedEpi, _: usize) -> Option<Load> {
 }
 
 fn cred_launches(r: &TrellisRedEpi, step: &Step) -> Vec<Launch> {
-    let shape = Shape::Grid {
-        across: r.n / BLOCK,
-        down: r.m.div_ceil(8),
-        threads: THREADS,
-    };
+    let shape = Shape::grid((r.n / BLOCK, r.m.div_ceil(8)), THREADS);
     let svh = if r.turned { step.read(1) } else { step.read(0) };
     let (other, bias) = epi_args(
         step,
@@ -120,19 +116,10 @@ fn cred_launches(r: &TrellisRedEpi, step: &Step) -> Vec<Launch> {
         true,
         rot_out(r.mode),
     );
-    let args = vec![
-        step.read(0),
-        svh,
-        other,
-        bias,
-        step.out(),
-        Arg::count(r.m),
-        Arg::count(r.n),
-        Arg::count(r.ks),
-        Arg::count(usize::from(r.turned)),
-        Arg::value(&r.mode),
-    ];
-    vec![Launch { args, shape }]
+    let mut args = vec![step.read(0), svh, other, bias, step.out()];
+    args.extend([r.m, r.n, r.ks, usize::from(r.turned)].map(Arg::count));
+    args.push(Arg::value(&r.mode));
+    crate::one_launch(args, shape)
 }
 
 /// Rotates and quantizes dense inputs once per 64x128 block.
@@ -215,19 +202,9 @@ fn prep_load(p: &TrellisPrep, _: usize) -> Option<Load> {
 }
 
 fn prep_launches(p: &TrellisPrep, step: &Step) -> Vec<Launch> {
-    let shape = Shape::Grid {
-        across: p.k / BLOCK,
-        down: p.m.div_ceil(64),
-        threads: THREADS,
-    };
+    let shape = Shape::grid((p.k / BLOCK, p.m.div_ceil(64)), THREADS);
     let suh = if p.turned { step.read(1) } else { step.read(0) };
-    let args = vec![
-        step.read(0),
-        suh,
-        step.out(),
-        Arg::count(p.m),
-        Arg::count(p.k),
-        Arg::count(usize::from(p.turned)),
-    ];
-    vec![Launch { args, shape }]
+    let mut args = vec![step.read(0), suh, step.out()];
+    args.extend([p.m, p.k, usize::from(p.turned)].map(Arg::count));
+    crate::one_launch(args, shape)
 }

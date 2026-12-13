@@ -13,6 +13,26 @@
 #define WIRE_FP8 3u
 #define STATUS_TIMEOUT 4u
 
+// Xe LSC uncached peer accesses and multi-GPU/system fences.
+#define P2P_LSC_UC_UC 1
+#define P2P_LSC_SCOPE_GPU 3
+#define P2P_LSC_SCOPE_GPUS 4
+#define P2P_LSC_EVICT 1
+#define P2P_LSC_INVALIDATE 2
+
+uint  __builtin_IB_lsc_load_global_uint(__global const uint* base, int immElemOff, int cacheOpt);
+uint2 __builtin_IB_lsc_load_global_uint2(__global const uint* base, int immElemOff, int cacheOpt);
+uint4 __builtin_IB_lsc_load_global_uint4(__global const uint* base, int immElemOff, int cacheOpt);
+uint  __builtin_IB_lsc_load_global_ushort_to_uint(__global const ushort* base, int immElemOff, int cacheOpt);
+
+void __builtin_IB_lsc_store_global_uint(__global uint* base, int immElemOff, uint val, int cacheOpt);
+void __builtin_IB_lsc_store_global_uint2(__global uint* base, int immElemOff, uint2 val, int cacheOpt);
+void __builtin_IB_lsc_store_global_uint4(__global uint* base, int immElemOff, uint4 val, int cacheOpt);
+void __builtin_IB_lsc_store_global_ushort_from_uint(__global ushort* base, int immElemOff, uint val, int cacheOpt);
+
+void __builtin_IB_lsc_fence_global_untyped(int scope, int flushOp);
+void __builtin_IB_system_memfence(char flushTyped);
+
 typedef struct {
     uint4 q;
     ushort s;
@@ -29,17 +49,15 @@ static inline bool is_leader_block(void) { return get_group_id(0) == 0u; }
 static inline bool is_leader_thread(void) { return get_local_id(0) == 0u; }
 
 static inline void fence_rel(bool sys) {
-    atomic_work_item_fence(
-        CLK_GLOBAL_MEM_FENCE,
-        memory_order_release,
-        sys ? memory_scope_all_svm_devices : memory_scope_device);
+    if (sys) {
+        __builtin_IB_system_memfence(0);
+    } else {
+        __builtin_IB_lsc_fence_global_untyped(P2P_LSC_SCOPE_GPU, P2P_LSC_EVICT);
+    }
 }
 
 static inline void fence_acq(void) {
-    atomic_work_item_fence(
-        CLK_GLOBAL_MEM_FENCE,
-        memory_order_acquire,
-        memory_scope_all_svm_devices);
+    __builtin_IB_lsc_fence_global_untyped(P2P_LSC_SCOPE_GPUS, P2P_LSC_INVALIDATE);
 }
 
 static inline ulong load_acq_sys(__global const ulong* p) {
@@ -75,14 +93,38 @@ static inline void cas_fault(__global uint* fault, uint code) {
         memory_scope_device);
 }
 
-static inline float load_fresh_f32(__global const float* p) { return *p; }
-static inline float4 load_fresh_f4(__global const float* p) { return *((__global const float4*)p); }
-static inline ushort load_fresh_u16(__global const ushort* p) { return *p; }
-static inline uint4 load_u4_at(ulong addr, uint idx) { return ((__global const uint4*)addr)[idx]; }
-static inline ushort load_u16_at(ulong addr, uint idx) { return ((__global const ushort*)addr)[idx]; }
-static inline void store_u2_at(ulong addr, uint j, uint2 v) { ((__global uint2*)addr)[j] = v; }
-static inline void store_u4_at(ulong addr, uint idx, uint4 v) { ((__global uint4*)addr)[idx] = v; }
-static inline void store_u16_at(ulong addr, uint idx, ushort v) { ((__global ushort*)addr)[idx] = v; }
+static inline float load_fresh_f32(__global const float* p) {
+    return as_float(__builtin_IB_lsc_load_global_uint((__global const uint*)p, 0, P2P_LSC_UC_UC));
+}
+static inline float4 load_fresh_f4(__global const float* p) {
+    return as_float4(__builtin_IB_lsc_load_global_uint4((__global const uint*)p, 0, P2P_LSC_UC_UC));
+}
+static inline ushort load_fresh_u16(__global const ushort* p) {
+    return (ushort)__builtin_IB_lsc_load_global_ushort_to_uint(p, 0, P2P_LSC_UC_UC);
+}
+static inline uint4 load_u4_at(ulong addr, uint idx) {
+    return __builtin_IB_lsc_load_global_uint4(
+        ((__global const uint*)addr) + (idx << 2), 0, P2P_LSC_UC_UC);
+}
+static inline ushort load_u16_at(ulong addr, uint idx) {
+    return (ushort)__builtin_IB_lsc_load_global_ushort_to_uint(
+        ((__global const ushort*)addr) + idx, 0, P2P_LSC_UC_UC);
+}
+static inline void store_fresh_f32(__global float* p, float v) {
+    __builtin_IB_lsc_store_global_uint((__global uint*)p, 0, as_uint(v), P2P_LSC_UC_UC);
+}
+static inline void store_u2_at(ulong addr, uint j, uint2 v) {
+    __builtin_IB_lsc_store_global_uint2(
+        ((__global uint*)addr) + (j << 1), 0, v, P2P_LSC_UC_UC);
+}
+static inline void store_u4_at(ulong addr, uint idx, uint4 v) {
+    __builtin_IB_lsc_store_global_uint4(
+        ((__global uint*)addr) + (idx << 2), 0, v, P2P_LSC_UC_UC);
+}
+static inline void store_u16_at(ulong addr, uint idx, ushort v) {
+    __builtin_IB_lsc_store_global_ushort_from_uint(
+        ((__global ushort*)addr) + idx, 0, (uint)v, P2P_LSC_UC_UC);
+}
 
 static inline uint to_bf16_one(float x) {
     uint b = as_uint(x);
@@ -151,7 +193,8 @@ static inline float from_bf16_u16(ushort h) { return as_float((uint)h << 16); }
 static inline ushort to_bf16_u16(float x) { return (ushort)to_bf16_one(x); }
 static inline float from_fp16_u16(ushort h) { return from_fp16(h); }
 static inline uint2 load_fresh_u2_at(ulong addr, uint j) {
-    return ((__global const uint2*)addr)[j];
+    return __builtin_IB_lsc_load_global_uint2(
+        ((__global const uint*)addr) + (j << 1), 0, P2P_LSC_UC_UC);
 }
 
 static inline uint2 pack_fp16x4(float4 v) {
@@ -328,21 +371,21 @@ static inline void store_blk4(
 }
 
 static inline float4 load_peer4(ulong slot_ptr, uint j, const uint wire) {
-    if (wire == WIRE_BF16) return unpack_bf16x4(((__global const uint2*)slot_ptr)[j]);
-    if (wire == WIRE_FP16) return unpack_fp16x4(((__global const uint2*)slot_ptr)[j]);
-    return ((__global const float4*)slot_ptr)[j];
+    if (wire == WIRE_BF16) return unpack_bf16x4(load_fresh_u2_at(slot_ptr, j));
+    if (wire == WIRE_FP16) return unpack_fp16x4(load_fresh_u2_at(slot_ptr, j));
+    return as_float4(load_u4_at(slot_ptr, j));
 }
 
 static inline void store_peer4(ulong slot_ptr, uint j, float4 v, const uint wire) {
     if (wire == WIRE_BF16) {
-        ((__global uint2*)slot_ptr)[j] = pack_bf16x4(v);
+        store_u2_at(slot_ptr, j, pack_bf16x4(v));
         return;
     }
     if (wire == WIRE_FP16) {
-        ((__global uint2*)slot_ptr)[j] = pack_fp16x4(v);
+        store_u2_at(slot_ptr, j, pack_fp16x4(v));
         return;
     }
-    ((__global float4*)slot_ptr)[j] = v;
+    store_u4_at(slot_ptr, j, as_uint4(v));
 }
 
 // Upper bound on the delay inserted between two peer-flag polls.
@@ -403,6 +446,8 @@ static inline bool spin_ge(
 static inline bool last_cta(__global uint* cnt, __local int* is_last, bool sys) {
     fence_rel(sys);
     work_group_barrier(CLK_GLOBAL_MEM_FENCE);
+    // Skip the block counter for a single CTA.
+    if (get_num_groups(0) == 1u) return true;
     if (get_local_id(0) == 0u) {
         uint prev = atomic_fetch_add_explicit(
             (__global atomic_uint*)cnt, 1u, memory_order_acq_rel, memory_scope_device);

@@ -88,7 +88,9 @@ template <bool ALL_CODES = true>
 TESSERA_FN float epilogue(float v, const mma::o_t* other, u64 off,
                                                     u32 col, u32 mode, const u8* bias_p = nullptr) {
     u32 code = ALL_CODES ? epi::code(mode) : mode;
-    if (!ALL_CODES && code >= EPI_GELU_TANH && code <= EPI_BIAS_ADD) return v;
+    if (!ALL_CODES && ((code >= EPI_GELU_TANH && code <= EPI_BIAS_ADD) || code == EPI_BIAS_SILU)) {
+        return v;
+    }
     if (code == EPI_BIAS_ADD) v = v + load_b1(bias_p, col, epi::bias_bf16(mode));
     float o = 0.0f;
     if (epi::per_out(code)) o = mma::load_o(other, off);
@@ -183,6 +185,46 @@ TESSERA_FN void swizzle(u32 nb, u32 mb, u32 ob_in, u32 by_in, u32& bx,
     u32 first_n = gid * sw, width = min(sw, nb - first_n);
     by = rem / width;
     bx = first_n + (rem - by * width);
+}
+
+TESSERA_FN float warp_sum(float v) {
+#pragma unroll
+    for (u32 off = 16u; off > 0u; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    return v;
+}
+
+TESSERA_FN uint4 ld_nc4(const void* p) {
+    u32 d[4];
+    mma::ld_nc_v4(static_cast<const u8*>(p), d);
+    return make_uint4(d[0], d[1], d[2], d[3]);
+}
+
+TESSERA_FN uint2 ld_nc2(const void* p) {
+    uint2 v;
+    asm("ld.global.nc.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+    return v;
+}
+
+TESSERA_FN uint4 ld_evict4(const void* p, u64 pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 v;
+    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p), "l"(pol));
+    return v;
+#else
+    (void)pol;
+    return ld_nc4(p);
+#endif
+}
+
+TESSERA_FN u32 unaligned_u32(const u32* s, u32 byte_off) {
+    u32 w = byte_off >> 2;
+    u32 sh = (byte_off & 3u) << 3;
+    if (sh == 0u) return s[w];
+    u32 out;
+    asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(out) : "r"(s[w]), "r"(s[w + 1u]), "r"(sh));
+    return out;
 }
 
 template <u32 KS> TESSERA_FN u32 swiz(u32 r, u32 c) {
@@ -290,6 +332,9 @@ TESSERA_FN void drain_out(
 #if defined(Y_BF16)
                 u32 lo = mma::f32x2_to_bf16x2(vals[0], vals[1]), hi = mma::f32x2_to_bf16x2(vals[2], vals[3]);
                 asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(out + off), "r"(lo), "r"(hi));
+#elif defined(Y_F16)
+                u32 lo = mma::f32x2_to_f16x2(vals[0], vals[1]), hi = mma::f32x2_to_f16x2(vals[2], vals[3]);
+                asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(out + off), "r"(lo), "r"(hi));
 #else
                 asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};" :: "l"(out + off), "f"(vals[0]), "f"(vals[1]), "f"(vals[2]), "f"(vals[3]));
 #endif
@@ -337,15 +382,19 @@ TESSERA_FN void mx8_tile(
     float acc[MH][2][4][4] = {};
     auto issue = [&](u32 st, u32 si) {
         mx8_stage<128u, 256u>(sm.k.raw[st], w, n0, n, row_bytes, si, steps, tid);
-#if defined(X_BF16)
+#if defined(X_BF16) || defined(X_F16)
         for (u32 h = 0u; h < MH; h++) {
             u32 r = tr + (h << 6u);
+#if defined(X_F16)
+            cp16(&sm.k.sx[st][r][tsw], x + u64(r0 + r) * k + (si << 5u) + (tc << 3u), r0 + r < m);
+#else
             cp16_bf16(&sm.k.sx[st][r][tsw], x + u64(r0 + r) * k + (si << 5u) + (tc << 3u), r0 + r < m);
+#endif
         }
 #endif
         cp_commit();
     };
-#if !defined(X_BF16)
+#if !defined(X_BF16) && !defined(X_F16)
     float4 xv[MH][2];
     auto x_load = [&](u32 si) {
         for (u32 h = 0u; h < MH; h++) {
@@ -370,7 +419,7 @@ TESSERA_FN void mx8_tile(
     for (u32 pr = 0u; pr + 1u < S; pr++) {
         if (s0 + pr < s1) {
             issue(pr, s0 + pr);
-#if !defined(X_BF16)
+#if !defined(X_BF16) && !defined(X_F16)
             x_load(s0 + pr); x_store(pr);
 #endif
         } else {
@@ -387,13 +436,13 @@ TESSERA_FN void mx8_tile(
         mx8_widen(sm.k.raw[st][cr], sm.k.sw[cr], cr, s, ch);
         prim::block_sync();
         if (hn) issue(ns, nxt); else cp_commit();
-#if !defined(X_BF16)
+#if !defined(X_BF16) && !defined(X_F16)
         x_load(nxt);
 #endif
 #pragma unroll
         for (u32 h = 0u; h < MH; h++)
             mma_stage<2u, 2u, 16u>(sm.k.sx[st], sm.k.sw, m_base + (h << 5u), n_base, lane, acc[h]);
-#if !defined(X_BF16)
+#if !defined(X_BF16) && !defined(X_F16)
         if (hn) x_store(ns);
 #endif
         st = (st + 1u == S) ? 0u : (st + 1u); ns = (ns + 1u == S) ? 0u : (ns + 1u);

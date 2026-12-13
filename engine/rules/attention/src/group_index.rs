@@ -50,7 +50,11 @@ fn pool_groups<const RAGGED: bool>(
         let mut fire = !RAGGED;
         let mut g = if RAGGED { 0u32 } else { idx % max_groups };
         let mut dst = idx as u64 * dim as u64;
-        if RAGGED && slots[r as u64] == idx {
+        // Only the last of repeated rows writes.
+        let dup = r + 1u32 < rows
+            && slots[(r + 1u32) as u64] == idx
+            && positions[(r + 1u32) as u64] == positions[r as u64];
+        if RAGGED && slots[r as u64] == idx && !dup {
             let p = positions[r as u64];
             let sub = p % ratio;
             let rbase = raw_slot + (sub * 2 * dim) as u64;

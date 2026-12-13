@@ -1,16 +1,16 @@
 //! Unit tests for `SplitQkvOffer` virtual slicing and bounds checks.
 
-use super::{SplitQkvOffer, parse_config, ple_table, prefix_of, rules_for, split_ngram_parts};
+use super::{SplitQkvOffer, parse_config, prefix_of, rules_for};
 use tessera_bundle_core::Overrides;
 use tessera_bundle_core::arch::mlp_shared_layers;
 use tessera_bundle_core::arch::{Ask, spot};
 use tessera_bundle_core::testing::{St, slice};
 use tessera_checkpoint::{Error as CpError, Offer, Slice, Stored};
+use tessera_engine::block;
 use tessera_engine::form::BF16_FORM;
-use tessera_engine::qwen4_exp::{Config, Ple};
+use tessera_engine::qwen4_exp::Config;
 use tessera_engine::qwen35::Mixing::{Full, Linear};
 use tessera_engine::storage::Form;
-use tessera_engine::{PleRowFormat, block};
 
 const FUSED: &str = "model.language_model.layers.0.linear_attn.in_proj_qkv.weight";
 const Q: &str = "model.language_model.layers.0.linear_attn.in_proj_q.weight";
@@ -27,6 +27,9 @@ struct StubOffer {
 impl Offer for StubOffer {
     fn slices(&self) -> Vec<Slice> {
         self.slices.clone()
+    }
+    fn is_decoded_float(&self, name: &str) -> bool {
+        name == FUSED
     }
     fn floats(&self, name: &str) -> Result<Vec<f32>, CpError> {
         assert_eq!(name, FUSED);
@@ -66,6 +69,7 @@ fn nvfp4_fallback_slices() {
     assert_eq!(packed.len(), 40);
     let exp = block::NVFP4.unpack_all(&packed);
     let off = stub_offer(&block::NVFP4, vals, packed, None);
+    assert!(off.is_decoded_float(Q) && off.is_decoded_float(K) && !off.is_decoded_float("other"));
     let (qb, kb, vb) = (
         off.packed(Q).unwrap(),
         off.packed(K).unwrap(),
@@ -145,120 +149,6 @@ fn multimodal_config_and_vision() {
         ("qwen35", 48, 248_056)
     );
     assert!(tessera_bundle_core::family::has_vision(&dir, vl_json, None, &ov).unwrap());
-}
-
-#[test]
-fn sharded_ple_tables() {
-    let ple_cfg = Ple {
-        layers: vec![1],
-        dim: 8,
-        window: 4,
-        dilation: 3,
-        heads: 2,
-        seed: 42,
-        ngram_vocab_size_base: 7,
-    };
-    let base = "model.language_model.layers.1.ple.ple_embedding";
-    let bases = [base, "model.layers.1.ple.ple_embedding"];
-    for (json, want) in [
-        (r#"{"text_config":{"split_ngram_parts":3}}"#, Some(3)),
-        (r#"{"split_ngram_parts":2}"#, Some(2)),
-        (r#"{}"#, None),
-    ] {
-        assert_eq!(split_ngram_parts(json).unwrap(), want);
-    }
-    assert!(split_ngram_parts(r#"{"split_ngram_parts":0}"#).is_err());
-
-    let dir = tessera_testkit::Scratch::new("qwen4-ple");
-    let (pa, pb) = (dir.join("a.safetensors"), dir.join("b.safetensors"));
-    let s = |i| format!("{base}.ngram_embedding.shard_{i}.weight");
-    let (s0, s1, s2) = (s(0), s(1), s(2));
-
-    // Out-of-order multi-file BF16 shards sort numerically and check split_ngram_parts.
-    St::default().zeros(&s2, "BF16", &[3, 4]).write(&pa);
-    St::default()
-        .zeros(&s1, "BF16", &[2, 4])
-        .zeros(&s0, "BF16", &[4, 4])
-        .write(&pb);
-    let mut opened = None;
-    let (sh, fmt, dim) = ple_table(&dir, &mut opened, 1, &ple_cfg, bases, Some(3)).unwrap();
-    assert_eq!((fmt, dim, sh.len()), (PleRowFormat::Bf16, 4, 3));
-    assert_eq!((sh[0].rows, sh[1].rows, sh[2].rows), (4, 2, 3));
-    assert_eq!((&sh[0].path, &sh[1].path, &sh[2].path), (&pb, &pb, &pa));
-    assert!(ple_table(&dir, &mut opened, 1, &ple_cfg, bases, Some(4)).is_err());
-    let _ = std::fs::remove_file(&pb);
-
-    // FP8 parent scale sets uniform PleRowFormat::Fp8 across shards.
-    let psc = format!("{base}.ngram_embedding.weight_scale");
-    St::default()
-        .zeros(&s1, "F8_E4M3", &[2, 4])
-        .zeros(&s0, "F8_E4M3", &[3, 4])
-        .f32(&psc, &[1], &[0.5])
-        .write(&pa);
-    let (sh, fmt, _) = ple_table(&dir, &mut None, 1, &ple_cfg, bases, Some(2)).unwrap();
-    assert_eq!(
-        (fmt, sh[0].fp8_scale, sh[1].fp8_scale),
-        (PleRowFormat::Fp8(0.5), None, None)
-    );
-
-    // FP8 falls back to per-shard scales when parent is absent.
-    let sc0 = format!("{base}.ngram_embedding.shard_0.weight_scale");
-    let sc1 = format!("{base}.ngram_embedding.shard_1.weight_scale_inv");
-    St::default()
-        .zeros(&s0, "F8_E4M3", &[2, 4])
-        .zeros(&s1, "F8_E4M3", &[2, 4])
-        .f32(&sc0, &[1], &[0.25])
-        .f32(&sc1, &[], &[0.75])
-        .write(&pa);
-    let (sh, fmt, _) = ple_table(&dir, &mut None, 1, &ple_cfg, bases, Some(2)).unwrap();
-    assert_eq!(
-        (fmt, sh[0].fp8_scale, sh[1].fp8_scale),
-        (PleRowFormat::Fp8(0.25), Some(0.25), Some(0.75))
-    );
-
-    // Non-contiguous shard indices fail loudly.
-    St::default()
-        .zeros(&s0, "BF16", &[2, 4])
-        .zeros(&s2, "BF16", &[2, 4])
-        .write(&pa);
-    assert!(ple_table(&dir, &mut None, 1, &ple_cfg, bases, None).is_err());
-
-    // Host exlr8 binary PLE dispatch and metadata validation.
-    use PleRowFormat::{Bf16, Fp8, Fp8RowScale as F8r, Nf4RowScale as Nf4};
-    let p = dir.join("ple");
-    std::fs::create_dir_all(&p).unwrap();
-    let b = p.join("exlr8-ple-L001.bin");
-    let m = p.join("exlr8-ple-L001.json");
-    let run = |n, js: &str| {
-        std::fs::write(&b, vec![0u8; n]).unwrap();
-        let _ = match js {
-            "" => std::fs::remove_file(&m),
-            t => std::fs::write(&m, t),
-        };
-        ple_table(&dir, &mut None, 1, &ple_cfg, bases, None)
-    };
-    let ok = |n, js, wf, wr| {
-        let (sh, fmt, dim) = run(n, js).unwrap();
-        assert_eq!((fmt, dim, sh[0].rows), (wf, 4, wr));
-    };
-    let pad = r#"{"dim":4,"dtype":"nf4_row","row_bytes":6}"#;
-    ok(16, "", Bf16, 2);
-    ok(16, r#"{"dim":4}"#, Bf16, 2);
-    ok(12, r#"{"dim":4,"dtype":"nf4_row"}"#, Nf4 { stride: 4 }, 3);
-    ok(12, pad, Nf4 { stride: 6 }, 2);
-    ok(12, r#"{"dim":4,"dtype":"fp8","scale":0.25}"#, Fp8(0.25), 3);
-    ok(12, r#"{"dim":4,"dtype":"fp8_row"}"#, F8r { stride: 6 }, 2);
-    for (n, js) in [
-        (12, r#"{"dim":4,"dtype":"bogus"}"#),
-        (12, r#"{"dim":3,"dtype":"nf4_row"}"#),
-        (12, r#"{"dim":4,"dtype":"nf4_row","row_bytes":3}"#),
-        (12, r#"{"dim":4,"dtype":"fp8"}"#),
-        (12, r#"{"dim":4,"dtype":"fp8","scale":0.0}"#),
-        (12, r#"{"dim":4,"dtype":"bf16","row_bytes":10}"#),
-        (5, r#"{"dim":4,"dtype":"nf4_row"}"#),
-    ] {
-        assert!(run(n, js).is_err(), "{js}");
-    }
 }
 
 #[test]

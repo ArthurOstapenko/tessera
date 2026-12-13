@@ -9,15 +9,21 @@ use tessera_lower::{
 };
 
 const KERNEL_DELTA: &str = include_str!("fast_delta.cu");
-const LOCAL: &[(&str, &str)] = &[];
+const LOCAL: &[(&str, &str)] = &[("fast_delta_prep.cuh", include_str!("fast_delta_prep.cuh"))];
 const CHUNK_WORDS: usize = 8836;
 
 tessera_registry::knob_table! {
     kernel "fast_delta_rows";
     wy_min_rows = 64, knob 32..=512;
+    scalar_wy = 0, knob 0..=1;
+    scalar_wy = 1, chip "sm_120";
     wy_min_blocks, knob 1..=4, unset;
-    rec_min_blocks, knob 1..=3, unset;
+    rec_min_blocks, knob 1..=4, unset;
+    rec_v_tile = 32, knob 16..=32;
+    rec_v_tile = 16, rows 1024..=u64::MAX, chip "sm_120";
     v_split, knob 1..=16, dynamic;
+    small_v_split = 8, knob 1..=16;
+    small_v_split = 4, chip "sm_121";
     dec_min_blocks, knob 1..=8, unset;
 }
 
@@ -73,9 +79,9 @@ impl DecCfg {
     }
 }
 
-fn default_v_split(d: &sites::Delta) -> usize {
+fn default_v_split(d: &sites::Delta, small: usize) -> usize {
     let want = match d.seqs.saturating_mul(d.heads) {
-        0..=32 => 8,
+        0..=32 => small,
         33..=64 => 4,
         _ => 2,
     };
@@ -282,7 +288,7 @@ fn delta_launches(k: &FastDeltaRows, step: &Step) -> Vec<Launch> {
     order = Order::PerConfig,
     accepts = prep_accepts,
     emits = prep_emits,
-    needs = delta_needs(33024, 128),
+    needs = delta_needs(32768, 128),
     source = wy_source("tessera_fast_delta_prep", self.wy_min_blocks),
     launches = prep_launches,
     load = prep_load,
@@ -336,6 +342,13 @@ fn prep_launches(k: &FastDeltaPrep, step: &Step) -> Vec<Launch> {
     }]
 }
 
+fn rec_defs(v_tile: usize, bound: Option<(&'static str, usize)>) -> Vec<(&'static str, usize)> {
+    bound
+        .into_iter()
+        .chain((v_tile == 16).then_some(("FAST_DELTA_REC_V", 16)))
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "fast_delta_rec",
@@ -345,17 +358,18 @@ fn prep_launches(k: &FastDeltaPrep, step: &Step) -> Vec<Launch> {
     order = Order::PerConfig,
     accepts = rec_accepts,
     emits = rec_emits,
-    needs = Needs { fp16_tile: true, ..needs(Backend::Cuda, 33280, 128) },
-    source = delta_source("tessera_fast_delta_rec", self.bound),
+    needs = Needs { fp16_tile: true, ..needs(Backend::Cuda, if self.v_tile == 16 { 24256 } else { 32128 }, 128) },
+    source = delta_source("tessera_fast_delta_rec", rec_defs(self.v_tile, self.bound)),
     launches = rec_launches,
     load = rec_load,
-    load_key = rec_load_key(self.site.seqs, &self.site, self.keeping, self.bf16_mask, self.bound),
+    load_key = rec_load_key(self.site.seqs, &self.site, self.keeping, self.bf16_mask, (self.v_tile, self.bound)),
     pdl,
 )]
 struct FastDeltaRec {
     site: sites::Delta,
     keeping: Keeping,
     bf16_mask: u32,
+    v_tile: usize,
     bound: Option<(&'static str, usize)>,
 }
 
@@ -374,7 +388,7 @@ fn rec_load(k: &FastDeltaRec, _: usize) -> Option<Load> {
     let active = d.seqs.min(d.rows.most().max(1));
     let state_bytes = (active * d.heads * d.key_width * d.width * 4) as f64;
     Some(Load {
-        threads: d.seqs * d.heads * d.width.div_ceil(32).max(1) * 128,
+        threads: d.seqs * d.heads * d.width.div_ceil(k.v_tile).max(1) * 128,
         group: 128,
         trips: n_chunks,
         reads: vec![state_bytes + scratch_bytes],
@@ -389,7 +403,7 @@ fn rec_launches(k: &FastDeltaRec, step: &Step) -> Vec<Launch> {
     vec![Launch {
         args: rec_args(d, k.keeping, step, Some(step.read(8)), 7, k.bf16_mask),
         shape: Shape::Grid {
-            across: d.width.div_ceil(32).max(1),
+            across: d.width.div_ceil(k.v_tile).max(1),
             down: (d.seqs * d.heads).max(1),
             threads: 128,
         },
@@ -398,11 +412,16 @@ fn rec_launches(k: &FastDeltaRec, step: &Step) -> Vec<Launch> {
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let site: sites::Delta = tree.site(at)?;
-    if !site.vector_decay {
-        return None;
-    }
     let (idx, [slots, positions]) = site.state?;
     if site.key_width == 0 || site.key_width > 128 || site.width == 0 || site.width > 128 {
+        return None;
+    }
+    let tune = Tune::at(&tree.knobs, plan_target(tree, site.rows.most()));
+    let keeping = tree.keeping();
+    let want_wy = site.rows.most() >= tune.wy_min_rows()
+        && matches!(keeping, Keeping::Stores)
+        && tree.compute_at(at) == Compute::Bf16;
+    if !site.vector_decay && !(want_wy && tune.scalar_wy() != 0) {
         return None;
     }
     let mut bf16_mask = 0u32;
@@ -414,14 +433,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if plain_bf16(writable(tree.node(at).form))? {
         bf16_mask |= 1u32 << 5;
     }
-    let tune = Tune::at(&tree.knobs, plan_target(tree, site.rows.most()));
     let mut reads: Vec<Read> = site.reads.into_iter().map(Read::Node).collect();
     reads.extend([Read::Node(slots), Read::Node(positions)]);
-    let keeping = tree.keeping();
-    if site.rows.most() >= tune.wy_min_rows()
-        && matches!(keeping, Keeping::Stores)
-        && tree.compute_at(at) == Compute::Bf16
-    {
+    if want_wy {
         let wy_min_blocks = tune.wy_min_blocks();
         let rec_bound = tune
             .rec_min_blocks()
@@ -436,16 +450,18 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         };
         let d0 = Draft::new(prep, reads.clone(), scratch);
         reads.extend([Read::Draft(0), Read::Kept(idx)]);
+        let v_tile = if tune.rec_v_tile() <= 16 { 16 } else { 32 };
         let rec = FastDeltaRec {
             site,
             keeping,
             bf16_mask,
+            v_tile,
             bound: rec_bound,
         };
         return Some(vec![d0, Draft::new(rec, reads, site.out())]);
     }
     reads.push(Read::Kept(idx));
-    let v_split = tune.v_split(|| default_v_split(&site));
+    let v_split = tune.v_split(|| default_v_split(&site, tune.small_v_split()));
     let cfg = DecCfg::from_site(&site, v_split, tune.dec_min_blocks());
     let kernel = FastDeltaRows {
         site,

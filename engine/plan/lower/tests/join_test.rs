@@ -25,49 +25,41 @@ fn render_metal(left: usize, right: usize, rows: usize) -> String {
 
 #[test]
 fn offsets_widen() {
-    // 32,769 rows x 131,072 cols exceeds u32::MAX output elements.
-    let wide = render_metal(65_536, 65_536, 32_769);
-    assert!(
-        wide.contains("(u64)gid * (u64)4"),
-        "expected widened gid * 4:\n{wide}"
-    );
-    assert!(
-        wide.contains("(u64)row * (u64)left"),
-        "expected widened row * left:\n{wide}"
-    );
-    assert!(
-        wide.contains("(u64)row * (u64)right"),
-        "expected widened row * right:\n{wide}"
-    );
-    assert!(
-        !wide.contains("(u64)(gid * 4)") && !wide.contains("(row * left)"),
-        "found u32-wrapping offset:\n{wide}"
-    );
-
-    let scalar = render_metal(65_535, 65_535, 32_768);
-    assert!(
-        scalar.contains("(u64)left + (u64)right"),
-        "expected widened scalar width:\n{scalar}"
-    );
-    assert!(
-        scalar.contains("row * (u64)left") && scalar.contains("row * (u64)right"),
-        "expected widened scalar row offsets:\n{scalar}"
-    );
-    assert!(
-        !scalar.contains("(row * left)") && !scalar.contains("(row * right)"),
-        "found u32-wrapping scalar offset:\n{scalar}"
-    );
-
-    // left + right == 2^32 wraps u32 if summed before / 4.
-    let huge = render_metal(2_147_483_648, 2_147_483_648, 1);
-    assert!(
-        huge.contains("left4 + (right / 4)"),
-        "expected pre-divided width4:\n{huge}"
-    );
-    assert!(
-        !huge.contains("(left + right)"),
-        "found u32-wrapping row width:\n{huge}"
-    );
+    // Cases 1 and 3 overflow u32 offsets or widths.
+    let cases: [([usize; 3], &[&str], &[&str]); 3] = [
+        (
+            [65_536, 65_536, 32_769],
+            &[
+                "(u64)gid * (u64)4",
+                "(u64)row * (u64)left",
+                "(u64)row * (u64)right",
+            ],
+            &["(u64)(gid * 4)", "(row * left)"],
+        ),
+        (
+            [65_535, 65_535, 32_768],
+            &[
+                "(u64)left + (u64)right",
+                "row * (u64)left",
+                "row * (u64)right",
+            ],
+            &["(row * left)", "(row * right)"],
+        ),
+        (
+            [2_147_483_648, 2_147_483_648, 1],
+            &["left4 + (right / 4)"],
+            &["(left + right)"],
+        ),
+    ];
+    for ([left, right, rows], has, lacks) in cases {
+        let text = render_metal(left, right, rows);
+        for want in has {
+            assert!(text.contains(want), "expected {want}:\n{text}");
+        }
+        for bad in lacks {
+            assert!(!text.contains(bad), "found u32 wrap {bad}:\n{text}");
+        }
+    }
 }
 
 #[test]

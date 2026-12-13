@@ -298,3 +298,16 @@ fn runner_exlr8_trellis_steps() {
     assert!(!frames.is_empty() && frames.len() <= 2);
     assert_eq!(frames[0].len(), 4);
 }
+
+#[test]
+fn runner_sizing_proj() {
+    let cfg = Config::small();
+    assert!(cfg.code_predictor.needs_proj());
+    let offer = synthetic_offer(&cfg);
+    let guard = tessera_engine::sizer::sizing();
+    let _runner =
+        Qwen3TtsRunner::from_parts(cfg, tiny_tokenizer(), &offer, 2, 32, &Settings::default())
+            .unwrap();
+    let sized = guard.sized();
+    assert!(sized.weights > 0 && sized.largest > 0);
+}

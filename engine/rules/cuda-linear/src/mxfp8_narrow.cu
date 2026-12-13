@@ -165,6 +165,60 @@ TESSERA_FN void multi_run(const mma::x_t* x, const u8* w, mma::y_t* out, u32 row
 }
 }  // namespace mn
 using namespace tessera;
+namespace mn {
+TESSERA_FN float narrow_row_dot(u32* sm_u32, const mma::x_t* x, const u8* w, u32 row, u32 k, u32 warp, u32 lane) {
+    u32 chunks = k >> 10u;
+    RowPtr rp(w, sm_u32, row, k);
+    u64 pol = (MN_LOAD == 2u) ? lu_evict_pol() : 0ull;
+    float acc = 0.0f;
+    for (u32 ch = warp; ch < chunks; ch += MN_WARPS) {
+        if (ch >= MN_WARPS) __syncwarp();
+        rp.load_chunk(sm_u32, ch, lane, pol);
+        __syncwarp();
+        acc = dot_g<8u, MN_UNROLL>(acc, rp, x, ch << 10u, lane);
+    }
+#if !defined(MN_K1024)
+    if ((k & 512u) != 0u && warp == (chunks % MN_WARPS)) {
+        __syncwarp();
+        load_tail512(sm_u32, rp.w0_a + u64(chunks) * 1056ull, rp.align16, lane, pol);
+        __syncwarp();
+        acc = dot_g<4u>(acc, rp, x, chunks << 10u, lane);
+    }
+    if ((k & 256u) != 0u && warp == ((chunks + ((k >> 9u) & 1u)) % MN_WARPS)) {
+        __syncwarp();
+        load_tail256(sm_u32, rp.w0_a + u64(chunks) * 1056ull + ((k & 512u) ? 528ull : 0ull), rp.align16, lane, pol);
+        __syncwarp();
+        acc = dot_g<2u>(acc, rp, x, (chunks << 10u) + (k & 512u), lane);
+    }
+#endif
+    return lu_warp_sum(acc);
+}
+TESSERA_FN float bf16_row_dot(const mma::x_t* x, const u16* w, u32 row, u32 k, u32 warp, u32 lane) {
+    u32 steps = k >> 8u;
+    const u16* wr = w + u64(row) * u64(k);
+    float acc = 0.0f;
+    for (u32 st = warp; st < steps; st += MN_WARPS) {
+        u32 idx = (st << 8u) + (lane << 3u);
+        uint4 h = *reinterpret_cast<const uint4*>(wr + idx);
+        float4 x0 = mma::load_x4(x + idx);
+        float4 x1 = mma::load_x4(x + idx + 4u);
+        acc = fmaf(__uint_as_float(h.x << 16u), x0.x,
+              fmaf(__uint_as_float(h.x & 0xFFFF0000u), x0.y,
+              fmaf(__uint_as_float(h.y << 16u), x0.z,
+              fmaf(__uint_as_float(h.y & 0xFFFF0000u), x0.w, acc))));
+        acc = fmaf(__uint_as_float(h.z << 16u), x1.x,
+              fmaf(__uint_as_float(h.z & 0xFFFF0000u), x1.y,
+              fmaf(__uint_as_float(h.w << 16u), x1.z,
+              fmaf(__uint_as_float(h.w & 0xFFFF0000u), x1.w, acc))));
+    }
+    return lu_warp_sum(acc);
+}
+template <bool BF16>
+TESSERA_FN void store_elem(void* p, u32 idx, float v) {
+    if constexpr (BF16) reinterpret_cast<u16*>(p)[idx] = mma::f32_to_bf16(v);
+    else reinterpret_cast<float*>(p)[idx] = v;
+}
+}  // namespace mn
 extern "C" __global__ __launch_bounds__(MN_WARPS * 32u, MN_BLK) void tessera_mxfp8_narrow(
     const mma::x_t* x, const u8* w, mma::y_t* out, u32 n, u32 k
 #if MN_EPI != 0
@@ -173,28 +227,10 @@ extern "C" __global__ __launch_bounds__(MN_WARPS * 32u, MN_BLK) void tessera_mxf
 ) {
     TESSERA_PDL(); __shared__ __align__(16) u32 sm_buf[MN_WARPS][268];
     __shared__ float part[MN_WARPS];
-    u32 row = blockIdx.x, warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u, chunks = k >> 10u;
+    u32 row = blockIdx.x, warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     if (row >= n) return;
-    u32* sm_u32 = sm_buf[warp]; mn::RowPtr rp(w, sm_u32, row, k); u64 pol = (MN_LOAD == 2u) ? lu_evict_pol() : 0ull; float acc = 0.0f;
-    for (u32 ch = warp; ch < chunks; ch += MN_WARPS) {
-        if (ch >= MN_WARPS) __syncwarp();
-        rp.load_chunk(sm_u32, ch, lane, pol); __syncwarp(); acc = mn::dot_g<8u, MN_UNROLL>(acc, rp, x, ch << 10u, lane);
-    }
-#if !defined(MN_K1024)
-    if ((k & 512u) != 0u && warp == (chunks % MN_WARPS)) {
-        __syncwarp();
-        mn::load_tail512(sm_u32, rp.w0_a + u64(chunks) * 1056ull, rp.align16, lane, pol);
-        __syncwarp();
-        acc = mn::dot_g<4u>(acc, rp, x, chunks << 10u, lane);
-    }
-    if ((k & 256u) != 0u && warp == ((chunks + ((k >> 9u) & 1u)) % MN_WARPS)) {
-        __syncwarp();
-        mn::load_tail256(sm_u32, rp.w0_a + u64(chunks) * 1056ull + ((k & 512u) ? 528ull : 0ull), rp.align16, lane, pol);
-        __syncwarp();
-        acc = mn::dot_g<2u>(acc, rp, x, (chunks << 10u) + (k & 512u), lane);
-    }
-#endif
-    float ws = lu_warp_sum(acc); if (lane == 0u) part[warp] = ws;
+    float ws = mn::narrow_row_dot(sm_buf[warp], x, w, row, k, warp, lane);
+    if (lane == 0u) part[warp] = ws;
     prim::block_sync();
     if (threadIdx.x != 0u) return;
     float s = 0.0f;
@@ -229,4 +265,37 @@ extern "C" __global__ __launch_bounds__(MM_WARPS * 32u, MM_BLK) void tessera_mxf
     const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, mma::y_t* y0, mma::y_t* y1, mma::y_t* y2, u32 n0, u32 n1, u32 n2, u32 k) {
     TESSERA_PDL(); u32 row0 = blockIdx.x * MM_WARPS, warp = threadIdx.x >> 5u; bool a = row0 < n0, b = !a && row0 < n0 + n1;
     mn::multi_run<MM_WARPS>(x, a ? w0 : (b ? w1 : w2), a ? y0 : (b ? y1 : y2), (a ? row0 : (b ? row0 - n0 : row0 - n0 - n1)) + warp, a ? n0 : (b ? n1 : n2), k);
+}
+
+#ifndef DN_BF16
+#define DN_BF16 0
+#endif
+#ifndef INJ_BF16
+#define INJ_BF16 0
+#endif
+extern "C" __global__ __launch_bounds__(MN_WARPS * 32u, MN_BLK) void tessera_mxfp8_hc_down_inject(
+    const mma::x_t* __restrict__ x, const u8* __restrict__ w_dn, const u16* __restrict__ w_inj,
+    void* __restrict__ down_out, void* __restrict__ inj_out,
+    u32 n_dn, u32 n_inj, u32 k, float s1_dn, float s1_inj, float s2_inj) {
+    TESSERA_PDL(); __shared__ __align__(16) u32 sm_buf[MN_WARPS][268];
+    __shared__ float part[MN_WARPS];
+    u32 row = blockIdx.x, warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+    if (row >= n_dn + n_inj) return;
+    bool is_dn = row < n_dn;
+    float ws = is_dn
+        ? mn::narrow_row_dot(sm_buf[warp], x, w_dn, row, k, warp, lane)
+        : mn::bf16_row_dot(x, w_inj, row - n_dn, k, warp, lane);
+    if (lane == 0u) part[warp] = ws;
+    prim::block_sync();
+    if (threadIdx.x != 0u) return;
+    float s = 0.0f;
+#pragma unroll
+    for (u32 wi = 0u; wi < MN_WARPS; wi++) s += part[wi];
+    if (is_dn) {
+        float v = s1_dn * s;
+        mn::store_elem<DN_BF16 != 0>(down_out, row, v / (1.0f + expf(-v)));
+    } else {
+        float y = s2_inj / (1.0f + expf(-(s1_inj * s)));
+        mn::store_elem<INJ_BF16 != 0>(inj_out, row - n_dn, y);
+    }
 }

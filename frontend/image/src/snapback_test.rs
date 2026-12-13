@@ -1,5 +1,5 @@
 use crate::snapback::*;
-use tessera_tasks::vision::RgbImage;
+use tessera_engine::codec::RgbImage;
 
 /// Byte levels allowed for targets without fused multiply-add.
 const TOL: u64 = 8;
@@ -147,7 +147,7 @@ fn snapback_matches_reference() {
 /// A fitted edit restores detail the upscale lost.
 #[test]
 fn fitted_edits_detail() {
-    use tessera_tasks::vision::{resize_bicubic as cubic, resize_lanczos as lanczos};
+    use tessera_engine::codec::{resize_bicubic as cubic, resize_lanczos as lanczos};
     let (w, h, sw, sh) = (720, 450, 320, 200);
     // Small dark glyph dots on white, as text.
     let ink = |i: usize| i / w % 12 < 9 && i % w % 7 < 5 && mix(i % w, i / w, 0) % 3 == 0;

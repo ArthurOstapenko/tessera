@@ -11,7 +11,7 @@ use tessera_codegen::Precision;
 use tessera_engine_settings::{Memory, Settings};
 use tessera_gpukit::platform::{host_available, host_headroom as platform_headroom, host_memory};
 use tessera_gpukit::{Limits, Platform};
-use tessera_lower::{Plan, Weight};
+use tessera_lower::{Plan, Slot, Tensor, Weight};
 use tessera_mem::View;
 
 /// Bytes of runner buffers, by contents.
@@ -126,6 +126,35 @@ impl Scope {
 /// Active sizing scope on the current thread, if any.
 pub fn current_scope() -> Option<Scope> {
     top_active().map(Scope)
+}
+
+/// Captured check and sizing scopes for a spawned thread.
+#[derive(Clone)]
+pub struct Scopes {
+    check: Option<crate::check::Scope>,
+    sizer: Option<Scope>,
+}
+
+impl Scopes {
+    /// Captures the current thread's check and sizing scopes.
+    pub fn current() -> Self {
+        Self {
+            check: crate::check::current_scope(),
+            sizer: current_scope(),
+        }
+    }
+
+    /// Runs `f` inside the captured scopes.
+    pub fn run<R>(self, f: impl FnOnce() -> R) -> R {
+        let f = || match self.sizer {
+            Some(scope) => scope.run(f),
+            None => f(),
+        };
+        match self.check {
+            Some(scope) => scope.run(f),
+            None => f(),
+        }
+    }
 }
 
 /// Guard keeping byte-counting sizing mode active on this thread.
@@ -286,11 +315,11 @@ pub fn host() -> [u64; 2] {
 
 /// Available host memory under any cgroup v2 ancestor limit.
 pub fn host_headroom() -> u64 {
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "linux"))]
     {
         platform_headroom()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     {
         let mut best = platform_headroom();
         if let Ok(own) = std::fs::read_to_string("/proc/self/cgroup")
@@ -908,8 +937,39 @@ impl<F: FnMut(&Plan) + Send> Run for Passive<F> {
         Precision::EXACT
     }
 
+    fn upload_weight(&mut self, _: u32, _: Slot, _: &[u8]) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn upload_held_weight(
+        &mut self,
+        _: u32,
+        _: Option<u8>,
+        _: Slot,
+        _: usize,
+        _: &[u8],
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
     fn load_weight(&mut self, _: u32, _: &Weight) -> Result<(), Error> {
         Ok(())
+    }
+
+    fn load_packed(&mut self, _: u32, _: &[u8]) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn write(&mut self, _: Slot, _: View) -> Result<(), Error> {
+        Err(Error::Sizing)
+    }
+
+    fn read(&self, _: Slot) -> Result<Tensor, Error> {
+        Err(Error::Sizing)
+    }
+
+    fn ids(&self, _: Slot) -> Result<Vec<u32>, Error> {
+        Err(Error::Sizing)
     }
 
     fn load(&mut self, _: u32, _: View) -> Result<(), Error> {

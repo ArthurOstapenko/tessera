@@ -2,12 +2,12 @@
 
 use super::{ResponseStore, Started, StoredResponse, next_id};
 use crate::answer::{
-    check_call_name, check_calls, collect_steps, format_args, insert_spec, missing_call,
+    STOPPED, check_call_name, check_calls, collect_steps, format_args, insert_spec, missing_call,
     next_call_id, next_step,
 };
 use crate::http::Response;
 use crate::wire::{Refusal, refuse};
-use crate::{Usage, feed_stream};
+use crate::{Fed, Usage};
 use serde_json::{Value, json};
 use std::sync::mpsc;
 use tessera_chat::{ResponseEvent, ToolCall};
@@ -119,23 +119,46 @@ fn status_of(finish: Finish) -> (&'static str, Option<&'static str>) {
     }
 }
 
-fn message_item(text: &str) -> Value {
-    json!({
-        "id": next_id("msg"),
-        "type": "message",
-        "status": "completed",
-        "role": "assistant",
-        "content": [{"type": "output_text", "text": text, "annotations": []}],
-    })
+/// A reasoning or output text part.
+fn text_part(reasoning: bool, text: &str) -> Value {
+    match reasoning {
+        true => json!({"type": "reasoning_text", "text": text}),
+        false => json!({"type": "output_text", "text": text, "annotations": []}),
+    }
+}
+
+/// A reasoning or message item.
+fn text_item(reasoning: bool, id: &str, status: &str, content: Vec<Value>) -> Value {
+    match reasoning {
+        true => json!({
+            "id": id, "type": "reasoning", "status": status, "summary": [], "content": content,
+        }),
+        false => json!({
+            "id": id, "type": "message", "status": status, "role": "assistant", "content": content,
+        }),
+    }
+}
+
+/// A completed item of `text`.
+fn done_item(reasoning: bool, text: &str) -> Value {
+    let id = next_id(if reasoning { "rs" } else { "msg" });
+    let part = text_part(reasoning, text);
+    text_item(reasoning, &id, "completed", vec![part])
 }
 
 /// Builds final output items for a non-streamed response.
-fn output_items(started: &Started, text: &str) -> Result<Vec<Value>, Refusal> {
+fn output_items(started: &Started, text: &str, finish: Finish) -> Result<Vec<Value>, Refusal> {
     let Some(parser) = &started.parser else {
-        return Ok(vec![message_item(text)]);
+        return Ok(vec![done_item(false, text)]);
     };
     let s = started;
-    let parsed = parser.parse_in(text, s.tools_on, s.thinking, s.content, false);
+    let parsed = parser.parse_in(
+        text,
+        s.tools_on,
+        s.thinking,
+        s.content,
+        finish == Finish::Stop,
+    );
     let limit = match s.parallel_tools {
         true => parsed.tool_calls.len(),
         false => 1.min(parsed.tool_calls.len()),
@@ -144,16 +167,10 @@ fn output_items(started: &Started, text: &str) -> Result<Vec<Value>, Refusal> {
     check_calls(&s.tool_choice, &s.allowed_tools, chosen)?;
     let mut out = Vec::new();
     if !parsed.reasoning.is_empty() {
-        out.push(json!({
-            "id": next_id("rs"),
-            "type": "reasoning",
-            "status": "completed",
-            "summary": [],
-            "content": [{"type": "reasoning_text", "text": parsed.reasoning}],
-        }));
+        out.push(done_item(true, &parsed.reasoning));
     }
     if !parsed.content.is_empty() || (chosen.is_empty() && out.is_empty()) {
-        out.push(message_item(&parsed.content));
+        out.push(done_item(false, &parsed.content));
     }
     for tc in chosen {
         out.push(call_item(tc));
@@ -168,9 +185,9 @@ pub(super) fn whole(started: Started) -> Response {
     let Some((text, finish, usage, _)) =
         collect_steps(&s.steps, s.parser.as_ref(), flags, &s.forced_prefix)
     else {
-        return refuse(500, "the inference worker stopped", None).into();
+        return refuse(500, STOPPED, None).into();
     };
-    let output = match output_items(s, &text) {
+    let output = match output_items(s, &text, finish) {
         Ok(o) => o,
         Err(e) => return e.into(),
     };
@@ -184,12 +201,8 @@ pub(super) fn whole(started: Started) -> Response {
 
 /// Active output item state during SSE streaming.
 enum OpenItem {
-    Reasoning {
-        id: String,
-        index: usize,
-        text: String,
-    },
-    Message {
+    Text {
+        reasoning: bool,
         id: String,
         index: usize,
         text: String,
@@ -249,27 +262,17 @@ impl Emitter {
             return true;
         };
         let (index, item) = match open {
-            OpenItem::Reasoning { id, index, text } => {
-                if !self.close_part(out, &id, index, true, &text) {
+            OpenItem::Text {
+                reasoning,
+                id,
+                index,
+                text,
+            } => {
+                if !self.close_part(out, &id, index, reasoning, &text) {
                     return false;
                 }
-                let part = json!({"type": "reasoning_text", "text": text});
-                let item = json!({
-                    "id": id, "type": "reasoning", "status": "completed",
-                    "summary": [], "content": [part],
-                });
-                (index, item)
-            }
-            OpenItem::Message { id, index, text } => {
-                if !self.close_part(out, &id, index, false, &text) {
-                    return false;
-                }
-                let part = json!({"type": "output_text", "text": text, "annotations": []});
-                let item = json!({
-                    "id": id, "type": "message", "status": "completed",
-                    "role": "assistant", "content": [part],
-                });
-                (index, item)
+                let part = text_part(reasoning, &text);
+                (index, text_item(reasoning, &id, "completed", vec![part]))
             }
             OpenItem::Call {
                 id,
@@ -305,17 +308,11 @@ impl Emitter {
         reasoning: bool,
         text: &str,
     ) -> bool {
-        let (done_ev, part) = if reasoning {
-            (
-                "response.reasoning_text.done",
-                json!({"type": "reasoning_text", "text": text}),
-            )
-        } else {
-            (
-                "response.output_text.done",
-                json!({"type": "output_text", "text": text, "annotations": []}),
-            )
+        let done_ev = match reasoning {
+            true => "response.reasoning_text.done",
+            false => "response.output_text.done",
         };
+        let part = text_part(reasoning, text);
         let text_done =
             json!({"item_id": id, "output_index": index, "content_index": 0, "text": text});
         if !self.send(out, done_ev, text_done) {
@@ -330,51 +327,16 @@ impl Emitter {
         if delta.is_empty() {
             return true;
         }
-        let matches_open = match &self.open {
-            Some(OpenItem::Reasoning { .. }) => reasoning,
-            Some(OpenItem::Message { .. }) => !reasoning,
-            _ => false,
-        };
-        if !matches_open {
+        let open =
+            matches!(&self.open, Some(OpenItem::Text { reasoning: r, .. }) if *r == reasoning);
+        if !open {
             if !self.close(out) {
                 return false;
             }
             let index = self.output.len();
-            let (id, item, part, next) = if reasoning {
-                let id = next_id("rs");
-                let item = json!({
-                    "id": id, "type": "reasoning", "status": "in_progress",
-                    "summary": [], "content": [],
-                });
-                let part = json!({"type": "reasoning_text", "text": ""});
-                (
-                    id.clone(),
-                    item,
-                    part,
-                    OpenItem::Reasoning {
-                        id,
-                        index,
-                        text: String::new(),
-                    },
-                )
-            } else {
-                let id = next_id("msg");
-                let item = json!({
-                    "id": id, "type": "message", "status": "in_progress",
-                    "role": "assistant", "content": [],
-                });
-                let part = json!({"type": "output_text", "text": "", "annotations": []});
-                (
-                    id.clone(),
-                    item,
-                    part,
-                    OpenItem::Message {
-                        id,
-                        index,
-                        text: String::new(),
-                    },
-                )
-            };
+            let id = next_id(if reasoning { "rs" } else { "msg" });
+            let item = text_item(reasoning, &id, "in_progress", Vec::new());
+            let part = text_part(reasoning, "");
             if !self.send(
                 out,
                 "response.output_item.added",
@@ -387,18 +349,25 @@ impl Emitter {
             if !self.send(out, "response.content_part.added", added) {
                 return false;
             }
-            self.open = Some(next);
+            let text = String::new();
+            self.open = Some(OpenItem::Text {
+                reasoning,
+                id,
+                index,
+                text,
+            });
         }
-        let (ev_name, id, index) = match self.open.as_mut() {
-            Some(OpenItem::Reasoning { id, index, text }) => {
-                text.push_str(delta);
-                ("response.reasoning_text.delta", id.clone(), *index)
-            }
-            Some(OpenItem::Message { id, index, text }) => {
-                text.push_str(delta);
-                ("response.output_text.delta", id.clone(), *index)
-            }
-            _ => return true,
+        let Some(OpenItem::Text {
+            id, index, text, ..
+        }) = self.open.as_mut()
+        else {
+            return true;
+        };
+        text.push_str(delta);
+        let (id, index) = (id.clone(), *index);
+        let ev_name = match reasoning {
+            true => "response.reasoning_text.delta",
+            false => "response.output_text.delta",
         };
         let chunk =
             json!({"item_id": id, "output_index": index, "content_index": 0, "delta": delta});
@@ -530,6 +499,7 @@ fn emit_fail(
     usage: Option<&Usage>,
     msg: &str,
 ) {
+    started.ask.release();
     let err = Some(json!({"code": "server_error", "message": msg}));
     let fail = started
         .meta
@@ -556,20 +526,12 @@ pub(super) fn forward(started: Started, out: &mpsc::Sender<String>) {
         .parser
         .as_ref()
         .map(|p| p.stream_with(started.tools_on, started.thinking, started.content));
-    let mut events = Vec::new();
-    let mut reasoning = 0usize;
+    let mut fed = Fed::default();
     let mut seen = 0usize;
     if !started.forced_prefix.is_empty()
         && let Some(s) = &mut stream
     {
-        feed_stream(
-            s,
-            Some(0),
-            &started.forced_prefix,
-            false,
-            &mut events,
-            &mut reasoning,
-        );
+        fed.feed(s, Some(0), &started.forced_prefix, false);
     }
     let mut spec = None;
     while let Ok(step) = started.steps.recv() {
@@ -579,11 +541,11 @@ pub(super) fn forward(started: Started, out: &mpsc::Sender<String>) {
         }
         let (tok, piece, end) = next_step(step, &mut seen);
         if let Some(s) = &mut stream {
-            feed_stream(s, tok, &piece, end.is_some(), &mut events, &mut reasoning);
+            fed.feed(s, tok, &piece, end.is_some());
         } else if !piece.is_empty() {
-            events.push(ResponseEvent::Content(piece));
+            fed.events.push(ResponseEvent::Content(piece));
         }
-        for ev in events.drain(..) {
+        for ev in fed.events.drain(..) {
             match emit.handle(out, ev) {
                 Ok(true) => {}
                 Ok(false) => return,
@@ -603,14 +565,7 @@ pub(super) fn forward(started: Started, out: &mpsc::Sender<String>) {
                 return;
             }
             let (status, incomplete) = status_of(finish);
-            if finish == Finish::Stop
-                && stream
-                    .as_ref()
-                    .is_some_and(|s| s.unclosed_initial_thinking())
-            {
-                reasoning = 0;
-            }
-            let usage = (tokens, reasoning.min(tokens), cached, spec.take());
+            let usage = (tokens, fed.reasoning.min(tokens), cached, spec.take());
             let body =
                 started
                     .meta
@@ -623,15 +578,10 @@ pub(super) fn forward(started: Started, out: &mpsc::Sender<String>) {
                 Finish::Stop => "response.completed",
                 Finish::Length => "response.incomplete",
             };
+            started.ask.release();
             let _ = emit.send(out, done_ev, json!({"response": body}));
             return;
         }
     }
-    emit_fail(
-        &started,
-        &mut emit,
-        out,
-        None,
-        "the inference worker stopped",
-    );
+    emit_fail(&started, &mut emit, out, None, STOPPED);
 }

@@ -5,6 +5,9 @@ extern crate self as tessera_tasks;
 
 pub mod api;
 pub mod audio;
+pub mod detect;
+#[cfg(test)]
+mod detect_test;
 pub mod embed;
 #[cfg(test)]
 mod embed_test;
@@ -37,6 +40,7 @@ mod task_test;
 mod text;
 #[cfg(test)]
 mod text_test;
+pub mod tune;
 pub mod vision;
 #[cfg(test)]
 mod vision_test;

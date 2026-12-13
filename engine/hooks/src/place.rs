@@ -2,12 +2,19 @@
 
 use crate::Error;
 use tessera_engine_comm::Transport;
-use tessera_graph::{DType, DimName, Graph, MoeShard, Parts, Whole, shard_mode};
+use tessera_graph::{
+    DEFAULT_MIN_GATHER_ELEMS, DType, DimName, Graph, MoeShard, Parts, Whole, shard_with,
+};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{
-    Cluster, Compute, Device, Pins, Recipe, Settings, Site, Tag, Wires, ZoneKind, lower,
+    Cluster, Compute, Device, Knobs, Pins, Recipe, Settings, Site, Tag, Wires, ZoneKind, lower,
 };
 use tessera_run::{Rank, Run, Sum, sum_wire};
+
+tessera_registry::knob_table! {
+    kernel "shard" as ShardKnobs;
+    min_gather_elems = DEFAULT_MIN_GATHER_ELEMS, knob 0..=usize::MAX as u64;
+}
 
 /// Accuracy-sensitive sites kept in f32 under native narrow activations.
 const SAFE_SITES: [Site; 4] = [Site::Residual, Site::Router, Site::Logits, Site::Softmax];
@@ -111,8 +118,13 @@ impl Place {
         }
     }
 
-    pub fn split(&self, g: &Graph, (pins, wires): (&Pins, &Wires)) -> Result<Graph, Error> {
-        let sharded = shard_mode(g, &self.parts, &pins.shares(g), self.moe)?;
+    pub fn split(
+        &self,
+        g: &Graph,
+        (pins, wires, knobs): (&Pins, &Wires, &Knobs),
+    ) -> Result<Graph, Error> {
+        let min_gather = ShardKnobs::of(knobs).min_gather_elems();
+        let sharded = shard_with(g, &self.parts, &pins.shares(g), self.moe, min_gather)?;
         self.log_whole(g, "", &sharded.whole);
         Ok(self.resolve(sharded.graph, wires))
     }

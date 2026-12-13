@@ -12,7 +12,7 @@ use tessera_mem::DType;
 use tessera_run::{AddNorm, DirectStage, GatherOp, SliceOp, SplitSum, Sum};
 
 mod split;
-use split::SplitKernels;
+use split::{NormKernels, SplitKernels};
 
 const KERNEL: &str = include_str!("arx.cu");
 const SPLIT_KERNEL: &str = include_str!("arx_split.cu");
@@ -39,7 +39,7 @@ pub(crate) const SINGLE_LANE_BYTES: usize = 128 << 10;
 /// Multi-rail single-lane threshold when peers do not divide lanes evenly.
 pub(crate) const MULTI_LANE_BYTES: usize = 64 << 10;
 /// Two-rank multi-rail single-lane threshold.
-const TWO_RANK_BYTES: usize = 32 << 10;
+pub(crate) const TWO_RANK_BYTES: usize = 32 << 10;
 /// Single-CTA threshold for tiny one-shot sums.
 pub(crate) const SINGLE_CTA_BYTES: usize = 16 << 10;
 /// Maximum ranks supported by arx kernels.
@@ -59,6 +59,8 @@ tessera_registry::knob_table! {
     gather_max_grid, knob 1..=256, dynamic;
     two_shot_bytes, knob 0..=128 << 20, dynamic;
     single_lane_bytes, knob 0..=128 << 20, dynamic;
+    multi_lane_bytes = MULTI_LANE_BYTES, knob 0..=128 << 20;
+    two_rank_bytes = TWO_RANK_BYTES, knob 0..=128 << 20;
     single_cta_bytes = SINGLE_CTA_BYTES, knob 0..=128 << 20;
     pipe_gather_bytes = PIPE_GATHER_BYTES, knob 0..=128 << 20;
     direct_stage, knob 0..=1, dynamic;
@@ -90,15 +92,15 @@ pub(crate) fn default_two_shot(ranks: usize) -> usize {
 }
 
 /// Default single-lane threshold accounting for multi-rail peer balance.
-pub(crate) fn default_single_lane(ranks: usize, lanes: usize) -> usize {
+pub(crate) fn default_single_lane(
+    ranks: usize,
+    lanes: usize,
+    (multi, two): (usize, usize),
+) -> usize {
     if lanes <= 1 || ranks < 2 || (ranks - 1).is_multiple_of(lanes) {
         return SINGLE_LANE_BYTES;
     }
-    if ranks == 2 {
-        TWO_RANK_BYTES
-    } else {
-        MULTI_LANE_BYTES
-    }
+    if ranks == 2 { two } else { multi }
 }
 
 /// Resolves local launch knobs by `chip`, protocol thresholds group-wide.
@@ -112,13 +114,14 @@ pub(crate) fn resolve_knobs(
     let scoped = crate::chip_knobs(knobs, arch);
     let local = Tune::of(&scoped);
     let group = Tune::of(knobs);
+    let sl = (group.multi_lane_bytes(), group.two_rank_bytes());
     ArxKnobs {
         min_blocks: local.min_blocks(),
         max_grid_cap: local.max_grid(|| default_grid as usize) as u32,
         gather_max_grid: local.gather_max_grid(|| default_grid as usize) as u32,
         single_cta_bytes: local.single_cta_bytes(),
         two_shot_bytes: group.two_shot_bytes(|| default_two_shot(ranks)),
-        single_lane_bytes: group.single_lane_bytes(|| default_single_lane(ranks, lanes)),
+        single_lane_bytes: group.single_lane_bytes(|| default_single_lane(ranks, lanes, sl)),
         pipe_gather_bytes: group.pipe_gather_bytes(),
         direct_stage: group.direct_stage(|| 0) != 0,
         split_phase: group.split_phase() != 0,
@@ -167,7 +170,7 @@ fn wire_elems(wire: DType, bytes: usize) -> usize {
 }
 
 /// Floats that fit one send buffer and `ranks` slots.
-fn send_fit(wire: DType, ranks: usize) -> usize {
+pub(super) fn send_fit(wire: DType, ranks: usize) -> usize {
     wire_elems(wire, ArxLink::SEND_BYTES).min(wire_elems(wire, ArxLink::SLOT_BYTES) * ranks)
 }
 
@@ -259,8 +262,7 @@ pub struct Arx<D: Device> {
     mem: ArxMem,
     one: [D::Kernel; 3],
     one_bf16: [D::Kernel; 3],
-    one_norm: [D::Kernel; 3],
-    one_norm_bf16: [D::Kernel; 3],
+    norm: NormKernels<D>,
     two: [D::Kernel; 3],
     two_bf16: [D::Kernel; 3],
     rs: [D::Kernel; 3],
@@ -348,8 +350,7 @@ where
         };
         let one = wired("one")?;
         let one_bf16 = wired("one_bf16io")?;
-        let one_norm = wired("one_norm")?;
-        let one_norm_bf16 = wired("one_norm_bf16io")?;
+        let norm = NormKernels::compile(ctx, &text)?;
         let two = wired("two")?;
         let two_bf16 = wired("two_bf16io")?;
         let rs = wired("rs")?;
@@ -384,8 +385,7 @@ where
             mem,
             one,
             one_bf16,
-            one_norm,
-            one_norm_bf16,
+            norm,
             two,
             two_bf16,
             rs,
@@ -794,6 +794,12 @@ where
         }
         Ok(true)
     }
+
+    fn check_wire(&self, wire: DType) -> Result<(), tessera_run::Error> {
+        self.carries(wire)
+            .then_some(())
+            .ok_or(tessera_run::Error::Wire(wire))
+    }
 }
 
 impl<D> Sum for Arx<D>
@@ -847,9 +853,7 @@ where
         len: usize,
         wire: DType,
     ) -> Result<(), tessera_run::Error> {
-        if !self.carries(wire) {
-            return Err(tessera_run::Error::Wire(wire));
-        }
+        self.check_wire(wire)?;
         if self.broken {
             return Err(tessera_run::Error::Sums(Box::new(Error::Plan(
                 "an earlier arx sum failed".into(),
@@ -868,9 +872,7 @@ where
         len: usize,
         wire: DType,
     ) -> Result<bool, tessera_run::Error> {
-        if !self.carries(wire) {
-            return Err(tessera_run::Error::Wire(wire));
-        }
+        self.check_wire(wire)?;
         if self.broken {
             return Err(tessera_run::Error::Sums(Box::new(Error::Plan(
                 "an earlier arx sum failed".into(),
@@ -895,9 +897,7 @@ where
     }
 
     fn gather_rows(&mut self, op: SliceOp) -> Result<bool, tessera_run::Error> {
-        if !self.carries(op.wire) {
-            return Err(tessera_run::Error::Wire(op.wire));
-        }
+        self.check_wire(op.wire)?;
         arx_err(self.launch_gather_rows(op))
     }
 
@@ -917,17 +917,26 @@ where
     }
 
     fn reduce_scatter(&mut self, op: SliceOp) -> Result<bool, tessera_run::Error> {
-        if !self.carries(op.wire) {
-            return Err(tessera_run::Error::Wire(op.wire));
-        }
+        self.check_wire(op.wire)?;
         arx_err(self.launch_rs(op))
     }
 
     fn sum_add_norm(&mut self, args: AddNorm) -> Result<bool, tessera_run::Error> {
-        if !self.carries(args.wire) {
-            return Err(tessera_run::Error::Wire(args.wire));
-        }
+        self.check_wire(args.wire)?;
         arx_err(self.launch_add_norm_inner(args, false))
+    }
+
+    fn reduce_scatter_add_norm(&mut self, args: AddNorm) -> Result<bool, tessera_run::Error> {
+        self.check_wire(args.wire)?;
+        arx_err(self.launch_rs_add_norm(args))
+    }
+
+    fn prep_rs_scratch(&mut self, bytes: usize) -> Result<(), tessera_run::Error> {
+        arx_err(self.prep_rs_scratch_inner(bytes))
+    }
+
+    fn rs_scratch(&self, bytes: usize) -> Option<u64> {
+        self.rs_scratch_ptr(bytes)
     }
 
     fn supports_split_sum(&self, len: usize, wire: DType, _bf16: bool) -> bool {
@@ -935,23 +944,17 @@ where
     }
 
     fn sum_send(&mut self, op: SplitSum) -> Result<bool, tessera_run::Error> {
-        if !self.carries(op.wire) {
-            return Err(tessera_run::Error::Wire(op.wire));
-        }
+        self.check_wire(op.wire)?;
         arx_err(self.launch_sum_send(op))
     }
 
     fn sum_wait(&mut self, op: SplitSum) -> Result<bool, tessera_run::Error> {
-        if !self.carries(op.wire) {
-            return Err(tessera_run::Error::Wire(op.wire));
-        }
+        self.check_wire(op.wire)?;
         arx_err(self.launch_sum_wait(op))
     }
 
     fn sum_wait_add_norm(&mut self, args: AddNorm) -> Result<bool, tessera_run::Error> {
-        if !self.carries(args.wire) {
-            return Err(tessera_run::Error::Wire(args.wire));
-        }
+        self.check_wire(args.wire)?;
         arx_err(self.launch_wait_norm(args))
     }
 

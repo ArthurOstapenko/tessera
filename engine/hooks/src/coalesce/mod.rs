@@ -4,7 +4,7 @@
 mod test;
 
 use crate::kept::{ExactAdopt, FIRST_BUCKET, Kept, PROMPT_END, SnapTrack, TAG};
-use crate::{Error, Hooks, Request, Row};
+use crate::{Request, Row};
 use std::collections::VecDeque;
 use std::ops::{Index, IndexMut};
 
@@ -308,37 +308,6 @@ fn place_coalesce(
     match adopted {
         Some(ad) => PlaceResult::Adopt(ad),
         None => PlaceResult::Full,
-    }
-}
-
-/// Replays rank-0 MTP admission on followers and syncs ranks.
-pub fn replay_mtp_admit(
-    mut kept: Option<&mut Kept>,
-    target: &mut dyn Hooks,
-    (slot, tokens, skip): (u32, &[u32], usize),
-    (follower, reuse, exact): (bool, bool, bool),
-) -> Result<Option<ExactAdopt>, Error> {
-    let (mut ok, mut out) = (true, None);
-    if follower && let Some(k) = kept.as_deref_mut() {
-        match k.admit_mtp(tokens, reuse, exact) {
-            Some(r) if r.slot == slot && r.skip == skip => out = Some(r),
-            Some(r) => {
-                k.finish(r.slot, Vec::new());
-                crate::release_snaps(target, Some(k), r.slot);
-                ok = false;
-            }
-            None => ok = false,
-        }
-    }
-    match target.sync_min(usize::from(ok)) {
-        Ok(v) if v > 0 => Ok(out),
-        res => {
-            if let (Some(r), Some(k)) = (out, kept) {
-                k.finish(r.slot, Vec::new());
-                crate::release_snaps(target, Some(k), r.slot);
-            }
-            Err(res.err().unwrap_or(Error::RowPlace))
-        }
     }
 }
 

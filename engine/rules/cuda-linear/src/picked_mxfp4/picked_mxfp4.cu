@@ -22,6 +22,9 @@
 #endif
 #define MX4_SORT_THREADS 256
 #define MX4_SORT_BLK 2
+#ifndef MX4_EVICT
+#define MX4_EVICT 1
+#endif
 
 #if defined(TESSERA_CUDA)
 
@@ -134,6 +137,18 @@ TESSERA_FN void mx4_accum8(float acc[M], const u32* sm_u32, const u8* sm_u8, u32
     }
 }
 
+TESSERA_FN uint4 mx4_ld_w4(const void* p, u64 pol) {
+#if MX4_EVICT == 2
+    (void)pol;
+    return lu_ld_cs4(p);
+#elif MX4_EVICT == 1
+    return lu_ld_evict4(p, pol);
+#else
+    (void)pol;
+    return lu_ld_nc4(p);
+#endif
+}
+
 #if !defined(MX4_K1024)
 template <u32 M>
 TESSERA_FN void mx4_tail_blocks(float acc[M], u32* sm_u32, const mma::x_t* __restrict__ x,
@@ -145,7 +160,7 @@ TESSERA_FN void mx4_tail_blocks(float acc[M], u32* sm_u32, const mma::x_t* __res
     if ((k & 512u) != 0u) {
         const u8* p = w + row_off + u64(chunks) * 544ull;
         if (lane < 17u) {
-            *reinterpret_cast<uint4*>(sm_u32 + (lane << 2u)) = lu_ld_evict4(p + (lane << 4u), pol);
+            *reinterpret_cast<uint4*>(sm_u32 + (lane << 2u)) = mx4_ld_w4(p + (lane << 4u), pol);
         }
         __syncwarp();
         mx4_accum8<M, 2u, 2u>(acc, sm_u32, reinterpret_cast<const u8*>(sm_u32), 0u, x, x_off,
@@ -177,8 +192,8 @@ TESSERA_FN void mx4_tail_blocks(float acc[M], u32* sm_u32, const mma::x_t* __res
 TESSERA_FN void mx4_prefetch_544(const u8* w0_a, u32 ch, u32 lane, u32 tail_lanes, u64 pol,
                                  uint4& lo, uint4& hi) {
     const u8* p = w0_a + u64(ch) * 544ull;
-    lo = lu_ld_evict4(p + (lane << 4u), pol);
-    if (lane < tail_lanes) hi = lu_ld_evict4(p + 512u + (lane << 4u), pol);
+    lo = mx4_ld_w4(p + (lane << 4u), pol);
+    if (lane < tail_lanes) hi = mx4_ld_w4(p + 512u + (lane << 4u), pol);
 }
 
 // Streams strided 1024-elem (544B) MXFP4 weight chunks with software prefetch.
@@ -199,7 +214,11 @@ TESSERA_FN void mx4_row_accum(float acc[M], u32* sm_u32, const mma::x_t* __restr
     u32 tail_lanes = (align_rem == 0u) ? 2u : 3u;
     const u8* w0_a = w + (row_off - u64(align_rem));
 #endif
+#if MX4_EVICT == 1
     u64 pol = lu_evict_pol();
+#else
+    u64 pol = 0ull;
+#endif
     uint4 cur0, cur1;
     if (start_ch < chunks) mx4_prefetch_544(w0_a, start_ch, lane, tail_lanes, pol, cur0, cur1);
 #pragma unroll 1

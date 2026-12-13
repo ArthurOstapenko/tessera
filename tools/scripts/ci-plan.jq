@@ -248,8 +248,9 @@ def crate_tests($c):
 (owners($src_macos) + fdeps_normal(["tessera-codegen", "tessera-lower", "tessera-gpukit", "tessera-platform"])) as $macos_gate |
 
 (
-  ["tessera-attention", "tessera-codegen", "tessera-kernel-macro", "tessera-kernels", "tessera-linear", "tessera-lower",
-   "tessera-models-core", "tessera-models-dense", "tessera-models-moe", "tessera-platform", "tessera-rules"] | known
+  ["tessera-attention", "tessera-codegen", "tessera-fused", "tessera-kernel-macro", "tessera-kernels", "tessera-linear",
+   "tessera-lower", "tessera-models-core", "tessera-models-dense", "tessera-models-moe", "tessera-platform", "tessera-rules"]
+  | known
 ) as $kernel_core |
 ($kernel_core + fdeps_normal(["tessera-codegen", "tessera-lower", "tessera-platform"])) as $kernel_gate |
 ((["tessera-device", "tessera-device-grid"] | known) + $gpu_shared + $kernel_gate) as $device_kernel_gate |

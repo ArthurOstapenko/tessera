@@ -28,10 +28,12 @@ TESSERA_FN const float* mx_rs_scales(const u8* w, u32 n, u32 k) {
     return reinterpret_cast<const float*>(w + MX_RS_HEAD + body);
 }
 #define MX_RS_CS(w, n, k) , mx_rs_scales(w, n, k)
+#define MX_RS_FWD(cs) , (cs)
 #define MX_RS_PARAM , const float* __restrict__ cs
 #else
 #define MX_RS_W(w) (w)
 #define MX_RS_CS(w, n, k)
+#define MX_RS_FWD(cs)
 #define MX_RS_PARAM
 #endif
 
@@ -94,7 +96,7 @@ TESSERA_FN void prefill_sync() {
     else asm volatile("bar.sync 1, %0;" :: "n"(BAR) : "memory");
 }
 
-template <u32 NI, u32 MI, u32 STRIDE, u32 PASS_ROWS, u32 DR_STEP, u32 OUT_MODE, bool SPLIT, u32 BAR = 0u>
+template <u32 NI, u32 MI, u32 STRIDE, u32 PASS_ROWS, u32 DR_STEP, u32 OUT_MODE, bool SPLIT, u32 PASSES = 2u, u32 BAR = 0u>
 TESSERA_FN void prefill_store_2pass(
     float (*out_sm)[STRIDE],
     const float acc[NI][MI][4],
@@ -127,10 +129,11 @@ TESSERA_FN void prefill_store_2pass(
         }
     }
 #pragma unroll 1
-    for (u32 pass = 0u; pass < 2u; pass++) {
+    for (u32 pass = 0u; pass < PASSES; pass++) {
         prefill_sync<BAR>();
-        if ((wm >> 1u) == pass) {
-            u32 ro = (wm & 1u) * (MI << 3u);
+        bool mine = (PASSES == 2u) ? ((wm >> 1u) == pass) : (wm == pass);
+        if (mine) {
+            u32 ro = (PASSES == 2u) ? ((wm & 1u) * (MI << 3u)) : 0u;
 #pragma unroll
             for (u32 ni = 0u; ni < NI; ni++) {
                 u32 c0 = n_base + (ni << 4u) + g, c1 = c0 + 8u;

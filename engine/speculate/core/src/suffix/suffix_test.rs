@@ -1,5 +1,5 @@
 use super::{SuffixCfg, SuffixState};
-use crate::spec_len::{CostModel, SpecLen};
+use crate::spec_len::{CostModel, SpecLen, SpecStats};
 
 #[test]
 fn suffix_promotes_direct() {
@@ -115,4 +115,69 @@ fn suffix_dflash_modes() {
     assert!(drafts.len() > 6, "stitched len={}", drafts.len());
     assert_eq!(&drafts[6..9], &[22, 23, 24]);
     assert_eq!(st.observe(drafts.len(), drafts.len()), (6, 6));
+}
+
+fn counter_val(name: &str) -> u64 {
+    tessera_engine_settings::metrics::text()
+        .lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
+        .unwrap_or(0)
+}
+
+#[test]
+fn suffix_split_metrics() {
+    let hist = vec![10, 20, 30, 40, 50, 60, 70, 80, 10, 20];
+
+    let off = SuffixState::new(SuffixCfg::OFF, &hist);
+    assert_eq!(off.split_counts(4, 3), ((4, 3), (0, 0)));
+
+    let mut st = SuffixState::new(SuffixCfg::default(), &hist);
+    assert_eq!(st.split_counts(4, 2), ((4, 2), (0, 0)));
+
+    // Mode A bypass: all tokens attributed to suffix.
+    st.set_direct(6);
+    assert_eq!(st.split_counts(6, 4), ((0, 0), (6, 4)));
+    assert_eq!(st.split_counts(5, 7), ((0, 0), (5, 5)));
+    assert_eq!(st.observe(6, 4), (0, 0));
+
+    // Mode B stitch: drafter prefix + suffix tail.
+    let mut drafts = vec![30, 40];
+    assert!(st.extend(&hist, &mut drafts, 15));
+    let total = drafts.len();
+    assert!(total > 2);
+    assert_eq!(st.split_counts(total, 1), ((2, 1), (total - 2, 0)));
+    assert_eq!(st.split_counts(total, 2), ((2, 2), (total - 2, 0)));
+    assert_eq!(st.split_counts(total, 4), ((2, 2), (total - 2, 2)));
+    assert_eq!(st.split_counts(2, 2), ((2, 2), (0, 0)));
+    assert_eq!(st.split_counts(3, 3), ((2, 2), (1, 1)));
+
+    let snap = || {
+        (
+            counter_val("tessera:spec_drafter_steps_total"),
+            counter_val("tessera:spec_drafter_draft_tokens_total"),
+            counter_val("tessera:spec_drafter_accepted_tokens_total"),
+            counter_val("tessera:spec_suffix_steps_total"),
+            counter_val("tessera:spec_suffix_bypass_steps_total"),
+            counter_val("tessera:spec_suffix_draft_tokens_total"),
+            counter_val("tessera:spec_suffix_accepted_tokens_total"),
+        )
+    };
+    let b = snap();
+    SpecStats::record_source_metrics((0, 0), (0, 0));
+    SpecStats::record_source_metrics((4, 3), (0, 0));
+    SpecStats::record_source_metrics((0, 0), (8, 6));
+    SpecStats::record_source_metrics((3, 3), (5, 2));
+    let a = snap();
+    assert_eq!(
+        (
+            a.0 - b.0,
+            a.1 - b.1,
+            a.2 - b.2,
+            a.3 - b.3,
+            a.4 - b.4,
+            a.5 - b.5,
+            a.6 - b.6,
+        ),
+        (2, 7, 6, 2, 1, 13, 8)
+    );
 }

@@ -91,6 +91,9 @@ enum Bytes {
 
 static RESIDENT_IDS: AtomicU64 = AtomicU64::new(1);
 
+/// A fixed input's id. Resident ids start at 1.
+const FIXED: u64 = 0;
+
 impl Resident {
     pub fn new(tensor: Tensor) -> Self {
         let shape = tensor.shape.clone();
@@ -120,6 +123,8 @@ impl Resident {
 pub enum Input<'a> {
     /// Fed on every launch.
     Host(&'a Tensor),
+    /// The same bytes on each launch, fed once per plan.
+    Fixed(&'a Tensor),
     /// Fed when its slot does not hold it.
     Resident(&'a Resident),
     /// Another model's output, copied on the device if it can.
@@ -129,7 +134,7 @@ pub enum Input<'a> {
 impl<'a> Input<'a> {
     fn shape(self) -> &'a [usize] {
         match self {
-            Self::Host(t) => &t.shape,
+            Self::Host(t) | Self::Fixed(t) => &t.shape,
             Self::Resident(r) => &r.shape,
             Self::Handoff(h) => &h.shape,
         }
@@ -138,7 +143,7 @@ impl<'a> Input<'a> {
     /// The input on the host.
     fn host(self) -> Result<Cow<'a, Tensor>, Error> {
         match self {
-            Self::Host(t) => Ok(Cow::Borrowed(t)),
+            Self::Host(t) | Self::Fixed(t) => Ok(Cow::Borrowed(t)),
             Self::Resident(r) => Ok(r.host()),
             Self::Handoff(h) => h.to_host().map(Cow::Owned),
         }
@@ -553,6 +558,12 @@ impl Model {
 
     /// Plans a launch on `inputs` without running it.
     pub fn plan_for(&mut self, inputs: &[Tensor]) -> Result<(), Error> {
+        let refs: Vec<&Tensor> = inputs.iter().collect();
+        self.plan_for_refs(&refs)
+    }
+
+    /// Plans a launch on borrowed `inputs` without running it.
+    pub fn plan_for_refs(&mut self, inputs: &[&Tensor]) -> Result<(), Error> {
         self.left = None;
         self.fed.fill(None);
         if self.pending.is_some() {
@@ -577,8 +588,23 @@ impl Model {
 
     /// One launch of the forward entry from borrowed input tensors.
     pub fn run_refs(&mut self, inputs: &[&Tensor]) -> Result<Vec<Tensor>, Error> {
-        let inputs: Vec<Input<'_>> = inputs.iter().map(|t| Input::Host(t)).collect();
-        self.run_inputs(&inputs)
+        self.run_refs_static(inputs, 0)
+    }
+
+    /// Forward launch treating ports `0..static_prefix` as invariant across calls.
+    pub fn run_refs_static(
+        &mut self,
+        inputs: &[&Tensor],
+        static_prefix: usize,
+    ) -> Result<Vec<Tensor>, Error> {
+        let mut all = Vec::with_capacity(inputs.len());
+        for (at, &t) in inputs.iter().enumerate() {
+            all.push(match at < static_prefix {
+                true => Input::Fixed(t),
+                false => Input::Host(t),
+            });
+        }
+        self.run_inputs(&all)
     }
 
     /// One launch that feeds resident inputs only when needed.
@@ -691,6 +717,39 @@ impl Model {
         Ok(())
     }
 
+    /// Toggles per-step kernel profiling on the runner.
+    pub fn set_profiling(&mut self, on: bool) {
+        if let Executor::Planned(p) = &mut self.executor {
+            p.runner.profiling(on);
+        }
+    }
+
+    /// Takes the accumulated kernel profile from the runner.
+    pub fn take_profile(&mut self) -> Option<tessera_run::Profile> {
+        let Executor::Planned(p) = &mut self.executor else {
+            return None;
+        };
+        p.runner.take_profile()
+    }
+
+    /// Returns lowering diagnostics and the lowered plan.
+    pub fn explain_launch(
+        &mut self,
+        sizes: &[(DimName, u64)],
+    ) -> Result<Option<(tessera_lower::Report, Arc<Plan>)>, Error> {
+        let Executor::Planned(p) = &mut self.executor else {
+            return Ok(None);
+        };
+        let wants = tessera_lower::Wants(u32::MAX);
+        let report = p
+            .plans
+            .explain(&self.graph, 0, wants, sizes, &[], &p.device)?;
+        let (plan, _) = p
+            .plans
+            .upto_shared(&self.graph, 0, sizes, &self.buckets, &p.device)?;
+        Ok(Some((report, plan)))
+    }
+
     /// Waits for and reads outputs from the active overlapped launch.
     pub fn finish_overlap(&mut self) -> Result<Option<Vec<Tensor>>, Error> {
         let Some(pending) = self.pending.take() else {
@@ -736,6 +795,7 @@ fn prepare_and_feed(
         let axes = &port.ty.shape;
         let filled = match *input {
             Input::Host(t)
+            | Input::Fixed(t)
             | Input::Resident(Resident {
                 bytes: Bytes::Kept(t),
                 ..
@@ -748,6 +808,7 @@ fn prepare_and_feed(
             return Err(tessera_run::Error::InputShape(at).into());
         }
         let holds = match input {
+            Input::Fixed(_) if plan.id != 0 => Some((FIXED, plan.id, generation)),
             Input::Resident(r) if plan.id != 0 => Some((r.id, plan.id, generation)),
             Input::Handoff(h) if plan.id != 0 => {
                 h.tail.as_ref().map(|t| (t.id, plan.id, generation))
@@ -849,8 +910,8 @@ fn copy_handoff(
 /// Reads and unpads outputs from `p.runner` after execution completes.
 fn read_outputs(p: &Planned, g: &Graph, layout: &Layout) -> Result<Vec<Tensor>, Error> {
     if !layout.bucketed {
-        let read = |o: &tessera_lower::Output| Ok(p.runner.read(o.slot)?);
-        return layout.plan.outputs.iter().map(read).collect();
+        let slots: Vec<_> = layout.plan.outputs.iter().map(|o| o.slot).collect();
+        return Ok(p.runner.read_many(&slots)?);
     }
     let entry = &g.entries[0];
     let mut out = Vec::with_capacity(layout.plan.outputs.len());

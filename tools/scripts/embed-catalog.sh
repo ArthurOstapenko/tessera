@@ -10,7 +10,7 @@ dst=frontend/recipe/catalog.json
 tmp=$(mktemp "${dst}.XXXXXX")
 trap 'rm -f "$tmp"' EXIT
 curl -fsSL --retry 3 --max-time 60 "$url" -o "$tmp"
-python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["families"]' "$tmp"
+"${PYTHON:-python3}" -c 'import json,sys; assert json.load(open(sys.argv[1]))["families"]' "$tmp"
 if [ -f "$dst" ] && cmp -s "$tmp" "$dst"; then
     rm -f "$tmp"
     exit 0

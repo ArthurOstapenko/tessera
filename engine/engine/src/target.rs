@@ -274,7 +274,12 @@ impl Engine {
     }
 
     /// Wraps a tap output slot on device or host.
-    fn taps_buf(&mut self, slot: Slot, rows: usize, width: usize) -> Result<TapsBuf, Error> {
+    pub(crate) fn taps_buf(
+        &mut self,
+        slot: Slot,
+        rows: usize,
+        width: usize,
+    ) -> Result<TapsBuf, Error> {
         if slot.form.name() == "f32"
             && let Some(addr) = self.runner.address(slot)
         {
@@ -465,27 +470,6 @@ impl Engine {
         }
     }
 
-    /// Uploads pending page table updates for `tables`.
-    pub(crate) fn upload_tables(
-        &mut self,
-        tables: (Option<Slot>, Option<Slot>),
-    ) -> Result<(), Error> {
-        let Some(lanes) = &mut self.lanes else {
-            return Ok(());
-        };
-        if let Some(table) = tables.0 {
-            for (offset, bytes) in lanes.take_dirty() {
-                self.runner.held_mut().upload_at(table, offset, &bytes)?;
-            }
-        }
-        if let Some(idx) = tables.1 {
-            for (offset, bytes) in lanes.take_index_dirty() {
-                self.runner.held_mut().upload_at(idx, offset, &bytes)?;
-            }
-        }
-        Ok(())
-    }
-
     fn can_slice_taps(&mut self, rows: &[Row], wants: Wants, slices: usize) -> bool {
         let (sizes, _) = launch_of(rows, &[], self.slots, self.context, self.row_bucket_ctx());
         let dyn_dims = [DimName::Context, DimName::Segments];
@@ -595,6 +579,14 @@ impl Hooks for Engine {
 
     fn moe_shape(&self) -> Option<(usize, usize)> {
         Engine::moe_shape(self)
+    }
+
+    fn knob(&self, kernel: &str, name: &str) -> Option<usize> {
+        self.knob_reader()(kernel, name)
+    }
+
+    fn set_knobs(&mut self, knobs: &tessera_lower::Knobs) {
+        Engine::set_knobs(self, knobs);
     }
 
     fn rank(&self) -> Option<u32> {
@@ -867,33 +859,26 @@ impl Hooks for Engine {
         rows: &[Row],
         picks: &[Pick],
     ) -> Result<(VerifyOut, TapsBuf), Error> {
-        let (peek, head) = (self.stateful, (Head::Full(None), self.stateful));
-        let all: Vec<u32> = (0..rows.len() as u32).collect();
-        if picks.iter().all(|p| *p == Pick::Top) {
-            let (ids, taps) = self.launch_local(rows, &all, Head::Full(None), true, peek)?;
-            return Ok((VerifyOut::Ids(ids), taps.expect("taps were asked for")));
-        }
-        // Greedy and drawn rows stay on device. Host rows download.
-        let host = picks.iter().all(|p| *p == Pick::Host);
-        if host || !crate::pick::top_of_logits(&self.graph, self.full) {
-            let (logits, vocab, taps) = self.logits_local(rows, &all, true, peek)?;
-            let out = VerifyOut::Logits(logits, vocab);
-            return Ok((out, taps.expect("taps were asked for")));
-        }
-        let vocab = self.vocab.ok_or(Error::Scores)?;
-        let (out, taps) =
-            self.tapped(rows, &all, head, &[Role::Tokens, Role::Logits], true, None)?;
-        let mut ids = self.runner.ids(out[0])?;
-        ids.truncate(rows.len());
-        let slot = out[1];
-        let top = |r: usize| picks[r] == Pick::Top;
-        crate::sample::check_top(&mut ids, top, vocab, |at| self.read_span(slot, at))?;
-        let drawn = self.runner.verify_rows(slot, vocab, &Pick::draws(picks))?;
-        let span = Pick::span(picks, drawn.is_some());
-        let logits = self.read_span(slot, span.start * vocab..span.end * vocab)?;
-        self.report();
-        let out = VerifyOut::mixed((ids, logits), (vocab, span.start), picks, drawn);
+        self.verify_picks(rows, picks)
+    }
+
+    fn has_tree_verify(&self) -> bool {
+        Engine::has_tree_verify(self)
+    }
+
+    fn step_tree_verify(
+        &mut self,
+        rows: &[Row],
+        rope_pos: &[u32],
+        tree_meta: &[u32],
+        picks: &[Pick],
+    ) -> Result<(VerifyOut, TapsBuf), Error> {
+        let (out, taps) = Engine::step_tree_verify(self, rows, rope_pos, tree_meta, picks, true)?;
         Ok((out, taps.expect("taps were asked for")))
+    }
+
+    fn compact_kv(&mut self, slots: &[u32], src_pos: &[u32], dst_pos: &[u32]) -> Result<(), Error> {
+        Engine::compact_kv(self, slots, src_pos, dst_pos)
     }
 
     fn prefill_pick(

@@ -3,8 +3,8 @@ use super::pipeline::IdeogramOptions;
 use super::request::{Rules, caption_ids, check, model_plan};
 use super::safety::HiveKeys;
 use std::sync::Arc;
+use tessera_engine::codec::RgbImage;
 use tessera_tasks::api::{ImageRequest, error_status};
-use tessera_tasks::vision::RgbImage;
 use tessera_tokenize::hf::Hf;
 
 /// Words become `a`. Three added tokens stay whole.

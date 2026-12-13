@@ -1,6 +1,53 @@
-//! Verifies row-batching eligibility for CUDA BF16 picked decode.
+//! Verifies row-batching and grouped MXFP8 eligibility for CUDA picked decode.
 
-use super::{PickKind, batch_rm};
+use super::grouped::{GRP_BM, grp_eligible, tile_layout};
+use super::{PickKind, PickedBf16Tune, batch_rm};
+use tessera_lower::Knobs;
+use tessera_lower::module::Target;
+
+#[test]
+fn grouped_mx8_bounds() {
+    let knobs = Knobs::default();
+    let tune = PickedBf16Tune::at(
+        &knobs,
+        Target {
+            rows: 8,
+            chip: "sm_121",
+        },
+    );
+    assert!(!grp_eligible(8, 256, &tune));
+    assert!(!grp_eligible(48, 256, &tune));
+    assert!(grp_eligible(64, 256, &tune));
+    assert!(grp_eligible(1024, 256, &tune));
+    assert!(grp_eligible(1536, 256, &tune));
+    assert!(!grp_eligible(2048, 256, &tune));
+    assert_eq!(GRP_BM, 4);
+    assert_eq!(tile_layout(64, 256, GRP_BM), Some((64, 1 + 3 * 64 + 64)));
+    assert_eq!(
+        tile_layout(512, 256, GRP_BM),
+        Some((385, 1 + 3 * 385 + 512))
+    );
+
+    let tune_sm120 = PickedBf16Tune::at(
+        &knobs,
+        Target {
+            rows: 8,
+            chip: "sm_120",
+        },
+    );
+    assert!(!grp_eligible(64, 256, &tune_sm120));
+
+    let mut off = Knobs::default();
+    off.parse("cuda_picked_bf16:grp_max_rpe=0").unwrap();
+    let tune_off = PickedBf16Tune::at(
+        &off,
+        Target {
+            rows: 8,
+            chip: "sm_121",
+        },
+    );
+    assert!(!grp_eligible(64, 256, &tune_off));
+}
 
 #[test]
 fn batch_rm_schedule() {

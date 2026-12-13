@@ -14,8 +14,8 @@ use tessera_engine::note;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::turns::{Seated, Turn};
 use tessera_engine::{
-    Batch, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore, Recipe, SavedKv,
-    Settings, Steps,
+    Batch, DEFAULT_RAM_CAP, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore, Recipe,
+    SavedKv, Settings, Steps,
 };
 use tessera_tasks::api::{Diarize, Score, Tune};
 use tessera_tasks::{AudioTower, Generate, Guides, Job, Queued, Steer, VisionTower};
@@ -56,18 +56,8 @@ pub(super) fn wants_host_tier(o: &Options, settings: &Settings, multi_plain: boo
     if tessera_engine::sizer::platform(settings).integrated {
         return false;
     }
-    if o.kv_stores.is_empty() {
-        return true;
-    }
-    KvConfig::parse_all(&o.kv_stores, o.kv_keep).is_ok_and(|c| {
-        !c.disabled
-            && c.tiers.len() == 1
-            && matches!(c.tiers[0].store, tessera_engine::kv::StoreKind::Ram { .. })
-    })
+    o.kv_stores.is_empty() || explicit_ram_bytes(o).is_some()
 }
-
-/// Default discrete-GPU host RAM tier cap when `--kv-store` is omitted.
-const DEFAULT_RAM_CAP: u64 = 64u64 << 30;
 
 /// Explicit single-tier RAM capacity from `--kv-store`, if given.
 fn explicit_ram_bytes(o: &Options) -> Option<u64> {
@@ -92,53 +82,14 @@ pub(super) fn apply_host_tier(
     recipe: &mut Recipe,
     multi_plain: bool,
 ) {
-    if !wants_host_tier(o, settings, multi_plain) || tessera_engine::graph_stateful(graph) {
+    if !wants_host_tier(o, settings, multi_plain) {
         return;
     }
     let Some(tokens) = o.kv_cache_tokens else {
         return;
     };
-    let full = o.slots.saturating_mul(o.max_model_len);
-    if full <= tokens {
-        return;
-    }
-    let (kv_w, idx_w) = tessera_engine::kept_row_widths(graph);
-    if kv_w == 0 || idx_w == 0 {
-        return;
-    }
-    let total_w = kv_w.saturating_add(idx_w);
-    let budget_w = tokens.saturating_mul(total_w);
-    let explicit_ram = explicit_ram_bytes(o);
-    let min_kv = match explicit_ram {
-        Some(_) => o
-            .max_batch_rows
-            .unwrap_or(4096)
-            .saturating_mul(8)
-            .max(o.slots.saturating_mul(512))
-            .max(16_384)
-            .min(tokens / 2)
-            .max(256),
-        None => (tokens / 2).max(256),
-    };
-    let vram_cap = budget_w.saturating_sub(min_kv.saturating_mul(kv_w)) / idx_w;
-    let ram_bytes = explicit_ram.unwrap_or(DEFAULT_RAM_CAP);
-    let native_bf16 = tessera_engine::sizer::platform(settings)
-        .lower()
-        .native_bf16();
-    let row_bytes = recipe.pins.estimated_kept(native_bf16).bytes(kv_w).max(1) as u64;
-    let ram_cap = (ram_bytes / row_bytes).min(usize::MAX as u64) as usize;
-    // Lowering sizes dense index buffers to at least `max_model_len`.
-    let cap = full
-        .min(vram_cap)
-        .min(ram_cap)
-        .max(o.max_model_len)
-        .min(full);
-    if cap <= tokens {
-        return;
-    }
-    let kv_vram = budget_w.saturating_sub(cap.saturating_mul(idx_w)) / kv_w;
-    let kv_vram = kv_vram.max(min_kv).min(tokens);
-    recipe.share_index(kv_vram, cap);
+    let dims = (o.slots, o.max_model_len, tokens, o.max_batch_rows);
+    tessera_engine::host_tier_split(settings, graph, recipe, dims, explicit_ram_bytes(o));
 }
 
 /// Resolves explicit `--kv-store` flags or default discrete-GPU RAM tier.
@@ -211,70 +162,24 @@ fn attach(o: &Options, cfg: Option<KvConfig>, eng: &mut Engine) -> Result<bool, 
     }
 }
 
-/// Applies any `--kv-dtype` override to `pins`.
-pub(super) fn kv_pin(options: &Options, pins: Pins) -> Pins {
-    match options.kv_dtype.as_deref() {
-        Some("native") => pins.native_kept(),
-        Some(name) => match tessera_engine::form::named(name) {
-            Some(form) => pins.kept(form),
-            None => pins,
-        },
-        None => pins,
-    }
-}
-
 /// Builds a drafter recipe, keeping model-pinned BF16 KV.
-pub(super) fn draft_recipe(o: &Options, pins: Pins, mut base: Recipe) -> Recipe {
-    let keep = pins.kept.name() == "bf16";
-    base.pins = match o.kv_dtype.as_deref() {
-        Some("fp8" | "int4" | "nvfp4") if keep => pins,
-        Some("int4" | "nvfp4") => pins.kept(tessera_engine::form::FP8_FORM),
-        _ => kv_pin(o, pins),
-    };
-    base.pins = base.pins.default_native();
-    let mut r = dtyped(o, base);
-    if keep {
-        tessera_engine::keep_bf16_kept(&mut r);
-    }
-    r
-}
-
-/// Folds the recipe's dtype and shape rules, then the flags'.
-pub(super) fn dtyped(options: &Options, mut recipe: Recipe) -> Recipe {
-    let filed = options.lower.iter().flat_map(|r| r.dtype.iter());
-    recipe.dtype = filed.chain(&options.dtypes).cloned().collect();
-    recipe.shape = options.knobs();
-    recipe.settle();
-    recipe
+pub(super) fn draft_recipe(o: &Options, pins: Pins, base: Recipe) -> Recipe {
+    let dtypes = o.draft_dtypes();
+    tessera_engine::draft_recipe(base, pins, o.kv_dtype.as_deref(), &dtypes, o.draft_knobs())
 }
 
 /// The lowering choices, with the model's pins by default.
-pub(crate) fn lowering(options: &Options, pins: Option<Pins>) -> Recipe {
-    let mut recipe = options.lower.clone().unwrap_or_default();
-    let base = pins.unwrap_or_else(|| Pins::all(tessera_engine::form::BF16_FORM));
-    if recipe.pins == Pins::default() {
-        recipe.pins = base;
-    } else if recipe.pins.weights.name() == "f32" && recipe.pins.named.is_empty() {
-        // Keep checkpoint weight forms when recipe overrides float pins.
-        recipe.pins = base.override_floats(recipe.pins);
-    } else {
-        for (pat, form) in base.named {
-            if pat.contains("overlay") {
-                recipe.pins = recipe.pins.pin(&pat, form);
-            }
-        }
-    }
-    if let Some(form) = options.lower_kept {
-        recipe.pins = recipe.pins.kept(form);
-    }
-    recipe.pins = kv_pin(options, recipe.pins.default_native());
-    if let Some(tokens) = options.kv_cache_tokens {
-        recipe.share_kept(tokens);
-    }
-    if options.require_favored {
-        recipe.require_favored = true;
-    }
-    dtyped(options, recipe)
+pub(crate) fn lowering(o: &Options, pins: Option<Pins>) -> Recipe {
+    tessera_engine::lower_recipe(
+        o.lower.as_ref(),
+        pins,
+        o.lower_kept,
+        o.kv_dtype.as_deref(),
+        o.kv_cache_tokens,
+        o.require_favored,
+        &o.dtypes,
+        o.knobs(),
+    )
 }
 
 /// Loads optional user weight-name rules from `settings`.
@@ -413,6 +318,38 @@ fn kv_agreed(
         note!(p, "kv store: ranks differ, kinds {kinds:?}: attaching none");
     }
     Ok(None)
+}
+
+/// Upper decode row count warmed for speculative and suffix verify.
+pub(crate) fn spec_warm_rows(
+    slots: usize,
+    draft_k: usize,
+    own: usize,
+    suffix_max: usize,
+    suffix_cap: usize,
+) -> usize {
+    let base = slots.saturating_mul(draft_k.saturating_add(1)).min(own);
+    let high = if suffix_max > 0 {
+        suffix_max.saturating_add(1).min(suffix_cap)
+    } else {
+        0
+    };
+    base.max(high)
+}
+
+/// Speculative decode warm cap accounting for `spec.suffix_max`.
+pub(super) fn warm_spec_cap(o: &Options, engine: &Engine, draft_k: usize, own: usize) -> usize {
+    let knob = engine.knob_reader();
+    let suf_max = if knob("spec", "suffix_min").unwrap_or(4) > 0 {
+        knob("spec", "suffix_max").unwrap_or(15)
+    } else {
+        0
+    };
+    let suffix_cap = engine
+        .chunk(o.max_batch_rows)
+        .min(engine.context())
+        .min(256);
+    spec_warm_rows(o.slots, draft_k, own, suf_max, suffix_cap)
 }
 
 /// Reports lowering on rank 0 and warms plans.
@@ -587,12 +524,7 @@ struct Source<'a> {
 }
 
 impl Source<'_> {
-    /// Opens the engine, deferring weight paging when `lazy`.
-    fn engine(&self, links: Option<Links>, p: &Progress, lazy: bool) -> Result<Opened, String> {
-        self.engine_as(&self.recipe, links, p, lazy, &mut None)
-    }
-
-    /// As `engine`, under `recipe`. Checks `--prefix-marks`, so retunes roll back.
+    /// Opens under `recipe`. Checks `--prefix-marks`, so retunes roll back.
     fn engine_as(
         &self,
         recipe: &Recipe,
@@ -666,7 +598,7 @@ impl Source<'_> {
             p.note(&warning);
         }
         let start = Instant::now();
-        let (engine, kv_on) = self.engine(links, p, lazy)?;
+        let (engine, kv_on) = self.engine_as(&self.recipe, links, p, lazy, &mut None)?;
         let seconds = start.elapsed().as_secs_f64();
         seat.loaded(engine.bytes(), seconds, engine.memory());
         let name = self.o.name.as_deref().unwrap_or("model");
@@ -704,27 +636,34 @@ fn serve(
     ranked: bool,
 ) -> Result<Stopped, String> {
     let park = |b: Batch| b.park().map_err(|e| e.to_string());
-    loop {
-        match seat.next() {
-            Turn::Step { admit } => batch.admitting(admit),
-            Turn::Leave => return Ok(Stopped::Left(park(batch)?)),
-            Turn::Load => continue,
+    let step = || -> Result<Stopped, String> {
+        loop {
+            match seat.next() {
+                Turn::Step { admit } => batch.admitting(admit),
+                Turn::Leave => return Ok(Stopped::Left(park(batch)?)),
+                Turn::Load => continue,
+            }
+            if let Some(recipe) = tuner.and_then(Tuner::take) {
+                seat.stepped((false, batch.running()), batch.bytes());
+                return Ok(Stopped::Retune(park(batch)?, Box::new(recipe)));
+            }
+            let ready = jobs.ready(batch.busy());
+            if pager.is_none() && !ready.is_empty() {
+                batch.settle().map_err(|e| e.to_string())?;
+            }
+            for job in ready {
+                let (request, sink) = job.into_parts();
+                batch.submit(request, sink);
+            }
+            if Pager::advance(pager, &mut batch, ranked).map_err(|e| e.to_string())? {
+                seat.stepped((true, batch.running()), batch.bytes());
+                continue;
+            }
+            batch.step().map_err(|e| e.to_string())?;
+            seat.stepped((batch.busy(), batch.running()), batch.bytes());
         }
-        if let Some(recipe) = tuner.and_then(Tuner::take) {
-            seat.stepped((false, batch.running()), batch.bytes());
-            return Ok(Stopped::Retune(park(batch)?, Box::new(recipe)));
-        }
-        for job in jobs.ready(batch.busy()) {
-            let (request, sink) = job.into_parts();
-            batch.submit(request, sink);
-        }
-        if Pager::advance(pager, &mut batch, ranked).map_err(|e| e.to_string())? {
-            seat.stepped((true, batch.running()), batch.bytes());
-            continue;
-        }
-        batch.step().map_err(|e| e.to_string())?;
-        seat.stepped((batch.busy(), batch.running()), batch.bytes());
-    }
+    };
+    Tuner::track(tuner, step())
 }
 
 /// Model overrides with vision path and embed-overlay fallback.
@@ -800,14 +739,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     })?;
     let loaded = repack_target(load, loaded)?;
     let scores = loaded.graph.entries.len() > 1;
-    let mut recipe = lowering(o, loaded.pins);
-    if wants_paged(o, &settings) && recipe.kept.page().is_none() {
-        recipe.kept = Engine::paged_layout();
-    }
-    apply_host_tier(o, &settings, &loaded.graph, &mut recipe, !o.ranks.alone());
-    if recipe.config.is_none() {
-        recipe.config = loaded.config.clone();
-    }
+    let recipe = super::draft::target_recipe(o, &settings, &loaded, !o.ranks.alone());
     let lazy = Pager::eligible(settings.reads, &loaded.weights, load.on("--tune"));
     let weights = loaded.weights;
     let mut source = Source {

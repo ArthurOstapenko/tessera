@@ -108,7 +108,7 @@ fn mla_host_embed_table() {
         )
         .f32("model.embed_tokens.weight", &[4, 8], &[2.0; 32])
         .write(&dir.join("model.safetensors"));
-    let ple = host_embed(&dir, None, &[], &cfg).unwrap().unwrap();
+    let ple = host_embed(&dir, None, None, &[], &cfg).unwrap().unwrap();
     assert_eq!(
         PleStore::open(ple)
             .unwrap()
@@ -119,7 +119,7 @@ fn mla_host_embed_table() {
         &[2.0f32; 8]
     );
     cfg.stack.vocab = 5;
-    assert!(host_embed(&dir, None, &[], &cfg).unwrap().is_none());
+    assert!(host_embed(&dir, None, None, &[], &cfg).unwrap().is_none());
 }
 
 /// Two layers, one routed with two experts, both indexing.

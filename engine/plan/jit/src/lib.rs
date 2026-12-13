@@ -1,5 +1,6 @@
 //! Kernel bodies compiled for the host at plan time.
 
+mod conv;
 mod expr;
 #[cfg(test)]
 mod lib_test;
@@ -92,8 +93,21 @@ helpers! {
     dots_bf16(P, P, P, P, P, P, P, P, P, P, P, P, P);
     dots_f16(P, P, P, P, P, P, P, P, P, P, P, P, P);
     dots_fp8(P, P, P, P, P, P, P, P, P, P, P, P, P);
+    near_dots_f32(P);
+    near_dots_bf16(P);
+    near_dots_f16(P);
+    near_dots_fp8(P);
+    dwconv_f32(P);
+    dwconv_bf16(P);
+    dwconv_f16(P);
+    dwconv_fp8(P);
+    softmax_rows_f32(P);
+    batched_dots_f32(P);
+    copy_join_raw(P);
+    copy_strided_raw(P);
     st_f32(P, P, P, F32);
     st_bf16(P, P, P, F32);
+    st_f16(P, P, P, F32);
     st_fp8(P, P, P, F32);
     st_u32(P, P, P, I32);
     st_u8(P, P, P, I32);
@@ -154,6 +168,13 @@ fn signature(name: &str, ptr: Type, call_conv: cranelift_codegen::isa::CallConv)
 fn module() -> Result<JITModule, String> {
     let mut flags = settings::builder();
     flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
+    // Windows commits stack by page, so big frames need probes.
+    flags
+        .set("enable_probestack", "true")
+        .map_err(|e| e.to_string())?;
+    flags
+        .set("probestack_strategy", "inline")
+        .map_err(|e| e.to_string())?;
     let isa = cranelift_native::builder()
         .map_err(|e| e.to_string())?
         .finish(settings::Flags::new(flags))

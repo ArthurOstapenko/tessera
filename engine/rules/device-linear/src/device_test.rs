@@ -32,15 +32,13 @@ pub(crate) fn fixed_src(k: &dyn Kernel) -> (&'static str, &'static str) {
     (entry, text[Backend::Cuda])
 }
 fn step_names(g: &Graph, m: u64, d: &Device) -> Vec<&'static str> {
-    lower(g, 0, &[(Rows, m)], d)
-        .unwrap()
-        .steps
-        .into_iter()
-        .map(|s| s.kernel.name())
-        .collect()
+    let plan = lower(g, 0, &[(Rows, m)], d).unwrap();
+    plan.steps.iter().map(|s| s.kernel.name()).collect()
 }
-fn mm_entry(g: &Graph, rows: u64, form: &str) -> Option<(&'static str, &'static str, usize)> {
-    mm_shaped(g, rows, form, Knobs::default())
+type Entry = (&'static str, &'static str, usize);
+/// The first `propose_mm` draft's kernel, entry and read count.
+fn mm_entry(g: &Graph, rows: u64, form: &str, specs: &[&str]) -> Option<Entry> {
+    mm_draft(g, rows, form, with_knobs(specs), false).map(|(n, e, r, _)| (n, e, r))
 }
 pub(crate) fn pinned_tree<'a>(g: &'a Graph, rows: u64, pins: Pins, knobs: Knobs) -> Tree<'a> {
     let dev = Device::default().pinned(pins);
@@ -70,22 +68,12 @@ fn mm_draft(g: &Graph, rows: u64, form: &str, knobs: Knobs, mx8: bool) -> Option
         d.kernel.load(0)?,
     ))
 }
-fn mm_shaped(
-    g: &Graph,
-    rows: u64,
-    form: &str,
-    knobs: Knobs,
-) -> Option<(&'static str, &'static str, usize)> {
-    mm_draft(g, rows, form, knobs, false).map(|(n, e, r, _)| (n, e, r))
-}
 /// `count` sibling projections of one input.
 fn sib_graph(rows: &[Dim], k: u64, n: u64, count: usize) -> Graph {
     let mut g = linear(rows, k, n);
     let y1 = g.entries[0].outputs[0].node;
-    let (x, ty) = (
-        g.nodes[y1.0 as usize].args[0],
-        g.nodes[y1.0 as usize].ty.clone(),
-    );
+    let y1 = &g.nodes[y1.0 as usize];
+    let (x, ty) = (y1.args[0], y1.ty.clone());
     for i in 1..count {
         let mut w = g.weights[0].clone();
         w.path.push(PathSeg::Field(format!("p{i}")));
@@ -121,45 +109,28 @@ fn linear_mm_entries() {
 #[test]
 fn fast_mm_selection() {
     let rows = [Dim::bounded(Rows, 1024)];
-    let (bf, bs) = ("fast_mm_bf16", "fast_mm_bf16_sk");
-    let (mx, ms) = ("fast_mm_mxfp8", "fast_mm_mxfp8_sk");
-    for (k, n, m, form, wk, we) in [
-        (2304, 24, 8, "bf16", bs, "tessera_mm_bf16_sk"),
-        (256, 24, 8, "bf16", bf, "tessera_mm_bf16_ks2"),
-        (4304, 1152, 16, "bf16", bs, "tessera_mm_bf64_sk"),
-        (4096, 12288, 64, "bf16", bf, "tessera_mm_bf64"),
-        (6144, 576, 72, "mxfp8", ms, "tessera_mm_mxfp8_r64_dbuf_sk"),
-        (256, 64, 8, "mxfp8", mx, "tessera_mm_mxfp8_r8"),
-        (2304, 512, 8, "mxfp8", ms, "tessera_mm_mxfp8_r8_sk"),
-        (2304, 3072, 256, "mxfp8", mx, "tessera_mm_mxfp8_r64_dbuf"),
-    ] {
-        assert_eq!(mm_entry(&linear(&rows, k, n), m, form), Some((wk, we, 2)));
-    }
-    let sh = |k, n, m, f, sp: &[&str]| mm_shaped(&linear(&rows, k, n), m, f, with_knobs(sp));
-    let (ks2, dsk, db) = (
-        "tessera_mm_bf16_ks2",
-        "tessera_mm_mxfp8_r64_dbuf_sk",
-        "tessera_mm_mxfp8_r64_dbuf",
-    );
-    assert_eq!(
-        sh(36864, 1536, 8, "bf16", &["fast_mm_bf16_sk:splits=1"]),
-        Some((bf, ks2, 2))
-    );
+    let (bf, mx, ms) = ("fast_mm_bf16", "fast_mm_mxfp8", "fast_mm_mxfp8_sk");
+    let sh = |k, n, m, f, sp: &[&str]| mm_entry(&linear(&rows, k, n), m, f, sp);
+    let b64 = (bf, "tessera_mm_bf64", 2);
+    let b64_sk = ("fast_mm_bf16_sk", "tessera_mm_bf64_sk", 2);
+    assert_eq!(sh(4304, 1152, 16, "bf16", &[]), Some(b64_sk));
+    assert_eq!(sh(4096, 12288, 64, "bf16", &[]), Some(b64));
+    let (dsk, db) = ("tessera_mm_mxfp8_r64_dbuf_sk", "tessera_mm_mxfp8_r64_dbuf");
+    let ks2 = Some((bf, "tessera_mm_bf16_ks2", 2));
+    let sk1 = sh(36864, 1536, 8, "bf16", &["fast_mm_bf16_sk:splits=1"]);
+    assert_eq!(sk1, ks2);
     for (splits, rows_n, kind, entry) in [(2, 256, ms, dsk), (1, 40, mx, db)] {
         let s = format!("fast_mm_mxfp8_sk:splits={splits}");
-        assert_eq!(
-            sh(12288, 6144, rows_n, "mxfp8", &[&s]),
-            Some((kind, entry, 2))
-        );
+        let got = sh(12288, 6144, rows_n, "mxfp8", &[&s]);
+        assert_eq!(got, Some((kind, entry, 2)));
     }
-    assert_eq!(mm_entry(&linear(&rows, 6144, 576), 1, "mxfp8"), None);
-    assert!(mm_entry(&linear(&rows, 6144, 576), 4096, "mxfp8").is_some());
-    assert_eq!(mm_entry(&linear(&rows, 128, 64), 8, "mxfp8"), None);
+    assert_eq!(sh(6144, 576, 1, "mxfp8", &[]), None);
+    assert!(sh(6144, 576, 4096, "mxfp8", &[]).is_some());
+    assert_eq!(sh(128, 64, 8, "mxfp8", &[]), None);
     // Fused epilogues: residual, bias, SwiGLU, mul, silu, GELU, bias+residual.
     let base = linear(&rows, 4096, 12288);
-    let out_ty = base.nodes[base.entries[0].outputs[0].node.0 as usize]
-        .ty
-        .clone();
+    let y = base.entries[0].outputs[0].node.0 as usize;
+    let out_ty = base.nodes[y].ty.clone();
     let (eb, em) = ("tessera_mm_bf16", "tessera_mm_mxfp8_r8");
     for (g, reads) in [
         (with_epi(base.clone(), 1), 3),
@@ -168,19 +139,13 @@ fn fast_mm_selection() {
         (with_stage(base.clone(), Stage::Mul, Some(out_ty)), 3),
         (with_stage(base.clone(), Stage::Act(Act::Silu), None), 2),
     ] {
-        assert_eq!(mm_entry(&g, 16, "bf16"), Some((bf, eb, reads)));
-        assert_eq!(mm_entry(&g, 8, "mxfp8"), Some((mx, em, reads)));
+        assert_eq!(mm_entry(&g, 16, "bf16", &[]), Some((bf, eb, reads)));
+        assert_eq!(mm_entry(&g, 8, "mxfp8", &[]), Some((mx, em, reads)));
     }
-    for mode in [6u8, 7] {
-        assert_eq!(
-            mm_entry(&with_epi(base.clone(), mode), 16, "bf16"),
-            Some((bf, eb, 3))
-        );
+    for (mode, entry, reads) in [(6u8, eb, 3), (7, eb, 3), (8, "tessera_mm_bf64", 4)] {
+        let got = mm_entry(&with_epi(base.clone(), mode), 16, "bf16", &[]);
+        assert_eq!(got, Some((bf, entry, reads)));
     }
-    assert_eq!(
-        mm_entry(&with_epi(base, 8), 16, "bf16"),
-        Some((bf, "tessera_mm_bf64", 4))
-    );
 }
 /// Fast-path diagnostics report rule and hardware rejections accurately.
 #[test]
@@ -205,10 +170,9 @@ fn lowering_report_diagnostics() {
     let r = exp(&g_unaligned, 1, &dev_of(cuda, mxfp8));
     assert!(r.has_fallbacks());
     let msg = r.format(10);
-    assert!(
-        msg.contains("fast_gemv") && msg.contains("k=608 is not a multiple of 128"),
-        "{msg}"
-    );
+    for want in ["fast_gemv", "k=608 is not a multiple of 128"] {
+        assert!(msg.contains(want), "{msg}");
+    }
     let warn = r.warning("--explain-lowering").expect("warning");
     for want in ["warning: lowering fell off fast path", "--explain-lowering"] {
         assert!(warn.contains(want), "{warn}");
@@ -219,10 +183,9 @@ fn lowering_report_diagnostics() {
     let r = exp(&g_ok, 8, &dev_of(cuda_no_bf16, BF16_FORM));
     assert!(r.has_fallbacks());
     let msg = r.format(10);
-    assert!(
-        msg.contains("fast_mm") && msg.contains("requires fp16 tensor tiles"),
-        "{msg}"
-    );
+    for want in ["fast_mm", "requires fp16 tensor tiles"] {
+        assert!(msg.contains(want), "{msg}");
+    }
     assert!(!exp(&g_unaligned, 1, &dev_of(metal, mxfp8)).has_fallbacks());
     let g_mx = linear(&rows, 6144, 6144);
     let sm121 = sm121_platform();
@@ -248,6 +211,12 @@ fn fast_mm_loads() {
         (4096, 12288, 16, b, bf, "bf16", false),
         (12288, 4096, 16, b, bf, "bf16_ks2", false),
         (36864, 1536, 8, b, bs, "bf16_sk", false),
+        (2304, 24, 8, b, bs, "bf16_sk", false),
+        (256, 24, 8, b, bf, "bf16_ks2", false),
+        (6144, 576, 72, x, ms, "mxfp8_r64_dbuf_sk", true),
+        (256, 64, 8, x, mx, "mxfp8_r8", true),
+        (2304, 512, 8, x, ms, "mxfp8_r8_sk", true),
+        (2304, 3072, 256, x, mx, "mxfp8_r64_dbuf", true),
         (6144, 4096, 8, x, mx, "mxfp8_r8", true),
         (6144, 576, 8, x, ms, "mxfp8_r8_sk", true),
         (12288, 6144, 16, x, mx, "mxfp8_r16", true),
@@ -273,12 +242,10 @@ fn fast_mm_loads() {
         assert!(load.trip.loads > 0.0 && load.trip.width > 0.0, "{entry}");
         assert_eq!(load.trip.e4m3 > 0.0, want_e4m3, "{entry}");
     }
-    let sh_bf = |k, n, sp: &[&str]| mm_shaped(&linear(&rows, k, n), 16, "bf16", with_knobs(sp));
+    let sh_bf = |k, n, sp: &[&str]| mm_entry(&linear(&rows, k, n), 16, "bf16", sp);
     for (k, n, groups, e) in [(12288, 4096, 0, ""), (4096, 12288, 2048, "_ks2")] {
-        let (sp, e) = (
-            format!("fast_mm_bf16:split_groups={groups}"),
-            format!("tessera_mm_bf16{e}"),
-        );
+        let sp = format!("fast_mm_bf16:split_groups={groups}");
+        let e = format!("tessera_mm_bf16{e}");
         assert_eq!(sh_bf(k, n, &[&sp]), Some((bf, e.as_str(), 2)));
     }
     let g_mx = linear(&rows, 6144, 6144);
@@ -409,10 +376,8 @@ fn bf16_inputs_skip_widen() {
                     .iter()
                     .any(|s| fixed_src(&*s.kernel).1.contains(d))
             };
-            assert!(
-                has("#define X_BF16 1") && has("#define Y_BF16 1"),
-                "{w_form} {rows}"
-            );
+            let both = has("#define X_BF16 1") && has("#define Y_BF16 1");
+            assert!(both, "{w_form} {rows}");
         }
     }
 }
@@ -477,11 +442,8 @@ fn norm_mxfp8_graph(rows_max: u64) -> Graph {
         });
         push_node(g, Op::Weight(idx), vec![], ty)
     };
-    let nw = push_w(
-        &mut g,
-        "norm",
-        TensorType::new(vec![DimExpr::Const(4096)], DType::F32),
-    );
+    let norm_ty = TensorType::new(vec![DimExpr::Const(4096)], DType::F32);
+    let nw = push_w(&mut g, "norm", norm_ty);
     let rms = Op::Row(Row(vec![Stage::RmsNorm { eps: 1e-5 }]));
     let norm = push_node(&mut g, rms, vec![sum, nw], ty.clone());
     let w2_ty = g.nodes[w1.0 as usize].ty.clone();
@@ -538,24 +500,16 @@ fn bf16_norm_blk_knobs() {
             ("fast_mm_bf16", tag)
         };
         let sp = format!("{k}:{f}_min_blocks={v}");
-        let (want_e, want_d) = (
-            format!("tessera_mm_{tag}"),
-            format!("#define MM_{}_BLK {v}", tag.to_uppercase()),
-        );
+        let want_e = format!("tessera_mm_{tag}");
+        let want_d = format!("#define MM_{}_BLK {v}", tag.to_uppercase());
         let t0 = pinned_tree(g, m, bf16.clone(), Knobs::default());
         let t1 = pinned_tree(g, m, bf16.clone(), with_knobs(&[&sp]));
-        let (d0, d1) = (
-            &prop(&t0, t0.outputs[0].0).expect(&sp)[0],
-            &prop(&t1, t1.outputs[0].0).expect(&sp)[0],
-        );
+        let d0 = &prop(&t0, t0.outputs[0].0).expect(&sp)[0];
+        let d1 = &prop(&t1, t1.outputs[0].0).expect(&sp)[0];
         let ((e0, s0), (e1, s1)) = (fixed_src(&*d0.kernel), fixed_src(&*d1.kernel));
         assert_eq!((e0, e1), (want_e.as_str(), want_e.as_str()), "{sp}");
-        assert!(
-            !s0.starts_with(&want_d)
-                && s1.starts_with(&want_d)
-                && d0.kernel.load_key() != d1.kernel.load_key(),
-            "{sp}"
-        );
+        let ok = !s0.starts_with(&want_d) && s1.starts_with(&want_d);
+        assert!(ok && d0.kernel.load_key() != d1.kernel.load_key(), "{sp}");
     };
     chk(&g_tall, 128, propose_mm, "bf64", 3);
     chk(&g_sk, 64, propose_mm, "bf64_sk", 3);
@@ -576,10 +530,8 @@ fn bf16_norm_blk_knobs() {
     let w_un = wide("fast_mm_mxfp8_sk:splits=1");
     assert_eq!(w_un, ("tessera_mm_mxfp8_r8", false));
     assert_eq!(wide("fast_mm_mxfp8_sk:splits=1,rows=8..8"), w_un);
-    assert_eq!(
-        wide("fast_mm_mxfp8_sk:splits=1,rows=16..16").0,
-        "tessera_mm_mxfp8_r8_sk"
-    );
+    let r8_sk = wide("fast_mm_mxfp8_sk:splits=1,rows=16..16").0;
+    assert_eq!(r8_sk, "tessera_mm_mxfp8_r8_sk");
     // Verify plan-Rows scoping when tensor rows are 2*Rows.
     let scale_rows = |mut g: Graph| -> Graph {
         let r2 = DimExpr::Mul(Box::new(Rows.into()), Box::new(2u64.into()));
@@ -626,9 +578,8 @@ fn bf16_norm_blk_knobs() {
 #[test]
 fn mx8_epilogue_reads() {
     let base = linear(&[Dim::bounded(Rows, 512)], 6144, 6144);
-    let out_ty = base.nodes[base.entries[0].outputs[0].node.0 as usize]
-        .ty
-        .clone();
+    let y = base.entries[0].outputs[0].node.0 as usize;
+    let out_ty = base.nodes[y].ty.clone();
     let tanh = with_stage(base.clone(), Stage::Act(Act::Tanh), None);
     for g in [
         with_epi(base.clone(), 1),
@@ -640,7 +591,6 @@ fn mx8_epilogue_reads() {
         assert_eq!(load.reads.len(), 3, "{entry}");
     }
 }
-
 /// Six 4 MB sibling weights stream on GB10, like serving.
 #[test]
 fn gb10_sibling_rows() {
@@ -652,19 +602,40 @@ fn gb10_sibling_rows() {
     let mut g = sib_graph(&[Dim::bounded(Rows, 8)], 2048, 2048, 6);
     for i in 0..6 {
         let y = g.entries[0].outputs[i].node;
-        let (op, ty) = (
-            Op::Row(Row(vec![Stage::Scale(1.0)])),
-            g.nodes[y.0 as usize].ty.clone(),
-        );
+        let op = Op::Row(Row(vec![Stage::Scale(1.0)]));
+        let ty = g.nodes[y.0 as usize].ty.clone();
         g.entries[0].outputs[i].node = push_node(&mut g, op, vec![y], ty);
     }
     let fused = |s: &tessera_lower::Step| matches!(s.kernel.source(), Source::Fixed { entry, .. } if entry.contains("_r8_m"));
     let any = |r| {
-        lower(&g, 0, &[(Rows, r)], &dev)
-            .unwrap()
-            .steps
-            .iter()
-            .any(fused)
+        let plan = lower(&g, 0, &[(Rows, r)], &dev).unwrap();
+        plan.steps.iter().any(fused)
     };
     assert_eq!((any(2), any(4), any(8)), (false, false, true));
+}
+#[test]
+fn int4_knobs() {
+    let (i4, sk, rs) = ("fast_mm_int4", "fast_mm_int4_sk", [Dim::bounded(Rows, 256)]);
+    let ng = |p, s| Knobs::default().parse(&format!("{p}:{s}")).is_err();
+    let bs = "evict=2 min_blocks=9 wide_min_blocks=7 tall_min_blocks=3 wide_rows=9 tall_rows=65";
+    assert!(bare_bounds(int4_source(), Backend::Cuda) == 0 && bs.split(' ').all(|s| ng(i4, s)));
+    let (h, s, q) = (linear(&rs, 6144, 38720), linear(&rs, 4096, 512), "int4_g32");
+    let e = |m, sp| mm_entry(&h, m, q, &[&format!("{i4}:{sp}")]).unwrap().1;
+    assert!(ng(sk, "tall_min_blocks=3") && e(15, "tall_rows=8") == "tessera_mm_int4_r64");
+    assert!(e(6, "wide_rows=4") == "tessera_mm_int4_r16" && e(24, "tall_rows=32").ends_with("r16"));
+    let run = |t: &Tree| propose_mm(t, t.outputs[0].0).unwrap();
+    let rd = "fast_mm_int4_sk:reduce_min_blocks=4";
+    for (g, p, sf) in [(&h, i4, ""), (&s, sk, "_sk")] {
+        for (m, w, k) in [(4, "r8", ""), (15, "r16", "wide_"), (60, "r64", "tall_")] {
+            let b = run(&mm_tree(g, m, q, Knobs::default()));
+            let (sp, we) = (format!("{p}:{k}min_blocks=1"), format!("{w}{sf}"));
+            let ka = with_knobs(&[&sp, "fast_mm_int4:evict=1", rd]);
+            let a = run(&mm_tree(g, m, q, ka));
+            let ((be, bs), (_, s0)) = (fixed_src(&*b[0].kernel), fixed_src(&*a[0].kernel));
+            assert!(be.ends_with(&we) && bs == int4_source() && s0.contains("MM_I4_EVICT 1"));
+            assert!(s0.contains(&format!("#define MM_I4_{}_BLK 1", we.to_uppercase())));
+            assert!((0..b.len()).all(|i| b[i].kernel.load_key() != a[i].kernel.load_key()));
+            assert!(b.len() < 2 || fixed_src(&*a[1].kernel).1.contains("#define MM_RED_BLK 4"));
+        }
+    }
 }

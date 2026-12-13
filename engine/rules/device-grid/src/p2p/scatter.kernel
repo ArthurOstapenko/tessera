@@ -115,10 +115,10 @@ P2P_FN void rs_reduce_one(
     }
     P2P_IF_W (P2P_W_VAL != WIRE_F32) {
         uint2 w = P2P_W_CALL(pack_wire4)(acc P2P_W_ARG);
-        P2P_CAST(P2P_GLOBAL uint2*, self_slot)[j] = w;
+        store_u2_at(self_slot, j, w);
         acc = P2P_W_CALL(unpack_wire4)(w P2P_W_ARG);
     } else {
-        P2P_CAST(P2P_GLOBAL float4*, self_slot)[j] = acc;
+        P2P_W_CALL(store_peer4)(self_slot, j, acc P2P_W_ARG);
     }
     store_io4(dst, j, acc, aligned_dst, io_bf16);
 }

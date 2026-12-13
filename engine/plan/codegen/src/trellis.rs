@@ -15,21 +15,21 @@ tessera_mem::trellis_fns!(kernel_fns);
 pub trait LoadBook {
     /// Bits in a state.
     const BITS: u32;
-    /// Whether a state holds two weights.
-    const PAIRS: bool;
+    /// Weights one state holds: 1, 2, or 4.
+    const GROUP: u32;
 
-    /// Weight `odd` of `state`, in a kernel.
+    /// Weight `sub` of `state`, in a kernel.
     fn weight(_: u32, _: u32) -> f32 {
         device()
     }
 
     /// `weight` as a tree.
-    fn weight_inline(state: impl Pass<Expr>, odd: impl Pass<Expr>) -> Inline;
+    fn weight_inline(state: impl Pass<Expr>, sub: impl Pass<Expr>) -> Inline;
 }
 
 /// Codebook types, and a form's helpers in each.
 macro_rules! kernel_books {
-    ($(($book:ident, $name:literal, $suffix:literal, $bits:literal, $pairs:literal,
+    ($(($book:ident, $name:literal, $suffix:literal, $bits:literal, $group:literal,
         $weight:ident),)*) => {
         /// Codebooks as types.
         pub mod book {
@@ -42,20 +42,20 @@ macro_rules! kernel_books {
         $(
             impl LoadBook for book::$book {
                 const BITS: u32 = $bits;
-                const PAIRS: bool = $pairs;
+                const GROUP: u32 = $group;
 
-                fn weight_inline(state: impl Pass<Expr>, odd: impl Pass<Expr>) -> Inline {
-                    $weight::body_inline(state, odd)
+                fn weight_inline(state: impl Pass<Expr>, sub: impl Pass<Expr>) -> Inline {
+                    $weight::body_inline(state, sub)
                 }
             }
         )*
 
         /// The one-element and four-element helpers of a form.
-        fn decoders<const K2: u32>(name: &'static str, codebook: Codebook) -> [Helper; 2] {
+        fn decoders<const K4: u32>(name: &'static str, codebook: Codebook) -> [Helper; 2] {
             match codebook {
                 $(Codebook::$book => [
-                    one_ir::<book::$book, K2>(name),
-                    four_ir::<book::$book, K2>(name),
+                    one_ir::<book::$book, K4>(name),
+                    four_ir::<book::$book, K4>(name),
                 ],)*
             }
         }
@@ -77,36 +77,36 @@ tessera_mem::codebooks!(kernel_books);
 
 /// A swapped word pair as 32 stream bits.
 #[helper("form_{name}_pair")]
-fn pair<const K2: u32>(#[build] name: &'static str, t: Buf<U8>, q: u32) -> u32 {
-    t.word(4 * (q % (4 * K2)))
+fn pair<const K4: u32>(#[build] name: &'static str, t: Buf<U8>, q: u32) -> u32 {
+    t.word(4 * (q % (2 * K4)))
 }
 
 /// 32 stream bits from bit `s`, wrapping at the end.
 #[helper("form_{name}_win")]
-fn win<const K2: u32>(#[build] name: &'static str, t: Buf<U8>, s: u32) -> u32 {
+fn win<const K4: u32>(#[build] name: &'static str, t: Buf<U8>, s: u32) -> u32 {
     let q = s >> 5;
     let sh = s & 31;
-    let hi = pair::<K2>(name, t, q);
+    let hi = pair::<K4>(name, t, q);
     if sh == 0 {
         hi
     } else {
-        (hi << sh) | (pair::<K2>(name, t, q + 1) >> (32 - sh))
+        (hi << sh) | (pair::<K4>(name, t, q + 1) >> (32 - sh))
     }
 }
 
-/// Weight `odd` of window `w`: pair half, or next code.
+/// Weight `sub` of window `w`: group lane, or next code.
 #[helper("form_{name}_lane")]
-fn lane<B: LoadBook, const K2: u32>(#[build] name: &'static str, w: u32, odd: u32) -> f32 {
-    if B::PAIRS {
-        B::weight(w >> (32 - B::BITS), odd)
+fn lane<B: LoadBook, const K4: u32>(#[build] name: &'static str, w: u32, sub: u32) -> f32 {
+    if B::GROUP > 1 {
+        B::weight(w >> (32 - B::BITS), sub)
     } else {
-        B::weight(w >> (32 - B::BITS - (K2 / 2) * odd), 0)
+        B::weight(w >> (32 - B::BITS - (K4 / 4) * sub), 0)
     }
 }
 
 /// The tile holding `T[row][col]` of matrix `m`.
 #[helper("form_{name}_tile")]
-fn tile<const K2: u32>(
+fn tile<const K4: u32>(
     #[build] name: &'static str,
     p: Buf<U8>,
     m: u32,
@@ -121,72 +121,74 @@ fn tile<const K2: u32>(
     let base = if (side & 0x8000_0000) != 0 {
         (entry.word(0) as u64) | ((entry.word(4) as u64) << 32)
     } else {
-        HEAD as u64 + m as u64 * (inp / 16) as u64 * (out / 16) as u64 * (16 * K2) as u64
+        HEAD as u64 + m as u64 * (inp / 16) as u64 * (out / 16) as u64 * (8 * K4) as u64
     };
-    p + (base + t * (16 * K2) as u64)
+    p + (base + t * (8 * K4) as u64)
 }
 
 /// Element `i` of a `[out][in]` matrix at `p`.
 #[helper("form_{name}")]
-fn one<B: LoadBook, const K2: u32>(#[build] name: &'static str, p: Buf<U8>, i: u64) -> f32 {
+fn one<B: LoadBook, const K4: u32>(#[build] name: &'static str, p: Buf<U8>, i: u64) -> f32 {
     let inp = p.word(0);
     let elems = inp as u64 * p.word(4) as u64;
     let m = (i / elems) as u32;
     let n = i - m as u64 * elems;
     let c = (n / inp as u64) as u32;
     let row = (n - c as u64 * inp as u64) as u32;
-    let t = tile::<K2>(name, p, m, row, c);
+    let t = tile::<K4>(name, p, m, row, c);
     let j = slot::body(row % 16, c % 16);
-    let odd = if B::PAIRS { j % 2 } else { 0 };
-    lane::<B, K2>(
+    let sub = if B::GROUP > 1 { j % B::GROUP } else { 0 };
+    lane::<B, K4>(
         name,
-        win::<K2>(name, t, start::body::<K2>(B::BITS, B::PAIRS, j)),
-        odd,
+        win::<K4>(name, t, start::body::<K4>(B::BITS, B::GROUP, j)),
+        sub,
     )
 }
 
 /// Four along a row: codes `j`, `j+1`, `j+8`, `j+9`.
 #[helper("form_{name}_x4")]
-fn four<B: LoadBook, const K2: u32>(#[build] name: &'static str, p: Buf<U8>, i: u64) -> F32x4 {
+fn four<B: LoadBook, const K4: u32>(#[build] name: &'static str, p: Buf<U8>, i: u64) -> F32x4 {
     let inp = p.word(0);
     let elems = inp as u64 * p.word(4) as u64;
     let m = (i / elems) as u32;
     let n = i - m as u64 * elems;
     let c = (n / inp as u64) as u32;
     let row = (n - c as u64 * inp as u64) as u32;
-    let t = tile::<K2>(name, p, m, row, c);
+    let t = tile::<K4>(name, p, m, row, c);
     let j = slot::body(row % 16, c % 16);
-    let a = win::<K2>(name, t, start::body::<K2>(B::BITS, B::PAIRS, j));
-    let b = win::<K2>(name, t, start::body::<K2>(B::BITS, B::PAIRS, j + 8));
+    let sub = if B::GROUP == 4 { j % 4 } else { 0 };
+    let a = win::<K4>(name, t, start::body::<K4>(B::BITS, B::GROUP, j));
+    let b = win::<K4>(name, t, start::body::<K4>(B::BITS, B::GROUP, j + 8));
     F32x4::new(
-        lane::<B, K2>(name, a, 0),
-        lane::<B, K2>(name, a, 1),
-        lane::<B, K2>(name, b, 0),
-        lane::<B, K2>(name, b, 1),
+        lane::<B, K4>(name, a, sub),
+        lane::<B, K4>(name, a, sub + 1),
+        lane::<B, K4>(name, b, sub),
+        lane::<B, K4>(name, b, sub + 1),
     )
 }
 
 /// Code `j` of the tile at `t`.
 #[helper("form_{name}_code")]
-fn code<B: LoadBook, const K2: u32>(#[build] name: &'static str, t: Buf<U8>, j: u32) -> f32 {
-    let odd = if B::PAIRS { j % 2 } else { 0 };
-    lane::<B, K2>(
+fn code<B: LoadBook, const K4: u32>(#[build] name: &'static str, t: Buf<U8>, j: u32) -> f32 {
+    let sub = if B::GROUP > 1 { j % B::GROUP } else { 0 };
+    lane::<B, K4>(
         name,
-        win::<K2>(name, t, start::body::<K2>(B::BITS, B::PAIRS, j)),
-        odd,
+        win::<K4>(name, t, start::body::<K4>(B::BITS, B::GROUP, j)),
+        sub,
     )
 }
 
 /// Codes `j`, `j+1`, `j+8`, `j+9` of the tile at `t`.
 #[helper("form_{name}_quad")]
-fn quad<B: LoadBook, const K2: u32>(#[build] name: &'static str, t: Buf<U8>, j: u32) -> F32x4 {
-    let a = win::<K2>(name, t, start::body::<K2>(B::BITS, B::PAIRS, j));
-    let b = win::<K2>(name, t, start::body::<K2>(B::BITS, B::PAIRS, j + 8));
+fn quad<B: LoadBook, const K4: u32>(#[build] name: &'static str, t: Buf<U8>, j: u32) -> F32x4 {
+    let sub = if B::GROUP == 4 { j % 4 } else { 0 };
+    let a = win::<K4>(name, t, start::body::<K4>(B::BITS, B::GROUP, j));
+    let b = win::<K4>(name, t, start::body::<K4>(B::BITS, B::GROUP, j + 8));
     F32x4::new(
-        lane::<B, K2>(name, a, 0),
-        lane::<B, K2>(name, a, 1),
-        lane::<B, K2>(name, b, 0),
-        lane::<B, K2>(name, b, 1),
+        lane::<B, K4>(name, a, sub),
+        lane::<B, K4>(name, a, sub + 1),
+        lane::<B, K4>(name, b, sub),
+        lane::<B, K4>(name, b, sub + 1),
     )
 }
 
@@ -229,11 +231,11 @@ macro_rules! mix_helpers {
             let t = mix_tile($name, p, m, row, c);
             let j = slot::body(row % 16, c % 16);
             if k == 2 {
-                $each::<B, 4>(k2, t, j)
+                $each::<B, 8>(k2, t, j)
             } else if k == 3 {
-                $each::<B, 6>(k3, t, j)
+                $each::<B, 12>(k3, t, j)
             } else {
-                $each::<B, 8>(k4, t, j)
+                $each::<B, 16>(k4, t, j)
             }
         }
     )*};
@@ -276,32 +278,37 @@ impl Load for TrellisMix {
     }
 }
 
-impl<const K2: u32> Load for Trellis<K2> {
+impl<const K4: u32> Load for Trellis<K4> {
     coded_load!();
     fn codes(&self) -> Option<&'static dyn Load> {
-        form_for_half(K2, self.codebook).filter(|_| self.rotated)
+        form_for_quarter(K4, self.codebook).filter(|_| self.rotated)
     }
     fn decoder(&self, wide: bool) -> Option<Helper> {
-        let [one, four] = decoders::<K2>(self.name, self.codebook);
+        let [one, four] = decoders::<K4>(self.name, self.codebook);
         Some(if wide { four } else { one })
     }
     fn header(&self) -> Vec<Helper> {
-        decoders::<K2>(self.name, self.codebook).into()
+        decoders::<K4>(self.name, self.codebook).into()
     }
+}
+
+/// The form for `k4 / 4` bits a weight in `codebook`.
+pub fn form_for_quarter(k4: u32, codebook: Codebook) -> Option<&'static dyn Load> {
+    named(tessera_mem::trellis::form_for_quarter(k4, codebook)?.name())
 }
 
 /// The form for `k2 / 2` bits a weight in `codebook`.
 pub fn form_for_half(k2: u32, codebook: Codebook) -> Option<&'static dyn Load> {
-    named(tessera_mem::trellis::form_for_half(k2, codebook)?.name())
+    form_for_quarter(k2.checked_mul(2)?, codebook)
 }
 
 /// The form for `k` bits a weight in `codebook`.
 pub fn form_for(k: u32, codebook: Codebook) -> Option<&'static dyn Load> {
-    form_for_half(k.checked_mul(2)?, codebook)
+    form_for_quarter(k.checked_mul(4)?, codebook)
 }
 
 macro_rules! register_trellis {
-    ($(($book:ident, $suffix:literal, $k2:literal, $kname:literal, $plain:ident, $turned:ident, $kind:literal),)*) => {
+    ($(($book:ident, $suffix:literal, $k4:literal, $kname:literal, $plain:ident, $turned:ident, $kind:literal),)*) => {
         $(
             form!(tessera_mem::trellis::$plain);
             form!(tessera_mem::trellis::$turned);

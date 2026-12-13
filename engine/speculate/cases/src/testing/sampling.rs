@@ -340,6 +340,7 @@ fn think_phase_sampling() {
         think_phase: Some((phase, phase.start())),
         seed: 77,
         pos: 0,
+        draft_temp_cap: None,
     };
     let (r0, r1, r2) = (
         [1.5f32, 1.8, 0.2, 1.7],

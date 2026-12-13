@@ -24,10 +24,12 @@ pub enum Row {
     SignedSqrt,
     Sin,
     Cos,
+    /// Multiplies by `max(min(operand, s), -s)`.
+    MulClamp,
 }
 
 impl Row {
-    const ALL: [Row; 18] = [
+    const ALL: [Row; 19] = [
         Row::Add,
         Row::Mul,
         Row::Square,
@@ -46,6 +48,7 @@ impl Row {
         Row::SignedSqrt,
         Row::Sin,
         Row::Cos,
+        Row::MulClamp,
     ];
 
     pub fn code(self) -> u32 {
@@ -58,7 +61,7 @@ impl Row {
 
     /// Whether the stage reads an operand row.
     pub fn reads(self) -> bool {
-        matches!(self, Row::Add | Row::Mul)
+        matches!(self, Row::Add | Row::Mul | Row::MulClamp)
     }
 }
 
@@ -134,5 +137,9 @@ pub fn apply(stage: Row, out: &mut [f32], b: &[f32], s: f32) {
         }),
         Row::Sin => each(out, f32::sin),
         Row::Cos => each(out, f32::cos),
+        Row::MulClamp => out
+            .iter_mut()
+            .zip(b)
+            .for_each(|(o, x)| *o *= x.min(s).max(-s)),
     }
 }

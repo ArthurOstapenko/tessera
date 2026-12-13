@@ -136,7 +136,7 @@ fn df2p_open_and_config() {
     let sp = offer.raw_span(cb).unwrap().unwrap();
     let mut got = vec![0u8; sp.bytes as usize];
     let f = sp.file.as_deref().unwrap();
-    std::os::unix::fs::FileExt::read_exact_at(f, &mut got, sp.offset).unwrap();
+    tessera_engine::kv::file_at::FileExt::read_exact_at(f, &mut got, sp.offset).unwrap();
     assert_eq!(
         (&*sp.dtype, sp.shape, got),
         ("BF16", vec![200, 32], offer.packed(cb).unwrap())

@@ -123,6 +123,8 @@ fn near_narrow_parity() {
                 )
                 .pinned(pins);
             dev.knobs.parse("near_narrow_cuda:enable=1").unwrap();
+            // The 64x64 `fast_mm_bf16_near` tile also takes these sizes.
+            let dev = dev.favoring("near_narrow_cuda");
             let g = near_conv_graph(pixels as u64, cin as u64, cout as u64, dt);
             let plan = lower(&g, 0, &[(Seqs, 1)], &dev).unwrap();
             assert!(

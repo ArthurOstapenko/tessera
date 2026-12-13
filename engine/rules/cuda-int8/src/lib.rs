@@ -31,9 +31,14 @@ tessera_device::device_module!(
 tessera_lower::knob_table! {
     kernel "cuda_int8_g" as Tune;
     warps = 4, knob 1..=8;
+    warps = 8, rows 1..=1, chip "sm_121";
     rn = 4, knob 1..=8;
+    g128_rn, knob 1..=8, unset;
+    g128_rn = 2, rows 7..=8, chip "sm_121";
     min_rows = 9, knob 2..=4096;
     swizzle = 8, knob 1..=64;
+    fast_pipe = 1, knob 0..=1;
+    pipe_min_rows = 129, knob 1..=4096;
 }
 
 /// Each int8 group form and its group size.
@@ -76,7 +81,7 @@ fn entry_for(m: usize, tall: bool) -> &'static str {
     launches = kernel_launches,
     shape = kernel_shape(self),
     load = kernel_load,
-    load_key = load_key((self.m, self.n, self.k, self.group, self.io, self.warps, self.rn, self.swizzle, self.tall)),
+    load_key = load_key((self.m, self.n, self.k, self.group, self.io, self.warps, self.rn, self.swizzle, self.tall, self.fast_pipe)),
 )]
 struct Int8G {
     m: usize,
@@ -90,6 +95,7 @@ struct Int8G {
     /// Output tiles in one band the matmul walks down.
     swizzle: usize,
     tall: bool,
+    fast_pipe: bool,
     form: &'static dyn Stored,
 }
 
@@ -102,8 +108,15 @@ impl Int8G {
 
 fn kernel_needs(k: &Int8G) -> Needs {
     if k.tall {
-        let row = (STAGE + 2 * STAGE / k.group + 4).next_multiple_of(8);
-        let stage = TILE[1] * row + TILE[0] * STAGE * 2;
+        let cb = STAGE + 2 * STAGE / k.group;
+        let row = if cb.is_multiple_of(8) {
+            cb
+        } else {
+            (cb + 4).next_multiple_of(8)
+        };
+        let stages = if k.fast_pipe { 2 } else { 1 };
+        let sx_cols = if k.fast_pipe { STAGE / 2 } else { STAGE };
+        let stage = stages * TILE[1] * row + TILE[0] * sx_cols * 2;
         return Needs {
             dynamic_shared: stage.max(64 * 132 * 4),
             ..needs(Backend::Cuda, 0, 256)
@@ -125,8 +138,13 @@ fn kernel_emits(k: &Int8G, form: &dyn Stored) -> bool {
 }
 
 fn kernel_source(k: &Int8G) -> Source {
-    let mut defs = vec![("I8G_G", k.group), ("I8G_WARPS", k.warps), ("I8G_RN", k.rn)];
-    defs.push(("I8G_SW", k.swizzle));
+    let mut defs = vec![
+        ("I8G_G", k.group),
+        ("I8G_WARPS", k.warps),
+        ("I8G_RN", k.rn),
+        ("I8G_SW", k.swizzle),
+        ("I8G_FAST_PIPE", usize::from(k.fast_pipe)),
+    ];
     for (flag, name) in k.io.into_iter().zip(["X_BF16", "Y_BF16"]) {
         if flag {
             defs.push((name, 1));
@@ -174,7 +192,10 @@ fn kernel_load(k: &Int8G, _: usize) -> Option<Load> {
     // Tiles re-read x per output tile, w per row tile.
     let (reads, trips, trip) = match k.tall {
         true => (
-            vec![w_bytes * (down as f64).sqrt(), x_bytes * across as f64],
+            vec![
+                w_bytes * (down as f64).sqrt(),
+                x_bytes * (across as f64).sqrt(),
+            ],
             (k.k / 16) as f64,
             Ops {
                 bf16_flops: (2 * TILE[0] * TILE[1] * 16 / threads) as f64,
@@ -236,6 +257,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         if !fits {
             return None;
         }
+        let rn = if group == 128 {
+            tune.g128_rn().unwrap_or(tune.rn())
+        } else {
+            tune.rn()
+        };
+        let fast_pipe = tune.fast_pipe() != 0 && (!tall || site.m >= tune.pipe_min_rows());
         let kernel = Int8G {
             m: site.m,
             n: site.n,
@@ -243,9 +270,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             group,
             io: [site.x_bf16, site.y_bf16],
             warps: tune.warps(),
-            rn: tune.rn(),
+            rn,
             swizzle: tune.swizzle(),
             tall,
+            fast_pipe,
             form: site.form,
         };
         let draft = Draft::new(kernel, [site.x_t, site.w_t], site.m * site.n);

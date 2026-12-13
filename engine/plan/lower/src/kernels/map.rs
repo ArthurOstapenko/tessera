@@ -82,6 +82,8 @@ pub enum MapStage {
     Act(Act),
     Sin,
     Cos,
+    /// Multiplies by `max(min(operand, c), -c)`.
+    MulClamp(f32),
 }
 
 /// `out = stages(x, operands..)`. Empty `stages` makes a copy.
@@ -133,6 +135,7 @@ impl MapStage {
             MapStage::Act(Act::SignedSqrt) => (Row::SignedSqrt, 0.0),
             MapStage::Sin => (Row::Sin, 0.0),
             MapStage::Cos => (Row::Cos, 0.0),
+            MapStage::MulClamp(c) => (Row::MulClamp, *c),
         }
     }
 }
@@ -227,6 +230,20 @@ fn act_expr(a: Act) -> Expr {
     }
 }
 
+/// `min(e, hi)` as a negated max. NaN gives `hi`.
+fn min_expr(e: Expr, hi: f32) -> Expr {
+    let neg = |e| Expr::Neg(Box::new(e));
+    neg(Expr::Call(
+        Intrinsic::Max,
+        vec![neg(e), Expr::Float(f64::from(-hi))],
+    ))
+}
+
+/// `max(e, lo)`. NaN gives `lo`.
+fn max_expr(e: Expr, lo: f32) -> Expr {
+    Expr::Call(Intrinsic::Max, vec![e, Expr::Float(f64::from(lo))])
+}
+
 /// Statements running `stages` on `v`. `operand` gives each read.
 fn stage_stmts(stages: &[MapStage], operand: &dyn Fn(usize) -> Expr) -> Vec<Stmt> {
     let mut taken = 0;
@@ -258,20 +275,16 @@ fn stage_stmts(stages: &[MapStage], operand: &dyn Fn(usize) -> Expr) -> Vec<Stmt
                 Expr::var("v"),
                 Expr::Float(f64::from(*by)),
             )),
-            MapStage::Min(hi) => {
-                let neg = |e| Expr::Neg(Box::new(e));
-                assign(neg(Expr::Call(
-                    Intrinsic::Max,
-                    vec![neg(Expr::var("v")), Expr::Float(f64::from(-*hi))],
-                )))
-            }
-            MapStage::Max(lo) => assign(Expr::Call(
-                Intrinsic::Max,
-                vec![Expr::var("v"), Expr::Float(f64::from(*lo))],
-            )),
+            MapStage::Min(hi) => assign(min_expr(Expr::var("v"), *hi)),
+            MapStage::Max(lo) => assign(max_expr(Expr::var("v"), *lo)),
             MapStage::Act(a) => assign(act_expr(*a)),
             MapStage::Sin => assign(Expr::Call(Intrinsic::Sin, vec![Expr::var("v")])),
             MapStage::Cos => assign(Expr::Call(Intrinsic::Cos, vec![Expr::var("v")])),
+            MapStage::MulClamp(c) => {
+                taken += 1;
+                let held = max_expr(min_expr(operand(taken - 1), *c), -*c);
+                assign(Expr::bin(BinOp::Mul, Expr::var("v"), held))
+            }
         })
         .collect()
 }
@@ -305,7 +318,7 @@ pub fn finish(after: &After, sum: Expr, at: Expr) -> Vec<Stmt> {
 
 /// How many operands `stages` read, besides their input.
 pub fn operands(stages: &[MapStage]) -> usize {
-    let reads = |s: &&MapStage| matches!(s, MapStage::Add | MapStage::Mul);
+    let reads = |s: &&MapStage| matches!(s, MapStage::Add | MapStage::Mul | MapStage::MulClamp(_));
     stages.iter().filter(reads).count()
 }
 
@@ -329,6 +342,7 @@ fn stage_tag(stage: &MapStage) -> (u8, u32) {
         MapStage::Act(_) => (6, stage.row().0.code()),
         MapStage::Sin => (8, 0),
         MapStage::Cos => (9, 0),
+        MapStage::MulClamp(v) => (10, v.to_bits()),
     }
 }
 

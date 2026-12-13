@@ -1,16 +1,16 @@
 //! Split-K decode kernels and knob helpers for `picked_trellis`.
 
-use super::moe::{BLOCK, SMEM, THREADS, picked_needs};
-use super::{arg_bits, elem, is_k2_form, trellis_source_with};
+use super::moe::picked_needs;
+use super::tune::PickedTune;
+use super::{DTR_SMEM, arg_bits, elem, is_k2_form, is_q7x, trellis_source_with};
 use crate::{Backend, f32_only, io_defs, needs};
 use tessera_graph::Order;
-use tessera_linear::io::x_accepts;
+use tessera_linear::io::{BLOCK, THREADS, x_accepts};
+use tessera_linear::trellis_form::{allow_split_k, global_experts, is_batched};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::sites::Coded;
 use tessera_lower::{Arg, Draft, Kernel, Knobs, Launch, Load, Read, Shape, Source, Step, T, Tree};
-
-use super::tune::PickedTune;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DecodeKnobs {
@@ -52,18 +52,15 @@ impl DecodeKnobs {
 
     /// Appends the defines of an ungrouped entry.
     fn push_plain(self, out: &mut Vec<(&'static str, usize)>, generic: bool) {
-        if let Some(c) = self.chunk {
-            out.push(("PTR_CHUNK", c as usize));
-        }
-        if let Some(ev) = self.evict {
-            out.push(("PTR_EVICT", ev as usize));
-        }
-        if !generic {
-            if let Some(mb) = self.min_blocks {
-                out.push(("PTR_K3_MIN_BLOCKS", mb as usize));
+        let mb = if generic {
+            ("PTR_GEN_MIN_BLOCKS", self.gen_min_blocks)
+        } else {
+            ("PTR_K3_MIN_BLOCKS", self.min_blocks)
+        };
+        for (def, val) in [("PTR_CHUNK", self.chunk), ("PTR_EVICT", self.evict), mb] {
+            if let Some(v) = val {
+                out.push((def, v as usize));
             }
-        } else if let Some(mb) = self.gen_min_blocks {
-            out.push(("PTR_GEN_MIN_BLOCKS", mb as usize));
         }
     }
 
@@ -81,16 +78,27 @@ impl DecodeKnobs {
 pub(crate) fn pf_blk(entry: &str, bm: usize, spec_k2: bool) -> (&'static str, u32) {
     if entry.ends_with("_gen") && !spec_k2 {
         ("DTR_GEN_BLK", 2)
-    } else if bm == 8 {
-        ("DTR_T1_BLK", 4)
-    } else if bm == 16 {
-        ("DTR_T2_BLK", 3)
     } else {
-        ("DTR_T4_BLK", 2)
+        match bm {
+            8 => ("DTR_T1_BLK", 4),
+            16 => ("DTR_T2_BLK", 3),
+            _ => ("DTR_T4_BLK", 2),
+        }
     }
 }
 
 const MAX_SPLIT_MIN_BLOCKS: u32 = 4;
+pub(crate) fn wide_k2_def(codes: &[(u32, u32)]) -> Option<(&'static str, usize, usize)> {
+    const WIDE: [((u32, u32), &str, usize); 3] = [
+        ((12, 5), "TRELLIS_K6", 3072),
+        ((10, 5), "TRELLIS_K5", 2560),
+        ((9, 3), "TRELLIS_K4P5", 2304),
+    ];
+    WIDE.iter()
+        .enumerate()
+        .find(|(_, (c, ..))| codes.contains(c))
+        .map(|(i, &(_, d, w))| (d, 2 - i, w))
+}
 
 /// Uniform mcg/mul1/pmul1x k2/k3/k4 entry dispatch for `mma.cu`.
 macro_rules! book_k_entry {
@@ -105,11 +113,77 @@ macro_rules! book_k_entry {
             (4, 4) => concat!($($pfx,)* "k2_pmul1x", $sfx),
             (4, 6) => concat!($($pfx,)* "k3_pmul1x", $sfx),
             (4, 8) => concat!($($pfx,)* "k4_pmul1x", $sfx),
+            (6, 3) => concat!($($pfx,)* "k0p75_q7x", $sfx),
+            (6, 4) => concat!($($pfx,)* "k1_q7x", $sfx),
+            (6, 5) => concat!($($pfx,)* "k1p25_q7x", $sfx),
             _ => $gen,
         }
     };
 }
 pub(crate) use book_k_entry;
+
+/// One picked prefill entry and its BF16 variants.
+macro_rules! pre_row {
+    ($($part:tt),*) => {
+        [
+            concat!($($part),*),
+            concat!($($part,)* "_ob"),
+            concat!($($part,)* "_yb"),
+            concat!($($part,)* "_yob"),
+            concat!($($part,)* "_mwb"),
+            concat!($($part,)* "_omwb"),
+        ]
+    };
+}
+
+/// Picked prefill entry rows in `prefill.cu` for `$nt` tile rows.
+macro_rules! pre_rows {
+    ($nt:literal, $k2:expr, $turned:expr, $book:expr, $bits:expr) => {
+        match ($k2, $turned, $book, $bits) {
+            (true, _, 3, 9) => pre_row!("ptr_pre", $nt, "_pmul_k9"),
+            (true, _, 3, _) => pre_row!("ptr_pre", $nt, "_pmul_k2"),
+            (true, _, 5, 12) => pre_row!("ptr_pre", $nt, "_m1f_k12"),
+            (true, _, 5, 10) => pre_row!("ptr_pre", $nt, "_m1f_k10"),
+            (true, _, 5, _) => pre_row!("ptr_pre", $nt, "_m1f_k2"),
+            (true, _, 4, _) => pre_row!("ptr_pre", $nt, "_pmul1x_k2"),
+            (true, _, 2, _) => pre_row!("ptr_pre", $nt, "_pmcgx_k2"),
+            (true, _, 1, _) => pre_row!("ptr_pre", $nt, "_mul1_f16"),
+            (true, _, 6, _) => pre_row!("ptr_pre", $nt, "_q7x_f16"),
+            (true, _, _, _) => pre_row!("ptr_pre", $nt, "_mcg_f16"),
+            (false, true, 0, 4) => pre_row!("ptr_pre", $nt, "_k2_mcg_t"),
+            (false, true, 0, 6) => pre_row!("ptr_pre", $nt, "_k3_mcg_t"),
+            (false, true, 0, 8) => pre_row!("ptr_pre", $nt, "_k4_mcg_t"),
+            (false, true, 1, 4) => pre_row!("ptr_pre", $nt, "_k2_mul1_t"),
+            (false, true, 1, 6) => pre_row!("ptr_pre", $nt, "_k3_mul1_t"),
+            (false, true, 1, 8) => pre_row!("ptr_pre", $nt, "_k4_mul1_t"),
+            (false, true, 4, 4) => pre_row!("ptr_pre", $nt, "_k2_pmul1x_t"),
+            (false, true, 4, 6) => pre_row!("ptr_pre", $nt, "_k3_pmul1x_t"),
+            (false, true, 4, 8) => pre_row!("ptr_pre", $nt, "_k4_pmul1x_t"),
+            (false, true, 6, 3) => pre_row!("ptr_pre", $nt, "_k0p75_q7x_t"),
+            (false, true, 6, 4) => pre_row!("ptr_pre", $nt, "_k1_q7x_t"),
+            (false, true, 6, 5) => pre_row!("ptr_pre", $nt, "_k1p25_q7x_t"),
+            (false, true, 2, 6) => pre_row!("ptr_pre", $nt, "_t"),
+            (false, true, 2, 8) => pre_row!("ptr_pre", $nt, "_k4_t"),
+            (false, true, 2, _) => pre_row!("ptr_pre", $nt, "_pmcgx_t"),
+            (false, _, _, _) => pre_row!("ptr_pre", $nt, "_gen"),
+        }
+    };
+}
+
+/// Entry variants for picked trellis prefill.
+pub(crate) fn pre_entry_row(
+    bm: usize,
+    k2: bool,
+    turned: bool,
+    book: u32,
+    bits: u32,
+) -> [&'static str; 6] {
+    if bm == 128 {
+        pre_rows!(16, k2, turned, book, bits)
+    } else {
+        pre_rows!(8, k2, turned, book, bits)
+    }
+}
 
 /// Defines for one uniform-book entry in `mma.cu`.
 pub(crate) fn single_book_only(
@@ -124,6 +198,11 @@ pub(crate) fn single_book_only(
             ("MMA_ONLY_BOOK", book as usize),
             ("MMA_ONLY_K", k2 / 2),
             ("MMA_ONLY_K2", k2),
+        ]);
+    } else if site.turned && is_q7x(book) && matches!(bits, 3..=5) {
+        defs.extend([
+            ("MMA_ONLY_BOOK", book as usize),
+            ("MMA_ONLY_K2", bits as usize),
         ]);
     }
 }
@@ -159,7 +238,7 @@ fn split_accepts(k: &PickedTrellisSplit, input: usize, form: &dyn Stored) -> boo
 /// Fills per-K-block decode trip ops and occupancy bounds for `picked_trellis`.
 pub(crate) fn apply_decode_trip(site: Coded, load: &mut Load) {
     let block_bytes = site.form.bytes(BLOCK * BLOCK) as f64 / THREADS as f64;
-    load.group_bytes = SMEM as f64;
+    load.group_bytes = DTR_SMEM as f64;
     load.flight = block_bytes;
     load.trip.fresh = 1.0;
     load.trip.loads = 1.0;
@@ -197,30 +276,22 @@ pub(super) fn split_load(k: &PickedTrellisSplit, _: usize) -> Option<Load> {
 
 fn split_launches(k: &PickedTrellisSplit, step: &Step) -> Vec<Launch> {
     let s = &k.site;
-    let shape = Shape::Grid {
-        across: (s.n / BLOCK) * k.ks,
-        down: s.rows,
-        threads: THREADS,
-    };
-    let su = s.read_su(step, 3);
-    let args = vec![
+    let shape = Shape::grid(((s.n / BLOCK) * k.ks, s.rows), THREADS);
+    let mut args = vec![
         step.read(0),
         step.read(1),
         step.read(2),
-        su,
+        s.read_su(step, 3),
         step.out(),
-        Arg::count(s.rows),
-        Arg::count(s.n),
-        Arg::count(s.k),
-        Arg::count(s.count),
-        Arg::count(s.repeat),
-        Arg::count(s.first),
+    ];
+    args.extend([s.rows, s.n, s.k, s.count, s.repeat, s.first].map(Arg::count));
+    args.extend([
         Arg::value(&arg_bits(k.bits, k.book)),
         Arg::value(&k.book),
         Arg::count(usize::from(s.turned)),
         Arg::count(k.ks),
-    ];
-    vec![Launch { args, shape }]
+    ]);
+    crate::one_launch(args, shape)
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -236,14 +307,8 @@ fn split_launches(k: &PickedTrellisSplit, step: &Step) -> Vec<Launch> {
     launches = split_launches,
     load = split_load,
     load_key = tessera_lower::load_key((
-        self.site.rows,
-        self.site.n,
-        self.site.k,
-        self.site.count,
-        self.site.repeat,
-        self.site.turned,
-        self.site.form.name(),
-        (self.site.x_bf16, self.ks, self.dk.evict),
+        [self.site.rows, self.site.n, self.site.k, self.site.count, self.site.repeat, self.ks],
+        (self.site.turned, self.site.x_bf16, self.dk.evict, self.site.form.name()),
     )),
     unproven,
 )]
@@ -317,14 +382,7 @@ fn reduce_launches(k: &PickedTrellisReduce, step: &Step) -> Vec<Launch> {
     ];
     args.extend([s.rows, s.n, s.count, s.first, k.ks, turned].map(Arg::count));
     args.extend([Arg::value(&s.post), Arg::value(&s.cap)]);
-    vec![Launch {
-        args,
-        shape: Shape::Grid {
-            across: s.n / BLOCK,
-            down: s.rows,
-            threads: 32,
-        },
-    }]
+    crate::one_launch(args, Shape::grid((s.n / BLOCK, s.rows), 32))
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -340,13 +398,8 @@ fn reduce_launches(k: &PickedTrellisReduce, step: &Step) -> Vec<Launch> {
     launches = reduce_launches,
     load = reduce_load,
     load_key = tessera_lower::load_key((
-        self.site.rows,
-        self.site.n,
-        self.site.turned,
-        self.site.post,
-        self.site.y_bf16,
-        self.site.o_bf16,
-        self.ks,
+        [self.site.rows, self.site.n, self.ks],
+        (self.site.turned, self.site.post, self.site.y_bf16, self.site.o_bf16),
     )),
     unproven,
 )]
@@ -412,6 +465,10 @@ pub(crate) fn propose_split(
         return None;
     }
     let tune = PickedTune::at(&tree.knobs, crate::plan_target(tree, site.rows));
+    let ex = global_experts(tree, reads[1], site.count);
+    if !allow_split_k(site.rows, ex, is_batched(tree), tune.split_k().is_some()) {
+        return None;
+    }
     let max_blks = tune.split_k_max_blocks();
     let base_blks = (site.n / BLOCK) * site.rows;
     if max_blks > 0 && base_blks > max_blks {

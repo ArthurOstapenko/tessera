@@ -342,6 +342,8 @@ fn stage_owned_budget() {
     let g = mla::stepper::<mla::RotatedMoe>(&cfg);
     let mut r = Recipe::default();
     r.shape.set("ranks:own_rows", 4).unwrap();
+    // Staging probes lower each row bucket up to the batch.
+    r.shape.set("batch:rows", 4).unwrap();
     // Sequential single-thread open of two ranks must not block.
     let open = |context, memory| {
         let guard = sizer::sizing();
@@ -420,4 +422,64 @@ fn stage_owned_budget() {
     assert!(!e0.last_logits(&rows).unwrap().0.is_empty());
     e0.dismiss().unwrap();
     peer.join().unwrap();
+}
+
+#[test]
+fn tapped_own_rows() {
+    for multimodal in [false, true] {
+        let mut c = mla::Config::glm53_small();
+        c.stack.taps = vec![1, 2];
+        c.multimodal = multimodal;
+        let g0 = tessera_graph::trim(&mla::stepper::<mla::RotatedMoe>(&c), 0).unwrap();
+        let sh = tessera_graph::shard_mode(
+            &g0,
+            &tessera_graph::Parts::even(4),
+            &|_, _, _, _| true,
+            tessera_graph::MoeShard::Tp,
+        )
+        .unwrap();
+        for g in [
+            sh.graph.clone(),
+            tessera_graph::split_batch(&sh.graph, 0).unwrap(),
+        ] {
+            let plain = tessera_graph::own_rows(&g).unwrap();
+            let attn = tessera_graph::own_rows_attn(&g).unwrap();
+            tessera_graph::verify(&plain).unwrap();
+            tessera_graph::verify(&attn).unwrap();
+        }
+    }
+    let graph = || {
+        let mut c = mla::Config::glm53_small();
+        c.stack.taps = vec![1, 2];
+        mla::stepper::<mla::RotatedMoe>(&c)
+    };
+    with_ranks(
+        graph,
+        &Recipe::default(),
+        16,
+        true,
+        |e| e.set_own_rows(4),
+        |lead, alone| {
+            let rows = [row(0, 5, 0), row(0, 7, 1), row(0, 9, 2), row(0, 2, 3)];
+            let (lt, lh) = lead.step_taps(&rows).unwrap();
+            let (at, ah) = alone.step_taps(&rows).unwrap();
+            assert_eq!(lt, at);
+            assert_eq!(lh.len(), ah.len());
+            let max_diff = lh
+                .iter()
+                .zip(&ah)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-3, "tap max_diff={max_diff}");
+            let kernels = lead.kernels();
+            assert!(
+                kernels.contains_key("reduce_scatter"),
+                "missing RS: {kernels:?}"
+            );
+            assert!(
+                kernels.contains_key("gather_rows"),
+                "missing GR: {kernels:?}"
+            );
+        },
+    );
 }

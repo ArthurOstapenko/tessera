@@ -1,8 +1,6 @@
 //! Selection of CUDA decode for long batches of distinct slots.
-
 use tessera_attention as _;
 use tessera_cuda_rocm_attention as _;
-
 mod common;
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::{self, Context, Rows, Segments};
@@ -43,7 +41,7 @@ fn cuda_slot_io() {
         .pinned(pins);
     let p = plan(&g, 8192, 32, 32, &dev);
     let e = step(&p, "flash_sunk_cuda").unwrap().kernel.entry();
-    assert_eq!(&*e, "cuda_flash_sunk_256_fp8_xbf16_ybf16");
+    assert_eq!(&*e, "cuda_flash_sunk_v2_256_fp8_xbf16_ybf16");
 }
 
 /// Flash grid blocks and the extra block argument.
@@ -59,31 +57,22 @@ fn flash_grid(p: &Plan) -> (usize, Arg) {
 fn cuda_mixed_spread() {
     let dev = Device::guess(&Settings::default()).on(common::igpu());
     let g = common::kept_graph_seqs(64, Mask::Causal, 8192, 2048, 128, false);
-    // One prompt keeps 32 query blocks per head.
-    assert_eq!(
-        flash_grid(&plan(&g, 8192, 2048, 1, &dev)),
-        (32 * 24, Arg::count(0))
-    );
-    // 63 more slots add 63 blocks per head.
-    assert_eq!(
-        flash_grid(&plan(&g, 8192, 2048, 64, &dev)),
-        (95 * 24, Arg::count(63))
-    );
     let serial = common::with_knobs(&dev, &["flash_sunk_cuda:spread=0"]);
-    assert_eq!(
-        flash_grid(&plan(&g, 8192, 2048, 64, &serial)),
-        (32 * 24, Arg::count(0))
-    );
+    // Spread adds one block per extra slot per head.
+    for (segs, d, blocks, extra) in [(1, &dev, 32, 0), (64, &dev, 95, 63), (64, &serial, 32, 0)] {
+        let got = flash_grid(&plan(&g, 8192, 2048, segs, d));
+        assert_eq!(got, (blocks * 24, Arg::count(extra)), "segments={segs}");
+    }
 }
 
 /// One step's Q, K, V, slots and positions.
 fn rows_in(rng: &mut Noise, dim: usize, slots: Vec<u32>, positions: Vec<u32>) -> Vec<Tensor> {
     let n = slots.len();
-    let mut fill = |shape| common::draw_scaled(shape, 0.35, rng);
+    let mut fill = |shape: &[usize]| rng.scaled(shape, false, 0.35);
     vec![
-        fill(vec![n, 24, dim]),
-        fill(vec![n, 8, dim]),
-        fill(vec![n, 8, dim]),
+        fill(&[n, 24, dim]),
+        fill(&[n, 8, dim]),
+        fill(&[n, 8, dim]),
         Tensor::u32(vec![n], slots),
         Tensor::u32(vec![n], positions),
     ]
@@ -116,8 +105,11 @@ fn spread_parity(
         let a = common::run_step(spread.as_mut(), inputs);
         let b = common::run_step(walk.as_mut(), inputs);
         let (a, b) = (a.floats().unwrap(), b.floats().unwrap());
-        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-        assert_eq!(bits(a), bits(b), "step {i}: spread and serial differ");
+        assert_eq!(
+            common::bits(a),
+            common::bits(b),
+            "step {i}: spread and serial differ"
+        );
         let w = want[0].floats().unwrap();
         let (cos, diff) = (cosine_f32(a, w), max_abs_diff(a, w));
         assert!(
@@ -180,10 +172,9 @@ fn cuda_mixed_spread_parity() {
         .pinned(Pins::default().kept(FP8_FORM));
     let p8 = lower(&g, 0, &few, &dev8).unwrap();
     let entry = step(&p8, "flash_sunk_cuda").map(|s| s.kernel.entry());
-    assert!(!native || entry.as_deref() == Some("cuda_flash_sunk_128_fp8"));
+    assert!(!native || entry.as_deref() == Some("cuda_flash_sunk_v2_128_fp8"));
     let one = rows_in(&mut rng, 128, split, pos);
     spread_parity(&settings, (&g, &few[..]), &dev8, &[one], (0.995, 8e-2));
-
     // FP8 D=256: 130 rows, one inner start at row 129.
     let g256 = common::kept_graph_seqs(2, Mask::Causal, 256, 130, 256, false);
     let sizes256 = [(Context, 256), (Rows, 130), (Segments, 2)];
@@ -192,10 +183,9 @@ fn cuda_mixed_spread_parity() {
     let late = rows_in(&mut rng, 256, slots, (0..130).collect());
     let p256 = lower(&g256, 0, &sizes256, &dev8).unwrap();
     let entry = step(&p256, "flash_sunk_cuda").map(|s| s.kernel.entry());
-    assert!(!native || entry.as_deref() == Some("cuda_flash_sunk_256_fp8"));
+    assert!(!native || entry.as_deref() == Some("cuda_flash_sunk_v2_256_fp8"));
     let case = (&g256, &sizes256[..]);
     spread_parity(&settings, case, &dev8, &[fill, late], (0.995, 8e-2));
-
     // BF16 KV + BF16 I/O live parity across d=64/128/256.
     let pins = Pins::default()
         .kept(BF16_FORM)
@@ -205,15 +195,16 @@ fn cuda_mixed_spread_parity() {
     let sz_bf = [(Context, 128), (Rows, 72), (Segments, 2)];
     let sl: Vec<u32> = [0; 40].into_iter().chain([1; 32]).collect();
     let ps: Vec<u32> = (0..40).chain(0..32).collect();
-    for (d, m, e) in [
-        (64u64, Mask::Causal, "cuda_flash_sunk_64_bf16_xbf16_ybf16"),
-        (128, Mask::Back(31), "cuda_flash_sunk_128_bf16_xbf16_ybf16"),
-        (256, Mask::Causal, "cuda_flash_sunk_256_bf16_xbf16_ybf16"),
+    for (d, m) in [
+        (64u64, Mask::Causal),
+        (128, Mask::Back(31)),
+        (256, Mask::Causal),
     ] {
+        let e = format!("cuda_flash_sunk_v2_{d}_bf16_xbf16_ybf16");
         let g = common::kept_graph_seqs(2, m, 128, 72, d, false);
         let p = lower(&with_bf16_x(g.clone()), 0, &sz_bf, &dev_bf).unwrap();
         let got_e = step(&p, "flash_sunk_cuda").map(|s| s.kernel.entry());
-        assert_eq!(got_e.as_deref(), Some(e));
+        assert_eq!(got_e.as_deref(), Some(e.as_str()));
         let mut ins = rows_in(&mut rng, d as usize, sl.clone(), ps.clone());
         let want = run_kept(&g, &[], &mut Store::default(), 0, &ins).unwrap();
         let q = BF16_FORM.pack(ins[0].floats().unwrap());
@@ -235,8 +226,8 @@ fn check_dec_bound(
     t.check_prefix(&[spec], pfx, true);
     let (p0, p1) = (t.plan(&[]), t.plan(&[spec]));
     let (m0, m1) = (
-        common::find_step(&p0, t.rule, Some(merge)),
-        common::find_step(&p1, t.rule, Some(merge)),
+        common::rule_step(&p0, t.rule, Some(merge)),
+        common::rule_step(&p1, t.rule, Some(merge)),
     );
     assert!(!common::fixed_src(m1.kernel.source(), t.be).starts_with(pfx));
     assert_eq!(m0.kernel.load_key(), m1.kernel.load_key());
@@ -266,7 +257,6 @@ fn decode_bounds_knobs() {
         "rocm_decode_sunk:long_verify_seen=8193",
     ];
     common::assert_bad_knobs(&dev, &bad);
-
     let g = common::kept_graph_seqs(64, Mask::Causal, 32_768, 64, 128, false);
     let (sz_cu, sz_tc) = (
         [(Context, 8192), (Rows, 8), (Segments, 1)],
@@ -274,22 +264,39 @@ fn decode_bounds_knobs() {
     );
     let kt =
         |g, sizes, base, be, rule, nm| common::KnobTarget::new(g, sizes, base, be, rule, Some(nm));
-    let (mb2, tmb2) = (
-        "cuda_decode_sunk:min_blocks=2",
-        "cuda_decode_sunk:tc_min_blocks=2",
-    );
+    let mb2 = "cuda_decode_sunk:min_blocks=2";
+    let tmb2 = "cuda_decode_sunk:tc_min_blocks=2";
     let t_cu = kt(&g, &sz_cu, &dev, Backend::Cuda, cu, "cuda_decode_split");
     let p_cu = "#define DEC_CUDA_MIN_BLOCKS 2\n";
     check_dec_bound(&t_cu, "cuda_decode_merge", mb2, p_cu, Some(tmb2));
-
     let dev_tc = dev
         .clone()
         .pinned(Pins::default().kept(FP8_FORM))
         .with_compute(Compute::Bf16);
-    let t_tc = kt(&g, &sz_tc, &dev_tc, Backend::Cuda, tc, "cuda_decode_split");
+    let tc_sm121 = kt(&g, &sz_tc, &dev_tc, Backend::Cuda, tc, "cuda_decode_split").plan(&[]);
+    let tc_src = common::fixed_src(
+        common::rule_step(&tc_sm121, tc, Some("cuda_decode_split"))
+            .kernel
+            .source(),
+        Backend::Cuda,
+    );
+    assert!(tc_src.contains("DEC_TC_MIN_BLOCKS 2\n") && tc_src.contains("DEC_TC_KV_L1 1\n"));
+    let mut p89 = common::igpu();
+    p89.arch = "sm_89".into();
+    let dev_tc89 = Device::guess(&Settings::default())
+        .on(p89)
+        .pinned(Pins::default().kept(FP8_FORM))
+        .with_compute(Compute::Bf16);
+    let t_tc = kt(
+        &g,
+        &sz_tc,
+        &dev_tc89,
+        Backend::Cuda,
+        tc,
+        "cuda_decode_split",
+    );
     let p_tc = "#define DEC_TC_MIN_BLOCKS 2\n";
     check_dec_bound(&t_tc, "cuda_decode_merge", tmb2, p_tc, Some(mb2));
-
     let mk_rc = |a| Device::guess(&Settings::default()).on(common::test_platform("rocm", a, 65536));
     let (rocm, rocm12) = (mk_rc("gfx1151"), mk_rc("gfx1201"));
     let gr = common::kept_graph_seqs(2, Mask::Causal, 2048, 64, 128, false);
@@ -300,15 +307,14 @@ fn decode_bounds_knobs() {
         "#define DEC_ROCM_WAVES 3\n",
     );
     check_dec_bound(&t_rc, "rocm_decode_merge", w3, p_rc, None);
-
     // gfx1201 caps waves_per_eu=3 to 2 to stay within occupancy.
     let t12 = kt(&gr, &sz_rc, &rocm12, Backend::Rocm, rc, "rocm_decode_split");
     let (p2, p3) = (
         t12.plan(&["rocm_decode_sunk:waves_per_eu=2"]),
         t12.plan(&[w3]),
     );
-    let s2 = common::find_step(&p2, rc, t12.name);
-    let s3 = common::find_step(&p3, rc, t12.name);
+    let s2 = common::rule_step(&p2, rc, t12.name);
+    let s3 = common::rule_step(&p3, rc, t12.name);
     let s3_src = common::fixed_src(s3.kernel.source(), Backend::Rocm);
     assert!(s3_src.starts_with("#define DEC_ROCM_WAVES 2\n"));
     assert_eq!(s2.kernel.load_key(), s3.kernel.load_key());
@@ -316,7 +322,6 @@ fn decode_bounds_knobs() {
     assert_eq!((splits(&p11, rc), splits(&p12, rc)), (8, 16));
     let k11 = step(&p11, rc).unwrap().kernel.source();
     assert!(common::fixed_src(k11, Backend::Rocm).contains("DEC_SUNK_GC 4\n"));
-
     // Plan Rows=4 drives rows= and chip= scoping on 2*Rows graph.
     let g2 = common::doubled_kept_graph(2, 8192, 64, 128);
     let sz2 = [(Context, 8192), (Rows, 4), (Segments, 1)];

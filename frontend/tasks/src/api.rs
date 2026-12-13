@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tessera_chat::{Message, MessagePart, RenderOptions, ResponseParser};
 pub use tessera_engine::Read;
+pub use tessera_engine::codec::audio::AudioCodec;
 use tessera_engine::{Penalties, Sampling, VisualPrompt};
 
 /// The served model's name and context size.
@@ -272,9 +273,14 @@ pub trait Generator: Send + Sync {
         None
     }
 
+    /// The audio codec, when an audio encoder is attached.
+    fn audio_codec(&self) -> Option<&'static dyn AudioCodec> {
+        None
+    }
+
     /// Audio encoder identifier advertised on `/v1/models`, when attached.
     fn audio_model(&self) -> Option<&'static str> {
-        None
+        self.audio_codec().map(|c| c.profile().model)
     }
 }
 
@@ -491,6 +497,10 @@ pub use audio::{
     Speech, SpeechChunk, SpeechInfo, SpeechParams, SpeechSink, SpeechStep, StreamAsr,
     StreamAsrConfig, StreamAsrInfo, TextSpeechReq, TranscriptDelta, VadDetector, WordTimestamp,
 };
+mod detect;
+pub use detect::{
+    BoundingBox, Detect, DetectInfo, DetectRequest, DetectResult, DetectTiming, Detection,
+};
 
 /// Reads and changes a running model's recipe, as JSON.
 pub trait Tune: Send + Sync {
@@ -658,6 +668,7 @@ pub struct Model {
     pub diarize: Option<Arc<dyn Diarize>>,
     pub speech: Option<Arc<dyn Speech>>,
     pub stream_asr: Option<Arc<dyn StreamAsr>>,
+    pub detect: Option<Arc<dyn Detect>>,
     /// Unknown request fields refuse the request. Else they warn.
     pub strict: bool,
     /// Counts requests that ask for a profile, when enabled.

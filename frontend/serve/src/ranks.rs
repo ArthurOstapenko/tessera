@@ -1,21 +1,26 @@
 //! One served model over several ranks.
 
 use std::net::{SocketAddr, TcpListener};
+use std::sync::Arc;
 use std::time::Duration;
 use tessera_engine::DType;
 use tessera_engine::comm::{Error as CommError, Fabric, Transport};
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::sums::Sum;
 use tessera_engine::{Engine, Graph, Grid, Knobs, MoeShard, Place, Recipe, Settings};
+use tessera_frontend_comm::mentat::{ClusterSession, MentatConfig, ResolvedCluster, ShapeMode};
 use tessera_frontend_comm::{
     LinkInfo, Sums, arx_sums, choose_sums, exchange_caps, grid, join, meet, p2p, ports, resident,
     resolve_link, sockets, sockets_within, sum_wire_flag, sums_flag,
 };
+use tessera_frontend_settings::MentatEnv;
 
 /// The flags for `Ranks::flag`.
 pub const FLAGS: &str = "[--rank <n> --peers <ip:port>,... [--parts <a>,<b>,...] \
 [--verbs <dev>[:<gid>],... | --ring <prev>,.../<next>,...] [--sums auto|host|grid|arx|p2p|whole] \
-[--sum-wire f32|bf16|f16|fp8] [--moe ep|ep+<n>|tp|tp<n>]]";
+[--sum-wire f32|bf16|f16|fp8] [--moe ep|ep+<n>|tp|tp<n>] \
+[--mentat <addr> [--group <name>] [--ranks <n>] [--head <ip|host>] \
+[--mentat-shape mesh|ring] [--peer-port <port>] [--join-timeout <secs>]]]";
 
 /// Sums and control transports, any grid, and resolved link speed.
 pub(crate) type Links = ([Box<dyn Transport>; 2], Grids, LinkInfo);
@@ -51,13 +56,22 @@ pub struct Ranks {
     moe: MoeShard,
     /// A bound listener for this rank. `None`: bind at join.
     listener: Option<TcpListener>,
+    /// Whether `--rank` was passed explicitly on the CLI.
+    rank_set: bool,
+    /// Optional mentat peering and announcement configuration.
+    mentat: MentatConfig,
+    /// Live mentat cluster session while running.
+    session: Option<Arc<ClusterSession>>,
 }
 
 impl Ranks {
     /// Takes `flag value`. `None` if either is bad.
     pub(crate) fn flag(&mut self, flag: &str, value: &str) -> Option<()> {
         match flag {
-            "--rank" => self.rank = value.parse().ok()?,
+            "--rank" => {
+                self.rank = value.parse().ok()?;
+                self.rank_set = true;
+            }
             "--peers" => {
                 let peers = value.split(',').map(|a| a.parse().ok());
                 self.peers = peers.collect::<Option<_>>()?;
@@ -85,6 +99,15 @@ impl Ranks {
                 let (prev, next) = (ports(prev).ok()?, ports(next).ok()?);
                 self.fabric = Some(Fabric::Ring { prev, next });
             }
+            "--mentat" => self.mentat.addr = Some((!value.is_empty()).then(|| value.into())?),
+            "--group" => self.mentat.group = Some((!value.is_empty()).then(|| value.into())?),
+            "--ranks" => self.mentat.ranks = Some(value.parse::<u32>().ok().filter(|&n| n > 0)?),
+            "--head" => self.mentat.head = Some((!value.is_empty()).then(|| value.into())?),
+            "--mentat-shape" => self.mentat.shape = Some(ShapeMode::parse(value)?),
+            "--peer-port" => {
+                self.mentat.peer_port = Some(value.parse::<u16>().ok().filter(|&p| p > 0)?);
+            }
+            "--join-timeout" => self.mentat.join_timeout = Some(value.parse().ok()?),
             _ => return None,
         }
         Some(())
@@ -96,14 +119,88 @@ impl Ranks {
         self.listener = Some(listener);
     }
 
+    /// Applies `TESSERA_MENTAT*` defaults and checks flag combinations.
+    pub(crate) fn apply_mentat(&mut self, env: &MentatEnv) -> Result<(), String> {
+        let m = &mut self.mentat;
+        m.addr = m.addr.take().or_else(|| env.addr.clone());
+        m.group = m.group.take().or_else(|| env.group.clone());
+        m.head = m.head.take().or_else(|| env.head.clone());
+        (m.ranks, m.peer_port) = (m.ranks.or(env.ranks), m.peer_port.or(env.port));
+        m.join_timeout = m.join_timeout.or(env.timeout);
+        if m.shape.is_none()
+            && let Some(raw) = env.shape.as_deref()
+        {
+            m.shape = Some(
+                ShapeMode::parse(raw)
+                    .ok_or_else(|| format!("TESSERA_MENTAT_SHAPE={raw}: want mesh or ring"))?,
+            );
+        }
+        self.validate_mentat()
+    }
+
+    /// Checks mentat flag combinations without applying env defaults.
+    pub(crate) fn validate_mentat(&self) -> Result<(), String> {
+        self.mentat.validate(!self.peers.is_empty(), self.rank_set)
+    }
+
+    /// Starts mentat registration and election before rank branching.
+    pub(crate) fn start_mentat(
+        &mut self,
+        model: &str,
+        settings: &Settings,
+        progress: &Progress,
+    ) -> Result<Option<Arc<ClusterSession>>, String> {
+        if !self.mentat.enabled() || tessera_engine::sizer::counting() {
+            return Ok(None);
+        }
+        let (session, resolved) = ClusterSession::start(
+            &self.mentat,
+            model,
+            &self.parts,
+            self.fabric.is_some(),
+            settings,
+            &|msg| progress.note(msg),
+        )?;
+        if let Some(ResolvedCluster {
+            rank,
+            peers,
+            fabric,
+        }) = resolved
+        {
+            self.rank = rank;
+            self.peers = peers;
+            if self.fabric.is_none() {
+                self.fabric = fabric;
+            }
+        }
+        self.session = Some(session.clone());
+        Ok(Some(session))
+    }
+
+    /// Marks the active mentat compute agent as serving.
+    pub(crate) fn mark_serving(&self) {
+        if let Some(session) = &self.session {
+            session.mark_serving();
+        }
+    }
+
     /// One engine, with no peers.
     pub(crate) fn alone(&self) -> bool {
+        if self.peers.is_empty() && !self.rank_set {
+            return !self.mentat.enabled() || self.mentat.effective_ranks() <= 1;
+        }
         self.peers.is_empty() && self.rank == 0
     }
 
     /// Total ranks in this run.
     pub(crate) fn count(&self) -> usize {
-        self.peers.len().max(1)
+        if !self.peers.is_empty() {
+            return self.peers.len();
+        }
+        if self.mentat.enabled() {
+            return self.mentat.effective_ranks().max(1) as usize;
+        }
+        1
     }
 
     /// This rank runs rank 0's launches and serves nothing.
@@ -160,14 +257,11 @@ impl Ranks {
         wait: Option<Duration>,
         dual_arx: bool,
     ) -> Result<Option<Links>, String> {
-        if self.peers.is_empty() && self.rank == 0 {
+        if self.alone() {
             return Ok(None);
         }
-        if self.rank as usize >= self.peers.len() {
-            return Err(format!("--rank {} needs --peers with it", self.rank));
-        }
         if tessera_engine::sizer::counting() {
-            let ranks = self.peers.len() as u32;
+            let ranks = self.count() as u32;
             let dry = || {
                 Box::new(DryRank {
                     rank: self.rank,
@@ -175,6 +269,9 @@ impl Ranks {
                 }) as Box<dyn Transport>
             };
             return Ok(Some(([dry(), dry()], Grids::None, LinkInfo::default())));
+        }
+        if self.rank as usize >= self.peers.len() {
+            return Err(format!("--rank {} needs --peers with it", self.rank));
         }
         let joining = progress.step("join ranks", Unit::Items, None);
         let links = self.join_peers(settings, knobs, wait, dual_arx)?;
@@ -209,15 +306,29 @@ impl Ranks {
         wait: Option<Duration>,
         dual_arx: bool,
     ) -> Result<Links, String> {
-        if (self.whole || matches!(self.sums, Sums::Grid | Sums::Arx)) && self.fabric.is_none() {
+        let _release = self.session.as_deref().map(ClaimRelease);
+        if self.session.is_none()
+            && (self.whole || matches!(self.sums, Sums::Grid | Sums::Arx))
+            && self.fabric.is_none()
+        {
             return Err("--sums grid, arx or whole needs --verbs or --ring".into());
         }
         let mut met = self.met(wait)?;
+        let agreed;
+        let fabric = if let Some(session) = &self.session {
+            agreed = session.agree_fabric(&mut *met, self.fabric.as_ref())?;
+            agreed.as_ref()
+        } else {
+            self.fabric.as_ref()
+        };
+        if (self.whole || matches!(self.sums, Sums::Grid | Sums::Arx)) && fabric.is_none() {
+            return Err("--sums grid, arx or whole needs --verbs or --ring".into());
+        }
         let loopback = self.peers.iter().all(|a| a.ip().is_loopback());
-        let caps = exchange_caps(&mut *met, settings, self.fabric.as_ref(), loopback)
-            .map_err(|e| e.to_string())?;
+        let caps =
+            exchange_caps(&mut *met, settings, fabric, loopback).map_err(|e| e.to_string())?;
         if self.whole {
-            let fabric = self.fabric.as_ref().expect("fabric checked");
+            let fabric = fabric.expect("fabric checked");
             let steps = resident(&mut *met, fabric, settings)
                 .map(Grids::Steps)
                 .map_err(|e| e.to_string())?;
@@ -228,7 +339,7 @@ impl Ranks {
         }
         let auto = self.sums == Sums::Auto;
         let mut chosen = choose_sums(self.sums, &caps);
-        let grids = match (chosen, &self.fabric) {
+        let grids = match (chosen, fabric) {
             (Sums::P2p, _) => match p2p(&mut *met, settings, knobs) {
                 Ok(s) => Grids::Sums(s),
                 Err(e) if auto => {
@@ -259,14 +370,11 @@ impl Ranks {
             }
             (Sums::Host | Sums::Auto, _) => Grids::None,
         };
-        let link = resolve_link(&mut *met, chosen, &caps, self.fabric.as_ref())
-            .map_err(|e| e.to_string())?;
+        let link = resolve_link(&mut *met, chosen, &caps, fabric).map_err(|e| e.to_string())?;
         if self.rank == 0 {
             self.log_comms(auto, chosen, &grids, link);
         }
-        let fabric = matches!(grids, Grids::None)
-            .then_some(self.fabric.as_ref())
-            .flatten();
+        let fabric = matches!(grids, Grids::None).then_some(fabric).flatten();
         let both = join(met, fabric).map_err(|e| e.to_string())?;
         Ok((both, grids, link))
     }
@@ -279,19 +387,11 @@ impl Ranks {
                 _ => None,
             })
             .map_or("auto", DType::name);
-        if auto {
-            eprintln!(
-                "rank 0: sums auto -> {} (wire {wire}, link {})",
-                chosen.name(),
-                link.describe()
-            );
-        } else {
-            eprintln!(
-                "rank 0: sums {} (wire {wire}, link {})",
-                chosen.name(),
-                link.describe()
-            );
-        }
+        let (how, link) = (if auto { "auto -> " } else { "" }, link.describe());
+        eprintln!(
+            "rank 0: sums {how}{} (wire {wire}, link {link})",
+            chosen.name()
+        );
     }
 
     /// The engine, over `links` if the rank joined peers.
@@ -306,7 +406,7 @@ impl Ranks {
             None => Engine::open(graph, context, recipe, settings),
             Some(([sums, control], grids, link)) => {
                 let gpu = settings.gpu().is_some();
-                let place = Place::mesh(self.peers.len(), self.parts.clone(), gpu).with_link(
+                let place = Place::mesh(self.count(), self.parts.clone(), gpu).with_link(
                     link.latency,
                     link.rate,
                     link.tag,
@@ -345,6 +445,15 @@ impl Ranks {
             }
         };
         opened.map_err(|e| e.to_string())
+    }
+}
+
+/// Releases a held mentat claim when peer join returns.
+struct ClaimRelease<'a>(&'a ClusterSession);
+
+impl Drop for ClaimRelease<'_> {
+    fn drop(&mut self) {
+        self.0.release_claim();
     }
 }
 

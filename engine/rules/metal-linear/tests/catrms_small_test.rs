@@ -1,15 +1,13 @@
 mod common;
 
-use tessera_kernels as _;
-use tessera_linear as _;
-use tessera_metal_linear as _;
-
 use common::*;
 use tessera_graph::Act;
 use tessera_graph::DimName::Rows;
 use tessera_interp::{Tensor, run};
+use tessera_kernels as _;
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Compute, Device, Pins, Plan, lower};
+use tessera_metal_linear as _;
 use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::Graph;
@@ -59,7 +57,6 @@ fn small_catrms_parity() {
         let g = cat_rms_graph(ka, kb, n_cols, slots_n, 1e-6, post);
         let plan = small_plan(&g, m_rows, &dev);
         assert_eq!(plan.steps[0].kernel.source().entry(), expect_entry);
-
         let w = noise(vec![n_cols as usize, (ka + kb) as usize], &mut draws);
         let wt = [rounded(BF16_FORM, &w)];
         let mut inps = Vec::new();

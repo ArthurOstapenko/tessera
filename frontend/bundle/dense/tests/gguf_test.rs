@@ -1,5 +1,6 @@
 use tessera_bundle_core::testing::tensor_name;
 use tessera_bundle_dense as _;
+use tessera_chat_formats as _;
 use tessera_checkpoint::{GgufTensor, GgufType, Meta, write_gguf};
 use tessera_engine::decoder::{Config, stepper};
 use tessera_engine::form::{F32_FORM, Load, named};

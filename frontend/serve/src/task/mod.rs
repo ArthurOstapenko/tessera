@@ -79,10 +79,8 @@ impl Flag {
     pub const fn count(name: &'static str, value: &'static str) -> Flag {
         let check = |v: &str| v.parse::<usize>().is_ok();
         Flag {
-            name,
-            value,
             check,
-            repeat: false,
+            ..Flag::text(name, value)
         }
     }
 
@@ -198,9 +196,14 @@ impl<'a> Load<'a> {
 
     /// A seat for this model, sized by its files.
     pub fn seat(&self) -> Seated {
-        let files = std::fs::read_dir(&self.options.model).into_iter().flatten();
-        let sizes = files.filter_map(|f| f.ok()?.metadata().ok());
-        let bytes = sizes.filter(|m| m.is_file()).map(|m| m.len()).sum();
+        let bytes = match std::fs::metadata(&self.options.model) {
+            Ok(m) if m.is_file() => m.len(),
+            _ => {
+                let files = std::fs::read_dir(&self.options.model).into_iter().flatten();
+                let sizes = files.filter_map(|f| f.ok()?.metadata().ok());
+                sizes.filter(|m| m.is_file()).map(|m| m.len()).sum()
+            }
+        };
         (self.turns).seat(&self.info.name, self.options.priority, bytes)
     }
 
@@ -214,6 +217,9 @@ impl<'a> Load<'a> {
                     .ranks
                     .follows()
                     .then(|| self.options.ranks.rank());
+                if follower.is_some() {
+                    self.options.ranks.mark_serving();
+                }
                 let seconds = self.started.elapsed().as_secs_f64();
                 tessera_tasks::api::watch::ready(&self.info.name, seconds);
                 let line = ready_line(&self.info.name, follower, seconds);
@@ -238,6 +244,7 @@ impl<'a> Load<'a> {
             diarize: None,
             speech: None,
             stream_asr: None,
+            detect: None,
             strict: self.options.strict,
             asks: self.asks.clone(),
             tune: None,
@@ -365,7 +372,7 @@ pub(crate) fn pick(options: &Options) -> Result<&'static Entry, String> {
 
 pub(crate) use generate::lowering;
 #[cfg(test)]
-pub(crate) use generate::{warm_prefill_rows, warm_rows};
+pub(crate) use generate::{spec_warm_rows, warm_prefill_rows, warm_rows};
 
 /// Refuses `--script` unless `entry` owns that flag.
 pub(crate) fn hooks(options: &Options, entry: &Entry) -> Result<(), String> {

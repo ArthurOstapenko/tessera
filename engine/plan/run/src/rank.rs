@@ -28,6 +28,10 @@ pub struct AddNorm {
     pub wire: DType,
     pub w_bf16: bool,
     pub io_bf16: bool,
+    pub resid_bf16: bool,
+    pub out_bf16: bool,
+    pub save_bf16: bool,
+    pub ar_round_bf16: bool,
 }
 
 /// Parameters for a fused all-reduce and hyper-connection post-mix.
@@ -81,6 +85,18 @@ pub trait Sum {
     /// Queues a fused all-reduce, residual add, and RMS norm.
     fn sum_add_norm(&mut self, _args: AddNorm) -> Result<bool, Error> {
         Ok(false)
+    }
+    /// Queues a fused reduce-scatter, residual add, and RMS norm.
+    fn reduce_scatter_add_norm(&mut self, _args: AddNorm) -> Result<bool, Error> {
+        Ok(false)
+    }
+    /// Reserves device scratch for aliased reduce-scatter norm output.
+    fn prep_rs_scratch(&mut self, _bytes: usize) -> Result<(), Error> {
+        Ok(())
+    }
+    /// Device pointer to reserved reduce-scatter scratch, if at least `bytes`.
+    fn rs_scratch(&self, _bytes: usize) -> Option<u64> {
+        None
     }
     /// Queues a fused all-reduce and hyper-connection post-mix.
     fn sum_hc_post(&mut self, _args: HcPostSum) -> Result<bool, Error> {
@@ -816,6 +832,9 @@ impl Sum for SharedSum {
     fwd_sum!(pdl sum(from: u64, to: u64, len: usize, wire: DType) -> Result<(), Error>);
     fwd_sum!(pdl sum_bf16(from: u64, to: u64, len: usize, wire: DType) -> Result<bool, Error>);
     fwd_sum!(pdl sum_add_norm(args: AddNorm) -> Result<bool, Error>);
+    fwd_sum!(pdl reduce_scatter_add_norm(args: AddNorm) -> Result<bool, Error>);
+    fwd_sum!(mut prep_rs_scratch(bytes: usize) -> Result<(), Error>);
+    fwd_sum!(ref rs_scratch(bytes: usize) -> Option<u64>);
     fwd_sum!(ref supports_split_sum(len: usize, wire: DType, bf16: bool) -> bool);
     fwd_sum!(pdl sum_send(op: SplitSum) -> Result<bool, Error>);
     fwd_sum!(pdl sum_wait(op: SplitSum) -> Result<bool, Error>);

@@ -15,12 +15,17 @@ const KERNEL_GI: &str = include_str!("group_index.cu");
 const SCRATCH_FLOATS: usize = 2 * 1024 * 1024;
 const THREADS: usize = 128;
 const QT_SMEM: usize = 2 * 32 * 136 * 2 + 128;
+const QT_MX8_SMEM: usize = 2 * 32 * 128 + 128;
 
 tessera_registry::knob_table! {
     kernel "fast_group_index";
     score_batch, knob 1..=2048, dynamic;
     tile_groups, knob 32..=8192, dynamic;
     pool_min_blocks, knob 1..=12, unset;
+    pool_min_blocks = 10, chip "sm_120";
+    pool_min_blocks = 10, chip "sm_121";
+    batch_min_blocks, knob 1..=6, unset;
+    mx8 = 1, knob 0..=1;
 }
 
 /// Wide loads each pool thread moves per row.
@@ -231,10 +236,13 @@ fn gpool_launches(k: &FastGroupPool, step: &Step) -> Vec<Launch> {
     emits = gbatch_emits,
     needs = gbatch_needs(self),
     order = Order::PerConfig,
-    source = gi_source("tessera_group_batch", None),
+    source = gi_source(
+        if self.mx8 { "tessera_group_batch_mx8" } else { "tessera_group_batch" },
+        self.min_blocks.map(|v| ("GI_BATCH_MIN_BLOCKS", v as usize)),
+    ),
     launches = gbatch_launches,
     load = gbatch_load,
-    load_key = tessera_lower::load_key(((self.rows, self.max_groups, self.context, self.ratio, self.heads, self.dim, self.tile_groups), (self.group_topk, self.cand_topk, self.kept.name(), self.q_bf16, self.hw_bf16, self.g_fmt, self.tc))),
+    load_key = tessera_lower::load_key(((self.rows, self.max_groups, self.context, self.ratio, self.heads, self.dim, self.tile_groups), (self.group_topk, self.cand_topk, self.kept.name(), self.q_bf16, self.hw_bf16, self.g_fmt, self.tc, self.mx8, self.min_blocks))),
     unproven,
 )]
 struct FastGroupBatch {
@@ -253,12 +261,21 @@ struct FastGroupBatch {
     hw_bf16: bool,
     g_fmt: u8,
     tc: bool,
+    mx8: bool,
+    min_blocks: Option<u32>,
 }
 
 fn gbatch_needs(k: &FastGroupBatch) -> Needs {
+    let smem = if k.mx8 {
+        QT_MX8_SMEM
+    } else if k.tc {
+        QT_SMEM
+    } else {
+        1088
+    };
     Needs {
         fp16_tile: k.tc,
-        ..needs(Backend::Cuda, if k.tc { QT_SMEM } else { 1088 }, 256)
+        ..needs(Backend::Cuda, smem, 256)
     }
 }
 
@@ -392,7 +409,7 @@ fn check_group_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         && site.heads.is_multiple_of(16)
         && site.dim == 128
         && (128usize / ratio).is_multiple_of(8);
-    let tune = Tune::at(&tree.knobs, super::tune::plan_target(tree, rows));
+    let tune = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows));
     let auto_batch = {
         let b = (SCRATCH_FLOATS / max_groups).clamp(1, rows);
         if b >= 8 { (b / 8) * 8 } else { b }
@@ -454,6 +471,8 @@ fn check_group_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         hw_bf16,
         g_fmt,
         tc,
+        mx8: tc && g_fmt == 2 && tune.mx8() != 0,
+        min_blocks: tune.batch_min_blocks().map(|v| v as u32),
     };
     let d1 = Draft::new(
         sel,

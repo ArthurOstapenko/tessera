@@ -12,14 +12,16 @@ use crate::decode::{DenseTune, dense_flags, stripe_count, tile_read};
 use crate::mix::mix_flags;
 use crate::moe_decode::{down_flags, fc1_flags};
 use crate::prefill::{
-    DTR_PREP, PTR_GROUP, PTR_MIX, PTR_MIX_OUT, PTR_OP_MASK, PTR_OUT_BF16, PTR_PRE, PTR_PREP,
-    PTR_ROT_OUT, PTR_SILU_MUL, PTR_TILE_EXTRA, PTR_TILE_OUT, PTR_XSLOT1, PickedPlan, PreMma,
-    frag_len, max_tiles, max_tiles_bm, picked_drafts, pre_bytes, pre_source,
+    DTR_PREP, DensePrep, PTR_GROUP, PTR_MIX, PTR_MIX_OUT, PTR_OP_MASK, PTR_OUT_BF16, PTR_PRE,
+    PTR_PREP, PTR_ROT_OUT, PTR_TILE_EXTRA, PTR_TILE_OUT, PTR_XSLOT1, PickedPlan, PreMma, WT_MAX_K2,
+    dtr_accepts, frag_len, max_pairs, max_tiles, max_tiles_bm, pair_slots, picked_drafts,
+    pre_bytes, pre_source,
 };
+use crate::standalone::{SinglePrep, single_prep_accepts};
 use crate::tune::{MixTune, PickedPrefillTune, PrefillTune};
 use crate::{
     BLOCK, MAX_ROWS, PREFILL, THREADS, dense_meta_red, dense_meta_stripes, down_meta, fc1_meta,
-    parse_book, rows_for,
+    parse_book, prefill_half_ok, rows_for,
 };
 
 fn dense_meta(k2: u32, book: u32, rows: usize) -> (&'static str, &'static str) {
@@ -39,10 +41,12 @@ fn mma(out_bf16: bool, post: u32, dense: bool) -> PreMma {
         bits,
         turned,
         post,
+        cap: 0.0,
         k_top,
         k2,
         book,
         dense,
+        pair: false,
         out_bf16,
         form,
     }
@@ -72,15 +76,23 @@ fn picked_plan() -> PickedPlan {
         w_bf16,
         gk2,
         gbook,
+        gbits: 8,
+        gate_cap: 0.0,
         uk2,
         ubook,
+        ubits: 8,
+        up_cap: 0.0,
+        gate_post: 0,
+        up_post: 0,
         dk2,
         dbook,
+        dbits: 8,
         gate_form,
         up_form,
         down_form,
         y_form,
         w_form,
+        pair: false,
         reads,
     }
 }
@@ -233,7 +245,7 @@ fn entries_match_names() {
 fn mma_emits_stored() {
     let bf = mma(true, PTR_TILE_OUT, true);
     let f32k = mma(false, PTR_TILE_OUT, true);
-    let gp = PTR_ROT_OUT | PTR_TILE_EXTRA | PTR_SILU_MUL | PTR_XSLOT1;
+    let gp = PTR_ROT_OUT | PTR_TILE_EXTRA | PTR_XSLOT1;
     let g = mma(false, gp, false);
     assert!(bf.emits_at(0, BF16_FORM) && !bf.emits_at(0, F32_FORM));
     assert!(f32k.emits_at(0, F32_FORM) && !f32k.emits_at(0, BF16_FORM));
@@ -257,9 +269,9 @@ fn mma_written_width() {
 fn picked_prep_scales() {
     let w = named("trellis_k4_mul1").unwrap();
     let k = &picked_drafts(&picked_plan())[1].kernel;
-    assert!(k.name() == PTR_PREP && k.accepts(2, F32_FORM) && k.accepts(3, F32_FORM));
-    assert!(!k.accepts(2, BF16_FORM) && !k.accepts(3, BF16_FORM));
-    assert!(!k.accepts(2, w) && !k.accepts(4, F32_FORM));
+    assert!(k.name() == PTR_PREP && k.accepts(2, w) && k.accepts(3, w));
+    assert!(!k.accepts(2, F32_FORM) && !k.accepts(3, F32_FORM));
+    assert!(!k.accepts(2, BF16_FORM) && !k.accepts(4, w));
 }
 
 #[test]
@@ -300,21 +312,41 @@ fn prefill_kernel_markers() {
         assert!(PREFILL.contains(&format!("#define INTEL_TRELLIS_{e} ")));
     }
     assert!(!PREFILL.contains("__shfl"));
+    // The picked tile guard must precede its entry read.
+    let at = PREFILL
+        .find("#else\n    num_t = meta[0];")
+        .expect("picked tile count");
+    let tail = &PREFILL[at..];
+    let guard = tail
+        .find("if (ob >= nblk || t >= num_t) return;")
+        .expect("tile guard");
+    let entry = tail
+        .find("b = meta[1u + 3u * t];")
+        .expect("tile entry read");
+    assert!(guard < entry, "the tile guard must precede the entry read");
 }
 
 #[test]
 fn prefill_slm_rotated_epilogue() {
-    // RCA Part 2: out_s owns words 0..8192.
-    assert!(PREFILL.contains("#define XROT_OFF 8192u"));
-    assert!(PREFILL.contains("#define SLM_WORDS 12416u"));
+    assert!(PREFILL.contains("#define PRE_HALF_ROWS 32u"));
+    assert!(PREFILL.contains("#define XROT_OFF OUT_WORDS"));
+    assert!(PREFILL.contains("#define SLM_WORDS (SA_WORDS + SB_WORDS + WT_WORDS)"));
     assert!(PREFILL.contains("local ushort *xrot = (local ushort *)(slm + XROT_OFF);"));
     assert!(PREFILL.contains("local uint slm[SLM_WORDS];"));
-    // RCA Part 26: ids and weights sit past xrot.
-    assert!(PREFILL.contains("#define RID_OFF 12288u"));
+    assert!(PREFILL.contains("#define RID_OFF (XROT_OFF + XROT_WORDS)"));
     assert!(PREFILL.contains("local uint *sm_rids = slm + RID_OFF;"));
     assert!(PREFILL.contains("local float *sm_wts = (local float *)(slm + WTS_OFF);"));
-    for k2 in 2..=6 {
-        assert!(pre_bytes(k2) >= 49152 && 12416 <= pre_bytes(k2) / 4);
+    assert!(PREFILL.contains("WT_HALF (256u * (TRELLIS_K2 > WT_MAX_K2"));
+    assert!(PREFILL.contains("#define WT_WORDS WT_HALF"));
+    assert!(PREFILL.contains(&format!("#define WT_MAX_K2 {WT_MAX_K2}u")));
+    assert!(PREFILL.contains("bool uses_extra = post_op == 1u"));
+    for pair in [false, true] {
+        for k2 in [2u32, 4, 6, 8, 16] {
+            let wt = 256 * k2.max(WT_MAX_K2) as usize;
+            let tail = 32 * 128 + 32 * 64 + 128 * if pair { 2 } else { 1 };
+            assert_eq!(pre_bytes(k2, pair), (2048 + 4096 + wt).max(tail) * 4);
+        }
+        assert_eq!(pre_bytes(8, pair), 32768);
     }
 }
 
@@ -324,7 +356,12 @@ fn prefill_tiles_and_fragments() {
     assert_eq!(frag_len(2, 4, 2), 4 * 4 * 4096);
     assert_eq!((max_tiles(0, 1), max_tiles(64, 1)), (1, 3));
     assert_eq!((max_tiles(128, 8), max_tiles(32, 64)), (11, 32));
-    assert!(pre_bytes(8) <= 65536 && pre_bytes(16) > pre_bytes(8));
+    assert_eq!((max_pairs(512, 8), pair_slots(512, 8)), (13, 26));
+    assert!(pre_bytes(8, true) <= 32768 && pre_bytes(16, true) > pre_bytes(8, true));
+    let mut plan = picked_plan();
+    plan.pair = true;
+    let drafts = picked_drafts(&plan);
+    assert_eq!(drafts[0].len, 1 + 4 * max_pairs(128, 8) + 128);
 }
 
 #[test]
@@ -437,6 +474,28 @@ fn dense_tile_read_gates() {
 }
 
 #[test]
+fn dense_split_keeps_registers() {
+    let (text, entry) = dense_meta_stripes(8, 0, 1, 8, 1);
+    assert_eq!(entry, "intel_trellis_k8_b0_r1_s8_d2");
+    assert!(text.contains("mix_wht128_reg("));
+    assert!(text.contains("local float red[8][128];"));
+    assert!(text.contains("intel_sub_group_block_read"));
+    let arm = text
+        .split("kernel void INTEL_TRELLIS_ENTRY(")
+        .nth(1)
+        .unwrap();
+    let arm = arm
+        .split("kernel void INTEL_TRELLIS_ENTRY_RED(")
+        .next()
+        .unwrap();
+    assert!(!arm.contains("sa["), "no activation SLM");
+    assert_eq!(arm.matches("barrier(").count(), 1, "one barrier");
+    let at = text.find("kernel void INTEL_TRELLIS_ENTRY_RED(").unwrap();
+    let red = text[at..].split("\n#else").next().unwrap();
+    assert!(!red.contains("barrier(") && !red.contains("sm["), "no SLM");
+}
+
+#[test]
 fn mix_sources_carry_markers() {
     assert!(crate::MIX.contains("kernel void intel_trellis_mix("));
     assert!(crate::MIX.contains("tweight(win >> stsh"));
@@ -468,4 +527,50 @@ fn prefill_tiles_bounded() {
     assert_eq!(max_tiles_bm(8, 72, 16), 8);
     assert_eq!(max_tiles_bm(512, 72, 16), 105);
     assert_eq!((max_tiles_bm(512, 72, 64), max_tiles(512, 72)), (81, 81));
+}
+
+#[test]
+fn prefill_half_widths() {
+    let wide = [4u32, 6, 8];
+    let narrow = [2u32, 3, 5, 9, 10, 12];
+    assert!(wide.iter().all(|&k2| prefill_half_ok(k2)));
+    assert!(narrow.iter().all(|&k2| !prefill_half_ok(k2)));
+    // Both forms parse, yet two passes miss their blocks.
+    for form in ["trellis_k1p5_pmul1x_f16", "trellis_k4p5_pmul1x_f16"] {
+        assert!(
+            !prefill_half_ok(parse_book(form).expect("a form").0),
+            "{form}"
+        );
+    }
+    assert!(PREFILL.contains("ek == 4u || ek == 6u || ek == 8u"));
+}
+
+#[test]
+fn prep_scale_forms() {
+    let dense = DensePrep {
+        rows: 512,
+        hidden: 4096,
+        k2: 4,
+        book: 2,
+        x_bf16: false,
+        turned: 1,
+    };
+    assert!(dtr_accepts(&dense, 1, F32_FORM) && !dtr_accepts(&dense, 1, BF16_FORM));
+    let plain = DensePrep { turned: 0, ..dense };
+    assert!(dtr_accepts(&plain, 1, BF16_FORM));
+
+    let single = SinglePrep {
+        total_rows: 512,
+        hidden: 4096,
+        count: 8,
+        su_first: 0,
+        repeat: 1,
+        x_bf16: false,
+        turned: 1,
+        k2: 4,
+        book: 2,
+        pair: false,
+    };
+    assert!(single_prep_accepts(&single, 2, F32_FORM));
+    assert!(!single_prep_accepts(&single, 2, BF16_FORM));
 }

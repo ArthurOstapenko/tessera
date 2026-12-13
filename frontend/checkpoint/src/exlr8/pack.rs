@@ -169,7 +169,7 @@ pub(crate) fn pack_turned(
     name: &str,
     out_total: usize,
     inp: usize,
-    k: u32,
+    k4: u32,
     side: i64,
     rows: Option<(usize, usize)>,
 ) -> Result<Vec<u8>, Error> {
@@ -186,7 +186,7 @@ pub(crate) fn pack_turned(
             f.byte_len(&svh_name)? as usize,
         ),
         Some((first, count)) => {
-            let entry = inp * 128 * k as usize / 8;
+            let entry = inp * 128 * k4 as usize / 32;
             if side == trellis::INPUT_SIDE as i64 || first % 128 != 0 || count % 128 != 0 {
                 return Err(Error::DType(format!(
                     "{name}: rows {first}.. are not whole entries"
@@ -248,7 +248,12 @@ pub(crate) fn open_local(dir: &Path, missing: &[&str], reads: Reads) -> Vec<(Str
 }
 
 /// Wraps standalone `exlr8-mtp.safetensors` through `Quant` for fused 3D experts.
-fn wrap_exlr8_mtp(dir: &Path, base: Box<dyn Offer>, reads: Reads) -> Result<Box<dyn Offer>, Error> {
+fn wrap_exlr8_mtp(
+    dir: &Path,
+    overrides: &[String],
+    base: Box<dyn Offer>,
+    reads: Reads,
+) -> Result<Box<dyn Offer>, Error> {
     let needs_quant_split = base.slices().iter().any(|s| {
         s.name.starts_with("mtp.")
             && (s.name.ends_with(".gate_up_proj")
@@ -260,10 +265,16 @@ fn wrap_exlr8_mtp(dir: &Path, base: Box<dyn Offer>, reads: Reads) -> Result<Box<
     if !needs_quant_split {
         return Ok(base);
     }
-    let mtp_path = ["dense/exlr8-mtp.safetensors", "exlr8-mtp.safetensors"]
-        .into_iter()
-        .map(|rel| dir.join(rel))
-        .find(|p| p.is_file());
+    let stem = super::shard::resolve_dense_in(overrides, "dense/exlr8-mtp", |f| {
+        dir.join(format!("{f}.safetensors")).is_file()
+    });
+    let mtp_path = [
+        format!("{stem}.safetensors"),
+        "exlr8-mtp.safetensors".into(),
+    ]
+    .into_iter()
+    .map(|rel| dir.join(rel))
+    .find(|p| p.is_file());
     let Some(mtp_path) = mtp_path else {
         return Ok(base);
     };
@@ -287,8 +298,10 @@ fn open_exlr8(
     reads: tessera_engine::Reads,
 ) -> crate::Opened {
     (!path.is_file() && super::is_release(path)).then(|| {
-        let base: Box<dyn Offer> = Box::new(super::open_with(path, manifest, reads)?);
-        wrap_exlr8_mtp(path, base, reads)
+        let release = super::open_with(path, manifest, reads)?;
+        let overrides = release.dense_overrides().to_vec();
+        let base: Box<dyn Offer> = Box::new(release);
+        wrap_exlr8_mtp(path, &overrides, base, reads)
     })
 }
 

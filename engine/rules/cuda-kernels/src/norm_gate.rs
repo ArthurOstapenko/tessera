@@ -1,6 +1,6 @@
 //! Fused CUDA/ROCm RMSNorm with output activation gate.
 
-use crate::kit::{flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target};
+use crate::kit::{flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target, with_cuda_define};
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, needs, rocm_rule};
 use tessera_graph::Order;
 use tessera_lower::form::{plain, writable};
@@ -88,10 +88,28 @@ struct NormGateCuda {
     rocm_waves: Option<usize>,
 }
 
+fn slot_tier(width: usize, step: usize) -> usize {
+    let n = width.div_ceil(step).next_power_of_two();
+    if n <= 8 { n } else { 0 }
+}
+
+fn ng_slots(width: usize, flags: u8) -> usize {
+    let step = if flags == 0b1111 && width.is_multiple_of(8) {
+        256
+    } else {
+        128
+    };
+    usize::from(width > 128) * slot_tier(width, step)
+}
+
 fn ng_source(k: &NormGateCuda) -> Source {
     let entry = pick_entry(k.warps, k.flags);
     match k.tune {
-        Some(t) => PORT.source(t, entry),
+        Some(t) => with_cuda_define(
+            PORT.source(t, entry),
+            "NG_SLOTS",
+            ng_slots(k.width, k.flags),
+        ),
         None => Source::rocm(
             cuda_prefixed(rocm_text(), k.rocm_waves.map(|v| ("NG_WAVES", v))),
             entry,
@@ -283,6 +301,7 @@ kernel_file! {
         w1_min_groups: NG_W1_MIN_GROUPS = 8, knob 1..=16;
         w4_threads: NG_W4_THREADS = 128;
         w4_min_groups: NG_W4_MIN_GROUPS = 4, knob 1..=8;
+        fast_path: NG_FAST_PATH = 1, knob 0..=1;
     }
 }
 
@@ -297,7 +316,15 @@ kernel_file! {
     accepts = self.spec.accepts(input, form),
     emits = self.spec.emits(form),
     needs = PORT.module.needs(0, [4, 1][usize::from(self.small)] * WARP_LANES),
-    source = PORT.source(self.tune, ["ng_post_w4", "ng_post_w1"][usize::from(self.small)]),
+    source = with_cuda_define(
+        PORT.source(self.tune, ["ng_post_w4", "ng_post_w1"][usize::from(self.small)]),
+        "NG_POST_SLOTS",
+        if self.tune.fast_path() == 0 {
+            if self.spec.width <= 512 { 4 } else { 0 }
+        } else {
+            slot_tier(self.spec.width, 128)
+        },
+    ),
     launches = vec![self.spec.launch(step, [4, 1][usize::from(self.small)])],
     load = Some(self.spec.load([4, 1][usize::from(self.small)])),
     load_key = load_key((self.spec.load_key_bits([4, 1][usize::from(self.small)]), self.tune)),

@@ -78,37 +78,22 @@ fn slot_decode(tree: &Tree, m: &RaggedMeta) -> bool {
     decodes && entry && dense && narrow && short && few
 }
 
-macro_rules! dec_table {
-    ($prefix:literal, $w:expr, $f:expr) => {
-        match ($w, $f) {
-            (64, "f32") => Some(concat!($prefix, "_64_f32")),
-            (64, "bf16") => Some(concat!($prefix, "_64_bf16")),
-            (64, "fp8") => Some(concat!($prefix, "_64_fp8")),
-            (64, "int4_g32") => Some(concat!($prefix, "_64_int4")),
-            (64, "nvfp4_g16") => Some(concat!($prefix, "_64_nvfp4")),
-            (128, "f32") => Some(concat!($prefix, "_128_f32")),
-            (128, "bf16") => Some(concat!($prefix, "_128_bf16")),
-            (128, "fp8") => Some(concat!($prefix, "_128_fp8")),
-            (128, "int4_g32") => Some(concat!($prefix, "_128_int4")),
-            (128, "nvfp4_g16") => Some(concat!($prefix, "_128_nvfp4")),
-            (256, "f32") => Some(concat!($prefix, "_256_f32")),
-            (256, "bf16") => Some(concat!($prefix, "_256_bf16")),
-            (256, "fp8") => Some(concat!($prefix, "_256_fp8")),
-            (256, "int4_g32") => Some(concat!($prefix, "_256_int4")),
-            (256, "nvfp4_g16") => Some(concat!($prefix, "_256_nvfp4")),
-            _ => None,
-        }
-    };
-}
-
 /// WMMA verify entry for f32, bf16, fp8, or int4_g32 KV.
 fn grp_entry(m: &RaggedMeta) -> Option<&'static str> {
-    dec_table!("rocm_dec_grp", m.width, m.kv_form.name())
+    dec_table!("rocm_dec_grp_v2", "", m.width, m.kv_form.name())
 }
 
 tessera_registry::knob_table! {
     kernel "cuda_decode_sunk" as CudaTune;
-    splits, knob 1..=32, dynamic;
+    splits, knob 1..=64, dynamic;
+    split_wave = 0, knob 0..=1024;
+    split_wave = 192, chip "sm_121";
+    tc_split_wave = 0, knob 0..=1024;
+    tc_split_wave = 96, chip "sm_121";
+    split_cap = 32, knob 1..=64;
+    split_cap = 48, chip "sm_121";
+    split_min_keys = 64, knob 16..=256;
+    split_min_keys = 40, chip "sm_121";
     slot_rows = 1, knob 0..=64;
     max_rows = 16, knob 1..=65;
     grp_max_rows = 33, knob 1..=65;
@@ -117,6 +102,10 @@ tessera_registry::knob_table! {
     long_verify_seen = LONG_VERIFY_SEEN, knob 64..=8192;
     min_blocks, knob 1..=4, unset;
     tc_min_blocks, knob 1..=4, unset;
+    tc_min_blocks = 2, chip "sm_121";
+    tc_kv_l1 = 0, knob 0..=1;
+    tc_kv_l1 = 1, chip "sm_121";
+    fast_exp2 = 1, knob 0..=1;
 }
 
 fn rocm_waves_cap(chip: &str) -> usize {
@@ -146,9 +135,9 @@ tessera_device::device_module!(pub rocm_decode_source = Rocm("decode.kernel", KE
 
 fn decode_entry(width: usize, kv_form: &str, verify: bool) -> Option<&'static str> {
     if verify {
-        dec_table!("rocm_dec_verify", width, kv_form)
+        dec_table!("rocm_dec_verify_v2", "", width, kv_form)
     } else {
-        dec_table!("rocm_dec_sunk", width, kv_form)
+        dec_table!("rocm_dec_sunk_v2", "", width, kv_form)
     }
 }
 
@@ -248,14 +237,7 @@ impl RaggedMeta {
 
     pub fn accepts(&self, input: usize, form: &dyn Stored) -> bool {
         match input {
-            0 => {
-                form.name()
-                    == if self.x_bf16 {
-                        BF16_FORM.name()
-                    } else {
-                        F32_FORM.name()
-                    }
-            }
+            0 => crate::io_form(self.x_bf16, form),
             1 | 2 => form.name() == self.kv_form.name(),
             3 | 4 => form.name() == "u32",
             5 => self.sink_mode == 0 || form.name() == F32_FORM.name(),
@@ -275,23 +257,15 @@ impl RaggedMeta {
         }
     }
 
-    /// Buffer arguments `0..10` including optional page table and output.
+    /// Buffer arguments `0..12` including page table, output, and host KV.
     pub(crate) fn buffer_args(&self, step: &Step) -> Vec<Arg> {
         let page_table = step
             .kept_for(self.kept, self.is_index)
             .unwrap_or_else(|| step.read(3));
-        vec![
-            step.read(0),
-            step.read(1),
-            step.read(2),
-            step.read(3),
-            step.read(4),
-            step.read(5),
-            step.read(6),
-            step.read(7),
-            page_table,
-            step.out(),
-        ]
+        let mut args: Vec<Arg> = (0..8).map(|i| step.read(i)).collect();
+        let (kh, vh) = (Arg::KeptHost(step.reads[1]), Arg::KeptHost(step.reads[2]));
+        args.extend([page_table, step.out(), kh, vh]);
+        args
     }
 }
 
@@ -315,20 +289,6 @@ fn peel_rel(tree: &Tree, lists: usize, rel_win: usize, rel: T) -> Option<(T, T, 
         _ => return None,
     };
     Some((m.x, m.w, mode))
-}
-
-/// Parses a ragged unpicked `Op::Attend` node (f32 I/O).
-pub(crate) fn parse_ragged(tree: &Tree, at: T) -> Option<Result<(RaggedMeta, [T; 8]), String>> {
-    parse_ragged_with(tree, at, false, false)
-}
-
-/// Parses a ragged `Op::Attend` node with optional BF16 I/O.
-pub(crate) fn parse_ragged_io(
-    tree: &Tree,
-    at: T,
-    allow_bf16: bool,
-) -> Option<Result<(RaggedMeta, [T; 8]), String>> {
-    parse_ragged_with(tree, at, allow_bf16, false)
 }
 
 /// Resolves kept KV layout, context capacity, and index-pool flag.
@@ -481,6 +441,8 @@ struct DecodeSpec {
     path: Path,
     bound: Option<usize>,
     sunk_gc: Option<usize>,
+    tc_kv_l1: bool,
+    fast_exp2: bool,
     gate: GateSpec,
 }
 
@@ -504,11 +466,7 @@ impl DecodeSpec {
     }
 
     fn threads(&self) -> usize {
-        if self.path == Path::Grouped {
-            GRP_THREADS
-        } else {
-            THREADS
-        }
+        [THREADS, GRP_THREADS][usize::from(self.path == Path::Grouped)]
     }
 
     fn smem(&self) -> usize {
@@ -526,11 +484,7 @@ impl DecodeSpec {
     }
 
     fn backend(&self) -> Backend {
-        if self.cuda {
-            Backend::Cuda
-        } else {
-            Backend::Rocm
-        }
+        [Backend::Rocm, Backend::Cuda][usize::from(self.cuda)]
     }
 
     fn decode_source(&self) -> Source {
@@ -540,7 +494,12 @@ impl DecodeSpec {
             } else {
                 "DEC_CUDA_MIN_BLOCKS"
             };
-            cuda_decode_source_with(self.entry, self.bound.map(|v| (name, v)))
+            let defs = [
+                self.bound.map(|v| (name, v)),
+                (self.path == Path::VerifyTc && self.tc_kv_l1).then_some(("DEC_TC_KV_L1", 1)),
+                (!self.fast_exp2).then_some(("DEC_FAST_EXP2", 0)),
+            ];
+            cuda_decode_source_with(self.entry, defs.into_iter().flatten())
         } else {
             let defs = [
                 self.bound.map(|v| ("DEC_ROCM_WAVES", v)),
@@ -571,11 +530,7 @@ impl DecodeSpec {
     }
 
     fn merge_name(&self) -> &'static str {
-        if self.cuda {
-            "cuda_decode_merge"
-        } else {
-            "rocm_decode_merge"
-        }
+        ["rocm_decode_merge", "cuda_decode_merge"][usize::from(self.cuda)]
     }
 }
 
@@ -604,7 +559,7 @@ impl DecodeSpec {
         self.0.m.kv_form.name(),
         self.0.cuda,
         self.0.m.rdna4,
-        (self.0.path, self.0.bound, self.0.sunk_gc),
+        (self.0.path, self.0.bound, self.0.sunk_gc, self.0.tc_kv_l1, self.0.fast_exp2),
     )),
 )]
 struct DecodeSunk(DecodeSpec);
@@ -637,14 +592,7 @@ struct DecodeMerge(DecodeSpec);
 fn merge_accepts(k: &DecodeMerge, input: usize, form: &dyn Stored) -> bool {
     match input {
         1 if k.0.m.sink_mode == 0 => true,
-        2 if k.0.gate.mode > 0 => {
-            form.name()
-                == if k.0.gate.bf16 {
-                    BF16_FORM.name()
-                } else {
-                    F32_FORM.name()
-                }
-        }
+        2 if k.0.gate.mode > 0 => crate::io_form(k.0.gate.bf16, form),
         _ => form.name() == F32_FORM.name(),
     }
 }
@@ -803,12 +751,16 @@ fn build_decode_drafts(
         path,
         bound: None,
         sunk_gc: None,
+        tc_kv_l1: false,
+        fast_exp2: false,
         gate: gate.map_or(GateSpec::NONE, |(_, g)| g),
     };
     let rblocks = spec.row_groups(rows_n);
     let target = decode_target(tree, rows_n);
     if cuda {
         let tune = CudaTune::at(&tree.knobs, target);
+        spec.tc_kv_l1 = tune.tc_kv_l1() != 0;
+        spec.fast_exp2 = tune.fast_exp2() != 0;
         spec.bound = if path == Path::VerifyTc {
             tune.tc_min_blocks()
         } else {
@@ -820,8 +772,22 @@ fn build_decode_drafts(
             true => m.seen().div_ceil(tune.split_keys()).min(32),
             false => 1,
         };
+        let tc = path == Path::VerifyTc;
+        let wave = [tune.split_wave(), tune.tc_split_wave()][usize::from(tc)];
+        let min_k = tune.split_min_keys().max(usize::from(tc) * 2 * TC_BK);
         spec.splits = tune.splits(|| {
-            pick_splits(rblocks, m.kv_heads, m.seen(), true, false, false, path).max(least)
+            let sp = if wave > 0 {
+                crate::wave_splits(
+                    rblocks * m.kv_heads,
+                    m.seen(),
+                    wave,
+                    min_k,
+                    tune.split_cap(),
+                )
+            } else {
+                pick_splits(rblocks, m.kv_heads, m.seen(), true, false, false, path)
+            };
+            sp.max(least)
         });
     } else {
         let tune = RocmTune::at(&tree.knobs, target);
@@ -922,7 +888,7 @@ fn check_decode_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>,
 }
 
 fn check_decode_verify_tc(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    let (m, reads) = match parse_ragged(tree, at)? {
+    let (m, reads) = match parse_ragged_with(tree, at, false, false)? {
         Ok(ok) => ok,
         Err(e) => return Some(Err(e)),
     };
@@ -944,7 +910,7 @@ fn check_decode_verify_tc(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Strin
         tree,
         m,
         reads,
-        "cuda_dec_verify_tc_128_fp8",
+        "cuda_dec_verify_tc_v2_128_fp8",
         true,
         Path::VerifyTc,
         None,

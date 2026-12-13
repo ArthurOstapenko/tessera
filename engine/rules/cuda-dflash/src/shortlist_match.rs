@@ -1,6 +1,6 @@
 //! Tree pattern matchers for `cuda_dspark_shortlist`.
 
-use crate::dflash_shortlist::{DS_THREADS, DSparkShortlist, Kind};
+use crate::dflash_shortlist::{DS_THREADS, DSparkShortlist, Kind, ShortlistCfg};
 use crate::kit::{all_fixed, form_bf16};
 use tessera_graph::{Act, DType, Op, Select, Stage, View};
 use tessera_lower::form::{plain, writable};
@@ -366,7 +366,7 @@ fn parse_step(
 }
 
 /// Matches the full sequential Top-K shortlist Markov walk at `ids`.
-pub(crate) fn match_walk(tree: &Tree, at: T, min_blocks: Option<u32>) -> Option<Vec<Draft>> {
+pub(crate) fn match_walk(tree: &Tree, at: T, cfg: ShortlistCfg) -> Option<Vec<Draft>> {
     let n = tree.node(at);
     if n.term != Term::Op(Op::Cast(DType::U32)) || !all_fixed(tree, at) {
         return None;
@@ -452,18 +452,18 @@ pub(crate) fn match_walk(tree: &Tree, at: T, min_blocks: Option<u32>) -> Option<
         flags,
         mult_bits: s0.mult.to_bits(),
         cap_bits: s0.cap.unwrap_or(0.0).to_bits(),
-        min_blocks,
+        cfg,
     };
     bounds_ok(
         picks,
-        DS_THREADS,
+        (cfg.warps as usize) * 32,
         &[picks, block_size, steps, s0.k, rank, vocab, out_len],
     )
     .then(|| vec![Draft::new(kernel, inputs, out_len)])
 }
 
 /// Matches shortlist confidence head reading `w1` via `[anchor, ids]`.
-pub(crate) fn match_conf(tree: &Tree, at: T, min_blocks: Option<u32>) -> Option<Vec<Draft>> {
+pub(crate) fn match_conf(tree: &Tree, at: T, cfg: ShortlistCfg) -> Option<Vec<Draft>> {
     let n = tree.node(at);
     if n.term != Term::Stage(Stage::Act(Act::Sigmoid)) || !all_fixed(tree, at) {
         return None;
@@ -590,7 +590,7 @@ pub(crate) fn match_conf(tree: &Tree, at: T, min_blocks: Option<u32>) -> Option<
         flags,
         mult_bits: 0,
         cap_bits: 0,
-        min_blocks,
+        cfg,
     };
     bounds_ok(
         rows,
@@ -601,7 +601,7 @@ pub(crate) fn match_conf(tree: &Tree, at: T, min_blocks: Option<u32>) -> Option<
 }
 
 /// Matches parent-conditioned shortlist branch scoring `base + w1[u] @ w2_s^T`.
-pub(crate) fn match_branch(tree: &Tree, at: T, min_blocks: Option<u32>) -> Option<Vec<Draft>> {
+pub(crate) fn match_branch(tree: &Tree, at: T, cfg: ShortlistCfg) -> Option<Vec<Draft>> {
     if !all_fixed(tree, at) {
         return None;
     }
@@ -694,11 +694,11 @@ pub(crate) fn match_branch(tree: &Tree, at: T, min_blocks: Option<u32>) -> Optio
         flags,
         mult_bits: post.mult.to_bits(),
         cap_bits: post.cap.unwrap_or(0.0).to_bits(),
-        min_blocks,
+        cfg,
     };
     bounds_ok(
         branches,
-        DS_THREADS,
+        (cfg.warps as usize) * 32,
         &[branches, k, rank, vocab, base_stride, w2_stride, out_len],
     )
     .then(|| vec![Draft::new(kernel, inputs, out_len)])

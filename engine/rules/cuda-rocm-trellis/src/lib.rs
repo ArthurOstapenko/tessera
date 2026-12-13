@@ -1,5 +1,6 @@
 //! CUDA and ROCm trellis matmul rules. Linking registers them.
 
+mod chain;
 #[cfg(test)]
 mod knobs_test;
 mod mma;
@@ -14,23 +15,21 @@ mod prep_fuse;
 #[cfg(test)]
 mod prep_fuse_test;
 mod reduce;
-#[cfg(test)]
-mod source_test;
 mod tune;
 
 use tune::PreSkTune;
 
+pub use chain::{MixSite, match_mix};
 pub use mma::{TrellisMma, TrellisPreMma};
 pub use moe::{coded_compute, parse_trellis, prefill_min_rows};
-pub use moe_decode::{MixSite, match_mix};
 pub use prep_fuse::{PrepCfg, plan_trellis_pre, resolve_tile, rocm_dense_pick};
 pub use reduce::TrellisPrep;
 pub(crate) use reduce::TrellisRedEpi;
-pub(crate) use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs};
+pub(crate) use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs, sm_arch};
 use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, RocmSource, cuda_needs, pick_divisor};
 pub(crate) use tessera_linear::trellis_form::{
-    arg_bits, elem, is_k2_form, max_tiles, meta_len, mx8_codes,
+    arg_bits, dense_pick_cuda, elem, is_k2_form, is_q7x, max_tiles, meta_len, mx8_codes,
 };
 pub use tessera_linear::trellis_form::{dense_pick, find_matmul};
 use tessera_linear::{Epi, match_cuda_site};
@@ -49,7 +48,7 @@ tessera_device::device_module!(
     pub(crate) prefill_source_with = Cuda(
         "prefill.kernel",
         PREFILL,
-        &[("prefill_wide.cuh", include_str!("prefill_wide.cuh"))]
+        &[("prefill_wide.cuh", include_str!("prefill_wide.cuh")), ("a8.cuh", tessera_cuda_trellis_a8::A8_CUH)]
     )
 );
 
@@ -67,8 +66,15 @@ pub fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> usize {
         return 1;
     }
     let ob = n / BLOCK;
-    let small_rows = tune.small_rows();
+    let no_split_ob = tune.no_split_min_ob();
     let mid_rows = tune.mid_rows();
+    if no_split_ob > 0
+        && ob >= no_split_ob
+        && (m <= tune.no_split_max_rows() || (m <= mid_rows && ibs <= tune.no_split_mid_max_ibs()))
+    {
+        return 1;
+    }
+    let small_rows = tune.small_rows();
     let target = if m <= small_rows {
         tune.target_small()
     } else if m <= mid_rows {
@@ -81,7 +87,12 @@ pub fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> usize {
     } else {
         tune.split_cap_large()
     };
-    let cap = cap_limit.min(ibs);
+    let min_blk = if m > small_rows && ob * 2 >= no_split_ob {
+        tune.split_min_blk_mid()
+    } else {
+        1
+    };
+    let cap = cap_limit.min((ibs / min_blk).max(1));
     let want = target.div_ceil(ob).clamp(1, cap);
     pick_divisor(ibs, want, cap)
 }
@@ -193,7 +204,7 @@ pub(crate) fn is_mul1_f16(book: u32) -> bool {
 pub(crate) fn dense_mx8_ok(k2: u32, book: u32, mx8_f16: bool) -> bool {
     !is_k2_form(k2, book)
         || (mx8_f16
-            && ((book == 3 && matches!(k2, 3 | 4 | 6 | 8))
+            && ((book == 3 && matches!(k2, 3 | 4 | 5 | 6 | 8 | 9))
                 || (book == 5 && matches!(k2, 4 | 6 | 8 | 10 | 12))))
 }
 
@@ -210,6 +221,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         let cfg = prep_fuse::PrepCfg {
             mx8: tree.compute_at(mm) == Compute::Bf16
                 && dense_mx8_ok(d.k2, d.book, tune.mx8_f16() != 0),
+            a8: tessera_cuda_trellis_a8::dense_mode(tree, mm, d),
             rocm: RocmSource(None),
             prep_blk: tune.prep_min_blocks().map(|v| v as u32),
             red_blk: tune.reduce_min_blocks().map(|v| v as u32),
@@ -269,17 +281,10 @@ pub fn trellis_mma_epi_draft(d: &Dense, epi: Epi, mma: TrellisMma) -> Draft {
 
 /// Rotated or plain dense trellis matmul.
 fn eval_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    let Some((d, epi)) = match_cuda_site(tree, at, dense_pick) else {
-        return Dense::find_half(tree, at, BLOCK, true).and_then(|r| r.err().map(Err));
+    let Some((d, epi)) = match_cuda_site(tree, at, dense_pick_cuda) else {
+        return Dense::find_cuda(tree, at, BLOCK, true).and_then(|r| r.err().map(Err));
     };
     trellis_drafts(tree, at, &d, epi)
-}
-
-pub(crate) fn sm120(chip: &str) -> bool {
-    let s = chip.strip_prefix("sm_").unwrap_or("");
-    s.trim_end_matches(|c: char| !c.is_ascii_digit())
-        .parse::<u32>()
-        .is_ok_and(|v| v >= 120)
 }
 
 pub(crate) fn pre_len(rows: usize, count: usize, k: usize, bm: usize, mx8: bool) -> usize {
@@ -312,30 +317,21 @@ pub(crate) fn pre_smem(bm: usize, mx8: bool, k2_l2: bool) -> usize {
     }
 }
 
+/// Each `$base` bare, with `$b`, with `$a`, then with both.
+macro_rules! suffix_grid {
+    ($($base:literal),*; $a:literal, $b:literal) => {
+        [$([[$base, concat!($base, $b)], [concat!($base, $a), concat!($base, $a, $b)]]),*]
+    };
+}
+
 pub(crate) fn pre_name(turned: bool, mx8: bool, bm: usize) -> &'static str {
-    match (bm, mx8, turned) {
-        (128, true, true) => "picked_pre16_t",
-        (128, true, false) => "picked_pre16",
-        (128, false, true) => "picked_pre16_f16_t",
-        (128, false, false) => "picked_pre16_f16",
-        (_, true, true) => "picked_pre8_t",
-        (_, true, false) => "picked_pre8",
-        (_, false, true) => "picked_pre8_f16_t",
-        (_, false, false) => "picked_pre8_f16",
-    }
+    let names = suffix_grid!("picked_pre8", "picked_pre16"; "_f16", "_t");
+    names[usize::from(bm == 128)][usize::from(!mx8)][usize::from(turned)]
 }
 
 pub(crate) fn prep_entry(dual: bool, mx8: bool, x_bf16: bool) -> &'static str {
-    match (dual, mx8, x_bf16) {
-        (true, true, true) => "ptr_prep2_bf16",
-        (true, true, false) => "ptr_prep2",
-        (true, false, true) => "ptr_prep2_f16_bf16",
-        (true, false, false) => "ptr_prep2_f16",
-        (false, true, true) => "ptr_prep_bf16",
-        (false, true, false) => "ptr_prep",
-        (false, false, true) => "ptr_prep_f16_bf16",
-        (false, false, false) => "ptr_prep_f16",
-    }
+    let names = suffix_grid!("ptr_prep", "ptr_prep2"; "_f16", "_bf16");
+    names[usize::from(dual)][usize::from(!mx8)][usize::from(x_bf16)]
 }
 
 /// Vectorized F32-to-BF16 cast after F32-accumulated MoE Mix.
@@ -362,16 +358,17 @@ pub(crate) fn cast_kernel(tree: &Tree, len: usize, rows: usize) -> PtrCastBf16 {
     PtrCastBf16 { len, min_blocks }
 }
 
+/// One launch of `args` over `shape`.
+pub(crate) fn one_launch(args: Vec<Arg>, shape: Shape) -> Vec<Launch> {
+    vec![Launch { args, shape }]
+}
+
 fn cast_bf16_launches(k: &PtrCastBf16, step: &Step) -> Vec<Launch> {
     let n_v4 = k.len / 4;
-    vec![Launch {
-        args: vec![step.read(0), step.out(), Arg::count(n_v4)],
-        shape: Shape::Grid {
-            across: n_v4.div_ceil(256),
-            down: 1,
-            threads: 256,
-        },
-    }]
+    one_launch(
+        vec![step.read(0), step.out(), Arg::count(n_v4)],
+        Shape::grid((n_v4.div_ceil(256), 1), 256),
+    )
 }
 
 fn cast_bf16_load(k: &PtrCastBf16, _: usize) -> Option<Load> {

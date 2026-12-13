@@ -1,14 +1,7 @@
 use super::TARGET_GROUPS;
-use tessera_graph::DimName;
 use tessera_lower::module::Target;
+pub use tessera_lower::plan_target;
 use tessera_lower::{Knobs, Tree};
-
-pub fn plan_target<'a>(tree: &'a Tree<'_>, fallback: usize) -> Target<'a> {
-    Target {
-        rows: tree.size(DimName::Rows).unwrap_or(fallback as u64),
-        chip: &tree.chip,
-    }
-}
 
 #[derive(Clone, Copy)]
 enum DtrTuneInner<'a> {
@@ -57,6 +50,10 @@ dtr_knobs! {
     target_large = 96, knob 1..=1024;
     split_cap_mid = 16, knob 1..=16;
     split_cap_large = 8, knob 1..=16;
+    split_min_blk_mid = 1, knob 1..=64;
+    no_split_min_ob = 0, knob 0..=1024;
+    no_split_max_rows = 7, knob 1..=64;
+    no_split_mid_max_ibs = 0, knob 0..=64;
     tile_rows, knob 8..=32, unset;
     tile8_max_rows = 8, knob 1..=32;
     tile16_max_rows = 16, knob 1..=64;
@@ -74,6 +71,7 @@ dtr_knobs! {
     t8_min_blocks, knob 1..=16, unset;
     t16_min_blocks, knob 1..=16, unset;
     prep_min_blocks, knob 1..=16, unset;
+    prep_stream_mb = 0, knob 0..=256;
     reduce_min_blocks, knob 1..=16, unset;
     mx8_f16 = 0, knob 0..=1;
     @chip
@@ -83,7 +81,11 @@ dtr_knobs! {
     prefill_t64_wave_max = 144, chip "sm_121";
     target_small = 96, chip "sm_121";
     target_mid = 96, chip "sm_121";
+    split_min_blk_mid = 6, chip "sm_121";
+    no_split_min_ob = 48, chip "sm_121";
+    no_split_mid_max_ibs = 16, chip "sm_121";
     prefill_swizzle = 8, chip "sm_121";
+    prep_stream_mb = 20, chip "sm_121";
 }
 
 tessera_registry::knob_table! {
@@ -144,4 +146,44 @@ impl<'a> DtrTune<'a> {
 /// Prefill split-K override from `trellis_pre_sk` knobs.
 pub fn pre_sk_splits(knobs: &Knobs, target: Target<'_>) -> Option<usize> {
     PreSkTune::at(knobs, target).splits()
+}
+
+/// Minimum routed rows before picked prefill activates.
+pub fn prefill_min_rows(tree: &Tree, rows: usize, count: usize) -> usize {
+    let tune = PickedTune::at(&tree.knobs, plan_target(tree, rows));
+    tune.pre_min_rows(|| count.saturating_mul(tune.pre_min_rows_per_expert()))
+}
+
+pub(crate) fn prefill_bm_with(tune: PickedTune<'_>, rows: usize, count: usize, mx8: bool) -> usize {
+    let per = tune.pre_bm_rows_per_expert();
+    match tune.pre_bm() {
+        Some(v) if v >= 128 => 128,
+        Some(_) => 64,
+        None if mx8 && rows >= count.saturating_mul(per) => 128,
+        None => 64,
+    }
+}
+
+pub(crate) fn prefill_bm(tree: &Tree, rows: usize, count: usize, mx8: bool) -> usize {
+    let t = PickedTune::at(&tree.knobs, plan_target(tree, rows));
+    prefill_bm_with(t, rows, count, mx8)
+}
+
+/// Picks grouped decode tile size in `{8, 16, 32}`.
+pub(crate) fn group_bm(tree: &Tree, rows: usize, count: usize) -> usize {
+    let t = PickedTune::at(&tree.knobs, plan_target(tree, rows));
+    if rows >= count.saturating_mul(t.group_bm32_per_expert()) {
+        32
+    } else if rows >= count.saturating_mul(t.group_bm16_per_expert()) {
+        16
+    } else {
+        8
+    }
+}
+
+/// True when any listed knob is user-set at `tgt`.
+pub(crate) fn any_knob_set(tree: &Tree, kernel: &str, names: &[&str], tgt: &Target<'_>) -> bool {
+    names
+        .iter()
+        .any(|k| tree.knobs.lookup_at(kernel, k, tgt).is_some())
 }

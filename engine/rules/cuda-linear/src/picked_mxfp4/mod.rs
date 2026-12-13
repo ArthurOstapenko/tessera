@@ -33,6 +33,10 @@ tessera_registry::knob_table! {
     kernel "cuda_picked_mxfp4" as PickedMx4Tune;
     group_min_rows = 16, knob 1..=4096;
     narrow_max_n = 256, knob 0..=1024;
+    bf16_narrow_n, knob 0..=1024, unset;
+    bf16_narrow_n = 1024, chip "sm_121";
+    evict = 1, knob 0..=2;
+    evict = 2, chip "sm_121";
     min_blocks, knob 1..=6, unset;
 }
 
@@ -148,8 +152,12 @@ fn common_defs(
     y_bf16: bool,
     relu2: bool,
     mid_bf16: bool,
+    evict: u32,
 ) -> Vec<(&'static str, usize)> {
     let mut defs = io_defs(base, x_bf16, y_bf16, false);
+    if evict != 1 {
+        defs.push(("MX4_EVICT", evict as usize));
+    }
     if relu2 {
         defs.push(("MX4_RELU2", 1));
         if mid_bf16 {
@@ -181,7 +189,7 @@ fn common_defs(
     load = dec_load,
     load_key = load_key((
         (self.kind, self.rows, self.n, self.k, self.count, self.stride, self.offset, self.repeat),
-        (self.first, self.x_bf16, self.y_bf16, self.relu2, self.mid_bf16, self.min_blocks, self.form.name()),
+        (self.first, self.x_bf16, self.y_bf16, self.relu2, self.mid_bf16, self.evict, self.min_blocks, self.form.name()),
     )),
     unproven,
 )]
@@ -199,6 +207,7 @@ struct CudaPickedMxfp4Dec {
     y_bf16: bool,
     relu2: bool,
     mid_bf16: bool,
+    evict: u32,
     min_blocks: Option<u32>,
     form: &'static dyn Stored,
 }
@@ -218,7 +227,7 @@ fn dec_source(k: &CudaPickedMxfp4Dec) -> Source {
     if let Some(mb) = k.min_blocks {
         defs.push((blk_def, mb as usize));
     }
-    let defs = common_defs(defs, k.k, k.x_bf16, k.y_bf16, k.relu2, k.mid_bf16);
+    let defs = common_defs(defs, k.k, k.x_bf16, k.y_bf16, k.relu2, k.mid_bf16, k.evict);
     picked_mxfp4_source_with(entry, defs)
 }
 
@@ -335,7 +344,7 @@ fn grp_meta_load(g: &CudaPickedMxfp4Group, _: usize) -> Option<Load> {
     load = grp_load,
     load_key = load_key((
         (self.rows, self.n, self.k, self.count, self.stride, self.offset, self.repeat, self.max_tiles),
-        (self.x_bf16, self.y_bf16, self.relu2, self.mid_bf16, self.min_blocks, self.form.name()),
+        (self.x_bf16, self.y_bf16, self.relu2, self.mid_bf16, self.evict, self.min_blocks, self.form.name()),
     )),
     unproven,
 )]
@@ -352,6 +361,7 @@ struct CudaPickedMxfp4Grp {
     y_bf16: bool,
     relu2: bool,
     mid_bf16: bool,
+    evict: u32,
     min_blocks: Option<u32>,
     form: &'static dyn Stored,
 }
@@ -370,7 +380,7 @@ fn grp_source(k: &CudaPickedMxfp4Grp) -> Source {
     if let Some(mb) = k.min_blocks {
         defs.push(("MX4_GRP_BLK", mb as usize));
     }
-    let defs = common_defs(defs, k.k, k.x_bf16, k.y_bf16, k.relu2, k.mid_bf16);
+    let defs = common_defs(defs, k.k, k.x_bf16, k.y_bf16, k.relu2, k.mid_bf16, k.evict);
     picked_mxfp4_source_with("cuda_picked_mxfp4_grp4", defs)
 }
 
@@ -438,7 +448,9 @@ fn propose_picked_mxfp4(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         first,
     )?;
 
-    let tune = PickedMx4Tune::at(&tree.knobs, plan_target(tree, x_rows));
+    let target = plan_target(tree, x_rows);
+    let tune = PickedMx4Tune::at(&tree.knobs, target);
+    let evict = tune.evict() as u32;
     let min_blocks = tune.min_blocks().map(|v| v as u32);
     let use_grouped = site.m >= tune.group_min_rows();
     if use_grouped
@@ -466,6 +478,7 @@ fn propose_picked_mxfp4(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             y_bf16,
             relu2,
             mid_bf16,
+            evict,
             min_blocks: min_blocks.map(|v| v.min(GRP_MAX_BLK)),
             form: site.form,
         };
@@ -479,7 +492,16 @@ fn propose_picked_mxfp4(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ]);
     }
 
-    let kind = if site.n <= tune.narrow_max_n() && site.k >= 2048 {
+    let explicit_narrow = tree
+        .knobs
+        .lookup_at("cuda_picked_mxfp4", "narrow_max_n", &target)
+        .is_some();
+    let narrow_max_n = if !explicit_narrow && x_bf16 {
+        tune.bf16_narrow_n().unwrap_or(tune.narrow_max_n())
+    } else {
+        tune.narrow_max_n()
+    };
+    let kind = if site.n <= narrow_max_n && site.k >= 2048 {
         if site.k >= 4096 {
             DecKind::Nar8
         } else {
@@ -504,6 +526,7 @@ fn propose_picked_mxfp4(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         y_bf16,
         relu2,
         mid_bf16,
+        evict,
         min_blocks: min_blocks.map(|v| v.min(kind.meta().3)),
         form: site.form,
     };

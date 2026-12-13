@@ -2,16 +2,14 @@
 
 mod common;
 
-use tessera_kernels as _;
-use tessera_linear as _;
-use tessera_metal_linear as _;
-
 use common::*;
 use tessera_codegen::trellis::{INPUT_SIDE, packed};
 use tessera_graph::DimName::{Ffn, Hidden, Rows};
 use tessera_interp::{Tensor, run};
+use tessera_kernels as _;
 use tessera_lower::form::{Load, named};
 use tessera_lower::{Device, Pins, Plan, Settings, Weight, lower};
+use tessera_metal_linear as _;
 use tessera_run_device::testing::host;
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::picked_trellis;
@@ -70,11 +68,9 @@ fn dense_entries(plan: &Plan) -> Vec<&'static str> {
     rule_entries(plan, RULE)
 }
 
-/// Random `bits`-wide codes for an `OUT` by `inp` matrix, packed.
-fn pack_codes(inp: usize, bits: usize, draws: &mut Noise) -> Vec<u8> {
-    let len = OUT * inp * bits / 8;
-    let codes: Vec<u8> = (0..len).map(|_| (draws.draw() * 256.0) as u8).collect();
-    packed(inp, OUT, INPUT_SIDE, &codes)
+/// Random `k2`-half-bit codes for `OUT` by `inp`, packed.
+fn pack_codes(inp: usize, k2: usize, draws: &mut Noise) -> Vec<u8> {
+    packed(inp, OUT, INPUT_SIDE, &codes(OUT * inp * k2 / 16, draws))
 }
 
 /// Packed codes in a form, then `su` and `sv`.
@@ -102,27 +98,33 @@ fn metal_trellis_matches_cpu() {
     let mut draws = Noise(71);
     let su = noise(vec![INP], &mut draws);
     let sv = noise(vec![OUT], &mut draws);
-
     let cases: &[(&str, usize, u8, &[usize])] = &[
-        ("trellis_k2_pmcgx", 2, 1, &[1, 2, 3, 5, 8, 12, 24, 64, 80]),
-        ("trellis_k3_pmcgx", 3, 1, &[1, 2, 4, 7, 8, 24, 40, 80]),
-        ("trellis_k4_pmcgx", 4, 2, &[1, 3, 8, 12, 40, 64, 80]),
-        ("trellis_k2_pmul1x", 2, 1, &[1, 3, 24, 64]),
-        ("trellis_k3_pmul1x", 3, 1, &[1, 4, 40, 80]),
-        ("trellis_k4_pmul1x", 4, 0, &[1, 12, 40, 64]),
-        ("trellis_k3", 3, 0, &[1, 6, 12, 40, 64]),
-        ("trellis_k4", 4, 1, &[1, 8, 64, 80]),
-        ("trellis_k2_mul1", 2, 1, &[1, 4, 24, 64]),
-        ("trellis_k3_mul1", 3, 1, &[1, 4, 8, 24, 40, 80]),
-        ("trellis_k2_pmul1x_f16", 2, 1, &[1, 3, 24, 64]),
-        ("trellis_k3_pmul1x_f16", 3, 2, &[2, 12, 80]),
-        ("trellis_k4_pmul1x_f16", 4, 0, &[1, 8, 40, 64]),
-        ("trellis_k4_pmcgx", 4, 3, &[1, 4, 12, 40]),
-        ("trellis_k4_pmcgx", 4, 5, &[1, 4, 12, 40]),
-        ("trellis_k3_mul1", 3, 6, &[1, 4, 40]),
-        ("trellis_k4_pmul1x", 4, 4, &[1, 4, 40]),
+        ("trellis_k2_pmcgx", 4, 1, &[1, 2, 3, 5, 8, 12, 24, 64, 80]),
+        ("trellis_k3_pmcgx", 6, 1, &[1, 2, 4, 7, 8, 24, 40, 80]),
+        ("trellis_k4_pmcgx", 8, 2, &[1, 3, 8, 12, 40, 64, 80]),
+        ("trellis_k2_pmul1x", 4, 1, &[1, 3, 24, 64]),
+        ("trellis_k3_pmul1x", 6, 1, &[1, 4, 40, 80]),
+        ("trellis_k4_pmul1x", 8, 0, &[1, 12, 40, 64]),
+        ("trellis_k3", 6, 0, &[1, 6, 12, 40, 64]),
+        ("trellis_k4", 8, 1, &[1, 8, 64, 80]),
+        ("trellis_k2_mul1", 4, 1, &[1, 4, 24, 64]),
+        ("trellis_k3_mul1", 6, 1, &[1, 4, 8, 24, 40, 80]),
+        ("trellis_k2_pmul1x_f16", 4, 1, &[1, 3, 24, 64]),
+        ("trellis_k3_pmul1x_f16", 6, 2, &[2, 12, 80]),
+        ("trellis_k4_pmul1x_f16", 8, 0, &[1, 8, 40, 64]),
+        ("trellis_k1p5_pmul1x_f16", 3, 1, &[1, 4, 24, 64]),
+        ("trellis_k2p5_pmcgx", 5, 1, &[1, 4, 24, 64]),
+        ("trellis_k2p5_pmul1x_f16", 5, 2, &[1, 5, 12, 40, 80]),
+        ("trellis_k4p5_pmul1x_f16", 9, 1, &[1, 3, 8, 24, 64, 80]),
+        ("trellis_k4_mul1_f16", 8, 1, &[1, 4, 24, 64]),
+        ("trellis_k5_mul1_f16", 10, 1, &[1, 3, 8, 12, 40, 80]),
+        ("trellis_k6_mul1_f16", 12, 1, &[1, 2, 5, 8, 12, 24, 64, 80]),
+        ("trellis_k6_mul1_f16", 12, 0, &[1, 4, 40, 64]),
+        ("trellis_k4_pmcgx", 8, 3, &[1, 4, 12, 40]),
+        ("trellis_k4_pmcgx", 8, 5, &[1, 4, 12, 40]),
+        ("trellis_k3_mul1", 6, 6, &[1, 4, 40]),
+        ("trellis_k4_pmul1x", 8, 4, &[1, 4, 40]),
     ];
-
     for &(form_name, bits, mode, row_counts) in cases {
         let g = dense_graph(mode);
         let form = named(form_name).unwrap();
@@ -130,10 +132,9 @@ fn metal_trellis_matches_cpu() {
         let dev = Device::guess(&settings)
             .favoring(RULE)
             .pinned(Pins::default().pin("w", form));
-
         for &rows in row_counts {
             let x = noise(vec![rows, INP], &mut draws);
-            let want_tx = rows >= 64 && mode <= 2 && dev.platform.limits.tensor_ops;
+            let want_tx = rows >= 9 && mode <= 2 && dev.platform.limits.tensor_ops;
             let run_dev = if want_tx {
                 dev.clone()
                     .without(form.suffixed("trellis_turned"))
@@ -153,10 +154,10 @@ fn metal_trellis_matches_cpu() {
                 }
                 if rows <= 8 {
                     assert_eq!(got[0], "tm_turn_in_swiz");
-                } else if rows > 16 {
+                } else if rows > 16 || want_tx {
                     assert_eq!(got[0], "tm_turn_in_pf");
                 }
-                assert!(!want_tx || got[1].starts_with("tm_densetx_"), "{got:?}");
+                assert!(!want_tx || got[1].starts_with("tm_densetx"), "{got:?}");
             }
             let (got, want) = outputs(&settings, plan, &g, (form, &raw, &su, &sv), x);
             let (got, want) = (got.floats().unwrap(), want.floats().unwrap());
@@ -203,7 +204,10 @@ fn dense_takes_tensor_ops() {
         (true, "trellis_k2_mul1", "tm_densetx_mul1"),
         (true, "trellis_k4_pmul1x", "tm_densetx_pmul1x"),
         (true, "trellis_k3_pmul1x_f16", "tm_densetx_pmul1xf16"),
-        (false, "trellis_k4", "tm_k4_pf64"),
+        (true, "trellis_k6_mul1_f16", "tm_densetx_mul1f16"),
+        (false, "trellis_k4", "tm_mcg_k4_pf64"),
+        (false, "trellis_k2p5_pmul1x_f16", "tm_pmul1xf16_k2p5_pf64"),
+        (false, "trellis_k6_mul1_f16", "tm_m1f_any_pf64"),
     ] {
         let mut d = Device::guess(&host()).on(if tx { m5_max() } else { m4_pro(false) });
         d = d
@@ -212,6 +216,31 @@ fn dense_takes_tensor_ops() {
         let p = lower(&g, 0, &[(Rows, 128)], &d).unwrap();
         assert_eq!(dense_entries(&p), ["tm_turn_in_pf", want], "{form}");
         assert_eq!(p.steps.iter().any(|s| s.kernel.needs().tensor_ops), tx);
+    }
+    let (g4k, f6) = (
+        dense_graph_shape(1, 4096, 4096),
+        named("trellis_k6_mul1_f16").unwrap(),
+    );
+    let (pf, t16, t32) = (
+        "tm_turn_in_pf",
+        "tm_densetx16_mul1f16",
+        "tm_densetx32_mul1f16",
+    );
+    let tx_cases: &[(u64, &str, &[&str])] = &[
+        (12, "", &[pf, t16]),
+        (32, "", &[pf, t16]),
+        (48, "", &[pf, t32]),
+        (32, "trellis_metal:tx_tile_goal=1", &[pf, t32]),
+        (12, "trellis_metal:tx_min_rows=64", &["tm_m1f_any_pf16"]),
+    ];
+    for &(rows, spec, want) in tx_cases {
+        let mut d = Device::guess(&host()).on(m5_max()).favoring(RULE);
+        d = d.pinned(Pins::default().pin("w", f6));
+        if !spec.is_empty() {
+            d.knobs.parse(spec).unwrap();
+        }
+        let p = lower(&g4k, 0, &[(Rows, rows)], &d).unwrap();
+        assert_eq!(dense_entries(&p), want);
     }
 }
 
@@ -226,7 +255,6 @@ fn knobs_override_dense_schedule() {
     let goal = "trellis_metal:split_goal=128";
     assert_eq!(splits(&[goal]), 8);
     assert_eq!(splits(&[goal, "trellis_metal:split_cap=16"]), 16);
-
     // mid_rows=24 keeps pf16 at m=24 across rotated and unscaled modes.
     for mode in [1u8, 2] {
         let g = dense_graph(mode);
@@ -234,12 +262,10 @@ fn knobs_override_dense_schedule() {
         assert_eq!(dense_at(&g, 24, &[]), pf32);
         let mid = dense_at(&g, 24, &["trellis_metal:mid_rows=24"]);
         assert_eq!(mid, ["tm_pmcgx_k3_pf16"]);
-
         // pf32_max_rows=64 keeps pf32 at m=48 instead of pf64.
         assert_eq!(dense_at(&g, 48, &[]), ["tm_turn_in_pf", "tm_pmcgx_k3_pf64"]);
         assert_eq!(dense_at(&g, 48, &["trellis_metal:pf32_max_rows=64"]), pf32);
     }
-
     // Residual add at m=1 must not fuse as bias.
     let g_res = dense_graph_shape(7, OUT, OUT);
     let dev = metal_dev("apple9", RULE, &[]);
@@ -255,7 +281,6 @@ fn knobs_override_picked_schedule() {
         let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
         rule_entries(&plan, PICKED_RULE)
     };
-
     let turned = |k| ["tm_pick_group", "tm_pick_turn_x", k];
     let p = "picked_trellis_metal";
     assert_eq!(pick(4, &[]), ["tm_pickmix_pmcgx_t"]);
@@ -298,7 +323,6 @@ fn knobs_scoped_rows_chip() {
         dense_on("apple8", 48),
         ["tm_turn_in_pf", "tm_pmcgx_k3_pf64"]
     );
-
     let g_pick = picked_trellis([8, 2, INP as u64, OUT as u64], true, false, 0);
     let pick_at = |arch: &str, rows: u64, spec: &str| {
         let dev = metal_dev(arch, PICKED_RULE, &[spec]);
@@ -342,14 +366,13 @@ fn knobs_tuned_parity() {
         return;
     }
     let mut draws = Noise(193);
-
     // Dense tuned cases: mid_rows, pf32_max_rows, split_cap, uneven mul1, epilogue split-K.
     let (sw, pf, red) = ("tm_turn_in_swiz", "tm_turn_in_pf", "tm_reduce");
     let mut check =
         |form_name: &str, mode: u8, rows: usize, inp: usize, specs: &[&str], expect: &[&str]| {
             let form = named(form_name).unwrap();
             let g = dense_graph_shape(mode, inp, OUT);
-            let raw = pack_codes(inp, 3, &mut draws);
+            let raw = pack_codes(inp, 6, &mut draws);
             let (su, sv, x) = (
                 noise(vec![inp], &mut draws),
                 noise(vec![OUT], &mut draws),
@@ -370,10 +393,15 @@ fn knobs_tuned_parity() {
             assert_cos(got, want, 0.999, &format!("tuned {specs:?} m={rows}"));
         };
     let (p3, m3) = ("trellis_k3_pmcgx", "trellis_k3_mul1");
-    let k64 = ["pf32_max_rows=64"];
+    let mid = ["mid_rows=24", "tx_min_rows=128"];
+    let k64 = ["pf32_max_rows=64", "tx_min_rows=128"];
+    let t32 = ["pf32_max_rows=64", "tx_tile_goal=1"];
     let sk = ["split_goal=128", "split_cap=16"];
-    check(p3, 1, 24, INP, &["mid_rows=24"], &["tm_pmcgx_k3_pf16"]);
+    check(p3, 1, 24, INP, &mid, &["tm_pmcgx_k3_pf16"]);
     check(p3, 1, 40, INP, &k64, &[pf, "tm_pmcgx_k3_pf32"]);
+    if Device::guess(&settings).platform.limits.tensor_ops {
+        check(p3, 1, 40, INP, &t32, &[pf, "tm_densetx32_pmcgx"]);
+    }
     check(p3, 1, 1, 2048, &sk, &[sw, "tm_pmcgx_k3_d1", red]);
     check(m3, 1, 1, 640, &["splits=3"], &[sw, "tm_mul1_k3_d1", red]);
     check(p3, 5, 1, 512, &["splits=2"], &[sw, "tm_pmcgx_k3_d1", red]);

@@ -3,8 +3,6 @@
 use tessera_attention as _;
 use tessera_cuda_attention as _;
 
-mod common;
-
 use std::collections::BTreeSet;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
@@ -16,6 +14,7 @@ use tessera_graph::{
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, FP8_FORM, Load, Pins};
 use tessera_lower::{Device, Limits, lower};
+use tessera_rule_cases::testing::cuda::find_step;
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, x_pair_of};
@@ -136,7 +135,7 @@ fn group_index_long_context() {
         let plan = lower(&g, 0, &sz, &dev).unwrap();
         assert_eq!(plan.kept[1].1.form.name(), kept.name());
         for name in ["fast_group_pool", "fast_group_index"] {
-            common::step_named(&plan, name);
+            find_step(&plan, name);
         }
     }
 }
@@ -152,7 +151,7 @@ fn tc_heads32_launch() {
     let g = index_graph_heads(32, 1, 1_048_576, 512, 2048);
     let dev = cuda_sm120();
     let plan = lower(&g, 0, &[(Rows, 128), (Seqs, 1), (Context, 8192)], &dev).unwrap();
-    let batch = common::step_named(&plan, "fast_group_index");
+    let batch = find_step(&plan, "fast_group_index");
     assert_eq!(batch.kernel.sizes(), &[128, 2048, 32, 128]);
     assert!(batch.kernel.needs().fp16_tile);
 }
@@ -163,6 +162,7 @@ fn group_index_cuda_parity() {
         (HEADS, BF16_FORM, 0.99),
         (32, BF16_FORM, 0.99),
         (HEADS, FP8_FORM, 0.95),
+        (32, FP8_FORM, 0.95),
     ] {
         check_group_index_parity(heads, kept_form, min_overlap);
     }
@@ -223,8 +223,8 @@ fn check_group_index_parity(heads: u64, kept_form: &'static dyn Load, min_overla
     ];
     for (tag, slots_v, pos_v) in cases {
         let plan = lower(&g, 0, &sizes(slots_v.len()), &dev).unwrap();
-        common::step_named(&plan, "fast_group_index");
-        common::step_named(&plan, "fast_group_pool");
+        find_step(&plan, "fast_group_index");
+        find_step(&plan, "fast_group_pool");
         let inputs = feeds(slots_v, pos_v);
         let mut r = open(plan, &settings).unwrap();
         check(r.as_mut(), &mut Store::default(), &inputs, tag);

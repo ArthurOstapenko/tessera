@@ -4,16 +4,93 @@ use crate::kit::{flag_bf16, flag_bytes, form_bf16, plan_target};
 use tessera_graph::{Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::{
-    Arg, Draft, Extent, GUESS, Kernel, Launch, Load, Shape, Step, T, Term, Tree, load_key,
+    Arg, Backend, Draft, Extent, GUESS, Kernel, Launch, Load, Shape, Source, Step, T, Term, Tree,
+    define_prefix, load_key, prefixed,
 };
 
 const LANES: usize = 32;
 const WIDE: usize = 4;
 const MAX_PREV: usize = 31;
+const MAX_V8_SLOTS: usize = 4;
 pub(crate) const MAX_ROWS: usize = i32::MAX as usize;
 pub(crate) const MAX_WIDTH: usize = (u32::MAX as usize) - 4096;
 
 const F_HAS_ONORM: u8 = 1 << 6;
+
+tessera_lower::knob_table! {
+    kernel "kimi_attn_res_v8" as KarV8Tune;
+    vec8 = 1, knob 0..=1;
+    cache, knob 0..=16, unset;
+    warps, knob 1..=32, unset;
+    min_groups, knob 1..=4, unset;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct KarV8Cfg {
+    warps: usize,
+    min_groups: usize,
+    slots: usize,
+    cache: usize,
+    bf16: bool,
+}
+
+fn pick_v8(site: &KarSite, v8: &KarV8Tune) -> Option<KarV8Cfg> {
+    if v8.vec8() == 0 || !site.width.is_multiple_of(8) {
+        return None;
+    }
+    let j_bf16 = flag_bf16(site.flags, 0);
+    let l_bf16 = flag_bf16(site.flags, 1);
+    if j_bf16 != l_bf16 {
+        return None;
+    }
+    let auto_warps = if site.width <= 4096 {
+        site.width.div_ceil(256).clamp(4, 16)
+    } else if site.width <= 8192 {
+        site.width.div_ceil(256).clamp(16, 32)
+    } else {
+        site.width.div_ceil(512).clamp(16, 32)
+    };
+    let warps = v8.warps().unwrap_or(auto_warps);
+    let slots = site.width.div_ceil(warps * LANES * 8);
+    if slots == 0 || slots > MAX_V8_SLOTS {
+        return None;
+    }
+    let regs_per_slot = if j_bf16 { 4 } else { 8 };
+    let default_mg = if warps <= 16 && slots == 1 { 2 } else { 1 };
+    let min_groups = v8.min_groups().unwrap_or(default_mg);
+    // Register budget per thread (8-reg granularity for 65536 regs/SM).
+    let max_regs = (65536 / (warps * LANES * min_groups).max(1)) & !7;
+    let overhead = slots * 4 + 32;
+    let max_cache = max_regs
+        .saturating_sub(overhead)
+        .checked_div(slots * regs_per_slot)
+        .unwrap_or(0)
+        .min(16);
+    let cache = v8
+        .cache()
+        .map_or((site.prev + 1).min(max_cache), |c| c.min(site.prev + 1));
+    Some(KarV8Cfg {
+        warps,
+        min_groups,
+        slots,
+        cache,
+        bf16: j_bf16,
+    })
+}
+
+fn prepend_defines(src: Source, defs: &[(&str, usize)]) -> Source {
+    let Source::Fixed { text, entry } = src else {
+        return src;
+    };
+    let vals: Vec<String> = defs.iter().map(|(_, v)| format!("{v}u")).collect();
+    let pairs: Vec<(&str, &str)> = defs
+        .iter()
+        .zip(vals.iter())
+        .map(|((k, _), v)| (*k, v.as_str()))
+        .collect();
+    let prefix = define_prefix(pairs).expect("valid define");
+    Source::only(Backend::Cuda, prefixed(&prefix, text[Backend::Cuda]), entry)
+}
 
 mod base {
     use super::propose;
@@ -80,8 +157,8 @@ fn strip_reshapes(tree: &Tree, mut t: T) -> Option<T> {
     order = Order::PerConfig,
     accepts = kar_accepts,
     emits = kar_emits,
-    needs = PORT.module.needs(self.group_bytes(), self.tune.warps() * LANES),
-    source = PORT.source(self.tune, "kar_mix"),
+    needs = PORT.module.needs(self.group_bytes(), self.warps() * LANES),
+    source = kar_source(self),
     launches = kar_launches,
     load = kar_load,
     load_key = load_key((
@@ -90,6 +167,7 @@ fn strip_reshapes(tree: &Tree, mut t: T) -> Option<T> {
         self.width,
         self.flags,
         self.tune,
+        self.v8,
     )),
     pdl,
 )]
@@ -102,6 +180,7 @@ struct KimiAttnRes {
     /// Bits 0..=5 select BF16 I/O and bit 6 enables `out_norm`.
     flags: u8,
     tune: base::Tune,
+    v8: Option<KarV8Cfg>,
 }
 
 impl KimiAttnRes {
@@ -109,11 +188,32 @@ impl KimiAttnRes {
         (self.flags & F_HAS_ONORM) != 0
     }
 
+    fn warps(&self) -> usize {
+        self.v8.map_or(self.tune.warps(), |c| c.warps)
+    }
+
     fn group_bytes(&self) -> usize {
-        let warps = self.tune.warps();
+        let warps = self.warps();
         // Shared buffers: `red_dot`, `red_sq`, `rms_red`, `s_wt`, and flags.
         (4 * (warps * 65 + 34)).next_multiple_of(16)
     }
+}
+
+fn kar_source(k: &KimiAttnRes) -> Source {
+    let Some(c) = k.v8 else {
+        return PORT.source(k.tune, "kar_mix");
+    };
+    let src = PORT.source(k.tune, "kar_mix_v8");
+    prepend_defines(
+        src,
+        &[
+            ("KAR_V8_WARPS", c.warps),
+            ("KAR_V8_MIN_GROUPS", c.min_groups),
+            ("KAR_SLOTS", c.slots),
+            ("KAR_CACHE", c.cache),
+            ("KAR_V8_BF16", usize::from(c.bf16)),
+        ],
+    )
 }
 
 fn kar_accepts(k: &KimiAttnRes, input: usize, form: &dyn Stored) -> bool {
@@ -138,7 +238,7 @@ fn kar_launches(k: &KimiAttnRes, step: &Step) -> Vec<Launch> {
     let shape = Shape::Grid {
         across: k.outer.most(),
         down: 1,
-        threads: k.tune.warps() * LANES,
+        threads: k.warps() * LANES,
     };
     vec![Launch {
         args: vec![
@@ -161,7 +261,7 @@ fn kar_launches(k: &KimiAttnRes, step: &Step) -> Vec<Launch> {
 
 fn kar_load(k: &KimiAttnRes, _: usize) -> Option<Load> {
     let outer = k.outer.most();
-    let threads = k.tune.warps() * LANES;
+    let threads = k.warps() * LANES;
     let mut reads = vec![
         flag_bytes(k.flags, 0, outer * k.prev * k.width),
         flag_bytes(k.flags, 1, outer * k.width),
@@ -409,6 +509,9 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
     let site = match_site(tree, at)?;
     let target = plan_target(tree, site.outer.most());
     let tune = port.tune(&tree.knobs, &target);
+    let v8_tune = KarV8Tune::at(&tree.knobs, target);
+    let legacy_tuned = tune.warps() != 16 || tune.trips() != 4 || tune.min_groups() != 1;
+    let v8 = (!legacy_tuned).then(|| pick_v8(&site, &v8_tune)).flatten();
     let kernel = KimiAttnRes {
         outer: site.outer,
         prev: site.prev,
@@ -417,6 +520,7 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
         out_eps: site.out_eps,
         flags: site.flags,
         tune,
+        v8,
     };
     let mut reads = vec![site.joined, site.last, site.res_norm, site.res_proj];
     if let Some(on) = site.out_norm {

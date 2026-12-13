@@ -3,6 +3,8 @@
 mod include;
 #[cfg(test)]
 mod include_test;
+#[cfg(test)]
+mod path_test;
 pub use crate::table::{self, Entry, Target};
 pub use tessera_codegen::guards::bare_bounds;
 pub use tessera_steps::Source;
@@ -195,6 +197,11 @@ pub const fn lacks(krate: &str) -> &'static [Backend] {
     }
 }
 
+/// Whether `b` is a path separator on any OS.
+const fn sep(b: u8) -> bool {
+    b == b'/' || b == b'\\'
+}
+
 /// The crate directory of `file`, which is in its `src`.
 pub const fn home(file: &str) -> &str {
     let bytes = file.as_bytes();
@@ -203,7 +210,7 @@ pub const fn home(file: &str) -> &str {
     let mut found = 0;
     while i > 0 && found < 3 {
         i -= 1;
-        if bytes[i] == b'/' {
+        if sep(bytes[i]) {
             ends[found] = i;
             found += 1;
         }
@@ -224,7 +231,7 @@ pub const fn stem(file: &str) -> &str {
     let mut from = 0;
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'/' {
+        if sep(bytes[i]) {
             from = i + 1;
         }
         i += 1;

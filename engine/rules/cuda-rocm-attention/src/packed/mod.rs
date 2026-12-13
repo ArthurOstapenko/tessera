@@ -60,28 +60,20 @@ tessera_device::device_module!(pub packed_rocm_source = Rocm("packed.kernel", PA
 
 fn packed_source(k: &PackedAttend) -> Source {
     let entry = packed_entry(k.attn.width, k.wide);
-    let mut defs = Vec::new();
-    if let Some(v) = k.min_blocks {
-        let key = if k.rocm {
-            "FA2_PACKED_WAVES"
-        } else {
-            "FA2_PACKED_MIN_BLOCKS"
-        };
-        defs.push((key, v));
-    }
-    for (enabled, key) in [
-        (k.x_bf16, "FA2_X_BF16"),
-        (k.y_bf16, "FA2_Y_BF16"),
-        (k.full_tiles, "FA2_FULL_TILES"),
-        (k.xpre, "FA2_XPRE"),
-    ] {
-        if enabled {
-            defs.push((key, 1));
-        }
-    }
-    if k.wide_q != 6 {
-        defs.push(("FA2_WIDE_Q", k.wide_q));
-    }
+    let bound_key = if k.rocm {
+        "FA2_PACKED_WAVES"
+    } else {
+        "FA2_PACKED_MIN_BLOCKS"
+    };
+    let defs = [
+        k.min_blocks.map(|v| (bound_key, v)),
+        k.x_bf16.then_some(("FA2_X_BF16", 1)),
+        k.y_bf16.then_some(("FA2_Y_BF16", 1)),
+        k.full_tiles.then_some(("FA2_FULL_TILES", 1)),
+        k.xpre.then_some(("FA2_XPRE", 1)),
+        (k.wide_q != 6).then_some(("FA2_WIDE_Q", k.wide_q)),
+    ];
+    let defs = defs.into_iter().flatten();
     if k.rocm {
         Source::rocm(cuda_prefixed(packed_rocm_source(), defs), entry)
     } else {
@@ -193,12 +185,12 @@ fn packed_accepts(k: &PackedAttend, input: usize, form: &dyn Stored) -> bool {
     if input == 3 {
         form.name() == "u32"
     } else {
-        form.name() == if k.x_bf16 { "bf16" } else { "f32" }
+        crate::io_form(k.x_bf16, form)
     }
 }
 
 fn packed_emits(k: &PackedAttend, form: &dyn Stored) -> bool {
-    form.name() == if k.y_bf16 && !k.xpre { "bf16" } else { "f32" }
+    crate::io_form(k.y_bf16 && !k.xpre, form)
 }
 
 fn packed_needs(k: &PackedAttend) -> Needs {
@@ -269,11 +261,8 @@ fn packed_launches(k: &PackedAttend, step: &Step) -> Vec<Launch> {
         down: a.queries.div_ceil(bq),
         threads: packed_threads(k.rocm, a.width, k.wide),
     };
-    let mut args = vec![
-        step.read(0),
-        step.read(1),
-        step.read(2),
-        step.read(3),
+    let mut args: Vec<Arg> = (0..4).map(|i| step.read(i)).collect();
+    args.extend([
         step.out(),
         Arg::value(&k.scale),
         Arg::count(a.queries),
@@ -281,7 +270,7 @@ fn packed_launches(k: &PackedAttend, step: &Step) -> Vec<Launch> {
         Arg::count(a.kv_heads),
         Arg::count(a.width),
         Arg::count(usize::from(a.mask.causal())),
-    ];
+    ]);
     for i in 0..3 {
         args.push(Arg::count(k.strides[i]));
         args.push(Arg::count(k.offs[i]));

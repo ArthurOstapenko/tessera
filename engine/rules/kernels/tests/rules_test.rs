@@ -10,7 +10,10 @@ use tessera_graph::DimName::{Context, HeadDim, Heads, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimName, Graph, NodeId, cut, verify};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Device, Limits, Pins, Plan, Platform, Settings, View, lower, rules};
+use tessera_lower::{
+    Cache, Device, Error, Limits, Pins, Plan, Platform, Settings, Unsupported, View, Wants, lower,
+    rules,
+};
 use tessera_rule_cases::testing::{self, cuda_gpu, names, reverse_pages};
 use tessera_run::open;
 use tessera_run_device::testing::{host, lockstep, runs};
@@ -646,7 +649,7 @@ fn fused_layer_norm() {
     assert_eq!(names(&big), ["block_add_ln_bsave"]);
 }
 
-/// Fused slice-rope and biased residual layer norm match the interpreter.
+/// Fused slice-rope, sliced norm-rope and biased ln match.
 #[test]
 fn fused_slice_ln() {
     use tessera_graph::DimName::Hidden;
@@ -659,6 +662,8 @@ fn fused_slice_ln() {
         nw: Norm,
         #[shape(Hidden)]
         nb: Vector,
+        #[shape(HeadDim)]
+        kn: Norm,
     }
     let qkv_dim = DimName::named("Qkv");
     let m = Model::new(vec![
@@ -686,10 +691,17 @@ fn fused_slice_ln() {
         .reshape(vec![Rows.into(), Heads.into(), HeadDim.into()])
         .mrope(&rot, 10_000.0, [18, 18, 0], false)
         .reshape(vec![Rows.into(), Hidden.into()]);
+    // Normed K slice at an odd column offset.
+    let k = qkv
+        .slice(1, 287u64, DimExpr::Dim(Hidden))
+        .reshape(vec![Rows.into(), Heads.into(), HeadDim.into()])
+        .rms_norm(&w.kn, 1e-6)
+        .mrope(&rot, 10_000.0, [18, 18, 0], false);
     let sum = res.add(&raw.add_vector(&w.ib));
     let ln = sum.center().rms_norm(&w.nw, 1e-6).add_vector(&w.nb);
     let g = m.finish([
         (Role::Logits, &q),
+        (Role::Logits, &k),
         (Role::Logits, &ln),
         (Role::Logits, &sum),
     ]);
@@ -706,6 +718,7 @@ fn fused_slice_ln() {
         noise.tensor(vec![144]),
         Tensor::f32(vec![144], (0..144).map(|_| 0.5 + noise.draw()).collect()),
         noise.tensor(vec![144]),
+        Tensor::f32(vec![72], (0..72).map(|_| 0.5 + noise.draw()).collect()),
     ];
     let inputs = [qkv_v, rot_v, res_v, raw_v];
     let want = run(&g, &ws, 0, &inputs).unwrap();
@@ -721,8 +734,9 @@ fn fused_slice_ln() {
             ns.contains(&"lane_add_ln_bsave"),
             "expected fused biased ln in {ns:?}"
         );
+        assert!(ns.contains(&"norm_rope"), "expected norm_rope in {ns:?}");
         assert!(
-            !ns.contains(&"strided_x4"),
+            !ns.iter().any(|n| n.starts_with("strided")),
             "strided_x4 should be fused in {ns:?}"
         );
         let off = testing::gap(plan, &settings, &ws, &inputs, &want);
@@ -835,4 +849,38 @@ fn join_bounds() {
             "expected join to reject {rows}x({width}+{width})"
         );
     }
+}
+
+/// 32 token outputs, then one with role `last`.
+fn wide(last: Role) -> Graph {
+    let m = Model::new(vec![Dim::bounded(Rows, 4), Dim::bounded(Context, 8)]);
+    let [x] = m.entry(EntryKind::Forward, [floats([Rows, Context])]);
+    let outs: Vec<_> = (0..33).map(|k| x.scale(k as f32 + 1.0)).collect();
+    let role = |i| if i < 32 { Role::Tokens } else { last };
+    let roles: Vec<_> = outs.iter().enumerate().map(|(i, t)| (role(i), t)).collect();
+    m.finish_many(&roles)
+}
+
+#[test]
+fn wide_entry_wants() {
+    let (dev, sizes) = (Device::guess(&host()), [(Rows, 4), (Context, 8)]);
+    let lower = |g: &Graph, w| {
+        Cache::default()
+            .wanting(g, 0, w, &sizes, &[], &dev)
+            .map(|(plan, _)| plan.outputs.len())
+    };
+    let g = wide(Role::Tokens);
+    assert_eq!(Wants::role(&g, 0, Role::Tokens), Wants::ALL);
+    assert_eq!(Wants::role(&g, 0, Role::Logits), Wants::NONE);
+    assert_eq!(lower(&g, Wants::ALL).unwrap(), 33);
+    assert_eq!(lower(&g, Wants::NONE).unwrap(), 0);
+    // Tokens only, from an entry with one logits output.
+    let g = wide(Role::Logits);
+    let some = Wants::role(&g, 0, Role::Tokens);
+    assert!(some != Wants::ALL && some != Wants::NONE);
+    let err = lower(&g, some).unwrap_err();
+    assert!(
+        matches!(err, Error::Unsupported(Unsupported::Wants(0))),
+        "{err}"
+    );
 }

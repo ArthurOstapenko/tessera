@@ -1,6 +1,6 @@
 //! CUDA BF16 stacked matmul with fused input/output view strides.
 
-use crate::{WARPS, cuda_rule, needs};
+use crate::{WARPS, cuda_rule, needs, one_launch};
 use tessera_graph::{Op, Order, View};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
@@ -37,12 +37,14 @@ tessera_registry::knob_table! {
 tessera_registry::knob_table! {
     kernel "stacked_fused_mma" as MmaTune;
     min_blocks, knob 1..=4, unset;
+    min_blocks = 4, rows 512..=u64::MAX, chip "sm_121";
     min_rows = 32, knob 1..=4096;
 }
 
 tessera_registry::knob_table! {
     kernel "stacked_fused_mma_t" as MmaTTune;
     min_blocks, knob 1..=4, unset;
+    min_blocks = 4, chip "sm_121";
     min_rows = 32, knob 1..=4096;
 }
 
@@ -57,6 +59,7 @@ tessera_registry::knob_table! {
     kernel "stacked_fused_mma16_t" as Mma16TTune;
     min_blocks, knob 1..=8, unset;
     min_rows = 2, knob 1..=4096;
+    min_rows = 1, chip "sm_121";
     max_rows = 31, knob 1..=4096;
 }
 
@@ -71,7 +74,7 @@ enum SfKind {
 /// CUDA BF16 stacked matmul reading/writing permuted or sliced views directly.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = sf_name(self),
+    name = sf_names(self)[0],
     sizes = [self.batches, self.rows, self.n, self.k],
     work = self.len * self.k,
     accepts = sf_accepts,
@@ -116,14 +119,35 @@ struct StackedFused {
     out_form: &'static dyn Stored,
 }
 
-fn sf_name(k: &StackedFused) -> &'static str {
+/// Kernel name, entry and block define.
+fn sf_names(k: &StackedFused) -> [&'static str; 3] {
+    use SfKind::*;
     match (k.kind, k.wide) {
-        (SfKind::Mma64, true) => "stacked_fused_mma_t",
-        (SfKind::Mma64, false) => "stacked_fused_mma",
-        (SfKind::Mma16, true) => "stacked_fused_mma16_t",
-        (SfKind::Mma16, false) => "stacked_fused_mma16",
-        (SfKind::Scalar, true) => "stacked_fused_wide",
-        (SfKind::Scalar, false) => "stacked_fused_lanes",
+        (Mma64, true) => ["stacked_fused_mma_t", "tessera_sf_mma_t", "SF_MMA_T_BLK"],
+        (Mma64, false) => ["stacked_fused_mma", "tessera_sf_mma", "SF_MMA_BLK"],
+        (Mma16, true) => [
+            "stacked_fused_mma16_t",
+            "tessera_sf_mma16_t",
+            "SF_MMA16_T_BLK",
+        ],
+        (Mma16, false) => ["stacked_fused_mma16", "tessera_sf_mma16", "SF_MMA16_BLK"],
+        (Scalar, true) => ["stacked_fused_wide", "tessera_sf_wide", "SF_WIDE_BLK"],
+        (Scalar, false) => ["stacked_fused_lanes", "tessera_sf_lanes", "SF_LANES_BLK"],
+    }
+}
+
+/// Grid, threads per group and shared bytes per group.
+fn sf_grid(k: &StackedFused) -> ((usize, usize), usize, usize) {
+    let down = |tile: usize| k.batches * k.rows.div_ceil(tile);
+    match (k.kind, k.wide) {
+        (SfKind::Mma64, _) => ((k.n.div_ceil(64), down(64)), THREADS, P64_SMEM),
+        (SfKind::Mma16, true) => ((k.n.div_ceil(64), down(16)), MMA16_THREADS, P16T_SMEM),
+        (SfKind::Mma16, false) => ((k.n.div_ceil(32), down(16)), MMA16_THREADS, P16_SMEM),
+        (SfKind::Scalar, true) => ((k.n / BLOCK, down(4)), THREADS, WIDE_SMEM),
+        (SfKind::Scalar, false) => {
+            let across = (k.batches * k.n).div_ceil(WARPS);
+            ((across, k.rows.div_ceil(8)), THREADS, 0)
+        }
     }
 }
 
@@ -139,13 +163,7 @@ fn sf_emits(k: &StackedFused, form: &dyn Stored) -> bool {
 }
 
 fn sf_needs(k: &StackedFused) -> Needs {
-    let (group_bytes, group_threads) = match (k.kind, k.wide) {
-        (SfKind::Mma64, _) => (P64_SMEM, THREADS),
-        (SfKind::Mma16, true) => (P16T_SMEM, MMA16_THREADS),
-        (SfKind::Mma16, false) => (P16_SMEM, MMA16_THREADS),
-        (SfKind::Scalar, true) => (WIDE_SMEM, THREADS),
-        (SfKind::Scalar, false) => (0, THREADS),
-    };
+    let (_, group_threads, group_bytes) = sf_grid(k);
     Needs {
         fp16_tile: true,
         ..needs(Backend::Cuda, group_bytes, group_threads)
@@ -153,60 +171,29 @@ fn sf_needs(k: &StackedFused) -> Needs {
 }
 
 fn sf_source(k: &StackedFused) -> Source {
-    let (entry, def) = match (k.kind, k.wide) {
-        (SfKind::Mma64, true) => ("tessera_sf_mma_t", "SF_MMA_T_BLK"),
-        (SfKind::Mma64, false) => ("tessera_sf_mma", "SF_MMA_BLK"),
-        (SfKind::Mma16, true) => ("tessera_sf_mma16_t", "SF_MMA16_T_BLK"),
-        (SfKind::Mma16, false) => ("tessera_sf_mma16", "SF_MMA16_BLK"),
-        (SfKind::Scalar, true) => ("tessera_sf_wide", "SF_WIDE_BLK"),
-        (SfKind::Scalar, false) => ("tessera_sf_lanes", "SF_LANES_BLK"),
-    };
+    let [_, entry, def] = sf_names(k);
     fused_source_with(entry, k.min_blocks.map(|v| (def, v as usize)))
 }
 
 fn sf_load(k: &StackedFused, _: usize) -> Option<Load> {
     let x_bytes = k.x_form.bytes(k.batches * k.rows * k.k) as f64;
     let written = k.out_form.bytes(k.len) as f64;
-    let (groups, threads, trips, w_mult, group_bytes, flight, trip) = match k.kind {
-        SfKind::Mma64 => {
-            let g = k.n.div_ceil(64) * k.batches * k.rows.div_ceil(64);
+    let ((across, down), threads, group_bytes) = sf_grid(k);
+    let (trips, w_mult, flight, trip) = match k.kind {
+        SfKind::Mma64 | SfKind::Mma16 => {
+            let (w_mult, bf16_flops) = match (k.kind, k.wide) {
+                (SfKind::Mma64, _) => (1usize, 2048.0),
+                (_, true) => (k.rows.div_ceil(16), 1024.0),
+                (_, false) => (k.rows.div_ceil(16), 512.0),
+            };
             let op = Ops {
                 fresh: 1.0,
-                bf16_flops: 2048.0,
+                bf16_flops,
                 ..Ops::default()
             };
-            (
-                g,
-                THREADS,
-                (k.k / 64) as f64,
-                1usize,
-                P64_SMEM as f64,
-                1024.0,
-                op,
-            )
-        }
-        SfKind::Mma16 => {
-            let bn = if k.wide { 64 } else { 32 };
-            let rt = k.rows.div_ceil(16);
-            let g = k.n.div_ceil(bn) * k.batches * rt;
-            let smem = if k.wide { P16T_SMEM } else { P16_SMEM };
-            let op = Ops {
-                fresh: 1.0,
-                bf16_flops: if k.wide { 1024.0 } else { 512.0 },
-                ..Ops::default()
-            };
-            (
-                g,
-                MMA16_THREADS,
-                (k.k / 64) as f64,
-                rt,
-                smem as f64,
-                1024.0,
-                op,
-            )
+            ((k.k / 64) as f64, w_mult, 1024.0, op)
         }
         SfKind::Scalar if k.wide => {
-            let rt = k.rows.div_ceil(4);
             let r = k.rows.min(4);
             let op = Ops {
                 float: (4 * r) as f64,
@@ -216,18 +203,9 @@ fn sf_load(k: &StackedFused, _: usize) -> Option<Load> {
                 fresh: 1.0,
                 ..Ops::default()
             };
-            (
-                (k.n / BLOCK) * k.batches * rt,
-                THREADS,
-                k.k as f64 / WARPS as f64,
-                rt,
-                WIDE_SMEM as f64,
-                512.0,
-                op,
-            )
+            (k.k as f64 / WARPS as f64, k.rows.div_ceil(4), 512.0, op)
         }
         SfKind::Scalar => {
-            let rt = k.rows.div_ceil(8);
             let r = k.rows.min(8);
             let loads = (1 + 2 * r) as f64;
             let op = Ops {
@@ -238,22 +216,14 @@ fn sf_load(k: &StackedFused, _: usize) -> Option<Load> {
                 fresh: 1.0,
                 ..Ops::default()
             };
-            (
-                (k.batches * k.n).div_ceil(WARPS) * rt,
-                THREADS,
-                k.k as f64 / 256.0,
-                rt,
-                0.0,
-                512.0,
-                op,
-            )
+            (k.k as f64 / 256.0, k.rows.div_ceil(8), 512.0, op)
         }
     };
     let w_bytes = 2.0 * k.batches as f64 * w_mult as f64 * k.n as f64 * k.k as f64;
     Some(Load {
-        threads: groups * threads,
+        threads: across * down * threads,
         group: threads,
-        group_bytes,
+        group_bytes: group_bytes as f64,
         trips,
         trip,
         reads: vec![w_bytes, x_bytes],
@@ -263,34 +233,10 @@ fn sf_load(k: &StackedFused, _: usize) -> Option<Load> {
 }
 
 fn sf_launches(k: &StackedFused, step: &Step) -> Vec<Launch> {
-    let (across, down, threads, prefix) = match (k.kind, k.wide) {
-        (SfKind::Mma64, _) => (
-            k.n.div_ceil(64),
-            k.batches * k.rows.div_ceil(64),
-            THREADS,
-            None,
-        ),
-        (SfKind::Mma16, true) => (
-            k.n.div_ceil(64),
-            k.batches * k.rows.div_ceil(16),
-            MMA16_THREADS,
-            None,
-        ),
-        (SfKind::Mma16, false) => (
-            k.n.div_ceil(32),
-            k.batches * k.rows.div_ceil(16),
-            MMA16_THREADS,
-            None,
-        ),
-        (SfKind::Scalar, true) => (k.n / BLOCK, k.batches * k.rows.div_ceil(4), THREADS, None),
-        (SfKind::Scalar, false) => {
-            let bn = k.batches * k.n;
-            (bn.div_ceil(WARPS), k.rows.div_ceil(8), THREADS, Some(bn))
-        }
-    };
+    let (grid, threads, _) = sf_grid(k);
     let mut args = vec![step.read(0), step.read(1), step.out()];
-    if let Some(bn) = prefix {
-        args.push(Arg::count(bn));
+    if k.kind == SfKind::Scalar && !k.wide {
+        args.push(Arg::count(k.batches * k.n));
     }
     let tail = [
         k.rows,
@@ -308,14 +254,7 @@ fn sf_launches(k: &StackedFused, step: &Step) -> Vec<Launch> {
         usize::from(k.out_form.name() == "bf16"),
     ];
     args.extend(tail.map(Arg::count));
-    vec![Launch {
-        args,
-        shape: Shape::Grid {
-            across,
-            down,
-            threads,
-        },
-    }]
+    one_launch(args, Shape::grid(grid, threads))
 }
 
 /// Checks `form` is `f32` or `bf16`.

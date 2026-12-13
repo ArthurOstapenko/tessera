@@ -24,3 +24,4 @@ tessera-trace = { workspace = true }
 
 [dev-dependencies]
 tessera-engine-settings = { workspace = true }
+tessera-kv = { workspace = true }

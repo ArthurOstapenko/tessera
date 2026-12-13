@@ -31,21 +31,21 @@ fn table(bytes: &[u8]) -> Vec<(usize, usize)> {
     (0..word(HEAD) as usize).map(row).collect()
 }
 
-/// Code `j` of a tile `k2 / 2` bits wide.
-fn code_at(book: Codebook, k2: usize, tile: &[u8], j: u32) -> f32 {
-    match k2 {
-        4 => code::<4>(book, tile, j),
-        6 => code::<6>(book, tile, j),
+/// Code `j` of a tile `k4 / 4` bits wide.
+fn code_at(book: Codebook, k4: usize, tile: &[u8], j: u32) -> f32 {
+    match k4 {
         8 => code::<8>(book, tile, j),
-        _ => panic!("no mixed trellis codes are {k2}/2 bits wide"),
+        12 => code::<12>(book, tile, j),
+        16 => code::<16>(book, tile, j),
+        _ => panic!("no mixed trellis codes are {k4}/4 bits wide"),
     }
 }
 
 impl TrellisMix {
-    /// Start and half-bit width of `T[row][col]`'s tile.
+    /// Start and quarter-bit width of `T[row][col]`'s tile.
     fn place(shape: &Shape, table: &[(usize, usize)], row: usize, col: usize) -> (usize, usize) {
         let (at, k) = table[col / shape.out];
-        (at + shape.local(row, col % shape.out) * 32 * k, 2 * k)
+        (at + shape.local(row, col % shape.out) * 32 * k, 4 * k)
     }
 }
 
@@ -128,9 +128,9 @@ impl Form for TrellisMix {
     fn unpack(&self, bytes: &[u8], index: usize) -> f32 {
         let shape = Shape::read(bytes);
         let (col, row) = (index / shape.inp, index % shape.inp);
-        let (at, k2) = Self::place(&shape, &table(bytes), row, col);
+        let (at, k4) = Self::place(&shape, &table(bytes), row, col);
         let j = position(row % 16, col % 16) as u32;
-        code_at(self.codebook, k2, &bytes[at..at + 16 * k2], j)
+        code_at(self.codebook, k4, &bytes[at..at + 8 * k4], j)
     }
     fn unpack_all(&self, bytes: &[u8]) -> Vec<f32> {
         let (shape, table) = (Shape::read(bytes), table(bytes));

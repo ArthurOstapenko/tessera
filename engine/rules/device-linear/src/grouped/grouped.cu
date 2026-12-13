@@ -369,13 +369,23 @@ extern "C" __global__ __launch_bounds__(PBF16_THREADS, CALIB_SYRK_MIN_BLOCKS) vo
 }
 
 constexpr u32 CALIB_GEMM_STRIDE = CALIB_BK + 8u;
+#if defined(PBF16_W_MXFP8) && defined(PBF16_MX8_TC) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#define PBF16_USE_MX8_TC 1
+constexpr u32 PBF16_MX8_TC_SLAB = 2u, PBF16_MX8_TC_ROW_U32 = 24u;
+#else
+#define PBF16_USE_MX8_TC 0
 #if defined(PBF16_W_MXFP8)
 constexpr u32 PBF16_MX8_SLAB_BLKS = 8u, PBF16_MX8_ROW_U32 = 72u;
+#endif
 #endif
 
 template <u32 BM>
 struct alignas(16) gemm_smem {
-#if defined(PBF16_W_MXFP8)
+#if PBF16_USE_MX8_TC
+    u32 a_q[2][BM][16];
+    u32 w_raw[2][CALIB_TILE][PBF16_MX8_TC_ROW_U32];
+    u32 a_s[2][BM];
+#elif defined(PBF16_W_MXFP8)
     u16 a[BM][CALIB_BK];
     u32 w_raw[CALIB_TILE][PBF16_MX8_ROW_U32];
 #else
@@ -385,6 +395,7 @@ struct alignas(16) gemm_smem {
     u32 rows[BM];
 };
 
+#if !PBF16_USE_MX8_TC
 template <bool X_F32, u32 BM>
 static __device__ __forceinline__ void pbf16_load_x(
     const void* x_ptr, const u32 src_rows[BM], u32 k0, u32 k,
@@ -405,8 +416,136 @@ static __device__ __forceinline__ void pbf16_load_x(
 #endif
     }
 }
-
-#if defined(PBF16_W_MXFP8)
+#endif
+#if PBF16_USE_MX8_TC
+static __device__ __forceinline__ u32 pbf16_swiz16(u32 r, u32 c16) {
+    return (c16 ^ ((r >> 1u) & 3u)) << 2u;
+}
+static __device__ __forceinline__ u32 pbf16_bmax_nan(u32 a, u32 b) {
+    u32 r;
+    asm("max.NaN.bf16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b));
+    return r;
+}
+static __device__ __forceinline__ u32 pbf16_bf4_e4m3(u32 a, u32 b, float inv) {
+    u16 q0 = mma::f2_e4m3x2(__uint_as_float(a << 16u) * inv, __uint_as_float(a & 0xFFFF0000u) * inv);
+    u16 q1 = mma::f2_e4m3x2(__uint_as_float(b << 16u) * inv, __uint_as_float(b & 0xFFFF0000u) * inv);
+    return u32(q0) | (u32(q1) << 16u);
+}
+static __device__ __forceinline__ u32 pbf16_f4_e4m3(float4 v, float inv) {
+    u16 q0 = mma::f2_e4m3x2(v.x * inv, v.y * inv);
+    u16 q1 = mma::f2_e4m3x2(v.z * inv, v.w * inv);
+    return u32(q0) | (u32(q1) << 16u);
+}
+static __device__ __forceinline__ u32 pbf16_f4_umax(float4 v) {
+    return max(max(__float_as_uint(v.x) & 0x7FFFFFFFu, __float_as_uint(v.y) & 0x7FFFFFFFu),
+               max(__float_as_uint(v.z) & 0x7FFFFFFFu, __float_as_uint(v.w) & 0x7FFFFFFFu));
+}
+template <bool X_F32>
+static __device__ __forceinline__ u32 pbf16_quant16(const void* x_ptr, u64 off, bool ok, uint4& q) {
+    if constexpr (X_F32) {
+        float4 v0 = make_float4(0.f, 0.f, 0.f, 0.f), v1 = v0, v2 = v0, v3 = v0;
+        if (ok) {
+            const float* fp = static_cast<const float*>(x_ptr) + off;
+            v0 = __ldg(reinterpret_cast<const float4*>(fp));
+            v1 = __ldg(reinterpret_cast<const float4*>(fp + 4u));
+            v2 = __ldg(reinterpret_cast<const float4*>(fp + 8u));
+            v3 = __ldg(reinterpret_cast<const float4*>(fp + 12u));
+        }
+        u32 uam = max(max(pbf16_f4_umax(v0), pbf16_f4_umax(v1)), max(pbf16_f4_umax(v2), pbf16_f4_umax(v3)));
+        uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 1));
+        if (!ok) { q = make_uint4(0u, 0u, 0u, 0u); return 127u; }
+        float inv = 1.0f;
+        u32 sc = (uam > 0x7F800000u) ? 0xFFu : mma::mx_scale(__uint_as_float(uam), inv);
+        q = make_uint4(pbf16_f4_e4m3(v0, inv), pbf16_f4_e4m3(v1, inv),
+                       pbf16_f4_e4m3(v2, inv), pbf16_f4_e4m3(v3, inv));
+        return sc;
+    } else {
+        uint4 h0 = make_uint4(0u, 0u, 0u, 0u), h1 = h0;
+        if (ok) {
+            const u16* bp = static_cast<const u16*>(x_ptr) + off;
+            h0 = __ldg(reinterpret_cast<const uint4*>(bp));
+            h1 = __ldg(reinterpret_cast<const uint4*>(bp + 8u));
+        }
+        u32 m0 = pbf16_bmax_nan(pbf16_bmax_nan(h0.x & 0x7FFF7FFFu, h0.y & 0x7FFF7FFFu),
+                                pbf16_bmax_nan(h0.z & 0x7FFF7FFFu, h0.w & 0x7FFF7FFFu));
+        u32 m1 = pbf16_bmax_nan(pbf16_bmax_nan(h1.x & 0x7FFF7FFFu, h1.y & 0x7FFF7FFFu),
+                                pbf16_bmax_nan(h1.z & 0x7FFF7FFFu, h1.w & 0x7FFF7FFFu));
+        u32 m2 = pbf16_bmax_nan(m0, m1);
+        u32 uam = max(m2 & 0xFFFFu, m2 >> 16u);
+        uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 1));
+        if (!ok) { q = make_uint4(0u, 0u, 0u, 0u); return 127u; }
+        float inv = 1.0f;
+        u32 sc = (uam > 0x7F80u) ? 0xFFu : mma::mx_scale(__uint_as_float(uam << 16u), inv);
+        q = make_uint4(pbf16_bf4_e4m3(h0.x, h0.y, inv), pbf16_bf4_e4m3(h0.z, h0.w, inv),
+                       pbf16_bf4_e4m3(h1.x, h1.y, inv), pbf16_bf4_e4m3(h1.z, h1.w, inv));
+        return sc;
+    }
+}
+// Quantize 64-K tile of gathered activations to MXFP8.
+template <bool X_F32, u32 BM>
+static __device__ __forceinline__ void pbf16_quant_x(
+    const void* x_ptr, const u32 src_rows[BM], u32 kb, u32 nb, u32 k,
+    u32 a_q[BM][16], u32 a_s[BM]) {
+    u32 tid = threadIdx.x;
+    if constexpr (BM == 64u) {
+        u32 r = tid >> 2u, bk = (tid >> 1u) & 1u, sub = tid & 1u, sr = src_rows[r];
+        bool ok = (sr != 0xFFFFFFFFu) && (bk < nb);
+        u64 off = ok ? (u64(sr) * k + u64(((kb + bk) << 5u) + (sub << 4u))) : 0ull;
+        uint4 q;
+        u32 sc = pbf16_quant16<X_F32>(x_ptr, off, ok, q);
+        *reinterpret_cast<uint4*>(&a_q[r][pbf16_swiz16(r, (bk << 1u) | sub)]) = q;
+        u32 sc_hi = __shfl_xor_sync(0xFFFFFFFFu, sc, 2);
+        if ((tid & 3u) == 0u) a_s[r] = (sc & 0xFFu) | ((sc_hi & 0xFFu) << 8u);
+    } else {
+        u32 r = tid >> 1u, sub = tid & 1u, sr = src_rows[r];
+        bool r_ok = (sr != 0xFFFFFFFFu);
+        u64 row_off = r_ok ? (u64(sr) * k + u64((kb << 5u) + (sub << 4u))) : 0ull;
+        uint4 q0, q1;
+        u32 sc0 = pbf16_quant16<X_F32>(x_ptr, row_off, r_ok, q0);
+        *reinterpret_cast<uint4*>(&a_q[r][pbf16_swiz16(r, sub)]) = q0;
+        u32 sc1 = pbf16_quant16<X_F32>(x_ptr, row_off + 32ull, r_ok && (nb > 1u), q1);
+        *reinterpret_cast<uint4*>(&a_q[r][pbf16_swiz16(r, 2u | sub)]) = q1;
+        if (sub == 0u) a_s[r] = (sc0 & 0xFFu) | ((sc1 & 0xFFu) << 8u);
+    }
+}
+template <u32 MI, bool FUSED, u32 BM>
+static __device__ __forceinline__ void pbf16_mx8_tc_k64(
+    const u32 a_q[BM][16], const u32 a_s[BM],
+    const u32 w_raw[CALIB_TILE][PBF16_MX8_TC_ROW_U32],
+    u32 nb, u32 kt_slab, u32 rem_pack, u32 wm, u32 wn, u32 lane,
+    bool mi1_active, float acc[MI][8][4]) {
+    u32 g = lane >> 2u, t = lane & 3u, a_ld_r = lane & 15u, half_c = lane >> 4u;
+    u32 sa_off = g + ((t & 1u) << 3u);
+#pragma unroll
+    for (u32 sb = 0u; sb < 2u; sb++) {
+        if (sb >= nb) break;
+        u32 a_frag[MI][4], sa[MI], sb_off = sb * 33u;
+#pragma unroll
+        for (u32 mi = 0u; mi < MI; mi++) if (mi == 0u || mi1_active) {
+            u32 m_base = (wm * MI + mi) << 4u, r0 = m_base + a_ld_r;
+            mma::ldmatrix_x4(a_frag[mi], &a_q[r0][pbf16_swiz16(r0, (sb << 1u) | half_c)]);
+            u32 sp = a_s[m_base + sa_off];
+            sa[mi] = (sb == 0u) ? (sp & 0xFFu) : ((sp >> 8u) & 0xFFu);
+        }
+#pragma unroll
+        for (u32 ni = 0u; ni < 8u; ni++) {
+            u32 c0 = FUSED ? (((ni >> 2u) << 6u) + (wn << 5u) + ((ni & 3u) << 3u)) : ((wn << 6u) + (ni << 3u));
+            u32 wr = c0 + g, hi_w = (FUSED && wr >= 64u) ? 1u : 0u;
+            u32 rem_w = (((hi_w ? (rem_pack >> 8u) : rem_pack) & 15u) + (wr - (hi_w << 6u)) * (rem_pack >> 16u) + kt_slab) & 15u;
+            u32 bo = rem_w + sb_off;
+            u32 sb_w = u32(reinterpret_cast<const u8*>(w_raw[wr])[bo]);
+            u32 qo = bo + 1u, w0 = (qo >> 2u) + t, sh = (qo & 3u) << 3u;
+            u32 b[2];
+            b[0] = sh ? __funnelshift_r(w_raw[wr][w0], w_raw[wr][w0 + 1u], sh) : w_raw[wr][w0];
+            b[1] = sh ? __funnelshift_r(w_raw[wr][w0 + 4u], w_raw[wr][w0 + 5u], sh) : w_raw[wr][w0 + 4u];
+#pragma unroll
+            for (u32 mi = 0u; mi < MI; mi++) if (mi == 0u || mi1_active) {
+                mma::mma_mx8(acc[mi][ni], a_frag[mi], b, sa[mi], sb_w);
+            }
+        }
+    }
+}
+#elif defined(PBF16_W_MXFP8)
 static __device__ __forceinline__ float pbf16_e8m0(u32 eb) {
     return __uint_as_float(eb == 0u ? 0x00400000u : (eb == 0xFFu ? 0x7fc00000u : (eb << 23u)));
 }
@@ -414,30 +553,6 @@ static __device__ __forceinline__ u32 pbf16_mx8_pair(u32 q, float sc) {
     float2 v = mma::e4m3x2_to_f32x2(q);
     return calib_pack2(v.x * sc, v.y * sc);
 }
-// Warp-coalesced 256-K MXFP8 slab loader (one warp per row).
-struct pbf16_w_loader {
-    const u8 *w0, *w1;
-    u64 rb;
-    bool fused, has_hi;
-    __device__ __forceinline__ void init(const u8* a, const u8* b, u64 s, bool f, bool h) { w0 = a; w1 = b; rb = s; fused = f; has_hi = h; }
-    __device__ __forceinline__ void load(u32 kb, u32 k_blks, u32 dst[CALIB_TILE][PBF16_MX8_ROW_U32]) const {
-        u32 rem_blks = k_blks - kb, slab_bytes = min(PBF16_MX8_SLAB_BLKS, rem_blks) * 33u;
-        bool last_slab = rem_blks <= PBF16_MX8_SLAB_BLKS;
-        u64 bo = u64(kb) * 33ull;
-        u32 w_id = threadIdx.x >> 5, c = threadIdx.x & 31u, np = has_hi ? 16u : 8u;
-#pragma unroll 1
-        for (u32 p = 0u; p < np; p++) {
-            u32 wr = (p << 3) + w_id;
-            const u8* bp = ((fused && wr >= 64u) ? (w1 + u64(wr - 64u) * rb) : (w0 + u64(wr) * rb)) + bo;
-            u32 rem = static_cast<u32>(reinterpret_cast<u64>(bp) & 15ull), tot = rem + slab_bytes, n_ch = (tot + 15u) >> 4;
-            if (c < n_ch) {
-                const u8* src = (bp - rem) + (c << 4);
-                if (last_slab && c + 1u == n_ch) calib_cp_raw16_partial(&dst[wr][c << 2], src, tot - (c << 4));
-                else matmul::cp16(&dst[wr][c << 2], src, true);
-            }
-        }
-    }
-};
 // Dequantizes one MXFP8 block into two k16 MMA fragments.
 static __device__ __forceinline__ void pbf16_mx8_b_frag_k32(
     const u32* sm_row, u32 rem, u32 t4_off, u32 b0[2], u32 b1[2]) {
@@ -449,6 +564,55 @@ static __device__ __forceinline__ void pbf16_mx8_b_frag_k32(
     };
     b0[0] = pair(0u); b0[1] = pair(2u); b1[0] = pair(4u); b1[1] = pair(6u);
 }
+#endif
+#if defined(PBF16_W_MXFP8)
+constexpr u32 PBF16_MX8_W_SLAB = PBF16_USE_MX8_TC ? 2u : 8u;
+constexpr u32 PBF16_MX8_W_U32 = PBF16_USE_MX8_TC ? 24u : 72u;
+// Coalesced async MXFP8 weight slab loader.
+struct pbf16_w_loader {
+    const u8 *w0, *w1;
+    u64 rb;
+#if PBF16_USE_MX8_TC
+    u32 wrc;
+#endif
+    bool fused, has_hi;
+    __device__ __forceinline__ void init(const u8* a, const u8* b, u64 s, bool f, bool h) {
+        w0 = a; w1 = b; rb = s; fused = f; has_hi = h;
+#if PBF16_USE_MX8_TC
+        u32 i0 = threadIdx.x, wr0 = i0 / 6u, c0 = i0 - wr0 * 6u;
+        u32 i1 = i0 + 256u, wr1 = i1 / 6u, c1 = i1 - wr1 * 6u;
+        u32 i2 = i0 + 512u, wr2 = i2 / 6u, c2 = i2 - wr2 * 6u;
+        wrc = wr0 | (c0 << 7u) | (wr1 << 10u) | (c1 << 17u) | (wr2 << 20u) | (c2 << 27u);
+#endif
+    }
+    __device__ __forceinline__ void cp_chunk(
+        u32 wr, u32 c, u64 bo, u32 slab_bytes, bool last_slab,
+        u32 dst[CALIB_TILE][PBF16_MX8_W_U32]) const {
+        const u8* bp = ((fused && wr >= 64u) ? (w1 + u64(wr - 64u) * rb) : (w0 + u64(wr) * rb)) + bo;
+        u32 rem = static_cast<u32>(reinterpret_cast<u64>(bp) & 15ull);
+        u32 tot = rem + slab_bytes, n_ch = (tot + 15u) >> 4u;
+        if (c < n_ch) {
+            const u8* src = (bp - rem) + (c << 4u);
+            if (last_slab && c + 1u == n_ch) calib_cp_raw16_partial(&dst[wr][c << 2u], src, tot - (c << 4u));
+            else matmul::cp16(&dst[wr][c << 2u], src, true);
+        }
+    }
+    __device__ __forceinline__ void load(u32 kb, u32 k_blks, u32 dst[CALIB_TILE][PBF16_MX8_W_U32]) const {
+        u32 rem_blks = k_blks - kb, slab_bytes = min(PBF16_MX8_W_SLAB, rem_blks) * 33u;
+        bool last_slab = rem_blks <= PBF16_MX8_W_SLAB;
+        u64 bo = u64(kb) * 33ull;
+#if PBF16_USE_MX8_TC
+        cp_chunk(wrc & 127u, (wrc >> 7u) & 7u, bo, slab_bytes, last_slab, dst);
+        u32 wr1 = (wrc >> 10u) & 127u;
+        if (has_hi || wr1 < 64u) cp_chunk(wr1, (wrc >> 17u) & 7u, bo, slab_bytes, last_slab, dst);
+        if (has_hi) cp_chunk((wrc >> 20u) & 127u, (wrc >> 27u) & 7u, bo, slab_bytes, last_slab, dst);
+#else
+        u32 w_id = threadIdx.x >> 5, c = threadIdx.x & 31u, np = has_hi ? 16u : 8u;
+#pragma unroll 1
+        for (u32 p = 0u; p < np; p++) cp_chunk((p << 3) + w_id, c, bo, slab_bytes, last_slab, dst);
+#endif
+    }
+};
 #else
 static __device__ __forceinline__ void pbf16_load_w(
     const u16* w0, const u16* w1, u32 k0, u32 k, bool fused, bool has_hi,
@@ -461,13 +625,11 @@ static __device__ __forceinline__ void pbf16_load_w(
     }
 }
 #endif
-
 template <bool OUT_F32>
 static __device__ __forceinline__ void pbf16_store2(void* out_ptr, u64 off, float v0, float v1) {
     if constexpr (OUT_F32) *reinterpret_cast<float2*>(static_cast<float*>(out_ptr) + off) = make_float2(v0, v1);
     else *reinterpret_cast<u32*>(static_cast<u16*>(out_ptr) + off) = mma::f32x2_to_bf16x2(v0, v1);
 }
-
 template <bool X_F32, bool OUT_F32, bool FUSED, u32 BM>
 static __device__ __forceinline__ void pbf16_grouped_body(
     const void* x_ptr, const u16* w0, const u16* w1, const u32* offsets, const u32* perm,
@@ -497,20 +659,51 @@ static __device__ __forceinline__ void pbf16_grouped_body(
     const u16* wb0 = w0 + w_shift, *wb1 = FUSED ? (w1 + w_shift) : nullptr;
 #endif
     u32 shift = (repeat > 0u && (repeat & (repeat - 1u)) == 0u) ? static_cast<u32>(__ffs(repeat) - 1) : 32u;
-
     if (threadIdx.x < BM) {
         u32 t = m0 + threadIdx.x, r = 0xFFFFFFFFu;
         if (t < n_tok) { u32 p = perm[start + t]; r = shift < 32u ? (p >> shift) : (p / repeat); }
         sm.rows[threadIdx.x] = r;
     }
     prim::block_sync();
-
     float acc[MI][8][4] = {};
     u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, wm = warp >> 1, wn = warp & 1u;
     u32 warp_m0 = m0 + ((wm * MI) << 4);
     bool warp_active = warp_m0 < n_tok && (has_hi || wn == 0u);
-
-#if defined(PBF16_W_MXFP8)
+#if PBF16_USE_MX8_TC
+    bool mi1_active = (MI == 2u) && ((warp_m0 + 16u) < n_tok);
+    pbf16_w_loader wld;
+    wld.init(wb0, wb1, rb_mx, FUSED, has_hi);
+    u32 rem_pack = static_cast<u32>(reinterpret_cast<u64>(wb0) & 15ull)
+        | ((FUSED ? static_cast<u32>(reinterpret_cast<u64>(wb1) & 15ull) : 0u) << 8)
+        | (static_cast<u32>(rb_mx & 15ull) << 16);
+    u32 k_blks = k >> 5, stage = 0u;
+    wld.load(0u, k_blks, sm.w_raw[0]);
+    matmul::cp_commit();
+    pbf16_quant_x<X_F32, BM>(x_ptr, sm.rows, 0u, min(PBF16_MX8_TC_SLAB, k_blks), k, sm.a_q[0], sm.a_s[0]);
+    matmul::cp_wait0();
+    prim::block_sync();
+    for (u32 kb = 0u; kb < k_blks; kb += PBF16_MX8_TC_SLAB) {
+        u32 next = stage ^ 1u, nb = min(PBF16_MX8_TC_SLAB, k_blks - kb);
+        bool has_next = (kb + PBF16_MX8_TC_SLAB < k_blks);
+        if (has_next) {
+            wld.load(kb + PBF16_MX8_TC_SLAB, k_blks, sm.w_raw[next]);
+            matmul::cp_commit();
+        }
+        if (warp_active) {
+            pbf16_mx8_tc_k64<MI, FUSED, BM>(
+                sm.a_q[stage], sm.a_s[stage], sm.w_raw[stage],
+                nb, kb & 15u, rem_pack, wm, wn, lane, mi1_active, acc);
+        }
+        if (has_next) {
+            u32 nxt_kb = kb + PBF16_MX8_TC_SLAB;
+            pbf16_quant_x<X_F32, BM>(
+                x_ptr, sm.rows, nxt_kb, min(PBF16_MX8_TC_SLAB, k_blks - nxt_kb), k, sm.a_q[next], sm.a_s[next]);
+            matmul::cp_wait0();
+            prim::block_sync();
+        }
+        stage = next;
+    }
+#elif defined(PBF16_W_MXFP8)
     u32 a_ld_r = lane & 15u;
     bool mi1_active = (MI == 2u) && ((warp_m0 + 16u) < n_tok);
     pbf16_w_loader wld;
@@ -591,9 +784,7 @@ static __device__ __forceinline__ void pbf16_grouped_body(
     if (warp_active) { if constexpr (MI == 1u) mma::sm70_flush<8u>(acc_q, acc[0], lane); }
 #endif
 #endif
-
     if (!warp_active) return;
-
     u32 g = lane >> 2, t4 = lane & 3u;
     auto emit_pair = [&](u32 pick, u32 col, float a0, float a1, float b0, float b1) {
         if constexpr (FUSED) pbf16_store2<OUT_F32>(out_ptr, u64(pick) * n + col, calib_silu(a0) * b0, calib_silu(a1) * b1);
@@ -614,7 +805,6 @@ static __device__ __forceinline__ void pbf16_grouped_body(
         }
     }
 }
-
 #define PBF16_GEMM_DEF(NAME, XF, OF, BM)                                                           \
     extern "C" __global__ __launch_bounds__(PBF16_THREADS, PBF16_MIN_BLOCKS) void NAME(            \
         const void* x, const u16* w, const u32* o, const u32* p, const u32* tm, void* out, u32 n,  \
@@ -629,7 +819,6 @@ static __device__ __forceinline__ void pbf16_grouped_body(
         __shared__ gemm_smem<BM> sm;                                                               \
         pbf16_grouped_body<XF, OF, true, BM>(x, wg, wu, o, p, tm, out, n, k, s, 0u, r, sm);        \
     }
-
 PBF16_GEMM_DEF(pbf16_gemm_bf16_bf16, false, false, CALIB_TILE)
 PBF16_GEMM_DEF(pbf16_gemm_bf16_f32, false, true, CALIB_TILE)
 PBF16_GEMM_DEF(pbf16_gemm_f32_bf16, true, false, CALIB_TILE)
@@ -646,5 +835,4 @@ PBF16_GU_DEF(pbf16_gu_bm64_bf16_bf16, false, false, 64u)
 PBF16_GU_DEF(pbf16_gu_bm64_bf16_f32, false, true, 64u)
 PBF16_GU_DEF(pbf16_gu_bm64_f32_bf16, true, false, 64u)
 PBF16_GU_DEF(pbf16_gu_bm64_f32_f32, true, true, 64u)
-
 #endif

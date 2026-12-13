@@ -308,7 +308,17 @@ P2P_FN void sum_body(
             bool fin_al = wire_mid ? true : al_dst;
             P2P_ADD_PAIR(false, (ulong)0, mine, seq, me, prev, nr, fin_in, dst_buf, n,
                          lo4, hi4, fin_al, al_dst, false, io_bf16, wire_mid, false);
-        } else {
+        }
+#ifdef P2P_INTEL
+        // One CTA and one chunk for the one_shot path.
+        else if (sched == 4u && blocks == 1u && n == total && n <= slot_elems(P2P_W_VAL)) {
+            if (!P2P_W_CALL(one_shot)(areas, seq_ptr, mine, seq, me, nr, src, dst_buf, n,
+                                      lo4, hi4, al_src, al_dst, io_bf16, true P2P_SYNC_ARGS
+                                      P2P_TIMING_ARG P2P_W_ARG)) return;
+            return;
+        }
+#endif
+        else {
 #ifdef P2P_CPP
             if (sched == 0u && !(nr >= 5u && n >= 3072u)) {
                 if (!fanout_sum_cpp<W>(areas, ci, mine, seq, me, nr, src, dst_buf, n, lo4, hi4,

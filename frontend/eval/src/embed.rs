@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::Instant;
 use tessera_tasks::Embedder;
 use tessera_tasks::api::{EmbedInput, EmbedMessage, EmbedOptions, EmbedPart, Image};
-use tessera_tasks::{png, vision};
+use tessera_tasks::png;
 
 #[derive(Serialize)]
 pub struct Speed {
@@ -93,7 +93,7 @@ fn synthetic_tokens(batch: usize, len: usize) -> Vec<EmbedInput> {
 fn synthetic_mm(batch: usize, side: usize) -> Vec<EmbedInput> {
     let mut out = Vec::with_capacity(batch);
     for b in 0..batch {
-        let rgb = vision::synthetic_rgb(side, side, b + 1);
+        let rgb = tessera_engine::codec::synthetic_rgb(side, side, b + 1);
         let mut rgba = Vec::with_capacity(side * side * 4);
         for px in rgb.pixels.as_chunks::<3>().0 {
             rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);

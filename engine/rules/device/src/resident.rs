@@ -10,6 +10,7 @@ use crate::proxy::running::Running;
 use crate::proxy::wired::{CREDITS, FLAGS, Place, RECV, REGIONS, SEND, Wired, regions};
 use crate::proxy::{self, Op, Proxy};
 use crate::{Backend, Options, flatten};
+#[cfg(unix)]
 use std::ffi::c_int;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,8 +32,22 @@ pub const BASE: u64 = 1;
 
 const CLOCK: &str = include_str!("clock.kernel");
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn getpagesize() -> c_int;
+}
+
+/// The host page size in bytes.
+fn page_size() -> usize {
+    #[cfg(unix)]
+    {
+        // SAFETY: `getpagesize` reads a constant.
+        unsafe { getpagesize() as usize }
+    }
+    #[cfg(not(unix))]
+    {
+        4096
+    }
 }
 
 /// One pool: shape, member ranks, and bytes per slot.
@@ -431,7 +446,7 @@ where
 
     /// Device addresses of the link's regions. Registers unpinned pages.
     fn map(&mut self, link: &mut L, plan: &Plan) -> Result<[u64; REGIONS], Error> {
-        let page = unsafe { getpagesize() } as usize;
+        let page = page_size();
         let mut found = Vec::with_capacity(REGIONS);
         let mut spans: Vec<(usize, usize)> = Vec::new();
         for (region, need) in plan.regions().into_iter().enumerate() {

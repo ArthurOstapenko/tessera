@@ -42,7 +42,9 @@ tessera_registry::knob_table! {
     kernel "fast_gemv_mxfp8_relu2" as Relu2Tune;
     min_blocks, knob 1..=16, unset;
     load_hint, knob 0..=2, unset;
+    load_hint = 1, chip "sm_121";
     unroll, knob 1..=8, unset;
+    unroll = 1, chip "sm_121";
 }
 
 /// 8-warp chunk-tiled MXFP8 decode GEMV with fused ReLU^2 epilogue.

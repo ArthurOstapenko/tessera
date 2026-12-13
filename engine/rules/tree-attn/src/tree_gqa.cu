@@ -14,39 +14,14 @@ TESSERA_FN void tree_gqa_body(
     u32 keys, u32 context, u32 heads, u32 kv_heads, u32 k_dim, u32 v_dim, u32 picks,
     u32 from_list, u32 back_win, u32 splits, const u32* page_table, u32 page_shift,
     u32 sink_mode, u32 q_bf16, u32 sink_bf16, u32 y_bf16) {
-    u32 h_blocks = (heads + 3u) >> 2u;
-    u32 row = blockIdx.x / h_blocks;
-    u32 h0 = (blockIdx.x % h_blocks) << 2u;
-    u32 split = blockIdx.y;
-    if (row >= rows || split >= splits) return;
-
-    u32 tid = threadIdx.x;
-    u32 warp = tid >> 5u;
-    u32 lane = tid & 31u;
-    u32 h = h0 + warp;
-    if (h >= heads) return;
+    TreeGridPos gp;
+    if (!tree_grid_pos<2u>(heads, rows, splits, gp) || gp.h >= heads) return;
+    u32 row = gp.row, h = gp.h, split = gp.split, lane = gp.lane;
 
     u32 group = heads / kv_heads;
     u32 kvh = h / group;
-    u32 slot = slots[row];
-    u32 pos = positions[row];
-    u32 from = (back_win < 0xFFFFFFFFu && pos > back_win) ? (pos - back_win) : 0u;
-    u32 base = 0u;
-    u64 anc_mask = 0ull;
-    tree_meta_load(tree_meta, row, base, anc_mask);
-
-    u32 total = 0u;
-    u32 range_lo = 0u;
-    if (from_list != 0u) {
-        total = picks;
-    } else {
-        u32 hi = base + 64u;
-        if (hi < base || hi > keys) hi = keys;
-        range_lo = from;
-        total = (hi > from) ? (hi - from) : 0u;
-    }
-    u32 p_begin = 0u, p_end = 0u;
-    tree_split_bounds(total, splits, split, p_begin, p_end);
+    TreeRowCtx rc = tree_row_ctx(
+        slots, positions, tree_meta, row, back_win, from_list, picks, keys, splits, split);
 
     float q_reg[8];
     float acc[8];
@@ -69,12 +44,12 @@ TESSERA_FN void tree_gqa_body(
         }
     }
 
-    for (u32 p = p_begin; p < p_end; p++) {
-        u32 cand = (from_list != 0u) ? ids[u64(row) * u64(picks) + u64(p)] : (range_lo + p);
-        if (!tree_key_visible(cand, from, keys, base, anc_mask)) continue;
+    for (u32 p = rc.p_begin; p < rc.p_end; p++) {
+        u32 cand = (from_list != 0u) ? ids[u64(row) * u64(picks) + u64(p)] : (rc.range_lo + p);
+        if (!tree_key_visible(cand, rc.from, keys, rc.base, rc.anc_mask)) continue;
 
         bool is_host = false;
-        u64 kv_row = tree_kv_row_tier(page_table, slot, cand, context, page_shift, is_host);
+        u64 kv_row = tree_kv_row_tier(page_table, rc.slot, cand, context, page_shift, is_host);
         const void* k_src = tree_tier_ptr(k_ptr, k_host, is_host);
         const void* v_src = tree_tier_ptr(v_ptr, v_host, is_host);
         u64 k_base = (kv_row * u64(kv_heads) + u64(kvh)) * u64(k_dim);

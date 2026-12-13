@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod suffix_test;
 
-use crate::spec_len::{BatchSkip, DFlashState, DFlashTiming, DraftAction, SpecLen, SpecStats};
+use crate::spec_len::{BatchSkip, DFlashState, DFlashTiming, SkipEvent, SpecLen, SpecStats};
 use std::collections::HashMap;
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::{Error, Hooks, TapsBuf};
@@ -14,6 +14,15 @@ const PROBE_K: usize = 3;
 
 /// Maximum backward match window checked per candidate.
 const MAX_NEEDLE: usize = 16;
+
+/// Extended backward match window for high-M suffix mode.
+const HIGH_M_NEEDLE_MAX: usize = 32;
+
+/// Match length unlocking high-M proposals above default cap.
+const HIGH_M_NEEDLE: usize = 8;
+
+/// Intermediate cap while warming up high-M suffix runs.
+const WARM_HIGH_CAP: usize = 32;
 
 /// Recent occurrence slots stored per n-gram hash.
 const SLOTS: usize = 4;
@@ -83,8 +92,15 @@ impl SuffixCfg {
         });
     }
 
-    /// Encodes batch policy header with suffix thresholds and `gumbel` flag.
-    pub fn encode_batch(self, w: &mut Writer, head: [usize; 6], gumbel: bool) {
+    /// Encodes batch policy header, suffix thresholds, `gumbel`, cap, and `draft_off`.
+    pub fn encode_batch(
+        self,
+        w: &mut Writer,
+        head: [usize; 6],
+        gumbel: bool,
+        draft_temp_cap_milli: usize,
+        draft_off: bool,
+    ) {
         let [a, b, c, d, e, f] = head;
         let def = Self::default_bypass(self.max_k);
         let ext = [
@@ -98,9 +114,15 @@ impl SuffixCfg {
             self.max_k,
             usize::from(gumbel),
             self.bypass_min,
+            draft_temp_cap_milli,
+            usize::from(draft_off),
         ]
         .map(|v| v as u64);
-        let len = if self.bypass_min != def {
+        let len = if draft_off {
+            12
+        } else if draft_temp_cap_milli != 0 {
+            11
+        } else if self.bypass_min != def {
             10
         } else if gumbel {
             9
@@ -110,17 +132,19 @@ impl SuffixCfg {
         w.u64s(&ext[..len]);
     }
 
-    /// Decodes batch policy header, suffix thresholds, and `gumbel` flag.
-    pub fn decode_batch(r: &mut Reader) -> Option<([usize; 6], Self, bool)> {
+    /// Decodes batch policy header, suffix thresholds, `gumbel`, cap, and `draft_off`.
+    pub fn decode_batch(r: &mut Reader) -> Option<([usize; 6], Self, bool, usize, bool)> {
         let raw = r.u64s()?;
         let [a, b, c, d, e, f, min_len, max_k] = <[u64; 8]>::try_from(raw.get(..8)?)
             .ok()?
             .map(|v| v as usize);
         let def = Self::default_bypass(max_k);
-        let (gumbel, bypass_min) = match raw.len() {
-            8 => (false, def),
-            9 => (raw[8] != 0, def),
-            10 => (raw[8] != 0, raw[9] as usize),
+        let (gumbel, bypass_min, draft_temp_cap_milli, draft_off) = match raw.len() {
+            8 => (false, def, 0, false),
+            9 => (raw[8] != 0, def, 0, false),
+            10 => (raw[8] != 0, raw[9] as usize, 0, false),
+            11 => (raw[8] != 0, raw[9] as usize, raw[10] as usize, false),
+            12 => (raw[8] != 0, raw[9] as usize, raw[10] as usize, raw[11] != 0),
             _ => return None,
         };
         Some((
@@ -131,6 +155,8 @@ impl SuffixCfg {
                 bypass_min,
             },
             gumbel,
+            draft_temp_cap_milli,
+            draft_off,
         ))
     }
 
@@ -155,6 +181,7 @@ impl SuffixCfg {
 pub struct MtpPolicy {
     pub spec: SpecLen,
     pub suffix: SuffixCfg,
+    pub draft_off: bool,
 }
 
 impl MtpPolicy {
@@ -163,20 +190,25 @@ impl MtpPolicy {
         Self {
             spec: self.spec.fresh(),
             suffix: self.suffix,
+            draft_off: self.draft_off,
         }
     }
 
-    /// Encodes `spec` and `suffix` for follower ranks.
+    /// Encodes `spec`, `suffix`, and optional `draft_off` for follower ranks.
     pub fn encode(&self, w: &mut Writer) {
         self.spec.encode(w);
         self.suffix.encode(w);
+        if self.draft_off {
+            w.u32(1);
+        }
     }
 
-    /// Decodes `spec` and optional `suffix` sent by rank 0.
+    /// Decodes `spec`, optional `suffix`, and `draft_off` from rank 0.
     pub fn decode(r: &mut Reader) -> Option<Self> {
         Some(Self {
             spec: SpecLen::decode(r)?,
             suffix: SuffixCfg::decode(r).unwrap_or(SuffixCfg::OFF),
+            draft_off: r.u32().is_some_and(|v| v != 0),
         })
     }
 }
@@ -259,6 +291,12 @@ impl SuffixState {
         self.cfg.on() && self.streak >= 1 && self.cooldown == 0
     }
 
+    /// Internal controller state `(k_cap, acc_ema, streak, cooldown)`.
+    #[doc(hidden)]
+    pub fn state_snapshot(&self) -> (usize, f32, u16, u16) {
+        (self.k_cap, self.acc_ema, self.streak, self.cooldown)
+    }
+
     fn push_slot(&mut self, history: &[u32], pos: usize, compact: bool) {
         let h = hash_tail(&history[..=pos], &[], self.key_len);
         let Ok(val) = u32::try_from(pos + 1) else {
@@ -310,17 +348,11 @@ impl SuffixState {
         self.indexed = history.len();
     }
 
-    /// Finds the longest suffix match and continuation tokens.
-    fn find(
-        &self,
-        history: &[u32],
-        extra: &[u32],
-        min_len: usize,
-        max_out: usize,
-    ) -> Option<Vec<u32>> {
+    /// Finds longest match length and end index.
+    fn find_pos(&self, history: &[u32], extra: &[u32], min_len: usize) -> Option<(usize, usize)> {
         let nh = history.len();
         let nt = nh + extra.len();
-        if nt <= min_len || max_out == 0 {
+        if nt <= min_len {
             return None;
         }
         let h = hash_tail(history, extra, self.key_len);
@@ -331,6 +363,11 @@ impl SuffixState {
             } else {
                 extra[idx - nh]
             }
+        };
+        let max_needle = if self.cfg.max_k > SuffixCfg::DEFAULT_MAX {
+            HIGH_M_NEEDLE_MAX
+        } else {
+            MAX_NEEDLE
         };
         let mut best_len = 0usize;
         let mut best_pos = 0usize;
@@ -347,7 +384,7 @@ impl SuffixState {
             if pos >= nh || pos + 1 >= nt || pos + 1 < need {
                 continue;
             }
-            let lim = MAX_NEEDLE.max(need).min(pos + 1).min(nt - 1);
+            let lim = max_needle.max(need).min(pos + 1).min(nt - 1);
             let mut matched = 0usize;
             while matched < lim && history[pos - matched] == at(nt - 1 - matched) {
                 matched += 1;
@@ -355,14 +392,18 @@ impl SuffixState {
             if matched >= need && matched > best_len {
                 best_len = matched;
                 best_pos = pos;
-                if best_len >= MAX_NEEDLE.max(need) {
+                if best_len >= max_needle.max(need) {
                     break;
                 }
             }
         }
-        if best_len < min_len {
-            return None;
-        }
+        (best_len >= min_len).then_some((best_len, best_pos))
+    }
+
+    /// Materializes `max_out` continuation tokens starting after `best_pos`.
+    fn take_cont(history: &[u32], extra: &[u32], best_pos: usize, max_out: usize) -> Vec<u32> {
+        let nh = history.len();
+        let nt = nh + extra.len();
         let mut out = Vec::with_capacity(max_out);
         let mut idx = best_pos + 1;
         while out.len() < max_out {
@@ -376,7 +417,27 @@ impl SuffixState {
             out.push(tok);
             idx += 1;
         }
-        Some(out)
+        out
+    }
+
+    /// Confidence-gated proposal cap scaling safely into high-M runs.
+    fn high_m_cap(&self, matched_len: usize, room: usize, cold_bypass: bool) -> usize {
+        let base = if cold_bypass {
+            self.k_cap.max(self.cfg.bypass_min)
+        } else {
+            self.k_cap
+        };
+        if self.cfg.max_k <= SuffixCfg::DEFAULT_MAX {
+            return base.min(self.cfg.max_k).min(room);
+        }
+        let gate = if !self.is_hot() {
+            SuffixCfg::DEFAULT_MAX
+        } else if matched_len < HIGH_M_NEEDLE && self.streak < 2 {
+            WARM_HIGH_CAP
+        } else {
+            self.cfg.max_k
+        };
+        base.min(gate).min(self.cfg.max_k).min(room)
     }
 
     /// Optimal extra suffix drafts improving marginal tok/s.
@@ -428,29 +489,42 @@ impl SuffixState {
         if !self.cfg.on() || self.cooldown > 0 || limit == 0 {
             return None;
         }
-        let (min_len, cap, p) = if self.is_hot() {
+        let (min_len, cold_bypass, p) = if self.is_hot() {
+            let p_hi = if self.cfg.max_k > SuffixCfg::DEFAULT_MAX {
+                0.995
+            } else {
+                0.96
+            };
             (
                 self.cfg.min_len.max(5),
-                self.k_cap.min(self.cfg.max_k).min(limit),
-                f64::from(self.acc_ema).clamp(0.55, 0.96),
+                false,
+                f64::from(self.acc_ema).clamp(0.55, p_hi),
             )
         } else if self.cfg.bypass_min > 0 && self.misses == 0 {
             (
                 self.cfg.min_len.max(self.cfg.bypass_min),
-                self.k_cap
-                    .max(self.cfg.bypass_min)
-                    .min(self.cfg.max_k)
-                    .min(limit),
+                true,
                 f64::from(self.acc_ema).clamp(0.50, 0.85),
             )
         } else {
             return None;
         };
+        if self.cfg.max_k <= SuffixCfg::DEFAULT_MAX {
+            let cap = self.high_m_cap(0, limit, cold_bypass);
+            let k = Self::budget_extra(spec, 0, (1.0, 1.0, 0.0), cap, p);
+            if k == 0 {
+                return None;
+            }
+            let (_, best_pos) = self.find_pos(history, tail, min_len)?;
+            return Some(Self::take_cont(history, tail, best_pos, k));
+        }
+        let (matched_len, best_pos) = self.find_pos(history, tail, min_len)?;
+        let cap = self.high_m_cap(matched_len, limit, cold_bypass);
         let k = Self::budget_extra(spec, 0, (1.0, 1.0, 0.0), cap, p);
         if k == 0 {
             return None;
         }
-        self.find(history, tail, min_len, k)
+        Some(Self::take_cont(history, tail, best_pos, k))
     }
 
     /// Mode B: appends cost-gated suffix tail onto DFlash `drafts`.
@@ -471,31 +545,53 @@ impl SuffixState {
             return false;
         }
         let room = limit.saturating_sub(drafts.len());
-        let max_extra = self.k_cap.min(self.cfg.max_k).min(room);
-        if max_extra == 0 {
+        if self.k_cap == 0 || room == 0 {
             return false;
         }
+        let p_hi = if self.cfg.max_k > SuffixCfg::DEFAULT_MAX {
+            0.995
+        } else {
+            0.96
+        };
         let p = if self.is_hot() {
-            f64::from(self.acc_ema).clamp(0.60, 0.96)
+            f64::from(self.acc_ema).clamp(0.60, p_hi)
         } else {
             f64::from(self.acc_ema).clamp(0.55, 0.82)
         };
-        let ext_k = self.budget_stitch(spec, drafts.len(), lp, max_extra, p);
+        let legacy_k = if self.cfg.max_k <= SuffixCfg::DEFAULT_MAX {
+            let max_extra = self.k_cap.min(self.cfg.max_k).min(room);
+            let k = self.budget_stitch(spec, drafts.len(), lp, max_extra, p);
+            if k == 0 {
+                return false;
+            }
+            Some(k)
+        } else {
+            None
+        };
+        let min_len = self.cfg.min_len + usize::from(self.misses > 0);
+        let mut needle = Vec::new();
+        let extra: &[u32] = if tail.is_empty() {
+            drafts
+        } else {
+            needle.reserve(tail.len() + drafts.len());
+            needle.extend_from_slice(tail);
+            needle.extend_from_slice(drafts);
+            &needle
+        };
+        let Some((matched_len, best_pos)) = self.find_pos(history, extra, min_len) else {
+            return false;
+        };
+        let ext_k = match legacy_k {
+            Some(k) => k,
+            None => {
+                let max_extra = self.high_m_cap(matched_len, room, false);
+                self.budget_stitch(spec, drafts.len(), lp, max_extra, p)
+            }
+        };
         if ext_k == 0 {
             return false;
         }
-        let min_len = self.cfg.min_len + usize::from(self.misses > 0);
-        let matched = if tail.is_empty() {
-            self.find(history, drafts, min_len, ext_k)
-        } else {
-            let mut needle = Vec::with_capacity(tail.len() + drafts.len());
-            needle.extend_from_slice(tail);
-            needle.extend_from_slice(drafts);
-            self.find(history, &needle, min_len, ext_k)
-        };
-        let Some(ext) = matched else {
-            return false;
-        };
+        let ext = Self::take_cont(history, extra, best_pos, ext_k);
         self.suf_k = ext.len();
         drafts.extend_from_slice(&ext);
         true
@@ -523,26 +619,34 @@ impl SuffixState {
             skip.staged.release(stage);
         }
         self.set_direct(drafts.len());
-        skip.last_action = DraftAction::Skip;
-        skip.batch_throttled = false;
+        skip.state.step(SkipEvent::Hold);
         Ok(Some(drafts))
     }
 
     /// Finds a continuation after the accepted pending rows.
     pub fn after(&mut self, history: &[u32], tail: &[u32], limit: usize) -> Option<Vec<u32>> {
         self.sync(history);
-        self.find(history, tail, self.cfg.min_len, limit.min(self.cfg.max_k))
+        let max_out = limit.min(self.cfg.max_k);
+        if max_out == 0 {
+            return None;
+        }
+        let (_, best_pos) = self.find_pos(history, tail, self.cfg.min_len)?;
+        Some(Self::take_cont(history, tail, best_pos, max_out))
     }
 
     /// Proposes direct suffix drafts without mutating round counters.
     pub fn peek_direct(&mut self, history: &[u32], limit: usize) -> Option<Vec<u32>> {
         self.sync(history);
-        if !self.is_hot() {
+        if !self.is_hot() || limit == 0 {
             return None;
         }
-        let cap = self.k_cap.min(self.cfg.max_k).min(limit);
         let min_len = self.cfg.min_len.max(5);
-        self.find(history, &[], min_len, cap)
+        let (matched_len, best_pos) = self.find_pos(history, &[], min_len)?;
+        let cap = self.high_m_cap(matched_len, limit, false);
+        if cap == 0 {
+            return None;
+        }
+        Some(Self::take_cont(history, &[], best_pos, cap))
     }
 
     /// Records a committed direct suffix round of `len` drafts.
@@ -564,14 +668,18 @@ impl SuffixState {
             return false;
         }
         let room = limit.saturating_sub(drafts.len());
-        let cap = self.k_cap.min(self.cfg.max_k).min(room);
-        if cap == 0 {
+        if self.k_cap == 0 || room == 0 {
             return false;
         }
         let min_len = self.cfg.min_len + usize::from(self.misses > 0);
-        let Some(ext) = self.find(history, drafts, min_len, cap) else {
+        let Some((matched_len, best_pos)) = self.find_pos(history, drafts, min_len) else {
             return false;
         };
+        let cap = self.high_m_cap(matched_len, room, false);
+        if cap == 0 {
+            return false;
+        }
+        let ext = Self::take_cont(history, drafts, best_pos, cap);
         self.suf_k = ext.len();
         drafts.extend_from_slice(&ext);
         true
@@ -593,6 +701,20 @@ impl SuffixState {
         if self.suf_k > 0 { self.mtp_k.min(k) } else { k }
     }
 
+    /// Splits verified counts into drafter and suffix parts.
+    pub fn split_counts(&self, k: usize, accepted: usize) -> ((usize, usize), (usize, usize)) {
+        let acc = accepted.min(k);
+        if !self.cfg.on() || self.suf_k == 0 {
+            return ((k, acc), (0, 0));
+        }
+        if self.mtp_k == 0 {
+            return ((0, 0), (k, acc));
+        }
+        let dn = self.mtp_k.min(k);
+        let da = acc.min(dn);
+        ((dn, da), (k - dn, acc - da))
+    }
+
     /// Clears pending round counters while keeping adaptation across pause.
     pub fn reset_round(&mut self) {
         self.mtp_k = 0;
@@ -601,8 +723,33 @@ impl SuffixState {
     }
 
     fn update_ema(&mut self, accepted: usize, denom: usize) {
-        let rate = accepted as f32 / denom.max(1) as f32;
-        self.acc_ema = (0.75 * self.acc_ema + 0.25 * rate).clamp(0.25, 0.98);
+        if self.cfg.max_k > SuffixCfg::DEFAULT_MAX {
+            let tested = denom.min(accepted + 1).max(1);
+            let rate = accepted as f32 / tested as f32;
+            let alpha = (1.0 - 0.92f32.powi(tested.min(64) as i32)).clamp(0.25, 0.95);
+            self.acc_ema = ((1.0 - alpha) * self.acc_ema + alpha * rate).clamp(0.25, 0.995);
+        } else {
+            let rate = accepted as f32 / denom.max(1) as f32;
+            self.acc_ema = (0.75 * self.acc_ema + 0.25 * rate).clamp(0.25, 0.98);
+        }
+    }
+
+    fn grow_cap(&mut self, accepted: usize, sk: usize, probe: usize) {
+        if self.cfg.max_k > SuffixCfg::DEFAULT_MAX {
+            if accepted * 4 >= sk * 3 {
+                self.k_cap = self
+                    .k_cap
+                    .max(accepted)
+                    .saturating_mul(2)
+                    .min(self.cfg.max_k);
+            } else if accepted * 2 < sk {
+                self.k_cap = (accepted + 4).max(probe).min(self.k_cap);
+            } else {
+                self.k_cap = (self.k_cap + 4).max(accepted + 4).min(self.cfg.max_k);
+            }
+        } else {
+            self.k_cap = (self.k_cap + 4).max(accepted + 4).min(self.cfg.max_k);
+        }
     }
 
     /// Updates suffix state and returns MTP `(k, accepted)`.
@@ -617,7 +764,7 @@ impl SuffixState {
             self.update_ema(accepted, sk);
             if accepted >= 3 {
                 (self.streak, self.misses) = (self.streak.saturating_add(1), 0);
-                self.k_cap = (self.k_cap + 4).max(accepted + 4).min(self.cfg.max_k);
+                self.grow_cap(accepted, sk, probe);
             } else if accepted >= 1 {
                 (self.streak, self.misses) = (0, 0);
                 self.k_cap = probe.max(accepted + 2).min(self.k_cap);
@@ -633,7 +780,7 @@ impl SuffixState {
         }
         if suf_acc >= 2 {
             (self.streak, self.misses) = (self.streak.saturating_add(1), 0);
-            self.k_cap = (self.k_cap + 4).max(suf_acc + 4).min(self.cfg.max_k);
+            self.grow_cap(suf_acc, sk, probe);
         } else if suf_acc == 1 {
             (self.streak, self.misses, self.k_cap) = (0, 0, probe);
         } else if accepted >= mk {
@@ -702,7 +849,7 @@ impl DFlashSuffix {
         }
         self.suffix.set_direct(drafts.len());
         self.state.last_lp = None;
-        self.state.last_action = DraftAction::Skip;
+        self.state.skip.step(SkipEvent::Hold);
         Ok(Some(drafts))
     }
 

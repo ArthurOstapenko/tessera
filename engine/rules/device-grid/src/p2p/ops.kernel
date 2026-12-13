@@ -64,6 +64,12 @@ P2P_FN P2P_GLOBAL ulong* ack_of(ulong area, uint nr, uint peer) {
 #endif
 }
 
+#ifdef P2P_INTEL
+#define P2P_STORE_F32(p, v) store_fresh_f32((p), (v))
+#else
+#define P2P_STORE_F32(p, v) (*(p) = (v))
+#endif
+
 P2P_FN Fp8Blk load_fp8_blk(ulong slot_ptr, uint b) {
     ulong p = slot_ptr + ((ulong)(b >> 6) * FP8_CHUNK_BYTES);
     uint i = b & 63u;
@@ -84,10 +90,10 @@ P2P_FN void store_fp8_blk(ulong remote, uint b, Fp8Blk blk) {
 static inline void store_fp8_pair(ulong remote, uint p, Fp8Blk b0, Fp8Blk b1) {
     ulong ch = remote + ((ulong)(p >> 5) * FP8_CHUNK_BYTES);
     uint i = p & 31u;
-    ((__global uint4*)ch)[i << 1] = b0.q;
-    ((__global uint4*)ch)[(i << 1) + 1u] = b1.q;
+    store_u4_at(ch, i << 1, b0.q);
+    store_u4_at(ch, (i << 1) + 1u, b1.q);
     // Pack two scales per uint into one 64-byte line.
-    ((__global uint*)(ch + FP8_SCALE_OFF))[i] = (uint)b0.s | ((uint)b1.s << 16);
+    __builtin_IB_lsc_store_global_uint((__global uint*)(ch + FP8_SCALE_OFF) + i, 0, (uint)b0.s | ((uint)b1.s << 16), P2P_LSC_UC_UC);
 }
 static inline Fp8Blk load_fp8_local(ulong slot_ptr, uint b) { return load_fp8_blk(slot_ptr, b); }
 static inline void store_fp8_local(ulong slot_ptr, uint b, Fp8Blk blk) { store_fp8_blk(slot_ptr, b, blk); }
@@ -268,8 +274,8 @@ P2P_FN void write_slice(
     if (is_leader_block()) {
         uint base = P2P_W_CALL(tail_base)(n P2P_W_ARG);
         if (tid < n - base) {
-            P2P_W_CALL(tail_floats)(dst, base P2P_W_ARG)[tid] =
-                P2P_W_CALL(round_wire)(load_io1(src, base + tid, io_bf16) P2P_W_ARG);
+            float tv = P2P_W_CALL(round_wire)(load_io1(src, base + tid, io_bf16) P2P_W_ARG);
+            P2P_STORE_F32(P2P_W_CALL(tail_floats)(dst, base P2P_W_ARG) + tid, tv);
         }
     }
 }
@@ -392,11 +398,11 @@ P2P_FN void add_pair_one(
         P2P_IF_W (P2P_W_VAL != WIRE_F32) {
             uint2 p = P2P_W_CALL(pack_wire4)(s P2P_W_ARG);
             store_u2_at(remote, j, p);
-            if (out_wire) { P2P_CAST(P2P_GLOBAL uint2*, dst_buf)[j] = p; return; }
+            if (out_wire) { store_u2_at(dst_buf, j, p); return; }
             s = P2P_W_CALL(unpack_wire4)(p P2P_W_ARG);
         } else {
             P2P_W_CALL(store_peer4)(remote, j, s P2P_W_ARG);
-            if (out_wire) { store_out4(P2P_CAST(P2P_GLOBAL float*, dst_buf), j, s, true); return; }
+            if (out_wire) { P2P_W_CALL(store_peer4)(dst_buf, j, s P2P_W_ARG); return; }
         }
     }
     store_io4(dst_buf, j, s, aligned_dst, io_bf16);
@@ -518,13 +524,13 @@ P2P_FN void add_pair(
         if (tid < n - base) {
             uint idx = base + tid;
             float a = in_wire
-                ? P2P_W_CALL(tail_floats)(in_ptr, base P2P_W_ARG)[tid]
+                ? load_fresh_f32(P2P_W_CALL(tail_floats)(in_ptr, base P2P_W_ARG) + tid)
                 : P2P_W_CALL(round_wire)(load_io1(in_ptr, idx, io_bf16) P2P_W_ARG);
             float s = a + load_fresh_f32(P2P_W_CALL(tail_floats)(peer, base P2P_W_ARG) + tid);
             if (P2P_WR_VAL) {
                 s = P2P_W_CALL(round_wire)(s P2P_W_ARG);
-                P2P_W_CALL(tail_floats)(remote, base P2P_W_ARG)[tid] = s;
-                if (out_wire) { P2P_W_CALL(tail_floats)(dst_buf, base P2P_W_ARG)[tid] = s; return; }
+                P2P_STORE_F32(P2P_W_CALL(tail_floats)(remote, base P2P_W_ARG) + tid, s);
+                if (out_wire) { P2P_STORE_F32(P2P_W_CALL(tail_floats)(dst_buf, base P2P_W_ARG) + tid, s); return; }
             }
             store_io1(dst_buf, idx, s, io_bf16);
         }
@@ -700,7 +706,7 @@ P2P_FN void rs_fin_one(
         uint2 w = P2P_W_CALL(pack_wire4)(fin P2P_W_ARG);
         store_u2_at(rem1, j, w);
         P2P_IF_W (P2P_W_VAL == WIRE_FP16) {
-            if (io_bf16) P2P_CAST(P2P_GLOBAL uint2*, self_slot)[j] = w;
+            if (io_bf16) store_u2_at(self_slot, j, w);
         }
         fin = P2P_W_CALL(unpack_wire4)(w P2P_W_ARG);
     } else {
@@ -873,8 +879,8 @@ P2P_FN void ag_copy(
     } else {
         for (uint j = lo4 + tid; j < hi4; j += nt) {
 #ifdef P2P_INTEL
-            float4 v = ((__global const float4*)peer)[j];
-            if (write_remote) ((__global float4*)remote)[j] = v;
+            float4 v = as_float4(load_u4_at(peer, j));
+            if (write_remote) store_u4_at(remote, j, as_uint4(v));
             if (write_dst) store_io4(dst, j, v, aligned_dst, io_bf16);
 #else
             ag_one<W, WRITE_REMOTE, WRITE_DST, LOCAL_SRC>(remote, peer, dst, j, aligned_dst, io_bf16);

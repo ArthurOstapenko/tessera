@@ -69,23 +69,25 @@ fn knobs_and_bounds() {
         crate::mxfp8_decode::SRC,
         crate::mxfp8_k32::SRC,
         crate::mxfp8_prefill::SRC,
-        crate::relu2::MOE_RELU2_PF,
         crate::shared_relu2::SHARED_RELU2,
         crate::mxfp8_narrow::SRC,
     ];
     assert!(srcs.into_iter().all(|s| bare_bounds(s, Backend::Cuda) == 0));
     let mut kn = tessera_lower::Knobs::default();
     let bad = [
-        ("cuda_mxfp8_decode:evict", 2),
+        ("cuda_mxfp8_decode:evict", 3),
+        ("cuda_picked_mxfp4:evict", 3),
+        ("cuda_picked_mxfp4:bf16_narrow_n", 1025),
         ("cuda_mm_mxfp8_prefill:mm128_min_blocks", 3),
         ("cuda_mm_bf16_n256:red_min_blocks", 7),
-        ("picked_trellis_relu2_prefill:up_min_blocks", 3),
         ("trellis_shared_relu2:evict", 2),
         ("mxfp8_narrow:min_narrow_k", 128),
         ("mxfp8_k32:str_min", 10),
         ("mxfp8_k32:m16_min", 9),
         ("mxfp8_k32:tc_min", 3),
+        ("mxfp8_k32:n16_min", 7),
         ("mxfp8_k32:m128_min_rows", 32),
+        ("mxfp8_k32:hc4_n16_max_m", 65),
     ];
     assert!(bad.into_iter().all(|(k, v)| kn.set(k, v).is_err()));
 }
@@ -167,12 +169,23 @@ fn fp8_g128_lowers() {
     let g = m.finish([(Role::Logits, &y)]);
     let plat = Platform {
         backend: "cuda".into(),
+        arch: "sm_121".into(),
         ..Platform::assumed(Limits::assumed())
     };
     let dev = Device::default().on(plat).pinned(Pins::all(form));
-    for rows in [1u64, 2, 12, 16] {
+    for (rows, want_threads) in [(1u64, 128usize), (2, 128), (3, 192), (12, 192), (16, 192)] {
         let r = explain(&g, 0, &[(Rows, rows)], &dev).unwrap();
         assert!(!r.has_fallbacks(), "cuda rows={rows}: {}", r.format(10));
+        let plan = tessera_lower::lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
+        let step = plan
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == "cuda_fp8_g128")
+            .unwrap();
+        let Some(tessera_lower::Shape::Grid { threads, .. }) = step.kernel.shape() else {
+            panic!("expected grid shape for rows={rows}");
+        };
+        assert_eq!(threads, want_threads, "rows={rows}");
     }
 }
 

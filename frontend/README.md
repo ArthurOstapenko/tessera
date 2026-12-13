@@ -13,7 +13,10 @@ like text and images to tokens for the engine to work with.
 <tr><td>&emsp;<a href="bundle/dense">dense/</a></td><td>tessera-bundle-dense</td><td>Dense decoder families, GGUF files and step taps</td></tr>
 <tr><td>&emsp;<a href="bundle/draft">draft/</a></td><td>tessera-bundle-draft</td><td>Draft models that speculate for a target model</td></tr>
 <tr><td>&emsp;<a href="bundle/moe">moe/</a></td><td>tessera-bundle-moe</td><td>Latent-attention and routed-expert families</td></tr>
-<tr><td><a href="chat">chat/</a></td><td>tessera-chat</td><td>Chat templates and the replies a model writes back</td></tr>
+<tr><td colspan="3"><a href="chat"><b>chat/</b></a></td></tr>
+<tr><td>&emsp;<a href="chat/chat">chat/</a></td><td>tessera-chat</td><td>Chat templates and the replies a model writes back</td></tr>
+<tr><td>&emsp;<a href="chat/formats">formats/</a></td><td>tessera-chat-formats</td><td>Built-in reply formats for model families</td></tr>
+<tr><td>&emsp;<a href="chat/kimi">kimi/</a></td><td>tessera-chat-kimi</td><td>Kimi K3 chat renderer and reply format</td></tr>
 <tr><td><a href="checkpoint">checkpoint/</a></td><td>tessera-checkpoint</td><td>Reads weights from safetensors files</td></tr>
 <tr><td><a href="cli">cli/</a></td><td>tessera-cli</td><td>Installs the tesserax command from the tessera-command release it names</td></tr>
 <tr><td><a href="comm">comm/</a></td><td>tessera-frontend-comm</td><td>Joins ranks over TCP or a shared file for the engine</td></tr>
@@ -23,6 +26,7 @@ like text and images to tokens for the engine to work with.
 <tr><td><a href="http">http/</a></td><td>tessera-http</td><td>HTTP/1.1 server with keep-alive and SSE, and HTTPS client agents</td></tr>
 <tr><td><a href="image">image/</a></td><td>tessera-image</td><td>Ideogram 4.6 image generation, editing, Magic Prompt, Snapback, and HTTP routes</td></tr>
 <tr><td><a href="overlay">overlay/</a></td><td>tessera-overlay</td><td>Weight overlays for LoRA, spectral edits, deltas and replacements</td></tr>
+<tr><td><a href="pagecache">pagecache/</a></td><td>tessera-pagecache</td><td>Maps files and evicts their pages from the OS cache</td></tr>
 <tr><td><a href="realtime">realtime/</a></td><td>tessera-realtime</td><td>OpenAI Realtime WebSocket sessions for streaming transcription and speech</td></tr>
 <tr><td><a href="recipe">recipe/</a></td><td>tessera-recipe</td><td>A model, weights, and plan and serve settings, from disk or git</td></tr>
 <tr><td><a href="script">script/</a></td><td>tessera-script</td><td>Operator scripts called with plain data and float arrays</td></tr>

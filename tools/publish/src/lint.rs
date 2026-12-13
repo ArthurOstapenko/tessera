@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use quote::{format_ident, quote};
 
 use crate::Result;
-use crate::emit::{Mod, mod_items, sync_file};
+use crate::emit::{Mod, mod_items, slash, sync_file};
 use crate::meta::Meta;
 use crate::plan::{Kind, Member, Out, Role, lib_name, module, single};
 use crate::shard;
@@ -98,11 +98,11 @@ pub(crate) fn write_sources(
             .strip_prefix(&meta.workspace_root)?;
         let from = match from.as_os_str().is_empty() {
             true => String::new(),
-            false => format!("{}/", from.display()),
+            false => format!("{}/", slash(from)),
         };
         let isolated = Path::new("src").join(LIBS).join(&m.module);
         for to in [&m.to, &isolated] {
-            rows.insert(format!("{}/\t{from}\n", to.display()));
+            rows.insert(format!("{}/\t{from}\n", slash(to)));
         }
     }
     let path = dir.join("sources.tsv");

@@ -1,6 +1,12 @@
 //! Graphs on runners: decode loops and single launches.
 
-// Linking the crates registers their rules.
+// Linking the crates registers their rules and codecs.
+use tessera_codec_glm53 as _;
+use tessera_codec_hy4 as _;
+use tessera_codec_inkling2 as _;
+use tessera_codec_nemotron_parse as _;
+use tessera_codec_nemotron_transcribe as _;
+use tessera_codec_qwen3_asr as _;
 use tessera_rules as _;
 
 use std::collections::{BTreeMap, HashMap};
@@ -11,12 +17,10 @@ use tessera_engine_hooks::{guide, kept, lanes, sample, visual};
 use tessera_graph::DimName::{
     Candidates, Context, EditWords, Picks, Rows, Segments, Seqs, VocabWords,
 };
-use tessera_graph::EntryKind;
 use tessera_lower::{Cache, Device, PEEK};
 use tessera_run::{Run, open};
 pub use tessera_run_device::is_alloc_oom;
 
-mod batch_dfly;
 mod model;
 mod owned;
 mod pick;
@@ -37,14 +41,18 @@ mod target;
 #[cfg(test)]
 mod target_test;
 pub mod testing;
+mod tree;
 
-pub use batch_dfly::BatchDfly;
 pub use guide::{
     Allowed, Edit, FEW, Fault, Guide, Move, Penalties, Prefix, Program, Scoped, Stacked, Term,
 };
 pub use model::{Handoff, Input, Model, Resident};
-pub use owned::draft_knobs;
+pub use owned::{
+    DEFAULT_RAM_CAP, draft_knobs, draft_recipe, host_tier_split, layer_knobs, lower_recipe,
+    parse_spec_defaults,
+};
 pub use probe::{Launch, Probe};
+pub use ranks::ParkedProfile;
 pub use sample::Sampling;
 pub use schedule::{Batch, Fair, Parked};
 pub use step_graph::{StepInput, StepRunner};
@@ -53,19 +61,24 @@ pub use tessera_engine_hooks::{
     TokenSeq, VisualPrompt, VisualSpan, row_bucket,
 };
 pub(crate) use tessera_engine_hooks::{Hooks, TokenLogprob};
-pub use tessera_engine_hooks::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable};
+pub use tessera_engine_hooks::{
+    PleConfig, PleRowFormat, PleShard, PleStore, PleTable, TrellisScales,
+};
 pub use tessera_speculate::{
-    BatchDFlash, BatchMtp, CostModel, DflyDrafter, DflySpeculate, Drafter, DualSelector,
-    DualSpeculate, ModeTokens, MtpDrafter, MtpSpeculate, SpecLen, SpecStats, Speculate,
+    BatchDFlash, BatchDfly, BatchMtp, CostModel, DflyDrafter, DflySpeculate, DraftProbe, Drafter,
+    DualSelector, DualSpeculate, ModeTokens, MtpDrafter, MtpSpeculate, SpecLen, SpecStats,
+    Speculate, is_live_spec,
 };
 
 // The front end reaches the engine crates only through these.
+pub use tessera_codec as codec;
+pub use tessera_codec_qwen35 as qwen35_codec;
 pub use tessera_device_grid::{arx, p2p, sums, whole};
 pub use tessera_engine_comm as comm;
 #[doc(hidden)]
 pub use tessera_engine_settings as settings;
 pub use tessera_engine_settings::{
-    Ask, Asks, Attic, Backend, Memory, Reads, metrics, note, progress,
+    Ask, Asks, Attic, Backend, Memory, ModelLoader, Reads, metrics, note, progress,
 };
 
 /// Declares a registry: `metric_registry!(NAME = "name")`.
@@ -96,9 +109,8 @@ pub use tessera_lower::{
     Report, SITES, Settings, Site, Slot, Tag, Wants, Weight, WeightShare, form, kept_row_widths,
     knobs, labels, rules,
 };
-pub use tessera_mem::{
-    block, bnb, ec_mxfp8, form as storage, mxfp8, mxfp8_rs, mxfp8_tile, trellis,
-};
+pub use tessera_mem::{block, bnb, ec_mxfp8, form as storage, mxfp8, trellis};
+pub use tessera_mem::{mxfp8_rs, mxfp8_tile};
 // The front end's name for `mtp`.
 pub use tessera_models::mtp as mtp_model;
 pub use tessera_models::*;
@@ -139,29 +151,6 @@ fn width(g: &Graph, entry: usize, role: Role) -> Option<usize> {
     last.value(&g.dims, &|_| None).map(|n| n as usize)
 }
 
-/// The first plain and the first scoring step entries.
-fn steps(g: &Graph) -> Result<(Option<usize>, Option<usize>), Error> {
-    let (mut full, mut sparse) = (None, None);
-    for (at, e) in g.entries.iter().enumerate() {
-        if e.kind != EntryKind::Step {
-            continue;
-        }
-        let scored = e.inputs.iter().any(|p| p.role == Role::Candidates);
-        let found = if scored { &mut sparse } else { &mut full };
-        if found.is_some() {
-            continue;
-        }
-        if let Some(p) = e.inputs.iter().find(|p| !visual::fillable(p.role)) {
-            return Err(Error::Port {
-                entry: at,
-                role: p.role,
-            });
-        }
-        *found = Some(at);
-    }
-    Ok((full, sparse))
-}
-
 /// Rows in, picked rows' likeliest ids out, on one runner.
 pub struct Engine {
     graph: Graph,
@@ -196,6 +185,10 @@ pub struct Engine {
     full: usize,
     /// The step entry that picks among candidate ids, if any.
     sparse: Option<usize>,
+    /// Tree-mask speculative verify step entry, if any.
+    tree: Option<usize>,
+    /// Snapshot KV compaction step entry, if any.
+    compact: Option<usize>,
     /// Standalone unembed entry for headless MTP sharing.
     pub(crate) unembed: Option<usize>,
     /// Maximum vocab prefix width for shared unembed.
@@ -206,13 +199,13 @@ pub struct Engine {
     vocab: Option<usize>,
     /// Carries rank 0's launches to the other ranks.
     control: Option<Box<dyn comm::Transport>>,
-    /// Launches per profile report, and launches since the last.
-    profile: Option<[u64; 2]>,
+    /// Active profiling mode, dynamic or periodic.
+    profile: Option<ranks::ProfileMode>,
     /// Requests that ask for a profile, under dynamic profiling.
     asks: Option<Asks>,
     /// A ranked profile until the next control round carries it.
     held: Option<(u64, tessera_run::Profile)>,
-    carried: Option<(u64, tessera_run::Profile)>,
+    carry: ranks::ProfileCarry,
     /// The last profiles rank 0 gathered from all ranks.
     ranks: Option<tessera_run::Ranks>,
     /// Host n-gram embedding table for models with a PLE port.
@@ -345,7 +338,8 @@ impl Engine {
         if let Some(path) = &settings.lower_report {
             tessera_lower::report_to(path);
         }
-        let (full, sparse) = steps(&graph)?;
+        let found = tree::entries(&graph)?;
+        let (full, sparse, tree, compact) = (found.full, found.sparse, found.tree, found.compact);
         let Some(full) = full else {
             tessera_graph::trim(&graph, 0)?;
             return Err(Error::Full);
@@ -354,10 +348,13 @@ impl Engine {
         if let Some(at) = sparse {
             graph = tessera_graph::trim(&graph, at)?;
         }
+        if let Some(at) = tree {
+            graph = tessera_graph::trim(&graph, at)?;
+        }
         let mut device = Device::guess(settings).with(recipe);
         let sums = place.map(|_| recipe.sums.clone()).unwrap_or_default();
         let uncoalesced = if let Some(place) = place {
-            let split_g = place.split(&graph, (&recipe.pins, &recipe.sums))?;
+            let split_g = place.split(&graph, (&recipe.pins, &recipe.sums, &device.knobs))?;
             device = place.device(device);
             graph = tessera_graph::coalesce_moe_sums(&split_g, place.parts.ranks());
             Some(split_g)
@@ -396,7 +393,6 @@ impl Engine {
         let device = resolve_engine(&device, &graph, full, &sizes)?;
         let words = graph.dims.iter().find(|d| d.name == VocabWords);
         let words = words.map(|d| d.size.max() as usize);
-        let device_masks = words.is_some() && pick::masks_logits(&graph, full);
         let edit_cap = graph.dims.iter().find(|d| d.name == EditWords);
         let edit_cap = edit_cap.map(|d| d.size.max() as usize / 3);
         let taps = width(&graph, full, Role::Taps);
@@ -429,6 +425,7 @@ impl Engine {
             owned::fallback_pair(own_src, &split, own_rows, used_attn, pending, host_need)
         });
         Ok(Self {
+            device_masks: words.is_some() && pick::masks_logits(&graph, full),
             graph,
             owned,
             split,
@@ -445,19 +442,24 @@ impl Engine {
             min_pool_pages,
             max_pool_pages,
             words,
-            device_masks,
             edit_cap,
             full,
             sparse,
+            tree,
+            compact,
             unembed,
             draft_vocab_cap,
             taps,
             vocab,
             control: None,
-            profile: settings.profile.map(|every| [every, 0]),
+            profile: settings.profile.map(|every| ranks::ProfileMode::Periodic {
+                every,
+                done: 0,
+                since: 0,
+            }),
             asks: settings.asks.clone(),
             held: None,
-            carried: None,
+            carry: ranks::ProfileCarry::default(),
             ranks: None,
             ple: None,
             slot_visual: vec![None; slots],
@@ -838,12 +840,14 @@ impl Engine {
             0
         };
         let page = self.lanes.as_ref().map_or(8, |l| l.page);
-        let order = if chunks > 0 && ranks::order_free(graph, entry, wants) {
+        // Padded launches keep order, so copies stay adjacent.
+        let order = if chunks > 0 && filled == rows.len() && ranks::order_free(graph, entry, wants)
+        {
             ranks::zigzag_order(filled, chunks, self.device.division().ranks(), page)
         } else {
             None
         };
-        // The last row fills out. Copies rewrite its kept row.
+        // The last row fills out. Its last copy writes.
         let row_at = |i: usize| rows[i.min(rows.len() - 1)];
         let column = |of: fn(&Row) -> u32| {
             let data = match &order {

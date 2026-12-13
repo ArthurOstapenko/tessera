@@ -21,46 +21,43 @@ static inline void tm_tx_put(threadgroup half *d, half4 wa, half4 wb) {
     *(threadgroup half2 *)(d + 8u * TM_TX_WS + 8u) = wb.zw;
 }
 
-// Decodes one chunk of group `cg` into shared weights.
-template <uint K, uint BOOK>
+// Decodes one chunk of 16 columns into shared weights.
+template <uint K2, uint BOOK>
 static inline void tm_tx_decode(
     device const uint *tiles, uint c, uint cg, uint lane, threadgroup half *ws, uint wrt0,
     TmWordMap wm, uint sh, uint rsh, uint rsh3) {
-    constexpr uint tw = 8u * K;
+    constexpr uint tw = 4u * K2;
     constexpr uint steps = TM_TX_KC / 16u;
+    uint ra[steps], rb[steps], rc[steps];
     #pragma unroll
     for (uint s = 0u; s < steps; s++) {
-        uint at = ((c * steps + s) * 8u + cg * 2u) * tw;
-        half4 wa0, wb0, wa1, wb1;
-        if constexpr (K == 4u) {
-            tm_decode_tile<4u, BOOK>(tiles[at + lane], wm, wa0, wb0);
-            tm_decode_tile<4u, BOOK>(tiles[at + tw + lane], wm, wa1, wb1);
-        } else {
-            tm_decode_words<K, BOOK>(tiles[at + wm.i0], tiles[at + wm.i1], sh, rsh, rsh3, wa0, wb0);
-            tm_decode_words<K, BOOK>(
-                tiles[at + tw + wm.i0], tiles[at + tw + wm.i1], sh, rsh, rsh3, wa1, wb1);
-        }
-        tm_tx_put(ws + s * 16u + wrt0, wa0, wb0);
-        tm_tx_put(ws + 16u * TM_TX_WS + s * 16u + wrt0, wa1, wb1);
+        uint at = ((c * steps + s) * 8u + cg) * tw;
+        tm_fetch_tile<K2>(tiles, at, lane, wm, ra[s], rb[s], rc[s]);
+    }
+    #pragma unroll
+    for (uint s = 0u; s < steps; s++) {
+        half4 wa, wb;
+        tm_decode_fetched<K2, BOOK>(ra[s], rb[s], rc[s], wm, sh, rsh, rsh3, wa, wb);
+        tm_tx_put(ws + s * 16u + wrt0, wa, wb);
     }
 }
 
-// Each group decodes its 32 columns, then one shared matmul2d.
-template <uint K, uint BOOK, bool PICKED>
+// Eight groups decode 16 columns each, then one matmul2d.
+template <uint K2, uint BOOK, bool PICKED, uint BM = TM_TX_ROWS>
 static inline void tm_tx_body(
     device const half *xt, TmWalk walk, device const float *sv, device const float *extra,
     device float *out, uint n, uint k, uint post, uint turned, uint ob, uint r0, uint nr,
     uint tid, threadgroup half *ws, threadgroup float *os, threadgroup const uint *row_ids) {
     uint simd = tid >> 5u, lane = tid & 31u, cc = lane >> 2u, rr = lane & 3u;
-    TmWordMap wm = tm_word_map<K, BOOK>(lane);
-    uint wrt0 = (simd * 32u + cc) * TM_TX_WS + (rr << 1u);
-    uint sh = (K == 4u) ? 20u : wm.sh;
+    TmWordMap wm = tm_word_map<K2, BOOK>(lane);
+    uint wrt0 = (simd * 16u + cc) * TM_TX_WS + (rr << 1u);
+    uint sh = (K2 == 8u) ? 20u : wm.sh;
     uint rsh = 32u - sh, rsh3 = 26u - sh;
 
     constexpr auto desc = matmul2d_descriptor(
-        TM_TX_ROWS, 128, TM_TX_KC, false, true, false,
+        BM, 128, TM_TX_KC, false, true, false,
         matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<desc, execution_simdgroups<4>> op;
+    matmul2d<desc, execution_simdgroups<8>> op;
     auto acc = op.template get_destination_cooperative_tensor<TmTxDev, TmTxGroup, float>();
     #pragma unroll
     for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
@@ -70,11 +67,11 @@ static inline void tm_tx_body(
     device const uchar *gb = walk.at;
     for (uint b = 0u; b < walk.blocks; b++) {
         for (uint c = 0u; c < 128u / TM_TX_KC; c++) {
-            tm_tx_decode<K, BOOK>(
+            tm_tx_decode<K2, BOOK>(
                 (device const uint *)gb, c, simd, lane, ws, wrt0, wm, sh, rsh, rsh3);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             TmTxDev ta((device half *)(xt + (b << 7u) + c * TM_TX_KC),
-                       dextents<int32_t, 2>(TM_TX_KC, TM_TX_ROWS), array<int32_t, 2>({1, int(k)}));
+                       dextents<int32_t, 2>(TM_TX_KC, BM), array<int32_t, 2>({1, int(k)}));
             op.run(ta, tb, acc);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -99,7 +96,7 @@ static inline void tm_tx_body(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint r_end = min(TM_TX_OUT_ROWS, nr - r_off);
-        for (uint r = simd; r < r_end; r += 4u) {
+        for (uint r = simd; r < r_end; r += 8u) {
             uint rr_idx = PICKED ? row_ids[r_off + r] : (r0 + r_off + r);
             ulong off = ulong(rr_idx) * n + base;
             float4 y = tm_get4(os + r * 128u + (lane << 2u)) * tm_book_scale<BOOK>();
@@ -110,9 +107,9 @@ static inline void tm_tx_body(
     }
 }
 
-#define TM_PICKTX_CALL(K, BOOK)                                                                  \
-    tm_tx_body<K, BOOK, true>(                                                                   \
-        xh + ulong(t) * TM_TX_ROWS * k, tm_picked_walk<K>(w, mat, n, k, ob),                     \
+#define TM_PICKTX_CALL(K2, BOOK, _u)                                                             \
+    tm_tx_body<K2, BOOK, true>(                                                                  \
+        xh + ulong(t) * TM_TX_ROWS * k, tm_picked_walk<K2>(w, mat, n, k, ob),                    \
         sv + ulong(e) * n, extra, out, n, k, post, 0u, ob, 0u, nr, tid,                          \
         scratch.ws, scratch.os, row_ids)
 
@@ -124,9 +121,7 @@ static inline void tm_tx_body(
             float os[TM_TX_OUT_ROWS * 128u];                                                     \
         } scratch;                                                                               \
         TM_PICK_TILE_START(TM_TX_ROWS)                                                           \
-        if (ek == 2u) TM_PICKTX_CALL(2u, BOOK);                                                  \
-        else if (ek == 3u) TM_PICKTX_CALL(3u, BOOK);                                             \
-        else TM_PICKTX_CALL(4u, BOOK);                                                           \
+        TM_DISPATCH_K2(BOOK, ek, TM_PICKTX_CALL, 0)                                              \
     }
 
 TM_PICKTX_KERNEL(tm_picktx_mcg_t, TM_BOOK_MCG)
@@ -135,28 +130,29 @@ TM_PICKTX_KERNEL(tm_picktx_pmcgx_t, TM_BOOK_PMCGX)
 TM_PICKTX_KERNEL(tm_picktx_pmul1x_t, TM_BOOK_PMUL1X)
 TM_PICKTX_KERNEL(tm_picktx_pmul1xf16_t, TM_BOOK_PMUL1X_F16)
 
-#define TM_DENSETX_CALL(K, BOOK)                                                                 \
-    tm_tx_body<K, BOOK, false>(                                                                  \
-        (device const half *)x + ulong(r0) * k, tm_walk<K>(w, n, k, 1u, ob, 0u), svh, nullptr,   \
-        out, n, k, 0u, turned, ob, r0, min(TM_TX_ROWS, m - r0), tid,                             \
+#define TM_DENSETX_CALL(K2, BOOK, BM)                                                            \
+    tm_tx_body<K2, BOOK, false, BM>(                                                             \
+        (device const half *)x + ulong(r0) * k, tm_walk<K2>(w, n, k, 1u, ob, 0u), svh, nullptr,  \
+        out, n, k, 0u, turned, ob, r0, min(uint(BM), m - r0), tid,                               \
         scratch.ws, scratch.os, nullptr)
 
-#define TM_DENSETX_KERNEL(NAME, BOOK)                                                            \
+#define TM_DENSETX_ONE(NAME, BOOK, BM)                                                           \
     kernel void NAME(TM_ARGS) {                                                                  \
         (void)suh; (void)ks; (void)book; (void)bias;                                             \
-        uint ob = tg.x, r0 = tg.y * TM_TX_ROWS;                                                  \
+        uint ob = tg.x, r0 = tg.y * uint(BM);                                                    \
         if (ob >= (n >> 7u) || r0 >= m) return;                                                  \
-        threadgroup union {                                                                      \
-            half ws[128u * TM_TX_WS];                                                            \
-            float os[TM_TX_OUT_ROWS * 128u];                                                     \
-        } scratch;                                                                               \
-        if (bits == 2u) TM_DENSETX_CALL(2u, BOOK);                                               \
-        else if (bits == 3u) TM_DENSETX_CALL(3u, BOOK);                                          \
-        else TM_DENSETX_CALL(4u, BOOK);                                                          \
+        threadgroup union { half ws[128u * TM_TX_WS]; float os[TM_TX_OUT_ROWS * 128u]; } scratch;\
+        TM_DISPATCH_K2(BOOK, bits, TM_DENSETX_CALL, BM)                                          \
     }
 
-TM_DENSETX_KERNEL(tm_densetx_mcg, TM_BOOK_MCG)
-TM_DENSETX_KERNEL(tm_densetx_mul1, TM_BOOK_MUL1)
-TM_DENSETX_KERNEL(tm_densetx_pmcgx, TM_BOOK_PMCGX)
-TM_DENSETX_KERNEL(tm_densetx_pmul1x, TM_BOOK_PMUL1X)
-TM_DENSETX_KERNEL(tm_densetx_pmul1xf16, TM_BOOK_PMUL1X_F16)
+#define TM_DENSETX_SET(TAG, BOOK)                                                                \
+    TM_DENSETX_ONE(tm_densetx16_##TAG, BOOK, 16u)                                                \
+    TM_DENSETX_ONE(tm_densetx32_##TAG, BOOK, 32u)                                                \
+    TM_DENSETX_ONE(tm_densetx_##TAG, BOOK, 64u)
+
+TM_DENSETX_SET(mcg, TM_BOOK_MCG)
+TM_DENSETX_SET(mul1, TM_BOOK_MUL1)
+TM_DENSETX_SET(pmcgx, TM_BOOK_PMCGX)
+TM_DENSETX_SET(pmul1x, TM_BOOK_PMUL1X)
+TM_DENSETX_SET(pmul1xf16, TM_BOOK_PMUL1X_F16)
+TM_DENSETX_SET(mul1f16, TM_BOOK_MUL1_F16)

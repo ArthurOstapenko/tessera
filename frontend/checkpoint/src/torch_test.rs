@@ -1,3 +1,4 @@
+use crate::exlr8_fixture::floats;
 use crate::pickle::parse;
 use crate::{Error, File, Offer, Torch};
 use std::path::PathBuf;
@@ -34,12 +35,6 @@ fn pickle_as(storage: &str, count: u32, offset: u32, shape: &[u32], stride: &[u3
     tup(&mut p, stride);
     p.extend(b"\x89ccollections\nOrderedDict\n)RtRs.");
     p
-}
-
-fn pickle(count: u8, shape: &[u8], stride: &[u8]) -> Vec<u8> {
-    let s: Vec<u32> = shape.iter().map(|&v| u32::from(v)).collect();
-    let st: Vec<u32> = stride.iter().map(|&v| u32::from(v)).collect();
-    pickle_as("FloatStorage", u32::from(count), 0, &s, &st)
 }
 
 /// A stored zip of `files`, as `torch.save` lays one out.
@@ -93,27 +88,22 @@ fn refuses_code_globals() {
 
 #[test]
 fn reads_strides_within_bounds() {
-    let data: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
-    let open = |name, count, stride: &[u8], data: &[u8]| {
-        let pkl = pickle(count, &[2, 2], stride);
+    let data = floats(&[1.0, 2.0, 3.0, 4.0]);
+    let open = |name, stride: &[u32], data: &[u8]| {
+        let pkl = pickle_as("FloatStorage", 4, 0, &[2, 2], stride);
         Torch::open(&archive(
             name,
             &[("data.pkl", pkl), ("data/0", data.to_vec())],
         ))
     };
-    let t = open("strided", 4, &[1, 2], &data).unwrap();
+    let t = open("strided", &[1, 2], &data).unwrap();
     assert_eq!(t.floats("w").unwrap(), [1.0, 3.0, 2.0, 4.0]);
-    assert!(matches!(
-        open("past", 4, &[4, 1], &data),
-        Err(Error::Format(_))
-    ));
-    assert!(matches!(
-        open("short", 4, &[2, 1], &data[..8]),
-        Err(Error::Format(_))
-    ));
+    for (name, stride, len) in [("past", [4, 1], 16), ("short", [2, 1], 8)] {
+        assert!(matches!(
+            open(name, &stride, &data[..len]),
+            Err(Error::Format(_))
+        ));
+    }
 }
 
 /// The cached snapshot `refs/main` names for `repo`.
@@ -158,12 +148,8 @@ fn reads_contiguous_and_strided() {
         let pkl = pickle_as(st, meta.0, meta.1, meta.2, meta.3);
         Torch::open(&archive(name, &[("data.pkl", pkl), ("data/0", body)])).unwrap()
     };
-    let t = open(
-        "c_bf16",
-        "BFloat16Storage",
-        (18, 2, &[4, 4], &[4, 1]),
-        bf16.clone(),
-    );
+    let bf = "BFloat16Storage";
+    let t = open("c_bf16", bf, (18, 2, &[4, 4], &[4, 1]), bf16.clone());
     let want: Vec<f32> = vals[2..18]
         .iter()
         .map(|&v| f32::from(Bf16::from(v)))
@@ -173,33 +159,75 @@ fn reads_contiguous_and_strided() {
     assert_eq!(t.packed_rows("w", (1, 2)).unwrap(), &bf16[12..28]);
     assert!(t.packed_rows("w", (0, 0)).unwrap().is_empty());
     assert!(matches!(t.packed_rows("w", (3, 2)), Err(Error::Format(_))));
-
-    let s = open(
-        "s_bf16",
-        "BFloat16Storage",
-        (6, 0, &[3, 2], &[1, 3]),
-        bf16[..12].to_vec(),
-    );
+    let s = open("s_bf16", bf, (6, 0, &[3, 2], &[1, 3]), bf16[..12].to_vec());
     let ord: Vec<u8> = [0, 3, 1, 4, 2, 5]
         .iter()
         .flat_map(|&i| bf16[i * 2..i * 2 + 2].iter().copied())
         .collect();
     assert_eq!(s.packed("w").unwrap(), ord);
     assert_eq!(s.packed_rows("w", (1, 2)).unwrap(), &ord[4..12]);
-
     let all_f16: Vec<u8> = (0u16..=u16::MAX).flat_map(u16::to_le_bytes).collect();
     let m = (65_536, 0, &[1, 256, 256][..], &[99_999, 256, 1][..]);
     let f = open("all_f16", "HalfStorage", m, all_f16.clone());
     assert_eq!(f.packed("w").unwrap(), all_f16);
     for (bits, got) in f.floats("w").unwrap().into_iter().enumerate() {
         let w = f32::from(F16(bits as u16));
-        assert!(if w.is_nan() {
-            got.is_nan()
-        } else {
-            got.to_bits() == w.to_bits()
-        });
+        assert!(got.to_bits() == w.to_bits() || (w.is_nan() && got.is_nan()));
     }
-    let f32b: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let f32b = floats(&vals);
     let f32t = open("c_f32", "FloatStorage", (18, 2, &[4, 4], &[4, 1]), f32b);
     assert_eq!(f32t.floats("w").unwrap(), vals[2..18]);
+}
+
+#[test]
+fn reads_module_tree_checkpoint() {
+    let mut p = b"\x80\x02}X\x05\x00\x00\x00modelcultralytics.nn.tasks\nDetectionModel\n)\x81q\x01}X\x08\x00\x00\x00_modulesccollections\nOrderedDict\n)RX\x01\x00\x00\x000ctorch.nn.modules.conv\nConv2d\n)\x81}X\x0b\x00\x00\x00_parameters}X\x06\x00\x00\x00weightctorch._utils\n_rebuild_tensor_v2\n((X\x07\x00\x00\x00storagectorch\nFloatStorage\nX\x01\x00\x00\x000X\x03\x00\x00\x00cpuK\x02tQK\x00K\x02\x85K\x01\x85\x89}tRssX\x03\x00\x00\x00epsG".to_vec();
+    p.extend(0.001f64.to_be_bytes());
+    p.extend(b"sbssX\x05\x00\x00\x00names}K\x00X\x06\x00\x00\x00personssbs.");
+    let data = [1.5f32.to_le_bytes(), (-2.5f32).to_le_bytes()].concat();
+    let t = Torch::open(&archive("modtree", &[("data.pkl", p), ("data/0", data)])).unwrap();
+    assert_eq!(
+        (t.floats("0.weight").unwrap(), t.scalar("0.eps")),
+        (vec![1.5, -2.5], Some(0.001))
+    );
+    assert_eq!(t.labels().get(&0).map(String::as_str), Some("person"));
+    assert!(parse(b"\x80\x02cbuiltins\ndict\n)\x81.").is_err());
+    let cyc = b"\x80\x02ctorch.nn.modules.conv\nConv2d\n)\x81q\x01}\x8c\x01ah\x01sb.";
+    assert!(matches!(parse(cyc), Ok(crate::pickle::Value::Object(_))));
+    let mut deep = b"\x80\x02ctorch.nn.modules.conv\nConv2d\nq\x01)\x81}\x8c\x01a".to_vec();
+    deep.extend(b"h\x01)\x81}\x8c\x01a".repeat(69));
+    deep.push(b'N');
+    deep.extend(b"sb".repeat(70));
+    deep.push(b'.');
+    assert!(matches!(parse(&deep), Err(Error::Format(m)) if m.contains("too deep")));
+}
+
+#[test]
+fn reads_torchscript_constants() {
+    let body = [1.5f32.to_le_bytes(), (-2.0f32).to_le_bytes()].concat();
+    let p = b"\x80\x02(ctorch._utils\n_rebuild_tensor_v2\n((X\x07\x00\x00\x00storagectorch\nFloatStorage\nX\x01\x00\x00\x000X\x03\x00\x00\x00cpuK\x02tQK\x00(K\x02t(K\x01t\x89ccollections\nOrderedDict\n)RtRt.".to_vec();
+    let path = archive(
+        "ts_const",
+        &[
+            ("data.pkl", b"\x80\x02c__torch__\nM\n)R.".to_vec()),
+            ("constants.pkl", p),
+            ("constants/0", body),
+            ("code/m.py", vec![0]),
+        ],
+    );
+    let mut raw = std::fs::read(&path).unwrap();
+    let cd: Vec<_> = (0..raw.len())
+        .filter(|&i| raw[i..].starts_with(b"PK\x01\x02"))
+        .collect();
+    raw[cd[3] + 10] = 8;
+    std::fs::write(&path, &raw).unwrap();
+    let t = Torch::open(&path).unwrap();
+    assert_eq!(t.shape("constants.0"), Some(&[2][..]));
+    assert_eq!(t.floats("constants.0").unwrap(), [1.5, -2.0]);
+    for (idx, off, val) in [(2, 10, 8), (1, 10, 8), (3, 8, 1)] {
+        let mut b = raw.clone();
+        b[cd[idx] + off] = val;
+        std::fs::write(&path, &b).unwrap();
+        assert!(matches!(Torch::open(&path), Err(Error::Format(_))));
+    }
 }

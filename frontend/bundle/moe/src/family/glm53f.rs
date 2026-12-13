@@ -82,7 +82,7 @@ fn build(ask: &Ask, is_step: bool) -> Result<Built> {
     if is_step && has_vision(ask.dir, ask.manifest, ask.overrides)? {
         cfg.multimodal = true;
     }
-    let offer = tessera_bundle_core::offer(ask.dir, ask.manifest)?;
+    let offer = tessera_bundle_core::offer_for(ask.dir, ask.manifest, ask.overrides)?;
     let (layer_pfx, vocab_pfx) = detect_prefixes(&offer.slices());
     streamed(
         offer,

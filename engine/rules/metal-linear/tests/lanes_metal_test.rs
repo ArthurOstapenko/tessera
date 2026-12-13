@@ -2,16 +2,14 @@
 
 mod common;
 
-use tessera_kernels as _;
-use tessera_linear as _;
-use tessera_metal_linear as _;
-
 use common::*;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Dim, Graph};
 use tessera_interp::{Tensor, run};
+use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load};
 use tessera_lower::{Backend, Compute, Device, Knobs, Pins, Plan, Shape, Step, lower};
+use tessera_metal_linear as _;
 use tessera_run_device::testing::{emulations as runs, host};
 use tessera_testkit::graphs::{Finish, linear_then};
 use tessera_testkit::{Noise, max_abs_diff};
@@ -246,32 +244,23 @@ fn knobs_override_schedule() {
     let at = |g: &Graph, rows: u64, dev: &Device| lower(g, 0, &[(Rows, rows)], dev).unwrap();
     // wide_simds overrides m=1 WideN threadgroup size (default 2*32=64 -> 4*32=128).
     assert_eq!(lanes_threads(&at(&g_wide, 1, &base_dev)), Some(64));
-
     let mut tuned = base_dev.clone();
     tuned.knobs.parse("lanes_metal:wide_simds=4").unwrap();
     tuned.knobs.parse("lanes_metal:mrow_simds=8").unwrap();
     tuned.knobs.parse("lanes_metal:max_rows=12").unwrap();
-
     let p_wide = at(&g_wide, 1, &tuned);
     assert_eq!(lanes_threads(&p_wide), Some(128));
     let s_wide = lanes_step(&p_wide).unwrap();
     let across = 3072usize.div_ceil(16);
-    let grid = |across| Shape::Grid {
-        across,
-        down: 1,
-        threads: 128,
-    };
+    let grid = |across| Shape::grid((across, 1), 128);
     assert_eq!(s_wide.kernel.launches(s_wide)[0].shape, grid(across));
-
     // mrow_simds overrides m>1 WideN threadgroup size (default 4*32=128 -> 8*32=256).
     assert_eq!(lanes_threads(&at(&g_wide, 4, &tuned)), Some(256));
-
     // Under Bf16, max_rows=12 admits m=10 above the default 8.
     let bf16 = |dev: &Device| dev.clone().with_compute(Compute::Bf16);
     let lanes_at = |dev: &Device| lanes_threads(&at(&g_wide, 10, &bf16(dev))).is_some();
     assert!(!lanes_at(&base_dev), "default Bf16 cap should reject m=10");
     assert!(lanes_at(&tuned), "max_rows=12 should accept m=10");
-
     // small_k and small_n shift regime thresholds.
     let mut regime_dev = base_dev;
     regime_dev.knobs.parse("lanes_metal:small_k=256").unwrap();
@@ -296,7 +285,6 @@ fn knobs_scoped_rows_chip() {
     knobs
         .parse("lanes_metal:max_rows=20,rows=18..20,chip=apple9")
         .unwrap();
-
     let g = linear(2304, 3072);
     let step_threads = |arch: &str, rows: u64| {
         let mut dev = Device::guess(&host())
@@ -306,17 +294,14 @@ fn knobs_scoped_rows_chip() {
         dev.knobs = knobs.clone();
         lanes_threads(&lower(&g, 0, &[(Rows, rows)], &dev).unwrap())
     };
-
     // Matching (rows, chip) applies the scoped knob.
     assert_eq!(step_threads("apple9", 1), Some(256));
     assert_eq!(step_threads("apple9", 4), Some(256));
     assert_eq!(step_threads("apple9", 18), Some(128));
-
     // Non-matching chip falls back to defaults.
     assert_eq!(step_threads("apple8", 1), Some(64));
     assert_eq!(step_threads("apple8", 4), Some(128));
     assert_eq!(step_threads("apple8", 18), None);
-
     // Non-matching rows falls back to defaults.
     assert_eq!(step_threads("apple9", 2), Some(128));
     assert_eq!(step_threads("apple9", 17), None);

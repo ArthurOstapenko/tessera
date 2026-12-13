@@ -1,0 +1,549 @@
+//! Ling (`bailing_hybrid`): KDA and gated MLA layers, group-routed MoE.
+
+use crate::glm53f::clamped_swiglu;
+use crate::kda;
+use crate::mla::{self, Attention, DENSE_FFN, DENSE_LAYERS, MOE_LAYERS, MoeOf};
+use tessera_models_core::keys::{At, Keys};
+use tessera_models_core::shared::{
+    CodedExperts, ExpertSet, NormGate, PlainExperts, Stack, Steps, Swiglu, TapSink, cat, port, rows,
+};
+use tessera_trace::DimName::*;
+use tessera_trace::hf::{EPS, HEADS, HIDDEN, LAYERS, TOP_K, VOCAB};
+use tessera_trace::{
+    Act, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Kept, Linear, Model,
+    Norm, Role, Size, Taps, Tensor, TensorType, Vector, Weights, pick, step_ports_with, tokens,
+};
+
+const WINDOW: DimName = DimName::named("Window");
+const KDA_HIST: DimName = DimName::named("KdaHist");
+const KDA_LAYERS: DimName = DimName::named("KdaLayers");
+const MLA_LAYERS: DimName = DimName::named("MlaLayers");
+const GROUPS: DimName = DimName::named("Groups");
+const GROUP_SIZE: DimName = DimName::named("GroupSize");
+const KEEP_GROUPS: DimName = DimName::named("KeepGroups");
+/// A group scores the sum of its best two experts.
+const GROUP_BEST: u64 = 2;
+/// Moves a one-ulp gap past the clamp at `-1`.
+const STEEP: f32 = 1.267_650_6e30;
+/// Pushes experts of dropped groups below every kept score.
+const DROP: f32 = 1e30;
+
+/// Token mixer kind per layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mixing {
+    Kda,
+    Mla,
+}
+
+#[derive(Clone)]
+pub struct Config {
+    /// Sizes the MLA layers and the MoE share.
+    pub base: mla::Config,
+    pub layers: Vec<Mixing>,
+    pub conv_window: u64,
+    pub gate_lower_bound: f32,
+    pub groups: u64,
+    pub keep_groups: u64,
+    /// Per layer clamp on routed experts.
+    pub limits: Vec<Option<f32>>,
+    /// Per layer clamp on the shared expert.
+    pub shared_limits: Vec<Option<f32>>,
+}
+
+/// MLA each `every`-th layer and on the tail.
+pub(crate) fn schedule(layers: u64, every: u64) -> Vec<Mixing> {
+    let tail = layers / every * every;
+    let mut kinds = Vec::with_capacity(layers as usize);
+    for l in 0..layers {
+        if (l + 1).is_multiple_of(every) || l >= tail {
+            kinds.push(Mixing::Mla);
+        } else {
+            kinds.push(Mixing::Kda);
+        }
+    }
+    kinds
+}
+
+fn limits(raw: &[f32]) -> Vec<Option<f32>> {
+    raw.iter().map(|&l| (l > 0.0).then_some(l)).collect()
+}
+
+impl Config {
+    /// Parses a Ling `config.json`, nested `text_config` or flat.
+    pub fn read(k: &mut Keys, max_seqs: u64, max_context: u64) -> Self {
+        let at = At::text_or_top();
+        for (name, want) in [
+            ("score_function", serde_json::json!("sigmoid")),
+            ("gated_attention_proj_granularity_type", "head_wise".into()),
+            ("no_kda_lora", true.into()),
+            ("group_norm_size", 1.into()),
+            ("use_mla_nope", false.into()),
+            ("moe_router_enable_expert_bias", true.into()),
+            ("norm_topk_prob", true.into()),
+            ("kda_safe_gate", true.into()),
+            ("linear_silu", true.into()),
+        ] {
+            k.fix(&at, name, want);
+        }
+        k.fix(&at, "tie_word_embeddings", false.into());
+        k.fix(&at, "rope_scaling", serde_json::Value::Null);
+        k.fix(&at, "rope_interleave", true.into());
+        k.fix(&at, "num_shared_experts", 1.into());
+        let layers: u64 = k.read(&at, LAYERS);
+        let heads: u64 = k.read(&at, HEADS);
+        let head_dim: u64 = k.read(&at, "head_dim");
+        let v_head_dim: u64 = k.read(&at, "v_head_dim");
+        let ffn: u64 = k.read(&at, "moe_intermediate_size");
+        let shared_ffn: u64 = k.read(&at, "moe_shared_expert_intermediate_size");
+        if head_dim != v_head_dim {
+            k.misfit("head_dim", format!("KDA and MLA share {v_head_dim}"));
+        }
+        if shared_ffn != ffn {
+            k.misfit(
+                "moe_shared_expert_intermediate_size",
+                format!("must be {ffn}"),
+            );
+        }
+        let sizes = [
+            k.read(&at, VOCAB),
+            k.read(&at, HIDDEN),
+            layers,
+            heads,
+            v_head_dim,
+            ffn,
+        ];
+        let base = mla::Config {
+            stack: Stack::sized(sizes, max_seqs, max_context),
+            dense_layers: k.read(&at, "first_k_dense_replace"),
+            nope: k.read(&at, "qk_nope_head_dim"),
+            rope: k.read(&at, "qk_rope_head_dim"),
+            rope_theta: k.read(&at, "rope_theta"),
+            q_latent: k.read(&at, "q_lora_rank"),
+            latent: k.read(&at, "kv_lora_rank"),
+            dense_ffn: k.read(&at, "intermediate_size"),
+            experts: k.read(&at, "num_experts"),
+            top_k: k.read(&at, TOP_K),
+            route_scale: k.read(&at, "routed_scaling_factor"),
+            index: None,
+            eps: k.read(&at, EPS),
+            multimodal: false,
+            tree_verify: false,
+        };
+        let every: u64 = k.read(&at, "layer_group_size");
+        let routed: Vec<f32> = k.read(&at, "expert_swiglu_limit_list");
+        let shared: Vec<f32> = k.read(&at, "share_expert_swiglu_limit_list");
+        for (name, list) in [
+            ("expert_swiglu_limit_list", &routed),
+            ("share_expert_swiglu_limit_list", &shared),
+        ] {
+            if list.len() != layers as usize {
+                k.misfit(name, format!("needs {layers} entries"));
+            }
+        }
+        Self {
+            base,
+            layers: schedule(layers, every),
+            conv_window: k.read(&at, "short_conv_kernel_size"),
+            gate_lower_bound: k.read(&at, "kda_lower_bound"),
+            groups: k.read(&at, "n_group"),
+            keep_groups: k.read(&at, "topk_group"),
+            limits: limits(&routed),
+            shared_limits: limits(&shared),
+        }
+    }
+
+    /// Ling-3.2-Flash at its released sizes.
+    pub fn ling32_flash(max_seqs: u64, max_context: u64) -> Self {
+        let sizes = [157_184, 4096, 72, 64, 128, 1280];
+        let clamp = |l| (l >= 64).then_some(10.0);
+        Self {
+            base: mla::Config {
+                stack: Stack::sized(sizes, max_seqs, max_context),
+                dense_layers: 4,
+                nope: 128,
+                rope: 64,
+                rope_theta: 6e6,
+                q_latent: 1536,
+                latent: 512,
+                dense_ffn: 10_240,
+                experts: 512,
+                top_k: 8,
+                route_scale: 2.5,
+                index: None,
+                eps: 1e-6,
+                multimodal: false,
+                tree_verify: false,
+            },
+            layers: schedule(72, 8),
+            conv_window: 4,
+            gate_lower_bound: -5.0,
+            groups: 8,
+            keep_groups: 4,
+            limits: (0..72).map(clamp).collect(),
+            shared_limits: (0..72).map(clamp).collect(),
+        }
+    }
+
+    /// Four layers: both mixers, dense MLP, plain and clamped MoE.
+    pub fn small() -> Self {
+        let full = Self::ling32_flash(4, 16);
+        Self {
+            base: mla::Config {
+                // Unequal `head_dim < nope + rope`, as released.
+                stack: Stack::sized([64, 128, 4, 2, 16, 128], 4, 16),
+                dense_layers: 1,
+                nope: 16,
+                rope: 8,
+                q_latent: 32,
+                latent: 32,
+                dense_ffn: 64,
+                experts: 8,
+                top_k: 2,
+                ..full.base
+            },
+            layers: schedule(4, 2),
+            groups: 4,
+            keep_groups: 2,
+            limits: vec![None, None, None, Some(10.0)],
+            shared_limits: vec![None, None, Some(10.0), Some(10.0)],
+            ..full
+        }
+    }
+
+    /// Index of layer `l` among the layers of its kind.
+    pub fn slot(&self, l: usize) -> usize {
+        let kind = self.layers[l];
+        self.layers[..l].iter().filter(|&&k| k == kind).count()
+    }
+
+    fn count(&self, kind: Mixing) -> u64 {
+        self.layers.iter().filter(|&&k| k == kind).count() as u64
+    }
+
+    pub fn dims(&self) -> Vec<Dim> {
+        let groups = self.groups.max(1);
+        self.base.dims_with(&[
+            (WINDOW, self.conv_window),
+            (KDA_HIST, self.conv_window.saturating_sub(1)),
+            (KDA_LAYERS, self.count(Mixing::Kda)),
+            (MLA_LAYERS, self.count(Mixing::Mla)),
+            (GROUPS, groups),
+            (GROUP_SIZE, self.base.experts / groups),
+            (KEEP_GROUPS, self.keep_groups),
+        ])
+    }
+}
+
+/// KDA with a full-rank decay projection.
+#[derive(Weights)]
+struct Kda {
+    #[shape(Hidden)]
+    pub norm: Norm,
+    #[shape(Hidden, Heads * HeadDim)]
+    pub q: Linear,
+    #[shape(Hidden, Heads * HeadDim)]
+    pub k: Linear,
+    #[shape(Hidden, Heads * HeadDim)]
+    pub v: Linear,
+    #[shape(Heads * HeadDim, WINDOW)]
+    pub conv_q: Taps,
+    #[shape(Heads * HeadDim, WINDOW)]
+    pub conv_k: Taps,
+    #[shape(Heads * HeadDim, WINDOW)]
+    pub conv_v: Taps,
+    #[shape(Hidden, Heads * HeadDim)]
+    pub f: Linear,
+    #[shape(Heads * HeadDim)]
+    pub dt_bias: Vector,
+    #[shape(Heads)]
+    pub a_log: Vector,
+    #[shape(Hidden, Heads)]
+    pub b: Linear,
+    #[shape(Hidden, Heads * HeadDim)]
+    pub g: Linear,
+    #[shape(HeadDim)]
+    pub o_norm: Norm,
+    #[shape(Heads * HeadDim, Hidden)]
+    pub o: Linear,
+}
+
+/// Full Ling weights.
+#[derive(Weights)]
+struct Bailing<E: ExpertSet> {
+    #[shape(Vocab, Hidden)]
+    pub embed: Embed,
+    #[shape(KDA_LAYERS)]
+    pub kda: Vec<Kda>,
+    /// The MLA layers, with `norm` as their input norm.
+    #[shape(MLA_LAYERS)]
+    pub mla: Vec<Attention>,
+    /// One sigmoid gate per head, for each MLA layer.
+    #[shape(MLA_LAYERS, Hidden, Heads)]
+    pub gate: Vec<Linear>,
+    #[shape(Layers, Hidden)]
+    pub mlp_norm: Vec<Norm>,
+    #[shape(DENSE_LAYERS, Hidden, DENSE_FFN)]
+    pub dense: Vec<Swiglu>,
+    #[shape(MOE_LAYERS)]
+    pub moe: Vec<MoeOf<E>>,
+    #[shape(Hidden)]
+    pub norm: Norm,
+    #[shape(Hidden, Vocab)]
+    pub head: Linear,
+}
+
+pub type Moe = PlainExperts;
+pub type RotatedMoe = CodedExperts;
+
+/// vLLM `SwigluStepAndMul`: `min(silu(gate), limit) * clamp(up, -limit, limit)`.
+pub(crate) fn clamp_join(gate: Tensor, up: Tensor, limit: f32) -> Tensor {
+    gate.act(Act::Silu)
+        .min(limit)
+        .mul(&up.min(limit).max(-limit))
+}
+
+/// Masks all but the best groups. Ties may keep more.
+fn group_mask(biased: &Tensor, lead: &[DimExpr]) -> Tensor {
+    let axis = lead.len() as u32;
+    let grouped = biased.reshape(cat(lead, [GROUPS.into(), GROUP_SIZE.into()]));
+    let best = grouped.take(&grouped.top_k(GROUP_BEST));
+    let score = best.mean(axis + 1).scale(GROUP_BEST as f32);
+    let kept = score.take(&score.top_k(KEEP_GROUPS)).scale(-1.0);
+    let floor = kept.take(&kept.top_k(1u64));
+    let gap = score.add(&floor.expand(axis, GROUPS));
+    let drop = gap.scale(STEEP).max(-1.0).min(0.0).scale(DROP);
+    drop.reshape(cat(lead, [GROUPS.into(), 1u64.into()]))
+        .expand(axis + 1, GROUP_SIZE)
+        .reshape(cat(lead, [Experts.into()]))
+}
+
+/// Each row's top experts in its best groups, with weights.
+pub fn route(
+    c: &Config,
+    router: &Linear,
+    bias: &Vector,
+    h: &Tensor,
+    lead: &[DimExpr],
+) -> [Tensor; 2] {
+    let scores = h.matmul(router).act(Act::Sigmoid);
+    let biased = scores.add_vector(bias);
+    let biased = if c.keep_groups < c.groups {
+        biased.add(&group_mask(&biased, lead))
+    } else {
+        biased
+    };
+    let ids = biased.top_k(TopK);
+    let gates = scores.take(&ids).unit_sum().scale(c.base.route_scale);
+    [ids, gates]
+}
+
+/// A SwiGLU MLP, clamped when `limit` is set.
+fn shared_mlp(s: &Swiglu, h: &Tensor, limit: Option<f32>) -> Tensor {
+    match limit {
+        Some(lim) => clamp_join(h.matmul(&s.gate), h.matmul(&s.up), lim).matmul(&s.down),
+        None => {
+            let [out, _] = s.eval_tapped(h);
+            out
+        }
+    }
+}
+
+pub(crate) fn apply_moe<E: ExpertSet>(
+    w: &MoeOf<E>,
+    m: &Model,
+    c: &Config,
+    l: usize,
+    h: &Tensor,
+    lead: &[DimExpr],
+) -> Tensor {
+    let picks = route(c, &w.router, &w.router_bias, h, lead);
+    let shared = shared_mlp(&w.shared, h, c.shared_limits[l]);
+    let [ids, gates] = &picks;
+    let routed = match c.limits[l] {
+        Some(lim) => {
+            // vLLM `_swiglu_limit_torch`: `silu(min(gate, limit)) * clamp(up)`.
+            let join = |g, u| clamped_swiglu(g, u, Some(lim));
+            w.experts.apply_with(m, h, [ids, gates], &join).0
+        }
+        None => w.experts.apply(m, h, [ids, gates]),
+    };
+    routed.add(&shared)
+}
+
+/// Per-KDA-layer kept state for stepping.
+struct KdaCache {
+    conv: [Kept; 3],
+    state: Kept,
+}
+
+/// State that one pass over the layers shares.
+struct Pass<'a> {
+    m: &'a Model,
+    c: &'a Config,
+    positions: &'a Tensor,
+    /// When stepping: row slots, and each KDA layer's kept state.
+    step: Option<(&'a Tensor, Vec<KdaCache>)>,
+}
+
+impl Pass<'_> {
+    fn lead(&self) -> Vec<DimExpr> {
+        match self.step {
+            Some(_) => vec![Rows.into()],
+            None => rows([]),
+        }
+    }
+
+    fn kda(&self, slot: usize, w: &Kda, h: &Tensor) -> Tensor {
+        let (m, c) = (self.m, self.c);
+        let step = self.step.as_ref().map(|(slots, caches)| {
+            let at = &caches[slot];
+            (at.conv.each_ref(), &at.state, [*slots, self.positions])
+        });
+        let lead = self.lead();
+        let heads = (&lead[..], [Heads, HeadDim]);
+        let width = c.base.stack.head_dim as f32;
+        let taps = [&w.conv_q, &w.conv_k, &w.conv_v];
+        let [q, k, v] = kda::qkv(h, [&w.q, &w.k, &w.v], taps, heads, width, step);
+        let stored = [w.f.stored(), w.dt_bias.stored(), w.a_log.stored()];
+        let parts = (&w.f, &w.dt_bias, stored);
+        let decay = kda::decay(m, h, parts, c.gate_lower_bound, [Heads, HeadDim])
+            .reshape(cat(&lead, [Heads.into(), HeadDim.into()]));
+        let rate = h.matmul(&w.b).act(Act::Sigmoid);
+        let by = NormGate {
+            norm: &w.o_norm,
+            eps: c.base.eps,
+            act: Act::Sigmoid,
+            gate_first: true,
+        };
+        let z = h.matmul(&w.g);
+        let gates = [&decay, &rate];
+        kda::mix(m, [&q, &k, &v], gates, heads, (&by, &z), &w.o, width, step)
+    }
+
+    fn layer<E: ExpertSet>(&self, w: &Bailing<E>, l: usize, x: &Tensor) -> Tensor {
+        let (m, c) = (self.m, self.c);
+        let (slot, eps) = (c.slot(l), c.base.eps);
+        let slots = self.step.as_ref().map(|(s, _)| *s);
+        let [attn] = m.composite(Composite::Attention, || match c.layers[l] {
+            Mixing::Kda => {
+                let at = &w.kda[slot];
+                [self.kda(slot, at, &x.rms_norm(&at.norm, eps))]
+            }
+            Mixing::Mla => {
+                let at = (&w.mla[slot], &w.gate[slot]);
+                let h = x.rms_norm(&at.0.norm, eps);
+                [mla::gated_attention(
+                    m,
+                    &c.base,
+                    at,
+                    &h,
+                    self.positions,
+                    slots,
+                )]
+            }
+        });
+        let x = x.add(&attn);
+        let h = x.rms_norm(&w.mlp_norm[l], eps);
+        let [ffn] = match l.checked_sub(w.dense.len()) {
+            None => m.composite(Composite::Mlp, || [shared_mlp(&w.dense[l], &h, None)]),
+            Some(i) => {
+                let lead = self.lead();
+                let body = || [apply_moe(&w.moe[i], m, c, l, &h, &lead)];
+                m.composite(Composite::Moe, body)
+            }
+        };
+        x.add(&ffn)
+    }
+
+    /// Logits, and joined 1-based layer taps when requested.
+    fn logits<E: ExpertSet>(
+        &self,
+        w: &Bailing<E>,
+        tokens: &Tensor,
+        taps: &[u64],
+    ) -> (Tensor, Option<Tensor>) {
+        let (m, c) = (self.m, self.c);
+        let run = |sink: &mut TapSink| {
+            let mut x = m.embed(tokens, &w.embed);
+            for l in 0..c.layers.len() {
+                let [next] = m.composite(Composite::Layer, || [self.layer(w, l, &x)]);
+                x = next;
+                sink.record(l as u64 + 1, &x);
+            }
+            let h = x.rms_norm(&w.norm, c.base.eps);
+            sink.record(c.base.stack.layers + 1, &h);
+            h.matmul(&w.head)
+        };
+        if taps.is_empty() {
+            let [logits] = m.composite(Composite::Model, || [run(&mut TapSink::new(&[]))]);
+            return (logits, None);
+        }
+        let [logits, tapped] = m.composite(Composite::Model, || {
+            let mut sink = TapSink::new(taps);
+            let logits = run(&mut sink);
+            [logits, sink.join().expect("tap layers")]
+        });
+        (logits, Some(tapped))
+    }
+}
+
+/// One forward entry: tokens and positions in, logits out.
+pub fn program<E: ExpertSet>(c: &Config) -> Graph {
+    let m = Model::new(c.dims());
+    let w: Bailing<E> = tessera_trace::declare(&m);
+    let [tokens, positions] = tokens(&m);
+    let pass = Pass {
+        m: &m,
+        c,
+        positions: &positions,
+        step: None,
+    };
+    let (logits, _) = pass.logits(&w, &tokens, &[]);
+    m.finish([(Role::Logits, &logits)])
+}
+
+/// One step entry: ragged rows in, tokens and logits out.
+pub fn stepper<E: ExpertSet>(c: &Config) -> Graph {
+    let mut dims = c.dims();
+    dims.push(Dim {
+        name: Rows,
+        size: Size::Bounded(c.base.stack.max_context),
+    });
+    let m = Model::new(dims);
+    let w: Bailing<E> = tessera_trace::declare(&m);
+    let masked = c.base.stack.steps == Steps::Masked;
+    let ([tok, pos, slots], _, allowed) = step_ports_with(&m, masked, None);
+    let conv_ty = TensorType::new(
+        vec![Seqs.into(), KDA_HIST.into(), Heads * HeadDim],
+        DType::F32,
+    );
+    let state_ty = TensorType::new([Seqs, Heads, HeadDim, HeadDim], DType::F32);
+    let mut caches = Vec::new();
+    for _ in 0..c.count(Mixing::Kda) {
+        caches.push(KdaCache {
+            conv: std::array::from_fn(|_| m.kept(conv_ty.clone())),
+            state: m.kept(state_ty.clone()),
+        });
+    }
+    let pass = Pass {
+        m: &m,
+        c,
+        positions: &pos,
+        step: Some((&slots, caches)),
+    };
+    let (logits, taps) = pass.logits(&w, &tok, &c.base.stack.taps);
+    let g = pick(&m, &logits, allowed.as_ref(), taps.as_ref());
+    if c.base.stack.taps.is_empty() {
+        return g;
+    }
+    // Shared unembed entry for the headless MTP drafter.
+    let [h_in] = m.entry(
+        EntryKind::Forward,
+        [port(Role::Taps, [Rows, Hidden], DType::F32)],
+    );
+    let head_logits = h_in.matmul(&w.head);
+    let head_ids = head_logits.top_k(1u64).reshape([Rows]);
+    m.finish([(Role::Tokens, &head_ids), (Role::Logits, &head_logits)])
+}
+
+tessera_models_core::traced!("bailing", Config::small, Config::ling32_flash, [RotatedMoe]);

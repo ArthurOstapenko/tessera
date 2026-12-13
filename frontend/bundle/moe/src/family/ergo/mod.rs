@@ -565,6 +565,13 @@ impl Offer for ErgoOffer {
         self.inner.mixed_widths(name)
     }
 
+    fn is_decoded_float(&self, name: &str) -> bool {
+        match self.qkv.get(name) {
+            Some(p) => self.inner.is_decoded_float(&p.src),
+            None => self.inner.is_decoded_float(name),
+        }
+    }
+
     fn max_readers(&self) -> usize {
         self.inner.max_readers()
     }

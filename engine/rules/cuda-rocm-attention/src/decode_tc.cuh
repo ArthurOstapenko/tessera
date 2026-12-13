@@ -36,11 +36,19 @@ TESSERA_FN u32 dec_e4m3x2_bf16x2(u16 q) {
 TESSERA_FN void dec_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) {
     mma::mma_staged_m16n8k16(d, a, b);
 }
+#ifndef DEC_TC_KV_L1
+#define DEC_TC_KV_L1 0
+#endif
 TESSERA_FN void dec_cp_async16(void* dst, const void* src, u32 bytes) {
 #if __CUDA_ARCH__ >= 800
     u32 addr = u32(__cvta_generic_to_shared(dst));
+#if DEC_TC_KV_L1
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(addr), "l"(src), "r"(bytes) : "memory");
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
                  :: "r"(addr), "l"(src), "r"(bytes) : "memory");
+#endif
 #else
     *reinterpret_cast<uint4*>(dst) =
         (bytes == 16u) ? *reinterpret_cast<const uint4*>(src) : make_uint4(0u, 0u, 0u, 0u);
@@ -65,16 +73,21 @@ TESSERA_FN void dec_tc_stage_tile(
         u32 kr = base_r + st * 16u;
         u32 tk = t_base + kr;
         bool valid = (tk < k_end);
-        u32 kv_row = 0u;
+        u64 kv_row = 0ull; bool is_host = false;
         if (col16 == 0u && valid) {
-            kv_row = dec_kept_row(
-                slot, tk, a.kept_mode, a.kept_param, a.page_shift, a.page_mask, a.page_table);
+            kv_row = dec_kept_row(slot, tk, a.kept_mode, a.kept_param, a.page_shift, a.page_mask, a.page_table, is_host);
         }
         kv_row = __shfl_sync(0xffffffffu, kv_row, leader);
+        is_host = __shfl_sync(0xffffffffu, u32(is_host), leader) != 0u;
         u32 sc = (col16 ^ (kr & 7u)) << 4u;
-        u64 off = (u64(kv_row) * a.kv_heads + kvh) * 128ull + u64(col16 << 4u);
-        dec_cp_async16(&sm.k[buf][kr][sc], valid ? (a.k_buf + off) : a.k_buf, valid ? 16u : 0u);
-        dec_cp_async16(&sm.v[buf][kr][sc], valid ? (a.v_buf + off) : a.v_buf, valid ? 16u : 0u);
+        u64 off = (kv_row * a.kv_heads + kvh) * 128ull + u64(col16 << 4u);
+        if (valid && is_host) {
+            *reinterpret_cast<uint4*>(&sm.k[buf][kr][sc]) = *reinterpret_cast<const uint4*>(a.k_host + off);
+            *reinterpret_cast<uint4*>(&sm.v[buf][kr][sc]) = *reinterpret_cast<const uint4*>(a.v_host + off);
+        } else {
+            dec_cp_async16(&sm.k[buf][kr][sc], valid ? (a.k_buf + off) : a.k_buf, valid ? 16u : 0u);
+            dec_cp_async16(&sm.v[buf][kr][sc], valid ? (a.v_buf + off) : a.v_buf, valid ? 16u : 0u);
+        }
     }
 #if __CUDA_ARCH__ >= 800
     asm volatile("cp.async.commit_group;\n" ::: "memory");

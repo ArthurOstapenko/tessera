@@ -7,11 +7,11 @@ use tessera_graph::Graph;
 use tessera_interp::Tensor;
 use tessera_kernels as _;
 use tessera_linear as _;
-use tessera_lower::form::named;
 use tessera_lower::{Compute, Device, Pins, Recipe, Source};
 use tessera_mem::trellis;
 use tessera_rule_cases::testing::trellis::{
-    CancelFix, MoeSpec, PickedCase, cuda_runs, entries, low, moe_graph, probe_platform, sm120,
+    CancelFix, MoeSpec, PickedCase, cuda_runs, entries, low, moe_graph, pinned, probe_platform,
+    sm120,
 };
 use tessera_run::open;
 use tessera_testkit::graphs::{linear, picked_trellis};
@@ -19,13 +19,9 @@ use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 #[test]
 fn picked_group_default() {
-    let form = named("trellis_k3_pmcgx").unwrap();
     let g = picked_trellis([512, 10, 256, 256], true, true, 0);
-    let dev = Device::default()
-        .on(sm120("NVIDIA sm_120", 188, 1792e9))
-        .with_compute(Compute::Bf16)
-        .pinned(Pins::default().pin("w", form));
-
+    let plat = sm120("NVIDIA sm_120", 188, 1792e9);
+    let dev = pinned(&plat, Compute::Bf16, "trellis_k3_pmcgx");
     for (m, want) in [
         (1u64, vec!["ptr_k3_pmcgx_t"]),
         (3, vec!["ptr_k3_pmcgx_t"]),
@@ -50,7 +46,6 @@ fn ptr_group_large_buckets() {
     let mut rng = Noise(0x512E_A771);
     const TOP_K: usize = 4;
     const M: usize = 16;
-
     // Cover multi-chunk SMEM and global scratch bucket counts.
     for count in [256usize, 512, 1023, 1024] {
         let case = PickedCase::plain([count, TOP_K, 128, 128], "trellis_k3_pmcgx");
@@ -70,7 +65,6 @@ fn ptr_group_large_buckets() {
         }
         let inputs = case.inputs(M, Some(ids), &mut rng);
         let want = fix.want(&g, &inputs);
-
         let dev = Device::default()
             .on(platform.clone())
             .with_compute(Compute::Exact)
@@ -150,13 +144,13 @@ extern "C" __global__ void check_sw(float* out) {
         .unwrap()
         .remove(0);
     let got = out.floats().unwrap();
-    assert_eq!(trellis::Codebook::Mul1.weight(167, false), -2.0);
+    assert_eq!(trellis::Codebook::Mul1.weight_at(167, 0), -2.0);
     for st in 0..n as u32 {
         let (base, pm) = (st as usize * 6, st * 16 + (st & 15));
         let refs = [
-            trellis::Codebook::Mul1.weight(st, false),
-            trellis::Codebook::Mcg.weight(st, false),
-            trellis::Codebook::Pmcgx.weight(pm, false),
+            trellis::Codebook::Mul1.weight_at(st, 0),
+            trellis::Codebook::Mcg.weight_at(st, 0),
+            trellis::Codebook::Pmcgx.weight_at(pm, 0),
         ];
         for (k, &want) in refs.iter().enumerate() {
             let (packed, scalar) = (got[base + k * 2], got[base + k * 2 + 1]);

@@ -260,6 +260,7 @@ pub fn eval_gain(trials: usize, budget: usize, temp: f32, drift: f64, seed: u64)
                 think_phase: None,
                 seed: sampling.seed.unwrap(),
                 pos: 0,
+                draft_temp_cap: None,
             };
             let lin = build_gumbel(0, &draft, vocab, key, None, &linear_cfg);
             let tr = build_gumbel(0, &draft, vocab, key, None, &tree_cfg);

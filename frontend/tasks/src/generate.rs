@@ -1,8 +1,8 @@
 //! Generation through the engine thread's queue.
 
 use crate::api::{
-    Chat, Diarization, Diarize, DiarizeRequest, Finish, Generator, Params, Refused, Score, Sink,
-    Step, StepLogprob, Tokens, ToolChoice, TopLogprob,
+    AudioCodec, Chat, Diarization, Diarize, DiarizeRequest, Finish, Generator, Params, Refused,
+    Score, Sink, Step, StepLogprob, Tokens, ToolChoice, TopLogprob,
 };
 use crate::audio::AudioTower;
 use crate::guided::Guides;
@@ -257,8 +257,8 @@ impl Generator for Queued {
         self.generate.vision.as_deref().map(VisionTower::model_name)
     }
 
-    fn audio_model(&self) -> Option<&'static str> {
-        self.generate.audio.as_deref().map(AudioTower::model_name)
+    fn audio_codec(&self) -> Option<&'static dyn AudioCodec> {
+        self.generate.audio.as_deref().map(AudioTower::codec)
     }
 
     fn prepare_audio(

@@ -465,7 +465,7 @@ TESSERA_FN void cws_mm_run(
             cws_tail_store(sm, acc, idx, out, m, n, src.r0, src.n0, src.tail);
             return;
         }
-        prefill_store_2pass<4u, 8u, 132u, 128u, 8u, EPI ? 2u : 0u, false, 256u>(
+        prefill_store_2pass<4u, 8u, 132u, 128u, 8u, EPI ? 2u : 0u, false, 2u, 256u>(
             sm.out, acc, other, bias_p, out, m, n, src.r0, src.n0, 0u, idx.wm, idx.n_base, idx.g, idx.t,
             idx.tid >> 5u, (idx.tid & 31u) << 2u, mode MX_RS_CS(w, n, k));
     });

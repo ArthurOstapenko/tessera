@@ -1,0 +1,169 @@
+use crate::dflash_ple::resolve_target_vocab as resolve;
+use tessera_engine::dflash::TargetVocab;
+
+#[test]
+fn target_vocab_resolution() {
+    let d = tessera_testkit::Scratch::new("tv-res");
+    let (tgt, drf, f) = (d.join("tgt"), d.join("drf"), "t/v.safetensors");
+    let put = |p: std::path::PathBuf, b: &[u8]| {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b).unwrap();
+        p
+    };
+    let base = put(tgt.join("dense/exlr8-vocab.safetensors"), b"stock-vocab");
+    let over = put(drf.join(f), b"override-vocab");
+    let hb = "8cdbbb887e6604579c05941332ebc06ccea9c25e1769ed663a3db2d28015ee31";
+    let ho = "5e18054ddb1d27cab7a67ac326d1f29869915398aaed33f622bb960f6bef3447";
+    put(
+        tgt.join("hashes/dense/exlr8-vocab.safetensors.sha256"),
+        hb.as_bytes(),
+    );
+    let mk = |file: &str, sha256: &str, base_sha256: &str| TargetVocab {
+        file: file.into(),
+        sha256: sha256.into(),
+        base_sha256: base_sha256.into(),
+    };
+    assert_eq!(resolve(&tgt, &drf, &drf, &mk(f, ho, hb)).unwrap(), over);
+    assert_eq!(std::fs::read(&base).unwrap(), b"stock-vocab");
+    let sub = drf.join("drafter");
+    put(sub.join(f), b"drafter-own-vocab");
+    assert_eq!(resolve(&tgt, &sub, &drf, &mk(f, ho, hb)).unwrap(), over);
+    let z = "0".repeat(64);
+    for (tv, w) in [
+        (mk(f, ho, &z), "base"),
+        (mk(f, &z, hb), "override"),
+        (mk("x", ho, hb), "not found"),
+    ] {
+        let msg = resolve(&tgt, &drf, &drf, &tv).unwrap_err().to_string();
+        assert!(msg.contains(w), "{msg}");
+    }
+}
+
+#[test]
+fn read_d2t_checks() {
+    use crate::dflash_ple::read_d2t;
+    use tessera_checkpoint::{Error, Offer, Slice};
+    struct E;
+    impl Offer for E {
+        fn slices(&self) -> Vec<Slice> {
+            Vec::new()
+        }
+        fn floats(&self, _: &str) -> Result<Vec<f32>, Error> {
+            unreachable!()
+        }
+        fn float_rows(&self, _: &str, _: (usize, usize)) -> Result<Vec<f32>, Error> {
+            unreachable!()
+        }
+        fn packed(&self, _: &str) -> Result<Vec<u8>, Error> {
+            unreachable!()
+        }
+    }
+    let d = tessera_testkit::Scratch::new("d2t");
+    let put = |dt: &str, raw: &[u8]| {
+        let s = format!(
+            r#"{{"d2t":{{"dtype":"{dt}","shape":[3],"data_offsets":[0,{}]}}}}"#,
+            raw.len()
+        );
+        let mut h = s.into_bytes();
+        h.resize(h.len().next_multiple_of(8), b' ');
+        std::fs::write(
+            d.join("d2t.safetensors"),
+            [(h.len() as u64).to_le_bytes().as_slice(), &h, raw].concat(),
+        )
+        .unwrap();
+    };
+    let b = |xs: &[u32]| xs.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+    let i = |xs: &[i32]| xs.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+    let l = |xs: &[i64]| xs.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+    for (dt, raw, ok) in [
+        ("U32", b(&[2, 9, 15]), Some(vec![2, 9, 15])),
+        ("I32", i(&[1, 4, 8]), Some(vec![1, 4, 8])),
+        ("I32", i(&[1, -1, 8]), None),
+        ("I64", l(&[0, 7, 14]), Some(vec![0, 7, 14])),
+    ] {
+        put(dt, &raw);
+        assert_eq!(read_d2t(&d, &E, 3, 16).ok(), ok);
+    }
+    put("U32", &b(&[2, 9, 15]));
+    assert!(read_d2t(&d, &E, 3, 15).is_err() && read_d2t(&d, &E, 4, 16).is_err());
+}
+
+#[test]
+fn overlay_d2t_head() {
+    use crate::dflash::Overlay;
+    use tessera_checkpoint::{Error, Offer, Slice, Stored};
+    struct Mem(Vec<(Slice, Vec<u8>)>);
+    impl Mem {
+        fn get(&self, n: &str) -> &(Slice, Vec<u8>) {
+            self.0.iter().find(|(s, _)| s.name == n).unwrap()
+        }
+    }
+    impl Offer for Mem {
+        fn slices(&self) -> Vec<Slice> {
+            self.0.iter().map(|(s, _)| s.clone()).collect()
+        }
+        fn floats(&self, n: &str) -> Result<Vec<f32>, Error> {
+            Ok(self.get(n).1.iter().map(|&b| b as f32).collect())
+        }
+        fn float_rows(&self, _: &str, _: (usize, usize)) -> Result<Vec<f32>, Error> {
+            unreachable!()
+        }
+        fn packed(&self, n: &str) -> Result<Vec<u8>, Error> {
+            Ok(self.get(n).1.clone())
+        }
+        fn packed_axis(&self, n: &str, ax: u32, (s, c): (usize, usize)) -> Result<Vec<u8>, Error> {
+            let (sl, b) = self.get(n);
+            assert_eq!(ax, 1);
+            let cols = sl.shape[1];
+            Ok((0..sl.shape[0])
+                .flat_map(|r| b[r * cols + s..r * cols + s + c].iter().copied())
+                .collect())
+        }
+    }
+    let mk = |n: &str, r: usize, c: usize, k: u8| {
+        let sl = Slice {
+            name: n.into(),
+            shape: vec![r, c],
+            stored: Stored::BF16,
+        };
+        (sl, (0..r * c).map(|i| k + i as u8).collect())
+    };
+    let (h, e) = ("lm_head.weight", "embed_tokens.weight");
+    let tgt = Mem(vec![mk(e, 6, 4, 100), mk(h, 6, 4, 0)]);
+    let drf = Mem(vec![mk("norm.weight", 1, 4, 50)]);
+    let ov = Overlay::with_d2t(&drf, &tgt, Some(&[5, 1, 3]));
+    let sh = |n: &str| ov.slices().into_iter().find(|s| s.name == n).unwrap().shape;
+    assert_eq!((sh(h), sh(e)), (vec![3, 4], vec![6, 4]));
+    assert_eq!(
+        ov.floats(h).unwrap(),
+        [20., 21., 22., 23., 4., 5., 6., 7., 12., 13., 14., 15.]
+    );
+    assert_eq!(
+        ov.float_rows(h, (1, 2)).unwrap(),
+        [4., 5., 6., 7., 12., 13., 14., 15.]
+    );
+    assert_eq!(
+        ov.packed(h).unwrap(),
+        [20, 21, 22, 23, 4, 5, 6, 7, 12, 13, 14, 15]
+    );
+    assert_eq!(
+        ov.packed_rows(h, (0, 2)).unwrap(),
+        [20, 21, 22, 23, 4, 5, 6, 7]
+    );
+    assert_eq!(
+        ov.packed_axis(h, 1, (1, 2)).unwrap(),
+        [21, 22, 5, 6, 13, 14]
+    );
+    assert_eq!(
+        ov.packed_axes(h, (1, 2), (1, 2, 2)).unwrap(),
+        [6, 7, 14, 15]
+    );
+    assert!(ov.raw_span(h).unwrap().is_none());
+    let own = Mem(vec![mk(h, 3, 4, 90)]);
+    assert_eq!(
+        Overlay::with_d2t(&own, &tgt, Some(&[5, 1, 3]))
+            .packed(h)
+            .unwrap()[0],
+        90
+    );
+}

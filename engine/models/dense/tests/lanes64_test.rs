@@ -128,14 +128,19 @@ fn wide_stops() {
         for (kind, g, rows) in graphs {
             for r in rows {
                 let at = sizes(&g, r);
-                if lower(&g, 0, &at, &narrow).is_err() {
+                // Lower on `narrow` only when needed: it is slow.
+                let Ok(plan) = lower(&g, 0, &at, &device) else {
+                    assert!(lower(&g, 0, &at, &narrow).is_err(), "{name} {kind} {r}");
                     continue;
-                }
-                let plan = lower(&g, 0, &at, &device).unwrap();
+                };
+                let mut found = Vec::new();
                 for step in &plan.steps {
                     if let Some(term) = step.kernel.name().strip_prefix("stop:") {
-                        stops.insert(format!("{name} {kind} {term}"));
+                        found.push(format!("{name} {kind} {term}"));
                     }
+                }
+                if !found.is_empty() && lower(&g, 0, &at, &narrow).is_ok() {
+                    stops.extend(found);
                 }
             }
         }

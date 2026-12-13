@@ -38,6 +38,8 @@ tessera_device::device_module!(
 tessera_registry::knob_table! {
     kernel "cuda_resid_gate_small" as ResidGateSmallTune;
     max_rows = MAX_ROWS, knob 1..=64;
+    fast_math = 1, knob 0..=1;
+    wide_cache = 1, knob 0..=1;
 }
 
 /// Matched fused RMSNorm and residual gate chain.
@@ -290,9 +292,7 @@ fn plain_bf16(form: &dyn Stored) -> Option<bool> {
     shape = Shape::grid((self.rows, 1), THREADS),
     load = rgn_load,
     load_key = load_key((
-        self.rows,
-        self.width,
-        self.flags,
+        (self.rows, self.width, self.flags, self.fast_math, self.wide_cache),
         self.eps.map(f32::to_bits),
         self.forms.map(|f| f.name()),
     )),
@@ -304,6 +304,8 @@ struct CudaResidGateSmall {
     flags: u32,
     eps: [f32; 3],
     forms: [&'static dyn Stored; 9],
+    fast_math: bool,
+    wide_cache: bool,
 }
 
 pub(crate) fn flags_has(flags: u32, bit: u32) -> bool {
@@ -525,7 +527,26 @@ fn rgn_source(k: &CudaResidGateSmall) -> Source {
             _ => "cuda_rgn_small_t1_gen_mix",
         }
     };
-    rgn_small_source_with(entry, Vec::new())
+    let wide_mode = match k.flags & 0xFF {
+        0xFF => 1,
+        0xF8 => 2,
+        0x7F => 3,
+        0x78 => 4,
+        0xFC => 5,
+        _ => 0,
+    };
+    let io_mode = k.io_mode();
+    let wide_t2 = k.wide_cache
+        && k.width > BLOCK_ELEMS
+        && k.width <= 2 * BLOCK_ELEMS
+        && (io_mode != 2 || wide_mode != 0);
+    let defs = [
+        ("RGN_FAST_MATH", usize::from(k.fast_math)),
+        ("RGN_WIDE_T2", usize::from(wide_t2)),
+        ("RGN_WIDE_IO", usize::from(io_mode)),
+        ("RGN_WIDE_MODE", wide_mode),
+    ];
+    rgn_small_source_with(entry, defs)
 }
 
 fn rgn_launches(k: &CudaResidGateSmall, step: &Step) -> Vec<Launch> {
@@ -590,8 +611,8 @@ pub(crate) fn match_rgn(tree: &Tree, at: T) -> Option<(usize, usize, usize, Chai
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (len, rows, width, c) = match_rgn(tree, at)?;
-    let max = ResidGateSmallTune::at(&tree.knobs, crate::plan_target(tree, rows)).max_rows();
-    check_bounds(rows, width, max).then_some(())?;
+    let tune = ResidGateSmallTune::at(&tree.knobs, crate::plan_target(tree, rows));
+    check_bounds(rows, width, tune.max_rows()).then_some(())?;
     let (forms, reads) = (chain_forms(tree, at, &c), chain_reads(&c));
     let flags = pack_flags(&c, forms)?;
     let kernel = CudaResidGateSmall {
@@ -600,6 +621,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         flags,
         eps: [c.eps_inner, c.eps_post, c.eps_next],
         forms,
+        fast_math: tune.fast_math() != 0,
+        wide_cache: tune.wide_cache() != 0,
     };
     let mut draft = Draft::new(kernel, reads, len);
     if let Some(x) = c.save_x {

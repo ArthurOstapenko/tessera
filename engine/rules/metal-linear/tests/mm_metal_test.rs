@@ -2,21 +2,19 @@
 
 mod common;
 
-use tessera_linear as _;
-use tessera_metal_linear as _;
-
 use common::*;
 use tessera_graph::DimName::{Hidden, Rows, Vocab};
 use tessera_graph::{Act, DType, Dim, Graph, PathSeg, Port, Role, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::named;
 use tessera_lower::{Device, Limits, Pins, Platform, Shape, lower};
+use tessera_metal_linear as _;
 use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Linear, Model, Vector, Weights};
 
-/// Step-entry matmul with optional epilogue mode 0..=5.
-fn vocab(max_rows: u64, k: u64, n: u64, epi: u8) -> Graph {
+/// Step-entry matmul with optional epilogue mode 0..=5 and scaled inputs.
+fn vocab_in(max_rows: u64, k: u64, n: u64, epi: u8, act_in: bool) -> Graph {
     let model = Model::new(vec![
         Dim::bounded(Rows, max_rows),
         Dim::fixed(Hidden, k),
@@ -28,12 +26,14 @@ fn vocab(max_rows: u64, k: u64, n: u64, epi: u8) -> Graph {
     };
     let (x, r) = if epi == 4 {
         let [x, r] = model.entry(EntryKind::Step, [port(Hidden), port(Vocab)]);
-        (x, Some(r))
+        if act_in {
+            (x.scale(1.0), Some(r.scale(1.0)))
+        } else {
+            (x, Some(r))
+        }
     } else {
-        (
-            model.entry(EntryKind::Step, [port(Hidden)])[0].clone(),
-            None,
-        )
+        let x = model.entry(EntryKind::Step, [port(Hidden)])[0].clone();
+        (if act_in { x.scale(1.0) } else { x }, None)
     };
     let mut pw = vec![PathSeg::Field("w".into())];
     let w = Linear::declare(&model, &mut pw, &[Hidden.into(), Vocab.into()]);
@@ -50,6 +50,10 @@ fn vocab(max_rows: u64, k: u64, n: u64, epi: u8) -> Graph {
         _ => out,
     };
     model.finish([(Role::Logits, &out)])
+}
+
+fn vocab(max_rows: u64, k: u64, n: u64, epi: u8) -> Graph {
+    vocab_in(max_rows, k, n, epi, false)
 }
 
 /// Weights pinned to the form named `name`.
@@ -111,6 +115,22 @@ fn mm_metal_matches() {
         );
         got
     };
+    let has_tx = Device::guess(&settings).platform.limits.tensor_ops;
+    let check_tx =
+        |g: &Graph, m: usize, fname: &str, w_t: &[Tensor], x_t: &[Tensor], got: &Tensor| {
+            let d_tx = Device::guess(&settings)
+                .pinned(pins(fname))
+                .with_compute(tessera_lower::Compute::Bf16);
+            let p_tx = lower(g, 0, &[(Rows, m as u64)], &d_tx).unwrap();
+            let entries: Vec<_> = p_tx
+                .steps
+                .iter()
+                .map(|s| s.kernel.source().entry().to_string())
+                .collect();
+            let tx = run_floats(p_tx, &settings, w_t, x_t);
+            assert!(max_abs_diff(tx.floats().unwrap(), got.floats().unwrap()) < 5e-2);
+            entries
+        };
     for &(m, n, k) in &shapes {
         let g = vocab(m as u64, k as u64, n as u64, 0);
         let (x_t, w_t) = (
@@ -124,24 +144,60 @@ fn mm_metal_matches() {
             }
             let got = check(&g, m, pins(fname), &w_t, &x_t);
             assert!(max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap()) < tol);
-            if Device::guess(&settings).platform.limits.tensor_ops
-                && fname != "bf16"
-                && m >= 17
-                && k.is_multiple_of(32)
-            {
-                let d_tx = Device::guess(&settings)
-                    .pinned(pins(fname))
-                    .with_compute(tessera_lower::Compute::Bf16);
-                let p_tx = lower(&g, 0, &[(Rows, m as u64)], &d_tx).unwrap();
-                let pref = if m >= 64 && n >= 128 {
+            if has_tx && fname != "bf16" && m >= 9 && k.is_multiple_of(32) {
+                let entries = check_tx(&g, m, fname, &w_t, &x_t, &got);
+                let pref = if m <= 16 {
+                    "mm_tx16_"
+                } else if m >= 64 && n >= 128 {
                     "mm_tx64_"
                 } else {
                     "mm_tx32_"
                 };
-                assert!(p_tx.steps[0].kernel.source().entry().starts_with(pref));
-                let tx = run_floats(p_tx, &settings, &w_t, &x_t);
-                assert!(max_abs_diff(tx.floats().unwrap(), got.floats().unwrap()) < 5e-2);
+                assert!(
+                    entries[0].starts_with(pref),
+                    "{fname} {m}x{n}x{k}: {}",
+                    entries[0]
+                );
             }
+        }
+    }
+    if has_tx {
+        for (m, n, k, want) in [
+            (12usize, 131usize, 2048usize, "mm_tx16_mxfp8"),
+            (24, 128, 2048, "mm_tx32_mxfp8"),
+        ] {
+            let g = vocab(m as u64, k as u64, n as u64, 0);
+            let (x_t, w_t) = (
+                [fill(vec![m, k], &mut draws)],
+                [fill(vec![n, k], &mut draws)],
+            );
+            let got = check(&g, m, pins("mxfp8"), &w_t, &x_t);
+            assert_eq!(
+                check_tx(&g, m, "mxfp8", &w_t, &x_t, &got),
+                [want, "bm_reduce"]
+            );
+        }
+        for (fname, m, n, k, want_tmm) in [
+            ("mxfp8", 2048usize, 512usize, 1024usize, "tmm_bf16_64x128"),
+            ("fp8", 2048, 512, 1024, "tmm_bf16_64x128"),
+            ("mxfp8", 2065, 576, 2048, "tmm_bf16_64x128"),
+            ("mxfp8", 2065, 64, 1024, "tmm_bf16_32x64"),
+        ] {
+            let g = vocab(m as u64, k as u64, n as u64, 0);
+            let (x_t, w_t) = (
+                [fill(vec![m, k], &mut draws)],
+                [fill(vec![n, k], &mut draws)],
+            );
+            let got = check(&g, m, pins(fname), &w_t, &x_t);
+            let entries = check_tx(&g, m, fname, &w_t, &x_t, &got);
+            assert_eq!(
+                entries,
+                [
+                    "tmm_cast_bf16".into(),
+                    format!("mm_dequant_{fname}_bf16"),
+                    want_tmm.into(),
+                ]
+            );
         }
     }
     let w_pin = |f: &str| Pins::default().pin("w", named(f).unwrap());
@@ -162,6 +218,36 @@ fn mm_metal_matches() {
             }
             check(&g, m, p.clone(), &ws, &xs);
         }
+    }
+    let f16 = named("f16").unwrap();
+    let p_x = w_pin("f16").activations(f16);
+    let p_xy = p_x.clone().outputs(f16);
+    for (epi, m, n, k, act, p_io, want_e) in [
+        (0u8, 71usize, 73usize, 64usize, true, &p_xy, "mm64_f16_xy16"),
+        (1, 64, 64, 37, true, &p_xy, "mm64_f16_xy16_tail"),
+        (4, 64, 64, 64, true, &p_xy, "mm64_f16_xy16"),
+        (5, 64, 64, 64, true, &p_xy, "mm64_f16_xy16"),
+        (0, 64, 64, 64, true, &p_x, "mm64_f16_x16"),
+        (0, 64, 64, 64, false, &p_xy, "mm64_f16_y16"),
+    ] {
+        let g = vocab_in(m as u64, k as u64, n as u64, epi, act);
+        let mut xs = vec![fill(vec![m, k], &mut draws)];
+        if epi == 4 {
+            xs.push(fill(vec![m, n], &mut draws));
+        }
+        let mut ws = vec![fill(vec![n, k], &mut draws)];
+        if epi == 1 {
+            ws.push(fill(vec![n], &mut draws));
+        }
+        let want = run(&g, &ws, 0, &xs).unwrap();
+        let dev = Device::guess(&settings)
+            .favoring("mm_metal")
+            .pinned(p_io.clone());
+        let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
+        let mm = plan.steps.iter().find(|s| s.rule == "mm_metal").unwrap();
+        assert_eq!(mm.kernel.source().entry(), want_e);
+        let got = run_floats(plan, &settings, &ws, &xs);
+        assert!(max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap()) < 5e-2);
     }
 }
 
@@ -217,16 +303,26 @@ fn small_tile_select() {
         "tiled_metal"
     );
     // Metal 4 tensor_ops selection under Compute::Bf16, fallback under Exact.
-    let mut tx_p = m4_pro(false);
-    (tx_p.limits.msl_bfloat, tx_p.limits.tensor_ops) = (true, true);
-    let g2 = vocab(256, 2048, 2048, 0);
-    for (m, want) in [(24u64, "mm_tx32_mxfp8"), (256, "mm_tx64_mxfp8")] {
+    let mut tx_p = common::m5_max();
+    tx_p.limits.msl_bfloat = true;
+    let g2 = vocab(2048, 2048, 2048, 0);
+    for (m, want) in [
+        (12u64, "mm_tx16_mxfp8"),
+        (24, "mm_tx32_mxfp8"),
+        (256, "mm_tx64_mxfp8"),
+        (2048, "tmm_cast_bf16"),
+    ] {
         let d = Device::guess(&host())
             .on(tx_p.clone())
             .pinned(pins("mxfp8"))
             .with_compute(tessera_lower::Compute::Bf16);
-        let s = &lower(&g2, 0, &[(Rows, m)], &d).unwrap().steps[0];
-        assert!(s.kernel.source().entry() == want && s.kernel.needs().tensor_ops);
+        let p = lower(&g2, 0, &[(Rows, m)], &d).unwrap();
+        assert_eq!(p.steps[0].kernel.source().entry(), want, "m={m}");
+        assert!(p.steps[0].kernel.needs().tensor_ops, "m={m}");
+        if m == 2048 {
+            assert_eq!(p.steps[1].kernel.source().entry(), "mm_dequant_mxfp8_bf16");
+            assert_eq!(p.steps[2].kernel.source().entry(), "tmm_bf16_64x128");
+        }
     }
     let d_ex = Device::guess(&host()).on(tx_p).pinned(pins("mxfp8"));
     assert_eq!(

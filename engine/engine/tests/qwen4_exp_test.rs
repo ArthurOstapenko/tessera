@@ -482,6 +482,7 @@ fn host_embed_parity() {
             token_map: None,
             row_dim: Some(hidden),
             cache_rows: Some(64),
+            trellis: None,
         };
         let mut e_dev = open_target(&dev_step, &w_dev, 16, &host_settings());
         let (ple_path, ple_cfg) = if with_ple {
@@ -593,5 +594,65 @@ fn qsa_fill_blocks() {
             collect_ids(&batch_events(&mut b, &prompt, 6))
         };
         assert_eq!(decode(4), decode(24));
+    }
+}
+
+#[test]
+fn image_chat_parity() {
+    use tessera_engine::{Request, VisualPrompt, VisualSpan};
+
+    let mut c = Config::tiny();
+    c.multimodal = true;
+    c.stack.max_context = 48;
+    let graph = stepper::<Moe>(&c);
+    let w = weights(&graph, &mut Noise(3));
+    let open = || {
+        let mut e = open_target(&graph, &w, 48, &host_settings());
+        e.set_ple(PleStore::open(ple_table().1).unwrap());
+        e
+    };
+    let width = c.stack.hidden as usize;
+    let mut prompt = vec![1, 3, 2, 2, 2, 2, 7, 4, 5, 6];
+    let image = VisualPrompt {
+        embeddings: (0..4 * width).map(|i| i as f32 * 0.0001).collect(),
+        hidden: width,
+        spans: vec![VisualSpan {
+            pos: 2,
+            len: 4,
+            embed_off: 0,
+            grid_h: 2,
+            grid_w: 2,
+            row_stride: 2,
+        }],
+    };
+    let answer = |batch: &mut Batch<'_>, request: Request| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        batch.submit(request, Box::new(move |e| tx.send(e).is_ok()));
+        while batch.step().unwrap() {}
+        rx.try_iter().collect::<Vec<_>>()
+    };
+    let (mut warm, mut cold) = (open(), open());
+    let (mut warm, mut cold) = (
+        Batch::new(&mut warm, Box::new(Fair)),
+        Batch::new(&mut cold, Box::new(Fair)),
+    );
+    warm.reuse();
+    warm.budget(2);
+    cold.budget(2);
+    for turn in 0..3 {
+        let request = || Request {
+            visual: Some(image.clone()),
+            ..req(&prompt, 3)
+        };
+        let reused = answer(&mut warm, request());
+        let fresh = answer(&mut cold, request());
+        let got = collect_ids(&reused);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got, collect_ids(&fresh));
+        if turn > 0 {
+            assert!(reused.iter().any(|e| matches!(e, Event::Kept(n) if *n > 6)));
+        }
+        prompt.extend(got);
+        prompt.extend([9, 10]);
     }
 }

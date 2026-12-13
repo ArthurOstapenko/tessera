@@ -10,8 +10,11 @@ using namespace tessera;
 #ifndef DDEC_GROUPS
 #define DDEC_GROUPS 8
 #endif
+#ifndef DDEC_V4_WARPS
+#define DDEC_V4_WARPS 8
+#endif
 #ifndef DDEC_V4_THREADS
-#define DDEC_V4_THREADS 256
+#define DDEC_V4_THREADS (DDEC_V4_WARPS * 32)
 #endif
 #ifndef DDEC_V4_GROUPS
 #define DDEC_V4_GROUPS 3
@@ -19,7 +22,9 @@ using namespace tessera;
 
 #if defined(TESSERA_CUDA)
 
-static_assert(DDEC_THREADS == 64 && DDEC_V4_THREADS == 256, "DDEC thread count");
+static_assert(DDEC_THREADS == 64 && DDEC_V4_THREADS == DDEC_V4_WARPS * 32 &&
+                  (DDEC_V4_WARPS == 2 || DDEC_V4_WARPS == 4 || DDEC_V4_WARPS == 8),
+              "DDEC thread count");
 
 namespace {
 
@@ -80,6 +85,9 @@ template <> struct DdecVec<false> {
         s.x = fmaf(k, c.x, s.x); s.y = fmaf(k, c.y, s.y);
         o.x = fmaf(s.x, q, o.x); o.y = fmaf(s.y, q, o.y);
     }
+    static TESSERA_FN void upd_only(T& s, float k, T c) {
+        s.x = fmaf(k, c.x, s.x); s.y = fmaf(k, c.y, s.y);
+    }
     static TESSERA_FN T sub_sc(T v, T a, float b) {
         return make_float2((v.x - a.x) * b, (v.y - a.y) * b);
     }
@@ -91,7 +99,7 @@ template <> struct DdecVec<false> {
 
 template <> struct DdecVec<true> {
     using T = float4;
-    static constexpr u32 WARPS = 8u, I_PER = 4u, TILE_SH = 5u, ELEM_SH = 2u;
+    static constexpr u32 WARPS = DDEC_V4_WARPS, I_PER = 32u / DDEC_V4_WARPS, TILE_SH = 5u, ELEM_SH = 2u;
     static TESSERA_FN T zero() { return make_float4(0.0f, 0.0f, 0.0f, 0.0f); }
     static TESSERA_FN T ld_io(const float* p, u64 i, bool bf) {
         if (!bf) return *reinterpret_cast<const float4*>(p + i);
@@ -116,6 +124,10 @@ template <> struct DdecVec<true> {
         s.z = fmaf(k, c.z, s.z); s.w = fmaf(k, c.w, s.w);
         o.x = fmaf(s.x, q, o.x); o.y = fmaf(s.y, q, o.y);
         o.z = fmaf(s.z, q, o.z); o.w = fmaf(s.w, q, o.w);
+    }
+    static TESSERA_FN void upd_only(T& s, float k, T c) {
+        s.x = fmaf(k, c.x, s.x); s.y = fmaf(k, c.y, s.y);
+        s.z = fmaf(k, c.z, s.z); s.w = fmaf(k, c.w, s.w);
     }
     static TESSERA_FN T sub_sc(T v, T a, float b) {
         return make_float4((v.x - a.x) * b, (v.y - a.y) * b, (v.z - a.z) * b, (v.w - a.w) * b);
@@ -151,21 +163,42 @@ TESSERA_FN bool ddec_find_slot(
     return true;
 }
 
-template <bool WIDE> struct alignas(16) DdecSmem {
+template <bool WIDE, bool COMMIT = false, bool VEC_DECAY = false> struct alignas(16) DdecSmem {
+    using V = DdecVec<WIDE>;
+    typename V::T red_a[V::WARPS][8], red_o[V::WARPS][8];
+    float k[128], q[128], g[128];
+};
+template <bool WIDE> struct alignas(16) DdecSmem<WIDE, false, false> {
     using V = DdecVec<WIDE>;
     typename V::T red_a[V::WARPS][8], red_o[V::WARPS][8];
     float k[128], q[128];
 };
+template <bool WIDE> struct alignas(16) DdecSmem<WIDE, true, false> {
+    typename DdecVec<WIDE>::T red_a[DdecVec<WIDE>::WARPS][8];
+    float k[128];
+};
+template <bool WIDE> struct alignas(16) DdecSmem<WIDE, true, true> {
+    typename DdecVec<WIDE>::T red_a[DdecVec<WIDE>::WARPS][8];
+    float k[128], g[128];
+};
+static_assert(sizeof(DdecSmem<false>) == 1280u &&
+                  sizeof(DdecSmem<true>) == 1024u + 256u * DDEC_V4_WARPS &&
+                  sizeof(DdecSmem<false, true>) == 640u &&
+                  sizeof(DdecSmem<true, true>) == 512u + 128u * DDEC_V4_WARPS &&
+                  sizeof(DdecSmem<false, false, true>) == 1792u &&
+                  sizeof(DdecSmem<true, false, true>) == 1536u + 256u * DDEC_V4_WARPS &&
+                  sizeof(DdecSmem<false, true, true>) == 1152u &&
+                  sizeof(DdecSmem<true, true, true>) == 1024u + 128u * DDEC_V4_WARPS,
+              "DdecSmem");
 
-static_assert(sizeof(DdecSmem<false>) == 1280u && sizeof(DdecSmem<true>) == 3072u, "DdecSmem");
-
-template <bool WIDE, bool HAS_BF16>
+template <bool WIDE, bool HAS_BF16, bool COMMIT = false, bool VEC_DECAY = false>
 TESSERA_FN void ddec_run(
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
     const float* __restrict__ decay, const float* __restrict__ rate,
     const u32* __restrict__ slots, const u32* __restrict__ positions,
     const float* state, float* __restrict__ out, float* keep,
     float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store_flags) {
+    TESSERA_PDL();
     using V = DdecVec<WIDE>;
     using T = typename V::T;
     constexpr u32 DK = 128u, I_PER = V::I_PER;
@@ -181,14 +214,15 @@ TESSERA_FN void ddec_run(
     if (!ddec_find_slot(slots, positions, rows, seqs, slot_rank, lane, s, row_mask, pos_lane))
         return;
 
-    __shared__ DdecSmem<WIDE> sm;
+    __shared__ DdecSmem<WIDE, COMMIT, VEC_DECAY> sm;
     const bool bf_q = HAS_BF16 && ((store_flags & (1u << 8u)) != 0u);
     const bool bf_k = HAS_BF16 && ((store_flags & (1u << 9u)) != 0u);
     const bool bf_v = HAS_BF16 && ((store_flags & (1u << 10u)) != 0u);
     const bool bf_d = HAS_BF16 && ((store_flags & (1u << 11u)) != 0u);
     const bool bf_r = HAS_BF16 && ((store_flags & (1u << 12u)) != 0u);
     const bool bf_o = HAS_BF16 && ((store_flags & (1u << 13u)) != 0u);
-    u32 store = store_flags & 1u;
+    if constexpr (COMMIT) { (void)q; (void)out; (void)scale; (void)bf_q; (void)bf_o; }
+    u32 store = COMMIT ? 1u : (store_flags & 1u);
 
     u32 j_sub = lane & 7u, i_sub = lane >> 3u, i_part = (sg << 2u) | i_sub;
     u32 i_base = i_part * I_PER, j_col = (j_tile << V::TILE_SH) + (j_sub << V::ELEM_SH);
@@ -219,38 +253,63 @@ TESSERA_FN void ddec_run(
         }
         u64 vo = (u64(r) * u64(heads) + u64(h)) * u64(width) + u64(j_col);
         if (!seen || pos != prev) {
+            if constexpr (COMMIT) if (seen) __syncthreads();
             u64 qk_row = (u64(r) * u64(kv_heads) + u64(kh)) * u64(DK);
-            if constexpr (WIDE) {
-                if (tid < DK) sm.k[tid] = ddec_ld1(k, qk_row + u64(tid), bf_k);
-                else sm.q[tid - DK] = ddec_ld1(q, qk_row + u64(tid - DK), bf_q) * scale;
+            u64 d_row = (u64(r) * u64(heads) + u64(h)) * u64(DK);
+            if constexpr (V::WARPS == 8u) {
+                if (tid < DK) {
+                    sm.k[tid] = ddec_ld1(k, qk_row + u64(tid), bf_k);
+                    if constexpr (VEC_DECAY) sm.g[tid] = expf(ddec_ld1(decay, d_row + u64(tid), bf_d));
+                } else if constexpr (!COMMIT) {
+                    sm.q[tid - DK] = ddec_ld1(q, qk_row + u64(tid - DK), bf_q) * scale;
+                }
+            } else if constexpr (V::WARPS == 4u) {
+                sm.k[tid] = ddec_ld1(k, qk_row + u64(tid), bf_k);
+                if constexpr (VEC_DECAY) sm.g[tid] = expf(ddec_ld1(decay, d_row + u64(tid), bf_d));
+                if constexpr (!COMMIT) sm.q[tid] = ddec_ld1(q, qk_row + u64(tid), bf_q) * scale;
             } else {
                 u64 qk_base = qk_row + u64(tid << 1u);
                 *reinterpret_cast<float2*>(&sm.k[tid << 1u]) = ddec_ld2(k, qk_base, bf_k);
-                float2 q2 = ddec_ld2(q, qk_base, bf_q);
-                *reinterpret_cast<float2*>(&sm.q[tid << 1u]) = make_float2(q2.x * scale, q2.y * scale);
+                if constexpr (VEC_DECAY) {
+                    float2 d2 = ddec_ld2(decay, d_row + u64(tid << 1u), bf_d);
+                    *reinterpret_cast<float2*>(&sm.g[tid << 1u]) = make_float2(expf(d2.x), expf(d2.y));
+                }
+                if constexpr (!COMMIT) {
+                    float2 q2 = ddec_ld2(q, qk_base, bf_q);
+                    *reinterpret_cast<float2*>(&sm.q[tid << 1u]) = make_float2(q2.x * scale, q2.y * scale);
+                }
             }
             __syncthreads();
             u64 idx = u64(r) * u64(heads) + u64(h);
-            float fade = expf(ddec_ld1(decay, idx, bf_d)), beta = ddec_ld1(rate, idx, bf_r);
-
+            float fade = 0.0f;
+            if constexpr (!VEC_DECAY) fade = expf(ddec_ld1(decay, idx, bf_d));
+            float beta = ddec_ld1(rate, idx, bf_r);
             T acc = V::zero();
 #pragma unroll
-            for (u32 u = 0u; u < I_PER; u++) V::scale_acc(st[u], fade, sm.k[i_base + u], acc);
+            for (u32 u = 0u; u < I_PER; u++) {
+                float g_u = fade;
+                if constexpr (VEC_DECAY) g_u = sm.g[i_base + u];
+                V::scale_acc(st[u], g_u, sm.k[i_base + u], acc);
+            }
             V::wred(acc);
             if (i_sub == 0u) sm.red_a[sg][j_sub] = acc;
             __syncthreads();
-
-            T c = V::sub_sc(V::ld_io(v, vo, bf_v), V::sum_w(sm.red_a, j_sub), beta), o = V::zero();
+            T c = V::sub_sc(V::ld_io(v, vo, bf_v), V::sum_w(sm.red_a, j_sub), beta);
+            if constexpr (COMMIT) {
 #pragma unroll
-            for (u32 u = 0u; u < I_PER; u++) V::upd_acc(st[u], sm.k[i_base + u], sm.q[i_base + u], c, o);
-            V::wred(o);
-            if (i_sub == 0u) sm.red_o[sg][j_sub] = o;
-            __syncthreads();
-
-            if (i_part == 0u) last = V::sum_w(sm.red_o, j_sub);
+                for (u32 u = 0u; u < I_PER; u++) V::upd_only(st[u], sm.k[i_base + u], c);
+            } else {
+                T o = V::zero();
+#pragma unroll
+                for (u32 u = 0u; u < I_PER; u++) V::upd_acc(st[u], sm.k[i_base + u], sm.q[i_base + u], c, o);
+                V::wred(o);
+                if (i_sub == 0u) sm.red_o[sg][j_sub] = o;
+                __syncthreads();
+                if (i_part == 0u) last = V::sum_w(sm.red_o, j_sub);
+            }
             prev = pos; seen = true;
         }
-        if (i_part == 0u) V::st_io(out, vo, last, bf_o);
+        if constexpr (!COMMIT) if (i_part == 0u) V::st_io(out, vo, last, bf_o);
     }
 
     if (store) {
@@ -261,21 +320,27 @@ TESSERA_FN void ddec_run(
 
 }  // namespace
 
-#define DDEC_ENTRY(NAME, THREADS, GROUPS, WIDE, HAS_BF16)                                       \
+#define DDEC_ENTRY(NAME, THREADS, GROUPS, WIDE, HAS_BF16, COMMIT, VD)                           \
 extern "C" __global__ __launch_bounds__(THREADS, GROUPS) void NAME(                             \
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,      \
     const float* __restrict__ decay, const float* __restrict__ rate,                            \
     const u32* __restrict__ slots, const u32* __restrict__ positions,                           \
     const float* state, float* __restrict__ out, float* keep,                                   \
     float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store_flags) {     \
-    ddec_run<WIDE, HAS_BF16>(                                                                   \
+    ddec_run<WIDE, HAS_BF16, COMMIT, VD>(                                                       \
         q, k, v, decay, rate, slots, positions, state, out, keep,                               \
         scale, seqs, heads, kv_heads, width, rows, store_flags);                                \
 }
 
-DDEC_ENTRY(cuda_delta_dec128_fast, DDEC_THREADS, DDEC_GROUPS, false, false)
-DDEC_ENTRY(cuda_delta_dec128_fast_bf16, DDEC_THREADS, DDEC_GROUPS, false, true)
-DDEC_ENTRY(cuda_delta_dec128_v4, DDEC_V4_THREADS, DDEC_V4_GROUPS, true, false)
-DDEC_ENTRY(cuda_delta_dec128_v4_bf16, DDEC_V4_THREADS, DDEC_V4_GROUPS, true, true)
+#define DDEC_PAIR(B, T, G, W, C, VD) \
+    DDEC_ENTRY(B, T, G, W, false, C, VD) DDEC_ENTRY(B##_bf16, T, G, W, true, C, VD)
+DDEC_PAIR(cuda_delta_dec128_fast, DDEC_THREADS, DDEC_GROUPS, false, false, false)
+DDEC_PAIR(cuda_delta_dec128_v4, DDEC_V4_THREADS, DDEC_V4_GROUPS, true, false, false)
+DDEC_PAIR(cuda_delta_dec128_fast_commit, DDEC_THREADS, DDEC_GROUPS, false, true, false)
+DDEC_PAIR(cuda_delta_dec128_v4_commit, DDEC_V4_THREADS, DDEC_V4_GROUPS, true, true, false)
+DDEC_PAIR(cuda_delta_dec128_fast_vd, DDEC_THREADS, DDEC_GROUPS, false, false, true)
+DDEC_PAIR(cuda_delta_dec128_v4_vd, DDEC_V4_THREADS, DDEC_V4_GROUPS, true, false, true)
+DDEC_PAIR(cuda_delta_dec128_fast_vd_commit, DDEC_THREADS, DDEC_GROUPS, false, true, true)
+DDEC_PAIR(cuda_delta_dec128_v4_vd_commit, DDEC_V4_THREADS, DDEC_V4_GROUPS, true, true, true)
 
 #endif  // defined(TESSERA_CUDA)

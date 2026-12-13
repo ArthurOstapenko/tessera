@@ -167,9 +167,20 @@ pub struct WeightsOverride {
     #[serde(default)]
     pub hf: Option<String>,
     #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
     pub extra: BTreeMap<String, String>,
     #[serde(default)]
     pub width: Option<u32>,
+}
+
+/// Optional `[draft]` fields overridden by a profile.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileDraft {
+    /// Partial `[draft.lower]` override merged onto base `[draft.lower]`.
+    #[serde(default)]
+    pub lower: Option<toml::Table>,
 }
 
 /// One named override block under `[profile.<name>]`.
@@ -197,6 +208,9 @@ pub struct Profile {
     /// Partial `[lower]` override merged onto base `[lower]`.
     #[serde(default)]
     pub lower: Option<toml::Table>,
+    /// Partial `[draft]` override merged onto base `[draft]`.
+    #[serde(default)]
+    pub draft: Option<ProfileDraft>,
     /// `[serve]` overrides merged key-wise onto base `[serve]`.
     #[serde(default)]
     pub serve: toml::Table,
@@ -291,6 +305,12 @@ pub(crate) fn apply(base: &Recipe, name: &str, prof: &Profile) -> Result<Recipe,
         if overlay.get("pins").and_then(|p| p.get("kept")).is_some() {
             out.names_kept = true;
         }
+    }
+    if let Some(overlay) = prof.draft.as_ref().and_then(|d| d.lower.as_ref()) {
+        let base_dl = out.draft.as_ref().and_then(|d| d.lower.as_ref());
+        let merged = merge_lower(base_dl, overlay, name)?;
+        crate::check_draft_lower(Some(&merged))?;
+        out.draft.get_or_insert_default().lower = Some(merged);
     }
     for key in &prof.unset {
         let normalized = key.replace('-', "_");
@@ -449,6 +469,9 @@ fn merge_weights(base: &mut Weights, over: &WeightsOverride) {
             base.path = None;
         }
     }
+    if over.file.is_some() {
+        base.file = over.file.clone();
+    }
     if over.width.is_some() {
         base.width = over.width;
     }
@@ -532,6 +555,9 @@ pub(crate) fn effective_toml(recipe: &Recipe) -> Result<String, Error> {
     if let Some(hf) = &recipe.weights.hf {
         weights.insert("hf".into(), toml::Value::String(hf.clone()));
     }
+    if let Some(file) = &recipe.weights.file {
+        weights.insert("file".into(), toml::Value::String(file.clone()));
+    }
     if let Some(width) = recipe.weights.width {
         weights.insert("width".into(), toml::Value::Integer(width as i64));
     }
@@ -548,6 +574,11 @@ pub(crate) fn effective_toml(recipe: &Recipe) -> Result<String, Error> {
         if !diff.is_empty() {
             root.insert("lower".into(), toml::Value::Table(diff));
         }
+    }
+    if let Some(draft_lower) = recipe.draft.as_ref().and_then(|d| d.lower.as_ref()) {
+        let mut draft = toml::Table::new();
+        draft.insert("lower".into(), toml::Value::Table(lower_diff(draft_lower)?));
+        root.insert("draft".into(), toml::Value::Table(draft));
     }
     if !recipe.serve.is_empty() {
         root.insert("serve".into(), toml::Value::Table(recipe.serve.clone()));

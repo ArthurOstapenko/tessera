@@ -519,6 +519,10 @@ fn kfly_baked_dir() {
         std::fs::write(p, "{}").unwrap();
         assert_eq!(crate::dflash::resolve_baked_dir(&m, &m), b);
     }
+    let ext = d.join("ext/drafter");
+    std::fs::create_dir_all(&ext).unwrap();
+    std::fs::write(ext.join("config.json"), "{}").unwrap();
+    assert_eq!(crate::dflash::resolve_baked_dir(&m, &d.join("ext")), ext);
 }
 
 #[test]

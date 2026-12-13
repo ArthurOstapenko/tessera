@@ -201,6 +201,10 @@ fn sum_knob_entries(knobs: &Knobs) -> Vec<(String, u64)> {
     kernel_knob_entries(knobs, |k| matches!(k, "arx_sum" | "grid_sum" | "p2p_sum"))
 }
 
+fn shard_knob_entries(knobs: &Knobs) -> Vec<(String, u64)> {
+    kernel_knob_entries(knobs, |k| k == "shard")
+}
+
 fn batch_knob_entries(knobs: &Knobs) -> Vec<(String, u64)> {
     kernel_knob_entries(knobs, |k| k == "batch")
 }
@@ -232,6 +236,8 @@ impl Engine {
         let sums_changed = ranked
             && (self.sums != settled.sums
                 || sum_knob_entries(&self.device.knobs) != sum_knob_entries(&next_device.knobs)
+                || shard_knob_entries(&self.device.knobs)
+                    != shard_knob_entries(&next_device.knobs)
                 || (old_own == 0) != (new_own == 0)
                 || (old_split == 0) != (new_split == 0)
                 || owned_bucket_changed);
@@ -258,6 +264,13 @@ impl Engine {
             new_own,
             new_split,
         )))
+    }
+
+    /// Swaps runtime knobs without relowering plans.
+    pub fn set_knobs(&mut self, knobs: &tessera_lower::Knobs) {
+        self.device.set_knobs(knobs);
+        self.runner
+            .knobs(&self.device.knobs, &self.device.platform.arch);
     }
 
     /// Relowers for `recipe` in place when weights stay compatible.

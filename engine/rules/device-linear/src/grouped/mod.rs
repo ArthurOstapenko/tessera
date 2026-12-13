@@ -4,7 +4,7 @@ use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Act, Bf16, Op, Order, Select, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
+    Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
 };
 
 #[cfg(test)]
@@ -126,8 +126,10 @@ const BK: usize = 32;
 const GEMM_STRIDE: usize = BK + 8;
 
 /// Static shared bytes for `gemm_smem<BM>`.
-const fn gemm_smem(tile_m: usize, w_mxfp8: bool) -> usize {
-    if w_mxfp8 {
+const fn gemm_smem(tile_m: usize, w_mxfp8: bool, mx8_tc: bool) -> usize {
+    if w_mxfp8 && mx8_tc {
+        2 * tile_m * 16 * 4 + 2 * TILE * 24 * 4 + 3 * tile_m * 4
+    } else if w_mxfp8 {
         tile_m * BK * 2 + TILE * 72 * 4 + tile_m * 4
     } else {
         2 * tile_m * GEMM_STRIDE * 2 + 2 * TILE * GEMM_STRIDE * 2 + tile_m * 4
@@ -146,15 +148,19 @@ tessera_registry::knob_table! {
     group_m, knob 1..=64, unset;
     bm, knob 64..=128, unset;
     bm128_rows_per_expert, knob 0..=4096, unset;
+    bm128_rows_per_expert = 49, chip "sm_121";
+    mx8_tc = 1, knob 0..=1;
+    mx8_tc_min_rpe = 48, knob 0..=4096;
 }
 
 fn is_plain_float(form: &dyn Stored) -> bool {
     matches!(form.name(), "f32" | "bf16")
 }
 
-fn fp16_needs(group_bytes: usize, group_threads: usize) -> Needs {
+fn tile_needs(group_bytes: usize, group_threads: usize, mx8_tc: bool) -> Needs {
     Needs {
-        fp16_tile: true,
+        fp16_tile: !mx8_tc,
+        mxfp8_tile: mx8_tc,
         ..needs(Backend::Cuda, group_bytes, group_threads)
     }
 }
@@ -178,6 +184,7 @@ fn gemm_source(k: &PickedBf16) -> Source {
     let entry = gemm_entry(k.x_f32, k.out_form.name() == "f32", k.fused, k.tile_m);
     let defs = [
         k.w_mxfp8.then_some(("PBF16_W_MXFP8", 1)),
+        k.mx8_tc.then_some(("PBF16_MX8_TC", 1)),
         k.min_blocks.map(|mb| ("PBF16_MIN_BLOCKS", mb as usize)),
         k.group_m.map(|gm| ("PBF16_GM", gm as usize)),
     ]
@@ -194,7 +201,7 @@ fn gemm_source(k: &PickedBf16) -> Source {
     work = self.rows,
     accepts = u32_accept,
     emits = u32_only,
-    needs = fp16_needs(MAX_EXPERTS * 4, THREADS),
+    needs = tile_needs(MAX_EXPERTS * 4, THREADS, false),
     order = Order::PerConfig,
     source = sort_source("calib_sort_hist", "PBF16_HIST_MIN_BLOCKS", self.min_blocks),
     launches = hist_launches,
@@ -245,27 +252,16 @@ fn hist_load(k: &SortHist, _: usize) -> Option<Load> {
     )
 }
 
-fn launch(across: usize, down: usize, threads: usize, args: Vec<Arg>) -> Vec<Launch> {
-    vec![Launch {
-        args,
-        shape: Shape::grid((across, down), threads),
-    }]
-}
-
 fn hist_launches(k: &SortHist, step: &Step) -> Vec<Launch> {
-    launch(
-        k.sort_blocks,
-        1,
-        THREADS,
-        vec![
-            step.read(0),
-            step.out(),
-            Arg::count(k.rows),
-            Arg::count(k.count),
-            Arg::count(k.first),
-            Arg::count(k.sort_blocks),
-        ],
-    )
+    let args = vec![
+        step.read(0),
+        step.out(),
+        Arg::count(k.rows),
+        Arg::count(k.count),
+        Arg::count(k.first),
+        Arg::count(k.sort_blocks),
+    ];
+    crate::one_launch(args, Shape::grid((k.sort_blocks, 1), THREADS))
 }
 
 /// Pass 2 of deterministic sort: prefix sums and tile schedule.
@@ -276,7 +272,7 @@ fn hist_launches(k: &SortHist, step: &Step) -> Vec<Launch> {
     work = self.count * self.sort_blocks,
     accepts = u32_accept,
     emits = u32_only,
-    needs = fp16_needs(MAX_EXPERTS * 4, THREADS),
+    needs = tile_needs(MAX_EXPERTS * 4, THREADS, false),
     order = Order::PerConfig,
     source = sort_source("calib_sort_prefix", "PBF16_PREFIX_MIN_BLOCKS", self.min_blocks),
     launches = prefix_launches,
@@ -307,21 +303,17 @@ fn prefix_load(k: &SortPrefix, _: usize) -> Option<Load> {
 fn prefix_launches(k: &SortPrefix, step: &Step) -> Vec<Launch> {
     let off_start = k.sort_blocks * k.count;
     let zero: u64 = 0;
-    launch(
-        1,
-        1,
-        THREADS,
-        vec![
-            step.read(0),
-            step.out(),
-            Arg::at(step.write, off_start),
-            Arg::value(&zero),
-            Arg::at(step.write, off_start + k.count + 1),
-            Arg::count(k.count),
-            Arg::count(k.sort_blocks),
-            Arg::count(k.tile_m),
-        ],
-    )
+    let args = vec![
+        step.read(0),
+        step.out(),
+        Arg::at(step.write, off_start),
+        Arg::value(&zero),
+        Arg::at(step.write, off_start + k.count + 1),
+        Arg::count(k.count),
+        Arg::count(k.sort_blocks),
+        Arg::count(k.tile_m),
+    ];
+    crate::one_launch(args, Shape::grid((1, 1), THREADS))
 }
 
 /// Pass 3 of deterministic sort: stable scatter into `perm`.
@@ -332,7 +324,7 @@ fn prefix_launches(k: &SortPrefix, step: &Step) -> Vec<Launch> {
     work = self.rows,
     accepts = u32_accept,
     emits = u32_only,
-    needs = fp16_needs(MAX_EXPERTS * 4, 32),
+    needs = tile_needs(MAX_EXPERTS * 4, 32, false),
     order = Order::PerConfig,
     source = sort_source("calib_sort_scatter", "PBF16_SCATTER_MIN_BLOCKS", self.min_blocks),
     launches = scatter_launches,
@@ -358,41 +350,30 @@ fn scatter_load(k: &SortScatter, _: usize) -> Option<Load> {
 }
 
 fn scatter_launches(k: &SortScatter, step: &Step) -> Vec<Launch> {
-    launch(
-        k.sort_blocks,
-        1,
-        32,
-        vec![
-            step.read(0),
-            step.read(1),
-            Arg::at(step.reads[1], k.sort_blocks * k.count),
-            step.out(),
-            Arg::count(k.rows),
-            Arg::count(k.count),
-            Arg::count(k.first),
-            Arg::count(k.sort_blocks),
-        ],
-    )
+    let args = vec![
+        step.read(0),
+        step.read(1),
+        Arg::at(step.reads[1], k.sort_blocks * k.count),
+        step.out(),
+        Arg::count(k.rows),
+        Arg::count(k.count),
+        Arg::count(k.first),
+        Arg::count(k.sort_blocks),
+    ];
+    crate::one_launch(args, Shape::grid((k.sort_blocks, 1), 32))
 }
 
-const GEMM_ENTRIES: [&str; 16] = [
-    "pbf16_gemm_bf16_bf16",
-    "pbf16_gemm_bf16_f32",
-    "pbf16_gemm_f32_bf16",
-    "pbf16_gemm_f32_f32",
-    "pbf16_gemm_bm64_bf16_bf16",
-    "pbf16_gemm_bm64_bf16_f32",
-    "pbf16_gemm_bm64_f32_bf16",
-    "pbf16_gemm_bm64_f32_f32",
-    "pbf16_gu_bf16_bf16",
-    "pbf16_gu_bf16_f32",
-    "pbf16_gu_f32_bf16",
-    "pbf16_gu_f32_f32",
-    "pbf16_gu_bm64_bf16_bf16",
-    "pbf16_gu_bm64_bf16_f32",
-    "pbf16_gu_bm64_f32_bf16",
-    "pbf16_gu_bm64_f32_f32",
-];
+macro_rules! io_entries {
+    ($($base:literal),+) => {[$(
+        concat!($base, "_bf16_bf16"),
+        concat!($base, "_bf16_f32"),
+        concat!($base, "_f32_bf16"),
+        concat!($base, "_f32_f32"),
+    )+]};
+}
+
+const GEMM_ENTRIES: [&str; 16] =
+    io_entries!("pbf16_gemm", "pbf16_gemm_bm64", "pbf16_gu", "pbf16_gu_bm64");
 
 fn gemm_entry(x_f32: bool, out_f32: bool, fused: bool, tile_m: usize) -> &'static str {
     let idx = (usize::from(fused) << 3)
@@ -410,11 +391,11 @@ fn gemm_entry(x_f32: bool, out_f32: bool, fused: bool, tile_m: usize) -> &'stati
     work = self.rows * self.n * self.k * if self.fused { 2 } else { 1 },
     accepts = gemm_accepts,
     emits = gemm_emits,
-    needs = fp16_needs(gemm_smem(self.tile_m, self.w_mxfp8), THREADS),
+    needs = tile_needs(gemm_smem(self.tile_m, self.w_mxfp8, self.mx8_tc), THREADS, self.mx8_tc),
     order = Order::PerConfig,
     source = gemm_source(self),
     launches = gemm_launches,
-    load = gemm_load, load_key = tessera_lower::load_key(((self.rows, self.n, self.k, self.count, self.stride, self.offset, self.repeat), (self.tile_m, self.max_tiles, self.sort_blocks, self.min_blocks, self.group_m, self.fused, self.x_f32, self.w_mxfp8, self.shared), self.out_form.name())),
+    load = gemm_load, load_key = tessera_lower::load_key(((self.rows, self.n, self.k, self.count, self.stride, self.offset, self.repeat), (self.tile_m, self.max_tiles, self.sort_blocks, self.min_blocks, self.group_m, self.fused, self.x_f32, self.w_mxfp8, self.mx8_tc, self.shared), self.out_form.name())),
     unproven,
 )]
 struct PickedBf16 {
@@ -433,6 +414,7 @@ struct PickedBf16 {
     fused: bool,
     x_f32: bool,
     w_mxfp8: bool,
+    mx8_tc: bool,
     shared: bool,
     out_form: &'static dyn Stored,
 }
@@ -479,7 +461,7 @@ fn gemm_load(k: &PickedBf16, _: usize) -> Option<Load> {
     load.trip.loads = x_loads + w_loads;
     load.trip.width = 16.0;
     load.trip.fresh = 1.0;
-    if is_mx8 {
+    if is_mx8 && !k.mx8_tc {
         load.trip.e4m3 = 16.0;
     }
     Some(load)
@@ -536,6 +518,7 @@ struct PickSite {
     repeat: usize,
     x_f32: bool,
     w_mxfp8: bool,
+    mx8_tc_ok: bool,
 }
 
 fn match_bf16_pick(tree: &Tree, mat: T, n_align: usize) -> Option<PickSite> {
@@ -579,6 +562,9 @@ fn match_bf16_pick(tree: &Tree, mat: T, n_align: usize) -> Option<PickSite> {
     {
         return None;
     }
+    let mx8_tc_ok = w_mxfp8
+        && tree.compute_at(mat) == Compute::Bf16
+        && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 120);
     Some(PickSite {
         x,
         w,
@@ -592,6 +578,7 @@ fn match_bf16_pick(tree: &Tree, mat: T, n_align: usize) -> Option<PickSite> {
         repeat: rows / x_rows,
         x_f32,
         w_mxfp8,
+        mx8_tc_ok,
     })
 }
 
@@ -600,6 +587,7 @@ fn build_drafts(
     site: &PickSite,
     out_form: &'static dyn Stored,
     w_up: Option<T>,
+    mx8_tc_ok: bool,
 ) -> Vec<Draft> {
     let tune = Tune::at(
         &tree.knobs,
@@ -609,6 +597,9 @@ fn build_drafts(
     let sort_blocks = tune.sort_blocks();
     let tile_m = picked_bm(tune, &tree.chip, site.rows, site.count);
     let max_tiles = site.count + site.rows.div_ceil(tile_m);
+    let mx8_tc = mx8_tc_ok
+        && tune.mx8_tc() != 0
+        && site.rows >= site.count.saturating_mul(tune.mx8_tc_min_rpe());
     let hist = SortHist {
         rows: site.rows,
         count: site.count,
@@ -646,6 +637,7 @@ fn build_drafts(
         fused: w_up.is_some(),
         x_f32: site.x_f32,
         w_mxfp8: site.w_mxfp8,
+        mx8_tc,
         shared: site.shared,
         out_form,
     };
@@ -687,7 +679,8 @@ fn match_fused_gu(tree: &Tree, at: T, out_form: &'static dyn Stored) -> Option<V
         };
         let key = |s: &PickSite| (s.x, s.ids, s.n, s.k, s.count, s.first, s.shared, s.w_mxfp8);
         if key(&gs) == key(&us) {
-            return Some(build_drafts(tree, &gs, out_form, Some(us.w)));
+            let mx8_ok = gs.mx8_tc_ok && us.mx8_tc_ok;
+            return Some(build_drafts(tree, &gs, out_form, Some(us.w), mx8_ok));
         }
     }
     None
@@ -703,7 +696,7 @@ pub(crate) fn propose_picked_bf16(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return Some(drafts);
     }
     let site = match_bf16_pick(tree, at, 64)?;
-    Some(build_drafts(tree, &site, out_form, None))
+    Some(build_drafts(tree, &site, out_form, None, site.mx8_tc_ok))
 }
 
 cuda_rule!("picked_bf16", propose_picked_bf16);

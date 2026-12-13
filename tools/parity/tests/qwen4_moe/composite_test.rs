@@ -104,11 +104,21 @@ fn changed_body_declines() {
     let mut named = g.regions.iter().filter_map(|r| r.named.as_ref());
     let named = named.find(|n| n.name == HC_DOWN_INJECT);
     let hash = format!("body {:#018x} is unverified", named.unwrap().body);
-    let rule = format!("rule `{RULE}` declined `{HC_DOWN_INJECT}` at node");
+    let rules: Vec<_> = wants()
+        .filter(|w| w.name == HC_DOWN_INJECT && w.rule.starts_with("cuda_"))
+        .map(|w| format!("rule `{}` declined `{HC_DOWN_INJECT}` at node", w.rule))
+        .collect();
+    let main_rule = format!("rule `{RULE}` declined `{HC_DOWN_INJECT}` at node");
+    assert!(rules.contains(&main_rule), "{rules:?}");
     let (steps, lines) = fused(&g, &SIZES, RULE);
-    assert_eq!((steps, lines.len()), (0, 4));
-    let unlisted = |line: &String| line.starts_with(&rule) && line.ends_with(&hash);
-    assert!(lines.iter().all(unlisted), "{lines:?}");
+    assert_eq!((steps, lines.len()), (0, 4 * rules.len()));
+    for rule in &rules {
+        let count = lines
+            .iter()
+            .filter(|l| l.starts_with(rule) && l.ends_with(&hash))
+            .count();
+        assert_eq!(count, 4, "{lines:?}");
+    }
 }
 
 /// Trim keeps a pre-mix whose nodes share one row set.

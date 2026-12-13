@@ -179,6 +179,8 @@ kernel void gi_pool_metal(
         if (g >= max_groups) return;
         uint s = slots[r];
         if (s >= seqs) return;
+        // Only the last of repeated rows writes.
+        if (r + 1u < rows && slots[r + 1u] == s && positions[r + 1u] == p) return;
         if (tid == 0u) {
             uint ok = (r + 1u >= ratio) ? 1u : 0u;
             if (ok != 0u) {
@@ -287,6 +289,7 @@ kernel void gi_pool_metal(
             uint left = ratio;
             for (int r = int(rows) - 1; r >= 0 && left > 0u; r--) {
                 if (slots[r] != s) continue;
+                if (uint(r) + 1u < rows && slots[r + 1] == s && positions[r + 1] == positions[r]) continue;
                 uint sub = positions[r] % ratio;
                 ulong bit = 1ull << sub;
                 if ((seen & bit) != 0ull) continue;
@@ -302,6 +305,7 @@ kernel void gi_pool_metal(
         } else {
             for (uint r = 0u; r < rows; r++) {
                 if (slots[r] != s) continue;
+                if (r + 1u < rows && slots[r + 1u] == s && positions[r + 1u] == positions[r]) continue;
                 uint sub = positions[r] % ratio;
                 ulong rbase = raw_slot + ulong(sub) * 2ull * ulong(dim);
                 ulong src = ulong(r) * ulong(dim);
@@ -317,6 +321,7 @@ kernel void gi_pool_metal(
     uint start = dim - rope;
     for (uint r = 0u; r < rows; r++) {
         if (slots[r] != s) continue;
+        if (r + 1u < rows && slots[r + 1u] == s && positions[r + 1u] == positions[r]) continue;
         uint p = positions[r];
         uint sub = p % ratio;
         ulong rbase = raw_slot + ulong(sub) * 2ull * ulong(dim);

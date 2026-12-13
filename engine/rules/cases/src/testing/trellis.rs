@@ -9,14 +9,14 @@ use tessera_graph::{
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, Load, named};
 use tessera_lower::{
-    Compute, Device, Limits, Pins, Plan, Platform, Recipe, Scoped, Settings, Shape, Source, Step,
-    Weight, lower,
+    Compute, Device, Knobs, Limits, Pins, Plan, Platform, Recipe, Scoped, Settings, Shape, Source,
+    Step, Weight, lower,
 };
-use tessera_mem::trellis;
+use tessera_mem::trellis::{self, Codebook, form_for_half, packed};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
-use tessera_testkit::Noise;
 use tessera_testkit::graphs::{linear, picked_trellis, push_node};
+use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 /// A mock GPU. `ids` is backend, arch and name.
 pub fn gpu_platform(
@@ -43,6 +43,28 @@ pub fn gpu_platform(
 pub fn sm120(name: &str, units: usize, bandwidth: f64) -> Platform {
     let ids = ["cuda", "sm_120", name];
     gpu_platform(ids, units, bandwidth, [48 * 1024, 99 * 1024], true)
+}
+
+/// A mock CUDA `sm_121` GB10 GPU with an mxfp8 tile.
+pub fn gb10() -> Platform {
+    let sm = [48 << 10, 99 << 10];
+    gpu_platform(["cuda", "sm_121", "NVIDIA GB10"], 48, 273e9, sm, true)
+}
+
+/// A mock ROCm `gfx942` GPU.
+pub fn rocm_gfx942() -> Platform {
+    let ids = ["rocm", "gfx942", "rocm gfx942"];
+    gpu_platform(ids, 304, 5300e9, [64 * 1024, 64 * 1024], false)
+}
+
+/// A copy of `base` downgraded to `sm_86` without mxfp8 tiles.
+pub fn sm86(base: &Platform) -> Platform {
+    let mut p = base.clone();
+    p.arch = "sm_86".into();
+    if let Some(r) = p.row.as_mut() {
+        r.mxfp8_tile = None;
+    }
+    p
 }
 
 fn no_cuda_device(err: &tessera_run::Error) -> bool {
@@ -83,6 +105,69 @@ pub fn live_cuda() -> Option<(Settings, Platform)> {
     Some((settings, plat))
 }
 
+/// Settings and platform of a CUDA device with fp16 tiles.
+pub fn live_fp16_cuda() -> Option<(Settings, Platform)> {
+    let ctx = live_cuda()?;
+    ctx.1.row.as_ref()?.fp16_tile.map(|_| ctx)
+}
+
+/// Parses `ks`, prefixing bare keys with `rule`.
+pub fn set_knobs<'a>(d: &mut Device, rule: &str, ks: impl IntoIterator<Item = &'a str>) {
+    for k in ks {
+        let full = if k.contains(':') {
+            k.into()
+        } else {
+            format!("{rule}:{k}")
+        };
+        d.knobs
+            .parse(&full)
+            .unwrap_or_else(|e| panic!("{full}: {e}"));
+    }
+}
+
+/// Rule, entry and CUDA text of each fixed step.
+pub fn cuda_texts(plan: &Plan) -> Vec<(&'static str, &'static str, String)> {
+    let mut out = Vec::new();
+    for step in &plan.steps {
+        if let Source::Fixed { entry, text } = step.kernel.source() {
+            out.push((step.rule, entry, text[Backend::Cuda].to_string()));
+        }
+    }
+    out
+}
+
+/// Asserts that `plan` contains every entry in `wants`.
+pub fn assert_entries(tag: &str, plan: &Plan, wants: &[&str]) {
+    let got = entries(plan, |_| true);
+    for &want in wants {
+        assert!(got.contains(&want), "{tag}: missing {want} in {got:?}");
+    }
+}
+
+/// Asserts finite `got`, `max_abs_diff < max_off`, and `cosine > min_cos`.
+pub fn assert_close(tag: &str, got: &[f32], want: &[f32], (max_off, min_cos): (f32, f32)) {
+    assert_eq!(got.len(), want.len(), "{tag}");
+    assert!(got.iter().all(|v| v.is_finite()), "{tag}: non-finite");
+    let (off, cos) = (max_abs_diff(got, want), cosine_f32(got, want));
+    assert!(off < max_off && cos > min_cos, "{tag}: off={off} cos={cos}");
+}
+
+/// Asserts finite `got` within relative tolerance and `min_cos`.
+pub fn assert_parity(tag: &str, got: &[f32], want: &[f32], min_cos: f32) {
+    assert_eq!(got.len(), want.len(), "{tag}: length");
+    assert!(got.iter().all(|v| v.is_finite()), "{tag}: non-finite");
+    let peak = want.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+    if peak == 0.0 {
+        assert!(got.iter().all(|&v| v == 0.0), "{tag}: non-zero");
+        return;
+    }
+    let (cos, diff) = (cosine_f32(got, want), max_abs_diff(got, want));
+    assert!(
+        cos >= min_cos && diff < 0.08 * peak + 1e-3,
+        "{tag}: cos={cos:.6} diff={diff:.6}"
+    );
+}
+
 /// A tensor of noise scaled by `amp`.
 pub fn fill_f32(shape: Vec<usize>, amp: f32, rng: &mut Noise) -> Tensor {
     let n: usize = shape.iter().product();
@@ -112,7 +197,7 @@ pub fn pack_form(
 }
 
 /// `pack_form`, with cycled widths for a mixed form.
-pub fn pack_cycled(dims: [usize; 3], fname: &str, side: u32, rng: &mut Noise) -> Vec<u8> {
+fn pack_cycled(dims: [usize; 3], fname: &str, side: u32, rng: &mut Noise) -> Vec<u8> {
     let cycle: Vec<u32> = (0..dims[0]).map(|i| [2u32, 3, 4][i % 3]).collect();
     let mixed = trellis::parse_form_half(fname).is_none();
     pack_form(dims, fname, mixed.then_some(&cycle[..]), side, rng)
@@ -671,4 +756,185 @@ impl CancelFix {
             assert_eq!((down_bf16[j], down_bf16[128 + j]), (1.0, -1.0), "ch={j}");
         }
     }
+}
+
+/// Gated MoE weights in load order, plus F32 references.
+pub struct MoeFix {
+    pub loads: Vec<Weight>,
+    pub ref_w: Vec<Tensor>,
+}
+
+impl MoeFix {
+    /// Builds packed up/gate/down weights and scales for `spec`.
+    pub fn make(
+        spec: MoeSpec,
+        fname: &str,
+        side: u32,
+        block_su: bool,
+        amps: [f32; 3],
+        rng: &mut Noise,
+    ) -> Self {
+        let (up_n, gate_n) = fname.split_once('+').unwrap_or((fname, fname));
+        let (h, f, o) = (spec.hidden, spec.ffn, spec.out_dim);
+        let (mut loads, mut ref_w) = (Vec::with_capacity(11), Vec::with_capacity(11));
+        for (idx, (name, in_d, out_d)) in [(up_n, h, f), (gate_n, h, f), (up_n, f, o)]
+            .into_iter()
+            .enumerate()
+        {
+            let form = named(name).unwrap();
+            let buf = pack_cycled([spec.experts, in_d, out_d], name, side, rng);
+            let su = if block_su && idx < 2 {
+                let mut v = Vec::with_capacity(spec.experts * in_d);
+                for _ in 0..spec.experts * in_d / 128 {
+                    let s = -(0.005 + rng.draw().abs() * 0.025);
+                    v.extend(std::iter::repeat_n(s, 128));
+                }
+                Tensor::f32(vec![spec.experts, in_d], v)
+            } else {
+                fill_f32(vec![spec.experts, in_d], amps[0], rng)
+            };
+            let sv = fill_f32(vec![spec.experts, out_d], amps[1], rng);
+            let raw = Tensor::f32(vec![spec.experts, out_d, in_d], form.unpack_all(&buf));
+            loads.extend([
+                Weight::Packed(form, buf),
+                Weight::Floats(su.clone()),
+                Weight::Floats(sv.clone()),
+            ]);
+            ref_w.extend([raw, su, sv]);
+        }
+        for (on, dim) in [(spec.signs_out, o), (spec.signs_in, h)] {
+            if on {
+                let sg = fill_f32(vec![dim], amps[2], rng);
+                loads.push(Weight::Floats(sg.clone()));
+                ref_w.push(sg);
+            }
+        }
+        Self { loads, ref_w }
+    }
+
+    /// Loads every weight into `runner` in graph order.
+    pub fn load_into(&self, runner: &mut dyn Run) {
+        for (i, w) in (0u32..).zip(&self.loads) {
+            runner.load_weight(i, w).unwrap();
+        }
+    }
+}
+
+/// The CUDA define block before `#line 1 ` of `step`.
+pub fn cuda_preamble(step: &Step) -> &str {
+    let Source::Fixed { text, .. } = step.kernel.source() else {
+        panic!("{}: expected fixed source", step.kernel.name());
+    };
+    let cuda = text.0.iter().find(|s| !s.is_empty()).unwrap();
+    cuda.split("#line 1 ").next().unwrap_or("")
+}
+
+/// A Bf16 device on `plat` with `pins` and `knobs` set.
+pub fn bf16_dev(plat: &Platform, pins: Pins, knobs: &[(&str, u64)]) -> Device {
+    let mut shape = Knobs::default();
+    for &(k, v) in knobs {
+        shape.set(k, v).unwrap();
+    }
+    let recipe = Recipe {
+        pins,
+        compute: Compute::Bf16,
+        shape,
+        ..Recipe::default()
+    };
+    Device::default().on(plat.clone()).with(&recipe)
+}
+
+/// `x` times `w` transposed. `dims` is rows, in, out.
+pub fn ref_matmul(x: &[f32], w: &[f32], dims: [usize; 3]) -> Vec<f32> {
+    let [m, inp, out] = dims;
+    let mut want = vec![0.0f32; m * out];
+    for r in 0..m {
+        for c in 0..out {
+            let mut acc = 0.0f32;
+            for i in 0..inp {
+                acc += x[r * inp + i] * w[c * inp + i];
+            }
+            want[r * out + c] = acc;
+        }
+    }
+    want
+}
+
+/// Packs one dense trellis weight and unpacks its F32 reference.
+pub fn make_dense_weight(
+    dims: [usize; 2],
+    k2: u32,
+    book: Codebook,
+    side: u32,
+    next: impl FnMut() -> u8,
+) -> (&'static dyn Load, Vec<f32>, Weight) {
+    let [inp, out] = dims;
+    let form = form_for_half(k2, book).unwrap();
+    let load = named(form.name()).unwrap();
+    let mut codes = vec![0u8; inp * out * k2 as usize / 16];
+    codes.fill_with(next);
+    let bytes = packed(inp, out, side, &codes);
+    let w_f32 = form.unpack_all(&bytes);
+    (load, w_f32, Weight::Packed(load, bytes))
+}
+
+/// RmsNorm feeding two summed Matmuls, for fused dense prep.
+pub fn rms_pair() -> Graph {
+    let mut g = linear(&[Dim::bounded(Rows, 64)], 512, 256);
+    let old_mm = g.nodes.pop().unwrap();
+    let [x_id, w_id] = [old_mm.args[0], old_mm.args[1]];
+    let (x_ty, w_ty) = (
+        g.nodes[x_id.0 as usize].ty.clone(),
+        g.nodes[w_id.0 as usize].ty.clone(),
+    );
+    let nw = push_weight(
+        &mut g,
+        "nw",
+        TensorType::new(vec![x_ty.shape.0[1].clone()], DType::F32),
+    );
+    let w2 = push_weight(&mut g, "w2", w_ty);
+    let normed = add_row(
+        &mut g,
+        vec![Stage::RmsNorm { eps: 1e-6 }],
+        vec![x_id, nw],
+        x_ty,
+    );
+    let mm1 = push_node(&mut g, Op::Matmul, vec![normed, w_id], old_mm.ty.clone());
+    let mm2 = push_node(&mut g, Op::Matmul, vec![normed, w2], old_mm.ty.clone());
+    g.entries[0].outputs[0].node = add_row(&mut g, vec![Stage::Add], vec![mm1, mm2], old_mm.ty);
+    g
+}
+
+/// Asserts that `plan` uses none of `rules` or `prefix` entries.
+pub fn assert_declined(tag: &str, plan: &Plan, rules: &[&str], prefix: &str) {
+    for step in &plan.steps {
+        assert!(!rules.contains(&step.rule), "{tag} hit {}", step.rule);
+        if let Source::Fixed { entry, .. } = step.kernel.source() {
+            assert!(!entry.starts_with(prefix), "{tag} hit {entry}");
+        }
+    }
+}
+
+/// Runs a dense trellis matmul on `target` and checks parity.
+pub fn run_dense_check(
+    target: &Settings,
+    g: &Graph,
+    (load, weight, w_f32): (&'static dyn Load, &Weight, &[f32]),
+    x_data: Vec<f32>,
+    dims: [usize; 3],
+    (compute, want_mma, max_off, min_cos): (Compute, bool, f32, f32),
+) {
+    let [m, inp, _] = dims;
+    let want = ref_matmul(&x_data, w_f32, dims);
+    let x = Tensor::f32(vec![m, inp], x_data);
+    let dev = Device::guess(target)
+        .with_compute(compute)
+        .pinned(Pins::default().pin("w", load));
+    let plan = low(g, m as u64, &dev);
+    let hit_mma = plan.steps.iter().any(|s| s.rule == "trellis_mma");
+    assert_eq!(hit_mma, want_mma, "{} m={m} mma={hit_mma}", load.name());
+    let mut runner = open(plan, target).unwrap();
+    runner.load_weight(0, weight).unwrap();
+    let got = first_out(&mut *runner, &[x]);
+    assert_close(load.name(), &got, &want, (max_off, min_cos));
 }

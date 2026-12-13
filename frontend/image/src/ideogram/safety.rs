@@ -7,10 +7,10 @@ use serde_json::{Value, json};
 use std::fmt;
 use std::hash::BuildHasher;
 use std::time::Duration;
+use tessera_engine::codec::RgbImage;
 use tessera_engine::progress::Progress;
 use tessera_tasks::Error;
 use tessera_tasks::api::Upstream;
-use tessera_tasks::vision::RgbImage;
 
 const HIVE_TEXT_URL: &str = "https://api.thehive.ai/api/v3/hive/text-moderation";
 const HIVE_VISUAL_URL: &str = "https://api.thehive.ai/api/v3/hive/visual-moderation";

@@ -1,12 +1,14 @@
 //! Portable rules for tree attention, tree-causal mask, and KV compaction.
 
-use crate::common::{CompactSpec, MAX_COMPACT_ROWS, TreeAttendSite, match_tree_attend};
+use crate::common::{
+    CompactSpec, TreeAttendSite, compact_drafts, match_compact, match_tree_attend,
+};
 use tessera_codegen::kept::{self, Layout};
 use tessera_codegen::prelude::*;
-use tessera_graph::{Op, Stage};
+use tessera_graph::Stage;
 use tessera_lower::form::{F32_FORM, Load as Stored, kv_read, plain};
 use tessera_lower::{
-    Arg, Draft, Extent, GUESS, Kernel, Launch, Read, Shape, Source, Step, T, Term, Tree, sites,
+    Arg, Draft, Extent, GUESS, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Tree, sites,
     small, source,
 };
 
@@ -153,6 +155,7 @@ fn cpu_tree_attend_k(
     emits = cpu_att_emits,
     source = cpu_att_source,
     launches = cpu_att_launches,
+    load = cpu_att_load,
 )]
 struct CpuTreeAttend {
     rows: usize,
@@ -198,6 +201,30 @@ fn cpu_att_source(k: &CpuTreeAttend) -> Source {
     Source::named(body, entry)
 }
 
+fn cpu_att_load(k: &CpuTreeAttend, _: usize) -> Option<Load> {
+    let kv_rows = if k.from_list { k.picks } else { k.keys.most() }.max(1);
+    let kv_bytes = (k.k_form.bytes(k.kv_heads * kv_rows * k.k_dim)
+        + k.v_form.bytes(k.kv_heads * kv_rows * k.v_dim)) as f64;
+    let out_bytes = (4 * k.rows * k.heads * k.v_dim) as f64;
+    let dim = (k.k_dim + k.v_dim) as f64;
+    Some(Load {
+        threads: k.rows * k.heads,
+        group: 1,
+        trips: kv_rows as f64,
+        trip: Ops {
+            float: 2.0 * dim,
+            loads: dim,
+            width: 4.0,
+            fresh: 1.0,
+            ..Ops::default()
+        },
+        reads: vec![kv_bytes],
+        written: out_bytes,
+        flight: 64.0,
+        ..Load::default()
+    })
+}
+
 fn cpu_att_launches(k: &CpuTreeAttend, step: &Step) -> Vec<Launch> {
     let jobs = k.rows * k.heads;
     let table = step.kept_for(k.kept, !k.sparse);
@@ -241,7 +268,12 @@ fn propose_cpu_tree_attend(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let s: TreeAttendSite = match_tree_attend(tree, at, false)?;
     let kf = kv_read(s.k_form);
     let vf = kv_read(s.v_form);
-    if matches!(kf.name(), "int4" | "int4_512") || matches!(vf.name(), "int4" | "int4_512") {
+    let ok_form = |f: &dyn Stored, dim: usize| match f.name() {
+        "int4" => dim == 576,
+        "int4_512" => dim == 512,
+        _ => true,
+    };
+    if !ok_form(kf, s.k_dim) || !ok_form(vf, s.v_dim) {
         return None;
     }
     let ids = s.ids.unwrap_or(s.slots);
@@ -420,24 +452,23 @@ fn kv_compact_write_k(
     scratch: Buf<U8>,
     mut kept: BufMut<U8>,
     mut out: BufMut<U32>,
-    rows: u32,
     row_bytes: u32,
+    rows: u32,
 ) {
-    let col = gid();
-    if col == 0 {
+    let c = gid() as u64;
+    let stride = row_bytes as u64;
+    if c < stride {
         for r in 0..rows {
-            out[r as u64] = dst_pos[r as u64];
+            let s = slots[r as u64];
+            if s != 0xFFFF_FFFFu32 {
+                let dr = kept_row(s, dst_pos[r as u64]) as u64;
+                kept[dr * stride + c] = scratch[r as u64 * stride + c];
+            }
         }
     }
-    if col >= row_bytes {
-        return;
-    }
-    for r in 0..rows {
-        let s = slots[r as u64];
-        if s != 0xFFFF_FFFFu32 {
-            let dr = kept_row(s, dst_pos[r as u64]) as u64;
-            kept[dr * row_bytes as u64 + col as u64] =
-                scratch[r as u64 * row_bytes as u64 + col as u64];
+    if c == 0 {
+        for r in 0..rows {
+            out[r as u64] = dst_pos[r as u64];
         }
     }
 }
@@ -511,7 +542,11 @@ fn compact_launches(k: &CpuKvCompact, step: &Step) -> Vec<Launch> {
     if let Some(t) = table {
         args.push(t);
     }
-    args.extend([Arg::count(s.rows), Arg::count(s.row_bytes)]);
+    if k.stage == 2 {
+        args.extend([Arg::count(s.row_bytes), Arg::count(s.rows)]);
+    } else {
+        args.extend([Arg::count(s.rows), Arg::count(s.row_bytes)]);
+    }
     for v in s.kept.values(s.seqs, s.context) {
         args.push(Arg::count(v as usize));
     }
@@ -522,62 +557,8 @@ fn compact_launches(k: &CpuKvCompact, step: &Step) -> Vec<Launch> {
 }
 
 fn propose_cpu_kv_compact(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let node = tree.node(at);
-    let Term::Op(Op::Compact(idx)) = node.term else {
-        return None;
-    };
-    let [slots, src_pos, dst_pos] = node.args[..] else {
-        return None;
-    };
-    let rows = tree.elements(slots);
-    if rows == 0 {
-        return None;
-    }
-    let (_, layout, context) = tree.kept_layout(idx)?;
-    let shape = tree.fixed_kept(idx)?;
-    let seqs = *shape.first()?;
-    let width: usize = shape[2..].iter().product();
-    let kept_form = tree.kept_row_form(idx);
-    let row_bytes = kept_form.bytes(width);
-    if row_bytes == 0 {
-        return None;
-    }
-    let s = CompactSpec {
-        rows,
-        seqs,
-        context,
-        row_bytes,
-        kept: layout,
-        sparse: tree.is_sparse_kept(idx),
-        kept_form,
-    };
-    if rows <= MAX_COMPACT_ROWS {
-        let reads = [
-            Read::Node(slots),
-            Read::Node(src_pos),
-            Read::Node(dst_pos),
-            Read::Kept(idx),
-        ];
-        return Some(vec![Draft::new(CpuKvCompact { s, stage: 0 }, reads, rows)]);
-    }
-    let scratch_f32 = (rows * row_bytes).div_ceil(4);
-    Some(vec![
-        Draft::new(
-            CpuKvCompact { s, stage: 1 },
-            [Read::Node(slots), Read::Node(src_pos), Read::Kept(idx)],
-            scratch_f32,
-        ),
-        Draft::new(
-            CpuKvCompact { s, stage: 2 },
-            [
-                Read::Node(slots),
-                Read::Node(dst_pos),
-                Read::Draft(0),
-                Read::Kept(idx),
-            ],
-            rows,
-        ),
-    ])
+    let m = match_compact(tree, at, false)?;
+    Some(compact_drafts(m, |s, stage| CpuKvCompact { s, stage }))
 }
 
 tessera_lower::rule!("cpu_tree_attend", propose_cpu_tree_attend);

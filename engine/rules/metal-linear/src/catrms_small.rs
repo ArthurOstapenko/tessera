@@ -6,7 +6,7 @@ use tessera_lower::form::F32_FORM;
 use tessera_lower::{Draft, GUESS, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, Tree};
 
 use crate::tiled_metal::{
-    LACKS, PostOp, cat_accepts, cat_rms_args, peel_cat_slices, peel_concat_k, peel_rms,
+    LACKS, PostOp, cat_accepts, cat_rms_args, cat_rms_drafts, peel_concat_k, peel_rms,
 };
 
 const MAX_M: usize = 16;
@@ -98,11 +98,7 @@ fn small_load(t: &CatRmsSmall, _: usize) -> Option<Load> {
 }
 
 fn small_launches(t: &CatRmsSmall, step: &Step) -> Vec<Launch> {
-    let shape = Shape::Grid {
-        across: t.n,
-        down: t.m,
-        threads: t.threads,
-    };
+    let shape = Shape::grid((t.n, t.m), t.threads);
     let args = cat_rms_args(
         step,
         [t.m, t.n, t.k, t.ka],
@@ -143,46 +139,19 @@ pub(crate) fn match_small(tree: &Tree, product: &Product, reads: &[Read]) -> Opt
     } else {
         64
     };
-    let outputs = product.outputs();
-    let plain = CatRmsSmall {
+    let make = |[a_off, a_stride, b_off, b_stride]: [usize; 4]| CatRmsSmall {
         m: product.m,
         n: product.n,
         k: product.k,
         ka,
         post,
         eps: eps_a,
-        a_off: 0,
-        a_stride: ka,
-        b_off: 0,
-        b_stride: kb,
+        a_off,
+        a_stride,
+        b_off,
+        b_stride,
         threads,
     };
-    let mut drafts = vec![
-        Draft::new(
-            plain,
-            vec![Read::Node(xa), Read::Node(xb), reads[1]],
-            outputs,
-        )
-        .choice(0),
-    ];
-    if let Some((xa_base, xb_base, [a_off, a_stride, b_off, b_stride])) =
-        peel_cat_slices(tree, xa, xb, product.m, ka, kb)
-    {
-        let strided = CatRmsSmall {
-            a_off,
-            a_stride,
-            b_off,
-            b_stride,
-            ..plain
-        };
-        drafts.push(
-            Draft::new(
-                strided,
-                vec![Read::Node(xa_base), Read::Node(xb_base), reads[1]],
-                outputs,
-            )
-            .choice(1),
-        );
-    }
-    Some(drafts)
+    let sizes = [product.m, ka, kb, product.outputs(), 0];
+    Some(cat_rms_drafts(tree, [xa, xb], reads[1], sizes, make))
 }

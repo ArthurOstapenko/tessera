@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 use std::sync::LazyLock;
-use tessera_tasks::vision::{RgbImage, resize_lanczos};
+use tessera_engine::codec::{RgbImage, resize_lanczos};
 
 const CHANGE_THRESHOLD: f32 = 15.0;
 const BLUR_SIGMA: f32 = 8.0;

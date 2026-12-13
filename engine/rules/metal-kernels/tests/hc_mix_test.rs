@@ -8,11 +8,11 @@ use tessera_graph::DimName::{Hidden, Rows};
 use tessera_graph::{Act, DType, Dim, DimExpr, DimName, EntryKind, Graph, Role, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Device, Pins, Source, lower};
+use tessera_lower::{Device, Limits, Pins, Platform, Source, lower};
 use tessera_run::open;
-use tessera_run_device::testing::runs;
+use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, max_abs_diff};
-use tessera_trace::{Linear, Model, Port, Weights};
+use tessera_trace::{Linear, Model, Port, Vector, Weights};
 
 const HC: DimName = DimName::named("Hc");
 const RANK: DimName = DimName::named("Rank");
@@ -364,5 +364,144 @@ fn mhc_scale_bias_parity() {
         ];
         let tol = if bf16 { 1e-2 } else { 1e-5 };
         run_mhc(&g, &inputs, rows, bf16, "metal_mhc_scale_bias", tol);
+    }
+}
+
+#[derive(Weights)]
+struct MhcParams {
+    #[shape(HC * Hidden, PROJ)]
+    proj_w: Linear,
+    #[shape(SCALES)]
+    gains: Vector,
+    #[shape(PROJ)]
+    bias: Vector,
+}
+
+fn full_mhc_graph(dim: u64, iters: usize) -> Graph {
+    let m = Model::new(vec![
+        Dim::bounded(Rows, 64),
+        Dim::fixed(HC, 4),
+        Dim::fixed(Hidden, dim),
+        Dim::fixed(PROJ, 24),
+        Dim::fixed(SCALES, 3),
+    ]);
+    let w: MhcParams = tessera_trace::declare(&m);
+    let [hyper, y] = m.entry(
+        EntryKind::Forward,
+        [
+            port(TensorType::new([Rows, HC, Hidden], DType::F32)),
+            port(TensorType::new([Rows, Hidden], DType::F32)),
+        ],
+    );
+    let flat = hyper.reshape(vec![Rows.into(), HC * Hidden]);
+    let proj = flat.rms(1e-6).matmul(&w.proj_w);
+    let sc = w.gains.stored().scale(1.0);
+    let scales = sc
+        .slice(0, 0u64, 1u64)
+        .expand(0, 4u64)
+        .concat(&sc.slice(0, 1u64, 1u64).expand(0, 4u64))
+        .concat(&sc.slice(0, 2u64, 1u64).expand(0, 16u64));
+    let scaled = proj.mul(&scales).add_vector(&w.bias);
+    let pre = scaled.slice(1, 0u64, HC).act(Act::Sigmoid).shift(1e-6);
+    let post = scaled.slice(1, HC, HC).act(Act::Sigmoid).scale(2.0);
+    let mut comb = scaled
+        .slice(1, HC * 2, HC * HC)
+        .reshape(vec![Rows.into(), HC.into(), HC.into()])
+        .softmax()
+        .shift(1e-6);
+    let swap = [0u32, 2, 1];
+    comb = comb.permute(&swap).unit_sum();
+    for _ in 1..iters {
+        comb = comb.permute(&swap).unit_sum().permute(&swap).unit_sum();
+    }
+    let collapsed = hyper.mix(1, &pre);
+    let mixed = comb.matmul_rows(&hyper.permute(&swap));
+    let scaled_y = y
+        .reshape(vec![Rows.into(), 1u64.into(), Hidden.into()])
+        .expand(1, HC)
+        .mul(
+            &post
+                .reshape(vec![Rows.into(), HC.into(), 1u64.into()])
+                .expand(2, Hidden),
+        );
+    let updated = mixed.add(&scaled_y);
+    m.finish([(Role::Logits, &collapsed), (Role::Logits, &updated)])
+}
+
+/// Lowers `g` and checks all 4 fused mHC steps.
+fn assert_full_mhc_plan(
+    g: &Graph,
+    dev: &Device,
+    rows: u64,
+    want_proj: &str,
+) -> tessera_lower::Plan {
+    let plan = lower(g, 0, &[(Rows, rows)], dev).unwrap();
+    let entries = plan_entries(&plan);
+    assert_eq!(plan.steps.len(), 4, "rows={rows}: extra steps {entries:?}");
+    assert_eq!(entries.len(), 4, "rows={rows}: got {entries:?}");
+    for want in [
+        want_proj,
+        "metal_mhc_pre_mix",
+        "metal_mhc_sinkhorn",
+        "metal_mhc_post_mix",
+    ] {
+        assert!(
+            entries.contains(&want),
+            "rows={rows}: missing {want} in {entries:?}"
+        );
+    }
+    plan
+}
+
+#[test]
+fn mhc_full_fusion_plan() {
+    let g = full_mhc_graph(64, 4);
+    let plat = Platform {
+        backend: "metal".into(),
+        arch: "apple9".into(),
+        ..Platform::assumed(Limits::assumed())
+    };
+    let dev = Device::guess(&host()).on(plat).pinned(Pins::all(BF16_FORM));
+    for (rows, want_proj) in [(1u64, "metal_mhc_rms_proj"), (64u64, "metal_mhc_rms_wide")] {
+        assert_full_mhc_plan(&g, &dev, rows, want_proj);
+    }
+}
+
+#[test]
+fn mhc_full_fusion_parity() {
+    let Some(settings) = runs()
+        .into_iter()
+        .find(|s| Device::guess(s).platform.backend == "metal")
+    else {
+        return;
+    };
+    let (mut rng, g) = (Noise(0x51A0_0004), full_mhc_graph(64, 4));
+    let ws = [
+        bf16_rt(&fill_scaled(vec![24, 256], &mut rng, 0.25)),
+        bf16_rt(&fill_scaled(vec![3], &mut rng, 0.5)),
+        bf16_rt(&fill_scaled(vec![24], &mut rng, 0.5)),
+    ];
+    let dev = Device::guess(&settings).pinned(Pins::all(BF16_FORM));
+    for rows in [1usize, 4, 20, 64] {
+        let want_proj = if rows <= 16 {
+            "metal_mhc_rms_proj"
+        } else {
+            "metal_mhc_rms_wide"
+        };
+        let plan = assert_full_mhc_plan(&g, &dev, rows as u64, want_proj);
+        let xs = [
+            fill_scaled(vec![rows, 4, 64], &mut rng, 0.5),
+            fill_scaled(vec![rows, 64], &mut rng, 0.5),
+        ];
+        let cpu = run(&g, &ws, 0, &xs).unwrap();
+        let mut runner = open(plan, &settings).unwrap();
+        ws.iter()
+            .enumerate()
+            .for_each(|(i, w)| runner.load(i as u32, w.view()).unwrap());
+        let gpu = runner.run(&[xs[0].view(), xs[1].view()]).unwrap();
+        for (idx, (got, want)) in gpu.iter().zip(&cpu).enumerate() {
+            let off = max_abs_diff(got.floats().unwrap(), want.floats().unwrap());
+            assert!(off < 5e-3, "out[{idx}] rows={rows}: off={off:e}");
+        }
     }
 }

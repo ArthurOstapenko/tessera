@@ -348,8 +348,9 @@ fn qkv_mrope_parity() {
     let gpu = cuda_run();
     let (rows, heads, hd) = (29usize, 18usize, 256usize);
     let h = heads * hd;
+    // The kernel rounds each angle to f32, as PyTorch does.
     for (bf16, form, dt, min_cos, max_rel) in [
-        (false, F32_FORM, DType::F32, 0.999_99, 0.015),
+        (false, F32_FORM, DType::F32, 0.999_99, 0.03),
         (true, BF16_FORM, DType::Bf16, 0.999_5, 0.05),
     ] {
         let dev = test_dev(gpu.as_ref(), form);

@@ -13,6 +13,15 @@ using namespace tessera;
 #ifndef RGN_SMALL_MIN_BLOCKS
 #define RGN_SMALL_MIN_BLOCKS 1
 #endif
+#if !defined(RGN_WIDE_T2)
+#define RGN_WIDE_T2 1
+#endif
+#if !defined(RGN_WIDE_IO)
+#define RGN_WIDE_IO 2u
+#endif
+#if !defined(RGN_WIDE_MODE)
+#define RGN_WIDE_MODE 1u
+#endif
 
 static_assert(RGN_SMALL_THREADS == 1024, "rgn_block_sum assumes 32 warps (1024 threads)");
 
@@ -138,12 +147,155 @@ TESSERA_FN void rgn_t1_run(
     }
 }
 
+TESSERA_FN float4 rgn_add4(float4 x, float4 y) {
+    return make_float4(x.x + y.x, x.y + y.y, x.z + y.z, x.w + y.w);
+}
+
+template <u32 IO_MODE>
+TESSERA_FN void rgn_t2_inner_step(
+    const u8* b, const u8* w_inner, u64 row_base, u32 col, u32 flags, float inv_inner,
+    bool inner_w, float4& v0, float4& v1) {
+    float4 wi0 = make_float4(1.f, 1.f, 1.f, 1.f), wi1 = wi0;
+    if (inner_w) rgn_ldg8_wt<IO_MODE>(w_inner, u64(col), flags, B_WI, wi0, wi1);
+    float4 b0, b1;
+    rgn_ld8_act<IO_MODE>(b, row_base + u64(col), flags, B_B, b0, b1);
+    v0 = rgn_add4(b0, rgn_scale4(v0, inv_inner, inner_w, wi0));
+    v1 = rgn_add4(b1, rgn_scale4(v1, inv_inner, inner_w, wi1));
+}
+
+template <u32 IO_MODE>
+TESSERA_FN float rgn_t2_blend_step(
+    const u8* a, const u8* resid, const u8* w_post, const u8* gate, u8* out, u8* out_x,
+    u64 row_base, u32 col, u32 flags, float inv_post, bool has_post, bool post_w, bool has_next,
+    bool save_x, float4& v0, float4& v1) {
+    u64 off = row_base + u64(col);
+    float4 br0, br1;
+    if (has_post) {
+        float4 wp0 = make_float4(1.f, 1.f, 1.f, 1.f), wp1 = wp0;
+        if (post_w) rgn_ldg8_wt<IO_MODE>(w_post, u64(col), flags, B_WP, wp0, wp1);
+        br0 = rgn_scale4(v0, inv_post, post_w, wp0);
+        br1 = rgn_scale4(v1, inv_post, post_w, wp1);
+    } else {
+        rgn_ld8_act<IO_MODE>(a, off, flags, B_A, br0, br1);
+    }
+    float4 r0, r1, g0, g1;
+    rgn_ld8_act<IO_MODE>(resid, off, flags, B_R, r0, r1);
+    rgn_ldg8_wt<IO_MODE>(gate, u64(col), flags, B_G, g0, g1);
+    float4 x0 = rgn_blend4(br0, r0, g0), x1 = rgn_blend4(br1, r1, g1);
+    if (!has_next) {
+        rgn_st8_act<IO_MODE>(out, off, x0, x1, flags, B_OUT);
+        return 0.0f;
+    }
+    if (save_x) rgn_st8_act<IO_MODE>(out_x, off, x0, x1, flags, B_OUTX);
+    v0 = x0;
+    v1 = x1;
+    return rgn_sq4(x0) + rgn_sq4(x1);
+}
+
+// Two-trip register-cached path for 8192 < width <= 16384.
+template <u32 IO_MODE, u32 MODE>
+TESSERA_FN void rgn_t2_body(
+    const u8* a, const u8* b, const u8* resid, const u8* w_inner, const u8* w_post,
+    const u8* gate, const u8* w_next, u8* out, u8* out_x,
+    u32 rows, u32 width, u32 flags, float eps_inner, float eps_post, float eps_next) {
+    u32 row = blockIdx.x;
+    if (row >= rows) return;
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    u64 row_base = u64(row) * u64(width);
+    float inv_w = 1.0f / float(width);
+    const u32 cols[2] = {tid << 3u, (tid + RGN_SMALL_THREADS) << 3u};
+    const bool act[2] = {cols[0] < width, cols[1] < width};
+
+    const bool has_inner = (MODE == 1u || MODE == 3u) ? true  : (MODE != 0u) ? false : ((flags & F_HAS_INNER) != 0u);
+    const bool inner_w   = (MODE == 1u || MODE == 3u) ? true  : (MODE != 0u) ? false : ((flags & F_INNER_W) != 0u);
+    const bool has_add   = (MODE == 1u || MODE == 3u || MODE == 5u) ? true : (MODE != 0u) ? false : ((flags & F_HAS_ADD) != 0u);
+    const bool has_post  = (MODE != 0u) ? true : ((flags & F_HAS_POST) != 0u);
+    const bool post_w    = (MODE != 0u) ? true : ((flags & F_POST_W) != 0u);
+    const bool has_next  = (MODE != 0u) ? true : ((flags & F_HAS_NEXT) != 0u);
+    const bool next_w    = (MODE != 0u) ? true : ((flags & F_NEXT_W) != 0u);
+    const bool save_x    = (MODE == 1u || MODE == 2u || MODE == 5u) ? true : (MODE != 0u) ? false : ((flags & F_SAVE_X) != 0u);
+
+    __shared__ float sm_red[2][32];
+    u32 slot = 0u;
+    float4 v0[2], v1[2];
+
+    if (has_inner) {
+        float sq0 = 0.0f;
+#pragma unroll
+        for (u32 t = 0u; t < 2u; t++) {
+            if (act[t]) {
+                rgn_ld8_act<IO_MODE>(a, row_base + u64(cols[t]), flags, B_A, v0[t], v1[t]);
+                sq0 += rgn_sq4(v0[t]) + rgn_sq4(v1[t]);
+            }
+        }
+        float inv_inner = rsqrtf(rgn_block_sum(sq0, sm_red, warp, lane, slot) * inv_w + eps_inner);
+#pragma unroll
+        for (u32 t = 0u; t < 2u; t++) {
+            if (act[t]) rgn_t2_inner_step<IO_MODE>(b, w_inner, row_base, cols[t], flags, inv_inner, inner_w, v0[t], v1[t]);
+        }
+    } else if (has_post) {
+#pragma unroll
+        for (u32 t = 0u; t < 2u; t++) {
+            if (act[t]) {
+                u64 off = row_base + u64(cols[t]);
+                rgn_ld8_act<IO_MODE>(a, off, flags, B_A, v0[t], v1[t]);
+                if (has_add) {
+                    float4 b0, b1;
+                    rgn_ld8_act<IO_MODE>(b, off, flags, B_B, b0, b1);
+                    v0[t] = rgn_add4(v0[t], b0);
+                    v1[t] = rgn_add4(v1[t], b1);
+                }
+            }
+        }
+    }
+
+    float inv_post = 0.0f;
+    if (has_post) {
+        float sq1 = 0.0f;
+#pragma unroll
+        for (u32 t = 0u; t < 2u; t++) {
+            if (act[t]) sq1 += rgn_sq4(v0[t]) + rgn_sq4(v1[t]);
+        }
+        inv_post = rsqrtf(rgn_block_sum(sq1, sm_red, warp, lane, slot) * inv_w + eps_post);
+    }
+
+    float sq2 = 0.0f;
+#pragma unroll
+    for (u32 t = 0u; t < 2u; t++) {
+        if (act[t]) {
+            sq2 += rgn_t2_blend_step<IO_MODE>(
+                a, resid, w_post, gate, out, out_x, row_base, cols[t], flags, inv_post, has_post,
+                post_w, has_next, save_x, v0[t], v1[t]);
+        }
+    }
+
+    if (has_next) {
+        float inv_next = rsqrtf(rgn_block_sum(sq2, sm_red, warp, lane, slot) * inv_w + eps_next);
+#pragma unroll
+        for (u32 t = 0u; t < 2u; t++) {
+            if (act[t]) {
+                float4 wn0 = make_float4(1.f, 1.f, 1.f, 1.f), wn1 = wn0;
+                if (next_w) rgn_ldg8_wt<IO_MODE>(w_next, u64(cols[t]), flags, B_WN, wn0, wn1);
+                rgn_st8_act<IO_MODE>(
+                    out, row_base + u64(cols[t]), rgn_scale4(v0[t], inv_next, next_w, wn0),
+                    rgn_scale4(v1[t], inv_next, next_w, wn1), flags, B_OUT);
+            }
+        }
+    }
+}
+
 // Streaming single-CTA path for width > 8192 without inter-CTA synchronization.
 template <bool MIX>
 TESSERA_FN void rgn_wide_run(
     const u8* a, const u8* b, const u8* resid, const u8* w_inner, const u8* w_post,
     const u8* gate, const u8* w_next, u8* out, u8* out_x,
     u32 rows, u32 width, u32 flags, float eps_inner, float eps_post, float eps_next) {
+#if RGN_WIDE_T2
+    rgn_t2_body<MIX ? RGN_WIDE_IO : 0u, RGN_WIDE_MODE>(
+        a, b, resid, w_inner, w_post, gate, w_next, out, out_x, rows, width, flags, eps_inner,
+        eps_post, eps_next);
+    return;
+#else
     u32 row = blockIdx.x;
     if (row >= rows) return;
     u32 tid = threadIdx.x;
@@ -261,6 +413,7 @@ TESSERA_FN void rgn_wide_run(
             rgn_st8<MIX>(out, off, h0, h1, (flags & B_OUT) != 0u);
         }
     }
+#endif
 }
 
 }  // namespace

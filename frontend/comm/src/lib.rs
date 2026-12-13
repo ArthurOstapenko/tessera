@@ -1,5 +1,6 @@
 //! Opens the ranks' connections and hands them to the engine.
 
+pub mod mentat;
 mod probe;
 mod roce;
 
@@ -10,7 +11,6 @@ use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tessera_engine::arx;
 use tessera_engine::comm::{ArxLink, Error, Fabric, Shm, Sockets, Transport, Verbs, VerbsLink};
+use tessera_engine::kv::file_at::{FileExt, file_id};
 use tessera_engine::p2p;
 use tessera_engine::sums::{self, Sum};
 use tessera_engine::whole;
@@ -453,9 +454,9 @@ fn open(path: &Path, rank: u32, len: usize, room: u64) -> Result<File, Error> {
                     return Ok(file);
                 }
                 // Rank 0 replaced an earlier run's file.
-                let now = std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
+                let now = std::fs::metadata(path).ok();
                 let mine = file.metadata()?;
-                let stale = now.is_some_and(|now| now != (mine.dev(), mine.ino()));
+                let stale = now.is_some_and(|now| file_id(&now) != file_id(&mine));
                 (!stale).then_some(file)
             }
             None => match OpenOptions::new().read(true).write(true).open(path) {

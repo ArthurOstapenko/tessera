@@ -83,6 +83,32 @@ pub fn mx8_code(form: &dyn tessera_lower::form::Load) -> Option<(&'static str, u
     (form.name() == "mxint8").then_some(("W_I8", 1))
 }
 
+/// Whether a plain float form is BF16.
+pub fn form_bf16(form: &dyn tessera_lower::form::Load) -> Option<bool> {
+    match form.name() {
+        "f32" => Some(false),
+        "bf16" => Some(true),
+        _ => None,
+    }
+}
+
+/// CUDA SM version of `chip`, such as 121 for `sm_121a`.
+pub fn sm_arch(chip: &str) -> Option<u32> {
+    let s = chip.strip_prefix("sm_")?;
+    let digits = s.trim_end_matches(|c: char| !c.is_ascii_digit());
+    digits.parse().ok()
+}
+
+/// Whether `flags` sets `bit`, the BF16 flag of one tensor.
+pub fn flag_bf16(flags: u8, bit: u8) -> bool {
+    (flags & (1 << bit)) != 0
+}
+
+/// Bytes of `elems` values, BF16 when `flags` sets `bit`.
+pub fn flag_bytes(flags: u8, bit: u8, elems: usize) -> f64 {
+    (if flag_bf16(flags, bit) { 2 } else { 4 } * elems) as f64
+}
+
 /// Appends optional BF16 input, output, and epilogue `#define` flags.
 pub fn io_defs<'a>(
     base: impl IntoIterator<Item = (&'a str, usize)>,
@@ -180,6 +206,56 @@ macro_rules! device_module {
             defs: impl IntoIterator<Item = (&'a str, usize)>,
         ) -> $crate::__lower::Source {
             $crate::cuda_source_with($src(), entry, defs)
+        }
+    };
+}
+
+/// Declares a kernel file's base values, module and rule.
+#[macro_export]
+macro_rules! kernel_file {
+    (
+        file = $file:literal,
+        rule = $rule:literal,
+        check = $check:ident,
+        concrete {
+            $($name:ident : $define:ident = $value:expr $(, knob $lo:literal..=$hi:literal)?;)*
+        }
+        $(optional {
+            $($oname:ident : $odefine:ident = $ovalue:expr, knob $olo:literal..=$ohi:literal, unset;)*
+        })?
+        $(entries {
+            $($entry:tt)*
+        })?
+    ) => {
+        mod base {
+            use $crate::__lower::{Draft, T, Tree};
+
+            $crate::__lower::kernel_base! {
+                abstract {}
+                concrete {
+                    $($name: $define = $value $(, knob $lo..=$hi)?;)*
+                    $($($oname: $odefine = $ovalue, knob $olo..=$ohi, unset;)*)?
+                    $($($entry)*)?
+                }
+            }
+
+            const fn required(_: &Port) -> &'static [&'static str] {
+                &[$(stringify!($name)),*]
+            }
+
+            pub fn check(
+                tree: &Tree,
+                at: T,
+                port: &'static Port,
+            ) -> Option<Result<Vec<Draft>, String>> {
+                super::$check(tree, at, port)
+            }
+        }
+
+        $crate::__lower::kernel_module! {
+            file = $file,
+            base = base,
+            rule = $rule,
         }
     };
 }
@@ -348,7 +424,7 @@ fn trellis(imports: &[Import], backend: Backend) -> bool {
 }
 
 /// Every header, in the order a flattened kernel holds them.
-pub(crate) static HEADERS: [Header; 17] = [
+pub(crate) static HEADERS: [Header; 18] = [
     header!("types.h", None, |_, _| true),
     Header {
         name: "tessera/1/abi.h",
@@ -411,6 +487,7 @@ pub(crate) static HEADERS: [Header; 17] = [
     }),
     header!("trellis.h", Some("TESSERA_CAP_TRELLIS"), trellis),
     header!("trellis_elem.h", None, trellis),
+    header!("trellis/q7x.h", None, trellis),
     header!("whole.h", Some("TESSERA_CAP_WHOLE"), |i, b| {
         has(i, Import::Whole) && b != Backend::Metal
     }),

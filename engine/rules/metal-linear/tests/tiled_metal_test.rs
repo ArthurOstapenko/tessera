@@ -2,16 +2,14 @@
 
 mod common;
 
-use tessera_kernels as _;
-use tessera_linear as _;
-use tessera_metal_linear as _;
-
 use common::*;
 use tessera_graph::DimName::{self, Ffn, Hidden, Rows};
 use tessera_graph::{Act, Composite};
 use tessera_interp::{Tensor, run};
+use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{Compute, Device, Pins, Plan, Platform, Settings, Shape, Weight, lower};
+use tessera_metal_linear as _;
 use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{DType, Dim, EntryKind, Graph, Linear, Model, Role, TensorType, Weights};
@@ -134,7 +132,6 @@ fn exact_skips_bf16() {
         .favoring(RULE);
     let plain = lower(&dense(64, 64, 0), 0, &[(Rows, 64)], &exact).unwrap();
     assert!(!rules(&plain).contains(&RULE), "all-exact matmul");
-
     let recipe = layered(RULE, Compute::Bf16, Compute::Exact);
     let scoped = Device::guess(&host()).on(m4_pro(true)).with(&recipe);
     let p = lower(&layer_then_sigmoid(4096, 64, 64), 0, &[(Rows, 64)], &scoped).unwrap();
@@ -454,7 +451,6 @@ fn gate2_wins_unfavored() {
             .iter()
             .any(|e| e.starts_with("tiled_metal_gate2"))
     );
-
     for (rows_n, n, want) in [
         (2048u64, 256u64, "tiled_metal_gate2_32x64"),
         (4, 2304, "tiled_metal_gate2_small_m4"),
@@ -469,7 +465,6 @@ fn gate2_wins_unfavored() {
         let (r, w) = (rows_n as u32, n as u32);
         assert_eq!(counts, [r, w, 64, w, 2 * w, 0, 2 * w].map(Some));
     }
-
     let scoped_graph = gate2_graph(64, 256, false, true);
     let recipe = layered(RULE, Compute::Bf16, Compute::Exact);
     let dev = Device::guess(&host()).on(m4_pro(true)).with(&recipe);
@@ -542,12 +537,10 @@ fn cat_wins_unfavored() {
     assert_eq!(entries(&p), ["tiled_metal_cat_32x64"]);
     assert_eq!(p.steps[0].kernel.work(0), (2048 * 64 * 128) as f64);
     assert_eq!(p.steps[0].kernel.load(0).unwrap().trip.width, 16.0);
-
     let wide = concat_k(4096, [2304, 2304, 256], 1, None, Some(Act::Tanh));
     let pw = lower(&wide, 0, &[(Rows, 2048)], &device(m4_pro(true))).unwrap();
     assert_eq!(rules(&pw), [RULE]);
     assert_eq!(entries(&pw), ["tiled_metal_cat_64x64"]);
-
     let rms = concat_k(4096, [2304, 2304, 64], 1, Some(1e-6), None);
     let pr_small = lower(&rms, 0, &[(Rows, 256)], &device(m4_pro(true))).unwrap();
     assert!(!entries(&pr_small).contains(&"tiled_metal_cat_rms"));
@@ -558,7 +551,6 @@ fn cat_wins_unfavored() {
         assert_eq!(entries(&pr), ["tiled_metal_cat_rms"], "rows={rows_n}");
         assert_eq!(pr.steps[0].kernel.needs().group_bytes, 7_936);
     }
-
     let sliced = concat_k(4096, [2304, 2304, 64], 2, Some(1e-6), None);
     let ps = lower(&sliced, 0, &[(Rows, 2048)], &device(m4_pro(true))).unwrap();
     assert_eq!(rules(&ps), [RULE], "sliced cat_rms peels slices");
@@ -566,7 +558,6 @@ fn cat_wins_unfavored() {
     let launch = ps.steps[0].kernel.launches(&ps.steps[0]).remove(0);
     let tail: Vec<_> = launch.args[10..].iter().map(|a| a.u32()).collect();
     assert_eq!(tail, [Some(0), Some(4608), Some(2304), Some(4608)]);
-
     let wide_rms = concat_k(4096, [2304, 2304, 256], 1, Some(1e-6), None);
     let pwr = lower(&wide_rms, 0, &[(Rows, 2048)], &device(m4_pro(true))).unwrap();
     assert!(!entries(&pwr).contains(&"tiled_metal_cat_rms"));
@@ -691,7 +682,7 @@ fn tensor_mm_matches_cpu() {
             .favoring("tensor_mm_metal");
         let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
         let case = format!("{m}x{n}x{k} post={post}");
-        assert_eq!(entries(&plan), [want_entry], "{case}");
+        assert_eq!(entries(&plan), ["tmm_cast_bf16", want_entry], "{case}");
         let w_packed = BF16_FORM.pack(half(vec![n, k]).floats().unwrap());
         let w_ref = Tensor::f32(vec![n, k], BF16_FORM.unpack_all(&w_packed));
         let mut ins = vec![half(vec![m, k])];

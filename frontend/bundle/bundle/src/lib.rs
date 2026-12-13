@@ -3,6 +3,9 @@
 pub mod family;
 pub mod sprite;
 
+use tessera_chat_formats as _;
+use tessera_chat_kimi as _;
+
 pub use tessera_bundle_core::{
     Bundle, ChatConfig, DecoderAudio, DecoderVision, LoadedAudio, LoadedVision, LoraSpec,
     OverlayConfig, Overrides, Pager, Weights, apply_overlays, architectures, each, forward, load,

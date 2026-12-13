@@ -1,6 +1,6 @@
 use crate::hub::{
-    Files, Get, exlr8_files, has_weights, header_only, part_of, pull, read_manifest, safe_path,
-    small_spans, sole_manifest, wanted,
+    Files, Get, exlr8_files, has_weights, header_only, part_of, pull, read_manifest, refused,
+    safe_path, small_spans, sole_manifest, wanted, wanted_file,
 };
 use crate::manifest::{
     Pick, fetch_header, pick_manifest, read_header, read_range, remote_header, safe_manifest,
@@ -88,10 +88,17 @@ fn plain_repo() {
     );
     let pt_only = owned(&["config.json", "model.pt", "README.md"]);
     assert_eq!(wanted(&pt_only, None, true), ["config.json", "model.pt"]);
+    let multi_pt = owned(&["config.json", "yolo26n.pt", "yolo26m.pt", "sub/other.json"]);
+    assert_eq!(
+        wanted_file(&multi_pt, "yolo26n.pt").unwrap(),
+        ["config.json", "yolo26n.pt"]
+    );
+    assert!(wanted_file(&multi_pt, "missing.pt").is_err());
     assert!(has_weights(&["config.json", "model.pt"]));
     assert!(!has_weights(&["config.json", "README.md"]));
     assert!(safe_path("vae/config.json"));
-    for bad in ["../x.json", "a/../b.json", "/etc/x.json", "a\\b.json"] {
+    let bads = ". ./x.json a//b.json foo/ ../x.json a/../b.json /etc/x.json a\\b.json C:x.json";
+    for bad in bads.split(' ').chain(["", "a\0b.json"]) {
         assert!(!safe_path(bad), "{bad}");
     }
 }
@@ -104,6 +111,8 @@ fn exlr8_one_width() {
         "tokenizer-compat/chat_template.jinja",
         "tokenizer-compat/extra.json",
         "tokenizer-compat/extra.jinja",
+        "codec/exlr8-codec.safetensors",
+        "codec/other.safetensors",
         "dense/exlr8-dense-000.safetensors",
         "dense/exlr8-extra-audio.safetensors",
         "dense/exlr8-extra-vision.safetensors",
@@ -127,7 +136,7 @@ fn exlr8_one_width() {
     ]);
     let at = |k| exlr8_files(&names, k, None, &Manifest::default()).join(" ");
     let head = "config.json tokenizer-compat/tokenizer.json tokenizer-compat/chat_template.jinja \
-                dense/exlr8-dense-000.safetensors \
+                codec/exlr8-codec.safetensors dense/exlr8-dense-000.safetensors \
                 dense/exlr8-extra-audio.safetensors dense/exlr8-extra-vision.safetensors \
                 dense/exlr8-vocab.safetensors \
                 manifests/exlr8-manifest-bit309.json engram/exlr8-engram-L001.bin \
@@ -262,8 +271,8 @@ fn check_safe_manifest() {
         "config.json",
         "dense/exlr8-vocab.safetensors",
         "manifests/exlr8-manifest-bit225.json",
-        "manifests/exlr8-manifest-qh225.safetensors",
-        "manifests/exlr8-manifest-qh325.safetensors",
+        "manifests/exlr8-manifest-ov225.safetensors",
+        "manifests/exlr8-manifest-ov325.safetensors",
         "manifests/exlr8-manifest-dup.json",
         "manifests/exlr8-manifest-dup.safetensors",
         "experts/exlr8-layer-003.index.safetensors",
@@ -275,8 +284,8 @@ fn check_safe_manifest() {
         Pick::Json("manifests/exlr8-manifest-bit225.json".into())
     );
     assert_eq!(
-        pick_manifest("r", "qh225", &names).unwrap(),
-        Pick::Safe("manifests/exlr8-manifest-qh225.safetensors".into())
+        pick_manifest("r", "ov225", &names).unwrap(),
+        Pick::Safe("manifests/exlr8-manifest-ov225.safetensors".into())
     );
     assert!(pick_manifest("r", "dup", &names).is_err());
     assert!(pick_manifest("r", "missing", &names).is_err());
@@ -317,9 +326,9 @@ fn check_safe_manifest() {
     assert!(err.to_string().contains("header too large"), "{err}");
     std::fs::remove_dir_all(dir).unwrap();
 
-    let qh_files = exlr8_files(&names, 3, Some("qh225"), &widths);
-    assert!(qh_files.contains(&"manifests/exlr8-manifest-qh225.safetensors"));
-    assert!(!qh_files.contains(&"manifests/exlr8-manifest-qh325.safetensors"));
+    let ov_files = exlr8_files(&names, 3, Some("ov225"), &widths);
+    assert!(ov_files.contains(&"manifests/exlr8-manifest-ov225.safetensors"));
+    assert!(!ov_files.contains(&"manifests/exlr8-manifest-ov325.safetensors"));
     let json_files = exlr8_files(&names, 3, Some("bit225"), &widths);
     assert!(
         !json_files
@@ -327,75 +336,77 @@ fn check_safe_manifest() {
             .any(|n| n.ends_with(".safetensors") && n.starts_with("manifests/"))
     );
     let all_files = exlr8_files(&names, 3, None, &Manifest::default());
-    assert!(all_files.contains(&"manifests/exlr8-manifest-qh225.safetensors"));
+    assert!(all_files.contains(&"manifests/exlr8-manifest-ov225.safetensors"));
+
+    // Dense overrides fetch only winning files.
+    let (v, d0, m0, b0, mf) = (
+        "dense/exlr8-vocab.safetensors",
+        "dense/exlr8-dense-000.safetensors",
+        "dense/mxfp8/exlr8-dense-000.safetensors",
+        "dense/bf16/exlr8-dense-000.safetensors",
+        "manifests/exlr8-manifest-ov248.safetensors",
+    );
+    let unified = owned(&[v, d0, m0, b0, mf]);
+    let mx = Manifest::parse(r#"{"dense":["mxfp8"],"layers":{}}"#).unwrap();
+    assert_eq!(exlr8_files(&unified, 3, Some("ov248"), &mx), [v, m0, mf]);
+    assert_eq!(
+        exlr8_files(&unified, 3, None, &Manifest::default()),
+        [v, d0, mf]
+    );
+
+    // PLE overrides fetch only the selected sharded option.
+    let (p0, ps0) = (
+        "ple/ple-00001-of-00006.safetensors",
+        "ple/small/ple-00001-of-00003.safetensors",
+    );
+    let pr = owned(&[v, p0, ps0, mf]);
+    let sm = Manifest::parse(r#"{"ple":"small","layers":{}}"#).unwrap();
+    assert_eq!(exlr8_files(&pr, 3, Some("ov248"), &sm), [v, ps0, mf]);
+    assert_eq!(exlr8_files(&pr, 3, None, &Manifest::default()), [v, p0, mf]);
 }
 
 fn check_sole_manifest() {
-    // Sole manifest selects `.k4` experts instead of `WIDTH`.
-    let k4_repo = owned(&[
-        "config.json",
-        "dense/exlr8-vocab.safetensors",
-        "dense/exlr8-dense.safetensors",
-        "dense/exlr8-mtp.safetensors",
-        "manifests/exlr8-manifest-k4.json",
-        "manifests/README.md",
-        "experts/exlr8-layer-000.index.safetensors",
-        "experts/exlr8-layer-000.k4.safetensors",
-        "experts/exlr8-layer-001.index.safetensors",
-        "experts/exlr8-layer-001.k4.safetensors",
-    ]);
+    let ws = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+    let k4_repo = ws(
+        "config.json dense/exlr8-vocab.safetensors dense/exlr8-dense.safetensors \
+        dense/exlr8-mtp.safetensors manifests/exlr8-manifest-k4.json manifests/README.md \
+        experts/exlr8-layer-000.index.safetensors experts/exlr8-layer-000.k4.safetensors \
+        experts/exlr8-layer-001.index.safetensors experts/exlr8-layer-001.k4.safetensors",
+    );
     assert_eq!(sole_manifest(&k4_repo), Some("k4"));
-    let manifest_json = r#"{
-        "layers": {
-            "0": { "gate": 4, "up": 4, "down": 4 },
-            "1": { "gate": 4, "up": 4, "down": 4 }
-        }
-    }"#;
-    let layers = Manifest::parse(manifest_json).unwrap();
-    let picked = sole_manifest(&k4_repo);
-    let got = exlr8_files(&k4_repo, 3, picked, &layers);
-    assert!(got.contains(&"experts/exlr8-layer-000.k4.safetensors"));
-    assert!(got.contains(&"experts/exlr8-layer-001.k4.safetensors"));
-    assert!(got.contains(&"dense/exlr8-mtp.safetensors"));
-    assert!(got.contains(&"manifests/exlr8-manifest-k4.json"));
-
-    // Sole safetensors manifest auto-selects too.
-    let safe_only = owned(&[
-        "dense/exlr8-vocab.safetensors",
-        "manifests/exlr8-manifest-qh400.safetensors",
-    ]);
-    assert_eq!(sole_manifest(&safe_only), Some("qh400"));
-
-    // Duplicate `.json`/`.safetensors` still lets `pick_manifest` fail.
-    let dup = owned(&[
-        "manifests/exlr8-manifest-k4.json",
-        "manifests/exlr8-manifest-k4.safetensors",
-    ]);
+    let json = r#"{"layers":{"0":{"gate":4,"up":4,"down":4},"1":{"gate":4,"up":4,"down":4}}}"#;
+    let got = exlr8_files(
+        &k4_repo,
+        3,
+        sole_manifest(&k4_repo),
+        &Manifest::parse(json).unwrap(),
+    );
+    for want in "experts/exlr8-layer-000.k4.safetensors experts/exlr8-layer-001.k4.safetensors \
+        dense/exlr8-mtp.safetensors manifests/exlr8-manifest-k4.json"
+        .split_whitespace()
+    {
+        assert!(got.contains(&want), "{want}");
+    }
+    let s = ws("dense/exlr8-vocab.safetensors manifests/exlr8-manifest-ov400.safetensors");
+    assert_eq!(sole_manifest(&s), Some("ov400"));
+    let dup = ws("manifests/exlr8-manifest-k4.json manifests/exlr8-manifest-k4.safetensors");
     assert_eq!(sole_manifest(&dup), Some("k4"));
     assert!(pick_manifest("r", "k4", &dup).is_err());
+    for line in [
+        "manifests/exlr8-manifest-k3.json manifests/exlr8-manifest-k4.json",
+        "manifests/exlr8-manifest-k3.json manifests/exlr8-manifest-ov400.safetensors",
+        "manifests/exlr8-manifest-.json manifests/exlr8-manifest-sub/k4.json \
+         manifests/exlr8-manifest-...json manifests/exlr8-manifest-k4.txt manifests/other.json",
+    ] {
+        assert_eq!(sole_manifest(&ws(line)), None);
+    }
+}
 
-    // Multiple distinct manifests do not auto-select.
-    let many = owned(&[
-        "manifests/exlr8-manifest-k3.json",
-        "manifests/exlr8-manifest-k4.json",
-    ]);
-    assert_eq!(sole_manifest(&many), None);
-
-    let many_mixed = owned(&[
-        "manifests/exlr8-manifest-k3.json",
-        "manifests/exlr8-manifest-qh400.safetensors",
-    ]);
-    assert_eq!(sole_manifest(&many_mixed), None);
-
-    // Empty, nested, unsafe, or non-manifest filenames are ignored.
-    let ignored = owned(&[
-        "manifests/exlr8-manifest-.json",
-        "manifests/exlr8-manifest-sub/k4.json",
-        "manifests/exlr8-manifest-...json",
-        "manifests/exlr8-manifest-k4.txt",
-        "manifests/other.json",
-    ]);
-    assert_eq!(sole_manifest(&ignored), None);
+#[test]
+fn check_refused_cpu() {
+    let io = |kind| ureq::Error::from(std::io::Error::from(kind));
+    assert!(refused(&io(std::io::ErrorKind::Unsupported)));
+    assert!(!refused(&io(std::io::ErrorKind::ConnectionRefused)));
 }
 
 #[test]

@@ -1,8 +1,10 @@
 //! Texts and multimodal inputs to unit-length vectors.
 
 use crate::Error;
-use crate::api::{Embed, EmbedInput, EmbedOptions, Embedded, Tokens, finish_vec};
-use crate::vision::{self, EncodedImage, ImageSpan};
+use crate::api::{
+    Embed, EmbedInput, EmbedMessage, EmbedOptions, EmbedPart, Embedded, Tokens, finish_vec,
+};
+use crate::vision::decode_image;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -10,8 +12,54 @@ use tessera_bundle::Overrides;
 use tessera_bundle::family::encoder::{self, Shape};
 use tessera_engine::note;
 use tessera_engine::progress::{Progress, Unit};
+use tessera_engine::qwen35_codec::{self as qwen35, EncodedImage, ImageSpan};
 use tessera_engine::{DType, Model, Recipe, Settings, Tensor};
 use tessera_tokenize::hf::Hf;
+
+const DEFAULT_SYSTEM: &str = "Represent the user's input.";
+
+/// Formats multimodal messages with the Qwen3-VL-Embedding chat template.
+pub(crate) fn format_chat(
+    messages: &[EmbedMessage],
+    add_generation_prompt: bool,
+) -> (String, Vec<&[u8]>) {
+    let mut out = String::new();
+    let mut images = Vec::new();
+    let has_system = messages.first().is_some_and(|m| m.role == "system");
+    out.push_str("<|im_start|>system\n");
+    if has_system {
+        for part in &messages[0].parts {
+            if let EmbedPart::Text(t) = part {
+                out.push_str(t);
+            }
+        }
+    } else {
+        out.push_str(DEFAULT_SYSTEM);
+    }
+    out.push_str("<|im_end|>\n");
+    for msg in messages {
+        if msg.role == "system" {
+            continue;
+        }
+        out.push_str("<|im_start|>");
+        out.push_str(&msg.role);
+        out.push('\n');
+        for part in &msg.parts {
+            match part {
+                EmbedPart::Text(t) => out.push_str(t),
+                EmbedPart::Image(bytes) => {
+                    images.push(bytes.as_slice());
+                    out.push_str("<|vision_start|><|image_pad|><|vision_end|>");
+                }
+            }
+        }
+        out.push_str("<|im_end|>\n");
+    }
+    if add_generation_prompt {
+        out.push_str("<|im_start|>assistant\n");
+    }
+    (out, images)
+}
 
 /// Capacity bounds derived from the loaded model's plan.
 #[derive(Clone, Copy, Debug)]
@@ -78,14 +126,14 @@ impl Prep {
                     messages,
                     add_generation_prompt,
                 } => {
-                    let (prompt, raw_imgs) = vision::format_chat(messages, *add_generation_prompt);
+                    let (prompt, raw_imgs) = format_chat(messages, *add_generation_prompt);
                     if !raw_imgs.is_empty() && !self.has_vision {
                         return Err("this model has no vision tower".into());
                     }
                     let mut encoded = Vec::with_capacity(raw_imgs.len());
                     for bytes in &raw_imgs {
-                        let rgb = vision::decode_image(bytes)?;
-                        encoded.push(vision::encode_image(
+                        let rgb = decode_image(bytes)?;
+                        encoded.push(qwen35::encode_image(
                             &rgb,
                             self.min_pixels,
                             self.max_pixels,
@@ -94,7 +142,7 @@ impl Prep {
                     }
                     let base = self.tokens(&prompt)?;
                     let (expanded, seq_spans) =
-                        vision::expand_images(&base, self.image_token, &encoded)?;
+                        qwen35::expand_images(&base, self.image_token, &encoded)?;
                     (expanded, seq_spans, encoded)
                 }
             };
@@ -226,9 +274,9 @@ impl Embedder {
                     shape,
                     has_vision: false,
                     pos_grid: 48,
-                    min_pixels: vision::MIN_PIXELS,
-                    max_pixels: vision::MAX_PIXELS,
-                    image_token: vision::IMAGE_TOKEN,
+                    min_pixels: qwen35::MIN_PIXELS,
+                    max_pixels: qwen35::MAX_PIXELS,
+                    image_token: qwen35::IMAGE_TOKEN,
                     max_merged: 0,
                     hidden: e.hidden,
                 }),
@@ -364,7 +412,7 @@ impl Embedder {
                     .map(|_| Tensor::zeros(vec![1, hidden], DType::F32))
                     .collect()
             } else {
-                let vis_in = vision::pack_vision(&chunk_imgs);
+                let vis_in = qwen35::pack_vision(&chunk_imgs);
                 let raw = self.vision.as_mut().unwrap().model.run(&vis_in)?;
                 let mut reshaped = Vec::with_capacity(raw.len());
                 for t in raw {
@@ -372,7 +420,7 @@ impl Embedder {
                 }
                 reshaped
             };
-            let mut text_in = vision::pack_text(&ids[start..end], &spans[start..end]);
+            let mut text_in = qwen35::pack_text(&ids[start..end], &spans[start..end]);
             text_in.extend(vis_outs);
             let got = self.model.run(&text_in)?;
             let floats = got[0].floats()?;

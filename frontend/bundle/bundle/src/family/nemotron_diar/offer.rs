@@ -82,6 +82,10 @@ impl Offer for DiarOffer<'_> {
     fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
         self.inner.mixed_widths(name)
     }
+
+    fn is_decoded_float(&self, name: &str) -> bool {
+        self.inner.is_decoded_float(name)
+    }
 }
 
 /// Weight mapping rules for `nemotron_diar::program`.

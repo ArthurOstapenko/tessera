@@ -15,6 +15,9 @@ pub mod kindling;
 mod kindling_test;
 #[cfg(test)]
 mod lib_test;
+mod loader;
+#[cfg(test)]
+mod loader_test;
 mod manifest;
 pub mod profile;
 #[cfg(test)]
@@ -51,7 +54,7 @@ pub enum Error {
     #[error("{0}: {1}")]
     Io(PathBuf, std::io::Error),
     #[error("{0}: {1}")]
-    Toml(PathBuf, toml::de::Error),
+    Toml(PathBuf, Box<toml::de::Error>),
     #[error("{0}: {1}")]
     Source(String, &'static str),
     #[error("{0}: {1}")]
@@ -67,6 +70,8 @@ pub enum Error {
     Kindling(String),
     #[error("recipe profile: {0}")]
     Profile(String),
+    #[error("recipe draft: {0}")]
+    Draft(String),
     #[error("weights need exactly one of path or hf")]
     Weights,
     #[error("no cache directory: set TESSERA_RECIPES")]
@@ -81,12 +86,22 @@ pub struct Weights {
     pub path: Option<PathBuf>,
     /// `owner/name@commit` on Hugging Face.
     pub hf: Option<String>,
+    /// One weight file inside the repository or directory.
+    pub file: Option<String>,
     /// More `owner/name@commit` repositories, each passed to serve
     /// as `--<name> <dir>`.
     #[serde(default)]
     pub extra: BTreeMap<String, String>,
     /// The expert width an exlr8 release is fetched at.
     pub width: Option<u32>,
+}
+
+/// Drafter-specific lowering overrides under `[draft]`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Draft {
+    /// Drafter lowering choices. `None` inherits target defaults.
+    pub lower: Option<tessera_engine::Recipe>,
 }
 
 /// One `recipe.toml`.
@@ -101,6 +116,8 @@ pub struct Recipe {
     pub names: Option<PathBuf>,
     /// Lowering choices. `None` keeps the model's own.
     pub lower: Option<tessera_engine::Recipe>,
+    /// Drafter-specific lowering choices under `[draft.lower]`.
+    pub draft: Option<Draft>,
     /// A wasm module of lowering rules, relative to the recipe.
     pub module: Option<PathBuf>,
     /// A step script, relative to the recipe.
@@ -144,11 +161,12 @@ impl Recipe {
 
     /// `text` as the recipe file at `path`.
     pub fn parse(text: &str, path: &Path) -> Result<Self, Error> {
-        let bad = |e| Error::Toml(path.into(), e);
+        let bad = |e| Error::Toml(path.into(), Box::new(e));
         let mut recipe: Recipe = toml::from_str(text).map_err(bad)?;
         let table: toml::Table = toml::from_str(text).map_err(bad)?;
         let pins = table.get("lower").and_then(|l| l.get("pins"));
         recipe.names_kept = pins.is_some_and(|p| p.get("kept").is_some());
+        check_draft_lower(recipe.draft.as_ref().and_then(|d| d.lower.as_ref()))?;
         recipe.dir = path.parent().unwrap_or(path).to_path_buf();
         Ok(recipe)
     }
@@ -218,16 +236,25 @@ impl Recipe {
         token: Option<&str>,
         progress: &Progress,
     ) -> Result<PathBuf, Error> {
-        match (&self.weights.path, &self.weights.hf) {
-            (Some(path), None) => Ok(self.dir.join(path)),
+        if let Some(file) = &self.weights.file
+            && (file.is_empty() || !safe_path(file))
+        {
+            return Err(Error::Source(file.into(), "unsafe weight file path"));
+        }
+        let dir = match (&self.weights.path, &self.weights.hf) {
+            (Some(path), None) => self.dir.join(path),
             (None, Some(hf)) => {
                 let manifest = self.serve.get("manifest").and_then(toml::Value::as_str);
                 let cache = cache.ok_or(Error::NoCache)?;
-                let pick = (self.weights.width, manifest);
-                hub::snapshot(hf, cache, token, progress, pick, selection)
+                let pick = (self.weights.width, manifest, self.weights.file.as_deref());
+                hub::snapshot(hf, cache, token, progress, pick, selection)?
             }
-            _ => Err(Error::Weights),
-        }
+            _ => return Err(Error::Weights),
+        };
+        Ok(match &self.weights.file {
+            Some(file) => dir.join(file),
+            None => dir,
+        })
     }
 
     /// Whether serving runs an adapter, as local Magic Prompt does.
@@ -260,7 +287,8 @@ impl Recipe {
         let mut flags = Vec::new();
         for (name, spec) in &self.weights.extra {
             let cache = cache.ok_or(Error::NoCache)?;
-            let dir = hub::snapshot(spec, cache, token, progress, (None, None), (files, false))?;
+            let pick = (None, None, None);
+            let dir = hub::snapshot(spec, cache, token, progress, pick, (files, false))?;
             flags.push((format!("--{}", name.replace('_', "-")), dir));
         }
         Ok(flags)
@@ -319,6 +347,21 @@ impl Recipe {
         }
         flags
     }
+}
+
+/// Rejects `spec:*` knobs under `[draft.lower]`.
+pub(crate) fn check_draft_lower(lower: Option<&tessera_engine::Recipe>) -> Result<(), Error> {
+    let Some(lower) = lower else {
+        return Ok(());
+    };
+    for (spot, _) in Vec::<(String, u64)>::from(lower.shape.clone()) {
+        if spot.starts_with("spec:") {
+            return Err(Error::Draft(format!(
+                "[draft.lower] cannot set `{spot}`: put spec:* knobs in [lower]"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Tags an IO failure with its path.

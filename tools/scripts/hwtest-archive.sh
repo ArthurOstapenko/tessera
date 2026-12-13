@@ -14,19 +14,20 @@ export CARGO_PROFILE_DEV_OPT_LEVEL=1
 export CARGO_PROFILE_TEST_DEBUG=0
 export CARGO_PROFILE_TEST_OPT_LEVEL=1
 
-common_filter='package(tessera-gpukit) | binary_id(tessera-engine::sampling_test) | binary_id(tessera-rules::cases_test) | binary_id(tessera-linear::cases_test)'
+common_filter='package(tessera-gpukit) | binary_id(tessera-engine::sampling_test) | binary_id(tessera-rules::cases_test) | binary_id(tessera-fused::cases_test) | binary_id(tessera-linear::cases_test)'
 
 set -- \
     -p tessera-gpukit \
     -p tessera-engine \
     -p tessera-rules \
+    -p tessera-fused \
     -p tessera-linear
 
 case "$backend" in
     cuda)
-        set -- "$@" -p tessera-cuda-kernels -p tessera-cuda-attention \
+        set -- "$@" -p tessera-cuda-kernels -p tessera-cuda-attention -p tessera-cuda-gqa256 -p tessera-cuda-rocm-qsa -p tessera-cuda-delta \
             --features tessera-engine/cuda
-        filter="$common_filter | binary_id(tessera-cuda-kernels::cases_test) | binary_id(tessera-cuda-attention::cases_test)"
+        filter="$common_filter | binary_id(tessera-cuda-kernels::cases_test) | binary_id(tessera-cuda-attention::cases_test) | binary_id(tessera-cuda-gqa256::cases_test) | binary_id(tessera-cuda-rocm-qsa::cases_test) | binary_id(tessera-cuda-delta::cases_test)"
         ;;
     rocm)
         set -- "$@" -p tessera-cuda-kernels \

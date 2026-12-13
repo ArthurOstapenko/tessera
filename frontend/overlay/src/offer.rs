@@ -131,6 +131,10 @@ impl Offer for OverlayOffer {
         self.base.mixed_widths(name)
     }
 
+    fn is_decoded_float(&self, name: &str) -> bool {
+        self.base.is_decoded_float(name)
+    }
+
     fn floats(&self, name: &str) -> Result<Vec<f32>, CpError> {
         let mut w = self.base.floats(name)?;
         if let Some(terms) = self.terms.get(name) {

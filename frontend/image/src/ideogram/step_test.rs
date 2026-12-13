@@ -40,8 +40,8 @@ fn exif_turns_photos() {
         2..2,
         [&[0xff, 0xe1, 0, tiff.len() as u8 + 2][..], tiff].concat(),
     );
-    let upright = tessera_tasks::vision::decode_image(&bytes).unwrap();
-    let size = tessera_tasks::vision::image_size(&bytes).unwrap();
+    let upright = tessera_engine::codec::decode_image(&bytes).unwrap();
+    let size = tessera_engine::codec::image_size(&bytes).unwrap();
     assert_eq!((size, upright.width, upright.height), ((2, 4), 2, 4));
 }
 
@@ -55,8 +55,8 @@ fn text_rows_step() {
 #[test]
 fn strict_alpha() {
     use super::intake::Job;
+    use tessera_engine::codec::RgbImage;
     use tessera_tasks::api::ImageRequest;
-    use tessera_tasks::vision::RgbImage;
     let png = |alpha: [u8; 4]| {
         let image = RgbaImage::from_fn(256, 256, |x, _| {
             Rgba([255, 255, 255, alpha[x as usize % 4]])

@@ -2,16 +2,14 @@
 
 mod common;
 
-use tessera_kernels as _;
-use tessera_linear as _;
-use tessera_metal_linear as _;
-
 use common::*;
 use tessera_graph::DimName::{Heads, Hidden, Rows};
 use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::run;
+use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM as B, F32_FORM as F, FP8_FORM as P, Load as Stored};
 use tessera_lower::{Compute, Device, Pins, lower};
+use tessera_metal_linear as _;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::{EntryKind, Model, Port, Role};
 
@@ -117,7 +115,6 @@ fn check_cases(cases: &[Case], seed: u64, exact_single: bool, bf16_compute: bool
         };
         let x_ref = [rounded(act_form, &noise(x_shape, &mut draws))];
         let want = run(&g, &w_ref, 0, &x_ref).unwrap();
-
         let mut pins = Pins::all(w_form);
         if act_form.name() != "f32" {
             pins = pins.activations(act_form);
@@ -138,7 +135,6 @@ fn check_cases(cases: &[Case], seed: u64, exact_single: bool, bf16_compute: bool
         } else {
             assert!(names.contains(&expected), "want {expected} in {names:?}");
         }
-
         let got = run_floats(plan, &settings, &w_ref, &x_ref);
         let (got_f, want_f) = (got.floats().unwrap(), want[0].floats().unwrap());
         let scale = want_f.iter().fold(1.0f32, |m, v| m.max(v.abs()));

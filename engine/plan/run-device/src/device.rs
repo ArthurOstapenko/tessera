@@ -19,7 +19,7 @@ use tessera_gpukit::device::{Device, DeviceBuffer, KernelAttrs, QueueFence, cach
 use tessera_gpukit::launch::{KernelArgs, Launch, launch_1d, launch_grid};
 use tessera_graph::DimName;
 use tessera_lower::{Arg, Knobs, Launch as Call, Launching, Plan, Shape, Slot, Step};
-use tessera_mem::{Buffer, DType};
+use tessera_mem::{Buffer, DType, Tensor, View};
 use tessera_profile::Marks;
 use tessera_run::grid::{self, Grid};
 use tessera_run::kernels::{self, Kernels};
@@ -37,6 +37,7 @@ mod build_test;
 mod fuse_ar;
 #[cfg(test)]
 mod fuse_ar_test;
+mod io_stage;
 mod l2;
 mod replan;
 #[cfg(test)]
@@ -122,6 +123,8 @@ pub(crate) struct Runner<D: Device> {
     pub(crate) stash: crate::frame::FrameStash<D>,
     /// Reusable per-slot device buffers for skipped target taps.
     pub(crate) tap_stage: crate::tap_stage::TapStage<D>,
+    /// Reusable pinned host staging buffer for discrete GPU H2D/D2H transfers.
+    pub(crate) io_stage: RefCell<io_stage::IoStage<D>>,
     /// The token sampler, or `Some(None)` where it cannot compile.
     sampler: Option<Option<sample::DeviceSampler<D>>>,
     /// Per-runner recipe knobs for runtime execution policies.
@@ -215,6 +218,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             snaps: crate::kv::StateSnaps::default(),
             stash: crate::frame::FrameStash::default(),
             tap_stage: crate::tap_stage::TapStage::default(),
+            io_stage: RefCell::new(io_stage::IoStage::new(ctx)),
             sampler: None,
             knobs: Knobs::default(),
             chip: ctx.platform().arch.clone(),
@@ -453,6 +457,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     .with_l2_persist(l2, || self.profiled(steps, sums))
                     .map(|()| None);
                 self.settle_run(true, res)?;
+                self.io_stage.borrow_mut().note_synced();
                 self.maintain_pager(wait, end)?;
                 return Ok((None, None));
             }
@@ -464,6 +469,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 })
             };
             let secs = self.settle_run(drain, self.waited(drain, timed, plain))?;
+            if drain {
+                self.io_stage.borrow_mut().note_synced();
+            }
             self.maintain_pager(wait, end)?;
             return Ok((secs, None));
         }
@@ -494,6 +502,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             .get_mut(&key)
             .is_some_and(|s| s.ptrs == self.ptrs && s.ranges.contains_key(&range));
         if !hit {
+            self.io_stage.borrow_mut().drain()?;
             let cap_start = profiled.then(Instant::now);
             if let Some(grid) = sums.as_deref_mut() {
                 grid.pause()?;
@@ -536,6 +545,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 .with_l2_persist(l2, || Ok(r.ctx.replay_chunks(graph, chunks)?))
         };
         let secs = self.settle_run(wait, self.waited(wait, timed, replay))?;
+        if wait {
+            self.io_stage.borrow_mut().note_synced();
+        }
         if profiled && let Some(stamps) = &mut self.stamps {
             stamps.record(self.base.plan.id, steps.start, steps.end);
         }
@@ -594,7 +606,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if waves.active() {
             self.ctx.set_concurrent(true);
         }
-        let direct = fuse_ar::plan_direct(self, &order, &sync, &split, grid_ref)?;
+        let mut direct = fuse_ar::plan_direct(self, &order, &sync, &split, grid_ref)?;
         let bar = |ok: bool| if ok { self.ctx.barrier() } else { Ok(()) };
         let run = (|| -> Result<(), Capture> {
             let mut at = 0usize;
@@ -616,27 +628,26 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     &ordered,
                     &sync,
                     &split,
-                    &direct,
+                    &mut direct,
                     &mut waves,
                     stamps,
                     at,
                     i,
                     sums.as_deref_mut(),
                 )?;
-                let advance = if fused_next.is_some() { 2 } else { 1 };
+                let (advance, last_rel) = fused_next.map_or((1, None), |(s, r)| (1 + s, Some(r)));
                 bar(sp && waves.reset(at + advance))?;
                 split_ar::stamp_end(
                     self.ctx,
                     stamps,
                     sync.active,
                     wait_fused,
-                    fused_next,
+                    last_rel,
                     rel,
                     len,
                 )?;
-                sync.after(self.ctx, at, lane)?;
-                if fused_next.is_some() {
-                    sync.after(self.ctx, at + 1, lane)?;
+                for d in 0..advance {
+                    sync.after(self.ctx, at + d, lane)?;
                 }
                 at += advance;
             }
@@ -712,44 +723,19 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     }
 
     fn marks(&mut self, step: usize) -> Result<Option<Marks>, Error> {
-        self.check_ready()?;
-        if Dialect::of(D::BACKEND) != Dialect::Cuda {
-            return Ok(None);
-        }
-        if self.resident[step] {
-            return self.resident_marks(step);
-        }
-        let (entry, text, over) = self.step_source(step);
-        let flags = over
-            .as_ref()
-            .map_or_else(Vec::new, overrides::LaunchOverride::flags);
-        let launches = self.base.launches(step)?;
-        let args: Result<Vec<_>, _> = launches.iter().map(|l| self.bound(&l.args)).collect();
-        let mut args = args?;
-        let ctx = self.ctx;
-        let mut found = Marks::default();
-        let shared = self.base.plan.steps[step].kernel.needs().dynamic_shared as u32;
-        let mut ran = false;
-        for (launch, a) in launches.iter().zip(&mut args) {
-            let (shape, sh) = overrides::apply_launch(launch.shape, shared, over.as_ref());
-            let one = marks::step_marks(
-                ctx,
-                &mut self.marked,
-                &mut self.ledger,
-                (&entry, &text, &flags),
-                |k| {
-                    ctx.programmatic(false);
-                    fire_shape(ctx, k, shape, sh, a)
-                },
-            )?;
-            let Some(one) = one else {
-                return Ok(None);
-            };
-            ran = true;
-            found.lost += one.lost;
-            found.regions.extend(one.regions);
-        }
-        Ok(ran.then_some(found).or_else(|| Some(Marks::default())))
+        self.marks_impl(step)
+    }
+
+    fn write(&mut self, slot: Slot, src: View) -> Result<(), Error> {
+        self.write_staged(slot, src)
+    }
+
+    fn read(&self, slot: Slot) -> Result<Tensor, Error> {
+        self.read_staged(slot)
+    }
+
+    fn read_many(&self, slots: &[Slot]) -> Result<Vec<Tensor>, Error> {
+        self.read_many_staged(slots)
     }
 
     fn step_attrs(&self, step: usize) -> Option<KernelAttrs> {

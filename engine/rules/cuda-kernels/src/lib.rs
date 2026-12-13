@@ -3,8 +3,6 @@
 mod attn_res;
 #[cfg(test)]
 mod bounds_test;
-mod delta;
-mod delta_tree_wy;
 mod gate_down;
 mod gate_mm;
 mod hc_mix;
@@ -12,6 +10,7 @@ mod hc_post;
 mod kfly_meld;
 mod kit;
 mod mhc;
+mod mhc_post_rms;
 mod mm_bf16_narrow;
 mod norm_gate;
 mod route;

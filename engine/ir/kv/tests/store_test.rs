@@ -183,6 +183,8 @@ fn tiered_ram_ssd_cascade() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+// Spare-RAM tiering has no Windows probe.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn spare_ram_caches() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))

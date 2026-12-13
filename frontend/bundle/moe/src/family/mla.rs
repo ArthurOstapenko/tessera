@@ -10,10 +10,11 @@ use tessera_bundle_core::{
     DecoderVision, Loaded, LoadedVision, Overrides, Stream, Weights, numbered, pins, pull_raw,
 };
 use tessera_checkpoint::{Offer, Slice};
+use tessera_engine::form::BF16_FORM;
 use tessera_engine::glm53_vision::{Config as VisionConfig, vision_program};
 use tessera_engine::hf::ROPE_THETA;
 use tessera_engine::mla::{Config, Index, Moe, RotatedMoe, program, stepper, stepper_host_embed};
-use tessera_engine::{Graph, Linear, Pins, PleConfig, Stack, Steps, Weight};
+use tessera_engine::{Graph, Linear, Pins, PleConfig, Site, Stack, Steps, Weight};
 
 const GLM53_HIDDEN: u64 = 6144;
 const GLM53F_HIDDEN: u64 = 4096;
@@ -95,13 +96,15 @@ const MLA_EMBED_STEM: &str = "model.embed_tokens";
 pub fn host_embed(
     dir: &Path,
     manifest: Option<&str>,
+    vocab: Option<&Path>,
     user: &[Rule],
     cfg: &Config,
 ) -> Result<Option<PleConfig>, Box<dyn Error + Send + Sync>> {
     let want = [cfg.stack.vocab as usize, cfg.stack.hidden as usize];
-    tessera_bundle_core::family::host_embed_named(
+    tessera_bundle_core::family::host_embed_named_vocab(
         dir,
         manifest,
+        vocab,
         user,
         &[MLA_EMBED_STEM],
         Some(want),
@@ -113,7 +116,13 @@ fn ple(ask: &Ask, _: &Weights) -> Result<Option<PleConfig>, Box<dyn Error + Send
         return Ok(None);
     }
     let cfg = config(ask.json, ask.sizes[0], ask.sizes[1])?;
-    host_embed(ask.dir, ask.manifest, ask.user, &cfg)
+    host_embed(
+        ask.dir,
+        ask.manifest,
+        ask.overrides.target_vocab(),
+        ask.user,
+        &cfg,
+    )
 }
 
 tessera_bundle_core::arch!(
@@ -198,6 +207,7 @@ pub fn config(json: &str, seqs: u64, context: u64) -> Result<Config, serde_json:
         index,
         eps: h.rms_norm_eps,
         multimodal: false,
+        tree_verify: false,
     })
 }
 
@@ -330,6 +340,10 @@ impl Stream for Release {
         take: &mut dyn FnMut(u32, Weight) -> Result<(), Box<dyn Error + Send + Sync>>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         numbered(&self.graph, &*self.offer, &[&self.rules], shares, take)
+    }
+
+    fn decoded_float(&self) -> Vec<bool> {
+        tessera_bundle_core::names::decoded_float(&self.graph, &*self.offer, &[&self.rules])
     }
 }
 
@@ -549,6 +563,11 @@ pub(crate) fn load_vision(
     let graph = vision_program::<Linear>(&vcfg);
     let rules = vision_rules(vcfg.depth);
     let (raw, pins) = pull_raw(&graph, offer.as_ref(), vcfg.depth, &[&rules], &|_| None)?;
+    let pins = if out_hidden == GLM53_HIDDEN {
+        pins.native_activations().site(Site::Residual, BF16_FORM)
+    } else {
+        pins
+    };
     let weights = raw.into_iter().map(Loaded::into_weight).collect();
     let newline = if expect_row_break {
         let vec = offer.floats("model.visual.row_break_embed")?;
@@ -599,11 +618,19 @@ fn open(
     {
         config.multimodal = true;
     }
+    if step.is_some() && overrides.is_some_and(Overrides::uses_tree_verify) {
+        config.tree_verify = true;
+    }
+    let target_vocab = overrides.and_then(Overrides::target_vocab);
     let offer: Box<dyn Offer> = match width {
         Some(w) if tessera_checkpoint::exlr8::is_release(dir) => {
-            Box::new(tessera_checkpoint::exlr8::open_manifest(dir, manifest)?.width(w))
+            let mut rel = tessera_checkpoint::exlr8::open_manifest(dir, manifest)?.width(w);
+            if let Some(vocab) = target_vocab {
+                rel = rel.with_vocab_override(vocab)?;
+            }
+            Box::new(rel)
         }
-        _ => tessera_bundle_core::offer(dir, manifest)?,
+        _ => tessera_checkpoint::open_with_vocab(dir, manifest, target_vocab)?,
     };
     let rotated = has_rotated_experts(&offer.slices());
     let mut rules = rules(&config, rotated);
@@ -614,7 +641,7 @@ fn open(
     }
     let host_embed = match step {
         Some((user, _, _)) if !overrides.is_some_and(Overrides::uses_device_embed) => {
-            host_embed(dir, manifest, user, &config)?.is_some()
+            host_embed(dir, manifest, target_vocab, user, &config)?.is_some()
         }
         _ => false,
     };

@@ -4,22 +4,21 @@ use super::*;
 
 #[test]
 fn dflash_sampling_seeded() {
-    let (t_graph, d_graph) = toy_pair(24, None);
-    let tw = weights(&t_graph, &mut Noise(113));
-    let dw = weights(&d_graph, &mut Noise(127));
-    let settings = host_settings();
+    let toy = Toy::new(toy_pair(2, 24, None), 24, (113, 127));
     let prompt = [2u32, 5, 1, 4, 3];
-    let greedy = run_solo_refs(&t_graph, &d_graph, &tw, &dw, 24, &settings, &[(&prompt, 8)])
-        .pop()
-        .unwrap();
-    let run_solo = |sampling| {
-        let mut te = open_target(&t_graph, &tw, 24, &settings);
-        let mut dr = open_drafter(&d_graph, &dw, 24, 4, 0, &settings);
-        let r = Request {
-            sampling,
-            ..req(&prompt, 8)
-        };
-        collect_ids(&spec_events(|e| Speculate::new(&mut te, &mut dr).unwrap().generate(r, e)).0)
+    let greedy = toy.solo(&[(&prompt, 8)]).pop().unwrap();
+    let solo_events = |r| {
+        let (mut te, mut dr) = (toy.target(), toy.drafter());
+        spec_events(|e| {
+            tessera_speculate::Speculate::new(&mut te, &mut dr)
+                .unwrap()
+                .generate(r, e)
+        })
+        .0
+    };
+    let ask = |sampling| Request {
+        sampling,
+        ..req(&prompt, 8)
     };
     let top1 = tessera_engine::Sampling {
         temperature: 0.9,
@@ -27,30 +26,20 @@ fn dflash_sampling_seeded() {
         seed: Some(7),
         ..Default::default()
     };
-    assert_eq!(run_solo(top1), greedy);
+    assert_eq!(collect_ids(&solo_events(ask(top1))), greedy);
     let sampled = tessera_engine::Sampling {
         temperature: 1.5,
         top_p: 0.95,
         seed: Some(42),
         ..Default::default()
     };
-    let a = run_solo(sampled);
-    assert_eq!(a, run_solo(sampled));
+    let a = collect_ids(&solo_events(ask(sampled)));
+    assert_eq!(a, collect_ids(&solo_events(ask(sampled))));
     assert_eq!(a.len(), 8);
     // BatchDFlash with 2-rank TP agrees with single-rank sampled output.
-    let (evs, _) = spec_events(|e| {
-        Speculate::new(
-            &mut open_target(&t_graph, &tw, 24, &settings),
-            &mut open_drafter(&d_graph, &dw, 24, 4, 0, &settings),
-        )
-        .unwrap()
-        .generate(
-            Request {
-                logprobs: Some(3),
-                ..req(&prompt, 4)
-            },
-            e,
-        )
+    let evs = solo_events(Request {
+        logprobs: Some(3),
+        ..req(&prompt, 4)
     });
     assert_eq!(
         evs.iter()
@@ -58,32 +47,20 @@ fn dflash_sampling_seeded() {
             .count(),
         4
     );
-    let lead = |batch: &mut BatchDFlash<'_>| {
-        let r = Request {
-            sampling: sampled,
-            ..req(&prompt, 8)
-        };
-        ids_of(&run_all(batch, vec![r]))
-    };
-    let got_tp = with_tp_batch((&t_graph, &d_graph), 24, (113, 127), None, lead);
-    assert_eq!(got_tp, [a]);
+    let lead = |batch: &mut BatchDFlash<'_>| ids_of(&run_all(batch, vec![ask(sampled)]));
+    assert_eq!(with_tp_batch(&toy, None, lead), [a]);
 }
 
 /// Batched DFlash forces close at the budget, then bans stops.
 #[test]
 fn dflash_holds_think_limit() {
-    let (t_graph, d_graph) = toy_pair(24, None);
-    let (tw, dw) = (
-        weights(&t_graph, &mut Noise(131)),
-        weights(&d_graph, &mut Noise(137)),
-    );
-    let s = host_settings();
+    let toy = Toy::new(toy_pair(2, 24, None), 24, (131, 137));
     let ask = |think, stop: &[u32]| Request {
         think,
         stop: stop.to_vec(),
         ..req(&[2, 5, 1, 4, 3], 8)
     };
-    let mut base = open_target(&t_graph, &tw, 24, &s);
+    let mut base = toy.target();
     let plain = gen_ids(&mut base, ask(None, &[]));
     let close = u32::from(plain[2] == 0);
     let think = Some(ThinkLimit {
@@ -99,66 +76,33 @@ fn dflash_holds_think_limit() {
         want[3] != stop[0] && !want[3..].contains(&plain[0]),
         "{want:?}"
     );
-    let (mut te, mut dr) = (
-        open_target(&t_graph, &tw, 24, &s),
-        open_drafter(&d_graph, &dw, 24, 4, 0, &s),
-    );
-    let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
-    let got = ids_of(&run_all(
-        &mut batch,
-        vec![ask(think, &stop), ask(None, &[])],
-    ));
+    let got = toy.run(toy.target(), None, vec![ask(think, &stop), ask(None, &[])]);
     assert_eq!(got, [want, plain]);
 }
 
 #[test]
 fn batch_dflash_packs_prefill() {
-    let (t_graph, d_graph) = toy_pair(32, None);
-    let tw = weights(&t_graph, &mut Noise(131));
-    let dw = weights(&d_graph, &mut Noise(137));
-    let settings = host_settings();
+    let toy = Toy::new(toy_pair(2, 32, None), 32, (131, 137));
     let p_long: Vec<u32> = (0..18).map(|i| (i % 7) + 1).collect();
     let p_short: Vec<u32> = vec![3, 5, 2];
     let p_mid: Vec<u32> = vec![4, 1, 6, 2, 7];
 
-    let step_once = |items: &[(&[u32], usize)]| -> (Vec<Vec<u32>>, Vec<Vec<u32>>) {
-        let mut te = open_target(&t_graph, &tw, 32, &settings);
-        let mut dr = open_drafter(&d_graph, &dw, 32, 4, 0, &settings);
-        let mut batch = BatchDFlash::new(&mut te, &mut dr)
-            .unwrap()
-            .with_prefill_chunk(10);
-        let mut rxs = Vec::new();
-        for r in asks(items) {
-            let (s, rx) = sink();
-            batch.submit(r, s);
-            rxs.push(rx);
-        }
-        assert!(batch.step().unwrap());
-        let first: Vec<Vec<u32>> = rxs
-            .iter()
-            .map(|r| collect_ids(&r.try_iter().collect::<Vec<_>>()))
-            .collect();
-        let mut full = first.clone();
-        while batch.step().unwrap() {}
-        for (i, rx) in rxs.into_iter().enumerate() {
-            full[i].extend(collect_ids(&rx.try_iter().collect::<Vec<_>>()));
-        }
-        (first, full)
+    let step_once = |items| {
+        toy.with_batch(toy.target(), Some(10), |b| stepped(b, items))
+            .0
     };
 
     // Two short prompts pack into one prefill step.
     let pair: &[(&[u32], usize)] = &[(&p_mid, 4), (&p_short, 4)];
-    let want_pair = run_solo_refs(&t_graph, &d_graph, &tw, &dw, 32, &settings, pair);
-    let (first, got) = step_once(pair);
-    assert!(!first[0].is_empty() && !first[1].is_empty());
-    assert_eq!(got, want_pair);
+    let (steps, first, got) = step_once(pair);
+    assert!(steps > 1 && !first[0].is_empty() && !first[1].is_empty());
+    assert_eq!(got, toy.solo(pair));
 
     // Short prompt finishes prefill ahead of a queued long prompt.
     let mixed: &[(&[u32], usize)] = &[(&p_long, 4), (&p_short, 4)];
-    let want_mixed = run_solo_refs(&t_graph, &d_graph, &tw, &dw, 32, &settings, mixed);
-    let (first, got) = step_once(mixed);
-    assert!(first[0].is_empty() && !first[1].is_empty());
-    assert_eq!(got, want_mixed);
+    let (steps, first, got) = step_once(mixed);
+    assert!(steps > 1 && first[0].is_empty() && !first[1].is_empty());
+    assert_eq!(got, toy.solo(mixed));
 
     // Sampled multi-lane prefill packs cleanly and matches 2-rank TP.
     let sampled = tessera_engine::Sampling {
@@ -167,20 +111,15 @@ fn batch_dflash_packs_prefill() {
         seed: Some(99),
         ..Default::default()
     };
-    let run_sampled = |batch: &mut BatchDFlash<'_>| {
+    let reqs = || {
         let reqs = asks(pair).into_iter().map(|r| Request {
             sampling: sampled,
             ..r
         });
-        ids_of(&run_all(batch, reqs.collect()))
+        reqs.collect::<Vec<_>>()
     };
-    let mut te = open_target(&t_graph, &tw, 32, &settings);
-    let mut dr = open_drafter(&d_graph, &dw, 32, 4, 0, &settings);
-    let mut solo_batch = BatchDFlash::new(&mut te, &mut dr)
-        .unwrap()
-        .with_prefill_chunk(10);
-    let want_sampled = run_sampled(&mut solo_batch);
-    let got_tp = with_tp_batch((&t_graph, &d_graph), 32, (131, 137), Some(10), run_sampled);
+    let want_sampled = toy.run(toy.target(), Some(10), reqs());
+    let got_tp = with_tp_batch(&toy, Some(10), |b| ids_of(&run_all(b, reqs())));
     assert_eq!(got_tp, want_sampled);
 }
 
@@ -195,24 +134,21 @@ fn batch_dflash2_and_kfly() {
         cfg.tied,
     );
     let t_graph = stepper::<Norm, Swiglu>(&cfg);
-    let tw = weights(&t_graph, &mut Noise(157));
     let prompts: &[(&[u32], usize)] = &[(&[2, 5, 1, 7], 8), (&[4, 2, 6, 3], 8)];
-
-    let mut d2 = dflash::Config::toy(&spec, 4, 0, 2, 32);
-    d2.conv = Some(dflash::ConvConfig {
+    let conv = Some(dflash::ConvConfig {
         taps: 2,
         group_size: 4,
     });
+
+    let mut d2 = dflash::Config::toy(&spec, 4, 0, 2, 32);
+    d2.conv = conv;
     d2.selector = Some(dflash::SelectorConfig {
         rank: 4,
         top_k: 3,
         svd_rank: None,
     });
     let mut d3 = dflash::Config::toy(&spec, 4, 0, 2, 32);
-    d3.conv = Some(dflash::ConvConfig {
-        taps: 2,
-        group_size: 4,
-    });
+    d3.conv = conv;
     d3.bridge = Some(dflash::BridgeConfig {
         code_size: 4,
         rank: 4,
@@ -228,14 +164,14 @@ fn batch_dflash2_and_kfly() {
     });
 
     for (label, d_cfg, seed) in [("dflash2", d2, 163), ("kfly", d3, 167), ("dspark", d4, 173)] {
-        let d_graph = dflash::stepper::<Norm>(&d_cfg);
-        let dw = weights(&d_graph, &mut Noise(seed));
+        let graphs = (t_graph.clone(), dflash::stepper::<Norm>(&d_cfg));
+        let mut toy = Toy::new(graphs, 32, (157, seed));
         for settings in runs() {
+            toy.s = settings;
             let mut solo_launches = 0u64;
             let mut want = Vec::with_capacity(prompts.len());
             for &(p, max) in prompts {
-                let mut te = open_target(&t_graph, &tw, 32, &settings);
-                let mut dr = open_drafter(&d_graph, &dw, 32, 4, 0, &settings);
+                let (mut te, mut dr) = (toy.target(), toy.drafter());
                 let (ev, _) = spec_events(|e| {
                     Speculate::new(&mut te, &mut dr)
                         .unwrap()
@@ -244,10 +180,8 @@ fn batch_dflash2_and_kfly() {
                 solo_launches += dr.launches();
                 want.push(collect_ids(&ev));
             }
-            let mut te = open_target(&t_graph, &tw, 32, &settings);
-            let mut dr = open_drafter(&d_graph, &dw, 32, 4, 0, &settings);
-            let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
-            let got = ids_of(&run_all(&mut batch, asks(prompts)));
+            let run = |b: &mut BatchDFlash<'_>| ids_of(&run_all(b, asks(prompts)));
+            let (got, dr) = toy.with_batch(toy.target(), None, run);
             assert_eq!(got, want, "{label}");
             assert!(
                 dr.launches() < solo_launches,
@@ -283,17 +217,12 @@ fn stateful_pair(seqs: u64, ctx: u64) -> (tessera_graph::Graph, tessera_graph::G
 fn stateful_exact_reuse() {
     use tessera_engine::{Batch, Fair};
 
-    let (t_graph, d_graph) = stateful_pair(4, 32);
-    let (tw, dw, settings) = (
-        weights(&t_graph, &mut Noise(173)),
-        weights(&d_graph, &mut Noise(179)),
-        host_settings(),
-    );
+    let toy = Toy::new(stateful_pair(4, 32), 32, (173, 179));
     let plain_one = |p: &[u32], max: usize| {
-        let mut e = open_target(&t_graph, &tw, 32, &settings);
+        let mut e = toy.target();
         let mut b = Batch::new(&mut e, Box::new(Fair));
-        let (tx, rx) = std::sync::mpsc::channel();
-        b.submit(req(p, max), Box::new(move |ev| tx.send(ev).is_ok()));
+        let (tx, rx) = sink();
+        b.submit(req(p, max), tx);
         while b.step().unwrap() {}
         collect_ids(&rx.try_iter().collect::<Vec<_>>())
     };
@@ -302,153 +231,135 @@ fn stateful_exact_reuse() {
     for paged in [false, true] {
         let recipe = paged_recipe(paged);
         for slice in [&prompts[..1], prompts] {
-            let mut te = open_engine(&t_graph, &tw, 32, &recipe, &settings);
-            let mut dr = open_drafter(&d_graph, &dw, 32, 4, 0, &settings);
-            let mut batch = BatchDFlash::new(&mut te, &mut dr)
-                .unwrap()
-                .with_prefill_chunk(3);
-            assert_eq!(
-                ids_of(&run_all(&mut batch, asks(slice))),
-                want[..slice.len()]
-            );
+            let got = toy.run(toy.engine(&recipe), Some(3), asks(slice));
+            assert_eq!(got, want[..slice.len()]);
         }
-        let mut te = open_engine(&t_graph, &tw, 32, &recipe, &settings);
+        let te = toy.engine(&recipe);
         assert!(te.stateful() && te.exact_tail_reusable());
-        let mut dr = open_drafter(&d_graph, &dw, 32, 4, 0, &settings);
-        let mut batch = BatchDFlash::new(&mut te, &mut dr)
-            .unwrap()
-            .with_prefill_chunk(6);
-        batch.reuse();
-        let base = [1u32, 3, 5, 2, 7];
-        let (ids1, kept1) = run_reuse_seq(&mut batch, &[(&base, 4)]);
-        let longer = [&base[..], &ids1[0][..], &[9]].concat();
-        let diverged = [1, 3, 11, 2, 7];
-        let (ids2, kept2) = run_reuse_seq(&mut batch, &[(&longer, 4), (&diverged, 4)]);
-        assert_eq!((kept1[0], kept2[1]), (0, 0));
-        assert!(kept2[0] >= base.len() + ids1[0].len() - 1);
-        assert_eq!(ids1[0], plain_one(&base, 4));
-        assert_eq!(ids2[0], plain_one(&longer, 4));
-        assert_eq!(ids2[1], plain_one(&diverged, 4));
+        toy.with_batch(te, Some(6), |batch| {
+            batch.reuse();
+            let base = [1u32, 3, 5, 2, 7];
+            let (ids1, kept1) = run_reuse_seq(batch, &[(&base, 4)]);
+            let longer = [&base[..], &ids1[0][..], &[9]].concat();
+            let diverged = [1, 3, 11, 2, 7];
+            let (ids2, kept2) = run_reuse_seq(batch, &[(&longer, 4), (&diverged, 4)]);
+            assert_eq!((kept1[0], kept2[1]), (0, 0));
+            assert!(kept2[0] >= base.len() + ids1[0].len() - 1);
+            assert_eq!(ids1[0], plain_one(&base, 4));
+            assert_eq!(ids2[0], plain_one(&longer, 4));
+            assert_eq!(ids2[1], plain_one(&diverged, 4));
 
-        // Multi-chunk prefill saves rolling boundaries preserved across queries.
-        let doc: Vec<u32> = (0..13).map(|i| (i % 7) + 1).collect();
-        let q1 = [&doc[..], &[4, 5]].concat();
-        let q2 = [&doc[..], &[6, 7]].concat();
-        let q3 = [&doc[..], &[8, 2]].concat();
-        let q4 = [&doc[..7], &[9, 8, 7]].concat();
-        let (r1, k1) = run_reuse_seq(&mut batch, &[(&q1, 4)]);
-        let (r2, k2) = run_reuse_seq(&mut batch, &[(&q2, 4)]);
-        let (r3, k3) = run_reuse_seq(&mut batch, &[(&q3, 4)]);
-        let (r4, k4) = run_reuse_seq(&mut batch, &[(&q4, 4)]);
-        assert_eq!((k1[0], k2[0], k3[0], k4[0]), (0, 12, 12, 6));
-        assert_eq!(r1[0], plain_one(&q1, 4));
-        assert_eq!(r2[0], plain_one(&q2, 4));
-        assert_eq!(r3[0], plain_one(&q3, 4));
-        assert_eq!(r4[0], plain_one(&q4, 4));
+            // Multi-chunk prefill saves rolling boundaries preserved across queries.
+            let doc: Vec<u32> = (0..13).map(|i| (i % 7) + 1).collect();
+            let queries = [
+                ([&doc[..], &[4, 5]].concat(), 0),
+                ([&doc[..], &[6, 7]].concat(), 12),
+                ([&doc[..], &[8, 2]].concat(), 12),
+                ([&doc[..7], &[9, 8, 7]].concat(), 6),
+            ];
+            for (q, kept) in queries {
+                let (r, k) = run_reuse_seq(batch, &[(&q, 4)]);
+                assert_eq!((k[0], &r[0]), (kept, &plain_one(&q, 4)));
+            }
+        });
     }
 }
 
 /// Sampled stateful `BatchDFlash` preserves the 64-token tail split.
 #[test]
 fn sampled_tail_split() {
-    use tessera_engine::Sampling;
-
-    let (t_graph, d_graph) = stateful_pair(2, 600);
-    let (tw, dw, settings) = (
-        weights(&t_graph, &mut Noise(181)),
-        weights(&d_graph, &mut Noise(191)),
-        host_settings(),
-    );
-    let mut te = open_engine(&t_graph, &tw, 600, &paged_recipe(false), &settings);
-    let mut dr = open_drafter(&d_graph, &dw, 600, 4, 0, &settings);
-    let mut batch = BatchDFlash::new(&mut te, &mut dr)
-        .unwrap()
-        .with_prefill_chunk(512);
-    batch.reuse();
-    let run_sampled = |b: &mut BatchDFlash<'_>, toks: &[u32]| -> usize {
-        let mut r = req(toks, 2);
-        r.sampling = Sampling {
-            temperature: 0.8,
-            seed: Some(11),
-            ..Sampling::default()
-        };
-        let (tx, rx) = std::sync::mpsc::channel();
-        b.submit(r, Box::new(move |ev| tx.send(ev).is_ok()));
-        while b.step().unwrap() {}
-        rx.try_iter()
-            .find_map(|ev| match ev {
-                tessera_engine::Event::Kept(k) => Some(k),
-                _ => None,
-            })
-            .unwrap_or(0)
-    };
+    let toy = Toy::new(stateful_pair(2, 600), 600, (181, 191));
     let base: Vec<u32> = (0..520).map(|i| ((i % 7) + 1) as u32).collect();
     let mut q2 = base.clone();
     q2[480] = 9;
     let mut q3 = base.clone();
     q3[470] = 10;
-    assert_eq!(run_sampled(&mut batch, &base), 0);
-    assert_eq!(run_sampled(&mut batch, &q2), 456);
-    assert_eq!(run_sampled(&mut batch, &q3), 456);
+    let got = toy.with_batch(toy.target(), Some(512), |batch| {
+        batch.reuse();
+        let mut kept = |toks: &[u32]| {
+            let mut r = req(toks, 2);
+            (r.sampling.temperature, r.sampling.seed) = (0.8, Some(11));
+            kept_steps(batch, r).0
+        };
+        [kept(&base), kept(&q2), kept(&q3)]
+    });
+    assert_eq!(got.0, [0, 456, 456]);
 }
 
 /// Short continuations skip the tail split in one pass.
 #[test]
 fn warm_skips_tail_split() {
-    let (t_graph, d_graph) = stateful_pair(2, 1400);
-    let (tw, dw, settings) = (
-        weights(&t_graph, &mut Noise(183)),
-        weights(&d_graph, &mut Noise(193)),
-        host_settings(),
-    );
-    let mut te = open_engine(&t_graph, &tw, 1400, &paged_recipe(false), &settings);
-    let mut dr = open_drafter(&d_graph, &dw, 1400, 4, 0, &settings);
-    let mut batch = BatchDFlash::new(&mut te, &mut dr)
-        .unwrap()
-        .with_prefill_chunk(1024);
-    batch.reuse();
-    let run = |b: &mut BatchDFlash<'_>, n: usize| {
-        let toks: Vec<u32> = (0..n).map(|i| ((i % 7) + 1) as u32).collect();
-        let (tx, rx) = std::sync::mpsc::channel();
-        b.submit(req(&toks, 1), Box::new(move |ev| tx.send(ev).is_ok()));
-        let mut steps = 0usize;
-        while b.step().unwrap() {
-            steps += 1;
-        }
-        let kept = rx.try_iter().find_map(|e| match e {
-            tessera_engine::Event::Kept(k) => Some(k),
-            _ => None,
-        });
-        (kept.unwrap_or(0), steps)
-    };
-    let (k1, s1) = run(&mut batch, 600);
-    let (k2, s2) = run(&mut batch, 700);
-    let (k3, s3) = run(&mut batch, 780);
-    let (k4, s4) = run(&mut batch, 1300);
+    let toy = Toy::new(stateful_pair(2, 1400), 1400, (183, 193));
+    let runs = toy.with_batch(toy.target(), Some(1024), |batch| {
+        batch.reuse();
+        let mut run = |n: usize| {
+            let toks: Vec<u32> = (0..n).map(|i| ((i % 7) + 1) as u32).collect();
+            kept_steps(batch, req(&toks, 1))
+        };
+        [run(600), run(700), run(780), run(1300)]
+    });
+    let [(k1, s1), (k2, s2), (k3, s3), (k4, s4)] = runs.0;
     assert_eq!((k1, k2, k3, k4), (0, 600, 700, 780));
     assert_eq!((s2 + 1, s3, s4), (s1, s2, s1));
 }
 
+/// A follower whose kept pool picks another slot fails.
+#[test]
+fn dflash_follower_slot_err() {
+    use tessera_speculate::SlotDraft;
+    let toy = Toy::new(toy_pair(2, 24, None), 24, (71, 73));
+    let (res, _) = toy.with_batch(toy.target(), None, |batch| {
+        batch.reuse();
+        batch.submit(req(&[1, 3, 5], 4), Box::new(|_| true));
+        // Rank 0 holds one slot. The follower picks the other.
+        let admitted = SlotDraft::admit_local(batch, false);
+        SlotDraft::admit(batch, admitted, true)
+    });
+    assert!(
+        matches!(res, Err(tessera_engine::Error::RowPlace)),
+        "{res:?}"
+    );
+}
+
+/// A cold follower under a warm rank 0 fails.
+#[test]
+fn dflash_follower_skip_err() {
+    use tessera_speculate::SlotDraft;
+    let toy = Toy::new(toy_pair(2, 24, None), 24, (71, 73));
+    let (mut te, mut dr) = (toy.target(), toy.drafter());
+    let mut follower = BatchDFlash::new(&mut te, &mut dr).unwrap();
+    follower.reuse();
+    let (res, _) = toy.with_batch(toy.target(), None, |lead| {
+        lead.reuse();
+        kept_steps(lead, req(&[1, 3, 5, 2, 4, 6, 1, 2], 2));
+        lead.submit(req(&[1, 3, 5, 2, 4, 6, 1, 2, 7, 3], 2), Box::new(|_| true));
+        let admitted = SlotDraft::admit_local(lead, false);
+        SlotDraft::admit(&mut follower, admitted, true)
+    });
+    assert!(
+        matches!(res, Err(tessera_engine::Error::RowPlace)),
+        "{res:?}"
+    );
+}
+
 #[test]
 fn batch_dflash_knobs() {
-    let (t_graph, d_graph) = toy_pair(32, None);
-    let tw = weights(&t_graph, &mut Noise(83));
-    let dw = weights(&d_graph, &mut Noise(89));
+    let mut toy = Toy::new(toy_pair(2, 32, None), 32, (83, 89));
+    toy.s = Settings::default();
     let prompts: &[(&[u32], usize)] = &[(&[2, 5, 1, 7, 3, 4, 6], 6), (&[4, 2, 6], 5)];
-    let settings = Settings::default();
     let run = |shape: &[&str], chunk: Option<usize>| {
         let mut recipe = paged_recipe(true);
         for flag in shape {
             recipe.shape.parse(flag).unwrap();
         }
-        let mut te = open_engine(&t_graph, &tw, 32, &recipe, &settings);
-        let mut dr = open_drafter(&d_graph, &dw, 32, 4, 0, &settings);
+        let (mut te, mut dr) = (toy.engine(&recipe), toy.drafter());
         let knob = te.knob_reader();
         let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap().with_knobs(knob);
         if let Some(rows) = chunk {
             batch = batch.with_prefill_chunk(rows);
         }
-        stepped(&mut batch, prompts)
+        let (steps, _, ids) = stepped(&mut batch, prompts);
+        (steps, ids)
     };
     let (steps, want) = run(&[], None);
     // Two prompt rows a step: more steps, the same tokens.
@@ -462,30 +373,46 @@ fn batch_dflash_knobs() {
         "spec:headroom_rows=0",
     ];
     assert_eq!(run(&pool, None).1, want);
+    // Live in-place knob swap keeps greedy output identical.
+    let (mut te, mut dr) = (toy.engine(&paged_recipe(true)), toy.drafter());
+    let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
+    let mut live = tessera_lower::Knobs::default();
+    live.parse("spec:suffix_max=8").unwrap();
+    batch.apply_knobs(&live, None);
+    assert_eq!(stepped(&mut batch, prompts).2, want);
+    batch.apply_knobs(&tessera_lower::Knobs::default(), None);
+    assert_eq!(stepped(&mut batch, prompts).2, want);
+    // Every `spec:*` knob is live or boot-only.
+    let boot: std::collections::BTreeSet<&str> = "dflash_overlap ttt_lr ttt_every beam_passes \
+        beam_width beam_chain_conf beam_fork_gap tree_budget tree_width dual_dwell dual_margin"
+        .split_whitespace()
+        .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    for k in tessera_lower::knobs()
+        .into_iter()
+        .filter(|k| k.kernel == "spec")
+    {
+        let live = tessera_speculate::is_live_spec(k.name);
+        assert!(live ^ boot.contains(k.name), "spec:{}", k.name);
+        seen.insert(k.name);
+    }
+    assert!(seen.len() > boot.len());
 }
 
 #[test]
 fn sliding_window_matches_solo() {
-    let (t_graph, d_graph) = toy_pair(48, Some(6));
-    let (tw, dw) = (
-        weights(&t_graph, &mut Noise(157)),
-        weights(&d_graph, &mut Noise(163)),
-    );
+    let toy = Toy::new(toy_pair(2, 48, Some(6)), 48, (157, 163));
     let p1: Vec<u32> = (0..22).map(|i| (i % 7) + 1).collect();
     let p2: Vec<u32> = (0..17).map(|i| ((i * 3) % 7) + 1).collect();
     let mut p3 = p1.clone();
     p3.extend_from_slice(&[5, 2, 4, 1, 6, 3, 2, 7]);
     let prompts: &[(&[u32], usize)] = &[(&p1, 10), (&p2, 8)];
-    let settings = host_settings();
-    let want = run_solo_refs(&t_graph, &d_graph, &tw, &dw, 48, &settings, prompts);
+    let want = toy.solo(prompts);
     for chunk in [3usize, 10] {
-        let mut te = open_target(&t_graph, &tw, 48, &settings);
-        let mut dr = open_drafter(&d_graph, &dw, 48, 4, 0, &settings);
+        let (got, dr) = toy.with_batch(toy.target(), Some(chunk), |b| {
+            ids_of(&run_all(b, asks(prompts)))
+        });
         assert_eq!(dr.sliding_window(), Some(6));
-        let mut batch = BatchDFlash::new(&mut te, &mut dr)
-            .unwrap()
-            .with_prefill_chunk(chunk);
-        let got = ids_of(&run_all(&mut batch, asks(prompts)));
         assert_eq!(got, want, "chunk={chunk}");
         let (tap_rows, max_tap_end) = dr.tap_stats();
         assert!(
@@ -494,15 +421,11 @@ fn sliding_window_matches_solo() {
         );
     }
     let reuse_prompts: &[(&[u32], usize)] = &[(&p1, 6), (&p3, 6)];
-    let want_reuse = run_solo_refs(&t_graph, &d_graph, &tw, &dw, 48, &settings, reuse_prompts);
-    let mut te = open_target(&t_graph, &tw, 48, &settings);
-    let mut dr = open_drafter(&d_graph, &dw, 48, 4, 0, &settings);
-    let mut batch = BatchDFlash::new(&mut te, &mut dr)
-        .unwrap()
-        .with_prefill_chunk(6);
-    batch.reuse();
-    let (got_reuse, kept) = run_reuse_seq(&mut batch, reuse_prompts);
-    assert_eq!(got_reuse, want_reuse);
+    let ((got_reuse, kept), dr) = toy.with_batch(toy.target(), Some(6), |batch| {
+        batch.reuse();
+        run_reuse_seq(batch, reuse_prompts)
+    });
+    assert_eq!(got_reuse, toy.solo(reuse_prompts));
     assert_eq!(kept, vec![0, 22]);
     let (tap_rows, max_tap_end) = dr.tap_stats();
     assert!(
@@ -528,20 +451,13 @@ fn dflash_qsa_sampling() {
     d_cfg.stack.max_seqs = 2;
     d_cfg.target_layers = vec![0];
     cfg.stack.taps = d_cfg.tap_layers();
-    let (t_graph, d_graph) = (
+    let graphs = (
         qwen4_exp::stepper::<DenseMlp>(&cfg),
         dflash::stepper::<Norm>(&d_cfg),
     );
-    let (tw, dw, settings) = (
-        weights(&t_graph, &mut Noise(29)),
-        weights(&d_graph, &mut Noise(31)),
-        host_settings(),
-    );
+    let toy = Toy::new(graphs, 24, (29, 31));
     let prompt = [1u32, 17, 5, 22, 7, 41, 9, 6, 33, 2, 58, 13];
-    let want = gen_ids(
-        &mut open_target(&t_graph, &tw, 24, &settings),
-        req(&prompt, 6),
-    );
+    let want = gen_ids(&mut toy.target(), req(&prompt, 6));
     let ask = || Request {
         sampling: tessera_engine::Sampling {
             temperature: 0.9,
@@ -552,14 +468,127 @@ fn dflash_qsa_sampling() {
         ..req(&prompt, 6)
     };
     assert!(!ask().fast_greedy());
-    let mut te = open_target(&t_graph, &tw, 24, &settings);
-    let mut dr = open_drafter(&d_graph, &dw, 24, 4, 0, &settings);
+    let (mut te, mut dr) = (toy.target(), toy.drafter());
     let solo = collect_ids(
         &spec_events(|e| Speculate::new(&mut te, &mut dr).unwrap().generate(ask(), e)).0,
     );
     assert_eq!(solo, want);
-    let mut te = open_target(&t_graph, &tw, 24, &settings);
-    let mut dr = open_drafter(&d_graph, &dw, 24, 4, 0, &settings);
-    let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
-    assert_eq!(ids_of(&run_all(&mut batch, vec![ask()])), vec![want]);
+    assert_eq!(toy.run(toy.target(), None, vec![ask()]), vec![want]);
+}
+
+fn parse_knobs(spec: &str) -> tessera_lower::Knobs {
+    let mut k = tessera_lower::Knobs::default();
+    spec.split_whitespace().for_each(|s| k.parse(s).unwrap());
+    k
+}
+
+fn adp_spec(k: usize) -> tessera_speculate_core::spec_len::SpecLen {
+    tessera_speculate_core::spec_len::SpecLen::adaptive(
+        k,
+        tessera_speculate_core::spec_len::CostModel::dflash(),
+    )
+    .with_block_draft()
+    .with_fine_levels()
+    .with_conf_prior()
+    .with_allow_zero()
+}
+
+/// Live `spec:draft_mode=1` bypasses drafting, keeps timing, and syncs TP.
+#[test]
+fn draft_mode_off() {
+    use tessera_speculate_core::spec_len::{SpecLen, SpecStats};
+
+    let toy = Toy::new(toy_pair(2, 32, None), 32, (83, 89));
+    let prompts: &[(&[u32], usize)] = &[(&[2, 5, 1, 7, 3, 4, 6], 6)];
+    let want = toy.solo(prompts);
+    let (off, def) = (
+        parse_knobs("spec:draft_mode=1 spec:suffix_min=0"),
+        tessera_lower::Knobs::default(),
+    );
+    // Fresh batched `draft_mode=1` executes zero drafter taps.
+    let (mut te, mut dr) = (toy.engine(&paged_recipe(true)), toy.drafter());
+    let got_off = {
+        let mut b = BatchDFlash::new(&mut te, &mut dr).unwrap();
+        b.apply_knobs(&off, None);
+        stepped(&mut b, prompts).2
+    };
+    assert_eq!((got_off, dr.tap_stats()), (want.clone(), (0, 0)));
+    // Same batch `off -> on` preserves learned `StepTiming`.
+    let (mut te, mut dr) = (toy.engine(&paged_recipe(true)), toy.drafter());
+    let mut adp = adp_spec(3);
+    adp.observe_draft(2.5);
+    adp.observe_draft(2.5);
+    let mut b = BatchDFlash::new(&mut te, &mut dr)
+        .unwrap()
+        .with_spec_len(adp);
+    let run_s = |b: &mut BatchDFlash, k: &tessera_lower::Knobs| {
+        b.apply_knobs(k, None);
+        let ev = run_all(b, asks(prompts));
+        (ids_of(&ev), SpecStats::from_events(&ev[0]).drafted)
+    };
+    assert_eq!(run_s(&mut b, &off), (want.clone(), 0));
+    b.apply_knobs(&def, None);
+    assert_eq!(b.cfg.spec_len.timing().draft_ms(), Some(2.5));
+    let (g2, d2) = run_s(&mut b, &def);
+    assert!(g2 == want && d2 > 0);
+    // Solo `draft_mode=1` runs zero drafter taps with greedy parity.
+    let (mut te, mut dr) = (toy.target(), toy.drafter());
+    let solo_off = {
+        let mut s = Speculate::new(&mut te, &mut dr).unwrap();
+        s.apply_knobs(&off);
+        collect_ids(&spec_events(|e| s.generate(req(prompts[0].0, 6), e)).0)
+    };
+    assert_eq!((solo_off, dr.tap_stats()), (want[0].clone(), (0, 0)));
+    // 2-rank TP syncs live `SpecLen` knobs to followers.
+    let tp_a = parse_knobs("spec:draft_mode=3 spec:max_k=2 spec:lp_scale=1450 spec:skip_min=2");
+    let tp_b = parse_knobs("spec:draft_mode=2 spec:max_k=1");
+    let (ta, tb) = with_tp_batch(&toy, None, |b| (run_s(b, &tp_a).0, run_s(b, &tp_b).0));
+    assert_eq!((ta, tb), (want.clone(), want));
+    let dk = parse_knobs("spec:dual_dwell=12 spec:dual_margin=150 spec:lp_scale=1450");
+    let sel = tessera_speculate::DualSelector::new(SpecLen::fixed(4), SpecLen::fixed(4))
+        .with_knobs(|k, n| dk.get(k, n));
+    assert_eq!((sel.dwell, sel.margin), (12, 0.15));
+    assert_eq!(sel.dflash.lp_scale_milli(), 1450);
+    assert_eq!(sel.mtp.lp_scale_milli(), 1450);
+}
+
+/// `SpecLen::tuned` handles `lp_scale`, `max_k`, `SkipCfg`, and wire round-trip.
+#[test]
+fn tuned_spec_len() {
+    use tessera_engine_comm::{Reader, Writer};
+    use tessera_speculate_core::spec_len::{DraftAction as A, SkipEvent as E, SkipState, SpecLen};
+
+    let boot = adp_spec(7);
+    let tune = |s: &str| {
+        let k = parse_knobs(s);
+        boot.tuned(&|c, n| k.get(c, n))
+    };
+    assert_eq!(boot.tuned(&|_, _| None), boot);
+    let sharp = tune("spec:lp_scale=1450");
+    let soft = tune("spec:lp_scale=500");
+    let lp = 0.70_f32.ln();
+    assert!(sharp.cond(1, Some(lp)) > boot.cond(1, Some(lp)));
+    assert!(soft.cond(1, Some(lp)) < boot.cond(1, Some(lp)));
+    assert_eq!(sharp.cond(1, Some(f32::NAN)), boot.cond(1, Some(f32::NAN)));
+    let fixed = tune("spec:draft_mode=2 spec:max_k=12");
+    assert!(!fixed.is_adaptive() && !fixed.allow_zero() && fixed.max_k() == 7);
+    let capped = tune(
+        "spec:draft_mode=3 spec:max_k=3 spec:lp_scale=1450 spec:cal_prior=2500 \
+         spec:cal_pos_decay=850 spec:skip_min=1 spec:skip_max=6 spec:zero_streak=2",
+    );
+    let sk = capped.skip_cfg();
+    assert_eq!((capped.max_k(), capped.lp_scale_milli()), (3, 1450));
+    assert_eq!((capped.prior, capped.pos_decay), (2.5, 0.85));
+    assert_eq!((sk.min, sk.max, sk.zero_streak), (1, 6, 2));
+    let mut st = SkipState::default();
+    let z = E::Verified(&capped, 3, 0, 0);
+    let r = E::Ready(&capped, 3);
+    assert_eq!((st.step(z), st.step(z)), (A::Run, A::Run));
+    assert_eq!((st.step(r), st.step(r)), (A::Skip, A::Probe));
+    let mut w = Writer(Vec::new());
+    capped.encode(&mut w);
+    assert_eq!(SpecLen::decode(&mut Reader(&w.0)), Some(capped));
+    let n = w.0.len();
+    w.0[n - 16..n - 12].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(SpecLen::decode(&mut Reader(&w.0)), None);
 }

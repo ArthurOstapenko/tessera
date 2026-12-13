@@ -160,10 +160,7 @@ fn norm_mx8_launches(k: &NormMxfp8, step: &Step) -> Vec<Launch> {
         Arg::value(&k.eps),
         Arg::value(&k.flags),
     ];
-    vec![Launch {
-        args,
-        shape: k.shape().expect("a grid"),
-    }]
+    crate::one_launch(args, k.shape().expect("a grid"))
 }
 
 fn elem_add(tree: &Tree, t: T, len: usize) -> Option<(T, T)> {

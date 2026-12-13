@@ -2,8 +2,8 @@ use super::remote::{i2i_messages, t2i_messages};
 use super::{Ask, HostedMagicPrompt, Preset, encode_jpeg};
 use serde_json::{Value, json};
 use std::sync::mpsc;
+use tessera_engine::codec::synthetic_rgb;
 use tessera_tasks::api::error_status;
-use tessera_tasks::vision::synthetic_rgb;
 
 #[test]
 fn hosted_prompt_messages() {

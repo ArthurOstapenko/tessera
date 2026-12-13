@@ -1,7 +1,7 @@
 //! ROCm epilogue and BF16 WMMA selection and parity tests.
 
 use crate::rocm_test::{
-    add_weight, check_epi_gpu, check_epi_scaled, check_trellis_case, fixed_rocm, gpu_env,
+    add_weight, cases, check_epi_gpu, check_epi_scaled, check_trellis_case, fixed_rocm, gpu_env,
     rdna3_platform, row_stage, run_close,
 };
 use tessera_gpukit::Platform;
@@ -385,23 +385,15 @@ fn rocm_mul1_trellis_selection() {
         Device::default().on(rdna.clone()).pinned(Pins::all(f))
     };
     for sfx in ["_mul1", "_pmcgx"] {
-        for (b, k, n, m, suf) in [
-            (4, 512, 512, 1, "k4{s}_v1s"),
-            (4, 3712, 2688, 1, "k4{s}_v1s"),
-            (4, 512, 512, 3, "k4{s}_v3s"),
-            (4, 512, 512, 4, "k4{s}_n1s"),
-            (4, 512, 512, 8, "k4{s}_n2s"),
-            (4, 512, 512, 16, "k4{s}_t1s"),
-            (4, 512, 512, 24, "k4{s}_t2"),
-            (3, 512, 512, 1, "k3{s}_v1s"),
-            (2, 512, 512, 4, "k2{s}_n1s"),
-            (3, 512, 512, 24, "gen2"),
-            (4, 256, 512, 64, "pre_k4{s}_t4"),
-            (4, 512, 512, 64, "pre_k4{s}_t4s"),
-            (4, 256, 2048, 130, "pre_k4{s}_t8"),
-            (4, 256, 2560, 512, "pre_k4{s}_t16"),
-            (3, 256, 2560, 512, "pre_k3{s}_t16"),
-            (2, 256, 2560, 512, "pre_k2{s}_t16"),
+        for (b, k, n, m, suf) in cases![
+            (4, 512, 512, 1, "k4{s}_v1s"); (4, 3712, 2688, 1, "k4{s}_v1s");
+            (4, 512, 512, 3, "k4{s}_v3s"); (4, 512, 512, 4, "k4{s}_n1s");
+            (4, 512, 512, 8, "k4{s}_n2s"); (4, 512, 512, 16, "k4{s}_t1s");
+            (4, 512, 512, 24, "k4{s}_t2"); (3, 512, 512, 1, "k3{s}_v1s");
+            (2, 512, 512, 4, "k2{s}_n1s"); (3, 512, 512, 24, "gen2");
+            (4, 256, 512, 64, "pre_k4{s}_t4"); (4, 512, 512, 64, "pre_k4{s}_t4s");
+            (4, 256, 2048, 130, "pre_k4{s}_t8"); (4, 256, 2560, 512, "pre_k4{s}_t16");
+            (3, 256, 2560, 512, "pre_k3{s}_t16"); (2, 256, 2560, 512, "pre_k2{s}_t16")
         ] {
             let want = format!("rocm_dtr_{}", suf.replace("{s}", sfx));
             let got = plan_entries(&linear(&rows, k, n), m, &dev_of(b, sfx));
@@ -423,24 +415,14 @@ fn rocm_mul1_trellis_parity() {
     let Some(mut env) = gpu_env(99) else {
         return;
     };
-    for sfx in ["_mul1", "_pmcgx"] {
-        for (b, dims, m) in [
-            (4, [512, 512], 1),
-            (4, [3712, 256], 1),
-            (4, [3712, 256], 4),
-            (4, [512, 512], 3),
-            (4, [512, 512], 8),
-            (4, [512, 512], 16),
-            (4, [512, 512], 24),
-            (4, [1024, 512], 64),
-            (4, [256, 1280], 130),
-            (4, [256, 2560], 512),
-            (3, [512, 512], 1),
-            (3, [512, 512], 4),
-            (3, [256, 2560], 512),
-            (2, [512, 512], 1),
-            (2, [512, 512], 8),
-            (2, [256, 2560], 512),
+    for sfx in ["_mul1", "_pmcgx", "_pmul1x_f16"] {
+        for (b, dims, m) in cases![
+            ("4", [512, 512], 1); ("4", [3712, 256], 1); ("4", [3712, 256], 4);
+            ("4", [512, 512], 3); ("4", [512, 512], 8); ("4", [512, 512], 16);
+            ("4", [512, 512], 24); ("4", [1024, 512], 64); ("4", [256, 1280], 130);
+            ("4", [256, 2560], 512); ("3", [512, 512], 1); ("3", [512, 512], 4);
+            ("3", [256, 2560], 512); ("2", [512, 512], 1); ("2", [512, 512], 8);
+            ("2", [256, 2560], 512)
         ] {
             check_trellis_case((b, sfx, true, 1), dims, m, &mut env);
         }

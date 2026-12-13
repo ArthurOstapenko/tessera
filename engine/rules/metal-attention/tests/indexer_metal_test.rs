@@ -222,13 +222,7 @@ fn metal_dev(arch: &str, specs: &[&str]) -> Device {
     dev
 }
 
-fn indexer_across_on(
-    g: &tessera_graph::Graph,
-    rows: u64,
-    ctx: u64,
-    arch: &str,
-    specs: &[&str],
-) -> usize {
+fn indexer_across_on(g: &Graph, rows: u64, ctx: u64, arch: &str, specs: &[&str]) -> usize {
     let sizes = [(Seqs, 4), (Rows, rows), (Context, ctx)];
     let plan = lower(g, 0, &sizes, &metal_dev(arch, specs)).unwrap();
     let step = plan
@@ -243,13 +237,8 @@ fn indexer_across_on(
 }
 
 fn indexer_across(rows: u64, ctx: u64, arch: &str, specs: &[&str]) -> usize {
-    indexer_across_on(
-        &build_step_graph(32, 128, 4096, true),
-        rows,
-        ctx,
-        arch,
-        specs,
-    )
+    let g = build_step_graph(32, 128, 4096, true);
+    indexer_across_on(&g, rows, ctx, arch, specs)
 }
 
 #[test]

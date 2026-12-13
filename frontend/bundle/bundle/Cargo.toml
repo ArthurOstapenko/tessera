@@ -11,6 +11,8 @@ tessera-bundle-core = { workspace = true }
 tessera-bundle-dense = { workspace = true }
 tessera-bundle-draft = { workspace = true }
 tessera-bundle-moe = { workspace = true }
+tessera-chat-formats = { workspace = true }
+tessera-chat-kimi = { workspace = true }
 tessera-engine = { workspace = true }
 tessera-checkpoint = { workspace = true }
 tessera-overlay = { workspace = true }
@@ -21,4 +23,5 @@ rmp-serde = "1"
 
 [dev-dependencies]
 tessera-bundle-core = { workspace = true, features = ["testing"] }
+tessera-chat = { workspace = true }
 tessera-testkit = { workspace = true }

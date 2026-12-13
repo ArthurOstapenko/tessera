@@ -1,5 +1,7 @@
 //! End-to-end Gumbel-Max coupled speculation verification harness.
 
+mod decouple;
+
 use crate::testing::{
     ids_of, open_dflash, open_tp_pair, run_all, spec_events, target_spec, thirds_guide,
 };
@@ -69,6 +71,28 @@ pub fn run_gumbel_checks() {
     assert_eq!(seq_k1, seq_k3);
     assert_eq!(seq_ds, seq_k3);
     assert_eq!(seq_k3.len(), 16);
+    // Proposal-temperature decoupling (`spec:draft_temp_cap=500`) preserves exact token identity.
+    let (seq_cap, _) = {
+        let mut te = open_target(&t_graph, &tw, 48, &settings);
+        let mut dr = open_dflash(&d_graph, &dw, 48, &settings);
+        let r = Request {
+            sampling: sampled,
+            ..req(&prompt, 16)
+        };
+        let (evs, st) = spec_events(|e| {
+            Speculate::new(&mut te, &mut dr)
+                .unwrap()
+                .with_spec_len(SpecLen::fixed(3))
+                .with_knobs(|_, k| match k {
+                    "gumbel_coupled" => Some(1),
+                    "draft_temp_cap" => Some(500),
+                    _ => None,
+                })
+                .generate(r, e)
+        });
+        (collect_ids(&evs), st)
+    };
+    assert_eq!(seq_cap, seq_k3);
     // Legacy default (`spec:gumbel_coupled=0`) remains deterministic.
     let (leg_a, _) = run_solo(&d_graph, &dw, 3, 0);
     let (leg_b, _) = run_solo(&d_graph, &dw, 3, 0);
@@ -101,15 +125,54 @@ pub fn run_gumbel_checks() {
             .unwrap()
             .generate(req(&greedy_p, 12), e)
     });
+    let want_pair = [seq_k3.clone(), collect_ids(&want_g)];
+    for cap in [0usize, 500] {
+        let knob_tp = move |_: &str, k: &str| match k {
+            "gumbel_coupled" => Some(1),
+            "draft_temp_cap" if cap > 0 => Some(cap),
+            _ => None,
+        };
+        let [[s0, s1], [c0, c1]] = loopback_links();
+        let (tg_f, dg_f, sf) = (t_graph.clone(), d_graph.clone(), settings.clone());
+        let h = std::thread::spawn(move || {
+            let (mut te, mut dr) =
+                open_tp_pair((&tg_f, 211), (&dg_f, 223), &sf, (Box::new(s1), c1));
+            BatchDFlash::new(&mut te, &mut dr)
+                .unwrap()
+                .with_knobs(knob_tp)
+                .follow()
+                .unwrap();
+        });
+        let (mut te, mut dr) = open_tp_pair(
+            (&t_graph, 211),
+            (&d_graph, 223),
+            &settings,
+            (Box::new(s0), c0),
+        );
+        let mut batch = BatchDFlash::new(&mut te, &mut dr)
+            .unwrap()
+            .with_knobs(knob_tp);
+        let sampled_r = Request {
+            sampling: sampled,
+            ..req(&prompt, 16)
+        };
+        let got = ids_of(&run_all(&mut batch, vec![sampled_r, req(&greedy_p, 12)]));
+        assert_eq!(got, want_pair);
+        te.dismiss().unwrap();
+        h.join().unwrap();
+    }
+
+    // 2-rank TP `Speculate` tests `SPEC_REQ_CAP_TAG` with exact parity.
+    let knob_cap = |_: &str, k: &str| match k {
+        "gumbel_coupled" => Some(1),
+        "draft_temp_cap" => Some(500),
+        _ => None,
+    };
     let [[s0, s1], [c0, c1]] = loopback_links();
     let (tg_f, dg_f, sf) = (t_graph.clone(), d_graph.clone(), settings.clone());
     let h = std::thread::spawn(move || {
         let (mut te, mut dr) = open_tp_pair((&tg_f, 211), (&dg_f, 223), &sf, (Box::new(s1), c1));
-        BatchDFlash::new(&mut te, &mut dr)
-            .unwrap()
-            .with_knobs(knob_on)
-            .follow()
-            .unwrap();
+        Speculate::new(&mut te, &mut dr).unwrap().follow().unwrap();
     });
     let (mut te, mut dr) = open_tp_pair(
         (&t_graph, 211),
@@ -117,17 +180,21 @@ pub fn run_gumbel_checks() {
         &settings,
         (Box::new(s0), c0),
     );
-    let mut batch = BatchDFlash::new(&mut te, &mut dr)
-        .unwrap()
-        .with_knobs(knob_on);
-    let sampled_r = Request {
+    let r = Request {
         sampling: sampled,
         ..req(&prompt, 16)
     };
-    let got = ids_of(&run_all(&mut batch, vec![sampled_r, req(&greedy_p, 12)]));
-    assert_eq!(got, [seq_k3, collect_ids(&want_g)]);
+    let (evs, _) = spec_events(|e| {
+        Speculate::new(&mut te, &mut dr)
+            .unwrap()
+            .with_spec_len(SpecLen::fixed(3))
+            .with_knobs(knob_cap)
+            .generate(r, e)
+    });
+    assert_eq!(collect_ids(&evs), seq_k3);
     te.dismiss().unwrap();
     h.join().unwrap();
+    decouple::run_decouple_checks();
 }
 
 fn check_bpe_drift_gain() {

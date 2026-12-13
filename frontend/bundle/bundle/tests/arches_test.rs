@@ -1,5 +1,6 @@
 use tessera_bundle::names::rules;
 use tessera_bundle_core::{AUDIO_LOADERS, VISION_LOADERS};
+use tessera_chat::{DIALECTS, FORMATS, RENDERERS};
 
 /// Every family name, grouped by registering crate.
 const DENSE: [&str; 11] = [
@@ -43,4 +44,16 @@ fn families_register() {
     audio.sort_unstable();
     assert_eq!(audio, ["nemotron_transcribe", "qwen3_asr"]);
     assert!(rules(include_str!("../names/qwen3_vl.json")).unwrap().len() >= 40);
+    let renderers: Vec<_> = RENDERERS.iter().map(|r| r.name()).collect();
+    assert_eq!(renderers, ["kimi_k3"]);
+    let mut formats: Vec<_> = FORMATS.iter().map(|f| f.name).collect();
+    formats.sort_unstable();
+    let want = [
+        "deepseek", "gemma4", "glm53", "granite", "hy4", "inkling2", "kimi_k31", "qwen3", "qwen35",
+        "smollm2",
+    ];
+    assert_eq!(formats, want);
+    let mut dialects: Vec<_> = DIALECTS.iter().map(|d| d.name).collect();
+    dialects.sort_unstable();
+    assert_eq!(dialects, ["glm53", "hy4", "qwen4"]);
 }

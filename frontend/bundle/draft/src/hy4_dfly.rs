@@ -184,6 +184,7 @@ pub fn load(
         rules: all_rules,
         pins: pins.clone(),
         map: Some(map_sink),
+        d2t: None,
     }));
     Ok(Hy4Dfly {
         target,

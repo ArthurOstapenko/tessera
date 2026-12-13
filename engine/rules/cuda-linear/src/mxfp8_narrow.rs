@@ -6,7 +6,7 @@ use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::{Op, Order, Stage};
 use tessera_linear::gemv_epilogue;
 use tessera_linear::io::{mx8_code, mx8_weight, x_accepts};
-use tessera_lower::form::{Load as Stored, writable};
+use tessera_lower::form::{BF16_FORM, Load as Stored, writable};
 use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Term, Tree,
@@ -27,11 +27,12 @@ tessera_registry::knob_table! {
     min_blocks = 2, knob 1..=8;
     load_hint, knob 0..=2, unset;
     unroll = 8, knob 1..=8;
-    max_narrow_n = 512, knob 0..=8192;
+    max_narrow_n = 512, knob 0..=u32::MAX as u64;
     min_narrow_k = 2048, knob 256..=16384;
-    wide_narrow_max_n = 0, knob 0..=8192;
-    wide_narrow_max_n = 1536, chip "sm_121";
+    wide_narrow_max_n = 0, knob 0..=u32::MAX as u64;
+    wide_narrow_max_n = u32::MAX as usize, chip "sm_121";
     wide_narrow_min_k = 5120, knob 256..=16384;
+    wide_narrow_min_k = 4096, chip "sm_121";
 }
 
 tessera_registry::knob_table! {
@@ -43,7 +44,7 @@ tessera_registry::knob_table! {
 }
 
 fn load_hint_for(hint: Option<usize>, chip: &str) -> usize {
-    hint.unwrap_or(if chip.starts_with("sm_121") { 2 } else { 0 })
+    hint.unwrap_or(if chip.starts_with("sm_121") { 1 } else { 0 })
 }
 
 /// Narrow (`count == 1`) or multi-output (`count == 2..=3`) MXFP8 GEMV.
@@ -383,3 +384,231 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 cuda_rule!("cuda_gemv_mxfp8_narrow", propose_narrow);
 cuda_rule!("cuda_gemv_mxfp8_multi", propose_multi);
+
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "cuda_hc_down_inject_mxfp8",
+    sizes = [1, self.n_dn + self.n_inj, self.k],
+    work = (self.n_dn + self.n_inj) * self.k,
+    guess = GUESS * 0.08,
+    order = Order::PerConfig,
+    needs = needs(Backend::Cuda, self.smem(), self.cfg[0] * 32),
+    accepts = hc_di_accepts,
+    emits = hc_di_emits_at(self, 0, form),
+    emits_at = hc_di_emits_at,
+    source = hc_di_source(self),
+    launches = hc_di_launches,
+    shape = Shape::grid((self.n_dn + self.n_inj, 1), self.cfg[0] * 32),
+    load = hc_di_load,
+    load_key = load_key(((self.n_dn, self.n_inj, self.k, self.form.name()), (self.x_bf16, self.dn_bf16, self.inj_bf16, self.down_main, self.cfg))),
+    pdl,
+)]
+struct HcDownInjectMx8 {
+    n_dn: usize,
+    n_inj: usize,
+    k: usize,
+    s1_dn: f32,
+    s1_inj: f32,
+    s2_inj: f32,
+    x_bf16: bool,
+    dn_bf16: bool,
+    inj_bf16: bool,
+    down_main: bool,
+    cfg: [usize; 4],
+    form: &'static dyn Stored,
+}
+
+impl HcDownInjectMx8 {
+    fn smem(self) -> usize {
+        self.cfg[0] * 268 * 4 + self.cfg[0] * 4
+    }
+}
+
+fn hc_di_accepts(k: &HcDownInjectMx8, input: usize, form: &dyn Stored) -> bool {
+    match input {
+        0 => plain_bf16(form) == Some(k.x_bf16),
+        1 => form.name() == k.form.name(),
+        2 => form.name() == BF16_FORM.name(),
+        _ => false,
+    }
+}
+
+fn hc_di_emits_at(k: &HcDownInjectMx8, output: usize, form: &dyn Stored) -> bool {
+    output < 2
+        && plain_bf16(form)
+            == Some(if (output == 0) == k.down_main {
+                k.dn_bf16
+            } else {
+                k.inj_bf16
+            })
+}
+
+fn hc_di_source(k: &HcDownInjectMx8) -> Source {
+    let [nw, nb, nl, nu] = k.cfg;
+    let mut defs = io_defs(
+        [
+            ("MN_WARPS", nw),
+            ("MN_BLK", nb),
+            ("MN_LOAD", nl),
+            ("MN_UNROLL", nu),
+        ],
+        k.x_bf16,
+        false,
+        false,
+    );
+    defs.extend(k.k.is_multiple_of(1024).then_some(("MN_K1024", 1)));
+    defs.extend(k.dn_bf16.then_some(("DN_BF16", 1)));
+    defs.extend(k.inj_bf16.then_some(("INJ_BF16", 1)));
+    defs.extend(mx8_code(k.form));
+    cuda_source_with("tessera_mxfp8_hc_down_inject", defs)
+}
+
+fn hc_di_launches(k: &HcDownInjectMx8, step: &Step) -> Vec<Launch> {
+    let args = vec![
+        step.read(0),
+        step.read(1),
+        step.read(2),
+        step.out_at(usize::from(!k.down_main)),
+        step.out_at(usize::from(k.down_main)),
+        Arg::count(k.n_dn),
+        Arg::count(k.n_inj),
+        Arg::count(k.k),
+        Arg::value(&k.s1_dn),
+        Arg::value(&k.s1_inj),
+        Arg::value(&k.s2_inj),
+    ];
+    vec![Launch {
+        args,
+        shape: Shape::grid((k.n_dn + k.n_inj, 1), k.cfg[0] * 32),
+    }]
+}
+
+fn hc_di_load(k: &HcDownInjectMx8, _: usize) -> Option<Load> {
+    let w = k.cfg[0];
+    let x_w = if k.x_bf16 { 2 } else { 4 };
+    let dn_w = if k.dn_bf16 { 2 } else { 4 };
+    let inj_w = if k.inj_bf16 { 2 } else { 4 };
+    let trips = (k.k as f64 / (w * 1024) as f64).max(0.25);
+    Some(Load {
+        threads: (k.n_dn + k.n_inj) * w * 32,
+        group: w * 32,
+        trips,
+        trip: Ops {
+            float: 40.0,
+            int: 48.0,
+            loads: 3.0,
+            width: 16.0,
+            fresh: 1.0,
+            shared: 10.0,
+            held: 10.0,
+            e4m3: 32.0,
+            ..Ops::default()
+        },
+        reads: vec![
+            (k.k * x_w) as f64,
+            k.form.bytes(k.n_dn * k.k) as f64,
+            (2 * k.n_inj * k.k) as f64,
+        ],
+        written: (k.n_dn * dn_w + k.n_inj * inj_w) as f64,
+        flight: 512.0,
+        group_bytes: k.smem() as f64,
+    })
+}
+
+tessera_composites::want! {
+    /// MXFP8 down rows and BF16 inject gates.
+    const DOWN_INJECT = "cuda_hc_down_inject_mxfp8" reads "hc_down_inject" {
+        inputs: ["x", "down", "inject"],
+        outputs: ["down", "inject"],
+        values: ["down_scale", "inject_scale", "inject_gain"],
+        bodies: [0x475b_f638_685d_629b],
+    }
+}
+
+fn propose_hc_down_inject(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let tessera_composites::Named {
+        inputs: [x, w_dn, w_inj],
+        outputs: [down, inject],
+        values: [s1_dn, s1_inj, s2_inj],
+        counts: [],
+        taps: [],
+        compute: _,
+        body: _,
+    } = tessera_composites::Named::find(tree, at, &DOWN_INJECT)?;
+    let (w_dn_node, w_inj_node) = (tree.node(w_dn), tree.node(w_inj));
+    if !tree.leaf(w_dn)
+        || !tree.leaf(w_inj)
+        || !mx8_weight(w_dn_node.form)
+        || w_inj_node.form.name() != BF16_FORM.name()
+    {
+        return None;
+    }
+    let ([n_dn, k], [n_inj, k_inj]) = (w_dn_node.shape.as_slice(), w_inj_node.shape.as_slice())
+    else {
+        return None;
+    };
+    let (n_dn, k, n_inj, k_inj) = (*n_dn, *k, *n_inj, *k_inj);
+    if n_dn == 0
+        || n_inj == 0
+        || k < 256
+        || !k.is_multiple_of(256)
+        || k != k_inj
+        || tree.node(x).shape.last() != Some(&k)
+        || tree.elements(x) != k
+        || tree.elements(down) != n_dn
+        || tree.elements(inject) != n_inj
+    {
+        return None;
+    }
+    let total_n = n_dn.checked_add(n_inj)?;
+    if total_n > i32::MAX as usize {
+        return None;
+    }
+    check_bounds(1, n_dn, k)?;
+    n_inj.checked_mul(k)?.checked_mul(2)?;
+    let x_bf16 = plain_bf16(tree.node(x).form)?;
+    let dn_bf16 = plain_bf16(writable(tree.node(down).form))?;
+    let inj_bf16 = plain_bf16(writable(tree.node(inject).form))?;
+    let down_main = down == at;
+    let (main, other) = if down_main {
+        (n_dn, (inject, n_inj))
+    } else {
+        (n_inj, (down, n_dn))
+    };
+    if tree.outputs.iter().any(|(o, _)| *o == other.0) {
+        return None;
+    }
+    let tgt = Target {
+        rows: 1,
+        chip: &tree.chip,
+    };
+    let tune = NarrowTune::at(&tree.knobs, tgt);
+    if n_dn > tune.max_narrow_n().min(i32::MAX as usize) || k < tune.min_narrow_k() {
+        return None;
+    }
+    let cfg = [
+        tune.warps().min(k.div_ceil(1024)).max(1),
+        tune.min_blocks(),
+        load_hint_for(tune.load_hint(), &tree.chip),
+        tune.unroll(),
+    ];
+    let kernel = HcDownInjectMx8 {
+        n_dn,
+        n_inj,
+        k,
+        s1_dn,
+        s1_inj,
+        s2_inj,
+        x_bf16,
+        dn_bf16,
+        inj_bf16,
+        down_main,
+        cfg,
+        form: w_dn_node.form,
+    };
+    Some(vec![
+        Draft::new(kernel, [x, w_dn, w_inj], main).also(other.0, other.1),
+    ])
+}
+
+cuda_rule!("cuda_hc_down_inject_mxfp8", propose_hc_down_inject);

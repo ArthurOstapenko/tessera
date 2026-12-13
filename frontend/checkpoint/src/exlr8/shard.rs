@@ -5,7 +5,7 @@ use super::format::{ROWS, coded, dense_stored, record};
 use super::overlay::View;
 use crate::file::{Error, File};
 use crate::offer::{Offer, Slice, Stored};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use tessera_engine::trellis;
 
@@ -84,6 +84,7 @@ impl Shard {
 }
 
 /// Names in the `dense/` layout.
+#[derive(Default)]
 pub(crate) struct Dense {
     /// Before a layer's index, from the files' `tensor_prefix`.
     pub(crate) prefix: String,
@@ -101,8 +102,125 @@ pub(crate) struct Dense {
     pub(crate) plain: bool,
     /// The manifest's width for each `(layer, matrix)` stored at several.
     pub(crate) widths: HashMap<(usize, String), u32>,
+    /// Ordered `dense/<OPTION>/` override subdirectories (later wins).
+    pub(crate) overrides: Vec<String>,
     /// The manifest's expert widths, by layer and projection.
     pub(crate) experts: experts::Widths,
+}
+
+/// Parses validated, unique override directory names.
+fn parse_override_list(raw: &serde_json::Value, kind: &str) -> Result<Vec<String>, String> {
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| format!("{kind} overrides must be an array"))?;
+    let (mut out, mut seen) = (Vec::with_capacity(arr.len()), HashSet::new());
+    for item in arr {
+        let name = item
+            .as_str()
+            .ok_or_else(|| format!("{kind} override must be a string"))?;
+        let mut b = name.bytes();
+        let ok = b.next().is_some_and(|c| c.is_ascii_alphanumeric())
+            && b.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'));
+        if !ok {
+            return Err(format!("invalid {kind} override {name:?}"));
+        }
+        if !seen.insert(name) {
+            return Err(format!("duplicate {kind} override {name:?}"));
+        }
+        out.push(name.into());
+    }
+    Ok(out)
+}
+
+/// Parses manifest `ple` override directory name or list.
+pub(crate) fn parse_ple_field(raw: &serde_json::Value) -> Result<Vec<String>, String> {
+    match raw {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::String(_) => {
+            parse_override_list(&serde_json::Value::Array(vec![raw.clone()]), "ple")
+        }
+        serde_json::Value::Array(_) => parse_override_list(raw, "ple"),
+        _ => Err("ple must be a string or array".into()),
+    }
+}
+
+/// Per-layer, per-matrix dense width selections.
+pub(crate) type DenseWidths = BTreeMap<usize, BTreeMap<String, u32>>;
+
+/// Parses manifest `dense` overrides and per-layer width map.
+pub(crate) fn parse_dense_field(
+    raw: &serde_json::Value,
+) -> Result<(Vec<String>, DenseWidths), String> {
+    let (mut overrides, mut widths) = (Vec::new(), DenseWidths::new());
+    match raw {
+        serde_json::Value::Null => {}
+        serde_json::Value::Array(_) => overrides = parse_override_list(raw, "dense")?,
+        serde_json::Value::Object(map) => {
+            for (key, value) in map {
+                if key == "overrides" {
+                    overrides = parse_override_list(value, "dense")?;
+                    continue;
+                }
+                let layer: usize = key.parse().map_err(|_| format!("layer {key}"))?;
+                let Some(matrices) = value.as_object() else {
+                    continue;
+                };
+                let entry = widths.entry(layer).or_default();
+                for (m, k) in matrices {
+                    let k = k.as_u64().ok_or_else(|| format!("{layer}.{m} width"))?;
+                    entry.insert(m.clone(), k as u32);
+                }
+            }
+        }
+        _ => return Err("dense must be an array or layer map".into()),
+    }
+    Ok((overrides, widths))
+}
+
+/// Resolves `base_file` through ordered `overrides` (later wins).
+pub(crate) fn resolve_dense_in(
+    overrides: &[String],
+    base_file: &str,
+    exists: impl Fn(&str) -> bool,
+) -> String {
+    if let Some(stem) = base_file
+        .strip_prefix("dense/")
+        .filter(|s| !s.contains('/'))
+        && let Some(c) = overrides
+            .iter()
+            .rev()
+            .map(|o| format!("dense/{o}/{stem}"))
+            .find(|c| exists(c))
+    {
+        return c;
+    }
+    base_file.into()
+}
+
+/// Validates local `dense/<opt>/` directories exist and hold shards.
+pub(crate) fn check_local_dense_overrides(
+    dir: &Path,
+    overrides: &[String],
+    src: &str,
+) -> Result<(), Error> {
+    for opt in overrides {
+        if !dir.join("dense").join(opt).is_dir() {
+            return Err(Error::Format(format!("{src}: missing dense/{opt}")));
+        }
+        if dir_stems(dir, &format!("dense/{opt}/")).is_empty() {
+            return Err(Error::Format(format!("{src}: empty dense/{opt}")));
+        }
+    }
+    Ok(())
+}
+
+/// Whether any `dense/<opt>/exlr8-vocab.safetensors` exists locally.
+pub(crate) fn has_override_vocab(dir: &Path) -> bool {
+    std::fs::read_dir(dir.join("dense"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.path().join("exlr8-vocab.safetensors").is_file())
 }
 
 /// Layer `layer`'s stored name for `local`, at its picked width.
@@ -119,79 +237,127 @@ fn stored_width(widths: &HashMap<(usize, String), u32>, layer: usize, local: &st
     }
 }
 
-/// Lists `(stem, file)` for `.safetensors` files directly in `dir/subdir`.
+/// Base `subdir` followed by active `dense/<opt>/` override directories.
+fn dense_dirs(subdir: &str, overrides: &[String]) -> Vec<String> {
+    let mut dirs = vec![subdir.into()];
+    if subdir == "dense/" {
+        dirs.extend(overrides.iter().map(|o| format!("dense/{o}/")));
+    }
+    dirs
+}
+
+/// Lists `.safetensors` stems directly in `dir/subdir`.
 fn dir_stems(dir: &Path, subdir: &str) -> Vec<String> {
-    let path = if subdir.is_empty() {
-        dir.to_path_buf()
-    } else {
-        dir.join(subdir.trim_end_matches('/'))
-    };
-    let Ok(listed) = std::fs::read_dir(path) else {
-        return Vec::new();
-    };
-    listed
+    std::fs::read_dir(dir.join(subdir))
+        .into_iter()
+        .flatten()
         .flatten()
         .filter_map(|e| {
             e.file_name()
-                .to_string_lossy()
+                .to_str()?
                 .strip_suffix(".safetensors")
-                .map(str::to_string)
+                .map(Into::into)
         })
         .collect()
 }
 
-/// Scans `subdir` for `exlr8-extra-*.safetensors` and `exlr8-mtp.safetensors`.
-pub(crate) fn scan_extras(dir: &Path, subdir: &str) -> Vec<String> {
-    let mut extras: Vec<String> = dir_stems(dir, subdir)
-        .into_iter()
-        .filter(|s| s.starts_with("exlr8-extra-") || s == "exlr8-mtp")
-        .map(|s| format!("{subdir}{s}"))
-        .collect();
+/// Scans `subdir` and active `dense/` overrides for extra shards.
+pub(crate) fn scan_extras(dir: &Path, subdir: &str, overrides: &[String]) -> Vec<String> {
+    let mut by_stem = BTreeMap::new();
+    for sub in dense_dirs(subdir, overrides) {
+        for s in dir_stems(dir, &sub) {
+            if s.starts_with("exlr8-extra-") || s == "exlr8-mtp" {
+                by_stem.insert(s.clone(), format!("{sub}{s}"));
+            }
+        }
+    }
+    let mut extras: Vec<String> = by_stem.into_values().collect();
     extras.sort();
     extras
 }
 
-/// Appends unique extra shard stems in sorted order.
+/// Appends sorted unique extra shards, replacing matching basenames.
 pub(crate) fn merge_extras(dst: &mut Vec<String>, added: &[String]) {
     for extra in added {
-        if !dst.contains(extra) {
-            dst.push(extra.clone());
-        }
+        let stem = extra.rsplit('/').next().unwrap_or(extra);
+        dst.retain(|prev| prev.rsplit('/').next().unwrap_or(prev) != stem);
+        dst.push(extra.clone());
     }
     dst.sort();
 }
 
 /// Expert layer indices present under `dir/experts`.
 pub(crate) fn expert_layers(dir: &Path) -> Vec<usize> {
-    let mut layers = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(dir.join("experts")) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(n) = name
-                .strip_prefix("exlr8-layer-")
-                .and_then(|s| s.strip_suffix(".index.safetensors"))
-                .and_then(|s| s.parse::<usize>().ok())
-            {
-                layers.push(n);
-            }
-        }
-    }
-    layers
+    dir_stems(dir, "experts/")
+        .into_iter()
+        .filter_map(|s| {
+            s.strip_prefix("exlr8-layer-")?
+                .strip_suffix(".index")?
+                .parse()
+                .ok()
+        })
+        .collect()
+}
+
+fn parse_hf_names(f: &File, label: &str) -> Result<Option<Vec<(String, String)>>, Error> {
+    let Some(json) = f.meta("hf_names") else {
+        return Ok(None);
+    };
+    let map: HashMap<String, String> =
+        serde_json::from_str(json).map_err(|e| Error::DType(format!("{label} hf_names: {e}")))?;
+    Ok(Some(map.into_iter().collect()))
 }
 
 impl Dense {
+    /// Builds `Dense` metadata from resolved vocab and layer-0 shards.
+    pub(crate) fn from_files(
+        vocab_file: &File,
+        vocab_label: &str,
+        single: Option<(String, Option<String>)>,
+        first: Option<(Option<String>, bool)>,
+        mut extras: Vec<String>,
+        overrides: Vec<String>,
+    ) -> Result<Self, Error> {
+        let full_names = vocab_file.slices().iter().any(|s| {
+            s.name.starts_with("model.")
+                || s.name.starts_with("llm.")
+                || s.name.starts_with("language_model.")
+                || matches!(s.name.as_str(), "lm_head.weight" | "tok_embeddings.weight")
+        });
+        let vocab = match parse_hf_names(vocab_file, vocab_label)? {
+            Some(v) => v,
+            None if full_names => Vec::new(),
+            None => [
+                ("embed_tokens", "model.embed_tokens"),
+                ("norm", "model.norm"),
+                ("lm_head", "lm_head"),
+            ]
+            .into_iter()
+            .map(|(a, b)| (a.into(), b.into()))
+            .collect(),
+        };
+        let (single_path, single_prefix) = single.map_or((None, None), |(p, f)| (Some(p), f));
+        extras.extend(single_path.clone());
+        extras.sort();
+        Ok(Self {
+            prefix: single_prefix
+                .or_else(|| first.as_ref().and_then(|x| x.0.clone()))
+                .unwrap_or_else(|| "model.layers.".into()),
+            dense_full_names: single_path.is_none() && first.as_ref().is_some_and(|x| x.1),
+            vocab_prefix: if full_names { "" } else { "model." }.into(),
+            vocab,
+            single: single_path,
+            extras,
+            overrides,
+            ..Self::default()
+        })
+    }
+
     /// Empty dense metadata for multi-group manifests.
     pub(crate) fn empty(prefix: &str) -> Self {
         Self {
             prefix: prefix.into(),
-            dense_full_names: false,
-            vocab_prefix: String::new(),
-            vocab: Vec::new(),
-            single: None,
-            extras: Vec::new(),
-            plain: false,
-            widths: HashMap::new(),
-            experts: experts::Widths::default(),
+            ..Self::default()
         }
     }
 
@@ -253,6 +419,7 @@ const FISH_OMNI: &[(&str, &str)] = &[
 ];
 
 /// Multi-group dense layout: vocab, global, and per-group layer files.
+#[derive(Default)]
 pub(crate) struct Groups {
     dir: String,
     groups: &'static [(&'static str, &'static str)],
@@ -263,6 +430,8 @@ pub(crate) struct Groups {
     layers: HashMap<&'static str, Vec<usize>>,
     /// Manifest width for each text `(layer, matrix)`.
     pub(crate) widths: HashMap<(usize, String), u32>,
+    /// Ordered `dense/<OPTION>/` override subdirectories (later wins).
+    pub(crate) overrides: Vec<String>,
     /// Manifest expert widths, by layer and projection.
     pub(crate) experts: experts::Widths,
 }
@@ -271,14 +440,9 @@ impl Groups {
     /// Default root layout when opening lazily before reading files.
     pub(crate) fn fallback() -> Self {
         Self {
-            dir: String::new(),
             groups: EG2,
             vocab_prefix: "language_model.".into(),
-            vocab: Vec::new(),
-            extras: Vec::new(),
-            layers: HashMap::new(),
-            widths: HashMap::new(),
-            experts: experts::Widths::default(),
+            ..Self::default()
         }
     }
 
@@ -307,7 +471,6 @@ impl Groups {
             "" if dir.is_empty() => (EG2, "language_model.", &[]),
             _ => return Ok(None),
         };
-        let hf = f.meta("hf_names");
         let slices = f.slices();
         let has_short = slices.iter().any(|s| {
             !s.name.starts_with("model.")
@@ -316,12 +479,8 @@ impl Groups {
         });
         let full = slices.iter().any(|s| s.name.starts_with("model."))
             || (!has_short && slices.iter().any(|s| s.name == "lm_head.weight"));
-        let (vocab, vocab_prefix) = match hf {
-            Some(json) => {
-                let map = serde_json::from_str::<HashMap<String, String>>(json)
-                    .map_err(|e| Error::DType(format!("exlr8-vocab hf_names: {e}")))?;
-                (map.into_iter().collect(), String::new())
-            }
+        let (vocab, vocab_prefix) = match parse_hf_names(f, "exlr8-vocab")? {
+            Some(v) => (v, String::new()),
             None if full => (Vec::new(), String::new()),
             None => (
                 default_renames
@@ -336,34 +495,47 @@ impl Groups {
             groups,
             vocab_prefix,
             vocab,
-            extras: Vec::new(),
-            layers: HashMap::new(),
-            widths: HashMap::new(),
-            experts: experts::Widths::default(),
+            ..Self::default()
         }))
     }
 
     /// Scans local shards for extras and per-group layer indices.
     pub(crate) fn scan_dir(&mut self, root: &Path) {
-        for stem in dir_stems(root, &self.dir) {
-            if stem.starts_with("exlr8-extra-") || stem == "exlr8-mtp" {
-                self.extras.push(format!("{}{stem}", self.dir));
-            } else if let Some((grp, n)) = stem
-                .strip_prefix("exlr8-dense-")
-                .and_then(|r| r.rsplit_once('-'))
-                && let Ok(idx) = n.parse()
-                && let Some(&(g, _)) = self.groups.iter().find(|&&(g, _)| g == grp)
-            {
-                self.layers.entry(g).or_default().push(idx);
+        self.extras = scan_extras(root, &self.dir, &self.overrides);
+        self.layers.clear();
+        for sub in dense_dirs(&self.dir, &self.overrides) {
+            for stem in dir_stems(root, &sub) {
+                if let Some((grp, n)) = stem
+                    .strip_prefix("exlr8-dense-")
+                    .and_then(|r| r.rsplit_once('-'))
+                    && let Ok(idx) = n.parse()
+                    && let Some(&(g, _)) = self.groups.iter().find(|&&(g, _)| g == grp)
+                {
+                    self.layers.entry(g).or_default().push(idx);
+                }
             }
         }
-        self.extras.sort();
-        self.layers.values_mut().for_each(|v| v.sort_unstable());
+        self.layers.values_mut().for_each(|v| {
+            v.sort_unstable();
+            v.dedup();
+        });
+    }
+
+    /// Resolves `base` through active dense override subdirectories.
+    fn resolve(&self, base: &str, exists: impl Fn(&str) -> bool) -> String {
+        resolve_dense_in(&self.overrides, base, exists)
+    }
+
+    fn layer_file(&self, group: &str, layer: usize, exists: &impl Fn(&str) -> bool) -> String {
+        self.resolve(
+            &format!("{}exlr8-dense-{group}-{layer:03}", self.dir),
+            exists,
+        )
     }
 
     /// Stem of the vocabulary shard file.
-    pub(crate) fn vocab_file(&self) -> String {
-        format!("{}exlr8-vocab", self.dir)
+    pub(crate) fn vocab_file(&self, exists: impl Fn(&str) -> bool) -> String {
+        self.resolve(&format!("{}exlr8-vocab", self.dir), exists)
     }
 
     /// Prefix of the text tower's layers.
@@ -377,7 +549,7 @@ impl Groups {
     pub(crate) fn has_text(&self, layer: usize, has: impl Fn(&str) -> bool) -> bool {
         self.groups
             .iter()
-            .any(|&(g, _)| is_text(g) && has(&format!("{}exlr8-dense-{g}-{layer:03}", self.dir)))
+            .any(|&(g, _)| is_text(g) && has(&self.layer_file(g, layer, &has)))
     }
 
     /// Rejects manifest tensor overrides targeting single-group dense shards.
@@ -403,6 +575,7 @@ impl Groups {
     pub(crate) fn place(
         &self,
         name: &str,
+        exists: impl Fn(&str) -> bool,
         has_tensor: impl Fn(&str, &str) -> bool,
     ) -> (String, String) {
         let mut fallback = None;
@@ -411,7 +584,7 @@ impl Groups {
                 && let Some((layer, local)) = rest.split_once('.')
                 && let Ok(layer) = layer.parse::<usize>()
             {
-                let file = format!("{}exlr8-dense-{group}-{layer:03}", self.dir);
+                let file = self.layer_file(group, layer, &exists);
                 let stored = match group {
                     "text" | "gdn" | "attn" => stored_width(&self.widths, layer, local),
                     _ => local.into(),
@@ -425,12 +598,12 @@ impl Groups {
         if let Some(pair) = fallback {
             return pair;
         }
+        let vocab = self.vocab_file(&exists);
         for (stem, hf) in &self.vocab {
             if let Some(end) = past(name, hf) {
-                return (self.vocab_file(), format!("{stem}{end}"));
+                return (vocab, format!("{stem}{end}"));
             }
         }
-        let vocab = self.vocab_file();
         if let Some(local) = name.strip_prefix(&self.vocab_prefix)
             && has_tensor(&vocab, local)
         {
@@ -441,17 +614,20 @@ impl Groups {
                 return (extra.clone(), name.into());
             }
         }
-        (format!("{}exlr8-dense-global-000", self.dir), name.into())
+        (
+            self.resolve(&format!("{}exlr8-dense-global-000", self.dir), &exists),
+            name.into(),
+        )
     }
 
     /// Every shard in this layout, probed by `exists`.
     pub(crate) fn shards(&self, exists: impl Fn(&str) -> bool) -> Vec<Shard> {
         let mut out = vec![Shard {
             renames: self.vocab.clone(),
-            ..Shard::new(self.vocab_file(), self.vocab_prefix.clone())
+            ..Shard::new(self.vocab_file(&exists), self.vocab_prefix.clone())
         }];
         for idx in 0.. {
-            let file = format!("{}exlr8-dense-global-{idx:03}", self.dir);
+            let file = self.resolve(&format!("{}exlr8-dense-global-{idx:03}", self.dir), &exists);
             if !exists(&file) {
                 break;
             }
@@ -463,7 +639,7 @@ impl Groups {
         for &(group, prefix) in self.groups {
             let push = |layer: usize| {
                 let mut shard = Shard::new(
-                    format!("{}exlr8-dense-{group}-{layer:03}", self.dir),
+                    self.layer_file(group, layer, &exists),
                     format!("{prefix}{layer}."),
                 );
                 if is_text(group) {
@@ -479,7 +655,7 @@ impl Groups {
             match self.layers.get(group) {
                 Some(found) => found.iter().copied().for_each(push),
                 None => (0..)
-                    .take_while(|l| exists(&format!("{}exlr8-dense-{group}-{l:03}", self.dir)))
+                    .take_while(|&l| exists(&self.layer_file(group, l, &exists)))
                     .for_each(push),
             }
         }
@@ -521,12 +697,12 @@ pub(crate) fn offered(f: &File, shard: &Shard) -> Vec<Slice> {
         let Some(entries) = f.shape(&tensor) else {
             continue;
         };
-        let k = (entries[0] * entries[1] * 8 / (inp * outp)) as u32;
-        let Some(form) = trellis::form_for(k, book) else {
+        let k4 = (entries[0] * entries[1] * 32 / (inp * outp)) as u32;
+        let Some(form) = trellis::form_for_quarter(k4, book) else {
             continue;
         };
         // Keep the matrix packed, its rotations beside the codes.
-        let whole = trellis::turned_for(k, book).map_or(Stored::F32, Stored::Form);
+        let whole = trellis::turned_for_quarter(k4, book).map_or(Stored::F32, Stored::Form);
         let parts = [
             ("weight", vec![outp, inp], whole),
             ("codes", vec![outp, inp], Stored::Form(form)),
@@ -543,8 +719,8 @@ pub(crate) fn offered(f: &File, shard: &Shard) -> Vec<Slice> {
     }
     // Each matrix's stored parts, then codebook-named codes.
     let parts = [
-        "record", "checksum", "trellis", "rows", "suh", "svh", "fp8", "scale", "q4", "s4", "q2",
-        "s2", "e8m0", "bf16", "fp32",
+        "record", "checksum", "trellis", "rows", "suh", "svh", "fp8", "scale", "q8", "s8", "q4",
+        "s4", "q2", "s2", "e8m0", "bf16", "fp32",
     ];
     let part = |n: &str| {
         n.rsplit_once('.').is_some_and(|(stem, end)| {

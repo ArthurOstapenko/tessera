@@ -29,16 +29,6 @@ TESSERA_FN void mk_st_e2(u8* p, u64 idx, float v0, float v1, bool bf16) {
     else *reinterpret_cast<float2*>(reinterpret_cast<float*>(p) + idx) = make_float2(v0, v1);
 }
 
-TESSERA_FN uint4 mk_ld_evict4_safe(const u8* w, u64 p, u64 w_total, u64 pol) {
-    if (p + 16ull <= w_total) return lu_ld_evict4(w + p, pol);
-    u32 w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u, rem = (p < w_total) ? u32(w_total - p) : 0u;
-#pragma unroll 1
-    for (u32 j = 0u; j < rem; j++) {
-        u32 b = u32(__ldg(w + p + u64(j))) << ((j & 3u) << 3u);
-        if (j < 4u) w0 |= b; else if (j < 8u) w1 |= b; else if (j < 12u) w2 |= b; else w3 |= b;
-    }
-    return make_uint4(w0, w1, w2, w3);
-}
 TESSERA_FN uint2 mk_ld_sm2(const u32* s, u32 w, u32 sh) {
     if (sh == 0u) return make_uint2(s[w], s[w + 1u]);
     u32 a = s[w], b = s[w + 1u], c = s[w + 2u];
@@ -180,7 +170,7 @@ TESSERA_FN void mk_stream(const u8* __restrict__ x, const u8* __restrict__ w,
         if (x_bf16) mk_ld_x8_bf16(reinterpret_cast<const u16*>(x_base) + c, a, b);
         else { const float* xf = reinterpret_cast<const float*>(x_base) + c; a = *reinterpret_cast<const float4*>(xf); b = *reinterpret_cast<const float4*>(xf + 4u); }
     };
-    if constexpr (HC_MIX && RM == 1u) {
+    if constexpr (HC_MIX && RM <= 4u) {
         if (nblk <= 8u && streams <= 4u) {
             uint4 wv[4]; u32 ph[4];
             if ((flags & MK_EARLY) == 0u) TESSERA_PDL();
@@ -191,22 +181,60 @@ TESSERA_FN void mk_stream(const u8* __restrict__ x, const u8* __restrict__ w,
                 if (lane < ((ph[s] + u32(row_bytes) + 15u) >> 4u)) wv[s] = mk_ld_evict4_safe(w + wa, u64(lane << 4u), w_total - wa, pol);
             }
             if ((flags & MK_EARLY) != 0u) TESSERA_PDL();
-            u32 blk0 = lane >> 2u; if (blk0 < nblk) ld_x8(lane << 3u, rx0, rx1);
-            float hvl = (lane < streams) ? mk_ld_e(hn, u64(m0) * u64(total_w_rows) + u64(lane * out_cols + col), hn_bf16) : 0.0f, sum0 = 0.0f;
+            u32 blk0 = lane >> 2u;
+            if constexpr (RM == 1u) { if (blk0 < nblk) ld_x8(lane << 3u, rx0, rx1); }
+            u32 hr = (RM == 1u) ? 0u : (lane >> 2u), hs = (RM == 1u) ? lane : (lane & 3u);
+            float hvl = (hr < active_m && hs < streams) ? mk_ld_e(hn, u64(m0 + hr) * u64(total_w_rows) + u64(hs * out_cols + col), hn_bf16) : 0.0f;
+            float sum[RM];
+#pragma unroll
+            for (u32 r = 0u; r < RM; r++) sum[r] = 0.0f;
             const u8* sm_u8 = reinterpret_cast<const u8*>(sm_u32);
 #pragma unroll
             for (u32 s = 0u; s < 4u; s++) {
-                float hv = __shfl_sync(0xFFFFFFFFu, hvl, s);
+                float hv_r[RM];
+#pragma unroll
+                for (u32 r = 0u; r < RM; r++)
+                    hv_r[r] = __shfl_sync(0xFFFFFFFFu, hvl, (RM == 1u) ? s : ((r << 2u) | s));
                 if (s < streams) {
                     u32 phase = ph[s], b_off0 = phase + blk0 * 33u, q_off0 = b_off0 + 1u + ((lane & 3u) << 3u);
                     if (lane < ((phase + u32(row_bytes) + 15u) >> 4u)) *reinterpret_cast<uint4*>(sm_u32 + (lane << 2u)) = wv[s];
                     __syncwarp();
-                    float a0 = (blk0 < nblk) ? mk_dot8(0.0f, mk_ld_sm2(sm_u32, q_off0 >> 2u, (q_off0 & 3u) << 3u), lu_e8m0(sm_u8[b_off0]), rx0, rx1) : 0.0f;
+                    float acc[RM];
+                    if constexpr (RM == 1u) {
+                        acc[0] = (blk0 < nblk) ? mk_dot8(0.0f, mk_ld_sm2(sm_u32, q_off0 >> 2u, (q_off0 & 3u) << 3u), lu_e8m0(sm_u8[b_off0]), rx0, rx1) : 0.0f;
+                    } else if (blk0 < nblk) {
+                        float sc = lu_e8m0(sm_u8[b_off0]);
+                        uint2 qw = mk_ld_sm2(sm_u32, q_off0 >> 2u, (q_off0 & 3u) << 3u);
+                        float2 wa0 = mk_scale2(mma::w8x2_to_f32x2(qw.x), sc);
+                        float2 wa1 = mk_scale2(mma::w8x2_to_f32x2(qw.x >> 16u), sc);
+                        float2 wb0 = mk_scale2(mma::w8x2_to_f32x2(qw.y), sc);
+                        float2 wb1 = mk_scale2(mma::w8x2_to_f32x2(qw.y >> 16u), sc);
+#pragma unroll
+                        for (u32 r = 0u; r < RM; r++) {
+                            float4 xa, xb;
+                            u64 off = u64(min(r, active_m - 1u)) * u64(k) + u64(lane << 3u);
+                            if (x_bf16) mk_ld_x8_bf16(reinterpret_cast<const u16*>(x_base) + off, xa, xb);
+                            else { const float* xf = reinterpret_cast<const float*>(x_base) + off; xa = *reinterpret_cast<const float4*>(xf); xb = *reinterpret_cast<const float4*>(xf + 4u); }
+                            acc[r] = mk_dot4(mk_dot4(0.0f, wa0, wa1, xa), wb0, wb1, xb);
+                        }
+                    } else {
+#pragma unroll
+                        for (u32 r = 0u; r < RM; r++) acc[r] = 0.0f;
+                    }
                     if (s + 1u < streams) __syncwarp();
-                    a0 = lu_warp_sum(a0); if (lane == 0u) sum0 += mk_mix_val(a0, hv, flags);
+#pragma unroll
+                    for (u32 r = 0u; r < RM; r++) if (r < active_m) {
+                        acc[r] = lu_warp_sum(acc[r]);
+                        if (lane == 0u) sum[r] += mk_mix_val(acc[r], hv_r[r], flags);
+                    }
                 }
             }
-            if (lane == 0u) mk_st_e(out, u64(m0) * u64(out_cols) + u64(col), sum0 * (1.0f / float(streams)), y_bf16);
+            if (lane == 0u) {
+                float inv_hc = 1.0f / float(streams);
+#pragma unroll
+                for (u32 r = 0u; r < RM; r++) if (r < active_m)
+                    mk_st_e(out, u64(m0 + r) * u64(out_cols) + u64(col), sum[r] * inv_hc, y_bf16);
+            }
             return;
         }
     }
@@ -626,6 +654,18 @@ extern "C" __global__ __launch_bounds__(MK_TC_THREADS, MK_TC_MIN) void mk_hc_tc(
     const u8* x, const u8* w, const u8* hn, u8* out, u32 m, u32 h, u32 k, u32 hc, u32 flags) {
     mk_tc<true, 64u, 64u, 2u, 4u, 2u, MK_TC_THREADS, true>(x, w, hn, out, m, h, k, hc, flags);
 }
+
+#define MK_HC4_N16(NAME, BM, BLK)                                                                  \
+    extern "C" __global__ __launch_bounds__(MK_TC_THREADS, BLK) void NAME(                         \
+        const u8* x, const u8* w, const u8* hn, u8* out, u32 m, u32 h, u32 k, u32 hc, u32 flags) { \
+        (void)hc;                                                                                  \
+        mk_tc_fast_n16<BM>(x, w, hn, out, m, h, k, flags);                                         \
+    }
+
+MK_HC4_N16(mk_hc4_m16_tc, 16u, MK_N16_M16_BLK)
+MK_HC4_N16(mk_hc4_m32_tc, 32u, MK_N16_M32_BLK)
+MK_HC4_N16(mk_hc4_m64_tc, 64u, MK_N16_M64_BLK)
+#undef MK_HC4_N16
 
 extern "C" __global__ __launch_bounds__(MK_MM_THREADS, MK_TC_MIN) void mk_hc4_tc(
     const u8* x, const u8* w, const u8* hn, u8* out, u32 m, u32 h, u32 k, u32 hc, u32 flags) {

@@ -3,7 +3,7 @@
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
-use tessera_engine::{Asks, Attic, Backend, Memory, Pick, Reads, Settings};
+use tessera_engine::{Asks, Attic, Backend, Memory, ModelLoader, Pick, Reads, Settings};
 
 /// Each GPU runtime load error from the automatic pick.
 static NO_GPU: OnceLock<String> = OnceLock::new();
@@ -18,7 +18,7 @@ pub fn no_gpu() -> Option<String> {
     Some(format!(
         "tesserax runs on the CPU because no GPU runtime is ready ({why}). \
          Set {} to require that GPU and stop on its error, \
-         or TESSERA_BACKEND=host to keep the CPU without this message",
+         or TESSERA_BACKEND=cpu to keep the CPU without this message",
         choices.join(" or ")
     ))
 }
@@ -44,7 +44,7 @@ fn automatic(settings: &Settings) -> Option<Backend> {
     gpu
 }
 
-/// `chose`, else the GPU that loads, else the host.
+/// `chose`, else the GPU that loads, else native CPU.
 fn decide(
     chose: Option<Pick>,
     found: impl FnOnce() -> Option<Backend>,
@@ -57,11 +57,11 @@ fn decide(
         return Ok(Pick::Gpu(gpu));
     }
     match unbuilt() {
-        None => Ok(Pick::Host),
+        None => Ok(Pick::Cpu),
         Some(gpu) => Err(format!(
             "this host has a {0} GPU, but this build has no {0} backend. \
-             Rebuild with --features {0}, or set TESSERA_BACKEND=host \
-             or TESSERA_BACKEND=cpu to run on the CPU",
+             Rebuild with --features {0}, or set TESSERA_BACKEND=cpu \
+             or TESSERA_BACKEND=host to run on the CPU",
             gpu.name()
         )),
     }
@@ -127,6 +127,39 @@ struct Env {
     vision_path: Option<PathBuf>,
     /// Model or recipe for the default prompt router.
     router_model: Option<String>,
+    /// Mentat daemon host or `host:port`.
+    mentat: Option<String>,
+    /// Mentat cluster group name.
+    mentat_group: Option<String>,
+    /// Optional rank-0 IP or DNS hostname.
+    mentat_head: Option<String>,
+    /// Optional cluster rank count.
+    mentat_ranks: Option<u32>,
+    /// Optional fabric shape: `mesh` or `ring`.
+    mentat_shape: Option<String>,
+    /// Optional rendezvous TCP peer port.
+    mentat_port: Option<u16>,
+    /// Optional mentat join timeout in seconds.
+    mentat_timeout: Option<u64>,
+}
+
+/// Mentat cluster settings from `TESSERA_MENTAT*` variables.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MentatEnv {
+    /// Daemon host or `host:port`, from `TESSERA_MENTAT`.
+    pub addr: Option<String>,
+    /// Cluster group name, from `TESSERA_MENTAT_GROUP`.
+    pub group: Option<String>,
+    /// Rank-0 IP or DNS hostname, from `TESSERA_MENTAT_HEAD`.
+    pub head: Option<String>,
+    /// Cluster rank count, from `TESSERA_MENTAT_RANKS`.
+    pub ranks: Option<u32>,
+    /// Fabric shape (`mesh` or `ring`), from `TESSERA_MENTAT_SHAPE`.
+    pub shape: Option<String>,
+    /// Rendezvous TCP peer port, from `TESSERA_MENTAT_PORT`.
+    pub port: Option<u16>,
+    /// Join timeout in seconds, from `TESSERA_MENTAT_TIMEOUT`.
+    pub timeout: Option<u64>,
 }
 
 /// A variable a request may set for one command.
@@ -204,6 +237,11 @@ pub fn env_vars() -> Vec<String> {
         "HIVE_VISUAL_MODERATION_KEY",
         "MAGIC_PROMPT_API_KEY",
         "MAGIC_PROMPT_URL_KEY",
+        "MODEL_LOADER",
+        "MODEL_LOADER_LOCAL_OWNER",
+        "MODEL_LOADER_LOCAL_TOKEN",
+        "MODEL_LOADER_MODEL",
+        "MODEL_LOADER_STORE",
         "SPARK_ATTIC_KEY_FILE",
         "SPARK_ATTIC_SOCK",
     ] {
@@ -223,6 +261,9 @@ static CURRENT: RwLock<Option<Settings>> = RwLock::new(None);
 /// The router model override from `TESSERA_ROUTER_MODEL`.
 static ROUTER_MODEL: RwLock<Option<String>> = RwLock::new(None);
 
+/// Mentat cluster overrides from `TESSERA_MENTAT*`.
+static MENTAT: RwLock<Option<MentatEnv>> = RwLock::new(None);
+
 /// `TESSERA_` variables, with any knobs over them.
 pub fn read() -> Settings {
     if let Some(current) = CURRENT.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -239,6 +280,16 @@ pub fn router_model() -> Option<String> {
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
+}
+
+/// Mentat cluster overrides from `TESSERA_MENTAT*` variables.
+pub fn mentat() -> MentatEnv {
+    read();
+    MENTAT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_default()
 }
 
 /// Active `Reads` mode from loaded settings, or `Reads::Cached`.
@@ -326,6 +377,15 @@ fn parse(knobs: &[(String, String)]) -> Settings {
         .from_iter(set)
         .unwrap_or_else(|e| panic!("TESSERA_ environment: {e}"));
     *ROUTER_MODEL.write().unwrap_or_else(|e| e.into_inner()) = env.router_model;
+    *MENTAT.write().unwrap_or_else(|e| e.into_inner()) = Some(MentatEnv {
+        addr: env.mentat,
+        group: env.mentat_group,
+        head: env.mentat_head,
+        ranks: env.mentat_ranks,
+        shape: env.mentat_shape,
+        port: env.mentat_port,
+        timeout: env.mentat_timeout,
+    });
     if let Some(device) = env.device {
         tessera_engine::select(device);
     }
@@ -414,6 +474,7 @@ fn parse(knobs: &[(String, String)]) -> Settings {
             .and_then(|v| parse_attic(v, env.attic_key_file, &var, kindling_host())),
         legacy_knobs,
         vision_path: env.vision_path,
+        model_loader: model_loader(&var),
         ..Settings::default()
     };
     settings.set_toolkit_homes(toolkit_homes);
@@ -440,6 +501,32 @@ fn token(var: &dyn Fn(&str) -> Option<PathBuf>, home: Option<PathBuf>) -> Option
         }
     };
     Some(text.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+/// The model-loader that `MODEL_LOADER_STORE` names, if set.
+fn model_loader(var: &dyn Fn(&str) -> Option<PathBuf>) -> Option<ModelLoader> {
+    let text = |k: &str| var(k).map(|v| v.to_string_lossy().trim().to_string());
+    let store = var("MODEL_LOADER_STORE").filter(|p| !p.as_os_str().is_empty());
+    let addr = text("MODEL_LOADER").filter(|a| !a.is_empty());
+    let Some(store) = store else {
+        if let Some(addr) = addr {
+            panic!("MODEL_LOADER={addr}: set MODEL_LOADER_STORE to its store");
+        }
+        return None;
+    };
+    let socket = || format!("unix:{}", store.join("model-loader.sock").display());
+    Some(ModelLoader {
+        addr: addr.unwrap_or_else(socket),
+        token: text("MODEL_LOADER_LOCAL_TOKEN").filter(|t| !t.is_empty()),
+        #[cfg(windows)]
+        owner: text("MODEL_LOADER_LOCAL_OWNER").map(|s| {
+            let why = "MODEL_LOADER_LOCAL_OWNER must be PID:FILETIME";
+            let (pid, created) = s.split_once(':').expect(why);
+            (pid.parse().expect(why), created.parse().expect(why))
+        }),
+        model: text("MODEL_LOADER_MODEL").filter(|m| !m.is_empty()),
+        store,
+    })
 }
 
 /// A `TESSERA_MEMORY` value. Bad values panic.

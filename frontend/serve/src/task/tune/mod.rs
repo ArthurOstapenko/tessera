@@ -12,11 +12,11 @@ use crate::{Slot, reply};
 use serde_json::Value;
 use std::sync::Arc;
 use tessera_engine::settings::FAST_MAX_ROWS;
-use tessera_engine::{Engine, Graph, Recipe};
+use tessera_engine::{Engine, Graph, Probe, Recipe};
 use tessera_tasks::api::{Generator, Model, Tokens, Tune};
 use tessera_tasks::{Generate, Job};
-pub(crate) use tuner::Tuner;
 pub(in crate::task) use tuner::{Asked, prepare, reopen};
+pub(crate) use tuner::{ReloadMode, Tuner};
 
 /// Profiles answers on the model, as `body` asks.
 fn measure(m: &Model, tune: &dyn Tune, body: &[u8]) -> Result<Value, String> {
@@ -49,7 +49,7 @@ pub(crate) fn route(slot: &Slot, method: &str, path: &str, body: &[u8]) -> crate
 }
 
 /// A tuner on a model that cannot reload. Applies fail.
-struct Fixed(Tuner);
+struct Fixed(Arc<Tuner>);
 
 impl Tune for Fixed {
     fn schema(&self) -> Value {
@@ -83,13 +83,18 @@ pub(crate) struct Served {
     pub generate: Generate,
     wake: Wake,
     pub tune: Option<Arc<dyn Tune>>,
+    tuner: Option<Arc<Tuner>>,
 }
+
+/// Drafter probe and initial recipe for `--tune`.
+pub(crate) type DraftInit<'a> = (Probe, &'a Recipe);
 
 /// Builds a speculative loop's tuner on `wake`.
 fn build_tuner(
     load: &Load,
     engine: &mut Engine,
     (graph, recipe): (&Graph, &Recipe),
+    draft: Option<DraftInit<'_>>,
     wake: &Wake,
     batched: bool,
 ) -> Tuner {
@@ -100,60 +105,64 @@ fn build_tuner(
         false => (o.max_batch_rows.unwrap_or(FAST_MAX_ROWS), 1),
     };
     let waker = (Waker::Feed(wake.clone()), load.asks.clone());
-    let tuner = Tuner::new(&load.info.name, engine, graph, chunk, recipe, waker);
-    let tuner = tuner.ranked(!o.ranks.alone()).slots(slots);
+    let mut tuner = Tuner::new(&load.info.name, engine, graph, chunk, recipe, waker)
+        .ranked(!o.ranks.alone())
+        .slots(slots);
+    if let Some((probe, dr)) = draft {
+        tuner = tuner.with_draft(probe, dr);
+    }
     tuner.attach(engine);
     tuner
 }
 
 impl Served {
-    /// Given `at`, a tuner profiles `engine` at that recipe.
-    pub fn new(
+    /// Tunes `engine` at `at`, with optional drafter probe.
+    pub(crate) fn new(
         load: &Load,
         generate: Generate,
         engine: &mut Engine,
         at: Option<(&Graph, &Recipe)>,
+        draft: Option<DraftInit<'_>>,
         batched: bool,
-    ) -> Self {
-        let wake = Wake::default();
-        let tune = at.map(|at| {
-            let tuner = build_tuner(load, engine, at, &wake, batched);
-            Arc::new(Fixed(tuner)) as Arc<dyn Tune>
-        });
-        Self {
-            generate,
-            wake,
-            tune,
-        }
-    }
-
-    /// Like `new`, allowing `/tune/apply` reloads on a single rank.
-    pub(crate) fn reloadable(
-        load: &Load,
-        generate: Generate,
-        engine: &mut Engine,
-        at: Option<(&Graph, &Recipe)>,
-        batched: bool,
+        mode: Option<ReloadMode>,
     ) -> (Self, Option<Arc<Tuner>>) {
         let wake = Wake::default();
-        let (tune, live) = match at {
+        let (tune, live, tuner) = match at {
             Some(at) => {
-                let tuner = build_tuner(load, engine, at, &wake, batched);
-                if load.options.ranks.alone() {
-                    let tuner = Arc::new(tuner);
-                    (Some(tuner.clone() as Arc<dyn Tune>), Some(tuner))
-                } else {
-                    (Some(Arc::new(Fixed(tuner)) as Arc<dyn Tune>), None)
+                let tuner = build_tuner(load, engine, at, draft, &wake, batched);
+                match mode.filter(|_| load.options.ranks.alone()) {
+                    Some(mode) => {
+                        let tuner = Arc::new(tuner.reload_mode(mode));
+                        (
+                            Some(tuner.clone() as Arc<dyn Tune>),
+                            Some(tuner.clone()),
+                            Some(tuner),
+                        )
+                    }
+                    None => {
+                        let tuner = Arc::new(tuner);
+                        (
+                            Some(Arc::new(Fixed(tuner.clone())) as Arc<dyn Tune>),
+                            None,
+                            Some(tuner),
+                        )
+                    }
                 }
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         let served = Self {
             generate,
             wake,
             tune,
+            tuner,
         };
         (served, live)
+    }
+
+    /// Underlying tuner handle, even when reload is disabled.
+    pub(in crate::task) fn tuner(&self) -> Option<Arc<Tuner>> {
+        self.tuner.clone()
     }
 
     /// The job queue. A measure wakes the loop through it.

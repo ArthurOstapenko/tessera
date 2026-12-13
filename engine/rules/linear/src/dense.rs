@@ -4,7 +4,14 @@ use tessera_graph::Op;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Rotated;
 use tessera_lower::{Arg, Step, T, Term, Tree};
-use tessera_mem::trellis::{parse_form, parse_form_half};
+use tessera_mem::trellis::{Q7X_BOOK, parse_form, parse_form_cuda, parse_form_half};
+
+#[derive(Clone, Copy)]
+enum ParseMode {
+    Whole,
+    Half,
+    Cuda,
+}
 
 /// `x` times a 2D trellis leaf `w`, maybe between rotations.
 #[derive(Clone, Copy, Debug)]
@@ -26,18 +33,13 @@ pub struct Dense {
 
 impl Dense {
     /// The trellis matmul at `at`, or why it cannot lower.
-    pub fn find(tree: &Tree, at: T, block: usize) -> Option<Result<Self, String>> {
-        Self::find_with(tree, at, block, false)
-    }
-
-    /// As `find`, allowing bf16 activation inputs when `allow_bf16`.
     pub fn find_with(
         tree: &Tree,
         at: T,
         block: usize,
         allow_bf16: bool,
     ) -> Option<Result<Self, String>> {
-        Self::find_mode(tree, at, block, allow_bf16, false)
+        Self::find_mode(tree, at, block, allow_bf16, ParseMode::Whole)
     }
 
     /// As `find_with`, also accepting half-width and `pmul1x-f16` forms.
@@ -47,7 +49,17 @@ impl Dense {
         block: usize,
         allow_bf16: bool,
     ) -> Option<Result<Self, String>> {
-        Self::find_mode(tree, at, block, allow_bf16, true)
+        Self::find_mode(tree, at, block, allow_bf16, ParseMode::Half)
+    }
+
+    /// As `find_half`, also accepting CUDA `q7x` quad forms.
+    pub fn find_cuda(
+        tree: &Tree,
+        at: T,
+        block: usize,
+        allow_bf16: bool,
+    ) -> Option<Result<Self, String>> {
+        Self::find_mode(tree, at, block, allow_bf16, ParseMode::Cuda)
     }
 
     fn find_mode(
@@ -55,7 +67,7 @@ impl Dense {
         at: T,
         block: usize,
         allow_bf16: bool,
-        allow_half: bool,
+        mode: ParseMode,
     ) -> Option<Result<Self, String>> {
         let node = tree.node(at);
         let rotated = tree.site::<Rotated>(at);
@@ -67,15 +79,7 @@ impl Dense {
         if !tree.node(w).form.name().starts_with("trellis") {
             return None;
         }
-        Some(Self::check(
-            tree,
-            at,
-            [x, w],
-            turn,
-            block,
-            allow_bf16,
-            allow_half,
-        ))
+        Some(Self::check(tree, at, [x, w], turn, block, allow_bf16, mode))
     }
 
     fn check(
@@ -85,7 +89,7 @@ impl Dense {
         turn: Option<[T; 2]>,
         block: usize,
         allow_bf16: bool,
-        allow_half: bool,
+        mode: ParseMode,
     ) -> Result<Self, String> {
         let f32_form = |t: T| tree.node(t).form.name() == "f32";
         let y_name = tree.node(at).form.name();
@@ -95,11 +99,18 @@ impl Dense {
             _ => return Err(format!("output form {y_name} (requires f32)")),
         };
         let form = tree.node(w).form;
-        let parsed = if allow_half {
-            parse_form_half(form.name())
-                .map(|(k2, b)| (if k2 % 2 == 0 { k2 / 2 } else { 0 }, k2, b))
-        } else {
-            parse_form(form.name()).map(|(k, b)| (k, 2 * k, b))
+        let parsed = match mode {
+            ParseMode::Cuda => parse_form_cuda(form.name()).map(|(w, b)| {
+                let whole = if b != Q7X_BOOK && w % 2 == 0 {
+                    w / 2
+                } else {
+                    0
+                };
+                (whole, w, b)
+            }),
+            ParseMode::Half => parse_form_half(form.name())
+                .map(|(k2, b)| (if k2 % 2 == 0 { k2 / 2 } else { 0 }, k2, b)),
+            ParseMode::Whole => parse_form(form.name()).map(|(k, b)| (k, 2 * k, b)),
         };
         let Some((bits, k2, book)) = parsed else {
             return Err(format!("unsupported trellis form {}", form.name()));

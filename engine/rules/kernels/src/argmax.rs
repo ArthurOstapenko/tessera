@@ -21,6 +21,11 @@ tessera_lower::knob_table! {
     merge_max = 1024, knob 32..=4096;
     radix_threads = RADIX_THREADS as usize, knob 64..=1024;
     cache_keys, knob 0..=1, unset;
+    parts = 384, chip "sm_121";
+    parts = 192, rows 1..=32, chip "sm_121";
+    merge_threads = 512, chip "sm_121";
+    radix_threads = 512, chip "sm_121";
+    radix_threads = 1024, rows 1..=32, chip "sm_121";
 }
 
 #[derive(Clone, Copy)]

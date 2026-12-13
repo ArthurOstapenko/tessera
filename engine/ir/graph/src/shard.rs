@@ -11,8 +11,10 @@ use ragged::{
     axis_misfit, claimed_weights, fits_ep_weight, meets_min, only_gathers, outer_misfit, route_ep,
     route_overlap, same_axis0, split_coupled_tx, split_ep_scales, sum_weight_tx, try_ragged,
 };
+pub use summed_k::DEFAULT_MIN_GATHER_ELEMS;
 use summed_k::{
-    Tx, adopt_tx, count_uses, is_typed, leave_region, merge, retype_tx, settle_tx, split_summed_k,
+    Tx, adopt_tx, count_uses, feeders, is_typed, leave_region, merge, overlay_add, retype_tx,
+    settle_tx, split_summed_k,
 };
 
 use crate::infer::{TypeError, infer, keeps_zero, poly};
@@ -77,8 +79,23 @@ pub fn shard_mode(
     shares: &Shares,
     moe: impl Into<MoeShard>,
 ) -> Result<Sharded, VerifyError> {
+    shard_with(g, parts, shares, moe, DEFAULT_MIN_GATHER_ELEMS)
+}
+
+/// As `shard_mode`, with a custom `AllGather` element threshold.
+pub fn shard_with(
+    g: &Graph,
+    parts: &Parts,
+    shares: &Shares,
+    moe: impl Into<MoeShard>,
+    min_gather: usize,
+) -> Result<Sharded, VerifyError> {
     let moe = moe.into();
-    let fit = &Fit { parts, shares };
+    let fit = &Fit {
+        parts,
+        shares,
+        min_gather,
+    };
     let mut out = g.clone();
     let mut fast = is_typed(&out);
     let mut base_clean =
@@ -208,26 +225,14 @@ fn settle(tried: Graph, was: &Graph, need_split: Option<NodeId>) -> Graph {
     }
 }
 
-/// The weights `at` reads, through any ops.
-pub(super) fn feeders(g: &Graph, at: usize) -> Vec<u32> {
-    let mut found = Vec::new();
-    let mut pending = vec![NodeId(at as u32)];
-    let mut seen = vec![false; g.nodes.len()];
-    while let Some(n) = pending.pop() {
-        if std::mem::replace(&mut seen[n.0 as usize], true) {
-            continue;
-        }
-        match g.node(n).op {
-            Op::Weight(w) => found.push(w),
-            _ => pending.extend(g.node(n).args.iter().copied()),
-        }
-    }
-    found
-}
-
 /// Adopts `tried` into `out` when it types, with ragged fallback.
 pub fn adopt_split(out: &mut Graph, tried: Graph, parts: &Parts, shares: &Shares) -> bool {
-    let fit = Fit { parts, shares };
+    let min_gather = DEFAULT_MIN_GATHER_ELEMS;
+    let fit = Fit {
+        parts,
+        shares,
+        min_gather,
+    };
     adopt(out, tried, &fit, 0, None)
 }
 
@@ -274,10 +279,14 @@ fn adopt(
     false
 }
 
-/// The ranks' parts, and whether a weight's form shares them.
+/// The ranks' parts, form share check, and gather cutoff.
 pub(crate) struct Fit<'a> {
+    /// Per-rank partition weights.
     pub(crate) parts: &'a Parts,
+    /// Checks whether a weight's byte layout splits cleanly.
     pub(crate) shares: &'a Shares<'a>,
+    /// Minimum weight elements (`N * K`) to amortize `AllGather`.
+    pub(crate) min_gather: usize,
 }
 
 /// Checks one node's placement against `fit`.
@@ -324,7 +333,7 @@ pub(crate) fn misfit(g: &Graph, fit: &Fit) -> Option<String> {
 }
 
 /// Whether `id` is an overlay weight node.
-fn overlay_weight(g: &Graph, id: NodeId) -> bool {
+pub(super) fn overlay_weight(g: &Graph, id: NodeId) -> bool {
     let Op::Weight(w) = g.node(id).op else {
         return false;
     };
@@ -332,14 +341,6 @@ fn overlay_weight(g: &Graph, id: NodeId) -> bool {
         .path
         .iter()
         .any(|seg| matches!(seg, crate::node::PathSeg::Field(s) if s == "overlay"))
-}
-
-/// Whether `args` add an overlay matmul branch.
-fn overlay_add(g: &Graph, args: &[NodeId]) -> bool {
-    args.iter().any(|&a| {
-        let n = g.node(a);
-        n.op == Op::Matmul && n.args.get(1).is_some_and(|&w| overlay_weight(g, w))
-    })
 }
 
 /// A matmul of a whole weight, read by an add.

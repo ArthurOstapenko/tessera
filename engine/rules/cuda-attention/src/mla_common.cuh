@@ -105,15 +105,25 @@ static __device__ __forceinline__ void attn_store_empty(
         mma::y_t* base = part + u64(row * heads + h0) * WIDTH;
         for (u32 q = tid; q < nh * (WIDTH >> 2); q += NTH)
             mma::store_y4(base + (q << 2u), make_float4(0.f, 0.f, 0.f, 0.f));
-    } else if (tid < nh) {
+        return;
+    }
+    if (tid < nh) {
         u64 ob = (u64(row * heads + h0 + tid) * splits + split) * STRIDE;
         float m, l;
         attn_init_head_state(m, l, sinks, has_sinks, split, h0 + tid);
         mma::store_y(part, ob + WIDTH, m);
         mma::store_y(part, ob + WIDTH + 1u, l);
     }
+    // With a sink, the reduce reads the split 0 vector.
+    if (has_sinks != 0u && split == 0u) {
+        for (u32 q = tid; q < nh * (WIDTH >> 2); q += NTH) {
+            u64 ob = u64(row * heads + h0 + q / (WIDTH >> 2)) * splits * STRIDE;
+            mma::store_y4(part + ob + ((q % (WIDTH >> 2)) << 2u), make_float4(0.f, 0.f, 0.f, 0.f));
+        }
+    }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
 static __device__ __forceinline__ void attn_ldm_x2_s(u32 d[2], u32 addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(d[0]), "=r"(d[1]) : "r"(addr));
 }
@@ -136,6 +146,13 @@ static __device__ __forceinline__ void attn_ldm_x4_s(u32 d[4], u32 addr) {
 static __device__ __forceinline__ void attn_ldm_x4_ts(u32 d[4], u32 addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(addr));
 }
+#else
+static __device__ __forceinline__ void attn_ldm_x2_s(u32 d[2], u32 addr) { mma::ldmatrix_sw<2u, false>(d, addr); }
+static __device__ __forceinline__ void attn_ldm_x2_ts(u32 d[2], u32 addr) { mma::ldmatrix_sw<2u, true>(d, addr); }
+template <u32 OFF = 0u>
+static __device__ __forceinline__ void attn_ldm_x4_s(u32 d[4], u32 addr) { mma::ldmatrix_sw<4u, false>(d, addr + OFF); }
+static __device__ __forceinline__ void attn_ldm_x4_ts(u32 d[4], u32 addr) { mma::ldmatrix_sw<4u, true>(d, addr); }
+#endif
 static __device__ __forceinline__ void attn_ldm_x2(u32 d[2], const void* s) { mma::ldmatrix_x2(d, s); }
 static __device__ __forceinline__ void attn_ldm_x4(u32 d[4], const void* s) { mma::ldmatrix_x4(d, s); }
 static __device__ __forceinline__ void attn_ldm_x2_t(u32 d[2], const void* s) { mma::ldmatrix_x2_trans(d, s); }
@@ -143,7 +160,11 @@ static __device__ __forceinline__ void attn_ldm_x4_t(u32 d[4], const void* s) { 
 static __device__ __forceinline__ void attn_cp_async16(void* dst, const void* src, u32 bytes) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     u32 a = u32(__cvta_generic_to_shared(dst));
+#if defined(ATTN_CP_CA) && ATTN_CP_CA != 0
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n" :: "r"(a), "l"(src), "r"(bytes) : "memory");
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(a), "l"(src), "r"(bytes) : "memory");
+#endif
 #else
     *reinterpret_cast<uint4*>(dst) = (bytes != 0u) ? *reinterpret_cast<const uint4*>(src) : make_uint4(0u, 0u, 0u, 0u);
 #endif
@@ -496,28 +517,108 @@ template <typename SM>
 static __device__ __forceinline__ const u8* mla_nope_at(const SM& sm, u32 b, u32 r, u32 col) {
     return &sm.nope[b][r][(((col >> 4u) ^ (r & 7u)) << 4u) + (col & 15u)];
 }
-template <u32 STEP, u32 K_DIM, typename SM>
-static __device__ __forceinline__ void mla_stage_fp8_row(
-    SM& sm, u32 b, const u8* kv, const u8* kv_host, const void* stage_kv, const u32* pt,
-    u32 slot, u32 j, u32 ctx, u32 sh, u32 r, u32 lane_s) {
-    constexpr u32 ITERS = ((K_DIM >> 4u) + STEP - 1u) / STEP;
-    bool is_host = false;
-    const u8* src = (j != 0xFFFFFFFFu) ? kv_row_ptr(kv, kv_host, stage_kv, pt, slot, j, ctx, sh, u64(K_DIM), is_host) : kv;
-    u32 bytes = (j != 0xFFFFFFFFu) ? 16u : 0u;
+// Resolves BT * 32 FP8 KV row pointers across warps.
+template <u32 K_DIM, u32 BT = 1u>
+static __device__ __forceinline__ void mla_load_fp8_ptrs(
+    const mla_args& a, const mla_stage& st, u32 row, u32 slot, u32 from, u32 to,
+    u32 p0, u32 p_end, u32 tid, u64* row_ptrs, u32* out_masks) {
+    if (tid < BT * 32u) {
+        u32 p = p0 + tid, c = 0xFFFFFFFFu;
+        if (p < p_end) {
+            if (a.from_list == 0u) c = p;
+            else if (st.ids != nullptr) c = __ldg(st.ids + u64(row) * a.picks + p);
+            else {
+                u32 v = __ldg(a.ids + u64(row) * a.picks + p);
+                if (v >= from && v < to) c = v;
+            }
+        }
+        bool valid = c != 0xFFFFFFFFu, is_host = false;
+        const u8* ptr = valid
+            ? kv_row_ptr(a.kv, a.kv_host, st.kv, a.page_table, slot, c, a.context, a.page_shift, u64(K_DIM), is_host)
+            : static_cast<const u8*>(a.kv);
+        row_ptrs[tid] = reinterpret_cast<u64>(ptr) | (valid ? u64(is_host) : 2ull);
+        u32 m = __ballot_sync(0xFFFFFFFFu, valid);
+        if ((tid & 31u) == 0u) out_masks[tid >> 5u] = m;
+    }
+}
+// Stages 32 FP8 RoPE rows from pre-resolved pointers.
+template <bool DEV_ONLY = false, typename SM>
+static __device__ __forceinline__ void mla_stage_fp8_rope(SM& sm, u32 b, u32 ptr_off, u32 r, u32 lane_s) {
+    if (lane_s < 4u) {
+        u64 raw = sm.row_ptrs[ptr_off + r];
+        const u8* src = reinterpret_cast<const u8*>(raw & ~3ull) + 512u + (lane_s << 4u);
+        u8* dst = &sm.rope[b][r][lane_s << 4u];
+        if (!DEV_ONLY && (raw & 1ull) != 0ull) *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+        else attn_cp_async16(dst, src, ((raw & 2ull) == 0ull) ? 16u : 0u);
+    }
+    attn_cp_commit();
+}
+// Stages 32 FP8 NoPE and optional RoPE rows.
+template <bool DEV_ONLY = false, bool WITH_ROPE = false, typename SM>
+static __device__ __forceinline__ void mla_stage_fp8_nope(SM& sm, u32 b, u32 ptr_off, u32 r, u32 lane_s) {
+    u64 raw = sm.row_ptrs[ptr_off + r];
+    const u8* src = reinterpret_cast<const u8*>(raw & ~3ull);
+    if (!DEV_ONLY && (raw & 1ull) != 0ull) {
+        if constexpr (WITH_ROPE) if (lane_s < 4u)
+            *reinterpret_cast<uint4*>(&sm.rope[b][r][lane_s << 4u]) =
+                *reinterpret_cast<const uint4*>(src + 512u + (lane_s << 4u));
 #pragma unroll
-    for (u32 i = 0u; i < ITERS; i++) {
-        u32 ch = lane_s + i * STEP;
-        if (ch < 32u) {
-            u8* d = &sm.nope[b][r][(ch ^ (r & 7u)) << 4u];
-            if (is_host) *reinterpret_cast<uint4*>(d) = *reinterpret_cast<const uint4*>(src + ch * 16u);
-            else attn_cp_async16(d, src + ch * 16u, bytes);
-        } else if constexpr (K_DIM > 512u) if (ch < 36u) {
-            u8* d = &sm.rope[b][r][(ch - 32u) << 4u];
-            if (is_host) *reinterpret_cast<uint4*>(d) = *reinterpret_cast<const uint4*>(src + ch * 16u);
-            else attn_cp_async16(d, src + ch * 16u, bytes);
+        for (u32 i = 0u; i < 4u; i++) {
+            u32 ch = lane_s + (i << 3u);
+            *reinterpret_cast<uint4*>(&sm.nope[b][r][(ch ^ (r & 7u)) << 4u]) =
+                *reinterpret_cast<const uint4*>(src + (ch << 4u));
+        }
+    } else {
+        u32 bytes = ((raw & 2ull) == 0ull) ? 16u : 0u;
+        if constexpr (WITH_ROPE) if (lane_s < 4u)
+            attn_cp_async16(&sm.rope[b][r][lane_s << 4u], src + 512u + (lane_s << 4u), bytes);
+#pragma unroll
+        for (u32 i = 0u; i < 4u; i++) {
+            u32 ch = lane_s + (i << 3u);
+            attn_cp_async16(&sm.nope[b][r][(ch ^ (r & 7u)) << 4u], src + (ch << 4u), bytes);
         }
     }
     attn_cp_commit();
+}
+// Online base-2 softmax and E4M3 quantization for one tile.
+template <typename SM>
+static __device__ __forceinline__ void mla_mx8_softmax(
+    SM& sm, u32 hg, u32 h_off, u32 lwarp, u32 lane, u32 mask, float scale2) {
+    u32 h = (lwarp << 1u) | (lane >> 4u), seg = lane & 15u, c = seg << 1u, sc = c ^ mla_red_swz(h);
+    float2 r0 = *reinterpret_cast<const float2*>(&sm.red[hg][0][h][sc]);
+    float2 r1 = *reinterpret_cast<const float2*>(&sm.red[hg][1][h][sc]);
+    float2 r2 = *reinterpret_cast<const float2*>(&sm.red[hg][2][h][sc]);
+    float2 r3 = *reinterpret_cast<const float2*>(&sm.red[hg][3][h][sc]);
+    float x0, x1;
+    if (mask == 0xFFFFFFFFu) {
+        x0 = (r0.x + r1.x + r2.x + r3.x) * scale2; x1 = (r0.y + r1.y + r2.y + r3.y) * scale2;
+    } else {
+        x0 = ((mask >> c) & 1u) ? (r0.x + r1.x + r2.x + r3.x) * scale2 : attn_neg_inf();
+        x1 = ((mask >> (c + 1u)) & 1u) ? (r0.y + r1.y + r2.y + r3.y) * scale2 : attn_neg_inf();
+    }
+    float mx = fmaxf(x0, x1);
+#pragma unroll
+    for (u32 off = 8u; off > 0u; off >>= 1u) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off, 16));
+    float old_m = sm.m[h_off + h], old_l = sm.l[h_off + h], nm = fmaxf(old_m, mx);
+    float corr = (old_l > 0.0f) ? ((nm > old_m) ? attn_exp2(old_m - nm) : 1.0f) : 0.0f;
+    float p0v, p1v;
+    if (mask == 0xFFFFFFFFu) {
+        p0v = attn_exp2(x0 - nm); p1v = attn_exp2(x1 - nm);
+    } else {
+        p0v = ((mask >> c) & 1u) ? attn_exp2(x0 - nm) : 0.0f;
+        p1v = ((mask >> (c + 1u)) & 1u) ? attn_exp2(x1 - nm) : 0.0f;
+    }
+    float psum = p0v + p1v;
+#pragma unroll
+    for (u32 off = 8u; off > 0u; off >>= 1u) psum += __shfl_xor_sync(0xFFFFFFFFu, psum, off, 16);
+    float pmax = (mx >= nm) ? 1.0f : attn_exp2(mx - nm), pinv;
+    u32 pscale = mma::mx_scale(pmax, pinv);
+    sm.p8[hg][h][((seg & 3u) << 1u) | ((seg >> 2u) & 1u) | ((seg >> 3u) << 3u)] =
+        mma::f2_e4m3x2(p0v * pinv, p1v * pinv);
+    if (seg == 0u) {
+        sm.m[h_off + h] = nm; sm.l[h_off + h] = old_l * corr + psum;
+        sm.corr[h_off + h] = corr; sm.p_sc[hg][h] = pscale;
+    }
 }
 template <u32 K_DIM, bool SPLIT_WL>
 static __device__ __forceinline__ void mla_mx8_load_q(
@@ -560,6 +661,7 @@ template <u32 NT>
 static __device__ __forceinline__ void mla_mx8_store_o(
     const mla_args& a, const float o[NT][4], const float* l_ptr, const float* m_ptr,
     u32 row, u32 h0, u32 split, u32 d_base, u32 g, u32 t, u32 tid_hg, u32 nh_lim) {
+    static_assert((NT & 1u) == 0u, "mla_mx8_store_o requires even NT");
 #pragma unroll
     for (u32 hi = 0u; hi < 2u; hi++) {
         u32 head = g + (hi << 3u);
@@ -568,20 +670,16 @@ static __device__ __forceinline__ void mla_mx8_store_o(
         u64 base = a.splits == 1u ? u64(row * a.heads + h0 + head) * 512ull
                                   : (u64(row * a.heads + h0 + head) * a.splits + split) * 516ull;
 #pragma unroll
-        for (u32 nt = 0u; nt < NT; nt++) {
-            u32 col = d_base + (nt >> 1u) * 16u + (t << 2u) + (nt & 1u);
-            float ov0 = o[nt][hi * 2u] * inv, ov1 = o[nt][hi * 2u + 1u] * inv;
-#if defined(Y_BF16)
-            mma::store_y(a.part, base + col, ov0); mma::store_y(a.part, base + col + 2u, ov1);
-#else
-            asm volatile("st.global.cs.f32 [%0], %1;" :: "l"(a.part + base + col), "f"(ov0));
-            asm volatile("st.global.cs.f32 [%0], %1;" :: "l"(a.part + base + col + 2u), "f"(ov1));
-#endif
+        for (u32 nt = 0u; nt < NT; nt += 2u) {
+            u32 col = d_base + nt * 8u + (t << 2u);
+            mma::store_y4(a.part + base + col, make_float4(
+                o[nt][hi * 2u] * inv, o[nt + 1u][hi * 2u] * inv,
+                o[nt][hi * 2u + 1u] * inv, o[nt + 1u][hi * 2u + 1u] * inv));
         }
     }
     if (a.splits > 1u && tid_hg < nh_lim && h0 + tid_hg < a.heads) {
         u64 base = (u64(row * a.heads + h0 + tid_hg) * a.splits + split) * 516ull;
-        mma::store_y(a.part, base + 512u, m_ptr[tid_hg]); mma::store_y(a.part, base + 513u, l_ptr[tid_hg]);
+        mma::store_y2(a.part + base + 512u, m_ptr[tid_hg], l_ptr[tid_hg]);
     }
 }
 #endif

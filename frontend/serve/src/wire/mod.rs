@@ -408,15 +408,11 @@ pub(crate) struct WireToolCall {
 #[derive(Deserialize)]
 pub(crate) struct Said {
     role: String,
-    #[serde(default)]
     content: Option<Content>,
     reasoning: Option<String>,
     reasoning_content: Option<String>,
-    #[serde(default)]
     tool_calls: Option<Vec<WireToolCall>>,
-    #[serde(default)]
     tool_call_id: Option<String>,
-    #[serde(default)]
     name: Option<String>,
     #[serde(flatten)]
     extra: Bag,
@@ -483,9 +479,7 @@ pub(crate) fn parse_args(value: Value) -> Result<Value, Refusal> {
         Value::String(s) if s.trim().is_empty() => Ok(json!({})),
         Value::String(s) => match serde_json::from_str::<Value>(&s) {
             Ok(Value::Object(map)) => Ok(Value::Object(map)),
-            Err(err) if err.is_eof() && s.trim_start().starts_with('{') => {
-                Ok(tessera_chat::repair_tool_args(&s))
-            }
+            Err(_) if s.trim_start().starts_with('{') => Ok(tessera_chat::repair_tool_args(&s)),
             _ => Err(bad("tool call arguments must be a JSON object", "messages")),
         },
         _ => Err(bad("tool call arguments must be a JSON object", "messages")),
@@ -495,9 +489,7 @@ pub(crate) fn parse_args(value: Value) -> Result<Value, Refusal> {
 #[derive(Deserialize)]
 pub(crate) struct ToolFunction {
     pub(crate) name: String,
-    #[serde(default)]
     pub(crate) description: Option<String>,
-    #[serde(default)]
     pub(crate) parameters: Option<Value>,
     #[serde(rename = "strict")]
     _strict: Option<bool>,
@@ -541,19 +533,7 @@ impl ToolChoice {
     /// Resolves whether tools stay enabled and any forced choice.
     pub(crate) fn resolve(&self, tools: &[Tool]) -> Result<(bool, TaskToolChoice), Refusal> {
         if let Some(mode) = self.0.as_str() {
-            return match mode {
-                "auto" => Ok((true, TaskToolChoice::Auto)),
-                "none" => Ok((false, TaskToolChoice::Auto)),
-                "required" if tools.is_empty() => Err(bad(
-                    "`tool_choice` \"required\" needs at least one tool",
-                    "tool_choice",
-                )),
-                "required" => Ok((true, TaskToolChoice::Required)),
-                _ => Err(bad(
-                    "`tool_choice` must be \"auto\", \"none\", \"required\", or a function object",
-                    "tool_choice",
-                )),
-            };
+            return choice_mode(mode, tools.is_empty());
         }
         let Some(obj) = self.0.as_object() else {
             return Err(bad(
@@ -580,6 +560,23 @@ impl ToolChoice {
             ));
         }
         Ok((true, TaskToolChoice::Function(name.to_string())))
+    }
+}
+
+/// The tools switch and choice for a `tool_choice` string.
+pub(crate) fn choice_mode(mode: &str, no_tools: bool) -> Result<(bool, TaskToolChoice), Refusal> {
+    match mode {
+        "auto" => Ok((true, TaskToolChoice::Auto)),
+        "none" => Ok((false, TaskToolChoice::Auto)),
+        "required" if no_tools => Err(bad(
+            "`tool_choice` \"required\" needs at least one tool",
+            "tool_choice",
+        )),
+        "required" => Ok((true, TaskToolChoice::Required)),
+        _ => Err(bad(
+            "`tool_choice` must be \"auto\", \"none\", \"required\", or a function object",
+            "tool_choice",
+        )),
     }
 }
 
@@ -610,7 +607,6 @@ pub(crate) struct Kwargs {
 #[derive(Deserialize)]
 pub(crate) struct Messages {
     pub(crate) messages: Vec<Said>,
-    #[serde(default)]
     pub(crate) tools: Option<Vec<Tool>>,
     #[serde(default, deserialize_with = "effort")]
     pub(crate) reasoning_effort: Option<String>,
@@ -657,9 +653,7 @@ impl Messages {
 pub(crate) struct Chat {
     #[serde(flatten)]
     pub(crate) messages: Messages,
-    #[serde(default)]
     pub(crate) tool_choice: Option<ToolChoice>,
-    #[serde(default)]
     pub(crate) parallel_tool_calls: Option<bool>,
     pub(crate) max_completion_tokens: Option<usize>,
     #[serde(default, deserialize_with = "thinking_budget")]

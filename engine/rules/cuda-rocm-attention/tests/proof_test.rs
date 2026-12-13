@@ -1,10 +1,8 @@
 //! Plan and assembly records of fixed attention sites.
-
 use std::fmt::Write;
 use tessera_attention as _;
 use tessera_cuda_rocm_attention as _;
 use tessera_kernels as _;
-
 mod common;
 use common::{RaggedCase as Case, kept_graph_seqs as kept, ragged_graph, test_platform};
 use tessera_gpukit::backend::Backend::{Cuda, Rocm};

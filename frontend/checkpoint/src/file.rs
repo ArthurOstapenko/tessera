@@ -351,7 +351,7 @@ impl File {
         self.entries.get(name).map(|e| e.shape.as_slice())
     }
 
-    pub(crate) fn dtype(&self, name: &str) -> Option<&str> {
+    pub fn dtype(&self, name: &str) -> Option<&str> {
         self.entries.get(name).map(|e| e.dtype.as_str())
     }
 
@@ -672,6 +672,11 @@ impl Shards {
 
     pub fn dtype(&self, name: &str) -> Option<&str> {
         self.holding(name).ok()?.dtype(name)
+    }
+
+    /// A `__metadata__` value from the file holding `name`.
+    pub fn meta(&self, name: &str, key: &str) -> Option<&str> {
+        self.holding(name).ok()?.meta(key)
     }
 
     /// Disk path, file byte offset and byte length of `name`.

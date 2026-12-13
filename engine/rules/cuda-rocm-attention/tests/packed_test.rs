@@ -1,7 +1,7 @@
 use tessera_attention as _;
 mod common;
 use tessera_cuda_rocm_attention::{packed_cuda_source, packed_rocm_source};
-use tessera_gpukit::backend::{Backend, picked};
+use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{HeadDim, Heads, KvHeads, Rows};
 use tessera_graph::{DType, Dim, DimExpr, EntryKind, Graph, Port, Role, Shape, TensorType};
@@ -90,9 +90,9 @@ fn row_bounds(lens: &[usize]) -> Tensor {
 fn packed_inputs([h, hk, d]: [usize; 3], lens: &[usize], rng: &mut Noise) -> [Tensor; 4] {
     let m: usize = lens.iter().sum();
     [
-        common::draw_scaled(vec![m, h, d], 0.5, rng),
-        common::draw_scaled(vec![m, hk, d], 0.5, rng),
-        common::draw_scaled(vec![m, hk, d], 0.5, rng),
+        rng.scaled(&[m, h, d], false, 0.5),
+        rng.scaled(&[m, hk, d], false, 0.5),
+        rng.scaled(&[m, hk, d], false, 0.5),
         row_bounds(lens),
     ]
 }
@@ -160,10 +160,8 @@ fn packed_gpu_selection() {
 
 #[test]
 fn packed_gpu_parity() {
-    let Some(be) = picked().filter(|b| matches!(b, Backend::Cuda | Backend::Rocm)) else {
-        return;
-    };
-    let Some(settings) = common::live(be) else {
+    let live = |be| common::live(be).map(|s| (be, s));
+    let Some((be, settings)) = live(Backend::Cuda).or_else(|| live(Backend::Rocm)) else {
         return;
     };
     let want_name = match be {
@@ -203,7 +201,7 @@ fn packed_gpu_parity() {
     for (h, d, lens, c) in strided {
         let m: usize = lens.iter().sum();
         let bounds = row_bounds(lens);
-        let qkv = common::draw_scaled(vec![m, 3 * h * d], 0.5, &mut rng);
+        let qkv = rng.scaled(&[m, 3 * h * d], false, 0.5);
         let g_ref = fused_qkv_graph(h as u64, d as u64, c, DType::F32);
         let want = run(&g_ref, &[], 0, &[qkv.clone(), bounds.clone()]).unwrap();
         // Width 256 also runs the 8-warp tile here.
@@ -278,8 +276,10 @@ fn packed_launch_bounds_knobs() {
     assert_eq!(bare_bounds(packed_cuda_source(), Backend::Cuda), 0);
     assert_eq!(bare_bounds(packed_rocm_source(), Backend::Rocm), 0);
     let (g16, g128) = (packed_graph(4, 2, 16, true), packed_graph(16, 8, 128, true));
-    let cu_base = Device::default().on(mock_gpu("cuda", "sm_120"));
-    let ro_base = Device::default().on(mock_gpu("rocm", "gfx1151"));
+    let tuned = |be, arch, spec: &[&str]| {
+        common::with_knobs(&Device::default().on(mock_gpu(be, arch)), spec)
+    };
+    let (cu_base, ro_base) = (tuned("cuda", "sm_120", &[]), tuned("rocm", "gfx1151", &[]));
     common::assert_bad_knobs(
         &cu_base,
         &[
@@ -295,23 +295,20 @@ fn packed_launch_bounds_knobs() {
     };
     let cu_spec = "flash_packed_cuda:min_blocks=5,rows=1..64,chip=sm_120";
     let cu_p = "#define FA2_PACKED_MIN_BLOCKS";
-    let cu_tuned = common::with_knobs(&cu_base, &[cu_spec]);
+    let cu_tuned = tuned("cuda", "sm_120", &[cu_spec]);
     assert!(!src(&g16, 64, &cu_base, Backend::Cuda).starts_with(cu_p));
     assert!(src(&g16, 64, &cu_tuned, Backend::Cuda).starts_with(&format!("{cu_p} 5\n")));
     assert!(src(&g128, 64, &cu_tuned, Backend::Cuda).starts_with(&format!("{cu_p} 1\n")));
     assert!(!src(&g16, 128, &cu_tuned, Backend::Cuda).starts_with(cu_p));
-    let cu_89 = common::with_knobs(&Device::default().on(mock_gpu("cuda", "sm_89")), &[cu_spec]);
+    let cu_89 = tuned("cuda", "sm_89", &[cu_spec]);
     assert!(!src(&g16, 64, &cu_89, Backend::Cuda).starts_with(cu_p));
     let ro_spec = "flash_packed_rocm:waves_per_eu=8,rows=1..64,chip=gfx1151";
     let ro_p = "#define FA2_PACKED_WAVES";
-    let ro_tuned = common::with_knobs(&ro_base, &[ro_spec]);
+    let ro_tuned = tuned("rocm", "gfx1151", &[ro_spec]);
     assert!(!src(&g128, 64, &ro_base, Backend::Rocm).starts_with(ro_p));
     assert!(src(&g128, 64, &ro_tuned, Backend::Rocm).starts_with(&format!("{ro_p} 8\n")));
     assert!(!src(&g128, 128, &ro_tuned, Backend::Rocm).starts_with(ro_p));
-    let ro_1100 = common::with_knobs(
-        &Device::default().on(mock_gpu("rocm", "gfx1100")),
-        &[ro_spec],
-    );
+    let ro_1100 = tuned("rocm", "gfx1100", &[ro_spec]);
     assert!(!src(&g128, 64, &ro_1100, Backend::Rocm).starts_with(ro_p));
 }
 
@@ -343,16 +340,7 @@ fn packed_bounds_parity() {
         let got_base = common::run_step(&mut *open(plan_base, &settings).unwrap(), &inputs);
         let got_tuned = common::run_step(&mut *open(plan_tuned, &settings).unwrap(), &inputs);
         let (a, b) = (got_base.floats().unwrap(), got_tuned.floats().unwrap());
-        let diffs = a
-            .iter()
-            .zip(b)
-            .filter(|(x, y)| x.to_bits() != y.to_bits())
-            .count();
-        assert_eq!(
-            diffs,
-            0,
-            "d={d} ask={ask} emit={want} diff={}",
-            max_abs_diff(a, b)
-        );
+        let same = common::bits(a) == common::bits(b);
+        assert!(same, "d={d} ask={ask} diff={}", max_abs_diff(a, b));
     }
 }

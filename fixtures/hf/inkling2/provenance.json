@@ -1,6 +1,6 @@
 {
   "repo": "kindlingai/inkling-2-mini-exlr8-bit225",
-  "revision": "2165aa6679a2cc551e773a33cca06b6f11b35867",
+  "revision": "469c2f935477debb5aa6fdb2860f6646ed0bc815",
   "license": "apache-2.0",
   "files": {
     "chat_template.jinja": "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc",

@@ -16,24 +16,9 @@ fn clip(flag: &str) -> Option<bool> {
 
 #[test]
 fn flags_and_words() {
-    let given = [
-        "--n",
-        "2",
-        "--seed",
-        "7",
-        "--clip",
-        "c",
-        "--loras",
-        r#"[{"name":"ink"}]"#,
-        "--lora-mode",
-        "dynamic",
-        "--negative-prompt",
-        "fog",
-        "-o",
-        "a.png",
-        "big",
-        "pizza",
-    ];
+    let loras = r#"--loras [{"name":"ink"}] --lora-mode dynamic --negative-prompt fog"#;
+    let given = format!("--n 2 --seed 7 --clip c {loras} -o a.png big pizza");
+    let given: Vec<&str> = given.split(' ').collect();
     let got = Image::parse(&args(&given), &clip).ok().unwrap();
     assert_eq!(
         (got.n, got.seed, got.prompt.as_str()),

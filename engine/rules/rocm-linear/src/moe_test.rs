@@ -55,8 +55,8 @@ fn check_picked_trellis(
     let bytes = if let Some(ws) = widths {
         mixed_bytes([inp, out], side, ws, &mut env.draws)
     } else {
-        let (k, _) = trellis::parse_form(fname).unwrap();
-        trellis_bytes(k as usize, experts, [inp, out], side, false, &mut env.draws)
+        let k2 = trellis::parse_form_half(fname).unwrap().0 as usize;
+        trellis_bytes(k2, experts, [inp, out], side, false, &mut env.draws)
     };
     let mut weights = vec![Tensor::f32(
         vec![experts, out, inp],
@@ -243,7 +243,7 @@ fn rocm_picked_mix_parity() {
         let Some((settings, platform)) = gpu.as_ref() else {
             continue;
         };
-        let bytes = trellis_bytes(4, experts, [inp, out], 1, false, &mut rng);
+        let bytes = trellis_bytes(8, experts, [inp, out], 1, false, &mut rng);
         let mut draw = |n: usize| -> Vec<f32> { (0..n).map(|_| rng.draw() * 0.5).collect() };
         let mut weights = vec![
             Tensor::f32(vec![experts, out, inp], form.unpack_all(&bytes)),

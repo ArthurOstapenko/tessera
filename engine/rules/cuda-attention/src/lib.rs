@@ -3,16 +3,16 @@
 #[cfg(test)]
 mod attend_test;
 mod delta_dec;
-mod gqa256;
 mod group_index;
-mod qsa;
 mod split_q;
 mod stage;
 #[cfg(test)]
 mod stage_test;
 mod tune;
 
-use stage::{StageHost, kept_context, kept_stride, page_shift};
+pub use stage::{KeptSpan, page_shift, parse_span};
+use stage::{StageHost, kept_context, kept_stride};
+pub use tune::wave_splits;
 
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::{Act, DType, Op, Order, Select, Stage, View};
@@ -23,7 +23,7 @@ use tessera_lower::{
     Tree,
 };
 
-const COMMON: &str = include_str!("mla_common.cuh");
+pub const MLA_COMMON_CUH: &str = include_str!("mla_common.cuh");
 const KERNEL: &str = concat!(include_str!("mla.cu"), "\n", include_str!("indexer.cu"));
 const KERNEL64: &str = include_str!("mla64.cu");
 const MLA_WIDTH: usize = 576;
@@ -112,7 +112,7 @@ impl AttendKind {
     }
 }
 
-const LOCAL: &[(&str, &str)] = &[("mla_common.cuh", COMMON)];
+const LOCAL: &[(&str, &str)] = &[("mla_common.cuh", MLA_COMMON_CUH)];
 
 tessera_device::device_module!(mla_source = Cuda("mla.cu", KERNEL, LOCAL));
 tessera_device::device_module!(mla64_source = Cuda("mla64.cu", KERNEL64, LOCAL));
@@ -130,11 +130,11 @@ fn attend_entry(
     }
 }
 
-fn plain_io(form: &dyn Stored) -> bool {
+pub fn plain_io(form: &dyn Stored) -> bool {
     matches!(form.name(), "f32" | "bf16")
 }
 
-fn io_match(bf16: bool, form: &dyn Stored) -> bool {
+pub fn io_match(bf16: bool, form: &dyn Stored) -> bool {
     form.name() == if bf16 { "bf16" } else { "f32" }
 }
 
@@ -153,17 +153,15 @@ fn attend_source(k: &SplitAttend) -> Source {
     } else if k.is_kv3() {
         defs.push(("MLA64_KV3", 1));
     }
-    if k.rot_q {
-        defs.push(("MLA_ROT_Q", 1));
-    }
-    if k.rot_out {
-        defs.push(("MLA_ROT_OUT", 1));
-    }
-    attend_entry(
-        k.entry,
-        k.kind.is_wide(),
-        io_defs(defs, k.x_bf16, k.y_bf16, false),
-    )
+    let flags = [
+        (k.rot_q, "MLA_ROT_Q"),
+        (k.rot_out, "MLA_ROT_OUT"),
+        (k.fp8_db, "MLA_FP8_DB"),
+        (k.kv_l1, "ATTN_CP_CA"),
+    ];
+    defs.extend(flags.into_iter().filter(|f| f.0).map(|(_, n)| (n, 1)));
+    let io = io_defs(defs, k.x_bf16, k.y_bf16, false);
+    attend_entry(k.entry, k.kind.is_wide(), io)
 }
 
 /// Grouped-Q split-K MLA or GQA over KV.
@@ -178,7 +176,7 @@ fn attend_source(k: &SplitAttend) -> Source {
     order = Order::PerConfig,
     source = attend_source(self),
     launches = attend_launches,
-    load = attend_load, load_key = tessera_lower::load_key(((self.kind, self.rows, self.heads, self.kv_heads, self.out_width, self.keys), (self.context, self.kept.name(), self.picks, self.from_list, self.has_sinks), (self.scale.to_bits(), self.window, self.splits, self.min_blocks, self.kv_form.name(), self.entry, self.stage.is_some(), self.q_split), (self.x_bf16, self.y_bf16, self.rot_q, self.rot_out))),
+    load = attend_load, load_key = tessera_lower::load_key(((self.kind, self.rows, self.heads, self.kv_heads, self.out_width, self.keys), (self.context, self.kept.name(), self.picks, self.from_list, self.has_sinks), (self.scale.to_bits(), self.window, self.splits, self.min_blocks, self.kv_form.name(), self.entry, self.stage.is_some(), self.q_split), (self.x_bf16, self.y_bf16, self.rot_q, self.rot_out, self.fp8_db, self.kv_l1))),
     unproven,
 )]
 struct SplitAttend {
@@ -201,6 +199,8 @@ struct SplitAttend {
     y_bf16: bool,
     rot_q: bool,
     rot_out: bool,
+    fp8_db: bool,
+    kv_l1: bool,
     kv_form: &'static dyn Stored,
     entry: &'static str,
     stage: Option<(usize, usize)>,
@@ -262,11 +262,12 @@ fn attend_needs(k: &SplitAttend) -> Needs {
     } else {
         k.kind.dynamic_smem()
     };
+    let smem = if k.fp8_db { 47_984 } else { k.kind.smem() };
     Needs {
         dynamic_shared,
         fp16_tile: true,
         mxfp8_tile: is_i4_32(k.entry),
-        ..needs(Backend::Cuda, k.kind.smem(), k.threads())
+        ..needs(Backend::Cuda, smem, k.threads())
     }
 }
 
@@ -519,20 +520,15 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
     require!(vf == kv, "key form {kv} and value form {vf} differ");
     let tune = tune::AttendTune::at(tree, kind, rows);
     let fp8_q = tune.fp8_q();
-    let (i4_kv, i4_32_e, i4_16_e) = if kind == AttendKind::MlaNoPe {
-        (
-            "int4_512",
-            MLA_NOPE_I4_32_ENTRY,
-            "tessera_mla_attend_nope_int4_v512",
-        )
-    } else {
-        ("int4", MLA_I4_32_ENTRY, "tessera_mla_attend_int4_v512")
+    let (i4_32_e, i4_16_e) = match (kind, kv) {
+        (AttendKind::MlaNoPe, "int4_512") => {
+            (MLA_NOPE_I4_32_ENTRY, "tessera_mla_attend_nope_int4_v512")
+        }
+        (AttendKind::Mla, "int4") => (MLA_I4_32_ENTRY, "tessera_mla_attend_int4_v512"),
+        _ => ("", ""),
     };
-    let i4_v512 = fp8_q
-        && kv == i4_kv
-        && out_width == MLA_LATENT
-        && !a.sinks
-        && rows >= tune.i4_v512_min_rows();
+    let i4_v512 =
+        fp8_q && !i4_16_e.is_empty() && out_width == MLA_LATENT && rows >= tune.i4_v512_min_rows();
     let i4_32 = i4_v512 && heads >= tune.i4_wide_min_heads() && heads.is_multiple_of(32);
     if fb && !i4_32 {
         return None;
@@ -542,7 +538,7 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
     } else if i4_v512 {
         Some(i4_16_e)
     } else {
-        kind.kv_entry(kv, out_width, a.sinks, fp8_q)
+        kind.kv_entry(kv, out_width, fp8_q)
     };
     require!(
         entry.is_some(),
@@ -582,10 +578,20 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
             (_, Some(e)) if is_i4_32(e) => (32, true),
             _ => (16, false),
         };
+        let (ids, picks) = match a.ids_arg() {
+            Some(i) => {
+                let ids = node.args[i];
+                (ids, *tree.node(ids).shape.last()?)
+            }
+            None => (positions, most),
+        };
+        let (w0, w1) = a.mask.window(most);
+        let seen_k = picks.min(w0.saturating_add(w1).saturating_add(1).min(most));
         let multi_row = kind.is_wide()
             && !a.picked
             && matches!(heads, 16 | 32)
-            && rows >= tune.multirow_min_rows();
+            && rows >= tune.multirow_min_rows()
+            && seen_k >= tune.multirow_min_keys(kv, fp8_q, heads);
         let fits = if multi_row {
             true
         } else if exact {
@@ -594,13 +600,6 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
             heads > 0
         };
         require!(fits, "heads={heads} (requires a multiple of {group_heads})");
-        let (ids, picks) = match a.ids_arg() {
-            Some(i) => {
-                let ids = node.args[i];
-                (ids, *tree.node(ids).shape.last()?)
-            }
-            None => (positions, most),
-        };
         (
             [q, k, ids, slots, positions, sinks],
             picks,
@@ -640,6 +639,7 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
     let stage = (matches!(kind, AttendKind::Mla | AttendKind::Mla64) && a.picked)
         .then(|| StageHost::plan(tune, rows, keys, context, kept, picks, window, kv_form))
         .flatten();
+    let fp8_db = fp8_q && !kind.is_wide() && kv == "fp8" && out_width == MLA_LATENT;
     let attend = SplitAttend {
         kind,
         rows,
@@ -660,6 +660,8 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
         y_bf16: splits == 1 && y_bf16,
         rot_q,
         rot_out: splits == 1 && rot_out,
+        fp8_db: fp8_db && rows <= tune.fp8_db_max_rows(),
+        kv_l1: tune.kv_l1(),
         kv_form,
         entry,
         stage: stage.map(|(s, _)| (s.ids_off, s.kv_off)),
@@ -717,7 +719,7 @@ cuda_rule!("fast_gqa_attend", check = check_gqa);
 
 const IDX_SM_WORDS: usize = 4608;
 const IDX_SMEM: usize = IDX_SM_WORDS * 8 + 128 * 4;
-const IDX_QT_SMEM: usize = 2 * 64 * 128 * 2 + 256 * 4 * 4 + 32;
+const IDX_QT_SMEM: usize = 2 * 64 * 128 * 2 + 256 * 4 * 4 + 112;
 const IDX_MAX_HEADS: usize = 128;
 
 fn idx_kv_entry(kv: &str, qt: bool, fp8_q: bool, heads: usize, dim: usize) -> Option<&'static str> {
@@ -744,21 +746,17 @@ fn idx_kv_entry(kv: &str, qt: bool, fp8_q: bool, heads: usize, dim: usize) -> Op
     emits = idx_emits,
     needs = idx_needs(self),
     order = Order::PerConfig,
-    source = attend_entry(
-        self.entry,
-        false,
-        io_defs(
-            match self.qt {
-                true => self.qt_min_blocks.map(|v| ("IDX_QT_MIN_BLOCKS", v as usize)),
-                false => self.min_blocks.map(|v| ("IDX_MIN_BLOCKS", v as usize)),
-            },
-            self.x_bf16,
-            self.y_bf16,
-            self.o_bf16,
-        ),
-    ),
+    source = {
+        let mb = if self.qt {
+            self.qt_min_blocks.map(|v| ("IDX_QT_MIN_BLOCKS", v as usize))
+        } else {
+            self.min_blocks.map(|v| ("IDX_MIN_BLOCKS", v as usize))
+        };
+        let defs = mb.into_iter().chain(self.store_cs.then_some(("IDX_STORE_CS", 1)));
+        attend_entry(self.entry, false, io_defs(defs, self.x_bf16, self.y_bf16, self.o_bf16))
+    },
     launches = idx_launches,
-    load = idx_load, load_key = tessera_lower::load_key(((self.rows, self.out_keys, self.keys, self.context, self.kept.name(), self.heads), (self.dim, self.masked, self.qt, self.tile_keys, self.min_blocks, self.qt_min_blocks), (self.k_form.name(), self.entry, self.x_bf16, self.y_bf16))),
+    load = idx_load, load_key = tessera_lower::load_key(((self.rows, self.out_keys, self.keys, self.context, self.kept.name(), self.heads), (self.dim, self.masked, self.qt, self.tile_keys, self.min_blocks, self.qt_min_blocks), (self.k_form.name(), self.entry, self.x_bf16, self.y_bf16, self.store_cs))),
     unproven,
 )]
 struct FastIndexer {
@@ -777,6 +775,7 @@ struct FastIndexer {
     x_bf16: bool,
     y_bf16: bool,
     o_bf16: bool,
+    store_cs: bool,
     k_form: &'static dyn Stored,
     entry: &'static str,
 }
@@ -985,6 +984,7 @@ fn check_indexer(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         x_bf16,
         y_bf16,
         o_bf16,
+        store_cs: tune.store_cs() != 0,
         k_form: k_node.form,
         entry,
     };

@@ -240,9 +240,16 @@ fn dflash_shortlist_suite() {
     }
     let (mut off, mut blk) = (dev(BF16_FORM), dev(BF16_FORM));
     off.knobs.parse("dspark_shortlist:enabled=0").unwrap();
-    for (s, m) in [("walk", 1), ("conf", 2), ("branch", 2)] {
+    for (s, m) in [
+        ("walk_min_blocks", 1),
+        ("conf_min_blocks", 2),
+        ("branch_min_blocks", 2),
+        ("walk_warps", 32),
+        ("branch_warps", 8),
+        ("branch_k_tile", 32),
+    ] {
         blk.knobs
-            .parse(&format!("dspark_shortlist:{s}_min_blocks={m}"))
+            .parse(&format!("dspark_shortlist:{s}={m}"))
             .unwrap();
     }
     let ex = dev(BF16_FORM).with_compute(Compute::Exact);

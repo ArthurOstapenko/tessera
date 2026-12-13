@@ -11,7 +11,7 @@ use tessera_lower::{
 
 const SRC: &str = include_str!("gdn_ab.cu");
 const MAX_N: usize = 256;
-const MAX_ROWS: usize = 8;
+const MAX_ROWS: usize = 16;
 
 tessera_device::device_module!(
     gdn_ab_text,
@@ -22,6 +22,7 @@ tessera_device::device_module!(rocm_text = Rocm("gdn_ab.kernel", SRC, &[]));
 tessera_registry::knob_table! {
     kernel "cuda_gdn_ab" as GdnAbTune;
     warps = 4, knob 1..=16;
+    warps = 8, chip "sm_121";
     min_blocks = 4, knob 1..=16;
 }
 

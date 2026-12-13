@@ -26,6 +26,10 @@
 #define I8G_MM_BLK 1
 #endif
 
+#ifndef I8G_FAST_PIPE
+#define I8G_FAST_PIPE 1u
+#endif
+
 #if defined(TESSERA_CUDA)
 
 namespace {
@@ -41,6 +45,15 @@ TESSERA_FN float i8g_warp_sum(float v) {
 // Scales apply to group sums, so weights stay exact.
 TESSERA_FN float i8g_scale(const u8* p) {
     return mma::f16_to_f32(*reinterpret_cast<const u16*>(p));
+}
+
+// Four codes at a 2-byte aligned `p`, unpacked to f32.
+TESSERA_FN float4 i8g_load4(const u8* p) {
+    u32 lo = *reinterpret_cast<const u16*>(p), hi = *reinterpret_cast<const u16*>(p + 2u);
+    return make_float4(static_cast<float>(static_cast<signed char>(lo & 0xFFu)),
+                       static_cast<float>(static_cast<signed char>(lo >> 8u)),
+                       static_cast<float>(static_cast<signed char>(hi & 0xFFu)),
+                       static_cast<float>(static_cast<signed char>(hi >> 8u)));
 }
 
 // Four codes at a 2-byte aligned `p`, dotted with `x`.
@@ -89,15 +102,44 @@ TESSERA_FN void i8g_mv(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n
         if (ch + 1u < chunks) fetch(ch + 1u);
         u64 base = u64(ch) * 8u * I8G_G + blk * I8G_G + q * SPAN;
         float part[MT][RN] = {};
+#if I8G_FAST_PIPE && !defined(X_BF16)
+        constexpr bool HOIST_W = (MT >= 8u && I8G_G == 32u);
+#else
+        constexpr bool HOIST_W = false;
+#endif
+        if constexpr (HOIST_W) {
 #pragma unroll
-        for (u32 e = 0u; e < SPAN; e += 4u) {
+            for (u32 e = 0u; e < SPAN; e += 4u) {
+                float4 xv[MT];
 #pragma unroll
-            for (u32 mi = 0u; mi < MT; mi++) {
-                float4 xv = mi < m ? mma::load_x4(x + u64(mi) * k + base + e)
-                                   : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                for (u32 mi = 0u; mi < MT; mi++) {
+                    xv[mi] = mi < m ? mma::load_x4(x + u64(mi) * k + base + e)
+                                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                }
+                u32 woff = blk * BLK + 2u + q * SPAN + e;
 #pragma unroll
                 for (u32 r = 0u; r < RN; r++) {
-                    part[mi][r] += i8g_dot4(buf + r * CHB + blk * BLK + 2u + q * SPAN + e, xv);
+                    float4 wv = i8g_load4(buf + r * CHB + woff);
+#pragma unroll
+                    for (u32 mi = 0u; mi < MT; mi++) {
+                        float p = fmaf(wv.x, xv[mi].x, part[mi][r]);
+                        p = fmaf(wv.y, xv[mi].y, p);
+                        p = fmaf(wv.z, xv[mi].z, p);
+                        part[mi][r] = fmaf(wv.w, xv[mi].w, p);
+                    }
+                }
+            }
+        } else {
+#pragma unroll
+            for (u32 e = 0u; e < SPAN; e += 4u) {
+#pragma unroll
+                for (u32 mi = 0u; mi < MT; mi++) {
+                    float4 xv = mi < m ? mma::load_x4(x + u64(mi) * k + base + e)
+                                       : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+                    for (u32 r = 0u; r < RN; r++) {
+                        part[mi][r] += i8g_dot4(buf + r * CHB + blk * BLK + 2u + q * SPAN + e, xv);
+                    }
                 }
             }
         }
@@ -124,13 +166,15 @@ TESSERA_FN void i8g_mv(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n
 constexpr u32 CB = 128u + 256u / I8G_G;
 // Copies start 8-byte aligned, so rows may shift by 4.
 constexpr u32 RS = (CB % 8u == 0u) ? CB : (CB + 11u) / 8u * 8u;
-// Raw x words one thread stages: 64 inputs.
-constexpr u32 XV = sizeof(mma::x_t) * 4u;
+// Raw x words one thread stages per sx slice.
+constexpr u32 I8G_STAGES = I8G_FAST_PIPE ? 2u : 1u;
+constexpr u32 SX_W = I8G_FAST_PIPE ? 32u : 64u;
+constexpr u32 XV = sizeof(mma::x_t) * (I8G_FAST_PIPE ? 2u : 4u);
 
 union alignas(16) i8g_smem {
     struct {
-        u8 sw[128][RS];
-        u32 sx[128][64];
+        u8 sw[I8G_STAGES][128][RS];
+        u32 sx[128][SX_W];
     } k;
     float out[64][132];
 };
@@ -151,6 +195,18 @@ TESSERA_FN u32 i8g_scale2(const u8* p) {
 
 // Starts copying one stage of 128 weight rows.
 TESSERA_FN void i8g_load_w(u8 (*sw)[RS], const u8* w, u32 n0, u32 n, u64 row_bytes, u32 ch, u32 tid) {
+#if I8G_FAST_PIPE
+    if constexpr (CB % 8u == 0u) {
+        constexpr u32 V = RS / 8u;
+        for (u32 i = tid; i < 128u * V; i += 256u) {
+            u32 nr = i / V, lo = (i % V) * 8u;
+            if (n0 + nr >= n) continue;
+            matmul::cp8(&sw[nr][lo], w + u64(n0 + nr) * row_bytes + u64(ch) * CB + lo, true);
+        }
+        matmul::cp_commit();
+        return;
+    }
+#endif
     for (u32 i = tid; i < 128u * (RS / 8u); i += 256u) {
         u32 nr = i / (RS / 8u), lo = (i % (RS / 8u)) * 8u;
         u64 at = u64(n0 + nr) * row_bytes + u64(ch) * CB;
@@ -163,40 +219,55 @@ TESSERA_FN void i8g_load_w(u8 (*sw)[RS], const u8* w, u32 n0, u32 n, u64 row_byt
     matmul::cp_commit();
 }
 
-// One thread's 64 raw inputs of x from `at`.
+// One thread's raw inputs of x from `at`.
 TESSERA_FN void i8g_fetch_x(uint4 (&xr)[XV], const mma::x_t* x, u32 r0, u32 m, u32 k, u32 at, u32 tid) {
     u32 r = tid >> 1u;
-    const uint4* p = reinterpret_cast<const uint4*>(x + u64(r0 + r) * k + at + ((tid & 1u) << 6u));
+    constexpr u32 HALF_SH = I8G_FAST_PIPE ? 5u : 6u;
+    const uint4* p = reinterpret_cast<const uint4*>(x + u64(r0 + r) * k + at + ((tid & 1u) << HALF_SH));
 #pragma unroll
     for (u32 i = 0u; i < XV; i++) xr[i] = r0 + r < m ? __ldg(p + i) : make_uint4(0u, 0u, 0u, 0u);
 }
 
 // Writes fetched x into the stage as swizzled f16.
-TESSERA_FN void i8g_store_x(u32 (*sx)[64], const uint4 (&xr)[XV], u32 tid) {
+TESSERA_FN void i8g_store_x(u32 (*sx)[SX_W], const uint4 (&xr)[XV], u32 tid) {
     u32 r = tid >> 1u;
+    constexpr u32 NC = I8G_FAST_PIPE ? 4u : 8u;
+    constexpr u32 CSH = I8G_FAST_PIPE ? 2u : 3u;
 #pragma unroll
-    for (u32 c = 0u; c < 8u; c++) {
+    for (u32 c = 0u; c < NC; c++) {
         const mma::x_t* e = reinterpret_cast<const mma::x_t*>(xr) + c * 8u;
         float4 a = mma::load_x4(e), b = mma::load_x4(e + 4u);
         uint4 v = make_uint4(mma::f32x2_to_f16x2(a.x, a.y), mma::f32x2_to_f16x2(a.z, a.w),
                              mma::f32x2_to_f16x2(b.x, b.y), mma::f32x2_to_f16x2(b.z, b.w));
-        u32 chunk = ((tid & 1u) << 3u) + c;
+        u32 chunk = ((tid & 1u) << CSH) + c;
         *reinterpret_cast<uint4*>(&sx[r][(chunk ^ (r & 7u)) << 2u]) = v;
     }
 }
 
-// One stage: each warp makes 32 outputs for 64 rows.
-TESSERA_FN void i8g_stage(const u8 (*sw)[RS], const u32 (*sx)[64], const u32 (&sh)[2][2],
+// Stage slice: each warp makes 32 outputs for 64 rows.
+template <u32 K0, u32 NK>
+TESSERA_FN void i8g_stage(const u8 (*sw)[RS], const u32 (*sx)[SX_W], const u32 (&sh)[2][2],
                           u32 n_base, u32 m_base, u32 lane, float (&acc)[2][8][4]) {
     u32 g = lane >> 2u, t = lane & 3u;
     u32 lb_row = ((lane >> 4u) << 3u) | (lane & 7u), lb_half = (lane >> 3u) & 1u;
+    const u8* lo[2];
+    const u8* hi[2];
 #pragma unroll
-    for (u32 kk = 0u; kk < 8u; kk++) {
+    for (u32 ni = 0u; ni < 2u; ni++) {
+        u32 sh0 = (I8G_FAST_PIPE && CB % 8u == 0u) ? 0u : sh[ni][0];
+        u32 sh1 = (I8G_FAST_PIPE && CB % 8u == 0u) ? 0u : sh[ni][1];
+        lo[ni] = sw[n_base + (ni << 4u) + g] + sh0;
+        hi[ni] = sw[n_base + (ni << 4u) + g + 8u] + sh1;
+    }
+    u32 s_lo[2], s_hi[2];
+#pragma unroll
+    for (u32 kl = 0u; kl < NK; kl++) {
+        u32 kk = K0 + kl;
         u32 fb[8][2];
 #pragma unroll
         for (u32 h = 0u; h < 4u; h++) {
             u32 mr = m_base + (h << 4u) + lb_row, f[4];
-            lu_ldm4(f, &sx[mr][((((kk << 1u) | lb_half)) ^ (mr & 7u)) << 2u]);
+            lu_ldm4(f, &sx[mr][((((kl << 1u) | lb_half)) ^ (mr & 7u)) << 2u]);
             fb[h * 2u][0] = f[0]; fb[h * 2u][1] = f[1];
             fb[h * 2u + 1u][0] = f[2]; fb[h * 2u + 1u][1] = f[3];
         }
@@ -204,11 +275,12 @@ TESSERA_FN void i8g_stage(const u8 (*sw)[RS], const u32 (*sx)[64], const u32 (&s
         u32 b0 = sb + 2u + c % I8G_G, b1 = b0 + 8u;
 #pragma unroll
         for (u32 ni = 0u; ni < 2u; ni++) {
-            const u8* lo = sw[n_base + (ni << 4u) + g] + sh[ni][0];
-            const u8* hi = sw[n_base + (ni << 4u) + g + 8u] + sh[ni][1];
-            u32 s_lo = i8g_scale2(lo + sb), s_hi = i8g_scale2(hi + sb);
-            u32 a[4] = {i8g_f16x2(lo + b0, s_lo), i8g_f16x2(hi + b0, s_hi),
-                        i8g_f16x2(lo + b1, s_lo), i8g_f16x2(hi + b1, s_hi)};
+            if (!I8G_FAST_PIPE || kl == 0u || (kk & ((I8G_G >> 4u) - 1u)) == 0u) {
+                s_lo[ni] = i8g_scale2(lo[ni] + sb);
+                s_hi[ni] = i8g_scale2(hi[ni] + sb);
+            }
+            u32 a[4] = {i8g_f16x2(lo[ni] + b0, s_lo[ni]), i8g_f16x2(hi[ni] + b0, s_hi[ni]),
+                        i8g_f16x2(lo[ni] + b1, s_lo[ni]), i8g_f16x2(hi[ni] + b1, s_hi[ni])};
 #pragma unroll
             for (u32 mi = 0u; mi < 8u; mi++) mma::mma_m16n8k16(acc[ni][mi], a, fb[mi]);
         }
@@ -226,22 +298,55 @@ TESSERA_FN void i8g_mm(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n
     u64 row_bytes = u64(chunks) * CB;
     float acc[2][8][4] = {};
     uint4 xr[XV];
+    u32 row_sh[2][2] = {};
+    if constexpr (CB % 8u != 0u) {
+#pragma unroll
+        for (u32 i = 0u; i < 4u; i++) {
+            u64 row = n0 + n_base + ((i >> 1u) << 4u) + (lane >> 2u) + ((i & 1u) << 3u);
+            row_sh[i >> 1u][i & 1u] = u32((row * row_bytes) & 7u);
+        }
+    }
+    auto calc_sh = [&](u32 ch, u32 (&sh)[2][2]) {
+        if constexpr (CB % 8u != 0u) {
+            u32 ch_sh = u32((u64(ch) * CB) & 7u);
+#pragma unroll
+            for (u32 i = 0u; i < 4u; i++) sh[i >> 1u][i & 1u] = (row_sh[i >> 1u][i & 1u] + ch_sh) & 7u;
+        }
+    };
+#if I8G_FAST_PIPE
+    i8g_load_w(sm.k.sw[0], w, n0, n, row_bytes, 0u, tid);
     i8g_fetch_x(xr, x, r0, m, k, 0u, tid);
     for (u32 ch = 0u; ch < chunks; ch++) {
-        i8g_load_w(sm.k.sw, w, n0, n, row_bytes, ch, tid);
+        u32 cur = ch & 1u;
+        i8g_store_x(sm.k.sx, xr, tid);
+        i8g_fetch_x(xr, x, r0, m, k, (ch << 7u) + 64u, tid);
+        matmul::cp_wait0();
+        prim::block_sync();
+        if (ch + 1u < chunks) i8g_load_w(sm.k.sw[cur ^ 1u], w, n0, n, row_bytes, ch + 1u, tid);
+        u32 sh[2][2] = {};
+        calc_sh(ch, sh);
+        i8g_stage<0u, 4u>(sm.k.sw[cur], sm.k.sx, sh, n_base, m_base, lane, acc);
+        prim::block_sync();
+        i8g_store_x(sm.k.sx, xr, tid);
+        if (ch + 1u < chunks) i8g_fetch_x(xr, x, r0, m, k, (ch + 1u) << 7u, tid);
+        prim::block_sync();
+        i8g_stage<4u, 4u>(sm.k.sw[cur], sm.k.sx, sh, n_base, m_base, lane, acc);
+        if (ch + 1u < chunks) prim::block_sync();
+    }
+#else
+    i8g_fetch_x(xr, x, r0, m, k, 0u, tid);
+    for (u32 ch = 0u; ch < chunks; ch++) {
+        i8g_load_w(sm.k.sw[0], w, n0, n, row_bytes, ch, tid);
         i8g_store_x(sm.k.sx, xr, tid);
         if (ch + 1u < chunks) i8g_fetch_x(xr, x, r0, m, k, (ch + 1u) << 7u, tid);
         matmul::cp_wait0();
         prim::block_sync();
-        u32 sh[2][2];
-#pragma unroll
-        for (u32 i = 0u; i < 4u; i++) {
-            u64 row = n0 + n_base + ((i >> 1u) << 4u) + (lane >> 2u) + ((i & 1u) << 3u);
-            sh[i >> 1u][i & 1u] = u32((row * row_bytes + u64(ch) * CB) & 7u);
-        }
-        i8g_stage(sm.k.sw, sm.k.sx, sh, n_base, m_base, lane, acc);
+        u32 sh[2][2] = {};
+        calc_sh(ch, sh);
+        i8g_stage<0u, 8u>(sm.k.sw[0], sm.k.sx, sh, n_base, m_base, lane, acc);
         prim::block_sync();
     }
+#endif
     prefill_store_2pass<2u, 8u, 132u, 64u, 8u, 0u, false>(
         sm.out, acc, nullptr, nullptr, y, m, n, r0, n0, 0u, wm << 1u, n_base, lane >> 2u,
         lane & 3u, tid >> 5u, (tid & 31u) << 2u, 0u);

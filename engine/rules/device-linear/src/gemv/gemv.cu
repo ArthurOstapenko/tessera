@@ -52,10 +52,10 @@ static __device__ __forceinline__ uint4 fg_mxfp8_ld4(const void* p, u64 pol) {
         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
     return v;
 #elif GEMV_MXFP8_LOAD == 2
-    return fg_ld_evict4(p, pol);
+    return matmul::ld_evict4(p, pol);
 #else
     (void)pol;
-    return fg_ld_nc4(p);
+    return matmul::ld_nc4(p);
 #endif
 }
 
@@ -65,7 +65,7 @@ static __device__ __forceinline__ uint2 fg_mxfp8_ld2(const void* p) {
     asm("ld.global.cs.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
     return v;
 #else
-    return fg_ld_nc2(p);
+    return matmul::ld_nc2(p);
 #endif
 }
 
@@ -78,22 +78,26 @@ static __device__ __forceinline__ void fg_stage_chunk(u32* x_h, const mma::x_t* 
     else __syncwarp();
 }
 
-static __device__ __forceinline__ float fg_dot4_bf16(float acc, u32 h0, u32 h1, float4 xv) {
-    return fmaf(__uint_as_float(h0 << 16), xv.x,
-                fmaf(__uint_as_float(h0 & 0xFFFF0000u), xv.y,
-                     fmaf(__uint_as_float(h1 << 16), xv.z,
-                          fmaf(__uint_as_float(h1 & 0xFFFF0000u), xv.w, acc))));
-}
-
+#if GEMV_BF16_EVICT
+#define fg_bf16_ld4(p) matmul::ld_evict4(p, fg_evict_pol())
+#else
+#define fg_bf16_ld4(p) matmul::ld_nc4(p)
+#endif
 static __device__ __forceinline__ float fg_dot8_step(float acc, const mma::x_t* x, const u16* wr, u32 i) {
-    uint4 h = fg_ld_nc4(wr + i);
+    uint4 h = fg_bf16_ld4(wr + i);
     return fg_dot4_bf16(fg_dot4_bf16(acc, h.x, h.y, mma::load_x4(x + i)), h.z, h.w, mma::load_x4(x + i + 4u));
 }
 
 static __device__ __forceinline__ float fg_dot8_bf16(const mma::x_t* x, const u16* wr, u32 k, u32 lane) {
     float acc = 0.0f;
-    for (u32 i = lane << 3; i < k; i += 256u) acc = fg_dot8_step(acc, x, wr, i);
-    return fg_warp_sum(acc);
+    u32 full = k & ~255u;
+    for (u32 i = lane << 3; i < full; i += 256u) acc = fg_dot8_step(acc, x, wr, i);
+    if ((k & 128u) != 0u) {
+        u32 i = full + (lane << 2);
+        uint2 h = matmul::ld_nc2(wr + i);
+        acc = fg_dot4_bf16(acc, h.x, h.y, mma::load_x4(x + i));
+    }
+    return matmul::warp_sum(acc);
 }
 
 // Streaming 8-BF16 decode GEMV, one warp per output row.
@@ -124,7 +128,7 @@ extern "C" __global__ __launch_bounds__(GEMV_F32_WARPS * 32, GEMV_F32_BLK) void 
     float ss = 0.0f;
 #endif
     for (u32 i = tid << 2; i < k; i += (GEMV_F32_WARPS << 7)) {
-        uint4 wv = fg_ld_nc4(wr + i);
+        uint4 wv = matmul::ld_nc4(wr + i);
         float4 xv = mma::load_x4(x + i);
 #ifdef RMS_EPS_BITS
         ss = fmaf(xv.x, xv.x, fmaf(xv.y, xv.y, fmaf(xv.z, xv.z, fmaf(xv.w, xv.w, ss))));
@@ -134,10 +138,10 @@ extern "C" __global__ __launch_bounds__(GEMV_F32_WARPS * 32, GEMV_F32_BLK) void 
                         fmaf(__uint_as_float(wv.z), xv.z,
                              fmaf(__uint_as_float(wv.w), xv.w, acc))));
     }
-    float ws = fg_warp_sum(acc);
+    float ws = matmul::warp_sum(acc);
     if ((tid & 31u) == 0u) part[tid >> 5] = ws;
 #ifdef RMS_EPS_BITS
-    float wss = fg_warp_sum(ss);
+    float wss = matmul::warp_sum(ss);
     if ((tid & 31u) == 0u) part_ss[tid >> 5] = wss;
 #endif
     prim::block_sync();
@@ -161,19 +165,42 @@ extern "C" __global__ __launch_bounds__(GEMV_BF16_WARPS * 32, GEMV_BF16_BLK) voi
     const mma::x_t* x, const u16* w, const float* other, mma::y_t* out, u32 n, u32 k,
     u32 mode, float a, float b) {
     TESSERA_PDL(); __shared__ float part[GEMV_BF16_WARPS];
+#ifdef RMS_EPS_BITS
+    __shared__ float part_ss[GEMV_BF16_WARPS];
+#endif
     u32 row = blockIdx.x;
     if (row >= n) return;
     u32 tid = threadIdx.x;
     const u16* wr = w + u64(row) * k;
     float acc = 0.0f;
+#ifdef RMS_EPS_BITS
+    float ss = 0.0f;
+    for (u32 i = tid << 3; i < k; i += (GEMV_BF16_WARPS << 8)) {
+        uint4 h = fg_bf16_ld4(wr + i);
+        float4 x0 = mma::load_x4(x + i), x1 = mma::load_x4(x + i + 4u);
+        ss = fg_ss4(fg_ss4(ss, x0), x1);
+        acc = fg_dot4_bf16(fg_dot4_bf16(acc, h.x, h.y, x0), h.z, h.w, x1);
+    }
+#else
     for (u32 i = tid << 3; i < k; i += (GEMV_BF16_WARPS << 8)) acc = fg_dot8_step(acc, x, wr, i);
-    float ws = fg_warp_sum(acc);
+#endif
+    float ws = matmul::warp_sum(acc);
     if ((tid & 31u) == 0u) part[tid >> 5] = ws;
+#ifdef RMS_EPS_BITS
+    float wss = matmul::warp_sum(ss);
+    if ((tid & 31u) == 0u) part_ss[tid >> 5] = wss;
+#endif
     prim::block_sync();
     if (tid == 0u) {
         float s = 0.0f;
 #pragma unroll
         for (u32 wi = 0u; wi < GEMV_BF16_WARPS; wi++) s += part[wi];
+#ifdef RMS_EPS_BITS
+        float ss_sum = 0.0f;
+#pragma unroll
+        for (u32 wi = 0u; wi < GEMV_BF16_WARPS; wi++) ss_sum += part_ss[wi];
+        s *= rsqrtf(ss_sum / float(k) + __uint_as_float(u32(RMS_EPS_BITS)));
+#endif
         mma::store_y(out, row, dl_gemv_act(s, mode, a, b, other, row));
     }
 }
@@ -183,7 +210,7 @@ static __device__ __forceinline__ float fg_mxfp8_dot(float acc, const u32* sm_u3
     u32 b_off = ((step << 2) + (lane >> 3)) * 33u;
     u32 eb = sm_u8[b_off];
     float sc = __uint_as_float(eb == 0u ? 0x00400000u : (eb << 23));
-    u32 qw = fg_unaligned_u32(sm_u32, b_off + 1u + ((lane & 7u) << 2));
+    u32 qw = matmul::unaligned_u32(sm_u32, b_off + 1u + ((lane & 7u) << 2));
     u32 h0 = mma::w8x2_to_f16x2(static_cast<u16>(qw));
     u32 h1 = mma::w8x2_to_f16x2(static_cast<u16>(qw >> 16));
     float d = fmaf(mma::f16_to_f32(h0 & 0xFFFFu), xv.x,
@@ -267,10 +294,10 @@ __device__ __forceinline__ void fg_gemv_blk(const mma::x_t* x, const u8* w,
             if (lane < tail_lanes) cur2 = fg_mxfp8_ld4(p + 1024u + (lane << 4), pol);
         } else {
             u64 off = u64(ch) * 576ull;
-            cur0 = fg_ld_nc4(w0 + off + (lane << 4));
-            cur1 = fg_ld_nc4(w1 + off + (lane << 4));
-            if (lane < 4u) cur2 = fg_ld_nc4(w0 + off + 512u + (lane << 4));
-            else if (lane < 8u) cur2 = fg_ld_nc4(w1 + off + 512u + ((lane - 4u) << 4));
+            cur0 = matmul::ld_nc4(w0 + off + (lane << 4));
+            cur1 = matmul::ld_nc4(w1 + off + (lane << 4));
+            if (lane < 4u) cur2 = matmul::ld_nc4(w0 + off + 512u + (lane << 4));
+            else if (lane < 8u) cur2 = matmul::ld_nc4(w1 + off + 512u + ((lane - 4u) << 4));
         }
     };
     // Constant weights may load before the wait.
@@ -363,10 +390,10 @@ __device__ __forceinline__ void fg_gemv_blk(const mma::x_t* x, const u8* w,
             fg_stage_chunk<BLK_THREADS>(x_h, x, chunks << 10, 128u);
             if (live) {
                 u64 off = u64(chunks) * 576ull;
-                if (lane < 16u) *reinterpret_cast<uint4*>(sm_u32 + (lane << 2)) = fg_ld_nc4(w0 + off + (lane << 4));
-                else *reinterpret_cast<uint4*>(sm_u32 + 144u + ((lane - 16u) << 2)) = fg_ld_nc4(w1 + off + ((lane - 16u) << 4));
-                if (lane < 2u) *reinterpret_cast<uint4*>(sm_u32 + 64u + (lane << 2)) = fg_ld_nc4(w0 + off + 256u + (lane << 4));
-                else if (lane < 4u) *reinterpret_cast<uint4*>(sm_u32 + 208u + ((lane - 2u) << 2)) = fg_ld_nc4(w1 + off + 256u + ((lane - 2u) << 4));
+                if (lane < 16u) *reinterpret_cast<uint4*>(sm_u32 + (lane << 2)) = matmul::ld_nc4(w0 + off + (lane << 4));
+                else *reinterpret_cast<uint4*>(sm_u32 + 144u + ((lane - 16u) << 2)) = matmul::ld_nc4(w1 + off + ((lane - 16u) << 4));
+                if (lane < 2u) *reinterpret_cast<uint4*>(sm_u32 + 64u + (lane << 2)) = matmul::ld_nc4(w0 + off + 256u + (lane << 4));
+                else if (lane < 4u) *reinterpret_cast<uint4*>(sm_u32 + 208u + ((lane - 2u) << 2)) = matmul::ld_nc4(w1 + off + 256u + ((lane - 2u) << 4));
                 __syncwarp();
                 fg_int4_accum<4u>(acc0, acc1, sm_u8, x_h, lane);
             }
@@ -376,19 +403,19 @@ __device__ __forceinline__ void fg_gemv_blk(const mma::x_t* x, const u8* w,
             fg_stage_chunk<BLK_THREADS>(x_h, x, (chunks << 10) + (k & 512u), 64u);
             if (live) {
                 u64 off = u64(chunks) * 576ull + ((k & 512u) ? 288ull : 0ull);
-                if (lane < 9u) *reinterpret_cast<uint4*>(sm_u32 + (lane << 2)) = fg_ld_nc4(w0 + off + (lane << 4));
-                else if (lane >= 16u && lane < 25u) *reinterpret_cast<uint4*>(sm_u32 + 144u + ((lane - 16u) << 2)) = fg_ld_nc4(w1 + off + ((lane - 16u) << 4));
+                if (lane < 9u) *reinterpret_cast<uint4*>(sm_u32 + (lane << 2)) = matmul::ld_nc4(w0 + off + (lane << 4));
+                else if (lane >= 16u && lane < 25u) *reinterpret_cast<uint4*>(sm_u32 + 144u + ((lane - 16u) << 2)) = matmul::ld_nc4(w1 + off + ((lane - 16u) << 4));
                 __syncwarp();
                 fg_int4_accum<2u>(acc0, acc1, sm_u8, x_h, lane);
             }
         }
     }
     if (live) {
-        float s0 = fg_warp_sum(acc0);
+        float s0 = matmul::warp_sum(acc0);
         if constexpr (!INT4) {
             if (lane == 0u) mma::store_y(out, row0, dl_gemv_act(s0, mode, a, b, other, row0));
         } else {
-            float s1 = fg_warp_sum(acc1);
+            float s1 = matmul::warp_sum(acc1);
             if (lane == 0u) {
                 mma::store_y(out, row0, dl_gemv_act(s0, mode, a, b, other, row0));
                 mma::store_y(out, row0 + 1u, dl_gemv_act(s1, mode, a, b, other, row0 + 1u));

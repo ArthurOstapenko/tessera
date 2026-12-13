@@ -10,6 +10,10 @@ const LANES: usize = 32;
 /// Threads past `n` read nothing: each guard decides first.
 #[kernel]
 fn guarded(x: Buf<F32>, mut out: BufMut<F32>, n: u32) {
+    // A 64 KiB pad makes the frame span pages.
+    let mut pad = shared::<f32>(16384);
+    pad[0u32] = 0.0;
+    pad[16383u32] = 0.0;
     let mut v = 0.0f32;
     if gid() < n && x[gid() as u64] > 0.0 {
         v = 1.0;
@@ -17,7 +21,7 @@ fn guarded(x: Buf<F32>, mut out: BufMut<F32>, n: u32) {
     if gid() >= n || x[gid() as u64] < 0.0 {
         v += 2.0;
     }
-    out[gid() as u64] = v;
+    out[gid() as u64] = v + pad[0u32] + pad[16383u32];
 }
 
 fn floats(b: &[u8]) -> Vec<f32> {

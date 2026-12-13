@@ -3,6 +3,7 @@
 use tessera_attention as _;
 use tessera_cuda_attention as _;
 use tessera_cuda_rocm_attention as _;
+use tessera_cuda_rocm_qsa as _;
 
 mod common;
 use common::{f32_port, u32_port, upload_tables};

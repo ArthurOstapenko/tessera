@@ -5,8 +5,8 @@ use super::magic::*;
 use super::request_test::TOKENIZER;
 use super::verifier::CaptionVerifier;
 use std::sync::{Arc, Mutex};
+use tessera_engine::codec::{decode_image, synthetic_rgb};
 use tessera_tasks::api::ImageRequest;
-use tessera_tasks::vision::{decode_image, synthetic_rgb};
 use tessera_tokenize::hf::Hf;
 
 #[test]

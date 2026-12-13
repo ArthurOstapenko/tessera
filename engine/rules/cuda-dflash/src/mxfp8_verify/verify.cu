@@ -21,6 +21,9 @@
 #ifndef MV_K512
 #define MV_K512 0
 #endif
+#ifndef MV_ONE_CHUNK
+#define MV_ONE_CHUNK 0
+#endif
 #if defined(TESSERA_CUDA)
 using namespace tessera;
 namespace {
@@ -96,10 +99,10 @@ TESSERA_FN u32 mv_f4_e4m3(float4 v, float inv) {
            (u32(mma::f2_e4m3x2(__fmul_rn(v.z, inv), __fmul_rn(v.w, inv))) << 16u);
 }
 #endif
-template <u32 M_PAD>
+template <u32 M_PAD, bool ONE_CH>
 union alignas(16) MvSmem {
 #if MV_K512
-    u32 sw[2][16][140];
+    u32 sw[ONE_CH ? 1 : 2][16][140];
 #else
     struct {
         u32 sw[2][16][140];
@@ -352,20 +355,12 @@ TESSERA_FN float mv_epi(float v, u32 mode, const mma::o_t* __restrict__ other, u
     return epi::apply(v, c, o);
 #endif
 }
-template <u32 NT, bool SPLIT>
-TESSERA_FN void mv_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
-                       const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out,
-                       float* __restrict__ part, u32* __restrict__ cnt,
-                       u32 m, u32 n, u32 k, u32 mode, u32 ks) {
-    constexpr u32 M_PAD = NT * 8u;
-    __shared__ MvSmem<M_PAD> sm; __shared__ u32 is_last;
-    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
-    u32 nb_tiles = (n + MV_BN - 1u) >> 4u, ob = SPLIT ? (blockIdx.x % nb_tiles) : blockIdx.x;
-    u32 p = SPLIT ? (blockIdx.x / nb_tiles) : 0u, n0 = ob << 4u, r_base = warp << 2u;
-    u32 nblk = k >> 5u, nchunks = (nblk + 15u) >> 4u;
+template <u32 NT, bool ONE_CH>
+TESSERA_FN void mv_accum_tile(MvSmem<NT * 8u, ONE_CH>& sm, const mma::x_t* __restrict__ x,
+                              const u8* __restrict__ w, u32 n0, u32 n, u32 m, u32 k,
+                              u32 ch0, u32 ch1, u32 p, u32 warp, u32 lane, u32 g, u32 t) {
+    u32 r_base = warp << 2u, nblk = k >> 5u, nchunks = (nblk + 15u) >> 4u;
     u64 row_bytes = u64(nblk) * 33ull, w_total = u64(n) * row_bytes;
-    u32 ch0 = SPLIT ? u32((u64(p) * u64(nchunks)) / u64(ks)) : 0u;
-    u32 ch1 = SPLIT ? u32((u64(p + 1u) * u64(nchunks)) / u64(ks)) : nchunks;
     u64 pol = mv_evict_pol();
     const mma::x_t* x_row[NT];
 #pragma unroll
@@ -374,6 +369,21 @@ TESSERA_FN void mv_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
     uint4 cur[5]; u8 cur_ph = 0u;
+    if constexpr (ONE_CH) {
+#if MV_K512
+        mv_load_w(w, n0, r_base, n, nblk, row_bytes, w_total, p, nchunks, lane, pol, cur, cur_ph);
+#pragma unroll
+        for (u32 r = 0u; r < 4u; r++) *reinterpret_cast<uint4*>(&sm.sw[0][r_base + r][lane << 2u]) = cur[r];
+        if (lane < 4u) *reinterpret_cast<uint4*>(&sm.sw[0][r_base + lane][128u]) = cur[4];
+        prim::block_sync();
+        const u32 *sw0 = sm.sw[0][g], *sw1 = sm.sw[0][g + 8u];
+        u32 ch_blk = p << 4u;
+        mv_mma_blk<NT, 0u>(sw0, sw1, warp, 0u, 0u, 16u, x, x_row, m, k, ch_blk, g, t, acc);
+        mv_mma_blk<NT, 1u>(sw0, sw1, warp, 0u, 0u, 16u, x, x_row, m, k, ch_blk, g, t, acc);
+        mv_mma_blk<NT, 2u>(sw0, sw1, warp, 0u, 0u, 16u, x, x_row, m, k, ch_blk, g, t, acc);
+        mv_mma_blk<NT, 3u>(sw0, sw1, warp, 0u, 0u, 16u, x, x_row, m, k, ch_blk, g, t, acc);
+#endif
+    } else {
     if (ch0 < ch1) mv_load_w(w, n0, r_base, n, nblk, row_bytes, w_total, ch0, nchunks, lane, pol, cur, cur_ph);
 #pragma unroll 1
     for (u32 ch = ch0; ch < ch1; ch++) {
@@ -422,6 +432,7 @@ TESSERA_FN void mv_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
         mv_mma_blk<NT, 3u>(sw0, sw1, warp, ph0, ph1, nb, x, x_row, m, k, ch_blk, g, t, acc);
 #endif
     }
+    }
     prim::block_sync();
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) {
@@ -430,6 +441,22 @@ TESSERA_FN void mv_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
         sm.red[warp][tr][g + 8u] = acc[ti][2]; sm.red[warp][tr + 1u][g + 8u] = acc[ti][3];
     }
     prim::block_sync();
+}
+template <u32 NT, bool SPLIT>
+TESSERA_FN void mv_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
+                       const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out,
+                       float* __restrict__ part, u32* __restrict__ cnt,
+                       u32 m, u32 n, u32 k, u32 mode, u32 ks) {
+    constexpr u32 M_PAD = NT * 8u;
+    constexpr bool ONE_CH = (MV_K512 != 0) && (MV_ONE_CHUNK != 0) && SPLIT;
+    __shared__ MvSmem<M_PAD, ONE_CH> sm; __shared__ u32 is_last;
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
+    u32 nb_tiles = (n + MV_BN - 1u) >> 4u, ob = SPLIT ? (blockIdx.x % nb_tiles) : blockIdx.x;
+    u32 p = SPLIT ? (blockIdx.x / nb_tiles) : 0u, n0 = ob << 4u;
+    u32 nchunks = ((k >> 5u) + 15u) >> 4u;
+    u32 ch0 = SPLIT ? u32((u64(p) * u64(nchunks)) / u64(ks)) : 0u;
+    u32 ch1 = SPLIT ? u32((u64(p + 1u) * u64(nchunks)) / u64(ks)) : nchunks;
+    mv_accum_tile<NT, ONE_CH>(sm, x, w, n0, n, m, k, ch0, ch1, p, warp, lane, g, t);
     u32 col = tid & 15u, tr0 = tid >> 4u, gc = n0 + col;
     if constexpr (!SPLIT) {
         (void)part; (void)cnt; (void)is_last;
@@ -477,6 +504,7 @@ TESSERA_FN void mv_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
 #else
 #define MV_BODY(CALL, STUB) STUB
 #endif
+#ifndef MV_NO_ENTRIES
 #define MV_DEF(NAME, NT, BLK) extern "C" __global__ __launch_bounds__(MV_THREADS, BLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode) { MV_BODY((mv_run<NT, false>(x, w, other, out, nullptr, nullptr, m, n, k, mode, 1u)), ((void)x, (void)w, (void)other, (void)out, (void)m, (void)n, (void)k, (void)mode)); }
 #define MV_SK_DEF(NAME, NT, BLK) extern "C" __global__ __launch_bounds__(MV_THREADS, BLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode, u32 ks, float* __restrict__ part, u32* __restrict__ cnt) { MV_BODY((mv_run<NT, true>(x, w, other, out, part, cnt, m, n, k, mode, ks)), ((void)x, (void)w, (void)other, (void)out, (void)m, (void)n, (void)k, (void)mode, (void)ks, (void)part, (void)cnt)); }
 MV_DEF(cuda_mxfp8_verify_m8, 1u, MV_M8_BLK)
@@ -486,4 +514,5 @@ MV_SK_DEF(cuda_mxfp8_verify_m16_sk, 2u, MV_SK_M16_BLK)
 #undef MV_DEF
 #undef MV_SK_DEF
 #undef MV_BODY
+#endif
 #endif

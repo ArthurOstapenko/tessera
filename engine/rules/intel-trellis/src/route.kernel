@@ -1,5 +1,13 @@
 // Expert row groups: (b, off, nr) tiles and slot order.
 
+// One work-group sorts rows into expert buckets.
+
+// Histogram, prefix scan, then a stable chunked scatter.
+
+// `PRE_PAIR` packs two same-expert tiles per entry.
+
+// Shared memory: 12,288 B, four scans plus sg counts.
+
 #ifndef INTEL_TRELLIS_ROUTE
 #define INTEL_TRELLIS_ROUTE
 
@@ -7,30 +15,165 @@
 #define INTEL_TRELLIS_PTR_GROUP intel_ptr_group
 #endif
 
+#ifndef PRE_PAIR
+#define PRE_PAIR 0
+#endif
+
+#define GROUP_THREADS 256u
+#define GROUP_BCHUNK 256u
+// Marks a row outside this bucket window.
+#define GROUP_SKIP 256u
+
 __attribute__((intel_reqd_sub_group_size(16)))
-__attribute__((reqd_work_group_size(16, 1, 1)))
+__attribute__((reqd_work_group_size(GROUP_THREADS, 1, 1)))
 kernel void INTEL_TRELLIS_PTR_GROUP(global const uint *ids, global uint *meta,
                                     uint total_rows, uint count, uint first, uint bm,
                                     uint max_t) {
-    if (get_local_id(0) != 0u) return;
-    uint t = 0u;
-    uint ord = 0u;
-    for (uint b = 0u; b < count; b++) {
-        uint n = 0u;
-        for (uint s = 0u; s < total_rows; s++) {
-            if (ids[s] == first + b) n++;
-        }
-        for (uint p = 0u; p < n; p += bm) {
-            meta[1u + 3u * t] = b;
-            meta[2u + 3u * t] = ord + p;
-            meta[3u + 3u * t] = min(bm, n - p);
-            t++;
-        }
-        for (uint s = 0u; s < total_rows; s++) {
-            if (ids[s] == first + b) meta[1u + 3u * max_t + ord++] = s;
-        }
+    uint tid = get_local_id(0);
+    uint lane = get_sub_group_local_id();
+    uint sg = get_sub_group_id();
+    local uint hist[GROUP_BCHUNK];
+    local uint ord_base[GROUP_BCHUNK];
+    local uint tile_base[GROUP_BCHUNK];
+    local uint ord_cursor[GROUP_BCHUNK];
+    local ushort sg_cnt[16][GROUP_BCHUNK];
+
+    // The exhausted bucket `count` closes the last window.
+    uint nb_total = count + 1u;
+    uint ord_off = 0u;
+    uint tile_off = 0u;
+    uint t_total = 0u;
+    uint order_off = 1u + (PRE_PAIR ? 4u : 3u) * max_t;
+
+    for (uint i = tid; i < 2048u; i += GROUP_THREADS) {
+        ((local uint *)sg_cnt)[i] = 0u;
     }
-    meta[0] = t;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (uint b0 = 0u; b0 < nb_total; b0 += GROUP_BCHUNK) {
+        uint nb = min(GROUP_BCHUNK, nb_total - b0);
+        // Pass 1: coalesced histogram of this window's buckets.
+        if (tid < GROUP_BCHUNK) hist[tid] = 0u;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint s = tid; s < total_rows; s += GROUP_THREADS) {
+            uint b = ids[s] - first;
+            if (ids[s] < first || ids[s] >= first + count) b = count;
+            if (b >= b0 && b < b0 + nb) atomic_inc(&hist[b - b0]);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // Pass 2: work-group prefix scan of rows, then of tiles.
+        if (tid < nb) {
+            uint n = hist[tid];
+            uint tiles = (n + bm - 1u) / bm;
+            ord_base[tid] = n;
+            ord_cursor[tid] = PRE_PAIR ? ((tiles + 1u) >> 1u) : tiles;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint step = 1u; step < GROUP_BCHUNK; step <<= 1u) {
+            uint v = 0u;
+            if (tid < nb && tid >= step) v = ord_base[tid - step];
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (tid < nb && tid >= step) ord_base[tid] += v;
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        for (uint step = 1u; step < GROUP_BCHUNK; step <<= 1u) {
+            uint v = 0u;
+            if (tid < nb && tid >= step) v = ord_cursor[tid - step];
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (tid < nb && tid >= step) ord_cursor[tid] += v;
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        // Inclusive prefixes become this window's exclusive bases.
+        if (tid < nb) {
+            uint n = hist[tid];
+            uint tiles = (n + bm - 1u) / bm;
+            uint rows = ord_base[tid];
+            uint tcount = ord_cursor[tid];
+            ord_base[tid] = rows - n + ord_off;
+            tile_base[tid] = tcount - (PRE_PAIR ? ((tiles + 1u) >> 1u) : tiles) + tile_off;
+            ord_cursor[tid] = ord_base[tid];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // Emit this window's tiles in bucket order.
+        if (tid < nb) {
+            uint b = b0 + tid;
+            uint n = hist[tid];
+            uint base = tile_base[tid];
+            uint ord0 = ord_base[tid];
+            if (PRE_PAIR) {
+                uint tiles = (n + bm - 1u) / bm;
+                uint pairs = (tiles + 1u) >> 1u;
+                for (uint p = 0u; p < pairs; p++) {
+                    uint off0 = p * 2u * bm;
+                    uint nr0 = min(bm, n - off0);
+                    uint nr1 = (off0 + bm < n) ? min(bm, n - off0 - bm) : 0u;
+                    meta[1u + 4u * (base + p)] = b;
+                    meta[2u + 4u * (base + p)] = ord0 + off0;
+                    meta[3u + 4u * (base + p)] = nr0;
+                    meta[4u + 4u * (base + p)] = nr1;
+                }
+            } else {
+                uint tiles = (n + bm - 1u) / bm;
+                for (uint p = 0u; p < tiles; p++) {
+                    meta[1u + 3u * (base + p)] = b;
+                    meta[2u + 3u * (base + p)] = ord0 + p * bm;
+                    meta[3u + 3u * (base + p)] = min(bm, n - p * bm);
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // Pass 3: stable scatter, 256-row chunks, sub-group ranks.
+        for (uint base = 0u; base < total_rows; base += GROUP_THREADS) {
+            uint s = base + tid;
+            bool in = s < total_rows;
+            uint k = GROUP_SKIP;
+            if (in) {
+                uint b = ids[s] - first;
+                if (ids[s] < first || ids[s] >= first + count) b = count;
+                in = b >= b0 && b < b0 + nb;
+                if (in) k = b - b0;
+            }
+            uint sg_rank = 0u;
+            uint sg_total = 0u;
+#pragma unroll
+            for (uint l = 0u; l < 16u; l++) {
+                uint other = sub_group_shuffle(k, l);
+                if (other == k) {
+                    sg_total++;
+                    if (l < lane) sg_rank++;
+                }
+            }
+            if (in && sg_rank == 0u) sg_cnt[sg][k] = (ushort)sg_total;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (in) {
+                uint before = 0u;
+#pragma unroll
+                for (uint u = 0u; u < 16u; u++) {
+                    if (u < sg) before += sg_cnt[u][k];
+                }
+                meta[order_off + ord_cursor[k] + before + sg_rank] = s;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (in && sg_rank == 0u) {
+                atomic_add(&ord_cursor[k], sg_total);
+                sg_cnt[sg][k] = 0u;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+
+        // Carry this window's totals into the next one.
+        uint n_last = hist[nb - 1u];
+        uint tiles_last = (n_last + bm - 1u) / bm;
+        t_total = tile_base[nb - 1u] + (PRE_PAIR ? ((tiles_last + 1u) >> 1u) : tiles_last);
+        ord_off = ord_base[nb - 1u] + n_last;
+        tile_off = t_total;
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (tid == 0u) meta[0] = t_total;
 }
 
 #endif

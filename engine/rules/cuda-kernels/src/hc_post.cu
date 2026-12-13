@@ -33,15 +33,19 @@
 #else
 #define HCP_NORM_BOUNDS __launch_bounds__(HCP_NORM_THREADS)
 #endif
+#if !defined(HCP_SLOTS)
+#define HCP_SLOTS 1u
+#endif
 #ifndef HCP_NORM_INJ_MIN_BLOCKS
 #define HCP_NORM_INJ_MIN_BLOCKS 3
 #endif
+#define HCP_INJ_BLK ((HCP_SLOTS > 2u) ? 1 : ((HCP_SLOTS > 1u && HCP_NORM_INJ_MIN_BLOCKS > 2) ? 2 : HCP_NORM_INJ_MIN_BLOCKS))
 #if defined(TESSERA_HIP) && defined(HCP_NORM_INJ_WAVES)
 #define HCP_NORM_INJ_BOUNDS __launch_bounds__(HCP_NORM_THREADS) __attribute__((amdgpu_waves_per_eu(HCP_NORM_INJ_WAVES, 16)))
 #elif defined(TESSERA_HIP)
 #define HCP_NORM_INJ_BOUNDS __launch_bounds__(HCP_NORM_THREADS)
 #else
-#define HCP_NORM_INJ_BOUNDS __launch_bounds__(HCP_NORM_THREADS, HCP_NORM_INJ_MIN_BLOCKS)
+#define HCP_NORM_INJ_BOUNDS __launch_bounds__(HCP_NORM_THREADS, HCP_INJ_BLK)
 #endif
 #if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 using namespace tessera;
@@ -57,12 +61,8 @@ TESSERA_FN float4 hc_unpack4(u32 lo, u32 hi) {
 TESSERA_FN float hc_ld1(const void* p, u64 o, bool bf16) {
     return bf16 ? prim::from_bf16(static_cast<const u16*>(p)[o]) : static_cast<const float*>(p)[o];
 }
-
 TESSERA_FN float4 hc_ld4(const void* p, u64 o, bool bf16) {
-    if (bf16) {
-        uint2 u = *reinterpret_cast<const uint2*>(static_cast<const u16*>(p) + o);
-        return hc_unpack4(u.x, u.y);
-    }
+    if (bf16) { uint2 u = *reinterpret_cast<const uint2*>(static_cast<const u16*>(p) + o); return hc_unpack4(u.x, u.y); }
     return *reinterpret_cast<const float4*>(static_cast<const float*>(p) + o);
 }
 
@@ -89,30 +89,18 @@ TESSERA_FN void hc_ld8(const void* p, u64 o, bool bf16, float4& a, float4& b) {
 }
 
 TESSERA_FN void hc_st1(void* p, u64 o, bool bf16, float v) {
-    if (bf16) static_cast<u16*>(p)[o] = prim::to_bf16(v);
-    else static_cast<float*>(p)[o] = v;
+    if (bf16) static_cast<u16*>(p)[o] = prim::to_bf16(v); else static_cast<float*>(p)[o] = v;
 }
-
 TESSERA_FN float hc_st1_round(void* p, u64 o, bool bf16, float v) {
-    if (bf16) {
-        u16 bv = prim::to_bf16(v);
-        static_cast<u16*>(p)[o] = bv;
-        return prim::from_bf16(bv);
-    }
-    static_cast<float*>(p)[o] = v;
-    return v;
+    if (bf16) { u16 bv = prim::to_bf16(v); static_cast<u16*>(p)[o] = bv; return prim::from_bf16(bv); }
+    static_cast<float*>(p)[o] = v; return v;
 }
-
 TESSERA_FN void hc_st8(void* p, u64 o, bool bf16, float4 a, float4 b) {
     if (bf16) {
         *reinterpret_cast<uint4*>(static_cast<u16*>(p) + o) = make_uint4(
             prim::to_bf16x2(a.x, a.y), prim::to_bf16x2(a.z, a.w),
             prim::to_bf16x2(b.x, b.y), prim::to_bf16x2(b.z, b.w));
-    } else {
-        float4* f = reinterpret_cast<float4*>(static_cast<float*>(p) + o);
-        f[0] = a;
-        f[1] = b;
-    }
+    } else { float4* f = reinterpret_cast<float4*>(static_cast<float*>(p) + o); f[0] = a; f[1] = b; }
 }
 
 template <bool CS = false>
@@ -139,17 +127,13 @@ TESSERA_FN void hc_st8_round(void* p, u64 o, bool bf16, float4& a, float4& b) {
 }
 
 TESSERA_FN float hc_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
-
 TESSERA_FN float4 hc_axpy4(float4 a, float4 y, float iv) {
     return make_float4(a.x + y.x * iv, a.y + y.y * iv, a.z + y.z * iv, a.w + y.w * iv);
 }
-
 TESSERA_FN float4 hc_gain4(float4 o, float4 g, float inv) {
-    return make_float4(
-        fmaf(o.x * inv, g.x, o.x * inv), fmaf(o.y * inv, g.y, o.y * inv),
+    return make_float4(fmaf(o.x * inv, g.x, o.x * inv), fmaf(o.y * inv, g.y, o.y * inv),
         fmaf(o.z * inv, g.z, o.z * inv), fmaf(o.w * inv, g.w, o.w * inv));
 }
-
 TESSERA_FN float hc_dot8_bf16(float4 n0, float4 n1, uint4 wv) {
     float4 wa = hc_unpack4(wv.x, wv.y), wb = hc_unpack4(wv.z, wv.w);
     float s = fmaf(wa.x, n0.x, fmaf(wa.y, n0.y, fmaf(wa.z, n0.z, wa.w * n0.w)));
@@ -166,7 +150,6 @@ TESSERA_FN float hc_block_sum(float v, float* ws, u32 warp, u32 lane) {
     if (lane == 0u) ws[warp] = v;
     prim::block_sync();
     float tot = (lane < HCP_NORM_WARPS) ? ws[lane] : 0.0f;
-    prim::block_sync();
 #if defined(TESSERA_CUDA)
 #pragma unroll
     for (u32 off = 16u; off > 0u; off >>= 1u) tot += __shfl_xor_sync(0xFFFFFFFFu, tot, off);
@@ -199,21 +182,30 @@ TESSERA_FN float hc_block_max(float v, float* ws, u32 warp, u32 lane) {
 }
 
 TESSERA_FN float hc_rms_inv_fast(
-    float s, float4 o0, float4 o1, bool valid, u32 hidden, float eps, float* ws, u32 warp,
-    u32 lane) {
+    float s, const float4 (&o0)[HCP_SLOTS], const float4 (&o1)[HCP_SLOTS], u32 tid, u32 hidden,
+    float eps, float* ws, u32 warp, u32 lane) {
     float tot = hc_block_sum(s, ws, warp, lane);
     if (isfinite(tot)) return rsqrtf(tot / float(hidden) + eps);
-    float am = valid ? fmaxf(
-        fmaxf(fmaxf(fabsf(o0.x), fabsf(o0.y)), fmaxf(fabsf(o0.z), fabsf(o0.w))),
-        fmaxf(fmaxf(fabsf(o1.x), fabsf(o1.y)), fmaxf(fabsf(o1.z), fabsf(o1.w))))
-                     : 0.0f;
+    prim::block_sync();
+    float am = 0.0f;
+#pragma unroll
+    for (u32 sl = 0u; sl < HCP_SLOTS; ++sl) {
+        if (((tid + sl * HCP_NORM_THREADS) << 3u) < hidden) {
+            am = fmaxf(am, fmaxf(
+                fmaxf(fmaxf(fabsf(o0[sl].x), fabsf(o0[sl].y)), fmaxf(fabsf(o0[sl].z), fabsf(o0[sl].w))),
+                fmaxf(fmaxf(fabsf(o1[sl].x), fabsf(o1[sl].y)), fmaxf(fabsf(o1[sl].z), fabsf(o1[sl].w)))));
+        }
+    }
     float amax = hc_block_max(am, ws, warp, lane);
     if (!(amax > 0.0f && isfinite(amax))) return rsqrtf(tot / float(hidden) + eps);
     float ia = 1.0f / amax, sc = 0.0f;
-    if (valid) {
-        float a0 = o0.x * ia, a1 = o0.y * ia, a2 = o0.z * ia, a3 = o0.w * ia;
-        float b0 = o1.x * ia, b1 = o1.y * ia, b2 = o1.z * ia, b3 = o1.w * ia;
-        sc = a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3 + b0 * b0 + b1 * b1 + b2 * b2 + b3 * b3;
+#pragma unroll
+    for (u32 sl = 0u; sl < HCP_SLOTS; ++sl) {
+        if (((tid + sl * HCP_NORM_THREADS) << 3u) < hidden) {
+            float a0 = o0[sl].x * ia, a1 = o0[sl].y * ia, a2 = o0[sl].z * ia, a3 = o0[sl].w * ia;
+            float b0 = o1[sl].x * ia, b1 = o1[sl].y * ia, b2 = o1[sl].z * ia, b3 = o1[sl].w * ia;
+            sc += a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3 + b0 * b0 + b1 * b1 + b2 * b2 + b3 * b3;
+        }
     }
     return rsqrtf(hc_block_sum(sc, ws, warp, lane) / float(hidden) + eps * ia * ia) * ia;
 }
@@ -223,6 +215,7 @@ TESSERA_FN float hc_rms_inv_slow(
     u32 warp, u32 lane) {
     float tot = hc_block_sum(s, ws, warp, lane);
     if (isfinite(tot)) return rsqrtf(tot / float(hidden) + eps);
+    prim::block_sync();
     float am = 0.0f;
     for (u64 c = tid; c < hidden; c += HCP_NORM_THREADS) {
         am = fmaxf(am, fabsf(hc_ld1(buf, off_h + c, bf16)));
@@ -313,6 +306,7 @@ TESSERA_FN float hc_wr_sum(float v) {
 #endif
 }
 TESSERA_FN void hc_inj_reduce_store(float4 acc, float* ws, void* __restrict__ io, u64 dst, u32 cnt, float s1, float s2, u32 ifl, u32 tid, u32 warp, u32 lane) {
+    prim::block_sync();
     if (cnt > 0u) { float v = hc_wr_sum(acc.x); if (lane == 0u) ws[warp * 4u + 0u] = v; }
     if (cnt > 1u) { float v = hc_wr_sum(acc.y); if (lane == 0u) ws[warp * 4u + 1u] = v; }
     if (cnt > 2u) { float v = hc_wr_sum(acc.z); if (lane == 0u) ws[warp * 4u + 2u] = v; }
@@ -340,14 +334,8 @@ TESSERA_FN void hc_norm_body(
     void* __restrict__ hyper_next, u32 rows, u32 hc, u32 hidden, u32 n_inj, float eps, float s1,
     float s2, u32 flags, u32 inj_flags) {
     u32 r, h_lo;
-    if constexpr (!INJECT) {
-        u32 rh = blockIdx.x;
-        r = rh / hc;
-        h_lo = rh - r * hc;
-    } else {
-        r = blockIdx.x;
-        h_lo = 0u;
-    }
+    if constexpr (!INJECT) { u32 rh = blockIdx.x; r = rh / hc; h_lo = rh - r * hc; }
+    else { r = blockIdx.x; h_lo = 0u; }
     if (r >= rows) return;
 
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
@@ -357,48 +345,59 @@ TESSERA_FN void hc_norm_body(
     if constexpr (GATED) sg = hc_sigmoid(hc_ld1(gate, r, (flags & 128u) != 0u));
     float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
-    if ((hidden & 7u) == 0u && hidden <= (HCP_NORM_THREADS << 3u)) {
-        u32 c = tid << 3u;
-        float4 y0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        float4 y1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        if (c < hidden) {
-            u64 off_y = u64(r) * hidden + c;
-            hc_ld8<true>(y, off_y, (flags & 2u) != 0u, y0, y1);
-            if constexpr (GATED) {
-                float4 s0, s1;
-                hc_ld8<true>(y2, off_y, (flags & 64u) != 0u, s0, s1);
-                y0 = hc_axpy4(y0, s0, sg);
-                y1 = hc_axpy4(y1, s1, sg);
+    if ((hidden & 7u) == 0u && hidden <= (HCP_NORM_THREADS * HCP_SLOTS << 3u)) {
+        float4 y0[HCP_SLOTS], y1[HCP_SLOTS];
+#pragma unroll
+        for (u32 sl = 0u; sl < HCP_SLOTS; ++sl) {
+            u32 c = (tid + sl * HCP_NORM_THREADS) << 3u;
+            y0[sl] = y1[sl] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (c < hidden) {
+                u64 off_y = u64(r) * hidden + c;
+                hc_ld8<true>(y, off_y, (flags & 2u) != 0u, y0[sl], y1[sl]);
+                if constexpr (GATED) {
+                    float4 s0, s1;
+                    hc_ld8<true>(y2, off_y, (flags & 64u) != 0u, s0, s1);
+                    y0[sl] = hc_axpy4(y0[sl], s0, sg);
+                    y1[sl] = hc_axpy4(y1[sl], s1, sg);
+                }
             }
         }
         for (u32 hi = 0u; hi < (INJECT ? hc : 1u); ++hi) {
             u32 h = h_lo + hi;
             float iv = hc_ld1(inj_in, u64(r) * hc + h, (flags & 4u) != 0u);
             u64 off_h = (u64(r) * hc + h) * hidden;
-            float4 o0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            float4 o1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 o0[HCP_SLOTS], o1[HCP_SLOTS];
             float s = 0.0f;
-            if (c < hidden) {
-                float4 hp0, hp1;
-                hc_ld8<true>(hyper, off_h + c, (flags & 1u) != 0u, hp0, hp1);
-                o0 = hc_axpy4(hp0, y0, iv);
-                o1 = hc_axpy4(hp1, y1, iv);
-                hc_st8_round<true>(hyper_next, off_h + c, (flags & 32u) != 0u, o0, o1);
-                s = o0.x * o0.x + o0.y * o0.y + o0.z * o0.z + o0.w * o0.w
-                  + o1.x * o1.x + o1.y * o1.y + o1.z * o1.z + o1.w * o1.w;
+#pragma unroll
+            for (u32 sl = 0u; sl < HCP_SLOTS; ++sl) {
+                u32 c = (tid + sl * HCP_NORM_THREADS) << 3u;
+                o0[sl] = o1[sl] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (c < hidden) {
+                    float4 hp0, hp1;
+                    hc_ld8<true>(hyper, off_h + c, (flags & 1u) != 0u, hp0, hp1);
+                    o0[sl] = hc_axpy4(hp0, y0[sl], iv);
+                    o1[sl] = hc_axpy4(hp1, y1[sl], iv);
+                    hc_st8_round<true>(hyper_next, off_h + c, (flags & 32u) != 0u, o0[sl], o1[sl]);
+                    s += o0[sl].x * o0[sl].x + o0[sl].y * o0[sl].y + o0[sl].z * o0[sl].z + o0[sl].w * o0[sl].w
+                       + o1[sl].x * o1[sl].x + o1[sl].y * o1[sl].y + o1[sl].z * o1[sl].z + o1[sl].w * o1[sl].w;
+                }
             }
-            float inv = hc_rms_inv_fast(s, o0, o1, c < hidden, hidden, eps, ws, warp, lane);
-            if (c < hidden) {
-                u64 col = u64(h) * hidden + c;
-                float4 ga, gb;
-                hc_ld8(gain, col, (flags & 8u) != 0u, ga, gb);
-                o0 = hc_gain4(o0, ga, inv);
-                o1 = hc_gain4(o1, gb, inv);
-                if constexpr (!INJECT) {
-                    hc_st8(hn, off_h + c, (flags & 16u) != 0u, o0, o1);
-                } else {
-                    hc_st8_round(hn, off_h + c, (flags & 16u) != 0u, o0, o1);
-                    hc_inj_accum8(acc, o0, o1, w_inj, 0u, n_inj, hc * hidden, u32(col));
+            float* rws = INJECT ? (ws + (hi & 1u) * HCP_NORM_WARPS) : ws;
+            float inv = hc_rms_inv_fast(s, o0, o1, tid, hidden, eps, rws, warp, lane);
+#pragma unroll
+            for (u32 sl = 0u; sl < HCP_SLOTS; ++sl) {
+                u32 c = (tid + sl * HCP_NORM_THREADS) << 3u;
+                if (c < hidden) {
+                    u64 col = u64(h) * hidden + c;
+                    float4 ga, gb;
+                    hc_ld8(gain, col, (flags & 8u) != 0u, ga, gb);
+                    o0[sl] = hc_gain4(o0[sl], ga, inv);
+                    o1[sl] = hc_gain4(o1[sl], gb, inv);
+                    if constexpr (!INJECT) hc_st8(hn, off_h + c, (flags & 16u) != 0u, o0[sl], o1[sl]);
+                    else {
+                        hc_st8_round(hn, off_h + c, (flags & 16u) != 0u, o0[sl], o1[sl]);
+                        hc_inj_accum8(acc, o0[sl], o1[sl], w_inj, 0u, n_inj, hc * hidden, u32(col));
+                    }
                 }
             }
         }
@@ -418,8 +417,9 @@ TESSERA_FN void hc_norm_body(
                     hc_ld1(hyper, off_h + c, (flags & 1u) != 0u) + yv * iv);
                 s += v * v;
             }
+            float* rws = INJECT ? (ws + (hi & 1u) * HCP_NORM_WARPS) : ws;
             float inv = hc_rms_inv_slow(
-                s, hyper_next, off_h, (flags & 32u) != 0u, tid, hidden, eps, ws, warp, lane);
+                s, hyper_next, off_h, (flags & 32u) != 0u, tid, hidden, eps, rws, warp, lane);
             for (u64 c = tid; c < hidden; c += HCP_NORM_THREADS) {
                 float rv = hc_ld1(hyper_next, off_h + c, (flags & 32u) != 0u) * inv;
                 float gv = hc_ld1(gain, off_g + c, (flags & 8u) != 0u);
@@ -439,13 +439,20 @@ TESSERA_FN void hc_norm_body(
         hc_inj_reduce_store(
             acc, ws, inj_out, dst_row, n_inj < 4u ? n_inj : 4u, s1, s2, inj_flags, tid, warp, lane);
         for (u32 j0 = 4u; j0 < n_inj; j0 += 4u) {
-            prim::block_sync();
             u32 cnt = (n_inj - j0 < 4u) ? (n_inj - j0) : 4u;
             acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             u64 row_hn = u64(r) * k_dim;
-            for (u64 k = tid; k < k_dim; k += HCP_NORM_THREADS) {
-                float nv = hc_ld1(hn, row_hn + k, (flags & 16u) != 0u);
-                hc_inj_accum1(acc, nv, w_inj, j0, cnt, k_dim, u32(k));
+            if ((k_dim & 7u) == 0u) {
+                for (u64 k = u64(tid) << 3u; k < k_dim; k += u64(HCP_NORM_THREADS) << 3u) {
+                    float4 n0, n1;
+                    hc_ld8(hn, row_hn + k, (flags & 16u) != 0u, n0, n1);
+                    hc_inj_accum8(acc, n0, n1, w_inj, j0, cnt, k_dim, u32(k));
+                }
+            } else {
+                for (u64 k = tid; k < k_dim; k += HCP_NORM_THREADS) {
+                    float nv = hc_ld1(hn, row_hn + k, (flags & 16u) != 0u);
+                    hc_inj_accum1(acc, nv, w_inj, j0, cnt, k_dim, u32(k));
+                }
             }
             hc_inj_reduce_store(
                 acc, ws, inj_out, dst_row + j0, cnt, s1, s2, inj_flags, tid, warp, lane);
@@ -476,14 +483,20 @@ HC_PG(cuda_hc_post_gated_bf16, true, true, true, true, true, true)
 HC_PG(cuda_hc_post_gated_mixed, HC_BIT(0), HC_BIT(1), HC_BIT(2), HC_BIT(3), HC_BIT(4), HC_BIT(5))
 HC_PN(cuda_hc_post_norm_bf16, 0x3Fu)
 HC_PN(cuda_hc_post_norm_f32, 0u)
-HC_PN(cuda_hc_post_norm_mixed, flags)
+#ifdef HCP_FLAGS
+#define HC_MFL HCP_FLAGS
+#else
+#define HC_MFL flags
+#endif
+HC_PN(cuda_hc_post_norm_mixed, HC_MFL)
 HC_PNG(cuda_hc_post_norm_gated_bf16, 0xFFu)
-HC_PNG(cuda_hc_post_norm_gated_mixed, flags)
+HC_PNG(cuda_hc_post_norm_gated_mixed, HC_MFL)
 HC_PNI(cuda_hc_post_norm_inject_bf16, 0x3Fu)
 HC_PNI(cuda_hc_post_norm_inject_f32, 0u)
-HC_PNI(cuda_hc_post_norm_inject_mixed, flags)
+HC_PNI(cuda_hc_post_norm_inject_mixed, HC_MFL)
 HC_PNIG(cuda_hc_post_norm_inject_gated_bf16, 0xFFu)
-HC_PNIG(cuda_hc_post_norm_inject_gated_mixed, flags)
+HC_PNIG(cuda_hc_post_norm_inject_gated_mixed, HC_MFL)
+#undef HC_MFL
 
 #undef HC_BIT
 #undef HC_P

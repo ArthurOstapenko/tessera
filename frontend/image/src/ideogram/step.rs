@@ -3,11 +3,11 @@
 use crate::ideogram::schedule::{MAX_TEXT_TOKENS, image_position_ids, reference_position_ids};
 use crate::snapback::GrayMask;
 use std::sync::Arc;
+use tessera_engine::codec::RgbImage;
 use tessera_engine::ideogram46::{MAX_ADALN_STEPS, REF_CHANNELS, sinusoidal};
 use tessera_engine::{Bf16, Handoff, Input, Model, Resident, Tensor};
 use tessera_tasks::Error;
 use tessera_tasks::api::{Image, InvalidRequest};
-use tessera_tasks::vision::RgbImage;
 
 pub(super) const COND_BUCKET: usize = 64;
 /// Text encoder rows past this round up to its multiples.
@@ -353,7 +353,7 @@ pub(super) fn decode_gray_mask(
 ) -> Result<GrayMask, Error> {
     use image::DynamicImage as Img;
     use tessera_tasks::api::MaskMode;
-    let img = tessera_tasks::vision::load_image(bytes)
+    let img = tessera_engine::codec::load_image(bytes)
         .map_err(|e| InvalidRequest(format!("mask image: {e}")))?;
     let (width, height) = (img.width() as usize, img.height() as usize);
     if mode == MaskMode::Strict {
@@ -413,7 +413,7 @@ fn pillow_luma(px: [u8; 3]) -> u8 {
 
 /// Keeps the original alpha plane for strict compositing.
 pub(super) fn decode_source(bytes: &[u8], alpha: &mut Option<Vec<u8>>) -> Result<RgbImage, Error> {
-    let image = tessera_tasks::vision::load_image(bytes)?;
+    let image = tessera_engine::codec::load_image(bytes)?;
     if image.color().has_alpha() {
         *alpha = Some(image.to_rgba8().pixels().map(|p| p[3]).collect());
     }

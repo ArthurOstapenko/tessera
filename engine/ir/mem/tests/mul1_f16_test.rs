@@ -9,7 +9,7 @@ fn mul1_f16_format() {
     let want = [(0, -510), (1, 95), (0x1234, -85), (0x7FFF, 288)];
     let more = [(0x8000, -128), (0xBEEF, 24), (0xFFFF, -96)];
     for (state, int) in want.into_iter().chain(more) {
-        let got = Codebook::Mul1F16.weight(state, false);
+        let got = Codebook::Mul1F16.weight_at(state, 0);
         assert_eq!(got, int as f32 * MUL1_SCALE, "{state:#x}");
     }
     let hex = |b: &[u8]| -> String {
@@ -20,7 +20,7 @@ fn mul1_f16_format() {
     };
     let mut table = Vec::new();
     for state in 0..=0xFFFF {
-        let int = Codebook::Mul1F16.weight(state, false) / MUL1_SCALE;
+        let int = Codebook::Mul1F16.weight_at(state, 0) / MUL1_SCALE;
         table.extend((int as i16).to_le_bytes());
     }
     let sum = "85abd370a7531193db8b9df21a70a0a4dd870464ea74d7f33fff5db3213b929b";

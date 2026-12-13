@@ -1,4 +1,4 @@
-// Exact tree-topology MLA attention (full-KV & DSA picked, split-K, F32/BF16/FP8).
+// Exact tree-topology MLA attention (F32/BF16/FP8/INT4, split-K).
 
 #include "tree_common.cuh"
 
@@ -18,37 +18,13 @@ TESSERA_FN void tree_mla_body(
     constexpr u32 KV_BATCH = 4u;
     constexpr u32 PART_STRIDE = V_DIM + 2u;
 
-    u32 h_blocks = (heads + 7u) >> 3u;
-    u32 row = blockIdx.x / h_blocks;
-    u32 h0 = (blockIdx.x % h_blocks) << 3u;
-    u32 split = blockIdx.y;
-    if (row >= rows || split >= splits) return;
-
-    u32 tid = threadIdx.x;
-    u32 warp = tid >> 5u;
-    u32 lane = tid & 31u;
-    u32 h = h0 + warp;
+    TreeGridPos gp;
+    if (!tree_grid_pos<3u>(heads, rows, splits, gp)) return;
+    u32 row = gp.row, h = gp.h, split = gp.split, tid = gp.tid, lane = gp.lane;
     bool active_h = h < heads;
 
-    u32 slot = slots[row];
-    u32 pos = positions[row];
-    u32 from = (back_win < 0xFFFFFFFFu && pos > back_win) ? (pos - back_win) : 0u;
-    u32 base = 0u;
-    u64 anc_mask = 0ull;
-    tree_meta_load(tree_meta, row, base, anc_mask);
-
-    u32 total = 0u;
-    u32 range_lo = 0u;
-    if (from_list != 0u) {
-        total = picks;
-    } else {
-        u32 hi = base + 64u;
-        if (hi < base || hi > keys) hi = keys;
-        range_lo = from;
-        total = (hi > from) ? (hi - from) : 0u;
-    }
-    u32 p_begin = 0u, p_end = 0u;
-    tree_split_bounds(total, splits, split, p_begin, p_end);
+    TreeRowCtx rc = tree_row_ctx(
+        slots, positions, tree_meta, row, back_win, from_list, picks, keys, splits, split);
 
     float q_reg[K_PER_LANE];
     if (active_h) {
@@ -78,16 +54,16 @@ TESSERA_FN void tree_mla_body(
     __shared__ u32 s_count;
     __shared__ u32 s_next_cursor;
 
-    u32 cursor = p_begin;
-    while (cursor < p_end) {
+    u32 cursor = rc.p_begin;
+    while (cursor < rc.p_end) {
         if (tid == 0u) {
             u32 cnt = 0u;
             u32 cur = cursor;
-            while (cur < p_end && cnt < KV_BATCH) {
+            while (cur < rc.p_end && cnt < KV_BATCH) {
                 u32 cand = (from_list != 0u) ? ids[u64(row) * u64(picks) + u64(cur)]
-                                             : (range_lo + cur);
+                                             : (rc.range_lo + cur);
                 cur++;
-                if (tree_key_visible(cand, from, keys, base, anc_mask)) {
+                if (tree_key_visible(cand, rc.from, keys, rc.base, rc.anc_mask)) {
                     s_keys[cnt++] = cand;
                 }
             }
@@ -104,9 +80,10 @@ TESSERA_FN void tree_mla_body(
             u32 b = idx / K_DIM;
             u32 d = idx - b * K_DIM;
             bool is_host = false;
-            u64 k_row = tree_kv_row_tier(page_table, slot, s_keys[b], context, page_shift, is_host);
+            u64 k_row =
+                tree_kv_row_tier(page_table, rc.slot, s_keys[b], context, page_shift, is_host);
             const void* src = tree_tier_ptr(kv_ptr, kv_host, is_host);
-            s_kv[b][d] = tree_load_kv<KV_FMT>(src, k_row * u64(K_DIM) + u64(d));
+            s_kv[b][d] = tree_load_kv_row<KV_FMT, K_DIM>(src, k_row, d);
         }
         __syncthreads();
 
@@ -171,12 +148,15 @@ TESSERA_FN void tree_mla_body(
 DEFINE_TREE_MLA(tree_mla_attend_fp8_v512, 0u, 576u, 512u)
 DEFINE_TREE_MLA(tree_mla_attend_bf16_v512, 1u, 576u, 512u)
 DEFINE_TREE_MLA(tree_mla_attend_f32_v512, 2u, 576u, 512u)
+DEFINE_TREE_MLA(tree_mla_attend_int4_v512, 3u, 576u, 512u)
 DEFINE_TREE_MLA(tree_mla_attend_fp8_v576, 0u, 576u, 576u)
 DEFINE_TREE_MLA(tree_mla_attend_bf16_v576, 1u, 576u, 576u)
 DEFINE_TREE_MLA(tree_mla_attend_f32_v576, 2u, 576u, 576u)
+DEFINE_TREE_MLA(tree_mla_attend_int4_v576, 3u, 576u, 576u)
 DEFINE_TREE_MLA(tree_mla_attend_fp8_l512, 0u, 512u, 512u)
 DEFINE_TREE_MLA(tree_mla_attend_bf16_l512, 1u, 512u, 512u)
 DEFINE_TREE_MLA(tree_mla_attend_f32_l512, 2u, 512u, 512u)
+DEFINE_TREE_MLA(tree_mla_attend_int4_l512, 3u, 512u, 512u)
 
 extern "C" __global__ __launch_bounds__(TREE_RED_THREADS, TREE_RED_MIN_BLOCKS) void
 tree_attn_reduce(const float* part, void* out, u32 total_heads, u32 splits, u32 v_dim,

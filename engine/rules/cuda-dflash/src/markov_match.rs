@@ -108,6 +108,7 @@ pub(crate) fn match_anchor(tree: &Tree, at: T, tune: base::Tune) -> Option<Vec<D
         whole: vocab,
         n_reads: 2,
         flags,
+        p_tile: 0,
         tune,
     };
     bounds_ok(
@@ -241,6 +242,7 @@ fn build_argmax(
             whole: n_steps,
             n_reads: 3,
             flags: sflags,
+            p_tile: cfg.step_p_tile.clamp(1, 16) as u8,
             tune,
         };
         let reduce = DSparkMarkov {
@@ -250,6 +252,7 @@ fn build_argmax(
             whole,
             n_reads: 1,
             flags,
+            p_tile: 0,
             tune,
         };
         let ok = bounds_ok(
@@ -284,6 +287,7 @@ fn build_argmax(
             whole,
             n_reads: 1,
             flags,
+            p_tile: 0,
             tune,
         };
         return bounds_ok(k.grid_x(), k.kind.threads(), &[rows, width, first, whole])
@@ -303,6 +307,7 @@ fn build_argmax(
         whole: 0,
         n_reads: 1,
         flags,
+        p_tile: 0,
         tune,
     };
     let reduce = DSparkMarkov {
@@ -312,6 +317,7 @@ fn build_argmax(
         whole,
         n_reads: 1,
         flags,
+        p_tile: 0,
         tune,
     };
     let ok = bounds_ok(
@@ -497,6 +503,7 @@ pub(crate) fn match_winner(tree: &Tree, at: T, tune: base::Tune) -> Option<Vec<D
         whole: 0,
         n_reads: 1,
         flags: u8::from(val_bf16),
+        p_tile: 0,
         tune,
     };
     bounds_ok(k.grid_x(), k.kind.threads(), &[rows, ranks])
@@ -574,6 +581,7 @@ pub(crate) fn match_pack(tree: &Tree, at: T, tune: base::Tune) -> Option<Vec<Dra
         whole: 0,
         n_reads: steps as u8,
         flags: 0,
+        p_tile: 0,
         tune,
     };
     bounds_ok(k.grid_x(), k.kind.threads(), &[picks, steps, out_len])
@@ -734,6 +742,7 @@ pub(crate) fn match_conf(tree: &Tree, at: T, tune: base::Tune) -> Option<Vec<Dra
         whole: 0,
         n_reads: n_reads as u8,
         flags,
+        p_tile: 0,
         tune,
     };
     let ok = reads.iter().all(|&r| {

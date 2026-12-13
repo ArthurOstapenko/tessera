@@ -6,6 +6,9 @@ pub mod flux2;
 pub mod ideogram46;
 #[cfg(test)]
 mod ideogram46_test;
+pub mod mobileclip2;
+#[cfg(test)]
+mod mobileclip2_test;
 pub mod modded_dac;
 pub mod nemotron_asr_stream;
 pub mod nemotron_diar;
@@ -19,6 +22,7 @@ pub mod silero_vad;
 mod silero_vad_test;
 pub mod tagger;
 pub mod vae;
+pub mod yolo26;
 
 pub mod mla {
     pub use tessera_bundle_moe::family::mla::{config, release, rules};

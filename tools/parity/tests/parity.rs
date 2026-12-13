@@ -1,6 +1,7 @@
 //! Every model's tests, one folder each.
 
 mod all;
+mod bailing;
 mod deepseek;
 mod drama3;
 mod eg2;
@@ -13,6 +14,7 @@ mod granite;
 mod hy4;
 mod inkling2;
 mod kimi_k31;
+mod mobileclip2;
 mod nanogpt;
 mod nemotron3_diarization;
 mod nemotron_asr_stream;
@@ -29,3 +31,4 @@ mod qwen4_moe;
 mod silero_vad;
 mod smollm2;
 mod tagger;
+mod yolo26;

@@ -68,9 +68,18 @@ fn lattice_couples() {
         think_phase: None,
         seed: 314,
         pos: 10,
+        draft_temp_cap: None,
     };
     let (r0, r1) = ([1.2f32, 2.0, 1.9, 0.5], [0.7f32, 1.5, 2.1, 1.8]);
-    let drafted = draw_logits(&[r0, r1].concat(), 4, 2, Some(key), None, &mut Vec::new());
+    let drafted = draw_logits(
+        &[r0, r1].concat(),
+        4,
+        2,
+        Some(key),
+        None,
+        None,
+        &mut Vec::new(),
+    );
     let mut ver = Sampler::new(cfg).with_gumbel(true);
     ver.gumbel = Some((314, 10));
     assert_eq!(
@@ -93,6 +102,7 @@ fn lattice_couples() {
         think_phase: None,
         seed: 9,
         pos: 0,
+        draft_temp_cap: None,
     };
     assert_eq!(
         walk_lattice(&[7, 3], &[1.0; 4], 1, 2, Some(tkey)).0,

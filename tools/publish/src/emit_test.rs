@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::emit::{
-    append_exports, clean, emit_members, is_package, prune, relative, resolve_mods, sync_file,
+    append_exports, clean, emit_members, is_package, prune, relative, resolve_mods, slash,
+    sync_file,
 };
 use crate::lint;
 use crate::meta::{Meta, Package, Target, load};
@@ -211,7 +212,7 @@ fn lint_matches_legacy() {
 fn legacy_rewrite(meta: &Meta, out: &Out, m: &Member, dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let from = meta.packages[m.pkg].dir();
     let module = format!("{}::{}", lint::LIBS, m.module);
-    let manifest_rel = m.to.to_string_lossy().into_owned();
+    let manifest_rel = slash(&m.to);
     let mut exports = BTreeSet::new();
     let mut files = BTreeMap::new();
     let mut rewrite_one = |path: &Path| {
@@ -303,4 +304,10 @@ fn legacy_rewrite(meta: &Meta, out: &Out, m: &Member, dir: &Path) -> BTreeMap<Pa
         }
     }
     files
+}
+
+#[test]
+fn slashes_generated_paths() {
+    assert_eq!(slash(Path::new(r"src\gpu\platform")), "src/gpu/platform");
+    assert_eq!(slash(Path::new("src/ir")), "src/ir");
 }

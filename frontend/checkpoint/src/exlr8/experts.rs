@@ -53,9 +53,13 @@ pub(crate) struct Widths {
     map: HashMap<(usize, bool, Proj), Width>,
 }
 
-/// Dense and expert widths from one exlr8 manifest.
+/// Dense/PLE overrides and widths from one exlr8 manifest.
 #[derive(Default)]
 pub struct Manifest {
+    /// Ordered `dense/<OPTION>/` override subdirectories (later wins).
+    pub(crate) dense_overrides: Vec<String>,
+    /// Ordered `ple/<OPTION>/` override subdirectories (later wins).
+    pub(crate) ple_overrides: Vec<String>,
     /// Dense widths by layer, then matrix.
     pub(crate) dense: BTreeMap<usize, BTreeMap<String, u32>>,
     pub(crate) experts: Widths,
@@ -68,26 +72,28 @@ impl Manifest {
         Self::read(&m)
     }
 
-    /// Reads the `dense` and `layers` entries of a decoded manifest.
+    /// Reads the `dense`, `ple` and `layers` entries.
     pub(crate) fn read(m: &serde_json::Value) -> Result<Self, String> {
-        let mut out = Self::default();
-        if let Some(layers) = m["dense"].as_object() {
-            for (layer, matrices) in layers {
-                let layer: usize = layer.parse().map_err(|_| format!("layer {layer}"))?;
-                let Some(matrices) = matrices.as_object() else {
-                    continue;
-                };
-                let widths = out.dense.entry(layer).or_default();
-                for (matrix, k) in matrices {
-                    let k = k
-                        .as_u64()
-                        .ok_or_else(|| format!("{layer}.{matrix} width"))?;
-                    widths.insert(matrix.clone(), k as u32);
-                }
-            }
-        }
-        out.experts.parse(&m["layers"])?;
-        Ok(out)
+        let (dense_overrides, dense) = super::shard::parse_dense_field(&m["dense"])?;
+        let ple_overrides = super::shard::parse_ple_field(&m["ple"])?;
+        let mut experts = Widths::default();
+        experts.parse(&m["layers"])?;
+        Ok(Self {
+            dense_overrides,
+            ple_overrides,
+            dense,
+            experts,
+        })
+    }
+
+    /// Ordered `dense/<OPTION>/` override subdirectories (later wins).
+    pub fn dense_overrides(&self) -> &[String] {
+        &self.dense_overrides
+    }
+
+    /// Ordered `ple/<OPTION>/` override subdirectories (later wins).
+    pub fn ple_overrides(&self) -> &[String] {
+        &self.ple_overrides
     }
 
     /// Dense widths by layer, then matrix.
@@ -106,8 +112,8 @@ impl Manifest {
         if stem == index_file(layer) {
             return true;
         }
-        for k2 in self.experts.reads(layer, k * 2) {
-            if stem == codes_file(layer, k2) {
+        for k4 in self.experts.reads(layer, k * 4) {
+            if stem == codes_file(layer, k4) {
                 return true;
             }
         }
@@ -154,7 +160,7 @@ impl Widths {
         }
     }
 
-    /// Half-bit widths a load reads for `layer`, with routed `default`.
+    /// Quarter-bit widths a load reads for `layer`, with routed `default`.
     pub(crate) fn reads(&self, layer: usize, default: u32) -> BTreeSet<u32> {
         let mut projs = Vec::new();
         for p in Proj::ALL {
@@ -257,28 +263,31 @@ fn expert_widths(val: &serde_json::Value) -> Result<Width, String> {
     })
 }
 
-/// Half-bit width tag: `k2` (`k2=4`), `k1p5` (`k2=3`).
-pub(crate) fn width_tag(k2: u32) -> String {
-    if k2.is_multiple_of(2) {
-        format!("k{}", k2 / 2)
-    } else {
-        format!("k{}p5", k2 / 2)
+/// Quarter-bit width tag: `k2` (`8`), `k1p5` (`6`), `k0p75` (`3`).
+pub(crate) fn width_tag(k4: u32) -> String {
+    match k4 % 4 {
+        0 => format!("k{}", k4 / 4),
+        1 => format!("k{}p25", k4 / 4),
+        2 => format!("k{}p5", k4 / 4),
+        _ => format!("k{}p75", k4 / 4),
     }
 }
 
-/// Parses a `k2` or `k1p5` width tag into half-bits (`2*k`).
+/// Parses a `k2`, `k1p5`, or `k0p75` tag into quarter-bits (`4*k`).
 pub(crate) fn parse_tag(tag: &str) -> Option<u32> {
     let body = tag.strip_prefix('k')?;
-    let (whole, half) = match body.strip_suffix("p5") {
-        Some(w) => (w, 1u32),
-        None => (body, 0u32),
-    };
+    let (whole, frac) = body
+        .strip_suffix("p25")
+        .map(|w| (w, 1u32))
+        .or_else(|| body.strip_suffix("p5").map(|w| (w, 2)))
+        .or_else(|| body.strip_suffix("p75").map(|w| (w, 3)))
+        .unwrap_or((body, 0));
     let k: u32 = whole.parse().ok()?;
-    let k2 = k.checked_mul(2)?.checked_add(half)?;
-    (k2 >= 2).then_some(k2)
+    let k4 = k.checked_mul(4)?.checked_add(frac)?;
+    (k4 >= 3).then_some(k4)
 }
 
-/// One uniform half-bit width from a scalar or nested array.
+/// One uniform quarter-bit width from a scalar or nested array.
 fn uniform_width(val: &serde_json::Value) -> Result<u32, String> {
     let mut seen = None;
     collect_width(val, &mut seen)?;
@@ -290,33 +299,33 @@ fn scalar_width(val: &serde_json::Value) -> Option<Result<u32, String>> {
         return Some(
             u32::try_from(n)
                 .ok()
-                .and_then(|k| k.checked_mul(2))
-                .filter(|&k2| k2 >= 2)
+                .and_then(|k| k.checked_mul(4))
+                .filter(|&k4| k4 >= 4)
                 .ok_or_else(|| format!("invalid width {n}")),
         );
     }
     let f = val.as_f64()?;
-    let twice = (f * 2.0).round();
-    if !f.is_finite() || (f * 2.0 - twice).abs() > 1e-6 || twice < 2.0 || twice > u32::MAX as f64 {
+    let quad = (f * 4.0).round();
+    if !f.is_finite() || (f * 4.0 - quad).abs() > 1e-6 || quad < 3.0 || quad > u32::MAX as f64 {
         return Some(Err(format!("invalid width {f}")));
     }
-    Some(Ok(twice as u32))
+    Some(Ok(quad as u32))
 }
 
 fn collect_width(val: &serde_json::Value, seen: &mut Option<u32>) -> Result<(), String> {
     if let Some(res) = scalar_width(val) {
-        let k2 = res?;
+        let k4 = res?;
         if let Some(prev) = *seen
-            && prev != k2
+            && prev != k4
         {
             return Err(format!(
                 "mixed widths {} and {} in one matrix. \
                  Pick a manifest with one width for each matrix",
                 width_tag(prev),
-                width_tag(k2),
+                width_tag(k4),
             ));
         }
-        *seen = Some(k2);
+        *seen = Some(k4);
         return Ok(());
     }
     let items = val.as_array().ok_or("expected numeric or array width")?;
@@ -340,14 +349,14 @@ pub(crate) fn file_layer(stem: &str) -> Option<usize> {
     rest.split_once('.')?.0.parse().ok()
 }
 
-/// A layer's trellis codes at half-bit width `k2`.
-pub(crate) fn codes_file(layer: usize, k2: u32) -> String {
-    format!("experts/exlr8-layer-{layer:03}.{}", width_tag(k2))
+/// A layer's trellis codes at quarter-bit width `k4`.
+pub(crate) fn codes_file(layer: usize, k4: u32) -> String {
+    format!("experts/exlr8-layer-{layer:03}.{}", width_tag(k4))
 }
 
 /// Default shared expert width when omitted (at least K3).
-pub(crate) fn shared_width(k2: u32) -> u32 {
-    k2.max(6)
+pub(crate) fn shared_width(k4: u32) -> u32 {
+    k4.max(12)
 }
 
 /// A layer and its expert name, past `prefix`.
@@ -601,12 +610,12 @@ fn read_slices(codes: &File, name: &str, jobs: &mut [(u64, &mut [u8])]) -> Resul
     })
 }
 
-/// A set or shared matrix as half-bit `k2` trellis codes.
+/// A set or shared matrix as quarter-bit `k4` trellis codes.
 pub(crate) fn packed(
     codes: &File,
     local: &str,
     s: Sizes,
-    k2: u32,
+    k4: u32,
     cut: Cut,
 ) -> Result<Vec<u8>, Error> {
     let missing = || Error::Missing(local.into());
@@ -624,7 +633,7 @@ pub(crate) fn packed(
     };
     let head = if tensor { "shared." } else { "" };
     let name = coded(View::plain(codes), &format!("{head}trellis.{p}"))?.0;
-    let matrix = (hidden * ffn * k2 as usize / 16) as u64;
+    let matrix = (hidden * ffn * k4 as usize / 32) as u64;
     let inner = if p == "down" { 2 } else { 1 };
     let alloc = |ffn_out: usize, body: usize| match p {
         "down" => trellis::alloc_packed(ffn_out, hidden, trellis::INPUT_SIDE, body),
@@ -633,7 +642,7 @@ pub(crate) fn packed(
     let (e_first, e_count) = cut.experts.unwrap_or((0, s.experts));
     let (out, ffn_out) = match cut.inner {
         Some((ax, f, c)) if ax == inner && f.is_multiple_of(BLOCK) && c.is_multiple_of(BLOCK) => {
-            let entry = (hidden * BLOCK * k2 as usize / 16) as u64;
+            let entry = (hidden * BLOCK * k4 as usize / 32) as u64;
             let (off, take) = ((f / BLOCK) as u64 * entry, (c / BLOCK) * entry as usize);
             let mut buf = alloc(c, e_count * take);
             let mut jobs = Vec::with_capacity(e_count);
@@ -657,7 +666,7 @@ pub(crate) fn packed(
         }
     };
     let entries = &out[trellis::HEAD..];
-    let per = hidden * ffn_out * k2 as usize / 16;
+    let per = hidden * ffn_out * k4 as usize / 32;
     if !tensor && per >= 16 && entries.chunks_exact(per).any(|c| c[..16] == [0; 16]) {
         return Err(Error::Format(format!("{name}: zero-filled expert slice")));
     }
@@ -711,9 +720,9 @@ impl Mixed {
                 s.experts
             )));
         }
-        if widths.iter().any(|k2| !k2.is_multiple_of(2)) {
+        if widths.iter().any(|k4| !k4.is_multiple_of(4)) {
             return Err(Error::DType(format!(
-                "{local}: mixed half-integer expert widths unsupported"
+                "{local}: mixed fractional expert widths unsupported"
             )));
         }
         let inner = if p == "down" { 2 } else { 1 };
@@ -732,12 +741,12 @@ impl Mixed {
             _ => ([0, whole], s.ffn),
         };
         let picked = &widths[range.clone()];
-        let bits: Vec<u32> = picked.iter().map(|k2| k2 / 2).collect();
+        let bits: Vec<u32> = picked.iter().map(|k4| k4 / 4).collect();
         let (bytes, at) = match p {
             "down" => trellis::alloc_mixed(ffn_out, s.hidden, trellis::INPUT_SIDE, &bits),
             _ => trellis::alloc_mixed(s.hidden, ffn_out, 1, &bits),
         };
-        let kept = range.zip(picked).zip(at).map(|((e, k2), at)| (e, *k2, at));
+        let kept = range.zip(picked).zip(at).map(|((e, k4), at)| (e, *k4, at));
         Ok(Self {
             bytes,
             kept: kept.collect(),
@@ -747,16 +756,16 @@ impl Mixed {
         })
     }
 
-    /// Reads the experts `codes` holds at half-bit width `k2`.
-    pub(crate) fn fill(&mut self, codes: &File, k2: u32) -> Result<(), Error> {
-        let k = (k2 / 2) as usize;
+    /// Reads the experts `codes` holds at quarter-bit width `k4`.
+    pub(crate) fn fill(&mut self, codes: &File, k4: u32) -> Result<(), Error> {
+        let k = (k4 / 4) as usize;
         let name = coded(View::plain(codes), &self.stem)?.0;
         let [skip, take] = self.span.map(|n| n * k);
         let mut jobs = Vec::new();
         let mut rest = self.bytes.as_mut_slice();
         let mut base = 0usize;
         for &(e, width, at) in &self.kept {
-            if width != k2 {
+            if width != k4 {
                 continue;
             }
             let (_, tail) = rest.split_at_mut(at - base);
@@ -837,14 +846,14 @@ pub(crate) fn verify_base(
     let Spec {
         layer,
         shared,
-        k: k2,
+        k: k4,
         proj,
     } = spec;
     let pre = if shared { "shared." } else { "" };
-    let wtag = width_tag(k2);
+    let wtag = width_tag(k4);
     let tag = format!("{pre}{wtag}.");
     let p = proj.name();
-    let (chan_k, block_k) = side_vectors(shared, k2, proj);
+    let (chan_k, block_k) = side_vectors(shared, k4, proj);
     let &[e_count, inter] = idx
         .shape(&chan_k)
         .ok_or_else(|| Error::Missing(chan_k.clone()))?
@@ -914,8 +923,8 @@ pub(crate) fn verify_base(
     let (data_a, data_b) = codes
         .data_range(&tensor)
         .ok_or_else(|| Error::Missing(tensor.clone()))?;
-    let unit_bytes = 8usize
-        .checked_mul(k2 as usize)
+    let unit_bytes = 4usize
+        .checked_mul(k4 as usize)
         .and_then(|v| v.checked_mul(hidden))
         .ok_or_else(|| Error::Format(format!("layer {layer} {tag}{p}: unit size overflow")))?;
     if let Some(each) = mix
@@ -928,7 +937,7 @@ pub(crate) fn verify_base(
     }
     let mut raw = vec![0u8; unit_bytes];
     for j in 0..e_count {
-        if mix.is_some_and(|each| each[j] != k2) {
+        if mix.is_some_and(|each| each[j] != k4) {
             continue;
         }
         let blk = &block[j * blocks * 2..(j + 1) * blocks * 2];

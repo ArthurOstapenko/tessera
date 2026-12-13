@@ -5,7 +5,6 @@ use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Knobs, Pins, Tree};
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::picked_ffn;
-
 #[test]
 fn calib_cuda_entries() {
     let src = cuda_source();
@@ -20,14 +19,11 @@ fn calib_cuda_entries() {
     }
     for p in ["pbf16_gemm", "pbf16_gemm_bm64", "pbf16_gu", "pbf16_gu_bm64"] {
         for o in ["bf16", "f32"] {
-            assert!(
-                src.contains(&format!("{p}_bf16_{o}")),
-                "missing {p}_bf16_{o}"
-            );
+            let entry = format!("{p}_bf16_{o}");
+            assert!(src.contains(&entry), "missing {entry}");
         }
     }
 }
-
 #[test]
 fn calib_syrk_accuracy() {
     let mut rng = Noise(42);
@@ -38,11 +34,9 @@ fn calib_syrk_accuracy() {
         .collect();
     let (offsets, perm, counts) = sort_cpu(&ids, experts, 0);
     assert_eq!(counts.iter().sum::<i64>() as usize, rows * top_k);
-
     let tiles = (dim / tile) * (dim / tile + 1) / 2;
     let mut acc1 = vec![0.0f64; experts * tiles * tile * tile];
     syrk_tiles_cpu(&x, &perm, &offsets, dim, tile, top_k, &mut acc1);
-
     // Check packed tiles against float64 reference.
     for e in 0..experts {
         let mut ref64 = vec![0.0f64; dim * dim];
@@ -65,10 +59,7 @@ fn calib_syrk_accuracy() {
                     for lc in 0..tile {
                         let got = acc1[base + lr * tile + lc];
                         let want = ref64[(br * tile + lr) * dim + (bc * tile + lc)];
-                        assert!(
-                            (got - want).abs() < 1e-4,
-                            "e={e} ({br},{bc}) {got} vs {want}"
-                        );
+                        assert!((got - want).abs() < 1e-4, "e={e} ({br},{bc}) {got} {want}");
                     }
                 }
                 tidx += 1;
@@ -76,11 +67,9 @@ fn calib_syrk_accuracy() {
         }
     }
 }
-
 fn moe_graph(fused: bool) -> Graph {
     picked_ffn(64, [256, 8, 6144, 2048], fused)
 }
-
 #[test]
 fn picked_bf16_selection() {
     let mxfp8 = tessera_lower::form::named("mxfp8").unwrap();
@@ -112,24 +101,19 @@ fn picked_bf16_selection() {
         let g = picked_ffn(64, [8, 4, 256, n], false);
         for wf in [BF16_FORM, mxfp8] {
             let t = pinned_tree(&g, 16, Pins::all(wf), Knobs::default());
-            let ld = propose_picked_bf16(&t, t.outputs[0].0).unwrap()[3]
-                .kernel
-                .load(0)
-                .unwrap();
+            let drafts = propose_picked_bf16(&t, t.outputs[0].0).unwrap();
+            let ld = drafts[3].kernel.load(0).unwrap();
             assert_eq!(ld.threads / ld.group, tiles * 8);
         }
     }
 }
-
 fn build_tree<'a>(g: &'a Graph, rows: u64, chip: &str, specs: &[&str]) -> Tree<'a> {
-    let pins = Pins::all(BF16_FORM)
-        .activations(BF16_FORM)
-        .outputs(BF16_FORM);
+    let bf = BF16_FORM;
+    let pins = Pins::all(bf).activations(bf).outputs(bf);
     let mut tree = pinned_tree(g, rows, pins, with_knobs(specs));
     tree.chip = chip.into();
     tree
 }
-
 #[test]
 fn picked_bf16_knobs() {
     let plain = moe_graph(false);
@@ -138,34 +122,26 @@ fn picked_bf16_knobs() {
     for (rows, hit) in [("65..256", true), ("1..64,chip=sm_120", false)] {
         let sp = format!("picked_bf16:min_rows_per_expert=1,rows={rows}");
         let t = build_tree(&plain, 16, "sm_120", &[&sp]);
-        assert_eq!(
-            propose_picked_bf16(&t, t.outputs[0].0).is_some(),
-            hit,
-            "{sp}"
-        );
+        let matched = propose_picked_bf16(&t, t.outputs[0].0).is_some();
+        assert_eq!(matched, hit, "{sp}");
     }
-
     // Density BM threshold and explicit BM with scoped qualifiers.
-    for (g, spec, want, want_smem) in [
-        (&plain, "", "gemm", 41_472),
-        (
-            &plain,
-            "bm128_rows_per_expert=1,rows=16..16,chip=sm_120",
-            "gemm_bm64",
-            30_976,
-        ),
-        (&fused, "bm=64,chip=sm_120", "gu_bm64", 30_976),
-        (&fused, "bm=64,chip=sm_90", "gu", 41_472),
+    let bm128 = "bm128_rows_per_expert=1,rows=16..16,chip=sm_120";
+    for (g, chip, spec, want, want_smem) in [
+        (&plain, "sm_120", "", "gemm", 41_472),
+        (&plain, "sm_121", "", "gemm_bm64", 30_976),
+        (&plain, "sm_120", bm128, "gemm_bm64", 30_976),
+        (&fused, "sm_120", "bm=64,chip=sm_120", "gu_bm64", 30_976),
+        (&fused, "sm_120", "bm=64,chip=sm_90", "gu", 41_472),
     ] {
         let full = (!spec.is_empty()).then(|| format!("picked_bf16:{spec}"));
         let specs: Vec<&str> = full.as_deref().into_iter().collect();
-        let tree = build_tree(g, 16, "sm_120", &specs);
+        let tree = build_tree(g, 16, chip, &specs);
         let drafts = propose_picked_bf16(&tree, tree.outputs[0].0).expect("matches");
-        let want_entry = format!("pbf16_{want}_bf16_bf16");
-        assert_eq!(drafts[3].kernel.source().entry(), want_entry);
+        let entry = format!("pbf16_{want}_bf16_bf16");
+        assert_eq!(drafts[3].kernel.source().entry(), entry);
         assert_eq!(drafts[3].kernel.needs().group_bytes, want_smem);
     }
-
     // Sort and GEMM occupancy defines respect scope qualifiers.
     let defs = [
         "picked_bf16:hist_min_blocks=3,rows=16..16,chip=sm_120",
@@ -185,10 +161,36 @@ fn picked_bf16_knobs() {
     ] {
         assert!(fixed_src(&*h[i].kernel).1.contains(def), "{def}");
     }
-
     let other = build_tree(&plain, 16, "sm_90", &defs);
     let o = propose_picked_bf16(&other, other.outputs[0].0).expect("other");
     for d in &o {
         assert!(std::ptr::eq(fixed_src(&*d.kernel).1, cuda_source()));
+    }
+}
+#[test]
+fn picked_mx8_tc_selection() {
+    use tessera_lower::Compute::{Bf16, Exact};
+    let mxfp8 = tessera_lower::form::named("mxfp8").unwrap();
+    let rpe0 = Some("picked_bf16:mx8_tc_min_rpe=0");
+    let off = Some("picked_bf16:mx8_tc=0");
+    for fused in [false, true] {
+        let g = picked_ffn(128, [8, 4, 256, 128], fused);
+        for (rows, chip, comp, sp, tc, smem) in [
+            (96, "sm_121", Bf16, None, true, 33_536),
+            (96, "sm_120", Bf16, None, true, 42_496),
+            (64, "sm_121", Bf16, None, false, 41_216),
+            (64, "sm_121", Bf16, rpe0, true, 33_536),
+            (96, "sm_121", Bf16, off, false, 41_216),
+            (96, "sm_121", Exact, None, false, 41_216),
+            (96, "sm_90", Bf16, None, false, 45_568),
+        ] {
+            let pins = Pins::all(mxfp8).activations(BF16_FORM).outputs(BF16_FORM);
+            let mut t = pinned_tree(&g, rows, pins, with_knobs(sp.as_slice()));
+            (t.chip, t.compute) = (chip.into(), comp);
+            let d = &propose_picked_bf16(&t, t.outputs[0].0).unwrap()[3].kernel;
+            assert_eq!(fixed_src(&**d).1.contains("PBF16_MX8_TC 1"), tc);
+            assert_eq!((d.needs().mxfp8_tile, d.needs().group_bytes), (tc, smem));
+            assert_eq!(d.load(0).unwrap().trip.e4m3 == 0.0, tc);
+        }
     }
 }

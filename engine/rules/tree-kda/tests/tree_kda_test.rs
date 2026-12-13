@@ -72,19 +72,20 @@ fn det(n: usize, mut s: u64) -> Vec<f32> {
         .collect()
 }
 
-fn kins(m: usize, pos: Vec<u32>, pa: Vec<u32>, s: u64) -> [Tensor; 8] {
-    let mut dec = det(m * 64, s + 3);
+fn kins_w(m: usize, h: usize, d: usize, pos: Vec<u32>, pa: Vec<u32>, s: u64) -> [Tensor; 8] {
+    let mut dec = det(m * h * d, s + 3);
     dec.iter_mut().for_each(|x| *x = -x.abs() - 0.05);
-    let mut rt = det(m * 4, s + 4);
+    let mut rt = det(m * h, s + 4);
     rt.iter_mut()
         .for_each(|x| *x = (*x + 0.5).clamp(0.05, 0.95));
-    let a = |k| Tensor::f32(vec![m, 4, 16], det(m * 64, s + k));
-    let (b, c) = (
-        Tensor::f32(vec![m, 4, 16], dec),
-        Tensor::f32(vec![m, 4], rt),
-    );
-    let u = |d| Tensor::u32(vec![m], d);
+    let a = |k| Tensor::f32(vec![m, h, d], det(m * h * d, s + k));
+    let (b, c) = (Tensor::f32(vec![m, h, d], dec), Tensor::f32(vec![m, h], rt));
+    let u = |v| Tensor::u32(vec![m], v);
     [a(0), a(1), a(2), b, c, u(vec![0; m]), u(pos), u(pa)]
+}
+
+fn kins(m: usize, pos: Vec<u32>, pa: Vec<u32>, s: u64) -> [Tensor; 8] {
+    kins_w(m, 4, 16, pos, pa, s)
 }
 
 fn cins(d: Vec<f32>, pos: Vec<u32>, pa: Vec<u32>) -> [Tensor; 4] {
@@ -213,7 +214,7 @@ fn tree_kda_and_conv() {
     let pins = Pins::all(F32_FORM)
         .activations(BF16_FORM)
         .outputs(BF16_FORM);
-    let cdev = Device::guess(&cuda).pinned(pins).with_compute(Bf16);
+    let cdev = Device::guess(&cuda).pinned(pins.clone()).with_compute(Bf16);
     let (sz, sz2) = ([(S, 1), (R, 16), (PEEK, 1)], [(S, 65_536), (R, 1)]);
     for (g, d, want) in [
         (kda_g(96, 128, 128), &sz[..], "cuda_tree_kda_rows"),
@@ -223,5 +224,32 @@ fn tree_kda_and_conv() {
     ] {
         let p = tessera_lower::lower(&g, 0, d, &cdev).unwrap();
         assert_eq!(p.steps[0].kernel.name(), want);
+    }
+    if let Some(s) = runs().into_iter().find(|s| s.backend == Pick::Gpu(Cuda)) {
+        let gw = kda_g(2, 128, 128);
+        let cpa = vec![ROOT, 0, 1, 2, 3, 4, 5, 5, 0, 1, 2, 3, 4, 5, 13, 14];
+        for (pa, seed) in [(PA.to_vec(), 700), (cpa, 800)] {
+            let ins = kins_w(16, 2, 128, DP.to_vec(), pa, seed);
+            let rf = run_kept(&gw, &[], &mut Store::default(), 0, &ins).unwrap();
+            let vs: Vec<_> = ins.iter().map(Tensor::view).collect();
+            for (vt, cs, bf) in [(32, 2, false), (16, 3, false), (8, 5, false), (32, 2, true)] {
+                let mut dev = Device::guess(&s);
+                if bf {
+                    dev = dev.pinned(pins.clone()).with_compute(Bf16);
+                }
+                dev.knobs
+                    .parse(&format!("cuda_tree_kda:v_tile={vt}"))
+                    .unwrap();
+                dev.knobs
+                    .parse(&format!("cuda_tree_kda:cow_slots={cs}"))
+                    .unwrap();
+                let p = tessera_lower::lower(&gw, 0, &sz[..2], &dev).unwrap();
+                let mut r = open(p, &s).unwrap();
+                let out = r.run(&vs).unwrap();
+                let tol = if bf { 5e-2 } else { 1e-5 };
+                let (fa, fb) = (out[0].floats().unwrap(), rf[0].floats().unwrap());
+                assert!(fa.iter().zip(fb).all(|(x, y)| (x - y).abs() < tol));
+            }
+        }
     }
 }

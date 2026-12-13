@@ -138,6 +138,33 @@ fn mtp_names_resolve() {
     }
     check_missing_mtp();
     check_qwen4_mtp();
+    check_ling_mtp();
+}
+
+fn check_ling_mtp() {
+    use tessera_engine::{bailing, bailing_mtp};
+    let target = bailing::Config::small();
+    let layer = target.base.stack.layers;
+    let mc = bailing_mtp::config(&target);
+    for rot in [false, true] {
+        let g = match rot {
+            true => bailing_mtp::headless_stepper::<bailing::RotatedMoe>(&mc),
+            false => bailing_mtp::headless_stepper::<bailing::Moe>(&mc),
+        };
+        let r = tessera_bundle_moe::family::bailing::mtp_rules(layer, rot);
+        let slices = mock_slices(&g, &r, Stored::BF16);
+        assert_eq!(resolve(&g, &slices, &[&r]).unwrap().len(), g.weights.len());
+        for exp in [
+            "model.word_embeddings.weight",
+            "model.layers.4.eh_proj.weight",
+            "model.layers.4.final_layernorm.weight",
+            "model.layers.4.attention.g_proj.weight",
+            "model.layers.4.attention.dense.weight",
+            "model.layers.4.mlp.gate.expert_bias",
+        ] {
+            assert!(slices.iter().any(|s| s.name == exp), "{exp}");
+        }
+    }
 }
 
 fn check_qwen4_mtp() {
@@ -156,7 +183,12 @@ fn check_qwen4_mtp() {
         let slices = mock_slices(&g, &r, Stored::BF16);
         assert_eq!(resolve(&g, &slices, &[&r]).unwrap().len(), g.weights.len());
         if !rot {
-            let off = MockOffer(slices);
+            // One stacked tensor per expert set, like the release checkpoint.
+            let flat: Vec<_> = r
+                .iter()
+                .map(|(p, s)| (p.clone(), s.replace(".{}.", ".")))
+                .collect();
+            let off = MockOffer(mock_slices(&g, &flat, Stored::BF16));
             let pins = crate::mtp::qwen4_mtp_pins(&g, &off, &[&r]).unwrap();
             assert!(!pins.mixed.is_empty(), "MTP pins keep mixed widths");
             let f = |p: &[&str]| {
@@ -167,6 +199,7 @@ fn check_qwen4_mtp() {
                 (f(&["embed"]), f(&["moe", "router"]), f(&["fc_hidden"])),
                 ("bf16", "bf16", "mxfp8")
             );
+            assert_eq!((f(&["moe", "up"]), f(&["moe", "down"])), ("mxfp8", "mxfp8"));
             let fc = [PathSeg::Field("fc_hidden".into())];
             let fc_at = g.weights.iter().position(|w| w.path == fc).unwrap() as u32;
             let s = Streamed {

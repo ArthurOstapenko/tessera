@@ -1,5 +1,6 @@
-use crate::rtc_search::{Root, Search, expand, versions};
-use std::path::Path;
+#[cfg(not(windows))]
+use crate::rtc_search::{Root, Search};
+use crate::rtc_search::{expand, pair_windows, versions};
 use tessera_testkit::Scratch;
 
 #[test]
@@ -29,6 +30,7 @@ fn expands_arch_folders() {
     assert_eq!(dirs, ["lib64", "targets/a/lib", "targets/b/lib"]);
 }
 
+#[cfg(not(windows))]
 #[test]
 fn pairs_builtins() {
     let dir = Scratch::new("rtc-search-pair");
@@ -51,5 +53,21 @@ fn pairs_builtins() {
     let pair = search.pair(&dir).unwrap();
     assert!(pair.library.ends_with("libnvrtc.so.13"));
     assert!(pair.builtins.ends_with("libnvrtc-builtins.so.13.0"));
-    assert!(search.pair(Path::new("/none")).is_none());
+    assert!(search.pair(std::path::Path::new("/none")).is_none());
+}
+
+#[test]
+fn pairs_windows_builtins() {
+    let dir = Scratch::new("rtc-search-pair-windows");
+    for name in [
+        "nvrtc64_120_0.dll",
+        "nvrtc-builtins64_124.dll",
+        "nvrtc64_130_0.dll",
+        "nvrtc-builtins64_130.dll",
+    ] {
+        std::fs::write(dir.join(name), "").unwrap();
+    }
+    let pair = pair_windows(&dir, "nvrtc64_", "nvrtc-builtins64_").unwrap();
+    assert!(pair.library.ends_with("nvrtc64_130_0.dll"));
+    assert!(pair.builtins.ends_with("nvrtc-builtins64_130.dll"));
 }

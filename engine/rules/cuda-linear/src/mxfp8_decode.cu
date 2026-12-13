@@ -33,12 +33,14 @@ namespace {
 struct MxdStream {
     u64 pol;
     TESSERA_FN MxdStream() : pol(0ull) {
-#if MXD_EVICT
+#if MXD_EVICT == 1
         pol = lu_evict_pol();
 #endif
     }
     TESSERA_FN uint4 load4(const void* ptr) const {
-#if MXD_EVICT
+#if MXD_EVICT == 2
+        return lu_ld_cs4(ptr);
+#elif MXD_EVICT == 1
         return lu_ld_evict4(ptr, pol);
 #else
         return lu_ld_nc4(ptr);

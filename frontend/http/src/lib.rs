@@ -3,6 +3,8 @@
 mod base64;
 pub mod client;
 #[cfg(test)]
+mod client_test;
+#[cfg(test)]
 mod lib_test;
 mod peer;
 
@@ -91,13 +93,42 @@ impl Request {
     }
 }
 
+/// Server-sent event stream with an optional drop guard.
+pub struct Events {
+    rx: Receiver<String>,
+    _guard: Option<Box<dyn std::any::Any + Send>>,
+}
+
+impl Events {
+    /// Wraps `rx` with a stream drop guard.
+    pub fn guarded(rx: Receiver<String>, guard: impl std::any::Any + Send) -> Self {
+        Self {
+            rx,
+            _guard: Some(Box::new(guard)),
+        }
+    }
+}
+
+impl From<Receiver<String>> for Events {
+    fn from(rx: Receiver<String>) -> Self {
+        Self { rx, _guard: None }
+    }
+}
+
+impl std::ops::Deref for Events {
+    type Target = Receiver<String>;
+    fn deref(&self) -> &Self::Target {
+        &self.rx
+    }
+}
+
 pub enum Body {
     Full {
         content_type: &'static str,
         bytes: Vec<u8>,
     },
     /// One `data:` line per item, until the sender drops.
-    Events(Receiver<String>),
+    Events(Events),
     /// Raw binary chunks written with chunked transfer encoding.
     Stream {
         content_type: &'static str,
@@ -193,9 +224,25 @@ impl Drain {
         }
     }
 
-    /// No-op outside Unix.
-    #[cfg(not(unix))]
-    pub fn catch_stop() {}
+    /// Catches Ctrl-C, Ctrl-Break and console close. A second kills.
+    #[cfg(windows)]
+    pub fn catch_stop() {
+        unsafe extern "system" {
+            fn SetConsoleCtrlHandler(
+                handler: Option<extern "system" fn(u32) -> i32>,
+                add: i32,
+            ) -> i32;
+        }
+        extern "system" fn handler(kind: u32) -> i32 {
+            // CTRL_C_EVENT, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT.
+            if kind > 2 || STOP.swap(true, Ordering::AcqRel) {
+                return 0;
+            }
+            1
+        }
+        // SAFETY: `handler` is `extern "system"` and never freed.
+        unsafe { SetConsoleCtrlHandler(Some(handler), 1) };
+    }
 
     /// Whether a SIGTERM or SIGINT has arrived.
     pub fn stopped() -> bool {

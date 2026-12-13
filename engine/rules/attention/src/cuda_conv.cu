@@ -118,7 +118,16 @@ TESSERA_FN float4 cc_tap4(float4 h0, float4 h1, float4 h2, float4 cur, float4 w0
 TESSERA_FN float4 cc_round_bf16_4(float4 v) {
     return make_float4(prim::round_bf16(v.x), prim::round_bf16(v.y), prim::round_bf16(v.z), prim::round_bf16(v.w));
 }
-TESSERA_FN float cc_silu(float v) { return v / (1.0f + expf(-v)); }
+#if !defined(CC_FAST_MATH)
+#define CC_FAST_MATH 1
+#endif
+TESSERA_FN float cc_silu(float v) {
+#if CC_FAST_MATH
+    return v * __frcp_rn(1.0f + __expf(-v));
+#else
+    return v / (1.0f + expf(-v));
+#endif
+}
 TESSERA_FN float4 cc_silu4(float4 v) { return make_float4(cc_silu(v.x), cc_silu(v.y), cc_silu(v.z), cc_silu(v.w)); }
 TESSERA_FN float4 cc_add4(float4 a, float4 b) { return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w); }
 

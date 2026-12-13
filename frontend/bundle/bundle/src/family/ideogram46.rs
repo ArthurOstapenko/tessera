@@ -750,6 +750,7 @@ fn pick_repack(form: &str, layers: u64) -> Result<Picker> {
                 form: named("mxfp8_tile").ok_or("mxfp8_tile weight form unavailable")?,
                 align: [16, 256],
                 min_cols: 256,
+                sets: false,
             };
             return Ok(Picker {
                 tile: Some(tile),
@@ -775,6 +776,7 @@ fn pick_repack(form: &str, layers: u64) -> Result<Picker> {
         form: named("nvfp4_mma").ok_or("nvfp4_mma weight form unavailable")?,
         align: [16, 256],
         min_cols: 256,
+        sets: false,
     };
     // The first and last blocks keep MXFP8 unless `edge=0`.
     let (mut edge, mut kept): (u64, Vec<&'static str>) = (1, Vec::new());

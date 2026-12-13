@@ -2,54 +2,9 @@
 
 use super::Finish;
 use crate::Error;
-
-/// Input to a speaker diarization model.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DiarizeRequest {
-    pub pcm_16k: Vec<f32>,
-    pub duration: f64,
-    pub language: Option<String>,
-    pub prompt: Option<String>,
-    pub min_speakers: Option<usize>,
-    pub max_speakers: Option<usize>,
-    pub response_format: String,
-    pub temperature: f32,
-    pub timestamps: bool,
-}
-
-/// One timestamped word with optional speaker label.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct WordTimestamp {
-    pub word: String,
-    pub start: f64,
-    pub end: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub speaker: Option<String>,
-}
-
-/// One speaker turn with optional text and word times.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct SpeakerSegment {
-    pub speaker: String,
-    pub start: f64,
-    pub end: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub words: Option<Vec<WordTimestamp>>,
-}
-
-/// Result of diarizing an audio clip.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Diarization {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub language: Option<String>,
-    pub duration: f64,
-    pub speakers: Vec<String>,
-    pub segments: Vec<SpeakerSegment>,
-}
+pub use tessera_engine::codec::audio::{
+    Diarization, DiarizeRequest, SpeakerSegment, WordTimestamp,
+};
 
 /// Segments audio by speaker, with optional transcription.
 pub trait Diarize: Send + Sync {

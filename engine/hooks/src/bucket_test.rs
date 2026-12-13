@@ -29,4 +29,8 @@ fn row_bucket_verify_rows() {
     assert_eq!(row_bucket(97), 128);
     assert_eq!(row_bucket(250), 256);
     assert_eq!(row_bucket(257), 512);
+    assert_eq!(row_bucket(2049), 3072);
+    assert_eq!(row_bucket(3073), 4096);
+    assert_eq!(row_bucket(5391), 6144);
+    assert_eq!(row_bucket(6145), 8192);
 }

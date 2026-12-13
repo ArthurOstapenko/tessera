@@ -367,7 +367,9 @@
       "named": []
     },
     "compute": "exact",
-    "knobs": [],
+    "knobs": [
+      "cuda_fp8_g128_mma:min_rows=5"
+    ],
     "layout": "dense",
     "calls": [],
     "gain": {

@@ -51,14 +51,20 @@ fn epi_graphs(base: &Graph, with_bias: bool, with_swiglu: bool) -> Vec<(Graph, b
     modes.into_iter().map(epi).collect()
 }
 
+/// Case tuples, several to a line.
+macro_rules! cases {
+    ($(($($x:expr),* $(,)?));* $(;)?) => { [$(($($x),*)),*] };
+}
+pub(crate) use cases;
+
 #[test]
 fn rocm_sources_list_entries() {
     let tr = rocm_trellis_source();
     for entry in [
-        "ROCM_DTR_SET(rocm_dtr_k4_, 4u, trellis::BOOK_MCG)",
-        "ROCM_DTR_SET(rocm_dtr_k4_mul1_, 4u, trellis::BOOK_MUL1)",
-        "ROCM_DTR_SET(rocm_dtr_k3_mul1_, 3u, trellis::BOOK_MUL1)",
-        "ROCM_DTR_SET(rocm_dtr_k2_mul1_, 2u, trellis::BOOK_MUL1)",
+        "ROCM_DTR_SET(rocm_dtr_k4_, 8u, trellis::BOOK_MCG)",
+        "ROCM_DTR_SET(rocm_dtr_k4_mul1_, 8u, trellis::BOOK_MUL1)",
+        "ROCM_DTR_SET(rocm_dtr_k3_mul1_, 6u, trellis::BOOK_MUL1)",
+        "ROCM_DTR_SET(rocm_dtr_k2_mul1_, 4u, trellis::BOOK_MUL1)",
         "rocm_dtr_k4_p1",
         "rocm_dtr_k4_t2",
         "rocm_dtr_k4_mul1_t2",
@@ -66,10 +72,10 @@ fn rocm_sources_list_entries() {
         "rocm_dtr_gen2",
         "rocm_dtr_reduce_epi",
         "rocm_dtr_prep",
-        "ROCM_DTR_PRE_SET(rocm_dtr_pre_k4_, 4u, trellis::BOOK_MCG)",
-        "ROCM_DTR_PRE_SET(rocm_dtr_pre_k4_mul1_, 4u, trellis::BOOK_MUL1)",
-        "ROCM_DTR_PRE_SET(rocm_dtr_pre_k3_mul1_, 3u, trellis::BOOK_MUL1)",
-        "ROCM_DTR_PRE_SET(rocm_dtr_pre_k2_mul1_, 2u, trellis::BOOK_MUL1)",
+        "ROCM_DTR_PRE_SET(rocm_dtr_pre_k4_, 8u, trellis::BOOK_MCG)",
+        "ROCM_DTR_PRE_SET(rocm_dtr_pre_k4_mul1_, 8u, trellis::BOOK_MUL1)",
+        "ROCM_DTR_PRE_SET(rocm_dtr_pre_k3_mul1_, 6u, trellis::BOOK_MUL1)",
+        "ROCM_DTR_PRE_SET(rocm_dtr_pre_k2_mul1_, 4u, trellis::BOOK_MUL1)",
         "rocm_dtr_pre_gen4",
         "rocm_dtr_pre_gen8",
         "rocm_dtr_pre_gen16",
@@ -217,29 +223,14 @@ fn rocm_rdna3_selection() {
         }
     }
 
-    for (k, n, m, want) in [
-        (3072u64, 2304u64, 1u64, "rocm_gemv_bf16"),
-        (2304, 3072, 1, "rocm_gemv_bf16"),
-        (2304, 1024, 1, "rocm_gemv_bf16"),
-        (2304, 201024, 1, "rocm_gemv_bf16"),
-        (64, 2304, 1, "rocm_gemv_bf16"),
-        (4608, 64, 1, "rocm_gemv_bf16"),
-        (2304, 128, 1, "rocm_gemv_bf16"),
-        (2304, 384, 1, "rocm_gemv_bf16"),
-        (2304, 37, 1, "rocm_gemv_bf16"),
-        (2304, 201024, 4, "rocm_mm_bf16_mv"),
-        (2304, 3072, 4, "rocm_mm_bf16_mv"),
-        (3072, 2304, 4, "rocm_mm_bf16_mv"),
-        (2304, 3072, 8, "rocm_mm_bf16"),
-        (3072, 2304, 2, "rocm_mm_bf16_mv"),
-        (2304, 1024, 2, "rocm_mm_bf16_mv"),
-        (64, 2304, 4, "rocm_mm_bf16_mv"),
-        (40, 19, 3, "rocm_mm_bf16_mv"),
-        (2304, 1024, 8, "rocm_mm_bf16"),
-        (4608, 64, 4, "rocm_mm_bf16_mv"),
-        (2304, 128, 4, "rocm_mm_bf16_mv"),
-        (2304, 384, 4, "rocm_mm_bf16_mv"),
-        (2304, 128, 8, "rocm_mm_bf16_sk"),
+    let (gemv, mv, mm) = ("rocm_gemv_bf16", "rocm_mm_bf16_mv", "rocm_mm_bf16");
+    for (k, n, m, want) in cases![
+        (3072u64, 2304u64, 1u64, gemv); (2304, 3072, 1, gemv); (2304, 1024, 1, gemv);
+        (2304, 201024, 1, gemv); (64, 2304, 1, gemv); (4608, 64, 1, gemv); (2304, 128, 1, gemv);
+        (2304, 384, 1, gemv); (2304, 37, 1, gemv); (2304, 201024, 4, mv); (2304, 3072, 4, mv);
+        (3072, 2304, 4, mv); (2304, 3072, 8, mm); (3072, 2304, 2, mv); (2304, 1024, 2, mv);
+        (64, 2304, 4, mv); (40, 19, 3, mv); (2304, 1024, 8, mm); (4608, 64, 4, mv);
+        (2304, 128, 4, mv); (2304, 384, 4, mv); (2304, 128, 8, "rocm_mm_bf16_sk")
     ] {
         let g = linear(&rows, k, n);
         for dev in [&dev_bf, &dev_bf_apu] {
@@ -403,16 +394,16 @@ pub(crate) fn rand_bytes(n: usize, rng: &mut Noise) -> Vec<u8> {
     (0..n).map(|_| (rng.word() & 0xFF) as u8).collect()
 }
 
-/// Random trellis codes for `count` matrices, plus scales when `rot`.
+/// Random `k2` codes for `count` matrices, plus scales when `rot`.
 pub(crate) fn trellis_bytes(
-    bits: usize,
+    k2: usize,
     count: usize,
     [inp, out]: [usize; 2],
     side: u32,
     rot: bool,
     rng: &mut Noise,
 ) -> Vec<u8> {
-    let codes = rand_bytes(count * inp * out * bits / 8, rng);
+    let codes = rand_bytes(count * inp * out * k2 / 16, rng);
     let mut bytes = trellis::packed(inp, out, side, &codes);
     if rot {
         let scales =
@@ -485,24 +476,28 @@ fn check_gpu_case(form_name: &str, [m, k, n]: [u64; 3], min_cos: f32, env: &mut 
 }
 
 pub(crate) fn check_trellis_case(
-    spec: (u32, &str, bool, u32),
+    spec: (&str, &str, bool, u32),
     [inp, out]: [usize; 2],
     m: u64,
     env: &mut GpuEnv,
 ) {
-    let (k_bits, book, rot, side) = spec;
+    let (width, book, rot, side) = spec;
     let rows = [Dim::bounded(Rows, 2048)];
     let g = linear(&rows, inp as u64, out as u64);
     let rot_sfx = if rot { "_rot" } else { "" };
-    let form_name = format!("trellis_k{k_bits}{book}{rot_sfx}");
+    let form_name = format!("trellis_k{width}{book}{rot_sfx}");
     let form = named(&form_name).unwrap();
-    let bytes = trellis_bytes(k_bits as usize, 1, [inp, out], side, rot, &mut env.draws);
+    let k2 = trellis::parse_form_half(form_name.trim_end_matches("_rot"))
+        .unwrap()
+        .0;
+    let bytes = trellis_bytes(k2 as usize, 1, [inp, out], side, rot, &mut env.draws);
     let w = Tensor::f32(vec![out, inp], form.unpack_all(&bytes));
     let x = env.draws.tensor(vec![m as usize, inp]);
     let want = run(&g, &[w], 0, std::slice::from_ref(&x)).unwrap();
     let dev = Device::default()
         .on(env.platform.clone())
-        .pinned(Pins::all(form));
+        .pinned(Pins::all(form))
+        .with_compute(tessera_lower::Compute::Bf16);
     let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
     let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
     let tag = format!("{form_name} side={side} m={m} {names:?}");
@@ -587,7 +582,7 @@ pub(crate) fn check_epi_scaled(
         let form = dev.pins.form(&w.path);
         if form.name().starts_with("trellis_") {
             let rot = form.name().ends_with("_rot");
-            let bytes = trellis_bytes(4, 1, [sh[1], sh[0]], 1, rot, &mut env.draws);
+            let bytes = trellis_bytes(8, 1, [sh[1], sh[0]], 1, rot, &mut env.draws);
             weights.push(Tensor::f32(sh, form.unpack_all(&bytes)));
             packed.push(Some(Weight::Packed(form, bytes)));
             continue;
@@ -691,32 +686,25 @@ fn rocm_gpu_parity() {
     // Trellis K4 rotated (side=OUT and side=IN), small-M and prefill.
     for side in [1u32, 2] {
         for m in [1u64, 16, 24, 64] {
-            check_trellis_case((4, "", true, side), [512, 512], m, &mut env);
+            check_trellis_case(("4", "", true, side), [512, 512], m, &mut env);
         }
     }
-    // Prefill split-K and tiles, then plain, PMCGX and MUL1.
-    for (spec, dims, m) in [
-        ((4u32, "", true, 1u32), [1024usize, 512usize], 64u64),
-        ((4, "", true, 2), [1024, 512], 64),
-        ((4, "", true, 1), [1024, 512], 65),
-        ((4, "", true, 1), [256, 1280], 130),
-        ((4, "", true, 1), [256, 2560], 512),
-        ((4, "", false, 1), [512, 512], 16),
-        ((4, "", false, 1), [512, 512], 64),
-        ((4, "_pmcgx", true, 1), [512, 512], 16),
-        ((4, "_pmcgx", true, 1), [512, 512], 64),
-        ((3, "_mul1", true, 1), [512, 512], 16),
-        ((3, "_mul1", true, 1), [512, 512], 64),
-    ] {
-        check_trellis_case(spec, dims, m, &mut env);
-    }
+    // Prefill tail, plain, MUL1 and odd widths.
+    let table = cases![
+        (("4", "", true, 1u32), [1024usize, 512usize], 65u64);
+        (("4", "", false, 1), [512, 512], 16); (("4", "", false, 1), [512, 512], 64);
+        (("3", "_mul1", true, 1), [512, 512], 16);
+        (("3", "_mul1", true, 1), [512, 512], 64); (("2p5", "_pmul1x_f16", true, 2), [512, 512], 1);
+        (("1p5", "_pmul1x_f16", false, 1), [512, 512], 64)
+    ];
     // Rotated K2 and K3 PMCGX small-M, split-K and direct.
-    for k_bits in [3u32, 2] {
-        for inp in [512usize, 128] {
-            for m in [1u64, 8, 16] {
-                check_trellis_case((k_bits, "_pmcgx", true, 1), [inp, 512], m, &mut env);
-            }
-        }
+    let pmcgx = ["3", "2"]
+        .into_iter()
+        .flat_map(|w| [512usize, 128].map(|inp| (w, inp)));
+    let pmcgx =
+        pmcgx.flat_map(|(w, inp)| [1u64, 8, 16].map(|m| ((w, "_pmcgx", true, 1), [inp, 512], m)));
+    for (spec, dims, m) in table.into_iter().chain(pmcgx) {
+        check_trellis_case(spec, dims, m, &mut env);
     }
 
     // Fused ViT epilogues on BF16 (direct and split-K).

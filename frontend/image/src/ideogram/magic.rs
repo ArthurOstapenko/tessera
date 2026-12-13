@@ -19,10 +19,11 @@ use serde_json::{Map, Value};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tessera_bundle::family::qwen3_vl::CHAT_MIN_PIXELS;
+use tessera_engine::codec::{RgbImage, decode_image, smart_resize};
 use tessera_engine::progress::Progress;
+use tessera_engine::qwen35_codec::fit;
 use tessera_http::base64;
 use tessera_tasks::Error;
-use tessera_tasks::vision::{RgbImage, decode_image, smart_resize};
 use tessera_tokenize::hf::Hf;
 use thumb::thumbnail;
 
@@ -424,7 +425,7 @@ impl LocalContext {
     fn image_rows((w, h): (usize, usize)) -> Result<usize, Error> {
         let side = REFERENCE_MAX_SIDE_PX;
         let (w, h) = thumb::thumbnail_size(w, h, side).unwrap_or((w, h));
-        let (h, w) = smart_resize(h, w, CHAT_MIN_PIXELS, side * side)?;
+        let (h, w) = smart_resize(h, w, &fit(CHAT_MIN_PIXELS, side * side))?;
         let merged = (h / MERGED_PATCH) * (w / MERGED_PATCH);
         if merged > IMAGE_TOKENS {
             return Err(format!("image needs {merged} merged tokens, above {IMAGE_TOKENS}").into());

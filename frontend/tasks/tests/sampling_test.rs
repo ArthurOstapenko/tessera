@@ -16,11 +16,9 @@ fn default_sources() {
         mode.read(&checkpoint, cfg, |msg| panic!("unexpected warning: {msg}"))
     };
     assert_eq!(read(Auto, &over), Ok(empty));
-    assert!(
-        read(Model, &over)
-            .unwrap_err()
-            .contains("generation_config.json")
-    );
+    let missing = read(Model, &over).unwrap_err();
+    assert!(missing.contains("generation_config.json"));
+    let put = |text: &str| std::fs::write(&path, text).unwrap();
     let mut recipe = Overrides::default();
     recipe.set("generation_config.json", "top_p", json!(0.8));
     let filters = SamplingDefaults {
@@ -31,11 +29,7 @@ fn default_sources() {
     for mode in [Auto, Model] {
         assert_eq!(read(mode, &recipe), Ok(filters));
     }
-    std::fs::write(
-        &path,
-        r#"{"do_sample":true,"temperature":0.6,"top_p":1,"think_temperature":0.9,"top_k":-1}"#,
-    )
-    .unwrap();
+    put(r#"{"do_sample":true,"temperature":0.6,"top_p":1,"think_temperature":0.9,"top_k":-1}"#);
     let want = SamplingDefaults {
         temperature: Some(0.6),
         think_temperature: Some(0.9),
@@ -44,20 +38,14 @@ fn default_sources() {
     };
     assert_eq!(Auto.read(&dir, &recipe, |_| unreachable!()), Ok(want));
     assert_eq!(read(Greedy, &over), Ok(empty));
-    std::fs::write(
-        &path,
-        r#"{"do_sample":false,"temperature":0.6,"think_temperature":0.9,"top_k":-1}"#,
-    )
-    .unwrap();
+    put(r#"{"do_sample":false,"temperature":0.6,"think_temperature":0.9,"top_k":-1}"#);
     assert_eq!(read(Model, &recipe), Ok(want));
-    assert_eq!(
-        read(Auto, &recipe),
-        Ok(SamplingDefaults {
-            temperature: Some(0.0),
-            think_temperature: None,
-            ..want
-        })
-    );
+    let greedy = SamplingDefaults {
+        temperature: Some(0.0),
+        think_temperature: None,
+        ..want
+    };
+    assert_eq!(read(Auto, &recipe), Ok(greedy));
     for (text, auto) in [
         (
             r#"{"eos_token_id":[1,2],"presence_penalty":1.0,"thinking_presence_penalty":1.0}"#,
@@ -72,7 +60,7 @@ fn default_sources() {
         ),
         (r#"{"top_p":0.8}"#, filters),
     ] {
-        std::fs::write(&path, text).unwrap();
+        put(text);
         assert_eq!(read(Auto, &over), Ok(auto));
         assert_eq!(read(Model, &over).unwrap().temperature, Some(1.0));
     }
@@ -99,15 +87,9 @@ fn invalid_defaults() {
             .unwrap();
         assert_eq!(values, SamplingDefaults::default());
         assert!(warning.contains(file.to_str().unwrap()) && warning.contains("greedy"));
-        assert!(
-            SamplingSource::Model
-                .read(&dir, &cfg, |_| unreachable!())
-                .unwrap_err()
-                .contains("generation_config.json")
-        );
-        assert_eq!(
-            SamplingSource::Greedy.read(&dir, &cfg, |_| unreachable!()),
-            Ok(values)
-        );
+        let model = SamplingSource::Model.read(&dir, &cfg, |_| unreachable!());
+        assert!(model.unwrap_err().contains("generation_config.json"));
+        let greedy = SamplingSource::Greedy.read(&dir, &cfg, |_| unreachable!());
+        assert_eq!(greedy, Ok(values));
     }
 }

@@ -18,22 +18,48 @@ const SOURCE: &str = concat!(
 );
 /// Rows of one tile, as `TM_TX_ROWS` in the kernel.
 pub(crate) const ROWS: usize = 64;
-const THREADS: usize = 128;
+const THREADS: usize = 256;
 /// Group memory for dense tensor-op prefill (weights/output union only).
 pub(crate) const DENSE_SMEM: usize = 128 * 72 * 2;
 /// Group memory: shared weights/output union plus row ids.
 const SMEM: usize = DENSE_SMEM + ROWS * 4;
 
 pub(crate) const TX_THREADS: usize = THREADS;
+/// Tensor-op entries for books 0 to 4.
+const TX_ENTRIES: [&str; 5] = book_row!("picktx");
 
-pub(crate) fn dense_source(book: u32) -> Source {
-    source(match book {
-        0 => "tm_densetx_mcg",
-        1 => "tm_densetx_mul1",
-        3 => "tm_densetx_pmul1xf16",
-        4 => "tm_densetx_pmul1x",
-        _ => "tm_densetx_pmcgx",
-    })
+pub(crate) fn dense_tx_bm(
+    m: usize,
+    n: usize,
+    min_rows: usize,
+    bm32_max: usize,
+    goal: usize,
+) -> usize {
+    if m < min_rows {
+        return 0;
+    }
+    let nb = n / BLOCK;
+    if m <= 16 || (m <= ROWS && nb * m.div_ceil(32) < goal) {
+        16
+    } else if m <= bm32_max || (m <= ROWS && nb * m.div_ceil(ROWS) < goal) {
+        32
+    } else {
+        ROWS
+    }
+}
+
+pub(crate) fn dense_source(book: u32, bm: usize) -> Source {
+    const SET: [[&str; 6]; 3] = [
+        names!(["tm_densetx16_"] "mcg" "mul1" "pmcgx" "pmul1xf16" "pmul1x" "mul1f16"),
+        names!(["tm_densetx32_"] "mcg" "mul1" "pmcgx" "pmul1xf16" "pmul1x" "mul1f16"),
+        names!(["tm_densetx_"] "mcg" "mul1" "pmcgx" "pmul1xf16" "pmul1x" "mul1f16"),
+    ];
+    let row = match bm {
+        16 => 0,
+        32 => 1,
+        _ => 2,
+    };
+    source(SET[row][(book as usize).min(5)])
 }
 
 fn source(entry: &'static str) -> Source {
@@ -96,11 +122,7 @@ fn turn_launches(t: &PickTurn, step: &Step) -> Vec<Launch> {
     for c in [t.rows, t.k, t.count, t.repeat, t.bm] {
         args.push(Arg::count(c));
     }
-    let shape = Shape::Grid {
-        across: t.k / BLOCK,
-        down: tiles,
-        threads: TURN_THREADS,
-    };
+    let shape = Shape::grid((t.k / BLOCK, tiles), TURN_THREADS);
     vec![Launch { args, shape }]
 }
 
@@ -141,13 +163,7 @@ pub(crate) fn pick_turn_draft(site: Coded, reads: &[Read], bm: usize) -> Draft {
     emits = crate::f32_only,
     needs = tx_needs(),
     order = Order::PerConfig,
-    source = source(match self.book {
-        0 => "tm_picktx_mcg_t",
-        1 => "tm_picktx_mul1_t",
-        3 => "tm_picktx_pmul1xf16_t",
-        4 => "tm_picktx_pmul1x_t",
-        _ => "tm_picktx_pmcgx_t",
-    }),
+    source = source(TX_ENTRIES[self.book as usize]),
     launches = tx_launches,
     load = tx_load,
 )]
@@ -218,11 +234,7 @@ fn tx_launches(p: &PickedTrellisTx, step: &Step) -> Vec<Launch> {
     let tiles = max_pick_tiles(p.site.rows, p.site.count, ROWS);
     let mut args = p.site.args(step, p.bits, p.book);
     args.push(step.read(p.turned_at));
-    let shape = Shape::Grid {
-        across: p.site.n / BLOCK,
-        down: tiles,
-        threads: THREADS,
-    };
+    let shape = Shape::grid((p.site.n / BLOCK, tiles), THREADS);
     vec![Launch { args, shape }]
 }
 

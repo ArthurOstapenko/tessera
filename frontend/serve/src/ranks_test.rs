@@ -1,12 +1,12 @@
 use crate::ranks::{Links, Ranks};
 use std::net::TcpListener;
 use tessera_engine::decoder::stepper;
+use tessera_engine::form::BF16_FORM;
 use tessera_engine::shared::Swiglu;
 use tessera_engine::testing::{float_weights, host_settings, row};
-use tessera_engine::{Asks, Engine, Norm, Recipe, Settings};
+use tessera_engine::{Asks, DType, Engine, Norm, Pins, Place, Recipe, Settings, Tag};
 use tessera_models::decoder;
 use tessera_testkit::{tcp_bind, tcp_pair};
-
 /// A faux-weight engine as one of `ranks`.
 fn engine(ranks: &Ranks, asks: Option<Asks>) -> Engine {
     let settings = Settings {
@@ -18,7 +18,6 @@ fn engine(ranks: &Ranks, asks: Option<Asks>) -> Engine {
         .unwrap();
     opened(ranks, links, &settings).unwrap()
 }
-
 /// Opens and loads the faux engine, then syncs ranks.
 fn opened(ranks: &Ranks, links: Option<Links>, settings: &Settings) -> Result<Engine, String> {
     let g = stepper::<Norm, Swiglu>(&decoder::Config::qwen3_small());
@@ -29,7 +28,6 @@ fn opened(ranks: &Ranks, links: Option<Links>, settings: &Settings) -> Result<En
     engine.ready().map_err(|e| e.to_string())?;
     Ok(engine)
 }
-
 /// Rank 0 and rank 1 of two, on loopback listeners.
 pub(crate) fn pair() -> [Ranks; 2] {
     let [mine, theirs] = [(); 2].map(|()| tcp_bind().unwrap());
@@ -44,7 +42,6 @@ pub(crate) fn pair() -> [Ranks; 2] {
     };
     [at(0, mine), at(1, theirs)]
 }
-
 #[test]
 fn ranks_match() {
     tcp_pair().unwrap();
@@ -68,32 +65,22 @@ fn ranks_match() {
     assert!(ranks.profiles.iter().all(Option::is_some));
     lead.dismiss().unwrap();
     follower.join().unwrap();
-
     let mut bad = Ranks::default();
     assert!(bad.flag("--peers", "nowhere").is_none());
     assert!(bad.flag("--rank", "1").is_some() && bad.follows());
     assert!(bad.flag("--sums", "auto").is_some());
     assert!(bad.flag("--moe", "ep+24").is_some() && bad.flag("--moe", "ep+0").is_none());
     // Place::settle matches narrow activations and keeps explicit wire pins.
-    let mut bf16_place = tessera_engine::Place::mesh(2, Vec::new(), false).with_link(
-        2e-6,
-        2.5e10,
-        tessera_engine::Tag::Measured,
-    );
-    assert_eq!(
-        bf16_place.cluster.links[0].tag,
-        tessera_engine::Tag::Measured
-    );
+    let mut bf16_place = Place::mesh(2, Vec::new(), false).with_link(2e-6, 2.5e10, Tag::Measured);
+    assert_eq!(bf16_place.cluster.links[0].tag, Tag::Measured);
     assert_eq!(bf16_place.cluster.links[0].rate, 2.5e10);
-    let bf16_pins = tessera_engine::Pins::default().activations(tessera_engine::form::BF16_FORM);
+    let bf16_pins = Pins::default().activations(BF16_FORM);
     bf16_place.settle(None, &bf16_pins);
-    assert_eq!(bf16_place.wire, Some(tessera_engine::DType::Bf16));
-    let mut pinned = tessera_engine::Place::mesh(2, Vec::new(), false)
-        .with_wire(Some(tessera_engine::DType::F32));
+    assert_eq!(bf16_place.wire, Some(DType::Bf16));
+    let mut pinned = Place::mesh(2, Vec::new(), false).with_wire(Some(DType::F32));
     pinned.settle(None, &bf16_pins);
-    assert_eq!(pinned.wire, Some(tessera_engine::DType::F32));
+    assert_eq!(pinned.wire, Some(DType::F32));
 }
-
 #[test]
 fn sizes_ranks_offline() {
     let guard = tessera_engine::sizer::sizing();
@@ -111,7 +98,6 @@ fn sizes_ranks_offline() {
     let _engine = ranks.open(links, g, 16, at).unwrap();
     assert!(guard.sized().weights > 0);
 }
-
 #[test]
 fn ranks_reload_together() {
     let [lead, other] = pair();
@@ -142,4 +128,45 @@ fn ranks_reload_together() {
     assert_eq!(eng.step(&rows).unwrap(), alone.step(&rows).unwrap());
     eng.dismiss().unwrap();
     assert_eq!(follower.join().unwrap().as_deref(), Some(&b"{}"[..]));
+}
+#[test]
+fn mentat_flags() {
+    use crate::start::Options;
+    use tessera_frontend_settings::MentatEnv;
+    let mut o = Options::default();
+    assert!(o.flag("--mentat", "localhost:6379".into()).is_some());
+    assert!(o.ranks.alone() && o.ranks.count() == 1);
+    assert!(o.flag("--ranks", "0".into()).is_none() && o.flag("--peer-port", "0".into()).is_none());
+    assert!(
+        o.flag("--mentat-shape", "star".into()).is_none()
+            && o.flag("--mentat-shape", "ring".into()).is_some()
+    );
+    assert!(o.ranks.validate_mentat().is_err());
+    for (k, v) in [
+        ("--group", "g"),
+        ("--ranks", "4"),
+        ("--head", "10.0.0.1"),
+        ("--peer-port", "29501"),
+        ("--join-timeout", "0"),
+    ] {
+        assert!(o.flag(k, v.into()).is_some(), "{k}");
+    }
+    assert!(!o.ranks.alone() && o.ranks.count() == 4 && o.ranks.validate_mentat().is_ok());
+    assert!(o.flag("--rank", "0".into()).is_some() && o.ranks.validate_mentat().is_err());
+    let mut env_r = Ranks::default();
+    let bad = MentatEnv {
+        shape: Some("bad".into()),
+        ..Default::default()
+    };
+    assert!(env_r.apply_mentat(&bad).is_err());
+    let good = MentatEnv {
+        addr: Some("127.0.0.1".into()),
+        group: Some("eg".into()),
+        head: Some("10.0.0.1".into()),
+        ranks: Some(2),
+        shape: Some("mesh".into()),
+        port: Some(29502),
+        timeout: Some(30),
+    };
+    assert!(env_r.apply_mentat(&good).is_ok() && !env_r.alone() && env_r.count() == 2);
 }

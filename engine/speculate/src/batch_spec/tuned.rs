@@ -2,7 +2,8 @@
 
 use super::admit::Headroom;
 use super::mode::Lone;
-use super::{BatchCore, BatchMtp, DEFAULT_SLICES, RoundHost};
+use super::{BatchCore, BatchMtp, DEFAULT_SLICES};
+use crate::batch_dual::round::{Round, SlotDraft};
 use crate::suffix::SuffixCfg;
 use tessera_engine_comm::{Reader, Writer};
 use tessera_models::dflash_beam::{
@@ -24,6 +25,8 @@ tessera_registry::knob_table! {
     suffix_bypass = SuffixCfg::DEFAULT_BYPASS, knob 0..=64;
     prefill_slices = DEFAULT_SLICES, knob 1..=64;
     gumbel_coupled = 0, knob 0..=1;
+    // Gumbel draft temp cap in millitemps (0 = off).
+    draft_temp_cap = 0, knob 0..=10_000;
     dflash_overlap = 1, knob 0..=1;
     ttt_lr = 0, knob 0..=10_000;
     ttt_every = TTT_EVERY, knob 1..=256;
@@ -32,30 +35,114 @@ tessera_registry::knob_table! {
     beam_chain_conf = BEAM_CHAIN_CONF, knob 0..=100;
     beam_fork_gap = BEAM_FORK_GAP, knob 0..=1000;
     pack_prefill = 1, knob 0..=1;
+    tree_budget = 0, knob 0..=64;
+    tree_width = 4, knob 1..=16;
+    // 0 = auto, 1 = off, 2 = fixed, 3 = adaptive.
+    draft_mode = 0, knob 0..=3;
+    max_k = 0, knob 0..=15;
+    lp_scale = 1000, knob 250..=4000;
+    cal_prior = 4000, knob 100..=64_000;
+    cal_pos_decay = 900, knob 500..=1000;
+    skip_min = 4, knob 1..=64;
+    skip_max = 16, knob 1..=256;
+    zero_streak = 5, knob 1..=64;
+    dual_dwell = 8, knob 1..=256;
+    dual_margin = 80, knob 0..=1000;
+}
+
+/// Speculation knobs safe to swap without relowering or reopen.
+pub(crate) const LIVE_SPEC: &[&str] = &[
+    "headroom_rows",
+    "solo_least",
+    "tail_answers",
+    "depth_probe",
+    "suffix_min",
+    "suffix_max",
+    "suffix_bypass",
+    "prefill_slices",
+    "gumbel_coupled",
+    "draft_temp_cap",
+    "pack_prefill",
+    "draft_mode",
+    "max_k",
+    "lp_scale",
+    "cal_prior",
+    "cal_pos_decay",
+    "skip_min",
+    "skip_max",
+    "zero_streak",
+];
+
+/// Whether `spec:<name>` applies live without relowering.
+pub fn is_live_spec(name: &str) -> bool {
+    LIVE_SPEC.contains(&name)
 }
 
 /// Reads `kernel:name` from the recipe of the target.
 pub(crate) type Knob<'k> = &'k dyn Fn(&str, &str) -> Option<usize>;
 
+/// Converts `spec:draft_temp_cap` millitemps (`0` = disabled, `500` = `0.5`) to `Option<f32>`.
+pub(crate) fn draft_temp_cap_of(milli: usize) -> Option<f32> {
+    (milli > 0).then_some(milli as f32 / 1000.0)
+}
+
+struct Tuned {
+    chunk: Option<usize>,
+    slices: usize,
+    pack: bool,
+    pool: [usize; 2],
+    headroom: usize,
+    suffix: SuffixCfg,
+    gumbel: bool,
+    draft_temp_cap_milli: usize,
+    draft_off: bool,
+}
+
+impl Tuned {
+    fn read(knob: Knob) -> Self {
+        let percent = |name| knob("kv", name).unwrap_or(200);
+        Self {
+            chunk: knob("batch", "rows").map(|r| r.max(1)),
+            slices: knob("spec", "prefill_slices")
+                .unwrap_or(DEFAULT_SLICES)
+                .clamp(1, 64),
+            pack: knob("spec", "pack_prefill").unwrap_or(1) > 0,
+            pool: [percent("grow_percent"), percent("keep_percent")],
+            headroom: knob("spec", "headroom_rows").unwrap_or(Headroom::DEFAULT_ROWS),
+            suffix: SuffixCfg::from_knob(knob),
+            gumbel: knob("spec", "gumbel_coupled").unwrap_or(0) != 0,
+            draft_temp_cap_milli: knob("spec", "draft_temp_cap").unwrap_or(0),
+            draft_off: knob("spec", "draft_mode").unwrap_or(0) == 1,
+        }
+    }
+}
+
 impl BatchCore<'_> {
     /// Takes the prefill chunk, KV pool and admit knobs.
     pub(crate) fn tune(&mut self, knob: Knob) {
-        if let Some(rows) = knob("batch", "rows") {
+        self.apply_tuned(Tuned::read(knob));
+    }
+
+    /// Swaps live knobs on `target` and refreshes runtime policy.
+    pub(crate) fn apply_knobs(&mut self, knobs: &tessera_lower::Knobs, chunk: Option<usize>) {
+        self.target.set_knobs(knobs);
+        let tuned = Tuned::read(&|k, n| self.target.knob(k, n));
+        self.apply_tuned(tuned);
+        if let Some(rows) = chunk {
             self.prefill_chunk = rows.max(1);
         }
-        if let Some(slices) = knob("spec", "prefill_slices") {
-            self.prefill_slices = slices.clamp(1, 64);
+    }
+
+    fn apply_tuned(&mut self, t: Tuned) {
+        if let Some(rows) = t.chunk {
+            self.prefill_chunk = rows;
         }
-        if let Some(pack) = knob("spec", "pack_prefill") {
-            self.pack = pack > 0;
-        }
-        let percent = |name| knob("kv", name).unwrap_or(200);
-        self.pool = [percent("grow_percent"), percent("keep_percent")];
-        if let Some(rows) = knob("spec", "headroom_rows") {
-            self.admit = Box::new(Headroom { rows });
-        }
-        self.suffix = SuffixCfg::from_knob(knob);
-        self.gumbel_coupled = knob("spec", "gumbel_coupled").unwrap_or(0) != 0;
+        (self.prefill_slices, self.pack, self.pool) = (t.slices, t.pack, t.pool);
+        self.admit = Box::new(Headroom { rows: t.headroom });
+        self.suffix = t.suffix;
+        self.gumbel_coupled = t.gumbel;
+        self.draft_temp_cap_milli = t.draft_temp_cap_milli;
+        self.draft_off = t.draft_off;
     }
 
     /// `pages` grown by `kv:grow_percent`, doubled by default.
@@ -77,10 +164,13 @@ impl BatchMtp<'_> {
     /// Takes runtime knobs. `--max-batch-rows` goes after.
     pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
         self.core.tune(&knob);
-        self.coalesce_cuts.tune(&knob);
-        self.mode = lone(&knob);
+        if self.draft.dual.is_none() {
+            self.cfg.tune_spec_len(&knob);
+        }
+        self.draft.coalesce_cuts.tune(&knob);
+        self.draft.mode = lone(&knob);
         let probe = knob("spec", "depth_probe").unwrap_or(LoadDepth::DEFAULT_PROBE);
-        if let Some(load) = &mut self.load {
+        if let Some(load) = &mut self.draft.load {
             load.set_probe(probe);
         }
         self
@@ -97,14 +187,18 @@ pub(crate) struct Policy {
     pub probe: usize,
     pub suffix: SuffixCfg,
     pub gumbel: bool,
+    /// Optional proposal temperature cap in millitemps (`0` = disabled).
+    pub draft_temp_cap_milli: usize,
+    /// True when `spec:draft_mode = 1` bypasses model drafting.
+    pub draft_off: bool,
 }
 
 impl Policy {
     /// The knobs `host` runs with on this rank.
-    pub(crate) fn of<'a>(host: &mut impl RoundHost<'a>) -> Self {
-        let lone = host.lone().map_or_else(Lone::default, |l| *l);
-        let probe = host.load().map_or(0, |l| l.probe());
-        let core = host.core();
+    pub(crate) fn of<'a, D: SlotDraft<'a>>(r: &mut Round<'a, D>) -> Self {
+        let lone = r.draft.lone().map_or_else(Lone::default, |l| *l);
+        let probe = r.draft.load().map_or(0, |l| l.probe());
+        let core = &r.core;
         Self {
             chunk: core.prefill_chunk,
             pool: core.pool,
@@ -112,22 +206,26 @@ impl Policy {
             probe,
             suffix: core.suffix,
             gumbel: core.gumbel_coupled,
+            draft_temp_cap_milli: core.draft_temp_cap_milli,
+            draft_off: core.draft_off,
         }
     }
 
     /// Runs `host` with these knobs.
-    pub(crate) fn set<'a>(self, host: &mut impl RoundHost<'a>) {
-        if let Some(lone) = host.lone() {
+    pub(crate) fn set<'a, D: SlotDraft<'a>>(self, r: &mut Round<'a, D>) {
+        if let Some(lone) = r.draft.lone() {
             *lone = self.lone;
         }
-        if let Some(load) = host.load() {
+        if let Some(load) = r.draft.load() {
             load.set_probe(self.probe);
         }
-        let core = host.core();
+        let core = &mut r.core;
         core.prefill_chunk = self.chunk;
         core.pool = self.pool;
         core.suffix = self.suffix;
         core.gumbel_coupled = self.gumbel;
+        core.draft_temp_cap_milli = self.draft_temp_cap_milli;
+        core.draft_off = self.draft_off;
     }
 
     pub(crate) fn encode(&self, w: &mut Writer) {
@@ -140,11 +238,23 @@ impl Policy {
             self.lone.near,
             self.probe,
         ];
-        self.suffix.encode_batch(w, head, self.gumbel);
+        self.suffix.encode_batch(
+            w,
+            head,
+            self.gumbel,
+            self.draft_temp_cap_milli,
+            self.draft_off,
+        );
     }
 
     pub(crate) fn decode(r: &mut Reader) -> Option<Self> {
-        let ([chunk, grow, keep, least, near, probe], suffix, gumbel) = SuffixCfg::decode_batch(r)?;
+        let (
+            [chunk, grow, keep, least, near, probe],
+            suffix,
+            gumbel,
+            draft_temp_cap_milli,
+            draft_off,
+        ) = SuffixCfg::decode_batch(r)?;
         Some(Self {
             chunk,
             pool: [grow, keep],
@@ -152,6 +262,8 @@ impl Policy {
             probe,
             suffix,
             gumbel,
+            draft_temp_cap_milli,
+            draft_off,
         })
     }
 }

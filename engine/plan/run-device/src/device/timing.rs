@@ -1,6 +1,6 @@
 //! Step timing, deferred graph/buffer retirement, and staged reloads.
 
-use super::{Runner, device_buf};
+use super::{Runner, device_buf, fire_shape};
 use crate::cache::Lru;
 use crate::marks;
 use crate::tap_stage::is_alloc_oom;
@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 use std::time::Instant;
+use tessera_codegen::Dialect;
 use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Step;
@@ -513,6 +514,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         mut sums: Option<&mut (dyn Sum + 'static)>,
         profiled: bool,
     ) -> Result<D::Graph, Capture> {
+        if cross && let Some(grid) = sums.as_deref_mut() {
+            let need = super::fuse_ar::rs_scratch_bytes(&self.base.plan, steps.clone());
+            if need > 0 {
+                grid.prep_rs_scratch(need).map_err(Capture::Err)?;
+            }
+        }
         let mut freed = false;
         loop {
             let captured = self.ctx.capture_l2(l2, || {
@@ -671,5 +678,47 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         ran?;
         Ok(Some(marks::merge(taken.into_iter().map(|(_, m)| m))))
+    }
+
+    /// Times `TS_MARK()` gaps for `step` on CUDA devices.
+    pub(super) fn marks_impl(&mut self, step: usize) -> Result<Option<Marks>, Error> {
+        self.check_ready()?;
+        if Dialect::of(D::BACKEND) != Dialect::Cuda {
+            return Ok(None);
+        }
+        if self.resident[step] {
+            return self.resident_marks(step);
+        }
+        let (entry, text, over) = self.step_source(step);
+        let flags = over
+            .as_ref()
+            .map_or_else(Vec::new, overrides::LaunchOverride::flags);
+        let launches = self.base.launches(step)?;
+        let args: Result<Vec<_>, _> = launches.iter().map(|l| self.bound(&l.args)).collect();
+        let mut args = args?;
+        let ctx = self.ctx;
+        let mut found = Marks::default();
+        let shared = self.base.plan.steps[step].kernel.needs().dynamic_shared as u32;
+        let mut ran = false;
+        for (launch, a) in launches.iter().zip(&mut args) {
+            let (shape, sh) = overrides::apply_launch(launch.shape, shared, over.as_ref());
+            let one = marks::step_marks(
+                ctx,
+                &mut self.marked,
+                &mut self.ledger,
+                (&entry, &text, &flags),
+                |k| {
+                    ctx.programmatic(false);
+                    fire_shape(ctx, k, shape, sh, a)
+                },
+            )?;
+            let Some(one) = one else {
+                return Ok(None);
+            };
+            ran = true;
+            found.lost += one.lost;
+            found.regions.extend(one.regions);
+        }
+        Ok(ran.then_some(found).or_else(|| Some(Marks::default())))
     }
 }

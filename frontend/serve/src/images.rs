@@ -91,6 +91,22 @@ pub(crate) fn edits(slot: &Slot, request: &crate::http::Request) -> Response {
     tessera_image::http::edits(paint.as_ref(), request, &served(m))
 }
 
+crate::endpoint!("POST", "/v1/detect", "tessera:detect_requests_total", "Requests to /v1/detect." => |ctx| detect(ctx.slot, ctx.request));
+
+fn detect(slot: &Slot, req: &crate::http::Request) -> Response {
+    crate::with_model(slot, |m| {
+        let out = tessera_tasks::detect::handle_detect(
+            m,
+            req.header("content-type"),
+            &req.query,
+            &req.body,
+        )
+        .map_err(|e| refuse(e.status, e.message, e.field))?;
+        Ok(crate::full("application/json", out))
+    })
+    .unwrap_or_else(Into::into)
+}
+
 pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
     if let Some(m) = slot.get()
         && let Some(paint) = m.image.as_ref().filter(|p| p.supports_rect())

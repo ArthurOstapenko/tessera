@@ -261,7 +261,12 @@ fn cuda_conv_parity() {
             let weights = static_w.as_slice();
             let want = run_kept(&g, weights, &mut store, 0, &inputs).unwrap();
             let plan = lower(&g, 0, &sizes(at.len()), &dev).unwrap();
-            let want_name = match (at.len() >= 65, w_bf16) {
+            let span_rows = if dev.platform.arch == "sm_121" {
+                28
+            } else {
+                65
+            };
+            let want_name = match (at.len() >= span_rows, w_bf16) {
                 (true, true) => "conv_span_cuda_bf16",
                 (true, false) => "conv_span_cuda",
                 (false, true) => "conv_rows_cuda_bf16",
@@ -289,15 +294,17 @@ fn cuda_conv_commit_sentinel() {
     let g = graph_with(64, 4, 1, false, 0, false);
     for (rows, want_name, peek_launches) in [
         (32u64, "conv_rows_cuda", 1usize),
-        (128, "conv_span_cuda", 2),
+        (128, "conv_span_cuda", 1),
     ] {
         let peek_sizes = [(Seqs, 4), (Rows, rows), (PEEK, 1)];
         let plan = lower(&g, 0, &peek_sizes, &dev).unwrap();
+        assert_eq!(plan.promotes, 0);
         let peek_step = plan
             .steps
             .iter()
             .find(|s| s.kernel.name() == want_name)
             .expect("peek cuda conv");
+        assert!(peek_step.kernel.no_spare());
         assert_eq!(peek_step.kernel.launches(peek_step).len(), peek_launches);
         let cmt_steps = &plan.steps[plan.commit()];
         let cmt_step = cmt_steps

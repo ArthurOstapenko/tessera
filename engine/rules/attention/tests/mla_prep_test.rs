@@ -45,10 +45,11 @@ fn kv_scatter_matches() {
         kept::named("paged").unwrap(),
         &kept::PAGED16,
     ];
-    let launches: [&[(u32, u32, u32)]; 3] = [
+    let launches: [&[(u32, u32, u32)]; 4] = [
         &[(0, 0, 1)],
         &[(0, 1, 8), (1, 0, 5), (2, 0, 7)],
         &[(0, 9, 1), (1, 5, 1), (3, 0, 3)],
+        &[(0, 10, 4)],
     ];
     let cases = [
         (32u64, 16u64, Some(Adjacent), F32_FORM, 1e-4f32, false),
@@ -92,7 +93,13 @@ fn kv_scatter_matches() {
                 let (mut store, mut runner) = (Store::default(), None);
                 for spec in launches {
                     let width = (lat + rope) as usize;
-                    let (inputs, sizes) = kept_feeds(spec, &[&[2, width], &[width]], &mut draws);
+                    let (mut inputs, sizes) =
+                        kept_feeds(spec, &[&[2, width], &[width]], &mut draws);
+                    if spec == launches[3] {
+                        // Filler rows repeat the last row with other values.
+                        let last = inputs.len() - 1;
+                        inputs[last] = Tensor::u32(vec![4], vec![10, 11, 11, 11]);
+                    }
                     let want =
                         run_kept(&g, std::slice::from_ref(&w), &mut store, 0, &inputs).unwrap();
                     let mut device = Device::guess(&settings).pinned(pins.clone());

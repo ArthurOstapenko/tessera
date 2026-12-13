@@ -1,10 +1,12 @@
 //! Fused CUDA decode 2-projection ReLU^2 rotated trellis MoE.
 
-use tessera_cuda_linear::relu2::{group_draft, is_k2_form, match_relu2_chain, max_tiles, meta_len};
-use tessera_cuda_rocm_trellis::dtr_needs;
+use crate::relu2::{group_draft, match_relu2_chain, whole_experts};
+use tessera_cuda_rocm_trellis::{dtr_needs, prefill_min_rows};
 use tessera_device::{cuda_rule, f32_only};
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS, x_accepts};
+use tessera_linear::trellis_form::{is_k2_form, max_tiles, meta_len};
+use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Tree, form::Load as Stored,
 };
@@ -44,6 +46,7 @@ tessera_device::device_module!(
 tessera_registry::knob_table! {
     kernel "picked_trellis_relu2_decode" as DecodeRelu2Tune;
     max_rows = 72, knob 1..=256;
+    k2_max_rows_per_expert = 0, knob 0..=64;
     group_min_rows = 2, knob 2..=257;
     dual_ob_min_rows = 48, knob 1..=257;
     up_split_k = 0, knob 0..=8;
@@ -54,6 +57,26 @@ tessera_registry::knob_table! {
     k3_min_blocks, knob 1..=4, unset;
     gen_min_blocks, knob 1..=3, unset;
     group_min_blocks, knob 1..=8, unset;
+    k2_max_rows_per_expert = 9, chip "sm_121";
+    evict = 1, rows 1..=4, chip "sm_121";
+    k2_min_blocks = 2, rows 1..=4, chip "sm_121";
+}
+
+/// True when `m` fits the decode row cap.
+pub(crate) fn decode_allows(tree: &Tree, m: &crate::relu2::Relu2Chain, target: Target<'_>) -> bool {
+    let tune = DecodeRelu2Tune::at(&tree.knobs, target);
+    let explicit_max = tree
+        .knobs
+        .lookup_at("picked_trellis_relu2_decode", "max_rows", &target)
+        .is_some();
+    let is_k2 = m.ubook == 1 && m.uk2 == 4 && m.dbook == 1 && m.dk2 == 4;
+    let k2_rpe = tune.k2_max_rows_per_expert();
+    if !explicit_max && is_k2 && k2_rpe > 0 {
+        let whole = whole_experts(tree, m.down_reads[1], m.down.count);
+        let pre_min = prefill_min_rows(tree, m.total_rows, whole);
+        return m.total_rows <= whole.saturating_mul(k2_rpe) && m.total_rows < pre_min;
+    }
+    m.x_rows <= tune.max_rows() && m.total_rows < m.pre_min
 }
 
 fn active_slot_count(tree: &Tree, weight: T, count: usize, max_slots: usize) -> usize {
@@ -259,29 +282,45 @@ fn dec_entry(
     (names[idx], false, smem)
 }
 
+fn k2_gen_smem(k2: u32, dual: bool, up: bool) -> usize {
+    if !matches!(k2, 3..=6) {
+        return if up { DEC_UP_GEN_SMEM } else { DEC_DN_GEN_SMEM };
+    }
+    let wt = 256 * k2 as usize;
+    let (btab, wbufs) = if dual { (2048, 4) } else { (1024, 2) };
+    (btab + wbufs * wt) * 4
+}
+
 fn dec_up_entry(k: &Relu2DecUp) -> (&'static str, bool, usize) {
     let names = if k.dual_up { &UP2_NAMES } else { &UP1_NAMES };
+    let grouped = (k.flags & R2_GROUPED) != 0;
     let k2_smem = if k.dual_up {
         DEC_UP2_K2_SMEM
-    } else if (k.flags & R2_GROUPED) == 0 {
+    } else if !grouped {
         DEC_UP_K2_SMEM_12K
     } else {
         DEC_UP_K2_SMEM
+    };
+    let gen_smem = if is_k2_form(k.opts.k2, k.opts.book) {
+        k2_gen_smem(k.opts.k2, k.dual_up, true)
+    } else {
+        DEC_UP_GEN_SMEM
     };
     dec_entry(
         k.opts.book,
         k.opts.k2,
         names,
-        [k2_smem, DEC_UP_K3_SMEM, DEC_UP_GEN_SMEM],
+        [k2_smem, DEC_UP_K3_SMEM, gen_smem],
     )
 }
 
 fn dec_up_source(k: &Relu2DecUp) -> Source {
     let (entry, k2_gen, _) = dec_up_entry(k);
     let mut defs = vec![("R2_ONLY_KIND", if k.dual_up { 4 } else { 1 })];
+    let ungrouped = !k.dual_up && (k.flags & R2_GROUPED) == 0;
     if k2_gen {
         defs.push(("R2_ONLY_K2_GEN", 1));
-    } else if !k.dual_up && (k.flags & R2_GROUPED) == 0 && k.opts.book == 1 && k.opts.k2 == 4 {
+    } else if ungrouped && k.opts.book == 1 && k.opts.k2 == 4 {
         defs.push(("R2_UP_BTAB", 1024));
     }
     push_tune_defs(&mut defs, k.opts);
@@ -434,11 +473,16 @@ fn dec_dn_entry(k: &Relu2DecDown) -> (&'static str, bool, usize) {
     } else {
         DEC_DN_K2_SMEM
     };
+    let gen_smem = if is_k2_form(k.opts.k2, k.opts.book) {
+        k2_gen_smem(k.opts.k2, k.dual_ob, false)
+    } else {
+        DEC_DN_GEN_SMEM
+    };
     dec_entry(
         k.opts.book,
         k.opts.k2,
         names,
-        [k2_smem, DEC_DN_K3_SMEM, DEC_DN_GEN_SMEM],
+        [k2_smem, DEC_DN_K3_SMEM, gen_smem],
     )
 }
 
@@ -568,8 +612,7 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         tree.knobs
             .read_default("picked_trellis_decode", "max_rows", Some(&target), &[], 8);
     let k2_plain = (is_k2_form(m.uk2, m.ubook) || is_k2_form(m.dk2, m.dbook)) && m.up.repeat > 1;
-    if m.x_rows > tune.max_rows() || m.total_rows >= m.pre_min || (k2_plain && m.x_rows <= dec_max)
-    {
+    if !decode_allows(tree, &m, target) || (k2_plain && m.x_rows <= dec_max) {
         return None;
     }
     let grouped = m.x_rows >= tune.group_min_rows() && m.total_rows >= 4;

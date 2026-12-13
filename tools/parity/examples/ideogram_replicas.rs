@@ -5,12 +5,9 @@ use std::io::{self, Read};
 use std::sync::{LazyLock, mpsc};
 use std::time::{Duration, Instant};
 use std::{env, thread};
+use tessera_engine::codec::{image_size, load_image};
 use tessera_http::{base64_decode, client};
-use tessera_tasks::{
-    Error,
-    api::fresh,
-    vision::{decode_uri, image_size, load_image},
-};
+use tessera_tasks::{Error, api::fresh, vision::decode_uri};
 
 const USAGE: &str =
     "ideogram_replicas [--check-replay] [--timeout-s N] [--slots N] URL ... < request.json

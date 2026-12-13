@@ -92,8 +92,17 @@ fn form_kinds_hold() {
     assert_eq!(
         codes[9..],
         [
-            23, 24, 25, 27, 28, 29, 30, 33, 34, 35, 36, 37, 43, 44, 45, 46, 47, 52
+            23, 24, 25, 27, 28, 29, 30, 33, 34, 35, 36, 37, 43, 44, 45, 46, 47, 52, 54, 55, 56
         ]
+    );
+    assert_eq!(
+        form_kind("trellis_k0p75_q7x_rot"),
+        form_kind("trellis_k0p75_q7x")
+    );
+    assert_eq!(form_kind("trellis_k1_q7x_rot"), form_kind("trellis_k1_q7x"));
+    assert_eq!(
+        form_kind("trellis_k1p25_q7x_rot"),
+        form_kind("trellis_k1p25_q7x")
     );
     assert_eq!(form_kind("trellis_mix_pmul1x_f16"), 26);
     assert_eq!(form_kind("trellis_mix_pmul1x"), 38);

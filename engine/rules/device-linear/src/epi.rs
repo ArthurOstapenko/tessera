@@ -82,6 +82,11 @@ pub fn gemv_load_for(
     })
 }
 
+/// One launch of `args` over `shape`.
+pub(crate) fn one_launch(args: Vec<Arg>, shape: Shape) -> Vec<Launch> {
+    vec![Launch { args, shape }]
+}
+
 pub fn gemv_launch(
     shape: Shape,
     n: usize,
@@ -99,5 +104,5 @@ pub fn gemv_launch(
     if let Some((mode, a, b)) = act {
         args.extend([Arg::value(&mode), Arg::value(&a), Arg::value(&b)]);
     }
-    vec![Launch { args, shape }]
+    one_launch(args, shape)
 }

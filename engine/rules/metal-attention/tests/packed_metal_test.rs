@@ -46,14 +46,9 @@ fn packed_graph(causal: bool, [heads, kv_heads, width]: [u64; 3], max_rows: u64)
 }
 
 fn make_bounds(segs: &[(u32, u32, usize)]) -> Vec<u32> {
-    let mut out = Vec::new();
-    for &(from, to, count) in segs {
-        for _ in 0..count {
-            out.push(from);
-            out.push(to);
-        }
-    }
-    out
+    segs.iter()
+        .flat_map(|&(from, to, count)| [from, to].repeat(count))
+        .collect()
 }
 
 type Seg = (u32, u32, usize);

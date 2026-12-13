@@ -1,0 +1,379 @@
+//! CUDA QSA parity on inputs that `cases/qsa.json` cannot state.
+
+use tessera_attention as _;
+use tessera_cuda_attention as _;
+use tessera_cuda_rocm_qsa as _;
+
+use tessera_graph::DimName::{self, Context, Rows, Seqs};
+use tessera_graph::{Graph, QsaMrope};
+use tessera_interp::{Store, Tensor, run, run_kept};
+use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
+use tessera_lower::{Device, Pins, Plan, Settings, kept, lower};
+use tessera_rule_cases::testing::cuda::{cuda_runs, find_step};
+use tessera_rule_cases::testing::{opened, qsa_spec};
+use tessera_testkit::graphs::{QsaIndex, qsa_index};
+use tessera_testkit::{Noise, fill};
+
+const QWEN4: QsaMrope = QsaMrope {
+    sections: [11, 11, 10],
+    interleaved: true,
+};
+
+fn ids(got: &[Tensor]) -> Vec<usize> {
+    got[0].indices().unwrap()
+}
+
+/// Fast and portable-parent ids for `feeds`, and the fast plan.
+fn fast_and_parent(
+    settings: &Settings,
+    g: &Graph,
+    sizes: &[(DimName, u64)],
+    w: &[Tensor],
+    feeds: &[Tensor],
+) -> (Plan, Vec<usize>, Vec<usize>) {
+    let fast = Device::guess(settings).pinned(Pins::all(F32_FORM));
+    let parent = fast
+        .clone()
+        .without("fast_qsa_keys")
+        .without("fast_qsa_batch");
+    let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
+    let plan = lower(g, 0, sizes, &fast).unwrap();
+    let got = ids(&opened(plan.clone(), settings, w).run(&views).unwrap());
+    let plan_p = lower(g, 0, sizes, &parent).unwrap();
+    let got_p = ids(&opened(plan_p, settings, w).run(&views).unwrap());
+    (plan, got, got_p)
+}
+
+fn weights(g: &Graph, sizes: &[(DimName, u64)], noise: &mut Noise) -> Vec<Tensor> {
+    let fill_w = |w: &tessera_graph::Weight| fill(g, &w.ty, sizes, noise).unwrap();
+    g.weights.iter().map(fill_w).collect()
+}
+
+/// Two slots per position from `from`, in `flip` order.
+fn chunk(g: &Graph, from: usize, flip: bool, zero_q: bool, noise: &mut Noise) -> Vec<Tensor> {
+    let mut pairs = Vec::new();
+    for p in from..from + 18 {
+        pairs.push((usize::from(flip), p));
+        pairs.push((usize::from(!flip), p));
+    }
+    let rows = pairs.len();
+    let sz = [(Rows, rows as u64)];
+    let ports = &g.entries[0].inputs;
+    let mut q = fill(g, &ports[0].ty, &sz, noise).unwrap();
+    if zero_q {
+        // All-zero queries tie every score.
+        q = Tensor::f32(q.shape.to_vec(), vec![0.0; q.floats().unwrap().len()]);
+    }
+    let k = fill(g, &ports[1].ty, &sz, noise).unwrap();
+    vec![
+        q,
+        k,
+        Tensor::u32(vec![rows], pairs.iter().map(|p| p.0 as u32).collect()),
+        Tensor::u32(vec![rows], pairs.iter().map(|p| p.1 as u32).collect()),
+    ]
+}
+
+/// Chunks with an all-zero middle query, dense and paged16.
+fn check_chunks(spec: &QsaIndex, seed: u64) {
+    let g = qsa_index(spec);
+    let sizes = [(Seqs, 2), (Context, 64), (Rows, 36)];
+    let mut noise = Noise(seed);
+    let w = weights(&g, &sizes, &mut noise);
+    let feeds = [
+        chunk(&g, 0, false, false, &mut noise),
+        chunk(&g, 18, true, true, &mut noise),
+        chunk(&g, 36, false, false, &mut noise),
+    ];
+    let mut store = Store::default();
+    let wants: Vec<Vec<usize>> = feeds
+        .iter()
+        .map(|f| ids(&run_kept(&g, &w, &mut store, 0, f).unwrap()))
+        .collect();
+    for settings in cuda_runs() {
+        for layout in [kept::DENSE, &kept::PAGED16] {
+            let mut dev = Device::guess(&settings);
+            dev.kept = layout;
+            let mut runner = opened(lower(&g, 0, &sizes, &dev).unwrap(), &settings, &w);
+            for (i, (f, want)) in feeds.iter().zip(&wants).enumerate() {
+                let views: Vec<_> = f.iter().map(Tensor::view).collect();
+                let got = ids(&runner.run(&views).unwrap());
+                assert_eq!(&got, want, "{} chunk {i}", layout.name());
+            }
+        }
+    }
+}
+
+#[test]
+fn fast_qsa_tie_chunks() {
+    // Three picks stress bitonic padding and tie clamping.
+    check_chunks(&qsa_spec(2, 64, Some(36), [4, 12, 64]), 97);
+}
+
+/// Picks of `got` and `want` per row, as sorted sets.
+fn set_misses(got: &[usize], want: &[usize], picks: usize) -> usize {
+    let sorted = |s: &[usize]| {
+        let mut v = s.to_vec();
+        v.sort_unstable();
+        v
+    };
+    let rows = got.chunks(picks).zip(want.chunks(picks));
+    rows.filter(|(a, b)| sorted(a) != sorted(b)).count()
+}
+
+#[test]
+fn fast_qsa_qwen38_parity() {
+    // Qwen 3.8 Flash: 640 complete blocks against a 2048 budget.
+    let (ctx, rows) = (2600u64, 64usize);
+    let spec = qsa_spec(1, ctx, Some(rows as u64), [4, 2048, 64]);
+    let g = qsa_index(&spec);
+    let sizes = [(Seqs, 1), (Context, ctx), (Rows, rows as u64)];
+    let mut noise = Noise(313);
+    let w = weights(&g, &sizes, &mut noise);
+    let row_sz = [(Rows, rows as u64)];
+    let mut chunks = Vec::new();
+    for base in (0..2560usize).step_by(rows) {
+        let ports = &g.entries[0].inputs;
+        chunks.push(vec![
+            fill(&g, &ports[0].ty, &row_sz, &mut noise).unwrap(),
+            fill(&g, &ports[1].ty, &row_sz, &mut noise).unwrap(),
+            Tensor::u32(vec![rows], vec![0; rows]),
+            Tensor::u32(vec![rows], (base..base + rows).map(|p| p as u32).collect()),
+        ]);
+    }
+    let picks = (spec.budget + spec.compress - 1) as usize;
+    let pin_sets = [
+        Pins::default().kept(F32_FORM),
+        Pins::default().kept(BF16_FORM),
+        Pins::default().kept(FP8_FORM),
+        Pins::all(BF16_FORM).kept(FP8_FORM),
+    ];
+    for settings in cuda_runs() {
+        for layout in [kept::DENSE, &kept::PAGED16] {
+            for pins in &pin_sets {
+                let mut dev = Device::guess(&settings).pinned(pins.clone());
+                dev.kept = layout;
+                let reference = dev.clone().without("fast_qsa_batch");
+                let mut fast = opened(lower(&g, 0, &sizes, &dev).unwrap(), &settings, &w);
+                let mut slow = opened(lower(&g, 0, &sizes, &reference).unwrap(), &settings, &w);
+                for (ci, feeds) in chunks.iter().enumerate() {
+                    let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
+                    let got = ids(&fast.run(&views).unwrap());
+                    let want = ids(&slow.run(&views).unwrap());
+                    if ci + 2 < chunks.len() {
+                        continue;
+                    }
+                    let label = format!("{} {} chunk {ci}", layout.name(), pins.kept.name());
+                    assert_eq!(set_misses(&got, &want, picks), 0, "{label}");
+                    // Allow rare 1-ULP near-tie adjacent rank swaps.
+                    let diffs = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+                    assert!(diffs <= 32, "{label}: {diffs} rank diffs");
+                }
+            }
+        }
+    }
+}
+
+/// A whole-sequence QSA graph, its feeds and wanted ids.
+struct Whole {
+    label: &'static str,
+    spec: QsaIndex,
+    k_norm: Tensor,
+    feeds: Vec<Tensor>,
+    fast: bool,
+    want: Option<Vec<usize>>,
+}
+
+/// One-hot rows of `width`: `(row, lane, value)` per entry.
+fn rows_with(n: usize, width: usize, set: &[(usize, usize, f32)]) -> Vec<f32> {
+    let mut out = vec![0.0f32; n * width];
+    for &(r, lane, v) in set {
+        out[r * width + lane] = v;
+    }
+    out
+}
+
+fn whole(n: usize, dim: usize, q: Vec<f32>, k: Vec<f32>) -> Vec<Tensor> {
+    vec![
+        Tensor::f32(vec![1, n, 1, dim], q),
+        Tensor::f32(vec![1, n, dim], k),
+    ]
+}
+
+fn parent_cases() -> Vec<Whole> {
+    let one = |n: u64, dim: u64, rotary| QsaIndex {
+        heads: 1,
+        dim,
+        ..qsa_spec(1, n, None, [1, 1, rotary])
+    };
+    let every = |n: usize, lanes: &[(usize, f32)]| -> Vec<(usize, usize, f32)> {
+        (0..n)
+            .flat_map(|r| lanes.iter().map(move |&(l, v)| (r, l, v)))
+            .collect()
+    };
+    // Serial FMA RMS matches parent CUDA on the cutoff boundary.
+    let x = f32::from_bits(0x3c24_31ec);
+    let mut k_rms = vec![0.0f32; 4 * 128];
+    k_rms[0] = 1.0;
+    k_rms[1..127].fill(x);
+    k_rms[128..254].fill(x);
+    k_rms[254] = 1.0;
+    let rms = whole(4, 128, rows_with(4, 128, &every(4, &[(1, 1.0)])), k_rms);
+    // Full-range RoPE keeps the sign at angle 2^55.
+    let rope = whole(
+        4,
+        128,
+        rows_with(4, 128, &every(4, &[(1, 1.0)])),
+        rows_with(4, 128, &[(1, 1, 1.0)]),
+    );
+    // Angle 5 ties with parent CUDA cosf(5).
+    let anchor = f32::from_bits(0x3e91_3c2b);
+    let trig = whole(
+        6,
+        4,
+        rows_with(6, 4, &every(6, &[(0, 1.0), (2, anchor)])),
+        rows_with(6, 4, &[(0, 2, 1.0), (5, 0, 1.0)]),
+    );
+    // Angle 2 two-lane rotation matches the parent FMA order.
+    let rot_anchor = f32::from_bits(0x3f40_d47e);
+    let rot = whole(
+        3,
+        128,
+        rows_with(3, 128, &every(3, &[(1, 1.0), (2, rot_anchor)])),
+        rows_with(
+            3,
+            128,
+            &[(0, 2, 1.0), (0, 3, 0.375), (2, 0, 1.0), (2, 1, 0.375)],
+        ),
+    );
+    let zeros = |n| Tensor::f32(vec![n], vec![0.0; n]);
+    vec![
+        Whole {
+            label: "rms fma cutoff",
+            spec: one(4, 128, 0),
+            k_norm: zeros(128),
+            feeds: rms,
+            fast: true,
+            want: Some(vec![0, 1, 1, 1]),
+        },
+        Whole {
+            label: "large-angle rope",
+            spec: QsaIndex {
+                theta: 2.0f32.powi(-110),
+                eps: 1.0 - 1.0 / 128.0,
+                ..one(4, 128, 4)
+            },
+            k_norm: zeros(128),
+            feeds: rope,
+            fast: false,
+            want: Some(vec![0, 0, 0, 0]),
+        },
+        Whole {
+            label: "angle 5 trig tie",
+            spec: one(6, 4, 2),
+            k_norm: zeros(4),
+            feeds: trig,
+            fast: true,
+            want: Some(vec![0; 6]),
+        },
+        Whole {
+            label: "angle 2 rotation fma",
+            spec: QsaIndex {
+                eps: 1.0 - (1.0 + 0.375 * 0.375) / 128.0,
+                ..one(3, 128, 2)
+            },
+            k_norm: zeros(128),
+            feeds: rot,
+            fast: true,
+            want: Some(vec![0, 0, 2]),
+        },
+    ]
+}
+
+/// M-RoPE coordinates near 1e6 need Payne-Hanek reduction.
+fn high_coords() -> Whole {
+    let (seqs, ctx) = (2usize, 48usize);
+    let spec = QsaIndex {
+        theta: 1e7,
+        mrope: Some(QWEN4),
+        ..qsa_spec(2, 48, None, [4, 16, 64])
+    };
+    let g = qsa_index(&spec);
+    let sizes = [(Seqs, 2), (Context, 48)];
+    let mut noise = Noise(701);
+    let k_norm = fill(&g, &g.weights[0].ty, &sizes, &mut noise).unwrap();
+    let ports = &g.entries[0].inputs;
+    let mut feeds = vec![
+        fill(&g, &ports[0].ty, &sizes, &mut noise).unwrap(),
+        fill(&g, &ports[1].ty, &sizes, &mut noise).unwrap(),
+    ];
+    let mut grid = Vec::new();
+    for s in 0..seqs {
+        for t in 0..ctx {
+            let axes = [
+                200_000 + s * 128 + t,
+                500_000 + t / 4 + s * 19,
+                1_000_000 + t % 4 + s * 29,
+            ];
+            grid.extend(axes.map(|a| a as u32));
+        }
+    }
+    feeds.push(Tensor::u32(vec![seqs, ctx, 3], grid));
+    Whole {
+        label: "payne-hanek",
+        spec,
+        k_norm,
+        feeds,
+        fast: true,
+        want: None,
+    }
+}
+
+#[test]
+fn fast_qsa_whole_edges() {
+    let mut cases = parent_cases();
+    cases.push(high_coords());
+    for settings in cuda_runs() {
+        for c in &cases {
+            let g = qsa_index(&c.spec);
+            let sizes = [(Seqs, c.spec.seqs), (Context, c.spec.context)];
+            let w = std::slice::from_ref(&c.k_norm);
+            let (plan, got, got_p) = fast_and_parent(&settings, &g, &sizes, w, &c.feeds);
+            let keys = |s: &tessera_lower::Step| s.kernel.name() == "fast_qsa_keys";
+            let picked = plan.steps.iter().any(keys);
+            assert_eq!(picked, c.fast, "{}: fast_qsa pick", c.label);
+            assert_eq!(got, got_p, "{}: parent CUDA", c.label);
+            match &c.want {
+                Some(want) => assert_eq!(&got, want, "{}: ids", c.label),
+                None => {
+                    let interp = ids(&run(&g, w, 0, &c.feeds).unwrap());
+                    // CUDA and libm powf 1-ULP diffs grow at 1e6 coords.
+                    let diff = got.iter().zip(&interp).filter(|(a, b)| a != b).count();
+                    assert!(diff * 100 <= got.len(), "{}: {diff} diffs", c.label);
+                }
+            }
+        }
+    }
+}
+
+/// Qwen4 M-RoPE over 2,600 keys, against the portable CUDA plan.
+#[test]
+fn qwen4_mrope_whole() {
+    // CUDA and the interpreter order some near-equal scores apart.
+    let spec = QsaIndex {
+        theta: 1e7,
+        mrope: Some(QWEN4),
+        ..qsa_spec(1, 2600, None, [4, 2048, 64])
+    };
+    let g = qsa_index(&spec);
+    let sizes = [(Seqs, 1), (Context, 2600)];
+    let mut noise = Noise(7);
+    let w = weights(&g, &sizes, &mut noise);
+    let fill_in = |p: &tessera_graph::Port| fill(&g, &p.ty, &sizes, &mut noise).unwrap();
+    let feeds: Vec<Tensor> = g.entries[0].inputs.iter().map(fill_in).collect();
+    for settings in cuda_runs() {
+        let (plan, got, want) = fast_and_parent(&settings, &g, &sizes, &w, &feeds);
+        let source = find_step(&plan, "fast_qsa_keys").kernel.source();
+        assert_eq!(source.entry(), "tessera_qsa_keys");
+        assert_eq!(got, want, "fast_qsa against the portable CUDA plan");
+    }
+}

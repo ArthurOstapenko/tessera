@@ -1,5 +1,6 @@
 //! Kimi-K3.1-Pro: hybrid KDA, gated NoPE MLA-DSA, Block AttnRes, Latent MoE.
 
+use crate::kda;
 use tessera_models_core::shared::{
     Attend, Dense, NOPE, ROPE, Stack, Steps, TapSink, cat, layer_norm, part, rows, turn_index,
 };
@@ -24,8 +25,6 @@ const WINDOW: DimName = DimName::named("Window");
 const KDA_HIST: DimName = DimName::named("KdaHist");
 /// The `f_a` projection with both KDA gates.
 const KDA_AB: &str = "kda_ab";
-/// The `f_b` projection with the vector-decay gate.
-const KDA_DECAY: &str = "kda_decay";
 const L2_EPS: f32 = 1e-6;
 
 /// Token mixer kind per layer.
@@ -478,26 +477,8 @@ impl Pass<'_> {
         ];
         m.named(KDA_AB, &ports, ["decay", "rate"], || {
             let low = h.matmul(&w.f_a);
-            let ports = [
-                ("x", &low),
-                ("f_b", f_b),
-                ("dt_bias", dt_bias),
-                ("a_log", a_log),
-            ];
-            let [scaled] = m.tapped(KDA_DECAY, &ports, ["decay"], || {
-                let fb = low.matmul(&w.f_b).add_vector(&w.dt_bias);
-                let exp = a_log.act(Act::Exp);
-                let a_exp = exp
-                    .reshape(vec![Heads.into(), 1u64.into()])
-                    .expand(1, HeadDim)
-                    .reshape(vec![Heads * HeadDim]);
-                let scaled = fb.mul(&a_exp).act(Act::Sigmoid).scale(c.gate_lower_bound);
-                (
-                    [scaled.clone()],
-                    vec![("scale", scaled)],
-                    vec![("exp", exp)],
-                )
-            });
+            let parts = (&w.f_b, &w.dt_bias, [f_b, dt_bias, a_log]);
+            let scaled = kda::decay(m, &low, parts, c.gate_lower_bound, [Heads, HeadDim]);
             let decay = scaled.reshape(self.lead([Heads.into(), HeadDim.into()]));
             let rate = h.matmul(&w.b).act(Act::Sigmoid);
             ([decay, rate], vec![])
@@ -779,21 +760,41 @@ pub(crate) fn pick_index_keys(
     k_proj: Tensor,
     lead: &[DimExpr],
     step: Option<(&Tensor, &Kept)>,
+    cfg: (u64, u64, f32, Pairs, f32, DimName),
+) -> Tensor {
+    pick_index_keys_tree(
+        w,
+        [qr, h, positions, positions],
+        k_proj,
+        lead,
+        step,
+        None,
+        cfg,
+    )
+}
+
+pub(crate) fn pick_index_keys_tree(
+    w: &Indexer,
+    [qr, h, kv_pos, rope_pos]: [&Tensor; 4],
+    k_proj: Tensor,
+    lead: &[DimExpr],
+    step: Option<(&Tensor, &Kept)>,
+    tree_meta: Option<&Tensor>,
     (rope, dim, theta, pairs, eps, nope): (u64, u64, f32, Pairs, f32, DimName),
 ) -> Tensor {
-    let turn = |t| turn_index(t, positions, rope, dim, theta, pairs, nope);
+    let turn = |t| turn_index(t, rope_pos, rope, dim, theta, pairs, nope);
     let q = turn(
         qr.matmul(&w.wq)
             .reshape(cat(lead, [INDEX_HEADS.into(), INDEX_DIM.into()])),
     );
     let mut k = turn(layer_norm(&k_proj, &w.k_norm, &w.k_bias, eps));
     if let Some((slots, kept)) = step {
-        k = k.append(kept, [slots, positions]).gather(slots);
+        k = k.append(kept, [slots, kv_pos]).gather(slots);
     }
     let by_head = h
         .matmul(&w.weights)
         .reshape(cat(lead, [1u64.into(), INDEX_HEADS.into()]));
-    score_index_keys(&q, &k, &by_head, lead, positions, step.is_some())
+    score_index_keys_tree(&q, &k, &by_head, lead, kv_pos, step.is_some(), tree_meta)
 }
 
 pub(crate) fn score_index_keys(
@@ -804,16 +805,28 @@ pub(crate) fn score_index_keys(
     positions: &Tensor,
     is_step: bool,
 ) -> Tensor {
+    score_index_keys_tree(q, k, by_head, lead, positions, is_step, None)
+}
+
+fn score_index_keys_tree(
+    q: &Tensor,
+    k: &Tensor,
+    by_head: &Tensor,
+    lead: &[DimExpr],
+    positions: &Tensor,
+    is_step: bool,
+    tree_meta: Option<&Tensor>,
+) -> Tensor {
     let hits = q.matmul_rows(k).act(Act::Relu);
     let rank = lead.len() as u32 + 2;
     let swap: Vec<u32> = (0..rank - 2).chain([rank - 1, rank - 2]).collect();
     let mut ctx_shape = lead.to_vec();
     ctx_shape.push(Context.into());
     let scores = hits.permute(&swap).matmul_rows(by_head).reshape(ctx_shape);
-    let seen = if is_step {
-        scores.causal(positions)
-    } else {
-        scores.mask(Mask::Causal)
+    let seen = match tree_meta {
+        Some(meta) => scores.tree_causal(meta),
+        None if is_step => scores.causal(positions),
+        None => scores.mask(Mask::Causal),
     };
     seen.top_k(INDEX_KEEP)
 }

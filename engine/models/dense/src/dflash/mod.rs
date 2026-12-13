@@ -11,9 +11,9 @@ mod markov_test;
 
 pub use config::{
     BridgeConfig, Config, ConvConfig, DraftQuant, MarkovConfig, MixAsk, SelectorConfig, TargetSpec,
-    TieredHeadConfig, default_layers,
+    TargetVocab, TieredHeadConfig, default_layers,
 };
-use config::{KFLY_TAP_FFN, VALID_VOCAB};
+use config::{DRAFT_VOCAB, KFLY_TAP_FFN, VALID_VOCAB};
 use markov::MarkovWeights;
 
 use crate::decoder::{HeadNorm, Layer, Mlp};
@@ -114,9 +114,16 @@ struct Ports {
     kv_pos: Tensor,
     kv_slots: Tensor,
     ple: Option<Tensor>,
+    anchor_ids: Option<Tensor>,
 }
 
-fn entry_ports(m: &Model, block: u64, host_embed: bool, with_ctx: bool) -> Ports {
+fn entry_ports(
+    m: &Model,
+    block: u64,
+    host_embed: bool,
+    with_ctx: bool,
+    want_anchor: bool,
+) -> Ports {
     let blk: DimExpr = Picks * block;
     let kv: DimExpr = if with_ctx {
         Rows + Picks * block
@@ -141,11 +148,16 @@ fn entry_ports(m: &Model, block: u64, host_embed: bool, with_ctx: bool) -> Ports
     if host_embed {
         ports.push(port(Role::Ple, vec![blk, Hidden.into()], DType::F32));
     }
+    if want_anchor {
+        ports.push(port(Role::Picks, vec![Picks.into()], DType::U32));
+    }
     let mut ins = m.entry_many(EntryKind::Step, &ports).into_iter();
     let mut next = || ins.next().unwrap();
     let (block_tokens, block_pos, block_slots, attend_pos) = (next(), next(), next(), next());
     let ctx_taps = with_ctx.then(&mut next);
     let (kv_pos, kv_slots) = (next(), next());
+    let ple = host_embed.then(&mut next);
+    let anchor_ids = want_anchor.then(&mut next);
     Ports {
         block_tokens,
         block_pos,
@@ -154,7 +166,8 @@ fn entry_ports(m: &Model, block: u64, host_embed: bool, with_ctx: bool) -> Ports
         ctx_taps,
         kv_pos,
         kv_slots,
-        ple: ins.next(),
+        ple,
+        anchor_ids,
     }
 }
 
@@ -374,15 +387,21 @@ struct SelectorWeights {
 fn gather_pred(
     tbl: &Tensor,
     block_tokens: &Tensor,
+    anchor_ids: Option<&Tensor>,
     cands_flat: &Tensor,
     (block, n, k, w): (u64, u64, u64, u64),
 ) -> Tensor {
-    let anchor = tbl
-        .gather(block_tokens)
-        .reshape(vec![Picks.into(), block.into(), w.into()])
-        .slice(1, 0u64, 1u64)
-        .expand(1, k)
-        .reshape(vec![Picks.into(), 1u64.into(), (k * w).into()]);
+    let anchor = match anchor_ids {
+        Some(ids) => tbl
+            .gather(ids)
+            .reshape(vec![Picks.into(), 1u64.into(), w.into()]),
+        None => tbl
+            .gather(block_tokens)
+            .reshape(vec![Picks.into(), block.into(), w.into()])
+            .slice(1, 0u64, 1u64),
+    }
+    .expand(1, k)
+    .reshape(vec![Picks.into(), 1u64.into(), (k * w).into()]);
     let joined = if n > 1 {
         let prev = tbl
             .gather(cands_flat)
@@ -422,6 +441,7 @@ impl SelectorWeights {
         draft: &Tensor,
         logits: &Tensor,
         block_tokens: &Tensor,
+        anchor_ids: Option<&Tensor>,
     ) -> (Tensor, Tensor) {
         let softcap = |t: Tensor, cap: f32| t.scale(1.0 / cap).act(Act::Tanh).scale(cap);
         let (n, k, r) = (c.block_size - 1, sel.top_k, sel.rank);
@@ -440,7 +460,13 @@ impl SelectorWeights {
         let cands_flat = cands.reshape(vec![Picks * (n * k)]);
         let gather_side = |tbl: &Tensor, width: u64, with_anchor: bool| {
             if with_anchor {
-                gather_pred(tbl, block_tokens, &cands_flat, (c.block_size, n, k, width))
+                gather_pred(
+                    tbl,
+                    block_tokens,
+                    anchor_ids,
+                    &cands_flat,
+                    (c.block_size, n, k, width),
+                )
             } else {
                 tbl.gather(&cands_flat)
                     .reshape(vec![pn.clone(), k.into(), width.into()])
@@ -596,6 +622,7 @@ impl BridgeWeights {
         let e = gather_pred(
             &self.codebook,
             block_tokens,
+            None,
             &cands_flat,
             (c.block_size, n, k, cs),
         )
@@ -669,11 +696,20 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config, host_embed: bool) -
         "dflash host embed requires untied output head"
     );
     let m = Model::new(c.dims());
+    let draft_head = |m: &Model| {
+        let mut path = vec![PathSeg::Field("head".into())];
+        Embed::declare(m, &mut path, &[DRAFT_VOCAB.into(), Hidden.into()])
+    };
     let (embed, fc, hidden_norm, layers, norm, head) = if host_embed {
         let (b, head) = if c.tiered_head.is_some() {
             (
                 DrafterBody::<N, F, D>::declare(&m, &mut Vec::new(), &[]),
                 None,
+            )
+        } else if c.draft_vocab.is_some() {
+            (
+                DrafterBody::<N, F, D>::declare(&m, &mut Vec::new(), &[]),
+                Some(draft_head(&m)),
             )
         } else {
             with_head::<DrafterBody<N, F, D>>(&m, c.tied)
@@ -682,6 +718,11 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config, host_embed: bool) -
     } else {
         let (w, head) = if c.tiered_head.is_some() {
             (Drafter::<N, F, D>::declare(&m, &mut Vec::new(), &[]), None)
+        } else if c.draft_vocab.is_some() {
+            (
+                Drafter::<N, F, D>::declare(&m, &mut Vec::new(), &[]),
+                Some(draft_head(&m)),
+            )
         } else {
             with_head::<Drafter<N, F, D>>(&m, c.tied)
         };
@@ -698,11 +739,14 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config, host_embed: bool) -
             })
             .collect()
     });
-    let vocab_dim = if c.valid_vocab.is_some() {
+    let vocab_dim = if c.draft_vocab.is_some() {
+        DRAFT_VOCAB
+    } else if c.valid_vocab.is_some() {
         VALID_VOCAB
     } else {
         Vocab
     };
+    let want_anchor = c.draft_vocab.is_some() && c.selector.is_some();
     let embed_norm = c.embed_norm.then(|| {
         Norm::of(m.weight(
             &[PathSeg::Field("embed_norm".into())],
@@ -721,7 +765,7 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config, host_embed: bool) -
     let kfly_ad = c
         .kfly_tap_ffn
         .map(|_| KflyTapAdapter::declare(&m, c.target_layers.len()));
-    let p0 = entry_ports(&m, c.block_size, host_embed, true);
+    let p0 = entry_ports(&m, c.block_size, host_embed, true, want_anchor);
     let ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
     let kept: Vec<Cache> = layers
         .iter()
@@ -807,7 +851,14 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config, host_embed: bool) -
             ]);
         }
         if let (Some(sel_cfg), Some(sel)) = (c.selector, &selector) {
-            let (cands, scores) = sel.lattice(c, sel_cfg, &draft, &logits, &p.block_tokens);
+            let (cands, scores) = sel.lattice(
+                c,
+                sel_cfg,
+                &draft,
+                &logits,
+                &p.block_tokens,
+                p.anchor_ids.as_ref(),
+            );
             return m.finish([
                 (Role::Candidates, &cands),
                 (Role::Taps, &scores),
@@ -842,7 +893,7 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config, host_embed: bool) -
     if !c.causal {
         return g0;
     }
-    let p1 = entry_ports(&m, c.block_size, host_embed, false);
+    let p1 = entry_ports(&m, c.block_size, host_embed, false, want_anchor);
     let _ = run_pass(&p1, None);
     let ctx_ports = [
         port(Role::Taps, vec![Rows.into(), Embedding.into()], DType::F32),

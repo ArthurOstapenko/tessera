@@ -728,6 +728,25 @@ TESSERA_FN u32 blocks() {
 #endif
 }
 
+TESSERA_FN float fast_sigmoid(float v) {
+#if defined(TESSERA_CUDA) && (!defined(TESSERA_FAST_EPI) || TESSERA_FAST_EPI)
+    return __frcp_rn(1.0f + __expf(-v));
+#else
+    return 1.0f / (1.0f + expf(-v));
+#endif
+}
+
+TESSERA_FN float fast_tanh(float x) {
+#if defined(TESSERA_CUDA) && (!defined(TESSERA_FAST_EPI) || TESSERA_FAST_EPI) &&                   \
+    defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    float y;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+#else
+    return tanhf(x);
+#endif
+}
+
 }  // namespace prim
 }  // namespace tessera
 

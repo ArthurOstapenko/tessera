@@ -15,13 +15,13 @@ use std::time::Instant;
 mod decode;
 use tessera_bundle::family::qwen3_vl::{load_magic_vision, magic_vlm};
 use tessera_bundle::{DecoderVision, Overrides};
+use tessera_engine::codec::synthetic_rgb;
 use tessera_engine::form::BF16_FORM;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::{
     Batch, Compute, Engine, Event, Fair, Knobs, Reason, Recipe, Request, Sampling, Settings, Site,
 };
 use tessera_tasks::guided::guides;
-use tessera_tasks::vision::synthetic_rgb;
 use tessera_tasks::{Error, VisionTower};
 use tessera_tokenize::hf::Hf;
 

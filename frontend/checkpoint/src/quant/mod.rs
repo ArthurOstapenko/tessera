@@ -839,6 +839,10 @@ impl Offer for Quant {
         self.slices.clone()
     }
 
+    fn is_decoded_float(&self, name: &str) -> bool {
+        matches!(self.recipes.get(name), Some(Recipe::Fp8 { .. }))
+    }
+
     fn floats(&self, name: &str) -> Result<Vec<f32>, Error> {
         let Some(recipe) = self.recipes.get(name) else {
             return self.shards.floats(name);

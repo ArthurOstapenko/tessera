@@ -9,49 +9,32 @@ use tessera_lower::form::named;
 use tessera_lower::kernels::{Map, MapStage};
 use tessera_lower::rule::ProposeFn;
 use tessera_lower::{
-    ByBackend, Cluster, Device, Draft, Error, Kernel, Launch, Limits, Link, Load, Needs, Pins,
-    Platform, Rule, Source, Step, T, Term, Tree, Uncovered, Unsupported, Wants, Zone, ZoneKind,
-    lower,
+    ByBackend, Cluster, Device, Draft, Error, Kernel, Limits, Link, Load, Needs, Pins, Platform,
+    Rule, Source, T, Term, Tree, Uncovered, Unsupported, Wants, Zone, ZoneKind, lower,
 };
 use tessera_sim::Tag;
+use tessera_testkit::graphs::push_node;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = if self.0 { "heavy_gpu_only" } else { "fixed_gpu_only" },
+    source = Source::Fixed {
+        text: ByBackend::default(),
+        entry: self.name(),
+    },
+    launches = Vec::new(),
+    needs = Needs::text(),
+    guess = if self.0 { 0.0 } else { 1e-9 },
+    load = self.0.then(|| Load {
+        threads: len,
+        group: 256,
+        trips: 1.0,
+        reads: vec![512e6],
+        written: (len * 4) as f64,
+        ..Load::default()
+    }),
+)]
 struct FixedGpu(bool);
-
-impl Kernel for FixedGpu {
-    fn name(&self) -> &'static str {
-        if self.0 {
-            "heavy_gpu_only"
-        } else {
-            "fixed_gpu_only"
-        }
-    }
-    fn source(&self) -> Source {
-        Source::Fixed {
-            text: ByBackend::default(),
-            entry: self.name(),
-        }
-    }
-    fn launches(&self, _: &Step) -> Vec<Launch> {
-        Vec::new()
-    }
-    fn needs(&self) -> Needs {
-        Needs::text()
-    }
-    fn guess(&self) -> f64 {
-        if self.0 { 0.0 } else { 1e-9 }
-    }
-    fn load(&self, len: usize) -> Option<Load> {
-        self.0.then(|| Load {
-            threads: len,
-            group: 256,
-            trips: 1.0,
-            reads: vec![512e6],
-            written: (len * 4) as f64,
-            ..Load::default()
-        })
-    }
-}
 
 fn propose_mixed(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let n = tree.node(at);
@@ -73,20 +56,10 @@ fn propose_heavy(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 fn stage_chain(dims: Vec<Dim>, stages: &[Stage]) -> Graph {
     let mut g = Graph::new(dims);
     let ty = TensorType::new(vec![Rows.into(), 16u64.into()], DType::F32);
-    let mk = |op, args, ty| Node {
-        op,
-        args,
-        ty,
-        numerics: None,
-    };
-    g.nodes
-        .push(mk(Op::Input { entry: 0, port: 0 }, vec![], ty.clone()));
-    for (i, s) in stages.iter().enumerate() {
-        g.nodes.push(mk(
-            Op::Row(Row(vec![s.clone()])),
-            vec![NodeId(i as u32)],
-            ty.clone(),
-        ));
+    let mut cur = push_node(&mut g, Op::Input { entry: 0, port: 0 }, vec![], ty.clone());
+    for s in stages {
+        let op = Op::Row(Row(vec![s.clone()]));
+        cur = push_node(&mut g, op, vec![cur], ty.clone());
     }
     g.entries.push(Entry {
         kind: EntryKind::Forward,
@@ -96,7 +69,7 @@ fn stage_chain(dims: Vec<Dim>, stages: &[Stage]) -> Graph {
         }],
         outputs: vec![Output {
             role: Role::Logits,
-            node: NodeId(stages.len() as u32),
+            node: cur,
         }],
     });
     g
@@ -309,11 +282,9 @@ fn propose_trace_lose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 #[test]
 fn knob_explain_trace() {
     use tessera_lower::{explain, find_knob, knob_faults};
-
     assert_eq!(find_knob("trace_k", "def_k").unwrap().default, Some(16));
     assert_eq!(find_knob("trace_k", "dyn_k").unwrap().default, None);
     assert!(knob_faults().is_empty());
-
     let g = stage_chain(vec![Dim::bounded(Rows, 16)], &[Stage::Softmax]);
     let mut dev = Device::default()
         .zoned(Cluster::cpu("cpu"))
@@ -360,7 +331,6 @@ fn masked_topk_f32() {
     use tessera_graph::{Mask, Numerics, Parts, Placement, Select, View, verify};
     use tessera_lower::form::{BF16_FORM, F32_FORM};
     use tessera_lower::{Site, Unsupported::Align};
-
     let (f32_n, bf16_n, all) = (F32_FORM.name(), BF16_FORM.name(), Wants::ALL);
     let (n0, n1, n2, n3) = (NodeId(0), NodeId(1), NodeId(2), NodeId(3));
     let f2 = |k: u64| TensorType::new(vec![Rows.into(), k.into()], DType::F32);
@@ -551,18 +521,13 @@ fn weight_only(dims: &[u64], path: Vec<tessera_graph::PathSeg>) -> Graph {
         path,
         ty: ty.clone(),
     });
-    g.nodes.push(Node {
-        op: Op::Weight(0),
-        args: Vec::new(),
-        ty,
-        numerics: None,
-    });
+    let node = push_node(&mut g, Op::Weight(0), Vec::new(), ty);
     g.entries.push(Entry {
         kind: EntryKind::Step,
         inputs: Vec::new(),
         outputs: vec![Output {
             role: Role::Logits,
-            node: NodeId(0),
+            node,
         }],
     });
     g
@@ -595,4 +560,40 @@ fn mixed_span_streams() {
     let tree = Tree::upto(&g, 0, Wants::ALL, &[], &[], &dev.pins, dev.kept, &parts, 0).unwrap();
     let (exact, bound) = (tree.weight_bytes(&dev.pins), tree.bytes(T(0)));
     assert!(!dev.streams(exact) && dev.streams(bound), "{exact} {bound}");
+}
+
+/// TopK-only 1D bias add stays f32 under bf16.
+#[test]
+fn biased_topk_f32() {
+    use tessera_graph::{Act, Parts, PathSeg, Select, verify};
+    use tessera_lower::form::{BF16_FORM as BF, F32_FORM as F3};
+    let f2 = |c: u64| TensorType::new(vec![Rows.into(), c.into()], DType::F32);
+    let u2 = TensorType::new(vec![Rows.into(), 8u64.into()], DType::U32);
+    let mut g = weight_only(&[288], vec![PathSeg::Field("b".into())]);
+    g.dims.push(Dim::bounded(Rows, 16));
+    let (ty, role) = (f2(288), Role::Tokens);
+    g.entries[0].inputs = vec![Port { role, ty }];
+    let r = |s| Op::Row(Row(vec![s]));
+    let x = push_node(&mut g, Op::Input { entry: 0, port: 0 }, vec![], f2(288));
+    let sc = push_node(&mut g, r(Stage::Act(Act::Sigmoid)), vec![x], f2(288));
+    let mut a = || push_node(&mut g, r(Stage::Add), vec![sc, NodeId(0)], f2(288));
+    let (a0, a1, a2, a3) = (a(), a(), a(), a());
+    let top = Op::Select(Select::TopK { k: 8u64.into() });
+    let mut tk = |v| push_node(&mut g, top.clone(), vec![v], u2.clone());
+    let (k0, k2, k3) = (tk(a0), tk(a2), tk(a3));
+    let p0 = push_node(&mut g, Op::Select(Select::Take), vec![sc, k0], f2(8));
+    let p3 = push_node(&mut g, Op::Select(Select::Take), vec![a3, k3], f2(8));
+    let (e, out) = (&mut g.entries[0], |role, node| Output { role, node });
+    e.outputs = [p0, a1, a2, p3].map(|n| out(Role::Tokens, n)).into();
+    e.outputs.extend([k0, k2].map(|n| out(Role::Keys, n)));
+    verify(&g).unwrap();
+    let pins = Pins::all(BF).activations(BF).outputs(BF).pin("b", F3);
+    let (k, p) = (Device::default().kept, Parts::even(1));
+    let t = Tree::upto(&g, 0, Wants::ALL, &[(Rows, 4)], &[], &pins, k, &p, 0).unwrap();
+    let f = |id| {
+        let i = (0..t.len()).find(|&i| t.node(T(i as u32)).from == id);
+        t.node(T(i.unwrap() as u32)).form.name()
+    };
+    let got = [sc, NodeId(0), a0, a1, a2, a3].map(f);
+    assert_eq!(got, ["bf16", "f32", "f32", "bf16", "bf16", "bf16"]);
 }

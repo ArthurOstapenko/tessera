@@ -1,5 +1,6 @@
 //! CUDA MXFP8 and linear lowering rules.
 
+mod batched;
 mod bf16_n256;
 #[cfg(test)]
 mod bounds_test;
@@ -10,7 +11,6 @@ mod mxfp8_k32;
 mod mxfp8_narrow;
 pub mod mxfp8_prefill;
 mod picked_mxfp4;
-pub mod relu2;
 mod shared_relu2;
 
 use tessera_device::module_text as kernel_text;
@@ -41,13 +41,6 @@ pub struct MatmulSite {
     pub y_bf16: bool,
 }
 
-pub(crate) fn sm120(chip: &str) -> bool {
-    let s = chip.strip_prefix("sm_").unwrap_or("");
-    s.trim_end_matches(|c: char| !c.is_ascii_digit())
-        .parse::<u32>()
-        .is_ok_and(|v| v >= 120)
-}
-
 pub fn plain_bf16(form: &dyn Stored) -> Option<bool> {
     match form.name() {
         n if n == F32_FORM.name() => Some(false),
@@ -56,7 +49,7 @@ pub fn plain_bf16(form: &dyn Stored) -> Option<bool> {
     }
 }
 
-pub(crate) fn flag(cond: bool, bit: u32) -> u32 {
+pub fn flag(cond: bool, bit: u32) -> u32 {
     if cond { bit } else { 0 }
 }
 

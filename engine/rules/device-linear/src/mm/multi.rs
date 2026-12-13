@@ -66,40 +66,28 @@ impl FastMmMulti {
     }
 
     fn entry(self) -> &'static str {
-        let k512 = r64_is_k512(self.k, self.ks);
-        match (self.tier, self.dbuf, self.count, self.ks > 1, k512) {
-            (0, _, 2, false, _) => "tessera_mm_mxfp8_r8_m2",
-            (0, _, 3, false, _) => "tessera_mm_mxfp8_r8_m3",
-            (1, _, 2, false, _) => "tessera_mm_mxfp8_r16_m2",
-            (1, _, 3, false, _) => "tessera_mm_mxfp8_r16_m3",
-            (2, _, 2, false, _) => "tessera_mm_mxfp8_r32_m2",
-            (2, _, 3, false, _) => "tessera_mm_mxfp8_r32_m3",
-            (3, false, 2, false, _) => "tessera_mm_mxfp8_r64_m2",
-            (3, false, 3, false, _) => "tessera_mm_mxfp8_r64_m3",
-            (3, true, 2, false, _) => "tessera_mm_mxfp8_r64_dbuf_m2",
-            (3, true, 3, false, _) => "tessera_mm_mxfp8_r64_dbuf_m3",
-            (4, _, 2, false, true) => "tessera_mm_mxfp8_r64_mx8_m2",
-            (4, _, 3, false, true) => "tessera_mm_mxfp8_r64_mx8_m3",
-            (4, _, 2, false, false) => "tessera_mm_mxfp8_r64_mx8_k256_m2",
-            (4, _, 3, false, false) => "tessera_mm_mxfp8_r64_mx8_k256_m3",
-            (0, _, 2, true, _) => "tessera_mm_mxfp8_r8_m2_sk",
-            (0, _, 3, true, _) => "tessera_mm_mxfp8_r8_m3_sk",
-            (1, _, 2, true, _) => "tessera_mm_mxfp8_r16_m2_sk",
-            (1, _, 3, true, _) => "tessera_mm_mxfp8_r16_m3_sk",
-            (2, _, 2, true, _) => "tessera_mm_mxfp8_r32_m2_sk",
-            (2, _, 3, true, _) => "tessera_mm_mxfp8_r32_m3_sk",
-            (3, false, 2, true, _) => "tessera_mm_mxfp8_r64_m2_sk",
-            (3, false, 3, true, _) => "tessera_mm_mxfp8_r64_m3_sk",
-            (3, true, 2, true, _) => "tessera_mm_mxfp8_r64_dbuf_m2_sk",
-            (3, true, 3, true, _) => "tessera_mm_mxfp8_r64_dbuf_m3_sk",
-            (4, _, 2, true, true) => "tessera_mm_mxfp8_r64_mx8_m2_sk",
-            (4, _, 3, true, true) => "tessera_mm_mxfp8_r64_mx8_m3_sk",
-            (4, _, 2, true, false) => "tessera_mm_mxfp8_r64_mx8_k256_m2_sk",
-            (4, _, 3, true, false) => "tessera_mm_mxfp8_r64_mx8_k256_m3_sk",
-            _ => unreachable!("multi supports 2 or 3 outputs"),
-        }
+        let tile = match (self.tier, self.dbuf) {
+            (3, true) => 4,
+            (4, _) if r64_is_k512(self.k, self.ks) => 5,
+            (4, _) => 6,
+            (t, _) => usize::from(t),
+        };
+        MULTI_ENTRIES[tile][usize::from(self.count) - 2][usize::from(self.ks > 1)]
     }
 }
+
+macro_rules! multi_entries {
+    ($($tile:literal),+) => {[$([
+        [concat!("tessera_mm_mxfp8_r", $tile, "_m2"),
+            concat!("tessera_mm_mxfp8_r", $tile, "_m2_sk")],
+        [concat!("tessera_mm_mxfp8_r", $tile, "_m3"),
+            concat!("tessera_mm_mxfp8_r", $tile, "_m3_sk")],
+    ]),+]};
+}
+
+/// Entries by tile, then 2 or 3 outputs, then split.
+const MULTI_ENTRIES: [[[&str; 2]; 2]; 7] =
+    multi_entries!("8", "16", "32", "64", "64_dbuf", "64_mx8", "64_mx8_k256");
 
 fn multi_needs(k: &FastMmMulti) -> Needs {
     let split_pad = if k.ks > 1 { 16 } else { 0 };
@@ -219,28 +207,9 @@ fn multi_load(k: &FastMmMulti, _: usize) -> Option<Load> {
         load.trip.loads = if k512 { 10.25 } else { 3.0 };
         load.trip.width = 16.0;
     } else if k.tier == 3 {
-        let (fl, e4, sh) = if k.dbuf {
-            (192.0, 128.0, 32.0)
-        } else {
-            (320.0, 256.0, 48.0)
-        };
-        load.group_bytes = if k.dbuf {
-            super::MX64_DBUF_SMEM as f64
-        } else {
-            super::MX64_SMEM as f64
-        };
-        let t = &mut load.trip;
+        let smem = [super::MX64_SMEM, super::MX64_DBUF_SMEM][usize::from(k.dbuf)];
         // Every column tile re-reads x, waiting behind the weights.
-        (t.fresh, t.serial) = (0.0, true);
-        (
-            t.held,
-            t.bf16_flops,
-            t.loads,
-            t.width,
-            t.float,
-            t.e4m3,
-            t.shared,
-        ) = (133.0, 8192.0, 20.25, 16.0, fl, e4, sh);
+        super::mx8::mx64_tile_ops(&mut load, k.dbuf, smem, true);
     } else {
         let rows = match k.tier {
             0 => 8,
@@ -273,12 +242,8 @@ fn multi_launches(k: &FastMmMulti, step: &Step) -> Vec<Launch> {
         args.push(step.out_at(c + 1));
     }
     let (n_tile, threads) = if k.tier >= 3 { (64, 256) } else { (16, 128) };
-    let shape = Shape::Grid {
-        across: (k.total_n() / n_tile) * k.ks,
-        down: 1,
-        threads,
-    };
-    vec![Launch { args, shape }]
+    let across = (k.total_n() / n_tile) * k.ks;
+    crate::one_launch(args, Shape::grid((across, 1), threads))
 }
 
 type MultiGroup = (MatmulBase, Vec<(T, T, usize)>, usize, bool);

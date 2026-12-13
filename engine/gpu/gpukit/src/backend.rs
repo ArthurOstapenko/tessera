@@ -80,6 +80,17 @@ fn present(backend: Backend) -> bool {
     let any = |paths: &[&str]| paths.iter().any(|p| std::path::Path::new(p).exists());
     match backend {
         Backend::Metal => cfg!(target_os = "macos"),
+        #[cfg(windows)]
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "SystemRoot locates the OS driver, it is not a tessera setting"
+        )]
+        Backend::Cuda => {
+            std::path::Path::new(&std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into()))
+                .join("System32/nvcuda.dll")
+                .exists()
+        }
+        #[cfg(not(windows))]
         Backend::Cuda => any(&["/dev/nvidiactl", "/proc/driver/nvidia/version"]),
         Backend::Rocm => any(&["/dev/kfd"]),
         // Common Intel display devices must not stop a CPU run.

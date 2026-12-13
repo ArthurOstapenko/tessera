@@ -11,16 +11,20 @@ use tessera_graph::DimName::{self, HeadDim, Heads, Hidden, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, EntryKind, Graph, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{
-    Arg, COMMIT, Compute, Device, PEEK, Pick, Pins, Plan, Shape, Source, Step, lower,
-};
+use tessera_lower::{Arg, COMMIT, Compute, Device, PEEK, Pick, Pins, Plan, Source, Step, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::ragged_delta;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::Model;
 
-fn delta_graph(seqs: u64, [h, kh, dk, dv]: [u64; 4], sc: u64, dt: DType) -> Graph {
+fn delta_graph_kind(
+    seqs: u64,
+    [h, kh, dk, dv]: [u64; 4],
+    sc: u64,
+    dt: DType,
+    scalar_decay: bool,
+) -> Graph {
     let m = Model::new(vec![
         Dim::bounded(Rows, 256),
         Dim::fixed(Seqs, seqs),
@@ -46,7 +50,11 @@ fn delta_graph(seqs: u64, [h, kh, dk, dv]: [u64; 4], sc: u64, dt: DType) -> Grap
         tok(&[KvHeads, HeadDim]),
         tok(&[KvHeads, HeadDim]),
         tok(&[Heads, Hidden]),
-        tok(&[Heads, HeadDim]),
+        if scalar_decay {
+            tok(&[Heads])
+        } else {
+            tok(&[Heads, HeadDim])
+        },
         tok(&[Heads]),
         p(Role::Slots, vec![r.clone()], DType::U32),
         p(Role::Positions, vec![r], DType::U32),
@@ -63,24 +71,16 @@ fn delta_graph(seqs: u64, [h, kh, dk, dv]: [u64; 4], sc: u64, dt: DType) -> Grap
     m.finish([(Role::Logits, &out)])
 }
 
+fn delta_graph(seqs: u64, dims: [u64; 4], sc: u64, dt: DType) -> Graph {
+    delta_graph_kind(seqs, dims, sc, dt, false)
+}
+
 fn src_of(s: &Step) -> &'static str {
     common::fixed_src(s.kernel.source(), Backend::Cuda)
 }
 
 fn step_of<'a>(p: &'a Plan, name: &str) -> &'a Step {
-    common::find_step(p, "fast_delta_rows", Some(name))
-}
-
-fn grid_of(s: &Step) -> (usize, usize, usize) {
-    let Shape::Grid {
-        across,
-        down,
-        threads,
-    } = s.kernel.launches(s)[0].shape
-    else {
-        return (0, 0, 0);
-    };
-    (across, down, threads)
+    common::rule_step(p, "fast_delta_rows", Some(name))
 }
 
 fn batch(
@@ -130,15 +130,6 @@ fn batch(
     )
 }
 
-fn head_rows(x: &[Tensor; 7], k: usize) -> [Tensor; 7] {
-    std::array::from_fn(|i| {
-        let mut sh = x[i].shape.clone();
-        let stride = x[i].bytes().len() / sh[0];
-        sh[0] = k;
-        Tensor::from_bytes(sh, x[i].dtype(), &x[i].bytes()[..k * stride])
-    })
-}
-
 /// Interpreter output of one step of `g`.
 fn want_of(g: &Graph, st: &mut Store, x: &[Tensor]) -> Tensor {
     run_kept(g, &[], st, 0, x).unwrap().remove(0)
@@ -182,24 +173,58 @@ fn fast_delta_wy_knob() {
         );
         assert_ne!(a.kernel.load_key(), b.kernel.load_key());
     }
-    assert_eq!(grid_of(step_of(&p0, "fast_delta_rec")), (4, 8, 128));
+    assert_eq!(common::grid(step_of(&p0, "fast_delta_rec")), (4, 8, 128));
+    // Both WY stages fit 32 KiB SMEM.
+    let dev32 = Device::default()
+        .on(common::test_platform("cuda", "sm_121", 32 * 1024))
+        .with_compute(Compute::Bf16);
+    let p32 = low(&g, 64, &dev32);
+    assert!(step_of(&p32, "fast_delta_prep").kernel.needs().group_bytes <= 32 * 1024);
+    assert!(step_of(&p32, "fast_delta_rec").kernel.needs().group_bytes <= 32 * 1024);
     let d0 = step_of(&low(&g, 4, &dev), "fast_delta_rows").clone();
     let d1 = step_of(&low(&g, 4, &ovr), "fast_delta_rows").clone();
     assert!(!src_of(&d1).starts_with(wy) && d0.kernel.load_key() == d1.kernel.load_key());
-    assert_eq!(grid_of(&d0), (8, 8, 64));
+    assert_eq!(common::grid(&d0), (8, 4, 64));
     for (spec, grid, def) in [
         ("v_split=1", (8, 1, 256), "DEC_WARPS 8\n"),
         ("v_split=2", (8, 2, 128), "DEC_WARPS 4\n"),
-        ("v_split=4", (8, 4, 64), "DEC_VEC 2\n"),
+        ("v_split=8", (8, 8, 64), "FAST_DELTA"),
         ("v_split=5", (8, 5, 64), "DEC_VEC 2\n"),
         ("v_split=16", (8, 16, 32), "DEC_WARPS 1\n"),
-        ("dec_min_blocks=3", (8, 8, 64), "DEC_BLK 3\n"),
+        ("dec_min_blocks=3", (8, 4, 64), "DEC_BLK 3\n"),
         ("v_split=1;dec_min_blocks=8", (8, 1, 256), "DEC_BLK 1\n"),
     ] {
         let st = step_of(&low(&g, 4, &with_knob(&dev, spec)), "fast_delta_rows").clone();
-        assert!(grid_of(&st) == grid && src_of(&st).contains(def));
+        assert!(common::grid(&st) == grid && src_of(&st).contains(def));
         assert_ne!(st.kernel.load_key(), d0.kernel.load_key());
     }
+    let gs = ragged_delta(2, [8, 4, 128, 128], 128);
+    common::assert_bad_knobs(&dev, &["fast_delta_rows:scalar_wy=2"]);
+    let (on, pon) = (
+        with_knob(&dev, "scalar_wy=1"),
+        low(&gs, 64, &with_knob(&dev, "scalar_wy=1")),
+    );
+    let pa = &step_of(&pon, "fast_delta_prep")
+        .kernel
+        .launches(step_of(&pon, "fast_delta_prep"))[0]
+        .args;
+    assert_eq!(
+        (&pa[pa.len() - 3], &pa[pa.len() - 2]),
+        (&Arg::count(1), &Arg::count(0))
+    );
+    assert!(
+        common::has_step(&pon, "fast_delta_rec")
+            && !common::has_step(&low(&gs, 64, &dev), "fast_delta_prep")
+            && !common::has_step(&low(&gs, 4, &on), "fast_delta_rows")
+    );
+    let d120 = Device::default()
+        .on(common::test_platform("cuda", "sm_120", 96 * 1024))
+        .with_compute(Compute::Bf16);
+    let off = with_knob(&d120, "scalar_wy=0");
+    assert!(
+        common::has_step(&low(&gs, 64, &d120), "fast_delta_prep")
+            && !common::has_step(&low(&gs, 64, &off), "fast_delta_prep")
+    );
     let sm75 = Device::default().on(common::test_platform("cuda", "sm_75", 48 * 1024));
     assert!(!common::has_step(&low(&g, 4, &sm75), "fast_delta_rows"));
     step_of(
@@ -237,7 +262,10 @@ fn fast_delta_wy_knob() {
         .into_iter()
         .filter(|s| s.backend == Pick::Gpu(Backend::Cuda));
     for s in cuda {
-        let cdev = Device::guess(&s).with_compute(Compute::Bf16);
+        let mut cdev = Device::guess(&s).with_compute(Compute::Bf16);
+        cdev.knobs
+            .parse("cuda_delta_dec_fast:dec_max_rows=0")
+            .unwrap();
         let d = [16usize, 16, 128, 128];
         let gk = delta_graph(2, [16, 16, 128, 128], 1, DType::F32);
         if !common::has_step(&low(&gk, 1, &cdev), "fast_delta_rows") {
@@ -260,7 +288,7 @@ fn fast_delta_wy_knob() {
             let mut r = open(p0, &s).unwrap();
             for (i, &(sl, po, val, sd)) in steps.iter().enumerate() {
                 let (x, _) = batch(d, sl, po, true, DType::F32, sd);
-                let w = want_of(&gk, &mut st, &head_rows(&x, val));
+                let w = want_of(&gk, &mut st, &common::head_rows(&x, val));
                 if i > 0 {
                     r.replan(&low(&gk, sl.len() as u64, &dv)).unwrap();
                 }
@@ -301,7 +329,7 @@ fn fast_delta_wy_knob() {
         r.feed(&mkv).unwrap();
         r.bind(COMMIT, 4);
         r.submit(cm).unwrap();
-        let _ = want_of(&gk, &mut st, &head_rows(&pk, 2));
+        let _ = want_of(&gk, &mut st, &common::head_rows(&pk, 2));
         let (nxt, _) = batch(d, &[0, 1], &[4, 2], true, DType::F32, 23);
         r.replan(&low(&gk, 2, &cdev)).unwrap();
         let gn = common::run_step(r.as_mut(), &nxt);
@@ -356,7 +384,9 @@ fn fast_delta_rec_knob() {
         &dev,
         &[
             "fast_delta_rows:rec_min_blocks=0",
-            "fast_delta_rows:rec_min_blocks=4",
+            "fast_delta_rows:rec_min_blocks=5",
+            "fast_delta_rows:rec_v_tile=15",
+            "fast_delta_rows:rec_v_tile=33",
         ],
     );
     let (sz_wy, sz_dec) = ([(Rows, 64)], [(Rows, 4)]);
@@ -366,11 +396,11 @@ fn fast_delta_rec_knob() {
     kt(&g, &sz_wy, "fast_delta_rec").check_prefix(&sp, pfx, true);
     kt(&g, &sz_dec, "fast_delta_rows").check_prefix(&sp, pfx, false);
 
-    // sm_90 accepts rec_min_blocks=3, rejects 4, and preserves unset/WY fallback.
+    // sm_90 accepts rec_min_blocks=3, rejects 5.
     let sm90 = Device::default()
         .on(common::test_platform("cuda", "sm_90", 96 * 1024))
         .with_compute(Compute::Bf16);
-    common::assert_bad_knobs(&sm90, &["fast_delta_rows:rec_min_blocks=4"]);
+    common::assert_bad_knobs(&sm90, &["fast_delta_rows:rec_min_blocks=5"]);
     let sm90_kt =
         common::KnobTarget::new(&g, &sz_wy, &sm90, Backend::Cuda, r, Some("fast_delta_rec"));
     sm90_kt.check_prefix(&sp, pfx, true);
@@ -393,6 +423,23 @@ fn fast_delta_rec_knob() {
     );
     assert!(src_of(rec_both).starts_with("#define FAST_DELTA_REC_BLK 1\n"));
     assert_ne!(rec_wy.kernel.load_key(), rec_both.kernel.load_key());
+
+    // rec_v_tile=16 emits FAST_DELTA_REC_V on sm_120 rows>=1024.
+    let v16 = "#define FAST_DELTA_REC_V 16\n";
+    let rec = |n, d| lower(&g, 0, &[(Rows, n)], d).unwrap();
+    let d16 = with_knob(&dev, "rec_v_tile=16");
+    let (p32, p16) = (rec(64, &dev), rec(64, &d16));
+    let (r32, r16) = (
+        step_of(&p32, "fast_delta_rec"),
+        step_of(&p16, "fast_delta_rec"),
+    );
+    assert!(!src_of(r32).contains(v16) && src_of(r16).contains(v16));
+    assert_ne!(r32.kernel.load_key(), r16.kernel.load_key());
+    let sm120 = Device::default()
+        .on(common::test_platform("cuda", "sm_120", 96 * 1024))
+        .with_compute(Compute::Bf16);
+    assert!(!src_of(step_of(&rec(512, &sm120), "fast_delta_rec")).contains(v16));
+    assert!(src_of(step_of(&rec(1024, &sm120), "fast_delta_rec")).contains(v16));
 
     // Plan Rows=32 drives rows= and chip= scoping on 2*Rows graph.
     let g2 = delta_graph(2, [4, 2, 128, 128], 2, DType::F32);
@@ -470,6 +517,74 @@ fn fast_delta_wy_parity() {
         let wu = want_of(&g_odd, &mut Store::default(), &oi);
         let gu = common::run_step(open(p_odd, &s).unwrap().as_mut(), &oi);
         chk(&gu, &wu, wu.len(), (5e-3, 0.9995), "wy_underflow");
+        let gs = ragged_delta(2, [8, 4, 128, 128], 128);
+        let ps = lower(
+            &gs,
+            0,
+            &[(Rows, n as u64)],
+            &with_knob(&cdev, "scalar_wy=1"),
+        )
+        .unwrap();
+        let _ = step_of(&ps, "fast_delta_prep");
+        let (si, _) = batch([8, 4, 128, 128], &sl, &po, false, DType::F32, 81);
+        let ws = want_of(&gs, &mut Store::default(), &si);
+        chk(
+            &common::run_step(open(ps, &s).unwrap().as_mut(), &si),
+            &ws,
+            ws.len(),
+            (5e-3, 0.9995),
+            "wy_sc",
+        );
+        let gs_bf = delta_graph_kind(2, [8, 4, 128, 128], 1, DType::Bf16, true);
+        let ps_bf = lower(
+            &gs_bf,
+            0,
+            &[(Rows, n as u64)],
+            &with_knob(&cdev_bf, "scalar_wy=1"),
+        )
+        .unwrap();
+        let _ = step_of(&ps_bf, "fast_delta_prep");
+        let (mut sbi, mut sbr) = batch([8, 4, 128, 128], &sl, &po, false, DType::Bf16, 82);
+        let wsb = want_of(&gs, &mut Store::default(), &sbr);
+        chk(
+            &common::run_step(open(ps_bf.clone(), &s).unwrap().as_mut(), &sbi),
+            &wsb,
+            wsb.len(),
+            (5e-3, 0.9995),
+            "wy_sc_bf16",
+        );
+        let b40 = ((-40.0f32).to_bits() >> 16) as u16;
+        let neg: Vec<u8> = (0..sbi[3].len()).flat_map(|_| b40.to_le_bytes()).collect();
+        sbi[3] = Tensor::from_bytes(sbi[3].shape.clone(), DType::Bf16, &neg);
+        sbr[3] = Tensor::f32(sbr[3].shape.clone(), vec![-40.0f32; sbr[3].len()]);
+        let wsbu = want_of(&gs, &mut Store::default(), &sbr);
+        chk(
+            &common::run_step(open(ps_bf, &s).unwrap().as_mut(), &sbi),
+            &wsbu,
+            wsbu.len(),
+            (5e-3, 0.9995),
+            "wy_sc_bf16_underflow",
+        );
+        // rec_v_tile=16 parity on BF16, decode, and odd width.
+        let dv_bf = with_knob(&cdev_bf, "rec_v_tile=16");
+        let (bi, br) = batch(d_bf, &sl, &po, true, DType::Bf16, 107);
+        let mut st = Store::default();
+        let wb = want_of(&g_rf, &mut st, &br);
+        let mut r_vt = open(lower(&g_bf, 0, &[(Rows, 73)], &dv_bf).unwrap(), &s).unwrap();
+        let gb = common::run_step(r_vt.as_mut(), &bi);
+        chk(&gb, &wb, wb.len(), (5e-3, 0.9995), "wy_vt16_bf16");
+        r_vt.replan(&lower(&g_bf, 0, &[(Rows, 1)], &dv_bf).unwrap())
+            .unwrap();
+        let (di, dr) = batch(d_bf, &[0], &[73], true, DType::Bf16, 115);
+        let wd = want_of(&g_rf, &mut st, &dr);
+        let gd = common::run_step(r_vt.as_mut(), &di);
+        chk(&gd, &wd, wd.len(), (5e-3, 0.9995), "wy_vt16_dec");
+        let dv_f = with_knob(&cdev, "rec_v_tile=16");
+        let p_vo = lower(&g_odd, 0, &[(Rows, 73)], &dv_f).unwrap();
+        let (oi, _) = batch(d_odd, &sl, &po, true, DType::F32, 123);
+        let wo = want_of(&g_odd, &mut Store::default(), &oi);
+        let go = common::run_step(open(p_vo, &s).unwrap().as_mut(), &oi);
+        chk(&go, &wo, wo.len(), (5e-3, 0.9995), "wy_vt16_odd");
     }
 }
 
@@ -484,7 +599,10 @@ fn fast_delta_multislot_selection() {
         for rows in [1u64, 4, 8, 12, 16, 32, 64] {
             let p = lower(&g, 0, &[(Rows, rows)], &dev).expect("lower");
             let ks: Vec<_> = p.steps.iter().map(|x| x.kernel.name()).collect();
-            let ok = ks.iter().any(|n| n.starts_with("fast_delta_")) && !ks.contains(&"delta_rows");
+            let ok = ks
+                .iter()
+                .any(|n| n.starts_with("fast_delta_") || *n == "cuda_delta_dec_fast")
+                && !ks.contains(&"delta_rows");
             assert!(ok, "s={s} h={h} {dt:?} rows={rows}: got {ks:?}");
         }
     }

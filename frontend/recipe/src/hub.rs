@@ -1,6 +1,6 @@
 //! Model files from Hugging Face, kept by repository and commit.
 
-use crate::dense::{self, SHARD};
+use crate::dense;
 use crate::manifest::{self, Pick};
 use crate::{Error, io, pinned};
 use serde::Deserialize;
@@ -22,7 +22,7 @@ use tessera_frontend_settings::{HUB, resolve};
 const KEEP: [&str; 5] = [".json", ".safetensors", ".jinja", ".txt", ".model"];
 
 /// PyTorch weights, kept only when a repository has no safetensors.
-const PICKLED: [&str; 2] = [".pt", ".bin"];
+const PICKLED: [&str; 3] = [".pt", ".bin", ".ts"];
 
 #[derive(Deserialize)]
 struct Info {
@@ -46,10 +46,10 @@ pub(crate) struct Get<'a> {
 }
 
 /// The file that marks an exlr8 release.
-const EXLR8: &str = "dense/exlr8-vocab.safetensors";
+pub(crate) const EXLR8: &str = "dense/exlr8-vocab.safetensors";
 
 /// The file prefix that marks an exlr8 release with manifests.
-const MANIFESTS: &str = "manifests/exlr8-manifest-";
+pub(crate) const MANIFESTS: &str = "manifests/exlr8-manifest-";
 
 /// The expert width fetched when a recipe names none.
 const WIDTH: u32 = 3;
@@ -90,6 +90,11 @@ pub fn fetch_selected(
     adapters: bool,
 ) -> Result<PathBuf, Error> {
     let (repo, revision) = spec.split_once('@').unwrap_or((spec, "main"));
+    let loader = tessera_frontend_settings::read().model_loader;
+    if let (Some(loader), Files::Whole, false) = (loader, files, pinned(revision)) {
+        let pick = (None, manifest, None, adapters);
+        return crate::loader::snapshot(&loader, (repo, revision), pick, progress);
+    }
     let pinned = match pinned(revision) {
         true => format!("{repo}@{revision}"),
         false => {
@@ -103,7 +108,7 @@ pub fn fetch_selected(
         cache,
         token,
         progress,
-        (None, manifest),
+        (None, manifest, None),
         (files, adapters),
     )
 }
@@ -168,6 +173,7 @@ fn lookup(repo: &str, revision: &str, token: Option<&str>) -> Result<Info, Error
             let page = format!("https://{HUB}/{repo}");
             Error::Refused(repo.into(), format!("access denied: {}", terms(&page)))
         }
+        ureq::Error::Transport(_) if refused(&e) => Error::Http(repo.into(), e.to_string()),
         ureq::Error::Transport(_) => Error::Http(repo.into(), "no network".into()),
         other => http(&api)(other),
     })?;
@@ -179,6 +185,13 @@ fn lookup(repo: &str, revision: &str, token: Option<&str>) -> Result<Info, Error
         return Err(Error::Source(repo.into(), "no weight files"));
     }
     Ok(info)
+}
+
+/// Whether this CPU refused HTTPS, not a network fault.
+pub(crate) fn refused(e: &ureq::Error) -> bool {
+    let cause = std::error::Error::source(e);
+    let kind = cause.and_then(|c| c.downcast_ref::<std::io::Error>());
+    kind.is_some_and(|c| c.kind() == std::io::ErrorKind::Unsupported)
 }
 
 fn get(url: &str, token: Option<&str>) -> Result<ureq::Response, Box<ureq::Error>> {
@@ -360,13 +373,13 @@ pub(crate) fn small_spans(header: &[u8]) -> Vec<(u64, u64)> {
     dense::join(spans, SMALL)
 }
 
-/// `owner/name@commit`, downloaded into `cache` per width or manifest.
+/// `owner/name@commit`, downloaded into `cache` per width, manifest, or file.
 pub(crate) fn snapshot(
     spec: &str,
     cache: &Path,
     token: Option<&str>,
     progress: &Progress,
-    (width, manifest): (Option<u32>, Option<&str>),
+    (width, manifest, file): (Option<u32>, Option<&str>, Option<&str>),
     (files, adapters): (Files, bool),
 ) -> Result<PathBuf, Error> {
     let refuse = || Error::Source(spec.into(), "hf weights are owner/name@<commit>");
@@ -379,10 +392,21 @@ pub(crate) fn snapshot(
     {
         return Err(Error::Source(spec.into(), "unsafe manifest name"));
     }
-    let marker = match (manifest, width) {
-        (Some(name), _) => format!(".complete.{name}"),
-        (None, Some(k)) => format!(".complete.k{k}"),
-        (None, None) => ".complete".into(),
+    if let Some(target) = file
+        && (target.is_empty() || !safe_path(target))
+    {
+        return Err(Error::Source(spec.into(), "unsafe weight file path"));
+    }
+    let loader = tessera_frontend_settings::read().model_loader;
+    if let (Some(loader), Files::Whole) = (loader, files) {
+        let pick = (width, manifest, file, adapters);
+        return crate::loader::snapshot(&loader, (repo, commit), pick, progress);
+    }
+    let marker = match (file, manifest, width) {
+        (Some(target), _, _) => file_marker(target),
+        (None, Some(name), _) => format!(".complete.{name}"),
+        (None, None, Some(k)) => format!(".complete.k{k}"),
+        (None, None, None) => ".complete".into(),
     };
     let light = format!(".no-adapters{marker}");
     let complete = |dir: &Path| complete_snapshot(dir, &marker, &light, adapters);
@@ -412,26 +436,39 @@ pub(crate) fn snapshot(
         progress,
         whole: None,
     };
-    let index = dir.join("model_index.json");
-    let folders = if names.iter().any(|n| n == "model_index.json") {
-        fetch_file(repo, commit, "model_index.json", &dir, get, None)?;
-        Some(components(&index)?)
+    let (read, mut want) = if let Some(target) = file {
+        (Manifest::default(), wanted_file(&names, target)?)
     } else {
-        None
-    };
-    let exlr8 = names.iter().any(|n| n == EXLR8 || n.starts_with(MANIFESTS));
-    let picked = match (exlr8, manifest) {
-        (false, _) => None,
-        (true, Some(name)) => Some(name),
-        (true, None) => sole_manifest(&names),
-    };
-    let read = match picked {
-        Some(name) => read_manifest((repo, commit, name), (&names, &sizes), (&dir, files), get)?,
-        None => Manifest::default(),
-    };
-    let mut want = match exlr8 {
-        true => exlr8_files(&names, width.unwrap_or(WIDTH), picked, &read),
-        false => wanted(&names, folders.as_deref(), adapters),
+        let index = dir.join("model_index.json");
+        let folders = if names.iter().any(|n| n == "model_index.json") {
+            fetch_file(repo, commit, "model_index.json", &dir, get, None)?;
+            Some(components(&index)?)
+        } else {
+            None
+        };
+        let exlr8 = names.iter().any(|n| n == EXLR8 || n.starts_with(MANIFESTS));
+        let picked = match (exlr8, manifest) {
+            (false, _) => None,
+            (true, Some(name)) => Some(name),
+            (true, None) => sole_manifest(&names),
+        };
+        let read = match picked {
+            Some(name) => {
+                read_manifest((repo, commit, name), (&names, &sizes), (&dir, files), get)?
+            }
+            None => Manifest::default(),
+        };
+        if exlr8 {
+            dense::validate_overrides(&names, read.dense_overrides())
+                .map_err(|e| Error::Http(repo.into(), e))?;
+            dense::validate_ple(&names, read.ple_overrides())
+                .map_err(|e| Error::Http(repo.into(), e))?;
+        }
+        let want = match exlr8 {
+            true => exlr8_files(&names, width.unwrap_or(WIDTH), picked, &read),
+            false => wanted(&names, folders.as_deref(), adapters),
+        };
+        (read, want)
     };
     let widths = read.dense();
     if !want.iter().all(|name| safe_path(name)) {
@@ -441,7 +478,7 @@ pub(crate) fn snapshot(
     let mut shards = Vec::new();
     for name in &want {
         let ranged = !widths.is_empty() || dense::partial(&dir.join(name));
-        if let (true, Some(size)) = (name.starts_with(SHARD) && ranged, sizes[*name]) {
+        if let (true, Some(size)) = (dense::is_layer_shard(name) && ranged, sizes[*name]) {
             shards.push((*name, size));
         }
     }
@@ -547,7 +584,7 @@ pub(crate) fn in_lanes<T: Sync>(
 }
 
 /// Diffusers component folders that `model_index.json` names.
-fn components(index: &Path) -> Result<Vec<String>, Error> {
+pub(crate) fn components(index: &Path) -> Result<Vec<String>, Error> {
     let text = std::fs::read_to_string(index).map_err(io(index))?;
     let map: BTreeMap<String, serde_json::Value> = serde_json::from_str(&text)
         .map_err(|e| Error::Http(index.display().to_string(), e.to_string()))?;
@@ -558,6 +595,34 @@ fn components(index: &Path) -> Result<Vec<String>, Error> {
         }
     }
     Ok(folders)
+}
+
+/// Files to fetch for a single named weight file.
+pub(crate) fn wanted_file<'a>(names: &'a [String], target: &str) -> Result<Vec<&'a str>, Error> {
+    if !names.iter().any(|n| n == target) {
+        return Err(Error::Source(
+            target.into(),
+            "weight file not found in repository",
+        ));
+    }
+    let mut out = Vec::new();
+    for name in names {
+        let root_json = !name.contains('/') && name.ends_with(".json");
+        if name == target || root_json {
+            out.push(name.as_str());
+        }
+    }
+    Ok(out)
+}
+
+/// Marker filename for a single-file repository snapshot.
+fn file_marker(target: &str) -> String {
+    let mut out = String::from(".complete.file-");
+    for c in target.chars() {
+        let keep = c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+        out.push(if keep { c } else { '_' });
+    }
+    out
 }
 
 /// Files to fetch, minus diffusers root or unused adapter weights.
@@ -665,17 +730,21 @@ pub(crate) fn exlr8_files<'a>(
     read: &Manifest,
 ) -> Vec<&'a str> {
     let picked = manifest.map(|m| format!("exlr8-manifest-{m}.safetensors"));
+    let keep_dense = dense::selected_files(names, read.dense_overrides());
+    let keep_ple = dense::selected_ple(names, read.ple_overrides());
     let mut out = Vec::new();
     for name in names {
         let keep = match name.split_once('/') {
             None => KEEP.iter().any(|k| name.ends_with(k)),
             Some(("tokenizer-compat", "tokenizer.json" | "chat_template.jinja")) => true,
-            Some(("dense", file)) => file.ends_with(".safetensors"),
+            Some(("codec", "exlr8-codec.safetensors")) => true,
+            Some(("dense", _)) => keep_dense.contains(name.as_str()),
             Some(("manifests", file)) => match &picked {
                 Some(want) => file.ends_with(".json") || file == want,
                 None => file.ends_with(".json") || file.ends_with(".safetensors"),
             },
-            Some(("engram" | "ple", file)) => file.ends_with(".bin") || file.ends_with(".json"),
+            Some(("engram", file)) => file.ends_with(".bin") || file.ends_with(".json"),
+            Some(("ple", _)) => keep_ple.contains(name.as_str()),
             Some(("drafter", file)) => {
                 file.ends_with(".pack") || file.ends_with(".json") || file.ends_with(".safetensors")
             }
@@ -691,7 +760,15 @@ pub(crate) fn exlr8_files<'a>(
 
 /// A relative path that stays inside its directory.
 pub fn safe_path(name: &str) -> bool {
-    !name.starts_with('/') && !name.contains('\\') && !name.split('/').any(|p| p == "..")
+    !name.is_empty()
+        && !name.starts_with('/')
+        && !name.ends_with('/')
+        && !name.contains('\\')
+        && !name.contains(':')
+        && !name.chars().any(char::is_control)
+        && name
+            .split('/')
+            .all(|p| !p.is_empty() && p != "." && p != "..")
 }
 
 /// One repository file into `dir`, unless it is there.
@@ -794,7 +871,7 @@ fn resume(url: &str, part: &Path, get: Get, file: &Step) -> Result<(), Error> {
     let have = held(part);
     let response = match get_from(url, get.token, have) {
         Err(e) if matches!(*e, ureq::Error::Status(416, _)) => return Ok(()),
-        other => other.map_err(|e| refused(url)(*e))?,
+        other => other.map_err(|e| refusal(url)(*e))?,
     };
     let mut out = match response.status() {
         206 => std::fs::OpenOptions::new().append(true).open(part),
@@ -832,7 +909,7 @@ pub(crate) fn http(url: &str) -> impl FnOnce(ureq::Error) -> Error + '_ {
 }
 
 /// Like `http`, but final for statuses more tries cannot fix.
-pub(crate) fn refused(url: &str) -> impl FnOnce(ureq::Error) -> Error + '_ {
+pub(crate) fn refusal(url: &str) -> impl FnOnce(ureq::Error) -> Error + '_ {
     move |e| {
         let page = url.split("/resolve/").next().unwrap_or(url);
         let why = match e {

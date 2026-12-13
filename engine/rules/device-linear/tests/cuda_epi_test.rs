@@ -1,8 +1,8 @@
 //! CUDA sigmoid/tanh, gated epilogue, and 128x128 BF16 matmul tests.
-
 mod common;
-
-use common::{cuda_platform, device_run, draw, floats_weight, packed_weight, parity, same};
+use common::{
+    cuda_plat, cuda_platform, device_run, draw, floats_weight, packed_weight, parity, same,
+};
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
 use tessera_graph::{Act, Dim, DimName::Rows, F16, Graph, Stage};
@@ -10,11 +10,10 @@ use tessera_interp::Tensor;
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, Load as Stored, named};
-use tessera_lower::{Device, Limits, Pins, Platform, Settings, Site, Weight, lower};
+use tessera_lower::{Device, Pins, Platform, Settings, Site, Weight, lower};
 use tessera_mem::trellis;
 use tessera_testkit::graphs::{linear, with_bf16_x, with_epi, with_stage};
 use tessera_testkit::{Noise, cosine_f32, x_pair};
-
 fn gated_graph(k: u64, n: u64, act: Option<Act>, gated: bool) -> Graph {
     let base = linear(&[Dim::bounded(Rows, 4096)], k, n);
     let Some(act) = act else { return base };
@@ -25,16 +24,10 @@ fn gated_graph(k: u64, n: u64, act: Option<Act>, gated: bool) -> Graph {
         false => g,
     }
 }
-
 #[test]
 fn cuda_epi_selection() {
-    let mut cuda = Platform::host(Limits {
-        group_bytes: 48 * 1024,
-        dynamic_group_bytes: 99 * 1024,
-        ..Limits::assumed()
-    });
-    (cuda.backend, cuda.arch, cuda.name) = ("cuda".into(), "sm_120".into(), "RTX PRO 6000".into());
-    (cuda.units, cuda.bandwidth) = (188, 1792e9);
+    let mut cuda = cuda_plat("sm_120", 188, 1792e9, 99 * 1024);
+    (cuda.name, cuda.row.as_mut().unwrap().mxfp8_tile) = ("RTX PRO 6000".into(), None);
     let pins = Pins::default().pin("w", BF16_FORM);
     let dev = Device::default().on(cuda.clone()).pinned(pins.clone());
     let (sig, tan) = (Act::Sigmoid, Act::Tanh);
@@ -82,8 +75,28 @@ fn cuda_epi_selection() {
     for (k, n) in [(2048, 8192), (2048, 4096), (4096, 2048), (2048, 512)] {
         check_ent(k, n, 2048, None, false, false, &d86, wide);
     }
+    let gb10 = cuda_plat("sm_121", 48, 273e9, 99 * 1024);
+    let d121 = Device::default()
+        .on(gb10.clone())
+        .pinned(Pins::default().pin("w", BF16_FORM));
+    check_ent(6144, 128, 4096, None, false, true, &d121, wide);
+    check_ent(6144, 256, 4096, None, false, true, &d121, wide);
+    check_ent(6144, 512, 4096, None, false, true, &d121, big);
+    // Tall CNN 1x1 conv (6400x256x1024) stays on fast_mm_bf16 on GB10.
+    let g_cnn = linear(&[Dim::bounded(Rows, 6400)], 1024, 256);
+    let p_cnn = lower(&g_cnn, 0, &[(Rows, 6400)], &d121).unwrap();
+    assert_eq!(p_cnn.steps[0].kernel.name(), "fast_mm_bf16");
+    // Native F16 activation IO selects fast_mm_f16 with X_F16/Y_F16.
+    let f16_form = named("f16").unwrap();
+    let d_f16 = Device::default().on(gb10).pinned(
+        Pins::default()
+            .pin("w", f16_form)
+            .activations(f16_form)
+            .outputs(f16_form),
+    );
+    let p_f16 = lower(&g_cnn, 0, &[(Rows, 6400)], &d_f16).unwrap();
+    assert_eq!(p_f16.steps[0].kernel.name(), "fast_mm_f16");
 }
-
 #[test]
 fn cuda_epi_gpu_parity() {
     let Some((set, plat)) = cuda_platform() else {
@@ -142,7 +155,6 @@ fn cuda_epi_gpu_parity() {
     check(208, 1280, 1024, None, false, (true, true), big);
     check(320, 2048, 513, sig, true, (true, false), big);
     check(512, 1408, 2048, None, false, (true, true), big);
-
     // Multi-strip serpentine swizzle parity for M-strip and N-strip.
     let sp = Pins::default()
         .pin("w", BF16_FORM)
@@ -166,13 +178,10 @@ fn cuda_epi_gpu_parity() {
             gs.push(gv[r * n + c]);
             ws.push((0..k).map(|t| xu[r * k + t] * wu[c * k + t]).sum::<f32>());
         }
-        assert!(
-            cosine_f32(&gs, &BF16_FORM.roundtrip(&ws)) > 0.9999,
-            "{k}x{n}x{m}"
-        );
+        let want = BF16_FORM.roundtrip(&ws);
+        assert!(cosine_f32(&gs, &want) > 0.9999, "{k}x{n}x{m}");
     }
 }
-
 fn dense_parity(
     set: &Settings,
     platform: &Platform,
@@ -222,7 +231,6 @@ fn dense_parity(
     let (cos, _) = parity(set, plan, &base_g, &ws, &ins, y_bf16);
     assert!(cos >= 0.99999, "{tag}: cos={cos}");
 }
-
 #[test]
 fn cuda_dense_parity() {
     let Some((set, plat)) = cuda_platform() else {
@@ -254,7 +262,6 @@ fn cuda_dense_parity() {
         dense_parity(&set, &plat, form, w, sh, want, &mut rng);
     }
 }
-
 #[test]
 fn cuda_trellis_parity() {
     let Some((settings, platform)) = cuda_platform() else {

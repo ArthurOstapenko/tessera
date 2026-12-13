@@ -5,7 +5,7 @@ pub mod eval;
 pub mod topology;
 pub mod verify;
 
-pub use builder::{MarkovStep, build_gumbel, build_logits, build_markov};
+pub use builder::{MarkovStep, build_gumbel, build_logits, build_markov, build_markov_gumbel};
 pub use topology::SpecTree;
 pub use verify::{
     ResidualTree, SampledVerify, TreeVerify, verify_direct, verify_greedy, verify_gumbel,

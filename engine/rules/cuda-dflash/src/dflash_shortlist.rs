@@ -30,9 +30,23 @@ tessera_device::device_module!(
 tessera_lower::knob_table! {
     kernel "dspark_shortlist" as ShortlistTune;
     enabled = 1, knob 0..=1;
-    walk_min_blocks, knob 1..=1, unset;
-    conf_min_blocks, knob 1..=2, unset;
-    branch_min_blocks, knob 1..=2, unset;
+    walk_min_blocks, knob 1..=3, unset;
+    conf_min_blocks, knob 1..=3, unset;
+    branch_min_blocks, knob 1..=3, unset;
+    walk_warps = 16, knob 4..=32;
+    walk_warps = 32, chip "sm_121";
+    branch_warps = 16, knob 4..=32;
+    branch_k_tile = 0, knob 0..=4096;
+    branch_k_tile = 32, rows 1..=48, chip "sm_121";
+    fast_math = 1, knob 0..=1;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ShortlistCfg {
+    pub min_blocks: Option<u32>,
+    pub warps: u32,
+    pub k_tile: u32,
+    pub fast_math: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -55,9 +69,9 @@ impl Kind {
         }
     }
 
-    fn smem_bytes(self) -> usize {
+    fn smem_bytes(self, warps: usize) -> usize {
         match self {
-            Self::Walk => DS_SMEM_RANK * 4 + DS_WARPS * 8 + 4,
+            Self::Walk => DS_SMEM_RANK * 4 + warps * 8 + 4,
             Self::Conf => DS_WARPS * 4,
             Self::Branch => DS_SMEM_RANK * 4,
         }
@@ -84,7 +98,7 @@ impl Kind {
         self.flags,
         self.mult_bits,
         self.cap_bits,
-        self.min_blocks,
+        self.cfg,
     )),
 )]
 pub(crate) struct DSparkShortlist {
@@ -94,7 +108,7 @@ pub(crate) struct DSparkShortlist {
     pub flags: u16,
     pub mult_bits: u32,
     pub cap_bits: u32,
-    pub min_blocks: Option<u32>,
+    pub cfg: ShortlistCfg,
 }
 
 impl DSparkShortlist {
@@ -107,24 +121,45 @@ impl DSparkShortlist {
         }
     }
 
-    fn grid_x(&self) -> usize {
+    fn threads(&self) -> usize {
         match self.kind {
-            Kind::Walk => self.dims[0],
-            Kind::Conf => self.dims[0] * self.dims[2],
-            Kind::Branch => self.dims[0],
+            Kind::Conf => DS_THREADS,
+            Kind::Walk | Kind::Branch => (self.cfg.warps as usize) * 32,
+        }
+    }
+
+    fn grid(&self) -> (usize, usize) {
+        match self.kind {
+            Kind::Walk => (self.dims[0], 1),
+            Kind::Conf => (self.dims[0] * self.dims[2], 1),
+            Kind::Branch => {
+                let kt = self.cfg.k_tile as usize;
+                let gy = if kt > 0 { self.dims[1].div_ceil(kt) } else { 1 };
+                (self.dims[0], gy)
+            }
         }
     }
 }
 
 fn ds_needs(k: &DSparkShortlist) -> Needs {
-    needs(Backend::Cuda, k.kind.smem_bytes(), DS_THREADS)
+    let threads = k.threads();
+    needs(Backend::Cuda, k.kind.smem_bytes(threads / 32), threads)
 }
 
 fn ds_source(k: &DSparkShortlist) -> Source {
-    shortlist_source_with(
-        k.kind.entry(),
-        k.min_blocks.map(|v| (k.kind.blk_macro(), v as usize)),
-    )
+    let mut defs = Vec::new();
+    if let Some(v) = k.cfg.min_blocks {
+        defs.push((k.kind.blk_macro(), v as usize));
+    }
+    match k.kind {
+        Kind::Walk if k.threads() != DS_THREADS => defs.push(("DS_WALK_THREADS", k.threads())),
+        Kind::Branch if k.threads() != DS_THREADS => defs.push(("DS_BRANCH_THREADS", k.threads())),
+        _ => {}
+    }
+    if !k.cfg.fast_math {
+        defs.push(("DS_FAST_MATH", 0));
+    }
+    shortlist_source_with(k.kind.entry(), defs)
 }
 
 fn ds_bf16(flags: u16, bit: u8) -> bool {
@@ -217,6 +252,7 @@ fn ds_launches(k: &DSparkShortlist, step: &Step) -> Vec<Launch> {
             Arg::count(d3),
             Arg::count(k.strides[0]),
             Arg::count(k.strides[1]),
+            Arg::count(k.cfg.k_tile as usize),
             Arg::count(usize::from(k.flags)),
             Arg::count(k.mult_bits as usize),
             Arg::count(k.cap_bits as usize),
@@ -224,7 +260,7 @@ fn ds_launches(k: &DSparkShortlist, step: &Step) -> Vec<Launch> {
     };
     vec![Launch {
         args,
-        shape: Shape::grid((k.grid_x(), 1), DS_THREADS),
+        shape: Shape::grid(k.grid(), k.threads()),
     }]
 }
 
@@ -270,10 +306,12 @@ fn ds_load(k: &DSparkShortlist, _: usize) -> Option<Load> {
             )
         }
     };
+    let threads = k.threads();
+    let (gx, gy) = k.grid();
     Some(Load {
-        threads: k.grid_x() * DS_THREADS,
-        group: DS_THREADS,
-        group_bytes: k.kind.smem_bytes() as f64,
+        threads: gx * gy * threads,
+        group: threads,
+        group_bytes: k.kind.smem_bytes(threads / 32) as f64,
         trips,
         trip: Ops {
             float: 16.0,
@@ -299,9 +337,28 @@ fn check_shortlist(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if st.enabled() == 0 {
         return None;
     }
-    match_walk(tree, at, opt_u32(st.walk_min_blocks()))
-        .or_else(|| match_conf(tree, at, opt_u32(st.conf_min_blocks())))
-        .or_else(|| match_branch(tree, at, opt_u32(st.branch_min_blocks())))
+    let fast_math = st.fast_math() != 0;
+    let walk_cfg = ShortlistCfg {
+        min_blocks: opt_u32(st.walk_min_blocks()),
+        warps: st.walk_warps() as u32,
+        k_tile: 0,
+        fast_math,
+    };
+    let conf_cfg = ShortlistCfg {
+        min_blocks: opt_u32(st.conf_min_blocks()),
+        warps: DS_WARPS as u32,
+        k_tile: 0,
+        fast_math,
+    };
+    let branch_cfg = ShortlistCfg {
+        min_blocks: opt_u32(st.branch_min_blocks()),
+        warps: st.branch_warps() as u32,
+        k_tile: st.branch_k_tile() as u32,
+        fast_math,
+    };
+    match_walk(tree, at, walk_cfg)
+        .or_else(|| match_conf(tree, at, conf_cfg))
+        .or_else(|| match_branch(tree, at, branch_cfg))
 }
 
 cuda_rule!("cuda_dspark_shortlist", check_shortlist);

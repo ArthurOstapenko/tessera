@@ -34,51 +34,74 @@ fn make_queued(file: &[u8], steer: Steer, jobs: mpsc::Sender<crate::generate::Jo
     }
 }
 
+/// Queues `params` and drops the steps.
+fn ask(queued: &Queued, tokens: Vec<u32>, params: Params) -> Result<(), Error> {
+    queued.generate(tokens, params, Box::new(|_| true))
+}
+
+/// The request field that refuses `params`.
+fn refused(queued: &Queued, params: Params) -> &'static str {
+    let error = ask(queued, vec![0], params).unwrap_err();
+    error.downcast_ref::<Refused>().unwrap().1
+}
+
+/// Thinking params with room for 40 tokens.
+fn thinking(thinking_budget: Option<u32>) -> Params {
+    Params {
+        max_tokens: 40,
+        starts_thinking: true,
+        thinking_budget,
+        ..Params::default()
+    }
+}
+
+type Change = fn(&mut Params);
+
+fn done(tokens: usize, cached: usize) -> Step {
+    Step::Done {
+        text: String::new(),
+        finish: Finish::Stop,
+        tokens,
+        cached,
+    }
+}
+
 #[test]
 fn speculative_engine_gate() {
     let file = br#"{"model": {"type": "WordLevel", "vocab": {"a": 0}, "unk_token": "a"}}"#;
     let (jobs, queue) = mpsc::channel();
     let solo = make_queued(file, Steer::Guided(Some(Arc::new(Open))), jobs.clone());
     let batched = make_queued(file, Steer::Unguided("batched speculative decoding"), jobs);
-    let with = |f: fn(&mut Params)| {
+    let with = |f: Change| {
         let mut p = Params::default();
         f(&mut p);
         p
     };
-    let format = with(|p| {
+    let format: Change = |p| {
         p.format = Some(Format::Object);
         p.penalties.presence = 0.5;
-    });
-    solo.generate(vec![0], format.clone(), Box::new(|_| true))
-        .unwrap();
-    batched
-        .generate(vec![0], with(|p| p.logprobs = Some(2)), Box::new(|_| true))
-        .unwrap();
+    };
+    ask(&solo, vec![0], with(format)).unwrap();
+    ask(&batched, vec![0], with(|p| p.logprobs = Some(2))).unwrap();
     assert!(queue.try_recv().unwrap().request.guide.is_some());
-    for (queued, params, field) in [
+    let cases: [(&Queued, Change, &str); 6] = [
         (&batched, format, "response_format"),
+        (&batched, |p| p.penalties.presence = 0.5, "presence_penalty"),
+        (&batched, |p| p.min_tokens = 4, "min_tokens"),
         (
             &batched,
-            with(|p| p.penalties.presence = 0.5),
-            "presence_penalty",
-        ),
-        (&batched, with(|p| p.min_tokens = 4), "min_tokens"),
-        (
-            &batched,
-            with(|p| p.tool_choice = ToolChoice::Required),
+            |p| p.tool_choice = ToolChoice::Required,
             "tool_choice",
         ),
-        (&solo, with(|p| p.sampling.temperature = 0.8), "temperature"),
+        (&solo, |p| p.sampling.temperature = 0.8, "temperature"),
         (
             &solo,
-            with(|p| p.sampling.think_temperature = Some(0.9)),
+            |p| p.sampling.think_temperature = Some(0.9),
             "think_temperature",
         ),
-    ] {
-        let error = queued
-            .generate(vec![0], params, Box::new(|_| true))
-            .unwrap_err();
-        assert_eq!(error.downcast_ref::<Refused>().unwrap().1, field);
+    ];
+    for (queued, change, field) in cases {
+        assert_eq!(refused(queued, with(change)), field);
     }
     check_stop_token_identity();
 }
@@ -118,12 +141,7 @@ fn check_stop_token_identity() {
             text(2, "<think>"),
             text(2, "é"),
             Step::Spec(want_spec),
-            Step::Done {
-                text: String::new(),
-                finish: Finish::Stop,
-                tokens: 2,
-                cached: 0,
-            },
+            done(2, 0),
         ]
     );
 }
@@ -141,62 +159,48 @@ fn think_limit_markers() {
         starts_thinking: true,
         ..Params::default()
     };
-    let limit = ThinkLimit {
-        open: TokenSeq::one(1),
-        close: TokenSeq::one(2),
+    let limit = |open, close| ThinkLimit {
+        open,
+        close,
         budget: 0,
         inside: true,
     };
-    assert_eq!(think_limit(p.as_ref(), &tok, &params).unwrap(), Some(limit));
     let free = think_limit(p.as_ref(), &tok, &Params::default());
+    assert_eq!(free.unwrap(), None);
+    let mut phase_params = Params {
+        starts_thinking: true,
+        ..Params::default()
+    };
+    phase_params.sampling.think_temperature = Some(0.9);
+    let free = think_phase(p.as_ref(), &tok, &Params::default());
     assert_eq!(free.unwrap(), None);
     // 3-token XTML-style markers are accepted (up to 4 tokens).
     let xtml_cfg = r#"{"response_template":{"fields":{"thinking":{"open":"<|open|> think <|sep|>","close":"<|close|> think <|sep|>"}}}}"#;
     let xtml_p = ResponseParser::from_config(xtml_cfg).unwrap();
     let xtml_open = TokenSeq::from_slice(&[3, 5, 6]).unwrap();
     let xtml_close = TokenSeq::from_slice(&[4, 5, 6]).unwrap();
-    assert_eq!(
-        think_limit(xtml_p.as_ref(), &tok, &params).unwrap(),
-        Some(ThinkLimit {
-            open: xtml_open,
-            close: xtml_close,
-            budget: 0,
-            inside: true,
-        })
-    );
+    for (parser, open, close) in [
+        (&p, TokenSeq::one(1), TokenSeq::one(2)),
+        (&xtml_p, xtml_open, xtml_close),
+    ] {
+        let got = think_limit(parser.as_ref(), &tok, &params).unwrap();
+        assert_eq!(got, Some(limit(open, close)));
+        let inside = true;
+        let got = think_phase(parser.as_ref(), &tok, &phase_params).unwrap();
+        assert_eq!(
+            got,
+            Some(ThinkPhase {
+                open,
+                close,
+                inside
+            })
+        );
+    }
     // Markers exceeding 4 tokens are still refused.
     let long = ResponseParser::from_config(&cfg.replace("</think>", "</think> a a a a")).unwrap();
     for parser in [None, long.as_ref()] {
         let refused = think_limit(parser, &tok, &params).unwrap_err();
         assert_eq!(refused.1, "thinking_budget");
-    }
-    let mut phase_params = Params {
-        starts_thinking: true,
-        ..Params::default()
-    };
-    phase_params.sampling.think_temperature = Some(0.9);
-    let phase = ThinkPhase {
-        open: TokenSeq::one(1),
-        close: TokenSeq::one(2),
-        inside: true,
-    };
-    assert_eq!(
-        think_phase(p.as_ref(), &tok, &phase_params).unwrap(),
-        Some(phase)
-    );
-    assert_eq!(
-        think_phase(xtml_p.as_ref(), &tok, &phase_params).unwrap(),
-        Some(ThinkPhase {
-            open: xtml_open,
-            close: xtml_close,
-            inside: true,
-        })
-    );
-    assert_eq!(
-        think_phase(p.as_ref(), &tok, &Params::default()).unwrap(),
-        None
-    );
-    for parser in [None, long.as_ref()] {
         let refused = think_phase(parser, &tok, &phase_params).unwrap_err();
         assert_eq!(refused.1, "think_temperature");
     }
@@ -211,35 +215,18 @@ fn think_temp_defaults() {
         top_k: Some(20),
         min_p: Some(0.0),
     };
-    let inherited = defaults
-        .resolve(None, None, None, None, None, None)
-        .unwrap();
-    assert_eq!(
-        (inherited.temperature, inherited.think_temperature),
-        (0.6, Some(0.9))
-    );
+    let pick = |temperature, think| {
+        let s = defaults.resolve(temperature, think, None, None, None, None);
+        s.map(|s| (s.temperature, s.think_temperature))
+    };
+    assert_eq!(pick(None, None).unwrap(), (0.6, Some(0.9)));
     for explicit in [0.0, 0.7] {
-        let s = defaults
-            .resolve(Some(explicit), None, None, None, None, None)
-            .unwrap();
-        assert_eq!((s.temperature, s.think_temperature), (explicit, None));
+        assert_eq!(pick(Some(explicit), None).unwrap(), (explicit, None));
     }
-    let both = defaults
-        .resolve(Some(0.6), Some(1.0), None, None, None, None)
-        .unwrap();
-    assert_eq!((both.temperature, both.think_temperature), (0.6, Some(1.0)));
-    let only = defaults
-        .resolve(None, Some(1.0), None, None, None, None)
-        .unwrap();
-    assert_eq!((only.temperature, only.think_temperature), (0.6, Some(1.0)));
+    assert_eq!(pick(Some(0.6), Some(1.0)).unwrap(), (0.6, Some(1.0)));
+    assert_eq!(pick(None, Some(1.0)).unwrap(), (0.6, Some(1.0)));
     for bad in [-0.1, f32::NAN] {
-        assert_eq!(
-            defaults
-                .resolve(None, Some(bad), None, None, None, None)
-                .unwrap_err()
-                .1,
-            "think_temperature"
-        );
+        assert_eq!(pick(None, Some(bad)).unwrap_err().1, "think_temperature");
     }
 }
 
@@ -279,15 +266,11 @@ fn guarded(server: Option<&str>) -> (Queued, mpsc::Receiver<crate::generate::Job
 /// A looping answer's run requests, client ids and last step.
 fn guard_run(mode: &str, after: &[u32]) -> (Vec<tessera_engine::Request>, Vec<u32>, Step) {
     let (queued, queue) = guarded(Some(&format!("{mode},min=4,text=z")));
-    let params = Params {
-        max_tokens: 40,
-        starts_thinking: true,
-        thinking_budget: Some(100),
-        ..Params::default()
-    };
     let (tx, rx) = mpsc::channel();
     let sink = Box::new(move |step| tx.send(step).is_ok());
-    queued.generate(vec![7, 7], params, sink).unwrap();
+    queued
+        .generate(vec![7, 7], thinking(Some(100)), sink)
+        .unwrap();
     let (first, mut engine) = queue.try_recv().unwrap().into_parts();
     assert!(engine(Event::Kept(2)));
     let fed: Vec<bool> = [0, 1, 2, 3]
@@ -332,13 +315,7 @@ fn guard_resumes_run() {
         })
     );
     assert_eq!(ids, [reply, vec![6, 7]].concat());
-    let done = Step::Done {
-        text: String::new(),
-        finish: Finish::Stop,
-        tokens: 15,
-        cached: 2,
-    };
-    assert_eq!(last, done);
+    assert_eq!(last, done(15, 2));
     // A close goes on outside the block.
     let (runs, ids, _) = guard_run("close", &[7]);
     assert_eq!(runs[1].tokens[2 + 13..], [6]);
@@ -350,15 +327,7 @@ fn guard_resumes_run() {
 fn guard_keeps_budget() {
     let (queued, queue) = guarded(Some("phrase,min=4,text=z"));
     let feed = |budget, ids: &[u32]| {
-        let params = Params {
-            max_tokens: 40,
-            starts_thinking: true,
-            thinking_budget: Some(budget),
-            ..Params::default()
-        };
-        queued
-            .generate(vec![7, 7], params, Box::new(|_| true))
-            .unwrap();
+        ask(&queued, vec![7, 7], thinking(Some(budget))).unwrap();
         let (_, mut engine) = queue.try_recv().unwrap().into_parts();
         let fed = ids.iter().all(|&t| engine(Event::Token(t)));
         engine(Event::Done(Reason::Stop));
@@ -379,36 +348,23 @@ fn guard_steps_aside() {
     let (queued, queue) = guarded(Some("phrase,min=4"));
     let logprobs = Params {
         logprobs: Some(1),
-        starts_thinking: true,
-        max_tokens: 40,
-        ..Params::default()
+        ..thinking(None)
     };
-    queued
-        .generate(vec![7], logprobs.clone(), Box::new(|_| true))
-        .unwrap();
+    ask(&queued, vec![7], logprobs.clone()).unwrap();
     let (_, mut engine) = queue.try_recv().unwrap().into_parts();
-    assert!(
-        [0, 1, 2, 3]
-            .repeat(6)
-            .into_iter()
-            .all(|t| engine(Event::Token(t)))
-    );
+    let loops = [0, 1, 2, 3].repeat(6);
+    assert!(loops.into_iter().all(|t| engine(Event::Token(t))));
     let asked = Params {
         loop_guard: crate::loopguard::Ask::On,
         ..logprobs
     };
-    let error = queued
-        .generate(vec![7], asked.clone(), Box::new(|_| true))
-        .unwrap_err();
-    assert_eq!(error.downcast_ref::<Refused>().unwrap().1, "loop_guard");
+    assert_eq!(refused(&queued, asked.clone()), "loop_guard");
     let file = br#"{"model": {"type": "WordLevel", "vocab": {"a": 0}, "unk_token": "a"}}"#;
     let plain = make_queued(file, Steer::Guided(None), mpsc::channel().0);
     let asked = Params {
         logprobs: None,
         ..asked
     };
-    let error = plain
-        .generate(vec![0], asked, Box::new(|_| true))
-        .unwrap_err();
+    let error = ask(&plain, vec![0], asked).unwrap_err();
     assert!(error.to_string().contains("think markers"));
 }

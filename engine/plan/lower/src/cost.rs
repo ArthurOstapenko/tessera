@@ -302,6 +302,11 @@ impl Device {
         self.changed()
     }
 
+    /// Replaces runtime knobs, preserving legacy environment overrides.
+    pub fn set_knobs(&mut self, knobs: &Knobs) {
+        self.knobs = knobs.with_legacy(&self.legacy);
+    }
+
     /// Active lowering recipe captured by this device.
     pub fn recipe(&self) -> Recipe {
         Recipe {

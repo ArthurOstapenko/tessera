@@ -1,5 +1,6 @@
 //! RoCE ports by device name, with GID indexes from sysfs.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,75 @@ pub fn port(spec: &str) -> Result<Port, Error> {
 /// Comma-separated specs, in lane order.
 pub fn ports(specs: &str) -> Result<Vec<Port>, Error> {
     specs.split(',').map(port).collect()
+}
+
+/// Active RoCE v2 IPv4 addresses with PCIe root.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn roce_ports() -> BTreeMap<Ipv4Addr, (Port, usize)> {
+    roce_ports_in(Path::new(SYSFS))
+}
+
+/// Active RoCE v2 IPv4 ports under sysfs `root`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn roce_ports_in(root: &Path) -> BTreeMap<Ipv4Addr, (Port, usize)> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return BTreeMap::new();
+    };
+    let mut devs: Vec<String> = entries
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    devs.sort();
+    let mut rows = Vec::new();
+    let mut doms = BTreeSet::new();
+    for dev in devs {
+        let state = fs::read_to_string(root.join(&dev).join("ports/1/state")).unwrap_or_default();
+        if !state.contains("ACTIVE") {
+            continue;
+        }
+        let Ok(found) = gids(root, &dev) else {
+            continue;
+        };
+        let dom = pci_domain(root, &dev);
+        for (gid, addr) in found {
+            if !addr.is_unspecified() {
+                doms.insert(dom.clone());
+                rows.push((
+                    addr,
+                    Port {
+                        device: dev.clone(),
+                        gid,
+                    },
+                    dom.clone(),
+                ));
+            }
+        }
+    }
+    let doms: Vec<String> = doms.into_iter().collect();
+    let mut out = BTreeMap::new();
+    for (addr, port, dom) in rows {
+        let root_idx = doms.binary_search(&dom).unwrap_or(0);
+        out.entry(addr).or_insert((port, root_idx));
+    }
+    out
+}
+
+/// PCI domain prefix for an RDMA device under `root`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn pci_domain(root: &Path, device: &str) -> String {
+    let link = root.join(device).join("device");
+    let target = fs::canonicalize(&link)
+        .or_else(|_| fs::read_link(&link))
+        .unwrap_or(link);
+    let Some(name) = target.file_name().and_then(|n| n.to_str()) else {
+        return String::new();
+    };
+    if name.bytes().filter(|&b| b == b':').count() == 2 {
+        name.split_once(':')
+            .map_or(String::new(), |(dom, _)| dom.to_string())
+    } else {
+        String::new()
+    }
 }
 
 /// Unidirectional aggregate bytes/s of `fabric` from sysfs.

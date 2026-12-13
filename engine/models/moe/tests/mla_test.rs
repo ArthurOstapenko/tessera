@@ -28,6 +28,7 @@ fn indexer_rotates_prefix() {
         }),
         eps: 1e-5,
         multimodal: false,
+        tree_verify: false,
     };
     let g = program::<Moe>(&cfg);
     let ropes = |g: &tessera_graph::Graph, want: Pairs| {
@@ -257,6 +258,7 @@ fn glm53_tp3_ragged() {
         index: None,
         eps: 1e-5,
         multimodal: false,
+        tree_verify: false,
     };
     let g = stepper::<RotatedMoe>(&cfg);
     let parts = Parts::even(3);
@@ -296,19 +298,16 @@ fn rotated_moe_gauge_taps() {
     use tessera_models_moe::mla::RotatedMoe;
     let mut cfg = Config {
         stack: Stack::sized([32, 128, 2, 2, 16, 128], 1, 8),
-        dense_layers: 1,
         nope: 8,
         rope: 8,
-        rope_theta: 10_000.0,
         q_latent: 16,
         latent: 16,
         dense_ffn: 128,
         experts: 2,
         top_k: 1,
         route_scale: 1.0,
-        index: None,
         eps: 1e-5,
-        multimodal: false,
+        ..Config::deepseek_small()
     };
     let plain_g = stepper::<RotatedMoe>(&cfg);
     cfg.stack.taps = vec![2, 1002];

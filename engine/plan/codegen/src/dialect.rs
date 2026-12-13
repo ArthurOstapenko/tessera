@@ -277,6 +277,23 @@ const HIP_ROUND_F16: &str = "f_fn float f_rounded_f16(float x) {
 }
 ";
 
+/// gfx950 has OCP FP8. gfx94x uses FNUZ instead.
+fn hip_round_e4m3(soft: &str) -> String {
+    format!(
+        "#if defined(__gfx950__)
+f_fn float f_rounded_e4m3(float x) {{
+    float v = __builtin_fminf(448.0f, __builtin_fmaxf(-448.0f, x));
+    v = __builtin_isnan(x) ? x : v;
+    // Match software rounding of negative zero.
+    u32 p = __builtin_amdgcn_cvt_pk_fp8_f32(v + 0.0f, v + 0.0f, 0u, false);
+    return __builtin_amdgcn_cvt_f32_fp8(p, 0);
+}}
+#else
+{soft}#endif
+"
+    )
+}
+
 /// Metal native `half` bits for `to_f16`.
 const METAL_TO_F16: &str = "f_fn u32 f_f16_bits(float x) {
     return (u32)as_type<u16>((half)clamp(x, -65504.0f, 65504.0f));
@@ -442,7 +459,7 @@ fn rounded_with(
     eb: [u32; 2],
     top: f32,
     arch: u32,
-    hip_text: Option<&str>,
+    hip_text: fn(&str) -> String,
     cuda: &str,
 ) -> [String; 2] {
     let name = format!("f_rounded_{call}");
@@ -452,13 +469,7 @@ fn rounded_with(
         "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= {arch}\n{cuda}#else\n{soft}#endif\n"
     );
     let alias = format!("#define f_round_{call}(x) {name}(x)\n");
-    let hip_body = hip_text.unwrap_or(&soft);
-    [metal + &alias, hip(hip_body, &gated) + &alias]
-}
-
-/// `f_{call}(x)` by soft rounding, or CUDA's own text from `arch`.
-fn rounded(call: &str, eb: [u32; 2], top: f32, arch: u32, cuda: &str) -> [String; 2] {
-    rounded_with(call, eb, top, arch, None, cuda)
+    [metal + &alias, hip(&hip_text(&soft), &gated) + &alias]
 }
 
 /// `f_pair_bf16` in integer steps, reading float bits with `bits`.
@@ -557,6 +568,12 @@ fn narrow_stores(dialect: Dialect) -> String {
 }}
 "
     );
+    let store4_f16 = format!(
+        "f_fn void f_store4_f16({addr}u16 *p, float4 v) {{
+    *({addr}uint2 *)p = {make_u2}(f_to_f16(v.x) | (f_to_f16(v.y) << 16), f_to_f16(v.z) | (f_to_f16(v.w) << 16));
+}}
+"
+    );
     let soft_store4_e4m3 = format!(
         "f_fn void f_store4_e4m3({addr}u8 *p, float4 v) {{
     *({addr}u32 *)p = (u32)f_to_e4m3(v.x) | ((u32)f_to_e4m3(v.y) << 8)
@@ -576,13 +593,18 @@ f_fn void f_store4_bf16(device u16 *p, float4 v) {{
 }}
 #else
 {SOFT_TO_BF16}{store4_bf16}#endif
+f_fn void f_store4_f16(device u16 *p, float4 v) {{
+    *(device half4 *)p = half4(clamp(v, -65504.0f, 65504.0f));
+}}
 "
         );
         return format!("{metal_bf16}{soft_e4m3}{soft_store4_e4m3}");
     }
     if dialect == Dialect::OpenCl {
         let encode = fast_to_e4m3(false);
-        return format!("#define fmaf fma\n{SOFT_TO_BF16}{encode}{soft_store4_e4m3}{store4_bf16}");
+        return format!(
+            "#define fmaf fma\n{SOFT_TO_BF16}{encode}{soft_store4_e4m3}{store4_bf16}{store4_f16}"
+        );
     }
     let cuda_bf16 = format!(
         "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -614,7 +636,7 @@ f_fn void f_store4_e4m3(u8 *p, float4 v) {{
     );
     let bf16 = hip(SOFT_TO_BF16, &cuda_bf16);
     let e4m3 = hip(&format!("{soft_e4m3}{soft_store4_e4m3}"), &cuda_e4m3);
-    format!("{bf16}{e4m3}{store4_bf16}")
+    format!("{bf16}{e4m3}{store4_bf16}{store4_f16}")
 }
 
 /// The text before every kernel in `dialect`.

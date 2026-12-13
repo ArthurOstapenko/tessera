@@ -165,9 +165,15 @@ fn rg_source(k: &RocmRouteGemv) -> Source {
 }
 
 fn rg_shape(k: &RocmRouteGemv) -> Shape {
+    let swi_base = k.width + usize::from(k.has_scale);
     let swi_g = k.swi_n.min(k.max_groups);
+    let across = if k.rows > 1 {
+        swi_base.div_ceil(2).max(swi_g)
+    } else {
+        swi_base + swi_g
+    };
     Shape::Grid {
-        across: k.width + usize::from(k.has_scale) + swi_g,
+        across,
         down: 1,
         threads: k.tune.warps() * 32,
     }
@@ -302,10 +308,7 @@ fn rg_load(k: &RocmRouteGemv, _: usize) -> Option<Load> {
 }
 
 fn only_use(tree: &Tree, t: T) -> bool {
-    let uses = ((t.0 + 1)..tree.len() as u32)
-        .filter(|&u| tree.node(T(u)).args.contains(&t))
-        .count();
-    uses == 1 && !tree.outputs.iter().any(|(o, _)| *o == t)
+    tree.readers_of(t).len() == 1 && !tree.outputs.iter().any(|(o, _)| *o == t)
 }
 
 fn find_bias(tree: &Tree, top_x: T, scores: T, width: usize) -> Option<Option<(T, bool, bool)>> {

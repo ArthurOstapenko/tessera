@@ -1,0 +1,204 @@
+// Intel Xe2 streaming narrow-N BF16/F32 matmul.
+
+#ifndef ROW_N
+#define ROW_N 1u
+#endif
+
+#define NARROW_NSG 8u
+#define NARROW_TG 128u
+#define NARROW_STEP 1024u
+
+static inline ushort8 load8u16(global const ushort *p) {
+    return as_ushort8(vload4(0, (global const uint *)p));
+}
+
+static inline float dot8_bf(ushort8 xv, ushort8 wv) {
+    float acc = bf2f(xv.s0) * bf2f(wv.s0);
+    acc = fma(bf2f(xv.s1), bf2f(wv.s1), acc);
+    acc = fma(bf2f(xv.s2), bf2f(wv.s2), acc);
+    acc = fma(bf2f(xv.s3), bf2f(wv.s3), acc);
+    acc = fma(bf2f(xv.s4), bf2f(wv.s4), acc);
+    acc = fma(bf2f(xv.s5), bf2f(wv.s5), acc);
+    acc = fma(bf2f(xv.s6), bf2f(wv.s6), acc);
+    return fma(bf2f(xv.s7), bf2f(wv.s7), acc);
+}
+
+static inline float dot8_f32(float4 lo, float4 hi, ushort8 wv) {
+    float acc = lo.x * bf2f(wv.s0);
+    acc = fma(lo.y, bf2f(wv.s1), acc);
+    acc = fma(lo.z, bf2f(wv.s2), acc);
+    acc = fma(lo.w, bf2f(wv.s3), acc);
+    acc = fma(hi.x, bf2f(wv.s4), acc);
+    acc = fma(hi.y, bf2f(wv.s5), acc);
+    acc = fma(hi.z, bf2f(wv.s6), acc);
+    return fma(hi.w, bf2f(wv.s7), acc);
+}
+
+static inline float narrow_round(float v) {
+    return bf2f(f2bf(v));
+}
+
+static inline float narrow_other(global const uchar *p, ulong at, uint wide) {
+    if (wide != 0u) {
+        return bf2f(((global const ushort *)p)[at]);
+    }
+    return ((global const float *)p)[at];
+}
+
+static inline float narrow_act(uint mode, float t) {
+    if (mode == 1u) {
+        return t / (1.0f + exp(-t));
+    }
+    if (mode == 2u) {
+        return 1.0f / (1.0f + exp(-t));
+    }
+    if (mode == 3u) {
+        return tanh(t);
+    }
+    return fmax(t, 0.0f);
+}
+
+static inline float narrow_finish(
+    float acc, global const uchar *other, ulong at, uint col,
+    uint mode, float pre, float post, uint flags) {
+    if ((flags & 2u) != 0u) {
+        acc = narrow_round(acc);
+    }
+    if (mode >= 5u) {
+        ulong spot = (mode == 5u) ? (ulong)col : at;
+        return acc + narrow_other(other, spot, flags & 1u);
+    }
+    if (mode == 0u) {
+        return post * (pre * acc);
+    }
+    float t = pre * acc;
+    if ((flags & 4u) != 0u) {
+        t = narrow_round(t);
+    }
+    float v = narrow_act(mode, t);
+    if ((flags & 8u) != 0u) {
+        v = narrow_round(v);
+    }
+    return post * v;
+}
+
+static inline void narrow_store(global uchar *out, ulong at, float v) {
+#if Y_BF16
+    ((global ushort *)out)[at] = f2bf(v);
+#else
+    ((global float *)out)[at] = v;
+#endif
+}
+
+#define NARROW_ARGS \
+    global const uchar *xp, \
+    global const ushort *w, \
+    global const uchar *other, \
+    global uchar *out, \
+    uint m, \
+    uint n, \
+    uint k, \
+    uint mode, \
+    float pre, \
+    float post, \
+    uint flags
+
+#if NARROW_ROWS == 0
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void INTEL_MM_NARROW_ENTRY(NARROW_ARGS) {
+    uint col = get_group_id(0);
+    uint row = get_group_id(1);
+    if (row >= m || col >= n) {
+        return;
+    }
+    uint lid = get_local_id(0);
+    uint sg = get_sub_group_id();
+    local float part[NARROW_NSG];
+    global const ushort *wr = w + (ulong)col * k;
+    global const ushort *xr = (global const ushort *)xp + (ulong)row * k;
+    global const float *xf = (global const float *)xp + (ulong)row * k;
+    float acc = 0.0f;
+    for (uint i = lid * 8u; i < k; i += NARROW_STEP) {
+        ushort8 wv = load8u16(wr + i);
+#if X_BF16
+        acc += dot8_bf(load8u16(xr + i), wv);
+#else
+        acc += dot8_f32(vload4(0, xf + i), vload4(0, xf + i + 4u), wv);
+#endif
+    }
+    float whole = sub_group_reduce_add(acc);
+    if (get_sub_group_local_id() == 0u) {
+        part[sg] = whole;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid == 0u) {
+        float sum = 0.0f;
+        for (uint j = 0u; j < NARROW_NSG; j++) {
+            sum += part[j];
+        }
+        ulong at = (ulong)row * n + col;
+        narrow_store(out, at, narrow_finish(sum, other, at, col, mode, pre, post, flags));
+    }
+}
+
+#else
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void INTEL_MM_NARROW_ENTRY(NARROW_ARGS) {
+    uint row = get_group_id(0);
+    if (row >= m) {
+        return;
+    }
+    uint lid = get_local_id(0);
+    uint sg = get_sub_group_id();
+    uint lane = get_sub_group_local_id();
+    local float part[NARROW_NSG][ROW_N];
+    global const ushort *xr = (global const ushort *)xp + (ulong)row * k;
+    global const float *xf = (global const float *)xp + (ulong)row * k;
+    float acc[ROW_N];
+    #pragma unroll
+    for (uint c = 0u; c < ROW_N; c++) {
+        acc[c] = 0.0f;
+    }
+    for (uint i = lid * 8u; i < k; i += NARROW_STEP) {
+#if X_BF16
+        ushort8 xv = load8u16(xr + i);
+#else
+        float4 x0 = vload4(0, xf + i);
+        float4 x1 = vload4(0, xf + i + 4u);
+#endif
+        #pragma unroll
+        for (uint c = 0u; c < ROW_N; c++) {
+            if (c < n) {
+                ushort8 wv = load8u16(w + (ulong)c * k + i);
+#if X_BF16
+                acc[c] += dot8_bf(xv, wv);
+#else
+                acc[c] += dot8_f32(x0, x1, wv);
+#endif
+            }
+        }
+    }
+    #pragma unroll
+    for (uint c = 0u; c < ROW_N; c++) {
+        if (c < n) {
+            float t = sub_group_reduce_add(acc[c]);
+            if (lane == 0u) {
+                part[sg][c] = t;
+            }
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < n) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (uint j = 0u; j < NARROW_NSG; j++) {
+            sum += part[j][lid];
+        }
+        ulong at = (ulong)row * n + lid;
+        narrow_store(out, at, narrow_finish(sum, other, at, lid, mode, pre, post, flags));
+    }
+}
+
+#endif

@@ -105,6 +105,38 @@ impl TapsBuf {
             }
         }
     }
+
+    /// Selects `indices` rows, keeping device zero-copy when contiguous.
+    pub fn select_rows(
+        mut self,
+        runner: &dyn Run,
+        indices: &[usize],
+        width: usize,
+    ) -> Result<Self, Error> {
+        if width == 0 && !indices.is_empty() {
+            return Err(Error::Sizing);
+        }
+        let len = self.rows(width);
+        if indices.iter().any(|&i| i >= len) {
+            return Err(Error::Sizing);
+        }
+        if indices.iter().enumerate().all(|(pos, &idx)| idx == pos) {
+            self.keep_rows(indices.len(), width);
+            return Ok(self);
+        }
+        let host = self.into_host(runner, width)?;
+        let cap = indices.len().checked_mul(width).ok_or(Error::Sizing)?;
+        let mut out = Vec::with_capacity(cap);
+        for &idx in indices {
+            let lo = idx.checked_mul(width).ok_or(Error::Sizing)?;
+            let hi = lo.checked_add(width).ok_or(Error::Sizing)?;
+            if hi > host.len() {
+                return Err(Error::Sizing);
+            }
+            out.extend_from_slice(&host[lo..hi]);
+        }
+        Ok(TapsBuf::Host(out))
+    }
 }
 
 /// Default max rows staged on device per slot.
