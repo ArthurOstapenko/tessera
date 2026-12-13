@@ -16,6 +16,9 @@ tessera_device::device_module!(
     expand_source = Cuda("lora_expand.kernel", include_str!("expand.cu"))
 );
 
+/// Threads per block.
+const THREADS: usize = 128;
+
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "cuda_lora_expand",
@@ -29,10 +32,13 @@ tessera_device::device_module!(
     },
     emits = x_accepts(self.output, form),
     order = Order::PerConfig,
-    needs = Needs { mxfp8_tile: true, ..needs(Backend::Cuda, 0, 128) },
-    source = expand_source("lora_expand", io_defs([], self.x, self.output, self.base)),
+    needs = Needs { mxfp8_tile: true, ..needs(Backend::Cuda, 0, THREADS) },
+    source = expand_source(
+        "lora_expand",
+        io_defs([("LORA_EXPAND_THREADS", THREADS)], self.x, self.output, self.base),
+    ),
     launches = launch,
-    shape = Shape::grid((self.n/64, self.m.div_ceil(64)), 128),
+    shape = Shape::grid((self.n/64, self.m.div_ceil(64)), THREADS),
     load = traffic,
     load_key = load_key((self.m, self.n, self.k, self.x, self.base, self.output)),
     unproven,
@@ -57,8 +63,8 @@ fn launch(k: &Expand, step: &Step) -> Vec<Launch> {
 fn traffic(k: &Expand, _: usize) -> Option<Load> {
     let out = k.m * k.n;
     Some(Load {
-        threads: k.m.div_ceil(64) * (k.n / 64) * 128,
-        group: 128,
+        threads: k.m.div_ceil(64) * (k.n / 64) * THREADS,
+        group: THREADS,
         trips: (k.k / 16) as f64,
         trip: Ops {
             bf16_flops: 1024.,

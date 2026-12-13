@@ -39,7 +39,7 @@ TESSERA_FN void load_x(u32* dst, const mma::x_t* x, u32 row, u32 m, u32 k, u32 o
 }
 }
 
-extern "C" __global__ __launch_bounds__(256) void lora_base(
+extern "C" __global__ __launch_bounds__(LORA_THREADS) void lora_base(
     const mma::x_t* __restrict__ x, const u8* __restrict__ w, mma::y_t* __restrict__ y,
     u32 m, u32 n, u32 k) {
     __shared__ LoTile sm;

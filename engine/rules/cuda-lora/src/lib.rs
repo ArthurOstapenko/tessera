@@ -90,7 +90,11 @@ const SHARED: usize = 2 * 2 * 128 * 16 * 4;
     order = Order::PerConfig,
     needs = Needs { mxfp8_tile: true, ..needs(Backend::Cuda, SHARED, THREADS) },
     source = lora_source("lora_base", io_defs(
-        [("LORA_GROUP", self.group), ("LORA_HEAD", tessera_mem::mxfp8_tile::HEAD)]
+        [
+            ("LORA_THREADS", THREADS),
+            ("LORA_GROUP", self.group),
+            ("LORA_HEAD", tessera_mem::mxfp8_tile::HEAD),
+        ]
             .into_iter().chain(rs_def(self.form)),
         self.x_bf16, self.y_bf16, false,
     )),

@@ -16,7 +16,7 @@ TESSERA_FN u32 xpair(const mma::x_t* x, u32 row, u32 m, u32 k, u32 i) {
 }
 }
 
-extern "C" __global__ __launch_bounds__(128) void lora_expand(
+extern "C" __global__ __launch_bounds__(LORA_EXPAND_THREADS) void lora_expand(
     const mma::x_t* __restrict__ x, const u16* __restrict__ w, const mma::o_t* __restrict__ base,
     mma::y_t* __restrict__ out, u32 m, u32 n, u32 k) {
     u32 lane = threadIdx.x & 31, g = lane >> 2, t = (lane & 3)*2;
