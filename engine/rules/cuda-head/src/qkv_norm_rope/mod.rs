@@ -202,7 +202,7 @@ fn peel_qkv_slice(
     positions: usize,
     row_w: usize,
 ) -> Option<(T, usize, usize)> {
-    crate::peel_row_slice(tree, orig, positions, row_w, 4)
+    tessera_lower::sites::peel_row_slice(tree, orig, positions, row_w, 4)
 }
 
 pub(crate) fn match_mrope_head(tree: &Tree, at: T) -> Option<MropeHead> {

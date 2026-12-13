@@ -334,8 +334,7 @@ fn check_packed(
     };
     let qw = a.heads * a.width;
     let kvw = a.kv_heads * a.width;
-    let peel =
-        |t, w| tessera_cuda_head::peel_row_slice(tree, t, a.queries, w, 8).unwrap_or((t, w, 0));
+    let peel = |t, w| sites::peel_row_slice(tree, t, a.queries, w, 8).unwrap_or((t, w, 0));
     let (q, qs, qo) = peel(site.q, qw);
     let (k, ks, ko) = peel(site.k, kvw);
     let (v, vs, vo) = peel(site.v, kvw);
@@ -368,12 +367,10 @@ fn check_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     check_packed(tree, at, true, None)
 }
 
-fn propose_o(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    tessera_cuda_head::xpre_o_drafts(tree, at, |attn, mkl| {
-        Some(vec![check_packed(tree, attn, false, Some(mkl))?.ok()?])
-    })
+/// Packed CUDA attention ways that write `o` tiles.
+pub fn packed_o_ways(tree: &Tree, attn: T, mkl: [usize; 3]) -> Option<Vec<Vec<Draft>>> {
+    Some(vec![check_packed(tree, attn, false, Some(mkl))?.ok()?])
 }
 
-cuda_rule!("flash_packed_cuda_o", propose_o);
 cuda_rule!("flash_packed_cuda", check = check_cuda);
 rocm_rule!("flash_packed_rocm", check = check_rocm);

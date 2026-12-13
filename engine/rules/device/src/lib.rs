@@ -31,6 +31,9 @@ pub const CUDA_LACKS: &[tessera_lower::Backend] = Backend::Cuda.others();
 
 /// Non-ROCm backends skipped by ROCm-only rules.
 pub const ROCM_LACKS: &[tessera_lower::Backend] = Backend::Rocm.others();
+
+/// Shared attention loads and width 256 MXFP8 output.
+pub const ATTN_XPRE: (&str, &str) = ("attn_xpre.cuh", include_str!("attn_xpre.cuh"));
 #[doc(hidden)]
 pub use tessera_lower as __lower;
 

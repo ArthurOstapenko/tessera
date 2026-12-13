@@ -31,17 +31,14 @@ mod swiglu_mxfp8;
 mod trellis_multi;
 mod ws_mm;
 
-pub const ATTN_XPRE: (&str, &str) = ("attn_xpre.cuh", include_str!("attn_xpre.cuh"));
-
 pub use dualhead::SCREEN_KERNEL;
 pub use packed_d256_fp8::{QkvRope, match_qkv_rope, xpre_o_drafts};
 pub use qkv_norm_rope::MropeHead;
 
 use tessera_cuda_linear::mxfp8_prefill as pf;
 use tessera_device::module_text as kernel_text;
-use tessera_graph::{Op, View};
 use tessera_linear::{Epi, MatmulBase};
-use tessera_lower::{Draft, Read, T, Term, Tree};
+use tessera_lower::{Draft, Read, Tree};
 
 pub(crate) fn pack_flags(bits: &[(bool, u32)]) -> u32 {
     bits.iter()
@@ -136,39 +133,4 @@ pub(crate) fn bf16_defs(
         .into_iter()
         .filter_map(|(on, k)| on.then_some((k, 1)))
         .collect()
-}
-
-/// The source, row width and start of a row slice.
-pub fn peel_row_slice(
-    tree: &Tree,
-    orig: T,
-    rows: usize,
-    row_w: usize,
-    align: usize,
-) -> Option<(T, usize, usize)> {
-    let form = tree.node(orig).form.name();
-    let mut cur = orig;
-    while !tree.root(cur) && matches!(tree.node(cur).term, Term::Op(Op::View(View::Reshape(_)))) {
-        cur = tree.node(cur).args[0];
-    }
-    if !tree.root(cur)
-        && let Term::Op(Op::View(View::Slice { axis, start, len })) = &tree.node(cur).term
-    {
-        let src = tree.node(cur).args[0];
-        let sh = &tree.node(src).shape;
-        let last = sh.last().copied().unwrap_or(0);
-        if (*axis as usize) + 1 == sh.len()
-            && tree.node(src).form.name() == form
-            && tree.elements(src) == rows * last
-            && last.is_multiple_of(align)
-            && let Some(st) = tree.eval(start).and_then(|v| usize::try_from(v).ok())
-            && let Some(ln) = tree.eval(len).and_then(|v| usize::try_from(v).ok())
-            && ln == row_w
-            && st.is_multiple_of(align)
-            && st + row_w <= last
-        {
-            return Some((src, last, st));
-        }
-    }
-    None
 }

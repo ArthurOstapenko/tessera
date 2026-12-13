@@ -461,7 +461,7 @@ pub fn match_qkv_rope(tree: &Tree, at: T, site: &sites::Attend, x_bf16: bool) ->
         return None;
     }
     let (v_src, v_stride, v_off) =
-        crate::peel_row_slice(tree, site.v, a.queries, a.kv_heads * 256, 8)?;
+        tessera_lower::sites::peel_row_slice(tree, site.v, a.queries, a.kv_heads * 256, 8)?;
     if q.src != v_src
         || k.src != v_src
         || (q.src_stride4 as usize) * 4 != v_stride
@@ -598,12 +598,12 @@ fn build_attn_drafts(
     }
     let qw = a.heads * 256;
     let kvw = a.kv_heads * 256;
-    let (q, qs, qo) =
-        crate::peel_row_slice(tree, site.q, a.queries, qw, 8).unwrap_or((site.q, qw, 0));
-    let (k, ks, ko) =
-        crate::peel_row_slice(tree, site.k, a.queries, kvw, 8).unwrap_or((site.k, kvw, 0));
-    let (v, vs, vo) =
-        crate::peel_row_slice(tree, site.v, a.queries, kvw, 8).unwrap_or((site.v, kvw, 0));
+    let (q, qs, qo) = tessera_lower::sites::peel_row_slice(tree, site.q, a.queries, qw, 8)
+        .unwrap_or((site.q, qw, 0));
+    let (k, ks, ko) = tessera_lower::sites::peel_row_slice(tree, site.k, a.queries, kvw, 8)
+        .unwrap_or((site.k, kvw, 0));
+    let (v, vs, vo) = tessera_lower::sites::peel_row_slice(tree, site.v, a.queries, kvw, 8)
+        .unwrap_or((site.v, kvw, 0));
     let prep = Draft::new(
         PackedD256Fp8Prep {
             m: a.queries,
@@ -731,5 +731,13 @@ pub fn xpre_o_drafts(
     Some(drafts)
 }
 
+/// The `o` GEMM on packed BF16 attention tiles.
+fn packed_o(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    xpre_o_drafts(tree, at, |attn, mkl| {
+        tessera_cuda_rocm_attention::packed_o_ways(tree, attn, mkl)
+    })
+}
+
+cuda_rule!("flash_packed_cuda_o", packed_o);
 cuda_rule!("flash_packed_d256_fp8", propose);
 cuda_rule!("flash_packed_d256_fp8_o", propose_o);

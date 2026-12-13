@@ -7,7 +7,6 @@ publish.workspace = true
 description = "CUDA and ROCm attention kernels, registered as lowering rules"
 
 [dependencies]
-tessera-cuda-head = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }

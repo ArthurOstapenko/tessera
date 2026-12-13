@@ -25,7 +25,7 @@ tessera_lower::knob_table! {
 
 tessera_device::device_module!(
     flash_d512_source,
-    flash_d512_source_with = Cuda("flash_d512.kernel", SRC, &[crate::ATTN_XPRE])
+    flash_d512_source_with = Cuda("flash_d512.kernel", SRC, &[tessera_device::ATTN_XPRE])
 );
 
 /// CUDA BF16 Tensor-Core bidirectional attention for `head_dim = 512`.

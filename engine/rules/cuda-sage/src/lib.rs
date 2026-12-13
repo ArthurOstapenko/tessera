@@ -1,11 +1,12 @@
 //! Width 256 packed attention: INT8 QK, FP8 or BF16 PV.
 
-use tessera_cuda_head::{QkvRope, match_qkv_rope, peel_row_slice};
+use tessera_cuda_head::{QkvRope, match_qkv_rope};
 use tessera_device::{Backend, cuda_rule, f32_only, needs};
 use tessera_graph::DType;
 use tessera_graph::{DimName, Order};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
+use tessera_lower::sites::peel_row_slice;
 use tessera_lower::{
     Arg, Attn, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree,
     load_key, sites,
@@ -21,7 +22,7 @@ fn prep_smem(fp8: bool) -> usize {
 }
 const LOCAL: &[(&str, &str)] = &[
     ("sage.cuh", include_str!("sage.cuh")),
-    tessera_cuda_head::ATTN_XPRE,
+    tessera_device::ATTN_XPRE,
 ];
 
 tessera_device::device_module!(
