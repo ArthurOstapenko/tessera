@@ -203,14 +203,14 @@ const HEAD_KINDS: &[Kind] = &[
     ("FORM_INT4_BF16", &tessera_mem::screen::Int4Bf16, 41),
     ("FORM_INT4_SCREEN", &tessera_mem::screen::Screen, 42),
     ("FORM_EC_MXFP8", &tessera_mem::ec_mxfp8::EcMxfp8, 48),
-    ("FORM_NVFP4_MMA", &tessera_mem::nvfp4::Nvfp4Mma, 54),
-    ("FORM_MXFP8_RS", &tessera_mem::mxfp8_rs::Mxfp8Rs, 55),
+    ("FORM_NVFP4_MMA", &tessera_mem::nvfp4::Nvfp4Mma, 58),
+    ("FORM_MXFP8_RS", &tessera_mem::mxfp8_rs::Mxfp8Rs, 59),
     (
         "FORM_MXFP8_TILE_RS",
         &tessera_mem::mxfp8_rs::Mxfp8TileRs,
         57,
     ),
-    ("FORM_MXFP8_TILE", &tessera_mem::mxfp8_tile::Mxfp8Tile, 56),
+    ("FORM_MXFP8_TILE", &tessera_mem::mxfp8_tile::Mxfp8Tile, 60),
 ];
 
 fn kinds() -> impl Iterator<Item = &'static Kind> {
