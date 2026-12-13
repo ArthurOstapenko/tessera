@@ -1,7 +1,6 @@
 //! The model catalog: vetted picks for each model family.
 
 use crate::{Error, Recipe};
-use include_dir::{Dir, include_dir};
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -19,29 +18,8 @@ const LOCAL: &str = include_str!("../catalog-local.json");
 /// Words dropped before a family match.
 const FILLER: [&str; 8] = ["a", "an", "the", "model", "models", "start", "run", "me"];
 
-static RECIPES: Dir = include_dir!("$CARGO_MANIFEST_DIR/../command/recipe");
-
-/// First built-in recipe.
-pub const DEFAULT_BUILTIN: &str = "gemma-4-e4b";
-
-/// Built-in recipes by name, default first, then sorted.
-pub fn builtins() -> Vec<(&'static str, &'static str)> {
-    let mut out = Vec::new();
-    for file in RECIPES.files() {
-        let Some(name) = file.path().file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if file.path().extension().and_then(|e| e.to_str()) != Some("toml") {
-            continue;
-        }
-        let Some(text) = file.contents_utf8() else {
-            continue;
-        };
-        out.push((name, text));
-    }
-    out.sort_by_key(|(name, _)| (*name != DEFAULT_BUILTIN, *name));
-    out
-}
+/// The TOML text of the built-in recipe a pick names.
+pub type Builtin = fn(&str) -> Option<&'static str>;
 
 /// The whole catalog.
 #[derive(Debug, Deserialize)]
@@ -133,13 +111,11 @@ impl Catalog {
 }
 
 impl Pick {
-    /// The recipe, read on demand.
-    pub fn recipe(&self) -> Result<Recipe, Error> {
+    /// The recipe, read on demand from `builtin` when named.
+    pub fn recipe(&self, builtin: Builtin) -> Result<Recipe, Error> {
         if let Some(name) = self.recipe.as_str() {
             let path = PathBuf::from(format!("{name}.toml"));
-            let text = RECIPES
-                .get_file(&path)
-                .and_then(|f| f.contents_utf8())
+            let text = builtin(name)
                 .ok_or_else(|| Error::Catalog(format!("unknown built-in recipe {name}")))?;
             return Recipe::parse(text, &PathBuf::from("builtin").join(path));
         }
@@ -149,7 +125,12 @@ impl Pick {
 
 impl Family {
     /// The first readable pick that fits. `None` ignores gates.
-    pub fn pick(&self, version: Option<&str>, bytes: u64) -> Result<(&Pick, Recipe), Miss> {
+    pub fn pick(
+        &self,
+        version: Option<&str>,
+        bytes: u64,
+        builtin: Builtin,
+    ) -> Result<(&Pick, Recipe), Miss> {
         let mut least: Option<u64> = None;
         for pick in &self.picks {
             if pick.needs.bytes > bytes {
@@ -160,7 +141,7 @@ impl Family {
             if !version.is_none_or(|v| pick.needs.runs_on(v)) {
                 return Err(Miss::Version);
             }
-            if let Ok(recipe) = pick.recipe() {
+            if let Ok(recipe) = pick.recipe(builtin) {
                 return Ok((pick, recipe));
             }
         }

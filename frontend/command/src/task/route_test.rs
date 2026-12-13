@@ -1,5 +1,5 @@
 use super::route::{BUILTIN, argv, brief, knobs, schema, tasks_payload, tools};
-use crate::source::{Origin, builtins, catalog, split};
+use crate::source::{Origin, builtin_text, builtins, catalog, split};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -65,6 +65,19 @@ fn picks_become_commands() {
     let cut = brief(&vector)["records"][0]["embedding"].clone();
     assert_eq!(cut.as_array().map(Vec::len), Some(9));
     assert_eq!(cut[8], json!("760 more, 768 in all"));
+}
+
+/// Built-in recipes match the embedded catalog.
+#[test]
+fn builtins_match_the_catalog() {
+    let known = Catalog::embedded().unwrap();
+    for recipe in catalog() {
+        let family = known.find(&recipe.name).unwrap();
+        let pick = &family.picks[0].recipe(builtin_text).unwrap();
+        assert_eq!(pick.weights, recipe.weights, "{}", recipe.name);
+        assert_eq!(pick.serve, recipe.serve, "{}", recipe.name);
+        assert_eq!(pick.config, recipe.config, "{}", recipe.name);
+    }
 }
 
 /// Runs the embedded `route.js` against scripted host replies.

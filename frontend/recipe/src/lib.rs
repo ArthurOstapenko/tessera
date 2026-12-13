@@ -23,7 +23,7 @@ mod source;
 #[cfg(test)]
 mod source_test;
 
-pub use catalog::{Catalog, DEFAULT_BUILTIN, Miss, Pick, builtins};
+pub use catalog::{Builtin, Catalog, Miss, Pick};
 pub use hub::{
     Files, check_hf, fetch as fetch_hf, fetch_as, fetch_selected, safe_path, search_hf,
     snapshot_spec,

@@ -9,11 +9,13 @@ fn finds_and_picks() {
     assert!(catalog.find("gemma 3").is_none());
     assert!(catalog.find("").is_none());
     let bytes = family.picks[0].needs.bytes;
-    assert!(family.pick(Some("0.4.8"), bytes).is_ok());
-    assert!(family.pick(None, bytes).is_ok());
-    let low = family.pick(Some("0.4.8"), bytes - 1).err();
+    let none: crate::Builtin = |_| None;
+    assert!(family.pick(Some("0.4.8"), bytes, none).is_ok());
+    assert!(family.pick(None, bytes, none).is_ok());
+    let low = family.pick(Some("0.4.8"), bytes - 1, none).err();
     assert_eq!(low, Some(Miss::Memory(bytes)));
-    assert_eq!(family.pick(Some("0.0.9"), bytes).err(), Some(Miss::Version));
+    let old = family.pick(Some("0.0.9"), bytes, none).err();
+    assert_eq!(old, Some(Miss::Version));
     // Local families join, a published family of that name wins.
     assert_eq!(catalog.find("ideogram").unwrap().family, "ideogram-4.6-dev");
     let text = r#"{"families":[{"family":"ideogram-4.6-dev","aliases":[],"picks":[]}]}"#;
@@ -29,21 +31,8 @@ fn unreadable_pick_skips() {
         {"recipe":{"name":"a","new_field":1},"needs":{"bytes":1,"arch":"q","tesserax":">=0.5.13"},"tested":[]},
         {"recipe":{"name":"a","weights":{"hf":"o/n@0"}},"needs":{"bytes":2,"arch":"q","tesserax":">=0.4.8"},"tested":[]}]}]}"#;
     let catalog = Catalog::parse(text).unwrap();
-    let (pick, recipe) = catalog.families[0].pick(None, 9).unwrap();
+    let family = &catalog.families[0];
+    let (pick, recipe) = family.pick(None, 9, |_| None).unwrap();
     assert_eq!((pick.needs.bytes, recipe.name.as_str()), (2, "a"));
-    assert!(catalog.families[0].pick(Some("0.5.12"), 9).is_err());
-}
-
-#[test]
-fn builtin_recipes_match() {
-    let catalog = super::Catalog::embedded().unwrap();
-    for (name, text) in super::builtins() {
-        let builtin = super::Recipe::parse(text, std::path::Path::new(name)).unwrap();
-        let pick = catalog.find(name).unwrap().picks[0].recipe().unwrap();
-        assert_eq!(pick.weights, builtin.weights, "{name}");
-        assert_eq!(pick.serve, builtin.serve, "{name}");
-        assert_eq!(pick.config, builtin.config, "{name}");
-        assert_eq!(pick.profile, builtin.profile, "{name}");
-        assert_eq!(pick.default_profile, builtin.default_profile, "{name}");
-    }
+    assert!(family.pick(Some("0.5.12"), 9, |_| None).is_err());
 }

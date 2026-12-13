@@ -81,7 +81,7 @@ pub fn table(examples: &[(String, Recipe)]) -> String {
     if let Ok(catalog) = Catalog::embedded() {
         for family in &catalog.families {
             for pick in &family.picks {
-                if let Ok(recipe) = pick.recipe() {
+                if let Ok(recipe) = pick.recipe(crate::source::builtin_text) {
                     row(&mut out, &family.family, &recipe);
                 }
             }

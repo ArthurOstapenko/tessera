@@ -1,4 +1,4 @@
-use crate::source::{Origin, Source, Stop, router_origin, split};
+use crate::source::{Origin, Source, Stop, needs_adapter, router_origin, split};
 use tessera_engine::progress::Progress;
 
 const GLM53: &str = concat!(
@@ -109,9 +109,7 @@ fn parses_router_origin() {
 fn magic_weight_flags() {
     let args = words(&["--recipe", "ideogram-4.6-dev", "--model", "local"]);
     let source = Source::open(split(&args).unwrap().0, Progress::default()).unwrap();
-    let local =
-        |args: &[&str]| crate::source::needs_adapter(&source.options(&words(args)).unwrap());
-    assert!(local(&[]));
-    assert!(!local(&["--magic-prompt", "off"]));
+    let local = |args: &[&str]| needs_adapter(&source.options(&words(args)).unwrap());
+    assert!(local(&[]) && !local(&["--magic-prompt", "off"]));
     assert!(!local(&["--magic-prompt-url", "http://localhost/v1"]));
 }
