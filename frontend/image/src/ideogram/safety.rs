@@ -195,7 +195,7 @@ pub(crate) fn text_windows(text: &str) -> Vec<&str> {
     }
 }
 
-/// Rejects `prompt` when Hive flags any window of it.
+/// Rejects `prompt` if Hive flags one of its windows.
 pub(crate) fn screen_prompt(keys: &HiveKeys, prompt: &str) -> Result<(), Error> {
     let Some(key) = keys.text.as_deref() else {
         return Ok(());

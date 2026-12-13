@@ -924,7 +924,7 @@ pub(crate) fn refusal(url: &str) -> impl FnOnce(ureq::Error) -> Error + '_ {
     }
 }
 
-/// What a gated repository at `page` asks of HF_TOKEN.
+/// The access a gated repository at `page` needs from HF_TOKEN.
 fn terms(page: &str) -> String {
     format!("accept the model's terms on {page} with the account HF_TOKEN belongs to")
 }

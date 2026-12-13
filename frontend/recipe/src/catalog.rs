@@ -12,7 +12,7 @@ const URL: &str = "https://tessera.kindlingai.dev/catalog.json";
 /// The catalog at build time, for when `URL` fails.
 const EMBEDDED: &str = include_str!("../catalog.json");
 
-/// Families the published catalog lacks. `embed-catalog.sh` keeps them.
+/// Families missing from the published catalog. `embed-catalog.sh` keeps this list.
 const LOCAL: &str = include_str!("../catalog-local.json");
 
 /// Words dropped before a family match.

@@ -102,7 +102,7 @@ impl OverlayOffer {
             if !unresolved.is_empty() {
                 let shown = unresolved[..unresolved.len().min(UNRESOLVED_SHOWN)].join(", ");
                 return Err(format!(
-                    "{}: {} overlay entries match no base weight: {shown}",
+                    "{}: base weights missing for {} overlay entries: {shown}",
                     spec.path.display(),
                     unresolved.len()
                 )

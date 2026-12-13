@@ -84,13 +84,17 @@ fn first_choice(
     let unread = |e: std::io::Error| upstream(502, format!("{who} reply cut off"), &e.to_string());
     let text = resp.into_string().map_err(unread)?;
     let data: Value = serde_json::from_str(&text)
-        .map_err(|_| upstream(502, format!("{who} returned no JSON"), &text))?;
+        .map_err(|_| upstream(502, format!("{who} answer is not JSON"), &text))?;
     let tokens = data
         .pointer("/usage/completion_tokens")
         .and_then(Value::as_u64);
     match data.pointer("/choices/0") {
         Some(choice) => Ok((choice.clone(), tokens.map(|n| n as usize))),
-        None => Err(upstream(502, format!("{who} returned no choices"), &text)),
+        None => Err(upstream(
+            502,
+            format!("{who} answer is missing `choices`"),
+            &text,
+        )),
     }
 }
 
@@ -169,7 +173,7 @@ impl RemoteMagicPrompt {
             Some("length") => Err(Fault::Long(format!("the answer passed {most} tokens"))),
             _ => Ok(message_text(&choice, who)?),
         };
-        // A server that reports no usage is charged the cap.
+        // A server that omits usage is charged the cap.
         Ok(Completion {
             text,
             used: tokens.unwrap_or(most),

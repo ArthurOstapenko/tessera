@@ -6,7 +6,7 @@ use tessera_trace::{
     DType, Dim, DimExpr, EntryKind, Linear, Model, PathSeg, Role, Tensor, Weights,
 };
 
-/// A 3x3 convolution through `ids`, as the decoder runs it.
+/// The decoder's 3x3 convolution through `ids`.
 fn conv(x: &Tensor, ids: &Tensor, w: &Linear, pixels: u64, width: u64) -> Tensor {
     let near = x.permute(&[1, 0, 2]).gather(ids).permute(&[2, 0, 1, 3]);
     let flat: Vec<DimExpr> = vec![Seqs.into(), pixels.into(), (TAPS * width).into()];

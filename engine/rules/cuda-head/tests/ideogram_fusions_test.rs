@@ -74,7 +74,7 @@ fn kp(shape: Vec<DimExpr>, dt: DType) -> Port {
 }
 
 fn lower_has(g: &Graph, dims: &[(DimName, u64)], dev: &Device, want: &str) -> Plan {
-    // Other models, without the knobs, get no opt-in rule.
+    // Other models lack the knobs and keep the default rules.
     let plain = lower(g, 0, dims, &ideogram(dev.clone(), 0)).unwrap();
     let gates = IDEOGRAM
         .split_whitespace()
@@ -176,7 +176,7 @@ fn run_mx8(
     r.run(&views).unwrap()
 }
 
-/// Weights as the MXFP8 kernels read them, for the reference.
+/// Reference weights with the MXFP8 kernels' rounding.
 fn mx_ref(mx8: &dyn Load, shape: &[usize], v: &[f32]) -> Tensor {
     Tensor::f32(shape.to_vec(), mx8.roundtrip(v))
 }

@@ -42,7 +42,7 @@ fn style(order: [&str; 4]) -> Value {
     object(props, &order)
 }
 
-/// One element kind. Only `text` elements hold `text`, always.
+/// One element kind. The `text` field belongs to `text` elements.
 fn element(kind: &str) -> Value {
     let coord = json!({ "type": "integer", "minimum": 0, "maximum": 1000 });
     let bbox = json!({ "type": "array", "items": coord, "minItems": 4, "maxItems": 4 });
@@ -94,7 +94,7 @@ fn edit_schema() -> Value {
     object(props, &["instruction_caption"])
 }
 
-/// Minified JSON, as the adapter writes it.
+/// Minified JSON in the adapter's format.
 fn compact(mut schema: Value) -> Value {
     schema["x-guidance"] = json!({ "whitespace_flexible": false });
     schema

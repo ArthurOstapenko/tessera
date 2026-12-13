@@ -55,7 +55,7 @@ impl Held {
     }
 }
 
-/// The ranges of `[0, total)` no `[start, end)` span covers.
+/// The gaps between `[start, end)` spans in `[0, total)`.
 pub(crate) fn gaps(mut spans: Vec<(usize, usize)>, total: usize) -> Vec<(usize, usize)> {
     spans.sort_unstable();
     let (mut holes, mut cursor) = (Vec::new(), 0);

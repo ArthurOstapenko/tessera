@@ -624,7 +624,7 @@ pub(super) fn finite(x: &[f32], stage: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// What every sample of one prompt shares while denoising.
+/// State that every sample of one prompt shares while denoising.
 struct Denoise {
     cond: Rc<StepConds>,
     uncond: Option<Rc<StepConds>>,

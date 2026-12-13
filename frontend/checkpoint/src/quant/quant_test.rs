@@ -500,7 +500,7 @@ fn pairs_nf4_and_fp8() {
     )
     .into_bytes();
 
-    // Only Ideogram FP8 rounds the scale to BF16 first.
+    // Ideogram FP8 rounds the scale to BF16 first.
     let row_codes = [E4M3::from(1.5f32).0, E4M3::from(-2.0f32).0];
     let row_scales = [1.0 + 3.0 / 512.0, 0.25];
     let row = [

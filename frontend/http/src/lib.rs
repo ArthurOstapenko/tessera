@@ -658,7 +658,7 @@ fn fill(stream: &mut TcpStream, buffer: &mut Vec<u8>, wait: Wait) -> io::Result<
 struct Head {
     request: Request,
     length: usize,
-    /// The most body bytes its path takes.
+    /// The body byte limit of its path.
     cap: usize,
     chunked: bool,
     expect: bool,

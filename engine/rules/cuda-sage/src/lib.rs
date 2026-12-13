@@ -49,7 +49,7 @@ tessera_registry::knob_table! {
     full_tiles = 0, knob 0..=1;
 }
 
-/// Bytes of a pack, as `sage_pack` lays it out.
+/// Bytes of a `sage_pack` layout.
 fn pack_bytes(m: usize, heads: usize, kv_heads: usize, fp8: bool) -> usize {
     let tiles = m.div_ceil(BK);
     let rows = tiles * BK;
@@ -506,7 +506,7 @@ fn sage_ways(tree: &Tree, at: T, xpre: Option<[usize; 3]>) -> Option<Vec<Vec<Dra
         _ => return None,
     };
     let smooth = tune.smooth_k() == 1;
-    // Fused: no K means, BF16 Q, K offsets on 8.
+    // Fused: K means off, BF16 Q, K offsets on 8.
     let fused = (!smooth)
         .then(|| match_qkv_rope(tree, at, &site, x_bf16))
         .flatten()

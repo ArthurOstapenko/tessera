@@ -91,7 +91,7 @@ pub fn keep_page_cache(dir: &Path) -> KeepCacheGuard {
     KeepCacheGuard(kept)
 }
 
-/// The live keep covering `path`, which then records the file.
+/// The live keep covering `path`. It records the file.
 fn kept_for(path: &Path) -> Option<Arc<Kept>> {
     let full = fs::canonicalize(path).ok()?;
     let all = KEPT.lock().unwrap_or_else(|e| e.into_inner());

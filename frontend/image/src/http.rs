@@ -314,7 +314,7 @@ struct Knobs {
 }
 
 impl Knobs {
-    /// `req` with these fields, which must be finite.
+    /// `req` with these fields. They must be finite.
     fn apply(self, req: ImageRequest) -> Result<ImageRequest, Response> {
         let floats = [("mu", self.mu), ("std", self.std), ("alpha", self.alpha)];
         let mut infinite = floats

@@ -135,7 +135,7 @@ impl<V: Held, P: Held> Lru<V, P> {
                 }
             }
         }
-        // The model in use stays, whatever it holds.
+        // Keep the model in use, whatever its size.
         self.trim(budget, 0, 1);
         Ok(&mut self.items.last_mut().expect("the model in use").1)
     }

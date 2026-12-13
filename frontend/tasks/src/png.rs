@@ -24,7 +24,7 @@ pub fn encode(image: &Image) -> Vec<u8> {
     let mut out = Vec::new();
     // fdeflate, falling back to stored blocks when that is smaller.
     let fast = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Adaptive);
-    // Only an empty image fails, and PNG cannot hold one.
+    // An empty image fails: PNG cannot hold one.
     if fast
         .write_image(data, width as u32, height as u32, color)
         .is_err()

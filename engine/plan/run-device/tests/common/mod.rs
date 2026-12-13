@@ -52,7 +52,7 @@ pub struct MockState {
     pub downloads: usize,
     pub d2d_copies: usize,
     pub unified: bool,
-    /// The byte fresh allocations hold.
+    /// The fill byte of fresh allocations.
     pub fill: u8,
     pub uploads: usize,
     pub compiles: usize,

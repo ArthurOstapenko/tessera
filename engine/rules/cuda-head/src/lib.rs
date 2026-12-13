@@ -64,7 +64,7 @@ pub(crate) fn push_mxfp8_mm_drafts(
         b.m,
         b.n,
     );
-    // Only the warp-specialized GEMM reads tiled weights.
+    // Tiled weights are for the warp-specialized GEMM.
     let tile = tessera_linear::io::tile_weight(b.form);
     let ks = if tile { 1 } else { ks };
     pf::check_bounds(b.m, b.n, b.k, ks)?;

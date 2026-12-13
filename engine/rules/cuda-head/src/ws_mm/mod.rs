@@ -47,7 +47,7 @@ tessera_registry::knob_table! {
     // Measured TFLOPS per 1000 of the 128-row kernel's.
     gain_dense = 1250, chip "sm_121";
     gain_raw = 1140, chip "sm_121";
-    // Only this kernel reads tiles: priced as packed rows.
+    // This kernel reads tiles. Cost them as packed rows.
     gain_tile = 1250, chip "sm_121";
     tile_weights = 1, chip "sm_121";
     // Pairs lose 2.6% at w2's K=12288, gain 1-2% below.

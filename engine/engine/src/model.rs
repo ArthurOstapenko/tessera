@@ -278,7 +278,7 @@ pub struct Model {
     buckets: Vec<DimName>,
     /// Active overlapped forward pass awaiting `finish_overlap`.
     pending: Option<PendingRun>,
-    /// What each input slot holds since the last launch.
+    /// Each input slot's contents since the last launch.
     fed: Vec<Option<Fed>>,
     /// Outputs of the last [`Model::launch`].
     left: Option<Left>,
@@ -530,7 +530,7 @@ impl Model {
         Ok(())
     }
 
-    /// Device bytes the runner holds. The interpreter holds none.
+    /// Device bytes of the runner. Zero for the interpreter.
     pub fn held_bytes(&self) -> u64 {
         match &self.executor {
             Executor::Planned(p) => p.runner.held().total(),
@@ -701,7 +701,7 @@ impl Model {
         let inputs: Vec<Input<'_>> = inputs.iter().map(|t| Input::Host(t)).collect();
         self.fed.resize(inputs.len(), None);
         let fed = prepare_and_feed(p, g, &self.buckets, sizes, &inputs, &mut self.fed);
-        // A feed that failed part-way leaves no slot trusted.
+        // A partial feed invalidates every slot.
         let layout = fed.inspect_err(|_| self.fed.fill(None))?;
         p.runner.record_lane(0, OVERLAP_EV_TAPS)?;
         p.runner.set_lane(OVERLAP_LANE);

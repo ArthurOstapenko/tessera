@@ -288,7 +288,7 @@ pub(super) fn parse_brief(response: &str) -> Result<String, Error> {
     })?;
     match val.get("prompt").and_then(Value::as_str) {
         Some(brief) if !brief.trim().is_empty() => Ok(brief.to_string()),
-        _ => Err(format!("qwen3-vl-lora returned no brief: {}", preview_utf8(&clean)).into()),
+        _ => Err(format!("qwen3-vl-lora brief missing: {}", preview_utf8(&clean)).into()),
     }
 }
 
@@ -367,7 +367,7 @@ fn extract_instruction_caption(response: &str) -> Result<String, Error> {
         })
     else {
         return Err(format!(
-            "magic prompt returned no instruction_caption object: {}",
+            "magic prompt instruction_caption object missing: {}",
             preview_utf8(&clean)
         )
         .into());

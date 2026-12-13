@@ -472,7 +472,7 @@ pub(super) fn permute_bytes(
     let mut dst = vec![0u8; raw.len()];
     if !raw.len().is_multiple_of(elem_bytes) {
         return Err(format!(
-            "{} bytes hold no whole {elem_bytes}-byte values",
+            "{} bytes are not a multiple of {elem_bytes}",
             raw.len()
         ));
     }

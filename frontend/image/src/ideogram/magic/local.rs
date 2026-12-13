@@ -377,7 +377,10 @@ impl LocalMagicPrompt {
                         tower.map_err(|e| e.to_string())?
                     };
                     let cache = if opener.masked {
-                        let words = opened.engine.words().ok_or("magic graph takes no masks")?;
+                        let words = opened
+                            .engine
+                            .words()
+                            .ok_or("the magic graph does not take masks")?;
                         let vocab = guides(&opened.tokenizer, &opened.stop, words)
                             .map_err(|e| e.to_string())?;
                         Some(GuideCache::build(vocab).map_err(|e| e.to_string())?)
