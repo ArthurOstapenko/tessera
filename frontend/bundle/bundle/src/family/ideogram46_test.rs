@@ -123,6 +123,16 @@ fn plans_lora() {
             if scale == 0. {
                 let spec = OverlaySpec::new(&path, 0.5);
                 assert!(plan.dynamic(std::slice::from_ref(&spec)).is_err());
+                let cond = dir.join("cond.safetensors");
+                let stem = "transformer.llm_cond_proj.lora_";
+                let mut st = St::default();
+                st.zeros(&format!("{stem}A.weight"), "BF16", &[1, 3328]);
+                st.zeros(&format!("{stem}B.weight"), "BF16", &[256, 1]);
+                st.write(&cond);
+                let both = [spec.clone(), OverlaySpec::new(&cond, 1.)];
+                assert_eq!(plan.conditioned(&both).unwrap().unwrap(), "llm_cond_proj");
+                let refused = plan.branches(&both).err().unwrap().to_string();
+                assert!(refused.contains("lora_mode merged or cached"), "{refused}");
                 let (d, time) = plan.branches(&[spec]).unwrap();
                 let stage = &plan.dit.adaln.graph;
                 let (rewritten, _) = time.unwrap().graph(stage).unwrap();

@@ -393,21 +393,34 @@ impl Ideogram46 {
     /// The mode `auto` picks. Dynamic keeps FP8 codes, needs less.
     fn auto(&self, room: Option<u64>) -> Policy {
         let fp8 = matches!(self.weights.dit_dtype.as_str(), "fp8" | "fp8_tile");
-        let whole = self.weights.stages[0];
-        if fp8 || room.is_some_and(|room| whole > room) {
+        if fp8 || room.is_some_and(|room| self.weights.stages[0] > room) {
             Policy::Dynamic
-        } else if self.variants.limit >= whole || self.opts.adapters.disk.is_some() {
+        } else {
+            self.whole()
+        }
+    }
+
+    /// Cached when the pool can hold a whole DiT.
+    fn whole(&self) -> Policy {
+        let whole = self.weights.stages[0];
+        if self.variants.limit >= whole || self.opts.adapters.disk.is_some() {
             Policy::Cached
         } else {
             Policy::Merged
         }
     }
 
-    fn mode(&self, selection: &Selection) -> Policy {
-        match selection.policy {
-            Policy::Auto => self.auto(self.board.room()),
-            explicit => explicit,
+    fn mode(&self, selection: &Selection) -> Result<Policy, Error> {
+        if selection.policy != Policy::Auto {
+            return Ok(selection.policy);
         }
+        let auto = self.auto(self.board.room());
+        let conditioned = || self.weights.conditioned(&selection.specs).map_err(invalid);
+        // Dynamic LoRA has no branch for the conditioning graph.
+        if auto == Policy::Dynamic && conditioned()?.is_some() {
+            return Ok(self.whole());
+        }
+        Ok(auto)
     }
 
     /// Bytes of the second DiT that `mode` opens.
@@ -454,7 +467,7 @@ impl Ideogram46 {
         run: impl FnOnce(&mut Self) -> Result<T, Error>,
     ) -> Result<(T, Receipt), Error> {
         s.check().map_err(invalid)?;
-        let mode = self.mode(s);
+        let mode = self.mode(s)?;
         if warm && (mode == Policy::Merged || self.offload || self.variants.limit == 0) {
             return Err(InvalidRequest(
                 "preloading needs a resident dynamic or cached model".into(),

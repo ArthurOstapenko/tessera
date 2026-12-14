@@ -6,9 +6,9 @@ use crate::family::qwen3_vl::{TextTaps, text_taps};
 use std::collections::BTreeMap;
 use std::path::Path;
 use tessera_engine::{Graph, Pins};
-use tessera_overlay::OverlaySpec;
 use tessera_overlay::adapters::Dynamic;
 use tessera_overlay::merge::SliceOp;
+use tessera_overlay::{OverlayFile, OverlaySpec};
 
 const QWEN3_VL_TAPS: [u64; 13] = [0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 35];
 
@@ -280,8 +280,28 @@ impl WeightPlan {
         })
     }
 
+    /// The first adapter stem on the conditioning graph, if any.
+    pub fn conditioned(&self, specs: &[OverlaySpec]) -> Result<Option<String>> {
+        let names = Self::targets(&self.dit.cond)?;
+        for spec in specs {
+            for entry in OverlayFile::open(spec)?.entries() {
+                if names.contains_key(&entry.stem) {
+                    return Ok(Some(entry.stem.clone()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Split LoRA files between denoising and timestep projections.
     pub fn branches(&self, specs: &[OverlaySpec]) -> Result<(Dynamic, Option<Dynamic>)> {
+        if let Some(stem) = self.conditioned(specs)? {
+            return Err(format!(
+                "dynamic LoRA has no branch for the conditioning weight `{stem}`: \
+                 use lora_mode merged or cached"
+            )
+            .into());
+        }
         let step = &self.dit.step;
         let time = &self.dit.adaln;
         let step_names = Self::targets(step)?;
