@@ -282,43 +282,45 @@ fn adaln_residual() {
 
 #[test]
 fn adaln_fused_cuda_parity() {
-    let gpu = cuda_run();
-    let (width, rows) = (4608usize, 37usize);
-    for (bf16, form, dt, min_cos, max_rel) in [
-        (false, F32_FORM, DType::F32, 0.999_99, 1e-3),
-        (true, BF16_FORM, DType::Bf16, 0.999_5, 0.06),
-    ] {
-        let dev = test_dev(gpu.as_ref(), form);
-        let plan = lower_has(
-            &adaln_build(width, 0, dt, 0),
-            &[(Rows, rows as u64)],
-            &dev,
-            "cuda_adaln_fused_save",
-        );
-        let Some(s) = &gpu else { continue };
-        let mut rng = Rng(0xAD41_0001);
-        let (x, b, wp, wn, m4) = (
-            rng.vec(rows * width, 0.7),
-            rng.vec(rows * width, 0.7),
-            rng.vec(width, 0.7),
-            rng.vec(width, 0.7),
-            rng.vec(4 * width, 0.7),
-        );
-        let inputs = |mode| {
-            [
-                pt(&[rows, width], &x, mode),
-                pt(&[rows, width], &b, mode),
-                pt(&[width], &wp, mode),
-                pt(&[width], &wn, mode),
-                pt(&[1, 4 * width], &m4, mode),
-            ]
-        };
-        let g = adaln_build(width, 0, DType::F32, 0);
-        let want = interp_run(&g, &[], 0, &inputs(false)).unwrap();
-        let got = run_gpu(plan, s, &inputs(bf16));
-        for (i, tag) in [(0, "adaln out"), (1, "adaln sum")] {
-            let (g, w) = (as_f32(&got[i]), want[i].floats().unwrap());
-            check_close(&g, w, min_cos, max_rel, tag);
+    let (gpu, rows) = (cuda_run(), 37usize);
+    // Past 5120 the generic kernel reloads or recomputes the sum.
+    for width in [4608, 6656, 9216] {
+        for (bf16, form, dt, min_cos, max_rel) in [
+            (false, F32_FORM, DType::F32, 0.999_99, 1e-3),
+            (true, BF16_FORM, DType::Bf16, 0.999_5, 0.06),
+        ] {
+            let dev = test_dev(gpu.as_ref(), form);
+            let plan = lower_has(
+                &adaln_build(width, 0, dt, 0),
+                &[(Rows, rows as u64)],
+                &dev,
+                "cuda_adaln_fused_save",
+            );
+            let Some(s) = &gpu else { continue };
+            let mut rng = Rng(0xAD41_0001);
+            let (x, b, wp, wn, m4) = (
+                rng.vec(rows * width, 0.7),
+                rng.vec(rows * width, 0.7),
+                rng.vec(width, 0.7),
+                rng.vec(width, 0.7),
+                rng.vec(4 * width, 0.7),
+            );
+            let inputs = |mode| {
+                [
+                    pt(&[rows, width], &x, mode),
+                    pt(&[rows, width], &b, mode),
+                    pt(&[width], &wp, mode),
+                    pt(&[width], &wn, mode),
+                    pt(&[1, 4 * width], &m4, mode),
+                ]
+            };
+            let g = adaln_build(width, 0, DType::F32, 0);
+            let want = interp_run(&g, &[], 0, &inputs(false)).unwrap();
+            let got = run_gpu(plan, s, &inputs(bf16));
+            for (i, tag) in [(0, "adaln out"), (1, "adaln sum")] {
+                let (g, w) = (as_f32(&got[i]), want[i].floats().unwrap());
+                check_close(&g, w, min_cos, max_rel, tag);
+            }
         }
     }
 }
