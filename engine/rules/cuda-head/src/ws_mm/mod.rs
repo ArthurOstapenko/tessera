@@ -65,7 +65,7 @@ pub(crate) struct WsCfg {
     pub gain: u32,
     /// Weights in `mxfp8_tile` steps, copied whole.
     pub tile: bool,
-    /// Tail CTAs pair column tiles. Tiled weights only.
+    /// Tail CTAs pair column tiles. Tiles without row scales only.
     pub pairs: bool,
 }
 
@@ -141,7 +141,7 @@ pub(crate) fn pick(
         dense,
         gain: gain as u32,
         tile,
-        pairs: tile && k <= tune.tail_pairs_max_k(),
+        pairs: tile && rs_def(form).is_none() && k <= tune.tail_pairs_max_k(),
     })
 }
 
