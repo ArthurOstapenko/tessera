@@ -110,3 +110,16 @@ fn hy4_flash_profiles_resolve() {
         }
     }
 }
+
+#[test]
+fn nf4_fits_rtx5090() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../command/recipe/ideogram-4.6-dev-nf4.toml");
+    let recipe = Recipe::parse(&std::fs::read_to_string(&path).unwrap(), &path).unwrap();
+    let mut host = tessera_recipe::Host::default();
+    (host.backend, host.arch, host.gpus) = ("cuda".into(), "sm_120a".into(), 1);
+    // CUDA's total for a 32 GB RTX 5090.
+    host.vram_bytes = 32_120 << 20;
+    let resolved = recipe.resolve_profile(None, Some(&host)).unwrap();
+    assert_eq!(resolved.profile.as_deref(), Some("blackwell"));
+}

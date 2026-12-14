@@ -21,7 +21,8 @@ magic_prompt_head_dtype = "mxfp8"
 
 [profile.blackwell]
 about = "NVIDIA Blackwell (sm_120+), 32 GB or more: MXFP8 DiT + BF16 encoder"
-filter = { backend = "cuda", arch = "sm_12*", gpus = 1, min_vram_gib = 32 }
+# CUDA reports 31.4 GiB on a 32 GB RTX 5090.
+filter = { backend = "cuda", arch = "sm_12*", gpus = 1, min_vram_gib = 30 }
 
 [profile.blackwell.serve]
 transformer_dtype = "auto"
