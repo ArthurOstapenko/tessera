@@ -146,9 +146,18 @@ fn stage_knobs_scoped() {
         );
         m.finish([(Role::Logits, &x.mrope(&coords, 1e4, [4, 4, 0], false))])
     };
+    let angles = |p: &Plan| {
+        let step = p.steps.iter().find(|s| s.kernel.name().ends_with("angles"));
+        step.map(|s| s.kernel.identity().1)
+    };
     for g in [graphs::partial_rope(&d, 32), mrope_g] {
         check_scope(&g, None, "rope:threads=64", None, Some(64), |p| {
             rule_threads(p, "rope", Some("rope"))
+        });
+        // The f32 product builds other angle kernels.
+        let base = angles(&lower(&g, 0, &SIZES, &gpu_dev(None, None)).unwrap());
+        check_scope(&g, None, "rope:reduce=0", false, true, |p| {
+            angles(p) != base
         });
     }
     // Lane-sum ahead scoped by plan Rows=3.

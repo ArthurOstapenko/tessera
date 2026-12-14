@@ -17,6 +17,8 @@ use slice::{SliceRope, fused_slice};
 tessera_lower::knob_table! {
     kernel "rope" as RopeTune;
     threads, knob 1..=1024, unset;
+    // 0: PyTorch's f32 angle product, not reduced mod 2pi.
+    reduce = 1, knob 0..=1;
 }
 
 fn line_or_grid(len: usize, threads: usize) -> Shape {
@@ -82,6 +84,13 @@ fn rope_phase(pos: u32, pair: u32, width: u32, theta: f32) -> f32 {
     (r + kh * 1.781_433_8e-5_f32) + (k - kh) * 1.781_433_8e-5_f32 + k * 3.482_206_5e-9_f32
 }
 
+/// The f32 product of position and frequency, without reduction.
+#[kernel]
+fn rope_product(pos: u32, pair: u32, width: u32, theta: f32) -> f32 {
+    let turn = 1.0f32 / pow(theta, (2 * pair) as f32 / width as f32);
+    pos as f32 * turn
+}
+
 /// One thread per position and pair: its cosine and sine.
 #[kernel]
 fn angles(
@@ -91,6 +100,7 @@ fn angles(
     width: u32,
     theta: f32,
     turned: u32,
+    #[build] reduce: bool,
 ) {
     let pairs = width / 2;
     let at = gid() / pairs;
@@ -98,7 +108,11 @@ fn angles(
     if at >= count {
         return;
     }
-    let phase = rope_phase(positions[at as u64], pair, width, theta);
+    let phase = if reduce {
+        rope_phase(positions[at as u64], pair, width, theta)
+    } else {
+        rope_product(positions[at as u64], pair, width, theta)
+    };
     let angle = if pair < turned { phase } else { 0.0 };
     out[(at * width + 2 * pair) as u64] = cos(angle);
     out[(at * width + 2 * pair + 1) as u64] = sin(angle);
@@ -107,8 +121,9 @@ fn angles(
 /// Each position's cosine and sine, per pair.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    angles,
+    angles(self.reduce),
     threads = line_or_grid(self.count * self.width / 2, self.threads),
+    source_key = tessera_lower::source_key(self.reduce),
     shared,
 )]
 pub(crate) struct Angles {
@@ -117,6 +132,8 @@ pub(crate) struct Angles {
     pub theta: f32,
     pub turned: usize,
     pub threads: usize,
+    /// Reduce the phase mod 2pi, else the plain f32 product.
+    pub reduce: bool,
 }
 
 /// One thread per position and pair: multi-axis cosine and sine.
@@ -131,6 +148,7 @@ fn mrope_angles<const INTERLEAVED: bool>(
     s0: u32,
     s1: u32,
     s2: u32,
+    #[build] reduce: bool,
 ) {
     let pairs = width / 2;
     let at = gid() / pairs;
@@ -162,7 +180,11 @@ fn mrope_angles<const INTERLEAVED: bool>(
         }
     }
     let pos = coords[(at * axes + axis) as u64];
-    let angle = rope_phase(pos, section_pair, denom, theta);
+    let angle = if reduce {
+        rope_phase(pos, section_pair, denom, theta)
+    } else {
+        rope_product(pos, section_pair, denom, theta)
+    };
     out[(at * width + 2 * pair) as u64] = cos(angle);
     out[(at * width + 2 * pair + 1) as u64] = sin(angle);
 }
@@ -170,7 +192,7 @@ fn mrope_angles<const INTERLEAVED: bool>(
 /// Multi-axis cosine and sine per position and pair.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    mrope_angles,
+    mrope_angles(self.reduce),
     variant = self.interleaved,
     name = if self.interleaved { "mrope_interleaved_angles" } else { "mrope_angles" },
     threads = self.count * self.width / 2,
@@ -185,6 +207,8 @@ pub(crate) struct MropeAngles {
     pub s1: usize,
     pub s2: usize,
     pub interleaved: bool,
+    /// Reduce the phase mod 2pi, else the plain f32 product.
+    pub reduce: bool,
 }
 
 /// Rotates pairs in place, by the second input's angles.
@@ -736,15 +760,15 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             pairs,
             turned,
         } => {
-            let threads = RopeTune::at(&tree.knobs, crate::plan_target(tree, op_len))
-                .threads()
-                .unwrap_or(0);
+            let tune = RopeTune::at(&tree.knobs, crate::plan_target(tree, op_len));
+            let threads = tune.threads().unwrap_or(0);
             let angles = Angles {
                 count: op_len,
                 width,
                 theta,
                 turned: turned.map_or(width / 2, |t| t as usize),
                 threads,
+                reduce: tune.reduce() != 0,
             };
             (
                 Draft::new(angles, [op], op_len * width),
@@ -761,9 +785,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         } => {
             let axes = *tree.node(op).shape.last()?;
             let positions = op_len / axes.max(1);
-            let threads = RopeTune::at(&tree.knobs, crate::plan_target(tree, positions))
-                .threads()
-                .unwrap_or(0);
+            let tune = RopeTune::at(&tree.knobs, crate::plan_target(tree, positions));
+            let threads = tune.threads().unwrap_or(0);
             let angles = MropeAngles {
                 count: positions,
                 width,
@@ -773,6 +796,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 s1: sections[1] as usize,
                 s2: sections[2] as usize,
                 interleaved,
+                reduce: tune.reduce() != 0,
             };
             (
                 Draft::new(angles, [op], positions * width),
