@@ -131,6 +131,7 @@ fn check_ensure_ascii_false(raw: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut i = 0usize;
     while i + 6 <= bytes.len() {
+        // Deliberate deviation: the reference also flags `\u` after `\\`.
         if bytes[i..].starts_with(br"\\") {
             i += 2;
             continue;
@@ -332,11 +333,6 @@ fn verify_element(i: usize, elem: &Value, out: &mut Vec<String>) {
         .filter(|&k| !matches!(k, "bbox" | "color_palette") || obj.contains_key(k))
         .collect();
     check_order(obj, &expected, &path, out);
-    for key in ["text", "desc"] {
-        if obj.get(key).is_some_and(|v| !v.is_string()) {
-            out.push(format!("{path}.{key}: expected a string"));
-        }
-    }
     if let Some(bbox) = obj.get("bbox") {
         verify_bbox(i, bbox, out);
     }
@@ -387,7 +383,9 @@ fn verify_bbox(i: usize, bbox: &Value, out: &mut Vec<String>) {
         ));
         return;
     }
-    let Some(vals) = arr.iter().map(Value::as_i64).collect::<Option<Vec<_>>>() else {
+    // Like the reference: Python's `bool` is an `int`.
+    let int = |v: &Value| v.as_i64().or_else(|| v.as_bool().map(i64::from));
+    let Some(vals) = arr.iter().map(int).collect::<Option<Vec<_>>>() else {
         out.push(format!("elements[{i}].bbox: all values must be int"));
         return;
     };

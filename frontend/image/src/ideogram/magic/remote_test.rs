@@ -85,7 +85,7 @@ fn hosted_presets_openrouter() {
             .caption
             .contains(r#""type":"obj","bbox":[1,2,3,4],"desc":"d""#)
     );
-    let invalid = content.replace(r#""desc":"d""#, r#""desc":42"#);
+    let invalid = content.replace(r#""type":"obj""#, r#""type":"box""#);
     assert!(super::hosted_caption(&invalid, true, &verify).is_err());
     let (_, body) = seen.recv().unwrap();
     assert_eq!(body["model"], "anthropic/claude-opus-5.5");
