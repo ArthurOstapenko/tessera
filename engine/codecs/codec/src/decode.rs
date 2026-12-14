@@ -70,8 +70,42 @@ pub fn image_size(bytes: &[u8]) -> Result<(usize, usize), Error> {
     Ok(if sideways { (h, w) } else { (w, h) })
 }
 
+/// Whether a JPEG ends: `image` paints a cut scan gray.
+pub(crate) fn jpeg_ends(bytes: &[u8]) -> bool {
+    let at = |i: usize| bytes.get(i).copied();
+    let mut i = 2;
+    while let (Some(lead), Some(marker)) = (at(i), at(i + 1)) {
+        if lead != 0xFF || marker == 0xFF {
+            i += 1;
+            continue;
+        }
+        i += 2;
+        match marker {
+            0xD9 => return true,
+            0x01 | 0xD0..=0xD7 => {}
+            _ => {
+                let (Some(hi), Some(lo)) = (at(i), at(i + 1)) else {
+                    return false;
+                };
+                i += usize::from(u16::from_be_bytes([hi, lo]));
+                // Scan data ends at any marker but stuffing or restarts.
+                while marker == 0xDA
+                    && i + 1 < bytes.len()
+                    && !(bytes[i] == 0xFF && !matches!(bytes[i + 1], 0x00 | 0xD0..=0xD7))
+                {
+                    i += 1;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Decodes an image within its header and [`MAX_DECODE_PIXELS`], upright.
 pub fn load_image(bytes: &[u8]) -> Result<DynamicImage, Error> {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) && !jpeg_ends(bytes) {
+        return Err("failed to decode image: the JPEG is truncated".into());
+    }
     let (size, turn) = header(bytes)?;
     let failed = |e: image::ImageError| format!("failed to decode image: {e}");
     let mut decoder = decoder(bytes, limits(Some(size)))?;
