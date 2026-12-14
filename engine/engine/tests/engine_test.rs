@@ -759,6 +759,34 @@ fn resident_inputs_refeed() {
 }
 
 #[test]
+fn bucket_padding_cut() {
+    use tessera_engine::{DType, Error, Input, Model};
+    use tessera_graph::{Dim, EntryKind};
+    use tessera_models::shared::{join_rows, port};
+    use tessera_trace::DimName::{Hidden, Rows};
+
+    let m = tessera_trace::Model::new(vec![Dim::bounded(Rows, 8), Dim::fixed(Hidden, 4)]);
+    let input = port(Role::Tokens, [Rows, Hidden], DType::F32);
+    let [x] = m.entry(EntryKind::Forward, [input]);
+    // Joined rows hold bucket padding inside one axis.
+    let g = m.finish([(Role::Logits, &x.add(&x)), (Role::Taps, &join_rows(&x, &x))]);
+    let t = |rows: usize| Tensor::f32(vec![rows, 4], vec![1.0; rows * 4]);
+    for settings in runs() {
+        let open = || Model::open(g.clone(), &Recipe::default(), &settings).unwrap();
+        let mut model = open().bucketed(&[Rows]);
+        assert_eq!(model.run(&[t(8)]).unwrap()[1].shape, vec![16, 4]);
+        assert!(matches!(model.run(&[t(3)]), Err(Error::BucketAxis)));
+        model.launch(&[Input::Host(&t(3))]).unwrap();
+        let rows = model.handoff(0, 3).unwrap().to_host().unwrap();
+        assert_eq!(rows.floats().unwrap(), &[2.0; 12]);
+        let joined = model.handoff(1, 6).unwrap();
+        assert!(matches!(joined.to_host(), Err(Error::BucketAxis)));
+        let fed = open().run_inputs(&[Input::Handoff(&joined)]);
+        assert!(matches!(fed, Err(Error::BucketAxis)));
+    }
+}
+
+#[test]
 fn plan_variants_switch() {
     use tessera_engine::{DType, Knobs, Model};
     use tessera_graph::{Dim, EntryKind, Port, TensorType};

@@ -210,8 +210,10 @@ impl<'a> Handoff<'a> {
             let at = &self.model.graph.entries[0].outputs[self.at];
             let axes = &self.model.graph.nodes[at.node.0 as usize].ty.shape;
             let stored = extents(&self.model.graph, axes, &layout.planned);
-            // A padded inner dimension changes the row stride.
-            if stored[1..] != self.shape[1..] {
+            let real = extents(&self.model.graph, axes, &layout.sizes);
+            let buckets = &self.model.buckets;
+            // A padded inner or derived axis moves the rows.
+            if stored[1..] != self.shape[1..] || padded(axes, &stored, &real, buckets).is_err() {
                 return None;
             }
         }
@@ -235,10 +237,7 @@ impl<'a> Handoff<'a> {
         }
         let full = match (&m.executor, &m.left) {
             (Executor::Planned(p), Some(Left::Planned(layout))) => {
-                let at = &m.graph.entries[0].outputs[self.at];
-                let axes = &m.graph.nodes[at.node.0 as usize].ty.shape;
-                let planned = extents(&m.graph, axes, &layout.planned);
-                cut(p, layout.plan.outputs[self.at].slot, &planned, &self.shape)?
+                cut(p, &m.graph, layout, &m.buckets, self.at, &self.shape)?
             }
             (_, Some(Left::Host(outs))) => {
                 let t = &outs[self.at];
@@ -340,14 +339,20 @@ fn extents(g: &Graph, shape: &Shape, sizes: &[(DimName, u64)]) -> Vec<usize> {
     shape.0.iter().map(axis).collect()
 }
 
-/// `t` at `want`, a bucketed axis cut or zero filled.
-fn fitted(t: &Tensor, axes: &Shape, want: &[usize], buckets: &[DimName]) -> Result<Tensor, Error> {
+/// Fails if `a` and `b` differ outside plain bucket axes.
+fn padded(axes: &Shape, a: &[usize], b: &[usize], buckets: &[DimName]) -> Result<(), Error> {
     for (i, e) in axes.0.iter().enumerate() {
         let whole = matches!(e, DimExpr::Dim(d) if buckets.contains(d));
-        if t.shape[i] != want[i] && !whole {
+        if a[i] != b[i] && !whole {
             return Err(Error::BucketAxis);
         }
     }
+    Ok(())
+}
+
+/// `t` at `want`, a bucketed axis cut or zero filled.
+fn fitted(t: &Tensor, axes: &Shape, want: &[usize], buckets: &[DimName]) -> Result<Tensor, Error> {
+    padded(axes, &t.shape, want, buckets)?;
     let width = t.bytes().len() / t.len().max(1);
     let mut out = Tensor::zeros(want.to_vec(), t.dtype());
     copy(t.bytes(), &t.shape, out.bytes_mut(), want, width);
@@ -616,7 +621,7 @@ impl Model {
                 let Executor::Planned(p) = &self.executor else {
                     unreachable!("a planned launch");
                 };
-                read_outputs(p, &self.graph, &layout)
+                read_outputs(p, &self.graph, &self.buckets, &layout)
             }
         }
     }
@@ -762,7 +767,7 @@ impl Model {
                     unreachable!("queued overlap requires a planned runner");
                 };
                 p.runner.wait_lane(0, OVERLAP_EV_DONE)?;
-                let outs = read_outputs(p, &self.graph, &layout)?;
+                let outs = read_outputs(p, &self.graph, &self.buckets, &layout)?;
                 Ok(Some(outs))
             }
         }
@@ -908,25 +913,42 @@ fn copy_handoff(
 }
 
 /// Reads and unpads outputs from `p.runner` after execution completes.
-fn read_outputs(p: &Planned, g: &Graph, layout: &Layout) -> Result<Vec<Tensor>, Error> {
+fn read_outputs(
+    p: &Planned,
+    g: &Graph,
+    buckets: &[DimName],
+    layout: &Layout,
+) -> Result<Vec<Tensor>, Error> {
     if !layout.bucketed {
         let slots: Vec<_> = layout.plan.outputs.iter().map(|o| o.slot).collect();
         return Ok(p.runner.read_many(&slots)?);
     }
     let entry = &g.entries[0];
-    let mut out = Vec::with_capacity(layout.plan.outputs.len());
-    for (o, at) in layout.plan.outputs.iter().zip(&entry.outputs) {
-        let axes = &g.nodes[at.node.0 as usize].ty.shape;
+    let mut out = Vec::with_capacity(entry.outputs.len());
+    for (at, port) in entry.outputs.iter().enumerate() {
+        let axes = &g.nodes[port.node.0 as usize].ty.shape;
         let want = extents(g, axes, &layout.sizes);
-        out.push(cut(p, o.slot, &extents(g, axes, &layout.planned), &want)?);
+        out.push(cut(p, g, layout, buckets, at, &want)?);
     }
     Ok(out)
 }
 
-/// The leading `want` of `slot` planned as `planned`.
-fn cut(p: &Planned, slot: Slot, planned: &[usize], want: &[usize]) -> Result<Tensor, Error> {
+/// The leading `want` of output `at`, padded on buckets only.
+fn cut(
+    p: &Planned,
+    g: &Graph,
+    layout: &Layout,
+    buckets: &[DimName],
+    at: usize,
+    want: &[usize],
+) -> Result<Tensor, Error> {
+    let port = &g.entries[0].outputs[at];
+    let axes = &g.nodes[port.node.0 as usize].ty.shape;
+    let planned = extents(g, axes, &layout.planned);
+    padded(axes, &planned, &extents(g, axes, &layout.sizes), buckets)?;
+    let slot = layout.plan.outputs[at].slot;
     let read = || {
-        let mut view = p.runner.held().view(slot).reshape(planned.to_vec())?;
+        let mut view = p.runner.held().view(slot).reshape(planned)?;
         for (axis, &n) in want.iter().enumerate() {
             if view.shape()[axis] != n {
                 view = view.slice(axis, 0, n);
