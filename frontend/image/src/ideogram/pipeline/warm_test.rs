@@ -34,10 +34,8 @@ fn board_reads() {
     std::fs::write(dir.join("ink.safetensors"), b"-").unwrap();
     let catalog = Catalog::open(&dir).unwrap();
     let ink: Vec<Choice> = serde_json::from_str(r#"[{"name": "ink"}]"#).unwrap();
-    let receipt = catalog
-        .select(&ink, Policy::Cached)
-        .unwrap()
-        .receipt(Policy::Cached, false);
+    let chosen = catalog.select(&ink, Policy::Cached).unwrap();
+    let receipt = chosen.receipt(Policy::Cached, false);
     let (board, mut pool) = (Board::default(), Pool::new(10));
     pool.keep(receipt, 4, std::time::Duration::ZERO, Variant::default());
     board.post(&pool);
@@ -69,9 +67,7 @@ fn screens_expansions() {
     let plan = crate::ideogram::request::check(&cat(), &rules).unwrap();
     let pieces = [crate::ideogram::intake::Piece::new("a cat")];
     let err = super::expand::group(&engine, &rules, &plan, &pieces, (0, 1), None).unwrap_err();
-    assert!(
-        err.to_string().starts_with("revised prompt flagged"),
-        "{err}"
-    );
+    let msg = err.to_string();
+    assert!(msg.starts_with("revised prompt flagged"), "{msg}");
     assert_eq!(crate::http::failure(&err).status, 400);
 }

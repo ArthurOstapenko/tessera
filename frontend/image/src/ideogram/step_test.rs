@@ -31,9 +31,8 @@ fn mask_reads_alpha() {
 #[test]
 fn exif_turns_photos() {
     let mut jpeg = std::io::Cursor::new(Vec::new());
-    image::RgbImage::new(4, 2)
-        .write_to(&mut jpeg, ImageFormat::Jpeg)
-        .unwrap();
+    let blank = image::RgbImage::new(4, 2);
+    blank.write_to(&mut jpeg, ImageFormat::Jpeg).unwrap();
     let tiff = b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
     let mut bytes = jpeg.into_inner();
     bytes.splice(
@@ -86,15 +85,11 @@ fn strict_alpha() {
         pixels: vec![0; 256 * 256 * 3],
     };
     let out = job.finish.finish(0, &job.pieces[0], edited).unwrap();
-    assert_eq!(
-        &out.rgba[..16],
-        &[
-            255, 255, 255, 0, 0, 0, 0, 255, 128, 128, 128, 127, 255, 255, 255, 131
-        ]
-    );
+    let want = [
+        255, 255, 255, 0, 0, 0, 0, 255, 128, 128, 128, 127, 255, 255, 255, 131,
+    ];
+    assert_eq!(out.rgba[..16], want);
     let mask = mask_png([[255; 4], [0; 4], [0, 0, 0, 128], [0, 0, 0, 255]]);
-    assert_eq!(
-        decode_gray_mask(&mask, MaskMode::Luma).unwrap().luma,
-        [255, 0, 0, 0]
-    );
+    let luma = decode_gray_mask(&mask, MaskMode::Luma).unwrap().luma;
+    assert_eq!(luma, [255, 0, 0, 0]);
 }

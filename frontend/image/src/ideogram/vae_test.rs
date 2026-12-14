@@ -28,9 +28,8 @@ fn lru_keeps_budget() {
                 None => Ok(Sized(100 + 4 * cells as u64)),
             }
         };
-        let got = lru
-            .get((half, 1, cells), Budget::Shared(budget), open)
-            .map(|_| ());
+        let got = lru.get((half, 1, cells), Budget::Shared(budget), open);
+        let got = got.map(|_| ());
         (
             got.is_ok(),
             opened.get(),

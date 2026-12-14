@@ -18,9 +18,7 @@ fn verifies_captions() {
     ];
     for raw in accepted.iter().chain(&flagged) {
         let issues = CaptionVerifier.verify_raw(raw);
-        assert!(
-            issues.is_empty() == accepted.contains(raw),
-            "{raw}: {issues:?}"
-        );
+        let agrees = issues.is_empty() == accepted.contains(raw);
+        assert!(agrees, "{raw}: {issues:?}");
     }
 }

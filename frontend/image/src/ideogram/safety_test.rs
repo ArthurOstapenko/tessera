@@ -90,11 +90,9 @@ fn hive_hides_keys() {
         text: Some("sk-text-secret".into()),
         ..Default::default()
     };
-    let hosted = MagicMode::from_flags(
-        &|flag| (flag == "--magic-prompt").then_some("gemini-flash-v1"),
-        &|_, _| Some("sk-magic-secret".into()),
-    )
-    .unwrap();
+    let flag = |flag: &str| (flag == "--magic-prompt").then_some("gemini-flash-v1");
+    let hosted = MagicMode::from_flags(&flag, &|_, _| Some("sk-magic-secret".into()));
+    let hosted = hosted.unwrap();
     assert!(matches!(hosted, MagicMode::Hosted { .. }));
     let shown = format!("{keys:?} {hosted:?}");
     assert!(!shown.contains("secret") && shown.contains("<set>"));

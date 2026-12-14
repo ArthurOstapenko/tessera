@@ -312,9 +312,8 @@ mod grammar {
 
     /// Byte-fallback tokens `<0x00>..<0xFF>`, then `<eos>`.
     fn byte_guides() -> GuideCache {
-        let vocab: Map<String, Value> = (0..EOS)
-            .map(|b| (format!("<0x{b:02X}>"), json!(b)))
-            .collect();
+        let byte = |b| (format!("<0x{b:02X}>"), json!(b));
+        let vocab: Map<String, Value> = (0..EOS).map(byte).collect();
         let eos = json!({ "id": EOS, "content": "<eos>", "single_word": false, "lstrip": false,
             "rstrip": false, "normalized": false, "special": true });
         let file = json!({ "version": "1.0", "added_tokens": [eos], "normalizer": null,
