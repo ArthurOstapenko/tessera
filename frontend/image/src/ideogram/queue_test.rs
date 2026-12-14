@@ -3,10 +3,11 @@ use super::vae::{Half, Held, Lru};
 use crate::http::Refused;
 use std::time::Duration;
 
-/// Past the wait, at the measured rate, jobs get 429.
+/// Past the wait, at warm-up then measured rates: 429.
 #[test]
 fn queue_bounds_wait() {
     let queue = Queue::new(Duration::from_secs(10), 0);
+    queue.warmed(Duration::from_secs(6), 5.0);
     let work = Work {
         dit: 5.0,
         prompts: 1,
@@ -14,10 +15,12 @@ fn queue_bounds_wait() {
     };
     let first = queue.admit(work).unwrap();
     assert!(first.waited(Duration::from_secs(11)).is_err());
-    first.ran(Duration::from_secs(10), Duration::from_secs(8));
     let second = queue.admit(work).unwrap();
+    let busy = crate::http::failure(&queue.admit(work).err().unwrap());
+    assert_eq!(busy.headers, [("Retry-After", "12".to_string())]);
+    first.ran(Duration::from_secs(10), Duration::from_secs(8));
     let busy = queue.admit(work).err().unwrap();
-    assert!(busy.to_string().contains("about 20 s"), "{busy}");
+    assert!(busy.to_string().contains("about 24 s"), "{busy}");
     assert!(queue.admit(Work::default()).is_ok());
     drop((first, second));
     assert!(queue.admit(work).is_ok());

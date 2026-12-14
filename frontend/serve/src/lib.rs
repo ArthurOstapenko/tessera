@@ -257,7 +257,7 @@ pub(crate) fn full(content_type: &'static str, bytes: Vec<u8>) -> Response {
         content_type,
         bytes,
     };
-    Response { status: 200, body }
+    Response::new(200, body)
 }
 
 /// Paths that answer `health`.

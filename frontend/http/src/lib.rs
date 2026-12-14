@@ -146,19 +146,28 @@ pub enum Body {
 pub struct Response {
     pub status: u16,
     pub body: Body,
+    /// Headers past those the server writes, such as `Retry-After`.
+    pub headers: Vec<(&'static str, String)>,
 }
 
 impl Response {
+    pub fn new(status: u16, body: Body) -> Response {
+        let headers = Vec::new();
+        Response {
+            status,
+            body,
+            headers,
+        }
+    }
+
     pub fn json(status: u16, value: &serde_json::Value) -> Response {
         let bytes = value.to_string().into_bytes();
         let content_type = "application/json";
-        Response {
-            status,
-            body: Body::Full {
-                content_type,
-                bytes,
-            },
-        }
+        let body = Body::Full {
+            content_type,
+            bytes,
+        };
+        Response::new(status, body)
     }
 }
 
@@ -667,7 +676,7 @@ fn read(
         return Err(Fail::Refused(denied, most.saturating_sub(buffer.len())));
     }
     if got.expect && (got.chunked || got.length > buffer.len()) {
-        head(stream, 100, "", None, false, None)?;
+        head(stream, 100, "", None, false, "")?;
     }
     let wait = &mut Wait::body(limits);
     got.request.body = match got.chunked {
@@ -878,7 +887,7 @@ fn head(
     content_type: &str,
     length: Option<usize>,
     close: bool,
-    cors: Option<&str>,
+    extra: &str,
 ) -> io::Result<()> {
     let mut out = format!("HTTP/1.1 {status} {}\r\n", reason(status));
     if status == 100 {
@@ -886,9 +895,7 @@ fn head(
         return stream.write_all(out.as_bytes());
     }
     out += &format!("Content-Type: {content_type}\r\n");
-    if let Some(origin) = cors {
-        write_cors(&mut out, origin);
-    }
+    out += extra;
     match length {
         Some(n) => out += &format!("Content-Length: {n}\r\n"),
         None => out += "Cache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n",
@@ -914,19 +921,20 @@ fn answer(
     close: bool,
     limits: &Limits,
 ) -> io::Result<()> {
+    let (status, mut extra) = (response.status, String::new());
+    if let Some(origin) = limits.cors.as_deref() {
+        write_cors(&mut extra, origin);
+    }
+    for (name, value) in &response.headers {
+        extra += &format!("{name}: {value}\r\n");
+    }
     let events = match response.body {
         Body::Full {
             content_type,
             bytes,
         } => {
-            head(
-                stream,
-                response.status,
-                content_type,
-                Some(bytes.len()),
-                close,
-                limits.cors.as_deref(),
-            )?;
+            let length = Some(bytes.len());
+            head(stream, status, content_type, length, close, &extra)?;
             return stream.write_all(&bytes);
         }
         Body::Events(events) => events,
@@ -934,14 +942,7 @@ fn answer(
             content_type,
             chunks,
         } => {
-            head(
-                stream,
-                response.status,
-                content_type,
-                None,
-                close,
-                limits.cors.as_deref(),
-            )?;
+            head(stream, status, content_type, None, close, &extra)?;
             while let Ok(bytes) = chunks.recv() {
                 if !bytes.is_empty() {
                     chunk(stream, &bytes)?;
@@ -951,14 +952,7 @@ fn answer(
         }
         Body::Upgrade { .. } => return Ok(()),
     };
-    head(
-        stream,
-        response.status,
-        "text/event-stream",
-        None,
-        close,
-        limits.cors.as_deref(),
-    )?;
+    head(stream, status, "text/event-stream", None, close, &extra)?;
     loop {
         match events.recv_timeout(limits.keep_alive) {
             Ok(data) => {

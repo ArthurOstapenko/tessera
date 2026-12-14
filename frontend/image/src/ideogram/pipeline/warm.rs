@@ -3,10 +3,12 @@
 use super::{Denoise, Ideogram46};
 use crate::ideogram::magic::MagicEngine;
 use crate::ideogram::magic::mode::plan_local;
+use crate::ideogram::queue::units;
 use crate::ideogram::request::caption_ids;
 use crate::ideogram::schedule::{LogitNormalSchedule, PIXELS_PER_OUTPUT_TOKEN};
-use crate::ideogram::step::{StepConds, compute_adaln_mods, pack_step_meta, run_step};
+use crate::ideogram::step::{COND_BUCKET, StepConds, compute_adaln_mods, pack_step_meta, run_step};
 use std::sync::Arc;
+use std::time::Instant;
 use tessera_engine::ideogram46::IN_CHANNELS;
 use tessera_engine::progress::Progress;
 use tessera_engine::{Engine, Graph, Input, Model, Tensor};
@@ -217,7 +219,11 @@ impl Ideogram46 {
             work: 0.,
             grid: (grid, grid),
         };
+        let started = Instant::now();
         let z = self.denoise(&d, 0, None, None)?;
+        let rows = grid * grid + ids.len().next_multiple_of(COND_BUCKET);
+        let work = units(rows, d.steps, 1);
+        self.queue.warmed(started.elapsed(), work);
         self.vae_decode((grid, grid), z.floats()?)?;
         if let Some(MagicEngine::Local(magic)) = self.magic.get().as_deref() {
             magic.warm()?;

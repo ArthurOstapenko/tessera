@@ -853,8 +853,5 @@ pub(crate) fn messages(slot: &Slot, request: &Request) -> Response {
     }
     let (out, events) = mpsc::channel();
     std::thread::spawn(move || started.forward(&out));
-    Response {
-        status: 200,
-        body: Body::Events(events.into()),
-    }
+    Response::new(200, Body::Events(events.into()))
 }

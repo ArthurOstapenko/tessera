@@ -597,23 +597,23 @@ fn prepare_speech(model: &Model, bytes: &[u8], voices_dir: &Path) -> Result<Prep
 fn finish_audio(all_pcm: Vec<u8>, as_wav: bool, sample_rate: u32) -> Response {
     if as_wav {
         match wav::encode_wav(&all_pcm, sample_rate) {
-            Ok(bytes) => Response {
-                status: 200,
-                body: Body::Full {
+            Ok(bytes) => Response::new(
+                200,
+                Body::Full {
                     content_type: "audio/wav",
                     bytes,
                 },
-            },
+            ),
             Err(e) => fail(500, e, None),
         }
     } else {
-        Response {
-            status: 200,
-            body: Body::Full {
+        Response::new(
+            200,
+            Body::Full {
                 content_type: "audio/pcm",
                 bytes: all_pcm,
             },
-        }
+        )
     }
 }
 
@@ -836,13 +836,13 @@ fn run_streamed(p: Prepared) -> Response {
         return fail(500, format!("spawn speech stream: {e}"), None);
     }
     match init_rx.recv() {
-        Ok(Ok(())) | Err(_) => Response {
-            status: 200,
-            body: Body::Stream {
+        Ok(Ok(())) | Err(_) => Response::new(
+            200,
+            Body::Stream {
                 content_type: "audio/pcm",
                 chunks: pcm_rx,
             },
-        },
+        ),
         Ok(Err(resp)) => resp,
     }
 }

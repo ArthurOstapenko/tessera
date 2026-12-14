@@ -77,9 +77,9 @@ fn server_socket_roundtrip() {
         run(listener, limits, |req| {
             assert_eq!(req.query_param("intent").as_deref(), Some("transcription"));
             let headers = accept(req, &["realtime"]).unwrap();
-            Response {
-                status: 101,
-                body: Body::Upgrade {
+            Response::new(
+                101,
+                Body::Upgrade {
                     headers,
                     run: Box::new(|stream, buf| {
                         let mut ws = WebSocket::server(stream, buf, 1 << 20).unwrap();
@@ -97,7 +97,7 @@ fn server_socket_roundtrip() {
                         }
                     }),
                 },
-            }
+            )
         })
     });
     let mut s = tcp_connect(addr).unwrap();

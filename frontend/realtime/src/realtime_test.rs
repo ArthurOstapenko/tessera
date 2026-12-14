@@ -153,10 +153,7 @@ fn start_ws(stub: Arc<dyn StreamAsr>, spy: Option<Arc<Mutex<Vec<String>>>>) -> T
                 None => o.unwrap(),
             };
             let run = Box::new(|st, buf| sess.serve(WebSocket::server(st, buf, 1 << 20).unwrap()));
-            Response {
-                status: 101,
-                body: Body::Upgrade { headers, run },
-            }
+            Response::new(101, Body::Upgrade { headers, run })
         })
     });
     let mut s = tcp_connect(addr).unwrap();

@@ -5,6 +5,7 @@ use crate::ideogram::safety::Moderated;
 use crate::ideogram::schedule::MAX_IMAGE_PIXELS;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use std::time::Duration;
 use tessera_http::{Request, Response, base64};
 use tessera_overlay::adapters::{Choice, Command, Policy};
 use tessera_tasks::Error;
@@ -40,6 +41,8 @@ pub struct Refused {
     pub status: u16,
     pub code: &'static str,
     pub message: String,
+    /// The expected wait, sent as `Retry-After`.
+    pub retry: Option<Duration>,
 }
 
 impl Refused {
@@ -49,7 +52,14 @@ impl Refused {
             status,
             code,
             message,
+            retry: None,
         }
+    }
+
+    /// This refusal, with `wait` as `Retry-After` unless zero.
+    pub fn after(self, wait: Duration) -> Self {
+        let retry = (!wait.is_zero()).then_some(wait);
+        Self { retry, ..self }
     }
 }
 
@@ -89,7 +99,11 @@ pub fn failure(e: &Error) -> Response {
         return error(503, message, None, Some("service_unavailable"));
     }
     if let Some(r) = e.downcast_ref::<Refused>() {
-        return error(r.status, message, None, Some(r.code));
+        let mut refused = error(r.status, message, None, Some(r.code));
+        // Whole seconds, rounded up, however long.
+        let seconds = r.retry.map(|w| (w.as_secs_f64().ceil() as u64).to_string());
+        refused.headers.extend(seconds.map(|s| ("Retry-After", s)));
+        return refused;
     }
     if let Some(m) = e.downcast_ref::<Moderated>() {
         let categories: Vec<&str> = m.flags.iter().map(|(c, _)| c.as_str()).collect();

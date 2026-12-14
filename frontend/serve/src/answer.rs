@@ -665,10 +665,8 @@ impl Started {
         let (out, events) = mpsc::channel();
         let guard = self.ask.clone();
         std::thread::spawn(move || self.forward(&out));
-        Response {
-            status: 200,
-            body: Body::Events(crate::http::Events::guarded(events, guard)),
-        }
+        let events = crate::http::Events::guarded(events, guard);
+        Response::new(200, Body::Events(events))
     }
 }
 

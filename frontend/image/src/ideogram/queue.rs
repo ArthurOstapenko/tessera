@@ -164,19 +164,19 @@ impl Queue {
             let msg = format!("the request needs {need} of memory, but at most {most} is free");
             return Err(never_fits(msg));
         }
-        if work.dit > 0.0 || work.prompts > 0 {
-            let ahead =
-                state.dit.seconds(state.held.dit) + state.magic.seconds(state.held.prompts as f64);
-            self.check(ahead)?;
+        let ahead =
+            state.dit.seconds(state.held.dit) + state.magic.seconds(state.held.prompts as f64);
+        let ahead = Duration::try_from_secs_f64(ahead).unwrap_or(Duration::MAX);
+        if (work.dit > 0.0 || work.prompts > 0)
+            && let Some(busy) = late(self.wait, ahead)
+        {
+            return Err(busy.after(ahead).into());
         }
         let bytes = Memory::peak(state.memory.values().copied().chain([memory]));
         if bytes > available {
-            return Err(Refused::new(
-                429,
-                "rate_limit_exceeded",
-                "insufficient memory for queued images",
-            )
-            .into());
+            let msg = "insufficient memory for queued images";
+            let busy = Refused::new(429, "rate_limit_exceeded", msg).after(ahead);
+            return Err(busy.into());
         }
         let id = state.next;
         state.next = id.wrapping_add(1);
@@ -193,11 +193,9 @@ impl Queue {
         })
     }
 
-    fn check(&self, seconds: f64) -> Result<(), Error> {
-        deadline(
-            self.wait,
-            Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX),
-        )
+    /// Seeds the denoiser rate with the warm-up step.
+    pub(super) fn warmed(&self, took: Duration, units: f64) {
+        self.state().dit.record(took, units);
     }
 }
 
@@ -212,13 +210,17 @@ pub(super) fn never_fits(msg: String) -> Error {
 }
 
 pub(super) fn deadline(wait: Duration, elapsed: Duration) -> Result<(), Error> {
-    if !wait.is_zero() && elapsed > wait {
-        let seconds = elapsed.as_secs_f64();
-        let most = wait.as_secs_f64();
+    late(wait, elapsed).map_or(Ok(()), |busy| Err(busy.into()))
+}
+
+/// The 429 for a wait of `elapsed`, if past `wait`.
+fn late(wait: Duration, elapsed: Duration) -> Option<Refused> {
+    let over = !wait.is_zero() && elapsed > wait;
+    over.then(|| {
+        let (seconds, most) = (elapsed.as_secs_f64(), wait.as_secs_f64());
         let msg = format!("image queue wait is about {seconds:.0} s, above --image-wait {most:.0}");
-        return Err(Refused::new(429, "rate_limit_exceeded", msg).into());
-    }
-    Ok(())
+        Refused::new(429, "rate_limit_exceeded", msg)
+    })
 }
 
 /// A job's place in the queue, given back on drop.
@@ -251,7 +253,7 @@ impl Ticket {
     }
 
     pub(super) fn waited(&self, wait: Duration) -> Result<(), Error> {
-        self.queue.check(wait.as_secs_f64())
+        deadline(self.queue.wait, wait)
     }
 
     /// Replaces estimates once captions and exact grids are known.

@@ -10,15 +10,15 @@ use tessera_testkit::{TCP_TIMEOUT, tcp_bind, tcp_connect, tcp_timeouts};
 /// Minimal HTTP routes for protocol tests.
 fn stub(r: &Request) -> Response {
     match (r.method.as_str(), r.path.as_str()) {
-        ("GET", "/health") => Response::json(200, &json!({ "status": "ok" })),
+        ("GET", "/health") => Response {
+            headers: vec![("Retry-After", "1".into())],
+            ..Response::json(200, &json!({ "status": "ok" }))
+        },
         ("POST", "/stream") => {
             let (tx, rx) = mpsc::channel();
             let _ = tx.send(r#"{"ok":true}"#.into());
             let _ = tx.send("[DONE]".into());
-            Response {
-                status: 200,
-                body: Body::Events(rx.into()),
-            }
+            Response::new(200, Body::Events(rx.into()))
         }
         ("POST", "/echo") => Response::json(200, &json!({ "len": r.body.len() })),
         ("POST", "/audio") => {
@@ -26,13 +26,11 @@ fn stub(r: &Request) -> Response {
             let _ = tx.send(b"ABCD".to_vec());
             let _ = tx.send(Vec::new());
             let _ = tx.send(b"EF".to_vec());
-            Response {
-                status: 200,
-                body: Body::Stream {
-                    content_type: "audio/pcm",
-                    chunks: rx,
-                },
-            }
+            let body = Body::Stream {
+                content_type: "audio/pcm",
+                chunks: rx,
+            };
+            Response::new(200, body)
         }
         _ => Response::json(404, &json!({ "error": "not found" })),
     }
@@ -88,7 +86,7 @@ fn keep_alive_stream() {
         .1
         .split_once("\r\n\r\n")
         .unwrap();
-    assert!(first.contains("Content-Length: 15"));
+    assert!(first.contains("Content-Length: 15") && first.contains("Retry-After: 1\r\n"));
     assert!(second.starts_with(r#"{"status":"ok"}HTTP/1.1 200 OK"#));
     assert!(second.contains("Transfer-Encoding: chunked"));
     assert!(second.ends_with("data: [DONE]\n\n\r\n0\r\n\r\n"));

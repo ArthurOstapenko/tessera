@@ -105,9 +105,9 @@ pub fn route(model: &Model, req: &Request) -> Response {
             return error_response(500, "ServerError", &e.to_string(), None);
         }
     };
-    Response {
-        status: 101,
-        body: Body::Upgrade {
+    Response::new(
+        101,
+        Body::Upgrade {
             headers,
             run: Box::new(move |stream, buf| {
                 if let Ok(socket) = WebSocket::server(stream, buf, MAX_WS_MSG) {
@@ -115,5 +115,5 @@ pub fn route(model: &Model, req: &Request) -> Response {
                 }
             }),
         },
-    }
+    )
 }
