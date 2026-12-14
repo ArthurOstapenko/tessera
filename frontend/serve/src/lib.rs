@@ -103,7 +103,7 @@ impl Models {
             ("POST", "/v1/messages") if fault.is_some() => {
                 messages::failed(fault.unwrap_or_default())
             }
-            _ if fault.is_some() => refuse(500, fault.unwrap_or_default(), None).into(),
+            (_, path) if fault.is_some() => refuse(500, fault.unwrap_or_default(), None).on(path),
             ("GET", "/v1/models") => cards(slots, Some(&self.turns)),
             ("GET", path) if path.starts_with("/v1/models/") => {
                 model_card(slots, &path["/v1/models/".len()..], Some(&self.turns))
@@ -262,6 +262,8 @@ pub(crate) fn full(content_type: &'static str, bytes: Vec<u8>) -> Response {
 
 /// Paths that answer `health`.
 pub(crate) const HEALTH: [&str; 4] = ["/health", "/v1/health", "/v1/health/ready", "/ping"];
+/// Routes that answer errors in OpenAI's own words.
+pub(crate) const IMAGES: &str = "/v1/images/";
 
 /// Ready, loading, or failed, with open load steps.
 fn health<'a>(
@@ -599,7 +601,7 @@ pub(crate) fn route_with(
             }
         }
     }
-    refuse(404, "no such route", None).into()
+    refuse(404, "no such route", None).on(path)
 }
 
 /// Token counts and optional speculative totals for one answer.

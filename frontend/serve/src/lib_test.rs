@@ -67,8 +67,10 @@ fn health_waits() {
     let (status, loading) = json(&empty, "/v1/health", None);
     assert_eq!(status, 503);
     assert_eq!(loading["error"]["type"], "unavailable_error");
-    let (status, _) = call(&empty, "/v1/completions", Some(json!({"prompt": "a"})));
-    assert_eq!(status, 503);
+    let (status, upstream) = json(&empty, "/v1/completions", Some(json!({"prompt": "a"})));
+    assert_eq!((status, &upstream["error"]["code"]), (503, &json!(503)));
+    let (status, openai) = json(&empty, "/v1/images/edits", Some(json!({})));
+    assert_eq!((status, &openai["error"]["code"]), (503, &Value::Null));
     assert_eq!(call(&empty, "/v1/diarize", Some(json!({}))).0, 503);
     let slot = loaded(&Arc::new(MockGenerator::default()), false);
     assert_eq!(json(&slot, "/ping", None).1, json!({"status": "ok"}));

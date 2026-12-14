@@ -7,11 +7,14 @@ mod client_test;
 #[cfg(test)]
 mod lib_test;
 mod peer;
+mod refuse;
 mod wait;
 
 pub use base64::{decode as base64_decode, encode as base64};
 pub use peer::Peer;
 use peer::ROUTING;
+pub use refuse::openai_error;
+use refuse::{refusal, refused};
 use wait::{Wait, fill, read_into};
 
 /// Decodes `%XX` escapes in a URL path segment.
@@ -357,6 +360,8 @@ pub struct Limits {
     pub keep_alive: Duration,
     /// Optional `Access-Control-Allow-Origin` header value.
     pub cors: Option<String>,
+    /// Path prefixes whose refusals take OpenAI's error words.
+    pub openai: &'static [&'static str],
 }
 
 impl Default for Limits {
@@ -383,6 +388,7 @@ impl Default for Limits {
             write_timeout: Duration::from_secs(60),
             keep_alive: Duration::from_secs(5),
             cors: None,
+            openai: &[],
         }
     }
 }
@@ -415,13 +421,13 @@ enum Fail {
 }
 
 /// The answer to a failed read, unless the client left.
-fn failed(fail: Fail, limits: &Limits) -> Option<Response> {
+fn failed(fail: Fail, limits: &Limits, target: &str) -> Option<Response> {
     match fail {
-        Fail::Status(status) => Some(refusal(status, limits)),
-        Fail::Large(cap) => Some(refused(
-            413,
-            format!("the request body is above {cap} bytes"),
-        )),
+        Fail::Status(status) => Some(refusal(status, limits, target)),
+        Fail::Large(cap) => {
+            let message = format!("the request body is above {cap} bytes");
+            Some(refused(413, message, limits, target))
+        }
         Fail::Refused(response, _) => Some(response),
         Fail::Gone => None,
     }
@@ -455,29 +461,6 @@ fn reason(status: u16) -> &'static str {
         503 => "Service Unavailable",
         _ => "",
     }
-}
-
-/// A refusal before routing, as an OpenAI error body.
-fn refusal(status: u16, limits: &Limits) -> Response {
-    let message = match status {
-        408 => "the request did not arrive in time".to_string(),
-        431 => format!("the request head is above {} bytes", limits.max_head),
-        501 => "the transfer encoding is not supported".to_string(),
-        503 => "the server is at its connection limit or stopping".to_string(),
-        _ => "the request is malformed".to_string(),
-    };
-    refused(status, message)
-}
-
-/// An OpenAI error body for `status`.
-fn refused(status: u16, message: String) -> Response {
-    let kind = match status {
-        503 => "ServiceUnavailableError",
-        _ => "BadRequestError",
-    };
-    let error =
-        serde_json::json!({"message": message, "type": kind, "param": null, "code": status});
-    Response::json(status, &serde_json::json!({ "error": error }))
 }
 
 /// Tells the gate when its connection ends.
@@ -515,7 +498,7 @@ where
         }
         if !gate && !spare {
             let _ = stream.set_write_timeout(Some(limits.write_timeout));
-            let _ = answer(&mut stream, refusal(503, &limits), true, &limits);
+            let _ = answer(&mut stream, refusal(503, &limits, ""), true, &limits);
             continue;
         }
         let held = Held(
@@ -538,17 +521,18 @@ where
 fn exempt(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -> Response) {
     let _ = stream.set_write_timeout(Some(limits.write_timeout));
     let deadline = Instant::now() + limits.spare_timeout;
-    let response = match read_head(&mut stream, &mut Vec::new(), limits, deadline) {
+    let mut target = String::new();
+    let response = match read_head(&mut stream, &mut Vec::new(), limits, deadline, &mut target) {
         Ok(Some(head)) => {
             let path = head.request.path.as_str();
             let health = head.request.method == "GET" && limits.exempt.contains(&path);
             match health && head.length == 0 && !head.chunked && !limits.drain.closed() {
                 true => (limits.refuse)(&head.request).unwrap_or_else(|| route(&head.request)),
-                false => refusal(503, limits),
+                false => refusal(503, limits, path),
             }
         }
         Ok(None) => return,
-        Err(fail) => match failed(fail, limits) {
+        Err(fail) => match failed(fail, limits, &target) {
             Some(response) => response,
             None => return,
         },
@@ -561,9 +545,9 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
     let _ = stream.set_nodelay(true);
     let peer = stream.try_clone().ok().map(Peer::new);
     ROUTING.with(|r| *r.borrow_mut() = peer.clone());
-    let mut buffer = Vec::new();
+    let (mut buffer, mut target) = (Vec::new(), String::new());
     loop {
-        let (request, close) = match read(&mut stream, &mut buffer, limits) {
+        let (request, close) = match read(&mut stream, &mut buffer, limits, &mut target) {
             Ok(Some(read)) => read,
             Ok(None) => return,
             Err(Fail::Refused(response, left)) => {
@@ -576,7 +560,7 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
                 return;
             }
             Err(fail) => {
-                if let Some(response) = failed(fail, limits) {
+                if let Some(response) = failed(fail, limits, &target) {
                     MALFORMED.add(1);
                     let _ = answer(&mut stream, response, true, limits);
                 }
@@ -595,7 +579,8 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
         }
         let Some(_busy) = limits.drain.enter() else {
             SERVER.add(1);
-            let _ = answer(&mut stream, refusal(503, limits), true, limits);
+            let stopping = refusal(503, limits, &request.path);
+            let _ = answer(&mut stream, stopping, true, limits);
             return;
         };
         let response = route(&request);
@@ -663,9 +648,10 @@ fn read(
     stream: &mut TcpStream,
     buffer: &mut Vec<u8>,
     limits: &Limits,
+    target: &mut String,
 ) -> Result<Option<(Request, bool)>, Fail> {
     let deadline = Instant::now() + limits.head_timeout;
-    let Some(mut got) = read_head(stream, buffer, limits, deadline)? else {
+    let Some(mut got) = read_head(stream, buffer, limits, deadline, target)? else {
         return Ok(None);
     };
     // Browsers strip keys from preflights.
@@ -692,12 +678,16 @@ fn read_head(
     buffer: &mut Vec<u8>,
     limits: &Limits,
     deadline: Instant,
+    target: &mut String,
 ) -> Result<Option<Head>, Fail> {
     let wait = &mut Wait::until(deadline);
     loop {
         let mut headers = [httparse::EMPTY_HEADER; 64];
         let mut parsed = httparse::Request::new(&mut headers);
-        let used = match parsed.parse(buffer) {
+        let parse = parsed.parse(buffer);
+        // Failures from here answer in the words of `target`.
+        parsed.path.unwrap_or("").clone_into(target);
+        let used = match parse {
             Ok(httparse::Status::Complete(used)) => used,
             Ok(httparse::Status::Partial) if buffer.len() >= limits.max_head => {
                 return Err(Fail::Status(431));

@@ -1,8 +1,8 @@
 //! `/v1/images/generations` over `GenerateImage`, as base64 PNGs.
 
-use crate::http::Response;
+use crate::Slot;
+use crate::http::{Response, openai_error};
 use crate::wire::{self, Bag, Bagged, Refusal, bad, refuse};
-use crate::{Slot, reply};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tessera_image::http::picture;
@@ -64,8 +64,8 @@ crate::endpoint!("POST", "/v1/images/loras", "tessera:image_lora_total", "Manage
 
 /// The loaded model and its painter, else the refusal.
 fn painter(slot: &Slot) -> Result<(&crate::Model, &dyn GenerateImage), Response> {
-    let m = (slot.get()).ok_or_else(|| refuse(503, "the model is loading", None))?;
-    let none = || refuse(404, "the model does not paint pictures", None);
+    let m = (slot.get()).ok_or_else(|| openai_error(503, "the model is loading", None, None))?;
+    let none = || openai_error(404, "the model does not paint pictures", None, None);
     Ok((m, m.image.as_deref().ok_or_else(none)?))
 }
 
@@ -100,41 +100,42 @@ fn detect(slot: &Slot, req: &crate::http::Request) -> Response {
 }
 
 pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
-    if let Ok((m, paint)) = painter(slot)
-        && paint.supports_rect()
-    {
-        return tessera_image::http::generations(paint, body, &served(m));
+    match painter(slot) {
+        Ok((m, p)) if p.supports_rect() => tessera_image::http::generations(p, body, &served(m)),
+        Ok((m, p)) => match square(m, p, body) {
+            Ok(v) => Response::json(200, &v),
+            Err(r) => openai_error(r.status, r.message, r.param.as_deref(), None),
+        },
+        Err(refused) => refused,
     }
-    reply(slot, |m| {
-        let paint = m
-            .image
-            .as_ref()
-            .ok_or_else(|| refuse(404, "the model does not paint pictures", None))?;
-        let body = tessera_image::http::drop_ignored(body, m.strict);
-        let body = body.map_err(|(e, key)| bad(e, &key))?;
-        let r: Images = wire::parse(m, &body)?;
-        if r.extra.contains_key("loras") || r.extra.contains_key("lora_mode") {
-            return Err(bad("this model does not support adapters", "loras"));
-        }
-        let n = r.n.unwrap_or(1);
-        if n == 0 || n > MOST {
-            return Err(bad(format!("`n` must be 1 to {MOST}"), "n"));
-        }
-        if r.response_format.is_some_and(|f| f != "b64_json") {
-            return Err(bad("`b64_json` is the supported format", "response_format"));
-        }
-        let seed = r.seed.unwrap_or_else(fresh);
-        let prompt = match r.prompt.list().map_err(|e| bad(e, "prompt"))?.as_slice() {
-            [one] => one.clone(),
-            _ => return Err(bad("the model takes one prompt", "prompt")),
-        };
-        let size = side(r.size.as_deref(), paint.sizes())?;
-        let failed = |e: tessera_tasks::Error| refuse(error_status(&e), e.to_string(), None);
-        let images = paint.generate(&prompt, n, seed, size).map_err(failed)?;
-        let painted = images.into_iter().map(Painted::from);
-        let data: Result<Vec<Value>, _> = painted.map(|p| picture(&p)).collect();
-        Ok(json!({"created": wire::now(), "data": data.map_err(failed)?}))
-    })
+}
+
+/// Pictures from a square painter.
+fn square(m: &crate::Model, paint: &dyn GenerateImage, body: &[u8]) -> Result<Value, Refusal> {
+    let body = tessera_image::http::drop_ignored(body, m.strict);
+    let body = body.map_err(|(e, key)| bad(e, &key))?;
+    let r: Images = wire::parse(m, &body)?;
+    if r.extra.contains_key("loras") || r.extra.contains_key("lora_mode") {
+        return Err(bad("this model does not support adapters", "loras"));
+    }
+    let n = r.n.unwrap_or(1);
+    if n == 0 || n > MOST {
+        return Err(bad(format!("`n` must be 1 to {MOST}"), "n"));
+    }
+    if r.response_format.is_some_and(|f| f != "b64_json") {
+        return Err(bad("`b64_json` is the supported format", "response_format"));
+    }
+    let seed = r.seed.unwrap_or_else(fresh);
+    let prompt = match r.prompt.list().map_err(|e| bad(e, "prompt"))?.as_slice() {
+        [one] => one.clone(),
+        _ => return Err(bad("the model takes one prompt", "prompt")),
+    };
+    let size = side(r.size.as_deref(), paint.sizes())?;
+    let failed = |e: tessera_tasks::Error| refuse(error_status(&e), e.to_string(), None);
+    let images = paint.generate(&prompt, n, seed, size).map_err(failed)?;
+    let painted = images.into_iter().map(Painted::from);
+    let data: Result<Vec<Value>, _> = painted.map(|p| picture(&p)).collect();
+    Ok(json!({"created": wire::now(), "data": data.map_err(failed)?}))
 }
 
 /// One OpenAI `image_url` object inside a chat content array.

@@ -56,6 +56,7 @@ fn server(cors: Option<&str>) -> TcpStream {
         body_rate: 100,
         write_timeout: TCP_TIMEOUT,
         cors: cors.map(str::to_string),
+        openai: &["/v1/images/"],
         ..Limits::default()
     };
     std::thread::spawn(move || run(listener, limits, stub));
@@ -139,6 +140,9 @@ fn refused_requests() {
         exchange(cases[0].0).contains("above 64 bytes")
             && exchange(cases[1].0).contains("above 128 bytes")
     );
+    // OpenAI's words: a string `type`, a string or null `code`.
+    let image = exchange("POST /v1/images/edits HTTP/1.1\r\nContent-Length: 65\r\n\r\n");
+    assert!(image.contains(r#""code":null"#) && image.contains(r#""invalid_request_error""#));
 }
 
 /// A head refusal skips `100 Continue` and the body.

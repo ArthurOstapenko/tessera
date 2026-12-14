@@ -6,7 +6,7 @@ use crate::ideogram::schedule::MAX_IMAGE_PIXELS;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
-use tessera_http::{Request, Response, base64};
+use tessera_http::{Request, Response, base64, openai_error};
 use tessera_overlay::adapters::{Choice, Command, Policy};
 use tessera_tasks::Error;
 use tessera_tasks::api::{
@@ -71,35 +71,18 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-/// OpenAI's error `type` for an HTTP status.
-fn kind(status: u16) -> &'static str {
-    match status {
-        429 => "rate_limit_error",
-        503 => "service_unavailable_error",
-        500.. => "server_error",
-        _ => "invalid_request_error",
-    }
-}
-
-/// An OpenAI error object: `code` is a string or null.
-fn error(status: u16, message: String, param: Option<&str>, code: Option<&str>) -> Response {
-    let kind = kind(status);
-    let error = json!({"message": message, "type": kind, "param": param, "code": code});
-    Response::json(status, &json!({ "error": error }))
-}
-
 fn fail(status: u16, message: impl Into<String>, param: Option<&str>) -> Response {
-    error(status, message.into(), param, None)
+    openai_error(status, message, param, None)
 }
 
 /// The OpenAI error answer for a failed image request.
 pub fn failure(e: &Error) -> Response {
     let message = e.to_string();
     if e.is::<tessera_tasks::worker::Stopped>() {
-        return error(503, message, None, Some("service_unavailable"));
+        return openai_error(503, message, None, Some("service_unavailable"));
     }
     if let Some(r) = e.downcast_ref::<Refused>() {
-        let mut refused = error(r.status, message, None, Some(r.code));
+        let mut refused = openai_error(r.status, message, None, Some(r.code));
         // Whole seconds, rounded up, however long.
         let seconds = r.retry.map(|w| (w.as_secs_f64().ceil() as u64).to_string());
         refused.headers.extend(seconds.map(|s| ("Retry-After", s)));
@@ -114,7 +97,7 @@ pub fn failure(e: &Error) -> Response {
     }
     let status = error_status(e);
     let code = (502..=504).contains(&status).then_some("upstream_error");
-    error(status, message, None, code)
+    openai_error(status, message, None, code)
 }
 
 fn bad(message: impl Into<String>, param: &str) -> Response {
@@ -227,7 +210,8 @@ fn check_fields(
 ) -> Result<(), Response> {
     if let Some(model) = model.filter(|m| *m != served.name) {
         let message = format!("The model `{model}` does not exist.");
-        return Err(error(404, message, Some("model"), Some("model_not_found")));
+        let code = Some("model_not_found");
+        return Err(openai_error(404, message, Some("model"), code));
     }
     if served.strict {
         for name in ["quality", "input_fidelity", "output_compression", "style"] {

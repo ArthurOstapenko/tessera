@@ -1,7 +1,7 @@
 //! Loads each model on a thread and serves HTTP.
 
 use crate::task::{self, Load};
-use crate::{Fault, Models, Slot};
+use crate::{Fault, Models, Slot, http::openai_error};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::net::TcpListener;
@@ -572,6 +572,7 @@ pub fn run(mut options: Options) -> Result<(), String> {
         },
         max_upload: tessera_image::http::EDIT_BODY,
         cors: options.cors_origin.clone(),
+        openai: &[crate::IMAGES],
         ..Default::default()
     };
     let mentat_env = tessera_frontend_settings::mentat();
@@ -698,20 +699,16 @@ pub(crate) fn check_auth(
     if provided.is_some_and(|got| ct_eq(got.as_bytes(), expected.as_bytes())) {
         return None;
     }
+    let message = "invalid api key";
+    if request.path.starts_with(crate::IMAGES) {
+        return Some(openai_error(401, message, None, Some("invalid_api_key")));
+    }
     let body = if request.path == "/v1/messages" {
-        serde_json::json!({
-            "type": "error",
-            "error": {"type": "authentication_error", "message": "invalid api key"},
-        })
+        serde_json::json!({"type": "error",
+            "error": {"type": "authentication_error", "message": message}})
     } else {
-        serde_json::json!({
-            "error": {
-                "message": "invalid api key",
-                "type": "AuthenticationError",
-                "param": null,
-                "code": 401,
-            }
-        })
+        serde_json::json!({"error": {"message": message, "type": "AuthenticationError",
+            "param": null, "code": 401}})
     };
     Some(crate::http::Response::json(401, &body))
 }

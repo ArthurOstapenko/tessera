@@ -35,12 +35,16 @@ impl Refusal {
             500 => "InternalServerError",
             _ => "BadRequestError",
         };
-        json!({"error": {
-            "message": self.message,
-            "type": kind,
-            "param": self.param,
-            "code": self.status,
-        }})
+        json!({"error": {"message": self.message, "type": kind,
+            "param": self.param, "code": self.status}})
+    }
+
+    /// The answer on `path`: OpenAI's error words on image routes.
+    pub(crate) fn on(self, path: &str) -> Response {
+        if !path.starts_with(crate::IMAGES) {
+            return self.into();
+        }
+        crate::http::openai_error(self.status, self.message, self.param.as_deref(), None)
     }
 }
 

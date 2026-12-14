@@ -146,6 +146,8 @@ fn models_fault_routes() {
     let (status, body) = models_call(&models, None, "/v1/messages", Some(json!({})));
     let kind = body["error"]["type"].as_str();
     assert_eq!((status, kind), (500, Some("api_error")));
+    let (status, body) = models_call(&models, None, "/v1/images/edits", Some(json!({})));
+    assert_eq!((status, &body["error"]["code"]), (500, &Value::Null));
     assert_eq!(models_call(&models, None, "/version", None).0, 200);
     // Post-load crash flips `/health` from 200 to 500.
     let crashed = Fault::default();

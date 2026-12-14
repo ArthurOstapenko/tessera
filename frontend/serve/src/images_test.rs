@@ -13,6 +13,8 @@ fn pictures() {
     // The PNG signature, in base64.
     let png = got["data"][1]["b64_json"].as_str().unwrap();
     assert!(png.starts_with("iVBORw0KGgo"));
+    let (status, missing) = json(&slot, "/v1/images/variations", Some(json!({})));
+    assert!(status == 404 && missing["error"]["code"].is_null());
     for (field, value) in [
         ("size", json!("4x2")),
         ("n", json!(11)),
