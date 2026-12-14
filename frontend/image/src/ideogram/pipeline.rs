@@ -357,12 +357,6 @@ impl Ideogram46 {
         opts.transformer_dtype.clone_from(&weights.dit_dtype);
         opts.text_encoder_dtype.clone_from(&weights.text_dtype);
         progress.note(&weights.summary());
-        let attention = match (opts.fp8_attention, opts.fp8_attention_steps) {
-            (true, _) => "INT8 QK / FP8 PV".into(),
-            (false, 0) => "BF16".into(),
-            (false, k) => format!("BF16, late INT8 QK / BF16 PV ({k}/{TURBO_STEPS})"),
-        };
-        progress.note(&format!("Ideogram attention policy: {attention}"));
         let mut magic = 0;
         let mut local = None;
         let mut magic_planned = true;
@@ -450,6 +444,10 @@ impl Ideogram46 {
             hook,
             client: None,
         };
+        let o = &pipe.opts;
+        let attention =
+            super::attention_policy(&o.shape, o.fp8_attention, pipe.late_steps(), &platform)?;
+        progress.note(&format!("Ideogram attention policy: {attention}"));
         if will_magic && !platform.integrated {
             pipe.plan_beside(platform.memory, progress)?;
         }

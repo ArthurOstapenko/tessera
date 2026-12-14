@@ -31,7 +31,8 @@ pub(crate) mod verifier;
 #[cfg(test)]
 mod verifier_test;
 
-use tessera_engine::{KNOB_TABLES, Knobs, Settings, Target};
+use schedule::TURBO_STEPS;
+use tessera_engine::{KNOB_TABLES, Knobs, Platform, Settings, Target};
 
 /// Static shared bytes past which GB10 kernels gained occupancy.
 const WIDE_STATIC_SHARED: u32 = 32 * 1024;
@@ -93,6 +94,39 @@ pub(crate) fn step_knobs(user: &Knobs, fp8: bool) -> Result<(Knobs, Knobs), Stri
     late.set("flash_sage_d256:enable", 1)?;
     late.set("flash_sage_d256:fp8_pv", 0)?;
     Ok((early.then(user), late.then(user)))
+}
+
+/// Sage's PV precision under `knobs` on `platform`, if it lowers.
+fn sage_pv(knobs: &Knobs, platform: &Platform) -> Option<&'static str> {
+    const SAGE: &str = "flash_sage_d256";
+    let table = KNOB_TABLES.iter().find(|t| t.kernel == SAGE)?;
+    let target = Target {
+        rows: 0,
+        chip: &platform.arch,
+    };
+    let read = |knob| knobs.read_opt(SAGE, knob, Some(&target), table.entries);
+    // Sage needs CUDA bf16 tiles. FP8 PV needs mxfp8 tiles.
+    if read("enable") != Some(1) || platform.backend != "cuda" || platform.bf16_tile().is_none() {
+        return None;
+    }
+    let fp8 = read("fp8_pv") != Some(0) && platform.mxfp8_tile().is_some();
+    Some(if fp8 { "FP8" } else { "BF16" })
+}
+
+/// The attention the step plans lower to on `platform`.
+pub(crate) fn attention_policy(
+    user: &Knobs,
+    fp8: bool,
+    late: usize,
+    platform: &Platform,
+) -> Result<String, String> {
+    let (early, late_knobs) = step_knobs(user, fp8)?;
+    let sage = |pv| format!("INT8 QK / {pv} PV");
+    let policy = sage_pv(&early, platform).map_or_else(|| "BF16".into(), sage);
+    Ok(match sage_pv(&early.then(&late_knobs), platform) {
+        Some(pv) if late > 0 => format!("{policy}, late {} ({late}/{TURBO_STEPS})", sage(pv)),
+        _ => policy,
+    })
 }
 
 /// The widest shared carveout on GB10, where it was measured.

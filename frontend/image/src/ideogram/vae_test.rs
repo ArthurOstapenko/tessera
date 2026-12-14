@@ -147,4 +147,16 @@ fn user_knobs_win() {
         }
         assert_eq!(early.then(&late).get("flash_sage_d256", "fp8_pv"), Some(0));
     }
+    // The policy note names what each chip's plans lower to.
+    for (arch, late, want) in [
+        ("sm_121", 0, "INT8 QK / FP8 PV"),
+        ("sm_121", 5, "BF16, late INT8 QK / BF16 PV (5/12)"),
+        ("sm_90", 0, "INT8 QK / BF16 PV"),
+        ("apple9", 5, "BF16"),
+    ] {
+        let mut presets = tessera_engine::Platform::presets().into_iter();
+        let platform = presets.find(|p| p.arch == arch).unwrap();
+        let got = super::attention_policy(&Default::default(), late == 0, late, &platform);
+        assert_eq!(got.unwrap(), want, "{arch}");
+    }
 }
