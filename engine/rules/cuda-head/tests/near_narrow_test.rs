@@ -61,35 +61,6 @@ fn neighbours(h: usize, w: usize) -> Vec<u32> {
     out
 }
 
-fn f32_to_bf16(v: f32) -> u16 {
-    let bits = v.to_bits();
-    let lsb = (bits >> 16) & 1;
-    ((bits.wrapping_add(0x7FFF + lsb)) >> 16) as u16
-}
-
-fn as_tensor(shape: Vec<usize>, vals: &[f32], bf16: bool) -> Tensor {
-    if !bf16 {
-        return Tensor::f32(shape, vals.to_vec());
-    }
-    let bytes: Vec<u8> = vals
-        .iter()
-        .flat_map(|&v| f32_to_bf16(v).to_le_bytes())
-        .collect();
-    Tensor::from_bytes(shape, DType::Bf16, &bytes)
-}
-
-fn as_f32(t: &Tensor) -> Vec<f32> {
-    if t.dtype() == DType::F32 {
-        return t.floats().unwrap().to_vec();
-    }
-    t.bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&[lo, hi]| f32::from_bits(u32::from(u16::from_le_bytes([lo, hi])) << 16))
-        .collect()
-}
-
 #[test]
 fn near_narrow_parity() {
     let gpu = runs()
@@ -170,9 +141,13 @@ fn near_narrow_parity() {
             };
             run.load_weight(0, &ww).unwrap();
             run.load_weight(1, &bw).unwrap();
-            let xt = as_tensor(vec![1, pixels, cin], &xv, bf16);
+            let xt = if bf16 {
+                Tensor::from_bytes(vec![1, pixels, cin], DType::Bf16, &BF16_FORM.pack(&xv))
+            } else {
+                Tensor::f32(vec![1, pixels, cin], xv)
+            };
             let got = run.run(&[xt.view(), ids.view()]).unwrap();
-            let (af, bf) = (as_f32(&got[0]), want[0].floats().unwrap());
+            let (af, bf) = (got[0].view().to_f32().unwrap(), want[0].floats().unwrap());
             let cos = cosine_f32(&af, bf);
             let rel = af
                 .iter()
