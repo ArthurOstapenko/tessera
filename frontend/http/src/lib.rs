@@ -52,7 +52,7 @@ pub fn log_names<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
 }
 
 use std::io::{self, ErrorKind, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -61,8 +61,8 @@ use std::time::{Duration, Instant};
 tessera_engine::metric_registry!(HTTP = "http");
 tessera_engine::metric!(OPEN in HTTP = Gauge "tessera:http_connections_open", "Connections open now.");
 tessera_engine::metric!(REFUSED in HTTP = Counter "tessera:http_refused_total", "Connections refused past the limit.");
-tessera_engine::metric!(REQUESTS in HTTP = Counter "tessera:http_requests_total", "Requests read and routed.");
-tessera_engine::metric!(MALFORMED in HTTP = Counter "tessera:http_malformed_total", "Requests refused before routing.");
+tessera_engine::metric!(REQUESTS in HTTP = Counter "tessera:http_requests_total", "Requests routed, or answered from the head.");
+tessera_engine::metric!(MALFORMED in HTTP = Counter "tessera:http_malformed_total", "Requests refused for framing, size or time.");
 tessera_engine::metric!(CLIENT in HTTP = Counter "tessera:http_client_errors_total", "Responses with a 4xx status.");
 tessera_engine::metric!(SERVER in HTTP = Counter "tessera:http_server_errors_total", "Responses with a 5xx status.");
 
@@ -169,6 +169,9 @@ pub trait Gate: Send + Sync {
     /// A served connection from `peer` ended.
     fn leave(&self, peer: Option<SocketAddr>);
 }
+
+/// Sees a request head. An answer refuses the request.
+pub type HeadCheck = dyn Fn(&Request) -> Option<Response> + Send + Sync;
 
 /// Serves at most `max` connections at once.
 pub struct Capped {
@@ -323,6 +326,8 @@ pub struct Limits {
     pub exempt: &'static [&'static str],
     /// Stops requests for a shutdown.
     pub drain: Arc<Drain>,
+    /// Refuses a request from its head, before any body byte.
+    pub refuse: Arc<HeadCheck>,
     pub max_body: usize,
     /// Paths whose bodies may reach `max_upload` bytes instead.
     pub uploads: &'static [&'static str],
@@ -353,6 +358,7 @@ impl Default for Limits {
             spare: Arc::new(Capped::new(8)),
             exempt: &[],
             drain: Arc::default(),
+            refuse: Arc::new(|_: &Request| None),
             max_body: 32 << 20,
             uploads: &[],
             max_upload: 32 << 20,
@@ -380,14 +386,21 @@ impl Limits {
             false => self.max_body,
         }
     }
+
+    /// The CORS origin, if `request` is a preflight to answer.
+    fn preflight_origin(&self, request: &Request) -> Option<&str> {
+        self.cors.as_deref().filter(|_| request.method == "OPTIONS")
+    }
 }
 
-/// A transport failure that ends the connection.
+/// A read that ends the connection.
 enum Fail {
     /// Answer with this status, then close.
     Status(u16),
     /// Answer 413: the body is above this many bytes.
     Large(usize),
+    /// Answer with this refusal, then drain this many body bytes.
+    Refused(Response, usize),
     /// Close without an answer.
     Gone,
 }
@@ -400,6 +413,7 @@ fn failed(fail: Fail, limits: &Limits) -> Option<Response> {
             413,
             format!("the request body is above {cap} bytes"),
         )),
+        Fail::Refused(response, _) => Some(response),
         Fail::Gone => None,
     }
 }
@@ -520,7 +534,7 @@ fn exempt(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -> Re
             let path = head.request.path.as_str();
             let health = head.request.method == "GET" && limits.exempt.contains(&path);
             match health && head.length == 0 && !head.chunked && !limits.drain.closed() {
-                true => route(&head.request),
+                true => (limits.refuse)(&head.request).unwrap_or_else(|| route(&head.request)),
                 false => refusal(503, limits),
             }
         }
@@ -543,6 +557,15 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
         let (request, close) = match read(&mut stream, &mut buffer, limits) {
             Ok(Some(read)) => read,
             Ok(None) => return,
+            Err(Fail::Refused(response, left)) => {
+                count(response.status);
+                if answer(&mut stream, response, true, limits).is_ok() {
+                    // Unread bytes at close reset the connection.
+                    let _ = stream.shutdown(Shutdown::Write);
+                    wait::discard(&mut stream, left, &mut Wait::body(limits));
+                }
+                return;
+            }
             Err(fail) => {
                 if let Some(response) = failed(fail, limits) {
                     MALFORMED.add(1);
@@ -554,9 +577,7 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
         if let Some(peer) = &peer {
             peer.answers(close);
         }
-        if request.method == "OPTIONS"
-            && let Some(origin) = limits.cors.as_deref()
-        {
+        if let Some(origin) = limits.preflight_origin(&request) {
             REQUESTS.add(1);
             if preflight(&mut stream, origin, close).is_err() || close {
                 return;
@@ -569,12 +590,7 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
             return;
         };
         let response = route(&request);
-        REQUESTS.add(1);
-        match response.status {
-            400..=499 => CLIENT.add(1),
-            500..=599 => SERVER.add(1),
-            _ => {}
-        }
+        count(response.status);
         if let Body::Upgrade { headers, run } = response.body {
             if write_upgrade(&mut stream, &headers).is_ok() {
                 let _ = stream.set_read_timeout(None);
@@ -585,6 +601,16 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
         if answer(&mut stream, response, close, limits).is_err() || close {
             return;
         }
+    }
+}
+
+/// Counts the answer to a routed or refused request.
+fn count(status: u16) {
+    REQUESTS.add(1);
+    match status {
+        400..=499 => CLIENT.add(1),
+        500..=599 => SERVER.add(1),
+        _ => {}
     }
 }
 
@@ -633,6 +659,13 @@ fn read(
     let Some(mut got) = read_head(stream, buffer, limits, deadline)? else {
         return Ok(None);
     };
+    // Browsers strip keys from preflights.
+    if limits.preflight_origin(&got.request).is_none()
+        && let Some(denied) = (limits.refuse)(&got.request)
+    {
+        let most = if got.chunked { got.cap } else { got.length };
+        return Err(Fail::Refused(denied, most.saturating_sub(buffer.len())));
+    }
     if got.expect && (got.chunked || got.length > buffer.len()) {
         head(stream, 100, "", None, false, None)?;
     }

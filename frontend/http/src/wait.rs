@@ -82,3 +82,11 @@ pub(crate) fn fill(
     buffer.extend_from_slice(&chunk[..n]);
     Ok(n)
 }
+
+/// Reads and drops `left` bytes, until EOF or `wait` ends.
+pub(crate) fn discard(stream: &mut TcpStream, left: usize, wait: &mut Wait) {
+    let mut sink = Vec::new();
+    while wait.got < left && fill(stream, &mut sink, wait).is_ok_and(|n| n > 0) {
+        sink.clear();
+    }
+}

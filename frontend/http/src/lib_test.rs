@@ -38,11 +38,17 @@ fn stub(r: &Request) -> Response {
     }
 }
 
+/// Refuses `x-api-key: bad` from the head.
+fn refuse(r: &Request) -> Option<Response> {
+    (r.header("x-api-key") == Some("bad")).then(|| Response::json(401, &json!({})))
+}
+
 /// A server on a free loopback port.
 fn server(cors: Option<&str>) -> TcpStream {
     let listener = tcp_bind().unwrap();
     let address = listener.local_addr().unwrap();
     let limits = Limits {
+        refuse: Arc::new(refuse),
         max_body: 64,
         uploads: &["/echo"],
         max_upload: 128,
@@ -137,6 +143,25 @@ fn refused_requests() {
     );
 }
 
+/// A head refusal skips `100 Continue` and the body.
+#[test]
+fn head_refusal() {
+    let head = "POST /echo HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 2\r\n";
+    let out = exchange(&format!("{head}x-api-key: bad\r\n\r\n"));
+    assert!(out.starts_with("HTTP/1.1 401 "), "{out}");
+    assert!(out.contains("Connection: close\r\n"));
+    let mut stream = server(None);
+    let good = format!("{head}x-api-key: good\r\nConnection: close\r\n\r\n");
+    stream.write_all(good.as_bytes()).unwrap();
+    let mut out = [0; 25];
+    stream.read_exact(&mut out).unwrap();
+    assert_eq!(&out, b"HTTP/1.1 100 Continue\r\n\r\n");
+    stream.write_all(b"hi").unwrap();
+    let mut out = String::new();
+    stream.read_to_string(&mut out).unwrap();
+    assert!(out.contains(r#"{"len":2}"#), "{out}");
+}
+
 /// Sends `part` each 20 ms after `head`, until an answer.
 fn trickle(head: &str, part: &[u8]) -> String {
     let mut stream = server(None);
@@ -144,7 +169,6 @@ fn trickle(head: &str, part: &[u8]) -> String {
     tcp_timeouts(&stream, Duration::from_millis(20)).unwrap();
     let mut out = [0; 99];
     for _ in 0..100 {
-        // The server may close first.
         let _ = stream.write_all(part);
         if let Ok(n) = stream.read(&mut out) {
             return String::from_utf8_lossy(&out[..n]).into();
@@ -249,7 +273,8 @@ fn large_body_reads() {
     let listener = tcp_bind().unwrap();
     let address = listener.local_addr().unwrap();
     let limits = Limits {
-        max_body: 2 << 20,
+        refuse: Arc::new(refuse),
+        max_body: 4 << 20,
         head_timeout: TCP_TIMEOUT,
         body_timeout: TCP_TIMEOUT,
         write_timeout: TCP_TIMEOUT,
@@ -271,6 +296,13 @@ fn large_body_reads() {
     stream.read_to_string(&mut out).unwrap();
     assert!(out.contains(r#"{"len":524288}"#), "{out}");
     assert!(out.contains(r#"{"len":2}"#), "{out}");
+    // The server drains a refused body, so the 401 arrives.
+    let mut stream = tcp_connect(address).unwrap();
+    let head = "POST /echo HTTP/1.1\r\nx-api-key: bad\r\nContent-Length: 4194304\r\n\r\n";
+    stream.write_all(head.as_bytes()).unwrap();
+    (0..8).for_each(|_| stream.write_all(&payload).unwrap());
+    let out = std::io::read_to_string(stream).unwrap();
+    assert!(out.starts_with("HTTP/1.1 401 "), "{out}");
 }
 
 #[test]

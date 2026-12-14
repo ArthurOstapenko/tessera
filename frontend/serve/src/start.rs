@@ -560,9 +560,11 @@ pub fn run(mut options: Options) -> Result<(), String> {
     let images = std::iter::once(&options)
         .chain(&options.also)
         .any(|o| o.task == "image");
+    let key = options.api_key.take();
     let limits = crate::http::Limits {
         gate: Arc::new(crate::http::Capped::new(options.max_connections)),
         exempt: &crate::HEALTH,
+        refuse: Arc::new(move |request: &_| check_auth(key.as_deref()?, request)),
         uploads: if images {
             tessera_image::http::UPLOADS
         } else {
@@ -600,7 +602,6 @@ pub fn run(mut options: Options) -> Result<(), String> {
     for more in &mut options.also {
         more.progress = more.progress.also(open.clone());
     }
-    let key = options.api_key.take();
     let progress = options.progress.clone();
     let max_connections = options.max_connections;
     let drain = limits.drain.clone();
@@ -617,11 +618,6 @@ pub fn run(mut options: Options) -> Result<(), String> {
         .name("serve-http".into())
         .spawn(move || {
             crate::http::run(listener, limits, move |request| {
-                if let Some(expected) = key.as_deref()
-                    && let Some(denied) = check_auth(expected, request)
-                {
-                    return denied;
-                }
                 models.route(Some(&open), request)
             })
         })
