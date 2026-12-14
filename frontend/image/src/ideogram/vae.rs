@@ -176,6 +176,23 @@ impl<V: Held, P: Held> Lru<V, P> {
         self.packs.iter().map(|(_, p)| p.held_bytes()).sum()
     }
 
+    /// Whether models and packs share one memory budget.
+    pub(super) fn shared(&self) -> bool {
+        self.shared
+    }
+
+    /// Drops the oldest entries until `bytes` are free, models first.
+    pub(super) fn shed(&mut self, bytes: u64, models: bool) -> u64 {
+        let mut freed = 0u64;
+        while models && freed < bytes && !self.items.is_empty() {
+            freed = freed.saturating_add(self.items.remove(0).1.held_bytes());
+        }
+        while freed < bytes && !self.packs.is_empty() {
+            freed = freed.saturating_add(self.packs.remove(0).1.held_bytes());
+        }
+        freed
+    }
+
     pub(super) fn clear(&mut self) {
         self.items.clear();
         self.packs.clear();

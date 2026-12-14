@@ -15,7 +15,7 @@ struct ImageKey(usize, usize, String);
 #[derive(Default)]
 pub(super) struct RefCache {
     entries: VecDeque<(ImageKey, Encoded)>,
-    bytes: usize,
+    pub(super) bytes: usize,
 }
 
 impl RefCache {
@@ -60,8 +60,7 @@ impl Ideogram46 {
             }
             let encoded = self.encode_reference(im)?;
             if let Some(key) = key {
-                let room = (self.encoded_refs.bytes as u64 + sizer::host_headroom())
-                    .saturating_sub(self.host_reserve);
+                let room = self.encoded_refs.bytes as u64 + self.spare();
                 self.encoded_refs
                     .keep(key, &encoded, limit.min(room as usize));
             }

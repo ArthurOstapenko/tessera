@@ -18,6 +18,7 @@ use crate::ideogram::step::{
 };
 use crate::ideogram::vae::{Half, Key, Lru, Vae};
 use crate::ideogram::verifier::CaptionVerifier;
+use std::mem::take;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -206,6 +207,7 @@ pub struct Ideogram46 {
     /// Free bytes the VAE cache leaves for other growth.
     vae_reserve: u64,
     host_reserve: u64,
+    queue: Arc<Queue>,
     mods: Mods,
     integration: Option<[Model; 3]>,
     magic: expand::MagicSlot,
@@ -407,6 +409,12 @@ impl Ideogram46 {
             .map(tessera_overlay::adapters::Catalog::open)
             .transpose()?;
         let limit = opts.adapters.resident.unwrap_or(platform.memory / 4);
+        let host_reserve = if platform.integrated {
+            platform.memory.min(sizer::host_headroom())
+        } else {
+            sizer::host_headroom()
+        } / VAE_MARGIN;
+        let queue = Queue::new(opts.wait, host_reserve);
         let mut pipe = Self {
             dir,
             settings,
@@ -429,11 +437,8 @@ impl Ideogram46 {
             encoded_refs: refs::RefCache::default(),
             text_cache: Default::default(),
             vae_reserve: platform.memory / VAE_MARGIN,
-            host_reserve: if platform.integrated {
-                platform.memory.min(sizer::host_headroom())
-            } else {
-                sizer::host_headroom()
-            } / VAE_MARGIN,
+            host_reserve,
+            queue,
             mods: Mods::default(),
             integration: None,
             magic: Default::default(),
@@ -606,10 +611,55 @@ impl Ideogram46 {
         super::wanted(self.client.as_ref())
     }
 
+    /// Whether caches on the device hold host memory.
+    fn unified(&self) -> bool {
+        self.vae.shared() || sizer::free(&self.settings).is_none()
+    }
+
+    /// Host bytes caches may fill beside the reserve and queue.
+    fn spare(&self) -> u64 {
+        let kept = self.host_reserve.saturating_add(self.queue.queued());
+        sizer::host_headroom().saturating_sub(kept)
+    }
+
+    /// Host bytes held by caches that `make_room` can drop.
+    fn evictable(&self) -> u64 {
+        let small = self
+            .text_cache
+            .bytes
+            .saturating_add(self.encoded_refs.bytes);
+        let mut bytes = self.vae.packed_bytes().saturating_add(small as u64);
+        if self.unified() {
+            bytes = bytes.saturating_add(self.vae.bytes() + self.variants.held());
+        }
+        bytes
+    }
+
+    /// Drops cached memory, cheapest first, until admitted work fits.
+    fn make_room(&mut self) {
+        let mut short = self.queue.need().saturating_sub(sizer::host_headroom());
+        if short > 0 {
+            let small = take(&mut self.text_cache).bytes + take(&mut self.encoded_refs).bytes;
+            short = short.saturating_sub(small as u64);
+        }
+        let unified = self.unified();
+        short = short.saturating_sub(self.vae.shed(short, unified));
+        if unified && short > 0 {
+            self.variants
+                .trim(self.variants.held().saturating_sub(short));
+        }
+    }
+
+    /// Tells admission how much cached memory the worker can drop.
+    fn publish(&self) {
+        self.queue.cache(self.evictable());
+    }
+
     fn open_vae(&mut self, key: Key) -> Result<&mut Vae, Error> {
+        let kept = self.host_reserve.saturating_add(self.queue.queued());
         let budget = self.vae.budget(
             (sizer::free(&self.settings), self.vae_reserve),
-            (sizer::host_headroom(), self.host_reserve),
+            (sizer::host_headroom(), kept),
         );
         self.vae.open(
             key,
@@ -681,10 +731,11 @@ pub fn spawn(
         if pipe.opts.warm && !sizer::counting() {
             pipe.warm()?;
         }
+        pipe.publish();
         progress.note("ideogram-4.6 loaded");
         Ok(pipe)
     })?;
-    let (rules, shared, reserve) = worker.run(|p| {
+    let (rules, shared, queue) = worker.run(|p| {
         let local = matches!(p.magic.get().as_deref(), Some(MagicEngine::Local(_)));
         let remote = matches!(
             p.opts.magic_mode,
@@ -695,9 +746,8 @@ pub fn spawn(
         }
         let shared = (remote || (!p.offload && local && p.opts.magic_cross_batch))
             .then(|| expand::Shared::new(p.magic.clone(), p.opts.magic_slots));
-        Ok::<_, Error>((p.rules.clone(), shared, p.host_reserve))
+        Ok::<_, Error>((p.rules.clone(), shared, p.queue.clone()))
     })??;
-    let queue = Queue::new(rules.opts.wait, reserve);
     Ok(Ideogram46Worker {
         worker,
         shared,
@@ -711,7 +761,11 @@ impl GenerateImage for Ideogram46Worker {
         &self,
         cmd: tessera_overlay::adapters::Command,
     ) -> Result<serde_json::Value, Error> {
-        self.worker.run(move |p| p.manage(cmd))?
+        self.worker.run(move |p| {
+            let listed = p.manage(cmd);
+            p.publish();
+            listed
+        })?
     }
 
     fn available(&self) -> bool {
@@ -844,7 +898,14 @@ impl Queued {
                 }
                 crate::ideogram::queue::deadline(wait, waited + ready.elapsed())
             },
-            move |p| f(p, job, client, ticket),
+            move |p| {
+                ticket.started();
+                p.make_room();
+                p.publish();
+                let out = f(p, job, client, ticket);
+                p.publish();
+                out
+            },
         )?
     }
 }
@@ -871,15 +932,7 @@ impl Ideogram46Worker {
                 0
             },
         };
-        let ticket = self.queue.admit(work, || {
-            self.worker.run(|p| {
-                p.variants.evict(None);
-                p.vae.clear();
-                p.mods = Mods::default();
-                p.text_cache = sample::TextCache::default();
-                p.encoded_refs = refs::RefCache::default();
-            })
-        })?;
+        let ticket = self.queue.admit(work)?;
         // Decoding and Hive run here, not on the worker.
         let mut job = Job::prepare(
             req,

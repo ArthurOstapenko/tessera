@@ -3,6 +3,7 @@
 use crate::http::Refused;
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tessera_tasks::Error;
@@ -62,6 +63,8 @@ impl Memory {
 pub(crate) struct Queue {
     wait: Duration,
     reserve: u64,
+    /// Cache bytes the worker frees for admitted work.
+    cached: AtomicU64,
     state: Mutex<State>,
 }
 
@@ -70,6 +73,7 @@ struct State {
     held: Work,
     next: u64,
     memory: BTreeMap<u64, Memory>,
+    running: Option<u64>,
     dit: Rate,
     magic: Rate,
 }
@@ -102,27 +106,45 @@ impl Queue {
         Arc::new(Self {
             wait,
             reserve,
+            cached: AtomicU64::new(0),
             state: Mutex::default(),
         })
+    }
+
+    /// Records the cache bytes the worker can drop.
+    pub(super) fn cache(&self, bytes: u64) {
+        self.cached.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Free bytes for the reserve and every live ticket.
+    pub(super) fn need(&self) -> u64 {
+        let state = self.state();
+        Memory::peak(state.memory.values().copied()).saturating_add(self.reserve)
+    }
+
+    /// Bytes promised to every ticket but the running job.
+    pub(super) fn queued(&self) -> u64 {
+        let state = self.state();
+        let waiting = state
+            .memory
+            .iter()
+            .filter(|(id, _)| state.running != Some(**id));
+        Memory::peak(waiting.map(|(_, m)| *m))
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn admit(
-        self: &Arc<Self>,
-        work: Work,
-        reclaim: impl FnOnce() -> Result<(), Error>,
-    ) -> Result<Ticket, Error> {
-        self.admit_with(work, tessera_engine::sizer::host_headroom, reclaim)
+    pub(super) fn admit(self: &Arc<Self>, work: Work) -> Result<Ticket, Error> {
+        self.admit_with(work, tessera_engine::sizer::host_headroom)
     }
 
+    /// Admits `work` if it fits in `free` plus worker caches.
     pub(super) fn admit_with(
         self: &Arc<Self>,
         work: Work,
         free: impl Fn() -> u64,
-        reclaim: impl FnOnce() -> Result<(), Error>,
     ) -> Result<Ticket, Error> {
         let mut state = self.state();
         if work.dit > 0.0 || work.prompts > 0 {
@@ -136,14 +158,8 @@ impl Queue {
             memory.magic = 0;
         }
         let bytes = Memory::peak(state.memory.values().copied().chain([memory]));
-        let short = || bytes > free().saturating_sub(self.reserve);
-        let mut full = short();
-        if full && state.memory.is_empty() {
-            // Reclaim under the admission lock while the worker is idle.
-            reclaim()?;
-            full = short();
-        }
-        if full {
+        let cached = self.cached.load(Ordering::Relaxed);
+        if bytes > free().saturating_add(cached).saturating_sub(self.reserve) {
             return Err(Refused::new(
                 429,
                 "rate_limit_exceeded",
@@ -191,6 +207,11 @@ pub(super) struct Ticket {
 }
 
 impl Ticket {
+    /// Marks the job the worker runs, which cache budgets skip.
+    pub(super) fn started(&self) {
+        self.queue.state().running = Some(self.id);
+    }
+
     /// Allocated inputs are already reflected in live headroom.
     pub(super) fn prepared(&self) {
         let mut state = self.queue.state();
@@ -255,5 +276,8 @@ impl Drop for Ticket {
         state.held.dit = (state.held.dit - left.dit).max(0.0);
         state.held.prompts -= left.prompts;
         state.memory.remove(&self.id);
+        if state.running == Some(self.id) {
+            state.running = None;
+        }
     }
 }

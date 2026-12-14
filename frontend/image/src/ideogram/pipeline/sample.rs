@@ -427,7 +427,7 @@ struct CachedText {
 #[derive(Default)]
 pub(super) struct TextCache {
     entries: std::collections::VecDeque<CachedText>,
-    bytes: usize,
+    pub(super) bytes: usize,
 }
 
 impl Ideogram46 {
@@ -449,10 +449,9 @@ impl Ideogram46 {
             + ((p.0 + grid.0 * grid.1) * 5 + ids.len()) * size_of::<u32>();
         let value = inputs(p, ids.len(), &[], grid);
         let budget = self.opts.text_cache_bytes;
+        let spare = self.spare();
         let cache = &mut self.text_cache;
-        if bytes <= budget
-            && bytes as u64 <= sizer::host_headroom().saturating_sub(self.host_reserve)
-        {
+        if bytes <= budget && bytes as u64 <= spare {
             while cache.bytes > budget - bytes {
                 cache.bytes -= cache.entries.pop_front().expect("nonempty cache").bytes;
             }

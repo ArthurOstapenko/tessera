@@ -1,4 +1,5 @@
 use super::queue::{Memory, Queue, Work};
+use super::vae::{Half, Held, Lru};
 use std::time::Duration;
 
 /// Past the wait, at the measured rate, jobs get 429.
@@ -10,33 +11,50 @@ fn queue_bounds_wait() {
         prompts: 1,
         bytes: Memory::default(),
     };
-    let first = queue.admit(work, || Ok(())).unwrap();
+    let first = queue.admit(work).unwrap();
     assert!(first.waited(Duration::from_secs(11)).is_err());
     first.ran(Duration::from_secs(10), Duration::from_secs(8));
-    let second = queue.admit(work, || Ok(())).unwrap();
-    let busy = queue.admit(work, || Ok(())).err().unwrap();
+    let second = queue.admit(work).unwrap();
+    let busy = queue.admit(work).err().unwrap();
     assert!(busy.to_string().contains("about 20 s"), "{busy}");
-    assert!(queue.admit(Work::default(), || Ok(())).is_ok());
+    assert!(queue.admit(Work::default()).is_ok());
     drop((first, second));
-    assert!(queue.admit(work, || Ok(())).is_ok());
+    assert!(queue.admit(work).is_ok());
 }
 
+/// A cache entry of a fixed size.
+struct Bytes(u64);
+
+impl Held for Bytes {
+    fn held_bytes(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Caches fill free memory but give way to admitted work.
 #[test]
-fn idle_reclaim() {
+fn caches_yield() {
     let queue = Queue::new(Duration::ZERO, 10);
-    let mut work = Work::default();
-    work.bytes.inputs = 4;
-    let free = std::cell::Cell::new(11);
-    let read = || free.get();
-    let reclaim = || {
-        free.set(14);
-        Ok(())
+    let free = |lru: &Lru<Bytes, Bytes>| 60 - lru.bytes() - lru.packed_bytes();
+    let mut lru = Lru::new(true);
+    let mut job = Work::default();
+    job.bytes.worker = 5;
+    let first = queue.admit_with(job, || free(&lru)).unwrap();
+    first.started();
+    let open = |lru: &mut Lru<Bytes, Bytes>, w| {
+        let budget = lru.budget((Some(free(lru)), 10), (free(lru), 10 + queue.queued()));
+        let pack = |p: &mut Option<Bytes>| {
+            p.get_or_insert(Bytes(2));
+            Ok(Bytes(12))
+        };
+        lru.get((Half::Decoder, 1, w), budget, pack).unwrap();
+        queue.cache(lru.bytes() + lru.packed_bytes());
     };
-    let first = queue.admit_with(work, read, reclaim).unwrap();
-    assert!(queue.admit_with(work, read, || panic!("busy")).is_err());
-    drop(first);
-    free.set(11);
-    assert!(queue.admit_with(work, read, || Ok(())).is_err());
+    (1..5).for_each(|w| open(&mut lru, w));
+    let _second = queue.admit_with(job, || free(&lru)).unwrap();
+    assert_eq!(lru.shed(queue.need() - free(&lru), true), 12);
+    open(&mut lru, 5);
+    assert_eq!((free(&lru), lru.bytes()), (22, 36));
 }
 
 #[test]
