@@ -282,40 +282,21 @@ impl Config {
 
     /// Small test configuration covering vision, DeepStack, and text.
     pub fn small() -> Self {
+        let c = Self::preset((4, 64, 128, vec![0, 2, 3]), (64, 4, 4, 128), [4, 32, 16]);
         Self {
             vision: VisionConfig {
-                depth: 4,
-                hidden: 64,
-                intermediate: 128,
                 heads: 4,
-                out_hidden: 64,
                 patch_size: 4,
-                temporal_patch_size: 2,
-                in_channels: 3,
-                merge_size: 2,
                 pos_embed_count: 16,
-                deepstack_indexes: vec![0, 2, 3],
-                eps: 1e-6,
-                rope_theta: 10_000.0,
-                max_merged: 16,
                 image_token: 63,
+                ..c.vision
             },
             text: TextConfig {
                 vocab: 64,
-                hidden: 64,
-                layers: 4,
-                heads: 4,
                 kv_heads: 2,
                 head_dim: 16,
-                ffn: 128,
-                eps: 1e-6,
-                theta: 5_000_000.0,
                 mrope_section: [4, 2, 2],
-                deepstack_layers: 3,
-                tied: false,
-                max_rows: 32,
-                max_picks: 4,
-                max_vis: 16,
+                ..c.text
             },
         }
     }
@@ -570,6 +551,46 @@ struct Text<D: Dense> {
     norm: Norm,
 }
 
+/// One packed text layer: QK-normed MRoPE attention, then SwiGLU.
+fn text_layer<D: Dense>(
+    m: &Model,
+    c: &TextConfig,
+    layer: &TextLayer<D>,
+    x: &Tensor,
+    [positions, bounds]: [&Tensor; 2],
+) -> Tensor {
+    let scale = (c.head_dim as f32).powf(-0.5);
+    let kv_shape = vec![Rows.into(), KvHeads.into(), HeadDim.into()];
+    let [attn] = m.composite(Composite::Attention, || {
+        let h = x.rms_norm(&layer.ln, c.eps);
+        let q = layer
+            .q
+            .apply(&h)
+            .reshape(vec![Rows.into(), Heads.into(), HeadDim.into()])
+            .rms_norm(&layer.q_norm, c.eps)
+            .mrope(positions, c.theta, c.mrope_section, true);
+        let k = layer
+            .k
+            .apply(&h)
+            .reshape(kv_shape.clone())
+            .rms_norm(&layer.k_norm, c.eps)
+            .mrope(positions, c.theta, c.mrope_section, true);
+        let v = layer.v.apply(&h).reshape(kv_shape.clone());
+        let o = m
+            .attend_packed(true, scale, [&q, &k, &v], bounds)
+            .reshape(vec![
+                Rows.into(),
+                DimExpr::Dim(Heads) * DimExpr::Dim(HeadDim),
+            ]);
+        [layer.o.apply(&o)]
+    });
+    let x = x.add(&attn);
+    let [mlp] = m.composite(Composite::Mlp, || {
+        [layer.mlp.eval(&x.rms_norm(&layer.post, c.eps))]
+    });
+    x.add(&mlp)
+}
+
 /// Builds the Qwen3-VL packed text embedding backbone graph.
 pub fn text_program<D: Dense>(c: &TextConfig) -> Graph {
     let m = Model::new(c.dims());
@@ -590,36 +611,8 @@ pub fn text_program<D: Dense>(c: &TextConfig) -> Graph {
         (&ins[0], &ins[1], &ins[2], &ins[3], &ins[4], &ins[5]);
     let vis_ds = &ins[6..];
     let mut x = m.embed(tokens, &w.embed).add(&vis_main.gather(vis_idx));
-    let scale = (c.head_dim as f32).powf(-0.5);
-    let q_shape = vec![Rows.into(), Heads.into(), HeadDim.into()];
-    let kv_shape = vec![Rows.into(), KvHeads.into(), HeadDim.into()];
-    let flat_shape = vec![Rows.into(), DimExpr::Dim(Heads) * DimExpr::Dim(HeadDim)];
     for (l, layer) in w.layers.iter().enumerate() {
-        let [attn] = m.composite(Composite::Attention, || {
-            let h = x.rms_norm(&layer.ln, c.eps);
-            let q = layer
-                .q
-                .apply(&h)
-                .reshape(q_shape.clone())
-                .rms_norm(&layer.q_norm, c.eps)
-                .mrope(positions, c.theta, c.mrope_section, true);
-            let k = layer
-                .k
-                .apply(&h)
-                .reshape(kv_shape.clone())
-                .rms_norm(&layer.k_norm, c.eps)
-                .mrope(positions, c.theta, c.mrope_section, true);
-            let v = layer.v.apply(&h).reshape(kv_shape.clone());
-            let o = m
-                .attend_packed(true, scale, [&q, &k, &v], bounds)
-                .reshape(flat_shape.clone());
-            [layer.o.apply(&o)]
-        });
-        x = x.add(&attn);
-        let [mlp] = m.composite(Composite::Mlp, || {
-            [layer.mlp.eval(&x.rms_norm(&layer.post, c.eps))]
-        });
-        x = x.add(&mlp);
+        x = text_layer(&m, c, layer, &x, [positions, bounds]);
         if l < vis_ds.len() {
             x = x.add(&vis_ds[l].gather(vis_idx));
         }
@@ -663,36 +656,8 @@ pub fn text_taps_program<D: Dense>(c: &TextConfig, taps: &[u64]) -> Graph {
     );
     let mut x = m.embed(&tokens, &w.embed);
     let mut sink = TapSink::new(taps);
-    let scale = (c.head_dim as f32).powf(-0.5);
-    let q_shape = vec![Rows.into(), Heads.into(), HeadDim.into()];
-    let kv_shape = vec![Rows.into(), KvHeads.into(), HeadDim.into()];
-    let flat_shape = vec![Rows.into(), DimExpr::Dim(Heads) * DimExpr::Dim(HeadDim)];
     for (l, layer) in w.layers.iter().enumerate() {
-        let [attn] = m.composite(Composite::Attention, || {
-            let h = x.rms_norm(&layer.ln, c.eps);
-            let q = layer
-                .q
-                .apply(&h)
-                .reshape(q_shape.clone())
-                .rms_norm(&layer.q_norm, c.eps)
-                .mrope(&positions, c.theta, c.mrope_section, true);
-            let k = layer
-                .k
-                .apply(&h)
-                .reshape(kv_shape.clone())
-                .rms_norm(&layer.k_norm, c.eps)
-                .mrope(&positions, c.theta, c.mrope_section, true);
-            let v = layer.v.apply(&h).reshape(kv_shape.clone());
-            let o = m
-                .attend_packed(true, scale, [&q, &k, &v], &bounds)
-                .reshape(flat_shape.clone());
-            [layer.o.apply(&o)]
-        });
-        x = x.add(&attn);
-        let [mlp] = m.composite(Composite::Mlp, || {
-            [layer.mlp.eval(&x.rms_norm(&layer.post, c.eps))]
-        });
-        x = x.add(&mlp);
+        x = text_layer(&m, c, layer, &x, [&positions, &bounds]);
         sink.record(l as u64, &x);
     }
     let out = sink.join().expect("non-empty tap layers");

@@ -494,34 +494,23 @@ fn encode_forward(
     e.quant_conv.apply(&x).slice(2, 0u64, LATENT)
 }
 
+/// `input`, then neighbour lists per level and per resize.
+fn level_entry(m: &Model, input: Vec<DimExpr>, sizes: &[[u64; 2]]) -> Vec<Tensor> {
+    use tessera_models_core::shared::port;
+    let keys = |&[h, w]: &[u64; 2]| port(Role::Keys, vec![(h * w).into(), TAPS.into()], DType::U32);
+    let mut ports = vec![port(Role::Tokens, input, DType::F32)];
+    ports.extend(sizes.iter().map(keys));
+    ports.extend(sizes[1..].iter().map(keys));
+    m.entry_many(EntryKind::Forward, &ports)
+}
+
 /// Decoder entry: tokens and neighbour lists in, RGB out.
 pub fn program(c: &Config) -> Graph {
     let m = Model::new(c.dims());
     let d = declare(&m, c);
     let [gh, gw] = c.grid;
-    let sizes = c.sizes();
-    let mut ports = vec![tessera_models_core::shared::port(
-        Role::Tokens,
-        shape(&[gh * gw, TOKEN]),
-        DType::F32,
-    )];
-    for &[h, w] in &sizes {
-        ports.push(tessera_models_core::shared::port(
-            Role::Keys,
-            vec![(h * w).into(), TAPS.into()],
-            DType::U32,
-        ));
-    }
-    for &[h, w] in &sizes[1..] {
-        ports.push(tessera_models_core::shared::port(
-            Role::Keys,
-            vec![(h * w).into(), TAPS.into()],
-            DType::U32,
-        ));
-    }
-    let entry = m.entry_many(EntryKind::Forward, &ports);
-    let ids = &entry[1..1 + LEVELS];
-    let up_ids = &entry[1 + LEVELS..];
+    let entry = level_entry(&m, shape(&[gh * gw, TOKEN]), &c.sizes());
+    let (ids, up_ids) = entry[1..].split_at(LEVELS);
     let rgb = forward(&m, c, &d, &entry[0], ids, up_ids);
     m.finish([(Role::Logits, &rgb)])
 }
@@ -531,28 +520,8 @@ pub fn encode_program(c: &Config) -> Graph {
     let m = Model::new(c.dims());
     let e = declare_encoder(&m, c);
     let sizes = c.enc_sizes();
-    let mut ports = vec![tessera_models_core::shared::port(
-        Role::Tokens,
-        shape(&[sizes[0][0] * sizes[0][1], 3]),
-        DType::F32,
-    )];
-    for &[h, w] in &sizes {
-        ports.push(tessera_models_core::shared::port(
-            Role::Keys,
-            vec![(h * w).into(), TAPS.into()],
-            DType::U32,
-        ));
-    }
-    for &[h, w] in &sizes[1..] {
-        ports.push(tessera_models_core::shared::port(
-            Role::Keys,
-            vec![(h * w).into(), TAPS.into()],
-            DType::U32,
-        ));
-    }
-    let entry = m.entry_many(EntryKind::Forward, &ports);
-    let ids = &entry[1..1 + LEVELS];
-    let down_ids = &entry[1 + LEVELS..];
+    let entry = level_entry(&m, shape(&[sizes[0][0] * sizes[0][1], 3]), &sizes);
+    let (ids, down_ids) = entry[1..].split_at(LEVELS);
     let moments = encode_forward(&m, c, &e, &entry[0], ids, down_ids);
     m.finish([(Role::Logits, &moments)])
 }
@@ -608,27 +577,20 @@ pub fn neighbours_rect([h, w]: [usize; 2]) -> Vec<u32> {
     ids
 }
 
-/// Nearest-2x upsample fused with 3x3 same-padding neighbour indices.
-pub fn upsample_ids([h_in, w_in]: [usize; 2]) -> Vec<u32> {
-    let (h_out, w_out) = (h_in * 2, w_in * 2);
-    let pad = (h_in * w_in) as u32;
-    let mut ids = vec![pad; h_out * w_out * TAPS as usize];
+/// 3x3 input indices of each output pixel, else `pad`.
+fn tap_ids(
+    [h, w]: [usize; 2],
+    pad: u32,
+    at: impl Fn([usize; 2], [usize; 2]) -> Option<usize>,
+) -> Vec<u32> {
+    let mut ids = vec![pad; h * w * TAPS as usize];
     let slots = ids.as_chunks_mut::<9>().0;
-    let hi = h_out as isize;
-    let wi = w_out as isize;
-    for oy in 0..h_out {
-        for ox in 0..w_out {
-            let slot = &mut slots[oy * w_out + ox];
-            for dr in -1..=1 {
-                let ny = oy as isize + dr;
-                for dc in -1..=1 {
-                    let nx = ox as isize + dc;
-                    let k = ((dr + 1) * 3 + (dc + 1)) as usize;
-                    slot[k] = if (0..hi).contains(&ny) && (0..wi).contains(&nx) {
-                        (((ny as usize) / 2) * w_in + ((nx as usize) / 2)) as u32
-                    } else {
-                        pad
-                    };
+    for oy in 0..h {
+        for ox in 0..w {
+            let slot = &mut slots[oy * w + ox];
+            for (k, id) in slot.iter_mut().enumerate() {
+                if let Some(i) = at([oy, ox], [k / 3, k % 3]) {
+                    *id = i as u32;
                 }
             }
         }
@@ -636,27 +598,27 @@ pub fn upsample_ids([h_in, w_in]: [usize; 2]) -> Vec<u32> {
     ids
 }
 
+/// Nearest-2x upsample fused with 3x3 same-padding neighbour indices.
+pub fn upsample_ids([h_in, w_in]: [usize; 2]) -> Vec<u32> {
+    let (h_out, w_out) = (h_in * 2, w_in * 2);
+    tap_ids(
+        [h_out, w_out],
+        (h_in * w_in) as u32,
+        |[oy, ox], [dy, dx]| {
+            let (ny, nx) = ((oy + dy).checked_sub(1)?, (ox + dx).checked_sub(1)?);
+            (ny < h_out && nx < w_out).then(|| (ny / 2) * w_in + nx / 2)
+        },
+    )
+}
+
 /// Asymmetric stride-2 downsample indices with right and bottom zero padding.
 pub fn downsample_ids([h_in, w_in]: [usize; 2]) -> Vec<u32> {
-    let (h_out, w_out) = (h_in / 2, w_in / 2);
-    let pad = (h_in * w_in) as u32;
-    let mut ids = vec![pad; h_out * w_out * TAPS as usize];
-    let slots = ids.as_chunks_mut::<9>().0;
-    for oy in 0..h_out {
-        for ox in 0..w_out {
-            let slot = &mut slots[oy * w_out + ox];
-            for dy in 0..3 {
-                let r = 2 * oy + dy;
-                for dx in 0..3 {
-                    let c = 2 * ox + dx;
-                    slot[dy * 3 + dx] = if r < h_in && c < w_in {
-                        (r * w_in + c) as u32
-                    } else {
-                        pad
-                    };
-                }
-            }
-        }
-    }
-    ids
+    tap_ids(
+        [h_in / 2, w_in / 2],
+        (h_in * w_in) as u32,
+        |[oy, ox], [dy, dx]| {
+            let (r, c) = (2 * oy + dy, 2 * ox + dx);
+            (r < h_in && c < w_in).then(|| r * w_in + c)
+        },
+    )
 }
