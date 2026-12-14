@@ -6,26 +6,32 @@ use tessera_gpukit::backend::{Backend::Cuda, picked};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Bf16, DType, Dim, Graph, TensorType as TT};
 use tessera_interp::{Tensor, run as interp_run};
-use tessera_lower::form::BF16_FORM;
+use tessera_lower::form::{BF16_FORM, Weight, named};
 use tessera_lower::{Compute, Device, Pins, Platform, Settings, lower};
 use tessera_rules as _;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::cosine_f32;
-use tessera_trace::{EntryKind::Forward, Model, Norm, Port, Role};
+use tessera_trace::{EntryKind::Forward, Linear, Model, Norm, PathSeg, Port, Role};
 const H: usize = 2;
 const D: usize = 256;
 const ROWS: usize = 389;
 const SCALE: f32 = 1.0 / 16.0;
 const SAGE: &str = "flash_sage_d256";
-fn graph(dt: DType, causal: bool) -> Graph {
+const MHA: [u64; 2] = [H as u64; 2];
+fn graph(dt: DType, causal: bool, [hq, hk]: [u64; 2], out: Option<u64>) -> Graph {
     let m = Model::new(vec![Dim::bounded(Rows, 1 << 15)]);
-    let p = TT::new(vec![Rows.into(), 2u64.into(), 256u64.into()], dt);
+    let p = |h: u64| TT::new(vec![Rows.into(), h.into(), 256u64.into()], dt);
     let b = TT::new(vec![Rows.into(), 2u64.into()], DType::U32);
     let port = |role, ty| Port { role, ty };
-    let (key, b) = (port(Role::Keys, p), port(Role::Positions, b));
-    let [q, k, v, b] = m.entry(Forward, [key.clone(), key.clone(), key, b]);
-    let o = m.attend_packed(causal, SCALE, [&q, &k, &v], &b);
+    let [kq, kv] = [hq, hk].map(|h| port(Role::Keys, p(h)));
+    let [q, k, v, b] = m.entry(Forward, [kq, kv.clone(), kv, port(Role::Positions, b)]);
+    let mut o = m.attend_packed(causal, SCALE, [&q, &k, &v], &b);
+    if let Some(n) = out {
+        let w = TT::new(vec![n.into(), (256 * hq).into()], dt);
+        let w = Linear::of(m.weight(&[PathSeg::Field("o".into())], w));
+        o = o.reshape(vec![Rows.into(), (256 * hq).into()]).matmul(&w);
+    }
     m.finish([(Role::Logits, &o)])
 }
 /// Attention over RMSNorm and MRoPE rows, plus Q and K.
@@ -47,16 +53,16 @@ fn fused(dt: DType, parts: bool, heads: u64) -> Graph {
     let outs = [(Role::Logits, &o), (Role::Logits, &q), (Role::Logits, &k)];
     m.finish_many(&outs[..1 + 2 * usize::from(parts)])
 }
-/// Small tests sit below the cost model's crossover: favor sage.
-fn device(gpu: Option<&Settings>, knobs: &[&str], favor: bool) -> Device {
-    let pins = Pins::default().activations(BF16_FORM).outputs(BF16_FORM);
+fn device(gpu: Option<&Settings>, knobs: &[&str]) -> Device {
+    let pins = Pins::all(named("mxfp8_tile").unwrap());
+    let pins = pins.activations(BF16_FORM).outputs(BF16_FORM);
     let preset = || Device::default().on(Platform::preset("cuda", "sm_121").unwrap());
     let dev = gpu.map_or_else(preset, Device::guess).pinned(pins);
     let mut dev = dev.with_compute(Compute::Bf16);
     for k in knobs {
         dev.knobs.parse(&format!("{SAGE}:{k}")).unwrap();
     }
-    if favor { dev.favoring(SAGE) } else { dev }
+    dev
 }
 fn cuda() -> Option<Settings> {
     let run = runs().into_iter().find(|s| s.gpu() == Some(Cuda));
@@ -69,19 +75,17 @@ fn steps(dev: &Device, g: Graph, rows: u64) -> Vec<&'static str> {
 }
 #[test]
 fn sage_plans() {
-    let (g, on, bf) = (|causal| graph(DType::Bf16, causal), "enable=1", "fp8_pv=0");
-    let at = |k: &[&str], g| steps(&device(None, k, true), g, ROWS as u64);
-    assert_eq!(at(&[], g(false)), [""; 0], "opt-in");
-    assert_eq!(at(&[on], g(true)), [""; 0], "causal");
+    let (g, on, bf) = (|c| graph(DType::Bf16, c, MHA, None), "enable=1", "fp8_pv=0");
+    // Small tests sit below the cost model's crossover: favor sage.
+    let at = |k: &[&str], g| steps(&device(None, k).favoring(SAGE), g, ROWS as u64);
+    assert_eq!([at(&[], g(false)), at(&[on], g(true))], [[""; 0]; 2]);
     assert_eq!(at(&[on, "smooth_k=1"], g(false)), ["_mean", "_prep", ""]);
     assert_eq!(at(&[on, bf], g(false)), ["_prep_bf16pv", "_bf16pv"]);
     assert_eq!(at(&[on], fused(DType::Bf16, false, 2)), ["_qkv", ""]);
     // At Ideogram sizes BF16-PV sage wins by cost, unfavored.
-    let dev = device(None, &[on, bf], false);
-    for rows in [4127, 16999] {
-        let names = steps(&dev, fused(DType::Bf16, false, 18), rows);
-        assert_eq!(names, ["_qkv_bf16pv", "_bf16pv"], "{rows}");
-    }
+    let dev = device(None, &[on, bf]);
+    let names = |rows| steps(&dev, fused(DType::Bf16, false, 18), rows);
+    assert_eq!([4127, 16999].map(names), [["_qkv_bf16pv", "_bf16pv"]; 2]);
 }
 /// E4M3, nearest even, saturating at 448.
 fn e4m3(x: f32) -> f32 {
@@ -171,19 +175,15 @@ fn worst(got: &[f32], want: &[f32]) -> f32 {
 fn head(t: &[f32], h: usize) -> Vec<f32> {
     t.chunks(D).skip(h).step_by(H).flatten().copied().collect()
 }
+/// Plain sage, then the fused prep at far image positions.
 #[test]
 fn sage_parity() {
     let ((x, bnd), sh) = (data(), vec![ROWS, H, D]);
     let mut ins = x.clone().map(|v| Tensor::f32(sh.clone(), v)).to_vec();
     ins.push(Tensor::u32(vec![ROWS, 2], bnd.clone()));
-    let out = interp_run(&graph(DType::F32, false), &[], 0, &ins).unwrap();
-    let g = graph(DType::Bf16, false);
+    let out = interp_run(&graph(DType::F32, false, MHA, None), &[], 0, &ins).unwrap();
+    let g = graph(DType::Bf16, false, MHA, None);
     on_cuda(&g, ins, (&x, &bnd, out[0].floats().unwrap()), true, 0.9999);
-}
-/// Fused prep at far image positions, where CPU frequencies differ.
-#[test]
-fn sage_fused_parity() {
-    let (x, bnd) = data();
     let w = |s: f32| (0..D).map(move |c| 1.0 + s * (c % 8) as f32 / 8.0);
     let row = (0..ROWS).flat_map(|r| x.iter().flat_map(move |t| t[r * H * D..][..H * D].to_vec()));
     let grid = |i| [65536, 65536 + i / 16, 65536 + i % 16];
@@ -198,32 +198,35 @@ fn sage_fused_parity() {
     let g = fused(DType::Bf16, false, 2);
     on_cuda(&g, ins, (&xs, &bnd, want), false, 0.999);
 }
-/// BF16-PV sage on 3200 rows: pad segment, NaN key.
+/// GQA sage, 3200 rows, a NaN key, then `o` tiles.
 #[test]
 fn sage_long_rows() {
     let Some(s) = cuda() else { return };
-    let (n, w) = (3200, 3200 * H * D);
+    let (n, w, tile) = (3200, 3200 * D, named("mxfp8_tile").unwrap());
     let val = |i: usize| ((i * 7919 % 1543) as f32 / 771.5 - 1.0) * 3.0;
-    let mut x: Vec<f32> = (0..3 * w).map(val).collect();
-    x[w + 100 * H * D] = f32::NAN;
-    let part = |c: &[f32]| Tensor::f32(vec![n, H, D], c.to_vec());
-    let mut ins: Vec<_> = x.chunks(w).map(part).collect();
+    let mut x: Vec<f32> = (0..8 * w).map(val).collect();
+    x[4 * w + 200 * D] = f32::NAN;
+    let part = |at: usize, h| Tensor::f32(vec![n, h, D], x[at * w..][..h * w].to_vec());
+    let mut ins = vec![part(0, 4), part(4, 2), part(6, 2)];
     ins.iter_mut().for_each(to_bf16);
     let bounds = (0..n as u32).flat_map(|i| if i < 37 { [0, 37] } else { [37, n as u32] });
     ins.push(Tensor::u32(vec![n, 2], bounds.collect()));
     let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-    let dev = device(Some(&s), &["enable=1", "fp8_pv=0"], true);
-    let g = graph(DType::Bf16, false);
-    let want = ["_prep_bf16pv", "_bf16pv"];
-    assert_eq!(steps(&dev, g.clone(), n as u64), want);
-    let plan = lower(&g, 0, &[(Rows, n as u64)], &dev).unwrap();
-    let out = open(plan, &s).unwrap().run(&views).unwrap();
-    let y = out[0].view().to_f32().unwrap();
-    for (r, row) in y.chunks(H * D).enumerate() {
-        assert!(row[D..].iter().all(|v| v.is_finite()), "row {r} of head 1");
-        let nan = row[..D].iter().filter(|v| v.is_nan()).count();
-        assert_eq!(nan, if r < 37 { 0 } else { D }, "NaN in row {r} of head 0");
-    }
+    let wo = Weight::Packed(tile, tile.pack_shape(&[256, 4 * D], &x[..256 * 4 * D]));
+    let run = |out, xpre: &str, rule: &str| {
+        let mut dev = device(Some(&s), &["enable=1", "fp8_pv=0", xpre]);
+        dev.knobs.parse("cuda_mm_mxfp8_ws:attn_out=1").unwrap();
+        let (g, dev) = (graph(DType::Bf16, false, [4, 2], out), dev.favoring(rule));
+        let plan = lower(&g, 0, &[(Rows, n as u64)], &dev.requiring_favored(true));
+        let mut r = open(plan.unwrap(), &s).unwrap();
+        out.iter().for_each(|_| r.load_weight(0, &wo).unwrap());
+        r.run(&views).unwrap().remove(0)
+    };
+    let y = run(None, "xpre=0", SAGE).view().to_f32().unwrap();
+    let nan = |i: usize| i / (4 * D) >= 37 && i / D % 4 < 2;
+    assert!(y.iter().enumerate().all(|(i, v)| v.is_finite() != nan(i)));
+    let tiles = run(Some(256), "xpre=1", "flash_sage_d256_o");
+    assert!(tiles.bytes() == run(Some(256), "xpre=0", SAGE).bytes());
 }
 /// Inputs, bounds, output: kernel and emulation agree on CUDA.
 type Emu<'a> = (&'a [Vec<f32>; 3], &'a [u32], &'a [f32]);
@@ -236,7 +239,7 @@ fn on_cuda(g: &Graph, mut ins: Vec<Tensor>, (x, bnd, want): Emu, smooth: bool, t
         let sm = ["smooth_k=0", "smooth_k=1"][usize::from(smooth)];
         let tiles = ["full_tiles=1", "full_tiles=0"][usize::from(smooth)];
         let knobs = ["enable=1", pv, sm, tiles];
-        let dev = device(Some(&s), &knobs, true);
+        let dev = device(Some(&s), &knobs).favoring(SAGE);
         let plan = lower(g, 0, &[(Rows, ROWS as u64)], &dev).unwrap();
         let out = open(plan, &s).unwrap().run(&views).unwrap();
         let got = out[0].view().to_f32().unwrap();
@@ -250,7 +253,6 @@ fn on_cuda(g: &Graph, mut ins: Vec<Tensor>, (x, bnd, want): Emu, smooth: bool, t
     }
 }
 fn to_bf16(t: &mut Tensor) {
-    let half = |f: &f32| ((f.to_bits() >> 16) as u16).to_le_bytes();
-    let raw: Vec<u8> = t.floats().unwrap().iter().flat_map(half).collect();
+    let raw = BF16_FORM.pack(t.floats().unwrap());
     *t = Tensor::from_bytes(t.shape.clone(), DType::Bf16, &raw);
 }
