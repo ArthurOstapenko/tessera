@@ -208,6 +208,7 @@ pub struct Ideogram46 {
     vae_reserve: u64,
     host_reserve: u64,
     queue: Arc<Queue>,
+    board: Arc<adapters::Board>,
     mods: Mods,
     integration: Option<[Model; 3]>,
     magic: expand::MagicSlot,
@@ -439,6 +440,7 @@ impl Ideogram46 {
             vae_reserve: platform.memory / VAE_MARGIN,
             host_reserve,
             queue,
+            board: Default::default(),
             mods: Mods::default(),
             integration: None,
             magic: Default::default(),
@@ -650,9 +652,10 @@ impl Ideogram46 {
         }
     }
 
-    /// Tells admission how much cached memory the worker can drop.
+    /// Tells admission what the caches and variant pool hold.
     fn publish(&self) {
         self.queue.cache(self.evictable());
+        self.post();
     }
 
     fn open_vae(&mut self, key: Key) -> Result<&mut Vae, Error> {
@@ -714,6 +717,7 @@ pub struct Ideogram46Worker {
     /// Checks requests before they wait for the worker.
     rules: Rules,
     queue: Arc<Queue>,
+    board: Arc<adapters::Board>,
     shared: Option<expand::Shared>,
 }
 
@@ -731,11 +735,12 @@ pub fn spawn(
         if pipe.opts.warm && !sizer::counting() {
             pipe.warm()?;
         }
+        pipe.check_adapters(&progress)?;
         pipe.publish();
         progress.note("ideogram-4.6 loaded");
         Ok(pipe)
     })?;
-    let (rules, shared, queue) = worker.run(|p| {
+    let (rules, shared, queue, board) = worker.run(|p| {
         let local = matches!(p.magic.get().as_deref(), Some(MagicEngine::Local(_)));
         let remote = matches!(
             p.opts.magic_mode,
@@ -746,13 +751,15 @@ pub fn spawn(
         }
         let shared = (remote || (!p.offload && local && p.opts.magic_cross_batch))
             .then(|| expand::Shared::new(p.magic.clone(), p.opts.magic_slots));
-        Ok::<_, Error>((p.rules.clone(), shared, p.queue.clone()))
+        let rules = p.rules.clone();
+        Ok::<_, Error>((rules, shared, p.queue.clone(), p.board.clone()))
     })??;
     Ok(Ideogram46Worker {
         worker,
         shared,
         rules,
         queue,
+        board,
     })
 }
 
@@ -922,9 +929,15 @@ impl Ideogram46Worker {
         } else {
             check(req, &self.rules)?
         };
+        let mut bytes = plan.bytes;
+        if let Some(s) = &plan.selection {
+            // A cold variant opens a second DiT.
+            let dit = self.board.cold(s.policy, &s.choices)?;
+            bytes.worker = bytes.worker.saturating_add(dit);
+        }
         let work = Work {
             dit: plan.units,
-            bytes: plan.bytes,
+            bytes,
             // Shared expansions enforce their own FIFO wait deadline.
             prompts: if plan.use_magic && self.shared.is_none() {
                 req.batch.len() + 1

@@ -19,3 +19,21 @@ fn sizes_resident_stages() {
     let _updates = super::warm::integrators(4096, &settings, true).unwrap();
     assert!(guard.sized().scratch > peak.scratch);
 }
+
+/// The HTTP side reads what a cold variant costs.
+#[test]
+fn board_reads() {
+    use super::adapters::Board;
+    use crate::http::Refused;
+    use tessera_overlay::adapters::{Choice, Policy};
+    let board = Board::default();
+    let ink: Vec<Choice> = serde_json::from_str(r#"[{"name": "ink"}]"#).unwrap();
+    board.plan(30, [20, 12], Policy::Cached, true);
+    assert_eq!(board.cold(Policy::Auto, &ink).unwrap(), 20);
+    assert_eq!(board.cold(Policy::Dynamic, &ink).unwrap(), 12);
+    board.plan(15, [20, 12], Policy::Dynamic, false);
+    assert_eq!(board.cold(Policy::Auto, &ink).unwrap(), 0);
+    let refused = board.cold(Policy::Cached, &ink).unwrap_err();
+    assert!(refused.to_string().contains("lora_mode dynamic"));
+    assert_eq!(refused.downcast_ref::<Refused>().unwrap().status, 400);
+}

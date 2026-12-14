@@ -1,5 +1,6 @@
 use super::queue::{Memory, Queue, Work};
 use super::vae::{Half, Held, Lru};
+use crate::http::Refused;
 use std::time::Duration;
 
 /// Past the wait, at the measured rate, jobs get 429.
@@ -52,6 +53,11 @@ fn caches_yield() {
     };
     (1..5).for_each(|w| open(&mut lru, w));
     let _second = queue.admit_with(job, || free(&lru)).unwrap();
+    for (worker, code) in [(55, 429), (61, 400)] {
+        job.bytes.worker = worker;
+        let refused = queue.admit_with(job, || 10).err().unwrap();
+        assert_eq!(refused.downcast_ref::<Refused>().unwrap().status, code);
+    }
     assert_eq!(lru.shed(queue.need() - free(&lru), true), 12);
     open(&mut lru, 5);
     assert_eq!((free(&lru), lru.bytes()), (22, 36));

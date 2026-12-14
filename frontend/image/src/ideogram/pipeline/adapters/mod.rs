@@ -1,10 +1,14 @@
 //! Isolated DiT variants, switched only between jobs.
 
 use super::*;
+use crate::ideogram::queue::{gib, never_fits};
 use serde_json::{Value, json};
 use std::mem::swap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use tessera_bundle::family::ideogram46::Transformer;
-use tessera_overlay::adapters::{Archive, Command, Dynamic, Policy, Receipt, Selection};
+use tessera_overlay::adapters::{
+    Archive, Choice, Command, Dynamic, Policy, Pool, Receipt, Selection,
+};
 
 pub(super) struct Branches {
     step: Dynamic,
@@ -83,6 +87,87 @@ fn invalid(e: Error) -> Error {
 
 fn limited(msg: &str) -> Error {
     Refused::new(429, "rate_limit_exceeded", msg).into()
+}
+
+/// Variant facts the HTTP side reads without the worker.
+#[derive(Default)]
+pub(super) struct Board(Mutex<Shown>);
+
+#[derive(Default)]
+struct Shown {
+    /// Selections with a resident model, by mode.
+    loaded: Vec<(Policy, Vec<Choice>)>,
+    /// Second DiT bytes: a whole one, then a dynamic step.
+    dit: [u64; 2],
+    /// Most bytes a second DiT can get, if needed.
+    room: Option<u64>,
+    auto: Policy,
+    /// Whether a second DiT takes host memory.
+    host: bool,
+}
+
+impl Board {
+    fn shown(&self) -> MutexGuard<'_, Shown> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn room(&self) -> Option<u64> {
+        self.shown().room
+    }
+
+    /// Sets the cost of a second DiT and its room.
+    pub(super) fn plan(&self, room: u64, dit: [u64; 2], auto: Policy, host: bool) {
+        let mut shown = self.shown();
+        (shown.room, shown.dit, shown.auto, shown.host) = (Some(room), dit, auto, host);
+    }
+
+    fn post(&self, pool: &Pool<Variant>) {
+        let loaded = pool.list().filter(|(_, _, v)| v.step.is_some());
+        self.shown().loaded = loaded.map(|(r, ..)| (r.mode, r.loras.clone())).collect();
+    }
+
+    /// Extra host bytes for a cold selection, or an error.
+    pub(super) fn cold(&self, policy: Policy, choices: &[Choice]) -> Result<u64, Error> {
+        let shown = self.shown();
+        let Some(room) = shown.room else {
+            return Ok(0);
+        };
+        let mode = if policy == Policy::Auto {
+            shown.auto
+        } else {
+            policy
+        };
+        if shown.loaded.iter().any(|(m, c)| *m == mode && c == choices) {
+            return Ok(0);
+        }
+        let need = shown.dit[usize::from(mode == Policy::Dynamic)];
+        if need > room {
+            return Err(too_big(need, room, shown.dit[1] <= room));
+        }
+        Ok(if shown.host { need } else { 0 })
+    }
+}
+
+/// The 400 for a variant above the LoRA cache budget.
+fn over_budget(bytes: u64, limit: u64) -> Error {
+    let (bytes, limit) = (gib(bytes), gib(limit));
+    never_fits(format!(
+        "the LoRA variant needs {bytes}, above the {limit} LoRA cache budget"
+    ))
+}
+
+/// The 400 for a second DiT that can never fit.
+fn too_big(need: u64, room: u64, dynamic: bool) -> Error {
+    let (need, room) = (gib(need), gib(room));
+    let hint = if dynamic {
+        ": lora_mode dynamic needs less"
+    } else {
+        ""
+    };
+    never_fits(format!(
+        "this LoRA needs a second DiT of {need} beside the resident one, \
+         but the device has at most {room}{hint}"
+    ))
 }
 
 impl Ideogram46 {
@@ -259,20 +344,61 @@ impl Ideogram46 {
         Ok((v, false))
     }
 
+    /// The mode `auto` picks. Dynamic keeps FP8 codes, needs less.
+    fn auto(&self, room: Option<u64>) -> Policy {
+        let fp8 = matches!(self.weights.dit_dtype.as_str(), "fp8" | "fp8_tile");
+        let whole = self.weights.stages[0];
+        if fp8 || room.is_some_and(|room| whole > room) {
+            Policy::Dynamic
+        } else if self.variants.limit >= whole || self.opts.adapters.disk.is_some() {
+            Policy::Cached
+        } else {
+            Policy::Merged
+        }
+    }
+
     fn mode(&self, selection: &Selection) -> Policy {
         match selection.policy {
-            Policy::Auto if matches!(self.weights.dit_dtype.as_str(), "fp8" | "fp8_tile") => {
-                Policy::Dynamic
-            }
-            Policy::Auto
-                if self.variants.limit >= self.weights.stages[0]
-                    || self.opts.adapters.disk.is_some() =>
-            {
-                Policy::Cached
-            }
-            Policy::Auto => Policy::Merged,
+            Policy::Auto => self.auto(self.board.room()),
             explicit => explicit,
         }
+    }
+
+    /// Bytes of the second DiT that `mode` opens.
+    fn second(&self, mode: Policy, time: bool) -> u64 {
+        let [_, adaln, step] = self.weights.dit_stages;
+        match mode {
+            Policy::Dynamic => step.saturating_add(if time { adaln } else { 0 }),
+            _ => self.weights.stages[0],
+        }
+    }
+
+    /// Checks at load that a second DiT can fit.
+    pub(super) fn check_adapters(&self, progress: &Progress) -> Result<(), Error> {
+        let dry = tessera_engine::check::active() || sizer::counting();
+        if self.rules.catalog.is_none() || self.offload || dry {
+            return Ok(());
+        }
+        let room = self.room().saturating_add(self.vae.bytes());
+        let [whole, step] = [self.weights.stages[0], self.weights.dit_stages[2]];
+        let (free, need) = (gib(room), gib(step));
+        if step > room {
+            return Err(format!(
+                "--image-lora-dir: LoRA needs a second DiT of {need} beside the \
+                 resident one, but this device has {free} free"
+            )
+            .into());
+        }
+        if whole > room {
+            let need = gib(whole);
+            progress.note(&format!(
+                "LoRA modes merged and cached need a second DiT of {need}, \
+                 but this device has {free} free: only dynamic runs"
+            ));
+        }
+        let auto = self.auto(Some(room));
+        self.board.plan(room, [whole, step], auto, self.unified());
+        Ok(())
     }
 
     pub(super) fn adapt<T>(
@@ -292,9 +418,20 @@ impl Ideogram46 {
         let started = Instant::now();
         self.variants.refresh(&s.choices);
         let (mut slot, hit) = self.variant(s, mode)?;
-        let estimate =
-            self.weights.stages[0].saturating_add(slot.dynamic.as_ref().map_or(0, Branches::bytes));
+        let factors = slot.dynamic.as_ref();
+        let time = factors.is_some_and(|d| d.time.is_some());
+        let estimate = (self.second(mode, time)).saturating_add(factors.map_or(0, Branches::bytes));
+        let limit = self.variants.limit;
+        if warm && estimate > limit {
+            return Err(over_budget(estimate, limit));
+        }
         if slot.step.is_none() && !self.offload {
+            if let Some(most) = self.board.room()
+                && estimate > most
+            {
+                let dynamic = mode != Policy::Dynamic && self.second(Policy::Dynamic, time) <= most;
+                return Err(too_big(estimate, most, dynamic));
+            }
             let total = self.room().saturating_add(self.variants.held());
             self.variants.trim(total.saturating_sub(estimate));
             if estimate > self.room() {
@@ -358,10 +495,15 @@ impl Ideogram46 {
             let saved = slot.setup.saturating_mul(slot.uses);
             let held = self.variants.keep(receipt.clone(), bytes, saved, slot);
             if !held && warm {
-                return Err(limited("variant exceeds the resident LoRA cache budget"));
+                return Err(over_budget(bytes, limit));
             }
         }
         Ok((out, receipt))
+    }
+
+    /// Shows admission which variants are resident.
+    pub(super) fn post(&self) {
+        self.board.post(&self.variants);
     }
 
     /// Manage loaded variants. Unloading preserves the catalog files.

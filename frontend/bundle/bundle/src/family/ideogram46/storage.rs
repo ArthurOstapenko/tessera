@@ -139,6 +139,8 @@ pub struct WeightPlan {
     pub dit_dtype: String,
     pub text_dtype: String,
     pub stages: [u64; 3],
+    /// DiT conditioning, AdaLN and step graph bytes.
+    pub dit_stages: [u64; 3],
     /// Cold VAE host bytes for generation and editing respectively.
     pub vae_host: [u64; 2],
     sizes: [u64; 4],
@@ -182,10 +184,15 @@ impl WeightPlan {
             )
             .into());
         }
-        let mut stages = [0, weight_bytes(&text.graph, &text.pins)?, 0];
-        for stage in [&dit.cond, &dit.adaln, &dit.step] {
-            stages[0] += weight_bytes(&stage.graph, &stage.pins)?;
+        let mut dit_stages = [0; 3];
+        for (bytes, stage) in dit_stages
+            .iter_mut()
+            .zip([&dit.cond, &dit.adaln, &dit.step])
+        {
+            *bytes = weight_bytes(&stage.graph, &stage.pins)?;
         }
+        let text_bytes = weight_bytes(&text.graph, &text.pins)?;
+        let mut stages = [dit_stages.iter().sum(), text_bytes, 0];
         let mut vae = [VaeBytes::default(); 2];
         for slice in tessera_bundle_core::offer(&dir.join("vae"), None)?.slices() {
             let encoder =
@@ -207,6 +214,7 @@ impl WeightPlan {
             dit_dtype,
             text_dtype: text_dtype.into(),
             stages,
+            dit_stages,
             vae_host,
             sizes,
             layout,

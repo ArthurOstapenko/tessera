@@ -73,6 +73,8 @@ struct State {
     held: Work,
     next: u64,
     memory: BTreeMap<u64, Memory>,
+    /// Sum of each live ticket's admitted peak.
+    taken: u64,
     running: Option<u64>,
     dit: Rate,
     magic: Rate,
@@ -147,19 +149,28 @@ impl Queue {
         free: impl Fn() -> u64,
     ) -> Result<Ticket, Error> {
         let mut state = self.state();
-        if work.dit > 0.0 || work.prompts > 0 {
-            let ahead =
-                state.dit.seconds(state.held.dit) + state.magic.seconds(state.held.prompts as f64);
-            self.check(ahead)?;
-        }
         let mut memory = work.bytes;
         if work.prompts > 0 {
             memory.worker = memory.worker.max(memory.magic);
             memory.magic = 0;
         }
-        let bytes = Memory::peak(state.memory.values().copied().chain([memory]));
         let cached = self.cached.load(Ordering::Relaxed);
-        if bytes > free().saturating_add(cached).saturating_sub(self.reserve) {
+        let available = free().saturating_add(cached).saturating_sub(self.reserve);
+        // Live tickets give back at most what they took.
+        let alone = Memory::peak([memory].into_iter());
+        let most = available.saturating_add(state.taken);
+        if alone > most {
+            let (need, most) = (gib(alone), gib(most));
+            let msg = format!("the request needs {need} of memory, but at most {most} is free");
+            return Err(never_fits(msg));
+        }
+        if work.dit > 0.0 || work.prompts > 0 {
+            let ahead =
+                state.dit.seconds(state.held.dit) + state.magic.seconds(state.held.prompts as f64);
+            self.check(ahead)?;
+        }
+        let bytes = Memory::peak(state.memory.values().copied().chain([memory]));
+        if bytes > available {
             return Err(Refused::new(
                 429,
                 "rate_limit_exceeded",
@@ -170,11 +181,13 @@ impl Queue {
         let id = state.next;
         state.next = id.wrapping_add(1);
         state.memory.insert(id, memory);
+        state.taken += alone;
         state.held.dit += work.dit;
         state.held.prompts += work.prompts;
         Ok(Ticket {
             id,
             queue: self.clone(),
+            bytes: alone,
             total: Cell::new(work),
             left: Cell::new(work),
         })
@@ -186,6 +199,16 @@ impl Queue {
             Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX),
         )
     }
+}
+
+/// Bytes as GiB, to one decimal place.
+pub(super) fn gib(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
+}
+
+/// A refusal clients must not retry: the job never fits.
+pub(super) fn never_fits(msg: String) -> Error {
+    Refused::new(400, "memory_limit_exceeded", msg).into()
 }
 
 pub(super) fn deadline(wait: Duration, elapsed: Duration) -> Result<(), Error> {
@@ -202,6 +225,7 @@ pub(super) fn deadline(wait: Duration, elapsed: Duration) -> Result<(), Error> {
 pub(super) struct Ticket {
     id: u64,
     queue: Arc<Queue>,
+    bytes: u64,
     total: Cell<Work>,
     left: Cell<Work>,
 }
@@ -276,6 +300,7 @@ impl Drop for Ticket {
         state.held.dit = (state.held.dit - left.dit).max(0.0);
         state.held.prompts -= left.prompts;
         state.memory.remove(&self.id);
+        state.taken -= self.bytes;
         if state.running == Some(self.id) {
             state.running = None;
         }
