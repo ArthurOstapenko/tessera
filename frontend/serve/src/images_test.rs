@@ -4,16 +4,15 @@ use std::sync::Arc;
 #[test]
 fn pictures() {
     let slot = loaded(&Arc::new(MockGenerator::default()), false);
-    let body = json!({"prompt": "a duck", "n": 2, "size": "4x4", "seed": 7});
-    let (status, got) = json(&slot, "/v1/images/generations", Some(body));
+    // A strict server refuses `quality`, a lenient one drops it.
+    let body = json!({"prompt": "a duck", "n": 2, "size": "4x4", "seed": 7, "quality": "hd"});
+    let (status, got) = json(&slot, "/v1/images/generations", Some(body.clone()));
     assert_eq!((status, got["data"].as_array().unwrap().len()), (200, 2));
+    let strict = loaded(&Arc::new(MockGenerator::default()), true);
+    refused(&strict, "/v1/images/generations", body, "quality");
     // The PNG signature, in base64.
-    assert!(
-        got["data"][1]["b64_json"]
-            .as_str()
-            .unwrap()
-            .starts_with("iVBORw0KGgo")
-    );
+    let png = got["data"][1]["b64_json"].as_str().unwrap();
+    assert!(png.starts_with("iVBORw0KGgo"));
     for (field, value) in [
         ("size", json!("4x2")),
         ("n", json!(11)),

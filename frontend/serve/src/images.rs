@@ -110,7 +110,8 @@ pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
             .image
             .as_ref()
             .ok_or_else(|| refuse(404, "the model does not paint pictures", None))?;
-        let body = tessera_image::http::drop_ignored(body).map_err(|(e, key)| bad(e, &key))?;
+        let body = tessera_image::http::drop_ignored(body, m.strict);
+        let body = body.map_err(|(e, key)| bad(e, &key))?;
         let r: Images = wire::parse(m, &body)?;
         if r.extra.contains_key("loras") || r.extra.contains_key("lora_mode") {
             return Err(bad("this model does not support adapters", "loras"));

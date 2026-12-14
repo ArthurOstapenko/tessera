@@ -185,9 +185,9 @@ fn take_ignored(body: &mut Map<String, Value>) -> Result<(), (String, String)> {
     Ok(())
 }
 
-/// A JSON object body without the fields `openai_field` ignores.
-pub fn drop_ignored(body: &[u8]) -> Result<Vec<u8>, (String, String)> {
-    let Ok(Value::Object(mut map)) = serde_json::from_slice(body) else {
+/// The body without fields `openai_field` ignores, unless `strict`.
+pub fn drop_ignored(body: &[u8], strict: bool) -> Result<Vec<u8>, (String, String)> {
+    let (false, Ok(Value::Object(mut map))) = (strict, serde_json::from_slice(body)) else {
         return Ok(body.to_vec());
     };
     take_ignored(&mut map)?;
