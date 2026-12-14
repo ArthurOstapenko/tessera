@@ -5,7 +5,7 @@ use crate::wire::{self, Bag, Bagged, Refusal, bad, refuse};
 use crate::{Slot, reply};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tessera_tasks::api::{Painted, Prompts, Sizes, error_status, fresh};
+use tessera_tasks::api::{GenerateImage, Painted, Prompts, Sizes, error_status, fresh};
 
 /// The `/v1/images/generations` body for square painters.
 #[derive(Deserialize)]
@@ -56,19 +56,20 @@ fn side(size: Option<&str>, s: Sizes) -> Result<usize, Refusal> {
 }
 
 crate::endpoint!("POST", "/v1/images/generations", "tessera:image_requests_total", "Requests to /v1/images/generations." => |ctx| generations(ctx.slot, &ctx.request.body));
-crate::endpoint!("POST", "/v1/images/edits", "tessera:image_edit_requests_total", "Requests to /v1/images/edits." => |ctx| edits(ctx.slot, ctx.request));
+crate::endpoint!("POST", "/v1/images/edits", "tessera:image_edit_requests_total", "Requests to /v1/images/edits." => |ctx| painter(ctx.slot).map_or_else(|r| r, |(m, p)| tessera_image::http::edits(p, ctx.request, &served(m))));
 
 crate::endpoint!("GET", "/v1/images/loras", "tessera:image_lora_list_total", "List image adapters." => |ctx| adapters(ctx.slot, None));
 crate::endpoint!("POST", "/v1/images/loras", "tessera:image_lora_total", "Manage image adapters." => |ctx| adapters(ctx.slot, Some(&ctx.request.body)));
 
+/// The loaded model and its painter, else the refusal.
+fn painter(slot: &Slot) -> Result<(&crate::Model, &dyn GenerateImage), Response> {
+    let m = (slot.get()).ok_or_else(|| refuse(503, "the model is loading", None))?;
+    let none = || refuse(404, "the model does not paint pictures", None);
+    Ok((m, m.image.as_deref().ok_or_else(none)?))
+}
+
 fn adapters(slot: &Slot, body: Option<&[u8]>) -> Response {
-    let Some(m) = slot.get() else {
-        return refuse(503, "the model is loading", None).into();
-    };
-    let Some(paint) = m.image.as_ref() else {
-        return refuse(404, "the model does not paint pictures", None).into();
-    };
-    tessera_image::http::adapters(paint.as_ref(), body)
+    painter(slot).map_or_else(|r| r, |(_, p)| tessera_image::http::adapters(p, body))
 }
 
 /// The model name and field policy image routes answer with.
@@ -79,16 +80,6 @@ fn served(m: &crate::Model) -> tessera_image::http::Served<'_> {
         strict,
         created,
     }
-}
-
-pub(crate) fn edits(slot: &Slot, request: &crate::http::Request) -> Response {
-    let Some(m) = slot.get() else {
-        return refuse(503, "the model is loading", None).into();
-    };
-    let Some(paint) = m.image.as_ref() else {
-        return refuse(404, "the model does not paint pictures", None).into();
-    };
-    tessera_image::http::edits(paint.as_ref(), request, &served(m))
 }
 
 crate::endpoint!("POST", "/v1/detect", "tessera:detect_requests_total", "Requests to /v1/detect." => |ctx| detect(ctx.slot, ctx.request));
@@ -108,10 +99,10 @@ fn detect(slot: &Slot, req: &crate::http::Request) -> Response {
 }
 
 pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
-    if let Some(m) = slot.get()
-        && let Some(paint) = m.image.as_ref().filter(|p| p.supports_rect())
+    if let Ok((m, paint)) = painter(slot)
+        && paint.supports_rect()
     {
-        return tessera_image::http::generations(paint.as_ref(), body, &served(m));
+        return tessera_image::http::generations(paint, body, &served(m));
     }
     reply(slot, |m| {
         let paint = m
