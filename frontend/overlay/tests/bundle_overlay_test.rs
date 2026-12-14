@@ -30,18 +30,14 @@ fn write_st(path: &Path, items: &[(&str, &[usize], &[f32])]) {
     let (mut data, mut hdr) = (Vec::new(), serde_json::Map::new());
     for (name, shape, vals) in items {
         let start = data.len();
-        for &v in *vals {
-            data.extend_from_slice(&v.to_le_bytes());
-        }
+        data.extend(vals.iter().flat_map(|v| v.to_le_bytes()));
         hdr.insert(
             (*name).into(),
             serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [start, data.len()]}),
         );
     }
     let hb = serde_json::to_vec(&hdr).unwrap();
-    let mut raw = (hb.len() as u64).to_le_bytes().to_vec();
-    raw.extend_from_slice(&hb);
-    raw.extend_from_slice(&data);
+    let raw = [&(hb.len() as u64).to_le_bytes()[..], &hb, &data].concat();
     std::fs::write(path, raw).unwrap();
 }
 
@@ -178,6 +174,8 @@ fn host_embed_overlay() {
 
 #[test]
 fn swap_factors() {
+    use std::fs::File;
+    use std::time::{Duration, UNIX_EPOCH};
     use tessera_engine::{Model, Tensor, ideogram46};
     use tessera_overlay::adapters::{Archive, Dynamic};
     use tessera_overlay::merge::SliceOp;
@@ -228,13 +226,17 @@ fn swap_factors() {
     )
     .unwrap();
     let root = dir.join("packed");
-    let arch = Archive::new(&root, u64::MAX, &dir, "ink", &g, &pins).unwrap();
-    let mut writer = arch.writer().unwrap().unwrap();
-    for (i, mut t) in weights(&g, &mut Noise(7)).into_iter().enumerate() {
-        t.bytes_mut().fill(0);
-        writer.push(i as u32, &Weight::Floats(t)).unwrap();
-    }
-    writer.finish().unwrap();
+    let archive = |key, limit| Archive::new(&root, limit, &dir, key, &g, &pins).unwrap();
+    let save = |a: &Archive| {
+        let mut writer = a.writer().unwrap().unwrap();
+        for (i, mut t) in weights(&g, &mut Noise(7)).into_iter().enumerate() {
+            t.bytes_mut().fill(0);
+            writer.push(i as u32, &Weight::Floats(t)).unwrap();
+        }
+        writer.finish().unwrap();
+    };
+    let arch = archive("ink", u64::MAX);
+    save(&arch);
     assert!(arch.restore(&mut m).unwrap());
     let args = [
         Tensor::f32(vec![1, 128], vec![0.; 128]),
@@ -263,7 +265,7 @@ fn swap_factors() {
     half.prepare().unwrap();
     assert_eq!(half.prepared_bytes() * 2, d.bytes());
     assert!(!half.compatible(&d));
-    let path = std::fs::read_dir(root)
+    let path = std::fs::read_dir(&root)
         .unwrap()
         .flatten()
         .map(|e| e.path())
@@ -271,6 +273,27 @@ fn swap_factors() {
         .unwrap();
     let mut data = std::fs::read(&path).unwrap();
     *data.last_mut().unwrap() ^= 1;
-    std::fs::write(path, data).unwrap();
+    std::fs::write(&path, &data).unwrap();
     assert!(!arch.restore(&mut m).unwrap());
+    std::fs::write(&path, &data[1..]).unwrap();
+    assert!(!arch.restore(&mut m).unwrap());
+    // Held locks skip the write. Stale temp files are replaced.
+    let lock = File::open(root.join(".tessera-weights.lock")).unwrap();
+    lock.lock().unwrap();
+    assert!(arch.writer().unwrap().is_none());
+    drop(lock);
+    std::fs::write(root.join(".tessera-weights.pending"), b"stale").unwrap();
+    save(&arch);
+    // Room for two: restoring `ink` makes `a` the oldest.
+    let [a, b] = ["a", "b"].map(|key| archive(key, 2 * data.len() as u64));
+    save(&a);
+    for entry in std::fs::read_dir(&root).unwrap().flatten() {
+        let age = UNIX_EPOCH + Duration::from_secs(1 + u64::from(entry.path() != path));
+        let file = File::options().write(true).open(entry.path()).unwrap();
+        file.set_modified(age).unwrap();
+    }
+    assert!(arch.restore(&mut m).unwrap());
+    save(&b);
+    let kept = [&arch, &a, &b].map(|x| x.restore(&mut m).unwrap());
+    assert_eq!(kept, [true, false, true]);
 }
