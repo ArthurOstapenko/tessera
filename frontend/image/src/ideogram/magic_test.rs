@@ -255,6 +255,8 @@ fn local_context() {
     assert!(!stopped.load(Ordering::Acquire));
     assert_eq!(retry(now - 1), None);
     assert!(stopped.load(Ordering::Acquire));
+    // A caption call reads a brief and writes a caption.
+    assert!(local_plan(8192).check("cat", "1:1", &[]).is_err());
     plan.limit = 10_000;
     let mut rules = Rules::new(Default::default(), 4096, Ok(()), Arc::new(tokenizer()));
     rules.local = Some(Arc::new(plan));

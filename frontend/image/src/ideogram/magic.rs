@@ -491,7 +491,7 @@ impl LocalContext {
         }
         if rows > self.limit {
             return Err(Unavailable(format!(
-                "local Magic Prompt needs {rows} rows including {most} answer tokens, above {} available",
+                "local Magic Prompt needs {rows} rows including {most} written tokens, above {} available",
                 self.limit
             )).into());
         }
@@ -506,6 +506,10 @@ impl LocalContext {
         refs: &[(usize, usize)],
     ) -> Result<usize, Error> {
         let (system, user, most) = if refs.is_empty() {
+            // The caption call reads a brief of up to `BRIEF_TOKENS`.
+            let caption = &self.prompts.text_to_image_caption;
+            let turn = t2i_user_turn(aspect_ratio, "");
+            self.turn([caption, &turn], &[], BRIEF_TOKENS + RAW_TOKENS)?;
             (
                 &self.prompts.text_to_image_brief,
                 t2i_user_turn(aspect_ratio, prompt),

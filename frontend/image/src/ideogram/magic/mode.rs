@@ -317,9 +317,6 @@ pub(crate) fn planned_bytes(
         .checked_div(row_bytes)
         .ok_or("empty Magic Prompt KV layout")?;
     let limit = max.min(rows as usize);
-    if limit <= BRIEF_TOKENS.min(RAW_TOKENS) {
-        return Err(format!("local Magic Prompt has only {limit} context rows").into());
-    }
     let initial = base.min(limit);
     let context = LocalContext {
         tokenizer,
@@ -330,5 +327,7 @@ pub(crate) fn planned_bytes(
         row_bytes,
         visual_width: (mergers * hidden) as u64,
     };
+    // The shortest text-to-image request must fit both calls.
+    context.check("", "1:1", &[])?;
     Ok((fixed + initial as u64 * row_bytes, context))
 }
