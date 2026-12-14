@@ -127,14 +127,10 @@ fn snapback_matches_reference() {
             got_w += u64::from(v) * (i as u64 % 251 + 1);
         }
         let name = case as char;
-        assert!(
-            got.abs_diff(sum) <= TOL,
-            "case {name}: sum {got}, want {sum}"
-        );
-        assert!(
-            got_w.abs_diff(weighted) <= TOL * 251,
-            "case {name}: weighted {got_w}, want {weighted}"
-        );
+        let near = got.abs_diff(sum) <= TOL;
+        assert!(near, "case {name}: sum {got}, want {sum}");
+        let near = got_w.abs_diff(weighted) <= TOL * 251;
+        assert!(near, "case {name}: weighted {got_w}, want {weighted}");
         for &(_, x, y, want) in PIXELS.iter().filter(|p| p.0 == case) {
             let i = (y * res.width + x) * 3;
             let px = &res.pixels[i..i + 3];

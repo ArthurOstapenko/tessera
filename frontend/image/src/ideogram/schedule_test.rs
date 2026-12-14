@@ -45,11 +45,8 @@ fn schedule_matches_reference() {
         let sched =
             LogitNormalSchedule::for_resolution(side, side, TURBO_MU, TURBO_STD, TURBO_ALPHA);
         for (i, w) in want.iter().enumerate() {
-            assert_eq!(
-                f64::from(sched.at(i, TURBO_STEPS)),
-                *w,
-                "side {side} step {i}"
-            );
+            let got = f64::from(sched.at(i, TURBO_STEPS));
+            assert_eq!(got, *w, "side {side} step {i}");
         }
     }
 }

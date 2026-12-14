@@ -124,13 +124,8 @@ fn big_photo_edits() {
     raw.pixels.fill(101);
     let finish = Finish::new(&cat(), &plan, &HiveKeys::default()).unwrap();
     let got = finish.finish(&piece, raw).unwrap();
-    assert!(
-        got.rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .all(|p| *p == [100, 100, 100, 255])
-    );
+    let pixels = got.rgba.as_chunks::<4>().0;
+    assert!(pixels.iter().all(|p| *p == [100, 100, 100, 255]));
     let sizes = (plan.size, plan.exact_out, plan.restores);
     assert_eq!(sizes, ((1152, 864), Some((4032, 3024)), vec![true]));
     let asked = ImageRequest {
@@ -153,12 +148,8 @@ fn native_reference_budget() {
     assert_eq!(plan.negative_ids, Some(ids));
     let mut capped = rules.clone();
     capped.opts.output_pixels = 256 * 256;
-    assert!(
-        model_plan(&req, &capped, true)
-            .unwrap_err()
-            .to_string()
-            .contains("output 512x512")
-    );
+    let err = model_plan(&req, &capped, true).unwrap_err().to_string();
+    assert!(err.contains("output 512x512"), "{err}");
     assert!(model_plan(&req, &capped, false).is_ok());
     (req.guidance, req.negative_prompt) = (Some(1.0), None);
     let single = model_plan(&req, &rules, true).unwrap();

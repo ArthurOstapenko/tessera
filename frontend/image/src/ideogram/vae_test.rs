@@ -132,10 +132,8 @@ fn user_knobs_win() {
     ] {
         let target = tessera_engine::Target { rows, chip };
         assert_eq!(early.at("cuda_lora", "projection", &target), Some(2));
-        assert_eq!(
-            early.at("cuda_lora", "expand", &target),
-            (chip == "sm_121").then_some(1)
-        );
+        let expand = early.at("cuda_lora", "expand", &target);
+        assert_eq!(expand, (chip == "sm_121").then_some(1));
         assert_eq!(early.at(ws, "group_dual", &target), dual);
         assert_eq!(early.at(ws, "group_square", &target), Some(4));
     }

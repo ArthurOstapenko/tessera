@@ -35,14 +35,10 @@ fn json_edit_batches() {
     assert_eq!(req.steps, Some(4));
     assert_eq!(req.lora_mode, tessera_overlay::adapters::Policy::Cached);
     assert_eq!([req.loras[0].scale, req.loras[1].scale], [1., -0.25]);
-    assert_eq!(
-        (req.negative_prompt.as_deref(), req.guidance),
-        (Some("haze"), Some(2.5))
-    );
-    assert_eq!(
-        (req.prompt.as_str(), req.references.clone()),
-        ("one", vec![vec![0, 0, 0]])
-    );
+    let got = (req.negative_prompt.as_deref(), req.guidance);
+    assert_eq!(got, (Some("haze"), Some(2.5)));
+    assert_eq!(req.prompt, "one");
+    assert_eq!(req.references, [vec![0, 0, 0]]);
     let batch = vec![
         ("two".to_string(), vec![]),
         ("three".to_string(), vec![vec![1, 2, 3], vec![0, 0, 0]]),
