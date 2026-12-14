@@ -6,7 +6,7 @@ pub(super) mod mode;
 mod mode_test;
 pub(super) mod remote;
 #[cfg(test)]
-mod remote_test;
+pub(crate) mod remote_test;
 pub(crate) mod schema;
 pub(super) mod thumb;
 

@@ -88,7 +88,7 @@ fn hive_fails_closed() {
 fn hive_hides_keys() {
     let keys = HiveKeys {
         text: Some("sk-text-secret".into()),
-        visual: None,
+        ..Default::default()
     };
     let hosted = MagicMode::from_flags(
         &|flag| (flag == "--magic-prompt").then_some("gemini-flash-v1"),

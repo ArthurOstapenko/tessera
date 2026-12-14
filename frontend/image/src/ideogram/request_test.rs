@@ -42,7 +42,7 @@ pub(super) fn png_claiming(w: u32, h: u32) -> Vec<u8> {
     out
 }
 
-fn cat() -> ImageRequest {
+pub(super) fn cat() -> ImageRequest {
     ImageRequest {
         prompt: "a cat".into(),
         n: 1,

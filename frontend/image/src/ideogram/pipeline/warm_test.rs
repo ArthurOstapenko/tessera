@@ -1,4 +1,8 @@
 use super::warm::plan_max;
+use crate::ideogram::magic::remote_test::chat_server;
+use crate::ideogram::magic::{HostedMagicPrompt, MagicEngine, Preset};
+use crate::ideogram::request_test::{cat, rules};
+use serde_json::json;
 use tessera_engine::{Linear, Model, Recipe, Settings, ideogram46, qwen3_vl, sizer};
 
 #[test]
@@ -49,4 +53,25 @@ fn board_reads() {
     let refused = board.cold(Policy::Cached, &ink).unwrap_err();
     assert!(refused.to_string().contains("lora_mode dynamic"));
     assert_eq!(refused.downcast_ref::<Refused>().unwrap().status, 400);
+}
+
+/// Hive screens what Magic Prompt writes, before any DiT work.
+#[test]
+fn screens_expansions() {
+    let caption = r#"{"compositional_deconstruction":{"background":"MARKER","elements":[]}}"#;
+    let (chat, _) = chat_server(200, json!({"choices": [{"message": {"content": caption}}]}));
+    let hate = json!({"output": [{"classes": [{"class_name": "hate", "value": 3}]}]});
+    let (hive, _) = chat_server(200, hate);
+    let mut rules = rules();
+    (rules.opts.hive.text, rules.opts.hive.text_url) = (Some("key".into()), Some(hive));
+    let preset = Preset::named("gemini-flash-v1").unwrap();
+    let engine = MagicEngine::Hosted(HostedMagicPrompt::at(&chat, preset, "k".into(), true));
+    let plan = crate::ideogram::request::check(&cat(), &rules).unwrap();
+    let pieces = [crate::ideogram::intake::Piece::new("a cat")];
+    let err = super::expand::group(&engine, &rules, &plan, &pieces, (0, 1), None).unwrap_err();
+    assert!(
+        err.to_string().starts_with("revised prompt flagged"),
+        "{err}"
+    );
+    assert_eq!(crate::http::failure(&err).status, 400);
 }

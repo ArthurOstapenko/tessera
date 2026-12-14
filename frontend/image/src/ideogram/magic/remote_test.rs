@@ -15,12 +15,8 @@ fn hosted_prompt_messages() {
     assert_eq!(t2i[1]["content"], user);
     let jpeg = encode_jpeg(&synthetic_rgb(70, 10, 3)).unwrap();
     let i2i = i2i_messages("make it red", &[jpeg], &[(70, 10)]).unwrap();
-    assert!(
-        i2i[0]["content"]
-            .as_str()
-            .unwrap()
-            .starts_with("You are a meticulous")
-    );
+    let system = i2i[0]["content"].as_str().unwrap();
+    assert!(system.starts_with("You are a meticulous"));
     let parts = i2i[1]["content"].as_array().unwrap();
     let text = "REFERENCE IMAGE ASPECT RATIOS:\n  image 1: 7:1\n\nUSER PROMPT:\nmake it red";
     assert_eq!(parts[1]["text"], text);
@@ -30,8 +26,10 @@ fn hosted_prompt_messages() {
     assert_eq!(jpeg, encode_jpeg(&synthetic_rgb(70, 10, 3)).unwrap());
 }
 
+type Seen = mpsc::Receiver<(Option<String>, Value)>;
+
 /// A loopback chat server answering `reply`, with each request seen.
-fn chat_server(status: u16, reply: Value) -> (String, mpsc::Receiver<(Option<String>, Value)>) {
+pub(crate) fn chat_server(status: u16, reply: Value) -> (String, Seen) {
     let listener = tessera_testkit::tcp_bind().unwrap();
     let url = format!(
         "http://{}/api/v1/chat/completions",
@@ -71,20 +69,12 @@ fn hosted_presets_openrouter() {
     assert!(body.get("temperature").is_none());
     let claude = Preset::named("claude-opus-v1").unwrap();
     let kept = HostedMagicPrompt::at(&url, claude, "k".into(), false);
-    let verify = |s: &str| {
-        let issues = crate::ideogram::verifier::CaptionVerifier.verify_raw(s);
-        if issues.is_empty() {
-            Ok(())
-        } else {
-            Err(super::Fault::Answer(issues.join(", ")))
-        }
+    let verify = |s: &str| match crate::ideogram::verifier::CaptionVerifier.verify_raw(s) {
+        issues if issues.is_empty() => Ok(()),
+        issues => Err(super::Fault::Answer(issues.join(", "))),
     };
-    assert!(
-        kept.expand(&ask("1:1"), &verify)
-            .unwrap()
-            .caption
-            .contains(r#""type":"obj","bbox":[1,2,3,4],"desc":"d""#)
-    );
+    let caption = kept.expand(&ask("1:1"), &verify).unwrap().caption;
+    assert!(caption.contains(r#""type":"obj","bbox":[1,2,3,4],"desc":"d""#));
     let invalid = content.replace(r#""type":"obj""#, r#""type":"box""#);
     assert!(super::hosted_caption(&invalid, true, &verify).is_err());
     let (_, body) = seen.recv().unwrap();

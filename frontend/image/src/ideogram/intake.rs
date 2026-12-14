@@ -2,7 +2,7 @@
 
 use crate::ideogram::magic::{MagicImages, mode::MagicMode};
 use crate::ideogram::request::{Plan, prompts};
-use crate::ideogram::safety::{HiveKeys, screen_image, screen_prompt};
+use crate::ideogram::safety::{HiveKeys, screen_image, screen_text};
 use crate::ideogram::step::{decode_gray_mask, decode_source, rgb_image_to_rgba};
 use crate::snapback::{GrayMask, SnapbackParams, diff_snapback, small_snapback};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -106,12 +106,12 @@ impl Job {
         let all = prompts(req);
         for (prompt, _) in &all {
             super::wanted(peer.as_ref())?;
-            screen_prompt(hive, prompt)?;
+            screen_text(hive, ("prompt", "input"), prompt)?;
         }
         if plan.negative_ids.is_some()
             && let Some(prompt) = &req.negative_prompt
         {
-            screen_prompt(hive, prompt)?;
+            screen_text(hive, ("prompt", "input"), prompt)?;
         }
         super::wanted(peer.as_ref())?;
         let finish = Finish::new(req, &plan, hive)?;

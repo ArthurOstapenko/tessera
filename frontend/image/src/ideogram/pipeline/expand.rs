@@ -1,6 +1,7 @@
 //! Local prompt expansion shared by resident HTTP jobs.
 
 use super::*;
+use crate::ideogram::safety::screen_text;
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, PoisonError};
 
@@ -194,7 +195,7 @@ impl Shared {
     }
 }
 
-fn group(
+pub(super) fn group(
     engine: &MagicEngine,
     rules: &Rules,
     plan: &Plan,
@@ -236,7 +237,16 @@ fn group(
                 caption_ids(tokenizer, &[(prompt, !piece.magic.sizes.is_empty(), false)])?;
                 Ok(Rewrite::Skipped(e.to_string()))
             }
-            result => result.map(Rewrite::Expanded),
+            result => {
+                // Responses carry the caption and brief: Hive screens both.
+                let written = result?;
+                let hive = &rules.opts.hive;
+                screen_text(hive, ("revised prompt", "output"), &written.caption)?;
+                if let Some(brief) = &written.brief {
+                    screen_text(hive, ("brief", "output"), brief)?;
+                }
+                Ok(Rewrite::Expanded(written))
+            }
         }
     };
     if pieces.len() == 1 {

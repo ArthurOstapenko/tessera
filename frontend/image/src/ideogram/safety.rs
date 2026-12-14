@@ -92,6 +92,8 @@ pub(crate) fn parse_flags(
 pub struct HiveKeys {
     pub text: Option<String>,
     pub visual: Option<String>,
+    /// A test server in place of Hive text moderation.
+    pub(crate) text_url: Option<String>,
 }
 
 /// Shows whether each key is set, never the key.
@@ -195,24 +197,29 @@ pub(crate) fn text_windows(text: &str) -> Vec<&str> {
     }
 }
 
-/// Rejects `prompt` if Hive flags one of its windows.
-pub(crate) fn screen_prompt(keys: &HiveKeys, prompt: &str) -> Result<(), Error> {
+/// Rejects `text` if Hive flags one of its windows.
+pub(crate) fn screen_text(
+    keys: &HiveKeys,
+    (what, stage): (&str, &'static str),
+    text: &str,
+) -> Result<(), Error> {
     let Some(key) = keys.text.as_deref() else {
         return Ok(());
     };
     // Hive reads 1024 units, so longer prompts go in windows.
     let peer = tessera_http::Peer::current();
-    for window in text_windows(prompt).into_iter().filter(|w| !w.is_empty()) {
+    let url = keys.text_url.as_deref().unwrap_or(HIVE_TEXT_URL);
+    for window in text_windows(text).into_iter().filter(|w| !w.is_empty()) {
         super::wanted(peer.as_ref())?;
         let body = serde_json::to_string(&json!({"input": [{"text": window}]}))?;
         let sent = tessera_http::client::AGENT
-            .post(HIVE_TEXT_URL)
+            .post(url)
             .timeout(TEXT_TIMEOUT)
             .set("Authorization", &format!("Bearer {key}"))
             .set("Content-Type", "application/json")
             .send_string(&body);
         let flags = hive_flags(sent, TEXT_CLASSES, HIVE_TEXT_THRESHOLD)?;
-        verdict("prompt", "input", flags)?;
+        verdict(what, stage, flags)?;
     }
     Ok(())
 }
