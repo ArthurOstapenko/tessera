@@ -266,7 +266,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         pf::pre_len(b.m, b.k),
     );
     let mut drafts = vec![prep_in, dual];
-    crate::push_mxfp8_mm_drafts(tree, &mut drafts, 1, b, &epi, &knobs)?;
+    crate::push_mxfp8_mm_drafts(tree, &mut drafts, b, &epi, &knobs)?;
     Some(drafts)
 }
 

@@ -699,7 +699,7 @@ fn propose_o(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let mut drafts = Vec::with_capacity(2 * ways.len());
     for way in ways.chunks(2) {
         let mut part = way.to_vec();
-        crate::push_mxfp8_mm_drafts(tree, &mut part, 1, b, &epi, &knobs)?;
+        crate::push_mxfp8_mm_drafts(tree, &mut part, b, &epi, &knobs)?;
         for d in &mut part {
             d.choice = way[0].choice;
         }
@@ -724,8 +724,7 @@ pub fn xpre_o_drafts(
     let mut drafts = Vec::new();
     let mkl = [b.m, b.k, pf::pre_len(b.m, b.k)];
     for (choice, mut way) in ways(site.attn_t, mkl)?.into_iter().enumerate() {
-        let x = way.len() - 1;
-        crate::push_mxfp8_mm_drafts(tree, &mut way, x, b, &epi, &knobs)?;
+        crate::push_mxfp8_mm_drafts(tree, &mut way, b, &epi, &knobs)?;
         drafts.extend(way.into_iter().map(|d| d.choice(choice)));
     }
     Some(drafts)

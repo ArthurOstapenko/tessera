@@ -279,7 +279,7 @@ fn propose_attn_out(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let knobs = pf::prefill_knobs(tree, b.m);
     let prep = pf::prep_draft_for(b.x, b.m, b.k, b.x_bf16, knobs.evict, knobs.prep_blk);
     let mut drafts = vec![prep];
-    crate::push_mxfp8_mm_drafts(tree, &mut drafts, 0, b, &epi, &knobs)?;
+    crate::push_mxfp8_mm_drafts(tree, &mut drafts, b, &epi, &knobs)?;
     (drafts[1].kernel.name() == "cuda_mm_mxfp8_ws").then_some(drafts)
 }
 

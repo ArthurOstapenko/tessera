@@ -4,7 +4,7 @@ use tessera_cuda_linear::mxfp8_prefill as pf;
 use tessera_device::{Backend, cuda_rule, f32_only, needs};
 use tessera_graph::{Act, Order, Stage};
 use tessera_linear::io::x_accepts;
-use tessera_linear::{Epi, MatmulBase, MmDims, check_mm_base_with, match_mm_site};
+use tessera_linear::{MatmulBase, MmDims, check_mm_base_with, match_mm_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
@@ -191,25 +191,6 @@ fn propose(tree: &Tree, at: T, big: bool) -> Option<Vec<Draft>> {
     }
     let knobs = pf::prefill_knobs(tree, b.m);
     let min_rows = if big { 256 } else { knobs.min_rows_128 };
-    if b.m < min_rows || (big && b.m.div_ceil(256) * b.n.div_ceil(128) < knobs.min_groups_128) {
-        return None;
-    }
-    let ks = if big {
-        1
-    } else {
-        let base = b.m.div_ceil(128) * b.n.div_ceil(128);
-        pf::pick_split_k(
-            base,
-            knobs.min_groups_128,
-            knobs.target_sk_groups,
-            b.k / 128,
-            4,
-            8,
-            b.m,
-            b.n,
-        )
-    };
-    pf::check_bounds(b.m, b.n, b.k, ks)?;
     let prep = Draft::new(
         CudaSwigluMxfp8Prep {
             m: b.m,
@@ -222,42 +203,12 @@ fn propose(tree: &Tree, at: T, big: bool) -> Option<Vec<Draft>> {
         [Read::Node(site.gate), Read::Node(site.up)],
         pf::pre_len(b.m, b.k),
     );
-    let strip = [min_rows.max(256), (b.k / 512).min(8).max(ks)];
-    let mm_blk = (!big).then_some(knobs.mm_blk).flatten();
-    let mk_mm = |ks, e: Option<&Epi>| pf::CudaMxfp8Mm {
-        big,
-        m: b.m,
-        n: b.n,
-        k: b.k,
-        ks,
-        strip,
-        mode: e.map_or(0, |x| x.mode),
-        y_bf16: e.is_some_and(|x| x.y_bf16),
-        o_bf16: e.is_some_and(|x| x.o_bf16),
-        w_f32: false,
-        inline_x: false,
-        x_bf16: false,
-        evict: None,
+    let w = crate::MmWeight {
+        read: Read::Node(b.w),
+        f32: false,
         form: b.form,
-        min_blocks: mm_blk,
     };
-    if !big && ks > 1 {
-        let mm = Draft::new(
-            mk_mm(ks, None),
-            [Read::Draft(0), Read::Node(b.w)],
-            ks * b.m * b.n,
-        );
-        let red = pf::split_red_draft(true, b.m, b.n, [ks, strip[1]], &epi, 1, knobs.red_blk);
-        return Some(vec![prep, mm, red]);
-    }
-    let reads = [Read::Draft(0), Read::Node(b.w)]
-        .into_iter()
-        .chain(epi.other.map(Read::Node))
-        .chain(epi.bias2.map(Read::Node));
-    Some(vec![
-        prep,
-        Draft::new(mk_mm(1, Some(&epi)), reads, b.m * b.n),
-    ])
+    crate::staged_mm(vec![prep], b, &epi, (big, min_rows), &knobs, w)
 }
 
 fn propose_128(tree: &Tree, at: T) -> Option<Vec<Draft>> {

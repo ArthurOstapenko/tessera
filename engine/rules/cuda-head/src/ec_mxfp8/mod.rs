@@ -451,65 +451,14 @@ fn propose_prefill(tree: &Tree, at: T, big: bool) -> Option<Vec<Draft>> {
         EcTune::at(&tree.knobs, t).prefill_min_rows()
     };
     let knobs = pf::prefill_knobs(tree, b.m);
-    if b.m < min_rows || (big && b.m.div_ceil(256) * b.n.div_ceil(128) < knobs.min_groups_128) {
-        return None;
-    }
-    let ks = if big {
-        1
-    } else {
-        let base = b.m.div_ceil(128) * b.n.div_ceil(128);
-        pf::pick_split_k(
-            base,
-            knobs.min_groups_128,
-            knobs.target_sk_groups,
-            b.k / 128,
-            4,
-            8,
-            b.m,
-            b.n,
-        )
-    };
-    pf::check_bounds(b.m, b.n, b.k, ks)?;
-    let strip = [min_rows.max(256), (b.k / 512).min(8).max(ks)];
     let u = unpack_draft(b.w, b.n, b.k, knobs.evict, b.form)?;
     let prep = pf::prep_draft_for(b.x, b.m, b.k, b.x_bf16, knobs.evict, knobs.prep_blk);
-    let mxfp8 = tessera_lower::form::named("mxfp8")?;
-    let mm_blk = (!big).then_some(knobs.mm_blk).flatten();
-    let mk_mm = |ks, e: Option<&Epi>| pf::CudaMxfp8Mm {
-        big,
-        m: b.m,
-        n: b.n,
-        k: b.k,
-        ks,
-        strip,
-        mode: e.map_or(0, |x| x.mode),
-        y_bf16: e.is_some_and(|x| x.y_bf16),
-        o_bf16: e.is_some_and(|x| x.o_bf16),
-        w_f32: true,
-        inline_x: false,
-        x_bf16: false,
-        evict: None,
-        form: mxfp8,
-        min_blocks: mm_blk,
+    let w = crate::MmWeight {
+        read: Read::Draft(0),
+        f32: true,
+        form: tessera_lower::form::named("mxfp8")?,
     };
-    if !big && ks > 1 {
-        let mm = Draft::new(
-            mk_mm(ks, None),
-            [Read::Draft(1), Read::Draft(0)],
-            ks * b.m * b.n,
-        );
-        let red = pf::split_red_draft(true, b.m, b.n, [ks, strip[1]], &epi, 2, knobs.red_blk);
-        return Some(vec![u, prep, mm, red]);
-    }
-    let reads = [Read::Draft(1), Read::Draft(0)]
-        .into_iter()
-        .chain(epi.other.map(Read::Node))
-        .chain(epi.bias2.map(Read::Node));
-    Some(vec![
-        u,
-        prep,
-        Draft::new(mk_mm(1, Some(&epi)), reads, b.m * b.n),
-    ])
+    crate::staged_mm(vec![u, prep], &b, &epi, (big, min_rows), &knobs, w)
 }
 
 fn propose_prefill_128(tree: &Tree, at: T) -> Option<Vec<Draft>> {
