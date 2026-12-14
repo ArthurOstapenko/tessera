@@ -33,6 +33,12 @@ union alignas(16) near64_smem {
 #ifndef MM_NEAR_SWIZZLE
 #define MM_NEAR_SWIZZLE 8u
 #endif
+// Below sm_100 a cache of the next tap's ids spills.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+#define NEAR_ID_CACHE 0
+#else
+#define NEAR_ID_CACHE 1
+#endif
 
 static __device__ __forceinline__ uint4 near_w_u4(uint4 v) {
 #if defined(W_F16) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
@@ -113,17 +119,17 @@ extern "C" __global__ __launch_bounds__(MM_NEAR_THREADS, MM_NEAR_BLK) void tesse
     u32 b0 = batch0 * body, b1 = batch1 * body, id0_off = p0 * taps, id1_off = p1 * taps;
     const u16* wp0 = w + u64(n0 + tr) * k + (tc << 3u);
     u32 cur_tap = 0u, cur_cs = 0u;
-    u32 cur_id0 = (steps > 0u && (okm & 4u)) ? ids[id0_off] : in_pixels;
-    u32 cur_id1 = (steps > 0u && (okm & 8u)) ? ids[id1_off] : in_pixels;
+    u32 cur_id0 = (NEAR_ID_CACHE && steps > 0u && (okm & 4u)) ? ids[id0_off] : in_pixels;
+    u32 cur_id1 = (NEAR_ID_CACHE && steps > 0u && (okm & 8u)) ? ids[id1_off] : in_pixels;
     auto next_tap = [&](u32& coff, u32& id0, u32& id1) {
         coff = (cur_cs << 5u) + (tc << 3u);
-        id0 = cur_id0;
-        id1 = cur_id1;
+        id0 = NEAR_ID_CACHE ? cur_id0 : ((okm & 4u) ? ids[id0_off + cur_tap] : in_pixels);
+        id1 = NEAR_ID_CACHE ? cur_id1 : ((okm & 8u) ? ids[id1_off + cur_tap] : in_pixels);
         cur_cs++;
         if (cur_cs == c_steps) {
             cur_cs = 0u;
             cur_tap++;
-            if (cur_tap < taps) {
+            if (NEAR_ID_CACHE && cur_tap < taps) {
                 cur_id0 = (okm & 4u) ? ids[id0_off + cur_tap] : in_pixels;
                 cur_id1 = (okm & 8u) ? ids[id1_off + cur_tap] : in_pixels;
             }
