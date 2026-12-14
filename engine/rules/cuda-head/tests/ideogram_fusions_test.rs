@@ -574,16 +574,9 @@ fn packed_fp8_parity() {
 #[test]
 fn cuda_group_norm_parity() {
     let gpu = cuda_run();
+    // 65536 pixels pass the 192 stats-tile cap.
     let cases = [
-        (
-            2048usize,
-            128usize,
-            32usize,
-            true,
-            true,
-            BF16_FORM,
-            DType::Bf16,
-        ),
+        (65536, 128, 32, true, true, BF16_FORM, DType::Bf16),
         (512, 512, 32, false, true, BF16_FORM, DType::Bf16),
         (1000, 256, 32, true, true, BF16_FORM, DType::Bf16),
         (256, 128, 32, true, false, F32_FORM, DType::F32),
@@ -635,12 +628,12 @@ fn cuda_group_norm_parity() {
         }
         let Some(s) = &gpu else { continue };
         let mut rng = Rng(0x6900_4099 ^ (width as u64));
-        let xv: Vec<f32> = rng
-            .vec(pixels * width, 1.5)
-            .into_iter()
-            .map(|v| v + 4.0)
-            .collect();
-        let (wv, bv) = (rng.vec(width, 1.2), rng.vec(width, 0.4));
+        // Distinct mean and spread per group show a wrong map.
+        let group = |i: usize| (i % width / (width / groups)) as f32;
+        let xv = rng.vec(pixels * width, 1.5).into_iter().enumerate();
+        let xv = xv.map(|(i, v)| v * (0.25 + 0.08 * group(i)) + 4.0 + 0.7 * group(i));
+        let [xv, wv, bv] = [xv.collect(), rng.vec(width, 1.2), rng.vec(width, 0.4)]
+            .map(|v| if bf16 { BF16_FORM.roundtrip(&v) } else { v });
         let want = interp_run(
             &mk_graph(DType::F32),
             &[],
@@ -666,7 +659,7 @@ fn cuda_group_norm_parity() {
             .zip(want[0].floats().unwrap())
             .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
         assert!(
-            max_err <= if bf16 { 0.08 } else { 1e-4 },
+            max_err <= if bf16 { 0.02 } else { 1e-4 },
             "gn w={width} max_err={max_err:.6}"
         );
     }
