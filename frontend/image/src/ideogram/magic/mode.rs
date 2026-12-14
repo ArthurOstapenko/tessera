@@ -5,10 +5,13 @@ use super::{
     PRESETS, Preset, RAW_TOKENS, RemoteMagicPrompt, SystemPrompts, chat_text,
 };
 use crate::ideogram::pipeline::IdeogramOptions;
-use serde_json::Value;
+use minijinja::syntax::SyntaxConfig;
+use minijinja::value::Serde;
+use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
 use tessera_bundle::Overrides;
+use tessera_bundle::family::qwen3_vl::CHAT_MIN_PIXELS;
 use tessera_engine::Settings;
 use tessera_engine::form::{Load, named};
 use tessera_engine::progress::Progress;
@@ -19,12 +22,15 @@ use tessera_tokenize::hf::Hf;
 pub(crate) const LORA_SUBFOLDER: &str = "magic_prompt_lora";
 const LORA_MAGIC_PROMPT: &str = "qwen3-vl-lora";
 const SERVER_MODEL_NAME: &str = "magic-prompt-llm";
+const PROCESSOR: &str = "processor_config.json";
 /// Files a LoRA server client reads from the adapter folder.
-const SERVER_FILES: [&str; 2] = ["system_prompts.json", "generation_config.json"];
+const SERVER_FILES: [&str; 3] = ["system_prompts.json", "generation_config.json", PROCESSOR];
 /// Files the local engine reads. The weights come last.
-pub(crate) const LORA_FILES: [&str; 7] = [
+pub(crate) const LORA_FILES: [&str; 9] = [
     "adapter_config.json",
+    "chat_template.jinja",
     "generation_config.json",
+    PROCESSOR,
     "system_prompts.json",
     "tokenizer.json",
     "tokenizer_config.json",
@@ -89,6 +95,11 @@ pub type Given<'a> = dyn Fn(&str) -> Option<&'a str> + 'a;
 pub type Secret<'a> = dyn Fn(&str, &str) -> Option<String> + 'a;
 
 impl MagicMode {
+    /// Whether this mode runs the local engine when it can.
+    pub(crate) fn local(&self) -> bool {
+        matches!(self, Self::Local | Self::Auto)
+    }
+
     /// The mode the `--magic-prompt` flags pick.
     pub fn from_flags<'a>(given: &Given<'a>, secret: &Secret<'_>) -> Result<Self, String> {
         let names: Vec<&str> = PRESETS.iter().map(|p| p.name).collect();
@@ -154,8 +165,101 @@ pub(crate) fn has_adapter(dir: &Path) -> bool {
     LORA_FILES.iter().all(|name| lora.join(name).is_file())
 }
 
+/// Fetches and checks the adapter files that `opts` reads.
+pub(crate) fn ready_adapter(
+    dir: &Path,
+    opts: &IdeogramOptions,
+    settings: &Settings,
+    progress: &Progress,
+) -> Result<(), Error> {
+    let mode = &opts.magic_mode;
+    fetch_adapter(dir, mode, settings, progress)?;
+    let lora = dir.join(LORA_SUBFOLDER);
+    match mode {
+        _ if mode.local() && has_adapter(dir) => {
+            check_processor(&lora)?;
+            check_template(&lora)?;
+            if !opts.magic_grammar {
+                let why = match cfg!(feature = "guided") {
+                    true => "--no-magic-prompt-grammar was given",
+                    false => "this build lacks the `guided` feature",
+                };
+                progress.note(&format!(
+                    "magic prompt captions are not grammar-constrained: {why}"
+                ));
+            }
+            Ok(())
+        }
+        MagicMode::Local => {
+            Err(format!("missing Magic Prompt adapter under {}", dir.display()).into())
+        }
+        MagicMode::Remote { .. } if lora.join(PROCESSOR).is_file() => check_processor(&lora),
+        _ => Ok(()),
+    }
+}
+
+/// The text of `path`. Errors name the file.
+fn read(path: &Path) -> Result<String, Error> {
+    Ok(std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?)
+}
+
+/// Fails unless the processor matches the hard-coded vision steps.
+fn check_processor(lora: &Path) -> Result<(), Error> {
+    let path = lora.join(PROCESSOR);
+    let config: Value =
+        serde_json::from_str(&read(&path)?).map_err(|e| format!("{}: {e}", path.display()))?;
+    // Qwen2-VL reads the `size` edges as pixel counts.
+    let want = [
+        ("/size/shortest_edge", json!(CHAT_MIN_PIXELS)),
+        ("/size/longest_edge", json!(16_777_216)),
+        ("/patch_size", json!(16)),
+        ("/merge_size", json!(2)),
+        ("/temporal_patch_size", json!(2)),
+        ("/image_mean", json!([0.5, 0.5, 0.5])),
+        ("/image_std", json!([0.5, 0.5, 0.5])),
+        ("/resample", json!(3)),
+    ];
+    for (at, want) in want {
+        let got = config["image_processor"].pointer(at);
+        // An absent `resample` means BICUBIC, which is 3.
+        let got = got.or((at == "/resample").then_some(&want));
+        if got != Some(&want) {
+            let (path, key) = (path.display(), at.replace('/', "."));
+            let got = got.map_or("absent".into(), Value::to_string);
+            let why = format!("{path}: image_processor{key} is {got}, tessera uses {want}");
+            return Err(why.into());
+        }
+    }
+    Ok(())
+}
+
+/// Fails unless the chat template renders as `chat_text` writes.
+fn check_template(lora: &Path) -> Result<(), Error> {
+    let path = lora.join("chat_template.jinja");
+    let source = read(&path)?;
+    let mut env = minijinja::Environment::new();
+    // Hugging Face renders chat templates with these settings.
+    let syntax = SyntaxConfig::builder()
+        .trim_blocks(true)
+        .lstrip_blocks(true)
+        .build()?;
+    env.set_syntax(syntax);
+    let image = json!({"type": "image"});
+    let user = json!([image, image, {"type": "text", "text": "U"}]);
+    let messages = json!([{"role": "system", "content": "S"}, {"role": "user", "content": user}]);
+    let context = json!({"messages": messages, "add_generation_prompt": true});
+    let got = (env.render_str(&source, Serde(&context)))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let want = chat_text("S", "U", 2);
+    if got != want {
+        let path = path.display();
+        return Err(format!("{path} renders {got:?}, tessera writes {want:?}").into());
+    }
+    Ok(())
+}
+
 /// Fetches the adapter files `mode` reads into hub snapshot `dir`.
-pub(crate) fn fetch_adapter(
+fn fetch_adapter(
     dir: &Path,
     mode: &MagicMode,
     settings: &Settings,

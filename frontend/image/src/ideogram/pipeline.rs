@@ -2,7 +2,7 @@
 
 use crate::http::Refused;
 use crate::ideogram::intake::{Job, Piece};
-use crate::ideogram::magic::mode::{fetch_adapter, has_adapter, open_engine, plan_local};
+use crate::ideogram::magic::mode::{has_adapter, open_engine, plan_local, ready_adapter};
 use crate::ideogram::magic::{Ask, Fault, MagicEngine, Rewrite, lowest_terms_aspect};
 use crate::ideogram::overlap::pipelined;
 use crate::ideogram::queue::{Queue, Ticket, Work};
@@ -131,7 +131,7 @@ impl Default for IdeogramOptions {
             magic_mode: MagicMode::Auto,
             magic_dtype: "int4_g32".into(),
             magic_head_dtype: "mxfp8".into(),
-            magic_grammar: true,
+            magic_grammar: cfg!(feature = "guided"),
             magic_slots: 1,
             magic_cross_batch: false,
             magic_lookahead: 0,
@@ -178,7 +178,11 @@ impl IdeogramOptions {
                 return Err(format!("unknown {flag} `{form}`").into());
             }
         }
-        check_magic_forms(&self.magic_dtype, &self.magic_head_dtype, flags)
+        check_magic_forms(&self.magic_dtype, &self.magic_head_dtype, flags)?;
+        if self.magic_mode.local() && self.magic_grammar && !cfg!(feature = "guided") {
+            return Err("magic_grammar needs tessera-image built with the `guided` feature".into());
+        }
+        Ok(())
     }
 }
 
@@ -319,10 +323,7 @@ impl Ideogram46 {
     ) -> Result<Self, Error> {
         opts.check()?;
         let max_img = plan_tokens(opts.largest)?;
-        fetch_adapter(&dir, &opts.magic_mode, &settings, progress)?;
-        if opts.magic_mode == MagicMode::Local && !has_adapter(&dir) {
-            return Err(format!("missing Magic Prompt adapter under {}", dir.display()).into());
-        }
+        ready_adapter(&dir, &opts, &settings, progress)?;
         let tokenizer = Arc::new(Hf::open(&dir.join("tokenizer/tokenizer.json"))?);
         let max_cond = MAX_TEXT_TOKENS + MAX_REF_TOKENS;
 
@@ -334,8 +335,7 @@ impl Ideogram46 {
             Some(_) if super::tiled_blocks(&opts.shape, &platform.arch) => Layout::Tiled,
             Some(_) => Layout::Flat,
         };
-        let will_magic =
-            matches!(opts.magic_mode, MagicMode::Local | MagicMode::Auto) && has_adapter(&dir);
+        let will_magic = opts.magic_mode.local() && has_adapter(&dir);
         let dry = tessera_engine::check::active() || tessera_engine::sizer::counting();
         // Keep shared text shards warm until Magic Prompt loads.
         let keep = (will_magic && !dry)

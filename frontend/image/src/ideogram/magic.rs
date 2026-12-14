@@ -2,6 +2,8 @@
 
 pub(super) mod local;
 pub(super) mod mode;
+#[cfg(test)]
+mod mode_test;
 pub(super) mod remote;
 #[cfg(test)]
 mod remote_test;

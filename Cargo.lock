@@ -3080,6 +3080,7 @@ name = "tessera-image"
 version = "0.1.0"
 dependencies = [
  "image",
+ "minijinja",
  "serde",
  "serde_json",
  "tessera-bundle",

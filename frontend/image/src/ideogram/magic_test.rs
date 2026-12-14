@@ -13,11 +13,8 @@ use tessera_tokenize::hf::Hf;
 #[test]
 fn reorders_element_keys() {
     let raw = "```json\n{\"aspect_ratio\":\"1:1\",\"compositional_deconstruction\":{\"background\":\"blue\",\"elements\":[{\"desc\":\"sign\",\"text\":\"ПРИВІТ\",\"bbox\":[0,0,100,100],\"type\":\"text\"}]}}\n```";
-    let got = parse_t2i_caption(raw).unwrap();
-    assert_eq!(
-        got,
-        r#"{"compositional_deconstruction":{"background":"blue","elements":[{"type":"text","text":"ПРИВІТ","desc":"sign"}]}}"#
-    );
+    let want = r#"{"compositional_deconstruction":{"background":"blue","elements":[{"type":"text","text":"ПРИВІТ","desc":"sign"}]}}"#;
+    assert_eq!(parse_t2i_caption(raw).unwrap(), want);
 }
 
 #[test]
@@ -203,8 +200,12 @@ const QWEN3_VL: &str = r#"{"text_config": {"hidden_size": 4096, "num_hidden_laye
   "hidden_size": 1152, "depth": 27, "spatial_merge_size": 2, "intermediate_size": 4304,
   "deepstack_visual_indexes": [8, 16, 24], "out_hidden_size": 4096}}"#;
 
+/// Adapter files that pass startup checks. `resample` stays absent.
+pub(super) const PROCESSOR: &str = r#"{"image_processor": {"size": {"shortest_edge": 65536, "longest_edge": 16777216}, "patch_size": 16, "merge_size": 2, "temporal_patch_size": 2, "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5]}}"#;
+pub(super) const TEMPLATE: &str = r"{% for m in messages %}{{ '<|im_start|>' + m.role + '\n' }}{% if m.content is string %}{{ m.content }}{% else %}{% for c in m.content %}{% if c.type == 'image' %}<|vision_start|><|image_pad|><|vision_end|>{% else %}{{ c.text }}{% endif %}{% endfor %}{% endif %}{{ '<|im_end|>\n' }}{% endfor %}{{ '<|im_start|>assistant\n' }}";
+
 /// A weights folder named `tag` with every adapter file.
-fn adapter_dir(tag: &str, generation: &str) -> tessera_testkit::Scratch {
+pub(super) fn adapter_dir(tag: &str, generation: &str) -> tessera_testkit::Scratch {
     let dir = tessera_testkit::Scratch::new(tag);
     let lora = dir.join(mode::LORA_SUBFOLDER);
     std::fs::create_dir_all(&lora).unwrap();
@@ -218,6 +219,8 @@ fn adapter_dir(tag: &str, generation: &str) -> tessera_testkit::Scratch {
                 "text_to_image_caption":{"text":"a a"},"image_to_image":{"text":"a"}}"#
             }
             "tokenizer.json" => TOKENIZER,
+            "processor_config.json" => PROCESSOR,
+            "chat_template.jinja" => TEMPLATE,
             _ => "",
         };
         std::fs::write(lora.join(name), text).unwrap();

@@ -81,7 +81,7 @@ impl Opener {
             shape: opts.shape.clone(),
             weight_dtype: opts.magic_dtype.clone(),
             head_dtype: opts.magic_head_dtype.clone(),
-            masked: opts.magic_grammar && cfg!(feature = "guided"),
+            masked: opts.magic_grammar,
             overrides: overrides.clone(),
             settings: settings.clone(),
         }

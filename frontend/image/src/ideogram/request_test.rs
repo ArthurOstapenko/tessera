@@ -230,6 +230,11 @@ fn options_checked() {
         let err = opts.check().unwrap_err().to_string();
         assert!(err.contains(want), "{err}");
     }
+    // Builds without `guided` turn the grammar off, unless asked.
+    let mut opts = IdeogramOptions::default();
+    assert!(opts.check().is_ok());
+    opts.magic_grammar = true;
+    assert_eq!(opts.check().is_ok(), cfg!(feature = "guided"));
 }
 
 #[test]
