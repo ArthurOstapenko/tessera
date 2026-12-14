@@ -580,6 +580,14 @@ pub(crate) fn fit_term(
     }
 }
 
+/// Fails when a LoRA factor holds NaN or Inf.
+pub(crate) fn finite_factor(values: impl IntoIterator<Item = f32>) -> Result<(), Failure> {
+    if values.into_iter().any(|v| !v.is_finite()) {
+        return Err("non-finite LoRA factor".into());
+    }
+    Ok(())
+}
+
 /// Loads all `terms` from `files` into mergeable f32 buffers.
 pub(crate) fn load_terms(
     files: &[OverlayFile],

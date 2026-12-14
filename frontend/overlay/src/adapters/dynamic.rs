@@ -1,10 +1,12 @@
 //! LoRA branches with reusable graph shapes.
 
 use crate::merge::SliceOp;
-use crate::{Apply, ExtraWeight, Failure, Mode, OverlaySpec, Plan, Source, plan_stage};
+use crate::{
+    Apply, ExtraWeight, Failure, Mode, OverlaySpec, Plan, Source, finite_factor, plan_stage,
+};
 use tessera_checkpoint::Offer;
 use tessera_engine::form::BF16_FORM;
-use tessera_engine::{Graph, GraphOverlay, Model, Pins, Tensor, Weight, apply_overlays};
+use tessera_engine::{Bf16, Graph, GraphOverlay, Model, Pins, Tensor, Weight, apply_overlays};
 
 /// Factors and their positions in a model's graph.
 pub struct Dynamic {
@@ -149,9 +151,7 @@ impl Dynamic {
             finite(&data)?;
             return Ok(Weight::Packed(BF16_FORM, data));
         }
-        if vals.iter().any(|v| !v.is_finite()) {
-            return Err("non-finite LoRA factor".into());
-        }
+        finite_factor(vals.iter().copied())?;
         Ok(Weight::Floats(Tensor::f32(shape, vals)))
     }
 
@@ -190,13 +190,6 @@ impl Dynamic {
 }
 
 fn finite(data: &[u8]) -> Result<(), Failure> {
-    if data
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .any(|b| u16::from_le_bytes(*b) & 0x7f80 == 0x7f80)
-    {
-        return Err("non-finite BF16 LoRA factor".into());
-    }
-    Ok(())
+    let values = data.as_chunks::<2>().0.iter();
+    finite_factor(values.map(|b| f32::from(Bf16(u16::from_le_bytes(*b)))))
 }

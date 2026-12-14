@@ -4,7 +4,9 @@ use crate::flux2::flux2_targets;
 use crate::ideogram46::ideogram46_targets;
 use crate::merge::{SliceOp, merge_floats, merge_packed};
 use crate::spec::glob_match;
-use crate::{Apply, Failure, OverlayFile, OverlaySpec, Term, fit_term, load_terms};
+use crate::{
+    Apply, EntryKind, Failure, OverlayFile, OverlaySpec, Term, finite_factor, fit_term, load_terms,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tessera_checkpoint::{Error as CpError, Offer, Slice, Stored};
@@ -119,6 +121,19 @@ impl OverlayOffer {
             terms,
             slices,
         })
+    }
+
+    /// Fails on NaN or Inf in any LoRA factor.
+    pub fn check_factors(&self) -> Result<(), Failure> {
+        for file in &self.files {
+            for entry in file.entries() {
+                if let EntryKind::LowRank { a, b, .. } = &entry.kind {
+                    finite_factor(file.floats(a)?)?;
+                    finite_factor(file.floats(b)?)?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 

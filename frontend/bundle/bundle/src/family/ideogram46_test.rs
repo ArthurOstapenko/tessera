@@ -101,9 +101,13 @@ fn plans_lora() {
         let time = "transformer.layers.0.adaln_modulation";
         let mut b = vec![0.; if split { 768 } else { 256 }];
         b[if split { 256 } else { 0 }] = 2.;
-        St::default()
-            .f32(&format!("{stem}.lora_A.weight"), &[1, 256], &[1.; 256])
-            .f32(&format!("{stem}.lora_B.weight"), &[b.len(), 1], &b)
+        let pair = |b: &[f32]| {
+            let mut st = St::default();
+            st.f32(&format!("{stem}.lora_A.weight"), &[1, 256], &[1.; 256]);
+            st.f32(&format!("{stem}.lora_B.weight"), &[b.len(), 1], b);
+            st
+        };
+        pair(&b)
             .zeros(&format!("{time}.lora_A.weight"), "BF16", &[1, 512])
             .zeros(&format!("{time}.lora_B.weight"), "BF16", &[1024, 1])
             .write(&path);
@@ -140,6 +144,17 @@ fn plans_lora() {
                 let (graph, pins) = d.graph(&step.graph).unwrap();
                 assert_eq!(pin_form(&graph, &pins, "layers.0.qkv"), Some(name));
                 assert_eq!(graph.weights.len(), step.graph.weights.len() + 2);
+                // Merged and dynamic LoRA refuse a NaN factor alike.
+                b[1] = f32::NAN;
+                let nan = [OverlaySpec::new(dir.join("nan.safetensors"), 1.)];
+                pair(&b).write(&nan[0].path);
+                let dynamic = plan.dynamic(&nan).unwrap().prepare().unwrap_err();
+                let bf16 = plan.dynamic(&nan).unwrap().bf16().prepare().unwrap_err();
+                assert_eq!(bf16.to_string(), dynamic.to_string());
+                let layout = Layout::Tiled;
+                let merged =
+                    WeightPlan::open(&dir, [1, 1, 2, 1], ["auto", "bf16"], layout, &ov, &nan);
+                assert_eq!(merged.err().unwrap().to_string(), dynamic.to_string());
             }
             let pin = pin_form(&step.graph, &step.pins, "layers.0.qkv");
             assert_eq!(pin, Some(name));

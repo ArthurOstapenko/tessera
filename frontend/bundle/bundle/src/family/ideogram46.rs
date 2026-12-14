@@ -869,7 +869,9 @@ fn build_transformer(
     let with_lora: Box<dyn Offer> = if loras.is_empty() {
         base
     } else {
-        Box::new(OverlayOffer::open(base, loras)?)
+        let merged = OverlayOffer::open(base, loras)?;
+        merged.check_factors()?;
+        Box::new(merged)
     };
     let target = match format.native {
         Some(_) => None,
