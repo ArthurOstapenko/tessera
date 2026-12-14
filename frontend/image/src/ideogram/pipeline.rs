@@ -447,7 +447,13 @@ impl Ideogram46 {
         } else if !offload {
             pipe.text_encoder = Some(pipe.open_text_encoder(progress)?);
             if pipe.rules.magic().is_ok() {
-                pipe.magic.set(pipe.open_magic(progress)?);
+                match pipe.open_magic(progress) {
+                    Ok(engine) => pipe.magic.set(engine),
+                    Err(e) if pipe.opts.magic_mode == MagicMode::Auto => {
+                        progress.note(&format!("magic prompt off: {e}"));
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             if will_magic && pipe.magic.get().is_none() {
                 pipe.rules.disable_magic(MAGIC_FAILED);

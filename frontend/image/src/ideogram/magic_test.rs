@@ -1,4 +1,4 @@
-use super::magic::mode::MagicMode;
+use super::magic::mode::{self, MagicMode};
 use super::magic::schema::CallKind;
 use super::magic::thumb::{thumbnail, thumbnail_size};
 use super::magic::*;
@@ -122,7 +122,7 @@ fn magic_flag_keys() {
 
 #[test]
 fn magic_retries_bad_answers() {
-    let tokenizer = Hf::from_json(TOKENIZER.as_bytes()).unwrap();
+    let tokenizer = tokenizer();
     let ask = Ask {
         seed: Some(7),
         ..Ask::default()
@@ -178,20 +178,60 @@ fn vision_disconnect() {
     assert!(stopped.load(Ordering::Acquire));
 }
 
+fn tokenizer() -> Hf {
+    Hf::from_json(TOKENIZER.as_bytes()).unwrap()
+}
+
+/// A local context of `limit` rows, with empty system prompts.
+fn local_plan(limit: usize) -> LocalContext {
+    LocalContext {
+        tokenizer: tokenizer(),
+        prompts: SystemPrompts::default(),
+        initial: 5120,
+        limit,
+        spare: 0,
+        row_bytes: 8,
+        visual_width: 4 * 4096,
+    }
+}
+
+/// A weights folder named `tag` with every adapter file.
+fn adapter_dir(tag: &str, generation: &str) -> tessera_testkit::Scratch {
+    let dir = tessera_testkit::Scratch::new(tag);
+    let lora = dir.join(mode::LORA_SUBFOLDER);
+    std::fs::create_dir_all(&lora).unwrap();
+    for name in mode::LORA_FILES {
+        let text = match name {
+            "generation_config.json" => generation,
+            "system_prompts.json" => {
+                r#"{"text_to_image_brief":{"text":"a"},
+                "text_to_image_caption":{"text":"a a"},"image_to_image":{"text":"a"}}"#
+            }
+            "tokenizer.json" => TOKENIZER,
+            _ => "",
+        };
+        std::fs::write(lora.join(name), text).unwrap();
+    }
+    dir
+}
+
+/// Auto turns an open failure into "off" only at startup.
+#[test]
+fn auto_reopen_fails() {
+    let dir = adapter_dir("magic-reopen", r#"{"repetition_penalty": 1.05}"#);
+    let opts = super::pipeline::IdeogramOptions::default();
+    let context = Some(Arc::new(local_plan(32768)));
+    let (overrides, settings) = (Default::default(), Default::default());
+    let progress = tessera_engine::progress::Progress::default();
+    let opened = mode::open_engine(&dir, &opts, &overrides, &settings, &progress, context);
+    assert!(matches!(opened, Err(e) if e.to_string().contains("repetition_penalty")));
+}
+
 #[test]
 fn local_context() {
     use super::request::{Rules, model_plan};
     use std::sync::atomic::{AtomicBool, Ordering};
-    let tokenizer = || Hf::from_json(TOKENIZER.as_bytes()).unwrap();
-    let mut plan = LocalContext {
-        tokenizer: tokenizer(),
-        prompts: SystemPrompts::default(),
-        initial: 5120,
-        limit: 32768,
-        spare: 0,
-        row_bytes: 8,
-        visual_width: 4 * 4096,
-    };
+    let mut plan = local_plan(32768);
     let check = |text: &str, n| plan.check(text, "1:1", &vec![(1024, 1024); n]).unwrap();
     let now = plan.initial;
     assert_eq!(plan.capacity(now, check("cat", 0), Some(0)).unwrap(), now);

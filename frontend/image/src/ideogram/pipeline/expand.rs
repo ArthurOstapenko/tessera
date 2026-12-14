@@ -136,9 +136,10 @@ impl Shared {
                             },
                             move |p| {
                                 let queue_time = ready.elapsed();
-                                p.restore_magic().map(|()| queue_time)
+                                p.restore_magic();
+                                queue_time
                             },
-                        )??;
+                        )?;
                         waited += queue_time;
                         ticket.waited(waited)?;
                         let Some(e) = self.engine.get().filter(|e| e.alive()) else {
@@ -256,20 +257,16 @@ fn unavailable(rules: &Rules, plan: &Plan, n: usize) -> Result<Vec<Option<Expans
 }
 
 impl Ideogram46 {
-    fn restore_magic(&mut self) -> Result<(), Error> {
+    /// Reopens a stopped engine. A failure skips one job.
+    fn restore_magic(&mut self) {
         if self.magic.get().is_some_and(|m| m.alive()) || self.rules.magic().is_err() {
-            return Ok(());
+            return;
         }
         self.magic.set(None);
-        let opened = self.open_magic(&Progress::default()).map_err(|e| {
-            Progress::default().note(&format!("Magic Prompt restart failed: {e}"));
-            Refused::new(503, "service_unavailable", MAGIC_FAILED)
-        })?;
-        if opened.is_none() {
-            self.rules.disable_magic(MAGIC_FAILED);
+        match self.open_magic(&Progress::default()) {
+            Ok(opened) => self.magic.set(opened),
+            Err(e) => Progress::default().note(&format!("Magic Prompt restart failed: {e}")),
         }
-        self.magic.set(opened);
-        Ok(())
     }
 
     /// Rewrites a group of prompts, reopening a stopped worker once.
@@ -284,7 +281,7 @@ impl Ideogram46 {
             return fallback();
         }
         for again in [false, true] {
-            self.restore_magic()?;
+            self.restore_magic();
             let Some(engine) = self.magic.get() else {
                 return unavailable(&self.rules, plan, pieces.len());
             };

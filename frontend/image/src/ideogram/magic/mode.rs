@@ -22,7 +22,7 @@ const SERVER_MODEL_NAME: &str = "magic-prompt-llm";
 /// Files a LoRA server client reads from the adapter folder.
 const SERVER_FILES: [&str; 2] = ["system_prompts.json", "generation_config.json"];
 /// Files the local engine reads. The weights come last.
-const LORA_FILES: [&str; 7] = [
+pub(crate) const LORA_FILES: [&str; 7] = [
     "adapter_config.json",
     "generation_config.json",
     "system_prompts.json",
@@ -241,15 +241,8 @@ pub(crate) fn open_engine(
                 settings,
                 progress,
                 context.ok_or("local Magic Prompt needs a context plan")?,
-            );
-            match (local, &opts.magic_mode) {
-                (Ok(local), _) => Ok(Some(MagicEngine::Local(local))),
-                (Err(e), MagicMode::Auto) => {
-                    progress.note(&format!("magic prompt off: {e}"));
-                    Ok(None)
-                }
-                (Err(e), _) => Err(e),
-            }
+            )?;
+            Ok(Some(MagicEngine::Local(local)))
         }
     }
 }
