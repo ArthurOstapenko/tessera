@@ -19,7 +19,7 @@ pub mod strip;
 #[cfg(test)]
 mod strip_test;
 
-pub use abi::{Arg, Launch, Shape, Source, ToArg, define_prefix, prefixed};
+pub use abi::{Arg, Launch, Shape, Source, ToArg, define_prefix, prefixed, with_defines};
 pub use body::{GUESS, small, source};
 pub use extent::Extent;
 pub use kernel::{

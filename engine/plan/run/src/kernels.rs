@@ -4,23 +4,32 @@ use crate::Error;
 use crate::overrides::Overrides;
 use crate::run::{Outcome, Reload};
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use tessera_codegen::Dialect;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::device::{Device, KernelAttrs};
 use tessera_gpukit::launch::THREADS_PER_BLOCK;
-use tessera_lower::{Plan, Shape, Source, Step};
+use tessera_lower::{Plan, Shape, Source, Step, with_defines};
 use tessera_profile::format_attrs;
 
-/// A fixed kernel's text for `backend`, and its entry.
+/// A fixed kernel's text after `defines`, and its entry.
 pub(crate) fn fixed_text(
     source: &Source,
     backend: Backend,
+    defines: &[(&'static str, usize)],
 ) -> Option<(&'static str, &'static str)> {
     let Source::Fixed { text, entry } = *source else {
         return None;
     };
-    Some((text[backend], entry))
+    Some((with_defines(text[backend], defines), entry))
+}
+
+/// Tells define lists apart in fixed kernel keys.
+fn defines_key(defines: &[(&'static str, usize)]) -> u64 {
+    let mut h = DefaultHasher::new();
+    defines.hash(&mut h);
+    h.finish()
 }
 
 /// The largest group among the launches of `step`.
@@ -125,7 +134,8 @@ pub fn log_reload(reload: &Reload, entries: &[(String, usize)], attrs: &[Option<
 pub struct Kernels<T> {
     /// With the id of each build.
     made: HashMap<String, (T, usize)>,
-    known_fixed: HashMap<(Arc<str>, u64), Got<T>>,
+    /// By entry, source hash and `defines_key`.
+    known_fixed: HashMap<(Arc<str>, u64, u64), Got<T>>,
     known_made: HashMap<(Arc<str>, usize, u64), Got<T>>,
     /// Generated texts that `pending` made, by the key of `made`.
     texts: HashMap<String, String>,
@@ -227,17 +237,18 @@ impl<T> Kernels<T> {
 }
 
 impl<T> Kernels<T> {
-    /// Distinct kernels of `steps` that need a build.
+    /// Distinct kernels of `plan` that need a build.
     pub fn pending(
         &mut self,
-        steps: &[Step],
+        plan: &Plan,
         backend: Backend,
         ready: impl Fn(Job<'_>) -> bool,
     ) -> Vec<Pending> {
         let mut seen = HashSet::new();
         let mut seen_made = HashSet::new();
         let mut out = Vec::new();
-        for step in steps {
+        let key = defines_key(&plan.defines);
+        for step in &plan.steps {
             let (entry, hash, is_made) = step.kernel.identity_info();
             if is_made {
                 let grp = group(step);
@@ -268,11 +279,11 @@ impl<T> Kernels<T> {
                     });
                 }
             } else {
-                if self.known_fixed.contains_key(&(entry, hash)) {
+                if self.known_fixed.contains_key(&(entry, hash, key)) {
                     continue;
                 }
                 let source = step.kernel.source();
-                let (text, entry) = fixed_text(&source, backend).unwrap_or_default();
+                let (text, entry) = fixed_text(&source, backend, &plan.defines).unwrap_or_default();
                 let job = Job::Fixed { text, entry };
                 if seen.insert((text.as_ptr() as usize, entry)) && !ready(job) {
                     out.push(Pending::Fixed { text, entry });
@@ -296,10 +307,11 @@ impl<T> Kernels<T> {
 }
 
 impl<T: Clone> Kernels<T> {
-    /// `step`'s kernel, compiled once.
+    /// `step`'s kernel after `defines`, compiled once.
     pub fn get(
         &mut self,
         step: &Step,
+        defines: &[(&'static str, usize)],
         backend: Backend,
         fixed: impl FnOnce(&'static str, &'static str, bool) -> Result<T, Error>,
         made: impl FnOnce(&str, &str) -> Result<T, Error>,
@@ -338,14 +350,14 @@ impl<T: Clone> Kernels<T> {
             self.known_made.insert(mk, found.clone());
             return Ok(found);
         }
-        let fk = (entry, hash);
+        let fk = (entry, hash, defines_key(defines));
         if let Some(found) = self.known_fixed.get(&fk) {
             let mut found = found.clone();
             found.waits = step.kernel.pdl();
             return Ok(found);
         }
         let source = step.kernel.source();
-        let (text, entry_s) = fixed_text(&source, backend).unwrap_or_default();
+        let (text, entry_s) = fixed_text(&source, backend, defines).unwrap_or_default();
         let marked = text.contains("TS_MARK");
         let kernel = fixed(text, entry_s, marked)?;
         let id = self.fresh_id();

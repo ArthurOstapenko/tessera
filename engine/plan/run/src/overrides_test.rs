@@ -3,7 +3,7 @@ use crate::overrides::{LaunchOverride, Overrides, apply_launch, set_flattener};
 use crate::run::Outcome;
 use tessera_engine_settings::ByBackend;
 use tessera_gpukit::backend::Backend;
-use tessera_lower::{Kernel, KernelRef, Launch as Call, Shape, Slot, Source, Step};
+use tessera_lower::{Kernel, KernelRef, Launch as Call, Plan, Shape, Slot, Source, Step};
 
 fn check(files: &mut Overrides<(String, Vec<String>)>) -> Option<Outcome> {
     let compile = |text: &str, flags: &[&str]| match text.contains("bad") {
@@ -190,10 +190,11 @@ fn cache_key_hash() {
         table: None,
         index_table: None,
     };
-    let mut compile = |body| {
+    let mut compile = |body, defines: &[(&'static str, usize)]| {
         cache
             .get(
                 &step(body),
+                defines,
                 Backend::Cuda,
                 |_, _, _| {
                     count += 1;
@@ -204,7 +205,10 @@ fn cache_key_hash() {
             .unwrap()
             .kernel
     };
-    assert_eq!((compile("a"), compile("b"), compile("a")), (1, 2, 1));
+    let plain = (compile("A", &[]), compile("B", &[]), compile("A", &[]));
+    assert_eq!(plain, (1, 2, 1));
+    // A define the text reads builds it anew.
+    assert_eq!(compile("A", &[("A", 0)]), 3);
     let mut made = crate::kernels::Kernels::<usize>::default();
     let mut mb = 0usize;
     let mut mg = |rows| {
@@ -216,6 +220,7 @@ fn cache_key_hash() {
         };
         made.get(
             &st,
+            &[],
             Backend::Cuda,
             |_, _, _| unreachable!(),
             |_, _| {
@@ -231,7 +236,11 @@ fn cache_key_hash() {
         kernel: KernelRef::new(tessera_lower::kernels::Map::plain(vec![])),
         ..step("a")
     };
-    assert!(made.pending(&[st], Backend::Cuda, |_| false).is_empty());
+    let plan = Plan {
+        steps: vec![st],
+        ..Plan::default()
+    };
+    assert!(made.pending(&plan, Backend::Cuda, |_| false).is_empty());
 }
 
 #[cfg(target_os = "linux")]

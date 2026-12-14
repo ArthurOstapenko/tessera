@@ -571,7 +571,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let plan = &self.base.plan;
         let mut pending = Vec::new();
         for (entry, step) in &self.entries {
-            let planned = || overrides::text(&plan.steps[*step], D::BACKEND);
+            let planned = || overrides::text(&plan.steps[*step], D::BACKEND, &plan.defines);
             if let Some(change) = files.scan(entry, self.resident[*step], planned) {
                 pending.push(change);
             }

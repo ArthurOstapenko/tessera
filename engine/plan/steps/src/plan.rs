@@ -364,6 +364,8 @@ pub struct Plan {
     pub outputs: Vec<Output>,
     /// Fixed plan row count, or `None` when runtime-bound.
     pub batch_rows: Option<u64>,
+    /// Defines for each fixed kernel text that reads the name.
+    pub defines: Vec<(&'static str, usize)>,
     /// Exact SSA-live transient spans at layer boundaries.
     #[partial_eq(skip)]
     pub layer_live: Vec<LayerLive>,
@@ -525,6 +527,9 @@ impl Plan {
         for o in &self.outputs {
             hash_slot(&mut h, &o.slot);
             o.shape.hash(&mut h);
+        }
+        if !self.defines.is_empty() {
+            self.defines.hash(&mut h);
         }
         self.steps.len().hash(&mut h);
         for step in &self.steps {

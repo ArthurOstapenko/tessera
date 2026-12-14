@@ -183,7 +183,10 @@ fn rocm_listed_selection() {
                     (&**want, &[st.out(), k, v][..], Some(2), Some(picks))
                 );
                 std::fs::write(ov.path(&want.replace("_v2_", "_")), "// old\n").unwrap();
-                assert!(ov.scan(want, false, || overrides::text(st, ro)).is_none());
+                assert!(
+                    ov.scan(want, false, || overrides::text(st, ro, &p.defines))
+                        .is_none()
+                );
             }
             let _ = std::fs::remove_dir_all(&dir);
         }

@@ -223,3 +223,12 @@ fn plan_rows_scoped() {
         |p| step_entry(p, "view"),
     );
 }
+
+#[test]
+fn epilogue_define_scoped() {
+    let g = graphs::rows(&dims(), 600);
+    let fast = vec![("TESSERA_FAST_EPI", 0)];
+    check_scope(&g, None, "epilogue:fast=0", Vec::new(), fast, |p| {
+        p.defines.clone()
+    });
+}

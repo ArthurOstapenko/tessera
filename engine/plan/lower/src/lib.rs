@@ -45,7 +45,7 @@ pub use tessera_steps::{
     Arg, COMMIT, Collective, Extent, GUESS, Keeping, KeptInfo, Kernel, KernelRef, KeyPart, Launch,
     Loaded, Needs, Output, PEEK, Plan, Resident, RowPlan, Shape, Share, Slot, Source, SourceKey,
     Step, ToArg, WeightShare, define_prefix, kernel_identity, load_key, prefixed, small, source,
-    source_key,
+    source_key, with_defines,
 };
 pub(crate) use tessera_steps::{Crossing, Ring};
 pub use tessera_work::{Load, Ops};
@@ -124,6 +124,13 @@ fn pack(
         assign::assign_side(picked, &schedule(picked), side)
     };
     plan.batch_rows = batch_rows;
+    let t = module::Target {
+        rows: batch_rows.unwrap_or(0),
+        chip: &device.platform.arch,
+    };
+    if let Some(fast) = EpilogueTune::at(&device.knobs, t).fast() {
+        plan.defines.push((FAST_EPI, fast));
+    }
     plan
 }
 
@@ -131,6 +138,15 @@ knob_table! {
     kernel "l2_strip" as L2StripTune;
     budget_mib, knob 0..=256, unset;
 }
+
+knob_table! {
+    kernel "epilogue" as EpilogueTune;
+    // 0: CUDA epilogues use libm sigmoid and tanh.
+    fast, knob 0..=1, unset;
+}
+
+/// The define that `epilogue:fast` sets in kernel texts.
+const FAST_EPI: &str = "TESSERA_FAST_EPI";
 
 /// The same, with `upto` dimensions read at launch.
 pub fn lower_upto(
