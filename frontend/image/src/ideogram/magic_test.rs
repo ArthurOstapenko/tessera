@@ -196,11 +196,20 @@ fn local_plan(limit: usize) -> LocalContext {
     }
 }
 
+/// Qwen3-VL 8B sizes, as the Ideogram 4.6 text encoder.
+const QWEN3_VL: &str = r#"{"text_config": {"hidden_size": 4096, "num_hidden_layers": 36,
+  "vocab_size": 151936, "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128,
+  "intermediate_size": 12288, "max_position_embeddings": 262144}, "vision_config": {
+  "hidden_size": 1152, "depth": 27, "spatial_merge_size": 2, "intermediate_size": 4304,
+  "deepstack_visual_indexes": [8, 16, 24], "out_hidden_size": 4096}}"#;
+
 /// A weights folder named `tag` with every adapter file.
 fn adapter_dir(tag: &str, generation: &str) -> tessera_testkit::Scratch {
     let dir = tessera_testkit::Scratch::new(tag);
     let lora = dir.join(mode::LORA_SUBFOLDER);
     std::fs::create_dir_all(&lora).unwrap();
+    std::fs::create_dir_all(dir.join("text_encoder")).unwrap();
+    std::fs::write(dir.join("text_encoder/config.json"), QWEN3_VL).unwrap();
     for name in mode::LORA_FILES {
         let text = match name {
             "generation_config.json" => generation,
@@ -216,15 +225,24 @@ fn adapter_dir(tag: &str, generation: &str) -> tessera_testkit::Scratch {
     dir
 }
 
-/// Auto turns an open failure into "off" only at startup.
+/// An RTX 5090: CUDA reports 31.36 GiB.
 #[test]
-fn auto_reopen_fails() {
-    let dir = adapter_dir("magic-reopen", r#"{"repetition_penalty": 1.05}"#);
+fn discrete_magic_room() {
+    let dir = adapter_dir("magic-room", r#"{"repetition_penalty": 1.05}"#);
+    // MXFP8 DiT, BF16 text encoder, VAE.
+    let stages = [9_930_000_000, 15_140_000_000, 170_000_000];
     let opts = super::pipeline::IdeogramOptions::default();
-    let context = Some(Arc::new(local_plan(32768)));
-    let (overrides, settings) = (Default::default(), Default::default());
-    let progress = tessera_engine::progress::Progress::default();
-    let opened = mode::open_engine(&dir, &opts, &overrides, &settings, &progress, context);
+    let over = Default::default();
+    let plan = |m: u64, h| mode::planned_bytes(&dir, (m, false, &stages, h), &opts, &over);
+    assert!(plan(33_670_000_000, 3_367_000_000).is_err());
+    let (memory, headroom) = (48_000_000_000, 9_000_000_000);
+    let room = plan(memory, headroom).unwrap().1;
+    // Too few rows for the caption call.
+    let rows = (room.limit - 5000) as u64 * room.row_bytes;
+    assert!(plan(memory - rows, headroom).is_err());
+    // Auto turns an open failure into "off" only at startup.
+    let (settings, progress) = (Default::default(), Default::default());
+    let opened = mode::open_engine(&dir, &opts, &over, &settings, &progress, Some(room.into()));
     assert!(matches!(opened, Err(e) if e.to_string().contains("repetition_penalty")));
 }
 

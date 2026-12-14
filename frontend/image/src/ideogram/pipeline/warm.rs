@@ -2,9 +2,11 @@
 
 use super::{Denoise, Ideogram46};
 use crate::ideogram::magic::MagicEngine;
+use crate::ideogram::magic::mode::plan_local;
 use crate::ideogram::request::caption_ids;
 use crate::ideogram::schedule::{LogitNormalSchedule, PIXELS_PER_OUTPUT_TOKEN};
 use crate::ideogram::step::{StepConds, compute_adaln_mods, pack_step_meta, run_step};
+use std::sync::Arc;
 use tessera_engine::ideogram46::IN_CHANNELS;
 use tessera_engine::progress::Progress;
 use tessera_engine::{Engine, Graph, Input, Model, Tensor};
@@ -103,6 +105,20 @@ impl Ideogram46 {
         keep(self.plan_vae(true)?);
         keep(self.plan_vae(false)?);
         Ok(probes)
+    }
+
+    /// Plans local Magic Prompt beside the stages and their scratch.
+    pub(super) fn plan_beside(&mut self, memory: u64, progress: &Progress) -> Result<(), Error> {
+        let sizing = tessera_engine::sizer::sizing();
+        drop(self.plan_stages(&Progress::default())?);
+        let headroom = sizing.sized().scratch + memory / super::VAE_MARGIN;
+        let budget = (memory, false, &self.weights.stages[..], headroom);
+        let (dir, opts, overrides) = (&self.dir, &self.opts, &self.overrides);
+        match plan_local(dir, budget, opts, overrides, progress)? {
+            Some((_, context)) => self.rules.local = Some(Arc::new(context)),
+            None => self.rules.disable_magic(super::MAGIC_FAILED),
+        }
+        Ok(())
     }
 
     fn plan_vae(&self, encode: bool) -> Result<Model, Error> {

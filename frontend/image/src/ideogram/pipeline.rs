@@ -2,7 +2,7 @@
 
 use crate::http::Refused;
 use crate::ideogram::intake::{Job, Piece};
-use crate::ideogram::magic::mode::{fetch_adapter, has_adapter, open_engine, planned_bytes};
+use crate::ideogram::magic::mode::{fetch_adapter, has_adapter, open_engine, plan_local};
 use crate::ideogram::magic::{Ask, Fault, MagicEngine, Rewrite, lowest_terms_aspect};
 use crate::ideogram::overlap::pipelined;
 use crate::ideogram::queue::{Queue, Ticket, Work};
@@ -363,22 +363,12 @@ impl Ideogram46 {
         let mut magic = 0;
         let mut local = None;
         let mut magic_planned = true;
-        if matches!(opts.magic_mode, MagicMode::Local | MagicMode::Auto) && has_adapter(&dir) {
-            match planned_bytes(
-                &dir,
-                (platform.memory, platform.integrated, &stages),
-                &opts,
-                &overrides.under("text_encoder"),
-            ) {
-                Ok((bytes, context)) => {
-                    magic = bytes;
-                    local = Some(Arc::new(context));
-                }
-                Err(e) if opts.magic_mode == MagicMode::Auto => {
-                    progress.note(&format!("magic prompt off: {e}"));
-                    magic_planned = false;
-                }
-                Err(e) => return Err(e),
+        // Discrete cards plan Magic Prompt once the stages are sized.
+        if will_magic && platform.integrated {
+            let budget = (platform.memory, true, &stages[..], 0);
+            match plan_local(&dir, budget, &opts, &overrides, progress)? {
+                Some((bytes, context)) => (magic, local) = (bytes, Some(Arc::new(context))),
+                None => magic_planned = false,
             }
         }
         let bytes = stages.iter().sum::<u64>().saturating_add(magic);
@@ -453,6 +443,9 @@ impl Ideogram46 {
             hook,
             client: None,
         };
+        if will_magic && !platform.integrated {
+            pipe.plan_beside(platform.memory, progress)?;
+        }
         if dry {
             pipe.probes = Some(pipe.plan_stages(progress)?);
         } else if !offload {

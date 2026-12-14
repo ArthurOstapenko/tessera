@@ -247,10 +247,28 @@ pub(crate) fn open_engine(
     }
 }
 
+/// The local plan, or `None` once Auto turns it off.
+pub(crate) fn plan_local(
+    dir: &Path,
+    budget: (u64, bool, &[u64], u64),
+    opts: &IdeogramOptions,
+    overrides: &Overrides,
+    progress: &Progress,
+) -> Result<Option<(u64, LocalContext)>, Error> {
+    match planned_bytes(dir, budget, opts, &overrides.under("text_encoder")) {
+        Ok(plan) => Ok(Some(plan)),
+        Err(e) if opts.magic_mode == MagicMode::Auto => {
+            progress.note(&format!("magic prompt off: {e}"));
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Initial local allocation and bounds for lazy KV growth.
 pub(crate) fn planned_bytes(
     dir: &Path,
-    (memory, integrated, stages): (u64, bool, &[u64]),
+    (memory, integrated, stages, headroom): (u64, bool, &[u64], u64),
     opts: &IdeogramOptions,
     overrides: &Overrides,
 ) -> Result<(u64, LocalContext), Error> {
@@ -304,7 +322,10 @@ pub(crate) fn planned_bytes(
         .min(max);
     let initial_bytes = fixed.saturating_add(row_bytes.saturating_mul(base as u64));
     // Match the pipeline's resident and offload decisions.
-    let budget = if integrated { memory / 2 } else { memory };
+    let budget = match integrated {
+        true => memory / 2,
+        false => memory.saturating_sub(headroom),
+    };
     let all = stages.iter().sum::<u64>();
     let largest = stages.iter().max().copied().unwrap_or(0);
     let resident = match integrated && all.saturating_add(initial_bytes) > budget {
