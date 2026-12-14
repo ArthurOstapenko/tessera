@@ -120,9 +120,6 @@ fn open_ideogram(load: &Load, settings: Settings) -> Result<(), String> {
     if !opts.mu.is_finite() || !opts.alpha.is_finite() || !opts.std.is_finite() || opts.std <= 0.0 {
         return Err("--mu and --alpha must be finite and --std finite and > 0".into());
     }
-    if !opts.guidance.is_finite() || opts.guidance < 0.0 {
-        return Err("--guidance must be finite and >= 0".into());
-    }
     if let Some(dt) = load.given("--transformer-dtype") {
         opts.transformer_dtype = dt.to_string();
     }

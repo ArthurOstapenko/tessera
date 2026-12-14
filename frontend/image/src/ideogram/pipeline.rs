@@ -6,7 +6,7 @@ use crate::ideogram::magic::mode::{fetch_adapter, has_adapter, open_engine, plan
 use crate::ideogram::magic::{Ask, Expansion, Fault, MagicEngine, lowest_terms_aspect};
 use crate::ideogram::overlap::pipelined;
 use crate::ideogram::queue::{Queue, Ticket, Work};
-use crate::ideogram::request::{Plan, Rules, caption_ids, check, drawable};
+use crate::ideogram::request::{MOST_GUIDANCE, Plan, Rules, caption_ids, check, drawable};
 use crate::ideogram::safety::HiveKeys;
 use crate::ideogram::schedule::{
     AE_SCALE_FACTOR, LogitNormalSchedule, MAX_REF_TOKENS, MAX_TEXT_TOKENS, PIXELS_PER_OUTPUT_TOKEN,
@@ -150,6 +150,17 @@ impl Default for IdeogramOptions {
     }
 }
 
+impl IdeogramOptions {
+    /// Refuses settings that no host or request can use.
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        if !(0.0..=MOST_GUIDANCE).contains(&self.guidance) {
+            let got = self.guidance;
+            return Err(format!("--guidance must be 0 to {MOST_GUIDANCE}, got {got}").into());
+        }
+        Ok(())
+    }
+}
+
 /// Complete Ideogram 4.6 dev inference pipeline.
 pub struct Ideogram46 {
     dir: PathBuf,
@@ -283,6 +294,7 @@ impl Ideogram46 {
         opts: IdeogramOptions,
         progress: &Progress,
     ) -> Result<Self, Error> {
+        opts.check()?;
         if opts.magic_cross_batch && opts.magic_slots < 2 {
             return Err("--magic-prompt-cross-batch needs at least two local slots".into());
         }

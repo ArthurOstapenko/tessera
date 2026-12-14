@@ -59,7 +59,7 @@ fn photos(count: usize) -> Vec<Vec<u8>> {
 /// Each case gets a 400 whose message says why.
 #[test]
 fn refuses_before_queueing() {
-    let cases: [(&str, Change); 9] = [
+    let cases: [(&str, Change); 10] = [
         ("make 20 images", |r| {
             (r.n, r.batch) = (10, vec![("b".into(), vec![])])
         }),
@@ -72,6 +72,7 @@ fn refuses_before_queueing() {
             r.prompt = "word ".repeat(2100)
         }),
         ("magic prompt is off", |r| r.magic_prompt = Some(true)),
+        ("`guidance` must be 0 to 20", |r| r.guidance = Some(1e30)),
         ("20000x20000, above", |r| {
             r.references = vec![png_claiming(20_000, 20_000)]
         }),
@@ -217,9 +218,15 @@ fn sampler_boundaries() {
         req.times = Some(times);
         assert!(check(&req, &rules()).is_err());
     }
-    req.times = Some(vec![0., 0.3, 1.]);
+    (req.times, req.guidance) = (Some(vec![0., 0.3, 1.]), Some(20.));
     let p = check(&req, &rules()).unwrap();
-    assert_eq!((p.steps, p.sched.at(1, p.steps)), (2, 0.3));
+    assert_eq!((p.steps, p.sched.at(1, p.steps), p.guidance), (2, 0.3, 20.));
+    let huge = IdeogramOptions {
+        guidance: 1e30,
+        ..IdeogramOptions::default()
+    };
+    let err = huge.check().unwrap_err().to_string();
+    assert!(err.starts_with("--guidance must be 0 to 20"), "{err}");
 }
 
 #[test]

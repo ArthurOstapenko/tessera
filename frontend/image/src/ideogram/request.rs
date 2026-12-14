@@ -27,6 +27,8 @@ pub(crate) const MOST_REFERENCES: usize = 16;
 pub(crate) const MOST_PROMPT_CHARS: usize = 32_000;
 /// Sampling steps one request may ask for.
 pub(crate) const MOST_STEPS: usize = 100;
+/// Public API caps span `5..=35`. LoRA guides use 3.
+pub(crate) const MOST_GUIDANCE: f32 = 20.0;
 
 /// Server settings for request checks, fixed when the pipeline opens.
 #[derive(Clone)]
@@ -337,9 +339,9 @@ fn sampler(req: &ImageRequest, o: &IdeogramOptions, size: (usize, usize)) -> Res
         sched.times = Some(times.into());
     }
     let guidance = req.guidance.unwrap_or(o.guidance);
-    if !guidance.is_finite() || guidance < 0.0 {
+    if !(0.0..=MOST_GUIDANCE).contains(&guidance) {
         return Err(invalid(format!(
-            "guidance must be finite and >= 0, got {guidance}"
+            "`guidance` must be 0 to {MOST_GUIDANCE}, got {guidance}"
         )));
     }
     Ok(Plan {
