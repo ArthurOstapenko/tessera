@@ -400,11 +400,11 @@ extern "C" __global__ __launch_bounds__(GN_THREADS) void cuda_group_norm_coef_k(
     }
 }
 
-// Streams BF16 rows through per-channel scale, shift and SiLU.
+// Streams BF16 rows: scale, shift, SiLU. `out` may alias `x`.
 extern "C" __global__ __launch_bounds__(GN_THREADS) void cuda_group_norm_scale_k(
-    const uint4* __restrict__ x,
+    const uint4* x,
     const float* __restrict__ coef,
-    uint4* __restrict__ out,
+    uint4* out,
     u32 pixels,
     u32 width,
     u32 flags) {
