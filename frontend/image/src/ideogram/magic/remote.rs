@@ -17,6 +17,8 @@ use tessera_tasks::api::Upstream;
 
 const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
 const HOSTED_TIMEOUT: Duration = Duration::from_secs(120);
+/// `Qwen3VlLoraServerMagicPrompt` waits this long for each answer.
+const SERVER_TIMEOUT: Duration = Duration::from_secs(600);
 const HOSTED_MAX_TOKENS: usize = 16384;
 const TEXT_TO_IMAGE_V1: &str = include_str!("system_prompts/text_to_image_v1.txt");
 const IMAGE_TO_IMAGE_V1: &str = include_str!("system_prompts/image_to_image_v1.txt");
@@ -168,7 +170,7 @@ impl RemoteMagicPrompt {
         let url = format!("{}/chat/completions", self.base_url);
         let who = "magic-prompt server";
         let key = self.api_key.as_deref();
-        let (choice, tokens) = first_choice(&url, key, limit.remaining()?, &body, who)?;
+        let (choice, tokens) = first_choice(&url, key, SERVER_TIMEOUT, &body, who)?;
         let text = match choice.get("finish_reason").and_then(Value::as_str) {
             Some("length") => Err(Fault::Long(format!("the answer passed {most} tokens"))),
             _ => Ok(message_text(&choice, who)?),

@@ -1,6 +1,7 @@
 //! Local caption calls sharing one decode batch.
 
 use super::*;
+use std::time::Instant;
 
 struct Answer {
     events: mpsc::Receiver<Event>,
@@ -17,15 +18,12 @@ impl Answer {
     fn submit(batch: &mut Batch<'_>, (mut call, request): (LocalCall, Request)) -> Self {
         let (tx, events) = mpsc::channel();
         let peer = call.peer.clone();
-        let deadline = call.limit.deadline;
         let rows = request.tokens.len();
         call.images.clear();
         batch.submit(
             request,
             Box::new(move |e| {
-                Instant::now() < deadline
-                    && !peer.as_ref().is_some_and(tessera_http::Peer::left)
-                    && tx.send(e).is_ok()
+                !peer.as_ref().is_some_and(tessera_http::Peer::left) && tx.send(e).is_ok()
             }),
         );
         Self {

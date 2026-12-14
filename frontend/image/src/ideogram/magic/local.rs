@@ -3,14 +3,12 @@
 use super::schema::{CallKind, GuideCache};
 use super::{
     Accept, Allowance, Ask, Completion, Expansion, Fault, GenDefaults, IMAGE_TOKENS, LocalContext,
-    PROMPT_TIMEOUT, REFERENCE_MAX_SIDE_PX, Unavailable, control_token, encode_jpeg,
-    expand_as_trained,
+    REFERENCE_MAX_SIDE_PX, Unavailable, control_token, encode_jpeg, expand_as_trained,
 };
 use crate::ideogram::pipeline::IdeogramOptions;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Instant;
 
 mod decode;
 use tessera_bundle::family::qwen3_vl::{load_magic_vision, magic_vlm};
@@ -40,9 +38,7 @@ struct LocalCall {
 
 impl LocalCall {
     fn wanted(&self) -> Result<(), Error> {
-        crate::ideogram::wanted(self.peer.as_ref())?;
-        self.limit.remaining()?;
-        Ok(())
+        crate::ideogram::wanted(self.peer.as_ref())
     }
 }
 
@@ -455,13 +451,8 @@ impl LocalMagicPrompt {
             .ok_or_else(stopped)?
             .send(call)
             .map_err(|_| stopped())?;
-        match rx.recv_timeout(limit.remaining()?) {
-            Ok(got) => got,
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(stopped().into()),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                Err("magic prompt time budget exhausted".into())
-            }
-        }
+        // The call ends with its tokens, client or worker.
+        rx.recv().unwrap_or_else(|_| Err(stopped().into()))
     }
 
     /// Runs two-token brief and edit calls, to warm both.
@@ -481,10 +472,7 @@ impl LocalMagicPrompt {
             ),
             (CallKind::Edit, &prompts.image_to_image, edit),
         ] {
-            let limit = Allowance {
-                tokens: 2,
-                deadline: Instant::now() + PROMPT_TIMEOUT,
-            };
+            let limit = Allowance { tokens: 2 };
             self.generate(kind, [system, "a cat"], &ask, (Some(0), limit))?;
         }
         Ok(())

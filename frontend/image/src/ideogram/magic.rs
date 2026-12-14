@@ -17,7 +17,6 @@ pub use remote::{PRESETS, Preset};
 use schema::CallKind;
 use serde_json::{Map, Value};
 use std::path::Path;
-use std::time::{Duration, Instant};
 use tessera_bundle::family::qwen3_vl::CHAT_MIN_PIXELS;
 use tessera_engine::codec::{RgbImage, decode_image, smart_resize};
 use tessera_engine::progress::Progress;
@@ -39,7 +38,6 @@ const BRIEF_TOKENS: usize = 4096;
 const RAW_TOKENS: usize = 4096;
 /// Cumulative answer tokens, including rejected attempts.
 const PROMPT_BUDGET: usize = 12_288;
-const PROMPT_TIMEOUT: Duration = Duration::from_secs(600);
 const RETRIES: u64 = 2;
 
 const INSTR_KEY_ORDER: &[&str] = &[
@@ -575,20 +573,10 @@ impl From<Error> for Fault {
 /// Why the pipeline cannot draw a caption, if so.
 pub type Accept<'a> = dyn Fn(&str) -> Result<(), Fault> + 'a;
 
+/// The most tokens one call may write.
 #[derive(Clone, Copy)]
 pub(crate) struct Allowance {
     pub(super) tokens: usize,
-    deadline: Instant,
-}
-
-impl Allowance {
-    fn remaining(self) -> Result<Duration, Error> {
-        let left = self.deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err("magic prompt time budget exhausted".into());
-        }
-        Ok(left)
-    }
 }
 
 /// Rejected answers still count towards the budget.
@@ -627,7 +615,6 @@ pub(crate) fn accepted(parsed: Result<String, Error>, accept: &Accept) -> Result
 struct Budgeted<'a> {
     call: &'a Call<'a>,
     left: usize,
-    deadline: Instant,
 }
 
 impl Budgeted<'_> {
@@ -642,9 +629,7 @@ impl Budgeted<'_> {
         };
         let limit = Allowance {
             tokens: self.left.min(cap),
-            deadline: self.deadline,
         };
-        limit.remaining()?;
         let got = (self.call)(kind, text, seed, limit)?;
         if got.used > limit.tokens {
             return Err(Fault::Service(
@@ -671,7 +656,6 @@ pub(crate) fn expand_as_trained(
     let mut calls = Budgeted {
         call,
         left: PROMPT_BUDGET,
-        deadline: Instant::now() + PROMPT_TIMEOUT,
     };
     // A caption too long to draw needs a new brief.
     let mut brief: Option<String> = None;
