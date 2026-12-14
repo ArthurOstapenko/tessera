@@ -266,7 +266,9 @@ impl Ideogram46 {
                 continue;
             }
             for (index, image) in self
-                .paint(&d, (input, n), ticket, |rgb| job.finish.finish(piece, rgb))?
+                .paint(&d, (input, n), ticket, |rgb| {
+                    job.finish.finish(k, piece, rgb)
+                })?
                 .into_iter()
                 .enumerate()
             {

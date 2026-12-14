@@ -85,7 +85,7 @@ fn strict_alpha() {
         height: 256,
         pixels: vec![0; 256 * 256 * 3],
     };
-    let out = job.finish.finish(&job.pieces[0], edited).unwrap();
+    let out = job.finish.finish(0, &job.pieces[0], edited).unwrap();
     assert_eq!(
         &out.rgba[..16],
         &[

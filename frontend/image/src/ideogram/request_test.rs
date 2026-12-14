@@ -1,5 +1,6 @@
 use super::intake::{Finish, Job, Piece};
 use super::pipeline::IdeogramOptions;
+use super::pipeline::MagicMode::Off;
 use super::request::{Rules, caption_ids, check, model_plan};
 use super::safety::HiveKeys;
 use std::sync::Arc;
@@ -88,14 +89,17 @@ fn refuses_before_queueing() {
     assert_eq!(long.units, 2. * check(&fine, &rules()).unwrap().units);
     // A header without pixels fails before the queue.
     fine.references = photos(1);
-    let job = Job::prepare(
-        &fine,
-        check(&fine, &rules()).unwrap(),
-        &HiveKeys::default(),
-        &super::pipeline::MagicMode::Off,
-    );
-    let err = job.err().unwrap();
+    let prepared = |req: &ImageRequest| {
+        let plan = check(req, &rules()).unwrap();
+        let job = Job::prepare(req, plan, &Default::default(), &Off);
+        job.err().unwrap()
+    };
+    let err = prepared(&fine);
     assert!(error_status(&err) == 400 && err.to_string().starts_with("reference image 0"));
+    fine.size = Some((512, 512));
+    (fine.references, fine.batch) = (Vec::new(), vec![("b".into(), photos(1))]);
+    let err = prepared(&fine).to_string();
+    assert!(err.starts_with("prompt[1] reference image 0"), "{err}");
 }
 
 #[test]
@@ -123,7 +127,7 @@ fn big_photo_edits() {
     let mut raw = (**small).clone();
     raw.pixels.fill(101);
     let finish = Finish::new(&cat(), &plan, &HiveKeys::default()).unwrap();
-    let got = finish.finish(&piece, raw).unwrap();
+    let got = finish.finish(0, &piece, raw).unwrap();
     let pixels = got.rgba.as_chunks::<4>().0;
     assert!(pixels.iter().all(|p| *p == [100, 100, 100, 255]));
     let sizes = (plan.size, plan.exact_out, plan.restores);

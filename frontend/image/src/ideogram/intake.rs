@@ -1,7 +1,7 @@
 //! Request images, decoded and screened before the queue.
 
 use crate::ideogram::magic::{MagicImages, mode::MagicMode};
-use crate::ideogram::request::{Plan, prompts};
+use crate::ideogram::request::{Plan, in_prompt, named, prompts};
 use crate::ideogram::safety::{HiveKeys, screen_image, screen_text};
 use crate::ideogram::step::{decode_gray_mask, decode_source, rgb_image_to_rgba};
 use crate::snapback::{GrayMask, SnapbackParams, diff_snapback, small_snapback};
@@ -104,14 +104,18 @@ impl Job {
     ) -> Result<Job, Error> {
         let peer = tessera_http::Peer::current();
         let all = prompts(req);
-        for (prompt, _) in &all {
+        for (k, &(prompt, _)) in all.iter().enumerate() {
             super::wanted(peer.as_ref())?;
-            screen_text(hive, ("prompt", "input"), prompt)?;
+            let what = match all.len() {
+                1 => "prompt".into(),
+                count => named(k, count),
+            };
+            screen_text(hive, (&what, "input"), prompt)?;
         }
         if plan.negative_ids.is_some()
             && let Some(prompt) = &req.negative_prompt
         {
-            screen_text(hive, ("prompt", "input"), prompt)?;
+            screen_text(hive, ("negative_prompt", "input"), prompt)?;
         }
         super::wanted(peer.as_ref())?;
         let finish = Finish::new(req, &plan, hive)?;
@@ -122,7 +126,7 @@ impl Job {
             let mut piece = Piece::new(prompt);
             piece.skip.clone_from(&plan.skips[k]);
             for (i, bytes) in raw.iter().enumerate() {
-                let what = format!("reference image {i}");
+                let what = in_prompt(k, all.len(), &format!("reference image {i}"));
                 // One whole decode at a time bounds request memory.
                 let lock = DECODING.lock().unwrap_or_else(PoisonError::into_inner);
                 super::wanted(peer.as_ref())?;
@@ -187,6 +191,7 @@ pub(crate) struct Finish {
     change_probe: Option<RgbImage>,
     hive: HiveKeys,
     peer: Option<tessera_http::Peer>,
+    prompts: usize,
 }
 
 impl Finish {
@@ -228,11 +233,12 @@ impl Finish {
             change_probe,
             hive: hive.clone(),
             peer: tessera_http::Peer::current(),
+            prompts: req.batch.len() + 1,
         })
     }
 
-    /// Resizes, restores and screens one decoded image of `piece`.
-    pub(crate) fn finish(&self, piece: &Piece, rgb: RgbImage) -> Result<Image, Error> {
+    /// Resizes, restores and screens one decoded image of piece `k`.
+    pub(crate) fn finish(&self, k: usize, piece: &Piece, rgb: RgbImage) -> Result<Image, Error> {
         super::wanted(self.peer.as_ref())?;
         let (small, mut rgb) = match self.exact_out {
             Some(out) => {
@@ -265,7 +271,8 @@ impl Finish {
             (None, _, _) => rgb,
         };
         super::wanted(self.peer.as_ref())?;
-        screen_image(&self.hive, ("output image", "output"), &rgb)?;
+        let what = in_prompt(k, self.prompts, "output image");
+        screen_image(&self.hive, (&what, "output"), &rgb)?;
         let mut image = rgb_image_to_rgba(&rgb);
         if let (Some(alpha), Some(mask)) = (&piece.alpha, mask) {
             let pixels = image.rgba.as_chunks_mut::<4>().0;

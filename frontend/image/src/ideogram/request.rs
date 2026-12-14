@@ -218,6 +218,14 @@ pub(crate) fn named(k: usize, count: usize) -> String {
     }
 }
 
+/// How messages name `what` of prompt `k` of `count`.
+pub(crate) fn in_prompt(k: usize, count: usize, what: &str) -> String {
+    match count {
+        1 => what.into(),
+        _ => format!("{} {what}", named(k, count)),
+    }
+}
+
 /// `ids`, unless longer than the model reads.
 fn within(ids: Vec<u32>, at: &str, magic: bool) -> Result<Vec<u32>, Error> {
     if ids.len() <= MAX_TEXT_TOKENS {
@@ -422,15 +430,15 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
     let mut firsts = Vec::with_capacity(all.len());
     let mut memory = Memory::default();
     let mut ref_sizes = Vec::with_capacity(all.len());
-    for &(_, refs) in &all {
+    for (k, &(_, refs)) in all.iter().enumerate() {
+        let at = |what: String| invalid(in_prompt(k, all.len(), &what));
         let mut sizes = Vec::with_capacity(refs.len());
         for (i, bytes) in refs.iter().enumerate() {
-            let size =
-                image_size(bytes).map_err(|e| invalid(format!("reference image {i}: {e}")))?;
+            let size = image_size(bytes).map_err(|e| at(format!("reference image {i}: {e}")))?;
             memory.decode = memory.decode.max(decode_bytes(size));
             sizes.push(size);
         }
-        check_references(&sizes).map_err(|e| invalid(e.to_string()))?;
+        check_references(&sizes).map_err(|e| at(e.to_string()))?;
         firsts.push(sizes.first().copied());
         ref_sizes.push(sizes);
     }
