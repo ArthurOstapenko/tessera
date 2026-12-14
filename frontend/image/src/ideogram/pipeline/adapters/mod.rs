@@ -421,58 +421,9 @@ impl Ideogram46 {
         let factors = slot.dynamic.as_ref();
         let time = factors.is_some_and(|d| d.time.is_some());
         let estimate = (self.second(mode, time)).saturating_add(factors.map_or(0, Branches::bytes));
-        let limit = self.variants.limit;
-        if warm && estimate > limit {
-            return Err(over_budget(estimate, limit));
-        }
-        if slot.step.is_none() && !self.offload {
-            if let Some(most) = self.board.room()
-                && estimate > most
-            {
-                let dynamic = mode != Policy::Dynamic && self.second(Policy::Dynamic, time) <= most;
-                return Err(too_big(estimate, most, dynamic));
-            }
-            let total = self.room().saturating_add(self.variants.held());
-            self.variants.trim(total.saturating_sub(estimate));
-            if estimate > self.room() {
-                self.vae.clear();
-                if estimate > self.room() {
-                    return Err(limited("insufficient memory for a second DiT"));
-                }
-            }
-        }
-        self.wanted()?;
-        let reused = !hit && slot.step.is_some();
-        let factor_hit = !hit && slot.uses > 0;
-        self.disk_hit.set(false);
-        let mut setup = Duration::ZERO;
-        slot.swap(self);
-        let result = (|| {
-            if !self.offload && self.step_model.is_none() {
-                if self.dynamic.is_some() {
-                    if self.adaln_model.is_none() {
-                        self.adaln_model = Some(self.open_adaln(&Progress::default(), false)?);
-                    }
-                    self.step_model = Some(self.open_step(&Progress::default(), false)?);
-                } else {
-                    self.open_dit()?;
-                }
-            }
-            s.check().map_err(invalid)?;
-            self.wanted()?;
-            setup = started.elapsed();
-            run(self)
-        })();
-        if self.offload {
-            self.drop_dit();
-            self.vae.clear();
-        }
-        slot.swap(self);
-        let out = result?;
-        s.check().map_err(invalid)?;
         let mut receipt = s.receipt(mode, hit);
-        receipt.reused_graph = reused;
-        receipt.factor_hit = factor_hit;
+        receipt.reused_graph = !hit && slot.step.is_some();
+        receipt.factor_hit = !hit && slot.uses > 0;
         if mode == Policy::Dynamic {
             receipt.factor_dtype = Some(if self.opts.adapters.bf16 {
                 "bf16"
@@ -480,25 +431,88 @@ impl Ideogram46 {
                 "f32"
             });
         }
+        self.disk_hit.set(false);
+        let mut setup = None;
+        let result = (|| {
+            let limit = self.variants.limit;
+            if warm && estimate > limit {
+                return Err(over_budget(estimate, limit));
+            }
+            if slot.step.is_none() && !self.offload {
+                self.fit(mode, estimate, time)?;
+            }
+            self.wanted()?;
+            slot.swap(self);
+            let ran = (|| {
+                if !self.offload && self.step_model.is_none() {
+                    if self.dynamic.is_some() {
+                        if self.adaln_model.is_none() {
+                            self.adaln_model = Some(self.open_adaln(&Progress::default(), false)?);
+                        }
+                        self.step_model = Some(self.open_step(&Progress::default(), false)?);
+                    } else {
+                        self.open_dit()?;
+                    }
+                }
+                setup = Some(started.elapsed());
+                s.check().map_err(invalid)?;
+                self.wanted()?;
+                run(self)
+            })();
+            if self.offload {
+                self.drop_dit();
+                self.vae.clear();
+            }
+            slot.swap(self);
+            ran
+        })();
         receipt.disk_hit = self.disk_hit.replace(false);
-        if !self.offload && mode != Policy::Merged {
+        let current = s.check();
+        let mut kept = None;
+        // A loaded variant stays valid when its job fails.
+        if !self.offload && mode != Policy::Merged && slot.step.is_some() && current.is_ok() {
             slot.text = Default::default();
             slot.mods = Default::default();
-            let bytes = slot
-                .bytes()
-                .max(estimate)
-                .saturating_add(slot.dynamic.as_ref().map_or(0, Branches::prepared));
-            if !hit && !factor_hit {
+            let prepared = slot.dynamic.as_ref().map_or(0, Branches::prepared);
+            let bytes = slot.bytes().max(estimate).saturating_add(prepared);
+            if let Some(setup) = setup
+                && !receipt.cache_hit
+                && !receipt.factor_hit
+            {
                 slot.setup = setup;
             }
             slot.uses = slot.uses.saturating_add(1);
             let saved = slot.setup.saturating_mul(slot.uses);
-            let held = self.variants.keep(receipt.clone(), bytes, saved, slot);
-            if !held && warm {
-                return Err(over_budget(bytes, limit));
-            }
+            kept = Some((
+                self.variants.keep(receipt.clone(), bytes, saved, slot),
+                bytes,
+            ));
+        }
+        let out = result?;
+        current.map_err(invalid)?;
+        if warm && let Some((false, bytes)) = kept {
+            return Err(over_budget(bytes, self.variants.limit));
         }
         Ok((out, receipt))
+    }
+
+    /// Frees room for the second DiT of a cold variant.
+    fn fit(&mut self, mode: Policy, estimate: u64, time: bool) -> Result<(), Error> {
+        if let Some(most) = self.board.room()
+            && estimate > most
+        {
+            let dynamic = mode != Policy::Dynamic && self.second(Policy::Dynamic, time) <= most;
+            return Err(too_big(estimate, most, dynamic));
+        }
+        let total = self.room().saturating_add(self.variants.held());
+        self.variants.trim(total.saturating_sub(estimate));
+        if estimate > self.room() {
+            self.vae.clear();
+            if estimate > self.room() {
+                return Err(limited("insufficient memory for a second DiT"));
+            }
+        }
+        Ok(())
     }
 
     /// Shows admission which variants are resident.
