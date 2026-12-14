@@ -24,6 +24,16 @@ filter = 'binary_id(tessera-tasks) & test(/^detect_test::(pose|yoloe)_e2e$/)'
 test-group = 'checkpoint'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# Live GPU parity runs. Cold kernel compiles make them slow on GB10.
+[[profile.default.overrides]]
+filter = '''
+(binary_id(tessera-device-linear::mxfp8_mm_test) & test(=cuda_mxfp8_mm_parity))
+| (binary_id(tessera-engine::sampling_test) & test(=device_draws_match_host))
+| (binary_id(tessera-rules::cases_test) & test(=cases_match))
+| (binary_id(tessera-cuda-relu2::moe_relu2_prefill_test) & test(=cuda_pf_parity))
+'''
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 # Every planned kernel through each toolkit's compiler, for each target.
 # The kernel count grows with each new kernel, and a change to a shared
 # header compiles every kernel again. No kill: the job timeout stops a hang.
