@@ -43,7 +43,7 @@ pub(crate) fn sigmas(tokens: usize, steps: usize) -> Vec<f32> {
 
 /// Standard normal values from a seed, by Box-Muller.
 pub fn noise(seed: u64, n: usize) -> Vec<f32> {
-    let start = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let start = splitmix64(seed) | 1;
     let mut out = vec![0.0f32; n];
     let threads = std::thread::available_parallelism().map_or(1, |t| t.get());
     let per = n.div_ceil(threads).max(NOISE_CHUNK);
@@ -60,8 +60,16 @@ pub fn noise(seed: u64, n: usize) -> Vec<f32> {
 /// Values one noise thread draws at least.
 const NOISE_CHUNK: usize = 1 << 15;
 
+/// Mixes `seed` over all bits. Sparse xorshift states draw outliers.
+pub(crate) fn splitmix64(seed: u64) -> u64 {
+    let z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 /// Fills `out` with Box-Muller values from xorshift state `s`.
-fn normals(mut s: u64, out: &mut [f32]) {
+pub(crate) fn normals(mut s: u64, out: &mut [f32]) {
     let mut uniform = || {
         s ^= s << 13;
         s ^= s >> 7;

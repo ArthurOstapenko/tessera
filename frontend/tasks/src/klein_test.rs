@@ -1,5 +1,5 @@
 use crate::api::Image;
-use crate::klein::{noise, sigmas, xorshift_skip};
+use crate::klein::{noise, normals, sigmas, splitmix64, xorshift_skip};
 use crate::png::encode;
 
 /// Diffusers' schedule for 512x512 in 4 steps.
@@ -8,6 +8,15 @@ fn shifted_sigmas() {
     let want = [1.0, 0.958_085, 0.883_982, 0.717_497, 0.0];
     for (got, want) in sigmas(1024, 4).iter().zip(want) {
         assert!((got - want).abs() < 1e-6, "{got} against {want}");
+    }
+}
+
+/// Every seed, 0 included, starts its noise without outliers.
+#[test]
+fn noise_starts_without_outliers() {
+    for seed in 0..4096 {
+        let z = noise(seed, 4);
+        assert!(z.iter().all(|v| v.abs() < 5.0), "seed {seed}: {z:?}");
     }
 }
 
@@ -47,23 +56,11 @@ fn png_round_trip() {
 /// Threaded noise draws what one serial stream draws.
 #[test]
 fn noise_matches_serial() {
-    let mut s = 7u64.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    let mut uniform = || {
-        s ^= s << 13;
-        s ^= s >> 7;
-        s ^= s << 17;
-        ((s >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-    };
-    let n = 200_003;
-    let serial: Vec<f32> = (0..n)
-        .map(|_| {
-            let (r, a) = (
-                (-2.0 * uniform().ln()).sqrt(),
-                std::f64::consts::TAU * uniform(),
-            );
-            (r * a.cos()) as f32
-        })
-        .collect();
-    assert_eq!(noise(7, n), serial);
+    let mut serial = vec![0.0; 200_003];
+    normals(splitmix64(7) | 1, &mut serial);
+    assert_eq!(noise(7, serial.len()), serial);
+    // Pins the v2 stream Ideogram reports as its generator.
+    let head = noise(0, 2);
+    assert!((head[0] - 0.553_430_1).abs() + (head[1] - 2.125_441_6).abs() < 1e-6);
     assert_eq!(xorshift_skip(5, 0), 5);
 }

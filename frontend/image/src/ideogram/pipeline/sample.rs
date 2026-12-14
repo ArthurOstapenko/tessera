@@ -279,7 +279,7 @@ impl Ideogram46 {
                         generator: if initial.is_some() {
                             "provided"
                         } else {
-                            "xorshift64-box-muller-v1"
+                            "xorshift64-box-muller-v2"
                         },
                         generated: plan.size,
                         adapters: None,
