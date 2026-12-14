@@ -83,7 +83,7 @@ fn batch_output_sizes() {
     }
 }
 
-/// Edits fit the plan and restore the original canvas.
+/// Edits fit the plan within 6:1 and restore the canvas.
 #[test]
 fn reference_output_sizes() {
     let cases = [
@@ -100,6 +100,19 @@ fn reference_output_sizes() {
     }
     let small = resolve_sizes(None, &[Some((4032, 3024))], (256, 256), 256 * 256);
     assert!(small.unwrap_err().to_string().contains("--image-size"));
+    let pano = ((3680.0 * 640.0) / (7712.0 * 1339.0_f64)).sqrt();
+    assert_eq!(fitted_reference(7712, 1339, pano), (3648, 608));
+    for w in (256..12_000).step_by(97) {
+        for h in (256..12_000).step_by(89) {
+            for scale in [0.3, 0.5, 0.7] {
+                let (fw, fh) = fitted_reference(w, h, scale);
+                let most = scale.max(256.0 / w.min(h) as f64) + 1e-6;
+                let fits = fw <= (w as f64 * most) as usize && fh <= (h as f64 * most) as usize;
+                let ok = fits && check_references(&[(fw, fh)]).is_ok();
+                assert!(ok || check_references(&[(w, h)]).is_err(), "{w}x{h}");
+            }
+        }
+    }
 }
 
 #[test]

@@ -226,11 +226,17 @@ pub(crate) fn fitted_reference(width: usize, height: usize, scale: f64) -> (usiz
     let scale = scale.max(MIN_IMAGE_SIDE as f64 / width.min(height) as f64);
     // The margin keeps 256 from flooring to 224.
     let side = |v: usize| ((v as f64 * scale + 1e-6) as usize / p * p).max(p);
-    let (w, h) = (side(width), side(height));
+    let (w, h) = within_aspect((side(width), side(height)));
     match w * h < own.0 * own.1 && check_image_size("", w, h).is_ok() {
         true => (w, h),
         false => own,
     }
+}
+
+/// Clamps a floored grid to 6:1.
+fn within_aspect((width, height): (usize, usize)) -> (usize, usize) {
+    let ratio = MAX_ASPECT_RATIO as usize;
+    (width.min(ratio * height), height.min(ratio * width))
 }
 
 /// Scales to `most` pixels, then floors to multiples of 32.
@@ -285,16 +291,9 @@ pub(crate) fn resolve_sizes(
             let (sw, sh) = if own.0 * own.1 <= most {
                 own
             } else {
-                snap_size(rw, rh, most)
+                within_aspect(snap_size(rw, rh, most))
             };
             name = format!("the generated image for a {rw}x{rh} reference under --image-size");
-            // Flooring a smaller grid can exceed 6:1.
-            let (sw, sh) = if (sw, sh) != own {
-                let ratio = MAX_ASPECT_RATIO as usize;
-                (sw.min(ratio * sh), sh.min(ratio * sw))
-            } else {
-                (sw, sh)
-            };
             let out = (rw, rh);
             (sw, sh, (out != (sw, sh)).then_some(out))
         }
