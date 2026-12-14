@@ -126,9 +126,10 @@ pub fn host(specs: &Specs, ranks: Option<u32>) -> tessera_recipe::Host {
     }
 }
 
-/// Bytes of memory that weights can fill on this machine.
-pub fn available() -> u64 {
-    room(&specs(&tessera_frontend_settings::read()))
+/// Bytes weights can fill on this machine, and the machine.
+pub fn available() -> (u64, tessera_recipe::Host) {
+    let specs = specs(&tessera_frontend_settings::read());
+    (room(&specs), host(&specs, None))
 }
 
 /// Bytes of memory that weights can fill on `specs`.

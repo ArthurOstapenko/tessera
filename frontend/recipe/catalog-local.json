@@ -15,7 +15,10 @@
     {
      "recipe": "ideogram-4.6-dev",
      "needs": {
-      "bytes": 37978447532,
+      "bytes": 34000000000,
+      "profiles": {
+       "blackwell": 25200000000
+      },
       "arch": "ideogram46",
       "tesserax": ">=0.4.8"
      },
@@ -37,6 +40,9 @@
      "recipe": "ideogram-4.6-dev-fp8",
      "needs": {
       "bytes": 34000000000,
+      "profiles": {
+       "blackwell": 25500000000
+      },
       "arch": "ideogram46",
       "tesserax": ">=0.4.8"
      },
@@ -58,6 +64,9 @@
      "recipe": "ideogram-4.6-dev-nf4",
      "needs": {
       "bytes": 11100000000,
+      "profiles": {
+       "blackwell": 25200000000
+      },
       "arch": "ideogram46",
       "tesserax": ">=0.4.8"
      },

@@ -1,7 +1,8 @@
 //! The model catalog: vetted picks for each model family.
 
-use crate::{Error, Recipe};
+use crate::{Error, Host, Recipe};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -49,6 +50,9 @@ pub struct Pick {
 pub struct Needs {
     /// Weight bytes in memory.
     pub bytes: u64,
+    /// Weight bytes of recipe profiles that differ from `bytes`.
+    #[serde(default)]
+    pub profiles: BTreeMap<String, u64>,
     /// `>=major.minor.patch`: the first tesserax that runs the pick.
     pub tesserax: String,
 }
@@ -124,24 +128,27 @@ impl Pick {
 }
 
 impl Family {
-    /// The first readable pick that fits. `None` ignores gates.
+    /// The first readable pick that fits `host`. `None` ignores gates.
     pub fn pick(
         &self,
         version: Option<&str>,
         bytes: u64,
         builtin: Builtin,
+        host: Option<&Host>,
     ) -> Result<(&Pick, Recipe), Miss> {
         let mut least: Option<u64> = None;
         for pick in &self.picks {
-            if pick.needs.bytes > bytes {
-                least = Some(least.map_or(pick.needs.bytes, |l| l.min(pick.needs.bytes)));
+            let recipe = pick.recipe(builtin);
+            let need = pick.needs.on(recipe.as_ref().ok(), host);
+            if need > bytes {
+                least = Some(least.map_or(need, |l| l.min(need)));
                 continue;
             }
             // An old build asks to upgrade, never falls back.
             if !version.is_none_or(|v| pick.needs.runs_on(v)) {
                 return Err(Miss::Version);
             }
-            if let Ok(recipe) = pick.recipe(builtin) {
+            if let Ok(recipe) = recipe {
                 return Ok((pick, recipe));
             }
         }
@@ -150,6 +157,17 @@ impl Family {
 }
 
 impl Needs {
+    /// Weight bytes of `recipe` with the profile `host` resolves.
+    pub fn on(&self, recipe: Option<&Recipe>, host: Option<&Host>) -> u64 {
+        let resolved = recipe
+            .zip(host)
+            .and_then(|(r, h)| r.resolve_profile(None, Some(h)).ok());
+        let profile = resolved.and_then(|r| r.profile);
+        profile
+            .and_then(|p| self.profiles.get(&p).copied())
+            .unwrap_or(self.bytes)
+    }
+
     /// Whether tesserax `version` meets the `tesserax` gate.
     pub fn runs_on(&self, version: &str) -> bool {
         let gate = self.tesserax.trim().trim_start_matches(">=");

@@ -10,11 +10,11 @@ fn finds_and_picks() {
     assert!(catalog.find("").is_none());
     let bytes = family.picks[0].needs.bytes;
     let none: crate::Builtin = |_| None;
-    assert!(family.pick(Some("0.4.8"), bytes, none).is_ok());
-    assert!(family.pick(None, bytes, none).is_ok());
-    let low = family.pick(Some("0.4.8"), bytes - 1, none).err();
+    assert!(family.pick(Some("0.4.8"), bytes, none, None).is_ok());
+    assert!(family.pick(None, bytes, none, None).is_ok());
+    let low = family.pick(Some("0.4.8"), bytes - 1, none, None).err();
     assert_eq!(low, Some(Miss::Memory(bytes)));
-    let old = family.pick(Some("0.0.9"), bytes, none).err();
+    let old = family.pick(Some("0.0.9"), bytes, none, None).err();
     assert_eq!(old, Some(Miss::Version));
     // Local families join, a published family of that name wins.
     assert_eq!(catalog.find("ideogram").unwrap().family, "ideogram-4.6-dev");
@@ -32,7 +32,22 @@ fn unreadable_pick_skips() {
         {"recipe":{"name":"a","weights":{"hf":"o/n@0"}},"needs":{"bytes":2,"arch":"q","tesserax":">=0.4.8"},"tested":[]}]}]}"#;
     let catalog = Catalog::parse(text).unwrap();
     let family = &catalog.families[0];
-    let (pick, recipe) = family.pick(None, 9, |_| None).unwrap();
+    let (pick, recipe) = family.pick(None, 9, |_| None, None).unwrap();
     assert_eq!((pick.needs.bytes, recipe.name.as_str()), (2, "a"));
-    assert!(family.pick(Some("0.5.12"), 9, |_| None).is_err());
+    assert!(family.pick(Some("0.5.12"), 9, |_| None, None).is_err());
+}
+
+/// A pick needs the bytes of its resolved profile.
+#[test]
+fn picks_by_profile_bytes() {
+    let text = r#"{"families":[{"family":"a","aliases":[],"picks":[{"recipe":{"name":"a",
+        "weights":{"hf":"o/n@0"},"profile":{"big":{"filter":{"min_vram_gib":30}}}},
+        "needs":{"bytes":9,"profiles":{"big":4},"tesserax":">=0.4.8"},"tested":[]}]}]}"#;
+    let catalog = Catalog::parse(text).unwrap();
+    let (family, mut host) = (&catalog.families[0], crate::Host::default());
+    let mut pick = |gib: u64| {
+        host.vram_bytes = gib << 30;
+        family.pick(None, 5, |_| None, Some(&host)).err()
+    };
+    assert_eq!((pick(31), pick(24)), (None, Some(Miss::Memory(9))));
 }

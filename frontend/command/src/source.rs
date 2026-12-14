@@ -112,9 +112,8 @@ fn family_named(name: &str) -> bool {
 pub fn choose(name: &str) -> Result<(&'static Pick, Recipe), Stop> {
     let none = || Stop::Failed(format!("{name:?} is not in the model catalog"));
     let family = Catalog::current().find(name).ok_or_else(none)?;
-    let available = crate::size::available();
-    let version = release();
-    let picked = family.pick(version, available, builtin_text);
+    let (available, host) = crate::size::available();
+    let picked = family.pick(release(), available, builtin_text, Some(&host));
     picked.map_err(|miss| match miss {
         Miss::Memory(least) => Stop::Failed(format!(
             "{} needs {:.1} GB for its weights and this machine has {:.1} GB: \
