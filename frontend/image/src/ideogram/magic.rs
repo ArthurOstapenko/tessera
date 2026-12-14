@@ -59,6 +59,37 @@ pub(crate) struct Expansion {
     pub brief: Option<String>,
 }
 
+/// One prompt after the Magic Prompt stage.
+#[derive(Clone, Debug)]
+pub(crate) enum Rewrite {
+    /// Magic Prompt was not asked for this prompt.
+    Raw,
+    /// Drawn as written, for this reason.
+    Skipped(String),
+    Expanded(Expansion),
+}
+
+impl Rewrite {
+    pub(crate) fn expansion(&self) -> Option<&Expansion> {
+        match self {
+            Self::Expanded(e) => Some(e),
+            Self::Raw | Self::Skipped(_) => None,
+        }
+    }
+
+    /// The status a response reports, when Magic Prompt was asked.
+    pub(crate) fn status(&self) -> Option<tessera_tasks::api::MagicStatus> {
+        use tessera_tasks::api::MagicStatus;
+        match self {
+            Self::Raw => None,
+            Self::Skipped(reason) => Some(MagicStatus::Skipped {
+                reason: reason.clone(),
+            }),
+            Self::Expanded(_) => Some(MagicStatus::Expanded),
+        }
+    }
+}
+
 /// System prompts loaded verbatim from `magic_prompt_lora/system_prompts.json`.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SystemPrompts {

@@ -4,6 +4,9 @@ use super::*;
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, PoisonError};
 
+/// Why a prompt draws as written after a failed restart.
+const RESTART_FAILED: &str = "magic prompt could not restart for this request";
+
 #[derive(Clone, Default)]
 pub(super) struct MagicSlot(Arc<Mutex<Option<Arc<MagicEngine>>>>);
 
@@ -162,7 +165,7 @@ impl Shared {
             }
             match answer {
                 Some(got) => done.extend(got),
-                None => done.extend(unavailable(rules, &job.plan, pieces.len())?),
+                None => done.extend(unavailable(rules, &job.plan, pieces, RESTART_FAILED)?),
             }
             ran += start.elapsed();
         }
@@ -177,9 +180,9 @@ impl Shared {
                 .zip(&done)
                 .map(|(piece, exp)| {
                     let text = exp
-                        .as_ref()
+                        .expansion()
                         .map_or(piece.prompt.as_str(), |e| e.caption.as_str());
-                    (text, !piece.refs.is_empty(), exp.is_some())
+                    (text, !piece.refs.is_empty(), exp.expansion().is_some())
                 })
                 .collect();
             let ids = caption_ids(&rules.tokenizer, &captions)?;
@@ -198,15 +201,15 @@ fn group(
     pieces: &[Piece],
     (seed, stride): (u32, usize),
     peer: Option<&Peer>,
-) -> Result<Vec<Option<Expansion>>, Error> {
+) -> Result<Vec<Rewrite>, Error> {
     let ar = lowest_terms_aspect(plan.size.0, plan.size.1)?;
     let tokenizer = &rules.tokenizer;
     let verifier = &CaptionVerifier;
 
     let one = |index: usize, piece: &Piece| {
         crate::ideogram::wanted(peer)?;
-        if piece.skip.is_some() {
-            return Ok(None);
+        if let Some(why) = &piece.skip {
+            return Ok(Rewrite::Skipped(why.clone()));
         }
         let ask = Ask {
             prompt: &piece.prompt,
@@ -231,9 +234,9 @@ fn group(
                 let strict = plan.verify && prompt.trim_start().starts_with('{');
                 drawable(tokenizer, verifier, prompt, strict).map_err(InvalidRequest)?;
                 caption_ids(tokenizer, &[(prompt, !piece.magic.sizes.is_empty(), false)])?;
-                Ok(None)
+                Ok(Rewrite::Skipped(e.to_string()))
             }
-            result => result.map(Some),
+            result => result.map(Rewrite::Expanded),
         }
     };
     if pieces.len() == 1 {
@@ -252,11 +255,22 @@ fn group(
     }
 }
 
-fn unavailable(rules: &Rules, plan: &Plan, n: usize) -> Result<Vec<Option<Expansion>>, Error> {
+/// Auto draws each piece as written, for `why`. Others refuse.
+fn unavailable(
+    rules: &Rules,
+    plan: &Plan,
+    pieces: &[Piece],
+    why: &str,
+) -> Result<Vec<Rewrite>, Error> {
     if plan.require_magic || (plan.use_magic && rules.opts.magic_mode != MagicMode::Auto) {
-        return Err(Refused::new(503, "service_unavailable", MAGIC_FAILED).into());
+        return Err(Refused::new(503, "service_unavailable", why).into());
     }
-    Ok(vec![None; n])
+    let each = |piece: &Piece| match (&piece.skip, plan.use_magic) {
+        (Some(skip), _) => Rewrite::Skipped(skip.clone()),
+        (None, true) => Rewrite::Skipped(why.into()),
+        (None, false) => Rewrite::Raw,
+    };
+    Ok(pieces.iter().map(each).collect())
 }
 
 impl Ideogram46 {
@@ -278,15 +292,14 @@ impl Ideogram46 {
         plan: &Plan,
         pieces: &[Piece],
         seeds: (u32, usize),
-    ) -> Result<Vec<Option<Expansion>>, Error> {
-        let fallback = || unavailable(&self.rules, plan, pieces.len());
+    ) -> Result<Vec<Rewrite>, Error> {
         if !plan.use_magic || self.rules.magic().is_err() {
-            return fallback();
+            return unavailable(&self.rules, plan, pieces, MAGIC_FAILED);
         }
         for again in [false, true] {
             self.restore_magic();
             let Some(engine) = self.magic.get() else {
-                return unavailable(&self.rules, plan, pieces.len());
+                return unavailable(&self.rules, plan, pieces, RESTART_FAILED);
             };
             let result = group(
                 &engine,
@@ -299,7 +312,7 @@ impl Ideogram46 {
             match result {
                 Err(e) if e.is::<crate::ideogram::magic::Unavailable>() && !engine.alive() => {
                     if again {
-                        return unavailable(&self.rules, plan, pieces.len());
+                        return unavailable(&self.rules, plan, pieces, RESTART_FAILED);
                     }
                     continue;
                 }

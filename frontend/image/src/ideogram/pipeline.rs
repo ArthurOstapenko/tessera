@@ -3,7 +3,7 @@
 use crate::http::Refused;
 use crate::ideogram::intake::{Job, Piece};
 use crate::ideogram::magic::mode::{fetch_adapter, has_adapter, open_engine, planned_bytes};
-use crate::ideogram::magic::{Ask, Expansion, Fault, MagicEngine, lowest_terms_aspect};
+use crate::ideogram::magic::{Ask, Fault, MagicEngine, Rewrite, lowest_terms_aspect};
 use crate::ideogram::overlap::pipelined;
 use crate::ideogram::queue::{Queue, Ticket, Work};
 use crate::ideogram::request::{MOST_GUIDANCE, Plan, Rules, caption_ids, check, drawable};
@@ -798,12 +798,14 @@ impl GenerateImage for Ideogram46Worker {
     }
 }
 
-fn revisions(expanded: Vec<Option<Expansion>>, seed: u32) -> Result<Vec<Revision>, Error> {
+fn revisions(expanded: Vec<Rewrite>, seed: u32) -> Result<Vec<Revision>, Error> {
     expanded
         .into_iter()
         .enumerate()
         .map(|(i, e)| {
-            let e = e.ok_or_else(|| Refused::new(503, "service_unavailable", MAGIC_FAILED))?;
+            let Rewrite::Expanded(e) = e else {
+                return Err(Refused::new(503, "service_unavailable", MAGIC_FAILED).into());
+            };
             Ok(Revision {
                 seed: seed.wrapping_add(i as u32),
                 revised_prompt: e.caption,

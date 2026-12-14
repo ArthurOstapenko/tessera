@@ -20,6 +20,16 @@ pub struct Revision {
     pub seed: u32,
 }
 
+/// The Magic Prompt outcome for the prompt of one picture.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum MagicStatus {
+    /// The picture follows the caption in `revised_prompt`.
+    Expanded,
+    /// The picture follows the prompt as written, for `reason`.
+    Skipped { reason: String },
+}
+
 /// The grids and seed used for one rendered picture.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct RenderInfo {
@@ -30,6 +40,9 @@ pub struct RenderInfo {
     pub snapback: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adapters: Option<tessera_overlay::adapters::Receipt>,
+    /// Absent when the request did not use Magic Prompt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub magic_prompt: Option<MagicStatus>,
 }
 
 /// Rectangular image generation or edit request.

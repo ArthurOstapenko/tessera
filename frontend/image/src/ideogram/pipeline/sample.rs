@@ -128,7 +128,7 @@ impl Ideogram46 {
         Ok((job, shape))
     }
 
-    pub(super) fn expand_job(&mut self, job: &mut Job) -> Result<Vec<Option<Expansion>>, Error> {
+    pub(super) fn expand_job(&mut self, job: &mut Job) -> Result<Vec<Rewrite>, Error> {
         let result = self.expand_parts(job);
         if self.offload
             && !self.keep_magic
@@ -139,7 +139,7 @@ impl Ideogram46 {
         result
     }
 
-    fn expand_parts(&mut self, job: &mut Job) -> Result<Vec<Option<Expansion>>, Error> {
+    fn expand_parts(&mut self, job: &mut Job) -> Result<Vec<Rewrite>, Error> {
         let plan = &job.plan;
         let mut done = Vec::with_capacity(job.pieces.len());
         let slots = match self.opts.magic_mode {
@@ -210,11 +210,13 @@ impl Ideogram46 {
         self.wanted()?;
         let plan = &job.plan;
         let mut captions = Vec::with_capacity(job.pieces.len());
-        for (piece, exp) in job.pieces.iter().zip(&expansions) {
-            let caption = exp
-                .as_ref()
-                .map_or(piece.prompt.as_str(), |e| e.caption.as_str());
-            captions.push((caption, !piece.refs.is_empty(), exp.is_some()));
+        for (k, (piece, exp)) in job.pieces.iter().zip(&expansions).enumerate() {
+            if let Rewrite::Skipped(why) = exp {
+                Progress::default().note(&format!("magic prompt skipped prompt[{k}]: {why}"));
+            }
+            let caption = exp.expansion();
+            let text = caption.map_or(piece.prompt.as_str(), |e| e.caption.as_str());
+            captions.push((text, !piece.refs.is_empty(), caption.is_some()));
         }
         let written: Vec<_> = captions.iter().map(|&(c, _, magic)| (c, magic)).collect();
         self.verify_captions(&written, plan.verify)?;
@@ -281,9 +283,10 @@ impl Ideogram46 {
                         adapters: None,
                         references: plan.grids[k].clone(),
                         snapback: plan.restores[k],
+                        magic_prompt: exp.status(),
                     }),
-                    caption: exp.as_ref().map(|e| e.caption.clone()),
-                    brief: exp.as_ref().and_then(|e| e.brief.clone()),
+                    caption: exp.expansion().map(|e| e.caption.clone()),
+                    brief: exp.expansion().and_then(|e| e.brief.clone()),
                 });
             }
         }

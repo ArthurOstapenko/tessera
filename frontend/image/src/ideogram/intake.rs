@@ -91,7 +91,7 @@ pub(crate) struct Job {
     pub(crate) pieces: Vec<Piece>,
     pub(crate) finish: Finish,
     pub(crate) tokens: Option<Vec<Vec<u32>>>,
-    pub(crate) expanded: Option<(Vec<Option<super::magic::Expansion>>, std::time::Duration)>,
+    pub(crate) expanded: Option<(Vec<super::magic::Rewrite>, std::time::Duration)>,
 }
 
 impl Job {

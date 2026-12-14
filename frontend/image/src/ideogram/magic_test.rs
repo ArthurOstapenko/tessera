@@ -266,7 +266,9 @@ fn local_context() {
         ..Default::default()
     };
     let p = model_plan(&req, &rules, true).unwrap();
-    assert!(p.use_magic && p.skips[0].is_none() && p.skips[1].is_some());
+    assert!(p.use_magic && p.skips[0].is_none());
+    let status = serde_json::json!(Rewrite::Skipped(p.skips[1].clone().unwrap()).status());
+    assert!(status["status"] == "skipped" && status["reason"].as_str().unwrap().contains("rows"));
     req.magic_prompt = Some(true);
     let err = model_plan(&req, &rules, true).unwrap_err();
     assert!(err.to_string().contains("rows"));
