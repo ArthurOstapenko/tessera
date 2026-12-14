@@ -639,6 +639,7 @@ extern "C" __global__ __launch_bounds__(AD_THREADS, AD_PREP_BLK) void cuda_adaln
     (void)x; (void)branch; (void)w_post; (void)gate; (void)w_pre; (void)scale;
     (void)out_q; (void)sum_out; (void)rows; (void)width;
     (void)gate_off8; (void)scale_off8; (void)eps_post; (void)eps_pre; (void)flags;
+    __trap();
 #endif
 }
 
@@ -690,6 +691,7 @@ extern "C" __global__ __launch_bounds__(AD_THREADS, AD_PREP_BLK) void cuda_adaln
     (void)x; (void)branch; (void)w_post; (void)gate; (void)w_pre; (void)scale;
     (void)out_q; (void)sum_out; (void)rows; (void)width;
     (void)gate_off8; (void)scale_off8; (void)eps_post; (void)eps_pre; (void)flags;
+    __trap();
 #endif
 }
 

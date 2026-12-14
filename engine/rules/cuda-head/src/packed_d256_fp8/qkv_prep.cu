@@ -254,6 +254,7 @@ extern "C" __global__ __launch_bounds__(QP_THREADS, QP_MIN_BLK) void fa2_qkv_mro
 #else
     (void)qkv; (void)out; (void)scale; (void)m; (void)heads; (void)kv_heads; (void)stride;
     (void)q_off; (void)k_off; (void)v_off; (void)QK_ROPE(wq, wk, coords);
+    __trap();
 #endif
 }
 

@@ -382,6 +382,7 @@ extern "C" __global__ __launch_bounds__(FP8_THREADS, FP8_PREP_MIN_BLK) void fa2_
 #else
     (void)k; (void)v; (void)out; (void)m; (void)kv_heads;
     (void)k_stride; (void)k_off; (void)v_stride; (void)v_off;
+    __trap();
 #endif
 }
 
@@ -797,6 +798,7 @@ extern "C" __global__ __launch_bounds__(FP8_THREADS, FP8_ATTN_MIN_BLK) void fa2_
 #else
     (void)q; (void)packed_kv; (void)bounds; (void)out; (void)scale;
     (void)m; (void)heads; (void)kv_heads; (void)causal; (void)q_stride; (void)q_off;
+    __trap();
 #endif
 }
 

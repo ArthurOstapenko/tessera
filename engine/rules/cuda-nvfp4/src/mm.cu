@@ -271,6 +271,7 @@ extern "C" __global__ __launch_bounds__(NV4M_THREADS, NV4M_MINB) void cuda_nvfp4
     nv4m_run<NV4M_STAGES, false>(reinterpret_cast<const u8*>(xq), w, w, y, m, n, k);
 #else
     (void)xq, (void)w, (void)y, (void)m, (void)n, (void)k;
+    __trap();
 #endif
 }
 
@@ -280,6 +281,7 @@ extern "C" __global__ __launch_bounds__(NV4M_THREADS, NV4M_MINB) void cuda_nvfp4
     nv4m_run<NV4M_STAGES, true>(reinterpret_cast<const u8*>(xq), w1, w3, reinterpret_cast<mma::y_t*>(out), m, nf, k);
 #else
     (void)xq, (void)w1, (void)w3, (void)out, (void)m, (void)nf, (void)k;
+    __trap();
 #endif
 }
 

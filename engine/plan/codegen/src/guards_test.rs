@@ -1,4 +1,4 @@
-use crate::guards::{bare_bounds, reads};
+use crate::guards::{bare_bounds, reads, silent_entries};
 use tessera_engine_settings::Backend;
 
 const TEXT: &str = "\
@@ -48,4 +48,27 @@ fn bounds_need_a_name() {
                 __launch_bounds__(WARPS * 32u, GROUPS)\n__launch_bounds__(WARPS * 32u, 3)\n";
     assert_eq!(bare_bounds(text, Backend::Cuda), 1);
     assert_eq!(bare_bounds(text, Backend::Rocm), 2);
+}
+
+#[test]
+fn silent_fallbacks() {
+    let text = "\
+extern \"C\" __global__ __launch_bounds__(64) void quiet(u32 m) {
+#if LIVE
+    run(m);
+#else
+    (void)m;
+#endif
+}
+extern \"C\" __global__ void loud(u32 m) {
+#if LIVE
+    run(m);
+#pragma unroll
+#else
+    (void)m;
+    __trap();
+#endif
+}
+";
+    assert_eq!(silent_entries(text), ["quiet"]);
 }

@@ -218,6 +218,45 @@ pub fn bare_bounds(text: &str, backend: Backend) -> usize {
     found
 }
 
+/// Entries whose `#else` arm only discards arguments, doing nothing.
+pub fn silent_entries(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    // Entry, brace depth, open arm: void and other lines.
+    let (mut entry, mut depth, mut arm) = (None, 0usize, None);
+    for line in text.lines() {
+        let code = line.split("//").next().unwrap_or(line).trim();
+        if let Some(sig) = code.strip_prefix("extern \"C\" __global__") {
+            let name = sig.split(" void ").nth(1).and_then(|r| r.split('(').next());
+            (entry, depth, arm) = (name.map(str::to_string), 0, None);
+        }
+        let Some(name) = &entry else { continue };
+        if let Some(directive) = code.strip_prefix('#').map(str::trim_start) {
+            if !["if", "el", "endif"]
+                .iter()
+                .any(|w| directive.starts_with(w))
+            {
+                continue;
+            }
+            if arm.is_some_and(|(voids, others)| voids > 0 && others == 0) && !out.contains(name) {
+                out.push(name.clone());
+            }
+            arm = directive.starts_with("el").then_some((0usize, 0usize));
+            continue;
+        }
+        match &mut arm {
+            Some((voids, _)) if code.starts_with("(void)") => *voids += 1,
+            Some((_, others)) if !code.is_empty() => *others += 1,
+            _ => {}
+        }
+        let opened = depth > 0 || code.contains('{');
+        depth = (depth + code.matches('{').count()).saturating_sub(code.matches('}').count());
+        if opened && depth == 0 {
+            entry = None;
+        }
+    }
+    out
+}
+
 /// Rule kernel files under `rules` with bare `__launch_bounds__` literals.
 pub fn bare_bounds_in(rules: &Path) -> Vec<String> {
     let mut stack = vec![rules.to_path_buf()];

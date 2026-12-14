@@ -147,6 +147,7 @@ extern "C" __global__ __launch_bounds__(NV4Q_THREADS) void cuda_nvfp4_fix(float*
     nv4q_fix(reinterpret_cast<u8*>(buf), m, k);
 #else
     (void)buf, (void)m, (void)k;
+    __trap();
 #endif
 }
 
@@ -158,6 +159,7 @@ extern "C" __global__ __launch_bounds__(NV4Q_THREADS) void cuda_nvfp4_quant(
     nv4q_run(x, reinterpret_cast<u8*>(out), m, k);
 #else
     (void)x, (void)out, (void)m, (void)k;
+    __trap();
 #endif
 }
 
