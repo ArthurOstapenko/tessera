@@ -21,7 +21,7 @@ magic_prompt_dtype = "mxfp8"
 magic_prompt_head_dtype = "mxfp8"
 
 [profile.int4]
-about = "Under 46.7 GiB: re-quantises the NF4 DiT and encoder to INT4 (g32), adding about 10% weight error"
+about = "Under 46.7 GiB: re-quantises the NF4 DiT and encoder to INT4 (g32), adding about 10% weight error. Magic Prompt stays MXFP8 and turns off where it does not fit"
 # The sizer's MXFP8 need at 1536 on a discrete card.
 filter = { max_vram_gib = 46.7 }
 

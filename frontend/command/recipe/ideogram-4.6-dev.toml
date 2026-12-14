@@ -16,23 +16,23 @@ steps = 12
 transformer_dtype = "bf16"
 text_encoder_dtype = "bf16"
 magic_prompt = "auto"
-magic_prompt_dtype = "int4_g32"
+magic_prompt_dtype = "mxfp8"
 magic_prompt_head_dtype = "mxfp8"
 
 [profile.blackwell]
-about = "NVIDIA Blackwell (sm_120+): MXFP8 DiT + BF16 encoder + INT4 Magic Prompt"
+about = "NVIDIA Blackwell (sm_120+): MXFP8 DiT + BF16 encoder + MXFP8 Magic Prompt"
 filter = { backend = "cuda", arch = "sm_12*", gpus = 1 }
 
 [profile.blackwell.serve]
 transformer_dtype = "auto"
 
 [profile.gb10]
-about = "NVIDIA DGX Spark (GB10, 128 GB unified RAM): resident MXFP8 DiT + BF16 encoder + INT4 Magic Prompt"
+about = "NVIDIA DGX Spark (GB10, 128 GB unified RAM): resident MXFP8 DiT + BF16 encoder + MXFP8 Magic Prompt"
 filter = { backend = "cuda", arch = "sm_121*", gpus = 1, min_vram_gib = 100, integrated = true }
 
 [profile.gb10.serve]
 image_size = 4096
 transformer_dtype = "auto"
 magic_prompt = "local"
-magic_prompt_dtype = "int4_g32"
+magic_prompt_dtype = "mxfp8"
 magic_prompt_head_dtype = "mxfp8"

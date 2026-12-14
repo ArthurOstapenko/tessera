@@ -17,7 +17,8 @@
      "needs": {
       "bytes": 34000000000,
       "profiles": {
-       "blackwell": 25200000000
+       "blackwell": 25200000000,
+       "gb10": 35400000000
       },
       "arch": "ideogram46",
       "tesserax": ">=0.4.8"
@@ -41,7 +42,8 @@
      "needs": {
       "bytes": 34000000000,
       "profiles": {
-       "blackwell": 25500000000
+       "blackwell": 25500000000,
+       "gb10": 36200000000
       },
       "arch": "ideogram46",
       "tesserax": ">=0.4.8"

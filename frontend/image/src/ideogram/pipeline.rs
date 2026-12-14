@@ -127,7 +127,7 @@ impl Default for IdeogramOptions {
             transformer_dtype: "auto".into(),
             text_encoder_dtype: "auto".into(),
             magic_mode: MagicMode::Auto,
-            magic_dtype: "int4_g32".into(),
+            magic_dtype: "mxfp8".into(),
             magic_head_dtype: "mxfp8".into(),
             magic_grammar: cfg!(feature = "guided"),
             magic_slots: 1,

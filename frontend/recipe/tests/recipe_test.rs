@@ -16,7 +16,7 @@ fn glm53_gb10x4_reads() {
     );
     assert!(recipe.module().unwrap().join("Cargo.toml").is_file());
     let flags = recipe.flags();
-    for want in [
+    for (f, v) in [
         ("--task", Some("generate")),
         ("--manifest", Some("bit280")),
         ("--max-model-len", Some("1048576")),
@@ -27,10 +27,8 @@ fn glm53_gb10x4_reads() {
         ("--moe", Some("tp")),
         ("--sums", Some("arx")),
     ] {
-        let found = flags
-            .iter()
-            .any(|(f, v)| f == want.0 && v.as_deref() == want.1);
-        assert!(found, "missing flag {want:?}");
+        let found = flags.iter().any(|(k, val)| k == f && val.as_deref() == v);
+        assert!(found, "missing flag ({f:?}, {v:?})");
     }
 }
 
@@ -101,10 +99,8 @@ fn hy4_flash_profiles_resolve() {
         ];
         want.extend_from_slice(extra);
         for (f, v) in want {
-            assert!(
-                flags.iter().any(|(k, val)| k == f && val.as_deref() == v),
-                "{prof}: missing flag ({f:?}, {v:?})"
-            );
+            let found = flags.iter().any(|(k, val)| k == f && val.as_deref() == v);
+            assert!(found, "{prof}: missing flag ({f:?}, {v:?})");
         }
     }
 }
@@ -113,18 +109,21 @@ fn hy4_flash_profiles_resolve() {
 fn ideogram_profiles() {
     // CUDA totals of RTX 5090, GB10, RTX 4090 and H100.
     for (quant, arch, mib, integrated, want) in [
-        ("nf4", "sm_120a", 32_120, false, "blackwell"),
-        ("fp8", "sm_121", 122_572, true, "gb10"),
-        ("nf4", "sm_89", 24_217, false, "int4"),
-        ("nf4", "sm_90", 81_089, false, "base"),
+        ("-nf4", "sm_120a", 32_120, false, "blackwell"),
+        ("-fp8", "sm_121", 122_572, true, "gb10"),
+        ("", "sm_121", 122_572, true, "gb10"),
+        ("-nf4", "sm_89", 24_217, false, "int4"),
+        ("-nf4", "sm_90", 81_089, false, "base"),
     ] {
         let recipes = Path::new(env!("CARGO_MANIFEST_DIR")).join("../command/recipe");
-        let path = recipes.join(format!("ideogram-4.6-dev-{quant}.toml"));
+        let path = recipes.join(format!("ideogram-4.6-dev{quant}.toml"));
         let recipe = Recipe::parse(&std::fs::read_to_string(&path).unwrap(), &path).unwrap();
         let mut host = tessera_recipe::Host::default();
         (host.backend, host.arch, host.gpus) = ("cuda".into(), arch.into(), 1);
         (host.vram_bytes, host.integrated) = (mib << 20, integrated);
         let resolved = recipe.resolve_profile(None, Some(&host)).unwrap();
         assert_eq!(resolved.profile.as_deref(), Some(want), "{quant}");
+        let magic = resolved.recipe.serve["magic_prompt_dtype"].as_str();
+        assert_eq!(magic, Some("mxfp8"), "{quant}");
     }
 }

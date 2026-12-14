@@ -346,6 +346,8 @@ pub(crate) fn open_engine(
                 progress,
                 context.ok_or("local Magic Prompt needs a context plan")?,
             )?;
+            let (body, head) = (&opts.magic_dtype, &opts.magic_head_dtype);
+            progress.note(&format!("magic prompt: {body} body, {head} head"));
             Ok(Some(MagicEngine::Local(local)))
         }
     }
