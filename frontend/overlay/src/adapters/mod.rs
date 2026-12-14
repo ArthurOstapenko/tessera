@@ -52,6 +52,9 @@ fn unit() -> f32 {
     1.
 }
 
+/// Replicate allows -1..=3, fal 0..=4. Huge scales give noise.
+const MAX_SCALE: f32 = 8.;
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Choice {
@@ -291,8 +294,14 @@ impl Catalog {
         let mut specs = Vec::new();
         let mut sources = Vec::new();
         for c in list {
-            if !c.scale.is_finite() || !names.insert(&c.name) {
-                return Err("LoRA names must be unique and scales finite".into());
+            if !names.insert(&c.name) {
+                return Err("LoRA names must be unique".into());
+            }
+            if c.scale.is_nan() || c.scale.abs() > MAX_SCALE {
+                let (name, scale) = (&c.name, c.scale);
+                let msg =
+                    format!("LoRA '{name}' scale {scale} is outside -{MAX_SCALE}..={MAX_SCALE}");
+                return Err(msg.into());
             }
             let path = self.path(&c.name)?;
             let source = Source::read(&path)?;

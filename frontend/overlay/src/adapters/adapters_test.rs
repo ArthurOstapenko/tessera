@@ -17,7 +17,10 @@ fn catalog_versions() {
     assert_eq!(catalog.names().unwrap(), ["line"]);
     assert!(choose(&[pick("../line", 1.)]).is_err());
     assert!(choose(&[line.clone(), line.clone()]).is_err());
-    assert!(choose(&[pick("line", f32::INFINITY)]).is_err());
+    for scale in [f32::INFINITY, f32::NAN, -8.5, 1e30] {
+        assert!(choose(&[pick("line", scale)]).is_err(), "{scale}");
+    }
+    assert!(choose(&[pick("line", -MAX_SCALE)]).is_ok());
     assert!(choose(&[pick("line", 0.)]).unwrap().specs.is_empty());
     let a = choose(std::slice::from_ref(&line)).unwrap();
     assert_eq!(choose(&a.choices).unwrap().key(), a.key());
