@@ -3,6 +3,10 @@
 pub(crate) mod intake;
 pub(crate) mod latent_norm;
 pub(crate) mod magic;
+#[doc(hidden)]
+pub use magic::local::MagicBench;
+#[doc(hidden)]
+pub use magic::{Ask, schema::CallKind};
 #[cfg(test)]
 mod magic_test;
 mod overlap;

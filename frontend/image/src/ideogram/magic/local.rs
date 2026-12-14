@@ -1,9 +1,11 @@
 //! The local LoRA-merged Qwen3-VL Magic Prompt engine and its worker.
 
+use super::mode::{LORA_SUBFOLDER, planned_bytes, ready_adapter};
 use super::schema::{CallKind, GuideCache};
 use super::{
-    Accept, Allowance, Ask, Completion, Expansion, Fault, GenDefaults, IMAGE_TOKENS, LocalContext,
-    REFERENCE_MAX_SIDE_PX, Unavailable, control_token, encode_jpeg, expand_as_trained,
+    Accept, Allowance, Ask, BRIEF_TOKENS, Completion, Expansion, Fault, GenDefaults, IMAGE_TOKENS,
+    LocalContext, RAW_TOKENS, REFERENCE_MAX_SIDE_PX, Unavailable, control_token, encode_jpeg,
+    expand_as_trained, i2i_user_text, parse_brief, t2i_user_turn,
 };
 use crate::ideogram::pipeline::IdeogramOptions;
 use std::path::{Path, PathBuf};
@@ -189,6 +191,19 @@ struct Worker {
     context: usize,
 }
 
+/// The adapter's sampling defaults, if local runs apply them.
+fn local_defaults(lora_dir: &Path) -> Result<GenDefaults, Error> {
+    let defaults = GenDefaults::load(lora_dir)?;
+    if defaults.repetition_penalty != 1.0 {
+        return Err(format!(
+            "local magic prompt cannot apply repetition_penalty={}",
+            defaults.repetition_penalty
+        )
+        .into());
+    }
+    Ok(defaults)
+}
+
 pub(crate) fn vision_failure(e: Error, stopped: &AtomicBool) -> Unavailable {
     if e.is::<tessera_tasks::worker::Stopped>() {
         stopped.store(true, Ordering::Release);
@@ -197,6 +212,51 @@ pub(crate) fn vision_failure(e: Error, stopped: &AtomicBool) -> Unavailable {
 }
 
 impl Worker {
+    /// Opens the engine, vision tower and grammars on this thread.
+    fn start(
+        opener: Opener,
+        context: usize,
+        defaults: GenDefaults,
+        progress: &Progress,
+    ) -> Result<(Self, Engine), String> {
+        let step = progress.step("magic prompt", Unit::Items, None);
+        let opened = opener.open(context, &step.progress())?;
+        let vision = {
+            // References shrink to 1024 px, so plan no larger.
+            let mut desc = opened.vision.clone();
+            desc.max_pixels = desc.max_pixels.min(REFERENCE_MAX_SIDE_PX.pow(2));
+            desc.max_merged = desc.max_merged.min(IMAGE_TOKENS);
+            let lora = opener.lora_dir.clone();
+            let tower = VisionTower::open_with(desc.clone(), opener.settings.clone(), move || {
+                load_magic_vision(&desc, &lora).map_err(|e| e.to_string())
+            });
+            tower.map_err(|e| e.to_string())?
+        };
+        let guides = if opener.masked {
+            let words = opened
+                .engine
+                .words()
+                .ok_or("the magic graph does not take masks")?;
+            let vocab =
+                guides(&opened.tokenizer, &opened.stop, words).map_err(|e| e.to_string())?;
+            Some(GuideCache::build(vocab).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        step.finish();
+        let worker = Self {
+            stopped: Arc::default(),
+            opener,
+            tokenizer: opened.tokenizer,
+            stop: opened.stop,
+            vision,
+            guides,
+            defaults,
+            context,
+        };
+        Ok((worker, opened.engine))
+    }
+
     fn prepare(&self, call: &mut LocalCall) -> Result<Request, Error> {
         call.wanted()?;
         let ids = std::mem::take(&mut call.ids);
@@ -332,14 +392,7 @@ impl LocalMagicPrompt {
         progress: &Progress,
         plan: Arc<LocalContext>,
     ) -> Result<Self, Error> {
-        let defaults = GenDefaults::load(lora_dir)?;
-        if defaults.repetition_penalty != 1.0 {
-            return Err(format!(
-                "local magic prompt cannot apply repetition_penalty={}",
-                defaults.repetition_penalty
-            )
-            .into());
-        }
+        let defaults = local_defaults(lora_dir)?;
         let context = plan.initial;
         let opener = Opener::new(
             [text_dir, lora_dir],
@@ -356,37 +409,8 @@ impl LocalMagicPrompt {
         let handle = std::thread::Builder::new()
             .name("tessera-magic-prompt".into())
             .spawn(move || {
-                let init = move || -> Result<_, String> {
-                    let step = progress.step("magic prompt", Unit::Items, None);
-                    let opened = opener.open(context, &step.progress())?;
-                    let vision = {
-                        // References shrink to 1024 px, so plan no larger.
-                        let mut desc = opened.vision.clone();
-                        desc.max_pixels = desc.max_pixels.min(REFERENCE_MAX_SIDE_PX.pow(2));
-                        desc.max_merged = desc.max_merged.min(IMAGE_TOKENS);
-                        let lora = opener.lora_dir.clone();
-                        let tower = VisionTower::open_with(
-                            desc.clone(),
-                            opener.settings.clone(),
-                            move || load_magic_vision(&desc, &lora).map_err(|e| e.to_string()),
-                        );
-                        tower.map_err(|e| e.to_string())?
-                    };
-                    let cache = if opener.masked {
-                        let words = opened
-                            .engine
-                            .words()
-                            .ok_or("the magic graph does not take masks")?;
-                        let vocab = guides(&opened.tokenizer, &opened.stop, words)
-                            .map_err(|e| e.to_string())?;
-                        Some(GuideCache::build(vocab).map_err(|e| e.to_string())?)
-                    } else {
-                        None
-                    };
-                    step.finish();
-                    Ok((opener, opened, vision, cache))
-                };
-                let (opener, opened, vision, cache) = match init() {
+                let (mut worker, engine) = match Worker::start(opener, context, defaults, &progress)
+                {
                     Ok(v) => {
                         let _ = ready_tx.send(Ok(()));
                         v
@@ -396,17 +420,8 @@ impl LocalMagicPrompt {
                         return;
                     }
                 };
-                let worker = Worker {
-                    stopped: status,
-                    opener,
-                    tokenizer: opened.tokenizer,
-                    stop: opened.stop,
-                    vision,
-                    guides: cache,
-                    defaults,
-                    context,
-                };
-                worker.serve(opened.engine, rx);
+                worker.stopped = status;
+                worker.serve(engine, rx);
             })?;
         ready_rx
             .recv()
@@ -489,5 +504,92 @@ impl LocalMagicPrompt {
         let call =
             |kind, text: [&str; 2], seed, limit| self.generate(kind, text, ask, (seed, limit));
         expand_as_trained(&call, &self.plan.prompts, ask, accept)
+    }
+}
+
+/// The local engine on the calling thread, for checks.
+#[doc(hidden)]
+pub struct MagicBench {
+    worker: Worker,
+    engine: Engine,
+}
+
+impl MagicBench {
+    /// Opens the engine as the pipeline does, for any call.
+    pub fn open(dir: &Path, opts: &IdeogramOptions, settings: &Settings) -> Result<Self, Error> {
+        let progress = Progress::default();
+        let platform = tessera_engine::sizer::platform(settings);
+        crate::ideogram::widen_carveout(settings, &platform.arch)?;
+        let mut opts = opts.clone();
+        opts.check()?;
+        opts.shape = crate::ideogram::fused_knobs(&opts.shape)?;
+        ready_adapter(dir, &opts, settings, &progress)?;
+        let overrides = Overrides::default();
+        let budget = (platform.memory, platform.integrated, &[][..], 0);
+        let (_, plan) = planned_bytes(dir, budget, &opts, &overrides)?;
+        // The caption call reads the longest brief.
+        let turn = t2i_user_turn("1:1", "");
+        let caption = [plan.prompts.text_to_image_caption.as_str(), &turn];
+        let (_, most) = plan.turn(caption, &[], BRIEF_TOKENS + RAW_TOKENS)?;
+        let rows = most.next_multiple_of(IMAGE_TOKENS).min(plan.limit);
+        let lora = dir.join(LORA_SUBFOLDER);
+        let defaults = local_defaults(&lora)?;
+        let text = dir.join("text_encoder");
+        let plan = Arc::new(plan);
+        let opener = Opener::new([&text, &lora], &opts, &overrides, settings, plan);
+        let (worker, engine) = Worker::start(opener, rows, defaults, &progress)?;
+        Ok(Self { worker, engine })
+    }
+
+    /// The pipeline's request for `kind`. A caption reads the brief.
+    pub fn request(&self, kind: CallKind, ask: &Ask) -> Result<Request, Error> {
+        let plan = &self.worker.opener.plan;
+        let prompts = &plan.prompts;
+        let (system, user, tokens) = match kind {
+            CallKind::Brief => (
+                &prompts.text_to_image_brief,
+                t2i_user_turn(ask.aspect_ratio, ask.prompt),
+                BRIEF_TOKENS,
+            ),
+            CallKind::Caption => (
+                &prompts.text_to_image_caption,
+                t2i_user_turn(ask.aspect_ratio, ask.prompt),
+                RAW_TOKENS,
+            ),
+            CallKind::Edit => (
+                &prompts.image_to_image,
+                i2i_user_text(ask.prompt, ask.sizes, true)?,
+                RAW_TOKENS,
+            ),
+        };
+        let (ids, rows) = plan.turn([system, &user], ask.sizes, tokens)?;
+        let context = self.worker.context;
+        if rows > context {
+            return Err(format!("the call needs {rows} rows, above the {context} opened").into());
+        }
+        let mut call = LocalCall {
+            kind,
+            ids,
+            rows,
+            images: ask.references.to_vec(),
+            seed: ask.seed,
+            limit: Allowance { tokens },
+            reply: mpsc::channel().0,
+            peer: None,
+        };
+        self.worker.prepare(&mut call)
+    }
+
+    pub fn engine(&mut self) -> &mut Engine {
+        &mut self.engine
+    }
+
+    pub fn tokenizer(&self) -> &Hf {
+        &self.worker.tokenizer
+    }
+
+    /// The brief inside a brief call's answer.
+    pub fn brief(answer: &str) -> Result<String, Error> {
+        parse_brief(answer)
     }
 }
