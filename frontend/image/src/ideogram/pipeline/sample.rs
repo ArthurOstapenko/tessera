@@ -538,7 +538,7 @@ impl Ideogram46 {
                 single = compute_adaln_mods(model, &[t_curr], hidden, layers)?;
                 Input::Host(&single[0])
             };
-            let early = TURBO_STEPS.saturating_sub(self.late_steps());
+            let early = TURBO_STEPS.saturating_sub(self.late);
             let late = early < TURBO_STEPS
                 && (idx as u128) * TURBO_STEPS as u128 >= early as u128 * steps as u128;
             let step_m = self.step_model.as_mut().expect("step model");

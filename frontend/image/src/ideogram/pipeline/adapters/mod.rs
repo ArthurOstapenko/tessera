@@ -251,7 +251,7 @@ impl Ideogram46 {
             ..Recipe::default()
         };
         let mut model = Model::open(graph, &recipe, &self.settings)?;
-        if self.late_steps() > 0 {
+        if self.late > 0 {
             model.add_variant(&late);
         }
         if !dry {

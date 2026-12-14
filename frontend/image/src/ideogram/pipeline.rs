@@ -58,8 +58,6 @@ pub(super) const MAGIC_FAILED: &str = "magic prompt could not open on this serve
 
 pub use crate::ideogram::magic::mode::MagicMode;
 
-/// Default K: INT8 QK, BF16 PV held the PSNR gate.
-const LATE_ATTENTION_STEPS: usize = 5;
 /// The VAE cache leaves memory over this divisor free.
 const VAE_MARGIN: u64 = 10;
 
@@ -94,8 +92,8 @@ pub struct IdeogramOptions {
     pub magic_prefix_cache: bool,
     /// INT8 QK and FP8 PV attention in the DiT.
     pub fp8_attention: bool,
-    /// INT8 QK, BF16 PV attention for the last K/12 steps.
-    pub fp8_attention_steps: usize,
+    /// Last K/12 steps on INT8 QK attention, `None` by chip.
+    pub fp8_attention_steps: Option<usize>,
     pub snapback: bool,
     pub verify_caption: bool,
     pub hive: HiveKeys,
@@ -137,7 +135,7 @@ impl Default for IdeogramOptions {
             magic_lookahead: 0,
             magic_prefix_cache: false,
             fp8_attention: false,
-            fp8_attention_steps: LATE_ATTENTION_STEPS,
+            fp8_attention_steps: None,
             snapback: true,
             verify_caption: true,
             hive: HiveKeys::default(),
@@ -200,6 +198,8 @@ pub struct Ideogram46 {
     step_model: Option<Model>,
     hidden: usize,
     layers: usize,
+    /// Steps of 12 on the late attention plan.
+    late: usize,
     weights: WeightPlan,
     variants: tessera_overlay::adapters::Pool<adapters::Variant>,
     dynamic: Option<adapters::Branches>,
@@ -291,15 +291,6 @@ impl Ideogram46 {
         let step_m = self.open_step(&step.progress(), dry)?;
         step.finish();
         Ok((cond, adaln, step_m, hidden, layers))
-    }
-
-    /// Late-plan steps, none when all steps run sage.
-    fn late_steps(&self) -> usize {
-        if self.opts.fp8_attention {
-            0
-        } else {
-            self.opts.fp8_attention_steps
-        }
     }
 
     fn open_magic(&self, progress: &Progress) -> Result<Option<MagicEngine>, Error> {
@@ -410,6 +401,7 @@ impl Ideogram46 {
             sizer::host_headroom()
         } / VAE_MARGIN;
         let queue = Queue::new(opts.wait, host_reserve);
+        let late = super::late_steps(opts.fp8_attention_steps, opts.fp8_attention, &platform.arch);
         let mut pipe = Self {
             dir,
             settings,
@@ -423,6 +415,7 @@ impl Ideogram46 {
             step_model: None,
             hidden: weights.dit.config.hidden as usize,
             layers: weights.dit.config.layers as usize,
+            late,
             weights,
             variants: tessera_overlay::adapters::Pool::new(limit),
             dynamic: None,
@@ -445,8 +438,8 @@ impl Ideogram46 {
             client: None,
         };
         let o = &pipe.opts;
-        let attention =
-            super::attention_policy(&o.shape, o.fp8_attention, pipe.late_steps(), &platform)?;
+        let late = o.fp8_attention_steps;
+        let attention = super::attention_policy(&o.shape, o.fp8_attention, late, &platform)?;
         progress.note(&format!("Ideogram attention policy: {attention}"));
         if will_magic && !platform.integrated {
             pipe.plan_beside(platform.memory, progress)?;

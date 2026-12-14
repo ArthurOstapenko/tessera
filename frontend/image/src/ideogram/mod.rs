@@ -96,6 +96,19 @@ pub(crate) fn step_knobs(user: &Knobs, fp8: bool) -> Result<(Knobs, Knobs), Stri
     Ok((early.then(user), late.then(user)))
 }
 
+/// INT8 QK, BF16 PV held the PSNR gate on GB10.
+const LATE_ATTENTION_STEPS: usize = 5;
+
+/// Late plan steps of 12: `given`, else per chip.
+pub(crate) fn late_steps(given: Option<usize>, fp8: bool, chip: &str) -> usize {
+    match (fp8, given) {
+        (true, _) => 0,
+        (false, Some(steps)) => steps,
+        (false, None) if chip == "sm_121" => LATE_ATTENTION_STEPS,
+        (false, None) => 0,
+    }
+}
+
 /// Sage's PV precision under `knobs` on `platform`, if it lowers.
 fn sage_pv(knobs: &Knobs, platform: &Platform) -> Option<&'static str> {
     const SAGE: &str = "flash_sage_d256";
@@ -117,9 +130,10 @@ fn sage_pv(knobs: &Knobs, platform: &Platform) -> Option<&'static str> {
 pub(crate) fn attention_policy(
     user: &Knobs,
     fp8: bool,
-    late: usize,
+    given: Option<usize>,
     platform: &Platform,
 ) -> Result<String, String> {
+    let late = late_steps(given, fp8, &platform.arch);
     let (early, late_knobs) = step_knobs(user, fp8)?;
     let sage = |pv| format!("INT8 QK / {pv} PV");
     let policy = sage_pv(&early, platform).map_or_else(|| "BF16".into(), sage);

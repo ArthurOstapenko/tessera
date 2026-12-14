@@ -147,15 +147,16 @@ fn user_knobs_win() {
         assert_eq!(early.then(&late).get("flash_sage_d256", "fp8_pv"), Some(0));
     }
     // The policy note names what each chip's plans lower to.
-    for (arch, late, want) in [
-        ("sm_121", 0, "INT8 QK / FP8 PV"),
-        ("sm_121", 5, "BF16, late INT8 QK / BF16 PV (5/12)"),
-        ("sm_90", 0, "INT8 QK / BF16 PV"),
-        ("apple9", 5, "BF16"),
+    let (late, fp8_pv) = ("BF16, late INT8 QK / BF16 PV (5/12)", "INT8 QK / FP8 PV");
+    for (backend, arch, want) in [
+        ("cuda", "sm_121", [fp8_pv, late, late]),
+        ("cuda", "sm_120", [fp8_pv, "BF16", late]),
+        ("cuda", "sm_90", ["INT8 QK / BF16 PV", "BF16", late]),
+        ("metal", "apple9", ["BF16"; 3]),
     ] {
-        let mut presets = tessera_engine::Platform::presets().into_iter();
-        let platform = presets.find(|p| p.arch == arch).unwrap();
-        let got = super::attention_policy(&Default::default(), late == 0, late, &platform);
-        assert_eq!(got.unwrap(), want, "{arch}");
+        let platform = tessera_engine::Platform::preset(backend, arch).unwrap();
+        let p = |fp8, given| super::attention_policy(&Default::default(), fp8, given, &platform);
+        let got = [p(true, None), p(false, None), p(false, Some(5))];
+        assert_eq!(got.map(Result::unwrap), want, "{arch}");
     }
 }

@@ -92,7 +92,7 @@ impl Ideogram46 {
         let dit = &self.weights.dit;
         plan_max(&mut cond, &dit.cond.graph)?;
         plan_max(&mut adaln, &dit.adaln.graph)?;
-        for variant in 0..=usize::from(self.late_steps() > 0) {
+        for variant in 0..=usize::from(self.late > 0) {
             step.use_variant(variant);
             plan_max(&mut step, &dit.step.graph)?;
         }
@@ -167,7 +167,7 @@ impl Ideogram46 {
             return Ok(());
         }
         let (side, most) = (self.opts.largest.min(1024), self.opts.largest);
-        let (hidden, layers, late) = (self.hidden, self.layers, self.late_steps() > 0);
+        let (hidden, layers, late) = (self.hidden, self.layers, self.late > 0);
         let ids = caption_ids(&self.rules.tokenizer, &[("", false, false)])?.remove(0);
         let (bucket, pad, cond_h, img_ind) = self.condition(&ids, (Vec::new(), 0))?;
         let none = "ideogram: no transformer to warm";

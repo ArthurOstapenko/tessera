@@ -142,12 +142,11 @@ fn open_ideogram(load: &Load, settings: Settings) -> Result<(), String> {
     opts.magic_prefix_cache = load.on("--magic-prompt-prefix-cache");
     opts.device_euler = load.on("--device-euler");
     opts.fp8_attention = load.on("--fp8-attention");
-    opts.fp8_attention_steps = load.count("--fp8-attention-steps", opts.fp8_attention_steps);
+    let late = load.given("--fp8-attention-steps");
+    opts.fp8_attention_steps = late.and_then(|n| n.parse().ok());
     opts.shape = o.knobs();
     opts.warm = o.warm;
-    if load.on("--no-snapback") {
-        opts.snapback = false;
-    }
+    opts.snapback = !load.on("--no-snapback");
     if load.on("--no-verify-caption") {
         opts.verify_caption = false;
     }
