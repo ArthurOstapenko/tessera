@@ -123,6 +123,11 @@ impl OverlayOffer {
         })
     }
 
+    /// Base weights that an overlay with a nonzero scale changes.
+    pub fn targets(&self) -> impl Iterator<Item = &str> {
+        self.terms.keys().map(String::as_str)
+    }
+
     /// Fails on NaN or Inf in any LoRA factor.
     pub fn check_factors(&self) -> Result<(), Failure> {
         for file in &self.files {

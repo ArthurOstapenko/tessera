@@ -61,7 +61,8 @@ impl<'a> Format<'a> {
         }
         let mut rows = RowFp8::open(&dir.join("transformer"))?;
         let nf4 = rows.has_nf4();
-        let native = explicit || (requested == "auto" && layout != Layout::Portable && !active);
+        // A LoRA's matrices get new codes in the same form.
+        let native = explicit || (requested == "auto" && layout != Layout::Portable);
         let native = native && rows.covers();
         if explicit && !native {
             return Err(format!(
@@ -244,8 +245,13 @@ impl WeightPlan {
             forms
         };
         let source = if self.nf4 { "NF4 via BF16, " } else { "" };
+        let note = self
+            .dit
+            .note
+            .as_deref()
+            .map_or(String::new(), |n| format!("; {n}"));
         format!(
-            "Ideogram weights: {source}DiT {} step {:?}, conditioning {:?}, AdaLN {:?}, text {} {:?}, VAE bf16, stage bytes {:?}",
+            "Ideogram weights: {source}DiT {} step {:?}, conditioning {:?}, AdaLN {:?}, text {} {:?}, VAE bf16, stage bytes {:?}{note}",
             self.dit_dtype,
             counts(&self.dit.step.graph, &self.dit.step.pins),
             counts(&self.dit.cond.graph, &self.dit.cond.pins),

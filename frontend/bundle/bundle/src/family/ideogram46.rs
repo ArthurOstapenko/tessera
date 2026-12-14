@@ -4,7 +4,7 @@ mod storage;
 use storage::Format;
 pub use storage::{Layout, WeightPlan, stage_bytes};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
@@ -19,6 +19,7 @@ use tessera_engine::ideogram46::{
     Config, MAX_ADALN_STEPS, adaln_program, cond_program, step_program,
 };
 use tessera_engine::mxfp8_rs::{Mxfp8Rs, Mxfp8TileRs, assemble, assemble_tiled};
+use tessera_engine::storage::Form;
 use tessera_engine::{Filed, Graph, PathSeg, Pins};
 use tessera_overlay::{OverlayOffer, OverlaySpec};
 
@@ -191,6 +192,8 @@ struct IdeogramOffer {
     num_taps: usize,
     /// Body weights kept as row-scaled FP8.
     native: Option<RowFp8>,
+    /// Body weights a LoRA changes, with new FP8 codes.
+    merged: HashSet<String>,
 }
 
 impl IdeogramOffer {
@@ -200,6 +203,7 @@ impl IdeogramOffer {
         num_taps: usize,
         features: usize,
         rows: Option<RowFp8>,
+        touched: &HashSet<String>,
     ) -> Result<Self> {
         let raw = inner.slices();
         let by_name: HashMap<String, Slice> =
@@ -262,15 +266,24 @@ impl IdeogramOffer {
         }
         let mut slices = raw;
         slices.extend(extra);
+        let mut merged = HashSet::new();
         if let Some(src) = &rows {
             for s in &mut slices {
-                if NATIVE_FP8.iter().any(|b| s.name.ends_with(b)) {
-                    s.stored = if src.tiled {
-                        Stored::Form(&Mxfp8TileRs)
-                    } else {
-                        Stored::Form(&Mxfp8Rs)
-                    };
+                if !NATIVE_FP8.iter().any(|b| s.name.ends_with(b)) {
+                    continue;
                 }
+                let alias = alias_o.get(&s.name).unwrap_or(&s.name);
+                let parts = fused_qkv
+                    .get(&s.name)
+                    .map_or(std::slice::from_ref(alias), |p| &p[..]);
+                if parts.iter().any(|p| touched.contains(p)) {
+                    merged.insert(s.name.clone());
+                }
+                s.stored = if src.tiled {
+                    Stored::Form(&Mxfp8TileRs)
+                } else {
+                    Stored::Form(&Mxfp8Rs)
+                };
             }
         }
         Ok(Self {
@@ -280,6 +293,7 @@ impl IdeogramOffer {
             alias_o,
             num_taps,
             native: rows,
+            merged,
         })
     }
 
@@ -295,10 +309,20 @@ impl IdeogramOffer {
             Some(r) if Some(r) != whole => {
                 Err(CpError::Format(format!("{name}: FP8 rows read whole")))
             }
+            _ if self.merged.contains(name) => self.requantised(name, src.tiled),
             _ => match self.fused_qkv.get(name) {
                 Some(parts) => src.bytes(&parts.each_ref().map(String::as_str)),
                 None => src.bytes(&[self.alias_o.get(name).map_or(name, String::as_str)]),
             },
+        })
+    }
+
+    /// Merged floats as FP8 codes with one scale per row.
+    fn requantised(&self, name: &str, tiled: bool) -> CpResult<Vec<u8>> {
+        let (shape, w) = (&self.slice_of(name)?.shape, self.floats(name)?);
+        Ok(match tiled {
+            true => Mxfp8TileRs.pack_shape(shape, &w),
+            false => Mxfp8Rs.pack_shape(shape, &w),
         })
     }
 
@@ -684,6 +708,8 @@ pub struct Transformer {
     pub adaln: Stage,
     pub step: Stage,
     pub config: Config,
+    /// The FP8 matrices a LoRA re-quantised, if any.
+    pub note: Option<String>,
 }
 
 /// The block matmuls that may store NVFP4.
@@ -866,23 +892,25 @@ fn build_transformer(
     }
     let taps = (features / text_hidden) as usize;
     let base = tessera_bundle_core::offer(&dir.join("transformer"), None)?;
+    let mut touched = HashSet::new();
     let with_lora: Box<dyn Offer> = if loras.is_empty() {
         base
     } else {
         let merged = OverlayOffer::open(base, loras)?;
         merged.check_factors()?;
+        touched.extend(merged.targets().map(str::to_owned));
         Box::new(merged)
     };
     let target = match format.native {
         Some(_) => None,
         None => Some(pick_repack(format.dtype, config.layers)?),
     };
-    let adapted: Arc<dyn Offer> = Arc::new(IdeogramOffer::new(
-        with_lora,
-        taps,
-        features as usize,
-        format.native,
-    )?);
+    let adapted = IdeogramOffer::new(with_lora, taps, features as usize, format.native, &touched)?;
+    let merged = adapted.merged.len();
+    let note = (merged > 0).then(|| {
+        format!("LoRA changes FP8 DiT matrices: {merged} re-quantised with row scales, the rest keep their FP8 codes")
+    });
+    let adapted: Arc<dyn Offer> = Arc::new(adapted);
     let rules = repo("ideogram46").ok_or("missing Ideogram weight rules")?;
 
     let cond_graph = cond_program(&config, max_text, max_ref);
@@ -914,5 +942,6 @@ fn build_transformer(
         adaln,
         step,
         config,
+        note,
     })
 }

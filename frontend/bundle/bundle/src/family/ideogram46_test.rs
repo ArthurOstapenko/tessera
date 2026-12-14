@@ -4,7 +4,7 @@ use crate::names::repo;
 use tessera_bundle_core::arch::parse_keys;
 use tessera_bundle_core::testing::{St, pin_form, rule_slices};
 use tessera_checkpoint::Stored;
-use tessera_engine::{Bf16, Linear, Weight, form::named, ideogram46::*, qwen3_vl};
+use tessera_engine::{Linear, Weight, form::named, ideogram46::*, qwen3_vl};
 use tessera_overlay::OverlaySpec;
 use tessera_testkit::Scratch;
 
@@ -120,13 +120,17 @@ fn plans_lora() {
         };
         assert!(open("fp8", Layout::Portable, 0.).is_err());
         assert!(open("fp8_tile", Layout::Tiled, 1.).is_err());
-        let mx = "mxfp8_tile";
-        let [native, repacked] = ["fp8_tile", mx].map(|dt| stage_bytes(&dir, dt, "bf16").unwrap());
-        assert!(native[0] > repacked[0]);
-        for (scale, name) in [(0., "mxfp8_tile_rs"), (0.7, mx), (1., mx)] {
+        let native = stage_bytes(&dir, "fp8_tile", "bf16").unwrap();
+        let (name, mut kept) = ("mxfp8_tile_rs", None);
+        for scale in [0., 0.7, 1.] {
             let plan = open("auto", Layout::Tiled, scale).unwrap();
-            assert_eq!(plan.stages, if scale == 0. { native } else { repacked });
+            // Changed matrices get new codes in the same form.
+            assert_eq!(plan.stages, native);
+            assert_eq!(plan.dit.note.is_some(), scale != 0.);
             let step = &plan.dit.step;
+            let offer = step.weights.offer().unwrap();
+            let other = offer.packed("layers.1.attention.qkv.weight").unwrap();
+            assert_eq!(kept.get_or_insert_with(|| other.clone()), &other);
             if scale == 0. {
                 let spec = OverlaySpec::new(&path, 0.5);
                 assert!(plan.dynamic(std::slice::from_ref(&spec)).is_err());
@@ -161,13 +165,11 @@ fn plans_lora() {
             }
             let pin = pin_form(&step.graph, &step.pins, "layers.0.qkv");
             assert_eq!(pin, Some(name));
-            let raw = step.weights.offer().unwrap().packed(QKV).unwrap();
-            let form = named(if scale == 0. { name } else { "bf16" }).unwrap();
-            let base = 1.0 + 1.0 / 128.;
-            assert_eq!(form.unpack(&raw, 0), base);
-            let expected = f32::from(Bf16::from(base + 2. * scale));
-            assert_eq!(form.unpack(&raw, 256 * 256), expected);
-            assert_eq!(form.unpack(&raw, 512 * 256), base);
+            let (raw, base) = (offer.packed(QKV).unwrap(), 1.0 + 1.0 / 128.);
+            for (at, want) in [(0, base), (256 * 256, base + 2. * scale), (512 * 256, base)] {
+                let got = named(name).unwrap().unpack(&raw, at);
+                assert!((got - want).abs() <= want / 128., "{scale}: {got} at {at}");
+            }
         }
     }
 }

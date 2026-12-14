@@ -377,11 +377,14 @@ impl Ideogram46 {
         } else {
             let mut specs = self.opts.loras.clone();
             specs.extend_from_slice(&s.specs);
-            v.merged = Some(
-                self.weights
-                    .merged(&self.dir, &self.overrides, &specs)
-                    .map_err(invalid)?,
-            );
+            let merged = self
+                .weights
+                .merged(&self.dir, &self.overrides, &specs)
+                .map_err(invalid)?;
+            if let Some(note) = &merged.note {
+                Progress::default().note(note);
+            }
+            v.merged = Some(merged);
             if mode == Policy::Cached && self.opts.adapters.disk.is_some() {
                 let key = s.storage_key(&self.opts.loras)?;
                 v.disk_key = Some((format!("ideogram46/{key}/{:?}", self.overrides), s.clone()));
