@@ -27,12 +27,10 @@ fn glm53_gb10x4_reads() {
         ("--moe", Some("tp")),
         ("--sums", Some("arx")),
     ] {
-        assert!(
-            flags
-                .iter()
-                .any(|(f, v)| f == want.0 && v.as_deref() == want.1),
-            "missing flag {want:?}"
-        );
+        let found = flags
+            .iter()
+            .any(|(f, v)| f == want.0 && v.as_deref() == want.1);
+        assert!(found, "missing flag {want:?}");
     }
 }
 
@@ -113,10 +111,12 @@ fn hy4_flash_profiles_resolve() {
 
 #[test]
 fn ideogram_profiles() {
-    // CUDA's totals on a 32 GB RTX 5090 and GB10.
+    // CUDA totals of RTX 5090, GB10, RTX 4090 and H100.
     for (quant, arch, mib, integrated, want) in [
         ("nf4", "sm_120a", 32_120, false, "blackwell"),
         ("fp8", "sm_121", 122_572, true, "gb10"),
+        ("nf4", "sm_89", 24_217, false, "int4"),
+        ("nf4", "sm_90", 81_089, false, "base"),
     ] {
         let recipes = Path::new(env!("CARGO_MANIFEST_DIR")).join("../command/recipe");
         let path = recipes.join(format!("ideogram-4.6-dev-{quant}.toml"));

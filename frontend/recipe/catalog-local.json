@@ -63,9 +63,10 @@
     {
      "recipe": "ideogram-4.6-dev-nf4",
      "needs": {
-      "bytes": 11100000000,
+      "bytes": 18500000000,
       "profiles": {
-       "blackwell": 25200000000
+       "blackwell": 25200000000,
+       "int4": 11100000000
       },
       "arch": "ideogram46",
       "tesserax": ">=0.4.8"
