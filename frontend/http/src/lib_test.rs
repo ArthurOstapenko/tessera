@@ -130,16 +130,19 @@ fn refused_requests() {
         assert!(out.starts_with(&format!("HTTP/1.1 {status} ")), "{out}");
         assert!(out.contains(&format!(r#""code":{status}"#)), "{out}");
     }
-    // Upload paths take `max_upload`, others `max_body`.
+    // Upload paths take `max_upload`, also below `max_body`.
+    let mut small = Limits::default();
+    (small.max_body, small.uploads, small.max_upload) = (64, &["/echo"], 16);
+    let caps = (small.body_cap("/echo"), small.body_cap("/other"));
+    assert_eq!(caps, (16, 64));
     let fits = format!(
         "POST /echo HTTP/1.1\r\nConnection: close\r\nContent-Length: 100\r\n\r\n{:100}",
         ""
     );
     assert!(exchange(&fits).contains(r#"{"len":100}"#));
-    assert!(
-        exchange(cases[0].0).contains("above 64 bytes")
-            && exchange(cases[1].0).contains("above 128 bytes")
-    );
+    let (body, upload) = (exchange(cases[0].0), exchange(cases[1].0));
+    assert!(body.contains("above 64 bytes"), "{body}");
+    assert!(upload.contains("above 128 bytes"), "{upload}");
     // OpenAI's words: a string `type`, a string or null `code`.
     let image = exchange("POST /v1/images/edits HTTP/1.1\r\nContent-Length: 65\r\n\r\n");
     assert!(image.contains(r#""code":null"#) && image.contains(r#""invalid_request_error""#));

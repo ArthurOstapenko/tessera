@@ -397,7 +397,7 @@ impl Limits {
     /// The most body bytes a request to `path` may send.
     fn body_cap(&self, path: &str) -> usize {
         match self.uploads.contains(&path) {
-            true => self.max_upload.max(self.max_body),
+            true => self.max_upload,
             false => self.max_body,
         }
     }
