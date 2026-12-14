@@ -1,7 +1,8 @@
 use crate::ideogram46::*;
 use std::collections::HashMap;
 use tessera_interp::Tensor;
-use tessera_lower::{Device, Pick, Recipe, Settings, View, lower};
+use tessera_lower::form::BF16_FORM;
+use tessera_lower::{Device, Knobs, Pick, Recipe, Settings, View, lower};
 use tessera_models_core::keys::{Keys, Offered};
 use tessera_rules as _;
 use tessera_testkit::{Noise, weights_with};
@@ -102,7 +103,7 @@ fn silu(x: &[f64]) -> Vec<f64> {
 }
 
 /// Interleaved MRoPE on the halves of each head.
-fn mrope(x: &mut [f64], pos: &[[u32; 3]], c: &Config) {
+fn mrope(x: &mut [f64], pos: &[[u32; 3]], c: &Config, bf16: bool) {
     let (d, half) = (c.head_dim as usize, c.head_dim as usize / 2);
     let [_, h_end, w_end] = c.mrope_section.map(|s| 3 * s as usize);
     for (row, p) in x.chunks_mut(c.hidden as usize).zip(pos) {
@@ -115,6 +116,8 @@ fn mrope(x: &mut [f64], pos: &[[u32; 3]], c: &Config) {
                 };
                 let inv = f64::from(c.rope_theta).powf(-2.0 * i as f64 / d as f64);
                 let (s, co) = (f64::from(p[axis]) * inv).sin_cos();
+                let round = |v: f64| f64::from(BF16_FORM.roundtrip(&[v as f32])[0]);
+                let [s, co] = [s, co].map(|v| if bf16 { round(v) } else { v });
                 let (a, b) = (head[i], head[i + half]);
                 head[i] = a * co - b * s;
                 head[i + half] = b * co + a * s;
@@ -172,7 +175,14 @@ fn embed(c: &Config, p: &Params, [llm, refs, img, t]: [Vec<f64>; 4]) -> [Vec<f64
 }
 
 /// The image rows' velocity from the reference forward.
-fn velocity(c: &Config, p: &Params, rows: &[f64], mods: &[f64], pos: &[[u32; 3]]) -> Vec<f64> {
+fn velocity(
+    c: &Config,
+    p: &Params,
+    rows: &[f64],
+    mods: &[f64],
+    pos: &[[u32; 3]],
+    bf16: bool,
+) -> Vec<f64> {
     let (h, d) = (c.hidden as usize, c.head_dim as usize);
     let scale = |v: f64, s: f64| v * (1.0 + s);
     let gate = |v: f64, g: f64| v * g.tanh();
@@ -195,8 +205,8 @@ fn velocity(c: &Config, p: &Params, rows: &[f64], mods: &[f64], pos: &[[u32; 3]]
         };
         let mut q = gain(&rms(&part(0), d, 1e-5), "q_norm");
         let mut k = gain(&rms(&part(1), d, 1e-5), "k_norm");
-        mrope(&mut q, pos, c);
-        mrope(&mut k, pos, c);
+        mrope(&mut q, pos, c, bf16);
+        mrope(&mut k, pos, c, bf16);
         let o = linear(p, &attend(&q, &k, &part(2), c), &w("o"));
         let a = channels(&norm(&o, "attn_norm2"), m(1), gate);
         x.iter_mut().zip(a).for_each(|(v, a)| *v += a);
@@ -234,7 +244,7 @@ fn random(g: &Graph, seed: u64, p: &mut Params) -> Vec<Tensor> {
 }
 
 /// Runs `g` on the host CPU backend at its bounds.
-fn on_host(g: &Graph, weights: &[Tensor], inputs: &[Tensor]) -> Vec<Vec<f64>> {
+fn on_host(g: &Graph, weights: &[Tensor], inputs: &[Tensor], shape: Knobs) -> Vec<Vec<f64>> {
     let mut sizes = Vec::new();
     for d in &g.dims {
         if let Size::Bounded(n) = d.size {
@@ -245,7 +255,11 @@ fn on_host(g: &Graph, weights: &[Tensor], inputs: &[Tensor]) -> Vec<Vec<f64>> {
         backend: Pick::Cpu,
         ..tessera_run::testing::host()
     };
-    let device = Device::guess(&settings).with(&Recipe::default());
+    let recipe = Recipe {
+        shape,
+        ..Recipe::default()
+    };
+    let device = Device::guess(&settings).with(&recipe);
     let mut runner = tessera_run::open(lower(g, 0, &sizes, &device).unwrap(), &settings).unwrap();
     for (at, w) in weights.iter().enumerate() {
         runner.load(at as u32, w.view()).unwrap();
@@ -286,11 +300,11 @@ fn graphs_match_f64() {
     let t_sin = Tensor::f32(vec![1, h], sinusoidal(0.7, h));
     let [rows, ind, mods] = embed(&c, &p, [&llm, &refs, &img, &t_sin].map(wide));
     let ids = Tensor::u32(vec![2], vec![0, 1]);
-    let got = on_host(&graphs[0], &cw, &[llm, refs, ids]);
+    let got = on_host(&graphs[0], &cw, &[llm, refs, ids], Knobs::default());
     let n = (TEXT + REFS) * h;
     close(&got[..2].concat(), &rows[..n], "conditioning");
     close(&got[2], &ind, "indicator");
-    let mut mod_all = on_host(&graphs[1], &aw, &[t_sin]).concat();
+    let mut mod_all = on_host(&graphs[1], &aw, &[t_sin], Knobs::default()).concat();
     close(&mod_all, &mods, "modulation");
     // Gates are tanh of the second and fourth quarters.
     for q in (1..4 * c.layers as usize).step_by(2) {
@@ -320,10 +334,12 @@ fn graphs_match_f64() {
         Tensor::u32(vec![pos.len(), 3], pos.concat()),
         Tensor::u32(vec![pos.len(), 2], bounds),
     ];
-    let got = on_host(&graphs[2], &sw, &inputs);
-    close(
-        &got[0],
-        &velocity(&c, &p, &rows, &mods, &pos[PAD..]),
-        "velocity",
-    );
+    // `rope:bf16` rounds cosines and sines as the reference does.
+    for bf16 in [0, 1] {
+        let mut knobs = Knobs::default();
+        knobs.set("rope:bf16", bf16).unwrap();
+        let got = on_host(&graphs[2], &sw, &inputs, knobs);
+        let want = velocity(&c, &p, &rows, &mods, &pos[PAD..], bf16 == 1);
+        close(&got[0], &want, "velocity");
+    }
 }

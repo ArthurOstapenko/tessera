@@ -163,6 +163,11 @@ impl IdeogramOptions {
         if self.magic_lookahead > 0 && (self.magic_slots != 1 || self.magic_prefix_cache) {
             return Err("Magic Prompt lookup needs one slot and a private KV cache".into());
         }
+        if self.device_euler && super::Rounding::of(&self.shape).bf16_velocity() == 1 {
+            return Err(
+                "--device-euler keeps the velocity in f32: unset ideogram:bf16_velocity".into(),
+            );
+        }
         if self.magic_slots == 0 || u32::try_from(self.magic_slots).is_err() {
             return Err("--magic-prompt-slots needs a nonzero u32 slot count".into());
         }

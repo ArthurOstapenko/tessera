@@ -13,6 +13,7 @@ namespace {
 constexpr u32 SP_WQ_BF16 = 1u << 0u;
 constexpr u32 SP_WK_BF16 = 1u << 1u;
 constexpr u32 SP_INTERLEAVED = 1u << 2u;
+constexpr u32 SP_COS_BF16 = 1u << 3u;
 
 // K means, or MRoPE frequencies and axes.
 union SageTab {
@@ -63,6 +64,7 @@ TESSERA_FN void sage_angles(const SagePrepSmem& sm, const QkRope& rp, u32 row, b
         float red = fmaf(-turns, SP_PI2_A, angle);
         red = fmaf(-turns, SP_PI2_C, fmaf(-turns, SP_PI2_B, red));
         __sincosf(red, &s4[j], &c4[j]);
+        if ((rp.flags & SP_COS_BF16) != 0u) qk_rope_bf16(&s4[j], &c4[j]);
     }
 #pragma unroll
     for (u32 j = 0u; j < 8u; j++) {

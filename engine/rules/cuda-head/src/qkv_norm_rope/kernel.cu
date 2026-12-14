@@ -18,6 +18,7 @@ constexpr u32 QNR_WK_BF16 = 1u << 2u;
 constexpr u32 QNR_OUT_BF16 = 1u << 3u;
 constexpr u32 QNR_INTERLEAVED = 1u << 4u;
 constexpr u32 QNR_HAS_K = 1u << 5u;
+constexpr u32 QNR_COS_BF16 = 1u << 6u;
 
 TESSERA_FN float4 qnr_ld4(const void* p, u64 idx4, bool bf16) {
     if (bf16) {
@@ -141,6 +142,7 @@ extern "C" __global__ __launch_bounds__(QNR_THREADS, QNR_MIN_BLK) void cuda_qkv_
         float inv_f = qk_rope_freq(QK_ROPE(w_q, w_k, coords), tid, width, interleaved, axis);
         float pos = (axis < axes) ? float(coords[u64(row) * u64(axes) + u64(axis)]) : 0.0f;
         qk_rope_sincos(pos * inv_f, &sm_sin[tid], &sm_cos[tid]);
+        if ((flags & QNR_COS_BF16) != 0u) qk_rope_bf16(&sm_sin[tid], &sm_cos[tid]);
     }
     prim::block_sync();
 

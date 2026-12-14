@@ -508,6 +508,10 @@ fn match_fused_qkv_prep(tree: &Tree, at: T, site: &sites::Attend, x_bf16: bool) 
         src_stride: v_stride,
         v_off,
     } = match_qkv_rope(tree, at, site, x_bf16)?;
+    // BF16 angles from `rope:bf16` need the separate MRoPE kernel.
+    if q.cos_bf16 {
+        return None;
+    }
     let kernel = PackedD256Fp8QkvPrep {
         m: a.queries,
         heads: a.heads,

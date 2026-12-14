@@ -22,6 +22,7 @@ const F_WK_BF16: u32 = 1 << 2;
 const F_OUT_BF16: u32 = 1 << 3;
 const F_INTERLEAVED: u32 = 1 << 4;
 const F_HAS_K: u32 = 1 << 5;
+const F_COS_BF16: u32 = 1 << 6;
 
 fn is_bf16(form: &dyn Stored) -> Option<bool> {
     match form.name() {
@@ -81,6 +82,7 @@ struct QkvNormMrope {
     out_bf16: bool,
     interleaved: bool,
     has_k: bool,
+    cos_bf16: bool,
 }
 
 impl QkvNormMrope {
@@ -92,6 +94,7 @@ impl QkvNormMrope {
             (self.out_bf16, F_OUT_BF16),
             (self.interleaved, F_INTERLEAVED),
             (self.has_k, F_HAS_K),
+            (self.cos_bf16, F_COS_BF16),
         ])
     }
 
@@ -196,6 +199,8 @@ pub struct MropeHead {
     pub x_bf16: bool,
     pub w_bf16: bool,
     pub out_bf16: bool,
+    /// `rope:bf16`: cosines and sines rounded to BF16.
+    pub cos_bf16: bool,
 }
 
 fn peel_qkv_slice(
@@ -249,6 +254,7 @@ pub(crate) fn match_mrope_head(tree: &Tree, at: T) -> Option<MropeHead> {
     let x_bf16 = is_bf16(tree.node(src).form)?;
     let w_bf16 = is_bf16(tree.node(weight).form)?;
     let out_bf16 = is_bf16(writable(tree.node(at).form))?;
+    let target = tessera_lower::plan_target(tree, positions);
     Some(MropeHead {
         src,
         norm_node: norm_t,
@@ -267,6 +273,7 @@ pub(crate) fn match_mrope_head(tree: &Tree, at: T) -> Option<MropeHead> {
         x_bf16,
         w_bf16,
         out_bf16,
+        cos_bf16: tree.knobs.at("rope", "bf16", &target) == Some(1),
     })
 }
 
@@ -328,6 +335,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             out_bf16: cur.out_bf16,
             interleaved: cur.interleaved,
             has_k: true,
+            cos_bf16: cur.cos_bf16,
         };
         drafts.push(
             Draft::new(pair, [cur.src, cur.weight, q.weight, cur.coords], len)
@@ -354,6 +362,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         out_bf16: cur.out_bf16,
         interleaved: cur.interleaved,
         has_k: false,
+        cos_bf16: cur.cos_bf16,
     };
     drafts.push(Draft::new(single, [cur.src, cur.weight, cur.coords], len).choice(1));
     Some(drafts)

@@ -493,6 +493,7 @@ impl Ideogram46 {
         let mut mods = None;
         let on_device =
             self.opts.device_euler && self.hook.is_none() && d.uncond.is_none() && steps > 1;
+        let round = crate::ideogram::Rounding::of(&self.opts.shape).bf16_velocity() == 1;
         if on_device && self.integration.is_none() {
             self.integration = Some(super::warm::integrators(
                 self.rules.max_img as u64,
@@ -509,7 +510,9 @@ impl Ideogram46 {
                     .map(|k| sched.at(k, steps))
                     .collect();
                 let model = self.adaln_model.as_mut().expect("adaln model");
-                let cache = self.mods.get(model, &ts, hidden, layers)?;
+                let cache = self
+                    .mods
+                    .get(model, &ts, hidden, layers, &self.opts.shape)?;
                 mods = Some((ts, cache));
             }
             let (times, cache) = mods.as_ref().expect("the current chunk");
@@ -535,7 +538,7 @@ impl Ideogram46 {
                 Input::Resident(&cache[idx - first])
             } else {
                 let model = self.adaln_model.as_mut().expect("adaln model");
-                single = compute_adaln_mods(model, &[t_curr], hidden, layers)?;
+                single = compute_adaln_mods(model, &[t_curr], hidden, layers, &self.opts.shape)?;
                 Input::Host(&single[0])
             };
             let early = TURBO_STEPS.saturating_sub(self.late);
@@ -573,10 +576,10 @@ impl Ideogram46 {
                 }
                 continue;
             }
-            let pos_v = run_step(step_m, &d.cond, &z, mod_all, held.as_ref())?;
+            let pos_v = run_step(step_m, &d.cond, &z, mod_all, held.as_ref(), round)?;
             let mut v = match &d.uncond {
                 Some(uncond) => {
-                    let mut base = run_step(step_m, uncond, &z, mod_all, None)?;
+                    let mut base = run_step(step_m, uncond, &z, mod_all, None, round)?;
                     for (b, p) in base
                         .view_mut()
                         .as_f32_mut()?

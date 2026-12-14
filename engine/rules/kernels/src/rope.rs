@@ -19,6 +19,8 @@ tessera_lower::knob_table! {
     threads, knob 1..=1024, unset;
     // 0: PyTorch's f32 angle product, not reduced mod 2pi.
     reduce = 1, knob 0..=1;
+    // 1: cosines and sines rounded to BF16, as in PyTorch.
+    bf16 = 0, knob 0..=1;
 }
 
 fn line_or_grid(len: usize, threads: usize) -> Shape {
@@ -91,6 +93,14 @@ fn rope_product(pos: u32, pair: u32, width: u32, theta: f32) -> f32 {
     pos as f32 * turn
 }
 
+/// `x`, or `x` rounded to BF16 with ties to even.
+#[kernel]
+fn rope_bf16(x: f32, round: bool) -> f32 {
+    let b = x.to_bits();
+    let r = f32::from_bits((b + 0x7fff + ((b >> 16u32) & 1)) & 0xffff_0000);
+    if round { r } else { x }
+}
+
 /// One thread per position and pair: its cosine and sine.
 #[kernel]
 fn angles(
@@ -101,6 +111,7 @@ fn angles(
     theta: f32,
     turned: u32,
     #[build] reduce: bool,
+    #[build] bf16: bool,
 ) {
     let pairs = width / 2;
     let at = gid() / pairs;
@@ -114,16 +125,16 @@ fn angles(
         rope_product(positions[at as u64], pair, width, theta)
     };
     let angle = if pair < turned { phase } else { 0.0 };
-    out[(at * width + 2 * pair) as u64] = cos(angle);
-    out[(at * width + 2 * pair + 1) as u64] = sin(angle);
+    out[(at * width + 2 * pair) as u64] = rope_bf16(cos(angle), bf16);
+    out[(at * width + 2 * pair + 1) as u64] = rope_bf16(sin(angle), bf16);
 }
 
 /// Each position's cosine and sine, per pair.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    angles(self.reduce),
+    angles(self.reduce, self.bf16),
     threads = line_or_grid(self.count * self.width / 2, self.threads),
-    source_key = tessera_lower::source_key(self.reduce),
+    source_key = tessera_lower::source_key((self.reduce, self.bf16)),
     shared,
 )]
 pub(crate) struct Angles {
@@ -134,6 +145,8 @@ pub(crate) struct Angles {
     pub threads: usize,
     /// Reduce the phase mod 2pi, else the plain f32 product.
     pub reduce: bool,
+    /// Round each cosine and sine to BF16.
+    pub bf16: bool,
 }
 
 /// One thread per position and pair: multi-axis cosine and sine.
@@ -149,6 +162,7 @@ fn mrope_angles<const INTERLEAVED: bool>(
     s1: u32,
     s2: u32,
     #[build] reduce: bool,
+    #[build] bf16: bool,
 ) {
     let pairs = width / 2;
     let at = gid() / pairs;
@@ -185,14 +199,14 @@ fn mrope_angles<const INTERLEAVED: bool>(
     } else {
         rope_product(pos, section_pair, denom, theta)
     };
-    out[(at * width + 2 * pair) as u64] = cos(angle);
-    out[(at * width + 2 * pair + 1) as u64] = sin(angle);
+    out[(at * width + 2 * pair) as u64] = rope_bf16(cos(angle), bf16);
+    out[(at * width + 2 * pair + 1) as u64] = rope_bf16(sin(angle), bf16);
 }
 
 /// Multi-axis cosine and sine per position and pair.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    mrope_angles(self.reduce),
+    mrope_angles(self.reduce, self.bf16),
     variant = self.interleaved,
     name = if self.interleaved { "mrope_interleaved_angles" } else { "mrope_angles" },
     threads = self.count * self.width / 2,
@@ -209,6 +223,8 @@ pub(crate) struct MropeAngles {
     pub interleaved: bool,
     /// Reduce the phase mod 2pi, else the plain f32 product.
     pub reduce: bool,
+    /// Round each cosine and sine to BF16.
+    pub bf16: bool,
 }
 
 /// Rotates pairs in place, by the second input's angles.
@@ -769,6 +785,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 turned: turned.map_or(width / 2, |t| t as usize),
                 threads,
                 reduce: tune.reduce() != 0,
+                bf16: tune.bf16() != 0,
             };
             (
                 Draft::new(angles, [op], op_len * width),
@@ -797,6 +814,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 s2: sections[2] as usize,
                 interleaved,
                 reduce: tune.reduce() != 0,
+                bf16: tune.bf16() != 0,
             };
             (
                 Draft::new(angles, [op], positions * width),

@@ -107,7 +107,7 @@ pub use tessera_lower::module::{BASES, Entry as KnobEntry, MODULES, Target};
 pub use tessera_lower::{
     Compute, Dtype, Filed, KNOB_TABLES, KnobRead, KnobTable, Knobs, Pick, Pins, Plan, Platform,
     Recipe, Report, SITES, Settings, Site, Slot, Tag, Wants, Weight, WeightShare, form,
-    kept_row_widths, knobs, labels, rules,
+    kept_row_widths, knob_table, knobs, labels, rules,
 };
 pub use tessera_mem::{block, bnb, ec_mxfp8, form as storage, mxfp8, trellis};
 pub use tessera_mem::{mxfp8_rs, mxfp8_tile};
