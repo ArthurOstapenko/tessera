@@ -3378,7 +3378,11 @@ dependencies = [
  "serde",
  "serde_json",
  "tessera-interp",
+ "tessera-lower",
  "tessera-models-core",
+ "tessera-rules",
+ "tessera-run",
+ "tessera-testkit",
  "tessera-trace",
 ]
 
