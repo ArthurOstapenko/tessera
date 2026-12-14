@@ -7,10 +7,12 @@ mod client_test;
 #[cfg(test)]
 mod lib_test;
 mod peer;
+mod wait;
 
 pub use base64::{decode as base64_decode, encode as base64};
 pub use peer::Peer;
 use peer::ROUTING;
+use wait::{Wait, fill, read_into};
 
 /// Decodes `%XX` escapes in a URL path segment.
 pub fn decode_pct(raw: &str) -> String {
@@ -49,7 +51,7 @@ pub fn log_names<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
     }
 }
 
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -330,8 +332,12 @@ pub struct Limits {
     pub head_timeout: Duration,
     /// Time to read a request head past `gate`.
     pub spare_timeout: Duration,
-    /// Time a body may pause, and per MiB in all.
+    /// Longest pause in a request body.
     pub body_timeout: Duration,
+    /// Time for any body, plus 1 s per `body_rate` bytes.
+    pub body_grace: Duration,
+    /// Least mean body rate, in bytes per second. 0: off.
+    pub body_rate: usize,
     pub write_timeout: Duration,
     /// Time between `: keep-alive` lines in a quiet stream.
     pub keep_alive: Duration,
@@ -355,6 +361,10 @@ impl Default for Limits {
             // Health probes send their head at once.
             spare_timeout: Duration::from_secs(5),
             body_timeout: Duration::from_secs(60),
+            // A minute, as `head_timeout`, for small bodies on slow links.
+            body_grace: Duration::from_secs(60),
+            // 0.5 Mbit/s: slow uplinks pass, 64 slots cost 4 MiB/s.
+            body_rate: 64 << 10,
             write_timeout: Duration::from_secs(60),
             keep_alive: Duration::from_secs(5),
             cors: None,
@@ -578,55 +588,12 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
     }
 }
 
-/// Reads stop after a `gap` pause, or at `end`.
-#[derive(Clone, Copy)]
-struct Wait {
-    gap: Duration,
-    end: Instant,
-}
-
-impl Wait {
-    fn until(end: Instant) -> Self {
-        let gap = Duration::MAX;
-        Wait { gap, end }
-    }
-
-    /// A `bytes` body: `gap` a pause, and per MiB.
-    fn body(gap: Duration, bytes: usize) -> Self {
-        let mibs = u32::try_from(1 + bytes / (1 << 20)).unwrap_or(u32::MAX);
-        let end = Instant::now() + gap.saturating_mul(mibs);
-        Wait { gap, end }
-    }
-
-    /// Sets the read timeout to the time left.
-    fn arm(self, stream: &TcpStream) -> io::Result<()> {
-        let left = self.end.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(ErrorKind::TimedOut.into());
-        }
-        stream.set_read_timeout(Some(left.min(self.gap)))
-    }
-}
-
-/// Reads `dst` completely from `stream` within `wait`.
-fn read_into(stream: &mut TcpStream, mut dst: &mut [u8], wait: Wait) -> Result<(), Fail> {
-    while !dst.is_empty() {
-        wait.arm(stream)?;
-        let n = stream.read(dst)?;
-        if n == 0 {
-            return Err(Fail::Gone);
-        }
-        dst = &mut dst[n..];
-    }
-    Ok(())
-}
-
 /// Reads `length` body bytes from `buffer` and `stream` directly.
 fn read_body(
     stream: &mut TcpStream,
     buffer: &mut Vec<u8>,
     length: usize,
-    wait: Wait,
+    wait: &mut Wait,
 ) -> Result<Vec<u8>, Fail> {
     if length == 0 {
         return Ok(Vec::new());
@@ -643,15 +610,6 @@ fn read_body(
     buffer.clear();
     read_into(stream, &mut body[have..], wait)?;
     Ok(body)
-}
-
-/// Reads within `wait`. `Ok(0)`: the peer closed.
-fn fill(stream: &mut TcpStream, buffer: &mut Vec<u8>, wait: Wait) -> io::Result<usize> {
-    wait.arm(stream)?;
-    let mut chunk = [0u8; 8192];
-    let n = stream.read(&mut chunk)?;
-    buffer.extend_from_slice(&chunk[..n]);
-    Ok(n)
 }
 
 /// A request without its body, and the body framing.
@@ -678,8 +636,7 @@ fn read(
     if got.expect && (got.chunked || got.length > buffer.len()) {
         head(stream, 100, "", None, false, None)?;
     }
-    let most = if got.chunked { got.cap } else { got.length };
-    let wait = Wait::body(limits.body_timeout, most);
+    let wait = &mut Wait::body(limits);
     got.request.body = match got.chunked {
         true => read_chunked(stream, buffer, (limits.max_head, got.cap), wait)?,
         false => read_body(stream, buffer, got.length, wait)?,
@@ -694,7 +651,7 @@ fn read_head(
     limits: &Limits,
     deadline: Instant,
 ) -> Result<Option<Head>, Fail> {
-    let wait = Wait::until(deadline);
+    let wait = &mut Wait::until(deadline);
     loop {
         let mut headers = [httparse::EMPTY_HEADER; 64];
         let mut parsed = httparse::Request::new(&mut headers);
@@ -781,7 +738,7 @@ fn read_line(
     stream: &mut TcpStream,
     buffer: &mut Vec<u8>,
     max: usize,
-    wait: Wait,
+    wait: &mut Wait,
 ) -> Result<Vec<u8>, Fail> {
     loop {
         if let Some(at) = buffer.windows(2).position(|w| w == b"\r\n") {
@@ -803,7 +760,7 @@ fn read_chunked(
     stream: &mut TcpStream,
     buffer: &mut Vec<u8>,
     (max_head, cap): (usize, usize),
-    wait: Wait,
+    wait: &mut Wait,
 ) -> Result<Vec<u8>, Fail> {
     let mut body = Vec::new();
     loop {

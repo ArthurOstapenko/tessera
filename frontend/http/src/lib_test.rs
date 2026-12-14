@@ -4,7 +4,8 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::mpsc;
-use tessera_testkit::{TCP_TIMEOUT, tcp_bind, tcp_connect};
+use std::time::Duration;
+use tessera_testkit::{TCP_TIMEOUT, tcp_bind, tcp_connect, tcp_timeouts};
 
 /// Minimal HTTP routes for protocol tests.
 fn stub(r: &Request) -> Response {
@@ -47,6 +48,8 @@ fn server(cors: Option<&str>) -> TcpStream {
         max_upload: 128,
         head_timeout: TCP_TIMEOUT,
         body_timeout: TCP_TIMEOUT,
+        body_grace: Duration::from_millis(200),
+        body_rate: 100,
         write_timeout: TCP_TIMEOUT,
         cors: cors.map(str::to_string),
         ..Limits::default()
@@ -132,6 +135,34 @@ fn refused_requests() {
         exchange(cases[0].0).contains("above 64 bytes")
             && exchange(cases[1].0).contains("above 128 bytes")
     );
+}
+
+/// Sends `part` each 20 ms after `head`, until an answer.
+fn trickle(head: &str, part: &[u8]) -> String {
+    let mut stream = server(None);
+    stream.write_all(head.as_bytes()).unwrap();
+    tcp_timeouts(&stream, Duration::from_millis(20)).unwrap();
+    let mut out = [0; 99];
+    for _ in 0..100 {
+        // The server may close first.
+        let _ = stream.write_all(part);
+        if let Ok(n) = stream.read(&mut out) {
+            return String::from_utf8_lossy(&out[..n]).into();
+        }
+    }
+    panic!("no answer in 100 parts")
+}
+
+/// Slow bodies get a 408 long before a pause would.
+#[test]
+fn slow_bodies() {
+    let length = "POST /echo HTTP/1.1\r\nContent-Length: 120\r\n\r\n";
+    let chunked = "POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n78\r\n";
+    for head in [length, chunked] {
+        assert!(trickle(head, b"x").starts_with("HTTP/1.1 408 "));
+    }
+    // Four times the rate, for longer than the grace.
+    assert!(trickle(length, &[b'x'; 8]).starts_with("HTTP/1.1 200 "));
 }
 
 /// Spare connections answer from the head: health, else 503.
