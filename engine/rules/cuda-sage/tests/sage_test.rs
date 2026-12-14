@@ -163,11 +163,10 @@ fn emulate(x: &[Vec<f32>; 3], bnd: &[u32], h: usize, smooth: bool, fp8: bool) ->
     }
     out
 }
-/// The worst cosine over rows that have keys.
+/// The worst row cosine. A NaN one counts as -1.
 fn worst(got: &[f32], want: &[f32]) -> f32 {
     let rows = got.chunks(D).zip(want.chunks(D));
-    let live = rows.filter(|(_, w)| w.iter().any(|v| *v != 0.0));
-    live.map(|(a, b)| cosine_f32(a, b)).fold(1.0, f32::min)
+    rows.fold(1.0, |m, (a, b)| m.min(cosine_f32(a, b).max(-1.0)))
 }
 fn head(t: &[f32], h: usize) -> Vec<f32> {
     t.chunks(D).skip(h).step_by(H).flatten().copied().collect()
