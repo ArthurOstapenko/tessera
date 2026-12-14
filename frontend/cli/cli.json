@@ -226,6 +226,10 @@
           "takes": true
         },
         {
+          "flag": "--image-upload-mib",
+          "takes": true
+        },
+        {
           "flag": "--steps",
           "takes": true
         },
@@ -717,6 +721,10 @@
         },
         {
           "flag": "--image-wait",
+          "takes": true
+        },
+        {
+          "flag": "--image-upload-mib",
           "takes": true
         },
         {
@@ -1278,6 +1286,10 @@
           "takes": true
         },
         {
+          "flag": "--image-upload-mib",
+          "takes": true
+        },
+        {
           "flag": "--steps",
           "takes": true
         },
@@ -1791,6 +1803,10 @@
         },
         {
           "flag": "--image-wait",
+          "takes": true
+        },
+        {
+          "flag": "--image-upload-mib",
           "takes": true
         },
         {
@@ -2324,6 +2340,10 @@
           "takes": true
         },
         {
+          "flag": "--image-upload-mib",
+          "takes": true
+        },
+        {
           "flag": "--steps",
           "takes": true
         },
@@ -2706,6 +2726,10 @@
             },
             {
               "flag": "--image-wait",
+              "takes": true
+            },
+            {
+              "flag": "--image-upload-mib",
               "takes": true
             },
             {

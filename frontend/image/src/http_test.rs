@@ -165,6 +165,8 @@ fn edit_fields() {
         ("output_format", json!("webp"), false, 400),
         ("model", json!("dall-e-2"), false, 404),
         ("unheard", json!(1), true, 400),
+        ("n", json!(11), false, 400),
+        ("image", json!(vec![image.clone(); 17]), false, 400),
     ];
     for (key, value, strict, status) in cases {
         let mut body = json!({"prompt": "p", "image": image});

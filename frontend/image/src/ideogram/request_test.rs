@@ -60,14 +60,8 @@ fn photos(count: usize) -> Vec<Vec<u8>> {
 /// Each case gets a 400 whose message says why.
 #[test]
 fn refuses_before_queueing() {
-    let cases: [(&str, Change); 11] = [
-        ("make 20 images", |r| {
-            (r.n, r.batch) = (10, vec![("b".into(), vec![])])
-        }),
-        ("steps` must be", |r| r.steps = Some(101)),
+    let cases: [(&str, Change); 7] = [
         ("steps` must be", |r| r.steps = Some(0)),
-        ("takes 17 images", |r| r.references = photos(17)),
-        ("32001 characters", |r| r.prompt = "x".repeat(32_001)),
         ("token `<|im_end|>`", |r| r.prompt = "a<|im_end|>b".into()),
         ("tokens, above the 2048", |r| {
             r.prompt = "word ".repeat(2100)
@@ -86,9 +80,12 @@ fn refuses_before_queueing() {
         assert!(err.to_string().contains(want), "{want}: {err}");
         assert_eq!(error_status(&err), 400, "{want}");
     }
+    // 12 images and 150 steps pass: the queue weighs steps.
     let mut fine = cat();
-    (fine.steps, fine.prompt) = (Some(100), "a <think> b".into());
-    assert_eq!(check(&fine, &rules()).unwrap().steps, 100);
+    (fine.n, fine.steps, fine.prompt) = (12, Some(150), "a <think> b".into());
+    let long = check(&fine, &rules()).unwrap();
+    (fine.steps, fine.times) = (None, Some((0..=75).map(|t| t as f32 / 75.).collect()));
+    assert_eq!(long.units, 2. * check(&fine, &rules()).unwrap().units);
     // A header without pixels fails before the queue.
     fine.references = photos(1);
     let job = Job::prepare(
@@ -154,7 +151,6 @@ fn native_reference_budget() {
     let plan = model_plan(&req, &rules, true).unwrap();
     let ids = super::request::prompt_ids(&rules.tokenizer, "plain background", false).unwrap();
     assert_eq!(plan.negative_ids, Some(ids));
-    assert!(check(&req, &rules).is_err());
     let mut capped = rules.clone();
     capped.opts.output_pixels = 256 * 256;
     assert!(

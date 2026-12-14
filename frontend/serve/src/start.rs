@@ -556,21 +556,23 @@ impl Drop for SessionGuard {
 pub fn run(mut options: Options) -> Result<(), String> {
     let (host, port) = (options.host.clone(), options.port);
     let port_file = options.port_file.take();
-    // Image servers alone take 4096^2 PNG edits on uploads.
-    let images = std::iter::once(&options)
-        .chain(&options.also)
-        .any(|o| o.task == "image");
+    // Image servers alone take large edit uploads.
+    let models = std::iter::once(&options).chain(&options.also);
+    let mut upload = None;
+    for o in models.filter(|o| o.task == "image") {
+        let bytes = tessera_image::http::upload_bytes(o.given("--image-upload-mib"))?;
+        upload = upload.max(Some(bytes));
+    }
     let key = options.api_key.take();
     let limits = crate::http::Limits {
         gate: Arc::new(crate::http::Capped::new(options.max_connections)),
         exempt: &crate::HEALTH,
         refuse: Arc::new(move |request: &_| check_auth(key.as_deref()?, request)),
-        uploads: if images {
-            tessera_image::http::UPLOADS
-        } else {
-            &[]
+        uploads: match upload {
+            Some(_) => tessera_image::http::UPLOADS,
+            None => &[],
         },
-        max_upload: tessera_image::http::EDIT_BODY,
+        max_upload: upload.unwrap_or_default(),
         cors: options.cors_origin.clone(),
         openai: &[crate::IMAGES],
         ..Default::default()

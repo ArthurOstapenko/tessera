@@ -5,7 +5,7 @@ use crate::http::{Response, openai_error};
 use crate::wire::{self, Bag, Bagged, Refusal, bad, refuse};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tessera_image::http::picture;
+use tessera_image::http::{MOST_IMAGES, picture};
 use tessera_tasks::api::{GenerateImage, Painted, Prompts, Sizes, error_status, fresh};
 
 /// The `/v1/images/generations` body for square painters.
@@ -25,9 +25,6 @@ impl Bagged for Images {
         (&self.extra, Vec::new())
     }
 }
-
-/// The most pictures one request may ask for.
-const MOST: usize = 10;
 
 pub use crate::http::base64;
 
@@ -119,8 +116,8 @@ fn square(m: &crate::Model, paint: &dyn GenerateImage, body: &[u8]) -> Result<Va
         return Err(bad("this model does not support adapters", "loras"));
     }
     let n = r.n.unwrap_or(1);
-    if n == 0 || n > MOST {
-        return Err(bad(format!("`n` must be 1 to {MOST}"), "n"));
+    if n == 0 || n > MOST_IMAGES {
+        return Err(bad(format!("`n` must be 1 to {MOST_IMAGES}"), "n"));
     }
     if r.response_format.is_some_and(|f| f != "b64_json") {
         return Err(bad("`b64_json` is the supported format", "response_format"));

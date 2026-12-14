@@ -28,6 +28,7 @@ const IDEOGRAM_FLAGS: &[Flag] = &[
     Flag::count("--image-text-cache-mib", "<MiB>"),
     Flag::count("--image-output-pixels", "<pixels>"),
     Flag::count("--image-wait", "<s>"),
+    Flag::count("--image-upload-mib", "<MiB>"),
     Flag::count("--steps", "<n>"),
     Flag::text("--mu", "<f64>"),
     Flag::text("--std", "<f64>"),

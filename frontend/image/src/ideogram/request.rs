@@ -19,14 +19,6 @@ use tessera_tasks::Error;
 use tessera_tasks::api::{ImageRequest, InvalidRequest};
 use tessera_tokenize::hf::Hf;
 
-/// Images one request makes: OpenAI's most for `n`.
-pub(crate) const MOST_IMAGES: usize = 10;
-/// Images one prompt reads, as OpenAI edits allow.
-pub(crate) const MOST_REFERENCES: usize = 16;
-/// Characters in one prompt, as OpenAI image prompts allow.
-pub(crate) const MOST_PROMPT_CHARS: usize = 32_000;
-/// Sampling steps one request may ask for.
-pub(crate) const MOST_STEPS: usize = 100;
 /// Public API caps span `5..=35`. LoRA guides use 3.
 pub(crate) const MOST_GUIDANCE: f32 = 20.0;
 
@@ -219,7 +211,7 @@ pub(crate) fn prompt_ids(tokenizer: &Hf, prompt: &str, has_refs: bool) -> Result
 }
 
 /// How messages name prompt `k` of `count`.
-fn named(k: usize, count: usize) -> String {
+pub(crate) fn named(k: usize, count: usize) -> String {
     match count {
         1 => "the prompt".into(),
         _ => format!("prompt[{k}]"),
@@ -368,48 +360,12 @@ fn sampler(req: &ImageRequest, o: &IdeogramOptions, size: (usize, usize)) -> Res
     })
 }
 
-fn check_length(prompt: &str, at: &str) -> Result<(), Error> {
-    let chars = prompt.chars().count();
-    if chars > MOST_PROMPT_CHARS {
-        return Err(invalid(format!(
-            "{at} has {chars} characters, above {MOST_PROMPT_CHARS}"
-        )));
-    }
-    Ok(())
-}
-
 /// Checks `req` from fields and image headers, without decoding.
 pub(crate) fn check(req: &ImageRequest, rules: &Rules) -> Result<Plan, Error> {
     server_plan(req, rules, false)
 }
 
 pub(super) fn server_plan(req: &ImageRequest, rules: &Rules, only: bool) -> Result<Plan, Error> {
-    let n = req.n.max(1);
-    let count = req.batch.len() + 1;
-    if n.saturating_mul(count) > MOST_IMAGES {
-        return Err(invalid(format!(
-            "{count} prompts at `n` {n} make {} images, above {MOST_IMAGES}",
-            n.saturating_mul(count)
-        )));
-    }
-    if req.steps.is_some_and(|s| s > MOST_STEPS)
-        || req.times.as_ref().is_some_and(|t| t.len() > MOST_STEPS + 1)
-    {
-        return Err(invalid(format!("`steps` must be 1 to {MOST_STEPS}")));
-    }
-    if let Some(negative) = &req.negative_prompt {
-        check_length(negative, "negative_prompt")?;
-    }
-    for (k, (prompt, refs)) in prompts(req).into_iter().enumerate() {
-        let at = named(k, count);
-        check_length(prompt, &at)?;
-        let images = refs.len();
-        if images > MOST_REFERENCES {
-            return Err(invalid(format!(
-                "{at} takes {images} images, above {MOST_REFERENCES}"
-            )));
-        }
-    }
     resolve(req, rules, !only, only)
 }
 
