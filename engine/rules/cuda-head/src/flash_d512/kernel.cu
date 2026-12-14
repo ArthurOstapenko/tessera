@@ -10,6 +10,10 @@ using namespace tessera;
 #ifndef D512_KT
 #define D512_KT 2
 #endif
+// 1: QK reads Q as loaded, scores take the scale.
+#ifndef D512_RAW_Q
+#define D512_RAW_Q 0
+#endif
 
 namespace {
 
@@ -131,13 +135,14 @@ extern "C" __global__ __launch_bounds__(D512_THREADS, D512_MIN_BLK) void cuda_fl
     u32 wm = warp >> 1u;
     u32 d_base = (warp & 1u) * D512_HALF;
     float sc_l2 = scale * D512_LOG2E;
+    float q_mul = D512_RAW_Q ? 1.0f : sc_l2, s_mul = D512_RAW_Q ? sc_l2 : 1.0f;
 
     const D512In* q_seq = q + u64(seq) * u64(q_len) * u64(heads) * D512_HD;
     const D512In* k_seq = k + u64(seq) * u64(k_len) * u64(kv_heads) * D512_HD;
     const D512In* v_seq = v + u64(seq) * u64(k_len) * u64(kv_heads) * D512_HD;
     D512Out* o_seq = out + u64(seq) * u64(q_len) * u64(heads) * D512_HD;
 
-    // Stage scaled Q, then keep each warp's slice in registers.
+    // Stage Q, then keep each warp's slice in registers.
     for (u32 i = tid; i < D512_BQ * (D512_HD / 4u); i += D512_THREADS) {
         u32 r = i >> 7u;
         u32 col = (i & 127u) << 2u;
@@ -147,11 +152,11 @@ extern "C" __global__ __launch_bounds__(D512_THREADS, D512_MIN_BLK) void cuda_fl
             const D512In* qp = q_seq + (u64(qr) * heads + hq) * D512_HD + col;
             uint2 h = *reinterpret_cast<const uint2*>(qp);
             p0 = d512_pack2(
-                __uint_as_float(h.x << 16u) * sc_l2,
-                __uint_as_float(h.x & 0xFFFF0000u) * sc_l2);
+                __uint_as_float(h.x << 16u) * q_mul,
+                __uint_as_float(h.x & 0xFFFF0000u) * q_mul);
             p1 = d512_pack2(
-                __uint_as_float(h.y << 16u) * sc_l2,
-                __uint_as_float(h.y & 0xFFFF0000u) * sc_l2);
+                __uint_as_float(h.y << 16u) * q_mul,
+                __uint_as_float(h.y & 0xFFFF0000u) * q_mul);
         }
         *reinterpret_cast<uint2*>(&s_q[r][col]) = make_uint2(p0, p1);
     }
@@ -234,8 +239,8 @@ extern "C" __global__ __launch_bounds__(D512_THREADS, D512_MIN_BLK) void cuda_fl
 
         float m_new0 = fmaxf(m_max0, rmax0);
         float m_new1 = fmaxf(m_max1, rmax1);
-        float a0 = (m_max0 > -1e20f) ? d512_exp2(m_max0 - m_new0) : 0.0f;
-        float a1 = (m_max1 > -1e20f) ? d512_exp2(m_max1 - m_new1) : 0.0f;
+        float a0 = (m_max0 > -1e20f) ? d512_exp2((m_max0 - m_new0) * s_mul) : 0.0f;
+        float a1 = (m_max1 > -1e20f) ? d512_exp2((m_max1 - m_new1) * s_mul) : 0.0f;
         if (__any_sync(0xffffffffu, a0 != 1.0f)) {
 #pragma unroll
             for (u32 dt = 0u; dt < D512_HALF / 8u; dt++) {
@@ -254,17 +259,17 @@ extern "C" __global__ __launch_bounds__(D512_THREADS, D512_MIN_BLK) void cuda_fl
         l_sum1 *= a1;
 
         u32 pf[D512_KT][4];
-        float rsum0 = 0.0f, rsum1 = 0.0f;
+        float rsum0 = 0.0f, rsum1 = 0.0f, mc0 = m_new0 * s_mul, mc1 = m_new1 * s_mul;
 #pragma unroll
         for (u32 kt = 0u; kt < u32(D512_KT); kt++) {
             float p[2][4];
 #pragma unroll
             for (u32 h = 0u; h < 2u; h++) {
                 u32 nt = kt * 2u + h;
-                p[h][0] = d512_exp2(sc[nt][0] - m_new0);
-                p[h][1] = d512_exp2(sc[nt][1] - m_new0);
-                p[h][2] = d512_exp2(sc[nt][2] - m_new1);
-                p[h][3] = d512_exp2(sc[nt][3] - m_new1);
+                p[h][0] = d512_exp2(fmaf(sc[nt][0], s_mul, -mc0));
+                p[h][1] = d512_exp2(fmaf(sc[nt][1], s_mul, -mc0));
+                p[h][2] = d512_exp2(fmaf(sc[nt][2], s_mul, -mc1));
+                p[h][3] = d512_exp2(fmaf(sc[nt][3], s_mul, -mc1));
             }
             rsum0 += (p[0][0] + p[0][1]) + (p[1][0] + p[1][1]);
             rsum1 += (p[0][2] + p[0][3]) + (p[1][2] + p[1][3]);

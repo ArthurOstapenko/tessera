@@ -21,6 +21,7 @@ tessera_lower::knob_table! {
     kernel "cuda_flash_d512" as D512Tune;
     key_tiles = 2, knob 1..=2;
     enable = 0, knob 0..=1;
+    raw_q = 0, knob 0..=1;
 }
 
 tessera_device::device_module!(
@@ -58,6 +59,8 @@ struct FlashD512 {
     y_bf16: bool,
     /// 16-key tiles per step.
     key_tiles: usize,
+    /// Q enters QK as loaded, the scores take the scale.
+    raw_q: bool,
 }
 
 impl FlashD512 {
@@ -93,6 +96,9 @@ fn d512_source(k: &FlashD512) -> Source {
     let mut defs = vec![("D512_KT", k.key_tiles)];
     if k.y_bf16 {
         defs.push(("D512_Y_BF16", 1));
+    }
+    if k.raw_q {
+        defs.push(("D512_RAW_Q", 1));
     }
     flash_d512_source_with("cuda_flash_d512_k", defs)
 }
@@ -143,7 +149,7 @@ fn d512_load(k: &FlashD512, len: usize) -> Option<Load> {
     Some(load)
 }
 
-fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+fn check(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if D512Tune::of(&tree.knobs).enable() == 0 {
         return None;
     }
@@ -178,17 +184,19 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         rows: a.queries as u64,
         chip: &tree.chip,
     };
+    let tune = D512Tune::at(&tree.knobs, target);
     let kernel = FlashD512 {
         attn: a,
         scale: site.scale,
         y_bf16,
-        key_tiles: D512Tune::at(&tree.knobs, target).key_tiles(),
+        key_tiles: tune.key_tiles(),
+        raw_q: tune.raw_q() == 1,
     };
-    Some(vec![Draft::new(
-        kernel,
-        [site.q, site.k, site.v],
-        site.out(),
-    )])
+    if kernel.raw_q && (site.scale.is_nan() || site.scale <= 0.0) {
+        return Some(Err("flash_d512 raw_q requires a positive scale".into()));
+    }
+    let draft = Draft::new(kernel, [site.q, site.k, site.v], site.out());
+    Some(Ok(vec![draft]))
 }
 
-cuda_rule!("cuda_flash_d512", propose);
+cuda_rule!("cuda_flash_d512", check = check);

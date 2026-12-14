@@ -134,12 +134,8 @@ fn packed_gpu_selection() {
     }
     assert!(packed_cuda_source().contains("fa2_packed_d256"));
     let cu_dev = Device::default().on(mock_gpu("cuda", "sm_120"));
-    check_single(
-        &packed_graph(18, 18, 256, false),
-        128,
-        &cu_dev,
-        "flash_packed_cuda",
-    );
+    let d256 = packed_graph(18, 18, 256, false);
+    check_single(&d256, 128, &cu_dev, "flash_packed_cuda");
     // Widths between 128 and 256 have no parity test yet.
     let mid = lower(&packed_graph(4, 4, 192, false), 0, &[(Rows, 128)], &cu_dev).unwrap();
     assert!(mid.steps.iter().all(|s| s.rule != "flash_packed_cuda"));
@@ -212,8 +208,9 @@ fn packed_gpu_parity() {
                 "flash_packed_cuda:full_tiles=1",
             ],
         );
+        let raw = common::with_knobs(&wide, &["flash_packed_cuda:raw_q=1"]);
         let devs = if d == 256 {
-            vec![&dev, &wide]
+            vec![&dev, &wide, &raw]
         } else {
             vec![&dev]
         };

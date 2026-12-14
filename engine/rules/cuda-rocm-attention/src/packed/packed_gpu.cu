@@ -33,6 +33,9 @@ using Fa2Out = u16;
 #else
 using Fa2Out = float;
 #endif
+#ifndef FA2_RAW_Q
+#define FA2_RAW_Q 0
+#endif
 
 #if defined(TESSERA_CUDA)
 
@@ -380,6 +383,8 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
     prim::block_sync();
 #endif
 
+    // Q takes `q_mul`, scores `q_sc`: raw BF16 Q rounds once.
+    const float q_sc = (FA2_RAW_Q && sizeof(Fa2In) == 2u) ? tile.sc_l2 : 1.0f, q_mul = tile.sc_l2 / q_sc;
     u32 q_frag[Q_RK][4];
     {
         u32 r = lane >> 2u, c = (lane & 3u) << 1u;
@@ -389,10 +394,10 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
 #pragma unroll
         for (u32 ks = 0u; ks < KS; ks++) {
             u32 col0 = ks * 16u + c, col1 = col0 + 8u;
-            u32 q0v = (qp0 != nullptr && col0 < hd) ? load_q_mma(qp0 + col0, tile.sc_l2) : 0u;
-            u32 q1v = (qp1 != nullptr && col0 < hd) ? load_q_mma(qp1 + col0, tile.sc_l2) : 0u;
-            u32 q2v = (qp0 != nullptr && col1 < hd) ? load_q_mma(qp0 + col1, tile.sc_l2) : 0u;
-            u32 q3v = (qp1 != nullptr && col1 < hd) ? load_q_mma(qp1 + col1, tile.sc_l2) : 0u;
+            u32 q0v = (qp0 != nullptr && col0 < hd) ? load_q_mma(qp0 + col0, q_mul) : 0u;
+            u32 q1v = (qp1 != nullptr && col0 < hd) ? load_q_mma(qp1 + col0, q_mul) : 0u;
+            u32 q2v = (qp0 != nullptr && col1 < hd) ? load_q_mma(qp0 + col1, q_mul) : 0u;
+            u32 q3v = (qp1 != nullptr && col1 < hd) ? load_q_mma(qp1 + col1, q_mul) : 0u;
             if constexpr (Q_SK > 0u) {
                 if (ks < Q_RK) {
                     q_frag[ks][0] = q0v; q_frag[ks][1] = q1v; q_frag[ks][2] = q2v; q_frag[ks][3] = q3v;
@@ -520,31 +525,30 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
             float m_new0 = fmax_fast(m_max0, rmax0), m_new1 = fmax_fast(m_max1, rmax1);
             if constexpr (HPAD >= 256u && WARPS >= 8u) {
                 // Keep a stale max until scores pass it by 2^8.
-                m_new0 = (m_new0 > m_max0 + FA2_RESCALE) ? m_new0 : m_max0;
-                m_new1 = (m_new1 > m_max1 + FA2_RESCALE) ? m_new1 : m_max1;
+                m_new0 = (m_new0 > m_max0 + FA2_RESCALE / q_sc) ? m_new0 : m_max0;
+                m_new1 = (m_new1 > m_max1 + FA2_RESCALE / q_sc) ? m_new1 : m_max1;
             }
             if (__any_sync(0xffffffffu, m_new0 > m_max0)) {
-                float a0 = (m_max0 > FA2_MASK_CUT) ? exp2_fast(m_max0 - m_new0) : 0.0f;
+                float a0 = (m_max0 > FA2_MASK_CUT) ? exp2_fast((m_max0 - m_new0) * q_sc) : 0.0f;
 #pragma unroll
                 for (u32 dt = 0u; dt < DT; dt++) { o_acc[dt][0] *= a0; o_acc[dt][1] *= a0; }
                 l_sum0 *= a0;
             }
             if (__any_sync(0xffffffffu, m_new1 > m_max1)) {
-                float a1 = (m_max1 > FA2_MASK_CUT) ? exp2_fast(m_max1 - m_new1) : 0.0f;
+                float a1 = (m_max1 > FA2_MASK_CUT) ? exp2_fast((m_max1 - m_new1) * q_sc) : 0.0f;
 #pragma unroll
                 for (u32 dt = 0u; dt < DT; dt++) { o_acc[dt][2] *= a1; o_acc[dt][3] *= a1; }
                 l_sum1 *= a1;
             }
-            float mm0 = (m_new0 > FA2_MASK_CUT) ? m_new0 : 1e30f, mm1 = (m_new1 > FA2_MASK_CUT) ? m_new1 : 1e30f;
+            float mm0 = (m_new0 > FA2_MASK_CUT) ? m_new0 * q_sc : 1e30f, mm1 = (m_new1 > FA2_MASK_CUT) ? m_new1 * q_sc : 1e30f;
             float rsum0 = 0.0f, rsum1 = 0.0f;
             u32 vrow_off = lane & 15u, vcol_off = (lane >> 4u) << 3u;
 #pragma unroll
             for (u32 ks = 0u; ks < NP; ks++) {
                 u32 pf[4], n0 = ks * 2u, n1 = n0 + 1u;
-                float p00 = exp2_fast(sc[n0][0] - mm0), p01 = exp2_fast(sc[n0][1] - mm0);
-                float p02 = exp2_fast(sc[n0][2] - mm1), p03 = exp2_fast(sc[n0][3] - mm1);
-                float p10 = exp2_fast(sc[n1][0] - mm0), p11 = exp2_fast(sc[n1][1] - mm0);
-                float p12 = exp2_fast(sc[n1][2] - mm1), p13 = exp2_fast(sc[n1][3] - mm1);
+                auto prob = [&](u32 n, u32 j, float mm) { return exp2_fast(fmaf(sc[n][j], q_sc, -mm)); };
+                float p00 = prob(n0, 0u, mm0), p01 = prob(n0, 1u, mm0), p02 = prob(n0, 2u, mm1), p03 = prob(n0, 3u, mm1);
+                float p10 = prob(n1, 0u, mm0), p11 = prob(n1, 1u, mm0), p12 = prob(n1, 2u, mm1), p13 = prob(n1, 3u, mm1);
                 rsum0 += (p00 + p01) + (p10 + p11); rsum1 += (p02 + p03) + (p12 + p13);
                 pf[0] = pack_mma_x2(p00, p01); pf[1] = pack_mma_x2(p02, p03);
                 pf[2] = pack_mma_x2(p10, p11); pf[3] = pack_mma_x2(p12, p13);

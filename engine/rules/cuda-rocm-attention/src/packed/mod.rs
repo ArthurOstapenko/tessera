@@ -14,6 +14,7 @@ tessera_registry::knob_table! {
     xpre = 0, knob 0..=1;
     q_smem = 6, knob 6..=8;
     q_smem = 7, chip "sm_121";
+    raw_q = 0, knob 0..=1;
     wide_rows = WIDE_ROWS, knob 1..=4294967295;
 }
 
@@ -60,11 +61,7 @@ tessera_device::device_module!(pub packed_rocm_source = Rocm("packed.kernel", PA
 
 fn packed_source(k: &PackedAttend) -> Source {
     let entry = packed_entry(k.attn.width, k.wide);
-    let bound_key = if k.rocm {
-        "FA2_PACKED_WAVES"
-    } else {
-        "FA2_PACKED_MIN_BLOCKS"
-    };
+    let bound_key = ["FA2_PACKED_MIN_BLOCKS", "FA2_PACKED_WAVES"][usize::from(k.rocm)];
     let defs = [
         k.min_blocks.map(|v| (bound_key, v)),
         k.x_bf16.then_some(("FA2_X_BF16", 1)),
@@ -72,6 +69,7 @@ fn packed_source(k: &PackedAttend) -> Source {
         k.full_tiles.then_some(("FA2_FULL_TILES", 1)),
         k.xpre.then_some(("FA2_XPRE", 1)),
         (k.wide_q != 6).then_some(("FA2_WIDE_Q", k.wide_q)),
+        k.raw_q.then_some(("FA2_RAW_Q", 1)),
     ];
     let defs = defs.into_iter().flatten();
     if k.rocm {
@@ -175,6 +173,7 @@ struct PackedAttend {
     wide_q: usize,
     full_tiles: bool,
     xpre: bool,
+    raw_q: bool,
     x_bf16: bool,
     y_bf16: bool,
     strides: [usize; 3],
@@ -298,11 +297,7 @@ fn check_packed(
         "bf16" => true,
         _ => return Some(Err("packed fa2 requires f32 or bf16 out".into())),
     };
-    let max_dim = if rocm {
-        FA2_ROCM_MAX_DIM
-    } else {
-        FA2_CUDA_MAX_DIM
-    };
+    let max_dim = [FA2_CUDA_MAX_DIM, FA2_ROCM_MAX_DIM][usize::from(rocm)];
     // Past 128, only width 256 has parity tests.
     let tested = a.width <= FA2_ROCM_MAX_DIM || a.width == max_dim;
     if a.width == 0 || !tested || !a.width.is_multiple_of(8) {
@@ -350,11 +345,15 @@ fn check_packed(
         wide_q,
         full_tiles,
         xpre: xpre.is_some(),
+        raw_q: !rocm && x_bf16 && tune.raw_q() == 1,
         x_bf16,
         y_bf16,
         strides: [qs, ks, vs],
         offs: [qo, ko, vo],
     };
+    if kernel.raw_q && (site.scale.is_nan() || site.scale <= 0.0) {
+        return Some(Err("packed fa2 raw_q requires a positive scale".into()));
+    }
     let len = xpre.map_or(site.out(), |[.., len]| len);
     Some(Ok(vec![Draft::new(kernel, [q, k, v, bounds], len)]))
 }

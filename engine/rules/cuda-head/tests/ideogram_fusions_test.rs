@@ -478,6 +478,13 @@ fn flash_d512_cuda_parity() {
     let want = want[0].floats().unwrap();
     let got = run_gpu(plan, s, &ins(n_tok, true));
     check_close(&as_f32(&got[0]), want, 0.999_5, 0.06, "flash_d512");
+    // Q rounded once: other bits, the same bound.
+    let mut raw = dev.clone();
+    raw.knobs.parse("cuda_flash_d512:raw_q=1").unwrap();
+    let plan = lower(&g, 0, &[(Seqs, 1), (Rows, n_tok as u64)], &raw).unwrap();
+    let raw = run_gpu(plan, s, &ins(n_tok, true));
+    assert!(raw[0].bytes() != got[0].bytes(), "raw_q kept the bits");
+    check_close(&as_f32(&raw[0]), want, 0.999_5, 0.06, "flash_d512 raw_q");
     let mut r = open(bound, s).unwrap();
     r.bind(Rows, n_tok as u32);
     let padded = ins(most, true);
