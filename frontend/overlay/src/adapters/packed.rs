@@ -11,6 +11,9 @@ use tessera_engine::{Graph, Model, PathSeg, Pins, Weight};
 
 const EXT: &str = "tessera-weights-v1";
 
+/// Bump when merges, alpha rules, key maps or encoders change.
+const OVERLAY_VERSION: u32 = 1;
+
 /// One writer per directory holds this file's lock.
 fn lock(root: &Path) -> std::io::Result<File> {
     let path = root.join(".tessera-weights.lock");
@@ -23,7 +26,7 @@ fn lock(root: &Path) -> std::io::Result<File> {
 
 /// Model file identities and the effective layout select one snapshot.
 pub struct Archive {
-    path: PathBuf,
+    pub(super) path: PathBuf,
     slots: Vec<(&'static dyn Load, usize)>,
     bytes: u64,
     limit: u64,
@@ -38,7 +41,21 @@ impl Archive {
         graph: &Graph,
         pins: &Pins,
     ) -> Result<Self, Failure> {
+        Self::versioned(OVERLAY_VERSION, root, limit, model, key, graph, pins)
+    }
+
+    /// `new` at overlay semantics `version`.
+    pub(super) fn versioned(
+        version: u32,
+        root: &Path,
+        limit: u64,
+        model: &Path,
+        key: &str,
+        graph: &Graph,
+        pins: &Pins,
+    ) -> Result<Self, Failure> {
         let mut hash = Sha256::new();
+        hash.update(version.to_le_bytes());
         hash.update(key.as_bytes());
         let mut files = Vec::new();
         for entry in fs::read_dir(model)? {

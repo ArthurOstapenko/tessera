@@ -91,4 +91,11 @@ fn snapshot_probe() {
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
     fs::write(dir.join("file"), b"").unwrap();
     assert!(Archive::probe(&dir.join("file/packed")).is_err());
+    let (graph, pins) = (tessera_engine::Graph::new(Vec::new()), Default::default());
+    let path = |v| {
+        Archive::versioned(v, &root, 0, &dir, "key", &graph, &pins)
+            .unwrap()
+            .path
+    };
+    assert_ne!(path(1), path(2));
 }
