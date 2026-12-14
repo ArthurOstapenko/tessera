@@ -59,7 +59,7 @@ fn photos(count: usize) -> Vec<Vec<u8>> {
 /// Each case gets a 400 whose message says why.
 #[test]
 fn refuses_before_queueing() {
-    let cases: [(&str, Change); 10] = [
+    let cases: [(&str, Change); 11] = [
         ("make 20 images", |r| {
             (r.n, r.batch) = (10, vec![("b".into(), vec![])])
         }),
@@ -73,6 +73,7 @@ fn refuses_before_queueing() {
         }),
         ("magic prompt is off", |r| r.magic_prompt = Some(true)),
         ("`guidance` must be 0 to 20", |r| r.guidance = Some(1e30)),
+        ("other than 1", |r| r.negative_prompt = Some("fog".into())),
         ("20000x20000, above", |r| {
             r.references = vec![png_claiming(20_000, 20_000)]
         }),
@@ -162,7 +163,7 @@ fn native_reference_budget() {
             .contains("output 512x512")
     );
     assert!(model_plan(&req, &capped, false).is_ok());
-    req.guidance = Some(1.0);
+    (req.guidance, req.negative_prompt) = (Some(1.0), None);
     let single = model_plan(&req, &rules, true).unwrap();
     assert!(single.negative_ids.is_none());
 }
@@ -200,6 +201,9 @@ fn grid_and_work() {
     req.prompt = "a ".repeat(1200);
     assert!(check(&req, &r).unwrap().units > short.units);
     req.guidance = Some(0.0);
+    let err = check(&req, &r).unwrap_err().to_string();
+    assert!(err.contains("without the prompt"), "{err}");
+    (req.references, req.mask, req.size) = (Vec::new(), None, Some((512, 512)));
     let bare = check(&req, &r).unwrap();
     req.negative_prompt = Some(req.prompt.clone());
     assert!(check(&req, &r).unwrap().units > bare.units);
@@ -234,10 +238,14 @@ fn expand_without_output() {
     let mut r = rules();
     r.opts.output_pixels = 1;
     let r = Rules::new(r.opts, r.max_img, Ok(()), r.tokenizer);
-    let req = cat();
+    let mut req = cat();
     assert!(check(&req, &r).is_err());
     let p = super::request::server_plan(&req, &r, true).unwrap();
     assert!(p.require_magic && p.only && p.bytes.worker == 0 && p.units == 0.);
+    req.guidance = Some(0.0);
+    assert!(!model_plan(&req, &r, false).unwrap().use_magic);
+    req.magic_prompt = Some(true);
+    assert!(model_plan(&req, &r, false).is_err());
 }
 
 #[test]

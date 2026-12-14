@@ -426,7 +426,26 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
     }
     let all = prompts(req);
     let n = req.n.max(1);
-    let magic = if only { Some(true) } else { req.magic_prompt };
+    let marks = usize::from(req.mask.is_some()) + usize::from(req.change_reference.is_some());
+    let guidance = req.guidance.unwrap_or(rules.opts.guidance);
+    // Guidance 0 is the unconditional pass: no prompt, no images.
+    let unguided = guidance == 0.0 && !only;
+    let images = marks > 0 || all.iter().any(|(_, refs)| !refs.is_empty());
+    if unguided && (images || req.magic_prompt == Some(true)) {
+        return Err(invalid(
+            "`guidance` 0 samples without the prompt: it takes no image, mask, change_reference or Magic Prompt".into(),
+        ));
+    }
+    if guidance == 1.0 && !only && req.negative_prompt.is_some() {
+        return Err(invalid(
+            "`negative_prompt` needs `guidance` other than 1".into(),
+        ));
+    }
+    let magic = match (only, unguided) {
+        (true, _) => Some(true),
+        (false, true) => Some(false),
+        (false, false) => req.magic_prompt,
+    };
     let mut use_magic = match (magic, rules.magic()) {
         (Some(false), _) | (None, Err(_)) => false,
         (_, Ok(())) => true,
@@ -441,7 +460,6 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
         (Some(true), Err(why)) => return Err(invalid(why.into())),
     };
     let verify = req.verify_caption.unwrap_or(rules.opts.verify_caption);
-    let marks = usize::from(req.mask.is_some()) + usize::from(req.change_reference.is_some());
     let mut firsts = Vec::with_capacity(all.len());
     let mut memory = Memory::default();
     let mut ref_sizes = Vec::with_capacity(all.len());

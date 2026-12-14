@@ -147,7 +147,8 @@ fn main() -> Result<(), Error> {
     peer.agree(b"ready", "model readiness")?;
     let mut req = ImageRequest {
         prompt: prompt.clone(),
-        negative_prompt: Some(negative.clone()),
+        // The guidance 0 branch alone reads the negative prompt.
+        negative_prompt: (!opts.listen).then(|| negative.clone()),
         size: Some((side, side)),
         steps: Some(steps),
         guidance: Some(if opts.listen { 1. } else { 0. }),
@@ -172,7 +173,7 @@ fn main() -> Result<(), Error> {
         both.seconds, both.digest, both.warmup_s
     );
     if opts.listen {
-        req.guidance = Some(scale);
+        (req.guidance, req.negative_prompt) = (Some(scale), Some(negative.clone()));
         let local = measure(&mut pipe, &req, None)?;
         let matched = both.latents.shape == local.latents.shape
             && both.latents.bytes() == local.latents.bytes();

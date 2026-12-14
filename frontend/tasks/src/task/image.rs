@@ -58,7 +58,7 @@ pub struct Image {
     /// Euler time boundaries as a JSON list.
     #[arg(flag = "--times", value = "<json>", cli_only)]
     pub times: Option<String>,
-    /// Negative text, ignored at guidance 1.
+    /// Negative text. Needs a --guidance other than 1.
     #[arg(flag = "--negative-prompt", value = "<text>", cli_only)]
     pub negative_prompt: Option<String>,
     /// The PNG path. More pictures add a number to it.
