@@ -24,6 +24,12 @@ fn catalog_versions() {
     assert!(choose(&[pick("line", 0.)]).unwrap().specs.is_empty());
     let a = choose(std::slice::from_ref(&line)).unwrap();
     assert_eq!(choose(&a.choices).unwrap().key(), a.key());
+    // Let the clock pass the file's change time.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let mut mode = fs::metadata(&file).unwrap().permissions();
+    mode.set_readonly(true);
+    fs::set_permissions(&file, mode).unwrap();
+    assert!(a.check().is_ok());
     let changed = dir.join("replacement");
     fs::write(&changed, b"two").unwrap();
     fs::rename(&changed, &file).unwrap();

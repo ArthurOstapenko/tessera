@@ -496,6 +496,7 @@ impl Ideogram46 {
             ran
         })();
         receipt.disk_hit = self.disk_hit.replace(false);
+        // Adapter files that changed during the run are not cached.
         let current = s.check();
         let mut kept = None;
         // A loaded variant stays valid when its job fails.
@@ -518,9 +519,11 @@ impl Ideogram46 {
             ));
         }
         let out = result?;
-        current.map_err(invalid)?;
-        if warm && let Some((false, bytes)) = kept {
-            return Err(over_budget(bytes, self.variants.limit));
+        if warm {
+            current.map_err(invalid)?;
+            if let Some((false, bytes)) = kept {
+                return Err(over_budget(bytes, self.variants.limit));
+            }
         }
         Ok((out, receipt))
     }

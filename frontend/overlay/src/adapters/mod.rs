@@ -146,12 +146,13 @@ impl Selection {
     }
 }
 
+/// Content identity: writes change `modified`, replacing changes the inode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Stamp {
     len: u64,
     modified: std::time::SystemTime,
     #[cfg(unix)]
-    identity: (u64, u64, i64, i64),
+    identity: (u64, u64),
 }
 
 impl Stamp {
@@ -166,7 +167,7 @@ impl Stamp {
             len: m.len(),
             modified: m.modified()?,
             #[cfg(unix)]
-            identity: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
+            identity: (m.dev(), m.ino()),
         })
     }
 }
