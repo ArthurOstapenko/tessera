@@ -1,5 +1,6 @@
 //! Request-scoped adapter selections and versioned resident sets.
 
+use crate::alpha::ADAPTER_CONFIG;
 use crate::{Failure, Mode, OverlaySpec};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -105,7 +106,7 @@ pub struct Selection {
 impl Selection {
     pub fn check(&self) -> Result<(), Failure> {
         for source in &self.sources {
-            if source != &Source::read(&source.path)? {
+            if source != &Source::read(&source.path, source.with_config)? {
                 return Err("adapter changed during request; retry".into());
             }
         }
@@ -116,7 +117,7 @@ impl Selection {
         let mut key = self.key();
         for spec in startup {
             let path = spec.resolve()?;
-            let src = Source::read(&path.canonicalize()?)?;
+            let src = Source::read(&path.canonicalize()?, spec.adapter_config)?;
             key.push_str(&format!("{spec:?}:{src:?}"));
         }
         Ok(key)
@@ -176,20 +177,25 @@ impl Stamp {
 struct Source {
     path: PathBuf,
     weights: Stamp,
+    with_config: bool,
     config: Option<Stamp>,
 }
 
 impl Source {
-    fn read(path: &Path) -> Result<Self, Failure> {
+    fn read(path: &Path, with_config: bool) -> Result<Self, Failure> {
         let weights = Stamp::read(path)?;
-        let config = match Stamp::read(&path.with_file_name("adapter_config.json")) {
-            Ok(m) => Some(m),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
+        let mut config = None;
+        if with_config {
+            match Stamp::read(&path.with_file_name(ADAPTER_CONFIG)) {
+                Ok(m) => config = Some(m),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         Ok(Self {
             path: path.into(),
             weights,
+            with_config,
             config,
         })
     }
@@ -200,10 +206,9 @@ impl Source {
         hash_file(&self.path, &mut hash)?;
         if let Some(meta) = &self.config {
             hash.update(meta.len.to_le_bytes());
-            let config = self.path.with_file_name("adapter_config.json");
-            hash_file(&config, &mut hash)?;
+            hash_file(&self.path.with_file_name(ADAPTER_CONFIG), &mut hash)?;
         }
-        if self != &Self::read(&self.path)? {
+        if self != &Self::read(&self.path, self.with_config)? {
             return Err("adapter changed during fingerprinting".into());
         }
         Ok(digest_hex(hash))
@@ -305,7 +310,9 @@ impl Catalog {
                 return Err(msg.into());
             }
             let path = self.path(&c.name)?;
-            let source = Source::read(&path)?;
+            // The root config belongs to no flat file.
+            let with_config = path.parent() != Some(self.root.as_path());
+            let source = Source::read(&path, with_config)?;
             let revision = self.revision(&c.name, &source)?;
             if c.revision.as_ref().is_some_and(|r| *r != revision) {
                 return Err(format!("revision mismatch for '{}'", c.name).into());
@@ -319,6 +326,7 @@ impl Catalog {
             });
             let mut spec = OverlaySpec::new(path, c.scale);
             spec.mode = Mode::Lora;
+            spec.adapter_config = with_config;
             specs.push(spec);
             sources.push(source);
         }

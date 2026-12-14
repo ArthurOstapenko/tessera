@@ -1,3 +1,4 @@
+use crate::adapters::{Catalog, Choice, Policy};
 use crate::{
     Apply, EntryKind, LoraOffer, LoraSpec, Mode, OverlayConfig, OverlayFile, OverlayOffer,
     OverlaySpec, Side,
@@ -451,7 +452,7 @@ fn peft_pairs() {
         if duplicate {
             keys.push((&alias, &[8, 1], &[1.; 8]));
         }
-        let pats = json!({"alpha_pattern":{"to_q":4, (stem):16}});
+        let pats = json!({"alpha_pattern":{"to_q":16}});
         let meta = BTreeMap::from([("lora_adapter_metadata".into(), pats.to_string())]);
         save_f32(&path, meta, &keys);
         OverlayFile::open(&spec)
@@ -468,6 +469,71 @@ fn peft_pairs() {
             ..
         }
     ));
+}
+
+/// Opens `spec` and returns its first LoRA scale.
+fn lora_scale(spec: &OverlaySpec) -> Result<f32, String> {
+    let file = OverlayFile::open(spec).map_err(|e| e.to_string())?;
+    match file.entries()[0].kind {
+        EntryKind::LowRank { scale, .. } => Ok(scale),
+        _ => Err("expected a LoRA".into()),
+    }
+}
+
+#[test]
+fn alpha_metadata() {
+    let root = tessera_testkit::Scratch::new("overlay-alpha");
+    let lora = |path: &Path, key: &str, value: &str| {
+        let stem = "transformer.layers.0.adaln_modulation";
+        let (a, b) = (
+            format!("{stem}.lora_A.weight"),
+            format!("{stem}.lora_B.weight"),
+        );
+        let meta = BTreeMap::from([(key.into(), value.into())]);
+        save_f32(
+            path,
+            meta,
+            &[(&a, &[8, 1], &[1.; 8]), (&b, &[1, 8], &[1.; 8])],
+        );
+        lora_scale(&OverlaySpec::new(path, 1.))
+    };
+    let (flat, peft) = (root.join("flat.safetensors"), "lora_adapter_metadata");
+    let err = lora(&flat, peft, "{").unwrap_err();
+    assert!(
+        err.contains("flat.safetensors: lora_adapter_metadata"),
+        "{err}"
+    );
+    assert!(lora(&flat, peft, r#"{"transformer.lora_alpha":"128"}"#).is_err());
+    let err = lora(&flat, "ss_network_alpha", "None").unwrap_err();
+    assert!(err.contains("flat.safetensors: ss_network_alpha"), "{err}");
+    let regex = concat!(
+        r#"{"transformer.alpha_pattern":"#,
+        r#"{"layers\\.\\d+\\.adaln_modulation":4,"adaln_modulation":16}}"#
+    );
+    assert_eq!(lora(&flat, peft, regex), Ok(0.5));
+    let first = concat!(
+        r#"{"alpha_pattern":"#,
+        r#"{"adaln_modulation":16,"layers\\.\\d+\\.adaln_modulation":4}}"#
+    );
+    assert_eq!(lora(&flat, peft, first), Ok(2.));
+    // The root config applies to folders, never to flat files.
+    let folder = root.join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    lora(&folder.join("adapter_model.safetensors"), peft, "{}").unwrap();
+    lora(&flat, peft, "{}").unwrap();
+    for dir in [&*root, folder.as_path()] {
+        std::fs::write(dir.join("adapter_config.json"), r#"{"lora_alpha":4}"#).unwrap();
+    }
+    let catalog = Catalog::open(&root).unwrap();
+    let scale = |name: &str| {
+        let pick = Choice {
+            name: name.into(),
+            scale: 1.,
+            revision: None,
+        };
+        lora_scale(&catalog.select(&[pick], Policy::Merged).unwrap().specs[0])
+    };
+    assert_eq!([scale("flat"), scale("folder")], [Ok(1.), Ok(0.5)]);
 }
 
 #[test]

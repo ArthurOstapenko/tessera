@@ -90,6 +90,8 @@ pub struct OverlaySpec {
     pub scale: f32,
     pub side: Option<Side>,
     pub apply: Apply,
+    /// Reads `adapter_config.json` beside the weights file.
+    pub adapter_config: bool,
 }
 
 /// Backward-compatible alias for LoRA specs.
@@ -105,6 +107,7 @@ impl OverlaySpec {
             scale,
             side: None,
             apply: Apply::Auto,
+            adapter_config: true,
         }
     }
 
@@ -351,12 +354,11 @@ fn parse_entry(entry: &str, default_mode: Mode, flag: &str) -> Result<OverlaySpe
         ));
     }
     Ok(OverlaySpec {
-        path,
         mode,
         tensor,
-        scale,
         side,
         apply,
+        ..OverlaySpec::new(path, scale)
     })
 }
 

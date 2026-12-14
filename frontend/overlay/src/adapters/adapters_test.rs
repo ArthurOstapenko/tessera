@@ -38,7 +38,7 @@ fn catalog_versions() {
     let b = choose(&[line]).unwrap();
     assert_ne!(a.key(), b.key());
     fs::write(dir.join("adapter_config.json"), b"{}").unwrap();
-    assert!(b.check().is_err());
+    assert!(b.check().is_ok() && choose(&b.choices).is_ok());
     fs::remove_file(&file).unwrap();
     assert!(choose(&b.choices).is_err());
 }

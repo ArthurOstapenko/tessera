@@ -1,6 +1,7 @@
 //! Generic weight overlays: LoRA, spectral edits, deltas and replacements.
 
 pub mod adapters;
+mod alpha;
 mod flux2;
 mod ideogram46;
 pub mod merge;
@@ -13,6 +14,7 @@ pub use flux2::flux2_targets;
 pub use offer::{LoraOffer, OverlayOffer};
 pub use spec::{Apply, LoraSpec, Mode, OverlayConfig, OverlaySpec, glob_match};
 
+use alpha::MetaAlpha;
 use merge::{LoadedTerm, LowRankData, Side, SliceOp, source_row, transpose_2d};
 use std::collections::HashMap;
 use std::error::Error;
@@ -131,7 +133,7 @@ impl OverlayFile {
         }
         let path = spec.resolve()?;
         let src = Source::open(&path)?;
-        let meta = MetaAlpha::read(&src, &path);
+        let meta = MetaAlpha::read(&src, &path, spec.adapter_config)?;
         let entries = parse_entries(&src, &meta, spec)?;
         Ok(Self { src, entries })
     }
@@ -675,78 +677,6 @@ impl RawEntry {
     }
 }
 
-struct MetaAlpha {
-    default: Option<f32>,
-    patterns: HashMap<String, f32>,
-    rslora: bool,
-}
-
-impl MetaAlpha {
-    fn read(src: &Source, path: &Path) -> Self {
-        let mut out = Self {
-            default: None,
-            patterns: HashMap::new(),
-            rslora: false,
-        };
-        if let Some(raw) = src.meta("lora_adapter_metadata")
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(raw)
-        {
-            out.apply_json(&val);
-        }
-        if out.default.is_none()
-            && let Some(raw) = src.meta("ss_network_alpha")
-            && let Ok(a) = raw.parse::<f32>()
-        {
-            out.default = Some(a);
-        }
-        if out.default.is_none()
-            && let Some(dir) = path.parent()
-            && let Ok(raw) = std::fs::read_to_string(dir.join("adapter_config.json"))
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-        {
-            out.apply_json(&val);
-        }
-        out
-    }
-
-    fn apply_json(&mut self, val: &serde_json::Value) {
-        self.default = val
-            .get("transformer.lora_alpha")
-            .or_else(|| val.get("lora_alpha"))
-            .and_then(serde_json::Value::as_f64)
-            .map(|v| v as f32);
-        self.rslora = val
-            .get("transformer.use_rslora")
-            .or_else(|| val.get("use_rslora"))
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(self.rslora);
-        let pats = val
-            .get("transformer.alpha_pattern")
-            .or_else(|| val.get("alpha_pattern"))
-            .and_then(serde_json::Value::as_object);
-        if let Some(map) = pats {
-            for (k, v) in map {
-                if let Some(a) = v.as_f64() {
-                    self.patterns.insert(k.clone(), a as f32);
-                }
-            }
-        }
-    }
-
-    /// Prefer the full stem, then the longest matching suffix.
-    fn alpha_for(&self, mut stem: &str) -> Option<f32> {
-        loop {
-            if let Some(&value) = self.patterns.get(stem) {
-                return Some(value);
-            }
-            let Some((_, suffix)) = stem.split_once('.') else {
-                return self.default;
-            };
-            stem = suffix;
-        }
-    }
-}
-
 fn strip_prefix(mut name: &str) -> &str {
     loop {
         if let Some(r) = name.strip_prefix("base_model.model.") {
@@ -942,7 +872,7 @@ fn parse_entries(
             let rank = a_sh[0];
             let alpha = match e.alpha.as_deref() {
                 Some(name) => scalar_tensor(src, name)?,
-                None => meta.alpha_for(&stem).unwrap_or(rank as f32),
+                None => meta.alpha_for(&stem)?.unwrap_or(rank as f32),
             };
             let denom = if meta.rslora {
                 (rank as f32).sqrt()
