@@ -484,7 +484,7 @@ impl Needs {
         let max_dyn = limits.dynamic_group_bytes.max(limits.group_bytes);
         (self.lanes == 0 || self.lanes == limits.lanes)
             && self.group_bytes <= limits.group_bytes
-            && (self.dynamic_shared == 0 || self.dynamic_shared <= max_dyn)
+            && (self.dynamic_shared == 0 || self.group_bytes + self.dynamic_shared <= max_dyn)
             && self.group_threads <= limits.group_threads
             && (!self.compiler || limits.compiler)
             && !Backend::named(&platform.backend).is_some_and(|b| self.lacks.contains(&b))
@@ -538,10 +538,10 @@ impl Needs {
             ));
         }
         let max_dyn = limits.dynamic_group_bytes.max(limits.group_bytes);
-        if self.dynamic_shared > max_dyn {
+        if self.dynamic_shared > 0 && self.group_bytes + self.dynamic_shared > max_dyn {
             return Some(format!(
-                "dynamic shared {} B exceeds {} B limit",
-                self.dynamic_shared, max_dyn
+                "static {} B and dynamic {} B shared memory exceed {} B limit",
+                self.group_bytes, self.dynamic_shared, max_dyn
             ));
         }
         if self.group_threads > limits.group_threads {
