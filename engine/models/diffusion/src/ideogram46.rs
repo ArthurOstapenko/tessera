@@ -12,8 +12,6 @@ use tessera_trace::{
 pub const IN_CHANNELS: u64 = 128;
 /// Latent channels per 4x4 reference image patch (`32 * 4 * 4`).
 pub const REF_CHANNELS: u64 = 512;
-const LLM_FEATURES: u64 = 53_248;
-const ADALN_DIM: u64 = 512;
 
 pub const TEXT_ROWS: DimName = DimName::named("TextRows");
 pub const REF_ROWS: DimName = DimName::named("RefRows");
@@ -56,48 +54,31 @@ impl Config {
         let heads: u64 = k.need(&["num_attention_heads"]);
         let head_dim: u64 = k.need(&["attention_head_dim"]);
         let hidden = heads * head_dim;
-        let raw_sec: [u32; 3] = k.read_or(
-            &tessera_models_core::keys::At::top(),
-            "mrope_section",
-            [24, 20, 20],
-        );
+        let sec: [u32; 3] = k.need(&["mrope_section"]);
         // Interleaved MRoPE ignores section[0], pad to `head_dim / 2`.
-        let half = (head_dim / 2) as u32;
-        let s0 = half.saturating_sub(raw_sec[1] + raw_sec[2]);
-        let adaln_dim: u64 = k.read_or(
-            &tessera_models_core::keys::At::top(),
-            "adaln_dim",
-            ADALN_DIM,
-        );
+        let half = head_dim / 2;
+        let used = u64::from(sec[1]) + u64::from(sec[2]);
+        let s0 = match half.checked_sub(used) {
+            Some(s0) => s0 as u32,
+            None => {
+                let why = format!("sections 1 and 2 take {used} pairs, over head_dim / 2 = {half}");
+                k.misfit("mrope_section", why);
+                0
+            }
+        };
         Self {
             hidden,
             layers: k.need(&["num_layers"]),
             heads,
             head_dim,
             ffn: k.need(&["intermediate_size"]),
-            adaln_dim,
-            in_channels: k.read_or(
-                &tessera_models_core::keys::At::top(),
-                "in_channels",
-                IN_CHANNELS,
-            ),
-            ref_in_channels: k.read_or(
-                &tessera_models_core::keys::At::top(),
-                "ref_in_channels",
-                REF_CHANNELS,
-            ),
-            llm_features_dim: k.read_or(
-                &tessera_models_core::keys::At::top(),
-                "llm_features_dim",
-                LLM_FEATURES,
-            ),
-            rope_theta: k.read_or(
-                &tessera_models_core::keys::At::top(),
-                "rope_theta",
-                5_000_000.0,
-            ),
-            mrope_section: [s0, raw_sec[1], raw_sec[2]],
-            norm_eps: k.read_or(&tessera_models_core::keys::At::top(), "norm_eps", 1e-5),
+            adaln_dim: k.need(&["adaln_dim"]),
+            in_channels: k.need(&["in_channels"]),
+            ref_in_channels: k.need(&["ref_in_channels"]),
+            llm_features_dim: k.need(&["llm_features_dim"]),
+            rope_theta: k.need(&["rope_theta"]),
+            mrope_section: [s0, sec[1], sec[2]],
+            norm_eps: k.need(&["norm_eps"]),
             max_cond,
             max_img,
         }

@@ -20,7 +20,12 @@ fn permutes_taps() {
 
 const QKV: &str = "layers.0.attention.qkv.weight";
 
-fn fixture(kind: &str, split: bool) -> Scratch {
+const CONFIG: &str = r#"{"_class_name":"Ideogram46Transformer2DModel","num_attention_heads":2,
+    "attention_head_dim":128,"intermediate_size":256,"num_layers":3,"llm_features_dim":3328,
+    "adaln_dim":512,"in_channels":128,"ref_in_channels":512,"mrope_section":[24,20,20],
+    "rope_theta":5000000,"norm_eps":1e-5}"#;
+
+fn fixture(kind: &str, split: bool, config: &str) -> Scratch {
     let dir = Scratch::new(kind);
     let mut st = St::default();
     let write = |st: &mut St, name: &str, shape: &[usize]| {
@@ -43,8 +48,6 @@ fn fixture(kind: &str, split: bool) -> Scratch {
             }
         }
     };
-    let config = r#"{"_class_name":"Ideogram46Transformer2DModel","num_attention_heads":2,
-        "attention_head_dim":128,"intermediate_size":256,"num_layers":3,"llm_features_dim":3328}"#;
     let c = parse_keys(config, |k| Config::read(k, 2, 1)).unwrap();
     let expand = |family, count| {
         let mut rules = Vec::new();
@@ -94,7 +97,7 @@ fn fixture(kind: &str, split: bool) -> Scratch {
 fn plans_lora() {
     let ov = Default::default();
     for split in [true, false] {
-        let dir = fixture("fp8", split);
+        let dir = fixture("fp8", split, CONFIG);
         let path = dir.join("lora.safetensors");
         let target = if split { "qkv" } else { "to_k" };
         let stem = format!("transformer.layers.0.attention.{target}");
@@ -172,7 +175,7 @@ fn plans_lora() {
 #[test]
 fn sizes_formats() {
     for kind in ["bf16", "nf4"] {
-        let dir = fixture(kind, false);
+        let dir = fixture(kind, false, CONFIG);
         let bad_opts = ["nvfp4:edge=x", "nvfp4:mx=q", "nvfp4:fast"];
         for bad in ["fp8", "fp8_tile", "fp4"].into_iter().chain(bad_opts) {
             assert!(stage_bytes(&dir, bad, "bf16").is_err(), "{bad}");
@@ -212,4 +215,12 @@ fn sizes_formats() {
             assert_eq!(matrices, 15);
         }
     }
+}
+
+#[test]
+fn refuses_packing() {
+    let narrow = CONFIG.replace(r#""in_channels":128"#, r#""in_channels":64"#);
+    let err = stage_bytes(&fixture("narrow", false, &narrow), "mxfp8", "bf16");
+    let err = err.unwrap_err().to_string();
+    assert!(err.contains("in_channels is 64"), "{err}");
 }

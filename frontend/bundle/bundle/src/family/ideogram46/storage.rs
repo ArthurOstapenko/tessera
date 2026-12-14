@@ -5,6 +5,7 @@ use crate::Overrides;
 use crate::family::qwen3_vl::{TextTaps, text_taps};
 use std::collections::BTreeMap;
 use std::path::Path;
+use tessera_engine::ideogram46::{IN_CHANNELS, REF_CHANNELS};
 use tessera_engine::{Graph, Pins};
 use tessera_overlay::adapters::Dynamic;
 use tessera_overlay::merge::SliceOp;
@@ -164,6 +165,16 @@ impl WeightPlan {
         let dit_dtype = format.dtype.to_owned();
         let nf4 = format.nf4;
         let dit = build_transformer(dir, sizes, format, overrides, loras)?;
+        let channels = [
+            ("in_channels", dit.config.in_channels, IN_CHANNELS),
+            ("ref_in_channels", dit.config.ref_in_channels, REF_CHANNELS),
+        ];
+        for (key, held, want) in channels {
+            if held != want {
+                let msg = format!("Ideogram packs {want} latent channels but {key} is {held}");
+                return Err(msg.into());
+            }
+        }
         let text_dtype = if text_dtype == "auto" {
             "bf16"
         } else {
