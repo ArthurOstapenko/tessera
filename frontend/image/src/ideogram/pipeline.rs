@@ -768,11 +768,7 @@ impl GenerateImage for Ideogram46Worker {
         &self,
         cmd: tessera_overlay::adapters::Command,
     ) -> Result<serde_json::Value, Error> {
-        self.worker.run(move |p| {
-            let listed = p.manage(cmd);
-            p.publish();
-            listed
-        })?
+        self.command(cmd)
     }
 
     fn available(&self) -> bool {
@@ -869,19 +865,19 @@ fn revisions(expanded: Vec<Rewrite>, seed: u32) -> Result<Vec<Revision>, Error> 
         .collect()
 }
 
-struct Queued {
-    job: Job,
+struct Queued<J = Job> {
+    job: J,
     ticket: Ticket,
     client: Option<Peer>,
     waited: Duration,
     wait: Duration,
 }
 
-impl Queued {
+impl<J: Send + 'static> Queued<J> {
     fn run<R: Send + 'static>(
         self,
         worker: &Worker<Ideogram46>,
-        f: impl FnOnce(&mut Ideogram46, Job, Option<Peer>, Ticket) -> Result<R, Error> + Send + 'static,
+        f: impl FnOnce(&mut Ideogram46, J, Option<Peer>, Ticket) -> Result<R, Error> + Send + 'static,
     ) -> Result<R, Error> {
         let Self {
             job,

@@ -20,14 +20,27 @@ fn sizes_resident_stages() {
     assert!(guard.sized().scratch > peak.scratch);
 }
 
-/// The HTTP side reads what a cold variant costs.
+/// The HTTP side reads the posted pool and variant costs.
 #[test]
 fn board_reads() {
-    use super::adapters::Board;
+    use super::adapters::{Board, Variant};
     use crate::http::Refused;
-    use tessera_overlay::adapters::{Choice, Policy};
-    let board = Board::default();
+    use tessera_overlay::adapters::{Catalog, Choice, Policy, Pool};
+    let dir = tessera_testkit::Scratch::new("lora-list");
+    std::fs::write(dir.join("ink.safetensors"), b"-").unwrap();
+    let catalog = Catalog::open(&dir).unwrap();
     let ink: Vec<Choice> = serde_json::from_str(r#"[{"name": "ink"}]"#).unwrap();
+    let receipt = catalog
+        .select(&ink, Policy::Cached)
+        .unwrap()
+        .receipt(Policy::Cached, false);
+    let (board, mut pool) = (Board::default(), Pool::new(10));
+    pool.keep(receipt, 4, std::time::Duration::ZERO, Variant::default());
+    board.post(&pool);
+    let listed = board.listing(&catalog).unwrap();
+    assert_eq!(listed["available"][0], "ink");
+    assert_eq!(listed["resident"][0]["model_loaded"], false);
+    assert_eq!(listed["held_bytes"], 4);
     board.plan(30, [20, 12], Policy::Cached, true);
     assert_eq!(board.cold(Policy::Auto, &ink).unwrap(), 20);
     assert_eq!(board.cold(Policy::Dynamic, &ink).unwrap(), 12);

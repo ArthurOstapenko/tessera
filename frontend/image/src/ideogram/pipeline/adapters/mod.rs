@@ -7,7 +7,7 @@ use std::mem::swap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use tessera_bundle::family::ideogram46::Transformer;
 use tessera_overlay::adapters::{
-    Archive, Choice, Command, Dynamic, Policy, Pool, Receipt, Selection,
+    Archive, Catalog, Choice, Command, Dynamic, Policy, Pool, Receipt, Selection,
 };
 
 pub(super) struct Branches {
@@ -89,6 +89,11 @@ fn limited(msg: &str) -> Error {
     Refused::new(429, "rate_limit_exceeded", msg).into()
 }
 
+fn catalog(rules: &Rules) -> Result<&Catalog, Error> {
+    let missing = || InvalidRequest("configure --image-lora-dir to select adapters".into());
+    Ok(rules.catalog.as_ref().ok_or_else(missing)?)
+}
+
 /// Variant facts the HTTP side reads without the worker.
 #[derive(Default)]
 pub(super) struct Board(Mutex<Shown>);
@@ -97,6 +102,10 @@ pub(super) struct Board(Mutex<Shown>);
 struct Shown {
     /// Selections with a resident model, by mode.
     loaded: Vec<(Policy, Vec<Choice>)>,
+    /// List rows of the resident variants.
+    rows: Vec<Value>,
+    held: u64,
+    limit: u64,
     /// Second DiT bytes: a whole one, then a dynamic step.
     dit: [u64; 2],
     /// Most bytes a second DiT can get, if needed.
@@ -121,9 +130,29 @@ impl Board {
         (shown.room, shown.dit, shown.auto, shown.host) = (Some(room), dit, auto, host);
     }
 
-    fn post(&self, pool: &Pool<Variant>) {
-        let loaded = pool.list().filter(|(_, _, v)| v.step.is_some());
-        self.shown().loaded = loaded.map(|(r, ..)| (r.mode, r.loras.clone())).collect();
+    pub(super) fn post(&self, pool: &Pool<Variant>) {
+        let mut shown = self.shown();
+        (shown.loaded, shown.rows) = Default::default();
+        for (r, bytes, v) in pool.list() {
+            if v.step.is_some() {
+                shown.loaded.push((r.mode, r.loras.clone()));
+            }
+            let setup = v.setup.as_secs_f64() * 1000.;
+            shown
+                .rows
+                .push(json!({"mode": r.mode, "loras": r.loras, "bytes": bytes,
+                "factor_dtype": r.factor_dtype, "model_loaded": v.step.is_some(),
+                "uses": v.uses, "setup_ms": setup}));
+        }
+        (shown.held, shown.limit) = (pool.held(), pool.limit);
+    }
+
+    /// The catalog and the resident variants the worker last posted.
+    pub(super) fn listing(&self, catalog: &Catalog) -> Result<Value, Error> {
+        let available = catalog.names()?;
+        let shown = self.shown();
+        Ok(json!({"available": available, "resident": shown.rows,
+            "limit_bytes": shown.limit, "held_bytes": shown.held}))
     }
 
     /// Extra host bytes for a cold selection, or an error.
@@ -522,9 +551,7 @@ impl Ideogram46 {
 
     /// Manage loaded variants. Unloading preserves the catalog files.
     pub fn manage(&mut self, cmd: Command) -> Result<Value, Error> {
-        let catalog = self.rules.catalog.clone().ok_or_else(|| {
-            InvalidRequest("configure --image-lora-dir to select adapters".into())
-        })?;
+        let catalog = catalog(&self.rules)?.clone();
         match cmd {
             Command::List => {}
             Command::Unload { name } => self.variants.evict(Some(&name)),
@@ -538,15 +565,43 @@ impl Ideogram46 {
                 return Ok(json!({"loaded": info}));
             }
         }
-        let resident: Vec<_> = self
-            .variants
-            .list()
-            .map(|(r, b, v)| {
-                json!({"mode":r.mode,"loras":r.loras,"bytes":b,"factor_dtype":r.factor_dtype,
-                "model_loaded":v.step.is_some(),"uses":v.uses,"setup_ms":v.setup.as_secs_f64()*1000.})
-            })
-            .collect();
-        Ok(json!({"available":catalog.names()?, "resident":resident,
-            "limit_bytes":self.variants.limit,"held_bytes":self.variants.held()}))
+        self.post();
+        self.board.listing(&catalog)
+    }
+}
+
+impl Ideogram46Worker {
+    /// Lists without the worker, and queues other commands as jobs.
+    pub(super) fn command(&self, cmd: Command) -> Result<Value, Error> {
+        let catalog = catalog(&self.rules)?;
+        let mut work = Work::default();
+        match &cmd {
+            Command::List => return self.board.listing(catalog),
+            Command::Load { loras, lora_mode } => {
+                let s = catalog.select(loras, *lora_mode).map_err(invalid)?;
+                if !s.specs.is_empty() {
+                    work.bytes.worker = self.board.cold(s.policy, &s.choices)?;
+                }
+            }
+            Command::Unload { .. } | Command::Clear => {}
+        }
+        let client = Peer::current();
+        crate::ideogram::wanted(client.as_ref())?;
+        let ticket = self.queue.admit(work)?;
+        let wait = self.rules.opts.wait;
+        let waited = Duration::ZERO;
+        let queued = Queued {
+            job: cmd,
+            ticket,
+            client,
+            waited,
+            wait,
+        };
+        queued.run(&self.worker, |p, cmd, client, _| {
+            p.client = client;
+            let done = p.manage(cmd);
+            p.client = None;
+            done
+        })
     }
 }
