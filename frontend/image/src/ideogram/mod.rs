@@ -48,11 +48,17 @@ const FUSED: [&str; 11] = [
     "near_narrow_cuda:enable",
 ];
 
-/// The fused kernels on, then `user`'s knobs over them.
+/// Knobs every Ideogram engine sets to 0, as PyTorch computes.
+const AS_REFERENCE: [&str; 1] = ["rope:reduce"];
+
+/// Fused kernels on, reference knobs off, then `user`'s knobs.
 pub(crate) fn fused_knobs(user: &Knobs) -> Result<Knobs, String> {
     let mut on = Knobs::default();
     for spot in FUSED {
         on.set(spot, 1)?;
+    }
+    for spot in AS_REFERENCE {
+        on.set(spot, 0)?;
     }
     Ok(on.then(user))
 }

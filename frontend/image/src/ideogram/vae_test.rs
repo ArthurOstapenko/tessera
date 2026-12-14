@@ -117,6 +117,10 @@ fn user_knobs_win() {
     let knobs = crate::ideogram::fused_knobs(&user).unwrap();
     assert_eq!(knobs.get("cuda_swiglu_mxfp8", "enable"), Some(1));
     assert_eq!(knobs.get("cuda_group_norm", "enable"), Some(0));
+    assert_eq!(knobs.get("rope", "reduce"), Some(0));
+    user.set("rope:reduce", 1).unwrap();
+    let knobs = crate::ideogram::fused_knobs(&user).unwrap();
+    assert_eq!(knobs.get("rope", "reduce"), Some(1));
     let ws = "cuda_mm_mxfp8_ws";
     user.set("cuda_mm_mxfp8_ws:group_square", 4).unwrap();
     user.set("cuda_lora:projection", 2).unwrap();
