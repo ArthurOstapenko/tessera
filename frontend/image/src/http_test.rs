@@ -75,7 +75,7 @@ fn json_edit_batches() {
     }
 }
 
-/// Paints one black pixel for every edit.
+/// Paints one black pixel, captioned with the prompt it read.
 struct Pixel;
 
 impl GenerateImage for Pixel {
@@ -95,13 +95,15 @@ impl GenerateImage for Pixel {
         true
     }
 
-    fn generate_painted(&self, _: &ImageRequest) -> Result<Vec<Painted>, Error> {
+    fn generate_painted(&self, req: &ImageRequest) -> Result<Vec<Painted>, Error> {
         let rgba = vec![0, 0, 0, 255];
-        Ok(vec![Painted::from(Image {
+        let mut painted = Painted::from(Image {
             width: 1,
             height: 1,
             rgba,
-        })])
+        });
+        painted.caption = Some(req.prompt.clone());
+        Ok(vec![painted])
     }
 }
 
@@ -186,12 +188,22 @@ fn edit_fields() {
             (body + "--b--\r\n").into(),
             true,
         )
-        .0
     };
-    let edit = [("prompt", "p"), ("image[]", "png")];
-    let fine = form(&[edit[0], edit[1], ("stream", "false"), ("n", "2")]);
-    assert_eq!(fine, 200);
-    assert_eq!(form(&[edit[0], edit[1], ("stream", "true")]), 400);
-    assert_eq!(form(&[edit[0], edit[1], ("model", "gpt-image-1")]), 404);
-    assert_eq!(form(&[edit[0], edit[1], ("unheard", "1")]), 400);
+    let edit = [("prompt", " p\n"), ("image[]", "png")];
+    let fine = form(&[edit[0], edit[1], ("stream", "false"), ("image", "png")]);
+    let prompt = fine.1["data"][0]["revised_prompt"].as_str();
+    assert_eq!((fine.0, prompt), (200, Some(" p\n")));
+    for (key, value, status) in [
+        ("stream", "true", 400),
+        ("model", "gpt-image-1", 404),
+        ("unheard", "1", 400),
+        ("prompt", "q", 400),
+        ("guidance_scale", "2", 400),
+        ("image[1]", "png", 400),
+        ("mask", "", 400),
+    ] {
+        let got = form(&[edit[0], edit[1], ("guidance", "1"), (key, value)]);
+        let param = got.1["error"]["param"].as_str();
+        assert_eq!((got.0, param), (status, Some(key)));
+    }
 }

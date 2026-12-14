@@ -463,42 +463,44 @@ fn parse_multipart_edit(
     let mut lora_mode = None;
     let mut exact_grid = false;
     let mut mask_mode = Default::default();
+    let mut seen = std::collections::HashSet::new();
 
     for part in parts {
-        let text = || {
+        let raw = || {
             std::str::from_utf8(part.data)
-                .map(str::trim)
                 .map_err(|_| bad(format!("non-UTF-8 field `{}`", part.name), part.name))
         };
+        let text = || raw().map(str::trim);
+        let file = || match part.data.is_empty() {
+            true => Err(bad(format!("`{}` is empty", part.name), part.name)),
+            false => Ok(part.data.to_vec()),
+        };
+        let field = match part.name {
+            "guidance_scale" => "guidance",
+            name => name,
+        };
+        if !matches!(field, "image" | "image[]" | "images") && !seen.insert(field) {
+            return Err(bad(format!("duplicate `{field}`"), part.name));
+        }
         match part.name {
             "image" | "image[]" | "images" => {
                 if !part.data.is_empty() {
                     references.push(part.data.to_vec());
                 }
             }
-            "mask" => {
-                if !part.data.is_empty() {
-                    mask = Some(part.data.to_vec());
-                }
+            name if indexed(name) => {
+                let hint = format!("send each image as `image[]` or `image`, not `{name}`");
+                return Err(bad(hint, name));
             }
-            "change_reference" => {
-                if !part.data.is_empty() {
-                    change_reference = Some(part.data.to_vec());
-                }
-            }
+            "mask" => mask = Some(file()?),
+            "change_reference" => change_reference = Some(file()?),
             "loras" => {
-                if loras.is_some() {
-                    return Err(bad("duplicate loras", "loras"));
-                }
                 loras = Some(
                     serde_json::from_str::<Vec<Choice>>(text()?)
                         .map_err(|e| bad(e.to_string(), "loras"))?,
                 );
             }
             "lora_mode" => {
-                if lora_mode.is_some() {
-                    return Err(bad("duplicate lora_mode", "lora_mode"));
-                }
                 lora_mode = Some(
                     serde_json::from_value::<Policy>(Value::from(text()?))
                         .map_err(|e| bad(e.to_string(), "lora_mode"))?,
@@ -521,7 +523,7 @@ fn parse_multipart_edit(
                     Value::Bool(parse_bool_field(text()?, "expand_only")?),
                 );
             }
-            "prompt" => prompt = Some(text()?.to_string()),
+            "prompt" => prompt = Some(raw()?.to_string()),
             "size" => size_str = Some(text()?.to_string()),
             "n" => {
                 n = text()?.parse().map_err(|_| bad("invalid `n`", "n"))?;
@@ -548,7 +550,7 @@ fn parse_multipart_edit(
             "mu" => mu = Some(finite(text()?, "mu")?),
             "std" => std = Some(finite(text()?, "std")?),
             "alpha" => alpha = Some(finite(text()?, "alpha")?),
-            "negative_prompt" => negative_prompt = Some(text()?.to_owned()),
+            "negative_prompt" => negative_prompt = Some(raw()?.to_owned()),
             "guidance" | "guidance_scale" => guidance = Some(finite(text()?, part.name)? as f32),
             "model" => model = Some(text()?.to_string()),
             name => {
@@ -592,6 +594,14 @@ fn parse_multipart_edit(
         exact_grid,
     };
     Ok((req, model, extra))
+}
+
+/// Whether `name` is an indexed image part, as `image[0]`.
+fn indexed(name: &str) -> bool {
+    match name.strip_prefix("image[").map(str::as_bytes) {
+        Some([digits @ .., b']']) => !digits.is_empty() && digits.iter().all(u8::is_ascii_digit),
+        _ => false,
+    }
 }
 
 /// A finite float form field.
