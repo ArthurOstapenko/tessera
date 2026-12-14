@@ -1,7 +1,7 @@
 //! MXFP8 rows times one f32 scale per row.
 
 use crate::form::{Form, Read, form};
-use crate::headed::headed_form;
+use crate::mxfp8_tile::headed_form;
 use tessera_graph::{Bf16, DType, E4M3, E8M0};
 
 /// Form name in registries and plans.
@@ -28,7 +28,7 @@ fn total(rows: usize, cols: usize) -> usize {
 
 /// `(rows, cols)` from a valid header.
 pub fn dims(bytes: &[u8]) -> Option<(usize, usize)> {
-    crate::headed::dims(bytes, MAGIC, BLOCK, total)
+    crate::mxfp8_tile::headed_dims(bytes, MAGIC, BLOCK, total)
 }
 
 /// E4M3 `codes` of `scales.len()` rows, each times its scale.
@@ -83,7 +83,7 @@ fn tile_total(rows: usize, cols: usize) -> usize {
 }
 
 fn tile_dims(bytes: &[u8]) -> Option<(usize, usize)> {
-    crate::headed::dims(bytes, TILE_MAGIC, crate::mxfp8_tile::STEP, tile_total)
+    crate::mxfp8_tile::headed_dims(bytes, TILE_MAGIC, crate::mxfp8_tile::STEP, tile_total)
 }
 
 /// Per-row FP8 with BF16 scales, as Ideogram 4.6 stores weights.
