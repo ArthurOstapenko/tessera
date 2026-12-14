@@ -36,9 +36,6 @@ pub use crate::api::ContextConfig;
 pub type Context = api::Context<Driver>;
 pub type Kernel = api::Kernel<Driver>;
 
-/// Static shared bytes past which GB10 kernels gained occupancy.
-const WIDE_STATIC_SHARED: c_int = 32 * 1024;
-
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct L2Window {
     base_ptr: u64,
@@ -731,20 +728,15 @@ impl Api for Driver {
         self.check(code, "cuLaunchKernel")
     }
 
-    fn wide_carveout(&self, own: &Own) -> bool {
-        // Measured on GB10 (sm_121) only.
-        own.compute_capability == (12, 1)
-    }
-
-    fn on_function(&self, kernel: Handle, wide: bool) {
-        if !wide {
+    fn on_function(&self, kernel: Handle, wide: Option<u32>) {
+        let Some(wide) = wide else {
             return;
-        }
+        };
         let mut shared: c_int = 0;
         let ok = unsafe {
             (self.cu_func_get_attribute)(&mut shared, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, kernel)
         };
-        if ok == driver::CUDA_SUCCESS && shared > WIDE_STATIC_SHARED {
+        if ok == driver::CUDA_SUCCESS && u32::try_from(shared).is_ok_and(|s| s > wide) {
             self.widen_carveout(kernel);
         }
     }

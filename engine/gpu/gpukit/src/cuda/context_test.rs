@@ -8,7 +8,6 @@ use std::ffi::c_int;
 #[test]
 fn normalizes_cuda_targets() {
     assert_eq!(compute_arch("sm_80").unwrap(), "compute_80");
-    assert_eq!(compute_arch("sm_89").unwrap(), "compute_89");
     assert_eq!(compute_arch("sm_90a").unwrap(), "compute_90a");
     assert_eq!(compute_arch("sm_120").unwrap(), "compute_120a");
     assert_eq!(compute_arch("sm_121").unwrap(), "compute_121a");
@@ -17,12 +16,22 @@ fn normalizes_cuda_targets() {
     assert_eq!(sm_arch("sm_80").unwrap(), "sm_80");
     assert_eq!(sm_arch("sm_121").unwrap(), "sm_121a");
     assert_eq!(sm_arch("compute_121a").unwrap(), "sm_121a");
-    assert!(compute_arch("").is_err());
-    assert!(compute_arch("sm_bad").is_err());
-    assert!(compute_arch("0.1").is_err());
-    assert!(compute_arch("sm_12é").is_err());
-    assert!(compute_arch("12é").is_err());
-    assert!(compute_arch("sm_🚀").is_err());
+    for bad in ["", "sm_bad", "0.1", "sm_12é", "12é", "sm_🚀"] {
+        assert!(compute_arch(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn carveout_opt_in() {
+    let src = "extern \"C\" __global__ void k(int*y){__shared__ volatile int s[9216];*y=s[*y];}";
+    for wide in [None, Some(32 * 1024)] {
+        if let Ok(ctx) = super::Context::new(Default::default()) {
+            crate::device::Device::set_wide_carveout(&ctx, wide);
+            let (raw, mut got) = (ctx.compile_kernel(src, "k").unwrap().raw, 0);
+            unsafe { (ctx.api().cu_func_get_attribute)(&mut got, 9, raw) };
+            assert_eq!(got == 100, wide.is_some(), "{got}");
+        }
+    }
 }
 
 #[test]

@@ -358,6 +358,10 @@ impl<A: Api> Device for Context<A> {
         A::programmatic(on);
     }
 
+    fn set_wide_carveout(&self, wide: Option<u32>) {
+        *self.0.wide.lock().unwrap() = wide;
+    }
+
     fn with_l2_persist<T, E: From<Error>>(
         &self,
         l2: (u64, usize, usize),

@@ -140,6 +140,9 @@ pub trait Device: Clone + Send + Sync + 'static {
     /// Lets this thread's launches overlap the one before.
     fn programmatic(&self, _on: bool) {}
 
+    /// Later kernels past `wide` static shared bytes widen the carveout.
+    fn set_wide_carveout(&self, _wide: Option<u32>) {}
+
     /// Runs `f` with a persisting L2 window, when supported.
     fn with_l2_persist<T, E: From<Error>>(
         &self,

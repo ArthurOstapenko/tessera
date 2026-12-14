@@ -318,7 +318,7 @@ impl Ideogram46 {
         dir: PathBuf,
         settings: Settings,
         overrides: Overrides,
-        opts: IdeogramOptions,
+        mut opts: IdeogramOptions,
         progress: &Progress,
     ) -> Result<Self, Error> {
         opts.check()?;
@@ -328,7 +328,7 @@ impl Ideogram46 {
         let max_cond = MAX_TEXT_TOKENS + MAX_REF_TOKENS;
 
         let platform = tessera_engine::sizer::platform(&settings);
-        let mut opts = opts;
+        super::widen_carveout(&settings, &platform.arch)?;
         opts.shape = super::fused_knobs(&opts.shape)?;
         let layout = match platform.mxfp8_tile() {
             None => Layout::Portable,

@@ -189,11 +189,8 @@ pub trait Api: Sync + Sized + 'static {
     fn destroy(&self, kind: Kind, handle: Handle);
     fn load(&self, image: &[u8]) -> Result<Handle, Error>;
     fn function(&self, module: Handle, name: &CStr) -> Result<Handle, Error>;
-    /// Whether this device's kernels may take the widest shared carveout.
-    fn wide_carveout(&self, _own: &Self::Own) -> bool {
-        false
-    }
-    fn on_function(&self, _kernel: Handle, _wide: bool) {}
+    /// Widens the carveout past `wide` static shared bytes.
+    fn on_function(&self, _kernel: Handle, _wide: Option<u32>) {}
     fn launch(&self, call: &Call) -> Result<(), Error>;
     /// Launches `kernel` with mutable argument inspection hook.
     fn launch_with(
@@ -371,6 +368,8 @@ struct Inner<A: Api> {
     device: c_int,
     name: String,
     numa_node: Option<u32>,
+    /// Static shared bytes past which kernels take the widest carveout.
+    wide: Mutex<Option<u32>>,
     modules: Mutex<HashMap<u64, Arc<Module<A>>>>,
     /// Held through a capture, and by every other device call.
     exclusive: Mutex<()>,
@@ -434,6 +433,7 @@ impl<A: Api> Context<A> {
             device,
             name,
             numa_node,
+            wide: Mutex::new(None),
             modules: Mutex::new(HashMap::new()),
             exclusive: Mutex::new(()),
             stamps: Mutex::new(Vec::new()),
@@ -725,7 +725,7 @@ impl<A: Api> Context<A> {
         let module = Arc::new(Module {
             api: self.0.api,
             raw: self.0.api.load(image)?,
-            wide: self.0.api.wide_carveout(&self.0.own),
+            wide: *self.0.wide.lock().unwrap(),
         });
         self.0
             .modules
@@ -811,7 +811,7 @@ impl<A: Api> Context<A> {
         if shared <= kernel.shared.load(Ordering::Relaxed) {
             return Ok(());
         }
-        api.allow_shared(kernel.raw, shared, kernel._module.wide)?;
+        api.allow_shared(kernel.raw, shared, kernel._module.wide.is_some())?;
         kernel.shared.store(shared, Ordering::Relaxed);
         Ok(())
     }
@@ -916,8 +916,8 @@ impl<A: Api> Launch for Context<A> {
 pub struct Module<A: Api> {
     api: &'static A,
     raw: Handle,
-    /// Whether its kernels may take the widest shared carveout.
-    wide: bool,
+    /// Static shared bytes past which its kernels widen the carveout.
+    wide: Option<u32>,
 }
 
 impl<A: Api> Module<A> {

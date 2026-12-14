@@ -31,7 +31,10 @@ pub(crate) mod verifier;
 #[cfg(test)]
 mod verifier_test;
 
-use tessera_engine::{KNOB_TABLES, Knobs, Target};
+use tessera_engine::{KNOB_TABLES, Knobs, Settings, Target};
+
+/// Static shared bytes past which GB10 kernels gained occupancy.
+const WIDE_STATIC_SHARED: u32 = 32 * 1024;
 
 /// Fused kernels every Ideogram engine opts in to.
 const FUSED: [&str; 11] = [
@@ -90,6 +93,14 @@ pub(crate) fn step_knobs(user: &Knobs, fp8: bool) -> Result<(Knobs, Knobs), Stri
     late.set("flash_sage_d256:enable", 1)?;
     late.set("flash_sage_d256:fp8_pv", 0)?;
     Ok((early.then(user), late.then(user)))
+}
+
+/// The widest shared carveout on GB10, where it was measured.
+pub(crate) fn widen_carveout(settings: &Settings, chip: &str) -> Result<(), String> {
+    match chip {
+        "sm_121" => tessera_engine::widen_carveout(settings, WIDE_STATIC_SHARED),
+        _ => Ok(()),
+    }
 }
 
 /// Whether `chip` tiles block weights for the ws GEMM.

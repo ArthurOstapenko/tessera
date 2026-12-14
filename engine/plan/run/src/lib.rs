@@ -287,6 +287,30 @@ pub fn close_gpu(settings: &Settings) -> Result<(), String> {
     }
 }
 
+struct Widen(u32);
+impl tessera_gpukit::backend::OnGpu for Widen {
+    type Out = Result<(), tessera_gpukit::Error>;
+    fn on<D>(self) -> Self::Out
+    where
+        D: tessera_gpukit::device::Device
+            + tessera_gpukit::launch::Launch<Kernel = <D as tessera_gpukit::device::Device>::Kernel>,
+    {
+        tessera_gpukit::device::cached_context::<D>()?.set_wide_carveout(Some(self.0));
+        Ok(())
+    }
+}
+
+/// Later kernels past `bytes` static shared take the widest carveout.
+pub fn widen_carveout(settings: &Settings, bytes: u32) -> Result<(), String> {
+    if check::platform().is_some() {
+        return Ok(());
+    }
+    match tessera_gpukit::backend::dispatch(settings.gpu(), Widen(bytes)) {
+        Ok(widened) => widened.map_err(|e| e.to_string()),
+        Err(_widen) => Ok(()),
+    }
+}
+
 /// The platform a runner for `settings` would report.
 pub(crate) fn asked(settings: &Settings) -> Option<tessera_gpukit::Platform> {
     if let Some(platform) = check::platform() {
