@@ -443,6 +443,12 @@ pub(crate) fn magic_forms<'a>(
     (body, head)
 }
 
+/// Refuses forms `magic_vlm` cannot use. Errors name `flags`.
+pub fn check_magic_forms(weight: &str, head: &str, flags: [&str; 2]) -> Result<()> {
+    let (body, head) = magic_forms(Some(weight), Some(head));
+    repack::check_forms(body, head, flags)
+}
+
 /// Loads Qwen3-VL with merged `lora_dir` (text and `lm_head`).
 pub fn magic_vlm(
     text_dir: &Path,

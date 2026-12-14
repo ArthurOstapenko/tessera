@@ -51,6 +51,7 @@ fn cat() -> ImageRequest {
 }
 
 type Change = fn(&mut ImageRequest);
+type Setting = fn(&mut IdeogramOptions);
 
 fn photos(count: usize) -> Vec<Vec<u8>> {
     vec![png_claiming(512, 512); count]
@@ -225,12 +226,23 @@ fn sampler_boundaries() {
     (req.times, req.guidance) = (Some(vec![0., 0.3, 1.]), Some(20.));
     let p = check(&req, &rules()).unwrap();
     assert_eq!((p.steps, p.sched.at(1, p.steps), p.guidance), (2, 0.3, 20.));
-    let huge = IdeogramOptions {
-        guidance: 1e30,
-        ..IdeogramOptions::default()
-    };
-    let err = huge.check().unwrap_err().to_string();
-    assert!(err.starts_with("--guidance must be 0 to 20"), "{err}");
+}
+
+/// Bad flags stop every Magic Prompt mode, Auto too.
+#[test]
+fn options_checked() {
+    let cases: [(&str, Setting); 4] = [
+        ("--guidance must be 0 to 20", |o| o.guidance = 1e30),
+        ("prompt-dtype `int4`", |o| o.magic_dtype = "int4".into()),
+        ("head-dtype `x`", |o| o.magic_head_dtype = "x".into()),
+        ("--magic-prompt-slots", |o| o.magic_slots = 0),
+    ];
+    for (want, change) in cases {
+        let mut opts = IdeogramOptions::default();
+        change(&mut opts);
+        let err = opts.check().unwrap_err().to_string();
+        assert!(err.contains(want), "{err}");
+    }
 }
 
 #[test]

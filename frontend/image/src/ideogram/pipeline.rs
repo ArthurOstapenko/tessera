@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tessera_bundle::Overrides;
 use tessera_bundle::family::ideogram46::{Layout, WeightPlan};
+use tessera_bundle::family::qwen3_vl::check_magic_forms;
 use tessera_engine::codec::RgbImage;
 use tessera_engine::form::BF16_FORM;
 use tessera_engine::ideogram46::{IN_CHANNELS, MAX_ADALN_STEPS, REF_ROWS, STEP_ROWS, TEXT_ROWS};
@@ -157,7 +158,26 @@ impl IdeogramOptions {
             let got = self.guidance;
             return Err(format!("--guidance must be 0 to {MOST_GUIDANCE}, got {got}").into());
         }
-        Ok(())
+        if self.magic_cross_batch && self.magic_slots < 2 {
+            return Err("--magic-prompt-cross-batch needs at least two local slots".into());
+        }
+        if self.magic_lookahead > 0 && (self.magic_slots != 1 || self.magic_prefix_cache) {
+            return Err("Magic Prompt lookup needs one slot and a private KV cache".into());
+        }
+        if self.magic_slots == 0 || u32::try_from(self.magic_slots).is_err() {
+            return Err("--magic-prompt-slots needs a nonzero u32 slot count".into());
+        }
+        // Bad flags stop Auto too: it turns off for memory.
+        let flags = ["--magic-prompt-dtype", "--magic-prompt-head-dtype"];
+        for (flag, form) in flags
+            .into_iter()
+            .zip([&self.magic_dtype, &self.magic_head_dtype])
+        {
+            if tessera_engine::form::named(form).is_none() {
+                return Err(format!("unknown {flag} `{form}`").into());
+            }
+        }
+        check_magic_forms(&self.magic_dtype, &self.magic_head_dtype, flags)
     }
 }
 
@@ -295,16 +315,7 @@ impl Ideogram46 {
         progress: &Progress,
     ) -> Result<Self, Error> {
         opts.check()?;
-        if opts.magic_cross_batch && opts.magic_slots < 2 {
-            return Err("--magic-prompt-cross-batch needs at least two local slots".into());
-        }
-        if opts.magic_lookahead > 0 && (opts.magic_slots != 1 || opts.magic_prefix_cache) {
-            return Err("Magic Prompt lookup needs one slot and a private KV cache".into());
-        }
         let max_img = plan_tokens(opts.largest)?;
-        if opts.magic_slots == 0 || u32::try_from(opts.magic_slots).is_err() {
-            return Err("--magic-prompt-slots needs a nonzero u32 slot count".into());
-        }
         fetch_adapter(&dir, &opts.magic_mode, &settings, progress)?;
         if opts.magic_mode == MagicMode::Local && !has_adapter(&dir) {
             return Err(format!("missing Magic Prompt adapter under {}", dir.display()).into());

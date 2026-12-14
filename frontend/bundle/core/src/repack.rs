@@ -233,19 +233,21 @@ fn is_head(path: &[PathSeg]) -> bool {
     matches!(path, [PathSeg::Field(f)] if f == "head")
 }
 
-fn weight_repack(form: &str) -> Result<Repack, Failure> {
+/// The body repack for `form`. Errors name `flag`.
+fn weight_repack(form: &str, flag: &str) -> Result<Repack, Failure> {
     match form {
         "mxfp8" | "mxint8" => Repack::body(form).ok_or(format!("{form} form unavailable").into()),
         "ec_mxfp8" => Repack::ec_mxfp8().ok_or("ec_mxfp8 weight form unavailable".into()),
         "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable".into()),
         other => Err(format!(
-            "unsupported --weight-dtype `{other}` (use mxfp8, mxint8, ec_mxfp8, or int4_g32)"
+            "unsupported {flag} `{other}` (use mxfp8, mxint8, ec_mxfp8, or int4_g32)"
         )
         .into()),
     }
 }
 
-fn head_repack(form: &str) -> Result<Repack, Failure> {
+/// The `head` repack for `form`. Errors name `flag`.
+fn head_repack(form: &str, flag: &str) -> Result<Repack, Failure> {
     match form {
         "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable".into()),
         "mxfp8" => Repack::body("mxfp8").ok_or("mxfp8 weight form unavailable".into()),
@@ -253,8 +255,23 @@ fn head_repack(form: &str) -> Result<Repack, Failure> {
         other => named(other)
             .filter(|f| f.packs())
             .and_then(|f| Repack::named(other, [1, f.align().max(1)], 0))
-            .ok_or_else(|| format!("unsupported --head-dtype `{other}`").into()),
+            .ok_or_else(|| format!("unsupported {flag} `{other}`").into()),
     }
+}
+
+/// Refuses forms `repack_weights` cannot use. Errors name `flags`.
+pub fn check_forms(
+    weight: Option<&str>,
+    head: Option<&str>,
+    [weight_flag, head_flag]: [&str; 2],
+) -> Result<(), Failure> {
+    if let Some(form) = weight {
+        weight_repack(form, weight_flag)?;
+    }
+    if let Some(form) = head.filter(|&h| h != "native") {
+        head_repack(form, head_flag)?;
+    }
+    Ok(())
 }
 
 /// Checks one sharded axis of `dims` against `target`.
@@ -592,13 +609,15 @@ pub(crate) fn repack_weights(
     if weight.is_none() && (head.is_none() || keep_head) {
         return Ok(bundle);
     }
-    let weight = weight.map(weight_repack).transpose()?;
+    let weight = weight
+        .map(|w| weight_repack(w, "--weight-dtype"))
+        .transpose()?;
     let fallback = weight
         .filter(|w| w.form.name() == "ec_mxfp8")
         .and_then(|_| Repack::body("mxfp8"));
     let head = match head {
         None | Some("native") => None,
-        Some(form) => Some(head_repack(form)?),
+        Some(form) => Some(head_repack(form, "--head-dtype")?),
     };
     let matmuls = weight.map(|_| bundle.graph.matmul_weights());
     let decoded = bundle
