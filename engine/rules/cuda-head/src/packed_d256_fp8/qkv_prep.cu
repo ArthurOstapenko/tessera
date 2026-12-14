@@ -2,6 +2,8 @@
 
 #include <tessera/1/core>
 #include <tessera/1/mma>
+#include "fp8_kv.cuh"
+#include "qk_rope.cuh"
 
 #if defined(TESSERA_CUDA)
 using namespace tessera;
@@ -35,37 +37,10 @@ union alignas(16) QpSmem {
     u32 v2[QP_BK][128];
 };
 
-TESSERA_FN u32 qp_e4m3x2(float lo, float hi) {
-    u16 out;
-    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(out) : "f"(lo), "f"(hi));
-    return out;
-}
-
-TESSERA_FN u32 qp_pack4(float a, float b, float c, float d) {
-    return qp_e4m3x2(a, b) | (qp_e4m3x2(c, d) << 16u);
-}
-
 TESSERA_FN float qp_row_max8(float v) {
     v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 1));
     v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 2));
     return fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 4));
-}
-
-TESSERA_FN float qp_warp_max(float v) {
-#pragma unroll
-    for (u32 sh = 16u; sh > 0u; sh >>= 1u) {
-        v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, sh));
-    }
-    return v;
-}
-
-TESSERA_FN u32 qp_pack_warp_bytes(float v, float inv, u32 lane) {
-    u32 b = qp_e4m3x2(v * inv, 0.0f) & 0xFFu;
-    b |= (__shfl_down_sync(0xFFFFFFFFu, b, 1) & 0xFFu) << 8u;
-    b |= (__shfl_down_sync(0xFFFFFFFFu, b, 8) & 0xFFFFu) << 16u;
-    u32 wi = lane & 7u;
-    u32 src = ((wi >> 2u) << 4u) | ((wi & 3u) << 1u);
-    return __shfl_sync(0xFFFFFFFFu, b, src);
 }
 
 TESSERA_FN float4 qp_ld4(const void* p, u64 idx4, bool bf16, bool stream) {
@@ -94,11 +69,6 @@ TESSERA_FN uint4 qp_ld8_bf16(const void* p, u64 idx8, bool bf16) {
         mma::f32x2_to_bf16x2(lo.z, lo.w),
         mma::f32x2_to_bf16x2(hi.x, hi.y),
         mma::f32x2_to_bf16x2(hi.z, hi.w));
-}
-
-// Same f32 math as the interpreter's MRoPE angle.
-TESSERA_FN float qp_inv_freq(u32 sec_pair, u32 denom, float theta) {
-    return powf(theta, -float(2u * sec_pair) / float(denom));
 }
 
 TESSERA_FN void qp_norm_rot_quant(
@@ -146,8 +116,8 @@ TESSERA_FN void qp_norm_rot_quant(
     u32 sb = mma::mx_scale(mb, inv_b);
 
     u32* d32 = reinterpret_cast<u32*>(dst_row);
-    d32[lane] = qp_pack4(oa.x * inv_a, oa.y * inv_a, oa.z * inv_a, oa.w * inv_a);
-    d32[32u + lane] = qp_pack4(ob.x * inv_b, ob.y * inv_b, ob.z * inv_b, ob.w * inv_b);
+    d32[lane] = fp8_pack4(oa.x * inv_a, oa.y * inv_a, oa.z * inv_a, oa.w * inv_a);
+    d32[32u + lane] = fp8_pack4(ob.x * inv_b, ob.y * inv_b, ob.z * inv_b, ob.w * inv_b);
 
     u32 a0 = __shfl_sync(0xFFFFFFFFu, sa, 0);
     u32 a1 = __shfl_sync(0xFFFFFFFFu, sa, 8);
@@ -170,27 +140,7 @@ TESSERA_FN void qp_norm_rot_quant(
 
 #define QP_MIN_BLK 3
 extern "C" __global__ __launch_bounds__(QP_THREADS, QP_MIN_BLK) void fa2_qkv_mrope_fp8_prep(
-    const void* __restrict__ qkv,
-    const void* __restrict__ w_q,
-    const void* __restrict__ w_k,
-    const u32* __restrict__ coords,
-    u8* __restrict__ out,
-    float scale,
-    u32 m,
-    u32 heads,
-    u32 kv_heads,
-    u32 src_stride,
-    u32 q_off,
-    u32 k_off,
-    u32 v_off,
-    u32 axes,
-    u32 s0,
-    u32 s1,
-    u32 s2,
-    float theta,
-    float eps_q,
-    float eps_k,
-    u32 flags) {
+    QK_PREP_PARAMS(void)) {
 #if QP_ACTIVE
     TESSERA_PDL();
     __shared__ QpSmem sm;
@@ -206,59 +156,29 @@ extern "C" __global__ __launch_bounds__(QP_THREADS, QP_MIN_BLK) void fa2_qkv_mro
     bool wk_bf16 = (flags & QP_WK_BF16) != 0u;
     bool interleaved = (flags & QP_INTERLEAVED) != 0u;
 
-    // Precompute MRoPE inverse frequencies once per CTA.
-    {
-        u32 pair = tid;
-        u32 axis = 0u;
-        u32 sec_pair = pair;
-        u32 denom = QP_D;
-        if (interleaved) {
-            u32 rem = pair % 3u;
-            if (rem == 1u && pair < s1 * 3u) axis = 1u;
-            else if (rem == 2u && pair < s2 * 3u) axis = 2u;
-        } else {
-            if (pair < s0) {
-                axis = 0u; sec_pair = pair; denom = 2u * s0;
-            } else if (pair < s0 + s1) {
-                axis = 1u; sec_pair = pair - s0; denom = 2u * s1;
-            } else {
-                axis = 2u; sec_pair = pair - s0 - s1; denom = 2u * s2;
-            }
-        }
-        sm.r.inv_f[pair] = qp_inv_freq(sec_pair, denom, theta);
-        sm.r.axis[pair] = u8(axis);
-    }
+    // MRoPE inverse frequencies once per CTA.
+    u32 axis = 0u;
+    sm.r.inv_f[tid] = qk_rope_freq(QK_ROPE(wq, wk, coords), tid, QP_D, interleaved, axis);
+    sm.r.axis[tid] = u8(axis);
     prim::block_sync();
 
     u32 group = heads / kv_heads;
     bool do_kv = (hq % group) == 0u;
     u32 hkv = hq / group;
 
-    u32 n_tiles = (m + QP_BK - 1u) >> 6u;
-    u32 m_pad = n_tiles << 6u;
-    u32 k0 = tile << 6u;
-    u64 kv_plane = u64(kv_heads) * u64(m_pad) * u64(QP_D);
-    u64 ksc_bytes = u64(kv_heads) * u64(m_pad) * 8ull;
-    u64 vsc_bytes = u64(kv_heads) * u64(n_tiles) * 512ull;
-    u64 q_base = 2ull * kv_plane + ksc_bytes + vsc_bytes;
-    u64 q_plane = u64(heads) * u64(m_pad) * u64(QP_D);
+    Fp8KvTile dst = fp8_kv_tile(out, m, kv_heads, hkv, tile);
+    u32 k0 = dst.k0;
+    u64 q_plane = u64(heads) * u64(dst.m_pad) * u64(QP_D);
+    u8* q_dst = out + dst.kv_bytes + (u64(hq) * u64(dst.m_pad) + u64(k0)) * u64(QP_D);
+    uint2* qsc_dst = reinterpret_cast<uint2*>(out + dst.kv_bytes + q_plane)
+                     + u64(hq) * u64(dst.m_pad) + u64(k0);
 
-    u8* k_dst = out + (u64(hkv) * u64(m_pad) + u64(k0)) * u64(QP_D);
-    u8* v_dst = out + kv_plane + (u64(hkv) * u64(n_tiles) + u64(tile)) * 16384ull;
-    uint2* ksc_dst =
-        reinterpret_cast<uint2*>(out + 2ull * kv_plane) + u64(hkv) * u64(m_pad) + u64(k0);
-    u32* vsc_dst = reinterpret_cast<u32*>(out + 2ull * kv_plane + ksc_bytes)
-                   + (u64(hkv) * u64(n_tiles) + u64(tile)) * 128ull;
-    u8* q_dst = out + q_base + (u64(hq) * u64(m_pad) + u64(k0)) * u64(QP_D);
-    uint2* qsc_dst =
-        reinterpret_cast<uint2*>(out + q_base + q_plane) + u64(hq) * u64(m_pad) + u64(k0);
-
-    float4 wqa = qp_ld4(w_q, u64(lane), wq_bf16, false);
-    float4 wqb = qp_ld4(w_q, 32ull + u64(lane), wq_bf16, false);
+    float4 wqa = qp_ld4(wq, u64(lane), wq_bf16, false);
+    float4 wqb = qp_ld4(wq, 32ull + u64(lane), wq_bf16, false);
     float4 wka = make_float4(0.0f, 0.0f, 0.0f, 0.0f), wkb = wka;
     if (do_kv) {
-        wka = qp_ld4(w_k, u64(lane), wk_bf16, false);
-        wkb = qp_ld4(w_k, 32ull + u64(lane), wk_bf16, false);
+        wka = qp_ld4(wk, u64(lane), wk_bf16, false);
+        wkb = qp_ld4(wk, 32ull + u64(lane), wk_bf16, false);
     }
     float inf[4];
     u32 ax_pack = 0u;
@@ -269,7 +189,7 @@ extern "C" __global__ __launch_bounds__(QP_THREADS, QP_MIN_BLK) void fa2_qkv_mro
         ax_pack |= u32(sm.r.axis[p]) << (j << 2u);
     }
 
-    u32 src_stride4 = src_stride >> 2u;
+    u32 src_stride4 = stride >> 2u;
     u32 q_off4 = (q_off >> 2u) + hq * 64u;
     u32 k_off4 = (k_off >> 2u) + hkv * 64u;
     float q_scale = scale * QP_LOG2E;
@@ -285,10 +205,10 @@ extern "C" __global__ __launch_bounds__(QP_THREADS, QP_MIN_BLK) void fa2_qkv_mro
             q32[32u + lane] = 0u;
             if (lane == 0u) qsc_dst[r] = make_uint2(0x7F7F7F7Fu, 0x7F7F7F7Fu);
             if (do_kv) {
-                u32* k32 = reinterpret_cast<u32*>(k_dst + u64(r) * u64(QP_D));
+                u32* k32 = reinterpret_cast<u32*>(dst.k + u64(r) * u64(QP_D));
                 k32[lane] = 0u;
                 k32[32u + lane] = 0u;
-                if (lane == 0u) ksc_dst[r] = make_uint2(0x7F7F7F7Fu, 0x7F7F7F7Fu);
+                if (lane == 0u) dst.ksc[r] = make_uint2(0x7F7F7F7Fu, 0x7F7F7F7Fu);
             }
             continue;
         }
@@ -301,9 +221,7 @@ extern "C" __global__ __launch_bounds__(QP_THREADS, QP_MIN_BLK) void fa2_qkv_mro
         for (u32 j = 0u; j < 4u; j++) {
             u32 ax = (ax_pack >> (j << 2u)) & 3u;
             float pos = float((ax == 0u) ? p0 : ((ax == 1u) ? p1 : p2));
-            double angle = double(pos * inf[j]);
-            double turns = rint(angle * 0.15915494309189533577);
-            __sincosf(float(angle - turns * 6.28318530717958647692), &sn[j], &cs[j]);
+            qk_rope_sincos(pos * inf[j], &sn[j], &cs[j]);
         }
         u64 row4 = u64(kr) * u64(src_stride4);
         qp_norm_rot_quant(
@@ -312,7 +230,7 @@ extern "C" __global__ __launch_bounds__(QP_THREADS, QP_MIN_BLK) void fa2_qkv_mro
         if (do_kv) {
             qp_norm_rot_quant(
                 qkv, row4 + u64(k_off4), wka, wkb, cs, sn, eps_k, 1.0f, x_bf16,
-                k_dst + u64(r) * u64(QP_D), &ksc_dst[r], lane);
+                dst.k + u64(r) * u64(QP_D), &dst.ksc[r], lane);
         }
     }
 
@@ -320,7 +238,7 @@ extern "C" __global__ __launch_bounds__(QP_THREADS, QP_MIN_BLK) void fa2_qkv_mro
     prim::block_sync();
 
     // Part B: transpose and quantize V in SMEM.
-    u32 src_stride8 = src_stride >> 3u;
+    u32 src_stride8 = stride >> 3u;
     u32 v_off8 = ((v_off + hkv * QP_D) >> 3u) + lane;
 #pragma unroll 2
     for (u32 step = 0u; step < (QP_BK / QP_WARPS); step++) {
@@ -329,48 +247,13 @@ extern "C" __global__ __launch_bounds__(QP_THREADS, QP_MIN_BLK) void fa2_qkv_mro
         uint4 h = (kr < m)
             ? qp_ld8_bf16(qkv, u64(kr) * u64(src_stride8) + u64(v_off8), x_bf16)
             : make_uint4(0u, 0u, 0u, 0u);
-        u32 c2 = lane << 2u;
-        u32 sw = r & 31u;
-        sm.v2[r][c2 ^ sw] = h.x;
-        sm.v2[r][(c2 + 1u) ^ sw] = h.y;
-        sm.v2[r][(c2 + 2u) ^ sw] = h.z;
-        sm.v2[r][(c2 + 3u) ^ sw] = h.w;
+        fp8_stage_v(sm.v2, r, h, lane);
     }
     prim::block_sync();
-
-    u32 c2_base = warp * 32u;
-#pragma unroll 2
-    for (u32 step = 0u; step < 32u; step++) {
-        u32 c2 = c2_base + step;
-        u32 p0 = sm.v2[lane][c2 ^ lane];
-        u32 p1 = sm.v2[lane + 32u][c2 ^ lane];
-        float v0_lo = __uint_as_float(p0 << 16u);
-        float v0_hi = __uint_as_float(p0 & 0xFFFF0000u);
-        float v1_lo = __uint_as_float(p1 << 16u);
-        float v1_hi = __uint_as_float(p1 & 0xFFFF0000u);
-
-        float inv0_lo = 1.0f, inv1_lo = 1.0f, inv0_hi = 1.0f, inv1_hi = 1.0f;
-        u32 sc0_lo = mma::mx_scale(qp_warp_max(fabsf(v0_lo)), inv0_lo);
-        u32 sc1_lo = mma::mx_scale(qp_warp_max(fabsf(v1_lo)), inv1_lo);
-        u32 sc0_hi = mma::mx_scale(qp_warp_max(fabsf(v0_hi)), inv0_hi);
-        u32 sc1_hi = mma::mx_scale(qp_warp_max(fabsf(v1_hi)), inv1_hi);
-
-        u32 w0_lo = qp_pack_warp_bytes(v0_lo, inv0_lo, lane);
-        u32 w1_lo = qp_pack_warp_bytes(v1_lo, inv1_lo, lane);
-        u32 w0_hi = qp_pack_warp_bytes(v0_hi, inv0_hi, lane);
-        u32 w1_hi = qp_pack_warp_bytes(v1_hi, inv1_hi, lane);
-
-        u32 quad = lane >> 3u;
-        u32 out_w = (quad == 0u) ? w0_lo : ((quad == 1u) ? w1_lo : ((quad == 2u) ? w0_hi : w1_hi));
-        *reinterpret_cast<u32*>(v_dst + u64(c2) * 128ull + u64(lane << 2u)) = out_w;
-        if (lane == 0u) {
-            vsc_dst[c2] = sc0_lo | (sc1_lo << 8u) | (sc0_hi << 16u) | (sc1_hi << 24u);
-        }
-    }
+    fp8_pack_v(sm.v2, dst, warp, lane);
 #else
-    (void)qkv; (void)w_q; (void)w_k; (void)coords; (void)out; (void)scale;
-    (void)m; (void)heads; (void)kv_heads; (void)src_stride; (void)q_off; (void)k_off; (void)v_off;
-    (void)axes; (void)s0; (void)s1; (void)s2; (void)theta; (void)eps_q; (void)eps_k; (void)flags;
+    (void)qkv; (void)out; (void)scale; (void)m; (void)heads; (void)kv_heads; (void)stride;
+    (void)q_off; (void)k_off; (void)v_off; (void)QK_ROPE(wq, wk, coords);
 #endif
 }
 

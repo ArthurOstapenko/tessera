@@ -34,6 +34,8 @@ pub const ROCM_LACKS: &[tessera_lower::Backend] = Backend::Rocm.others();
 
 /// Shared attention loads and width 256 MXFP8 output.
 pub const ATTN_XPRE: (&str, &str) = ("attn_xpre.cuh", include_str!("attn_xpre.cuh"));
+/// Shared QK RMSNorm and MRoPE inputs and angles.
+pub const QK_ROPE: (&str, &str) = ("qk_rope.cuh", include_str!("qk_rope.cuh"));
 #[doc(hidden)]
 pub use tessera_lower as __lower;
 

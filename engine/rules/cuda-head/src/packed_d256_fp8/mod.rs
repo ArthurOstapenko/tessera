@@ -26,11 +26,19 @@ const QP_F_WQ_BF16: u32 = 1 << 1;
 const QP_F_WK_BF16: u32 = 1 << 2;
 const QP_F_INTERLEAVED: u32 = 1 << 3;
 
+const FP8_KV: (&str, &str) = ("fp8_kv.cuh", include_str!("fp8_kv.cuh"));
+
 tessera_device::device_module!(
     packed_fp8_source,
-    packed_fp8_source_with = Cuda("packed_d256_fp8.kernel", SRC)
+    packed_fp8_source_with = Cuda("packed_d256_fp8.kernel", SRC, &[FP8_KV])
 );
-tessera_device::device_module!(qkv_prep_source = Cuda("packed_d256_fp8.qkv_prep.kernel", QKV_SRC));
+tessera_device::device_module!(
+    qkv_prep_source = Cuda(
+        "packed_d256_fp8.qkv_prep.kernel",
+        QKV_SRC,
+        &[FP8_KV, tessera_device::QK_ROPE]
+    )
+);
 
 // FP8 attention is opt-in. BF16 packed attention stays the default.
 tessera_registry::knob_table! {

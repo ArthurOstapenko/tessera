@@ -1,6 +1,7 @@
 // Fused CUDA QKV slice, head RMSNorm, and MRoPE rotation.
 
 #include <tessera/1/core>
+#include "qk_rope.cuh"
 
 #if defined(TESSERA_CUDA)
 using namespace tessera;
@@ -121,14 +122,7 @@ extern "C" __global__ __launch_bounds__(QNR_THREADS, QNR_MIN_BLK) void cuda_qkv_
     u32 src_stride4,
     u32 q_off4,
     u32 k_off4,
-    u32 axes,
-    u32 s0,
-    u32 s1,
-    u32 s2,
-    float theta,
-    float eps_q,
-    float eps_k,
-    u32 flags) {
+    QK_ROPE_PARAMS) {
     TESSERA_PDL();
     u32 row = blockIdx.x;
     if (row >= positions) return;
@@ -143,31 +137,10 @@ extern "C" __global__ __launch_bounds__(QNR_THREADS, QNR_MIN_BLK) void cuda_qkv_
     bool interleaved = (flags & QNR_INTERLEAVED) != 0u;
 
     if (tid < pairs) {
-        u32 pair = tid;
         u32 axis = 0u;
-        u32 sec_pair = pair;
-        u32 denom = width;
-        if (interleaved) {
-            u32 rem = pair % 3u;
-            if (rem == 1u && pair < s1 * 3u) axis = 1u;
-            else if (rem == 2u && pair < s2 * 3u) axis = 2u;
-        } else {
-            if (pair < s0) {
-                axis = 0u; sec_pair = pair; denom = 2u * s0;
-            } else if (pair < s0 + s1) {
-                axis = 1u; sec_pair = pair - s0; denom = 2u * s1;
-            } else {
-                axis = 2u; sec_pair = pair - s0 - s1; denom = 2u * s2;
-            }
-        }
-        // Same f32 math as the interpreter's MRoPE angle.
+        float inv_f = qk_rope_freq(QK_ROPE(w_q, w_k, coords), tid, width, interleaved, axis);
         float pos = (axis < axes) ? float(coords[u64(row) * u64(axes) + u64(axis)]) : 0.0f;
-        float inv_f = powf(theta, -float(2u * sec_pair) / float(denom));
-        // Reduce in f64 so the fast intrinsics stay accurate.
-        double angle = double(pos * inv_f);
-        double turns = rint(angle * 0.15915494309189533577);
-        float red = float(angle - turns * 6.28318530717958647692);
-        __sincosf(red, &sm_sin[pair], &sm_cos[pair]);
+        qk_rope_sincos(pos * inv_f, &sm_sin[tid], &sm_cos[tid]);
     }
     prim::block_sync();
 

@@ -2,6 +2,7 @@
 
 #include <tessera/1/core>
 #include <tessera/1/mma>
+#include "fp8_kv.cuh"
 
 using namespace tessera;
 #if defined(TESSERA_CUDA)
@@ -67,16 +68,6 @@ TESSERA_FN u32 fp8_tma_swiz16(u32 r, u32 c16) {
     return (c16 ^ ((r >> 1u) & 3u)) << 2u;
 }
 
-TESSERA_FN u32 fp8_e4m3x2(float lo, float hi) {
-    u16 out;
-    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(out) : "f"(lo), "f"(hi));
-    return out;
-}
-
-TESSERA_FN u32 fp8_pack4(float a, float b, float c, float d) {
-    return fp8_e4m3x2(a, b) | (fp8_e4m3x2(c, d) << 16u);
-}
-
 // Sum of the two E4M3 values the MMA reads.
 TESSERA_FN float fp8_e4m3x2_sum(u32 e) {
     u32 h;
@@ -123,23 +114,6 @@ TESSERA_FN float fp8_row_max4(float v) {
 TESSERA_FN float fp8_row_sum4(float v) {
     v += __shfl_xor_sync(0xffffffffu, v, 1);
     return v + __shfl_xor_sync(0xffffffffu, v, 2);
-}
-
-TESSERA_FN float fp8_warp_max(float v) {
-#pragma unroll
-    for (u32 sh = 16u; sh > 0u; sh >>= 1u) {
-        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, sh));
-    }
-    return v;
-}
-
-TESSERA_FN u32 fp8_pack_warp_bytes(float v, float inv, u32 lane) {
-    u32 b = fp8_e4m3x2(v * inv, 0.0f) & 0xffu;
-    b |= (__shfl_down_sync(0xffffffffu, b, 1) & 0xffu) << 8u;
-    b |= (__shfl_down_sync(0xffffffffu, b, 8) & 0xffffu) << 16u;
-    u32 wi = lane & 7u;
-    u32 src = ((wi >> 2u) << 4u) | ((wi & 3u) << 1u);
-    return __shfl_sync(0xffffffffu, b, src);
 }
 
 TESSERA_FN float4 fp8_ld4(const Fa2Fp8In* p) {
@@ -352,19 +326,8 @@ extern "C" __global__ __launch_bounds__(FP8_THREADS, FP8_PREP_MIN_BLK) void fa2_
     u32 warp = tid >> 5u;
     u32 lane = tid & 31u;
     u32 col = lane << 3u;
-
-    u32 n_tiles = (m + FP8_BK - 1u) >> 6u;
-    u32 m_pad = n_tiles << 6u;
-    u32 k0 = tile << 6u;
-    u64 plane = u64(kv_heads) * u64(m_pad) * u64(FP8_D);
-    u64 ksc_bytes = u64(kv_heads) * u64(m_pad) * 8ull;
-
-    u8* k_dst = out + (u64(hkv) * u64(m_pad) + u64(k0)) * u64(FP8_D);
-    u8* v_dst = out + plane + (u64(hkv) * u64(n_tiles) + u64(tile)) * 16384ull;
-    uint2* ksc_dst =
-        reinterpret_cast<uint2*>(out + 2ull * plane) + u64(hkv) * u64(m_pad) + u64(k0);
-    u32* vsc_dst = reinterpret_cast<u32*>(out + 2ull * plane + ksc_bytes)
-                   + (u64(hkv) * u64(n_tiles) + u64(tile)) * 128ull;
+    Fp8KvTile dst = fp8_kv_tile(out, m, kv_heads, hkv, tile);
+    u32 k0 = dst.k0;
 
     const Fa2Fp8In* kb = k + u64(k_off) + u64(hkv) * u64(FP8_D) + u64(col);
     const Fa2Fp8In* vb = v + u64(v_off) + u64(hkv) * u64(FP8_D) + u64(col);
@@ -389,7 +352,7 @@ extern "C" __global__ __launch_bounds__(FP8_THREADS, FP8_PREP_MIN_BLK) void fa2_
         if (kr >= m) inv = 0.0f;
         u32 q0 = fp8_pack4(lo.x * inv, lo.y * inv, lo.z * inv, lo.w * inv);
         u32 q1 = fp8_pack4(hi.x * inv, hi.y * inv, hi.z * inv, hi.w * inv);
-        *reinterpret_cast<uint2*>(k_dst + u64(r) * u64(FP8_D) + u64(col)) = make_uint2(q0, q1);
+        *reinterpret_cast<uint2*>(dst.k + u64(r) * u64(FP8_D) + u64(col)) = make_uint2(q0, q1);
 
         u32 b0 = __shfl_sync(0xffffffffu, sc, 0);
         u32 b1 = __shfl_sync(0xffffffffu, sc, 4);
@@ -400,7 +363,7 @@ extern "C" __global__ __launch_bounds__(FP8_THREADS, FP8_PREP_MIN_BLK) void fa2_
         u32 b6 = __shfl_sync(0xffffffffu, sc, 24);
         u32 b7 = __shfl_sync(0xffffffffu, sc, 28);
         if (lane == 0u) {
-            ksc_dst[r] = make_uint2(
+            dst.ksc[r] = make_uint2(
                 b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u),
                 b4 | (b5 << 8u) | (b6 << 16u) | (b7 << 24u));
         }
@@ -412,44 +375,10 @@ extern "C" __global__ __launch_bounds__(FP8_THREADS, FP8_PREP_MIN_BLK) void fa2_
         u32 r = warp + step * FP8_WARPS;
         u32 kr = k0 + r;
         uint4 h = (kr < m) ? fp8_ld8_bf16(vb + u64(kr) * u64(v_stride)) : make_uint4(0u, 0u, 0u, 0u);
-        u32 c2 = lane << 2u;
-        u32 sw = r & 31u;
-        s_v2[r][c2 ^ sw] = h.x;
-        s_v2[r][(c2 + 1u) ^ sw] = h.y;
-        s_v2[r][(c2 + 2u) ^ sw] = h.z;
-        s_v2[r][(c2 + 3u) ^ sw] = h.w;
+        fp8_stage_v(s_v2, r, h, lane);
     }
     prim::block_sync();
-
-    u32 c2_base = warp * 32u;
-#pragma unroll 2
-    for (u32 step = 0u; step < 32u; step++) {
-        u32 c2 = c2_base + step;
-        u32 p0 = s_v2[lane][c2 ^ lane];
-        u32 p1 = s_v2[lane + 32u][c2 ^ lane];
-        float v0_lo = __uint_as_float(p0 << 16u);
-        float v0_hi = __uint_as_float(p0 & 0xffff0000u);
-        float v1_lo = __uint_as_float(p1 << 16u);
-        float v1_hi = __uint_as_float(p1 & 0xffff0000u);
-
-        float inv0_lo = 1.0f, inv1_lo = 1.0f, inv0_hi = 1.0f, inv1_hi = 1.0f;
-        u32 sc0_lo = mma::mx_scale(fp8_warp_max(fabsf(v0_lo)), inv0_lo);
-        u32 sc1_lo = mma::mx_scale(fp8_warp_max(fabsf(v1_lo)), inv1_lo);
-        u32 sc0_hi = mma::mx_scale(fp8_warp_max(fabsf(v0_hi)), inv0_hi);
-        u32 sc1_hi = mma::mx_scale(fp8_warp_max(fabsf(v1_hi)), inv1_hi);
-
-        u32 w0_lo = fp8_pack_warp_bytes(v0_lo, inv0_lo, lane);
-        u32 w1_lo = fp8_pack_warp_bytes(v1_lo, inv1_lo, lane);
-        u32 w0_hi = fp8_pack_warp_bytes(v0_hi, inv0_hi, lane);
-        u32 w1_hi = fp8_pack_warp_bytes(v1_hi, inv1_hi, lane);
-
-        u32 quad = lane >> 3u;
-        u32 out_w = (quad == 0u) ? w0_lo : ((quad == 1u) ? w1_lo : ((quad == 2u) ? w0_hi : w1_hi));
-        *reinterpret_cast<u32*>(v_dst + u64(c2) * 128ull + u64(lane << 2u)) = out_w;
-        if (lane == 0u) {
-            vsc_dst[c2] = sc0_lo | (sc1_lo << 8u) | (sc0_hi << 16u) | (sc1_hi << 24u);
-        }
-    }
+    fp8_pack_v(s_v2, dst, warp, lane);
 #else
     (void)k; (void)v; (void)out; (void)m; (void)kv_heads;
     (void)k_stride; (void)k_off; (void)v_stride; (void)v_off;

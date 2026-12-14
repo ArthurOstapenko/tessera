@@ -4,7 +4,7 @@ use std::f32::consts::LOG2_E;
 use tessera_cuda_sage as _;
 use tessera_gpukit::backend::{Backend::Cuda, picked};
 use tessera_graph::DimName::Rows;
-use tessera_graph::{DType, Dim, Graph, TensorType as TT};
+use tessera_graph::{Bf16, DType, Dim, Graph, TensorType as TT};
 use tessera_interp::{Tensor, run as interp_run};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Compute, Device, Pins, Platform, Settings, lower};
@@ -83,10 +83,6 @@ fn sage_plans() {
         assert_eq!(names, ["_qkv_bf16pv", "_bf16pv"], "{rows}");
     }
 }
-fn bf16(x: f32) -> f32 {
-    let b = x.to_bits();
-    f32::from_bits(((b + 0x7fff + ((b >> 16) & 1)) >> 16) << 16)
-}
 /// E4M3, nearest even, saturating at 448.
 fn e4m3(x: f32) -> f32 {
     let step = (x.abs().log2().floor().max(-6.0) - 3.0).exp2();
@@ -104,7 +100,7 @@ fn data() -> ([Vec<f32>; 3], Vec<u32>) {
         let a = [3.0, 3.0, 1.0][t] * [1.0, 3.0][usize::from(peaky)] * [1.0, 6.0][usize::from(wide)];
         let bias = if t == 1 && c % 7 == 0 { 4.0 } else { 0.0 };
         let u = (s >> 40) as f32 / (1u64 << 23) as f32 - 1.0;
-        x[t].push(bf16(u * a + bias));
+        x[t].push(f32::from(Bf16::from(u * a + bias)));
     }
     let bnd = (0..ROWS as u32).flat_map(|r| match r {
         200 => [200, 200],
@@ -157,7 +153,7 @@ fn emulate(x: &[Vec<f32>; 3], bnd: &[u32], h: usize, smooth: bool, fp8: bool) ->
             for j in keys {
                 let p = (s[j - k0] - x + shift).exp2();
                 l += p;
-                let pq = if fp8 { e4m3(p) } else { bf16(p) };
+                let pq = if fp8 { e4m3(p) } else { Bf16::from(p).into() };
                 o.iter_mut().zip(&v[j][2]).for_each(|(oc, v)| *oc += pq * v);
             }
         }
@@ -222,7 +218,8 @@ fn sage_long_rows() {
     let want = ["_prep_bf16pv", "_bf16pv"];
     assert_eq!(steps(&dev, g.clone(), n as u64), want);
     let plan = lower(&g, 0, &[(Rows, n as u64)], &dev).unwrap();
-    let y = floats(&open(plan, &s).unwrap().run(&views).unwrap()[0]);
+    let out = open(plan, &s).unwrap().run(&views).unwrap();
+    let y = out[0].view().to_f32().unwrap();
     for (r, row) in y.chunks(H * D).enumerate() {
         assert!(row[D..].iter().all(|v| v.is_finite()), "row {r} of head 1");
         let nan = row[..D].iter().filter(|v| v.is_nan()).count();
@@ -242,7 +239,8 @@ fn on_cuda(g: &Graph, mut ins: Vec<Tensor>, (x, bnd, want): Emu, smooth: bool, t
         let knobs = ["enable=1", pv, sm, tiles];
         let dev = device(Some(&s), &knobs, true);
         let plan = lower(g, 0, &[(Rows, ROWS as u64)], &dev).unwrap();
-        let got = floats(&open(plan, &s).unwrap().run(&views).unwrap()[0]);
+        let out = open(plan, &s).unwrap().run(&views).unwrap();
+        let got = out[0].view().to_f32().unwrap();
         for h in 0..H {
             let (g, w) = (head(&got, h), head(want, h));
             let e = emulate(x, bnd, h, smooth, fp8);
@@ -256,11 +254,4 @@ fn to_bf16(t: &mut Tensor) {
     let half = |f: &f32| ((f.to_bits() >> 16) as u16).to_le_bytes();
     let raw: Vec<u8> = t.floats().unwrap().iter().flat_map(half).collect();
     *t = Tensor::from_bytes(t.shape.clone(), DType::Bf16, &raw);
-}
-fn floats(t: &Tensor) -> Vec<f32> {
-    let half = |b: &[u8]| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16);
-    match t.dtype() {
-        DType::F32 => t.floats().unwrap().to_vec(),
-        _ => t.bytes().chunks(2).map(half).collect(),
-    }
 }
