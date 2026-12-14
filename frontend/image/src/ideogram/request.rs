@@ -109,6 +109,8 @@ pub(crate) struct Plan {
     pub(crate) guidance: f32,
     pub(crate) use_magic: bool,
     pub(crate) require_magic: bool,
+    /// For each prompt, why Auto mode draws it as written.
+    pub(crate) skips: Vec<Option<String>>,
     pub(crate) negative_ids: Option<Vec<u32>>,
     pub(crate) verify: bool,
     /// Planned work, in [`units`].
@@ -354,6 +356,7 @@ fn sampler(req: &ImageRequest, o: &IdeogramOptions, size: (usize, usize)) -> Res
         guidance,
         use_magic: false,
         require_magic: false,
+        skips: Vec::new(),
         negative_ids: None,
         verify: req.verify_caption.unwrap_or(o.verify_caption),
         units: 0.0,
@@ -501,17 +504,18 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
             rules.max_img
         )));
     }
+    let mut skips = vec![None; all.len()];
     if use_magic && let Some(local) = &rules.local {
         let ar = lowest_terms_aspect(w, h)?;
-        for (&(prompt, _), sizes) in all.iter().zip(&ref_sizes) {
-            if let Err(e) = local.check(prompt, &ar, sizes) {
-                if magic.is_none() && o.magic_mode == super::pipeline::MagicMode::Auto {
-                    use_magic = false;
-                    break;
-                }
-                return Err(invalid(e.to_string()));
+        let auto = magic.is_none() && o.magic_mode == super::pipeline::MagicMode::Auto;
+        for (k, (&(prompt, _), sizes)) in all.iter().zip(&ref_sizes).enumerate() {
+            match local.check(prompt, &ar, sizes) {
+                Ok(_) => {}
+                Err(e) if auto => skips[k] = Some(e.to_string()),
+                Err(e) => return Err(invalid(e.to_string())),
             }
         }
+        use_magic = skips.iter().any(Option::is_none);
     }
     let mut plan = sampler(req, o, (w, h))?;
     plan.only = only;
@@ -556,6 +560,7 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
     }
     plan.use_magic = use_magic;
     plan.require_magic = magic == Some(true);
+    plan.skips = skips;
     if plan.guidance != 1.0 {
         let prompt = req.negative_prompt.as_deref().unwrap_or("");
         check_prompt(rules, "negative_prompt", prompt, (false, false, false))?;
@@ -568,6 +573,7 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
     let mut visual = Vec::new();
     for (k, (&(prompt, raw), sizes)) in all.iter().zip(&ref_sizes).enumerate() {
         let has_refs = !sizes.is_empty();
+        let use_magic = use_magic && plan.skips[k].is_none();
         let text = check_prompt(
             rules,
             &named(k, all.len()),

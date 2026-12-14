@@ -205,6 +205,9 @@ fn group(
 
     let one = |index: usize, piece: &Piece| {
         crate::ideogram::wanted(peer)?;
+        if piece.skip.is_some() {
+            return Ok(None);
+        }
         let ask = Ask {
             prompt: &piece.prompt,
             aspect_ratio: &ar,

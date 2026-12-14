@@ -2,7 +2,8 @@ use super::magic::mode::{self, MagicMode};
 use super::magic::schema::CallKind;
 use super::magic::thumb::{thumbnail, thumbnail_size};
 use super::magic::*;
-use super::request_test::TOKENIZER;
+use super::request::{Rules, model_plan};
+use super::request_test::{TOKENIZER, png_claiming};
 use super::verifier::CaptionVerifier;
 use std::sync::{Arc, Mutex};
 use tessera_engine::codec::{decode_image, synthetic_rgb};
@@ -229,7 +230,6 @@ fn auto_reopen_fails() {
 
 #[test]
 fn local_context() {
-    use super::request::{Rules, model_plan};
     use std::sync::atomic::{AtomicBool, Ordering};
     let mut plan = local_plan(32768);
     let check = |text: &str, n| plan.check(text, "1:1", &vec![(1024, 1024); n]).unwrap();
@@ -255,19 +255,22 @@ fn local_context() {
     assert!(!stopped.load(Ordering::Acquire));
     assert_eq!(retry(now - 1), None);
     assert!(stopped.load(Ordering::Acquire));
-    plan.limit = rows - 1;
+    plan.limit = 10_000;
     let mut rules = Rules::new(Default::default(), 4096, Ok(()), Arc::new(tokenizer()));
     rules.local = Some(Arc::new(plan));
+    // Auto skips Magic Prompt for the long edit alone.
     let mut req = ImageRequest {
-        prompt: " cat".repeat(1200),
+        prompt: "cat".into(),
+        batch: vec![("edit".into(), vec![png_claiming(1024, 1024); 8])],
+        size: Some((1024, 1024)),
         ..Default::default()
     };
-    assert!(!model_plan(&req, &rules, true).unwrap().use_magic);
+    let p = model_plan(&req, &rules, true).unwrap();
+    assert!(p.use_magic && p.skips[0].is_none() && p.skips[1].is_some());
     req.magic_prompt = Some(true);
     let err = model_plan(&req, &rules, true).unwrap_err();
     assert!(err.to_string().contains("rows"));
-    req.magic_prompt = None;
-    req.prompt = " cat".repeat(2100);
+    (req.magic_prompt, req.prompt, req.batch) = (None, " cat".repeat(7000), Vec::new());
     assert!(model_plan(&req, &rules, true).is_err());
     rules.opts.magic_mode = remote();
     rules.local = None;

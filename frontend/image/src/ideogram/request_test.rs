@@ -23,7 +23,7 @@ pub(super) fn rules() -> Rules {
 }
 
 /// A gray PNG header for `w` by `h`, without pixels.
-fn png_claiming(w: u32, h: u32) -> Vec<u8> {
+pub(super) fn png_claiming(w: u32, h: u32) -> Vec<u8> {
     let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
     let ihdr = [&w.to_be_bytes()[..], &h.to_be_bytes(), &[8, 0, 0, 0, 0]].concat();
     for (kind, data) in [(b"IHDR", &ihdr[..]), (b"IDAT", &[]), (b"IEND", &[])] {

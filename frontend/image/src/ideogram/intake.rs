@@ -18,6 +18,8 @@ static DECODING: Mutex<()> = Mutex::new(());
 /// One prompt's references, at the sizes painting reads.
 pub(crate) struct Piece {
     pub(crate) prompt: String,
+    /// Why Auto mode draws this prompt as written.
+    pub(crate) skip: Option<String>,
     pub(super) magic: MagicImages,
     /// Each reference at the size the VAE encodes.
     pub(crate) refs: Vec<Arc<RgbImage>>,
@@ -41,6 +43,7 @@ impl Piece {
     pub(crate) fn new(prompt: &str) -> Self {
         Self {
             prompt: prompt.to_string(),
+            skip: None,
             magic: MagicImages::default(),
             refs: Vec::new(),
             restore: None,
@@ -117,6 +120,7 @@ impl Job {
         for (k, &(prompt, raw)) in all.iter().enumerate() {
             let restore = plan.restores[k].then(|| plan.out());
             let mut piece = Piece::new(prompt);
+            piece.skip.clone_from(&plan.skips[k]);
             for (i, bytes) in raw.iter().enumerate() {
                 let what = format!("reference image {i}");
                 // One whole decode at a time bounds request memory.
@@ -141,7 +145,7 @@ impl Job {
                     )
                     .into());
                 }
-                if plan.use_magic {
+                if plan.use_magic && piece.skip.is_none() {
                     piece.magic.push(bytes, &im, hosted)?;
                 }
                 if plan.only && hive.visual.is_none() {
