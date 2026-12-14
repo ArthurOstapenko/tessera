@@ -730,6 +730,7 @@ pub fn spawn(
     progress: Progress,
 ) -> Result<Ideogram46Worker, Error> {
     opts.hive.warn_missing(&progress);
+    adapters::probe_disk(&opts)?;
     let worker = Worker::spawn(move || {
         let mut pipe = Ideogram46::open(dir, settings, overrides, opts, &progress)?;
         if pipe.opts.warm && !sizer::counting() {

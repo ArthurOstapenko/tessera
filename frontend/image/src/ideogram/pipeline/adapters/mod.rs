@@ -89,6 +89,17 @@ fn limited(msg: &str) -> Error {
     Refused::new(429, "rate_limit_exceeded", msg).into()
 }
 
+/// Fails before the load when `--image-lora-disk` is unusable.
+pub(super) fn probe_disk(opts: &IdeogramOptions) -> Result<(), Error> {
+    match &opts.adapters.disk {
+        Some(root) if !tessera_engine::check::active() && !sizer::counting() => {
+            let at = root.display();
+            Ok(Archive::probe(root).map_err(|e| format!("--image-lora-disk {at}: {e}"))?)
+        }
+        _ => Ok(()),
+    }
+}
+
 fn catalog(rules: &Rules) -> Result<&Catalog, Error> {
     let missing = || InvalidRequest("configure --image-lora-dir to select adapters".into());
     Ok(rules.catalog.as_ref().ok_or_else(missing)?)
@@ -245,27 +256,28 @@ impl Ideogram46 {
         }
         if !dry {
             let count = stage.graph.weights.len() as u32;
+            // The snapshot is optional: its errors only cost load time.
+            let skip =
+                |e: Error| progress.note(&format!("WARNING: LoRA disk snapshot skipped: {e}"));
             let disk = match (&self.opts.adapters.disk, &self.disk_key) {
-                (Some(root), Some((key, _))) => Some(Archive::new(
-                    root,
-                    self.opts.adapters.disk_bytes,
-                    &self.dir.join("transformer"),
-                    key,
-                    &stage.graph,
-                    &stage.pins,
-                )?),
+                (Some(root), Some((key, _))) => {
+                    let model_dir = self.dir.join("transformer");
+                    let limit = self.opts.adapters.disk_bytes;
+                    Archive::new(root, limit, &model_dir, key, &stage.graph, &stage.pins)
+                        .map_err(skip)
+                        .ok()
+                }
                 _ => None,
             };
             if let Some(archive) = &disk
-                && archive.restore(&mut model)?
+                && let Ok(true) = archive.restore(&mut model).map_err(skip)
             {
                 self.disk_hit.set(true);
                 return Ok(model);
             }
-            let mut writer = match &disk {
-                Some(archive) => archive.writer()?,
-                None => None,
-            };
+            let mut writer = disk
+                .as_ref()
+                .and_then(|a| a.writer().map_err(skip).ok().flatten());
             stage.weights.each_counted(
                 progress,
                 count,
@@ -278,8 +290,11 @@ impl Ideogram46 {
                     };
                     let value = held.as_ref().unwrap_or(w);
                     model.load_one(at, value)?;
-                    if let Some(save) = &mut writer {
-                        save.push(at, value)?;
+                    if let Some(save) = &mut writer
+                        && let Err(e) = save.push(at, value)
+                    {
+                        skip(e);
+                        writer = None;
                     }
                     Ok::<_, Error>(())
                 },
@@ -288,7 +303,9 @@ impl Ideogram46 {
                 if let Some((_, selection)) = &self.disk_key {
                     selection.check().map_err(invalid)?;
                 }
-                save.finish()?;
+                if let Err(e) = save.finish() {
+                    skip(e);
+                }
             }
             if let Some(d) = &self.dynamic {
                 d.step.load(&mut model)?;

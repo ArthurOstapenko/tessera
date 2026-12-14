@@ -11,6 +11,16 @@ use tessera_engine::{Graph, Model, PathSeg, Pins, Weight};
 
 const EXT: &str = "tessera-weights-v1";
 
+/// One writer per directory holds this file's lock.
+fn lock(root: &Path) -> std::io::Result<File> {
+    let path = root.join(".tessera-weights.lock");
+    File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+}
+
 /// Model file identities and the effective layout select one snapshot.
 pub struct Archive {
     path: PathBuf,
@@ -70,6 +80,17 @@ impl Archive {
         })
     }
 
+    /// Fails unless this process can write snapshots under `root`.
+    pub fn probe(root: &Path) -> Result<(), Failure> {
+        fs::create_dir_all(root)?;
+        fs::read_dir(root)?;
+        lock(root)?;
+        let probe = root.join(format!(".tessera-weights.probe-{}", std::process::id()));
+        File::create(&probe)?.write_all(b"probe")?;
+        fs::remove_file(probe)?;
+        Ok(())
+    }
+
     /// Reject damage before the candidate can become active.
     pub fn restore(&self, model: &mut Model) -> Result<bool, Failure> {
         if self.bytes > self.limit {
@@ -113,11 +134,7 @@ impl Archive {
         }
         let root = self.path.parent().ok_or("missing snapshot directory")?;
         fs::create_dir_all(root)?;
-        let lock = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(root.join(".tessera-weights.lock"))?;
+        let lock = lock(root)?;
         if lock.try_lock().is_err() {
             return Ok(None);
         }

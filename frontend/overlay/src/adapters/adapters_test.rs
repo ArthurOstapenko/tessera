@@ -82,3 +82,13 @@ fn evict_by_name() {
     store.refresh(&newer);
     assert_eq!(store.held(), 0);
 }
+
+#[test]
+fn snapshot_probe() {
+    let dir = Scratch::new("lora-disk");
+    let root = dir.join("packed");
+    Archive::probe(&root).unwrap();
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    fs::write(dir.join("file"), b"").unwrap();
+    assert!(Archive::probe(&dir.join("file/packed")).is_err());
+}
