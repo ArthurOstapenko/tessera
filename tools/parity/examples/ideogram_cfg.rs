@@ -190,7 +190,7 @@ fn main() -> Result<(), Error> {
         let [image] = images.as_slice() else {
             return Err("expected one decoded image".into());
         };
-        std::fs::write(path, png::encode(image))?;
+        std::fs::write(path, png::encode(image)?)?;
     }
     Ok(())
 }

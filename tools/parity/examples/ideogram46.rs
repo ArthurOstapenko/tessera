@@ -88,7 +88,8 @@ fn main() -> Result<(), Error> {
     req.prompt = neg.clone();
     let expected = pipe.generate_images(&req, None)?.remove(0).image;
     req.prompt = "Add a small star".into();
-    req.references = pics.iter().map(|p| png::encode(&p.image)).collect();
+    let encoded = pics.iter().map(|p| png::encode(&p.image));
+    req.references = encoded.collect::<Result<_, _>>()?;
     req.guidance = Some(1.);
     for steps in [2, 3, 12] {
         req.steps = Some(steps);
@@ -105,7 +106,7 @@ fn main() -> Result<(), Error> {
     req.snapback = Some(false);
     let raw = pipe.generate_images(&req, None)?.remove(0).image;
     req.snapback = Some(true);
-    req.change_reference = Some(png::encode(&raw));
+    req.change_reference = Some(png::encode(&raw)?);
     let restored = pipe.generate_images(&req, None)?.remove(0).image;
     assert!(restored == pics[0].image);
     // Guidance 0 draws the negative prompt alone, without images.

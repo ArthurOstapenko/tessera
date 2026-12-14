@@ -1,16 +1,16 @@
 //! PNG files with fast deflate: about 90 ms at 4096².
 
+use crate::Error;
 use crate::api::Image;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, ImageEncoder};
-use std::borrow::Cow;
 
 /// Encodes `image` as 8-bit RGB, or RGBA with translucent pixels.
-pub fn encode(image: &Image) -> Vec<u8> {
-    let (width, height) = (image.width, image.height);
-    let mut rgba = Cow::Borrowed(image.rgba.as_slice());
-    if rgba.len() != width * height * 4 {
-        rgba.to_mut().resize(width * height * 4, 0);
+pub fn encode(image: &Image) -> Result<Vec<u8>, Error> {
+    let (w, h, rgba) = (image.width, image.height, &image.rgba);
+    if w.checked_mul(h).and_then(|p| p.checked_mul(4)) != Some(rgba.len()) {
+        let got = rgba.len();
+        return Err(format!("a {w}x{h} image needs {w}x{h}x4 RGBA bytes, not {got}").into());
     }
     let pixels = rgba.as_chunks::<4>().0;
     let rgb: Vec<u8>;
@@ -25,11 +25,6 @@ pub fn encode(image: &Image) -> Vec<u8> {
     // fdeflate, falling back to stored blocks when that is smaller.
     let fast = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Adaptive);
     // An empty image fails: PNG cannot hold one.
-    if fast
-        .write_image(data, width as u32, height as u32, color)
-        .is_err()
-    {
-        out.clear();
-    }
-    out
+    fast.write_image(data, u32::try_from(w)?, u32::try_from(h)?, color)?;
+    Ok(out)
 }

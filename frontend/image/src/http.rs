@@ -377,10 +377,10 @@ fn answer(paint: &dyn GenerateImage, req: &ImageRequest, served: &Served) -> Res
             let mut data = Vec::with_capacity(painted.len());
             let peer = tessera_http::Peer::current();
             for item in painted {
-                if let Err(e) = crate::ideogram::wanted(peer.as_ref()) {
-                    return failure(&e);
+                match crate::ideogram::wanted(peer.as_ref()).and_then(|()| picture(&item)) {
+                    Ok(item) => data.push(item),
+                    Err(e) => return failure(&e),
                 }
-                data.push(picture(&item));
             }
             Response::json(200, &json!({"created": served.created, "data": data}))
         }
@@ -418,8 +418,8 @@ pub fn edits(paint: &dyn GenerateImage, req: &Request, served: &Served) -> Respo
 }
 
 /// One images response entry, with any Magic Prompt rewrite.
-pub fn picture(painted: &Painted) -> Value {
-    let mut item = json!({"b64_json": base64(&png::encode(&painted.image))});
+pub fn picture(painted: &Painted) -> Result<Value, Error> {
+    let mut item = json!({"b64_json": base64(&png::encode(&painted.image)?)});
     if let Some(info) = &painted.render {
         item["seed"] = json!(info.seed);
         item["render"] = json!(info);
@@ -430,7 +430,7 @@ pub fn picture(painted: &Painted) -> Value {
     if let Some(brief) = &painted.brief {
         item["brief"] = json!(brief);
     }
-    item
+    Ok(item)
 }
 
 fn parse_multipart_edit(

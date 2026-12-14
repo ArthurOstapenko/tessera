@@ -256,7 +256,8 @@ fn detect_http() {
         width: 4,
         height: 4,
         rgba: vec![128u8; 4 * 4 * 4],
-    });
+    })
+    .unwrap();
 
     // Raw bytes + query params.
     let raw = handle_detect(&m, Some("image/png"), "conf=0.4&image_size=640", &png).unwrap();

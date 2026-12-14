@@ -47,7 +47,7 @@ fn decode_and_format() {
         height: 32,
         rgba: vec![128u8; 32 * 32 * 4],
     };
-    let png_bytes = png::encode(&rgba);
+    let png_bytes = png::encode(&rgba).unwrap();
     let raw = decode_uri(&format!("data:image/png;base64,{}", b64_enc(&png_bytes))).unwrap();
     assert_eq!(raw, png_bytes);
     assert_eq!(decode_base64(" aGVs\n bG8= ").unwrap(), b"hello");

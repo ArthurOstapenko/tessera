@@ -90,7 +90,7 @@ fn synthetic_tokens(batch: usize, len: usize) -> Vec<EmbedInput> {
     out
 }
 
-fn synthetic_mm(batch: usize, side: usize) -> Vec<EmbedInput> {
+fn synthetic_mm(batch: usize, side: usize) -> Result<Vec<EmbedInput>, Failure> {
     let mut out = Vec::with_capacity(batch);
     for b in 0..batch {
         let rgb = tessera_engine::codec::synthetic_rgb(side, side, b + 1);
@@ -102,7 +102,7 @@ fn synthetic_mm(batch: usize, side: usize) -> Vec<EmbedInput> {
             width: side,
             height: side,
             rgba,
-        });
+        })?;
         out.push(EmbedInput::Messages {
             messages: vec![EmbedMessage {
                 role: "user".into(),
@@ -114,7 +114,7 @@ fn synthetic_mm(batch: usize, side: usize) -> Vec<EmbedInput> {
             add_generation_prompt: true,
         });
     }
-    out
+    Ok(out)
 }
 
 fn scenario_inputs(name: &str) -> Result<(Vec<EmbedInput>, usize), Failure> {
@@ -125,8 +125,8 @@ fn scenario_inputs(name: &str) -> Result<(Vec<EmbedInput>, usize), Failure> {
         "array_batch_8" => Ok((synthetic_tokens(8, 350), 0)),
         "array_batch_16" => Ok((synthetic_tokens(16, 208), 0)),
         "array_batch_64" => Ok((synthetic_tokens(64, 64), 0)),
-        "mm_512" => Ok((synthetic_mm(1, 512), 1)),
-        "mm_4x512" => Ok((synthetic_mm(4, 512), 4)),
+        "mm_512" => Ok((synthetic_mm(1, 512)?, 1)),
+        "mm_4x512" => Ok((synthetic_mm(4, 512)?, 4)),
         other => Err(format!("unknown embed bench scenario `{other}`").into()),
     }
 }

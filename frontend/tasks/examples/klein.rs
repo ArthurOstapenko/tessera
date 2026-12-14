@@ -118,7 +118,7 @@ fn main() -> Result<(), Error> {
             "painted {}x{} in {elapsed:?}",
             picture.width, picture.height
         );
-        std::fs::write(out, png::encode(&picture))?;
+        std::fs::write(out, png::encode(&picture)?)?;
     }
     Ok(())
 }

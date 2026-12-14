@@ -62,6 +62,6 @@ fn main() -> Result<(), tessera_tasks::Error> {
         .iter()
         .map(|t| painter.image(t).scaled(SCALE))
         .collect();
-    std::fs::write(out, png::encode(&strip(&images)))?;
+    std::fs::write(out, png::encode(&strip(&images))?)?;
     Ok(())
 }

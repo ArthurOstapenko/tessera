@@ -25,7 +25,7 @@ fn png_round_trip() {
         let rgba: Vec<u8> = (0..width * height * 4)
             .map(|i| if i % 4 == 3 { 255 } else { (i * 19 + 3) as u8 })
             .collect();
-        let bytes = png(width, height, rgba.clone());
+        let bytes = png(width, height, rgba.clone()).unwrap();
         // Opaque images encode as 3-channel RGB (PNG color type 2).
         assert_eq!(bytes[25], 2);
         let dec = decode(&bytes);
@@ -35,11 +35,13 @@ fn png_round_trip() {
     // Translucent images keep alpha as RGBA (PNG color type 6).
     let mut translucent = vec![128u8; 4 * 4 * 4];
     translucent[3] = 64;
-    let bytes = png(4, 4, translucent.clone());
+    let bytes = png(4, 4, translucent.clone()).unwrap();
     assert_eq!(bytes[25], 6);
     assert_eq!(decode(&bytes).into_raw(), translucent);
     // Deflated: flat white 256x256 needs under 4 KB.
-    assert!(png(256, 256, vec![255; 1 << 18]).len() < 4096);
+    assert!(png(256, 256, vec![255; 1 << 18]).unwrap().len() < 4096);
+    // A short buffer and an empty image fail.
+    assert!(png(2, 2, vec![0; 3]).is_err() && png(0, 0, Vec::new()).is_err());
 }
 
 /// Threaded noise draws what one serial stream draws.

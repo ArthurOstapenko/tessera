@@ -5,6 +5,7 @@ use crate::wire::{self, Bag, Bagged, Refusal, bad, refuse};
 use crate::{Slot, reply};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tessera_image::http::picture;
 use tessera_tasks::api::{GenerateImage, Painted, Prompts, Sizes, error_status, fresh};
 
 /// The `/v1/images/generations` body for square painters.
@@ -118,10 +119,7 @@ pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
         if n == 0 || n > MOST {
             return Err(bad(format!("`n` must be 1 to {MOST}"), "n"));
         }
-        if r.response_format
-            .as_deref()
-            .is_some_and(|f| f != "b64_json")
-        {
+        if r.response_format.is_some_and(|f| f != "b64_json") {
             return Err(bad("`b64_json` is the supported format", "response_format"));
         }
         let seed = r.seed.unwrap_or_else(fresh);
@@ -130,11 +128,11 @@ pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
             _ => return Err(bad("the model takes one prompt", "prompt")),
         };
         let size = side(r.size.as_deref(), paint.sizes())?;
-        let images = (paint.generate(&prompt, n, seed, size))
-            .map_err(|e| refuse(error_status(&e), e.to_string(), None))?;
-        let painted: Vec<Painted> = images.into_iter().map(Painted::from).collect();
-        let data: Vec<Value> = painted.iter().map(tessera_image::http::picture).collect();
-        Ok(json!({"created": wire::now(), "data": data}))
+        let failed = |e: tessera_tasks::Error| refuse(error_status(&e), e.to_string(), None);
+        let images = paint.generate(&prompt, n, seed, size).map_err(failed)?;
+        let painted = images.into_iter().map(Painted::from);
+        let data: Result<Vec<Value>, _> = painted.map(|p| picture(&p)).collect();
+        Ok(json!({"created": wire::now(), "data": data.map_err(failed)?}))
     })
 }
 

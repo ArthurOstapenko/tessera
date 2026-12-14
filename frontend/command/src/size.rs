@@ -291,8 +291,9 @@ fn first_step(model: &Model) -> Value {
             height: 64,
             rgba: vec![114u8; 64 * 64 * 4],
         };
-        let req = tessera_tasks::api::DetectRequest::new(tessera_tasks::png::encode(&img));
-        detect.detect(&req).map(|_| "detect")
+        let png = tessera_tasks::png::encode(&img);
+        let req = png.map(tessera_tasks::api::DetectRequest::new);
+        req.and_then(|req| detect.detect(&req)).map(|_| "detect")
     } else {
         Ok("none")
     };

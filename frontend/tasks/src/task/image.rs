@@ -191,7 +191,7 @@ impl Run<&Model> for Image {
         };
         for (i, picture) in pictures.iter().enumerate() {
             let to = path(&self.out, seed, i, n);
-            let wrote = std::fs::write(&to, png::encode(picture));
+            let wrote = std::fs::write(&to, png::encode(picture)?);
             wrote.map_err(|e| format!("{}: {e}", to.display()))?;
             sink.file(&to);
         }
