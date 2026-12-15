@@ -21,8 +21,8 @@ fn flags_and_words() {
     let given: Vec<&str> = given.split(' ').collect();
     let got = Image::parse(&args(&given), &clip).ok().unwrap();
     assert_eq!(
-        (got.n, got.seed, got.prompt.as_str()),
-        (Some(2), Some(7), "big pizza")
+        (got.n, got.seed.as_deref(), got.prompt.as_str()),
+        (Some(2), Some("7"), "big pizza")
     );
     assert_eq!(got.negative_prompt.as_deref(), Some("fog"));
     assert_eq!(got.loras.as_deref(), Some(r#"[{"name":"ink"}]"#));
@@ -121,4 +121,15 @@ fn tokens_end_drop() {
         token: 0,
         text: "a".into()
     }));
+}
+
+/// Seeds span `u64`, and -1 asks for a fresh one.
+#[test]
+fn seeds_span_u64() {
+    use crate::api::{seed, seed_text};
+    assert_eq!(seed_text(" 18446744073709551615"), Ok(u64::MAX));
+    assert!(seed_text("-1").is_ok_and(|s| s < 1 << 32) && seed_text("-2").is_err());
+    for wrong in [json!(-2), json!(1.5), json!("7")] {
+        assert!(seed(Some(&wrong)).unwrap_err().contains("or -1"));
+    }
 }

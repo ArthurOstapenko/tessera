@@ -1,7 +1,7 @@
 //! Prompts to 16x16 sprites by masked diffusion.
 
 use crate::Error;
-use crate::api::{GenerateImage, Image, Sizes, Tokens};
+use crate::api::{GenerateImage, Image, InvalidRequest, Sizes, Tokens};
 use crate::worker::Worker;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -248,9 +248,11 @@ impl GenerateImage for Worker<Painter> {
         &self,
         prompt: &str,
         n: usize,
-        seed: u32,
+        seed: u64,
         size: usize,
     ) -> Result<Vec<Image>, Error> {
+        let wide = |_| InvalidRequest("this model takes seeds up to 4294967295".into());
+        let seed = u32::try_from(seed).map_err(wide)?;
         let prompt = prompt.to_string();
         self.run(move |p| {
             let options = Options {

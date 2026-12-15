@@ -87,7 +87,7 @@ impl Piece {
 pub(crate) struct Job {
     pub(crate) plan: Plan,
     pub(crate) n: usize,
-    pub(crate) seed: u32,
+    pub(crate) seed: u64,
     pub(crate) pieces: Vec<Piece>,
     pub(crate) finish: Finish,
     pub(crate) tokens: Option<Vec<Vec<u32>>>,

@@ -10,7 +10,7 @@ use tessera_http::{Request, Response, base64, openai_error};
 use tessera_overlay::adapters::{Choice, Command, Policy};
 use tessera_tasks::Error;
 use tessera_tasks::api::{
-    GenerateImage, ImageRequest, Painted, Prompts, Sizes, error_status, fresh,
+    GenerateImage, ImageRequest, Painted, Prompts, Sizes, error_status, seed, seed_text,
 };
 use tessera_tasks::audio::multipart_parts;
 use tessera_tasks::png;
@@ -258,7 +258,7 @@ struct JsonGeneration {
     prompt: Prompts,
     n: Option<usize>,
     size: Option<String>,
-    seed: Option<u32>,
+    seed: Option<Value>,
     response_format: Option<String>,
     #[serde(flatten)]
     knobs: Knobs,
@@ -286,7 +286,7 @@ fn parse_generation(body: &[u8], sizes: Sizes) -> Result<Edit, Response> {
         prompt,
         batch: prompts.map(|p| (p, Vec::new())).collect(),
         n,
-        seed: r.seed.unwrap_or_else(fresh),
+        seed: seed(r.seed.as_ref()).map_err(|e| bad(e, "seed"))?,
         size: parse_size(r.size.as_deref(), sizes, true, false)?,
         ..ImageRequest::default()
     };
@@ -487,7 +487,7 @@ fn parse_multipart_edit(
     let mut extra = Map::new();
     let mut prompt: Option<String> = None;
     let mut n = 1usize;
-    let mut seed: Option<u32> = None;
+    let mut seed_given = None;
     let mut size_str: Option<String> = None;
     let mut references = Vec::new();
     let mut mask = None;
@@ -571,9 +571,7 @@ fn parse_multipart_edit(
             "n" => {
                 n = text()?.parse().map_err(|_| bad("invalid `n`", "n"))?;
             }
-            "seed" => {
-                seed = Some(text()?.parse().map_err(|_| bad("invalid `seed`", "seed"))?);
-            }
+            "seed" => seed_given = Some(seed_text(text()?).map_err(|e| bad(e, "seed"))?),
             "response_format" => {
                 let fmt = text()?;
                 if fmt != "b64_json" {
@@ -614,7 +612,9 @@ fn parse_multipart_edit(
     let req = ImageRequest {
         prompt,
         n,
-        seed: seed.unwrap_or_else(fresh),
+        seed: seed_given
+            .map_or_else(|| seed(None), Ok)
+            .map_err(|e| bad(e, "seed"))?,
         size,
         references,
         mask,
@@ -736,7 +736,7 @@ struct JsonEdit {
     change_reference: Option<JsonImage>,
     n: Option<usize>,
     size: Option<String>,
-    seed: Option<u32>,
+    seed: Option<Value>,
     response_format: Option<String>,
     #[serde(flatten)]
     knobs: Knobs,
@@ -759,7 +759,7 @@ pub(crate) fn parse_json_edit(
     let req = ImageRequest {
         prompt,
         n,
-        seed: r.seed.unwrap_or_else(fresh),
+        seed: seed(r.seed.as_ref()).map_err(|e| bad(e, "seed"))?,
         size: parse_size(r.size.as_deref(), sizes, allow_rect, true)?,
         references,
         batch: batch.collect(),

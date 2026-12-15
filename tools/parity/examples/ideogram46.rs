@@ -70,7 +70,7 @@ fn main() -> Result<(), Error> {
             .render
             .as_ref()
             .ok_or("missing replay metadata")?;
-        assert_eq!(actual.seed, 18 + i as u32);
+        assert_eq!(actual.seed, 18 + i as u64);
         assert_eq!(duplicate.generator, "provided");
     }
     assert!(pipe.decode_latents(&replay, (256, 256)).is_err());

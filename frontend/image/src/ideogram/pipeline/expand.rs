@@ -124,7 +124,7 @@ impl Shared {
             waited += since.elapsed();
             let start = Instant::now();
             let seeds = (
-                job.seed.wrapping_add((index * self.slots * job.n) as u32),
+                job.seed.wrapping_add((index * self.slots * job.n) as u64),
                 job.n,
             );
             let mut answer = None;
@@ -200,7 +200,7 @@ pub(super) fn group(
     rules: &Rules,
     plan: &Plan,
     pieces: &[Piece],
-    (seed, stride): (u32, usize),
+    (seed, stride): (u64, usize),
     peer: Option<&Peer>,
 ) -> Result<Vec<Rewrite>, Error> {
     let ar = lowest_terms_aspect(plan.size.0, plan.size.1)?;
@@ -218,7 +218,7 @@ pub(super) fn group(
             references: &piece.magic.images,
             sizes: &piece.magic.sizes,
             peer: peer.cloned(),
-            seed: Some(u64::from(seed.wrapping_add((index * stride) as u32))),
+            seed: Some(seed.wrapping_add((index * stride) as u64)),
         };
         let accept = |caption: &str| {
             caption_ids(tokenizer, &[(caption, !piece.magic.sizes.is_empty(), true)])
@@ -301,7 +301,7 @@ impl Ideogram46 {
         &mut self,
         plan: &Plan,
         pieces: &[Piece],
-        seeds: (u32, usize),
+        seeds: (u64, usize),
     ) -> Result<Vec<Rewrite>, Error> {
         if !plan.use_magic || self.rules.magic().is_err() {
             return unavailable(&self.rules, plan, pieces, MAGIC_FAILED);

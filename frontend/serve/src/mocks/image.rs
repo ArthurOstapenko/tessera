@@ -17,7 +17,7 @@ impl GenerateImage for MockImage {
             default: 2,
         }
     }
-    fn generate(&self, _: &str, n: usize, seed: u32, size: usize) -> Result<Vec<Image>, Error> {
+    fn generate(&self, _: &str, n: usize, seed: u64, size: usize) -> Result<Vec<Image>, Error> {
         if let Some(worker) = &self.0 {
             return worker.run_while(|| Ok(()), |_| panic!("failed image worker"));
         }

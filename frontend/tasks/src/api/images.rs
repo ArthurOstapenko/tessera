@@ -1,5 +1,6 @@
 //! Image requests and results.
-use super::{Error, Image, InvalidRequest, Sizes};
+use super::{Error, Image, InvalidRequest, Sizes, fresh};
+use serde_json::Value;
 
 /// How an edit mask affects the final picture.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
@@ -17,7 +18,7 @@ pub struct Revision {
     pub revised_prompt: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brief: Option<String>,
-    pub seed: u32,
+    pub seed: u64,
 }
 
 /// The Magic Prompt outcome for the prompt of one picture.
@@ -33,7 +34,7 @@ pub enum MagicStatus {
 /// The grids and seed used for one rendered picture.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct RenderInfo {
-    pub seed: u32,
+    pub seed: u64,
     pub generator: &'static str,
     pub generated: (usize, usize),
     pub references: Vec<(usize, usize)>,
@@ -52,7 +53,7 @@ pub struct ImageRequest {
     pub loras: Vec<tessera_overlay::adapters::Choice>,
     pub lora_mode: tessera_overlay::adapters::Policy,
     pub n: usize,
-    pub seed: u32,
+    pub seed: u64,
     /// Target `(width, height)` in pixels, or `None` for model default.
     pub size: Option<(usize, usize)>,
     /// Encoded reference image bytes for image-to-image editing.
@@ -80,6 +81,28 @@ pub struct ImageRequest {
     /// Text used by the independent CFG pass.
     pub negative_prompt: Option<String>,
     pub verify_caption: Option<bool>,
+}
+
+/// A request seed. -1 or none picks a fresh one.
+pub fn seed(given: Option<&Value>) -> Result<u64, String> {
+    match given {
+        None | Some(Value::Null) => Ok(u64::from(fresh())),
+        Some(v) if v.as_i64() == Some(-1) => Ok(u64::from(fresh())),
+        Some(v) => v.as_u64().ok_or_else(wrong_seed),
+    }
+}
+
+/// [`seed`] from form or flag text.
+pub fn seed_text(text: &str) -> Result<u64, String> {
+    match text.trim() {
+        "-1" => seed(None),
+        text => text.parse().map_err(|_| wrong_seed()),
+    }
+}
+
+fn wrong_seed() -> String {
+    let most = u64::MAX;
+    format!("`seed` must be an integer from 0 to {most}, or -1 for a random seed")
 }
 
 /// One prompt, or a batch, in a JSON image request.
@@ -140,7 +163,7 @@ pub trait GenerateImage: Send + Sync {
 
     fn sizes(&self) -> Sizes;
     /// `n` pictures, `size` a side, repeatable from `seed`.
-    fn generate(&self, prompt: &str, n: usize, seed: u32, size: usize)
+    fn generate(&self, prompt: &str, n: usize, seed: u64, size: usize)
     -> Result<Vec<Image>, Error>;
 
     /// Whether this painter accepts arbitrary `WxH` rectangular sizes.

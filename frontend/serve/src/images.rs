@@ -6,7 +6,7 @@ use crate::wire::{self, Bag, Bagged, Refusal, bad, refuse};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tessera_image::http::{MOST_IMAGES, picture};
-use tessera_tasks::api::{GenerateImage, Painted, Prompts, Sizes, error_status, fresh};
+use tessera_tasks::api::{GenerateImage, Painted, Prompts, Sizes, error_status, seed};
 
 /// The `/v1/images/generations` body for square painters.
 #[derive(Deserialize)]
@@ -15,7 +15,7 @@ struct Images {
     n: Option<usize>,
     size: Option<String>,
     response_format: Option<String>,
-    seed: Option<u32>,
+    seed: Option<Value>,
     #[serde(flatten)]
     extra: Bag,
 }
@@ -122,7 +122,7 @@ fn square(m: &crate::Model, paint: &dyn GenerateImage, body: &[u8]) -> Result<Va
     if r.response_format.is_some_and(|f| f != "b64_json") {
         return Err(bad("`b64_json` is the supported format", "response_format"));
     }
-    let seed = r.seed.unwrap_or_else(fresh);
+    let seed = seed(r.seed.as_ref()).map_err(|e| bad(e, "seed"))?;
     let prompt = match r.prompt.list().map_err(|e| bad(e, "prompt"))?.as_slice() {
         [one] => one.clone(),
         _ => return Err(bad("the model takes one prompt", "prompt")),

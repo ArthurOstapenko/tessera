@@ -113,7 +113,7 @@ fn main() -> Result<(), Error> {
         side.parse::<usize>()?,
         steps.parse::<usize>()?,
         scale.parse::<f32>()?,
-        seed.parse::<u32>()?,
+        seed.parse::<u64>()?,
     );
     if !scale.is_finite()
         || scale <= 0.0

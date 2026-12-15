@@ -2,7 +2,7 @@
 
 use super::{Run, Sink, Task, Usage};
 use crate::Error;
-use crate::api::{ImageRequest, MaskMode, Model, fresh};
+use crate::api::{ImageRequest, MaskMode, Model, seed_text};
 use crate::png;
 use std::path::PathBuf;
 
@@ -16,9 +16,9 @@ pub struct Image {
     /// How many pictures to make.
     #[arg(value = "<k>", min = 1, max = 8, example = 2)]
     pub n: Option<usize>,
-    /// The seed that repeats a set of pictures.
+    /// The seed that repeats pictures. -1 picks a fresh one.
     #[arg(value = "<s>", cli_only)]
-    pub seed: Option<u32>,
+    pub seed: Option<String>,
     /// Pixels a side, and the largest size the load plans.
     #[arg(flag = "--image-size", value = "<px>", load, cli_only)]
     pub size: Option<usize>,
@@ -67,7 +67,7 @@ pub struct Image {
 }
 
 /// Where picture `i` of `n` goes.
-pub fn path(out: &Option<PathBuf>, seed: u32, i: usize, n: usize) -> PathBuf {
+pub fn path(out: &Option<PathBuf>, seed: u64, i: usize, n: usize) -> PathBuf {
     let Some(out) = out else {
         let suffix = if n > 1 {
             format!("-{}", i + 1)
@@ -106,7 +106,7 @@ impl Run<&Model> for Image {
             return Err(Usage("these flags need an adapter catalog".into()).into());
         }
         let sizes = image.sizes();
-        let seed = self.seed.unwrap_or_else(fresh);
+        let seed = seed_text(self.seed.as_deref().unwrap_or("-1")).map_err(Usage)?;
         let read_file = |p: &PathBuf| -> Result<Vec<u8>, Error> {
             std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()).into())
         };

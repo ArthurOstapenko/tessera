@@ -79,7 +79,7 @@ impl GenerateImage for Pixel {
         SIZES
     }
 
-    fn generate(&self, _: &str, _: usize, _: u32, _: usize) -> Result<Vec<Image>, Error> {
+    fn generate(&self, _: &str, _: usize, _: u64, _: usize) -> Result<Vec<Image>, Error> {
         unreachable!("edits paint rectangles")
     }
 
@@ -162,6 +162,7 @@ fn edit_fields() {
         ("model", json!("dall-e-2"), false, 404),
         ("unheard", json!(1), true, 400),
         ("n", json!(11), false, 400),
+        ("seed", json!(-2), false, 400),
         ("image", json!(vec![image.clone(); 17]), false, 400),
     ];
     for (key, value, strict, status) in cases {
@@ -172,7 +173,7 @@ fn edit_fields() {
         assert_eq!((got.0, param), (status, Some(key)));
     }
     let neutral = json!({"prompt": "p", "images": [image], "model": "ideogram", "unheard": 1,
-        "stream": false, "background": "opaque", "output_format": "png", "quality": "high"});
+        "stream": false, "background": "opaque", "output_format": "png", "quality": "high", "seed": -1});
     let neutral = post("application/json", neutral.to_string().into_bytes(), false);
     assert_eq!(neutral.0, 200);
     let form = |fields: &[(&str, &str)]| {

@@ -706,7 +706,7 @@ struct Denoise {
     sched: LogitNormalSchedule,
     steps: usize,
     guidance: f32,
-    seed: u32,
+    seed: u64,
     work: f64,
     grid: (usize, usize),
 }
@@ -798,7 +798,7 @@ impl GenerateImage for Ideogram46Worker {
         &self,
         prompt: &str,
         n: usize,
-        seed: u32,
+        seed: u64,
         size: usize,
     ) -> Result<Vec<Image>, Error> {
         let req = ImageRequest {
@@ -850,7 +850,7 @@ impl GenerateImage for Ideogram46Worker {
     }
 }
 
-fn revisions(expanded: Vec<Rewrite>, seed: u32) -> Result<Vec<Revision>, Error> {
+fn revisions(expanded: Vec<Rewrite>, seed: u64) -> Result<Vec<Revision>, Error> {
     expanded
         .into_iter()
         .enumerate()
@@ -859,7 +859,7 @@ fn revisions(expanded: Vec<Rewrite>, seed: u32) -> Result<Vec<Revision>, Error> 
                 return Err(Refused::new(503, "service_unavailable", MAGIC_FAILED).into());
             };
             Ok(Revision {
-                seed: seed.wrapping_add(i as u32),
+                seed: seed.wrapping_add(i as u64),
                 revised_prompt: e.caption,
                 brief: e.brief,
             })

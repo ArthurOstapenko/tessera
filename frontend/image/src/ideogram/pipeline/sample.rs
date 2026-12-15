@@ -151,7 +151,7 @@ impl Ideogram46 {
             done.extend(self.expand(
                 plan,
                 pieces,
-                (job.seed.wrapping_add((index * slots * job.n) as u32), job.n),
+                (job.seed.wrapping_add((index * slots * job.n) as u64), job.n),
             )?);
             for piece in pieces {
                 piece.magic = Default::default();
@@ -238,7 +238,7 @@ impl Ideogram46 {
             painted.try_reserve_exact(n * job.pieces.len())?;
         }
         for (k, (piece, exp)) in job.pieces.iter().zip(&expansions).enumerate() {
-            let seed = job.seed.wrapping_add((k * n) as u32);
+            let seed = job.seed.wrapping_add((k * n) as u64);
             let d = self.condition_prompt(plan, piece, &ids[k], seed)?;
             let stride = d.grid.0 * d.grid.1 * IN_CHANNELS as usize * n;
             let input = initial.map(|all| &all[k * stride..(k + 1) * stride]);
@@ -276,7 +276,7 @@ impl Ideogram46 {
                 painted.push(Painted {
                     image,
                     render: Some(RenderInfo {
-                        seed: seed.wrapping_add(index as u32),
+                        seed: seed.wrapping_add(index as u64),
                         generator: if initial.is_some() {
                             "provided"
                         } else {
@@ -305,7 +305,7 @@ impl Ideogram46 {
         plan: &Plan,
         piece: &Piece,
         token_ids: &[u32],
-        seed: u32,
+        seed: u64,
     ) -> Result<Denoise, Error> {
         let (gen_w, gen_h) = plan.size;
         let grid_h = gen_h / PIXELS_PER_OUTPUT_TOKEN;
@@ -487,7 +487,7 @@ impl Ideogram46 {
         let width = img_rows * IN_CHANNELS as usize;
         let values = match initial {
             Some(batch) => batch[sample_i * width..(sample_i + 1) * width].to_vec(),
-            None => noise(u64::from(d.seed.wrapping_add(sample_i as u32)), width),
+            None => noise(d.seed.wrapping_add(sample_i as u64), width),
         };
         let mut z = Tensor::f32(vec![img_rows, IN_CHANNELS as usize], values);
         let mut moved: Option<f32> = None;

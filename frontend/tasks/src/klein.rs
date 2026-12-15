@@ -402,13 +402,13 @@ impl GenerateImage for Worker<Klein> {
         &self,
         prompt: &str,
         n: usize,
-        seed: u32,
+        seed: u64,
         size: usize,
     ) -> Result<Vec<Image>, Error> {
         let prompt = prompt.to_string();
         self.run(move |k| {
             let side = size / k.patch;
-            let one = |i: usize| noise(u64::from(seed) + i as u64, side * side * LATENT);
+            let one = |i: usize| noise(seed.wrapping_add(i as u64), side * side * LATENT);
             (0..n).map(|i| k.paint(&prompt, side, &one(i))).collect()
         })?
     }
