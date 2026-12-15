@@ -1,18 +1,22 @@
-//! `image`: pictures from a prompt, as PNG files.
+//! `image`: pictures from prompts, as PNG, JPEG or WebP files.
 
 use super::{Run, Sink, Task, Usage};
 use crate::Error;
-use crate::api::{ImageRequest, MaskMode, Model, seed_text};
-use crate::png;
-use std::path::PathBuf;
+use crate::api::{ImageRequest, MaskMode, Model, Painted, Prompts, seed_text};
+use crate::png::{Format, encode_as, encode_tagged};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 
-/// Make PNG pictures from a prompt.
+/// Make pictures from a prompt, or from many.
 #[derive(Task)]
 #[task(kind = "image", example = "draw two pictures of a red bicycle")]
 pub struct Image {
     /// The subject of the pictures.
     #[arg(positional, min = 1, max = 500, example = "a red bicycle")]
     pub prompt: String,
+    /// More prompts, a line each: blank skips, `{` starts JSON.
+    #[arg(flag = "--prompt-file", value = "<path>", cli_only)]
+    pub prompt_file: Option<PathBuf>,
     /// How many pictures to make.
     #[arg(value = "<k>", min = 1, max = 8, example = 2)]
     pub n: Option<usize>,
@@ -61,41 +65,111 @@ pub struct Image {
     /// Negative text. Needs a --guidance other than 1.
     #[arg(flag = "--negative-prompt", value = "<text>", cli_only)]
     pub negative_prompt: Option<String>,
-    /// The PNG path. More pictures add a number to it.
+    /// JPEG quality, 0 to 100, as OpenAI's output_compression.
+    #[arg(flag = "--compression", value = "<0-100>", cli_only)]
+    pub compression: Option<u64>,
+    /// A .png, .jpg, .jpeg or .webp file. Batches add numbers.
     #[arg(flag = "-o", value = "<path>", cli_only)]
     pub out: Option<PathBuf>,
 }
 
-/// Where picture `i` of `n` goes.
-pub fn path(out: &Option<PathBuf>, seed: u64, i: usize, n: usize) -> PathBuf {
-    let Some(out) = out else {
-        let suffix = if n > 1 {
-            format!("-{}", i + 1)
-        } else {
-            String::new()
-        };
-        return format!("image-{seed}{suffix}.png").into();
+/// Where picture `i` of `n` goes, as `format`.
+pub fn path(out: &Option<PathBuf>, seed: u64, (i, n): (usize, usize), format: Format) -> PathBuf {
+    let suffix = match n {
+        1 => String::new(),
+        _ => format!("-{}", i + 1),
     };
-    if n == 1 {
-        return out.clone();
+    let Some(out) = out else {
+        return format!("image-{seed}{suffix}.{}", format.name()).into();
+    };
+    let (stem, ext) = (out.file_stem().unwrap_or_default(), out.extension());
+    let ext = ext.map(|e| format!(".{}", e.to_string_lossy()));
+    out.with_file_name(format!(
+        "{}{suffix}{}",
+        stem.to_string_lossy(),
+        ext.unwrap_or_default()
+    ))
+}
+
+/// The file format of `-o` and `--compression`.
+fn file_format(out: Option<&Path>, compression: Option<u64>) -> Result<Format, Usage> {
+    let ext = out.map(|o| {
+        o.extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+    });
+    let name = match ext.as_ref().map(Option::as_deref) {
+        None | Some(Some("png")) => "png",
+        Some(Some("jpg" | "jpeg")) => "jpeg",
+        Some(Some("webp")) => "webp",
+        Some(_) => return Err(Usage("-o needs a .png, .jpg, .jpeg or .webp file".into())),
+    };
+    let named = Format::named(name, compression.unwrap_or(100));
+    named.map_err(|(message, _)| Usage(message.replace("`output_compression`", "--compression")))
+}
+
+/// The prompts of the run: the words, then `--prompt-file` lines.
+fn prompts(first: &str, file: Option<&Path>) -> Result<Vec<String>, Error> {
+    let mut all = vec![first.trim().to_string()];
+    let Some(file) = file else {
+        return Ok(all);
+    };
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    for (k, line) in text.lines().enumerate() {
+        let line = line.trim();
+        let at = || format!("{} line {}", file.display(), k + 1);
+        if line.starts_with('{') {
+            let caption: Prompts =
+                serde_json::from_str(line).map_err(|e| format!("{}: {e}", at()))?;
+            all.extend(caption.list().map_err(|e| format!("{}: {e}", at()))?);
+        } else if !line.is_empty() {
+            all.push(line.to_string());
+        }
     }
-    let stem = out.file_stem().unwrap_or_default().to_string_lossy();
-    out.with_file_name(format!("{stem}-{}.png", i + 1))
+    Ok(all)
+}
+
+/// The steps of `--steps` among the pipeline flags.
+fn steps_flag(flags: &[String]) -> Result<Option<usize>, Usage> {
+    let Some(at) = flags.iter().position(|f| f == "--steps") else {
+        return Ok(None);
+    };
+    let value = flags.get(at + 1).and_then(|v| v.parse().ok());
+    value
+        .map(Some)
+        .ok_or_else(|| Usage("--steps takes a count".into()))
+}
+
+/// PNG text of one picture: prompt, caption, seed, render.
+fn tags(prompt: &str, painted: &Painted, seed: u64) -> Result<Vec<(&'static str, String)>, Error> {
+    let mut tags = vec![("prompt", prompt.to_string()), ("seed", seed.to_string())];
+    if let Some(caption) = &painted.caption {
+        tags.push(("caption", caption.clone()));
+    }
+    if let Some(brief) = &painted.brief {
+        tags.push(("brief", brief.clone()));
+    }
+    if let Some(info) = &painted.render {
+        tags.push(("render", serde_json::to_string(info)?));
+    }
+    Ok(tags)
 }
 
 impl Run<&Model> for Image {
     fn run(self, model: &Model, sink: &mut dyn Sink) -> Result<(), Error> {
-        let (prompt, n) = (self.prompt.trim(), self.n.unwrap_or(1));
-        if prompt.is_empty() || n == 0 {
+        let n = self.n.unwrap_or(1);
+        let all = prompts(&self.prompt, self.prompt_file.as_deref())?;
+        if all.iter().any(String::is_empty) || n == 0 {
             return Err(Usage("image needs a prompt and an --n above 0".into()).into());
         }
+        let format = file_format(self.out.as_deref(), self.compression)?;
+        let conflicts = ["--mu", "--alpha", "--std"];
         if self.times.is_some()
             && self
                 .pipeline
                 .iter()
-                .any(|flag| matches!(flag.as_str(), "--steps" | "--mu" | "--alpha" | "--std"))
+                .any(|f| conflicts.contains(&f.as_str()))
         {
-            return Err(Usage("--times conflicts with sampler flags".into()).into());
+            return Err(Usage("--times conflicts with --mu, --alpha and --std".into()).into());
         }
         let image = model.image.as_ref();
         let image = image.ok_or("the model cannot make pictures")?;
@@ -110,7 +184,7 @@ impl Run<&Model> for Image {
         let read_file = |p: &PathBuf| -> Result<Vec<u8>, Error> {
             std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()).into())
         };
-        let pictures = if image.supports_rect()
+        let rect = image.supports_rect()
             || self.width.is_some()
             || self.height.is_some()
             || !self.refs.is_empty()
@@ -120,9 +194,15 @@ impl Run<&Model> for Image {
             || self.exact_grid
             || self.mask_mode.is_some()
             || self.times.is_some()
-            || self.negative_prompt.is_some()
-        {
-            let target_size = match (self.width, self.height, self.size) {
+            || self.negative_prompt.is_some();
+        let mut req = ImageRequest {
+            n,
+            seed,
+            format,
+            ..ImageRequest::default()
+        };
+        if rect {
+            req.size = match (self.width, self.height, self.size) {
                 (Some(w), Some(h), _) => Some((w, h)),
                 (Some(_), None, _) | (None, Some(_), _) => {
                     return Err(Usage("pass both --width and --height, or neither".into()).into());
@@ -131,70 +211,92 @@ impl Run<&Model> for Image {
                 (None, None, Some(s)) => Some((s, s)),
                 (None, None, None) => Some((sizes.default, sizes.default)),
             };
-            let references = self
-                .refs
-                .iter()
-                .map(read_file)
-                .collect::<Result<Vec<_>, _>>()?;
-            let mask = self.mask.as_ref().map(read_file).transpose()?;
-            let change_reference = self.change_ref.as_ref().map(read_file).transpose()?;
-            let mask_mode = match self.mask_mode.as_deref() {
+            req.references = self.refs.iter().map(read_file).collect::<Result<_, _>>()?;
+            req.mask = self.mask.as_ref().map(read_file).transpose()?;
+            req.change_reference = self.change_ref.as_ref().map(read_file).transpose()?;
+            req.mask_mode = match self.mask_mode.as_deref() {
                 None | Some("auto") => MaskMode::Auto,
                 Some("luma") => MaskMode::Luma,
                 Some("strict") => MaskMode::Strict,
                 Some(m) => return Err(Usage(format!("unknown --mask-mode {m}")).into()),
             };
-            let req = ImageRequest {
-                loras: self
-                    .loras
-                    .as_deref()
-                    .map(serde_json::from_str)
-                    .transpose()?
-                    .unwrap_or_default(),
-                lora_mode: self
-                    .lora_mode
-                    .map(|s| serde_json::from_value(s.into()))
-                    .transpose()?
-                    .unwrap_or_default(),
-                mask_mode,
-                exact_grid: self.exact_grid,
-                times: self
-                    .times
-                    .as_deref()
-                    .map(serde_json::from_str)
-                    .transpose()?,
-                prompt: prompt.to_string(),
-                n,
-                seed,
-                size: target_size,
-                references,
-                negative_prompt: self.negative_prompt,
-                mask,
-                change_reference,
-                ..ImageRequest::default()
-            };
-            if self.expand_only {
-                for revision in image.expand(&req)? {
-                    sink.record(serde_json::to_value(revision)?);
-                }
-                return Ok(());
+            let loras = self
+                .loras
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?;
+            req.loras = loras.unwrap_or_default();
+            let mode = self.lora_mode.map(|s| serde_json::from_value(s.into()));
+            req.lora_mode = mode.transpose()?.unwrap_or_default();
+            req.exact_grid = self.exact_grid;
+            req.times = self
+                .times
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?;
+            // As over HTTP: `times` checks against `steps`.
+            if req.times.is_some() {
+                req.steps = steps_flag(&self.pipeline)?;
             }
+            req.negative_prompt = self.negative_prompt;
             if !image.supports_rect()
                 && (req.exact_grid || req.times.is_some() || self.mask_mode.is_some())
             {
                 return Err(Usage("these flags need a rectangular image model".into()).into());
             }
-            image.generate_request(&req)?
-        } else {
-            let size = sizes.square(self.size.unwrap_or(sizes.default))?;
-            image.generate(prompt, n, seed, size)?
-        };
-        for (i, picture) in pictures.iter().enumerate() {
-            let to = path(&self.out, seed, i, n);
-            let wrote = std::fs::write(&to, png::encode(picture)?);
-            wrote.map_err(|e| format!("{}: {e}", to.display()))?;
-            sink.file(&to);
+        }
+        let total = all.len() * n;
+        for (k, prompt) in all.iter().enumerate() {
+            // Seeds as in one batch request: `seed + k * n`.
+            req.prompt.clone_from(prompt);
+            req.seed = seed.wrapping_add((k * n) as u64);
+            if self.expand_only {
+                for revision in image.expand(&req)? {
+                    sink.record(serde_json::to_value(revision)?);
+                }
+                continue;
+            }
+            let pictures = match rect {
+                true => image.generate_painted(&req)?,
+                false => {
+                    let side = sizes.square(self.size.unwrap_or(sizes.default))?;
+                    let made = image.generate(prompt, n, req.seed, side)?;
+                    made.into_iter().map(Painted::from).collect()
+                }
+            };
+            for (i, painted) in pictures.iter().enumerate() {
+                let own = req.seed.wrapping_add(i as u64);
+                let own = painted.render.as_ref().map_or(own, |r| r.seed);
+                let to = path(&self.out, seed, (k * n + i, total), format);
+                let file = match format {
+                    Format::Png => {
+                        let tags = tags(prompt, painted, own)?;
+                        let tags: Vec<_> = tags.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                        encode_tagged(&painted.image, &tags)?
+                    }
+                    _ => encode_as(&painted.image, format)?,
+                };
+                let wrote = std::fs::write(&to, file);
+                wrote.map_err(|e| format!("{}: {e}", to.display()))?;
+                sink.record(report(&to, own, painted));
+                sink.file(&to);
+            }
         }
         Ok(())
     }
+}
+
+/// One picture's line: its file, seed, caption and render.
+fn report(to: &Path, seed: u64, painted: &Painted) -> Value {
+    let mut out = json!({"path": to.display().to_string(), "seed": seed});
+    if let Some(caption) = &painted.caption {
+        out["revised_prompt"] = json!(caption);
+    }
+    if let Some(brief) = &painted.brief {
+        out["brief"] = json!(brief);
+    }
+    if let Some(info) = &painted.render {
+        out["render"] = json!(info);
+    }
+    out
 }

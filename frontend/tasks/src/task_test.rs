@@ -30,7 +30,7 @@ fn flags_and_words() {
     assert_eq!(got.load_flags(), ["--clip", "c"]);
     assert!(Image::parse(&args(&["--n", "x", "a"]), &clip).is_err());
     assert!(Image::parse(&args(&["--bad", "1", "a"]), &clip).is_err());
-    let usage = "image [--n <k>] [--seed <s>] [--image-size <px>] [--width <px>] [--height <px>] [--ref <path>] [--mask <path>] [--change-ref <path>] [--clip <dir>] [--expand-only] [--exact-grid] [--mask-mode <mode>] [--loras <json>] [--lora-mode <mode>] [--times <json>] [--negative-prompt <text>] [-o <path>] [prompt...]";
+    let usage = "image [--prompt-file <path>] [--n <k>] [--seed <s>] [--image-size <px>] [--width <px>] [--height <px>] [--ref <path>] [--mask <path>] [--change-ref <path>] [--clip <dir>] [--expand-only] [--exact-grid] [--mask-mode <mode>] [--loras <json>] [--lora-mode <mode>] [--times <json>] [--negative-prompt <text>] [--compression <0-100>] [-o <path>] [prompt...]";
     assert_eq!(Image::usage("[--clip <dir>]"), usage);
     assert!(
         Image::parse(&args(&["--help"]), &clip)
@@ -72,10 +72,18 @@ fn tool_calls() {
 
 #[test]
 fn output_paths() {
-    let out = Some(PathBuf::from("d/out.png"));
-    assert_eq!(path(&out, 1, 0, 1), PathBuf::from("d/out.png"));
-    assert_eq!(path(&out, 1, 1, 3), PathBuf::from("d/out-2.png"));
-    assert_eq!(path(&None, 9, 0, 1), PathBuf::from("image-9.png"));
+    use crate::png::Format::{Jpeg, Png, Webp};
+    let out = Some(PathBuf::from("d/out.JPG"));
+    assert_eq!(path(&out, 1, (0, 1), Jpeg(90)), PathBuf::from("d/out.JPG"));
+    assert_eq!(
+        path(&out, 1, (1, 3), Jpeg(90)),
+        PathBuf::from("d/out-2.JPG")
+    );
+    assert_eq!(path(&None, 9, (0, 1), Png), PathBuf::from("image-9.png"));
+    assert_eq!(
+        path(&None, 9, (1, 2), Webp),
+        PathBuf::from("image-9-2.webp")
+    );
 }
 
 #[test]

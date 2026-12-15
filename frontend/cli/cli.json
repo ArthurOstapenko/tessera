@@ -2657,6 +2657,10 @@
         "image": {
           "flags": [
             {
+              "flag": "--prompt-file",
+              "takes": true
+            },
+            {
               "flag": "--n",
               "takes": true
             },
@@ -2870,6 +2874,10 @@
             },
             {
               "flag": "--negative-prompt",
+              "takes": true
+            },
+            {
+              "flag": "--compression",
               "takes": true
             },
             {
