@@ -178,17 +178,11 @@ impl<'a> Handoff<'a> {
         {
             return Err(Error::Rows);
         }
-        let first = self.shape[0];
-        let rows = first
-            .checked_add(rest.shape[0])
+        let (first, most) = (self.shape[0], isize::MAX as usize / 4);
+        let rows = (first.checked_add(rest.shape[0]))
             .and_then(|v| v.checked_add(pad))
+            .filter(|r| r.checked_mul(self.shape[1]).is_some_and(|n| n <= most))
             .ok_or(Error::Rows)?;
-        if rows
-            .checked_mul(self.shape[1])
-            .is_none_or(|n| n > isize::MAX as usize / 4)
-        {
-            return Err(Error::Rows);
-        }
         self.shape[0] = rows;
         self.tail = Some(Tail {
             pad,
@@ -293,12 +287,9 @@ impl Drop for Model {
 
 /// Whether `name` appears bare on entry 0 inputs.
 fn ported(g: &Graph, name: DimName) -> bool {
-    g.entries[0].inputs.iter().any(|p| {
-        p.ty.shape
-            .0
-            .iter()
-            .any(|e| matches!(e, DimExpr::Dim(d) if *d == name))
-    })
+    let bare = |e: &DimExpr| matches!(e, DimExpr::Dim(d) if *d == name);
+    let ports = &g.entries[0].inputs;
+    ports.iter().any(|p| p.ty.shape.0.iter().any(bare))
 }
 
 /// Each bounded dimension's size, read off the inputs' shapes.
@@ -367,16 +358,12 @@ fn copy(from: &[u8], have: &[usize], to: &mut [u8], want: &[usize], width: usize
     let (Some((&n, have)), Some((&m, want))) = (have.split_first(), want.split_first()) else {
         return to.copy_from_slice(from);
     };
-    let (a, b) = (
-        have.iter().product::<usize>(),
-        want.iter().product::<usize>(),
-    );
+    let a = have.iter().product::<usize>();
+    let b = want.iter().product::<usize>();
     for i in 0..n.min(m) {
-        let (src, dst) = (
-            &from[i * a * width..][..a * width],
-            &mut to[i * b * width..],
-        );
-        copy(src, have, &mut dst[..b * width], want, width);
+        let src = &from[i * a * width..][..a * width];
+        let dst = &mut to[i * b * width..][..b * width];
+        copy(src, have, dst, want, width);
     }
 }
 
@@ -395,25 +382,15 @@ impl Model {
     /// A runner for `graph`, else the interpreter.
     pub fn open(graph: Graph, recipe: &Recipe, settings: &Settings) -> Result<Self, Error> {
         let device = Device::guess(settings).with(recipe);
-        let bounded: Vec<DimName> = (graph.dims.iter())
-            .filter(|d| matches!(d.size, Size::Bounded(_)))
-            .map(|d| d.name)
-            .collect();
-        let least: Vec<(DimName, u64)> = graph
-            .dims
-            .iter()
-            .filter_map(|d| match d.size {
-                Size::Bounded(max) => Some((d.name, if ported(&graph, d.name) { 1 } else { max })),
-                Size::Fixed(_) => None,
-            })
-            .collect();
-        let probe: Vec<(DimName, u64)> = graph
-            .dims
-            .iter()
+        let probe: Vec<(DimName, u64)> = (graph.dims.iter())
             .filter_map(|d| match d.size {
                 Size::Bounded(max) => Some((d.name, max)),
                 Size::Fixed(_) => None,
             })
+            .collect();
+        let bounded: Vec<DimName> = probe.iter().map(|&(name, _)| name).collect();
+        let least: Vec<(DimName, u64)> = (probe.iter())
+            .map(|&(d, max)| (d, if ported(&graph, d) { 1 } else { max }))
             .collect();
         let mut plans = Cache::default();
         let planned = match resolve_activations(&device, &graph, 0, &probe) {
@@ -585,6 +562,36 @@ impl Model {
         Ok(())
     }
 
+    /// Bytes once all `launches` bind, then most old scratch freed.
+    pub fn bind_bytes(&mut self, launches: &[(usize, &[Tensor])]) -> Result<[u64; 2], Error> {
+        let Executor::Planned(p) = &mut self.executor else {
+            return Ok([0; 2]);
+        };
+        let (active, mut plans) = (p.active, Vec::with_capacity(launches.len()));
+        for &(variant, inputs) in launches {
+            p.active = variant;
+            let shapes: Vec<&[usize]> = inputs.iter().map(|t| t.shape.as_slice()).collect();
+            let sizes = sizes_of(&self.graph, &self.bounded, &shapes);
+            plans.push(sizes.and_then(|s| Ok(p.plan(&self.graph, &s, &self.buckets)?.0)));
+        }
+        p.active = active;
+        let plans = plans.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let plans: Vec<&Plan> = plans.iter().map(Arc::as_ref).collect();
+        Ok(p.runner.held().bind_bytes(&plans))
+    }
+
+    /// Frees the runner's scratch. The next launch binds afresh.
+    pub fn drop_scratch(&mut self) -> Result<(), Error> {
+        if self.pending.is_some() {
+            let _ = self.finish_overlap()?;
+        }
+        (self.left, self.fed) = (None, Vec::new());
+        match &mut self.executor {
+            Executor::Planned(p) => Ok(p.runner.drop_scratch()?),
+            Executor::Interpreted(..) => Ok(()),
+        }
+    }
+
     /// One launch of the forward entry: every output, in order.
     pub fn run(&mut self, inputs: &[Tensor]) -> Result<Vec<Tensor>, Error> {
         let refs: Vec<&Tensor> = inputs.iter().collect();
@@ -602,13 +609,9 @@ impl Model {
         inputs: &[&Tensor],
         static_prefix: usize,
     ) -> Result<Vec<Tensor>, Error> {
-        let mut all = Vec::with_capacity(inputs.len());
-        for (at, &t) in inputs.iter().enumerate() {
-            all.push(match at < static_prefix {
-                true => Input::Fixed(t),
-                false => Input::Host(t),
-            });
-        }
+        let (fixed, host) = inputs.split_at(static_prefix.min(inputs.len()));
+        let fixed = fixed.iter().copied().map(Input::Fixed);
+        let all: Vec<_> = fixed.chain(host.iter().copied().map(Input::Host)).collect();
         self.run_inputs(&all)
     }
 
@@ -745,24 +748,18 @@ impl Model {
         let Executor::Planned(p) = &mut self.executor else {
             return Ok(None);
         };
-        let wants = tessera_lower::Wants(u32::MAX);
-        let report = p
-            .plans
-            .explain(&self.graph, 0, wants, sizes, &[], &p.device)?;
-        let (plan, _) = p
-            .plans
-            .upto_shared(&self.graph, 0, sizes, &self.buckets, &p.device)?;
+        let (wants, plans, g) = (tessera_lower::Wants(u32::MAX), &mut p.plans, &self.graph);
+        let report = plans.explain(g, 0, wants, sizes, &[], &p.device)?;
+        let (plan, _) = plans.upto_shared(g, 0, sizes, &self.buckets, &p.device)?;
         Ok(Some((report, plan)))
     }
 
     /// Waits for and reads outputs from the active overlapped launch.
     pub fn finish_overlap(&mut self) -> Result<Option<Vec<Tensor>>, Error> {
-        let Some(pending) = self.pending.take() else {
-            return Ok(None);
-        };
-        match pending {
-            PendingRun::Ready(outs) => Ok(Some(outs)),
-            PendingRun::Queued(layout) => {
+        match self.pending.take() {
+            None => Ok(None),
+            Some(PendingRun::Ready(outs)) => Ok(Some(outs)),
+            Some(PendingRun::Queued(layout)) => {
                 let Executor::Planned(p) = &mut self.executor else {
                     unreachable!("queued overlap requires a planned runner");
                 };

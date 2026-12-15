@@ -690,6 +690,39 @@ fn stage_budget_and_growth() {
     assert_eq!(runner.base().planned(), 256 + 1024 + 512);
 }
 
+/// Plans that grow different slots hold both slots' largest sizes.
+#[test]
+fn binds_slot_union() {
+    let plan = |buffers| Plan {
+        buffers,
+        ..Plan::default()
+    };
+    let (wide, tall) = (
+        plan(vec![512 << 20, 1 << 20]),
+        plan(vec![1 << 20, 512 << 20]),
+    );
+    let held = tessera_run::held::Held::default();
+    assert_eq!(held.bind_bytes(&[&wide]), [513 << 20, 0]);
+    assert_eq!(held.bind_bytes(&[&wide, &tall]), [1024 << 20, 1 << 20]);
+}
+
+/// Dropped scratch is freed. The next replan binds it again.
+#[test]
+fn drops_scratch() {
+    let (_g, ctx) = lock_ctx();
+    let plan = stateful_plan(64);
+    let mut runner = device::<TinyDevice>(plan.clone(), &settings(None)).unwrap();
+    let frees = ctx.state().frees;
+    runner.drop_scratch().unwrap();
+    assert_eq!(
+        (ctx.state().frees, runner.held().scratch_bytes()),
+        (frees + 1, 0)
+    );
+    assert!(runner.check_ready().is_err());
+    runner.replan(&plan).unwrap();
+    assert!(runner.check_ready().is_ok() && runner.held().scratch_bytes() == 256);
+}
+
 /// Dry-run sizing counts the state stage on GPUs only.
 #[test]
 fn sizer_stage_gpu_only() {

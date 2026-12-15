@@ -557,6 +557,11 @@ pub trait Run {
     /// Invalidates any suspended slice frame held by this runner.
     fn clear_stash(&mut self) {}
 
+    /// Frees scratch where it can. The next replan binds afresh.
+    fn drop_scratch(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// Takes up another plan. Weights and kept rows stay loaded.
     fn replan(&mut self, plan: &Plan) -> Result<(), Error>;
     /// Takes up a shared plan, avoiding deep clones when supported.

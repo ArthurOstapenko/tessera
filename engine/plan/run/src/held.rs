@@ -592,36 +592,16 @@ impl Held {
 
     /// Whether `plan` grows a large scratch slot past 256 MiB.
     pub fn grows_large_scratch(&self, plan: &Plan) -> bool {
-        let mut special = vec![false; plan.buffers.len()];
-        for l in &plan.weights {
-            special[l.slot.buffer as usize] = true;
-        }
-        for &(_, slot) in &plan.kept {
-            special[slot.buffer as usize] = true;
-        }
-        if let Some(s) = plan.table {
-            special[s.buffer as usize] = true;
-        }
-        if let Some(s) = plan.counters {
-            special[s.buffer as usize] = true;
-        }
-        let mut seen: HashMap<(u32, bool), usize> = HashMap::new();
-        for (b, &bytes) in plan.buffers.iter().enumerate() {
-            if special[b] {
-                continue;
-            }
-            let key = (plan.zone(b as u32), is_control(plan, b));
-            let slot = seen.entry(key).or_insert(0);
-            let idx = *slot;
-            *slot += 1;
-            if let Some(&at) = self.scratch.get(&key).and_then(|s| s.get(idx))
-                && bytes > SCRATCH_STEP_AT
-                && self.all[at].bytes() < bytes
-            {
-                return true;
-            }
-        }
-        false
+        let grows = |(key, idx, bytes)| {
+            bytes > SCRATCH_STEP_AT && self.scratch_held(key, idx).is_some_and(|h| h < bytes)
+        };
+        scratch_needs(plan).into_iter().any(grows)
+    }
+
+    /// Bytes of scratch slot `idx` under `key`, if held.
+    pub(crate) fn scratch_held(&self, key: (u32, bool), idx: usize) -> Option<usize> {
+        let at = *self.scratch.get(&key)?.get(idx)?;
+        Some(self.all[at].bytes())
     }
 
     /// Retires held scratch buffers before allocating larger replacements.
@@ -930,6 +910,29 @@ impl Held {
 }
 
 const SCRATCH_STEP_AT: usize = 256 << 20;
+
+/// Each scratch buffer of `plan`: slot key, index, bytes.
+pub(crate) fn scratch_needs(plan: &Plan) -> Vec<((u32, bool), usize, usize)> {
+    let mut special = vec![false; plan.buffers.len()];
+    for l in &plan.weights {
+        special[l.slot.buffer as usize] = true;
+    }
+    let others = plan.kept.iter().map(|&(_, s)| s).chain(plan.table);
+    for s in others.chain(plan.counters) {
+        special[s.buffer as usize] = true;
+    }
+    let mut seen: HashMap<(u32, bool), usize> = HashMap::new();
+    let mut needs = Vec::new();
+    for (b, &bytes) in plan.buffers.iter().enumerate() {
+        if !special[b] {
+            let key = (plan.zone(b as u32), is_control(plan, b));
+            let idx = seen.entry(key).or_insert(0);
+            needs.push((key, *idx, bytes));
+            *idx += 1;
+        }
+    }
+    needs
+}
 
 /// Groups `plan`'s weight entries by buffer index.
 fn plan_weight_entries(plan: &Plan) -> Vec<Vec<(WeightKey, usize, usize)>> {

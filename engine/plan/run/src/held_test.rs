@@ -87,6 +87,7 @@ fn drop_scratch_before_grow() {
         ..Plan::default()
     };
     assert!(held.grows_large_scratch(&big));
+    assert_eq!(held.bind_bytes(&[&big]), [512 << 20, 1 << 20]);
     held.drop_scratch(&mut retired);
     assert_eq!(retired.len(), 1);
     assert!(!held.grows_large_scratch(&big));
