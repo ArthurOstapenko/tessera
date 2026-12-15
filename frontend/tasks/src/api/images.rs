@@ -37,6 +37,11 @@ pub struct RenderInfo {
     pub seed: u64,
     pub generator: &'static str,
     pub generated: (usize, usize),
+    /// The returned size: `generated`, resized when they differ.
+    pub output: (usize, usize),
+    /// The linear factor of that resize, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upscale: Option<f64>,
     pub references: Vec<(usize, usize)>,
     /// Caption tokens the transformer read.
     pub text_tokens: usize,
@@ -171,7 +176,7 @@ pub enum Shown {
         image: Image,
     },
     /// Picture `of`, finished, before the whole request ends.
-    Final { of: usize, painted: Painted },
+    Final { of: usize, painted: Box<Painted> },
 }
 
 /// A queued request that runs on its caller's thread.

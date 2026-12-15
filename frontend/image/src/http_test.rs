@@ -255,7 +255,7 @@ impl Started for Pixel {
         });
         shown(Shown::Final {
             of: 0,
-            painted: one.clone(),
+            painted: Box::new(one.clone()),
         });
         Ok((vec![one.clone(), one], Box::new(())))
     }

@@ -234,6 +234,17 @@ impl Ideogram46 {
             }
         };
         self.fit_device(plan, &ids)?;
+        let ((w, h), (gw, gh)) = (plan.out(), plan.size);
+        let upscale = plan
+            .exact_out
+            .map(|_| ((w * h) as f64 / (gw * gh) as f64).sqrt());
+        if plan.fitted && latent_output.is_none() {
+            let most = self.opts.largest;
+            let note = format!(
+                "edit generates {gw}x{gh} under --image-size {most}, then upscales to {w}x{h}"
+            );
+            Progress::default().note(&note);
+        }
         let n = job.n;
         let mut painted = Vec::new();
         if latent_output.is_none() {
@@ -286,6 +297,8 @@ impl Ideogram46 {
                         "xorshift64-box-muller-v2"
                     },
                     generated: plan.size,
+                    output: plan.out(),
+                    upscale,
                     adapters: None,
                     references: plan.grids[k].clone(),
                     text_tokens: ids[k].len(),
@@ -306,7 +319,7 @@ impl Ideogram46 {
                     let of = k * n + index;
                     show.send(Shown::Final {
                         of,
-                        painted: painted.clone(),
+                        painted: Box::new(painted.clone()),
                     });
                 }
                 Ok(painted)
