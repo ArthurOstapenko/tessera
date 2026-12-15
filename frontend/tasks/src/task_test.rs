@@ -133,3 +133,25 @@ fn seeds_span_u64() {
         assert!(seed(Some(&wrong)).unwrap_err().contains("or -1"));
     }
 }
+
+/// Each format decodes back. JPEG refuses translucent pixels.
+#[test]
+fn picture_formats() {
+    use crate::png::{Format, encode_as};
+    let mut picture = crate::api::Image {
+        width: 3,
+        height: 2,
+        rgba: [200, 100, 50, 255].repeat(6),
+    };
+    for name in ["png", "jpeg", "webp"] {
+        let file = encode_as(&picture, Format::named(name, 100).unwrap()).unwrap();
+        assert_eq!(image::load_from_memory(&file).unwrap().width(), 3, "{name}");
+    }
+    assert_eq!(
+        Format::named("webp", 99).unwrap_err().1,
+        "output_compression"
+    );
+    assert!(encode_as(&picture, Format::Jpeg(1)).is_ok());
+    picture.rgba[3] = 0;
+    assert!(encode_as(&picture, Format::Jpeg(1)).is_err());
+}

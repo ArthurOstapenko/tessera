@@ -54,6 +54,8 @@ pub struct ImageRequest {
     pub lora_mode: tessera_overlay::adapters::Policy,
     pub n: usize,
     pub seed: u64,
+    /// The file format the pictures go back in.
+    pub format: crate::png::Format,
     /// Target `(width, height)` in pixels, or `None` for model default.
     pub size: Option<(usize, usize)>,
     /// Encoded reference image bytes for image-to-image editing.

@@ -158,7 +158,8 @@ fn edit_fields() {
     let cases = [
         ("stream", json!(true), false, 400),
         ("background", json!("transparent"), false, 400),
-        ("output_format", json!("webp"), false, 400),
+        ("output_format", json!("gif"), false, 400),
+        ("output_compression", json!(99), false, 400),
         ("model", json!("dall-e-2"), false, 404),
         ("unheard", json!(1), true, 400),
         ("n", json!(11), false, 400),
@@ -175,7 +176,9 @@ fn edit_fields() {
     let neutral = json!({"prompt": "p", "images": [image], "model": "ideogram", "unheard": 1,
         "stream": false, "background": "opaque", "output_format": "png", "quality": "high", "seed": -1});
     let neutral = post("application/json", neutral.to_string().into_bytes(), false);
-    assert_eq!(neutral.0, 200);
+    let shape = ["output_format", "size", "background"].map(|k| neutral.1[k].clone());
+    let want = [json!("png"), json!("1x1"), json!("opaque")];
+    assert_eq!((neutral.0, shape), (200, want));
     let form = |fields: &[(&str, &str)]| {
         let mut body = String::new();
         for (name, value) in fields {
@@ -189,7 +192,10 @@ fn edit_fields() {
         )
     };
     let edit = [("prompt", " p\n"), ("image[]", "png")];
-    let fine = form(&[edit[0], edit[1], ("stream", "false"), ("image", "png")]);
+    let fields = [edit[0], edit[1], ("stream", "false"), ("image", "png")];
+    let fine = form(&[&fields[..], &[("output_format", "jpeg")]].concat());
+    let b64 = fine.1["data"][0]["b64_json"].as_str();
+    assert!(b64.is_some_and(|b| b.starts_with("/9j/")));
     let prompt = fine.1["data"][0]["revised_prompt"].as_str();
     assert_eq!((fine.0, prompt), (200, Some(" p\n")));
     for (key, value, status) in [

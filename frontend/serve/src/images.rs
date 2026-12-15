@@ -4,8 +4,8 @@ use crate::Slot;
 use crate::http::{Response, openai_error};
 use crate::wire::{self, Bag, Bagged, Refusal, bad, refuse};
 use serde::Deserialize;
-use serde_json::{Value, json};
-use tessera_image::http::{MOST_IMAGES, picture};
+use serde_json::Value;
+use tessera_image::http::{MOST_IMAGES, picture, reply};
 use tessera_tasks::api::{GenerateImage, Painted, Prompts, Sizes, error_status, seed};
 
 /// The `/v1/images/generations` body for square painters.
@@ -110,7 +110,7 @@ pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
 /// Pictures from a square painter.
 fn square(m: &crate::Model, paint: &dyn GenerateImage, body: &[u8]) -> Result<Value, Refusal> {
     let body = tessera_image::http::drop_ignored(body, m.strict);
-    let body = body.map_err(|(e, key)| bad(e, &key))?;
+    let (body, format) = body.map_err(|(e, key)| bad(e, &key))?;
     let r: Images = wire::parse(m, &body)?;
     if r.extra.contains_key("loras") || r.extra.contains_key("lora_mode") {
         return Err(bad("this model does not support adapters", "loras"));
@@ -130,9 +130,9 @@ fn square(m: &crate::Model, paint: &dyn GenerateImage, body: &[u8]) -> Result<Va
     let size = side(r.size.as_deref(), paint.sizes())?;
     let failed = |e: tessera_tasks::Error| refuse(error_status(&e), e.to_string(), None);
     let images = paint.generate(&prompt, n, seed, size).map_err(failed)?;
-    let painted = images.into_iter().map(Painted::from);
-    let data: Result<Vec<Value>, _> = painted.map(|p| picture(&p)).collect();
-    Ok(json!({"created": wire::now(), "data": data.map_err(failed)?}))
+    let painted: Vec<_> = images.into_iter().map(Painted::from).collect();
+    let data: Result<Vec<Value>, _> = painted.iter().map(|p| picture(p, format)).collect();
+    Ok(reply(wire::now(), data.map_err(failed)?, &painted, format))
 }
 
 /// One OpenAI `image_url` object inside a chat content array.

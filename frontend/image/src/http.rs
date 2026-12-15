@@ -13,7 +13,7 @@ use tessera_tasks::api::{
     GenerateImage, ImageRequest, Painted, Prompts, Sizes, error_status, seed, seed_text,
 };
 use tessera_tasks::audio::multipart_parts;
-use tessera_tasks::png;
+use tessera_tasks::png::{self, Format};
 use tessera_tasks::vision::decode_uri;
 
 /// The largest PNG of `pixels` at `channels`: stored deflate blocks.
@@ -87,6 +87,18 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// A 400 that names the request field to change.
+#[derive(Debug)]
+pub(crate) struct Wrong(pub &'static str, pub String);
+
+impl std::fmt::Display for Wrong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+
+impl std::error::Error for Wrong {}
+
 fn fail(status: u16, message: impl Into<String>, param: Option<&str>) -> Response {
     openai_error(status, message, param, None)
 }
@@ -96,6 +108,9 @@ pub fn failure(e: &Error) -> Response {
     let message = e.to_string();
     if e.is::<tessera_tasks::worker::Stopped>() {
         return openai_error(503, message, None, Some("service_unavailable"));
+    }
+    if let Some(Wrong(param, _)) = e.downcast_ref::<Wrong>() {
+        return bad(message, param);
     }
     if let Some(r) = e.downcast_ref::<Refused>() {
         let mut refused = openai_error(r.status, message, None, Some(r.code));
@@ -169,11 +184,10 @@ fn openai_field(key: &str, value: &Value) -> Result<bool, String> {
     let is = |neutral: &[Value]| value.is_null() || neutral.contains(value);
     let (honoured, needs) = match key {
         "user" | "safety_identifier" | "moderation" | "quality" | "style" => (true, ""),
-        "input_fidelity" | "output_compression" => (true, ""),
+        "input_fidelity" => (true, ""),
         "stream" => (is(&[json!(false)]), "false: answers are one JSON body"),
         "partial_images" => (is(&[json!(0)]), "0: answers are one JSON body"),
         "background" => (is(&[json!("auto"), json!("opaque")]), "auto or opaque"),
-        "output_format" => (is(&[json!("png")]), "png"),
         _ => return Ok(false),
     };
     match honoured {
@@ -198,13 +212,38 @@ fn take_ignored(body: &mut Map<String, Value>) -> Result<(), (String, String)> {
     Ok(())
 }
 
-/// The body without fields `openai_field` ignores, unless `strict`.
-pub fn drop_ignored(body: &[u8], strict: bool) -> Result<Vec<u8>, (String, String)> {
-    let (false, Ok(Value::Object(mut map))) = (strict, serde_json::from_slice(body)) else {
-        return Ok(body.to_vec());
+/// The body and its format, less ignored fields unless `strict`.
+pub fn drop_ignored(body: &[u8], strict: bool) -> Result<(Vec<u8>, Format), (String, String)> {
+    let Ok(Value::Object(mut map)) = serde_json::from_slice(body) else {
+        return Ok((body.to_vec(), Format::Png));
     };
-    take_ignored(&mut map)?;
-    Ok(Value::Object(map).to_string().into_bytes())
+    let (name, level) = (
+        map.shift_remove("output_format"),
+        map.shift_remove("output_compression"),
+    );
+    let format = file_format(name.as_ref(), level.as_ref()).map_err(|(e, key)| (e, key.into()))?;
+    if !strict {
+        take_ignored(&mut map)?;
+    }
+    Ok((Value::Object(map).to_string().into_bytes(), format))
+}
+
+/// The picture format of `output_format` and `output_compression`.
+fn file_format(
+    name: Option<&Value>,
+    level: Option<&Value>,
+) -> Result<Format, (String, &'static str)> {
+    let name = match name {
+        None | Some(Value::Null) => "png",
+        Some(v) => v
+            .as_str()
+            .ok_or(("`output_format` must be a string".into(), "output_format"))?,
+    };
+    let level = match level {
+        None | Some(Value::Null) => 100,
+        Some(v) => v.as_u64().unwrap_or(u64::MAX),
+    };
+    Format::named(name, level)
 }
 
 /// The served model name and its field policy, for edits.
@@ -230,7 +269,7 @@ fn check_fields(
         return Err(openai_error(404, message, Some("model"), code));
     }
     if served.strict {
-        for name in ["quality", "input_fidelity", "output_compression", "style"] {
+        for name in ["quality", "input_fidelity", "style"] {
             if extra
                 .get(name)
                 .is_some_and(|v| !v.is_null() && !(name == "quality" && v == "auto"))
@@ -260,6 +299,8 @@ struct JsonGeneration {
     size: Option<String>,
     seed: Option<Value>,
     response_format: Option<String>,
+    output_format: Option<Value>,
+    output_compression: Option<Value>,
     #[serde(flatten)]
     knobs: Knobs,
     model: Option<String>,
@@ -287,6 +328,8 @@ fn parse_generation(body: &[u8], sizes: Sizes) -> Result<Edit, Response> {
         batch: prompts.map(|p| (p, Vec::new())).collect(),
         n,
         seed: seed(r.seed.as_ref()).map_err(|e| bad(e, "seed"))?,
+        format: file_format(r.output_format.as_ref(), r.output_compression.as_ref())
+            .map_err(|(e, key)| bad(e, key))?,
         size: parse_size(r.size.as_deref(), sizes, true, false)?,
         ..ImageRequest::default()
     };
@@ -417,15 +460,19 @@ fn openai_limits(req: &ImageRequest) -> Result<(), Response> {
 fn answer(paint: &dyn GenerateImage, req: &ImageRequest, served: &Served) -> Response {
     match paint.reserved_images(req) {
         Ok((painted, _guard)) => {
+            let mut body = reply(served.created, Vec::new(), &painted, req.format);
             let mut data = Vec::with_capacity(painted.len());
             let peer = tessera_http::Peer::current();
+            // Each picture frees once encoded.
             for item in painted {
-                match crate::ideogram::wanted(peer.as_ref()).and_then(|()| picture(&item)) {
+                let wanted = crate::ideogram::wanted(peer.as_ref());
+                match wanted.and_then(|()| picture(&item, req.format)) {
                     Ok(item) => data.push(item),
                     Err(e) => return failure(&e),
                 }
             }
-            Response::json(200, &json!({"created": served.created, "data": data}))
+            body["data"] = Value::Array(data);
+            Response::json(200, &body)
         }
         Err(e) => failure(&e),
     }
@@ -461,8 +508,8 @@ pub fn edits(paint: &dyn GenerateImage, req: &Request, served: &Served) -> Respo
 }
 
 /// One images response entry, with any Magic Prompt rewrite.
-pub fn picture(painted: &Painted) -> Result<Value, Error> {
-    let mut item = json!({"b64_json": base64(&png::encode(&painted.image)?)});
+pub fn picture(painted: &Painted, format: Format) -> Result<Value, Error> {
+    let mut item = json!({"b64_json": base64(&png::encode_as(&painted.image, format)?)});
     if let Some(info) = &painted.render {
         item["seed"] = json!(info.seed);
         item["render"] = json!(info);
@@ -474,6 +521,19 @@ pub fn picture(painted: &Painted) -> Result<Value, Error> {
         item["brief"] = json!(brief);
     }
     Ok(item)
+}
+
+/// The images body: `data` and its format, size and background.
+pub fn reply(created: u64, data: Vec<Value>, painted: &[Painted], format: Format) -> Value {
+    let size = (painted.first()).map(|p| format!("{}x{}", p.image.width, p.image.height));
+    let clear = |p: &Painted| p.image.rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 255);
+    let background = match painted.iter().any(clear) {
+        true => "transparent",
+        false => "opaque",
+    };
+    let format = format.name();
+    json!({"created": created, "data": data, "output_format": format, "size": size,
+        "background": background})
 }
 
 fn parse_multipart_edit(
@@ -488,6 +548,7 @@ fn parse_multipart_edit(
     let mut prompt: Option<String> = None;
     let mut n = 1usize;
     let mut seed_given = None;
+    let mut output = [None, None];
     let mut size_str: Option<String> = None;
     let mut references = Vec::new();
     let mut mask = None;
@@ -567,6 +628,11 @@ fn parse_multipart_edit(
                 );
             }
             "prompt" => prompt = Some(raw()?.to_string()),
+            "output_format" => output[0] = Some(Value::from(text()?)),
+            // Text that is not a number fails as `false` does.
+            "output_compression" => {
+                output[1] = Some(serde_json::from_str(text()?).unwrap_or(Value::Bool(false)));
+            }
             "size" => size_str = Some(text()?.to_string()),
             "n" => {
                 n = text()?.parse().map_err(|_| bad("invalid `n`", "n"))?;
@@ -615,6 +681,7 @@ fn parse_multipart_edit(
         seed: seed_given
             .map_or_else(|| seed(None), Ok)
             .map_err(|e| bad(e, "seed"))?,
+        format: file_format(output[0].as_ref(), output[1].as_ref()).map_err(|(e, k)| bad(e, k))?,
         size,
         references,
         mask,
@@ -738,6 +805,8 @@ struct JsonEdit {
     size: Option<String>,
     seed: Option<Value>,
     response_format: Option<String>,
+    output_format: Option<Value>,
+    output_compression: Option<Value>,
     #[serde(flatten)]
     knobs: Knobs,
     model: Option<String>,
@@ -760,6 +829,8 @@ pub(crate) fn parse_json_edit(
         prompt,
         n,
         seed: seed(r.seed.as_ref()).map_err(|e| bad(e, "seed"))?,
+        format: file_format(r.output_format.as_ref(), r.output_compression.as_ref())
+            .map_err(|(e, key)| bad(e, key))?,
         size: parse_size(r.size.as_deref(), sizes, allow_rect, true)?,
         references,
         batch: batch.collect(),

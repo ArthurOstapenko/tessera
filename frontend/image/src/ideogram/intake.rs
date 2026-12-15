@@ -1,5 +1,6 @@
 //! Request images, decoded and screened before the queue.
 
+use crate::http::Wrong;
 use crate::ideogram::magic::{MagicImages, mode::MagicMode};
 use crate::ideogram::request::{Plan, in_prompt, named, prompts};
 use crate::ideogram::safety::{HiveKeys, screen_image, screen_text};
@@ -9,6 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tessera_engine::codec::{RgbImage, decode_image, resize_bicubic, resize_lanczos};
 use tessera_tasks::Error;
 use tessera_tasks::api::{Image, ImageRequest, InvalidRequest, MaskMode};
+use tessera_tasks::png::Format;
 
 type Resize = fn(&[u8], usize, usize, usize, usize) -> Vec<u8>;
 
@@ -148,6 +150,17 @@ impl Job {
                         "opaque background conflicts with protected source transparency".into(),
                     )
                     .into());
+                }
+                if let (Format::Jpeg(_), Some(alpha), Some(mask)) =
+                    (req.format, &piece.alpha, &finish.mask)
+                    && alpha
+                        .iter()
+                        .zip(&mask.luma)
+                        .any(|(&a, &m)| blend(255, a, m) < 255)
+                {
+                    let why =
+                        "a JPEG cannot keep the source's transparent pixels: ask for png or webp";
+                    return Err(Wrong("output_format", why.into()).into());
                 }
                 if plan.use_magic && piece.skip.is_none() {
                     piece.magic.push(bytes, &im, hosted)?;

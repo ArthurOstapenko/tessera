@@ -15,7 +15,8 @@ intel = ["tessera-engine/intel"]
 guided = ["dep:tessera-grammar", "tessera-grammar/llguidance"]
 
 [dependencies]
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+png = "0.18"
 symphonia = { version = "0.5", default-features = false, features = ["pcm", "wav", "flac", "mp3", "ogg", "vorbis", "isomp4", "aac"] }
 tessera-bundle = { workspace = true }
 tessera-overlay = { workspace = true }

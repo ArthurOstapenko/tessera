@@ -646,12 +646,11 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
         let rows = super::pipeline::room::Rows::of(&plan, &texts, 0, euler);
         memory.device = device.admit(&rows)?;
     }
-    // RGBA, then three copies of the base64 PNG.
-    let pictures = pixels
-        .saturating_mul(n as u64)
-        .saturating_mul(all.len() as u64);
-    memory.rgba = pictures.saturating_mul(4);
-    memory.wire = pictures.saturating_mul(if plan.strict_mask { 16 } else { 12 });
+    // RGBA, then three copies of the base64 file.
+    let count = (n as u64).saturating_mul(all.len() as u64);
+    memory.rgba = pixels.saturating_mul(count).saturating_mul(4);
+    let files = req.format.most(out, plan.strict_mask).saturating_mul(count);
+    memory.wire = files.div_ceil(3).saturating_mul(4 * 3);
     plan.bytes = memory;
     Ok(plan)
 }
