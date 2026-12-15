@@ -46,6 +46,8 @@ pub struct RenderInfo {
     /// Absent when the request did not use Magic Prompt.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub magic_prompt: Option<MagicStatus>,
+    /// The Euler steps ran on the device, under `--device-euler`.
+    pub device_euler: bool,
 }
 
 /// Rectangular image generation or edit request.

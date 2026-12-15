@@ -249,6 +249,7 @@ impl Ideogram46 {
                 first: k * n,
                 out: plan.out(),
             });
+            let euler = self.euler(&d);
             let stride = d.grid.0 * d.grid.1 * IN_CHANNELS as usize * n;
             let input = initial.map(|all| &all[k * stride..(k + 1) * stride]);
             if let Some(out) = latent_output.as_deref_mut() {
@@ -290,6 +291,7 @@ impl Ideogram46 {
                     text_tokens: ids[k].len(),
                     snapback: plan.restores[k],
                     magic_prompt: exp.status(),
+                    device_euler: euler,
                 }),
                 caption: exp.expansion().map(|e| e.caption.clone()),
                 brief: exp.expansion().and_then(|e| e.brief.clone()),
@@ -489,6 +491,11 @@ impl Ideogram46 {
 }
 
 impl Ideogram46 {
+    /// Whether `d` integrates on the device.
+    fn euler(&self, d: &Denoise) -> bool {
+        self.opts.device_euler && self.hook.is_none() && d.uncond.is_none() && d.steps > 1
+    }
+
     /// Denoises sample `sample_i` of one prompt from its seeded noise.
     pub(super) fn denoise(
         &mut self,
@@ -510,8 +517,7 @@ impl Ideogram46 {
         let mut z = Tensor::f32(vec![img_rows, IN_CHANNELS as usize], values);
         let mut moved: Option<f32> = None;
         let mut mods = None;
-        let on_device =
-            self.opts.device_euler && self.hook.is_none() && d.uncond.is_none() && steps > 1;
+        let on_device = self.euler(d);
         let round = crate::ideogram::Rounding::of(&self.opts.shape).bf16_velocity() == 1;
         if on_device && self.integration.is_none() {
             self.integration = Some(super::warm::integrators(

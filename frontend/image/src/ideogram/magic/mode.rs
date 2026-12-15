@@ -106,14 +106,18 @@ impl MagicMode {
         let mode = given("--magic-prompt").map(str::to_ascii_lowercase);
         let url = given("--magic-prompt-url");
         let preset = mode.as_deref().and_then(Preset::named);
-        if given("--magic-prompt-model").is_some() && url.is_none() {
-            return Err("--magic-prompt-model needs --magic-prompt-url".into());
+        for flag in ["--magic-prompt-model", "--magic-prompt-url-key"] {
+            if given(flag).is_some() && url.is_none() {
+                return Err(format!("{flag} needs --magic-prompt-url"));
+            }
+        }
+        for flag in ["--no-strip-bboxes", "--magic-prompt-key"] {
+            if given(flag).is_some() && preset.is_none() {
+                let hosted = names.join(" or ");
+                return Err(format!("{flag} needs --magic-prompt {hosted}"));
+            }
         }
         let keep_bboxes = given("--no-strip-bboxes").is_some();
-        if keep_bboxes && preset.is_none() {
-            let hosted = names.join(" or ");
-            return Err(format!("--no-strip-bboxes needs --magic-prompt {hosted}"));
-        }
         if let Some(preset) = preset {
             if url.is_some() {
                 return Err(format!(

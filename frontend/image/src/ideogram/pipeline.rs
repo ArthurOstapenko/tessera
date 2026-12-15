@@ -173,6 +173,13 @@ impl IdeogramOptions {
         if self.magic_lookahead > 0 && (self.magic_slots != 1 || self.magic_prefix_cache) {
             return Err("Magic Prompt lookup needs one slot and a private KV cache".into());
         }
+        let remote = !self.magic_mode.local() && self.magic_mode != MagicMode::Off;
+        if self.magic_lookahead > 0 && remote {
+            return Err("--magic-prompt-lookahead needs the local Magic Prompt".into());
+        }
+        if self.fp8_attention && self.fp8_attention_steps.is_some() {
+            return Err("--fp8-attention-steps conflicts with --fp8-attention".into());
+        }
         if self.device_euler && super::Rounding::of(&self.shape).bf16_velocity() == 1 {
             return Err(
                 "--device-euler keeps the velocity in f32: unset ideogram:bf16_velocity".into(),
@@ -749,6 +756,7 @@ pub fn spawn(
         }
         pipe.size_device(&progress)?;
         pipe.check_adapters(&progress)?;
+        pipe.note_euler(&progress);
         pipe.publish();
         progress.note("ideogram-4.6 loaded");
         Ok(pipe)

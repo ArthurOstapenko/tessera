@@ -176,6 +176,18 @@ impl Ideogram46 {
         Ok(Model::open(graph, &recipe, &self.settings)?)
     }
 
+    /// Logs which requests `--device-euler` integrates on the device.
+    pub(super) fn note_euler(&self, progress: &Progress) {
+        let note = match (self.opts.device_euler, &self.opts.script) {
+            (false, _) => return,
+            (true, Some(_)) => "--device-euler is off: --script steps on the host",
+            (true, None) => {
+                "--device-euler runs guidance 0 or 1 with 2 or more steps; others step on the host"
+            }
+        };
+        progress.note(note);
+    }
+
     /// Plans and decodes the largest size, then runs the default.
     pub(super) fn warm(&mut self) -> Result<(), Error> {
         // Offload drops models per request. Hooks would see the step.

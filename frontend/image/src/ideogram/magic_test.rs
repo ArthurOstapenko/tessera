@@ -84,7 +84,7 @@ fn reference_jpeg_layout() {
     assert_eq!((back.width, back.height), (70, 10));
 }
 
-fn remote() -> MagicMode {
+pub(super) fn remote() -> MagicMode {
     MagicMode::Remote {
         url: "http://h/v1".into(),
         model: "magic-prompt-llm".into(),
@@ -108,8 +108,10 @@ fn magic_flag_keys() {
         strip_bboxes: false,
     };
     let url = ("--magic-prompt-url", "http://h/v1");
-    assert_eq!(pick(&[mode, keep]), Ok(hosted));
+    assert_eq!(pick(&[mode, keep, ("--magic-prompt-key", "k")]), Ok(hosted));
     assert_eq!(pick(&[url]), Ok(remote()));
+    assert!(pick(&[("--magic-prompt-key", "k")]).is_err());
+    assert!(pick(&[("--magic-prompt-url-key", "k")]).is_err());
     assert!(pick(&[mode, url]).is_err());
     assert!(pick(&[keep]).is_err());
     assert!(pick(&[("--magic-prompt", "gpt-v1")]).is_err());

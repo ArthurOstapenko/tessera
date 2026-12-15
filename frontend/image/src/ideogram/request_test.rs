@@ -1,4 +1,5 @@
 use super::intake::{Finish, Job, Piece};
+use super::magic_test;
 use super::pipeline::IdeogramOptions;
 use super::pipeline::MagicMode::Off;
 use super::request::{Rules, caption_ids, check, model_plan};
@@ -222,11 +223,17 @@ fn sampler_boundaries() {
 /// Bad flags stop every Magic Prompt mode, Auto too.
 #[test]
 fn options_checked() {
-    let cases: [(&str, Setting); 4] = [
+    let cases: [(&str, Setting); 6] = [
         ("--guidance must be 0 to 20", |o| o.guidance = 1e30),
         ("prompt-dtype `int4`", |o| o.magic_dtype = "int4".into()),
         ("head-dtype `x`", |o| o.magic_head_dtype = "x".into()),
         ("--magic-prompt-slots", |o| o.magic_slots = 0),
+        ("with --fp8-attention", |o| {
+            (o.fp8_attention, o.fp8_attention_steps) = (true, Some(3))
+        }),
+        ("lookahead needs", |o| {
+            (o.magic_lookahead, o.magic_mode) = (2, magic_test::remote())
+        }),
     ];
     for (want, change) in cases {
         let mut opts = IdeogramOptions::default();
