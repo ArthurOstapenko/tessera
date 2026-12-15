@@ -207,40 +207,38 @@ fn parse_bool_field(s: &str, name: &str) -> Result<bool, Response> {
     }
 }
 
-/// An ignored OpenAI field: `Ok(false)` if unknown, `Err` if unhonoured.
-fn openai_field(key: &str, value: &Value) -> Result<bool, String> {
+/// The policy for image fields the routes do not read.
+enum Unread {
+    /// The value changes nothing, as `stream: false`.
+    Neutral,
+    /// Accepted, also when strict: the picture stays the same.
+    Harmless,
+    /// Refused when strict: the picture could differ.
+    Unhonoured,
+    Refused(String),
+    /// Not an OpenAI image field.
+    Unknown,
+}
+
+fn unread(key: &str, value: &Value) -> Unread {
     let is = |neutral: &[Value]| value.is_null() || neutral.contains(value);
-    let (honoured, needs) = match key {
-        "user" | "safety_identifier" | "moderation" | "quality" | "style" => (true, ""),
-        "input_fidelity" => (true, ""),
+    let (neutral, needs) = match key {
+        "user" | "safety_identifier" | "moderation" if !value.is_null() => return Unread::Harmless,
+        "quality" => (is(&[json!("auto")]), ""),
+        "style" | "input_fidelity" | "user" | "safety_identifier" | "moderation" => (is(&[]), ""),
         "stream" => (is(&[json!(false)]), "false: answers are one JSON body"),
         "partial_images" => (is(&[json!(0)]), "0: answers are one JSON body"),
         "background" => (is(&[json!("auto"), json!("opaque")]), "auto or opaque"),
-        _ => return Ok(false),
+        _ => return Unread::Unknown,
     };
-    match honoured {
-        true => Ok(true),
-        false => Err(format!("`{key}` must be {needs}, not {value}")),
+    match (neutral, needs) {
+        (true, _) => Unread::Neutral,
+        (false, "") => Unread::Unhonoured,
+        (false, needs) => Unread::Refused(format!("`{key}` must be {needs}, not {value}")),
     }
 }
 
-/// Removes the fields `openai_field` ignores, refusing the others.
-fn take_ignored(body: &mut Map<String, Value>) -> Result<(), (String, String)> {
-    let mut ignored = Vec::new();
-    for (key, value) in body.iter() {
-        match openai_field(key, value) {
-            Ok(true) => ignored.push(key.clone()),
-            Ok(false) => {}
-            Err(message) => return Err((message, key.clone())),
-        }
-    }
-    for key in ignored {
-        body.remove(&key);
-    }
-    Ok(())
-}
-
-/// The body and its format, less ignored fields unless `strict`.
+/// The body and its format, less neutral and strict-harmless fields.
 pub fn drop_ignored(body: &[u8], strict: bool) -> Result<(Vec<u8>, Format), (String, String)> {
     let Ok(Value::Object(mut map)) = serde_json::from_slice(body) else {
         return Ok((body.to_vec(), Format::Png));
@@ -250,10 +248,17 @@ pub fn drop_ignored(body: &[u8], strict: bool) -> Result<(Vec<u8>, Format), (Str
         map.shift_remove("output_compression"),
     );
     let format = file_format(name.as_ref(), level.as_ref()).map_err(|(e, key)| (e, key.into()))?;
-    if !strict {
-        take_ignored(&mut map)?;
+    let mut kept = Map::new();
+    for (key, value) in map {
+        // The route logs or refuses what stays, in one place.
+        match unread(&key, &value) {
+            Unread::Refused(message) => return Err((message, key)),
+            Unread::Neutral => {}
+            Unread::Harmless if strict => {}
+            _ => drop(kept.insert(key, value)),
+        }
     }
-    Ok((Value::Object(map).to_string().into_bytes(), format))
+    Ok((Value::Object(kept).to_string().into_bytes(), format))
 }
 
 /// The picture format of `output_format` and `output_compression`.
@@ -288,7 +293,7 @@ type Edit = (ImageRequest, Option<String>, Map<String, Value>);
 /// Refuses another model's name and fields this server cannot honour.
 fn check_fields(
     model: Option<&str>,
-    mut extra: Map<String, Value>,
+    extra: Map<String, Value>,
     served: &Served,
 ) -> Result<(), Response> {
     if let Some(model) = model.filter(|m| *m != served.name) {
@@ -296,27 +301,24 @@ fn check_fields(
         let code = Some("model_not_found");
         return Err(openai_error(404, message, Some("model"), code));
     }
-    if served.strict {
-        for name in ["quality", "input_fidelity", "style"] {
-            if extra
-                .get(name)
-                .is_some_and(|v| !v.is_null() && !(name == "quality" && v == "auto"))
-            {
-                return Err(bad(format!("{name} is not available on this model"), name));
+    let mut dropped = Vec::new();
+    for (key, value) in &extra {
+        let strict = served.strict;
+        match unread(key, value) {
+            Unread::Neutral => {}
+            Unread::Refused(message) => return Err(bad(message, key)),
+            Unread::Unhonoured if strict => {
+                return Err(bad(format!("{key} is not available on this model"), key));
             }
+            Unread::Unknown if strict => return Err(bad(format!("`{key}` is not supported"), key)),
+            Unread::Harmless | Unread::Unhonoured | Unread::Unknown => dropped.push(key.as_str()),
         }
     }
-    take_ignored(&mut extra).map_err(|(message, key)| bad(message, &key))?;
-    let unknown: Vec<&str> = extra.keys().map(String::as_str).collect();
-    match (unknown.first(), served.strict) {
-        (None, _) => Ok(()),
-        (Some(first), true) => Err(bad(format!("`{first}` is not supported"), first)),
-        (Some(_), false) => {
-            let names = tessera_http::log_names(unknown);
-            eprintln!("tessera-serve: ignored fields: {names}");
-            Ok(())
-        }
+    if !dropped.is_empty() {
+        let names = tessera_http::log_names(dropped);
+        eprintln!("tessera-serve: ignored fields: {names}");
     }
+    Ok(())
 }
 
 /// The JSON `/v1/images/generations` body for rectangle painters.

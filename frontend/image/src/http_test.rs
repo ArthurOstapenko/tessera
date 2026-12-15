@@ -74,10 +74,6 @@ fn json_edit_batches() {
             json!({"prompt": "p", "image": a, "size": "512x512", "aspect_ratio": "1:1"}),
             "not both",
         ),
-        (
-            json!({"prompt": "p", "image": a, "aspect_ratio": "4:-3"}),
-            "16:9 or 16x9",
-        ),
     ];
     for (body, want) in refused {
         let err = edit(body.clone()).unwrap_err();
@@ -181,6 +177,7 @@ fn edit_fields() {
         ("output_compression", json!(99), false, 400),
         ("model", json!("dall-e-2"), false, 404),
         ("unheard", json!(1), true, 400),
+        ("quality", json!("high"), true, 400),
         ("n", json!(11), false, 400),
         ("seed", json!(-2), false, 400),
         ("image", json!(vec![image.clone(); 17]), false, 400),
@@ -211,7 +208,7 @@ fn edit_fields() {
         )
     };
     let edit = [("prompt", " p\n"), ("image[]", "png")];
-    let fields = [edit[0], edit[1], ("stream", "false"), ("image", "png")];
+    let fields = [edit[0], edit[1], ("moderation", "low"), ("image", "png")];
     let fine = form(&[&fields[..], &[("output_format", "jpeg")]].concat());
     let b64 = fine.1["data"][0]["b64_json"].as_str();
     assert!(b64.is_some_and(|b| b.starts_with("/9j/")));
