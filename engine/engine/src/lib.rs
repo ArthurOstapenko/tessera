@@ -115,9 +115,9 @@ pub use tessera_mem::{mxfp8_rs, mxfp8_tile};
 pub use tessera_models::mtp as mtp_model;
 pub use tessera_models::*;
 pub use tessera_run::{
-    CompactOptions, Grid, HostStats, Profile, Ranks, SampleRow, SavedKv, built, check, close_gpu,
-    compact_memory, configure, configure_heap, gpu, missing, pinning, pressure, select, sizer,
-    trim_heap, unbuilt, widen_carveout,
+    CompactOptions, Error as RunError, Grid, HostStats, Profile, Ranks, SampleRow, SavedKv, built,
+    check, close_gpu, compact_memory, configure, configure_heap, gpu, missing, pinning, pressure,
+    select, sizer, trim_heap, unbuilt, widen_carveout,
 };
 pub use tessera_trace::{Linear, Norm, Vector};
 pub use tessera_turns as turns;

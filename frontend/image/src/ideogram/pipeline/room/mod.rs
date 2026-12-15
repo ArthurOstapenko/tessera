@@ -6,8 +6,8 @@ use crate::ideogram::queue::{gib, never_fits};
 use crate::ideogram::schedule::{MIN_IMAGE_SIDE, PIXELS_PER_REF_TOKEN};
 use crate::ideogram::step::{COND_BUCKET, text_rows};
 use std::cmp::Reverse;
-use tessera_engine::DimName;
 use tessera_engine::ideogram46::{COND_ROWS, IMG_ROWS, euler_program};
+use tessera_engine::{DimName, RunError, is_alloc_oom};
 
 #[cfg(test)]
 mod room_test;
@@ -222,6 +222,15 @@ fn too_big(need: u64, usable: u64) -> Error {
     ))
 }
 
+/// Whether `e` is a device allocation the check let through.
+fn escaped(e: &Error) -> bool {
+    let budget = matches!(
+        e.downcast_ref::<tessera_engine::Error>(),
+        Some(tessera_engine::Error::Run(RunError::OverBudget { .. }))
+    );
+    budget || is_alloc_oom(e)
+}
+
 /// The 400 past `usable`, else a 429 to retry.
 fn refuse(short: u64, total: u64, usable: u64, ahead: Duration) -> Error {
     if total > usable {
@@ -348,6 +357,7 @@ impl Ideogram46 {
         let need = grow + old.max(vae(false));
         let (settings, reserve) = (&self.settings, self.vae_reserve);
         let free = sizer::free(settings).map_or(0, |f| f.saturating_sub(reserve));
+        self.planned = Some([need, free]);
         Ok([need.saturating_sub(free), after + old.max(vae(true))])
     }
 
@@ -465,5 +475,28 @@ impl Ideogram46 {
             fit.bytes = [bytes[0], bytes[1], bytes[0], bytes[1]];
         }
         Ok((stages, vae))
+    }
+
+    /// Maps a device allocation failure to a 429, loudly.
+    pub(super) fn spent(&mut self, e: Error) -> Error {
+        if self.rules.device.is_none() || !escaped(&e) {
+            return e;
+        }
+        let planned = match self.planned.take() {
+            Some([need, free]) => format!("planned to grow {} with {} free", gib(need), gib(free)),
+            None => "before its device check".into(),
+        };
+        let note = format!("WARNING: an image job ran out of device memory, {planned}: {e}");
+        Progress::default().note(&note);
+        self.vae.clear();
+        self.variants.trim(0);
+        (self.text_cache, self.encoded_refs) = Default::default();
+        if let Err(kept) = self.drop_stages() {
+            Progress::default().note(&format!("WARNING: stage scratch stays: {kept}"));
+        }
+        let msg = "insufficient device memory for this image";
+        Refused::new(429, "rate_limit_exceeded", msg)
+            .after(self.queue.ahead())
+            .into()
     }
 }

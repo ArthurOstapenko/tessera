@@ -230,6 +230,8 @@ pub struct Ideogram46 {
     pub hook: Option<Box<dyn Hook>>,
     /// The running job's client: the job stops once it leaves.
     client: Option<Peer>,
+    /// The device check's growth and free bytes.
+    planned: Option<[u64; 2]>,
 }
 
 impl Ideogram46 {
@@ -442,6 +444,7 @@ impl Ideogram46 {
             probes: None,
             hook,
             client: None,
+            planned: None,
         };
         let o = &pipe.opts;
         let late = o.fp8_attention_steps;
@@ -599,10 +602,10 @@ impl Ideogram46 {
             let stopping = "the server is stopping: retry on another one";
             return Err(Refused::new(503, "server_shutting_down", stopping).into());
         }
-        self.client = client;
+        (self.client, self.planned) = (client, None);
         let painted = self.run_job(&mut job, None, None, Some(ticket));
         self.client = None;
-        painted
+        painted.map_err(|e| self.spent(e))
     }
 
     /// Fails once the client left: nobody reads the answer.

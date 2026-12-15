@@ -1,11 +1,11 @@
-use super::{Device, Fit, Free, Rows, corners, fit_stage, settle};
+use super::{Device, Fit, Free, Rows, corners, escaped, fit_stage, settle};
 use crate::http::failure;
 use crate::ideogram::pipeline::warm::shaped;
 use crate::ideogram::vae::{Half, Lru};
 use crate::ideogram::vae_test::Sized;
 use std::time::Duration;
 use tessera_engine::ideogram46::{COND_ROWS, Config, IMG_ROWS, step_program};
-use tessera_engine::{Model, Recipe, Settings, sizer};
+use tessera_engine::{Model, Recipe, RunError, Settings, sizer};
 use tessera_tasks::Error;
 
 /// Rows past the usable bytes get the admission 400.
@@ -89,6 +89,10 @@ fn sheds_then_refuses() {
     (card.want, card.other) = ([70, 30], 0);
     let never = settle(&mut card, room, steps, limits).unwrap_err();
     assert_eq!(failure(&never).status, 400);
+    let (planned, budget) = (2, 1);
+    let over = tessera_engine::Error::Run(RunError::OverBudget { planned, budget });
+    let oom = "cuMemAlloc failed: CUDA_ERROR_OUT_OF_MEMORY (2)";
+    assert!(escaped(&over.into()) && escaped(&oom.into()) && !escaped(&"bad knob".into()));
 }
 
 /// Corner fits never under-estimate a stage's plans.
