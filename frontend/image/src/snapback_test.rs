@@ -102,6 +102,7 @@ fn golden_case(case: u8) -> (RgbImage, RgbImage, Option<RgbImage>, Option<GrayMa
         width: 61,
         height: 47,
         luma,
+        alpha: false,
     };
     (
         image(w, h, refp),
@@ -167,4 +168,30 @@ fn fitted_edits_detail() {
     assert!(kept(&res) == 1.0 && edit[0] > 200 && edit[1] < 60);
     let full = diff_snapback(&out, &page, None, None, params);
     assert!(kept(&full) < 0.5, "{}", kept(&full));
+}
+
+/// Clear masks keep outside pixels. Small parts reach full weight.
+#[test]
+fn mask_keeps_outside() {
+    let (w, h) = (96, 64);
+    let part = |i: usize| matches!((i % w, i / w), (20..76, 8..56) | (84..90, 30..36));
+    let base = |i: usize| [i % w * 2 + 40, i / w * 3 + 30, 200 - i % w].map(|v| v as i32);
+    let reference = image(w, h, (0..w * h).flat_map(base).collect());
+    let edited = |i| [[60, 220, 90], base(i).map(|v| v + 9)][usize::from(!part(i))];
+    let output = image(w, h, (0..w * h).flat_map(edited).collect());
+    let (luma, alpha) = ((0..w * h).map(|i| 255 * u8::from(part(i))).collect(), true);
+    let (width, height) = (w, h);
+    let mask = GrayMask {
+        width,
+        height,
+        luma,
+        alpha,
+    };
+    let params = SnapbackParams::default();
+    let res = diff_snapback(&output, &reference, Some(&mask), None, params);
+    let (got, want) = (&res.pixels, &reference.pixels);
+    let gap = |i: usize| (0..3).fold(0, |m, c| m.max(got[i * 3 + c].abs_diff(want[i * 3 + c])));
+    assert!((0..w * h).all(|i| part(i) || gap(i) == 0));
+    // Near the reference at the edge, the edit further in.
+    assert!(gap(30 * w + 20) <= 3 && gap(32 * w + 48) >= 60 && gap(33 * w + 87) >= 60);
 }

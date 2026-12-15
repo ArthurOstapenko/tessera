@@ -305,6 +305,7 @@ impl Ideogram46 {
                     snapback: plan.restores[k],
                     magic_prompt: exp.status(),
                     device_euler: euler,
+                    mask: job.finish.mask_use(),
                 }),
                 caption: exp.expansion().map(|e| e.caption.clone()),
                 brief: exp.expansion().and_then(|e| e.brief.clone()),

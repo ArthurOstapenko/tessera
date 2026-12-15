@@ -9,7 +9,7 @@ use crate::snapback::{GrayMask, SnapbackParams, diff_snapback, small_snapback};
 use std::sync::{Arc, Mutex, PoisonError};
 use tessera_engine::codec::{RgbImage, decode_image, resize_bicubic, resize_lanczos};
 use tessera_tasks::Error;
-use tessera_tasks::api::{Image, ImageRequest, InvalidRequest, MaskMode};
+use tessera_tasks::api::{Image, ImageRequest, InvalidRequest, MaskMode, MaskUse};
 use tessera_tasks::png::Format;
 
 type Resize = fn(&[u8], usize, usize, usize, usize) -> Vec<u8>;
@@ -223,6 +223,13 @@ impl Finish {
             .filter(|_| restore)
             .map(|b| decode_gray_mask(b, req.mask_mode))
             .transpose()?;
+        if mask
+            .as_ref()
+            .is_some_and(|m| m.alpha && !strict && m.luma.iter().all(|&v| v == 0))
+        {
+            let why = "the mask marks no pixel to edit: alpha 0 marks the edit area";
+            return Err(InvalidRequest(why.into()).into());
+        }
         let mut change_probe = None;
         let change_ref = match req.change_reference.as_deref().filter(|_| restore) {
             None => None,
@@ -250,6 +257,15 @@ impl Finish {
             hive: hive.clone(),
             peer: tessera_http::Peer::current(),
             prompts: req.batch.len() + 1,
+        })
+    }
+
+    /// How the mask shapes the pictures, if there is one.
+    pub(crate) fn mask_use(&self) -> Option<MaskUse> {
+        Some(match self.mask.as_ref()? {
+            _ if self.strict => MaskUse::Composite,
+            m if m.alpha => MaskUse::KeepOutside,
+            _ => MaskUse::ChangeMap,
         })
     }
 

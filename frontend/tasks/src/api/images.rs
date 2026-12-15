@@ -53,6 +53,21 @@ pub struct RenderInfo {
     pub magic_prompt: Option<MagicStatus>,
     /// The Euler steps ran on the device, under `--device-euler`.
     pub device_euler: bool,
+    /// Absent when the request had no mask.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mask: Option<MaskUse>,
+}
+
+/// How an edit mask shaped the picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskUse {
+    /// Transparent pixels change. Each other pixel is the reference pixel.
+    KeepOutside,
+    /// Bright pixels join the changes that snapback keeps.
+    ChangeMap,
+    /// Alpha composites the picture over the reference.
+    Composite,
 }
 
 /// Rectangular image generation or edit request.

@@ -87,6 +87,8 @@ pub(crate) struct GrayMask {
     pub width: usize,
     pub height: usize,
     pub luma: Vec<u8>,
+    /// Read from transparency: only marked pixels may change.
+    pub alpha: bool,
 }
 
 fn worker_count(pixels: usize, units: usize) -> usize {
@@ -776,11 +778,13 @@ fn restore(
     params: SnapbackParams,
 ) -> RgbImage {
     let (w, h) = (output.width, output.height);
-    let n = w * h;
     if let Some(m) = mask
         && m.width > 0
         && m.height > 0
     {
+        if m.alpha {
+            return keep_outside(output, ref_rgb, core, nearest_mask(m, w, h), params);
+        }
         for (c, mb) in core.iter_mut().zip(nearest_mask(m, w, h)) {
             *c |= mb;
         }
@@ -794,30 +798,108 @@ fn restore(
     }
 
     let dist = (params.feather > 0.0 || params.shade_match).then(|| chamfer_distance(&core, w, h));
-    let delta = params
-        .shade_match
-        .then(|| {
-            let radius = f64::from(params.feather).round_ties_even().max(1.0) as usize;
-            let d = dist.as_deref().expect("computed dist");
-            let ring = shade_ring(&core, d, w, h, radius);
-            (ring.len() > 50).then(|| shade_delta(&output.pixels, &ref_rgb, &ring))
-        })
-        .flatten();
-
-    let mut pixels = vec![0u8; n * 3];
+    let delta = match &dist {
+        Some(d) if params.shade_match => shade(output, &ref_rgb, &core, d, params),
+        _ => None,
+    };
     let feather = params.feather;
+    blend(output, ref_rgb, delta, |i| match &dist {
+        Some(d) if feather > 0.0 => {
+            let a = (1.0 - d[i] / feather).clamp(0.0, 1.0);
+            a * a * (3.0 - 2.0 * a)
+        }
+        _ => f32::from(u8::from(core[i])),
+    })
+}
+
+/// `output` inside the mask, exact `ref_rgb` outside, feathered inside.
+fn keep_outside(
+    output: &RgbImage,
+    ref_rgb: Vec<u8>,
+    mut core: Vec<bool>,
+    mut inside: Vec<bool>,
+    params: SnapbackParams,
+) -> RgbImage {
+    let (w, h) = (output.width, output.height);
+    // The shade ring avoids both the mask and the changes.
+    for (c, &m) in core.iter_mut().zip(&inside) {
+        *c |= m;
+    }
+    let near = params.shade_match.then(|| chamfer_distance(&core, w, h));
+    let delta = near.and_then(|d| shade(output, &ref_rgb, &core, &d, params));
+    drop(core);
+    let outside: Vec<bool> = inside.iter().map(|&m| !m).collect();
+    let mut weight = chamfer_distance(&outside, w, h);
+    drop(outside);
+    band(&mut weight, &mut inside, w, params.feather);
+    blend(output, ref_rgb, delta, |i| weight[i])
+}
+
+/// Distances to outside pixels as weights, per part of `inside`.
+fn band(dist: &mut [f32], inside: &mut [bool], w: usize, feather: f32) {
+    let mut part = Vec::new();
+    for start in 0..dist.len() {
+        if !inside[start] {
+            continue;
+        }
+        inside[start] = false;
+        part.clear();
+        part.push(start);
+        let mut deepest = 0.0f32;
+        let mut next = 0;
+        while let Some(&i) = part.get(next) {
+            next += 1;
+            deepest = deepest.max(dist[i]);
+            let x = i % w;
+            let left = (x > 0).then(|| i - 1);
+            let right = (x + 1 < w).then_some(i + 1);
+            let up = i.checked_sub(w);
+            let down = Some(i + w).filter(|&j| j < dist.len());
+            for j in [left, right, up, down].into_iter().flatten() {
+                if inside[j] {
+                    inside[j] = false;
+                    part.push(j);
+                }
+            }
+        }
+        // A small part still reaches full weight.
+        let width = feather.min(deepest / 2.0);
+        for &i in &part {
+            let t = (dist[i] / width).min(1.0);
+            dist[i] = t * t * (3.0 - 2.0 * t);
+        }
+    }
+}
+
+/// Mean Lab shift on a ring of over 50 pixels.
+fn shade(
+    output: &RgbImage,
+    ref_rgb: &[u8],
+    core: &[bool],
+    dist: &[f32],
+    params: SnapbackParams,
+) -> Option<[f32; 3]> {
+    let (w, h) = (output.width, output.height);
+    let radius = f64::from(params.feather).round_ties_even().max(1.0) as usize;
+    let ring = shade_ring(core, dist, w, h, radius);
+    (ring.len() > 50).then(|| shade_delta(&output.pixels, ref_rgb, &ring))
+}
+
+/// `output`, shaded by `delta`, over `ref_rgb` at each pixel's weight.
+fn blend(
+    output: &RgbImage,
+    ref_rgb: Vec<u8>,
+    delta: Option<[f32; 3]>,
+    weight: impl Fn(usize) -> f32 + Sync,
+) -> RgbImage {
+    let (w, h) = (output.width, output.height);
+    let mut pixels = vec![0u8; w * h * 3];
     let tail_x = w - w % LAB_BLOCK;
     par_rows(&mut pixels, w * 3, |y0, chunk| {
         for (k, px) in chunk.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             let i = y0 * w + k;
             let p = i * 3;
-            let a = match &dist {
-                Some(d) if feather > 0.0 => {
-                    let a = (1.0 - d[i] / feather).clamp(0.0, 1.0);
-                    a * a * (3.0 - 2.0 * a)
-                }
-                _ => f32::from(u8::from(core[i])),
-            };
+            let a = weight(i);
             if a <= 0.0 {
                 px.copy_from_slice(&ref_rgb[p..p + 3]);
                 continue;

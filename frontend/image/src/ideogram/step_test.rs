@@ -2,9 +2,9 @@ use super::step::{decode_gray_mask, text_rows};
 use image::{ImageFormat, Rgba, RgbaImage};
 use tessera_tasks::api::MaskMode;
 
-/// Encodes a 4x1 RGBA mask as PNG.
-fn mask_png(pixels: [[u8; 4]; 4]) -> Vec<u8> {
-    let img = RgbaImage::from_fn(4, 1, |x, _| Rgba(pixels[x as usize]));
+/// Encodes `w` by `h` RGBA as PNG, repeating four columns.
+fn png(w: u32, h: u32, pixels: [[u8; 4]; 4]) -> Vec<u8> {
+    let img = RgbaImage::from_fn(w, h, |x, _| Rgba(pixels[x as usize % 4]));
     let mut out = std::io::Cursor::new(Vec::new());
     img.write_to(&mut out, ImageFormat::Png).unwrap();
     out.into_inner()
@@ -14,17 +14,13 @@ fn mask_png(pixels: [[u8; 4]; 4]) -> Vec<u8> {
 #[test]
 fn mask_reads_alpha() {
     let (stroke, clear, white_clear) = ([255; 4], [0; 4], [255, 255, 255, 0]);
-    let holes = decode_gray_mask(
-        &mask_png([stroke, clear, white_clear, [9, 9, 9, 7]]),
-        MaskMode::Auto,
-    )
-    .unwrap();
+    let holes = png(4, 1, [stroke, clear, white_clear, [9, 9, 9, 7]]);
+    let holes = decode_gray_mask(&holes, MaskMode::Auto).unwrap();
     assert_eq!(holes.luma, [0, 255, 255, 0]);
-    let opaque = decode_gray_mask(
-        &mask_png([stroke, [0, 0, 0, 255], stroke, [0, 0, 255, 255]]),
-        MaskMode::Auto,
-    );
-    assert_eq!(opaque.unwrap().luma, [255, 0, 255, 29]);
+    let opaque = png(4, 1, [stroke, [0, 0, 0, 255], stroke, [0, 0, 255, 255]]);
+    let opaque = decode_gray_mask(&opaque, MaskMode::Auto).unwrap();
+    assert_eq!(opaque.luma, [255, 0, 255, 29]);
+    assert!(holes.alpha && !opaque.alpha);
 }
 
 /// Phone photos turn upright: EXIF orientation 6 swaps the sides.
@@ -53,43 +49,37 @@ fn text_rows_step() {
 
 #[test]
 fn strict_alpha() {
-    use super::intake::Job;
-    use tessera_engine::codec::RgbImage;
+    use super::intake::{Finish, Job};
+    use super::request::check;
     use tessera_tasks::api::ImageRequest;
-    let png = |alpha: [u8; 4]| {
-        let image = RgbaImage::from_fn(256, 256, |x, _| {
-            Rgba([255, 255, 255, alpha[x as usize % 4]])
-        });
-        let mut out = std::io::Cursor::new(Vec::new());
-        image.write_to(&mut out, ImageFormat::Png).unwrap();
-        out.into_inner()
-    };
+    let rgba = |alpha: [u8; 4]| png(256, 256, alpha.map(|a| [255, 255, 255, a]));
     let req = ImageRequest {
-        references: vec![png([0, 24, 0, 131])],
-        mask: Some(png([255, 0, 128, 255])),
+        references: vec![rgba([0, 24, 0, 131])],
+        mask: Some(rgba([255, 0, 128, 255])),
         mask_mode: MaskMode::Strict,
         ..Default::default()
     };
     let rules = super::request_test::rules();
-    let plan = super::request::check(&req, &rules).unwrap();
+    let plan = check(&req, &rules).unwrap();
     let job = Job::prepare(&req, plan, &rules.opts.hive, &rules.opts.magic_mode).unwrap();
     let opaque = ImageRequest {
         opaque: true,
         ..req.clone()
     };
-    let p = super::request::check(&opaque, &rules).unwrap();
+    let p = check(&opaque, &rules).unwrap();
     assert!(Job::prepare(&opaque, p, &rules.opts.hive, &rules.opts.magic_mode).is_err());
-    let edited = RgbImage {
-        width: 256,
-        height: 256,
-        pixels: vec![0; 256 * 256 * 3],
-    };
+    // A clear mask must mark a pixel.
+    let mut bad = req.clone();
+    (bad.mask, bad.mask_mode) = (Some(rgba([255, 9, 128, 255])), MaskMode::Auto);
+    assert!(Finish::new(&bad, &check(&bad, &rules).unwrap(), &rules.opts.hive).is_err());
+    let mut edited = tessera_engine::codec::synthetic_rgb(256, 256, 3);
+    edited.pixels.fill(0);
     let out = job.finish.finish(0, &job.pieces[0], edited).unwrap();
     let want = [
         255, 255, 255, 0, 0, 0, 0, 255, 128, 128, 128, 127, 255, 255, 255, 131,
     ];
     assert_eq!(out.rgba[..16], want);
-    let mask = mask_png([[255; 4], [0; 4], [0, 0, 0, 128], [0, 0, 0, 255]]);
+    let mask = png(4, 1, [[255; 4], [0; 4], [0, 0, 0, 128], [0, 0, 0, 255]]);
     let luma = decode_gray_mask(&mask, MaskMode::Luma).unwrap().luma;
     assert_eq!(luma, [255, 0, 0, 0]);
 }

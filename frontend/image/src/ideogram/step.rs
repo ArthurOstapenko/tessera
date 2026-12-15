@@ -400,6 +400,7 @@ pub(super) fn decode_gray_mask(
             width,
             height,
             luma,
+            alpha: true,
         });
     }
     // OpenAI edits: alpha 0 marks the area to edit.
@@ -416,6 +417,7 @@ pub(super) fn decode_gray_mask(
             width,
             height,
             luma,
+            alpha: true,
         });
     }
     // Pillow `convert("L")` for each layout, as `snapback.py` reads masks.
@@ -437,6 +439,7 @@ pub(super) fn decode_gray_mask(
         width,
         height,
         luma,
+        alpha: false,
     })
 }
 
