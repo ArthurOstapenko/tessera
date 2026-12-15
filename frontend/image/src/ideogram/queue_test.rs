@@ -56,8 +56,9 @@ fn caches_yield() {
     };
     (1..5).for_each(|w| open(&mut lru, w));
     let _second = queue.admit_with(job, || free(&lru)).unwrap();
-    for (worker, code) in [(55, 429), (61, 400)] {
-        job.bytes.worker = worker;
+    // Device growth waits: `Device::admit` refuses it past capacity.
+    for (worker, device, code) in [(55, 0, 429), (61, 0, 400), (5, 70, 429)] {
+        (job.bytes.worker, job.bytes.device) = (worker, device);
         let refused = queue.admit_with(job, || 10).err().unwrap();
         assert_eq!(refused.downcast_ref::<Refused>().unwrap().status, code);
     }

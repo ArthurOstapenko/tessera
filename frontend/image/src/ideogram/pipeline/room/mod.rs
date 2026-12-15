@@ -181,6 +181,8 @@ fn bucketed(stage: usize, [a, b]: [u64; 2]) -> [u64; 2] {
 pub(crate) struct Device {
     /// Usable bytes for stages, VAE models and their growth.
     usable: u64,
+    /// Device allocations take host memory.
+    unified: bool,
     stages: Vec<Fit>,
     /// Decoder, then encoder.
     vae: [Fit; 2],
@@ -219,13 +221,14 @@ impl Device {
         self.vae[half as usize].at([(h * w) as u64, 0], self.slack)
     }
 
-    /// Refuses `rows` above the usable device bytes.
-    pub(crate) fn admit(&self, rows: &Rows) -> Result<(), Error> {
+    /// Refuses `rows` past usable bytes. Else unified host growth.
+    pub(crate) fn admit(&self, rows: &Rows) -> Result<u64, Error> {
         let need = self.need(rows);
-        match need > self.usable {
-            true => Err(too_big(need, self.usable)),
-            false => Ok(()),
+        if need > self.usable {
+            return Err(too_big(need, self.usable));
         }
+        let held: u64 = self.stages.iter().map(|f| f.held[0]).sum();
+        Ok(if self.unified { need - held } else { 0 })
     }
 
     /// The largest request that fits, as one line.
@@ -401,11 +404,17 @@ impl Ideogram46 {
             let keys = rows.vae.iter().filter(|&&k| all || !self.vae.cached(k));
             keys.map(|&k| device.model(k)).max().unwrap_or(0)
         };
-        let need = grow + old.max(vae(false));
-        let (settings, reserve) = (&self.settings, self.vae_reserve);
-        let free = sizer::free(settings).map_or(0, |f| f.saturating_sub(reserve));
+        let (need, free) = (grow + old.max(vae(false)), self.free());
         self.planned = Some([need, free]);
         Ok([need.saturating_sub(free), after + old.max(vae(true))])
+    }
+
+    /// Bytes a job may still take, on device or host.
+    fn free(&self) -> u64 {
+        match sizer::free(&self.settings).filter(|_| !self.vae.shared()) {
+            Some(device) => device.saturating_sub(self.vae_reserve),
+            None => self.spare(),
+        }
     }
 
     /// Frees every stage's scratch. Plans rebind at their own size.
@@ -455,14 +464,14 @@ impl Ideogram46 {
 
     /// Measures stage bytes at load and notes the largest request.
     pub(super) fn size_device(&mut self, progress: &Progress) -> Result<(), Error> {
-        if self.offload || self.unified() || sizer::counting() {
+        if self.offload || sizer::counting() {
             return Ok(());
         }
         let (stages, vae) = self.stage_fits()?;
         let held: u64 = stages.iter().map(|f| f.held[0]).sum();
-        let free = sizer::free(&self.settings).ok_or("no free device memory reading")?;
         let device = Device {
-            usable: (free + self.vae.bytes() + held).saturating_sub(self.vae_reserve),
+            usable: self.free() + self.vae.bytes() + held,
+            unified: self.unified(),
             stages,
             vae,
             slack: 2 * sizer::SCRATCH_ROUNDING as u64,

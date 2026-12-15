@@ -610,10 +610,6 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
         plan.bytes = memory;
         return Ok(plan);
     }
-    if let Some(device) = &rules.device {
-        let euler = o.device_euler && o.script.is_none();
-        device.admit(&super::pipeline::room::Rows::of(&plan, &texts, 0, euler))?;
-    }
     let pixels = (out.0 * out.1) as u64;
     let generated = (w * h) as u64;
     for (restore, grids) in plan.restores.iter().zip(&plan.grids) {
@@ -645,6 +641,11 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
     memory.worker = memory
         .worker
         .saturating_add(rules.vae_host[usize::from(encode)]);
+    if let Some(device) = &rules.device {
+        let euler = o.device_euler && o.script.is_none();
+        let rows = super::pipeline::room::Rows::of(&plan, &texts, 0, euler);
+        memory.device = device.admit(&rows)?;
+    }
     // RGBA, then three copies of the base64 PNG.
     let pictures = pixels
         .saturating_mul(n as u64)

@@ -1,14 +1,17 @@
 use super::{Device, Fit, Free, Rows, corners, escaped, fit_stage, settle};
 use crate::http::failure;
 use crate::ideogram::pipeline::warm::shaped;
+use crate::ideogram::request::check;
+use crate::ideogram::request_test::{cat, rules};
 use crate::ideogram::vae::{Half, Lru};
 use crate::ideogram::vae_test::Sized;
+use std::sync::Arc;
 use std::time::Duration;
 use tessera_engine::ideogram46::{COND_ROWS, Config, IMG_ROWS, step_program};
 use tessera_engine::{Model, Recipe, RunError, Settings, sizer};
 use tessera_tasks::Error;
 
-/// Admission and the load line read the same fits.
+/// Admission, unified host growth and the load line agree.
 #[test]
 fn admits_by_device() {
     let (cells, mib) = (1 << 20, |n: u64| n << 20);
@@ -35,6 +38,11 @@ fn admits_by_device() {
     device.usable = mib(15 << 10);
     let line = device.line(2048);
     assert!(line.contains("not fit 2048x2048 images with 2048 text tokens, 1968x1968 fits"));
+    // Unified memory: a 1024x1024 decoder adds host bytes.
+    let mut rules = rules();
+    device.unified = true;
+    rules.device = Some(Arc::new(device));
+    assert_eq!(check(&cat(), &rules).unwrap().bytes.device, mib(64 * 64));
 }
 
 /// A 100-byte card: weights, two stages' scratch, VAE models.

@@ -33,6 +33,8 @@ pub(super) struct Memory {
     pub screen: u64,
     pub magic: u64,
     pub worker: u64,
+    /// Device growth on unified memory, refused past capacity elsewhere.
+    pub device: u64,
     pub rgba: u64,
     pub wire: u64,
 }
@@ -47,7 +49,8 @@ impl Memory {
             let reply = job.rgba.saturating_add(job.wire);
             let other = reply.max(job.magic).max(job.screen);
             let cpu = job.decode.saturating_sub(other);
-            let gpu = job.worker.saturating_add(job.rgba).saturating_sub(other);
+            let gpu = job.worker.saturating_add(job.device);
+            let gpu = gpu.saturating_add(job.rgba).saturating_sub(other);
             peak = peak
                 .max(decode.saturating_add(gpu))
                 .max(worker.saturating_add(cpu));
@@ -165,7 +168,9 @@ impl Queue {
         let cached = self.cached.load(Ordering::Relaxed);
         let available = free().saturating_add(cached).saturating_sub(self.reserve);
         // Live tickets give back at most what they took.
-        let alone = Memory::peak([memory].into_iter());
+        let mut host = memory;
+        host.device = 0;
+        let alone = Memory::peak([host].into_iter());
         let most = available.saturating_add(state.taken);
         if alone > most {
             let (need, most) = (gib(alone), gib(most));
