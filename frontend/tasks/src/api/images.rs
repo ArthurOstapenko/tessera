@@ -109,19 +109,22 @@ fn wrong_seed() -> String {
 
 /// One prompt, or a batch, in a JSON image request.
 #[derive(Clone, Debug, serde::Deserialize)]
-#[serde(untagged)]
-pub enum Prompts {
-    One(String),
-    Many(Vec<String>),
-}
+#[serde(transparent)]
+pub struct Prompts(Value);
 
 impl Prompts {
     /// The prompts in order. A batch must not be empty.
     pub fn list(self) -> Result<Vec<String>, String> {
-        match self {
-            Self::One(p) => Ok(vec![p]),
-            Self::Many(all) if all.is_empty() => Err("`prompt` list is empty".into()),
-            Self::Many(all) => Ok(all),
+        let one = |prompt: Value| match prompt {
+            Value::String(text) => Ok(text),
+            // As the reference writes captions: compact, in key order.
+            caption @ Value::Object(_) => Ok(caption.to_string()),
+            _ => Err("`prompt` takes text or a JSON caption object, or a list of those"),
+        };
+        match self.0 {
+            Value::Array(all) if all.is_empty() => Err("`prompt` list is empty".into()),
+            Value::Array(all) => all.into_iter().map(|p| Ok(one(p)?)).collect(),
+            prompt => Ok(vec![one(prompt)?]),
         }
     }
 }

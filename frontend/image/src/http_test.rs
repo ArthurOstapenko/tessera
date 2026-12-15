@@ -145,6 +145,11 @@ fn failures_name_codes() {
     assert_eq!(got, want);
     let generated = generations(&Pixel, br#"{"prompt": "p", "steps": 3}"#, &SERVED);
     assert_eq!(generated.status, 200);
+    // Caption objects read as compact JSON text, keys in order.
+    let body = r#"{"prompt": {"z": "ї\n", "a": [1, 2.5, {"k": null}]}}"#;
+    let (_, got) = json_of(generations(&Pixel, body.as_bytes(), &SERVED));
+    let want = r#"{"z":"ї\n","a":[1,2.5,{"k":null}]}"#;
+    assert_eq!(got["data"][0]["revised_prompt"], want);
 }
 
 const SERVED: Served = Served {
