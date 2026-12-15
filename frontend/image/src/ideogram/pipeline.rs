@@ -892,7 +892,6 @@ struct Queued<J = Job> {
     ticket: Ticket,
     client: Option<Peer>,
     waited: Duration,
-    wait: Duration,
 }
 
 impl<J: Send + 'static> Queued<J> {
@@ -906,14 +905,13 @@ impl<J: Send + 'static> Queued<J> {
             ticket,
             client,
             waited,
-            wait,
         } = self;
-        let peer = client.clone();
+        let (peer, late) = (client.clone(), ticket.clock());
         let ready = Instant::now();
         worker.run_while(
             || {
                 super::awaited(peer.as_ref())?;
-                crate::ideogram::queue::deadline(wait, waited + ready.elapsed())
+                late(waited + ready.elapsed())
             },
             move |p| {
                 ticket.started();
@@ -981,7 +979,6 @@ impl Ideogram46Worker {
             ticket,
             client,
             waited,
-            wait: self.rules.opts.wait,
         })
     }
 }

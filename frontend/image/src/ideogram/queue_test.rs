@@ -14,8 +14,10 @@ fn queue_bounds_wait() {
         bytes: Memory::default(),
     };
     let first = queue.admit(work).unwrap();
-    assert!(first.waited(Duration::from_secs(11)).is_err());
     let second = queue.admit(work).unwrap();
+    // Late jobs retry once the work before them is done.
+    let late = crate::http::failure(&second.waited(Duration::from_secs(11)).err().unwrap());
+    assert_eq!(late.headers, [("Retry-After", "6".to_string())]);
     let busy = crate::http::failure(&queue.admit(work).err().unwrap());
     assert_eq!(busy.headers, [("Retry-After", "12".to_string())]);
     first.ran(Duration::from_secs(10), Duration::from_secs(8));

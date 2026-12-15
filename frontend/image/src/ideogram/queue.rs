@@ -90,9 +90,11 @@ struct Rate {
 }
 
 impl State {
-    /// Planned time of the admitted work.
-    fn ahead(&self) -> Duration {
-        let ahead = self.dit.seconds(self.held.dit) + self.magic.seconds(self.held.prompts as f64);
+    /// Planned time of the admitted work but `own`.
+    fn ahead(&self, own: Work) -> Duration {
+        let dit = self.dit.seconds((self.held.dit - own.dit).max(0.0));
+        let prompts = self.held.prompts.saturating_sub(own.prompts) as f64;
+        let ahead = dit + self.magic.seconds(prompts);
         Duration::try_from_secs_f64(ahead).unwrap_or(Duration::MAX)
     }
 }
@@ -177,7 +179,7 @@ impl Queue {
             let msg = format!("the request needs {need} of memory, but at most {most} is free");
             return Err(never_fits(msg));
         }
-        let ahead = state.ahead();
+        let ahead = state.ahead(Work::default());
         if (work.dit > 0.0 || work.prompts > 0)
             && let Some(busy) = late(self.wait, ahead)
         {
@@ -206,7 +208,15 @@ impl Queue {
 
     /// Planned time of the admitted work.
     pub(super) fn ahead(&self) -> Duration {
-        self.state().ahead()
+        self.state().ahead(Work::default())
+    }
+
+    /// A 429 past the wait, retried after work before `own`.
+    fn late(&self, waited: Duration, own: Work) -> Result<(), Error> {
+        match late(self.wait, waited) {
+            Some(busy) => Err(busy.after(self.state().ahead(own)).into()),
+            None => Ok(()),
+        }
     }
 
     /// Seeds the denoiser rate with the warm-up step.
@@ -223,10 +233,6 @@ pub(super) fn gib(bytes: u64) -> String {
 /// A refusal clients must not retry: the job never fits.
 pub(super) fn never_fits(msg: String) -> Error {
     Refused::new(400, "memory_limit_exceeded", msg).into()
-}
-
-pub(super) fn deadline(wait: Duration, elapsed: Duration) -> Result<(), Error> {
-    late(wait, elapsed).map_or(Ok(()), |busy| Err(busy.into()))
 }
 
 /// The 429 for a wait of `elapsed`, if past `wait`.
@@ -269,7 +275,13 @@ impl Ticket {
     }
 
     pub(super) fn waited(&self, wait: Duration) -> Result<(), Error> {
-        deadline(self.queue.wait, wait)
+        self.queue.late(wait, self.left.get())
+    }
+
+    /// [`Self::waited`], for a thread without the ticket.
+    pub(super) fn clock(&self) -> impl Fn(Duration) -> Result<(), Error> + use<> {
+        let (queue, own) = (self.queue.clone(), self.left.get());
+        move |waited| queue.late(waited, own)
     }
 
     /// Replaces estimates once captions and exact grids are known.

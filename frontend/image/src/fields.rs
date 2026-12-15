@@ -1,9 +1,10 @@
 //! Image fields past the prompt: sizes, files, streams, unread ones.
 
-use crate::http::{bad, parse_size};
+use crate::http::{bad, parse_size, picture};
 use crate::ideogram::schedule::aspect_size;
 use serde_json::{Map, Value, json};
 use tessera_http::Response;
+use tessera_tasks::Error;
 use tessera_tasks::api::{Image, Painted, Sizes};
 use tessera_tasks::png::Format;
 
@@ -162,4 +163,11 @@ pub fn reply(created: u64, data: Vec<Value>, painted: &[Painted], format: Format
     let format = format.name();
     json!({"created": created, "data": data, "output_format": format, "size": size,
         "background": background})
+}
+
+/// The images body of a square painter's `images`.
+pub fn pictures(created: u64, images: Vec<Image>, format: Format) -> Result<Value, Error> {
+    let painted: Vec<Painted> = images.into_iter().map(Painted::from).collect();
+    let data: Result<_, _> = painted.iter().map(|p| picture(p, format)).collect();
+    Ok(reply(created, data?, &painted, format))
 }

@@ -6,6 +6,7 @@ use super::{
     expand_as_trained, extract_instruction_caption, hosted_caption, i2i_user_text, png_data_url,
     preview_utf8, strip_code_fences,
 };
+use crate::http::Refused;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -53,7 +54,8 @@ pub(crate) fn timed_out(e: &ureq::Transport) -> bool {
 /// A chat server answer, read on the call thread.
 enum Reply {
     Text(String),
-    Status(u16, String),
+    /// The status, body and any `Retry-After` seconds.
+    Status(u16, String, Option<u64>),
     Failed(ureq::Transport),
     Cut(std::io::Error),
 }
@@ -67,7 +69,10 @@ fn post(req: ureq::Request, key: Option<String>, timeout: Duration, body: String
     match req.send_string(&body) {
         Ok(resp) => resp.into_string().map_or_else(Reply::Cut, Reply::Text),
         Err(ureq::Error::Status(code, resp)) => {
-            Reply::Status(code, resp.into_string().unwrap_or_default())
+            let retry = resp
+                .header("retry-after")
+                .and_then(|s| s.trim().parse().ok());
+            Reply::Status(code, resp.into_string().unwrap_or_default(), retry)
         }
         Err(ureq::Error::Transport(t)) => Reply::Failed(t),
     }
@@ -86,9 +91,16 @@ fn first_choice(
     let stop = || crate::ideogram::awaited(peer);
     let text = match tessera_http::client::stoppable(("POST", url, leave), call, stop)? {
         Reply::Text(text) => text,
-        Reply::Status(code, text) => {
-            let what = format!("{who} returned {code}");
-            return Err(upstream(gateway(code), what, &text));
+        Reply::Status(code, text, retry) => {
+            let (status, what) = (gateway(code), format!("{who} returned {code}"));
+            let failed = upstream(status, what.clone(), &text);
+            return Err(match retry.filter(|_| status == 503) {
+                // The server's own estimate of when to retry.
+                Some(s) => Refused::new(503, "upstream_error", what)
+                    .after(Duration::from_secs(s))
+                    .into(),
+                None => failed,
+            });
         }
         Reply::Failed(t) => {
             let status = if timed_out(&t) { 504 } else { 502 };

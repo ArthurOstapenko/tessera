@@ -3,7 +3,6 @@ use super::{Ask, HostedMagicPrompt, Preset, encode_jpeg};
 use serde_json::{Value, json};
 use std::sync::mpsc;
 use tessera_engine::codec::synthetic_rgb;
-use tessera_tasks::api::error_status;
 
 #[test]
 fn hosted_prompt_messages() {
@@ -40,7 +39,9 @@ pub(crate) fn chat_server(status: u16, reply: Value) -> (String, Seen) {
         tessera_http::run(listener, Default::default(), move |req| {
             let auth = req.header("authorization").map(str::to_string);
             let _ = tx.send((auth, serde_json::from_slice(&req.body).unwrap()));
-            tessera_http::Response::json(status, &reply)
+            let mut answer = tessera_http::Response::json(status, &reply);
+            answer.headers.push(("Retry-After", "7".into()));
+            answer
         })
     });
     (url, rx)
@@ -83,6 +84,10 @@ fn hosted_presets_openrouter() {
     let (url, _seen) = chat_server(429, json!({"error": {"message": "credits"}}));
     let hosted = HostedMagicPrompt::at(&url, claude, "k".into(), true);
     let err = hosted.expand(&ask("1:1"), &|_| Ok(())).unwrap_err();
-    let got = (error_status(&err), err.to_string());
-    assert_eq!(got, (503, "OpenRouter returned 429".to_string()));
+    let busy = crate::http::failure(&err);
+    assert_eq!(
+        (busy.status, err.to_string()),
+        (503, "OpenRouter returned 429".into())
+    );
+    assert_eq!(busy.headers, [("Retry-After", "7".to_string())]);
 }

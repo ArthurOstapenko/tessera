@@ -5,9 +5,12 @@ use crate::http::{Response, openai_error};
 use crate::wire::{self, Bag, Bagged, Refusal, bad, refuse};
 use serde::Deserialize;
 use serde_json::Value;
-use tessera_image::fields::{drop_ignored, reply};
-use tessera_image::http::{MOST_IMAGES, picture};
-use tessera_tasks::api::{GenerateImage, Painted, Prompts, Sizes, error_status, seed};
+use tessera_image::fields::{drop_ignored, pictures};
+use tessera_image::http::MOST_IMAGES;
+use tessera_tasks::api::{GenerateImage, Prompts, Sizes, seed};
+
+/// A square painter's pictures, or its failure.
+type Painting = Result<Value, tessera_tasks::Error>;
 
 /// The `/v1/images/generations` body for square painters.
 #[derive(Deserialize)]
@@ -101,7 +104,8 @@ pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
     match painter(slot) {
         Ok((m, p)) if p.supports_rect() => tessera_image::http::generations(p, body, &served(m)),
         Ok((m, p)) => match square(m, p, body) {
-            Ok(v) => Response::json(200, &v),
+            Ok(Ok(v)) => Response::json(200, &v),
+            Ok(Err(e)) => tessera_image::http::failure(&e),
             Err(r) => openai_error(r.status, r.message, r.param.as_deref(), None),
         },
         Err(refused) => refused,
@@ -109,7 +113,7 @@ pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
 }
 
 /// Pictures from a square painter.
-fn square(m: &crate::Model, paint: &dyn GenerateImage, body: &[u8]) -> Result<Value, Refusal> {
+fn square(m: &crate::Model, paint: &dyn GenerateImage, body: &[u8]) -> Result<Painting, Refusal> {
     let body = drop_ignored(body, m.strict);
     let (body, format) = body.map_err(|(e, key)| bad(e, &key))?;
     let r: Images = wire::parse(m, &body)?;
@@ -129,11 +133,8 @@ fn square(m: &crate::Model, paint: &dyn GenerateImage, body: &[u8]) -> Result<Va
         _ => return Err(bad("the model takes one prompt", "prompt")),
     };
     let size = side(r.size.as_deref(), paint.sizes())?;
-    let failed = |e: tessera_tasks::Error| refuse(error_status(&e), e.to_string(), None);
-    let images = paint.generate(&prompt, n, seed, size).map_err(failed)?;
-    let painted: Vec<_> = images.into_iter().map(Painted::from).collect();
-    let data: Result<Vec<Value>, _> = painted.iter().map(|p| picture(p, format)).collect();
-    Ok(reply(wire::now(), data.map_err(failed)?, &painted, format))
+    let images = paint.generate(&prompt, n, seed, size);
+    Ok(images.and_then(|all| pictures(wire::now(), all, format)))
 }
 
 /// One OpenAI `image_url` object inside a chat content array.

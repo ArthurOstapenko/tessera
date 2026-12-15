@@ -85,8 +85,10 @@ fn invalid(e: Error) -> Error {
     InvalidRequest(format!("invalid DiT adapter: {e}")).into()
 }
 
-fn limited(msg: &str) -> Error {
-    Refused::new(429, "rate_limit_exceeded", msg).into()
+fn limited(msg: &str, ahead: Duration) -> Error {
+    Refused::new(429, "rate_limit_exceeded", msg)
+        .after(ahead)
+        .into()
 }
 
 /// Fails before the load when `--image-lora-disk` is unusable.
@@ -582,7 +584,8 @@ impl Ideogram46 {
         if estimate > self.room() {
             self.vae.clear();
             if estimate > self.room() {
-                return Err(limited("insufficient memory for a second DiT"));
+                let ahead = self.queue.ahead();
+                return Err(limited("insufficient memory for a second DiT", ahead));
             }
         }
         Ok(())
@@ -632,14 +635,12 @@ impl Ideogram46Worker {
         let client = Peer::current();
         crate::ideogram::wanted(client.as_ref())?;
         let ticket = self.queue.admit(work)?;
-        let wait = self.rules.opts.wait;
         let waited = Duration::ZERO;
         let queued = Queued {
             job: cmd,
             ticket,
             client,
             waited,
-            wait,
         };
         queued.run(&self.worker, |p, cmd, client, _| {
             p.client = client;
