@@ -3,7 +3,7 @@
 use super::warm::{integrators, shaped};
 use super::*;
 use crate::ideogram::queue::{gib, never_fits};
-use crate::ideogram::schedule::{MIN_IMAGE_SIDE, PIXELS_PER_REF_TOKEN};
+use crate::ideogram::schedule::{MAX_IMAGE_PIXELS, MIN_IMAGE_SIDE, PIXELS_PER_REF_TOKEN};
 use crate::ideogram::step::{COND_BUCKET, text_rows};
 use std::cmp::Reverse;
 use tessera_engine::ideogram46::{COND_ROWS, IMG_ROWS, euler_program};
@@ -87,6 +87,20 @@ impl Rows {
         let euler = euler && !(negative.is_some() && guided) && steps > 1;
         let mut rows = Self::new(&conds, plan.size, steps, [early > 0, late, euler]);
         rows.vae.extend(encoders);
+        rows
+    }
+
+    /// A largest-text request whose largest reference is square.
+    fn sample(refs: usize, side: usize) -> Self {
+        let conds = [(MAX_TEXT_TOKENS, refs)];
+        let mut rows = Self::new(&conds, (side, side), STEP_MOST, [true, false, false]);
+        // Square tokens per side, rounded up, as latent cells.
+        let one = refs.min(MAX_IMAGE_PIXELS / PIXELS_PER_REF_TOKEN.pow(2));
+        let tokens = one.isqrt() + usize::from(one.isqrt().pow(2) < one);
+        let cells = tokens * PIXELS_PER_REF_TOKEN / AE_SCALE_FACTOR;
+        if refs > 0 {
+            rows.vae.push((Half::Encoder, cells, cells));
+        }
         rows
     }
 }
@@ -213,6 +227,39 @@ impl Device {
             false => Ok(()),
         }
     }
+
+    /// The largest request that fits, as one line.
+    fn line(&self, largest: usize) -> String {
+        let fits = |refs, side| self.need(&Rows::sample(refs, side)) <= self.usable;
+        let usable = gib(self.usable);
+        let text = format!("{MAX_TEXT_TOKENS} text tokens");
+        if fits(0, largest) {
+            let refs = most(MAX_REF_TOKENS, |r| fits(r, largest));
+            return format!(
+                "ideogram-4.6 fits {largest}x{largest} images with {text} and up to {refs} \
+                 reference tokens ({usable} of device memory usable)"
+            );
+        }
+        let p = PIXELS_PER_OUTPUT_TOKEN;
+        let side = most(largest / p, |s| fits(0, s * p)) * p;
+        format!(
+            "ideogram-4.6 does not fit {largest}x{largest} images with {text}, \
+             {side}x{side} fits ({usable} of device memory usable)"
+        )
+    }
+}
+
+/// The largest `n` up to `top` that `fits`, else zero.
+fn most(top: usize, fits: impl Fn(usize) -> bool) -> usize {
+    let (mut lo, mut hi) = (0, top + 1);
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        match fits(mid) {
+            true => lo = mid,
+            false => hi = mid,
+        }
+    }
+    lo
 }
 
 fn too_big(need: u64, usable: u64) -> Error {
@@ -407,7 +454,7 @@ impl Ideogram46 {
     }
 
     /// Measures stage bytes at load and notes the largest request.
-    pub(super) fn size_device(&mut self) -> Result<(), Error> {
+    pub(super) fn size_device(&mut self, progress: &Progress) -> Result<(), Error> {
         if self.offload || self.unified() || sizer::counting() {
             return Ok(());
         }
@@ -420,6 +467,7 @@ impl Ideogram46 {
             vae,
             slack: 2 * sizer::SCRATCH_ROUNDING as u64,
         };
+        progress.note(&device.line(self.opts.largest));
         self.rules.device = Some(Arc::new(device));
         Ok(())
     }

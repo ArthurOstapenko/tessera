@@ -736,7 +736,7 @@ pub fn spawn(
         if pipe.opts.warm && !sizer::counting() {
             pipe.warm()?;
         }
-        pipe.size_device()?;
+        pipe.size_device(&progress)?;
         pipe.check_adapters(&progress)?;
         pipe.publish();
         progress.note("ideogram-4.6 loaded");

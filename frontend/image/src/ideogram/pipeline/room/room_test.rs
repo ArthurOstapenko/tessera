@@ -8,7 +8,7 @@ use tessera_engine::ideogram46::{COND_ROWS, Config, IMG_ROWS, step_program};
 use tessera_engine::{Model, Recipe, RunError, Settings, sizer};
 use tessera_tasks::Error;
 
-/// Rows past the usable bytes get the admission 400.
+/// Admission and the load line read the same fits.
 #[test]
 fn admits_by_device() {
     let (cells, mib) = (1 << 20, |n: u64| n << 20);
@@ -18,7 +18,7 @@ fn admits_by_device() {
         bytes: [0, mib(cells), 0, mib(cells)],
         held: [0; 2],
     };
-    let device = Device {
+    let mut device = Device {
         usable: mib(16 << 10),
         stages: vec![Fit::default(); 7],
         vae: [per_cell; 2],
@@ -30,6 +30,11 @@ fn admits_by_device() {
     assert_eq!(failure(&over).status, 400);
     let msg = "needs 17.0 GiB of device memory, but at most 16.0 GiB is usable";
     assert!(over.to_string().contains(msg), "{over}");
+    let line = device.line(2048);
+    assert!(line.contains("and up to 1024 reference"), "{line}");
+    device.usable = mib(15 << 10);
+    let line = device.line(2048);
+    assert!(line.contains("not fit 2048x2048 images with 2048 text tokens, 1968x1968 fits"));
 }
 
 /// A 100-byte card: weights, two stages' scratch, VAE models.
