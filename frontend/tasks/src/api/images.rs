@@ -38,6 +38,8 @@ pub struct RenderInfo {
     pub generator: &'static str,
     pub generated: (usize, usize),
     pub references: Vec<(usize, usize)>,
+    /// Caption tokens the transformer read.
+    pub text_tokens: usize,
     pub snapback: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adapters: Option<tessera_overlay::adapters::Receipt>,
@@ -56,6 +58,10 @@ pub struct ImageRequest {
     pub seed: u64,
     /// The file format the pictures go back in.
     pub format: crate::png::Format,
+    /// The answer comes as events, not one body.
+    pub stream: bool,
+    /// Pictures shown while each one paints, before the final one.
+    pub partials: usize,
     /// Target `(width, height)` in pixels, or `None` for model default.
     pub size: Option<(usize, usize)>,
     /// Encoded reference image bytes for image-to-image editing.
@@ -154,6 +160,24 @@ impl From<Image> for Painted {
 /// Results with their memory reservation, held through serialization.
 pub type ReservedImages = (Vec<Painted>, Box<dyn Send>);
 
+/// A picture a streamed request makes, by answer index.
+pub enum Shown {
+    /// Partial picture `index` of picture `of`, so far.
+    Partial {
+        of: usize,
+        index: usize,
+        image: Image,
+    },
+    /// Picture `of`, finished, before the whole request ends.
+    Final { of: usize, painted: Painted },
+}
+
+/// A queued request that runs on its caller's thread.
+pub trait Started: Send {
+    /// Paints, giving each picture to `shown` as it comes.
+    fn run(self: Box<Self>, shown: Box<dyn FnMut(Shown) + Send>) -> Result<ReservedImages, Error>;
+}
+
 /// Prompts to pictures. Calls can block.
 pub trait GenerateImage: Send + Sync {
     /// Whether this painter can still serve requests.
@@ -194,6 +218,11 @@ pub trait GenerateImage: Send + Sync {
 
     fn reserved_images(&self, req: &ImageRequest) -> Result<ReservedImages, Error> {
         Ok((self.generate_painted(req)?, Box::new(())))
+    }
+
+    /// Checks and queues `req` to run as a stream.
+    fn start(&self, _: &ImageRequest) -> Result<Box<dyn Started>, Error> {
+        Err(InvalidRequest("this model cannot stream pictures".into()).into())
     }
 
     /// Generates or edits images from a full `ImageRequest`.

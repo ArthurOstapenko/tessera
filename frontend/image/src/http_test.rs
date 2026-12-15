@@ -3,7 +3,9 @@ use super::ideogram::safety::verdict;
 use serde_json::{Value, json};
 use tessera_http::{Body, Request, Response};
 use tessera_tasks::Error;
-use tessera_tasks::api::{GenerateImage, Image, ImageRequest, Painted, Sizes, Upstream};
+use tessera_tasks::api::{
+    GenerateImage, Image, ImageRequest, Painted, ReservedImages, Shown, Sizes, Started, Upstream,
+};
 
 const SIZES: Sizes = Sizes {
     step: 16,
@@ -101,6 +103,10 @@ impl GenerateImage for Pixel {
         true
     }
 
+    fn start(&self, _: &ImageRequest) -> Result<Box<dyn Started>, Error> {
+        Ok(Box::new(Pixel))
+    }
+
     fn generate_painted(&self, req: &ImageRequest) -> Result<Vec<Painted>, Error> {
         let rgba = vec![0, 0, 0, 255];
         let mut painted = Painted::from(Image {
@@ -171,7 +177,7 @@ fn post(content_type: &str, body: Vec<u8>, strict: bool) -> (u16, Value) {
 fn edit_fields() {
     let image = json!("data:image/png;base64,AAAA");
     let cases = [
-        ("stream", json!(true), false, 400),
+        ("partial_images", json!(4), false, 400),
         ("background", json!("transparent"), false, 400),
         ("output_format", json!("gif"), false, 400),
         ("output_compression", json!(99), false, 400),
@@ -215,7 +221,7 @@ fn edit_fields() {
     let prompt = fine.1["data"][0]["revised_prompt"].as_str();
     assert_eq!((fine.0, prompt), (200, Some(" p\n")));
     for (key, value, status) in [
-        ("stream", "true", 400),
+        ("partial_images", "4", 400),
         ("model", "gpt-image-1", 404),
         ("unheard", "1", 400),
         ("prompt", "q", 400),
@@ -227,4 +233,52 @@ fn edit_fields() {
         let param = got.1["error"]["param"].as_str();
         assert_eq!((got.0, param), (status, Some(key)));
     }
+}
+
+/// Shows picture 1's partial before picture 0 finishes.
+impl Started for Pixel {
+    fn run(
+        self: Box<Self>,
+        mut shown: Box<dyn FnMut(Shown) + Send>,
+    ) -> Result<ReservedImages, Error> {
+        let one = Pixel.generate_painted(&ImageRequest::default())?.remove(0);
+        let image = one.image.clone();
+        shown(Shown::Partial {
+            of: 1,
+            index: 0,
+            image: image.clone(),
+        });
+        shown(Shown::Partial {
+            of: 0,
+            index: 0,
+            image,
+        });
+        shown(Shown::Final {
+            of: 0,
+            painted: one.clone(),
+        });
+        Ok((vec![one.clone(), one], Box::new(())))
+    }
+}
+
+/// Events keep answer order: a picture's partials, then its end.
+#[test]
+fn streams_in_order() {
+    let body = br#"{"prompt": "p", "stream": true, "partial_images": 1, "output_format": "webp"}"#;
+    let Body::Events(events) = generations(&Pixel, body, &SERVED).body else {
+        panic!("an event stream");
+    };
+    let (mut kinds, mut fields) = (Vec::new(), Vec::new());
+    for event in events.iter() {
+        let (kind, data) = event.split_once("\ndata: ").unwrap();
+        let data: Value = serde_json::from_str(data).unwrap();
+        kinds.push(kind.to_string());
+        fields.push((
+            data["sequence_number"].clone(),
+            data["output_format"].clone(),
+        ));
+    }
+    let [p, c] = ["partial_image", "completed"].map(|k| format!("event: image_generation.{k}"));
+    assert_eq!(kinds, [&p, &c, &p, &c].map(String::as_str));
+    assert_eq!(fields[3], (json!(3), json!("webp")));
 }

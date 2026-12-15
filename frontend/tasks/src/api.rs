@@ -489,7 +489,7 @@ pub fn error_status(e: &Error) -> u16 {
 mod images;
 pub use images::{
     GenerateImage, ImageRequest, MagicStatus, MaskMode, Painted, Prompts, RenderInfo,
-    ReservedImages, Revision, seed, seed_text,
+    ReservedImages, Revision, Shown, Started, seed, seed_text,
 };
 
 mod audio;

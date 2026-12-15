@@ -38,6 +38,8 @@ pub(crate) struct Rules {
     hidden: usize,
     layers: usize,
     text_width: usize,
+    /// Stages and the decoder load in turn, not together.
+    offload: bool,
     specials: Vec<String>,
 }
 
@@ -65,6 +67,7 @@ impl Rules {
             hidden: 4608,
             layers: 34,
             text_width: 0,
+            offload: false,
             specials,
         }
     }
@@ -72,6 +75,7 @@ impl Rules {
     pub(super) fn dimensions(&mut self, config: &Config, offload: bool) {
         self.hidden = config.hidden as usize;
         self.layers = config.layers as usize;
+        self.offload = offload;
         self.text_width = if offload {
             config.llm_features_dim as usize
         } else {
@@ -115,6 +119,8 @@ pub(crate) struct Plan {
     pub(super) selection: Option<tessera_overlay::adapters::Selection>,
     pub(super) only: bool,
     pub(super) strict_mask: bool,
+    /// Partial pictures each picture shows while it paints.
+    pub(super) partials: usize,
 }
 
 impl Plan {
@@ -368,6 +374,7 @@ fn sampler(req: &ImageRequest, o: &IdeogramOptions, size: (usize, usize)) -> Res
         selection: None,
         only: false,
         strict_mask: req.mask_mode == tessera_tasks::api::MaskMode::Strict,
+        partials: req.partials,
     })
 }
 
@@ -499,6 +506,12 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
     if req.exact_grid && plan.fitted {
         return Err(invalid(
             "the full reference grid needs a larger --image-size".into(),
+        ));
+    }
+    if req.partials > 0 && rules.offload {
+        return Err(invalid(
+            "partial_images needs the decoder beside the transformer, but this server offloads"
+                .into(),
         ));
     }
     if req.mask_mode != tessera_tasks::api::MaskMode::Auto && req.mask.is_none() {
@@ -649,8 +662,19 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
     // RGBA, then three copies of the base64 file.
     let count = (n as u64).saturating_mul(all.len() as u64);
     memory.rgba = pixels.saturating_mul(count).saturating_mul(4);
-    let files = req.format.most(out, plan.strict_mask).saturating_mul(count);
-    memory.wire = files.div_ceil(3).saturating_mul(4 * 3);
+    let most = req.format.most(out, plan.strict_mask);
+    memory.wire = most.saturating_mul(count).div_ceil(3).saturating_mul(4 * 3);
+    if req.stream {
+        // Events wait, beside two copies writing and two encoding.
+        let events = count.saturating_mul(1 + req.partials as u64);
+        let base64 = most.div_ceil(3).saturating_mul(4);
+        memory.wire = base64.saturating_mul(events.saturating_add(4));
+        // Finished copies and partial pictures wait for the encoder.
+        let waiting = memory.rgba.saturating_mul(1 + req.partials as u64);
+        // Per partial: host z, v, clean floats, two RGB sizes.
+        let decoded = (9 * generated + 3 * pixels) * u64::from(req.partials > 0);
+        memory.rgba = (memory.rgba + waiting + decoded).saturating_add(memory.wire);
+    }
     plan.bytes = memory;
     Ok(plan)
 }

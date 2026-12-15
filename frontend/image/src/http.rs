@@ -1,8 +1,9 @@
 //! HTTP helpers for `/v1/images/generations` (rectangular) and `/v1/images/edits`.
 
+use crate::fields::{Unread, Wrong, file_format, reply, sized, streamed, unread};
 use crate::ideogram::request::{named, prompts};
 use crate::ideogram::safety::Moderated;
-use crate::ideogram::schedule::{MAX_IMAGE_PIXELS, aspect_size};
+use crate::ideogram::schedule::MAX_IMAGE_PIXELS;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
@@ -87,18 +88,6 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-/// A 400 that names the request field to change.
-#[derive(Debug)]
-pub(crate) struct Wrong(pub &'static str, pub String);
-
-impl std::fmt::Display for Wrong {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.1)
-    }
-}
-
-impl std::error::Error for Wrong {}
-
 fn fail(status: u16, message: impl Into<String>, param: Option<&str>) -> Response {
     openai_error(status, message, param, None)
 }
@@ -131,7 +120,7 @@ pub fn failure(e: &Error) -> Response {
     openai_error(status, message, None, code)
 }
 
-fn bad(message: impl Into<String>, param: &str) -> Response {
+pub(crate) fn bad(message: impl Into<String>, param: &str) -> Response {
     fail(400, message, Some(param))
 }
 
@@ -171,112 +160,12 @@ pub fn parse_size(
     Ok(Some((w, h)))
 }
 
-/// `size`, else the size of `aspect_ratio` at the default pixels.
-fn sized(
-    (size, ratio): (Option<&str>, Option<&str>),
-    s: Sizes,
-    allow_rect: bool,
-    allow_none: bool,
-) -> Result<Option<(usize, usize)>, Response> {
-    let Some(ratio) = ratio else {
-        return parse_size(size, s, allow_rect, allow_none);
-    };
-    let wrong = |e: &str| bad(e, "aspect_ratio");
-    if size.is_some_and(|v| v != "auto") {
-        return Err(wrong("send `size` or `aspect_ratio`, not both"));
-    }
-    if !allow_rect {
-        return Err(wrong("this model makes square pictures: send `size`"));
-    }
-    let terms = ratio.split_once(':').or_else(|| ratio.split_once('x'));
-    let terms = terms.and_then(|(w, h)| Some((w.parse::<u64>().ok()?, h.parse::<u64>().ok()?)));
-    let Some(terms) = terms.filter(|&(w, h)| w > 0 && h > 0) else {
-        return Err(wrong(
-            "`aspect_ratio` must be two positive integers, as 16:9 or 16x9",
-        ));
-    };
-    let size = aspect_size(terms, s.default * s.default).map_err(|e| wrong(&e))?;
-    Ok(Some(size))
-}
-
 fn parse_bool_field(s: &str, name: &str) -> Result<bool, Response> {
     match s.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Ok(true),
         "false" | "0" | "no" | "off" => Ok(false),
         _ => Err(bad(format!("invalid boolean for `{name}`"), name)),
     }
-}
-
-/// The policy for image fields the routes do not read.
-enum Unread {
-    /// The value changes nothing, as `stream: false`.
-    Neutral,
-    /// Accepted, also when strict: the picture stays the same.
-    Harmless,
-    /// Refused when strict: the picture could differ.
-    Unhonoured,
-    Refused(String),
-    /// Not an OpenAI image field.
-    Unknown,
-}
-
-fn unread(key: &str, value: &Value) -> Unread {
-    let is = |neutral: &[Value]| value.is_null() || neutral.contains(value);
-    let (neutral, needs) = match key {
-        "user" | "safety_identifier" | "moderation" if !value.is_null() => return Unread::Harmless,
-        "quality" => (is(&[json!("auto")]), ""),
-        "style" | "input_fidelity" | "user" | "safety_identifier" | "moderation" => (is(&[]), ""),
-        "stream" => (is(&[json!(false)]), "false: answers are one JSON body"),
-        "partial_images" => (is(&[json!(0)]), "0: answers are one JSON body"),
-        "background" => (is(&[json!("auto"), json!("opaque")]), "auto or opaque"),
-        _ => return Unread::Unknown,
-    };
-    match (neutral, needs) {
-        (true, _) => Unread::Neutral,
-        (false, "") => Unread::Unhonoured,
-        (false, needs) => Unread::Refused(format!("`{key}` must be {needs}, not {value}")),
-    }
-}
-
-/// The body and its format, less neutral and strict-harmless fields.
-pub fn drop_ignored(body: &[u8], strict: bool) -> Result<(Vec<u8>, Format), (String, String)> {
-    let Ok(Value::Object(mut map)) = serde_json::from_slice(body) else {
-        return Ok((body.to_vec(), Format::Png));
-    };
-    let (name, level) = (
-        map.shift_remove("output_format"),
-        map.shift_remove("output_compression"),
-    );
-    let format = file_format(name.as_ref(), level.as_ref()).map_err(|(e, key)| (e, key.into()))?;
-    let mut kept = Map::new();
-    for (key, value) in map {
-        // The route logs or refuses what stays, in one place.
-        match unread(&key, &value) {
-            Unread::Refused(message) => return Err((message, key)),
-            Unread::Neutral => {}
-            Unread::Harmless if strict => {}
-            _ => drop(kept.insert(key, value)),
-        }
-    }
-    Ok((Value::Object(kept).to_string().into_bytes(), format))
-}
-
-/// The picture format of `output_format` and `output_compression`.
-fn file_format(
-    name: Option<&Value>,
-    level: Option<&Value>,
-) -> Result<Format, (String, &'static str)> {
-    let name = match name {
-        None | Some(Value::Null) => "png",
-        Some(v) => v
-            .as_str()
-            .ok_or(("`output_format` must be a string".into(), "output_format"))?,
-    };
-    let level = match level {
-        None | Some(Value::Null) => 100,
-        Some(v) => v.as_u64().unwrap_or(u64::MAX),
-    };
-    Format::named(name, level)
 }
 
 /// The served model name and its field policy, for edits.
@@ -332,6 +221,8 @@ struct JsonGeneration {
     response_format: Option<String>,
     output_format: Option<Value>,
     output_compression: Option<Value>,
+    stream: Option<bool>,
+    partial_images: Option<Value>,
     #[serde(flatten)]
     knobs: Knobs,
     model: Option<String>,
@@ -352,6 +243,7 @@ fn parse_generation(body: &[u8], sizes: Sizes) -> Result<Edit, Response> {
     let r: JsonGeneration =
         serde_json::from_slice(body).map_err(|e| fail(400, e.to_string(), None))?;
     let n = count(r.n, r.response_format.as_deref())?;
+    let (stream, partials) = streamed(r.stream, r.partial_images.as_ref())?;
     let mut prompts = r.prompt.list().map_err(|e| bad(e, "prompt"))?.into_iter();
     let prompt = prompts.next().expect("a prompt list is not empty");
     let req = ImageRequest {
@@ -361,6 +253,8 @@ fn parse_generation(body: &[u8], sizes: Sizes) -> Result<Edit, Response> {
         seed: seed(r.seed.as_ref()).map_err(|e| bad(e, "seed"))?,
         format: file_format(r.output_format.as_ref(), r.output_compression.as_ref())
             .map_err(|(e, key)| bad(e, key))?,
+        stream,
+        partials,
         size: sized(
             (r.size.as_deref(), r.aspect_ratio.as_deref()),
             sizes,
@@ -451,8 +345,11 @@ fn respond(
     if let Err(resp) = checked.and_then(|()| openai_limits(&req)) {
         return resp;
     }
-    if !expand {
-        return answer(paint, &req, served);
+    match (expand, req.stream) {
+        (false, true) => return crate::stream::stream(paint, &req, served.created),
+        (false, false) => return answer(paint, &req, served),
+        (true, true) => return bad("expand_only answers in one JSON body", "stream"),
+        (true, false) => {}
     }
     if req.magic_prompt == Some(false) || req.n != 1 {
         return bad("expand_only requires Magic Prompt and n=1", "expand_only");
@@ -559,19 +456,6 @@ pub fn picture(painted: &Painted, format: Format) -> Result<Value, Error> {
     Ok(item)
 }
 
-/// The images body: `data` and its format, size and background.
-pub fn reply(created: u64, data: Vec<Value>, painted: &[Painted], format: Format) -> Value {
-    let size = (painted.first()).map(|p| format!("{}x{}", p.image.width, p.image.height));
-    let clear = |p: &Painted| p.image.rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 255);
-    let background = match painted.iter().any(clear) {
-        true => "transparent",
-        false => "opaque",
-    };
-    let format = format.name();
-    json!({"created": created, "data": data, "output_format": format, "size": size,
-        "background": background})
-}
-
 fn parse_multipart_edit(
     content_type: &str,
     body: &[u8],
@@ -585,6 +469,7 @@ fn parse_multipart_edit(
     let mut n = 1usize;
     let mut seed_given = None;
     let mut output = [None, None];
+    let (mut stream, mut partials) = (None, None);
     let mut size_str: Option<String> = None;
     let mut aspect_ratio: Option<String> = None;
     let mut references = Vec::new();
@@ -666,7 +551,11 @@ fn parse_multipart_edit(
             }
             "prompt" => prompt = Some(raw()?.to_string()),
             "output_format" => output[0] = Some(Value::from(text()?)),
+            "stream" => stream = Some(parse_bool_field(text()?, "stream")?),
             // Text that is not a number fails as `false` does.
+            "partial_images" => {
+                partials = Some(serde_json::from_str(text()?).unwrap_or(Value::Bool(false)));
+            }
             "output_compression" => {
                 output[1] = Some(serde_json::from_str(text()?).unwrap_or(Value::Bool(false)));
             }
@@ -712,6 +601,7 @@ fn parse_multipart_edit(
         return Err(bad("at least one `image` is required", "image"));
     }
     count(Some(n), None)?;
+    let (stream, partials) = streamed(stream, partials.as_ref())?;
     let size = sized(
         (size_str.as_deref(), aspect_ratio.as_deref()),
         sizes,
@@ -725,6 +615,8 @@ fn parse_multipart_edit(
             .map_or_else(|| seed(None), Ok)
             .map_err(|e| bad(e, "seed"))?,
         format: file_format(output[0].as_ref(), output[1].as_ref()).map_err(|(e, k)| bad(e, k))?,
+        stream,
+        partials,
         size,
         references,
         mask,
@@ -851,6 +743,8 @@ struct JsonEdit {
     response_format: Option<String>,
     output_format: Option<Value>,
     output_compression: Option<Value>,
+    stream: Option<bool>,
+    partial_images: Option<Value>,
     #[serde(flatten)]
     knobs: Knobs,
     model: Option<String>,
@@ -865,6 +759,7 @@ pub(crate) fn parse_json_edit(
 ) -> Result<Edit, Response> {
     let r: JsonEdit = serde_json::from_slice(body).map_err(|e| fail(400, e.to_string(), None))?;
     let n = count(r.n, r.response_format.as_deref())?;
+    let (stream, partials) = streamed(r.stream, r.partial_images.as_ref())?;
     let prompts = r.prompt.list().map_err(|e| bad(e, "prompt"))?;
     let lists = r.image.lists(prompts.len())?;
     let mut batch = prompts.into_iter().zip(lists);
@@ -875,6 +770,8 @@ pub(crate) fn parse_json_edit(
         seed: seed(r.seed.as_ref()).map_err(|e| bad(e, "seed"))?,
         format: file_format(r.output_format.as_ref(), r.output_compression.as_ref())
             .map_err(|(e, key)| bad(e, key))?,
+        stream,
+        partials,
         size: sized(
             (r.size.as_deref(), r.aspect_ratio.as_deref()),
             sizes,

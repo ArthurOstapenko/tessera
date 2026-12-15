@@ -1,6 +1,6 @@
 //! Request images, decoded and screened before the queue.
 
-use crate::http::Wrong;
+use crate::fields::Wrong;
 use crate::ideogram::magic::{MagicImages, mode::MagicMode};
 use crate::ideogram::request::{Plan, in_prompt, named, prompts};
 use crate::ideogram::safety::{HiveKeys, screen_image, screen_text};
@@ -94,6 +94,8 @@ pub(crate) struct Job {
     pub(crate) finish: Finish,
     pub(crate) tokens: Option<Vec<Vec<u32>>>,
     pub(crate) expanded: Option<(Vec<super::magic::Rewrite>, std::time::Duration)>,
+    /// Where a streamed job shows its pictures.
+    pub(crate) show: Option<Arc<super::pipeline::Show>>,
 }
 
 impl Job {
@@ -190,6 +192,7 @@ impl Job {
             finish,
             tokens: None,
             expanded: None,
+            show: None,
         })
     }
 }

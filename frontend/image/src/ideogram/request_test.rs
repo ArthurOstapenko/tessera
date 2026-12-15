@@ -279,3 +279,15 @@ fn cold_buffers() {
     let peak = (64 + 2 * 36) * 137 * 4608 * 4;
     assert!(check(&req, &r).unwrap().bytes.worker >= r.vae_host[0] + peak);
 }
+
+/// Streams hold their events and pictures while they paint.
+#[test]
+fn streams_plan_events() {
+    let mut req = cat();
+    let plain = check(&req, &rules()).unwrap().bytes;
+    (req.stream, req.partials) = (true, 3);
+    let stream = check(&req, &rules()).unwrap().bytes;
+    let p = 1 << 20;
+    assert_eq!([plain.rgba, plain.wire], [4 * p, 12 * p]);
+    assert_eq!([stream.rgba, stream.wire], [64 * p, 32 * p]);
+}

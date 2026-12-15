@@ -5,7 +5,8 @@ use crate::http::{Response, openai_error};
 use crate::wire::{self, Bag, Bagged, Refusal, bad, refuse};
 use serde::Deserialize;
 use serde_json::Value;
-use tessera_image::http::{MOST_IMAGES, picture, reply};
+use tessera_image::fields::{drop_ignored, reply};
+use tessera_image::http::{MOST_IMAGES, picture};
 use tessera_tasks::api::{GenerateImage, Painted, Prompts, Sizes, error_status, seed};
 
 /// The `/v1/images/generations` body for square painters.
@@ -109,7 +110,7 @@ pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
 
 /// Pictures from a square painter.
 fn square(m: &crate::Model, paint: &dyn GenerateImage, body: &[u8]) -> Result<Value, Refusal> {
-    let body = tessera_image::http::drop_ignored(body, m.strict);
+    let body = drop_ignored(body, m.strict);
     let (body, format) = body.map_err(|(e, key)| bad(e, &key))?;
     let r: Images = wire::parse(m, &body)?;
     if r.extra.contains_key("loras") || r.extra.contains_key("lora_mode") {

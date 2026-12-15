@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::ideogram::request::model_plan;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tessera_engine::codec::resize_bicubic;
 
 /// Shape of the packed model latents, checked before allocating.
 fn latent_shape(plan: &Plan, req: &ImageRequest) -> Result<[usize; 3], Error> {
@@ -239,7 +241,14 @@ impl Ideogram46 {
         }
         for (k, (piece, exp)) in job.pieces.iter().zip(&expansions).enumerate() {
             let seed = job.seed.wrapping_add((k * n) as u64);
-            let d = self.condition_prompt(plan, piece, &ids[k], seed)?;
+            let mut d = self.condition_prompt(plan, piece, &ids[k], seed)?;
+            let shows = job.show.clone().filter(|_| plan.partials > 0);
+            d.partial = shows.map(|show| Partials {
+                show,
+                at: partial_steps(plan.steps, plan.partials),
+                first: k * n,
+                out: plan.out(),
+            });
             let stride = d.grid.0 * d.grid.1 * IN_CHANNELS as usize * n;
             let input = initial.map(|all| &all[k * stride..(k + 1) * stride]);
             if let Some(out) = latent_output.as_deref_mut() {
@@ -266,32 +275,40 @@ impl Ideogram46 {
                 }
                 continue;
             }
-            for (index, image) in self
-                .paint(&d, (input, n), ticket, |rgb| {
-                    job.finish.finish(k, piece, rgb)
-                })?
-                .into_iter()
-                .enumerate()
-            {
-                painted.push(Painted {
-                    image,
-                    render: Some(RenderInfo {
-                        seed: seed.wrapping_add(index as u64),
-                        generator: if initial.is_some() {
-                            "provided"
-                        } else {
-                            "xorshift64-box-muller-v2"
-                        },
-                        generated: plan.size,
-                        adapters: None,
-                        references: plan.grids[k].clone(),
-                        snapback: plan.restores[k],
-                        magic_prompt: exp.status(),
-                    }),
-                    caption: exp.expansion().map(|e| e.caption.clone()),
-                    brief: exp.expansion().and_then(|e| e.brief.clone()),
-                });
-            }
+            let picture = |index: usize, image: Image| Painted {
+                image,
+                render: Some(RenderInfo {
+                    seed: seed.wrapping_add(index as u64),
+                    generator: if initial.is_some() {
+                        "provided"
+                    } else {
+                        "xorshift64-box-muller-v2"
+                    },
+                    generated: plan.size,
+                    adapters: None,
+                    references: plan.grids[k].clone(),
+                    text_tokens: ids[k].len(),
+                    snapback: plan.restores[k],
+                    magic_prompt: exp.status(),
+                }),
+                caption: exp.expansion().map(|e| e.caption.clone()),
+                brief: exp.expansion().and_then(|e| e.brief.clone()),
+            };
+            let early = job.show.as_deref().filter(|s| s.early);
+            let made = AtomicUsize::new(0);
+            painted.extend(self.paint(&d, (input, n), ticket, |rgb| {
+                let image = job.finish.finish(k, piece, rgb)?;
+                let index = made.fetch_add(1, Ordering::Relaxed);
+                let painted = picture(index, image);
+                if let Some(show) = early {
+                    let of = k * n + index;
+                    show.send(Shown::Final {
+                        of,
+                        painted: painted.clone(),
+                    });
+                }
+                Ok(painted)
+            })?);
         }
         if let Some(ticket) = ticket {
             ticket.ran(start.elapsed() + outside, magic_time);
@@ -366,6 +383,7 @@ impl Ideogram46 {
             guidance: plan.guidance,
             seed,
             grid: (grid_h, grid_w),
+            partial: None,
         })
     }
 
@@ -377,13 +395,13 @@ impl Ideogram46 {
     }
 
     /// Denoises and decodes each sample in order.
-    fn paint(
+    fn paint<U: Send>(
         &mut self,
         denoise: &Denoise,
         (input, n): (Option<&[f32]>, usize),
         ticket: Option<&Ticket>,
-        finish: impl Fn(RgbImage) -> Result<Image, Error> + Sync,
-    ) -> Result<Vec<Image>, Error> {
+        finish: impl Fn(RgbImage) -> Result<U, Error> + Sync,
+    ) -> Result<Vec<U>, Error> {
         let (grid_h, grid_w) = denoise.grid;
         let images = if self.offload {
             let mut latents = Vec::with_capacity(n);
@@ -502,7 +520,7 @@ impl Ideogram46 {
                 false,
             )?);
         }
-        let held = d.cond.held(self.cond_model.as_ref())?;
+        let mut held = d.cond.held(self.cond_model.as_ref())?;
         for idx in 0..steps {
             self.wanted()?;
             let first = idx / chunk * chunk;
@@ -572,6 +590,15 @@ impl Ideogram46 {
                     z = write.handoff(0, img_rows)?.to_host()?;
                     finite(z.floats()?, "device Euler integration")?;
                 }
+                let shown = d.partial.as_ref().and_then(|p| p.index(idx));
+                if let Some(index) = shown {
+                    let z = write.handoff(0, img_rows)?.to_host()?;
+                    let v = velocity.to_host()?;
+                    let next = step_ctx.next;
+                    drop(held);
+                    self.show_partial(d, (sample_i, index), (z.floats()?, v.floats()?), next)?;
+                    held = d.cond.held(self.cond_model.as_ref())?;
+                }
                 if let Some(t) = ticket {
                     t.completed(d.work);
                 }
@@ -613,10 +640,114 @@ impl Ideogram46 {
             if self.hook.is_some() || idx + 1 == steps || d.uncond.is_some() {
                 finite(z.floats()?, "Euler integration")?;
             }
+            if let Some(index) = d.partial.as_ref().and_then(|p| p.index(idx)) {
+                let next = step_ctx.next;
+                drop(held);
+                self.show_partial(d, (sample_i, index), (z.floats()?, v.floats()?), next)?;
+                held = d.cond.held(self.cond_model.as_ref())?;
+            }
             if let Some(t) = ticket {
                 t.completed(d.work);
             }
         }
         Ok(z)
+    }
+
+    /// Shows the clean latent `z + (1 - t) v`.
+    fn show_partial(
+        &mut self,
+        d: &Denoise,
+        (sample, index): (usize, usize),
+        (z, v): (&[f32], &[f32]),
+        t: f32,
+    ) -> Result<(), Error> {
+        let p = d.partial.as_ref().ok_or("ideogram: no partial pictures")?;
+        let clean: Vec<f32> = z.iter().zip(v).map(|(z, v)| z + (1.0 - t) * v).collect();
+        let mut rgb = self.vae_decode(d.grid, &clean)?;
+        if (rgb.width, rgb.height) != p.out {
+            let (w, h) = p.out;
+            let pixels = resize_bicubic(&rgb.pixels, rgb.width, rgb.height, w, h);
+            rgb = RgbImage {
+                width: w,
+                height: h,
+                pixels,
+            };
+        }
+        let screened = ("partial image", "output");
+        crate::ideogram::safety::screen_image(&self.opts.hive, screened, &rgb)?;
+        let image = crate::ideogram::step::rgb_image_to_rgba(&rgb);
+        let of = p.first + sample;
+        p.show.send(Shown::Partial { of, index, image });
+        Ok(())
+    }
+}
+
+/// Step boundaries of `count` partial pictures, spread before the end.
+fn partial_steps(steps: usize, count: usize) -> Vec<usize> {
+    let mut at: Vec<usize> = (1..=count).map(|p| p * steps / (count + 1)).collect();
+    at.retain(|&b| b > 0 && b < steps);
+    at.dedup();
+    at
+}
+
+impl Partials {
+    /// The partial picture that step `idx` ends on, if any.
+    fn index(&self, idx: usize) -> Option<usize> {
+        self.at.iter().position(|&b| b == idx + 1)
+    }
+}
+
+/// Where a streamed job shows its pictures.
+pub(crate) struct Show {
+    sink: std::sync::Mutex<Box<dyn FnMut(Shown) + Send>>,
+    /// Finished pictures show as they come, not at the end.
+    early: bool,
+}
+
+impl Show {
+    fn send(&self, shown: Shown) {
+        let mut sink = self
+            .sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sink(shown);
+    }
+}
+
+/// The partial pictures of one prompt's samples.
+pub(super) struct Partials {
+    show: Arc<Show>,
+    /// Step boundaries after which a partial picture shows.
+    at: Vec<usize>,
+    /// The answer index of the prompt's first sample.
+    first: usize,
+    out: (usize, usize),
+}
+
+/// Paints a queued job, keeping its ticket with the pictures.
+pub(super) fn reserve(
+    p: &mut Ideogram46,
+    job: Job,
+    client: Option<Peer>,
+    ticket: Ticket,
+) -> Result<ReservedImages, Error> {
+    let painted = p.serve(job, client, &ticket)?;
+    Ok((painted, Box::new(ticket)))
+}
+
+/// A queued job that paints on its caller's thread.
+pub(super) struct Streamed {
+    pub(super) worker: Arc<Worker<Ideogram46>>,
+    pub(super) queued: Queued,
+}
+
+impl Started for Streamed {
+    fn run(self: Box<Self>, shown: Box<dyn FnMut(Shown) + Send>) -> Result<ReservedImages, Error> {
+        let Self { worker, mut queued } = *self;
+        // An adapter receipt is known only once the job ends.
+        let early = queued.job.plan.selection.is_none();
+        let sink = std::sync::Mutex::new(shown);
+        queued.job.show = Some(Arc::new(Show { sink, early }));
+        queued.run(&worker, reserve)
     }
 }

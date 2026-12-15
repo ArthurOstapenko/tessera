@@ -235,6 +235,7 @@ impl Ideogram46 {
             seed: 0,
             work: 0.,
             grid: (grid, grid),
+            partial: None,
         };
         let started = Instant::now();
         let z = self.denoise(&d, 0, None, None)?;

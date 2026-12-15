@@ -35,7 +35,7 @@ use tessera_http::{Drain, Peer};
 use tessera_overlay::OverlaySpec;
 use tessera_tasks::api::{
     GenerateImage, Image, ImageRequest, InvalidRequest, Painted, RenderInfo, ReservedImages,
-    Revision, Sizes, Tokens,
+    Revision, Shown, Sizes, Started, Tokens,
 };
 use tessera_tasks::flow::{Hook, Scripted, Step};
 use tessera_tasks::klein::noise;
@@ -48,6 +48,8 @@ use expand::update_work;
 mod refs;
 pub(super) mod room;
 mod sample;
+pub(crate) use sample::Show;
+use sample::{Partials, Streamed, reserve};
 pub(super) mod warm;
 #[cfg(test)]
 mod warm_test;
@@ -709,11 +711,12 @@ struct Denoise {
     seed: u64,
     work: f64,
     grid: (usize, usize),
+    partial: Option<Partials>,
 }
 
 /// Handle to an [`Ideogram46`] worker thread.
 pub struct Ideogram46Worker {
-    worker: Worker<Ideogram46>,
+    worker: Arc<Worker<Ideogram46>>,
     /// Checks requests before they wait for the worker.
     rules: Rules,
     queue: Arc<Queue>,
@@ -757,7 +760,7 @@ pub fn spawn(
         Ok::<_, Error>((rules, shared, p.queue.clone(), p.board.clone()))
     })??;
     Ok(Ideogram46Worker {
-        worker,
+        worker: Arc::new(worker),
         shared,
         rules,
         queue,
@@ -821,12 +824,13 @@ impl GenerateImage for Ideogram46Worker {
     }
 
     fn reserved_images(&self, req: &ImageRequest) -> Result<ReservedImages, Error> {
+        self.prepare(req, false)?.run(&self.worker, reserve)
+    }
+
+    fn start(&self, req: &ImageRequest) -> Result<Box<dyn Started>, Error> {
         let queued = self.prepare(req, false)?;
-        queued.run(&self.worker, |p, job, client, ticket| {
-            let painted = p.serve(job, client, &ticket)?;
-            let guard: Box<dyn Send> = Box::new(ticket);
-            Ok((painted, guard))
-        })
+        let worker = self.worker.clone();
+        Ok(Box::new(Streamed { worker, queued }))
     }
 
     fn expand(&self, req: &ImageRequest) -> Result<Vec<Revision>, Error> {
