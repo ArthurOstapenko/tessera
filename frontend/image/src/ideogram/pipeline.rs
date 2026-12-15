@@ -46,6 +46,7 @@ mod adapters;
 mod expand;
 use expand::update_work;
 mod refs;
+pub(super) mod room;
 mod sample;
 pub(super) mod warm;
 #[cfg(test)]
@@ -732,6 +733,7 @@ pub fn spawn(
         if pipe.opts.warm && !sizer::counting() {
             pipe.warm()?;
         }
+        pipe.size_device()?;
         pipe.check_adapters(&progress)?;
         pipe.publish();
         progress.note("ideogram-4.6 loaded");

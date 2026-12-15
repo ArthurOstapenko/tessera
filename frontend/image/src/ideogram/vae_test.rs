@@ -1,7 +1,7 @@
 use crate::ideogram::vae::{Budget, Half, Held, Lru};
 use std::cell::Cell;
 
-struct Sized(u64);
+pub(super) struct Sized(pub(super) u64);
 
 impl Held for Sized {
     fn held_bytes(&self) -> u64 {

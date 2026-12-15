@@ -231,6 +231,7 @@ impl Ideogram46 {
                 ids
             }
         };
+        self.fit_device(plan, &ids)?;
         let n = job.n;
         let mut painted = Vec::new();
         if latent_output.is_none() {

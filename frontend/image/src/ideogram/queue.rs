@@ -86,6 +86,14 @@ struct Rate {
     units: f64,
 }
 
+impl State {
+    /// Planned time of the admitted work.
+    fn ahead(&self) -> Duration {
+        let ahead = self.dit.seconds(self.held.dit) + self.magic.seconds(self.held.prompts as f64);
+        Duration::try_from_secs_f64(ahead).unwrap_or(Duration::MAX)
+    }
+}
+
 impl Rate {
     fn record(&mut self, took: Duration, units: f64) {
         if units > 0.0 {
@@ -164,9 +172,7 @@ impl Queue {
             let msg = format!("the request needs {need} of memory, but at most {most} is free");
             return Err(never_fits(msg));
         }
-        let ahead =
-            state.dit.seconds(state.held.dit) + state.magic.seconds(state.held.prompts as f64);
-        let ahead = Duration::try_from_secs_f64(ahead).unwrap_or(Duration::MAX);
+        let ahead = state.ahead();
         if (work.dit > 0.0 || work.prompts > 0)
             && let Some(busy) = late(self.wait, ahead)
         {
@@ -191,6 +197,11 @@ impl Queue {
             total: Cell::new(work),
             left: Cell::new(work),
         })
+    }
+
+    /// Planned time of the admitted work.
+    pub(super) fn ahead(&self) -> Duration {
+        self.state().ahead()
     }
 
     /// Seeds the denoiser rate with the warm-up step.

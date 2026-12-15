@@ -167,6 +167,11 @@ impl<V: Held, P: Held> Lru<V, P> {
         }
     }
 
+    /// Whether the model for `key` is cached.
+    pub(super) fn cached(&self, key: Key) -> bool {
+        self.items.iter().any(|(k, _)| *k == key)
+    }
+
     /// Bytes of every cached model.
     pub(super) fn bytes(&self) -> u64 {
         self.items.iter().map(|(_, v)| v.held_bytes()).sum()

@@ -15,8 +15,8 @@ pub const REF_CHANNELS: u64 = 512;
 
 pub const TEXT_ROWS: DimName = DimName::named("TextRows");
 pub const REF_ROWS: DimName = DimName::named("RefRows");
-const COND_ROWS: DimName = DimName::named("CondRows");
-const IMG_ROWS: DimName = DimName::named("ImgRows");
+pub const COND_ROWS: DimName = DimName::named("CondRows");
+pub const IMG_ROWS: DimName = DimName::named("ImgRows");
 pub const STEP_ROWS: DimName = DimName::named("StepRows");
 const IN_CH: DimName = DimName::named("InCh");
 const REF_CH: DimName = DimName::named("RefCh");

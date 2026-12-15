@@ -1,6 +1,7 @@
 //! Runners that count the bytes of plans, and allocate nothing.
 
 use crate::Error;
+pub use crate::held::SCRATCH_ROUNDING;
 use crate::run::{Base, Run};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;

@@ -910,6 +910,13 @@ impl Held {
 }
 
 const SCRATCH_STEP_AT: usize = 256 << 20;
+const SCRATCH_STEP: usize = 64 << 20;
+/// The most `scratch_size` adds to one arena.
+pub const SCRATCH_ROUNDING: usize = if SCRATCH_STEP > SCRATCH_STEP_AT / 2 {
+    SCRATCH_STEP
+} else {
+    SCRATCH_STEP_AT / 2
+};
 
 /// Each scratch buffer of `plan`: slot key, index, bytes.
 pub(crate) fn scratch_needs(plan: &Plan) -> Vec<((u32, bool), usize, usize)> {
@@ -950,12 +957,11 @@ pub(crate) fn is_control(plan: &Plan, b: usize) -> bool {
 
 /// Rounds scratch bytes past 256 MiB in 64 MiB steps.
 pub(crate) fn scratch_size(bytes: usize) -> usize {
-    const STEP: usize = 64 << 20;
     let need = bytes.max(LEAST);
     if need <= SCRATCH_STEP_AT {
         need.next_power_of_two()
     } else {
-        need.next_multiple_of(STEP)
+        need.next_multiple_of(SCRATCH_STEP)
     }
 }
 

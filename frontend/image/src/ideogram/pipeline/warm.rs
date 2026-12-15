@@ -7,21 +7,28 @@ use crate::ideogram::queue::units;
 use crate::ideogram::request::caption_ids;
 use crate::ideogram::schedule::{LogitNormalSchedule, PIXELS_PER_OUTPUT_TOKEN};
 use crate::ideogram::step::{COND_BUCKET, StepConds, compute_adaln_mods, pack_step_meta, run_step};
+use crate::ideogram::vae::{Half, Key};
 use std::sync::Arc;
 use std::time::Instant;
 use tessera_engine::ideogram46::IN_CHANNELS;
 use tessera_engine::progress::Progress;
-use tessera_engine::{Engine, Graph, Input, Model, Tensor};
+use tessera_engine::{DimName, Engine, Graph, Input, Model, Tensor};
 use tessera_tasks::Error;
 
-/// Shape-only inputs at the graph's upper bounds.
+/// Plans shape-only inputs at the graph's upper bounds.
 pub(in crate::ideogram) fn plan_max(model: &mut Model, graph: &Graph) -> Result<(), Error> {
-    let bound = |name| {
-        graph
+    Ok(model.plan_for(&shaped(graph, &[])?)?)
+}
+
+/// Shape-only inputs at `sizes`, other axes at their bounds.
+pub(super) fn shaped(graph: &Graph, sizes: &[(DimName, u64)]) -> Result<Vec<Tensor>, Error> {
+    let bound = |name| match sizes.iter().find(|(d, _)| *d == name) {
+        Some(&(_, n)) => Some(n),
+        None => graph
             .dims
             .iter()
             .find(|d| d.name == name)
-            .map(|d| d.size.max())
+            .map(|d| d.size.max()),
     };
     let mut inputs = Vec::new();
     for port in &graph.entries[0].inputs {
@@ -34,7 +41,7 @@ pub(in crate::ideogram) fn plan_max(model: &mut Model, graph: &Graph) -> Result<
         }
         inputs.push(Tensor::from_bytes(shape, port.ty.dtype, &[]));
     }
-    Ok(model.plan_for(&inputs)?)
+    Ok(inputs)
 }
 
 pub(super) fn integrators(
@@ -104,8 +111,9 @@ impl Ideogram46 {
         for model in [cond, adaln, step] {
             keep(model);
         }
-        keep(self.plan_vae(true)?);
-        keep(self.plan_vae(false)?);
+        for key in self.vae_most() {
+            keep(self.plan_vae(self.vae_graph(key)?)?);
+        }
         Ok(probes)
     }
 
@@ -123,28 +131,36 @@ impl Ideogram46 {
         Ok(())
     }
 
-    fn plan_vae(&self, encode: bool) -> Result<Model, Error> {
+    /// The largest reference encoder and output decoder.
+    pub(super) fn vae_most(&self) -> [Key; 2] {
         use super::{AE_SCALE_FACTOR, MAX_REF_TOKENS};
         use crate::ideogram::schedule::{PIXELS_PER_REF_TOKEN, snap_reference_size};
-        use tessera_engine::form::BF16_FORM;
+        let limit = MAX_REF_TOKENS.isqrt() * PIXELS_PER_REF_TOKEN;
+        let side = snap_reference_size(limit, limit).0 / AE_SCALE_FACTOR;
+        let grid = self.opts.largest / PIXELS_PER_OUTPUT_TOKEN;
+        [(Half::Encoder, side, side), (Half::Decoder, grid, grid)]
+    }
+
+    pub(super) fn vae_graph(&self, (half, h, w): Key) -> Result<Graph, Error> {
         use tessera_engine::vae::{Config, PatchOrder, encode_program, program};
-        use tessera_engine::{Compute, PathSeg, Pins, Recipe};
         const FILE: &str = "vae/config.json";
-        let config = self.overrides.read(FILE, Some(&self.dir.join(FILE)), |k| {
-            if encode {
-                let limit = MAX_REF_TOKENS.isqrt() * PIXELS_PER_REF_TOKEN;
-                let side = snap_reference_size(limit, limit).0 / AE_SCALE_FACTOR;
-                Config::read_encode(k, [side as u64; 2], 1)
-            } else {
-                let side = self.opts.largest / PIXELS_PER_OUTPUT_TOKEN;
-                Config::read_rect(k, [side as u64; 2], PatchOrder::SpatialFirst, 1)
-            }
-        })?;
-        let graph = if encode {
-            encode_program(&config)
-        } else {
-            program(&config)
-        };
+        let grid = [h as u64, w as u64];
+        let config = self
+            .overrides
+            .read(FILE, Some(&self.dir.join(FILE)), |k| match half {
+                Half::Encoder => Config::read_encode(k, grid, 1),
+                Half::Decoder => Config::read_rect(k, grid, PatchOrder::SpatialFirst, 1),
+            })?;
+        Ok(match half {
+            Half::Encoder => encode_program(&config),
+            Half::Decoder => program(&config),
+        })
+    }
+
+    /// A VAE model for `graph` without its weights.
+    pub(super) fn plan_vae(&self, graph: Graph) -> Result<Model, Error> {
+        use tessera_engine::form::BF16_FORM;
+        use tessera_engine::{Compute, PathSeg, Pins, Recipe};
         let mut pins = Pins::default().activations(BF16_FORM);
         for w in &graph.weights {
             if w.ty.shape.0.len() >= 2 {

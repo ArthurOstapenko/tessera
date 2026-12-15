@@ -33,6 +33,8 @@ pub(crate) struct Rules {
     pub(super) local: Option<Arc<LocalContext>>,
     pub(super) catalog: Option<tessera_overlay::adapters::Catalog>,
     pub(super) vae_host: [u64; 2],
+    /// Device bytes per stage, on a discrete card.
+    pub(super) device: Option<Arc<super::pipeline::room::Device>>,
     hidden: usize,
     layers: usize,
     text_width: usize,
@@ -59,6 +61,7 @@ impl Rules {
             local: None,
             catalog: None,
             vae_host: [0; 2],
+            device: None,
             hidden: 4608,
             layers: 34,
             text_width: 0,
@@ -534,7 +537,7 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
     let restores =
         |f: &Option<(usize, usize)>| snapback && f.is_some_and(|f| req.size.is_none() || f == out);
     plan.restores = firsts.iter().map(restores).collect();
-    let mut visual = Vec::new();
+    let (mut visual, mut texts) = (Vec::new(), Vec::new());
     for (k, (&(prompt, raw), sizes)) in all.iter().zip(&ref_sizes).enumerate() {
         let has_refs = !sizes.is_empty();
         let use_magic = use_magic && plan.skips[k].is_none();
@@ -544,6 +547,7 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
             prompt,
             (has_refs, use_magic, verify),
         )?;
+        texts.push(text);
         let grids = plan.reference_grids(sizes);
         let refs = grids
             .iter()
@@ -605,6 +609,10 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
         plan.restores.fill(false);
         plan.bytes = memory;
         return Ok(plan);
+    }
+    if let Some(device) = &rules.device {
+        let euler = o.device_euler && o.script.is_none();
+        device.admit(&super::pipeline::room::Rows::of(&plan, &texts, 0, euler))?;
     }
     let pixels = (out.0 * out.1) as u64;
     let generated = (w * h) as u64;
