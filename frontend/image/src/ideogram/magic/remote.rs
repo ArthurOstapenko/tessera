@@ -12,6 +12,7 @@ use std::path::Path;
 use std::time::Duration;
 use tessera_engine::progress::Progress;
 use tessera_http::base64;
+use tessera_http::client::Leave;
 use tessera_tasks::Error;
 use tessera_tasks::api::Upstream;
 
@@ -49,42 +50,62 @@ pub(crate) fn timed_out(e: &ureq::Transport) -> bool {
     })
 }
 
-/// Posts `body`. Gives the first choice and its tokens.
-fn first_choice(
-    url: &str,
-    api_key: Option<&str>,
-    timeout: Duration,
-    body: &Value,
-    who: &str,
-) -> Result<(Value, Option<usize>), Error> {
-    let mut req = tessera_http::client::AGENT
-        .post(url)
-        .timeout(timeout)
-        .set("Content-Type", "application/json");
-    if let Some(key) = api_key {
+/// A chat server answer, read on the call thread.
+enum Reply {
+    Text(String),
+    Status(u16, String),
+    Failed(ureq::Transport),
+    Cut(std::io::Error),
+}
+
+/// Posts `body` with an optional `key`, reading the answer whole.
+fn post(req: ureq::Request, key: Option<String>, timeout: Duration, body: String) -> Reply {
+    let mut req = req.timeout(timeout).set("Content-Type", "application/json");
+    if let Some(key) = key {
         req = req.set("Authorization", &format!("Bearer {key}"));
     }
-    let resp = match req.send_string(&serde_json::to_string(body)?) {
-        Ok(resp) => resp,
+    match req.send_string(&body) {
+        Ok(resp) => resp.into_string().map_or_else(Reply::Cut, Reply::Text),
         Err(ureq::Error::Status(code, resp)) => {
-            let text = resp.into_string().unwrap_or_default();
-            return Err(upstream(
-                gateway(code),
-                format!("{who} returned {code}"),
-                &text,
-            ));
+            Reply::Status(code, resp.into_string().unwrap_or_default())
         }
-        Err(ureq::Error::Transport(t)) => {
+        Err(ureq::Error::Transport(t)) => Reply::Failed(t),
+    }
+}
+
+/// The first choice and its tokens, until the client leaves.
+fn first_choice(
+    (url, leave): (&str, Leave),
+    (api_key, timeout): (Option<&str>, Duration),
+    body: &Value,
+    who: &str,
+    peer: Option<&tessera_http::Peer>,
+) -> Result<(Value, Option<usize>), Error> {
+    let (key, body) = (api_key.map(str::to_string), serde_json::to_string(body)?);
+    let call = move |req| post(req, key, timeout, body);
+    let stop = || crate::ideogram::awaited(peer);
+    let text = match tessera_http::client::stoppable(("POST", url, leave), call, stop)? {
+        Reply::Text(text) => text,
+        Reply::Status(code, text) => {
+            let what = format!("{who} returned {code}");
+            return Err(upstream(gateway(code), what, &text));
+        }
+        Reply::Failed(t) => {
             let status = if timed_out(&t) { 504 } else { 502 };
+            // Calls see plain URLs as `https`: show the given one.
+            let shown = t.to_string();
+            let cause = t.url().and_then(|u| shown.strip_prefix(&format!("{u}: ")));
+            let detail = format!("{url}: {}", cause.unwrap_or(&shown));
+            return Err(upstream(status, format!("{who} did not answer"), &detail));
+        }
+        Reply::Cut(e) => {
             return Err(upstream(
-                status,
-                format!("{who} did not answer"),
-                &t.to_string(),
+                502,
+                format!("{who} reply cut off"),
+                &e.to_string(),
             ));
         }
     };
-    let unread = |e: std::io::Error| upstream(502, format!("{who} reply cut off"), &e.to_string());
-    let text = resp.into_string().map_err(unread)?;
     let data: Value = serde_json::from_str(&text)
         .map_err(|_| upstream(502, format!("{who} answer is not JSON"), &text))?;
     let tokens = data
@@ -142,7 +163,7 @@ impl RemoteMagicPrompt {
     fn call(
         &self,
         [system_prompt, user_text]: [&str; 2],
-        images: &[Vec<u8>],
+        (images, peer): (&[Vec<u8>], Option<&tessera_http::Peer>),
         (seed, limit): (Option<u64>, Allowance),
     ) -> Result<Completion, Error> {
         let most = limit.tokens;
@@ -170,7 +191,8 @@ impl RemoteMagicPrompt {
         let url = format!("{}/chat/completions", self.base_url);
         let who = "magic-prompt server";
         let key = self.api_key.as_deref();
-        let (choice, tokens) = first_choice(&url, key, SERVER_TIMEOUT, &body, who)?;
+        let (choice, tokens) =
+            first_choice((&url, Leave::Cut), (key, SERVER_TIMEOUT), &body, who, peer)?;
         let text = match choice.get("finish_reason").and_then(Value::as_str) {
             Some("length") => Err(Fault::Long(format!("the answer passed {most} tokens"))),
             _ => Ok(message_text(&choice, who)?),
@@ -184,7 +206,7 @@ impl RemoteMagicPrompt {
 
     pub fn expand(&self, ask: &Ask, accept: &Accept) -> Result<Expansion, Error> {
         let call = |_: CallKind, text: [&str; 2], seed, limit| {
-            self.call(text, ask.references, (seed, limit))
+            self.call(text, (ask.references, ask.peer.as_ref()), (seed, limit))
         };
         expand_as_trained(&call, &self.prompts, ask, accept)
     }
@@ -308,7 +330,7 @@ impl HostedMagicPrompt {
         }
     }
 
-    fn chat(&self, messages: Value) -> Result<String, Error> {
+    fn chat(&self, messages: Value, peer: Option<&tessera_http::Peer>) -> Result<String, Error> {
         let mut body = json!({
             "model": self.preset.model,
             "messages": messages,
@@ -318,8 +340,9 @@ impl HostedMagicPrompt {
         if self.preset.json_mode {
             body["response_format"] = json!({"type": "json_object"});
         }
-        let key = Some(self.api_key.as_str());
-        let (choice, _) = first_choice(&self.url, key, HOSTED_TIMEOUT, &body, "OpenRouter")?;
+        let call = (Some(self.api_key.as_str()), HOSTED_TIMEOUT);
+        let (choice, _) =
+            first_choice((&self.url, Leave::Pooled), call, &body, "OpenRouter", peer)?;
         Ok(strip_code_fences(&message_text(&choice, "OpenRouter")?))
     }
 
@@ -334,14 +357,18 @@ impl HostedMagicPrompt {
             }
         };
         if !ask.references.is_empty() {
-            let resp = self.chat(i2i_messages(ask.prompt, ask.references, ask.sizes)?)?;
+            let messages = i2i_messages(ask.prompt, ask.references, ask.sizes)?;
+            let resp = self.chat(messages, ask.peer.as_ref())?;
             let caption = accepted(extract_instruction_caption(&resp), accept).map_err(fail)?;
             return Ok(Expansion {
                 caption,
                 brief: None,
             });
         }
-        let resp = self.chat(t2i_messages(ask.prompt, ask.aspect_ratio)?)?;
+        let resp = self.chat(
+            t2i_messages(ask.prompt, ask.aspect_ratio)?,
+            ask.peer.as_ref(),
+        )?;
         let caption = hosted_caption(&resp, self.strip_bboxes, accept).map_err(fail)?;
         Ok(Expansion {
             caption,

@@ -182,3 +182,13 @@ pub(crate) fn wanted(client: Option<&tessera_http::Peer>) -> Result<(), tessera_
     }
     Ok(())
 }
+
+/// [`wanted`], and the refusal once the server stops.
+pub(crate) fn awaited(client: Option<&tessera_http::Peer>) -> Result<(), tessera_tasks::Error> {
+    wanted(client)?;
+    if tessera_http::Drain::stopped() {
+        let stopping = "the server is stopping";
+        return Err(crate::http::Refused::new(503, "server_shutting_down", stopping).into());
+    }
+    Ok(())
+}

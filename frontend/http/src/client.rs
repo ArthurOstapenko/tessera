@@ -1,8 +1,12 @@
 //! HTTP client agents that use graviola for HTTPS.
 
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
-use std::sync::{Arc, LazyLock};
+use std::net::{Shutdown, TcpStream};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::Duration;
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -25,6 +29,121 @@ pub static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| builder().build());
 /// Agent builder that connects HTTPS URLs with graviola.
 pub fn builder() -> ureq::AgentBuilder {
     ureq::AgentBuilder::new().tls_connector(Arc::new(Tls))
+}
+
+/// How often a waiting call asks whether to stop.
+const TICK: Duration = Duration::from_millis(100);
+
+/// How a call ends when its caller stops waiting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leave {
+    /// Shut the socket, so the server can stop its work.
+    Cut,
+    /// Let the call end alone, on a pooled connection.
+    Pooled,
+}
+
+/// Runs `call` on its own thread until `stop` fails.
+pub fn stoppable<T: Send + 'static, E: From<io::Error>>(
+    (method, url, leave): (&str, &str, Leave),
+    call: impl FnOnce(ureq::Request) -> T + Send + 'static,
+    stop: impl Fn() -> Result<(), E>,
+) -> Result<T, E> {
+    stop()?;
+    let line = Arc::new(Line::default());
+    let request = match leave {
+        Leave::Pooled => AGENT.request(method, url),
+        Leave::Cut => {
+            let tls = as_tls(url);
+            let recorder = Arc::new(Recorder(line.clone(), tls.is_some()));
+            let agent = ureq::AgentBuilder::new().tls_connector(recorder).build();
+            agent.request(method, tls.as_deref().unwrap_or(url))
+        }
+    };
+    let (tx, rx) = mpsc::channel();
+    let run = move || drop(tx.send(catch_unwind(AssertUnwindSafe(|| call(request)))));
+    std::thread::Builder::new()
+        .name("http call".into())
+        .spawn(run)?;
+    loop {
+        match rx.recv_timeout(TICK) {
+            Ok(Ok(done)) => return Ok(done),
+            Ok(Err(panic)) => resume_unwind(panic),
+            Err(RecvTimeoutError::Timeout) => {
+                if let Err(e) = stop() {
+                    // A cut call's server sees the connection end.
+                    line.cut();
+                    return Err(e);
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("the call thread ended").into());
+            }
+        }
+    }
+}
+
+/// `url` as `https` with its port, if plain `http`.
+fn as_tls(url: &str) -> Option<String> {
+    // ureq hands sockets to TLS connectors only.
+    let rest = url
+        .get(7..)
+        .filter(|_| url[..7].eq_ignore_ascii_case("http://"))?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    // An IPv6 host holds colons: a port follows its bracket.
+    let port = host
+        .rsplit_once(':')
+        .filter(|(_, port)| !port.contains(']'));
+    Some(match port {
+        Some((_, port)) if !port.is_empty() => format!("https://{rest}"),
+        _ => format!("https://{}:80{path}", authority.trim_end_matches(':')),
+    })
+}
+
+/// The socket of one call, for another thread to shut.
+#[derive(Default)]
+struct Line {
+    socket: Mutex<Option<TcpStream>>,
+    cut: AtomicBool,
+}
+
+impl Line {
+    /// Shuts the socket. Later connections fail at once.
+    fn cut(&self) {
+        self.cut.store(true, Ordering::SeqCst);
+        let socket = self.socket.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(socket) = socket.as_ref() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+/// Keeps each socket in the line. Plain calls skip TLS.
+struct Recorder(Arc<Line>, bool);
+
+impl ureq::TlsConnector for Recorder {
+    fn connect(
+        &self,
+        dns_name: &str,
+        io: Box<dyn ureq::ReadWrite>,
+    ) -> Result<Box<dyn ureq::ReadWrite>, ureq::Error> {
+        let Recorder(line, plain) = self;
+        if let Some(socket) = io.socket() {
+            let kept = socket.try_clone()?;
+            *line.socket.lock().unwrap_or_else(PoisonError::into_inner) = Some(kept);
+        }
+        if line.cut.load(Ordering::SeqCst) {
+            return Err(io::Error::from(io::ErrorKind::ConnectionAborted).into());
+        }
+        match plain {
+            true => Ok(io),
+            false => Tls.connect(dns_name, io),
+        }
+    }
 }
 
 /// Missing CPU features among those graviola needs.

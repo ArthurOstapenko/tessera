@@ -78,15 +78,7 @@ impl Shared {
         gate.waiting.push_back(id);
         loop {
             let check = || -> Result<(), Error> {
-                crate::ideogram::wanted(peer)?;
-                if Drain::stopped() {
-                    return Err(Refused::new(
-                        503,
-                        "server_shutting_down",
-                        "the server is stopping",
-                    )
-                    .into());
-                }
+                crate::ideogram::awaited(peer)?;
                 ticket.waited(waited + since.elapsed())
             };
             if let Err(e) = check() {

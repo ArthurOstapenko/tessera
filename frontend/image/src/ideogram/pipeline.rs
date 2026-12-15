@@ -904,15 +904,7 @@ impl<J: Send + 'static> Queued<J> {
         let ready = Instant::now();
         worker.run_while(
             || {
-                super::wanted(peer.as_ref())?;
-                if Drain::stopped() {
-                    return Err(Refused::new(
-                        503,
-                        "server_shutting_down",
-                        "the server is stopping",
-                    )
-                    .into());
-                }
+                super::awaited(peer.as_ref())?;
                 crate::ideogram::queue::deadline(wait, waited + ready.elapsed())
             },
             move |p| {
