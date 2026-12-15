@@ -44,8 +44,10 @@ fn json_edit_batches() {
         ("three".to_string(), vec![vec![1, 2, 3], vec![0, 0, 0]]),
     ];
     assert_eq!(req.batch, batch);
-    let one = edit(json!({"prompt": "p", "images": [{"image_url": a}]})).unwrap();
+    let one = edit(json!({"prompt": "p", "images": [{"image_url": a}], "aspect_ratio": "16x9"}));
+    let one = one.unwrap();
     assert!(one.batch.is_empty() && one.references.len() == 1);
+    assert_eq!(one.size, Some((1360, 768)));
     let refused = [
         (
             json!({"prompt": "p", "images": [{"file_id": "file-1"}]}),
@@ -64,6 +66,18 @@ fn json_edit_batches() {
             "at least one",
         ),
         (json!({"prompt": [], "images": [[]]}), "list is empty"),
+        (
+            json!({"prompt": "p", "image": a, "aspect_ratio": "7:1"}),
+            "1:6 and 6:1",
+        ),
+        (
+            json!({"prompt": "p", "image": a, "size": "512x512", "aspect_ratio": "1:1"}),
+            "not both",
+        ),
+        (
+            json!({"prompt": "p", "image": a, "aspect_ratio": "4:-3"}),
+            "16:9 or 16x9",
+        ),
     ];
     for (body, want) in refused {
         let err = edit(body.clone()).unwrap_err();

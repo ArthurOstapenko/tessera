@@ -2,7 +2,7 @@
 
 use crate::ideogram::request::{named, prompts};
 use crate::ideogram::safety::Moderated;
-use crate::ideogram::schedule::MAX_IMAGE_PIXELS;
+use crate::ideogram::schedule::{MAX_IMAGE_PIXELS, aspect_size};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
@@ -171,6 +171,34 @@ pub fn parse_size(
     Ok(Some((w, h)))
 }
 
+/// `size`, else the size of `aspect_ratio` at the default pixels.
+fn sized(
+    (size, ratio): (Option<&str>, Option<&str>),
+    s: Sizes,
+    allow_rect: bool,
+    allow_none: bool,
+) -> Result<Option<(usize, usize)>, Response> {
+    let Some(ratio) = ratio else {
+        return parse_size(size, s, allow_rect, allow_none);
+    };
+    let wrong = |e: &str| bad(e, "aspect_ratio");
+    if size.is_some_and(|v| v != "auto") {
+        return Err(wrong("send `size` or `aspect_ratio`, not both"));
+    }
+    if !allow_rect {
+        return Err(wrong("this model makes square pictures: send `size`"));
+    }
+    let terms = ratio.split_once(':').or_else(|| ratio.split_once('x'));
+    let terms = terms.and_then(|(w, h)| Some((w.parse::<u64>().ok()?, h.parse::<u64>().ok()?)));
+    let Some(terms) = terms.filter(|&(w, h)| w > 0 && h > 0) else {
+        return Err(wrong(
+            "`aspect_ratio` must be two positive integers, as 16:9 or 16x9",
+        ));
+    };
+    let size = aspect_size(terms, s.default * s.default).map_err(|e| wrong(&e))?;
+    Ok(Some(size))
+}
+
 fn parse_bool_field(s: &str, name: &str) -> Result<bool, Response> {
     match s.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Ok(true),
@@ -297,6 +325,7 @@ struct JsonGeneration {
     prompt: Prompts,
     n: Option<usize>,
     size: Option<String>,
+    aspect_ratio: Option<String>,
     seed: Option<Value>,
     response_format: Option<String>,
     output_format: Option<Value>,
@@ -330,7 +359,12 @@ fn parse_generation(body: &[u8], sizes: Sizes) -> Result<Edit, Response> {
         seed: seed(r.seed.as_ref()).map_err(|e| bad(e, "seed"))?,
         format: file_format(r.output_format.as_ref(), r.output_compression.as_ref())
             .map_err(|(e, key)| bad(e, key))?,
-        size: parse_size(r.size.as_deref(), sizes, true, false)?,
+        size: sized(
+            (r.size.as_deref(), r.aspect_ratio.as_deref()),
+            sizes,
+            true,
+            false,
+        )?,
         ..ImageRequest::default()
     };
     Ok((r.knobs.apply(req)?, r.model, r.extra))
@@ -550,6 +584,7 @@ fn parse_multipart_edit(
     let mut seed_given = None;
     let mut output = [None, None];
     let mut size_str: Option<String> = None;
+    let mut aspect_ratio: Option<String> = None;
     let mut references = Vec::new();
     let mut mask = None;
     let mut change_reference = None;
@@ -634,6 +669,7 @@ fn parse_multipart_edit(
                 output[1] = Some(serde_json::from_str(text()?).unwrap_or(Value::Bool(false)));
             }
             "size" => size_str = Some(text()?.to_string()),
+            "aspect_ratio" => aspect_ratio = Some(text()?.to_string()),
             "n" => {
                 n = text()?.parse().map_err(|_| bad("invalid `n`", "n"))?;
             }
@@ -674,7 +710,12 @@ fn parse_multipart_edit(
         return Err(bad("at least one `image` is required", "image"));
     }
     count(Some(n), None)?;
-    let size = parse_size(size_str.as_deref(), sizes, allow_rect, true)?;
+    let size = sized(
+        (size_str.as_deref(), aspect_ratio.as_deref()),
+        sizes,
+        allow_rect,
+        true,
+    )?;
     let req = ImageRequest {
         prompt,
         n,
@@ -803,6 +844,7 @@ struct JsonEdit {
     change_reference: Option<JsonImage>,
     n: Option<usize>,
     size: Option<String>,
+    aspect_ratio: Option<String>,
     seed: Option<Value>,
     response_format: Option<String>,
     output_format: Option<Value>,
@@ -831,7 +873,12 @@ pub(crate) fn parse_json_edit(
         seed: seed(r.seed.as_ref()).map_err(|e| bad(e, "seed"))?,
         format: file_format(r.output_format.as_ref(), r.output_compression.as_ref())
             .map_err(|(e, key)| bad(e, key))?,
-        size: parse_size(r.size.as_deref(), sizes, allow_rect, true)?,
+        size: sized(
+            (r.size.as_deref(), r.aspect_ratio.as_deref()),
+            sizes,
+            allow_rect,
+            true,
+        )?,
         references,
         batch: batch.collect(),
         mask: r.mask.as_ref().map(|m| m.bytes("mask")).transpose()?,
