@@ -109,8 +109,7 @@ fn expired_job_drops() {
                 .then_some(())
                 .ok_or_else(|| "expired".into())
         };
-        let got = worker.run_while(check, |n| *n += 1);
-        assert!(got.is_err());
+        assert!(worker.run_while(check, |n| *n += 1).is_err());
         release.send(()).unwrap();
     });
     assert_eq!(worker.run(|n| *n).unwrap(), 0);

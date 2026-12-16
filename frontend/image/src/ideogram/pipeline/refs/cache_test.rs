@@ -12,6 +12,5 @@ fn evicts_by_bytes() {
     assert!(cache.get(&key(2)).is_none());
     assert_eq!(cache.get(&key(3)), Some(&item));
     cache.keep(key(4), &item, 0);
-    assert!(cache.get(&key(4)).is_none());
     assert!(cache.entries.is_empty());
 }

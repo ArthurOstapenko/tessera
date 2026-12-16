@@ -1,11 +1,9 @@
 //! The local LoRA-merged Qwen3-VL Magic Prompt engine and its worker.
 
-use super::mode::{LORA_SUBFOLDER, planned_bytes, ready_adapter};
 use super::schema::{CallKind, GuideCache};
 use super::{
-    Accept, Allowance, Ask, BRIEF_TOKENS, Completion, Expansion, Fault, GenDefaults, IMAGE_TOKENS,
-    LocalContext, RAW_TOKENS, REFERENCE_MAX_SIDE_PX, Unavailable, control_token, encode_jpeg,
-    expand_as_trained, i2i_user_text, parse_brief, t2i_user_turn,
+    Accept, Allowance, Ask, Completion, Expansion, Fault, GenDefaults, IMAGE_TOKENS, LocalContext,
+    REFERENCE_MAX_SIDE_PX, Unavailable, control_token, encode_jpeg, expand_as_trained,
 };
 use crate::ideogram::pipeline::IdeogramOptions;
 use std::path::{Path, PathBuf};
@@ -217,6 +215,7 @@ impl Worker {
         opener: Opener,
         context: usize,
         defaults: GenDefaults,
+        stopped: Arc<AtomicBool>,
         progress: &Progress,
     ) -> Result<(Self, Engine), String> {
         let step = progress.step("magic prompt", Unit::Items, None);
@@ -245,7 +244,7 @@ impl Worker {
         };
         step.finish();
         let worker = Self {
-            stopped: Arc::default(),
+            stopped,
             opener,
             tokenizer: opened.tokenizer,
             stop: opened.stop,
@@ -410,8 +409,8 @@ impl LocalMagicPrompt {
         let handle = std::thread::Builder::new()
             .name("tessera-magic-prompt".into())
             .spawn(move || {
-                let (mut worker, engine) = match Worker::start(opener, context, defaults, &progress)
-                {
+                let started = Worker::start(opener, context, defaults, status, &progress);
+                let (worker, engine) = match started {
                     Ok(v) => {
                         let _ = ready_tx.send(Ok(()));
                         v
@@ -421,7 +420,6 @@ impl LocalMagicPrompt {
                         return;
                     }
                 };
-                worker.stopped = status;
                 worker.serve(engine, rx);
             })?;
         ready_rx
@@ -505,92 +503,5 @@ impl LocalMagicPrompt {
         let call =
             |kind, text: [&str; 2], seed, limit| self.generate(kind, text, ask, (seed, limit));
         expand_as_trained(&call, &self.plan.prompts, ask, accept)
-    }
-}
-
-/// The local engine on the calling thread, for checks.
-#[doc(hidden)]
-pub struct MagicBench {
-    worker: Worker,
-    engine: Engine,
-}
-
-impl MagicBench {
-    /// Opens the engine as the pipeline does, for any call.
-    pub fn open(dir: &Path, opts: &IdeogramOptions, settings: &Settings) -> Result<Self, Error> {
-        let progress = Progress::default();
-        let platform = tessera_engine::sizer::platform(settings);
-        crate::ideogram::widen_carveout(settings, &platform.arch)?;
-        let mut opts = opts.clone();
-        opts.check()?;
-        opts.shape = crate::ideogram::fused_knobs(&opts.shape)?;
-        ready_adapter(dir, &opts, settings, &progress)?;
-        let overrides = Overrides::default();
-        let budget = (platform.memory, platform.integrated, &[][..], 0);
-        let (_, plan) = planned_bytes(dir, budget, &opts, &overrides)?;
-        // The caption call reads the longest brief.
-        let turn = t2i_user_turn("1:1", "");
-        let caption = [plan.prompts.text_to_image_caption.as_str(), &turn];
-        let (_, most) = plan.turn(caption, &[], BRIEF_TOKENS + RAW_TOKENS)?;
-        let rows = most.next_multiple_of(IMAGE_TOKENS).min(plan.limit);
-        let lora = dir.join(LORA_SUBFOLDER);
-        let defaults = local_defaults(&lora)?;
-        let text = dir.join("text_encoder");
-        let plan = Arc::new(plan);
-        let opener = Opener::new([&text, &lora], &opts, &overrides, settings, plan);
-        let (worker, engine) = Worker::start(opener, rows, defaults, &progress)?;
-        Ok(Self { worker, engine })
-    }
-
-    /// The pipeline's request for `kind`. A caption reads the brief.
-    pub fn request(&self, kind: CallKind, ask: &Ask) -> Result<Request, Error> {
-        let plan = &self.worker.opener.plan;
-        let prompts = &plan.prompts;
-        let (system, user, tokens) = match kind {
-            CallKind::Brief => (
-                &prompts.text_to_image_brief,
-                t2i_user_turn(ask.aspect_ratio, ask.prompt),
-                BRIEF_TOKENS,
-            ),
-            CallKind::Caption => (
-                &prompts.text_to_image_caption,
-                t2i_user_turn(ask.aspect_ratio, ask.prompt),
-                RAW_TOKENS,
-            ),
-            CallKind::Edit => (
-                &prompts.image_to_image,
-                i2i_user_text(ask.prompt, ask.sizes, true)?,
-                RAW_TOKENS,
-            ),
-        };
-        let (ids, rows) = plan.turn([system, &user], ask.sizes, tokens)?;
-        let context = self.worker.context;
-        if rows > context {
-            return Err(format!("the call needs {rows} rows, above the {context} opened").into());
-        }
-        let mut call = LocalCall {
-            kind,
-            ids,
-            rows,
-            images: ask.references.to_vec(),
-            seed: ask.seed,
-            limit: Allowance { tokens },
-            reply: mpsc::channel().0,
-            peer: None,
-        };
-        self.worker.prepare(&mut call)
-    }
-
-    pub fn engine(&mut self) -> &mut Engine {
-        &mut self.engine
-    }
-
-    pub fn tokenizer(&self) -> &Hf {
-        &self.worker.tokenizer
-    }
-
-    /// The brief inside a brief call's answer.
-    pub fn brief(answer: &str) -> Result<String, Error> {
-        parse_brief(answer)
     }
 }

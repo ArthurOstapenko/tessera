@@ -592,7 +592,7 @@ pub(crate) type Call<'a> =
 
 /// One prompt to expand.
 #[derive(Default)]
-pub struct Ask<'a> {
+pub(crate) struct Ask<'a> {
     pub prompt: &'a str,
     pub aspect_ratio: &'a str,
     pub references: &'a [Vec<u8>],

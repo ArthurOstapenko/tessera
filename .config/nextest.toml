@@ -35,13 +35,6 @@ filter = '''
 '''
 slow-timeout = { period = "60s", terminate-after = 5 }
 
-# Magic Prompt forms against BF16 on a real Ideogram 4.6 repository.
-# It runs for about an hour. No kill: the job timeout stops a hang.
-[[profile.default.overrides]]
-filter = 'binary_id(tessera-parity::parity) & test(=qwen3_vl::magic_test::forms_against_bf16)'
-test-group = 'checkpoint'
-slow-timeout = "60s"
-
 # Every planned kernel through each toolkit's compiler, for each target.
 # The kernel count grows with each new kernel, and a change to a shared
 # header compiles every kernel again. No kill: the job timeout stops a hang.

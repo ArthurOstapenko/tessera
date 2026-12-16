@@ -10,7 +10,7 @@ use tessera_tasks::guided::Guides;
 
 /// The three Magic Prompt calls.
 #[derive(Clone, Copy)]
-pub enum CallKind {
+pub(crate) enum CallKind {
     Brief,
     Caption,
     Edit,

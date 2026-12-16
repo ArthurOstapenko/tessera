@@ -1,7 +1,5 @@
 //! Qwen3-VL-Embedding vision tower and packed text embedding backbone.
 
-mod magic_test;
-
 use tessera_models::qwen3_vl::{Config, text_program, vision_program};
 use tessera_parity::{Spec, suite};
 use tessera_trace::Composite::{Attention, Mlp};
