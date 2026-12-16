@@ -20,7 +20,7 @@ fn ban_rule(mut rules: Rules, stop: &[u32], min_left: usize, words: Option<usize
 
 /// Walks `drafts` across a guide fork, splicing forced spans.
 #[allow(clippy::too_many_arguments)]
-pub fn walk_ff(
+pub(crate) fn walk_ff(
     guide: &dyn Guide,
     first: Rules,
     drafts: &[u32],

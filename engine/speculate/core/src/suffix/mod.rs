@@ -1,7 +1,10 @@
 //! Adaptive suffix-match drafting for speculative decoding.
 
+mod lookup;
 #[cfg(test)]
 mod suffix_test;
+
+pub use lookup::PromptLookup;
 
 use crate::spec_len::{BatchSkip, DFlashState, DFlashTiming, SkipEvent, SpecLen, SpecStats};
 use std::collections::HashMap;

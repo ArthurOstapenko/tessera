@@ -1,9 +1,9 @@
 //! Prompt lookup drafts that the target checks in its batch.
 
+use super::{SuffixCfg, SuffixState};
+use crate::guided::walk_ff;
 use tessera_engine_hooks::sample::plan::WalkPlan;
 use tessera_engine_hooks::{Allowed, Guide};
-use tessera_speculate_core::guided::walk_ff;
-use tessera_speculate_core::suffix::{SuffixCfg, SuffixState};
 
 /// Suffix matches over the tokens of one sequence.
 pub struct PromptLookup(SuffixState);
