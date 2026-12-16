@@ -48,7 +48,7 @@ pub use tessera_steps::{
     source_key,
 };
 pub(crate) use tessera_steps::{Crossing, Ring};
-pub use tessera_work::{Load, Ops};
+pub use tessera_work::{Load, Ops, Rate};
 pub use tree::{
     RING_CHUNK, T, Term, Tree, Wants, kept_row_widths, sliding_ring, sliding_ring_slack,
 };

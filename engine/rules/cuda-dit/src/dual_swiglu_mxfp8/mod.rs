@@ -7,8 +7,8 @@ use tessera_linear::io::{mxfp8_weight, rs_def, tile_weight};
 use tessera_linear::{MatmulBase, MmDims, check_mm_base_with, match_mm_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
-    load_key,
+    Arg, Compute, Draft, Kernel, Launch, Load, Needs, Rate, Read, Shape, Source, Step, T, Term,
+    Tree, load_key,
 };
 
 const SRC: &str = include_str!("kernel.cu");
@@ -121,7 +121,9 @@ fn dual_load(k: &CudaDualSwigluMxfp8, _: usize) -> Option<Load> {
     load.trip.loads = 10_240.0 / (group as f64 * 16.0);
     load.trip.width = 16.0;
     load.trip.fp8_flops = (2 * bm * 128 * 64 / group) as f64;
-    load.trip.mma = k.ws.map_or(0.0, |cfg| f64::from(cfg.gain) / 1000.0);
+    if let Some(cfg) = k.ws {
+        load.trip.mma = Rate(f64::from(cfg.gain) / 1000.0);
+    }
     Some(load)
 }
 

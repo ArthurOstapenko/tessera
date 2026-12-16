@@ -9,7 +9,8 @@ use tessera_linear::{MatmulBase, MmDims, check_mm_base_with, match_mm_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Compute, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree, load_key, sites,
+    Compute, Draft, Kernel, Launch, Load, Needs, Rate, Shape, Source, Step, T, Tree, load_key,
+    sites,
 };
 
 const SRC: &str = include_str!("kernel.cu");
@@ -228,7 +229,7 @@ fn ws_load(k: &CudaWsMm, rows: usize) -> Option<Load> {
     };
     let mut load = big.load(rows)?;
     load.group_bytes = smem(k.cfg) as f64;
-    load.trip.mma = f64::from(k.cfg.gain) / 1000.0;
+    load.trip.mma = Rate(f64::from(k.cfg.gain) / 1000.0);
     Some(load)
 }
 
