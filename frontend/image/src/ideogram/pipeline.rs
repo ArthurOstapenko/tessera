@@ -413,7 +413,8 @@ impl Ideogram46 {
             .map(tessera_overlay::adapters::Catalog::open)
             .transpose()?
             .map(|c| c.named(Arc::clone(&weights.dit.modules)));
-        let limit = opts.adapters.resident.unwrap_or(platform.memory / 4);
+        let share = platform.memory / adapters::CACHE_SHARE;
+        let limit = opts.adapters.resident.unwrap_or(share);
         let host_reserve = if platform.integrated {
             platform.memory.min(sizer::host_headroom())
         } else {

@@ -5,7 +5,7 @@ mod image_test;
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use tessera_image::fields::{Prompts, format_named, seed_text};
+use tessera_image::fields::{DEFAULT_COMPRESSION, Prompts, format_named, seed_text};
 use tessera_image::ideogram::{Extras, MaskMode};
 use tessera_tasks::Error;
 use tessera_tasks::api::{ImageRequest, Model, Painted};
@@ -70,7 +70,7 @@ pub struct Image {
     /// Negative text. Needs a --guidance other than 1.
     #[arg(flag = "--negative-prompt", value = "<text>", cli_only)]
     pub negative_prompt: Option<String>,
-    /// JPEG quality, 0 to 100, as OpenAI's output_compression.
+    /// JPEG quality 0 to 100, as output_compression: default 100.
     #[arg(flag = "--compression", value = "<0-100>", cli_only)]
     pub compression: Option<u64>,
     /// A .png, .jpg, .jpeg or .webp file. Batches add numbers.
@@ -108,7 +108,7 @@ fn file_format(out: Option<&Path>, compression: Option<u64>) -> Result<Format, U
         Some(Some("webp")) => "webp",
         Some(_) => return Err(Usage("-o needs a .png, .jpg, .jpeg or .webp file".into())),
     };
-    let named = format_named(name, compression.unwrap_or(100));
+    let named = format_named(name, compression.unwrap_or(DEFAULT_COMPRESSION));
     named.map_err(|(message, _)| Usage(message.replace("`output_compression`", "--compression")))
 }
 

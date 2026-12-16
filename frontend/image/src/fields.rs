@@ -125,6 +125,9 @@ pub fn drop_ignored(body: &[u8], strict: bool) -> Result<(Vec<u8>, Format), (Str
     Ok((Value::Object(kept).to_string().into_bytes(), format))
 }
 
+/// OpenAI's `output_compression` when a request leaves it out.
+pub const DEFAULT_COMPRESSION: u64 = 100;
+
 /// The picture format of `output_format` and `output_compression`.
 pub(crate) fn file_format(
     name: Option<&Value>,
@@ -137,7 +140,7 @@ pub(crate) fn file_format(
             .ok_or(("`output_format` must be a string".into(), "output_format"))?,
     };
     let level = match level {
-        None | Some(Value::Null) => 100,
+        None | Some(Value::Null) => DEFAULT_COMPRESSION,
         Some(v) => v.as_u64().unwrap_or(u64::MAX),
     };
     format_named(name, level)

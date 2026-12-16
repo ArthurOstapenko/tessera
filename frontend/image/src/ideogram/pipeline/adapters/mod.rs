@@ -703,6 +703,9 @@ impl Defaults {
     }
 }
 
+/// Without `--image-lora-cache-mib`, variants take device memory over this.
+pub(crate) const CACHE_SHARE: u64 = 4;
+
 /// Optional local catalog and byte budgets for loaded variants.
 #[derive(Clone, Debug, Default)]
 pub struct Options {
