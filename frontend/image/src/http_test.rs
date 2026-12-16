@@ -285,3 +285,16 @@ fn streams_in_order() {
     assert_eq!(kinds, [&p, &c, &p, &c].map(String::as_str));
     assert_eq!(fields[3], (json!(3), json!("webp")));
 }
+
+/// Seeds span `u64`, and -1 asks for a fresh one.
+#[test]
+fn seeds_and_formats() {
+    use crate::fields::{format_named, seed, seed_text};
+    assert_eq!(seed_text(" 18446744073709551615"), Ok(u64::MAX));
+    assert!(seed_text("-1").is_ok_and(|s| s < 1 << 32) && seed_text("-2").is_err());
+    for wrong in [json!(-2), json!(1.5), json!("7")] {
+        assert!(seed(Some(&wrong)).unwrap_err().contains("or -1"));
+    }
+    let lossless = format_named("webp", 99).unwrap_err();
+    assert_eq!(lossless.1, "output_compression");
+}

@@ -5,9 +5,10 @@ mod image_test;
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use tessera_image::fields::{Prompts, format_named, seed_text};
 use tessera_image::ideogram::{Extras, MaskMode};
 use tessera_tasks::Error;
-use tessera_tasks::api::{ImageRequest, Model, Painted, Prompts, seed_text};
+use tessera_tasks::api::{ImageRequest, Model, Painted};
 use tessera_tasks::png::{Format, encode_as, encode_tagged};
 use tessera_tasks::task::{Run, Sink, Task, Usage};
 
@@ -107,7 +108,7 @@ fn file_format(out: Option<&Path>, compression: Option<u64>) -> Result<Format, U
         Some(Some("webp")) => "webp",
         Some(_) => return Err(Usage("-o needs a .png, .jpg, .jpeg or .webp file".into())),
     };
-    let named = Format::named(name, compression.unwrap_or(100));
+    let named = format_named(name, compression.unwrap_or(100));
     named.map_err(|(message, _)| Usage(message.replace("`output_compression`", "--compression")))
 }
 

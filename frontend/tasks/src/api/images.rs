@@ -1,5 +1,5 @@
 //! Image requests and results.
-use super::{Error, Image, Refused, Sizes, fresh};
+use super::{Error, Image, Refused, Sizes};
 use serde_json::{Map, Value};
 use std::any::Any;
 
@@ -31,50 +31,6 @@ pub struct ImageRequest {
     pub negative_prompt: Option<String>,
     /// Fields that one painter reads. It parses them itself.
     pub extras: Map<String, Value>,
-}
-
-/// A request seed. -1 or none picks a fresh one.
-pub fn seed(given: Option<&Value>) -> Result<u64, String> {
-    match given {
-        None | Some(Value::Null) => Ok(u64::from(fresh())),
-        Some(v) if v.as_i64() == Some(-1) => Ok(u64::from(fresh())),
-        Some(v) => v.as_u64().ok_or_else(wrong_seed),
-    }
-}
-
-/// [`seed`] from form or flag text.
-pub fn seed_text(text: &str) -> Result<u64, String> {
-    match text.trim() {
-        "-1" => seed(None),
-        text => text.parse().map_err(|_| wrong_seed()),
-    }
-}
-
-fn wrong_seed() -> String {
-    let most = u64::MAX;
-    format!("`seed` must be an integer from 0 to {most}, or -1 for a random seed")
-}
-
-/// One prompt, or a batch, in a JSON image request.
-#[derive(Clone, Debug, serde::Deserialize)]
-#[serde(transparent)]
-pub struct Prompts(Value);
-
-impl Prompts {
-    /// The prompts in order. A batch must not be empty.
-    pub fn list(self) -> Result<Vec<String>, String> {
-        let one = |prompt: Value| match prompt {
-            Value::String(text) => Ok(text),
-            // As the reference writes captions: compact, in key order.
-            caption @ Value::Object(_) => Ok(caption.to_string()),
-            _ => Err("`prompt` takes text or a JSON caption object, or a list of those"),
-        };
-        match self.0 {
-            Value::Array(all) if all.is_empty() => Err("`prompt` list is empty".into()),
-            Value::Array(all) => all.into_iter().map(|p| Ok(one(p)?)).collect(),
-            prompt => Ok(vec![one(prompt)?]),
-        }
-    }
 }
 
 /// A picture and what its painter reports with it.

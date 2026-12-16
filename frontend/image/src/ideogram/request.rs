@@ -23,6 +23,7 @@ use tessera_engine::vae::TAPS;
 use tessera_overlay::adapters::{Choice, Policy};
 use tessera_tasks::Error;
 use tessera_tasks::api::{ImageRequest, Refused};
+use tessera_tasks::png::Format;
 use tessera_tokenize::hf::Hf;
 
 /// Ideogram fields of an image request, kept in its `extras`.
@@ -819,7 +820,7 @@ fn plan(req: &Request, rules: &Rules, render: bool, only: bool) -> Result<Plan, 
     // RGBA, then three copies of the base64 file.
     let count = (n as u64).saturating_mul(all.len() as u64);
     memory.rgba = pixels.saturating_mul(count).saturating_mul(4);
-    let most = req.format.most(out, plan.strict_mask);
+    let most = file_bytes(req.format, out, plan.strict_mask);
     memory.wire = most.saturating_mul(count).div_ceil(3).saturating_mul(4 * 3);
     if req.stream {
         // Events wait, beside two copies writing and two encoding.
@@ -835,6 +836,26 @@ fn plan(req: &Request, rules: &Rules, render: bool, only: bool) -> Result<Plan, 
     plan.bytes = memory;
     Ok(plan)
 }
+
+/// The most `format` file bytes for a `(width, height)` picture.
+fn file_bytes(format: Format, (width, height): (usize, usize), alpha: bool) -> u64 {
+    let pixels = (width * height) as u64;
+    let channels = if alpha { 4 } else { 3 };
+    match format {
+        // Stored deflate blocks hold about the raw bytes.
+        Format::Png => pixels * channels,
+        Format::Jpeg(_) => {
+            // A block: DC 22 bits, 63 AC 26 bits, stuffed.
+            let blocks = (width.div_ceil(8) * height.div_ceil(8)) as u64;
+            blocks * 3 * 2 * (22 + 63 * 26u64).div_ceil(8) + HEADERS
+        }
+        // Codes are 15 bits at most, one per channel.
+        Format::Webp => (pixels * channels * 15).div_ceil(8) + HEADERS,
+    }
+}
+
+/// Bytes of headers, tables and Huffman trees, generously.
+const HEADERS: u64 = 4096;
 
 /// RGBA16 and its rotated copy can coexist.
 fn decode_bytes((w, h): (usize, usize)) -> u64 {

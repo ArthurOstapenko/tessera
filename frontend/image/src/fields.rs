@@ -2,10 +2,11 @@
 
 use crate::http::{bad, parse_size, picture};
 use crate::ideogram::schedule::aspect_size;
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tessera_http::Response;
 use tessera_tasks::Error;
-use tessera_tasks::api::{Image, Painted, Sizes};
+use tessera_tasks::api::{Image, Painted, Sizes, fresh};
 use tessera_tasks::png::Format;
 
 /// `size`, else the size of `aspect_ratio` at the default pixels.
@@ -139,7 +140,32 @@ pub(crate) fn file_format(
         None | Some(Value::Null) => 100,
         Some(v) => v.as_u64().unwrap_or(u64::MAX),
     };
-    Format::named(name, level)
+    format_named(name, level)
+}
+
+/// OpenAI's `output_format` at `output_compression`. Errors name a field.
+pub fn format_named(name: &str, compression: u64) -> Result<Format, (String, &'static str)> {
+    let level = "output_compression";
+    let Some(quality) = u8::try_from(compression).ok().filter(|&c| c <= 100) else {
+        return Err((format!("`{level}` must be an integer from 0 to 100"), level));
+    };
+    let format = match name {
+        // As libjpeg, quality 0 reads as 1.
+        "jpeg" => return Ok(Format::Jpeg(quality.max(1))),
+        "png" => Format::Png,
+        "webp" => Format::Webp,
+        _ => {
+            let wrong = format!("`output_format` must be png, jpeg or webp, not {name}");
+            return Err((wrong, "output_format"));
+        }
+    };
+    match quality {
+        100 => Ok(format),
+        _ => Err((
+            format!("`{level}` below 100 needs jpeg: {name} is lossless here"),
+            level,
+        )),
+    }
 }
 
 /// OpenAI's `background` of `image`: transparent if any pixel is.
@@ -168,4 +194,48 @@ pub fn pictures(created: u64, images: Vec<Image>, format: Format) -> Result<Valu
     let painted: Vec<Painted> = images.into_iter().map(Painted::from).collect();
     let data: Result<_, _> = painted.iter().map(|p| picture(p, format)).collect();
     Ok(reply(created, data?, &painted, format))
+}
+
+/// A request seed. -1 or none picks a fresh one.
+pub fn seed(given: Option<&Value>) -> Result<u64, String> {
+    match given {
+        None | Some(Value::Null) => Ok(u64::from(fresh())),
+        Some(v) if v.as_i64() == Some(-1) => Ok(u64::from(fresh())),
+        Some(v) => v.as_u64().ok_or_else(wrong_seed),
+    }
+}
+
+/// [`seed`] from form or flag text.
+pub fn seed_text(text: &str) -> Result<u64, String> {
+    match text.trim() {
+        "-1" => seed(None),
+        text => text.parse().map_err(|_| wrong_seed()),
+    }
+}
+
+fn wrong_seed() -> String {
+    let most = u64::MAX;
+    format!("`seed` must be an integer from 0 to {most}, or -1 for a random seed")
+}
+
+/// One prompt, or a batch, in a JSON image request.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(transparent)]
+pub struct Prompts(Value);
+
+impl Prompts {
+    /// The prompts in order. A batch must not be empty.
+    pub fn list(self) -> Result<Vec<String>, String> {
+        let one = |prompt: Value| match prompt {
+            Value::String(text) => Ok(text),
+            // As the reference writes captions: compact, in key order.
+            caption @ Value::Object(_) => Ok(caption.to_string()),
+            _ => Err("`prompt` takes text or a JSON caption object, or a list of those"),
+        };
+        match self.0 {
+            Value::Array(all) if all.is_empty() => Err("`prompt` list is empty".into()),
+            Value::Array(all) => all.into_iter().map(|p| Ok(one(p)?)).collect(),
+            prompt => Ok(vec![one(prompt)?]),
+        }
+    }
 }

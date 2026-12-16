@@ -1,6 +1,8 @@
 //! HTTP helpers for `/v1/images/generations` (rectangular) and `/v1/images/edits`.
 
-use crate::fields::{Unread, file_format, reply, sized, streamed, unread};
+use crate::fields::{
+    Prompts, Unread, file_format, reply, seed, seed_text, sized, streamed, unread,
+};
 use crate::ideogram::pipeline::Ideogram46Worker;
 use crate::ideogram::request::{named, prompts};
 use crate::ideogram::safety::Moderated;
@@ -12,9 +14,7 @@ use std::time::Duration;
 use tessera_http::{Request, Response, base64, multipart_parts, openai_error};
 use tessera_overlay::adapters::{Choice, Command, Policy};
 use tessera_tasks::Error;
-use tessera_tasks::api::{
-    self, GenerateImage, ImageRequest, Painted, Prompts, Sizes, seed, seed_text,
-};
+use tessera_tasks::api::{self, GenerateImage, ImageRequest, Painted, Sizes};
 use tessera_tasks::png::{self, Format};
 use tessera_tasks::vision::decode_uri;
 

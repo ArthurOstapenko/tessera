@@ -18,31 +18,6 @@ pub enum Format {
 }
 
 impl Format {
-    /// OpenAI's `output_format` at `output_compression`. Errors name a field.
-    pub fn named(name: &str, compression: u64) -> Result<Format, (String, &'static str)> {
-        let level = "output_compression";
-        let Some(quality) = u8::try_from(compression).ok().filter(|&c| c <= 100) else {
-            return Err((format!("`{level}` must be an integer from 0 to 100"), level));
-        };
-        let format = match name {
-            // As libjpeg, quality 0 reads as 1.
-            "jpeg" => return Ok(Format::Jpeg(quality.max(1))),
-            "png" => Format::Png,
-            "webp" => Format::Webp,
-            _ => {
-                let wrong = format!("`output_format` must be png, jpeg or webp, not {name}");
-                return Err((wrong, "output_format"));
-            }
-        };
-        match quality {
-            100 => Ok(format),
-            _ => Err((
-                format!("`{level}` below 100 needs jpeg: {name} is lossless here"),
-                level,
-            )),
-        }
-    }
-
     /// The name OpenAI gives the format.
     pub fn name(self) -> &'static str {
         match self {
@@ -51,27 +26,7 @@ impl Format {
             Format::Webp => "webp",
         }
     }
-
-    /// The most file bytes for a `width` by `height` picture.
-    pub fn most(self, (width, height): (usize, usize), alpha: bool) -> u64 {
-        let pixels = (width * height) as u64;
-        let channels = if alpha { 4 } else { 3 };
-        match self {
-            // Stored deflate blocks hold about the raw bytes.
-            Format::Png => pixels * channels,
-            Format::Jpeg(_) => {
-                // A block: DC 22 bits, 63 AC 26 bits, stuffed.
-                let blocks = (width.div_ceil(8) * height.div_ceil(8)) as u64;
-                blocks * 3 * 2 * (22 + 63 * 26u64).div_ceil(8) + HEADERS
-            }
-            // Codes are 15 bits at most, one per channel.
-            Format::Webp => (pixels * channels * 15).div_ceil(8) + HEADERS,
-        }
-    }
 }
-
-/// Bytes of headers, tables and Huffman trees, generously.
-const HEADERS: u64 = 4096;
 
 /// The pixels as RGB, or RGBA with translucent pixels.
 fn pixels(image: &Image) -> Result<(Cow<'_, [u8]>, bool), Error> {

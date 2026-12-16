@@ -5,9 +5,9 @@ use crate::http::{Response, openai_error};
 use crate::wire::{self, Bag, Bagged, Refusal, bad, refuse};
 use serde::Deserialize;
 use serde_json::Value;
-use tessera_image::fields::{aspect_terms, aspect_within, drop_ignored, pictures};
+use tessera_image::fields::{Prompts, aspect_terms, aspect_within, drop_ignored, pictures, seed};
 use tessera_image::http::MOST_IMAGES;
-use tessera_tasks::api::{GenerateImage, Prompts, Sizes, seed};
+use tessera_tasks::api::{GenerateImage, Sizes};
 
 /// A simple painter's pictures, or its failure.
 type Painting = Result<Value, tessera_tasks::Error>;
