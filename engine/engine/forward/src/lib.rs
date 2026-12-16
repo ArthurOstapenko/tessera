@@ -1,5 +1,6 @@
 //! Multi-slot runner for step graphs with kept state.
 
+mod input;
 mod loaded;
 mod lower;
 #[cfg(test)]
@@ -13,9 +14,10 @@ mod offload_test;
 #[cfg(test)]
 mod step_graph_test;
 
+pub use input::{Input, Resident};
 pub use loaded::Loaded;
 pub use lower::Lower;
-pub use model::{Handoff, Input, Model, Resident};
+pub use model::{Handoff, Model};
 pub use offload::diffusers_offload;
 use tessera_engine_hooks::{
     Error, context_bucket, lanes, resolve_engine, row_bucket, stored_device,
