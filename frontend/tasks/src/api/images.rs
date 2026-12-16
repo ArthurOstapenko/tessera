@@ -102,12 +102,6 @@ pub trait GenerateImage: Send + Sync {
         None
     }
 
-    /// [`Self::generate_request`], with the caption Magic Prompt wrote for each picture.
-    fn generate_painted(&self, req: &ImageRequest) -> Result<Vec<Painted>, Error> {
-        let images = self.generate_request(req)?;
-        Ok(images.into_iter().map(Painted::from).collect())
-    }
-
     fn reserved_images(&self, req: &ImageRequest) -> Result<ReservedImages, Error> {
         Ok((self.generate_painted(req)?, Box::new(())))
     }
@@ -117,8 +111,8 @@ pub trait GenerateImage: Send + Sync {
         Err(Refused("this model cannot stream pictures".into(), "stream").into())
     }
 
-    /// Generates or edits images from a full `ImageRequest`.
-    fn generate_request(&self, req: &ImageRequest) -> Result<Vec<Image>, Error> {
+    /// Pictures for a full request, with what the painter reports.
+    fn generate_painted(&self, req: &ImageRequest) -> Result<Vec<Painted>, Error> {
         let refuse = |why: &str, field| Err(Refused(why.into(), field).into());
         if let Some(field) = req.extras.keys().next() {
             return Err(format!("this model does not read `{field}`").into());
@@ -137,6 +131,7 @@ pub trait GenerateImage: Send + Sync {
         let s = self.sizes();
         let (w, h) = req.size.unwrap_or((s.default, s.default));
         let size = s.check(w, h).map_err(|why| Refused(why, "size"))?;
-        self.generate(&req.prompt, req.n, req.seed, size)
+        let images = self.generate(&req.prompt, req.n, req.seed, size)?;
+        Ok(images.into_iter().map(Painted::from).collect())
     }
 }

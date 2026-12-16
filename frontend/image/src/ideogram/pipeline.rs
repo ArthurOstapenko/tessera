@@ -827,11 +827,7 @@ impl GenerateImage for Ideogram46Worker {
             size: Some((width, height)),
             ..ImageRequest::default()
         };
-        self.generate_request(&req)
-    }
-
-    fn generate_request(&self, req: &ImageRequest) -> Result<Vec<Image>, Error> {
-        let painted = self.generate_painted(req)?;
+        let painted = self.generate_painted(&req)?;
         Ok(painted.into_iter().map(|p| p.image).collect())
     }
 
