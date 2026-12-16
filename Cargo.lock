@@ -2423,6 +2423,7 @@ dependencies = [
  "tessera-frontend-registry",
  "tessera-frontend-settings",
  "tessera-http",
+ "tessera-image",
  "tessera-recipe",
  "tessera-routes",
  "tessera-script",

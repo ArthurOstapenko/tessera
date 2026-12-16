@@ -100,6 +100,22 @@ impl MagicMode {
         matches!(self, Self::Local | Self::Auto)
     }
 
+    /// The local mode a lowercase `--magic-prompt` value names.
+    fn word(mode: Option<&str>) -> Option<Self> {
+        match mode {
+            None | Some("auto") => Some(Self::Auto),
+            Some("off" | "false" | "0") => Some(Self::Off),
+            Some("local" | "on" | "true" | "1" | LORA_MAGIC_PROMPT) => Some(Self::Local),
+            Some(_) => None,
+        }
+    }
+
+    /// Whether `--magic-prompt` `mode` loads the local adapter weights.
+    pub fn needs_adapter(mode: Option<&str>, remote: bool) -> bool {
+        let mode = mode.map(str::to_ascii_lowercase);
+        !remote && Self::word(mode.as_deref()).is_some_and(|m| m.local())
+    }
+
     /// The mode the `--magic-prompt` flags pick.
     pub fn from_flags<'a>(given: &Given<'a>, secret: &Secret<'_>) -> Result<Self, String> {
         let names: Vec<&str> = PRESETS.iter().map(|p| p.name).collect();
@@ -138,16 +154,12 @@ impl MagicMode {
                 strip_bboxes,
             });
         }
-        let picked = match mode.as_deref() {
-            None | Some("auto") => Self::Auto,
-            Some("off" | "false" | "0") => Self::Off,
-            Some("local" | "on" | "true" | "1" | LORA_MAGIC_PROMPT) => Self::Local,
-            Some(other) => {
-                return Err(format!(
-                    "unsupported --magic-prompt `{other}` (use off, auto, local, {}, or --magic-prompt-url)",
-                    names.join(", ")
-                ));
-            }
+        let Some(picked) = Self::word(mode.as_deref()) else {
+            return Err(format!(
+                "unsupported --magic-prompt `{}` (use off, auto, local, {}, or --magic-prompt-url)",
+                mode.unwrap_or_default(),
+                names.join(", ")
+            ));
         };
         match url {
             Some(_) if picked == Self::Off => {

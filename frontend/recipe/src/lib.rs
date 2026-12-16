@@ -51,14 +51,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tessera_engine::progress::Progress;
 
-/// `magic_prompt` serve values that run its adapter locally.
-const LOCAL_MAGIC: [&str; 6] = ["auto", "local", "on", "true", "1", "qwen3-vl-lora"];
-
-/// Whether Magic Prompt needs local adapter weights.
-pub fn local_adapter(mode: Option<&str>, remote: bool) -> bool {
-    !remote && mode.is_none_or(|m| LOCAL_MAGIC.iter().any(|name| m.eq_ignore_ascii_case(name)))
-}
-
 /// Errors that stop a recipe from opening.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -264,7 +256,7 @@ impl Recipe {
         token: Option<&str>,
         progress: &Progress,
     ) -> Result<PathBuf, Error> {
-        self.weights_for((files, self.local_adapter()), cache, token, progress)
+        self.weights_for((files, true), cache, token, progress)
     }
 
     /// Fetches weights for the final serve flags.
@@ -296,15 +288,6 @@ impl Recipe {
             Some(file) => dir.join(file),
             None => dir,
         })
-    }
-
-    /// Whether serving runs an adapter, as local Magic Prompt does.
-    pub fn local_adapter(&self) -> bool {
-        let remote = self.serve.contains_key("magic_prompt_url");
-        match self.serve.get("magic_prompt") {
-            Some(toml::Value::Boolean(on)) => *on && !remote,
-            mode => local_adapter(mode.and_then(toml::Value::as_str), remote),
-        }
     }
 
     /// Each extra repository, fetched into `cache`, as a serve flag.

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tessera_engine::progress::Progress;
 use tessera_engine::wasm::{Module, Trace};
+use tessera_image::ideogram::pipeline::MagicMode;
 use tessera_recipe::kindling::Machine;
 use tessera_recipe::{Catalog, Files, Miss, Pick, Recipe};
 use tessera_serve::start::Options;
@@ -517,7 +518,7 @@ impl Source {
         };
         let adapters = match opts {
             Some(options) => needs_adapter(options),
-            None => recipe.is_none_or(Recipe::local_adapter),
+            None => recipe.is_none_or(recipe_adapter),
         };
         let (cache, token) = (self.cache.as_deref(), self.token.as_deref());
         match origin {
@@ -635,8 +636,21 @@ fn apply(options: &mut Options, flag: &str, value: Option<String>) -> Result<(),
 }
 
 pub(crate) fn needs_adapter(options: &Options) -> bool {
-    tessera_recipe::local_adapter(
+    MagicMode::needs_adapter(
         options.given("--magic-prompt"),
         options.given("--magic-prompt-url").is_some(),
     )
+}
+
+/// Whether serving `recipe` loads adapter weights.
+fn recipe_adapter(recipe: &Recipe) -> bool {
+    let flags = recipe.flags();
+    let given = |name| {
+        flags
+            .iter()
+            .find(|(f, _)| f == name)
+            .map(|(_, v)| v.as_deref())
+    };
+    let mode = given("--magic-prompt").flatten();
+    MagicMode::needs_adapter(mode, given("--magic-prompt-url").is_some())
 }

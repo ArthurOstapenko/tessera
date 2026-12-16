@@ -41,8 +41,7 @@ fn diffusers_folders() {
     let folders = owned(&["text_encoder", "tokenizer", "transformer", "vae"]);
     assert_eq!(wanted(&names, Some(&folders), true), keep);
     // Without a local adapter, its weights stay remote.
-    let local = crate::local_adapter(Some("off"), false);
-    let light = wanted(&names, Some(&folders), local);
+    let light = wanted(&names, Some(&folders), false);
     assert_eq!(light, [&keep[..2], &keep[4..]].concat());
 
     let manifests = owned(&[
