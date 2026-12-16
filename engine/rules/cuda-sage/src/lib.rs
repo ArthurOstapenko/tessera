@@ -177,7 +177,7 @@ struct Rope {
 
 impl Rope {
     fn of(r: &QkvRope) -> Rope {
-        let bits = [r.q.w_bf16, r.k.w_bf16, r.q.interleaved, r.q.cos_bf16];
+        let bits = [r.q.w_bf16, r.k.w_bf16, r.q.interleaved];
         let flags = bits
             .iter()
             .enumerate()
