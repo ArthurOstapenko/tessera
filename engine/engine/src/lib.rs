@@ -113,7 +113,7 @@ pub use tessera_lower::{
     Recipe, Report, SITES, Settings, Site, Slot, Tag, Wants, Weight, WeightShare, form,
     kept_row_widths, knob_table, knobs, labels, rules,
 };
-pub use tessera_mem::{block, bnb, ec_mxfp8, form as storage, mxfp8, trellis};
+pub use tessera_mem::{block, ec_mxfp8, form as storage, mxfp8, trellis};
 pub use tessera_mem::{mxfp8_rs, mxfp8_tile};
 pub use tessera_registry as registries;
 // The front end's name for `mtp`.

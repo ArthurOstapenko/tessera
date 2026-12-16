@@ -6,7 +6,6 @@
 )]
 
 pub mod block;
-pub mod bnb;
 mod buffer;
 pub mod ec_mxfp8;
 #[cfg(test)]
