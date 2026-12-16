@@ -167,7 +167,8 @@ fn open_ideogram(load: &Load, settings: Settings) -> Result<(), String> {
     opts.device_euler = load.on("--device-euler");
     opts.fp8_attention = load.on("--fp8-attention");
     let late = load.given("--fp8-attention-steps");
-    opts.fp8_attention_steps = late.and_then(|n| n.parse().ok());
+    let late = late.map(str::parse).transpose();
+    opts.fp8_attention_steps = late.map_err(|e| format!("--fp8-attention-steps: {e}"))?;
     opts.shape = o.knobs();
     opts.warm = o.warm;
     opts.snapback = !load.on("--no-snapback");
