@@ -42,7 +42,6 @@ tessera_kernel_registry::knob_table! {
     fp8_pv = 1, knob 0..=1;
     q_smem = 2, knob 0..=8;
     bf16_q_smem = 2, knob 0..=8;
-    rescale = 0, knob 0..=8;
     xpre = 1, knob 0..=1;
     full_tiles = 0, knob 0..=1;
 }
@@ -249,7 +248,7 @@ fn prep_load(k: &SagePrep, _: usize) -> Option<Load> {
     load_key = load_key((
         self.attn.load_key(),
         [self.fp8, self.y_bf16, self.xpre, self.full_tiles],
-        [self.q_smem, self.rescale],
+        self.q_smem,
     )),
     unproven,
     pdl,
@@ -260,7 +259,6 @@ struct SageAttend {
     y_bf16: bool,
     full_tiles: bool,
     q_smem: usize,
-    rescale: usize,
     /// Writes the `o` GEMM's MXFP8 tiles, not rows.
     xpre: bool,
 }
@@ -288,7 +286,7 @@ fn attn_emits(k: &SageAttend, form: &dyn Stored) -> bool {
 }
 
 fn attn_source_of(k: &SageAttend) -> Source {
-    let mut defs = vec![("SAGE_Q_SMEM", k.q_smem), ("SAGE_RESCALE", k.rescale)];
+    let mut defs = vec![("SAGE_Q_SMEM", k.q_smem)];
     let flags = [
         (!k.fp8, "SAGE_PV_BF16"),
         (k.y_bf16, "SAGE_Y_BF16"),
@@ -477,7 +475,6 @@ fn sage_ways(tree: &Tree, at: T, xpre: Option<[usize; 3]>) -> Option<Vec<Vec<Dra
             } else {
                 tune.bf16_q_smem()
             },
-            rescale: tune.rescale(),
             xpre: xpre.is_some(),
         };
         let reads = [Read::Draft(way.len() - 1), Read::Node(bounds)];

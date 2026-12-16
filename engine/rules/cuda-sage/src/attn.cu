@@ -11,9 +11,6 @@ using namespace tessera;
 #ifndef SAGE_Q_SMEM
 #define SAGE_Q_SMEM 2
 #endif
-#ifndef SAGE_RESCALE
-#define SAGE_RESCALE 0
-#endif
 
 #ifdef SAGE_Y_BF16
 using SageOut = u16;
@@ -28,9 +25,9 @@ constexpr float SA_NEG = -1e30f;
 constexpr float SA_CUT = -1e20f;
 // The highest P: 448 for FP8 codes, 1 for BF16.
 #ifdef SAGE_PV_BF16
-constexpr float SA_PEXP = -float(SAGE_RESCALE);
+constexpr float SA_PEXP = 0.0f;
 #else
-constexpr float SA_PEXP = 8.807354922057604f - float(SAGE_RESCALE);
+constexpr float SA_PEXP = 8.807354922057604f;
 #endif
 
 // A K tile with its INT8 row scales.
@@ -356,9 +353,6 @@ extern "C" __global__ __launch_bounds__(SG_THREADS, SG_ATTN_BLOCKS) void sage_at
         }
         x0 = fmaxf(m0, sa_quad(x0, false));
         x1 = fmaxf(m1, sa_quad(x1, false));
-        // Keep a stale max until scores pass it by 2^R.
-        x0 = (x0 > m0 + float(SAGE_RESCALE)) ? x0 : m0;
-        x1 = (x1 > m1 + float(SAGE_RESCALE)) ? x1 : m1;
         if (__any_sync(0xffffffffu, x0 > m0)) {
             float a = (m0 > SA_CUT) ? sa_exp2(m0 - x0) : 0.0f;
 #pragma unroll
