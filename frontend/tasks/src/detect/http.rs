@@ -1,9 +1,9 @@
 //! HTTP request decoding and JSON rendering for `POST /v1/detect`.
 
 use crate::api::{DetectRequest, Model};
-use crate::audio::multipart_parts;
 use crate::vision::decode_uri;
 use serde_json::{Value, json};
+use tessera_http::multipart_parts;
 use tessera_http::pct_bytes;
 
 /// HTTP error returned by `handle_detect`.

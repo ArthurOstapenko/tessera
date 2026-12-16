@@ -9,13 +9,12 @@ use crate::ideogram::{Extras, MaskMode, Revision};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
-use tessera_http::{Request, Response, base64, openai_error};
+use tessera_http::{Request, Response, base64, multipart_parts, openai_error};
 use tessera_overlay::adapters::{Choice, Command, Policy};
 use tessera_tasks::Error;
 use tessera_tasks::api::{
     self, GenerateImage, ImageRequest, Painted, Prompts, Sizes, seed, seed_text,
 };
-use tessera_tasks::audio::multipart_parts;
 use tessera_tasks::png::{self, Format};
 use tessera_tasks::vision::decode_uri;
 

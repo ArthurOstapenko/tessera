@@ -1,11 +1,9 @@
 //! Multipart parsing, dispatch, and formatting for speaker diarization.
 
-use super::{
-    TranscribeError, Transcription, decode_pcm, file_ext, multipart_parts, transcribe_audio,
-    trim_field,
-};
+use super::{TranscribeError, Transcription, decode_pcm, file_ext, transcribe_audio, trim_field};
 use crate::api::{Diarization, DiarizeRequest, Model, WordTimestamp};
 use serde::Serialize;
+use tessera_http::multipart_parts;
 
 /// Parsed audio transcription or diarization request fields.
 #[derive(Default)]

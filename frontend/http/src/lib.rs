@@ -6,11 +6,15 @@ pub mod client;
 mod client_test;
 #[cfg(test)]
 mod lib_test;
+mod multipart;
+#[cfg(test)]
+mod multipart_test;
 mod peer;
 mod refuse;
 mod wait;
 
 pub use base64::{decode as base64_decode, encode as base64};
+pub use multipart::{FormPart, multipart_parts};
 pub use peer::Peer;
 use peer::ROUTING;
 pub use refuse::openai_error;
