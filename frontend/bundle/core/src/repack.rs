@@ -814,18 +814,19 @@ pub(crate) fn repack_weight(
         }
         Weight::Filed(..) => unreachable!("filed weights materialized above"),
     };
-    let cores = std::thread::available_parallelism()
-        .map_err(|e| format!("cannot count CPU cores to repack weights: {e}"))?
-        .get();
-    let repack = |stride, window| repack_2d(src, stride, window, (target, cores));
     // Pre-sliced shares already hold only `[e_cnt, r_cnt, c_cnt]`.
     let packed = if share.is_some() && len_elems == e_cnt * r_cnt * c_cnt {
-        repack(c_cnt, [0, e_cnt * r_cnt, 0, c_cnt])
+        repack_2d(src, c_cnt, [0, e_cnt * r_cnt, 0, c_cnt], target)
     } else if e_cnt == 1 || (r0 == 0 && r_cnt == rows) {
-        repack(cols, [e0 * rows + r0, e_cnt * r_cnt, c0, c_cnt])
+        repack_2d(
+            src,
+            cols,
+            [e0 * rows + r0, e_cnt * r_cnt, c0, c_cnt],
+            target,
+        )
     } else {
         (e0..e0 + e_cnt)
-            .flat_map(|ei| repack(cols, [ei * rows + r0, r_cnt, c0, c_cnt]))
+            .flat_map(|ei| repack_2d(src, cols, [ei * rows + r0, r_cnt, c0, c_cnt], target))
             .collect()
     };
     Ok(Weight::Packed(target, packed))
@@ -856,12 +857,7 @@ pub(crate) fn run_chunks<S: Send>(
 }
 
 /// Packs a `[r_cnt, c_cnt]` window into `ec_mxfp8` without f32 staging.
-fn repack_ec_mxfp8(
-    src: Source<'_>,
-    stride: usize,
-    [r0, r_cnt, c0, c_cnt]: [usize; 4],
-    cores: usize,
-) -> Vec<u8> {
+fn repack_ec_mxfp8(src: Source<'_>, stride: usize, [r0, r_cnt, c0, c_cnt]: [usize; 4]) -> Vec<u8> {
     let row_out = (c_cnt / 32) * 33;
     if let Source::Form(f, b) = src
         && f.name() == "mxfp8"
@@ -881,7 +877,9 @@ fn repack_ec_mxfp8(
         return tessera_engine::ec_mxfp8::pack_mxfp8(&raw, r_cnt, c_cnt);
     }
     let mut raw = vec![0u8; r_cnt * row_out];
-    let threads = cores.min(r_cnt);
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .min(r_cnt);
     let tile = (r_cnt / (threads * 4)).clamp(1, 64);
     run_chunks(
         &mut raw,
@@ -898,18 +896,18 @@ fn repack_ec_mxfp8(
     tessera_engine::ec_mxfp8::pack_mxfp8(&raw, r_cnt, c_cnt)
 }
 
-/// Packs a `[r_cnt, c_cnt]` window into `target` on `cores` threads.
+/// Packs a `[r_cnt, c_cnt]` window into `target` in parallel.
 fn repack_2d(
     src: Source<'_>,
     stride: usize,
     [r0, r_cnt, c0, c_cnt]: [usize; 4],
-    (target, cores): (&'static dyn Load, usize),
+    target: &'static dyn Load,
 ) -> Vec<u8> {
     if r_cnt == 0 || c_cnt == 0 {
         return Vec::new();
     }
     if target.name() == "ec_mxfp8" && c_cnt.is_multiple_of(tessera_engine::ec_mxfp8::CHUNK) {
-        return repack_ec_mxfp8(src, stride, [r0, r_cnt, c0, c_cnt], cores);
+        return repack_ec_mxfp8(src, stride, [r0, r_cnt, c0, c_cnt]);
     }
     if target.name() == tessera_engine::mxfp8_tile::NAME && c_cnt.is_multiple_of(64) {
         return tessera_engine::mxfp8_tile::assemble(r_cnt, c_cnt, |r, blocks| {
@@ -919,7 +917,7 @@ fn repack_2d(
     if target.bytes(0) != 0 || !c_cnt.is_multiple_of(target.block()) {
         // Rows widen on all cores, then pack whole.
         let mut all = vec![0.0f32; r_cnt * c_cnt];
-        let rows = r_cnt.div_ceil(cores);
+        let rows = r_cnt.div_ceil(std::thread::available_parallelism().map_or(4, |n| n.get()));
         std::thread::scope(|s| {
             for (i, part) in all.chunks_mut(rows * c_cnt).enumerate() {
                 s.spawn(move || {
@@ -933,7 +931,9 @@ fn repack_2d(
     }
     let row_out = target.bytes(c_cnt);
     let mut out = vec![0u8; r_cnt * row_out];
-    let threads = cores.min(r_cnt);
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .min(r_cnt);
     let direct_mxfp8 = target.name() == "mxfp8" && c_cnt.is_multiple_of(32);
     // Dynamic row chunks keep fast and slow cores balanced.
     let tile = (r_cnt / (threads * 4)).clamp(1, 64);
