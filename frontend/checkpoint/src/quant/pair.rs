@@ -209,7 +209,7 @@ fn gguf_split_pair(
     raw_name: &str,
     scheme: &Scheme,
 ) -> Option<(String, Recipe, Vec<String>)> {
-    if !matches!(scheme, Scheme::Mixed | Scheme::Ideogram) {
+    if *scheme != Scheme::Mixed {
         return None;
     }
     let (stem, form, code_bytes): (_, &'static dyn Form, _) =
@@ -375,19 +375,12 @@ pub(crate) fn match_pair(
             fp8_layout(codes_shape, idx.shape(&scales)?, scheme.fp8_block())
     {
         let used = vec![raw_name.to_string(), scales.clone()];
-        // Ideogram weight-only FP8 keeps one F32 scale per row.
-        let bf16_scale = *scheme == Scheme::Ideogram
-            && !bare
-            && scales.ends_with(".weight_scale")
-            && idx.dtype(&scales) == Some("F32")
-            && matches!((codes_shape, idx.shape(&scales)?), ([out, _], [rows]) if out == rows);
         let recipe = Recipe::Fp8 {
             shape: codes_shape.to_vec(),
             codes: raw_name.to_string(),
             scales,
             block,
             per_outer,
-            bf16_scale,
             split: Split::Whole,
         };
         return Some((logical, recipe, used));
@@ -489,55 +482,5 @@ pub(crate) fn add_split(
         let sub = recipe.with_split(half.clone(), split);
         virtual_slices.push(Slice::new(name.clone(), half.clone(), sub.stored()));
         recipes.insert(name, sub);
-    }
-}
-
-/// Ideogram 4.6 text encoder FP8 marker or transformer class.
-pub(crate) fn is_ideogram(config_json: &str) -> bool {
-    let Ok(root) = serde_json::from_str::<serde_json::Value>(config_json) else {
-        return false;
-    };
-    let flag = |v: Option<&serde_json::Value>| {
-        v.and_then(|o| o.get("ideogram_fp8_weight_only"))
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
-    };
-    let class = root.get("_class_name").and_then(serde_json::Value::as_str);
-    flag(Some(&root))
-        || flag(root.get("quantization_config"))
-        || class == Some("Ideogram46Transformer2DModel")
-}
-
-pub(crate) fn round_bf16(x: f32) -> f32 {
-    f32::from(tessera_engine::Bf16::from(x))
-}
-
-/// Decodes one FP8 row into f32 using block scales.
-pub(crate) fn decode_fp8_row(
-    lut: &[f32; 256],
-    codes: &[u8],
-    scales: &[f32],
-    bk: usize,
-    dst: &mut [f32],
-) {
-    for ((out_blk, code_blk), &scale) in dst.chunks_mut(bk).zip(codes.chunks(bk)).zip(scales) {
-        for (o, &c) in out_blk.iter_mut().zip(code_blk) {
-            *o = lut[usize::from(c)] * scale;
-        }
-    }
-}
-
-/// Encodes one FP8 row to BF16 using block scales.
-pub(crate) fn encode_fp8_bf16_row(
-    lut: &[f32; 256],
-    codes: &[u8],
-    scales: &[f32],
-    bk: usize,
-    dst: &mut [u8],
-) {
-    for ((out_blk, code_blk), &scale) in dst.chunks_mut(bk * 2).zip(codes.chunks(bk)).zip(scales) {
-        for (pair, &c) in out_blk.as_chunks_mut::<2>().0.iter_mut().zip(code_blk) {
-            *pair = crate::offer::narrow(&(lut[usize::from(c)] * scale));
-        }
     }
 }

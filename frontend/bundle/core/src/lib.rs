@@ -747,12 +747,29 @@ pub fn config(
     })
 }
 
+/// Wraps a folder's offer for a family's own reads.
+pub type OfferHook =
+    fn(&Path, Box<dyn Offer>) -> Result<Box<dyn Offer>, Box<dyn Error + Send + Sync>>;
+
+tessera_frontend_registry::adopt! {
+    /// Every offer hook linked into this binary.
+    pub static OFFER_HOOKS: All<OfferHook>;
+}
+
+/// `offer` of `dir` through each registered hook.
+fn hooked(dir: &Path, mut offer: Box<dyn Offer>) -> Result<Box<dyn Offer>, Failure> {
+    for hook in OFFER_HOOKS.iter() {
+        offer = hook(dir, offer)?;
+    }
+    Ok(offer)
+}
+
 /// Opens `dir`'s weights through the checkpoint format registry.
 pub fn offer(
     dir: &Path,
     manifest: Option<&str>,
 ) -> Result<Box<dyn Offer>, Box<dyn Error + Send + Sync>> {
-    Ok(tessera_checkpoint::open(dir, manifest)?)
+    hooked(dir, tessera_checkpoint::open(dir, manifest)?)
 }
 
 /// As `offer`, honoring `overrides.target_vocab()` when set.
@@ -761,11 +778,11 @@ pub fn offer_for(
     manifest: Option<&str>,
     overrides: &Overrides,
 ) -> Result<Box<dyn Offer>, Box<dyn Error + Send + Sync>> {
-    Ok(tessera_checkpoint::open_with_vocab(
+    let vocab = overrides.target_vocab();
+    hooked(
         dir,
-        manifest,
-        overrides.target_vocab(),
-    )?)
+        tessera_checkpoint::open_with_vocab(dir, manifest, vocab)?,
+    )
 }
 
 /// Reads a model directory: `slots` sequences of `context` rows.

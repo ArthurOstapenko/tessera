@@ -1,5 +1,5 @@
 use crate::exlr8_fixture::{Entry, Tensor, bf16_bytes, bf16t, floats, refs, write as write_st};
-use crate::quant::{Quant, Scheme, scheme_of};
+use crate::quant::{Quant, Scheme};
 use crate::{File, Offer, Shards, Stored};
 use tessera_engine::storage::Form;
 use tessera_engine::{E4M3, block};
@@ -411,41 +411,8 @@ fn check_exlr8_mtp_3d() {
     assert_eq!(e1_gate, bf16_bytes(&[11.0, 12.0]));
 }
 
-const IDEO: &str = r#"{"_class_name":"Ideogram46Transformer2DModel"}"#;
-const IDEO_NV: &str = r#"{"_class_name":"Ideogram46Transformer2DModel","quantization_config":{"quant_method":"nvfp4"}}"#;
-
-/// Explicit configs win over the Ideogram marker and class.
-const SCHEMES: [(&str, Option<&str>, Scheme); 4] = [
-    (
-        r#"{"ideogram_fp8_weight_only":true}"#,
-        None,
-        Scheme::Ideogram,
-    ),
-    (IDEO, None, Scheme::Ideogram),
-    (IDEO_NV, None, Scheme::NvFp4),
-    (
-        IDEO,
-        Some(r#"{"quantization":{"quant_algo":"MXFP8"}}"#),
-        Scheme::MxFp8,
-    ),
-];
-
-/// Float and packed `row.weight` under the Ideogram FP8 marker.
-fn ideogram_rows(row: &[Tensor<'_>]) -> (Vec<f32>, Vec<u8>) {
-    let cfg = r#"{"ideogram_fp8_weight_only":true}"#;
-    let dir = stage_dir("ideo_fp8", Some(cfg), row);
-    let off = crate::open(&dir, None).unwrap();
-    (
-        off.floats("row.weight").unwrap(),
-        off.packed("row.weight").unwrap(),
-    )
-}
-
 #[test]
 fn pairs_nf4_and_fp8() {
-    for (cfg, hf, want) in SCHEMES {
-        assert_eq!(scheme_of(Some(cfg), hf), want, "{cfg}");
-    }
     assert_eq!(
         Scheme::parse(r#"{"quantization_config":{"quant_method":"bitsandbytes"}}"#),
         Some(Scheme::Bnb)
@@ -471,15 +438,12 @@ fn pairs_nf4_and_fp8() {
     )
     .into_bytes();
 
-    // Ideogram FP8 rounds the scale to BF16 first.
     let row_codes = [E4M3::from(1.5f32).0, E4M3::from(-2.0f32).0];
     let row_scales = [1.0 + 3.0 / 512.0, 0.25];
     let row = [
         spec("row.weight", "F8_E4M3", &[2, 1], row_codes.to_vec()),
         spec("row.weight_scale", "F32", &[2], floats(&row_scales)),
     ];
-    let want = [1.515_625, -0.5];
-    assert_eq!(ideogram_rows(&row), (want.to_vec(), bf16_bytes(&want)));
     let dir = stage_dir(
         "bnb_nf4",
         None,

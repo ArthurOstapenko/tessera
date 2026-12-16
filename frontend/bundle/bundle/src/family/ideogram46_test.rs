@@ -5,7 +5,7 @@ use crate::names::repo;
 use tessera_bundle_core::arch::parse_keys;
 use tessera_bundle_core::testing::{St, pin_form, rule_slices};
 use tessera_checkpoint::Stored;
-use tessera_engine::{Linear, Weight, form::named, ideogram46::*, qwen3_vl};
+use tessera_engine::{Bf16, E4M3, Linear, Weight, form::named, ideogram46::*, qwen3_vl};
 use tessera_overlay::OverlaySpec;
 use tessera_testkit::Scratch;
 
@@ -219,6 +219,36 @@ fn sizes_formats() {
             assert_eq!(matrices, 15);
         }
     }
+}
+
+/// Ideogram FP8 rows round scale, then value, to BF16.
+#[test]
+fn rounds_row_scales() {
+    let dir = Scratch::new("row-fp8");
+    let mut st = St::default();
+    let codes = [E4M3::from(1.5f32).0, E4M3::from(-2.0f32).0];
+    st.raw("row.weight", "F8_E4M3", &[2, 1], &codes);
+    st.f32("row.weight_scale", &[2], &[1.0 + 3.0 / 512.0, 0.25]);
+    st.write(&dir.join("t.safetensors"));
+    let read = |config: &str| {
+        std::fs::write(dir.join("config.json"), config).unwrap();
+        let offer = tessera_bundle_core::offer(&dir, None).unwrap();
+        let floats = offer.floats("row.weight").unwrap();
+        (floats, offer.packed("row.weight").unwrap())
+    };
+    let want = [1.515_625f32, -0.5];
+    let bf16: Vec<u8> = want
+        .iter()
+        .flat_map(|&v| Bf16::from(v).0.to_le_bytes())
+        .collect();
+    assert_eq!(
+        read(r#"{"ideogram_fp8_weight_only":true}"#),
+        (want.to_vec(), bf16)
+    );
+    // An explicit scheme wins over the marker.
+    let explicit =
+        r#"{"ideogram_fp8_weight_only":true,"quantization_config":{"quant_method":"fp8"}}"#;
+    assert_eq!(read(explicit).0, [1.5 * (1.0 + 3.0 / 512.0), -0.5]);
 }
 
 #[test]

@@ -5,11 +5,8 @@ mod pair;
 mod quant_test;
 
 use crate::file::{Error, File, Shards};
-use crate::offer::{Offer, Slice, Stored, e4m3_lut, for_row_strips, widen_floats};
-use pair::{
-    RawIndex, add_split, bare_expert, decode_fp8_row, encode_fp8_bf16_row, is_ideogram, match_pair,
-    round_bf16,
-};
+use crate::offer::{Offer, Slice, Stored, e4m3_lut, for_row_strips, narrow, widen_floats};
+use pair::{RawIndex, add_split, bare_expert, match_pair};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -30,6 +27,24 @@ const AUX_SUFFIXES: [&str; 6] = [
     ".kv_scale",
 ];
 
+/// Decodes one FP8 row into f32 using block scales.
+fn decode_fp8_row(lut: &[f32; 256], codes: &[u8], scales: &[f32], bk: usize, dst: &mut [f32]) {
+    for ((out_blk, code_blk), &scale) in dst.chunks_mut(bk).zip(codes.chunks(bk)).zip(scales) {
+        for (o, &c) in out_blk.iter_mut().zip(code_blk) {
+            *o = lut[usize::from(c)] * scale;
+        }
+    }
+}
+
+/// Encodes one FP8 row to BF16 using block scales.
+fn encode_fp8_bf16_row(lut: &[f32; 256], codes: &[u8], scales: &[f32], bk: usize, dst: &mut [u8]) {
+    for ((out_blk, code_blk), &scale) in dst.chunks_mut(bk * 2).zip(codes.chunks(bk)).zip(scales) {
+        for (pair, &c) in out_blk.as_chunks_mut::<2>().0.iter_mut().zip(code_blk) {
+            *pair = narrow(&(lut[usize::from(c)] * scale));
+        }
+    }
+}
+
 /// Quantization layout parsed from `config.json`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Scheme {
@@ -43,8 +58,6 @@ pub(crate) enum Scheme {
     NvFp4,
     /// Bitsandbytes 4-bit NF4/FP4 with blockwise absmax.
     Bnb,
-    /// Mixed, with FP8 row scales rounded as Ideogram 4.6 does.
-    Ideogram,
     /// Mixed per-tensor quantization such as `compressed-tensors` or `modelopt`.
     Mixed,
 }
@@ -99,26 +112,23 @@ impl Scheme {
     }
 
     pub(crate) fn allows_fp8(&self) -> bool {
-        matches!(
-            self,
-            Self::Fp8 { .. } | Self::NvFp4 | Self::Ideogram | Self::Mixed
-        )
+        matches!(self, Self::Fp8 { .. } | Self::NvFp4 | Self::Mixed)
     }
 
     pub(crate) fn allows_mxfp8(&self) -> bool {
-        matches!(self, Self::MxFp8 | Self::Ideogram | Self::Mixed)
+        matches!(self, Self::MxFp8 | Self::Mixed)
     }
 
     pub(crate) fn allows_mxfp4(&self) -> bool {
-        matches!(self, Self::MxFp4 | Self::Ideogram | Self::Mixed)
+        matches!(self, Self::MxFp4 | Self::Mixed)
     }
 
     pub(crate) fn allows_nvfp4(&self) -> bool {
-        matches!(self, Self::NvFp4 | Self::Ideogram | Self::Mixed)
+        matches!(self, Self::NvFp4 | Self::Mixed)
     }
 
     pub(crate) fn allows_nf4(&self) -> bool {
-        matches!(self, Self::Bnb | Self::Ideogram | Self::Mixed)
+        matches!(self, Self::Bnb | Self::Mixed)
     }
 
     pub(crate) fn fp8_block(&self) -> Option<[usize; 2]> {
@@ -178,8 +188,6 @@ pub(crate) enum Recipe {
         scales: String,
         block: [usize; 2],
         per_outer: bool,
-        /// Rounds scales and products to BF16, as the reference does.
-        bf16_scale: bool,
         split: Split,
     },
     /// Bitsandbytes 4-bit NF4/FP4 packed nibbles with per-block absmax.
@@ -242,20 +250,18 @@ pub(crate) struct Quant {
     recipes: HashMap<String, Recipe>,
 }
 
-/// Explicit quantization configs, then the Ideogram marker or class.
-pub(crate) fn scheme_of(config: Option<&str>, hf_quant: Option<&str>) -> Scheme {
-    (config.and_then(Scheme::parse))
-        .or_else(|| hf_quant.and_then(Scheme::parse_hf_quant))
-        .or_else(|| config.is_some_and(is_ideogram).then_some(Scheme::Ideogram))
-        .unwrap_or(Scheme::Mixed)
-}
-
 fn dir_scheme(dir: &Path) -> Scheme {
-    let read = |name| std::fs::read_to_string(dir.join(name)).ok();
-    scheme_of(
-        read("config.json").as_deref(),
-        read("hf_quant_config.json").as_deref(),
-    )
+    if let Ok(text) = std::fs::read_to_string(dir.join("config.json"))
+        && let Some(scheme) = Scheme::parse(&text)
+    {
+        return scheme;
+    }
+    if let Ok(text) = std::fs::read_to_string(dir.join("hf_quant_config.json"))
+        && let Some(scheme) = Scheme::parse_hf_quant(&text)
+    {
+        return scheme;
+    }
+    Scheme::Mixed
 }
 
 fn wrap_with(shards: Shards, scheme: Scheme) -> Result<Box<dyn Offer>, Error> {
@@ -498,7 +504,6 @@ impl Quant {
             scales,
             block: [bm, bk],
             per_outer,
-            bf16_scale,
             split,
         } = recipe
         else {
@@ -515,10 +520,7 @@ impl Quant {
         }
         let raw_rows = mat_rows * if *split == Split::Whole { 1 } else { 2 };
         let row_base = if *split == Split::Second { mat_rows } else { 0 };
-        let mut scale_vals = self.shards.floats(scales)?;
-        if *bf16_scale {
-            scale_vals.iter_mut().for_each(|s| *s = round_bf16(*s));
-        }
+        let scale_vals = self.shards.floats(scales)?;
         let scale_cols = inp.div_ceil(*bk);
         let scale_rows = raw_rows.div_ceil(*bm);
         let lut = e4m3_lut();
@@ -716,13 +718,7 @@ impl Quant {
     }
 
     fn decode_fp8(&self, recipe: &Recipe, rows: Option<(usize, usize)>) -> Result<Vec<f32>, Error> {
-        let mut vals = self.map_fp8_rows(recipe, rows, 1, decode_fp8_row)?;
-        if let Recipe::Fp8 { bf16_scale, .. } = recipe
-            && *bf16_scale
-        {
-            vals.iter_mut().for_each(|v| *v = round_bf16(*v));
-        }
-        Ok(vals)
+        self.map_fp8_rows(recipe, rows, 1, decode_fp8_row)
     }
 
     fn decode_nf4(&self, recipe: &Recipe, rows: Option<(usize, usize)>) -> Result<Vec<f32>, Error> {

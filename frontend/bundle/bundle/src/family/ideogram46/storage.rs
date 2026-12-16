@@ -1,12 +1,15 @@
 //! Resolve formats once and size the pinned graphs.
 
-use super::{Result, RowFp8, Transformer, build_transformer};
+use super::{CpResult, Result, RowFp8, Transformer, build_transformer};
 use crate::Overrides;
 use crate::family::qwen3_vl::{TextTaps, text_taps};
-use std::collections::BTreeMap;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::Arc;
+use tessera_checkpoint::{Error as CpError, Offer, Shards, Slice};
 use tessera_engine::ideogram46::{IN_CHANNELS, REF_CHANNELS};
-use tessera_engine::{Graph, Pins};
+use tessera_engine::{Bf16, E4M3, Filed, Graph, Pins};
 use tessera_overlay::adapters::Dynamic;
 use tessera_overlay::merge::SliceOp;
 use tessera_overlay::{Modules, OverlayFile, OverlaySpec};
@@ -380,4 +383,187 @@ pub(super) fn modules(graphs: [&Graph; 3]) -> Result<Modules> {
         names.extend(targets(graph)?.into_keys());
     }
     Ok(Modules::new(names))
+}
+
+tessera_bundle_core::arch::scatter! {
+    #[scatter(tessera_bundle_core::OFFER_HOOKS)]
+    static ROW_SCALED: tessera_bundle_core::OfferHook = row_scaled;
+}
+
+/// The Ideogram FP8 marker or transformer class, past explicit schemes.
+fn row_scaled_dir(dir: &Path) -> bool {
+    let read = std::fs::read_to_string(dir.join("config.json"));
+    let Some(root) = read
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    else {
+        return false;
+    };
+    let quant = (root.get("quantization_config"))
+        .or_else(|| root.pointer("/text_config/quantization_config"));
+    if quant.is_some_and(|q| q.get("quant_method").is_some())
+        || dir.join("hf_quant_config.json").is_file()
+    {
+        return false;
+    }
+    let marked = |v: Option<&Value>| {
+        v.and_then(|o| o.get("ideogram_fp8_weight_only")) == Some(&Value::Bool(true))
+    };
+    let class = root.get("_class_name").and_then(Value::as_str);
+    marked(Some(&root))
+        || marked(root.get("quantization_config"))
+        || class == Some("Ideogram46Transformer2DModel")
+}
+
+/// Wraps the offer of an Ideogram FP8 folder in [`RowScaled`].
+fn row_scaled(dir: &Path, inner: Box<dyn Offer>) -> Result<Box<dyn Offer>> {
+    if !row_scaled_dir(dir) {
+        return Ok(inner);
+    }
+    let shards = Shards::open(dir)?;
+    let mut rows = HashMap::new();
+    for slice in shards.slices() {
+        let Some(stem) = slice.name.strip_suffix(".weight") else {
+            continue;
+        };
+        let scale = format!("{stem}.weight_scale");
+        if let &[r, c] = slice.shape.as_slice()
+            && shards.dtype(&slice.name) == Some("F8_E4M3")
+            && shards.dtype(&scale) == Some("F32")
+            && shards.shape(&scale) == Some(&[r][..])
+            && shards.dtype(&format!("{scale}_inv")).is_none()
+        {
+            rows.insert(slice.name, [r, c]);
+        }
+    }
+    Ok(Box::new(RowScaled {
+        inner,
+        shards,
+        rows,
+    }))
+}
+
+/// Ideogram FP8: E4M3 codes, one F32 scale per row.
+struct RowScaled {
+    inner: Box<dyn Offer>,
+    shards: Shards,
+    /// `[rows, cols]` of each row-scaled weight.
+    rows: HashMap<String, [usize; 2]>,
+}
+
+impl RowScaled {
+    /// Rows `range` of row-scaled `name`, each value through `put`.
+    fn read<T: Copy + Default + Send>(
+        &self,
+        name: &str,
+        range: Option<(usize, usize)>,
+        put: impl Fn(Bf16) -> T + Sync,
+    ) -> Option<CpResult<Vec<T>>> {
+        let &[rows, cols] = self.rows.get(name)?;
+        let (first, count) = range.unwrap_or((0, rows));
+        if first.checked_add(count).is_none_or(|end| end > rows) {
+            let end = first.saturating_add(count);
+            let past = format!("{name}: rows {first}..{end} past {rows}");
+            return Some(Err(CpError::Format(past)));
+        }
+        if count * cols == 0 {
+            return Some(Ok(Vec::new()));
+        }
+        let (from, len) = ((first * cols) as u64, Some((count * cols) as u64));
+        let read = |codes: Vec<u8>, scales: Vec<f32>| {
+            let cores = std::thread::available_parallelism()
+                .map_err(|e| CpError::Format(format!("cannot count CPU cores: {e}")))?;
+            let mut out = vec![T::default(); count * cols];
+            let per = count.div_ceil(cores.get()) * cols;
+            std::thread::scope(|s| {
+                for (part, (dst, src)) in out.chunks_mut(per).zip(codes.chunks(per)).enumerate() {
+                    let (put, scales) = (&put, &scales[first + part * per / cols..]);
+                    s.spawn(move || {
+                        let rows = dst.chunks_mut(cols).zip(src.chunks(cols)).zip(scales);
+                        for ((dst, src), &scale) in rows {
+                            // As the reference: scale, then value, to BF16.
+                            let scale = f32::from(Bf16::from(scale));
+                            for (d, &c) in dst.iter_mut().zip(src) {
+                                *d = put(Bf16::from(f32::from(E4M3(c)) * scale));
+                            }
+                        }
+                    });
+                }
+            });
+            Ok(out)
+        };
+        let codes: CpResult<Vec<u8>> = self.shards.bytes_at(name, from, len);
+        let scales = self.shards.floats(&format!("{name}_scale"));
+        Some(codes.and_then(|codes| scales.and_then(|scales| read(codes, scales))))
+    }
+
+    fn bf16(&self, name: &str, rows: Option<(usize, usize)>) -> Option<CpResult<Vec<u8>>> {
+        let words = self.read(name, rows, |v| v.0.to_le_bytes())?;
+        Some(words.map(|w| w.concat()))
+    }
+}
+
+impl Offer for RowScaled {
+    fn slices(&self) -> Vec<Slice> {
+        self.inner.slices()
+    }
+
+    fn floats(&self, name: &str) -> CpResult<Vec<f32>> {
+        (self.read(name, None, f32::from)).unwrap_or_else(|| self.inner.floats(name))
+    }
+
+    fn float_rows(&self, name: &str, rows: (usize, usize)) -> CpResult<Vec<f32>> {
+        let read = self.read(name, Some(rows), f32::from);
+        read.unwrap_or_else(|| self.inner.float_rows(name, rows))
+    }
+
+    fn packed(&self, name: &str) -> CpResult<Vec<u8>> {
+        (self.bf16(name, None)).unwrap_or_else(|| self.inner.packed(name))
+    }
+
+    fn packed_rows(&self, name: &str, rows: (usize, usize)) -> CpResult<Vec<u8>> {
+        let read = self.bf16(name, Some(rows));
+        read.unwrap_or_else(|| self.inner.packed_rows(name, rows))
+    }
+
+    fn packed_share(&self, name: &str, rows: (usize, usize)) -> CpResult<Vec<u8>> {
+        let read = self.bf16(name, Some(rows));
+        read.unwrap_or_else(|| self.inner.packed_share(name, rows))
+    }
+
+    fn packed_axis(&self, name: &str, axis: u32, range: (usize, usize)) -> CpResult<Vec<u8>> {
+        match (self.rows.contains_key(name), axis) {
+            (true, 0) => self.packed_share(name, range),
+            (true, _) => self.packed(name),
+            (false, _) => self.inner.packed_axis(name, axis, range),
+        }
+    }
+
+    fn packed_axes(
+        &self,
+        name: &str,
+        axis0: (usize, usize),
+        inner: (u32, usize, usize),
+    ) -> CpResult<Vec<u8>> {
+        let Some(&[_, cols]) = self.rows.get(name) else {
+            return self.inner.packed_axes(name, axis0, inner);
+        };
+        if inner.0 == 1 && inner.1.checked_add(inner.2).is_none_or(|end| end > cols) {
+            let end = inner.1.saturating_add(inner.2);
+            let past = format!("{name}: axis 1 {}..{end} past {cols}", inner.1);
+            return Err(CpError::Format(past));
+        }
+        self.packed(name)
+    }
+
+    fn filed(&self, name: &str) -> Option<Arc<dyn Filed>> {
+        self.inner.filed(name)
+    }
+
+    tessera_checkpoint::forward_offer!(self.inner, name => name;
+        mixed_widths, is_decoded_float, i64s, origin, notes, max_readers);
+
+    fn raw_span(&self, name: &str) -> CpResult<Option<tessera_checkpoint::RawSpan>> {
+        self.inner.raw_span(name)
+    }
 }
