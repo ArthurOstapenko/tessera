@@ -634,7 +634,7 @@ const REGISTER_STEP: u32 = 8;
 
 /// `setmaxnreg.inc` waits forever unless launch holds the whole pool.
 fn pool_error(entry: &str, threads: usize, regs: u32) -> Option<String> {
-    let pool = BLOCK_REGISTERS / threads as u32 / REGISTER_STEP * REGISTER_STEP;
+    let pool = BLOCK_REGISTERS / threads.max(1) as u32 / REGISTER_STEP * REGISTER_STEP;
     (regs != pool).then(|| format!("`{entry}` uses setmaxnreg on {regs} registers, not {pool}"))
 }
 
