@@ -57,23 +57,18 @@ fn adaln_residual() {
     let gpu = cuda_run();
     let w = 4608;
     let graph = adaln_build(w, 0, DType::Bf16, 3);
-    let mut dev = test_dev(gpu.as_ref(), BF16_FORM);
+    let dev = test_dev(gpu.as_ref(), BF16_FORM);
     let x = pt(&[1, w], &vec![1.0; w], true);
     let weight = pt(&[w], &vec![1.0; w], true);
     let mut scales = vec![0.0; 4 * w];
     scales[w..2 * w].fill(197.0 / 65536.0);
     let m = pt(&[1, 4 * w], &scales, true);
     let inputs = [x.clone(), x, weight.clone(), weight, m];
-    for (legacy, expected) in [(false, 1.0), (true, 255.0 / 256.0)] {
-        if legacy {
-            dev.knobs.set("cuda_adaln:legacy_rms", 1).unwrap();
-        }
-        let plan = lower_has(&graph, &[(Rows, 1)], &dev, "cuda_adaln_fused_save");
-        if let Some(s) = &gpu {
-            let got = run_gpu(plan, s, &inputs);
-            assert!(as_f32(&got[0]).iter().all(|&y| y == expected));
-            assert!(as_f32(&got[1]).iter().all(|&y| y == 1.0));
-        }
+    let plan = lower_has(&graph, &[(Rows, 1)], &dev, "cuda_adaln_fused_save");
+    if let Some(s) = &gpu {
+        let got = run_gpu(plan, s, &inputs);
+        assert!(as_f32(&got[0]).iter().all(|&y| y == 1.0));
+        assert!(as_f32(&got[1]).iter().all(|&y| y == 1.0));
     }
 }
 

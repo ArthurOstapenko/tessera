@@ -203,12 +203,10 @@ TESSERA_FN float4 ad_residual4(float4 b, float4 x, float4 w, float4 g, float inv
     float4 sum = make_float4(
         fmaf(b.x * inv * w.x, g.x, x.x), fmaf(b.y * inv * w.y, g.y, x.y),
         fmaf(b.z * inv * w.z, g.z, x.z), fmaf(b.w * inv * w.w, g.w, x.w));
-#ifndef AD_LEGACY_RMS
     if (bf16) {
         uint2 bits = make_uint2(prim::to_bf16x2(sum.x, sum.y), prim::to_bf16x2(sum.z, sum.w));
         return ad_ld4(&bits, 0u, true);
     }
-#endif
     return sum;
 }
 
@@ -352,10 +350,8 @@ TESSERA_FN uint4 ad_post_sum8(
         fmaf(bhi.z * inv_b * whi.z, ghi.z, xhi.z),
         fmaf(bhi.w * inv_b * whi.w, ghi.w, xhi.w));
     uint4 packed = ad_pack_u4(slo, shi);
-#ifndef AD_LEGACY_RMS
     // Use the same residual for RMS and normalization.
     ad_unpack_u4(packed, slo, shi);
-#endif
     ss_s = ad_ss4(shi, ad_ss4(slo, ss_s));
     return packed;
 }
