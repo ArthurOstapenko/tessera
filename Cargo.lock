@@ -3523,6 +3523,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tessera-bundle",
+ "tessera-bundle-core",
  "tessera-checkpoint",
  "tessera-engine",
  "tessera-frontend-registry",

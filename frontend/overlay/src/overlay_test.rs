@@ -7,28 +7,19 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tessera_bundle as _;
+use tessera_bundle_core::testing::St;
 use tessera_checkpoint::{File, Offer, Torch};
 use tessera_engine::Bf16;
 
 fn save_st(path: &Path, meta: BTreeMap<String, String>, items: &[(&str, &str, &[usize], &[u8])]) {
-    let mut data = Vec::new();
-    let mut hdr = serde_json::Map::new();
+    let mut st = St::default();
     if !meta.is_empty() {
-        hdr.insert("__metadata__".into(), json!(meta));
+        st.meta(json!(meta));
     }
     for (name, dtype, shape, bytes) in items {
-        let start = data.len();
-        data.extend_from_slice(bytes);
-        hdr.insert(
-            (*name).into(),
-            json!({"dtype": dtype, "shape": shape, "data_offsets": [start, data.len()]}),
-        );
+        st.raw(name, dtype, shape, bytes);
     }
-    let hb = serde_json::to_vec(&hdr).unwrap();
-    let mut raw = (hb.len() as u64).to_le_bytes().to_vec();
-    raw.extend_from_slice(&hb);
-    raw.extend_from_slice(&data);
-    std::fs::write(path, raw).unwrap();
+    st.write(path);
 }
 
 fn f32_bytes(vals: &[f32]) -> Vec<u8> {
@@ -46,13 +37,14 @@ pub(crate) fn save_f32(
     meta: BTreeMap<String, String>,
     items: &[(&str, &[usize], &[f32])],
 ) {
-    let raw: Vec<_> = items.iter().map(|(_, _, d)| f32_bytes(d)).collect();
-    let st: Vec<_> = items
-        .iter()
-        .zip(&raw)
-        .map(|((n, s, _), b)| (*n, "F32", *s, b.as_slice()))
-        .collect();
-    save_st(path, meta, &st);
+    let mut st = St::default();
+    if !meta.is_empty() {
+        st.meta(json!(meta));
+    }
+    for (name, shape, vals) in items {
+        st.f32(name, shape, vals);
+    }
+    st.write(path);
 }
 
 fn base_file() -> Box<dyn Offer> {
@@ -221,35 +213,21 @@ fn merges_flux2_loras() {
     );
     let specs = [LoraSpec::new(p1, 1.0), LoraSpec::new(p2, 0.5)];
     let merged = LoraOffer::open(base_file(), &specs).unwrap();
+    let floats = |name: &str| merged.floats(&format!("{name}.weight")).unwrap();
     assert_eq!(
-        merged
-            .floats("transformer_blocks.0.attn.to_q.weight")
-            .unwrap(),
-        vec![2.5, 3.0, 3.0, 5.5]
-    );
-    assert_eq!(
-        merged
-            .floats("transformer_blocks.0.attn.to_k.weight")
-            .unwrap(),
-        vec![4.0, 7.0, 5.0, 9.0]
+        floats("transformer_blocks.0.attn.to_q"),
+        [2.5, 3.0, 3.0, 5.5]
     );
     assert_eq!(
-        merged
-            .floats("transformer_blocks.0.attn.norm_q.weight")
-            .unwrap(),
-        vec![1.5, 1.5]
+        floats("transformer_blocks.0.attn.to_k"),
+        [4.0, 7.0, 5.0, 9.0]
     );
-    assert_eq!(
-        merged.floats("norm_out.linear.weight").unwrap(),
-        vec![30.0, 30.0, 40.0, 40.0, 10.0, 10.0, 20.0, 20.0]
-    );
-    assert!(
-        merged
-            .filed("single_transformer_blocks.0.attn.to_out.weight")
-            .is_none()
-    );
-    assert!(merged.filed("proj_out.weight").is_some());
+    assert_eq!(floats("transformer_blocks.0.attn.norm_q"), [1.5, 1.5]);
+    let norm_out = [30.0, 30.0, 40.0, 40.0, 10.0, 10.0, 20.0, 20.0];
+    assert_eq!(floats("norm_out.linear"), norm_out);
     let to_out = "single_transformer_blocks.0.attn.to_out.weight";
+    assert!(merged.filed(to_out).is_none());
+    assert!(merged.filed("proj_out.weight").is_some());
     let whole = bf16_bytes(&[1.5; 10]);
     assert_eq!(merged.packed(to_out).unwrap(), whole);
     // Rank shares: rows on axis 0, else the whole tensor.

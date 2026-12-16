@@ -1,5 +1,6 @@
 use std::path::Path;
 use tessera_bundle::{Bundle, Weights, apply_overlays};
+use tessera_bundle_core::testing::St;
 use tessera_engine::decoder::{Config, stepper};
 use tessera_engine::form::{F32_FORM, named};
 use tessera_engine::shared::Swiglu;
@@ -27,18 +28,11 @@ fn toy(graph: Graph, held: Vec<Weight>, pins: Pins) -> Bundle {
 }
 
 fn write_st(path: &Path, items: &[(&str, &[usize], &[f32])]) {
-    let (mut data, mut hdr) = (Vec::new(), serde_json::Map::new());
+    let mut st = St::default();
     for (name, shape, vals) in items {
-        let start = data.len();
-        data.extend(vals.iter().flat_map(|v| v.to_le_bytes()));
-        hdr.insert(
-            (*name).into(),
-            serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [start, data.len()]}),
-        );
+        st.f32(name, shape, vals);
     }
-    let hb = serde_json::to_vec(&hdr).unwrap();
-    let raw = [&(hb.len() as u64).to_le_bytes()[..], &hb, &data].concat();
-    std::fs::write(path, raw).unwrap();
+    st.write(path);
 }
 
 #[test]
