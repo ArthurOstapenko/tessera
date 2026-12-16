@@ -1,5 +1,6 @@
-//! Ideogram 4.6 storage, fusion and LoRA checks.
+//! Ideogram 4.6 storage, fusion, LoRA and Magic Prompt checks.
 use super::ideogram46::{Layout, WeightPlan, permute_bytes, permute_cols, stage_bytes};
+use super::qwen3_vl::{chat_pixels, magic_forms};
 use crate::names::repo;
 use tessera_bundle_core::arch::parse_keys;
 use tessera_bundle_core::testing::{St, pin_form, rule_slices};
@@ -226,4 +227,28 @@ fn refuses_packing() {
     let err = stage_bytes(&fixture("narrow", false, &narrow), "mxfp8", "bf16");
     let err = err.unwrap_err().to_string();
     assert!(err.contains("in_channels is 64"), "{err}");
+}
+
+#[test]
+fn keeps_bf16_head() {
+    let int4 = Some("int4_g32");
+    assert_eq!(magic_forms(int4, Some("bf16")), (int4, Some("bf16")));
+    assert_eq!(magic_forms(int4, Some("mxfp8")), (int4, Some("mxfp8")));
+    assert_eq!(magic_forms(Some("bf16"), Some("bf16")), (None, None));
+    assert_eq!(
+        magic_forms(Some("bf16"), Some("mxfp8")),
+        (None, Some("mxfp8"))
+    );
+}
+
+/// Chat images shrink to the merged-token cap instead of failing.
+#[test]
+fn chat_pixels_capped() {
+    let dir = tessera_testkit::scratch(&format!("{}-qwen3-vl-pixels", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert_eq!(chat_pixels(&dir, 32), (65_536, 4_096 * 1024, 4_096));
+    let config = r#"{"size": {"shortest_edge": 4096, "longest_edge": 1000000}}"#;
+    std::fs::write(dir.join("preprocessor_config.json"), config).unwrap();
+    assert_eq!(chat_pixels(&dir, 32), (4_096, 976 * 1024, 976));
+    std::fs::remove_dir_all(dir).unwrap();
 }

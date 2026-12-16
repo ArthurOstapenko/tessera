@@ -69,8 +69,6 @@ pub mod nemotron_diar;
 pub mod nemotron_parse;
 pub mod qwen3_tts_codec;
 pub mod qwen3_vl;
-#[cfg(test)]
-mod qwen3_vl_test;
 pub mod qwen_image;
 pub mod qwen_image_vae;
 pub mod silero_vad;
