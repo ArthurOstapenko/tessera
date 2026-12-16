@@ -1,4 +1,4 @@
-use crate::vae::{TAPS, neighbours_rect, upsample_ids};
+use crate::vae::{TAPS, neighbours, upsample_ids};
 use tessera_interp::{Tensor as Data, run};
 use tessera_models_core::shared::port;
 use tessera_trace::DimName::Seqs;
@@ -45,7 +45,7 @@ fn fused_upsample() {
         let vals = |n: usize, k: f32| (0..n).map(|i| ((i * 7 % 11) as f32 - 5.0) * k).collect();
         let xs = Data::f32(vec![1, hu * wu, width as usize], vals(hu * wu * 3, 0.5));
         let wv = Data::f32(vec![2, (TAPS * width) as usize], vals(54, 0.25));
-        let near = Data::u32(vec![4 * hu * wu, 9], neighbours_rect([2 * hu, 2 * wu]));
+        let near = Data::u32(vec![4 * hu * wu, 9], neighbours([2 * hu, 2 * wu]));
         let up = Data::u32(vec![4 * hu * wu, 9], upsample_ids([hu, wu]));
         let got = run(&g, &[wv], 0, &[xs, near, up]).unwrap();
         assert_eq!(

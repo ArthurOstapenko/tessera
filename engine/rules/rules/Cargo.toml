@@ -11,7 +11,7 @@ tessera-composites = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
-tessera-registry = { workspace = true }
+tessera-kernel-registry = { workspace = true }
 tessera-attention = { workspace = true }
 tessera-cpu = { workspace = true }
 tessera-cuda-attention = { workspace = true }
@@ -29,6 +29,7 @@ tessera-cuda-rocm-attention = { workspace = true }
 tessera-cuda-rocm-qsa = { workspace = true }
 tessera-cuda-rocm-trellis = { workspace = true }
 tessera-cuda-sage = { workspace = true }
+tessera-cuda-trellis-moe = { workspace = true }
 tessera-device-linear = { workspace = true }
 tessera-fused = { workspace = true }
 tessera-hca = { workspace = true }

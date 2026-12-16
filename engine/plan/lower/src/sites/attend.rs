@@ -5,7 +5,7 @@ use crate::form::{Load, kv_read, plain, writable};
 use crate::kernels::Map;
 use crate::rule::{Attn, Draft, Read};
 use crate::tree::{T, Term, Tree};
-use tessera_graph::{DimName, Op, View};
+use tessera_graph::{Act, DimName, Op, Select, Stage, View};
 
 /// Attention with `scale` on the scores.
 #[derive(Clone, Copy, Debug)]
@@ -28,7 +28,7 @@ impl Pattern for Attend {
         let Term::Op(Op::Attend(a)) = &node.term else {
             return None;
         };
-        if a.tree {
+        if a.tree || a.slot_bias {
             return None;
         }
         let wide = |t: T| &tree.node(t).shape;
@@ -65,15 +65,10 @@ impl Pattern for Attend {
                 v_form: kv_read(tree.node(v).form),
                 out_form: writable(node.form),
             };
+            let site = Self::new(tree, a.scale, [q, k, v], sizes);
             return Some(Self {
-                scale: a.scale,
-                q,
-                k,
-                v,
-                q_form: plain(tree.node(q).form),
-                sizes,
-                rows: None,
                 packed: Some(node.args[3]),
+                ..site
             });
         }
         // Ragged kernels read every key, not a list.
@@ -114,15 +109,10 @@ impl Pattern for Attend {
                 v_form: kv_read(tree.node(v).form),
                 out_form: writable(node.form),
             };
+            let site = Self::new(tree, a.scale, [q, k, v], sizes);
             return Some(Self {
-                scale: a.scale,
-                q,
-                k,
-                v,
-                q_form: plain(tree.node(q).form),
-                sizes,
                 rows: Some([node.args[3], node.args[4]]),
-                packed: None,
+                ..site
             });
         }
         if a.picked {
@@ -139,9 +129,6 @@ impl Attend {
         let Term::Op(Op::Attend(a)) = &node.term else {
             return None;
         };
-        if a.tree {
-            return None;
-        }
         let site = Self::whole(tree, at).filter(|_| a.picked && !a.ragged)?;
         Some((site, node.args[3]))
     }
@@ -152,10 +139,7 @@ impl Attend {
         let Term::Op(Op::Attend(a)) = &node.term else {
             return None;
         };
-        if a.tree {
-            return None;
-        }
-        if a.sinks || a.rel_bias {
+        if a.tree || a.slot_bias || a.sinks || a.rel_bias {
             return None;
         }
         let wide = |t: T| &tree.node(t).shape;
@@ -187,8 +171,13 @@ impl Attend {
             v_form: plain(tree.node(v).form),
             out_form: writable(node.form),
         };
-        Some(Self {
-            scale: a.scale,
+        Some(Self::new(tree, a.scale, [q, k, v], sizes))
+    }
+
+    /// A site over `[q, k, v]`, neither ragged nor packed.
+    fn new(tree: &Tree, scale: f32, [q, k, v]: [T; 3], sizes: Attn) -> Self {
+        Self {
+            scale,
             q,
             k,
             v,
@@ -196,7 +185,7 @@ impl Attend {
             sizes,
             rows: None,
             packed: None,
-        })
+        }
     }
 
     /// The output's element count.
@@ -206,37 +195,24 @@ impl Attend {
 
     /// Scales `q`, then runs `kernel` over packed bounds.
     pub fn packed_draft(&self, kernel: impl Kernel + 'static) -> Option<Vec<Draft>> {
-        let bounds = self.packed?;
-        let out = self.out();
-        let scale = Map::scaled(self.scale, self.q_form);
-        let reads = [
-            Read::Draft(0),
-            Read::Node(self.k),
-            Read::Node(self.v),
-            bounds.into(),
-        ];
-        Some(vec![
-            Draft::new(scale, [self.q], out),
-            Draft::new(kernel, reads, out),
-        ])
+        Some(self.scaled(kernel, &[self.packed?]))
     }
 
     /// For ragged rows: scale `q`, run `kernel` over kept keys.
     pub fn ragged(&self, kernel: impl Kernel + 'static) -> Option<Vec<Draft>> {
-        let [slots, positions] = self.rows?;
+        Some(self.scaled(kernel, &self.rows?))
+    }
+
+    /// Scales `q`, then runs `kernel` on `q`, `k`, `v`, `extra`.
+    fn scaled(&self, kernel: impl Kernel + 'static, extra: &[T]) -> Vec<Draft> {
         let out = self.out();
         let scale = Map::scaled(self.scale, self.q_form);
-        let reads = [
-            Read::Draft(0),
-            Read::Node(self.k),
-            Read::Node(self.v),
-            slots.into(),
-            positions.into(),
-        ];
-        Some(vec![
+        let kv = [Read::Draft(0), Read::Node(self.k), Read::Node(self.v)];
+        let reads = kv.into_iter().chain(extra.iter().copied().map(Read::Node));
+        vec![
             Draft::new(scale, [self.q], out),
             Draft::new(kernel, reads, out),
-        ])
+        ]
     }
 }
 
@@ -399,10 +375,12 @@ pub struct GroupIndex {
     pub cfg: tessera_graph::GroupIndex,
     /// `[q, hw, kv, kg, ape, k_norm]`.
     pub reads: [T; 6],
-    /// Whole-sequence positions `[Seqs, Context]`.
+    /// Whole-sequence positions `[Seqs, Context]` or ragged logical positions `[Rows]`.
     pub positions: T,
     /// Ragged kept caches `[raw_state, group_cache]` and `slots`.
     pub state: Option<([u32; 2], T)>,
+    /// Tree-verify `[kv_positions, parents]` when `cfg.tree` is set.
+    pub tree: Option<[T; 2]>,
     pub seqs: usize,
     pub rows: Extent,
     pub context: usize,
@@ -428,10 +406,17 @@ impl Pattern for GroupIndex {
             return None;
         };
         if let (Some(rk), Some(gk)) = (cfg.raw_state, cfg.group_cache) {
-            let [q_t, hw_t, kv_t, kg_t, ape_t, kn_t, slots, positions] = node.args[..] else {
+            // Tree verify adds `[kv_positions, parents]`.
+            let (args, tree_ids) = match (cfg.tree, &node.args[..]) {
+                (true, [args @ .., kv_pos, parents]) => (args, Some([*kv_pos, *parents])),
+                (false, args) => (args, None),
+                _ => return None,
+            };
+            let &[q_t, hw_t, kv_t, kg_t, ape_t, kn_t, slots, positions] = args else {
                 return None;
             };
-            let q = tree.node(q_t);
+            let reads = [q_t, hw_t, kv_t, kg_t, ape_t, kn_t];
+            let q = tree.node(reads[0]);
             let &[_, heads, dim] = &q.shape[..] else {
                 return None;
             };
@@ -439,9 +424,10 @@ impl Pattern for GroupIndex {
             let (seqs, context) = (fixed[0], fixed[1]);
             return Some(Self {
                 cfg: *cfg,
-                reads: [q_t, hw_t, kv_t, kg_t, ape_t, kn_t],
+                reads,
                 positions,
                 state: Some(([rk, gk], slots)),
+                tree: tree_ids,
                 seqs,
                 rows: q.extents[0],
                 context,
@@ -464,6 +450,7 @@ impl Pattern for GroupIndex {
             reads: [q_t, hw_t, kv_t, kg_t, ape_t, kn_t],
             positions,
             state: None,
+            tree: None,
             seqs,
             rows: q.extents[1],
             context: ctx,
@@ -506,4 +493,84 @@ pub fn peel_row_slice(
         }
     }
     None
+}
+
+/// Indexer scores `permute(relu(q @ gather(keys)))` times head weights.
+#[derive(Clone, Copy, Debug)]
+pub struct Hits {
+    pub rows: usize,
+    pub out_keys: usize,
+    pub heads: usize,
+    pub dim: usize,
+    pub q: T,
+    pub by_head: T,
+    /// The appended key rows and their kept index.
+    pub keys: T,
+    pub kept: u32,
+    pub slots: T,
+}
+
+impl Pattern for Hits {
+    fn find(tree: &Tree, mut at: T) -> Option<Self> {
+        if matches!(tree.node(at).term, Term::Op(Op::View(View::Reshape(_)))) {
+            at = tree.node(at).args[0];
+        }
+        let mm_node = tree.node(at);
+        if mm_node.term != Term::Op(Op::Matmul) {
+            return None;
+        }
+        let (hits_perm, by_head) = (mm_node.args[0], mm_node.args[1]);
+        let perm_node = tree.node(hits_perm);
+        let Term::Op(Op::View(View::Permute(order))) = &perm_node.term else {
+            return None;
+        };
+        if perm_node.shape.len() != 3 || order.as_slice() != [0, 2, 1] {
+            return None;
+        }
+        let (rows, out_keys, heads) = (perm_node.shape[0], perm_node.shape[1], perm_node.shape[2]);
+        if tree.node(by_head).shape != [rows, 1, heads] || rows == 0 {
+            return None;
+        }
+        let relu = perm_node.args[0];
+        if tree.node(relu).term != Term::Stage(Stage::Act(Act::Relu)) {
+            return None;
+        }
+        let hits_node = tree.node(tree.node(relu).args[0]);
+        if hits_node.term != Term::Op(Op::Matmul) {
+            return None;
+        }
+        let (q, k_src) = (hits_node.args[0], hits_node.args[1]);
+        let &[q_rows, q_heads, dim] = &tree.node(q).shape[..] else {
+            return None;
+        };
+        if q_rows != rows || q_heads != heads {
+            return None;
+        }
+        let gather = tree.node(k_src);
+        if gather.term != Term::Op(Op::Select(Select::Gather)) {
+            return None;
+        }
+        let (keys, slots) = (gather.args[0], gather.args[1]);
+        let k_node = tree.node(keys);
+        let Term::Op(Op::Append(kept)) = k_node.term else {
+            return None;
+        };
+        let &[_, k_keys, k_dim] = &k_node.shape[..] else {
+            return None;
+        };
+        if k_keys != out_keys || k_dim != dim {
+            return None;
+        }
+        Some(Self {
+            rows,
+            out_keys,
+            heads,
+            dim,
+            q,
+            by_head,
+            keys,
+            kept,
+            slots,
+        })
+    }
 }

@@ -7,8 +7,8 @@ use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Op, Order};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain};
 use tessera_lower::{
-    Arg, Draft, Extent, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Read, Shape,
-    Source, Step, T, Term, Tree, load_key,
+    Arg, Draft, Extent, GUESS, Keeping, Kernel, Launch, Load, Read, Shape, Source, Step, T, Term,
+    Tree, load_key,
 };
 
 const KERNEL: &str = include_str!("cuda_conv.cu");
@@ -21,7 +21,7 @@ const ROWS_THREADS: usize = 32;
 const RTILE: usize = 16;
 const ROWS_SMEM: usize = 576;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "conv_span_cuda" as SpanTune;
     span_rows = SPAN_ROWS, knob 1..=65;
     span_rows = 28, chip "sm_121";
@@ -31,7 +31,7 @@ tessera_registry::knob_table! {
     fast_math = 1, knob 0..=1;
 }
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "conv_rows_cuda" as RowsTune;
     min_blocks, knob 1..=16, unset;
 }
@@ -82,9 +82,9 @@ fn form_bf16(form: &dyn Stored) -> Option<bool> {
     work = self.rows.most() * self.width * self.taps,
     guess = GUESS * 0.25,
     order = Order::PerConfig,
-    needs = conv_needs(self),
+    needs = needs(Backend::Cuda, self.smem(), self.threads()),
     accepts = conv_accepts,
-    emits = conv_emits,
+    emits = form_bf16(form) == Some(self.bf16(2)),
     source = conv_source(self),
     launches = conv_launches,
     load = conv_load,
@@ -102,7 +102,7 @@ fn form_bf16(form: &dyn Stored) -> Option<bool> {
         self.io_flags,
         (self.warps, self.rtile, self.min_blocks, self.fast_math),
     )),
-    commit = conv_commit,
+    commit = self.keeping.twin(|keeping| CudaConv { keeping, ..*self }),
     no_spare,
     pdl,
 )]
@@ -220,10 +220,6 @@ fn conv_source(k: &CudaConv) -> Source {
     cuda_conv_source_with(entry, defs)
 }
 
-fn conv_needs(k: &CudaConv) -> Needs {
-    needs(Backend::Cuda, k.smem(), k.threads())
-}
-
 fn conv_accepts(k: &CudaConv, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => form_bf16(form) == Some(k.bf16(0)),
@@ -232,14 +228,6 @@ fn conv_accepts(k: &CudaConv, input: usize, form: &dyn Stored) -> bool {
         4 if k.post == 2 || k.post == 3 => form_bf16(form) == Some(k.bf16(1)),
         _ => form.name() == F32_FORM.name(),
     }
-}
-
-fn conv_emits(k: &CudaConv, form: &dyn Stored) -> bool {
-    form_bf16(form) == Some(k.bf16(2))
-}
-
-fn conv_commit(k: &CudaConv) -> Option<KernelRef> {
-    k.keeping.twin(|keeping| CudaConv { keeping, ..*k })
 }
 
 fn conv_load(k: &CudaConv, _: usize) -> Option<Load> {

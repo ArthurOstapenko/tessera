@@ -14,7 +14,7 @@ use tessera_lower::{
 };
 
 // Off by default: group siblings whose BF16 outputs feed fusions.
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "cuda_mm_mxfp8_128_multi" as MultiTune;
     fused_readers = 0, knob 0..=1;
 }

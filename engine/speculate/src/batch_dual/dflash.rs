@@ -184,9 +184,6 @@ impl<'a> Round<'a, DFlash<'a>> {
         let exact = self.exact_reuse().then_some((snaps, 0, peak));
         self.core
             .retire(slot, if self.reuse { history } else { Vec::new() }, exact);
-        let idle =
-            self.active.is_empty() && self.prefilling.is_empty() && self.core.waiting.is_empty();
-        self.core.maybe_shrink_kv_pool(idle);
     }
 
     fn trim_suffix_drafts(&mut self) -> bool {
@@ -475,7 +472,7 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
     }
 
     fn admit_local(r: &mut Round<'a, Self>, busy: bool) -> Vec<Admitted> {
-        admit_kept_queue(&mut r.core, busy, r.reuse)
+        admit_kept_queue(&mut r.core, &mut (), busy, r.reuse)
     }
 
     fn admit(r: &mut Round<'a, Self>, admitted: Vec<Admitted>, follower: bool) -> Res<()> {
@@ -483,6 +480,12 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
     }
 
     fn prefill(r: &mut Round<'a, Self>) -> Res<usize> {
+        if r.prefilling
+            .iter()
+            .any(|s| s.request.prompt_logprobs.is_some())
+        {
+            return r.prefill_prompt_lp();
+        }
         if r.prefilling.iter().any(is_sampled_final) {
             return r.prefill_sampled_finals();
         }
@@ -659,14 +662,15 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             adopt: told,
             mut request,
             mut sink,
+            guided: has_guide,
         } = item;
-        let limit = if r.core.target.has_slot_visual(slot) {
+        let limit = if r.core.target.has_slot_visual(slot) || request.prompt_logprobs.is_some() {
             0
         } else {
             usize::from(r.reuse) * request.tokens.len().saturating_sub(1)
         };
         let exact = r.exact_reuse();
-        if follower {
+        if follower && r.core.target.rank().is_none() {
             r.core.grow_target_kv(request.tokens.len());
         }
         let adopt = if !follower {
@@ -689,8 +693,13 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         let target = &mut *r.core.target;
         r.draft.snaps.adopt(target, slot, adopt, &tokens[..skip])?;
         notify_kept(&mut sink, skip);
-        let (guided, sampler, emitted, cancelled, early) =
-            guided::settle_admitted(&mut request, &mut sink, r.core.max_ctx);
+        let (guided, sampler, emitted, cancelled, early) = crate::guided_wire::sync_admit(
+            r.core.target,
+            has_guide,
+            &mut request,
+            &mut sink,
+            r.core.max_ctx,
+        )?;
         if early.is_some() || (r.core.target.rank().is_none() && cancelled) {
             return Ok(None);
         }
@@ -714,6 +723,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             sink,
             pos: skip,
             start_pos: skip,
+            prompt_lp_sent: 0,
             d,
         }))
     }

@@ -10,8 +10,8 @@ description = "CUDA packed attention with INT8 QK and FP8 or BF16 PV"
 tessera-cuda-head = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
+tessera-kernel-registry = { workspace = true }
 tessera-lower = { workspace = true }
-tessera-registry = { workspace = true }
 
 [dev-dependencies]
 tessera-gpukit = { workspace = true }

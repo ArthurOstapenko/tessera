@@ -230,7 +230,7 @@ impl Load for MlaInt4 {
     }
 }
 
-form!(MlaInt4);
+form!("int4" => MlaInt4);
 
 /// Element `i` of an `int4_512` NoPE MLA KV buffer.
 #[helper("form_int4_512")]
@@ -274,7 +274,7 @@ impl Load for MlaInt4NoPe {
     }
 }
 
-form!(MlaInt4NoPe);
+form!("int4_512" => MlaInt4NoPe);
 
 /// Element `i` of `int4_g32_screen` records, as its INT4 value.
 #[helper("form_screen")]
@@ -651,17 +651,17 @@ impl Load for Mxfp8TileRs {
     }
 }
 
-form!(Mxfp8TileRs);
-form!(EcMxfp8);
-form!(Mxfp8Rs);
-form!(Mxfp8Tile);
-form!(Int4Bf16);
-form!(Nvfp4Mma);
-form!(Screen);
+form!("mxfp8_tile_rs" => Mxfp8TileRs);
+form!("ec_mxfp8" => EcMxfp8);
+form!("mxfp8_rs" => Mxfp8Rs);
+form!("mxfp8_tile" => Mxfp8Tile);
+form!("int4_g32_bf16" => Int4Bf16);
+form!("nvfp4_mma" => Nvfp4Mma);
+form!("int4_g32_screen" => Screen);
 
 macro_rules! register_blocks {
-    ($(($name:ident, $($rest:tt)*),)*) => {
-        $(form!(tessera_mem::block::$name);)*
+    ($(($name:ident, $text:literal, $($rest:tt)*),)*) => {
+        $(form!($text => tessera_mem::block::$name);)*
     };
 }
 

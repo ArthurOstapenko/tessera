@@ -5,9 +5,6 @@ mod chain;
 mod knobs_test;
 mod mma;
 pub(crate) mod moe;
-mod moe_decode;
-mod moe_decode_plain;
-mod moe_prefill;
 mod moe_split;
 #[cfg(test)]
 mod moe_split_test;
@@ -15,16 +12,20 @@ mod prep_fuse;
 #[cfg(test)]
 mod prep_fuse_test;
 mod reduce;
+mod rocm_mma;
 mod tune;
 
 use tune::PreSkTune;
 
-pub use chain::{MixSite, match_mix};
+pub use chain::{CodedChain, MixSite, match_mix, walk_chain};
 pub use mma::{TrellisMma, TrellisPreMma};
-pub use moe::{coded_compute, parse_trellis, prefill_min_rows};
-pub use prep_fuse::{PrepCfg, plan_trellis_pre, resolve_tile, rocm_dense_pick};
+pub use moe::{coded_compute, down_two_phase, group_draft, parse_trellis, prefill_min_rows};
+pub use moe_split::wide_k2_def;
+pub use prep_fuse::resolve_tile;
+pub(crate) use prep_fuse::{PrepCfg, plan_trellis_pre, rocm_dense_pick};
 pub use reduce::TrellisPrep;
 pub(crate) use reduce::TrellisRedEpi;
+pub use rocm_mma::{DOT_CUH, rocm_trellis_source};
 pub(crate) use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs, sm_arch};
 use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, RocmSource, cuda_needs, pick_divisor};
@@ -32,9 +33,9 @@ pub(crate) use tessera_linear::trellis_form::{
     arg_bits, dense_pick_cuda, elem, is_k2_form, is_q7x, max_tiles, meta_len, mx8_codes,
 };
 pub use tessera_linear::trellis_form::{dense_pick, find_matmul};
-use tessera_linear::{Epi, match_cuda_site};
+use tessera_linear::{Epi, match_trellis_site};
 use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Tree};
-pub use tune::{DtrTune, plan_target, pre_sk_splits};
+pub use tune::{DtrTune, any_knob_set, plan_target, pre_sk_splits};
 
 const TRELLIS: &str = include_str!("mma.cu");
 const PREFILL: &str = include_str!("prefill.cu");
@@ -55,15 +56,24 @@ tessera_device::device_module!(
 /// Split groups a matmul of 16 rows or fewer targets.
 pub(crate) const TARGET_GROUPS: usize = 288;
 
-pub fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> usize {
+/// A user split count must divide `ibs` and fit `cap`.
+fn user_splits(want: usize, ibs: usize, cap: usize) -> Result<usize, String> {
+    if want <= cap && ibs.is_multiple_of(want) {
+        return Ok(want);
+    }
+    Err(format!(
+        "splits={want} (requires a divisor of {ibs} K blocks, at most {cap})"
+    ))
+}
+
+pub fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> Result<usize, String> {
     let tune = DtrTune::at(&tree.knobs, plan_target(tree, m), rule);
     let ibs = k / BLOCK;
     if let Some(want) = tune.splits() {
-        let cap = ibs.clamp(1, 16);
-        return pick_divisor(ibs, want.clamp(1, cap), cap);
+        return user_splits(want, ibs, ibs.clamp(1, 16));
     }
     if m > tune.split_max_rows() || ibs <= 1 {
-        return 1;
+        return Ok(1);
     }
     let ob = n / BLOCK;
     let no_split_ob = tune.no_split_min_ob();
@@ -72,7 +82,7 @@ pub fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> usize {
         && ob >= no_split_ob
         && (m <= tune.no_split_max_rows() || (m <= mid_rows && ibs <= tune.no_split_mid_max_ibs()))
     {
-        return 1;
+        return Ok(1);
     }
     let small_rows = tune.small_rows();
     let target = if m <= small_rows {
@@ -94,7 +104,7 @@ pub fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> usize {
     };
     let cap = cap_limit.min((ibs / min_blk).max(1));
     let want = target.div_ceil(ob).clamp(1, cap);
-    pick_divisor(ibs, want, cap)
+    Ok(pick_divisor(ibs, want, cap))
 }
 
 pub(crate) fn dtr_pre_tile(tree: &Tree, rule: &str, m: usize, n: usize) -> usize {
@@ -124,21 +134,20 @@ pub(crate) fn cuda_pre_ks(
     n: usize,
     k: usize,
     tile: usize,
-) -> usize {
+) -> Result<usize, String> {
     let target = plan_target(tree, m);
     let pre = PreSkTune::at(&tree.knobs, target);
     let dtr = DtrTune::at(&tree.knobs, target, rule);
     let ibs = k / BLOCK;
     if let Some(want) = pre.splits().or_else(|| dtr.splits()) {
-        let cap = want.min((ibs / 2).max(1));
-        return pick_divisor(ibs, want.min(cap), cap);
+        return user_splits(want, ibs, (ibs / 2).max(1));
     }
     if ibs < pre.min_ibs() {
-        return 1;
+        return Ok(1);
     }
     let base = (n / BLOCK) * m.div_ceil(tile);
     if base >= pre.max_base() {
-        return 1;
+        return Ok(1);
     }
     let max_k = if base <= pre.mid_base() {
         pre.cap_small()
@@ -148,7 +157,11 @@ pub(crate) fn cuda_pre_ks(
         pre.cap()
     };
     let cap = max_k.min((ibs / 2).max(1));
-    pick_divisor(ibs, pre.target().div_ceil(base).clamp(1, cap), cap)
+    Ok(pick_divisor(
+        ibs,
+        pre.target().div_ceil(base).clamp(1, cap),
+        cap,
+    ))
 }
 
 pub fn dtr_tile(tree: &Tree, rule: &str, m: usize) -> usize {
@@ -217,11 +230,15 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
     };
     let tune = DtrTune::at(&tree.knobs, plan_target(tree, m), rule);
     if m >= tune.prefill_min_rows() {
-        let mm = find_matmul(tree, at, None, 12).unwrap_or(at);
+        let Some(mm) = find_matmul(tree, at, None, 12) else {
+            return Some(Err("trellis site has no matmul within 12 nodes".into()));
+        };
+        let mx8 =
+            tree.compute_at(mm) == Compute::Bf16 && dense_mx8_ok(d.k2, d.book, tune.mx8_f16() != 0);
+        let a8 = tessera_cuda_trellis_a8::dense_mode(tree, mm, d, mx8);
         let cfg = prep_fuse::PrepCfg {
-            mx8: tree.compute_at(mm) == Compute::Bf16
-                && dense_mx8_ok(d.k2, d.book, tune.mx8_f16() != 0),
-            a8: tessera_cuda_trellis_a8::dense_mode(tree, mm, d),
+            mx8: mx8 && a8 == 0,
+            a8,
             rocm: RocmSource(None),
             prep_blk: tune.prep_min_blocks().map(|v| v as u32),
             red_blk: tune.reduce_min_blocks().map(|v| v as u32),
@@ -234,7 +251,10 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
     {
         return None;
     }
-    let ks = dtr_ks(m, n, k, tree, rule);
+    let ks = match dtr_ks(m, n, k, tree, rule) {
+        Ok(ks) => ks,
+        Err(e) => return Some(Err(e)),
+    };
     let tile = match tune.tile_rows() {
         Some(8) => 8,
         Some(16) => 16,
@@ -263,7 +283,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
 }
 
 /// Builds a fused split-K draft for `TrellisMma`.
-pub fn trellis_mma_epi_draft(d: &Dense, epi: Epi, mma: TrellisMma) -> Draft {
+pub(crate) fn trellis_mma_epi_draft(d: &Dense, epi: Epi, mma: TrellisMma) -> Draft {
     let (m, n, ks, tile) = (mma.m, mma.n, mma.ks, mma.tile);
     let reads = [d.x, d.w]
         .into_iter()
@@ -281,18 +301,18 @@ pub fn trellis_mma_epi_draft(d: &Dense, epi: Epi, mma: TrellisMma) -> Draft {
 
 /// Rotated or plain dense trellis matmul.
 fn eval_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    let Some((d, epi)) = match_cuda_site(tree, at, dense_pick_cuda) else {
+    let Some((d, epi)) = match_trellis_site(tree, at, dense_pick_cuda) else {
         return Dense::find_cuda(tree, at, BLOCK, true).and_then(|r| r.err().map(Err));
     };
     trellis_drafts(tree, at, &d, epi)
 }
 
-pub(crate) fn pre_len(rows: usize, count: usize, k: usize, bm: usize, mx8: bool) -> usize {
+pub fn pre_len(rows: usize, count: usize, k: usize, bm: usize, mx8: bool) -> usize {
     let tile = if mx8 { 272 } else { 512 };
     max_tiles(rows, count, bm) * (k / BLOCK) * (bm / 8) * tile
 }
 
-pub(crate) fn pre_needs(bytes: usize) -> Needs {
+pub fn pre_needs(bytes: usize) -> Needs {
     Needs {
         mxfp8_tile: true,
         ..dtr_needs(bytes)
@@ -348,18 +368,18 @@ pub(crate) fn prep_entry(dual: bool, mx8: bool, x_bf16: bool) -> &'static str {
     load = cast_bf16_load,
     load_key = tessera_lower::load_key((self.len, self.min_blocks)),
 )]
-pub(crate) struct PtrCastBf16 {
+pub struct PtrCastBf16 {
     pub(crate) len: usize,
     pub(crate) min_blocks: Option<usize>,
 }
 
-pub(crate) fn cast_kernel(tree: &Tree, len: usize, rows: usize) -> PtrCastBf16 {
+pub fn cast_kernel(tree: &Tree, len: usize, rows: usize) -> PtrCastBf16 {
     let min_blocks = tune::PickedTune::at(&tree.knobs, plan_target(tree, rows)).cast_min_blocks();
     PtrCastBf16 { len, min_blocks }
 }
 
 /// One launch of `args` over `shape`.
-pub(crate) fn one_launch(args: Vec<Arg>, shape: Shape) -> Vec<Launch> {
+pub fn one_launch(args: Vec<Arg>, shape: Shape) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 

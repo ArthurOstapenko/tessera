@@ -12,7 +12,8 @@ use tessera_engine::hf::MODEL_TYPE;
 use tessera_engine::{Graph, Pins, PleConfig, Steps};
 use tessera_tokenize::hf::Hf;
 
-pub use scattered_collect::declarative::{gather, scatter};
+use tessera_frontend_registry::adopt;
+pub use tessera_frontend_registry::scatter;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -77,6 +78,10 @@ pub struct Arch {
     pub step: Option<Build>,
     /// The whole-prompt logits graph.
     pub forward: Option<Build>,
+    /// The whole-prompt graph giving each row's last hidden state.
+    pub hidden: Option<Build>,
+    /// The ragged step graph giving each row's last hidden state.
+    pub hidden_step: Option<Build>,
     pub part: Option<fn(&Arch, &Cut) -> Result<Part>>,
     pub embed: Option<Embeds>,
     pub ple: Option<Table>,
@@ -92,6 +97,8 @@ impl Arch {
         templates: None,
         step: None,
         forward: None,
+        hidden: None,
+        hidden_step: None,
         part: None,
         embed: None,
         ple: None,
@@ -126,9 +133,8 @@ impl Arch {
     }
 }
 
-gather! {
-    #[gather]
-    pub static ARCHES: scattered_collect::ScatteredSlice<Arch>;
+adopt! {
+    pub static ARCHES: Detect<Arch>, key |a| a.name;
 }
 
 /// Loads a one-file model: path, sizes, rules, steps, overrides, taps.
@@ -141,9 +147,8 @@ pub struct FileOpener {
     pub load: OpenFile,
 }
 
-gather! {
-    #[gather]
-    pub static FILE_OPENERS: scattered_collect::ScatteredSlice<FileOpener>;
+adopt! {
+    pub static FILE_OPENERS: Detect<FileOpener>;
 }
 
 /// Loads the one-file model at `path`.
@@ -227,6 +232,34 @@ pub fn unknown(what: &str) -> String {
         "{what} is not a model this engine traces. Known: {}",
         known()
     )
+}
+
+/// Loads `dir`'s whole-prompt or ragged-step hidden-state graph.
+pub(crate) fn open_hidden(
+    dir: &Path,
+    sizes: [u64; 2],
+    overrides: &Overrides,
+    manifest: Option<&str>,
+    step: bool,
+) -> Result<Option<crate::Hidden>> {
+    let (json, arch) = read(dir, overrides)?;
+    let Some(build) = (if step { arch.hidden_step } else { arch.hidden }) else {
+        return Ok(None);
+    };
+    let mut ov = overrides.clone();
+    if !step {
+        ov.device_embed();
+    }
+    let mut ask = Ask::plain(dir, sizes, &ov, &json);
+    ask.manifest = manifest;
+    let (graph, weights, pins) = build(arch, &ask)?;
+    let ple = arch.ple.map(|p| p(&ask, &weights)).transpose()?.flatten();
+    Ok(Some(crate::Hidden {
+        graph,
+        weights,
+        pins,
+        ple,
+    }))
 }
 
 /// The architecture registered as `name`.
@@ -446,7 +479,7 @@ pub struct Encoder {
     pub weights: Vec<Weight>,
     pub pins: Pins,
     pub tokenizer: Hf,
-    /// Present for multimodal packed causal embedders like Qwen3-VL.
+    /// Present for multimodal packed causal embedders.
     pub vision: Option<Vision>,
     /// Output embedding width when known statically.
     pub hidden: usize,

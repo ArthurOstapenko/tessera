@@ -10,7 +10,7 @@ use tessera_lower::{
     Arg, Draft, Extent, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term, Tree,
 };
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "listed_metal";
     splits, knob 1..=65_535, unset;
     split_goal, knob 1..=4_294_967_295, dynamic;
@@ -212,6 +212,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         || !s.from_list
         || s.sink_mode != 0
         || s.rel_win != 0
+        || a.slot_bias
         || a.packed()
         || !ok_heads
         || s.width == 0

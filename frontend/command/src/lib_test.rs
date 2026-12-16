@@ -11,6 +11,13 @@ fn views_gates_non_views() {
     assert!(!views(&args(&["--recipe", "x", "mcp"])));
     assert!(!views(&args(&["tune", "--help"])));
     assert!(!views(&args(&["tune", "-h"])));
+    assert!(views(&args(&["tune"])));
+    for flag in ["--json", "--verbose", "--profile-only", "--script=a.js"] {
+        assert!(!views(&args(&["tune", flag])));
+    }
+    assert!(!views(&args(&["tune", "--events-jsonl"])));
+    assert!(!views(&args(&["tune", "--script", "a.js"])));
+    assert!(views(&args(&["tune", "--", "--verbose"])));
     assert!(!views(&args(&["teleport", "--host", "a@h", "models"])));
     assert!(views(&args(&["teleport", "a@h"])));
     assert!(views(&args(&["transcribe", "a.wav"])));

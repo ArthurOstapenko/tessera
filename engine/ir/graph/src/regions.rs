@@ -338,11 +338,11 @@ macro_rules! key_fields {
     };
 }
 
-key_fields!(Attend { mask, scale, picked, ragged, sinks, rel_bias, tree } counts {} kept {});
+key_fields!(Attend { mask, scale, picked, ragged, sinks, rel_bias, tree, slot_bias } counts {} kept {});
 key_fields!(Conv { tree } counts { dilation } kept { state });
 key_fields!(Delta { scale, tree } counts {} kept { state });
 key_fields!(Ssm {} counts {} kept { state });
-key_fields!(GroupIndex { theta, eps } counts { ratio, rope, group_topk, candidate_topk } kept { raw_state, group_cache });
+key_fields!(GroupIndex { theta, eps, tree } counts { ratio, rope, group_topk, candidate_topk } kept { raw_state, group_cache });
 key_fields!(Hca { scale, eps } counts { ratio, window, rope } kept { state });
 key_fields!(Qsa { theta, eps, ragged, mrope } counts { compress, budget, rotary } kept { block_cache });
 key_fields!(QsaMrope { interleaved } counts { sections } kept {});

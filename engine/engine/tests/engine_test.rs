@@ -94,10 +94,8 @@ fn answers_match(settings: &Settings) {
     let prompt = [3u32, 9, 4];
     let want = reference(&g, &weights, &prompt, 6);
     let request = |max_tokens, stop| Request {
-        tokens: prompt.to_vec(),
-        max_tokens,
         stop,
-        ..Request::default()
+        ..req(&prompt, max_tokens)
     };
     let got = events(&mut engine, request(6, Vec::new()));
     assert_eq!(
@@ -146,7 +144,6 @@ fn profile_survives_park() {
     let parked = b1.park().unwrap();
     drop(eng1);
     assert!(got.try_recv().is_err());
-
     let mut eng2 = fresh();
     let mut b2 = Batch::resumed(&mut eng2, Box::new(Fair), parked);
     while b2.step().unwrap() {}
@@ -163,7 +160,6 @@ fn profile_survives_park() {
             .keys()
             .any(|k| k.contains('[') && k.contains('|'))
     );
-
     // Ask dropped while parked still flushes on resume.
     let ask2 = asks.hold();
     b2.submit(ask_req(), noop());
@@ -176,7 +172,6 @@ fn profile_survives_park() {
     assert!(b3.step().unwrap());
     assert_eq!(got.try_recv().unwrap().launches, 1);
     while b3.step().unwrap() {}
-
     // Dropping parked state without resuming flushes preserved samples.
     let ask3 = asks.hold();
     b3.submit(ask_req(), noop());
@@ -186,7 +181,6 @@ fn profile_survives_park() {
     assert!(got.try_recv().is_err());
     drop((parked3, ask3));
     assert_eq!(got.try_recv().unwrap().launches, 1);
-
     // Parking after ask already dropped flushes immediately.
     let (mut eng4, (tx4, rx4), asks4) = (fresh(), std::sync::mpsc::channel(), Asks::default());
     eng4.profile_into(asks4.clone(), Box::new(move |r| tx4.send(r).unwrap()));
@@ -264,16 +258,10 @@ fn batched(seed: u64, slots: u64, budget: usize, cancel_after: Option<usize>, s:
     batch.budget(budget);
     let mut taken = Vec::new();
     for (i, prompt) in prompts.iter().enumerate() {
-        let request = Request {
-            tokens: prompt.to_vec(),
-            max_tokens: 3 + i,
-            stop: Vec::new(),
-            ..Request::default()
-        };
         let (events, receiver) = std::sync::mpsc::channel();
         let mut sent = 0;
         batch.submit(
-            request,
+            req(prompt, 3 + i),
             Box::new(move |e| {
                 sent += 1;
                 events.send(e).is_ok() && cancel_after.is_none_or(|n| sent < n)
@@ -492,10 +480,8 @@ fn heads_agree() {
         // The host makes single choices. Lists pick among their ids.
         let seen = Arc::default();
         let request = |allowed| Request {
-            tokens: vec![3, 9],
-            max_tokens: 3,
             guide: Some(Box::new(Fixed(allowed, Arc::clone(&seen)))),
-            ..Request::default()
+            ..req(&[3, 9], 3)
         };
         assert_eq!(ids(&events(&mut engine, request(Allowed::One(5)))), [5; 3]);
         let got = ids(&events(&mut engine, request(Allowed::Few(set.to_vec()))));
@@ -525,10 +511,8 @@ fn failures_stay_local() {
     for guide in [Some(Box::new(Broken) as Box<dyn Guide>), None] {
         let (events, receiver) = std::sync::mpsc::channel();
         let request = Request {
-            tokens: vec![3, 9],
-            max_tokens: 3,
             guide,
-            ..Request::default()
+            ..req(&[3, 9], 3)
         };
         batch.submit(request, Box::new(move |e| events.send(e).is_ok()));
         taken.push(receiver);
@@ -589,9 +573,8 @@ fn pinned_decoder_matches() {
                 })
                 .collect();
             let score_req = Request {
-                tokens: prompt.to_vec(),
                 reads,
-                ..Request::default()
+                ..req(&prompt, 0)
             };
             let got = events(&mut engine, score_req);
             let Event::Scores(scores) = &got[0] else {
@@ -606,8 +589,7 @@ fn pinned_decoder_matches() {
                 settings.backend
             );
             // Multi-step decode through the narrow KV cache completes cleanly.
-            let gen_req = req(&prompt, 4);
-            let decoded = ids(&events(&mut engine, gen_req));
+            let decoded = ids(&events(&mut engine, req(&prompt, 4)));
             assert_eq!(decoded.len(), 4, "{decoded:?}");
             let want_ids = reference(&g, &weights, &prompt, 4);
             if pins.kept == BF16_FORM {
@@ -621,29 +603,74 @@ fn pinned_decoder_matches() {
     }
 }
 
-#[test]
-fn shared_pool_preempts() {
+const PREEMPT_PROMPTS: [&[u32]; 4] = [
+    &[3, 9, 4, 11, 2, 7, 5, 1, 8, 6],
+    &[5, 2, 8, 1, 9, 3, 4, 6, 7, 10],
+    &[12, 1, 6, 7, 10, 2, 3, 8, 5, 4],
+    &[2, 14, 1, 5, 9, 4, 7, 3, 6, 8],
+];
+
+fn paged_mla(seed: u64, s: &Settings) -> (Graph, Vec<Tensor>, Vec<Vec<u32>>, Engine) {
     let mut cfg = mla::Config::glm53_small();
     cfg.stack.max_context = 32;
     let g = mla::stepper::<mla::RotatedMoe>(&cfg);
-    let w = weights(&g, &mut Noise(11));
-    let prompts: [&[u32]; 4] = [
-        &[3, 9, 4, 11, 2, 7, 5, 1, 8, 6],
-        &[5, 2, 8, 1, 9, 3, 4, 6, 7, 10],
-        &[12, 1, 6, 7, 10, 2, 3, 8, 5, 4],
-        &[2, 14, 1, 5, 9, 4, 7, 3, 6, 8],
-    ];
-    let settings = Settings::default();
-    let want = solo_wants(&g, &w, 32, &settings, &prompts);
+    let w = weights(&g, &mut Noise(seed));
+    let want = solo_wants(&g, &w, 32, s, &PREEMPT_PROMPTS);
     let recipe = Recipe {
         kept: &kept::PAGED16,
         kept_rows: Some(32),
         ..Recipe::default()
     };
-    let mut shared = open_engine(&g, &w, 32, &recipe, &settings);
+    let shared = open_engine(&g, &w, 32, &recipe, s);
+    (g, w, want, shared)
+}
+
+#[test]
+fn shared_pool_preempts() {
+    let (_, _, want, mut shared) = paged_mla(11, &Settings::default());
     let mut batch = Batch::new(&mut shared, Box::new(Fair));
-    assert_eq!(asked(&mut batch, &prompts).0, want);
+    assert_eq!(asked(&mut batch, &PREEMPT_PROMPTS).0, want);
     assert_eq!(batch.totals().unwrap().pool.size, 32);
+}
+
+#[test]
+fn prompt_logprobs_survives_preempt() {
+    use tessera_engine_hooks::sample::top_logprobs;
+    let s = Settings::default();
+    let (g, w, want, mut shared) = paged_mla(17, &s);
+    let mut ref_eng = open_engine(&g, &w, 32, &Recipe::default(), &s);
+    let mut batch = Batch::new(&mut shared, Box::new(Fair));
+    batch.reuse();
+    batch.budget(4);
+    let mut rxs = Vec::new();
+    for (i, &p) in PREEMPT_PROMPTS.iter().enumerate() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut q = req(p, if i == 0 { 0 } else { 3 });
+        q.prompt_logprobs = (i == 0 || i == 3).then_some(1);
+        batch.submit(q, Box::new(move |e| tx.send(e).is_ok()));
+        rxs.push((i, p, rx));
+    }
+    while batch.step().unwrap() {}
+    for (i, p, rx) in rxs {
+        let evs: Vec<_> = rx.try_iter().collect();
+        assert_eq!(ids(&evs), if i == 0 { &[][..] } else { &want[i][..] });
+        if i == 0 || i == 3 {
+            let rows: Vec<_> = (0..p.len()).map(|j| row(0, p[j], j as u32)).collect();
+            let picks: Vec<u32> = (0..p.len() as u32).collect();
+            let (l, v) = ref_eng.logits_for(&rows, &picks).unwrap();
+            let mut got = Vec::new();
+            for e in evs {
+                if let Event::PromptLogprobs(xs) = e {
+                    got.extend(xs);
+                }
+            }
+            assert_eq!(got.len(), p.len() - 1);
+            for (j, g) in got.iter().enumerate() {
+                let w = top_logprobs(&l[j * v..(j + 1) * v], p[j + 1], 1).0;
+                assert!((g.logprob - w).abs() < 1e-4);
+            }
+        }
+    }
 }
 
 #[test]
@@ -665,7 +692,6 @@ fn model_honors_reads() {
             Ok(())
         }
     }
-
     let m = tessera_trace::Model::new(Vec::new());
     let shape = Shape(vec![
         DimExpr::Const(2),
@@ -684,7 +710,6 @@ fn model_honors_reads() {
     // F32-to-F32 cast uses the interpreter.
     let y = x.add(&w).cast(DType::F32);
     let g = m.finish([(Role::Logits, &y)]);
-
     let seen = Arc::new(Mutex::new(Vec::new()));
     let bytes: Vec<u8> = (1..=8)
         .map(|v| v as f32)
@@ -827,12 +852,18 @@ fn codecs_registered() {
     ] {
         assert!(tessera_engine::codec::find(kind).is_some(), "{kind}");
     }
+    for codec in tessera_engine::codec::CODECS.iter() {
+        assert_eq!(codec.keys[0], codec.kind());
+    }
 }
 
 #[test]
 fn audio_codecs_registered() {
     for kind in ["nemotron_transcribe", "qwen3_asr"] {
         assert!(tessera_engine::codec::audio::find(kind).is_some(), "{kind}");
+    }
+    for codec in tessera_engine::codec::audio::AUDIO_CODECS.iter() {
+        assert_eq!(codec.keys[0], codec.kind());
     }
 }
 
@@ -853,6 +884,9 @@ fn host_tier_ratio() {
         backend: Pick::Gpu(Backend::Cuda),
         ..Settings::default()
     };
+    let split = |g: &Graph, r: &mut Recipe, ram: u64| {
+        tessera_engine::host_tier_split(&cuda, g, r, (32, 262_144, 262_144, Some(2048)), Some(ram));
+    };
     let mut recipe = Recipe::default();
     tessera_engine::host_tier_split(&cuda, &g, &mut recipe, (4, 262_144, 262_144, None), None);
     let (kv_vram, cap) = recipe.index_rows.expect("host tier split set");
@@ -862,39 +896,21 @@ fn host_tier_ratio() {
     let fp8 = tessera_engine::form::named("fp8").unwrap();
     let mut r_big = Recipe::default();
     r_big.pins = r_big.pins.kept(fp8);
-    tessera_engine::host_tier_split(
-        &cuda,
-        &g,
-        &mut r_big,
-        (32, 262_144, 262_144, Some(2048)),
-        Some(500u64 << 30),
-    );
+    split(&g, &mut r_big, 500 << 30);
     let (kv_b, cap_b) = r_big.index_rows.expect("explicit ram split");
     assert_eq!(cap_b, (262_144 * (kv_w + idx_w) - 16_384 * kv_w) / idx_w);
     assert_eq!(kv_b, 16_384);
     let small_mb = (500_000 * kv_w).div_ceil(1 << 20) as u64;
     let mut r_small = Recipe::default();
     r_small.pins = r_small.pins.kept(fp8);
-    tessera_engine::host_tier_split(
-        &cuda,
-        &g,
-        &mut r_small,
-        (32, 262_144, 262_144, Some(2048)),
-        Some(small_mb << 20),
-    );
+    split(&g, &mut r_small, small_mb << 20);
     let (kv_s, cap_s) = r_small.index_rows.expect("small ram split");
     assert!(cap_s < cap_b && cap_s >= 262_144 && kv_s > kv_b);
     let mut hcfg = tessera_models::hy4::Config::hy4_small_sparse();
     (hcfg.stack.max_seqs, hcfg.stack.max_context) = (4, 4096);
     let hg = tessera_models::hy4::stepper::<tessera_models::hy4::PlainLatent>(&hcfg);
     let mut r_hy4 = Recipe::default();
-    tessera_engine::host_tier_split(
-        &cuda,
-        &hg,
-        &mut r_hy4,
-        (32, 262_144, 262_144, Some(2048)),
-        Some(small_mb << 20),
-    );
+    split(&hg, &mut r_hy4, small_mb << 20);
     assert!(tessera_engine::graph_stateful(&hg) && r_hy4.index_rows.is_none());
 }
 

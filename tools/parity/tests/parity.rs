@@ -2,6 +2,7 @@
 
 mod all;
 mod bailing;
+mod clef_head;
 mod deepseek;
 mod drama3;
 mod eg2;
@@ -14,6 +15,9 @@ mod granite;
 mod hy4;
 mod inkling2;
 mod kimi_k31;
+mod minimax_h3;
+mod minimax_h3_audio;
+mod minimax_h3_vae;
 mod mobileclip2;
 mod nanogpt;
 mod nemotron3_diarization;
@@ -28,6 +32,7 @@ mod qwen3_asr;
 mod qwen3_vl;
 mod qwen4_dense;
 mod qwen4_moe;
+mod qwen_image;
 mod silero_vad;
 mod smollm2;
 mod tagger;

@@ -1,10 +1,12 @@
-use super::prep_fuse::resolve_tile;
+use super::prep_fuse::{resolve_tile, rocm_pre_ks, rocm_pre_tile};
+use super::rocm_mma::Tune as RocmTune;
 use super::{cuda_pre_ks, dtr_ks, dtr_tile, moe, plan_target, tune::PickedTune};
 use crate::{prefill_source, trellis_source};
 use tessera_graph::{Dim, DimName::Rows, Graph};
+use tessera_lower::form::named;
 use tessera_lower::kept::Dense;
-use tessera_lower::{Knobs, Pins, Tree};
-use tessera_testkit::graphs::linear;
+use tessera_lower::{Knobs, Pins, T, Tree};
+use tessera_testkit::graphs::{linear, picked_trellis};
 
 fn base_graph() -> Graph {
     linear(&[Dim::bounded(Rows, 64)], 128, 128)
@@ -52,7 +54,7 @@ fn t7_tile_knobs() {
 #[test]
 fn decode_schedule_knobs() {
     let g = base_graph();
-    let ks = |t: &Tree, m| dtr_ks(m, 1024, 4096, t, "trellis_turned");
+    let ks = |t: &Tree, m| dtr_ks(m, 1024, 4096, t, "trellis_turned").unwrap();
     let base = tree_with(&g, "trellis_turned", "");
     for (m, want) in [(2, 16), (4, 16), (20, 8)] {
         assert_eq!(ks(&base, m), want);
@@ -76,7 +78,7 @@ fn decode_schedule_knobs() {
 #[test]
 fn prefill_moe_knobs() {
     let g = base_graph();
-    let pks = |t: &Tree, m, n, tile| cuda_pre_ks(t, "trellis_turned", m, n, 4096, tile);
+    let pks = |t: &Tree, m, n, tile| cuda_pre_ks(t, "trellis_turned", m, n, 4096, tile).unwrap();
     let base = tree_with(&g, "trellis_pre_sk", "");
     assert_eq!(pks(&base, 64, 1024, 64), 8);
     let hi = tree_with(&g, "trellis_pre_sk", "min_ibs=64");
@@ -99,7 +101,7 @@ fn prefill_moe_knobs() {
             moe::prefill_bm(&base, 767, 8, true),
             moe::prefill_bm(&base, 768, 8, true)
         ),
-        (64, 128)
+        (Ok(64), Ok(128))
     );
     for (rows, want) in [(31, 8), (32, 16), (96, 32)] {
         assert_eq!(moe::group_bm(&base, rows, 8), want);
@@ -108,7 +110,7 @@ fn prefill_moe_knobs() {
         group_bm32_per_expert=8 group_bm16_per_expert=2";
     let ratios = tree_with(&g, "picked_trellis", ratios);
     assert_eq!(moe::prefill_min_rows(&ratios, 64, 8), 128);
-    assert_eq!(moe::prefill_bm(&ratios, 256, 8, true), 128);
+    assert_eq!(moe::prefill_bm(&ratios, 256, 8, true), Ok(128));
     assert_eq!(
         (moe::group_bm(&ratios, 16, 8), moe::group_bm(&ratios, 64, 8)),
         (16, 32)
@@ -117,7 +119,7 @@ fn prefill_moe_knobs() {
         pre_bm_rows_per_expert=32 pre_bm=64";
     let overrides = tree_with(&g, "picked_trellis", overrides);
     assert_eq!(moe::prefill_min_rows(&overrides, 64, 8), 512);
-    assert_eq!(moe::prefill_bm(&overrides, 512, 8, true), 64);
+    assert_eq!(moe::prefill_bm(&overrides, 512, 8, true), Ok(64));
 }
 
 fn scoped_tree<'a>(g: &'a Graph, rows: u64, chip: &str, specs: &[impl AsRef<str>]) -> Tree<'a> {
@@ -157,12 +159,12 @@ fn scoped_trellis_knobs() {
     let miss_chip = scoped_tree(&g, 16, "sm_90", &hit_s);
     let eval = |t: &Tree| {
         (
-            dtr_ks(4, 1024, 4096, t, "trellis_turned"),
+            dtr_ks(4, 1024, 4096, t, "trellis_turned").unwrap(),
             dtr_tile(t, "trellis_mma", 4),
             resolve_tile(t, "trellis_turned", 24, 1024),
-            cuda_pre_ks(t, "trellis_turned", 64, 1024, 4096, 64),
+            cuda_pre_ks(t, "trellis_turned", 64, 1024, 4096, 64).unwrap(),
             moe::prefill_min_rows(t, 64, 8),
-            moe::prefill_bm(t, 64, 8, true),
+            moe::prefill_bm(t, 64, 8, true).unwrap(),
             moe::group_bm(t, 32, 8),
         )
     };
@@ -171,45 +173,29 @@ fn scoped_trellis_knobs() {
     assert_eq!(eval(&miss_rows), miss_want);
     assert_eq!(eval(&miss_chip), miss_want);
     let gm = |t: &Tree| PickedTune::at(&t.knobs, plan_target(t, 512)).group_min_rows();
-    for (chip, sm, md, qa, o, rpe, sw, dks, fsk, gmr, dec) in [
-        ("sm_120", 128, 128, 6, 2, 8, 0, (8, 16), 0, 32, (32, 2, 2)),
-        ("sm_121", 64, 128, 1, 1, 2, 1, (1, 8), 8, 12, (32, 2, 2)),
-        ("sm_90", 64, 64, 1, 1, 0, 0, (8, 16), 0, 32, (8, 0, 4)),
+    for (chip, sm, md, qa, o, dks, gmr) in [
+        ("sm_120", 128, 128, 6, 2, (8, 16), 32),
+        ("sm_121", 64, 128, 1, 1, (1, 8), 12),
+        ("sm_90", 64, 64, 1, 1, (8, 16), 32),
     ] {
         let t = scoped_tree(&g, 512, chip, &[] as &[&str]);
-        let tgt = plan_target(&t, 512);
-        let pf = super::moe_prefill::PrefillMoeTune::at(&t.knobs, tgt);
-        let dm = super::moe_decode::DecodeMoeTune::at(&t.knobs, tgt);
         let tile = |n| resolve_tile(&t, "trellis_turned", 512, n);
-        let sk = |n, k| cuda_pre_ks(&t, "trellis_turned", 512, n, k, 128);
+        let sk = |n, k| cuda_pre_ks(&t, "trellis_turned", 512, n, k, 128).unwrap();
         assert_eq!(
             (tile(128), tile(512), sk(2048, 6144), sk(6144, 4096)),
             (Ok(sm), Ok(md), qa, o)
         );
-        assert_eq!(pf.fuse_f16_max_rpe(), if chip == "sm_120" { 24 } else { 0 });
-        let got = (
-            pf.min_rows_per_expert(),
-            pf.down_swizzle(),
-            dtr_ks(1, 6144, 4096, &t, "trellis_turned"),
-            dtr_ks(4, 1536, 6144, &t, "trellis_turned"),
-            dm.fc1_split_k(),
-            dm.fc1_split_k_wide(),
-            gm(&t),
+        assert_eq!(
+            (
+                dtr_ks(1, 6144, 4096, &t, "trellis_turned").unwrap(),
+                dtr_ks(4, 1536, 6144, &t, "trellis_turned").unwrap(),
+                gm(&t),
+            ),
+            (dks.0, dks.1, gmr)
         );
-        let wide = match chip {
-            "sm_120" => 4,
-            "sm_121" => 6,
-            _ => 0,
-        };
-        assert_eq!(got, (rpe, sw, dks.0, dks.1, fsk, wide, gmr));
-        let dec_rows = (dm.max_rows(), dm.max_rows_per_expert(), dm.group_min_rows());
-        assert_eq!(dec_rows, dec, "{chip}");
         if chip == "sm_121" {
-            let ks = |m, n, k| dtr_ks(m, n, k, &t, "trellis_turned");
+            let ks = |m, n, k| dtr_ks(m, n, k, &t, "trellis_turned").unwrap();
             let s121_got = (
-                pf.bm16_max_rpe(),
-                pf.bm32_max_rpe(),
-                pf.fuse_wide_max_rpe(),
                 ks(8, 6144, 4096),
                 ks(1, 4096, 2048),
                 ks(16, 4096, 512),
@@ -217,23 +203,8 @@ fn scoped_trellis_knobs() {
                 ks(16, 6144, 2048),
                 ks(16, 128, 512),
             );
-            assert_eq!(s121_got, (3, 6, 6, 2, 4, 1, 2, 1, 4));
+            assert_eq!(s121_got, (2, 4, 1, 2, 1, 4));
         }
-    }
-    for (ovr, want) in [
-        (&[] as &[&str], [8, 7, 6]),
-        (&["picked_trellis_decode:fc1_split_k=4"], [4, 4, 4]),
-    ] {
-        let t = scoped_tree(&g, 4, "sm_121", ovr);
-        let (tgt, dm) = (
-            plan_target(&t, 4),
-            super::moe_decode::DecodeMoeTune::at(&t.knobs, plan_target(&t, 4)),
-        );
-        let got = [(6144, 512, 64), (3584, 512, 16), (3584, 512, 128)].map(|(h, f, s)| {
-            let sk = super::moe_decode::eff_split_k(&t, tgt, &dm, (f / 128) * 2 * s);
-            super::moe_decode::pick_split_k(h, f, s, sk)
-        });
-        assert_eq!(got, want);
     }
     let lo = scoped_tree(&g, 16, "sm_120", &["picked_trellis:group_min_rows=8"]);
     assert_eq!(gm(&lo), 8);
@@ -256,7 +227,7 @@ fn scoped_trellis_knobs() {
         (256, 2048, 6144, 128, 3),
     ] {
         let tile = resolve_tile(&s121, "trellis_turned", m, n).unwrap();
-        let sk = cuda_pre_ks(&s121, "trellis_turned", m, n, k, tile);
+        let sk = cuda_pre_ks(&s121, "trellis_turned", m, n, k, tile).unwrap();
         assert_eq!((tile, sk), (want_tile, want_sk), "m={m} n={n} k={k}");
     }
     assert_eq!(
@@ -275,11 +246,69 @@ fn trellis_entries() {
         let e = entry.replace('|', " ");
         assert!(prefill_source().contains(&e), "missing {e}");
     }
-    let tr = "DTR_K4_PAIR(dtr_k4_pmcgx_t1, DTR_K4_PAIR(dtr_k4_t4, DTR_K4_PAIR(dtr_k4_mul1_t1, \
-        DTR_K4_PAIR(dtr_k4_mul1_t4, DTR_GEN_DEF(dtr_gen4, PTR_PMCGX_DEF(ptr_k3_pmcgx_t, \
-        PTR_PMCGX_DEF(ptr_k4_pmcgx_t, PTR_BOOK_DEF(ptr_k2_mul1_t, PTR_BOOK_DEF(ptr_k4_mul1_t, \
-        ptr_pmcgx_t( ptr_gen(";
+    let tr = "DTR_K4_SET(dtr_k4_pmcgx, DTR_K4_PAIR(dtr_k4_t4, DTR_K4_SET(dtr_k4_mul1, \
+        DTR_GEN_DEF(dtr_gen4, PTR_PMCGX_DEF(ptr_k3_pmcgx_t, PTR_PMCGX_DEF(ptr_k4_pmcgx_t, \
+        PTR_BOOK_DEF(ptr_k2_mul1_t, PTR_BOOK_DEF(ptr_k4_mul1_t, PTR_KERNEL(ptr_pmcgx_t, \
+        PTR_KERNEL(ptr_gen,";
     for entry in tr.split_whitespace() {
         assert!(trellis_source().contains(entry), "missing {entry}");
     }
+}
+
+/// Why `picked_trellis` declines a `form` site of `g` under `specs`.
+fn picked_why(g: &Graph, form: &str, rows: u64, specs: &[&str]) -> Vec<String> {
+    let pins = Pins::default().pin("w", named(form).unwrap());
+    let mut tree = Tree::new(g, 0, &[(Rows, rows)], &pins, &Dense).unwrap();
+    tree.chip = "sm_120".into();
+    for spec in specs {
+        tree.knobs.parse(&format!("picked_trellis:{spec}")).unwrap();
+    }
+    let rules = tessera_lower::rules();
+    let rule = rules.iter().find(|r| r.name == "picked_trellis").unwrap();
+    let mut out = Vec::new();
+    for i in 0..tree.len() as u32 {
+        out.extend(rule.propose.why_not(&tree, T(i)));
+    }
+    out
+}
+
+#[test]
+fn knob_errors() {
+    let g = base_graph();
+    let t = |spec: &str| scoped_tree(&g, 64, "", &[spec]);
+    let splits = t("trellis_turned:splits=7");
+    assert!(dtr_ks(4, 1024, 4096, &splits, "trellis_turned").is_err());
+    let pre_sk = t("trellis_pre_sk:splits=3");
+    assert!(cuda_pre_ks(&pre_sk, "trellis_turned", 64, 1024, 4096, 64).is_err());
+    assert!(moe::prefill_bm(&t("picked_trellis:pre_bm=100"), 64, 8, true).is_err());
+    let small = picked_trellis([8, 4, 256, 256], true, true, 0);
+    let wide = picked_trellis([128, 8, 2304, 1152], true, true, 0);
+    let (k3, mx) = ("trellis_k3_pmcgx", "trellis_mix_pmcgx");
+    for (g, form, rows, specs, want) in [
+        (&small, k3, 1, &["split_k=4"][..], "split_k=4"),
+        (&wide, k3, 1, &["split_k=2", "min_blocks=8"], "min_blocks=8"),
+        (&wide, mx, 64, &["pf_min_blocks=4"], "pf_min_blocks=4"),
+    ] {
+        let why = picked_why(g, form, rows, specs);
+        assert!(
+            why.iter().any(|w| w.starts_with(want)),
+            "{specs:?}: {why:?}"
+        );
+    }
+}
+
+#[test]
+fn rocm_prefill_knobs() {
+    let g = base_graph();
+    let tune = |spec: &str| {
+        let t = scoped_tree(&g, 64, "", &[format!("rocm_trellis_mma:{spec}")]);
+        let at = |m| RocmTune::at(&t.knobs, plan_target(&t, m));
+        (
+            rocm_pre_tile(at(256), 256, 5120),
+            rocm_pre_ks(at(128), 128, 1024, 4096),
+        )
+    };
+    assert_eq!(tune("pre_sk_mid_base=32"), (256, 4));
+    assert_eq!(tune("pre_t256_min_groups=41"), (128, 4));
+    assert_eq!(tune("pre_full_grid=16"), (256, 1));
 }

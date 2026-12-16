@@ -409,5 +409,5 @@ impl VisionCodec for Qwen35 {
     }
 }
 
-tessera_codec::codec!(Qwen35("qwen35"));
-tessera_codec::codec!(Qwen35("qwen3_vl"));
+tessera_codec::codec!("qwen35" => Qwen35("qwen35"));
+tessera_codec::codec!("qwen3_vl" => Qwen35("qwen3_vl"));

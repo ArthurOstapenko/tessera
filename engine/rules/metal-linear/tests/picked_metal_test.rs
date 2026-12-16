@@ -15,8 +15,7 @@ use tessera_metal_linear as _;
 use tessera_run_device::testing::host;
 use tessera_testkit::Noise;
 use tessera_trace::{
-    DType, Dim, DimExpr, Embed, EntryKind, Graph, Linears, Model, Port, Role, TensorType, Vector,
-    Weights,
+    DType, Dim, DimExpr, Embed, EntryKind, Graph, Linears, Model, Role, TensorType, Vector, Weights,
 };
 
 const RULE: &str = "picked_trellis_metal";
@@ -40,7 +39,9 @@ struct Set {
     signs: Vector,
 }
 
-/// Picked experts graph. `post`: 0, 1 signs, 2 gate.
+const CAP: f32 = 3.5;
+
+/// Picked experts graph. `post`: 0..=7.
 fn picked_graph_experts(count: usize, rotated: bool, post: u32, repeat: usize) -> Graph {
     picked_graph_sized([INP, OUT], count, rotated, post, repeat)
 }
@@ -64,7 +65,6 @@ fn picked_graph_sized(
     }
     let m = Model::new(dims);
     let set: Set = tessera_trace::declare(&m);
-    let role = Role::Logits;
     let x_ty = TensorType::new([Rows, Hidden], DType::F32);
     let id_ty = if repeat > 1 {
         TensorType::new([Rows, TopK], DType::U32)
@@ -76,21 +76,12 @@ fn picked_graph_sized(
     } else {
         TensorType::new([Rows, Ffn], DType::F32)
     };
-    let (x, ids, extra) = if post == 2 {
-        let [x, ids, g] = m.entry(
-            EntryKind::Forward,
-            [
-                Port { role, ty: x_ty },
-                Port { role, ty: id_ty },
-                Port { role, ty: gate_ty },
-            ],
-        );
+    let fwd = EntryKind::Forward;
+    let (x, ids, extra) = if matches!(post, 2 | 4 | 7) {
+        let [x, ids, g] = m.entry(fwd, [logits(x_ty), logits(id_ty), logits(gate_ty)]);
         (x, ids, Some(g))
     } else {
-        let [x, ids] = m.entry(
-            EntryKind::Forward,
-            [Port { role, ty: x_ty }, Port { role, ty: id_ty }],
-        );
+        let [x, ids] = m.entry(fwd, [logits(x_ty), logits(id_ty)]);
         (x, ids, None)
     };
     let x_in = if repeat > 1 {
@@ -111,10 +102,18 @@ fn picked_graph_sized(
     match post {
         1 => out = out.mul_vector(&set.signs),
         2 => out = out.act(Act::Silu).mul(extra.as_ref().unwrap()),
+        3 => out = out.scale(CAP.recip()).act(Act::Tanh).scale(CAP),
+        4 => {
+            let half = out.scale(CAP.recip()).act(Act::Tanh).scale(CAP * 0.5);
+            let swung = half.mul(&out.scale(0.5).act(Act::Tanh));
+            out = half.add(&swung).mul(extra.as_ref().unwrap());
+        }
         5 => {
             let r = out.act(Act::Relu);
             out = r.mul(&r);
         }
+        6 => out = out.min(CAP).max(-CAP),
+        7 => out = out.min(CAP).act(Act::Silu).mul(extra.as_ref().unwrap()),
         _ => {}
     }
     m.finish([(Role::Logits, &out)])
@@ -184,6 +183,17 @@ fn prefill_takes_mma() {
         assert_eq!(entries(&p), want, "rows={rows}");
         let needs = p.steps[2].kernel.needs();
         assert_eq!((needs.group_threads, needs.group_bytes), (256, bytes));
+    }
+    for post in [3u32, 4, 6, 7] {
+        let g = picked_graph_experts(COUNT, true, post, 1);
+        let p = plan_rows(&g, "trellis_mix_pmcgx", 64, apple());
+        assert_eq!(entries(&p), PF16, "post={post}");
+        assert!(p.steps.iter().all(|s| s.rule != "map"), "post={post}");
+        let a = p.steps[2].kernel.launches(&p.steps[2]).remove(0).args;
+        assert_eq!(
+            (a[16].u32(), a[17].u32()),
+            (Some(post), Some(CAP.to_bits()))
+        );
     }
     let plain = plan_rows(&picked(false, false), "trellis_k3_pmcgx", 80, apple());
     assert_eq!(entries(&plain), PF32_GEN);
@@ -260,19 +270,11 @@ fn pack_experts_book(
             let len = INP * OUT * k as usize / 8;
             bytes[pos..pos + len].copy_from_slice(&codes(len, draws));
         }
-        let name = if pmul1x {
-            "trellis_mix_pmul1x"
-        } else {
-            "trellis_mix_pmcgx"
-        };
+        let name = ["trellis_mix_pmcgx", "trellis_mix_pmul1x"][usize::from(pmul1x)];
         return (name, bytes);
     }
     let codes = codes(count * OUT * INP * 3 / 8, draws);
-    let name = if pmul1x {
-        "trellis_k3_pmul1x"
-    } else {
-        "trellis_k3_pmcgx"
-    };
+    let name = ["trellis_k3_pmcgx", "trellis_k3_pmul1x"][usize::from(pmul1x)];
     (name, packed(INP, OUT, side, &codes))
 }
 
@@ -292,7 +294,7 @@ fn picked_inputs(
     lead.push(n);
     let gate = noise(lead, draws);
     let mut ins = vec![x, ids];
-    if post == 2 {
+    if matches!(post, 2 | 4 | 7) {
         ins.push(gate);
     }
     ins
@@ -459,23 +461,17 @@ fn metal_picked_matches_cpu() {
     }
 }
 
-/// One rotated picked case on `form`, checked against the CPU.
-struct Case<'a> {
-    form: &'a str,
-    io: [usize; 2],
-    count: usize,
-    rows: usize,
-    repeat: usize,
-    post: u32,
-    want: &'a [&'a str],
-    tensor: bool,
-}
+/// `[k, n]`, count, rows, repeat and post.
+type Sizes = ([usize; 2], usize, usize, usize, u32);
+/// Form, sizes, launches and tensor ops.
+type Case<'a> = (&'a str, Sizes, &'a [&'a str], bool);
 
+/// One rotated picked case, checked against the CPU.
 fn check_case(settings: &Settings, c: Case<'_>, draws: &mut Noise) {
-    let form = named(c.form).unwrap();
-    let ([k, n], count, rows, repeat, post) = (c.io, c.count, c.rows, c.repeat, c.post);
-    let k2 = tessera_mem::trellis::parse_form_half(c.form).unwrap().0 as usize;
-    let g = picked_graph_sized(c.io, count, true, post, repeat);
+    let (form_name, ([k, n], count, rows, repeat, post), want, tensor) = c;
+    let form = named(form_name).unwrap();
+    let k2 = tessera_mem::trellis::parse_form_half(form_name).unwrap().0 as usize;
+    let g = picked_graph_sized([k, n], count, true, post, repeat);
     let bytes = packed(k, n, INPUT_SIDE, &codes(count * n * k * k2 / 16, draws));
     let su = noise(vec![count, k], draws);
     let sv = noise(vec![count, n], draws);
@@ -484,24 +480,14 @@ fn check_case(settings: &Settings, c: Case<'_>, draws: &mut Noise) {
     let ids = (0..rows * repeat).map(|i| ((i * 3 + 1) % count) as u32);
     let ins = picked_inputs(x, ids.collect(), [repeat, n], post, draws);
     let pins = Pins::default().pin("codes", form);
-    let barred = match c.tensor {
-        true => "picked_metal_pf_t",
-        false => "picked_metal_tx_t",
-    };
+    let barred = ["picked_metal_tx_t", "picked_metal_pf_t"][usize::from(tensor)];
     let device = Device::guess(settings)
         .pinned(pins)
         .without(form.suffixed(barred));
     let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
-    assert_eq!(entries(&plan), c.want);
-    let case = format!("want={:?}", c.want);
-    matches_cpu(
-        settings,
-        plan,
-        &g,
-        (form, &bytes, [&su, &sv, &signs]),
-        &ins,
-        &case,
-    );
+    assert_eq!(entries(&plan), want);
+    let coded = (form, &bytes[..], [&su, &sv, &signs]);
+    matches_cpu(settings, plan, &g, coded, &ins, &format!("want={want:?}"));
 }
 
 /// Every picked way for `form`: decode, split-K, grouped and prefill.
@@ -514,54 +500,39 @@ fn check_ways(form: &str, book: &str, seed: u64) {
     let entry = |kind: &str| format!("tm_{kind}_{book}_t");
     let (direct, split) = (entry("pickmix"), entry("pick_sk"));
     let (grp, tx) = (entry("pickgrp"), entry("picktx"));
-    let (pf16, pf32, pf64) = (
-        entry("pickmix_pf16"),
-        entry("pickmix_pf32"),
-        entry("pickmix_pf64"),
-    );
+    let [pf16, pf32, pf64] = ["pf16", "pf32", "pf64"].map(|t| entry(&format!("pickmix_{t}")));
     let mut case = |io, count, rows, repeat, post, want: &[&str], tensor| {
-        let c = Case {
-            form,
-            io,
-            count,
-            rows,
-            repeat,
-            post,
-            want,
-            tensor,
-        };
+        let c = (form, (io, count, rows, repeat, post), want, tensor);
         check_case(&settings, c, &mut draws);
     };
-    // Direct decode (small K, no split-K), plain and ReLU^2.
+    let extra: &[u32] = if form == "trellis_k4_pmcgx" {
+        &[3, 4, 6, 7]
+    } else {
+        &[]
+    };
+    // Direct and grouped decode, plain and ReLU^2.
     for post in [0, 5] {
         case([256, 256], 4, 2, 1, post, &[&direct], false);
-    }
-    // Split-K decode across all post modes, including prime-K uneven split.
-    for post in [0, 1, 2, 5] {
-        case(
-            [1408, 512],
-            8,
-            1,
-            8,
-            post,
-            &[&split, "tm_pick_reduce"],
-            false,
-        );
-    }
-    // Grouped decode, plain and ReLU^2.
-    for post in [0, 5] {
         case([256, 256], 8, 4, 4, post, &["tm_pick_group", &grp], false);
     }
-    // Half-MMA prefill, 16, 32 and 64 rows a tile.
+    // Split-K decode across all post modes, including prime-K uneven split.
+    let sk = [&split[..], "tm_pick_reduce"];
+    for &post in [0, 1, 2, 5].iter().chain(extra) {
+        case([1408, 512], 8, 1, 8, post, &sk, false);
+    }
+    // Half-MMA and Metal 4 tensor-op prefill.
     fn turned(last: &str) -> [&str; 3] {
         ["tm_pick_group", "tm_pick_turn_x", last]
     }
-    case([256, 256], 4, 64, 1, 2, &turned(&pf16), false);
-    case([256, 256], 4, 80, 1, 5, &turned(&pf32), false);
-    case([256, 256], 4, 200, 1, 5, &turned(&pf64), false);
-    // Metal 4 tensor-op prefill.
-    if tensor_ops {
-        case([256, 256], 4, 64, 1, 5, &turned(&tx), true);
+    for &post in [2].iter().chain(extra) {
+        case([256, 256], 4, 64, 1, post, &turned(&pf16), false);
+    }
+    for &post in [5].iter().chain(extra) {
+        case([256, 256], 4, 80, 1, post, &turned(&pf32), false);
+        case([256, 256], 4, 200, 1, post, &turned(&pf64), false);
+        if tensor_ops {
+            case([256, 256], 4, 64, 1, post, &turned(&tx), true);
+        }
     }
 }
 
@@ -586,5 +557,6 @@ fn pmul1x_f16_matches_cpu() {
     check_ways("trellis_k2p5_pmul1x_f16", "pmul1xf16", 0x9f16_0005);
     check_ways("trellis_k1p5_pmul1x_f16", "pmul1xf16", 0x9f16_0003);
     check_ways("trellis_k2p5_pmcgx", "pmcgx", 0x9f16_0105);
+    check_ways("trellis_k4_pmcgx", "pmcgx", 0x9f16_0108);
     check_ways("trellis_k1p5_pmul1x", "pmul1x", 0x9f16_0203);
 }

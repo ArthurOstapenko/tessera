@@ -638,11 +638,20 @@ fn run_on(
                             sizes.shape(&g.kept[gi_idx].shape)?,
                         );
                         let (seqs, ctx) = (gs[0], gs[1]);
-                        let a = [
-                            args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7],
-                        ];
                         store.rank(r).state_pair(ri, rs, gi_idx, gs, |r_s, g_c| {
-                            crate::group_index::group_index_rows(*gi, a, seqs, ctx, r_s, g_c)
+                            if gi.tree {
+                                let a = [
+                                    args[0], args[1], args[2], args[3], args[4], args[5], args[6],
+                                    args[7], args[8], args[9],
+                                ];
+                                crate::group_index::group_index_tree(*gi, a, seqs, ctx, r_s, g_c)
+                            } else {
+                                let a = [
+                                    args[0], args[1], args[2], args[3], args[4], args[5], args[6],
+                                    args[7],
+                                ];
+                                crate::group_index::group_index_rows(*gi, a, seqs, ctx, r_s, g_c)
+                            }
                         })?
                     }
                 }
@@ -880,7 +889,8 @@ impl Context<'_> {
             Op::Attend(a) if a.tree => crate::cpu_tree_attn::eval_attend(num, a, args),
             Op::Attend(a) if a.ragged => {
                 let keys = a.ids_arg().map(|i| args[i]);
-                let extra = [a.sinks_arg(), a.rel_bias_arg()].map(|i| i.map(|i| args[i]));
+                let extra = [a.sinks_arg(), a.rel_bias_arg(), a.slot_bias_arg()]
+                    .map(|i| i.map(|i| args[i]));
                 cpu::attend_rows(
                     num,
                     a,
@@ -892,7 +902,8 @@ impl Context<'_> {
             }
             Op::Attend(a) => {
                 let keys = a.ids_arg().map(|i| args[i]);
-                let extra = [a.sinks_arg(), a.rel_bias_arg()].map(|i| i.map(|i| args[i]));
+                let extra = [a.sinks_arg(), a.rel_bias_arg(), a.slot_bias_arg()]
+                    .map(|i| i.map(|i| args[i]));
                 cpu::attend(num, a, [args[0], args[1], args[2]], keys, extra)
             }
             Op::Conv(c) => cpu::conv(args[0], args[1], c.dilation as usize),

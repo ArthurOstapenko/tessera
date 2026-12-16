@@ -1,9 +1,9 @@
 //! A checkpoint's offer: named slices, read when claimed.
 
 use crate::Error;
-use std::sync::Arc;
-use tessera_engine::Filed;
+use std::sync::{Arc, LazyLock};
 use tessera_engine::storage::{Bf16, F16, F32, Form};
+use tessera_engine::{E4M3, Filed};
 
 /// How a slice's elements lie in the file.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,6 +60,14 @@ pub struct Slice {
 }
 
 impl Slice {
+    pub(crate) fn new(name: String, shape: Vec<usize>, stored: Stored) -> Self {
+        Self {
+            name,
+            shape,
+            stored,
+        }
+    }
+
     pub fn elements(&self) -> usize {
         self.shape.iter().product()
     }
@@ -140,9 +148,135 @@ pub trait Offer: Send + Sync {
     }
 }
 
+/// Forwards the listed `Offer` methods to `$s.$inner`, reading `$real`.
+#[macro_export]
+macro_rules! forward_offer {
+    ($s:ident . $inner:ident, $n:ident => $real:expr; $($m:ident),+ $(,)?) => {
+        $($crate::forward_offer!(@one $m, $s, $inner, $n, $real);)+
+    };
+    (@one origin, $($t:tt)*) => { $crate::forward_offer!(@bare origin -> Option<String>, $($t)*); };
+    (@one notes, $($t:tt)*) => { $crate::forward_offer!(@bare notes -> Vec<String>, $($t)*); };
+    (@one max_readers, $($t:tt)*) => {
+        $crate::forward_offer!(@bare max_readers -> usize, $($t)*);
+    };
+    (@one mixed_widths, $($t:tt)*) => {
+        $crate::forward_offer!(@fn mixed_widths() -> Option<Vec<u32>>, $($t)*);
+    };
+    (@one is_decoded_float, $($t:tt)*) => {
+        $crate::forward_offer!(@fn is_decoded_float() -> bool, $($t)*);
+    };
+    (@one i64s, $($t:tt)*) => { $crate::forward_offer!(@res i64s() -> Vec<i64>, $($t)*); };
+    (@one packed_rows, $($t:tt)*) => {
+        $crate::forward_offer!(@res packed_rows(rows: (usize, usize)) -> Vec<u8>, $($t)*);
+    };
+    (@one packed_share, $($t:tt)*) => {
+        $crate::forward_offer!(@res packed_share(rows: (usize, usize)) -> Vec<u8>, $($t)*);
+    };
+    (@one packed_axis, $($t:tt)*) => {
+        $crate::forward_offer!(
+            @res packed_axis(axis: u32, range: (usize, usize)) -> Vec<u8>, $($t)*
+        );
+    };
+    (@one packed_axes, $($t:tt)*) => {
+        $crate::forward_offer!(
+            @res packed_axes(axis0: (usize, usize), inner: (u32, usize, usize)) -> Vec<u8>, $($t)*
+        );
+    };
+    (@bare $m:ident -> $ret:ty, $s:ident, $inner:ident, $($rest:tt)*) => {
+        fn $m(&$s) -> $ret {
+            $s.$inner.$m()
+        }
+    };
+    (@res $m:ident($($a:ident: $ty:ty),*) -> $ret:ty, $($t:tt)*) => {
+        $crate::forward_offer!(
+            @fn $m($($a: $ty),*) -> ::core::result::Result<$ret, $crate::Error>, $($t)*
+        );
+    };
+    (@fn $m:ident($($a:ident: $ty:ty),*) -> $ret:ty,
+        $s:ident, $inner:ident, $n:ident, $real:expr) => {
+        fn $m(&$s, $n: &str $(, $a: $ty)*) -> $ret {
+            $s.$inner.$m($real $(, $a)*)
+        }
+    };
+}
+
+/// Each `N`-byte word of `bytes` through `word`.
+pub(crate) fn words<const N: usize, T>(bytes: &[u8], word: impl Fn([u8; N]) -> T) -> Vec<T> {
+    bytes.as_chunks::<N>().0.iter().map(|b| word(*b)).collect()
+}
+
 /// A float's bf16 bytes.
 pub(crate) fn narrow(x: &f32) -> [u8; 2] {
     tessera_engine::Bf16::from(*x).0.to_le_bytes()
+}
+
+/// Lookup table for all 256 E4M3 byte values.
+pub(crate) fn e4m3_lut() -> &'static [f32; 256] {
+    static LUT: LazyLock<[f32; 256]> =
+        LazyLock::new(|| std::array::from_fn(|b| f32::from(E4M3(b as u8))));
+    &LUT
+}
+
+/// Runs `work` over row strips, capped at `max_threads`.
+pub(crate) fn for_row_strips<T: Send>(
+    dst: &mut [T],
+    row_len: usize,
+    rows: usize,
+    max_threads: usize,
+    work: impl Fn(usize, &mut [T]) + Sync,
+) {
+    if rows == 0 || row_len == 0 {
+        return;
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(rows)
+        .min(max_threads);
+    if threads <= 1 {
+        work(0, dst);
+        return;
+    }
+    let per = rows.div_ceil(threads);
+    std::thread::scope(|scope| {
+        for (ti, chunk) in dst.chunks_mut(per * row_len).enumerate() {
+            let start = ti * per;
+            let f = &work;
+            scope.spawn(move || f(start, chunk));
+        }
+    });
+}
+
+/// Widens little-endian F32, BF16 or F16 bytes to f32.
+pub(crate) fn widen_floats(kind: Stored, bytes: &[u8]) -> Vec<f32> {
+    if kind == Stored::F32 {
+        return words(bytes, f32::from_le_bytes);
+    }
+    let convert: fn([u8; 2]) -> f32 = if kind == Stored::BF16 {
+        |b| f32::from_bits(u32::from(u16::from_le_bytes(b)) << 16)
+    } else {
+        |b| f32::from(tessera_engine::F16(u16::from_le_bytes(b)))
+    };
+    let src = bytes.as_chunks::<2>().0;
+    let mut out = vec![0.0f32; src.len()];
+    for_row_strips(&mut out, 1, src.len(), src.len() / 65_536, |start, dst| {
+        for (o, b) in dst.iter_mut().zip(&src[start..]) {
+            *o = convert(*b);
+        }
+    });
+    out
+}
+
+/// Slices packed rows, falling back to whole packed tensor.
+pub(crate) fn packed_share(
+    offer: &dyn Offer,
+    name: &str,
+    rows: (usize, usize),
+) -> Result<Vec<u8>, Error> {
+    match offer.packed_rows(name, rows) {
+        Ok(bytes) => Ok(bytes),
+        Err(Error::DType(_)) => offer.packed(name),
+        Err(e) => Err(e),
+    }
 }
 
 type HideFilter = Box<dyn Fn(&str, &std::collections::HashSet<String>) -> bool + Send + Sync>;
@@ -156,15 +290,19 @@ pub struct OfferOverlay {
 }
 
 impl OfferOverlay {
-    /// Creates an overlay where `top` shadows matching names in `base`.
-    pub fn new(top: Box<dyn Offer>, base: Box<dyn Offer>) -> Self {
+    fn build(top: Box<dyn Offer>, base: Box<dyn Offer>, hide_base: Option<HideFilter>) -> Self {
         let top_names = top.slices().into_iter().map(|s| s.name).collect();
         Self {
             top,
             base,
             top_names,
-            hide_base: None,
+            hide_base,
         }
+    }
+
+    /// Creates an overlay where `top` shadows matching names in `base`.
+    pub fn new(top: Box<dyn Offer>, base: Box<dyn Offer>) -> Self {
+        Self::build(top, base, None)
     }
 
     /// Creates an overlay with a filter hiding extra `base` tensors.
@@ -173,13 +311,7 @@ impl OfferOverlay {
         base: Box<dyn Offer>,
         hide_base: impl Fn(&str, &std::collections::HashSet<String>) -> bool + Send + Sync + 'static,
     ) -> Self {
-        let top_names = top.slices().into_iter().map(|s| s.name).collect();
-        Self {
-            top,
-            base,
-            top_names,
-            hide_base: Some(Box::new(hide_base)),
-        }
+        Self::build(top, base, Some(Box::new(hide_base)))
     }
 
     fn pick(&self, name: &str) -> &dyn Offer {
@@ -189,6 +321,14 @@ impl OfferOverlay {
             self.base.as_ref()
         }
     }
+}
+
+macro_rules! fwd_pick {
+    ($($fn:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)+) => {$(
+        fn $fn(&self, name: &str $(, $arg: $ty)*) -> $ret {
+            self.pick(name).$fn(name $(, $arg)*)
+        }
+    )+};
 }
 
 impl Offer for OfferOverlay {
@@ -209,46 +349,19 @@ impl Offer for OfferOverlay {
         }
         out
     }
-    fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
-        self.pick(name).mixed_widths(name)
-    }
-    fn is_decoded_float(&self, name: &str) -> bool {
-        self.pick(name).is_decoded_float(name)
-    }
-    fn floats(&self, name: &str) -> Result<Vec<f32>, Error> {
-        self.pick(name).floats(name)
-    }
-    fn float_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<f32>, Error> {
-        self.pick(name).float_rows(name, rows)
-    }
-    fn packed(&self, name: &str) -> Result<Vec<u8>, Error> {
-        self.pick(name).packed(name)
-    }
-    fn i64s(&self, name: &str) -> Result<Vec<i64>, Error> {
-        self.pick(name).i64s(name)
-    }
-    fn filed(&self, name: &str) -> Option<std::sync::Arc<dyn tessera_engine::Filed>> {
-        self.pick(name).filed(name)
-    }
-    fn raw_span(&self, name: &str) -> Result<Option<RawSpan>, Error> {
-        self.pick(name).raw_span(name)
-    }
-    fn packed_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Error> {
-        self.pick(name).packed_rows(name, rows)
-    }
-    fn packed_share(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Error> {
-        self.pick(name).packed_share(name, rows)
-    }
-    fn packed_axis(&self, name: &str, axis: u32, range: (usize, usize)) -> Result<Vec<u8>, Error> {
-        self.pick(name).packed_axis(name, axis, range)
-    }
-    fn packed_axes(
-        &self,
-        name: &str,
-        axis0: (usize, usize),
-        inner: (u32, usize, usize),
-    ) -> Result<Vec<u8>, Error> {
-        self.pick(name).packed_axes(name, axis0, inner)
+    fwd_pick! {
+        mixed_widths() -> Option<Vec<u32>>;
+        is_decoded_float() -> bool;
+        floats() -> Result<Vec<f32>, Error>;
+        float_rows(rows: (usize, usize)) -> Result<Vec<f32>, Error>;
+        packed() -> Result<Vec<u8>, Error>;
+        i64s() -> Result<Vec<i64>, Error>;
+        filed() -> Option<std::sync::Arc<dyn tessera_engine::Filed>>;
+        raw_span() -> Result<Option<RawSpan>, Error>;
+        packed_rows(rows: (usize, usize)) -> Result<Vec<u8>, Error>;
+        packed_share(rows: (usize, usize)) -> Result<Vec<u8>, Error>;
+        packed_axis(axis: u32, range: (usize, usize)) -> Result<Vec<u8>, Error>;
+        packed_axes(axis0: (usize, usize), inner: (u32, usize, usize)) -> Result<Vec<u8>, Error>;
     }
     fn origin(&self) -> Option<String> {
         self.base.origin()
@@ -260,5 +373,56 @@ impl Offer for OfferOverlay {
     }
     fn max_readers(&self) -> usize {
         self.base.max_readers().max(self.top.max_readers())
+    }
+}
+
+/// Host-computed f32 tensors by name.
+#[derive(Default)]
+pub struct Floats(std::collections::HashMap<String, (Vec<usize>, Vec<f32>)>);
+
+impl Floats {
+    /// Adds `values` as `name` with `shape`.
+    pub fn with(mut self, name: &str, shape: Vec<usize>, values: Vec<f32>) -> Self {
+        assert_eq!(shape.iter().product::<usize>(), values.len(), "{name}");
+        self.0.insert(name.to_string(), (shape, values));
+        self
+    }
+
+    fn get(&self, name: &str) -> Result<&(Vec<usize>, Vec<f32>), Error> {
+        self.0
+            .get(name)
+            .ok_or_else(|| Error::DType(format!("{name}: not a host tensor")))
+    }
+}
+
+fn f32_bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+impl Offer for Floats {
+    fn slices(&self) -> Vec<Slice> {
+        let mut out = Vec::new();
+        for (name, (shape, _)) in &self.0 {
+            out.push(Slice::new(name.clone(), shape.clone(), Stored::F32));
+        }
+        out
+    }
+
+    fn floats(&self, name: &str) -> Result<Vec<f32>, Error> {
+        Ok(self.get(name)?.1.clone())
+    }
+
+    fn packed(&self, name: &str) -> Result<Vec<u8>, Error> {
+        Ok(f32_bytes(&self.get(name)?.1))
+    }
+
+    fn packed_rows(&self, name: &str, (first, count): (usize, usize)) -> Result<Vec<u8>, Error> {
+        let (shape, v) = self.get(name)?;
+        let stride: usize = shape[1..].iter().product();
+        let range = first * stride..(first + count) * stride;
+        let rows = v.get(range).ok_or_else(|| {
+            Error::DType(format!("{name}: rows {first}+{count} out of {}", shape[0]))
+        })?;
+        Ok(f32_bytes(rows))
     }
 }

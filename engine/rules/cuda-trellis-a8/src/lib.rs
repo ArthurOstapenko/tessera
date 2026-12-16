@@ -1,12 +1,13 @@
 //! Int8 activation (A8) path for rotated pmul1x-f16 trellis matmuls.
 
-use tessera_device::{f32_only, io_defs};
+use tessera_device::{f32_only, io_defs, sm_arch};
 use tessera_graph::{DimName, Order};
 use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, THREADS, cuda_needs, x_accepts};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Read, Shape, Step, T, Tree};
+pub use tessera_mem::trellis::int8::{quantize, weight_code};
 
 /// Device code that `prefill.cu` includes for `DTR_A8` entries.
 pub const A8_CUH: &str = include_str!("a8.cuh");
@@ -31,7 +32,7 @@ tessera_device::device_module!(
 
 macro_rules! a8_knobs {
     ($($kernel:literal as $name:ident;)*) => {$(
-        tessera_registry::knob_table! {
+        tessera_kernel_registry::knob_table! {
             kernel $kernel as $name;
             a8 = 0, knob 0..=1;
             a8_scale = 0, knob 0..=1;
@@ -63,26 +64,13 @@ pub fn pre_entry(nt: usize, k2: u32, split: bool) -> &'static str {
     NAMES[nt.ilog2() as usize - 2][ki][usize::from(split)]
 }
 
-/// A8 mode of a dense prefill site.
-pub fn dense_mode(tree: &Tree, mm: T, d: &Dense) -> u32 {
+/// A8 mode of a dense prefill site, 0 under MXFP8.
+pub fn dense_mode(tree: &Tree, mm: T, d: &Dense, mx8: bool) -> u32 {
     let rows = tree.size(DimName::Rows).unwrap_or(d.m as u64);
     let target = Target {
         rows,
         chip: &tree.chip,
     };
-    let kernel = if d.turned() {
-        "trellis_turned"
-    } else {
-        "trellis_mma"
-    };
-    // A set `mx8_f16` keeps the MXFP8 path.
-    if tree
-        .knobs
-        .lookup_at(kernel, "mx8_f16", &target)
-        .is_some_and(|v| v != 0)
-    {
-        return 0;
-    }
     let on = if d.turned() {
         let t = TurnedA8::at(&tree.knobs, target);
         [t.a8(), t.a8_scale()]
@@ -90,7 +78,12 @@ pub fn dense_mode(tree: &Tree, mm: T, d: &Dense) -> u32 {
         let t = MmaA8::at(&tree.knobs, target);
         [t.a8(), t.a8_scale()]
     };
-    let ok = [d.turned(), tree.compute_at(mm) == Compute::Bf16];
+    // MXFP8 tiles need sm_120 or later.
+    let mx8_tile = mx8 && sm_arch(&tree.chip).is_some_and(|v| v >= 120);
+    let ok = [
+        d.turned() && !mx8_tile,
+        tree.compute_at(mm) == Compute::Bf16,
+    ];
     mode(on, &tree.chip, [d.k2, d.book], ok, d.k)
 }
 
@@ -161,7 +154,7 @@ pub fn slot_words(bm: usize) -> usize {
 pub fn mma_smem(nt: usize, k2: u32, token: bool) -> usize {
     let slot = nt * TILE_WORDS + if token { 0 } else { 8 * nt };
     let words = |ws: usize| (2 * slot + ws * TILE_WORDS * k2 as usize) * 4;
-    let k_bytes = if words(2) <= 48 * 1024 {
+    let k_bytes = if token && words(2) <= 48 * 1024 {
         words(2)
     } else {
         words(1)
@@ -173,22 +166,6 @@ pub fn mma_smem(nt: usize, k2: u32, token: bool) -> usize {
     };
     let stride = if k_bytes >= 32 * 132 * 4 { 132 } else { 128 };
     k_bytes.max(step * 8 * stride * 4)
-}
-
-/// Int8 code of step `S - 510`, ties toward zero.
-pub fn weight_code(d: i32) -> i32 {
-    let e = d + 1;
-    (e - (e >> 31)) >> 2
-}
-
-/// Int8 codes and dequant scale of one rotated span.
-pub fn quantize(v: &[f32]) -> (Vec<i32>, f32) {
-    let amax = v.iter().fold(0f32, |a, x| a.max(x.abs()));
-    let s = if amax > 0.0 { 127.0 / amax } else { 0.0 };
-    let q = v
-        .iter()
-        .map(|x| ((x * s).round_ties_even() as i32).clamp(-127, 127));
-    (q.collect(), amax / 127.0)
 }
 
 /// Rotates rows and quantizes them to int8 tiles with scales.

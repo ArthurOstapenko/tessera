@@ -26,9 +26,34 @@ pub enum Message {
 struct WriterState {
     stream: TcpStream,
     closed: bool,
+    /// Client frames carry a mask.
+    masked: bool,
 }
 
-/// Cloneable thread-safe sender for server-to-client WebSocket frames.
+impl WriterState {
+    fn mask(&self) -> Mask {
+        if self.masked {
+            Mask::random()
+        } else {
+            Mask::default()
+        }
+    }
+
+    fn write_frame(&mut self, head: &[u8], mut mask: Mask, payload: &[u8]) -> io::Result<()> {
+        self.stream.write_all(head)?;
+        if payload.is_empty() {
+            return Ok(());
+        }
+        if !mask.active {
+            return self.stream.write_all(payload);
+        }
+        let mut body = payload.to_vec();
+        mask.apply_slice(&mut body);
+        self.stream.write_all(&body)
+    }
+}
+
+/// Cloneable thread-safe sender for outgoing WebSocket frames.
 #[derive(Clone)]
 pub struct WsSender {
     state: Arc<Mutex<WriterState>>,
@@ -44,17 +69,23 @@ impl WsSender {
         if guard.closed && !is_close {
             return Err(ErrorKind::BrokenPipe.into());
         }
-        let mut mask = Mask::default();
+        let mut mask = guard.mask();
         let (head, hlen) = build_header(frame_type, payload.len(), &mut mask);
-        guard.stream.write_all(&head[..hlen])?;
-        if !payload.is_empty() {
-            guard.stream.write_all(payload)?;
-        }
+        guard.write_frame(&head[..hlen], mask, payload)?;
         guard.stream.flush()?;
         if is_close {
             guard.closed = true;
         }
         Ok(())
+    }
+
+    /// Unblocks a pending `recv` by shutting the socket.
+    pub fn shutdown(&self) -> io::Result<()> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("ws writer poisoned"))?;
+        guard.stream.shutdown(std::net::Shutdown::Both)
     }
 
     pub fn send_text(&self, text: &str) -> io::Result<()> {
@@ -74,15 +105,19 @@ impl WsSender {
         while cut > 0 && !reason.is_char_boundary(cut) {
             cut -= 1;
         }
-        let mut mask = Mask::default();
+        let mut mask = guard.mask();
         let ft = FrameType::Close(NonZeroU16::new(code));
         let (head, hlen) = build_header(ft, cut, &mut mask);
-        guard.stream.write_all(&head[..hlen])?;
-        if cut > 0 {
-            guard.stream.write_all(&reason.as_bytes()[..cut])?;
-        }
+        guard.write_frame(&head[..hlen], mask, &reason.as_bytes()[..cut])?;
         guard.stream.flush()
     }
+}
+
+struct PendingFrame {
+    ft: FrameType,
+    mask: Mask,
+    buf: Vec<u8>,
+    filled: usize,
 }
 
 /// Blocking full-duplex RFC 6455 server WebSocket connection.
@@ -93,17 +128,30 @@ pub struct WebSocket {
     frag: FragmentState,
     utf8: Utf8Validator,
     frag_buf: Vec<u8>,
+    pending: Option<PendingFrame>,
     max_msg: usize,
+    /// Servers need masked frames in. Clients need unmasked.
+    require_mask: bool,
 }
 
 impl WebSocket {
     /// Creates a server WebSocket taking ownership of `stream`.
     pub fn server(stream: TcpStream, initial: Vec<u8>, max_msg: usize) -> io::Result<Self> {
+        Self::new(stream, initial, max_msg, true)
+    }
+
+    /// Creates a client WebSocket on an upgraded stream.
+    pub fn client(stream: TcpStream, initial: Vec<u8>, max_msg: usize) -> io::Result<Self> {
+        Self::new(stream, initial, max_msg, false)
+    }
+
+    fn new(stream: TcpStream, initial: Vec<u8>, max_msg: usize, server: bool) -> io::Result<Self> {
         let clone = stream.try_clone()?;
         let writer = WsSender {
             state: Arc::new(Mutex::new(WriterState {
                 stream: clone,
                 closed: false,
+                masked: !server,
             })),
         };
         Ok(Self {
@@ -113,7 +161,9 @@ impl WebSocket {
             frag: FragmentState::None,
             utf8: Utf8Validator::new(),
             frag_buf: Vec::new(),
+            pending: None,
             max_msg,
+            require_mask: server,
         })
     }
 
@@ -123,6 +173,15 @@ impl WebSocket {
 
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         self.reader.set_read_timeout(timeout)
+    }
+
+    pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        let guard = self
+            .writer
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("ws writer poisoned"))?;
+        guard.stream.set_write_timeout(timeout)
     }
 
     pub fn close(&mut self, code: u16, reason: &str) -> io::Result<()> {
@@ -144,7 +203,7 @@ impl WebSocket {
         let mut raw = [0u8; MAX_HEADER_SIZE];
         let got = self.ring.take(&mut raw[..hlen]);
         debug_assert_eq!(got, hlen);
-        match parse_header(&raw[..hlen], true, &mut self.frag) {
+        match parse_header(&raw[..hlen], self.require_mask, &mut self.frag) {
             Ok(parsed) => Ok(Some(parsed)),
             Err(e) => {
                 let _ = self.writer.close(1002, "protocol error");
@@ -153,21 +212,16 @@ impl WebSocket {
         }
     }
 
-    fn read_payload(&mut self, len: usize, mask: &mut Mask) -> io::Result<Vec<u8>> {
-        if len > self.max_msg {
-            let _ = self.writer.close(1009, "message too large");
-            return Err(io::Error::new(ErrorKind::InvalidData, "message too large"));
-        }
-        let mut out = vec![0u8; len];
-        let mut filled = 0usize;
-        while filled < len {
-            let took = self.ring.take(&mut out[filled..]);
+    fn fill_pending(&mut self) -> io::Result<(FrameType, Vec<u8>)> {
+        let p = self.pending.as_mut().expect("pending frame");
+        while p.filled < p.buf.len() {
+            let took = self.ring.take(&mut p.buf[p.filled..]);
             if took > 0 {
-                filled += took;
+                p.filled += took;
                 continue;
             }
             let n = loop {
-                match self.reader.read(&mut out[filled..]) {
+                match self.reader.read(&mut p.buf[p.filled..]) {
                     Ok(n) => break n,
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     Err(e) => return Err(e),
@@ -176,19 +230,32 @@ impl WebSocket {
             if n == 0 {
                 return Err(ErrorKind::UnexpectedEof.into());
             }
-            filled += n;
+            p.filled += n;
         }
-        mask.apply_slice(&mut out);
-        Ok(out)
+        let mut done = self.pending.take().expect("pending frame");
+        done.mask.apply_slice(&mut done.buf);
+        Ok((done.ft, done.buf))
     }
 
     /// Receives the next complete message, answering pings automatically.
     pub fn recv(&mut self) -> io::Result<Option<Message>> {
         loop {
-            let Some((ft, len, mut mask)) = self.read_header()? else {
-                return Ok(None);
-            };
-            let data = self.read_payload(len, &mut mask)?;
+            if self.pending.is_none() {
+                let Some((ft, len, mask)) = self.read_header()? else {
+                    return Ok(None);
+                };
+                if len > self.max_msg {
+                    let _ = self.writer.close(1009, "message too large");
+                    return Err(io::Error::new(ErrorKind::InvalidData, "message too large"));
+                }
+                self.pending = Some(PendingFrame {
+                    ft,
+                    mask,
+                    buf: vec![0u8; len],
+                    filled: 0,
+                });
+            }
+            let (ft, data) = self.fill_pending()?;
             match ft {
                 FrameType::Ping => self.writer.write_typed(FrameType::Pong, &data)?,
                 FrameType::Pong => {}

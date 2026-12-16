@@ -1,10 +1,10 @@
 //! CUDA picked trellis matmul for MoE experts.
 
-use super::chain::{CodedChain, MixSite, match_mix, walk_chain};
+use super::chain::{MixSite, match_mix, walk_chain};
 use super::mma::is_k2_spec;
 use super::moe_split::{
-    DecodeKnobs, apply_decode_trip, book_k_entry, pre_entry_row, propose_split, single_book_only,
-    wide_k2_def,
+    DecodeKnobs, PtrPick, apply_decode_trip, book_k_entry, pf_blk, pre_entry_row, propose_split,
+    single_book_only, wide_k2_def,
 };
 pub use super::tune::prefill_min_rows;
 pub(crate) use super::tune::{group_bm, prefill_bm, prefill_bm_with};
@@ -69,29 +69,26 @@ fn picked_name(turned: bool, grouped: bool) -> &'static str {
     }
 }
 
-/// Grouped decode entry names in `mma.cu` for tile `$tile`.
+/// Grouped decode entries in `mma.cu` for tile `$tile`.
 macro_rules! pf_entry {
     ($tile:literal, $k2:expr, $book:expr, $bits:expr) => {
         match ($k2, $book, $bits) {
-            (true, _, 9) => concat!("ptr_pf", $tile, "_k4p5_gen"),
-            (true, _, 10) => concat!("ptr_pf", $tile, "_k5_gen"),
-            (true, _, 12) => concat!("ptr_pf", $tile, "_k6_gen"),
-            (true, _, _) => concat!("ptr_pf", $tile, "_k2_gen"),
-            (false, 2, 6) => concat!("ptr_pf", $tile, "_t"),
-            (false, 2, 8) => concat!("ptr_pf", $tile, "_k4_t"),
-            (false, 2, _) => concat!("ptr_pf", $tile, "_pmcgx_t"),
-            (false, b, k) => book_k_entry!(
-                ["ptr_pf", $tile, "_"],
-                "",
-                b,
-                k,
-                concat!("ptr_pf", $tile, "_gen")
+            (true, _, 9) => PtrPick::any(concat!("ptr_pf", $tile, "_k4p5_gen")),
+            (true, _, 10) => PtrPick::any(concat!("ptr_pf", $tile, "_k5_gen")),
+            (true, _, 12) => PtrPick::any(concat!("ptr_pf", $tile, "_k6_gen")),
+            (true, _, _) => PtrPick::any(concat!("ptr_pf", $tile, "_k2_gen")),
+            (false, 2, 6) => PtrPick::hand(concat!("ptr_pf", $tile, "_t")),
+            (false, 2, 8) => PtrPick::hand(concat!("ptr_pf", $tile, "_k4_t")),
+            (false, 2, _) => PtrPick::hand(concat!("ptr_pf", $tile, "_pmcgx_t")),
+            (false, b, k) => PtrPick::or_any(
+                book_k_entry!(["ptr_pf", $tile, "_"], "", b, k),
+                concat!("ptr_pf", $tile, "_gen"),
             ),
         }
     };
 }
 
-fn entry_name(k: &PickedTrellis) -> &'static str {
+fn entry_name(k: &PickedTrellis) -> PtrPick {
     let k2 = is_k2_form(k.bits, k.book);
     let book = if k.site.turned { k.book } else { u32::MAX };
     match k.bm {
@@ -99,22 +96,22 @@ fn entry_name(k: &PickedTrellis) -> &'static str {
         Some(16) => pf_entry!(2, k2, book, k.bits),
         Some(_) => pf_entry!(4, k2, book, k.bits),
         None => match (k2, book, k.bits) {
-            (true, _, 9) => "ptr_k4p5_gen",
-            (true, _, 10) => "ptr_k5_gen",
-            (true, _, 12) => "ptr_k6_gen",
-            (true, _, _) => "ptr_k2_gen",
-            (false, 2, 6) => "ptr_k3_pmcgx_t",
-            (false, 2, 8) => "ptr_k4_pmcgx_t",
-            (false, 2, _) => "ptr_pmcgx_t",
-            (false, b, bits) => book_k_entry!(["ptr_"], "_t", b, bits, "ptr_gen"),
+            (true, _, 9) => PtrPick::any("ptr_k4p5_gen"),
+            (true, _, 10) => PtrPick::any("ptr_k5_gen"),
+            (true, _, 12) => PtrPick::any("ptr_k6_gen"),
+            (true, _, _) => PtrPick::any("ptr_k2_gen"),
+            (false, 2, 6) => PtrPick::hand("ptr_k3_pmcgx_t"),
+            (false, 2, 8) => PtrPick::hand("ptr_k4_pmcgx_t"),
+            (false, 2, _) => PtrPick::hand("ptr_pmcgx_t"),
+            (false, b, bits) => PtrPick::or_any(book_k_entry!(["ptr_"], "_t", b, bits), "ptr_gen"),
         },
     }
 }
 
 fn picked_source(k: &PickedTrellis) -> Source {
-    let entry = entry_name(k);
+    let p = entry_name(k);
     let spec_k2 = k.bm.is_some() && is_k2_spec(k.bits, k.book);
-    let mut defs = k.dk.defs(entry, k.bm, spec_k2);
+    let mut defs = k.dk.defs(p, k.bm, spec_k2);
     if let Some((def, _, _)) = wide_k2_def(&[(k.bits, k.book)]) {
         defs.push((def, 1));
     }
@@ -140,7 +137,7 @@ fn picked_source(k: &PickedTrellis) -> Source {
         defs.push(("MMA_ONLY_NT", nt));
     }
     let s = &k.site;
-    trellis_source_with(entry, io_defs(defs, s.x_bf16, s.y_bf16, s.o_bf16))
+    trellis_source_with(p.entry, io_defs(defs, s.x_bf16, s.y_bf16, s.o_bf16))
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -280,7 +277,7 @@ struct PickGroup {
 }
 
 /// Sorts `site`'s picks at `ids` into `bm`-row tiles.
-pub(crate) fn group_draft(tree: &Tree, site: &Coded, ids: T, bm: usize) -> Draft {
+pub fn group_draft(tree: &Tree, site: &Coded, ids: T, bm: usize) -> Draft {
     let min_blocks =
         PickedTune::at(&tree.knobs, crate::plan_target(tree, site.rows)).group_min_blocks();
     let group = PickGroup {
@@ -599,7 +596,7 @@ fn pre_launches(k: &PickedPrefill, step: &Step) -> Vec<Launch> {
     };
     let down = max_tiles(s.rows, s.count, k.bm);
     if k.mix_k > 0 {
-        return crate::moe_decode::down_two_phase(
+        return down_two_phase(
             s.rows / k.mix_k as usize,
             s.n,
             down,
@@ -682,66 +679,59 @@ fn prep_draft(prep: PickedPrep, x: T, su: [T; 2], bm: usize, mx8_tile: bool) -> 
 }
 
 /// Fuses picked MoE prefill: PickGroup + ptr_prep2 + up + gate(ROT_OUT) + down(+Mix).
-fn try_fuse_moe_prefill(tree: &Tree, down_at: T, mix: Option<&MixSite>) -> Option<Vec<Draft>> {
-    let CodedChain {
-        mut down,
-        down_reads,
-        dk2,
-        dbook,
-        mut gate,
-        gate_reads,
-        gk2,
-        gbook,
-        mut up,
-        up_reads,
-        uk2,
-        ubook,
-        compute,
-    } = walk_chain(tree, down_at)?;
-    let fallback_rows = mix.map_or(down.rows, |mx| mx.rows);
+fn try_fuse_moe_prefill(
+    tree: &Tree,
+    down_at: T,
+    mix: Option<&MixSite>,
+) -> Option<Result<Vec<Draft>, String>> {
+    let mut c = walk_chain(tree, down_at)?;
+    let fallback_rows = mix.map_or(c.down.rows, |mx| mx.rows);
     let (ex, tune) = (
-        global_experts(tree, down_reads[1], down.count),
+        global_experts(tree, c.down_reads[1], c.down.count),
         PickedTune::at(&tree.knobs, crate::plan_target(tree, fallback_rows)),
     );
-    if down.rows < prefill_min_rows(tree, fallback_rows, ex) || gate.rows <= gate.repeat {
+    if c.down.rows < prefill_min_rows(tree, fallback_rows, ex) || c.gate.rows <= c.gate.repeat {
         return None;
     }
-    let k2 = !mx8_codes(&[(gk2, gbook), (uk2, ubook), (dk2, dbook)]);
-    let has_q7x = [gbook, ubook, dbook].into_iter().any(is_q7x);
+    let k2 = !mx8_codes(&[(c.gk2, c.gbook), (c.uk2, c.ubook), (c.dk2, c.dbook)]);
+    let has_q7x = [c.gbook, c.ubook, c.dbook].into_iter().any(is_q7x);
     // Exact fuses only chains with the grouped path's rounding.
     let declined =
-        k2 || has_q7x || mix.is_some() || down.x_bf16 || down.rows < tune.group_min_rows();
-    if compute == Compute::Exact && declined {
+        k2 || has_q7x || mix.is_some() || c.down.x_bf16 || c.down.rows < tune.group_min_rows();
+    if c.compute == Compute::Exact && declined {
         return None;
     }
-    let mx8 = compute == Compute::Bf16 && !k2;
-    let bm = prefill_bm_with(tune, down.rows, ex, mx8);
+    let mx8 = c.compute == Compute::Bf16 && !k2;
+    let bm = match prefill_bm_with(tune, c.down.rows, ex, mx8) {
+        Ok(bm) => bm,
+        Err(e) => return Some(Err(e)),
+    };
     let prep_blk = tune.prep_min_blocks().map(|v| v as u32);
     let pre_blk = tune.pre_min_blocks().map(|v| v as u32);
 
     // Gate emits packed xpre for down.
-    up.y_bf16 = gate.o_bf16;
-    gate.y_bf16 = false;
+    c.up.y_bf16 = c.gate.o_bf16;
+    c.gate.y_bf16 = false;
 
     let (mix_flags, mix_k, out_len, cast_bf16) = match mix {
         Some(mx) => {
-            if (down.n, down.rows) != (mx.out_dim, mx.rows * mx.k_top) {
+            if (c.down.n, c.down.rows) != (mx.out_dim, mx.rows * mx.k_top) {
                 return None;
             }
-            let in_bf16 = down.y_bf16;
-            down.y_bf16 = false;
+            let in_bf16 = c.down.y_bf16;
+            c.down.y_bf16 = false;
             let flags = PTR_MIX_OUT
                 | if mx.w_bf16 { PTR_MIX_W_BF16 } else { 0 }
                 | if in_bf16 { PTR_MIX_IN_BF16 } else { 0 };
-            (flags, mx.k_top as u32, mx.rows * down.n, mx.out_bf16)
+            (flags, mx.k_top as u32, mx.rows * c.down.n, mx.out_bf16)
         }
-        None => (0, 0, down.rows * down.n, false),
+        None => (0, 0, c.down.rows * c.down.n, false),
     };
 
     let one_slot = tune.one_slot() == 1;
     let prep2 = PickedPrep::from_site(
-        &gate,
-        [up.su_first, gate.su_first],
+        &c.gate,
+        [c.up.su_first, c.gate.su_first],
         bm,
         !one_slot,
         mx8,
@@ -760,75 +750,75 @@ fn try_fuse_moe_prefill(tree: &Tree, down_at: T, mix: Option<&MixSite>) -> Optio
         aux_first,
         su_firsts,
     };
-    let up_k = mk_pre(up, uk2, ubook, PTR_TILE_OUT, 0, 0, [0, 0]);
+    let up_k = mk_pre(c.up, c.uk2, c.ubook, PTR_TILE_OUT, 0, 0, [0, 0]);
     let gate_flags = if one_slot { 0 } else { PTR_XSLOT1 } | PTR_TILE_EXTRA | PTR_ROT_OUT | su_in;
     let gate_k = mk_pre(
-        gate,
-        gk2,
-        gbook,
+        c.gate,
+        c.gk2,
+        c.gbook,
         gate_flags,
         0,
-        down.su_first,
-        [gate.su_first, up.su_first],
+        c.down.su_first,
+        [c.gate.su_first, c.up.su_first],
     );
-    let down_k = mk_pre(down, dk2, dbook, mix_flags, mix_k, 0, [0, 0]);
+    let down_k = mk_pre(c.down, c.dk2, c.dbook, mix_flags, mix_k, 0, [0, 0]);
 
     let mut gate_pre_reads = vec![
         Read::Draft(1),
-        Read::Node(gate_reads[1]),
+        Read::Node(c.gate_reads[1]),
         Read::Draft(0),
-        Read::Node(gate_reads[4]),
+        Read::Node(c.gate_reads[4]),
         Read::Draft(2),
-        Read::Node(down_reads[3]),
+        Read::Node(c.down_reads[3]),
     ];
     if one_slot {
-        gate_pre_reads.extend([Read::Node(gate_reads[3]), Read::Node(up_reads[3])]);
+        gate_pre_reads.extend([Read::Node(c.gate_reads[3]), Read::Node(c.up_reads[3])]);
     }
     let mut down_pre_reads = vec![
         Read::Draft(3),
-        Read::Node(down_reads[1]),
+        Read::Node(c.down_reads[1]),
         Read::Draft(0),
-        Read::Node(down_reads[4]),
+        Read::Node(c.down_reads[4]),
     ];
-    if down.post == 1 {
-        down_pre_reads.push(Read::Node(down_reads[5]));
+    if c.down.post == 1 {
+        down_pre_reads.push(Read::Node(c.down_reads[5]));
     }
     if let Some(mx) = mix {
         down_pre_reads.push(Read::Node(mx.w_t));
     }
     let up_pre_reads = [
         Read::Draft(1),
-        Read::Node(up_reads[1]),
+        Read::Node(c.up_reads[1]),
         Read::Draft(0),
-        Read::Node(up_reads[4]),
+        Read::Node(c.up_reads[4]),
     ];
     let mx8_tile = mx8 && sm_arch(&tree.chip).is_some_and(|v| v >= 120);
-    let down_len = pre_len(down.rows, down.count, down.k, bm, mx8_tile);
+    let down_len = pre_len(c.down.rows, c.down.count, c.down.k, bm, mx8_tile);
     let mut drafts = vec![
-        group_draft(tree, &down, down_reads[2], bm),
+        group_draft(tree, &c.down, c.down_reads[2], bm),
         prep_draft(
             prep2,
-            gate_reads[0],
-            [up_reads[3], gate_reads[3]],
+            c.gate_reads[0],
+            [c.up_reads[3], c.gate_reads[3]],
             bm,
             mx8_tile,
         ),
-        Draft::new(up_k, up_pre_reads, up.rows * up.n),
+        Draft::new(up_k, up_pre_reads, c.up.rows * c.up.n),
         Draft::new(gate_k, gate_pre_reads, down_len),
         Draft::new(down_k, down_pre_reads, out_len),
     ];
     if cast_bf16 {
         drafts.push(Draft::new(
-            cast_kernel(tree, out_len, down.rows),
+            cast_kernel(tree, out_len, c.down.rows),
             [Read::Draft(4)],
             out_len,
         ));
     }
-    Some(drafts)
+    Some(Ok(drafts))
 }
 
 /// Matches MXFP8 large-tile picked trellis prefill and fused MoE + Mix.
-fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+fn eval_picked_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if let Some(mx) = match_mix(tree, at)
         && let Some(fused) = try_fuse_moe_prefill(tree, mx.down_at, Some(&mx))
     {
@@ -848,7 +838,10 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let mx8 = !is_k2_form(bits, book);
-    let bm = prefill_bm(tree, site.rows, ex, mx8);
+    let bm = match prefill_bm(tree, site.rows, ex, mx8) {
+        Ok(bm) => bm,
+        Err(e) => return Some(Err(e)),
+    };
     let tune = PickedTune::at(&tree.knobs, crate::plan_target(tree, site.rows));
     let prep_blk = tune.prep_min_blocks().map(|v| v as u32);
     let prep = PickedPrep::from_site(&site, [site.su_first, 0], bm, false, mx8, prep_blk);
@@ -866,7 +859,7 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let [prep_reads, pre_reads] = site.prep_pf_reads(&reads);
     let mx8_tile = mx8 && sm_arch(&tree.chip).is_some_and(|v| v >= 120);
-    Some(vec![
+    Some(Ok(vec![
         group_draft(tree, &site, reads[2], bm),
         Draft::new(
             prep,
@@ -874,11 +867,11 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             pre_len(site.rows, site.count, site.k, bm, mx8_tile),
         ),
         Draft::new(pre, pre_reads, site.rows * site.n),
-    ])
+    ]))
 }
 
 /// Matches picked trellis MoE matmuls (decode and non-MXFP8 fallback).
-fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+fn eval_picked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let (site, reads) = Coded::find_capped(tree, at, BLOCK)?;
     let (bits, book) = parse_trellis(&site)?;
     if (is_k2_form(bits, book) || is_q7x(book))
@@ -903,12 +896,18 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             bm: Some(bm),
             dk,
         };
+        let (_, cap) = pf_blk(entry_name(&kernel).generic, bm, is_k2_spec(bits, book));
+        if let Some(mb) = dk.pf_min_blocks.filter(|&mb| mb > cap) {
+            return Some(Err(format!(
+                "pf_min_blocks={mb} (requires at most {cap} at this tile)"
+            )));
+        }
         let mut pf_reads: Vec<Read> = reads.iter().copied().map(Read::Node).collect();
         pf_reads[2] = Read::Draft(0);
-        return Some(vec![
+        return Some(Ok(vec![
             group_draft(tree, &site, reads[2], bm),
             Draft::new(kernel, pf_reads, site.rows * site.n),
-        ]);
+        ]));
     }
     let unsplit = PickedTrellis {
         site,
@@ -918,11 +917,34 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         dk,
     };
     let base = Draft::new(unsplit, reads.clone(), site.rows * site.n);
-    if let Some(split_drafts) = propose_split(tree, site, bits, book, dk, &reads, base) {
-        return Some(split_drafts);
+    match propose_split(tree, site, bits, book, dk, &reads, base) {
+        Ok(Some(split_drafts)) => Some(Ok(split_drafts)),
+        Ok(None) => Some(Ok(vec![Draft::new(unsplit, reads, site.rows * site.n)])),
+        Err(e) => Some(Err(e)),
     }
-    Some(vec![Draft::new(unsplit, reads, site.rows * site.n)])
 }
 
-cuda_rule!("picked_trellis_prefill", propose_prefill);
-cuda_rule!("picked_trellis", propose);
+cuda_rule!("picked_trellis_prefill", check = eval_picked_prefill);
+cuda_rule!("picked_trellis", check = eval_picked);
+
+pub fn down_two_phase(
+    out_rows: usize,
+    out_dim: usize,
+    down_grid: usize,
+    dual_ob: bool,
+    zero_args: Vec<Arg>,
+    main_args: Vec<Arg>,
+) -> Vec<Launch> {
+    let n_ob = out_dim / BLOCK;
+    let across = if dual_ob { n_ob.div_ceil(2) } else { n_ob };
+    vec![
+        Launch {
+            args: zero_args,
+            shape: Shape::grid(((out_rows * out_dim / 4).div_ceil(THREADS), 1), THREADS),
+        },
+        Launch {
+            args: main_args,
+            shape: Shape::grid((across, down_grid), THREADS),
+        },
+    ]
+}

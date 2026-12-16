@@ -1,6 +1,7 @@
 //! Text generation, batched over slots and ranks.
 
 use super::intake::{Arrival, Feed, Wake, Waker};
+use super::priority::Gates;
 pub(super) use super::repack_target;
 use super::tune::{Asked, Tuner, prepare, reopen};
 use super::{Entry, Flag, Load, Pick, phase};
@@ -14,27 +15,46 @@ use tessera_engine::note;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::turns::{Seated, Turn};
 use tessera_engine::{
-    Batch, DEFAULT_RAM_CAP, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore, Recipe,
-    SavedKv, Settings, Steps,
+    Batch, BoundedKvConfig, DEFAULT_RAM_CAP, Engine, Error, Fair, Graph, Parked, Pins, PleConfig,
+    PleStore, Recipe, SavedKv, Settings, Steps,
 };
-use tessera_tasks::api::{Diarize, Score, Tune};
+use tessera_tasks::api::{Diarize, Recall, Score, Tune};
 use tessera_tasks::{AudioTower, Generate, Guides, Job, Queued, Steer, VisionTower};
 use tessera_tokenize::hf::Hf;
 
 /// Explicit sidecar vision checkpoint path.
 pub(super) const VISION_PATH: Flag = Flag::text("--vision-path", "<path>");
 
+/// A recall limit flag, which must be above zero.
+const fn recall_limit(name: &'static str, value: &'static str) -> Flag {
+    let check = |v: &str| v.parse::<usize>().is_ok_and(|n| n > 0);
+    Flag {
+        check,
+        ..Flag::text(name, value)
+    }
+}
+
 super::entry!(Entry {
     task: "generate",
     pick: Pick::Plain,
     flags: &[
         Flag::switch("--guided"),
+        super::bounded::MODE,
+        Flag::count("--bounded-kv-prefix", "<tokens>"),
+        Flag::text("--bounded-kv-bias-scale", "<scale>"),
+        super::bounded::POOL,
         Flag::switch("--reuse-prefix"),
         Flag::count("--prefix-marks", "<MiB>"),
         Flag::switch("--tune"),
         Flag::text("--manifest", "<name>"),
         Flag::text("--weight-dtype", "<form>"),
         VISION_PATH,
+        Flag::text("--recall-store", "<dir|memory>"),
+        crate::recall::TIER,
+        Flag::count("--recall-lru-mb", "<MiB>"),
+        Flag::text("--recall-embed", "<dir>"),
+        recall_limit("--recall-top-k", "<n>"),
+        recall_limit("--recall-max-chars", "<n>"),
     ],
     open,
 });
@@ -464,6 +484,11 @@ impl Drop for WakeGuard {
     }
 }
 
+/// Whether this worker keeps live sequences.
+fn serves_live(o: &Options) -> bool {
+    o.task == "live" && o.ranks.alone()
+}
+
 /// Fills the slot, giving the job queue. Jobs tell `waker`.
 pub(super) fn seated(
     load: &Load,
@@ -471,7 +496,9 @@ pub(super) fn seated(
     score: bool,
     waker: Waker,
     tune: Option<Arc<dyn Tune>>,
+    recall: Option<Arc<dyn Recall>>,
 ) -> Feed<Job> {
+    let live = serves_live(load.options) && matches!(waker, Waker::Seat(_));
     let generate = Arc::new(generate);
     let (queue, jobs) = mpsc::channel::<Job>();
     let (sent, feed) = match waker {
@@ -500,6 +527,13 @@ pub(super) fn seated(
         generate: generate.clone(),
         jobs: Mutex::new(queue),
         sent,
+        live: live.then(|| load.count("--live-tts-ahead-ms", 300) as u64),
+        speech_start: if let Some(gates) = &load.priority {
+            let gate = gates.output.clone();
+            Some(Box::new(move || Box::new(gate.hold())))
+        } else {
+            None
+        },
     });
     load.fill(generate.clone(), |m| {
         m.chat = Some(generate);
@@ -509,6 +543,7 @@ pub(super) fn seated(
             .map(|_| queued.clone() as Arc<dyn Diarize>);
         m.score = score.then_some(queued as Arc<dyn Score>);
         m.tune = tune;
+        m.recall = recall;
     });
     feed
 }
@@ -521,6 +556,7 @@ struct Source<'a> {
     recipe: Recipe,
     settings: Settings,
     ple: Option<PleConfig>,
+    bounded: Option<BoundedKvConfig>,
 }
 
 impl Source<'_> {
@@ -537,7 +573,8 @@ impl Source<'_> {
         let at = (recipe, &self.settings);
         let count = self.graph.weights.len() as u32;
         let mut engine = phase(progress, "compile", |_| {
-            o.ranks.open(links, self.graph.clone(), o.max_model_len, at)
+            o.ranks
+                .open_bounded(links, self.graph.clone(), o.max_model_len, at, self.bounded)
         })?;
         engine.building(progress.root());
         let sizing = engine.device().contains("sizing");
@@ -555,7 +592,12 @@ impl Source<'_> {
                 .map_err(|e| e.to_string())?;
         }
         // Any rank's KV failure fails every rank's sync.
-        let kv_on = engine.with_host_kv(saved, |e| kv_ready(o, &self.settings, e, progress))?;
+        let kv_on = if let Some(cfg) = self.bounded {
+            super::bounded::ready(o, progress, &mut engine, cfg, sizing)?;
+            false
+        } else {
+            engine.with_host_kv(saved, |e| kv_ready(o, &self.settings, e, progress))?
+        };
         if lazy && o.ranks.follows() {
             self.weights
                 .load_engine(&mut engine, progress, count)
@@ -573,9 +615,12 @@ impl Source<'_> {
     /// Opens under `recipe` over fresh links, else under the last.
     fn reload(
         &self,
-        recipe: Recipe,
+        mut recipe: Recipe,
         mut saved: Option<SavedKv>,
     ) -> Result<(Opened, Recipe, Option<String>), String> {
+        if self.bounded.is_some() {
+            recipe.kept = Recipe::default().kept;
+        }
         let o = self.o;
         // A rank that fails drops its links, failing every rank.
         let open = |r: &Recipe| {
@@ -626,6 +671,53 @@ enum Stopped {
     Retune(Parked, Box<Asked>),
 }
 
+/// Drains jobs, yields before compute, and steps once.
+pub(super) fn step_serve(
+    batch: &mut Batch<'_>,
+    jobs: &mut Feed<Job>,
+    pager: &mut Option<Pager<'_>>,
+    ranked: bool,
+    gates: Option<&Gates>,
+) -> Result<bool, String> {
+    let ready = jobs.ready(batch.busy());
+    if pager.is_none() && !ready.is_empty() {
+        batch.settle().map_err(|e| e.to_string())?;
+    }
+    let mut deferred = Vec::new();
+    for mut job in ready {
+        if !job.live_compute
+            && let Some(run) = job.live.take()
+        {
+            run(batch);
+            continue;
+        }
+        deferred.push(job);
+    }
+    for mut job in deferred {
+        if let Some(run) = job.live.take() {
+            if let Some(gates) = gates {
+                gates.output.yield_to();
+                gates.input.yield_to();
+            }
+            run(batch);
+            continue;
+        }
+        let (request, sink) = job.into_parts();
+        batch.submit(request, sink);
+    }
+    if Pager::advance(pager, batch, ranked).map_err(|e| e.to_string())? {
+        return Ok(true);
+    }
+    if batch.busy()
+        && let Some(gates) = gates
+    {
+        gates.output.yield_to();
+        gates.input.yield_to();
+    }
+    batch.step().map_err(|e| e.to_string())?;
+    Ok(batch.busy())
+}
+
 /// Steps `batch` until the model must leave or reload.
 fn serve(
     mut batch: Batch,
@@ -634,6 +726,7 @@ fn serve(
     tuner: Option<&Tuner>,
     pager: &mut Option<Pager<'_>>,
     ranked: bool,
+    gates: Option<&Gates>,
 ) -> Result<Stopped, String> {
     let park = |b: Batch| b.park().map_err(|e| e.to_string());
     let step = || -> Result<Stopped, String> {
@@ -647,20 +740,8 @@ fn serve(
                 seat.stepped((false, batch.running()), batch.bytes());
                 return Ok(Stopped::Retune(park(batch)?, Box::new(recipe)));
             }
-            let ready = jobs.ready(batch.busy());
-            if pager.is_none() && !ready.is_empty() {
-                batch.settle().map_err(|e| e.to_string())?;
-            }
-            for job in ready {
-                let (request, sink) = job.into_parts();
-                batch.submit(request, sink);
-            }
-            if Pager::advance(pager, &mut batch, ranked).map_err(|e| e.to_string())? {
-                seat.stepped((true, batch.running()), batch.bytes());
-                continue;
-            }
-            batch.step().map_err(|e| e.to_string())?;
-            seat.stepped((batch.busy(), batch.running()), batch.bytes());
+            let busy = step_serve(&mut batch, jobs, pager, ranked, gates)?;
+            seat.stepped((busy, batch.running()), batch.bytes());
         }
     };
     Tuner::track(tuner, step())
@@ -712,8 +793,10 @@ pub(crate) fn open_towers(
 }
 
 /// Loads the generator, fills the slot, then steps jobs.
-fn open(load: &Load, settings: Settings) -> Result<(), String> {
+pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
+    let bounded = super::bounded::config(o)?;
+    let recall = crate::recall::open(load, &settings)?;
     let guided = load.on("--guided");
     let links = o.ranks.join(&settings, &o.knobs(), &o.progress)?;
     let rules = user_rules(&settings)?;
@@ -739,8 +822,15 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     })?;
     let loaded = repack_target(load, loaded)?;
     let scores = loaded.graph.entries.len() > 1;
-    let recipe = super::draft::target_recipe(o, &settings, &loaded, !o.ranks.alone());
-    let lazy = Pager::eligible(settings.reads, &loaded.weights, load.on("--tune"));
+    let mut recipe = super::draft::target_recipe(o, &settings, &loaded, !o.ranks.alone());
+    if bounded.is_some() {
+        recipe.kept = Recipe::default().kept;
+    }
+    let live = serves_live(o);
+    if live && load.on("--tune") {
+        return Err("--task live cannot combine with --tune".into());
+    }
+    let lazy = !live && Pager::eligible(settings.reads, &loaded.weights, load.on("--tune"));
     let weights = loaded.weights;
     let mut source = Source {
         o,
@@ -749,6 +839,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         recipe,
         settings: settings.clone(),
         ple: loaded.ple,
+        bounded,
     };
     let seat = load.seat();
     let (mut engine, mut kv_on) = source.enter(&seat, links, &o.progress, lazy)?;
@@ -782,11 +873,18 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         let asker = (Waker::Seat(seat.asker()), load.asks.clone());
         let tuner = Tuner::new(name, &engine, &source.graph, chunk, &source.recipe, asker);
         tuner.attach(&mut engine);
-        Arc::new(tuner.ranked(!o.ranks.alone()).slots(o.slots))
+        Arc::new(
+            tuner
+                .ranked(!o.ranks.alone())
+                .world_size(o.ranks.count())
+                .slots(o.slots),
+        )
     });
     let tune = tuner.clone().map(|t| t as Arc<dyn Tune>);
+    let _abort = tuner.as_deref().map(Tuner::guard);
     let marks = load.count("--prefix-marks", 0).saturating_mul(1 << 20);
-    let mut jobs = seated(load, generate, scores, Waker::Seat(seat.asker()), tune);
+    let waker = Waker::Seat(seat.asker());
+    let mut jobs = seated(load, generate, scores, waker, tune, recall);
     let mut parked = Parked::default();
     let (mut pending, ranked) = (lazy, !o.ranks.alone());
     loop {
@@ -810,6 +908,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
                 tuner.as_deref(),
                 &mut pager,
                 ranked,
+                load.priority.as_ref(),
             );
             pending = pager.is_some();
             res

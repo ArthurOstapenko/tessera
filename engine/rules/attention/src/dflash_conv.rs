@@ -7,7 +7,7 @@ use tessera_lower::{Draft, Extent, Kernel, Source, T, Term, Tree};
 
 const WIDE: u32 = 4;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "dflash_conv";
     vec = WIDE as usize, knob 1..=4;
 }
@@ -111,7 +111,7 @@ fn dflash_conv(
     },
     work = self.picks.most() * self.block * self.groups * self.gs * self.taps * 2,
     accepts = conv_accepts,
-    emits = conv_emits,
+    emits = form.name() == self.out_form.name(),
     source = conv_source,
 )]
 struct DFlashConv {
@@ -137,10 +137,6 @@ fn conv_accepts(k: &DFlashConv, input: usize, form: &dyn Stored) -> bool {
         2 => form.name() == k.d_form.name(),
         _ => false,
     }
-}
-
-fn conv_emits(k: &DFlashConv, form: &dyn Stored) -> bool {
-    form.name() == k.out_form.name()
 }
 
 fn conv_source(k: &DFlashConv) -> Source {

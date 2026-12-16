@@ -247,12 +247,8 @@ pub(crate) fn aspect_size((w, h): (u64, u64), pixels: usize) -> Result<(usize, u
             "`aspect_ratio` must be between 1:{most} and {most}:1"
         ));
     }
-    // Exact integer square roots, floored to the token grid.
-    let side = |a: u64, b: u64| {
-        let root = (pixels as u128 * u128::from(a) / u128::from(b)).isqrt() as usize;
-        (root / PIXELS_PER_OUTPUT_TOKEN * PIXELS_PER_OUTPUT_TOKEN).max(PIXELS_PER_OUTPUT_TOKEN)
-    };
-    Ok((side(w, h), side(h, w)))
+    let step = PIXELS_PER_OUTPUT_TOKEN;
+    Ok(crate::fields::aspect_within((w, h), pixels, step))
 }
 
 /// Scales to `most` pixels, then floors to multiples of 32.

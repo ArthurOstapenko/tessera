@@ -23,7 +23,7 @@ tessera_device::device_module!(
     )
 );
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "cuda_lora" as Tune;
     // 0: baseline, 1: BF16, 2: MXFP8 activations.
     projection = 0, knob 0..=2;

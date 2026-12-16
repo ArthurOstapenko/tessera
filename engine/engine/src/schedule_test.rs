@@ -1,5 +1,7 @@
 use crate::schedule::Hold;
-use crate::testing::{host_settings, open_target};
+use crate::testing::{
+    float_weights, host_settings, loopback_links, open_target, req, row, two_place,
+};
 use crate::{
     Allowed, Batch, Engine, Event, Fair, Fault, Guide, Read, Recipe, Request, Settings, Sink,
     Steps, VisualPrompt, VisualSpan, Weight,
@@ -16,7 +18,7 @@ fn submit_tokens(batch: &mut Batch<'_>, tokens: Vec<u32>, max: usize) -> Arc<Mut
     let buf = Arc::new(Mutex::new(Vec::new()));
     let out = buf.clone();
     batch.submit(
-        plain_req(tokens, max),
+        req(&tokens, max),
         Box::new(move |e| {
             if let Event::Token(id) = e {
                 out.lock().unwrap().push(id);
@@ -55,19 +57,19 @@ fn seeded_prefill() {
     let mut run = |budget, reuse, mixed| {
         let mut batch = Batch::new(&mut engine, Box::new(Fair));
         batch.budget(budget);
-        let mut req = plain_req(toks(24), 6);
-        req.sampling.temperature = 1.0;
-        req.sampling.seed = Some(42);
+        let mut ask = req(&toks(24), 6);
+        ask.sampling.temperature = 1.0;
+        ask.sampling.seed = Some(42);
         if reuse {
             batch.reuse();
-            crate::testing::batch_events(&mut batch, &req.tokens, 1);
+            crate::testing::batch_events(&mut batch, &ask.tokens, 1);
         }
         if mixed {
-            let mut other = plain_req(vec![1], 12);
-            other.sampling = req.sampling;
+            let mut other = req(&[1], 12);
+            other.sampling = ask.sampling;
             batch.submit(other, Box::new(|_| true));
         }
-        let (kept, ids) = run_tokens(&mut batch, req);
+        let (kept, ids) = run_tokens(&mut batch, ask);
         assert_eq!(kept > 0, reuse);
         ids
     };
@@ -76,14 +78,6 @@ fn seeded_prefill() {
     assert_eq!(run(4, false, false), want);
     assert_eq!(run(4, false, true), want);
     assert_eq!(run(4, true, false), want);
-}
-
-fn plain_req(tokens: Vec<u32>, max_tokens: usize) -> Request {
-    Request {
-        tokens,
-        max_tokens,
-        ..Request::default()
-    }
 }
 
 fn paged_recipe(rows: usize, flags: &[&str]) -> Recipe {
@@ -101,13 +95,56 @@ fn open_toy(slots: u64, ctx: usize, seed: u64, scored: bool, recipe: &Recipe) ->
         cfg.stack.steps = Steps::Scored;
     }
     let g = stepper::<Norm, Swiglu>(&cfg);
-    let w: Vec<_> = weights(&g, &mut Noise(seed))
-        .into_iter()
-        .map(Weight::Floats)
-        .collect();
+    let w = float_weights(&g, seed);
     let mut eng = Engine::open(g, ctx, recipe, &Settings::default()).unwrap();
     eng.load(&w).unwrap();
     eng
+}
+
+fn check_ranked_pool(want: &[Vec<u32>], run_all: impl Fn(&mut Engine) -> (Vec<Vec<u32>>, usize)) {
+    let open_r = |slots, max, links: [tessera_engine_comm::Sockets; 2]| {
+        let (g, raw) = crate::testing::toy_decoder(slots, 64, 19);
+        let ws: Vec<_> = raw.into_iter().map(Weight::Floats).collect();
+        let (r, s, [sm, ct]) = (paged_recipe(256, &[]), host_settings(), links);
+        let mut e =
+            Engine::open_ranked(g, 64, (&r, &s), two_place(false), sm, Box::new(ct)).unwrap();
+        e.load(&ws).unwrap();
+        (e.min_pool_pages, e.max_pool_pages) = (2, max);
+        assert_eq!(e.resize_kv_pool(2).unwrap(), 2);
+        e
+    };
+    let pair = |slots, max| {
+        let [[s0, s1], [c0, c1]] = loopback_links();
+        let f = std::thread::spawn(move || {
+            let mut e = open_r(slots, max, [s1, c1]);
+            e.follow()?;
+            Ok::<_, crate::Error>(e.lanes.as_ref().unwrap().pages())
+        });
+        (open_r(slots, 16, [s0, c0]), f)
+    };
+    let pages = |e: &Engine| e.lanes.as_ref().unwrap().pages();
+    let (mut lead, f) = pair(4, 16);
+    assert_eq!(run_all(&mut lead), (want.to_vec(), 256));
+    lead.stateful = true;
+    assert_eq!(run_all(&mut lead), (want.to_vec(), 32));
+    assert_eq!(pages(&lead), 2);
+    assert!(lead.dismiss().is_ok());
+    assert_eq!(f.join().unwrap().unwrap(), 2);
+    let (mut lead, f) = pair(4, 2);
+    assert_eq!((lead.sync_kv_pool(8).unwrap(), pages(&lead)), (2, 2));
+    assert!(lead.dismiss().is_ok());
+    assert_eq!(f.join().unwrap().unwrap(), 2);
+    let (mut lead, f) = pair(1, 2);
+    assert!(lead.step(&[row(0, 1, 32)]).is_err() && f.join().unwrap().is_err());
+    let (mut lead, f) = pair(1, 4);
+    let mut solo = open_toy(1, 64, 19, false, &paged_recipe(256, &[]));
+    let (got, exp) = (
+        lead.step(&[row(0, 1, 32)]).unwrap(),
+        solo.step(&[row(0, 1, 32)]).unwrap(),
+    );
+    assert_eq!((got, pages(&lead)), (exp, 4));
+    assert!(lead.dismiss().is_ok());
+    assert_eq!(f.join().unwrap().unwrap(), 4);
 }
 
 #[test]
@@ -144,17 +181,15 @@ fn pool_grows_shrinks() {
     let peak_bytes = dynamic.bytes();
     // Idle stateful engines shrink back to minimum pages.
     dynamic.stateful = true;
-    assert_eq!(run_all(&mut dynamic), (want, 32));
+    assert_eq!(run_all(&mut dynamic), (want.clone(), 32));
     assert!(dynamic.bytes() < peak_bytes);
+    check_ranked_pool(&want, run_all);
 }
 
 #[test]
 fn reuse_shrink_copy() {
     let g = stepper::<Norm, Swiglu>(&Config::toy(2, 1024));
-    let w: Vec<_> = weights(&g, &mut Noise(23))
-        .into_iter()
-        .map(Weight::Floats)
-        .collect();
+    let w = float_weights(&g, 23);
     let recipe = paged_recipe(1024, &[]);
     let long: Vec<u32> = (0..520).map(|i| (i % 15) as u32 + 1).collect();
     let mut follow = long.clone();
@@ -202,7 +237,7 @@ fn visual_kv_isolated() {
     };
     let ask = |visual: Option<VisualPrompt>| Request {
         visual,
-        ..plain_req(prompt.clone(), 2)
+        ..req(&prompt, 2)
     };
     let fresh = |v: Option<VisualPrompt>| {
         let mut e = open_target(&step, &w, 16, &host_settings());
@@ -262,7 +297,7 @@ fn joined(flags: &[&str]) -> (usize, Vec<u32>) {
     let mut engine = toy_knobs(2, flags);
     let mut batch = Batch::new(&mut engine, Box::new(Fair));
     let (kept, counted) = counter();
-    batch.submit(plain_req(vec![3, 9, 4], 30), counted);
+    batch.submit(req(&[3, 9, 4], 30), counted);
     batch.step().unwrap();
     let made = submit_tokens(&mut batch, (0..24).map(|i| (i * 5 + 1) % 31).collect(), 2);
     let mut steps = 0;
@@ -398,17 +433,17 @@ impl Guide for Pairs {
 fn guided(flags: &[&str]) -> usize {
     let mut engine = toy_knobs(3, flags);
     let mut batch = Batch::new(&mut engine, Box::new(Fair));
-    let p = (0..40).map(|i| (i * 7 + 2) % 31).collect();
-    batch.submit(plain_req(p, 2), Box::new(|_| true));
+    let p: Vec<u32> = (0..40).map(|i| (i * 7 + 2) % 31).collect();
+    batch.submit(req(&p, 2), Box::new(|_| true));
     let ((made, sink), (kept, counted)) = (counter(), counter());
     batch.submit(
         Request {
             guide: Some(Box::new(Pairs)),
-            ..plain_req(vec![5], 12)
+            ..req(&[5], 12)
         },
         sink,
     );
-    batch.submit(plain_req(vec![3], 30), counted);
+    batch.submit(req(&[3], 30), counted);
     let mut steps = 0;
     while *made.lock().unwrap() < 12 {
         assert!(batch.step().unwrap());
@@ -424,13 +459,13 @@ fn drained(held: bool) -> usize {
     let flags = ["batch:prefill_rows=4", "batch:decode_steps=2"];
     let mut engine = toy_knobs(3, &flags[..1 + usize::from(held)]);
     let mut batch = Batch::new(&mut engine, Box::new(Fair));
-    batch.submit(plain_req(vec![4], 1), Box::new(|_| true));
+    batch.submit(req(&[4], 1), Box::new(|_| true));
     let (made, sink) = counter();
-    batch.submit(plain_req((0..20).collect(), 1), sink);
+    batch.submit(req(&(0..20).collect::<Vec<u32>>(), 1), sink);
     let mut steps = 0;
     while *made.lock().unwrap() == 0 {
         // A fresh one-row answer arrives before every step.
-        batch.submit(plain_req(vec![6], 1), Box::new(|_| true));
+        batch.submit(req(&[6], 1), Box::new(|_| true));
         assert!(batch.step().unwrap() && steps < 20);
         steps += 1;
     }
@@ -488,7 +523,7 @@ fn caps_spare_decodes() {
         })
     };
     for tokens in [vec![3, 9], vec![5, 7]] {
-        batch.submit(plain_req(tokens, 4), sink());
+        batch.submit(req(&tokens, 4), sink());
     }
     assert!(batch.step().unwrap() && batch.step().unwrap());
     // Two decodes pass a one-row budget.
@@ -498,7 +533,7 @@ fn caps_spare_decodes() {
             row: 23,
             ids: vec![1],
         }],
-        ..plain_req(vec![1; 24], 0)
+        ..req(&[1; 24], 0)
     };
     batch.submit(req, sink());
     assert!(batch.step().unwrap());
@@ -591,13 +626,7 @@ fn row_bucket_for_ranks() {
 
 #[test]
 fn launch_clamps_prefill_picks() {
-    let rows: Vec<crate::Row> = (0..64)
-        .map(|i| crate::Row {
-            slot: (i / 16) as u32,
-            position: (i % 16) as u32,
-            token: 1,
-        })
-        .collect();
+    let rows: Vec<_> = (0..64).map(|i| row(i / 16, 1, i % 16)).collect();
     let ctx = ((1, 0), usize::MAX);
     assert_eq!(crate::launch_of(&rows, &[15], 4, 2048, ctx).1[1], 1);
     assert_eq!(crate::launch_of(&rows, &[15, 31], 4, 2048, ctx).1[1], 4);

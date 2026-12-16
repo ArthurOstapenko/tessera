@@ -79,20 +79,28 @@ pub fn open_manifest(dir: &Path, name: Option<&str>) -> Result<Release, Error> {
     open_with(dir, name, tessera_frontend_settings::current_reads())
 }
 
+fn pick_manifest(
+    name: Option<&str>,
+    all: &[String],
+    strict: bool,
+) -> Result<Option<String>, Error> {
+    match (name, all) {
+        (Some(name), _) => Ok(Some(name.to_string())),
+        (None, []) => Ok(None),
+        (None, [one]) => Ok(Some(one.clone())),
+        (None, many) if strict => Err(Error::Format(format!(
+            "the release has manifests {}: pick one",
+            many.join(", ")
+        ))),
+        (None, _) => Ok(None),
+    }
+}
+
 /// Active `ple/<OPTION>/` subdirectories named by the selected manifest.
 pub fn manifest_ple(dir: &Path, name: Option<&str>) -> Result<Vec<String>, Error> {
     let all = overlay::list_manifests(dir);
-    let picked = match (name, all.as_slice()) {
-        (Some(name), _) => name.to_string(),
-        (None, []) => return Ok(Vec::new()),
-        (None, [one]) => one.clone(),
-        (None, many) if is_release(dir) => {
-            return Err(Error::Format(format!(
-                "the release has manifests {}: pick one",
-                many.join(", ")
-            )));
-        }
-        (None, _) => return Ok(Vec::new()),
+    let Some(picked) = pick_manifest(name, &all, is_release(dir))? else {
+        return Ok(Vec::new());
     };
     let opened = overlay::open_dir(dir, &picked, Reads::Cached)?;
     let (source, m, _) = overlay::decode_opened(opened)?;
@@ -126,18 +134,10 @@ pub fn open_with_vocab(
 pub fn open_with(dir: &Path, name: Option<&str>, reads: Reads) -> Result<Release, Error> {
     let release = Release::open_with(dir, reads);
     let all = release.manifests();
-    let picked = match (name, all.as_slice()) {
-        (Some(name), _) => name.to_string(),
-        (None, []) => return Ok(release),
-        (None, [one]) => one.clone(),
-        (None, many) => {
-            return Err(Error::Format(format!(
-                "the release has manifests {}: pick one",
-                many.join(", ")
-            )));
-        }
-    };
-    release.manifest(&picked)
+    match pick_manifest(name, &all, true)? {
+        Some(picked) => release.manifest(&picked),
+        None => Ok(release),
+    }
 }
 
 impl Release {
@@ -362,19 +362,19 @@ impl Release {
         }
     }
 
-    /// Replaces the vocabulary shard with `path`, refusing manifest conflicts.
-    pub fn with_vocab_override(self, path: &Path) -> Result<Self, Error> {
+    /// Replaces the vocabulary shard, composing sign-flip overlays or refusing conflicts.
+    pub fn with_vocab_override(mut self, path: &Path) -> Result<Self, Error> {
         let stem = self.vocab_stem();
         let replacement = Arc::new(File::open_with(path, self.reads)?);
-        if let Some(overlay) = &self.overlay {
-            self.with(&stem, |base| {
-                overlay.check_vocab_conflict(&stem, base, &replacement, path)
-            })?;
+        if self.overlay.is_some() {
+            let base = self.open_shard(&stem)?;
+            if let Some(ov) = &mut self.overlay {
+                ov.compose_vocab(&stem, &base, &replacement, path)?;
+            }
         }
-        self.files
-            .lock()
-            .expect("exlr8 files")
-            .insert(stem, replacement);
+        let mut files = self.files.lock().expect("exlr8 files");
+        files.insert(stem, replacement);
+        drop(files);
         *self.slices.lock().expect("exlr8 slices") = None;
         Ok(self)
     }
@@ -575,6 +575,14 @@ impl Release {
         }
     }
 
+    fn open_shard(&self, file: &str) -> Result<File, Error> {
+        let name = format!("{file}.safetensors");
+        match &self.at {
+            Where::Dir(dir) => File::open_with(&dir.join(name), self.reads),
+            Where::Url(base) => File::remote(&format!("{base}{name}")),
+        }
+    }
+
     fn with<T>(
         &self,
         file: &str,
@@ -584,11 +592,7 @@ impl Release {
         let f = match found {
             Some(f) => f,
             None => {
-                let name = format!("{file}.safetensors");
-                let fresh = Arc::new(match &self.at {
-                    Where::Dir(dir) => File::open_with(&dir.join(name), self.reads)?,
-                    Where::Url(base) => File::remote(&format!("{base}{name}"))?,
-                });
+                let fresh = Arc::new(self.open_shard(file)?);
                 let mut files = self.files.lock().expect("exlr8 files");
                 files.entry(file.into()).or_insert(fresh).clone()
             }
@@ -980,19 +984,12 @@ impl Offer for Release {
     }
 
     fn max_readers(&self) -> usize {
-        if let Some(cap) = self
-            .files
-            .lock()
-            .expect("exlr8 files")
-            .values()
+        let cap = (self.files.lock().expect("exlr8 files").values())
             .map(|f| f.max_readers())
-            .min()
-        {
-            return cap;
-        }
-        match &self.at {
+            .min();
+        cap.unwrap_or_else(|| match &self.at {
             Where::Dir(dir) => crate::disk::dir_max_readers(dir),
             Where::Url(_) => 1,
-        }
+        })
     }
 }

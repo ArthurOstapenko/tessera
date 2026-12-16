@@ -21,6 +21,11 @@ pub trait Tokens: Send + Sync {
     fn encode(&self, text: &str) -> Result<Vec<u32>, Error>;
     fn decode(&self, ids: &[u32]) -> String;
 
+    /// Decodes token ids without stripping special tokens.
+    fn decode_raw(&self, ids: &[u32]) -> String {
+        self.decode(ids)
+    }
+
     /// Ids of a prompt the chat template rendered.
     fn encode_chat(&self, prompt: &str) -> Result<Vec<u32>, Error> {
         self.encode(prompt)
@@ -63,13 +68,7 @@ pub trait Chat: Send + Sync {
         options: &RenderOptions<'_>,
     ) -> Result<(String, Vec<usize>), Error> {
         let prompt = self.render_options(messages, options)?;
-        let count = messages
-            .iter()
-            .filter_map(|m| m.parts.as_deref())
-            .flatten()
-            .filter(|p| matches!(p, MessagePart::ImageUrl {}))
-            .count();
-        Ok((prompt, (0..count).collect()))
+        Ok((prompt, image_slots(messages)))
     }
 
     fn response(&self) -> Option<&ResponseParser> {
@@ -85,6 +84,15 @@ pub trait Chat: Send + Sync {
     fn marks_data(&self) -> bool {
         false
     }
+}
+
+/// One slot per image part, in order.
+pub(crate) fn image_slots(messages: &[Message]) -> Vec<usize> {
+    let parts = messages.iter().filter_map(|m| m.parts.as_deref()).flatten();
+    let count = parts
+        .filter(|p| matches!(p, MessagePart::ImageUrl {}))
+        .count();
+    (0..count).collect()
 }
 
 /// Settings for one answer, beyond the prompt.
@@ -114,6 +122,8 @@ pub struct Params {
     pub starts_content: bool,
     /// Top alternative logprobs per generated token. `None` disables logprobs.
     pub logprobs: Option<usize>,
+    /// Top alternative logprobs per prompt token. `None` disables prompt logprobs.
+    pub prompt_logprobs: Option<usize>,
     /// Tool-calling requirement for this answer.
     pub tool_choice: ToolChoice,
     /// Most tokens inside think blocks, if limited.
@@ -160,6 +170,7 @@ pub enum Finish {
 /// One alternative token log-probability entry.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TopLogprob {
+    pub id: u32,
     pub token: String,
     pub bytes: Vec<u8>,
     pub logprob: f32,
@@ -168,40 +179,11 @@ pub struct TopLogprob {
 /// Log-probabilities for one generated token.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StepLogprob {
+    pub id: u32,
     pub token: String,
     pub bytes: Vec<u8>,
     pub logprob: f32,
     pub top_logprobs: Vec<TopLogprob>,
-}
-
-impl StepLogprob {
-    /// The OpenAI chat `logprobs.content` entry.
-    pub fn chat(&self) -> serde_json::Value {
-        let top: Vec<serde_json::Value> = (self.top_logprobs.iter())
-            .map(|t| serde_json::json!({"token": t.token, "logprob": t.logprob, "bytes": t.bytes}))
-            .collect();
-        serde_json::json!({
-            "token": self.token,
-            "logprob": self.logprob,
-            "bytes": self.bytes,
-            "top_logprobs": top,
-        })
-    }
-}
-
-/// OpenAI text-completion `logprobs` for `entries`.
-pub fn text_logprobs(entries: &[StepLogprob]) -> serde_json::Value {
-    let tokens: Vec<&str> = entries.iter().map(|e| e.token.as_str()).collect();
-    let token_lps: Vec<f32> = entries.iter().map(|e| e.logprob).collect();
-    let top: Vec<serde_json::Map<String, serde_json::Value>> = entries
-        .iter()
-        .map(|e| {
-            (e.top_logprobs.iter())
-                .map(|t| (t.token.clone(), serde_json::json!(t.logprob)))
-                .collect()
-        })
-        .collect();
-    serde_json::json!({"tokens": tokens, "token_logprobs": token_lps, "top_logprobs": top})
 }
 
 /// One step of an answer.
@@ -209,6 +191,8 @@ pub fn text_logprobs(entries: &[StepLogprob]) -> serde_json::Value {
 pub enum Step {
     /// Log-probability entry for the next token step.
     Logprob(StepLogprob),
+    /// Prompt token log-probabilities in order from position 1.
+    PromptLogprobs(Vec<StepLogprob>),
     /// Speculative decoding totals for this answer.
     Spec(tessera_engine::SpecStats),
     /// A token, and the text it lets out, maybe none.
@@ -259,6 +243,21 @@ pub trait Generator: Send + Sync {
         true
     }
 
+    /// Opens a live sequence. `None`: the generator has none.
+    fn open_live(&self) -> Result<Option<Box<dyn LiveSequence>>, Error> {
+        Ok(None)
+    }
+
+    /// Hold text steps while speech catches up.
+    fn speech_priority(&self) -> Option<Box<dyn Send>> {
+        None
+    }
+
+    /// Speech lead for a live conversation, in milliseconds.
+    fn speech_lead_ms(&self) -> u64 {
+        300
+    }
+
     /// Encodes 16 kHz mono PCM and expands placeholder tokens.
     fn prepare_audio(
         &self,
@@ -284,10 +283,75 @@ pub trait Generator: Send + Sync {
     }
 }
 
+/// Owns a pinned slot until drop.
+pub trait LiveSequence: Send {
+    /// Makes the rows `tokens`. Returns the rows kept.
+    fn set(&mut self, tokens: Vec<u32>) -> Result<usize, Error>;
+
+    /// The chance of each of `ids` as the next token.
+    fn peek(&mut self, ids: Vec<u32>) -> Result<Vec<f32>, Error>;
+
+    /// Replaces the saved rows for `rewind`.
+    fn mark(&mut self) -> Result<(), Error>;
+
+    /// Returns to the mark, first ending any answer.
+    fn rewind(&mut self) -> Result<(), Error>;
+
+    /// Answers from the rows. A sink must not call back.
+    fn generate(&mut self, params: Params, sink: Sink) -> Result<(), Error>;
+
+    /// Ends a running answer at once. The rows stay.
+    fn cancel(&mut self) -> Result<(), Error>;
+}
+
 /// Logits after chosen prompt rows, with no decoding.
 pub trait Score: Send + Sync {
     /// Each read's logits over its ids. Blocks.
     fn score(&self, prompt: Vec<u32>, reads: Vec<Read>) -> Result<Vec<Vec<f32>>, Error>;
+}
+
+/// The kind of answer a field wants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldKind {
+    Noul,
+    Choice,
+    Score,
+}
+
+/// One question of a record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Field {
+    pub id: String,
+    pub kind: FieldKind,
+    pub instructions: Option<serde_json::Value>,
+    /// Option descriptions: by name, or by level for a score.
+    pub criteria: Option<serde_json::Value>,
+}
+
+/// A state and the fields to decide about it, together.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Record {
+    pub state: serde_json::Value,
+    pub fields: Vec<Field>,
+}
+
+/// One field's options and their logits.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scored {
+    pub names: Vec<String>,
+    pub logits: Vec<f32>,
+}
+
+/// Every field's scores, and the tokens the prompt took.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Decided {
+    pub fields: Vec<Scored>,
+    pub tokens: usize,
+}
+
+/// A record's fields decided jointly. Calls can block.
+pub trait Decide: Send + Sync {
+    fn decide(&self, record: &Record) -> Result<Decided, Error>;
 }
 
 /// Vectors for texts, and the tokens they took.
@@ -423,25 +487,38 @@ impl Image {
     }
 }
 
-/// The square sizes a painter makes, in pixels a side.
+/// The image sizes a painter makes, in pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sizes {
-    /// Sizes are multiples of this.
+    /// Width and height are multiples of this.
     pub step: usize,
+    /// Largest square side. Rectangles stay within `largest^2` pixels.
     pub largest: usize,
     pub default: usize,
+    /// Whether non-square sizes are accepted.
+    pub rectangular: bool,
 }
 
 impl Sizes {
     /// `side` if a painter with these sizes makes it.
     pub fn square(&self, side: usize) -> Result<usize, String> {
-        match side > 0 && side <= self.largest && side.is_multiple_of(self.step) {
-            true => Ok(side),
-            false => Err(format!(
-                "`size` must be square, a multiple of {} up to {}",
-                self.step, self.largest
-            )),
+        self.check(side, side).map(|[w, _]| w)
+    }
+
+    /// `[width, height]` if a painter with these sizes makes it.
+    pub fn check(&self, w: usize, h: usize) -> Result<[usize; 2], String> {
+        let (step, big, rect) = (self.step, self.largest, self.rectangular);
+        let max = big.saturating_mul(1 + usize::from(rect));
+        let aligned = w > 0 && h > 0 && w.is_multiple_of(step) && h.is_multiple_of(step);
+        let area = (w as u128) * (h as u128) <= (big as u128).pow(2);
+        if aligned && w <= max && h <= max && (rect || w == h) && area {
+            return Ok([w, h]);
         }
+        Err(if rect {
+            format!("`size` must be multiples of {step}, max {max}/side, {big}x{big} px")
+        } else {
+            format!("`size` must be square, a multiple of {step} up to {big}")
+        })
     }
 }
 
@@ -492,11 +569,38 @@ pub use images::{
     ReservedImages, Revision, Shown, Started, seed, seed_text,
 };
 
+/// A clip request.
+#[derive(Clone)]
+pub struct VideoRequest {
+    pub prompt: String,
+    pub seed: u32,
+    /// Seconds to make, else the model's own length.
+    pub seconds: Option<f64>,
+    /// Width and height of the picture's shape.
+    pub aspect: Option<[f64; 2]>,
+    /// Denoising steps, else the model's own.
+    pub steps: Option<usize>,
+}
+
+/// A clip: frames at `fps`, samples at `rate`.
+pub struct Video {
+    pub frames: Vec<Image>,
+    pub fps: u32,
+    pub audio: Vec<Vec<f32>>,
+    pub rate: u32,
+}
+
+/// Prompts to clips with sound. Calls can block.
+pub trait GenerateVideo: Send + Sync {
+    fn generate(&self, request: &VideoRequest) -> Result<Video, Error>;
+}
+
 mod audio;
 pub use audio::{
     AsrStream, DiarFrameChunk, DiarStream, Diarization, Diarize, DiarizeRequest, SpeakerSegment,
-    Speech, SpeechChunk, SpeechInfo, SpeechParams, SpeechSink, SpeechStep, StreamAsr,
-    StreamAsrConfig, StreamAsrInfo, TextSpeechReq, TranscriptDelta, VadDetector, WordTimestamp,
+    Speech, SpeechChunk, SpeechClauses, SpeechInfo, SpeechParams, SpeechSink, SpeechStep,
+    StreamAsr, StreamAsrConfig, StreamAsrInfo, TextSpeechReq, TranscriptDelta, VadDetector,
+    WordTimestamp,
 };
 mod detect;
 pub use detect::{
@@ -651,6 +755,12 @@ impl SamplingDefaults {
     }
 }
 
+/// Disk-backed episodic recall hook.
+pub trait Recall: Send + Sync {
+    fn augment_messages(&self, messages: &mut [tessera_chat::Message]);
+    fn augment_prompt<'a>(&self, prompt: &'a str) -> std::borrow::Cow<'a, str>;
+}
+
 /// A loaded model: each trait it serves.
 pub struct Model {
     pub info: Info,
@@ -665,7 +775,9 @@ pub struct Model {
     pub generator: Option<Arc<dyn Generator>>,
     pub embed: Option<Arc<dyn Embed>>,
     pub image: Option<Arc<dyn GenerateImage>>,
+    pub video: Option<Arc<dyn GenerateVideo>>,
     pub score: Option<Arc<dyn Score>>,
+    pub decide: Option<Arc<dyn Decide>>,
     pub diarize: Option<Arc<dyn Diarize>>,
     pub speech: Option<Arc<dyn Speech>>,
     pub stream_asr: Option<Arc<dyn StreamAsr>>,
@@ -676,6 +788,36 @@ pub struct Model {
     pub asks: Option<tessera_engine::Asks>,
     /// Recipe changes at run time, under `--tune`.
     pub tune: Option<Arc<dyn Tune>>,
+    /// Disk-backed episodic recall, under `--recall-store`.
+    pub recall: Option<Arc<dyn Recall>>,
+}
+
+impl Model {
+    /// Starts a model with no task handlers.
+    pub fn new(info: Info, tokens: Arc<dyn Tokens>) -> Self {
+        Self {
+            info,
+            tokens,
+            chat: None,
+            default_effort: None,
+            default_thinking_budget: None,
+            default_sampling: SamplingDefaults::default(),
+            generator: None,
+            embed: None,
+            image: None,
+            video: None,
+            score: None,
+            decide: None,
+            diarize: None,
+            speech: None,
+            stream_asr: None,
+            detect: None,
+            strict: false,
+            asks: None,
+            tune: None,
+            recall: None,
+        }
+    }
 }
 
 pub mod watch {

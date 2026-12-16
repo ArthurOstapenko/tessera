@@ -26,6 +26,7 @@ pub(crate) const MAX_K: usize = (u32::MAX as usize) - 256;
 const STEP_K: f64 = 256.0;
 
 kernel_file! {
+    kernel = "shared_mlp",
     file = "shared_mlp.cu",
     rule = "shared_swiglu_cuda",
     check = propose_swiglu,
@@ -43,7 +44,7 @@ kernel_file! {
     }
 }
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "shared_situ_cuda" as SituTune;
     max_rows = MAX_SITU_M, knob 0..=8;
 }

@@ -11,7 +11,7 @@ use std::ops::{Index, IndexMut};
 const MIN_PREFIX: usize = 1024;
 const MOST_CUTS: usize = 2;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "coalesce" as CoalesceKnobs;
     // Shared prompt tokens a follower needs to join a leader.
     min_prefix = MIN_PREFIX, knob 1..=usize::MAX as u64;
@@ -185,12 +185,13 @@ pub fn pick_waiting<S>(
     for (idx, (req, _)) in waiting.iter().enumerate().skip(start) {
         let plen = req.tokens.len();
         let vis = req.visual.is_some();
-        let plain = !vis && req.reads.is_empty();
+        let prompt_lp = req.prompt_logprobs.is_some();
+        let plain = !vis && req.reads.is_empty() && !prompt_lp;
         let key = crate::match_key(
             &req.tokens,
             req.visual.as_ref().filter(|_| cfg.visual_reuse),
         );
-        let reuse = allow_reuse && (!vis || (cfg.visual_reuse && key.is_some()));
+        let reuse = allow_reuse && !prompt_lp && (!vis || (cfg.visual_reuse && key.is_some()));
         let key = key.unwrap_or_else(|| req.tokens.iter().copied().map(u128::from).collect());
         let limit = if !reuse {
             0

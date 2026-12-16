@@ -2,7 +2,7 @@
 
 use super::experts::{self, Manifest};
 use super::format;
-use super::shard::Dense;
+use super::shard::{self, Dense};
 use crate::file::{Error, File};
 use crate::offer::Offer;
 use std::collections::{HashMap, HashSet};
@@ -34,6 +34,8 @@ pub(crate) struct Overlay {
     file: Arc<File>,
     /// Per-shard map from stored tensor name to manifest key.
     shards: HashMap<String, HashMap<String, String>>,
+    /// Per-shard in-memory composed override tensors.
+    composed: HashMap<String, Arc<File>>,
     /// Dense, vocab and extra matrix stems touched by overrides.
     stems: HashSet<String>,
     /// Manifest keys already verified finite on remote reads.
@@ -51,6 +53,17 @@ pub(crate) struct View<'a> {
     overlay: Option<&'a Overlay>,
     shard: &'a str,
     map: Option<&'a HashMap<String, String>>,
+    composed: Option<&'a File>,
+}
+
+/// Reads `name` through `$call` from the file `View::target` picks.
+macro_rules! via_target {
+    ($($fn:ident($($arg:ident: $ty:ty),*) -> $ret:ty = $call:path;)+) => {$(
+        pub(crate) fn $fn(&self, name: &str $(, $arg: $ty)*) -> Result<$ret, Error> {
+            let (f, key) = self.target(name)?;
+            $call(f, key $(, $arg)*)
+        }
+    )+};
 }
 
 impl<'a> View<'a> {
@@ -60,20 +73,26 @@ impl<'a> View<'a> {
             overlay: None,
             shard: "",
             map: None,
+            composed: None,
         }
     }
 
     pub(crate) fn with(base: &'a File, overlay: Option<&'a Overlay>, shard: &'a str) -> Self {
         let map = overlay.and_then(|q| q.shards.get(shard));
+        let composed = overlay.and_then(|q| q.composed.get(shard)).map(Arc::as_ref);
         Self {
             base,
             overlay,
             shard,
             map,
+            composed,
         }
     }
 
     fn target<'b>(&'b self, name: &'b str) -> Result<(&'a File, &'b str), Error> {
+        if let Some(c) = self.composed.filter(|c| c.shape(name).is_some()) {
+            return Ok((c, name));
+        }
         if let (Some(q), Some(map)) = (self.overlay, self.map)
             && let Some(full) = map.get(name)
         {
@@ -107,54 +126,16 @@ impl<'a> View<'a> {
         self.base.is_half(name)
     }
 
-    pub(crate) fn raw_span(&self, name: &str) -> Result<Option<crate::RawSpan>, Error> {
-        let (f, key) = self.target(name)?;
-        crate::Offer::raw_span(f, key)
-    }
-
-    pub(crate) fn byte_len(&self, name: &str) -> Result<u64, Error> {
-        let (f, key) = self.target(name)?;
-        f.byte_len(key)
-    }
-
-    pub(crate) fn bytes(&self, name: &str) -> Result<Vec<u8>, Error> {
-        let (f, key) = self.target(name)?;
-        f.bytes(key)
-    }
-
-    pub(crate) fn bytes_at(
-        &self,
-        name: &str,
-        from: u64,
-        len: Option<u64>,
-    ) -> Result<Vec<u8>, Error> {
-        let (f, key) = self.target(name)?;
-        f.bytes_at(key, from, len)
-    }
-
-    pub(crate) fn read_into(&self, name: &str, from: u64, dst: &mut [u8]) -> Result<(), Error> {
-        let (f, key) = self.target(name)?;
-        f.read_into(key, from, dst)
-    }
-
-    pub(crate) fn floats(&self, name: &str) -> Result<Vec<f32>, Error> {
-        let (f, key) = self.target(name)?;
-        f.floats(key)
-    }
-
-    pub(crate) fn float_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<f32>, Error> {
-        let (f, key) = self.target(name)?;
-        Offer::float_rows(f, key, rows)
-    }
-
-    pub(crate) fn packed_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<u8>, Error> {
-        let (f, key) = self.target(name)?;
-        Offer::packed_rows(f, key, rows)
-    }
-
-    pub(crate) fn i64s(&self, name: &str) -> Result<Vec<i64>, Error> {
-        let (f, key) = self.target(name)?;
-        f.i64s(key)
+    via_target! {
+        raw_span() -> Option<crate::RawSpan> = Offer::raw_span;
+        byte_len() -> u64 = File::byte_len;
+        bytes() -> Vec<u8> = File::bytes;
+        bytes_at(from: u64, len: Option<u64>) -> Vec<u8> = File::bytes_at;
+        read_into(from: u64, dst: &mut [u8]) -> () = File::read_into;
+        floats() -> Vec<f32> = File::floats;
+        float_rows(rows: (usize, usize)) -> Vec<f32> = Offer::float_rows;
+        packed_rows(rows: (usize, usize)) -> Vec<u8> = Offer::packed_rows;
+        i64s() -> Vec<i64> = File::i64s;
     }
 }
 
@@ -198,44 +179,47 @@ pub(crate) fn list_manifests(dir: &Path) -> Vec<String> {
     out
 }
 
+fn manifest_rels(name: &str) -> (String, String) {
+    (
+        format!("manifests/exlr8-manifest-{name}.json"),
+        format!("manifests/exlr8-manifest-{name}.safetensors"),
+    )
+}
+
+fn ambiguous_err(name: &str, json_rel: &str, safe_rel: &str) -> Error {
+    Error::Format(format!(
+        "ambiguous manifest {name}: found both {json_rel} and {safe_rel}"
+    ))
+}
+
 /// Opens a local manifest, refusing ambiguous `.json` and `.safetensors`.
 pub(crate) fn open_dir(
     dir: &Path,
     name: &str,
     reads: tessera_engine::Reads,
 ) -> Result<Opened, Error> {
-    let json_rel = format!("manifests/exlr8-manifest-{name}.json");
-    let safe_rel = format!("manifests/exlr8-manifest-{name}.safetensors");
+    let (json_rel, safe_rel) = manifest_rels(name);
     let (json_path, safe_path) = (dir.join(&json_rel), dir.join(&safe_rel));
-    let (has_json, has_safe) = (json_path.is_file(), safe_path.is_file());
-    if has_json && has_safe {
-        return Err(Error::Format(format!(
-            "ambiguous manifest {name}: found both {json_rel} and {safe_rel}"
-        )));
-    }
-    if has_safe {
-        return Ok(Opened::Safe(
+    match (json_path.is_file(), safe_path.is_file()) {
+        (true, true) => Err(ambiguous_err(name, &json_rel, &safe_rel)),
+        (_, true) => Ok(Opened::Safe(
             safe_path.display().to_string(),
             File::open_with(&safe_path, reads)?,
-        ));
+        )),
+        _ => Ok(Opened::Json(
+            json_path.display().to_string(),
+            std::fs::read_to_string(&json_path)?,
+        )),
     }
-    Ok(Opened::Json(
-        json_path.display().to_string(),
-        std::fs::read_to_string(&json_path)?,
-    ))
 }
 
 /// Opens a remote manifest, refusing ambiguous `.json` and `.safetensors`.
 pub(crate) fn open_url(base: &str, name: &str) -> Result<Opened, Error> {
-    let json_rel = format!("manifests/exlr8-manifest-{name}.json");
-    let safe_rel = format!("manifests/exlr8-manifest-{name}.safetensors");
+    let (json_rel, safe_rel) = manifest_rels(name);
     let (json_url, safe_url) = (format!("{base}{json_rel}"), format!("{base}{safe_rel}"));
-    let safe = File::remote_opt(&safe_url)?;
-    let json = fetch_text(&json_url)?;
+    let (safe, json) = (File::remote_opt(&safe_url)?, fetch_text(&json_url)?);
     match (json, safe) {
-        (Some(_), Some(_)) => Err(Error::Format(format!(
-            "ambiguous manifest {name}: found both {json_rel} and {safe_rel}"
-        ))),
+        (Some(_), Some(_)) => Err(ambiguous_err(name, &json_rel, &safe_rel)),
         (None, Some(file)) => Ok(Opened::Safe(safe_url, file)),
         (Some(text), None) => Ok(Opened::Json(json_url, text)),
         (None, None) => Err(Error::Net(format!("{json_url}: status 404"))),
@@ -371,6 +355,11 @@ impl Overlay {
                     "{source}: invalid manifest tensor namespace {full}"
                 ))
             })?;
+            let bad_dense = || {
+                Error::Format(format!(
+                    "{source}: overlay {full}: not an eligible dense scale or vector"
+                ))
+            };
             let (shard, stored, kind) = match entry {
                 Entry::Slice => {
                     if eager_finite {
@@ -380,9 +369,7 @@ impl Overlay {
                 }
                 Entry::Dense(layer, local) => {
                     if is_banned(local) {
-                        return Err(Error::Format(format!(
-                            "{source}: overlay {full}: not an eligible dense scale or vector"
-                        )));
+                        return Err(bad_dense());
                     }
                     match &dense.single {
                         Some(single) => (
@@ -402,9 +389,7 @@ impl Overlay {
                         && dense.single.is_some()
                         && split_layer(local, &dense.prefix).is_some_and(|(_, t)| is_banned(t));
                     if is_banned(local) || layer_banned {
-                        return Err(Error::Format(format!(
-                            "{source}: overlay {full}: not an eligible dense scale or vector"
-                        )));
+                        return Err(bad_dense());
                     }
                     match &dense.single {
                         Some(single) if dense.plain => {
@@ -415,9 +400,7 @@ impl Overlay {
                 }
                 Entry::Extra(extra, local) => {
                     if is_banned(local) {
-                        return Err(Error::Format(format!(
-                            "{source}: overlay {full}: not an eligible dense scale or vector"
-                        )));
+                        return Err(bad_dense());
                     }
                     let shard = resolve(&format!("dense/exlr8-extra-{extra}"));
                     if !extras.contains(&shard) {
@@ -458,6 +441,7 @@ impl Overlay {
         let overlay = Self {
             file: Arc::new(file),
             shards,
+            composed: HashMap::new(),
             stems,
             checked: Mutex::new(HashSet::new()),
             verified: Mutex::new(HashSet::new()),
@@ -470,51 +454,36 @@ impl Overlay {
         })
     }
 
-    /// Rejects overrides targeting the same vocab tensor changed by `vocab`.
-    pub(crate) fn check_vocab_conflict(
-        &self,
+    fn sorted_pairs(&self, shard: &str) -> Vec<(&str, &str)> {
+        let Some(map) = self.shards.get(shard) else {
+            return Vec::new();
+        };
+        let mut pairs: Vec<(&str, &str)> =
+            map.iter().map(|(s, f)| (s.as_str(), f.as_str())).collect();
+        pairs.sort_unstable();
+        pairs
+    }
+
+    /// Validates or composes `vocab` against manifest overlays on `shard`.
+    pub(crate) fn compose_vocab(
+        &mut self,
         shard: &str,
         base: &File,
         vocab: &File,
         vocab_path: &Path,
     ) -> Result<(), Error> {
-        let Some(map) = self.shards.get(shard) else {
+        let pairs = self.sorted_pairs(shard);
+        if pairs.is_empty() {
             return Ok(());
-        };
-        let mut pairs: Vec<_> = map.iter().collect();
-        pairs.sort_unstable();
-        for (stored, full) in pairs {
-            let (Some(v_dt), Some(v_sh)) = (vocab.dtype(stored), vocab.shape(stored)) else {
-                return Err(Error::Format(format!(
-                    "overlay {full}: absent from target vocab override {}",
-                    vocab_path.display()
-                )));
-            };
-            if Some(v_dt) != base.dtype(stored) || Some(v_sh) != base.shape(stored) {
-                return Err(Error::Format(format!(
-                    "overlay {full}: shape or dtype mismatch in target vocab override {}",
-                    vocab_path.display()
-                )));
-            }
-            if base.bytes(stored)? != vocab.bytes(stored)? {
-                return Err(Error::Format(format!(
-                    "conflict on {shard}.safetensors tensor '{stored}': both manifest ({full}) and target vocab override ({}) modify it",
-                    vocab_path.display()
-                )));
-            }
-            if let Some((stem, _)) = stored.rsplit_once('.') {
-                let cksum = format!("{stem}.checksum");
-                if base.shape(&cksum).is_some()
-                    && vocab.shape(&cksum).is_some()
-                    && base.bytes(&cksum)? != vocab.bytes(&cksum)?
-                {
-                    return Err(Error::Format(format!(
-                        "conflict on {shard}.safetensors matrix '{stem}': both manifest ({full}) and target vocab override ({}) modify it",
-                        vocab_path.display()
-                    )));
-                }
-            }
         }
+        let files = (&*self.file, base, vocab, vocab_path);
+        match shard::compose_vocab(shard, &pairs, files, |k| self.ensure_finite(k))? {
+            Some(file) => self.composed.insert(shard.into(), file),
+            None => self.composed.remove(shard),
+        };
+        let prefix = format!("dense:{shard}:");
+        let mut verified = self.verified.lock().expect("verified lock");
+        verified.retain(|k| !k.starts_with(&prefix));
         Ok(())
     }
 
@@ -526,19 +495,13 @@ impl Overlay {
         kind: Kind,
         dense: &Dense,
     ) -> Result<(), Error> {
-        let Some(map) = self.shards.get(shard) else {
-            return Ok(());
-        };
-        let mut pairs: Vec<_> = map.iter().collect();
-        pairs.sort_unstable();
-        for (stored, full) in pairs {
+        for (stored, full) in self.sorted_pairs(shard) {
             let (Some(b_dt), Some(b_sh)) = (base.dtype(stored), base.shape(stored)) else {
-                return Err(Error::Format(format!(
-                    "overlay {full}: absent from {shard}.safetensors"
-                )));
+                let absent = format!("absent from {shard}.safetensors");
+                return Err(overlay_err(full, absent));
             };
             let (Some(o_dt), Some(o_sh)) = (self.file.dtype(full), self.file.shape(full)) else {
-                return Err(Error::Missing(full.clone()));
+                return Err(Error::Missing(full.into()));
             };
             if o_dt != b_dt || o_sh != b_sh {
                 return Err(Error::Format(format!(
@@ -584,19 +547,15 @@ impl Overlay {
     }
 
     fn ensure_base(&self, shard: &str, base: &File, stored: &str, full: &str) -> Result<(), Error> {
-        if let Some(layer) = expert_layer(shard) {
+        if let Some(layer) = experts::index_layer(shard) {
             let Some((shared, k, proj)) = parse_expert(stored) else {
-                return Err(Error::Format(format!(
-                    "overlay {full}: invalid expert target"
-                )));
+                return Err(overlay_err(full, "invalid expert target"));
             };
             let key = expert_key(layer, shared, k, proj);
             if self.verified.lock().expect("verified lock").contains(&key) {
                 return Ok(());
             }
-            return Err(Error::Format(format!(
-                "overlay {full}: unverified base expert checksum"
-            )));
+            return Err(overlay_err(full, "unverified base expert checksum"));
         }
         let Some((stem, _)) = stored.rsplit_once('.') else {
             return Ok(());
@@ -666,9 +625,7 @@ fn check_dense(
             .and_then(|l| dense.widths.get(&(l, matrix.to_string())))
             .copied();
         if picked.is_none() || w.parse::<u32>().ok() != picked {
-            return Err(Error::Format(format!(
-                "overlay {full}: unpicked dense width {stem}"
-            )));
+            return Err(overlay_err(full, format!("unpicked dense width {stem}")));
         }
     }
     let rec = format::record(View::plain(base), stem)?;
@@ -682,11 +639,14 @@ fn check_dense(
         _ => matches!(suffix, "suh" | "svh" | "s4" | "s8" | "scale" | "e8m0"),
     };
     if !ok {
-        return Err(Error::Format(format!(
-            "overlay {full}: not an eligible dense scale or vector"
-        )));
+        return Err(overlay_err(full, "not an eligible dense scale or vector"));
     }
     Ok(())
+}
+
+/// A format error about overlay tensor `full`.
+fn overlay_err(full: &str, m: impl std::fmt::Display) -> Error {
+    Error::Format(format!("overlay {full}: {m}"))
 }
 
 /// Splits `<prefix><layer>.<rest>` into `(layer, rest)`.
@@ -707,23 +667,15 @@ fn parse_layer(rest: &str) -> Option<(usize, &str)> {
 
 /// Whether `full` names a bundled TP index slice tensor.
 fn is_slice(full: &str) -> bool {
-    let Some(rest) = full.strip_prefix("slices.tp") else {
-        return false;
-    };
-    let Some((tp, rest)) = rest.split_once('.') else {
-        return false;
-    };
-    let Some((store, rest)) = rest.split_once('.') else {
-        return false;
-    };
-    let Some((rank, tensor)) = rest.split_once('.') else {
-        return false;
-    };
-    let Some(rank_num) = rank.strip_prefix("rank") else {
+    let parts: Vec<&str> = full
+        .strip_prefix("slices.tp")
+        .map_or(Vec::new(), |r| r.splitn(4, '.').collect());
+    let [tp, store, rank, tensor] = parts[..] else {
         return false;
     };
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    digits(tp) && !store.is_empty() && digits(rank_num) && !tensor.is_empty()
+    let rank_ok = rank.strip_prefix("rank").is_some_and(digits);
+    digits(tp) && !store.is_empty() && rank_ok && !tensor.is_empty()
 }
 
 /// Splits one manifest safetensors tensor key into its namespace.
@@ -758,19 +710,14 @@ fn is_width(w: &str) -> bool {
 /// Whether `local` names an eligible expert side vector.
 fn is_expert(local: &str) -> bool {
     let rest = local.strip_prefix("shared.").unwrap_or(local);
-    let Some((width, tail)) = rest.split_once('.') else {
+    let Some((Some(k), tail)) = rest.split_once('.').map(|(w, t)| (w.strip_prefix('k'), t)) else {
         return false;
     };
-    let Some(k) = width.strip_prefix('k') else {
-        return false;
-    };
-    if !is_width(k) {
-        return false;
-    }
-    matches!(
-        tail,
-        "gate.su_block" | "gate.svh" | "up.su_block" | "up.svh" | "down.sv_block" | "down.suh"
-    )
+    is_width(k)
+        && matches!(
+            tail,
+            "gate.su_block" | "gate.svh" | "up.su_block" | "up.svh" | "down.sv_block" | "down.suh"
+        )
 }
 
 /// Whether `local` names a banned dense code or metadata tensor.
@@ -807,27 +754,14 @@ fn check_finite(file: &File, name: &str) -> Result<(), Error> {
     if !bytes.len().is_multiple_of(elem) {
         return Err(Error::Format(format!("{name} has the wrong byte count")));
     }
+    fn all_chunks<const N: usize>(bytes: &[u8], ok: fn([u8; N]) -> bool) -> bool {
+        bytes.as_chunks::<N>().0.iter().copied().all(ok)
+    }
     let finite = match dtype {
-        "F32" => bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .all(|b| f32::from_le_bytes(*b).is_finite()),
-        "F64" => bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .all(|b| f64::from_le_bytes(*b).is_finite()),
-        "F16" => bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .all(|b| (u16::from_le_bytes(*b) & 0x7C00) != 0x7C00),
-        "BF16" => bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .all(|b| (u16::from_le_bytes(*b) & 0x7F80) != 0x7F80),
+        "F32" => all_chunks::<4>(&bytes, |b| f32::from_le_bytes(b).is_finite()),
+        "F64" => all_chunks::<8>(&bytes, |b| f64::from_le_bytes(b).is_finite()),
+        "F16" => all_chunks::<2>(&bytes, |b| (u16::from_le_bytes(b) & 0x7C00) != 0x7C00),
+        "BF16" => all_chunks::<2>(&bytes, |b| (u16::from_le_bytes(b) & 0x7F80) != 0x7F80),
         "F8_E4M3" => bytes.iter().all(|&b| (b & 0x7F) != 0x7F),
         "F8_E5M2" => bytes.iter().all(|&b| (b & 0x7C) != 0x7C),
         _ => true,
@@ -838,20 +772,10 @@ fn check_finite(file: &File, name: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn expert_layer(shard: &str) -> Option<usize> {
-    shard
-        .strip_prefix("experts/exlr8-layer-")?
-        .strip_suffix(".index")?
-        .parse()
-        .ok()
-}
-
 fn parse_expert(local: &str) -> Option<(bool, u32, experts::Proj)> {
-    let (shared, rest) = match local.strip_prefix("shared.") {
-        Some(r) => (true, r),
-        None => (false, local),
-    };
-    let (width, tail) = rest.split_once('.')?;
+    let rest = local.strip_prefix("shared.");
+    let (width, tail) = rest.unwrap_or(local).split_once('.')?;
+    let shared = rest.is_some();
     let k2 = experts::parse_tag(width)?;
     let (proj, _) = tail.split_once('.')?;
     Some((shared, k2, experts::Proj::named(proj)?))
@@ -883,11 +807,7 @@ fn sha256_file_cached(path: &Path) -> Result<String, Error> {
         }
         hasher.update(&buf[..n]);
     }
-    let hex: String = hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let hex = crate::hessian::hex_bytes(&hasher.finalize());
     cache.lock().expect("sha256 cache").insert(key, hex.clone());
     Ok(hex)
 }

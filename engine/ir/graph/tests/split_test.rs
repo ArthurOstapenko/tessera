@@ -124,6 +124,7 @@ fn splits_sharded_step() {
             sinks: false,
             rel_bias: false,
             tree: false,
+            slot_bias: false,
         }),
         vec![qh, ka, va, slots, pos],
         qh_ty,
@@ -381,6 +382,7 @@ fn cached_ops_keep() {
             candidate_topk: 16,
             raw_state,
             group_cache,
+            tree: false,
         })
     };
     assert!(!gi(None, None).keeps() && !gi(None, None).stateful());

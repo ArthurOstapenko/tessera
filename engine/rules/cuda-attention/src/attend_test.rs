@@ -1,7 +1,8 @@
 use super::*;
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{
-    Attend, Dim, Entry, EntryKind, Graph, Mask, Node, NodeId, Op, Output, Port, Role, TensorType,
+    Act, Attend, Dim, Entry, EntryKind, Graph, Mask, Node, NodeId, Op, Output, Port, Role, Select,
+    TensorType, View,
 };
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load};
 use tessera_lower::{Device, Pins, Tree, kept};
@@ -136,6 +137,7 @@ fn ring_graph_sinks(heads: u64, kv_heads: u64, width: u64, mla: bool, sinks: boo
         sinks,
         rel_bias: false,
         tree: false,
+        slot_bias: false,
     };
     let out = push(&mut g, Op::Attend(att), args, q_ty);
     set_out(&mut g, out);
@@ -496,7 +498,8 @@ fn double_rows_in(g: &mut Graph) {
 fn check_stage_knobs() {
     use super::stage_test::{cuda_dev, paged_tree, sparse_mla};
     assert!(tessera_lower::knob_faults().is_empty());
-    let bare = tessera_registry::module::bare_bounds(super::stage::STAGE_KERNEL, Backend::Cuda);
+    let bare =
+        tessera_kernel_registry::module::bare_bounds(super::stage::STAGE_KERNEL, Backend::Cuda);
     assert_eq!(bare, 0);
     let (sg, sdev) = (sparse_mla(64, 2048), cuda_dev());
     let has6 = |d: &[Draft]| draft_cuda_text(&d[0]).starts_with("#define MLA_STAGE_MIN_BLOCKS 6\n");

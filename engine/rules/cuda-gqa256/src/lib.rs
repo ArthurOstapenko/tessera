@@ -1,6 +1,8 @@
 //! CUDA listed GQA-256 attention rules (BF16 MMA and exact FP32).
 
-use tessera_cuda_attention::{MLA_COMMON_CUH, io_match, page_shift, parse_span, plain_io};
+use tessera_cuda_attention::{
+    MLA_COMMON_CUH, io_forms, io_match, page_shift, parse_span, plain_io,
+};
 
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::{Op, Order};
@@ -30,7 +32,7 @@ tessera_device::device_module!(
     gqa256_f32_source = Cuda("gqa256_f32.cu", include_str!("gqa256_f32.cu"), LOCAL)
 );
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "fast_gqa256_attend" as Bf16Tune;
     splits, knob 1..=32, unset;
     split_goal, knob 1..=2048, unset;
@@ -52,7 +54,7 @@ tessera_registry::knob_table! {
     fp8_mma = 1, rows 64..=u64::MAX, chip "sm_120";
 }
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "fast_gqa256_f32_attend" as ExactTune;
     min_blocks, knob 1..=4, unset;
     min_groups = GQA256_F32_MIN_GROUPS, knob 1..=2048;
@@ -431,7 +433,7 @@ fn check_gqa256_mode(tree: &Tree, at: T, exact: bool) -> Option<Result<Vec<Draft
     let Term::Op(Op::Attend(a)) = &node.term else {
         return None;
     };
-    if !a.picked || a.rel_bias || a.tree {
+    if !a.picked || a.rel_bias || a.tree || a.slot_bias {
         return None;
     }
     let (q, k, v) = (node.args[0], node.args[1], node.args[2]);
@@ -472,15 +474,9 @@ fn check_gqa256_mode(tree: &Tree, at: T, exact: bool) -> Option<Result<Vec<Draft
         return Some(Err(format!("gqa={gqa} (requires at least 2)")));
     }
     let (q_form, y_form) = (tree.node(q).form, node.form);
-    if !plain_io(q_form) || !plain_io(y_form) {
-        return Some(Err("gqa256 query and output require f32 or bf16".into()));
-    }
-    let (kv_form, vf) = (tree.node(k).form, tree.node(v).form.name());
-    if vf != kv_form.name() {
-        return Some(Err(format!(
-            "key form {} and value form {vf} differ",
-            kv_form.name()
-        )));
+    let kv_form = tree.node(k).form;
+    if let Err(e) = io_forms("gqa256", [q_form, y_form, kv_form, tree.node(v).form]) {
+        return Some(Err(e));
     }
     let sinks = match a.sinks_arg() {
         Some(si) => {

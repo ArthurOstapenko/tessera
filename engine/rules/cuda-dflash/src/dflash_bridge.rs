@@ -22,7 +22,8 @@ tessera_lower::knob_table! {
 mod base {
     use tessera_lower::{Draft, T, Tree};
 
-    tessera_registry::kernel_base! {
+    tessera_kernel_registry::kernel_base! {
+        kernel "dflash_bridge";
         abstract {}
         concrete {
             warps: DB_WARPS = 4, knob 1..=8;

@@ -1,6 +1,9 @@
 use crate::api::Image;
-use crate::klein::{noise, normals, sigmas, splitmix64, xorshift_skip};
+use crate::flow::Lower;
+use crate::klein::{Klein, noise, normals, shifted, sigmas, splitmix64, xorshift_skip};
 use crate::png::encode;
+use tessera_bundle::Overrides;
+use tessera_engine::Settings;
 
 /// Diffusers' schedule for 512x512 in 4 steps.
 #[test]
@@ -17,6 +20,15 @@ fn noise_starts_without_outliers() {
     for seed in 0..4096 {
         let z = noise(seed, 4);
         assert!(z.iter().all(|v| v.abs() < 5.0), "seed {seed}: {z:?}");
+    }
+}
+
+/// FLUX.3's constant shift of 6.93 in four steps.
+#[test]
+fn constant_shift() {
+    let want = [1.0, 0.954_107, 0.873_897, 0.697_885, 0.0];
+    for (got, want) in shifted(6.93, 4).iter().zip(want) {
+        assert!((got - want).abs() < 1e-6, "{got} against {want}");
     }
 }
 
@@ -63,4 +75,22 @@ fn noise_matches_serial() {
     let head = noise(0, 2);
     assert!((head[0] - 0.553_430_1).abs() + (head[1] - 2.125_441_6).abs() < 1e-6);
     assert_eq!(xorshift_skip(5, 0), 5);
+}
+
+#[test]
+fn zero_image_size() {
+    let dir = tessera_testkit::Scratch::new("klein-zero");
+    let pair = (Overrides::default(), Lower::default());
+    let err = Klein::open(
+        dir.to_path_buf(),
+        Settings::default(),
+        0,
+        pair,
+        vec![],
+        &Default::default(),
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(err.contains("--image-size"), "{err}");
 }

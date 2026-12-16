@@ -7,13 +7,14 @@ use std::sync::Arc;
 use tessera_bundle_core::arch::{
     Arch, Ask, Built, Embeds, Encoder, Shape, Spot, Vision, parse_keys,
 };
-use tessera_bundle_core::family::{VISION_PATCH, VISION_SIDECARS, pixel_bounds, vision_offer};
+use tessera_bundle_core::family::{pixel_bounds, vision_offer};
 use tessera_bundle_core::names::{Rule, repo};
 use tessera_bundle_core::repack::{self, Repack};
 use tessera_bundle_core::{
     Bundle, DecoderVision, Loaded, LoadedVision, Overrides, Weights, dressed, prepare_bundle,
     pull_raw, streamed,
 };
+use tessera_bundle_dense::family::qwen35::{VISION_PATCH, VISION_SIDECARS};
 use tessera_checkpoint::{Error as CpError, Offer, Slice};
 use tessera_engine::qwen3_vl::{
     Config, VisionConfig, text_program, text_stepper, text_taps_program, vision_program,
@@ -196,6 +197,7 @@ fn find_vision(ask: &Ask) -> Result<Option<DecoderVision>> {
         max_pixels,
         image_token: vcfg.image_token,
         max_merged,
+        max_hw: None,
     }))
 }
 
@@ -285,16 +287,19 @@ fn encoder(
     let offer = tessera_bundle_core::offer(dir, None)?;
     let rules = rules_for(&offer.slices());
     let tok_path = dir.join("tokenizer.json");
+    let scopes = tessera_engine::sizer::Scopes::current();
     let (text_res, vis_res, tok_res) = std::thread::scope(|scope| {
         let t_tok = scope.spawn(|| Hf::open(&tok_path));
         let t_vis = scope.spawn(|| {
-            pull_raw(
-                &vis_graph,
-                offer.as_ref(),
-                cfg.vision.depth,
-                &[&rules],
-                &|_| None,
-            )
+            scopes.clone().run(|| {
+                pull_raw(
+                    &vis_graph,
+                    offer.as_ref(),
+                    cfg.vision.depth,
+                    &[&rules],
+                    &|_| None,
+                )
+            })
         });
         let text_res = pull_raw(
             &text_graph,
@@ -488,6 +493,7 @@ pub fn magic_vlm(
         max_pixels,
         image_token: cfg.vision.image_token,
         max_merged: MAX_MERGED as usize,
+        max_hw: None,
     };
     let raw_bundle = dressed(
         lora_dir,

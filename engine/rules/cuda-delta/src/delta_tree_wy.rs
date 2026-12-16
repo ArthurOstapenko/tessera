@@ -25,14 +25,14 @@ const MIN_SLOT_ROWS_DEF: usize = 4;
 pub(crate) const MAX_ROWS: usize = 1 << 20;
 pub(crate) const MAX_WIDTH: usize = 1 << 20;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "cuda_delta_tree_wy";
     min_rows = MIN_ROWS_DEF, knob 2..=64;
     min_slot_rows = MIN_SLOT_ROWS_DEF, knob 0..=64;
     max_rows = 0, knob 0..=65536;
 }
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "cuda_ssm_tree_wy" as SsmWyTune;
     min_rows = SSM_MIN_ROWS_DEF, knob 2..=64;
     min_slot_rows = MIN_SLOT_ROWS_DEF, knob 0..=64;
@@ -40,6 +40,7 @@ tessera_registry::knob_table! {
 }
 
 kernel_file! {
+    kernel = "delta_tree_wy",
     file = "delta_tree_wy.cu",
     rule = "cuda_delta_tree_wy",
     check = propose_tree_wy,
@@ -66,13 +67,13 @@ fn slot_matches(io_mask: u32, slot: usize, form: &dyn Stored) -> bool {
     form_code(form) == Some((io_mask >> (slot * 2)) & 3)
 }
 
-/// Validates grid and dimension bounds against u32 wraparound.
+/// Validates dimension bounds against u32 wraparound.
 pub(crate) fn check_twy_bounds(
     seqs: usize,
     [heads, kv_heads, key_width, width]: [usize; 4],
     rows: usize,
     [min_rows, max_rows]: [usize; 2],
-) -> Option<usize> {
+) -> Option<()> {
     if key_width != 128
         || seqs == 0
         || heads == 0
@@ -87,10 +88,7 @@ pub(crate) fn check_twy_bounds(
     {
         return None;
     }
-    let blocks = seqs
-        .checked_mul(heads)?
-        .checked_mul(width.div_ceil(TWY_VTILE))?;
-    u32::try_from(blocks).ok().map(|_| blocks)
+    Some(())
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -232,7 +230,7 @@ fn propose_site(tree: &Tree, at: T, port: &'static base::Port, erase: bool) -> O
         (c.min_rows(), c.min_slot_rows(), c.max_rows())
     };
     let tune = port.tune(&tree.knobs, &plan);
-    let _ = check_twy_bounds(
+    check_twy_bounds(
         site.seqs,
         [site.heads, site.kv_heads, site.key_width, site.width],
         rows,
@@ -243,7 +241,10 @@ fn propose_site(tree: &Tree, at: T, port: &'static base::Port, erase: bool) -> O
     } else {
         TWY_VTILE
     };
-    let blocks = site.seqs * site.heads * site.width.div_ceil(vtile);
+    let blocks = site
+        .seqs
+        .checked_mul(site.heads)?
+        .checked_mul(site.width.div_ceil(vtile))?;
     let keeping = tree.keeping();
     let preferred = rows > DEC_FAST_MAX_ROWS
         || keeping == Keeping::Peeks

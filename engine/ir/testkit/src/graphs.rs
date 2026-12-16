@@ -6,15 +6,17 @@ pub use crate::epi::with_epi;
 pub use crate::gate::{Branch, Gate, Out, Rms, resid_gate, trace_gate};
 pub use crate::gate_blend::{GateBlend, gate_blend};
 pub use crate::gate_down::{GateDown, gate_down};
-pub use crate::hc_mix::{HcMix, HcPart, hc_mix};
+pub use crate::hc_mix::{HcMix, HcPart, hc_mix, named_down_inject};
 pub use crate::hc_post::{HcInject, HcPost, hc_post};
-pub use crate::hyper::{Hyper, hyper, mhc_block, mhc_cases, mhc_pre};
+pub use crate::hyper::{
+    Hyper, hc_pre_cases, hc_pre_norm, hc_pre_padded, hyper, mhc_block, mhc_cases, mhc_pre,
+};
 pub use crate::matmul::{Matmul, Near, Routed, matmul, near, routed_spec};
 pub use crate::matvec::{GdnAb, Multi, Swiglu, gdn_ab, multi, swiglu};
 pub use crate::mix::{RmsMix, rms_mix};
 pub use crate::mixers::{
     ConvPost, ConvRows, ConvWhole, Decay, DeltaRule, DflashConv, SsmScan, conv_rows, conv_whole,
-    delta_rule, dflash_conv, ssm_scan,
+    delta_rule, dflash_conv, ssm_scan, ssm_step,
 };
 pub use crate::narrow::{Narrow, NarrowEpi, narrow};
 pub use crate::norm_gate::{NormGate, PostGateNorm, norm_gate, post_gate_norm};

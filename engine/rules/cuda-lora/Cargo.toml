@@ -10,10 +10,10 @@ description = "CUDA projections for dynamic low-rank adapters"
 tessera-cuda-linear = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
+tessera-kernel-registry = { workspace = true }
 tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-mem = { workspace = true }
-tessera-registry = { workspace = true }
 
 [dev-dependencies]
 tessera-device-linear = { workspace = true }

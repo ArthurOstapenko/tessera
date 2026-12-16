@@ -802,10 +802,11 @@ impl GenerateImage for Ideogram46Worker {
             step: PIXELS_PER_OUTPUT_TOKEN,
             largest,
             default: largest.min(1024),
+            rectangular: true,
         }
     }
 
-    fn supports_rect(&self) -> bool {
+    fn takes_requests(&self) -> bool {
         true
     }
 
@@ -818,13 +819,13 @@ impl GenerateImage for Ideogram46Worker {
         prompt: &str,
         n: usize,
         seed: u64,
-        size: usize,
+        [width, height]: [usize; 2],
     ) -> Result<Vec<Image>, Error> {
         let req = ImageRequest {
             prompt: prompt.to_string(),
             n,
             seed,
-            size: Some((size, size)),
+            size: Some((width, height)),
             ..ImageRequest::default()
         };
         self.generate_request(&req)

@@ -3,7 +3,7 @@
 /// An off-by-default rule: `<kernel>:enable=1` turns it on.
 macro_rules! opt_in {
     ($kernel:literal) => {
-        tessera_registry::knob_table! {
+        tessera_kernel_registry::knob_table! {
             kernel $kernel as OptIn;
             enable = 0, knob 0..=1;
         }

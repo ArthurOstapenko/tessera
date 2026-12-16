@@ -7,6 +7,7 @@ use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::{Hidden, Rows, Seqs};
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
+use tessera_kernel_registry::module::bare_bounds;
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{COMMIT, Device, PEEK, Pins, Plan, Platform, Source, Step, lower};
 use tessera_run::{Run, open};
@@ -41,11 +42,9 @@ fn build_graph_io(c: &Case, fixed_rows: Option<u64>, scale_in: bool) -> Graph {
     ]);
     let (r, h): (DimExpr, DimExpr) = (fixed_rows.map_or(Rows.into(), Into::into), Hidden.into());
     let tap_sh = vec![h.clone(), c.1.into()];
-    let (row_p, slot_p, pos_p) = (
-        port(Role::Tokens, vec![r.clone(), h.clone()], DType::F32),
-        port(Role::Slots, vec![r.clone()], DType::U32),
-        port(Role::Positions, vec![r.clone()], DType::U32),
-    );
+    let row_p = port(Role::Tokens, vec![r.clone(), h.clone()], DType::F32);
+    let slot_p = port(Role::Slots, vec![r.clone()], DType::U32);
+    let pos_p = port(Role::Positions, vec![r.clone()], DType::U32);
     let (x, w, slots, positions) = if c.5 {
         let w = m.weight(
             &[PathSeg::Field("conv_w".into())],
@@ -216,10 +215,8 @@ fn fused_live_parity() {
         Case(260, 4, 1, 0, None, true),
     ];
     // Single rows, then batches with repeats and restarts.
-    let (slots, pos) = (
-        [0, 0, 2, 0, 0, 0, 2, 5, 0, 0],
-        [0, 1, 0, 2, 3, 4, 1, 0, 5, 0],
-    );
+    let slots = [0, 0, 2, 0, 0, 0, 2, 5, 0, 0];
+    let pos = [0, 1, 0, 2, 3, 4, 1, 0, 5, 0];
     let singles: Vec<(u32, u32)> = slots.into_iter().zip(pos).collect();
     let multi: &[&[(u32, u32)]] = &[
         &[(0, 1), (2, 2)],
@@ -564,7 +561,7 @@ fn tri_parity() {
 #[test]
 fn row1_knobs() {
     let cu = include_str!("../src/conv/conv_fused.cu");
-    assert_eq!(tessera_registry::module::bare_bounds(cu, Backend::Cuda), 0);
+    assert_eq!(bare_bounds(cu, Backend::Cuda), 0);
     assert!(tessera_lower::knob_faults().is_empty());
     let (dev, rule) = (synthetic_cuda_device(), "conv_silu_rms_cuda");
     let bad = [
@@ -589,10 +586,8 @@ fn row1_knobs() {
     assert!(fsrc(c1).starts_with("#define CF_MIN_BLOCKS 4\n"));
     assert_ne!(c0.kernel.load_key(), c1.kernel.load_key());
     // Tri conv honors min_blocks and tri=0 disables tri fusion.
-    let (g_tri, sz_tri) = (
-        common::build_tri_io(2048, 2048, 4096, 128, false, false, false),
-        [(Seqs, 2), (Rows, 1)],
-    );
+    let g_tri = common::build_tri_io(2048, 2048, 4096, 128, false, false, false);
+    let sz_tri = [(Seqs, 2), (Rows, 1)];
     let mb6 = ["conv_silu_rms_cuda:min_blocks=6"];
     kt(&g_tri, &sz_tri, Some("conv_silu_tri_cuda_bf16")).check_prefix(
         &mb6,
@@ -604,11 +599,9 @@ fn row1_knobs() {
     assert!(!p_nt.steps.iter().any(|s| s.kernel.name().contains("_tri_")));
     assert_eq!(p_nt.steps.iter().filter(|s| s.rule == rule).count(), 3);
     // Plan Rows=4 drives rows= and chip= scoping.
-    let (g_f1, g_f2, sz_fix) = (
-        build_graph_io(&c, Some(1), false),
-        build_graph_io(&c, Some(2), false),
-        [(Seqs, 6), (Rows, 4)],
-    );
+    let g_f1 = build_graph_io(&c, Some(1), false);
+    let g_f2 = build_graph_io(&c, Some(2), false);
+    let sz_fix = [(Seqs, 6), (Rows, 4)];
     kt(&g_f1, &sz_fix, None).check_scoped(
         "conv_silu_rms_cuda:min_blocks=3",
         "#define CF_MIN_BLOCKS 3\n",

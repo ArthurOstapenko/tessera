@@ -147,7 +147,7 @@ pub struct Nvfp4Mma;
 /// The registered `nvfp4_mma` form.
 pub const NVFP4_MMA: Nvfp4Mma = Nvfp4Mma;
 
-form!(Nvfp4Mma);
+form!("nvfp4_mma" => Nvfp4Mma);
 
 impl Form for Nvfp4Mma {
     fn name(&self) -> &'static str {

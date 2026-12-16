@@ -15,7 +15,7 @@ use tessera_lower::{
 const STACKED: &str = include_str!("stacked.cu");
 const LANES: &str = include_str!("lanes.cu");
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "fast_stacked_wide" as WideTune;
     tiled64_min_rows = 17, knob 1..=4096;
     tiled128_min_rows = 128, knob 64..=usize::MAX as u64;
@@ -28,7 +28,7 @@ tessera_registry::knob_table! {
     tiled128_min_rows = usize::MAX, rows 256..=u64::MAX, chip "sm_121";
 }
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "fast_stacked_lanes" as LanesTune;
     tiled64_min_rows = 32, knob 1..=4096;
     tiled128_min_rows = 128, knob 64..=usize::MAX as u64;
@@ -417,7 +417,7 @@ fn peel_input(tree: &Tree, x: T, batches: usize, rows: usize, k: usize) -> (T, [
     if slice && !tree.root(inner) {
         let base = tree.node(inner).args[0];
         let base_node = tree.node(base);
-        let mla_fused = matches!(&base_node.term, Term::Op(Op::Attend(a)) if a.ragged && !a.rel_bias && !a.tree)
+        let mla_fused = matches!(&base_node.term, Term::Op(Op::Attend(a)) if a.ragged && !a.rel_bias && !a.tree && !a.slot_bias)
             && base_node.args[1] == base_node.args[2]
             && base_node.shape.as_slice() == [rows, batches, 576]
             && k == 512

@@ -2,10 +2,10 @@
 
 use super::experts::width_tag;
 use super::overlay::View;
-use super::pack::{e4m3_lut, fp8_row_bf16, fp8_row_g128, pack_blocks, pack_turned};
+use super::pack::{fp8_row_bf16, fp8_row_g128, pack_blocks, pack_turned};
 use crate::RawSpan;
 use crate::file::{Error, File};
-use crate::offer::narrow;
+use crate::offer::{e4m3_lut, narrow, words};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use tessera_engine::storage::Form;
@@ -26,6 +26,7 @@ pub(crate) const INT2: i64 = 10;
 pub(crate) const INT8: i64 = 11;
 
 /// A matrix's record: format, shape, quarter-bit trellis width, sharded side.
+#[derive(PartialEq, Eq)]
 pub(crate) struct Record {
     pub(crate) format: i64,
     pub(crate) out: usize,
@@ -334,17 +335,24 @@ pub(crate) fn matrix(f: View<'_>, name: &str) -> Result<Vec<f32>, Error> {
     }
 }
 
+fn trellis_record(f: View<'_>, name: &str) -> Result<Record, Error> {
+    let r = record(f, name)?;
+    if r.format != TRELLIS {
+        return Err(Error::DType(format!(
+            "{name} is in exlr8 format {}, not trellis",
+            r.format
+        )));
+    }
+    Ok(r)
+}
+
 /// Packed codes of `name`, or `rows` as `(first, count)`.
 pub(crate) fn codes_packed(
     f: View<'_>,
     name: &str,
     rows: Option<(usize, usize)>,
 ) -> Result<Vec<u8>, Error> {
-    let r = record(f, name)?;
-    if r.format != TRELLIS {
-        let what = format!("{name} is in exlr8 format {}, not trellis", r.format);
-        return Err(Error::DType(what));
-    }
+    let r = trellis_record(f, name)?;
     let Some((first, count)) = rows else {
         return packed(f, name, &r);
     };
@@ -378,11 +386,7 @@ pub(crate) fn turned(
     name: &str,
     rows: Option<(usize, usize)>,
 ) -> Result<Vec<u8>, Error> {
-    let r = record(f, name)?;
-    if r.format != TRELLIS {
-        let what = format!("{name} is in exlr8 format {}, not trellis", r.format);
-        return Err(Error::DType(what));
-    }
+    let r = trellis_record(f, name)?;
     pack_turned(f, name, r.out, r.inp, r.k4, r.side, rows)
 }
 
@@ -763,12 +767,7 @@ pub(crate) fn read_checksums(
     if bytes.len() != elems * 8 {
         return Err(Error::Format(format!("{name}: wrong byte length")));
     }
-    Ok(bytes
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|b| u64::from_le_bytes(*b))
-        .collect())
+    Ok(words(&bytes, u64::from_le_bytes))
 }
 
 fn slice_dim0(file: &File, name: &str, r0: usize, r1: usize) -> Result<Vec<u8>, Error> {
@@ -859,21 +858,15 @@ pub(crate) fn verify_dense(base: &File, shard: &str, stem: &str) -> Result<(), E
             let (q, s) = (format!("{stem}.{q}"), format!("{stem}.{s}"));
             hash_blocks(base, &label, [(&q, step), (&s, step)], &[], &want)?;
         }
-        MXFP8 => {
-            let (q, s) = (format!("{stem}.fp8"), format!("{stem}.e8m0"));
-            hash_blocks(base, &label, [(&q, 128), (&s, 128)], &[], &want)?;
-        }
-        FP8_ROW => {
-            let (q, s) = (format!("{stem}.fp8"), format!("{stem}.scale"));
-            hash_blocks(base, &label, [(&q, 128), (&s, 128)], &[], &want)?;
-        }
-        FP8_BLOCK => {
-            let (q, s) = (format!("{stem}.fp8"), format!("{stem}.scale"));
-            hash_blocks(base, &label, [(&q, 128), (&s, 1)], &[], &want)?;
-        }
-        8 => {
-            let (q, s) = (format!("{stem}.fp8"), format!("{stem}.e8m0"));
-            let (sq, ss) = if in_side { (1, 1) } else { (128, 4) };
+        MXFP8 | FP8_ROW | FP8_BLOCK | 8 => {
+            let (scale, sq, ss) = match rec.format {
+                FP8_ROW => ("scale", 128, 128),
+                FP8_BLOCK => ("scale", 128, 1),
+                8 if in_side => ("e8m0", 1, 1),
+                8 => ("e8m0", 128, 4),
+                _ => ("e8m0", 128, 128),
+            };
+            let (q, s) = (format!("{stem}.fp8"), format!("{stem}.{scale}"));
             hash_blocks(base, &label, [(&q, sq), (&s, ss)], &[], &want)?;
         }
         BF16 | FP32 => {

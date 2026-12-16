@@ -8,7 +8,7 @@ use tessera_bundle::family::vae;
 use tessera_engine::codec::RgbImage;
 use tessera_engine::form::BF16_FORM;
 use tessera_engine::vae::{
-    Config, PatchOrder, TAPS, TOKEN, downsample_ids, encode_program, neighbours_rect, program,
+    Config, PatchOrder, TAPS, TOKEN, downsample_ids, encode_program, neighbours, program,
     upsample_ids,
 };
 use tessera_engine::{
@@ -270,7 +270,7 @@ impl Lru<Vae> {
                 None => {
                     let (config, graph, weights) = match half {
                         Half::Decoder => {
-                            let d = vae::rect_decoder(
+                            let d = vae::decoder_with(
                                 dir,
                                 grid,
                                 1,
@@ -293,7 +293,7 @@ impl Lru<Vae> {
             model.load(&packed.weights)?;
             match half {
                 Half::Decoder => {
-                    VaeDecoder::new(model, [h, w], &packed.config.sizes()).map(Vae::Decoder)
+                    VaeDecoder::new(model, [h, w], &packed.config.sides()).map(Vae::Decoder)
                 }
                 Half::Encoder => {
                     VaeEncoder::new(model, [h, w], &packed.config.enc_sizes()).map(Vae::Encoder)
@@ -324,20 +324,20 @@ impl Held for VaeDecoder {
 
 impl VaeDecoder {
     fn new(model: Model, grid: [usize; 2], sizes: &[[u64; 2]]) -> Result<Self, Error> {
-        let mut neighbours = Vec::with_capacity(sizes.len() * 2 - 1);
+        let mut tables = Vec::with_capacity(sizes.len() * 2 - 1);
         for &[h, w] in sizes {
             let (h, w) = (h as usize, w as usize);
-            neighbours.push(table(h * w, move || neighbours_rect([h, w])));
+            tables.push(table(h * w, move || neighbours([h, w])));
         }
         for &[h, w] in &sizes[..sizes.len() - 1] {
             let (h, w) = (h as usize, w as usize);
-            neighbours.push(table(4 * h * w, move || upsample_ids([h, w])));
+            tables.push(table(4 * h * w, move || upsample_ids([h, w])));
         }
         let &[oh, ow] = sizes.last().ok_or("VAE decoder has no levels")?;
         Ok(Self {
             model,
             grid,
-            neighbours,
+            neighbours: tables,
             out_hw: [oh as usize, ow as usize],
         })
     }
@@ -385,7 +385,7 @@ impl VaeEncoder {
         let mut ids = Vec::with_capacity(sizes.len() * 2 - 1);
         for &[h, w] in sizes {
             let (h, w) = (h as usize, w as usize);
-            ids.push(table(h * w, move || neighbours_rect([h, w])));
+            ids.push(table(h * w, move || neighbours([h, w])));
         }
         for &[h, w] in &sizes[..sizes.len() - 1] {
             let (h, w) = (h as usize, w as usize);

@@ -1,17 +1,20 @@
 //! Knobs the scheduler reads each step, scoped by decoding answers.
 
-use super::{Batch, Policy, Seq};
-use crate::kept::Kept;
+use super::{Batch, Picked, Policy, Seq};
+use crate::kept::{Kept, SnapTrack};
 use crate::ranks::{bucket_ranks, graph_row_cap, row_bucket_capped};
-use crate::{Engine, Error, Event, Reason, Row};
+use crate::sample::Target as SampleTarget;
+use crate::{Engine, Error, Event, Reason, Row, TokenLogprob};
+use tessera_engine_hooks::sample::{PromptLpPlan, prompt_lp_chunk};
 use tessera_engine_hooks::{
-    EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, Hooks, prompt_tail_split, snap_need,
+    EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, Hooks, StateOp, prompt_tail_split, snap_need,
+    state_ops_fit,
 };
 use tessera_lower::module::Target;
 use tessera_run::run::stage_bytes;
 use tessera_run::sizer;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "batch" as BatchKnobs;
     // Each step's row budget. Decodes always run, as with `Fair`.
     rows = tessera_engine_settings::FAST_MAX_ROWS, knob 1..=usize::MAX as u64;
@@ -33,9 +36,11 @@ tessera_registry::knob_table! {
     held_mib = 0, knob 0..=usize::MAX as u64;
     // 1 orders prompts by virtual finish, 0 by `active`.
     order = 1, knob 0..=1;
+    // Host MiB cap for F32 logits in one prompt-logprobs chunk.
+    prompt_lp_mib = tessera_engine_hooks::sample::DEFAULT_PROMPT_LP_MIB, knob 1..=usize::MAX as u64;
 }
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "kv" as KvKnobs;
     // Pool growth, then idle pool size, as percents.
     grow_percent = 200, knob 101..=1_000;
@@ -43,6 +48,21 @@ tessera_registry::knob_table! {
     // Host MiB snapshots keep free. Unset: min(8 GiB, total/4).
     snap_floor_mib, knob 0..=usize::MAX as u64, dynamic;
 }
+
+impl Batch<'_> {
+    /// Uploads one weight into the underlying engine.
+    pub fn load_weight(&mut self, at: u32, w: &crate::Weight) -> Result<(), Error> {
+        self.engine.load_weight(at, w)
+    }
+
+    /// Waits for every rank to be ready before stepping.
+    pub fn ready(&mut self) -> Result<(), Error> {
+        self.engine.ready()
+    }
+}
+
+/// Device snapshot id the sink band keeps.
+const BAND_SNAP: u32 = 3;
 
 impl Engine {
     fn target(&self, decoding: usize) -> Target<'_> {
@@ -205,6 +225,15 @@ impl Batch<'_> {
         self.policy.fed(&self.active, &at);
     }
 
+    /// Host MiB cap for one prompt-logprobs chunk.
+    pub(super) fn prompt_lp_mib(&self) -> usize {
+        BatchKnobs::at(
+            &self.engine.device.knobs,
+            self.engine.target(self.decoding()),
+        )
+        .prompt_lp_mib()
+    }
+
     /// `pages` grown by `kv:grow_percent`, doubled by default.
     pub(super) fn grow_percent(&self) -> usize {
         let target = self.engine.target(self.decoding());
@@ -217,7 +246,7 @@ impl Batch<'_> {
         let Some((cur, target)) = self.kept.as_ref().and_then(grow) else {
             return Ok(false);
         };
-        let got = self.engine.resize_kv_pool(target)?;
+        let got = self.engine.sync_kv_pool(target)?;
         if let Some(kept) = &mut self.kept {
             kept.expand(got);
         }
@@ -227,7 +256,8 @@ impl Batch<'_> {
     /// Target position before `prompt_len` for exact prefix reuse.
     fn exact_target(&self, seq: &Seq, fed: usize) -> Option<usize> {
         let split = prompt_tail_split(seq.prompt_len, seq.start_pos, EXACT_TAIL_SPLIT);
-        if !self.exact_reuse() || split == 0 || seq.prompt_len < 2 {
+        let bounded = self.engine.bounded_plan().is_some();
+        if !self.exact_reuse() || bounded || split == 0 || seq.prompt_len < 2 {
             return None;
         }
         let off = if seq.prompt_len >= EXACT_SPLIT_MIN_PROMPT {
@@ -254,7 +284,13 @@ impl Batch<'_> {
             end = end.min(b);
         }
         let mark = seq.marks.iter().rev().find(|&&b| b > fed).copied();
-        mark.map_or(end, |b| end.min(b)).saturating_sub(fed)
+        let limit = mark.map_or(end, |b| end.min(b)).saturating_sub(fed);
+        if fed == seq.fed
+            && let Some(cap) = self.engine.bounded_chunk_cap(seq.slot)
+        {
+            return limit.min(cap);
+        }
+        limit
     }
 
     /// Folded row count absorbing `need` past `budget`, when worthwhile.
@@ -313,14 +349,19 @@ impl Batch<'_> {
             let s = &self.active[idx];
             (s.slot, s.fed, s.prompt_len)
         };
-        if fed == 0 || fed > prompt_len {
+        let band = self.engine.bounded_plan().map(|p| p.config.fixed());
+        // Compaction changes rows past the band.
+        if fed == 0 || fed > prompt_len || band.is_some_and(|f| fed > f) {
             return Ok(());
         }
         let forced = tessera_engine_hooks::take_cut(&mut self.coalesce_cuts[slot as usize], fed)
             && !self.waiting.is_empty();
-        let id = self.active[idx]
-            .snaps
-            .pick_or_force(fed, prompt_len, forced);
+        let id = match band {
+            Some(f) if fed == f => BAND_SNAP,
+            _ => self.active[idx]
+                .snaps
+                .pick_or_force(fed, prompt_len, forced),
+        };
         let saved = if forced {
             self.engine.copy_state(slot, id, true).unwrap_or(false)
         } else {
@@ -328,6 +369,11 @@ impl Batch<'_> {
         };
         if saved {
             self.active[idx].snaps.record(fed, id);
+        }
+        if saved && band == Some(fed) {
+            // Pinned, later snapshots leave the band's id alone.
+            let snaps = std::mem::take(&mut self.active[idx].snaps).into_snaps();
+            self.active[idx].snaps = SnapTrack::adopted(snaps, Some(id));
         }
         Ok(())
     }
@@ -342,6 +388,7 @@ impl Batch<'_> {
     ) {
         self.coalesce_cuts[slot as usize].clear();
         self.engine.set_slot_visual(slot, None);
+        self.engine.reset_slot(slot);
         let exact = self.exact_reuse();
         let text_end = super::visual_cut(visual, history.len());
         let matched = visual.filter(|_| self.engine.rank().is_none());
@@ -352,6 +399,17 @@ impl Batch<'_> {
             history.clear();
             snaps.clear();
         }
+        let mut stale = false;
+        if let Some(fixed) = self.engine.bounded_plan().map(|p| p.config.fixed()) {
+            if visual.is_some() {
+                history.clear();
+                snaps.clear();
+            } else if self.engine.stateful() && written > fixed {
+                snaps.retain(|&(p, _)| p <= fixed);
+                stale = true;
+            }
+            history.truncate(fixed);
+        }
         if !self.engine.stateful() {
             let spill_end = text_end.min(history.len());
             self.engine
@@ -361,7 +419,11 @@ impl Batch<'_> {
             if !exact && self.engine.stateful() {
                 history.clear();
             }
-            let key = tessera_engine_hooks::match_key(&history, matched).unwrap_or_default();
+            let mut key = tessera_engine_hooks::match_key(&history, matched).unwrap_or_default();
+            // State is past the band: only snapshots match.
+            if stale && !key.is_empty() {
+                key.push(u128::MAX);
+            }
             if exact {
                 kept.finish_exact_key(slot, key, snaps, (0, written));
             } else {
@@ -370,23 +432,46 @@ impl Batch<'_> {
         } else {
             self.free.push(slot);
         }
-        tessera_engine_hooks::release_snaps(&mut *self.engine, self.kept.as_mut(), slot);
+        let e = &mut *self.engine;
+        match self.kept.as_mut() {
+            Some(k) => k.release(e, slot, |e, n| e.snap_room(n), Engine::clear_state_snaps),
+            None => e.clear_state_snaps(slot, &[]),
+        }
     }
 }
 
 impl Engine {
-    /// Saves (`save`) or restores `slot`'s `snap` recurrent kept state.
-    pub fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
-        if snap == u32::MAX {
+    pub(crate) fn is_lead(&self) -> bool {
+        self.control.as_ref().is_some_and(|c| c.rank() == 0)
+    }
+
+    fn queue_op(&mut self, q: bool, op: StateOp) {
+        if let (true, true, Some(ops)) = (q, self.is_lead(), &mut self.pending_state_ops) {
+            ops.push(op);
+        }
+    }
+
+    pub(crate) fn state_copy(&mut self, s: u32, id: u32, sv: bool, q: bool) -> Result<bool, Error> {
+        if !sv {
+            return self.state_load(s, s, id, q);
+        }
+        self.pending_state_ops.as_ref().ok_or(Error::Wire)?;
+        if id == u32::MAX || s as usize >= self.slots {
             return Ok(false);
         }
         self.ensure_kept_plan()?;
-        // Host snapshots wait for room above the memory floor.
-        let need = snap_need(snap, self.slots);
-        if save && need > 0 && !self.snap_room(need) {
+        let need = snap_need(id, self.slots);
+        if need > 0 && !self.snap_room(need) {
             return Ok(false);
         }
-        Ok(self.runner.copy_state(slot, snap, save)?)
+        let ok = self.runner.copy_state(s, id, true)?;
+        self.queue_op(ok && q, StateOp::Save(s, id));
+        Ok(ok)
+    }
+
+    /// Saves (`save`) or restores `slot`'s `snap` recurrent kept state.
+    pub fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
+        self.state_copy(slot, snap, save, true)
     }
 
     /// Whether `n` more host state snapshots fit above the floor.
@@ -407,23 +492,80 @@ impl Engine {
         total == 0 || free >= need.saturating_add((n as u64).saturating_mul(snap))
     }
 
-    /// Restores `src_slot`'s `snap` recurrent kept state into `dst_slot`.
-    pub fn restore_state(
-        &mut self,
-        dst_slot: u32,
-        src_slot: u32,
-        snap: u32,
-    ) -> Result<bool, Error> {
-        if snap == u32::MAX {
+    pub(crate) fn state_load(&mut self, d: u32, s: u32, id: u32, q: bool) -> Result<bool, Error> {
+        self.pending_state_ops.as_ref().ok_or(Error::Wire)?;
+        if id == u32::MAX || d as usize >= self.slots || s as usize >= self.slots {
             return Ok(false);
         }
         self.ensure_kept_plan()?;
-        Ok(self.runner.restore_state(dst_slot, src_slot, snap)?)
+        let ok = self.runner.restore_state(d, s, id)?;
+        self.queue_op(ok && q, StateOp::Restore(d, s, id));
+        Ok(ok)
+    }
+
+    /// Restores `src`'s `snap` recurrent kept state into `dst`.
+    pub fn restore_state(&mut self, dst: u32, src: u32, snap: u32) -> Result<bool, Error> {
+        self.state_load(dst, src, snap, true)
+    }
+
+    pub(crate) fn clear_state_at(&mut self, slot: u32, keep: &[u32], queue: bool) {
+        if self.pending_state_ops.is_some() && (slot as usize) < self.slots {
+            self.runner.clear_state_snaps(slot, keep);
+            self.queue_op(queue, StateOp::Clear(slot, keep.to_vec()));
+        }
     }
 
     /// Drops `slot`'s host-backed landmark snapshots but `keep`.
     pub fn clear_state_snaps(&mut self, slot: u32, keep: &[u32]) {
-        self.runner.clear_state_snaps(slot, keep);
+        self.clear_state_at(slot, keep, true);
+    }
+
+    pub(crate) fn seed_ple_at(&mut self, slot: u32, prefix: &[u32], queue: bool) {
+        if self.pending_state_ops.is_some()
+            && (slot as usize) < self.slots
+            && let Some(p) = &mut self.ple
+        {
+            p.seed(slot, prefix);
+            self.queue_op(queue, StateOp::SeedPle(slot, prefix.to_vec()));
+        }
+    }
+
+    /// Seeds `slot`'s PLE token history with an adopted `prefix`.
+    pub fn seed_ple(&mut self, slot: u32, prefix: &[u32]) {
+        self.seed_ple_at(slot, prefix, true);
+    }
+
+    pub(crate) fn require_synced(&self) -> Result<(), Error> {
+        let ok = self.pending_state_ops.as_ref().is_some_and(Vec::is_empty);
+        ok.then_some(()).ok_or(Error::Wire)
+    }
+    pub(crate) fn check_state_ops(&mut self, ops: &[StateOp]) -> Result<(), Error> {
+        use tessera_run::run::STATE_SNAPS as N;
+        let snap = ops
+            .iter()
+            .any(|o| matches!(o, StateOp::Save(..) | StateOp::Restore(..)));
+        if snap && state_ops_fit::<N>(ops, self.slots, None) {
+            self.ensure_kept_plan()?;
+        }
+        let check = |d, s, id| self.runner.has_state_snap(d, s, id);
+        let has = (snap && stage_bytes(self.runner.plan()) > 0)
+            .then_some(&check as &dyn Fn(u32, u32, u32) -> bool);
+        state_ops_fit::<N>(ops, self.slots, has)
+            .then_some(())
+            .ok_or(Error::RowPlace)
+    }
+    pub(crate) fn replay_state_ops(&mut self, ops: &[StateOp]) -> Result<(), Error> {
+        self.check_state_ops(ops)?;
+        for op in ops {
+            let ok = match op {
+                StateOp::Save(s, id) => self.runner.copy_state(*s, *id, true)?,
+                StateOp::Restore(d, s, id) => self.runner.restore_state(*d, *s, *id)?,
+                StateOp::Clear(s, k) => (self.runner.clear_state_snaps(*s, k), true).1,
+                StateOp::SeedPle(s, p) => (self.seed_ple_at(*s, p, false), true).1,
+            };
+            ok.then_some(()).ok_or(Error::RowPlace)?;
+        }
+        Ok(())
     }
 }
 
@@ -576,4 +718,139 @@ pub(crate) fn ring_chunk(graph: &tessera_graph::Graph) -> usize {
         .map_or(tessera_lower::RING_CHUNK, |d| {
             (d.size.max() as usize).min(tessera_lower::RING_CHUNK)
         })
+}
+
+impl Batch<'_> {
+    /// Feeds each admitted read's rows, then sends its scores.
+    pub(super) fn read(&mut self) -> Result<bool, Error> {
+        let ran = !self.reading.is_empty();
+        let (budget, _) = self.rows();
+        while let Some(mut seq) = self.reading.pop() {
+            let mut scores = Vec::with_capacity(seq.request.reads.len());
+            while seq.pending() > 0 {
+                let need = seq.pending();
+                let n = self.fold_take(budget, 0, need).unwrap_or(need.min(budget));
+                let rows: Vec<Row> = (0..n).filter_map(|i| seq.row(i)).collect();
+                self.page(&rows)?;
+                let (mut picks, mut ids) = (Vec::new(), Vec::new());
+                for r in &seq.request.reads[scores.len()..] {
+                    let at = r.row as usize - seq.fed;
+                    if at >= n {
+                        break;
+                    }
+                    picks.push(at as u32);
+                    ids.push(r.ids.clone());
+                }
+                match picks.is_empty() {
+                    true => self.engine.fill(&rows)?,
+                    false => scores.extend(self.engine.scores(&rows, &picks, &ids)?),
+                }
+                seq.history.extend(seq.pending.drain(..n));
+                seq.fed += n;
+                self.age(n);
+            }
+            (seq.sink)(Event::Scores(scores));
+            (seq.sink)(Event::Done(Reason::Stop));
+            self.retire(seq);
+        }
+        Ok(ran)
+    }
+
+    /// Runs one bounded prompt-logprobs chunk for an active prompt.
+    pub(super) fn score_prompt(&mut self) -> Result<bool, Error> {
+        let Some(at) = self.active.iter().position(Seq::scoring_prompt) else {
+            return Ok(false);
+        };
+        let (budget, _) = self.rows();
+        let vocab = self.engine.vocab.ok_or(Error::Scores)?;
+        let cap = prompt_lp_chunk(vocab, budget, self.prompt_lp_mib());
+        let top_n = self.active[at].request.prompt_logprobs.unwrap_or(0);
+        let seq = &self.active[at];
+        let need = seq.prompt_len - seq.fed;
+        let n = need.min(cap).min(seq.pending());
+        let rows: Vec<Row> = (0..n).filter_map(|i| seq.row(i)).collect();
+        match self.page(&rows) {
+            Ok(()) => {}
+            Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if self.preempt() => return Ok(true),
+            Err(e) => return Err(e),
+        }
+        let n = rows.len();
+        let (fed0, sent0) = (self.active[at].fed, self.active[at].prompt_lp_sent);
+        let plan = PromptLpPlan::of(
+            fed0,
+            n,
+            self.active[at].prompt_len,
+            self.active[at].request.max_tokens,
+            sent0,
+        );
+        if plan.pick_n == 0 || (plan.is_last && !plan.need_gen && plan.scored() == 0) {
+            let mut seq = self.active.swap_remove(at);
+            (seq.sink)(Event::Done(Reason::Length));
+            self.retire(seq);
+            return Ok(true);
+        }
+        let picks = plan.picks();
+        if picks.is_empty() {
+            self.engine.fill(&rows)?;
+            self.launched(&[(at, false)], n);
+            self.active[at].advance(n, SampleTarget::Ids(&[]), None);
+            self.save_points(at, true)?;
+            return Ok(true);
+        }
+        let (mut logits, vocab) = self.engine.logits_for(&rows, &picks)?;
+        self.launched(&[(at, plan.is_last)], n);
+        let mut emit_ok = true;
+        let scored_n = plan.scored();
+        if scored_n > 0 {
+            let mut targets = Vec::with_capacity(scored_n);
+            for i in plan.skip..plan.score_n {
+                targets.push(self.active[at].pending[i + 1]);
+            }
+            let slice = &logits[..scored_n * vocab];
+            let scored: Vec<TokenLogprob> = TokenLogprob::score_rows(&targets, slice, vocab, top_n)
+                .into_iter()
+                .flatten()
+                .collect();
+            emit_ok = (self.active[at].sink)(Event::PromptLogprobs(scored));
+            self.active[at].prompt_lp_sent = sent0.max(fed0 + plan.score_n);
+        }
+        if !emit_ok || (plan.is_last && !plan.need_gen) {
+            let mut seq = self.active.swap_remove(at);
+            seq.history.extend(seq.pending.drain(..n));
+            seq.fed += n;
+            let reason = if emit_ok {
+                Reason::Length
+            } else {
+                Reason::Stop
+            };
+            (seq.sink)(Event::Done(reason));
+            self.retire(seq);
+            return Ok(true);
+        }
+        if !plan.is_last {
+            self.active[at].advance(n, SampleTarget::Ids(&[]), None);
+            self.save_points(at, true)?;
+            return Ok(true);
+        }
+        let allowed = self.allowed(&[(at, true)]);
+        let seq = &mut self.active[at];
+        let row = &mut logits[scored_n * vocab..(scored_n + 1) * vocab];
+        let mask = allowed.as_ref().map(|a| &a[0]);
+        let w = seq.sampler.weights(row, mask, &seq.edits);
+        let u = seq.sampler.unit();
+        let lp = seq
+            .request
+            .logprobs
+            .map(|k| TokenLogprob::drawn(&w, u, row, k));
+        let mut picked = Picked::Drawn(vec![w], vec![u], vec![lp]);
+        let gen_lp = picked.take_lp(0);
+        if let Some(reason) = seq.advance(n, picked.target(0), gen_lp) {
+            (seq.sink)(Event::Done(reason));
+            self.save_points(at, false)?;
+            self.finish(at);
+        } else {
+            self.save_points(at, true)?;
+        }
+        Ok(true)
+    }
 }

@@ -150,6 +150,27 @@ TESSERA_FN void flash_store_vt(_Float16 (&s_vt)[D][BK], u32 kr, u32 kc, u32 p01,
     s_vt[kc + 3u][kr ^ flash_swiz<BK>(kc + 3u)] = v23[1];
 }
 
+// Unpacks 4 signed int4 nibbles using exact flash_load4_f16<3> math.
+TESSERA_FN uint2 flash_unpack4_int4_f16(u16 w, float sc) {
+    float f0 = float(int(w & 0xfu) - 8) * sc;
+    float f1 = float(int((w >> 4u) & 0xfu) - 8) * sc;
+    float f2 = float(int((w >> 8u) & 0xfu) - 8) * sc;
+    float f3 = float(int(w >> 12u) - 8) * sc;
+    return make_uint2(flash_pack_f16(f0, f1), flash_pack_f16(f2, f3));
+}
+
+// Loads one 32-element int4_g32 block (scale + 4 nibble words).
+TESSERA_FN void flash_load_int4_blk(const u8* buf, u64 blk_idx, float& sc, u32 nibs[4]) {
+    const u8* bp = buf + blk_idx * 18ull;
+    sc = prim::from_fp16(*reinterpret_cast<const u16*>(bp));
+    uint4 q;
+    __builtin_memcpy(&q, bp + 2u, 16u);
+    nibs[0] = q.x;
+    nibs[1] = q.y;
+    nibs[2] = q.z;
+    nibs[3] = q.w;
+}
+
 template <u32 KV_FMT>
 TESSERA_FN uint2 flash_load4_f16(const u8* buf, u64 off) {
     if constexpr (KV_FMT == 2u) {
@@ -345,6 +366,23 @@ TESSERA_FN void flash_rel_bias(float (&rb)[16u][W], flash_f32x8 sc[NT_K], const 
         #pragma unroll
         for (u32 e = 0u; e < 8u; e++) sc[nt][e] = rb[col16][nt * 16u + prim::wmma_row(half, e)];
     }
+}
+
+// Adds per-slot KV logit bias to active WMMA scores.
+template <u32 NT_K>
+TESSERA_FN void flash_add_slot_bias(flash_f32x8 sc[NT_K], const float* slot_bias, u32 bias_stride,
+                                    u32 slot, u32 hkv, u32 kv_heads, u32 k0, u32 k_end, u32 half) {
+#if defined(ROCM_SLOT_BIAS)
+    if (bias_stride == 0u) return;
+    const float* bp = slot_bias + ((u64(slot) * u64(bias_stride) + u64(k0)) * u64(kv_heads) + u64(hkv));
+    u32 rem = (k0 < k_end) ? (k_end - k0) : 0u;
+    #pragma unroll
+    for (u32 nt = 0u; nt < NT_K; nt++) {
+        #pragma unroll
+        for (u32 e = 0u; e < 8u; e++) { u32 off = nt * 16u + prim::wmma_row(half, e); if (off < rem) sc[nt][e] += bp[off * kv_heads] * FLASH_LOG2E; }
+        asm volatile("" ::: "memory");
+    }
+#endif
 }
 
 // Floors scores outside the row window or past `k_end`.

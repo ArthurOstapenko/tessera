@@ -149,7 +149,7 @@ impl Ideogram46 {
             .overrides
             .read(FILE, Some(&self.dir.join(FILE)), |k| match half {
                 Half::Encoder => Config::read_encode(k, grid, 1),
-                Half::Decoder => Config::read_rect(k, grid, PatchOrder::SpatialFirst, 1),
+                Half::Decoder => Config::read_with(k, grid, PatchOrder::SpatialFirst, 1),
             })?;
         Ok(match half {
             Half::Encoder => encode_program(&config),

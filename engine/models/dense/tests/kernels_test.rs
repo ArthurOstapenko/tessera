@@ -142,6 +142,7 @@ fn planned(backend: Backend, keep: impl Fn(&str) -> bool) -> BTreeMap<String, BT
         if m.backend().map(|b| b.name()) != Some(backend.name()) {
             continue;
         }
+        assert_eq!(m.keys, [m.rule]);
         // Each knob end must compile for each target.
         for (_, text) in m.ends() {
             let targets = texts.entry(text.into()).or_default();
@@ -412,8 +413,15 @@ fn metal_kernels_compile() {
 fn kernel_files_agree() {
     let rules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rules");
     let none = Vec::<String>::new();
+    assert_eq!(tessera_registry::faults(), none);
+    let mut registries = tessera_registry::REGISTRIES.iter();
+    let forms = registries.find(|r| r.name == "FORMS").unwrap();
+    assert!(forms.mode == "ByName" && (forms.keys)().iter().any(|k| k == "e4m3"));
     assert_eq!(tessera_lower::module::faults(), none);
     assert_eq!(tessera_lower::knob_faults(), none);
+    for k in tessera_lower::KNOBS.iter() {
+        assert_eq!(k.keys[0], format!("{}:{}", k.kernel, k.name));
+    }
     assert_eq!(tessera_codegen::guards::bare_bounds_in(&rules), none);
     let split = ["cuda-kernels", "rocm-kernels", "metal-kernels"];
     assert_eq!(tessera_lower::module::orphans(&rules, &split), none);

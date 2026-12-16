@@ -16,7 +16,7 @@ use tessera_lower::{Cache, Device, Recipe, Settings, Slot, Wants, Weight};
 use tessera_models::dflash_beam::{BeamCfg, BeamState, attach_beam_outputs, has_cached_entry};
 use tessera_models::dflash_ttt::{TttCfg, TttState, attach_outputs, draft_outputs};
 pub(crate) use tessera_run::SharedSum;
-use tessera_run::{Error as RunError, PlanSpec, Run, SharedTransport, Sum, TapStageOp, open};
+use tessera_run::{Error as RunError, Run, SharedTransport, Sum, TapStageOp, open};
 pub(crate) use tessera_speculate_core::dfly::DflyCopy as D2dCopy;
 use tessera_speculate_core::dfly::fill_d2d;
 use tessera_speculate_core::ple::{PleState, agree_ple_mode};
@@ -41,6 +41,7 @@ pub struct DraftCore {
     pub launches: u64,
     pub label: &'static str,
     pub disk: Option<tessera_kv::DiskKv>,
+    pub(crate) pressure_steps: u32,
 }
 
 pub(crate) const VARY: [tessera_graph::DimName; 2] = [Context, Segments];
@@ -95,6 +96,7 @@ impl DraftCore {
             .zip(recipe.kept.page())
             .map(|(t, page)| Lanes::new(page, t.len, slots, if pool > 0 { pool } else { t.len }));
         let mut runner = run(plan.clone())?;
+        plans.set_unified(runner.platform().integrated);
         let device = stored_device(runner.as_mut(), recipe, settings, place, true)?
             .with_kept_alloc(alloc_rows);
         let device = resolve_engine(&device, &graph, 0, &probe)?;
@@ -114,6 +116,7 @@ impl DraftCore {
             launches: 0,
             label,
             disk: None,
+            pressure_steps: 0,
         })
     }
 
@@ -133,10 +136,10 @@ impl DraftCore {
         let first = Self::init_sizes(&self.graph, self.slots, self.first_rows);
         let res = self
             .plans
-            .wanting(&self.graph, 0, self.init_wants, &first, &VARY, &self.device)
-            .map(|(p, _)| p.clone())
+            .wanting_shared(&self.graph, 0, self.init_wants, &first, &VARY, &self.device)
+            .map(|(p, _)| p)
             .map_err(Error::from)
-            .and_then(|p| Ok(self.runner.replan(&p)?));
+            .and_then(|p| Ok(self.runner.replan_shared(p)?));
         if let Err(e) = res {
             (self.device, _) = (old, self.plans.clear());
             return Err(e);
@@ -144,6 +147,7 @@ impl DraftCore {
         if let Some(lanes) = &mut self.lanes {
             lanes.set_pool(new_pages);
         }
+        tessera_run::trim_heap();
         Ok(new_pages)
     }
 
@@ -183,15 +187,18 @@ impl DraftCore {
         if let Some(&(_, ctx)) = sizes.iter().find(|(n, _)| *n == Context) {
             self.ensure_solo_pool(ctx as usize)?;
         }
+        if wait {
+            self.maybe_trim_pressure()?;
+        }
         let (plan, bound) =
             self.plans
-                .wanting(&self.graph, entry, wants, sizes, &VARY, &self.device)?;
+                .wanting_shared(&self.graph, entry, wants, sizes, &VARY, &self.device)?;
         let (outputs, inputs, table) = (
             plan.outputs.iter().map(|o| o.slot).collect(),
             plan.inputs.clone(),
             plan.table,
         );
-        self.runner.replan(plan)?;
+        self.runner.replan_shared(plan)?;
         if let (Some(table), Some(lanes)) = (table, self.lanes.as_mut()) {
             for (offset, bytes) in lanes.take_dirty() {
                 self.runner.held_mut().upload_at(table, offset, &bytes)?;
@@ -263,25 +270,20 @@ macro_rules! draft_methods {
                 }
                 self.core.runner.plan().share(at)
             }
-
             /// Number of weights in the drafter graph.
             pub fn weight_count(&self) -> u32 {
                 self.core.graph.weights.len() as u32
             }
-
             /// Uploads weight `at` of the drafter graph.
             pub fn load_weight(&mut self, at: u32, w: &Weight) -> Result<(), Error> {
                 Ok(self.core.runner.load_weight(at, w)?)
             }
-
             pub fn context(&self) -> usize {
                 self.core.context
             }
-
             pub fn slots(&self) -> usize {
                 self.core.slots
             }
-
             pub fn held_bytes(&self) -> u64 {
                 self.core.runner.held().total()
             }
@@ -295,7 +297,6 @@ macro_rules! draft_methods {
                 let steps = &self.core.runner.plan().steps;
                 steps.iter().any(|s| s.kernel.name() == name)
             }
-
             /// Uploads the drafter's weights, in graph order.
             pub fn load(&mut self, weights: &[Weight]) -> Result<(), Error> {
                 for (at, w) in weights.iter().enumerate() {
@@ -318,8 +319,8 @@ pub struct Drafter {
     pub(crate) causal: bool,
     selector_k: Option<usize>,
     pub(crate) has_conf: bool,
-    has_markov: bool,
-    has_logits: bool,
+    pub(crate) has_markov: bool,
+    pub(crate) has_logits: bool,
     pub(crate) last_entry: usize,
     pub(crate) last_wants: Wants,
     pub(crate) ple: PleState,
@@ -385,10 +386,8 @@ impl Drafter {
 
     /// Splits one persistent sum grid into `N` alternating handles.
     pub fn share_sums<const N: usize>(grid: Box<dyn Sum>) -> [Box<dyn Sum>; N] {
-        let shared = Rc::new(RefCell::new(grid));
-        std::array::from_fn(|_| Box::new(SharedSum(shared.clone(), false)) as Box<dyn Sum>)
+        SharedSum::share(grid)
     }
-
     /// Splits one persistent sum grid into two alternating handles.
     pub fn share_sum(grid: Box<dyn Sum>) -> [Box<dyn Sum>; 2] {
         Self::share_sums(grid)
@@ -653,57 +652,6 @@ impl Drafter {
         [n.next_power_of_two().min(max_rows), block][usize::from(n <= block)]
     }
 
-    /// Warms drafter plans across solo and batched row buckets.
-    pub fn warm(&mut self, max_prefill: usize) -> Result<(), Error> {
-        let _trim = tessera_run::TrimGuard;
-        let (wants, block, slots) = (self.draft_wants(), self.block, self.core.slots);
-        let max_rows = self.core.context.max(slots * block);
-        // Warm largest bucket first to allocate scratch once.
-        let buckets_desc = |hi: usize| -> Vec<usize> {
-            let cap = Self::tap_bucket(block, hi, max_rows);
-            let (mut rows, mut r) = (vec![block], block.saturating_add(1).next_power_of_two());
-            while r < cap {
-                rows.push(r);
-                r = r.saturating_mul(2);
-            }
-            if rows.last() != Some(&cap) {
-                rows.push(cap);
-            }
-            rows.reverse();
-            rows
-        };
-        let prefill_buckets = buckets_desc(max_prefill.clamp(block, max_rows));
-        let (graph, mut specs) = (&self.core.graph, Vec::new());
-        for j in 1..=slots {
-            let rows = if j == 1 {
-                prefill_buckets.clone()
-            } else {
-                buckets_desc(j * block)
-            };
-            for f in rows {
-                let end = [block * 2, f.saturating_add(block)][usize::from(j == 1)];
-                let c = context_bucket(end, self.core.context);
-                let (s, f, j) = (slots as u64, f as u64, j as u64);
-                let sz = vec![
-                    (Seqs, s),
-                    (Rows, f),
-                    (Context, c),
-                    (Segments, j),
-                    (Picks, j),
-                ];
-                specs.push(PlanSpec::new(graph, 0, wants, sz, &VARY));
-            }
-        }
-        for chunk in specs.chunks(8) {
-            for plan in tessera_run::wanting_batch(&mut self.core.plans, chunk, &self.core.device) {
-                self.core.runner.replan_shared(plan?)?;
-            }
-        }
-        self.warm_ctx_pre_buckets(&prefill_buckets)?;
-        self.warm_cached()?;
-        self.warm_overlap()
-    }
-
     /// Peak bytes this drafter needs across solo and batched launches.
     pub fn peak_bytes(&self, max_prefill: Option<usize>) -> u64 {
         let (w, b) = (self.draft_wants(), self.block);
@@ -765,7 +713,7 @@ impl Drafter {
         }
     }
 
-    fn slot_by_role(&self, outputs: &[Slot], role: Role) -> Option<Slot> {
+    pub(crate) fn slot_by_role(&self, outputs: &[Slot], role: Role) -> Option<Slot> {
         self.slot_in(self.last_entry, self.last_wants, outputs, |i, r| {
             r == role && !(self.last_entry == 0 && self.beam.is_beam_out(i))
         })

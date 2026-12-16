@@ -17,7 +17,7 @@ const THREADS: usize = 128;
 const BQ: usize = 16;
 const BK: usize = 64;
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "intel_attn";
     splits, knob 1..=64, unset;
     split_goal, knob 1..=256, dynamic;
@@ -347,6 +347,8 @@ fn propose_intel_attn(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         || a.tree
         || a.picked
         || a.sinks
+        || a.rel_bias
+        || a.slot_bias
         || a.mask != Mask::Causal
         || node.form.name() != "f32"
     {

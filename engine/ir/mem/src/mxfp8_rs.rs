@@ -165,5 +165,5 @@ row_form!(
     crate::mxfp8_tile::STEP
 );
 
-form!(Mxfp8Rs);
-form!(Mxfp8TileRs);
+form!("mxfp8_rs" => Mxfp8Rs);
+form!("mxfp8_tile_rs" => Mxfp8TileRs);

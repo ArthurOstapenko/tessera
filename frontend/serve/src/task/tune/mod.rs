@@ -7,13 +7,12 @@ mod tuner_test;
 use crate::task::Load;
 use crate::task::generate::seated;
 use crate::task::intake::{Feed, Wake, Waker};
-use crate::wire::{bad, refuse};
-use crate::{Slot, reply};
 use serde_json::Value;
 use std::sync::Arc;
 use tessera_engine::settings::FAST_MAX_ROWS;
 use tessera_engine::{Engine, Graph, Probe, Recipe};
-use tessera_tasks::api::{Generator, Model, Tokens, Tune};
+use tessera_routes::{Slot, bad, endpoint, refuse, reply};
+use tessera_tasks::api::{Generator, Model, Recall, Tokens, Tune};
 use tessera_tasks::{Generate, Job};
 pub(in crate::task) use tuner::{Asked, prepare, reopen};
 pub(crate) use tuner::{ReloadMode, Tuner};
@@ -27,10 +26,10 @@ fn measure(m: &Model, tune: &dyn Tune, body: &[u8]) -> Result<Value, String> {
     tune.measure(body, m.tokens.as_ref(), generator)
 }
 
-crate::endpoint!(prefix "/tune/" => |ctx| Some(route(ctx.slot, &ctx.request.method, &ctx.request.path, &ctx.request.body)));
+endpoint!(prefix "/tune/" => |ctx| Some(route(ctx.slot, &ctx.request.method, &ctx.request.path, &ctx.request.body)));
 
 /// Answers `path` with the model's tuner, or 404 without `--tune`.
-pub(crate) fn route(slot: &Slot, method: &str, path: &str, body: &[u8]) -> crate::http::Response {
+pub(crate) fn route(slot: &Slot, method: &str, path: &str, body: &[u8]) -> tessera_http::Response {
     reply(slot, |m| {
         let tune: &dyn Tune = m
             .tune
@@ -48,12 +47,22 @@ pub(crate) fn route(slot: &Slot, method: &str, path: &str, body: &[u8]) -> crate
     })
 }
 
+/// Refusal returned when reload is disabled.
+pub(super) const FIXED_REFUSAL: &str =
+    "a speculative server cannot reload: restart it with the recipe";
+
 /// A tuner on a model that cannot reload. Applies fail.
-struct Fixed(Arc<Tuner>);
+pub(super) struct Fixed(pub(super) Arc<Tuner>);
 
 impl Tune for Fixed {
     fn schema(&self) -> Value {
-        self.0.schema()
+        let mut out = self.0.schema();
+        out["can_reload"] = serde_json::json!(false);
+        out["draft_reload"] = serde_json::json!(false);
+        out["reload_refusal"] = serde_json::json!(FIXED_REFUSAL);
+        out["apply_force"] = serde_json::json!(false);
+        out["reload_mode"] = serde_json::json!("fixed");
+        out
     }
 
     fn recipe(&self) -> Value {
@@ -65,7 +74,7 @@ impl Tune for Fixed {
     }
 
     fn apply(&self, _ask: &[u8]) -> Result<Value, String> {
-        Err("a speculative server cannot reload: restart it with the recipe".into())
+        Err(FIXED_REFUSAL.into())
     }
 
     fn measure(
@@ -84,6 +93,7 @@ pub(crate) struct Served {
     wake: Wake,
     pub tune: Option<Arc<dyn Tune>>,
     tuner: Option<Arc<Tuner>>,
+    recall: Option<Arc<dyn Recall>>,
 }
 
 /// Drafter probe and initial recipe for `--tune`.
@@ -107,6 +117,7 @@ fn build_tuner(
     let waker = (Waker::Feed(wake.clone()), load.asks.clone());
     let mut tuner = Tuner::new(&load.info.name, engine, graph, chunk, recipe, waker)
         .ranked(!o.ranks.alone())
+        .world_size(o.ranks.count())
         .slots(slots);
     if let Some((probe, dr)) = draft {
         tuner = tuner.with_draft(probe, dr);
@@ -156,8 +167,15 @@ impl Served {
             wake,
             tune,
             tuner,
+            recall: None,
         };
         (served, live)
+    }
+
+    /// Attaches disk-backed recall to this speculative loop.
+    pub(in crate::task) fn with_recall(mut self, recall: Option<Arc<dyn Recall>>) -> Self {
+        self.recall = recall;
+        self
     }
 
     /// Underlying tuner handle, even when reload is disabled.
@@ -173,6 +191,7 @@ impl Served {
             false,
             Waker::Feed(self.wake),
             self.tune,
+            self.recall,
         )
     }
 }

@@ -6,11 +6,17 @@ use crate::spec_len::SpecStats;
 use crate::spec_len::{DFlashState, DFlashTiming, SkipEvent, SpecLen};
 use crate::suffix::{DFlashSuffix, MtpPolicy};
 use std::time::Instant;
-use tessera_engine_hooks::{Error, Event, GumbelKey, Hooks, TapsBuf};
+use tessera_engine_hooks::sample::Sampler;
+use tessera_engine_hooks::{
+    Error, Event, GumbelKey, Hooks, Pick, Request, TapsBuf, TokenLogprob, VerifyOut,
+};
 use tessera_lower::Slot;
 use tessera_run::Error as RunError;
 use tessera_speculate_draft::Drafter;
-use tessera_speculate_tree::{MarkovStep, TreeConfig, build_markov, build_markov_gumbel};
+use tessera_speculate_tree::{
+    LogitsDraft, MarkovStep, SpecTree, TreeConfig, build_logits_at, build_markov_at, verify_greedy,
+    verify_sampled,
+};
 
 macro_rules! spec_entry {
     (
@@ -76,6 +82,7 @@ macro_rules! spec_entry {
                     )?
                 )?
                 let mut $req = $crate::solo::SpecReq {
+                    guided: request.is_guided(),
                     request,
                     chunk: $this.prefill_chunk,
                     gumbel,
@@ -141,8 +148,8 @@ impl<'a> DFlashCtx<'a> {
         let tree = req.tree.filter(|c| {
             c.budget > 1
                 && t.has_tree_verify()
-                && dr.has_lattice()
-                && req.request.guide.is_none()
+                && (dr.has_lattice() || dr.has_logits())
+                && !req.guided
                 && req.request.min_tokens == 0
         });
         let draft_off = pol.draft_off;
@@ -153,7 +160,7 @@ impl<'a> DFlashCtx<'a> {
             overlap,
             draft_off,
             tree,
-            timing: DFlashTiming::new(t.rank(), req.request.guide.is_some(), policy),
+            timing: DFlashTiming::new(t.rank(), req.guided, policy),
             last_anchor: None,
         }
     }
@@ -397,7 +404,7 @@ impl SoloDraft for DFlashCtx<'_> {
         }
         let dr = &mut *self.dr;
         let [block, tap_w, max_ctx, d_ctx, drop, max_rows] = self.dims;
-        let (d_start, w) = (start - drop, dr.draft_wants_beam(gkey.is_none()));
+        let (d_start, w) = (start - drop, dr.draft_wants_tree());
         let fits = !self.draft_off && start + block <= max_ctx && d_start + block <= d_ctx;
         let room = rem.saturating_sub(1).min(max_ctx.saturating_sub(start + 1));
         let slim = room
@@ -411,7 +418,7 @@ impl SoloDraft for DFlashCtx<'_> {
             self.last_anchor = None;
             return Ok(DraftProposal::Linear(v));
         }
-        let budget = tcfg.budget.min(max_ctx.saturating_sub(start));
+        let budget = tcfg.budget.min(max_ctx.saturating_sub(start)).min(max_rows);
         let Some(avail) =
             self.prepare_step(t, st, (fits, rem, room), (gkey.is_none(), budget >= 2))?
         else {
@@ -424,37 +431,59 @@ impl SoloDraft for DFlashCtx<'_> {
         } else {
             Self::flush_once(t, dr, &mut st.state, tap_w, (anchor, d_start), w)?
         };
-        let Some((k, cands, scores)) = dr.read_draft_lattice(&out)? else {
-            dr.ttt.clear_cached([0]);
-            self.last_anchor = None;
-            return Ok(DraftProposal::None);
-        };
         let depth_n = avail.min(dr.draft_k()).min(tcfg.max_depth);
-        self.note_draft(t, st, t0, flushed);
-        let steps: Vec<MarkovStep> = (0..depth_n)
-            .map(|d| {
-                let c_row = &cands[d * k..(d + 1) * k];
-                let candidates = c_row.iter().map(|&id| (id, 0.0)).collect();
-                let transitions = (0..k)
-                    .map(|p| scores[(d * k + p) * k..(d * k + p + 1) * k].to_vec())
-                    .collect();
-                MarkovStep {
-                    candidates,
-                    is_logits: true,
-                    conf: None,
-                    transitions: Some(transitions),
-                    backbone: None,
-                }
-            })
-            .collect();
         let cfg = TreeConfig {
             budget,
             max_depth: depth_n,
             ..tcfg
         };
-        let tree = match gkey {
-            Some(gk) => build_markov_gumbel(anchor, &steps, gk, &cfg),
-            None => build_markov(anchor, &steps, &cfg),
+        let tree = if dr.has_lattice() {
+            let Some((k, cands, scores)) = dr.read_draft_lattice(&out)? else {
+                dr.ttt.clear_cached([0]);
+                self.last_anchor = None;
+                return Ok(DraftProposal::None);
+            };
+            self.note_draft(t, st, t0, flushed);
+            let steps: Vec<MarkovStep> = (0..depth_n)
+                .map(|d| {
+                    let c_row = &cands[d * k..(d + 1) * k];
+                    let candidates = c_row.iter().map(|&id| (id, 0.0)).collect();
+                    let transitions = (0..k)
+                        .map(|p| scores[(d * k + p) * k..(d * k + p + 1) * k].to_vec())
+                        .collect();
+                    MarkovStep {
+                        candidates,
+                        is_logits: true,
+                        conf: None,
+                        transitions: Some(transitions),
+                        backbone: None,
+                    }
+                })
+                .collect();
+            let draft_ms = st.state.spec.draft_ms(depth_n);
+            let cost = |m| st.state.spec.verify_ms(m) + draft_ms;
+            let cost_fn: Option<&dyn Fn(usize) -> f64> = cfg.cost_prune.then_some(&cost);
+            build_markov_at(anchor, &steps, gkey, &cfg, cost_fn)
+        } else {
+            let Some((vocab, logits, conf, backbone)) = dr.read_draft_logits(&out)? else {
+                dr.ttt.clear_cached([0]);
+                self.last_anchor = None;
+                return Ok(DraftProposal::None);
+            };
+            let backbone_only = dr.has_markov();
+            self.note_draft(t, st, t0, flushed);
+            let draft = LogitsDraft {
+                logits: &logits,
+                vocab,
+                conf: conf.as_deref(),
+                backbone: backbone.as_deref(),
+                d2t: self.dr.d2t_table(),
+                backbone_only,
+            };
+            let draft_ms = st.state.spec.draft_ms(depth_n);
+            let cost = |m| st.state.spec.verify_ms(m) + draft_ms;
+            let cost_fn: Option<&dyn Fn(usize) -> f64> = cfg.cost_prune.then_some(&cost);
+            build_logits_at(anchor, &draft, gkey, &cfg, cost_fn)
         };
         st.state.last_lp = None;
         st.suffix.reset_round();
@@ -524,9 +553,7 @@ pub(crate) fn run_dflash_req(
     (mut pol, overlap): (MtpPolicy, bool),
     emit: &mut dyn FnMut(Event) -> bool,
 ) -> Result<SpecStats, Error> {
-    pol.suffix = pol
-        .suffix
-        .when(req.request.guide.is_none() && req.request.min_tokens == 0);
+    pol.suffix = pol.suffix.when(!req.guided && req.request.min_tokens == 0);
     drop_all_stages(drafter);
     let _ = drafter.drain_overlap();
     drafter.ttt.reset_slot(0);
@@ -571,4 +598,86 @@ pub(crate) fn ttt_observe_solo(
         }
     }
     Ok(())
+}
+
+/// Output of one tree-mask verification and KV compaction round.
+pub(crate) struct TreeRound {
+    pub(crate) posterior: Vec<u32>,
+    pub(crate) spec_n: usize,
+    pub(crate) spec_acc: usize,
+    pub(crate) bonus: u32,
+    pub(crate) step_lps: Vec<Option<TokenLogprob>>,
+    pub(crate) taps: Option<TapsBuf>,
+    pub(crate) verify_ms: f64,
+}
+
+/// Runs tree-mask verification, exact selection, and snapshot KV compaction.
+pub(crate) fn verify_tree_round(
+    target: &mut dyn Hooks,
+    tree: &SpecTree,
+    start: usize,
+    sampling: bool,
+    request: &Request,
+    sampler: &mut Sampler,
+    need_taps: bool,
+) -> Result<TreeRound, Error> {
+    let n = tree.len();
+    let mut rows = Vec::with_capacity(n);
+    span(&mut rows, 0, start, tree.tokens().iter().copied());
+    let rope: Vec<u32> = tree
+        .depths()
+        .iter()
+        .map(|&d| (start + usize::from(d)) as u32)
+        .collect();
+    let picks = vec![if sampling { Pick::Host } else { Pick::Top }; n];
+    let t0 = Instant::now();
+    let (vout, raw_taps) =
+        target.step_tree_verify(&rows, &rope, &tree.meta_u32(start as u32), &picks)?;
+    let (tv, step_lps) = if sampling {
+        let VerifyOut::Logits(mut logits, vocab) = vout else {
+            return Err(Error::Scores);
+        };
+        let sv = verify_sampled(tree, &mut logits, vocab, sampler, &[], 0, request.logprobs)
+            .map_err(|_| Error::Rows)?;
+        (sv.verify, sv.logprobs)
+    } else {
+        let VerifyOut::Ids(ids) = vout else {
+            return Err(Error::Scores);
+        };
+        (
+            verify_greedy(tree, &ids, 0).map_err(|_| Error::Rows)?,
+            Vec::new(),
+        )
+    };
+    let moves = tree
+        .compact_moves(&tv.accepted_indices, start)
+        .map_err(|_| Error::Rows)?;
+    // Gather accepted taps before commit or compact_kv replans device slots.
+    let taps = if need_taps {
+        let tap_w = target.tap_width().ok_or(Error::Taps)?;
+        Some(raw_taps.select_rows(target.runner(), &tv.accepted_indices, tap_w)?)
+    } else {
+        None
+    };
+    let mut keep = vec![false; n];
+    for &idx in &tv.accepted_indices {
+        keep[idx] = true;
+    }
+    target.commit_rows(&keep)?;
+    if !moves.is_empty() {
+        let src: Vec<u32> = moves.iter().map(|&(s, _)| s as u32).collect();
+        let dst: Vec<u32> = moves.iter().map(|&(_, d)| d as u32).collect();
+        target.compact_kv(&vec![0u32; moves.len()], &src, &dst)?;
+    }
+    let (spec_n, spec_acc, bonus) = (tree.max_depth(), tv.accepted_tokens.len(), tv.bonus);
+    let posterior = tv.accepted_tokens.into_iter().chain([bonus]).collect();
+    Ok(TreeRound {
+        posterior,
+        spec_n,
+        spec_acc,
+        bonus,
+        step_lps,
+        taps,
+        verify_ms: t0.elapsed().as_secs_f64() * 1e3,
+    })
 }

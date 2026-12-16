@@ -6,6 +6,10 @@ use tessera_graph::Role;
 use tessera_lower::Slot;
 use tessera_run::{Profile, Run};
 
+pub mod bounded_compact;
+mod bounded_io;
+pub mod bounded_kv;
+mod bounded_pool;
 pub mod coalesce;
 pub mod guide;
 #[cfg(test)]
@@ -15,10 +19,12 @@ pub mod kept;
 #[cfg(test)]
 mod kept_test;
 pub mod lanes;
+mod live;
 mod place;
 pub mod ple;
 #[cfg(test)]
 mod ple_test;
+pub mod recipe_key;
 pub mod sample;
 #[cfg(test)]
 mod sample_test;
@@ -30,6 +36,16 @@ mod taps;
 mod taps_test;
 pub mod visual;
 
+#[cfg(test)]
+mod bounded_compact_test;
+#[cfg(test)]
+mod bounded_io_test;
+#[cfg(test)]
+mod bounded_kv_test;
+
+pub use bounded_compact::{BoundedState, BoundedStats, add_frame_dim};
+pub use bounded_io::{chunk_picks, global_kept_bytes};
+pub use bounded_kv::{BoundedKvConfig, BoundedKvMode, BoundedKvPlan, apply_bounded_kv};
 pub use coalesce::{
     CoalesceCfg, CoalesceCuts, CoalesceLeader, coalesce_len, pick_waiting, take_cut, trim_slot_rows,
 };
@@ -37,10 +53,14 @@ pub use guide::{Allowed, Edit, Guide, Rules};
 pub use gumbel::GumbelKey;
 pub use kept::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, ExactAdopt, Kept, SnapTrack};
 pub use lanes::Lanes;
+pub use live::{Live, LiveMark};
 pub use place::{Place, open_rank, resolve_activations, resolve_engine, stored_device};
 pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable, TrellisScales};
 pub use sample::{PhaseState, Sampler, ThinkLimit, ThinkPhase, Thought, TokenSeq};
-pub use slot_snaps::{SlotSnaps, release_snaps, snap_need};
+pub use slot_snaps::{
+    SlotSnaps, StateOp, check_launch_head, decode_head, decode_launch, decode_state_frame,
+    encode_head, encode_launch, encode_state_frame, release_snaps, snap_need, state_ops_fit,
+};
 pub use taps::{Pick, TapsBuf, TapsIn, VerifyOut, VerifyRows, read_dev_cols, split_taps};
 pub use visual::match_key;
 
@@ -133,6 +153,9 @@ pub struct Request {
     /// Top alternative logprobs per generated token. `None` disables logprobs.
     #[serde(default)]
     pub logprobs: Option<usize>,
+    /// Top alternative logprobs per prompt token. `None` disables prompt logprobs.
+    #[serde(default)]
+    pub prompt_logprobs: Option<usize>,
     /// Pre-encoded visual embeddings and M-RoPE spans.
     #[serde(skip)]
     pub visual: Option<VisualPrompt>,
@@ -197,7 +220,7 @@ pub fn queue_request(
         sink(Event::Done(Reason::Context));
         return;
     }
-    if request.max_tokens == 0 {
+    if request.max_tokens == 0 && request.prompt_logprobs.is_none() {
         sink(Event::Done(Reason::Length));
         return;
     }
@@ -237,7 +260,15 @@ fn decode_seq(s: &[u32]) -> Option<(TokenSeq, &[u32])> {
 impl Request {
     /// True when fast argmax without logits satisfies the request.
     pub fn fast_greedy(&self) -> bool {
-        self.sampling.greedy() && self.logprobs.is_none() && self.think.is_none()
+        self.sampling.greedy()
+            && self.logprobs.is_none()
+            && self.prompt_logprobs.is_none()
+            && self.think.is_none()
+    }
+
+    /// True when the request carries a guide or stop hold.
+    pub fn is_guided(&self) -> bool {
+        self.guide.is_some() || (self.min_tokens > 0 && !self.stop.is_empty())
     }
 
     /// Writes the fields follower ranks decode with.
@@ -255,6 +286,7 @@ impl Request {
             think_phase.push(u32::from(p.inside));
         }
         w.u32(self.max_tokens as u32)
+            .u32(self.min_tokens as u32)
             .u32s(&self.tokens)
             .u32s(&self.stop)
             .u32s(&think)
@@ -262,12 +294,17 @@ impl Request {
         // Logprobs choose the verify path, so followers need them.
         let logprobs = self.logprobs.map_or_else(Vec::new, |n| vec![n as u32]);
         w.u32s(&logprobs);
+        let prompt_lp = self
+            .prompt_logprobs
+            .map_or_else(Vec::new, |n| vec![n as u32]);
+        w.u32s(&prompt_lp);
         self.sampling.encode(w);
     }
 
     /// A request that `encode` wrote.
     pub fn decode(r: &mut Reader) -> Option<Self> {
-        let (max_tokens, tokens, stop) = (r.u32()? as usize, r.u32s()?, r.u32s()?);
+        let (max_tokens, min_tokens) = (r.u32()? as usize, r.u32()? as usize);
+        let (tokens, stop) = (r.u32s()?, r.u32s()?);
         let raw_think = r.u32s()?;
         let think = if raw_think.is_empty() {
             None
@@ -304,13 +341,20 @@ impl Request {
             [n] => Some(n as usize),
             _ => return None,
         };
+        let prompt_logprobs = match r.u32s()?[..] {
+            [] => None,
+            [n] => Some(n as usize),
+            _ => return None,
+        };
         Some(Self {
             max_tokens,
+            min_tokens,
             tokens,
             stop,
             think,
             think_phase,
             logprobs,
+            prompt_logprobs,
             sampling: sample::Sampling::decode(r)?,
             ..Self::default()
         })
@@ -350,6 +394,8 @@ pub enum Event {
     Kept(usize),
     /// Log-probabilities for the next taken token.
     Logprob(TokenLogprob),
+    /// Prompt token log-probabilities in order from position 1.
+    PromptLogprobs(Vec<TokenLogprob>),
     /// Draft and accepted counts for one verify step.
     Spec {
         drafted: usize,
@@ -407,6 +453,8 @@ pub enum Error {
     VariantWeights(usize),
     #[error("a rank message does not decode")]
     Wire,
+    #[error("live sequence: {0}")]
+    Live(&'static str),
 }
 
 /// A token at a position, in a slot's sequence.
@@ -707,6 +755,10 @@ pub trait Hooks {
         let pick = if sampling { Pick::Host } else { Pick::Top };
         self.step_verify_rows(rows, &vec![pick; rows.len()])
     }
+    /// Vocabulary size for full-logits launches, if known.
+    fn vocab(&self) -> Option<usize> {
+        None
+    }
     /// Whether this target exposes tree verification and KV compaction.
     fn has_tree_verify(&self) -> bool {
         false
@@ -790,14 +842,6 @@ pub trait Hooks {
     ) -> Result<(Vec<u32>, Option<TapsBuf>), Error> {
         self.launch_local(r, p, h, f.0, f.1)
     }
-    /// The pick after the last row, and its taps.
-    fn pick_last(
-        &mut self,
-        rows: &[Row],
-        rules: &Rules,
-        taps: bool,
-    ) -> Result<(u32, Option<TapsBuf>), Error>;
-
     /// Whether the device head can apply `rules`.
     fn on_device(&self, rules: &Rules) -> bool {
         match rules.1.is_empty() {

@@ -41,7 +41,7 @@ tessera_device::device_module!(
 );
 
 // FP8 attention is opt-in. BF16 packed attention stays the default.
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "flash_packed_d256_fp8" as Fp8Tune;
     enable = 0, knob 0..=1;
 }

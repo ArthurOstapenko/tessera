@@ -5,7 +5,8 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use tessera_bundle_core::arch::{Arch, Ask, Built, Spot, parse_keys};
 use tessera_bundle_core::names::{Rule, has_rotated_experts};
-use tessera_bundle_core::parts::{Cut, Part, from_streamed};
+use tessera_bundle_core::parts::{Cut, Part, from_opened};
+use tessera_bundle_core::rope;
 use tessera_bundle_core::{
     DecoderVision, Loaded, LoadedVision, Overrides, Stream, Weights, numbered, pins, pull_raw,
 };
@@ -13,7 +14,10 @@ use tessera_checkpoint::{Offer, Slice};
 use tessera_engine::form::BF16_FORM;
 use tessera_engine::glm53_vision::{Config as VisionConfig, vision_program};
 use tessera_engine::hf::ROPE_THETA;
-use tessera_engine::mla::{Config, Index, Moe, RotatedMoe, program, stepper, stepper_host_embed};
+use tessera_engine::mla::{
+    Config, Index, Moe, RopeScale, RotatedMoe, program, stepper, stepper_host_embed,
+};
+use tessera_engine::rope_scale::{Base, Params, scale, yarn_mscale};
 use tessera_engine::{Graph, Linear, Pins, PleConfig, Site, Stack, Steps, Weight};
 
 const GLM53_HIDDEN: u64 = 6144;
@@ -56,7 +60,7 @@ fn probe(json: &str) -> bool {
     {
         return false;
     }
-    config(json, 1, 1).is_ok()
+    serde_json::from_str::<Hf>(json).is_ok_and(|h| h.theta().is_some())
 }
 
 fn step(_: &Arch, ask: &Ask) -> Result<Built, Box<dyn Error + Send + Sync>> {
@@ -82,16 +86,28 @@ fn part(_: &Arch, cut: &Cut) -> Result<Part, Box<dyn Error + Send + Sync>> {
         cfg.multimodal = true;
     }
     let layers = cfg.stack.layers;
-    from_streamed(
+    let tables = cfg.clone();
+    let open = move |dir: &Path, manifest: Option<&str>| {
+        let offer = tessera_bundle_core::offer(dir, manifest)?;
+        Ok(with_tables(offer, &tables))
+    };
+    from_opened(
         cut,
         cfg,
         layers,
         rules,
         [stepper::<Moe>, stepper::<RotatedMoe>],
+        open,
     )
 }
 
 const MLA_EMBED_STEM: &str = "model.embed_tokens";
+
+/// `offer`, with host rotary tables when `cfg` scales its rotation.
+pub fn with_tables(offer: Box<dyn Offer>, cfg: &Config) -> Box<dyn Offer> {
+    let scaled = cfg.rope_scale.as_ref().map(|r| &r.scaled);
+    rope::with_tables(offer, scaled, cfg.stack.max_context)
+}
 
 pub fn host_embed(
     dir: &Path,
@@ -154,7 +170,9 @@ struct Hf {
     routed_scaling_factor: f32,
     /// DeepSeek sets it here, GLM under `rope_parameters`.
     rope_theta: Option<f32>,
-    rope_parameters: Option<Rope>,
+    rope_parameters: Option<Params>,
+    rope_scaling: Option<Params>,
+    max_position_embeddings: Option<u64>,
     rms_norm_eps: f32,
     /// DeepSeek-V3.2 and GLM keys. GLM indexes every `freq`-th layer.
     index_n_heads: Option<u64>,
@@ -164,9 +182,39 @@ struct Hf {
     indexer_rope_interleave: Option<bool>,
 }
 
-#[derive(Deserialize)]
-struct Rope {
-    rope_theta: f32,
+impl Hf {
+    fn theta(&self) -> Option<f32> {
+        let nested = self.rope_parameters.as_ref().and_then(|r| r.rope_theta);
+        self.rope_theta.or(nested)
+    }
+
+    /// The scaled rotation, if any. Unknown kinds fail.
+    fn rope_scale(&self, theta: f32) -> Result<Option<RopeScale>, serde_json::Error> {
+        let err = |e: String| serde::de::Error::custom(format_args!("config.json: {e}"));
+        let p = match (&self.rope_scaling, &self.rope_parameters) {
+            (Some(p), _) => p,
+            (None, Some(p)) if p.rope_type.is_some() || p.kind.is_some() => p,
+            _ => return Ok(None),
+        };
+        if p.name().map_err(err)? == "default" {
+            return Ok(None);
+        }
+        if self.index_n_heads.is_some() {
+            return Err(err("the indexer does not apply rope scaling".into()));
+        }
+        let base = Base {
+            theta: f64::from(theta),
+            dim: self.qk_rope_head_dim,
+            max_positions: self.max_position_embeddings,
+        };
+        let scaled = scale(p, &base).map_err(err)?;
+        // DeepSeek also puts YaRN on the softmax scale.
+        let score = match p.mscale_all_dim {
+            Some(m) if m != 0.0 => yarn_mscale(p.factor().map_err(err)?, m).powi(2) as f32,
+            _ => 1.0,
+        };
+        Ok(Some(RopeScale { scaled, score }))
+    }
 }
 
 /// The model `json` describes: `seqs` sequences of `context` rows.
@@ -190,14 +238,16 @@ pub fn config(json: &str, seqs: u64, context: u64) -> Result<Config, serde_json:
         }),
         _ => None,
     };
-    let theta = h.rope_theta.or(h.rope_parameters.map(|r| r.rope_theta));
-    let theta = theta.ok_or_else(|| serde::de::Error::missing_field(ROPE_THETA.name))?;
+    let theta = h
+        .theta()
+        .ok_or_else(|| serde::de::Error::missing_field(ROPE_THETA.name))?;
     Ok(Config {
         stack: Stack::sized(sizes, seqs, context),
         dense_layers: h.first_k_dense_replace,
         nope: h.qk_nope_head_dim,
         rope: h.qk_rope_head_dim,
         rope_theta: theta,
+        rope_scale: h.rope_scale(theta)?,
         q_latent: h.q_lora_rank,
         latent: h.kv_lora_rank,
         dense_ffn: h.intermediate_size,
@@ -298,6 +348,7 @@ pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
     rules.push(("embed".into(), MLA_EMBED_STEM.into()));
     rules.push(("norm".into(), "model.norm".into()));
     rules.push(("head".into(), "lm_head".into()));
+    rules.extend(rope::rules(c.rope_scale.is_some()));
     let mut indexers = 0;
     for l in 0..c.stack.layers {
         let idx = c.indexes(l).then(|| {
@@ -526,6 +577,7 @@ pub(super) fn glm53_vision_desc(
         max_pixels: (GLM53_MAX_MERGED as usize) * 2 * 28 * 28,
         image_token,
         max_merged: GLM53_MAX_MERGED as usize,
+        max_hw: None,
     }))
 }
 
@@ -632,6 +684,7 @@ fn open(
         }
         _ => tessera_checkpoint::open_with_vocab(dir, manifest, target_vocab)?,
     };
+    let offer = with_tables(offer, &config);
     let rotated = has_rotated_experts(&offer.slices());
     let mut rules = rules(&config, rotated);
     if let Some((user, steps, taps)) = step {

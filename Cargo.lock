@@ -2162,9 +2162,9 @@ dependencies = [
  "tessera-graph",
  "tessera-host",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-kernels",
  "tessera-lower",
- "tessera-registry",
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
@@ -2197,12 +2197,12 @@ dependencies = [
 name = "tessera-bundle-core"
 version = "0.1.0"
 dependencies = [
- "scattered-collect",
  "serde",
  "serde_json",
  "tessera-chat",
  "tessera-checkpoint",
  "tessera-engine",
+ "tessera-frontend-registry",
  "tessera-overlay",
  "tessera-testkit",
  "tessera-tokenize",
@@ -2280,12 +2280,12 @@ dependencies = [
  "jiff",
  "minijinja",
  "minijinja-contrib",
- "scattered-collect",
  "serde",
  "serde_json",
  "sha2",
  "tessera-chat-formats",
  "tessera-chat-kimi",
+ "tessera-frontend-registry",
  "tessera-testkit",
 ]
 
@@ -2309,11 +2309,11 @@ dependencies = [
 name = "tessera-checkpoint"
 version = "0.1.0"
 dependencies = [
- "scattered-collect",
  "serde",
  "serde_json",
  "sha2",
  "tessera-engine",
+ "tessera-frontend-registry",
  "tessera-frontend-settings",
  "tessera-http",
  "tessera-pagecache",
@@ -2334,9 +2334,9 @@ name = "tessera-codec"
 version = "0.1.0"
 dependencies = [
  "image",
- "scattered-collect",
  "serde",
  "tessera-mem",
+ "tessera-registry",
 ]
 
 [[package]]
@@ -2403,11 +2403,11 @@ dependencies = [
 name = "tessera-codegen"
 version = "0.1.0"
 dependencies = [
- "scattered-collect",
  "tessera-engine-settings",
  "tessera-graph",
  "tessera-kernel-macro",
  "tessera-mem",
+ "tessera-registry",
  "tessera-work",
 ]
 
@@ -2416,14 +2416,15 @@ name = "tessera-command"
 version = "0.1.0"
 dependencies = [
  "include_dir",
- "scattered-collect",
  "serde_json",
  "tessera-bundle",
  "tessera-chat",
  "tessera-engine",
+ "tessera-frontend-registry",
  "tessera-frontend-settings",
  "tessera-http",
  "tessera-recipe",
+ "tessera-routes",
  "tessera-script",
  "tessera-serve",
  "tessera-tasks",
@@ -2436,7 +2437,6 @@ dependencies = [
 name = "tessera-composites"
 version = "0.1.0"
 dependencies = [
- "scattered-collect",
  "tessera-graph",
  "tessera-lower",
  "tessera-trace",
@@ -2465,8 +2465,8 @@ dependencies = [
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-lower",
- "tessera-registry",
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
@@ -2479,16 +2479,19 @@ name = "tessera-cuda-delta"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
+ "tessera-cuda-attention",
  "tessera-device",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-kernels",
  "tessera-lower",
- "tessera-registry",
  "tessera-rule-cases",
  "tessera-run",
+ "tessera-run-device",
  "tessera-testkit",
+ "tessera-trace",
 ]
 
 [[package]]
@@ -2500,9 +2503,9 @@ dependencies = [
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-linear",
  "tessera-lower",
- "tessera-registry",
  "tessera-rules",
  "tessera-run",
  "tessera-run-device",
@@ -2519,9 +2522,9 @@ dependencies = [
  "tessera-device",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-kv",
  "tessera-lower",
- "tessera-registry",
  "tessera-rule-cases",
  "tessera-run",
  "tessera-testkit",
@@ -2539,10 +2542,10 @@ dependencies = [
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-linear",
  "tessera-lower",
  "tessera-mem",
- "tessera-registry",
  "tessera-rules",
  "tessera-run",
  "tessera-run-device",
@@ -2575,13 +2578,14 @@ dependencies = [
  "tessera-attention",
  "tessera-composites",
  "tessera-device",
+ "tessera-fused",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-kernels",
  "tessera-linear",
  "tessera-lower",
- "tessera-registry",
  "tessera-rocm-kernels",
  "tessera-rule-cases",
  "tessera-run",
@@ -2601,11 +2605,11 @@ dependencies = [
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-kernels",
  "tessera-linear",
  "tessera-lower",
  "tessera-mem",
- "tessera-registry",
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
@@ -2623,11 +2627,11 @@ dependencies = [
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-kernels",
  "tessera-linear",
  "tessera-lower",
  "tessera-mem",
- "tessera-registry",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
@@ -2658,15 +2662,16 @@ dependencies = [
  "tessera-cuda-linear",
  "tessera-cuda-rocm-trellis",
  "tessera-cuda-trellis-a8",
+ "tessera-cuda-trellis-moe",
  "tessera-device",
  "tessera-device-linear",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-kernels",
  "tessera-linear",
  "tessera-lower",
  "tessera-mem",
- "tessera-registry",
  "tessera-rule-cases",
  "tessera-rules",
  "tessera-run",
@@ -2686,9 +2691,9 @@ dependencies = [
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-kernels",
  "tessera-lower",
- "tessera-registry",
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
@@ -2705,8 +2710,8 @@ dependencies = [
  "tessera-device",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-lower",
- "tessera-registry",
  "tessera-rule-cases",
  "tessera-run",
  "tessera-testkit",
@@ -2717,16 +2722,17 @@ name = "tessera-cuda-rocm-trellis"
 version = "0.1.0"
 dependencies = [
  "tessera-cuda-trellis-a8",
+ "tessera-cuda-trellis-moe",
  "tessera-device",
  "tessera-device-linear",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-kernels",
  "tessera-linear",
  "tessera-lower",
  "tessera-mem",
- "tessera-registry",
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
@@ -2742,8 +2748,8 @@ dependencies = [
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-lower",
- "tessera-registry",
  "tessera-rules",
  "tessera-run",
  "tessera-run-device",
@@ -2760,11 +2766,30 @@ dependencies = [
  "tessera-device-linear",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-kernels",
  "tessera-linear",
  "tessera-lower",
  "tessera-mem",
- "tessera-registry",
+ "tessera-rule-cases",
+ "tessera-run",
+ "tessera-testkit",
+]
+
+[[package]]
+name = "tessera-cuda-trellis-moe"
+version = "0.1.0"
+dependencies = [
+ "tessera-cuda-rocm-trellis",
+ "tessera-device",
+ "tessera-device-linear",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-kernel-registry",
+ "tessera-kernels",
+ "tessera-linear",
+ "tessera-lower",
  "tessera-rule-cases",
  "tessera-run",
  "tessera-testkit",
@@ -2792,9 +2817,9 @@ dependencies = [
  "tessera-device",
  "tessera-engine-comm",
  "tessera-gpukit",
+ "tessera-kernel-registry",
  "tessera-lower",
  "tessera-mem",
- "tessera-registry",
  "tessera-run",
  "tessera-run-device",
 ]
@@ -2808,11 +2833,11 @@ dependencies = [
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-kernels",
  "tessera-linear",
  "tessera-lower",
  "tessera-mem",
- "tessera-registry",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
@@ -2838,11 +2863,13 @@ dependencies = [
  "tessera-device",
  "tessera-device-grid",
  "tessera-engine-comm",
+ "tessera-engine-forward",
  "tessera-engine-hooks",
  "tessera-engine-settings",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-kv",
  "tessera-lower",
  "tessera-mem",
@@ -2868,6 +2895,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-engine-forward"
+version = "0.1.0"
+dependencies = [
+ "tessera-engine-hooks",
+ "tessera-engine-settings",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-lower",
+ "tessera-models",
+ "tessera-rules",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
 name = "tessera-engine-hooks"
 version = "0.1.0"
 dependencies = [
@@ -2876,14 +2920,16 @@ dependencies = [
  "tessera-engine-comm",
  "tessera-engine-settings",
  "tessera-graph",
+ "tessera-host",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-kv",
  "tessera-lower",
  "tessera-mem",
  "tessera-models",
- "tessera-registry",
  "tessera-run",
  "tessera-testkit",
+ "tessera-trace",
  "thiserror",
 ]
 
@@ -2905,7 +2951,9 @@ dependencies = [
  "tessera-bundle",
  "tessera-checkpoint",
  "tessera-engine",
+ "tessera-frontend-registry",
  "tessera-frontend-settings",
+ "tessera-recipe",
  "tessera-tasks",
  "tessera-tokenize",
 ]
@@ -2930,6 +2978,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-frontend-registry"
+version = "0.1.0"
+dependencies = [
+ "tessera-engine",
+]
+
+[[package]]
 name = "tessera-frontend-settings"
 version = "0.1.0"
 dependencies = [
@@ -2947,9 +3002,9 @@ dependencies = [
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-kernels",
  "tessera-lower",
- "tessera-registry",
  "tessera-rule-cases",
  "tessera-rules",
  "tessera-run",
@@ -2985,6 +3040,7 @@ dependencies = [
  "tessera-engine-settings",
  "tessera-mem",
  "tessera-platform",
+ "tessera-registry",
  "tessera-testkit",
  "thiserror",
 ]
@@ -3121,10 +3177,10 @@ dependencies = [
  "tessera-graph",
  "tessera-intel-linear",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-kernels",
  "tessera-linear",
  "tessera-lower",
- "tessera-registry",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
@@ -3144,6 +3200,7 @@ dependencies = [
  "tessera-linear",
  "tessera-lower",
  "tessera-mem",
+ "tessera-rules",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
@@ -3182,6 +3239,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-kernel-registry"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tessera-codegen",
+ "tessera-engine-settings",
+ "tessera-graph",
+ "tessera-platform",
+ "tessera-registry",
+ "tessera-steps",
+]
+
+[[package]]
 name = "tessera-kernels"
 version = "0.1.0"
 dependencies = [
@@ -3216,10 +3287,10 @@ dependencies = [
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-kernels",
  "tessera-lower",
  "tessera-mem",
- "tessera-registry",
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
@@ -3234,6 +3305,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tessera-http",
+ "tessera-ws",
  "ureq",
 ]
 
@@ -3242,13 +3314,13 @@ name = "tessera-lower"
 version = "0.1.0"
 dependencies = [
  "derive_more",
- "scattered-collect",
  "serde",
  "serde_json",
  "tessera-codegen",
  "tessera-engine-settings",
  "tessera-graph",
  "tessera-kernel-macro",
+ "tessera-kernel-registry",
  "tessera-mem",
  "tessera-platform",
  "tessera-registry",
@@ -3263,9 +3335,9 @@ dependencies = [
 name = "tessera-mem"
 version = "0.1.0"
 dependencies = [
- "scattered-collect",
  "sha2",
  "tessera-graph",
+ "tessera-registry",
  "thiserror",
 ]
 
@@ -3277,9 +3349,9 @@ dependencies = [
  "tessera-codegen",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-kernels",
  "tessera-lower",
- "tessera-registry",
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
@@ -3294,10 +3366,10 @@ dependencies = [
  "tessera-composites",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-kernels",
  "tessera-linear",
  "tessera-lower",
- "tessera-registry",
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
@@ -3313,16 +3385,33 @@ dependencies = [
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-kernels",
  "tessera-linear",
  "tessera-lower",
  "tessera-mem",
- "tessera-registry",
+ "tessera-metal-trellis-a8",
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
+]
+
+[[package]]
+name = "tessera-metal-trellis-a8"
+version = "0.1.0"
+dependencies = [
+ "tessera-graph",
+ "tessera-kernels",
+ "tessera-linear",
+ "tessera-lower",
+ "tessera-mem",
+ "tessera-metal-linear",
+ "tessera-rule-cases",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
 ]
 
 [[package]]
@@ -3341,10 +3430,10 @@ dependencies = [
 name = "tessera-models-core"
 version = "0.1.0"
 dependencies = [
- "scattered-collect",
  "serde",
  "serde_json",
  "tessera-graph",
+ "tessera-registry",
  "tessera-trace",
 ]
 
@@ -3364,6 +3453,7 @@ dependencies = [
  "tessera-models-core",
  "tessera-models-encoders",
  "tessera-models-moe",
+ "tessera-registry",
  "tessera-rules",
  "tessera-run",
  "tessera-run-device",
@@ -3377,6 +3467,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tessera-graph",
  "tessera-interp",
  "tessera-lower",
  "tessera-models-core",
@@ -3433,6 +3524,7 @@ dependencies = [
  "tessera-bundle",
  "tessera-checkpoint",
  "tessera-engine",
+ "tessera-frontend-registry",
  "tessera-frontend-settings",
  "tessera-testkit",
  "tessera-tokenize",
@@ -3449,7 +3541,6 @@ dependencies = [
 name = "tessera-parity"
 version = "0.1.0"
 dependencies = [
- "scattered-collect",
  "serde_json",
  "tessera-bundle",
  "tessera-chat",
@@ -3549,6 +3640,7 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "tessera-bundle",
+ "tessera-chat",
  "tessera-engine",
  "tessera-frontend-settings",
  "tessera-http",
@@ -3572,6 +3664,7 @@ dependencies = [
  "tessera-testkit",
  "thiserror",
  "toml",
+ "toml_edit",
  "ureq",
  "windows-sys 0.61.2",
 ]
@@ -3593,13 +3686,7 @@ name = "tessera-registry"
 version = "0.1.0"
 dependencies = [
  "scattered-collect",
- "serde",
- "serde_json",
- "tessera-codegen",
- "tessera-engine-settings",
- "tessera-graph",
- "tessera-platform",
- "tessera-steps",
+ "thiserror",
 ]
 
 [[package]]
@@ -3619,9 +3706,9 @@ dependencies = [
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-kernels",
  "tessera-lower",
- "tessera-registry",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
@@ -3640,6 +3727,7 @@ dependencies = [
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-kernels",
  "tessera-linear",
  "tessera-lower",
@@ -3650,6 +3738,23 @@ dependencies = [
  "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
+]
+
+[[package]]
+name = "tessera-routes"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tessera-chat",
+ "tessera-engine",
+ "tessera-frontend-registry",
+ "tessera-http",
+ "tessera-image",
+ "tessera-realtime",
+ "tessera-speech",
+ "tessera-tasks",
+ "tessera-video",
 ]
 
 [[package]]
@@ -3689,6 +3794,7 @@ dependencies = [
  "tessera-cuda-rocm-qsa",
  "tessera-cuda-rocm-trellis",
  "tessera-cuda-sage",
+ "tessera-cuda-trellis-moe",
  "tessera-device",
  "tessera-device-linear",
  "tessera-fused",
@@ -3698,13 +3804,13 @@ dependencies = [
  "tessera-intel-linear",
  "tessera-intel-trellis",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-kernels",
  "tessera-linear",
  "tessera-lower",
  "tessera-metal-attention",
  "tessera-metal-kernels",
  "tessera-metal-linear",
- "tessera-registry",
  "tessera-rocm-kernels",
  "tessera-rocm-linear",
  "tessera-rule-cases",
@@ -3722,7 +3828,6 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "rayon",
- "scattered-collect",
  "serde",
  "serde_json",
  "tessera-codegen",
@@ -3755,11 +3860,11 @@ dependencies = [
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-kv",
  "tessera-lower",
  "tessera-mem",
  "tessera-profile",
- "tessera-registry",
  "tessera-run",
  "tessera-sim",
  "tessera-steps",
@@ -3782,22 +3887,25 @@ dependencies = [
 name = "tessera-serve"
 version = "0.1.0"
 dependencies = [
- "scattered-collect",
  "serde",
  "serde_json",
  "tessera-bundle",
  "tessera-chat",
  "tessera-engine",
  "tessera-frontend-comm",
+ "tessera-frontend-registry",
  "tessera-frontend-settings",
  "tessera-http",
  "tessera-image",
  "tessera-models",
  "tessera-realtime",
+ "tessera-recipe",
+ "tessera-routes",
  "tessera-speech",
  "tessera-tasks",
  "tessera-testkit",
  "tessera-tokenize",
+ "tessera-video",
 ]
 
 [[package]]
@@ -3818,10 +3926,10 @@ dependencies = [
  "tessera-engine-settings",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-kv",
  "tessera-lower",
  "tessera-models",
- "tessera-registry",
  "tessera-run",
  "tessera-run-device",
  "tessera-speculate-cases",
@@ -3960,6 +4068,7 @@ dependencies = [
  "tessera-engine",
  "tessera-frontend-settings",
  "tessera-grammar",
+ "tessera-http",
  "tessera-overlay",
  "tessera-recipe",
  "tessera-script",
@@ -3993,6 +4102,7 @@ dependencies = [
 name = "tessera-tokenize"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "fancy-regex",
  "rmp-serde",
  "serde",
@@ -4022,6 +4132,7 @@ dependencies = [
 name = "tessera-tree-attn"
 version = "0.1.0"
 dependencies = [
+ "tessera-attention",
  "tessera-codegen",
  "tessera-device",
  "tessera-graph",
@@ -4053,6 +4164,19 @@ dependencies = [
 [[package]]
 name = "tessera-turns"
 version = "0.1.0"
+
+[[package]]
+name = "tessera-video"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tessera-bundle",
+ "tessera-engine",
+ "tessera-http",
+ "tessera-tasks",
+ "tessera-tokenize",
+]
 
 [[package]]
 name = "tessera-wasm"

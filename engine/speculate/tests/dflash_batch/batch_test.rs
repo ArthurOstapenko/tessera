@@ -367,6 +367,47 @@ fn batch_dflash_knobs() {
     assert!(chunked > steps && got == want, "{chunked} vs {steps}");
     // `--max-batch-rows` goes after the knobs and wins.
     assert_eq!(run(&["batch:rows=2"], Some(2048)), (steps, want.clone()));
+    // `batch:prefill_rows` leaves solo prefill uncapped, caps while decoding.
+    let solo = |shape: &[&str]| {
+        let mut recipe = paged_recipe(true);
+        for flag in shape {
+            recipe.shape.parse(flag).unwrap();
+        }
+        let (mut te, mut dr) = (toy.engine(&recipe), toy.drafter());
+        let knob = te.knob_reader();
+        let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap().with_knobs(knob);
+        stepped(&mut batch, &[prompts[0]]).0
+    };
+    assert_eq!(solo(&["batch:prefill_rows=2"]), solo(&[]));
+    let staggered = |shape: &[&str]| {
+        let mut recipe = paged_recipe(true);
+        for flag in shape {
+            recipe.shape.parse(flag).unwrap();
+        }
+        let (mut te, mut dr) = (toy.engine(&recipe), toy.drafter());
+        let knob = te.knob_reader();
+        let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap().with_knobs(knob);
+        let (tx1, rx1) = sink();
+        batch.submit(req(&[4, 2, 6], 6), tx1);
+        batch.step().unwrap();
+        let (tx2, rx2) = sink();
+        batch.submit(req(&[2, 5, 1, 7, 3, 4, 6], 4), tx2);
+        let mut n = 1;
+        while batch.step().unwrap() {
+            n += 1;
+        }
+        (
+            n,
+            collect_ids(&rx1.try_iter().collect::<Vec<_>>()),
+            collect_ids(&rx2.try_iter().collect::<Vec<_>>()),
+        )
+    };
+    let (base_n, base_a, base_b) = staggered(&["spec:headroom_rows=0"]);
+    let (cap_n, cap_a, cap_b) = staggered(&["spec:headroom_rows=0", "batch:prefill_rows=2"]);
+    assert!(
+        cap_n > base_n && (cap_a, cap_b) == (base_a, base_b),
+        "{cap_n} vs {base_n}"
+    );
     let pool = [
         "kv:grow_percent=150",
         "kv:keep_percent=1000",
@@ -384,7 +425,8 @@ fn batch_dflash_knobs() {
     assert_eq!(stepped(&mut batch, prompts).2, want);
     // Every `spec:*` knob is live or boot-only.
     let boot: std::collections::BTreeSet<&str> = "dflash_overlap ttt_lr ttt_every beam_passes \
-        beam_width beam_chain_conf beam_fork_gap tree_budget tree_width dual_dwell dual_margin"
+        beam_width beam_chain_conf beam_fork_gap tree_budget tree_width tree_depth tree_temp \
+        tree_gumbel_tau tree_gumbel_mix tree_min_prob tree_cost_prune dual_dwell dual_margin"
         .split_whitespace()
         .collect();
     let mut seen = std::collections::BTreeSet::new();
@@ -591,4 +633,45 @@ fn tuned_spec_len() {
     let n = w.0.len();
     w.0[n - 16..n - 12].copy_from_slice(&0u32.to_le_bytes());
     assert_eq!(SpecLen::decode(&mut Reader(&w.0)), None);
+}
+
+#[test]
+fn dflash_prompt_lp_matches() {
+    use tessera_engine::{Batch, Event, Fair, Request};
+    let toy = Toy::new(stateful_pair(2, 32), 32, (181, 191));
+    let mk = |max_tokens| Request {
+        tokens: vec![1, 3, 5, 2, 7, 4],
+        max_tokens,
+        logprobs: Some(1),
+        prompt_logprobs: Some(1),
+        ..Request::default()
+    };
+    let plps = |ev: &[Event]| -> Vec<f32> {
+        ev.iter()
+            .filter_map(|e| match e {
+                Event::PromptLogprobs(v) => Some(v.iter().map(|x| x.logprob)),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    };
+    let (mut ref_eng, (tx, rx)) = (toy.target(), sink());
+    let mut ref_batch = Batch::new(&mut ref_eng, Box::new(Fair));
+    ref_batch.submit(mk(2), tx);
+    while ref_batch.step().unwrap() {}
+    let ref_ev: Vec<Event> = rx.try_iter().collect();
+    let ((got_plp, got_ids), _) = toy.with_batch(toy.target(), Some(3), |batch| {
+        batch.reuse();
+        let (tx, rx) = sink();
+        batch.submit(mk(2), tx);
+        while batch.step().unwrap() {}
+        let ev: Vec<Event> = rx.try_iter().collect();
+        (plps(&ev), collect_ids(&ev))
+    });
+    assert_eq!(got_ids, collect_ids(&ref_ev));
+    let ref_plp = plps(&ref_ev);
+    assert_eq!(got_plp.len(), ref_plp.len());
+    for (g, w) in got_plp.iter().zip(&ref_plp) {
+        assert!((g - w).abs() < 1e-4, "got {g} want {w}");
+    }
 }

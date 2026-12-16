@@ -237,10 +237,8 @@ fn check_metal_cases(seed: u64, form: &'static dyn Stored, cases: &[(u64, u64, u
     let mut draws = Noise(seed);
     for &(m, n, k, post, want_entry) in cases {
         let g = dense(k, n, post);
-        let weights = [rounded(
-            form,
-            &noise(vec![n as usize, k as usize], &mut draws),
-        )];
+        let w = noise(vec![n as usize, k as usize], &mut draws);
+        let weights = [rounded(form, &w)];
         let mut inputs = vec![noise(vec![m as usize, k as usize], &mut draws)];
         if post >= 3 {
             inputs.push(noise(vec![m as usize, n as usize], &mut draws));
@@ -257,32 +255,15 @@ fn thin_variants_unfavored() {
         .pinned(Pins::all(F32_FORM))
         .with_compute(Compute::Exact);
     let bf16_dev = device(m4_pro(true));
-    for (dev, form, cases) in [
-        (
-            &f32_dev,
-            F32_FORM as &'static dyn Stored,
-            [
-                (1u64, "thin_metal_f32_n1"),
-                (2, "thin_metal_f32_n2"),
-                (5, "thin_metal_f32_n5"),
-                (8, "thin_metal_f32_n8"),
-            ],
-        ),
-        (
-            &bf16_dev,
-            BF16_FORM as &'static dyn Stored,
-            [
-                (1u64, "thin_metal_bf16_n1"),
-                (3, "thin_metal_bf16_n3"),
-                (5, "thin_metal_bf16_n5"),
-                (8, "thin_metal_bf16_n8"),
-            ],
-        ),
+    for (dev, form, ns) in [
+        (&f32_dev, F32_FORM, [1u64, 2, 5, 8]),
+        (&bf16_dev, BF16_FORM, [1, 3, 5, 8]),
     ] {
-        for (n, want) in cases {
+        for n in ns {
+            let want = format!("thin_metal_{}_n{n}", form.name());
             let p = lower(&dense(2304, n, 0), 0, &[(Rows, 2048)], dev).unwrap();
             assert_eq!(rules(&p), [RULE], "{want}");
-            assert_eq!(entries(&p), [want], "{want}");
+            assert_eq!(entries(&p), [want.as_str()], "{want}");
             let load = p.steps[0].kernel.load(0).unwrap();
             let wb = (n as usize) * form.bytes(4);
             let want_bytes = if wb > 64 { 16 } else { 64 } + wb;
@@ -516,16 +497,14 @@ fn metal_gate2_matches_cpu() {
             noise(s_shape.clone(), &mut draws),
             noise(s_shape, &mut draws),
         ];
-        let want_entry = match rows {
+        let want = match rows {
             1 => "tiled_metal_gate2_small_m1",
             2..=4 => "tiled_metal_gate2_small_m4",
             5..=8 => "tiled_metal_gate2_small_m8",
             _ => "tiled_metal_gate2_32x64",
         };
         let case = format!("gate2 {rows}x{n}x{k} sliced={sliced}");
-        matches_cpu(
-            &settings, &g, BF16_FORM, &weights, &inputs, want_entry, &case,
-        );
+        matches_cpu(&settings, &g, BF16_FORM, &weights, &inputs, want, &case);
     }
 }
 
@@ -587,10 +566,8 @@ fn metal_cat_matches_cpu() {
             with_rms.then_some(1e-6),
             act,
         );
-        let weights = [rounded(
-            BF16_FORM,
-            &noise(vec![n as usize, (ka + kb) as usize], &mut draws),
-        )];
+        let w = noise(vec![n as usize, (ka + kb) as usize], &mut draws);
+        let weights = [rounded(BF16_FORM, &w)];
         let mut inputs = Vec::new();
         for k in [ka as usize, kb as usize] {
             let shape = if sliced {
@@ -600,17 +577,9 @@ fn metal_cat_matches_cpu() {
             };
             inputs.push(noise(shape, &mut draws));
         }
-        let want_entry = format!("tiled_metal_cat_{tail}");
-        let case = format!("{want_entry} {rows}x{n}");
-        matches_cpu(
-            &settings,
-            &g,
-            BF16_FORM,
-            &weights,
-            &inputs,
-            &want_entry,
-            &case,
-        );
+        let want = format!("tiled_metal_cat_{tail}");
+        let case = format!("{want} {rows}x{n}");
+        matches_cpu(&settings, &g, BF16_FORM, &weights, &inputs, &want, &case);
     }
 }
 

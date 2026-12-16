@@ -1,10 +1,10 @@
 //! Guided decoding and penalties parity tests for `BatchDFlash`.
 
-use super::helpers::{open_drafter, open_mtp};
+use super::helpers::{open_drafter, open_mtp, open_tp_dflash, open_tp_mtp};
 use super::{mla_cfg, target_spec};
 use tessera_engine::qwen4_exp::{self, Moe};
 use tessera_engine::testing::{
-    collect_ids, gen_events, gen_ids, host_settings, open_engine, open_target, req,
+    collect_ids, gen_events, gen_ids, host_settings, loopback_links, open_engine, open_target, req,
 };
 use tessera_engine::{
     Allowed, Engine, Event, Fault, Guide, Penalties, Prefix, Recipe, Request, Sampling, Steps,
@@ -12,7 +12,7 @@ use tessera_engine::{
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::shared::Swiglu;
 use tessera_models::{dflash, mla, mtp};
-use tessera_speculate::{BatchDFlash, BatchMtp, MtpSpeculate};
+use tessera_speculate::{BatchDFlash, BatchMtp, MtpSpeculate, Speculate};
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 
@@ -211,6 +211,67 @@ pub fn batch_dflash_guided() {
             vec![r0, r1, r2]
         },
         "scripts",
+    );
+
+    // Multi-span guide verifies GaaD cursor alignment across forced spans.
+    #[derive(Clone)]
+    struct MultiSpanGuide {
+        stage: usize,
+        picks: Vec<Allowed>,
+        spans: Vec<Vec<u32>>,
+    }
+    impl Guide for MultiSpanGuide {
+        fn allowed(&mut self) -> Result<Allowed, Fault> {
+            Ok(self
+                .picks
+                .get(self.stage / 2)
+                .cloned()
+                .unwrap_or(Allowed::Any))
+        }
+        fn forced(&mut self) -> Vec<u32> {
+            if self.stage % 2 == 1
+                && let Some(s) = self.spans.get(self.stage / 2)
+            {
+                self.stage += 1;
+                return s.clone();
+            }
+            Vec::new()
+        }
+        fn accept(&mut self, id: u32) -> Result<(), Fault> {
+            if !self.allowed()?.allows(id) {
+                return Err("disallowed".into());
+            }
+            self.stage += 1;
+            Ok(())
+        }
+        fn done(&self) -> bool {
+            self.stage >= self.picks.len() * 2
+        }
+        fn fork(&self) -> Option<Box<dyn Guide>> {
+            Some(Box::new(self.clone()))
+        }
+    }
+    let multi = MultiSpanGuide {
+        stage: 0,
+        picks: vec![
+            Allowed::Few(vec![1, 2, 3, 4]),
+            Allowed::Few(vec![0, 2, 4, 6]),
+            Allowed::Few(vec![1, 3, 5, 7]),
+        ],
+        spans: vec![vec![2, 4], vec![6]],
+    };
+    check_guided_batch(
+        &mut batch,
+        &mut baseline,
+        || {
+            let mut r0 = req(&p0, 12);
+            r0.guide = Some(Box::new(multi.clone()));
+            let mut r1 = req(&p1, 12);
+            r1.guide = Some(Box::new(multi.clone()));
+            (r1.sampling, r1.logprobs) = (sp, Some(2));
+            vec![r0, r1]
+        },
+        "multi_span",
     );
 
     // Follow-up unguided request stays clean after early-done reuse.
@@ -473,4 +534,240 @@ pub fn mtp_draft_off() {
         drop(b);
         assert!(d.take_profile().unwrap().spent.is_empty());
     }
+}
+
+fn ranked_guided_reqs(stop1: u32, p0: &[u32], p1: &[u32]) -> (Vec<Request>, Vec<Request>) {
+    let (mut sp, mut pen) = (Sampling::default(), Penalties::default());
+    (sp.temperature, sp.top_p, sp.top_k, sp.seed, pen.presence) = (0.7, 0.95, 8, Some(7), 3.0);
+    let mut r0 = req(p0, 14);
+    r0.guide = Some(Box::new(Prefix(vec![1, 2, 3, 4, 5, 6, 7, 8])));
+    let mut r1 = req(p1, 10);
+    r1.guide = pen.guide(p1);
+    (r1.sampling, r1.logprobs, r1.stop, r1.min_tokens) = (sp, Some(2), vec![stop1], 4);
+    let r2 = req(p0, 8);
+    let long_guide = SpanGuide {
+        stage: 0,
+        span: vec![2, 4, 6, 2, 4, 6, 2, 4],
+        picks: vec![
+            Allowed::Few(vec![1, 3, 5, 7]),
+            Allowed::Few(vec![0, 2, 4, 6]),
+            Allowed::Few(vec![1, 2, 3, 4]),
+        ],
+        forkable: true,
+    };
+    let unfork_guide = SpanGuide {
+        stage: 0,
+        span: Vec::new(),
+        picks: vec![
+            Allowed::Few(vec![1, 2, 3, 4]),
+            Allowed::Few(vec![2, 3, 4, 5]),
+            Allowed::Few(vec![0, 1, 2, 3]),
+        ],
+        forkable: false,
+    };
+    let mut s0 = req(p0, 16);
+    s0.guide = Some(Box::new(long_guide));
+    let mut s1 = req(p1, 8);
+    s1.guide = Some(Box::new(ImmediateGuide(vec![3, 5], false)));
+    let mut s2 = req(p0, 10);
+    s2.guide = Some(Box::new(unfork_guide));
+    (vec![r0, r1, r2], vec![s0, s1, s2])
+}
+
+fn check_solo_parity(want: &[Event], got: &[Event], tag: &str) {
+    let keep = |e: &&Event| !matches!(e, Event::Kept(_) | Event::Spec { .. });
+    let g: Vec<_> = got.iter().filter(keep).cloned().collect();
+    let w: Vec<_> = want.iter().filter(keep).cloned().collect();
+    assert_eq!(
+        (collect_ids(&g), g.len(), g.last()),
+        (collect_ids(&w), w.len(), w.last()),
+        "{tag}"
+    );
+}
+
+type TpLinks = (
+    Box<dyn tessera_engine::comm::Transport>,
+    tessera_engine::comm::Sockets,
+);
+
+fn run_tp<D>(
+    open: impl Fn(TpLinks) -> (Engine, D) + Send + Sync,
+    follow: impl FnOnce(&mut Engine, &mut D) + Send,
+    lead: impl FnOnce(&mut Engine, &mut D),
+) {
+    let [[s0, s1], [c0, c1]] = loopback_links();
+    std::thread::scope(|s| {
+        let f = s.spawn(|| {
+            let (mut te, mut dr) = open((Box::new(s1), c1));
+            follow(&mut te, &mut dr);
+        });
+        let (mut te, mut dr) = open((Box::new(s0), c0));
+        lead(&mut te, &mut dr);
+        te.dismiss().unwrap();
+        f.join().unwrap();
+    });
+}
+
+/// 2-rank TP `BatchDFlash` and solo `Speculate` match guided baseline.
+pub fn ranked_guided_dflash() {
+    let mut cfg = Config::toy(3, 48);
+    (cfg.tied, cfg.stack.steps, cfg.stack.taps) = (false, Steps::Masked, vec![1, 2]);
+    let spec = target_spec(cfg.stack.vocab, cfg.stack.hidden, cfg.stack.layers, false);
+    let d_cfg = dflash::Config::toy(&spec, 4, 0, 3, 48);
+    let (tg, dg) = (
+        stepper::<Norm, Swiglu>(&cfg),
+        dflash::stepper::<Norm>(&d_cfg),
+    );
+    let settings = host_settings();
+    let mut baseline = open_target(&tg, &weights(&tg, &mut Noise(197)), 48, &settings);
+    let (p0, p1) = ([2u32, 5, 1, 4, 3], [4u32, 1, 6, 2, 7]);
+    let stop1 = gen_ids(&mut baseline, req(&p1, 8))[0];
+    let open = |links| open_tp_dflash((&tg, 197), (&dg, 199), 48, false, &settings, links);
+
+    run_tp(
+        open,
+        |te, dr| {
+            let mut batch = BatchDFlash::new(te, dr).unwrap().with_prefill_chunk(6);
+            batch.reuse();
+            batch.follow().unwrap();
+        },
+        |te, dr| {
+            let mut batch = BatchDFlash::new(te, dr).unwrap().with_prefill_chunk(6);
+            batch.reuse();
+            check_guided_batch(
+                &mut batch,
+                &mut baseline,
+                || ranked_guided_reqs(stop1, &p0, &p1).0,
+                "tp_dflash_mixed",
+            );
+            check_guided_batch(
+                &mut batch,
+                &mut baseline,
+                || ranked_guided_reqs(stop1, &p0, &p1).1,
+                "tp_dflash_scripts",
+            );
+            check_guided_batch(
+                &mut batch,
+                &mut baseline,
+                || vec![req(&p1, 8)],
+                "tp_dflash_after",
+            );
+            // Mixed guided + unguided sampled batch matches 1-rank `BatchDFlash`.
+            let mixed_sampled = || {
+                let (mut m, _) = ranked_guided_reqs(stop1, &p0, &p1);
+                m[2] = req(&p0, 12);
+                m[2].sampling = m[1].sampling;
+                m
+            };
+            let mut te1 = open_target(&tg, &weights(&tg, &mut Noise(197)), 48, &settings);
+            let mut dr1 = open_drafter(&dg, &weights(&dg, &mut Noise(199)), 48, 4, 0, &settings);
+            let mut solo_b = BatchDFlash::new(&mut te1, &mut dr1)
+                .unwrap()
+                .with_prefill_chunk(6);
+            let want_rxs = submit_rx(mixed_sampled(), |r, s| solo_b.submit(r, s));
+            while solo_b.step().unwrap() {}
+            let got_rxs = submit_rx(mixed_sampled(), |r, s| batch.submit(r, s));
+            while batch.step().unwrap() {}
+            for (i, (wrx, grx)) in want_rxs.into_iter().zip(got_rxs).enumerate() {
+                let w: Vec<_> = wrx.try_iter().collect();
+                let g: Vec<_> = grx.try_iter().collect();
+                check_solo_parity(&w, &g, &format!("tp_dflash_mixed_sampled req {i}"));
+            }
+        },
+    );
+
+    // Solo 2-rank TP `Speculate` matches guided baseline.
+    run_tp(
+        open,
+        |te, dr| {
+            Speculate::new(te, dr)
+                .unwrap()
+                .with_prefill_chunk(4)
+                .follow()
+                .unwrap();
+        },
+        |te, dr| {
+            let mut sp = Speculate::new(te, dr).unwrap().with_prefill_chunk(4);
+            let (mut mixed, mut scripts) = ranked_guided_reqs(stop1, &p0, &p1);
+            let (mut mixed_w, mut scripts_w) = ranked_guided_reqs(stop1, &p0, &p1);
+            let cases = [
+                ("solo_dflash_pen", mixed.remove(1), mixed_w.remove(1)),
+                ("solo_dflash_span", scripts.remove(0), scripts_w.remove(0)),
+                ("solo_dflash_imm", scripts.remove(0), scripts_w.remove(0)),
+            ];
+            for (tag, ask, want_req) in cases {
+                let want = gen_events(&mut baseline, want_req);
+                let (got, _) = super::spec_events(|e| sp.generate(ask, e));
+                check_solo_parity(&want, &got, tag);
+            }
+        },
+    );
+}
+
+/// 2-rank TP `BatchMtp` and solo `MtpSpeculate` match guided baseline.
+pub fn ranked_guided_mtp() {
+    let mut cfg = mla_cfg(false, 16);
+    (cfg.stack.max_seqs, cfg.stack.max_context, cfg.stack.steps) = (3, 48, Steps::Masked);
+    let tg = mla::stepper::<mla::Moe>(&cfg);
+    let mg = mtp::stepper::<mla::Moe>(&mtp::config(&cfg, false));
+    let settings = host_settings();
+    let mut baseline = open_target(&tg, &weights(&tg, &mut Noise(227)), 48, &settings);
+    let (p0, p1) = ([2u32, 5, 1, 4, 3], [4u32, 1, 6, 2, 7]);
+    let stop1 = gen_ids(&mut baseline, req(&p1, 8))[0];
+    let open = |links| open_tp_mtp((&tg, 227), (&mg, 229), 48, false, &settings, links);
+
+    run_tp(
+        open,
+        |te, dr| {
+            BatchMtp::new(te, dr, 2)
+                .unwrap()
+                .with_prefill_chunk(6)
+                .follow()
+                .unwrap();
+        },
+        |te, dr| {
+            let mut batch = BatchMtp::new(te, dr, 2).unwrap().with_prefill_chunk(6);
+            for (tag, mk) in [("tp_mtp_mixed", true), ("tp_mtp_scripts", false)] {
+                let build = || {
+                    let (m, s) = ranked_guided_reqs(stop1, &p0, &p1);
+                    if mk { m } else { s }
+                };
+                let wants: Vec<_> = build()
+                    .into_iter()
+                    .map(|r| gen_events(&mut baseline, r))
+                    .collect();
+                let rxs = submit_rx(build(), |r, s| batch.submit(r, s));
+                while batch.step().unwrap() {}
+                for (i, (rx, want)) in rxs.into_iter().zip(wants).enumerate() {
+                    let got: Vec<_> = rx.try_iter().collect();
+                    check_solo_parity(&want, &got, &format!("{tag} req {i}"));
+                }
+            }
+        },
+    );
+
+    // Solo 2-rank TP `MtpSpeculate` matches guided baseline.
+    run_tp(
+        open,
+        |te, dr| {
+            MtpSpeculate::new(te, dr, 2)
+                .unwrap()
+                .with_prefill_chunk(4)
+                .follow()
+                .unwrap();
+        },
+        |te, dr| {
+            let mut sp = MtpSpeculate::new(te, dr, 2).unwrap().with_prefill_chunk(4);
+            let (mut mixed, mut scripts) = ranked_guided_reqs(stop1, &p0, &p1);
+            let (mut mixed_w, mut scripts_w) = ranked_guided_reqs(stop1, &p0, &p1);
+            for (tag, ask, want_req) in [
+                ("solo_mtp_pen", mixed.remove(1), mixed_w.remove(1)),
+                ("solo_mtp_span", scripts.remove(0), scripts_w.remove(0)),
+            ] {
+                let want = gen_events(&mut baseline, want_req);
+                let (got, _) = super::spec_events(|e| sp.generate(ask, e));
+                check_solo_parity(&want, &got, tag);
+            }
+        },
+    );
 }

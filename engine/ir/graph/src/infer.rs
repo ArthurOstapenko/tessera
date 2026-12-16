@@ -145,16 +145,14 @@ pub fn infer(g: &Graph, op: &Op, args: &[&TensorType]) -> Result<TensorType, Typ
             need(!a.ragged || a.mask.causal(), ErrorKind::Value, || {
                 format!("ragged attention is causal only, got {:?}", a.mask)
             })?;
-            need(
-                !a.tree || (a.ragged && a.mask.causal() && !a.packed() && !a.rel_bias),
-                ErrorKind::Value,
-                || "tree attention requires causal ragged attention without rel_bias".into(),
-            )?;
-            need(
-                !a.packed() || (!a.ragged && !a.picked && !a.sinks && !a.rel_bias),
-                ErrorKind::Value,
-                || "packed attention cannot combine with ragged, picked, sinks or rel_bias".into(),
-            )?;
+            let tree_ok = a.ragged && a.mask.causal() && !a.packed() && !a.rel_bias && !a.slot_bias;
+            need(!a.tree || tree_ok, ErrorKind::Value, || {
+                "tree attention needs causal ragged without rel_bias or slot_bias".into()
+            })?;
+            let pack_ok = !a.ragged && !a.picked && !a.sinks && !a.rel_bias && !a.slot_bias;
+            need(!a.packed() || pack_ok, ErrorKind::Value, || {
+                "packed attention rejects ragged, picked, sinks, rel_bias or slot_bias".into()
+            })?;
             attend(&g.dims, a, args)
         }
         Op::Delta(d) => {
@@ -455,11 +453,6 @@ fn conv_rows(
         need(want.is_some_and(|n| n <= 8), ErrorKind::Value, || {
             format!("tree conv history exceeds 8, got {want:?}")
         })?;
-        need(
-            dim_max(dims, &x.shape.0[0]).is_some_and(|n| n <= 32),
-            ErrorKind::Value,
-            || format!("tree conv rows {} exceed 32", x.shape.0[0]),
-        )?;
         tree_ids(dims, &x.shape, "conv", [slots, positions, a[4]])?;
     }
     Ok(x.clone())
@@ -576,11 +569,6 @@ fn delta_rows(
             || format!("tree delta requires f32 or bf16, got {:?}", q.dtype),
         )?;
         tree_ids(dims, &v.shape, "delta", [a[5], a[6], a[7]])?;
-        need(
-            dim_max(dims, &q.shape.0[0]).is_some_and(|n| n <= 32),
-            ErrorKind::Value,
-            || format!("tree delta rows {} exceed 32", q.shape.0[0]),
-        )?;
         need(
             dim_max(dims, &q.shape.0[2]).is_some_and(|n| n <= 128),
             ErrorKind::Value,
@@ -912,7 +900,8 @@ fn group_index(g: &Graph, gi: GroupIndex, a: &[&TensorType]) -> Result<TensorTyp
         && gi.group_topk > 0
         && gi.candidate_topk > 0
         && gi.rope.is_multiple_of(2)
-        && gi.raw_state.is_some() == gi.group_cache.is_some();
+        && gi.raw_state.is_some() == gi.group_cache.is_some()
+        && (!gi.tree || gi.raw_state.is_some());
     need(valid, ErrorKind::Shape, || {
         "group index requires positive ratio, topk, even rope, and paired kept caches".into()
     })?;
@@ -970,6 +959,16 @@ fn group_index(g: &Graph, gi: GroupIndex, a: &[&TensorType]) -> Result<TensorTyp
             )
         })?;
         row_ids(&g.dims, &kv.shape, a[6], a[7])?;
+        if gi.tree {
+            row_id(&g.dims, &kv.shape, "kv_positions", a[8])?;
+            side(
+                "group index kv_positions",
+                a[8],
+                DType::U32,
+                Placement::Replicated,
+            )?;
+            tree_ids(&g.dims, &kv.shape, "group index", [a[6], a[7], a[9]])?;
+        }
     } else {
         let pos = a[6];
         let ok = pos.dtype == DType::U32

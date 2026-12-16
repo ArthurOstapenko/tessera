@@ -36,7 +36,7 @@ tessera_device::device_module!(
 );
 
 // Opt-in. BF16 packed attention stays the default.
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "flash_sage_d256" as SageTune;
     enable = 0, knob 0..=1;
     fp8_pv = 1, knob 0..=1;

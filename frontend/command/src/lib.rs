@@ -80,7 +80,14 @@ fn views(given: &[String]) -> bool {
     {
         return false;
     }
-    if verb == "tune" && args.iter().any(|a| a == "--json") {
+    if verb == "tune"
+        && args.iter().take_while(|a| *a != "--").any(|a| {
+            matches!(
+                a.as_str(),
+                "--json" | "--verbose" | "--events-jsonl" | "--profile-only" | "--script"
+            ) || a.starts_with("--script=")
+        })
+    {
         return false;
     }
     if verb == "transcribe" && !transcribe::uses_views(&args[1..]) {
@@ -161,8 +168,18 @@ fn finish(result: Result<(), Stop>) -> u8 {
     }
 }
 
+/// Releases model-loader requests when the command finishes.
+struct ReleaseGuard;
+
+impl Drop for ReleaseGuard {
+    fn drop(&mut self) {
+        tessera_recipe::release_requests();
+    }
+}
+
 /// Runs the command line with the process arguments.
 pub fn main() -> ExitCode {
+    let _release = ReleaseGuard;
     let given: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(feature = "tern")]
     if views(&given)

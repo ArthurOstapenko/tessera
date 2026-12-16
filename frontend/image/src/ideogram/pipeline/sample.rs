@@ -563,9 +563,7 @@ impl Ideogram46 {
                 sigma: t_curr,
                 end: sched.at(steps, steps),
                 next: sched.at(idx + 1, steps),
-                side: grid_w.max(grid_h),
-                grid_width: grid_w,
-                grid_height: grid_h,
+                grid: [grid_h, grid_w],
                 channels: IN_CHANNELS as usize,
             };
             if let Some(h) = self.hook.as_deref_mut() {

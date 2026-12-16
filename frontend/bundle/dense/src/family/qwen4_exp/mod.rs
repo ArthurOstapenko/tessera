@@ -20,8 +20,8 @@ use tessera_checkpoint::{Error as CpError, Offer, OfferOverlay, Slice, Stored};
 use tessera_engine::Filed;
 use tessera_engine::PleConfig;
 use tessera_engine::qwen4_exp::{
-    Config, DenseMlp, KflyMeldConfig, KflyMeldMode, Moe, RotatedMoe, program, stepper,
-    stepper_host_embed,
+    Config, DenseMlp, KflyMeldConfig, KflyMeldMode, Moe, RotatedMoe, hidden_program,
+    hidden_stepper, hidden_stepper_host, program, stepper, stepper_host_embed,
 };
 use tessera_engine::qwen35::Mixing;
 
@@ -111,9 +111,19 @@ fn read_kfly_meld_sidecar(dir: &Path) -> Result<Option<(KflyMeldConfig, Box<dyn 
     )))
 }
 
-fn build(ask: &Ask, is_step: bool) -> Result<Built> {
+/// Which graph a load builds.
+#[derive(Clone, Copy, PartialEq)]
+enum Out {
+    Logits,
+    Step,
+    Hidden,
+    HiddenStep,
+}
+
+fn build(ask: &Ask, out: Out) -> Result<Built> {
+    let is_step = matches!(out, Out::Step | Out::HiddenStep);
     let mut cfg = parse_config(ask.json, ask.sizes)?;
-    cfg.multimodal = is_step && tessera_bundle_core::family::vision(ask)?.is_some();
+    cfg.multimodal = out == Out::Step && crate::family::qwen35::vision(ask)?.is_some();
     let base_offer = SplitQkvOffer::wrap(
         tessera_bundle_core::offer_for(ask.dir, ask.manifest, ask.overrides)?,
         &cfg,
@@ -127,26 +137,47 @@ fn build(ask: &Ask, is_step: bool) -> Result<Built> {
     let make = rule_maker(&offer.slices());
     let hosted =
         is_step && find_host_embed(ask.dir, ask.manifest, ask.user, ask.overrides, &cfg)?.is_some();
-    let traces = match (cfg.is_dense(), hosted) {
-        (true, false) => [
+    let traces: [fn(&Config) -> tessera_engine::Graph; 4] = match (out, cfg.is_dense(), hosted) {
+        (Out::Hidden, true, _) => [hidden_program::<DenseMlp>; 4],
+        (Out::Hidden, false, _) => [
+            hidden_program::<Moe>,
+            hidden_program::<Moe>,
+            hidden_program::<RotatedMoe>,
+            hidden_program::<RotatedMoe>,
+        ],
+        (Out::HiddenStep, true, false) => [hidden_stepper::<DenseMlp>; 4],
+        (Out::HiddenStep, true, true) => [hidden_stepper_host::<DenseMlp>; 4],
+        (Out::HiddenStep, false, false) => [
+            hidden_stepper::<Moe>,
+            hidden_stepper::<Moe>,
+            hidden_stepper::<RotatedMoe>,
+            hidden_stepper::<RotatedMoe>,
+        ],
+        (Out::HiddenStep, false, true) => [
+            hidden_stepper_host::<Moe>,
+            hidden_stepper_host::<Moe>,
+            hidden_stepper_host::<RotatedMoe>,
+            hidden_stepper_host::<RotatedMoe>,
+        ],
+        (_, true, false) => [
             program::<DenseMlp>,
             stepper::<DenseMlp>,
             program::<DenseMlp>,
             stepper::<DenseMlp>,
         ],
-        (true, true) => [
+        (_, true, true) => [
             program::<DenseMlp>,
             stepper_host_embed::<DenseMlp>,
             program::<DenseMlp>,
             stepper_host_embed::<DenseMlp>,
         ],
-        (false, false) => [
+        (_, false, false) => [
             program::<Moe>,
             stepper::<Moe>,
             program::<RotatedMoe>,
             stepper::<RotatedMoe>,
         ],
-        (false, true) => [
+        (_, false, true) => [
             program::<Moe>,
             stepper_host_embed::<Moe>,
             program::<RotatedMoe>,
@@ -157,17 +188,25 @@ fn build(ask: &Ask, is_step: bool) -> Result<Built> {
 }
 
 fn step(_: &Arch, ask: &Ask) -> Result<Built> {
-    build(ask, true)
+    build(ask, Out::Step)
 }
 
 fn forward(_: &Arch, ask: &Ask) -> Result<Built> {
-    build(ask, false)
+    build(ask, Out::Logits)
+}
+
+fn hidden(_: &Arch, ask: &Ask) -> Result<Built> {
+    build(ask, Out::Hidden)
+}
+
+fn hidden_step(_: &Arch, ask: &Ask) -> Result<Built> {
+    build(ask, Out::HiddenStep)
 }
 
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
     let mut cfg = parse_config(cut.json, cut.sized(256))?;
     cfg.multimodal =
-        tessera_bundle_core::family::has_vision(&cut.dir, cut.json, cut.manifest, cut.overrides)?;
+        crate::family::qwen35::has_vision(&cut.dir, cut.json, cut.manifest, cut.overrides)?;
     let layers = cfg.stack.layers;
     let keys = (cfg.linear.key_heads * cfg.linear.key_dim) as usize;
     let values = (cfg.linear.value_heads * cfg.linear.value_dim) as usize;
@@ -210,9 +249,11 @@ tessera_bundle_core::arch!(
     ],
     step: step,
     forward: forward,
+    hidden: hidden,
+    hidden_step: hidden_step,
     part: part,
     ple: ple,
-    vision: tessera_bundle_core::family::vision,
+    vision: crate::family::qwen35::vision,
 );
 
 const HC: &str = "norm=hc_norm down=input_mix_weight_down up=input_mix_weight_up";

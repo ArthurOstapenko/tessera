@@ -4,7 +4,7 @@ use super::{
     TranscribeError, Transcription, decode_pcm, file_ext, multipart_parts, transcribe_audio,
     trim_field,
 };
-use crate::api::{Diarization, DiarizeRequest, Model, Refused, WordTimestamp};
+use crate::api::{Diarization, DiarizeRequest, Model, WordTimestamp};
 use serde::Serialize;
 
 /// Parsed audio transcription or diarization request fields.
@@ -21,6 +21,14 @@ pub struct AudioForm {
     pub temperature: f32,
     pub timestamps: bool,
     pub diarize: bool,
+}
+
+impl AudioForm {
+    /// The file as 16 kHz mono PCM, and its duration.
+    pub(super) fn pcm(&self) -> Result<(Vec<f32>, f64), TranscribeError> {
+        let decoded = decode_pcm(&self.file, self.ext.as_deref());
+        decoded.map_err(|e| TranscribeError::bad(e.to_string(), "file"))
+    }
 }
 
 /// Controls whether transcription runs speaker diarization.
@@ -45,6 +53,37 @@ pub enum AudioOutcome {
 pub struct AudioBody {
     pub content_type: &'static str,
     pub bytes: Vec<u8>,
+}
+
+impl AudioBody {
+    fn json(bytes: Vec<u8>) -> Self {
+        let content_type = "application/json";
+        Self {
+            content_type,
+            bytes,
+        }
+    }
+
+    fn text(bytes: Vec<u8>) -> Self {
+        let content_type = "text/plain; charset=utf-8";
+        Self {
+            content_type,
+            bytes,
+        }
+    }
+
+    /// `value` as a JSON body.
+    fn encode(value: &impl Serialize) -> Result<Self, TranscribeError> {
+        let bytes = serde_json::to_vec(value)
+            .map_err(|e| TranscribeError::err(500, format!("encode diarization: {e}")))?;
+        Ok(Self::json(bytes))
+    }
+}
+
+/// The error for a format this route lacks.
+fn unsupported(format: &str) -> TranscribeError {
+    let why = format!("unsupported response_format: {format}");
+    TranscribeError::bad(why, "response_format")
 }
 
 fn parse_speakers(raw: &str, field: &'static str) -> Result<usize, TranscribeError> {
@@ -81,39 +120,25 @@ fn parse_temp(raw: &str) -> Result<f32, TranscribeError> {
 fn check_format(fmt: &str) -> Result<(), TranscribeError> {
     match fmt {
         "json" | "verbose_json" | "diarized_json" | "text" | "rttm" => Ok(()),
-        other => Err(TranscribeError::bad(
-            format!("unsupported response_format: {other}"),
-            "response_format",
-        )),
+        other => Err(unsupported(other)),
     }
 }
 
 fn validate_form(form: &AudioForm) -> Result<(), TranscribeError> {
+    let fail = |why: &str, field| Err(TranscribeError::bad(why, field));
     if form.min_speakers == Some(0) {
-        return Err(TranscribeError::bad(
-            "min_speakers must be a positive integer",
-            "min_speakers",
-        ));
+        return fail("min_speakers must be a positive integer", "min_speakers");
     }
     if form.max_speakers == Some(0) {
-        return Err(TranscribeError::bad(
-            "max_speakers must be a positive integer",
-            "max_speakers",
-        ));
+        return fail("max_speakers must be a positive integer", "max_speakers");
     }
     if let (Some(min), Some(max)) = (form.min_speakers, form.max_speakers)
         && min > max
     {
-        return Err(TranscribeError::bad(
-            "min_speakers cannot exceed max_speakers",
-            "min_speakers",
-        ));
+        return fail("min_speakers cannot exceed max_speakers", "min_speakers");
     }
     if !form.temperature.is_finite() || form.temperature < 0.0 {
-        return Err(TranscribeError::bad(
-            "temperature must be non-negative",
-            "temperature",
-        ));
+        return fail("temperature must be non-negative", "temperature");
     }
     Ok(())
 }
@@ -121,90 +146,43 @@ fn validate_form(form: &AudioForm) -> Result<(), TranscribeError> {
 /// Parses an audio transcription or diarization multipart form body.
 pub(crate) fn parse_form(content_type: &str, body: &[u8]) -> Result<AudioForm, TranscribeError> {
     let parts = multipart_parts(content_type, body).map_err(|e| TranscribeError::bad(e, "file"))?;
-    let mut file = None;
-    let mut filename = None;
-    let mut ext = None;
-    let mut language = None;
-    let mut prompt = None;
-    let mut min_speakers = None;
-    let mut max_speakers = None;
-    let mut response_format = None;
-    let mut temperature = 0.0f32;
-    let mut timestamps = false;
-    let mut diarize = false;
+    let (mut file, mut form) = (None, AudioForm::default());
+    let refuse = |field: &'static str| {
+        let why = format!("{field} is not supported");
+        Err(TranscribeError::bad(why, field))
+    };
     for part in parts {
-        match part.name {
-            "file" => {
-                filename = part.filename.map(str::to_string);
-                ext = file_ext(part.filename);
-                file = Some(part.data.to_vec());
-            }
-            "language" => language = trim_field(part.data).or(language),
-            "prompt" => prompt = trim_field(part.data).or(prompt),
-            "min_speakers" => {
-                if let Some(s) = trim_field(part.data) {
-                    min_speakers = Some(parse_speakers(&s, "min_speakers")?);
-                }
-            }
-            "max_speakers" => {
-                if let Some(s) = trim_field(part.data) {
-                    max_speakers = Some(parse_speakers(&s, "max_speakers")?);
-                }
-            }
-            "response_format" => response_format = trim_field(part.data).or(response_format),
-            "temperature" => {
-                if let Some(s) = trim_field(part.data) {
-                    temperature = parse_temp(&s)?;
-                }
-            }
-            "timestamps" => {
-                if let Some(s) = trim_field(part.data) {
-                    timestamps = parse_bool(&s, "timestamps")?;
-                }
-            }
-            "diarize" => {
-                if let Some(s) = trim_field(part.data) {
-                    diarize = parse_bool(&s, "diarize")?;
-                }
-            }
-            "timestamp_granularities[]" | "timestamp_granularities" => {
-                if let Some(s) = trim_field(part.data)
-                    && s.eq_ignore_ascii_case("word")
-                {
-                    timestamps = true;
-                }
-            }
-            "known_speaker_names[]" | "known_speaker_names" if trim_field(part.data).is_some() => {
-                return Err(TranscribeError::bad(
-                    "known_speaker_names is not supported",
-                    "known_speaker_names",
-                ));
-            }
-            "known_speaker_references[]" | "known_speaker_references"
-                if !part.data.is_empty() && trim_field(part.data).is_some() =>
+        if part.name == "file" {
+            form.filename = part.filename.map(str::to_string);
+            form.ext = file_ext(part.filename);
+            file = Some(part.data.to_vec());
+            continue;
+        }
+        let f = &mut form;
+        match (part.name, trim_field(part.data)) {
+            ("language", v) => f.language = v.or(f.language.take()),
+            ("prompt", v) => f.prompt = v.or(f.prompt.take()),
+            ("min_speakers", Some(s)) => f.min_speakers = Some(parse_speakers(&s, "min_speakers")?),
+            ("max_speakers", Some(s)) => f.max_speakers = Some(parse_speakers(&s, "max_speakers")?),
+            ("response_format", v) => f.response_format = v.or(f.response_format.take()),
+            ("temperature", Some(s)) => f.temperature = parse_temp(&s)?,
+            ("timestamps", Some(s)) => f.timestamps = parse_bool(&s, "timestamps")?,
+            ("diarize", Some(s)) => f.diarize = parse_bool(&s, "diarize")?,
+            ("timestamp_granularities[]" | "timestamp_granularities", Some(s))
+                if s.eq_ignore_ascii_case("word") =>
             {
-                return Err(TranscribeError::bad(
-                    "known_speaker_references is not supported",
-                    "known_speaker_references",
-                ));
+                f.timestamps = true
             }
-            "chunking_strategy" => {}
+            ("known_speaker_names[]" | "known_speaker_names", Some(_)) => {
+                return refuse("known_speaker_names");
+            }
+            ("known_speaker_references[]" | "known_speaker_references", Some(_)) => {
+                return refuse("known_speaker_references");
+            }
             _ => {}
         }
     }
-    let form = AudioForm {
-        file: file.ok_or_else(|| TranscribeError::bad("missing audio file field", "file"))?,
-        filename,
-        ext,
-        language,
-        prompt,
-        min_speakers,
-        max_speakers,
-        response_format,
-        temperature,
-        timestamps,
-        diarize,
-    };
+    form.file = file.ok_or_else(|| TranscribeError::bad("missing audio file field", "file"))?;
     validate_form(&form)?;
     Ok(form)
 }
@@ -221,8 +199,7 @@ pub(crate) fn diarize_audio(
         .ok_or_else(|| TranscribeError::err(404, "the model does not diarize audio"))?;
     check_format(format)?;
     validate_form(form)?;
-    let (pcm_16k, duration) = decode_pcm(&form.file, form.ext.as_deref())
-        .map_err(|e| TranscribeError::bad(e.to_string(), "file"))?;
+    let (pcm_16k, duration) = form.pcm()?;
     let req = DiarizeRequest {
         pcm_16k,
         duration,
@@ -234,12 +211,7 @@ pub(crate) fn diarize_audio(
         temperature: form.temperature,
         timestamps: form.timestamps,
     };
-    diarizer
-        .diarize(&req)
-        .map_err(|e| match e.downcast_ref::<Refused>() {
-            Some(r) => TranscribeError::bad(r.0.clone(), r.1),
-            None => TranscribeError::err(500, e.to_string()),
-        })
+    diarizer.diarize(&req).map_err(TranscribeError::model)
 }
 
 /// Decodes, diarizes, and formats an audio request.
@@ -361,7 +333,7 @@ fn format_rttm(out: &Diarization, filename: Option<&str>) -> String {
     lines.join("\n")
 }
 
-fn format_openai(out: &Diarization) -> Result<Vec<u8>, TranscribeError> {
+fn format_openai(out: &Diarization) -> Result<AudioBody, TranscribeError> {
     let text = match out.text.as_deref() {
         Some(t) => t.to_string(),
         None => {
@@ -400,18 +372,14 @@ fn format_openai(out: &Diarization) -> Result<Vec<u8>, TranscribeError> {
         segments,
         words: (!all_words.is_empty()).then_some(all_words),
     };
-    serde_json::to_vec(&body)
-        .map_err(|e| TranscribeError::err(500, format!("encode diarization: {e}")))
+    AudioBody::encode(&body)
 }
 
 /// Formats a plain transcription result into a response body.
 pub fn format_plain(out: &Transcription, format: &str) -> Result<AudioBody, TranscribeError> {
     let lang = out.language.as_deref().unwrap_or_default();
     match format {
-        "text" => Ok(AudioBody {
-            content_type: "text/plain; charset=utf-8",
-            bytes: out.text.as_bytes().to_vec(),
-        }),
+        "text" => Ok(AudioBody::text(out.text.as_bytes().to_vec())),
         "verbose_json" => {
             let mut v = serde_json::json!({
                 "task": "transcribe",
@@ -423,21 +391,13 @@ pub fn format_plain(out: &Transcription, format: &str) -> Result<AudioBody, Tran
                 v["words"] = serde_json::to_value(words)
                     .map_err(|e| TranscribeError::err(500, format!("encode words: {e}")))?;
             }
-            Ok(AudioBody {
-                content_type: "application/json",
-                bytes: v.to_string().into_bytes(),
-            })
+            Ok(AudioBody::json(v.to_string().into_bytes()))
         }
-        "json" => Ok(AudioBody {
-            content_type: "application/json",
-            bytes: serde_json::json!({ "text": out.text })
-                .to_string()
-                .into_bytes(),
-        }),
-        other => Err(TranscribeError::bad(
-            format!("unsupported response_format: {other}"),
-            "response_format",
-        )),
+        "json" => {
+            let text = serde_json::json!({ "text": out.text });
+            Ok(AudioBody::json(text.to_string().into_bytes()))
+        }
+        other => Err(unsupported(other)),
     }
 }
 
@@ -449,43 +409,16 @@ pub fn format_diarize(
     filename: Option<&str>,
 ) -> Result<AudioBody, TranscribeError> {
     match format {
-        "json" => {
-            let bytes = serde_json::to_vec(out)
-                .map_err(|e| TranscribeError::err(500, format!("encode diarization: {e}")))?;
-            Ok(AudioBody {
-                content_type: "application/json",
-                bytes,
-            })
-        }
-        "verbose_json" => {
-            let body = Verbose {
-                task: "diarize",
-                model,
-                result: out,
-            };
-            let bytes = serde_json::to_vec(&body)
-                .map_err(|e| TranscribeError::err(500, format!("encode diarization: {e}")))?;
-            Ok(AudioBody {
-                content_type: "application/json",
-                bytes,
-            })
-        }
-        "diarized_json" => Ok(AudioBody {
-            content_type: "application/json",
-            bytes: format_openai(out)?,
+        "json" => AudioBody::encode(out),
+        "verbose_json" => AudioBody::encode(&Verbose {
+            task: "diarize",
+            model,
+            result: out,
         }),
-        "text" => Ok(AudioBody {
-            content_type: "text/plain; charset=utf-8",
-            bytes: format_text(out).into_bytes(),
-        }),
-        "rttm" => Ok(AudioBody {
-            content_type: "text/plain; charset=utf-8",
-            bytes: format_rttm(out, filename).into_bytes(),
-        }),
-        other => Err(TranscribeError::bad(
-            format!("unsupported response_format: {other}"),
-            "response_format",
-        )),
+        "diarized_json" => format_openai(out),
+        "text" => Ok(AudioBody::text(format_text(out).into_bytes())),
+        "rttm" => Ok(AudioBody::text(format_rttm(out, filename).into_bytes())),
+        other => Err(unsupported(other)),
     }
 }
 

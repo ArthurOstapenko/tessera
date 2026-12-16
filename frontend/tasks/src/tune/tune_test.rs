@@ -51,6 +51,26 @@ fn tune_helpers() {
     s.profile = Some(1);
     let mut eng = Engine::open(g.clone(), 16, &now, &s).unwrap();
     let probe = eng.probe();
+    let ph = |phase, rows, prefill| {
+        let spots = false;
+        lower(
+            &probe,
+            &now,
+            &Lowers {
+                rows,
+                prefill,
+                spots,
+                phase,
+            },
+        )
+        .unwrap()
+    };
+    let both = ph(Phase::Both, Rows::Each(vec![1, 2]), 4);
+    // A zero row count proves the other phase never lowers.
+    let dec = ph(Phase::Decode, Rows::Each(vec![1, 2]), 0);
+    assert_eq!(dec, json!({"decode": both["decode"]}));
+    let pre = ph(Phase::Prefill, Rows::One(0), 4);
+    assert_eq!(pre, json!({"prefill": both["prefill"]}));
     let p = |shape: Value| Map::from_iter([("shape".into(), shape)]);
     let dup = json!([["attn_res:warps", 4], ["attn_res:warps", 4]]);
     for (s, want) in [
@@ -65,12 +85,46 @@ fn tune_helpers() {
     ] {
         assert!(merge_recipe(&now, p(s)).unwrap_err().contains(want));
     }
-    let lo = |r: &Recipe, rows| lower(&probe, r, &Lowers { rows, prefill: 4 }).unwrap();
+    let lo = |r: &Recipe, rows| {
+        lower(
+            &probe,
+            r,
+            &Lowers {
+                rows,
+                prefill: 4,
+                spots: true,
+                phase: Phase::Both,
+            },
+        )
+        .unwrap()
+    };
     let rec = merge_recipe(&now, p(json!([["lanes:max_rows,rows=2..8", 4]]))).unwrap();
-    let dec = lo(&rec, Rows::Each(vec![1, 4]))["decode"].clone();
+    let full = lo(&rec, Rows::Each(vec![1, 4]));
+    let dec = full["decode"].clone();
     assert!(dec[0]["target"]["rows"] == 1 && dec[1]["target"]["rows"] == 4);
     let ok = |s: &Value| s[0].is_string() && s[1].is_f64() && s[2].as_f64() <= s[1].as_f64();
     assert!(dec[0]["step_us"].as_array().unwrap().iter().all(ok));
+    let compact = lower(
+        &probe,
+        &rec,
+        &Lowers {
+            rows: Rows::Each(vec![1, 4]),
+            prefill: 4,
+            spots: false,
+            phase: Phase::Both,
+        },
+    )
+    .unwrap();
+    assert!(compact["decode"][0]["spots"].is_null() && compact["prefill"]["step_us"].is_null());
+    let mut stripped = full;
+    let drop_heavy = |v: &mut Value| {
+        v.as_object_mut().unwrap().remove("spots");
+        v.as_object_mut().unwrap().remove("step_us");
+    };
+    drop_heavy(&mut stripped["decode"][0]);
+    drop_heavy(&mut stripped["decode"][1]);
+    drop_heavy(&mut stripped["prefill"]);
+    assert_eq!(compact, stripped);
     let lf = |i: usize| {
         let a = dec[i]["values"].as_array().unwrap();
         a.iter()
@@ -86,7 +140,10 @@ fn tune_helpers() {
     assert_eq!(fp(json!([["add_rms_norm:block_min,rows=4..4", 256]])), base);
     assert_ne!(fp(json!([["listed_fused:warps,rows=4..4", 4]])), base);
     assert_ne!(fp(json!([["argmax:argmax_threads,rows=4..4", 128]])), base);
-    let sc = schema_body("m", &probe, &now.pins, &layer_shapes(&g), (4, 1, false));
+    let sc = schema_body("m", &probe, &now.pins, &layer_shapes(&g), (4, 1, false, 1));
+    assert!(sc["backend"].is_string() && sc["chip"].is_string());
+    assert!(sc["vram_bytes"].is_u64() && sc["tesserax_version"].is_string());
+    assert!(sc["base_hash"].is_null() && sc["schema_hash"].as_str().is_some_and(|s| !s.is_empty()));
     let ks = sc["knobs"].as_array().unwrap();
     let fk = |k, n| {
         ks.iter()

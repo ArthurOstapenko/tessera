@@ -15,17 +15,30 @@ use tessera_engine::{
 };
 
 /// Decode row counts: one number or a list.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
 pub enum Rows {
     One(usize),
     Each(Vec<usize>),
 }
 
-/// The row counts an explain lowers.
+/// Which reports an explain lowers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Phase {
+    #[default]
+    Both,
+    Decode,
+    Prefill,
+}
+
+/// The row counts, detail level and phase an explain lowers.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lowers {
     pub rows: Rows,
     pub prefill: usize,
+    pub spots: bool,
+    pub phase: Phase,
 }
 
 /// The text of a caught panic.
@@ -61,22 +74,29 @@ fn step_us(steps: impl Iterator<Item = (String, (f64, f64))>) -> Value {
 }
 
 /// One report for `launch` under `recipe`.
-fn report(probe: &Probe, recipe: &Recipe, launch: Launch) -> Result<Value, String> {
+fn report(
+    probe: &Probe,
+    recipe: &Recipe,
+    launch: Launch,
+    with_spots: bool,
+) -> Result<Value, String> {
     let tried = catch_unwind(AssertUnwindSafe(|| probe.explain(recipe, launch)));
     let lowered = tried.map_err(panicked)?.map_err(|e| e.to_string())?;
     let (plan, report) = (&lowered.plan, &lowered.report);
     let mut out = summary(report, plan);
-    out["spots"] = spots(probe.graph_of(&lowered), plan, report);
-    let cost = probe.cost.clone().with(recipe);
-    // The estimate is timed when available.
-    let steps = plan.steps.iter().map(|s| {
-        let est = cost.step_seconds(plan, s).map_or(f64::NAN, |s| s.0);
-        (
-            Profile::key(s),
-            (est, cost.bound(&*s.kernel, s.write.len).unwrap_or(f64::NAN)),
-        )
-    });
-    out["step_us"] = step_us(steps);
+    if with_spots {
+        out["spots"] = spots(probe.graph_of(&lowered), plan, report);
+        let cost = probe.cost.clone().with(recipe);
+        // The estimate is timed when available.
+        let steps = plan.steps.iter().map(|s| {
+            let est = cost.step_seconds(plan, s).map_or(f64::NAN, |s| s.0);
+            (
+                Profile::key(s),
+                (est, cost.bound(&*s.kernel, s.write.len).unwrap_or(f64::NAN)),
+            )
+        });
+        out["step_us"] = step_us(steps);
+    }
     let rows = match launch {
         Launch::Decode(rows) | Launch::Prefill(rows) => rows as u64,
     };
@@ -93,19 +113,31 @@ fn report(probe: &Probe, recipe: &Recipe, launch: Launch) -> Result<Value, Strin
 
 /// Decode and prefill reports for `recipe` on `probe`.
 pub fn lower(probe: &Probe, recipe: &Recipe, lowers: &Lowers) -> Result<Value, String> {
-    let decode = |rows| report(probe, recipe, Launch::Decode(rows));
-    let decode = match &lowers.rows {
-        Rows::One(rows) => decode(*rows)?,
-        Rows::Each(each) => {
-            let mut reports = Vec::new();
-            for &rows in each {
-                reports.push(decode(rows)?);
-            }
-            Value::Array(reports)
-        }
+    let decode = |rows| report(probe, recipe, Launch::Decode(rows), lowers.spots);
+    let decode_all = || match &lowers.rows {
+        Rows::One(rows) => decode(*rows),
+        Rows::Each(each) => each.iter().map(|&r| decode(r)).collect(),
     };
-    let prefill = report(probe, recipe, Launch::Prefill(lowers.prefill))?;
-    Ok(json!({"decode": decode, "prefill": prefill}))
+    let prefill = || report(probe, recipe, Launch::Prefill(lowers.prefill), lowers.spots);
+    match lowers.phase {
+        Phase::Both => Ok(json!({"decode": decode_all()?, "prefill": prefill()?})),
+        Phase::Decode => {
+            check_rows(&lowers.rows)?;
+            Ok(json!({"decode": decode_all()?}))
+        }
+        Phase::Prefill if lowers.prefill == 0 => Err("`prefill_rows` must be at least 1".into()),
+        Phase::Prefill => Ok(json!({"prefill": prefill()?})),
+    }
+}
+
+/// Rejects empty or zero decode rows.
+fn check_rows(rows: &Rows) -> Result<(), String> {
+    match rows {
+        Rows::Each(each) if each.is_empty() => Err("`rows` must not be empty".into()),
+        Rows::One(0) => Err("`rows` must be at least 1".into()),
+        Rows::Each(each) if each.contains(&0) => Err("`rows` must be at least 1".into()),
+        _ => Ok(()),
+    }
 }
 
 /// Each knob value the files of `rules` read at `target`.
@@ -363,7 +395,7 @@ pub fn schema_body(
     probe: &Probe,
     pins: &Pins,
     layers: &Value,
-    (chunk, slots, ranked): (usize, usize, bool),
+    (chunk, slots, ranked, world_size): (usize, usize, bool, usize),
 ) -> Value {
     let forms: Vec<_> = form::LOADS
         .iter()
@@ -383,20 +415,50 @@ pub fn schema_body(
     rules.dedup();
     let layouts: Vec<&str> = LAYOUTS.iter().map(|l| l.name()).collect();
     let sites: Vec<&str> = SITES.iter().map(|(name, _)| *name).collect();
+    let (backend, chip) = probe.chip();
+    let tesserax_version = env!("CARGO_PKG_VERSION").to_string();
+    let build = match option_env!("TESSERA_BUILD") {
+        Some(tag) if !tag.is_empty() => format!("{tesserax_version}+{tag}"),
+        _ => tesserax_version.clone(),
+    };
+    let weights = schema_weights(probe.graph(), pins);
+    let schema_hash = fnv1a_hex(
+        &json!([
+            &knobs, &rules, &sites, &layouts, &forms, chunk, slots, layers,
+        ])
+        .to_string(),
+    );
     json!({
         "model": model,
         "device": probe.device(),
+        "backend": backend,
+        "chip": chip,
+        "vram_bytes": probe.memory(),
+        "tesserax_version": tesserax_version,
+        "base_hash": Value::Null,
+        "schema_hash": schema_hash,
         "forms": forms,
         "sites": sites,
         "knobs": knobs,
         "rules": rules,
         "layouts": layouts,
-        "weights": schema_weights(probe.graph(), pins),
+        "weights": weights,
         "prefill_rows": chunk,
         "slots": slots,
         "ranked": ranked,
+        "world_size": world_size,
+        "build": build,
         "layers": layers,
     })
+}
+
+/// FNV-1a 32-bit hex digest matching `search.js`'s `hashOf`.
+fn fnv1a_hex(text: &str) -> String {
+    let mut h: u32 = 0x811c9dc5;
+    for b in text.as_bytes() {
+        h = (h ^ u32::from(*b)).wrapping_mul(0x01000193);
+    }
+    format!("{h:x}")
 }
 
 /// Device bytes by use: weights, kept rows and the rest.
@@ -442,6 +504,11 @@ pub fn slowest(ranks: &Ranks) -> (Value, Vec<Value>) {
     (Value::Object(spent), each)
 }
 
+/// Each knob's spot and value.
+fn entries(shape: &Knobs) -> Vec<(String, u64)> {
+    shape.clone().into()
+}
+
 fn spec_knob(spot: &str) -> Option<&str> {
     let (kernel, rest) = spot.split_once(':')?;
     (kernel == "spec").then(|| rest.split_once(',').map_or(rest, |(n, _)| n))
@@ -457,7 +524,7 @@ fn is_boot_spec(spot: &str) -> bool {
 
 /// Rejects `spec:*` knobs inside a drafter recipe.
 pub fn check_draft_spec(shape: &Knobs) -> Result<(), String> {
-    for (spot, _) in Vec::<(String, u64)>::from(shape.clone()) {
+    for (spot, _) in entries(shape) {
         if spec_knob(&spot).is_some() {
             return Err(format!(
                 "draft recipe cannot set spec:* knob `{spot}`: set it on target recipe"
@@ -469,10 +536,8 @@ pub fn check_draft_spec(shape: &Knobs) -> Result<(), String> {
 
 /// Returns `shape` with all `spec:*` entries removed.
 pub fn without_spec(shape: &Knobs) -> Knobs {
-    let kept: Vec<(String, u64)> = Vec::<(String, u64)>::from(shape.clone())
-        .into_iter()
-        .filter(|(spot, _)| spec_knob(spot).is_none())
-        .collect();
+    let mut kept = entries(shape);
+    kept.retain(|(spot, _)| spec_knob(spot).is_none());
     Knobs::try_from(kept).expect("subset of validated knobs")
 }
 
@@ -502,10 +567,7 @@ pub fn reload_plan(target_changed: bool, target_live: bool, has_draft: bool) -> 
 /// Whether `now` and `next` differ on any non-live `spec` knob.
 pub fn boot_spec_changed(now: &Recipe, next: &Recipe) -> bool {
     let keep = |e: &(String, u64)| is_boot_spec(&e.0);
-    let (na, nb) = (
-        Vec::<(String, u64)>::from(now.shape.clone()),
-        Vec::<(String, u64)>::from(next.shape.clone()),
-    );
+    let (na, nb) = (entries(&now.shape), entries(&next.shape));
     !na.into_iter().filter(keep).eq(nb.into_iter().filter(keep))
 }
 
@@ -514,10 +576,7 @@ pub fn only_live_spec(now: &Recipe, next: &Recipe) -> bool {
     let (mut a, mut b) = (now.clone(), next.clone());
     (a.shape, b.shape) = (Knobs::default(), Knobs::default());
     let keep = |e: &(String, u64)| !is_live_entry(&e.0);
-    let (na, nb) = (
-        Vec::<(String, u64)>::from(now.shape.clone()),
-        Vec::<(String, u64)>::from(next.shape.clone()),
-    );
+    let (na, nb) = (entries(&now.shape), entries(&next.shape));
     a == b && na.into_iter().filter(keep).eq(nb.into_iter().filter(keep))
 }
 
@@ -527,6 +586,19 @@ struct ProfileState {
     waiting: bool,
     attached: usize,
     aborted: Option<String>,
+}
+
+impl ProfileState {
+    /// Fails when the worker stopped or aborted.
+    fn alive(&self) -> Result<(), String> {
+        if let Some(err) = &self.aborted {
+            return Err(err.clone());
+        }
+        if self.attached == 0 {
+            return Err("model stopped before returning a profile".into());
+        }
+        Ok(())
+    }
 }
 
 /// Profile delivery channel waking waiters on worker stop or error.
@@ -552,12 +624,7 @@ impl ProfileWait<'_> {
             if let Some(ranks) = s.ready.take() {
                 return Ok(ranks);
             }
-            if let Some(err) = &s.aborted {
-                return Err(err.clone());
-            }
-            if s.attached == 0 {
-                return Err("model stopped before returning a profile".into());
-            }
+            s.alive()?;
             s = self.0.1.wait(s).unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -605,24 +672,13 @@ impl ProfileBus {
     /// Rejects dead or aborted workers before a measure runs.
     pub fn check(&self) -> Result<(), String> {
         let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(err) = &s.aborted {
-            return Err(err.clone());
-        }
-        if s.attached == 0 {
-            return Err("model stopped before returning a profile".into());
-        }
-        Ok(())
+        s.alive()
     }
 
     /// Arms delivery for the profile flushed after the current hold.
     pub fn arm(&self) -> Result<ProfileWait<'_>, String> {
         let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(err) = &s.aborted {
-            return Err(err.clone());
-        }
-        if s.attached == 0 {
-            return Err("model stopped before returning a profile".into());
-        }
+        s.alive()?;
         s.ready = None;
         s.waiting = true;
         Ok(ProfileWait(self))

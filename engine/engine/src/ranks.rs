@@ -1,12 +1,11 @@
 //! An engine as one rank of several.
 
 use crate::kept::Kept;
-use crate::lanes::{decode_patches, encode_patches};
 use crate::{Asks, Engine, Error, Head, Place, Row, VisualPrompt, VisualSpan};
 use tessera_engine_comm::{Backed, HostPool, Reader, Transport, Writer};
-use tessera_engine_hooks::open_rank;
+use tessera_engine_hooks as hooks;
 use tessera_graph::{Bf16, Graph};
-use tessera_kv::{DiskKv, DiskMsg, KvConfig, PageCopy, StoreStats, decode_msg};
+use tessera_kv::{DiskKv, DiskMsg, KvConfig, StoreStats, decode_msg};
 use tessera_lower::{Recipe, Settings, Wants};
 use tessera_run::{Profile, Ranks, Run};
 
@@ -19,32 +18,58 @@ pub(crate) use variants::{
     ProfileCarry, ProfileMode, Variant, Variants, bucket_ranks, build_owned, build_split,
     graph_row_cap, order_free, pick_graph, row_bucket_capped, zigzag_order,
 };
-use variants::{
-    decode_copies, decode_profile_mode, encode_copies, encode_periodic_on, merge_ranks, single_rank,
-};
+use variants::{decode_profile_mode, encode_periodic_on, merge_ranks, single_rank};
 
 impl Engine {
     /// Opens the rank `sums` names. Launches cross on `control`.
     pub fn open_ranked<T: Transport + 'static>(
         graph: Graph,
         context: usize,
+        at: (&Recipe, &Settings),
+        place: Place,
+        sums: T,
+        control: Box<dyn Transport>,
+    ) -> Result<Self, Error> {
+        Self::open_ranked_with(graph, context, at, place, sums, control, None)
+    }
+
+    /// As `open_ranked`, with each rank bounding its own KV heads.
+    pub fn open_ranked_bounded<T: Transport + 'static>(
+        graph: Graph,
+        context: usize,
+        at: (&Recipe, &Settings),
+        place: Place,
+        sums: T,
+        control: Box<dyn Transport>,
+        bounded: hooks::BoundedKvConfig,
+    ) -> Result<Self, Error> {
+        Self::open_ranked_with(graph, context, at, place, sums, control, Some(bounded))
+    }
+
+    fn open_ranked_with<T: Transport + 'static>(
+        mut graph: Graph,
+        context: usize,
         (recipe, settings): (&Recipe, &Settings),
         mut place: Place,
         sums: T,
         control: Box<dyn Transport>,
+        bounded: Option<hooks::BoundedKvConfig>,
     ) -> Result<Self, Error> {
         place.rank = sums.rank();
         let grid = place.grid.take();
         place.settle(grid.as_deref(), &recipe.pins);
-        let run = |plan| open_rank(plan, settings, sums, grid);
-        let mut engine = Self::placed(graph, context, recipe, settings, Some(&place), run)?;
+        let plan = crate::bounded::rewrite(&mut graph, bounded.as_ref())?;
+        let run = |plan| hooks::open_rank(plan, settings, sums, grid);
+        let mut engine =
+            Self::placed_with(graph, context, recipe, settings, Some(&place), plan, run)?;
         engine.control = Some(control);
+        engine.check_bounded_layout()?;
         Ok(engine)
     }
 
     /// Waits for every rank to finish loading.
     pub fn ready(&mut self) -> Result<(), Error> {
-        crate::model::trim_heap();
+        crate::trim_heap();
         if self.owned_sync.is_some() {
             return self.sync_owned_attn();
         }
@@ -74,9 +99,12 @@ impl Engine {
                 let _ = self.disk_exec(d, false)?;
                 continue;
             }
-            let Some(t) = decode(&told) else {
+            if told.is_empty() {
                 return Ok(None);
-            };
+            }
+            let t = hooks::decode_launch(&told).ok_or(Error::Wire)?;
+            self.check_launch(&t.rows, &t.picks, &t.head)?;
+            self.check_state_ops(&t.state_ops)?;
             if let (Some(lanes), false) = (&mut self.lanes, t.patches.is_empty()) {
                 lanes.apply(&t.patches);
             }
@@ -88,25 +116,49 @@ impl Engine {
                     }
                 }
             }
+            self.replay_state_ops(&t.state_ops)?;
+            self.follow_bounded(&t.rows)?;
             self.run(&t.rows, &t.picks, t.head, t.wants)?;
+            self.commit_bounded(&t.rows);
             self.report();
         }
     }
 
     /// Ends each other rank's `follow`.
     pub fn dismiss(&mut self) -> Result<(), Error> {
+        self.flush_state_ops()?;
         self.told(&[]).map(|_| ())
     }
 
     /// Rank 0 hands `ask` to each other rank's `heed`.
     pub fn tune_ranks(&mut self, ask: &[u8]) -> Result<(), Error> {
-        match &self.control {
-            Some(control) if control.rank() == 0 => {}
-            _ => return Ok(()),
+        if !self.is_lead() {
+            return Ok(());
         }
+        self.flush_state_ops()?;
         let mut tagged = TUNE.to_le_bytes().to_vec();
         tagged.extend_from_slice(ask);
         self.round(&tagged).map(drop)
+    }
+
+    /// Replays queued state ops before a control transition.
+    fn flush_state_ops(&mut self) -> Result<(), Error> {
+        if !self.is_lead() {
+            return Ok(());
+        }
+        let ops = self.pending_state_ops.as_ref().ok_or(Error::Wire)?;
+        if !ops.is_empty() {
+            self.round(&hooks::encode_state_frame(STATE_OPS, ops))?;
+            self.pending_state_ops = Some(Vec::new());
+        }
+        Ok(())
+    }
+
+    /// Checks rows, entry, picks, and head before launching.
+    pub(crate) fn check_launch(&self, r: &[Row], p: &[u32], h: &Head) -> Result<(), Error> {
+        self.check_rows(r)?;
+        self.entry(h)?;
+        hooks::check_launch_head(r.len(), p, h, self.words, self.edit_cap)
     }
 
     /// Every rank's verdict on a tune. The first refusal wins.
@@ -241,14 +293,21 @@ impl Engine {
         let mut mine = mine.to_vec();
         loop {
             let told = self.round(&mine)?;
-            let Some((tag, rest)) = told.split_first_chunk::<4>() else {
+            if told.is_empty() {
                 return Ok(Heard::Launch(told));
-            };
+            }
+            let (tag, rest) = told.split_first_chunk::<4>().ok_or(Error::Wire)?;
             match u32::from_le_bytes(*tag) {
-                LAUNCH => return Ok(Heard::Launch(rest.to_vec())),
+                LAUNCH if !rest.is_empty() => return Ok(Heard::Launch(rest.to_vec())),
                 TUNE => return Ok(Heard::Tune(rest.to_vec())),
                 SET_VISUAL => self.apply_visual(rest),
-                tag => self.profile_ranked(tag == PROFILE_ON, rest),
+                BOUNDED_OPS => self.apply_bounded(rest)?,
+                RESIZE_KV => self.apply_kv_resize(rest)?,
+                STATE_OPS => {
+                    self.replay_state_ops(&hooks::decode_state_frame(rest).ok_or(Error::Wire)?)?
+                }
+                tag @ (PROFILE_ON | PROFILE_OFF) => self.profile_ranked(tag == PROFILE_ON, rest),
+                _ => return Err(Error::Wire),
             }
             mine = self
                 .held
@@ -258,7 +317,7 @@ impl Engine {
     }
 
     /// One exchange. Rank 0 prints its held profile.
-    fn round(&mut self, mine: &[u8]) -> Result<Vec<u8>, Error> {
+    pub(crate) fn round(&mut self, mine: &[u8]) -> Result<Vec<u8>, Error> {
         self.sync_owned_attn()?;
         let Some(control) = &mut self.control else {
             return Ok(Vec::new());
@@ -537,29 +596,36 @@ impl Engine {
     /// Rank 0 tells the others its launch and changed table.
     pub(super) fn announce(
         &mut self,
-        rows: &[Row],
-        picks: &[u32],
-        head: &Head,
-        wants: Wants,
+        r: &[Row],
+        p: &[u32],
+        h: &Head,
+        w: Wants,
     ) -> Result<(), Error> {
-        match &self.control {
-            Some(control) if control.rank() == 0 => {}
-            _ => return Ok(()),
+        if !self.is_lead() {
+            return Ok(());
         }
+        self.pending_state_ops.as_ref().ok_or(Error::Wire)?;
+        self.flush_bounded()?;
         if self.carry.sync_periodic {
             self.carry.sync_periodic = false;
             if let Some(ProfileMode::Periodic { every, done, .. }) = self.profile {
                 self.round(&encode_periodic_on(PROFILE_ON, every, done))?;
             }
         }
-        let patches = self
-            .lanes
-            .as_ref()
-            .map(crate::lanes::Lanes::pending)
-            .unwrap_or_default();
-        let copies = std::mem::take(&mut self.pending_copies);
-        let bytes = encode(rows, picks, head, wants, &patches, &copies);
-        self.told(&bytes).map(|_| ())
+        let patch = self.lanes.as_ref().map(|l| l.pending()).unwrap_or_default();
+        let o = self.pending_state_ops.as_ref().ok_or(Error::Wire)?;
+        self.told(&hooks::encode_launch(
+            r,
+            p,
+            h,
+            w,
+            &patch,
+            &self.pending_copies,
+            o,
+        ))?;
+        self.pending_copies.clear();
+        self.pending_state_ops = Some(Vec::new());
+        Ok(())
     }
 
     /// Default paged KV layout for disk caching.
@@ -706,7 +772,8 @@ impl Engine {
         let mut d = d.map_err(Error::Store)?;
         let mut recipe = self.device.recipe();
         recipe.sums = self.sums.clone();
-        d.reseed(crate::recipe_key::recipe_words(&recipe, &self.graph).as_deref());
+        use tessera_engine_hooks::recipe_key::recipe_words;
+        d.reseed(recipe_words(&recipe, &self.graph).as_deref());
         self.disk = Some(d);
         Ok(())
     }
@@ -718,6 +785,7 @@ impl Engine {
 
     /// Runs a disk cache op locally, broadcasting when `lead`.
     pub(crate) fn disk_exec(&mut self, msg: DiskMsg, lead: bool) -> Result<usize, Error> {
+        self.pending_state_ops.as_ref().ok_or(Error::Wire)?;
         if msg.is_empty() || self.disk.is_none() {
             return Ok(0);
         }
@@ -841,6 +909,9 @@ const PROFILE_ON: u32 = 1;
 const PROFILE_OFF: u32 = 2;
 const SET_VISUAL: u32 = 3;
 const TUNE: u32 = 4;
+pub(crate) const RESIZE_KV: u32 = 5;
+const STATE_OPS: u32 = 6;
+pub(crate) const BOUNDED_OPS: u32 = 7;
 
 /// One word from rank 0 to another rank.
 enum Heard {
@@ -913,80 +984,4 @@ pub(crate) fn decode_visual(bytes: &[u8]) -> Option<(u32, Option<VisualPrompt>)>
             spans,
         }),
     ))
-}
-
-/// A launch as words: head, wants, patches, copies, rows, picks.
-fn encode(
-    rows: &[Row],
-    picks: &[u32],
-    head: &Head,
-    wants: Wants,
-    patches: &[(u32, &[u32])],
-    copies: &[(usize, PageCopy, Option<bool>)],
-) -> Vec<u8> {
-    let (tag, k, list, edits): (u32, usize, &[u32], &[u32]) = match head {
-        Head::Full(None) => (0, 0, &[], &[]),
-        Head::Full(Some(masks)) => (1, 0, masks, &[]),
-        Head::Sparse(ids, k) => (2, *k, ids, &[]),
-        Head::Edited(masks, edits, k) => (3, *k, masks, edits),
-    };
-    let pwords: usize = patches.iter().map(|(_, v)| 2 + v.len()).sum();
-    let cwords = 1 + copies.len() * 5;
-    let count = 8 + pwords + cwords + rows.len() * 3 + picks.len() + list.len() + edits.len();
-    let mut words = Writer(Vec::with_capacity(count * 4));
-    words.u32(tag).u32(k as u32).u32(wants.0);
-    encode_patches(&mut words, patches);
-    encode_copies(&mut words, copies);
-    words.u32((rows.len() * 3) as u32);
-    for r in rows {
-        words.u32(r.slot).u32(r.token).u32(r.position);
-    }
-    words.u32s(picks).u32s(list).u32s(edits);
-    words.0
-}
-
-/// One launch from rank 0.
-struct Told {
-    rows: Vec<Row>,
-    picks: Vec<u32>,
-    head: Head,
-    wants: Wants,
-    /// Changed page-table slices, empty if unchanged.
-    patches: Vec<(u32, Vec<u32>)>,
-    /// COW tail-page copies to run before the launch.
-    copies: Vec<(usize, PageCopy, Option<bool>)>,
-}
-
-/// The launch `bytes` hold, if they hold one.
-fn decode(bytes: &[u8]) -> Option<Told> {
-    let mut words = Reader(bytes);
-    let (tag, k) = (words.u32()?, words.u32()?);
-    let wants = Wants(words.u32()?);
-    let patches = decode_patches(&mut words)?;
-    let copies = decode_copies(&mut words)?;
-    let count = words.u32()? as usize;
-    let mut raw = Reader(words.take(count.checked_mul(4)?)?);
-    let mut rows = Vec::with_capacity(count / 3);
-    for _ in 0..count / 3 {
-        rows.push(Row {
-            slot: raw.u32()?,
-            token: raw.u32()?,
-            position: raw.u32()?,
-        });
-    }
-    let (picks, list, edits) = (words.u32s()?, words.u32s()?, words.u32s()?);
-    let head = match tag {
-        0 => Head::Full(None),
-        1 => Head::Full(Some(list)),
-        3 => Head::Edited(list, edits, k as usize),
-        _ => Head::Sparse(list, k as usize),
-    };
-    Some(Told {
-        rows,
-        picks,
-        head,
-        wants,
-        patches,
-        copies,
-    })
 }

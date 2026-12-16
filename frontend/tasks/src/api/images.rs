@@ -213,12 +213,18 @@ pub trait GenerateImage: Send + Sync {
     }
 
     fn sizes(&self) -> Sizes;
-    /// `n` pictures, `size` a side, repeatable from `seed`.
-    fn generate(&self, prompt: &str, n: usize, seed: u64, size: usize)
-    -> Result<Vec<Image>, Error>;
+    /// `n` pictures of `[width, height]` pixels, repeatable from `seed`.
+    fn generate(
+        &self,
+        prompt: &str,
+        n: usize,
+        seed: u64,
+        size: [usize; 2],
+    ) -> Result<Vec<Image>, Error>;
 
-    /// Whether this painter accepts arbitrary `WxH` rectangular sizes.
-    fn supports_rect(&self) -> bool {
+    /// Whether this painter reads all of an [`ImageRequest`].
+    // Else only the prompt, count, seed and size.
+    fn takes_requests(&self) -> bool {
         false
     }
 
@@ -267,11 +273,8 @@ pub trait GenerateImage: Send + Sync {
             return Err(InvalidRequest("this image model takes one prompt".into()).into());
         }
         let s = self.sizes();
-        let side = match req.size {
-            Some((w, h)) if w == h => s.square(w).map_err(Error::from)?,
-            Some(_) => return Err("this image model only supports square sizes".into()),
-            None => s.default,
-        };
-        self.generate(&req.prompt, req.n, req.seed, side)
+        let (w, h) = req.size.unwrap_or((s.default, s.default));
+        let size = s.check(w, h).map_err(InvalidRequest)?;
+        self.generate(&req.prompt, req.n, req.seed, size)
     }
 }

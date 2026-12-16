@@ -37,11 +37,11 @@ pub(crate) const TWO_SHOT_BYTES: usize = 512 << 10;
 /// Single-lane inline-tail threshold for small one-shot mesh sums.
 pub(crate) const SINGLE_LANE_BYTES: usize = 128 << 10;
 /// Multi-rail single-lane threshold when peers do not divide lanes evenly.
-pub(crate) const MULTI_LANE_BYTES: usize = 64 << 10;
+pub(crate) const MULTI_LANE_BYTES: usize = 16 << 10;
 /// Two-rank multi-rail single-lane threshold.
 pub(crate) const TWO_RANK_BYTES: usize = 32 << 10;
 /// Single-CTA threshold for tiny one-shot sums.
-pub(crate) const SINGLE_CTA_BYTES: usize = 16 << 10;
+pub(crate) const SINGLE_CTA_BYTES: usize = 32 << 10;
 /// Maximum ranks supported by arx kernels.
 const MAX_RANKS: usize = 8;
 /// Flag bit in `lanes` arg selecting single-lane small-message send.
@@ -53,7 +53,7 @@ pub(crate) const PIPE_GATHER_BYTES: usize = 1 << 20;
 /// Ranks may still load when the first sum starts.
 const TIMEOUT: Duration = Duration::from_secs(300);
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "arx_sum";
     max_grid, knob 1..=256, dynamic;
     gather_max_grid, knob 1..=256, dynamic;
@@ -934,20 +934,19 @@ where
     fn prep_rs_scratch(&mut self, bytes: usize) -> Result<(), tessera_run::Error> {
         arx_err(self.prep_rs_scratch_inner(bytes))
     }
-
     fn rs_scratch(&self, bytes: usize) -> Option<u64> {
         self.rs_scratch_ptr(bytes)
     }
-
+    fn reclaim_scratch(&mut self) -> Result<(), tessera_run::Error> {
+        arx_err(self.reclaim_scratch_inner())
+    }
     fn supports_split_sum(&self, len: usize, wire: DType, _bf16: bool) -> bool {
         self.supports_split(len, wire)
     }
-
     fn sum_send(&mut self, op: SplitSum) -> Result<bool, tessera_run::Error> {
         self.check_wire(op.wire)?;
         arx_err(self.launch_sum_send(op))
     }
-
     fn sum_wait(&mut self, op: SplitSum) -> Result<bool, tessera_run::Error> {
         self.check_wire(op.wire)?;
         arx_err(self.launch_sum_wait(op))

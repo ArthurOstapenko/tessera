@@ -43,6 +43,54 @@ super::entry!(Entry {
     open,
 });
 
+/// A drafter shipped inside the target checkpoint.
+struct BuiltIn {
+    name: &'static str,
+    /// Whether the target checkpoint holds this drafter.
+    found: fn(&Options) -> Result<bool, String>,
+    /// Serves the target with this drafter at the `--mtp` depth.
+    open: fn(&Load, Settings, usize) -> Result<(), String>,
+}
+
+crate::adopt! {
+    /// Every built-in drafter linked into this server.
+    static BUILT_IN: Detect<BuiltIn>, key |b| b.name;
+}
+
+crate::scatter! {
+    #[scatter(BUILT_IN)]
+    static HY4_DFLY: BuiltIn = BuiltIn {
+        name: "DFly",
+        found: |o| {
+            tessera_bundle::hy4_dfly::is_dfly(&o.model, &o.config, o.manifest())
+                .map_err(|e| e.to_string())
+        },
+        open: open_hy4_dfly,
+    };
+}
+
+/// The target's built-in drafter. None means native MTP.
+fn built_in(o: &Options) -> Result<Option<&'static BuiltIn>, String> {
+    let mut held: Vec<&'static BuiltIn> = Vec::new();
+    for b in BUILT_IN.iter() {
+        if (b.found)(o)? {
+            held.push(b);
+        }
+    }
+    match held.as_slice() {
+        [] => Ok(None),
+        [b] => Ok(Some(*b)),
+        many => {
+            let names: Vec<&str> = many.iter().map(|b| b.name).collect();
+            Err(format!(
+                "{} holds several built-in drafters: {}",
+                o.model.display(),
+                names.join(", ")
+            ))
+        }
+    }
+}
+
 pub(super) fn draft_recipe(
     (o, s): (&Options, &Settings),
     pins: Pins,
@@ -319,6 +367,7 @@ fn serve_mtp(
         };
         return followed.map_err(|e| e.to_string());
     }
+    let _abort = tuner.as_deref().map(Tuner::guard);
     let mut jobs = served.queue(load);
     loop {
         let asked = match batched {
@@ -334,7 +383,7 @@ fn serve_mtp(
         let (Some(asked), Some(tuner), Some(kept)) = (asked, &tuner, &mut kept) else {
             break;
         };
-        let start = Instant::now();
+        let (start, reset) = (Instant::now(), asked.draft_reset);
         if asked.live {
             engine.set_knobs(&asked.recipe.shape);
             tuner.loaded_live(&asked.recipe, start.elapsed().as_secs_f64());
@@ -346,7 +395,8 @@ fn serve_mtp(
             only_live_spec(&kept.recipe, &asked.recipe),
             asked.draft.is_some(),
         );
-        if matches!(plan, ReloadPlan::DraftOnly | ReloadPlan::DraftThenLive)
+        if !asked.force
+            && matches!(plan, ReloadPlan::DraftOnly | ReloadPlan::DraftThenLive)
             && let Some(next_draft) = asked.draft
         {
             drop(drafter);
@@ -361,8 +411,9 @@ fn serve_mtp(
             let (d, d_now, err) = reopen(&kept.draft_recipe, next_draft, open_d)?;
             (drafter, kept.draft_recipe) = (d, d_now);
             if err.is_none() {
-                kept.draft_custom = true;
+                kept.draft_custom = !reset;
             }
+            tuner.mark_draft(kept.draft_custom);
             let applied_target = err.is_none() && plan == ReloadPlan::DraftThenLive;
             if applied_target {
                 engine.set_knobs(&asked.recipe.shape);
@@ -378,10 +429,13 @@ fn serve_mtp(
         let mut saved = engine.take_host_kv();
         drop((engine, drafter));
         let explicit_draft = asked.draft.as_ref();
+        let mut fallback = false;
         let open = |r: &Recipe| {
+            let fb = fallback;
+            fallback = true;
             let parts = (&kept.graph, &kept.weights, kept.ple.as_ref());
             let mut engine = open_engine(o, None, parts, r, settings)?;
-            let dr = if r == &kept.recipe {
+            let dr = if fb {
                 kept.draft_recipe.clone()
             } else if let Some(dr) = explicit_draft {
                 dr.clone()
@@ -403,8 +457,9 @@ fn serve_mtp(
         ((engine, drafter, dr), now, err) = reopen(&kept.recipe, asked.recipe, open)?;
         (kept.recipe, kept.draft_recipe) = (now, dr);
         if err.is_none() && explicit_draft.is_some() {
-            kept.draft_custom = true;
+            kept.draft_custom = !reset;
         }
+        tuner.mark_draft(kept.draft_custom);
         let draft_arg = Some((Probe::for_draft(drafter.probe_parts()), &kept.draft_recipe));
         tuner.loaded_pair(
             Some((&engine, &kept.recipe)),
@@ -475,13 +530,14 @@ fn mtp_depth(load: &Load) -> usize {
 
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let (o, depth) = (load.options, mtp_depth(load));
-    if tessera_bundle::hy4_dfly::is_dfly(&o.model, &o.config, o.manifest())
-        .map_err(|e| e.to_string())?
-    {
+    if let Some(b) = built_in(o)? {
         if mtp_auto(load) {
-            return Err("--mtp auto needs a native MTP layer. Give a depth for DFly.".into());
+            return Err(format!(
+                "--mtp auto needs a native MTP layer. Give a depth for {}.",
+                b.name
+            ));
         }
-        return open_hy4_dfly(load, settings, depth);
+        return (b.open)(load, settings, depth);
     }
     let b = begin(load, &settings, (false, false))?;
     let (target_links, draft_links) = split_links(b.links);
@@ -516,20 +572,26 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let (batched, tuned) = (slots > 1, load.on("--tune") && !o.ranks.follows());
     let graph = tuned.then(|| target.graph.clone());
     let draft_init = tuned.then(|| (Probe::for_draft(drafter.probe_parts()), &draft_recipe));
+    let draft_custom = o.draft_lower.is_some() || !o.draft_shapes.is_empty();
     let kept = (tuned && o.ranks.alone()).then(|| Kept {
         graph: target.graph.clone(),
         weights: std::mem::replace(&mut target.weights, Weights::Held(Vec::new())),
         ple: target.ple.clone(),
         recipe: recipe.clone(),
         draft_recipe: draft_recipe.clone(),
-        draft_custom: o.draft_lower.is_some() || !o.draft_shapes.is_empty(),
+        draft_custom,
         mtp_kv,
         layer: &layer,
     });
     let generate = front(load, b.mode, &engine, target, &settings)?;
     let at = graph.as_ref().map(|g| (g, &recipe));
     let reload = Some(ReloadMode::SpecFull);
-    let served = Served::new(load, generate, &mut engine, at, draft_init, batched, reload);
+    let recall = crate::recall::open(load, &settings)?;
+    let (served, live) = Served::new(load, generate, &mut engine, at, draft_init, batched, reload);
+    let served = (served.with_recall(recall), live);
+    if let Some(t) = served.0.tuner() {
+        t.mark_draft(draft_custom);
+    }
     serve_mtp(load, s, (engine, drafter), served, (depth, max_mtp), kept)
 }
 

@@ -1,10 +1,15 @@
 //! One served model over several ranks.
 
+use std::cell::RefCell;
 use std::net::{SocketAddr, TcpListener};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 use tessera_engine::DType;
-use tessera_engine::comm::{Error as CommError, Fabric, Transport};
+use tessera_engine::comm::{
+    CONTROL_CAPACITY, CONTROL_MAX_INLINE, ControlTransport, Error as CommError, Fabric, Transport,
+    Verbs,
+};
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::sums::Sum;
 use tessera_engine::{Engine, Graph, Grid, Knobs, MoeShard, Place, Recipe, Settings};
@@ -334,7 +339,7 @@ impl Ranks {
                 .map_err(|e| e.to_string())?;
             let link = resolve_link(&mut *met, Sums::Grid, &caps, Some(fabric))
                 .map_err(|e| e.to_string())?;
-            let both = join(met, None).map_err(|e| e.to_string())?;
+            let both = connect_links(met, Some(fabric), &steps)?;
             return Ok((both, steps, link));
         }
         let auto = self.sums == Sums::Auto;
@@ -374,8 +379,7 @@ impl Ranks {
         if self.rank == 0 {
             self.log_comms(auto, chosen, &grids, link);
         }
-        let fabric = matches!(grids, Grids::None).then_some(fabric).flatten();
-        let both = join(met, fabric).map_err(|e| e.to_string())?;
+        let both = connect_links(met, fabric, &grids)?;
         Ok((both, grids, link))
     }
 
@@ -400,10 +404,25 @@ impl Ranks {
         links: Option<Links>,
         graph: Graph,
         context: usize,
+        at: (&Recipe, &Settings),
+    ) -> Result<Engine, String> {
+        self.open_bounded(links, graph, context, at, None)
+    }
+
+    /// As `open`, bounding each rank's own KV heads.
+    pub(crate) fn open_bounded(
+        &self,
+        links: Option<Links>,
+        graph: Graph,
+        context: usize,
         (recipe, settings): (&Recipe, &Settings),
+        bounded: Option<tessera_engine::BoundedKvConfig>,
     ) -> Result<Engine, String> {
         let opened = match links {
-            None => Engine::open(graph, context, recipe, settings),
+            None => match bounded {
+                Some(cfg) => Engine::open_bounded(graph, context, recipe, settings, cfg),
+                None => Engine::open(graph, context, recipe, settings),
+            },
             Some(([sums, control], grids, link)) => {
                 let gpu = settings.gpu().is_some();
                 let place = Place::mesh(self.count(), self.parts.clone(), gpu).with_link(
@@ -436,8 +455,13 @@ impl Ranks {
                 let place = (place.with_grid(sums_grid))
                     .with_moe(self.moe)
                     .with_wire(self.sum_wire);
-                let opened =
-                    Engine::open_ranked(graph, context, (recipe, settings), place, sums, control);
+                let at = (recipe, settings);
+                let opened = match bounded {
+                    Some(cfg) => {
+                        Engine::open_ranked_bounded(graph, context, at, place, sums, control, cfg)
+                    }
+                    None => Engine::open_ranked(graph, context, at, place, sums, control),
+                };
                 opened.and_then(|mut e| {
                     steps.map(|g| e.persist(g)).transpose()?;
                     Ok(e)
@@ -445,6 +469,77 @@ impl Ranks {
             }
         };
         opened.map_err(|e| e.to_string())
+    }
+}
+
+/// One transport shared between `[sums, control]` holders taking turns.
+pub(crate) struct SharedControl(pub(crate) Rc<RefCell<Box<dyn Transport>>>);
+
+impl Transport for SharedControl {
+    fn rank(&self) -> u32 {
+        self.0.borrow().rank()
+    }
+
+    fn ranks(&self) -> u32 {
+        self.0.borrow().ranks()
+    }
+
+    fn max_exchange(&self) -> Option<usize> {
+        self.0.borrow().max_exchange()
+    }
+
+    fn exchange(&mut self, mine: &[u8]) -> Result<Vec<Vec<u8>>, CommError> {
+        self.0.borrow_mut().exchange(mine)
+    }
+}
+
+/// How `[sums, control]` transports attach to `fabric` alongside `grids`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ControlMode {
+    /// No RDMA fabric: share TCP sockets across sums and control.
+    HostOnly,
+    /// Host collectives over full-capacity RDMA verbs.
+    FullFabric,
+    /// GPU collectives active: keep a lightweight RDMA control fabric alive.
+    ControlFabric,
+}
+
+pub(crate) fn control_mode(has_grid: bool, has_fabric: bool) -> ControlMode {
+    match (has_fabric, has_grid) {
+        (false, _) => ControlMode::HostOnly,
+        (true, false) => ControlMode::FullFabric,
+        (true, true) => ControlMode::ControlFabric,
+    }
+}
+
+/// Connects `[sums, control]`, keeping RDMA control under GPU grids.
+fn connect_links(
+    mut met: Box<dyn Transport>,
+    fabric: Option<&Fabric>,
+    grids: &Grids,
+) -> Result<[Box<dyn Transport>; 2], String> {
+    match control_mode(!matches!(grids, Grids::None), fabric.is_some()) {
+        ControlMode::HostOnly => join(met, None).map_err(|e| e.to_string()),
+        ControlMode::FullFabric => join(met, fabric).map_err(|e| e.to_string()),
+        ControlMode::ControlFabric => {
+            let fabric = fabric.expect("fabric checked");
+            let (rank, ranks) = (met.rank(), met.ranks());
+            let verbs = Verbs::connect(rank, ranks, fabric, CONTROL_CAPACITY, &mut *met)
+                .map_err(|e| e.to_string())?;
+            if rank == 0 {
+                eprintln!(
+                    "rank 0: control over {} RDMA lanes ({CONTROL_MAX_INLINE}B inline)",
+                    fabric.lanes()
+                );
+            }
+            let ctl =
+                ControlTransport::new(verbs, met, CONTROL_MAX_INLINE).map_err(|e| e.to_string())?;
+            let shared: Rc<RefCell<Box<dyn Transport>>> = Rc::new(RefCell::new(Box::new(ctl)));
+            Ok([
+                Box::new(SharedControl(shared.clone())),
+                Box::new(SharedControl(shared)),
+            ])
+        }
     }
 }
 

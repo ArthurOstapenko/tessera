@@ -445,6 +445,7 @@ impl<'a> Tree<'a> {
                 own::slice_owned_args(&mut tree, g, n, &mut args, &mut sliced);
             }
             own::slice_matmul_k(&mut tree, g, n, &mut args);
+            own::slice_bias_heads(&mut tree, g, n, &mut args);
             let form = match &n.op {
                 Op::Weight(w) => base_pins.form(&g.weights[*w as usize].path),
                 Op::Input { .. } => tessera_codegen::form::of(n.ty.dtype),
@@ -547,7 +548,8 @@ impl<'a> Tree<'a> {
                     let mut plain = a.clone();
                     plain.picked = false;
                     let mut kept = args[..5].to_vec();
-                    for i in a.sinks_arg().into_iter().chain(a.rel_bias_arg()) {
+                    let extra = [a.sinks_arg(), a.rel_bias_arg(), a.slot_bias_arg()];
+                    for i in extra.into_iter().flatten() {
                         kept.push(args[i]);
                     }
                     push(Term::Op(Op::Attend(plain)), kept, form)
@@ -684,37 +686,28 @@ impl<'a> Tree<'a> {
 
     /// Per-rank column widths for an uneven `AllGather`, empty when uniform.
     pub(crate) fn gather_widths(&self, src: T, t: T, cols: usize) -> Vec<usize> {
-        if self.parts.ranks() <= 1 || cols == 0 {
-            return Vec::new();
-        }
-        let (n, src_node) = (self.node(t), self.node(src));
-        let g_id = if src_node.from != n.from {
-            src_node.from
-        } else {
-            let Some(&first) = self.g.node(n.from).args.first() else {
-                return Vec::new();
+        let widths = || -> Option<Vec<usize>> {
+            let (n, src_node) = (self.node(t), self.node(src));
+            let g_id = match src_node.from != n.from {
+                true => src_node.from,
+                false => *self.g.node(n.from).args.first()?,
             };
-            first
+            let g_src = self.g.node(g_id);
+            let last = g_src.ty.rank().saturating_sub(1) as u32;
+            let counts = match g_src.ty.placement {
+                Placement::Split { axis, groups } if axis == last => {
+                    self.parts.split_counts(cols, groups)?
+                }
+                _ => return None,
+            };
+            let my_w = src_node.shape.last().copied().unwrap_or(0);
+            let valid = counts.len() == self.parts.ranks()
+                && counts.iter().sum::<usize>() == cols
+                && counts.get(self.rank as usize) == Some(&my_w);
+            (valid && counts.iter().any(|&w| w != my_w)).then_some(counts)
         };
-        let g_src = self.g.node(g_id);
-        let last = g_src.ty.rank().saturating_sub(1) as u32;
-        let Placement::Split { axis, groups } = g_src.ty.placement else {
-            return Vec::new();
-        };
-        if axis != last {
-            return Vec::new();
-        }
-        let Some(counts) = self.parts.split_counts(cols, groups) else {
-            return Vec::new();
-        };
-        let my_w = src_node.shape.last().copied().unwrap_or(0);
-        let valid = counts.len() == self.parts.ranks()
-            && counts.iter().sum::<usize>() == cols
-            && counts.get(self.rank as usize) == Some(&my_w);
-        if !valid || counts.iter().all(|&w| w == my_w) {
-            return Vec::new();
-        }
-        counts
+        let multi = self.parts.ranks() > 1 && cols > 0;
+        multi.then(widths).flatten().unwrap_or_default()
     }
 
     pub fn len(&self) -> usize {

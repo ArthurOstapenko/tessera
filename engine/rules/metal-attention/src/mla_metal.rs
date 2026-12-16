@@ -1,5 +1,6 @@
 //! Native Metal grouped-Q split-K MLA attention kernels.
 
+use crate::attn_metal::lead_args;
 use crate::indexer_metal::{k_fmt_idx, kept_params, plain_fmt};
 use tessera_codegen::kept::{Dense, Layout};
 use tessera_graph::{Op, Order, View};
@@ -8,7 +9,7 @@ use tessera_lower::{
     Arg, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
 };
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "mla_metal";
     splits, knob 1..=32, unset;
     split_goal, knob 1..=256, dynamic;
@@ -265,18 +266,8 @@ fn mla_launches(k: &MetalMla, step: &Step) -> Vec<Launch> {
         | (q_fmt << 4)
         | (out_fmt << 6)
         | (sinks_fmt << 8);
-    let args = vec![
-        step.read(0),
-        step.read(1),
-        step.read(2),
-        step.read(3),
-        step.read(4),
-        step.read(5),
-        page_table,
-        step.out(),
-        Arg::value(&s.scale),
-        Arg::count(s.rows),
-        Arg::size(s.keys),
+    let mut args = lead_args(step, 6, page_table, &s.scale, s.rows, s.keys);
+    args.extend([
         Arg::count(s.heads),
         Arg::count(s.width),
         Arg::count(s.out_width),
@@ -288,7 +279,7 @@ fn mla_launches(k: &MetalMla, step: &Step) -> Vec<Launch> {
         Arg::count(page_shift),
         Arg::count(page_mask),
         Arg::count(flags),
-    ];
+    ]);
     let shape = Shape::Grid {
         across: s.splits,
         down: s.rows * s.hgroups(),
@@ -438,7 +429,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     };
     let (q, k, v) = (node.args[0], node.args[1], node.args[2]);
-    if !a.ragged || a.tree || k != v {
+    if !a.ragged || a.tree || a.slot_bias || k != v {
         return None;
     }
     let (&[rows, heads, width], &[_, most, kv_heads, kw]) =

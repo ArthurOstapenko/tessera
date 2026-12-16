@@ -9,7 +9,7 @@ mod near;
 mod stage;
 mod top;
 
-pub use attend::{Attend, Delta, GroupIndex, Ssm, peel_row_slice};
+pub use attend::{Attend, Delta, GroupIndex, Hits, Ssm, peel_row_slice};
 pub use chain::Chain;
 pub use coded::{Coded, group_launch, group_load};
 pub use gather::Gather;

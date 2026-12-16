@@ -19,13 +19,19 @@ const DENSE: [&str; 11] = [
 const MOE: [&str; 7] = [
     "mla", "kimi_k31", "ernie55", "glm53f", "hy4", "inkling2", "ergo",
 ];
-const FACADE: [&str; 8] = [
+const FACADE: [&str; 14] = [
     "eg2",
     "flux2",
+    "flux3",
+    "minimax_h3",
+    "minimax_h3_audio",
+    "minimax_h3_vae",
     "nemotron3_diarization",
     "nemotron_asr_stream",
     "nemotron_parse",
     "qwen3_vl",
+    "qwen_image",
+    "qwen_image_vae",
     "silero_vad",
     "vae",
 ];
@@ -43,6 +49,8 @@ fn families_register() {
     let mut audio: Vec<_> = AUDIO_LOADERS.iter().map(|l| l.kind).collect();
     audio.sort_unstable();
     assert_eq!(audio, ["nemotron_transcribe", "qwen3_asr"]);
+    let img_in = tessera_overlay::mapped_targets("lora_unet_img_in");
+    assert_eq!(img_in[0].0, "x_embedder.weight");
     assert!(rules(include_str!("../names/qwen3_vl.json")).unwrap().len() >= 40);
     let renderers: Vec<_> = RENDERERS.iter().map(|r| r.name()).collect();
     assert_eq!(renderers, ["kimi_k3"]);

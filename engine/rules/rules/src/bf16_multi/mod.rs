@@ -20,7 +20,7 @@ tessera_device::device_module!(
 );
 tessera_device::device_module!(rocm_text = Rocm("bf16_multi.kernel", SRC, &[]));
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "cuda_bf16_multi" as MultiTune;
     warps = 8, knob 1..=16;
     narrow_warps = 4, knob 1..=16;
@@ -96,7 +96,7 @@ tessera_lower::knob_table! {
     load_key = load_key((
         (self.rows, self.count, self.ns, self.k, self.narrow, self.swiglu),
         (self.x_bf16, self.y_mask, self.warps, self.min_blocks, self.rocm),
-        (self.coop, self.max_groups, self.rocm_waves, self.unroll2),
+        (self.coop, self.max_groups, self.rocm_waves, self.unroll2, self.narrow_cols),
     )),
 )]
 struct Bf16Multi {
@@ -118,6 +118,7 @@ struct Bf16Multi {
     max_groups: usize,
     rocm_waves: Option<usize>,
     unroll2: bool,
+    narrow_cols: usize,
 }
 
 impl Bf16Multi {
@@ -150,7 +151,7 @@ fn multi_needs(k: &Bf16Multi) -> Needs {
     } else {
         (
             if k.narrow {
-                k.warps * k.rows * if k.swiglu { 8 } else { 4 }
+                k.warps * k.rows * k.narrow_cols * if k.swiglu { 8 } else { 4 }
             } else {
                 0
             },
@@ -215,6 +216,7 @@ fn multi_source(k: &Bf16Multi) -> Source {
     if k.rocm {
         let mut defs = vec![w_def];
         defs.extend((k.rows != 1).then_some(("BM_ROWS", k.rows)));
+        defs.extend((k.narrow && k.narrow_cols > 1).then_some(("BM_NARROW_COLS", k.narrow_cols)));
         defs.extend(k.rocm_waves.map(|w| ("BM_WAVES", w)));
         Source::rocm(cuda_prefixed(rocm_text(), defs), entry)
     } else {
@@ -240,7 +242,7 @@ fn multi_shape(k: &Bf16Multi) -> Shape {
         };
     }
     let across = if k.narrow {
-        k.total_n()
+        k.total_n().div_ceil(k.narrow_cols)
     } else {
         k.total_n().div_ceil(k.warps)
     };
@@ -297,7 +299,7 @@ fn multi_load(k: &Bf16Multi, _: usize) -> Option<Load> {
     let total_n = k.total_n();
     let threads = k.warps * 32;
     let groups = if k.narrow {
-        total_n
+        total_n.div_ceil(k.narrow_cols)
     } else {
         total_n.div_ceil(k.warps)
     };
@@ -341,26 +343,26 @@ fn multi_load(k: &Bf16Multi, _: usize) -> Option<Load> {
         written,
         flight: 512.0 * dual,
         group_bytes: if k.narrow {
-            (k.warps * k.rows * if k.swiglu { 8 } else { 4 }) as f64
+            (k.warps * k.rows * k.narrow_cols * if k.swiglu { 8 } else { 4 }) as f64
         } else {
             0.0
         },
     })
 }
 
-struct Site {
-    out: T,
-    mat: T,
-    x: T,
-    w: T,
-    rows: usize,
-    n: usize,
-    k: usize,
-    x_bf16: bool,
-    y_bf16: bool,
-    mode: u32,
-    a: f32,
-    b: f32,
+pub(crate) struct Site {
+    pub(crate) out: T,
+    pub(crate) mat: T,
+    pub(crate) x: T,
+    pub(crate) w: T,
+    pub(crate) rows: usize,
+    pub(crate) n: usize,
+    pub(crate) k: usize,
+    pub(crate) x_bf16: bool,
+    pub(crate) y_bf16: bool,
+    pub(crate) mode: u32,
+    pub(crate) a: f32,
+    pub(crate) b: f32,
 }
 
 fn sole_reader(tree: &Tree, t: T) -> Option<T> {
@@ -372,8 +374,19 @@ fn sole_reader(tree: &Tree, t: T) -> Option<T> {
         .find(|&u| tree.node(u).args.contains(&t))
 }
 
-fn match_site(tree: &Tree, at: T, want_x: Option<T>) -> Option<Site> {
+pub(crate) fn match_site(
+    tree: &Tree,
+    at: T,
+    want_x: Option<T>,
+    w_form: &str,
+    k_align: usize,
+    max_rows: usize,
+    f32_io: bool,
+) -> Option<Site> {
     let y_bf16 = plain_bf16(tree.node(at).form)?;
+    if f32_io && y_bf16 {
+        return None;
+    }
     let (mat, mode, a, b) = gemv_epilogue(tree, at)?;
     let mnode = tree.node(mat);
     if mnode.term != Term::Op(Op::Matmul) {
@@ -383,19 +396,22 @@ fn match_site(tree: &Tree, at: T, want_x: Option<T>) -> Option<Site> {
     if want_x.is_some_and(|wx| wx != x) {
         return None;
     }
-    if !tree.leaf(w) || tree.node(w).form.name() != BF16_FORM.name() {
+    if !tree.leaf(w) || tree.node(w).form.name() != w_form {
         return None;
     }
     let x_bf16 = plain_bf16(tree.node(x).form)?;
+    if f32_io && x_bf16 {
+        return None;
+    }
     let [n, k] = tree.node(w).shape[..] else {
         return None;
     };
     let rows = tree.elements(x).checked_div(k)?;
     if n == 0
         || k == 0
-        || !k.is_multiple_of(8)
+        || !k.is_multiple_of(k_align)
         || rows == 0
-        || rows > MAX_NARROW_ROWS
+        || rows > max_rows
         || tree.elements(x) != rows * k
         || tree.elements(at) != rows * n
     {
@@ -425,8 +441,15 @@ fn match_site(tree: &Tree, at: T, want_x: Option<T>) -> Option<Site> {
     })
 }
 
-fn find_group(tree: &Tree, at: T) -> Option<Vec<Site>> {
-    let first = match_site(tree, at, None)?;
+pub(crate) fn find_group_for(
+    tree: &Tree,
+    at: T,
+    w_form: &str,
+    k_align: usize,
+    max_rows: usize,
+    f32_io: bool,
+) -> Option<Vec<Site>> {
+    let first = match_site(tree, at, None, w_form, k_align, max_rows, f32_io)?;
     let want_c = tree.compute_at(first.mat);
     let mut group = Vec::with_capacity(MAX_OUTS);
     let x_id = first.x;
@@ -437,7 +460,7 @@ fn find_group(tree: &Tree, at: T) -> Option<Vec<Site>> {
     let floor = (x_id.0 + 1).max(at.0.saturating_sub(256));
     for i in (floor..at.0).rev() {
         let t = T(i);
-        let Some(s) = match_site(tree, t, Some(x_id)) else {
+        let Some(s) = match_site(tree, t, Some(x_id), w_form, k_align, max_rows, f32_io) else {
             continue;
         };
         if s.rows != rows
@@ -459,6 +482,10 @@ fn find_group(tree: &Tree, at: T) -> Option<Vec<Site>> {
     }
     let min_outs = if rows == 1 { 2 } else { 1 };
     (group.len() >= min_outs).then_some(group)
+}
+
+fn find_group(tree: &Tree, at: T) -> Option<Vec<Site>> {
+    find_group_for(tree, at, BF16_FORM.name(), 8, MAX_NARROW_ROWS, false)
 }
 
 fn match_swiglu(tree: &Tree, at: T, rocm: bool) -> Option<Draft> {
@@ -564,6 +591,7 @@ fn match_swiglu(tree: &Tree, at: T, rocm: bool) -> Option<Draft> {
             max_groups,
             rocm_waves,
             unroll2: false,
+            narrow_cols: 1,
         };
         let reads = vec![Read::Node(gx), Read::Node(wg), Read::Node(wu)];
         return Some(Draft::new(kernel, reads, rows * gn));
@@ -627,6 +655,17 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
         y_mask |= u32::from(s.y_bf16) << idx;
         reads.push(Read::Node(s.w));
     }
+    let narrow_cols = if rocm
+        && narrow
+        && !coop
+        && tree.chip.starts_with("gfx12")
+        && (2..=8).contains(&rows)
+        && total_n >= 128
+    {
+        2
+    } else {
+        1
+    };
     let kernel = Bf16Multi {
         rows,
         count: group.len() as u8,
@@ -646,6 +685,7 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
         max_groups,
         rocm_waves,
         unroll2,
+        narrow_cols,
     };
     let mut draft = Draft::new(kernel, reads, rows * ns[0]);
     for s in &group[1..] {

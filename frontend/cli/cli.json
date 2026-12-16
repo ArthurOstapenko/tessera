@@ -134,6 +134,22 @@
           "takes": false
         },
         {
+          "flag": "--bounded-kv",
+          "takes": true
+        },
+        {
+          "flag": "--bounded-kv-prefix",
+          "takes": true
+        },
+        {
+          "flag": "--bounded-kv-bias-scale",
+          "takes": true
+        },
+        {
+          "flag": "--bounded-kv-pool",
+          "takes": true
+        },
+        {
           "flag": "--reuse-prefix",
           "takes": false
         },
@@ -155,6 +171,30 @@
         },
         {
           "flag": "--vision-path",
+          "takes": true
+        },
+        {
+          "flag": "--recall-store",
+          "takes": true
+        },
+        {
+          "flag": "--recall-tier",
+          "takes": true
+        },
+        {
+          "flag": "--recall-lru-mb",
+          "takes": true
+        },
+        {
+          "flag": "--recall-embed",
+          "takes": true
+        },
+        {
+          "flag": "--recall-top-k",
+          "takes": true
+        },
+        {
+          "flag": "--recall-max-chars",
           "takes": true
         },
         {
@@ -342,15 +382,51 @@
           "takes": true
         },
         {
+          "flag": "--asr",
+          "takes": true
+        },
+        {
+          "flag": "--asr-manifest",
+          "takes": true
+        },
+        {
+          "flag": "--asr-batch",
+          "takes": true
+        },
+        {
+          "flag": "--asr-priority",
+          "takes": false
+        },
+        {
+          "flag": "--vad",
+          "takes": true
+        },
+        {
+          "flag": "--tts",
+          "takes": true
+        },
+        {
+          "flag": "--tts-manifest",
+          "takes": true
+        },
+        {
+          "flag": "--tts-context",
+          "takes": true
+        },
+        {
+          "flag": "--tts-slots",
+          "takes": true
+        },
+        {
+          "flag": "--live-tts-ahead-ms",
+          "takes": true
+        },
+        {
           "flag": "--voc-strides",
           "takes": true
         },
         {
           "flag": "--codec-path",
-          "takes": true
-        },
-        {
-          "flag": "--vad",
           "takes": true
         },
         {
@@ -636,6 +712,22 @@
           "takes": false
         },
         {
+          "flag": "--bounded-kv",
+          "takes": true
+        },
+        {
+          "flag": "--bounded-kv-prefix",
+          "takes": true
+        },
+        {
+          "flag": "--bounded-kv-bias-scale",
+          "takes": true
+        },
+        {
+          "flag": "--bounded-kv-pool",
+          "takes": true
+        },
+        {
           "flag": "--reuse-prefix",
           "takes": false
         },
@@ -657,6 +749,30 @@
         },
         {
           "flag": "--vision-path",
+          "takes": true
+        },
+        {
+          "flag": "--recall-store",
+          "takes": true
+        },
+        {
+          "flag": "--recall-tier",
+          "takes": true
+        },
+        {
+          "flag": "--recall-lru-mb",
+          "takes": true
+        },
+        {
+          "flag": "--recall-embed",
+          "takes": true
+        },
+        {
+          "flag": "--recall-top-k",
+          "takes": true
+        },
+        {
+          "flag": "--recall-max-chars",
           "takes": true
         },
         {
@@ -844,15 +960,51 @@
           "takes": true
         },
         {
+          "flag": "--asr",
+          "takes": true
+        },
+        {
+          "flag": "--asr-manifest",
+          "takes": true
+        },
+        {
+          "flag": "--asr-batch",
+          "takes": true
+        },
+        {
+          "flag": "--asr-priority",
+          "takes": false
+        },
+        {
+          "flag": "--vad",
+          "takes": true
+        },
+        {
+          "flag": "--tts",
+          "takes": true
+        },
+        {
+          "flag": "--tts-manifest",
+          "takes": true
+        },
+        {
+          "flag": "--tts-context",
+          "takes": true
+        },
+        {
+          "flag": "--tts-slots",
+          "takes": true
+        },
+        {
+          "flag": "--live-tts-ahead-ms",
+          "takes": true
+        },
+        {
           "flag": "--voc-strides",
           "takes": true
         },
         {
           "flag": "--codec-path",
-          "takes": true
-        },
-        {
-          "flag": "--vad",
           "takes": true
         },
         {
@@ -1202,6 +1354,22 @@
           "takes": false
         },
         {
+          "flag": "--bounded-kv",
+          "takes": true
+        },
+        {
+          "flag": "--bounded-kv-prefix",
+          "takes": true
+        },
+        {
+          "flag": "--bounded-kv-bias-scale",
+          "takes": true
+        },
+        {
+          "flag": "--bounded-kv-pool",
+          "takes": true
+        },
+        {
           "flag": "--reuse-prefix",
           "takes": false
         },
@@ -1223,6 +1391,30 @@
         },
         {
           "flag": "--vision-path",
+          "takes": true
+        },
+        {
+          "flag": "--recall-store",
+          "takes": true
+        },
+        {
+          "flag": "--recall-tier",
+          "takes": true
+        },
+        {
+          "flag": "--recall-lru-mb",
+          "takes": true
+        },
+        {
+          "flag": "--recall-embed",
+          "takes": true
+        },
+        {
+          "flag": "--recall-top-k",
+          "takes": true
+        },
+        {
+          "flag": "--recall-max-chars",
           "takes": true
         },
         {
@@ -1410,15 +1602,51 @@
           "takes": true
         },
         {
+          "flag": "--asr",
+          "takes": true
+        },
+        {
+          "flag": "--asr-manifest",
+          "takes": true
+        },
+        {
+          "flag": "--asr-batch",
+          "takes": true
+        },
+        {
+          "flag": "--asr-priority",
+          "takes": false
+        },
+        {
+          "flag": "--vad",
+          "takes": true
+        },
+        {
+          "flag": "--tts",
+          "takes": true
+        },
+        {
+          "flag": "--tts-manifest",
+          "takes": true
+        },
+        {
+          "flag": "--tts-context",
+          "takes": true
+        },
+        {
+          "flag": "--tts-slots",
+          "takes": true
+        },
+        {
+          "flag": "--live-tts-ahead-ms",
+          "takes": true
+        },
+        {
           "flag": "--voc-strides",
           "takes": true
         },
         {
           "flag": "--codec-path",
-          "takes": true
-        },
-        {
-          "flag": "--vad",
           "takes": true
         },
         {
@@ -1726,6 +1954,22 @@
           "takes": false
         },
         {
+          "flag": "--bounded-kv",
+          "takes": true
+        },
+        {
+          "flag": "--bounded-kv-prefix",
+          "takes": true
+        },
+        {
+          "flag": "--bounded-kv-bias-scale",
+          "takes": true
+        },
+        {
+          "flag": "--bounded-kv-pool",
+          "takes": true
+        },
+        {
           "flag": "--reuse-prefix",
           "takes": false
         },
@@ -1747,6 +1991,30 @@
         },
         {
           "flag": "--vision-path",
+          "takes": true
+        },
+        {
+          "flag": "--recall-store",
+          "takes": true
+        },
+        {
+          "flag": "--recall-tier",
+          "takes": true
+        },
+        {
+          "flag": "--recall-lru-mb",
+          "takes": true
+        },
+        {
+          "flag": "--recall-embed",
+          "takes": true
+        },
+        {
+          "flag": "--recall-top-k",
+          "takes": true
+        },
+        {
+          "flag": "--recall-max-chars",
           "takes": true
         },
         {
@@ -1934,15 +2202,51 @@
           "takes": true
         },
         {
+          "flag": "--asr",
+          "takes": true
+        },
+        {
+          "flag": "--asr-manifest",
+          "takes": true
+        },
+        {
+          "flag": "--asr-batch",
+          "takes": true
+        },
+        {
+          "flag": "--asr-priority",
+          "takes": false
+        },
+        {
+          "flag": "--vad",
+          "takes": true
+        },
+        {
+          "flag": "--tts",
+          "takes": true
+        },
+        {
+          "flag": "--tts-manifest",
+          "takes": true
+        },
+        {
+          "flag": "--tts-context",
+          "takes": true
+        },
+        {
+          "flag": "--tts-slots",
+          "takes": true
+        },
+        {
+          "flag": "--live-tts-ahead-ms",
+          "takes": true
+        },
+        {
           "flag": "--voc-strides",
           "takes": true
         },
         {
           "flag": "--codec-path",
-          "takes": true
-        },
-        {
-          "flag": "--vad",
           "takes": true
         },
         {
@@ -2108,6 +2412,10 @@
           "takes": true
         },
         {
+          "flag": "--api-key",
+          "takes": true
+        },
+        {
           "flag": "--profile-only",
           "takes": false
         },
@@ -2121,6 +2429,18 @@
         },
         {
           "flag": "--guard",
+          "takes": true
+        },
+        {
+          "flag": "--regime",
+          "takes": true
+        },
+        {
+          "flag": "--stages",
+          "takes": true
+        },
+        {
+          "flag": "--base",
           "takes": true
         },
         {
@@ -2161,6 +2481,14 @@
         },
         {
           "flag": "--json",
+          "takes": false
+        },
+        {
+          "flag": "--events-jsonl",
+          "takes": false
+        },
+        {
+          "flag": "--verbose",
           "takes": false
         },
         {
@@ -2268,6 +2596,22 @@
           "takes": false
         },
         {
+          "flag": "--bounded-kv",
+          "takes": true
+        },
+        {
+          "flag": "--bounded-kv-prefix",
+          "takes": true
+        },
+        {
+          "flag": "--bounded-kv-bias-scale",
+          "takes": true
+        },
+        {
+          "flag": "--bounded-kv-pool",
+          "takes": true
+        },
+        {
           "flag": "--reuse-prefix",
           "takes": false
         },
@@ -2289,6 +2633,30 @@
         },
         {
           "flag": "--vision-path",
+          "takes": true
+        },
+        {
+          "flag": "--recall-store",
+          "takes": true
+        },
+        {
+          "flag": "--recall-tier",
+          "takes": true
+        },
+        {
+          "flag": "--recall-lru-mb",
+          "takes": true
+        },
+        {
+          "flag": "--recall-embed",
+          "takes": true
+        },
+        {
+          "flag": "--recall-top-k",
+          "takes": true
+        },
+        {
+          "flag": "--recall-max-chars",
           "takes": true
         },
         {
@@ -2472,15 +2840,51 @@
           "takes": true
         },
         {
+          "flag": "--asr",
+          "takes": true
+        },
+        {
+          "flag": "--asr-manifest",
+          "takes": true
+        },
+        {
+          "flag": "--asr-batch",
+          "takes": true
+        },
+        {
+          "flag": "--asr-priority",
+          "takes": false
+        },
+        {
+          "flag": "--vad",
+          "takes": true
+        },
+        {
+          "flag": "--tts",
+          "takes": true
+        },
+        {
+          "flag": "--tts-manifest",
+          "takes": true
+        },
+        {
+          "flag": "--tts-context",
+          "takes": true
+        },
+        {
+          "flag": "--tts-slots",
+          "takes": true
+        },
+        {
+          "flag": "--live-tts-ahead-ms",
+          "takes": true
+        },
+        {
           "flag": "--voc-strides",
           "takes": true
         },
         {
           "flag": "--codec-path",
-          "takes": true
-        },
-        {
-          "flag": "--vad",
           "takes": true
         },
         {
@@ -2493,10 +2897,6 @@
         },
         {
           "flag": "--max-connections",
-          "takes": true
-        },
-        {
-          "flag": "--api-key",
           "takes": true
         },
         {
@@ -2645,6 +3045,90 @@
             {
               "flag": "--max-tokens",
               "takes": true
+            },
+            {
+              "flag": "--guided",
+              "takes": false
+            },
+            {
+              "flag": "--bounded-kv",
+              "takes": true
+            },
+            {
+              "flag": "--bounded-kv-prefix",
+              "takes": true
+            },
+            {
+              "flag": "--bounded-kv-bias-scale",
+              "takes": true
+            },
+            {
+              "flag": "--bounded-kv-pool",
+              "takes": true
+            },
+            {
+              "flag": "--reuse-prefix",
+              "takes": false
+            },
+            {
+              "flag": "--prefix-marks",
+              "takes": true
+            },
+            {
+              "flag": "--tune",
+              "takes": false
+            },
+            {
+              "flag": "--manifest",
+              "takes": true
+            },
+            {
+              "flag": "--weight-dtype",
+              "takes": true
+            },
+            {
+              "flag": "--vision-path",
+              "takes": true
+            },
+            {
+              "flag": "--recall-store",
+              "takes": true
+            },
+            {
+              "flag": "--recall-tier",
+              "takes": true
+            },
+            {
+              "flag": "--recall-lru-mb",
+              "takes": true
+            },
+            {
+              "flag": "--recall-embed",
+              "takes": true
+            },
+            {
+              "flag": "--recall-top-k",
+              "takes": true
+            },
+            {
+              "flag": "--recall-max-chars",
+              "takes": true
+            },
+            {
+              "flag": "--draft",
+              "takes": true
+            },
+            {
+              "flag": "--spec-adaptive",
+              "takes": false
+            },
+            {
+              "flag": "--spec-len",
+              "takes": true
+            },
+            {
+              "flag": "--mtp",
+              "takes": true
             }
           ],
           "words": true,
@@ -2654,6 +3138,90 @@
           "flags": [
             {
               "flag": "--max-tokens",
+              "takes": true
+            },
+            {
+              "flag": "--guided",
+              "takes": false
+            },
+            {
+              "flag": "--bounded-kv",
+              "takes": true
+            },
+            {
+              "flag": "--bounded-kv-prefix",
+              "takes": true
+            },
+            {
+              "flag": "--bounded-kv-bias-scale",
+              "takes": true
+            },
+            {
+              "flag": "--bounded-kv-pool",
+              "takes": true
+            },
+            {
+              "flag": "--reuse-prefix",
+              "takes": false
+            },
+            {
+              "flag": "--prefix-marks",
+              "takes": true
+            },
+            {
+              "flag": "--tune",
+              "takes": false
+            },
+            {
+              "flag": "--manifest",
+              "takes": true
+            },
+            {
+              "flag": "--weight-dtype",
+              "takes": true
+            },
+            {
+              "flag": "--vision-path",
+              "takes": true
+            },
+            {
+              "flag": "--recall-store",
+              "takes": true
+            },
+            {
+              "flag": "--recall-tier",
+              "takes": true
+            },
+            {
+              "flag": "--recall-lru-mb",
+              "takes": true
+            },
+            {
+              "flag": "--recall-embed",
+              "takes": true
+            },
+            {
+              "flag": "--recall-top-k",
+              "takes": true
+            },
+            {
+              "flag": "--recall-max-chars",
+              "takes": true
+            },
+            {
+              "flag": "--draft",
+              "takes": true
+            },
+            {
+              "flag": "--spec-adaptive",
+              "takes": false
+            },
+            {
+              "flag": "--spec-len",
+              "takes": true
+            },
+            {
+              "flag": "--mtp",
               "takes": true
             }
           ],
@@ -2710,6 +3278,10 @@
             },
             {
               "flag": "--change-ref",
+              "takes": true
+            },
+            {
+              "flag": "--manifest",
               "takes": true
             },
             {

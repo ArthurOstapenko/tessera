@@ -24,28 +24,38 @@ impl std::error::Error for Wrong {}
 pub(crate) fn sized(
     (size, ratio): (Option<&str>, Option<&str>),
     s: Sizes,
-    allow_rect: bool,
     allow_none: bool,
 ) -> Result<Option<(usize, usize)>, Response> {
     let Some(ratio) = ratio else {
-        return parse_size(size, s, allow_rect, allow_none);
+        return parse_size(size, s, allow_none);
     };
-    let wrong = |e: &str| bad(e, "aspect_ratio");
+    let terms = aspect_terms(size, ratio, s).map_err(|e| bad(e, "aspect_ratio"))?;
+    let size = aspect_size(terms, s.default * s.default).map_err(|e| bad(e, "aspect_ratio"))?;
+    Ok(Some(size))
+}
+
+/// The terms of `aspect_ratio`, as 16:9 or 16x9.
+pub fn aspect_terms(size: Option<&str>, ratio: &str, s: Sizes) -> Result<(u64, u64), String> {
     if size.is_some_and(|v| v != "auto") {
-        return Err(wrong("send `size` or `aspect_ratio`, not both"));
+        return Err("send `size` or `aspect_ratio`, not both".into());
     }
-    if !allow_rect {
-        return Err(wrong("this model makes square pictures: send `size`"));
+    if !s.rectangular {
+        return Err("this model makes square pictures: send `size`".into());
     }
     let terms = ratio.split_once(':').or_else(|| ratio.split_once('x'));
     let terms = terms.and_then(|(w, h)| Some((w.parse::<u64>().ok()?, h.parse::<u64>().ok()?)));
-    let Some(terms) = terms.filter(|&(w, h)| w > 0 && h > 0) else {
-        return Err(wrong(
-            "`aspect_ratio` must be two positive integers, as 16:9 or 16x9",
-        ));
+    let wrong = "`aspect_ratio` must be two positive integers, as 16:9 or 16x9";
+    terms.filter(|&(w, h)| w > 0 && h > 0).ok_or(wrong.into())
+}
+
+/// Aspect `w:h` within `pixels`, floored to multiples of `step`.
+pub fn aspect_within((w, h): (u64, u64), pixels: usize, step: usize) -> (usize, usize) {
+    // Exact integer square roots, floored to the step.
+    let side = |a: u64, b: u64| {
+        let root = (pixels as u128 * u128::from(a) / u128::from(b)).isqrt() as usize;
+        (root / step * step).max(step)
     };
-    let size = aspect_size(terms, s.default * s.default).map_err(|e| wrong(&e))?;
-    Ok(Some(size))
+    (side(w, h), side(h, w))
 }
 
 /// `stream` and `partial_images`, in OpenAI's range of 0 to 3.

@@ -1,8 +1,8 @@
 //! In-place recipe switching without weight reloads.
 
 use crate::{Engine, Error, Row, launch_of};
-use std::collections::{BTreeMap, HashMap};
-use tessera_lower::{Cache, Device, KeptInfo, Knobs, Plan, Recipe, Share, Slot};
+use std::collections::BTreeMap;
+use tessera_lower::{Cache, Device, KeptInfo, Knobs, Plan, Recipe, Slot};
 
 /// Single-row probe launch used when lowering a plan.
 pub(crate) const FIRST: [Row; 1] = [Row {
@@ -10,85 +10,6 @@ pub(crate) const FIRST: [Row; 1] = [Row {
     token: 0,
     position: 0,
 }];
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct WeightSpec {
-    arena: u32,
-    start: usize,
-    form: &'static str,
-    len: usize,
-    bytes: usize,
-    share: Option<Share>,
-    zone: u32,
-}
-
-/// Weight layouts held by the runner since initial open.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Loaded {
-    arenas: HashMap<u32, usize>,
-    weights: HashMap<(u32, Option<u8>), Vec<WeightSpec>>,
-}
-
-impl Loaded {
-    /// Records every weight slot of `plan`.
-    pub(crate) fn from_plan(plan: &Plan) -> Self {
-        let mut arenas = HashMap::new();
-        let mut weights: HashMap<(u32, Option<u8>), Vec<WeightSpec>> = HashMap::new();
-        for l in &plan.weights {
-            let arena = l.slot.buffer;
-            arenas
-                .entry(arena)
-                .or_insert_with(|| plan.buffers[arena as usize]);
-            let spec = WeightSpec {
-                arena,
-                start: l.slot.start(),
-                form: l.slot.form.name(),
-                len: l.slot.len,
-                bytes: l.bytes(),
-                share: l.share,
-                zone: plan.zone(arena),
-            };
-            let list = weights.entry((l.weight, l.part)).or_default();
-            if !list.contains(&spec) {
-                list.push(spec);
-            }
-        }
-        Self { arenas, weights }
-    }
-
-    /// Whether every weight arena of `plan` fits a loaded arena.
-    pub(crate) fn covers(&self, plan: &Plan) -> bool {
-        let mut by_buf: HashMap<u32, Vec<&tessera_lower::Loaded>> = HashMap::new();
-        for l in &plan.weights {
-            by_buf.entry(l.slot.buffer).or_default().push(l);
-        }
-        by_buf.into_iter().all(|(buf, entries)| {
-            let zone = plan.zone(buf);
-            let need = plan.buffers[buf as usize];
-            let first = entries[0];
-            let Some(places) = self.weights.get(&(first.weight, first.part)) else {
-                return false;
-            };
-            places.iter().any(|p| {
-                self.arenas.get(&p.arena).is_some_and(|&held| need <= held)
-                    && entries.iter().all(|l| {
-                        let want = WeightSpec {
-                            arena: p.arena,
-                            start: l.slot.start(),
-                            form: l.slot.form.name(),
-                            len: l.slot.len,
-                            bytes: l.bytes(),
-                            share: l.share,
-                            zone,
-                        };
-                        self.weights
-                            .get(&(l.weight, l.part))
-                            .is_some_and(|list| list.contains(&want))
-                    })
-            })
-        })
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct KeptSlot {
@@ -219,13 +140,14 @@ impl Engine {
         active: &Plan,
         (old_own, old_split): (usize, usize),
     ) -> Result<Option<Planned>, Error> {
-        let (sizes, _) = launch_of(
+        let (mut sizes, _) = launch_of(
             &FIRST,
             &[0],
             self.slots,
             self.context,
             self.row_bucket_ctx(),
         );
+        crate::bounded::add_frame_dim(&self.graph, &mut sizes);
         let next_device = self.device.clone().with(settled);
         let (new_own, new_split) = next_device.knobs.rank_thresholds();
         let owned_attn = self.used_attn || !self.runner.base().extra_weights.is_empty();
@@ -300,7 +222,8 @@ impl Engine {
             || self.disk.is_some()
             || pins_changed
             || kept_changed
-            || has_resident(active));
+            || has_resident(active)
+            || self.require_synced().is_err());
         let (knob_own, knob_split) = self.device.knobs.rank_thresholds();
         let old_own = self.owned.as_ref().map_or(knob_own, |(_, r)| *r);
         let old_split = self.split.as_ref().map_or(knob_split, |(_, r)| *r);
@@ -360,6 +283,7 @@ impl Engine {
         self.head_pref.clear();
         self.verified = None;
         self.pending_copies.clear();
+        self.pending_state_ops = Some(Vec::new());
         self.slot_visual.fill(None);
         Ok(true)
     }

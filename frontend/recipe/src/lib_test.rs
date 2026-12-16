@@ -102,9 +102,13 @@ const SMALL: &str = r#"{"vocab_size": 512, "grid_size": 16, "dim": 512, "n_heads
 #[test]
 fn module_graph_matches() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/recipes/tessera-small");
-    let recipe = Recipe::read(&dir).unwrap();
+    let mut recipe = Recipe::read(&dir.join("recipe.toml")).unwrap();
+    assert_eq!(recipe.dir, dir);
     let cache = tessera_testkit::scratch("recipes");
     let bytes = recipe.module_bytes(Some(&cache)).unwrap().unwrap();
+    recipe.remote = true;
+    let err = recipe.module_bytes(None).unwrap_err();
+    assert!(err.to_string().contains("remote recipe"));
     let module = Module::open(&bytes).unwrap();
     // The module builds exactly the graph the engine would.
     let config = sprite::Config::upstream(SMALL, 4).unwrap();
@@ -120,4 +124,52 @@ fn module_graph_matches() {
         let worst = values.iter().zip(&c.data).map(gap).fold(0.0f32, f32::max);
         assert!(worst < 1e-6, "{path}: off by {worst:e}");
     }
+}
+
+#[test]
+fn drafts_follow_serve() {
+    let hf = "a/b@0123456789abcdef0123456789abcdef01234567";
+    let head = format!("name = \"n\"\n[weights]\nhf = \"{hf}\"\nextra = {{ draft = \"{hf}\" }}\n");
+    let at = |t: &str| Recipe::parse(&format!("{head}{t}"), Path::new("recipe.toml")).unwrap();
+    let (plain, auto) = (at(""), at("[serve]\ndraft = \"auto\"\n"));
+    assert!(plain.dir == Path::new(".") && !plain.drafts() && !plain.serve_sets("draft"));
+    assert!(auto.drafts() && auto.serve_sets("draft"));
+    let by = at("[profile.p]\nunset = [\"draft\"]\n[profile.p.serve]\ndraft = \"auto\"\n");
+    assert!(by.drafts() && !by.serve_sets("draft"));
+    assert!(by.apply_profile("p").unwrap().serve_sets("draft"));
+    let ok = at(&format!(
+        "[serve]\nslots=4\ndraft=\"auto\"\nvision_path=\"off\"\nkv_store=\"off\"\n[profile.p.weights.extra]\nclip=\"{hf}\"\nvision-path=\"{hf}\"\n[profile.p.serve]\nkv_store=\"ram:,size=4G\"\nvision_path=\"auto\"\n"
+    ));
+    assert!(crate::check_remote(&ok, "git+x").is_ok());
+    for pair in "script=\"x.js\"^|^[profile.p]\nscript=\"x.js\"|^[serve]\ntrust_chat_template=true|^[serve]\ntune=true|^[serve]\nhost=\"0.0.0.0\"|^[serve]\nscript=\"x.js\"|^[serve]\nport_file=\"/tmp/p\"|^[serve]\noverlay=\"local:x\"|^[serve]\nkernel_cache=\"/tmp/k\"|^[serve]\napi_key_file=\"/etc/k\"|^[serve]\nvision_path=\"/etc/v\"|^[serve]\ndraft=\"/etc/d\"|^[serve]\ndraft=\"off\"|^[serve]\ndraft=\"none\"|^[serve]\nkv_store=\"@/etc/k\"|^[serve]\nkv_store=\"ssd:/tmp,size=1G\"|^[serve]\nkv_store=\"remote:1.2.3.4:9,size=1G\"|^[profile.p.serve]\ntrust-chat-template=true".split('|') {
+        let (top, tail) = pair.split_once('^').unwrap();
+        let r = Recipe::parse(&format!("{top}\n{head}{tail}"), Path::new("recipe.toml")).unwrap();
+        assert!(crate::check_remote(&r, "git+x").is_err(), "{pair}");
+    }
+    for k in ["kernel_cache", "overlay", "kernel-cache"] {
+        let b = format!("name=\"n\"\n[weights]\nhf=\"{hf}\"\n[weights.extra]\n{k}=\"{hf}\"\n");
+        for txt in [
+            b,
+            format!("{head}[profile.p.weights.extra]\n{k}=\"{hf}\"\n"),
+        ] {
+            let r = Recipe::parse(&txt, Path::new("recipe.toml")).unwrap();
+            assert!(crate::check_remote(&r, "git+x").is_err(), "{k}");
+        }
+    }
+    let repo = tessera_testkit::scratch("git-remote-script");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("recipe.toml"), format!("script=\"x.js\"\n{head}")).unwrap();
+    let run = |a: &str| {
+        let mut c = std::process::Command::new("git");
+        let o = c.arg("-C").arg(&repo).args(a.split(' ')).output().unwrap();
+        assert!(o.status.success(), "{a}");
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let cmds = "init -q|add .|-c user.name=t -c user.email=t@t commit -qm x|rev-parse HEAD";
+    let sha = cmds.split('|').fold(String::new(), |_, a| run(a));
+    let src = format!("git+{}#{}", repo.display(), sha.trim());
+    let err = Recipe::open(&src, Some(&repo.join("c"))).unwrap_err();
+    assert!(err.to_string().contains("remote recipe"), "{err}");
+    let miss = Recipe::read(Path::new("/no-such/m.toml")).unwrap_err();
+    assert!(!miss.to_string().contains("m.toml/recipe.toml"), "{miss}");
 }

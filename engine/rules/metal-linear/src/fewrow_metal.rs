@@ -8,7 +8,7 @@ use tessera_lower::{
     Backend, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree, plan_target,
 };
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "fewrow_metal";
     min_rows = MIN_ROWS, knob 8..=32;
     cols = COLS, knob 16..=32;
@@ -83,13 +83,8 @@ fn fewrow_source(f: &FewRowMetal) -> Source {
 
 fn fewrow_needs(f: &FewRowMetal) -> Needs {
     Needs {
-        lanes: LANES,
-        group_bytes: 4 * f.splits * f.cols * DEPTH,
-        group_threads: f.splits * LANES,
-        compiler: true,
         tile: true,
-        lacks: LACKS,
-        ..Needs::default()
+        ..Needs::metal(f.splits * LANES, 4 * f.splits * f.cols * DEPTH)
     }
 }
 
@@ -104,7 +99,6 @@ fn fewrow_load(f: &FewRowMetal, _: usize) -> Option<Load> {
         reads: f.product.read_bytes(),
         written: (4 * m * n) as f64,
         flight: form.bytes(widened) as f64,
-        group_bytes: (4 * f.splits * cols * DEPTH) as f64,
         ..Load::default()
     };
     load.trip.loads = (widened / 4 + rows * DEPTH / LANES / 2) as f64;
@@ -144,16 +138,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let len = product.outputs();
-    Some(vec![Draft::new(
-        FewRowMetal {
-            product,
-            cols,
-            splits,
-            post,
-        },
-        reads,
-        len,
-    )])
+    let kernel = FewRowMetal {
+        product,
+        cols,
+        splits,
+        post,
+    };
+    Some(vec![Draft::new(kernel, reads, len)])
 }
 
 tessera_lower::rule!("fewrow_metal", propose, lacks = LACKS);

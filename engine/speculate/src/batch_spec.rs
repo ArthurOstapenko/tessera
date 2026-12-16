@@ -39,6 +39,7 @@ pub(crate) mod tuned;
 mod tuned_test;
 mod verified;
 mod wire;
+use guided::MtpRound;
 use preempt::{PausedActive, PausedPrefill};
 pub(crate) use tessera_engine_hooks::notify_kept;
 pub use verified::{KeepRule, Verified};
@@ -50,6 +51,8 @@ pub(crate) type Snap = (Vec<(usize, u32)>, usize, usize);
 pub struct BatchCore<'a> {
     pub target: &'a mut dyn Hooks,
     pub prefill_chunk: usize,
+    /// Prompt row cap while answers decode (`batch:prefill_rows`).
+    pub prefill_rows: Option<usize>,
     pub(crate) prefill_slices: usize,
     /// Whether several prompts may share one prefill launch.
     pub(crate) pack: bool,
@@ -97,6 +100,7 @@ impl<'a> BatchCore<'a> {
         Self {
             target,
             prefill_chunk: DEFAULT_CHUNK,
+            prefill_rows: None,
             prefill_slices: DEFAULT_SLICES,
             pack: true,
             max_ctx,
@@ -113,6 +117,16 @@ impl<'a> BatchCore<'a> {
             load: LoadGauge::default(),
             visual_reuse: false,
             slack,
+        }
+    }
+
+    /// Prefill row budget, capped by `batch:prefill_rows` while decoding.
+    pub(crate) fn prefill_cap(&self, decoding: bool) -> usize {
+        match decoding {
+            true => self
+                .prefill_rows
+                .map_or(self.prefill_chunk, |r| r.min(self.prefill_chunk)),
+            false => self.prefill_chunk,
         }
     }
 
@@ -176,11 +190,13 @@ impl<'a> BatchCore<'a> {
         let (mut request, sink) = self.waiting.remove(idx).expect("waiting request");
         tessera_engine_settings::metrics::PROMPT.add(request.tokens.len() as u64);
         request.sampling = request.sampling.seeded();
+        let guided = request.is_guided();
         Admitted {
             slot,
             adopt,
             request,
             sink: Some(sink),
+            guided,
         }
     }
 
@@ -311,39 +327,13 @@ pub(crate) struct DraftJob {
     pub(crate) avail: usize,
 }
 
-/// MTP rows to write: index, row offset, start, tokens.
-pub(crate) type MtpEnd = (usize, usize, u32, Vec<u32>);
-
-/// Verified slots of one MTP round, sorted by next step.
-pub(crate) struct MtpRound {
-    pub(crate) jobs: Vec<DraftJob>,
-    pub(crate) finished: Vec<bool>,
-    pub(crate) keep: Vec<bool>,
-    pub(crate) ends: Vec<MtpEnd>,
-    pub(crate) flush: Vec<MtpEnd>,
-    /// Idle slots write MTP rows now, not only on reuse.
-    pub(crate) flush_idle: bool,
-}
-
-impl MtpRound {
-    pub(crate) fn new(slots: usize, rows: usize, flush_idle: bool) -> Self {
-        Self {
-            jobs: Vec::with_capacity(slots),
-            finished: vec![false; slots],
-            keep: vec![false; rows],
-            ends: Vec::new(),
-            flush: Vec::new(),
-            flush_idle,
-        }
-    }
-}
-
 /// Newly admitted session synchronized across ranks.
 pub struct Admitted {
     pub slot: u32,
     pub adopt: ExactAdopt,
     pub request: Request,
     pub sink: Option<Sink>,
+    pub guided: bool,
 }
 
 /// MTP state of one prefilling prompt.
@@ -487,11 +477,17 @@ impl<'a> SlotDraft<'a> for Mtp<'a> {
     fn parked(&self) -> usize {
         self.paused_active.len() + self.paused_prefill.len()
     }
+    fn resize_peer(&mut self, target: usize) -> Result<usize, Error> {
+        match self.drafter.lanes().is_some() {
+            true => self.drafter.resize_kv_pool(target),
+            false => Ok(target),
+        }
+    }
     fn admit_local(r: &mut BatchMtp<'a>, _busy: bool) -> Vec<Admitted> {
         if r.has_paused() {
             return Vec::new();
         }
-        if r.core.target.rank().is_some() || r.draft.dual.is_some() {
+        if r.draft.dual.is_some() {
             r.core.waiting.retain_mut(|(req, sink)| {
                 if req.guide.is_some() || req.min_tokens > 0 {
                     let _ = sink(Event::Done(Reason::Guide));
@@ -509,6 +505,12 @@ impl<'a> SlotDraft<'a> for Mtp<'a> {
         r.resume_paused()
     }
     fn prefill(r: &mut BatchMtp<'a>) -> Res<usize> {
+        if r.prefilling
+            .iter()
+            .any(|s| s.request.prompt_logprobs.is_some())
+        {
+            return r.prefill_prompt_lp();
+        }
         let phase = &r.prefilling[0].d.phase;
         if !matches!(phase, PrefillPhase::SoloDual | PrefillPhase::Resumed(_))
             && r.can_batch_dflash()
@@ -611,10 +613,12 @@ impl BatchMtp<'_> {
         // Early answers retire after every restore reads its source.
         let mut done = Vec::new();
         while let Some(mut item) = pending.next() {
-            let reuse = can_reuse && !self.core.target.has_slot_visual(item.slot);
+            let reuse = can_reuse
+                && !self.core.target.has_slot_visual(item.slot)
+                && item.request.prompt_logprobs.is_none();
             let mut owned = !follower;
             let res = if (item.request.guide.is_some() || item.request.min_tokens > 0)
-                && (self.core.target.rank().is_some() || self.draft.dual.is_some())
+                && self.draft.dual.is_some()
             {
                 Err(Error::Guided)
             } else {
@@ -648,8 +652,13 @@ impl BatchMtp<'_> {
                 }
             };
             notify_kept(&mut item.sink, skip);
-            let (guided, sampler, emitted, cancelled, early) =
-                guided::settle_admitted(&mut item.request, &mut item.sink, self.core.max_ctx);
+            let (guided, sampler, emitted, cancelled, early) = crate::guided_wire::sync_admit(
+                self.core.target,
+                item.guided,
+                &mut item.request,
+                &mut item.sink,
+                self.core.max_ctx,
+            )?;
             if early.is_some() || (self.core.target.rank().is_none() && cancelled) {
                 done.push(item.slot);
                 continue;
@@ -704,7 +713,8 @@ impl BatchMtp<'_> {
             usize::from(self.exact()) * EXACT_TAIL_SPLIT,
         );
         let fast = Mtp::fast(&seq);
-        let len = prefill_len(n, pos0, self.core.prefill_chunk, fast);
+        let chunk = self.core.prefill_cap(!self.active.is_empty());
+        let len = prefill_len(n, pos0, chunk, fast);
         let len = split_len(n, pos0, len, split);
         let len = coalesce_len(&self.draft.coalesce_cuts[seq.slot as usize], pos0, len);
         let dual_widths = self.draft.dual.as_ref().map(|p| (p.d_width, p.m_width));

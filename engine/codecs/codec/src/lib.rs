@@ -11,9 +11,9 @@ pub use raster::{
     RgbImage, parallel_chunks, resize_bicubic, resize_bilinear, resize_lanczos, synthetic_rgb,
     workers,
 };
-use scattered_collect::declarative::gather;
-pub use scattered_collect::declarative::scatter;
 use tessera_mem::Tensor;
+#[doc(hidden)]
+pub use tessera_registry::register;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -30,7 +30,7 @@ pub type MakeInputs = Box<dyn FnOnce() -> Vec<Tensor> + Send>;
 pub struct Params {
     pub pos_embed: Option<Vec<f32>>,
     pub newline: Option<Vec<f32>>,
-    pub max_hw: [usize; 2],
+    pub max_hw: Option<[usize; 2]>,
     pub pos_grid: usize,
     pub min_pixels: usize,
     pub max_pixels: usize,
@@ -65,31 +65,27 @@ pub const fn caller<T: VisionCodec>(_: &T) -> Encode<T> {
     T::encode
 }
 
-gather! {
+tessera_registry::registry! {
     /// Every registered vision codec.
-    #[gather]
-    pub static CODECS: scattered_collect::ScatteredSlice<&'static dyn VisionCodec>;
+    pub static CODECS: ByName<&'static dyn VisionCodec>;
 }
 
-/// Registers a vision codec value.
+/// Registers a vision codec under its kind and aliases.
 #[macro_export]
 macro_rules! codec {
-    ($codec:expr) => {
+    ($($key:expr),+ => $codec:expr) => {
+        $crate::register! {
+            [$crate::CODECS]: ByName<&'static dyn $crate::VisionCodec>, $($key),+ => &$codec
+        }
         const _: () = {
-            $crate::scatter! {
-                #[scatter($crate::CODECS)]
-                static CODEC: &'static dyn $crate::VisionCodec = &$codec;
-            }
-            const _: () = {
-                let _ = $crate::caller(&$codec);
-            };
+            let _ = $crate::caller(&$codec);
         };
     };
 }
 
 /// The registered codec for `kind`, if any.
 pub fn find(kind: &str) -> Option<&'static dyn VisionCodec> {
-    CODECS.iter().find(|c| c.kind() == kind).copied()
+    tessera_registry::find(&CODECS, kind).copied()
 }
 
 /// Resized RGB image cut into a ViT patch grid.

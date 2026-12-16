@@ -152,8 +152,15 @@ impl<'a> SlotDraft<'a> for Dfly<'a> {
         p.request.fast_greedy()
     }
 
+    fn resize_peer(&mut self, target: usize) -> Result<usize, Error> {
+        match self.drafter.lanes().is_some() {
+            true => self.drafter.resize_kv_pool(target),
+            false => Ok(target),
+        }
+    }
+
     fn admit_local(r: &mut BatchDfly<'a>, busy: bool) -> Vec<Admitted> {
-        admit_kept_queue(&mut r.core, busy, r.reuse)
+        admit_kept_queue(&mut r.core, r.draft.drafter, busy, r.reuse)
     }
 
     fn admit(r: &mut BatchDfly<'a>, admitted: Vec<Admitted>, follower: bool) -> Res<()> {
@@ -165,6 +172,12 @@ impl<'a> SlotDraft<'a> for Dfly<'a> {
     }
 
     fn prefill(r: &mut BatchDfly<'a>) -> Res<usize> {
+        if r.prefilling
+            .iter()
+            .any(|s| s.request.prompt_logprobs.is_some())
+        {
+            return r.prefill_prompt_lp();
+        }
         r.prefill_round()
     }
 
@@ -191,8 +204,9 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
             true => drafter.draft_k() < slack,
             false => ring == usize::MAX,
         };
-        // Paged kept needs paged drafter.
-        let follows = (target.lanes().is_none() || drafter.lanes().is_some()) && tail;
+        // In-place ring reuse keeps each slot fixed.
+        let in_place = target.exact_tail_reusable() && slack < usize::MAX;
+        let follows = (target.lanes().is_none() || drafter.lanes().is_some() || in_place) && tail;
         let (mut core, cfg) = DualCfg::open(
             target,
             drafter.tap_width(),
@@ -353,8 +367,9 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
         let mut adopt = std::mem::take(&mut item.adopt);
         let exact = Self::exact(r);
         if follower && let Some(kept) = &mut r.core.kept {
-            let limit = usize::from(r.reuse && item.request.visual.is_none())
-                * tokens.len().saturating_sub(1);
+            let ok =
+                r.reuse && item.request.visual.is_none() && item.request.prompt_logprobs.is_none();
+            let limit = usize::from(ok) * tokens.len().saturating_sub(1);
             let mine = kept
                 .admit_any(tokens, limit, (exact, 0))
                 .ok_or(Error::RowPlace)?;
@@ -376,6 +391,7 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
             sink: item.sink,
             pos: skip,
             start_pos: skip,
+            prompt_lp_sent: 0,
             d,
         }))
     }

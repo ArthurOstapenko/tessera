@@ -68,10 +68,14 @@ Run recipes with `tessera --recipe <recipe>`. Recipes include a pinned set of hu
 
 | Recipe | Weights | About |
 | --- | --- | --- |
+| `clef-2` | [Cloudflare/clef-2@0fe0dd3](https://huggingface.co/Cloudflare/clef-2/tree/0fe0dd34811ce7402715d7f37ea48ae3147394df) | Clef 2: one joint decision over a state's typed questions |
 | `embeddinggemma-2` | [kindlingai/embeddinggemma-2-exlr8-k4@89e1767](https://huggingface.co/kindlingai/embeddinggemma-2-exlr8-k4/tree/89e1767badd6f15cb3b9cad8293e72019daa9d58) | EmbeddingGemma 2: one vector for each text, for search |
 | `flux2-klein` | [black-forest-labs/FLUX.2-klein-4B@e7b7dc2](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/tree/e7b7dc27f91deacad38e78976d1f2b499d76a294) | FLUX.2 klein 4B: pictures from a text prompt |
 | `flux2-klein-9b` | [black-forest-labs/FLUX.2-klein-9B@1498bcb](https://huggingface.co/black-forest-labs/FLUX.2-klein-9B/tree/1498bcb8aaebb230bae82c34b02ecc4087beebac) | FLUX.2 klein 9B: pictures from a text prompt |
+| `flux3-klein` | [black-forest-labs/flux-3-image-klein@3b767ff](https://huggingface.co/black-forest-labs/flux-3-image-klein/tree/3b767ff9b5261d71645e2ec49d87d298d955238d) | FLUX.3 klein: pictures from a text prompt |
 | `gemma-4-e4b` | [kindlingai/gemma-4-e4b-exlr8@0f1e200](https://huggingface.co/kindlingai/gemma-4-e4b-exlr8/tree/0f1e200dba737d3f2162950ab04614ebce2ab501) | Google Gemma 4 E4B: chat, questions and short writing tasks |
+| `minimax-h3` | [MiniMaxAI/MiniMax-H3@1225329](https://huggingface.co/MiniMaxAI/MiniMax-H3/tree/12253298adb81e36757eabebb81d2ba1c0cc70cc) | MiniMax-H3: video and stereo sound from a text prompt |
+| `qwen-image-2.1` | [Qwen/Qwen-Image-2.1@d26bb61](https://huggingface.co/Qwen/Qwen-Image-2.1/tree/d26bb61231c349cf6b7896fa83353113880e1ba3) | Qwen-Image 2.1: pictures from a text prompt |
 | `qwen3-0.6b` | [Qwen/Qwen3-0.6B@c1899de](https://huggingface.co/Qwen/Qwen3-0.6B/tree/c1899de289a04d12100db370d81485cdf75e47ca) | Qwen3 0.6B: a small, fast chat model |
 | `qwen3.8-27b` | [Qwen/Qwen3.8-27B@3756181](https://huggingface.co/Qwen/Qwen3.8-27B/tree/37561816e66b5b9153b1b64c10968c18c1e6f4a0) | Qwen3.8 27B in BF16: a large chat model |
 | `ideogram-4.6-dev` | [ideogram-ai/Ideogram-4.6-dev@3293483](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev/tree/3293483fef40536b15b2edbb9696ecb870432493) | Ideogram 4.6 dev: rectangular image generation, editing, and Magic Prompt |
@@ -90,11 +94,13 @@ Other weights can be automatically loaded with `tessera --model hf:<owner>/<name
 | Architecture | `model_type` | `architectures` or `_class_name` |
 | --- | --- | --- |
 | `bailing` | `bailing_moe_v3_vl`, `bailing_hybrid` | `BailingMoeV3VLForConditionalGeneration` |
+| `clef_head` |  | `ClefJointSchemaHead` |
 | `drama3` | `fish_omni`, `fish_omni_text` | `FishOmniModel` |
 | `eg2` |  | `EmbeddingGemma2Model` |
 | `ergo` | `ergo` | `ErgoForCausalLM` |
 | `ernie55` | `ernie5_5_moe` | `Ernie5_5_MoeForCausalLM` |
 | `flux2` |  | `Flux2Transformer2DModel` |
+| `flux3` |  | `Flux3Transformer2DModel` |
 | `gemma4` | `gemma4`, `gemma4_unified` |  |
 | `glm53f` | `glm5_next_text`, `glm5_next` | `Glm5NextForConditionalGeneration`, `Glm5NextForCausalLM` |
 | `granite` | `granite` |  |
@@ -104,6 +110,9 @@ Other weights can be automatically loaded with `tessera --model hf:<owner>/<name
 | `inkling2` | `inkling2`, `inkling2_loop` | `Inkling2ForConditionalGeneration`, `Inkling2LoopForConditionalGeneration` |
 | `kimi_k31` | `kimi_k31`, `kimi_linear` | `KimiK31ForConditionalGeneration`, `KimiLinearForCausalLM` |
 | `llama` | `llama` |  |
+| `minimax_h3` |  | `MiniMaxH3Transformer3DModel` |
+| `minimax_h3_audio` |  | `AutoencoderKLMiniMaxH3Audio` |
+| `minimax_h3_vae` |  | `AutoencoderKLMiniMaxH3` |
 | `mla` | DeepSeek-V3 config keys |  |
 | `nemotron3_diarization` | `nemotron3_diarization` | `Nemotron3DiarizationForAudioFrameClassification` |
 | `nemotron_asr_stream` | `nemotron3_5_asr` | `Nemotron3_5AsrForRNNT` |
@@ -116,6 +125,8 @@ Other weights can be automatically loaded with `tessera --model hf:<owner>/<name
 | `qwen3_moe` | `qwen3_moe` |  |
 | `qwen3_vl` | `qwen3_vl` | `Qwen3VLForConditionalGeneration` |
 | `qwen4_exp` | `qwen4_exp`, `qwen4_exp_text`, `qwen4`, `qwen4_text`, `qwen4_moe`, `qwen4_moe_text` | `Qwen4ExpForConditionalGeneration`, `Qwen4ExpForCausalLM`, `Qwen4ForConditionalGeneration`, `Qwen4ForCausalLM`, `Qwen4MoeForConditionalGeneration`, `Qwen4MoeForCausalLM` |
+| `qwen_image` |  | `QwenImage21Transformer2DModel` |
+| `qwen_image_vae` |  | `AutoencoderKLQwenImage21` |
 | `silero_vad` | `silero_vad` | `SileroVad` |
 | `vae` |  | `AutoencoderKLFlux2` |
 | `yolo26` | `yolo26` | `Yolo26` |
@@ -153,6 +164,8 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/codecs/qwen3-asr">qwen3-asr/</a></td><td>tessera-codec-qwen3-asr</td><td>The Qwen3-ASR audio codec</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/codecs/qwen35">qwen35/</a></td><td>tessera-codec-qwen35</td><td>The Qwen3-VL vision codec and its embedding input packing</td></tr>
 <tr><td>&emsp;<a href="engine/engine">engine/</a></td><td>tessera-engine</td><td>Runs graphs: a decode loop over a stepper, or one forward launch</td></tr>
+<tr><td colspan="3">&emsp;<a href="engine/engine"><b>engine/</b></a></td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/engine/forward">forward/</a></td><td>tessera-engine-forward</td><td>Runs forward graphs and individual graph steps</td></tr>
 <tr><td colspan="3">&emsp;<a href="engine/gpu"><b>gpu/</b></a></td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/gpu/dl">dl/</a></td><td>tessera-dl</td><td>dlopen for the runtimes that load at run time</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/gpu/gpukit">gpukit/</a></td><td>tessera-gpukit</td><td>The GPU runtimes tessera loads at run time: pipelines and buffers</td></tr>
@@ -183,11 +196,12 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/plan/kernel-macro">kernel-macro/</a></td><td>tessera-kernel-macro</td><td>#[kernel]: a Rust function body as a kernel tree</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/lower">lower/</a></td><td>tessera-lower</td><td>Lowers a graph to a plan of kernel launches</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/profile">profile/</a></td><td>tessera-profile</td><td>Seconds spent per kernel or phase, summed over launches</td></tr>
-<tr><td>&emsp;&emsp;<a href="engine/plan/registry">registry/</a></td><td>tessera-registry</td><td>Registered kernel knobs, bases and backend files</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/plan/registry">registry/</a></td><td>tessera-kernel-registry</td><td>Registered kernel knobs, bases and backend files</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/run">run/</a></td><td>tessera-run</td><td>Runs lowered plans on the host, Metal, CUDA or ROCm</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/run-device">run-device/</a></td><td>tessera-run-device</td><td>Runs lowered plans on a live Metal, CUDA or ROCm GPU</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/sim">sim/</a></td><td>tessera-sim</td><td>Analytic models of GPUs: what a launch should cost</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/steps">steps/</a></td><td>tessera-steps</td><td>A plan of kernel launches, with its slots and hazards</td></tr>
+<tr><td>&emsp;<a href="engine/registry">registry/</a></td><td>tessera-registry</td><td>Link-time registries: declaration, selection and faults</td></tr>
 <tr><td colspan="3">&emsp;<a href="engine/rules"><b>rules/</b></a></td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/attention">attention/</a></td><td>tessera-attention</td><td>Attention kernels for the CPU and the GPU, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cases">cases/</a></td><td>tessera-rule-cases</td><td>Runs JSON lowering cases: pick checks and GPU parity</td></tr>
@@ -209,6 +223,7 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-rocm-trellis">cuda-rocm-trellis/</a></td><td>tessera-cuda-rocm-trellis</td><td>CUDA and ROCm trellis matmul kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-sage">cuda-sage/</a></td><td>tessera-cuda-sage</td><td>CUDA packed attention with INT8 QK and FP8 or BF16 PV</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-trellis-a8">cuda-trellis-a8/</a></td><td>tessera-cuda-trellis-a8</td><td>CUDA int8 activation path for rotated pmul1x-f16 trellis prefill</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/cuda-trellis-moe">cuda-trellis-moe/</a></td><td>tessera-cuda-trellis-moe</td><td>CUDA fused trellis MoE decode and prefill kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/device">device/</a></td><td>tessera-device</td><td>Device headers, import scanner, host proxy and launcher for recipe kernels</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/device-grid">device-grid/</a></td><td>tessera-device-grid</td><td>Persistent-grid collectives and the resident whole-step decoder</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/device-linear">device-linear/</a></td><td>tessera-device-linear</td><td>CUDA and ROCm dense, GEMV, stacked and grouped matmul rules</td></tr>
@@ -222,6 +237,7 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/rules/metal-attention">metal-attention/</a></td><td>tessera-metal-attention</td><td>Metal attention, indexer and DeltaNet kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/metal-kernels">metal-kernels/</a></td><td>tessera-metal-kernels</td><td>Metal argmax, batched matmul, convolution and rope kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/metal-linear">metal-linear/</a></td><td>tessera-metal-linear</td><td>Metal matmul, trellis and stacked kernels, registered as lowering rules</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/metal-trellis-a8">metal-trellis-a8/</a></td><td>tessera-metal-trellis-a8</td><td>Metal int8 activation prefill for rotated pmul1x-f16 trellis on tensor ops</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/rocm-kernels">rocm-kernels/</a></td><td>tessera-rocm-kernels</td><td>ROCm kernel files and their lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/rocm-linear">rocm-linear/</a></td><td>tessera-rocm-linear</td><td>ROCm linear matmul, trellis MMA, and MoE lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/rules">rules/</a></td><td>tessera-rules</td><td>Links every lowering rule crate</td></tr>
@@ -270,14 +286,17 @@ for offline analysis.
 <tr><td>&emsp;<a href="frontend/pagecache">pagecache/</a></td><td>tessera-pagecache</td><td>Maps files and evicts their pages from the OS cache</td></tr>
 <tr><td>&emsp;<a href="frontend/realtime">realtime/</a></td><td>tessera-realtime</td><td>OpenAI Realtime WebSocket sessions for streaming transcription and speech</td></tr>
 <tr><td>&emsp;<a href="frontend/recipe">recipe/</a></td><td>tessera-recipe</td><td>A model, weights, and plan and serve settings, from disk or git</td></tr>
+<tr><td>&emsp;<a href="frontend/registry">registry/</a></td><td>tessera-frontend-registry</td><td>Link-time registry macros for frontend crates</td></tr>
+<tr><td>&emsp;<a href="frontend/routes">routes/</a></td><td>tessera-routes</td><td>OpenAI and Anthropic shaped HTTP routes over a loaded model</td></tr>
 <tr><td>&emsp;<a href="frontend/script">script/</a></td><td>tessera-script</td><td>Operator scripts called with plain data and float arrays</td></tr>
-<tr><td>&emsp;<a href="frontend/serve">serve/</a></td><td>tessera-serve</td><td>OpenAI-shaped HTTP routes over generation, chat and embedding</td></tr>
+<tr><td>&emsp;<a href="frontend/serve">serve/</a></td><td>tessera-serve</td><td>Loads tasks over ranks, then serves them on HTTP</td></tr>
 <tr><td>&emsp;<a href="frontend/settings">settings/</a></td><td>tessera-frontend-settings</td><td>Settings read once from the environment, passed down</td></tr>
 <tr><td>&emsp;<a href="frontend/speech">speech/</a></td><td>tessera-speech</td><td>Drama-3 prompt formatting, voices, and speech HTTP routes</td></tr>
 <tr><td>&emsp;<a href="frontend/task-derive">task-derive/</a></td><td>tessera-task-derive</td><td>#[derive(Task)] for tesserax task and command arguments</td></tr>
 <tr><td>&emsp;<a href="frontend/tasks">tasks/</a></td><td>tessera-tasks</td><td>Text in, answers out: generation and tagging over a loaded model</td></tr>
 <tr><td>&emsp;<a href="frontend/tern">tern/</a></td><td>tessera-tern</td><td>Tern views for the tesserax command</td></tr>
 <tr><td>&emsp;<a href="frontend/tokenize">tokenize/</a></td><td>tessera-tokenize</td><td>Text to tokens: Hugging Face vocabularies and spaCy's rules</td></tr>
+<tr><td>&emsp;<a href="frontend/video">video/</a></td><td>tessera-video</td><td>MiniMax-H3 video and sound from a prompt, and its HTTP route</td></tr>
 <tr><td>&emsp;<a href="frontend/ws">ws/</a></td><td>tessera-ws</td><td>Sans-I/O RFC 6455 WebSocket framing, handshake, and TCP transport</td></tr>
 <tr><td colspan="3"><a href="tools"><b>tools/</b></a></td></tr>
 <tr><td>&emsp;<a href="tools/calibrate">calibrate/</a></td><td>tessera-calibrate</td><td>Times kernels on this machine and stores what they cost</td></tr>

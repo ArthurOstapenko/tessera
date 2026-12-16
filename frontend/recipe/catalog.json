@@ -2,6 +2,36 @@
  "version": 1,
  "families": [
   {
+   "family": "clef-2",
+   "aliases": [
+    "clef 2",
+    "clef2",
+    "Cloudflare/clef-2"
+   ],
+   "license": "apache-2.0",
+   "gated": false,
+   "picks": [
+    {
+     "recipe": {
+      "name": "clef-2",
+      "about": "Clef 2: one joint decision over a state's typed questions",
+      "weights": {
+       "hf": "Cloudflare/clef-2@0fe0dd34811ce7402715d7f37ea48ae3147394df"
+      },
+      "serve": {
+       "task": "decide"
+      }
+     },
+     "needs": {
+      "bytes": 113865086520,
+      "arch": "qwen4_exp",
+      "tesserax": ">=0.8.0"
+     },
+     "tested": []
+    }
+   ]
+  },
+  {
    "family": "embeddinggemma-2",
    "aliases": [
     "embeddinggemma",
@@ -117,6 +147,54 @@
    ]
   },
   {
+   "family": "flux3-klein",
+   "aliases": [
+    "flux3",
+    "flux 3",
+    "flux3 klein",
+    "flux 3 klein",
+    "black-forest-labs/flux-3-image-klein"
+   ],
+   "license": "other",
+   "gated": true,
+   "picks": [
+    {
+     "recipe": {
+      "name": "flux3-klein",
+      "about": "FLUX.3 klein: pictures from a text prompt",
+      "weights": {
+       "hf": "black-forest-labs/flux-3-image-klein@3b767ff9b5261d71645e2ec49d87d298d955238d"
+      },
+      "config": {
+       "pipeline": {
+        "text_layers": [
+         4,
+         8,
+         12,
+         16,
+         20,
+         24,
+         28,
+         32
+        ],
+        "text_rows": 1024,
+        "steps": 16
+       }
+      },
+      "serve": {
+       "task": "image"
+      }
+     },
+     "needs": {
+      "bytes": 20320947772,
+      "arch": "flux3",
+      "tesserax": ">=0.8.0"
+     },
+     "tested": []
+    }
+   ]
+  },
+  {
    "family": "gemma-4-e4b",
    "aliases": [
     "gemma",
@@ -143,6 +221,87 @@
       "bytes": 5567248384,
       "arch": "gemma4",
       "tesserax": ">=0.4.8"
+     },
+     "tested": []
+    }
+   ]
+  },
+  {
+   "family": "minimax-h3",
+   "aliases": [
+    "minimax h3",
+    "minimax-h3",
+    "minimaxh3",
+    "MiniMaxAI/MiniMax-H3"
+   ],
+   "license": "other",
+   "gated": false,
+   "picks": [
+    {
+     "recipe": {
+      "name": "minimax-h3",
+      "about": "MiniMax-H3: video and stereo sound from a text prompt",
+      "weights": {
+       "hf": "MiniMaxAI/MiniMax-H3@12253298adb81e36757eabebb81d2ba1c0cc70cc"
+      },
+      "config": {
+       "pipeline": {
+        "text_layer": 50,
+        "steps": 50,
+        "video_shift": 12.0,
+        "audio_shift": 3.0,
+        "short_edge": 768,
+        "max_pixels": 1032192,
+        "min_seconds": 5.0,
+        "max_seconds": 15.0
+       }
+      },
+      "serve": {
+       "task": "video"
+      }
+     },
+     "needs": {
+      "bytes": 210296909532,
+      "arch": "minimax_h3",
+      "tesserax": ">=0.8.0"
+     },
+     "tested": []
+    }
+   ]
+  },
+  {
+   "family": "qwen-image-2.1",
+   "aliases": [
+    "qwen image",
+    "qwen-image",
+    "qwen image 2.1",
+    "Qwen/Qwen-Image-2.1"
+   ],
+   "license": "other",
+   "gated": false,
+   "picks": [
+    {
+     "recipe": {
+      "name": "qwen-image-2.1",
+      "about": "Qwen-Image 2.1: pictures from a text prompt",
+      "weights": {
+       "hf": "Qwen/Qwen-Image-2.1@d26bb61231c349cf6b7896fa83353113880e1ba3"
+      },
+      "config": {
+       "pipeline": {
+        "text_layer": 36,
+        "text_rows": 1024,
+        "steps": 40
+       }
+      },
+      "serve": {
+       "task": "image"
+      }
+     },
+     "needs": {
+      "bytes": 33115613408,
+      "arch": "qwen_image",
+      "tesserax": ">=0.8.0"
      },
      "tested": []
     }

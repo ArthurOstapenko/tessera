@@ -4,6 +4,7 @@ mod argmax;
 mod attn_res;
 mod batched;
 mod dflash_bridge_metal;
+mod flash_metal;
 mod hc_mix_metal;
 mod hc_post_metal;
 mod neighbours;
@@ -31,6 +32,7 @@ pub(crate) fn form_bf16(f: &dyn Stored) -> Option<bool> {
 
 macro_rules! metal_module {
     (
+        kernel = $kernel:literal,
         file = $file:literal,
         rule = $rule:literal,
         check = $check:ident,
@@ -39,7 +41,8 @@ macro_rules! metal_module {
         mod base {
             use tessera_lower::{Draft, T, Tree};
 
-            tessera_registry::kernel_base! {
+            tessera_kernel_registry::kernel_base! {
+                kernel $kernel;
                 abstract {}
                 concrete {
                     $name: $define = $value;

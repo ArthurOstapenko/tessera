@@ -25,6 +25,7 @@ tessera-codec-qwen35 = { workspace = true }
 tessera-device = { workspace = true }
 tessera-device-grid = { workspace = true }
 tessera-engine-comm = { workspace = true }
+tessera-engine-forward = { workspace = true }
 tessera-engine-hooks = { workspace = true }
 tessera-engine-settings = { workspace = true }
 tessera-graph = { workspace = true }
@@ -34,6 +35,7 @@ tessera-turns = { workspace = true }
 tessera-rules = { workspace = true }
 tessera-wasm = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-kernel-registry = { workspace = true }
 tessera-registry = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-models = { workspace = true }

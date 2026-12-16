@@ -51,12 +51,6 @@ pub fn gb10() -> Platform {
     gpu_platform(["cuda", "sm_121", "NVIDIA GB10"], 48, 273e9, sm, true)
 }
 
-/// A mock ROCm `gfx942` GPU.
-pub fn rocm_gfx942() -> Platform {
-    let ids = ["rocm", "gfx942", "rocm gfx942"];
-    gpu_platform(ids, 304, 5300e9, [64 * 1024, 64 * 1024], false)
-}
-
 /// A copy of `base` downgraded to `sm_86` without mxfp8 tiles.
 pub fn sm86(base: &Platform) -> Platform {
     let mut p = base.clone();
@@ -269,6 +263,16 @@ pub fn first_out(runner: &mut dyn Run, inputs: &[Tensor]) -> Vec<f32> {
     let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
     let got = runner.run(&views).unwrap().remove(0);
     got.floats().unwrap().to_vec()
+}
+
+/// Runs `plan` of a `turned` graph on rows `x`.
+pub fn run_turned(plan: Plan, at: &Settings, w: Weight, [suh, svh, x]: &[Tensor; 3]) -> Vec<f32> {
+    let mut runner = open(plan, at).unwrap();
+    let ws = [Weight::Floats(suh.clone()), w, Weight::Floats(svh.clone())];
+    for (i, w) in (0..).zip(ws) {
+        runner.load_weight(i, &w).unwrap();
+    }
+    first_out(&mut *runner, std::slice::from_ref(x))
 }
 
 /// Adds an F32 weight named `name` and its node.

@@ -9,13 +9,14 @@ pub use crate::table::{self, Entry, Target};
 pub use tessera_codegen::guards::bare_bounds;
 pub use tessera_steps::Source;
 
-use crate::{Knobs, gather};
+use crate::Knobs;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 use tessera_codegen::guards;
 use tessera_engine_settings::Backend;
-use tessera_graph::same_text;
+#[doc(hidden)]
+pub use tessera_graph::same_text;
 use tessera_steps::{Needs, define_prefix, prefixed};
 
 /// Lanes in one group of a kernel file's threads.
@@ -133,19 +134,18 @@ impl Header {
     }
 }
 
-gather! {
-    #[gather]
-    pub static HEADERS: scattered_collect::ScatteredSlice<Header>;
+tessera_registry::registry! {
+    /// Every kernel header, by `krate/file`.
+    pub static HEADERS: ByName<Header>;
 }
 
-gather! {
-    #[gather]
-    pub static BASES: scattered_collect::ScatteredSlice<Base>;
+tessera_registry::adopt! {
+    pub static BASES: ByName<Base>, key |b| b.key();
 }
 
-gather! {
-    #[gather]
-    pub static MODULES: scattered_collect::ScatteredSlice<Module>;
+tessera_registry::registry! {
+    /// Every backend kernel file, by rule name.
+    pub static MODULES: ByName<Module>;
 }
 
 /// The end of `lead` then `-` or `_` in `bytes` from `at`.
@@ -200,6 +200,23 @@ pub const fn lacks(krate: &str) -> &'static [Backend] {
 /// Whether `b` is a path separator on any OS.
 const fn sep(b: u8) -> bool {
     b == b'/' || b == b'\\'
+}
+
+/// Whether two crate names agree, with `-` equal to `_`.
+pub const fn same_crate(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        let dash = matches!(a[i], b'-' | b'_') && matches!(b[i], b'-' | b'_');
+        if a[i] != b[i] && !dash {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// The crate directory of `file`, which is in its `src`.
@@ -473,6 +490,7 @@ pub fn module(key: &str, backend: Backend) -> Option<&'static Module> {
     MODULES
         .iter()
         .find(|m| m.backend() == Some(backend) && m.key() == key)
+        .map(|m| &m.value)
 }
 
 /// Each way the linked bases and modules disagree.
@@ -498,8 +516,7 @@ pub fn faults() -> Vec<String> {
             out.push(format!("{key} has two bases"));
         }
         for d in b.defines {
-            let read = |m: &'static Module| m.key() == key && m.uses(d.define);
-            if !MODULES.iter().any(read) {
+            if !MODULES.iter().any(|m| m.key() == key && m.uses(d.define)) {
                 out.push(format!("{key}: every text omits {}", d.define));
             }
             let Some((least, most)) = d.knob else {
@@ -633,11 +650,14 @@ macro_rules! kernel_base {
             self.0.0[SLOT].expect(concat!("the text reads `", stringify!($define), "`"))
         }
     };
-    (abstract $abstract:tt concrete { $($lines:tt)* }) => {
-        $crate::kernel_base!(@split [$abstract {}] [] [] $($lines)*);
+    (kernel $kernel:literal; abstract $abstract:tt concrete { $($lines:tt)* }) => {
+        $crate::kernel_base!(@split [$kernel $abstract {}] [] [] $($lines)*);
     };
-    (abstract $abstract:tt default $default:tt concrete { $($lines:tt)* }) => {
-        $crate::kernel_base!(@split [$abstract $default] [] [] $($lines)*);
+    (
+        kernel $kernel:literal;
+        abstract $abstract:tt default $default:tt concrete { $($lines:tt)* }
+    ) => {
+        $crate::kernel_base!(@split [$kernel $abstract $default] [] [] $($lines)*);
     };
     // A line with `:` declares a value.
     (
@@ -661,9 +681,10 @@ macro_rules! kernel_base {
             [$($entry)* { $name = $value, [$($rows)?], [$($chip)?] }] $($rest)*
         );
     };
-    (@split [$abstract:tt $default:tt] [$($decl:tt)*] [$($entry:tt)*]) => {
+    (@split [$kernel:literal $abstract:tt $default:tt] [$($decl:tt)*] [$($entry:tt)*]) => {
         $crate::kernel_base! {
             @emit
+            kernel $kernel
             abstract $abstract
             default $default
             concrete { $($decl)* }
@@ -672,6 +693,7 @@ macro_rules! kernel_base {
     };
     (
         @emit
+        kernel $kernel:literal
         abstract { $($aname:ident : $aty:ty),* $(,)? }
         default { $($dname:ident : $dty:ty = $dbase:expr ;)* }
         concrete {
@@ -693,23 +715,25 @@ macro_rules! kernel_base {
                 };
             }
         };
+        const _: () = assert!(
+            $crate::module::same_text($kernel, $crate::module::stem(file!())),
+            concat!("kernel \"", $kernel, "\" is not the file stem"),
+        );
         $($(
-            const _: () = {
-                $crate::scatter! {
-                    #[scatter($crate::KNOBS)]
-                    static KNOB: $crate::Knob = $crate::Knob {
-                        kernel: $crate::module::stem(file!()),
-                        name: stringify!($cname),
-                        least: *$range.start(),
-                        most: *$range.end(),
-                        default: match $crate::kernel_base!(@unset $($unset)?) {
-                            true => None,
-                            false => Some($default as u64),
-                        },
-                        legacy_env: None,
-                    };
+            $crate::register! {
+                [$crate::KNOBS]: ByName<$crate::Knob>,
+                concat!($kernel, ":", stringify!($cname)) => $crate::Knob {
+                    kernel: $kernel,
+                    name: stringify!($cname),
+                    least: *$range.start(),
+                    most: *$range.end(),
+                    default: match $crate::kernel_base!(@unset $($unset)?) {
+                        true => None,
+                        false => Some($default as u64),
+                    },
+                    legacy_env: None,
                 }
-            };
+            }
         )?)*
 
         /// The number of concrete values.
@@ -847,17 +871,19 @@ macro_rules! kernel_base {
 /// Registers a text that the crate's kernel files include.
 #[macro_export]
 macro_rules! kernel_header {
-    ($file:literal) => {
-        const _: () = {
-            $crate::scatter! {
-                #[scatter($crate::module::HEADERS)]
-                static HEADER: $crate::module::Header = $crate::module::Header {
-                    krate: $crate::module::home(file!()),
-                    file: $file,
-                    raw: include_str!($file),
-                };
+    ($krate:literal, $file:literal) => {
+        const _: () = assert!(
+            $crate::module::same_crate($krate, $crate::module::home(file!())),
+            concat!("crate \"", $krate, "\" is not the crate directory"),
+        );
+        $crate::register! {
+            [$crate::module::HEADERS]: ByName<$crate::module::Header>,
+            concat!($krate, "/", $file) => $crate::module::Header {
+                krate: $crate::module::home(file!()),
+                file: $file,
+                raw: include_str!($file),
             }
-        };
+        }
     };
 }
 

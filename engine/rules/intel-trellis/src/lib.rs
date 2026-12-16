@@ -4,6 +4,9 @@ mod decode;
 mod mix;
 mod moe_decode;
 #[cfg(test)]
+mod narrow_test;
+mod picked;
+#[cfg(test)]
 mod plan_test;
 mod prefill;
 #[cfg(test)]
@@ -28,6 +31,16 @@ pub(crate) const INTEL_LACKS: &[Backend] = Backend::Intel.others();
 
 pub(crate) const COMMON: &str = include_str!("trellis.kernel");
 const DECODE: &str = include_str!("decode.kernel");
+pub(crate) const PICKED: &str = concat!(
+    include_str!("trellis.kernel"),
+    include_str!("picked.kernel")
+);
+/// Picked text plus the expert-bucketed multi-row fold entries.
+pub(crate) const PICKED_FOLD: &str = concat!(
+    include_str!("trellis.kernel"),
+    include_str!("picked.kernel"),
+    include_str!("picked_fold.kernel")
+);
 const MOE: &str = concat!(include_str!("trellis.kernel"), include_str!("moe.kernel"));
 pub(crate) const ROUTE: &str = include_str!("route.kernel");
 pub(crate) const MIX: &str = concat!(include_str!("trellis.kernel"), include_str!("mix.kernel"));
@@ -39,6 +52,12 @@ pub(crate) const FC1_ENTRY: &str = "intel_trellis_fc1";
 pub(crate) const DOWN_ENTRY: &str = "intel_trellis_down";
 /// Entry name of the fused mix kernel.
 pub(crate) const MIX_ENTRY: &str = "intel_trellis_mix";
+/// Entry name of the picked decode kernel.
+pub const PICKED_ENTRY: &str = "intel_trellis_picked";
+/// Group memory of the single-pass and reduce entries.
+pub(crate) const PICKED_SLM: usize = BLOCK * 4;
+/// Group memory of one split group: stripes stage nothing.
+pub(crate) const PICKED_SPLIT_SLM: usize = 0;
 
 type MixCache = std::sync::Mutex<std::collections::HashMap<u32, &'static str>>;
 
@@ -167,3 +186,102 @@ pub(crate) fn dense_meta_stripes(
             (text, entry)
         })
 }
+
+/// Defines every picked module starts with.
+fn picked_head(k2: u32, book: u32, stripes: usize, tile_read: usize, narrow: usize) -> String {
+    let split = format!("{PICKED_ENTRY}_s{stripes}");
+    format!(
+        "#define TRELLIS_K2 {k2}u\n\
+         #define TRELLIS_BOOK {book}u\n\
+         #define TRELLIS_PICKED_STRIPES {stripes}u\n\
+         #define TRELLIS_PICKED_READ {tile_read}u\n\
+         #define TRELLIS_NARROW_SHORT {narrow}u\n\
+         #define INTEL_TRELLIS_PICKED_ENTRY {PICKED_ENTRY}\n\
+         #define INTEL_TRELLIS_PICKED_SPLIT {split}\n\
+         #define INTEL_TRELLIS_PICKED_RED {split}_red\n"
+    )
+}
+
+/// The cached value for `key`, built once and leaked.
+fn leak_cached<K: std::hash::Hash + Eq, V>(
+    cache: &std::sync::Mutex<std::collections::HashMap<K, &'static V>>,
+    key: K,
+    make: impl FnOnce() -> V,
+) -> &'static V {
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(key)
+        .or_insert_with(|| Box::leak(Box::new(make())))
+}
+
+/// Picked source for one codebook, stripe count and tile read.
+pub(crate) fn picked_meta(
+    k2: u32,
+    book: u32,
+    stripes: usize,
+    tile_read: usize,
+    narrow: usize,
+) -> &'static Picked {
+    static CACHE: std::sync::OnceLock<PickedCache> = std::sync::OnceLock::new();
+    let key = (k2, book, stripes, tile_read, narrow);
+    leak_cached(CACHE.get_or_init(Default::default), key, || {
+        let split = format!("{PICKED_ENTRY}_s{stripes}");
+        let red = format!("{split}_red");
+        let text = picked_head(k2, book, stripes, tile_read, narrow) + PICKED;
+        Picked {
+            text: Box::leak(text.into_boxed_str()),
+            split: Box::leak(split.into_boxed_str()),
+            red: Box::leak(red.into_boxed_str()),
+        }
+    })
+}
+
+/// Picked source and the entry names of its K-split pair.
+pub(crate) struct Picked {
+    /// Compiled source, carrying the codebook defines.
+    pub(crate) text: &'static str,
+    /// Entry writing per-stripe partials.
+    pub(crate) split: &'static str,
+    /// Entry summing the stripes and applying the output rotation.
+    pub(crate) red: &'static str,
+}
+
+type PickedCache =
+    std::sync::Mutex<std::collections::HashMap<(u32, u32, usize, usize, usize), &'static Picked>>;
+
+/// Fold source for one codebook, stripes and narrow.
+pub(crate) fn picked_fold_meta(
+    k2: u32,
+    book: u32,
+    stripes: usize,
+    tile_read: usize,
+    bm: usize,
+    narrow: usize,
+) -> &'static PickedFold {
+    static CACHE: std::sync::OnceLock<PickedFoldCache> = std::sync::OnceLock::new();
+    let key = (k2, book, stripes, tile_read, bm, narrow);
+    leak_cached(CACHE.get_or_init(Default::default), key, || {
+        let entry = format!("{PICKED_ENTRY}_fold_self_b{bm}_s{stripes}");
+        let text = format!(
+            "{}#define TRELLIS_PICKED_BM {bm}u\n\
+             #define INTEL_TRELLIS_PICKED_GROUP {entry}\n{PICKED_FOLD}",
+            picked_head(k2, book, stripes, tile_read, narrow)
+        );
+        PickedFold {
+            text: Box::leak(text.into_boxed_str()),
+            entry: Box::leak(entry.into_boxed_str()),
+        }
+    })
+}
+
+/// Fold source and the entry of its self-grouping walk.
+pub(crate) struct PickedFold {
+    /// Compiled source, carrying the codebook and fold defines.
+    pub(crate) text: &'static str,
+    /// Entry grouping this launch's picks by expert.
+    pub(crate) entry: &'static str,
+}
+
+type PickedFoldCache = std::sync::Mutex<
+    std::collections::HashMap<(u32, u32, usize, usize, usize, usize), &'static PickedFold>,
+>;

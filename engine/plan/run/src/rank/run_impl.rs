@@ -18,6 +18,9 @@ macro_rules! fwd_run {
     (ref $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
         fn $f(&self, $($a: $t),*) -> $r { self.runner.run().$f($($a),*) }
     };
+    (pause $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
+        fn $f(&mut self, $($a: $t),*) -> $r { self.pause_if(true)?; self.runner.run_mut().$f($($a),*) }
+    };
 }
 
 impl<T: Transport> Run for Rank<T> {
@@ -45,24 +48,10 @@ impl<T: Transport> Run for Rank<T> {
         self.agree_replan(res)
     }
 
-    fn gather(&mut self, plan: &Plan, jobs: &mut Vec<crate::kernels::Pending>) {
-        self.runner.run_mut().gather(plan, jobs)
-    }
-
-    fn build(&mut self, jobs: Vec<crate::kernels::Pending>) -> Result<(), Error> {
-        self.pause_if(true)?;
-        self.runner.run_mut().build(jobs)
-    }
-
-    fn stage_weights(&mut self, plan: &Plan) -> Result<(), Error> {
-        self.pause_if(true)?;
-        self.runner.run_mut().stage_weights(plan)
-    }
-
-    fn drop_extra_weights(&mut self, base: &Plan) -> Result<(), Error> {
-        self.pause_if(true)?;
-        self.runner.run_mut().drop_extra_weights(base)
-    }
+    fwd_run!(mut gather(plan: &Plan, jobs: &mut Vec<crate::kernels::Pending>) -> ());
+    fwd_run!(pause build(jobs: Vec<crate::kernels::Pending>) -> Result<(), Error>);
+    fwd_run!(pause stage_weights(plan: &Plan) -> Result<(), Error>);
+    fwd_run!(pause drop_extra_weights(base: &Plan) -> Result<(), Error>);
 
     fn upload_weight(&mut self, w: u32, s: tessera_lower::Slot, b: &[u8]) -> Result<(), Error> {
         self.pause_if(crate::held::is_var_weight(s.form.name()))?;
@@ -100,6 +89,51 @@ impl<T: Transport> Run for Rank<T> {
     fwd_run!(mut restore_state(dst_slot: u32, src_slot: u32, snap: u32) -> Result<bool, Error>);
     fwd_run!(mut clear_state_snaps(slot: u32, keep: &[u32]) -> ());
 
+    fn trim_caches(&mut self) -> Result<(), Error> {
+        match &mut self.runner {
+            Inner::Device(dev) => dev.trim_caches_with(self.grid.as_deref_mut()),
+            Inner::Plain(r) => r.trim_caches(),
+        }
+    }
+
+    fn check_memory_pressure(&mut self, has_plans: bool) -> Result<bool, Error> {
+        if self.any_integrated == Some(false) {
+            return Ok(false);
+        }
+        let integrated = self.runner.run().platform().integrated;
+        let local = match &self.runner {
+            Inner::Device(dev) => dev.has_cache_pressure(has_plans),
+            Inner::Plain(_) => false,
+        };
+        let trim = if self.transport.ranks() <= 1 {
+            self.any_integrated = Some(integrated);
+            local
+        } else {
+            let vote = u8::from(integrated) | (u8::from(local) << 1);
+            let votes = self.transport.exchange(&[vote])?;
+            let any_int = votes.iter().any(|v| v.first().is_some_and(|b| b & 1 != 0));
+            self.any_integrated = Some(any_int);
+            votes.iter().any(|v| v.first().is_some_and(|b| b & 2 != 0))
+        };
+        if !trim {
+            return Ok(false);
+        }
+        let res = self.trim_caches();
+        if self.transport.ranks() <= 1 {
+            res?;
+            return Ok(true);
+        }
+        let err = u8::from(res.is_err());
+        let votes = self.transport.exchange(&[err])?;
+        if votes.iter().any(|v| v.first() == Some(&1)) {
+            return match res {
+                Err(e) => Err(e),
+                Ok(()) => Err(Error::RankOrder),
+            };
+        }
+        Ok(true)
+    }
+
     /// Runs these steps. Sums wait for every rank.
     fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> {
         self.run_steps(steps, true)
@@ -119,25 +153,9 @@ impl<T: Transport> Run for Rank<T> {
     fwd_run!(mut record_lane(lane: u8, slot: usize) -> Result<(), Error>);
     fwd_run!(mut wait_lane(lane: u8, slot: usize) -> Result<(), Error>);
 
-    fn check_ready(&self) -> Result<(), Error> {
-        self.runner.run().check_ready()
-    }
-
-    fn address(&self, slot: tessera_lower::Slot) -> Option<u64> {
-        self.runner.run().address(slot)
-    }
-
-    fn copy_from(
-        &mut self,
-        dst: tessera_lower::Slot,
-        dst_byte_off: usize,
-        src_addr: u64,
-        bytes: usize,
-    ) -> Result<(), Error> {
-        self.runner
-            .run_mut()
-            .copy_from(dst, dst_byte_off, src_addr, bytes)
-    }
+    fwd_run!(ref check_ready() -> Result<(), Error>);
+    fwd_run!(ref address(slot: tessera_lower::Slot) -> Option<u64>);
+    fwd_run!(mut copy_from(dst: tessera_lower::Slot, off: usize, src: u64, n: usize) -> Result<(), Error>);
 
     fn tap_stage(&mut self, op: TapStageOp<'_>) -> Result<TapStageOut, Error> {
         match op {
@@ -147,11 +165,7 @@ impl<T: Transport> Run for Rank<T> {
                         slot,
                         min_bytes: bytes,
                     })?;
-                    if hit != TapStageOut::Done
-                        && let Some(grid) = &mut self.grid
-                    {
-                        grid.pause()?;
-                    }
+                    self.pause_if(hit != TapStageOut::Done)?;
                     self.runner.run_mut().tap_stage(op)
                 })();
                 if self.transport.ranks() <= 1 {
@@ -189,9 +203,7 @@ impl<T: Transport> Run for Rank<T> {
                 if has != TapStageOut::Done {
                     return Ok(TapStageOut::Done);
                 }
-                if let Some(grid) = &mut self.grid {
-                    grid.pause()?;
-                }
+                self.pause_if(true)?;
             }
             _ => {}
         }

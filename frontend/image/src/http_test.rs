@@ -11,11 +11,12 @@ const SIZES: Sizes = Sizes {
     step: 16,
     largest: 1024,
     default: 1024,
+    rectangular: true,
 };
 
 fn edit(body: Value) -> Result<ImageRequest, String> {
     let bytes = body.to_string().into_bytes();
-    let parsed = parse_json_edit(&bytes, SIZES, true).map(|(req, _, _)| req);
+    let parsed = parse_json_edit(&bytes, SIZES).map(|(req, _, _)| req);
     parsed.map_err(|r: Response| match r.body {
         Body::Full { bytes, .. } => {
             let v: Value = serde_json::from_slice(&bytes).unwrap();
@@ -91,11 +92,11 @@ impl GenerateImage for Pixel {
         SIZES
     }
 
-    fn generate(&self, _: &str, _: usize, _: u64, _: usize) -> Result<Vec<Image>, Error> {
+    fn generate(&self, _: &str, _: usize, _: u64, _: [usize; 2]) -> Result<Vec<Image>, Error> {
         unreachable!("edits paint rectangles")
     }
 
-    fn supports_rect(&self) -> bool {
+    fn takes_requests(&self) -> bool {
         true
     }
 

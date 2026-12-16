@@ -127,6 +127,15 @@ impl<D: Device> SplitKernels<D> {
     }
 }
 
+/// CTA grid size for one-shot fused add-norm.
+pub(crate) fn one_norm_grid(wbytes: usize, single_cta_bytes: usize, rows: usize, cap: u32) -> u32 {
+    if use_single_cta(wbytes, single_cta_bytes) {
+        1
+    } else {
+        (rows as u32).clamp(1, cap)
+    }
+}
+
 /// True when `len` on `wire` fits one-shot split sum.
 pub(crate) fn can_split_sum(
     split_phase: bool,
@@ -287,7 +296,8 @@ where
             self.grid((len as u32).div_ceil(pipe_step(a.wire)), self.max_grid_cap)
         } else {
             let cap = (self.ctx.platform().units as u32).max(1);
-            self.grid(a.rows as u32, cap)
+            let want = one_norm_grid(wbytes, self.single_cta_bytes, a.rows, cap);
+            self.grid(want, cap)
         };
         self.ctx.programmatic(self.pdl);
         self.ctx
@@ -326,6 +336,14 @@ where
             .as_ref()
             .filter(|(_, n)| *n >= bytes)
             .map(|(b, _)| b.device_ptr())
+    }
+
+    pub(super) fn reclaim_scratch_inner(&mut self) -> Result<(), Error> {
+        if !self.norm.retired.is_empty() {
+            self.ctx.finish()?;
+            self.norm.retired.clear();
+        }
+        Ok(())
     }
 
     pub(super) fn launch_rs_add_norm(&mut self, a: AddNorm) -> Result<bool, Error> {

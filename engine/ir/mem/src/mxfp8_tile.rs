@@ -221,4 +221,4 @@ impl Form for Mxfp8Tile {
     }
 }
 
-form!(Mxfp8Tile);
+form!("mxfp8_tile" => Mxfp8Tile);

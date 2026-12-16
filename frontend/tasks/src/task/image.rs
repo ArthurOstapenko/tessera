@@ -176,7 +176,7 @@ impl Run<&Model> for Image {
         if !image.supports_edits() && (self.mask.is_some() || self.change_ref.is_some()) {
             return Err(Usage("mask and change-ref require an editing model".into()).into());
         }
-        if !image.supports_rect() && (self.loras.is_some() || self.lora_mode.is_some()) {
+        if !image.takes_requests() && (self.loras.is_some() || self.lora_mode.is_some()) {
             return Err(Usage("these flags need an adapter catalog".into()).into());
         }
         let sizes = image.sizes();
@@ -184,7 +184,7 @@ impl Run<&Model> for Image {
         let read_file = |p: &PathBuf| -> Result<Vec<u8>, Error> {
             std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()).into())
         };
-        let rect = image.supports_rect()
+        let rect = image.takes_requests()
             || self.width.is_some()
             || self.height.is_some()
             || !self.refs.is_empty()
@@ -239,10 +239,11 @@ impl Run<&Model> for Image {
                 req.steps = steps_flag(&self.pipeline)?;
             }
             req.negative_prompt = self.negative_prompt;
-            if !image.supports_rect()
+            if !image.takes_requests()
                 && (req.exact_grid || req.times.is_some() || self.mask_mode.is_some())
             {
-                return Err(Usage("these flags need a rectangular image model".into()).into());
+                let why = "these flags need a model that takes full image requests";
+                return Err(Usage(why.into()).into());
             }
         }
         let total = all.len() * n;
@@ -260,7 +261,7 @@ impl Run<&Model> for Image {
                 true => image.generate_painted(&req)?,
                 false => {
                     let side = sizes.square(self.size.unwrap_or(sizes.default))?;
-                    let made = image.generate(prompt, n, req.seed, side)?;
+                    let made = image.generate(prompt, n, req.seed, [side, side])?;
                     made.into_iter().map(Painted::from).collect()
                 }
             };

@@ -262,13 +262,20 @@ TESSERA_FN void rocm_e4m3_kloop(const u8* wp, const u16* pre, u32 st_base, u32 i
 #pragma clang loop unroll(disable)
         for (u32 u = 0u; u < 8u; u++) {
             const u8* wu = wp + u64(u) * 2048u;
-            trellis::wmma_frag wf0 = rocm_load_e4m3(wu), wf1 = rocm_load_e4m3(wu + 256u);
             const _Float16* xp = pre_p + u * 256u;
+            trellis::wmma_frag xh[NH];
 #pragma unroll
             for (u32 ti = 0u; ti < NH; ti++) {
                 if (FULL || ti < my_rem) {
-                    trellis::wmma_frag xh = *reinterpret_cast<const trellis::wmma_frag*>(xp + u64(ti) * 2048u);
-                    acc0[ti] = trellis::wmma_f16(acc0[ti], xh, wf0); acc1[ti] = trellis::wmma_f16(acc1[ti], xh, wf1);
+                    xh[ti] = *reinterpret_cast<const trellis::wmma_frag*>(xp + u64(ti) * 2048u);
+                }
+            }
+            trellis::wmma_frag wf0 = rocm_load_e4m3(wu), wf1 = rocm_load_e4m3(wu + 256u);
+#pragma unroll
+            for (u32 ti = 0u; ti < NH; ti++) {
+                if (FULL || ti < my_rem) {
+                    acc0[ti] = trellis::wmma_f16(acc0[ti], xh[ti], wf0);
+                    acc1[ti] = trellis::wmma_f16(acc1[ti], xh[ti], wf1);
                 }
             }
         }
@@ -326,6 +333,9 @@ TESSERA_FN void rocm_pf_e4m3_body(rocm_pf_e4m3_smem& sm, const u32* row_ids, con
     if (BOOK_VAR == trellis::BOOK_PMCGX) {                                 \
         if (TURNED_VAR) CALL(trellis::BOOK_PMCGX, true, post);             \
         else CALL(trellis::BOOK_PMCGX, false, 0u);                         \
+    } else if (BOOK_VAR == trellis::BOOK_PMUL1X_F16) {                     \
+        if (TURNED_VAR) CALL(trellis::BOOK_PMUL1X_F16, true, post);        \
+        else CALL(trellis::BOOK_PMUL1X_F16, false, 0u);                    \
     } else if (BOOK_VAR == trellis::BOOK_PMUL1X) {                         \
         if (TURNED_VAR) CALL(trellis::BOOK_PMUL1X, true, post);            \
         else CALL(trellis::BOOK_PMUL1X, false, 0u);                        \
@@ -373,6 +383,7 @@ TESSERA_FN void rocm_pf_e4m3_body(rocm_pf_e4m3_smem& sm, const u32* row_ids, con
     }
 ROCM_PTR_DEF(rocm_pick_pmcgx_t, trellis::BOOK_PMCGX)
 ROCM_PTR_DEF(rocm_pick_mul1_t, trellis::BOOK_MUL1)
+ROCM_PTR_DEF(rocm_pick_p16_t, trellis::BOOK_PMUL1X_F16)
 #undef ROCM_PTR_DEF
 
 // Computes one shared-expert BF16 slice into the shared partial slot.
@@ -533,8 +544,10 @@ TESSERA_FN void rocm_pick_mix_body(
     }
 ROCM_MIX_DEF(rocm_pick_mix_pmcgxt, trellis::BOOK_PMCGX)
 ROCM_MIX_DEF(rocm_pick_mix_mul1t, trellis::BOOK_MUL1)
+ROCM_MIX_DEF(rocm_pick_mix_p16t, trellis::BOOK_PMUL1X_F16)
 ROCM_MIX_SH_DEF(rocm_mix_sh_pmcgxt, trellis::BOOK_PMCGX)
 ROCM_MIX_SH_DEF(rocm_mix_sh_mul1t, trellis::BOOK_MUL1)
+ROCM_MIX_SH_DEF(rocm_mix_sh_p16t, trellis::BOOK_PMUL1X_F16)
 #undef ROCM_MIX_DEF
 #undef ROCM_MIX_SH_DEF
 
@@ -563,6 +576,7 @@ extern "C" __global__ ROCM_MOE_BOUNDS void rocm_pick_gen(
     }
 ROCM_GRP_DEF(rocm_pick_grp_pmcgxt, trellis::BOOK_PMCGX)
 ROCM_GRP_DEF(rocm_pick_grp_mul1t, trellis::BOOK_MUL1)
+ROCM_GRP_DEF(rocm_pick_grp_p16t, trellis::BOOK_PMUL1X_F16)
 #undef ROCM_GRP_DEF
 
 // Generic grouped decode sharing weights across up to eight rows.
@@ -677,6 +691,8 @@ extern "C" __global__ ROCM_MOE_PREP_BOUNDS void rocm_pick_prep(
     u32 start = meta[3u + 4u * t], nr = meta[4u + 4u * t], st = meta[5u + 4u * t];
     const u32* order = meta + 2u + 4u * rocm_max_tiles(rows, count, bm);
     u32 k_off = (ib << 7u) + (lane << 2u), rem_t = (nr + 15u) >> 4u, u = lane >> 2u, kk = (lane & 3u) << 2u;
+    bool pow2_rep = (repeat & (repeat - 1u)) == 0u;
+    u32 rep_shift = pow2_rep ? u32(__ffs(repeat) - 1) : 0u;
     float su_v[4];
     if (turned != 0u) trellis::load4(su + u64(e) * k + k_off, su_v);
 #if defined(__GFX12__)
@@ -688,16 +704,26 @@ extern "C" __global__ ROCM_MOE_PREP_BOUNDS void rocm_pick_prep(
 #endif
     for (u32 ti = 0u; ti < rem_t; ti++) {
         u32 r0 = ti << 4u;
+        float v0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float v1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (r0 + j < nr) {
+            u32 oid0 = order[start + r0 + j];
+            u32 row0 = pow2_rep ? (oid0 >> rep_shift) : (oid0 / repeat);
+            trellis::load4(x + u64(row0) * k + k_off, v0);
+        }
+        if (r0 + j + 8u < nr) {
+            u32 oid1 = order[start + r0 + j + 8u];
+            u32 row1 = pow2_rep ? (oid1 >> rep_shift) : (oid1 / repeat);
+            trellis::load4(x + u64(row1) * k + k_off, v1);
+        }
 #pragma unroll
-        for (u32 r = j; r < 16u; r += 8u) {
-            float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            if (r0 + r < nr) {
-                trellis::load4(x + u64(order[start + r0 + r] / repeat) * k + k_off, v);
-                if (turned != 0u) {
+        for (u32 pass = 0u; pass < 2u; pass++) {
+            u32 r = j + (pass << 3u);
+            float (&v)[4] = (pass == 0u) ? v0 : v1;
+            if (r0 + r < nr && turned != 0u) {
 #pragma unroll
-                    for (u32 i = 0u; i < 4u; i++) v[i] *= su_v[i];
-                    trellis::wht128(v, trellis::INV_SQRT128);
-                }
+                for (u32 i = 0u; i < 4u; i++) v[i] *= su_v[i];
+                trellis::wht128(v, trellis::INV_SQRT128);
             }
 #if defined(__GFX12__)
             float amax = prim::wave_max_f32(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))));
@@ -712,7 +738,7 @@ extern "C" __global__ ROCM_MOE_PREP_BOUNDS void rocm_pick_prep(
 #if defined(__GFX12__)
         u8* dst_b = reinterpret_cast<u8*>(out + (u64(ib) * total_sub + st + ti) * 2048u);
         if (tid < 128u) { u32 su_i = tid >> 4u, sr = tid & 15u; reinterpret_cast<uint4*>(dst_b)[tid] = *reinterpret_cast<const uint4*>(&sh_fp8[su_i][sr ^ su_i][0]); }
-        if (tid < 16u) reinterpret_cast<float*>(dst_b + 2048u)[tid] = sh_sc[tid];
+        else if (tid < 144u) reinterpret_cast<float*>(dst_b + 2048u)[tid - 128u] = sh_sc[tid - 128u];
 #else
         uint4* dst = reinterpret_cast<uint4*>(out + (u64(ib) * total_sub + st + ti) * 2048u);
         dst[tid] = *reinterpret_cast<const uint4*>(&sh[su_i][sr ^ su_i][half]);
@@ -759,6 +785,10 @@ ROCM_PF_BOOK_DEF(rocm_pick_pf16_mul1, 1u, trellis::BOOK_MUL1)
 ROCM_PF_BOOK_DEF(rocm_pick_pf32_mul1, 2u, trellis::BOOK_MUL1)
 ROCM_PF_BOOK_DEF(rocm_pick_pf64_mul1, 4u, trellis::BOOK_MUL1)
 ROCM_PF_BOOK_DEF(rocm_pick_pf128_mul1, 8u, trellis::BOOK_MUL1)
+ROCM_PF_BOOK_DEF(rocm_pick_pf16_p16, 1u, trellis::BOOK_PMUL1X_F16)
+ROCM_PF_BOOK_DEF(rocm_pick_pf32_p16, 2u, trellis::BOOK_PMUL1X_F16)
+ROCM_PF_BOOK_DEF(rocm_pick_pf64_p16, 4u, trellis::BOOK_PMUL1X_F16)
+ROCM_PF_BOOK_DEF(rocm_pick_pf128_p16, 8u, trellis::BOOK_PMUL1X_F16)
 ROCM_PF_GEN_DEF(rocm_pick_pf16_gen, 1u)
 ROCM_PF_GEN_DEF(rocm_pick_pf32_gen, 2u)
 ROCM_PF_GEN_DEF(rocm_pick_pf64_gen, 4u)

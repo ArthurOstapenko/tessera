@@ -12,7 +12,7 @@ pub use tessera_codegen::form::{
     BF16_FORM, F16_FORM, F32_FORM, FP8_FORM, INT4_FORM, INT4_G32_FORM, LOADS, Load, NVFP4_FORM,
     NVFP4_G16_FORM, U32_FORM, named,
 };
-pub use tessera_registry::module::{E4M3_TABLE, METAL_HEAD};
+pub use tessera_kernel_registry::module::{E4M3_TABLE, METAL_HEAD};
 
 /// A weight in a file's layout.
 pub enum Weight {
@@ -321,11 +321,7 @@ pub fn kept_writable(form: &'static dyn Load) -> bool {
 
 /// `form` if an element-writable float form, else `F32_FORM`.
 pub fn writable(form: &'static dyn Load) -> &'static dyn Load {
-    if form.stores() && form.dtype().is_float() && form.block() == 1 {
-        form
-    } else {
-        F32_FORM
-    }
+    if form.stores() { plain(form) } else { F32_FORM }
 }
 
 /// `plan_{stem}`, with the form names added unless all are f32.

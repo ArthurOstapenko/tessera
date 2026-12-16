@@ -1,5 +1,8 @@
 //! Kept-row layouts: where a slot's row at a position lives.
 
+#[doc(hidden)]
+pub use tessera_registry::register;
+
 use crate::inline;
 use crate::ir::{BinOp, Body, Expr, Intrinsic, Param, Ty};
 use std::fmt;
@@ -41,21 +44,17 @@ impl PartialEq for dyn Layout {
 
 impl Eq for dyn Layout {}
 
-crate::form::gather! {
-    #[gather]
-    pub static LAYOUTS: scattered_collect::ScatteredSlice<&'static dyn Layout>;
+tessera_registry::registry! {
+    pub static LAYOUTS: ByName<&'static dyn Layout>;
 }
 
-/// Registers a layout for recipes to name.
+/// Registers a layout under its name and aliases.
 #[macro_export]
 macro_rules! layout {
-    ($layout:expr) => {
-        const _: () = {
-            $crate::form::scatter! {
-                #[scatter($crate::kept::LAYOUTS)]
-                static LAYOUT: &'static dyn $crate::kept::Layout = &$layout;
-            }
-        };
+    ($($key:expr),+ => $layout:expr) => {
+        $crate::kept::register! {
+            [$crate::kept::LAYOUTS]: ByName<&'static dyn $crate::kept::Layout>, $($key),+ => &$layout
+        }
     };
 }
 
@@ -101,7 +100,7 @@ pub fn attach(mut body: Body, layout: &'static dyn Layout) -> Body {
 
 /// The registered layout called `name`.
 pub fn named(name: &str) -> Option<&'static dyn Layout> {
-    LAYOUTS.iter().copied().find(|l| l.name() == name)
+    tessera_registry::find(&LAYOUTS, name).copied()
 }
 
 fn bin(op: BinOp, a: Expr, b: Expr) -> Expr {
@@ -228,11 +227,11 @@ impl Layout for Paged {
     }
 }
 
-crate::layout!(Dense);
-crate::layout!(Interleaved);
-crate::layout!(Ring);
-crate::layout!(PAGED);
-crate::layout!(PAGED16);
+crate::layout!("dense" => Dense);
+crate::layout!("interleaved" => Interleaved);
+crate::layout!("ring" => Ring);
+crate::layout!("paged" => PAGED);
+crate::layout!("paged16" => PAGED16);
 
 pub const DENSE: &dyn Layout = &Dense;
 pub const INTERLEAVED: &dyn Layout = &Interleaved;

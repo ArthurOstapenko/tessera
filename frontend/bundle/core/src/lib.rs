@@ -12,6 +12,7 @@ pub mod parts;
 pub mod repack;
 #[cfg(test)]
 mod repack_test;
+pub mod rope;
 pub mod stream;
 #[cfg(test)]
 mod stream_test;
@@ -20,7 +21,7 @@ pub mod testing;
 
 pub use arch::architectures;
 pub use overlay::{apply_overlays, overlays_touch_embed};
-pub use repack::{prepare_bundle, repack_head};
+pub use repack::{prepare_bundle, repack_head, repack_hidden};
 use stream::RawData;
 pub use stream::{Loaded, Pager, streamed};
 pub use tessera_overlay::{LoraSpec, OverlayConfig};
@@ -168,23 +169,8 @@ pub struct DecoderVision {
     pub max_pixels: usize,
     pub image_token: u32,
     pub max_merged: usize,
-}
-
-impl DecoderVision {
-    /// Parses `[height, width]` bounds from `config.json`.
-    pub fn parse_image_hw(json: &str) -> [usize; 2] {
-        let r: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
-        let g = |i, k, d| {
-            r["image_size"][i]
-                .as_u64()
-                .or_else(|| r[k].as_u64())
-                .unwrap_or(d) as usize
-        };
-        [
-            g(0, "virtual_canvas_height", 2048),
-            g(1, "virtual_canvas_width", 1664),
-        ]
-    }
+    /// Image canvas `[height, width]` bound, when the codec needs one.
+    pub max_hw: Option<[usize; 2]>,
 }
 
 /// Vision tower graph, weights, pins, and optional newline.
@@ -202,10 +188,9 @@ pub struct VisionLoader {
     pub load: fn(&DecoderVision) -> Result<LoadedVision, Failure>,
 }
 
-arch::gather! {
+tessera_frontend_registry::adopt! {
     /// Every vision tower loader linked into this binary.
-    #[gather]
-    pub static VISION_LOADERS: scattered_collect::ScatteredSlice<VisionLoader>;
+    pub static VISION_LOADERS: ByName<VisionLoader>, key |l| l.kind;
 }
 
 /// Registers a vision tower weight loader by kind name.
@@ -259,10 +244,9 @@ pub struct AudioLoader {
     pub load: fn(&DecoderAudio) -> Result<LoadedAudio, Failure>,
 }
 
-arch::gather! {
+tessera_frontend_registry::adopt! {
     /// Every audio encoder loader linked into this binary.
-    #[gather]
-    pub static AUDIO_LOADERS: scattered_collect::ScatteredSlice<AudioLoader>;
+    pub static AUDIO_LOADERS: ByName<AudioLoader>, key |l| l.kind;
 }
 
 /// Registers an audio encoder weight loader by kind name.
@@ -624,6 +608,9 @@ pub fn pull_raw(
     rules: &[&[Rule]],
     shares: &dyn Fn(u32) -> Option<WeightShare>,
 ) -> Result<(Vec<Loaded>, Pins), Failure> {
+    if tessera_engine::sizer::counting() {
+        return Ok((Vec::new(), pins(graph, offer, layers, rules)?));
+    }
     let slices = offer.slices();
     let claims = names::resolve_offer(graph, offer, &slices, rules)?;
     let by_name: std::collections::HashMap<_, _> =
@@ -904,6 +891,31 @@ pub fn forward(
         .forward
         .ok_or_else(|| format!("{} has no forward graph yet", arch.name))?;
     forward(arch, &arch::Ask::plain(dir, sizes, overrides, &json))
+}
+
+/// A hidden-state graph and what feeds it.
+pub struct Hidden {
+    pub graph: Graph,
+    pub weights: Weights,
+    pub pins: Pins,
+    /// The host n-gram table the graph reads, if any.
+    pub ple: Option<PleConfig>,
+}
+
+/// `dir`'s whole-prompt hidden-state graph.
+pub fn hidden(dir: &Path, sizes: [u64; 2], overrides: &Overrides) -> Result<Hidden, Failure> {
+    arch::open_hidden(dir, sizes, overrides, None, false)?
+        .ok_or_else(|| "model has no hidden-state graph".into())
+}
+
+/// `dir`'s ragged hidden-state step graph, when supported.
+pub fn hidden_step(
+    dir: &Path,
+    sizes: [u64; 2],
+    overrides: &Overrides,
+    manifest: Option<&str>,
+) -> Result<Option<Hidden>, Failure> {
+    arch::open_hidden(dir, sizes, overrides, manifest, true)
 }
 
 /// End ids from `generation_config.json` and its recipe table.

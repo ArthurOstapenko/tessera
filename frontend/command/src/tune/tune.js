@@ -1,11 +1,36 @@
-// Built-in auto-tuning and profiling driver for `tesserax tune`.
-// Runs inside QuickJS over host(name, args): schema, recipe, explain, apply, measure, save, say, note, record.
+// Shared helpers for `tesserax tune`. `search.js` holds the stages.
+// Host calls: schema, recipe, explain, apply, measure, save, say, note, record.
 
 const MIN_GAIN = 0.005;
 const DEFAULT_GUARD_MAX_DROP = 0.015;
+const MAX_CANDIDATES = 12;
+const LOSSY_KNOBS = new Set([
+  "fp8_q",
+  "fp8_mma",
+  "fp8_score",
+  "mx8",
+  "mx8_f16",
+  "tc_mx8",
+  "fast_math",
+  "down_acc",
+  "atomic_mix",
+  "a8",
+  "a8_scale",
+  "w8a16_rows",
+]);
 const FILLER =
   "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega ";
 const PARITY_TEXT = "parity check: " + FILLER;
+const FIXED_RELOAD_REFUSAL = "a speculative server cannot reload; restart with the edited recipe";
+const FIXED_REFUSALS = [FIXED_RELOAD_REFUSAL, "a speculative server cannot reload: restart it with the recipe"];
+// Unknown or broken server state: stop rather than guess.
+const FATAL_RELOAD = /did not settle|superseded|worker stopped|reload aborted|rollback failed|rollback needs a full reload|draft reset refused|control state mismatch/;
+
+function isFatalReloadError(err) {
+  const raw = (err && err.message ? String(err.message) : String(err || "")).trim();
+  const body = raw.replace(/^HTTP\s+\d+:\s*/, "");
+  return FIXED_REFUSALS.includes(body) || FATAL_RELOAD.test(body);
+}
 
 let measureNonce = 0;
 
@@ -18,12 +43,74 @@ function kernelFamily(name) {
   return idx >= 0 ? name.slice(0, idx) : name;
 }
 
+function isLossyKnob(knob) {
+  return Boolean(knob && (knob.lossy === true || LOSSY_KNOBS.has(knob.name)));
+}
+
+function median(values) {
+  if (!values || values.length === 0) return 0;
+  const sorted = values.slice().sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+function spentByFamily(spent) {
+  const byFamily = new Map();
+  let totalMs = 0;
+  for (const [name, s] of Object.entries(spent || {})) {
+    if (isSyntheticKey(name) || !s) continue;
+    const fam = kernelFamily(name);
+    const ms = (s.seconds || 0) * 1000;
+    totalMs += ms;
+    const cur = byFamily.get(fam) || { name: fam, ms: 0, count: 0 };
+    cur.ms += ms;
+    cur.count += s.count || 0;
+    byFamily.set(fam, cur);
+  }
+  for (const row of byFamily.values()) {
+    row.pct = totalMs > 0 ? (row.ms / totalMs) * 100 : 0;
+  }
+  return { byFamily, totalMs };
+}
+
+function familyMatches(fam, name) {
+  return Boolean(name && (fam === name || fam.startsWith(`${name}_`) || fam.startsWith(`${name}:`)));
+}
+
+function matchedFamilies(knob, byFamily) {
+  const out = [];
+  for (const fam of byFamily.keys()) {
+    if (familyMatches(fam, knob.kernel) || familyMatches(fam, knob.rule)) {
+      out.push(fam);
+    }
+  }
+  return out;
+}
+
+function familyMs(fams, byFamily) {
+  let ms = 0;
+  let pct = 0;
+  for (const fam of fams) {
+    const row = byFamily.get(fam);
+    if (row) {
+      ms += row.ms;
+      pct += row.pct;
+    }
+  }
+  return { ms, pct };
+}
+
+// Drops row-scope suffixes so scoped kernels share one spill key.
+function spillKey(name) {
+  return kernelFamily(String(name).replace(/[,_]rows=\d+\.\.\d+/g, ""));
+}
+
 function collectSpills(spent) {
   const byFamily = {};
   const details = new Map();
   for (const [name, row] of Object.entries(spent || {})) {
     if (isSyntheticKey(name) || !row || !row.attrs || !(row.attrs.local > 0)) continue;
-    const fam = kernelFamily(name);
+    const fam = spillKey(name);
     const local = row.attrs.local;
     if (!byFamily[fam] || local > byFamily[fam]) byFamily[fam] = local;
     const cur = details.get(fam) || {
@@ -49,11 +136,110 @@ function collectSpills(spent) {
   return { byFamily, list };
 }
 
-function hasNewSpills(baseMap, candMap) {
+// The first family whose local bytes grew, or null.
+function newSpill(baseMap, candMap) {
   for (const [fam, local] of Object.entries(candMap || {})) {
-    if (local > (baseMap[fam] || 0)) return true;
+    const was = (baseMap && baseMap[fam]) || 0;
+    if (local > was) return { fam, a: was, b: local };
   }
-  return false;
+  return null;
+}
+
+function spillReason(sp) {
+  return `new spill: ${sp.fam} lmem ${sp.a}->${sp.b}`;
+}
+
+// Merges spill maps, keeping the largest local bytes.
+function mergeSpills(into, from) {
+  for (const [fam, local] of Object.entries(from || {})) {
+    if (local > (into[fam] || 0)) into[fam] = local;
+  }
+  return into;
+}
+
+// One-sided 90% Student-t critical values by degrees of freedom.
+const T90 = [3.078, 1.886, 1.638, 1.533, 1.476, 1.44, 1.415, 1.397, 1.383, 1.372];
+const T95 = [6.314, 2.92, 2.353, 2.132, 2.015, 1.943, 1.895, 1.86, 1.833, 1.812];
+
+function tCrit90(df) {
+  if (!(df >= 1)) return T90[0];
+  if (df <= T90.length) return T90[Math.floor(df) - 1];
+  return df >= 30 ? 1.282 : 1.33;
+}
+
+// One-sided 95%, which is also the two-sided 90% critical value.
+function tCrit95(df) {
+  if (!(df >= 1)) return T95[0];
+  if (df <= T95.length) return T95[Math.floor(df) - 1];
+  return df >= 30 ? 1.645 : 1.796;
+}
+
+// Largest df a learned sigma prior may lend.
+const PRIOR_DF_MAX = 8;
+
+// Mean and t bounds of paired log ratios.
+// From three pairs, half the prior floors sd and lends its df.
+function pairStats(ratios, sigmaPrior, priorN) {
+  const n = ratios.length;
+  const m = n > 0 ? ratios.reduce((a, b) => a + b, 0) / n : 0;
+  let sd = 0;
+  if (n > 1) sd = Math.sqrt(ratios.reduce((a, r) => a + (r - m) * (r - m), 0) / (n - 1));
+  let df = n - 1;
+  const floor = n >= 3 ? 0.5 * (sigmaPrior || 0) : 0;
+  if (floor > sd) {
+    sd = floor;
+    df = Math.min(PRIOR_DF_MAX, Math.max(n - 1, Math.floor(priorN || 0)));
+  }
+  const se = n > 0 ? sd / Math.sqrt(n) : Infinity;
+  const t = tCrit90(df);
+  return { n, m, sd, se, df, t, lo: m - t * se, hi: m + t * se };
+}
+
+// Per-look one-sided alpha for 5% overall over looks 2..K.
+const POCOCK = [0.05, 0.0285, 0.0213, 0.0175, 0.0152, 0.0137, 0.0125, 0.0115, 0.0107, 0.0102];
+
+// Upper tail of Student t with integer `nu` degrees of freedom.
+function tTail(t, nu) {
+  const th = Math.atan(t / Math.sqrt(nu));
+  const c2 = Math.cos(th) * Math.cos(th);
+  const odd = nu % 2 === 1;
+  let term = odd ? Math.cos(th) : 1;
+  let sum = odd && nu === 1 ? 0 : term;
+  for (let k = odd ? 3 : 2; k <= nu - 2; k += 2) {
+    term *= (c2 * (k - 1)) / k;
+    sum += term;
+  }
+  const a = odd ? (2 / Math.PI) * (th + Math.sin(th) * sum) : Math.sin(th) * sum;
+  return (1 - a) / 2;
+}
+
+// Pocock critical t at `df` when up to `max` pairs run.
+function tPocock(df, max) {
+  const alpha = POCOCK[Math.min(11, Math.max(2, Math.floor(max))) - 2];
+  const nu = Math.max(1, Math.floor(df));
+  let lo = 0;
+  let hi = 1e4;
+  for (let i = 0; i < 64; i++) {
+    const mid = (lo + hi) / 2;
+    if (tTail(mid, nu) > alpha) lo = mid;
+    else hi = mid;
+  }
+  return hi;
+}
+
+// Accept, reject, continue, or inconclusive for a paired test.
+// One Pocock bar at every look, the last included.
+function pairDecision(st, minGain, max) {
+  const bar = Math.log(1 + minGain);
+  if (st.n < 2) return "continue";
+  const df = st.df != null ? st.df : st.n - 1;
+  if (st.m - tPocock(df, max) * st.se > bar) return "accept";
+  if (st.m + tCrit95(df) * st.se < bar) return "reject";
+  return st.n >= max ? "inconclusive" : "continue";
+}
+
+function pctOf(logRatio) {
+  return (Math.exp(logRatio) - 1) * 100;
 }
 
 function parseMetric(m) {
@@ -63,7 +249,9 @@ function parseMetric(m) {
   let firstSum = 0;
   let firstCount = 0;
   let cachedTokens = 0;
+  let steps = 0;
   for (const s of streams) {
+    if (s.spec && s.spec.steps > 0) steps += s.spec.steps;
     cachedTokens += s.cached || 0;
     if (s.first != null) {
       firstSum += s.first;
@@ -76,12 +264,15 @@ function parseMetric(m) {
   }
   const totalSecs = m.seconds > 0 ? m.seconds : 1e-9;
   const decodeTps = decodeSecs > 0 ? decodeTokens / decodeSecs : m.tokens / totalSecs;
+  // Under a drafter, verify steps per second ignore acceptance noise.
+  const stepRate = steps > 0 && decodeSecs > 0 ? steps / decodeSecs : null;
   const ttftMs = firstCount > 0 ? (firstSum / firstCount) * 1000 : 0;
   const prefillTps = ttftMs > 0 ? m.prompt_tokens / (ttftMs / 1000) : 0;
   const spent = m.spent || {};
   const spills = collectSpills(spent);
   return {
     decode_tps: decodeTps,
+    step_rate: stepRate,
     prefill_tps: prefillTps,
     ttft_ms: ttftMs,
     seconds: m.seconds,
@@ -92,6 +283,7 @@ function parseMetric(m) {
     spill_kernels: spills.list.reduce((acc, r) => acc + r.sites, 0),
     spills_by_family: spills.byFamily,
     spills_list: spills.list,
+    spec_metrics: m.spec_metrics || null,
     spent,
   };
 }
@@ -184,6 +376,7 @@ function activeKnobs(schema, explained, filters, target, streams) {
         most: meta.most,
         default: meta.default != null ? meta.default : meta.base,
         entries: meta.entries || [],
+        lossy: Boolean(meta.lossy),
       });
     }
   }
@@ -200,8 +393,45 @@ function knobPriority(knob, ranked) {
   return score;
 }
 
-function candidateValues(knob) {
+function capCandidates(sorted, current, limit) {
+  if (sorted.length <= limit) return sorted;
+  const keep = new Set([0, sorted.length - 1]);
+  if (typeof current === "number") {
+    let near = 0;
+    for (let i = 1; i < sorted.length; i++) {
+      if (Math.abs(sorted[i] - current) < Math.abs(sorted[near] - current)) near = i;
+    }
+    keep.add(near);
+    if (near > 0) keep.add(near - 1);
+    if (near + 1 < sorted.length) keep.add(near + 1);
+  }
+  const need = limit - keep.size;
+  if (need > 0) {
+    const step = (sorted.length - 1) / (need + 1);
+    for (let i = 1; i <= need; i++) {
+      let idx = Math.round(i * step);
+      while (keep.has(idx) && idx + 1 < sorted.length) idx += 1;
+      while (keep.has(idx) && idx > 0) idx -= 1;
+      keep.add(idx);
+    }
+  }
+  return Array.from(keep)
+    .sort((a, b) => a - b)
+    .slice(0, limit)
+    .map((i) => sorted[i]);
+}
+
+function candidateValues(knob, limit) {
+  const cap = typeof limit === "number" && limit > 0 ? Math.min(limit, MAX_CANDIDATES) : MAX_CANDIDATES;
   const vals = new Set();
+  if (Array.isArray(knob.candidates) && knob.candidates.length > 0) {
+    for (const v of knob.candidates) {
+      if (v >= knob.least && v <= knob.most) vals.add(v);
+    }
+    if (typeof knob.current === "number") vals.delete(knob.current);
+    const sorted = Array.from(vals).sort((a, b) => a - b);
+    return capCandidates(sorted, knob.current, cap);
+  }
   const span = knob.most - knob.least;
   if (span <= 6) {
     for (let v = knob.least; v <= knob.most; v++) vals.add(v);
@@ -225,7 +455,8 @@ function candidateValues(knob) {
     }
   }
   if (typeof knob.current === "number") vals.delete(knob.current);
-  return Array.from(vals).sort((a, b) => a - b);
+  const sorted = Array.from(vals).sort((a, b) => a - b);
+  return capCandidates(sorted, knob.current, cap);
 }
 
 function spotKey(key, config) {
@@ -240,21 +471,36 @@ function withKnob(shape, spot, value) {
   return next;
 }
 
-function planSignature(explained) {
-  const strip = (rep) => {
-    if (!rep) return null;
-    if (typeof rep.fingerprint === "string" && rep.fingerprint.length > 0) {
-      return {
-        fallbacks: Boolean(rep.fallbacks),
-        fingerprint: rep.fingerprint,
-      };
-    }
+function planStrip(rep) {
+  if (!rep) return null;
+  if (typeof rep.fingerprint === "string" && rep.fingerprint.length > 0) {
     return {
       fallbacks: Boolean(rep.fallbacks),
-      kernels: rep.kernels,
-      values: rep.values,
+      fingerprint: rep.fingerprint,
     };
+  }
+  return {
+    fallbacks: Boolean(rep.fallbacks),
+    kernels: rep.kernels,
+    values: rep.values,
   };
+}
+
+// The fingerprinted plan one regime runs, or null when unknown.
+function regimePlan(explained, regime) {
+  if (!explained) return null;
+  let rep = null;
+  if (regime.target === "prefill") rep = explained.prefill;
+  else {
+    const all = Array.isArray(explained.decode) ? explained.decode : [explained.decode];
+    rep = all.find((r) => r && r.target && r.target.rows === regime.streams);
+  }
+  if (!rep || typeof rep.fingerprint !== "string" || rep.fingerprint.length === 0) return null;
+  return JSON.stringify(planStrip(rep));
+}
+
+function planSignature(explained) {
+  const strip = planStrip;
   const dec = Array.isArray(explained.decode)
     ? explained.decode.map(strip)
     : strip(explained.decode);
@@ -333,13 +579,14 @@ function guardLabel(g) {
   return `${g.prompt_tokens}x${g.tokens}x${g.streams}:${g.target}`;
 }
 
-function parityIds(config) {
+function parityIds(config, timeoutS) {
   const ask = {
     prompt_tokens: Math.min(32, config.prompt_tokens),
     tokens: Math.min(16, config.tokens),
     streams: 1,
     text: PARITY_TEXT,
   };
+  if (timeoutS > 0) ask.timeout_s = timeoutS;
   const res = host("measure", ask);
   const s = res && res.streams && res.streams[0];
   if (!s || !Array.isArray(s.token_ids) || s.token_ids.length === 0) return null;
@@ -355,7 +602,8 @@ function idsEqual(a, b) {
 }
 
 function scoreOf(metrics, target) {
-  return target === "prefill" ? metrics.prefill_tps : metrics.decode_tps;
+  if (target === "prefill") return metrics.prefill_tps;
+  return metrics.step_rate != null ? metrics.step_rate : metrics.decode_tps;
 }
 
 function trialRecord(knob, value, status, candScore, refScore, metrics) {
@@ -394,84 +642,79 @@ function applyRecipeAndWarm(recipe, config, extra) {
   return applied;
 }
 
-function applyAndWarm(shape, config, extra) {
-  return applyRecipeAndWarm({ shape }, config, extra);
+// One profile row for a user guard and its metrics.
+function guardRow(g, m) {
+  return {
+    label: guardLabel(g),
+    target: g.target,
+    score: scoreOf(m, g.target),
+    decode_tps: m.decode_tps,
+    prefill_tps: m.prefill_tps,
+    ttft_ms: m.ttft_ms,
+    spills_by_family: m.spills_by_family,
+  };
 }
 
-function measureGuards(guards, config) {
-  const reuse = Boolean(config.args && config.args.reuse_prefix);
-  const out = [];
-  for (const g of guards || []) {
-    host("measure", makeWorkloadAsk(g, reuse, Math.min(2, g.tokens)));
-    const m = parseMetric(host("measure", makeWorkloadAsk(g, reuse)));
-    out.push({
-      label: guardLabel(g),
-      target: g.target,
-      score: scoreOf(m, g.target),
-      decode_tps: m.decode_tps,
-      prefill_tps: m.prefill_tps,
-      ttft_ms: m.ttft_ms,
-    });
-  }
-  return out;
-}
-
-function checkGuards(guards, baseGuards, config, maxDrop) {
-  if (!guards || guards.length === 0) return { ok: true, results: [], worst_drop: 0 };
-  const got = measureGuards(guards, config);
-  let worstDrop = 0;
-  let failed = null;
-  for (let i = 0; i < got.length; i++) {
-    const ref = baseGuards[i].score;
-    const drop = ref > 0 ? (ref - got[i].score) / ref : 0;
-    got[i].ref_score = ref;
-    got[i].delta_pct = -drop * 100;
-    if (drop > worstDrop) worstDrop = drop;
-    if (drop > maxDrop && !failed) failed = got[i];
-  }
-  return { ok: !failed, failed, results: got, worst_drop: worstDrop };
-}
-
-function probeRejectedRules(baseExplain, baseMetrics, baseShape, config, target) {
+function probeRejectedRules(ctx, baseExplain, baseMetrics, target) {
   const candidates = rejectedRules(baseExplain);
   const probes = [];
   const baseScore = scoreOf(baseMetrics, target);
-  const extra = { rows: explainRows(config), prefill_rows: explainPrefillRows(config) };
-  for (const c of candidates) {
-    let applied;
-    try {
-      applied = applyRecipeAndWarm({ shape: baseShape, favor: c.rule }, config, extra);
-    } catch (e) {
-      probes.push({ rule: c.rule, status: "invalid", error: e.message, fallback: c.fallback_kernel });
-      continue;
+  let fatal = false;
+  let threw = false;
+  try {
+    for (const c of candidates) {
+      const cand = withFields(ctx.start, { favor: c.rule });
+      let applied;
+      try {
+        applied = send(ctx, cand);
+      } catch (e) {
+        if (e instanceof BudgetError || e instanceof CancelError) throw e;
+        if (isFatalReloadError(e)) {
+          fatal = true;
+          throw e;
+        }
+        probes.push({ rule: c.rule, status: "invalid", error: e.message, fallback: c.fallback_kernel });
+        continue;
+      }
+      if (applied && applied.error) {
+        probes.push({ rule: c.rule, status: "error", error: applied.error, fallback: c.fallback_kernel });
+        continue;
+      }
+      const m = measureRegimeTokens(ctx.regimes[ctx.at], ctx);
+      const score = scoreOf(m, target);
+      const gainPct = baseScore > 0 ? ((score - baseScore) / baseScore) * 100 : 0;
+      probes.push({
+        rule: c.rule,
+        status: "ok",
+        fallback_rule: c.fallback_rule,
+        fallback_kernel: c.fallback_kernel,
+        fallback_count: c.count,
+        reason: c.reason,
+        score,
+        ref_score: baseScore,
+        gain_pct: gainPct,
+      });
     }
-    if (applied && applied.error) {
-      probes.push({ rule: c.rule, status: "error", error: applied.error, fallback: c.fallback_kernel });
-      continue;
+  } catch (e) {
+    threw = true;
+    if (isFatalReloadError(e)) fatal = true;
+    throw e;
+  } finally {
+    if (!fatal && !sameState(ctx.live, ctx.start)) {
+      if (!threw) {
+        if (!restoreStart(ctx, "restore start after rule probe")) {
+          throw new Error("restore after rule probe failed: state mismatch");
+        }
+      } else {
+        safeRestore(ctx, "restore start after rule probe");
+      }
     }
-    const m = parseMetric(host("measure", makeMeasureAsk(config)));
-    const score = scoreOf(m, target);
-    const gainPct = baseScore > 0 ? ((score - baseScore) / baseScore) * 100 : 0;
-    probes.push({
-      rule: c.rule,
-      status: "ok",
-      fallback_rule: c.fallback_rule,
-      fallback_kernel: c.fallback_kernel,
-      fallback_count: c.count,
-      reason: c.reason,
-      score,
-      ref_score: baseScore,
-      gain_pct: gainPct,
-    });
-  }
-  if (candidates.length > 0) {
-    applyRecipeAndWarm({ shape: baseShape, favor: null }, config, extra);
   }
   return probes;
 }
 
 function emitProfile(schema, metrics, explained, knobs, guardBase, ruleProbes, config) {
-  if (config.json) return;
+  if (config.json || config.events_jsonl) return;
   const top = rankSpent(metrics.spent, 15);
   const fb = fallbackInfo(explained);
   host("say", `Model: ${schema.model} (${schema.device})\n`);
@@ -542,259 +785,26 @@ function pickNextKnob(schema, explained, metrics, filters, target, streams, trie
   return active[0];
 }
 
-export function run(config) {
-  const target = config.target || "decode";
-  const guards = config.guards || [];
-  const guardMaxDrop =
-    config.args && typeof config.args.guard_max_drop === "number"
-      ? config.args.guard_max_drop
-      : DEFAULT_GUARD_MAX_DROP;
-  const schema = host("schema", null);
-  const current = host("recipe", null);
-  const baseShape = ((current && current.recipe && current.recipe.shape) || []).map((e) => [e[0], e[1]]);
-  const rowsList = explainRows(config);
-  const prefillRows = explainPrefillRows(config);
-  const explainAsk = { recipe: {}, rows: rowsList, prefill_rows: prefillRows };
-  const baseExplain = host("explain", explainAsk);
-  const filters = config.knobs || [];
-  const initialKnobs = activeKnobs(schema, baseExplain, filters, target, config.streams);
-
-  // Warm up once, then measure the baseline with a fresh prompt.
-  host("measure", makeMeasureAsk(config, Math.min(2, config.tokens)));
-  const baseMetrics = parseMetric(host("measure", makeMeasureAsk(config)));
-  const ranked = rankSpent(baseMetrics.spent, 40);
-  initialKnobs.sort((a, b) => knobPriority(b, ranked) - knobPriority(a, ranked));
-  const guardBaselines = measureGuards(guards, config);
-  const ruleProbes = config.probe_rules
-    ? probeRejectedRules(baseExplain, baseMetrics, baseShape, config, target)
-    : [];
-
-  emitProfile(schema, baseMetrics, baseExplain, initialKnobs, guardBaselines, ruleProbes, config);
-
-  if (config.profile_only) {
-    return {
-      mode: "profile",
-      target,
-      model: schema.model,
-      device: schema.device,
-      metrics: {
-        decode_tps: baseMetrics.decode_tps,
-        prefill_tps: baseMetrics.prefill_tps,
-        ttft_ms: baseMetrics.ttft_ms,
-        seconds: baseMetrics.seconds,
-        cached_tokens: baseMetrics.cached_tokens,
-        launches: baseMetrics.launches,
-        spill_kernels: baseMetrics.spill_kernels,
-      },
-      guards: guardBaselines,
-      rule_probes: ruleProbes,
-      top_kernels: rankSpent(baseMetrics.spent, 20),
-      spills: baseMetrics.spills_list,
-      fallbacks: fallbackInfo(baseExplain),
-      knobs: initialKnobs,
-    };
-  }
-
-  let baseParity = parityIds(config);
-  if (baseParity != null && !idsEqual(baseParity, parityIds(config))) {
-    baseParity = null;
-    if (!config.json) {
-      host("note", "baseline greedy token_ids are non-deterministic; skipping parity guard");
-    }
-  }
-  let bestShape = baseShape.slice();
-  let bestExplain = baseExplain;
-  let bestSig = planSignature(baseExplain);
-  const seenSigs = new Set([bestSig]);
-  let bestMetrics = baseMetrics;
-  let bestGuards = guardBaselines;
-  let bestFallbacks = fallbackInfo(baseExplain).count;
-  const baseSpills = baseMetrics.spills_by_family;
-  const trials = [];
-  const accepted = [];
-  const triedKnobs = new Set();
-  let evaluated = 0;
-  const maxTrials = config.max_trials;
-  const unit = target === "prefill" ? "tok/s prefill" : "tok/s decode";
-  const applyExtra = { rows: rowsList, prefill_rows: prefillRows };
-
-  while (maxTrials == null || evaluated < maxTrials) {
-    const knob = pickNextKnob(schema, bestExplain, bestMetrics, filters, target, config.streams, triedKnobs);
-    if (!knob) break;
-    triedKnobs.add(knob.key);
-    const candidates = candidateValues(knob);
-    const spot = spotKey(knob.key, config);
-    let currentVal = knob.current;
-    for (const val of candidates) {
-      if (maxTrials != null && evaluated >= maxTrials) break;
-      if (val === currentVal) continue;
-      const shape = withKnob(bestShape, spot, val);
-      let explained;
-      try {
-        explained = host("explain", { recipe: { shape }, rows: rowsList, prefill_rows: prefillRows });
-      } catch (e) {
-        trials.push({ knob: spot, value: val, status: "invalid", error: e.message });
-        continue;
-      }
-      const candFallbacks = fallbackInfo(explained).count;
-      if (candFallbacks > bestFallbacks) {
-        trials.push({ knob: spot, value: val, status: "fallback" });
-        continue;
-      }
-      const sig = planSignature(explained);
-      if (sig === bestSig || seenSigs.has(sig)) {
-        trials.push({ knob: spot, value: val, status: "noop" });
-        continue;
-      }
-      seenSigs.add(sig);
-
-      evaluated += 1;
-      const applied = applyAndWarm(shape, config, applyExtra);
-      if (applied && applied.error) {
-        trials.push({ knob: spot, value: val, status: "error", error: applied.error });
-        continue;
-      }
-
-      const b1 = parseMetric(host("measure", makeMeasureAsk(config)));
-      if (hasNewSpills(baseSpills, b1.spills_by_family)) {
-        applyAndWarm(bestShape, config, applyExtra);
-        trials.push({ knob: spot, value: val, status: "spill", spill_kernels: b1.spill_kernels });
-        if (!config.json) host("note", `rejected ${spot}=${val}: new register spill`);
-        continue;
-      }
-
-      let candScore = scoreOf(b1, target);
-      let refScore = scoreOf(bestMetrics, target);
-      let kept = false;
-      let status = "rejected";
-      let guardCheck = null;
-      if (candScore > refScore * (1 + MIN_GAIN)) {
-        if (baseParity != null && !idsEqual(baseParity, parityIds(config))) {
-          applyAndWarm(bestShape, config, applyExtra);
-          const record = trialRecord(spot, val, "parity", candScore, refScore, b1);
-          trials.push(record);
-          if (!config.json) {
-            host("record", record);
-            host(
-              "note",
-              `rejected ${spot}=${val}: greedy token_ids mismatch (${refScore.toFixed(1)} -> ${candScore.toFixed(1)} ${unit}, +${record.gain_pct.toFixed(2)}%)`,
-            );
-          }
-          continue;
-        }
-        guardCheck = checkGuards(guards, bestGuards, config, guardMaxDrop);
-        if (!guardCheck.ok) {
-          applyAndWarm(bestShape, config, applyExtra);
-          trials.push({
-            knob: spot,
-            value: val,
-            status: "regression",
-            score: candScore,
-            ref_tps: refScore,
-            guards: guardCheck.results,
-          });
-          if (!config.json) {
-            host(
-              "note",
-              `rejected ${spot}=${val}: guard ${guardCheck.failed.label} regressed ${guardCheck.failed.delta_pct.toFixed(2)}%`,
-            );
-          }
-          continue;
-        }
-        if (config.abba) {
-          const b2 = parseMetric(host("measure", makeMeasureAsk(config)));
-          applyAndWarm(bestShape, config, applyExtra);
-          const a2 = parseMetric(host("measure", makeMeasureAsk(config)));
-          candScore = (scoreOf(b1, target) + scoreOf(b2, target)) / 2;
-          refScore = (scoreOf(bestMetrics, target) + scoreOf(a2, target)) / 2;
-          kept = candScore > refScore * (1 + MIN_GAIN);
-          if (kept) {
-            applyAndWarm(shape, config, applyExtra);
-            bestMetrics = b2;
-          } else {
-            bestMetrics = a2;
-          }
-        } else {
-          kept = true;
-          bestMetrics = b1;
-        }
-      } else {
-        applyAndWarm(bestShape, config, applyExtra);
-      }
-
-      if (kept) status = "accepted";
-      const record = trialRecord(spot, val, status, candScore, refScore, b1);
-      trials.push(record);
-      if (!config.json) host("record", record);
-      if (kept) {
-        bestShape = shape;
-        bestExplain = explained;
-        bestSig = sig;
-        bestFallbacks = candFallbacks;
-        if (guardCheck && guardCheck.results.length > 0) bestGuards = guardCheck.results;
-        currentVal = val;
-        accepted.push({ knob: spot, value: val, gain_pct: record.gain_pct });
-        if (!config.json) {
-          host(
-            "note",
-            `accepted ${spot}=${val}: ${refScore.toFixed(1)} -> ${candScore.toFixed(1)} ${unit} (+${record.gain_pct.toFixed(2)}%)`,
-          );
-        }
-      }
-    }
-  }
-
-  const saved = host("save", { shape: bestShape });
-  const baseScore = scoreOf(baseMetrics, target);
-  const bestScore = scoreOf(bestMetrics, target);
-  const totalGain = baseScore > 0 ? ((bestScore - baseScore) / baseScore) * 100 : 0;
-  if (!config.json) {
-    host(
-      "say",
-      `\nSummary (${target}): ${baseScore.toFixed(1)} -> ${bestScore.toFixed(1)} ${unit} (${totalGain >= 0 ? "+" : ""}${totalGain.toFixed(2)}%), ${accepted.length} accepted of ${evaluated} measured\n`,
-    );
-    if (guardBaselines.length > 0) {
-      host("say", "Guards:\n");
-      for (let i = 0; i < guardBaselines.length; i++) {
-        const b = guardBaselines[i];
-        const e = bestGuards[i];
-        const pct = b.score > 0 ? ((e.score - b.score) / b.score) * 100 : 0;
-        host(
-          "say",
-          `  ${b.label}: ${b.score.toFixed(1)} -> ${e.score.toFixed(1)} tok/s (${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%)\n`,
-        );
-      }
-    }
-    if (bestShape.length > 0 && saved && saved.text) host("say", `\n${saved.text}`);
-    if (saved && saved.path) host("note", `saved overlay to ${saved.path}`);
-  }
-
+function profileResult(schema, metrics, explained, knobs, guards, probes, target) {
   return {
-    mode: "tune",
+    mode: "profile",
     target,
-    scope_rows: Boolean(config.scope_rows),
     model: schema.model,
     device: schema.device,
-    baseline: {
-      decode_tps: baseMetrics.decode_tps,
-      prefill_tps: baseMetrics.prefill_tps,
-      ttft_ms: baseMetrics.ttft_ms,
+    metrics: {
+      decode_tps: metrics.decode_tps,
+      prefill_tps: metrics.prefill_tps,
+      ttft_ms: metrics.ttft_ms,
+      seconds: metrics.seconds,
+      cached_tokens: metrics.cached_tokens,
+      launches: metrics.launches,
+      spill_kernels: metrics.spill_kernels,
     },
-    best: {
-      decode_tps: bestMetrics.decode_tps,
-      prefill_tps: bestMetrics.prefill_tps,
-      ttft_ms: bestMetrics.ttft_ms,
-      gain_pct: totalGain,
-    },
-    guards: bestGuards,
-    rule_probes: ruleProbes,
-    shape: bestShape,
-    accepted,
-    trials,
-    saved: saved ? saved.path : null,
-    toml: saved ? saved.text : null,
-    top_kernels: rankSpent(bestMetrics.spent, 20),
-    spills: bestMetrics.spills_list,
-    fallbacks: fallbackInfo(bestExplain).count > 0,
+    guards,
+    rule_probes: probes,
+    top_kernels: rankSpent(metrics.spent, 20),
+    spills: metrics.spills_list,
+    fallbacks: fallbackInfo(explained),
+    knobs,
   };
 }

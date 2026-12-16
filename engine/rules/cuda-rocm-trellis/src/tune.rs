@@ -19,12 +19,12 @@ macro_rules! dtr_knobs {
     (@ret unset) => { Option<usize> };
     ($($name:ident $(= $default:expr)?, knob $range:expr $(, $unset:ident)?;)*
      $(@chip $($cname:ident = $cval:expr, chip $chip:literal;)*)?) => {
-        tessera_registry::knob_table! {
+        tessera_kernel_registry::knob_table! {
             kernel "trellis_mma" as MmaTune;
             $($name $(= $default)?, knob $range $(, $unset)?;)*
             $($($cname = $cval, chip $chip;)*)?
         }
-        tessera_registry::knob_table! {
+        tessera_kernel_registry::knob_table! {
             kernel "trellis_turned" as TurnedTune;
             $($name $(= $default)?, knob $range $(, $unset)?;)*
             $($($cname = $cval, chip $chip;)*)?
@@ -74,6 +74,11 @@ dtr_knobs! {
     prep_stream_mb = 0, knob 0..=256;
     reduce_min_blocks, knob 1..=16, unset;
     mx8_f16 = 0, knob 0..=1;
+    prep_norm_min_rows = 384, knob 1..=65536;
+    prep_norm_min_elems = 1_500_000, knob 1..=1 << 30;
+    prefill_down_max_ibs = 8, knob 1..=1024;
+    prefill_t128_down_groups = 64, knob 0..=1024;
+    prefill_t64_down_groups = 32, knob 0..=1024;
     @chip
     prefill_min_groups = 1, chip "sm_120";
     prefill_min_groups = 16, chip "sm_121";
@@ -88,7 +93,7 @@ dtr_knobs! {
     prep_stream_mb = 20, chip "sm_121";
 }
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "trellis_pre_sk" as PreSkTune;
     splits, knob 1..=16, unset;
     min_ibs = 8, knob 2..=64;
@@ -108,7 +113,7 @@ tessera_registry::knob_table! {
     cap_t128 = 3, chip "sm_121";
 }
 
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "picked_trellis" as PickedTune;
     chunk, knob 1..=4, unset;
     min_blocks, knob 1..=16, unset;
@@ -154,17 +159,27 @@ pub fn prefill_min_rows(tree: &Tree, rows: usize, count: usize) -> usize {
     tune.pre_min_rows(|| count.saturating_mul(tune.pre_min_rows_per_expert()))
 }
 
-pub(crate) fn prefill_bm_with(tune: PickedTune<'_>, rows: usize, count: usize, mx8: bool) -> usize {
+pub(crate) fn prefill_bm_with(
+    tune: PickedTune<'_>,
+    rows: usize,
+    count: usize,
+    mx8: bool,
+) -> Result<usize, String> {
     let per = tune.pre_bm_rows_per_expert();
     match tune.pre_bm() {
-        Some(v) if v >= 128 => 128,
-        Some(_) => 64,
-        None if mx8 && rows >= count.saturating_mul(per) => 128,
-        None => 64,
+        Some(v @ (64 | 128)) => Ok(v),
+        Some(v) => Err(format!("pre_bm={v} (requires 64 or 128)")),
+        None if mx8 && rows >= count.saturating_mul(per) => Ok(128),
+        None => Ok(64),
     }
 }
 
-pub(crate) fn prefill_bm(tree: &Tree, rows: usize, count: usize, mx8: bool) -> usize {
+pub(crate) fn prefill_bm(
+    tree: &Tree,
+    rows: usize,
+    count: usize,
+    mx8: bool,
+) -> Result<usize, String> {
     let t = PickedTune::at(&tree.knobs, plan_target(tree, rows));
     prefill_bm_with(t, rows, count, mx8)
 }
@@ -182,7 +197,7 @@ pub(crate) fn group_bm(tree: &Tree, rows: usize, count: usize) -> usize {
 }
 
 /// True when any listed knob is user-set at `tgt`.
-pub(crate) fn any_knob_set(tree: &Tree, kernel: &str, names: &[&str], tgt: &Target<'_>) -> bool {
+pub fn any_knob_set(tree: &Tree, kernel: &str, names: &[&str], tgt: &Target<'_>) -> bool {
     names
         .iter()
         .any(|k| tree.knobs.lookup_at(kernel, k, tgt).is_some())

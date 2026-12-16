@@ -20,7 +20,7 @@ fn part(_: &Arch, cut: &Cut) -> Result<Part> {
         return Err(format!("{rows} rows do not make a square").into());
     }
     let root = cut.root();
-    let c = config(&root, [side, cut.at(Seqs, 1)], &Overrides::default())?;
+    let c = config(&root, [side, side], cut.at(Seqs, 1), &Overrides::default())?;
     let eps = c.bn_eps;
     Ok(Part::new(program(&c), move |g| {
         Ok((weights(&root, eps, None, g)?, Pins::default()))
@@ -33,10 +33,8 @@ pub struct Decoder {
     pub config: Config,
     pub graph: Graph,
     pub weights: Vec<Weight>,
-    /// Pixels a side at each level, square callers only.
-    pub sides: Vec<u64>,
-    /// `[h, w]` at each level, latent first.
-    pub sizes: Vec<[u64; 2]>,
+    /// `[height, width]` pixels at each level, the latent first.
+    pub sides: Vec<[u64; 2]>,
 }
 
 pub struct Encoder {
@@ -48,7 +46,7 @@ pub struct Encoder {
 }
 
 /// `[out, in, k, k]` kernels as `[out, k, k, in]`.
-fn taps(v: &[f32], shape: &[usize]) -> Vec<f32> {
+pub(crate) fn taps(v: &[f32], shape: &[usize]) -> Vec<f32> {
     let [out, cin, kh, kw] = shape[..] else {
         return v.to_vec();
     };
@@ -63,21 +61,13 @@ fn taps(v: &[f32], shape: &[usize]) -> Vec<f32> {
     t
 }
 
-/// Square `dir/vae` decoder, `side` tokens a side, `seqs` per launch.
-pub fn decoder(dir: &Path, sizes: [u64; 2], overrides: &Overrides) -> Result<Decoder> {
-    let [side, seqs] = sizes;
-    rect_decoder(
-        dir,
-        [side, side],
-        seqs,
-        PatchOrder::ChannelFirst,
-        None,
-        overrides,
-    )
+/// `dir/vae`, `[height, width]` tokens, `seqs` per launch.
+pub fn decoder(dir: &Path, grid: [u64; 2], seqs: u64, overrides: &Overrides) -> Result<Decoder> {
+    decoder_with(dir, grid, seqs, PatchOrder::ChannelFirst, None, overrides)
 }
 
-/// Rectangular `dir/vae` decoder with optional custom latent norm vectors.
-pub fn rect_decoder(
+/// `dir/vae`, tokens packed in `order`, maybe with own latent norms.
+pub fn decoder_with(
     dir: &Path,
     grid: [u64; 2],
     seqs: u64,
@@ -85,17 +75,15 @@ pub fn rect_decoder(
     norm: Option<(&[f32], &[f32])>,
     overrides: &Overrides,
 ) -> Result<Decoder> {
-    let config = rect_config(dir, grid, seqs, order, overrides)?;
+    let config = config_with(dir, grid, seqs, order, overrides)?;
     let graph = program(&config);
     let weights = weights(dir, config.bn_eps, norm, &graph)?;
     let sides = config.sides();
-    let sizes = config.sizes();
     Ok(Decoder {
         config,
         graph,
         weights,
         sides,
-        sizes,
     })
 }
 
@@ -116,13 +104,13 @@ pub fn encoder(dir: &Path, latent: [u64; 2], seqs: u64, overrides: &Overrides) -
     })
 }
 
-/// The square decoder `dir/vae/config.json` describes.
-pub fn config(dir: &Path, [side, seqs]: [u64; 2], overrides: &Overrides) -> Result<Config> {
-    rect_config(dir, [side, side], seqs, PatchOrder::ChannelFirst, overrides)
+/// The decoder `dir/vae/config.json` describes.
+pub fn config(dir: &Path, grid: [u64; 2], seqs: u64, overrides: &Overrides) -> Result<Config> {
+    config_with(dir, grid, seqs, PatchOrder::ChannelFirst, overrides)
 }
 
-/// Rectangular decoder config from `dir/vae/config.json`.
-fn rect_config(
+/// The decoder `dir/vae/config.json` describes, tokens packed in `order`.
+fn config_with(
     dir: &Path,
     grid: [u64; 2],
     seqs: u64,
@@ -131,7 +119,7 @@ fn rect_config(
 ) -> Result<Config> {
     const FILE: &str = "vae/config.json";
     overrides.read(FILE, Some(&dir.join(FILE)), |k| {
-        Config::read_rect(k, grid, order, seqs)
+        Config::read_with(k, grid, order, seqs)
     })
 }
 

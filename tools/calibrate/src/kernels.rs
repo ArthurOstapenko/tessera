@@ -1,11 +1,11 @@
 //! Device kernels against the host and the rules they displace.
 
-use crate::grid::{bounded, codes, fill};
+use crate::grid::{bounded, codes, dit_attention, fill, turned_linear};
 use crate::routing::{DEFAULT_SKEW, prefill_kept, routed_feeds};
 use std::collections::BTreeSet;
 use tessera_engine::{Error, block, trellis};
 use tessera_graph::DimName::{self, Rows};
-use tessera_graph::{Act, Graph, Size};
+use tessera_graph::{Act, Graph, Mask, Size};
 use tessera_lower::form::{BF16_FORM, FP8_FORM, Load};
 use tessera_lower::{
     Backend, Device, Knobs, Pick, Pins, Plan, Settings, Tensor, View, lower, select,
@@ -19,8 +19,12 @@ use tessera_testkit::{Noise, max_abs_diff};
 /// Row counts from 16 up to twice the old cap.
 const TALL: &[u64] = &[16, 64, 256, 640, 1024, 2048, 4096];
 
+/// Row counts of a DiT prompt, past the old cap.
+const LARGE: &[u64] = &[4096];
 /// Launches of one step in each timed try.
 const REPS: usize = 100;
+/// Launches shrink as rows pass this.
+const REPS_ROWS: u64 = 2048;
 /// Tries of each plan, taken in turn.
 const ROUNDS: usize = 7;
 /// Largest output error, over the largest host output.
@@ -107,6 +111,17 @@ fn cases() -> Vec<Case> {
     }
     let g3 = Pins::all(&trellis::TRELLIS_K3_PMCGX);
     all.push(case("trellis_mma", "2560x2560".into(), g, &g3, &[1, 16]));
+    // Rotated matrices at DiT depth and width.
+    for book in [
+        &trellis::TRELLIS_K4_MUL1 as &dyn Load,
+        &trellis::TRELLIS_K3_PMCGX,
+    ] {
+        let pins = Pins::default().pin("w", book);
+        let pins = pins.activations(BF16_FORM).outputs(BF16_FORM);
+        let what = format!("turned 5376x7168 {}", book.name());
+        let g = turned_linear(&one, [5376, 7168]);
+        all.push(case("trellis_mma", what, g, &pins, LARGE));
+    }
     let g = blocks(&one, [8, 128, 128]);
     all.push(case(
         "fast_stacked",
@@ -179,6 +194,13 @@ fn cases() -> Vec<Case> {
         gqa.tol = tol;
         all.push(gqa);
     }
+    // Whole-sequence attention over every token, as a DiT block does.
+    let bf16_all = Pins::all(BF16_FORM)
+        .activations(BF16_FORM)
+        .outputs(BF16_FORM);
+    let g = dit_attention(4, 128, Mask::Bidirectional);
+    let what = format!("4h x128 n={} bidirectional", LARGE[0]);
+    all.push(case("attend", what, g, &bf16_all, LARGE));
     all
 }
 
@@ -314,11 +336,11 @@ fn names(plan: &Plan) -> String {
     names.join("+")
 }
 
-/// Seconds for every step of the runner's plan.
-fn timed(runner: &mut dyn Run) -> Result<f64, Error> {
+/// Seconds for `reps` launches of every step of the plan.
+fn timed(runner: &mut dyn Run, reps: usize) -> Result<f64, Error> {
     let mut total = 0.0;
     for i in 0..runner.plan().steps.len() {
-        total += runner.repeat(i, REPS)?;
+        total += runner.repeat(i, reps)?;
     }
     Ok(total)
 }
@@ -357,11 +379,12 @@ fn check(
             misses.push(format!("{label} {}: error {off:.1e}", w.label));
         }
     }
+    let reps = (REPS as u64 * REPS_ROWS / rows.max(REPS_ROWS)).max(2) as usize;
     for _ in 0..ROUNDS {
         for w in &mut ways {
             runner.replan(&w.plan)?;
             runner.run(&feeds)?;
-            w.seconds = w.seconds.min(timed(&mut **runner)?);
+            w.seconds = w.seconds.min(timed(&mut **runner, reps)?);
         }
     }
     for w in &ways {

@@ -3,24 +3,29 @@
 #[cfg(test)]
 mod attend_test;
 mod delta_dec;
+mod flash512;
+mod flash_mma;
+mod flash_mma512;
+mod gqa512;
 mod group_index;
+mod group_tree;
 mod split_q;
 mod stage;
 #[cfg(test)]
 mod stage_test;
 mod tune;
 
-pub use stage::{KeptSpan, page_shift, parse_span};
+pub use stage::{KeptSpan, io_forms, page_shift, parse_span};
 use stage::{StageHost, kept_context, kept_stride};
 pub use tune::wave_splits;
 
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
-use tessera_graph::{Act, DType, Op, Order, Select, Stage, View};
+use tessera_graph::{DType, Op, Order, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kept::Layout;
 use tessera_lower::{
     Arg, ByBackend, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term,
-    Tree,
+    Tree, sites,
 };
 
 pub const MLA_COMMON_CUH: &str = include_str!("mla_common.cuh");
@@ -557,7 +562,7 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
         "heads={heads} not a multiple of kv_heads={kv_heads}"
     );
     let [slots, positions] = [node.args[3], node.args[4]];
-    if a.rel_bias {
+    if a.rel_bias || a.slot_bias {
         return None;
     }
     let sinks = match a.sinks_arg() {
@@ -858,61 +863,25 @@ fn idx_launches(k: &FastIndexer, step: &Step) -> Vec<Launch> {
 /// Matches stepped ragged Lightning Indexer over keys.
 fn check_indexer(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let node = tree.node(at);
-    let (masked_pos, mut cur) = match &node.term {
+    let (masked_pos, cur) = match &node.term {
         Term::Stage(Stage::Causal) => (Some(node.args[1]), node.args[0]),
         Term::Op(Op::Matmul) => (None, at),
         _ => return None,
     };
-    if matches!(tree.node(cur).term, Term::Op(Op::View(View::Reshape(_)))) {
-        cur = tree.node(cur).args[0];
-    }
-    let mm_node = tree.node(cur);
-    if mm_node.term != Term::Op(Op::Matmul) {
-        return None;
-    }
-    let (hits_perm, by_head) = (mm_node.args[0], mm_node.args[1]);
-    let perm_node = tree.node(hits_perm);
-    let Term::Op(Op::View(View::Permute(order))) = &perm_node.term else {
-        return None;
-    };
-    if perm_node.shape.len() != 3 || order.as_slice() != [0, 2, 1] {
-        return None;
-    }
-    let (rows, out_keys, heads) = (perm_node.shape[0], perm_node.shape[1], perm_node.shape[2]);
-    let w_node = tree.node(by_head);
-    if w_node.shape != [rows, 1, heads] || rows == 0 {
-        return None;
-    }
-    let hits_relu = perm_node.args[0];
-    if tree.node(hits_relu).term != Term::Stage(Stage::Act(Act::Relu)) {
-        return None;
-    }
-    let hits_node = tree.node(tree.node(hits_relu).args[0]);
-    if hits_node.term != Term::Op(Op::Matmul) {
-        return None;
-    }
-    let (q, k_src) = (hits_node.args[0], hits_node.args[1]);
-    let q_node = tree.node(q);
-    let &[q_rows, q_heads, dim] = &q_node.shape[..] else {
-        return None;
-    };
-    if q_rows != rows || q_heads != heads || tree.elements(at) != rows * out_keys {
-        return None;
-    }
-    let gather = tree.node(k_src);
-    if gather.term != Term::Op(Op::Select(Select::Gather)) {
-        return None;
-    }
-    let (k_append, slots) = (gather.args[0], gather.args[1]);
-    let k_node = tree.node(k_append);
-    let Term::Op(Op::Append(ki)) = k_node.term else {
-        return None;
-    };
-    let &[_, k_keys, k_dim] = &k_node.shape[..] else {
-        return None;
-    };
+    let sites::Hits {
+        rows,
+        out_keys,
+        heads,
+        dim,
+        q,
+        by_head,
+        keys: k_append,
+        kept: ki,
+        slots,
+    } = tree.site(cur)?;
+    let (q_node, k_node) = (tree.node(q), tree.node(k_append));
     let per_row = |t: T| tree.elements(t) == rows && tree.node(t).form.dtype() == DType::U32;
-    if k_keys != out_keys || k_dim != dim || !per_row(slots) || !masked_pos.is_none_or(per_row) {
+    if tree.elements(at) != rows * out_keys || !per_row(slots) || !masked_pos.is_none_or(per_row) {
         return None;
     }
     let (_, raw_ctx) = tree.kept_rows(ki)?;

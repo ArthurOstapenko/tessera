@@ -170,6 +170,7 @@ macro_rules! trellis_fns {
 
 crate::trellis_fns!(host_fns);
 
+pub mod int8;
 mod parse;
 pub use parse::{
     MUL1_F16_BOOK, Q7X_BOOK, parse_form, parse_form_cuda, parse_form_half, parse_mix_form,
@@ -857,8 +858,8 @@ macro_rules! define_trellis {
         #[doc = concat!("exlr8 at k", $kname, " bits, ", stringify!($book), ", between rotations.")]
         pub const $turned: Trellis<$k4> =
             Trellis::turned(concat!("trellis_k", $kname, $suffix, "_rot"), Codebook::$book);
-        form!($plain);
-        form!($turned);
+        form!(concat!("trellis_k", $kname, $suffix) => $plain);
+        form!(concat!("trellis_k", $kname, $suffix, "_rot") => $turned);
     )*};
 }
 

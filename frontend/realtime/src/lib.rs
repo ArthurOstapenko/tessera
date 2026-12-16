@@ -1,12 +1,23 @@
 //! OpenAI Realtime WebSocket sessions for streaming transcription and speech.
 
 mod audio;
+mod dialog;
+mod metrics;
 mod nemotron;
+mod output;
+mod prefill;
+#[cfg(test)]
+mod prefill_test;
 mod protocol;
 #[cfg(test)]
 mod realtime_test;
 mod session;
 mod vad;
+#[cfg(test)]
+mod vad_test;
+mod voice;
+#[cfg(test)]
+mod voice_test;
 
 pub use nemotron::{Extras, Opened, OpenedDiarize, open, open_diarize};
 
@@ -48,6 +59,7 @@ pub fn route(model: &Model, req: &Request) -> Response {
         Err(why) => return error_response(426, "UpgradeRequired", why, None),
     };
     let intent = match req.query_param("intent").as_deref() {
+        None if model.generator.is_some() => SessionIntent::Conversation,
         None | Some("transcription") => SessionIntent::Transcription,
         Some("conversation") => SessionIntent::Conversation,
         Some(other) => {
@@ -90,7 +102,7 @@ pub fn route(model: &Model, req: &Request) -> Response {
             );
         }
     };
-    let sess = match RealtimeSession::open(
+    let mut sess = match RealtimeSession::open(
         asr.clone(),
         model.info.name.clone(),
         intent,
@@ -105,12 +117,37 @@ pub fn route(model: &Model, req: &Request) -> Response {
             return error_response(500, "ServerError", &e.to_string(), None);
         }
     };
+    let start = if intent == SessionIntent::Conversation && model.generator.is_some() {
+        match dialog::Dialog::prepare(model, sess.id().to_owned()) {
+            Ok(start) => Some(start),
+            Err(e) => {
+                let msg = e.to_string();
+                let (status, kind) = if msg.contains("no free slot") {
+                    (503, "ServiceUnavailableError")
+                } else {
+                    (400, "InvalidRequestError")
+                };
+                return error_response(status, kind, &msg, None);
+            }
+        }
+    } else {
+        None
+    };
     Response::new(
         101,
         Body::Upgrade {
             headers,
             run: Box::new(move |stream, buf| {
                 if let Ok(socket) = WebSocket::server(stream, buf, MAX_WS_MSG) {
+                    if let Some(start) = start {
+                        match start(socket.sender()) {
+                            Ok(dialog) => sess.dialog = Some(dialog),
+                            Err(_) => {
+                                let _ = socket.sender().close(1011, "failed to start conversation");
+                                return;
+                            }
+                        }
+                    }
                     sess.serve(socket);
                 }
             }),

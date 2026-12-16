@@ -200,6 +200,21 @@ pub(crate) fn attend(
             Placement::Replicated,
         )?;
     }
+    if let Some(i) = op.slot_bias_arg() {
+        let b = a[i];
+        let fits = b.rank() == 3 && same_shape(dims, &b.shape, &front(&k.shape, 3))?;
+        need(fits, ErrorKind::Shape, || {
+            format!("slot_bias {} must match key lead {}", b.shape, k.shape)
+        })?;
+        // Whole bias serves split heads. Lowering cuts each share.
+        let split = matches!(k.placement, Placement::Split { axis, .. } if axis == kv_axis as u32);
+        let want = if split && b.placement == Placement::Replicated {
+            Placement::Replicated
+        } else {
+            k.placement
+        };
+        side("slot_bias", b, DType::F32, want)?;
+    }
     Ok(valued(q, v))
 }
 

@@ -10,11 +10,12 @@ description = "CUDA fused ReLU^2 rotated trellis MoE kernels"
 tessera-cuda-linear = { workspace = true }
 tessera-cuda-rocm-trellis = { workspace = true }
 tessera-cuda-trellis-a8 = { workspace = true }
+tessera-cuda-trellis-moe = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
-tessera-registry = { workspace = true }
+tessera-kernel-registry = { workspace = true }
 
 [dev-dependencies]
 tessera-device-linear = { workspace = true }

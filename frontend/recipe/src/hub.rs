@@ -91,9 +91,16 @@ pub fn fetch_selected(
 ) -> Result<PathBuf, Error> {
     let (repo, revision) = spec.split_once('@').unwrap_or((spec, "main"));
     let loader = tessera_frontend_settings::read().model_loader;
-    if let (Some(loader), Files::Whole, false) = (loader, files, pinned(revision)) {
-        let pick = (None, manifest, None, adapters);
-        return crate::loader::snapshot(&loader, (repo, revision), pick, progress);
+    if let Some(loader) = loader
+        && !pinned(revision)
+    {
+        return crate::loader::snapshot(
+            &loader,
+            (repo, revision),
+            (None, manifest, None),
+            (files, true, adapters),
+            progress,
+        );
     }
     let pinned = match pinned(revision) {
         true => format!("{repo}@{revision}"),
@@ -109,7 +116,7 @@ pub fn fetch_selected(
         token,
         progress,
         (None, manifest, None),
-        (files, adapters),
+        (files, true, adapters),
     )
 }
 
@@ -373,6 +380,80 @@ pub(crate) fn small_spans(header: &[u8]) -> Vec<(u64, u64)> {
     dense::join(spans, SMALL)
 }
 
+/// Whether `name` belongs to a repository's own drafter.
+pub(crate) fn drafter(name: &str) -> bool {
+    name.starts_with("drafter/") || name == "dflash2-melded.safetensors"
+}
+
+/// Whether `names` is an exlr8 release.
+pub(crate) fn is_exlr8(names: &[String]) -> bool {
+    names.iter().any(|n| n == EXLR8 || n.starts_with(MANIFESTS))
+}
+
+/// Files to fetch, leaving out the drafter unless `draft`.
+pub(crate) fn choose<'a>(
+    names: &'a [String],
+    width: Option<u32>,
+    picked: Option<&str>,
+    read: &Manifest,
+    (folders, draft, adapters): (Option<&[String]>, bool, bool),
+) -> Vec<&'a str> {
+    let mut want = match is_exlr8(names) {
+        true => exlr8_files(names, width.unwrap_or(WIDTH), picked, read),
+        false => {
+            let mut files = wanted(names, folders, adapters);
+            if folders.is_some()
+                && let Some(m) = picked
+            {
+                let keep = format!("{MANIFESTS}{m}.safetensors");
+                files.retain(|name| {
+                    let Some((_, rest)) = name.split_once('/') else {
+                        return true;
+                    };
+                    !(rest.starts_with(MANIFESTS) && rest.ends_with(".safetensors") && rest != keep)
+                });
+            }
+            files
+        }
+    };
+    if !draft {
+        want.retain(|name| !drafter(name));
+    }
+    want
+}
+
+/// Holds an exclusive lock on `dir/.lock`.
+pub(crate) fn lock_dir(dir: &Path) -> Result<Option<std::fs::File>, Error> {
+    std::fs::create_dir_all(dir).map_err(io(dir))?;
+    let path = dir.join(".lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(io(&path))?;
+    match file.try_lock() {
+        Ok(()) => return Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            eprintln!("tesserax: waiting for {}", path.display());
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            eprintln!("tesserax: lock {}: {e}", path.display());
+            return Ok(None);
+        }
+    }
+    loop {
+        match file.lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                eprintln!("tesserax: lock {}: {e}", path.display());
+                return Ok(None);
+            }
+        }
+    }
+}
+
 /// `owner/name@commit`, downloaded into `cache` per width, manifest, or file.
 pub(crate) fn snapshot(
     spec: &str,
@@ -380,7 +461,7 @@ pub(crate) fn snapshot(
     token: Option<&str>,
     progress: &Progress,
     (width, manifest, file): (Option<u32>, Option<&str>, Option<&str>),
-    (files, adapters): (Files, bool),
+    (files, draft, adapters): (Files, bool, bool),
 ) -> Result<PathBuf, Error> {
     let refuse = || Error::Source(spec.into(), "hf weights are owner/name@<commit>");
     let (repo, commit) = spec.split_once('@').ok_or_else(refuse)?;
@@ -398,9 +479,14 @@ pub(crate) fn snapshot(
         return Err(Error::Source(spec.into(), "unsafe weight file path"));
     }
     let loader = tessera_frontend_settings::read().model_loader;
-    if let (Some(loader), Files::Whole) = (loader, files) {
-        let pick = (width, manifest, file, adapters);
-        return crate::loader::snapshot(&loader, (repo, commit), pick, progress);
+    if let Some(loader) = loader {
+        return crate::loader::snapshot(
+            &loader,
+            (repo, commit),
+            (width, manifest, file),
+            (files, draft, adapters),
+            progress,
+        );
     }
     let marker = match (file, manifest, width) {
         (Some(target), _, _) => file_marker(target),
@@ -408,10 +494,16 @@ pub(crate) fn snapshot(
         (None, None, Some(k)) => format!(".complete.k{k}"),
         (None, None, None) => ".complete".into(),
     };
+    // A full snapshot also serves one without drafter or adapters.
+    let skips = !draft && file.is_none();
     let light = format!(".no-adapters{marker}");
-    let complete = |dir: &Path| complete_snapshot(dir, &marker, &light, adapters);
+    let partial = |m: &str| format!("{m}.nodraft");
+    let have = |dir: &Path| {
+        complete_snapshot(dir, &marker, &light, adapters)
+            || (skips && complete_snapshot(dir, &partial(&marker), &partial(&light), adapters))
+    };
     let dir = cache.join("hf").join(repo).join(commit);
-    if complete(&dir) {
+    if have(&dir) {
         return Ok(dir);
     }
     // Apart, so header files never pass as whole.
@@ -419,12 +511,16 @@ pub(crate) fn snapshot(
         Files::Whole => dir,
         Files::Headers => cache.join("hf-headers").join(repo).join(commit),
     };
-    if complete(&dir) {
+    let base = if adapters { &marker } else { &light };
+    let done = dir.join(if skips { partial(base) } else { base.clone() });
+    if have(&dir) {
         return Ok(dir);
     }
-    let done = dir.join(if adapters { marker } else { light });
+    let _lock = lock_dir(&dir)?;
+    if have(&dir) {
+        return Ok(dir);
+    }
     let info = lookup(repo, commit, token)?;
-    std::fs::create_dir_all(&dir).map_err(io(&dir))?;
     let mut sizes = BTreeMap::new();
     let mut names = Vec::new();
     for sibling in info.siblings {
@@ -439,14 +535,14 @@ pub(crate) fn snapshot(
     let (read, mut want) = if let Some(target) = file {
         (Manifest::default(), wanted_file(&names, target)?)
     } else {
-        let index = dir.join("model_index.json");
-        let folders = if names.iter().any(|n| n == "model_index.json") {
-            fetch_file(repo, commit, "model_index.json", &dir, get, None)?;
-            Some(components(&index)?)
-        } else {
-            None
+        let folders = match index(&names) {
+            Some(file) => {
+                fetch_file(repo, commit, file, &dir, get, None)?;
+                Some(components(&dir.join(file))?)
+            }
+            None => None,
         };
-        let exlr8 = names.iter().any(|n| n == EXLR8 || n.starts_with(MANIFESTS));
+        let exlr8 = is_exlr8(&names);
         let picked = match (exlr8, manifest) {
             (false, _) => None,
             (true, Some(name)) => Some(name),
@@ -464,10 +560,13 @@ pub(crate) fn snapshot(
             dense::validate_ple(&names, read.ple_overrides())
                 .map_err(|e| Error::Http(repo.into(), e))?;
         }
-        let want = match exlr8 {
-            true => exlr8_files(&names, width.unwrap_or(WIDTH), picked, &read),
-            false => wanted(&names, folders.as_deref(), adapters),
-        };
+        let want = choose(
+            &names,
+            width,
+            picked.or(manifest),
+            &read,
+            (folders.as_deref(), draft, adapters),
+        );
         (read, want)
     };
     let widths = read.dense();
@@ -583,15 +682,29 @@ pub(crate) fn in_lanes<T: Sync>(
     })
 }
 
-/// Diffusers component folders that `model_index.json` names.
+/// The index file naming a diffusers repository's component folders.
+pub(crate) fn index(names: &[String]) -> Option<&'static str> {
+    let held = |file: &str| names.iter().any(|n| n == file);
+    ["model_index.json", "modular_model_index.json"]
+        .into_iter()
+        .find(|file| held(file))
+}
+
+/// Diffusers component folders that an index names.
 pub(crate) fn components(index: &Path) -> Result<Vec<String>, Error> {
     let text = std::fs::read_to_string(index).map_err(io(index))?;
     let map: BTreeMap<String, serde_json::Value> = serde_json::from_str(&text)
         .map_err(|e| Error::Http(index.display().to_string(), e.to_string()))?;
     let mut folders = Vec::new();
     for (key, value) in map {
-        if value.as_array().is_some_and(|pair| pair.len() == 2) {
-            folders.push(key);
+        match value.as_array().map(Vec::as_slice) {
+            Some([_, _]) => folders.push(key),
+            // A modular index keeps the folder in its spec.
+            Some([_, _, spec]) => {
+                let folder = spec["subfolder"].as_str().filter(|f| !f.is_empty());
+                folders.extend(folder.map(str::to_string));
+            }
+            _ => {}
         }
     }
     Ok(folders)

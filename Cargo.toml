@@ -3,11 +3,13 @@ resolver = "3"
 members = [
     "engine/codecs/*",
     "engine/engine",
+    "engine/engine/forward",
     "engine/hooks",
     "engine/gpu/*",
     "engine/ir/*",
     "engine/models/*",
     "engine/plan/*",
+    "engine/registry",
     "engine/rules/*",
     "engine/settings",
     "engine/speculate",
@@ -62,10 +64,12 @@ tessera-codec-qwen3-asr = { path = "engine/codecs/qwen3-asr" }
 tessera-codec-qwen35 = { path = "engine/codecs/qwen35" }
 tessera-codegen = { path = "engine/plan/codegen" }
 tessera-engine-comm = { path = "engine/plan/comm" }
+tessera-engine-forward = { path = "engine/engine/forward" }
 tessera-engine-hooks = { path = "engine/hooks" }
 tessera-engine = { path = "engine/engine" }
 tessera-engine-settings = { path = "engine/settings" }
 tessera-frontend-comm = { path = "frontend/comm" }
+tessera-frontend-registry = { path = "frontend/registry" }
 tessera-frontend-settings = { path = "frontend/settings" }
 tessera-dl = { path = "engine/gpu/dl" }
 tessera-gpukit = { path = "engine/gpu/gpukit" }
@@ -103,6 +107,7 @@ tessera-cuda-rocm-qsa = { path = "engine/rules/cuda-rocm-qsa" }
 tessera-cuda-rocm-trellis = { path = "engine/rules/cuda-rocm-trellis" }
 tessera-cuda-sage = { path = "engine/rules/cuda-sage" }
 tessera-cuda-trellis-a8 = { path = "engine/rules/cuda-trellis-a8" }
+tessera-cuda-trellis-moe = { path = "engine/rules/cuda-trellis-moe" }
 tessera-device = { path = "engine/rules/device" }
 tessera-device-grid = { path = "engine/rules/device-grid" }
 tessera-device-linear = { path = "engine/rules/device-linear" }
@@ -113,6 +118,7 @@ tessera-linear = { path = "engine/rules/linear" }
 tessera-metal-attention = { path = "engine/rules/metal-attention" }
 tessera-metal-kernels = { path = "engine/rules/metal-kernels" }
 tessera-metal-linear = { path = "engine/rules/metal-linear" }
+tessera-metal-trellis-a8 = { path = "engine/rules/metal-trellis-a8" }
 tessera-overlay = { path = "frontend/overlay" }
 tessera-rocm-kernels = { path = "engine/rules/rocm-kernels" }
 tessera-rocm-linear = { path = "engine/rules/rocm-linear" }
@@ -121,7 +127,8 @@ tessera-hca = { path = "engine/rules/hca" }
 tessera-tree-attn = { path = "engine/rules/tree-attn" }
 tessera-rules = { path = "engine/rules/rules" }
 tessera-rule-cases = { path = "engine/rules/cases" }
-tessera-registry = { path = "engine/plan/registry" }
+tessera-kernel-registry = { path = "engine/plan/registry" }
+tessera-registry = { path = "engine/registry" }
 tessera-lower = { path = "engine/plan/lower" }
 tessera-mem = { path = "engine/ir/mem" }
 tessera-models = { path = "engine/models/models" }
@@ -134,6 +141,7 @@ tessera-platform = { path = "engine/gpu/platform" }
 tessera-realtime = { path = "frontend/realtime" }
 tessera-recipe = { path = "frontend/recipe" }
 tessera-references = { path = "tools/references" }
+tessera-routes = { path = "frontend/routes" }
 tessera-parity = { path = "tools/parity" }
 tessera-profile = { path = "engine/plan/profile" }
 tessera-run = { path = "engine/plan/run" }
@@ -141,6 +149,7 @@ tessera-run-device = { path = "engine/plan/run-device" }
 tessera-script = { path = "frontend/script" }
 tessera-serve = { path = "frontend/serve" }
 tessera-speech = { path = "frontend/speech" }
+tessera-video = { path = "frontend/video" }
 tessera-sim = { path = "engine/plan/sim" }
 tessera-speculate = { path = "engine/speculate" }
 tessera-speculate-cases = { path = "engine/speculate/cases" }
@@ -205,3 +214,16 @@ opt-level = 3
 
 [profile.dev.package.proc-macro2]
 opt-level = 2
+
+# Script tests interpret the whole QuickJS guest through wasmi.
+[profile.dev.package.wasmi]
+opt-level = 3
+
+[profile.dev.package.wasmi_core]
+opt-level = 3
+
+[profile.dev.package.wasmi_ir]
+opt-level = 3
+
+[profile.dev.package.wasmi_collections]
+opt-level = 3

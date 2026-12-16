@@ -14,7 +14,7 @@ use tessera_models::dflash_ttt::DEFAULT_EVERY as TTT_EVERY;
 use tessera_speculate_core::spec_len::LoadDepth;
 
 // Admit headroom, solo mode, then rounds between MTP depth probes.
-tessera_registry::knob_table! {
+tessera_kernel_registry::knob_table! {
     kernel "spec" as SpecKnobs;
     headroom_rows = Headroom::DEFAULT_ROWS, knob 0..=1_048_576;
     solo_least = Lone::DEFAULT_LEAST, knob 1..=65_536;
@@ -37,6 +37,12 @@ tessera_registry::knob_table! {
     pack_prefill = 1, knob 0..=1;
     tree_budget = 0, knob 0..=64;
     tree_width = 4, knob 1..=16;
+    tree_depth = 7, knob 1..=63;
+    tree_temp = 1000, knob 50..=5000;
+    tree_gumbel_tau = 550, knob 50..=5000;
+    tree_gumbel_mix = 0, knob 0..=1000;
+    tree_min_prob = 0, knob 0..=1000;
+    tree_cost_prune = 0, knob 0..=1;
     // 0 = auto, 1 = off, 2 = fixed, 3 = adaptive.
     draft_mode = 0, knob 0..=3;
     max_k = 0, knob 0..=15;
@@ -88,6 +94,7 @@ pub(crate) fn draft_temp_cap_of(milli: usize) -> Option<f32> {
 
 struct Tuned {
     chunk: Option<usize>,
+    prefill_rows: Option<usize>,
     slices: usize,
     pack: bool,
     pool: [usize; 2],
@@ -103,6 +110,7 @@ impl Tuned {
         let percent = |name| knob("kv", name).unwrap_or(200);
         Self {
             chunk: knob("batch", "rows").map(|r| r.max(1)),
+            prefill_rows: knob("batch", "prefill_rows").map(|r| r.max(1)),
             slices: knob("spec", "prefill_slices")
                 .unwrap_or(DEFAULT_SLICES)
                 .clamp(1, 64),
@@ -137,6 +145,7 @@ impl BatchCore<'_> {
         if let Some(rows) = t.chunk {
             self.prefill_chunk = rows;
         }
+        self.prefill_rows = t.prefill_rows;
         (self.prefill_slices, self.pack, self.pool) = (t.slices, t.pack, t.pool);
         self.admit = Box::new(Headroom { rows: t.headroom });
         self.suffix = t.suffix;
@@ -181,6 +190,8 @@ impl BatchMtp<'_> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Policy {
     pub chunk: usize,
+    /// Prompt row cap while answers decode, zero when unset.
+    pub prefill_rows: usize,
     pub pool: [usize; 2],
     pub lone: Lone,
     /// The MTP depth probe interval, zero when off or absent.
@@ -201,6 +212,7 @@ impl Policy {
         let core = &r.core;
         Self {
             chunk: core.prefill_chunk,
+            prefill_rows: core.prefill_rows.unwrap_or(0),
             pool: core.pool,
             lone,
             probe,
@@ -221,6 +233,7 @@ impl Policy {
         }
         let core = &mut r.core;
         core.prefill_chunk = self.chunk;
+        core.prefill_rows = (self.prefill_rows > 0).then_some(self.prefill_rows);
         core.pool = self.pool;
         core.suffix = self.suffix;
         core.gumbel_coupled = self.gumbel;
@@ -244,6 +257,7 @@ impl Policy {
             self.gumbel,
             self.draft_temp_cap_milli,
             self.draft_off,
+            self.prefill_rows,
         );
     }
 
@@ -254,9 +268,11 @@ impl Policy {
             gumbel,
             draft_temp_cap_milli,
             draft_off,
+            prefill_rows,
         ) = SuffixCfg::decode_batch(r)?;
         Some(Self {
             chunk,
+            prefill_rows,
             pool: [grow, keep],
             lone: Lone { least, near },
             probe,

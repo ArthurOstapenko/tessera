@@ -1,6 +1,5 @@
 //! Checkpoint `Offer` wrapper that merges float overlays on read.
 
-use crate::flux2::flux2_targets;
 use crate::ideogram46::ideogram46_targets;
 use crate::merge::{SliceOp, merge_floats, merge_packed};
 use crate::spec::glob_match;
@@ -41,7 +40,7 @@ fn resolve_target(stem: &str, base_shapes: &HashMap<String, Vec<usize>>) -> Vec<
     if !ideogram.is_empty() {
         return ideogram;
     }
-    flux2_targets(stem)
+    crate::mapped_targets(stem)
 }
 
 fn merge_error(e: Failure) -> CpError {

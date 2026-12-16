@@ -1,4 +1,4 @@
-use crate::flow::Flow;
+use crate::flow::{Flow, Lower, positions, positions_3};
 use tessera_bundle::Overrides;
 use tessera_checkpoint::File;
 use tessera_engine::{Pick, Settings};
@@ -19,13 +19,13 @@ fn matches_torch() {
         &dir.join("model"),
         &s,
         [1, 64, 256],
-        &Overrides::default(),
+        (&Overrides::default(), &Lower::default()),
         &[],
         q,
     )
     .unwrap();
     let [latents, text, want] = ["latents", "text", "velocity"].map(|n| r.floats(n).unwrap());
-    let got = flow.velocity(&latents, &text, 16, 0.7).unwrap();
+    let got = flow.velocity(&latents, &text, [16, 16], 0.7).unwrap();
     let cos = cosine_f32(&got, &want);
     assert!(cos > 0.9999, "cos {cos}");
 }
@@ -34,8 +34,8 @@ fn matches_torch() {
 fn mock(hook: Option<&mut dyn crate::flow::Hook>) -> Vec<f32> {
     let mut x: Vec<f32> = (0..12).map(|i| i as f32 * 0.1 - 0.5).collect();
     let mut sigmas = vec![1.0, 0.75, 0.5, 0.25, 0.0];
-    let velocity = |x: &[f32], t: f32| Ok(x.iter().map(|v| v * 0.5 - t).collect());
-    crate::flow::euler(&mut x, &mut sigmas, 2, hook, velocity).unwrap();
+    let velocity = |x: &[f32], [t, _]: [f32; 2]| Ok(x.iter().map(|v| v * 0.5 - t).collect());
+    crate::flow::euler(&mut x, &mut sigmas, [2, 2], hook, velocity).unwrap();
     x
 }
 
@@ -49,7 +49,7 @@ fn hold_reaches_known() {
     crate::flow::euler(
         &mut rising,
         &mut [0., 0.4, 1.],
-        2,
+        [2, 2],
         Some(&mut hold()),
         |_, _| Ok(vec![0.; 12]),
     )
@@ -66,7 +66,7 @@ fn hold_reaches_known() {
 fn script_holds() {
     let source = "let start, runs = 0, completed=0;
 export function integrated(s) {
-  if (s.index!==completed++ || s.grid_width!==2 || s.grid_height!==2) throw new Error('step order');
+  if (s.index!==completed++ || s.width!==2 || s.height!==2) throw new Error('step order');
 }
 export function step(s) {
   if (s.index!==completed) throw new Error('missing integration');
@@ -78,4 +78,20 @@ export function step(s) {
     let mut script = crate::flow::Scripted::new(script.unwrap()).unwrap();
     assert_eq!(mock(Some(&mut script)), mock(Some(&mut hold())));
     assert_eq!(mock(Some(&mut script)), mock(Some(&mut hold())));
+}
+
+/// Text uses axis 3. Grids use row-major `(y, x)`.
+#[test]
+fn flux_positions() {
+    let f2 = positions(2, [2, 3]);
+    assert_eq!(f2[1], vec![0, 0, 0, 0, 0, 1, 1, 1]);
+    assert_eq!(f2[2], vec![0, 0, 0, 1, 2, 0, 1, 2]);
+    assert_eq!(f2[3], vec![0, 1, 0, 0, 0, 0, 0, 0]);
+    let ids = positions_3(2, [2, 3]);
+    assert_eq!(ids[1], [0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(ids[2], [0.0, 0.0, 0.0, 0.0]);
+    assert_eq!(ids[4], [0.0, 0.0, 1.0, 0.0]);
+    assert_eq!(ids[5], [0.0, 0.5, 0.0, 0.0]);
+    assert_eq!(ids[7], [0.0, 0.5, 1.0, 0.0]);
+    assert_eq!(ids.len(), 8);
 }

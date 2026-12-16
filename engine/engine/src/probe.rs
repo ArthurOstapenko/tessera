@@ -99,6 +99,7 @@ impl Lowering<'_> {
             ),
         );
         let (mut sizes, [filled, _]) = launch_of(&sample, &picks, self.slots, self.context, bctx);
+        crate::bounded::add_frame_dim(base, &mut sizes);
         let wants = match self.taps {
             true => Wants::roles(base, self.full, &[Role::Tokens, Role::Taps]),
             false => Wants::role(base, self.full, Role::Tokens),
@@ -156,6 +157,8 @@ pub struct Probe {
     context: usize,
     pub cost: Device,
     name: String,
+    /// Bytes the device reports, or zero when unknown.
+    memory: u64,
     /// Drafter `(wants, block)` when probing a drafter.
     draft: Option<(Wants, usize)>,
 }
@@ -174,6 +177,7 @@ impl Probe {
             context: p.context,
             cost: p.cost.clone(),
             name: p.name,
+            memory: p.cost.platform.host_memory,
             draft: Some((p.wants, p.block.max(1))),
         }
     }
@@ -188,13 +192,14 @@ impl Probe {
         if let Some((wants, block)) = self.draft {
             return self.explain_draft(recipe, launch, wants, block);
         }
-        let (sizes, _) = launch_of(
+        let (mut sizes, _) = launch_of(
             &crate::retune::FIRST,
             &[0],
             self.slots,
             self.context,
             ((1, 0), usize::MAX),
         );
+        crate::bounded::add_frame_dim(&self.graph, &mut sizes);
         let device = self.cost.clone().with(recipe);
         let device = resolve_engine(&device, &self.graph, self.full, &sizes)?;
         let view = Lowering {
@@ -259,6 +264,11 @@ impl Probe {
         (&platform.backend, &platform.arch)
     }
 
+    /// Bytes the device reports, or zero when unknown.
+    pub fn memory(&self) -> u64 {
+        self.memory
+    }
+
     /// The graph lowering reads, before any row split.
     pub fn graph(&self) -> &Graph {
         &self.graph
@@ -290,6 +300,7 @@ impl Engine {
             context: self.context,
             cost: self.device.clone(),
             name: self.device(),
+            memory: self.memory(),
             draft: None,
         }
     }

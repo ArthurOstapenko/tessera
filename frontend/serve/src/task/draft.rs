@@ -195,6 +195,21 @@ pub(super) struct Begin<'a> {
     pub steps: Steps,
 }
 
+/// Resolves guided mode and graph steps for speculative serving.
+pub(super) fn guided_steps(
+    refuse_guided: bool,
+    guided: bool,
+) -> Result<(Option<&'static str>, Steps), String> {
+    let mode = refuse_guided.then_some("batched speculative decoding");
+    if let Some(mode) = mode
+        && guided
+    {
+        return Err(format!("{mode} cannot combine with --guided"));
+    }
+    let steps = if guided { Steps::Masked } else { Steps::Plain };
+    Ok((mode, steps))
+}
+
 /// Refuses flags speculation cannot honor, then joins the ranks.
 pub(super) fn begin<'a>(
     load: &'a Load,
@@ -204,17 +219,10 @@ pub(super) fn begin<'a>(
     if load.on("--prefix-marks") {
         return Err("--prefix-marks does not combine with --draft or --mtp".into());
     }
-    let mode = match (refuse_guided, load.options.ranks.alone()) {
-        (true, _) => Some("batched speculative decoding"),
-        (false, false) => Some("speculative decoding over ranks"),
-        (false, true) => None,
-    };
-    let guided = load.on("--guided");
-    if let Some(mode) = mode
-        && guided
-    {
-        return Err(format!("{mode} cannot combine with --guided"));
+    if super::bounded::config(load.options)?.is_some() {
+        return Err("--bounded-kv does not combine with --draft or --mtp".into());
     }
+    let (mode, steps) = guided_steps(refuse_guided, load.on("--guided"))?;
     let start = Instant::now();
     let o = load.options;
     let links = o
@@ -226,11 +234,11 @@ pub(super) fn begin<'a>(
         rules: user_rules(settings)?,
         manifest: load.given("--manifest"),
         mode,
-        steps: if guided { Steps::Masked } else { Steps::Plain },
+        steps,
     })
 }
 
-/// The front for `target`, with guides when serving solo.
+/// The front for `target`, with guides on rank 0.
 pub(super) fn front(
     load: &Load,
     mode: Option<&'static str>,
@@ -240,6 +248,7 @@ pub(super) fn front(
 ) -> Result<Generate, String> {
     let steer = match mode {
         Some(mode) => Steer::Unguided(mode),
+        None if load.options.ranks.follows() => Steer::Guided(None),
         None => Steer::Guided(guides(load, engine, &target.tokenizer, &target.stop)?),
     };
     let o = load.options;
@@ -282,9 +291,9 @@ pub(super) fn serving(
     let graph = (load.on("--tune") && !load.options.ranks.follows()).then(|| target.graph.clone());
     let generate = front(load, mode, engine, target, s)?;
     let at = graph.as_ref().map(|g| (g, recipe));
-    Ok(Served::new(
-        load, generate, engine, at, draft, batched, reload,
-    ))
+    let recall = crate::recall::open(load, s)?;
+    let (served, live) = Served::new(load, generate, engine, at, draft, batched, reload);
+    Ok((served.with_recall(recall), live))
 }
 
 /// Transport, optional sum grid, and link speed for a drafter.
@@ -692,6 +701,7 @@ fn serve_dflash(
         }
         .map_err(|e| e.to_string());
     }
+    let _abort = tuner.map(Tuner::guard);
     let mut jobs = served.queue(load);
     loop {
         let slow = if batched {
@@ -771,10 +781,31 @@ fn apply_slow_dflash(
             de
         }
     };
-    let target_arg = target_done.then_some((&*engine, &*current));
-    let draft_arg = draft_done.then(|| (Probe::for_draft(drafter.probe_parts()), &*draft_recipe));
-    tuner.loaded_pair(target_arg, draft_arg, start.elapsed().as_secs_f64(), err);
-    fatal.map_or(Ok(drafter), Err)
+    settle(tuner, fatal, |t| {
+        let target_arg = target_done.then_some((&*engine, &*current));
+        let draft_arg =
+            draft_done.then(|| (Probe::for_draft(drafter.probe_parts()), &*draft_recipe));
+        t.loaded_pair(target_arg, draft_arg, start.elapsed().as_secs_f64(), err);
+    })?;
+    Ok(drafter)
+}
+
+/// Closes `tuner` on a failed rollback, else runs `record`.
+pub(in crate::task) fn settle(
+    tuner: &Tuner,
+    fatal: Option<String>,
+    record: impl FnOnce(&Tuner),
+) -> Result<(), String> {
+    match fatal {
+        Some(f) => {
+            tuner.close(f.clone());
+            Err(f)
+        }
+        None => {
+            record(tuner);
+            Ok(())
+        }
+    }
 }
 
 fn dflash_batch<'a>(
@@ -823,8 +854,17 @@ pub(in crate::task) fn retune_step(
         Ok(true) => {
             let own = own_rows(&recipe, settings);
             let max_rows = warm_spec_cap(o, engine, draft_k, own).max(tree_budget.min(own));
-            *current = recipe;
-            (check_lowering(o, engine, Some(max_rows)).err(), None)
+            let Err(e) = check_lowering(o, engine, Some(max_rows)) else {
+                *current = recipe;
+                return (None, None);
+            };
+            // Roll back, so the engine never serves the failed recipe.
+            let fatal = match engine.retune(current) {
+                Ok(true) => None,
+                Ok(false) => Some(format!("{e}: rollback needs a full reload")),
+                Err(r) => Some(format!("{e}: rollback failed: {r}")),
+            };
+            (Some(e), fatal)
         }
         Ok(false) => (
             Some("recipe requires a full reload: restart with the recipe".into()),

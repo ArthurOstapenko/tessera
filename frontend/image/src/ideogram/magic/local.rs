@@ -293,6 +293,7 @@ impl Worker {
                 seed: call.seed,
             },
             logprobs: None,
+            prompt_logprobs: None,
             visual,
             think: None,
             think_phase: None,

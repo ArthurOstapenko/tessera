@@ -21,6 +21,8 @@ rocm = ["tessera-engine/rocm"]
 
 [dependencies]
 tessera-engine = { workspace = true }
+tessera-frontend-registry = { workspace = true }
+tessera-recipe = { workspace = true }
 tessera-bundle = { workspace = true }
 tessera-tokenize = { workspace = true }
 tessera-checkpoint = { workspace = true }

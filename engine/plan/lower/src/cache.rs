@@ -46,10 +46,12 @@ type Key = CacheKey;
 const LEAST: u64 = 16;
 /// Minimum Context bucket, capped to the graph's bound.
 const LEAST_CONTEXT: u64 = 256;
-/// Byte budget for cached plans (~512 B per step).
+/// Byte budget for cached plans (~2 KiB per step).
 const MAX_PLAN_BYTES: usize = 512 * 1024 * 1024;
-/// Step budget derived from `MAX_PLAN_BYTES` (~512 B per step).
-const MAX_STEPS: usize = MAX_PLAN_BYTES / 512;
+/// Step budget derived from `MAX_PLAN_BYTES` (~2 KiB per step).
+const MAX_STEPS: usize = MAX_PLAN_BYTES / 2048;
+/// Tighter plan step budget on unified-memory hosts (~256 MiB).
+const UNIFIED_STEPS: usize = (256 * 1024 * 1024) / 2048;
 
 /// Each runtime dimension's bucket, bound at launch.
 pub type Bound = Vec<(DimName, u32)>;
@@ -103,16 +105,6 @@ impl Cache {
             self.order.remove(pos);
         }
         self.order.push_back(key.clone());
-    }
-
-    fn touch_or_reinsert(&mut self, key: Key, plan: Arc<Plan>) -> Arc<Plan> {
-        if self.plans.contains_key(&key) {
-            self.hits += 1;
-            self.touch(&key);
-            plan
-        } else {
-            self.insert_arc(key, plan)
-        }
     }
 
     fn insert(&mut self, key: Key, plan: Plan) -> Arc<Plan> {
@@ -293,7 +285,13 @@ impl Cache {
         self.insert(key, plan)
     }
     pub fn touch_cached(&mut self, key: CacheKey, plan: Arc<Plan>) -> Arc<Plan> {
-        self.touch_or_reinsert(key, plan)
+        if self.plans.contains_key(&key) {
+            self.hits += 1;
+            self.touch(&key);
+            plan
+        } else {
+            self.insert_arc(key, plan)
+        }
     }
 
     /// Lowers and caches the plan while returning a fast-path report.
@@ -314,6 +312,11 @@ impl Cache {
             self.touch(&key);
         }
         Ok(report)
+    }
+
+    /// Scales the step budget for discrete or unified host memory.
+    pub fn set_unified(&mut self, unified: bool) {
+        self.max_steps = if unified { UNIFIED_STEPS } else { MAX_STEPS };
     }
 
     pub fn len(&self) -> usize {

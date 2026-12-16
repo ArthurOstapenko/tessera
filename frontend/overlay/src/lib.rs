@@ -5,8 +5,8 @@ mod alpha;
 mod delta;
 #[cfg(test)]
 mod delta_test;
-mod flux2;
 mod ideogram46;
+mod keys;
 pub mod merge;
 mod names;
 mod offer;
@@ -18,7 +18,7 @@ mod parse_test;
 mod spec;
 
 pub use delta::{Adapter, Axis, Delta, Half};
-pub use flux2::flux2_targets;
+pub use keys::{KEY_MAPPERS, KeyMapper, mapped_targets, scatter};
 pub use names::Modules;
 pub use offer::{LoraOffer, OverlayOffer};
 pub use spec::{Apply, Block, LoraSpec, Mode, OverlayConfig, OverlaySpec, glob_match};

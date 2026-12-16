@@ -3,18 +3,25 @@
 // Linking these registers their lowering rules.
 use tessera_rules as _;
 
+mod bounded;
+mod col_scale;
 mod composite;
 mod golden;
 mod gpu;
+mod live;
+pub mod plain;
 mod resident;
 mod shard;
 mod step;
 pub mod yolo26;
 
+pub use bounded::{bounded_compact_batch, bounded_reuse_prefix, frame};
+pub use col_scale::check_col_scale;
 pub use composite::{fused, fused_mxfp8, steppers_fuse, swapped};
 pub use golden::{Case, Check, Compare, Golden, LOGITS, Reference, Tolerance, golden};
 pub use golden::{pulled, tensor, turn, unit};
 pub use gpu::gpu;
+pub use live::live_sequences;
 pub use resident::{check_l2_strip, check_l2_strip_live, launches, rank_plan, taken};
 pub use shard::{pair, shards, step_ranks, step_ranks_moe};
 pub use step::steps;
@@ -113,10 +120,9 @@ macro_rules! decoder {
 #[doc(hidden)]
 pub use tessera_lower::rule::scatter;
 
-tessera_lower::rule::gather! {
+tessera_lower::rule::adopt! {
     /// Every spec a `suite!` links into this binary.
-    #[gather]
-    pub static SPECS: scattered_collect::ScatteredSlice<&'static Spec>;
+    pub static SPECS: All<&'static Spec>, key |s| s.name;
 }
 
 /// A trace of a config outside the releases.
@@ -125,10 +131,9 @@ pub struct Source {
     pub graph: fn() -> Graph,
 }
 
-tessera_lower::rule::gather! {
+tessera_lower::rule::adopt! {
     /// Every source a `source!` links into this binary.
-    #[gather]
-    pub static SOURCES: scattered_collect::ScatteredSlice<Source>;
+    pub static SOURCES: ByName<Source>, key |s| s.name;
 }
 
 /// Registers the trace a want's `source` names: `source!("name", graph_fn)`.

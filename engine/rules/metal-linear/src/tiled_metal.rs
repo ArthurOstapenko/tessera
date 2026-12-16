@@ -1,5 +1,6 @@
 //! Metal bf16 matrix-unit matmul with adaptive tiles and fused post-ops.
 
+use crate::catrms_small::{small_load, small_needs, small_source};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_linear::Product;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
@@ -9,11 +10,13 @@ use tessera_lower::{
     Term, Tree, sites,
 };
 
-const BLOCK_8X64: (usize, usize, usize) = (8, 64, 64);
-const BLOCK_32X32: (usize, usize, usize) = (32, 32, 32);
-const BLOCK_64X32: (usize, usize, usize) = (64, 32, 32);
-const BLOCK_32X64: (usize, usize, usize) = (32, 64, 32);
-const BLOCK_64X64: (usize, usize, usize) = (64, 64, 32);
+/// Tile rows, columns and depth.
+type Block = (usize, usize, usize);
+const BLOCK_8X64: Block = (8, 64, 64);
+const BLOCK_32X32: Block = (32, 32, 32);
+const BLOCK_64X32: Block = (64, 32, 32);
+const BLOCK_32X64: Block = (32, 64, 32);
+const BLOCK_64X64: Block = (64, 64, 32);
 const THREADS: usize = 128;
 /// Staged bf16 elements a row holds, padding included.
 const STRIDE: usize = 40;
@@ -70,14 +73,14 @@ impl TileKind {
         }
     }
 
-    fn block(self) -> (usize, usize, usize) {
-        match self {
-            Self::T8x64 => BLOCK_8X64,
-            Self::T32x32 => BLOCK_32X32,
-            Self::T64x32 => BLOCK_64X32,
-            Self::T32x64 => BLOCK_32X64,
-            Self::T64x64 => BLOCK_64X64,
-        }
+    fn block(self) -> Block {
+        [
+            BLOCK_8X64,
+            BLOCK_32X32,
+            BLOCK_64X32,
+            BLOCK_32X64,
+            BLOCK_64X64,
+        ][self as usize]
     }
 }
 
@@ -134,16 +137,17 @@ impl PostOp {
     source = source(self),
     launches = launches,
     load = load,
-    load_key = self.product.key_with((self.post, self.tile)),
+    load_key = self.product.key_with((self.post, self.tile, self.emu)),
 )]
 struct TiledMetal {
     product: Product,
     post: PostOp,
     tile: TileKind,
+    emu: bool,
 }
 
 impl TiledMetal {
-    fn block(&self) -> (usize, usize, usize) {
+    fn block(&self) -> Block {
         self.tile.block()
     }
 
@@ -159,31 +163,21 @@ impl TiledMetal {
 }
 
 fn source(t: &TiledMetal) -> Source {
-    let entry = match (t.tile, t.post.has_other()) {
-        (TileKind::T8x64, true) => "tiled_bf16_8x64_gate",
-        (TileKind::T8x64, false) => "tiled_bf16_8x64",
-        (TileKind::T64x64, true) => "tiled_metal_bf16_64x64_gate",
-        (TileKind::T64x64, false) => "tiled_metal_bf16_64x64",
-        (TileKind::T32x64, true) => "tiled_metal_bf16_gate",
-        (TileKind::T32x64, false) => "tiled_metal_bf16",
-        (TileKind::T64x32, true) => "tiled_metal_bf16_64x32_gate",
-        (TileKind::T64x32, false) => "tiled_metal_bf16_64x32",
-        (TileKind::T32x32, true) => "tiled_metal_bf16_32x32_gate",
-        (TileKind::T32x32, false) => "tiled_metal_bf16_32x32",
+    let pair = match t.tile {
+        TileKind::T8x64 => names!(["tiled_bf16_8x64"] "" "_gate"),
+        TileKind::T64x64 => names!(["tiled_metal_bf16_64x64"] "" "_gate"),
+        TileKind::T32x64 => names!(["tiled_metal_bf16"] "" "_gate"),
+        TileKind::T64x32 => names!(["tiled_metal_bf16_64x32"] "" "_gate"),
+        TileKind::T32x32 => names!(["tiled_metal_bf16_32x32"] "" "_gate"),
     };
-    Source::metal(SOURCE, entry)
+    Source::metal(SOURCE, pair[usize::from(t.post.has_other())])
 }
 
 fn needs(group_bytes: usize, tile: bool) -> Needs {
     Needs {
-        lanes: 32,
-        group_bytes,
-        group_threads: THREADS,
         tile,
-        compiler: true,
         msl_bfloat: true,
-        lacks: LACKS,
-        ..Needs::default()
+        ..Needs::metal(THREADS, group_bytes)
     }
 }
 
@@ -193,15 +187,18 @@ fn groups(t: &TiledMetal) -> (usize, usize) {
 }
 
 fn tiled_load(
-    m: usize,
-    n: usize,
-    k: usize,
-    (bm, bn, bk): (usize, usize, usize),
-    smem: usize,
-    reads: Vec<f64>,
+    [m, n, k]: [usize; 3],
+    (bm, bn, bk): Block,
+    mut reads: Vec<f64>,
     w_mult: usize,
-) -> Load {
+    tail: &[f64],
+    emu: bool,
+) -> Option<Load> {
     let (gm, gn) = (m.div_ceil(bm), n.div_ceil(bn));
+    // `x` stays cached. `w` streams once per band.
+    let band = if n >= 2 * m { gm } else { BAND.min(gm) };
+    reads.extend((0..w_mult * gm.div_ceil(band)).map(|_| (2 * n * k) as f64));
+    reads.extend_from_slice(tail);
     let x_loads = (bm * bk) as f64 / (4 * THREADS) as f64;
     let w_loads = (w_mult * bn * bk) as f64 / (8 * THREADS) as f64;
     let mut load = Load {
@@ -211,10 +208,14 @@ fn tiled_load(
         reads,
         written: (4 * m * n) as f64,
         flight: ((x_loads + w_loads) * 16.0).max(16.0),
-        group_bytes: smem as f64,
         ..Load::default()
     };
-    load.trip.bf16_flops = (2 * w_mult * bm * bn * bk / THREADS) as f64;
+    let flops = (2 * w_mult * bm * bn * bk / THREADS) as f64;
+    if emu {
+        load.trip.float = 16.0 * flops;
+    } else {
+        load.trip.bf16_flops = flops;
+    }
     // Staged bf16 pairs fill one float each.
     load.trip.shared = ((bm + w_mult * bn) * bk / 2 / THREADS) as f64;
     load.trip.loads = x_loads + w_loads;
@@ -222,20 +223,15 @@ fn tiled_load(
     load.trip.fresh = 1.0;
     load.trip.stores = x_loads + w_loads;
     load.trip.held = (w_mult * bm * bn / THREADS) as f64;
-    load
+    Some(load)
 }
 
 fn load(t: &TiledMetal, _: usize) -> Option<Load> {
     let Product { m, n, k, .. } = t.product;
-    let (gm, _) = groups(t);
-    // `x` stays cached. `w` streams once per band.
-    let band = if n >= 2 * m { gm } else { BAND.min(gm) };
-    let mut reads = vec![(4 * m * k) as f64];
-    reads.extend((0..gm.div_ceil(band)).map(|_| (2 * n * k) as f64));
-    if t.post.has_other() {
-        reads.push((4 * m * n) as f64);
-    }
-    Some(tiled_load(m, n, k, t.block(), t.smem(), reads, 1))
+    let other = [(4 * m * n) as f64];
+    let tail: &[f64] = if t.post.has_other() { &other } else { &[] };
+    let x = vec![(4 * m * k) as f64];
+    tiled_load([m, n, k], t.block(), x, 1, tail, t.emu)
 }
 
 fn grid1d(across: usize) -> Shape {
@@ -256,19 +252,9 @@ pub(crate) fn cat_accepts(input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn cat_common_load(
-    m: usize,
-    n: usize,
-    k: usize,
-    ka: usize,
-    block: (usize, usize, usize),
-    smem: usize,
-) -> Option<Load> {
-    let gm = m.div_ceil(block.0);
-    let band = if n >= 2 * m { gm } else { BAND.min(gm) };
-    let mut reads = vec![(4 * m * ka) as f64, (4 * m * (k - ka)) as f64];
-    reads.extend((0..gm.div_ceil(band)).map(|_| (2 * n * k) as f64));
-    Some(tiled_load(m, n, k, block, smem, reads, 1))
+fn cat_common_load([m, n, k, ka]: [usize; 4], block: Block, emu: bool) -> Option<Load> {
+    let x = vec![(4 * m * ka) as f64, (4 * m * (k - ka)) as f64];
+    tiled_load([m, n, k], block, x, 1, &[], emu)
 }
 
 /// Fused K-concat matmul: `concat(a, b) @ w^T`.
@@ -285,7 +271,7 @@ fn cat_common_load(
     source = cat_source(self),
     launches = cat_launches,
     load = cat_load,
-    load_key = tessera_lower::load_key((self.m, self.n, self.k, self.ka, self.post, self.wide)),
+    load_key = tessera_lower::load_key((self.m, self.n, self.k, self.ka, self.post, self.wide, self.emu)),
 )]
 struct TiledMetalCat {
     m: usize,
@@ -294,10 +280,11 @@ struct TiledMetalCat {
     ka: usize,
     post: PostOp,
     wide: bool,
+    emu: bool,
 }
 
 impl TiledMetalCat {
-    fn block(&self) -> (usize, usize, usize) {
+    fn block(&self) -> Block {
         if self.wide { BLOCK_64X64 } else { BLOCK_32X64 }
     }
 
@@ -308,16 +295,12 @@ impl TiledMetalCat {
 }
 
 fn cat_source(t: &TiledMetalCat) -> Source {
-    let entry = if t.wide {
-        "tiled_metal_cat_64x64"
-    } else {
-        "tiled_metal_cat_32x64"
-    };
-    Source::metal(SOURCE, entry)
+    const ENTRIES: [&str; 2] = ["tiled_metal_cat_32x64", "tiled_metal_cat_64x64"];
+    Source::metal(SOURCE, ENTRIES[usize::from(t.wide)])
 }
 
 fn cat_load(t: &TiledMetalCat, _: usize) -> Option<Load> {
-    cat_common_load(t.m, t.n, t.k, t.ka, t.block(), t.smem())
+    cat_common_load([t.m, t.n, t.k, t.ka], t.block(), t.emu)
 }
 
 fn cat_launches(t: &TiledMetalCat, step: &Step) -> Vec<Launch> {
@@ -329,7 +312,7 @@ fn cat_launches(t: &TiledMetalCat, step: &Step) -> Vec<Launch> {
     )]
 }
 
-/// Fused K-concat RMS-norm matmul via linearity.
+/// Fused K-concat RMS-norm matmul via linearity, small-M with `threads`.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "tiled_metal_cat_rms_bf16",
@@ -338,9 +321,9 @@ fn cat_launches(t: &TiledMetalCat, step: &Step) -> Vec<Launch> {
     guess = GUESS,
     accepts = cat_accepts(input, form),
     emits = form.name() == F32_FORM.name(),
-    needs = needs(CAT_RMS_SMEM, true),
+    needs = self.threads.map_or(needs(CAT_RMS_SMEM, true), small_needs),
     order = Order::PerConfig,
-    source = Source::metal(SOURCE, "tiled_metal_cat_rms"),
+    source = self.threads.map_or(Source::metal(SOURCE, "tiled_metal_cat_rms"), small_source),
     launches = cat_rms_launches,
     load = cat_rms_load,
     load_key = tessera_lower::load_key((
@@ -352,6 +335,8 @@ fn cat_launches(t: &TiledMetalCat, step: &Step) -> Vec<Launch> {
         self.eps.to_bits(),
         self.a_off != 0 || self.a_stride != self.ka,
         self.b_off != 0 || self.b_stride != (self.k - self.ka),
+        self.emu,
+        self.threads,
     )),
 )]
 struct TiledMetalCatRms {
@@ -365,39 +350,28 @@ struct TiledMetalCatRms {
     a_stride: usize,
     b_off: usize,
     b_stride: usize,
+    emu: bool,
+    threads: Option<usize>,
 }
 
 fn cat_rms_load(t: &TiledMetalCatRms, _: usize) -> Option<Load> {
-    cat_common_load(t.m, t.n, t.k, t.ka, BLOCK_32X64, CAT_RMS_SMEM)
-}
-
-pub(crate) fn cat_rms_args(
-    step: &Step,
-    dims: [usize; 4],
-    post: PostOp,
-    eps: f32,
-    strides: [usize; 4],
-) -> Vec<Arg> {
-    let mut args = vec![step.read(0), step.read(1), step.read(2), step.out()];
-    args.extend(dims.map(Arg::count));
-    args.extend([Arg::count(post as usize), Arg::value(&eps)]);
-    args.extend(strides.map(Arg::count));
-    args
+    let dims = [t.m, t.n, t.k, t.ka];
+    match t.threads {
+        Some(threads) => small_load(dims, threads),
+        None => cat_common_load(dims, BLOCK_32X64, t.emu),
+    }
 }
 
 fn cat_rms_launches(t: &TiledMetalCatRms, step: &Step) -> Vec<Launch> {
-    let across = t.m.div_ceil(BLOCK_32X64.0) * t.n.div_ceil(BLOCK_32X64.1);
-    let args = cat_rms_args(
-        step,
-        [t.m, t.n, t.k, t.ka],
-        t.post,
-        t.eps,
-        [t.a_off, t.a_stride, t.b_off, t.b_stride],
-    );
-    vec![Launch {
-        args,
-        shape: grid1d(across),
-    }]
+    let shape = match t.threads {
+        Some(threads) => Shape::grid((t.n, t.m), threads),
+        None => grid1d(t.m.div_ceil(BLOCK_32X64.0) * t.n.div_ceil(BLOCK_32X64.1)),
+    };
+    let mut args = vec![step.read(0), step.read(1), step.read(2), step.out()];
+    args.extend([t.m, t.n, t.k, t.ka].map(Arg::count));
+    args.extend([Arg::count(t.post as usize), Arg::value(&t.eps)]);
+    args.extend([t.a_off, t.a_stride, t.b_off, t.b_stride].map(Arg::count));
+    vec![Launch { args, shape }]
 }
 
 /// Fused dual-projection residual gate kernel.
@@ -407,9 +381,9 @@ fn cat_rms_launches(t: &TiledMetalCatRms, step: &Step) -> Vec<Launch> {
     sizes = [self.m, self.n, self.k],
     work = 4 * self.m * self.n * self.k,
     guess = GUESS,
-    accepts = gate2_accepts(input, form),
+    accepts = form.name() == if matches!(input, 1 | 2) { "bf16" } else { "f32" },
     emits = form.name() == F32_FORM.name(),
-    needs = gate2_needs(self),
+    needs = needs(if self.small { small_gate_smem(self.m) } else { GATE2_SMEM }, !self.small),
     order = Order::PerConfig,
     source = gate2_source(self),
     launches = gate2_launches,
@@ -421,6 +395,7 @@ fn cat_rms_launches(t: &TiledMetalCatRms, step: &Step) -> Vec<Launch> {
         self.h_off != 0 || self.h_stride != self.n,
         self.m_off != 0 || self.m_stride != self.n,
         self.small,
+        self.emu,
     )),
 )]
 struct TiledMetalGate2 {
@@ -432,6 +407,7 @@ struct TiledMetalGate2 {
     m_off: usize,
     m_stride: usize,
     small: bool,
+    emu: bool,
 }
 
 fn small_gate_smem(m: usize) -> usize {
@@ -445,17 +421,6 @@ fn small_gate_smem(m: usize) -> usize {
     rows * SMALL_GATE_K_TILE * 4
 }
 
-fn gate2_needs(t: &TiledMetalGate2) -> Needs {
-    needs(
-        if t.small {
-            small_gate_smem(t.m)
-        } else {
-            GATE2_SMEM
-        },
-        !t.small,
-    )
-}
-
 fn gate2_source(t: &TiledMetalGate2) -> Source {
     match (t.small, t.m) {
         (false, _) => Source::metal(SOURCE, "tiled_metal_gate2_32x64"),
@@ -465,30 +430,17 @@ fn gate2_source(t: &TiledMetalGate2) -> Source {
     }
 }
 
-fn gate2_accepts(input: usize, form: &dyn Stored) -> bool {
-    match input {
-        1 | 2 => form.name() == BF16_FORM.name(),
-        _ => form.name() == F32_FORM.name(),
-    }
-}
-
 fn gate2_load(t: &TiledMetalGate2, _: usize) -> Option<Load> {
+    let (w, o) = ((2 * t.n * t.k) as f64, (4 * t.m * t.n) as f64);
     if t.small {
         let groups = t.n.div_ceil(SMALL_GATE_COLS);
         let mut load = Load {
             threads: groups * THREADS,
             group: THREADS,
             trips: t.k.div_ceil(SMALL_GATE_SUB * 8) as f64,
-            reads: vec![
-                (4 * t.m * t.k) as f64,
-                (2 * t.n * t.k) as f64,
-                (2 * t.n * t.k) as f64,
-                (4 * t.m * t.n) as f64,
-                (4 * t.m * t.n) as f64,
-            ],
-            written: (4 * t.m * t.n) as f64,
+            reads: vec![(4 * t.m * t.k) as f64, w, w, o, o],
+            written: o,
             flight: 32.0,
-            group_bytes: small_gate_smem(t.m) as f64,
             ..Load::default()
         };
         load.trip.loads = 4.0;
@@ -496,15 +448,8 @@ fn gate2_load(t: &TiledMetalGate2, _: usize) -> Option<Load> {
         load.trip.fresh = 1.0;
         return Some(load);
     }
-    let gm = t.m.div_ceil(BLOCK_32X64.0);
-    let band = if t.n >= 2 * t.m { gm } else { BAND.min(gm) };
-    let bands = gm.div_ceil(band);
-    let mut reads = vec![(4 * t.m * t.k) as f64];
-    reads.extend((0..bands).map(|_| (2 * t.n * t.k) as f64));
-    reads.extend((0..bands).map(|_| (2 * t.n * t.k) as f64));
-    reads.push((4 * t.m * t.n) as f64);
-    reads.push((4 * t.m * t.n) as f64);
-    Some(tiled_load(t.m, t.n, t.k, BLOCK_32X64, GATE2_SMEM, reads, 2))
+    let (x, other) = (vec![(4 * t.m * t.k) as f64], [o; 2]);
+    tiled_load([t.m, t.n, t.k], BLOCK_32X64, x, 2, &other, t.emu)
 }
 
 fn gate2_launches(t: &TiledMetalGate2, step: &Step) -> Vec<Launch> {
@@ -666,14 +611,12 @@ fn peel_cat_slices(
     ka: usize,
     kb: usize,
 ) -> Option<(T, T, [usize; 4])> {
-    let (xa_base, a_off, a_stride, a_peeled) = match peel_row_slice(tree, xa, m, ka, false) {
+    let peel = |x: T, k: usize| match peel_row_slice(tree, x, m, k, false) {
         Some((base, off, stride)) => (base, off, stride, true),
-        None => (xa, 0, ka, false),
+        None => (x, 0, k, false),
     };
-    let (xb_base, b_off, b_stride, b_peeled) = match peel_row_slice(tree, xb, m, kb, false) {
-        Some((base, off, stride)) => (base, off, stride, true),
-        None => (xb, 0, kb, false),
-    };
+    let ((xa_base, a_off, a_stride, a_peeled), (xb_base, b_off, b_stride, b_peeled)) =
+        (peel(xa, ka), peel(xb, kb));
     (a_peeled || b_peeled).then_some((xa_base, xb_base, [a_off, a_stride, b_off, b_stride]))
 }
 
@@ -755,6 +698,7 @@ fn push_cat_drafts(
         ka,
         post,
         wide: tile == TileKind::T64x64,
+        emu: !crate::mm_metal::native_bf16(&tree.chip),
     };
     drafts.push(Draft::new(cat, vec![Read::Node(a), Read::Node(b), reads[1]], outputs).choice(1));
     if product.n > BLOCK_32X64.1 || product.m < CAT_RMS_MIN_ROWS {
@@ -769,31 +713,34 @@ fn push_cat_drafts(
     if eps_a.to_bits() != eps_b.to_bits() {
         return;
     }
-    let kb = product.k - ka;
+    let way = (ka, post, eps_a, None);
+    drafts.extend(cat_rms_drafts(tree, product, [xa, xb], reads[1], way, 2));
+}
+
+/// Plain and row-sliced K-concat RMS drafts from `choice`.
+pub(crate) fn cat_rms_drafts(
+    tree: &Tree,
+    product: &Product,
+    [xa, xb]: [T; 2],
+    w: Read,
+    (ka, post, eps, threads): (usize, PostOp, f32, Option<usize>),
+    choice: usize,
+) -> Vec<Draft> {
+    let (m, kb, outputs) = (product.m, product.k - ka, product.outputs());
     let make = |[a_off, a_stride, b_off, b_stride]: [usize; 4]| TiledMetalCatRms {
-        m: product.m,
+        m,
         n: product.n,
         k: product.k,
         ka,
         post,
-        eps: eps_a,
+        eps,
         a_off,
         a_stride,
         b_off,
         b_stride,
+        emu: !crate::mm_metal::native_bf16(&tree.chip),
+        threads,
     };
-    let sizes = [product.m, ka, kb, outputs, 2];
-    drafts.extend(cat_rms_drafts(tree, [xa, xb], reads[1], sizes, make));
-}
-
-/// Plain and row-sliced K-concat RMS drafts from `choice`.
-pub(crate) fn cat_rms_drafts<K: Kernel + 'static>(
-    tree: &Tree,
-    [xa, xb]: [T; 2],
-    w: Read,
-    [m, ka, kb, outputs, choice]: [usize; 5],
-    make: impl Fn([usize; 4]) -> K,
-) -> Vec<Draft> {
     let reads = [Read::Node(xa), Read::Node(xb), w];
     let mut drafts = vec![Draft::new(make([0, ka, 0, kb]), reads, outputs).choice(choice)];
     if let Some((xa_base, xb_base, strides)) = peel_cat_slices(tree, xa, xb, m, ka, kb) {
@@ -863,20 +810,20 @@ fn match_gate2(tree: &Tree, product: &Product, reads: &[Read], small: bool) -> O
         m_off: 0,
         m_stride: product.n,
         small,
+        emu: !crate::mm_metal::native_bf16(&tree.chip),
     };
     let mut drafts = vec![Draft::new(plain_kernel, fused_reads, product.outputs()).choice(0)];
-    let peel = |r: Read, top: bool| match r {
-        Read::Node(t) => peel_row_slice(tree, t, product.m, product.n, top),
-        _ => None,
+    let peel = |r: Read, top: bool| {
+        match r {
+            Read::Node(t) => peel_row_slice(tree, t, product.m, product.n, top),
+            _ => None,
+        }
+        .map_or((r, 0, product.n, false), |(base, off, stride)| {
+            (Read::Node(base), off, stride, true)
+        })
     };
-    let (h_read, h_off, h_stride, h_peeled) = match peel(reads[2], true) {
-        Some((base, off, stride)) => (Read::Node(base), off, stride, true),
-        None => (reads[2], 0, product.n, false),
-    };
-    let (m_read, m_off, m_stride, m_peeled) = match peel(gain_reads[2], false) {
-        Some((base, off, stride)) => (Read::Node(base), off, stride, true),
-        None => (gain_reads[2], 0, product.n, false),
-    };
+    let (h_read, h_off, h_stride, h_peeled) = peel(reads[2], true);
+    let (m_read, m_off, m_stride, m_peeled) = peel(gain_reads[2], false);
     if h_peeled || m_peeled {
         let strided_reads = vec![reads[0], reads[1], gain_reads[1], h_read, m_read];
         let strided_kernel = TiledMetalGate2 {
@@ -951,6 +898,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 product: product.clone(),
                 post,
                 tile,
+                emu: !crate::mm_metal::native_bf16(&tree.chip),
             },
             reads.clone(),
             outputs,

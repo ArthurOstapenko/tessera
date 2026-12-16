@@ -45,13 +45,13 @@ pub struct Config {
 }
 
 impl Config {
-    /// The square decoder `k` describes, `side` tokens a side.
-    pub fn read(k: &mut Keys, side: u64, max_seqs: u64) -> Self {
-        Self::read_rect(k, [side, side], PatchOrder::ChannelFirst, max_seqs)
+    /// The decoder `k` describes, for `[height, width]` tokens.
+    pub fn read(k: &mut Keys, grid: [u64; 2], max_seqs: u64) -> Self {
+        Self::read_with(k, grid, PatchOrder::ChannelFirst, max_seqs)
     }
 
-    /// Rectangular decoder `k` describes, `[grid_h, grid_w]` tokens.
-    pub fn read_rect(k: &mut Keys, grid: [u64; 2], order: PatchOrder, max_seqs: u64) -> Self {
+    /// The decoder `k` describes, with tokens packed in `order`.
+    pub fn read_with(k: &mut Keys, grid: [u64; 2], order: PatchOrder, max_seqs: u64) -> Self {
         k.fixed("latent_channels", json!(LATENT));
         k.fixed("norm_num_groups", json!(GROUPS));
         k.fixed("patch_size", json!([2, 2]));
@@ -88,7 +88,7 @@ impl Config {
     pub fn read_encode(k: &mut Keys, latent: [u64; 2], max_seqs: u64) -> Self {
         k.fixed("in_channels", json!(3));
         k.fixed("use_quant_conv", json!(true));
-        let mut cfg = Self::read_rect(k, latent, PatchOrder::SpatialFirst, max_seqs);
+        let mut cfg = Self::read_with(k, latent, PatchOrder::SpatialFirst, max_seqs);
         let types: Vec<String> = k.need(&["down_block_types"]);
         if types.len() != cfg.widths.len() || types.iter().any(|t| t != "DownEncoderBlock2D") {
             k.misfit(
@@ -110,8 +110,8 @@ impl Config {
         1 << (self.widths.len() - 1)
     }
 
-    /// `[h, w]` at each decoder level, latent first.
-    pub fn sizes(&self) -> Vec<[u64; 2]> {
+    /// `[height, width]` pixels at each decoder level, the latent first.
+    pub fn sides(&self) -> Vec<[u64; 2]> {
         let [gh, gw] = self.grid;
         (0..self.widths.len() as u32)
             .map(|i| [(2 * gh) << i, (2 * gw) << i])
@@ -125,11 +125,6 @@ impl Config {
         (0..self.widths.len() as u32)
             .map(|i| [lh << (top - i), lw << (top - i)])
             .collect()
-    }
-
-    /// Square side at each decoder level, latent first.
-    pub fn sides(&self) -> Vec<u64> {
-        self.sizes().into_iter().map(|[h, _]| h).collect()
     }
 
     pub fn dims(&self) -> Vec<Dim> {
@@ -198,13 +193,13 @@ pub struct Encoder {
 }
 
 /// Declares weights under one path, with diffusers' names.
-struct At<'a> {
-    m: &'a Model,
-    path: Vec<PathSeg>,
+pub(crate) struct At<'a> {
+    pub(crate) m: &'a Model,
+    pub(crate) path: Vec<PathSeg>,
 }
 
 impl At<'_> {
-    fn sub(&self, parts: &[&str]) -> Self {
+    pub(crate) fn sub(&self, parts: &[&str]) -> Self {
         let mut path = self.path.clone();
         for p in parts {
             path.push(match p.parse::<u32>() {
@@ -215,13 +210,13 @@ impl At<'_> {
         At { m: self.m, path }
     }
 
-    fn leaf<W: Weights>(&self, name: &str, shape: &[u64]) -> W {
+    pub(crate) fn leaf<W: Weights>(&self, name: &str, shape: &[u64]) -> W {
         let shape: Vec<DimExpr> = shape.iter().map(|&n| n.into()).collect();
         W::declare(self.m, &mut self.sub(&[name]).path, &shape)
     }
 
     /// A convolution `k` wide from `cin` to `cout` channels.
-    fn conv(&self, name: &str, k: u64, [cin, cout]: [u64; 2]) -> Affine {
+    pub(crate) fn conv(&self, name: &str, k: u64, [cin, cout]: [u64; 2]) -> Affine {
         let at = self.sub(&[name]);
         Affine {
             weight: at.leaf("weight", &[cin * k * k, cout]),
@@ -339,19 +334,19 @@ fn declare_encoder(m: &Model, c: &Config) -> Encoder {
     }
 }
 
-fn shape(dims: &[u64]) -> Vec<DimExpr> {
+pub(crate) fn shape(dims: &[u64]) -> Vec<DimExpr> {
     std::iter::once(Seqs.into())
         .chain(dims.iter().map(|&n| n.into()))
         .collect()
 }
 
 impl Affine {
-    fn apply(&self, x: &Tensor) -> Tensor {
+    pub(crate) fn apply(&self, x: &Tensor) -> Tensor {
         x.matmul(&self.weight).add_vector(&self.bias)
     }
 
     /// A 3x3 convolution: gather neighbours, then multiply.
-    fn conv(&self, x: &Tensor, ids: &Tensor, [out_pixels, width]: [u64; 2]) -> Tensor {
+    pub(crate) fn conv(&self, x: &Tensor, ids: &Tensor, [out_pixels, width]: [u64; 2]) -> Tensor {
         let near = x.permute(&[1, 0, 2]).gather(ids).permute(&[2, 0, 1, 3]);
         self.apply(&near.reshape(shape(&[out_pixels, TAPS * width])))
     }
@@ -423,7 +418,7 @@ pub fn forward(
     ids: &[Tensor],
     up_ids: &[Tensor],
 ) -> Tensor {
-    let sizes = c.sizes();
+    let sizes = c.sides();
     let x = tokens.mul_vector(&d.std).add_vector(&d.mean);
     let x = d.post_quant.apply(&unpatchify(&x, c.grid, c.order));
     let (mut h, mut w, mut level) = (sizes[0][0], sizes[0][1], 0);
@@ -509,7 +504,7 @@ pub fn program(c: &Config) -> Graph {
     let m = Model::new(c.dims());
     let d = declare(&m, c);
     let [gh, gw] = c.grid;
-    let entry = level_entry(&m, shape(&[gh * gw, TOKEN]), &c.sizes());
+    let entry = level_entry(&m, shape(&[gh * gw, TOKEN]), &c.sides());
     let (ids, up_ids) = entry[1..].split_at(LEVELS);
     let rgb = forward(&m, c, &d, &entry[0], ids, up_ids);
     m.finish([(Role::Logits, &rgb)])
@@ -526,51 +521,62 @@ pub fn encode_program(c: &Config) -> Graph {
     m.finish([(Role::Logits, &moments)])
 }
 
-/// 3x3 same-padding neighbour indices for an `h x w` grid.
-pub fn neighbours_rect([h, w]: [usize; 2]) -> Vec<u32> {
-    let total = h * w;
-    let pad = total as u32;
-    let mut ids = vec![pad; total * TAPS as usize];
-    let slots = ids.as_chunks_mut::<9>().0;
-    let hi = h as isize;
-    let wi = w as isize;
-    let fill = |slot: &mut [u32; 9], r: isize, c: isize| {
-        for dr in -1..=1 {
-            let nr = r + dr;
-            for dc in -1..=1 {
-                let nc = c + dc;
-                let k = ((dr + 1) * 3 + (dc + 1)) as usize;
-                slot[k] = if (0..hi).contains(&nr) && (0..wi).contains(&nc) {
-                    (nr * wi + nc) as u32
-                } else {
-                    pad
-                };
-            }
+fn edge_pixel(slot: &mut [u32; 9], r: isize, c: isize, [h, w]: [isize; 2], pad: u32) {
+    let mut k = 0;
+    for dr in -1..=1 {
+        let rr = r + dr;
+        let row_ok = (0..h).contains(&rr);
+        let row_base = rr * w;
+        for dc in -1..=1 {
+            let cc = c + dc;
+            slot[k] = if row_ok && (0..w).contains(&cc) {
+                (row_base + cc) as u32
+            } else {
+                pad
+            };
+            k += 1;
         }
-    };
+    }
+}
+
+/// Each pixel's 3x3 neighbours, row-major. Past the edge reads zero.
+pub fn neighbours([h, w]: [usize; 2]) -> Vec<u32> {
+    let total = h * w;
+    if total == 0 {
+        return Vec::new();
+    }
+    let pad = total as u32;
+    let mut ids = vec![0u32; total * TAPS as usize];
+    let slots = ids.as_chunks_mut::<9>().0;
+    let dims = [h as isize, w as isize];
     if h < 3 || w < 3 {
         for r in 0..h {
             for c in 0..w {
-                fill(&mut slots[r * w + c], r as isize, c as isize);
+                edge_pixel(&mut slots[r * w + c], r as isize, c as isize, dims, pad);
             }
         }
         return ids;
     }
     for c in 0..w {
-        fill(&mut slots[c], 0, c as isize);
-        fill(&mut slots[(h - 1) * w + c], hi - 1, c as isize);
+        edge_pixel(&mut slots[c], 0, c as isize, dims, pad);
+        edge_pixel(
+            &mut slots[(h - 1) * w + c],
+            dims[0] - 1,
+            c as isize,
+            dims,
+            pad,
+        );
     }
-    let wu = w as u32;
+    let w_u32 = w as u32;
     for r in 1..h - 1 {
-        let row = &mut slots[r * w..(r + 1) * w];
-        fill(&mut row[0], r as isize, 0);
-        fill(&mut row[w - 1], r as isize, wi - 1);
-        let mid = (r as u32) * wu;
-        let prev = mid - wu;
-        let next = mid + wu;
-        for (idx, slot) in row[1..w - 1].iter_mut().enumerate() {
+        let row_slots = &mut slots[r * w..(r + 1) * w];
+        edge_pixel(&mut row_slots[0], r as isize, 0, dims, pad);
+        edge_pixel(&mut row_slots[w - 1], r as isize, dims[1] - 1, dims, pad);
+        let mid_base = (r as u32) * w_u32;
+        let (prev_base, next_base) = (mid_base - w_u32, mid_base + w_u32);
+        for (idx, slot) in row_slots[1..w - 1].iter_mut().enumerate() {
             let c = (idx + 1) as u32;
-            let (p, m, n) = (prev + c, mid + c, next + c);
+            let (p, m, n) = (prev_base + c, mid_base + c, next_base + c);
             *slot = [p - 1, p, p + 1, m - 1, m, m + 1, n - 1, n, n + 1];
         }
     }

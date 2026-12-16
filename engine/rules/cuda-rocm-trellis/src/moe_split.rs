@@ -34,19 +34,18 @@ impl DecodeKnobs {
     }
     pub(crate) fn defs(
         self,
-        entry: &str,
+        p: PtrPick,
         bm: Option<usize>,
         spec_k2: bool,
     ) -> Vec<(&'static str, usize)> {
         let mut out = Vec::new();
         if let Some(bm) = bm {
             if let Some(mb) = self.pf_min_blocks {
-                let (def, cap) = pf_blk(entry, bm, spec_k2);
-                out.push((def, mb.min(cap) as usize));
+                out.push((pf_blk(p.generic, bm, spec_k2).0, mb as usize));
             }
             return out;
         }
-        self.push_plain(&mut out, entry.ends_with("_gen"));
+        self.push_plain(&mut out, p.generic);
         out
     }
 
@@ -67,16 +66,14 @@ impl DecodeKnobs {
     /// The knobs of a split-K producer.
     fn for_split(self) -> Self {
         Self {
-            min_blocks: self.min_blocks.map(|mb| mb.min(MAX_SPLIT_MIN_BLOCKS)),
-            gen_min_blocks: self.gen_min_blocks.map(|mb| mb.min(MAX_SPLIT_MIN_BLOCKS)),
             pf_min_blocks: None,
             ..self
         }
     }
 }
 
-pub(crate) fn pf_blk(entry: &str, bm: usize, spec_k2: bool) -> (&'static str, u32) {
-    if entry.ends_with("_gen") && !spec_k2 {
+pub(crate) fn pf_blk(generic: bool, bm: usize, spec_k2: bool) -> (&'static str, u32) {
+    if generic && !spec_k2 {
         ("DTR_GEN_BLK", 2)
     } else {
         match bm {
@@ -88,7 +85,7 @@ pub(crate) fn pf_blk(entry: &str, bm: usize, spec_k2: bool) -> (&'static str, u3
 }
 
 const MAX_SPLIT_MIN_BLOCKS: u32 = 4;
-pub(crate) fn wide_k2_def(codes: &[(u32, u32)]) -> Option<(&'static str, usize, usize)> {
+pub fn wide_k2_def(codes: &[(u32, u32)]) -> Option<(&'static str, usize, usize)> {
     const WIDE: [((u32, u32), &str, usize); 3] = [
         ((12, 5), "TRELLIS_K6", 3072),
         ((10, 5), "TRELLIS_K5", 2560),
@@ -100,23 +97,49 @@ pub(crate) fn wide_k2_def(codes: &[(u32, u32)]) -> Option<(&'static str, usize, 
         .map(|(i, &(_, d, w))| (d, 2 - i, w))
 }
 
-/// Uniform mcg/mul1/pmul1x k2/k3/k4 entry dispatch for `mma.cu`.
+/// A picked entry, and whether it is a `_gen` entry.
+#[derive(Clone, Copy)]
+pub(crate) struct PtrPick {
+    pub(crate) entry: &'static str,
+    pub(crate) generic: bool,
+}
+
+impl PtrPick {
+    pub(crate) fn hand(entry: &'static str) -> Self {
+        PtrPick {
+            entry,
+            generic: false,
+        }
+    }
+    pub(crate) fn any(entry: &'static str) -> Self {
+        PtrPick {
+            entry,
+            generic: true,
+        }
+    }
+    /// The hand entry if there is one, else `any`.
+    pub(crate) fn or_any(hand: Option<&'static str>, any: &'static str) -> Self {
+        hand.map_or(Self::any(any), Self::hand)
+    }
+}
+
+/// Uniform mcg/mul1/pmul1x k2/k3/k4 entry for `mma.cu`, if any.
 macro_rules! book_k_entry {
-    ([$($pfx:tt),*], $sfx:literal, $book:expr, $bits:expr, $gen:expr) => {
+    ([$($pfx:tt),*], $sfx:literal, $book:expr, $bits:expr) => {
         match ($book, $bits) {
-            (0, 4) => concat!($($pfx,)* "k2_mcg", $sfx),
-            (0, 6) => concat!($($pfx,)* "k3_mcg", $sfx),
-            (0, 8) => concat!($($pfx,)* "k4_mcg", $sfx),
-            (1, 4) => concat!($($pfx,)* "k2_mul1", $sfx),
-            (1, 6) => concat!($($pfx,)* "k3_mul1", $sfx),
-            (1, 8) => concat!($($pfx,)* "k4_mul1", $sfx),
-            (4, 4) => concat!($($pfx,)* "k2_pmul1x", $sfx),
-            (4, 6) => concat!($($pfx,)* "k3_pmul1x", $sfx),
-            (4, 8) => concat!($($pfx,)* "k4_pmul1x", $sfx),
-            (6, 3) => concat!($($pfx,)* "k0p75_q7x", $sfx),
-            (6, 4) => concat!($($pfx,)* "k1_q7x", $sfx),
-            (6, 5) => concat!($($pfx,)* "k1p25_q7x", $sfx),
-            _ => $gen,
+            (0, 4) => Some(concat!($($pfx,)* "k2_mcg", $sfx)),
+            (0, 6) => Some(concat!($($pfx,)* "k3_mcg", $sfx)),
+            (0, 8) => Some(concat!($($pfx,)* "k4_mcg", $sfx)),
+            (1, 4) => Some(concat!($($pfx,)* "k2_mul1", $sfx)),
+            (1, 6) => Some(concat!($($pfx,)* "k3_mul1", $sfx)),
+            (1, 8) => Some(concat!($($pfx,)* "k4_mul1", $sfx)),
+            (4, 4) => Some(concat!($($pfx,)* "k2_pmul1x", $sfx)),
+            (4, 6) => Some(concat!($($pfx,)* "k3_pmul1x", $sfx)),
+            (4, 8) => Some(concat!($($pfx,)* "k4_pmul1x", $sfx)),
+            (6, 3) => Some(concat!($($pfx,)* "k0p75_q7x", $sfx)),
+            (6, 4) => Some(concat!($($pfx,)* "k1_q7x", $sfx)),
+            (6, 5) => Some(concat!($($pfx,)* "k1p25_q7x", $sfx)),
+            _ => None,
         }
     };
 }
@@ -207,22 +230,22 @@ pub(crate) fn single_book_only(
     }
 }
 
-fn split_entry_name(k: &PickedTrellisSplit) -> &'static str {
+fn split_entry_name(k: &PickedTrellisSplit) -> PtrPick {
     let book = if k.site.turned { k.book } else { u32::MAX };
     match (book, k.bits) {
-        (2, 6) => "ptr_k3_pmcgx_sk_t",
-        (2, 8) => "ptr_k4_pmcgx_sk_t",
-        (2, _) => "ptr_pmcgx_sk_t",
-        (b, bits) => book_k_entry!(["ptr_"], "_sk", b, bits, "ptr_gen_sk"),
+        (2, 6) => PtrPick::hand("ptr_k3_pmcgx_sk_t"),
+        (2, 8) => PtrPick::hand("ptr_k4_pmcgx_sk_t"),
+        (2, _) => PtrPick::hand("ptr_pmcgx_sk_t"),
+        (b, bits) => PtrPick::or_any(book_k_entry!(["ptr_"], "_sk", b, bits), "ptr_gen_sk"),
     }
 }
 
 fn split_source(k: &PickedTrellisSplit) -> Source {
-    let entry = split_entry_name(k);
+    let p = split_entry_name(k);
     let mut defs = vec![("PTR_ONLY_SPLIT", 1)];
-    k.dk.push_plain(&mut defs, entry == "ptr_gen_sk");
+    k.dk.push_plain(&mut defs, p.generic);
     single_book_only(&mut defs, &k.site, k.bits, k.book);
-    trellis_source_with(entry, io_defs(defs, k.site.x_bf16, false, false))
+    trellis_source_with(p.entry, io_defs(defs, k.site.x_bf16, false, false))
 }
 
 fn split_accepts(k: &PickedTrellisSplit, input: usize, form: &dyn Stored) -> bool {
@@ -460,30 +483,54 @@ pub(crate) fn propose_split(
     dk: DecodeKnobs,
     reads: &[T],
     base: Draft,
-) -> Option<Vec<Draft>> {
+) -> Result<Option<Vec<Draft>>, String> {
     if is_k2_form(bits, book) {
-        return None;
+        return Ok(None);
     }
     let tune = PickedTune::at(&tree.knobs, crate::plan_target(tree, site.rows));
     let ex = global_experts(tree, reads[1], site.count);
     if !allow_split_k(site.rows, ex, is_batched(tree), tune.split_k().is_some()) {
-        return None;
+        return Ok(None);
     }
     let max_blks = tune.split_k_max_blocks();
     let base_blks = (site.n / BLOCK) * site.rows;
     if max_blks > 0 && base_blks > max_blks {
-        return None;
+        return Ok(None);
     }
     let ibs = site.k / BLOCK;
+    let probe = PickedTrellisSplit {
+        site,
+        bits,
+        book,
+        ks: 1,
+        dk,
+    };
+    let (name, blocks) = if split_entry_name(&probe).generic {
+        ("gen_min_blocks", dk.gen_min_blocks)
+    } else {
+        ("min_blocks", dk.min_blocks)
+    };
+    let big = blocks.filter(|&mb| mb > MAX_SPLIT_MIN_BLOCKS);
     if let Some(want_ks) = tune.split_k() {
-        let ks = want_ks.min(ibs);
-        if ks <= 1 {
-            return None;
+        if want_ks > ibs {
+            return Err(format!(
+                "split_k={want_ks} (requires at most {ibs} K blocks)"
+            ));
         }
-        return Some(make_split(&tune, site, bits, book, dk, reads, ks).to_vec());
+        if want_ks <= 1 {
+            return Ok(None);
+        }
+        if let Some(mb) = big {
+            let most = MAX_SPLIT_MIN_BLOCKS;
+            return Err(format!("{name}={mb} (split-K requires at most {most})"));
+        }
+        return Ok(Some(
+            make_split(&tune, site, bits, book, dk, reads, want_ks).to_vec(),
+        ));
     }
-    if ibs < 2 {
-        return None;
+    // Split-K kernels cannot take a larger user block count.
+    if ibs < 2 || big.is_some() {
+        return Ok(None);
     }
     let mut choices = Vec::new();
     for ks in [2usize, 4, 8] {
@@ -492,7 +539,7 @@ pub(crate) fn propose_split(
         }
     }
     if choices.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut drafts = Vec::with_capacity(1 + 2 * choices.len());
     drafts.push(base.choice(0));
@@ -502,5 +549,5 @@ pub(crate) fn propose_split(
         drafts.push(s.choice(way));
         drafts.push(r.choice(way));
     }
-    Some(drafts)
+    Ok(Some(drafts))
 }

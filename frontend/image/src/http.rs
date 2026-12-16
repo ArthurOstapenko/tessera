@@ -101,6 +101,9 @@ pub fn failure(e: &Error) -> Response {
     if let Some(Wrong(param, _)) = e.downcast_ref::<Wrong>() {
         return bad(message, param);
     }
+    if let Some(tessera_tasks::api::Refused(_, param)) = e.downcast_ref() {
+        return bad(message, param);
+    }
     if let Some(r) = e.downcast_ref::<Refused>() {
         let mut refused = openai_error(r.status, message, None, Some(r.code));
         // Whole seconds, rounded up, however long.
@@ -128,9 +131,9 @@ pub(crate) fn bad(message: impl Into<String>, param: &str) -> Response {
 pub fn parse_size(
     size: Option<&str>,
     s: Sizes,
-    allow_rect: bool,
     allow_none: bool,
 ) -> Result<Option<(usize, usize)>, Response> {
+    let allow_rect = s.rectangular;
     let Some(size) = size.filter(|v| *v != "auto") else {
         return Ok((!allow_none).then_some((s.default, s.default)));
     };
@@ -255,12 +258,7 @@ fn parse_generation(body: &[u8], sizes: Sizes) -> Result<Edit, Response> {
             .map_err(|(e, key)| bad(e, key))?,
         stream,
         partials,
-        size: sized(
-            (r.size.as_deref(), r.aspect_ratio.as_deref()),
-            sizes,
-            true,
-            false,
-        )?,
+        size: sized((r.size.as_deref(), r.aspect_ratio.as_deref()), sizes, false)?,
         ..ImageRequest::default()
     };
     Ok((r.knobs.apply(req)?, r.model, r.extra))
@@ -425,14 +423,9 @@ pub fn edits(paint: &dyn GenerateImage, req: &Request, served: &Served) -> Respo
         .to_ascii_lowercase()
         .starts_with("multipart/form-data")
     {
-        parse_multipart_edit(
-            content_type,
-            &req.body,
-            paint.sizes(),
-            paint.supports_rect(),
-        )
+        parse_multipart_edit(content_type, &req.body, paint.sizes())
     } else {
-        parse_json_edit(&req.body, paint.sizes(), paint.supports_rect())
+        parse_json_edit(&req.body, paint.sizes())
     };
     match parsed {
         Ok(edit) => respond(paint, edit, served),
@@ -456,12 +449,7 @@ pub fn picture(painted: &Painted, format: Format) -> Result<Value, Error> {
     Ok(item)
 }
 
-fn parse_multipart_edit(
-    content_type: &str,
-    body: &[u8],
-    sizes: Sizes,
-    allow_rect: bool,
-) -> Result<Edit, Response> {
+fn parse_multipart_edit(content_type: &str, body: &[u8], sizes: Sizes) -> Result<Edit, Response> {
     let parts = multipart_parts(content_type, body).map_err(|e| bad(e, "image"))?;
     let mut model = None;
     let mut extra = Map::new();
@@ -602,12 +590,7 @@ fn parse_multipart_edit(
     }
     count(Some(n), None)?;
     let (stream, partials) = streamed(stream, partials.as_ref())?;
-    let size = sized(
-        (size_str.as_deref(), aspect_ratio.as_deref()),
-        sizes,
-        allow_rect,
-        true,
-    )?;
+    let size = sized((size_str.as_deref(), aspect_ratio.as_deref()), sizes, true)?;
     let req = ImageRequest {
         prompt,
         n,
@@ -752,11 +735,7 @@ struct JsonEdit {
     extra: Map<String, Value>,
 }
 
-pub(crate) fn parse_json_edit(
-    body: &[u8],
-    sizes: Sizes,
-    allow_rect: bool,
-) -> Result<Edit, Response> {
+pub(crate) fn parse_json_edit(body: &[u8], sizes: Sizes) -> Result<Edit, Response> {
     let r: JsonEdit = serde_json::from_slice(body).map_err(|e| fail(400, e.to_string(), None))?;
     let n = count(r.n, r.response_format.as_deref())?;
     let (stream, partials) = streamed(r.stream, r.partial_images.as_ref())?;
@@ -772,12 +751,7 @@ pub(crate) fn parse_json_edit(
             .map_err(|(e, key)| bad(e, key))?,
         stream,
         partials,
-        size: sized(
-            (r.size.as_deref(), r.aspect_ratio.as_deref()),
-            sizes,
-            allow_rect,
-            true,
-        )?,
+        size: sized((r.size.as_deref(), r.aspect_ratio.as_deref()), sizes, true)?,
         references,
         batch: batch.collect(),
         mask: r.mask.as_ref().map(|m| m.bytes("mask")).transpose()?,
