@@ -19,7 +19,7 @@ fn finds_and_picks() {
     // Local families join, a published family of that name wins.
     assert_eq!(catalog.find("ideogram").unwrap().family, "ideogram-4.6-dev");
     let text = r#"{"families":[{"family":"ideogram-4.6-dev","aliases":[],"picks":[]}]}"#;
-    let published = Catalog::parse(text).unwrap().with_local();
+    let published = Catalog::parse(text).unwrap().with_local().unwrap();
     let picks: Vec<usize> = published.families.iter().map(|f| f.picks.len()).collect();
     assert_eq!(picks, [0, 1, 1]);
 }
