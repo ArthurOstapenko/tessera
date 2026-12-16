@@ -26,8 +26,8 @@ const PACKED_KERNEL: &str = include_str!("packed_gpu.cu");
 const FA2_BQ: usize = 64;
 const FA2_BK: usize = 64;
 const FA2_THREADS: usize = 128;
-const FA2_CUDA_MAX_DIM: usize = 256;
-const FA2_ROCM_MAX_DIM: usize = 128;
+/// The widest head tile of the CUDA, then ROCm entries.
+const FA2_MAX_DIM: [usize; 2] = [256, 128];
 /// Rows where width 256 switches to the 8-warp tile.
 const WIDE_ROWS: usize = 3072;
 
@@ -294,12 +294,10 @@ fn check_packed(
         "bf16" => true,
         _ => return Some(Err("packed fa2 requires f32 or bf16 out".into())),
     };
-    let max_dim = [FA2_CUDA_MAX_DIM, FA2_ROCM_MAX_DIM][usize::from(rocm)];
-    // Past 128, only width 256 has parity tests.
-    let tested = a.width <= FA2_ROCM_MAX_DIM || a.width == max_dim;
-    if a.width == 0 || !tested || !a.width.is_multiple_of(8) {
+    let max_dim = FA2_MAX_DIM[usize::from(rocm)];
+    if a.width == 0 || a.width > max_dim || !a.width.is_multiple_of(8) {
         return Some(Err(format!(
-            "head width {} (requires 8..={FA2_ROCM_MAX_DIM} or {max_dim}, multiple of 8)",
+            "head width {} (requires 8..={max_dim}, multiple of 8)",
             a.width
         )));
     }
