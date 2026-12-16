@@ -651,3 +651,103 @@ impl Ideogram46Worker {
         })
     }
 }
+
+/// Sampler defaults for requests that render with a LoRA.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Defaults {
+    pub steps: Option<usize>,
+    pub guidance: Option<f32>,
+    pub snapback: Option<bool>,
+}
+
+impl Defaults {
+    /// Ideogram's values for LoRAs from its training recipe.
+    pub const RECOMMENDED: Self = Self {
+        steps: Some(48),
+        guidance: Some(3.),
+        snapback: Some(false),
+    };
+
+    /// Whether `loras` or the `startup` overlays change the DiT.
+    pub fn renders(loras: &[Choice], startup: &[tessera_overlay::OverlaySpec]) -> bool {
+        loras.iter().any(Choice::active) || startup.iter().any(|s| s.scale != 0.)
+    }
+
+    /// Parses `off`, or items applied in order.
+    pub fn parse(text: &str) -> Result<Option<Self>, String> {
+        if text == "off" {
+            return Ok(None);
+        }
+        let mut out = Self::default();
+        for item in text.split(',').map(str::trim) {
+            let bad = |why: &str| format!("--image-lora-defaults `{item}`: {why}");
+            match item.split_once('=') {
+                None if item == "recommended" => out = Self::RECOMMENDED,
+                Some(("steps", n)) => match n.parse::<usize>() {
+                    Ok(n) if n > 0 => out.steps = Some(n),
+                    _ => return Err(bad("expected a positive step count")),
+                },
+                Some(("guidance", g)) => match g.parse::<f32>() {
+                    Ok(g) if g.is_finite() && g >= 0. => out.guidance = Some(g),
+                    _ => return Err(bad("expected a finite guidance of 0 or more")),
+                },
+                Some(("snapback", "on")) => out.snapback = Some(true),
+                Some(("snapback", "off")) => out.snapback = Some(false),
+                _ => {
+                    let want = "expected recommended, steps=N, guidance=G or snapback=on|off";
+                    return Err(bad(want));
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+}
+
+/// Optional local catalog and byte budgets for loaded variants.
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    pub directory: Option<PathBuf>,
+    pub resident: Option<u64>,
+    pub bf16: bool,
+    pub disk: Option<PathBuf>,
+    pub disk_bytes: u64,
+    /// Sampler defaults for requests that render with a LoRA.
+    pub defaults: Option<Defaults>,
+}
+
+impl Options {
+    pub fn configure<'a>(&mut self, given: impl Fn(&str) -> Option<&'a str>) -> Result<(), String> {
+        let mib = |key| {
+            given(key)
+                .map(|s| {
+                    s.parse::<u64>()
+                        .ok()
+                        .and_then(|n| n.checked_mul(1 << 20))
+                        .ok_or_else(|| format!("{key} needs a MiB count"))
+                })
+                .transpose()
+        };
+        self.directory = given("--image-lora-dir").map(PathBuf::from);
+        self.bf16 = match given("--image-lora-dtype") {
+            Some("bf16") => true,
+            Some("f32") | None => false,
+            Some(_) => return Err("--image-lora-dtype needs bf16 or f32".into()),
+        };
+        self.resident = mib("--image-lora-cache-mib")?;
+        self.disk = given("--image-lora-disk").map(PathBuf::from);
+        let defaults = given("--image-lora-defaults").map(Defaults::parse);
+        self.defaults = defaults.transpose()?.flatten();
+        self.disk_bytes = mib("--image-lora-disk-mib")?.unwrap_or(0);
+        if self.disk.is_some() != (self.disk_bytes > 0) {
+            return Err("use --image-lora-disk with a positive --image-lora-disk-mib".into());
+        }
+        if self.directory.is_none()
+            && (self.disk.is_some()
+                || self.resident.is_some()
+                || given("--image-lora-dtype").is_some())
+        {
+            return Err("LoRA caching needs --image-lora-dir".into());
+        }
+        Ok(())
+    }
+}

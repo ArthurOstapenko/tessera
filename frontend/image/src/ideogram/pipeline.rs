@@ -44,7 +44,7 @@ use tessera_tasks::klein::noise;
 use tessera_tasks::{Error, Worker};
 use tessera_tokenize::hf::Hf;
 
-mod adapters;
+pub mod adapters;
 mod expand;
 use expand::update_work;
 mod refs;
@@ -103,7 +103,7 @@ pub struct IdeogramOptions {
     pub verify_caption: bool,
     pub hive: HiveKeys,
     pub loras: Vec<OverlaySpec>,
-    pub adapters: tessera_overlay::adapters::Options,
+    pub adapters: adapters::Options,
     pub script: Option<PathBuf>,
     /// Kernel knobs from `--shape` for every Ideogram engine.
     pub shape: Knobs,

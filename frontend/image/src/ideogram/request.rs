@@ -507,7 +507,7 @@ pub(crate) fn model_plan(req: &ImageRequest, rules: &Rules, render: bool) -> Res
 /// The server settings, with LoRA defaults when a LoRA renders.
 fn settings<'a>(req: &Request, rules: &'a Rules, only: bool) -> Cow<'a, IdeogramOptions> {
     let o = &rules.opts;
-    let lora = tessera_overlay::adapters::Defaults::renders(&req.knobs.loras, &o.loras);
+    let lora = super::pipeline::adapters::Defaults::renders(&req.knobs.loras, &o.loras);
     match &o.adapters.defaults {
         Some(d) if lora && !only => {
             let mut o = o.clone();

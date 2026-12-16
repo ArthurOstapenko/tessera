@@ -281,6 +281,25 @@ fn options_checked() {
     assert_eq!(opts.check().is_ok(), cfg!(feature = "guided"));
 }
 
+/// LoRA defaults apply in order when a LoRA renders.
+#[test]
+fn lora_defaults() {
+    use super::pipeline::adapters::Defaults;
+    use tessera_overlay::OverlaySpec;
+    let tuned = Defaults {
+        steps: Some(40),
+        ..Defaults::RECOMMENDED
+    };
+    assert_eq!(Defaults::parse("recommended, steps=40"), Ok(Some(tuned)));
+    assert_eq!(Defaults::parse("off"), Ok(None));
+    for bad in ["", "steps=0", "guidance=-1", "snapback=yes"] {
+        assert!(Defaults::parse(bad).is_err(), "{bad}");
+    }
+    let off = serde_json::from_value(serde_json::json!({"name": "a", "scale": 0.0})).unwrap();
+    assert!(!Defaults::renders(&[off], &[OverlaySpec::new("a", 0.)]));
+    assert!(Defaults::renders(&[], &[OverlaySpec::new("a", 0.5)]));
+}
+
 #[test]
 fn expand_without_output() {
     let mut r = rules();
