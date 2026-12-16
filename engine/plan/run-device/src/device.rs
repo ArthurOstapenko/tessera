@@ -963,19 +963,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     fn clear_stash(&mut self) {
         self.stash.clear();
     }
-
     fn drop_scratch(&mut self) -> Result<(), Error> {
-        if self.pager.is_some() {
-            self.clear_graphs()?;
-            if let Some(pager) = &mut self.pager {
-                pager.unlend(self.ctx, None)?;
-            }
-        }
-        self.base.held.drop_scratch(&mut self.retired);
-        self.dirty = true;
-        self.retire(None, false)
+        self.free_scratch()
     }
-
     fn trim_caches(&mut self) -> Result<(), Error> {
         self.trim_caches_with(None)
     }

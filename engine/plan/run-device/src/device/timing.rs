@@ -518,6 +518,19 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         Ok(())
     }
 
+    /// Frees scratch where it can. The next replan binds afresh.
+    pub(crate) fn free_scratch(&mut self) -> Result<(), Error> {
+        if self.pager.is_some() {
+            self.clear_graphs()?;
+            if let Some(pager) = &mut self.pager {
+                pager.unlend(self.ctx, None)?;
+            }
+        }
+        self.base.held.drop_scratch(&mut self.retired);
+        self.dirty = true;
+        self.retire(None, false)
+    }
+
     /// Pauses `sum`, evicts stale graphs, syncs, then drops retired state.
     pub(super) fn retire(
         &mut self,

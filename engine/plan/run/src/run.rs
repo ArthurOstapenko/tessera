@@ -588,19 +588,16 @@ pub trait Run {
     fn stash_spans(&mut self, _spans: &[(u32, usize, usize)]) -> Result<Option<u64>, Error> {
         Ok(None)
     }
-
     /// Restores spans stashed under `token` into active plan buffers.
     fn restore_spans(&mut self, _token: u64, _spans: &[(u32, usize, usize)]) -> Result<(), Error> {
         Err(Error::Sizing)
     }
     /// Invalidates any suspended slice frame held by this runner.
     fn clear_stash(&mut self) {}
-
     /// Frees scratch where it can. The next replan binds afresh.
     fn drop_scratch(&mut self) -> Result<(), Error> {
         Ok(())
     }
-
     /// Drops cached plans and graphs, trimming host heap.
     fn trim_caches(&mut self) -> Result<(), Error> {
         Ok(())
