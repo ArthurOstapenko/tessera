@@ -372,9 +372,6 @@ impl Recipe {
         for (key, value) in &self.serve {
             let flag = format!("--{}", key.replace('_', "-"));
             match value {
-                toml::Value::Boolean(on) if key == "magic_prompt" => {
-                    flags.push((flag, Some(on.to_string())));
-                }
                 toml::Value::Boolean(false) => {}
                 toml::Value::Boolean(true) => flags.push((flag, None)),
                 toml::Value::String(s) => flags.push((flag, Some(s.clone()))),
