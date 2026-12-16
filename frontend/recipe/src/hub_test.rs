@@ -74,7 +74,7 @@ fn diffusers_folders() {
 fn adapter_cache_coverage() {
     let dir = tessera_testkit::scratch(&format!("{}-magic-cache", std::process::id()));
     let complete = |local| crate::hub::complete_snapshot(&dir, ".complete", ".light", local);
-    let folder = dir.join("magic_prompt_lora");
+    let folder = dir.join("lora");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(dir.join(".light"), []).unwrap();
     assert!(complete(false) && !complete(true));
@@ -82,7 +82,6 @@ fn adapter_cache_coverage() {
     std::fs::write(folder.join("adapter_config.json"), []).unwrap();
     assert!(!complete(true));
     std::fs::write(folder.join("adapter_model.safetensors"), []).unwrap();
-    std::fs::write(folder.join("lm_head.safetensors"), []).unwrap();
     assert!(complete(true));
 }
 

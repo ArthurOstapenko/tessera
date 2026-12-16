@@ -615,11 +615,15 @@ pub(crate) fn complete_snapshot(dir: &Path, marker: &str, light: &str, adapters:
     if !adapters {
         return dir.join(marker).is_file() || dir.join(light).is_file();
     }
-    let folder = dir.join("magic_prompt_lora");
-    dir.join(marker).is_file()
-        && (!folder.join("adapter_config.json").is_file()
-            || (folder.join("adapter_model.safetensors").is_file()
-                && folder.join("lm_head.safetensors").is_file()))
+    // Each PEFT folder holds its adapter weights.
+    let held = |folder: PathBuf| {
+        !folder.join("adapter_config.json").is_file()
+            || folder.join("adapter_model.safetensors").is_file()
+    };
+    let Ok(mut entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    dir.join(marker).is_file() && entries.all(|e| e.is_ok_and(|e| held(e.path())))
 }
 
 /// The repository and commit of a `snapshot` directory under `cache`.
