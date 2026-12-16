@@ -5,7 +5,6 @@ mod alpha;
 mod delta;
 #[cfg(test)]
 mod delta_test;
-mod ideogram46;
 mod keys;
 pub mod merge;
 mod names;

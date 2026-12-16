@@ -1,6 +1,5 @@
 //! Checkpoint `Offer` wrapper that merges float overlays on read.
 
-use crate::ideogram46::ideogram46_targets;
 use crate::merge::{SliceOp, merge_floats, merge_packed};
 use crate::spec::glob_match;
 use crate::{
@@ -35,10 +34,6 @@ fn resolve_target(stem: &str, base_shapes: &HashMap<String, Vec<usize>>) -> Vec<
         && base_shapes.contains_key(bare)
     {
         return vec![(bare.to_string(), SliceOp::Full)];
-    }
-    let ideogram = ideogram46_targets(stem, base_shapes);
-    if !ideogram.is_empty() {
-        return ideogram;
     }
     crate::mapped_targets(stem)
 }

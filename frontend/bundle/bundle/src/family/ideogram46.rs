@@ -21,6 +21,7 @@ use tessera_engine::ideogram46::{
 use tessera_engine::mxfp8_rs::{Mxfp8Rs, Mxfp8TileRs, assemble, assemble_tiled};
 use tessera_engine::storage::Form;
 use tessera_engine::{Filed, Graph, PathSeg, Pins};
+use tessera_overlay::merge::SliceOp;
 use tessera_overlay::{Modules, OverlayOffer, OverlaySpec};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -33,6 +34,26 @@ tessera_bundle_core::arch!(
 );
 
 const TAP_TARGETS: [&str; 2] = ["llm_cond_norm.weight", "llm_cond_proj.weight"];
+
+tessera_overlay::key_mapper!(attention_targets);
+
+/// Attention weights in the other layout: split or fused.
+fn attention_targets(stem: &str) -> Option<Vec<(String, SliceOp)>> {
+    let (layer, tail) = stem.strip_prefix("layers.")?.split_once(".attention.")?;
+    let at = |name: &str| format!("layers.{layer}.attention.{name}.weight");
+    let part = |k| vec![(at("qkv"), SliceOp::IntoThird(k))];
+    Some(match tail {
+        "qkv" => (0..3)
+            .map(|k| (at(["to_q", "to_k", "to_v"][k]), SliceOp::Third(k)))
+            .collect(),
+        "to_q" => part(0),
+        "to_k" => part(1),
+        "to_v" => part(2),
+        "o" => vec![(at("to_out.0"), SliceOp::Full)],
+        "to_out.0" => vec![(at("o"), SliceOp::Full)],
+        _ => return None,
+    })
+}
 
 /// Shared offer handle for conditioning and step weight streams.
 struct ArcOffer(Arc<dyn Offer>);
