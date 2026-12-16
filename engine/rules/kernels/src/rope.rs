@@ -71,10 +71,9 @@ fn rope<const ADJACENT: bool>(
     x[at + b as u64] = x0 * sn + x1 * c;
 }
 
-/// Cody-Waite phase mod 2pi for positions under 2^24.
+/// Cody-Waite phase of `pos * turn` mod 2pi, `pos` under 2^24.
 #[kernel]
-fn rope_phase(pos: u32, pair: u32, width: u32, theta: f32) -> f32 {
-    let turn = 1.0f32 / pow(theta, (2 * pair) as f32 / width as f32);
+fn rope_phase(pos: u32, turn: f32) -> f32 {
     let pf = pos as f32;
     let ph = f32::from_bits(pf.to_bits() & 0xffff_f000);
     let th = f32::from_bits(turn.to_bits() & 0xffff_f000);
@@ -86,11 +85,16 @@ fn rope_phase(pos: u32, pair: u32, width: u32, theta: f32) -> f32 {
     (r + kh * 1.781_433_8e-5_f32) + (k - kh) * 1.781_433_8e-5_f32 + k * 3.482_206_5e-9_f32
 }
 
-/// The f32 product of position and frequency, without reduction.
+/// `pair`'s angle at `pos`: mod 2pi, else the f32 product.
 #[kernel]
-fn rope_product(pos: u32, pair: u32, width: u32, theta: f32) -> f32 {
+fn rope_angle(pos: u32, pair: u32, width: u32, theta: f32, reduce: bool) -> f32 {
     let turn = 1.0f32 / pow(theta, (2 * pair) as f32 / width as f32);
-    pos as f32 * turn
+    let product = pos as f32 * turn;
+    if reduce {
+        rope_phase(pos, turn)
+    } else {
+        product
+    }
 }
 
 /// `x`, or `x` rounded to BF16 with ties to even.
@@ -119,11 +123,7 @@ fn angles(
     if at >= count {
         return;
     }
-    let phase = if reduce {
-        rope_phase(positions[at as u64], pair, width, theta)
-    } else {
-        rope_product(positions[at as u64], pair, width, theta)
-    };
+    let phase = rope_angle(positions[at as u64], pair, width, theta, reduce);
     let angle = if pair < turned { phase } else { 0.0 };
     out[(at * width + 2 * pair) as u64] = rope_bf16(cos(angle), bf16);
     out[(at * width + 2 * pair + 1) as u64] = rope_bf16(sin(angle), bf16);
@@ -194,11 +194,7 @@ fn mrope_angles<const INTERLEAVED: bool>(
         }
     }
     let pos = coords[(at * axes + axis) as u64];
-    let angle = if reduce {
-        rope_phase(pos, section_pair, denom, theta)
-    } else {
-        rope_product(pos, section_pair, denom, theta)
-    };
+    let angle = rope_angle(pos, section_pair, denom, theta, reduce);
     out[(at * width + 2 * pair) as u64] = rope_bf16(cos(angle), bf16);
     out[(at * width + 2 * pair + 1) as u64] = rope_bf16(sin(angle), bf16);
 }

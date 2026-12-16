@@ -166,20 +166,21 @@ fn vec16_accepts(k: &Vec16L2Clip, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
+/// Drops params that unscaled or unlogged kernels never read.
+fn drop_unread(body: &mut tessera_codegen::ir::Body, scaled: bool, log_scaled: bool) {
+    let mut unread = Vec::new();
+    if !scaled {
+        unread.extend(["w", "period"]);
+    }
+    if !log_scaled {
+        unread.extend(["positions", "per", "floor", "alpha"]);
+    }
+    body.params.retain(|p| !unread.contains(&p.name()));
+}
+
 fn vec16_body(k: &Vec16L2Clip) -> tessera_codegen::ir::Body {
     let mut body = l2_clip_vec16_ir(k.w_form, k.scaled, k.log_scaled);
-    if !k.scaled {
-        body.params
-            .retain(|p| p.name() != "w" && p.name() != "period");
-    }
-    if !k.log_scaled {
-        body.params.retain(|p| {
-            p.name() != "positions"
-                && p.name() != "per"
-                && p.name() != "floor"
-                && p.name() != "alpha"
-        });
-    }
+    drop_unread(&mut body, k.scaled, k.log_scaled);
     body
 }
 
@@ -384,18 +385,7 @@ fn lane_body(k: &LaneL2Clip) -> tessera_codegen::ir::Body {
         true => l2_clip_lanes_ir::<WIDE, true>(lanes, k.w_form, k.scaled, k.log_scaled, AHEAD),
         false => l2_clip_lanes_ir::<WIDE, false>(lanes, k.w_form, k.scaled, k.log_scaled, AHEAD),
     };
-    if !k.scaled {
-        body.params
-            .retain(|p| p.name() != "w" && p.name() != "period");
-    }
-    if !k.log_scaled {
-        body.params.retain(|p| {
-            p.name() != "positions"
-                && p.name() != "per"
-                && p.name() != "floor"
-                && p.name() != "alpha"
-        });
-    }
+    drop_unread(&mut body, k.scaled, k.log_scaled);
     body
 }
 
