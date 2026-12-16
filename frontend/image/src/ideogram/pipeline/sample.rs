@@ -278,6 +278,12 @@ impl Ideogram46 {
             Progress::default().note(&note);
         }
         let n = job.n;
+        // Guidance scales the velocity, so overflows name it.
+        let guidance = plan.guidance;
+        let guided = |e: Error| match e.is::<NonFinite>() {
+            true => Error::from(format!("{e} at `guidance` {guidance}")),
+            false => e,
+        };
         let mut painted = Vec::new();
         if latent_output.is_none() {
             painted.try_reserve_exact(n * job.pieces.len())?;
@@ -298,7 +304,7 @@ impl Ideogram46 {
             if let Some(out) = latent_output.as_deref_mut() {
                 let start = out.len();
                 for sample in 0..n {
-                    let z = self.denoise(&d, sample, input, ticket)?;
+                    let z = self.denoise(&d, sample, input, ticket).map_err(guided)?;
                     out.extend_from_slice(z.floats()?);
                 }
                 if self.offload {
@@ -344,7 +350,7 @@ impl Ideogram46 {
             };
             let early = job.show.as_deref().filter(|s| s.early);
             let made = AtomicUsize::new(0);
-            painted.extend(self.paint(&d, (input, n), ticket, |rgb| {
+            let drawn = self.paint(&d, (input, n), ticket, |rgb| {
                 let image = job.finish.finish(k, piece, rgb)?;
                 let index = made.fetch_add(1, Ordering::Relaxed);
                 let painted = picture(index, image);
@@ -356,7 +362,8 @@ impl Ideogram46 {
                     });
                 }
                 Ok(painted)
-            })?);
+            });
+            painted.extend(drawn.map_err(guided)?);
         }
         if let Some(ticket) = ticket {
             ticket.ran(start.elapsed() + outside, magic_time);

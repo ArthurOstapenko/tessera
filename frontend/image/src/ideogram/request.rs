@@ -114,9 +114,6 @@ impl<'a> Request<'a> {
     }
 }
 
-/// Public API caps span `5..=35`. LoRA guides use 3.
-pub(crate) const MOST_GUIDANCE: f32 = 20.0;
-
 /// Server settings for request checks, fixed when the pipeline opens.
 #[derive(Clone)]
 pub(crate) struct Rules {
@@ -459,11 +456,9 @@ fn sampler(req: &Request, o: &IdeogramOptions, size: (usize, usize)) -> Result<P
         sched.times = Some(times.into());
     }
     let guidance = req.guidance.unwrap_or(o.guidance);
-    if !(0.0..=MOST_GUIDANCE).contains(&guidance) {
-        return Err(invalid(
-            format!("`guidance` must be 0 to {MOST_GUIDANCE}, got {guidance}"),
-            "guidance",
-        ));
+    if !guidance.is_finite() {
+        let why = format!("`guidance` must be finite, got {guidance}");
+        return Err(invalid(why, "guidance"));
     }
     Ok(Plan {
         size,

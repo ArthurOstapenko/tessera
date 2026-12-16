@@ -688,8 +688,8 @@ impl Defaults {
                     _ => return Err(bad("expected a positive step count")),
                 },
                 Some(("guidance", g)) => match g.parse::<f32>() {
-                    Ok(g) if g.is_finite() && g >= 0. => out.guidance = Some(g),
-                    _ => return Err(bad("expected a finite guidance of 0 or more")),
+                    Ok(g) if g.is_finite() => out.guidance = Some(g),
+                    _ => return Err(bad("expected a finite guidance")),
                 },
                 Some(("snapback", "on")) => out.snapback = Some(true),
                 Some(("snapback", "off")) => out.snapback = Some(false),

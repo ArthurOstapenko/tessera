@@ -7,7 +7,7 @@ use crate::ideogram::magic::{Ask, Fault, MagicEngine, Rewrite, lowest_terms_aspe
 use crate::ideogram::overlap::pipelined;
 use crate::ideogram::queue::{Queue, Ticket, Work};
 use crate::ideogram::request::Request;
-use crate::ideogram::request::{MOST_GUIDANCE, Plan, Rules, caption_ids, check, drawable};
+use crate::ideogram::request::{Plan, Rules, caption_ids, check, drawable};
 use crate::ideogram::safety::HiveKeys;
 use crate::ideogram::schedule::{
     AE_SCALE_FACTOR, LogitNormalSchedule, MAX_REF_TOKENS, MAX_TEXT_TOKENS, PIXELS_PER_OUTPUT_TOKEN,
@@ -158,16 +158,8 @@ impl Default for IdeogramOptions {
 impl IdeogramOptions {
     /// Refuses settings that no host or request can use.
     pub(crate) fn check(&self) -> Result<(), Error> {
-        if !(0.0..=MOST_GUIDANCE).contains(&self.guidance) {
-            let got = self.guidance;
-            return Err(format!("--guidance must be 0 to {MOST_GUIDANCE}, got {got}").into());
-        }
-        let preset = self.adapters.defaults.as_ref().and_then(|d| d.guidance);
-        if let Some(got) = preset.filter(|g| *g > MOST_GUIDANCE) {
-            return Err(format!(
-                "--image-lora-defaults guidance must be 0 to {MOST_GUIDANCE}, got {got}"
-            )
-            .into());
+        if !self.guidance.is_finite() {
+            return Err(format!("--guidance must be finite, got {}", self.guidance).into());
         }
         if self.magic_cross_batch && self.magic_slots < 2 {
             return Err("--magic-prompt-cross-batch needs at least two local slots".into());
@@ -711,11 +703,23 @@ impl Ideogram46 {
     }
 }
 
-pub(super) fn finite(x: &[f32], stage: &str) -> Result<(), Error> {
-    if x.iter().any(|v| !v.is_finite()) {
-        return Err(format!("non-finite output from {stage}").into());
+/// Values past f32 at one stage.
+#[derive(Debug)]
+pub(super) struct NonFinite(&'static str);
+
+impl std::fmt::Display for NonFinite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "non-finite output from {}", self.0)
     }
-    Ok(())
+}
+
+impl std::error::Error for NonFinite {}
+
+pub(super) fn finite(x: &[f32], stage: &'static str) -> Result<(), Error> {
+    match x.iter().all(|v| v.is_finite()) {
+        true => Ok(()),
+        false => Err(NonFinite(stage).into()),
+    }
 }
 
 /// State that every sample of one prompt shares while denoising.

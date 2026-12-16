@@ -84,7 +84,9 @@ fn refuses_before_queueing() {
             r.prompt = "word ".repeat(2100)
         }),
         ("magic prompt is off", |r| r.extras = magic(true)),
-        ("`guidance` must be 0 to 20", |r| r.guidance = Some(1e30)),
+        ("`guidance` must be finite", |r| {
+            r.guidance = Some(f32::INFINITY)
+        }),
         ("other than 1", |r| r.negative_prompt = Some("fog".into())),
         ("20000x20000, above", |r| {
             r.references = vec![png_claiming(20_000, 20_000)]
@@ -248,16 +250,16 @@ fn sampler_boundaries() {
         req.extras = times(bad);
         assert!(check(&req, &rules()).is_err());
     }
-    (req.extras, req.guidance) = (times(vec![0., 0.3, 1.]), Some(20.));
+    (req.extras, req.guidance) = (times(vec![0., 0.3, 1.]), Some(1e6));
     let p = check(&req, &rules()).unwrap();
-    assert_eq!((p.steps, p.sched.at(1, p.steps), p.guidance), (2, 0.3, 20.));
+    assert_eq!((p.steps, p.sched.at(1, p.steps), p.guidance), (2, 0.3, 1e6));
 }
 
 /// Bad flags stop every Magic Prompt mode, Auto too.
 #[test]
 fn options_checked() {
     let cases: [(&str, Setting); 6] = [
-        ("--guidance must be 0 to 20", |o| o.guidance = 1e30),
+        ("--guidance must be finite", |o| o.guidance = f32::NAN),
         ("prompt-dtype `int4`", |o| o.magic_dtype = "int4".into()),
         ("head-dtype `x`", |o| o.magic_head_dtype = "x".into()),
         ("--magic-prompt-slots", |o| o.magic_slots = 0),
@@ -292,7 +294,7 @@ fn lora_defaults() {
     };
     assert_eq!(Defaults::parse("recommended, steps=40"), Ok(Some(tuned)));
     assert_eq!(Defaults::parse("off"), Ok(None));
-    for bad in ["", "steps=0", "guidance=-1", "snapback=yes"] {
+    for bad in ["", "steps=0", "guidance=inf", "snapback=yes"] {
         assert!(Defaults::parse(bad).is_err(), "{bad}");
     }
     let off = serde_json::from_value(serde_json::json!({"name": "a", "scale": 0.0})).unwrap();
