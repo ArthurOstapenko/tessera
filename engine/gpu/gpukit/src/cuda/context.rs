@@ -225,14 +225,15 @@ thread_local! {
 
 impl Driver {
     /// Asks for the widest shared carveout on `kernel`.
-    fn widen_carveout(&self, kernel: Handle) {
-        let _ = unsafe {
+    fn widen_carveout(&self, kernel: Handle) -> Result<(), Error> {
+        let code = unsafe {
             (self.cu_func_set_attribute)(
                 kernel,
                 CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
                 100,
             )
         };
+        self.check(code, "cuFuncSetAttribute")
     }
 
     pub(super) fn streams_not_capturing(&self, lanes: &[usize]) -> bool {
@@ -728,17 +729,21 @@ impl Api for Driver {
         self.check(code, "cuLaunchKernel")
     }
 
-    fn on_function(&self, kernel: Handle, wide: Option<u32>) {
+    fn on_function(&self, kernel: Handle, wide: Option<u32>) -> Result<(), Error> {
         let Some(wide) = wide else {
-            return;
+            return Ok(());
         };
         let mut shared: c_int = 0;
-        let ok = unsafe {
+        let code = unsafe {
             (self.cu_func_get_attribute)(&mut shared, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, kernel)
         };
-        if ok == driver::CUDA_SUCCESS && u32::try_from(shared).is_ok_and(|s| s > wide) {
-            self.widen_carveout(kernel);
+        self.check(code, "cuFuncGetAttribute")?;
+        let shared = u32::try_from(shared)
+            .map_err(|_| Error::Cuda(format!("static shared bytes {shared} out of range")))?;
+        if shared > wide {
+            self.widen_carveout(kernel)?;
         }
+        Ok(())
     }
 
     fn allow_shared(&self, kernel: Handle, shared: u32, wide: bool) -> Result<(), Error> {
@@ -753,7 +758,7 @@ impl Api for Driver {
         };
         self.check(code, "cuFuncSetAttribute")?;
         if wide {
-            self.widen_carveout(kernel);
+            self.widen_carveout(kernel)?;
         }
         Ok(())
     }
