@@ -1,5 +1,5 @@
 //! Image requests and results.
-use super::{Error, Image, InvalidRequest, Sizes, fresh};
+use super::{Error, Image, Refused, Sizes, fresh};
 use serde_json::Value;
 
 /// How an edit mask affects the final picture.
@@ -209,7 +209,11 @@ pub trait GenerateImage: Send + Sync {
 
     /// Lists, warms or evicts registered image adapters.
     fn adapters(&self, _: tessera_overlay::adapters::Command) -> Result<serde_json::Value, Error> {
-        Err(InvalidRequest("this model does not support adapter selection".into()).into())
+        Err(Refused(
+            "this model does not support adapter selection".into(),
+            "loras",
+        )
+        .into())
     }
 
     fn sizes(&self) -> Sizes;
@@ -235,7 +239,7 @@ pub trait GenerateImage: Send + Sync {
 
     /// Rewrites prompts without sampling pictures.
     fn expand(&self, _: &ImageRequest) -> Result<Vec<Revision>, Error> {
-        Err(InvalidRequest("this model cannot expand prompts".into()).into())
+        Err(Refused("this model cannot expand prompts".into(), "expand_only").into())
     }
 
     /// [`Self::generate_request`], with the caption Magic Prompt wrote for each picture.
@@ -250,31 +254,33 @@ pub trait GenerateImage: Send + Sync {
 
     /// Checks and queues `req` to run as a stream.
     fn start(&self, _: &ImageRequest) -> Result<Box<dyn Started>, Error> {
-        Err(InvalidRequest("this model cannot stream pictures".into()).into())
+        Err(Refused("this model cannot stream pictures".into(), "stream").into())
     }
 
     /// Generates or edits images from a full `ImageRequest`.
     fn generate_request(&self, req: &ImageRequest) -> Result<Vec<Image>, Error> {
+        let refuse = |why: &str, field| Err(Refused(why.into(), field).into());
         if !req.loras.is_empty() || req.lora_mode != Default::default() {
-            return Err(InvalidRequest("this model does not support adapters".into()).into());
+            return refuse("this model does not support adapters", "loras");
         }
         if req.negative_prompt.is_some() {
-            return Err(
-                InvalidRequest("this model does not support negative prompts".into()).into(),
+            return refuse(
+                "this model does not support negative prompts",
+                "negative_prompt",
             );
         }
         if !req.references.is_empty() || req.mask.is_some() || req.change_reference.is_some() {
-            return Err(InvalidRequest(
-                "this image model does not support reference image edits".into(),
-            )
-            .into());
+            return refuse(
+                "this image model does not support reference image edits",
+                "image",
+            );
         }
         if !req.batch.is_empty() {
-            return Err(InvalidRequest("this image model takes one prompt".into()).into());
+            return refuse("this image model takes one prompt", "prompt");
         }
         let s = self.sizes();
         let (w, h) = req.size.unwrap_or((s.default, s.default));
-        let size = s.check(w, h).map_err(InvalidRequest)?;
+        let size = s.check(w, h).map_err(|why| Refused(why, "size"))?;
         self.generate(&req.prompt, req.n, req.seed, size)
     }
 }

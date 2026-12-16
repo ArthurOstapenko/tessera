@@ -8,18 +8,6 @@ use tessera_tasks::Error;
 use tessera_tasks::api::{Image, Painted, Sizes};
 use tessera_tasks::png::Format;
 
-/// A 400 that names the request field to change.
-#[derive(Debug)]
-pub(crate) struct Wrong(pub &'static str, pub String);
-
-impl std::fmt::Display for Wrong {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.1)
-    }
-}
-
-impl std::error::Error for Wrong {}
-
 /// `size`, else the size of `aspect_ratio` at the default pixels.
 pub(crate) fn sized(
     (size, ratio): (Option<&str>, Option<&str>),

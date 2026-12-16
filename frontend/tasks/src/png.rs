@@ -1,7 +1,7 @@
 //! Picture files: fast-deflate PNG, JPEG and WebP.
 
 use crate::Error;
-use crate::api::{Image, InvalidRequest};
+use crate::api::{Image, Refused};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::webp::WebPEncoder;
 use image::{ExtendedColorType, ImageEncoder};
@@ -136,7 +136,7 @@ pub fn encode_as(image: &Image, format: Format) -> Result<Vec<u8>, Error> {
     match format {
         Format::Jpeg(_) if alpha => {
             let why = "a JPEG cannot hold translucent pixels: ask for png or webp";
-            return Err(InvalidRequest(why.into()).into());
+            return Err(Refused(why.into(), "output_format").into());
         }
         Format::Jpeg(_) => {
             JpegEncoder::new_with_quality(&mut out, quality).write_image(&data, w, h, color)?

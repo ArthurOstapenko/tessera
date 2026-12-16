@@ -17,7 +17,7 @@ use tessera_engine::codec::image_size;
 use tessera_engine::ideogram46::{Config, IN_CHANNELS, REF_CHANNELS};
 use tessera_engine::vae::TAPS;
 use tessera_tasks::Error;
-use tessera_tasks::api::{ImageRequest, InvalidRequest};
+use tessera_tasks::api::{ImageRequest, Refused};
 use tessera_tokenize::hf::Hf;
 
 /// Public API caps span `5..=35`. LoRA guides use 3.
@@ -207,8 +207,8 @@ pub(crate) fn prompts(req: &ImageRequest) -> Vec<(&str, &[Vec<u8>])> {
     std::iter::once(first).chain(rest).collect()
 }
 
-fn invalid(message: String) -> Error {
-    InvalidRequest(message).into()
+fn invalid(message: String, field: &'static str) -> Error {
+    Refused(message, field).into()
 }
 
 /// The DiT text ids of one caption, as `_tokenize` builds.
@@ -246,7 +246,7 @@ fn within(ids: Vec<u32>, at: &str, magic: bool) -> Result<Vec<u32>, Error> {
         ids.len()
     );
     match magic {
-        false => Err(invalid(format!("{at} has {over}"))),
+        false => Err(invalid(format!("{at} has {over}"), "prompt")),
         true => Err(format!("Magic Prompt wrote {at} with {over}").into()),
     }
 }
@@ -272,7 +272,10 @@ fn check_prompt(
     (refs, magic, verify): (bool, bool, bool),
 ) -> Result<usize, Error> {
     if let Some(token) = (rules.specials.iter()).find(|t| prompt.contains(t.as_str())) {
-        return Err(invalid(format!("{at} holds the control token `{token}`")));
+        return Err(invalid(
+            format!("{at} holds the control token `{token}`"),
+            "prompt",
+        ));
     }
     if magic {
         return Ok(MAX_TEXT_TOKENS);
@@ -285,10 +288,10 @@ fn check_prompt(
     };
     match issues.is_empty() {
         true => Ok(text),
-        false => Err(invalid(format!(
-            "caption verifier flagged {at}:\n{}",
-            issues.join("\n")
-        ))),
+        false => Err(invalid(
+            format!("caption verifier flagged {at}:\n{}", issues.join("\n")),
+            "prompt",
+        )),
     }
 }
 
@@ -319,25 +322,32 @@ fn sampler(req: &ImageRequest, o: &IdeogramOptions, size: (usize, usize)) -> Res
         .steps
         .unwrap_or_else(|| custom.map_or(o.steps, |v| v.len().saturating_sub(1)));
     if steps == 0 {
-        return Err(invalid("`steps` must be at least one".into()));
+        return Err(invalid("`steps` must be at least one".into(), "steps"));
     }
     let mu = req.mu.unwrap_or(o.mu);
     let std = req.std.unwrap_or(o.std);
     let alpha = req.alpha.unwrap_or(o.alpha);
     if !mu.is_finite() || !alpha.is_finite() || !std.is_finite() || std <= 0.0 {
-        return Err(invalid(format!(
-            "schedule needs finite mu and alpha and std > 0, got mu={mu} std={std} alpha={alpha}"
-        )));
+        return Err(invalid(
+            format!(
+                "schedule needs finite mu and alpha and std > 0, got mu={mu} std={std} alpha={alpha}"
+            ),
+            "mu",
+        ));
     }
     let mut sched = LogitNormalSchedule::for_resolution(size.1, size.0, mu, std, alpha);
     if !sched.mean.is_finite() {
         return Err(invalid(
             "non-finite resolution-adjusted schedule mean".into(),
+            "mu",
         ));
     }
     if let Some(times) = custom {
         if req.mu.is_some() || req.std.is_some() || req.alpha.is_some() {
-            return Err(invalid("times conflicts with mu, std and alpha".into()));
+            return Err(invalid(
+                "times conflicts with mu, std and alpha".into(),
+                "times",
+            ));
         }
         if steps.checked_add(1) != Some(times.len())
             || times.iter().any(|t| !(0.0..=1.0).contains(t))
@@ -346,15 +356,17 @@ fn sampler(req: &ImageRequest, o: &IdeogramOptions, size: (usize, usize)) -> Res
         {
             return Err(invalid(
                 "times needs steps + 1 rising boundaries in [0,1]".into(),
+                "times",
             ));
         }
         sched.times = Some(times.into());
     }
     let guidance = req.guidance.unwrap_or(o.guidance);
     if !(0.0..=MOST_GUIDANCE).contains(&guidance) {
-        return Err(invalid(format!(
-            "`guidance` must be 0 to {MOST_GUIDANCE}, got {guidance}"
-        )));
+        return Err(invalid(
+            format!("`guidance` must be 0 to {MOST_GUIDANCE}, got {guidance}"),
+            "guidance",
+        ));
     }
     Ok(Plan {
         size,
@@ -415,11 +427,15 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
     let opts = settings(req, rules, only);
     let o = &*opts;
     if only && (!req.loras.is_empty() || req.lora_mode != Default::default()) {
-        return Err(invalid("expand_only does not run DiT adapters".into()));
+        return Err(invalid(
+            "expand_only does not run DiT adapters".into(),
+            "loras",
+        ));
     }
     if only && (req.mask.is_some() || req.change_reference.is_some()) {
         return Err(invalid(
             "expand_only does not use a mask or change_reference".into(),
+            "mask",
         ));
     }
     let all = prompts(req);
@@ -432,11 +448,13 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
     if unguided && (images || req.magic_prompt == Some(true)) {
         return Err(invalid(
             "`guidance` 0 samples without the prompt: it takes no image, mask, change_reference or Magic Prompt".into(),
+            "guidance",
         ));
     }
     if guidance == 1.0 && !only && req.negative_prompt.is_some() {
         return Err(invalid(
             "`negative_prompt` needs `guidance` other than 1".into(),
+            "negative_prompt",
         ));
     }
     let magic = match (only, unguided) {
@@ -455,14 +473,14 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
             )
             .into());
         }
-        (Some(true), Err(why)) => return Err(invalid(why.into())),
+        (Some(true), Err(why)) => return Err(invalid(why.into(), "magic_prompt")),
     };
     let verify = req.verify_caption.unwrap_or(o.verify_caption);
     let mut firsts = Vec::with_capacity(all.len());
     let mut memory = Memory::default();
     let mut ref_sizes = Vec::with_capacity(all.len());
     for (k, &(_, refs)) in all.iter().enumerate() {
-        let at = |what: String| invalid(in_prompt(k, all.len(), &what));
+        let at = |what: String| invalid(in_prompt(k, all.len(), &what), "image");
         let mut sizes = Vec::with_capacity(refs.len());
         for (i, bytes) in refs.iter().enumerate() {
             let size = image_size(bytes).map_err(|e| at(format!("reference image {i}: {e}")))?;
@@ -479,7 +497,7 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
         ("change_reference", &req.change_reference),
     ] {
         if let Some(bytes) = bytes {
-            let (x, y) = image_size(bytes).map_err(|e| invalid(format!("{name}: {e}")))?;
+            let (x, y) = image_size(bytes).map_err(|e| invalid(format!("{name}: {e}"), name))?;
             memory.decode = memory.decode.max(decode_bytes((x, y)));
             if name == "mask" {
                 mask_size = Some((x, y));
@@ -490,13 +508,16 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
     let default = o.largest.min(1024);
     let most = rules.max_img * PIXELS_PER_OUTPUT_TOKEN * PIXELS_PER_OUTPUT_TOKEN;
     let ((w, h), exact_out) = resolve_sizes(req.size, &firsts, (default, default), most)
-        .map_err(|e| invalid(e.to_string()))?;
+        .map_err(|e| invalid(e.to_string(), "size"))?;
     let rows = (w / PIXELS_PER_OUTPUT_TOKEN) * (h / PIXELS_PER_OUTPUT_TOKEN);
     if rows > rules.max_img {
-        return Err(invalid(format!(
-            "{w}x{h} needs {rows} image tokens, above the {} this server plans for (raise --image-size)",
-            rules.max_img
-        )));
+        return Err(invalid(
+            format!(
+                "{w}x{h} needs {rows} image tokens, above the {} this server plans for (raise --image-size)",
+                rules.max_img
+            ),
+            "size",
+        ));
     }
     let mut skips = vec![None; all.len()];
     if use_magic && let Some(local) = &rules.local {
@@ -506,7 +527,7 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
             match local.check(prompt, &ar, sizes) {
                 Ok(_) => {}
                 Err(e) if auto => skips[k] = Some(e.to_string()),
-                Err(e) => return Err(invalid(e.to_string())),
+                Err(e) => return Err(invalid(e.to_string(), "prompt")),
             }
         }
         use_magic = skips.iter().any(Option::is_none);
@@ -516,47 +537,55 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
     plan.exact_out = exact_out;
     let out = plan.out();
     if render && o.output_pixels != 0 && out.0.saturating_mul(out.1) > o.output_pixels {
-        return Err(invalid(format!(
-            "output {}x{} exceeds --image-output-pixels {}",
-            out.0, out.1, o.output_pixels
-        )));
+        return Err(invalid(
+            format!(
+                "output {}x{} exceeds --image-output-pixels {}",
+                out.0, out.1, o.output_pixels
+            ),
+            "size",
+        ));
     }
     let own = |&(rw, rh): &(usize, usize)| snap_reference_size(rw, rh);
     plan.fitted = req.size.is_none() && firsts[0].as_ref().map(own).is_some_and(|s| s != (w, h));
     if req.exact_grid && plan.fitted {
         return Err(invalid(
             "the full reference grid needs a larger --image-size".into(),
+            "exact_grid",
         ));
     }
     if req.partials > 0 && rules.offload {
         return Err(invalid(
             "partial_images needs the decoder beside the transformer, but this server offloads"
                 .into(),
+            "partial_images",
         ));
     }
     if req.mask_mode != tessera_tasks::api::MaskMode::Auto && req.mask.is_none() {
-        return Err(invalid("mask_mode requires a mask".into()));
+        return Err(invalid("mask_mode requires a mask".into(), "mask_mode"));
     }
     if req.mask_mode == tessera_tasks::api::MaskMode::Strict
         && (mask_size != Some(out) || req.change_reference.is_some())
     {
         return Err(invalid(
             "strict mask must match the output size and excludes change_reference".into(),
+            "mask",
         ));
     }
     if !req.loras.is_empty() {
-        let catalog = rules
-            .catalog
-            .as_ref()
-            .ok_or_else(|| invalid("configure --image-lora-dir to select adapters".into()))?;
+        let catalog = rules.catalog.as_ref().ok_or_else(|| {
+            invalid(
+                "configure --image-lora-dir to select adapters".into(),
+                "loras",
+            )
+        })?;
         let selection = catalog
             .select(&req.loras, req.lora_mode)
-            .map_err(|e| invalid(e.to_string()))?;
+            .map_err(|e| invalid(e.to_string(), "loras"))?;
         if !selection.specs.is_empty() {
             plan.selection = Some(selection);
         }
     } else if req.lora_mode != Default::default() {
-        return Err(invalid("lora_mode requires loras".into()));
+        return Err(invalid("lora_mode requires loras".into(), "lora_mode"));
     }
     plan.use_magic = use_magic;
     plan.require_magic = magic == Some(true);
@@ -630,13 +659,15 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
     visual.sort_unstable_by(|a, b| b.cmp(a));
     memory.magic = visual.into_iter().take(o.magic_slots).sum();
     if marks > 0 && all.len() > 1 {
-        return Err(invalid("mask and change_reference take one prompt".into()));
+        return Err(invalid(
+            "mask and change_reference take one prompt".into(),
+            "mask",
+        ));
     }
     if marks > 0 && !plan.restores[0] {
         return Err(invalid(
             "mask and change_reference need snapback on and the output at the first reference image size"
-                .into(),
-        ));
+                .into(), "mask"));
     }
     if only {
         plan.restores.fill(false);

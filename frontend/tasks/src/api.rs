@@ -528,41 +528,6 @@ pub fn fresh() -> u32 {
     since.map_or(0, |d| d.subsec_nanos())
 }
 
-/// A request the caller must change before it can run.
-#[derive(Debug)]
-pub struct InvalidRequest(pub String);
-
-impl std::fmt::Display for InvalidRequest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for InvalidRequest {}
-
-/// A failed call to another service, with its gateway status.
-#[derive(Debug)]
-pub struct Upstream(pub u16, pub String);
-
-impl std::fmt::Display for Upstream {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.1)
-    }
-}
-
-impl std::error::Error for Upstream {}
-
-/// HTTP status: 400 for [`InvalidRequest`], an [`Upstream`] status, else 500.
-pub fn error_status(e: &Error) -> u16 {
-    if let Some(Upstream(status, _)) = e.downcast_ref::<Upstream>() {
-        return *status;
-    }
-    match e.downcast_ref::<InvalidRequest>() {
-        Some(_) => 400,
-        None => 500,
-    }
-}
-
 mod images;
 pub use images::{
     GenerateImage, ImageRequest, MagicStatus, MaskMode, MaskUse, Painted, Prompts, RenderInfo,

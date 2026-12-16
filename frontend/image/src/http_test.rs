@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use tessera_http::{Body, Request, Response};
 use tessera_tasks::Error;
 use tessera_tasks::api::{
-    GenerateImage, Image, ImageRequest, Painted, ReservedImages, Shown, Sizes, Started, Upstream,
+    GenerateImage, Image, ImageRequest, Painted, ReservedImages, Shown, Sizes, Started,
 };
 
 const SIZES: Sizes = Sizes {
@@ -133,7 +133,8 @@ fn failures_name_codes() {
     let moderated = verdict("prompt", "input", vec![("hate".into(), 3.0)]).unwrap_err();
     let busy = Refused::new(429, "rate_limit_exceeded", "busy");
     let mut got = String::new();
-    for e in [moderated, Upstream(503, "Hive".into()).into(), busy.into()] {
+    let hive = Refused::new(503, "upstream_error", "Hive");
+    for e in [moderated, hive.into(), busy.into()] {
         let (status, body) = json_of(failure(&e));
         got += &format!(
             "{status} {} {} ",

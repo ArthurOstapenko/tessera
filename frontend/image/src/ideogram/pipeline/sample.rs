@@ -15,7 +15,8 @@ fn latent_shape(plan: &Plan, req: &ImageRequest) -> Result<[usize; 3], Error> {
     let channels = IN_CHANNELS as usize;
     let bytes = batch.checked_mul(rows * channels * size_of::<f32>());
     if bytes.is_none_or(|b| b > isize::MAX as usize) {
-        return Err(InvalidRequest("latent batch exceeds the address space".into()).into());
+        let why = "latent batch exceeds the address space";
+        return Err(api::Refused(why.into(), "n").into());
     }
     Ok([batch, rows, channels])
 }
@@ -29,11 +30,12 @@ fn checked_latents(t: &Tensor, shape: [usize; 3]) -> Result<&[f32], Error> {
         || !t.filled()
         || t.floats().is_err()
     {
-        return Err(InvalidRequest(format!("expected F32 latents with shape {shape:?}")).into());
+        let why = format!("expected F32 latents with shape {shape:?}");
+        return Err(api::Refused(why, "latents").into());
     }
     let values = t.floats()?;
     if values.iter().any(|v| !v.is_finite()) {
-        return Err(InvalidRequest("latents must be finite".into()).into());
+        return Err(api::Refused("latents must be finite".into(), "latents").into());
     }
     Ok(values)
 }

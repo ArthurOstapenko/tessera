@@ -4,9 +4,10 @@ use super::pipeline::IdeogramOptions;
 use super::pipeline::MagicMode::Off;
 use super::request::{Rules, caption_ids, check, model_plan};
 use super::safety::HiveKeys;
+use crate::http::failure;
 use std::sync::Arc;
 use tessera_engine::codec::RgbImage;
-use tessera_tasks::api::{ImageRequest, error_status};
+use tessera_tasks::api::ImageRequest;
 use tessera_tokenize::hf::Hf;
 
 /// Words become `a`. Three added tokens stay whole.
@@ -80,7 +81,7 @@ fn refuses_before_queueing() {
         change(&mut req);
         let err = check(&req, &rules()).unwrap_err();
         assert!(err.to_string().contains(want), "{want}: {err}");
-        assert_eq!(error_status(&err), 400, "{want}");
+        assert_eq!(failure(&err).status, 400, "{want}");
     }
     // 12 images and 150 steps pass: the queue weighs steps.
     let mut fine = cat();
@@ -96,7 +97,7 @@ fn refuses_before_queueing() {
         job.err().unwrap()
     };
     let err = prepared(&fine);
-    assert!(error_status(&err) == 400 && err.to_string().starts_with("reference image 0"));
+    assert!(failure(&err).status == 400 && err.to_string().starts_with("reference image 0"));
     fine.size = Some((512, 512));
     (fine.references, fine.batch) = (Vec::new(), vec![("b".into(), photos(1))]);
     let err = prepared(&fine).to_string();
@@ -169,7 +170,7 @@ fn caption_writer_picks_status() {
         let err = caption_ids(&tokenizer, &[("ok", false, false), (&words, true, magic)]);
         let err = err.unwrap_err();
         assert!(err.to_string().contains("prompt[1]"), "{err}");
-        assert_eq!(error_status(&err), status);
+        assert_eq!(failure(&err).status, status);
     }
 }
 

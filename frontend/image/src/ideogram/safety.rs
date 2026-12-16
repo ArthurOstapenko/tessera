@@ -1,5 +1,6 @@
 //! Optional Hive v3 text and visual moderation hooks.
 
+use crate::http::Refused;
 use crate::ideogram::magic::remote::{gateway, timed_out};
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, ImageEncoder};
@@ -10,7 +11,6 @@ use std::time::Duration;
 use tessera_engine::codec::RgbImage;
 use tessera_engine::progress::Progress;
 use tessera_tasks::Error;
-use tessera_tasks::api::Upstream;
 
 const HIVE_TEXT_URL: &str = "https://api.thehive.ai/api/v3/hive/text-moderation";
 const HIVE_VISUAL_URL: &str = "https://api.thehive.ai/api/v3/hive/visual-moderation";
@@ -150,7 +150,9 @@ fn hive_flags(
     classes: &[&str],
     threshold: f64,
 ) -> Result<Vec<(String, f64)>, Error> {
-    let down = |status: u16, why: String| Upstream(status, format!("Hive moderation: {why}"));
+    let down = |status, why: String| {
+        Refused::new(status, "upstream_error", format!("Hive moderation: {why}"))
+    };
     let resp = sent.map_err(|e| match &e {
         ureq::Error::Status(code, _) => down(gateway(*code), e.to_string()),
         ureq::Error::Transport(t) if timed_out(t) => down(504, e.to_string()),

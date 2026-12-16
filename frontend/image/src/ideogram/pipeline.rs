@@ -34,8 +34,8 @@ use tessera_engine::{Compute, Input, Knobs, Model, Recipe, Settings, Site, Tenso
 use tessera_http::{Drain, Peer};
 use tessera_overlay::OverlaySpec;
 use tessera_tasks::api::{
-    GenerateImage, Image, ImageRequest, InvalidRequest, Painted, RenderInfo, ReservedImages,
-    Revision, Shown, Sizes, Started, Tokens,
+    self, GenerateImage, Image, ImageRequest, Painted, RenderInfo, ReservedImages, Revision, Shown,
+    Sizes, Started, Tokens,
 };
 use tessera_tasks::flow::{Hook, Scripted, Step};
 use tessera_tasks::klein::noise;
@@ -599,7 +599,7 @@ impl Ideogram46 {
         }
         let text = messages.join("\n");
         match (strict, client) {
-            (true, true) => Err(InvalidRequest(text).into()),
+            (true, true) => Err(api::Refused(text, "prompt").into()),
             (true, false) => Err(format!("Magic Prompt wrote an invalid caption: {text}").into()),
             (false, _) => {
                 Progress::default().note(&text);
@@ -852,7 +852,8 @@ impl GenerateImage for Ideogram46Worker {
 
     fn expand(&self, req: &ImageRequest) -> Result<Vec<Revision>, Error> {
         if req.magic_prompt == Some(false) || req.n > 1 {
-            return Err(InvalidRequest("expand_only requires Magic Prompt and n=1".into()).into());
+            let why = "expand_only requires Magic Prompt and n=1";
+            return Err(api::Refused(why.into(), "expand_only").into());
         }
         let mut queued = self.prepare(req, true)?;
         let seed = req.seed;

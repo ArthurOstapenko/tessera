@@ -225,7 +225,8 @@ pub(super) fn group(
                 crate::ideogram::wanted(peer)?;
                 let prompt = &piece.prompt;
                 let strict = plan.verify && prompt.trim_start().starts_with('{');
-                drawable(tokenizer, verifier, prompt, strict).map_err(InvalidRequest)?;
+                drawable(tokenizer, verifier, prompt, strict)
+                    .map_err(|e| api::Refused(e, "prompt"))?;
                 caption_ids(tokenizer, &[(prompt, !piece.magic.sizes.is_empty(), false)])?;
                 Ok(Rewrite::Skipped(e.to_string()))
             }

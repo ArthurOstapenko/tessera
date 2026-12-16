@@ -1,6 +1,5 @@
 //! Request images, decoded and screened before the queue.
 
-use crate::fields::Wrong;
 use crate::ideogram::magic::{MagicImages, mode::MagicMode};
 use crate::ideogram::request::{Plan, in_prompt, named, prompts};
 use crate::ideogram::safety::{HiveKeys, screen_image, screen_text};
@@ -9,7 +8,7 @@ use crate::snapback::{GrayMask, SnapbackParams, diff_snapback, small_snapback};
 use std::sync::{Arc, Mutex, PoisonError};
 use tessera_engine::codec::{RgbImage, decode_image, resize_bicubic, resize_lanczos};
 use tessera_tasks::Error;
-use tessera_tasks::api::{Image, ImageRequest, InvalidRequest, MaskMode, MaskUse};
+use tessera_tasks::api::{Image, ImageRequest, MaskMode, MaskUse, Refused};
 use tessera_tasks::png::Format;
 
 type Resize = fn(&[u8], usize, usize, usize, usize) -> Vec<u8>;
@@ -139,7 +138,7 @@ impl Job {
                 } else {
                     decode_image(bytes)
                 }
-                .map_err(|e| InvalidRequest(format!("{what}: {e}")))?;
+                .map_err(|e| Refused(format!("{what}: {e}"), "image"))?;
                 super::wanted(peer.as_ref())?;
                 if req.opaque
                     && let (Some(alpha), Some(mask)) = (&piece.alpha, &finish.mask)
@@ -148,10 +147,8 @@ impl Job {
                         .zip(&mask.luma)
                         .any(|(&a, &m)| a < 255 && m < 255)
                 {
-                    return Err(InvalidRequest(
-                        "opaque background conflicts with protected source transparency".into(),
-                    )
-                    .into());
+                    let why = "opaque background conflicts with protected source transparency";
+                    return Err(Refused(why.into(), "background").into());
                 }
                 if let (Format::Jpeg(_), Some(alpha), Some(mask)) =
                     (req.format, &piece.alpha, &finish.mask)
@@ -162,7 +159,7 @@ impl Job {
                 {
                     let why =
                         "a JPEG cannot keep the source's transparent pixels: ask for png or webp";
-                    return Err(Wrong("output_format", why.into()).into());
+                    return Err(Refused(why.into(), "output_format").into());
                 }
                 if plan.use_magic && piece.skip.is_none() {
                     piece.magic.push(bytes, &im, hosted)?;
@@ -228,14 +225,14 @@ impl Finish {
             .is_some_and(|m| m.alpha && !strict && m.luma.iter().all(|&v| v == 0))
         {
             let why = "the mask marks no pixel to edit: alpha 0 marks the edit area";
-            return Err(InvalidRequest(why.into()).into());
+            return Err(Refused(why.into(), "mask").into());
         }
         let mut change_probe = None;
         let change_ref = match req.change_reference.as_deref().filter(|_| restore) {
             None => None,
             Some(bytes) => {
                 let im = decode_image(bytes)
-                    .map_err(|e| InvalidRequest(format!("change_reference: {e}")))?;
+                    .map_err(|e| Refused(format!("change_reference: {e}"), "change_reference"))?;
                 if plan.fitted {
                     change_probe = Some(fit(&im, plan.size, resize_lanczos));
                     None
@@ -285,9 +282,8 @@ impl Finish {
             (Some(restore), _, _) if self.strict => {
                 let m = mask.ok_or("strict mask missing")?;
                 if (m.width, m.height) != (rgb.width, rgb.height) {
-                    return Err(
-                        InvalidRequest("strict mask must match the output size".into()).into(),
-                    );
+                    let why = "strict mask must match the output size";
+                    return Err(Refused(why.into(), "mask").into());
                 }
                 apply_alpha(&mut rgb, restore, m);
                 rgb

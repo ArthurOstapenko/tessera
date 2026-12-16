@@ -8,7 +8,7 @@ use tessera_engine::codec::RgbImage;
 use tessera_engine::ideogram46::{MAX_ADALN_STEPS, REF_CHANNELS, sinusoidal};
 use tessera_engine::{Bf16, Handoff, Input, Knobs, Model, Resident, Tensor};
 use tessera_tasks::Error;
-use tessera_tasks::api::{Image, InvalidRequest};
+use tessera_tasks::api::{Image, Refused};
 
 pub(super) const COND_BUCKET: usize = 64;
 /// Text encoder rows past this round up to its multiples.
@@ -389,11 +389,12 @@ pub(super) fn decode_gray_mask(
     use image::DynamicImage as Img;
     use tessera_tasks::api::MaskMode;
     let img = tessera_engine::codec::load_image(bytes)
-        .map_err(|e| InvalidRequest(format!("mask image: {e}")))?;
+        .map_err(|e| Refused(format!("mask image: {e}"), "mask"))?;
     let (width, height) = (img.width() as usize, img.height() as usize);
     if mode == MaskMode::Strict {
         if !img.color().has_alpha() {
-            return Err(InvalidRequest("strict mask needs an alpha channel".into()).into());
+            let why = "strict mask needs an alpha channel";
+            return Err(Refused(why.into(), "mask").into());
         }
         let luma = img.into_rgba8().pixels().map(|p| 255 - p[3]).collect();
         return Ok(GrayMask {

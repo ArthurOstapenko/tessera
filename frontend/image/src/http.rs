@@ -1,6 +1,6 @@
 //! HTTP helpers for `/v1/images/generations` (rectangular) and `/v1/images/edits`.
 
-use crate::fields::{Unread, Wrong, file_format, reply, sized, streamed, unread};
+use crate::fields::{Unread, file_format, reply, sized, streamed, unread};
 use crate::ideogram::request::{named, prompts};
 use crate::ideogram::safety::Moderated;
 use crate::ideogram::schedule::MAX_IMAGE_PIXELS;
@@ -10,9 +10,7 @@ use std::time::Duration;
 use tessera_http::{Request, Response, base64, openai_error};
 use tessera_overlay::adapters::{Choice, Command, Policy};
 use tessera_tasks::Error;
-use tessera_tasks::api::{
-    GenerateImage, ImageRequest, Painted, Prompts, Sizes, error_status, seed, seed_text,
-};
+use tessera_tasks::api::{GenerateImage, ImageRequest, Painted, Prompts, Sizes, seed, seed_text};
 use tessera_tasks::audio::multipart_parts;
 use tessera_tasks::png::{self, Format};
 use tessera_tasks::vision::decode_uri;
@@ -98,9 +96,6 @@ pub fn failure(e: &Error) -> Response {
     if e.is::<tessera_tasks::worker::Stopped>() {
         return openai_error(503, message, None, Some("service_unavailable"));
     }
-    if let Some(Wrong(param, _)) = e.downcast_ref::<Wrong>() {
-        return bad(message, param);
-    }
     if let Some(tessera_tasks::api::Refused(_, param)) = e.downcast_ref() {
         return bad(message, param);
     }
@@ -118,9 +113,7 @@ pub fn failure(e: &Error) -> Response {
             "param": null, "code": "moderation_blocked", "moderation_details": details});
         return Response::json(400, &json!({ "error": error }));
     }
-    let status = error_status(e);
-    let code = (502..=504).contains(&status).then_some("upstream_error");
-    openai_error(status, message, None, code)
+    openai_error(500, message, None, None)
 }
 
 pub(crate) fn bad(message: impl Into<String>, param: &str) -> Response {

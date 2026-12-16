@@ -82,7 +82,7 @@ impl Variant {
 }
 
 fn invalid(e: Error) -> Error {
-    InvalidRequest(format!("invalid DiT adapter: {e}")).into()
+    api::Refused(format!("invalid DiT adapter: {e}"), "loras").into()
 }
 
 fn limited(msg: &str, ahead: Duration) -> Error {
@@ -103,7 +103,8 @@ pub(super) fn probe_disk(opts: &IdeogramOptions) -> Result<(), Error> {
 }
 
 fn catalog(rules: &Rules) -> Result<&Catalog, Error> {
-    let missing = || InvalidRequest("configure --image-lora-dir to select adapters".into());
+    let why = "configure --image-lora-dir to select adapters";
+    let missing = || api::Refused(why.into(), "loras");
     Ok(rules.catalog.as_ref().ok_or_else(missing)?)
 }
 
@@ -483,10 +484,8 @@ impl Ideogram46 {
         s.check().map_err(invalid)?;
         let mode = self.mode(s)?;
         if warm && (mode == Policy::Merged || self.offload || self.variants.limit == 0) {
-            return Err(InvalidRequest(
-                "preloading needs a resident dynamic or cached model".into(),
-            )
-            .into());
+            let why = "preloading needs a resident dynamic or cached model";
+            return Err(api::Refused(why.into(), "loras").into());
         }
         let started = Instant::now();
         self.variants.refresh(&s.choices);
@@ -607,7 +606,8 @@ impl Ideogram46 {
             Command::Load { loras, lora_mode } => {
                 let s = catalog.select(&loras, lora_mode).map_err(invalid)?;
                 if s.specs.is_empty() {
-                    return Err(InvalidRequest("load needs a nonzero adapter".into()).into());
+                    let why = "load needs a nonzero adapter";
+                    return Err(api::Refused(why.into(), "loras").into());
                 }
                 let (_, info) = self.adapt(&s, true, |_| Ok(()))?;
                 return Ok(json!({"loaded": info}));

@@ -15,7 +15,6 @@ use tessera_engine::progress::Progress;
 use tessera_http::base64;
 use tessera_http::client::Leave;
 use tessera_tasks::Error;
-use tessera_tasks::api::Upstream;
 
 const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
 const HOSTED_TIMEOUT: Duration = Duration::from_secs(120);
@@ -28,7 +27,7 @@ const IMAGE_TO_IMAGE_V1: &str = include_str!("system_prompts/image_to_image_v1.t
 /// A gateway error. Details go to the log only.
 fn upstream(status: u16, what: String, detail: &str) -> Error {
     Progress::default().note(&format!("{what}: {}", preview_utf8(detail)));
-    Upstream(status, what).into()
+    crate::http::Refused::new(status, "upstream_error", what).into()
 }
 
 /// The gateway status for an upstream HTTP status.
