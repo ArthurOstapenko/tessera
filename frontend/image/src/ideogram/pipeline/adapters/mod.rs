@@ -122,6 +122,8 @@ struct Shown {
     /// Most bytes a second DiT can get, if needed.
     room: Option<u64>,
     auto: Policy,
+    /// The `auto` mode for adapters dynamic LoRA cannot run.
+    whole: Policy,
     /// Whether a second DiT takes host memory.
     host: bool,
 }
@@ -136,9 +138,10 @@ impl Board {
     }
 
     /// Sets the cost of a second DiT and its room.
-    pub(super) fn plan(&self, room: u64, dit: [u64; 2], auto: Policy, host: bool) {
+    pub(super) fn plan(&self, room: u64, dit: [u64; 2], [auto, whole]: [Policy; 2], host: bool) {
         let mut shown = self.shown();
-        (shown.room, shown.dit, shown.auto, shown.host) = (Some(room), dit, auto, host);
+        (shown.room, shown.dit, shown.host) = (Some(room), dit, host);
+        (shown.auto, shown.whole) = (auto, whole);
     }
 
     pub(super) fn post(&self, pool: &Pool<Variant>) {
@@ -167,17 +170,17 @@ impl Board {
     }
 
     /// Extra host bytes for a cold selection, or an error.
-    pub(super) fn cold(&self, policy: Policy, choices: &[Choice]) -> Result<u64, Error> {
+    pub(super) fn cold(&self, s: &Selection) -> Result<u64, Error> {
         let shown = self.shown();
         let Some(room) = shown.room else {
             return Ok(0);
         };
-        let mode = if policy == Policy::Auto {
-            shown.auto
-        } else {
-            policy
-        };
-        if shown.loaded.iter().any(|(m, c)| *m == mode && c == choices) {
+        let mode = s.mode(shown.auto, shown.whole);
+        if shown
+            .loaded
+            .iter()
+            .any(|(m, c)| *m == mode && *c == s.choices)
+        {
             return Ok(0);
         }
         let need = shown.dit[usize::from(mode == Policy::Dynamic)];
@@ -414,16 +417,20 @@ impl Ideogram46 {
     }
 
     fn mode(&self, selection: &Selection) -> Result<Policy, Error> {
-        if selection.policy != Policy::Auto {
-            return Ok(selection.policy);
+        let mode = selection.mode(self.auto(self.board.room()), self.whole());
+        if selection.policy != Policy::Auto || mode != Policy::Dynamic {
+            return Ok(mode);
         }
-        let auto = self.auto(self.board.room());
-        let conditioned = || self.weights.conditioned(&selection.specs).map_err(invalid);
+        let conditioned = self
+            .weights
+            .conditioned(&selection.specs)
+            .map_err(invalid)?;
         // Dynamic LoRA has no branch for the conditioning graph.
-        if auto == Policy::Dynamic && conditioned()?.is_some() {
-            return Ok(self.whole());
-        }
-        Ok(auto)
+        Ok(if conditioned.is_some() {
+            self.whole()
+        } else {
+            mode
+        })
     }
 
     /// Bytes of the second DiT that `mode` opens.
@@ -459,7 +466,8 @@ impl Ideogram46 {
             ));
         }
         let auto = self.auto(Some(room));
-        self.board.plan(room, [whole, step], auto, self.unified());
+        let modes = [auto, self.whole()];
+        self.board.plan(room, [whole, step], modes, self.unified());
         Ok(())
     }
 
@@ -616,7 +624,7 @@ impl Ideogram46Worker {
             Command::Load { loras, lora_mode } => {
                 let s = catalog.select(loras, *lora_mode).map_err(invalid)?;
                 if !s.specs.is_empty() {
-                    work.bytes.worker = self.board.cold(s.policy, &s.choices)?;
+                    work.bytes.worker = self.board.cold(&s)?;
                 }
             }
             Command::Unload { .. } | Command::Clear => {}

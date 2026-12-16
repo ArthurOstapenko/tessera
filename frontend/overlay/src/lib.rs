@@ -2,6 +2,9 @@
 
 pub mod adapters;
 mod alpha;
+mod delta;
+#[cfg(test)]
+mod delta_test;
 mod flux2;
 mod ideogram46;
 pub mod merge;
@@ -14,6 +17,7 @@ mod parse;
 mod parse_test;
 mod spec;
 
+pub use delta::{Adapter, Axis, Delta, Half};
 pub use flux2::flux2_targets;
 pub use names::Modules;
 pub use offer::{LoraOffer, OverlayOffer};
@@ -115,6 +119,31 @@ pub enum EntryKind {
         name: String,
         shape: Vec<usize>,
     },
+    /// LoKr, LoHa or DoRA.
+    Adapter(Adapter),
+}
+
+impl EntryKind {
+    /// The factor on the delta. Replacements have none.
+    pub fn scale(&self) -> Option<f32> {
+        match self {
+            Self::LowRank { scale, .. } | Self::Diff { scale, .. } => Some(*scale),
+            Self::Spectral { alpha, .. } => Some(*alpha),
+            Self::Adapter(adapter) => Some(adapter.scale),
+            Self::Replace { .. } => None,
+        }
+    }
+
+    /// The adapter type dynamic LoRA cannot run, if any.
+    pub fn needs_merge(&self) -> Option<&'static str> {
+        match self {
+            Self::LowRank { .. } => None,
+            Self::Spectral { .. } => Some("a spectral edit"),
+            Self::Diff { .. } => Some("a weight or bias delta"),
+            Self::Replace { .. } => Some("a weight replacement"),
+            Self::Adapter(adapter) => Some(adapter.kind()),
+        }
+    }
 }
 
 /// One overlay entry targeting a named model stem.
@@ -146,6 +175,11 @@ impl OverlayFile {
         let meta = MetaAlpha::read(&src, &path, spec.adapter_config)?;
         let entries = parse::parse_entries(&src, &meta, spec, modules)?;
         Ok(Self { src, entries })
+    }
+
+    /// The first adapter type here dynamic LoRA cannot run.
+    pub fn needs_merge(&self) -> Option<&'static str> {
+        self.entries.iter().find_map(|e| e.kind.needs_merge())
     }
 
     /// Parsed entries in deterministic key order.
@@ -183,11 +217,20 @@ pub struct SpectralTerm {
     pub side: Side,
 }
 
+/// Validated LoKr, LoHa or DoRA term targeting one base weight.
+#[derive(Clone, Debug)]
+pub struct AdapterTerm {
+    pub file: usize,
+    pub adapter: Adapter,
+    pub op: SliceOp,
+}
+
 /// Validated term targeting one base weight tensor.
 #[derive(Clone, Debug)]
 pub enum Term {
     LowRank(LowRankTerm),
     Spectral(SpectralTerm),
+    Adapter(AdapterTerm),
     Diff {
         file: usize,
         name: String,
@@ -404,10 +447,8 @@ fn plan_stage(
                     graph_ops.push(g_op);
                     extra.extend([w1, w2]);
                 } else {
-                    return Err(format!(
-                        "diff overlay on `{w_path}` ({form}) requires float merge"
-                    )
-                    .into());
+                    let what = entry.kind.needs_merge().unwrap_or("this overlay");
+                    return Err(format!("{what} on `{w_path}` ({form}) needs a float merge").into());
                 }
             }
         }
@@ -474,7 +515,17 @@ fn graph_term(weight: u32, term: &Term) -> Option<(GraphOverlay, [ExtraWeight; 2
                 },
             ],
         )),
-        Term::Diff { .. } | Term::Replace { .. } => None,
+        Term::Diff { .. } | Term::Replace { .. } | Term::Adapter(_) => None,
+    }
+}
+
+/// Whether a delta of `out_dim` rows fits `out_rows` by `op`.
+fn rows_fit(op: SliceOp, out_dim: usize, out_rows: usize) -> bool {
+    match op {
+        SliceOp::Full => out_dim == out_rows,
+        SliceOp::Third(_) => out_dim == out_rows * 3,
+        SliceOp::IntoThird(_) => out_rows.is_multiple_of(3) && out_dim == out_rows / 3,
+        SliceOp::SwapHalves => out_dim == out_rows && out_rows.is_multiple_of(2),
     }
 }
 
@@ -565,13 +616,7 @@ pub(crate) fn fit_term(
                 .into());
             }
             let out_rows = base_shape[0];
-            let ok = match op {
-                SliceOp::Full => *out_dim == out_rows,
-                SliceOp::Third(_) => *out_dim == out_rows * 3,
-                SliceOp::IntoThird(_) => out_rows.is_multiple_of(3) && *out_dim == out_rows / 3,
-                SliceOp::SwapHalves => *out_dim == out_rows && out_rows.is_multiple_of(2),
-            };
-            if !ok {
+            if !rows_fit(op, *out_dim, out_rows) {
                 return Err(format!(
                     "overlay `{}` out_dim {out_dim} mismatches `{target}` {base_shape:?}",
                     entry.stem
@@ -586,6 +631,31 @@ pub(crate) fn fit_term(
                 in_dim: *in_dim,
                 out_rows,
                 scale: *scale,
+                op,
+            }))
+        }
+        EntryKind::Adapter(adapter) => {
+            let (stem, [out_dim, in_dim]) = (&entry.stem, adapter.dims);
+            if base_shape.len() != 2
+                || base_shape[1] != in_dim
+                || !rows_fit(op, out_dim, base_shape[0])
+            {
+                let kind = adapter.kind();
+                return Err(format!(
+                    "{kind} `{stem}` [{out_dim}, {in_dim}] mismatches `{target}` {base_shape:?}"
+                )
+                .into());
+            }
+            let columns = matches!(adapter.dora, Some((_, Axis::Cols)));
+            if columns && matches!(op, SliceOp::Third(_)) {
+                return Err(format!(
+                    "column DoRA on `{stem}` needs the fused weight, not part `{target}`"
+                )
+                .into());
+            }
+            Ok(Term::Adapter(AdapterTerm {
+                file,
+                adapter: adapter.clone(),
                 op,
             }))
         }
@@ -631,6 +701,9 @@ pub(crate) fn load_terms(
             Term::Replace { file, name } => out.push(LoadedTerm::Replace {
                 values: files[*file].floats(name)?,
             }),
+            Term::Adapter(t) => {
+                out.push(LoadedTerm::Adapter(t.adapter.load(&files[t.file], t.op)?))
+            }
         }
     }
     Ok(out)

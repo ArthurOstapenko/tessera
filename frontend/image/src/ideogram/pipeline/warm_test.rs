@@ -31,7 +31,10 @@ fn board_reads() {
     use crate::http::Refused;
     use tessera_overlay::adapters::{Catalog, Choice, Policy, Pool};
     let dir = tessera_testkit::Scratch::new("lora-list");
-    std::fs::write(dir.join("ink.safetensors"), b"-").unwrap();
+    let head = r#"{"x.lora_A.weight":{"dtype":"F32","shape":[1,1],"data_offsets":[0,4]},"x.lora_B.weight":{"dtype":"F32","shape":[1,1],"data_offsets":[4,8]}}"#;
+    let mut raw = (head.len() as u64).to_le_bytes().to_vec();
+    raw.extend(head.bytes().chain([0; 8]));
+    std::fs::write(dir.join("ink.safetensors"), raw).unwrap();
     let catalog = Catalog::open(&dir).unwrap();
     let ink: Vec<Choice> = serde_json::from_str(r#"[{"name": "ink"}]"#).unwrap();
     let chosen = catalog.select(&ink, Policy::Cached).unwrap();
@@ -43,12 +46,13 @@ fn board_reads() {
     assert_eq!(listed["available"][0], "ink");
     assert_eq!(listed["resident"][0]["model_loaded"], false);
     assert_eq!(listed["held_bytes"], 4);
-    board.plan(30, [20, 12], Policy::Cached, true);
-    assert_eq!(board.cold(Policy::Auto, &ink).unwrap(), 20);
-    assert_eq!(board.cold(Policy::Dynamic, &ink).unwrap(), 12);
-    board.plan(15, [20, 12], Policy::Dynamic, false);
-    assert_eq!(board.cold(Policy::Auto, &ink).unwrap(), 0);
-    let refused = board.cold(Policy::Cached, &ink).unwrap_err();
+    let cold = |policy| board.cold(&catalog.select(&ink, policy).unwrap());
+    board.plan(30, [20, 12], [Policy::Cached; 2], true);
+    assert_eq!(cold(Policy::Auto).unwrap(), 20);
+    assert_eq!(cold(Policy::Dynamic).unwrap(), 12);
+    board.plan(15, [20, 12], [Policy::Dynamic, Policy::Cached], false);
+    assert_eq!(cold(Policy::Auto).unwrap(), 0);
+    let refused = cold(Policy::Cached).unwrap_err();
     assert!(refused.to_string().contains("lora_mode dynamic"));
     assert_eq!(refused.downcast_ref::<Refused>().unwrap().status, 400);
 }

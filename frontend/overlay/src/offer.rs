@@ -44,6 +44,10 @@ fn resolve_target(stem: &str, base_shapes: &HashMap<String, Vec<usize>>) -> Vec<
     flux2_targets(stem)
 }
 
+fn merge_error(e: Failure) -> CpError {
+    CpError::Format(e.to_string())
+}
+
 /// Checkpoint wrapper that merges overlays on float weight reads.
 pub struct OverlayOffer {
     base: Box<dyn Offer>,
@@ -100,12 +104,19 @@ impl OverlayOffer {
                     }
                 }
                 if targets.is_empty() || targets.iter().any(|(t, _)| !base_shapes.contains_key(t)) {
+                    if let Some(module) = entry.stem.strip_suffix(".bias")
+                        && resolve_target(module, &base_shapes)
+                            .iter()
+                            .any(|(t, _)| base_shapes.contains_key(t))
+                    {
+                        return Err(format!("`{module}` has no bias for a bias delta").into());
+                    }
                     unresolved.push(entry.stem.as_str());
                     continue;
                 }
                 for (target, op) in targets {
                     let term = fit_term(idx, entry, &target, &base_shapes[&target], op, spec.side)?;
-                    if spec.scale != 0.0 {
+                    if entry.kind.scale() != Some(0.0) {
                         terms.entry(target).or_default().push(term);
                     }
                     added += 1;
@@ -138,13 +149,18 @@ impl OverlayOffer {
         self.terms.keys().map(String::as_str)
     }
 
-    /// Fails on NaN or Inf in any LoRA factor.
+    /// Fails on NaN or Inf in any adapter tensor.
     pub fn check_factors(&self) -> Result<(), Failure> {
         for file in &self.files {
             for entry in file.entries() {
-                if let EntryKind::LowRank { a, b, .. } = &entry.kind {
-                    finite_factor(file.floats(a)?)?;
-                    finite_factor(file.floats(b)?)?;
+                let names = match &entry.kind {
+                    EntryKind::LowRank { a, b, .. } => vec![a.as_str(), b],
+                    EntryKind::Diff { name, .. } => vec![name.as_str()],
+                    EntryKind::Adapter(adapter) => adapter.tensors(),
+                    EntryKind::Spectral { .. } | EntryKind::Replace { .. } => Vec::new(),
+                };
+                for name in names {
+                    finite_factor(file.floats(name)?)?;
                 }
             }
         }
@@ -168,8 +184,8 @@ impl Offer for OverlayOffer {
     fn floats(&self, name: &str) -> Result<Vec<f32>, CpError> {
         let mut w = self.base.floats(name)?;
         if let Some(terms) = self.terms.get(name) {
-            let loaded = load_terms(&self.files, terms)?;
-            merge_floats(&mut w, &self.slices[name].shape, &loaded);
+            let mut loaded = load_terms(&self.files, terms)?;
+            merge_floats(&mut w, &self.slices[name].shape, &mut loaded).map_err(merge_error)?;
         }
         Ok(w)
     }
@@ -197,8 +213,8 @@ impl Offer for OverlayOffer {
                     )));
                 }
             };
-            let loaded = load_terms(&self.files, terms)?;
-            merge_packed(&mut raw, &slice.shape, &loaded, bf16);
+            let mut loaded = load_terms(&self.files, terms)?;
+            merge_packed(&mut raw, &slice.shape, &mut loaded, bf16).map_err(merge_error)?;
         }
         Ok(raw)
     }

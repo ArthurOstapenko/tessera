@@ -1,17 +1,29 @@
 use super::*;
 use tessera_testkit::Scratch;
 
+/// A one-module LoRA whose factors hold `value`.
+fn lora(path: &Path, value: f32) {
+    let items: [(&str, &[usize], &[f32]); 2] = [
+        ("x.lora_A.weight", &[1, 1], &[value]),
+        ("x.lora_B.weight", &[1, 1], &[1.]),
+    ];
+    crate::overlay_test::save_f32(path, Default::default(), &items);
+}
+
+fn pick(name: &str, scale: f32) -> Choice {
+    let named = serde_json::from_value(serde_json::json!({"name": name}));
+    Choice {
+        scale,
+        ..named.unwrap()
+    }
+}
+
 #[test]
 fn catalog_versions() {
     let dir = Scratch::new("lora-library");
     let file = dir.join("line.safetensors");
-    fs::write(&file, b"one").unwrap();
+    lora(&file, 1.);
     let catalog = Catalog::open(&dir).unwrap();
-    let pick = |name: &str, scale| Choice {
-        name: name.into(),
-        scale,
-        revision: None,
-    };
     let choose = |v: &[Choice]| catalog.select(v, Policy::Dynamic);
     let line = pick("line", 0.75);
     assert_eq!(catalog.names().unwrap(), ["line"]);
@@ -22,6 +34,16 @@ fn catalog_versions() {
     }
     assert!(choose(&[pick("line", -MAX_SCALE)]).is_ok());
     assert!(choose(&[pick("line", 0.)]).unwrap().specs.is_empty());
+    let delta: [(&str, &[usize], &[f32]); 1] = [("x.diff", &[1], &[1.])];
+    crate::overlay_test::save_f32(&dir.join("delta.safetensors"), Default::default(), &delta);
+    assert!(
+        choose(&[pick("delta", 1.)])
+            .unwrap_err()
+            .to_string()
+            .contains("plain LoRA")
+    );
+    let auto = catalog.select(&[pick("delta", 1.)], Policy::Auto).unwrap();
+    assert_eq!(auto.mode(Policy::Dynamic, Policy::Cached), Policy::Cached);
     let a = choose(std::slice::from_ref(&line)).unwrap();
     assert_eq!(choose(&a.choices).unwrap().key(), a.key());
     // Let the clock pass the file's change time.
@@ -31,7 +53,7 @@ fn catalog_versions() {
     fs::set_permissions(&file, mode).unwrap();
     assert!(a.check().is_ok());
     let changed = dir.join("replacement");
-    fs::write(&changed, b"two").unwrap();
+    lora(&changed, 2.);
     fs::rename(&changed, &file).unwrap();
     assert!(a.check().is_err());
     assert!(choose(&a.choices).is_err());
@@ -47,11 +69,7 @@ fn catalog_versions() {
 fn evict_by_name() {
     let mut store = Pool::new(10);
     let t = std::time::Duration::from_secs(1);
-    let first = Choice {
-        name: "a".into(),
-        scale: 1.,
-        revision: None,
-    };
+    let first = pick("a", 1.);
     let one = Receipt {
         loras: vec![first],
         mode: Policy::Cached,

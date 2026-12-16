@@ -35,6 +35,7 @@ pub(crate) struct LowRankData {
 /// Decoded overlay operation ready to merge into one tensor.
 pub(crate) enum LoadedTerm {
     LowRank(LowRankData),
+    Adapter(crate::delta::Loaded),
     Spectral {
         q: Vec<f32>,
         rank: usize,
@@ -100,7 +101,7 @@ pub(crate) fn source_row(op: SliceOp, row: usize, out_rows: usize) -> usize {
 }
 
 /// Accumulates one low-rank term into up to four rows.
-fn add_lowrank(
+pub(crate) fn add_lowrank(
     tile: &mut [f32],
     rows: usize,
     in_cols: usize,
@@ -245,6 +246,7 @@ fn apply_strip(
     for term in terms {
         match term {
             LoadedTerm::LowRank(lr) => add_lowrank(tile, rows, in_cols, row_base, out_rows, lr),
+            LoadedTerm::Adapter(ad) => ad.apply(tile, rows, in_cols, row_base, out_rows),
             LoadedTerm::Spectral {
                 q,
                 rank,
@@ -311,7 +313,7 @@ impl Drop for MergeSlot {
 const CHUNK_ROWS: usize = 64;
 
 /// Chunk rows and the threads to use.
-fn split_rows(out_rows: usize) -> (usize, usize) {
+pub(crate) fn split_rows(out_rows: usize) -> (usize, usize) {
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     let parts = out_rows.div_ceil(CHUNK_ROWS).max(1);
     let active = ACTIVE_MERGES
@@ -322,7 +324,11 @@ fn split_rows(out_rows: usize) -> (usize, usize) {
 }
 
 /// Runs `each` over `items` on `threads` threads, in item order.
-fn deal<I: Send, R: Send>(items: Vec<I>, threads: usize, each: impl Fn(I) -> R + Sync) -> Vec<R> {
+pub(crate) fn deal<I: Send, R: Send>(
+    items: Vec<I>,
+    threads: usize,
+    each: impl Fn(I) -> R + Sync,
+) -> Vec<R> {
     let mut hands: Vec<Vec<(usize, I)>> = (0..threads).map(|_| Vec::new()).collect();
     for (at, item) in items.into_iter().enumerate() {
         hands[at % threads].push((at, item));
@@ -472,14 +478,18 @@ fn run_half_chunk(
 /// Runs terms in order around left-sided spectral passes.
 fn merge_2d<T: Send + Sync>(
     data: &mut [T],
-    out_rows: usize,
-    in_cols: usize,
-    row_stride: usize,
-    terms: &[LoadedTerm],
+    [out_rows, in_cols, row_stride]: [usize; 3],
+    terms: &mut [LoadedTerm],
     widen: impl Fn(&[T], &mut [f32]) + Sync,
     run_strip: impl Fn(&mut [T], usize, usize, usize, usize, &[LoadedTerm]) + Sync,
-) {
+) -> Result<(), Failure> {
     let _slot = MergeSlot::enter();
+    // DoRA norms read the weight before any term.
+    for term in terms.iter_mut() {
+        if let LoadedTerm::Adapter(ad) = term {
+            ad.measure(data, [out_rows, in_cols, row_stride], &widen)?;
+        }
+    }
     let mut start = 0;
     for (idx, term) in terms.iter().enumerate() {
         if let LoadedTerm::Spectral {
@@ -517,12 +527,17 @@ fn merge_2d<T: Send + Sync>(
         &terms[start..],
         &run_strip,
     );
+    Ok(())
 }
 
 /// Merges terms into an f32 weight tensor in parallel.
-pub(crate) fn merge_floats(w: &mut [f32], shape: &[usize], terms: &[LoadedTerm]) {
+pub(crate) fn merge_floats(
+    w: &mut [f32],
+    shape: &[usize],
+    terms: &mut [LoadedTerm],
+) -> Result<(), Failure> {
     if shape.len() != 2 {
-        for term in terms {
+        for term in terms.iter() {
             match term {
                 LoadedTerm::Diff { values, scale } => {
                     for (dst, &v) in w.iter_mut().zip(values) {
@@ -533,44 +548,40 @@ pub(crate) fn merge_floats(w: &mut [f32], shape: &[usize], terms: &[LoadedTerm])
                 _ => {}
             }
         }
-        return;
+        return Ok(());
     }
-    merge_2d(
-        w,
-        shape[0],
-        shape[1],
-        shape[1],
-        terms,
-        |s, d| d.copy_from_slice(s),
-        run_f32_chunk,
-    );
+    let dims = [shape[0], shape[1], shape[1]];
+    merge_2d(w, dims, terms, |s, d| d.copy_from_slice(s), run_f32_chunk)
 }
 
 /// Merges terms into packed BF16 or F16 weight bytes.
-pub(crate) fn merge_packed(raw: &mut [u8], shape: &[usize], terms: &[LoadedTerm], bf16: bool) {
+pub(crate) fn merge_packed(
+    raw: &mut [u8],
+    shape: &[usize],
+    terms: &mut [LoadedTerm],
+    bf16: bool,
+) -> Result<(), Failure> {
     if shape.len() != 2 {
         let mut buf = vec![0.0f32; raw.len() / 2];
         widen_half(raw, &mut buf, bf16);
-        merge_floats(&mut buf, shape, terms);
+        merge_floats(&mut buf, shape, terms)?;
         narrow_half(&buf, raw, bf16);
-        return;
+        return Ok(());
     }
     merge_2d(
         raw,
-        shape[0],
-        shape[1],
-        shape[1] * 2,
+        [shape[0], shape[1], shape[1] * 2],
         terms,
         |s, d| widen_half(s, d, bf16),
         |c, r, cols, sr, or, t| run_half_chunk(c, r, cols, sr, or, t, bf16),
-    );
+    )
 }
 
 /// Merges `terms` into a float `Weight`, slicing for `share`.
 pub(crate) fn merge_weight(
     w: Weight,
     shape: &[usize],
-    terms: &[LoadedTerm],
+    terms: &mut [LoadedTerm],
     share: Option<WeightShare>,
 ) -> Result<Weight, Failure> {
     let reads = tessera_frontend_settings::current_reads();
@@ -581,7 +592,7 @@ pub(crate) fn merge_weight(
     match w {
         Weight::Floats(tensor) => {
             let mut vals = tensor.floats()?.to_vec();
-            merge_floats(&mut vals, shape, terms);
+            merge_floats(&mut vals, shape, terms)?;
             let (s, vals) = match share {
                 Some(sh) => slice_grid(&vals, shape, 1, sh),
                 None => (shape.to_vec(), vals),
@@ -598,7 +609,7 @@ pub(crate) fn merge_weight(
                     );
                 }
             };
-            merge_packed(&mut raw, shape, terms, bf16);
+            merge_packed(&mut raw, shape, terms, bf16)?;
             let raw = match share {
                 Some(sh) => slice_grid(&raw, shape, 2, sh).1,
                 None => raw,
@@ -636,8 +647,8 @@ impl crate::Plan {
             }
         }
         if let Some(terms) = self.float_terms.get(&at) {
-            let loaded = crate::load_terms(&self.files, terms)?;
-            return merge_weight(w, &self.shapes[at], &loaded, share);
+            let mut loaded = crate::load_terms(&self.files, terms)?;
+            return merge_weight(w, &self.shapes[at], &mut loaded, share);
         }
         Ok(w)
     }
@@ -668,12 +679,12 @@ impl crate::Plan {
             held[*at] = Weight::Floats(Tensor::f32(self.shapes[*at].clone(), vals));
         }
         for (at, terms) in &self.float_terms {
-            let loaded = crate::load_terms(&self.files, terms)?;
+            let mut loaded = crate::load_terms(&self.files, terms)?;
             let prev = std::mem::replace(
                 &mut held[*at],
                 Weight::Floats(Tensor::f32(vec![0], Vec::new())),
             );
-            held[*at] = merge_weight(prev, &self.shapes[*at], &loaded, None)?;
+            held[*at] = merge_weight(prev, &self.shapes[*at], &mut loaded, None)?;
         }
         for src in &self.extra {
             let (s, v) = src.load(&self.files)?;

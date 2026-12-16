@@ -403,7 +403,8 @@ impl Ideogram46 {
             .directory
             .as_deref()
             .map(tessera_overlay::adapters::Catalog::open)
-            .transpose()?;
+            .transpose()?
+            .map(|c| c.named(Arc::clone(&weights.dit.modules)));
         let limit = opts.adapters.resident.unwrap_or(platform.memory / 4);
         let host_reserve = if platform.integrated {
             platform.memory.min(sizer::host_headroom())
@@ -934,7 +935,7 @@ impl Ideogram46Worker {
         let mut bytes = plan.bytes;
         if let Some(s) = &plan.selection {
             // A cold variant opens a second DiT.
-            let dit = self.board.cold(s.policy, &s.choices)?;
+            let dit = self.board.cold(s)?;
             bytes.worker = bytes.worker.saturating_add(dit);
         }
         let work = Work {

@@ -1,7 +1,7 @@
 //! Request-scoped adapter selections and versioned resident sets.
 
 use crate::alpha::ADAPTER_CONFIG;
-use crate::{Failure, Mode, OverlaySpec};
+use crate::{Failure, Mode, Modules, OverlayFile, OverlaySpec};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -100,6 +100,8 @@ pub struct Selection {
     pub choices: Vec<Choice>,
     pub specs: Vec<OverlaySpec>,
     pub policy: Policy,
+    /// Why dynamic LoRA cannot run this selection, if so.
+    pub needs_merge: Option<String>,
     sources: Vec<Source>,
 }
 
@@ -132,6 +134,15 @@ impl Selection {
             hash.update(c.revision.as_ref().expect("resolved adapter").as_bytes());
         }
         digest_hex(hash)
+    }
+
+    /// The mode, given the server's `auto` and `whole` modes.
+    pub fn mode(&self, auto: Policy, whole: Policy) -> Policy {
+        match self.policy {
+            Policy::Auto if auto == Policy::Dynamic && self.needs_merge.is_some() => whole,
+            Policy::Auto => auto,
+            policy => policy,
+        }
     }
 
     pub fn receipt(&self, mode: Policy, cache_hit: bool) -> Receipt {
@@ -220,6 +231,8 @@ impl Source {
 pub struct Catalog {
     root: PathBuf,
     known: Arc<Mutex<BTreeMap<String, (Source, String)>>>,
+    /// The model's module names, for adapter stems.
+    modules: Option<Arc<Modules>>,
 }
 
 impl Catalog {
@@ -229,7 +242,16 @@ impl Catalog {
         Ok(Self {
             root,
             known: Default::default(),
+            modules: None,
         })
+    }
+
+    /// Reads adapter stems as names of `modules`.
+    pub fn named(self, modules: Arc<Modules>) -> Self {
+        Self {
+            modules: Some(modules),
+            ..self
+        }
     }
 
     fn path(&self, name: &str) -> Result<PathBuf, Failure> {
@@ -299,34 +321,46 @@ impl Catalog {
         let mut choices = Vec::new();
         let mut specs = Vec::new();
         let mut sources = Vec::new();
+        let mut needs_merge = None;
         for c in list {
             if !names.insert(&c.name) {
                 return Err("LoRA names must be unique".into());
             }
+            let name = &c.name;
             if c.scale.is_nan() || c.scale.abs() > MAX_SCALE {
-                let (name, scale) = (&c.name, c.scale);
+                let scale = c.scale;
                 let msg =
                     format!("LoRA '{name}' scale {scale} is outside -{MAX_SCALE}..={MAX_SCALE}");
                 return Err(msg.into());
             }
-            let path = self.path(&c.name)?;
+            let path = self.path(name)?;
             // The root config belongs to no flat file.
             let with_config = path.parent() != Some(self.root.as_path());
             let source = Source::read(&path, with_config)?;
-            let revision = self.revision(&c.name, &source)?;
+            let revision = self.revision(name, &source)?;
             if c.revision.as_ref().is_some_and(|r| *r != revision) {
-                return Err(format!("revision mismatch for '{}'", c.name).into());
+                return Err(format!("revision mismatch for '{name}'").into());
             }
+            let mut spec = OverlaySpec::new(path, c.scale);
+            spec.mode = Mode::Lora;
+            spec.adapter_config = with_config;
+            let file = OverlayFile::named(&spec, self.modules.as_deref())
+                .map_err(|e| format!("LoRA '{name}': {e}"))?;
             if c.scale == 0. {
                 continue;
+            }
+            if let Some(kind) = file.needs_merge() {
+                let why = format!("LoRA '{name}' holds {kind}");
+                if policy == Policy::Dynamic {
+                    let hint = "lora_mode dynamic runs plain LoRA only: use merged or cached";
+                    return Err(format!("{why}, and {hint}").into());
+                }
+                needs_merge.get_or_insert(why);
             }
             choices.push(Choice {
                 revision: Some(revision),
                 ..c.clone()
             });
-            let mut spec = OverlaySpec::new(path, c.scale);
-            spec.mode = Mode::Lora;
-            spec.adapter_config = with_config;
             specs.push(spec);
             sources.push(source);
         }
@@ -334,6 +368,7 @@ impl Catalog {
             choices,
             specs,
             policy,
+            needs_merge,
             sources,
         })
     }

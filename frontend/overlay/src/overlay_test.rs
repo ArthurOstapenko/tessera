@@ -40,7 +40,11 @@ fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
         .collect()
 }
 
-fn save_f32(path: &Path, meta: BTreeMap<String, String>, items: &[(&str, &[usize], &[f32])]) {
+pub(crate) fn save_f32(
+    path: &Path,
+    meta: BTreeMap<String, String>,
+    items: &[(&str, &[usize], &[f32])],
+) {
     let raw: Vec<_> = items.iter().map(|(_, _, d)| f32_bytes(d)).collect();
     let st: Vec<_> = items
         .iter()
@@ -275,18 +279,6 @@ fn merges_flux2_loras() {
     assert_eq!(share(1, (0, 1)), whole);
     let both = merged.packed_axes(to_out, (0, 5), (1, 0, 1)).unwrap();
     assert_eq!(both, whole);
-
-    let bad = tessera_testkit::scratch("overlay_lora_bad.safetensors");
-    save_f32(
-        &bad,
-        BTreeMap::new(),
-        &[(
-            "transformer.transformer_blocks.0.attn.to_q.dora_scale",
-            &[2],
-            &[1.0, 1.0],
-        )],
-    );
-    assert!(LoraOffer::open(base_file(), &[LoraSpec::new(bad, 1.0)]).is_err());
 
     let stray = tessera_testkit::scratch("overlay_lora_stray.safetensors");
     save_f32(
@@ -558,21 +550,21 @@ fn merges_alike_under_load() {
         alpha,
         side,
     };
-    let merged = |terms: &[LoadedTerm], rows: usize, mut w: Vec<f32>| {
-        merge_floats(&mut w, &[rows, cols], terms);
+    let merged = |terms: &mut [LoadedTerm], rows: usize, mut w: Vec<f32>| {
+        merge_floats(&mut w, &[rows, cols], terms).unwrap();
         w
     };
-    let terms = [low(wave(rows * rank, 17)), spectral];
-    let alone = merged(&terms, rows, wave(rows * cols, 7));
+    let mut terms = [low(wave(rows * rank, 17)), spectral];
+    let alone = merged(&mut terms, rows, wave(rows * cols, 7));
     // Merges in flight take threads, never the row split.
     let _busy: Vec<_> = (0..3).map(|_| MergeSlot::enter()).collect();
-    assert_eq!(merged(&terms, rows, wave(rows * cols, 7)), alone);
+    assert_eq!(merged(&mut terms, rows, wave(rows * cols, 7)), alone);
     // A row sums alike alone and inside a 4-row tile.
     let (w, b): (Vec<f32>, Vec<f32>) = (wave(rows * cols, 7), wave(rows * rank, 17));
-    let tiled = merged(&[low(b.clone())], rows, w.clone());
+    let tiled = merged(&mut [low(b.clone())], rows, w.clone());
     for r in [0, 77, rows - 1] {
         let one = low(b[r * rank..(r + 1) * rank].to_vec());
-        let row = merged(&[one], 1, w[r * cols..(r + 1) * cols].to_vec());
+        let row = merged(&mut [one], 1, w[r * cols..(r + 1) * cols].to_vec());
         assert_eq!(row, tiled[r * cols..(r + 1) * cols], "row {r}");
     }
 }
