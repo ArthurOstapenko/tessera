@@ -21,6 +21,8 @@ const HOSTED_TIMEOUT: Duration = Duration::from_secs(120);
 /// `Qwen3VlLoraServerMagicPrompt` waits this long for each answer.
 const SERVER_TIMEOUT: Duration = Duration::from_secs(600);
 const HOSTED_MAX_TOKENS: usize = 16384;
+// Unchanged copies of `src/ideogram4/magic_prompt_system_prompts/*.txt` in
+// Ideogram's `ideogram4` package. License: Apache-2.0.
 const TEXT_TO_IMAGE_V1: &str = include_str!("system_prompts/text_to_image_v1.txt");
 const IMAGE_TO_IMAGE_V1: &str = include_str!("system_prompts/image_to_image_v1.txt");
 
