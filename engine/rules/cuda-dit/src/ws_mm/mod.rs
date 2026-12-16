@@ -27,11 +27,14 @@ tessera_lower::knob_table! {
     kernel "cuda_mm_mxfp8_ws" as WsTune;
     min_rows = 0, knob 0..=65536;
     stages = 3, knob 2..=3;
+    // Column groups of wide, square, tall and dual weights.
     group = 6, knob 1..=4294967295;
-    group_square, knob 1..=4294967295, unset;
-    group_down, knob 1..=4294967295, unset;
-    group_dual, knob 1..=4294967295, unset;
-    producer_octets, knob 3..=21, unset;
+    group_square = 6, knob 1..=4294967295;
+    group_down = 6, knob 1..=4294967295;
+    group_dual = 6, knob 1..=4294967295;
+    // Producer registers, in 8s: dense rows pack more.
+    producer_octets = 7, knob 3..=21;
+    producer_octets_dense = 12, knob 3..=21;
     dense_max_k = 0, knob 0..=1048576;
     gain_dense = 1000, knob 1..=4000;
     gain_raw = 1000, knob 1..=4000;
@@ -130,15 +133,15 @@ pub(crate) fn pick(
     } else if n < k {
         tune.group_down()
     } else {
-        None
-    }
-    .unwrap_or_else(|| tune.group());
+        tune.group()
+    };
     let groups = n.div_ceil(128).max(1);
     let mb = m.div_ceil(256).max(1);
     on.then_some(WsCfg {
         stages: tune.stages() as u32,
         group: group.min(groups).min(u32::MAX as usize / mb) as u32,
-        pregs: (tune.producer_octets().unwrap_or(if dense { 12 } else { 7 }) * 8) as u32,
+        pregs: ([tune.producer_octets(), tune.producer_octets_dense()][usize::from(dense)] * 8)
+            as u32,
         dense,
         gain: gain as u32,
         tile,
