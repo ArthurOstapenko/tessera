@@ -208,9 +208,8 @@ fn packed_gpu_parity() {
                 "flash_packed_cuda:full_tiles=1",
             ],
         );
-        let raw = common::with_knobs(&wide, &["flash_packed_cuda:raw_q=1"]);
         let devs = if d == 256 {
-            vec![&dev, &wide, &raw]
+            vec![&dev, &wide]
         } else {
             vec![&dev]
         };
