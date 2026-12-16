@@ -2,7 +2,7 @@
 
 use crate::alpha::ADAPTER_CONFIG;
 use crate::spec::trainer_folder;
-use crate::{Failure, Mode, Modules, OverlayFile, OverlaySpec};
+use crate::{Block, Failure, Mode, Modules, OverlayFile, OverlaySpec};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -66,6 +66,16 @@ pub struct Choice {
     /// Optional content digest to pin across replicas.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
+    /// Module scales that replace `scale`, first match wins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<Block>,
+}
+
+impl Choice {
+    /// Whether the scale or any block scale is nonzero.
+    pub fn active(&self) -> bool {
+        self.scale != 0. || self.blocks.iter().any(|b| b.scale != 0.)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -133,6 +143,12 @@ impl Selection {
             hash.update(c.name.as_bytes());
             hash.update(c.scale.to_le_bytes());
             hash.update(c.revision.as_ref().expect("resolved adapter").as_bytes());
+            hash.update((c.blocks.len() as u64).to_le_bytes());
+            for block in &c.blocks {
+                hash.update((block.glob.len() as u64).to_le_bytes());
+                hash.update(block.glob.as_bytes());
+                hash.update(block.scale.to_le_bytes());
+            }
         }
         digest_hex(hash)
     }
@@ -375,11 +391,17 @@ impl Catalog {
                 return Err("LoRA names must be unique".into());
             }
             let name = &c.name;
-            if c.scale.is_nan() || c.scale.abs() > MAX_SCALE {
-                let scale = c.scale;
-                let msg =
-                    format!("LoRA '{name}' scale {scale} is outside -{MAX_SCALE}..={MAX_SCALE}");
-                return Err(msg.into());
+            let scales = std::iter::once(c.scale).chain(c.blocks.iter().map(|b| b.scale));
+            for scale in scales {
+                if scale.is_nan() || scale.abs() > MAX_SCALE {
+                    let msg = format!(
+                        "LoRA '{name}' scale {scale} is outside -{MAX_SCALE}..={MAX_SCALE}"
+                    );
+                    return Err(msg.into());
+                }
+            }
+            if c.blocks.iter().any(|b| b.glob.is_empty()) {
+                return Err(format!("LoRA '{name}' has a block with an empty glob").into());
             }
             let path = self.path(name)?;
             // The root config belongs to no flat file.
@@ -392,9 +414,10 @@ impl Catalog {
             let mut spec = OverlaySpec::new(path, c.scale);
             spec.mode = Mode::Lora;
             spec.adapter_config = with_config;
+            spec.blocks.clone_from(&c.blocks);
             let file = OverlayFile::named(&spec, self.modules.as_deref())
                 .map_err(|e| format!("LoRA '{name}': {e}"))?;
-            if c.scale == 0. {
+            if !c.active() {
                 continue;
             }
             if let Some(kind) = file.needs_merge() {

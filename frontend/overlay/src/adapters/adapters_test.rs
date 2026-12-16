@@ -46,6 +46,15 @@ fn catalog_versions() {
     assert_eq!(auto.mode(Policy::Dynamic, Policy::Cached), Policy::Cached);
     let a = choose(std::slice::from_ref(&line)).unwrap();
     assert_eq!(choose(&a.choices).unwrap().key(), a.key());
+    let mut blocks = line.clone();
+    blocks.blocks = vec![Block {
+        glob: "x".into(),
+        scale: 2.,
+    }];
+    assert_ne!(
+        choose(std::slice::from_ref(&blocks)).unwrap().key(),
+        a.key()
+    );
     // Let the clock pass the file's change time.
     std::thread::sleep(std::time::Duration::from_millis(20));
     let mut mode = fs::metadata(&file).unwrap().permissions();

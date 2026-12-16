@@ -21,7 +21,7 @@ pub use delta::{Adapter, Axis, Delta, Half};
 pub use flux2::flux2_targets;
 pub use names::Modules;
 pub use offer::{LoraOffer, OverlayOffer};
-pub use spec::{Apply, LoraSpec, Mode, OverlayConfig, OverlaySpec, glob_match};
+pub use spec::{Apply, Block, LoraSpec, Mode, OverlayConfig, OverlaySpec, glob_match};
 
 use alpha::MetaAlpha;
 use merge::{LoadedTerm, LowRankData, Side, SliceOp, source_row, transpose_2d};

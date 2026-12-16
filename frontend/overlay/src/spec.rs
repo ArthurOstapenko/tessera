@@ -2,7 +2,16 @@
 
 use crate::Failure;
 use crate::merge::Side;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+/// A scale for the adapter modules that `glob` matches.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Block {
+    pub glob: String,
+    pub scale: f32,
+}
 
 /// Whether `name` is an `ema` or `checkpoint-N` trainer folder.
 pub(crate) fn trainer_folder(name: &str) -> bool {
@@ -116,6 +125,8 @@ pub struct OverlaySpec {
     pub apply: Apply,
     /// Reads `adapter_config.json` beside the weights file.
     pub adapter_config: bool,
+    /// Module scales that replace `scale`, first match wins.
+    pub blocks: Vec<Block>,
 }
 
 /// Backward-compatible alias for LoRA specs.
@@ -132,6 +143,7 @@ impl OverlaySpec {
             side: None,
             apply: Apply::Auto,
             adapter_config: true,
+            blocks: Vec::new(),
         }
     }
 

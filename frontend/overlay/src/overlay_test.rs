@@ -522,6 +522,7 @@ fn alpha_metadata() {
             name: name.into(),
             scale: 1.,
             revision: None,
+            blocks: Vec::new(),
         };
         lora_scale(&catalog.select(&[pick], Policy::Merged).unwrap().specs[0])
     };

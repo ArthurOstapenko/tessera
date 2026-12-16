@@ -3,6 +3,7 @@
 use crate::alpha::MetaAlpha;
 use crate::delta::{Adapter, Axis, Delta, Half};
 use crate::names::Modules;
+use crate::spec::{Block, glob_match};
 use crate::{EntryKind, Failure, Mode, OverlayEntry, OverlaySpec, Source};
 use std::collections::{BTreeMap, HashMap};
 
@@ -208,6 +209,31 @@ fn check_mode(mode: Mode, kind: &EntryKind, stem: &str, scale: f32) -> Result<()
         return Err(format!("replace `{stem}` does not take scale={scale}").into());
     }
     Ok(())
+}
+
+/// Each module's scale: the first matching block's, else `scale`.
+fn block_scales(blocks: &[Block], stems: &[&str], scale: f32) -> Result<Vec<f32>, Failure> {
+    let mut out = vec![scale; stems.len()];
+    let mut taken = vec![false; stems.len()];
+    for block in blocks {
+        let (mut matched, mut claimed) = (false, false);
+        for (at, stem) in stems.iter().enumerate() {
+            if glob_match(&block.glob, stem) {
+                matched = true;
+                if !taken[at] {
+                    (out[at], taken[at], claimed) = (block.scale, true, true);
+                }
+            }
+        }
+        let glob = &block.glob;
+        if !matched {
+            return Err(format!("block `{glob}` fits none of this LoRA's modules").into());
+        }
+        if !claimed {
+            return Err(format!("block `{glob}` matches only modules of earlier blocks").into());
+        }
+    }
+    Ok(out)
 }
 
 /// Alpha from the tensor, the file metadata, else the rank.
@@ -543,10 +569,11 @@ pub(crate) fn parse_entries(
             return Err(format!("`{other}` and `{stem}` both name `{module}`").into());
         }
     }
+    let stems: Vec<&str> = named.keys().map(String::as_str).collect();
+    let scales = block_scales(&spec.blocks, &stems, spec.scale)?;
     let mut out = Vec::new();
     let (mut has_replace, mut has_other) = (false, false);
-    let scale = spec.scale;
-    for (module, stem) in &named {
+    for ((module, stem), scale) in named.iter().zip(scales) {
         let e = &raw[*stem];
         let (kind, lora) = weight_kind(src, meta, (stem, e), scale)?;
         let kind = match (kind, e.get("magnitude")) {

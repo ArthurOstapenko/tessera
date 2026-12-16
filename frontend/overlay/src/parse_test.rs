@@ -53,6 +53,29 @@ fn names_modules() {
     assert!(err.contains("both name `layers.0.attention.qkv`"), "{err}");
 }
 
+/// The first matching block sets a module's scale.
+#[test]
+fn scales_blocks() {
+    let dir = Scratch::new("overlay-blocks");
+    let scales = |blocks: &str| {
+        let mut spec = OverlaySpec::new(dir.join("lora.safetensors"), 0.5);
+        spec.blocks = serde_json::from_str(blocks).unwrap();
+        let file = kohya(&["l.0.q", "l.0.k", "l.1.w"], &spec, None)?;
+        let found = file.entries().iter().map(|e| e.kind.scale());
+        Ok::<_, String>(found.collect::<Vec<_>>())
+    };
+    let first = scales(r#"[{"glob": "*.q", "scale": 3}, {"glob": "l.0.*", "scale": 2}]"#);
+    assert_eq!(first, Ok(vec![Some(2.), Some(3.), Some(0.5)]));
+    let shadowed = scales(r#"[{"glob": "l.0.*", "scale": 2}, {"glob": "*.q", "scale": 3}]"#);
+    assert!(
+        shadowed
+            .unwrap_err()
+            .contains("`*.q` matches only modules of earlier")
+    );
+    let none = scales(r#"[{"glob": "l.9.*", "scale": 1}]"#).unwrap_err();
+    assert!(none.contains("`l.9.*` fits none of"), "{none}");
+}
+
 /// LoKr, LoHa and DoRA alpha rules and refusals.
 #[test]
 fn parses_lycoris() {
