@@ -351,15 +351,3 @@ pub fn define_prefix<'a>(
     }
     Ok(out)
 }
-
-/// `text` after a `#define` for each of `defines` it names.
-pub fn with_defines(text: &'static str, defines: &[(&'static str, usize)]) -> &'static str {
-    let mut named = Vec::new();
-    for &(name, value) in defines {
-        if text.contains(name) {
-            named.push((name, value.to_string()));
-        }
-    }
-    let prefix = define_prefix(named.iter().map(|(name, value)| (*name, value.as_str())));
-    prefixed(&prefix.expect("plan defines are valid"), text)
-}

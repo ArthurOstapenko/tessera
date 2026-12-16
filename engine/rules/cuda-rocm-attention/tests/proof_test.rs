@@ -29,7 +29,7 @@ fn record(arch: &str, g: &Graph, sizes: [u64; 2], c: Compute, pins: &Pins) -> St
         writeln!(out, "{i} {} {} {entry}", s.rule, s.kernel.name()).unwrap();
         writeln!(out, "{:?}", s.launches()).unwrap();
         if asm {
-            out += &entry_asm(backend.name(), arch, &kernel_text(s, backend, &[]), &entry);
+            out += &entry_asm(backend.name(), arch, &kernel_text(s, backend), &entry);
         }
     }
     out

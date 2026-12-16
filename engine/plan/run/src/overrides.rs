@@ -121,10 +121,10 @@ pub fn entry(source: &Source) -> &str {
     source.entry()
 }
 
-/// The text a GPU runner compiles for `step` after `defines`.
-pub fn text(step: &Step, backend: Backend, defines: &[(&'static str, usize)]) -> String {
+/// The text a GPU runner compiles for `step` on `backend`.
+pub fn text(step: &Step, backend: Backend) -> String {
     let source = step.kernel.source();
-    match (&source, fixed_text(&source, backend, defines)) {
+    match (&source, fixed_text(&source, backend)) {
         (Source::Made(body), _) => body.text().bounded(Dialect::of(backend), Some(group(step))),
         (_, fixed) => fixed.unwrap_or_default().0.to_string(),
     }

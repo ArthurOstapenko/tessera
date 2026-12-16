@@ -695,7 +695,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let n = plan.steps.len();
         let (mut kernels, mut waits) = (Vec::with_capacity(n), Vec::with_capacity(n));
         let (mut ids, mut planned_marked) = (Vec::with_capacity(n), Vec::with_capacity(n));
-        let jobs = (self.compiled).pending(plan, D::BACKEND, |j| super::build::ready(ctx, j));
+        let jobs =
+            (self.compiled).pending(&plan.steps, D::BACKEND, |j| super::build::ready(ctx, j));
         let ready = plan.steps.len().saturating_sub(jobs.len());
         self.build_jobs(&jobs, ready)?;
         for (i, step) in plan.steps.iter().enumerate() {
@@ -708,7 +709,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 };
             let made = |s: &str, e: &str| -> Result<_, Error> { Ok(ctx.compile(s, e)?) };
             // Generated and `pdl` kernels wait on `griddepcontrol`.
-            let got = (self.compiled).get(step, &plan.defines, D::BACKEND, fixed, made)?;
+            let got = self.compiled.get(step, D::BACKEND, fixed, made)?;
             kernels.push(got.kernel);
             waits.push(got.waits);
             ids.push(got.id);
@@ -781,7 +782,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 self.entries.push((entry.to_string(), i));
             }
             if variants.insert((source.hash(), kernels::group(step))) {
-                files.know(entry, &overrides::text(step, D::BACKEND, &plan.defines));
+                files.know(entry, &overrides::text(step, D::BACKEND));
             }
         }
         files.want(self.entries.iter().map(|(e, _)| e.as_str()));
@@ -802,7 +803,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         };
         let mut written = Vec::new();
         for (entry, step) in &self.entries {
-            let text = overrides::text(&plan.steps[*step], D::BACKEND, &plan.defines);
+            let text = overrides::text(&plan.steps[*step], D::BACKEND);
             written.extend(files.write(entry, &text)?);
         }
         Ok(written)

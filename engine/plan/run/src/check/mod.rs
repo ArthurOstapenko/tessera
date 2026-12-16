@@ -341,18 +341,14 @@ fn compile_groups(entries: &[Collected]) -> BTreeMap<GroupKey<'_>, Vec<usize>> {
     groups
 }
 
-fn collect_step(
-    step: &Step,
-    defines: &[(&'static str, usize)],
-    out: &mut BTreeMap<(String, String), Collected>,
-) {
+fn collect_step(step: &Step, out: &mut BTreeMap<(String, String), Collected>) {
     let src = step.kernel.source();
     let entry = overrides::entry(&src).to_string();
     let kind = match src {
         Source::Fixed { .. } => "fixed",
         Source::Made(_) => "made",
     };
-    let source = overrides::text(step, Backend::Cuda, defines);
+    let source = overrides::text(step, Backend::Cuda);
     if entry.is_empty() && source.is_empty() {
         return;
     }
@@ -387,7 +383,7 @@ fn collect_step(
 
 fn collect_plan(plan: &Plan, out: &mut BTreeMap<(String, String), Collected>) {
     for step in &plan.steps {
-        collect_step(step, &plan.defines, out);
+        collect_step(step, out);
     }
 }
 

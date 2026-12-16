@@ -127,7 +127,7 @@ fn planned(backend: Backend, keep: impl Fn(&str) -> bool) -> BTreeMap<String, BT
                     continue;
                 };
                 for step in &plan.steps {
-                    let text = kernel_text(step, backend, &plan.defines);
+                    let text = kernel_text(step, backend);
                     texts.entry(text).or_default().insert(platform.arch.clone());
                 }
             }
