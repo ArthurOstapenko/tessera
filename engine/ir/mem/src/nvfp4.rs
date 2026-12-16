@@ -176,7 +176,7 @@ impl Form for Nvfp4Mma {
     }
 
     fn pack_shape(&self, shape: &[usize], data: &[f32]) -> Vec<u8> {
-        let k = shape.last().copied().unwrap_or(0);
+        let k = *shape.last().expect("a shape");
         if data.is_empty() {
             return vec![0; HEAD];
         }

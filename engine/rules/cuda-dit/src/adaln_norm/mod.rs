@@ -281,7 +281,7 @@ fn peel_vec(tree: &Tree, v: T, width: usize) -> Option<VecMod> {
             && let Some(ln) = tree.eval(len).and_then(|x| usize::try_from(x).ok())
             && ln == width
             && st.is_multiple_of(VEC)
-            && st + width <= *sh.last().unwrap_or(&0)
+            && st + width <= sh[*axis as usize]
         {
             while !tree.root(src)
                 && matches!(tree.node(src).term, Term::Op(Op::View(View::Reshape(_))))
