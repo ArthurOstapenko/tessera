@@ -2,7 +2,7 @@
 
 use crate::http::Refused;
 use crate::ideogram::intake::{Job, Piece};
-use crate::ideogram::magic::mode::{has_adapter, open_engine, plan_local, ready_adapter};
+use crate::ideogram::magic::mode::{has_adapter, open_engine, plan_local, ready_adapter, rewriter};
 use crate::ideogram::magic::{Ask, Fault, MagicEngine, Rewrite, lowest_terms_aspect};
 use crate::ideogram::overlap::pipelined;
 use crate::ideogram::queue::{Queue, Ticket, Work};
@@ -402,6 +402,9 @@ impl Ideogram46 {
         rules.dimensions(&weights.dit.config, offload);
         rules.vae_host = weights.vae_host;
         rules.local = local;
+        if let MagicMode::Remote { .. } = opts.magic_mode {
+            rules.remote = Some(Arc::new(rewriter(&dir, &overrides.under("text_encoder"))?));
+        }
         rules.catalog = opts
             .adapters
             .directory

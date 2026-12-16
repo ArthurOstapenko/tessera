@@ -440,18 +440,23 @@ impl std::fmt::Display for Unavailable {
 
 impl std::error::Error for Unavailable {}
 
-/// Adapter templates, tokenizer and per-sequence KV capacity.
-pub(crate) struct LocalContext {
+/// The LoRA rewriter's tokenizer, system prompts and context rows.
+pub(crate) struct Rewriter {
     pub(crate) tokenizer: Hf,
     pub(crate) prompts: SystemPrompts,
-    pub(crate) initial: usize,
     pub(crate) limit: usize,
+}
+
+/// The local rewriter and its per-sequence KV capacity.
+pub(crate) struct LocalContext {
+    pub(crate) rewriter: Rewriter,
+    pub(crate) initial: usize,
     pub(crate) spare: usize,
     pub(crate) row_bytes: u64,
     pub(crate) visual_width: u64,
 }
 
-impl LocalContext {
+impl Rewriter {
     /// Merged tokens replacing each image placeholder.
     fn image_rows((w, h): (usize, usize)) -> Result<usize, Error> {
         let side = REFERENCE_MAX_SIDE_PX;
@@ -462,19 +467,6 @@ impl LocalContext {
             return Err(format!("image needs {merged} merged tokens, above {IMAGE_TOKENS}").into());
         }
         Ok(merged)
-    }
-
-    /// Two F32 embedding copies, including deepstack features.
-    pub(super) fn visual_bytes(&self, refs: &[(usize, usize)]) -> Result<u64, Error> {
-        let mut rows = 0u64;
-        for &size in refs {
-            rows = rows
-                .checked_add(Self::image_rows(size)? as u64)
-                .ok_or("Magic Prompt vision row overflow")?;
-        }
-        rows.checked_mul(self.visual_width)
-            .and_then(|n| n.checked_mul(2 * size_of::<f32>() as u64))
-            .ok_or_else(|| "Magic Prompt embedding size overflow".into())
     }
 
     fn turn(
@@ -491,7 +483,7 @@ impl LocalContext {
         }
         if rows > self.limit {
             return Err(Unavailable(format!(
-                "local Magic Prompt needs {rows} rows including {most} written tokens, above {} available",
+                "Magic Prompt needs {rows} rows including {most} written tokens, above {} available",
                 self.limit
             )).into());
         }
@@ -524,6 +516,21 @@ impl LocalContext {
         };
         Ok(self.turn([system, &user], refs, most)?.1)
     }
+}
+
+impl LocalContext {
+    /// Two F32 embedding copies, including deepstack features.
+    pub(super) fn visual_bytes(&self, refs: &[(usize, usize)]) -> Result<u64, Error> {
+        let mut rows = 0u64;
+        for &size in refs {
+            rows = rows
+                .checked_add(Rewriter::image_rows(size)? as u64)
+                .ok_or("Magic Prompt vision row overflow")?;
+        }
+        rows.checked_mul(self.visual_width)
+            .and_then(|n| n.checked_mul(2 * size_of::<f32>() as u64))
+            .ok_or_else(|| "Magic Prompt embedding size overflow".into())
+    }
 
     /// Round growth to one image when memory allows.
     pub(super) fn capacity(
@@ -536,10 +543,11 @@ impl LocalContext {
             return Ok(now);
         }
         let limit = match free {
-            Some(bytes) => self
-                .limit
-                .min(now.saturating_add((bytes / self.row_bytes) as usize)),
-            None => self.limit,
+            Some(bytes) => {
+                let rows = now.saturating_add((bytes / self.row_bytes) as usize);
+                self.rewriter.limit.min(rows)
+            }
+            None => self.rewriter.limit,
         };
         if need > limit {
             return Err(Unavailable(format!(

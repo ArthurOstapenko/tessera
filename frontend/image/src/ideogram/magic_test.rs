@@ -185,10 +185,12 @@ fn tokenizer() -> Hf {
 /// A local context of `limit` rows, with empty system prompts.
 fn local_plan(limit: usize) -> LocalContext {
     LocalContext {
-        tokenizer: tokenizer(),
-        prompts: SystemPrompts::default(),
+        rewriter: super::magic::Rewriter {
+            tokenizer: tokenizer(),
+            prompts: SystemPrompts::default(),
+            limit,
+        },
         initial: 5120,
-        limit,
         spare: 0,
         row_bytes: 8,
         visual_width: 4 * 4096,
@@ -243,7 +245,7 @@ fn discrete_magic_room() {
     let (memory, headroom) = (48_000_000_000, 9_000_000_000);
     let room = plan(memory, headroom).unwrap().1;
     // Too few rows for the caption call.
-    let rows = (room.limit - 5000) as u64 * room.row_bytes;
+    let rows = (room.rewriter.limit - 5000) as u64 * room.row_bytes;
     assert!(plan(memory - rows, headroom).is_err());
     // Auto turns an open failure into "off" only at startup.
     let (settings, progress) = (Default::default(), Default::default());
@@ -255,7 +257,8 @@ fn discrete_magic_room() {
 fn local_context() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let mut plan = local_plan(32768);
-    let check = |text: &str, n| plan.check(text, "1:1", &vec![(1024, 1024); n]).unwrap();
+    let fits = |text: &str, refs: &[_]| plan.rewriter.check(text, "1:1", refs);
+    let check = |text: &str, n| fits(text, &vec![(1024, 1024); n]).unwrap();
     let now = plan.initial;
     assert_eq!(plan.capacity(now, check("cat", 0), Some(0)).unwrap(), now);
     assert!(check(&" cat".repeat(1200), 0) > now);
@@ -267,7 +270,7 @@ fn local_context() {
         assert!(plan.capacity(now, rows, Some(free - 1)).is_err());
     }
     let rows = check("edit", 1);
-    let wide = plan.check("edit", "1:1", &[(4096, 2048)]).unwrap();
+    let wide = fits("edit", &[(4096, 2048)]).unwrap();
     assert_eq!(wide, rows - 512);
     let bytes = plan.visual_bytes(&[(4096, 2048), (1024, 1024)]).unwrap();
     assert_eq!(bytes, (512 + 1024) * 4 * 4096 * 8);
@@ -279,8 +282,8 @@ fn local_context() {
     assert_eq!(retry(now - 1), None);
     assert!(stopped.load(Ordering::Acquire));
     // A caption call reads a brief and writes a caption.
-    assert!(local_plan(8192).check("cat", "1:1", &[]).is_err());
-    plan.limit = 10_000;
+    assert!(local_plan(8192).rewriter.check("cat", "1:1", &[]).is_err());
+    plan.rewriter.limit = 10_000;
     let mut rules = Rules::new(Default::default(), 4096, Ok(()), Arc::new(tokenizer()));
     rules.local = Some(Arc::new(plan));
     // Auto skips Magic Prompt for the long edit alone.
@@ -300,8 +303,10 @@ fn local_context() {
     (req.extras, req.prompt, req.batch) = (Default::default(), " cat".repeat(7000), Vec::new());
     assert!(model_plan(&req, &rules, true).is_err());
     rules.opts.magic_mode = remote();
-    rules.local = None;
-    assert!(model_plan(&req, &rules, true).unwrap().use_magic);
+    let local = Arc::into_inner(rules.local.take().unwrap()).unwrap();
+    rules.remote = Some(Arc::new(local.rewriter));
+    let err = model_plan(&req, &rules, true).unwrap_err();
+    assert!(err.to_string().contains("rows"));
 }
 
 #[cfg(feature = "guided")]

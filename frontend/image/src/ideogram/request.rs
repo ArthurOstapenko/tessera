@@ -3,7 +3,8 @@
 use super::MaskMode;
 use super::step::{COND_BUCKET, modulation_rows};
 use crate::ideogram::magic::{
-    LocalContext, REFERENCE_MAX_SIDE_PX, control_token, lowest_terms_aspect, thumb::thumbnail_size,
+    LocalContext, REFERENCE_MAX_SIDE_PX, Rewriter, control_token, lowest_terms_aspect,
+    thumb::thumbnail_size,
 };
 use crate::ideogram::pipeline::IdeogramOptions;
 use crate::ideogram::queue::{Memory, units};
@@ -147,6 +148,8 @@ pub(crate) struct Rules {
     magic_failure: Arc<OnceLock<&'static str>>,
     pub(crate) tokenizer: Arc<Hf>,
     pub(super) local: Option<Arc<LocalContext>>,
+    /// The `--magic-prompt-url` rewriter's bounds.
+    pub(super) remote: Option<Arc<Rewriter>>,
     pub(super) catalog: Option<tessera_overlay::adapters::Catalog>,
     pub(super) vae_host: [u64; 2],
     /// Device bytes per stage, on a discrete card.
@@ -177,6 +180,7 @@ impl Rules {
             magic_failure,
             tokenizer,
             local: None,
+            remote: None,
             catalog: None,
             vae_host: [0; 2],
             device: None,
@@ -641,11 +645,12 @@ fn plan(req: &Request, rules: &Rules, render: bool, only: bool) -> Result<Plan, 
         ));
     }
     let mut skips = vec![None; all.len()];
-    if use_magic && let Some(local) = &rules.local {
+    let local = rules.local.as_deref().map(|l| &l.rewriter);
+    if use_magic && let Some(rewriter) = local.or(rules.remote.as_deref()) {
         let ar = lowest_terms_aspect(w, h)?;
         let auto = magic.is_none() && o.magic_mode == super::pipeline::MagicMode::Auto;
         for (k, (&(prompt, _), sizes)) in all.iter().zip(&ref_sizes).enumerate() {
-            match local.check(prompt, &ar, sizes) {
+            match rewriter.check(prompt, &ar, sizes) {
                 Ok(_) => {}
                 Err(e) if auto => skips[k] = Some(e.to_string()),
                 Err(e) => return Err(invalid(e.to_string(), "prompt")),

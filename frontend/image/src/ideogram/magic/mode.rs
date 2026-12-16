@@ -2,7 +2,7 @@
 
 use super::{
     BRIEF_TOKENS, HostedMagicPrompt, IMAGE_TOKENS, LocalContext, LocalMagicPrompt, MagicEngine,
-    PRESETS, Preset, RAW_TOKENS, RemoteMagicPrompt, SystemPrompts, chat_text,
+    PRESETS, Preset, RAW_TOKENS, RemoteMagicPrompt, Rewriter, SystemPrompts, chat_text,
 };
 use crate::ideogram::pipeline::IdeogramOptions;
 use minijinja::syntax::SyntaxConfig;
@@ -387,6 +387,19 @@ pub(crate) fn plan_local(
     }
 }
 
+/// The rewriter's tokenizer and system prompts, with the model's positions.
+pub(crate) fn rewriter(dir: &Path, overrides: &Overrides) -> Result<Rewriter, Error> {
+    let config = dir.join("text_encoder").join("config.json");
+    let cfg: Value = serde_json::from_str(&overrides.merged("config.json", &config)?)?;
+    let max = cfg["text_config"]["max_position_embeddings"].as_u64();
+    let adapter = dir.join(LORA_SUBFOLDER);
+    Ok(Rewriter {
+        tokenizer: Hf::open_dir(&adapter)?,
+        prompts: SystemPrompts::load(&adapter)?,
+        limit: max.ok_or("text encoder config has no max_position_embeddings")? as usize,
+    })
+}
+
 /// Initial local allocation and bounds for lazy KV growth.
 pub(crate) fn planned_bytes(
     dir: &Path,
@@ -419,12 +432,11 @@ pub(crate) fn planned_bytes(
     let blocks = depth * (4 * vh * vh + 2 * vh * n(v, "intermediate_size")?);
     let hidden = n(v, "out_hidden_size")?;
     let vision = blocks + mergers * merged * (merged + hidden);
-    let adapter = dir.join(LORA_SUBFOLDER);
-    let prompts = SystemPrompts::load(&adapter)?;
-    let tokenizer = Hf::open_dir(&adapter)?;
+    let mut rewriter = rewriter(dir, overrides)?;
     let mut system = 0;
-    for text in prompts.all() {
-        system = system.max(tokenizer.encode_special(&chat_text(text, "", 0))?.len());
+    for text in rewriter.prompts.all() {
+        let ids = rewriter.tokenizer.encode_special(&chat_text(text, "", 0))?;
+        system = system.max(ids.len());
     }
     let (slots, spare) = match opts.magic_prefix_cache {
         true => (1, system),
@@ -438,7 +450,7 @@ pub(crate) fn planned_bytes(
         + form(&opts.magic_head_dtype)?.bytes(vocab * h)
         + form("bf16")?.bytes(vocab * h + vision);
     let fixed = weights as u64 + spare as u64 * row;
-    let max = n(t, "max_position_embeddings")?;
+    let max = rewriter.limit;
     let base = (system + BRIEF_TOKENS.max(RAW_TOKENS))
         .next_multiple_of(IMAGE_TOKENS)
         .min(max);
@@ -459,18 +471,16 @@ pub(crate) fn planned_bytes(
     let rows = available
         .checked_div(row_bytes)
         .ok_or("empty Magic Prompt KV layout")?;
-    let limit = max.min(rows as usize);
-    let initial = base.min(limit);
+    rewriter.limit = max.min(rows as usize);
+    let initial = base.min(rewriter.limit);
     let context = LocalContext {
-        tokenizer,
-        prompts,
+        rewriter,
         initial,
-        limit,
         spare,
         row_bytes,
         visual_width: (mergers * hidden) as u64,
     };
     // The shortest text-to-image request must fit both calls.
-    context.check("", "1:1", &[])?;
+    context.rewriter.check("", "1:1", &[])?;
     Ok((fixed + initial as u64 * row_bytes, context))
 }

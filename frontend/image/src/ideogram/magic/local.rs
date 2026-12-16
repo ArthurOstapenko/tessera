@@ -444,7 +444,7 @@ impl LocalMagicPrompt {
         if ask.sizes.len() != ask.references.len() {
             return Err("magic prompt reference sizes do not match the images".into());
         }
-        let (ids, rows) = self.plan.turn(text, ask.sizes, limit.tokens)?;
+        let (ids, rows) = self.plan.rewriter.turn(text, ask.sizes, limit.tokens)?;
         let (tx, rx) = mpsc::channel();
         let stopped = || {
             self.stopped.store(true, Ordering::Release);
@@ -477,7 +477,7 @@ impl LocalMagicPrompt {
             sizes: &[(256, 256)],
             ..Ask::default()
         };
-        let prompts = &self.plan.prompts;
+        let prompts = &self.plan.rewriter.prompts;
         for (kind, system, ask) in [
             (
                 CallKind::Brief,
@@ -502,6 +502,6 @@ impl LocalMagicPrompt {
     pub fn expand(&self, ask: &Ask, accept: &Accept) -> Result<Expansion, Error> {
         let call =
             |kind, text: [&str; 2], seed, limit| self.generate(kind, text, ask, (seed, limit));
-        expand_as_trained(&call, &self.plan.prompts, ask, accept)
+        expand_as_trained(&call, &self.plan.rewriter.prompts, ask, accept)
     }
 }
