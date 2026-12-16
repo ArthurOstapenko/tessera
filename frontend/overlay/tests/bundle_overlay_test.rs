@@ -98,14 +98,10 @@ fn merges_and_rewrites() {
     let forced_merge = parse(&format!("path={},apply=merge", ov.display()));
     assert!(apply_overlays(mk(make_q(), q_pins.clone()), &[forced_merge]).is_err());
     let rep = tessera_testkit::scratch("bundle_overlay_rep.safetensors");
-    write_st(
-        &rep,
-        &[(
-            "layers.1.self_attn.o_proj.weight",
-            &[d, d],
-            &vec![0.1f32; d * d],
-        )],
-    );
+    let o_proj = "layers.1.self_attn.o_proj.weight";
+    St::default()
+        .f32(o_proj, &[d, d], &vec![0.1f32; d * d])
+        .write(&rep);
     let cleared = apply_overlays(
         mk(make_q(), q_pins.clone()),
         &[specs[0].clone(), OverlaySpec::new(&rep, 1.0)],
@@ -190,13 +186,11 @@ fn swap_factors() {
         a[0] = 1.;
         let mut b = vec![0.; rows];
         b[0] = 1.;
-        write_st(
-            &path,
-            &[
-                (&format!("{name}.lora_A.weight"), &[1, cols], &a),
-                (&format!("{name}.lora_B.weight"), &[rows, 1], &b),
-            ],
-        );
+        let [down, up] = ["A", "B"].map(|ab| format!("{name}.lora_{ab}.weight"));
+        St::default()
+            .f32(&down, &[1, cols], &a)
+            .f32(&up, &[rows, 1], &b)
+            .write(&path);
         OverlaySpec::new(path, 1.)
     };
     let mut specs = [

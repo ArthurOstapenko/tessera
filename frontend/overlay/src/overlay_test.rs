@@ -311,14 +311,12 @@ fn merges_spectral_and_replace() {
         &[OverlaySpec::new(pt, 1.0), OverlaySpec::new(rep, 1.0)],
     )
     .unwrap();
+    let wo = |layer| format!("layers.{layer}.attention.wo.weight");
     assert_eq!(
-        merged.floats("layers.14.attention.wo.weight").unwrap(),
-        vec![4.0, 8.0, 3.0, 4.0, 5.0, 6.0]
+        merged.floats(&wo(14)).unwrap(),
+        [4.0, 8.0, 3.0, 4.0, 5.0, 6.0]
     );
-    assert_eq!(
-        merged.packed("layers.15.attention.wo.weight").unwrap(),
-        bf16_bytes(&[9.0; 6])
-    );
+    assert_eq!(merged.packed(&wo(15)).unwrap(), bf16_bytes(&[9.0; 6]));
 }
 
 #[test]
