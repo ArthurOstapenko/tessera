@@ -8,7 +8,6 @@ const CHANGE_THRESHOLD: f32 = 15.0;
 const BLUR_SIGMA: f32 = 8.0;
 const FEATHER: f32 = 60.0;
 const PARALLEL_PIXELS: usize = 65_536;
-const MAX_THREADS: usize = 16;
 
 /// OpenCV `DIST_L2` 5x5 chamfer weights in 16.16 fixed point.
 const DT_HV: u32 = 65_536;
@@ -97,7 +96,6 @@ fn worker_count(pixels: usize, units: usize) -> usize {
     }
     std::thread::available_parallelism()
         .map_or(1, |n| n.get())
-        .min(MAX_THREADS)
         .min(units)
 }
 
