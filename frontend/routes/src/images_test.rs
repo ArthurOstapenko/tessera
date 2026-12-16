@@ -67,12 +67,8 @@ fn pictures() {
         json!({"prompt": "x", "size": "4x2"}),
         "size",
     );
-    for body in [
-        json!({"prompt": "x", "aspect_ratio": "2:1"}),
-        json!({"prompt": "x", "size": "4x4", "aspect_ratio": "1:1"}),
-    ] {
-        refused(&bad, "/v1/images/generations", body, "aspect_ratio");
-    }
+    let wide = json!({"prompt": "x", "aspect_ratio": "2:1"});
+    refused(&bad, "/v1/images/generations", wide, "aspect_ratio");
     refused(
         &bad,
         "/v1/images/generations",

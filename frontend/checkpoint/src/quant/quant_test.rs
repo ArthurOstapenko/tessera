@@ -461,7 +461,6 @@ fn pairs_nf4_and_fp8() {
         .collect();
     let absmax = [2.0f32, 0.5];
     let qstate = br#"{"quant_type":"nf4","blocksize":8,"dtype":"float32","shape":[4,4]}"#.to_vec();
-
     // Double-quantized absmax [2, 4], blocksize 4, nested bs 2.
     let n_map: Vec<f32> = (0..256).map(|i| (i as f32) / 255.0).collect();
     let n_abs = [4.0f32];
