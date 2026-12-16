@@ -4,6 +4,30 @@ use crate::Failure;
 use crate::merge::Side;
 use std::path::{Path, PathBuf};
 
+/// Whether `name` is an `ema` or `checkpoint-N` trainer folder.
+pub(crate) fn trainer_folder(name: &str) -> bool {
+    let step = name.strip_prefix("checkpoint-");
+    name == "ema" || step.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Trainer folders in `dir`: `ema`, then checkpoints by step.
+fn trainer_folders(dir: &Path) -> Result<Vec<String>, Failure> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type()?.is_dir() && trainer_folder(&name) {
+            found.push(name);
+        }
+    }
+    let step = |n: &String| {
+        n.strip_prefix("checkpoint-")
+            .map(|s| s.parse::<u128>().ok())
+    };
+    found.sort_by_key(|n| (step(n), n.clone()));
+    Ok(found)
+}
+
 /// Overlay operation kind.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -176,7 +200,15 @@ impl OverlaySpec {
         found.sort();
         match found.as_slice() {
             [one] => Ok(one.clone()),
-            [] => Err(format!("no overlay file in {}", self.path.display()).into()),
+            [] => {
+                let at = self.path.display();
+                let folders = trainer_folders(&self.path)?;
+                if folders.is_empty() {
+                    return Err(format!("no overlay file in {at}").into());
+                }
+                let list = folders.join(", ");
+                Err(format!("no overlay file in {at}: pass one of its folders {list}").into())
+            }
             many => {
                 let names: Vec<String> = many
                     .iter()

@@ -1,6 +1,7 @@
 //! Request-scoped adapter selections and versioned resident sets.
 
 use crate::alpha::ADAPTER_CONFIG;
+use crate::spec::trainer_folder;
 use crate::{Failure, Mode, Modules, OverlayFile, OverlaySpec};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -226,6 +227,11 @@ impl Source {
     }
 }
 
+/// A directory, not a link to one.
+fn real_dir(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|m| m.is_dir())
+}
+
 /// Server-owned files. Request names never contain paths.
 #[derive(Clone, Debug)]
 pub struct Catalog {
@@ -254,19 +260,40 @@ impl Catalog {
         }
     }
 
+    /// A top name, then `ema`, `checkpoint-N` or `checkpoint-N/ema`.
     fn path(&self, name: &str) -> Result<PathBuf, Failure> {
-        if name.is_empty()
-            || name.starts_with('.')
-            || !name
+        let (top, folders) = match name.split_once('/') {
+            Some((top, rest)) => (top, rest.split('/').collect()),
+            None => (name, Vec::new()),
+        };
+        let nested = match folders.as_slice() {
+            [] => true,
+            [one] => trainer_folder(one),
+            [step, "ema"] => *step != "ema" && trainer_folder(step),
+            _ => false,
+        };
+        if top.is_empty()
+            || top.starts_with('.')
+            || !top
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+            || !nested
         {
-            return Err("expected an adapter name, without a path".into());
+            return Err("expected an adapter name, alone or with /ema, \
+                /checkpoint-N or /checkpoint-N/ema"
+                .into());
         }
-        let flat = self.root.join(format!("{name}.safetensors"));
-        let dir = self.root.join(name);
-        let mut paths = vec![flat];
-        if dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        let mut dir = self.root.join(top);
+        let mut paths = Vec::new();
+        if folders.is_empty() {
+            paths.push(self.root.join(format!("{top}.safetensors")));
+        }
+        let mut real = real_dir(&dir);
+        for folder in folders {
+            dir.push(folder);
+            real = real && real_dir(&dir);
+        }
+        if real {
             paths.push(dir.join("adapter_model.safetensors"));
             paths.push(dir.join("pytorch_lora_weights.safetensors"));
         }
@@ -277,6 +304,25 @@ impl Catalog {
         Ok(paths.remove(0))
     }
 
+    /// Trainer folders below the top folder `top`, as names.
+    fn nested(&self, top: &str) -> Result<Vec<String>, Failure> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(self.root.join(top))? {
+            let item = entry?;
+            let Ok(folder) = item.file_name().into_string() else {
+                continue;
+            };
+            if !item.file_type()?.is_dir() || !trainer_folder(&folder) {
+                continue;
+            }
+            out.push(format!("{top}/{folder}"));
+            if folder != "ema" {
+                out.push(format!("{top}/{folder}/ema"));
+            }
+        }
+        Ok(out)
+    }
+
     pub fn names(&self) -> Result<Vec<String>, Failure> {
         let mut names = Vec::new();
         for entry in fs::read_dir(&self.root)? {
@@ -284,15 +330,17 @@ impl Catalog {
             let Ok(file) = item.file_name().into_string() else {
                 continue;
             };
-            let name = if item.file_type()?.is_dir() {
-                &file
+            let mut found = Vec::new();
+            if item.file_type()?.is_dir() {
+                found.extend(self.nested(&file)?);
+                found.push(file);
             } else if let Some(stem) = file.strip_suffix(".safetensors") {
-                stem
-            } else {
-                continue;
-            };
-            if self.path(name).is_ok() {
-                names.push(name.to_owned());
+                found.push(stem.to_owned());
+            }
+            for name in found {
+                if self.path(&name).is_ok() {
+                    names.push(name);
+                }
             }
         }
         names.sort();

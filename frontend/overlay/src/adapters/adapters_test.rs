@@ -65,6 +65,42 @@ fn catalog_versions() {
     assert!(choose(&b.choices).is_err());
 }
 
+/// Trainer folders: `ema`, `checkpoint-N` and `checkpoint-N/ema` only.
+#[test]
+fn trainer_folders() {
+    let dir = Scratch::new("lora-trainer");
+    let nested = ["run/checkpoint-5", "run/checkpoint-5/ema", "run/ema"];
+    for folder in nested.iter().chain(&["run/other"]) {
+        let folder = dir.join(folder);
+        fs::create_dir_all(&folder).unwrap();
+        lora(&folder.join("pytorch_lora_weights.safetensors"), 1.);
+    }
+    let catalog = Catalog::open(&dir).unwrap();
+    assert_eq!(catalog.names().unwrap(), nested);
+    let choose = |name: &str| catalog.select(&[pick(name, 1.)], Policy::Merged);
+    for name in nested {
+        let path = &choose(name).unwrap().specs[0].path;
+        assert!(path.starts_with(dir.join(name)));
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.join("run/ema"), dir.join("run/checkpoint-9")).unwrap();
+    for bad in [
+        "run/other",
+        "run/../run/ema",
+        "run/ema/ema",
+        "/run",
+        "run",
+        "run/checkpoint-9",
+    ] {
+        assert!(choose(bad).is_err(), "{bad}");
+    }
+    let err = OverlaySpec::new(dir.join("run"), 1.).resolve().unwrap_err();
+    assert!(
+        err.to_string().ends_with("folders ema, checkpoint-5"),
+        "{err}"
+    );
+}
+
 #[test]
 fn evict_by_name() {
     let mut store = Pool::new(10);
