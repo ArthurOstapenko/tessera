@@ -648,7 +648,7 @@ where
     let (host, port) = (probe.host.clone(), probe.port);
     let port_file = probe.port_file.take();
     let ready_models: Arc<OnceLock<Models>> = Arc::new(OnceLock::new());
-    // Painters that take edits, once loaded, take large uploads.
+    // Loading image servers answer large edits with 503, not 413.
     let mut upload = None;
     for o in std::iter::once(&probe).chain(&probe.also) {
         if o.task == "image" {
@@ -663,7 +663,7 @@ where
         exempt: &tessera_routes::HEALTH,
         refuse: Arc::new(move |request: &_| check_auth(key.as_deref()?, request)),
         uploads: tessera_image::http::UPLOADS,
-        max_upload: Arc::new(move || upload.filter(|_| ready.get().is_some_and(edits))),
+        max_upload: Arc::new(move || upload.filter(|_| edits(ready.get()))),
         cors: probe.cors_origin.clone(),
         openai: &[tessera_routes::IMAGES],
         ..Default::default()
@@ -845,13 +845,15 @@ fn form_name(value: &str, ok: impl Fn(Form) -> bool) -> Option<String> {
     Some(form.name().into())
 }
 
-/// Whether a loaded painter takes edit uploads.
-fn edits(models: &Models) -> bool {
+/// Whether large edits pass: nothing loaded, or a painter edits.
+fn edits(models: Option<&Models>) -> bool {
     let takes = |m: &tessera_routes::Model| m.image.as_ref().is_some_and(|p| p.supports_edits());
-    models
-        .named
-        .iter()
-        .any(|(_, slot)| slot.get().is_some_and(takes))
+    let Some(models) = models else {
+        return true;
+    };
+    let mut loaded = models.named.iter().filter_map(|(_, slot)| slot.get());
+    let first = loaded.next();
+    first.is_none_or(takes) || loaded.any(takes)
 }
 
 /// Checks `Authorization: Bearer` or `x-api-key` on non-health routes.
