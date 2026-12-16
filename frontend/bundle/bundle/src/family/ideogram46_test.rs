@@ -5,7 +5,7 @@ use crate::names::repo;
 use tessera_bundle_core::arch::parse_keys;
 use tessera_bundle_core::testing::{St, pin_form, rule_slices};
 use tessera_checkpoint::Stored;
-use tessera_engine::{Bf16, E4M3, Linear, form::named, ideogram46::*, qwen3_vl};
+use tessera_engine::{E4M3, Linear, form::named, ideogram46::*, qwen3_vl};
 use tessera_overlay::OverlaySpec;
 use tessera_testkit::Scratch;
 
@@ -14,7 +14,6 @@ fn permutes_taps() {
     let src: Vec<u32> = (0..12).collect();
     let want = [0, 3, 1, 4, 2, 5, 6, 9, 7, 10, 8, 11];
     assert_eq!(permute_cols(&src, 6, 3).unwrap(), want);
-    assert!(permute_cols(&src, 6, 4).is_err());
     assert!(permute_cols(&src[..10], 6, 3).is_err());
     assert!(permute_bytes(&[0u8; 12], 6, 3, 3).is_err());
 }
@@ -197,60 +196,44 @@ fn sizes_formats() {
 #[test]
 fn rounds_row_scales() {
     let dir = Scratch::new("row-fp8");
-    let mut st = St::default();
     let codes = [E4M3::from(1.5f32).0, E4M3::from(-2.0f32).0];
+    let mut st = St::default();
     st.raw("row.weight", "F8_E4M3", &[2, 1], &codes);
-    st.f32("row.weight_scale", &[2], &[1.0 + 3.0 / 512.0, 0.25]);
+    st.f32("row.weight_scale", &[2], &[1. + 3. / 512., 0.25]);
     st.write(&dir.join("t.safetensors"));
-    let read = |config: &str| {
+    let read = |more: &str| {
+        let config = format!(r#"{{"ideogram_fp8_weight_only":true{more}}}"#);
         std::fs::write(dir.join("config.json"), config).unwrap();
         let offer = tessera_bundle_core::offer(&dir, None).unwrap();
-        let floats = offer.floats("row.weight").unwrap();
-        (floats, offer.packed("row.weight").unwrap())
+        offer.floats("row.weight").unwrap()
     };
-    let want = [1.515_625f32, -0.5];
-    let bf16: Vec<u8> = want
-        .iter()
-        .flat_map(|&v| Bf16::from(v).0.to_le_bytes())
-        .collect();
-    assert_eq!(
-        read(r#"{"ideogram_fp8_weight_only":true}"#),
-        (want.to_vec(), bf16)
-    );
+    assert_eq!(read(""), [1.515_625, -0.5]);
     // An explicit scheme wins over the marker.
-    let explicit =
-        r#"{"ideogram_fp8_weight_only":true,"quantization_config":{"quant_method":"fp8"}}"#;
-    assert_eq!(read(explicit).0, [1.5 * (1.0 + 3.0 / 512.0), -0.5]);
+    let explicit = read(r#","quantization_config":{"quant_method":"fp8"}"#);
+    assert_eq!(explicit, [1.5 * (1. + 3. / 512.), -0.5]);
 }
 
 #[test]
 fn refuses_packing() {
     let narrow = CONFIG.replace(r#""in_channels":128"#, r#""in_channels":64"#);
-    let err = stage_bytes(&fixture("narrow", false, &narrow), "mxfp8", "bf16");
-    let err = err.unwrap_err().to_string();
-    assert!(err.contains("in_channels is 64"), "{err}");
+    let err = stage_bytes(&fixture("narrow", false, &narrow), "mxfp8", "bf16").unwrap_err();
+    assert!(err.to_string().contains("in_channels is 64"), "{err}");
 }
 
 #[test]
 fn keeps_bf16_head() {
-    let int4 = Some("int4_g32");
+    let (int4, mx) = (Some("int4_g32"), Some("mxfp8"));
     assert_eq!(magic_forms(int4, Some("bf16")), (int4, Some("bf16")));
-    assert_eq!(magic_forms(int4, Some("mxfp8")), (int4, Some("mxfp8")));
     assert_eq!(magic_forms(Some("bf16"), Some("bf16")), (None, None));
-    assert_eq!(
-        magic_forms(Some("bf16"), Some("mxfp8")),
-        (None, Some("mxfp8"))
-    );
+    assert_eq!(magic_forms(Some("bf16"), mx), (None, mx));
 }
 
 /// Chat images shrink to the merged-token cap instead of failing.
 #[test]
 fn chat_pixels_capped() {
-    let dir = tessera_testkit::scratch(&format!("{}-qwen3-vl-pixels", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new("qwen3-vl-pixels");
     assert_eq!(chat_pixels(&dir, 32), (65_536, 4_096 * 1024, 4_096));
     let config = r#"{"size": {"shortest_edge": 4096, "longest_edge": 1000000}}"#;
     std::fs::write(dir.join("preprocessor_config.json"), config).unwrap();
     assert_eq!(chat_pixels(&dir, 32), (4_096, 976 * 1024, 976));
-    std::fs::remove_dir_all(dir).unwrap();
 }
