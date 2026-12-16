@@ -124,16 +124,11 @@ fn user_knobs_win() {
     user.set("cuda_mm_mxfp8_ws:group_square", 4).unwrap();
     user.set("cuda_lora:projection", 2).unwrap();
     let (early, _) = crate::ideogram::step_knobs(&user, false).unwrap();
-    for (rows, chip, dual) in [
-        (4160, "sm_121", Some(8)),
-        (16448, "sm_121", None),
-        (4160, "sm_120", None),
-    ] {
+    for (rows, chip) in [(4160, "sm_121"), (16448, "sm_121"), (4160, "sm_120")] {
         let target = tessera_engine::Target { rows, chip };
         assert_eq!(early.at("cuda_lora", "projection", &target), Some(2));
         let expand = early.at("cuda_lora", "expand", &target);
         assert_eq!(expand, (chip == "sm_121").then_some(1));
-        assert_eq!(early.at(ws, "group_dual", &target), dual);
         assert_eq!(early.at(ws, "group_square", &target), Some(4));
     }
     // Redundant or opposing user knobs win on every step.

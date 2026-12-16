@@ -158,6 +158,7 @@ pub(crate) fn fused_knobs(user: &Knobs) -> Result<Knobs, String> {
 /// Early and late step plan knobs, `user`'s on top.
 pub(crate) fn step_knobs(user: &Knobs, fp8: bool) -> Result<(Knobs, Knobs), String> {
     let mut early = Knobs::default();
+    // Measured on GB10: packed flash tiles and LoRA kernels.
     if !fp8 {
         for field in ["full_tiles", "xpre"] {
             early.set(&format!("flash_packed_cuda:{field},chip=sm_121"), 1)?;
@@ -168,12 +169,6 @@ pub(crate) fn step_knobs(user: &Knobs, fp8: bool) -> Result<(Knobs, Knobs), Stri
     }
     // Both attentions write BF16: `o` may take the ws GEMM.
     early.set("cuda_mm_mxfp8_ws:attn_out", 1)?;
-    for name in ["group_square", "group_dual"] {
-        early.set(
-            &format!("cuda_mm_mxfp8_ws:{name},rows=4160..4224,chip=sm_121"),
-            8,
-        )?;
-    }
     if fp8 {
         early.set("flash_sage_d256:enable", 1)?;
     }
