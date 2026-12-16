@@ -175,6 +175,7 @@ fn native_reference_budget() {
     let plan = model_plan(&req, &rules, true).unwrap();
     let ids = super::request::prompt_ids(&rules.tokenizer, "plain background", false).unwrap();
     assert_eq!(plan.negative_ids, Some(ids));
+    assert_eq!(plan.overflow, Some("guidance"));
     let mut capped = rules.clone();
     capped.opts.output_pixels = 256 * 256;
     let err = model_plan(&req, &capped, true).unwrap_err().to_string();

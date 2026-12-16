@@ -22,6 +22,18 @@ fn latent_shape(plan: &Plan, req: &ImageRequest) -> Result<[usize; 3], Error> {
     Ok([batch, rows, channels])
 }
 
+/// The guidance and LoRA scales `plan` samples with.
+fn in_effect(plan: &Plan) -> String {
+    let mut values = format!("`guidance` {}", plan.guidance);
+    if let Some(selection) = &plan.selection {
+        let scales: Vec<String> = (selection.choices.iter())
+            .map(|c| format!("{} {}", c.name, c.scale))
+            .collect();
+        values.push_str(&format!(" and LoRA scales {}", scales.join(", ")));
+    }
+    values
+}
+
 fn checked_latents(t: &Tensor, shape: [usize; 3]) -> Result<&[f32], Error> {
     let len = shape.into_iter().try_fold(1usize, usize::checked_mul);
     if shape[0] == 0
@@ -278,13 +290,15 @@ impl Ideogram46 {
             Progress::default().note(&note);
         }
         let n = job.n;
-        // Guidance scales the velocity, so overflows name it.
-        let guidance = plan.guidance;
+        // Guidance and LoRA scales overflow: refuse what the request set.
         let guided = |e: Error| {
-            if e.is::<NonFinite>() {
-                Error::from(format!("{e} at `guidance` {guidance}"))
-            } else {
-                e
+            if !e.is::<NonFinite>() {
+                return e;
+            }
+            let why = format!("{e} at {}", in_effect(plan));
+            match plan.overflow {
+                Some(field) => api::Refused(why, field).into(),
+                None => why.into(),
             }
         };
         let mut painted = Vec::new();

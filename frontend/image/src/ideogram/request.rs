@@ -209,6 +209,8 @@ pub(crate) struct Plan {
     pub(super) grids: Vec<Vec<(usize, usize)>>,
     pub(super) bytes: Memory,
     pub(super) selection: Option<tessera_overlay::adapters::Selection>,
+    /// The request field an overflow while sampling refuses, if any.
+    pub(super) overflow: Option<&'static str>,
     pub(super) only: bool,
     pub(super) strict_mask: bool,
     pub(crate) mask_mode: MaskMode,
@@ -477,6 +479,7 @@ fn sampler(req: &Request, o: &IdeogramOptions, size: (usize, usize)) -> Result<P
         grids: Vec::new(),
         bytes: Memory::default(),
         selection: None,
+        overflow: None,
         only: false,
         strict_mask: req.mask_mode == MaskMode::Strict,
         mask_mode: req.mask_mode,
@@ -689,6 +692,11 @@ fn plan(req: &Request, rules: &Rules, render: bool, only: bool) -> Result<Plan, 
     } else if req.knobs.lora_mode != Default::default() {
         return Err(invalid("lora_mode requires loras".into(), "lora_mode"));
     }
+    plan.overflow = if req.guidance.is_some() {
+        Some("guidance")
+    } else {
+        plan.selection.as_ref().map(|_| "loras")
+    };
     plan.use_magic = use_magic;
     plan.require_magic = magic == Some(true);
     plan.skips = skips;
