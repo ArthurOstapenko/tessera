@@ -747,7 +747,7 @@ pub fn config(
     })
 }
 
-/// Wraps a folder's offer for a family's own reads.
+/// Wraps a folder's offer it owns. Returns others unchanged.
 pub type OfferHook =
     fn(&Path, Box<dyn Offer>) -> Result<Box<dyn Offer>, Box<dyn Error + Send + Sync>>;
 

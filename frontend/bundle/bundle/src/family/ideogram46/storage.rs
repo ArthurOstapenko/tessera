@@ -429,6 +429,9 @@ fn row_scaled(dir: &Path, inner: Box<dyn Offer>) -> Result<Box<dyn Offer>> {
             rows.insert(slice.name, [r, c]);
         }
     }
+    if rows.is_empty() {
+        return Ok(inner);
+    }
     Ok(Box::new(RowScaled {
         inner,
         shards,
