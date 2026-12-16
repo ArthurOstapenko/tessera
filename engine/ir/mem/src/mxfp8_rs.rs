@@ -86,7 +86,7 @@ fn tile_dims(bytes: &[u8]) -> Option<(usize, usize)> {
     crate::mxfp8_tile::headed_dims(bytes, TILE_MAGIC, crate::mxfp8_tile::STEP, tile_total)
 }
 
-/// Per-row FP8 with BF16 scales, as Ideogram 4.6 stores weights.
+/// Per-row FP8 with BF16 scales.
 fn quantize(shape: &[usize], data: &[f32], pack: fn(usize, &[u8], &[f32]) -> Vec<u8>) -> Vec<u8> {
     let cols = *shape.last().expect("a shape");
     let mut codes = Vec::with_capacity(data.len());

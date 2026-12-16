@@ -389,8 +389,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             .and_then(|f| f.launch(&entry))
             .cloned();
         let loaded = self.overrides.as_ref().and_then(|f| f.text(&entry));
-        let plan = &self.base.plan;
-        let planned = || overrides::text(&plan.steps[step], D::BACKEND, &plan.defines);
+        let planned = || overrides::text(&self.base.plan.steps[step], D::BACKEND);
         let text = loaded.map_or_else(planned, str::to_string);
         (entry, text, over)
     }
@@ -703,7 +702,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
 
     fn gather(&mut self, plan: &Plan, jobs: &mut Vec<kernels::Pending>) {
         let ctx = self.ctx;
-        jobs.extend((self.compiled).pending(plan, D::BACKEND, |j| build::ready(ctx, j)));
+        jobs.extend((self.compiled).pending(&plan.steps, D::BACKEND, |j| build::ready(ctx, j)));
     }
 
     fn build(&mut self, mut jobs: Vec<kernels::Pending>) -> Result<(), Error> {

@@ -1,4 +1,4 @@
-// K means, then INT8 Q and K packs with V.
+// INT8 Q and K packs with V.
 
 #include <tessera/1/core>
 #include <tessera/1/mma>
@@ -13,21 +13,17 @@ namespace {
 constexpr u32 SP_WQ_BF16 = 1u << 0u;
 constexpr u32 SP_WK_BF16 = 1u << 1u;
 constexpr u32 SP_INTERLEAVED = 1u << 2u;
-constexpr u32 SP_COS_BF16 = 1u << 3u;
 
-// K means, or MRoPE frequencies and axes.
-union SageTab {
-    float mean[SG_D];
-    struct {
-        float invf[SG_D / 2u];
-        u32 axis[SG_D / 2u];
-    } rope;
+// MRoPE frequencies and axes.
+struct SageRope {
+    float invf[SG_D / 2u];
+    u32 axis[SG_D / 2u];
 };
 
 // The prep block's shared storage: two blocks fit an SM.
 struct alignas(16) SagePrepSmem {
     u32 q[4][8][32][4];
-    SageTab tab;
+    SageRope rope;
 #ifndef SAGE_PV_BF16
     u16 v[SG_BK][SG_D];
 #endif
@@ -57,14 +53,13 @@ TESSERA_FN void sage_angles(const SagePrepSmem& sm, const QkRope& rp, u32 row, b
     float c4[4], s4[4];
 #pragma unroll
     for (u32 j = 0u; j < 4u; j++) {
-        u32 p = lane * 4u + j, axis = sm.tab.rope.axis[p];
+        u32 p = lane * 4u + j, axis = sm.rope.axis[p];
         float pos = (live && axis < rp.axes) ? float(rp.coords[u64(row) * rp.axes + axis]) : 0.0f;
         // Cody-Waite reduction in f32 of the f32 angle.
-        float angle = pos * sm.tab.rope.invf[p], turns = rintf(angle * 0.159154943f);
+        float angle = pos * sm.rope.invf[p], turns = rintf(angle * 0.159154943f);
         float red = fmaf(-turns, SP_PI2_A, angle);
         red = fmaf(-turns, SP_PI2_C, fmaf(-turns, SP_PI2_B, red));
         __sincosf(red, &s4[j], &c4[j]);
-        if ((rp.flags & SP_COS_BF16) != 0u) qk_rope_bf16(&s4[j], &c4[j]);
     }
 #pragma unroll
     for (u32 j = 0u; j < 8u; j++) {
@@ -105,45 +100,11 @@ TESSERA_FN uint2 sage_codes(const float x[8], float& amax) {
 
 }  // namespace
 
-// Column sums of K over row chunks, for K smoothing.
-extern "C" __global__ __launch_bounds__(SG_THREADS) void sage_kmean(
-    const SageIn* __restrict__ k,
-    float* __restrict__ part,
-    u32 m,
-    u32 k_stride,
-    u32 k_off,
-    u32 chunks) {
-    TESSERA_PDL();
-    __shared__ __align__(16) float s_sum[SG_WARPS][SG_D];
-    u32 ch = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
-    u32 warp = tid >> 5u, lane = tid & 31u;
-    u32 per = (m + chunks - 1u) / chunks;
-    u32 r0 = min(m, ch * per), r1 = min(m, r0 + per);
-    const SageIn* base = k + u64(k_off) + u64(h) * SG_D + lane * 8u;
-    float acc[8] = {};
-#pragma unroll 4
-    for (u32 r = r0 + warp; r < r1; r += SG_WARPS) {
-        float v[8];
-        sage_ld8(base + u64(r) * k_stride, v);
-#pragma unroll
-        for (u32 j = 0u; j < 8u; j++) acc[j] += v[j];
-    }
-    float4* dst = reinterpret_cast<float4*>(&s_sum[warp][lane * 8u]);
-    dst[0] = make_float4(acc[0], acc[1], acc[2], acc[3]);
-    dst[1] = make_float4(acc[4], acc[5], acc[6], acc[7]);
-    prim::block_sync();
-    float s = 0.0f;
-#pragma unroll
-    for (u32 w = 0u; w < SG_WARPS; w++) s += s_sum[w][tid];
-    part[(u64(h) * chunks + ch) * SG_D + tid] = s;
-}
-
 #if SAGE_ON
 // Packs one tile of 64 rows of a head.
 template <bool ROPE>
-TESSERA_FN void sage_tile(const SageIn* q, const SageIn* k, const SageIn* v, const float* part,
-                          u8* out, float scale, u32 m, u32 heads, u32 kv_heads, const u32 io[6],
-                          u32 chunks, const QkRope& rp) {
+TESSERA_FN void sage_tile(const SageIn* q, const SageIn* k, const SageIn* v, u8* out, float scale,
+                          u32 m, u32 heads, u32 kv_heads, const u32 io[6], const QkRope& rp) {
     extern __shared__ __align__(16) uint4 sage_dyn[];
     SagePrepSmem& sm = *reinterpret_cast<SagePrepSmem*>(sage_dyn);
     u32 tile = blockIdx.x, hq = blockIdx.y, tid = threadIdx.x;
@@ -153,17 +114,8 @@ TESSERA_FN void sage_tile(const SageIn* q, const SageIn* k, const SageIn* v, con
     SagePack pk = sage_pack(m, heads, kv_heads);
     if (ROPE && tid < SG_D / 2u) {
         bool interleaved = (rp.flags & SP_INTERLEAVED) != 0u;
-        sm.tab.rope.invf[tid] = qk_rope_freq(rp, tid, SG_D, interleaved, sm.tab.rope.axis[tid]);
+        sm.rope.invf[tid] = qk_rope_freq(rp, tid, SG_D, interleaved, sm.rope.axis[tid]);
     }
-#ifdef SAGE_SMOOTH_K
-    if (kv) {
-        float s = 0.0f;
-        for (u32 c = 0u; c < chunks; c++) s += part[(u64(hkv) * chunks + c) * SG_D + tid];
-        sm.tab.mean[tid] = s / float(m);
-    }
-#else
-    (void)part; (void)chunks;
-#endif
     prim::block_sync();
     float wq[8] = {}, wk[8] = {}, cs[8] = {}, sn[8] = {};
     if (ROPE) {
@@ -194,10 +146,6 @@ TESSERA_FN void sage_tile(const SageIn* q, const SageIn* k, const SageIn* v, con
         for (u32 j = 0u; j < 8u; j++) x[j] = 0.0f;
         if (live) sage_ld8(k + u64(io[3]) + u64(hkv) * SG_D + u64(row) * io[2] + lane * 8u, x);
         if (ROPE) sage_rotate(x, wk, cs, sn, rp.eps_k, lane);
-#ifdef SAGE_SMOOTH_K
-#pragma unroll
-        for (u32 j = 0u; j < 8u; j++) x[j] -= live ? sm.tab.mean[lane * 8u + j] : 0.0f;
-#endif
         *reinterpret_cast<uint2*>(k_dst + r * SG_D) = sage_codes(x, amax);
         if (lane == 0u) kss[r] = amax / 127.0f;
 #pragma unroll
@@ -252,7 +200,6 @@ extern "C" __global__ __launch_bounds__(SG_THREADS, SG_PREP_BLOCKS) void sage_pr
     const SageIn* __restrict__ q,
     const SageIn* __restrict__ k,
     const SageIn* __restrict__ v,
-    const float* __restrict__ part,
     u8* __restrict__ out,
     float scale,
     u32 m,
@@ -263,16 +210,14 @@ extern "C" __global__ __launch_bounds__(SG_THREADS, SG_PREP_BLOCKS) void sage_pr
     u32 k_stride,
     u32 k_off,
     u32 v_stride,
-    u32 v_off,
-    u32 chunks) {
+    u32 v_off) {
 #if SAGE_ON
     TESSERA_PDL();
     const u32 io[6] = {q_stride, q_off, k_stride, k_off, v_stride, v_off};
-    sage_tile<false>(q, k, v, part, out, scale, m, heads, kv_heads, io, chunks, QkRope{});
+    sage_tile<false>(q, k, v, out, scale, m, heads, kv_heads, io, QkRope{});
 #else
-    (void)q; (void)k; (void)v; (void)part; (void)out; (void)scale; (void)m; (void)heads;
-    (void)kv_heads; (void)q_stride; (void)q_off; (void)k_stride; (void)k_off; (void)v_stride;
-    (void)v_off; (void)chunks;
+    (void)q; (void)k; (void)v; (void)out; (void)scale; (void)m; (void)heads; (void)kv_heads;
+    (void)q_stride; (void)q_off; (void)k_stride; (void)k_off; (void)v_stride; (void)v_off;
     __trap();
 #endif
 }
@@ -283,8 +228,7 @@ extern "C" __global__ __launch_bounds__(SG_THREADS, SG_PREP_BLOCKS) void sage_pr
 #if SAGE_ON
     TESSERA_PDL();
     const u32 io[6] = {stride, q_off, stride, k_off, stride, v_off};
-    sage_tile<true>(qkv, qkv, qkv, nullptr, out, scale, m, heads, kv_heads, io, 0u,
-                    QK_ROPE(wq, wk, coords));
+    sage_tile<true>(qkv, qkv, qkv, out, scale, m, heads, kv_heads, io, QK_ROPE(wq, wk, coords));
 #else
     (void)qkv; (void)out; (void)scale; (void)m; (void)heads; (void)kv_heads; (void)stride;
     (void)q_off; (void)k_off; (void)v_off; (void)QK_ROPE(wq, wk, coords);

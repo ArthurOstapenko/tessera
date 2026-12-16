@@ -175,7 +175,7 @@ fn peel_bias(tree: &Tree, at: T) -> (T, Option<T>) {
     let (a, b) = (node.args[0], node.args[1]);
     let is_vec = |t: T| {
         let s = &tree.node(t).shape;
-        s.len() == 1 && s[0] == *node.shape.last().unwrap_or(&0)
+        s.len() == 1 && node.shape.last() == Some(&s[0])
     };
     if tree.node(a).term == Term::Op(Op::Matmul) && !tree.root(a) && is_vec(b) {
         return (a, Some(b));

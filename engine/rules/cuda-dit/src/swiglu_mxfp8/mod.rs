@@ -203,12 +203,12 @@ fn propose(tree: &Tree, at: T, big: bool) -> Option<Vec<Draft>> {
         [Read::Node(site.gate), Read::Node(site.up)],
         pf::pre_len(b.m, b.k),
     );
-    let w = crate::MmWeight {
+    let w = pf::MmWeight {
         read: Read::Node(b.w),
         f32: false,
         form: b.form,
     };
-    crate::staged_mm(vec![prep], b, &epi, (big, min_rows), &knobs, w)
+    pf::staged_mm(vec![prep], b, &epi, (big, min_rows), &knobs, w)
 }
 
 fn propose_128(tree: &Tree, at: T) -> Option<Vec<Draft>> {

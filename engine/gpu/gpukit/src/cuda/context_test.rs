@@ -8,6 +8,7 @@ use std::ffi::c_int;
 #[test]
 fn normalizes_cuda_targets() {
     assert_eq!(compute_arch("sm_80").unwrap(), "compute_80");
+    assert_eq!(compute_arch("sm_89").unwrap(), "compute_89");
     assert_eq!(compute_arch("sm_90a").unwrap(), "compute_90a");
     assert_eq!(compute_arch("sm_120").unwrap(), "compute_120a");
     assert_eq!(compute_arch("sm_121").unwrap(), "compute_121a");

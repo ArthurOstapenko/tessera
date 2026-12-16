@@ -225,11 +225,11 @@ fn paged_host_kv_bindings() {
         assert_eq!((&a[9..12], a[mi].u32()), (&h[..], Some(2)), "{e}");
         let ov = Overrides::<()>::new(dir.clone(), be);
         std::fs::write(ov.path(&e.replace("_v2_", "_")), "// old\n").unwrap();
-        assert!(ov.scan(e, false, || ov_text(st, be, &[])).is_none(), "{e}");
+        assert!(ov.scan(e, false, || ov_text(st, be)).is_none(), "{e}");
         if rows == 1 && ctx == 1024 {
             let m = find(&plan, "rocm_dec_merge").unwrap();
             std::fs::write(ov.path("rocm_dec_merge"), "// merge\n").unwrap();
-            let hit = ov.scan("rocm_dec_merge", false, || ov_text(m, be, &[]));
+            let hit = ov.scan("rocm_dec_merge", false, || ov_text(m, be));
             assert!(matches!(hit, Some(Pending::Compile { .. })));
         }
     }

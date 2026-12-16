@@ -341,18 +341,14 @@ fn compile_groups(entries: &[Collected]) -> BTreeMap<GroupKey<'_>, Vec<usize>> {
     groups
 }
 
-fn collect_step(
-    step: &Step,
-    defines: &[(&'static str, usize)],
-    out: &mut BTreeMap<(String, String), Collected>,
-) {
+fn collect_step(step: &Step, out: &mut BTreeMap<(String, String), Collected>) {
     let src = step.kernel.source();
     let entry = overrides::entry(&src).to_string();
     let kind = match src {
         Source::Fixed { .. } => "fixed",
         Source::Made(_) => "made",
     };
-    let source = overrides::text(step, Backend::Cuda, defines);
+    let source = overrides::text(step, Backend::Cuda);
     if entry.is_empty() && source.is_empty() {
         return;
     }
@@ -387,7 +383,7 @@ fn collect_step(
 
 fn collect_plan(plan: &Plan, out: &mut BTreeMap<(String, String), Collected>) {
     for step in &plan.steps {
-        collect_step(step, &plan.defines, out);
+        collect_step(step, out);
     }
 }
 
@@ -631,9 +627,14 @@ fn verify_group(
         .collect()
 }
 
+/// 32-bit registers of one block on each chip with `setmaxnreg`.
+const BLOCK_REGISTERS: u32 = 65536;
+/// `setmaxnreg` moves registers in steps of 8.
+const REGISTER_STEP: u32 = 8;
+
 /// `setmaxnreg.inc` waits forever unless launch holds the whole pool.
 fn pool_error(entry: &str, threads: usize, regs: u32) -> Option<String> {
-    let pool = (65536 / threads.max(1) as u32) / 8 * 8;
+    let pool = BLOCK_REGISTERS / threads as u32 / REGISTER_STEP * REGISTER_STEP;
     (regs != pool).then(|| format!("`{entry}` uses setmaxnreg on {regs} registers, not {pool}"))
 }
 

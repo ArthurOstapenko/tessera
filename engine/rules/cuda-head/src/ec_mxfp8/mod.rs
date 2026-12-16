@@ -453,12 +453,12 @@ fn propose_prefill(tree: &Tree, at: T, big: bool) -> Option<Vec<Draft>> {
     let knobs = pf::prefill_knobs(tree, b.m);
     let u = unpack_draft(b.w, b.n, b.k, knobs.evict, b.form)?;
     let prep = pf::prep_draft_for(b.x, b.m, b.k, b.x_bf16, knobs.evict, knobs.prep_blk);
-    let w = crate::MmWeight {
+    let w = pf::MmWeight {
         read: Read::Draft(0),
         f32: true,
         form: tessera_lower::form::named("mxfp8")?,
     };
-    crate::staged_mm(vec![u, prep], &b, &epi, (big, min_rows), &knobs, w)
+    pf::staged_mm(vec![u, prep], &b, &epi, (big, min_rows), &knobs, w)
 }
 
 fn propose_prefill_128(tree: &Tree, at: T) -> Option<Vec<Draft>> {

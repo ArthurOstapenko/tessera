@@ -7,7 +7,7 @@ publish.workspace = true
 description = "CUDA packed attention with INT8 QK and FP8 or BF16 PV"
 
 [dependencies]
-tessera-cuda-head = { workspace = true }
+tessera-cuda-dit = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-kernel-registry = { workspace = true }

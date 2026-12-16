@@ -632,8 +632,8 @@ struct TextTaps<D: Dense> {
 
 /// Text-only forward graph tapping 0-indexed layers before final norm.
 pub fn text_taps_program<D: Dense>(c: &TextConfig, taps: &[u64]) -> Graph {
-    let deepest = taps.iter().copied().max().map_or(0, |m| m + 1);
-    assert!(deepest > 0 && deepest <= c.layers, "tap layer out of range");
+    let deepest = taps.iter().max().expect("a tap layer") + 1;
+    assert!(deepest <= c.layers, "tap layer out of range");
     let dims = vec![
         Dim::bounded(Rows, c.max_rows),
         Dim::fixed(Vocab, c.vocab),
@@ -748,7 +748,10 @@ pub fn text_stepper<D: Dense>(
     let q_shape = vec![Rows.into(), Heads.into(), HeadDim.into()];
     let kv_shape = vec![Rows.into(), KvHeads.into(), HeadDim.into()];
     let flat_shape = vec![Rows.into(), DimExpr::Dim(Heads) * DimExpr::Dim(HeadDim)];
-    let head = head_w.as_ref().unwrap_or(&w.embed);
+    let head = match &head_w {
+        Some(head) => head,
+        None => &w.embed,
+    };
     let [logits] = m.composite(Composite::Model, || {
         for (l, (layer, (k_kept, v_kept))) in w.layers.iter().zip(&caches).enumerate() {
             let [next_x] = m.composite(Composite::Layer, || {

@@ -274,7 +274,7 @@ pub fn widen_carveout(settings: &Settings, bytes: u32) -> Result<(), String> {
     }
     match tessera_gpukit::backend::dispatch(settings.gpu(), Widen(bytes)) {
         Ok(widened) => widened.map_err(|e| e.to_string()),
-        Err(_widen) => Ok(()),
+        Err(_widen) => Err("widening the shared carveout needs a GPU backend".into()),
     }
 }
 

@@ -11,9 +11,6 @@ using namespace tessera;
 #ifndef SAGE_Q_SMEM
 #define SAGE_Q_SMEM 2
 #endif
-#ifndef SAGE_RESCALE
-#define SAGE_RESCALE 0
-#endif
 
 #ifdef SAGE_Y_BF16
 using SageOut = u16;
@@ -28,9 +25,9 @@ constexpr float SA_NEG = -1e30f;
 constexpr float SA_CUT = -1e20f;
 // The highest P: 448 for FP8 codes, 1 for BF16.
 #ifdef SAGE_PV_BF16
-constexpr float SA_PEXP = -float(SAGE_RESCALE);
+constexpr float SA_PEXP = 0.0f;
 #else
-constexpr float SA_PEXP = 8.807354922057604f - float(SAGE_RESCALE);
+constexpr float SA_PEXP = 8.807354922057604f;
 #endif
 
 // A K tile with its INT8 row scales.
@@ -196,13 +193,6 @@ TESSERA_FN void sa_pv(float o[32][4], const u32 a[4], const SageV& s, u32 lane) 
     }
 }
 
-#ifdef SAGE_L_CODES
-// The sum of two E4M3 codes.
-TESSERA_FN float sa_e4m3_sum(u32 e) {
-    float2 f = mma::e4m3x2_to_f32x2(e);
-    return f.x + f.y;
-}
-#endif
 #endif
 
 #endif  // SAGE_ON
@@ -363,9 +353,6 @@ extern "C" __global__ __launch_bounds__(SG_THREADS, SG_ATTN_BLOCKS) void sage_at
         }
         x0 = fmaxf(m0, sa_quad(x0, false));
         x1 = fmaxf(m1, sa_quad(x1, false));
-        // Keep a stale max until scores pass it by 2^R.
-        x0 = (x0 > m0 + float(SAGE_RESCALE)) ? x0 : m0;
-        x1 = (x1 > m1 + float(SAGE_RESCALE)) ? x1 : m1;
         if (__any_sync(0xffffffffu, x0 > m0)) {
             float a = (m0 > SA_CUT) ? sa_exp2(m0 - x0) : 0.0f;
 #pragma unroll
@@ -401,13 +388,8 @@ extern "C" __global__ __launch_bounds__(SG_THREADS, SG_ATTN_BLOCKS) void sage_at
             float p0 = sa_exp2(sc[nt][0] - b0), p1 = sa_exp2(sc[nt][1] - b0);
             float p2 = sa_exp2(sc[nt][2] - b1), p3 = sa_exp2(sc[nt][3] - b1);
             u32 c0 = mma::f2_e4m3x2(p0, p1), c1 = mma::f2_e4m3x2(p2, p3);
-#ifdef SAGE_L_CODES
-            s0 += sa_e4m3_sum(c0);
-            s1 += sa_e4m3_sum(c1);
-#else
             s0 += p0 + p1;
             s1 += p2 + p3;
-#endif
             u32 ri = nt & 2u, sh = (nt & 1u) << 4u, ks = nt >> 2u;
             pa[ks][ri] = (sh != 0u) ? (pa[ks][ri] | (c0 << sh)) : c0;
             pa[ks][ri + 1u] = (sh != 0u) ? (pa[ks][ri + 1u] | (c1 << sh)) : c1;

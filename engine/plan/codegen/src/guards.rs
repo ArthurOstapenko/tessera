@@ -219,7 +219,7 @@ pub fn bare_bounds(text: &str, backend: Backend) -> usize {
 }
 
 /// Entries whose `#else` arm only discards arguments, doing nothing.
-pub fn silent_entries(text: &str) -> Vec<String> {
+pub(crate) fn silent_entries(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     // Entry, brace depth, open arm: void and other lines.
     let (mut entry, mut depth, mut arm) = (None, 0usize, None);
@@ -257,12 +257,12 @@ pub fn silent_entries(text: &str) -> Vec<String> {
     out
 }
 
-/// Rule kernel files under `rules` with bare `__launch_bounds__` literals.
-pub fn bare_bounds_in(rules: &Path) -> Vec<String> {
-    let mut stack = vec![rules.to_path_buf()];
+/// Kernel files under `dir`: path in `dir`, then text.
+fn kernel_files(dir: &Path) -> Vec<(String, String)> {
+    let mut stack = vec![dir.to_path_buf()];
     let mut out = Vec::new();
-    while let Some(dir) = stack.pop() {
-        let Ok(read) = std::fs::read_dir(&dir) else {
+    while let Some(at) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&at) else {
             continue;
         };
         for entry in read.flatten() {
@@ -278,14 +278,33 @@ pub fn bare_bounds_in(rules: &Path) -> Vec<String> {
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            for backend in [Backend::Cuda, Backend::Rocm] {
-                if bare_bounds(&text, backend) > 0 {
-                    let rel = path.strip_prefix(rules).unwrap_or(&path);
-                    out.push(format!("{}: {}", backend.name(), rel.display()));
-                }
+            let rel = path.strip_prefix(dir).unwrap_or(&path);
+            out.push((rel.display().to_string(), text));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Rule kernel files under `rules` with bare `__launch_bounds__` literals.
+pub fn bare_bounds_in(rules: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for (rel, text) in kernel_files(rules) {
+        for backend in [Backend::Cuda, Backend::Rocm] {
+            if bare_bounds(&text, backend) > 0 {
+                out.push(format!("{}: {rel}", backend.name()));
             }
         }
     }
     out.sort();
+    out
+}
+
+/// Entries under `dir` with a silent `#else` arm, by file.
+pub fn silent_entries_in(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for (rel, text) in kernel_files(dir) {
+        out.extend(silent_entries(&text).iter().map(|e| format!("{rel}: {e}")));
+    }
     out
 }

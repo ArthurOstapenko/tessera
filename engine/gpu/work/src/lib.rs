@@ -35,8 +35,18 @@ pub struct Ops {
     pub e2m1: f64,
     /// Whether cache loads wait for memory loads to finish.
     pub serial: bool,
-    /// Matrix rate over other tile kernels. Zero means equal.
-    pub mma: f64,
+    /// Matrix rate over other tile kernels.
+    pub mma: Rate,
+}
+
+/// A rate over a baseline rate. One means equal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rate(pub f64);
+
+impl Default for Rate {
+    fn default() -> Self {
+        Rate(1.0)
+    }
 }
 
 /// Decode instructions one probed trip costs, fitted on trellis kernels.

@@ -190,7 +190,9 @@ pub trait Api: Sync + Sized + 'static {
     fn load(&self, image: &[u8]) -> Result<Handle, Error>;
     fn function(&self, module: Handle, name: &CStr) -> Result<Handle, Error>;
     /// Widens the carveout past `wide` static shared bytes.
-    fn on_function(&self, _kernel: Handle, _wide: Option<u32>) {}
+    fn on_function(&self, _kernel: Handle, _wide: Option<u32>) -> Result<(), Error> {
+        Ok(())
+    }
     fn launch(&self, call: &Call) -> Result<(), Error>;
     /// Launches `kernel` with mutable argument inspection hook.
     fn launch_with(
@@ -931,7 +933,7 @@ impl<A: Api> Module<A> {
             Error::Rocm(msg) => A::error(format!("{msg} for entry {name:?}")),
             other => other,
         })?;
-        self.api.on_function(raw, self.wide);
+        self.api.on_function(raw, self.wide)?;
         Ok(Kernel {
             _module: Arc::clone(self),
             raw,

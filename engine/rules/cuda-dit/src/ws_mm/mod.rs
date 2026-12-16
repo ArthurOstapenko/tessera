@@ -9,7 +9,8 @@ use tessera_linear::{MatmulBase, MmDims, check_mm_base_with, match_mm_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Compute, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree, load_key, sites,
+    Compute, Draft, Kernel, Launch, Load, Needs, Rate, Shape, Source, Step, T, Tree, load_key,
+    sites,
 };
 
 const SRC: &str = include_str!("kernel.cu");
@@ -22,15 +23,18 @@ tessera_device::device_module!(
 );
 
 // Off by default. GB10 takes it for tall prefill tiles.
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "cuda_mm_mxfp8_ws" as WsTune;
     min_rows = 0, knob 0..=65536;
     stages = 3, knob 2..=3;
+    // Column groups of wide, square, tall and dual weights.
     group = 6, knob 1..=4294967295;
-    group_square, knob 1..=4294967295, unset;
-    group_down, knob 1..=4294967295, unset;
-    group_dual, knob 1..=4294967295, unset;
-    producer_octets, knob 3..=21, unset;
+    group_square = 6, knob 1..=4294967295;
+    group_down = 6, knob 1..=4294967295;
+    group_dual = 6, knob 1..=4294967295;
+    // Producer registers, in 8s: dense rows pack more.
+    producer_octets = 7, knob 3..=21;
+    producer_octets_dense = 12, knob 3..=21;
     dense_max_k = 0, knob 0..=1048576;
     gain_dense = 1000, knob 1..=4000;
     gain_raw = 1000, knob 1..=4000;
@@ -129,15 +133,15 @@ pub(crate) fn pick(
     } else if n < k {
         tune.group_down()
     } else {
-        None
-    }
-    .unwrap_or_else(|| tune.group());
+        tune.group()
+    };
     let groups = n.div_ceil(128).max(1);
     let mb = m.div_ceil(256).max(1);
     on.then_some(WsCfg {
         stages: tune.stages() as u32,
         group: group.min(groups).min(u32::MAX as usize / mb) as u32,
-        pregs: (tune.producer_octets().unwrap_or(if dense { 12 } else { 7 }) * 8) as u32,
+        pregs: ([tune.producer_octets(), tune.producer_octets_dense()][usize::from(dense)] * 8)
+            as u32,
         dense,
         gain: gain as u32,
         tile,
@@ -228,7 +232,7 @@ fn ws_load(k: &CudaWsMm, rows: usize) -> Option<Load> {
     };
     let mut load = big.load(rows)?;
     load.group_bytes = smem(k.cfg) as f64;
-    load.trip.mma = f64::from(k.cfg.gain) / 1000.0;
+    load.trip.mma = Rate(f64::from(k.cfg.gain) / 1000.0);
     Some(load)
 }
 
@@ -262,7 +266,7 @@ fn pick_attn_out(tree: &Tree, mat: T) -> Option<AttnOut> {
         if tune.attn_out() == 0 {
             return None;
         }
-        let attn = crate::packed_d256_fp8::peel_single_reshape(tree, b.x, mat)?;
+        let attn = crate::attn_o::peel_single_reshape(tree, b.x, mat)?;
         tree.site::<sites::Attend>(attn)?;
     }
     Some(AttnOut { mat, b })

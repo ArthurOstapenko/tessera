@@ -1,16 +1,15 @@
-//! Live CUDA parity of MXFP8 weights in DiT SwiGLU MLPs.
+//! Parity of MXFP8 weights in SwiGLU MLPs, plain and warp-specialized.
 
-use tessera_cuda_head as _;
-use tessera_gpukit::backend::{Backend::Cuda, picked};
+use crate::common::{Rng, cuda_run, pt};
+use tessera_gpukit::backend::Backend::Cuda;
 use tessera_graph::DimName::Rows;
-use tessera_graph::{Act, DType, Dim, Graph, TensorType as TT};
+use tessera_graph::{Act, DType, Dim, Graph, GraphOverlay, TensorType as TT, apply_overlays};
 use tessera_interp::{Tensor, run as interp_run};
-use tessera_lower::form::{BF16_FORM, Load, Weight, named};
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load, Weight, named};
 use tessera_lower::{Compute, Device, Pins, Plan, Platform, Settings, Source, lower};
-use tessera_rules as _;
 use tessera_run::open;
-use tessera_run_device::testing::runs;
 use tessera_testkit::cosine_f32;
+use tessera_testkit::graphs::{Swiglu, swiglu};
 use tessera_trace::{EntryKind::Forward, Linear, Model, PathSeg, Port, Role};
 
 const K_IN: usize = 768;
@@ -18,6 +17,13 @@ const N_FFN: usize = 1536;
 /// Three column tiles, the last of 16 rows.
 const N_OUT: usize = 272;
 const SHAPES: [[usize; 2]; 3] = [[N_FFN, K_IN], [N_FFN, K_IN], [N_OUT, N_FFN]];
+/// The dual SwiGLU rule, then ws GEMMs on few rows.
+const SMALL_WS: [&str; 4] = [
+    "cuda_dual_swiglu_mxfp8:enable=1",
+    "cuda_mm_mxfp8_ws:min_rows=64",
+    "cuda_mm_mxfp8_prefill:min_groups_128=1",
+    "cuda_mm_mxfp8_prefill:min_rows_128=64",
+];
 
 /// SwiGLU MLP: `w1` and `w3` from `x`, then `w2`.
 fn mlp(dt: DType) -> Graph {
@@ -40,53 +46,36 @@ fn mlp(dt: DType) -> Graph {
     m.finish([(Role::Logits, &y)])
 }
 
-fn values(seed: &mut u64, len: usize, size: f32) -> Vec<f32> {
-    let mut out = Vec::with_capacity(len);
-    for _ in 0..len {
-        *seed ^= *seed << 13;
-        *seed ^= *seed >> 7;
-        *seed ^= *seed << 17;
-        out.push(((*seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * size);
-    }
-    out
-}
-
 /// Rows of very different sizes, so row scales matter.
-fn weight(seed: &mut u64, rows: usize, cols: usize) -> Vec<f32> {
+fn weight(rng: &mut Rng, rows: usize, cols: usize) -> Vec<f32> {
     (0..rows)
-        .flat_map(|r| values(seed, cols, 0.02 * (1 + r % 13) as f32))
+        .flat_map(|r| rng.vec(cols, 0.02 * (1 + r % 13) as f32 / 2.0))
         .collect()
 }
 
-/// A device for `form` weights, BF16 activations and `kvs`.
-fn device(gpu: Option<&Settings>, form: &'static dyn Load, kvs: &[&str]) -> Device {
-    let pins = Pins::all(form).activations(BF16_FORM).outputs(BF16_FORM);
+/// A device for `form` weights, `act` activations and `kvs`.
+fn device(
+    gpu: Option<&Settings>,
+    form: &'static dyn Load,
+    act: &'static dyn Load,
+    kvs: &[&str],
+) -> Device {
+    let pins = Pins::all(form).activations(act).outputs(act);
     let gb10 = || Device::default().on(Platform::preset("cuda", "sm_121").unwrap());
-    let mut dev = gpu
-        .map_or_else(gb10, Device::guess)
-        .pinned(pins)
-        .with_compute(Compute::Bf16);
+    let mut dev = gpu.map_or_else(gb10, Device::guess).pinned(pins);
     for kv in kvs {
         dev.knobs.parse(kv).unwrap();
     }
-    dev
+    dev.with_compute(Compute::Bf16)
 }
 
-/// The plan's output for packed weights and BF16 rows `x`.
-fn run(
-    plan: Plan,
-    s: &Settings,
-    form: &'static dyn Load,
-    packed: Vec<Vec<u8>>,
-    x: &[f32],
-) -> Vec<f32> {
+/// The plan's output for packed weights and rows `x`.
+fn run(plan: Plan, s: &Settings, form: &'static dyn Load, ws: Vec<Vec<u8>>, x: Tensor) -> Vec<f32> {
     let mut r = open(plan, s).unwrap();
-    for (at, b) in packed.into_iter().enumerate() {
+    for (at, b) in ws.into_iter().enumerate() {
         r.load_weight(at as u32, &Weight::Packed(form, b)).unwrap();
     }
-    let x_in = Tensor::from_bytes(vec![x.len() / K_IN, K_IN], DType::Bf16, &BF16_FORM.pack(x));
-    let out = r.run(&[x_in.view()]).unwrap().remove(0);
-    out.view().to_f32().unwrap()
+    r.run(&[x.view()]).unwrap()[0].view().to_f32().unwrap()
 }
 
 /// The interpreter's f32 output for weights `ws`.
@@ -111,35 +100,28 @@ fn pairs(plan: &Plan) -> bool {
 
 #[test]
 fn row_scaled_mlp_parity() {
-    let run_s = runs().into_iter().find(|s| s.gpu() == Some(Cuda));
-    let gpu = run_s.filter(|_| picked() == Some(Cuda));
-    // Plain 128x128 kernels, then warp-specialized dense, copied rows, tiles.
+    let gpu = cuda_run();
+    // Plain 128-row kernels, then warp-specialized dense, copied rows, tiles.
     let forms = [
-        ("mxfp8_rs", None),
-        ("mxfp8_rs", Some(8192)),
-        ("mxfp8_rs", Some(0)),
-        ("mxfp8_tile_rs", Some(0)),
+        ("mxfp8_rs", None, BF16_FORM),
+        ("mxfp8", None, F32_FORM),
+        ("mxfp8_rs", Some(8192), BF16_FORM),
+        ("mxfp8_rs", Some(0), BF16_FORM),
+        ("mxfp8_tile_rs", Some(0), BF16_FORM),
     ];
     // ws kernels also run 64, 160 and 320 rows.
     for rows in [193usize, 64, 160, 320] {
         let mut same = None;
-        for (form, ws) in forms.into_iter().filter(|f| rows == 193 || f.1.is_some()) {
+        for (form, ws, act) in forms.into_iter().filter(|f| rows == 193 || f.1.is_some()) {
             let rs: &'static dyn Load = named(form).unwrap();
-            // The Ideogram recipes turn these on.
-            let mut kvs = vec![
-                "cuda_dual_swiglu_mxfp8:enable=1".to_string(),
-                "cuda_mm_mxfp8_128_multi:fused_readers=1".to_string(),
-            ];
-            if let Some(dense) = ws {
-                kvs.extend([
-                    "cuda_mm_mxfp8_ws:min_rows=64".to_string(),
-                    "cuda_mm_mxfp8_prefill:min_groups_128=1".to_string(),
-                    "cuda_mm_mxfp8_prefill:min_rows_128=64".to_string(),
-                    format!("cuda_mm_mxfp8_ws:dense_max_k={dense}"),
-                ]);
+            let bf16 = act.name() == "bf16";
+            let dense = ws.map(|d| format!("cuda_mm_mxfp8_ws:dense_max_k={d}"));
+            let mut kvs = vec![SMALL_WS[0], "cuda_mm_mxfp8_128_multi:fused_readers=1"];
+            if let Some(dense) = &dense {
+                kvs.extend(&SMALL_WS[1..]);
+                kvs.push(dense);
             }
-            let kvs: Vec<_> = kvs.iter().map(String::as_str).collect();
-            let mut dev = device(gpu.as_ref(), rs, &kvs);
+            let mut dev = device(gpu.as_ref(), rs, act, &kvs);
             if dev.platform.mxfp8_tile().is_none() {
                 eprintln!("skip: the device has no MXFP8 tiles");
                 return;
@@ -147,7 +129,8 @@ fn row_scaled_mlp_parity() {
             if ws.is_some() {
                 dev = dev.favoring("cuda_dual_swiglu_mxfp8");
             }
-            let plan = lower(&mlp(DType::Bf16), 0, &[(Rows, rows as u64)], &dev).unwrap();
+            let dt = [DType::F32, DType::Bf16][usize::from(bf16)];
+            let plan = lower(&mlp(dt), 0, &[(Rows, rows as u64)], &dev).unwrap();
             let names: Vec<_> = plan.steps.iter().map(|st| st.kernel.name()).collect();
             assert!(!pairs(&plan), "row scales leave tail pairs out");
             let want_ws = ws.is_some();
@@ -160,22 +143,22 @@ fn row_scaled_mlp_parity() {
                 eprintln!("skip: no CUDA device, plans only");
                 continue;
             };
-            let mut seed = 0x5EED_F8F8;
+            let mut rng = Rng(0x5EED_F8F8);
             let packed: Vec<_> = (SHAPES.iter())
-                .map(|&[r, c]| rs.pack_shape(&[r, c], &weight(&mut seed, r, c)))
+                .map(|&[r, c]| rs.pack_shape(&[r, c], &weight(&mut rng, r, c)))
                 .collect();
-            let x: Vec<f32> = BF16_FORM.roundtrip(&weight(&mut seed, rows, K_IN));
+            let x: Vec<f32> = act.roundtrip(&weight(&mut rng, rows, K_IN));
             let want = want(packed.iter().map(|b| rs.unpack_all(b)), &x);
-            let got = run(plan, s, rs, packed, &x);
+            let got = run(plan, s, rs, packed, pt(&[rows, K_IN], &x, bf16));
             let cos = cosine_f32(&got, &want);
-            assert!(cos >= 0.996, "ws={ws:?}: cos={cos:.6}");
+            assert!(cos >= 0.996, "{form} ws={ws:?}: cos={cos:.6}");
             let by_row = got
                 .as_chunks::<N_OUT>()
                 .0
                 .iter()
                 .zip(want.as_chunks::<N_OUT>().0);
             let worst = by_row.map(|(a, b)| cosine_f32(a, b)).fold(1.0, f32::min);
-            assert!(worst >= 0.99, "ws={ws:?}: worst row cos={worst:.5}");
+            assert!(worst >= 0.99, "{form} ws={ws:?}: worst row cos={worst:.5}");
             // Every ws kernel reads the same codes in one order.
             if ws.is_some() {
                 assert_eq!(
@@ -194,15 +177,8 @@ fn ws_plan(gpu: Option<&Settings>, form: &'static dyn Load, rows: usize, paired:
     let stages = format!("cuda_mm_mxfp8_ws:stages={}", 3 - usize::from(rows == 193));
     let max_k = 8192 * u32::from(paired);
     let pairs_k = format!("cuda_mm_mxfp8_ws:tail_pairs_max_k={max_k}");
-    let kvs = [
-        "cuda_dual_swiglu_mxfp8:enable=1",
-        "cuda_mm_mxfp8_ws:min_rows=64",
-        "cuda_mm_mxfp8_prefill:min_groups_128=1",
-        "cuda_mm_mxfp8_prefill:min_rows_128=64",
-        stages.as_str(),
-        &pairs_k,
-    ];
-    let dev = device(gpu, form, &kvs).favoring("cuda_dual_swiglu_mxfp8");
+    let kvs = [&SMALL_WS[..], &[stages.as_str(), &pairs_k]].concat();
+    let dev = device(gpu, form, BF16_FORM, &kvs).favoring("cuda_dual_swiglu_mxfp8");
     let plan = lower(&mlp(DType::Bf16), 0, &[(Rows, rows as u64)], &dev).unwrap();
     let names: Vec<_> = plan.steps.iter().map(|st| st.kernel.name()).collect();
     assert!(names.contains(&"cuda_dual_swiglu_mxfp8_ws"), "{names:?}");
@@ -213,10 +189,7 @@ fn ws_plan(gpu: Option<&Settings>, form: &'static dyn Load, rows: usize, paired:
 
 #[test]
 fn tiled_mlp() {
-    let gpu = runs()
-        .into_iter()
-        .find(|s| s.gpu() == Some(Cuda))
-        .filter(|_| picked() == Some(Cuda));
+    let gpu = cuda_run();
     let (tile, mx8): (&'static dyn Load, _) =
         (named("mxfp8_tile").unwrap(), named("mxfp8").unwrap());
     // Row tails 64, 160 (dead warps), 320, paired or not.
@@ -234,22 +207,61 @@ fn tiled_mlp() {
                 eprintln!("skip: the device has no MXFP8 tiles");
                 return;
             }
-            let mut seed = 0x7111_E5ED ^ rows as u64;
+            let mut rng = Rng(0x7111_E5ED ^ rows as u64);
             let ws: Vec<_> = (SHAPES.iter())
-                .map(|&[r, c]| values(&mut seed, r * c, 0.1))
+                .map(|&[r, c]| rng.vec(r * c, 0.05))
                 .collect();
-            let x = BF16_FORM.roundtrip(&values(&mut seed, rows * K_IN, 1.4));
+            let x = BF16_FORM.roundtrip(&rng.vec(rows * K_IN, 0.7));
             let pack = |form: &'static dyn Load| -> Vec<_> {
                 (SHAPES.iter().zip(&ws))
                     .map(|(sh, w)| form.pack_shape(sh, w))
                     .collect()
             };
-            let got = run(p_tile, s, tile, pack(tile), &x);
+            let x_in = || pt(&[rows, K_IN], &x, true);
+            let got = run(p_tile, s, tile, pack(tile), x_in());
             // Tiles hold the same codes: outputs match exactly.
-            assert_eq!(got, run(p_rows, s, mx8, pack(mx8), &x), "{rows} {paired}");
+            assert_eq!(
+                got,
+                run(p_rows, s, mx8, pack(mx8), x_in()),
+                "{rows} {paired}"
+            );
             let want = want(ws.iter().map(|w| mx8.roundtrip(w)), &x);
             let cos = cosine_f32(&got, &want);
             assert!(cos >= 0.996, "rows={rows}: cos={cos:.6}");
         }
     }
+}
+
+/// Only the adapted projection may pack the shared input.
+#[test]
+fn shared_activation_packing() {
+    let op = GraphOverlay::LowRank {
+        weight: 0,
+        rank: 32,
+        scale: 1.,
+    };
+    let pair = swiglu(&Swiglu {
+        k: 768,
+        n: 1536,
+        max_rows: 512,
+        flip: false,
+    });
+    let g = apply_overlays(&pair, &[op]).unwrap();
+    let tile = named("mxfp8_tile").unwrap();
+    let pins = Pins::all(BF16_FORM).pin("wg", tile).pin("wu", tile);
+    let mut dev = Device::default()
+        .on(Platform::preset("cuda", "sm_121").unwrap())
+        .pinned(pins)
+        .with_compute(Compute::Bf16);
+    let count = |d: &Device| {
+        let p = lower(&g, 0, &[(Rows, 384)], d).unwrap();
+        p.steps
+            .iter()
+            .filter(|s| s.kernel.name() == "cuda_mm_mxfp8_ws")
+            .count()
+    };
+    assert_eq!(count(&dev), 0);
+    dev.knobs.parse("cuda_lora:projection=2").unwrap();
+    assert_eq!(count(&dev), 1);
+    assert_eq!(count(&dev.with_compute(Compute::Exact)), 0);
 }

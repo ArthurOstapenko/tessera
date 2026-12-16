@@ -54,12 +54,5 @@ TESSERA_FN void qk_rope_sincos(float angle, float* sn, float* cs) {
     __sincosf(float(a - turns * 6.28318530717958647692), sn, cs);
 }
 
-// Sine and cosine rounded to BF16, as in PyTorch.
-TESSERA_FN void qk_rope_bf16(float* sn, float* cs) {
-    u32 p = prim::to_bf16x2(*cs, *sn);
-    *cs = __uint_as_float(p << 16u);
-    *sn = __uint_as_float(p & 0xFFFF0000u);
-}
-
 }  // namespace
 #endif

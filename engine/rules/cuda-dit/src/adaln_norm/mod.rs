@@ -59,7 +59,7 @@ fn bytes_of(bf16: bool) -> usize {
     launches = self.build_launches(step),
     load = self.load_of(),
     load_key = load_key((
-        (self.mode, self.legacy_rms, self.flags()),
+        (self.mode, self.flags()),
         [self.rows, self.width],
         [self.gate_off4, self.scale_off4],
         [self.eps_post.to_bits(), self.eps_pre.to_bits()],
@@ -69,7 +69,6 @@ fn bytes_of(bf16: bool) -> usize {
 )]
 struct AdalnNorm {
     mode: Mode,
-    legacy_rms: bool,
     rows: usize,
     width: usize,
     gate_off4: u32,
@@ -126,7 +125,7 @@ impl AdalnNorm {
             && self.wpost_bf16
             && self.wpre_bf16
             && self.out_bf16
-            && (self.sum_bf16 || (self.legacy_rms && !self.save_sum))
+            && self.sum_bf16
     }
 
     fn source_of(&self) -> Source {
@@ -136,8 +135,7 @@ impl AdalnNorm {
             Mode::Fused if self.fast_bf16_fused() => "cuda_adaln_fused_bf16_k",
             Mode::Fused => "cuda_adaln_fused_k",
         };
-        let legacy = self.legacy_rms.then_some(("AD_LEGACY_RMS", 1));
-        tessera_device::cuda_source_with(adaln_source(), entry, legacy)
+        Source::cuda(adaln_source(), entry)
     }
 
     fn accepts_at(&self, input: usize, form: &dyn Stored) -> bool {
@@ -281,7 +279,7 @@ fn peel_vec(tree: &Tree, v: T, width: usize) -> Option<VecMod> {
             && let Some(ln) = tree.eval(len).and_then(|x| usize::try_from(x).ok())
             && ln == width
             && st.is_multiple_of(VEC)
-            && st + width <= *sh.last().unwrap_or(&0)
+            && st + width <= sh[*axis as usize]
         {
             while !tree.root(src)
                 && matches!(tree.node(src).term, Term::Op(Op::View(View::Reshape(_))))
@@ -464,7 +462,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             let sum_bf16 = is_bf16(writable(tree.node(pre.x).form))?;
             let kernel = AdalnNorm {
                 mode: Mode::Fused,
-                legacy_rms: legacy_rms(tree, pre.rows),
                 rows: pre.rows,
                 width: pre.width,
                 gate_off4: post.gate.off4,
@@ -500,7 +497,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         let x_bf16 = is_bf16(tree.node(pre.x).form)?;
         let kernel = AdalnNorm {
             mode: Mode::Pre,
-            legacy_rms: false,
             rows: pre.rows,
             width: pre.width,
             gate_off4: 0,
@@ -533,7 +529,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let out_bf16 = is_bf16(writable(tree.node(at).form))?;
     let kernel = AdalnNorm {
         mode: Mode::Post,
-        legacy_rms: false,
         rows: post.rows,
         width: post.width,
         gate_off4: post.gate.off4,
@@ -559,25 +554,16 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     )])
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "cuda_adaln" as AdTune;
     enable = 0, knob 0..=1;
-    legacy_rms = 0, knob 0..=1;
 }
 
 fn opted_in(tree: &Tree) -> bool {
     AdTune::of(&tree.knobs).enable() == 1
 }
 
-fn legacy_rms(tree: &Tree, rows: usize) -> bool {
-    let target = tessera_lower::module::Target {
-        rows: rows as u64,
-        chip: &tree.chip,
-    };
-    AdTune::at(&tree.knobs, target).legacy_rms() == 1
-}
-
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "cuda_adaln_mxfp8" as PrepTune;
     specialize = 0, knob 0..=1;
 }
@@ -616,14 +602,13 @@ cuda_rule!("cuda_adaln_norm", propose);
         self.eps_post.to_bits(),
         self.eps_pre.to_bits(),
         self.flags(),
-        (self.nvfp4, self.search, self.specialize, self.legacy_rms),
+        (self.nvfp4, self.search, self.specialize),
     )),
     unproven,
     pdl,
 )]
 struct AdalnMxfp8Prep {
     specialize: bool,
-    legacy_rms: bool,
     nvfp4: bool,
     /// NVFP4 only: search block scales for least squared error.
     search: bool,
@@ -679,9 +664,6 @@ fn fused_args(
 impl AdalnMxfp8Prep {
     fn source_of(&self) -> Source {
         let mut defs = Vec::new();
-        if self.legacy_rms {
-            defs.push(("AD_LEGACY_RMS", 1));
-        }
         let entry = if self.nvfp4 {
             defs.push(("NV4_SEARCH", usize::from(self.search)));
             "cuda_adaln_nvfp4_prep_k"
@@ -838,11 +820,9 @@ fn match_adaln_prep(
                 .readers_of(pre.x)
                 .into_iter()
                 .any(|u| u != pre.norm_node);
-        let legacy_rms = legacy_rms(tree, m);
-        if (legacy_rms && !save_sum) || is_bf16(writable(tree.node(pre.x).form)) == Some(true) {
+        if is_bf16(writable(tree.node(pre.x).form)) == Some(true) {
             let kernel = AdalnMxfp8Prep {
                 specialize,
-                legacy_rms,
                 nvfp4,
                 search: nvfp4 && tessera_cuda_nvfp4::search_at(tree, m),
                 fused: true,
@@ -878,7 +858,6 @@ fn match_adaln_prep(
     }
     let kernel = AdalnMxfp8Prep {
         specialize,
-        legacy_rms: false,
         nvfp4,
         search: nvfp4 && tessera_cuda_nvfp4::search_at(tree, m),
         fused: false,
