@@ -204,7 +204,7 @@ impl Ideogram46 {
         let sched = LogitNormalSchedule::for_resolution(side, side, mu, std, alpha);
         let adaln_m = self.adaln_model.as_mut().ok_or(none)?;
         let at = [sched.at(0, 1)];
-        let mods = compute_adaln_mods(adaln_m, &at, hidden, layers, &self.opts.shape)?.remove(0);
+        let mods = compute_adaln_mods(adaln_m, &at, hidden, layers)?.remove(0);
         let step_m = self.step_model.as_mut().ok_or(none)?;
         let zeros = |grid: usize| vec![0.0f32; grid * grid * IN_CHANNELS as usize];
         // Late plan first, the largest size first: scratch only grows.
@@ -232,7 +232,7 @@ impl Ideogram46 {
         if late {
             step_m.use_variant(1);
             let z = Tensor::f32(vec![grid * grid, IN_CHANNELS as usize], zeros(grid));
-            run_step(step_m, &cond, &z, Input::Host(&mods), None, false)?;
+            run_step(step_m, &cond, &z, Input::Host(&mods), None)?;
         }
         // The largest decoder first: the default one stays newest.
         if most > side {

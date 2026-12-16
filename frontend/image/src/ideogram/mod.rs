@@ -143,14 +143,6 @@ pub(crate) fn barred() -> Vec<String> {
     UNCHECKED.map(String::from).to_vec()
 }
 
-tessera_engine::knob_table! {
-    kernel "ideogram" as Rounding;
-    // 1: BF16 where the PyTorch reference rounds, 0: f32.
-    bf16_gates = 0, knob 0..=1;
-    bf16_scales = 0, knob 0..=1;
-    bf16_velocity = 0, knob 0..=1;
-}
-
 /// Fused kernels on, reference knobs off, then `user`'s knobs.
 pub(crate) fn fused_knobs(user: &Knobs) -> Result<Knobs, String> {
     let mut on = Knobs::default();

@@ -1,12 +1,11 @@
 //! Conditioning, batched AdaLN, and denoising step helpers for Ideogram 4.6.
 
-use crate::ideogram::Rounding;
 use crate::ideogram::schedule::{MAX_TEXT_TOKENS, image_position_ids, reference_position_ids};
 use crate::snapback::GrayMask;
 use std::sync::Arc;
 use tessera_engine::codec::RgbImage;
 use tessera_engine::ideogram46::{MAX_ADALN_STEPS, REF_CHANNELS, sinusoidal};
-use tessera_engine::{Bf16, Handoff, Input, Knobs, Model, Resident, Tensor};
+use tessera_engine::{Bf16, Handoff, Input, Model, Resident, Tensor};
 use tessera_tasks::Error;
 use tessera_tasks::api::{Image, Refused};
 
@@ -94,10 +93,7 @@ pub(super) fn compute_adaln_mods(
     ts: &[f32],
     hidden: usize,
     layers: usize,
-    knobs: &Knobs,
 ) -> Result<Vec<Tensor>, Error> {
-    let knob = Rounding::of(knobs);
-    let round = [knob.bf16_gates() == 1, knob.bf16_scales() == 1];
     let chunk_max = MAX_ADALN_STEPS as usize;
     let all_mod = (layers * 4 + 1) * hidden;
     let mut out = Vec::with_capacity(ts.len());
@@ -116,15 +112,12 @@ pub(super) fn compute_adaln_mods(
         std::thread::scope(|scope| {
             for (s, buf) in bufs.iter_mut().enumerate() {
                 let vals = &vals;
-                scope.spawn(move || repack_step(buf, vals, s, hidden, round));
+                scope.spawn(move || repack_step(buf, vals, s, hidden));
             }
         });
         let f_base = layers * 4 * hidden;
         for (s, mut buf) in bufs.into_iter().enumerate() {
-            let last = &final_mod[s * hidden..(s + 1) * hidden];
-            for (d, &v) in buf[f_base..].iter_mut().zip(last) {
-                *d = scale(v, round[1]);
-            }
+            buf[f_base..].copy_from_slice(&final_mod[s * hidden..(s + 1) * hidden]);
             out.push(Tensor::f32(vec![all_mod], buf));
         }
     }
@@ -161,7 +154,6 @@ impl Mods {
         ts: &[f32],
         hidden: usize,
         layers: usize,
-        knobs: &Knobs,
     ) -> Result<Arc<[Resident]>, Error> {
         let key: Vec<u32> = ts.iter().map(|t| t.to_bits()).collect();
         match self.items.iter().position(|(k, _)| *k == key) {
@@ -170,7 +162,7 @@ impl Mods {
                 self.items.push(hit);
             }
             None => {
-                let all = compute_adaln_mods(adaln_m, ts, hidden, layers, knobs)?;
+                let all = compute_adaln_mods(adaln_m, ts, hidden, layers)?;
                 if self.items.len() == MOD_SCHEDULES {
                     self.items.remove(0);
                 }
@@ -182,34 +174,16 @@ impl Mods {
     }
 }
 
-fn bf16(v: f32) -> f32 {
-    f32::from(Bf16::from(v))
-}
-
-/// The `s` of `x * s + x`, or `bf16(1 + s) - 1`.
-pub(super) fn scale(s: f32, round: bool) -> f32 {
-    if round { bf16(1.0 + bf16(s)) - 1.0 } else { s }
-}
-
-/// `tanh` of a gate, BF16 in and out when rounding.
-pub(super) fn gate(g: f32, round: bool) -> f32 {
-    if round {
-        bf16(bf16(g).tanh())
-    } else {
-        g.tanh()
-    }
-}
-
 /// Step `s` of every layer's modulations, with `tanh` gates.
-fn repack_step(buf: &mut [f32], vals: &[&[f32]], s: usize, hidden: usize, round: [bool; 2]) {
+fn repack_step(buf: &mut [f32], vals: &[&[f32]], s: usize, hidden: usize) {
     for (l, vals) in vals.iter().enumerate() {
         let src = &vals[s * 4 * hidden..(s + 1) * 4 * hidden];
         let dst = &mut buf[l * 4 * hidden..(l + 1) * 4 * hidden];
         for (i, (d, &v)) in dst.iter_mut().zip(src).enumerate() {
             // Gates are the second and fourth quarters.
             *d = match (i / hidden) % 2 {
-                1 => gate(v, round[0]),
-                _ => scale(v, round[1]),
+                1 => v.tanh(),
+                _ => v,
             };
         }
     }
@@ -339,15 +313,9 @@ pub(super) fn run_step(
     z: &Tensor,
     mod_all: Input<'_>,
     held: Option<&Handoff<'_>>,
-    round: bool,
 ) -> Result<Tensor, Error> {
     let inputs = step_inputs(conds, Input::Host(z), mod_all, held)?;
-    let mut velocity = step_m.run_inputs(&inputs)?.swap_remove(0);
-    if round {
-        let mut view = velocity.view_mut();
-        view.as_f32_mut()?.iter_mut().for_each(|v| *v = bf16(*v));
-    }
-    Ok(velocity)
+    Ok(step_m.run_inputs(&inputs)?.swap_remove(0))
 }
 
 pub(super) fn step_inputs<'a>(

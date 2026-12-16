@@ -87,12 +87,3 @@ fn strict_alpha() {
     let luma = decode_gray_mask(&mask, MaskMode::Luma).unwrap().luma;
     assert_eq!(luma, [255, 0, 0, 0]);
 }
-
-/// BF16 `1 + s` snaps to 2^-7 steps, as in PyTorch.
-#[test]
-fn bf16_modulation() {
-    use super::step::{gate, scale};
-    let snapped = [1e-3, 0.01, -0.3].map(|s| scale(s, true));
-    assert_eq!(snapped, [0.0, 0.0078125, -0.30078125]);
-    assert_eq!([scale(0.01, false), gate(0.5, true)], [0.01, 237.0 / 512.0]);
-}
