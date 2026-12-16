@@ -1,0 +1,27 @@
+[package]
+name = "tessera-cuda-dit"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "CUDA kernels for diffusion transformers and their VAE decoders"
+
+[dependencies]
+tessera-cuda-linear = { workspace = true }
+tessera-cuda-lora = { workspace = true }
+tessera-cuda-nvfp4 = { workspace = true }
+tessera-cuda-rocm-attention = { workspace = true }
+tessera-device = { workspace = true }
+tessera-graph = { workspace = true }
+tessera-linear = { workspace = true }
+tessera-lower = { workspace = true }
+tessera-mem = { workspace = true }
+
+[dev-dependencies]
+tessera-gpukit = { workspace = true }
+tessera-interp = { workspace = true }
+tessera-rules = { workspace = true }
+tessera-run = { workspace = true }
+tessera-run-device = { workspace = true }
+tessera-testkit = { workspace = true }
+tessera-trace = { workspace = true }

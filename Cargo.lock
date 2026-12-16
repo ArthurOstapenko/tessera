@@ -2514,6 +2514,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-cuda-dit"
+version = "0.1.0"
+dependencies = [
+ "tessera-cuda-linear",
+ "tessera-cuda-lora",
+ "tessera-cuda-nvfp4",
+ "tessera-cuda-rocm-attention",
+ "tessera-device",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-linear",
+ "tessera-lower",
+ "tessera-mem",
+ "tessera-rules",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
 name = "tessera-cuda-gqa256"
 version = "0.1.0"
 dependencies = [
@@ -2535,9 +2557,6 @@ name = "tessera-cuda-head"
 version = "0.1.0"
 dependencies = [
  "tessera-cuda-linear",
- "tessera-cuda-lora",
- "tessera-cuda-nvfp4",
- "tessera-cuda-rocm-attention",
  "tessera-device",
  "tessera-gpukit",
  "tessera-graph",
@@ -2743,7 +2762,7 @@ dependencies = [
 name = "tessera-cuda-sage"
 version = "0.1.0"
 dependencies = [
- "tessera-cuda-head",
+ "tessera-cuda-dit",
  "tessera-device",
  "tessera-gpukit",
  "tessera-graph",
@@ -3783,6 +3802,7 @@ dependencies = [
  "tessera-cuda-attention",
  "tessera-cuda-delta",
  "tessera-cuda-dflash",
+ "tessera-cuda-dit",
  "tessera-cuda-gqa256",
  "tessera-cuda-head",
  "tessera-cuda-int8",

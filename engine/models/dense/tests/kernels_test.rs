@@ -431,7 +431,7 @@ fn kernel_files_agree() {
     assert_eq!(stray, ["attention/src/cuda_conv.cu"]);
     // Bodies built below sm_120 trap, so a wrong pick fails.
     let files = [
-        "cuda-head/src/adaln_norm/kernel.cu",
+        "cuda-dit/src/adaln_norm/kernel.cu",
         "cuda-nvfp4/src/mm.cu",
         "cuda-nvfp4/src/quant.cu",
         "cuda-sage/src/attn.cu",

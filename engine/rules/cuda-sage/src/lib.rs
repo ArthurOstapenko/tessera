@@ -1,6 +1,6 @@
 //! Width 256 packed attention: INT8 QK, FP8 or BF16 PV.
 
-use tessera_cuda_head::{QkvRope, match_qkv_rope};
+use tessera_cuda_dit::{QkvRope, match_qkv_rope};
 use tessera_device::{Backend, cuda_rule, f32_only, needs};
 use tessera_graph::DType;
 use tessera_graph::{DimName, Order};
@@ -462,7 +462,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 /// Sage under the `o` GEMM, writing its MXFP8 tiles.
 fn propose_o(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    tessera_cuda_head::xpre_o_drafts(tree, at, |attn, mkl| sage_ways(tree, attn, Some(mkl)))
+    tessera_cuda_dit::xpre_o_drafts(tree, at, |attn, mkl| sage_ways(tree, attn, Some(mkl)))
 }
 
 fn sage_shape(a: &Attn) -> bool {

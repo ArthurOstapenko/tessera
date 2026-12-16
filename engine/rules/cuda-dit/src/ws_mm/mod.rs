@@ -22,7 +22,7 @@ tessera_device::device_module!(
 );
 
 // Off by default. GB10 takes it for tall prefill tiles.
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "cuda_mm_mxfp8_ws" as WsTune;
     min_rows = 0, knob 0..=65536;
     stages = 3, knob 2..=3;

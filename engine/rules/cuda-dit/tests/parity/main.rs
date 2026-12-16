@@ -1,6 +1,6 @@
 //! Live CUDA parity of the fused kernels.
 
-use tessera_cuda_head as _;
+use tessera_cuda_dit as _;
 use tessera_rules as _;
 
 mod common;

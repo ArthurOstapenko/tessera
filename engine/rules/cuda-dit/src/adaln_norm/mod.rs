@@ -559,7 +559,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     )])
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "cuda_adaln" as AdTune;
     enable = 0, knob 0..=1;
     legacy_rms = 0, knob 0..=1;
@@ -577,7 +577,7 @@ fn legacy_rms(tree: &Tree, rows: usize) -> bool {
     AdTune::at(&tree.knobs, target).legacy_rms() == 1
 }
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "cuda_adaln_mxfp8" as PrepTune;
     specialize = 0, knob 0..=1;
 }
