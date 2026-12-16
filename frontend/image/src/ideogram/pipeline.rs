@@ -160,6 +160,13 @@ impl IdeogramOptions {
             let got = self.guidance;
             return Err(format!("--guidance must be 0 to {MOST_GUIDANCE}, got {got}").into());
         }
+        let preset = self.adapters.defaults.as_ref().and_then(|d| d.guidance);
+        if let Some(got) = preset.filter(|g| *g > MOST_GUIDANCE) {
+            return Err(format!(
+                "--image-lora-defaults guidance must be 0 to {MOST_GUIDANCE}, got {got}"
+            )
+            .into());
+        }
         if self.magic_cross_batch && self.magic_slots < 2 {
             return Err("--magic-prompt-cross-batch needs at least two local slots".into());
         }

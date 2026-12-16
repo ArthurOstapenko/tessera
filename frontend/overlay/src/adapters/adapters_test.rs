@@ -108,6 +108,18 @@ fn trainer_folders() {
         err.to_string().ends_with("folders ema, checkpoint-5"),
         "{err}"
     );
+    let tuned = Defaults {
+        steps: Some(40),
+        ..Defaults::RECOMMENDED
+    };
+    assert_eq!(Defaults::parse("recommended, steps=40"), Ok(Some(tuned)));
+    assert_eq!(Defaults::parse("off"), Ok(None));
+    let startup = [OverlaySpec::new("a", 0.)];
+    assert!(!Defaults::renders(&[pick("a", 0.)], &startup));
+    assert!(Defaults::renders(&[], &[OverlaySpec::new("a", 0.5)]));
+    for bad in ["", "steps=0", "guidance=-1", "snapback=yes"] {
+        assert!(Defaults::parse(bad).is_err(), "{bad}");
+    }
 }
 
 #[test]

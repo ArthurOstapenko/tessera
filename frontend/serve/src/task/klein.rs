@@ -24,6 +24,10 @@ const IDEOGRAM_FLAGS: &[Flag] = &[
     Flag::count("--image-lora-cache-mib", "<MiB>"),
     Flag::text("--image-lora-disk", "<dir>"),
     Flag::count("--image-lora-disk-mib", "<MiB>"),
+    Flag::text(
+        "--image-lora-defaults",
+        "<recommended|steps=N,guidance=G,snapback=on|off>",
+    ),
     Flag::count("--image-ref-cache-mib", "<MiB>"),
     Flag::count("--image-text-cache-mib", "<MiB>"),
     Flag::count("--image-output-pixels", "<pixels>"),

@@ -210,6 +210,10 @@
           "takes": true
         },
         {
+          "flag": "--image-lora-defaults",
+          "takes": true
+        },
+        {
           "flag": "--image-ref-cache-mib",
           "takes": true
         },
@@ -705,6 +709,10 @@
         },
         {
           "flag": "--image-lora-disk-mib",
+          "takes": true
+        },
+        {
+          "flag": "--image-lora-defaults",
           "takes": true
         },
         {
@@ -1270,6 +1278,10 @@
           "takes": true
         },
         {
+          "flag": "--image-lora-defaults",
+          "takes": true
+        },
+        {
           "flag": "--image-ref-cache-mib",
           "takes": true
         },
@@ -1787,6 +1799,10 @@
         },
         {
           "flag": "--image-lora-disk-mib",
+          "takes": true
+        },
+        {
+          "flag": "--image-lora-defaults",
           "takes": true
         },
         {
@@ -2324,6 +2340,10 @@
           "takes": true
         },
         {
+          "flag": "--image-lora-defaults",
+          "takes": true
+        },
+        {
           "flag": "--image-ref-cache-mib",
           "takes": true
         },
@@ -2714,6 +2734,10 @@
             },
             {
               "flag": "--image-lora-disk-mib",
+              "takes": true
+            },
+            {
+              "flag": "--image-lora-defaults",
               "takes": true
             },
             {

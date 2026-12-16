@@ -11,6 +11,7 @@ use crate::ideogram::schedule::{
     check_references, fitted_reference, resolve_sizes, snap_reference_size,
 };
 use crate::ideogram::verifier::CaptionVerifier;
+use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 use tessera_engine::codec::image_size;
 use tessera_engine::ideogram46::{Config, IN_CHANNELS, REF_CHANNELS};
@@ -392,7 +393,27 @@ pub(crate) fn model_plan(req: &ImageRequest, rules: &Rules, render: bool) -> Res
     resolve(req, rules, render, false)
 }
 
+/// The server settings, with LoRA defaults when a LoRA renders.
+fn settings<'a>(req: &ImageRequest, rules: &'a Rules, only: bool) -> Cow<'a, IdeogramOptions> {
+    let o = &rules.opts;
+    let lora = tessera_overlay::adapters::Defaults::renders(&req.loras, &o.loras);
+    match &o.adapters.defaults {
+        Some(d) if lora && !only => {
+            let mut o = o.clone();
+            o.steps = d.steps.unwrap_or(o.steps);
+            o.guidance = d.guidance.unwrap_or(o.guidance);
+            // Masks need snapback, so they keep the server's.
+            let marked = req.mask.is_some() || req.change_reference.is_some();
+            o.snapback = d.snapback.filter(|_| !marked).unwrap_or(o.snapback);
+            Cow::Owned(o)
+        }
+        _ => Cow::Borrowed(o),
+    }
+}
+
 fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Result<Plan, Error> {
+    let opts = settings(req, rules, only);
+    let o = &*opts;
     if only && (!req.loras.is_empty() || req.lora_mode != Default::default()) {
         return Err(invalid("expand_only does not run DiT adapters".into()));
     }
@@ -404,7 +425,7 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
     let all = prompts(req);
     let n = req.n.max(1);
     let marks = usize::from(req.mask.is_some()) + usize::from(req.change_reference.is_some());
-    let guidance = req.guidance.unwrap_or(rules.opts.guidance);
+    let guidance = req.guidance.unwrap_or(o.guidance);
     // Guidance 0 is the unconditional pass: no prompt, no images.
     let unguided = guidance == 0.0 && !only;
     let images = marks > 0 || all.iter().any(|(_, refs)| !refs.is_empty());
@@ -436,7 +457,7 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
         }
         (Some(true), Err(why)) => return Err(invalid(why.into())),
     };
-    let verify = req.verify_caption.unwrap_or(rules.opts.verify_caption);
+    let verify = req.verify_caption.unwrap_or(o.verify_caption);
     let mut firsts = Vec::with_capacity(all.len());
     let mut memory = Memory::default();
     let mut ref_sizes = Vec::with_capacity(all.len());
@@ -466,7 +487,6 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
             }
         }
     }
-    let o = &rules.opts;
     let default = o.largest.min(1024);
     let most = rules.max_img * PIXELS_PER_OUTPUT_TOKEN * PIXELS_PER_OUTPUT_TOKEN;
     let ((w, h), exact_out) = resolve_sizes(req.size, &firsts, (default, default), most)
