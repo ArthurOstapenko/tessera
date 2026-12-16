@@ -115,7 +115,7 @@ pub trait GenerateImage: Send + Sync {
     fn generate_painted(&self, req: &ImageRequest) -> Result<Vec<Painted>, Error> {
         let refuse = |why: &str, field| Err(Refused(why.into(), field).into());
         if let Some(field) = req.extras.keys().next() {
-            return Err(format!("this model does not read `{field}`").into());
+            return refuse(&format!("this model does not read `{field}`"), "extras");
         }
         if req.negative_prompt.is_some() {
             let why = "this model does not support negative prompts";

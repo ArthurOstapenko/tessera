@@ -60,6 +60,17 @@ fn unset<T: Default + PartialEq>(value: &T) -> bool {
 impl Extras {
     /// These fields and Snapback's change reference, as request extras.
     pub fn into_extras(self, change_reference: Option<&[u8]>) -> Result<Map<String, Value>, Error> {
+        // JSON writes infinities as null.
+        let times = self.times.iter().flatten();
+        if times.copied().any(|t| !t.is_finite()) {
+            return Err(invalid("`times` must be finite numbers".into(), "times"));
+        }
+        for c in &self.loras {
+            if !c.scale.is_finite() || c.blocks.iter().any(|b| !b.scale.is_finite()) {
+                let why = format!("LoRA `{}` needs finite scales", c.name);
+                return Err(invalid(why, "loras"));
+            }
+        }
         let Value::Object(mut map) = serde_json::to_value(self)? else {
             return Err("image request fields are not an object".into());
         };
@@ -94,15 +105,21 @@ impl<'a> Request<'a> {
     /// Reads `base.extras`, which must hold only [`Extras`] fields.
     pub(crate) fn read(base: &'a ImageRequest) -> Result<Self, Error> {
         let mut given = base.extras.clone();
+        let bad = |why: String| invalid(why, "change_reference");
         let change_reference = match given.shift_remove("change_reference") {
             None => None,
-            Some(Value::String(text)) => Some(tessera_http::base64_decode(&text)?),
-            Some(_) => return Err("`change_reference` extras are not base64 text".into()),
+            Some(Value::String(text)) => {
+                let bytes = tessera_http::base64_decode(&text);
+                Some(bytes.map_err(|e| bad(format!("`change_reference`: {e}")))?)
+            }
+            Some(_) => return Err(bad("`change_reference` extras are not base64 text".into())),
         };
         let given = Value::Object(given);
-        let knobs: Extras = serde_json::from_value(given.clone())?;
+        let unread = |why: String| invalid(format!("image request fields: {why}"), "extras");
+        let knobs: Extras =
+            serde_json::from_value(given.clone()).map_err(|e| unread(e.to_string()))?;
         if serde_json::to_value(&knobs)? != given {
-            return Err(format!("image request fields past Ideogram's: {given}").into());
+            return Err(unread(format!("fields past Ideogram's in {given}")));
         }
         let mask_mode = knobs.mask_mode.unwrap_or_default();
         Ok(Self {

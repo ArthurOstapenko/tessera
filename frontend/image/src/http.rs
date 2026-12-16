@@ -288,7 +288,13 @@ impl Knobs {
         x: Extras,
         change: Option<&[u8]>,
     ) -> Result<ImageRequest, Response> {
-        let floats = [("mu", x.mu), ("std", x.std), ("alpha", x.alpha)];
+        let guidance = self.guidance.map(f64::from);
+        let floats = [
+            ("mu", x.mu),
+            ("std", x.std),
+            ("alpha", x.alpha),
+            ("guidance", guidance),
+        ];
         let mut infinite = floats
             .iter()
             .filter(|(_, v)| v.is_some_and(|v| !v.is_finite()));
@@ -526,7 +532,7 @@ fn parse_multipart_edit(content_type: &str, body: &[u8], sizes: Sizes) -> Result
             "std" => x.std = Some(finite(text()?, "std")?),
             "alpha" => x.alpha = Some(finite(text()?, "alpha")?),
             "negative_prompt" => negative_prompt = Some(raw()?.to_owned()),
-            "guidance" | "guidance_scale" => guidance = Some(finite(text()?, part.name)? as f32),
+            "guidance" | "guidance_scale" => guidance = Some(finite::<f32>(text()?, part.name)?),
             "model" => model = Some(text()?.to_string()),
             name => {
                 // Form values read as JSON where they parse, as `false`.
@@ -575,9 +581,9 @@ fn indexed(name: &str) -> bool {
 }
 
 /// A finite float form field.
-fn finite(text: &str, name: &str) -> Result<f64, Response> {
-    match text.parse::<f64>() {
-        Ok(v) if v.is_finite() => Ok(v),
+fn finite<T: std::str::FromStr + Into<f64> + Copy>(text: &str, name: &str) -> Result<T, Response> {
+    match text.parse::<T>() {
+        Ok(v) if v.into().is_finite() => Ok(v),
         _ => Err(bad(format!("`{name}` must be a finite number"), name)),
     }
 }
