@@ -869,17 +869,24 @@ pub(crate) fn check_auth(
     if provided.is_some_and(|got| ct_eq(got.as_bytes(), expected.as_bytes())) {
         return None;
     }
-    let message = "invalid api key";
     if request.path.starts_with(tessera_routes::IMAGES) {
-        let code = Some("invalid_api_key");
+        let (message, code) = ("invalid api key", Some("invalid_api_key"));
         return Some(tessera_http::openai_error(401, message, None, code));
     }
     let body = if request.path == "/v1/messages" {
-        serde_json::json!({"type": "error",
-            "error": {"type": "authentication_error", "message": message}})
+        serde_json::json!({
+            "type": "error",
+            "error": {"type": "authentication_error", "message": "invalid api key"},
+        })
     } else {
-        serde_json::json!({"error": {"message": message, "type": "AuthenticationError",
-            "param": null, "code": 401}})
+        serde_json::json!({
+            "error": {
+                "message": "invalid api key",
+                "type": "AuthenticationError",
+                "param": null,
+                "code": 401,
+            }
+        })
     };
     Some(tessera_http::Response::json(401, &body))
 }

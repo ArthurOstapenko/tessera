@@ -35,8 +35,12 @@ impl Refusal {
             500 => "InternalServerError",
             _ => "BadRequestError",
         };
-        json!({"error": {"message": self.message, "type": kind,
-            "param": self.param, "code": self.status}})
+        json!({"error": {
+            "message": self.message,
+            "type": kind,
+            "param": self.param,
+            "code": self.status,
+        }})
     }
 
     /// The answer on `path`: OpenAI's error words on image routes.
@@ -943,15 +947,14 @@ pub(crate) fn parse_embeddings(
                                 .into_owned(),
                         ),
                         "image_url" | "image" => {
-                            let uri = if kind.as_ref() == "image_url" {
-                                p.image_url.and_then(|u| u.url)
-                            } else {
-                                p.image
+                            let uri = match kind.as_ref() {
+                                "image_url" => p.image_url.and_then(|u| u.url),
+                                _ => p.image,
                             }
                             .ok_or_else(|| bad("missing image payload", "messages"))?;
-                            EmbedPart::Image(
-                                decode_uri(&uri).map_err(|e| bad(e.to_string(), "messages"))?,
-                            )
+                            let raw =
+                                decode_uri(&uri).map_err(|e| bad(e.to_string(), "messages"))?;
+                            EmbedPart::Image(raw)
                         }
                         other => {
                             return Err(bad(
@@ -970,12 +973,9 @@ pub(crate) fn parse_embeddings(
             parts,
         });
     }
-    Ok((
-        vec![EmbedInput::Messages {
-            messages: out,
-            add_generation_prompt: req.add_generation_prompt.unwrap_or(true),
-        }],
-        options,
-        as_base64,
-    ))
+    let item = EmbedInput::Messages {
+        messages: out,
+        add_generation_prompt: req.add_generation_prompt.unwrap_or(true),
+    };
+    Ok((vec![item], options, as_base64))
 }
