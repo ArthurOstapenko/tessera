@@ -845,15 +845,16 @@ fn form_name(value: &str, ok: impl Fn(Form) -> bool) -> Option<String> {
     Some(form.name().into())
 }
 
-/// Whether large edits pass: nothing loaded, or a painter edits.
+/// Whether large edits pass: models load, or a painter edits.
 fn edits(models: Option<&Models>) -> bool {
     let takes = |m: &tessera_routes::Model| m.image.as_ref().is_some_and(|p| p.supports_edits());
     let Some(models) = models else {
         return true;
     };
-    let mut loaded = models.named.iter().filter_map(|(_, slot)| slot.get());
-    let first = loaded.next();
-    first.is_none_or(takes) || loaded.any(takes)
+    models
+        .named
+        .iter()
+        .any(|(_, slot)| slot.get().is_none_or(takes))
 }
 
 /// Checks `Authorization: Bearer` or `x-api-key` on non-health routes.

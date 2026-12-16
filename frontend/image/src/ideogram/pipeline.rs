@@ -712,9 +712,10 @@ impl std::fmt::Display for NonFinite {
 impl std::error::Error for NonFinite {}
 
 pub(super) fn finite(x: &[f32], stage: &'static str) -> Result<(), Error> {
-    match x.iter().all(|v| v.is_finite()) {
-        true => Ok(()),
-        false => Err(NonFinite(stage).into()),
+    if x.iter().all(|v| v.is_finite()) {
+        Ok(())
+    } else {
+        Err(NonFinite(stage).into())
     }
 }
 

@@ -280,9 +280,12 @@ impl Ideogram46 {
         let n = job.n;
         // Guidance scales the velocity, so overflows name it.
         let guidance = plan.guidance;
-        let guided = |e: Error| match e.is::<NonFinite>() {
-            true => Error::from(format!("{e} at `guidance` {guidance}")),
-            false => e,
+        let guided = |e: Error| {
+            if e.is::<NonFinite>() {
+                Error::from(format!("{e} at `guidance` {guidance}"))
+            } else {
+                e
+            }
         };
         let mut painted = Vec::new();
         if latent_output.is_none() {
