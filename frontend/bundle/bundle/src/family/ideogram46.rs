@@ -16,7 +16,7 @@ use tessera_checkpoint::{Error as CpError, Offer, Shards, Slice, Stored};
 use tessera_engine::Bf16;
 use tessera_engine::form::named;
 use tessera_engine::ideogram46::{
-    Config, MAX_ADALN_STEPS, adaln_program, cond_program, step_program,
+    ADALN_CHUNK_STEPS, Config, adaln_program, cond_program, step_program,
 };
 use tessera_engine::mxfp8_rs::{Mxfp8Rs, Mxfp8TileRs, assemble, assemble_tiled};
 use tessera_engine::storage::Form;
@@ -908,7 +908,7 @@ fn build_transformer(
     }
     let taps = (features / text_hidden) as usize;
     let cond_graph = cond_program(&config, max_text, max_ref);
-    let adaln_graph = adaln_program(&config, MAX_ADALN_STEPS);
+    let adaln_graph = adaln_program(&config, ADALN_CHUNK_STEPS);
     let step_graph = step_program(&config);
     let modules = Arc::new(storage::modules([&cond_graph, &adaln_graph, &step_graph])?);
     let base = tessera_bundle_core::offer(&dir.join("transformer"), None)?;

@@ -4,7 +4,7 @@ use crate::ideogram::schedule::{MAX_TEXT_TOKENS, image_position_ids, reference_p
 use crate::snapback::GrayMask;
 use std::sync::Arc;
 use tessera_engine::codec::RgbImage;
-use tessera_engine::ideogram46::{MAX_ADALN_STEPS, REF_CHANNELS, sinusoidal};
+use tessera_engine::ideogram46::{ADALN_CHUNK_STEPS, REF_CHANNELS, sinusoidal};
 use tessera_engine::{Bf16, Handoff, Input, Model, Resident, Tensor};
 use tessera_tasks::Error;
 use tessera_tasks::api::{Image, Refused};
@@ -94,7 +94,7 @@ pub(super) fn compute_adaln_mods(
     hidden: usize,
     layers: usize,
 ) -> Result<Vec<Tensor>, Error> {
-    let chunk_max = MAX_ADALN_STEPS as usize;
+    let chunk_max = ADALN_CHUNK_STEPS as usize;
     let all_mod = (layers * 4 + 1) * hidden;
     let mut out = Vec::with_capacity(ts.len());
     for chunk in ts.chunks(chunk_max) {
@@ -130,7 +130,7 @@ const MOD_SCHEDULES: usize = 4;
 /// Cached chunks coexist with readback and repacked rows.
 pub(super) fn modulation_rows(steps: usize) -> u64 {
     let steps = steps as u64;
-    let chunk = MAX_ADALN_STEPS;
+    let chunk = ADALN_CHUNK_STEPS;
     let kept = |n: u64| n.min(MOD_SCHEDULES as u64) * chunk;
     let full = steps / chunk;
     let tail_peak = kept(full) + 2 * (steps % chunk);

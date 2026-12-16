@@ -560,7 +560,7 @@ impl Ideogram46 {
         let (grid_h, grid_w) = d.grid;
         let img_rows = grid_h * grid_w;
         let (steps, sched) = (d.steps, &d.sched);
-        let chunk = MAX_ADALN_STEPS as usize;
+        let chunk = ADALN_CHUNK_STEPS as usize;
         let (hidden, layers) = (self.hidden, self.layers);
         let width = img_rows * IN_CHANNELS as usize;
         let values = match initial {

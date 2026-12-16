@@ -30,7 +30,7 @@ use tessera_bundle::family::ideogram46::{Layout, WeightPlan};
 use tessera_bundle::family::qwen3_vl::check_magic_forms;
 use tessera_engine::codec::RgbImage;
 use tessera_engine::form::BF16_FORM;
-use tessera_engine::ideogram46::{IN_CHANNELS, MAX_ADALN_STEPS, REF_ROWS, STEP_ROWS, TEXT_ROWS};
+use tessera_engine::ideogram46::{ADALN_CHUNK_STEPS, IN_CHANNELS, REF_ROWS, STEP_ROWS, TEXT_ROWS};
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::{Compute, Input, Knobs, Model, Recipe, Settings, Site, Tensor, sizer};
 use tessera_http::{Drain, Peer};

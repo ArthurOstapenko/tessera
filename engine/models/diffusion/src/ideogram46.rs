@@ -26,8 +26,8 @@ const QKV_DIM: DimName = DimName::named("QkvDim");
 const MOD_DIM: DimName = DimName::named("ModDim");
 const ALL_MOD: DimName = DimName::named("AllMod");
 
-/// Default maximum timestep rows batched through [`adaln_program`].
-pub const MAX_ADALN_STEPS: u64 = 64;
+/// Timestep rows per [`adaln_program`] launch. Longer schedules run in chunks.
+pub const ADALN_CHUNK_STEPS: u64 = 64;
 
 /// Configuration for the Ideogram 4.6 transformer backbone.
 #[derive(Clone, Debug, PartialEq)]

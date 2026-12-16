@@ -106,7 +106,7 @@ impl Rows {
 }
 
 /// The most AdaLN steps in one launch.
-const STEP_MOST: usize = MAX_ADALN_STEPS as usize;
+const STEP_MOST: usize = ADALN_CHUNK_STEPS as usize;
 
 /// One stage's bytes at the corners of two row counts.
 #[derive(Clone, Copy, Debug, Default)]
