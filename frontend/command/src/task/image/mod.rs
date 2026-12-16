@@ -1,11 +1,14 @@
 //! `image`: pictures from prompts, as PNG, JPEG or WebP files.
 
-use super::{Run, Sink, Task, Usage};
-use crate::Error;
-use crate::api::{ImageRequest, MaskMode, Model, Painted, Prompts, seed_text};
-use crate::png::{Format, encode_as, encode_tagged};
+#[cfg(test)]
+mod image_test;
+
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use tessera_tasks::Error;
+use tessera_tasks::api::{ImageRequest, MaskMode, Model, Painted, Prompts, seed_text};
+use tessera_tasks::png::{Format, encode_as, encode_tagged};
+use tessera_tasks::task::{Run, Sink, Task, Usage};
 
 /// Make pictures from a prompt, or from many.
 #[derive(Task)]

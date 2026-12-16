@@ -1,12 +1,10 @@
 //! Tasks defined once for library, CLI and tool calls.
 
 mod args;
-mod image;
 mod talk;
 mod text;
 
 pub use args::{Arg, Argv, Cli, Field, Given, Json, Role, Usage};
-pub use image::{Image, path};
 pub use serde_json::Value;
 pub use talk::{Ask, Chat};
 pub use tessera_task_derive::Task;

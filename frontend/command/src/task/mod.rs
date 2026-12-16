@@ -1,5 +1,6 @@
 //! Commands and tasks: one list for CLI and router.
 
+mod image;
 mod route;
 #[cfg(test)]
 mod route_test;
@@ -13,7 +14,7 @@ use tessera_engine::progress::Progress;
 pub(crate) use tessera_frontend_registry::scatter;
 use tessera_routes::{Model, Slot};
 use tessera_serve::start::{self, Options};
-use tessera_tasks::task::{Ask, Chat, Embed, Field, Image, Run, Sink, Tag, Task, Usage, Value};
+use tessera_tasks::task::{Ask, Chat, Embed, Field, Run, Sink, Tag, Task, Usage, Value};
 use tessera_tasks::{Error, Tagger};
 
 /// The word before a task's name.
@@ -100,7 +101,7 @@ pub(crate) use register;
 register!(Ask, OnModel<false>, TASK, false);
 register!(Chat, OnModel<true>, TASK, false);
 register!(Embed, OnModel<false>, TASK, false);
-register!(Image, OnModel<false>, TASK, false);
+register!(image::Image, OnModel<false>, TASK, false);
 register!(Tag, OnTagger, TASK, false);
 
 /// Commands first, then tasks, in deterministic order.

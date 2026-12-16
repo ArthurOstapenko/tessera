@@ -96,7 +96,7 @@ pub fn encode(image: &Image) -> Result<Vec<u8>, Error> {
 }
 
 /// A PNG of `image`, with iTXt chunks: key, text.
-pub(crate) fn encode_tagged(image: &Image, texts: &[(&str, &str)]) -> Result<Vec<u8>, Error> {
+pub fn encode_tagged(image: &Image, texts: &[(&str, &str)]) -> Result<Vec<u8>, Error> {
     let (data, alpha) = pixels(image)?;
     let (w, h) = (u32::try_from(image.width)?, u32::try_from(image.height)?);
     let mut out = Vec::new();
