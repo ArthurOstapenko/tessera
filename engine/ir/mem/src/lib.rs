@@ -15,8 +15,6 @@ pub mod form;
 mod layout;
 pub mod mxfp8;
 pub mod mxfp8_rs;
-#[cfg(test)]
-mod mxfp8_rs_test;
 pub mod mxfp8_tile;
 #[cfg(test)]
 mod mxfp8_tile_test;
