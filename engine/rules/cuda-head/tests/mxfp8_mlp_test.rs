@@ -125,7 +125,7 @@ fn row_scaled_mlp_parity() {
         let mut same = None;
         for (form, ws) in forms.into_iter().filter(|f| rows == 193 || f.1.is_some()) {
             let rs: &'static dyn Load = named(form).unwrap();
-            // The Ideogram recipes turn these on.
+            // Recipes opt in to these rules.
             let mut kvs = vec![
                 "cuda_dual_swiglu_mxfp8:enable=1".to_string(),
                 "cuda_mm_mxfp8_128_multi:fused_readers=1".to_string(),

@@ -82,7 +82,7 @@ fn sage_plans() {
     assert_eq!(at(&[on, "smooth_k=1"], g(false)), ["_mean", "_prep", ""]);
     assert_eq!(at(&[on, bf], g(false)), ["_prep_bf16pv", "_bf16pv"]);
     assert_eq!(at(&[on], fused(DType::Bf16, false, 2)), ["_qkv", ""]);
-    // At Ideogram sizes BF16-PV sage wins by cost, unfavored.
+    // At 18 heads and long rows, BF16-PV sage costs less.
     let dev = device(None, &[on, bf]);
     let names = |rows| steps(&dev, fused(DType::Bf16, false, 18), rows);
     assert_eq!([4127, 16999].map(names), [["_qkv_bf16pv", "_bf16pv"]; 2]);

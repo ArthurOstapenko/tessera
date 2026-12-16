@@ -24,7 +24,7 @@ const LEVELS: usize = 4;
 pub enum PatchOrder {
     /// Channel-major `[32, 2, 2]`, used by FLUX.2.
     ChannelFirst,
-    /// Spatial-major `[2, 2, 32]`, used by Ideogram 4.6.
+    /// Spatial-major `[2, 2, 32]`.
     SpatialFirst,
 }
 
