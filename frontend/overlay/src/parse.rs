@@ -1,8 +1,9 @@
 //! Overlay tensor keys, grouped into one entry per module.
 
 use crate::alpha::MetaAlpha;
+use crate::names::Modules;
 use crate::{EntryKind, Failure, Mode, OverlayEntry, OverlaySpec, Source};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 enum Part<'a> {
     Down(Option<&'a str>),
@@ -56,17 +57,16 @@ impl RawEntry {
 }
 
 fn strip_prefix(mut name: &str) -> &str {
-    loop {
-        if let Some(r) = name.strip_prefix("base_model.model.") {
-            name = r;
-        } else if let Some(r) = name.strip_prefix("transformer.") {
-            name = r;
-        } else if let Some(r) = name.strip_prefix("diffusion_model.") {
-            name = r;
-        } else {
-            return name;
-        }
+    let prefixes = [
+        "base_model.model.",
+        "transformer.",
+        "diffusion_model.",
+        "conditional_transformer.",
+    ];
+    while let Some(rest) = prefixes.iter().find_map(|p| name.strip_prefix(p)) {
+        name = rest;
     }
+    name
 }
 
 /// Parses PEFT adapter-named keys like `<stem>.lora_A.<adapter>.weight`.
@@ -175,11 +175,12 @@ fn check_mode(mode: Mode, kind: &EntryKind, stem: &str, scale: f32) -> Result<()
     Ok(())
 }
 
-/// Parses `src` into one entry per module stem.
+/// Parses `src` into entries, named through `modules` when given.
 pub(crate) fn parse_entries(
     src: &Source,
     meta: &MetaAlpha,
     spec: &OverlaySpec,
+    modules: Option<&Modules>,
 ) -> Result<Vec<OverlayEntry>, Failure> {
     let mut raw: HashMap<String, RawEntry> = HashMap::new();
     for slice in src.slices() {
@@ -189,12 +190,20 @@ pub(crate) fn parse_entries(
             .or_default()
             .insert(part, &slice.name)?;
     }
-    let mut keys: Vec<String> = raw.keys().cloned().collect();
-    keys.sort();
+    let mut named = BTreeMap::new();
+    for stem in raw.keys() {
+        let module = match modules {
+            Some(table) => table.find(stem)?,
+            None => stem.clone(),
+        };
+        if let Some(other) = named.insert(module.clone(), stem.as_str()) {
+            return Err(format!("`{other}` and `{stem}` both name `{module}`").into());
+        }
+    }
     let mut out = Vec::new();
     let (mut has_replace, mut has_other) = (false, false);
-    for stem in keys {
-        let e = &raw[&stem];
+    for (module, stem) in named {
+        let e = &raw[stem];
         let kinds = usize::from(e.spec_q.is_some())
             + usize::from(e.diff.is_some())
             + usize::from(e.down.is_some() || e.up.is_some())
@@ -250,8 +259,12 @@ pub(crate) fn parse_entries(
             }
             let rank = a_sh[0];
             let alpha = match e.alpha.as_deref() {
-                Some(name) => scalar_tensor(src, name)?,
-                None => meta.alpha_for(&stem)?.unwrap_or(rank as f32),
+                // Kohya and LyCORIS read a zero alpha as the rank.
+                Some(name) => match scalar_tensor(src, name)? {
+                    0.0 => rank as f32,
+                    alpha => alpha,
+                },
+                None => meta.alpha_for(stem)?.unwrap_or(rank as f32),
             };
             let denom = if meta.rslora {
                 (rank as f32).sqrt()
@@ -281,8 +294,8 @@ pub(crate) fn parse_entries(
         } else {
             continue;
         };
-        check_mode(spec.mode, &kind, &stem, spec.scale)?;
-        out.push(OverlayEntry { stem, kind });
+        check_mode(spec.mode, &kind, &module, spec.scale)?;
+        out.push(OverlayEntry { stem: module, kind });
     }
     if spec.mode == Mode::Auto && has_replace && has_other {
         return Err("mixed replace and adapter tensors: set mode= explicitly".into());

@@ -2,7 +2,8 @@
 
 use crate::merge::SliceOp;
 use crate::{
-    Apply, ExtraWeight, Failure, Mode, OverlaySpec, Plan, Source, finite_factor, plan_stage,
+    Apply, ExtraWeight, Failure, Mode, Modules, OverlaySpec, Plan, Source, finite_factor,
+    plan_stage,
 };
 use tessera_checkpoint::Offer;
 use tessera_engine::form::BF16_FORM;
@@ -25,14 +26,14 @@ impl Dynamic {
         specs: &[OverlaySpec],
         resolve: impl Fn(&str) -> Vec<(usize, SliceOp)>,
     ) -> Result<Self, Failure> {
-        Self::stage(graph, pins, specs, |_| true, resolve)
+        Self::stage(graph, pins, (specs, None), |_| true, resolve)
     }
 
     /// The caller assigns each stem to exactly one stage.
     pub fn stage(
         graph: &Graph,
         pins: Pins,
-        specs: &[OverlaySpec],
+        (specs, modules): (&[OverlaySpec], Option<&Modules>),
         select: impl Fn(&str) -> bool,
         resolve: impl Fn(&str) -> Vec<(usize, SliceOp)>,
     ) -> Result<Self, Failure> {
@@ -44,7 +45,7 @@ impl Dynamic {
             spec.mode = Mode::Lora;
             spec.apply = Apply::Graph;
         }
-        let mut plan = plan_stage(graph, pins, &specs, select, resolve)?;
+        let mut plan = plan_stage(graph, pins, (&specs, modules), select, resolve)?;
         let mut scales = Vec::new();
         let mut bytes = 0u64;
         for op in &mut plan.graph_ops {

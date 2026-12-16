@@ -9,7 +9,7 @@ use tessera_engine::ideogram46::{IN_CHANNELS, REF_CHANNELS};
 use tessera_engine::{Graph, Pins};
 use tessera_overlay::adapters::Dynamic;
 use tessera_overlay::merge::SliceOp;
-use tessera_overlay::{OverlayFile, OverlaySpec};
+use tessera_overlay::{Modules, OverlayFile, OverlaySpec};
 
 const QWEN3_VL_TAPS: [u64; 13] = [0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 35];
 
@@ -291,17 +291,22 @@ impl WeightPlan {
     /// Resolve checkpoint stems against the fused denoiser graph.
     pub fn dynamic(&self, specs: &[OverlaySpec]) -> Result<tessera_overlay::adapters::Dynamic> {
         let stage = &self.dit.step;
-        let names = Self::targets(stage)?;
-        Dynamic::new(&stage.graph, stage.pins.clone(), specs, |stem| {
-            names.get(stem).copied().into_iter().collect()
-        })
+        let names = targets(&stage.graph)?;
+        let named = (specs, Some(&*self.dit.modules));
+        Dynamic::stage(
+            &stage.graph,
+            stage.pins.clone(),
+            named,
+            |_| true,
+            |stem| names.get(stem).copied().into_iter().collect(),
+        )
     }
 
     /// The first adapter stem on the conditioning graph, if any.
     pub fn conditioned(&self, specs: &[OverlaySpec]) -> Result<Option<String>> {
-        let names = Self::targets(&self.dit.cond)?;
+        let names = targets(&self.dit.cond.graph)?;
         for spec in specs {
-            for entry in OverlayFile::open(spec)?.entries() {
+            for entry in OverlayFile::named(spec, Some(&*self.dit.modules))?.entries() {
                 if names.contains_key(&entry.stem) {
                     return Ok(Some(entry.stem.clone()));
                 }
@@ -321,47 +326,58 @@ impl WeightPlan {
         }
         let step = &self.dit.step;
         let time = &self.dit.adaln;
-        let step_names = Self::targets(step)?;
-        let time_names = Self::targets(time)?;
+        let step_names = targets(&step.graph)?;
+        let time_names = targets(&time.graph)?;
+        let named = (specs, Some(&*self.dit.modules));
         let is_time = |stem: &str| time_names.contains_key(stem);
         let denoise = Dynamic::stage(
             &step.graph,
             step.pins.clone(),
-            specs,
+            named,
             |stem| !is_time(stem),
             |stem| step_names.get(stem).copied().into_iter().collect(),
         )?;
-        let schedule = Dynamic::stage(&time.graph, time.pins.clone(), specs, is_time, |stem| {
+        let schedule = Dynamic::stage(&time.graph, time.pins.clone(), named, is_time, |stem| {
             time_names.get(stem).copied().into_iter().collect()
         })?;
         Ok((denoise, (schedule.bytes() > 0).then_some(schedule)))
     }
+}
 
-    fn targets(stage: &super::Stage) -> Result<BTreeMap<String, (usize, SliceOp)>> {
-        let mut names = BTreeMap::new();
-        let rules = super::repo("ideogram46").ok_or("missing Ideogram weight rules")?;
-        for (index, w) in stage.graph.weights.iter().enumerate() {
-            let path = tessera_engine::PathSeg::dotted(&w.path);
-            let mut add = |name, op| {
-                names.insert(name, (index, op));
-            };
-            if let Some((id, kind)) = path.strip_prefix("layers.").and_then(|s| s.split_once('.')) {
-                let key = format!("layers.*.{kind}");
-                if let Some((_, stem)) = rules.iter().find(|r| r.0 == key) {
-                    add(stem.replace('*', id), SliceOp::Full);
-                }
-                let prefix = format!("layers.{id}.attention");
-                if kind == "qkv" {
-                    for (n, letter) in ["q", "k", "v"].iter().enumerate() {
-                        add(format!("{prefix}.to_{letter}"), SliceOp::IntoThird(n));
-                    }
-                } else if kind == "o" {
-                    add(format!("{prefix}.to_out.0"), SliceOp::Full);
-                }
-            } else if let Some((_, stem)) = rules.iter().find(|r| r.0 == path) {
-                add(stem.clone(), SliceOp::Full);
+/// Checkpoint stems of `graph`'s weights, with split attention names.
+fn targets(graph: &Graph) -> Result<BTreeMap<String, (usize, SliceOp)>> {
+    let mut names = BTreeMap::new();
+    let rules = super::repo("ideogram46").ok_or("missing Ideogram weight rules")?;
+    for (index, w) in graph.weights.iter().enumerate() {
+        let path = tessera_engine::PathSeg::dotted(&w.path);
+        let mut add = |name, op| {
+            names.insert(name, (index, op));
+        };
+        if let Some((id, kind)) = path.strip_prefix("layers.").and_then(|s| s.split_once('.')) {
+            let key = format!("layers.*.{kind}");
+            if let Some((_, stem)) = rules.iter().find(|r| r.0 == key) {
+                add(stem.replace('*', id), SliceOp::Full);
             }
+            let prefix = format!("layers.{id}.attention");
+            if kind == "qkv" {
+                for (n, letter) in ["q", "k", "v"].iter().enumerate() {
+                    add(format!("{prefix}.to_{letter}"), SliceOp::IntoThird(n));
+                }
+            } else if kind == "o" {
+                add(format!("{prefix}.to_out.0"), SliceOp::Full);
+            }
+        } else if let Some((_, stem)) = rules.iter().find(|r| r.0 == path) {
+            add(stem.clone(), SliceOp::Full);
         }
-        Ok(names)
     }
+    Ok(names)
+}
+
+/// Every module name of the conditioning, AdaLN and step graphs.
+pub(super) fn modules(graphs: [&Graph; 3]) -> Result<Modules> {
+    let mut names = Vec::new();
+    for graph in graphs {
+        names.extend(targets(graph)?.into_keys());
+    }
+    Ok(Modules::new(names))
 }

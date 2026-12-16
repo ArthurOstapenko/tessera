@@ -100,8 +100,9 @@ fn plans_lora() {
         let dir = fixture("fp8", split, CONFIG);
         let path = dir.join("lora.safetensors");
         let target = if split { "qkv" } else { "to_k" };
-        let stem = format!("transformer.layers.0.attention.{target}");
-        let time = "transformer.layers.0.adaln_modulation";
+        // Merged and dynamic LoRA read Kohya and prefixed names alike.
+        let stem = format!("lora_unet_layers_0_attention_{target}");
+        let time = "conditional_transformer.layers.0.adaln_modulation";
         let mut b = vec![0.; if split { 768 } else { 256 }];
         b[if split { 256 } else { 0 }] = 2.;
         let pair = |b: &[f32]| {
@@ -135,7 +136,7 @@ fn plans_lora() {
                 let spec = OverlaySpec::new(&path, 0.5);
                 assert!(plan.dynamic(std::slice::from_ref(&spec)).is_err());
                 let cond = dir.join("cond.safetensors");
-                let stem = "transformer.llm_cond_proj.lora_";
+                let stem = "model.llm_cond_proj.lora_";
                 let mut st = St::default();
                 st.zeros(&format!("{stem}A.weight"), "BF16", &[1, 3328]);
                 st.zeros(&format!("{stem}B.weight"), "BF16", &[256, 1]);

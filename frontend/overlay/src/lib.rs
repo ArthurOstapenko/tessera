@@ -5,13 +5,17 @@ mod alpha;
 mod flux2;
 mod ideogram46;
 pub mod merge;
+mod names;
 mod offer;
 #[cfg(test)]
 mod overlay_test;
 mod parse;
+#[cfg(test)]
+mod parse_test;
 mod spec;
 
 pub use flux2::flux2_targets;
+pub use names::Modules;
 pub use offer::{LoraOffer, OverlayOffer};
 pub use spec::{Apply, LoraSpec, Mode, OverlayConfig, OverlaySpec, glob_match};
 
@@ -129,13 +133,18 @@ pub struct OverlayFile {
 impl OverlayFile {
     /// Opens `spec` and parses all overlay entries.
     pub fn open(spec: &OverlaySpec) -> Result<Self, Failure> {
+        Self::named(spec, None)
+    }
+
+    /// `open`, with stems renamed to the names of `modules`.
+    pub fn named(spec: &OverlaySpec, modules: Option<&Modules>) -> Result<Self, Failure> {
         if !spec.scale.is_finite() {
             return Err(format!("non-finite overlay scale: {}", spec.scale).into());
         }
         let path = spec.resolve()?;
         let src = Source::open(&path)?;
         let meta = MetaAlpha::read(&src, &path, spec.adapter_config)?;
-        let entries = parse::parse_entries(&src, &meta, spec)?;
+        let entries = parse::parse_entries(&src, &meta, spec, modules)?;
         Ok(Self { src, entries })
     }
 
@@ -293,20 +302,20 @@ pub fn plan(
     specs: &[OverlaySpec],
     resolve: impl Fn(&str) -> Vec<(usize, SliceOp)>,
 ) -> Result<Plan, Failure> {
-    plan_stage(graph, pins, specs, |_| true, resolve)
+    plan_stage(graph, pins, (specs, None), |_| true, resolve)
 }
 
 fn plan_stage(
     graph: &Graph,
     mut pins: Pins,
-    specs: &[OverlaySpec],
+    (specs, modules): (&[OverlaySpec], Option<&Modules>),
     select: impl Fn(&str) -> bool,
     resolve: impl Fn(&str) -> Vec<(usize, SliceOp)>,
 ) -> Result<Plan, Failure> {
     let files = Arc::new(
         specs
             .iter()
-            .map(OverlayFile::open)
+            .map(|spec| OverlayFile::named(spec, modules))
             .collect::<Result<Vec<_>, _>>()?,
     );
     let matmul_ok = graph.matmul_weights();

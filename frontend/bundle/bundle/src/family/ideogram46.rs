@@ -21,7 +21,7 @@ use tessera_engine::ideogram46::{
 use tessera_engine::mxfp8_rs::{Mxfp8Rs, Mxfp8TileRs, assemble, assemble_tiled};
 use tessera_engine::storage::Form;
 use tessera_engine::{Filed, Graph, PathSeg, Pins};
-use tessera_overlay::{OverlayOffer, OverlaySpec};
+use tessera_overlay::{Modules, OverlayOffer, OverlaySpec};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type CpResult<T> = std::result::Result<T, CpError>;
@@ -710,6 +710,8 @@ pub struct Transformer {
     pub config: Config,
     /// The FP8 matrices a LoRA re-quantised, if any.
     pub note: Option<String>,
+    /// Module names that adapter stems resolve to.
+    pub modules: Arc<Modules>,
 }
 
 /// The block matmuls that may store NVFP4.
@@ -891,12 +893,16 @@ fn build_transformer(
         return Err(msg.into());
     }
     let taps = (features / text_hidden) as usize;
+    let cond_graph = cond_program(&config, max_text, max_ref);
+    let adaln_graph = adaln_program(&config, MAX_ADALN_STEPS);
+    let step_graph = step_program(&config);
+    let modules = Arc::new(storage::modules([&cond_graph, &adaln_graph, &step_graph])?);
     let base = tessera_bundle_core::offer(&dir.join("transformer"), None)?;
     let mut touched = HashSet::new();
     let with_lora: Box<dyn Offer> = if loras.is_empty() {
         base
     } else {
-        let merged = OverlayOffer::open(base, loras)?;
+        let merged = OverlayOffer::named(base, loras, Some(&modules))?;
         merged.check_factors()?;
         touched.extend(merged.targets().map(str::to_owned));
         Box::new(merged)
@@ -912,10 +918,6 @@ fn build_transformer(
     });
     let adapted: Arc<dyn Offer> = Arc::new(adapted);
     let rules = repo("ideogram46").ok_or("missing Ideogram weight rules")?;
-
-    let cond_graph = cond_program(&config, max_text, max_ref);
-    let adaln_graph = adaln_program(&config, MAX_ADALN_STEPS);
-    let step_graph = step_program(&config);
     let cond = build_stage(
         cond_graph,
         Box::new(ArcOffer(Arc::clone(&adapted))),
@@ -943,5 +945,6 @@ fn build_transformer(
         step,
         config,
         note,
+        modules,
     })
 }

@@ -5,7 +5,8 @@ use crate::ideogram46::ideogram46_targets;
 use crate::merge::{SliceOp, merge_floats, merge_packed};
 use crate::spec::glob_match;
 use crate::{
-    Apply, EntryKind, Failure, OverlayFile, OverlaySpec, Term, finite_factor, fit_term, load_terms,
+    Apply, EntryKind, Failure, Modules, OverlayFile, OverlaySpec, Term, finite_factor, fit_term,
+    load_terms,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -57,6 +58,15 @@ pub type LoraOffer = OverlayOffer;
 impl OverlayOffer {
     /// Wraps `base` with one or more weight overlays.
     pub fn open(base: Box<dyn Offer>, specs: &[OverlaySpec]) -> Result<Self, Failure> {
+        Self::named(base, specs, None)
+    }
+
+    /// `open`, with stems renamed to the names of `modules`.
+    pub fn named(
+        base: Box<dyn Offer>,
+        specs: &[OverlaySpec],
+        modules: Option<&Modules>,
+    ) -> Result<Self, Failure> {
         let base_slices = base.slices();
         let mut base_shapes = HashMap::with_capacity(base_slices.len());
         let mut slices = HashMap::with_capacity(base_slices.len());
@@ -70,7 +80,7 @@ impl OverlayOffer {
             if spec.apply == Apply::Graph {
                 return Err("apply=graph is unsupported on direct checkpoint offers".into());
             }
-            let file = OverlayFile::open(spec)?;
+            let file = OverlayFile::named(spec, modules)?;
             let idx = files.len();
             let mut added = 0usize;
             let mut unresolved = Vec::new();
