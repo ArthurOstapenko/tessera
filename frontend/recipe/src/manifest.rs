@@ -1,6 +1,7 @@
 //! Safetensors manifest resolution and metadata extraction for Hugging Face repos.
 
-use crate::hub::{get_range, http, make_parent, part_of, small_spans};
+use crate::hub::{get_range, make_parent, small_spans};
+use crate::pull::{http, part_of};
 use crate::{Error, io};
 use serde::Deserialize;
 use std::collections::BTreeMap;

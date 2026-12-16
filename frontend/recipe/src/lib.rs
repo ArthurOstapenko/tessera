@@ -25,6 +25,9 @@ mod manifest;
 pub mod profile;
 #[cfg(test)]
 mod profile_test;
+mod pull;
+#[cfg(test)]
+mod pull_test;
 mod source;
 #[cfg(test)]
 mod source_test;

@@ -1,6 +1,7 @@
 //! Dense exlr8 shards with only the tensors a manifest reads.
 
-use crate::hub::{Get, TRIES, get_range, in_lanes, part_of, refusal};
+use crate::hub::{Get, TRIES, get_range, in_lanes};
+use crate::pull::{part_of, refusal};
 use crate::{Error, io};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
