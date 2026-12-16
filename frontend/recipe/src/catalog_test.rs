@@ -21,7 +21,7 @@ fn finds_and_picks() {
     let text = r#"{"families":[{"family":"ideogram-4.6-dev","aliases":[],"picks":[]}]}"#;
     let published = Catalog::parse(text).unwrap().with_local().unwrap();
     let picks: Vec<usize> = published.families.iter().map(|f| f.picks.len()).collect();
-    assert_eq!(picks, [0, 1, 1]);
+    assert_eq!(picks, [0, 1]);
 }
 
 /// An unreadable pick is skipped, but not its version gate.

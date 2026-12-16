@@ -5,7 +5,7 @@ use crate::names::repo;
 use tessera_bundle_core::arch::parse_keys;
 use tessera_bundle_core::testing::{St, pin_form, rule_slices};
 use tessera_checkpoint::Stored;
-use tessera_engine::{Bf16, E4M3, Linear, Weight, form::named, ideogram46::*, qwen3_vl};
+use tessera_engine::{Bf16, E4M3, Linear, form::named, ideogram46::*, qwen3_vl};
 use tessera_overlay::OverlaySpec;
 use tessera_testkit::Scratch;
 
@@ -36,13 +36,6 @@ fn fixture(kind: &str, split: bool, config: &str) -> Scratch {
                 st.raw(name, "F8_E4M3", shape, &vec![56; n]);
                 let r = shape[0];
                 st.f32(&format!("{name}_scale"), &[r], &vec![1.0 + 3.0 / 512.0; r]);
-            }
-            "nf4" => {
-                let state = format!(r#"{{"shape":{shape:?},"blocksize":64}}"#);
-                let key = format!("{name}.quant_state.bitsandbytes__nf4");
-                st.raw(name, "U8", &[n / 2, 1], &vec![0xf0; n / 2]);
-                st.raw(&key, "U8", &[state.len()], state.as_bytes());
-                st.f32(&format!("{name}.absmax"), &[n / 64], &vec![1.0; n / 64]);
             }
             _ => {
                 st.zeros(name, "BF16", shape);
@@ -178,46 +171,25 @@ fn plans_lora() {
 
 #[test]
 fn sizes_formats() {
-    for kind in ["bf16", "nf4"] {
-        let dir = fixture(kind, false, CONFIG);
-        let bad_opts = ["nvfp4:edge=x", "nvfp4:mx=q", "nvfp4:fast"];
-        for bad in ["fp8", "fp8_tile", "fp4"].into_iter().chain(bad_opts) {
-            assert!(stage_bytes(&dir, bad, "bf16").is_err(), "{bad}");
-        }
-        let bytes = |dt| stage_bytes(&dir, dt, "bf16").unwrap()[0];
-        let mx = bytes("mxfp8");
-        let ov = Default::default();
-        let flat = Layout::Flat;
-        let plan = |dt| WeightPlan::open(&dir, [1, 1, 2, 1], [dt, "auto"], flat, &ov, &[]).unwrap();
-        assert_eq!(plan("auto").stages[0], mx);
-        for (dt, n, headers) in [
-            ("nvfp4", 7, 5),
-            ("nvfp4:edge=0:mx=w2", 18, 12),
-            ("nvfp4:edge=2", 0, 0),
-            ("nvfp4:edge=0", 21, 15),
-        ] {
-            let saved = n * 256 * 256 * 15 / 32 - headers * 16;
-            assert_eq!(bytes(dt), mx - saved, "{dt}");
-        }
-        if kind == "nf4" {
-            let p = plan("int4_g32");
-            assert!(p.summary().contains("NF4 via BF16"));
-            let step = p.dit.step;
-            let raw = step.weights.offer().unwrap().floats(QKV).unwrap();
-            assert_eq!(&raw[..2], &[1., -1.]);
-            let mut matrices = 0;
-            let check = |_, w: &Weight| {
-                if let Weight::Packed(form, data) = w
-                    && form.name() == "int4_g32"
-                {
-                    assert_eq!([0, 1].map(|i| form.unpack(data, i)), [1., -0.875]);
-                    matrices += 1;
-                }
-                Ok::<_, String>(())
-            };
-            step.weights.each(check).unwrap();
-            assert_eq!(matrices, 15);
-        }
+    let dir = fixture("bf16", false, CONFIG);
+    let bad_opts = ["nvfp4:edge=x", "nvfp4:mx=q", "nvfp4:fast"];
+    for bad in ["fp8", "fp8_tile", "fp4"].into_iter().chain(bad_opts) {
+        assert!(stage_bytes(&dir, bad, "bf16").is_err(), "{bad}");
+    }
+    let bytes = |dt| stage_bytes(&dir, dt, "bf16").unwrap()[0];
+    let mx = bytes("mxfp8");
+    let ov = Default::default();
+    let flat = Layout::Flat;
+    let plan = |dt| WeightPlan::open(&dir, [1, 1, 2, 1], [dt, "auto"], flat, &ov, &[]).unwrap();
+    assert_eq!(plan("auto").stages[0], mx);
+    for (dt, n, headers) in [
+        ("nvfp4", 7, 5),
+        ("nvfp4:edge=0:mx=w2", 18, 12),
+        ("nvfp4:edge=2", 0, 0),
+        ("nvfp4:edge=0", 21, 15),
+    ] {
+        let saved = n * 256 * 256 * 15 / 32 - headers * 16;
+        assert_eq!(bytes(dt), mx - saved, "{dt}");
     }
 }
 

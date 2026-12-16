@@ -38,7 +38,6 @@ impl Layout {
 pub(super) struct Format<'a> {
     pub dtype: &'a str,
     pub native: Option<RowFp8>,
-    pub nf4: bool,
 }
 
 impl<'a> Format<'a> {
@@ -63,7 +62,6 @@ impl<'a> Format<'a> {
             ).into());
         }
         let mut rows = RowFp8::open(&dir.join("transformer"))?;
-        let nf4 = rows.has_nf4();
         // A LoRA's matrices get new codes in the same form.
         let native = explicit || (requested == "auto" && layout != Layout::Portable);
         let native = native && rows.covers();
@@ -84,7 +82,6 @@ impl<'a> Format<'a> {
         Ok(Self {
             dtype,
             native: native.then_some(rows),
-            nf4,
         })
     }
 }
@@ -151,7 +148,6 @@ pub struct WeightPlan {
     sizes: [u64; 4],
     layout: Layout,
     requested: String,
-    nf4: bool,
 }
 
 impl WeightPlan {
@@ -167,7 +163,6 @@ impl WeightPlan {
         let requested = dit_dtype.to_owned();
         let format = Format::resolve(dir, dit_dtype, layout, loras)?;
         let dit_dtype = format.dtype.to_owned();
-        let nf4 = format.nf4;
         let dit = build_transformer(dir, sizes, format, overrides, loras)?;
         let channels = [
             ("in_channels", dit.config.in_channels, IN_CHANNELS),
@@ -234,7 +229,6 @@ impl WeightPlan {
             sizes,
             layout,
             requested,
-            nf4,
         })
     }
 
@@ -247,14 +241,13 @@ impl WeightPlan {
             }
             forms
         };
-        let source = if self.nf4 { "NF4 via BF16, " } else { "" };
         let note = self
             .dit
             .note
             .as_deref()
             .map_or(String::new(), |n| format!("; {n}"));
         format!(
-            "Ideogram weights: {source}DiT {} step {:?}, conditioning {:?}, AdaLN {:?}, text {} {:?}, VAE bf16, stage bytes {:?}{note}",
+            "Ideogram weights: DiT {} step {:?}, conditioning {:?}, AdaLN {:?}, text {} {:?}, VAE bf16, stage bytes {:?}{note}",
             self.dit_dtype,
             counts(&self.dit.step.graph, &self.dit.step.pins),
             counts(&self.dit.cond.graph, &self.dit.cond.pins),

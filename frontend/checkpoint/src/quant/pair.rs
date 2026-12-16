@@ -1,6 +1,6 @@
 //! Tensor-pairing and virtual split matching for `Quant`.
 
-use super::{NestedAbsmax, Recipe, Scheme, Split};
+use super::{Recipe, Scheme, Split};
 use crate::file::Shards;
 use crate::offer::Slice;
 use std::collections::{HashMap, HashSet};
@@ -237,89 +237,6 @@ fn gguf_split_pair(
     Some((stem.to_string(), recipe, used))
 }
 
-/// Bitsandbytes 4-bit NF4/FP4 packed weight with `quant_state` sidecars.
-fn nf4_pair(
-    idx: &RawIndex<'_>,
-    raw_name: &str,
-    scheme: &Scheme,
-) -> Option<(String, Recipe, Vec<String>)> {
-    if !scheme.allows_nf4() || idx.dtype(raw_name) != Some("U8") {
-        return None;
-    }
-    let qstate = [
-        format!("{raw_name}.quant_state.bitsandbytes__nf4"),
-        format!("{raw_name}.quant_state.bitsandbytes__fp4"),
-    ]
-    .into_iter()
-    .find(|n| idx.has(n))?;
-    let absmax = format!("{raw_name}.absmax");
-    let abs_dt = idx.dtype(&absmax)?;
-    let raw_bytes = idx.shards.bytes_at(&qstate, 0, None).ok()?;
-    let state: serde_json::Value = serde_json::from_slice(&raw_bytes).ok()?;
-    let blocksize = state.get("blocksize")?.as_u64()? as usize;
-    let shape: Vec<usize> = state
-        .get("shape")?
-        .as_array()?
-        .iter()
-        .map(|v| v.as_u64().map(|n| n as usize))
-        .collect::<Option<Vec<_>>>()?;
-    let elems: usize = shape.iter().product();
-    if blocksize == 0 || shape.len() != 2 || elems == 0 {
-        return None;
-    }
-    let raw_len: usize = idx.shape(raw_name)?.iter().product();
-    if raw_len != elems.div_ceil(2) {
-        return None;
-    }
-    let is_fp4 = qstate.ends_with("__fp4");
-    let mut used = vec![raw_name.to_string(), absmax.clone(), qstate];
-    let qmap_name = format!("{raw_name}.quant_map");
-    let quant_map = idx.has(&qmap_name).then(|| {
-        used.push(qmap_name.clone());
-        qmap_name
-    });
-    let nested = if is_float_dtype(abs_dt) {
-        None
-    } else if abs_dt == "U8" {
-        let n_abs = format!("{raw_name}.nested_absmax");
-        let n_map = format!("{raw_name}.nested_quant_map");
-        if !idx.dtype(&n_abs).is_some_and(is_float_dtype)
-            || !idx.dtype(&n_map).is_some_and(is_float_dtype)
-        {
-            return None;
-        }
-        let nested_bs = state.get("nested_blocksize")?.as_u64()? as usize;
-        let offset = state
-            .get("nested_offset")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0) as f32;
-        if nested_bs == 0 {
-            return None;
-        }
-        used.push(n_abs.clone());
-        used.push(n_map.clone());
-        Some(NestedAbsmax {
-            absmax: n_abs,
-            quant_map: n_map,
-            blocksize: nested_bs,
-            offset,
-        })
-    } else {
-        return None;
-    };
-    let recipe = Recipe::Nf4 {
-        shape,
-        codes: raw_name.to_string(),
-        absmax,
-        quant_map,
-        is_fp4,
-        blocksize,
-        nested,
-        split: Split::Whole,
-    };
-    Some((raw_name.to_string(), recipe, used))
-}
-
 /// Matches a raw tensor as the codes of a pair.
 pub(crate) fn match_pair(
     idx: &RawIndex<'_>,
@@ -327,9 +244,6 @@ pub(crate) fn match_pair(
     scheme: &Scheme,
 ) -> Option<(String, Recipe, Vec<String>)> {
     if let Some(found) = gguf_split_pair(idx, raw_name, scheme) {
-        return Some(found);
-    }
-    if let Some(found) = nf4_pair(idx, raw_name, scheme) {
         return Some(found);
     }
     // OpenAI gpt-oss MXFP4 naming: `<stem>_blocks` + `<stem>_scales`.

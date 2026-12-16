@@ -116,13 +116,6 @@ impl RowFp8 {
             .then_some(cols)
     }
 
-    fn has_nf4(&self) -> bool {
-        self.shards
-            .slices()
-            .iter()
-            .any(|s| s.name.ends_with(".quant_state.bitsandbytes__nf4"))
-    }
-
     /// Check all five matrices in each layer, including split QKV.
     fn covers(&self) -> bool {
         let slices = self.shards.slices();
