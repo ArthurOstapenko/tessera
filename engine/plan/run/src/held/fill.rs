@@ -3,9 +3,6 @@
 use super::Held;
 use crate::Error;
 
-/// Most zero bytes one upload sends.
-const ZEROS: usize = 1 << 20;
-
 impl Held {
     /// When `on`, new weight arenas stay unzeroed until `zero_gaps`.
     pub fn zero_lazily(&mut self, on: bool) {
@@ -40,16 +37,8 @@ impl Held {
         let Some(spans) = self.filling.remove(&at) else {
             return Ok(());
         };
-        let holes = gaps(spans, self.all[at].bytes());
-        let widest = holes.iter().map(|&(start, end)| end - start).max();
-        let zeros = vec![0u8; widest.unwrap_or(0).min(ZEROS)];
-        for (start, end) in holes {
-            let mut at_byte = start;
-            while at_byte < end {
-                let take = (end - at_byte).min(ZEROS);
-                self.all[at].backing_mut().upload(at_byte, &zeros[..take])?;
-                at_byte += take;
-            }
+        for (start, end) in gaps(spans, self.all[at].bytes()) {
+            self.all[at].backing_mut().zero(start, end - start)?;
         }
         Ok(())
     }

@@ -20,6 +20,10 @@ pub trait Backing: Any {
     fn upload(&mut self, at: usize, bytes: &[u8]) -> Result<(), Error>;
     /// Device to host, `at` bytes in. Synchronous.
     fn download(&self, at: usize, out: &mut [u8]) -> Result<(), Error>;
+    /// Zeroes `len` bytes, `at` bytes in. Synchronous.
+    fn zero(&mut self, at: usize, len: usize) -> Result<(), Error> {
+        self.upload(at, &vec![0; len])
+    }
     /// Moves owned `f32` host storage out without copying, when available.
     fn take_f32(&mut self) -> Option<Vec<f32>> {
         None
@@ -84,6 +88,17 @@ impl Host {
     }
 }
 
+impl Host {
+    /// `len` bytes, `at` bytes in.
+    fn span_mut(&mut self, at: usize, len: usize) -> Result<&mut [u8], Error> {
+        let all = self.mapped_mut().expect("host memory is mapped");
+        match all.get_mut(at..at + len) {
+            Some(span) => Ok(span),
+            None => mismatch("a write past the end of host memory"),
+        }
+    }
+}
+
 impl Backing for Host {
     fn bytes(&self) -> usize {
         4 * match &self.0 {
@@ -113,11 +128,12 @@ impl Backing for Host {
     }
 
     fn upload(&mut self, at: usize, bytes: &[u8]) -> Result<(), Error> {
-        let all = self.mapped_mut().expect("host memory is mapped");
-        let Some(span) = all.get_mut(at..at + bytes.len()) else {
-            return mismatch("a write past the end of host memory");
-        };
-        span.copy_from_slice(bytes);
+        self.span_mut(at, bytes.len())?.copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn zero(&mut self, at: usize, len: usize) -> Result<(), Error> {
+        self.span_mut(at, len)?.fill(0);
         Ok(())
     }
 
