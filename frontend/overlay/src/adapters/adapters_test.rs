@@ -29,10 +29,10 @@ fn catalog_versions() {
     assert_eq!(catalog.names().unwrap(), ["line"]);
     assert!(choose(&[pick("../line", 1.)]).is_err());
     assert!(choose(&[line.clone(), line.clone()]).is_err());
-    for scale in [f32::INFINITY, f32::NAN, -8.5, 1e30] {
+    for scale in [f32::INFINITY, f32::NAN] {
         assert!(choose(&[pick("line", scale)]).is_err(), "{scale}");
     }
-    assert!(choose(&[pick("line", -MAX_SCALE)]).is_ok());
+    assert!(choose(&[pick("line", -1e30)]).is_ok());
     assert!(choose(&[pick("line", 0.)]).unwrap().specs.is_empty());
     let delta: [(&str, &[usize], &[f32]); 1] = [("x.diff", &[1], &[1.])];
     crate::overlay_test::save_f32(&dir.join("delta.safetensors"), Default::default(), &delta);

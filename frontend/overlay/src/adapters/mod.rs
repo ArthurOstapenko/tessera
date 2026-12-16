@@ -54,9 +54,6 @@ fn unit() -> f32 {
     1.
 }
 
-/// Replicate allows -1..=3, fal 0..=4. Huge scales give noise.
-const MAX_SCALE: f32 = 8.;
-
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Choice {
@@ -393,11 +390,8 @@ impl Catalog {
             let name = &c.name;
             let scales = std::iter::once(c.scale).chain(c.blocks.iter().map(|b| b.scale));
             for scale in scales {
-                if scale.is_nan() || scale.abs() > MAX_SCALE {
-                    let msg = format!(
-                        "LoRA '{name}' scale {scale} is outside -{MAX_SCALE}..={MAX_SCALE}"
-                    );
-                    return Err(msg.into());
+                if !scale.is_finite() {
+                    return Err(format!("LoRA '{name}' scale {scale} is not finite").into());
                 }
             }
             if c.blocks.iter().any(|b| b.glob.is_empty()) {
