@@ -80,6 +80,7 @@ pub struct IdeogramOptions {
     pub mu: f64,
     pub std: f64,
     pub alpha: f64,
+    /// Like PyTorch, norms overflow from about 1e14: frames fade grey.
     pub guidance: f32,
     pub transformer_dtype: String,
     pub text_encoder_dtype: String,

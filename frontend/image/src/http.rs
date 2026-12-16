@@ -274,6 +274,7 @@ fn count(n: Option<usize>, format: Option<&str>) -> Result<usize, Response> {
 #[derive(Deserialize)]
 struct Knobs {
     steps: Option<usize>,
+    /// On Ideogram, norms overflow from about 1e14: frames fade grey.
     #[serde(alias = "guidance_scale")]
     guidance: Option<f32>,
     negative_prompt: Option<String>,
