@@ -262,7 +262,7 @@ fn pick_attn_out(tree: &Tree, mat: T) -> Option<AttnOut> {
         if tune.attn_out() == 0 {
             return None;
         }
-        let attn = crate::packed_d256_fp8::peel_single_reshape(tree, b.x, mat)?;
+        let attn = crate::attn_o::peel_single_reshape(tree, b.x, mat)?;
         tree.site::<sites::Attend>(attn)?;
     }
     Some(AttnOut { mat, b })

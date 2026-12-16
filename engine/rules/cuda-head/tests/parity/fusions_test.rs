@@ -6,16 +6,9 @@ use tessera_graph::DimName::{Rows, Seqs};
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, Mask, TensorType as TT};
 use tessera_interp::{Tensor, run as interp_run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
-use tessera_lower::{Device, Pins, Wants, lower, lower_upto};
+use tessera_lower::{Pins, Wants, lower, lower_upto};
 use tessera_run::open;
-use tessera_testkit::cosine_f32;
 use tessera_trace::{EntryKind::Forward, Model, Norm, Port, Role, Vector};
-
-/// The same device, opted in to FP8 attention.
-fn fp8_on(mut dev: Device) -> Device {
-    dev.knobs.parse("flash_packed_d256_fp8:enable=1").unwrap();
-    dev
-}
 
 fn adaln_build(w: usize, n_out: usize, dt: DType, kind: u8) -> Graph {
     let m = Model::new(vec![Dim::bounded(Rows, 512)]);
@@ -57,25 +50,6 @@ fn adaln_build(w: usize, n_out: usize, dt: DType, kind: u8) -> Graph {
         _ => h,
     };
     m.finish_many(&[(Role::Logits, &out), (Role::Taps, &mid)][..2 - usize::from(kind == 1)])
-}
-
-fn check_attn_rel(got: &[f32], want: &[f32], hd: usize, min_cos: f32, max_rel: f32, tag: &str) {
-    let cos = cosine_f32(got, want);
-    let rel = got
-        .chunks_exact(hd)
-        .zip(want.chunks_exact(hd))
-        .fold(0.0f32, |mx, (gr, wr)| {
-            let rms = (wr.iter().map(|v| v * v).sum::<f32>() / hd as f32)
-                .sqrt()
-                .max(1e-2);
-            gr.iter()
-                .zip(wr)
-                .fold(mx, |m, (&a, &b)| m.max((a - b).abs() / b.abs().max(rms)))
-        });
-    assert!(
-        cos >= min_cos && rel <= max_rel,
-        "{tag}: cos={cos:.6} max_rel={rel:.4}"
-    );
 }
 
 #[test]
@@ -144,69 +118,6 @@ fn adaln_fused_cuda_parity() {
                 let (g, w) = (as_f32(&got[i]), want[i].floats().unwrap());
                 check_close(&g, w, min_cos, max_rel, tag);
             }
-        }
-    }
-}
-
-fn qkv_mrope_graph(heads: u64, hd: u64, dt: DType) -> Graph {
-    let h = heads * hd;
-    let m = Model::new(vec![Dim::bounded(Rows, 128)]);
-    let p_coords = Port {
-        role: Role::Positions,
-        ty: TT::new(vec![Rows.into(), 3u64.into()], DType::U32),
-    };
-    let x = kp(vec![Rows.into(), (3 * h).into()], dt);
-    let w = kp(vec![hd.into()], dt);
-    let [qkv, wq, wk, coords] = m.entry(Forward, [x, w.clone(), w, p_coords]);
-    let rotate = |off: u64, weight| {
-        qkv.slice(1, off, h)
-            .reshape(vec![Rows.into(), heads.into(), hd.into()])
-            .rms_norm(&Norm::of(weight), 1e-5)
-            .mrope(&coords, 5e6, [88, 20, 20], true)
-    };
-    let (q, k) = (rotate(0, wq), rotate(h, wk));
-    m.finish([(Role::Logits, &q), (Role::Taps, &k)])
-}
-
-#[test]
-fn qkv_mrope_parity() {
-    let gpu = cuda_run();
-    let (rows, heads, hd) = (29usize, 18usize, 256usize);
-    let h = heads * hd;
-    // The kernel rounds each angle to f32, as PyTorch does.
-    for (bf16, form, dt, min_cos, max_rel) in [
-        (false, F32_FORM, DType::F32, 0.999_99, 0.03),
-        (true, BF16_FORM, DType::Bf16, 0.999_5, 0.05),
-    ] {
-        let dev = test_dev(gpu.as_ref(), form);
-        let plan = lower_has(
-            &qkv_mrope_graph(heads as u64, hd as u64, dt),
-            &[(Rows, rows as u64)],
-            &dev,
-            "cuda_qkv_norm_mrope_qk",
-        );
-        let Some(s) = &gpu else { continue };
-        let mut rng = Rng(0x909E_2026);
-        let qkv = rng.vec(rows * 3 * h, 0.8);
-        let wq: Vec<f32> = rng.vec(hd, 0.5).into_iter().map(|v| v + 1.0).collect();
-        let wk: Vec<f32> = rng.vec(hd, 0.5).into_iter().map(|v| v + 1.0).collect();
-        let coords: Vec<u32> = (0..rows as u32)
-            .flat_map(|r| [r, 65536 + r * 3, 65536 + r * 5])
-            .collect();
-        let inputs = |mode| {
-            [
-                pt(&[rows, 3 * h], &qkv, mode),
-                pt(&[hd], &wq, mode),
-                pt(&[hd], &wk, mode),
-                Tensor::u32(vec![rows, 3], coords.clone()),
-            ]
-        };
-        let g = qkv_mrope_graph(heads as u64, hd as u64, DType::F32);
-        let want = interp_run(&g, &[], 0, &inputs(false)).unwrap();
-        let got = run_gpu(plan, s, &inputs(bf16));
-        for (i, tag) in [(0, "qkv q"), (1, "qkv k")] {
-            let (g, w) = (as_f32(&got[i]), want[i].floats().unwrap());
-            check_close(&g, w, min_cos, max_rel, tag);
         }
     }
 }
@@ -306,84 +217,6 @@ fn flash_d512_cuda_parity() {
         0.06,
         "flash_d512 bound",
     );
-}
-
-#[test]
-fn packed_fp8_parity() {
-    let gpu = cuda_run();
-    let (heads, hd) = (8usize, 256usize);
-    let mk_graph = |dt: DType, causal: bool| {
-        let m = Model::new(vec![Dim::bounded(Rows, 1024)]);
-        let p = kp(
-            vec![Rows.into(), (heads as u64).into(), (hd as u64).into()],
-            dt,
-        );
-        let pb = Port {
-            role: Role::Positions,
-            ty: TT::new(vec![Rows.into(), 2u64.into()], DType::U32),
-        };
-        let [q, k, v, bounds] = m.entry(Forward, [p.clone(), p.clone(), p, pb]);
-        let o = m.attend_packed(causal, 1.0 / (hd as f32).sqrt(), [&q, &k, &v], &bounds);
-        m.finish([(Role::Logits, &o)])
-    };
-    // FP8 needs the opt-in and never serves causal attention.
-    let fp8 = |s: &tessera_lower::Step| s.kernel.name().starts_with("flash_packed_d256_fp8");
-    let plain = test_dev(gpu.as_ref(), BF16_FORM);
-    for (causal, dev) in [(true, fp8_on(plain.clone())), (false, plain)] {
-        let cp = lower(&mk_graph(DType::Bf16, causal), 0, &[(Rows, 768)], &dev).unwrap();
-        assert!(!cp.steps.iter().any(fp8), "FP8 attention, causal={causal}");
-    }
-    // 389 rows end inside a warp, so its lanes split.
-    for (rows, bf16, form, dt) in [
-        (768usize, true, BF16_FORM, DType::Bf16),
-        (389, true, BF16_FORM, DType::Bf16),
-        (768, false, F32_FORM, DType::F32),
-    ] {
-        let bnd: Vec<u32> = (0..rows as u32)
-            .flat_map(|r| match r {
-                400 => [400, 400],
-                0..317 => [0, 317],
-                _ => [317, rows as u32],
-            })
-            .collect();
-        let dev = fp8_on(test_dev(gpu.as_ref(), form));
-        if !mx_tiles(&dev) {
-            return;
-        }
-        let name = "flash_packed_d256_fp8";
-        let plan = lower_has(&mk_graph(dt, false), &[(Rows, rows as u64)], &dev, name);
-        let Some(s) = &gpu else { continue };
-        let mut rng = Rng(0xF825_6001);
-        let len = rows * heads * hd;
-        let (mut qv, kv, mut vv) = (rng.vec(len, 0.9), rng.vec(len, 0.9), rng.vec(len, 0.9));
-        // Big V rows and peaky Q rows: P underflows E4M3.
-        for (x, lo) in [(&mut vv, 64), (&mut qv, 128)] {
-            for v in &mut x[(lo * heads * hd)..((lo + 64) * heads * hd)] {
-                *v *= 8.0;
-            }
-        }
-        let sh = vec![rows, heads, hd];
-        let bt = Tensor::u32(vec![rows, 2], bnd.clone());
-        let inputs = |mode| {
-            [
-                pt(&sh, &qv, mode),
-                pt(&sh, &kv, mode),
-                pt(&sh, &vv, mode),
-                bt.clone(),
-            ]
-        };
-        let g = mk_graph(DType::F32, false);
-        let want = interp_run(&g, &[], 0, &inputs(false)).unwrap();
-        let got = run_gpu(plan, s, &inputs(bf16));
-        check_attn_rel(
-            &as_f32(&got[0]),
-            want[0].floats().unwrap(),
-            hd,
-            0.997,
-            0.6,
-            "packed_fp8",
-        );
-    }
 }
 
 #[test]
@@ -642,7 +475,7 @@ fn fused_dispatch() {
 }
 
 #[test]
-fn qkv_mrope_fp8_parity() {
+fn qkv_mrope_o_parity() {
     let gpu = cuda_run();
     let (rows, heads, hd, n_out) = (389usize, 12usize, 256usize, 1536usize);
     let h = heads * hd;
@@ -681,33 +514,24 @@ fn qkv_mrope_fp8_parity() {
         ]
     };
     let (f_ins, at) = (mk_ins(false), [(Rows, rows as u64)]);
-    for (bf16, form, dt) in [
-        (true, BF16_FORM, DType::Bf16),
-        (false, F32_FORM, DType::F32),
+    // Fused QK norm and MRoPE in each form, then attention.
+    for (bf16, form, dt, min_cos, max_rel) in [
+        (true, BF16_FORM, DType::Bf16, 0.999_5, 0.2),
+        (false, F32_FORM, DType::F32, 0.999_99, 0.02),
     ] {
-        let dev = fp8_on(test_dev(gpu.as_ref(), form));
-        if !mx_tiles(&dev) {
-            return;
-        }
-        let name = "flash_packed_d256_fp8_qkv_prep";
-        let plan = lower_has(&mk_graph(dt, false), &at, &dev, name);
+        let dev = test_dev(gpu.as_ref(), form);
+        let plan = lower_has(&mk_graph(dt, false), &at, &dev, "cuda_qkv_norm_mrope_qk");
         let Some(s) = &gpu else { continue };
         let want = interp_run(&mk_graph(DType::F32, false), &[], 0, &f_ins).unwrap();
         let got = run_gpu(plan, s, &mk_ins(bf16));
-        check_attn_rel(
-            &as_f32(&got[0]),
-            want[0].floats().unwrap(),
-            hd,
-            0.998,
-            0.35,
-            "qkv_mrope_fp8",
-        );
+        let (g, w) = (as_f32(&got[0]), want[0].floats().unwrap());
+        check_close(&g, w, min_cos, max_rel, "qkv_mrope");
     }
     let Some((dev_o, mx8)) = mxfp8_dev(gpu.as_ref(), BF16_FORM) else {
         return;
     };
     let ws_o = ws_dev(dev_o.clone(), "cuda_mm_mxfp8_ws_o", 8192);
-    let mut packed = ws_dev(dev_o.clone(), "flash_packed_cuda_o", 8192);
+    let mut packed = ws_dev(dev_o, "flash_packed_cuda_o", 8192);
     for knob in ["wide_rows", "xpre", "full_tiles"] {
         let key = format!("flash_packed_cuda:{knob}");
         packed.knobs.set(&key, 1).unwrap();
@@ -715,7 +539,6 @@ fn qkv_mrope_fp8_parity() {
     for (dev, want) in [
         (packed, "flash_packed_cuda_xpre"),
         (ws_o, "cuda_mm_mxfp8_ws"),
-        (fp8_on(dev_o), "flash_packed_d256_fp8_xpre"),
     ] {
         let plan = lower_has(&mk_graph(DType::Bf16, true), &at, &dev, want);
         assert_eq!(has(&plan, "cuda_mm_mxfp8_prep"), want == "cuda_mm_mxfp8_ws");

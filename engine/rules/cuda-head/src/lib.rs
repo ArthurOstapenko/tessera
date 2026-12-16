@@ -16,6 +16,7 @@ macro_rules! opt_in {
 }
 
 mod adaln_norm;
+mod attn_o;
 mod dual_swiglu_mxfp8;
 mod dualhead;
 mod ec_mxfp8;
@@ -24,15 +25,14 @@ mod fp8_g128_mma;
 mod gated_add_norm;
 mod group_norm;
 mod near_narrow;
-mod packed_d256_fp8;
 mod qkv_norm_rope;
 mod situ_act;
 mod swiglu_mxfp8;
 mod trellis_multi;
 mod ws_mm;
 
+pub use attn_o::{QkvRope, match_qkv_rope, xpre_o_drafts};
 pub use dualhead::SCREEN_KERNEL;
-pub use packed_d256_fp8::{QkvRope, match_qkv_rope, xpre_o_drafts};
 pub use qkv_norm_rope::MropeHead;
 
 use tessera_cuda_linear::mxfp8_prefill as pf;
@@ -172,16 +172,4 @@ pub(crate) fn push_mxfp8_mm_drafts(
     };
     push_prefill_mm(drafts, b, epi, [ks, knobs.min_rows_128], false, knobs, w);
     Some(())
-}
-
-pub(crate) fn bf16_defs(
-    x_key: &'static str,
-    x_bf16: bool,
-    y_key: &'static str,
-    y_bf16: bool,
-) -> Vec<(&'static str, usize)> {
-    [(x_bf16, x_key), (y_bf16, y_key)]
-        .into_iter()
-        .filter_map(|(on, k)| on.then_some((k, 1)))
-        .collect()
 }

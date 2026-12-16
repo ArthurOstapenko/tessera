@@ -432,8 +432,6 @@ fn kernel_files_agree() {
     // Bodies built below sm_120 trap, so a wrong pick fails.
     let files = [
         "cuda-head/src/adaln_norm/kernel.cu",
-        "cuda-head/src/packed_d256_fp8/kernel.cu",
-        "cuda-head/src/packed_d256_fp8/qkv_prep.cu",
         "cuda-nvfp4/src/mm.cu",
         "cuda-nvfp4/src/quant.cu",
         "cuda-sage/src/attn.cu",
