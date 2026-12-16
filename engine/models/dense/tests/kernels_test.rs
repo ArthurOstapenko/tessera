@@ -430,17 +430,9 @@ fn kernel_files_agree() {
     let stray = tessera_lower::module::orphans(&rules, &family);
     assert_eq!(stray, ["attention/src/cuda_conv.cu"]);
     // Bodies built below sm_120 trap, so a wrong pick fails.
-    let files = [
-        "cuda-dit/src/adaln_norm/kernel.cu",
-        "cuda-nvfp4/src/mm.cu",
-        "cuda-nvfp4/src/quant.cu",
-        "cuda-sage/src/attn.cu",
-        "cuda-sage/src/prep.cu",
-    ];
-    for file in files {
-        let text = std::fs::read_to_string(rules.join(file)).unwrap();
-        let silent = tessera_codegen::guards::silent_entries(&text);
-        assert_eq!(silent, none, "{file}");
+    for krate in ["cuda-dit", "cuda-nvfp4", "cuda-sage"] {
+        let silent = tessera_codegen::guards::silent_entries_in(&rules.join(krate));
+        assert_eq!(silent, none, "{krate}");
     }
 }
 
