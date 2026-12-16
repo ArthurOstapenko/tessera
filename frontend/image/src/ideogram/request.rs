@@ -84,13 +84,21 @@ impl Extras {
     }
 }
 
+/// The change reference's base64 text, decoded.
+pub(crate) fn change_reference(text: Option<&str>) -> Result<Option<Vec<u8>>, Error> {
+    let decode = |t| tessera_http::base64_decode(t).map_err(|e| format!("`change_reference`: {e}"));
+    let bytes = text.map(decode).transpose();
+    bytes.map_err(|why| invalid(why, "change_reference"))
+}
+
 /// An image request with its Ideogram fields read.
 pub(crate) struct Request<'a> {
     base: &'a ImageRequest,
     pub(crate) knobs: Extras,
     /// `knobs.mask_mode`, or auto when the request has none.
     pub(crate) mask_mode: MaskMode,
-    pub(crate) change_reference: Option<Vec<u8>>,
+    /// Base64 text, decoded where it is read.
+    pub(crate) change_reference: Option<&'a str>,
 }
 
 impl Deref for Request<'_> {
@@ -104,17 +112,16 @@ impl Deref for Request<'_> {
 impl<'a> Request<'a> {
     /// Reads `base.extras`, which must hold only [`Extras`] fields.
     pub(crate) fn read(base: &'a ImageRequest) -> Result<Self, Error> {
-        let mut given = base.extras.clone();
-        let bad = |why: String| invalid(why, "change_reference");
-        let change_reference = match given.shift_remove("change_reference") {
+        let change_reference = match base.extras.get("change_reference") {
             None => None,
-            Some(Value::String(text)) => {
-                let bytes = tessera_http::base64_decode(&text);
-                Some(bytes.map_err(|e| bad(format!("`change_reference`: {e}")))?)
+            Some(Value::String(text)) => Some(text.as_str()),
+            Some(_) => {
+                let why = "`change_reference` extras are not base64 text";
+                return Err(invalid(why.into(), "change_reference"));
             }
-            Some(_) => return Err(bad("`change_reference` extras are not base64 text".into())),
         };
-        let given = Value::Object(given);
+        let fields = base.extras.iter().filter(|(k, _)| *k != "change_reference");
+        let given = Value::Object(fields.map(|(k, v)| (k.clone(), v.clone())).collect());
         let unread = |why: String| invalid(format!("image request fields: {why}"), "extras");
         let knobs: Extras =
             serde_json::from_value(given.clone()).map_err(|e| unread(e.to_string()))?;
@@ -231,8 +238,6 @@ pub(crate) struct Plan {
     pub(super) only: bool,
     pub(super) strict_mask: bool,
     pub(crate) mask_mode: MaskMode,
-    /// The image Snapback compares against, when not the reference.
-    pub(crate) change_reference: Option<Vec<u8>>,
     /// Partial pictures each picture shows while it paints.
     pub(super) partials: usize,
 }
@@ -500,7 +505,6 @@ fn sampler(req: &Request, o: &IdeogramOptions, size: (usize, usize)) -> Result<P
         only: false,
         strict_mask: req.mask_mode == MaskMode::Strict,
         mask_mode: req.mask_mode,
-        change_reference: None,
         partials: req.partials,
     })
 }
@@ -539,10 +543,7 @@ fn settings<'a>(req: &Request, rules: &'a Rules, only: bool) -> Cow<'a, Ideogram
 
 /// Plans `req` with its Ideogram fields read.
 fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Result<Plan, Error> {
-    let req = Request::read(req)?;
-    let mut plan = plan(&req, rules, render, only)?;
-    plan.change_reference = req.change_reference;
-    Ok(plan)
+    plan(&Request::read(req)?, rules, render, only)
 }
 
 fn plan(req: &Request, rules: &Rules, render: bool, only: bool) -> Result<Plan, Error> {
@@ -614,10 +615,8 @@ fn plan(req: &Request, rules: &Rules, render: bool, only: bool) -> Result<Plan, 
         ref_sizes.push(sizes);
     }
     let mut mask_size = None;
-    for (name, bytes) in [
-        ("mask", &req.mask),
-        ("change_reference", &req.change_reference),
-    ] {
+    let change = change_reference(req.change_reference)?;
+    for (name, bytes) in [("mask", &req.mask), ("change_reference", &change)] {
         if let Some(bytes) = bytes {
             let (x, y) = image_size(bytes).map_err(|e| invalid(format!("{name}: {e}"), name))?;
             memory.decode = memory.decode.max(decode_bytes((x, y)));

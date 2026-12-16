@@ -2,7 +2,7 @@
 
 use super::{MaskMode, MaskUse};
 use crate::ideogram::magic::{MagicImages, mode::MagicMode};
-use crate::ideogram::request::{Plan, in_prompt, named, prompts};
+use crate::ideogram::request::{Plan, Request, change_reference, in_prompt, named, prompts};
 use crate::ideogram::safety::{HiveKeys, screen_image, screen_text};
 use crate::ideogram::step::{decode_gray_mask, decode_source, rgb_image_to_rgba};
 use crate::snapback::{GrayMask, SnapbackParams, diff_snapback, small_snapback};
@@ -213,7 +213,8 @@ impl Finish {
     pub(crate) fn new(req: &ImageRequest, plan: &Plan, hive: &HiveKeys) -> Result<Self, Error> {
         let restore = plan.restores.contains(&true);
         let strict = plan.mask_mode == MaskMode::Strict;
-        let _decode = (req.mask.is_some() || plan.change_reference.is_some())
+        let changed = Request::read(req)?.change_reference;
+        let _decode = (req.mask.is_some() || changed.is_some())
             .then(|| DECODING.lock().unwrap_or_else(PoisonError::into_inner));
         let mask = req
             .mask
@@ -229,10 +230,10 @@ impl Finish {
             return Err(Refused(why.into(), "mask").into());
         }
         let mut change_probe = None;
-        let change_ref = match plan.change_reference.as_deref().filter(|_| restore) {
+        let change_ref = match change_reference(changed.filter(|_| restore))? {
             None => None,
             Some(bytes) => {
-                let im = decode_image(bytes)
+                let im = decode_image(&bytes)
                     .map_err(|e| Refused(format!("change_reference: {e}"), "change_reference"))?;
                 if plan.fitted {
                     change_probe = Some(fit(&im, plan.size, resize_lanczos));
