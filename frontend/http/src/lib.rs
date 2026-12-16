@@ -342,6 +342,9 @@ impl Drop for Busy {
     }
 }
 
+/// The body cap of paths other than uploads.
+pub const MAX_BODY: usize = 32 << 20;
+
 pub struct Limits {
     /// Chooses the connections to serve.
     pub gate: Arc<dyn Gate>,
@@ -387,7 +390,7 @@ impl Default for Limits {
             exempt: &[],
             drain: Arc::default(),
             refuse: Arc::new(|_: &Request| None),
-            max_body: 32 << 20,
+            max_body: MAX_BODY,
             uploads: &[],
             max_upload: Arc::new(|| None),
             max_head: 64 << 10,

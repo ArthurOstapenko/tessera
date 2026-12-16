@@ -189,7 +189,6 @@ fn edit_fields() {
         ("quality", json!("high"), true, 400),
         ("n", json!(11), false, 400),
         ("seed", json!(-2), false, 400),
-        ("image", json!(vec![image.clone(); 17]), false, 400),
     ];
     for (key, value, strict, status) in cases {
         let mut body = json!({"prompt": "p", "image": image});

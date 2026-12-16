@@ -4,7 +4,7 @@ use crate::fields::{
     Prompts, Unread, file_format, reply, seed, seed_text, sized, streamed, unread,
 };
 use crate::ideogram::pipeline::Ideogram46Worker;
-use crate::ideogram::request::{named, prompts};
+use crate::ideogram::request::prompts;
 use crate::ideogram::safety::Moderated;
 use crate::ideogram::schedule::MAX_IMAGE_PIXELS;
 use crate::ideogram::{Extras, MaskMode, Revision};
@@ -31,15 +31,11 @@ const fn png_bound(pixels: usize, channels: usize) -> usize {
 
 /// Images one request makes: OpenAI's most for `n`.
 pub const MOST_IMAGES: usize = 10;
-/// Images one prompt reads, as OpenAI edits allow.
-const MOST_REFERENCES: usize = 16;
-/// Characters in one prompt, as OpenAI image prompts allow.
-const MOST_PROMPT_CHARS: usize = 32_000;
 
 /// Default upload bytes: a 4096^2 RGBA image and mask, base64.
 const EDIT_BODY: usize = 2 * png_bound(MAX_IMAGE_PIXELS, 4).div_ceil(3) * 4
-    // Each prompt character as a six-byte JSON escape.
-    + MOST_PROMPT_CHARS * 6;
+    // The other fields, as any other body.
+    + tessera_http::MAX_BODY;
 
 /// The routes that take upload bytes: images to edit.
 pub const UPLOADS: &[&str] = &["/v1/images/edits"];
@@ -352,30 +348,13 @@ fn respond(
     }
 }
 
-/// Refuses requests past OpenAI's own image API limits.
+/// Refuses requests for more images than OpenAI's API makes.
 fn openai_limits(req: &ImageRequest) -> Result<(), Response> {
-    let all = prompts(req);
-    let (n, count) = (req.n, all.len());
+    let (n, count) = (req.n, prompts(req).len());
     let made = n.saturating_mul(count);
     if made > MOST_IMAGES {
         let message = format!("{count} prompts at `n` {n} make {made} images, above {MOST_IMAGES}");
         return Err(bad(message, "n"));
-    }
-    let long = |text: &str| text.chars().count() > MOST_PROMPT_CHARS;
-    let most = format!("above {MOST_PROMPT_CHARS} characters");
-    if req.negative_prompt.as_deref().is_some_and(long) {
-        let message = format!("`negative_prompt` is {most}");
-        return Err(bad(message, "negative_prompt"));
-    }
-    for (k, (prompt, refs)) in all.into_iter().enumerate() {
-        let at = named(k, count);
-        if long(prompt) {
-            return Err(bad(format!("{at} is {most}"), "prompt"));
-        }
-        if refs.len() > MOST_REFERENCES {
-            let message = format!("{at} takes {} images, above {MOST_REFERENCES}", refs.len());
-            return Err(bad(message, "image"));
-        }
     }
     Ok(())
 }
