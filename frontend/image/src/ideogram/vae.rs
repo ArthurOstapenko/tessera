@@ -444,6 +444,7 @@ fn pack_vae_bf16(
         pins,
         compute: Compute::Bf16,
         shape: shape.clone(),
+        barred: crate::ideogram::barred(),
         ..Recipe::default()
     };
     let bytes = out

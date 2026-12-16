@@ -63,6 +63,8 @@ fn test_dev(gpu: Option<&Settings>, form: &'static dyn Load) -> Device {
         || Device::default().on(Platform::preset("cuda", "sm_121").unwrap()),
         Device::guess,
     );
+    let ideogram_bars = "adaln group_norm group_norm_merge group_norm_silu group_norm_stats";
+    let dev = ideogram_bars.split_whitespace().fold(dev, Device::without);
     ideogram(dev.pinned(pins).with_compute(Compute::Bf16), 1)
 }
 

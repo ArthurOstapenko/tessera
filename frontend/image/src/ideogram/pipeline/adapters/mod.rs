@@ -253,6 +253,7 @@ impl Ideogram46 {
             pins: pins.native_activations().site(Site::Residual, BF16_FORM),
             compute: Compute::Bf16,
             shape: early,
+            barred: crate::ideogram::barred(),
             ..Recipe::default()
         };
         let mut model = Model::open(graph, &recipe, &self.settings)?;

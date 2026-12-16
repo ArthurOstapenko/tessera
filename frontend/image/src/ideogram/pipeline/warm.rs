@@ -171,6 +171,7 @@ impl Ideogram46 {
             pins,
             compute: Compute::Bf16,
             shape: self.opts.shape.clone(),
+            barred: crate::ideogram::barred(),
             ..Recipe::default()
         };
         Ok(Model::open(graph, &recipe, &self.settings)?)
