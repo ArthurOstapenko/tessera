@@ -196,13 +196,6 @@ TESSERA_FN void sa_pv(float o[32][4], const u32 a[4], const SageV& s, u32 lane) 
     }
 }
 
-#ifdef SAGE_L_CODES
-// The sum of two E4M3 codes.
-TESSERA_FN float sa_e4m3_sum(u32 e) {
-    float2 f = mma::e4m3x2_to_f32x2(e);
-    return f.x + f.y;
-}
-#endif
 #endif
 
 #endif  // SAGE_ON
@@ -401,13 +394,8 @@ extern "C" __global__ __launch_bounds__(SG_THREADS, SG_ATTN_BLOCKS) void sage_at
             float p0 = sa_exp2(sc[nt][0] - b0), p1 = sa_exp2(sc[nt][1] - b0);
             float p2 = sa_exp2(sc[nt][2] - b1), p3 = sa_exp2(sc[nt][3] - b1);
             u32 c0 = mma::f2_e4m3x2(p0, p1), c1 = mma::f2_e4m3x2(p2, p3);
-#ifdef SAGE_L_CODES
-            s0 += sa_e4m3_sum(c0);
-            s1 += sa_e4m3_sum(c1);
-#else
             s0 += p0 + p1;
             s1 += p2 + p3;
-#endif
             u32 ri = nt & 2u, sh = (nt & 1u) << 4u, ks = nt >> 2u;
             pa[ks][ri] = (sh != 0u) ? (pa[ks][ri] | (c0 << sh)) : c0;
             pa[ks][ri + 1u] = (sh != 0u) ? (pa[ks][ri + 1u] | (c1 << sh)) : c1;

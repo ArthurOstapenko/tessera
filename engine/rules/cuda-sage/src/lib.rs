@@ -42,7 +42,6 @@ tessera_kernel_registry::knob_table! {
     fp8_pv = 1, knob 0..=1;
     q_smem = 2, knob 0..=8;
     bf16_q_smem = 2, knob 0..=8;
-    l_codes = 0, knob 0..=1;
     rescale = 0, knob 0..=8;
     xpre = 1, knob 0..=1;
     full_tiles = 0, knob 0..=1;
@@ -249,7 +248,7 @@ fn prep_load(k: &SagePrep, _: usize) -> Option<Load> {
     load = attn_load,
     load_key = load_key((
         self.attn.load_key(),
-        [self.fp8, self.y_bf16, self.l_codes, self.xpre, self.full_tiles],
+        [self.fp8, self.y_bf16, self.xpre, self.full_tiles],
         [self.q_smem, self.rescale],
     )),
     unproven,
@@ -259,7 +258,6 @@ struct SageAttend {
     attn: Attn,
     fp8: bool,
     y_bf16: bool,
-    l_codes: bool,
     full_tiles: bool,
     q_smem: usize,
     rescale: usize,
@@ -294,7 +292,6 @@ fn attn_source_of(k: &SageAttend) -> Source {
     let flags = [
         (!k.fp8, "SAGE_PV_BF16"),
         (k.y_bf16, "SAGE_Y_BF16"),
-        (k.fp8 && k.l_codes, "SAGE_L_CODES"),
         (k.xpre, "SAGE_XPRE"),
         (k.full_tiles, "SAGE_FULL_TILES"),
     ];
@@ -474,7 +471,6 @@ fn sage_ways(tree: &Tree, at: T, xpre: Option<[usize; 3]>) -> Option<Vec<Vec<Dra
             attn: a,
             fp8,
             y_bf16,
-            l_codes: tune.l_codes() == 1,
             full_tiles: !fp8 && tune.full_tiles() == 1,
             q_smem: if fp8 {
                 tune.q_smem()
