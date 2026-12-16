@@ -46,9 +46,6 @@ tessera_lower::knob_table! {
     // Tail CTAs of at most 64 rows take two tiles.
     tail_pairs_max_k = 0, knob 0..=1048576;
     min_rows = 1024, chip "sm_121";
-    // Measured on GB10 at the 1024x1024 DiT step.
-    group_square = 8, rows 4160..=4224, chip "sm_121";
-    group_dual = 8, rows 4160..=4224, chip "sm_121";
     // Packing loses at w2's K=12288: 144 vs 163 TFLOPS.
     dense_max_k = 8192, chip "sm_121";
     // Measured TFLOPS per 1000 of the 128-row kernel's.

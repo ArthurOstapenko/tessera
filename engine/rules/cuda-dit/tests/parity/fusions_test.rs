@@ -445,6 +445,8 @@ fn fused_dispatch() {
         "flash_packed_cuda:full_tiles=1,chip=sm_121",
         "flash_packed_cuda:xpre=1,chip=sm_121",
         "cuda_mm_mxfp8_ws:attn_out=1",
+        "cuda_mm_mxfp8_ws:group_square=8,rows=4160..4224,chip=sm_121",
+        "cuda_mm_mxfp8_ws:group_dual=8,rows=4160..4224,chip=sm_121",
     ] {
         dev.knobs.parse(knob).unwrap();
     }

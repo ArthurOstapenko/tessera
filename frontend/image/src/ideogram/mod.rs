@@ -165,6 +165,13 @@ pub(crate) fn step_knobs(user: &Knobs, fp8: bool) -> Result<(Knobs, Knobs), Stri
     }
     // Both attentions write BF16: `o` may take the ws GEMM.
     early.set("cuda_mm_mxfp8_ws:attn_out", 1)?;
+    // Measured on GB10 at the 1024x1024 DiT step.
+    for name in ["group_square", "group_dual"] {
+        early.set(
+            &format!("cuda_mm_mxfp8_ws:{name},rows=4160..4224,chip=sm_121"),
+            8,
+        )?;
+    }
     if fp8 {
         early.set("flash_sage_d256:enable", 1)?;
     }
