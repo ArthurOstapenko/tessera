@@ -530,8 +530,7 @@ pub fn fresh() -> u32 {
 
 mod images;
 pub use images::{
-    GenerateImage, ImageRequest, MagicStatus, MaskMode, MaskUse, Painted, Prompts, RenderInfo,
-    ReservedImages, Revision, Shown, Started, seed, seed_text,
+    GenerateImage, ImageRequest, Painted, Prompts, ReservedImages, Shown, Started, seed, seed_text,
 };
 
 mod video;

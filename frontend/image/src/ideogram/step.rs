@@ -382,12 +382,9 @@ fn transparent(alpha: impl Iterator<Item = u16>, opaque: u16) -> Option<Vec<u8>>
 }
 
 /// Decodes a mask: transparent, else bright, pixels mark changes.
-pub(super) fn decode_gray_mask(
-    bytes: &[u8],
-    mode: tessera_tasks::api::MaskMode,
-) -> Result<GrayMask, Error> {
+pub(super) fn decode_gray_mask(bytes: &[u8], mode: super::MaskMode) -> Result<GrayMask, Error> {
+    use super::MaskMode;
     use image::DynamicImage as Img;
-    use tessera_tasks::api::MaskMode;
     let img = tessera_engine::codec::load_image(bytes)
         .map_err(|e| Refused(format!("mask image: {e}"), "mask"))?;
     let (width, height) = (img.width() as usize, img.height() as usize);

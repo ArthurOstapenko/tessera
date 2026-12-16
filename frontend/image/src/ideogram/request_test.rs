@@ -1,3 +1,4 @@
+use super::Extras;
 use super::intake::{Finish, Job, Piece};
 use super::magic_test;
 use super::pipeline::IdeogramOptions;
@@ -45,6 +46,19 @@ pub(super) fn png_claiming(w: u32, h: u32) -> Vec<u8> {
     out
 }
 
+/// Request extras that hold `fields`.
+pub(super) fn knobs(fields: Extras) -> serde_json::Map<String, serde_json::Value> {
+    fields.into_extras(None).unwrap()
+}
+
+/// Request extras that set `magic_prompt`.
+pub(super) fn magic(on: bool) -> serde_json::Map<String, serde_json::Value> {
+    knobs(Extras {
+        magic_prompt: Some(on),
+        ..Default::default()
+    })
+}
+
 pub(super) fn cat() -> ImageRequest {
     ImageRequest {
         prompt: "a cat".into(),
@@ -69,7 +83,7 @@ fn refuses_before_queueing() {
         ("tokens, above the 2048", |r| {
             r.prompt = "word ".repeat(2100)
         }),
-        ("magic prompt is off", |r| r.magic_prompt = Some(true)),
+        ("magic prompt is off", |r| r.extras = magic(true)),
         ("`guidance` must be 0 to 20", |r| r.guidance = Some(1e30)),
         ("other than 1", |r| r.negative_prompt = Some("fog".into())),
         ("20000x20000, above", |r| {
@@ -87,7 +101,14 @@ fn refuses_before_queueing() {
     let mut fine = cat();
     (fine.n, fine.steps, fine.prompt) = (12, Some(150), "a <think> b".into());
     let long = check(&fine, &rules()).unwrap();
-    (fine.steps, fine.times) = (None, Some((0..=75).map(|t| t as f32 / 75.).collect()));
+    let times = Some((0..=75).map(|t| t as f32 / 75.).collect());
+    (fine.steps, fine.extras) = (
+        None,
+        knobs(Extras {
+            times,
+            ..Default::default()
+        }),
+    );
     assert_eq!(long.units, 2. * check(&fine, &rules()).unwrap().units);
     // A header without pixels fails before the queue.
     fine.references = photos(1);
@@ -177,9 +198,13 @@ fn caption_writer_picks_status() {
 #[test]
 fn grid_and_work() {
     let mut r = rules();
+    let exact_grid = Some(true);
     let mut req = ImageRequest {
         references: vec![png_claiming(1025, 1024)],
-        exact_grid: true,
+        extras: knobs(Extras {
+            exact_grid,
+            ..Default::default()
+        }),
         ..cat()
     };
     let p = check(&req, &r).unwrap();
@@ -205,18 +230,25 @@ fn grid_and_work() {
 
 #[test]
 fn sampler_boundaries() {
-    let mut req = ImageRequest {
-        mu: Some(1e308),
-        alpha: Some(1e308),
-        ..cat()
-    };
+    let (mu, alpha) = (Some(1e308), Some(1e308));
+    let mut req = cat();
+    req.extras = knobs(Extras {
+        mu,
+        alpha,
+        ..Default::default()
+    });
     assert!(check(&req, &rules()).is_err());
-    req = cat();
-    for times in [vec![0.], vec![0., f32::NAN], vec![1., 0.], vec![0., 1.1]] {
-        req.times = Some(times);
+    let times = |times| {
+        knobs(Extras {
+            times: Some(times),
+            ..Default::default()
+        })
+    };
+    for bad in [vec![0.], vec![1., 0.], vec![0., 1.1]] {
+        req.extras = times(bad);
         assert!(check(&req, &rules()).is_err());
     }
-    (req.times, req.guidance) = (Some(vec![0., 0.3, 1.]), Some(20.));
+    (req.extras, req.guidance) = (times(vec![0., 0.3, 1.]), Some(20.));
     let p = check(&req, &rules()).unwrap();
     assert_eq!((p.steps, p.sched.at(1, p.steps), p.guidance), (2, 0.3, 20.));
 }
@@ -260,7 +292,7 @@ fn expand_without_output() {
     assert!(p.require_magic && p.only && p.bytes.worker == 0 && p.units == 0.);
     req.guidance = Some(0.0);
     assert!(!model_plan(&req, &r, false).unwrap().use_magic);
-    req.magic_prompt = Some(true);
+    req.extras = magic(true);
     assert!(model_plan(&req, &r, false).is_err());
 }
 

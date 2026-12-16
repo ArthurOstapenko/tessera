@@ -35,8 +35,78 @@ pub(crate) mod verifier;
 #[cfg(test)]
 mod verifier_test;
 
+pub use request::Extras;
 use schedule::TURBO_STEPS;
+use serde::{Deserialize, Serialize};
 use tessera_engine::{KNOB_TABLES, Knobs, Platform, Settings, Target};
+
+/// How an edit mask affects the final picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskMode {
+    #[default]
+    Auto,
+    Luma,
+    Strict,
+}
+
+/// The expansion of one prompt, before painting.
+#[derive(Clone, Debug, Serialize)]
+pub struct Revision {
+    pub revised_prompt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brief: Option<String>,
+    pub seed: u64,
+}
+
+/// The Magic Prompt outcome for the prompt of one picture.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(crate) enum MagicStatus {
+    /// The picture follows the caption in `revised_prompt`.
+    Expanded,
+    /// The picture follows the prompt as written, for `reason`.
+    Skipped { reason: String },
+}
+
+/// The grids and seed used for one rendered picture.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct RenderInfo {
+    pub(crate) seed: u64,
+    pub(crate) generator: &'static str,
+    pub(crate) generated: (usize, usize),
+    /// The returned size: `generated`, resized when they differ.
+    pub(crate) output: (usize, usize),
+    /// The linear factor of that resize, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) upscale: Option<f64>,
+    pub(crate) references: Vec<(usize, usize)>,
+    /// Caption tokens the transformer read.
+    pub(crate) text_tokens: usize,
+    pub(crate) snapback: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) adapters: Option<tessera_overlay::adapters::Receipt>,
+    /// Absent when the request did not use Magic Prompt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) magic_prompt: Option<MagicStatus>,
+    /// The Euler steps ran on the device, under `--device-euler`.
+    pub(crate) device_euler: bool,
+    /// Absent when the request had no mask.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) mask: Option<MaskUse>,
+}
+
+/// How an edit mask shaped the picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MaskUse {
+    /// Transparent pixels change. Each other pixel is the reference pixel.
+    KeepOutside,
+    /// Bright pixels join the changes that snapback keeps.
+    ChangeMap,
+    /// Alpha composites the picture over the reference.
+    Composite,
+}
 
 /// Static shared bytes past which GB10 kernels gained occupancy.
 const WIDE_STATIC_SHARED: u32 = 32 * 1024;

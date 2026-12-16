@@ -294,10 +294,10 @@ fn local_context() {
     assert!(p.use_magic && p.skips[0].is_none());
     let status = serde_json::json!(Rewrite::Skipped(p.skips[1].clone().unwrap()).status());
     assert!(status["status"] == "skipped" && status["reason"].as_str().unwrap().contains("rows"));
-    req.magic_prompt = Some(true);
+    req.extras = super::request_test::magic(true);
     let err = model_plan(&req, &rules, true).unwrap_err();
     assert!(err.to_string().contains("rows"));
-    (req.magic_prompt, req.prompt, req.batch) = (None, " cat".repeat(7000), Vec::new());
+    (req.extras, req.prompt, req.batch) = (Default::default(), " cat".repeat(7000), Vec::new());
     assert!(model_plan(&req, &rules, true).is_err());
     rules.opts.magic_mode = remote();
     rules.local = None;

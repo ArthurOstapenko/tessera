@@ -620,7 +620,7 @@ impl Ideogram46 {
 
 impl Ideogram46Worker {
     /// Lists without the worker, and queues other commands as jobs.
-    pub(super) fn command(&self, cmd: Command) -> Result<Value, Error> {
+    pub(crate) fn command(&self, cmd: Command) -> Result<Value, Error> {
         let catalog = catalog(&self.rules)?;
         let mut work = Work::default();
         match &cmd {

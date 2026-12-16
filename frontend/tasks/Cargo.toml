@@ -19,7 +19,6 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 png = "0.18"
 symphonia = { version = "0.5", default-features = false, features = ["pcm", "wav", "flac", "mp3", "ogg", "vorbis", "isomp4", "aac"] }
 tessera-bundle = { workspace = true }
-tessera-overlay = { workspace = true }
 tessera-tokenize = { workspace = true }
 tessera-chat = { workspace = true }
 tessera-engine = { workspace = true }

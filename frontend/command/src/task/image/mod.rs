@@ -5,8 +5,9 @@ mod image_test;
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use tessera_image::ideogram::{Extras, MaskMode};
 use tessera_tasks::Error;
-use tessera_tasks::api::{ImageRequest, MaskMode, Model, Painted, Prompts, seed_text};
+use tessera_tasks::api::{ImageRequest, Model, Painted, Prompts, seed_text};
 use tessera_tasks::png::{Format, encode_as, encode_tagged};
 use tessera_tasks::task::{Run, Sink, Task, Usage};
 
@@ -143,18 +144,17 @@ fn steps_flag(flags: &[String]) -> Result<Option<usize>, Usage> {
 }
 
 /// PNG text of one picture: prompt, caption, seed, render.
-fn tags(prompt: &str, painted: &Painted, seed: u64) -> Result<Vec<(&'static str, String)>, Error> {
+fn tags(prompt: &str, painted: &Painted, seed: u64) -> Vec<(&'static str, String)> {
     let mut tags = vec![("prompt", prompt.to_string()), ("seed", seed.to_string())];
-    if let Some(caption) = &painted.caption {
-        tags.push(("caption", caption.clone()));
+    for (tag, key) in [("caption", "revised_prompt"), ("brief", "brief")] {
+        if let Some(Value::String(text)) = painted.info.get(key) {
+            tags.push((tag, text.clone()));
+        }
     }
-    if let Some(brief) = &painted.brief {
-        tags.push(("brief", brief.clone()));
+    if let Some(render) = painted.info.get("render") {
+        tags.push(("render", render.to_string()));
     }
-    if let Some(info) = &painted.render {
-        tags.push(("render", serde_json::to_string(info)?));
-    }
-    Ok(tags)
+    tags
 }
 
 impl Run<&Model> for Image {
@@ -216,11 +216,12 @@ impl Run<&Model> for Image {
             };
             req.references = self.refs.iter().map(read_file).collect::<Result<_, _>>()?;
             req.mask = self.mask.as_ref().map(read_file).transpose()?;
-            req.change_reference = self.change_ref.as_ref().map(read_file).transpose()?;
-            req.mask_mode = match self.mask_mode.as_deref() {
-                None | Some("auto") => MaskMode::Auto,
-                Some("luma") => MaskMode::Luma,
-                Some("strict") => MaskMode::Strict,
+            let change = self.change_ref.as_ref().map(read_file).transpose()?;
+            let mask_mode = match self.mask_mode.as_deref() {
+                None => None,
+                Some("auto") => Some(MaskMode::Auto),
+                Some("luma") => Some(MaskMode::Luma),
+                Some("strict") => Some(MaskMode::Strict),
                 Some(m) => return Err(Usage(format!("unknown --mask-mode {m}")).into()),
             };
             let loras = self
@@ -228,26 +229,31 @@ impl Run<&Model> for Image {
                 .as_deref()
                 .map(serde_json::from_str)
                 .transpose()?;
-            req.loras = loras.unwrap_or_default();
             let mode = self.lora_mode.map(|s| serde_json::from_value(s.into()));
-            req.lora_mode = mode.transpose()?.unwrap_or_default();
-            req.exact_grid = self.exact_grid;
-            req.times = self
-                .times
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()?;
+            let x = Extras {
+                loras: loras.unwrap_or_default(),
+                lora_mode: mode.transpose()?.unwrap_or_default(),
+                times: self
+                    .times
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?,
+                exact_grid: self.exact_grid.then_some(true),
+                mask_mode,
+                ..Extras::default()
+            };
             // As over HTTP: `times` checks against `steps`.
-            if req.times.is_some() {
+            if x.times.is_some() {
                 req.steps = steps_flag(&self.pipeline)?;
             }
             req.negative_prompt = self.negative_prompt;
             if !image.takes_requests()
-                && (req.exact_grid || req.times.is_some() || self.mask_mode.is_some())
+                && (self.exact_grid || x.times.is_some() || self.mask_mode.is_some())
             {
                 let why = "these flags need a model that takes full image requests";
                 return Err(Usage(why.into()).into());
             }
+            req.extras = x.into_extras(change.as_deref())?;
         }
         let total = all.len() * n;
         for (k, prompt) in all.iter().enumerate() {
@@ -255,7 +261,7 @@ impl Run<&Model> for Image {
             req.prompt.clone_from(prompt);
             req.seed = seed.wrapping_add((k * n) as u64);
             if self.expand_only {
-                for revision in image.expand(&req)? {
+                for revision in tessera_image::http::expand(image.as_ref(), &req)? {
                     sink.record(serde_json::to_value(revision)?);
                 }
                 continue;
@@ -270,11 +276,14 @@ impl Run<&Model> for Image {
             };
             for (i, painted) in pictures.iter().enumerate() {
                 let own = req.seed.wrapping_add(i as u64);
-                let own = painted.render.as_ref().map_or(own, |r| r.seed);
+                let own = match painted.info.get("seed") {
+                    Some(seed) => seed.as_u64().ok_or("a picture seed is not an integer")?,
+                    None => own,
+                };
                 let to = path(&self.out, seed, (k * n + i, total), format);
                 let file = match format {
                     Format::Png => {
-                        let tags = tags(prompt, painted, own)?;
+                        let tags = tags(prompt, painted, own);
                         let tags: Vec<_> = tags.iter().map(|(k, v)| (*k, v.as_str())).collect();
                         encode_tagged(&painted.image, &tags)?
                     }
@@ -293,14 +302,10 @@ impl Run<&Model> for Image {
 /// One picture's line: its file, seed, caption and render.
 fn report(to: &Path, seed: u64, painted: &Painted) -> Value {
     let mut out = json!({"path": to.display().to_string(), "seed": seed});
-    if let Some(caption) = &painted.caption {
-        out["revised_prompt"] = json!(caption);
-    }
-    if let Some(brief) = &painted.brief {
-        out["brief"] = json!(brief);
-    }
-    if let Some(info) = &painted.render {
-        out["render"] = json!(info);
+    for key in ["revised_prompt", "brief", "render"] {
+        if let Some(value) = painted.info.get(key) {
+            out[key] = value.clone();
+        }
     }
     out
 }

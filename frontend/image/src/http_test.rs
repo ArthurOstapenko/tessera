@@ -36,8 +36,9 @@ fn json_edit_batches() {
     )
     .unwrap();
     assert_eq!(req.steps, Some(4));
-    assert_eq!(req.lora_mode, tessera_overlay::adapters::Policy::Cached);
-    assert_eq!([req.loras[0].scale, req.loras[1].scale], [1., -0.25]);
+    let (mode, loras) = (&req.extras["lora_mode"], &req.extras["loras"]);
+    assert_eq!(*mode, "cached");
+    assert_eq!([&loras[0]["scale"], &loras[1]["scale"]], [1., -0.25]);
     let got = (req.negative_prompt.as_deref(), req.guidance);
     assert_eq!(got, (Some("haze"), Some(2.5)));
     assert_eq!(req.prompt, "one");
@@ -115,7 +116,7 @@ impl GenerateImage for Pixel {
             height: 1,
             rgba,
         });
-        painted.caption = Some(req.prompt.clone());
+        (painted.info).insert("revised_prompt".into(), req.prompt.clone().into());
         Ok(vec![painted])
     }
 }

@@ -1,5 +1,6 @@
 //! Image request checks, from fields and image headers.
 
+use super::MaskMode;
 use super::step::{COND_BUCKET, modulation_rows};
 use crate::ideogram::magic::{
     LocalContext, REFERENCE_MAX_SIDE_PX, control_token, lowest_terms_aspect, thumb::thumbnail_size,
@@ -11,14 +12,106 @@ use crate::ideogram::schedule::{
     check_references, fitted_reference, resolve_sizes, snap_reference_size,
 };
 use crate::ideogram::verifier::CaptionVerifier;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::borrow::Cow;
+use std::ops::Deref;
 use std::sync::{Arc, OnceLock};
 use tessera_engine::codec::image_size;
 use tessera_engine::ideogram46::{Config, IN_CHANNELS, REF_CHANNELS};
 use tessera_engine::vae::TAPS;
+use tessera_overlay::adapters::{Choice, Policy};
 use tessera_tasks::Error;
 use tessera_tasks::api::{ImageRequest, Refused};
 use tessera_tokenize::hf::Hf;
+
+/// Ideogram fields of an image request, kept in its `extras`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Extras {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loras: Vec<Choice>,
+    #[serde(default, skip_serializing_if = "unset")]
+    pub lora_mode: Policy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub times: Option<Vec<f32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exact_grid: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mask_mode: Option<MaskMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub magic_prompt: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapback: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mu: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub std: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify_caption: Option<bool>,
+}
+
+fn unset<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+impl Extras {
+    /// These fields and Snapback's change reference, as request extras.
+    pub fn into_extras(self, change_reference: Option<&[u8]>) -> Result<Map<String, Value>, Error> {
+        let Value::Object(mut map) = serde_json::to_value(self)? else {
+            return Err("image request fields are not an object".into());
+        };
+        if let Some(bytes) = change_reference {
+            map.insert(
+                "change_reference".into(),
+                tessera_http::base64(bytes).into(),
+            );
+        }
+        Ok(map)
+    }
+}
+
+/// An image request with its Ideogram fields read.
+pub(crate) struct Request<'a> {
+    base: &'a ImageRequest,
+    pub(crate) knobs: Extras,
+    /// `knobs.mask_mode`, or auto when the request has none.
+    pub(crate) mask_mode: MaskMode,
+    pub(crate) change_reference: Option<Vec<u8>>,
+}
+
+impl Deref for Request<'_> {
+    type Target = ImageRequest;
+
+    fn deref(&self) -> &ImageRequest {
+        self.base
+    }
+}
+
+impl<'a> Request<'a> {
+    /// Reads `base.extras`, which must hold only [`Extras`] fields.
+    pub(crate) fn read(base: &'a ImageRequest) -> Result<Self, Error> {
+        let mut given = base.extras.clone();
+        let change_reference = match given.shift_remove("change_reference") {
+            None => None,
+            Some(Value::String(text)) => Some(tessera_http::base64_decode(&text)?),
+            Some(_) => return Err("`change_reference` extras are not base64 text".into()),
+        };
+        let given = Value::Object(given);
+        let knobs: Extras = serde_json::from_value(given.clone())?;
+        if serde_json::to_value(&knobs)? != given {
+            return Err(format!("image request fields past Ideogram's: {given}").into());
+        }
+        let mask_mode = knobs.mask_mode.unwrap_or_default();
+        Ok(Self {
+            base,
+            knobs,
+            mask_mode,
+            change_reference,
+        })
+    }
+}
 
 /// Public API caps span `5..=35`. LoRA guides use 3.
 pub(crate) const MOST_GUIDANCE: f32 = 20.0;
@@ -120,6 +213,9 @@ pub(crate) struct Plan {
     pub(super) selection: Option<tessera_overlay::adapters::Selection>,
     pub(super) only: bool,
     pub(super) strict_mask: bool,
+    pub(crate) mask_mode: MaskMode,
+    /// The image Snapback compares against, when not the reference.
+    pub(crate) change_reference: Option<Vec<u8>>,
     /// Partial pictures each picture shows while it paints.
     pub(super) partials: usize,
 }
@@ -316,17 +412,17 @@ pub(crate) fn drawable(
 }
 
 /// Sampler settings: the request's, else the server's.
-fn sampler(req: &ImageRequest, o: &IdeogramOptions, size: (usize, usize)) -> Result<Plan, Error> {
-    let custom = req.times.as_deref();
+fn sampler(req: &Request, o: &IdeogramOptions, size: (usize, usize)) -> Result<Plan, Error> {
+    let custom = req.knobs.times.as_deref();
     let steps = req
         .steps
         .unwrap_or_else(|| custom.map_or(o.steps, |v| v.len().saturating_sub(1)));
     if steps == 0 {
         return Err(invalid("`steps` must be at least one".into(), "steps"));
     }
-    let mu = req.mu.unwrap_or(o.mu);
-    let std = req.std.unwrap_or(o.std);
-    let alpha = req.alpha.unwrap_or(o.alpha);
+    let mu = req.knobs.mu.unwrap_or(o.mu);
+    let std = req.knobs.std.unwrap_or(o.std);
+    let alpha = req.knobs.alpha.unwrap_or(o.alpha);
     if !mu.is_finite() || !alpha.is_finite() || !std.is_finite() || std <= 0.0 {
         return Err(invalid(
             format!(
@@ -343,7 +439,7 @@ fn sampler(req: &ImageRequest, o: &IdeogramOptions, size: (usize, usize)) -> Res
         ));
     }
     if let Some(times) = custom {
-        if req.mu.is_some() || req.std.is_some() || req.alpha.is_some() {
+        if req.knobs.mu.is_some() || req.knobs.std.is_some() || req.knobs.alpha.is_some() {
             return Err(invalid(
                 "times conflicts with mu, std and alpha".into(),
                 "times",
@@ -380,13 +476,15 @@ fn sampler(req: &ImageRequest, o: &IdeogramOptions, size: (usize, usize)) -> Res
         require_magic: false,
         skips: Vec::new(),
         negative_ids: None,
-        verify: req.verify_caption.unwrap_or(o.verify_caption),
+        verify: req.knobs.verify_caption.unwrap_or(o.verify_caption),
         units: 0.0,
         grids: Vec::new(),
         bytes: Memory::default(),
         selection: None,
         only: false,
-        strict_mask: req.mask_mode == tessera_tasks::api::MaskMode::Strict,
+        strict_mask: req.mask_mode == MaskMode::Strict,
+        mask_mode: req.mask_mode,
+        change_reference: None,
         partials: req.partials,
     })
 }
@@ -406,9 +504,9 @@ pub(crate) fn model_plan(req: &ImageRequest, rules: &Rules, render: bool) -> Res
 }
 
 /// The server settings, with LoRA defaults when a LoRA renders.
-fn settings<'a>(req: &ImageRequest, rules: &'a Rules, only: bool) -> Cow<'a, IdeogramOptions> {
+fn settings<'a>(req: &Request, rules: &'a Rules, only: bool) -> Cow<'a, IdeogramOptions> {
     let o = &rules.opts;
-    let lora = tessera_overlay::adapters::Defaults::renders(&req.loras, &o.loras);
+    let lora = tessera_overlay::adapters::Defaults::renders(&req.knobs.loras, &o.loras);
     match &o.adapters.defaults {
         Some(d) if lora && !only => {
             let mut o = o.clone();
@@ -423,10 +521,18 @@ fn settings<'a>(req: &ImageRequest, rules: &'a Rules, only: bool) -> Cow<'a, Ide
     }
 }
 
+/// Plans `req` with its Ideogram fields read.
 fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Result<Plan, Error> {
+    let req = Request::read(req)?;
+    let mut plan = plan(&req, rules, render, only)?;
+    plan.change_reference = req.change_reference;
+    Ok(plan)
+}
+
+fn plan(req: &Request, rules: &Rules, render: bool, only: bool) -> Result<Plan, Error> {
     let opts = settings(req, rules, only);
     let o = &*opts;
-    if only && (!req.loras.is_empty() || req.lora_mode != Default::default()) {
+    if only && (!req.knobs.loras.is_empty() || req.knobs.lora_mode != Default::default()) {
         return Err(invalid(
             "expand_only does not run DiT adapters".into(),
             "loras",
@@ -445,7 +551,7 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
     // Guidance 0 is the unconditional pass: no prompt, no images.
     let unguided = guidance == 0.0 && !only;
     let images = marks > 0 || all.iter().any(|(_, refs)| !refs.is_empty());
-    if unguided && (images || req.magic_prompt == Some(true)) {
+    if unguided && (images || req.knobs.magic_prompt == Some(true)) {
         return Err(invalid(
             "`guidance` 0 samples without the prompt: it takes no image, mask, change_reference or Magic Prompt".into(),
             "guidance",
@@ -460,7 +566,7 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
     let magic = match (only, unguided) {
         (true, _) => Some(true),
         (false, true) => Some(false),
-        (false, false) => req.magic_prompt,
+        (false, false) => req.knobs.magic_prompt,
     };
     let mut use_magic = match (magic, rules.magic()) {
         (Some(false), _) | (None, Err(_)) => false,
@@ -475,7 +581,7 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
         }
         (Some(true), Err(why)) => return Err(invalid(why.into(), "magic_prompt")),
     };
-    let verify = req.verify_caption.unwrap_or(o.verify_caption);
+    let verify = req.knobs.verify_caption.unwrap_or(o.verify_caption);
     let mut firsts = Vec::with_capacity(all.len());
     let mut memory = Memory::default();
     let mut ref_sizes = Vec::with_capacity(all.len());
@@ -547,7 +653,7 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
     }
     let own = |&(rw, rh): &(usize, usize)| snap_reference_size(rw, rh);
     plan.fitted = req.size.is_none() && firsts[0].as_ref().map(own).is_some_and(|s| s != (w, h));
-    if req.exact_grid && plan.fitted {
+    if req.knobs.exact_grid == Some(true) && plan.fitted {
         return Err(invalid(
             "the full reference grid needs a larger --image-size".into(),
             "exact_grid",
@@ -560,10 +666,10 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
             "partial_images",
         ));
     }
-    if req.mask_mode != tessera_tasks::api::MaskMode::Auto && req.mask.is_none() {
+    if req.mask_mode != MaskMode::Auto && req.mask.is_none() {
         return Err(invalid("mask_mode requires a mask".into(), "mask_mode"));
     }
-    if req.mask_mode == tessera_tasks::api::MaskMode::Strict
+    if req.mask_mode == MaskMode::Strict
         && (mask_size != Some(out) || req.change_reference.is_some())
     {
         return Err(invalid(
@@ -571,7 +677,7 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
             "mask",
         ));
     }
-    if !req.loras.is_empty() {
+    if !req.knobs.loras.is_empty() {
         let catalog = rules.catalog.as_ref().ok_or_else(|| {
             invalid(
                 "configure --image-lora-dir to select adapters".into(),
@@ -579,12 +685,12 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
             )
         })?;
         let selection = catalog
-            .select(&req.loras, req.lora_mode)
+            .select(&req.knobs.loras, req.knobs.lora_mode)
             .map_err(|e| invalid(e.to_string(), "loras"))?;
         if !selection.specs.is_empty() {
             plan.selection = Some(selection);
         }
-    } else if req.lora_mode != Default::default() {
+    } else if req.knobs.lora_mode != Default::default() {
         return Err(invalid("lora_mode requires loras".into(), "lora_mode"));
     }
     plan.use_magic = use_magic;
@@ -595,7 +701,7 @@ fn resolve(req: &ImageRequest, rules: &Rules, render: bool, only: bool) -> Resul
         check_prompt(rules, "negative_prompt", prompt, (false, false, false))?;
         plan.negative_ids = Some(prompt_ids(&rules.tokenizer, prompt, false)?);
     }
-    let snapback = req.snapback.unwrap_or(o.snapback);
+    let snapback = req.knobs.snapback.unwrap_or(o.snapback);
     let restores =
         |f: &Option<(usize, usize)>| snapback && f.is_some_and(|f| req.size.is_none() || f == out);
     plan.restores = firsts.iter().map(restores).collect();

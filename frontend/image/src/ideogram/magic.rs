@@ -78,8 +78,8 @@ impl Rewrite {
     }
 
     /// The status a response reports, when Magic Prompt was asked.
-    pub(crate) fn status(&self) -> Option<tessera_tasks::api::MagicStatus> {
-        use tessera_tasks::api::MagicStatus;
+    pub(crate) fn status(&self) -> Option<super::MagicStatus> {
+        use super::MagicStatus;
         match self {
             Self::Raw => None,
             Self::Skipped(reason) => Some(MagicStatus::Skipped {

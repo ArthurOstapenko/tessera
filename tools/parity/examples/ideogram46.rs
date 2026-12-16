@@ -2,6 +2,7 @@
 
 use std::{env, path::PathBuf};
 use tessera_engine::{Pick, Settings, Tensor, gpu, progress::Progress};
+use tessera_image::ideogram::Extras;
 use tessera_image::ideogram::pipeline::{Ideogram46, IdeogramOptions, MagicMode};
 use tessera_tasks::{Error, api::ImageRequest, klein::noise, png};
 
@@ -65,13 +66,14 @@ fn main() -> Result<(), Error> {
     assert_eq!((pics.len(), repeated.len(), decoded.len()), (2, 2, 2));
     for (i, picture) in pics.iter().enumerate() {
         assert!(picture.image == repeated[i].image && decoded[i] == picture.image);
-        let actual = picture.render.as_ref().ok_or("missing seeded metadata")?;
-        let duplicate = repeated[i]
-            .render
-            .as_ref()
-            .ok_or("missing replay metadata")?;
-        assert_eq!(actual.seed, 18 + i as u64);
-        assert_eq!(duplicate.generator, "provided");
+        let actual = picture
+            .info
+            .get("render")
+            .ok_or("missing seeded metadata")?;
+        let duplicate = repeated[i].info.get("render");
+        let duplicate = duplicate.ok_or("missing replay metadata")?;
+        assert_eq!(actual["seed"], 18 + i as u64);
+        assert_eq!(duplicate["generator"], "provided");
     }
     assert!(pipe.decode_latents(&replay, (256, 256)).is_err());
     let mut broken = input.clone();
@@ -103,14 +105,17 @@ fn main() -> Result<(), Error> {
         );
     }
     req.steps = Some(1);
-    req.snapback = Some(false);
+    let snapback = |on| Extras {
+        snapback: Some(on),
+        ..Default::default()
+    };
+    req.extras = snapback(false).into_extras(None)?;
     let raw = pipe.generate_images(&req, None)?.remove(0).image;
-    req.snapback = Some(true);
-    req.change_reference = Some(png::encode(&raw)?);
+    req.extras = snapback(true).into_extras(Some(&png::encode(&raw)?))?;
     let restored = pipe.generate_images(&req, None)?.remove(0).image;
     assert!(restored == pics[0].image);
     // Guidance 0 draws the negative prompt alone, without images.
-    (req.references, req.change_reference) = (Vec::new(), None);
+    (req.references, req.extras) = (Vec::new(), Default::default());
     (req.guidance, req.negative_prompt) = (Some(0.0), Some(neg));
     assert!(expected == pipe.generate_images(&req, None)?.remove(0).image);
     println!("Passed latent replay, image replay, device Euler, CFG and multi-reference snapback.");

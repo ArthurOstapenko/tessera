@@ -1,6 +1,7 @@
 //! Image and latent sampling from the same denoiser.
 
 use super::*;
+use crate::ideogram::Extras;
 use crate::ideogram::request::model_plan;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tessera_engine::codec::resize_bicubic;
@@ -38,6 +39,33 @@ fn checked_latents(t: &Tensor, shape: [usize; 3]) -> Result<&[f32], Error> {
         return Err(api::Refused("latents must be finite".into(), "latents").into());
     }
     Ok(values)
+}
+
+/// One picture, and what the answer says about it.
+#[derive(Clone)]
+pub(super) struct Drawn {
+    image: Image,
+    render: RenderInfo,
+    /// The caption the model read, when Magic Prompt wrote one.
+    caption: Option<String>,
+    /// The text-to-image brief the caption came from.
+    brief: Option<String>,
+}
+
+impl From<Drawn> for Painted {
+    fn from(drawn: Drawn) -> Self {
+        let mut info = serde_json::Map::new();
+        info.insert("seed".into(), drawn.render.seed.into());
+        info.insert("render".into(), serde_json::json!(drawn.render));
+        if let Some(caption) = drawn.caption {
+            info.insert("revised_prompt".into(), caption.into());
+        }
+        if let Some(brief) = drawn.brief {
+            info.insert("brief".into(), brief.into());
+        }
+        let image = drawn.image;
+        Self { image, info }
+    }
 }
 
 impl Ideogram46 {
@@ -80,9 +108,13 @@ impl Ideogram46 {
         latents: &Tensor,
         size: (usize, usize),
     ) -> Result<Vec<Image>, Error> {
+        let off = Extras {
+            magic_prompt: Some(false),
+            ..Default::default()
+        };
         let req = ImageRequest {
             size: Some(size),
-            magic_prompt: Some(false),
+            extras: off.into_extras(None)?,
             ..Default::default()
         };
         let plan = model_plan(&req, &self.rules, true)?;
@@ -177,18 +209,16 @@ impl Ideogram46 {
                 p.render(job, initial, latent_output, ticket)
             })?;
             for picture in &mut output {
-                if let Some(info) = &mut picture.render {
-                    info.adapters = Some(receipt.clone());
-                }
+                picture.render.adapters = Some(receipt.clone());
             }
-            return Ok(output);
+            return Ok(output.into_iter().map(Painted::from).collect());
         }
         let result = self.render(job, initial, latent_output, ticket);
         if self.offload {
             self.drop_dit();
             self.vae.clear();
         }
-        result
+        Ok(result?.into_iter().map(Painted::from).collect())
     }
 
     fn render(
@@ -197,7 +227,7 @@ impl Ideogram46 {
         initial: Option<&[f32]>,
         mut latent_output: Option<&mut Vec<f32>>,
         ticket: Option<&Ticket>,
-    ) -> Result<Vec<Painted>, Error> {
+    ) -> Result<Vec<Drawn>, Error> {
         let start = Instant::now();
         let (expansions, magic_time, outside) = match job.expanded.take() {
             Some((done, elapsed)) => (done, elapsed, elapsed),
@@ -289,9 +319,9 @@ impl Ideogram46 {
                 }
                 continue;
             }
-            let picture = |index: usize, image: Image| Painted {
+            let picture = |index: usize, image: Image| Drawn {
                 image,
-                render: Some(RenderInfo {
+                render: RenderInfo {
                     seed: seed.wrapping_add(index as u64),
                     generator: if initial.is_some() {
                         "provided"
@@ -308,7 +338,7 @@ impl Ideogram46 {
                     magic_prompt: exp.status(),
                     device_euler: euler,
                     mask: job.finish.mask_use(),
-                }),
+                },
                 caption: exp.expansion().map(|e| e.caption.clone()),
                 brief: exp.expansion().and_then(|e| e.brief.clone()),
             };
@@ -322,7 +352,7 @@ impl Ideogram46 {
                     let of = k * n + index;
                     show.send(Shown::Final {
                         of,
-                        painted: Box::new(painted.clone()),
+                        painted: Box::new(painted.clone().into()),
                     });
                 }
                 Ok(painted)

@@ -1,16 +1,20 @@
 //! HTTP helpers for `/v1/images/generations` (rectangular) and `/v1/images/edits`.
 
 use crate::fields::{Unread, file_format, reply, sized, streamed, unread};
+use crate::ideogram::pipeline::Ideogram46Worker;
 use crate::ideogram::request::{named, prompts};
 use crate::ideogram::safety::Moderated;
 use crate::ideogram::schedule::MAX_IMAGE_PIXELS;
+use crate::ideogram::{Extras, MaskMode, Revision};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 use tessera_http::{Request, Response, base64, openai_error};
 use tessera_overlay::adapters::{Choice, Command, Policy};
 use tessera_tasks::Error;
-use tessera_tasks::api::{GenerateImage, ImageRequest, Painted, Prompts, Sizes, seed, seed_text};
+use tessera_tasks::api::{
+    self, GenerateImage, ImageRequest, Painted, Prompts, Sizes, seed, seed_text,
+};
 use tessera_tasks::audio::multipart_parts;
 use tessera_tasks::png::{self, Format};
 use tessera_tasks::vision::decode_uri;
@@ -221,6 +225,8 @@ struct JsonGeneration {
     partial_images: Option<Value>,
     #[serde(flatten)]
     knobs: Knobs,
+    #[serde(flatten)]
+    ideogram: Extras,
     model: Option<String>,
     #[serde(flatten)]
     extra: Map<String, Value>,
@@ -254,7 +260,7 @@ fn parse_generation(body: &[u8], sizes: Sizes) -> Result<Edit, Response> {
         size: sized((r.size.as_deref(), r.aspect_ratio.as_deref()), sizes, false)?,
         ..ImageRequest::default()
     };
-    Ok((r.knobs.apply(req)?, r.model, r.extra))
+    Ok((r.knobs.apply(req, r.ideogram, None)?, r.model, r.extra))
 }
 
 /// `n`, checked, and only base64 answers.
@@ -269,56 +275,50 @@ fn count(n: Option<usize>, format: Option<&str>) -> Result<usize, Response> {
     Ok(n)
 }
 
-/// Ideogram sampler and pipeline fields, past OpenAI's.
+/// Sampler fields past OpenAI's that any painter may read.
 #[derive(Deserialize)]
 struct Knobs {
-    #[serde(default)]
-    loras: Vec<Choice>,
-    #[serde(default)]
-    lora_mode: Policy,
-    times: Option<Vec<f32>>,
-    exact_grid: Option<bool>,
-    mask_mode: Option<tessera_tasks::api::MaskMode>,
-    magic_prompt: Option<bool>,
-    snapback: Option<bool>,
     steps: Option<usize>,
-    mu: Option<f64>,
-    std: Option<f64>,
-    alpha: Option<f64>,
     #[serde(alias = "guidance_scale")]
     guidance: Option<f32>,
     negative_prompt: Option<String>,
-    verify_caption: Option<bool>,
 }
 
 impl Knobs {
-    /// `req` with these fields. They must be finite.
-    fn apply(self, req: ImageRequest) -> Result<ImageRequest, Response> {
-        let floats = [("mu", self.mu), ("std", self.std), ("alpha", self.alpha)];
+    /// `req` with these fields and `x`, with `change` for Snapback.
+    fn apply(
+        self,
+        req: ImageRequest,
+        x: Extras,
+        change: Option<&[u8]>,
+    ) -> Result<ImageRequest, Response> {
+        let floats = [("mu", x.mu), ("std", x.std), ("alpha", x.alpha)];
         let mut infinite = floats
             .iter()
             .filter(|(_, v)| v.is_some_and(|v| !v.is_finite()));
         if let Some((name, _)) = infinite.next() {
             return Err(bad(format!("`{name}` must be a finite number"), name));
         }
+        let extras = x.into_extras(change).map_err(|e| failure(&e))?;
         Ok(ImageRequest {
-            times: self.times,
-            loras: self.loras,
-            lora_mode: self.lora_mode,
-            exact_grid: self.exact_grid.unwrap_or(false),
-            mask_mode: self.mask_mode.unwrap_or_default(),
-            magic_prompt: self.magic_prompt,
-            snapback: self.snapback,
             steps: self.steps,
-            mu: self.mu,
-            std: self.std,
-            alpha: self.alpha,
             guidance: self.guidance,
             negative_prompt: self.negative_prompt,
-            verify_caption: self.verify_caption,
+            extras,
             ..req
         })
     }
+}
+
+/// The Ideogram worker behind `paint`, if it is one.
+fn ideogram(paint: &dyn GenerateImage) -> Option<&Ideogram46Worker> {
+    paint.any()?.downcast_ref()
+}
+
+/// The Magic Prompt rewrites of `req`'s prompts, without pictures.
+pub fn expand(paint: &dyn GenerateImage, req: &ImageRequest) -> Result<Vec<Revision>, Error> {
+    let refused = || api::Refused("this model cannot expand prompts".into(), "expand_only");
+    ideogram(paint).ok_or_else(refused)?.expand(req)
 }
 
 fn respond(
@@ -326,7 +326,7 @@ fn respond(
     (mut req, model, mut extra): Edit,
     served: &Served,
 ) -> Response {
-    let expand = match extra.shift_remove("expand_only") {
+    let only = match extra.shift_remove("expand_only") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(v)) => v,
         _ => return bad("expected a boolean", "expand_only"),
@@ -336,17 +336,18 @@ fn respond(
     if let Err(resp) = checked.and_then(|()| openai_limits(&req)) {
         return resp;
     }
-    match (expand, req.stream) {
+    match (only, req.stream) {
         (false, true) => return crate::stream::stream(paint, &req, served.created),
         (false, false) => return answer(paint, &req, served),
         (true, true) => return bad("expand_only answers in one JSON body", "stream"),
         (true, false) => {}
     }
-    if req.magic_prompt == Some(false) || req.n != 1 {
+    let off = req.extras.get("magic_prompt") == Some(&Value::Bool(false));
+    if off || req.n != 1 {
         return bad("expand_only requires Magic Prompt and n=1", "expand_only");
     }
-    req.magic_prompt = Some(true);
-    match paint.expand(&req) {
+    req.extras.insert("magic_prompt".into(), Value::Bool(true));
+    match expand(paint, &req) {
         Ok(data) => Response::json(200, &json!({"created":served.created,"data":data})),
         Err(e) => failure(&e),
     }
@@ -426,20 +427,13 @@ pub fn edits(paint: &dyn GenerateImage, req: &Request, served: &Served) -> Respo
     }
 }
 
-/// One images response entry, with any Magic Prompt rewrite.
+/// One images response entry, with what its painter reports.
 pub fn picture(painted: &Painted, format: Format) -> Result<Value, Error> {
-    let mut item = json!({"b64_json": base64(&png::encode_as(&painted.image, format)?)});
-    if let Some(info) = &painted.render {
-        item["seed"] = json!(info.seed);
-        item["render"] = json!(info);
-    }
-    if let Some(caption) = &painted.caption {
-        item["revised_prompt"] = json!(caption);
-    }
-    if let Some(brief) = &painted.brief {
-        item["brief"] = json!(brief);
-    }
-    Ok(item)
+    let mut item = Map::new();
+    let file = base64(&png::encode_as(&painted.image, format)?);
+    item.insert("b64_json".into(), file.into());
+    item.extend(painted.info.clone());
+    Ok(Value::Object(item))
 }
 
 fn parse_multipart_edit(content_type: &str, body: &[u8], sizes: Sizes) -> Result<Edit, Response> {
@@ -456,20 +450,8 @@ fn parse_multipart_edit(content_type: &str, body: &[u8], sizes: Sizes) -> Result
     let mut references = Vec::new();
     let mut mask = None;
     let mut change_reference = None;
-    let mut magic_prompt = None;
-    let mut snapback = None;
-    let mut steps = None;
-    let mut mu = None;
-    let mut std = None;
-    let mut alpha = None;
-    let mut guidance = None;
-    let mut negative_prompt = None;
-    let mut verify_caption = None;
-    let mut times = None;
-    let mut loras = None;
-    let mut lora_mode = None;
-    let mut exact_grid = false;
-    let mut mask_mode = Default::default();
+    let (mut steps, mut guidance, mut negative_prompt) = (None, None, None);
+    let mut x = Extras::default();
     let mut seen = std::collections::HashSet::new();
 
     for part in parts {
@@ -502,28 +484,25 @@ fn parse_multipart_edit(content_type: &str, body: &[u8], sizes: Sizes) -> Result
             "mask" => mask = Some(file()?),
             "change_reference" => change_reference = Some(file()?),
             "loras" => {
-                loras = Some(
-                    serde_json::from_str::<Vec<Choice>>(text()?)
-                        .map_err(|e| bad(e.to_string(), "loras"))?,
-                );
+                x.loras = serde_json::from_str::<Vec<Choice>>(text()?)
+                    .map_err(|e| bad(e.to_string(), "loras"))?;
             }
             "lora_mode" => {
-                lora_mode = Some(
-                    serde_json::from_value::<Policy>(Value::from(text()?))
-                        .map_err(|e| bad(e.to_string(), "lora_mode"))?,
-                );
+                x.lora_mode = serde_json::from_value::<Policy>(Value::from(text()?))
+                    .map_err(|e| bad(e.to_string(), "lora_mode"))?;
             }
             "times" => {
-                times = Some(
+                x.times = Some(
                     serde_json::from_str(text()?)
                         .map_err(|_| bad("expected a list of times", "times"))?,
                 )
             }
             "mask_mode" => {
-                mask_mode = serde_json::from_value(Value::from(text()?))
-                    .map_err(|_| bad("expected auto, luma or strict", "mask_mode"))?
+                let mode = serde_json::from_value::<MaskMode>(Value::from(text()?));
+                x.mask_mode =
+                    Some(mode.map_err(|_| bad("expected auto, luma or strict", "mask_mode"))?)
             }
-            "exact_grid" => exact_grid = parse_bool_field(text()?, "exact_grid")?,
+            "exact_grid" => x.exact_grid = Some(parse_bool_field(text()?, "exact_grid")?),
             "expand_only" => {
                 extra.insert(
                     part.name.into(),
@@ -552,9 +531,11 @@ fn parse_multipart_edit(content_type: &str, body: &[u8], sizes: Sizes) -> Result
                     return Err(bad("`b64_json` is the supported format", "response_format"));
                 }
             }
-            "magic_prompt" => magic_prompt = Some(parse_bool_field(text()?, "magic_prompt")?),
-            "snapback" => snapback = Some(parse_bool_field(text()?, "snapback")?),
-            "verify_caption" => verify_caption = Some(parse_bool_field(text()?, "verify_caption")?),
+            "magic_prompt" => x.magic_prompt = Some(parse_bool_field(text()?, "magic_prompt")?),
+            "snapback" => x.snapback = Some(parse_bool_field(text()?, "snapback")?),
+            "verify_caption" => {
+                x.verify_caption = Some(parse_bool_field(text()?, "verify_caption")?)
+            }
             "steps" => {
                 steps = Some(
                     text()?
@@ -562,9 +543,9 @@ fn parse_multipart_edit(content_type: &str, body: &[u8], sizes: Sizes) -> Result
                         .map_err(|_| bad("invalid `steps`", "steps"))?,
                 )
             }
-            "mu" => mu = Some(finite(text()?, "mu")?),
-            "std" => std = Some(finite(text()?, "std")?),
-            "alpha" => alpha = Some(finite(text()?, "alpha")?),
+            "mu" => x.mu = Some(finite(text()?, "mu")?),
+            "std" => x.std = Some(finite(text()?, "std")?),
+            "alpha" => x.alpha = Some(finite(text()?, "alpha")?),
             "negative_prompt" => negative_prompt = Some(raw()?.to_owned()),
             "guidance" | "guidance_scale" => guidance = Some(finite(text()?, part.name)? as f32),
             "model" => model = Some(text()?.to_string()),
@@ -596,23 +577,12 @@ fn parse_multipart_edit(content_type: &str, body: &[u8], sizes: Sizes) -> Result
         size,
         references,
         mask,
-        change_reference,
-        magic_prompt,
-        snapback,
         steps,
-        mu,
-        std,
-        alpha,
         guidance,
         negative_prompt,
-        verify_caption,
         batch: Vec::new(),
-        times,
-        loras: loras.unwrap_or_default(),
-        lora_mode: lora_mode.unwrap_or_default(),
-        mask_mode,
         opaque: false,
-        exact_grid,
+        extras: (x.into_extras(change_reference.as_deref())).map_err(|e| failure(&e))?,
     };
     Ok((req, model, extra))
 }
@@ -723,6 +693,8 @@ struct JsonEdit {
     partial_images: Option<Value>,
     #[serde(flatten)]
     knobs: Knobs,
+    #[serde(flatten)]
+    ideogram: Extras,
     model: Option<String>,
     #[serde(flatten)]
     extra: Map<String, Value>,
@@ -748,12 +720,13 @@ pub(crate) fn parse_json_edit(body: &[u8], sizes: Sizes) -> Result<Edit, Respons
         references,
         batch: batch.collect(),
         mask: r.mask.as_ref().map(|m| m.bytes("mask")).transpose()?,
-        change_reference: (r.change_reference.as_ref())
-            .map(|m| m.bytes("change_reference"))
-            .transpose()?,
         ..ImageRequest::default()
     };
-    Ok((r.knobs.apply(req)?, r.model, r.extra))
+    let change = (r.change_reference.as_ref())
+        .map(|m| m.bytes("change_reference"))
+        .transpose()?;
+    let req = r.knobs.apply(req, r.ideogram, change.as_deref())?;
+    Ok((req, r.model, r.extra))
 }
 
 /// Catalog discovery and model-cache management.
@@ -765,7 +738,11 @@ pub fn adapters(paint: &dyn GenerateImage, body: Option<&[u8]>) -> Response {
             Err(e) => return fail(400, e.to_string(), None),
         },
     };
-    match paint.adapters(cmd) {
+    let Some(worker) = ideogram(paint) else {
+        let why = "this model does not support adapter selection";
+        return failure(&api::Refused(why.into(), "loras").into());
+    };
+    match worker.command(cmd) {
         Ok(value) => Response::json(200, &value),
         Err(e) => failure(&e),
     }

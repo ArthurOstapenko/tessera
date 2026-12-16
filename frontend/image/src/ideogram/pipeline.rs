@@ -6,6 +6,7 @@ use crate::ideogram::magic::mode::{has_adapter, open_engine, plan_local, ready_a
 use crate::ideogram::magic::{Ask, Fault, MagicEngine, Rewrite, lowest_terms_aspect};
 use crate::ideogram::overlap::pipelined;
 use crate::ideogram::queue::{Queue, Ticket, Work};
+use crate::ideogram::request::Request;
 use crate::ideogram::request::{MOST_GUIDANCE, Plan, Rules, caption_ids, check, drawable};
 use crate::ideogram::safety::HiveKeys;
 use crate::ideogram::schedule::{
@@ -18,6 +19,7 @@ use crate::ideogram::step::{
 };
 use crate::ideogram::vae::{Half, Key, Lru, Vae};
 use crate::ideogram::verifier::CaptionVerifier;
+use crate::ideogram::{RenderInfo, Revision};
 use std::mem::take;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -34,8 +36,8 @@ use tessera_engine::{Compute, Input, Knobs, Model, Recipe, Settings, Site, Tenso
 use tessera_http::{Drain, Peer};
 use tessera_overlay::OverlaySpec;
 use tessera_tasks::api::{
-    self, GenerateImage, Image, ImageRequest, Painted, RenderInfo, ReservedImages, Revision, Shown,
-    Sizes, Started, Tokens,
+    self, GenerateImage, Image, ImageRequest, Painted, ReservedImages, Shown, Sizes, Started,
+    Tokens,
 };
 use tessera_tasks::flow::{Hook, Scripted, Step};
 use tessera_tasks::klein::noise;
@@ -785,11 +787,8 @@ pub fn spawn(
 }
 
 impl GenerateImage for Ideogram46Worker {
-    fn adapters(
-        &self,
-        cmd: tessera_overlay::adapters::Command,
-    ) -> Result<serde_json::Value, Error> {
-        self.command(cmd)
+    fn any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 
     fn available(&self) -> bool {
@@ -849,9 +848,12 @@ impl GenerateImage for Ideogram46Worker {
         let worker = self.worker.clone();
         Ok(Box::new(Streamed { worker, queued }))
     }
+}
 
-    fn expand(&self, req: &ImageRequest) -> Result<Vec<Revision>, Error> {
-        if req.magic_prompt == Some(false) || req.n > 1 {
+impl Ideogram46Worker {
+    /// Rewrites prompts without sampling pictures.
+    pub fn expand(&self, req: &ImageRequest) -> Result<Vec<Revision>, Error> {
+        if Request::read(req)?.knobs.magic_prompt == Some(false) || req.n > 1 {
             let why = "expand_only requires Magic Prompt and n=1";
             return Err(api::Refused(why.into(), "expand_only").into());
         }

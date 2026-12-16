@@ -1,5 +1,6 @@
 //! Request images, decoded and screened before the queue.
 
+use super::{MaskMode, MaskUse};
 use crate::ideogram::magic::{MagicImages, mode::MagicMode};
 use crate::ideogram::request::{Plan, in_prompt, named, prompts};
 use crate::ideogram::safety::{HiveKeys, screen_image, screen_text};
@@ -8,7 +9,7 @@ use crate::snapback::{GrayMask, SnapbackParams, diff_snapback, small_snapback};
 use std::sync::{Arc, Mutex, PoisonError};
 use tessera_engine::codec::{RgbImage, decode_image, resize_bicubic, resize_lanczos};
 use tessera_tasks::Error;
-use tessera_tasks::api::{Image, ImageRequest, MaskMode, MaskUse, Refused};
+use tessera_tasks::api::{Image, ImageRequest, Refused};
 use tessera_tasks::png::Format;
 
 type Resize = fn(&[u8], usize, usize, usize, usize) -> Vec<u8>;
@@ -211,14 +212,14 @@ impl Finish {
     /// Decodes the request's mask and change reference.
     pub(crate) fn new(req: &ImageRequest, plan: &Plan, hive: &HiveKeys) -> Result<Self, Error> {
         let restore = plan.restores.contains(&true);
-        let strict = req.mask_mode == MaskMode::Strict;
-        let _decode = (req.mask.is_some() || req.change_reference.is_some())
+        let strict = plan.mask_mode == MaskMode::Strict;
+        let _decode = (req.mask.is_some() || plan.change_reference.is_some())
             .then(|| DECODING.lock().unwrap_or_else(PoisonError::into_inner));
         let mask = req
             .mask
             .as_deref()
             .filter(|_| restore)
-            .map(|b| decode_gray_mask(b, req.mask_mode))
+            .map(|b| decode_gray_mask(b, plan.mask_mode))
             .transpose()?;
         if mask
             .as_ref()
@@ -228,7 +229,7 @@ impl Finish {
             return Err(Refused(why.into(), "mask").into());
         }
         let mut change_probe = None;
-        let change_ref = match req.change_reference.as_deref().filter(|_| restore) {
+        let change_ref = match plan.change_reference.as_deref().filter(|_| restore) {
             None => None,
             Some(bytes) => {
                 let im = decode_image(bytes)

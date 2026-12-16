@@ -1,6 +1,6 @@
+use super::MaskMode;
 use super::step::{decode_gray_mask, text_rows};
 use image::{ImageFormat, Rgba, RgbaImage};
-use tessera_tasks::api::MaskMode;
 
 /// Encodes `w` by `h` RGBA as PNG, repeating four columns.
 fn png(w: u32, h: u32, pixels: [[u8; 4]; 4]) -> Vec<u8> {
@@ -53,10 +53,14 @@ fn strict_alpha() {
     use super::request::check;
     use tessera_tasks::api::ImageRequest;
     let rgba = |alpha: [u8; 4]| png(256, 256, alpha.map(|a| [255, 255, 255, a]));
+    let strict = super::Extras {
+        mask_mode: Some(MaskMode::Strict),
+        ..Default::default()
+    };
     let req = ImageRequest {
         references: vec![rgba([0, 24, 0, 131])],
         mask: Some(rgba([255, 0, 128, 255])),
-        mask_mode: MaskMode::Strict,
+        extras: super::request_test::knobs(strict),
         ..Default::default()
     };
     let rules = super::request_test::rules();
@@ -70,7 +74,7 @@ fn strict_alpha() {
     assert!(Job::prepare(&opaque, p, &rules.opts.hive, &rules.opts.magic_mode).is_err());
     // A clear mask must mark a pixel.
     let mut bad = req.clone();
-    (bad.mask, bad.mask_mode) = (Some(rgba([255, 9, 128, 255])), MaskMode::Auto);
+    (bad.mask, bad.extras) = (Some(rgba([255, 9, 128, 255])), Default::default());
     assert!(Finish::new(&bad, &check(&bad, &rules).unwrap(), &rules.opts.hive).is_err());
     let mut edited = tessera_engine::codec::synthetic_rgb(256, 256, 3);
     edited.pixels.fill(0);
