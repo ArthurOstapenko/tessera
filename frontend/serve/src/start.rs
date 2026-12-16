@@ -647,7 +647,8 @@ where
 
     let (host, port) = (probe.host.clone(), probe.port);
     let port_file = probe.port_file.take();
-    // Image servers alone take large edit uploads.
+    let ready_models: Arc<OnceLock<Models>> = Arc::new(OnceLock::new());
+    // Painters that take edits, once loaded, take large uploads.
     let mut upload = None;
     for o in std::iter::once(&probe).chain(&probe.also) {
         if o.task == "image" {
@@ -655,16 +656,14 @@ where
             upload = upload.max(Some(bytes));
         }
     }
+    let ready = ready_models.clone();
     let key = probe.api_key.take();
     let limits = tessera_http::Limits {
         gate: Arc::new(tessera_http::Capped::new(probe.max_connections)),
         exempt: &tessera_routes::HEALTH,
         refuse: Arc::new(move |request: &_| check_auth(key.as_deref()?, request)),
-        uploads: match upload {
-            Some(_) => tessera_image::http::UPLOADS,
-            None => &[],
-        },
-        max_upload: upload.unwrap_or_default(),
+        uploads: tessera_image::http::UPLOADS,
+        max_upload: Arc::new(move || upload.filter(|_| ready.get().is_some_and(edits))),
         cors: probe.cors_origin.clone(),
         openai: &[tessera_routes::IMAGES],
         ..Default::default()
@@ -675,7 +674,6 @@ where
 
     tessera_http::Drain::catch_stop();
     let open = Arc::new(Open::default());
-    let ready_models: Arc<OnceLock<Models>> = Arc::new(OnceLock::new());
     let prep_fault: Arc<OnceLock<String>> = Arc::new(OnceLock::new());
 
     let listener = TcpListener::bind((host.as_str(), port)).map_err(|e| e.to_string())?;
@@ -845,6 +843,15 @@ fn form_name(value: &str, ok: impl Fn(Form) -> bool) -> Option<String> {
     }
     let form = tessera_engine::form::named(value).filter(|&f| ok(f))?;
     Some(form.name().into())
+}
+
+/// Whether a loaded painter takes edit uploads.
+fn edits(models: &Models) -> bool {
+    let takes = |m: &tessera_routes::Model| m.image.as_ref().is_some_and(|p| p.supports_edits());
+    models
+        .named
+        .iter()
+        .any(|(_, slot)| slot.get().is_some_and(takes))
 }
 
 /// Checks `Authorization: Bearer` or `x-api-key` on non-health routes.

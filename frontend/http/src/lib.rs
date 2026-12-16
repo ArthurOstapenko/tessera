@@ -352,7 +352,8 @@ pub struct Limits {
     pub max_body: usize,
     /// Paths whose bodies may reach `max_upload` bytes instead.
     pub uploads: &'static [&'static str],
-    pub max_upload: usize,
+    /// The cap of `uploads`, read at each head. `None`: `max_body`.
+    pub max_upload: Arc<dyn Fn() -> Option<usize> + Send + Sync>,
     pub max_head: usize,
     /// Time to read one request head, or to wait idle.
     pub head_timeout: Duration,
@@ -384,7 +385,7 @@ impl Default for Limits {
             refuse: Arc::new(|_: &Request| None),
             max_body: 32 << 20,
             uploads: &[],
-            max_upload: 32 << 20,
+            max_upload: Arc::new(|| None),
             max_head: 64 << 10,
             head_timeout: Duration::from_secs(60),
             // Health probes send their head at once.
@@ -406,7 +407,7 @@ impl Limits {
     /// The most body bytes a request to `path` may send.
     fn body_cap(&self, path: &str) -> usize {
         match self.uploads.contains(&path) {
-            true => self.max_upload,
+            true => (self.max_upload)().unwrap_or(self.max_body),
             false => self.max_body,
         }
     }

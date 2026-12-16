@@ -49,7 +49,7 @@ fn server(cors: Option<&str>) -> TcpStream {
         refuse: Arc::new(refuse),
         max_body: 64,
         uploads: &["/echo"],
-        max_upload: 128,
+        max_upload: Arc::new(|| Some(128)),
         head_timeout: TCP_TIMEOUT,
         body_timeout: TCP_TIMEOUT,
         body_grace: Duration::from_millis(200),
@@ -132,7 +132,9 @@ fn refused_requests() {
     }
     // Upload paths take `max_upload`, also below `max_body`.
     let mut small = Limits::default();
-    (small.max_body, small.uploads, small.max_upload) = (64, &["/echo"], 16);
+    (small.max_body, small.uploads) = (64, &["/echo"]);
+    assert_eq!(small.body_cap("/echo"), 64);
+    small.max_upload = Arc::new(|| Some(16));
     let caps = (small.body_cap("/echo"), small.body_cap("/other"));
     assert_eq!(caps, (16, 64));
     let fits = format!(
