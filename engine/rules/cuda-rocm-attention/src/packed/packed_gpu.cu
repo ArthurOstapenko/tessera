@@ -300,8 +300,9 @@ TESSERA_FN void fa2_stage_kv(u16 (&dk)[BK][HPAD], u16 (&dv)[BK][HPAD], const Fa2
         if (idx < TOTAL) {
             u32 kr = idx / CHUNKS, kc = (idx - kr * CHUNKS) * 8u, sc = fa2_swiz<HPAD>(kr, kc);
             if (all || full) {
-                attn_cp16(&dk[kr][sc], kb + u64(kr) * k_stride + kc, 16u);
-                attn_cp16(&dv[kr][sc], vb + u64(kr) * (all ? v_stride : k_stride) + kc, 16u);
+                u64 off = u64(kr) * k_stride + kc;
+                attn_cp16(&dk[kr][sc], kb + off, 16u);
+                attn_cp16(&dv[kr][sc], vb + (all ? u64(kr) * v_stride + kc : off), 16u);
             } else {
                 u32 bytes = (kr < kt && kc < hd) ? 16u : 0u;
                 attn_cp16(&dk[kr][sc], bytes ? (kb + u64(kr) * k_stride + kc) : k, bytes);
@@ -314,22 +315,14 @@ TESSERA_FN void fa2_stage_kv(u16 (&dk)[BK][HPAD], u16 (&dv)[BK][HPAD], const Fa2
 #endif
 }
 
-// K, V and spilled Q tiles of one block.
-template <u32 NBUF, u32 BK, u32 HPAD, u32 QW, u32 QK, u32 QL, u32 QE>
-struct alignas(16) Fa2Smem {
-    u16 k[NBUF][BK][HPAD];
-    u16 v[NBUF][BK][HPAD];
-    u32 q[QW][QK][QL][QE];
-};
-
-// The block's tile storage, static or dynamic.
-template <class S, bool DYN>
-TESSERA_FN S& fa2_smem() {
+// One tile array: dynamic smem at byte OFF, else static.
+template <class T, bool DYN, u32 OFF>
+TESSERA_FN T& fa2_tile() {
     if constexpr (DYN) {
         extern __shared__ __align__(16) uint4 fa2_dyn[];
-        return *reinterpret_cast<S*>(fa2_dyn);
+        return *reinterpret_cast<T*>(reinterpret_cast<u8*>(fa2_dyn) + OFF);
     } else {
-        __shared__ S st;
+        __shared__ __align__(16) T st;
         return st;
     }
 }
@@ -354,12 +347,12 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
     // The 8-warp tile keeps its tiles in dynamic smem.
     constexpr bool DYN = (HPAD >= 256u && WARPS >= 8u);
     constexpr bool QS = Q_SK > 0u;
-    using Smem = Fa2Smem<DBUF ? 2u : 1u, BK, HPAD, QS ? WARPS : 1u, QS ? Q_SK : 1u, QS ? 32u : 1u,
-                         QS ? 4u : 1u>;
-    Smem& sm = fa2_smem<Smem, DYN>();
-    auto& s_k = sm.k;
-    auto& s_v = sm.v;
-    auto& s_q = sm.q;
+    using Kv = u16[DBUF ? 2u : 1u][BK][HPAD];
+    using Qs = u32[QS ? WARPS : 1u][QS ? Q_SK : 1u][QS ? 32u : 1u][QS ? 4u : 1u];
+    // Separate arrays: one struct makes the d80 tile spill.
+    Kv& s_k = fa2_tile<Kv, DYN, 0u>();
+    Kv& s_v = fa2_tile<Kv, DYN, sizeof(Kv)>();
+    Qs& s_q = fa2_tile<Qs, DYN, 2u * sizeof(Kv)>();
     __shared__ u32 s_from[BQ], s_to[BQ], s_wmin[WARPS], s_wmax[WARPS], s_wtr[WARPS][4], s_meta[4];
 
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
@@ -418,7 +411,13 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
     }
 
     u32 buf = 0u;
+#ifdef FA2_FULL_TILES
     auto step = [&](u32 k0, bool all) {
+#else
+    // One loop: small tiles do not spill at 128 registers.
+    for (u32 k0 = kv_start; k0 < kv_end; k0 += BK) {
+        constexpr bool all = false;
+#endif
         u32 next_k0 = k0 + BK, hkv = s_meta[2], bi = DBUF ? buf : 0u;
         fa2_cp_wait0();
         prim::block_sync();
@@ -561,10 +560,10 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
             l_sum0 += rsum0; l_sum1 += rsum1; m_max0 = m_new0; m_max1 = m_new1;
         }
         if constexpr (DBUF) buf ^= 1u;
+#ifdef FA2_FULL_TILES
     };
 
     u32 k0 = kv_start;
-#ifdef FA2_FULL_TILES
     if constexpr (DYN && DBUF) {
         // Keep the original K origin, including unaligned starts.
         if (uniform && hd == HPAD && kv_start < kv_end) {
@@ -572,8 +571,10 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
             for (; kv_end - k0 >= 2u * BK; k0 += BK) step(k0, true);
         }
     }
-#endif
     for (; k0 < kv_end; k0 += BK) step(k0, false);
+#else
+    }
+#endif
 
     u32 r = lane >> 2u, c = (lane & 3u) << 1u;
     u32 q_row0 = s_meta[1] + warp * 16u + r, q_row1 = q_row0 + 8u, hq = s_meta[0];
