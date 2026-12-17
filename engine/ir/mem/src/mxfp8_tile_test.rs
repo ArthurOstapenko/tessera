@@ -1,5 +1,5 @@
 use crate::form::{Form, named};
-use crate::mxfp8_rs::{Mxfp8Rs, Mxfp8TileRs, assemble, assemble_tiled, dims as rs_dims};
+use crate::mxfp8_tile::rows::{Mxfp8Rs, Mxfp8TileRs, assemble, assemble_tiled, dims as rs_dims};
 use crate::mxfp8_tile::{HEAD, Mxfp8Tile, ROW_STEP, dims, place};
 use tessera_graph::E4M3;
 

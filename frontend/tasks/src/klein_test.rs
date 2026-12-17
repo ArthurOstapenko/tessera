@@ -1,6 +1,6 @@
 use crate::api::Image;
 use crate::flow::Lower;
-use crate::klein::{Klein, noise, normals, shifted, sigmas, splitmix64, xorshift_skip};
+use crate::klein::{Klein, Pipeline, noise, normals, shifted, sigmas, splitmix64, xorshift_skip};
 use crate::png::encode;
 use tessera_bundle::Overrides;
 use tessera_engine::Settings;
@@ -93,4 +93,14 @@ fn zero_image_size() {
     .unwrap()
     .to_string();
     assert!(err.contains("--image-size"), "{err}");
+}
+
+#[test]
+fn pipeline_zero_rows() {
+    for key in ["text_rows", "steps"] {
+        let mut config = Overrides::default();
+        config.set("transformer/config.json", "_class_name", "Flux2".into());
+        config.set("pipeline", key, 0.into());
+        assert!(Pipeline::read("".as_ref(), &config).is_err(), "{key}");
+    }
 }

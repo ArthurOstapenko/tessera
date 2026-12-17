@@ -16,7 +16,7 @@ fn refused_cpu_features() {
 fn stops_calls() {
     let (server, client) = (tcp_bind().unwrap(), tcp_bind().unwrap());
     let mut them = Some(tcp_connect(client.local_addr().unwrap()).unwrap());
-    let peer = Peer::new(client.accept().unwrap().0);
+    let peer = Peer::new(Some(client.accept().unwrap().0), false);
     let url = format!("http://{}/slow", server.local_addr().unwrap());
     let (tx, closed) = mpsc::channel();
     std::thread::spawn(move || {
@@ -33,7 +33,7 @@ fn stops_calls() {
     for peer in [Some(peer), None] {
         let (url, (done, ended)) = (url.clone(), mpsc::channel());
         std::thread::spawn(move || {
-            let left = || peer.as_ref().is_some_and(Peer::left) || Drain::stopped();
+            let left = || peer.as_ref().is_some_and(Peer::disconnected) || Drain::stopped();
             let stop = || (!left()).then_some(()).ok_or(io::Error::other("stop"));
             let got = stoppable(("POST", &url, Leave::Cut), |r| r.call().is_ok(), stop);
             done.send(got.is_err()).unwrap();

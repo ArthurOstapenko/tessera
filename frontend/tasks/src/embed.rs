@@ -1,4 +1,4 @@
-//! Texts and multimodal inputs to unit-length vectors.
+//! Texts and multimodal inputs to vectors.
 
 use crate::Error;
 use crate::api::{
@@ -8,15 +8,37 @@ use crate::vision::decode_image;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::Instant;
 use tessera_bundle::Overrides;
 use tessera_bundle::family::encoder::{self, Shape};
+use tessera_engine::metrics::{PROMPT, QueuedGuard, RUNNING};
 use tessera_engine::note;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::qwen35_codec::{self as qwen35, EncodedImage, ImageSpan};
-use tessera_engine::{DType, Model, Recipe, Settings, Tensor};
+use tessera_engine::{Compute, DType, Lower, Model, Pins, Recipe, Settings, Tensor};
 use tessera_tokenize::hf::Hf;
 
 const DEFAULT_SYSTEM: &str = "Represent the user's input.";
+
+tessera_engine::metric_registry!(EMBED = "embed");
+tessera_engine::metric!(BATCHES in EMBED = Counter "tessera:embed_batches_total", "Coalesced embedding batches executed.");
+tessera_engine::metric!(
+    REQUEST_SECONDS = "tessera:embed_request_seconds",
+    "Embedding request duration in seconds.",
+    1_000_000,
+    [
+        1_000, 5_000, 10_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 5_000_000
+    ]
+);
+
+/// Keeps `n` batched jobs counted in `RUNNING` until dropped.
+struct BatchRunning(u64);
+
+impl Drop for BatchRunning {
+    fn drop(&mut self) {
+        RUNNING.sub(self.0);
+    }
+}
 
 /// Formats multimodal messages with the Qwen3-VL-Embedding chat template.
 pub(crate) fn format_chat(
@@ -216,11 +238,19 @@ fn groups(ids: &[Vec<u32>], padded: bool, shape: Shape) -> Vec<Vec<usize>> {
     out
 }
 
-/// Each row scaled to unit length.
-fn unit(mut v: Vec<f32>) -> Vec<f32> {
-    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
-    v.iter_mut().for_each(|x| *x /= norm);
-    v
+/// Builds an embedder lowering recipe, defaulting GPU compute to BF16.
+pub(crate) fn embed_recipe(lower: &Lower, pins: Pins, gpu: bool) -> Recipe {
+    let mut recipe = lower.stage(pins);
+    let exact = recipe
+        .scoped
+        .iter()
+        .rev()
+        .find(|s| s.at == "*" && s.compute.is_some())
+        .is_some_and(|s| s.compute == Some(Compute::Exact));
+    if gpu && !exact && recipe.compute == Compute::Exact {
+        recipe.compute = Compute::Bf16;
+    }
+    recipe
 }
 
 impl Embedder {
@@ -231,16 +261,26 @@ impl Embedder {
         config: &Overrides,
         progress: &Progress,
     ) -> Result<Self, Error> {
+        Self::open_lower(dir, settings, config, &Lower::default(), progress)
+    }
+
+    /// Loads the model in `dir` under `lower` choices.
+    pub fn open_lower(
+        dir: &Path,
+        settings: &Settings,
+        config: &Overrides,
+        lower: &Lower,
+        progress: &Progress,
+    ) -> Result<Self, Error> {
+        let gpu = settings.gpu().is_some();
         // GPUs lack a fast kernel for listed keys.
-        let padded = settings.gpu().is_none();
+        let padded = !gpu;
         let reading = progress.step("read model", Unit::Items, None);
         let (shape, e) = encoder::open(dir, padded, config)?;
         reading.finish();
-        let recipe = Recipe {
-            pins: e.pins,
-            ..Recipe::default()
-        };
-        let model = Model::open_loaded(e.graph, &recipe, settings, &e.weights, progress)?;
+        let recipe = embed_recipe(lower, e.pins, gpu);
+        let mut model = Model::open_loaded(e.graph, &recipe, settings, &e.weights, progress)?;
+        lower.check("embed", &mut model, progress)?;
         let mut prep = Prep {
             tokenizer: e.tokenizer,
             shape,
@@ -254,11 +294,10 @@ impl Embedder {
         };
         let mut vision = None;
         if let Some(v) = e.vision {
-            let v_recipe = Recipe {
-                pins: v.pins,
-                ..Recipe::default()
-            };
-            let v_model = Model::open_loaded(v.graph, &v_recipe, settings, &v.weights, progress)?;
+            let v_recipe = embed_recipe(lower, v.pins, gpu);
+            let mut v_model =
+                Model::open_loaded(v.graph, &v_recipe, settings, &v.weights, progress)?;
+            lower.check("vision", &mut v_model, progress)?;
             prep = Prep {
                 has_vision: true,
                 pos_grid: v.pos_grid,
@@ -445,10 +484,8 @@ impl Embedder {
 
     /// One launch of `group`, padded to its longest text.
     fn launch(&mut self, ids: &[Vec<u32>], group: &[usize]) -> Result<Vec<Vec<f32>>, Error> {
-        let (n, len) = (
-            group.len(),
-            group.iter().map(|&i| ids[i].len()).max().unwrap_or(1),
-        );
+        let lens: Vec<usize> = group.iter().map(|&i| ids[i].len()).collect();
+        let (n, len) = (lens.len(), lens.iter().copied().max().unwrap_or(1));
         let mut tokens = vec![0; n * len];
         for (row, &i) in tokens.chunks_mut(len).zip(group) {
             row[..ids[i].len()].copy_from_slice(&ids[i]);
@@ -462,8 +499,8 @@ impl Embedder {
         if self.padded {
             // Each row lists its own text's keys. `len` lists none.
             let mut lists = Vec::with_capacity(n * len * len);
-            for &i in group {
-                let own = ids[i].len() as u32;
+            for &own in &lens {
+                let own = own as u32;
                 let list = (0..len as u32).map(|j| if j < own { j } else { len as u32 });
                 let list: Vec<u32> = list.collect();
                 (0..len).for_each(|_| lists.extend_from_slice(&list));
@@ -471,24 +508,26 @@ impl Embedder {
             inputs.push(Tensor::u32(vec![n, len, len], lists));
         }
         let got = self.model.run(&inputs)?;
-        let floats = got[0].floats()?;
-        let per = floats.len() / n;
-        let mut out = Vec::with_capacity(n);
-        for (&i, block) in group.iter().zip(floats.chunks(per)) {
-            if !self.padded {
-                out.push(unit(block.to_vec()));
-                continue;
-            }
-            // The text's own rows. The unit scale divides.
-            let width = per / len;
-            let mut sum = vec![0.0f32; width];
-            for row in block.chunks(width).take(ids[i].len()) {
-                sum.iter_mut().zip(row).for_each(|(s, v)| *s += v);
-            }
-            out.push(unit(sum));
-        }
-        Ok(out)
+        Ok(pool(got[0].floats()?, &lens, len, self.padded))
     }
+}
+
+/// Each text's vector from a launch's output.
+pub(crate) fn pool(floats: &[f32], lens: &[usize], len: usize, padded: bool) -> Vec<Vec<f32>> {
+    let per = floats.len() / lens.len();
+    if !padded {
+        return floats.chunks(per).map(<[f32]>::to_vec).collect();
+    }
+    let mut out = Vec::with_capacity(lens.len());
+    for (&own, block) in lens.iter().zip(floats.chunks(per)) {
+        // The mean of its own rows, as the plain graph.
+        let mut sum = vec![0.0f32; per / len];
+        for row in block.chunks(per / len).take(own) {
+            sum.iter_mut().zip(row).for_each(|(s, v)| *s += v);
+        }
+        out.push(sum.iter().map(|s| s / own as f32).collect());
+    }
+    out
 }
 
 /// One queued request waiting for coalesced worker execution.
@@ -499,6 +538,7 @@ struct Job<P, R> {
     payload: P,
     scope: Option<tessera_engine::check::Scope>,
     reply: mpsc::SyncSender<Result<R, Error>>,
+    _queued: QueuedGuard,
 }
 
 struct QueueState<P, R> {
@@ -535,9 +575,23 @@ fn drain_batch<P, R>(pending: &mut VecDeque<Job<P, R>>, limits: Limits) -> Vec<J
     batch
 }
 
+/// Closes the queue and fails its jobs when dropped.
+struct Closer<P, R>(Arc<(Mutex<QueueState<P, R>>, Condvar)>);
+
+impl<P, R> Drop for Closer<P, R> {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        if let Ok(mut guard) = lock.lock() {
+            guard.closed = true;
+            guard.pending.clear();
+            cvar.notify_all();
+        }
+    }
+}
+
 /// Worker thread that dynamically coalesces concurrent requests into batches.
 pub(crate) struct BatchWorker<P: Send + 'static, R: Send + 'static> {
-    state: Arc<(Mutex<QueueState<P, R>>, Condvar)>,
+    state: Closer<P, R>,
 }
 
 impl<P: Send + 'static, R: Send + 'static> BatchWorker<P, R> {
@@ -553,7 +607,7 @@ impl<P: Send + 'static, R: Send + 'static> BatchWorker<P, R> {
             }),
             Condvar::new(),
         ));
-        let worker_state = state.clone();
+        let worker_state = Closer(state.clone());
         let (ready, opened) = mpsc::channel();
         let open = crate::worker::scoped(open);
         std::thread::spawn(move || {
@@ -566,7 +620,7 @@ impl<P: Send + 'static, R: Send + 'static> BatchWorker<P, R> {
                 }
             };
             let _ = ready.send(Ok(meta));
-            let (lock, cvar) = &*worker_state;
+            let (lock, cvar) = &*worker_state.0;
             loop {
                 let batch = {
                     let mut guard = match lock.lock() {
@@ -585,12 +639,16 @@ impl<P: Send + 'static, R: Send + 'static> BatchWorker<P, R> {
                     drain_batch(&mut guard.pending, limits)
                 };
                 let scope = batch[0].scope.clone();
+                let count = batch.len() as u64;
                 let (payloads, replies): (Vec<P>, Vec<_>) =
                     batch.into_iter().map(|j| (j.payload, j.reply)).unzip();
+                RUNNING.add(count);
+                let _running = BatchRunning(count);
                 let res = match scope {
                     Some(scope) => scope.run(|| run(&mut target, &payloads)),
                     None => run(&mut target, &payloads),
                 };
+                drop(_running);
                 match res {
                     Ok(results) => {
                         for (reply, item) in replies.into_iter().zip(results) {
@@ -607,6 +665,7 @@ impl<P: Send + 'static, R: Send + 'static> BatchWorker<P, R> {
             }
         });
         let meta = opened.recv().map_err(|_| "the model thread stopped")??;
+        let state = Closer(state);
         Ok((Self { state }, meta))
     }
 
@@ -619,21 +678,21 @@ impl<P: Send + 'static, R: Send + 'static> BatchWorker<P, R> {
         payload: P,
     ) -> Result<R, Error> {
         let (reply, answered) = mpsc::sync_channel(1);
-        let job = Job {
-            seqs,
-            rows,
-            merged,
-            payload,
-            scope: tessera_engine::check::current_scope(),
-            reply,
-        };
-        let (lock, cvar) = &*self.state;
+        let (lock, cvar) = &*self.state.0;
         {
             let mut guard = lock.lock().map_err(|_| "the model stopped")?;
             if guard.closed {
                 return Err("the model stopped".into());
             }
-            guard.pending.push_back(job);
+            guard.pending.push_back(Job {
+                seqs,
+                rows,
+                merged,
+                payload,
+                scope: tessera_engine::check::current_scope(),
+                reply,
+                _queued: QueuedGuard::enter(),
+            });
             cvar.notify_one();
         }
         answered.recv().map_err(|_| "the model stopped")?
@@ -641,17 +700,7 @@ impl<P: Send + 'static, R: Send + 'static> BatchWorker<P, R> {
 
     #[cfg(test)]
     pub(crate) fn pending(&self) -> usize {
-        self.state.0.lock().map(|g| g.pending.len()).unwrap_or(0)
-    }
-}
-
-impl<P: Send + 'static, R: Send + 'static> Drop for BatchWorker<P, R> {
-    fn drop(&mut self) {
-        let (lock, cvar) = &*self.state;
-        if let Ok(mut guard) = lock.lock() {
-            guard.closed = true;
-            cvar.notify_all();
-        }
+        self.state.0.0.lock().map(|g| g.pending.len()).unwrap_or(0)
     }
 }
 
@@ -669,15 +718,27 @@ impl Threaded {
         config: Overrides,
         progress: Progress,
     ) -> Result<Self, Error> {
+        Self::open_lower(dir, settings, config, Lower::default(), progress)
+    }
+
+    /// Opens the model in `dir` under `lower` choices.
+    pub fn open_lower(
+        dir: PathBuf,
+        settings: Settings,
+        config: Overrides,
+        lower: Lower,
+        progress: Progress,
+    ) -> Result<Self, Error> {
         let (worker, prep) = BatchWorker::spawn(
             move || {
-                let embedder = Embedder::open(&dir, &settings, &config, &progress)?;
+                let embedder = Embedder::open_lower(&dir, &settings, &config, &lower, &progress)?;
                 note!(progress, "{}: embedder loaded", embedder.device());
                 let prep = embedder.prep.clone();
                 let limits = prep.limits();
                 Ok((embedder, prep, limits))
             },
             |embedder, batch| {
+                BATCHES.add(1);
                 let refs: Vec<(&Prepared, EmbedOptions)> =
                     batch.iter().map(|(p, opt)| (p, *opt)).collect();
                 embedder.run_coalesced(&refs)
@@ -698,9 +759,13 @@ impl Embed for Threaded {
         inputs: &[EmbedInput],
         options: EmbedOptions,
     ) -> Result<Embedded, Error> {
+        let started = Instant::now();
         let prep = self.prep.prepare(inputs, options)?;
         let (seqs, rows, merged) = (prep.ids.len(), prep.tokens, prep.merged);
-        self.worker.submit(seqs, rows, merged, (prep, options))
+        PROMPT.add(prep.tokens as u64);
+        let out = self.worker.submit(seqs, rows, merged, (prep, options))?;
+        REQUEST_SECONDS.observe(started.elapsed().as_micros() as u64);
+        Ok(out)
     }
 }
 

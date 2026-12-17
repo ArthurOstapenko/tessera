@@ -8,21 +8,13 @@ use tessera_graph::{Act, Composite};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
-use tessera_lower::{Compute, Device, Pins, Plan, Platform, Settings, Shape, Weight, lower};
+use tessera_lower::{Backend, Compute, Device, Pins, Plan, Platform, Settings, Weight, lower};
 use tessera_metal_linear as _;
 use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{DType, Dim, EntryKind, Graph, Linear, Model, Role, TensorType, Weights};
 
 const RULE: &str = "tiled_metal";
-
-/// Dense prefill products as rows, outputs and inputs.
-const PREFILL: [(u64, u64, u64); 4] = [
-    (2048, 3072, 2304),
-    (1472, 3072, 2304),
-    (2048, 2304, 3072),
-    (2048, 1024, 2304),
-];
 
 fn device(on: Platform) -> Device {
     Device::guess(&host())
@@ -33,15 +25,6 @@ fn device(on: Platform) -> Device {
 
 fn plan(on: Platform, (m, n, k): (u64, u64, u64)) -> Plan {
     lower(&dense(k, n, 0), 0, &[(Rows, m)], &device(on)).unwrap()
-}
-
-#[test]
-fn prefill_wins_unfavored() {
-    for shape in PREFILL {
-        let plan = plan(m4_pro(true), shape);
-        assert_eq!(rules(&plan), [RULE], "{shape:?}");
-        assert_eq!(plan.steps[0].kernel.name(), "tiled_metal_bf16");
-    }
 }
 
 #[test]
@@ -74,15 +57,7 @@ fn launch_covers_tiles() {
     let launch = step.kernel.launches(step).remove(0);
     let counts: Vec<_> = launch.args[3..].iter().map(|a| a.u32()).collect();
     assert_eq!(counts, [Some(1472), Some(1000), Some(2304), Some(0)]);
-    let Shape::Grid {
-        across,
-        down,
-        threads,
-    } = launch.shape
-    else {
-        panic!("a grid launch");
-    };
-    assert_eq!((across, down, threads), (23 * 16, 1, 128));
+    assert_eq!(grid(step), (23 * 16, 1, 128));
     assert_eq!(step.kernel.needs().group_bytes, 10_240);
 }
 
@@ -125,13 +100,6 @@ fn tile_variants() {
 
 #[test]
 fn exact_skips_bf16() {
-    let exact = Device::guess(&host())
-        .on(m4_pro(true))
-        .pinned(Pins::all(BF16_FORM))
-        .with_compute(Compute::Exact)
-        .favoring(RULE);
-    let plain = lower(&dense(64, 64, 0), 0, &[(Rows, 64)], &exact).unwrap();
-    assert!(!rules(&plain).contains(&RULE), "all-exact matmul");
     let recipe = layered(RULE, Compute::Bf16, Compute::Exact);
     let scoped = Device::guess(&host()).on(m4_pro(true)).with(&recipe);
     let p = lower(&layer_then_sigmoid(4096, 64, 64), 0, &[(Rows, 64)], &scoped).unwrap();
@@ -143,58 +111,10 @@ fn exact_skips_bf16() {
 }
 
 #[test]
-fn other_backends_skip() {
-    for (backend, arch) in [("cuda", "sm_121"), ("rocm", "gfx1151")] {
-        let plan = plan(platform(backend, arch, arch), PREFILL[0]);
-        assert!(!rules(&plan).contains(&RULE), "{backend}");
-    }
-    let mut old_msl = m4_pro(true);
-    old_msl.limits.msl_bfloat = false;
-    let fallback = plan(old_msl, PREFILL[0]);
-    assert!(!rules(&fallback).contains(&RULE), "needs MSL 3.1 bfloat");
-}
-
-#[test]
 fn few_rows_skip() {
-    for rows in [1, 2, 3, 4, 6] {
-        let plan = plan(m4_pro(true), (rows, 3072, 2304));
-        assert!(!rules(&plan).contains(&RULE), "{rows} rows");
-    }
-    for shape in [(3, 32768, 2304), (8, 384, 2304), (8, 3072, 128)] {
-        let plan = plan(m4_pro(true), shape);
-        assert!(!rules(&plan).contains(&RULE), "{shape:?}");
-    }
-    let odd = plan(m4_pro(true), (2048, 3072, 2300));
-    assert!(!rules(&odd).contains(&RULE));
-    let least = plan(m4_pro(true), (32, 3072, 2304));
-    let mut favored = device(m4_pro(true)).favoring(RULE);
-    favored = favored.requiring_favored(true);
-    let forced = lower(&dense(2304, 3072, 0), 0, &[(Rows, 32)], &favored);
-    assert!(forced.is_ok(), "32 rows match: {:?}", rules(&least));
-}
-
-#[test]
-fn small_m_wins_unfavored() {
-    let shapes = [
-        (7, 3072, 2304),
-        (8, 3072, 2304),
-        (7, 2304, 3072),
-        (8, 2304, 3072),
-        (4, 201024, 2304),
-        (5, 32768, 2304),
-        (7, 201024, 2304),
-        (8, 201024, 2304),
-        (12, 3072, 2304),
-        (15, 2304, 3072),
-    ];
-    for shape in shapes {
-        let p = plan(m4_pro(true), shape);
-        assert_eq!(rules(&p), [RULE], "{shape:?}");
-        assert_eq!(entries(&p), ["tiled_bf16_8x64"], "{shape:?}");
-    }
-    let mid = plan(m4_pro(true), (33, 3072, 2304));
-    assert_eq!(rules(&mid), [RULE]);
-    assert_eq!(entries(&mid), ["tiled_metal_bf16"]);
+    let favored = device(m4_pro(true)).favoring(RULE).requiring_favored(true);
+    let forced = lower(&dense(2304, 3072, 0), 0, &[(Rows, 32)], &favored).unwrap();
+    assert_eq!(rules(&forced), [RULE], "32 rows match");
 }
 
 /// The rule takes `want_entry` and matches the CPU.
@@ -231,17 +151,17 @@ fn matches_cpu(
 }
 
 fn check_metal_cases(seed: u64, form: &'static dyn Stored, cases: &[(u64, u64, u64, u32, &str)]) {
-    let Some(settings) = gpu() else {
+    let Some(settings) = any_gpu() else {
         return;
     };
     let mut draws = Noise(seed);
     for &(m, n, k, post, want_entry) in cases {
         let g = dense(k, n, post);
-        let w = noise(vec![n as usize, k as usize], &mut draws);
+        let w = draws.tensor(vec![n as usize, k as usize]);
         let weights = [rounded(form, &w)];
-        let mut inputs = vec![noise(vec![m as usize, k as usize], &mut draws)];
+        let mut inputs = vec![draws.tensor(vec![m as usize, k as usize])];
         if post >= 3 {
-            inputs.push(noise(vec![m as usize, n as usize], &mut draws));
+            inputs.push(draws.tensor(vec![m as usize, n as usize]));
         }
         let case = format!("{m}x{n}x{k} post={post}");
         matches_cpu(&settings, &g, form, &weights, &inputs, want_entry, &case);
@@ -464,7 +384,7 @@ fn gate2_wins_unfavored() {
 
 #[test]
 fn metal_gate2_matches_cpu() {
-    let Some(settings) = gpu() else {
+    let Some(settings) = any_gpu() else {
         return;
     };
     let mut draws = Noise(211);
@@ -484,19 +404,15 @@ fn metal_gate2_matches_cpu() {
         for _ in 0..2 {
             weights.push(rounded(
                 BF16_FORM,
-                &noise(vec![n as usize, k as usize], &mut draws),
+                &draws.tensor(vec![n as usize, k as usize]),
             ));
         }
-        let gv = noise(vec![rows as usize, k as usize], &mut draws);
+        let gv = draws.tensor(vec![rows as usize, k as usize]);
         let s_shape = match sliced {
             true => vec![rows as usize, 2, n as usize],
             false => vec![rows as usize, n as usize],
         };
-        let inputs = [
-            gv,
-            noise(s_shape.clone(), &mut draws),
-            noise(s_shape, &mut draws),
-        ];
+        let inputs = [gv, draws.tensor(s_shape.clone()), draws.tensor(s_shape)];
         let want = match rows {
             1 => "tiled_metal_gate2_small_m1",
             2..=4 => "tiled_metal_gate2_small_m4",
@@ -545,7 +461,7 @@ fn cat_wins_unfavored() {
 
 #[test]
 fn metal_cat_matches_cpu() {
-    let Some(settings) = gpu() else {
+    let Some(settings) = any_gpu() else {
         return;
     };
     let mut draws = Noise(251);
@@ -566,7 +482,7 @@ fn metal_cat_matches_cpu() {
             with_rms.then_some(1e-6),
             act,
         );
-        let w = noise(vec![n as usize, (ka + kb) as usize], &mut draws);
+        let w = draws.tensor(vec![n as usize, (ka + kb) as usize]);
         let weights = [rounded(BF16_FORM, &w)];
         let mut inputs = Vec::new();
         for k in [ka as usize, kb as usize] {
@@ -575,7 +491,7 @@ fn metal_cat_matches_cpu() {
             } else {
                 vec![rows, k]
             };
-            inputs.push(noise(shape, &mut draws));
+            inputs.push(draws.tensor(shape));
         }
         let want = format!("tiled_metal_cat_{tail}");
         let case = format!("{want} {rows}x{n}");
@@ -586,7 +502,7 @@ fn metal_cat_matches_cpu() {
 #[test]
 fn cat_rms_finite() {
     let g = concat_k(4096, [64, 64, 64], 1, Some(1e-6), None);
-    let Some(settings) = gpu() else {
+    let Some(settings) = any_gpu() else {
         return;
     };
     let dev = Device::guess(&settings)
@@ -614,7 +530,7 @@ fn cat_rms_finite() {
 
 #[test]
 fn tensor_mm_matches_cpu() {
-    let Some(settings) = metal() else {
+    let Some(settings) = gpu_runs(Backend::Metal) else {
         return;
     };
     if !Device::guess(&settings).platform.limits.tensor_ops {

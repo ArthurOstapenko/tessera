@@ -18,7 +18,7 @@ use tessera_engine::form::named;
 use tessera_engine::ideogram46::{
     ADALN_CHUNK_STEPS, Config, adaln_program, cond_program, step_program,
 };
-use tessera_engine::mxfp8_rs::{Mxfp8Rs, Mxfp8TileRs, assemble, assemble_tiled};
+use tessera_engine::mxfp8_tile::rows::{Mxfp8Rs, Mxfp8TileRs, assemble, assemble_tiled};
 use tessera_engine::storage::Form;
 use tessera_engine::{Filed, Graph, PathSeg, Pins};
 use tessera_overlay::merge::SliceOp;

@@ -296,6 +296,7 @@ impl Worker {
             visual,
             think: None,
             think_phase: None,
+            cancel: call.peer.as_ref().map(tessera_http::Peer::cancel),
         })
     }
 

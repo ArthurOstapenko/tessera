@@ -41,25 +41,12 @@ pub trait Tokens: Send + Sync {
 pub trait Chat: Send + Sync {
     fn render(&self, messages: &[Message], think: bool) -> Result<String, Error>;
 
-    fn render_with(
-        &self,
-        messages: &[Message],
-        think: bool,
-        _reasoning_effort: Option<&str>,
-    ) -> Result<String, Error> {
-        self.render(messages, think)
-    }
-
     fn render_options(
         &self,
         messages: &[Message],
         options: &RenderOptions<'_>,
     ) -> Result<String, Error> {
-        self.render_with(
-            messages,
-            options.think.unwrap_or(true),
-            options.reasoning_effort,
-        )
+        self.render(messages, options.think.unwrap_or(true))
     }
 
     fn render_multimodal(
@@ -128,6 +115,8 @@ pub struct Params {
     pub tool_choice: ToolChoice,
     /// Most tokens inside think blocks, if limited.
     pub thinking_budget: Option<u32>,
+    /// Shared flag set when the caller cancels this answer.
+    pub cancel: Option<tessera_engine::Cancel>,
 }
 
 /// Tool-calling policy for one chat answer.
@@ -897,7 +886,8 @@ pub mod watch {
                     run.tokens.fetch_add(1, Relaxed);
                     let _ = run.first.set(Instant::now());
                 }
-                Step::Text { .. } => {
+                Step::Text { token, .. } => {
+                    run.tokens.fetch_max(*token, Relaxed);
                     let _ = run.first.set(Instant::now());
                 }
                 Step::Done {

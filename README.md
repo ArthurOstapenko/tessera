@@ -69,7 +69,7 @@ Run recipes with `tessera --recipe <recipe>`. Recipes include a pinned set of hu
 | Recipe | Weights | About |
 | --- | --- | --- |
 | `clef-2` | [Cloudflare/clef-2@0fe0dd3](https://huggingface.co/Cloudflare/clef-2/tree/0fe0dd34811ce7402715d7f37ea48ae3147394df) | Clef 2: one joint decision over a state's typed questions |
-| `embeddinggemma-2` | [kindlingai/embeddinggemma-2-exlr8-k4@89e1767](https://huggingface.co/kindlingai/embeddinggemma-2-exlr8-k4/tree/89e1767badd6f15cb3b9cad8293e72019daa9d58) | EmbeddingGemma 2: one vector for each text, for search |
+| `embeddinggemma-2` | [kindlingai/embeddinggemma-2-exlr8-mixed-k@ac98b59](https://huggingface.co/kindlingai/embeddinggemma-2-exlr8-mixed-k/tree/ac98b5925dec74a5ab2f036feb7718d99f56f78f) | EmbeddingGemma 2: one vector for each text, for search |
 | `flux2-klein` | [black-forest-labs/FLUX.2-klein-4B@e7b7dc2](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/tree/e7b7dc27f91deacad38e78976d1f2b499d76a294) | FLUX.2 klein 4B: pictures from a text prompt |
 | `flux2-klein-9b` | [black-forest-labs/FLUX.2-klein-9B@1498bcb](https://huggingface.co/black-forest-labs/FLUX.2-klein-9B/tree/1498bcb8aaebb230bae82c34b02ecc4087beebac) | FLUX.2 klein 9B: pictures from a text prompt |
 | `flux3-klein` | [black-forest-labs/flux-3-image-klein@3b767ff](https://huggingface.co/black-forest-labs/flux-3-image-klein/tree/3b767ff9b5261d71645e2ec49d87d298d955238d) | FLUX.3 klein: pictures from a text prompt |
@@ -226,15 +226,17 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-trellis-moe">cuda-trellis-moe/</a></td><td>tessera-cuda-trellis-moe</td><td>CUDA fused trellis MoE decode and prefill kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/device">device/</a></td><td>tessera-device</td><td>Device headers, import scanner, host proxy and launcher for recipe kernels</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/device-grid">device-grid/</a></td><td>tessera-device-grid</td><td>Persistent-grid collectives and the resident whole-step decoder</td></tr>
-<tr><td>&emsp;&emsp;<a href="engine/rules/device-linear">device-linear/</a></td><td>tessera-device-linear</td><td>CUDA and ROCm dense, GEMV, stacked and grouped matmul rules</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/device-linear">device-linear/</a></td><td>tessera-device-linear</td><td>CUDA and ROCm dense, GEMV and stacked matmul rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/fused">fused/</a></td><td>tessera-fused</td><td>DSL fused row kernels</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/guest">guest/</a></td><td>tessera-guest</td><td>The recipe module ABI: memory hand-off and the table format</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/hca">hca/</a></td><td>tessera-hca</td><td>Hierarchical compressed attention kernels registered as lowering rules</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/intel-attention">intel-attention/</a></td><td>tessera-intel-attention</td><td>Intel Xe2 OpenCL C attention lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/intel-linear">intel-linear/</a></td><td>tessera-intel-linear</td><td>Intel Xe2 OpenCL C linear matmul and GEMV lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/intel-trellis">intel-trellis/</a></td><td>tessera-intel-trellis</td><td>Intel Xe2 EXLR8 trellis decode rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/kernels">kernels/</a></td><td>tessera-kernels</td><td>Kernels and the lowering rules for each</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/linear">linear/</a></td><td>tessera-linear</td><td>Generated matmul kernels, registered as lowering rules</td></tr>
-<tr><td>&emsp;&emsp;<a href="engine/rules/metal-attention">metal-attention/</a></td><td>tessera-metal-attention</td><td>Metal attention, indexer and DeltaNet kernels, registered as lowering rules</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/metal-attention">metal-attention/</a></td><td>tessera-metal-attention</td><td>Metal attention and indexer kernels, registered as lowering rules</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/metal-delta">metal-delta/</a></td><td>tessera-metal-delta</td><td>Metal Gated DeltaNet, KDA and causal conv kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/metal-kernels">metal-kernels/</a></td><td>tessera-metal-kernels</td><td>Metal argmax, batched matmul, convolution and rope kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/metal-linear">metal-linear/</a></td><td>tessera-metal-linear</td><td>Metal matmul, trellis and stacked kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/metal-trellis-a8">metal-trellis-a8/</a></td><td>tessera-metal-trellis-a8</td><td>Metal int8 activation prefill for rotated pmul1x-f16 trellis on tensor ops</td></tr>

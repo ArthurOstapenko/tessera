@@ -14,8 +14,8 @@ mod store_test;
 
 use crate::task::{Flag, Load, phase};
 use bm25::{
-    Bm25Index, Scope, dot_unit, fuse_gated, is_followup_only, normalize_l2, split_sub_queries,
-    tokenize,
+    Bm25Index, Scope, centered_cos, centroid_denom, dot_unit, fuse_gated_mmr, is_followup_only,
+    normalize_l2, split_sub_queries, tokenize, unit_centroid,
 };
 use chunk::chunk_text;
 use std::borrow::Cow;
@@ -24,11 +24,18 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use store::{RecallStore, VecStore, content_hash};
 use tessera_bundle::Overrides;
-use tessera_chat::Message;
+use tessera_chat::{Message, MessagePart};
 use tessera_engine::progress::Progress;
 use tessera_engine::{DenseScorer, Settings, note};
 use tessera_tasks::api::{Embed, Recall};
 use tessera_tasks::embed::Threaded;
+
+/// Raw and centroid-centered dense rankings with scoped centroid.
+struct DenseRanking {
+    raw: Vec<(usize, f32)>,
+    centered: Vec<(usize, f32)>,
+    centroid: Option<Vec<f32>>,
+}
 
 /// Optional callback producing a unit-normalized dense embedding for text.
 type EmbedFn = Box<dyn Fn(&str) -> Option<Vec<f32>> + Send + Sync>;
@@ -274,27 +281,31 @@ impl DiskRecall {
         let Some(last_u) = messages.iter().rposition(|m| m.role == "user") else {
             return;
         };
-        let query = match messages[last_u].content.as_deref() {
-            Some(s) if !s.trim().is_empty() => strip_recall(s).into_owned(),
+        let query = match messages[last_u].joined_text() {
+            Some(s) if !s.trim().is_empty() => strip_recall(&s).into_owned(),
             _ => return,
         };
+        let chains = message_chains(messages);
         let cutoff = last_u.saturating_sub(self.cfg.window_turns);
         if cutoff == 0 {
-            if let Cow::Owned(aug) = self.augment_prompt(&query) {
-                messages[last_u].content = Some(aug);
+            if let Some((split_at, block)) = self.overflow_recall(&query) {
+                inject_recall(&mut messages[last_u], &query, &block, Some(split_at));
+                return;
+            }
+            if let Some(block) = self.system_recall(messages, &chains, last_u, &query) {
+                inject_recall(&mut messages[last_u], &query, &block, None);
             }
             return;
         }
-        let chains = message_chains(messages);
         let mut inner = self.inner.lock().expect("recall lock");
         for (turn, msg) in messages.iter().enumerate().take(cutoff) {
-            if msg.role == "system" {
-                continue;
-            }
-            let Some(text) = msg.content.as_deref() else {
+            let Some(text) = msg.joined_text() else {
                 continue;
             };
-            let clean = strip_recall(text);
+            if is_sys_role(&msg.role) && !is_sys_overflow(&text, self.cfg.window_chars) {
+                continue;
+            }
+            let clean = strip_recall(&text);
             inner.index_text(chains[turn], turn as u32, clean.as_ref());
         }
         if query.len() > self.cfg.window_chars {
@@ -311,11 +322,7 @@ impl DiskRecall {
                 let hits = inner.recall_with_fallback(&self.cfg, prefix, tail, scope, head_doc);
                 if let Some((block, n, pread_ms)) = hits {
                     inner.log_recall(n, pread_ms);
-                    messages[last_u].content = Some(format!(
-                        "{}\n\n{block}\n\n{}",
-                        prefix.trim_end(),
-                        tail.trim_start()
-                    ));
+                    inject_recall(&mut messages[last_u], &query, &block, Some(split_at));
                 }
                 return;
             }
@@ -331,19 +338,57 @@ impl DiskRecall {
         let hits = inner.recall(&self.cfg, &query, scope);
         if let Some((block, n, pread_ms)) = hits {
             inner.log_recall(n, pread_ms);
-            messages[last_u].content = Some(format!("{block}\n\n{query}"));
+            inject_recall(&mut messages[last_u], &query, &block, None);
         }
     }
 
-    /// Indexes overflow prefix of a long prompt and injects excerpts.
-    pub fn augment_prompt<'a>(&self, prompt: &'a str) -> Cow<'a, str> {
+    fn system_recall(
+        &self,
+        messages: &[Message],
+        chains: &[u64],
+        last_u: usize,
+        query: &str,
+    ) -> Option<String> {
+        if is_followup_only(query) {
+            return None;
+        }
+        let mut inner = self.inner.lock().expect("recall lock");
+        let mut indexed = false;
+        for (turn, msg) in messages.iter().enumerate().take(last_u) {
+            if !is_sys_role(&msg.role) {
+                continue;
+            }
+            let Some(text) = msg.joined_text() else {
+                continue;
+            };
+            if !is_sys_overflow(&text, self.cfg.window_chars) {
+                continue;
+            }
+            let clean = strip_recall(&text);
+            inner.index_text(chains[turn], turn as u32, clean.as_ref());
+            indexed = true;
+        }
+        if !indexed {
+            return None;
+        }
+        let scope = Scope {
+            chains,
+            exclude_turns: Some((last_u as u32, u32::MAX)),
+            max_doc: None,
+        };
+        let (block, n, pread_ms) = inner.recall(&self.cfg, query, scope)?;
+        inner.log_recall(n, pread_ms);
+        Some(block)
+    }
+
+    fn overflow_recall(&self, prompt: &str) -> Option<(usize, String)> {
         if prompt.len() <= self.cfg.window_chars {
-            return Cow::Borrowed(prompt);
+            return None;
         }
         let split_at = find_split(prompt, self.cfg.window_chars);
         let (prefix, tail) = prompt.split_at(split_at);
         if prefix.trim().is_empty() {
-            return Cow::Borrowed(prompt);
+            return None;
         }
         let chains = [content_hash(prefix)];
         let mut inner = self.inner.lock().expect("recall lock");
@@ -354,16 +399,23 @@ impl DiskRecall {
             exclude_turns: None,
             max_doc: Some(inner.store.len()),
         };
-        let hits = inner.recall_with_fallback(&self.cfg, prefix, tail, scope, head_doc);
-        if let Some((block, n, pread_ms)) = hits {
-            inner.log_recall(n, pread_ms);
-            return Cow::Owned(format!(
-                "{}\n\n{block}\n\n{}",
-                prefix.trim_end(),
-                tail.trim_start()
-            ));
-        }
-        Cow::Borrowed(prompt)
+        let (block, n, pread_ms) =
+            inner.recall_with_fallback(&self.cfg, prefix, tail, scope, head_doc)?;
+        inner.log_recall(n, pread_ms);
+        Some((split_at, block))
+    }
+
+    /// Indexes overflow prefix of a long prompt and injects excerpts.
+    pub fn augment_prompt<'a>(&self, prompt: &'a str) -> Cow<'a, str> {
+        let Some((split_at, block)) = self.overflow_recall(prompt) else {
+            return Cow::Borrowed(prompt);
+        };
+        let (prefix, tail) = prompt.split_at(split_at);
+        Cow::Owned(format!(
+            "{}\n\n{block}\n\n{}",
+            prefix.trim_end(),
+            tail.trim_start()
+        ))
     }
 
     /// Snapshot of disk and RAM index telemetry.
@@ -519,7 +571,16 @@ impl RecallInner {
     ) -> Option<(String, usize, f64)> {
         let bm = self.bm25.score_expanded(query, scope, cfg.min_bm25);
         let dense = self.dense_scores(query, scope);
-        let picked = fuse_gated(&bm, &dense, cfg.min_bm25, cfg.min_cos, cfg.top_k);
+        let picked = fuse_gated_mmr(
+            &bm,
+            &dense.raw,
+            &dense.centered,
+            &self.vecs,
+            dense.centroid.as_deref(),
+            cfg.min_bm25,
+            cfg.min_cos,
+            cfg.top_k,
+        );
         if picked.is_empty() {
             return None;
         }
@@ -597,9 +658,15 @@ impl RecallInner {
         Some((out, count, pread_ms))
     }
 
-    fn dense_scores(&mut self, query: &str, scope: Scope) -> Vec<(usize, f32)> {
+    fn dense_scores(&mut self, query: &str, scope: Scope) -> DenseRanking {
+        const HUB_BETA: f32 = 0.95;
+        let empty = || DenseRanking {
+            raw: Vec::new(),
+            centered: Vec::new(),
+            centroid: None,
+        };
         let Some(emb) = self.embedder.as_ref() else {
-            return Vec::new();
+            return empty();
         };
         let qvecs: Vec<Vec<f32>> = split_sub_queries(query)
             .into_iter()
@@ -607,45 +674,105 @@ impl RecallInner {
             .filter(|v| !v.is_empty())
             .collect();
         if qvecs.is_empty() {
-            return Vec::new();
+            return empty();
         }
+        let scoped_docs = (0..self.vecs.len())
+            .filter(|&d| scope.allows(d, self.bm25.chain(d), self.bm25.turn(d)));
+        let centroid = unit_centroid(&self.vecs, scoped_docs);
+        let q_stats: Vec<(f32, f32)> = qvecs
+            .iter()
+            .map(|qv| {
+                if let Some(c) = centroid.as_deref()
+                    && c.len() == qv.len()
+                {
+                    let h = dot_unit(qv, c).clamp(-1.0, 1.0);
+                    (h, centroid_denom(h, HUB_BETA))
+                } else {
+                    (0.0, 1.0)
+                }
+            })
+            .collect();
+
+        let mut raw_out: Vec<(usize, f32)> = Vec::new();
+        let mut ctr_out: Vec<(usize, f32)> = Vec::new();
+
         if let Some(sc) = self.scorer.as_mut()
             && let Ok((scores, count)) = sc.score(&qvecs)
             && count > 0
         {
-            let mut out: Vec<(usize, f32)> = (0..count)
-                .filter(|&d| {
-                    self.vecs.get(d).is_some_and(|v| !v.is_empty())
-                        && scope.allows(d, self.bm25.chain(d), self.bm25.turn(d))
-                })
-                .map(|d| {
-                    let best = (0..qvecs.len())
-                        .map(|qi| scores[qi * count + d])
-                        .fold(f32::NEG_INFINITY, f32::max);
-                    (d, best)
-                })
-                .collect();
-            out.sort_by(|a, b| b.1.total_cmp(&a.1));
-            return out;
-        }
-        let mut out: Vec<(usize, f32)> = self
-            .vecs
-            .iter()
-            .enumerate()
-            .filter(|(d, v)| {
-                !v.is_empty() && scope.allows(*d, self.bm25.chain(*d), self.bm25.turn(*d))
-            })
-            .filter_map(|(d, v)| {
-                let best = qvecs
-                    .iter()
-                    .filter(|qv| qv.len() == v.len())
-                    .map(|qv| dot_unit(qv, v))
+            for d in 0..count {
+                let Some(v) = self.vecs.get(d).filter(|v| !v.is_empty()) else {
+                    continue;
+                };
+                if !scope.allows(d, self.bm25.chain(d), self.bm25.turn(d)) {
+                    continue;
+                }
+                let best_raw = (0..qvecs.len())
+                    .map(|qi| scores[qi * count + d])
                     .fold(f32::NEG_INFINITY, f32::max);
-                best.is_finite().then_some((d, best))
-            })
-            .collect();
-        out.sort_by(|a, b| b.1.total_cmp(&a.1));
-        out
+                if best_raw.is_finite() {
+                    raw_out.push((d, best_raw));
+                }
+                if let Some(c) = centroid.as_deref()
+                    && c.len() == v.len()
+                {
+                    let hd = dot_unit(v, c).clamp(-1.0, 1.0);
+                    let dd = centroid_denom(hd, HUB_BETA);
+                    let best_ctr = (0..qvecs.len())
+                        .map(|qi| {
+                            let (hq, dq) = q_stats[qi];
+                            centered_cos(scores[qi * count + d], hq, dq, hd, dd, HUB_BETA)
+                        })
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    if best_ctr.is_finite() {
+                        ctr_out.push((d, best_ctr));
+                    }
+                }
+            }
+            raw_out.sort_by(|a, b| b.1.total_cmp(&a.1));
+            ctr_out.sort_by(|a, b| b.1.total_cmp(&a.1));
+            return DenseRanking {
+                raw: raw_out,
+                centered: ctr_out,
+                centroid,
+            };
+        }
+
+        for (d, v) in self.vecs.iter().enumerate() {
+            if v.is_empty() || !scope.allows(d, self.bm25.chain(d), self.bm25.turn(d)) {
+                continue;
+            }
+            let mut best_raw = f32::NEG_INFINITY;
+            let mut best_ctr = f32::NEG_INFINITY;
+            let doc_ctr = centroid.as_deref().filter(|c| c.len() == v.len()).map(|c| {
+                let hd = dot_unit(v, c).clamp(-1.0, 1.0);
+                (hd, centroid_denom(hd, HUB_BETA))
+            });
+            for (qi, qv) in qvecs.iter().enumerate() {
+                if qv.len() != v.len() {
+                    continue;
+                }
+                let raw = dot_unit(qv, v);
+                best_raw = best_raw.max(raw);
+                if let Some((hd, dd)) = doc_ctr {
+                    let (hq, dq) = q_stats[qi];
+                    best_ctr = best_ctr.max(centered_cos(raw, hq, dq, hd, dd, HUB_BETA));
+                }
+            }
+            if best_raw.is_finite() {
+                raw_out.push((d, best_raw));
+            }
+            if best_ctr.is_finite() {
+                ctr_out.push((d, best_ctr));
+            }
+        }
+        raw_out.sort_by(|a, b| b.1.total_cmp(&a.1));
+        ctr_out.sort_by(|a, b| b.1.total_cmp(&a.1));
+        DenseRanking {
+            raw: raw_out,
+            centered: ctr_out,
+            centroid,
+        }
     }
 }
 
@@ -657,6 +784,14 @@ impl tessera_tasks::api::Recall for DiskRecall {
     fn augment_prompt<'a>(&self, prompt: &'a str) -> Cow<'a, str> {
         DiskRecall::augment_prompt(self, prompt)
     }
+}
+
+fn is_sys_role(role: &str) -> bool {
+    role == "system" || role == "developer"
+}
+
+fn is_sys_overflow(text: &str, window_chars: usize) -> bool {
+    text.len() > window_chars || text.contains("<tools>")
 }
 
 fn strip_think(text: &str) -> Cow<'_, str> {
@@ -702,11 +837,61 @@ fn message_chains(messages: &[Message]) -> Vec<u64> {
     let mut at = 0u64;
     let mut out = Vec::with_capacity(messages.len());
     for msg in messages {
-        let text = msg.content.as_deref().map(strip_recall).unwrap_or_default();
+        let joined = msg.joined_text();
+        let text = joined.as_deref().map(strip_recall).unwrap_or_default();
         at = content_hash(&format!("{at:x}\0{}\0{text}", msg.role));
         out.push(at);
     }
     out
+}
+
+/// Inserts a recalled `block` into `msg`, preserving content parts.
+fn inject_recall(msg: &mut Message, query: &str, block: &str, split_at: Option<usize>) {
+    let Some(parts) = &mut msg.parts else {
+        msg.content = Some(match split_at {
+            Some(at) => {
+                let (prefix, tail) = query.split_at(at);
+                format!("{}\n\n{block}\n\n{}", prefix.trim_end(), tail.trim_start())
+            }
+            None => format!("{block}\n\n{query}"),
+        });
+        return;
+    };
+    for p in parts.iter_mut() {
+        if let MessagePart::Text { text } = p
+            && let Cow::Owned(clean) = strip_recall(text)
+        {
+            *text = clean;
+        }
+    }
+    if let Some(at) = split_at {
+        let mut seen = 0;
+        for p in parts.iter_mut() {
+            let MessagePart::Text { text } = p else {
+                continue;
+            };
+            let end = seen + text.len();
+            if at <= end {
+                let local = at - seen;
+                let (prefix, tail) = text.split_at(local);
+                *text = format!("{}\n\n{block}\n\n{}", prefix.trim_end(), tail.trim_start());
+                return;
+            }
+            seen = end;
+        }
+    }
+    for p in parts.iter_mut() {
+        if let MessagePart::Text { text } = p {
+            *text = format!("{block}\n\n{text}");
+            return;
+        }
+    }
+    parts.insert(
+        0,
+        MessagePart::Text {
+            text: format!("{block}\n\n"),
+        },
+    );
 }
 
 fn find_split(prompt: &str, window_chars: usize) -> usize {

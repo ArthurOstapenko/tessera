@@ -170,8 +170,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let files = |dir: &PathBuf| Overrides::new(dir.clone(), D::BACKEND);
         let mut base = Base::new(settings.memory, &ctx.platform());
         base.held.zero_lazily(ctx.unified());
-        base.streams = settings.weight_streaming;
-        base.stages = settings.weight_staging;
+        (base.streams, base.stages) = (settings.weight_streaming, settings.weight_staging);
         if settings.memory == Memory::Device {
             base.extend_budget(tessera_gpukit::attic::available(settings));
         }
@@ -756,8 +755,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
 
     fn knobs(&mut self, knobs: &Knobs, chip: &str) {
         if self.knobs != *knobs || self.chip != chip {
-            self.knobs = knobs.clone();
-            self.chip = chip.to_owned();
+            (self.knobs, self.chip) = (knobs.clone(), chip.to_owned());
             self.drop_graphs();
         }
     }
@@ -847,7 +845,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     }
 
     fn can_sample_rows(&self) -> bool {
-        matches!(D::BACKEND, Backend::Cuda | Backend::Rocm) && !matches!(self.sampler, Some(None))
+        self.can_sample_draws()
+    }
+    fn can_screen_rows(&mut self, rows: usize, vocab: usize) -> bool {
+        self.can_screen_draws(rows, vocab)
     }
 
     fn sample_rows(

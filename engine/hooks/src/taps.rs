@@ -4,7 +4,7 @@ use crate::sample::Sampler;
 use crate::{Allowed, Error, Request};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
-use tessera_run::{Drawn, NO_DRAFT, Run, VerifyRow};
+use tessera_run::{Drawn, NO_DRAFT, Run, SampleRow, VerifyRow};
 
 pub use tessera_run::{TapsBuf, TapsIn};
 
@@ -29,7 +29,11 @@ impl Pick {
                 .think_temperature
                 .is_none_or(f32::is_finite);
         // The device draws plain sampling. The rest reads logits.
-        if !finite || request.logprobs.is_some() || request.think.is_some() || sampler.is_gumbel() {
+        if !finite
+            || request.logprobs.is_some()
+            || request.think.is_some()
+            || sampler.gumbel.is_some()
+        {
             return vec![Pick::Host; n];
         }
         // Every row redraws with the last of the request's uniforms.
@@ -59,6 +63,30 @@ impl Pick {
             _ => None,
         };
         picks.iter().filter_map(draw).collect()
+    }
+
+    /// Verify rows for all device picks when screened-eligible.
+    pub fn all_verify(picks: &[Pick]) -> Option<Vec<VerifyRow>> {
+        if picks.len() > 32
+            || picks.iter().any(|p| match p {
+                Pick::Top => false,
+                Pick::Draw(v) => !v.sample.temp.is_finite(),
+                Pick::Host => true,
+            })
+        {
+            return None;
+        }
+        let greedy = SampleRow::new(0.0, 1.0, 0.0, 0.0, 0);
+        Some(
+            picks
+                .iter()
+                .enumerate()
+                .map(|(r, p)| match p {
+                    Pick::Draw(v) => *v,
+                    _ => VerifyRow::new(greedy, NO_DRAFT, r as u32),
+                })
+                .collect(),
+        )
     }
 
     /// The rows from the first to the last host row.
@@ -110,6 +138,17 @@ impl VerifyOut {
             lo,
             drawn,
         }
+    }
+
+    /// Builds mixed output from per-row screened verify draws.
+    pub fn from_all(vocab: usize, picks: &[Pick], all: Vec<Drawn>) -> Self {
+        let ids: Vec<u32> = all.iter().map(|d| d.id).collect();
+        let draws: Vec<Drawn> = picks
+            .iter()
+            .zip(all)
+            .filter_map(|(p, d)| matches!(p, Pick::Draw(_)).then_some(d))
+            .collect();
+        Self::mixed((ids, Vec::new()), (vocab, picks.len()), picks, Some(draws))
     }
 
     /// The rows from `off`. Host rows take read logits.
@@ -211,32 +250,27 @@ pub struct ThinkPhase {
 impl ThinkPhase {
     /// The state before the first answer token.
     pub fn start(&self) -> PhaseState {
+        let inside = self.inside;
         PhaseState {
-            inside: self.inside,
-            tail: [0; 4],
-            tail_len: 0,
+            inside,
+            ..PhaseState::default()
         }
     }
 
     /// The phase state after `id`.
     pub fn after(&self, s: PhaseState, id: u32) -> PhaseState {
         let (tail, tail_len) = push_tail(s.tail, s.tail_len, id);
-        let hit = match s.inside {
-            false => self.open.matched(&tail, tail_len),
-            true => self.close.matched(&tail, tail_len),
-        };
-        if hit {
-            PhaseState {
+        let mark = if s.inside { self.close } else { self.open };
+        match mark.matched(&tail, tail_len) {
+            true => PhaseState {
                 inside: !s.inside,
-                tail: [0; 4],
-                tail_len: 0,
-            }
-        } else {
-            PhaseState {
-                inside: s.inside,
+                ..PhaseState::default()
+            },
+            false => PhaseState {
                 tail,
                 tail_len,
-            }
+                ..s
+            },
         }
     }
 }
@@ -267,47 +301,38 @@ pub struct Thought {
 impl ThinkLimit {
     /// The place before the first answer token.
     pub fn start(&self) -> Thought {
+        let inside = self.inside;
         Thought {
-            inside: self.inside,
-            spent: 0,
-            cut: false,
-            tail: [0; 4],
-            tail_len: 0,
+            inside,
+            ..Thought::default()
         }
     }
 
     /// The place after `id`.
     pub fn after(&self, t: Thought, id: u32) -> Thought {
         let (tail, tail_len) = push_tail(t.tail, t.tail_len, id);
-        match t.inside {
-            false if self.open.matched(&tail, tail_len) => Thought {
-                inside: true,
-                spent: t.spent,
-                cut: false,
-                tail: [0; 4],
-                tail_len: 0,
-            },
-            false => Thought {
-                inside: false,
-                spent: t.spent,
-                cut: false,
-                tail,
-                tail_len,
-            },
-            true if self.close.matched(&tail, tail_len) => Thought {
-                inside: false,
-                spent: t.spent,
-                cut: t.spent >= self.budget,
-                tail: [0; 4],
-                tail_len: 0,
-            },
-            true => Thought {
-                inside: true,
-                spent: t.spent + 1,
-                cut: false,
-                tail,
-                tail_len,
-            },
+        let mark = if t.inside { self.close } else { self.open };
+        let (inside, spent) = (t.inside, t.spent);
+        match mark.matched(&tail, tail_len) {
+            true => {
+                let cut = inside && spent >= self.budget;
+                Thought {
+                    inside: !inside,
+                    spent,
+                    cut,
+                    ..Thought::default()
+                }
+            }
+            false => {
+                let spent = spent + u32::from(inside);
+                Thought {
+                    spent,
+                    cut: false,
+                    tail,
+                    tail_len,
+                    ..t
+                }
+            }
         }
     }
 

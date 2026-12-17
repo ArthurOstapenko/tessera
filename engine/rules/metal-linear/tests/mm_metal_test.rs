@@ -7,7 +7,7 @@ use tessera_graph::DimName::{Hidden, Rows, Vocab};
 use tessera_graph::{Act, DType, Dim, Graph, PathSeg, Port, Role, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::named;
-use tessera_lower::{Device, Limits, Pins, Platform, Shape, lower};
+use tessera_lower::{Backend, Device, Limits, Pins, Platform, lower};
 use tessera_metal_linear as _;
 use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, max_abs_diff};
@@ -66,7 +66,9 @@ fn pins(name: &str) -> Pins {
 
 #[test]
 fn mm_metal_matches() {
-    let Some(settings) = metal() else { return };
+    let Some(settings) = gpu_runs(Backend::Metal) else {
+        return;
+    };
     let mut draws = Noise(97);
     let forms = [
         ("f16", false, 64usize, 5e-2f32),
@@ -76,6 +78,9 @@ fn mm_metal_matches() {
         ("q8_0", true, 9, 0.1),
         ("int4_g32", true, 9, 0.5),
         ("q4_0", true, 9, 0.5),
+        ("rocmfp4", true, 9, 0.5),
+        ("rocmfp4_fast", true, 9, 0.5),
+        ("rocmfp2", true, 9, 0.5),
     ];
     let shapes = [
         (11usize, 19usize, 32usize),
@@ -257,6 +262,17 @@ fn mm_metal_matches() {
         let got = run_floats(plan, &settings, &ws, &xs);
         assert!(max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap()) < 6e-2);
     }
+    // A NaN with a full payload stays NaN in bf16.
+    let g = vocab(64, 64, 64, 4);
+    let dev = Device::guess(&settings).with_compute(tessera_lower::Compute::Bf16);
+    let plan = lower(&g, 0, &[(Rows, 64)], &dev.pinned(p_by)).unwrap();
+    if plan.steps[0].kernel.source().entry() == "mm64_bf16_h16_ybf" {
+        let mut r = vec![0.5f32; 64 * 64];
+        r[0] = f32::from_bits(0x7FFF_FFFF);
+        let xs = [fill(vec![64, 64], &mut draws), Tensor::f32(vec![64, 64], r)];
+        let got = run_floats(plan, &settings, &[fill(vec![64, 64], &mut draws)], &xs);
+        assert!(got.floats().unwrap()[0].is_nan());
+    }
 }
 
 #[test]
@@ -269,6 +285,12 @@ fn small_tile_select() {
         ("mxfp8", 12, "mm16_mxfp8", 32, 6_912),
         ("q8_0", 15, "mm16_q8_0", 32, 6_912),
         ("q4_0", 16, "mm16_q4_0", 32, 6_912),
+        ("rocmfp4", 16, "mm16_rocmfp4", 32, 6_912),
+        ("rocmfp4_fast", 16, "mm16_rocmfp4_fast", 32, 6_912),
+        ("rocmfp2", 16, "mm16_rocmfp2", 32, 6_912),
+        ("rocmfp4", 33, "mm64_rocmfp4", 16, 18_432),
+        ("rocmfp4_fast", 33, "mm64_rocmfp4_fast", 16, 18_432),
+        ("rocmfp2", 33, "mm64_rocmfp2", 16, 18_432),
         ("int4_g32", 17, "mm32_int4_g32", 16, 13_824),
         ("int4_g32", 33, "mm64_int4_g32", 16, 18_432),
         ("bf16", 32, "mm32_bf16", 16, 7_680),
@@ -284,11 +306,7 @@ fn small_tile_select() {
         assert_eq!(step.rule, "mm_metal", "{fname} m={m}");
         assert_eq!(step.kernel.source().entry(), want_entry, "{fname} m={m}");
         assert_eq!(step.kernel.needs().group_bytes, want_smem, "{fname} m={m}");
-        let launch = step.kernel.launches(step).remove(0);
-        let Shape::Grid { across, .. } = launch.shape else {
-            panic!("grid launch");
-        };
-        assert_eq!(across, want_across, "{fname} m={m}");
+        assert_eq!(grid(step).0, want_across, "{fname} m={m}");
     }
     // BF16 wins exact mode and yields under Bf16 compute.
     let dev_f32 = Device::guess(&host()).on(m4.clone()).pinned(pins("bf16"));
@@ -317,7 +335,7 @@ fn small_tile_select() {
     let s_m2 = &lower(&g, 0, &[(Rows, 64)], &dev_bf(bf_plat)).unwrap().steps[0];
     assert_eq!(s_m2.kernel.source().entry(), "mm64_bf16_h16");
     // Metal 4 tensor_ops selection under Compute::Bf16, fallback under Exact.
-    let mut tx_p = common::m5_max();
+    let mut tx_p = m5_max();
     tx_p.limits.msl_bfloat = true;
     let g2 = vocab(2048, 2048, 2048, 0);
     for (m, want) in [

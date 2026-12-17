@@ -172,6 +172,7 @@ fn post(content_type: &str, body: Vec<u8>, strict: bool) -> (u16, Value) {
         query,
         headers,
         body,
+        ..Request::default()
     };
     json_of(edits(&Pixel, &req, &Served { strict, ..SERVED }))
 }

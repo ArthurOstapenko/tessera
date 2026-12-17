@@ -7,7 +7,12 @@ use tessera_lower::{Loaded, Plan, Slot};
 use tessera_mem::{Buffer, View, ViewMut};
 
 mod fill;
+mod scratch;
+#[cfg(test)]
+mod scratch_test;
 mod stage;
+pub use scratch::SCRATCH_ROUNDING;
+pub(crate) use scratch::{scratch_needs, scratch_size};
 pub use stage::check_repack_alloc;
 
 /// Bytes a buffer holds at least, as zero-byte allocations fail.
@@ -582,64 +587,6 @@ impl Held {
         var_only && entries.len() == 1 && !self.var_weights.contains_key(&(weight, part, bytes))
     }
 
-    /// Whether `plan` grows a large scratch slot past 256 MiB.
-    pub fn grows_large_scratch(&self, plan: &Plan) -> bool {
-        let grows = |(key, idx, bytes)| {
-            bytes > SCRATCH_STEP_AT && self.scratch_held(key, idx).is_some_and(|h| h < bytes)
-        };
-        scratch_needs(plan).into_iter().any(grows)
-    }
-
-    /// Bytes of scratch slot `idx` under `key`, if held.
-    pub(crate) fn scratch_held(&self, key: (u32, bool), idx: usize) -> Option<usize> {
-        let at = *self.scratch.get(&key)?.get(idx)?;
-        Some(self.all[at].bytes())
-    }
-
-    /// Retires held scratch buffers before allocating larger replacements.
-    pub fn drop_scratch(&mut self, retired: &mut Vec<Buffer>) {
-        if self.scratch.is_empty() {
-            return;
-        }
-        self.scratch.clear();
-        self.bound.clear();
-        self.compact(retired);
-    }
-
-    /// Reuses a scratch or control buffer, growing in place.
-    fn bind_scratch(
-        &mut self,
-        (zone, control): (u32, bool),
-        slot: usize,
-        bytes: usize,
-        alloc: &mut impl FnMut(u32, usize, Holds) -> Result<Buffer, Error>,
-        retired: &mut Vec<Buffer>,
-    ) -> Result<usize, Error> {
-        let holds = if control {
-            Holds::Control
-        } else {
-            Holds::Other
-        };
-        let slots = self.scratch.entry((zone, control)).or_default();
-        if let Some(&at) = slots.get(slot) {
-            if self.all[at].bytes() >= bytes {
-                return Ok(at);
-            }
-            // Scratch grows in steps, so a growing context reuses it.
-            let want = scratch_size(bytes);
-            let fresh = alloc(zone, want, holds)?;
-            retired.push(std::mem::replace(&mut self.all[at], fresh));
-            self.generation = self.generation.wrapping_add(1);
-            return Ok(at);
-        }
-        let want = scratch_size(bytes);
-        let at = self.all.len();
-        self.all.push(alloc(zone, want, holds)?);
-        self.generation = self.generation.wrapping_add(1);
-        slots.push(at);
-        Ok(at)
-    }
-
     /// Moves unreferenced buffers in `all` into `retired`.
     pub fn compact(&mut self, retired: &mut Vec<Buffer>) {
         let mut keep = vec![false; self.all.len()];
@@ -789,6 +736,43 @@ impl Held {
         fits.then_some(first.buffer)
     }
 
+    /// Dedicated kept buffer that `bind_kept` replaces rather than reuses.
+    fn dedicated_kept(&self, entries: &[(u32, usize, usize)]) -> Option<Place> {
+        let old = (entries.len() == 1)
+            .then(|| self.kept.get(&entries[0].0).copied())
+            .flatten()?;
+        let lone = self
+            .kept
+            .values()
+            .filter(|p| p.buffer == old.buffer)
+            .count()
+            == 1;
+        lone.then_some(old)
+    }
+
+    /// Dedicated kept buffers that `bind_sized` will replace.
+    pub fn replaced_kept(&self, plan: &Plan) -> Vec<&Buffer> {
+        let mut kept: Vec<Vec<(u32, usize)>> = vec![Vec::new(); plan.buffers.len()];
+        for &(index, slot) in &plan.kept {
+            kept[slot.buffer as usize].push((index, slot.start()));
+        }
+        let mut out = Vec::new();
+        for (b, &bytes) in plan.buffers.iter().enumerate() {
+            if kept[b].is_empty() {
+                continue;
+            }
+            let zone = plan.zone(b as u32);
+            let entries = kept_spans(&mut kept[b], bytes);
+            let need = bytes.max(LEAST);
+            if self.match_kept_buf(zone, need, &entries).is_none()
+                && let Some(old) = self.dedicated_kept(&entries)
+            {
+                out.push(&self.all[old.buffer]);
+            }
+        }
+        out
+    }
+
     /// Reuses a matching kept arena, else copies live bytes.
     fn bind_kept(
         &mut self,
@@ -810,18 +794,10 @@ impl Held {
             }
         }
         // Replace dedicated mapped buffers in place to avoid peak spikes.
-        let reuse = (entries.len() == 1)
-            .then(|| self.kept.get(&entries[0].0).copied())
-            .flatten();
-        let at = match reuse.filter(|old| {
-            self.all[old.buffer].backing().mapped().is_some()
-                && self
-                    .kept
-                    .values()
-                    .filter(|p| p.buffer == old.buffer)
-                    .count()
-                    == 1
-        }) {
+        let at = match self
+            .dedicated_kept(entries)
+            .filter(|old| self.all[old.buffer].backing().mapped().is_some())
+        {
             Some(old) => {
                 self.all[old.buffer] = buf;
                 *replaced = true;
@@ -889,31 +865,6 @@ impl Held {
     }
 }
 
-const SCRATCH_STEP_AT: usize = 256 << 20;
-const SCRATCH_STEP: usize = 64 << 20;
-/// The most `scratch_size` adds to one arena.
-pub const SCRATCH_ROUNDING: usize = if SCRATCH_STEP > SCRATCH_STEP_AT / 2 {
-    SCRATCH_STEP
-} else {
-    SCRATCH_STEP_AT / 2
-};
-
-/// Each scratch buffer of `plan`: slot key, index, bytes.
-pub(crate) fn scratch_needs(plan: &Plan) -> Vec<((u32, bool), usize, usize)> {
-    let special = special_buffers(plan);
-    let mut seen: HashMap<(u32, bool), usize> = HashMap::new();
-    let mut needs = Vec::new();
-    for (b, &bytes) in plan.buffers.iter().enumerate() {
-        if !special[b] {
-            let key = (plan.zone(b as u32), is_control(plan, b));
-            let idx = seen.entry(key).or_insert(0);
-            needs.push((key, *idx, bytes));
-            *idx += 1;
-        }
-    }
-    needs
-}
-
 /// Groups `plan`'s weight entries by buffer index.
 fn plan_weight_entries(plan: &Plan) -> WeightEntries {
     weight_entries(plan, |l| l.bytes()).0
@@ -960,16 +911,6 @@ pub(crate) fn remap_reads(plan: &mut Plan, remap: &HashMap<(u32, usize), (u32, u
 /// Whether plan buffer `b` holds host inputs.
 pub(crate) fn is_control(plan: &Plan, b: usize) -> bool {
     plan.inputs.iter().any(|s| s.buffer as usize == b)
-}
-
-/// Rounds scratch bytes past 256 MiB in 64 MiB steps.
-pub(crate) fn scratch_size(bytes: usize) -> usize {
-    let need = bytes.max(LEAST);
-    if need <= SCRATCH_STEP_AT {
-        need.next_power_of_two()
-    } else {
-        need.next_multiple_of(SCRATCH_STEP)
-    }
 }
 
 /// Computes each kept entry's byte span within its arena.

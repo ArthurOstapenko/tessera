@@ -7,23 +7,26 @@ use super::draft::{
     split_links,
 };
 use super::generate::{
-    VISION_PATH, attach_kv, check_lowering, config_with_vision, resolve_kv, warm_spec_cap,
+    VISION_PATH, agree_verdict, check_lowering, config_with_vision, kv_ready_with, ready_ranks,
+    resolve_kv, warm_spec_cap,
 };
 use super::tune::{ReloadMode, Served, Tuner, reopen};
 use super::{Entry, Flag, Load, Pick, phase};
+use crate::lower::{ReloadPlan, only_live_spec, reload_plan, without_spec};
 use crate::ranks::{Grids, Links};
 use crate::start::Options;
 use std::sync::Arc;
 use std::time::Instant;
 use tessera_bundle::mtp::Mtp;
 use tessera_bundle::{Bundle, Weights};
+use tessera_engine::kv::KvConfig;
 use tessera_engine::note;
+use tessera_engine::progress::Progress;
 use tessera_engine::{
     BatchDfly, BatchMtp, CostModel, DflyDrafter, DflySpeculate, Drafter, DualSelector,
     DualSpeculate, Engine, Graph, Knobs, MtpDrafter, MtpSpeculate, Pins, Place, PleConfig, Probe,
     Recipe, Settings, SpecLen,
 };
-use tessera_tasks::tune::{ReloadPlan, only_live_spec, reload_plan, without_spec};
 
 super::entry!(Entry {
     task: "generate",
@@ -229,8 +232,15 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
     let res = (o.slots * (pair.draft_k + 1), drafter.held_bytes(), |p| {
         drafter.peak_bytes(p)
     });
-    let (mut engine, target, recipe) =
-        open_target(load, target_links, pair.target, s, &Knobs::default(), res)?;
+    let (mut engine, target, recipe) = open_target(
+        load,
+        target_links,
+        pair.target,
+        s,
+        &Knobs::default(),
+        res,
+        None,
+    )?;
     let (secs, dev, dk, slots) = (
         b.start.elapsed().as_secs_f64(),
         engine.device(),
@@ -301,7 +311,7 @@ struct Kept<'a> {
     recipe: Recipe,
     draft_recipe: Recipe,
     draft_custom: bool,
-    mtp_kv: bool,
+    mtp_kv: Option<KvConfig>,
     layer: &'a Layer,
 }
 
@@ -402,8 +412,8 @@ fn serve_mtp(
             drop(drafter);
             let open_d = |r: &Recipe| {
                 let mut d = open_mtp_at(o, None, kept.layer, r, settings)?;
-                if kept.mtp_kv {
-                    attach_mtp_kv(o, settings, &engine, &mut d)?;
+                if let Some(cfg) = &kept.mtp_kv {
+                    attach_mtp_kv(&engine, &mut d, cfg)?;
                 }
                 warm_mtp(o, &mut d, max_mtp)?;
                 Ok(d)
@@ -434,7 +444,7 @@ fn serve_mtp(
             let fb = fallback;
             fallback = true;
             let parts = (&kept.graph, &kept.weights, kept.ple.as_ref());
-            let mut engine = open_engine(o, None, parts, r, settings)?;
+            let mut engine = open_engine(o, None, parts, r, settings, None)?;
             let dr = if fb {
                 kept.draft_recipe.clone()
             } else if let Some(dr) = explicit_draft {
@@ -447,15 +457,15 @@ fn serve_mtp(
                 kept.draft_recipe.clone()
             };
             let mut drafter = open_mtp_at(o, None, kept.layer, &dr, settings)?;
-            if engine.with_host_kv(&mut saved, |e| attach_kv(o, settings, e))? && o.slots > 1 {
-                attach_mtp_kv(o, settings, &engine, &mut drafter)?;
-            }
+            let mtp_kv = engine.with_host_kv(&mut saved, |e| {
+                ready_mtp_kv(o, settings, e, &mut drafter, &Progress::default())
+            })?;
             warm_mtp(o, &mut drafter, max_mtp)?;
-            Ok((engine, drafter, dr))
+            Ok((engine, drafter, dr, mtp_kv))
         };
-        let (now, dr, err);
-        ((engine, drafter, dr), now, err) = reopen(&kept.recipe, asked.recipe, open)?;
-        (kept.recipe, kept.draft_recipe) = (now, dr);
+        let (now, dr, mtp_kv, err);
+        ((engine, drafter, dr, mtp_kv), now, err) = reopen(&kept.recipe, asked.recipe, open)?;
+        (kept.recipe, kept.draft_recipe, kept.mtp_kv) = (now, dr, mtp_kv);
         if err.is_none() && explicit_draft.is_some() {
             kept.draft_custom = !reset;
         }
@@ -486,20 +496,52 @@ fn warm_mtp(o: &Options, mtp: &mut MtpDrafter, max_rows: usize) -> Result<(), St
     Ok(())
 }
 
-/// Attaches a companion KV store to the MTP drafter.
-fn attach_mtp_kv(
+/// Attaches agreed target and companion MTP KV stores across ranks.
+pub(super) fn ready_mtp_kv(
     o: &Options,
     settings: &Settings,
-    engine: &Engine,
+    engine: &mut Engine,
     drafter: &mut MtpDrafter,
-) -> Result<(), String> {
+    p: &Progress,
+) -> Result<Option<KvConfig>, String> {
+    let cfg = kv_ready_with((o, p), resolve_kv(o, settings, engine), engine)?;
+    ready_mtp_peer(o, engine, drafter, cfg, p)
+}
+
+/// Attaches companion MTP KV and agrees on the verdict.
+pub(super) fn ready_mtp_peer(
+    o: &Options,
+    engine: &mut Engine,
+    drafter: &mut MtpDrafter,
+    cfg: Option<KvConfig>,
+    p: &Progress,
+) -> Result<Option<KvConfig>, String> {
+    let mtp_cfg = cfg.filter(|_| o.slots > 1 && engine.host_tier_info().is_none());
+    let want = u8::from(mtp_cfg.is_some());
+    let said = engine.exchange(&[want]).map_err(|e| e.to_string())?;
+    let wants: Vec<u8> = said
+        .iter()
+        .map(|m| m.first().copied().unwrap_or(0))
+        .collect();
+    if !wants.iter().all(|&w| w == want) {
+        return Err(format!("mtp kv store: ranks differ, active {wants:?}"));
+    }
+    if let Some(cfg) = &mtp_cfg {
+        let attached = attach_mtp_kv(engine, drafter, cfg);
+        agree_verdict(engine, &attached)?;
+        ready_ranks(o, engine, p)?;
+        attached?;
+    }
+    Ok(mtp_cfg)
+}
+
+/// Attaches a companion KV store to the MTP drafter.
+fn attach_mtp_kv(engine: &Engine, drafter: &mut MtpDrafter, cfg: &KvConfig) -> Result<(), String> {
     use tessera_engine::kv::StoreKind::{Ram, Remote, Ssd};
     if engine.host_tier_info().is_some() {
         return Ok(());
     }
-    let Some(mut cfg) = resolve_kv(o, settings, engine)? else {
-        return Ok(());
-    };
+    let mut cfg = cfg.clone();
     for tier in &mut cfg.tiers {
         match &mut tier.store {
             Ssd { path, bytes, .. } => {
@@ -553,11 +595,8 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let (v, held) = (o.slots.saturating_mul(depth + 1), drafter.held_bytes());
     let res = (v, held, |pre| drafter.peak_bytes(depth, pre));
     let (mut engine, mut target, recipe) =
-        open_target(load, target_links, target, s, &Knobs::default(), res)?;
-    let mtp_kv = attach_kv(o, &settings, &mut engine)? && o.slots > 1;
-    if mtp_kv {
-        attach_mtp_kv(o, &settings, &engine, &mut drafter)?;
-    }
+        open_target(load, target_links, target, s, &Knobs::default(), res, None)?;
+    let mtp_kv = ready_mtp_kv(o, &settings, &mut engine, &mut drafter, &o.progress)?;
     let secs = b.start.elapsed().as_secs_f64();
     let (dev, lyr, slots) = (engine.device(), layer.layer, o.slots);
     note!(
@@ -674,10 +713,9 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         &settings,
         &spec_defaults,
         (v, held, peak),
+        None,
     )?;
-    if attach_kv(o, &settings, &mut engine)? && o.slots > 1 {
-        attach_mtp_kv(o, &settings, &engine, &mut mtp)?;
-    }
+    let _ = ready_mtp_kv(o, &settings, &mut engine, &mut mtp, &o.progress)?;
     let seconds = b.start.elapsed().as_secs_f64();
     note!(
         o.progress,

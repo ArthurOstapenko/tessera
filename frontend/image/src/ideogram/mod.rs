@@ -249,7 +249,7 @@ pub(crate) fn tiled_blocks(user: &Knobs, chip: &str) -> bool {
 
 /// Returns the request cancellation once the client has left.
 pub(crate) fn wanted(client: Option<&tessera_http::Peer>) -> Result<(), tessera_tasks::Error> {
-    if client.is_some_and(tessera_http::Peer::left) {
+    if client.is_some_and(tessera_http::Peer::disconnected) {
         return Err(
             crate::http::Refused::new(499, "client_closed_request", "the client left").into(),
         );

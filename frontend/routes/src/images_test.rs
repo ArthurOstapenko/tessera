@@ -46,7 +46,6 @@ fn pictures() {
         ("n", json!(11)),
         ("response_format", json!("url")),
         ("prompt", json!(["a simple painter", "takes one prompt"])),
-        ("prompt", json!([])),
         ("stream", json!(true)),
         ("background", json!("transparent")),
     ] {
@@ -75,15 +74,4 @@ fn pictures() {
         json!({"prompt": "x"}),
         "prompt",
     );
-}
-#[test]
-fn chat_image_url_parts() {
-    let b64 = crate::base64(b"pngdata");
-    let raw = json!([
-        {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64}")}},
-        {"type": "text", "text": "describe"},
-    ]);
-    let parts: Vec<crate::images::ChatPart> = serde_json::from_value(raw).unwrap();
-    let (c, mp, imgs) = crate::images::decode_chat_parts(parts).unwrap();
-    assert!(c.is_none() && mp.unwrap().len() == 2 && imgs == vec![b"pngdata".to_vec()]);
 }

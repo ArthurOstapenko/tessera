@@ -101,9 +101,10 @@ jobs:
     needs: changes
     if: needs.changes.outputs.reuse != 'true'
     # The org's build-pool runners for this org's branches (medium tier: stickler
-    # occasionally exceeds the sm pod memory limit and gets OOM-killed). A fork's
-    # code runs on a hosted runner instead.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_X64)['ci-lint'] || fromJSON(vars.RUNNERS_X64).default) || fromJSON(vars.RUNNERS_X64 || '{}').fork || 'ubuntu-latest' }}
+    # occasionally exceeds the sm pod memory limit and gets OOM-killed). The tier
+    # is set here, not in RUNNERS_X64, so it changes with the stickler version.
+    # A fork's code runs on a hosted runner instead.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON('["cpu","x64","md"]') || fromJSON(vars.RUNNERS_X64 || '{}').fork || 'ubuntu-latest' }}
     permissions:
       contents: read
       actions: write
@@ -138,7 +139,7 @@ jobs:
           tools/scripts/install-test.sh
           tools/scripts/release-check-test.sh
       - id: stickler
-        uses: kindlingai/tessera-stickler@a67bcc65e8c32ab5c3142ca6d9099836aef395b9 # tessera-stickler#66
+        uses: kindlingai/tessera-stickler@df792113b234a38569939768f093f240f43cb1f7 # v0.4.31
         with:
           exclude: simcheck
           artifact-name: checks-stickler
@@ -171,7 +172,7 @@ jobs:
       # rustc needs a C toolchain to link build scripts.
       - if: runner.environment == 'self-hosted'
         run: command -v cc >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends build-essential; }
-      - uses: kindlingai/tessera-stickler@a67bcc65e8c32ab5c3142ca6d9099836aef395b9 # tessera-stickler#66
+      - uses: kindlingai/tessera-stickler@df792113b234a38569939768f093f240f43cb1f7 # v0.4.31
         with:
           include: none
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -422,7 +423,7 @@ jobs:
 
   similarity:
     # Near-copies of code (stickler simcheck) on PRs with code, lint.toml, or
-    # allow.toml changes. Cache warming on main runs in simcheck-warm.yml.
+    # allow.toml changes. simcheck-warm.yml fills the embedding cache in R2.
     needs: changes
     if: github.event_name == 'pull_request' && needs.changes.outputs.similarity == 'true'
     # The org's build-pool runners for this org's branches (medium tier: peaks at
@@ -434,10 +435,12 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - uses: kindlingai/tessera-stickler@a67bcc65e8c32ab5c3142ca6d9099836aef395b9 # tessera-stickler#66
+      - uses: kindlingai/tessera-stickler@df792113b234a38569939768f093f240f43cb1f7 # v0.4.31
         with:
           include: simcheck
           artifact-name: checks-simcheck
+          # Public read-only R2 endpoint (hardcoded so fork PRs work when vars.* are withheld).
+          simcheck-cache-url: https://sccache-ci.kindlingai.dev/tessera-sccache-ci/simcheck/simck003
 
   platforms:
     # The platform table and planned kernels against nvcc, cuobjdump, and

@@ -47,13 +47,7 @@ pub(crate) fn decide_plan(
         (Err(Error::Lower(_)), Err(e)) | (Err(e), _) | (_, Err(e)) => (0, Some(e)),
     };
     let votes = match control {
-        Some(c) => c
-            .exchange(&[vote])
-            .map_err(RunError::from)?
-            .iter()
-            .map(|p| (p.len() == 1).then(|| p[0]))
-            .collect::<Option<Vec<u8>>>()
-            .unwrap_or_default(),
+        Some(c) => byte_votes(c, vote)?,
         None => vec![vote],
     };
     let all = |bit| !votes.is_empty() && votes.iter().all(|v| v & bit != 0);
@@ -63,6 +57,17 @@ pub(crate) fn decide_plan(
         (true, false) => Ok(false),
         (false, false) => Err(err.unwrap_or_else(|| RunError::OutputsDisagree.into())),
     }
+}
+
+/// Each rank's one-byte vote, empty when any rank sent more.
+fn byte_votes(c: &mut (dyn Transport + '_), vote: u8) -> Result<Vec<u8>, Error> {
+    let parts = c.exchange(&[vote]).map_err(RunError::from)?;
+    let one = |p: &Vec<u8>| (p.len() == 1).then(|| p[0]);
+    Ok(parts
+        .iter()
+        .map(one)
+        .collect::<Option<_>>()
+        .unwrap_or_default())
 }
 
 /// True when every buffer touched by `steps` is queue-safe.
@@ -119,6 +124,11 @@ impl Engine {
     /// Stores state after the last verify's first `rows` rows.
     pub fn commit(&mut self, rows: usize) -> Result<(), Error> {
         self.require_synced()?;
+        if let Some(vrows) = self.bounded_verify.take()
+            && let Some(b) = &mut self.bounded
+        {
+            b.commit_chunk(&vrows[..rows.min(vrows.len())]);
+        }
         let Some(v) = self.verified.take() else {
             return Ok(());
         };
@@ -132,6 +142,16 @@ impl Engine {
     /// Stores state for each verified row where `keep[i]` is true.
     pub fn commit_rows(&mut self, keep: &[bool]) -> Result<(), Error> {
         self.require_synced()?;
+        if let Some(vrows) = self.bounded_verify.take()
+            && let Some(b) = &mut self.bounded
+        {
+            let kept: Vec<Row> = vrows
+                .iter()
+                .zip(keep.iter())
+                .filter_map(|(&r, &k)| k.then_some(r))
+                .collect();
+            b.commit_chunk(&kept);
+        }
         let Some(v) = self.verified.take() else {
             return Ok(());
         };
@@ -196,18 +216,9 @@ impl Engine {
         };
         let agreed = match self.control.as_mut().filter(|_| sync) {
             Some(c) => {
-                let vs = c
-                    .exchange(&[fast])
-                    .map_err(RunError::from)?
-                    .iter()
-                    .map(|p| (p.len() == 1).then(|| p[0]))
-                    .collect::<Option<Vec<u8>>>()
-                    .unwrap_or_default();
-                (!vs.is_empty() && vs.iter().all(|&v| v == FAST_OFF))
-                    .then_some(false)
-                    .or_else(|| {
-                        (!vs.is_empty() && vs.iter().all(|&v| v == FAST_ON)).then_some(true)
-                    })
+                let vs = byte_votes(c.as_mut(), fast)?;
+                let all = |want| !vs.is_empty() && vs.iter().all(|&v| v == want);
+                (all(FAST_OFF) || all(FAST_ON)).then(|| all(FAST_ON))
             }
             None => (fast != NEED_BOTH).then_some(fast == FAST_ON),
         };
@@ -233,42 +244,6 @@ impl Engine {
         let last = [rows.len() as u32 - 1];
         let (ids, taps) = self.launch_local(rows, &last, Head::Full(None), true, false)?;
         Ok((ids[0], taps.expect("taps were asked for")))
-    }
-
-    /// Runs `rows` locally: the `first` outputs, and taps if asked.
-    pub(crate) fn tapped(
-        &mut self,
-        rows: &[Row],
-        picks: &[u32],
-        (head, peek): (Head, bool),
-        first: &[Role],
-        taps: bool,
-        on_taps: Option<tessera_engine_hooks::TapCb<'_>>,
-    ) -> Result<(Vec<Slot>, Option<TapsBuf>), Error> {
-        let width = taps
-            .then(|| self.taps.ok_or(Error::Taps))
-            .transpose()?
-            .unwrap_or(0);
-        let roles = [first, &[Role::Taps][..taps as usize]].concat();
-        let wants = Wants::roles(&self.graph, self.full, &roles);
-        // Outputs come in the entry's order.
-        let order = &self.graph.entries[self.full].outputs;
-        let wanted = order.iter().filter(|o| roles.contains(&o.role));
-        let at = |role| wanted.clone().position(|o| o.role == role).unwrap_or(0);
-        let places: Vec<usize> = roles.iter().map(|&r| at(r)).collect();
-        let tap_cb = on_taps.filter(|_| taps).map(|cb| (places[first.len()], cb));
-        let tessera_run::SliceOut::Done(outputs) =
-            self.run_sliced(rows, picks, head, wants, peek, 1, tap_cb)?
-        else {
-            unreachable!("single slice never suspends")
-        };
-        let buf = taps
-            .then(|| self.taps_buf(outputs[places[first.len()]], rows.len(), width))
-            .transpose()?;
-        Ok((
-            places[..first.len()].iter().map(|&i| outputs[i]).collect(),
-            buf,
-        ))
     }
 
     /// Wraps a tap output slot on device or host.
@@ -384,60 +359,6 @@ impl Engine {
             None
         };
         Ok((ids, lps))
-    }
-
-    /// Picks top-1 tokens and optional log-probs via shared unembed.
-    pub(crate) fn pick_hidden_ext(
-        &mut self,
-        h_addr: Option<u64>,
-        h_host: Option<&[f32]>,
-        rows: usize,
-        vocab_limit: Option<usize>,
-        want_lp: bool,
-    ) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
-        let (width, filled, in_slot, out_slot, logits_slot) =
-            self.plan_unembed(rows, vocab_limit, want_lp)?;
-        if let Some(addr) = h_addr {
-            copy_pad_rows(&mut *self.runner, in_slot, addr, (0, rows, filled, width))?;
-        } else if let Some(floats) = h_host {
-            if floats.len() != rows * width {
-                return Err(Error::Rows);
-            }
-            let mut buf = Vec::with_capacity(filled * width);
-            buf.extend_from_slice(floats);
-            let last = &floats[(rows - 1) * width..];
-            for _ in rows..filled {
-                buf.extend_from_slice(last);
-            }
-            let tensor = Tensor::f32(vec![filled, width], buf);
-            self.runner.write(in_slot, tensor.view())?;
-        } else {
-            return Err(Error::Rows);
-        }
-        self.finish_unembed(rows, filled, out_slot, logits_slot)
-    }
-
-    /// Picks top-1 tokens for scattered device hidden rows.
-    pub(crate) fn pick_hidden_rows(
-        &mut self,
-        addrs: &[u64],
-        vocab_limit: Option<usize>,
-        want_lp: bool,
-    ) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
-        let rows = addrs.len();
-        if rows == 0 {
-            return Err(Error::Rows);
-        }
-        if rows == 1 {
-            return self.pick_hidden_ext(Some(addrs[0]), None, 1, vocab_limit, want_lp);
-        }
-        let (width, filled, in_slot, out_slot, logits_slot) =
-            self.plan_unembed(rows, vocab_limit, want_lp)?;
-        for (i, &addr) in addrs.iter().enumerate() {
-            let pad_to = if i + 1 == rows { filled } else { i + 1 };
-            copy_pad_rows(&mut *self.runner, in_slot, addr, (i, 1, pad_to, width))?;
-        }
-        self.finish_unembed(rows, filled, out_slot, logits_slot)
     }
 
     /// Routed `(experts, top_k)` for MoE targets, if any.
@@ -568,19 +489,51 @@ impl Hooks for Engine {
         h_addr: Option<u64>,
         h_host: Option<&[f32]>,
         rows: usize,
-        vocab: Option<usize>,
-        with_lp: bool,
+        vocab_limit: Option<usize>,
+        want_lp: bool,
     ) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
-        Engine::pick_hidden_ext(self, h_addr, h_host, rows, vocab, with_lp)
+        let (width, filled, in_slot, out_slot, logits_slot) =
+            self.plan_unembed(rows, vocab_limit, want_lp)?;
+        if let Some(addr) = h_addr {
+            copy_pad_rows(&mut *self.runner, in_slot, addr, (0, rows, filled, width))?;
+        } else if let Some(floats) = h_host {
+            if floats.len() != rows * width {
+                return Err(Error::Rows);
+            }
+            let mut buf = Vec::with_capacity(filled * width);
+            buf.extend_from_slice(floats);
+            let last = &floats[(rows - 1) * width..];
+            for _ in rows..filled {
+                buf.extend_from_slice(last);
+            }
+            let tensor = Tensor::f32(vec![filled, width], buf);
+            self.runner.write(in_slot, tensor.view())?;
+        } else {
+            return Err(Error::Rows);
+        }
+        self.finish_unembed(rows, filled, out_slot, logits_slot)
     }
 
     fn pick_hidden_rows(
         &mut self,
         addrs: &[u64],
-        vocab: Option<usize>,
-        with_lp: bool,
+        vocab_limit: Option<usize>,
+        want_lp: bool,
     ) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
-        Engine::pick_hidden_rows(self, addrs, vocab, with_lp)
+        let rows = addrs.len();
+        if rows == 0 {
+            return Err(Error::Rows);
+        }
+        if rows == 1 {
+            return self.pick_hidden_ext(Some(addrs[0]), None, 1, vocab_limit, want_lp);
+        }
+        let (width, filled, in_slot, out_slot, logits_slot) =
+            self.plan_unembed(rows, vocab_limit, want_lp)?;
+        for (i, &addr) in addrs.iter().enumerate() {
+            let pad_to = if i + 1 == rows { filled } else { i + 1 };
+            copy_pad_rows(&mut *self.runner, in_slot, addr, (i, 1, pad_to, width))?;
+        }
+        self.finish_unembed(rows, filled, out_slot, logits_slot)
     }
 
     fn moe_shape(&self) -> Option<(usize, usize)> {
@@ -608,11 +561,11 @@ impl Hooks for Engine {
     }
 
     fn min_pool_pages(&self) -> usize {
-        self.min_pool_pages()
+        self.min_pool_pages
     }
 
     fn max_pool_pages(&self) -> usize {
-        self.max_pool_pages()
+        self.max_pool_pages
     }
 
     fn resize_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error> {
@@ -647,23 +600,30 @@ impl Hooks for Engine {
     }
 
     fn set_slot_visual_local(&mut self, slot: u32, visual: Option<crate::VisualPrompt>) {
-        Engine::set_slot_visual_local(self, slot, visual);
+        if let Some(cell) = self.slot_visual.get_mut(slot as usize) {
+            *cell = visual;
+        }
     }
 
     fn take_slot_visual_local(&mut self, slot: u32) -> Option<crate::VisualPrompt> {
-        Engine::take_slot_visual_local(self, slot)
+        self.slot_visual
+            .get_mut(slot as usize)
+            .and_then(Option::take)
     }
 
     fn clear_slot_visual_local(&mut self, slot: u32) {
-        Engine::clear_slot_visual_local(self, slot);
+        self.set_slot_visual_local(slot, None);
     }
 
     fn has_slot_visual(&self, slot: u32) -> bool {
-        Engine::has_slot_visual(self, slot)
+        self.slot_visual
+            .get(slot as usize)
+            .is_some_and(Option::is_some)
     }
 
     fn slot_visual_cut(&self, slot: u32, len: usize) -> usize {
-        Engine::slot_visual_cut(self, slot, len)
+        let visual = self.slot_visual.get(slot as usize).and_then(Option::as_ref);
+        crate::schedule::visual_cut(visual, len)
     }
 
     fn take_held(&mut self) -> Option<Profile> {
@@ -710,26 +670,8 @@ impl Hooks for Engine {
     }
 
     fn grow_kept(&mut self, kept: &mut Kept, rows: &[Row]) -> Result<(), Error> {
-        self.pending_state_ops.as_ref().ok_or(Error::Wire)?;
-        if self.lanes.is_none() {
-            return Ok(());
-        }
-        self.ensure_kept_plan()?;
-        let lanes = self.lanes.as_mut().expect("lanes");
-        let lead = self.control.as_ref().is_some_and(|c| c.rank() == 0);
-        let runner = &mut self.runner;
-        let copies = kept.grow_rows_tiered(rows, lanes, &mut |kind, pairs| {
-            Ok(runner.move_kv_pages(kind, pairs)?)
-        })?;
-        for &(page, copy, sparse) in &copies {
-            if !runner.copy_kept_pages(page, &[copy], sparse)? {
-                return Err(Error::RowPlace);
-            }
-            if lead {
-                self.pending_copies.push((page, copy, sparse));
-            }
-        }
-        Ok(())
+        self.require_synced()?;
+        self.grow_kept_at(kept, rows, false)
     }
 
     fn copy_kept_pages(
@@ -759,7 +701,16 @@ impl Hooks for Engine {
     }
 
     fn spill_kv(&mut self, kept: Option<&Kept>, slot: u32, history: &[u32], lead: bool) {
-        Engine::spill_kv(self, kept, slot, history, lead)
+        if history.is_empty() {
+            return;
+        }
+        let (Some(d), Some(kept)) = (&self.disk, kept) else {
+            return;
+        };
+        if let Some(pages) = kept.pages(slot) {
+            let pairs = d.spill_pairs(pages, history);
+            let _ = self.disk_exec(tessera_kv::DiskMsg::Save(pairs), lead);
+        }
     }
 
     fn has_ple(&self) -> bool {
@@ -780,7 +731,9 @@ impl Hooks for Engine {
     }
 
     fn kv_prefix_local(&self, tokens: &[u32], skip: usize) -> Option<(usize, usize)> {
-        Engine::kv_prefix_local(self, tokens, skip)
+        self.disk
+            .as_ref()
+            .map(|d| d.prefix_local(tokens, skip, false))
     }
 
     fn load_kv_pages(
@@ -804,7 +757,9 @@ impl Hooks for Engine {
             self.launch_local(rows, &last, Head::Full(None), self.taps.is_some(), false)?;
             return Ok(());
         }
+        self.bounded_local_begin(rows, false)?;
         self.run_local(rows, &[], Head::Full(None), headless, false)?;
+        self.bounded_local_end(rows, false);
         self.report();
         Ok(())
     }
@@ -823,15 +778,21 @@ impl Hooks for Engine {
         let wants = Wants::role(&self.graph, self.full, Role::Taps);
         let both = Wants::roles(&self.graph, self.full, &[Role::Tokens, Role::Taps]);
         let last = [rows.len() as u32 - 1];
-        let slices = if self.control.is_some() { 1 } else { slices };
+        let slices = if self.control.is_some() || self.bounded.is_some() {
+            1
+        } else {
+            slices
+        };
         let use_slice = slices > 1 && self.can_slice_taps(rows, wants, slices);
         if !use_slice && self.prefer_head(rows, &last, wants, both, true)? {
             let (_, buf) = self.launch_local(rows, &last, Head::Full(None), true, false)?;
             return Ok(TapsSlice::Done(buf.expect("taps were asked for")));
         }
         let s = if use_slice { slices } else { 1 };
+        self.bounded_local_begin(rows, false)?;
         match self.run_sliced(rows, &[], Head::Full(None), wants, false, s, None)? {
             tessera_run::SliceOut::Done(outputs) => {
+                self.bounded_local_end(rows, false);
                 let buf = self.taps_buf(outputs[0], rows.len(), width)?;
                 self.report();
                 Ok(TapsSlice::Done(buf))
@@ -909,14 +870,9 @@ impl Hooks for Engine {
             return self.step_taps_last(rows);
         }
         let (param, vocab) = (sampler.device_row(), self.vocab.ok_or(Error::Scores)?);
-        let (out, taps) = self.tapped(
-            rows,
-            &[0],
-            (Head::Full(None), false),
-            &[Role::Logits],
-            true,
-            None,
-        )?;
+        let screen = param.temp.is_finite() && self.screened(1);
+        let head = (Head::Full(None), false);
+        let (out, taps) = self.tapped(rows, &[0], head, &[Role::Logits], (true, screen), None)?;
         let anchor = match self.runner.sample_rows(out[0], vocab, &[param])? {
             Some(ids) => ids[0],
             None => {
@@ -925,7 +881,7 @@ impl Hooks for Engine {
             }
         };
         self.report();
-        Ok((anchor, taps.expect("taps were asked for")))
+        Ok((anchor, taps.expect("taps")))
     }
 
     fn logits_local(
@@ -936,6 +892,14 @@ impl Hooks for Engine {
         peek: bool,
     ) -> Result<(Vec<f32>, usize, Option<TapsBuf>), Error> {
         self.logits_with(rows, picks, taps, peek, None)
+    }
+
+    fn bounded_chunk_cap(&self, slot: u32) -> Option<usize> {
+        Engine::bounded_chunk_cap(self, slot)
+    }
+
+    fn reset_bounded(&mut self, slot: u32) {
+        Engine::reset_slot(self, slot);
     }
 
     fn logits_local_on_taps(

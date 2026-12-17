@@ -11,10 +11,13 @@ use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::lanes::{Lanes, decode_patches, encode_patches};
 use tessera_engine_hooks::sample::{
     DEFAULT_PROMPT_LP_MIB, PromptLpPlan, Sampler, Sampling, Target, accept, prompt_lp_chunk,
-    take_lp,
 };
 use tessera_engine_hooks::{
-    Error, Event, GumbelKey, Head, Hooks, Reason, Request, Row, TapsBuf, TokenLogprob,
+    Error, Event, GumbelKey, Head, Hooks, Reason, Request, TapsBuf, TokenLogprob, prefill_len,
+    split_len,
+};
+pub(crate) use tessera_speculate_core::follow::{
+    FNV_SEED, LoopState, SoloKept, decode_told, fnv_u32, solo_cap, solo_max_ctx, span, take_one,
 };
 use tessera_speculate_core::guided::{GuidedSeq, MAX_FF_BLOCK};
 use tessera_speculate_tree::{MAX_TREE_NODES, SpecTree, TreeConfig};
@@ -33,32 +36,6 @@ const SPEC_REQ_GUIDED_TAG: u32 = 5;
 /// Rounds between cross-rank FNV-1a determinism and stop checks.
 const SYNC_EVERY: usize = 64;
 
-/// Initial FNV-1a seed for cross-rank determinism digests.
-pub(crate) const FNV_SEED: u32 = 2166136261;
-
-/// Mixes `v` into an FNV-1a digest `h`.
-pub(crate) fn fnv_u32(h: &mut u32, v: u32) {
-    for b in v.to_le_bytes() {
-        *h = (*h ^ b as u32).wrapping_mul(16777619);
-    }
-}
-
-/// Appends rows for `tokens` at positions from `start`.
-pub(crate) fn span(
-    rows: &mut Vec<Row>,
-    slot: u32,
-    start: usize,
-    tokens: impl IntoIterator<Item = u32>,
-) {
-    for (i, token) in tokens.into_iter().enumerate() {
-        rows.push(Row {
-            slot,
-            token,
-            position: (start + i) as u32,
-        });
-    }
-}
-
 /// Speculative request with chunk limit, coupling, cap, and tree config.
 pub(crate) struct SpecReq {
     pub(crate) request: Request,
@@ -67,25 +44,6 @@ pub(crate) struct SpecReq {
     pub(crate) draft_temp_cap: Option<f32>,
     pub(crate) tree: Option<TreeConfig>,
     pub(crate) guided: bool,
-}
-
-/// Mapped context limit for slot zero on fixed-pool paged targets.
-pub(crate) fn solo_max_ctx(target: &dyn Hooks) -> usize {
-    let ctx = target.context();
-    target
-        .lanes()
-        .filter(|l| (target.slots() > 1 && l.shared()) || l.split() || l.tiered())
-        .map_or(ctx, |l| ctx.min(l.kv_pages() * l.page))
-}
-
-/// Maps slot zero for a shared paged pool.
-fn solo_cap(target: &mut dyn Hooks) -> usize {
-    let ctx = target.context();
-    match target.lanes_mut() {
-        Some(lanes) if lanes.shared() => ctx.min(lanes.map_solo()),
-        Some(lanes) => ctx.min(lanes.pages() * lanes.page),
-        None => ctx,
-    }
 }
 
 /// Validates a request and broadcasts its header once to followers.
@@ -98,6 +56,9 @@ pub(crate) fn start_req(
     spec_req.request.sampling = spec_req.request.sampling.seeded();
     spec_req.guided = spec_req.request.is_guided();
     let request = &spec_req.request;
+    if target.rank().is_none_or(|r| r == 0) && request.is_cancelled() {
+        return Ok(false);
+    }
     let cap = solo_cap(target);
     if request.tokens.is_empty() || request.tokens.len() > cap {
         let _ = emit(Event::Done(Reason::Context));
@@ -110,41 +71,32 @@ pub(crate) fn start_req(
     target.set_slot_visual(0, request.visual.clone());
     if target.rank() == Some(0) {
         let patches = target.lanes().map(Lanes::pending).unwrap_or_default();
+        let (chunk, gumbel, cap) = (
+            spec_req.chunk.unwrap_or(0) as u32,
+            u32::from(spec_req.gumbel),
+            spec_req.draft_temp_cap,
+        );
+        let (flags, cb) = (
+            gumbel | (u32::from(cap.is_some()) << 1),
+            cap.unwrap_or(0.0).to_bits(),
+        );
         let mut w = Writer(Vec::new());
         if spec_req.guided {
-            let flags =
-                u32::from(spec_req.gumbel) | (u32::from(spec_req.draft_temp_cap.is_some()) << 1);
-            w.u32(SPEC_REQ_GUIDED_TAG)
-                .u32(spec_req.chunk.unwrap_or(0) as u32)
-                .u32(flags)
-                .u32(spec_req.draft_temp_cap.unwrap_or(0.0).to_bits());
-        } else if let Some(tree) = spec_req.tree {
-            let flags = u32::from(spec_req.gumbel)
-                | (u32::from(spec_req.draft_temp_cap.is_some()) << 1)
-                | (u32::from(tree.cost_prune) << 2);
-            w.u32(SPEC_REQ_TREE_TAG)
-                .u32(spec_req.chunk.unwrap_or(0) as u32)
-                .u32(flags)
-                .u32(spec_req.draft_temp_cap.unwrap_or(0.0).to_bits())
-                .u32(tree.budget as u32)
-                .u32(tree.max_width as u32)
-                .u32(tree.max_depth as u32)
-                .u32(tree.temp.to_bits())
-                .u32(tree.gumbel_tau.to_bits())
-                .u32(tree.gumbel_mix.to_bits())
-                .u32(tree.min_prob.to_bits());
-        } else if let Some(cap) = spec_req.draft_temp_cap {
-            w.u32(SPEC_REQ_CAP_TAG)
-                .u32(spec_req.chunk.unwrap_or(0) as u32)
-                .u32(u32::from(spec_req.gumbel))
-                .u32(cap.to_bits());
+            w.u32(SPEC_REQ_GUIDED_TAG).u32(chunk).u32(flags).u32(cb);
+        } else if let Some(t) = spec_req.tree {
+            let tf = flags | (u32::from(t.cost_prune) << 2);
+            w.u32(SPEC_REQ_TREE_TAG).u32(chunk).u32(tf).u32(cb);
+            for v in [t.budget as u32, t.max_width as u32, t.max_depth as u32] {
+                w.u32(v);
+            }
+            for f in [t.temp, t.gumbel_tau, t.gumbel_mix, t.min_prob] {
+                w.u32(f.to_bits());
+            }
+        } else if cap.is_some() {
+            w.u32(SPEC_REQ_CAP_TAG).u32(chunk).u32(gumbel).u32(cb);
         } else {
-            let tag = if spec_req.gumbel {
-                SPEC_REQ_GUMBEL_TAG
-            } else {
-                SPEC_REQ_TAG
-            };
-            w.u32(tag).u32(spec_req.chunk.unwrap_or(0) as u32);
+            let tag = [SPEC_REQ_TAG, SPEC_REQ_GUMBEL_TAG][gumbel as usize];
+            w.u32(tag).u32(chunk);
         }
         request.encode(&mut w);
         encode_patches(&mut w, &patches);
@@ -156,6 +108,19 @@ pub(crate) fn start_req(
 
 type DecodedReq<T> = (SpecReq, Vec<(u32, Vec<u32>)>, T);
 
+fn decode_cap(raw: f32) -> Option<f32> {
+    (raw.is_finite() && raw >= 0.0).then_some(raw)
+}
+
+fn decode_head(r: &mut Reader) -> Option<(usize, u32, Option<f32>)> {
+    let (chunk, flags, raw) = (r.u32()? as usize, r.u32()?, f32::from_bits(r.u32()?));
+    let cap = match (flags & 2) != 0 {
+        true => Some(decode_cap(raw)?),
+        false => None,
+    };
+    Some((chunk, flags, cap))
+}
+
 fn decode_req<T>(
     bytes: &[u8],
     extra: impl FnOnce(&mut Reader) -> Option<T>,
@@ -163,75 +128,51 @@ fn decode_req<T>(
     let mut r = Reader(bytes);
     let tag = r.u32()?;
     let (chunk, gumbel, draft_temp_cap, tree, guided) = match tag {
-        SPEC_REQ_TAG => (r.u32()? as usize, false, None, None, false),
-        SPEC_REQ_GUMBEL_TAG => (r.u32()? as usize, true, None, None, false),
+        SPEC_REQ_TAG | SPEC_REQ_GUMBEL_TAG => (
+            r.u32()? as usize,
+            tag == SPEC_REQ_GUMBEL_TAG,
+            None,
+            None,
+            false,
+        ),
         SPEC_REQ_CAP_TAG => {
-            let chunk = r.u32()? as usize;
-            let gumbel = r.u32()? != 0;
-            let cap = f32::from_bits(r.u32()?);
-            if !cap.is_finite() || cap < 0.0 {
-                return None;
-            }
+            let (chunk, gumbel, cap) = (
+                r.u32()? as usize,
+                r.u32()? != 0,
+                decode_cap(f32::from_bits(r.u32()?))?,
+            );
             (chunk, gumbel, Some(cap), None, false)
         }
         SPEC_REQ_TREE_TAG => {
-            let chunk = r.u32()? as usize;
-            let flags = r.u32()?;
-            let gumbel = (flags & 1) != 0;
-            let raw_cap = f32::from_bits(r.u32()?);
-            let cap = if (flags & 2) != 0 {
-                if !raw_cap.is_finite() || raw_cap < 0.0 {
-                    return None;
-                }
-                Some(raw_cap)
-            } else {
-                None
-            };
-            let budget = r.u32()? as usize;
-            let max_width = r.u32()? as usize;
-            let max_depth = r.u32()? as usize;
-            let temp = f32::from_bits(r.u32()?);
-            let gumbel_tau = f32::from_bits(r.u32()?);
-            let gumbel_mix = f32::from_bits(r.u32()?);
-            let min_prob = f32::from_bits(r.u32()?);
-            let cost_prune = (flags & 4) != 0;
-            if budget <= 1
-                || !temp.is_finite()
-                || !gumbel_tau.is_finite()
-                || !gumbel_mix.is_finite()
-                || !min_prob.is_finite()
-            {
+            let (chunk, flags, cap) = decode_head(&mut r)?;
+            let (b, w, d) = (r.u32()? as usize, r.u32()? as usize, r.u32()? as usize);
+            let f = [r.u32()?, r.u32()?, r.u32()?, r.u32()?].map(f32::from_bits);
+            if b <= 1 || !f.into_iter().all(f32::is_finite) {
                 return None;
             }
             let cfg = TreeConfig {
-                budget: budget.min(MAX_TREE_NODES),
-                max_width: max_width.max(1),
-                max_depth,
-                temp,
-                gumbel_tau,
-                gumbel_mix: gumbel_mix.clamp(0.0, 1.0),
-                min_prob: min_prob.clamp(0.0, 1.0),
-                cost_prune,
+                budget: b.min(MAX_TREE_NODES),
+                max_width: w.max(1),
+                max_depth: d,
+                temp: f[0],
+                gumbel_tau: f[1],
+                gumbel_mix: f[2].clamp(0.0, 1.0),
+                min_prob: f[3].clamp(0.0, 1.0),
+                cost_prune: (flags & 4) != 0,
             };
-            (chunk, gumbel, cap, Some(cfg), false)
+            (chunk, (flags & 1) != 0, cap, Some(cfg), false)
         }
         SPEC_REQ_GUIDED_TAG => {
-            let (chunk, flags, raw_cap) = (r.u32()? as usize, r.u32()?, f32::from_bits(r.u32()?));
-            let cap = if (flags & 2) != 0 {
-                if !raw_cap.is_finite() || raw_cap < 0.0 {
-                    return None;
-                }
-                Some(raw_cap)
-            } else {
-                None
-            };
+            let (chunk, flags, cap) = decode_head(&mut r)?;
             (chunk, (flags & 1) != 0, cap, None, true)
         }
         _ => return None,
     };
-    let request = Request::decode(&mut r)?;
-    let patches = decode_patches(&mut r)?;
-    let policy = extra(&mut r)?;
+    let (request, patches, policy) = (
+        Request::decode(&mut r)?,
+        decode_patches(&mut r)?,
+        extra(&mut r)?,
+    );
     let req = SpecReq {
         request,
         chunk: (chunk > 0).then_some(chunk),
@@ -241,17 +182,6 @@ fn decode_req<T>(
         guided,
     };
     r.is_empty().then_some((req, patches, policy))
-}
-
-/// Decodes rank 0's bytes. Empty bytes dismiss and give None.
-pub(crate) fn decode_told<T>(
-    told: &[u8],
-    decode: impl FnOnce(&[u8]) -> Option<T>,
-) -> Result<Option<T>, Error> {
-    if told.is_empty() {
-        return Ok(None);
-    }
-    decode(told).ok_or(Error::Wire).map(Some)
 }
 
 /// Shared follower outer loop receiving SPMD speculative requests.
@@ -277,29 +207,6 @@ pub(crate) fn follow_loop<T>(
         let res = run(target, req, policy);
         target.clear_slot_visual_local(0);
         res?;
-    }
-}
-
-struct LoopState {
-    stats: SpecStats,
-    sim_emitted: usize,
-    stopped: bool,
-    hash: u32,
-    sampler: Sampler,
-}
-
-impl LoopState {
-    /// Takes `id`, and moves the thinking limit past it.
-    fn take(
-        &mut self,
-        request: &Request,
-        (id, lp): (u32, Option<TokenLogprob>),
-        lead: bool,
-        emit: &mut dyn FnMut(Event) -> bool,
-    ) -> Option<Reason> {
-        self.sampler.saw(&[id]);
-        let counts = (&mut self.stats.emitted, &mut self.stopped);
-        take_lp(request, &mut self.sim_emitted, counts, id, lp, lead, emit)
     }
 }
 
@@ -400,6 +307,11 @@ pub(crate) trait SoloDraft {
     ) -> ((usize, usize), (usize, usize)) {
         ((spec_n, spec_acc), (0, 0))
     }
+
+    /// Slot zero's kept rows, when prefix reuse is on.
+    fn kept(&mut self) -> Option<&mut SoloKept> {
+        None
+    }
 }
 
 /// Shared SPMD speculative decode loop for one sequence.
@@ -459,9 +371,13 @@ pub(crate) fn run_solo<D: SoloDraft>(
                 prompt.extend(forced);
             }
         }
-        let cap = target.lanes().map_or(target.context(), |l| {
-            target.context().min(l.pages() * l.page)
-        });
+        let cap = if target.bounded_chunk_cap(0).is_some() {
+            target.context()
+        } else {
+            target.lanes().map_or(target.context(), |l| {
+                target.context().min(l.pages() * l.page)
+            })
+        };
         if prompt.len() > cap {
             break 'run Some(Reason::Context);
         }
@@ -480,10 +396,14 @@ pub(crate) fn run_solo<D: SoloDraft>(
             None => raw_step.min(n).max(1),
         };
         let need_taps = request.max_tokens.saturating_sub(st.sim_emitted) > 1;
-        let mut pos = 0usize;
+        let (mut pos, split) = drafter.kept().map_or((0, 0), |k| (k.skip, k.split(n)));
+        if pos == 0 {
+            target.reset_bounded(0);
+        }
         let (id, lp, taps) = if let Some(top_n) = request.prompt_logprobs {
             loop {
-                let len = step.min(n - pos);
+                let bcap = target.bounded_chunk_cap(0).unwrap_or(usize::MAX);
+                let len = split_len(n, pos, step.min(bcap).min(n - pos), split);
                 let mut rows = Vec::with_capacity(len);
                 span(&mut rows, 0, pos, prompt[pos..pos + len].iter().copied());
                 let rem = request.max_tokens.saturating_sub(st.sim_emitted);
@@ -514,6 +434,18 @@ pub(crate) fn run_solo<D: SoloDraft>(
                         drafter.on_chunk(target, pos, &prompt, len, taps.expect("taps"))?;
                     }
                     pos += len;
+                    if let Some(k) = drafter.kept() {
+                        k.save(target, pos, n)?;
+                    }
+                    if st.cancelled_at(
+                        target,
+                        &request,
+                        drafter.kept(),
+                        &prompt[..pos],
+                        (lead, ranked),
+                    )? {
+                        return Ok(st.stats);
+                    }
                     continue;
                 }
                 if !plan.need_gen {
@@ -544,12 +476,14 @@ pub(crate) fn run_solo<D: SoloDraft>(
                 break (id, lp, taps);
             }
         } else {
-            let end = match guided.is_some() || sampling {
-                true => n - 1,
-                false => (n - 1) / step * step,
-            };
-            while pos < end {
-                let len = step.min(end - pos);
+            let greedy = guided.is_none() && !sampling;
+            loop {
+                let bcap = target.bounded_chunk_cap(0).unwrap_or(usize::MAX);
+                let take = prefill_len(n, pos, step, greedy).min(bcap);
+                let len = split_len(n, pos, take, split);
+                if pos + len == n {
+                    break;
+                }
                 let mut rows = Vec::with_capacity(len);
                 span(&mut rows, 0, pos, prompt[pos..pos + len].iter().copied());
                 if need_taps {
@@ -559,6 +493,18 @@ pub(crate) fn run_solo<D: SoloDraft>(
                     target.fill_local(&rows)?;
                 }
                 pos += len;
+                if let Some(k) = drafter.kept() {
+                    k.save(target, pos, n)?;
+                }
+                if st.cancelled_at(
+                    target,
+                    &request,
+                    drafter.kept(),
+                    &prompt[..pos],
+                    (lead, ranked),
+                )? {
+                    return Ok(st.stats);
+                }
             }
             let mut last_rows = Vec::with_capacity(n - pos);
             span(&mut last_rows, 0, pos, prompt[pos..].iter().copied());
@@ -583,6 +529,9 @@ pub(crate) fn run_solo<D: SoloDraft>(
                 (ids[0], None, taps)
             }
         };
+        if let Some(k) = drafter.kept() {
+            k.feed(prompt.iter().copied(), n);
+        }
         let mut anchor = if let Some(g) = &mut guided {
             if lead {
                 fnv_u32(&mut st.hash, id);
@@ -626,6 +575,11 @@ pub(crate) fn run_solo<D: SoloDraft>(
         if !ranked && st.stopped {
             return Ok(st.stats);
         }
+        let max_ctx = solo_max_ctx(target);
+        let fixed = guided.as_ref().map_or(0, |g| g.queue().len());
+        if let Some(k) = drafter.kept().filter(|_| n + fixed < max_ctx) {
+            k.save(target, n, n)?;
+        }
         let taps = taps.expect("taps when more tokens follow");
         let at = Prefilled {
             pos,
@@ -636,7 +590,6 @@ pub(crate) fn run_solo<D: SoloDraft>(
         let mut state = drafter.init(target, at)?;
         let mut start = n;
         let mut round = 0usize;
-        let max_ctx = solo_max_ctx(target);
         let q_cap = spec_req
             .chunk
             .unwrap_or(tessera_engine_settings::FAST_MAX_ROWS)
@@ -656,7 +609,8 @@ pub(crate) fn run_solo<D: SoloDraft>(
                 if remaining > 1 {
                     let _ = drafter.draft(target, &mut state, (start, anchor, 0), None)?;
                 }
-                let take_n = q_cap.min(g.queue().len() - 1).max(1);
+                let bcap = target.bounded_chunk_cap(0).unwrap_or(usize::MAX);
+                let take_n = q_cap.min(bcap).min(g.queue().len() - 1).max(1);
                 let chunk = g.drain_front(take_n);
                 let mut rows = Vec::with_capacity(take_n);
                 span(
@@ -676,15 +630,20 @@ pub(crate) fn run_solo<D: SoloDraft>(
                 } else {
                     target.fill_local(&rows)?;
                 }
+                if let Some(k) = drafter.kept() {
+                    k.feed(rows.iter().map(|r| r.token), start + take_n);
+                }
                 start += take_n;
                 anchor = chunk[take_n - 1];
                 continue;
             }
-            let speculate = guided
-                .as_ref()
-                .is_none_or(|g| g.can_speculate(target, sampling));
+            let bcap = target.bounded_chunk_cap(0).unwrap_or(usize::MAX);
+            let speculate = bcap > 1
+                && guided
+                    .as_ref()
+                    .is_none_or(|g| g.can_speculate(target, sampling));
             let draft_rem = if speculate {
-                remaining
+                remaining.min(bcap)
             } else if remaining > 1 {
                 0
             } else {
@@ -763,7 +722,8 @@ pub(crate) fn run_solo<D: SoloDraft>(
             };
             let unguided_cap = remaining
                 .saturating_sub(1)
-                .min(max_ctx.saturating_sub(start + 1));
+                .min(max_ctx.saturating_sub(start + 1))
+                .min(bcap.saturating_sub(1));
             let max_block = unguided_cap.min(MAX_FF_BLOCK);
             let min_left = request.min_tokens.saturating_sub(st.sim_emitted);
             let ban_stop = request.think.is_none();
@@ -913,6 +873,10 @@ pub(crate) fn run_solo<D: SoloDraft>(
             if has_spec {
                 target.commit(accepted + 1)?;
             }
+            if let Some(k) = drafter.kept() {
+                let fed = verify[..=accepted].iter().map(|r| r.token);
+                k.feed(fed, start + verify.len());
+            }
             let verify_ms = verify_t0.elapsed().as_secs_f64() * 1e3;
             let (spec_n, spec_acc) = (plan.spec_count(), plan.spec_accepted(accepted));
             if lead && !st.stopped && spec_n > 0 {
@@ -962,21 +926,4 @@ pub(crate) fn run_solo<D: SoloDraft>(
     }
     target.sync(st.stopped, st.hash)?;
     Ok(st.stats)
-}
-
-/// Takes answer token `id`, and moves the guide past it.
-fn take_one(
-    guided: &mut Option<GuidedSeq>,
-    request: &Request,
-    st: &mut LoopState,
-    (id, lp): (u32, Option<TokenLogprob>),
-    lead: bool,
-    emit: &mut dyn FnMut(Event) -> bool,
-) -> Option<Reason> {
-    let Some(g) = guided else {
-        return st.take(request, (id, lp), lead, emit);
-    };
-    g.take_one(id, lp, request.logprobs, |tok, tlp| {
-        st.take(request, (tok, tlp), lead, emit)
-    })
 }

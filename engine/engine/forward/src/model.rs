@@ -224,10 +224,20 @@ fn sizes_of(
     g: &Graph,
     entry: usize,
     bounded: &[DimName],
-    inputs: &[&[usize]],
+    inputs: &[&Tensor],
+) -> Result<Vec<(DimName, u64)>, Error> {
+    let shapes: Vec<&[usize]> = inputs.iter().map(|t| t.shape.as_slice()).collect();
+    sizes_from_shapes(g, entry, bounded, &shapes)
+}
+
+fn sizes_from_shapes(
+    g: &Graph,
+    entry: usize,
+    bounded: &[DimName],
+    shapes: &[&[usize]],
 ) -> Result<Vec<(DimName, u64)>, Error> {
     let mut sizes: Vec<(DimName, u64)> = Vec::new();
-    for (port, shape) in g.entries[entry].inputs.iter().zip(inputs) {
+    for (port, shape) in g.entries[entry].inputs.iter().zip(shapes) {
         for (axis, n) in port.ty.shape.0.iter().zip(*shape) {
             if let DimExpr::Dim(name) = axis
                 && bounded.contains(name)
@@ -483,8 +493,7 @@ impl Model {
             return Ok(());
         };
         let g = &self.graph;
-        let shapes: Vec<&[usize]> = inputs.iter().map(|t| t.shape.as_slice()).collect();
-        let sizes = sizes_of(g, 0, &self.bounded, &shapes)?;
+        let sizes = sizes_of(g, 0, &self.bounded, inputs)?;
         let (plan, _) = p.plan(g, 0, &sizes, &self.buckets)?;
         p.runner.replan_shared(plan)?;
         Ok(())
@@ -499,7 +508,7 @@ impl Model {
         for &(variant, inputs) in launches {
             p.active = variant;
             let shapes: Vec<&[usize]> = inputs.iter().map(|t| t.shape.as_slice()).collect();
-            let sizes = sizes_of(&self.graph, 0, &self.bounded, &shapes);
+            let sizes = sizes_from_shapes(&self.graph, 0, &self.bounded, &shapes);
             plans.push(sizes.and_then(|s| Ok(p.plan(&self.graph, 0, &s, &self.buckets)?.0)));
         }
         p.active = active;
@@ -590,8 +599,9 @@ impl Model {
         }
         self.left = None;
         let g = &self.graph;
-        let shapes: Vec<&[usize]> = inputs.iter().map(|i| i.shape()).collect();
-        let sizes = sizes_of(g, entry, &self.bounded, &shapes)?;
+        let owned: Vec<Cow<'_, [usize]>> = inputs.iter().map(|i| i.shape()).collect();
+        let shapes: Vec<&[usize]> = owned.iter().map(|s| s.as_ref()).collect();
+        let sizes = sizes_from_shapes(g, entry, &self.bounded, &shapes)?;
         match &mut self.executor {
             Executor::Interpreted(weights, store) => {
                 let mut owned = Vec::with_capacity(inputs.len());
@@ -661,8 +671,7 @@ impl Model {
             return Ok(());
         }
         let g = &self.graph;
-        let shapes: Vec<&[usize]> = inputs.iter().map(|t| t.shape.as_slice()).collect();
-        let sizes = sizes_of(g, 0, &self.bounded, &shapes)?;
+        let sizes = sizes_of(g, 0, &self.bounded, inputs)?;
         let Executor::Planned(p) = &mut self.executor else {
             unreachable!("supports_overlap requires a planned runner");
         };
@@ -717,7 +726,7 @@ impl Model {
         let Executor::Planned(p) = &mut self.executor else {
             return Ok(None);
         };
-        let (wants, plans, g) = (tessera_lower::Wants(u32::MAX), &mut p.plans, &self.graph);
+        let (wants, plans, g) = (tessera_lower::Wants::ALL, &mut p.plans, &self.graph);
         let report = plans.explain(g, entry, wants, sizes, &[], &p.device)?;
         let (plan, _) = plans.upto_shared(g, entry, sizes, &self.buckets, &p.device)?;
         Ok(Some((report, plan)))
@@ -786,7 +795,7 @@ fn prepare_and_feed(
             _ => true,
         };
         if (!bound.is_empty() || matches!(input, Input::Handoff(_)))
-            && (!filled || input.shape() != extents(g, axes, &sizes))
+            && (!filled || *input.shape() != *extents(g, axes, &sizes))
         {
             return Err(tessera_run::Error::InputShape(at).into());
         }
@@ -809,6 +818,19 @@ fn prepare_and_feed(
             && copy_handoff(p.runner.as_mut(), h, slot, &want)?
         {
             fed[at] = holds;
+            continue;
+        }
+        if let Input::DeviceRows {
+            addr,
+            rows,
+            filled: all,
+            width,
+        } = *input
+        {
+            if !crate::plain_f32(slot) || rows == 0 || rows > all || slot.len != all * width {
+                return Err(tessera_run::Error::InputShape(at).into());
+            }
+            crate::fill_d2d(p.runner.as_mut(), slot, addr, width, rows, all)?;
             continue;
         }
         let t = input.host()?;

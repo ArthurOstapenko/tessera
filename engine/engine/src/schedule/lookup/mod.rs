@@ -110,7 +110,10 @@ impl Batch<'_> {
             return Ok(false);
         }
         let allowed: Vec<_> = rules.into_iter().map(|r| r.0).collect();
-        let params: Vec<_> = (0..picks.len()).map(|i| seq.sampler.ahead_row(i)).collect();
+        let (s, temp) = (&seq.sampler, seq.sampler.active_temp());
+        let params: Vec<_> = (0..picks.len())
+            .map(|i| s.ahead_row_temp(i, temp))
+            .collect();
         let masks = req.guide.as_ref().map(|_| allowed.as_slice());
         let ids = self.engine.sample_picks(&rows, &picks, &params, masks)?;
         self.lookup.stats[0] += 1;

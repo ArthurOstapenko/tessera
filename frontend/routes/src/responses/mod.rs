@@ -5,18 +5,17 @@ mod responses_test;
 mod stream;
 
 use crate::answer::{AskHold, ask, budget, force_prefix, sampling, sender};
-use crate::http::{Body, Request, Response};
+use crate::http::{Body, Peer, Request, Response};
 use crate::wire::{self, Bag, Bagged, Refusal, bad, next_id, paths, refuse};
-use crate::{Model, Slot, thinking_budget, with_model};
+use crate::{CancelGuard, Model, Slot, thinking_budget, with_model};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::error::Error;
 use std::sync::{Arc, RwLock, mpsc};
 use stream::Meta;
-use tessera_chat::{FunctionCall, Message, RenderOptions, ResponseParser, ToolCall};
-use tessera_engine::Ask;
-use tessera_tasks::api::watch;
+use tessera_chat::{FunctionCall, Message, MessagePart, RenderOptions, ResponseParser, ToolCall};
+use tessera_engine::{Ask, Cancel};
 use tessera_tasks::api::{Format, Params, Refused, Step, ToolChoice};
 
 /// Error returned by a response store backend.
@@ -187,35 +186,43 @@ impl Bagged for Create {
     }
 }
 
-/// Validates and extracts plain text from content parts.
-fn part_text(parts: &[Value], param: &'static str) -> Result<String, Refusal> {
-    let mut out = String::new();
+/// Validates and extracts text parts from a content array.
+fn extract_parts(parts: &[Value], param: &'static str) -> Result<Vec<MessagePart>, Refusal> {
+    let mut out = Vec::with_capacity(parts.len());
     for part in parts {
         let Some(obj) = part.as_object() else {
             return Err(bad("content part must be an object", param));
         };
         let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
-        match kind {
-            "input_text" | "output_text" | "text" | "reasoning_text" | "summary_text" => {
-                let s = obj
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| bad("content part missing `text`", param))?;
-                out.push_str(s);
-            }
-            "refusal" => {
-                let s = obj
-                    .get("refusal")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| bad("refusal part missing `refusal`", param))?;
-                out.push_str(s);
-            }
+        let text = match kind {
+            "input_text" | "output_text" | "text" | "reasoning_text" | "summary_text" => obj
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| bad("content part missing `text`", param))?,
+            "refusal" => obj
+                .get("refusal")
+                .and_then(Value::as_str)
+                .ok_or_else(|| bad("refusal part missing `refusal`", param))?,
             _ => {
                 return Err(bad(
                     format!("unsupported content part type `{kind}`"),
                     param,
                 ));
             }
+        };
+        out.push(MessagePart::Text {
+            text: text.to_string(),
+        });
+    }
+    Ok(out)
+}
+
+/// Validates and joins plain text from content parts.
+fn part_text(parts: &[Value], param: &'static str) -> Result<String, Refusal> {
+    let mut out = String::new();
+    for part in extract_parts(parts, param)? {
+        if let MessagePart::Text { text } = part {
+            out.push_str(&text);
         }
     }
     Ok(out)
@@ -342,29 +349,62 @@ fn reasoning_text(obj: &Map<String, Value>) -> Result<String, Refusal> {
     Ok(String::new())
 }
 
+enum PartContent {
+    Text(String),
+    Parts(Vec<MessagePart>),
+}
+
 /// Accumulates adjacent assistant items into one template message.
 #[derive(Default)]
 struct Pending {
     text: String,
+    parts: Option<Vec<MessagePart>>,
     reasoning: String,
     calls: Vec<ToolCall>,
     active: bool,
 }
 
 impl Pending {
+    fn push_content(&mut self, item: PartContent) {
+        match item {
+            PartContent::Text(s) => match &mut self.parts {
+                Some(parts) => parts.push(MessagePart::Text { text: s }),
+                None => self.text.push_str(&s),
+            },
+            PartContent::Parts(mut incoming) => {
+                let parts = self.parts.get_or_insert_with(|| {
+                    if self.text.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![MessagePart::Text {
+                            text: std::mem::take(&mut self.text),
+                        }]
+                    }
+                });
+                parts.append(&mut incoming);
+            }
+        }
+        self.active = true;
+    }
+
     fn flush(&mut self, out: &mut Vec<Message>) {
         if !self.active {
             return;
         }
         let text = std::mem::take(&mut self.text);
+        let parts = self.parts.take();
         let reasoning = std::mem::take(&mut self.reasoning);
         let calls = std::mem::take(&mut self.calls);
-        let content = (!text.is_empty() || calls.is_empty()).then_some(text);
+        let (content, parts) = match parts {
+            Some(p) => (None, Some(p)),
+            None => ((!text.is_empty() || calls.is_empty()).then_some(text), None),
+        };
         let reasoning = (!reasoning.is_empty()).then_some(reasoning);
         let tool_calls = (!calls.is_empty()).then_some(calls);
         out.push(Message {
             role: "assistant".into(),
             content,
+            parts,
             reasoning,
             tool_calls,
             ..Message::default()
@@ -373,12 +413,12 @@ impl Pending {
     }
 }
 
-/// Extracts string or content-part text from `val`.
-fn value_text(val: Option<&Value>) -> Result<String, Refusal> {
+/// Extracts string or content-part items from `val`.
+fn value_content(val: Option<&Value>) -> Result<PartContent, Refusal> {
     match val {
-        Some(Value::String(s)) => Ok(s.clone()),
-        Some(Value::Array(parts)) => part_text(parts, "input"),
-        _ => Ok(String::new()),
+        Some(Value::String(s)) => Ok(PartContent::Text(s.clone())),
+        Some(Value::Array(parts)) => Ok(PartContent::Parts(extract_parts(parts, "input")?)),
+        _ => Ok(PartContent::Text(String::new())),
     }
 }
 
@@ -402,7 +442,10 @@ fn to_messages(instructions: Option<&str>, items: &[Value]) -> Result<Vec<Messag
             "reasoning" => {
                 let text = reasoning_text(obj)?;
                 if !text.is_empty() {
-                    if !pending.calls.is_empty() || !pending.text.is_empty() {
+                    if !pending.calls.is_empty()
+                        || !pending.text.is_empty()
+                        || pending.parts.is_some()
+                    {
                         pending.flush(&mut out);
                     }
                     pending.reasoning.push_str(&text);
@@ -411,19 +454,20 @@ fn to_messages(instructions: Option<&str>, items: &[Value]) -> Result<Vec<Messag
             }
             "message" => {
                 let role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
-                let text = value_text(obj.get("content"))?;
+                let body = value_content(obj.get("content"))?;
                 if role == "assistant" {
                     if !pending.calls.is_empty() {
                         pending.flush(&mut out);
                     }
-                    pending.text.push_str(&text);
-                    pending.active = true;
+                    pending.push_content(body);
                 } else {
                     pending.flush(&mut out);
-                    out.push(Message::text(
-                        if role == "developer" { "system" } else { role },
-                        text,
-                    ));
+                    let role = if role == "developer" { "system" } else { role };
+                    let msg = match body {
+                        PartContent::Text(s) => Message::text(role, s),
+                        PartContent::Parts(p) => Message::parts(role, p),
+                    };
+                    out.push(msg);
                 }
             }
             "function_call" => {
@@ -439,10 +483,14 @@ fn to_messages(instructions: Option<&str>, items: &[Value]) -> Result<Vec<Messag
             }
             "function_call_output" => {
                 pending.flush(&mut out);
-                let (call_id, body) = (str_field(obj, "call_id"), value_text(obj.get("output"))?);
+                let call_id = str_field(obj, "call_id");
+                let base = match value_content(obj.get("output"))? {
+                    PartContent::Text(s) => Message::text("tool", s),
+                    PartContent::Parts(p) => Message::parts("tool", p),
+                };
                 out.push(Message {
                     tool_call_id: Some(call_id),
-                    ..Message::text("tool", body)
+                    ..base
                 });
             }
             _ => {}
@@ -627,6 +675,7 @@ struct Started {
     steps: mpsc::Receiver<Step>,
     store: Arc<dyn ResponseStore>,
     ask: AskHold,
+    cancel: Cancel,
 }
 
 /// Starts one `/v1/responses` generation.
@@ -634,7 +683,7 @@ fn start(
     model: &Model,
     store: Arc<dyn ResponseStore>,
     body: &[u8],
-    ask: Option<Ask>,
+    (ask, cancel): (Option<Ask>, Cancel),
 ) -> Result<Started, Refusal> {
     let req: Create = wire::parse(model, body)?;
     if req.background == Some(true) {
@@ -742,19 +791,22 @@ fn start(
         starts_content: content,
         tool_choice: guide_choice,
         thinking_budget,
+        cancel: Some(cancel.clone()),
         ..Params::default()
     };
     let input_tokens = prompt.len();
     let (sink, steps) = mpsc::channel();
     let id = next_id("resp");
-    let (each, ask) = sender(sink, ask);
-    let each = watch::watched(&id, "/v1/responses", &model.info.name, input_tokens, each);
+    let (each, ask) = sender(sink, ask, cancel.clone());
+    let (each, meter) =
+        crate::watch_steps(&id, "/v1/responses", &model.info.name, input_tokens, each);
     generator
         .generate(prompt, params, Box::new(each))
         .map_err(|e| match e.downcast_ref::<Refused>() {
             Some(why) => bad(why.0.clone(), why.1),
             None => refuse(503, e.to_string(), None),
         })?;
+    meter.admit();
     let meta = Meta {
         id,
         created_at: wire::now(),
@@ -789,24 +841,25 @@ fn start(
         steps,
         store,
         ask,
+        cancel,
     })
 }
 
 impl Started {
-    fn respond(self) -> Response {
+    fn respond(self, peer: &Peer) -> Response {
         if !self.stream {
-            return stream::whole(self);
+            return stream::whole(self, peer);
         }
         let (out, events) = mpsc::channel();
-        let guard = self.ask.clone();
+        let guard = (self.ask.clone(), CancelGuard(self.cancel.clone()));
         std::thread::spawn(move || stream::forward(self, &out));
         let events = crate::http::Events::guarded(events, guard);
         Response::new(200, Body::Events(events))
     }
 }
 
-crate::endpoint!("POST", "/v1/responses", "tessera:response_requests_total", "Requests to /v1/responses." => |ctx| create(ctx.slot, ctx.responses.clone(), ctx.request));
-crate::endpoint!(prefix "/v1/responses/" => |ctx| route_stored(&**ctx.responses, &ctx.request.method, &ctx.request.path));
+crate::endpoint!("POST", "/v1/responses", workload = "llm", generation, "tessera:response_requests_total", "Requests to /v1/responses." => |ctx| create(ctx.slot, ctx.responses.clone(), ctx.request));
+crate::endpoint!(prefix "/v1/responses/", workload = "llm" => |ctx| route_stored(&**ctx.responses, &ctx.request.method, &ctx.request.path));
 
 /// Routes stored `/v1/responses/{id}` read and delete requests.
 fn route_stored(store: &dyn ResponseStore, method: &str, path: &str) -> Option<Response> {
@@ -828,9 +881,12 @@ fn route_stored(store: &dyn ResponseStore, method: &str, path: &str) -> Option<R
 
 /// Handles `POST /v1/responses`.
 pub(crate) fn create(slot: &Slot, store: Arc<dyn ResponseStore>, request: &Request) -> Response {
-    let started = with_model(slot, |m| start(m, store, &request.body, ask(m, request)?));
+    let cancel = request.peer.cancel();
+    let started = with_model(slot, |m| {
+        start(m, store, &request.body, (ask(m, request)?, cancel))
+    });
     match started {
-        Ok(s) => s.respond(),
+        Ok(s) => s.respond(&request.peer),
         Err(refused) => refused.into(),
     }
 }

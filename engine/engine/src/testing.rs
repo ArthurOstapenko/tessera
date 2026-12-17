@@ -196,3 +196,32 @@ pub fn ple_table() -> (std::path::PathBuf, PleConfig) {
     let dir = tessera_testkit::scratch(&format!("{}-ple-test", std::process::id()));
     tessera_engine_hooks::ple::ple_table_in(&dir)
 }
+
+/// Control tag for host-tier KV page moves.
+pub const KV_MOVES_TAG: u32 = crate::ranks::KV_MOVES;
+
+/// Replaces `engine`'s runner using `wrap`.
+pub fn wrap_runner(
+    engine: &mut Engine,
+    wrap: impl FnOnce(Box<dyn tessera_run::Run>) -> Box<dyn tessera_run::Run>,
+) {
+    let stub = tessera_run::open(engine.runner.plan().clone(), &host_settings()).unwrap();
+    let inner = std::mem::replace(&mut engine.runner, stub);
+    engine.runner = wrap(inner);
+}
+
+/// Grows paged slots on `engine` using the batch broadcast path.
+pub fn grow_kept(
+    engine: &mut Engine,
+    kept: &mut crate::kept::Kept,
+    rows: &[Row],
+) -> Result<(), crate::Error> {
+    engine.grow_kept(kept, rows)
+}
+
+pub use crate::kv_pool::{decode_kv_moves, encode_kv_moves};
+
+/// Whether `engine` has no queued COW page copies.
+pub fn copies_empty(engine: &Engine) -> bool {
+    engine.pending_copies.is_empty()
+}

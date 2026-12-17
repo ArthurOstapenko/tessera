@@ -1,6 +1,7 @@
 use tessera_bundle::names::rules;
 use tessera_bundle_core::{AUDIO_LOADERS, VISION_LOADERS};
 use tessera_chat::{DIALECTS, FORMATS, RENDERERS};
+use tessera_engine::registries::find;
 
 /// Every family name, grouped by registering crate.
 const DENSE: [&str; 11] = [
@@ -44,9 +45,9 @@ fn families_register() {
         assert!(known.iter().any(|k| k.name == *name), "{name}");
     }
     for kind in TOWERS {
-        assert!(VISION_LOADERS.iter().any(|l| l.kind == kind), "{kind}");
+        assert!(find(&VISION_LOADERS, kind).is_some(), "{kind}");
     }
-    let mut audio: Vec<_> = AUDIO_LOADERS.iter().map(|l| l.kind).collect();
+    let mut audio: Vec<_> = AUDIO_LOADERS.iter().map(|l| l.keys[0]).collect();
     audio.sort_unstable();
     assert_eq!(audio, ["nemotron_transcribe", "qwen3_asr"]);
     let img_in = tessera_overlay::mapped_targets("lora_unet_img_in");

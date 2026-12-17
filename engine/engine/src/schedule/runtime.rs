@@ -87,33 +87,21 @@ impl Engine {
         self.device.knobs.at(kernel, name, &self.target(decoding))
     }
 
-    /// `batch:decode_steps` by the count of decoding answers.
-    pub(super) fn decode_steps(&self) -> Box<dyn Fn(usize) -> usize> {
+    /// A `batch` knob read by the count of decoding answers.
+    pub(super) fn batch_by<T: 'static>(
+        &self,
+        read: fn(BatchKnobs<'_>) -> T,
+    ) -> Box<dyn Fn(usize) -> T> {
         let (knobs, chip) = (self.device.knobs.clone(), self.device.platform.arch.clone());
         Box::new(move |decoding| {
-            let target = Target {
-                rows: decoding as u64,
-                chip: &chip,
-            };
-            BatchKnobs::at(&knobs, target).decode_steps()
+            let rows = decoding as u64;
+            read(BatchKnobs::at(&knobs, Target { rows, chip: &chip }))
         })
     }
 
-    /// Whether `batch:order` sorts prompts, by the count of decoding answers.
-    pub(super) fn prompt_order(&self) -> Box<dyn Fn(usize) -> bool> {
-        let (knobs, chip) = (self.device.knobs.clone(), self.device.platform.arch.clone());
-        Box::new(move |decoding| {
-            let target = Target {
-                rows: decoding as u64,
-                chip: &chip,
-            };
-            BatchKnobs::at(&knobs, target).order() > 0
-        })
-    }
-
-    /// `policy` wrapped in `Order`.
+    /// `policy` wrapped in `Order` by `batch:order`.
     pub(super) fn ordered(&self, policy: Box<dyn Policy>) -> Box<dyn Policy> {
-        Box::new(Order::new(policy, self.prompt_order()))
+        Box::new(Order::new(policy, self.batch_by(|k| k.order() > 0)))
     }
 
     /// Idle pool size threshold as a percent of minimum pages.
@@ -146,14 +134,8 @@ impl Engine {
     pub fn knob_reader(&self) -> impl Fn(&str, &str) -> Option<usize> + Send + use<> {
         let (knobs, chip) = (self.device.knobs.clone(), self.device.platform.arch.clone());
         move |kernel, name| {
-            knobs.at(
-                kernel,
-                name,
-                &Target {
-                    rows: 0,
-                    chip: &chip,
-                },
-            )
+            let rows = 0;
+            knobs.at(kernel, name, &Target { rows, chip: &chip })
         }
     }
 }
@@ -170,6 +152,17 @@ impl Batch<'_> {
         let w = self.waiting.len() + self.paused.len();
         self.load
             .set((self.active.len() + self.reading.len(), w), 0);
+    }
+
+    /// Retires queued, paused, or active answers whose caller disconnected.
+    pub(super) fn drop_cancelled(&mut self) {
+        self.waiting.retain(|(req, _)| !req.is_cancelled());
+        self.paused.retain(|seq| !seq.request.is_cancelled());
+        for i in (0..self.active.len()).rev() {
+            if self.active[i].live.is_none() && self.active[i].request.is_cancelled() {
+                self.finish(i);
+            }
+        }
     }
 
     /// Ends each answer whose next row lies past the context.
@@ -227,11 +220,8 @@ impl Batch<'_> {
 
     /// Host MiB cap for one prompt-logprobs chunk.
     pub(super) fn prompt_lp_mib(&self) -> usize {
-        BatchKnobs::at(
-            &self.engine.device.knobs,
-            self.engine.target(self.decoding()),
-        )
-        .prompt_lp_mib()
+        let target = self.engine.target(self.decoding());
+        BatchKnobs::at(&self.engine.device.knobs, target).prompt_lp_mib()
     }
 
     /// `pages` grown by `kv:grow_percent`, doubled by default.
@@ -345,10 +335,8 @@ impl Batch<'_> {
         if !self.exact_reuse() {
             return Ok(());
         }
-        let (slot, fed, prompt_len) = {
-            let s = &self.active[idx];
-            (s.slot, s.fed, s.prompt_len)
-        };
+        let s = &self.active[idx];
+        let (slot, fed, prompt_len) = (s.slot, s.fed, s.prompt_len);
         let band = self.engine.bounded_plan().map(|p| p.config.fixed());
         // Compaction changes rows past the band.
         if fed == 0 || fed > prompt_len || band.is_some_and(|f| fed > f) {
@@ -476,9 +464,7 @@ impl Engine {
 
     /// Whether `n` more host state snapshots fit above the floor.
     pub fn snap_room(&self, n: usize) -> bool {
-        let plan = self.runner.plan();
-        let kept = self.kept_plan.as_ref().filter(|_| plan.kept.is_empty());
-        let snap = stage_bytes(kept.unwrap_or(plan)) as u64;
+        let snap = stage_bytes(self.kept_source()) as u64;
         // Ranks judge memory apart and could diverge: no floor there.
         let ranked = self.control.as_ref().is_some_and(|c| c.ranks() > 1);
         if snap == 0 || ranked || self.device.ranks() > 1 {
@@ -725,9 +711,13 @@ impl Batch<'_> {
     pub(super) fn read(&mut self) -> Result<bool, Error> {
         let ran = !self.reading.is_empty();
         let (budget, _) = self.rows();
-        while let Some(mut seq) = self.reading.pop() {
+        'reads: while let Some(mut seq) = self.reading.pop() {
             let mut scores = Vec::with_capacity(seq.request.reads.len());
             while seq.pending() > 0 {
+                if seq.request.is_cancelled() {
+                    self.retire(seq);
+                    continue 'reads;
+                }
                 let need = seq.pending();
                 let n = self.fold_take(budget, 0, need).unwrap_or(need.min(budget));
                 let rows: Vec<Row> = (0..n).filter_map(|i| seq.row(i)).collect();
@@ -775,14 +765,9 @@ impl Batch<'_> {
             Err(e) => return Err(e),
         }
         let n = rows.len();
-        let (fed0, sent0) = (self.active[at].fed, self.active[at].prompt_lp_sent);
-        let plan = PromptLpPlan::of(
-            fed0,
-            n,
-            self.active[at].prompt_len,
-            self.active[at].request.max_tokens,
-            sent0,
-        );
+        let s = &self.active[at];
+        let (fed0, sent0) = (s.fed, s.prompt_lp_sent);
+        let plan = PromptLpPlan::of(fed0, n, s.prompt_len, s.request.max_tokens, sent0);
         if plan.pick_n == 0 || (plan.is_last && !plan.need_gen && plan.scored() == 0) {
             let mut seq = self.active.swap_remove(at);
             (seq.sink)(Event::Done(Reason::Length));

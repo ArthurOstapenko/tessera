@@ -33,7 +33,7 @@ pub struct Job {
     pub live: Option<Command>,
     /// Runs device compute and yields to priority gates.
     pub live_compute: bool,
-    _queued: tessera_engine::metrics::QueuedGuard,
+    _queued: Option<tessera_engine::metrics::QueuedGuard>,
 }
 
 impl Job {
@@ -44,16 +44,18 @@ impl Job {
             sink,
             live: None,
             live_compute: false,
-            _queued: tessera_engine::metrics::QueuedGuard::enter(),
+            _queued: Some(tessera_engine::metrics::QueuedGuard::enter()),
         }
     }
 
     /// Queues a command for the engine thread's batch.
     pub fn command(run: Command, compute: bool) -> Self {
         Self {
+            request: Request::default(),
+            sink: Box::new(|_| false),
             live: Some(run),
             live_compute: compute,
-            ..Self::new(Request::default(), Box::new(|_| false))
+            _queued: None,
         }
     }
 
@@ -146,18 +148,8 @@ impl Tokens for Generate {
 
 impl Chat for Generate {
     fn render(&self, messages: &[Message], think: bool) -> Result<String, Error> {
-        self.render_with(messages, think, None)
-    }
-
-    fn render_with(
-        &self,
-        messages: &[Message],
-        think: bool,
-        reasoning_effort: Option<&str>,
-    ) -> Result<String, Error> {
         let options = RenderOptions {
             think: (!think).then_some(false),
-            reasoning_effort,
             ..RenderOptions::default()
         };
         self.render_options(messages, &options)
@@ -333,11 +325,13 @@ impl Generate {
     ) -> Result<Request, Error> {
         let refuse = |why: String, field| Err(Box::new(Refused(why, field)) as Error);
         let mut guides = Vec::new();
-        let key = if params.penalties.neutral() {
-            params.thinking.key().or(params.sequence.key())
-        } else {
-            Some("presence_penalty")
-        };
+        let (p, n) = (params.penalties, tessera_engine::Penalties::default());
+        let key = (p.presence != n.presence)
+            .then_some("presence_penalty")
+            .or((p.frequency != n.frequency).then_some("frequency_penalty"))
+            .or((p.repetition != n.repetition).then_some("repetition_penalty"))
+            .or(params.thinking.key())
+            .or(params.sequence.key());
         let made_guides = match &self.steer {
             Steer::Guided(made) => made.as_ref(),
             Steer::Unguided(mode) => {
@@ -427,6 +421,7 @@ impl Generate {
             think,
             think_phase,
             visual,
+            cancel: params.cancel.clone(),
             ..Request::default()
         })
     }
@@ -461,23 +456,20 @@ impl Queued {
         };
         let phrase = generate.tokenizer.encode(&spec.text)?;
         let limit = scopes::think_limit(response, &generate.tokenizer, params)?;
-        let (phase, line) = (
-            ThinkPhase {
-                open,
-                close,
-                inside: params.starts_thinking,
-            },
-            self.line()?,
-        );
-        let phase_state = phase.start();
+        let phase = ThinkPhase {
+            open,
+            close,
+            inside: params.starts_thinking,
+        };
+        let line = self.line()?;
         Ok(Some(Box::new(Watch {
             guard: LoopGuard::new(spec, phrase, ids),
             prompt: prompt.to_vec(),
             visual: visual.clone(),
             params: params.clone(),
             reply: Vec::new(),
+            phase_state: phase.start(),
             phase,
-            phase_state,
             closed: false,
             limit,
             line,
@@ -644,6 +636,13 @@ impl Answer {
         let Some(mut w) = self.watch.take() else {
             return;
         };
+        if w.params
+            .cancel
+            .as_ref()
+            .is_some_and(tessera_engine::Cancel::is_set)
+        {
+            return;
+        }
         w.cut = false;
         self.resumed = true;
         let (request, line) = (

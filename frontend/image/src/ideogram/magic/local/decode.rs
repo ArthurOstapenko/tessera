@@ -23,7 +23,7 @@ impl Answer {
         batch.submit(
             request,
             Box::new(move |e| {
-                !peer.as_ref().is_some_and(tessera_http::Peer::left) && tx.send(e).is_ok()
+                !peer.as_ref().is_some_and(tessera_http::Peer::disconnected) && tx.send(e).is_ok()
             }),
         );
         Self {

@@ -55,6 +55,7 @@ pub struct MockState {
     /// The fill byte of fresh allocations.
     pub fill: u8,
     pub uploads: usize,
+    pub mapped: bool,
     pub compiles: usize,
     pub captures: usize,
     pub replays: usize,
@@ -452,6 +453,9 @@ impl Device for TinyDevice {
     fn unpin(&self, ptr: u64) {
         self.state().pinned.remove(&ptr);
     }
+    fn register(&self, host: *mut u8, _size: usize) -> Result<u64, GpuError> {
+        Ok(host as u64)
+    }
     fn upload(&self, ptr: u64, bytes: &[u8]) -> Result<(), GpuError> {
         let mut s = self.state();
         assert!(!s.gated, "upload while gated");
@@ -485,6 +489,16 @@ impl Device for TinyDevice {
     }
     fn unified(&self) -> bool {
         self.state().unified
+    }
+    fn mapped(&self, ptr: u64, size: usize) -> Option<std::ptr::NonNull<u8>> {
+        let mut s = self.state();
+        if !s.mapped {
+            return None;
+        }
+        let buf = s.mem.get_mut(&ptr)?;
+        (size <= buf.len())
+            .then(|| std::ptr::NonNull::new(buf.as_mut_ptr()))
+            .flatten()
     }
     fn zero(&self, ptr: u64, len: usize) -> Result<(), GpuError> {
         let mut s = self.state();

@@ -13,12 +13,13 @@ pub struct Fetch {}
 impl Run<Source> for Fetch {
     fn run(self, source: Source, sink: &mut dyn Sink) -> Result<(), Error> {
         let mut paths: Vec<(String, PathBuf)> = Vec::new();
-        if let Some(recipe) = &source.recipe {
+        let v2_recipe = source.resolve_v2(&[])?;
+        let recipe = v2_recipe.as_ref().or(source.recipe.as_ref());
+        if let Some(recipe) = recipe {
             paths.push(("recipe".into(), recipe.dir.clone()));
         }
-        let weights = source.weights(source.recipe.as_ref(), None)?;
-        paths.push(("weights".into(), weights));
-        if let Some(recipe) = &source.recipe {
+        paths.push(("weights".into(), source.weights(recipe, None)?));
+        if let Some(recipe) = recipe {
             let (cache, token) = (source.cache.as_deref(), source.token.as_deref());
             let progress = &source.progress;
             for (flag, dir) in recipe.extras(cache, token, progress)? {
@@ -34,4 +35,4 @@ impl Run<Source> for Fetch {
     }
 }
 
-crate::task::register!(Fetch, crate::task::OnSource, "", false);
+crate::task::cli_entry!("fetch": Fetch, crate::task::OnSource, false);

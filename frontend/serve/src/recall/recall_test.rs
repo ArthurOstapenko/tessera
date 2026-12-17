@@ -189,6 +189,35 @@ fn chat_isolation() {
             rec.augment_messages(&mut b);
             assert!(excerpt_of(last_msg(&a)).contains("OMEGA-7"));
             assert!(!last_msg(&b).contains(RECALL_HEAD));
+            // Multi-part user turns preserve parts while indexing and recalling.
+            let mut mp = chat("placeholder");
+            mp[2] = Message::parts(
+                "user",
+                vec![
+                    MessagePart::Text {
+                        text: "Vault code for Vega ".into(),
+                    },
+                    MessagePart::Text {
+                        text: "is OMEGA-7.".into(),
+                    },
+                ],
+            );
+            *mp.last_mut().unwrap() = Message::parts(
+                "user",
+                vec![
+                    MessagePart::Text {
+                        text: "<reminder>be exact</reminder>".into(),
+                    },
+                    MessagePart::Text {
+                        text: "Give the Vega vault code?".into(),
+                    },
+                ],
+            );
+            rec.augment_messages(&mut mp);
+            let parts = mp.last().unwrap().parts.as_ref().unwrap();
+            assert_eq!(parts.len(), 2);
+            let joined = mp.last().unwrap().joined_text().unwrap();
+            assert!(excerpt_of(&joined).contains("OMEGA-7"));
         },
     );
 }
@@ -224,4 +253,97 @@ fn torn_tail_truncates() {
     );
     assert_eq!(s.next_record().unwrap().unwrap().text, "short");
     assert!(s.next_record().unwrap().is_none());
+}
+
+#[test]
+fn centered_mmr_recall() {
+    use super::bm25::{fuse_gated_mmr, normalize_l2, unit_centroid};
+
+    // Centered MMR picks distinct evidence over near-duplicate.
+    let v0 = normalize_l2(&[0.90, 0.43, 0.0, 0.0]);
+    let v1_dup = normalize_l2(&[0.89, 0.45, 0.0, 0.0]);
+    let v2_distinct = normalize_l2(&[0.88, 0.0, 0.47, 0.0]);
+    let v3_bg = normalize_l2(&[0.98, 0.1, 0.1, 0.0]);
+    let v4_bg = normalize_l2(&[0.99, 0.05, 0.05, 0.0]);
+    let vecs = vec![v0, v1_dup, v2_distinct, v3_bg, v4_bg];
+    let centroid = unit_centroid(&vecs, 0..vecs.len()).unwrap();
+    let dense_raw = vec![(0, 0.90), (1, 0.89), (2, 0.86)];
+    let picked = fuse_gated_mmr(
+        &[],
+        &dense_raw,
+        &dense_raw,
+        &vecs,
+        Some(&centroid),
+        1.8,
+        0.35,
+        2,
+    );
+    assert_eq!(picked, vec![0, 2]);
+
+    // Centroid hubness removal surfaces a zero-keyword needle.
+    let mut cfg = RecallConfig::sysmem();
+    cfg.window_turns = 1;
+    cfg.top_k = 2;
+    cfg.min_cos = 0.35;
+    let emb: EmbedFn = Box::new(|text: &str| {
+        if text.contains("Kiasma") {
+            Some(vec![0.10, 0.99, 0.0, 0.0])
+        } else if text.contains("Helsinki") {
+            Some(vec![0.45, 0.35, 0.0, 0.82])
+        } else {
+            Some(vec![0.99, 0.05, 0.05, 0.0])
+        }
+    });
+    let rec = DiskRecall::open(cfg, Some(emb), &Progress::default()).unwrap();
+    let mut msgs = turns(
+        "Afternoon weather story one.|Ok.|Afternoon weather story two.|Ok.|Afternoon weather story three.|Ok.|Afternoon weather story four.|Ok.|Mandy lives near the Kiasma art museum.|Ok.|Recent chat.|Ok.|Which person visited Helsinki?",
+    );
+    rec.augment_messages(&mut msgs);
+    let ex = excerpt_of(last_msg(&msgs));
+    assert!(ex.contains("Kiasma"));
+}
+
+#[test]
+fn mmr_gate_system_tools() {
+    // Budget-gated MMR stops before low-utility tail distractors.
+    let bm = vec![(0, 10.0), (1, 9.5), (2, 9.0), (3, 8.5), (4, 8.0), (5, 7.5)];
+    let dn = vec![
+        (0, 0.90),
+        (1, 0.85),
+        (2, 0.80),
+        (3, 0.75),
+        (4, 0.70),
+        (5, 0.65),
+        (6, 0.36),
+        (7, 0.35),
+    ];
+    let vecs: Vec<Vec<f32>> = (0..8)
+        .map(|i| {
+            let mut v = vec![0.0f32; 8];
+            v[i] = 1.0;
+            v
+        })
+        .collect();
+    let picked = fuse_gated_mmr(&bm, &dn, &[], &vecs, None, 1.8, 0.35, 10);
+    assert_eq!(picked.len(), 6);
+
+    // Cold Turn-1 system `<tools>` overflow recalls atomic JSON schema.
+    let mut cfg = RecallConfig::sysmem();
+    cfg.window_turns = 4;
+    cfg.window_chars = 200;
+    let rec = DiskRecall::open(cfg, None, &Progress::default()).unwrap();
+    let sys = concat!(
+        "Rules.\n<tools>\n",
+        r#"{"type":"function","function":{"name":"comfyui_generate","description":"Generate images via ComfyUI.","parameters":{"type":"object","properties":{"seed":{"type":"integer"}}}}}"#,
+        "\n",
+        r#"{"type":"function","function":{"name":"pg_readonly_query","description":"Run read-only PostgreSQL query.","parameters":{"type":"object","properties":{"sql":{"type":"string"}}}}}"#,
+        "\n</tools>\n",
+    );
+    let mut msgs = vec![
+        Message::text("system", sys),
+        Message::text("user", "Generate an image via ComfyUI with seed 42."),
+    ];
+    rec.augment_messages(&mut msgs);
+    let ex = excerpt_of(last_msg(&msgs));
+    assert!(ex.contains("\"comfyui_generate\"") && ex.contains("\"seed\""));
 }

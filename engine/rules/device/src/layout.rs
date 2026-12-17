@@ -203,14 +203,19 @@ const HEAD_KINDS: &[Kind] = &[
     ("FORM_INT4_BF16", &tessera_mem::screen::Int4Bf16, 41),
     ("FORM_INT4_SCREEN", &tessera_mem::screen::Screen, 42),
     ("FORM_EC_MXFP8", &tessera_mem::ec_mxfp8::EcMxfp8, 48),
-    ("FORM_NVFP4_MMA", &tessera_mem::nvfp4::Nvfp4Mma, 58),
-    ("FORM_MXFP8_RS", &tessera_mem::mxfp8_rs::Mxfp8Rs, 59),
+    ("FORM_MXFP8_TILE", &tessera_mem::mxfp8_tile::Mxfp8Tile, 60),
+    ("FORM_NVFP4_MMA", &tessera_mem::nvfp4::Nvfp4Mma, 61),
+    ("FORM_MXFP8_RS", &tessera_mem::mxfp8_tile::rows::Mxfp8Rs, 62),
     (
         "FORM_MXFP8_TILE_RS",
-        &tessera_mem::mxfp8_rs::Mxfp8TileRs,
-        57,
+        &tessera_mem::mxfp8_tile::rows::Mxfp8TileRs,
+        63,
     ),
-    ("FORM_MXFP8_TILE", &tessera_mem::mxfp8_tile::Mxfp8Tile, 60),
+];
+const ROCMFPX_KINDS: &[Kind] = &[
+    ("FORM_ROCMFP4", &tessera_mem::rocmfpx::ROCMFP4, 57),
+    ("FORM_ROCMFP4_FAST", &tessera_mem::rocmfpx::ROCMFP4_FAST, 58),
+    ("FORM_ROCMFP2", &tessera_mem::rocmfpx::ROCMFP2, 59),
 ];
 
 fn kinds() -> impl Iterator<Item = &'static Kind> {
@@ -220,6 +225,7 @@ fn kinds() -> impl Iterator<Item = &'static Kind> {
         .chain(MIX_KINDS)
         .chain(KV_KINDS)
         .chain(HEAD_KINDS)
+        .chain(ROCMFPX_KINDS)
 }
 
 /// `form_kind`, in code order. Zero is no packed form.

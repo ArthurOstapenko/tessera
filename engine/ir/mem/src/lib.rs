@@ -13,7 +13,6 @@ mod ec_mxfp8_test;
 pub mod form;
 mod layout;
 pub mod mxfp8;
-pub mod mxfp8_rs;
 pub mod mxfp8_tile;
 #[cfg(test)]
 mod mxfp8_tile_test;
@@ -21,6 +20,9 @@ pub mod nvfp4;
 #[cfg(test)]
 mod nvfp4_test;
 pub mod ops;
+pub mod rocmfpx;
+#[cfg(test)]
+mod rocmfpx_test;
 pub mod screen;
 #[cfg(test)]
 mod screen_test;

@@ -52,13 +52,13 @@ fn dimensions(size: Option<&str>, ratio: Option<&str>, s: Sizes) -> Result<[usiz
     s.check(w, h).map_err(|why| bad(why, "size"))
 }
 
-crate::endpoint!("POST", "/v1/images/generations", "tessera:image_requests_total", "Requests to /v1/images/generations." => |ctx| generations(ctx.slot, &ctx.request.body));
-crate::endpoint!("POST", "/v1/videos", "tessera:video_requests_total", "Requests to /v1/videos." => |ctx| video(ctx.slot, ctx.request));
+crate::endpoint!("POST", "/v1/images/generations", workload = "image", "tessera:image_requests_total", "Requests to /v1/images/generations." => |ctx| generations(ctx.slot, &ctx.request.body));
+crate::endpoint!("POST", "/v1/videos", workload = "video", "tessera:video_requests_total", "Requests to /v1/videos." => |ctx| video(ctx.slot, ctx.request));
 
-crate::endpoint!("POST", "/v1/images/edits", "tessera:image_edit_requests_total", "Requests to /v1/images/edits." => |ctx| painter(ctx.slot).map_or_else(|r| r, |(m, p)| tessera_image::http::edits(p, ctx.request, &served(m))));
+crate::endpoint!("POST", "/v1/images/edits", workload = "image", "tessera:image_edit_requests_total", "Requests to /v1/images/edits." => |ctx| painter(ctx.slot).map_or_else(|r| r, |(m, p)| tessera_image::http::edits(p, ctx.request, &served(m))));
 
-crate::endpoint!("GET", "/v1/images/loras", "tessera:image_lora_list_total", "List image adapters." => |ctx| adapters(ctx.slot, None));
-crate::endpoint!("POST", "/v1/images/loras", "tessera:image_lora_total", "Manage image adapters." => |ctx| adapters(ctx.slot, Some(&ctx.request.body)));
+crate::endpoint!("GET", "/v1/images/loras", workload = "image", "tessera:image_lora_list_total", "List image adapters." => |ctx| adapters(ctx.slot, None));
+crate::endpoint!("POST", "/v1/images/loras", workload = "image", "tessera:image_lora_total", "Manage image adapters." => |ctx| adapters(ctx.slot, Some(&ctx.request.body)));
 
 /// The loaded model and its painter, else the refusal.
 fn painter(slot: &Slot) -> Result<(&crate::Model, &dyn GenerateImage), Response> {
@@ -81,7 +81,7 @@ fn served(m: &crate::Model) -> tessera_image::http::Served<'_> {
     }
 }
 
-crate::endpoint!("POST", "/v1/detect", "tessera:detect_requests_total", "Requests to /v1/detect." => |ctx| detect(ctx.slot, ctx.request));
+crate::endpoint!("POST", "/v1/detect", workload = "detect", "tessera:detect_requests_total", "Requests to /v1/detect." => |ctx| detect(ctx.slot, ctx.request));
 
 fn video(slot: &Slot, req: &crate::http::Request) -> Response {
     crate::with_model(slot, |m| Ok(tessera_video::route(m, req))).unwrap_or_else(Into::into)
@@ -169,19 +169,8 @@ pub(crate) type DecodedParts = (
     Vec<Vec<u8>>,
 );
 
-/// Decodes OpenAI chat `content` parts into text or multimodal parts.
+/// Decodes OpenAI chat `content` parts into template message parts.
 pub(crate) fn decode_chat_parts(parts: Vec<ChatPart>) -> Result<DecodedParts, crate::Refusal> {
-    let has_img = parts.iter().any(|p| matches!(p, ChatPart::ImageUrl { .. }));
-    if !has_img {
-        let text: String = parts
-            .into_iter()
-            .map(|p| match p {
-                ChatPart::Text { text, .. } => text,
-                ChatPart::ImageUrl { .. } => String::new(),
-            })
-            .collect();
-        return Ok((Some(text), None, Vec::new()));
-    }
     let mut out_parts = Vec::with_capacity(parts.len());
     let mut images = Vec::new();
     for part in parts {

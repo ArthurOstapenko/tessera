@@ -131,8 +131,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { runners: X64, target: x86_64-unknown-linux-gnu, npm: linux-x64, features: "cuda,rocm" }
-          - { runners: ARM, target: aarch64-unknown-linux-gnu, npm: linux-arm64, features: "cuda,rocm" }
+          - { runners: X64, target: x86_64-unknown-linux-gnu, npm: linux-x64, features: "cuda,rocm,intel" }
+          - { runners: ARM, target: aarch64-unknown-linux-gnu, npm: linux-arm64, features: "cuda,rocm,intel" }
           - { runners: MAC, target: aarch64-apple-darwin, npm: darwin-arm64, features: "" }
     runs-on: ${{ fromJSON(vars[format('RUNNERS_{0}', matrix.runners)])['release-build'] || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)]).default }}
     environment: release
@@ -457,7 +457,7 @@ jobs:
         run: bash tools/scripts/npm-release.sh "@kindlingai/tessera"
 
   docker:
-    # Packages the release binaries into the unified CUDA/ROCm runtime image.
+    # Packages the release binaries into the unified CUDA/ROCm/Intel runtime image.
     name: docker (${{ matrix.arch }})
     needs: [release, build]
     strategy:
@@ -468,7 +468,7 @@ jobs:
             runners: X64
             platform: linux/amd64
             bin: bin-linux-x64
-            libs: libnvrtc.so.13 libamdhip64.so.7 libhiprtc.so.7 libibverbs.so.1
+            libs: libnvrtc.so.13 libamdhip64.so.7 libhiprtc.so.7 libze_loader.so.1 libze_intel_gpu.so.1 libocloc.so libibverbs.so.1
           - arch: arm64
             runners: ARM
             platform: linux/arm64
@@ -589,8 +589,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: amd64, runners: X64, platform: linux/amd64, bin: bin-linux-x64 }
-          - { arch: arm64, runners: ARM, platform: linux/arm64, bin: bin-linux-arm64 }
+          - arch: amd64
+            runners: X64
+            platform: linux/amd64
+            bin: bin-linux-x64
+            libs: libnvrtc.so.13 libamdhip64.so.7 libhiprtc.so.7 libze_loader.so.1 libze_intel_gpu.so.1 libocloc.so libibverbs.so.1
+          - arch: arm64
+            runners: ARM
+            platform: linux/arm64
+            bin: bin-linux-arm64
+            libs: libnvrtc.so.13 libibverbs.so.1
     runs-on: ${{ fromJSON(vars[format('RUNNERS_{0}', matrix.runners)])['release-docker-dev'] || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)]).default }}
     permissions:
       contents: read
@@ -644,9 +652,13 @@ jobs:
             ${{ env.PUBLISH == 'true' &&
             format('type=registry,ref={0}:buildcache-dev-{1},mode=max,ignore-error=true', steps.meta.outputs.image, matrix.arch) || '' }}
       - name: Check the tools in the image
+        env:
+          LIBS: ${{ matrix.libs }}
         run: |
           set -euo pipefail
           docker image ls tessera-dev:check --format 'image size {{.Size}}'
+          # shellcheck disable=SC2086
+          docker run --rm -v "$PWD/tools/scripts:/scripts:ro" tessera-dev:check sh /scripts/image-libs.sh $LIBS
           docker run --rm tessera-dev:check bash -euo pipefail -c '
             nvcc --version
             ptxas --version
@@ -660,12 +672,24 @@ jobs:
             sccache --version
             hf --version
             realmark --help > /dev/null
+            which rsync zstd ld.lld
             test -z "$(ls -A /root/.cache/tessera/kernels)"
           '
           version=$(docker run --rm tessera-dev:check tesserax --version)
           echo "$version"
           printf '%s\n' "$version" | grep -q "commit=$COMMIT"
-          printf '%s\n' "$version" | grep -q "features=cuda"
+          printf '%s\n' "$version" | grep -q "features=cuda,rocm,intel"
+      # rocminfo, rocm-smi, amd-smi and intel_gpu_top need a GPU to run.
+      - name: Check the ROCm and Intel tools in the image
+        if: matrix.arch == 'amd64'
+        run: |
+          docker run --rm tessera-dev:check bash -euo pipefail -c '
+            hipcc --version | grep -q "HIP version: 7\."
+            rocprofv3 --help > /dev/null
+            for t in rocminfo rocm-smi amd-smi; do [ "$(command -v "$t")" = "/opt/rocm/bin/$t" ]; done
+            which ocloc intel_gpu_top
+            test -f /usr/include/level_zero/ze_api.h
+          '
       - if: env.PUBLISH == 'true'
         id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -764,7 +788,7 @@ jobs:
           - { backend: cuda, arch: amd64, runners: X64, platform: linux/amd64, bin: bin-linux-x64 }
           - { backend: cuda, arch: arm64, runners: ARM, platform: linux/arm64, bin: bin-linux-arm64 }
           - { backend: rocm, arch: amd64, runners: X64, platform: linux/amd64, bin: bin-linux-x64 }
-          - { backend: intel, arch: amd64, runners: X64, platform: linux/amd64, bin: "" }
+          - { backend: intel, arch: amd64, runners: X64, platform: linux/amd64, bin: bin-linux-x64 }
     runs-on: ${{ fromJSON(vars[format('RUNNERS_{0}', matrix.runners)])['release-hwtest'] || fromJSON(vars[format('RUNNERS_{0}', matrix.runners)]).default }}
     permissions:
       contents: read
@@ -793,20 +817,14 @@ jobs:
           mode: restore
           slot: hwtest-${{ matrix.backend }}-${{ matrix.arch }}
           setup-linker: 'true'
-      - if: matrix.bin != ''
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ matrix.bin }}
           path: ${{ runner.temp }}/hwtest-bin
       - id: meta
         run: |
-          mkdir -p "$RUNNER_TEMP/hwtest-bin" "$RUNNER_TEMP/hwtest-archive"
-          if [ ! -f "$RUNNER_TEMP/hwtest-bin/tesserax" ]; then
-            cargo build --locked --release -p tessera-cli --bin tesserax --features "${{ matrix.backend }}"
-            install -m 755 "$CARGO_TARGET_DIR/release/tesserax" "$RUNNER_TEMP/hwtest-bin/tesserax"
-          else
-            chmod 755 "$RUNNER_TEMP/hwtest-bin/tesserax"
-          fi
+          mkdir -p "$RUNNER_TEMP/hwtest-archive"
+          chmod 755 "$RUNNER_TEMP/hwtest-bin/tesserax"
           tools/scripts/hwtest-archive.sh "${{ matrix.backend }}" "$RUNNER_TEMP/hwtest-archive/tests.tar.zst"
           echo "image=ghcr.io/$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')-hwtest" >> "$GITHUB_OUTPUT"
           echo "short_sha=$(git rev-parse --short=12 "$COMMIT")" >> "$GITHUB_OUTPUT"
@@ -940,6 +958,7 @@ jobs:
         with:
           ref: ${{ needs.release.outputs.commit }}
           sparse-checkout: |
+            frontend/cli/cli.json
             tools/publish/install.sh
             tools/scripts/release-check.sh
           sparse-checkout-cone-mode: false
@@ -956,7 +975,8 @@ jobs:
           done
           cp bins/bin-windows-x64/tesserax-windows-x64.tar.gz dist/
           install -m 755 tools/publish/install.sh dist/install.sh
-          (cd dist && sha256sum tesserax-* install.sh > SHA256SUMS)
+          install -m 644 frontend/cli/cli.json dist/cli.json
+          (cd dist && sha256sum tesserax-* install.sh cli.json > SHA256SUMS)
           cat dist/SHA256SUMS
           tools/scripts/release-check.sh windows dist/tesserax-windows-x64.tar.gz
           tools/scripts/release-check.sh assets dist
@@ -985,7 +1005,7 @@ jobs:
             image="ghcr.io/$(echo "$GH_REPO" | tr '[:upper:]' '[:lower:]')"
             echo "- Docker: \`docker pull $image:$TAG\` (linux/amd64, linux/arm64)"
             echo "- Install: \`curl --proto '=https' --tlsv1.2 -LsSf https://github.com/$GH_REPO/releases/download/$TAG/install.sh | TESSERA_VERSION=$VERSION sh\`"
-            echo "- Binaries: \`tesserax-linux-x64\`, \`tesserax-linux-arm64\`, \`tesserax-darwin-arm64\`, \`tesserax-windows-x64.tar.gz\`, \`SHA256SUMS\` (commit \`$COMMIT\`)"
+            echo "- Binaries: \`tesserax-linux-x64\`, \`tesserax-linux-arm64\`, \`tesserax-darwin-arm64\`, \`tesserax-windows-x64.tar.gz\`, \`cli.json\`, \`SHA256SUMS\` (commit \`$COMMIT\`)"
             if [ "$PUBLIC" = true ]; then
               echo
               echo "### Verification"

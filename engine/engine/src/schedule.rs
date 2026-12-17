@@ -10,6 +10,7 @@ use crate::{
     VisualPrompt, ends, launch_of,
 };
 use std::collections::VecDeque;
+use std::time::Instant;
 use tessera_engine_hooks::{CoalesceCfg, CoalesceCuts, CoalesceLeader, Live, pick_waiting};
 use tessera_engine_settings::progress::Progress;
 use tessera_graph::Role;
@@ -27,7 +28,9 @@ pub use live::LiveId;
 pub use runtime::Hold;
 pub(crate) use runtime::ring_chunk;
 
-use tessera_engine_settings::metrics::{LoadGauge, MADE, PROMPT, REQUESTS};
+use tessera_engine_settings::metrics::{
+    LoadGauge, MADE, PREEMPTIONS, PROMPT, PROMPT_CACHED, QUEUE_WAIT, REQUESTS,
+};
 use warm::{HeadCheck, WarmEntry};
 
 /// An answer in flight, in its slot.
@@ -214,7 +217,7 @@ impl Policy for Fair {
 }
 
 /// Prefix length before the first visual span.
-fn visual_cut(visual: Option<&VisualPrompt>, len: usize) -> usize {
+pub(crate) fn visual_cut(visual: Option<&VisualPrompt>, len: usize) -> usize {
     match visual {
         None => len,
         Some(v) => v.first_span_pos().min(len),
@@ -241,7 +244,7 @@ impl Engine {
 /// Answers a batch gave up when its engine closed.
 #[derive(Default)]
 pub struct Parked {
-    waiting: VecDeque<(Request, Sink)>,
+    waiting: VecDeque<(Request, (Sink, Instant))>,
     paused: VecDeque<Seq>,
     profile: Option<ParkedProfile>,
     load: LoadGauge,
@@ -252,7 +255,7 @@ pub struct Batch<'a> {
     lookup: lookup::Lookup,
     engine: &'a mut Engine,
     policy: Box<dyn Policy>,
-    waiting: VecDeque<(Request, Sink)>,
+    waiting: VecDeque<(Request, (Sink, Instant))>,
     /// Active answers paused when the shared pool filled.
     paused: VecDeque<Seq>,
     active: Vec<Seq>,
@@ -398,7 +401,10 @@ impl<'a> Batch<'a> {
             lanes.reset();
         }
         let cuts = CoalesceCuts::new(engine.slots, engine.knob_reader());
-        let policy = Box::new(Hold::new(engine.ordered(policy), engine.decode_steps()));
+        let policy = Box::new(Hold::new(
+            engine.ordered(policy),
+            engine.batch_by(|k| k.decode_steps()),
+        ));
         let mut batch = Self {
             engine,
             lookup: Default::default(),
@@ -501,6 +507,9 @@ impl<'a> Batch<'a> {
 
     /// Queues an answer. An unfit prompt ends at once.
     pub fn submit(&mut self, request: Request, mut sink: Sink) {
+        if request.is_cancelled() {
+            return;
+        }
         let long = request.tokens.len() > self.engine.context;
         let rows = request.reads.iter().map(|r| r.row);
         let past = rows.clone().any(|r| r as usize >= request.tokens.len());
@@ -514,7 +523,7 @@ impl<'a> Batch<'a> {
             sink(Event::Done(Reason::Length));
             return;
         }
-        self.waiting.push_back((request, sink));
+        self.waiting.push_back((request, (sink, Instant::now())));
         self.publish_load();
     }
 
@@ -645,11 +654,15 @@ impl<'a> Batch<'a> {
         }
         while let Some((idx, ad, limit)) = self.place_coalesced() {
             self.coalesce_cuts[ad.slot as usize].clear();
-            let (request, sink) = self.waiting.remove(idx).expect("a waiting answer");
+            let (request, (sink, enqueued)) = self.waiting.remove(idx).expect("a waiting answer");
             let text_end = visual_cut(request.visual.as_ref(), limit);
             let skip = self.adopt(&ad, &request.tokens[..limit], text_end)?;
             let marks = self.plan_marks(&request.tokens, skip, &request);
             PROMPT.add(request.tokens.len() as u64);
+            if skip > 0 {
+                PROMPT_CACHED.add(skip as u64);
+            }
+            QUEUE_WAIT.observe(enqueued.elapsed().as_micros() as u64);
             let sampler = Sampler::of(&request);
             let mut seq = Seq {
                 slot: ad.slot,
@@ -770,6 +783,7 @@ impl<'a> Batch<'a> {
         };
         let seq = self.active.remove(at);
         self.pause(seq);
+        PREEMPTIONS.add(1);
         true
     }
 
@@ -824,6 +838,7 @@ impl<'a> Batch<'a> {
     }
 
     fn turn(&mut self) -> Result<bool, Error> {
+        self.drop_cancelled();
         self.policy.turn(&self.active, self.engine.context);
         self.admit()?;
         let mut read = self.read()?;
@@ -901,7 +916,10 @@ impl<'a> Batch<'a> {
             {
                 let params: Vec<_> = owners
                     .iter()
-                    .map(|&(at, _)| self.active[at].sampler.ahead_row(0))
+                    .map(|&(at, _)| {
+                        let s = &self.active[at].sampler;
+                        s.ahead_row_temp(0, s.active_temp())
+                    })
                     .collect();
                 let ids = self
                     .engine

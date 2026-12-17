@@ -6,7 +6,6 @@ mod e4m3;
 #[cfg(test)]
 mod epi_test;
 mod gemv;
-mod listed;
 mod mm;
 mod moe;
 mod moe_glu;
@@ -37,3 +36,5 @@ pub(crate) fn rocm_source(
 pub(crate) fn reduce_accepts<K>(_: &K, input: usize, form: &dyn Stored) -> bool {
     form.name() == if input == 1 { "u32" } else { "f32" }
 }
+
+pub(crate) const ROCMFPX_CUH: (&str, &str) = ("rocmfpx.cuh", include_str!("rocmfpx.cuh"));

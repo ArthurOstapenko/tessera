@@ -737,6 +737,7 @@ fn host_kv_opens() {
         page_rows: 16,
         interleaved: false,
         sparse,
+        replicated: false,
     };
     for (flags, want_v) in [([false, false], &pat[..]), ([true, false], &zero[..])] {
         let mut plan = make_plan(vec![512, 512], Vec::new());
@@ -754,4 +755,179 @@ fn host_kv_opens() {
         r.held().download(v, 256, &mut vg).unwrap();
         assert_eq!((&kg[..], &vg[..]), (&pat[..], want_v));
     }
+}
+
+#[test]
+fn host_kv_share_policy() {
+    let (_guard, _ctx) = lock_ctx();
+    let (k, v) = (Slot::floats(0, 128), Slot::floats(1, 128));
+    let info = |sparse, replicated| KeptInfo {
+        slots: 1,
+        context: 32,
+        width: 4,
+        page_rows: 16,
+        interleaved: false,
+        sparse,
+        replicated,
+    };
+    let mk = |flags: [(bool, bool); 2]| {
+        let mut plan = make_plan(vec![512, 512], Vec::new());
+        plan.kept = vec![(0, k), (1, v)];
+        plan.kept_info = flags.map(|(sp, rep)| info(sp, rep)).to_vec();
+        device::<TinyDevice>(plan, &settings(None)).unwrap()
+    };
+    let (pat0, pat1) = (vec![0x11u8; 256], vec![0x22u8; 256]);
+    // Sharded and mixed plans keep per-rank host KV bytes.
+    for flags in [
+        [(false, false), (false, false)],
+        [(false, true), (false, false)],
+    ] {
+        let (mut r0, mut r1) = (mk(flags), mk(flags));
+        assert_eq!(r0.open_host_kv(2, 16, Backed::Lead).unwrap(), HostPool::Own);
+        assert_eq!(
+            r1.open_host_kv(2, 16, Backed::Follow("unused")).unwrap(),
+            HostPool::Own
+        );
+        for (r, pat) in [(&mut r0, &pat0), (&mut r1, &pat1)] {
+            r.held_mut().upload_at(k, 0, pat).unwrap();
+            assert!(r.move_kv_pages(Move::Demote, &[(0, 1)]).unwrap());
+            assert!(r.move_kv_pages(Move::Promote, &[(1, 1)]).unwrap());
+        }
+        let (mut g0, mut g1) = (vec![0u8; 256], vec![0u8; 256]);
+        r0.held().download(k, 256, &mut g0).unwrap();
+        r1.held().download(k, 256, &mut g1).unwrap();
+        assert_eq!((&g0[..], &g1[..]), (&pat0[..], &pat1[..]));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Replicated host-pooled caches share one pool across ranks.
+        for flags in [
+            [(false, true), (false, true)],
+            [(true, true), (false, false)],
+        ] {
+            let (mut r0, mut r1) = (mk(flags), mk(flags));
+            let HostPool::Shared(offer) = r0.open_host_kv(2, 16, Backed::Lead).unwrap() else {
+                panic!("expected shared lead pool");
+            };
+            assert_eq!(
+                r1.open_host_kv(2, 16, Backed::Follow(&offer)).unwrap(),
+                HostPool::Shared(offer)
+            );
+            r0.held_mut().upload_at(k, 0, &pat0).unwrap();
+            r1.held_mut().upload_at(k, 0, &pat1).unwrap();
+            assert!(r0.move_kv_pages(Move::Demote, &[(0, 1)]).unwrap());
+            assert!(r1.move_kv_pages(Move::Demote, &[(0, 1)]).unwrap());
+            assert!(r0.move_kv_pages(Move::Promote, &[(1, 1)]).unwrap());
+            assert!(r1.move_kv_pages(Move::Promote, &[(1, 1)]).unwrap());
+            let (mut g0, mut g1) = (vec![0u8; 256], vec![0u8; 256]);
+            r0.held().download(k, 256, &mut g0).unwrap();
+            r1.held().download(k, 256, &mut g1).unwrap();
+            assert_eq!((&g0[..], &g1[..]), (&pat0[..], &pat0[..]));
+        }
+        // Stashed shared pool is never reused for a sharded plan.
+        let mut rep = mk([(false, true), (false, true)]);
+        assert!(matches!(
+            rep.open_host_kv(2, 16, Backed::Lead).unwrap(),
+            HostPool::Shared(_)
+        ));
+        let mut sharded = mk([(false, false), (false, false)]);
+        sharded.stash_host_kv(rep.take_host_kv());
+        assert_eq!(
+            sharded.open_host_kv(2, 16, Backed::Lead).unwrap(),
+            HostPool::Own
+        );
+    }
+}
+
+#[test]
+fn mapped_kept_evicts() {
+    let (_g, ctx) = lock_ctx();
+    ctx.state().mapped = true;
+    let plan_of = |id: u64, kept_bytes: usize| {
+        let mut plan = ranked_plan(vec![kept_bytes, 64], "mk_k");
+        plan.id = id;
+        plan.kept = vec![(0, Slot::floats(0, kept_bytes / 4))];
+        plan
+    };
+    let (big, small) = (plan_of(1, 4096), plan_of(2, 1024));
+    let (mut rank, _, fails) = open_rank(ctx, big, None);
+    let prefix: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+    rank.held_mut()
+        .upload_at(Slot::floats(0, 1024), 0, &prefix)
+        .unwrap();
+    rank.submit(0..1).unwrap();
+    let old_ptr = rank.address(Slot::floats(0, 1024)).unwrap();
+    take_events(ctx);
+
+    // Pause error must keep both graph and kept buffer intact.
+    fails.lock().unwrap().push_back(true);
+    assert!(rank.replan(&small).is_err());
+    let ev = take_events(ctx);
+    assert!(ev.iter().any(|e| e == "pause_err"));
+    assert_retained(&ev);
+    assert!(ctx.state().mem.contains_key(&old_ptr));
+
+    // Shrink evicts the graph before dropping the old kept buffer.
+    rank.replan(&small).unwrap();
+    let ev = take_events(ctx);
+    assert!(pos(&ev, "pause_ok") < pos(&ev, "finish_ok"));
+    assert_retired_order(&ev, old_ptr);
+    assert!(!ctx.state().mem.contains_key(&old_ptr));
+    let mut got = vec![0u8; prefix.len()];
+    rank.held()
+        .download(Slot::floats(0, 256), 0, &mut got)
+        .unwrap();
+    assert_eq!(got, prefix);
+
+    // Growth after a captured graph also evicts before dropping.
+    rank.submit(0..1).unwrap();
+    let mid_ptr = rank.address(Slot::floats(0, 256)).unwrap();
+    take_events(ctx);
+    rank.replan(&plan_of(3, 8192)).unwrap();
+    let ev = take_events(ctx);
+    assert!(pos(&ev, "pause_ok") < pos(&ev, "finish_ok"));
+    assert_retired_order(&ev, mid_ptr);
+    assert!(!ctx.state().mem.contains_key(&mid_ptr));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_kept_shrink() {
+    use tessera_gpukit::metal::Context;
+
+    const BIG: usize = 32 << 20;
+    const SMALL: usize = 4 << 10;
+    let src = "kernel void noop(device float* a [[buffer(0)]], device float* b [[buffer(1)]]) {}";
+    let kernel = || FixedKernel {
+        name: "noop",
+        entry: "noop",
+        source: src,
+        across: 1,
+        threads: 1,
+        dyn_shared: 0,
+        resident: None,
+        dim: None,
+        made: false,
+    };
+    let plan_of = |id: u64, kept_bytes: usize| {
+        let mut plan = make_plan(vec![kept_bytes, 64], vec![make_step(kernel(), 0, 16)]);
+        plan.id = id;
+        plan.kept = vec![(0, Slot::floats(0, kept_bytes / 4))];
+        plan
+    };
+    let Ok(ctx) = tessera_gpukit::device::cached_context::<Context>() else {
+        return;
+    };
+    let mut runner = device::<Context>(plan_of(101, BIG), &settings(None)).unwrap();
+    runner.submit(0..1).unwrap();
+    ctx.finish().unwrap();
+    let free_big = ctx.free_memory().unwrap();
+
+    runner.replan(&plan_of(102, SMALL)).unwrap();
+    ctx.finish().unwrap();
+    let free_small = ctx.free_memory().unwrap();
+    assert!(
+        free_small >= free_big + (BIG - SMALL - (2 << 20)) as u64,
+        "expected ~32 MiB freed on Metal kept shrink: before={free_big} after={free_small}"
+    );
 }

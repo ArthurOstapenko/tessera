@@ -61,9 +61,9 @@ pub use tessera_engine_forward::{
 };
 pub(crate) use tessera_engine_hooks::Hooks;
 pub use tessera_engine_hooks::{
-    BoundedKvConfig, BoundedKvMode, Error, Event, LiveMark, PhaseState, Place, Read, Reason,
-    Request, Row, Sink, ThinkLimit, ThinkPhase, TokenLogprob, TokenSeq, VisualPrompt, VisualSpan,
-    row_bucket,
+    BoundedKvConfig, BoundedKvMode, Cancel, Error, Event, LiveMark, PhaseState, Place, Read,
+    Reason, Request, Row, Sink, ThinkLimit, ThinkPhase, TokenLogprob, TokenSeq, VisualPrompt,
+    VisualSpan, row_bucket,
 };
 pub use tessera_engine_hooks::{
     PleConfig, PleRowFormat, PleShard, PleStore, PleTable, TrellisScales,
@@ -102,7 +102,7 @@ macro_rules! metric {
 }
 pub use tessera_graph::{
     Bf16, DType, DimExpr, DimName, E4M3, EpPart, F16, Graph, GraphOverlay, MoeShard, Op, Outer,
-    Parts, PathSeg, Placement, Role, Shape, apply_overlays, layers, shard_mode,
+    Parts, PathSeg, Placement, Role, Shape, apply_overlays, layers, same_text, shard_mode,
 };
 pub use tessera_interp::{Tensor, bind, fold};
 pub use tessera_kv as kv;
@@ -113,8 +113,8 @@ pub use tessera_lower::{
     Recipe, Report, SITES, Settings, Site, Slot, Tag, Wants, Weight, WeightShare, form,
     kept_row_widths, knobs, labels, rules,
 };
-pub use tessera_mem::{block, ec_mxfp8, form as storage, mxfp8, trellis};
-pub use tessera_mem::{mxfp8_rs, mxfp8_tile};
+pub use tessera_mem::mxfp8_tile;
+pub use tessera_mem::{block, ec_mxfp8, form as storage, mxfp8, rocmfpx, trellis};
 pub use tessera_registry as registries;
 // The front end's name for `mtp`.
 pub use tessera_models::mtp as mtp_model;
@@ -237,6 +237,8 @@ pub struct Engine {
     loaded: tessera_engine_forward::Loaded,
     pool_gen: u64,
     pub(crate) bounded: Option<bounded::BoundedState>,
+    /// Verified rows awaiting bounded commit after speculative peek.
+    pub(crate) bounded_verify: Option<Vec<Row>>,
     /// Bounded-KV `(slot, word)` resets and rewinds awaiting the next launch.
     pending_bounded: Vec<[u32; 2]>,
     /// Unified-memory launch counter gating periodic pressure checks.
@@ -332,22 +334,10 @@ impl Engine {
         settings: &Settings,
     ) -> Result<Self, Error> {
         let run = |plan| Ok(open(plan, settings)?);
-        Self::placed(graph, context, recipe, settings, None, run)
+        Self::placed_with(graph, context, recipe, settings, None, None, run)
     }
 
-    /// As `open`. A `place` shards the graph for its rank.
-    fn placed(
-        graph: Graph,
-        context: usize,
-        recipe: &Recipe,
-        settings: &Settings,
-        place: Option<&Place>,
-        run: impl FnOnce(tessera_lower::Plan) -> Result<Box<dyn Run>, Error>,
-    ) -> Result<Self, Error> {
-        Self::placed_with(graph, context, recipe, settings, place, None, run)
-    }
-
-    /// As `placed`, with an optional bounded-KV rewrite plan.
+    /// As `open`, with an optional `place` and bounded-KV plan.
     pub(crate) fn placed_with(
         graph: Graph,
         context: usize,
@@ -373,10 +363,7 @@ impl Engine {
             return Err(Error::Full);
         };
         let mut graph = tessera_graph::trim(&graph, full)?;
-        if let Some(at) = sparse {
-            graph = tessera_graph::trim(&graph, at)?;
-        }
-        if let Some(at) = tree {
+        for at in [sparse, tree].into_iter().flatten() {
             graph = tessera_graph::trim(&graph, at)?;
         }
         let mut device = Device::guess(settings).with(recipe);
@@ -428,10 +415,8 @@ impl Engine {
         let device = stored_device(runner.as_mut(), recipe, settings, place, true)?
             .with_kept_alloc(alloc_rows);
         let device = resolve_engine(&device, &graph, full, &sizes)?;
-        let words = graph.dims.iter().find(|d| d.name == VocabWords);
-        let words = words.map(|d| d.size.max() as usize);
-        let edit_cap = graph.dims.iter().find(|d| d.name == EditWords);
-        let edit_cap = edit_cap.map(|d| d.size.max() as usize / 3);
+        let words = most(VocabWords).map(|d| d.size.max() as usize);
+        let edit_cap = most(EditWords).map(|d| d.size.max() as usize / 3);
         let taps = width(&graph, full, Role::Taps);
         let vocab = width(&graph, full, Role::Logits);
         let (unembed, draft_vocab_cap) = target::unembed_meta(&graph);
@@ -514,6 +499,7 @@ impl Engine {
             loaded,
             pool_gen: 0,
             bounded: bounded_plan.map(|p| bounded::BoundedState::new(p, slots)),
+            bounded_verify: None,
             pending_bounded: Vec::new(),
             pressure_steps: 0,
         };
@@ -632,6 +618,14 @@ impl Engine {
         Ok(self.planned(rows, picks, wants)?.1.steps.len())
     }
 
+    /// Launch sizes for `rows` and `picks`, with any frame dim.
+    pub(crate) fn sized(&self, rows: &[Row], picks: &[u32]) -> (Vec<(DimName, u64)>, [usize; 2]) {
+        let (mut sizes, counts) =
+            launch_of(rows, picks, self.slots, self.context, self.row_bucket_ctx());
+        bounded::add_frame_dim(&self.graph, &mut sizes);
+        (sizes, counts)
+    }
+
     /// The graph, plan and runner for `rows`, `picks` and `wants`.
     pub(crate) fn planned(
         &mut self,
@@ -639,9 +633,7 @@ impl Engine {
         picks: &[u32],
         wants: Wants,
     ) -> Result<(&Graph, &Plan, &mut dyn Run), Error> {
-        let (mut sizes, [filled, _]) =
-            launch_of(rows, picks, self.slots, self.context, self.row_bucket_ctx());
-        bounded::add_frame_dim(&self.graph, &mut sizes);
+        let (mut sizes, [filled, _]) = self.sized(rows, picks);
         let upto = &[Context, Segments];
         let graph = ranks::pick_graph(
             (&self.graph, &self.owned, &self.split, &self.split_owned),
@@ -747,9 +739,7 @@ impl Engine {
         self.require_synced()?;
         self.pending_copies.clear();
         self.grow_solo_pool(rows)?;
-        let (mut sizes, [filled, wanted]) =
-            launch_of(rows, picks, self.slots, self.context, self.row_bucket_ctx());
-        bounded::add_frame_dim(&self.graph, &mut sizes);
+        let (mut sizes, [filled, wanted]) = self.sized(rows, picks);
         // A stateful verify leaves its state for `commit`.
         let peek = self.stateful && peek;
         let entry = self.entry(&head)?;
@@ -773,22 +763,14 @@ impl Engine {
             filled,
             &mut sizes,
         );
-        let chunks = if !self.used_attn || self.stateful || peek {
-            0
-        } else if self
-            .split_owned
-            .as_ref()
-            .is_some_and(|(g, _)| std::ptr::eq(graph, g))
-        {
-            2
-        } else if self
-            .owned
-            .as_ref()
-            .is_some_and(|(g, _)| std::ptr::eq(graph, g))
-        {
-            1
-        } else {
-            0
+        let is = |v: &ranks::Variant| v.as_ref().is_some_and(|(g, _)| std::ptr::eq(graph, g));
+        let chunks = match (
+            !self.used_attn || self.stateful || peek,
+            is(&self.split_owned),
+        ) {
+            (true, _) => 0,
+            (false, true) => 2,
+            (false, false) => usize::from(is(&self.owned)),
         };
         let page = self.lanes.as_ref().map_or(8, |l| l.page);
         // Padded launches keep order, so copies stay adjacent.

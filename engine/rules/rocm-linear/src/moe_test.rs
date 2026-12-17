@@ -1,6 +1,7 @@
 use crate::rocm_test::{
-    GpuEnv, add_weight, gpu_env, load_all, mixed_bytes, picked_trellis_graph, rdna3_platform,
-    rocm_gpu_setup, row_stage, run_close, trellis_bytes,
+    GpuEnv, add_weight, dev_on, draw_f32, draw_vec, gpu_env, load_all, low, mixed_bytes,
+    picked_trellis_graph, rdna3_platform, rocm_gpu_setup, row_stage, run_close, step_names,
+    trellis_bytes,
 };
 use crate::softcap_test::inkling_moe_graph;
 use tessera_graph::DimName::Rows;
@@ -45,6 +46,29 @@ fn rocm_picked_parity() {
         ("trellis_mix_pmul1x_f16", mix, (true, true, 2, 1), 65),
     ] {
         check_picked_trellis(fname, widths, [8, 4, 256, 256], opts, m, &mut env);
+    }
+}
+
+#[test]
+fn rocm_k4p5_parity() {
+    let Some(mut env) = gpu_env(43) else {
+        return;
+    };
+    for (opts, m) in [
+        ((true, true, 0u32, 1u32), 1u64),
+        ((true, false, 1, 2), 4),
+        ((true, true, 0, 1), 16),
+        ((true, false, 1, 2), 32),
+        ((true, true, 2, 1), 65),
+    ] {
+        check_picked_trellis(
+            "trellis_k4p5_pmul1x_f16",
+            None,
+            [8, 4, 256, 256],
+            opts,
+            m,
+            &mut env,
+        );
     }
 }
 
@@ -116,8 +140,10 @@ fn check_picked_trellis(
     let mut runner = open(plan, &env.settings).unwrap();
     load_all(&mut *runner, &weights, &[Some(Weight::Packed(form, bytes))]);
     let tag = format!("{fname} p={post} s={side} m={m} {names:?}");
-    let gfx12_pf = env.platform.arch.starts_with("gfx12") && want_prefix == "rocm_picked_pf";
-    let tol = [if gfx12_pf { 0.999 } else { 0.9999 }, f32::INFINITY];
+    let q8_pf = (env.platform.arch.starts_with("gfx12")
+        || names.iter().any(|n| n.contains("_a8_")))
+        && want_prefix == "rocm_picked_pf";
+    let tol = [if q8_pf { 0.999 } else { 0.9999 }, f32::INFINITY];
     run_close(&mut *runner, &inputs, &want[0], tol, &tag);
 }
 
@@ -188,110 +214,208 @@ fn rocm_picked_ks_scoped() {
     }
 }
 
+fn mix_graph(dims: [usize; 4], post: u32, shared_k: Option<usize>) -> Graph {
+    let [_, top_k, _, out] = dims;
+    let mut g = picked_trellis_graph(dims.map(|d| d as u64), true, false, post);
+    let down = g.entries[0].outputs[0].node;
+    let c = |d| DimExpr::Const(d as u64);
+    let ty2 = |d| TensorType::new(vec![DimExpr::from(Rows), c(d)], DType::F32);
+    let add_in = |g: &mut Graph, d| {
+        let (port, ty) = (g.entries[0].inputs.len() as u32, ty2(d));
+        g.entries[0].inputs.push(Port {
+            role: Role::Tokens,
+            ty: ty.clone(),
+        });
+        push(g, Op::Input { entry: 0, port }, Vec::new(), ty)
+    };
+    let (w_in, out_ty) = (add_in(&mut g, top_k), ty2(out));
+    let mut node = push(&mut g, Op::Mix(1), vec![down, w_in], out_ty.clone());
+    if let Some(k_sh) = shared_k {
+        let (x_sh, gate) = (add_in(&mut g, k_sh), add_in(&mut g, 1));
+        let w_sh = add_weight(&mut g, "w_sh", vec![c(out), c(k_sh)]);
+        let mm = push(&mut g, Op::Matmul, vec![x_sh, w_sh], out_ty.clone());
+        let sig = row_stage(&mut g, Stage::Act(Act::Sigmoid), vec![gate], ty2(1));
+        let ex = push(
+            &mut g,
+            Op::View(View::Expand {
+                axis: 1,
+                to: c(out),
+            }),
+            vec![sig],
+            out_ty.clone(),
+        );
+        let mul = row_stage(&mut g, Stage::Mul, vec![mm, ex], out_ty.clone());
+        node = row_stage(&mut g, Stage::Add, vec![node, mul], out_ty);
+    }
+    g.entries[0].outputs = vec![Output {
+        role: Role::Logits,
+        node,
+    }];
+    g
+}
+
 #[test]
 fn rocm_picked_mix_parity() {
-    let rdna = rdna3_platform();
-    let [experts, top_k, inp, out, k_sh] = [16usize, 8, 512, 2048, 512];
-    let gpu = rocm_gpu_setup();
-    let mut rng = Noise(99);
+    let (rdna, gpu, mut rng) = (rdna3_platform(), rocm_gpu_setup(), Noise(99));
+    let mut cases = Vec::new();
     for fname in ["trellis_k4_pmcgx", "trellis_k4_pmul1x_f16"] {
+        for (post, sh) in [(0u32, None), (1, None), (0, Some(512)), (1, Some(512))] {
+            cases.push((fname, 8usize, [16usize, 8, 512, 2048], 1usize, post, sh));
+        }
+    }
+    cases.extend([
+        ("trellis_k4_pmcgx", 8, [8, 4, 256, 256], 65, 0, None),
+        ("trellis_k4_pmul1x_f16", 8, [8, 4, 256, 256], 17, 1, None),
+        ("trellis_k4p5_pmul1x_f16", 9, [8, 3, 256, 256], 25, 0, None),
+    ]);
+    for (fname, k2, [ex, top_k, inp, out], toks, post, shared_k) in cases {
         let form = named(fname).unwrap();
         let pins = Pins::default().pin("w", form).pin("w_sh", BF16_FORM);
         let dev = Device::default().on(rdna.clone()).pinned(pins.clone());
-        for (post, shared) in [(0u32, false), (1, false), (0, true), (1, true)] {
-            let mut g = picked_trellis_graph(
-                [experts as u64, top_k as u64, inp as u64, out as u64],
-                true,
-                false,
-                post,
-            );
-            let down = g.entries[0].outputs[0].node;
-            let add_in = |g: &mut Graph, ty: TensorType| {
-                let port = g.entries[0].inputs.len() as u32;
-                g.entries[0].inputs.push(Port {
-                    role: Role::Tokens,
-                    ty: ty.clone(),
-                });
-                push(g, Op::Input { entry: 0, port }, Vec::new(), ty)
-            };
-            let ty2 = |d| {
-                TensorType::new(
-                    vec![DimExpr::from(Rows), DimExpr::Const(d as u64)],
-                    DType::F32,
-                )
-            };
-            let w_in = add_in(&mut g, ty2(top_k));
-            let out_ty = ty2(out);
-            let mixed = push(&mut g, Op::Mix(1), vec![down, w_in], out_ty.clone());
-            let final_out = if shared {
-                let (x_sh, gate_in) = (add_in(&mut g, ty2(k_sh)), add_in(&mut g, ty2(1)));
-                let w_sh_shape = vec![DimExpr::Const(out as u64), DimExpr::Const(k_sh as u64)];
-                let w_sh = add_weight(&mut g, "w_sh", w_sh_shape);
-                let mm = push(&mut g, Op::Matmul, vec![x_sh, w_sh], out_ty.clone());
-                let sig = row_stage(&mut g, Stage::Act(Act::Sigmoid), vec![gate_in], ty2(1));
-                let to = DimExpr::Const(out as u64);
-                let expand = Op::View(View::Expand { axis: 1, to });
-                let exp = push(&mut g, expand, vec![sig], out_ty.clone());
-                let mul = row_stage(&mut g, Stage::Mul, vec![mm, exp], out_ty.clone());
-                row_stage(&mut g, Stage::Add, vec![mixed, mul], out_ty)
-            } else {
-                mixed
-            };
-            g.entries[0].outputs = vec![Output {
-                role: Role::Logits,
-                node: final_out,
-            }];
-            let want_k = format!(
+        let g = mix_graph([ex, top_k, inp, out], post, shared_k);
+        let a8_def = toks > 1 && fname.contains("pmul1x_f16");
+        let pfx = match (toks > 1, a8_def, shared_k.is_some()) {
+            (true, true, _) => "rocm_picked_pf_mix_a8_t",
+            (true, false, _) => "rocm_picked_pf_mix_t",
+            (false, _, true) => "rocm_picked_mix_shared",
+            (false, _, false) => "rocm_picked_trellis_mix_t",
+        };
+        let plan = lower(&g, 0, &[(Rows, toks as u64)], &dev).unwrap();
+        assert_eq!(
+            plan.steps.last().unwrap().kernel.name(),
+            format!("{pfx}_{fname}")
+        );
+        if toks == 1 {
+            assert_eq!(plan.steps.len(), 1);
+        } else {
+            let mut off = dev.clone();
+            off.knobs
+                .parse("rocm_picked_trellis:pf_atomic_mix=0")
+                .unwrap();
+            let p = lower(&g, 0, &[(Rows, toks as u64)], &off).unwrap();
+            let uf = format!(
                 "{}_{fname}",
-                if shared {
-                    "rocm_picked_mix_shared"
+                if a8_def {
+                    "rocm_picked_pf_a8_t"
                 } else {
-                    "rocm_picked_trellis_mix_t"
+                    "rocm_picked_pf_t"
                 }
             );
-            let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
-            assert_eq!(plan.steps.len(), 1);
-            assert_eq!(plan.steps[0].kernel.name(), want_k);
-            let Some((settings, platform)) = gpu.as_ref() else {
-                continue;
+            assert!(p.steps.iter().any(|s| s.kernel.name() == uf));
+            if a8_def {
+                let mut f16 = dev.clone();
+                f16.knobs.parse("rocm_picked_trellis:a8=0").unwrap();
+                let p = lower(&g, 0, &[(Rows, toks as u64)], &f16).unwrap();
+                assert_eq!(
+                    p.steps.last().unwrap().kernel.name(),
+                    format!("rocm_picked_pf_mix_t_{fname}")
+                );
+            }
+        }
+        let Some((settings, platform)) = gpu.as_ref() else {
+            continue;
+        };
+        let side = 1 + u32::from(toks > 1);
+        let bytes = trellis_bytes(k2, ex, [inp, out], side, false, &mut rng);
+        let ids: Vec<u32> = (0..toks * top_k)
+            .map(|i| if toks == 1 { i } else { rng.word() as usize + i } as u32 % ex as u32)
+            .collect();
+        let mut draw = |n: usize| -> Vec<f32> { (0..n).map(|_| rng.draw() * 0.5).collect() };
+        let mut ws = vec![
+            Tensor::f32(vec![ex, out, inp], form.unpack_all(&bytes)),
+            Tensor::f32(vec![ex, inp], draw(ex * inp)),
+            Tensor::f32(vec![ex, out], draw(ex * out)),
+        ];
+        if post == 1 {
+            ws.push(Tensor::f32(vec![out], draw(out)));
+        }
+        let mut packed = vec![Some(Weight::Packed(form, bytes))];
+        packed.resize_with(ws.len(), || None);
+        let mut ins = vec![
+            Tensor::f32(vec![toks, top_k, inp], draw(toks * top_k * inp)),
+            Tensor::u32(vec![toks, top_k], ids),
+            Tensor::f32(vec![toks, top_k], draw(toks * top_k)),
+        ];
+        if let Some(k_sh) = shared_k {
+            let raw: Vec<f32> = draw(out * k_sh)
+                .into_iter()
+                .map(|v| f32::from_bits(v.to_bits() & 0xFFFF_0000))
+                .collect();
+            ws.push(Tensor::f32(vec![out, k_sh], raw.clone()));
+            packed.push(Some(Weight::Packed(BF16_FORM, BF16_FORM.pack(&raw))));
+            ins.push(Tensor::f32(vec![toks, k_sh], draw(toks * k_sh)));
+            ins.push(Tensor::f32(vec![toks, 1], draw(toks)));
+        }
+        let want = run(&g, &ws, 0, &ins).unwrap();
+        let live = Device::default().on(platform.clone()).pinned(pins);
+        let live_plan = lower(&g, 0, &[(Rows, toks as u64)], &live).unwrap();
+        let is_a8 = live_plan
+            .steps
+            .iter()
+            .any(|s| s.kernel.name().contains("_a8_"));
+        let mut runner = open(live_plan, settings).unwrap();
+        load_all(&mut *runner, &ws, &packed);
+        let tag = format!("{fname} m={toks} p={post} sh={}", shared_k.is_some());
+        let tol = if is_a8 {
+            [0.999, f32::INFINITY]
+        } else {
+            [0.9999, 1e-2]
+        };
+        run_close(&mut *runner, &ins, &want[0], tol, &tag);
+    }
+    let a8 = Device::default().on(rdna).pinned(
+        Pins::default()
+            .pin("gate_w", named("trellis_k4p5_pmul1x_f16").unwrap())
+            .pin("up_w", named("trellis_k4p5_pmul1x_f16").unwrap())
+            .pin("down_w", named("trellis_k4p5_pmul1x_f16").unwrap()),
+    );
+    let g = inkling_moe_graph([8, 4, 256, 256], 4.0, 25.0);
+    let names: Vec<&str> = lower(&g, 0, &[(Rows, 65)], &a8)
+        .unwrap()
+        .steps
+        .iter()
+        .map(|s| s.kernel.name())
+        .collect();
+    assert!(names.contains(&"rocm_picked_prep_pair_a8"), "{names:?}");
+    assert!(
+        names.contains(&"rocm_picked_pf_a8_t_trellis_k4p5_pmul1x_f16"),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn rocm_picked_rocmfpx_parity() {
+    let Some(mut env) = gpu_env(97) else { return };
+    let [ex, tk, inp, out] = [8usize, 4, 1056, 259];
+    for fname in ["rocmfp4", "rocmfp4_fast", "rocmfp2"] {
+        let form = named(fname).unwrap();
+        let bytes = form.pack(&draw_vec(ex * out * inp, 0.5, 0.0, &mut env.draws));
+        let weights = vec![Tensor::f32(vec![ex, out, inp], form.unpack_all(&bytes))];
+        let dev = dev_on(&env.platform, Pins::default().pin("w", form));
+        for (rep, m) in [(true, 1u64), (false, 16u64)] {
+            let g = picked_trellis_graph([ex, tk, inp, out].map(|d| d as u64), false, rep, 0);
+            let ms = m as usize;
+            let sh = if rep {
+                vec![ms, inp]
+            } else {
+                vec![ms, tk, inp]
             };
-            let bytes = trellis_bytes(8, experts, [inp, out], 1, false, &mut rng);
-            let mut draw = |n: usize| -> Vec<f32> { (0..n).map(|_| rng.draw() * 0.5).collect() };
-            let mut weights = vec![
-                Tensor::f32(vec![experts, out, inp], form.unpack_all(&bytes)),
-                Tensor::f32(vec![experts, inp], draw(experts * inp)),
-                Tensor::f32(vec![experts, out], draw(experts * out)),
-            ];
-            if post == 1 {
-                weights.push(Tensor::f32(vec![out], draw(out)));
-            }
-            let mut packed = vec![Some(Weight::Packed(form, bytes))];
-            packed.resize_with(weights.len(), || None);
-            if shared {
-                let raw: Vec<f32> = draw(out * k_sh)
-                    .into_iter()
-                    .map(|v| f32::from_bits(v.to_bits() & 0xFFFF_0000))
-                    .collect();
-                weights.push(Tensor::f32(vec![out, k_sh], raw.clone()));
-                packed.push(Some(Weight::Packed(BF16_FORM, BF16_FORM.pack(&raw))));
-            }
-            let mut inputs = vec![
-                Tensor::f32(vec![1, top_k, inp], draw(top_k * inp)),
-                Tensor::u32(vec![1, top_k], (0..top_k as u32).collect()),
-                Tensor::f32(vec![1, top_k], draw(top_k)),
-            ];
-            if shared {
-                inputs.push(Tensor::f32(vec![1, k_sh], draw(k_sh)));
-                inputs.push(Tensor::f32(vec![1, 1], draw(1)));
-            }
+            let ids = Tensor::u32(
+                vec![ms, tk],
+                (0..ms * tk).map(|i| (i % ex) as u32).collect(),
+            );
+            let inputs = vec![draw_f32(sh, 0.5, 0.0, &mut env.draws), ids];
             let want = run(&g, &weights, 0, &inputs).unwrap();
-            let live_dev = Device::default().on(platform.clone()).pinned(pins.clone());
-            let live_plan = lower(&g, 0, &[(Rows, 1)], &live_dev).unwrap();
-            assert_eq!(live_plan.steps.len(), 1);
-            let mut runner = open(live_plan, settings).unwrap();
-            load_all(&mut *runner, &weights, &packed);
-            let tag = format!("{fname} post={post} shared={shared}");
-            run_close(&mut *runner, &inputs, &want[0], [0.9999, 1e-2], &tag);
+            let plan = low(&g, m, &dev);
+            assert_eq!(step_names(&plan), [format!("rocm_picked_{fname}")]);
+            let mut r = open(plan, &env.settings).unwrap();
+            load_all(
+                &mut *r,
+                &weights,
+                &[Some(Weight::Packed(form, bytes.clone()))],
+            );
+            let tag = format!("{fname} r={rep} m={m}");
+            run_close(&mut *r, &inputs, &want[0], [0.99999, 1e-3], &tag);
         }
     }
 }

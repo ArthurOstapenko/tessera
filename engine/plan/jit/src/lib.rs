@@ -11,6 +11,7 @@ mod runtime_test;
 mod scalar;
 #[cfg(test)]
 mod scalar_test;
+mod trellis_a8;
 
 use cranelift_codegen::ir::{AbiParam, Signature, Type, types};
 use cranelift_codegen::settings::{self, Configurable};
@@ -188,6 +189,9 @@ fn module() -> Result<JITModule, String> {
 
 /// `body` as host code. Compiled once per distinct text.
 pub fn compile(body: &Body) -> Result<Entry, String> {
+    if let Some(entry) = runtime::native_entry(body) {
+        return Ok(entry);
+    }
     static CACHE: OnceLock<Mutex<HashMap<u64, Result<Entry, String>>>> = OnceLock::new();
     let mut rendered = body.text().render(Dialect::Cuda);
     for p in &body.params {

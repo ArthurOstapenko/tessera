@@ -2,6 +2,7 @@
 
 #include <tessera/1/core>
 #include "common.cuh"
+#include "rocmfpx.cuh"
 #include <tessera/1/epilogue>
 #include "mm_common.cuh"
 #include "gfx12.cuh"
@@ -28,12 +29,6 @@ TESSERA_FN u32 pack2_bf16_fast(float a, float b) {
 // Clamps finite f32 to f16 range and converts.
 TESSERA_FN _Float16 to_f16_safe(float x) {
     return static_cast<_Float16>(fminf(fmaxf(x, -65504.0f), 65504.0f));
-}
-
-// Packs two finite-clamped floats as FP16.
-TESSERA_FN u32 pack2_f16_fast(float a, float b) {
-    typedef _Float16 f16x2 __attribute__((ext_vector_type(2)));
-    return __builtin_bit_cast(u32, f16x2{to_f16_safe(a), to_f16_safe(b)});
 }
 
 // Loads FP16 activation tile into LDS.
@@ -126,23 +121,44 @@ TESSERA_FN void wmma_bf16_k(const short s_x[BM][BK], const short s_w[BN][BK], u3
     }
 }
 
-// Loads INT4_G32 or Q4_0 weights into FP16 LDS.
-template <u32 BN, u32 NT, bool Q4_0>
+// Loads 4-bit/2-bit weights into FP16 LDS (RDNA 3).
+template <u32 BN, u32 NT, u32 KIND>
 TESSERA_FN void load_w_int4(const u8* w, _Float16 s_w[BN][40], u32 c0, u32 g, u32 ng, u32 n,
                             u32 tid) {
     constexpr u32 TPC = NT / BN, ELEMS = 32u / TPC;
     u32 cl = tid / TPC, part = tid % TPC, col = c0 + cl;
     _Float16* wd = &s_w[cl][part * ELEMS];
     if (col < n) {
-        const u16* b16 = reinterpret_cast<const u16*>(w + (u64(col) * ng + g) * 18u);
-        _Float16 hsc = __builtin_bit_cast(_Float16, b16[0]);
-        const u16* qp = b16 + 1u + part * (ELEMS / 4u);
+        if constexpr (KIND <= 1u) {
+            constexpr bool Q4_0 = (KIND == 1u);
+            const u16* b16 = reinterpret_cast<const u16*>(w + (u64(col) * ng + g) * 18u);
+            _Float16 hsc = __builtin_bit_cast(_Float16, b16[0]);
+            const u16* qp = b16 + 1u + part * (ELEMS / 4u);
 #pragma unroll
-        for (u32 q = 0u; q < ELEMS / 4u; q++) {
-            u32 w2 = qp[q], n0 = (part * (ELEMS / 4u) + q) * 4u;
+            for (u32 q = 0u; q < ELEMS / 4u; q++) {
+                u32 w2 = qp[q], n0 = (part * (ELEMS / 4u) + q) * 4u;
 #pragma unroll
-            for (u32 s = 0u; s < 4u; s++) {
-                s_w[cl][int4_elem<Q4_0>(n0 + s)] = hsc * static_cast<_Float16>(int4_nib(w2, s));
+                for (u32 s = 0u; s < 4u; s++) {
+                    s_w[cl][int4_elem<Q4_0>(n0 + s)] = hsc * static_cast<_Float16>(int4_nib(w2, s));
+                }
+            }
+        } else if constexpr (KIND == 2u || KIND == 3u) {
+            const u8* bp = w + (u64(col) * ng + g) * ((KIND == 2u) ? 18u : 17u);
+            _Float16 h0 = _Float16(rocm_ue4m3(bp[16u])), h1 = (KIND == 2u) ? _Float16(rocm_ue4m3(bp[17u])) : h0;
+#pragma unroll
+            for (u32 q = 0u; q < ELEMS / 8u; q++) {
+                u32 qi = part * (ELEMS / 8u) + q, w4; __builtin_memcpy(&w4, bp + qi * 4u, 4u);
+                uint2 lh = rocmfp4_unpack8_i8(w4);
+                *reinterpret_cast<uint2*>(&s_w[cl][qi * 4u]) = i8x4_to_f16x4(lh.x, h0);
+                *reinterpret_cast<uint2*>(&s_w[cl][16u + qi * 4u]) = i8x4_to_f16x4(lh.y, h1);
+            }
+        } else {
+            const u8* bp = w + (u64(col) * ng + g) * 10u;
+            _Float16 h0 = _Float16(rocm_ue4m3(bp[8u])), h1 = _Float16(rocm_ue4m3(bp[9u]));
+#pragma unroll
+            for (u32 b = 0u; b < ELEMS / 4u; b++) {
+                u32 bi = part * (ELEMS / 4u) + b;
+                *reinterpret_cast<uint2*>(&s_w[cl][bi * 4u]) = i8x4_to_f16x4(rocmfp2_unpack4_i8(bp[bi]), (bi < 4u) ? h0 : h1);
             }
         }
     } else {
@@ -152,10 +168,11 @@ TESSERA_FN void load_w_int4(const u8* w, _Float16 s_w[BN][40], u32 c0, u32 g, u3
 }
 
 // Pipelined BK=64 WMMA GEMM for MXFP8 and Q8_0 weights.
-template <u32 BM, u32 BN, u32 NT, bool SPLIT, bool Q8_0>
-TESSERA_FN void mm_blk8_k64_run(const float* __restrict__ x, const u8* __restrict__ w,
-                                const float* other, const u8* bias_p, float* __restrict__ y,
-                                u32 m, u32 n, u32 k, u32 mode, u32 ks) {
+template <u32 BM, u32 BN, u32 NT, bool SPLIT, bool Q8_0, typename X = float, typename O = float,
+          typename Y = float>
+TESSERA_FN void mm_blk8_k64_run(const X* __restrict__ x, const u8* __restrict__ w,
+                                const O* __restrict__ other, const u8* __restrict__ bias_p,
+                                Y* __restrict__ y, u32 m, u32 n, u32 k, u32 mode, u32 ks) {
     static_assert(NT == BN * 2u);
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, bm, bn, split;
     swizzle_cta<BM, SPLIT, 3u>(ks, bm, bn, split);
@@ -173,11 +190,19 @@ TESSERA_FN void mm_blk8_k64_run(const float* __restrict__ x, const u8* __restric
 
     if (g0 < g1) {
         bool full_m = (r0 + BM <= m), full_n = (c0 + BN <= n);
+#if ROCM_MM_X_BF16
+        uint4 rx[BM / (NT / 8u)];
+#else
         float4 rx[BM / (NT / 16u)];
+#endif
         uint4 rw0, rw1;
         u16 rw_sc = 0u;
         auto fetch = [&](u32 gb) {
+#if ROCM_MM_X_BF16
+            fetch_w_bf16<BM, 64u, NT>(x, rx, r0, gb << 5u, m, k, tid);
+#else
             fetch_x_fast<BM, 64u, NT>(x, rx, r0, gb << 5u, m, k, tid, full_m);
+#endif
             u32 g = gb + part;
             if ((full_n && gb + 2u <= g1) || (col < n && g < g1)) {
                 constexpr u32 BLK = Q8_0 ? 34u : 33u;
@@ -193,7 +218,11 @@ TESSERA_FN void mm_blk8_k64_run(const float* __restrict__ x, const u8* __restric
             }
         };
         auto store = [&]() {
+#if ROCM_MM_X_BF16
+            store_x_f16<BM, 64u, NT>(rx, s_x, tid);
+#else
             store_x_bf16<BM, 64u, NT, Q8_0>(rx, s_x, tid);
+#endif
             u32 ws[8] = {rw0.x, rw0.y, rw0.z, rw0.w, rw1.x, rw1.y, rw1.z, rw1.w};
             if constexpr (Q8_0) {
                 typedef _Float16 f16x2 __attribute__((ext_vector_type(2)));
@@ -339,7 +368,7 @@ TESSERA_FN void wmma_blk_k32(const _Float16 (&s_xh)[BM][40], const _Float16 (&s_
     }
 }
 
-template <u32 BLK_KIND, u32 BM, u32 BN, u32 NT, bool SPLIT, bool Q4_0>
+template <u32 BLK_KIND, u32 BM, u32 BN, u32 NT, bool SPLIT, u32 KIND>
 TESSERA_FN void rocm_mm_blk_run(const float* x, const u8* w, const float* other, const u8* bias_p,
                                 float* y, u32 m, u32 n, u32 k, u32 mode, u32 ks) {
     if constexpr (BLK_KIND == 2u) {
@@ -349,7 +378,7 @@ TESSERA_FN void rocm_mm_blk_run(const float* x, const u8* w, const float* other,
         if constexpr (BLK_KIND == 1u) {
             mm_mxfp8_g12_run<BM, BN, NT, SPLIT>(x, w, other, bias_p, y, m, n, k, mode, ks);
         } else {
-            mm_int4_k64_run<BM, BN, NT, SPLIT, Q4_0>(x, w, other, bias_p, y, m, n, k, mode, ks);
+            mm_int4_k64_run<BM, BN, NT, SPLIT, KIND>(x, w, other, bias_p, y, m, n, k, mode, ks);
         }
 #else
         if constexpr (BLK_KIND == 1u) {
@@ -370,7 +399,7 @@ TESSERA_FN void rocm_mm_blk_run(const float* x, const u8* w, const float* other,
 
             for (u32 g = g0; g < g1; g++) {
                 load_x_tile<BM, NT>(x, s_xh, r0, g << 5u, m, k, tid);
-                load_w_int4<BN, NT, Q4_0>(w, s_w, c0, g, ng, n, tid);
+                load_w_int4<BN, NT, KIND>(w, s_w, c0, g, ng, n, tid);
                 prim::block_sync();
                 wmma_blk_k32<WM, WN, BM, BN>(s_xh, s_w, wm_id, wn_id, lane, acc);
                 prim::block_sync();
@@ -577,17 +606,18 @@ TESSERA_FN void rocm_mm_bf16_narrow_n_run(
 #endif
 
 #if !ROCM_MM_HALF_IO
-// K=128 FP16-WMMA GEMM for INT4_G32 or Q4_0, BN=64.
-template <u32 BM, bool SPLIT, bool Q4_0>
+// K=128 FP16-WMMA GEMM for INT4_G32, Q4_0, or ROCmFPX, BN=64.
+template <u32 BM, bool SPLIT, u32 KIND>
 TESSERA_FN void rocm_mm_int4_k128_run(const float* x, const u8* w, const float* other,
                                       const u8* bias_p, float* y, u32 m, u32 n, u32 k, u32 mode,
                                       u32 ks) {
 #if defined(__GFX12__)
-    mm_int4_k128_g12<BM, SPLIT, Q4_0>(x, w, other, bias_p, y, m, n, k, mode, ks);
+    mm_int4_k128_g12<BM, SPLIT, KIND>(x, w, other, bias_p, y, m, n, k, mode, ks);
     return;
 #endif
     typedef _Float16 f16x4 __attribute__((ext_vector_type(4)));
     constexpr u32 BN = 64u, BK = 128u, WM = BM / 16u;
+    constexpr bool Q4_0 = (KIND == 1u);
     // Nibble step per lane, and the second f16x4 start nibble.
     constexpr u32 STEP = Q4_0 ? 2u : 1u;
     constexpr u32 HI = Q4_0 ? 1u : 4u;
@@ -617,23 +647,30 @@ TESSERA_FN void rocm_mm_int4_k128_run(const float* x, const u8* w, const float* 
             u32 gid = p * 128u + tid, cl = gid >> 2u, gi = gid & 3u, col = c0 + cl, g = g0 + gi;
             u32 rsw = bf16_swizzle<BK>(cl), k0 = gi << 5u;
             if (col < n && g < ng) {
-                const u16* b16 = reinterpret_cast<const u16*>(w + (u64(col) * ng + g) * 18u);
-                _Float16 hsc = __builtin_bit_cast(_Float16, b16[0]);
+                if constexpr (KIND <= 1u) {
+                    const u16* b16 = reinterpret_cast<const u16*>(w + (u64(col) * ng + g) * 18u);
+                    _Float16 hsc = __builtin_bit_cast(_Float16, b16[0]);
 #pragma unroll
-                for (u32 q = 0u; q < 4u; q++) {
-                    u32 w4 = u32(b16[1u + q * 2u]) | (u32(b16[2u + q * 2u]) << 16u);
-                    f16x4 lo = {hsc * _Float16(int4_nib(w4, 0u)),
-                                hsc * _Float16(int4_nib(w4, STEP)),
-                                hsc * _Float16(int4_nib(w4, 2u * STEP)),
-                                hsc * _Float16(int4_nib(w4, 3u * STEP))};
-                    f16x4 hi = {hsc * _Float16(int4_nib(w4, HI)),
-                                hsc * _Float16(int4_nib(w4, HI + STEP)),
-                                hsc * _Float16(int4_nib(w4, HI + 2u * STEP)),
-                                hsc * _Float16(int4_nib(w4, HI + 3u * STEP))};
-                    u32 at_lo = k0 + int4_elem<Q4_0>(q * 8u);
-                    u32 at_hi = k0 + int4_elem<Q4_0>(q * 8u + HI);
-                    *reinterpret_cast<f16x4*>(&s_w[cl][at_lo ^ rsw]) = lo;
-                    *reinterpret_cast<f16x4*>(&s_w[cl][at_hi ^ rsw]) = hi;
+                    for (u32 q = 0u; q < 4u; q++) {
+                        u32 w4 = u32(b16[1u + q * 2u]) | (u32(b16[2u + q * 2u]) << 16u);
+                        f16x4 lo = {hsc * _Float16(int4_nib(w4, 0u)),
+                                    hsc * _Float16(int4_nib(w4, STEP)),
+                                    hsc * _Float16(int4_nib(w4, 2u * STEP)),
+                                    hsc * _Float16(int4_nib(w4, 3u * STEP))};
+                        f16x4 hi = {hsc * _Float16(int4_nib(w4, HI)),
+                                    hsc * _Float16(int4_nib(w4, HI + STEP)),
+                                    hsc * _Float16(int4_nib(w4, HI + 2u * STEP)),
+                                    hsc * _Float16(int4_nib(w4, HI + 3u * STEP))};
+                        u32 at_lo = k0 + int4_elem<Q4_0>(q * 8u);
+                        u32 at_hi = k0 + int4_elem<Q4_0>(q * 8u + HI);
+                        *reinterpret_cast<f16x4*>(&s_w[cl][at_lo ^ rsw]) = lo;
+                        *reinterpret_cast<f16x4*>(&s_w[cl][at_hi ^ rsw]) = hi;
+                    }
+                } else {
+                    uint4 rw_q;
+                    u16 rw_sc;
+                    fetch_blk_one<KIND>(w, col, g, ng, rw_q, rw_sc);
+                    unpack_int4_lds<KIND>(rw_q, rw_sc, s_w[cl], k0, rsw);
                 }
             } else {
 #pragma unroll
@@ -825,6 +862,8 @@ ROCM_MM_HALF_TILE(rocm_mm_bf16_r128x256, rocm_mm_f16_r128x256, 128u, 256u, 64u, 
 #undef ROCM_MM_F16_ONE
 #endif
 
+#define ROCM_MM_BYTE8_FORM(PRE, KIND) ROCM_MM_BLK_PAIR(PRE##_r16, KIND, 16u, 64u, 128u, 0u, 4) ROCM_MM_BLK_PAIR(PRE##_r64, KIND, 64u, 64u, 128u, 0u, 4) ROCM_MM_BLK_PAIR(PRE##_r64x128, KIND, 64u, 128u, 256u, 0u, 4) ROCM_MM_BLK_PAIR(PRE##_r128, KIND, 128u, 128u, 256u, 0u, 2)
+
 #if !ROCM_MM_HALF_IO
 #define ROCM_MM_BLK_DEF(NAME, KIND, BM, BN, NT, SPLIT, Q4_0, MINW)                        \
     extern "C" __global__ ROCM_MM_BF16_BOUNDS(NT, MINW) void NAME(                        \
@@ -849,28 +888,19 @@ ROCM_MM_HALF_TILE(rocm_mm_bf16_r128x256, rocm_mm_f16_r128x256, 128u, 256u, 64u, 
         rocm_mm_int4_k128_run<BM, true, Q4_0>(x, w, other, bias_p, y, m, n, k, mode, ks);    \
     }
 
-// One nibble form: K=128 tiles, then block tiles.
-#define ROCM_MM_INT4_FORM(PRE, Q4_0)                                       \
-    ROCM_MM_INT4_K128_PAIR(PRE##_r16, 16u, Q4_0)                           \
-    ROCM_MM_INT4_K128_PAIR(PRE##_r32, 32u, Q4_0)                           \
-    ROCM_MM_BLK_PAIR(PRE##_r64, 0u, 64u, 64u, 128u, Q4_0, 4)               \
-    ROCM_MM_BLK_PAIR(PRE##_r64x128, 0u, 64u, 128u, 256u, Q4_0, 4)          \
-    ROCM_MM_BLK_PAIR(PRE##_r128, 0u, 128u, 128u, 256u, Q4_0, 2)
+// One low-bit block form: K=128 tiles, then block tiles.
+#define ROCM_MM_INT4_FORM(PRE, KIND)                                           ROCM_MM_INT4_K128_PAIR(PRE##_r16, 16u, KIND)                               ROCM_MM_INT4_K128_PAIR(PRE##_r32, 32u, KIND)                               ROCM_MM_BLK_PAIR(PRE##_r64, 0u, 64u, 64u, 128u, KIND, 4)                   ROCM_MM_BLK_PAIR(PRE##_r64x128, 0u, 64u, 128u, 256u, KIND, 4)              ROCM_MM_BLK_PAIR(PRE##_r128, 0u, 128u, 128u, 256u, KIND, 2)
 
-ROCM_MM_INT4_FORM(rocm_mm_int4, false)
-ROCM_MM_INT4_FORM(rocm_mm_q4_0, true)
+ROCM_MM_INT4_FORM(rocm_mm_int4, 0u)
+ROCM_MM_INT4_FORM(rocm_mm_q4_0, 1u)
+ROCM_MM_INT4_FORM(rocm_mm_rocmfp4, 2u)
+ROCM_MM_INT4_FORM(rocm_mm_rocmfp4_fast, 3u)
+ROCM_MM_INT4_FORM(rocm_mm_rocmfp2, 4u)
 #undef ROCM_MM_INT4_FORM
 #undef ROCM_MM_INT4_K128_PAIR
 
-#define ROCM_MM_BYTE8_FORM(PRE, KIND)                                      \
-    ROCM_MM_BLK_PAIR(PRE##_r16, KIND, 16u, 64u, 128u, false, 4)            \
-    ROCM_MM_BLK_PAIR(PRE##_r64, KIND, 64u, 64u, 128u, false, 4)            \
-    ROCM_MM_BLK_PAIR(PRE##_r64x128, KIND, 64u, 128u, 256u, false, 4)       \
-    ROCM_MM_BLK_PAIR(PRE##_r128, KIND, 128u, 128u, 256u, false, 2)
-
 ROCM_MM_BYTE8_FORM(rocm_mm_mxfp8, 1u)
 ROCM_MM_BYTE8_FORM(rocm_mm_q8_0, 2u)
-#undef ROCM_MM_BYTE8_FORM
 #undef ROCM_MM_BLK_PAIR
 #undef ROCM_MM_BLK_DEF
 
@@ -883,18 +913,47 @@ ROCM_MM_BYTE8_FORM(rocm_mm_q8_0, 2u)
 ROCM_MM_F32_DEF(rocm_mm_f32, false)
 ROCM_MM_F32_DEF(rocm_mm_f32_sk, true)
 #undef ROCM_MM_F32_DEF
+#elif ROCM_MM_BF16_IO
+#define ROCM_MM_Q8_DEF(NAME, BM, BN, NT, SPLIT, MINW, YT)                                      \
+    extern "C" __global__ ROCM_MM_BF16_BOUNDS(NT, MINW) void NAME(                             \
+        const mm_x_t* x, const u8* w, const mm_o_t* other, const u8* bias_p, YT* y, u32 m,     \
+        u32 n, u32 k, u32 mode, u32 ks) {                                                      \
+        mm_blk8_k64_run<BM, BN, NT, SPLIT, true>(x, w, other, bias_p, y, m, n, k, mode, ks);   \
+    }
+#define ROCM_MM_BLK_PAIR(NAME, KIND, BM, BN, NT, Q4_0, MINW)                                   \
+    ROCM_MM_Q8_DEF(NAME, BM, BN, NT, false, MINW, mm_y_t)                                      \
+    ROCM_MM_Q8_DEF(NAME##_sk, BM, BN, NT, true, MINW, float)
+
+ROCM_MM_BYTE8_FORM(rocm_mm_q8_0, 2u)
+#undef ROCM_MM_BLK_PAIR
+#undef ROCM_MM_Q8_DEF
 #endif
+#undef ROCM_MM_BYTE8_FORM
 
 extern "C" __global__ ROCM_MM_RED_BOUNDS void rocm_mm_reduce(
     const float* part, const mm_o_t* other, const u8* bias_p, mm_y_t* y, u32 m, u32 n, u32 ks,
     u32 mode) {
-    u64 idx = u64(blockIdx.x) * 256u + threadIdx.x;
+    u64 idx = u64(blockIdx.x) * blockDim.x + threadIdx.x;
     u64 total = u64(m) * n;
     if (idx >= total) return;
+    const float* p = part + idx;
     float sum = 0.0f;
-    for (u32 s = 0u; s < ks; s++) sum += part[u64(s) * total + idx];
-    u32 col = static_cast<u32>(idx % n);
-    store_y_elem(y, idx, apply_mm_act(sum, mode, other, bias_p, idx, col));
+    u32 s = 0u;
+    for (; s + 3u < ks; s += 4u) {
+        float v0 = p[0];
+        float v1 = p[total];
+        float v2 = p[total * 2u];
+        float v3 = p[total * 3u];
+        sum = (((sum + v0) + v1) + v2) + v3;
+        p += total * 4u;
+    }
+    for (; s < ks; s++, p += total) sum += *p;
+    if (mode == 0u) {
+        store_y_elem(y, idx, sum);
+    } else {
+        u32 col = static_cast<u32>(idx % n);
+        store_y_elem(y, idx, apply_mm_act(sum, mode, other, bias_p, idx, col));
+    }
 }
 
 #undef ROCM_MM_BF16_IO

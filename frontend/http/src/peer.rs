@@ -1,42 +1,40 @@
 //! The client of a routed request, and whether it left.
 
 use std::cell::RefCell;
-use std::io::{self, ErrorKind};
 use std::net::TcpStream;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tessera_engine::Cancel;
+
+/// Interval between socket disconnect probes during silent waits.
+pub(crate) const DISCONNECT_POLL: Duration = Duration::from_millis(50);
 
 thread_local! {
-    /// The connection this thread routes requests from.
+    /// The client of the request this thread routes.
     pub(crate) static ROUTING: RefCell<Option<Peer>> = const { RefCell::new(None) };
 }
 
-/// The client of a request, to learn whether it left.
-#[derive(Clone)]
+/// Tracks client disconnect for one HTTP request.
+#[derive(Clone, Default)]
 pub struct Peer(Arc<Client>);
 
+#[derive(Default)]
 struct Client {
-    stream: TcpStream,
+    stream: Option<TcpStream>,
     /// The request said `Connection: close`: FIN may be half-close.
-    single: AtomicBool,
-    /// The client left. Resets show once, so this latches.
-    gone: AtomicBool,
+    single: bool,
+    /// Set once the client left. It latches: resets show once.
+    cancel: Cancel,
 }
 
 impl Peer {
-    pub(crate) fn new(stream: TcpStream) -> Self {
-        let single = AtomicBool::new(false);
-        let gone = AtomicBool::new(false);
+    pub(crate) fn new(stream: Option<TcpStream>, single: bool) -> Self {
+        let cancel = Cancel::default();
         Peer(Arc::new(Client {
             stream,
             single,
-            gone,
+            cancel,
         }))
-    }
-
-    /// The next answer is to a request with `close` set.
-    pub(crate) fn answers(&self, close: bool) {
-        self.0.single.store(close, Ordering::Relaxed);
     }
 
     /// The client whose request this thread routes, if any.
@@ -44,38 +42,80 @@ impl Peer {
         ROUTING.with(|r| r.borrow().clone())
     }
 
-    /// Whether the client left: reset, or FIN on keep-alive.
-    pub fn left(&self) -> bool {
+    /// Returns the shared cancellation flag for this request.
+    pub fn cancel(&self) -> Cancel {
+        self.0.cancel.clone()
+    }
+
+    /// Whether the client left: reset, or keep-alive FIN. Sets `cancel`.
+    pub fn disconnected(&self) -> bool {
         let client = &self.0;
-        if !client.gone.load(Ordering::Relaxed) && self.closed() {
-            client.gone.store(true, Ordering::Relaxed);
+        if client.cancel.is_set() {
+            return true;
         }
-        client.gone.load(Ordering::Relaxed)
-    }
-
-    /// Peeks one byte, reading nothing. Linux also polls hang-ups.
-    #[cfg(unix)]
-    fn closed(&self) -> bool {
-        use std::os::fd::AsRawFd;
-        let fd = self.0.stream.as_raw_fd();
-        let fin = || !self.0.single.load(Ordering::Relaxed);
-        let mut byte = 0u8;
-        let peek = libc::MSG_PEEK | libc::MSG_DONTWAIT;
-        // A one-byte peek into a live local buffer.
-        let got = unsafe { libc::recv(fd, (&raw mut byte).cast(), 1, peek) };
-        match got {
-            0 => fin(),
-            ..0 => io::Error::last_os_error().kind() != ErrorKind::WouldBlock,
-            // Bytes wait: a hang-up behind them shows in a poll.
-            _ => hung_up(fd).is_some_and(|reset| reset || fin()),
+        let single = client.single;
+        if client
+            .stream
+            .as_ref()
+            .is_some_and(|s| peer_closed(s, single))
+        {
+            client.cancel.set();
+            return true;
         }
-    }
-
-    /// Never known outside Unix.
-    #[cfg(not(unix))]
-    fn closed(&self) -> bool {
         false
     }
+}
+
+/// Whether the peer left. With `single`, FIN may be half-close.
+#[cfg(unix)]
+pub(crate) fn peer_closed(stream: &TcpStream, single: bool) -> bool {
+    use std::io::{self, ErrorKind};
+    use std::os::fd::AsRawFd;
+    let fd = stream.as_raw_fd();
+    let mut byte = 0u8;
+    let peek = libc::MSG_PEEK | libc::MSG_DONTWAIT;
+    // A one-byte peek into a live local buffer.
+    let got = unsafe { libc::recv(fd, (&raw mut byte).cast(), 1, peek) };
+    match got {
+        0 => !single,
+        ..0 => !matches!(
+            io::Error::last_os_error().kind(),
+            ErrorKind::WouldBlock | ErrorKind::Interrupted
+        ),
+        // Bytes wait: a hang-up behind them shows in a poll.
+        _ => hung_up(fd).is_some_and(|reset| reset || !single),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn peer_closed(stream: &TcpStream, single: bool) -> bool {
+    use std::os::windows::io::AsRawSocket;
+    #[repr(C)]
+    struct WsaPollFd(usize, i16, i16);
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn WSAPoll(fds: *mut WsaPollFd, nfds: u32, timeout: i32) -> i32;
+        fn recv(s: usize, buf: *mut u8, len: i32, flags: i32) -> i32;
+    }
+    const POLLRDNORM: i16 = 0x0100;
+    const POLL_DEAD: i16 = 0x0001 | 0x0002 | 0x0004;
+    const MSG_PEEK: i32 = 2;
+    let mut fd = WsaPollFd(stream.as_raw_socket() as usize, POLLRDNORM, 0);
+    let ready = unsafe { WSAPoll(&mut fd, 1, 0) };
+    if ready <= 0 {
+        return ready < 0;
+    }
+    if (fd.2 & POLLRDNORM) != 0 {
+        let mut byte = 0u8;
+        let got = unsafe { recv(fd.0, &mut byte, 1, MSG_PEEK) };
+        return got < 0 || (got == 0 && !single);
+    }
+    (fd.2 & POLL_DEAD) != 0
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn peer_closed(_stream: &TcpStream, _single: bool) -> bool {
+    false
 }
 
 /// `Some(reset)` once the peer hung up, where Linux tells.

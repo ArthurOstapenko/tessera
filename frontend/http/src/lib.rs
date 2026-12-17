@@ -10,8 +10,13 @@ mod multipart;
 #[cfg(test)]
 mod multipart_test;
 mod peer;
+#[cfg(test)]
+mod peer_test;
 mod refuse;
 mod wait;
+mod write;
+#[cfg(test)]
+mod write_test;
 
 pub use base64::{decode as base64_decode, encode as base64};
 pub use multipart::{FormPart, multipart_parts};
@@ -20,6 +25,7 @@ use peer::ROUTING;
 pub use refuse::openai_error;
 use refuse::{refusal, refused};
 use wait::{Wait, fill, read_into};
+use write::{answer, head, preflight, write_upgrade};
 
 /// Decodes `%XX` escapes in a URL path segment.
 pub fn decode_pct(raw: &str) -> String {
@@ -67,7 +73,7 @@ pub fn log_names<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
     }
 }
 
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -81,8 +87,51 @@ tessera_engine::metric!(REQUESTS in HTTP = Counter "tessera:http_requests_total"
 tessera_engine::metric!(MALFORMED in HTTP = Counter "tessera:http_malformed_total", "Requests refused for framing, size or time.");
 tessera_engine::metric!(CLIENT in HTTP = Counter "tessera:http_client_errors_total", "Responses with a 4xx status.");
 tessera_engine::metric!(SERVER in HTTP = Counter "tessera:http_server_errors_total", "Responses with a 5xx status.");
+tessera_engine::metric!(ABORTED in HTTP = Counter "tessera:http_aborted_total", "Responses aborted during write or stream.");
+tessera_engine::metric!(
+    TTFB = "tessera:http_ttfb_seconds",
+    "Seconds from request read to first response payload written.",
+    1_000_000,
+    [
+        5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000,
+        10_000_000, 30_000_000
+    ]
+);
+tessera_engine::metric!(
+    DURATION = "tessera:http_request_duration_seconds",
+    "Seconds from request read to response completion.",
+    1_000_000,
+    [
+        10_000,
+        50_000,
+        100_000,
+        250_000,
+        500_000,
+        1_000_000,
+        2_500_000,
+        5_000_000,
+        10_000_000,
+        30_000_000,
+        60_000_000,
+        120_000_000,
+        300_000_000
+    ]
+);
+
+fn observe_us(hist: &tessera_engine::metrics::Histogram, elapsed: Duration) {
+    hist.observe(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX));
+}
+
+fn is_probe(request: &Request) -> bool {
+    request.method == "OPTIONS"
+        || matches!(
+            request.path.as_str(),
+            "/health" | "/v1/health" | "/v1/health/ready" | "/ping" | "/metrics" | "/version"
+        )
+}
 
 /// A request, in the routes' form.
+#[derive(Default)]
 pub struct Request {
     pub method: String,
     pub path: String,
@@ -90,6 +139,8 @@ pub struct Request {
     /// Header names in lower case, and values.
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// Client disconnect tracker for this request.
+    pub peer: Peer,
 }
 
 impl Request {
@@ -515,7 +566,7 @@ where
         }
         if !gate && !spare {
             let _ = stream.set_write_timeout(Some(limits.write_timeout));
-            let _ = answer(&mut stream, refusal(503, &limits, ""), true, &limits);
+            let _ = answer(&mut stream, refusal(503, &limits, ""), true, &limits, None);
             continue;
         }
         let held = Held(
@@ -554,22 +605,20 @@ fn exempt(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -> Re
             None => return,
         },
     };
-    let _ = answer(&mut stream, response, true, limits);
+    let _ = answer(&mut stream, response, true, limits, None);
 }
 
 fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -> Response) {
     let _ = stream.set_write_timeout(Some(limits.write_timeout));
     let _ = stream.set_nodelay(true);
-    let peer = stream.try_clone().ok().map(Peer::new);
-    ROUTING.with(|r| *r.borrow_mut() = peer.clone());
     let (mut buffer, mut target) = (Vec::new(), String::new());
     loop {
-        let (request, close) = match read(&mut stream, &mut buffer, limits, &mut target) {
+        let (mut request, close) = match read(&mut stream, &mut buffer, limits, &mut target) {
             Ok(Some(read)) => read,
             Ok(None) => return,
             Err(Fail::Refused(response, left)) => {
                 count(response.status);
-                if answer(&mut stream, response, true, limits).is_ok() {
+                if answer(&mut stream, response, true, limits, None).is_ok() {
                     // Unread bytes at close reset the connection.
                     let _ = stream.shutdown(Shutdown::Write);
                     wait::discard(&mut stream, left, &mut Wait::body(limits));
@@ -579,14 +628,11 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
             Err(fail) => {
                 if let Some(response) = failed(fail, limits, &target) {
                     MALFORMED.add(1);
-                    let _ = answer(&mut stream, response, true, limits);
+                    let _ = answer(&mut stream, response, true, limits, None);
                 }
                 return;
             }
         };
-        if let Some(peer) = &peer {
-            peer.answers(close);
-        }
         if let Some(origin) = limits.preflight_origin(&request) {
             REQUESTS.add(1);
             if preflight(&mut stream, origin, close).is_err() || close {
@@ -595,12 +641,23 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
             continue;
         }
         let Some(_busy) = limits.drain.enter() else {
+            REQUESTS.add(1);
             SERVER.add(1);
             let stopping = refusal(503, limits, &request.path);
-            let _ = answer(&mut stream, stopping, true, limits);
+            let _ = answer(&mut stream, stopping, true, limits, None);
             return;
         };
+        let started = (!is_probe(&request)).then(Instant::now);
+        request.peer = Peer::new(stream.try_clone().ok(), close);
+        let cancel = request.peer.cancel();
+        ROUTING.with(|r| *r.borrow_mut() = Some(request.peer.clone()));
         let response = route(&request);
+        ROUTING.with(|r| r.borrow_mut().take());
+        drop(request);
+        if cancel.is_set() {
+            ABORTED.add(1);
+            return;
+        }
         count(response.status);
         if let Body::Upgrade { headers, run } = response.body {
             if write_upgrade(&mut stream, &headers).is_ok() {
@@ -609,7 +666,15 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
             }
             return;
         }
-        if answer(&mut stream, response, close, limits).is_err() || close {
+        if answer(&mut stream, response, close, limits, started).is_err() {
+            cancel.set();
+            ABORTED.add(1);
+            return;
+        }
+        if let Some(t) = started {
+            observe_us(&DURATION, t.elapsed());
+        }
+        if close {
             return;
         }
     }
@@ -769,6 +834,7 @@ fn read_head(
             query: query.to_string(),
             headers,
             body: Vec::new(),
+            peer: Peer::default(),
         };
         buffer.drain(..used);
         return Ok(Some(Head {
@@ -851,126 +917,5 @@ fn read_chunked(
             return Err(Fail::Status(400));
         }
         buffer.drain(..2);
-    }
-}
-
-/// Writes HTTP 101 Switching Protocols and upgrade headers.
-fn write_upgrade(stream: &mut TcpStream, headers: &[(String, String)]) -> io::Result<()> {
-    let mut out = String::from("HTTP/1.1 101 Switching Protocols\r\n");
-    for (name, value) in headers {
-        out += &format!("{name}: {value}\r\n");
-    }
-    out += "\r\n";
-    stream.write_all(out.as_bytes())?;
-    stream.flush()
-}
-
-/// Appends CORS origin headers for `origin`.
-fn write_cors(out: &mut String, origin: &str) {
-    *out += &format!("Access-Control-Allow-Origin: {origin}\r\n");
-    if origin != "*" {
-        *out += "Vary: Origin\r\n";
-    }
-}
-
-/// Answers a CORS preflight request with 204 No Content.
-fn preflight(stream: &mut TcpStream, origin: &str, close: bool) -> io::Result<()> {
-    let mut out = format!("HTTP/1.1 204 {}\r\n", reason(204));
-    write_cors(&mut out, origin);
-    out += "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n";
-    out += "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version\r\n";
-    out += "Access-Control-Max-Age: 86400\r\nContent-Length: 0\r\n";
-    if close {
-        out += "Connection: close\r\n";
-    }
-    out += "\r\n";
-    stream.write_all(out.as_bytes())
-}
-
-/// Writes a status line and headers. No length: chunked.
-fn head(
-    stream: &mut TcpStream,
-    status: u16,
-    content_type: &str,
-    length: Option<usize>,
-    close: bool,
-    extra: &str,
-) -> io::Result<()> {
-    let mut out = format!("HTTP/1.1 {status} {}\r\n", reason(status));
-    if status == 100 {
-        out += "\r\n";
-        return stream.write_all(out.as_bytes());
-    }
-    out += &format!("Content-Type: {content_type}\r\n");
-    out += extra;
-    match length {
-        Some(n) => out += &format!("Content-Length: {n}\r\n"),
-        None => out += "Cache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n",
-    }
-    if close {
-        out += "Connection: close\r\n";
-    }
-    out += "\r\n";
-    stream.write_all(out.as_bytes())
-}
-
-fn chunk(stream: &mut TcpStream, data: &[u8]) -> io::Result<()> {
-    let mut out = format!("{:x}\r\n", data.len()).into_bytes();
-    out.extend_from_slice(data);
-    out.extend_from_slice(b"\r\n");
-    stream.write_all(&out)
-}
-
-/// Writes the response. A failed write drops the event receiver.
-fn answer(
-    stream: &mut TcpStream,
-    response: Response,
-    close: bool,
-    limits: &Limits,
-) -> io::Result<()> {
-    let (status, mut extra) = (response.status, String::new());
-    if let Some(origin) = limits.cors.as_deref() {
-        write_cors(&mut extra, origin);
-    }
-    for (name, value) in &response.headers {
-        extra += &format!("{name}: {value}\r\n");
-    }
-    let events = match response.body {
-        Body::Full {
-            content_type,
-            bytes,
-        } => {
-            let length = Some(bytes.len());
-            head(stream, status, content_type, length, close, &extra)?;
-            return stream.write_all(&bytes);
-        }
-        Body::Events(events) => events,
-        Body::Stream {
-            content_type,
-            chunks,
-        } => {
-            head(stream, status, content_type, None, close, &extra)?;
-            while let Ok(bytes) = chunks.recv() {
-                if !bytes.is_empty() {
-                    chunk(stream, &bytes)?;
-                }
-            }
-            return stream.write_all(b"0\r\n\r\n");
-        }
-        Body::Upgrade { .. } => return Ok(()),
-    };
-    head(stream, status, "text/event-stream", None, close, &extra)?;
-    loop {
-        match events.recv_timeout(limits.keep_alive) {
-            Ok(data) => {
-                let frame = match data.starts_with("event: ") {
-                    true => format!("{data}\n\n"),
-                    false => format!("data: {data}\n\n"),
-                };
-                chunk(stream, frame.as_bytes())?;
-            }
-            Err(RecvTimeoutError::Timeout) => chunk(stream, b": keep-alive\n\n")?,
-            Err(RecvTimeoutError::Disconnected) => return stream.write_all(b"0\r\n\r\n"),
-        }
     }
 }

@@ -60,14 +60,22 @@ pub enum Input<'a> {
     Resident(&'a Resident),
     /// Another model's output, copied on the device if it can.
     Handoff(&'a Handoff<'a>),
+    /// Device F32 `[rows, width]` matrix tail-padded to `[filled, width]`.
+    DeviceRows {
+        addr: u64,
+        rows: usize,
+        filled: usize,
+        width: usize,
+    },
 }
 
 impl<'a> Input<'a> {
-    pub(crate) fn shape(self) -> &'a [usize] {
+    pub(crate) fn shape(self) -> Cow<'a, [usize]> {
         match self {
-            Self::Host(t) | Self::Fixed(t) => &t.shape,
-            Self::Resident(r) => &r.shape,
-            Self::Handoff(h) => &h.shape,
+            Self::Host(t) | Self::Fixed(t) => Cow::Borrowed(&t.shape),
+            Self::Resident(r) => Cow::Borrowed(&r.shape),
+            Self::Handoff(h) => Cow::Borrowed(&h.shape),
+            Self::DeviceRows { filled, width, .. } => Cow::Owned(vec![filled, width]),
         }
     }
 
@@ -77,6 +85,7 @@ impl<'a> Input<'a> {
             Self::Host(t) | Self::Fixed(t) => Ok(Cow::Borrowed(t)),
             Self::Resident(r) => Ok(r.host()),
             Self::Handoff(h) => h.to_host().map(Cow::Owned),
+            Self::DeviceRows { .. } => Err(tessera_run::Error::Unaddressed(0).into()),
         }
     }
 }

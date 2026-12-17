@@ -1,7 +1,7 @@
 # Rules that stickler checks in CI and in the pre-commit hook.
 
 # The stickler release that checks this repository.
-stickler.version = "0.4.27"
+stickler.version = "0.4.31"
 stickler.releases = "https://github.com/kindlingai/tessera-stickler/releases/download"
 
 # Words in one comment block. Adjacent comment lines are one block.
@@ -101,6 +101,7 @@ crate_test_limits = [
     { path = "engine/rules/kernels/", max = 20, reason = "Measured 20. Target 10." },
     { path = "engine/rules/linear/", max = 25, reason = "Measured 25. Target 10." },
     { path = "engine/rules/metal-attention/", max = 26, reason = "Measured 26. Target 10." },
+    { path = "engine/rules/metal-delta/", max = 21, reason = "Measured 21. Target 10." },
     { path = "engine/rules/metal-kernels/", max = 32, reason = "Measured 32. Target 10." },
     { path = "engine/rules/metal-linear/", max = 25, reason = "Measured 25. Target 10." },
     { path = "engine/rules/rocm-kernels/", max = 23, reason = "Measured 23. Target 10." },

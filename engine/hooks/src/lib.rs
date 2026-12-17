@@ -1,6 +1,8 @@
 //! Engine calls that speculative decoders make, and shared types.
 
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tessera_engine_comm::{Reader, Writer};
 use tessera_graph::Role;
 use tessera_lower::Slot;
@@ -131,6 +133,28 @@ impl VisualPrompt {
     }
 }
 
+/// Shared flag set when the caller cancels an answer.
+#[derive(Clone, Debug, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    /// Marks this request cancelled.
+    pub fn set(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// Whether this request was cancelled.
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+impl PartialEq for Cancel {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// Tokens to continue, and when to stop.
 #[derive(Default, Serialize, Deserialize)]
 pub struct Request {
@@ -165,6 +189,9 @@ pub struct Request {
     /// Think block phase markers for phase-aware sampling.
     #[serde(default)]
     pub think_phase: Option<ThinkPhase>,
+    /// Set when the caller no longer wants this answer.
+    #[serde(skip)]
+    pub cancel: Option<Cancel>,
 }
 
 /// Chunks `n` prompt tokens within `chunk`, holding non-greedy finals.
@@ -205,6 +232,7 @@ pub fn notify_kept(sink: &mut Option<Sink>, skip: usize) {
     if skip > 0
         && let Some(cb) = sink
     {
+        tessera_engine_settings::metrics::PROMPT_CACHED.add(skip as u64);
         let _ = cb(Event::Kept(skip));
     }
 }
@@ -216,6 +244,9 @@ pub fn queue_request(
     request: Request,
     mut sink: Sink,
 ) {
+    if request.is_cancelled() {
+        return;
+    }
     if request.tokens.is_empty() || request.tokens.len() > max_ctx {
         sink(Event::Done(Reason::Context));
         return;
@@ -258,6 +289,11 @@ fn decode_seq(s: &[u32]) -> Option<(TokenSeq, &[u32])> {
 }
 
 impl Request {
+    /// Whether the caller cancelled this request.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(Cancel::is_set)
+    }
+
     /// True when fast argmax without logits satisfies the request.
     pub fn fast_greedy(&self) -> bool {
         self.sampling.greedy()
@@ -292,12 +328,8 @@ impl Request {
             .u32s(&think)
             .u32s(&think_phase);
         // Logprobs choose the verify path, so followers need them.
-        let logprobs = self.logprobs.map_or_else(Vec::new, |n| vec![n as u32]);
-        w.u32s(&logprobs);
-        let prompt_lp = self
-            .prompt_logprobs
-            .map_or_else(Vec::new, |n| vec![n as u32]);
-        w.u32s(&prompt_lp);
+        w.u32s(self.logprobs.map(|n| n as u32).as_slice());
+        w.u32s(self.prompt_logprobs.map(|n| n as u32).as_slice());
         self.sampling.encode(w);
     }
 
@@ -336,16 +368,13 @@ impl Request {
                 inside: inside != 0,
             })
         };
-        let logprobs = match r.u32s()?[..] {
-            [] => None,
-            [n] => Some(n as usize),
-            _ => return None,
+        let opt = |v: Vec<u32>| match v[..] {
+            [] => Some(None),
+            [n] => Some(Some(n as usize)),
+            _ => None,
         };
-        let prompt_logprobs = match r.u32s()?[..] {
-            [] => None,
-            [n] => Some(n as usize),
-            _ => return None,
-        };
+        let logprobs = opt(r.u32s()?)?;
+        let prompt_logprobs = opt(r.u32s()?)?;
         Some(Self {
             max_tokens,
             min_tokens,
@@ -511,21 +540,8 @@ pub fn mtp_row_bucket(m: usize) -> usize {
 
 /// All `mtp_row_bucket` values up to `cap`.
 pub fn mtp_buckets(cap: usize) -> Vec<usize> {
-    let mut out = Vec::new();
-    for n in 1..=4usize {
-        if n <= cap {
-            out.push(n);
-        }
-    }
-    let mut p = 8usize;
-    while p <= cap {
-        out.push(p);
-        let Some(next) = p.checked_mul(2) else {
-            break;
-        };
-        p = next;
-    }
-    out
+    let pows = std::iter::successors(Some(8usize), |p| p.checked_mul(2));
+    (1..=4).chain(pows).take_while(|&n| n <= cap).collect()
 }
 
 /// Callback fired with the device tap address once taps finish.
@@ -812,6 +828,12 @@ pub trait Hooks {
         taps: bool,
         peek: bool,
     ) -> Result<(Vec<f32>, usize, Option<TapsBuf>), Error>;
+    /// Remaining rows in `slot`'s bounded frame before compaction.
+    fn bounded_chunk_cap(&self, _slot: u32) -> Option<usize> {
+        None
+    }
+    /// Resets `slot`'s bounded-KV state for a fresh sequence.
+    fn reset_bounded(&mut self, _slot: u32) {}
     /// As `logits_local`, firing `cb(addr)` once taps finish.
     fn logits_local_on_taps(
         &mut self,

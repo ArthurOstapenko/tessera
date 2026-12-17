@@ -1,5 +1,7 @@
 //! Multi-output CUDA/ROCm BF16 decode GEMV sharing one activation row.
 
+mod prefill;
+
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, needs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage};
 use tessera_linear::gemv_epilogue;
@@ -63,6 +65,8 @@ tessera_lower::knob_table! {
     narrow_warps = 4, knob 1..=16;
     narrow_max_n = 512, knob 0..=1024;
     narrow_min_k = 1024, knob 256..=131072;
+    narrow_sk_goal = 40, knob 0..=256;
+    narrow_sk_max = 16, knob 1..=32;
     coop_min_k = 1024, knob 256..=131072;
     coop_max_n = 16384, knob 0..=131072;
     max_groups = 65535, knob 40..=65535;
@@ -96,7 +100,7 @@ tessera_lower::knob_table! {
     load_key = load_key((
         (self.rows, self.count, self.ns, self.k, self.narrow, self.swiglu),
         (self.x_bf16, self.y_mask, self.warps, self.min_blocks, self.rocm),
-        (self.coop, self.max_groups, self.rocm_waves, self.unroll2, self.narrow_cols),
+        (self.coop, self.max_groups, self.rocm_waves, self.unroll2, self.narrow_cols, self.ks),
     )),
 )]
 struct Bf16Multi {
@@ -119,6 +123,7 @@ struct Bf16Multi {
     rocm_waves: Option<usize>,
     unroll2: bool,
     narrow_cols: usize,
+    ks: usize,
 }
 
 impl Bf16Multi {
@@ -135,7 +140,7 @@ impl Bf16Multi {
     }
 }
 
-fn plain_bf16(form: &dyn Stored) -> Option<bool> {
+pub(crate) fn plain_bf16(form: &dyn Stored) -> Option<bool> {
     if form.name() == BF16_FORM.name() {
         Some(true)
     } else if form.name() == F32_FORM.name() {
@@ -152,6 +157,7 @@ fn multi_needs(k: &Bf16Multi) -> Needs {
         (
             if k.narrow {
                 k.warps * k.rows * k.narrow_cols * if k.swiglu { 8 } else { 4 }
+                    + if k.ks > 1 { 4 } else { 0 }
             } else {
                 0
             },
@@ -162,14 +168,159 @@ fn multi_needs(k: &Bf16Multi) -> Needs {
     needs(backend, smem, threads)
 }
 
-fn multi_accepts(k: &Bf16Multi, input: usize, form: &dyn Stored) -> bool {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MultiGroup {
+    pub(crate) count: u8,
+    pub(crate) y_mask: u32,
+    pub(crate) ns: [usize; MAX_OUTS],
+    pub(crate) modes: [u32; MAX_OUTS],
+    pub(crate) a: [f32; MAX_OUTS],
+    pub(crate) b: [f32; MAX_OUTS],
+}
+
+impl MultiGroup {
+    pub(crate) fn from_sites(group: &[Site]) -> (Self, Vec<Read>) {
+        let (mut ns, mut modes, mut a, mut b) = (
+            [0; MAX_OUTS],
+            [0; MAX_OUTS],
+            [1.0; MAX_OUTS],
+            [1.0; MAX_OUTS],
+        );
+        let mut y_mask = 0u32;
+        let mut reads = Vec::with_capacity(1 + group.len());
+        reads.push(Read::Node(group[0].x));
+        for (idx, s) in group.iter().enumerate() {
+            (ns[idx], modes[idx], a[idx], b[idx]) = (s.n, s.mode, s.a, s.b);
+            y_mask |= u32::from(s.y_bf16) << idx;
+            reads.push(Read::Node(s.w));
+        }
+        (
+            Self {
+                count: group.len() as u8,
+                y_mask,
+                ns,
+                modes,
+                a,
+                b,
+            },
+            reads,
+        )
+    }
+
+    pub(crate) fn count(self) -> usize {
+        self.count as usize
+    }
+
+    pub(crate) fn total_n(self) -> usize {
+        self.ns[..self.count()].iter().sum()
+    }
+
+    pub(crate) fn y_bf16(self, idx: usize) -> bool {
+        ((self.y_mask >> idx) & 1) != 0
+    }
+
+    pub(crate) fn tile_ends(self, bn: usize) -> [usize; MAX_OUTS] {
+        let mut ends = [0usize; MAX_OUTS];
+        let mut acc = 0usize;
+        for (end, &n) in ends.iter_mut().zip(&self.ns).take(self.count()) {
+            acc += n.div_ceil(bn);
+            *end = acc;
+        }
+        ends
+    }
+
+    pub(crate) fn total_tiles(self, bn: usize) -> usize {
+        self.tile_ends(bn)[self.count() - 1]
+    }
+
+    pub(crate) fn pf_launch(
+        self,
+        step: &Step,
+        dims: (usize, usize),
+        tile: (usize, usize, usize),
+        cfg: (usize, bool),
+    ) -> Vec<Launch> {
+        let (rows, k) = dims;
+        let (bm, bn, threads) = tile;
+        let (group_m, use_nt) = cfg;
+        let count = self.count();
+        let ends = self.tile_ends(bn);
+        let mut args = vec![
+            step.read(0),
+            Arg::count(count),
+            Arg::count(rows),
+            Arg::count(k),
+            Arg::count(group_m),
+            Arg::count(usize::from(use_nt)),
+            Arg::count(self.y_mask as usize),
+        ];
+        args.extend((0..MAX_OUTS).map(|i| step.read(1 + i.min(count - 1))));
+        args.extend((0..MAX_OUTS).map(|i| step.out_at(i.min(count - 1))));
+        args.extend(ends.into_iter().map(Arg::count));
+        args.extend(self.ns.into_iter().map(Arg::count));
+        args.extend(self.modes.iter().map(Arg::value));
+        args.extend(self.a.iter().map(Arg::value));
+        args.extend(self.b.iter().map(Arg::value));
+        let shape = Shape::grid((ends[count - 1], rows.div_ceil(bm)), threads);
+        vec![Launch { args, shape }]
+    }
+
+    pub(crate) fn pf_load(
+        self,
+        dims: (usize, usize),
+        tile: (usize, usize, usize, usize),
+        x_bf16: bool,
+        w_bytes: f64,
+        smem: usize,
+    ) -> Option<Load> {
+        let (rows, k) = dims;
+        let (bm, bn, threads, bk) = tile;
+        let x_elem = if x_bf16 { 2 } else { 4 };
+        let mut written = 0usize;
+        for idx in 0..self.count() {
+            written += rows * self.ns[idx] * if self.y_bf16(idx) { 2 } else { 4 };
+        }
+        Some(Load {
+            threads: self.total_tiles(bn) * rows.div_ceil(bm) * threads,
+            group: threads,
+            trips: k.div_ceil(bk).max(1) as f64,
+            reads: vec![w_bytes, (x_elem * rows * k) as f64],
+            written: written as f64,
+            flight: 1024.0,
+            group_bytes: smem as f64,
+            trip: Ops {
+                fresh: 1.0,
+                ..Ops::default()
+            },
+        })
+    }
+}
+
+pub(crate) fn multi_draft<K: Kernel + 'static>(
+    kernel: K,
+    reads: Vec<Read>,
+    group: &[Site],
+) -> Draft {
+    let rows = group[0].rows;
+    let mut draft = Draft::new(kernel, reads, rows * group[0].n);
+    for s in &group[1..] {
+        draft = draft.also(s.out, rows * s.n);
+    }
+    draft
+}
+
+pub(crate) fn bf16_accepts(x_bf16: bool, count: usize, input: usize, form: &dyn Stored) -> bool {
     if input == 0 {
-        plain_bf16(form) == Some(k.x_bf16)
-    } else if input <= k.count as usize {
+        plain_bf16(form) == Some(x_bf16)
+    } else if input <= count {
         form.name() == BF16_FORM.name()
     } else {
         false
     }
+}
+
+fn multi_accepts(k: &Bf16Multi, input: usize, form: &dyn Stored) -> bool {
+    bf16_accepts(k.x_bf16, k.count as usize, input, form)
 }
 
 fn multi_emits(k: &Bf16Multi, form: &dyn Stored) -> bool {
@@ -202,6 +353,8 @@ fn multi_source(k: &Bf16Multi) -> Source {
         (true, true, true) => "bm_swiglu_narrow_bf16",
         (false, false, false) => "bm_wide_f32",
         (false, false, true) => "bm_wide_bf16",
+        (false, true, false) if k.ks > 1 => "bm_narrow_sk_f32",
+        (false, true, true) if k.ks > 1 => "bm_narrow_sk_bf16",
         (false, true, false) => "bm_narrow_f32",
         (false, true, true) => "bm_narrow_bf16",
     };
@@ -248,7 +401,7 @@ fn multi_shape(k: &Bf16Multi) -> Shape {
     };
     Shape::Grid {
         across,
-        down: 1,
+        down: k.ks,
         threads: k.warps * 32,
     }
 }
@@ -288,6 +441,11 @@ fn multi_launches(k: &Bf16Multi, step: &Step) -> Vec<Launch> {
         args.push(Arg::value(&k.b[i]));
     }
     args.push(Arg::count(k.y_mask as usize));
+    if k.ks > 1 {
+        args.push(step.out_at(c));
+        args.push(step.out_at(c + 1));
+        args.push(Arg::count(k.ks));
+    }
     vec![Launch {
         args,
         shape: multi_shape(k),
@@ -299,7 +457,7 @@ fn multi_load(k: &Bf16Multi, _: usize) -> Option<Load> {
     let total_n = k.total_n();
     let threads = k.warps * 32;
     let groups = if k.narrow {
-        total_n.div_ceil(k.narrow_cols)
+        total_n.div_ceil(k.narrow_cols) * k.ks
     } else {
         total_n.div_ceil(k.warps)
     };
@@ -321,7 +479,7 @@ fn multi_load(k: &Bf16Multi, _: usize) -> Option<Load> {
         }
     }
     let trips = if k.narrow {
-        (k.k as f64 / (k.warps * 256) as f64).max(1.0)
+        (k.k as f64 / (k.warps * 256 * k.ks) as f64).max(1.0)
     } else {
         k.k.div_ceil(256) as f64
     };
@@ -592,6 +750,7 @@ fn match_swiglu(tree: &Tree, at: T, rocm: bool) -> Option<Draft> {
             rocm_waves,
             unroll2: false,
             narrow_cols: 1,
+            ks: 1,
         };
         let reads = vec![Read::Node(gx), Read::Node(wg), Read::Node(wu)];
         return Some(Draft::new(kernel, reads, rows * gn));
@@ -603,7 +762,19 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     if let Some(d) = match_swiglu(tree, at, rocm) {
         return Some(vec![d]);
     }
-    let group = find_group(tree, at)?;
+    let group = match find_group(tree, at) {
+        Some(g) => g,
+        None if rocm => {
+            let s = match_site(tree, at, None, BF16_FORM.name(), 8, 1, false)?;
+            let rt = RocmMultiTune::at(&tree.knobs, crate::plan_target(tree, s.rows));
+            if s.rows == 1 && s.n < rt.narrow_sk_goal() && s.k >= rt.narrow_min_k() {
+                vec![s]
+            } else {
+                return None;
+            }
+        }
+        None => return None,
+    };
     let total_n: usize = group.iter().map(|s| s.n).sum();
     let (rows, k) = (group[0].rows, group[0].k);
     let target = crate::plan_target(tree, rows);
@@ -641,20 +812,8 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     if rows == 1 && !narrow && !k.is_multiple_of(256) {
         return None;
     }
-    let (mut ns, mut modes, mut a, mut b) = (
-        [0; MAX_OUTS],
-        [0; MAX_OUTS],
-        [1.0; MAX_OUTS],
-        [1.0; MAX_OUTS],
-    );
-    let mut y_mask = 0u32;
-    let mut reads = Vec::with_capacity(1 + group.len());
-    reads.push(Read::Node(group[0].x));
-    for (idx, s) in group.iter().enumerate() {
-        (ns[idx], modes[idx], a[idx], b[idx]) = (s.n, s.mode, s.a, s.b);
-        y_mask |= u32::from(s.y_bf16) << idx;
-        reads.push(Read::Node(s.w));
-    }
+    let (mg, reads) = MultiGroup::from_sites(&group);
+    let (ns, modes, a, b, y_mask) = (mg.ns, mg.modes, mg.a, mg.b, mg.y_mask);
     let narrow_cols = if rocm
         && narrow
         && !coop
@@ -666,6 +825,21 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     } else {
         1
     };
+    let ks = if rocm && narrow && !coop && narrow_cols == 1 {
+        let rt = RocmMultiTune::at(&tree.knobs, target);
+        let goal = rt.narrow_sk_goal();
+        let max_ks = (k / (warps * 256)).min(rt.narrow_sk_max());
+        if max_ks >= 2 && total_n < goal {
+            goal.div_ceil(total_n).min(max_ks)
+        } else {
+            1
+        }
+    } else {
+        1
+    };
+    if group.len() == 1 && rows == 1 && ks <= 1 {
+        return None;
+    }
     let kernel = Bf16Multi {
         rows,
         count: group.len() as u8,
@@ -686,10 +860,11 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
         rocm_waves,
         unroll2,
         narrow_cols,
+        ks,
     };
-    let mut draft = Draft::new(kernel, reads, rows * ns[0]);
-    for s in &group[1..] {
-        draft = draft.also(s.out, rows * s.n);
+    let mut draft = multi_draft(kernel, reads, &group);
+    if ks > 1 {
+        draft = draft.scratch(ks * rows * total_n).counters(total_n);
     }
     Some(vec![draft])
 }

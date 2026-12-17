@@ -1,4 +1,4 @@
-use crate::{Body, Capped, Drain, Gate, Limits, Peer, Request, Response, run};
+use crate::{Body, Capped, Drain, Gate, Limits, Request, Response, run};
 use serde_json::json;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -8,7 +8,7 @@ use std::time::Duration;
 use tessera_testkit::{TCP_TIMEOUT, tcp_bind, tcp_connect, tcp_timeouts};
 
 /// Minimal HTTP routes for protocol tests.
-fn stub(r: &Request) -> Response {
+pub(crate) fn stub(r: &Request) -> Response {
     match (r.method.as_str(), r.path.as_str()) {
         ("GET", "/health") => Response {
             headers: vec![("Retry-After", "1".into())],
@@ -42,7 +42,7 @@ fn refuse(r: &Request) -> Option<Response> {
 }
 
 /// A server on a free loopback port.
-fn server(cors: Option<&str>) -> TcpStream {
+pub(crate) fn server(cors: Option<&str>) -> TcpStream {
     let listener = tcp_bind().unwrap();
     let address = listener.local_addr().unwrap();
     let limits = Limits {
@@ -64,47 +64,12 @@ fn server(cors: Option<&str>) -> TcpStream {
 }
 
 /// Sends `request`, then reads until the server closes.
-fn exchange(request: &str) -> String {
+pub(crate) fn exchange(request: &str) -> String {
     let mut stream = server(None);
     stream.write_all(request.as_bytes()).unwrap();
     let mut out = String::new();
     stream.read_to_string(&mut out).unwrap();
     out
-}
-
-#[test]
-fn keep_alive_stream() {
-    let body = r#"{"stream":true}"#;
-    let request = format!(
-        "GET /health HTTP/1.1\r\n\r\nPOST /stream HTTP/1.1\r\n\
-         Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
-        body.len()
-    );
-    let out = exchange(&request);
-    let (first, second) = out
-        .split_once("HTTP/1.1 200 OK\r\n")
-        .unwrap()
-        .1
-        .split_once("\r\n\r\n")
-        .unwrap();
-    assert!(first.contains("Content-Length: 15") && first.contains("Retry-After: 1\r\n"));
-    assert!(second.starts_with(r#"{"status":"ok"}HTTP/1.1 200 OK"#));
-    assert!(second.contains("Transfer-Encoding: chunked"));
-    assert!(second.ends_with("data: [DONE]\n\n\r\n0\r\n\r\n"));
-    let audio = exchange("POST /audio HTTP/1.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
-    assert!(audio.contains("Content-Type: audio/pcm\r\n"));
-    assert!(audio.ends_with("\r\n\r\n4\r\nABCD\r\n2\r\nEF\r\n0\r\n\r\n"));
-    for (raw, want) in [
-        (&b""[..], ""),
-        (b"f", "Zg=="),
-        (b"fo", "Zm8="),
-        (b"foobar", "Zm9vYmFy"),
-    ] {
-        assert_eq!(crate::base64(raw), want);
-    }
-    let big: Vec<u8> = (0..100).map(|i| (i * 37 + 13) as u8).collect();
-    assert_eq!(crate::base64(&big).len(), 136);
-    assert_eq!(crate::decode_pct("a%20b%2Fc"), "a b/c");
 }
 
 #[test]
@@ -130,21 +95,13 @@ fn refused_requests() {
         assert!(out.starts_with(&format!("HTTP/1.1 {status} ")), "{out}");
         assert!(out.contains(&format!(r#""code":{status}"#)), "{out}");
     }
-    // Upload paths take `max_upload`, also below `max_body`.
-    let mut small = Limits::default();
-    (small.max_body, small.uploads) = (64, &["/echo"]);
-    assert_eq!(small.body_cap("/echo"), 64);
-    small.max_upload = Arc::new(|| Some(16));
-    let caps = (small.body_cap("/echo"), small.body_cap("/other"));
-    assert_eq!(caps, (16, 64));
     let fits = format!(
         "POST /echo HTTP/1.1\r\nConnection: close\r\nContent-Length: 100\r\n\r\n{:100}",
         ""
     );
     assert!(exchange(&fits).contains(r#"{"len":100}"#));
-    let (body, upload) = (exchange(cases[0].0), exchange(cases[1].0));
-    assert!(body.contains("above 64 bytes"), "{body}");
-    assert!(upload.contains("above 128 bytes"), "{upload}");
+    assert!(exchange(cases[0].0).contains("above 64 bytes"));
+    assert!(exchange(cases[1].0).contains("above 128 bytes"));
     // OpenAI's words: a string `type`, a string or null `code`.
     let image = exchange("POST /v1/images/edits HTTP/1.1\r\nContent-Length: 65\r\n\r\n");
     assert!(image.contains(r#""code":null"#) && image.contains(r#""invalid_request_error""#));
@@ -164,8 +121,7 @@ fn head_refusal() {
     stream.read_exact(&mut out).unwrap();
     assert_eq!(&out, b"HTTP/1.1 100 Continue\r\n\r\n");
     stream.write_all(b"hi").unwrap();
-    let mut out = String::new();
-    stream.read_to_string(&mut out).unwrap();
+    let out = std::io::read_to_string(stream).unwrap();
     assert!(out.contains(r#"{"len":2}"#), "{out}");
 }
 
@@ -219,11 +175,8 @@ fn health_past_cap() {
     for (request, status) in cases.into_iter().chain([("GET /health", "503 ")]) {
         let _ = (status == "503 " && request == "GET /health").then(|| drain.close());
         let mut stream = tcp_connect(address).unwrap();
-        stream
-            .write_all(format!("{request} HTTP/1.1\r\n\r\n").as_bytes())
-            .unwrap();
-        let mut out = String::new();
-        stream.read_to_string(&mut out).unwrap();
+        write!(stream, "{request} HTTP/1.1\r\n\r\n").unwrap();
+        let out = std::io::read_to_string(stream).unwrap();
         assert!(out.starts_with(&format!("HTTP/1.1 {status}")), "{out}");
     }
 }
@@ -250,20 +203,6 @@ fn chunked_request_body() {
         "a".repeat(129)
     );
     assert!(exchange(&too_big).starts_with("HTTP/1.1 413 "));
-}
-
-#[test]
-fn cors_preflight() {
-    let mut stream = server(Some("https://app.example"));
-    let req = "OPTIONS /stream HTTP/1.1\r\n\r\nGET /health HTTP/1.1\r\nConnection: close\r\n\r\n";
-    stream.write_all(req.as_bytes()).unwrap();
-    let mut out = String::new();
-    stream.read_to_string(&mut out).unwrap();
-    assert!(out.starts_with("HTTP/1.1 204 No Content\r\n"), "{out}");
-    assert!(out.contains("Access-Control-Allow-Origin: https://app.example\r\n"));
-    assert!(out.contains("Vary: Origin\r\n"));
-    assert!(out.contains("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"));
-    assert!(out.contains("HTTP/1.1 200 OK\r\n"));
 }
 
 #[test]
@@ -352,12 +291,10 @@ Connection: close
     assert!(ask("/health").starts_with("HTTP/1.1 200") && drain.idle());
     let slow = std::thread::spawn(move || ask("/slow"));
     rx.recv_timeout(TCP_TIMEOUT).unwrap();
-    assert!(
-        !drain.idle()
-            && drain.close()
-            && !drain.close()
-            && ask("/health").starts_with("HTTP/1.1 503")
-    );
+    assert!(!drain.idle() && drain.close() && !drain.close());
+    let (req0, srv0) = (crate::REQUESTS.get(), crate::SERVER.get());
+    assert!(ask("/health").starts_with("HTTP/1.1 503"));
+    assert!(crate::REQUESTS.get() > req0 && crate::SERVER.get() > srv0);
     let _ = go.send(());
     assert!(slow.join().unwrap().starts_with("HTTP/1.1 200") && drain.idle());
     #[cfg(unix)]
@@ -366,42 +303,6 @@ Connection: close
         unsafe { libc::raise(libc::SIGTERM) };
         assert!(Drain::stopped());
     }
-}
-
-#[test]
-fn peer_leaves() {
-    let listener = tcp_bind().unwrap();
-    let address = listener.local_addr().unwrap();
-    let (tx, rx) = mpsc::channel();
-    let route = move |_: &Request| {
-        let peer = Peer::current().unwrap();
-        tx.send(peer.left()).unwrap();
-        for _ in 0..200 {
-            if peer.left() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        tx.send(peer.left()).unwrap();
-        Response::json(200, &json!({}))
-    };
-    std::thread::spawn(move || run(listener, Limits::default(), route));
-    let mut stream = tcp_connect(address).unwrap();
-    stream.write_all(b"GET /work HTTP/1.1\r\n\r\n").unwrap();
-    assert!(!rx.recv().unwrap());
-    drop(stream);
-    assert!(rx.recv().unwrap());
-    assert!(Peer::current().is_none());
-    // A half-closed one-request client still waits for its answer.
-    let mut stream = tcp_connect(address).unwrap();
-    stream
-        .write_all(b"GET /work HTTP/1.1\r\nConnection: close\r\n\r\n")
-        .unwrap();
-    stream.shutdown(std::net::Shutdown::Write).unwrap();
-    assert!(!rx.recv().unwrap() && !rx.recv().unwrap());
-    let mut out = String::new();
-    stream.read_to_string(&mut out).unwrap();
-    assert!(out.starts_with("HTTP/1.1 200"), "{out}");
 }
 
 #[test]
@@ -418,4 +319,76 @@ fn events_drop_guard() {
     assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
     drop(ev);
     assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
+fn http_metrics() {
+    let mk = |m: &str, p: &str| Request {
+        method: m.into(),
+        path: p.into(),
+        ..Request::default()
+    };
+    for p in [
+        "/health",
+        "/v1/health",
+        "/v1/health/ready",
+        "/ping",
+        "/metrics",
+        "/version",
+    ] {
+        assert!(crate::is_probe(&mk("GET", p)));
+    }
+    assert!(crate::is_probe(&mk("OPTIONS", "/echo")) && !crate::is_probe(&mk("POST", "/echo")));
+    let (ttfb0, dur0) = (crate::TTFB.count(), crate::DURATION.count());
+    let _ = exchange("POST /echo HTTP/1.1\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi");
+    let _ = exchange("POST /stream HTTP/1.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    let _ = exchange("POST /audio HTTP/1.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    assert!(crate::TTFB.count() >= ttfb0 + 3 && crate::DURATION.count() >= dur0 + 3);
+    let (l, drain, ab0) = (
+        tcp_bind().unwrap(),
+        Arc::new(Drain::default()),
+        crate::ABORTED.get(),
+    );
+    let (addr, (hit_tx, hit_rx), (w_tx, w_rx)) =
+        (l.local_addr().unwrap(), mpsc::channel(), mpsc::channel());
+    let lim = Limits {
+        drain: drain.clone(),
+        head_timeout: TCP_TIMEOUT,
+        keep_alive: std::time::Duration::from_secs(60),
+        ..Limits::default()
+    };
+    let (hit, w_tx) = (std::sync::Mutex::new(hit_tx), std::sync::Mutex::new(w_tx));
+    std::thread::spawn(move || {
+        run(l, lim, move |r| {
+            let cancel = r.peer.cancel();
+            let _ = hit.lock().unwrap().send(cancel.clone());
+            if r.path == "/whole" {
+                while !r.peer.disconnected() {
+                    std::thread::yield_now();
+                }
+                let _ = w_tx.lock().unwrap().send(cancel.is_set());
+                return Response::json(200, &json!({}));
+            }
+            let (_keep, rx) = mpsc::channel::<String>();
+            Response::new(200, Body::Events(crate::Events::guarded(rx, _keep)))
+        })
+    });
+    let mut s = tcp_connect(addr).unwrap();
+    s.write_all(b"GET /drop HTTP/1.1\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut buf = [0u8; 64];
+    assert!(s.read(&mut buf).unwrap() > 0);
+    let c_sse = hit_rx.recv_timeout(TCP_TIMEOUT).unwrap();
+    assert!(!c_sse.is_set());
+    drop(s);
+    while !drain.idle() {
+        std::thread::yield_now();
+    }
+    assert!(crate::ABORTED.get() > ab0 && c_sse.is_set());
+    let mut w = tcp_connect(addr).unwrap();
+    w.write_all(b"POST /whole HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
+        .unwrap();
+    let c_whole = hit_rx.recv_timeout(TCP_TIMEOUT).unwrap();
+    drop(w);
+    assert!(w_rx.recv_timeout(TCP_TIMEOUT).unwrap() && c_whole.is_set());
 }

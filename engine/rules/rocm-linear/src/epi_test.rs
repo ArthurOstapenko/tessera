@@ -87,32 +87,35 @@ fn rocm_epi_selection() {
 
 #[test]
 fn rocm_bf16_decode_grid() {
-    let dev = rdna3_dev();
+    let mut dev = rdna3_dev();
     let rows = [Dim::bounded(Rows, 2048)];
-    for (k, n, m, want_entry, want_across) in cases![
+    for (k, n, m, want, acc) in cases![
         (2304u64, 1024u64, 1u64, "rocm_gemv_bf16_r4", 80usize);
         (3072, 2304, 1, "rocm_gemv_bf16_r4", 80); (2304, 3072, 1, "rocm_gemv_bf16_r4", 80);
         (2304, 201024, 1, "rocm_gemv_bf16_r4", 80); (2304, 128, 1, "rocm_gemv_bf16_narrow", 128);
-        (3072, 2304, 4, "rocm_mm_bf16_mv4_w8r4", 160);
-        (2304, 3072, 4, "rocm_mm_bf16_mv4_w8r4", 160);
-        (2304, 1024, 4, "rocm_mm_bf16_mv4_w8r4", 160);
-        (2304, 201024, 4, "rocm_mm_bf16_mv4_w8r4", 160); (3072, 2304, 8, "rocm_mm_bf16_r16", 36);
-        (2304, 201024, 8, "rocm_mm_bf16_r16", 3141); (3072, 2304, 32, "rocm_mm_bf16_r32", 36);
-        (2304, 201024, 32, "rocm_mm_bf16_r32", 3141); (2304, 3072, 64, "rocm_mm_bf16_r64", 48);
-        (2304, 3072, 256, "rocm_mm_bf16_r64x128_db", 24);
-        (3072, 2304, 916, "rocm_mm_bf16_r64x128_db", 18);
-        (2304, 3072, 2048, "rocm_mm_bf16_r128", 24);
+        (3072, 2304, 4, "rocm_mm_bf16_mv4_w8r4", 160); (2304, 3072, 4, "rocm_mm_bf16_mv4_w8r4", 160);
+        (2304, 1024, 4, "rocm_mm_bf16_mv4_w8r4", 160); (2304, 201024, 4, "rocm_mm_bf16_mv4_w8r4", 160);
+        (3072, 2304, 8, "rocm_mm_bf16_r16", 36); (2304, 201024, 8, "rocm_mm_bf16_r16", 3141);
+        (3072, 2304, 32, "rocm_mm_bf16_r32", 36); (2304, 201024, 32, "rocm_mm_bf16_r32", 3141);
+        (2304, 3072, 64, "rocm_mm_bf16_r64", 48); (2304, 3072, 256, "rocm_mm_bf16_r64x128_db", 24);
+        (3072, 2304, 916, "rocm_mm_bf16_r128", 18); (2304, 3072, 2048, "rocm_mm_bf16_r128", 24);
         (2048, 8192, 2048, "rocm_mm_bf16_r128x256", 32)
     ] {
-        let plan = lower(&linear(&rows, k, n), 0, &[(Rows, m)], &dev).unwrap();
-        let k0 = &plan.steps[0].kernel;
+        let p = lower(&linear(&rows, k, n), 0, &[(Rows, m)], &dev).unwrap();
+        let k0 = &p.steps[0].kernel;
         let Some(Shape::Grid { across, .. }) = k0.shape() else {
-            panic!("not a grid");
+            panic!("not a grid")
         };
-        assert_eq!(
-            (fixed_rocm(k0.source()).0, across),
-            (want_entry, want_across)
-        );
+        assert_eq!((fixed_rocm(k0.source()).0, across), (want, acc));
+    }
+    for (k, n, m, knob, val, want) in cases![
+        (2048, 2048, 768, "rocm_mm:r128_min_m", 1024, "rocm_mm_bf16_r64x128_db");
+        (2048, 512, 768, "rocm_mm:db64_min_k", 0, "rocm_mm_bf16_r64x128");
+        (2048, 256, 768, "rocm_mm:sk_target", 96, "rocm_mm_bf16_r64_sk")
+    ] {
+        dev.knobs.set(knob, val).unwrap();
+        let p = lower(&linear(&rows, k, n), 0, &[(Rows, m)], &dev).unwrap();
+        assert_eq!(fixed_rocm(p.steps[0].kernel.source()).0, want);
     }
 }
 
@@ -251,7 +254,8 @@ fn rocm_rdna4_selection() {
     for (fname, k, n) in cases![
         ("bf16", 1152u64, 4304u64); ("bf16", 4304, 1152); ("f32", 2304, 32); ("f32", 128, 160);
         ("int4_g32", 1024, 512); ("int4_g32", 512, 2048); ("q4_0", 512, 256); ("mxfp8", 1024, 512);
-        ("q8_0", 1024, 512)
+        ("q8_0", 1024, 512); ("rocmfp4", 512, 256); ("rocmfp4_fast", 512, 256);
+        ("rocmfp2", 512, 256)
     ] {
         let (dev, g) = (dev_of(&rdna4, fname), linear(&rows, k, n));
         for m in [1u64, 16, 64, 256] {
@@ -269,7 +273,14 @@ fn rocm_rdna4_selection() {
             ("mxfp8", 5120, 2048, "rocm_g12_mxfp8_r2"); ("mxfp8", 4096, 4096, "rocm_g12_mxfp8_r4");
             ("mxfp8", 17408, 5120, "rocm_g12_mxfp8"); ("q8_0", 4096, 128, "rocm_g12_q80_narrow");
             ("q8_0", 5120, 2048, "rocm_g12_q80_r2"); ("q8_0", 4096, 4096, "rocm_g12_q80_r4");
-            ("q8_0", 17408, 5120, "rocm_g12_q80")
+            ("q8_0", 17408, 5120, "rocm_g12_q80");
+            ("rocmfp4", 4096, 128, "rocm_g12_rocmfp4_narrow");
+            ("rocmfp4", 5120, 2048, "rocm_g12_rocmfp4_r2");
+            ("rocmfp4", 5120, 12288, "rocm_g12_rocmfp4_r4");
+            ("rocmfp4", 17408, 5120, "rocm_g12_rocmfp4");
+            ("rocmfp4_fast", 4096, 2048, "rocm_g12_rocmfp4_fast_r2");
+            ("rocmfp2", 4096, 128, "rocm_g12_rocmfp2_narrow");
+            ("rocmfp2", 5120, 12288, "rocm_g12_rocmfp2_r4")
         ] {
             let plan = lower(&linear(&rows, k, n), 0, &[(Rows, 1)], &dev_of(&plat, fname)).unwrap();
             let k0 = &plan.steps[0].kernel;
@@ -356,13 +367,20 @@ fn rocm_mul1_trellis_selection() {
             (4, 512, 512, 24, "k4{s}_t2"); (3, 512, 512, 1, "k3{s}_v1s");
             (2, 512, 512, 4, "k2{s}_n1s"); (3, 512, 512, 24, "gen2");
             (4, 256, 512, 64, "pre_k4{s}_t4"); (4, 512, 512, 64, "pre_k4{s}_t4s");
-            (4, 256, 4096, 256, "pre_k4{s}_t8"); (4, 256, 2560, 512, "pre_k4{s}_t16");
-            (3, 256, 2560, 512, "pre_k3{s}_t16"); (2, 256, 2560, 512, "pre_k2{s}_t16")
+            (4, 256, 4096, 256, "pre_k4{s}_t8"); (4, 256, 2560, 512, "pre_k4{s}_t8");
+            (3, 256, 2560, 512, "pre_k3{s}_t8"); (2, 256, 2560, 512, "pre_k2{s}_t8")
         ] {
             let want = format!("rocm_dtr_{}", suf.replace("{s}", sfx));
             let got = plan_entries(&linear(&rows, k, n), m, &dev_of(b, sfx));
             assert!(got.contains(&want.as_str()), "k{b}{sfx} m={m} {got:?}");
         }
+        let mut rdna4 = rdna.clone();
+        rdna4.arch = "gfx1201".into();
+        let dev4 = Device::default()
+            .on(rdna4)
+            .pinned(Pins::all(named(&format!("trellis_k4{sfx}_rot")).unwrap()));
+        let want16 = format!("rocm_dtr_pre_k4{sfx}_t16");
+        assert!(plan_entries(&linear(&rows, 256, 2560), 512, &dev4).contains(&want16.as_str()));
         let mut g_ch = with_stage(linear(&rows, 256, 512), Stage::Act(Act::Relu), None);
         let r = g_ch.entries[0].outputs[0].node;
         let ty = g_ch.nodes[r.0 as usize].ty.clone();
@@ -430,10 +448,11 @@ fn rocm_f16_parity() {
 #[test]
 fn rocm_bf16_io_parity() {
     let rows = [Dim::bounded(Rows, 2048)];
-    let (rdna, tr, tr_p) = (
+    let (rdna, tr, tr_p, q8) = (
         rdna3_platform(),
         named("trellis_k4_rot").unwrap(),
         named("trellis_k4").unwrap(),
+        named("q8_0").unwrap(),
     );
     let base = Pins::all(BF16_FORM)
         .activations(BF16_FORM)
@@ -451,9 +470,14 @@ fn rocm_bf16_io_parity() {
         (1, 128, 256, 1, 5, true); (1, 1024, 256, 1, 4, true); (1, 1024, 256, 1, 2, true);
         (1, 1024, 256, 1, 2, false); (1, 1024, 256, 4, 6, true); (1, 512, 512, 8, 7, true);
         (1, 512, 512, 16, 8, true); (1, 512, 512, 24, 9, true); (2, 1024, 256, 1, 2, false);
-        (2, 128, 256, 4, 10, false); (2, 512, 512, 8, 11, false); (3, 1024, 256, 1, 5, false)
+        (2, 128, 256, 4, 10, false); (2, 512, 512, 8, 11, false); (3, 1024, 256, 1, 5, false);
+        (4, 256, 1024, 256, 0, true); (4, 160, 131, 70, 2, true)
     ] {
-        let (tr_on, bf_io, other) = (kind > 0, kind <= 1, matches!(mode, 2 | 6..=8 | 10 | 11));
+        let (tr_on, bf_io, other) = (
+            kind > 0 && kind < 4,
+            kind != 2 && kind != 3,
+            matches!(mode, 2 | 6..=8 | 10 | 11),
+        );
         let mut g = linear(&rows, k, n);
         if bf_io {
             g = with_bf16_x(g);
@@ -488,7 +512,7 @@ fn rocm_bf16_io_parity() {
                 g = with_stage(g, st, Some(mty));
             }
         }
-        let wf = [BF16_FORM, tr, tr, tr_p][kind as usize];
+        let wf = [BF16_FORM, tr, tr, tr_p, q8][kind as usize];
         let b_f = [F32_FORM, BF16_FORM][usize::from(b_bf)];
         let pins = if bf_io { base.clone() } else { Pins::default() }
             .pin("w", wf)

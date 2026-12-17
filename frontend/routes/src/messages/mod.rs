@@ -4,16 +4,17 @@
 mod messages_test;
 
 use crate::answer::{STOPPED, check_calls, force_prefix, missing_call};
-use crate::http::{Body, Request, Response};
+use crate::http::{Body, Events, Peer, Request, Response};
 use crate::wire::{self, next_id};
-use crate::{Model, Slot, thinking_budget};
+use crate::{CancelGuard, Model, Slot, recv_step, thinking_budget};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::sync::mpsc;
 use tessera_chat::{
     FunctionCall, Message, MessagePart, RenderOptions, ResponseEvent, ResponseParser, ToolCall,
 };
-use tessera_tasks::api::{Finish, Params, Refused, Step, ToolChoice, watch};
+use tessera_engine::Cancel;
+use tessera_tasks::api::{Finish, Params, Refused, Step, ToolChoice};
 use tessera_tasks::vision::decode_uri;
 
 /// Anthropic error payload with HTTP status.
@@ -177,14 +178,19 @@ struct Input {
     thinking_budget: Option<u32>,
 }
 
-/// Joins text blocks into one string.
-fn join_blocks(blocks: Vec<TextBlock>) -> Result<String, Fail> {
-    let mut out = String::new();
+enum ResultBody {
+    Text(String),
+    Parts(Vec<MessagePart>),
+}
+
+/// Validates text blocks into template message parts.
+fn text_parts(blocks: Vec<TextBlock>) -> Result<Vec<MessagePart>, Fail> {
+    let mut out = Vec::with_capacity(blocks.len());
     for b in blocks {
         if b.kind != "text" {
             return Err(Fail::bad("block type must be \"text\""));
         }
-        out.push_str(&b.text);
+        out.push(MessagePart::Text { text: b.text });
     }
     Ok(out)
 }
@@ -209,12 +215,18 @@ fn convert(system: Option<System>, turns: Vec<Turn>) -> Result<(Vec<Message>, Ve
     let mut out = Vec::new();
     let mut images = Vec::new();
     if let Some(sys) = system {
-        let text = match sys {
-            System::Text(s) => s,
-            System::Blocks(bs) => join_blocks(bs)?,
-        };
-        if !text.is_empty() {
-            out.push(Message::text("system", text));
+        match sys {
+            System::Text(s) if !s.is_empty() => out.push(Message::text("system", s)),
+            System::Text(_) => {}
+            System::Blocks(bs) => {
+                let parts = text_parts(bs)?;
+                let has_text = parts
+                    .iter()
+                    .any(|p| matches!(p, MessagePart::Text { text } if !text.is_empty()));
+                if has_text {
+                    out.push(Message::parts("system", parts));
+                }
+            }
         }
     }
     for turn in turns {
@@ -226,27 +238,23 @@ fn convert(system: Option<System>, turns: Vec<Turn>) -> Result<(Vec<Message>, Ve
     Ok((out, images))
 }
 
-/// Flattens one multi-block turn into template messages and images.
+/// Converts one multi-block turn into template messages and images.
 fn push_blocks(
     out: &mut Vec<Message>,
     images: &mut Vec<Vec<u8>>,
     role: String,
     blocks: Vec<Block>,
 ) -> Result<(), Fail> {
-    let (mut text, mut thinking) = (String::new(), String::new());
+    let empty_input = blocks.is_empty();
+    let mut thinking = String::new();
     let (mut calls, mut results) = (Vec::new(), Vec::new());
     let mut parts = Vec::new();
-    let mut has_img = false;
     for block in blocks {
         match block {
-            Block::Text { text: s } => {
-                text.push_str(&s);
-                parts.push(MessagePart::Text { text: s });
-            }
+            Block::Text { text } => parts.push(MessagePart::Text { text }),
             Block::Image { source } => {
                 images.push(decode_image(source)?);
                 parts.push(MessagePart::ImageUrl {});
-                has_img = true;
             }
             Block::Thinking { thinking: s } => thinking.push_str(&s),
             Block::RedactedThinking {} => {}
@@ -267,25 +275,30 @@ fn push_blocks(
                 content,
             } => {
                 let body = match content {
-                    None => String::new(),
-                    Some(ResultText::Text(s)) => s,
-                    Some(ResultText::Blocks(bs)) => join_blocks(bs)?,
+                    None => ResultBody::Text(String::new()),
+                    Some(ResultText::Text(s)) => ResultBody::Text(s),
+                    Some(ResultText::Blocks(bs)) => ResultBody::Parts(text_parts(bs)?),
                 };
                 results.push((tool_use_id, body));
             }
         }
     }
     for (id, body) in results {
+        let base = match body {
+            ResultBody::Text(s) => Message::text("tool", s),
+            ResultBody::Parts(p) => Message::parts("tool", p),
+        };
         out.push(Message {
             tool_call_id: Some(id),
-            ..Message::text("tool", body)
+            ..base
         });
     }
-    if has_img || !text.is_empty() || !thinking.is_empty() || !calls.is_empty() || out.is_empty() {
-        let (content, msg_parts) = if has_img {
+    let has_blocks = !parts.is_empty();
+    if has_blocks || empty_input || !thinking.is_empty() || !calls.is_empty() || out.is_empty() {
+        let (content, msg_parts) = if has_blocks || empty_input {
             (None, Some(parts))
         } else {
-            ((!text.is_empty() || calls.is_empty()).then_some(text), None)
+            (calls.is_empty().then_some(String::new()), None)
         };
         let reasoning = (!thinking.is_empty()).then_some(thinking);
         let tool_calls = (!calls.is_empty()).then_some(calls);
@@ -385,10 +398,11 @@ struct Started {
     allowed_tools: Vec<String>,
     forced_prefix: String,
     steps: mpsc::Receiver<Step>,
+    cancel: Cancel,
 }
 
 /// Starts one Anthropic `/v1/messages` generation.
-fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
+fn start(model: &Model, body: &[u8], cancel: Cancel) -> Result<Started, Fail> {
     let mut input: Input = serde_json::from_slice(body).map_err(|e| Fail::bad(e.to_string()))?;
     if let Some(name) = &input.model
         && *name != model.info.name
@@ -500,19 +514,23 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
         starts_content: content,
         tool_choice: guide_choice,
         thinking_budget,
+        cancel: Some(cancel.clone()),
         ..Params::default()
     };
     let (sink, steps) = mpsc::channel();
     let input_tokens = prompt.len();
     let id = next_id("msg");
-    let send = move |step: Step| sink.send(step).is_ok();
-    let each = watch::watched(&id, "/v1/messages", &model.info.name, input_tokens, send);
+    let flag = cancel.clone();
+    let send = move |step: Step| !flag.is_set() && sink.send(step).is_ok();
+    let (each, meter) =
+        crate::watch_steps(&id, "/v1/messages", &model.info.name, input_tokens, send);
     generator
         .generate_visual(prompt, visual, params, Box::new(each))
         .map_err(|e| match e.downcast_ref::<Refused>() {
             Some(why) => Fail::bad(why.0.clone()),
             None => Fail::internal(e.to_string()),
         })?;
+    meter.admit();
     Ok(Started {
         id,
         model: model.info.name.clone(),
@@ -526,14 +544,15 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
         allowed_tools,
         forced_prefix,
         steps,
+        cancel,
     })
 }
 
 impl Started {
-    fn whole(self) -> Response {
+    fn whole(self, peer: &Peer) -> Response {
         let mut text = self.forced_prefix.clone();
         let mut spec = None;
-        while let Ok(step) = self.steps.recv() {
+        while let Some(step) = recv_step(&self.steps, || peer.disconnected()) {
             match step {
                 Step::Logprob(_) | Step::PromptLogprobs(_) => continue,
                 Step::Spec(s) => spec = Some(s),
@@ -653,7 +672,7 @@ impl Started {
         let mut blocks = Blocks::default();
         let mut raw = String::new();
         let mut spec = None;
-        while let Ok(step) = self.steps.recv() {
+        while let Some(step) = recv_step(&self.steps, || self.cancel.is_set()) {
             let (piece, end) = match step {
                 Step::Logprob(_) | Step::PromptLogprobs(_) => continue,
                 Step::Spec(s) => {
@@ -739,7 +758,9 @@ impl Started {
                 return;
             }
         }
-        let _ = send("error", Fail::internal(STOPPED).body());
+        if !self.cancel.is_set() {
+            let _ = send("error", Fail::internal(STOPPED).body());
+        }
     }
 }
 
@@ -841,21 +862,22 @@ pub(crate) fn failed(message: &str) -> Response {
     Fail::internal(message).response()
 }
 
-crate::endpoint!("POST", "/v1/messages", "tessera:messages_requests_total", "Requests to /v1/messages." => |ctx| messages(ctx.slot, ctx.request));
+crate::endpoint!("POST", "/v1/messages", workload = "llm", generation, "tessera:messages_requests_total", "Requests to /v1/messages." => |ctx| messages(ctx.slot, ctx.request));
 
 /// Handles `POST /v1/messages`.
 pub(crate) fn messages(slot: &Slot, request: &Request) -> Response {
     let Some(model) = slot.get() else {
         return Fail::busy("the model is loading").response();
     };
-    let started = match start(model, &request.body) {
+    let started = match start(model, &request.body, request.peer.cancel()) {
         Ok(s) => s,
         Err(fail) => return fail.response(),
     };
     if !started.stream {
-        return started.whole();
+        return started.whole(&request.peer);
     }
     let (out, events) = mpsc::channel();
+    let guard = CancelGuard(started.cancel.clone());
     std::thread::spawn(move || started.forward(&out));
-    Response::new(200, Body::Events(events.into()))
+    Response::new(200, Body::Events(Events::guarded(events, guard)))
 }

@@ -1,4 +1,5 @@
-use super::pool::{MultiSpan, ReadPool, ReadTask, drain_spans, read_multi};
+use super::pool::{BatchSlot, MultiSpan, ReadPool, ReadTask, drain_spans, read_multi};
+use crate::ple_test::row as r;
 use std::fs::File;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -93,11 +94,6 @@ fn warm_cache_hits() {
     cfg.cache_rows = 256;
 
     // Simulate rejected drafts at pos 2, 3 left in history.
-    let r = |slot, token, position| crate::Row {
-        slot,
-        token,
-        position,
-    };
     let prev = [r(0, 10, 0), r(0, 20, 1), r(0, 30, 2), r(0, 40, 3)];
     let wrong = [r(0, 99, 2), r(0, 88, 3)];
     let actual = [r(0, 55, 2), r(0, 66, 3), r(0, 77, 4)];
@@ -126,14 +122,42 @@ fn ple_read_multi_threshold() {
     let raw: Vec<u8> = (0..300 * 16).map(|i| (i * 37 % 251) as u8).collect();
     std::fs::write(&path, &raw).unwrap();
     let file = File::open(&path).unwrap();
+    let mut uring = BatchSlot::new();
+    let mut fallback = BatchSlot::unavailable();
     let mut pool = None;
     let mut cold = Vec::new();
-    for count in [1usize, 16, 256, 300] {
+    for count in [1usize, 16, 256, 257, 300] {
         let mut buf = vec![0u8; count * 16];
         let spans = multi_spans(&file, &mut buf, count, 16);
-        read_multi(&mut pool, &spans, &mut cold).unwrap();
+        read_multi(&mut uring, &mut pool, &spans, &mut cold).unwrap();
         assert_eq!(buf, raw[..count * 16]);
+        let mut fb = vec![0u8; count * 16];
+        let fb_spans = multi_spans(&file, &mut fb, count, 16);
+        read_multi(&mut fallback, &mut pool, &fb_spans, &mut cold).unwrap();
+        assert_eq!(fb, buf);
     }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+#[ignore = "requires Linux io_uring support"]
+fn ple_uring_required() {
+    let mut uring = BatchSlot::new();
+    assert!(uring.get_mut().is_some(), "Linux io_uring must initialize");
+    let dir = Scratch::new("ple-uring-req");
+    let path = dir.join("multi.bin");
+    let raw: Vec<u8> = (0..260 * 16).map(|i| (i * 29 % 251) as u8).collect();
+    std::fs::write(&path, &raw).unwrap();
+    let file = File::open(&path).unwrap();
+    let (mut pool, mut cold) = (None, Vec::new());
+    let mut buf = vec![0u8; 257 * 16];
+    let spans = multi_spans(&file, &mut buf, 257, 16);
+    read_multi(&mut uring, &mut pool, &spans, &mut cold).unwrap();
+    assert_eq!(buf, raw[..257 * 16]);
 }
 
 #[test]
@@ -141,11 +165,6 @@ fn warm_stream_parity() {
     let dir = Scratch::new("ple-multistream");
     let (_, mut cfg) = super::ple_table_in(&dir);
     cfg.stop_at_eos = false;
-    let r = |slot, token, position| crate::Row {
-        slot,
-        token,
-        position,
-    };
     for (cache_rows, check_hits) in [(512usize, true), (16usize, false)] {
         cfg.cache_rows = cache_rows;
         for streams in [1u32, 4, 16] {
@@ -186,36 +205,18 @@ fn clock_scan_resistant() {
     let dir = Scratch::new("ple-clock");
     let path = dir.join("direct.bin");
     let vocab = 128u32;
-    let raw: Vec<u8> = (0..vocab)
-        .flat_map(|i| ((i + 1) as f32).to_le_bytes())
-        .collect();
-    std::fs::write(&path, &raw).unwrap();
+    crate::ple_test::write_f32_table(&path, vocab, 1, |i, _| (i + 1) as f32);
     // Single 4-way set holds all rows.
     let cfg = crate::PleConfig::direct(path, 0, crate::PleRowFormat::F32, vocab as usize, 1, 4);
     let mut store = crate::PleStore::open(cfg).unwrap();
     // Warm two hot rows and set their ref bits.
-    let hot = [
-        crate::Row {
-            slot: 0,
-            token: 1,
-            position: 0,
-        },
-        crate::Row {
-            slot: 0,
-            token: 2,
-            position: 1,
-        },
-    ];
+    let hot = [r(0, 1, 0), r(0, 2, 1)];
     store.fill(&hot, 2).unwrap();
     store.fill(&hot, 2).unwrap();
     assert_eq!(store.table_stats(0).1, 0);
     // Stream ten cold rows via warm_cache then fill.
     for tok in 10u32..20 {
-        let cold = [crate::Row {
-            slot: 0,
-            token: tok,
-            position: tok,
-        }];
+        let cold = [r(0, tok, tok)];
         store.warm_cache(cold.to_vec());
         store.warm_rows(&cold);
         let out = store.fill(&cold, 1).unwrap();

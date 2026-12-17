@@ -1,8 +1,5 @@
 //! Dense Metal trellis decode, prefill, and Hadamard fusion parity.
 
-mod common;
-
-use common::*;
 use tessera_codegen::trellis::{INPUT_SIDE, packed};
 use tessera_graph::DimName::{Ffn, Hidden, Rows};
 use tessera_interp::{Tensor, run};
@@ -10,6 +7,10 @@ use tessera_kernels as _;
 use tessera_lower::form::{Load, named};
 use tessera_lower::{Device, Pins, Plan, Settings, Weight, lower};
 use tessera_metal_linear as _;
+use tessera_rule_cases::testing::trellis::entries;
+use tessera_rule_cases::testing::{
+    any_gpu, assert_cos, codes, logits, m4_pro, m5_max, mock_platform, run_on, tuned,
+};
 use tessera_run_device::testing::host;
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::picked_trellis;
@@ -47,9 +48,18 @@ fn dense_graph_shape(mode: u8, inp: usize, out: usize) -> Graph {
         let y = if mode == 4 { mm.add_vector(&w.sv) } else { mm };
         return m.finish([(Role::Logits, &y)]);
     }
-    let turned = x.mul_vector(&w.su).hadamard(128).matmul(&w.w).hadamard(128);
+    let src = if mode == 8 {
+        x.act(Act::GeluTanh).mul(&x)
+    } else {
+        x.clone()
+    };
+    let turned = src
+        .mul_vector(&w.su)
+        .hadamard(128)
+        .matmul(&w.w)
+        .hadamard(128);
     let y = match mode {
-        1 => turned.mul_vector(&w.sv),
+        1 | 8 => turned.mul_vector(&w.sv),
         3 => turned.add_vector(&w.sv),
         5 => turned.mul_vector(&w.sv).add_vector(&w.sv).act(Act::Gelu),
         6 => turned.mul_vector(&w.sv).act(Act::GeluTanh),
@@ -87,12 +97,12 @@ fn outputs(settings: &Settings, plan: Plan, g: &Graph, c: Coded, x: Tensor) -> (
 
 #[test]
 fn metal_trellis_matches_cpu() {
-    let Some(settings) = gpu() else {
+    let Some(settings) = any_gpu() else {
         return;
     };
     let mut draws = Noise(71);
-    let su = noise(vec![INP], &mut draws);
-    let sv = noise(vec![OUT], &mut draws);
+    let su = draws.tensor(vec![INP]);
+    let sv = draws.tensor(vec![OUT]);
     let cases: &[(&str, usize, u8, &[usize])] = &[
         ("trellis_k2_pmcgx", 4, 1, &[1, 2, 3, 5, 8, 12, 24, 64, 80]),
         ("trellis_k3_pmcgx", 6, 1, &[1, 2, 4, 7, 8, 24, 40, 80]),
@@ -128,7 +138,7 @@ fn metal_trellis_matches_cpu() {
             .favoring(RULE)
             .pinned(Pins::default().pin("w", form));
         for &rows in row_counts {
-            let x = noise(vec![rows, INP], &mut draws);
+            let x = draws.tensor(vec![rows, INP]);
             let want_tx = rows >= 9 && mode <= 2 && dev.platform.limits.tensor_ops;
             let run_dev = if want_tx {
                 dev.clone()
@@ -139,7 +149,7 @@ fn metal_trellis_matches_cpu() {
             };
             let plan = lower(&g, 0, &[(Rows, rows as u64)], &run_dev).unwrap();
             if dev.platform.backend == "metal" {
-                let got = rule_entries(&plan, RULE);
+                let got = entries(&plan, |r| r == RULE);
                 assert!(!got.is_empty(), "{form_name} mode={mode} m={rows}");
                 if mode != 2 {
                     assert!(
@@ -167,20 +177,18 @@ fn metal_trellis_matches_cpu() {
 }
 
 fn metal_dev(arch: &str, rule: &str, specs: &[&str]) -> Device {
-    let mut dev = Device::guess(&host())
-        .on(platform("metal", arch, &format!("Apple {arch}")))
-        .favoring(rule)
-        .pinned(Pins::default().pin("w", named("trellis_k3_pmcgx").unwrap()));
-    for spec in specs {
-        dev.knobs.parse(spec).unwrap();
-    }
-    dev
+    let dev = Device::guess(&host()).on(mock_platform("metal", arch, &format!("Apple {arch}")));
+    tuned(
+        &dev.favoring(rule)
+            .pinned(Pins::default().pin("w", named("trellis_k3_pmcgx").unwrap())),
+        specs,
+    )
 }
 
 /// Dense entries for `g` on apple9 with `specs`.
 fn dense_at(g: &Graph, rows: u64, specs: &[&str]) -> Vec<&'static str> {
     let dev = metal_dev("apple9", RULE, specs);
-    rule_entries(&lower(g, 0, &[(Rows, rows)], &dev).unwrap(), RULE)
+    entries(&lower(g, 0, &[(Rows, rows)], &dev).unwrap(), |r| r == RULE)
 }
 
 fn dense_splits(plan: &Plan) -> usize {
@@ -209,7 +217,12 @@ fn dense_takes_tensor_ops() {
             .favoring(RULE)
             .pinned(Pins::default().pin("w", named(form).unwrap()));
         let p = lower(&g, 0, &[(Rows, 128)], &d).unwrap();
-        assert_eq!(rule_entries(&p, RULE), ["tm_turn_in_pf", want], "{form}");
+        let want_entries: Vec<&str> = if tx {
+            vec!["tm_turn_in_pf", want]
+        } else {
+            vec!["tm_turn_in_pf", want, "tm_reduce"]
+        };
+        assert_eq!(entries(&p, |r| r == RULE), want_entries, "{form}");
         assert_eq!(p.steps.iter().any(|s| s.kernel.needs().tensor_ops), tx);
     }
     let g4k = dense_graph_shape(1, 4096, 4096);
@@ -221,7 +234,11 @@ fn dense_takes_tensor_ops() {
         (32, "", &[pf, t16]),
         (48, "", &[pf, t32]),
         (32, "trellis_metal:tx_tile_goal=1", &[pf, t32]),
-        (12, "trellis_metal:tx_min_rows=64", &["tm_m1f_any_pf16"]),
+        (
+            12,
+            "trellis_metal:tx_min_rows=64",
+            &["tm_m1f_any_pf16", "tm_reduce"],
+        ),
     ];
     for &(rows, spec, want) in tx_cases {
         let mut d = Device::guess(&host()).on(m5_max()).favoring(RULE);
@@ -230,7 +247,7 @@ fn dense_takes_tensor_ops() {
             d.knobs.parse(spec).unwrap();
         }
         let p = lower(&g4k, 0, &[(Rows, rows)], &d).unwrap();
-        assert_eq!(rule_entries(&p, RULE), want);
+        assert_eq!(entries(&p, |r| r == RULE), want);
     }
 }
 
@@ -269,7 +286,7 @@ fn knobs_override_picked_schedule() {
     let pick = |rows: u64, specs: &[&str]| {
         let dev = metal_dev("apple9", PICKED_RULE, specs);
         let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
-        rule_entries(&plan, PICKED_RULE)
+        entries(&plan, |r| r == PICKED_RULE)
     };
     let turned = |k| ["tm_pick_group", "tm_pick_turn_x", k];
     let p = "picked_trellis_metal";
@@ -298,7 +315,9 @@ fn knobs_scoped_rows_chip() {
     ];
     let dense_on = |arch: &str, rows: u64| {
         let dev = metal_dev(arch, RULE, &k_dense);
-        rule_entries(&lower(&g_dense, 0, &[(Rows, rows)], &dev).unwrap(), RULE)
+        entries(&lower(&g_dense, 0, &[(Rows, rows)], &dev).unwrap(), |r| {
+            r == RULE
+        })
     };
     let pf32 = ["tm_turn_in_pf", "tm_pmcgx_k3_pf32"];
     assert_eq!(dense_on("apple9", 24), ["tm_pmcgx_k3_pf16"]);
@@ -309,10 +328,8 @@ fn knobs_scoped_rows_chip() {
     let g_pick = picked_trellis([8, 2, INP as u64, OUT as u64], true, false, 0);
     let pick_at = |arch: &str, rows: u64, spec: &str| {
         let dev = metal_dev(arch, PICKED_RULE, &[spec]);
-        rule_entries(
-            &lower(&g_pick, 0, &[(Rows, rows)], &dev).unwrap(),
-            PICKED_RULE,
-        )
+        let plan = lower(&g_pick, 0, &[(Rows, rows)], &dev).unwrap();
+        entries(&plan, |r| r == PICKED_RULE)
     };
     let k_pick = "picked_trellis_metal:group_min_rows=4,rows=4,chip=apple9";
     let grp = ["tm_pick_group", "tm_pickgrp_pmcgx_t"];
@@ -333,14 +350,14 @@ fn knobs_scoped_rows_chip() {
                 plan.steps.iter().all(|s| s.rule != "hadamard"),
                 "{label} {spec}"
             );
-            assert_eq!(rule_entries(&plan, RULE), want, "{label} {spec}");
+            assert_eq!(entries(&plan, |r| r == RULE), want, "{label} {spec}");
         }
     }
 }
 
 #[test]
 fn knobs_tuned_parity() {
-    let Some(settings) = gpu() else {
+    let Some(settings) = any_gpu() else {
         return;
     };
     if Device::guess(&settings).platform.backend != "metal" {
@@ -358,21 +375,20 @@ fn knobs_tuned_parity() {
             let g = dense_graph_shape(mode, inp, OUT);
             let raw = pack_codes(inp, k2, &mut draws);
             let (su, sv, x) = (
-                noise(vec![inp], &mut draws),
-                noise(vec![OUT], &mut draws),
-                noise(vec![rows, inp], &mut draws),
+                draws.tensor(vec![inp]),
+                draws.tensor(vec![OUT]),
+                draws.tensor(vec![rows, inp]),
             );
             let mut pins = Pins::default().pin("w", form);
             if bf16 {
                 pins = pins.activations(bf).outputs(bf);
             }
-            let mut dev = Device::guess(&settings).favoring(RULE).pinned(pins);
-            for spec in specs {
-                dev.knobs.parse(&format!("{RULE}:{spec}")).unwrap();
-            }
+            let dev = Device::guess(&settings).favoring(RULE).pinned(pins);
+            let knobs: Vec<_> = specs.iter().map(|spec| format!("{RULE}:{spec}")).collect();
+            let dev = tuned(&dev, &knobs);
             let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
             if !bf16 {
-                assert_eq!(rule_entries(&plan, RULE), expect);
+                assert_eq!(entries(&plan, |r| r == RULE), expect);
             }
             let fused = |s: &str| s != "map" && (!bf16 || s != "hadamard");
             assert!(plan.steps.iter().all(|s| fused(s.rule)));
@@ -395,9 +411,18 @@ fn knobs_tuned_parity() {
     check(p3, 1, 1, 2048, &sk, &[sw, "tm_pmcgx_k3_d1", red]);
     check(m3, 1, 1, 640, &["splits=3"], &[sw, "tm_mul1_k3_d1", red]);
     check(p3, 5, 1, 512, &["splits=2"], &[sw, "tm_pmcgx_k3_d1", red]);
+    check(p3, 1, 16, 512, &[], &["tm_pmcgx_k3_pf16", red]);
+    check(
+        p3,
+        8,
+        40,
+        INP,
+        &k64,
+        &["tm_turn_in_geglu", "tm_pmcgx_k3_pf32"],
+    );
     // Native bf16 inputs and outputs across decode and prefill.
     let f4 = "trellis_k4_mul1";
-    for (mode, rows) in [(1, 1), (1, 12), (1, 64), (5, 64)] {
+    for (mode, rows) in [(1, 1), (1, 12), (1, 64), (5, 64), (8, 64)] {
         check(f4, mode, rows, INP, &[], &[]);
     }
     check(f4, 1, 1, 512, &["splits=2"], &[]);

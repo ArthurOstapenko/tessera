@@ -4,6 +4,7 @@ use crate::Error;
 use crate::api::Tokens;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
+use tessera_engine::metrics::{QueuedGuard, enter_request};
 use tessera_tokenize::hf::Hf;
 
 type Work<T> = Box<dyn FnOnce(&mut T) + Send>;
@@ -80,7 +81,9 @@ impl<T: 'static> Worker<T> {
     ) -> Result<R, Error> {
         check()?;
         let (invite, receive) = mpsc::sync_channel(0);
+        let queued = QueuedGuard::enter();
         self.send(Box::new(move |model| {
+            drop(queued);
             let (send, input) = mpsc::channel::<Work<T>>();
             if invite.send(send).is_ok()
                 && let Ok(work) = input.recv()
@@ -112,11 +115,15 @@ impl<T: 'static> Worker<T> {
     ) -> (Work<T>, mpsc::Receiver<R>) {
         let (answer, answered) = mpsc::channel();
         let scope = tessera_engine::check::current_scope();
+        let queued = QueuedGuard::enter();
         let task: Work<T> = Box::new(move |m| {
+            drop(queued);
+            let _running = enter_request(0, true);
             let out = match scope {
                 Some(scope) => scope.run(|| f(m)),
                 None => f(m),
             };
+            drop(_running);
             drop(answer.send(out));
         });
         (task, answered)
