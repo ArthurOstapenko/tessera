@@ -568,9 +568,8 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
     if constexpr (DYN && DBUF) {
         // Keep the original K origin, including unaligned starts.
         if (uniform && hd == HPAD && kv_start < kv_end) {
-            u32 full_end = kv_end - (kv_end - kv_start) % BK;
             // Each iteration prefetches another complete tile.
-            for (; full_end - k0 > BK; k0 += BK) step(k0, true);
+            for (; kv_end - k0 >= 2u * BK; k0 += BK) step(k0, true);
         }
     }
 #endif
