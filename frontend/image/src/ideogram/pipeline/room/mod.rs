@@ -423,6 +423,27 @@ impl Ideogram46 {
         sizer::host_headroom().saturating_sub(kept)
     }
 
+    /// Tells admission what the caches, variants and scratch hold.
+    pub(super) fn publish(&mut self) {
+        let cached = self.evictable().saturating_add(self.grown());
+        self.queue.cache(cached);
+        self.post();
+    }
+
+    /// Bytes of unified stage scratch grown since load.
+    fn grown(&mut self) -> u64 {
+        let Some(device) = self.rules.device.clone().filter(|d| d.unified) else {
+            return 0;
+        };
+        let mut grown = 0u64;
+        for (s, fit) in device.stages.iter().enumerate() {
+            if let Some(model) = self.stage(s) {
+                grown = grown.saturating_add(model.held_bytes().saturating_sub(fit.held[0]));
+            }
+        }
+        grown
+    }
+
     /// Frees every stage's scratch. Plans rebind at their own size.
     fn drop_stages(&mut self) -> Result<(), Error> {
         for s in 0..DIMS.len() {

@@ -663,12 +663,6 @@ impl Ideogram46 {
         }
     }
 
-    /// Tells admission what the caches and variant pool hold.
-    fn publish(&self) {
-        self.queue.cache(self.evictable());
-        self.post();
-    }
-
     fn open_vae(&mut self, key: Key) -> Result<&mut Vae, Error> {
         let kept = self.host_reserve.saturating_add(self.queue.queued());
         let budget = self.vae.budget(
