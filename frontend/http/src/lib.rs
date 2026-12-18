@@ -563,10 +563,8 @@ where
         let peer = stream.peer_addr().ok();
         let gate = limits.gate.enter(peer);
         let spare = !gate && limits.spare.enter(peer);
-        if !gate {
-            REFUSED.add(1);
-        }
         if !gate && !spare {
+            REFUSED.add(1);
             let _ = stream.set_write_timeout(Some(limits.write_timeout));
             let _ = answer(&mut stream, refusal(503, &limits, ""), true, &limits, None);
             continue;
@@ -598,7 +596,10 @@ fn exempt(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -> Re
             let health = head.request.method == "GET" && limits.exempt.contains(&path);
             match health && head.length == 0 && !head.chunked && !limits.drain.closed() {
                 true => (limits.refuse)(&head.request).unwrap_or_else(|| route(&head.request)),
-                false => refusal(503, limits, path),
+                false => {
+                    REFUSED.add(1);
+                    refusal(503, limits, path)
+                }
             }
         }
         Ok(None) => return,

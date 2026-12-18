@@ -166,6 +166,7 @@ fn health_past_cap() {
     };
     std::thread::spawn(move || run(listener, limits, stub));
     let _held = tcp_connect(address).unwrap();
+    let refused = crate::REFUSED.get();
     let upload = "POST /echo HTTP/1.1\r\nContent-Length: 9000000\r\nExpect: 100-continue";
     let cases = [
         ("GET /health", "200 OK"),
@@ -179,6 +180,7 @@ fn health_past_cap() {
         let out = std::io::read_to_string(stream).unwrap();
         assert!(out.starts_with(&format!("HTTP/1.1 {status}")), "{out}");
     }
+    assert_eq!(crate::REFUSED.get() - refused, 3);
 }
 
 #[test]
