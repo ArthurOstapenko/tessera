@@ -134,7 +134,10 @@ impl Ideogram46 {
         let grid = (plan.size.1 / p, plan.size.0 / p);
         let rows = grid.0 * grid.1;
         let channels = IN_CHANNELS as usize;
-        let n = latents.shape.first().copied().unwrap_or(0);
+        let Some(&n) = latents.shape.first() else {
+            let why = format!("expected F32 latents with shape [n, {rows}, {channels}]");
+            return Err(api::Refused(why, "latents").into());
+        };
         let values = checked_latents(latents, [n, rows, channels])?;
         let decoded = self.decode_batch(values, grid, n);
         if self.offload {

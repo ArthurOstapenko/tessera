@@ -1,7 +1,8 @@
 //! HTTP helpers for `/v1/images/generations` (rectangular) and `/v1/images/edits`.
 
 use crate::fields::{
-    Prompts, Unread, file_format, reply, seed, seed_text, sized, streamed, unread,
+    Prompts, Unread, file_format, reply, seed, seed_text, sized, streamed, unread, wrong_level,
+    wrong_partials,
 };
 use crate::ideogram::pipeline::Ideogram46Worker;
 use crate::ideogram::request::prompts;
@@ -502,12 +503,12 @@ fn parse_multipart_edit(content_type: &str, body: &[u8], sizes: Sizes) -> Result
             "prompt" => prompt = Some(raw()?.to_string()),
             "output_format" => output[0] = Some(Value::from(text()?)),
             "stream" => stream = Some(parse_bool_field(text()?, "stream")?),
-            // Text that is not a number fails as `false` does.
             "partial_images" => {
-                partials = Some(serde_json::from_str(text()?).unwrap_or(Value::Bool(false)));
+                partials = Some(serde_json::from_str(text()?).map_err(|_| wrong_partials())?);
             }
             "output_compression" => {
-                output[1] = Some(serde_json::from_str(text()?).unwrap_or(Value::Bool(false)));
+                let level = serde_json::from_str(text()?).map_err(|_| wrong_level());
+                output[1] = Some(level.map_err(|(e, k)| bad(e, k))?);
             }
             "size" => size_str = Some(text()?.to_string()),
             "aspect_ratio" => aspect_ratio = Some(text()?.to_string()),

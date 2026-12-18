@@ -54,12 +54,7 @@ pub(crate) fn streamed(
 ) -> Result<(bool, usize), Response> {
     let partials = match partials {
         None | Some(Value::Null) => 0,
-        Some(v) => v.as_u64().filter(|&p| p <= 3).ok_or_else(|| {
-            bad(
-                "`partial_images` must be an integer from 0 to 3",
-                "partial_images",
-            )
-        })?,
+        Some(v) => v.as_u64().filter(|&p| p <= 3).ok_or_else(wrong_partials)?,
     };
     let stream = stream.unwrap_or(false);
     if partials > 0 && !stream {
@@ -69,6 +64,14 @@ pub(crate) fn streamed(
         ));
     }
     Ok((stream, partials as usize))
+}
+
+/// The refusal of a `partial_images` outside 0 to 3.
+pub(crate) fn wrong_partials() -> Response {
+    bad(
+        "`partial_images` must be an integer from 0 to 3",
+        "partial_images",
+    )
 }
 
 /// The policy for image fields the routes do not read.
@@ -141,7 +144,7 @@ pub(crate) fn file_format(
     };
     let level = match level {
         None | Some(Value::Null) => DEFAULT_COMPRESSION,
-        Some(v) => v.as_u64().unwrap_or(u64::MAX),
+        Some(v) => v.as_u64().ok_or_else(wrong_level)?,
     };
     format_named(name, level)
 }
@@ -150,7 +153,7 @@ pub(crate) fn file_format(
 pub fn format_named(name: &str, compression: u64) -> Result<Format, (String, &'static str)> {
     let level = "output_compression";
     let Some(quality) = u8::try_from(compression).ok().filter(|&c| c <= 100) else {
-        return Err((format!("`{level}` must be an integer from 0 to 100"), level));
+        return Err(wrong_level());
     };
     let format = match name {
         // As libjpeg, quality 0 reads as 1.
@@ -169,6 +172,12 @@ pub fn format_named(name: &str, compression: u64) -> Result<Format, (String, &'s
             level,
         )),
     }
+}
+
+/// The refusal of an `output_compression` outside 0 to 100.
+pub(crate) fn wrong_level() -> (String, &'static str) {
+    let level = "output_compression";
+    (format!("`{level}` must be an integer from 0 to 100"), level)
 }
 
 /// OpenAI's `background` of `image`: transparent if any pixel is.
