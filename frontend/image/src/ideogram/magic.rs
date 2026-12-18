@@ -654,7 +654,7 @@ impl Budgeted<'_> {
         self.left -= got.used;
         match got.text {
             // The budget, not the cap, cut this answer.
-            Err(Fault::Long(_)) if limit.tokens < cap => Err(spent()),
+            Err(Fault::Long(_)) if self.left == 0 => Err(spent()),
             answer => answer,
         }
     }
