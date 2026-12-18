@@ -38,8 +38,11 @@ fn pixels(image: &Image) -> Result<(Cow<'_, [u8]>, bool), Error> {
     let pixels = rgba.as_chunks::<4>().0;
     match pixels.iter().all(|px| px[3] == 255) {
         true => {
-            let rgb = pixels.iter().flat_map(|px| [px[0], px[1], px[2]]);
-            Ok((Cow::Owned(rgb.collect()), false))
+            let mut rgb = vec![0u8; pixels.len() * 3];
+            for (out, px) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(pixels) {
+                out.copy_from_slice(&px[..3]);
+            }
+            Ok((Cow::Owned(rgb), false))
         }
         false => Ok((Cow::Borrowed(rgba), true)),
     }

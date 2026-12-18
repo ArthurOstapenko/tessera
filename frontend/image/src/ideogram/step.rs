@@ -431,9 +431,10 @@ pub(super) fn decode_source(bytes: &[u8], alpha: &mut Option<Vec<u8>>) -> Result
 
 /// Converts an RGB image into an opaque RGBA output [`Image`].
 pub(super) fn rgb_image_to_rgba(im: &RgbImage) -> Image {
-    let mut rgba = Vec::with_capacity(im.width * im.height * 4);
-    for px in im.pixels.as_chunks::<3>().0 {
-        rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+    let rgb = im.pixels.as_chunks::<3>().0;
+    let mut rgba = vec![255u8; rgb.len() * 4];
+    for (out, px) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(rgb) {
+        out[..3].copy_from_slice(px);
     }
     Image {
         width: im.width,

@@ -716,10 +716,11 @@ impl std::fmt::Display for NonFinite {
 impl std::error::Error for NonFinite {}
 
 pub(super) fn finite(x: &[f32], stage: &'static str) -> Result<(), Error> {
-    if x.iter().all(|v| v.is_finite()) {
-        Ok(())
-    } else {
-        Err(NonFinite(stage).into())
+    // Chunks without an early exit run in SIMD.
+    let whole = |c: &[f32]| c.iter().fold(true, |ok, v| ok & v.is_finite());
+    match x.chunks(4096).all(whole) {
+        true => Ok(()),
+        false => Err(NonFinite(stage).into()),
     }
 }
 
