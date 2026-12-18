@@ -467,6 +467,14 @@ impl RowScaled {
         }
         let (from, len) = ((first * cols) as u64, Some((count * cols) as u64));
         let read = |codes: Vec<u8>, scales: Vec<f32>| {
+            let Some(used) = scales.get(first..first + count) else {
+                let short = format!("{name}_scale: {} of {rows} row scales", scales.len());
+                return Err(CpError::Format(short));
+            };
+            if used.iter().any(|&s| !f32::from(Bf16::from(s)).is_finite()) {
+                let bad = format!("{name}_scale: non-finite FP8 row scale");
+                return Err(CpError::Format(bad));
+            }
             let cores = std::thread::available_parallelism()
                 .map_err(|e| CpError::Format(format!("cannot count CPU cores: {e}")))?;
             let mut out = vec![T::default(); count * cols];
