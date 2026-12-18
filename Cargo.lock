@@ -2563,6 +2563,7 @@ name = "tessera-cuda-ds41"
 version = "0.1.0"
 dependencies = [
  "tessera-cuda-attention",
+ "tessera-cuda-linear",
  "tessera-device",
  "tessera-gpukit",
  "tessera-graph",
@@ -2919,8 +2920,8 @@ dependencies = [
  "tessera-kernel-registry",
  "tessera-lower",
  "tessera-mem",
+ "tessera-profile",
  "tessera-run",
- "tessera-run-device",
 ]
 
 [[package]]

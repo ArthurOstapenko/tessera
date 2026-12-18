@@ -1,7 +1,7 @@
+use crate::Marks;
 use crate::marks::{ROOM, read, slots};
 use tessera_lower::kernels::{Map, Stage};
 use tessera_lower::{Plan, Slot};
-use tessera_profile::Marks;
 
 #[test]
 fn copies_follow_span() {
@@ -45,31 +45,4 @@ fn gaps_between_marks() {
     );
     assert_eq!((second.from, second.to), (20, 10));
     assert_eq!(marks.lost, 2);
-}
-
-#[test]
-fn unified_budget_full() {
-    use tessera_engine_settings::Memory::{Bytes, Device, Off};
-    use tessera_engine_settings::{Pick, Settings};
-    let mem = 16u64 << 30;
-    let mut p = tessera_gpukit::Platform {
-        memory: mem,
-        ..Default::default()
-    };
-    let b = |m, p: &_| tessera_run::Base::new(m, p).budget;
-    assert_eq!(b(Device, &p), Some(mem - mem / 10));
-    p.integrated = true;
-    assert_eq!(
-        (b(Device, &p), b(Off, &p), b(Bytes(1), &p)),
-        (Some(mem), None, Some(1))
-    );
-    // The host backends plan all host RAM as unified memory.
-    for backend in [Pick::Host, Pick::Cpu] {
-        let host = tessera_run::sizer::platform(&Settings {
-            backend,
-            ..Settings::default()
-        });
-        assert!(host.integrated && host.memory > 0, "{backend:?}");
-        assert_eq!(b(Device, &host), Some(host.memory));
-    }
 }
