@@ -9,6 +9,7 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, Load, Weight, named};
 use tessera_lower::{Compute, Device, Pins, Plan, Platform, Settings, Source, lower};
 use tessera_run::open;
 use tessera_testkit::cosine_f32;
+use tessera_testkit::graphs::{Swiglu, low_rank_swiglu};
 use tessera_trace::{EntryKind::Forward, Linear, Model, PathSeg, Port, Role};
 
 const K_IN: usize = 768;
@@ -231,38 +232,16 @@ fn tiled_mlp() {
     }
 }
 
-/// A SwiGLU pair. Its gate has the low-rank branch an overlay adds.
-fn adapted_pair() -> Graph {
-    let m = Model::new(vec![Dim::bounded(Rows, 512)]);
-    let field = |name: &str| PathSeg::Field(name.into());
-    let lin = |path: &[PathSeg], [rows, cols]: [usize; 2]| {
-        let ty = TT::new(vec![(rows as u64).into(), (cols as u64).into()], DType::F32);
-        Linear::of(m.weight(path, ty))
-    };
-    let part = |name: &str| {
-        [
-            field("wg"),
-            field("overlay"),
-            PathSeg::Index(0),
-            field(name),
-        ]
-    };
-    let [wg, wu] = ["wg", "wu"].map(|name| lin(&[field(name)], [N_FFN, K_IN]));
-    let (a, b) = (lin(&part("a"), [32, K_IN]), lin(&part("b"), [N_FFN, 32]));
-    let ty = TT::new(vec![Rows.into(), (K_IN as u64).into()], DType::F32);
-    let role = Role::Tokens;
-    let [x] = m.entry(Forward, [Port { role, ty }]);
-    let x = x.scale(1.);
-    let gate = x.matmul(&wg);
-    let gate = x.matmul(&a).matmul(&b).scale(1.).add(&gate);
-    let y = gate.act(Act::Silu).mul(&x.matmul(&wu));
-    m.finish([(Role::Logits, &y)])
-}
-
 /// Only the adapted projection may pack the shared input.
 #[test]
 fn shared_activation_packing() {
-    let g = adapted_pair();
+    let pair = Swiglu {
+        k: 768,
+        n: 1536,
+        max_rows: 512,
+        flip: false,
+    };
+    let g = low_rank_swiglu(&pair, 32);
     let tile = named("mxfp8_tile").unwrap();
     let pins = Pins::all(BF16_FORM).pin("wg", tile).pin("wu", tile);
     let mut dev = Device::default()

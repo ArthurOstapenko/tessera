@@ -2715,7 +2715,6 @@ dependencies = [
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
- "tessera-trace",
 ]
 
 [[package]]

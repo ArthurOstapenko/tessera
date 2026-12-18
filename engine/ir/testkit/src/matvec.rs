@@ -97,6 +97,43 @@ pub fn swiglu(spec: &Swiglu) -> Graph {
     m.finish([(Role::Logits, &y)])
 }
 
+/// `x` through weight `name`, plus the low-rank branch an overlay adds.
+fn with_branch(m: &Model, x: &Tensor, name: &str, [k, n, rank]: [u64; 3]) -> Tensor {
+    let base = x.matmul(&linear(m, name, k, n));
+    let part = |field: &str, k: u64, n: u64| {
+        let mut path = vec![
+            PathSeg::Field(name.into()),
+            PathSeg::Field("overlay".into()),
+            PathSeg::Index(0),
+            PathSeg::Field(field.into()),
+        ];
+        Linear::declare(m, &mut path, &[k.into(), n.into()])
+    };
+    let (a, b) = (part("a", k, rank), part("b", rank, n));
+    x.matmul(&a).matmul(&b).scale(1.0).add(&base)
+}
+
+/// One adapted projection `w`: `k` inputs, `n` outputs, then the rank.
+pub fn low_rank(max_rows: u64, dims: [u64; 3]) -> Graph {
+    let m = Model::new(vec![Dim::bounded(Rows, max_rows)]);
+    let ty = TensorType::new(
+        vec![DimExpr::from(Rows), DimExpr::from(dims[0])],
+        DType::F32,
+    );
+    let role = Role::Logits;
+    let [x] = m.entry(EntryKind::Forward, [Port { role, ty }]);
+    m.finish([(Role::Logits, &with_branch(&m, &x, "w", dims))])
+}
+
+/// `spec`'s graph with an adapted gate projection.
+pub fn low_rank_swiglu(spec: &Swiglu, rank: u64) -> Graph {
+    let (m, x) = row_model(spec.k, spec.max_rows);
+    let g = with_branch(&m, &x, "wg", [spec.k, spec.n, rank]).act(Act::Silu);
+    let u = x.matmul(&linear(&m, "wu", spec.k, spec.n));
+    let y = if spec.flip { u.mul(&g) } else { g.mul(&u) };
+    m.finish([(Role::Logits, &y)])
+}
+
 /// The graph `spec` names.
 pub fn gdn_ab(spec: &GdnAb) -> Graph {
     let (m, x) = row_model(spec.k, spec.max_rows);

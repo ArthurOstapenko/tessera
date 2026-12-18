@@ -2,37 +2,17 @@
 use tessera_cuda_lora as _;
 use tessera_device_linear as _;
 use tessera_gpukit::backend::Backend::Cuda;
-use tessera_graph::{DType, Dim, DimName::Rows, Graph, TensorType as TT};
+use tessera_graph::DimName::Rows;
 use tessera_interp::Tensor;
 use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, Weight, named};
 use tessera_lower::{Compute, Device, Pins, Plan, Platform, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
-use tessera_trace::{EntryKind::Forward, Linear, Model, PathSeg, Port, Role};
+use tessera_testkit::{Noise, cosine_f32, graphs::low_rank, max_abs_diff};
 
 fn has(p: &Plan, name: &str) -> bool {
     p.steps.iter().any(|s| s.kernel.name() == name)
-}
-
-/// `x W` plus `B(A x)`. The adapter has the names an overlay gives it.
-fn adapted(k: usize, n: usize, rank: usize) -> Graph {
-    let m = Model::new(vec![Dim::bounded(Rows, 2048)]);
-    let field = |name: &str| PathSeg::Field(name.into());
-    let lin = |path: &[PathSeg], [rows, cols]: [usize; 2]| {
-        let ty = TT::new(vec![(rows as u64).into(), (cols as u64).into()], DType::F32);
-        Linear::of(m.weight(path, ty))
-    };
-    let part = |name: &str| [field("w"), field("overlay"), PathSeg::Index(0), field(name)];
-    let w = lin(&[field("w")], [n, k]);
-    let (a, b) = (lin(&part("a"), [rank, k]), lin(&part("b"), [n, rank]));
-    let ty = TT::new(vec![Rows.into(), (k as u64).into()], DType::F32);
-    let role = Role::Logits;
-    let [x] = m.entry(Forward, [Port { role, ty }]);
-    let base = x.matmul(&w);
-    let y = x.matmul(&a).matmul(&b).scale(1.).add(&base);
-    m.finish([(Role::Logits, &y)])
 }
 
 #[test]
@@ -48,7 +28,7 @@ fn shared_tiles() {
         (128, 256, 768, 128),
         (1408, 4608, 4608, 32),
     ] {
-        let g = adapted(k, n, rank);
+        let g = low_rank(2048, [k, n, rank].map(|d| d as u64));
         for name in ["mxfp8_tile", "mxfp8_tile_rs"] {
             let form = named(name).unwrap();
             let pins = Pins::all(BF16_FORM).pin("w", form).activations(BF16_FORM);

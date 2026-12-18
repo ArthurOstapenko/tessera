@@ -12,7 +12,7 @@ pub use crate::hyper::{
     Hyper, hc_pre_cases, hc_pre_norm, hc_pre_padded, hyper, mhc_block, mhc_cases, mhc_pre,
 };
 pub use crate::matmul::{Matmul, Near, Routed, matmul, near, routed_spec};
-pub use crate::matvec::{GdnAb, Multi, Swiglu, gdn_ab, multi, swiglu};
+pub use crate::matvec::{GdnAb, Multi, Swiglu, gdn_ab, low_rank, low_rank_swiglu, multi, swiglu};
 pub use crate::mix::{RmsMix, rms_mix};
 pub use crate::mixers::{
     ConvPost, ConvRows, ConvWhole, Decay, DeltaRule, DflashConv, SsmScan, conv_rows, conv_whole,
