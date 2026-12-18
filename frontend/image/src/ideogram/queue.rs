@@ -46,8 +46,7 @@ impl Memory {
         let mut sum = 0u64;
         for job in jobs {
             // A job expands, paints and serializes in order.
-            let reply = job.rgba.saturating_add(job.wire);
-            let other = reply.max(job.magic).max(job.screen);
+            let other = job.other();
             let cpu = job.decode.saturating_sub(other);
             let gpu = job.worker.saturating_add(job.device);
             let gpu = gpu.saturating_add(job.rgba).saturating_sub(other);
@@ -59,6 +58,12 @@ impl Memory {
             sum = sum.saturating_add(job.inputs).saturating_add(other);
         }
         sum.saturating_add(peak)
+    }
+
+    /// The largest of the reply, expansion and screening parts.
+    fn other(&self) -> u64 {
+        let reply = self.rgba.saturating_add(self.wire);
+        reply.max(self.magic).max(self.screen)
     }
 }
 
@@ -145,6 +150,18 @@ impl Queue {
             .iter()
             .filter(|(id, _)| state.running != Some(**id));
         Memory::peak(waiting.map(|(_, m)| *m))
+    }
+
+    /// Bytes that tickets other than the running job hold now.
+    pub(super) fn held(&self) -> u64 {
+        let state = self.state();
+        let mut held = 0u64;
+        for (id, m) in &state.memory {
+            if state.running != Some(*id) {
+                held = held.saturating_add(m.inputs).saturating_add(m.other());
+            }
+        }
+        held
     }
 
     fn state(&self) -> MutexGuard<'_, State> {

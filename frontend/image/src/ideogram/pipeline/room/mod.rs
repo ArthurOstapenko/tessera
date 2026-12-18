@@ -413,8 +413,14 @@ impl Ideogram46 {
     fn free(&self) -> u64 {
         match sizer::free(&self.settings).filter(|_| !self.vae.shared()) {
             Some(device) => device.saturating_sub(self.vae_reserve),
-            None => self.spare(),
+            None => self.job_room(),
         }
+    }
+
+    /// Host bytes the running job may take beside queued jobs.
+    pub(super) fn job_room(&self) -> u64 {
+        let kept = self.host_reserve.saturating_add(self.queue.held());
+        sizer::host_headroom().saturating_sub(kept)
     }
 
     /// Frees every stage's scratch. Plans rebind at their own size.

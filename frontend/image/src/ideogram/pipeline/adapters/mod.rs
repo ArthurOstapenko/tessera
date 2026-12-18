@@ -323,7 +323,7 @@ impl Ideogram46 {
     }
 
     fn room(&self) -> u64 {
-        let host = self.spare();
+        let host = self.job_room();
         match sizer::free(&self.settings) {
             Some(device) => host.min(device.saturating_sub(self.vae_reserve)),
             None => host,
