@@ -806,6 +806,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     /// Times `TS_MARK()` gaps for `step` on CUDA devices.
     pub(super) fn marks_impl(&mut self, step: usize) -> Result<Option<Marks>, Error> {
         self.check_ready()?;
+        self.base.held.zero_gaps()?;
         if Dialect::of(D::BACKEND) != Dialect::Cuda {
             return Ok(None);
         }
