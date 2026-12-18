@@ -2,7 +2,8 @@
 
 use crate::api::{
     AudioCodec, Chat, Diarization, Diarize, DiarizeRequest, Finish, Generator, LiveSequence,
-    Params, Refused, Score, Sink, Step, StepLogprob, Tokens, ToolChoice, TopLogprob, image_slots,
+    Params, Refused, Score, Sink, Step, StepLogprob, Tokens, ToolChoice, TopLogprob, channel,
+    collect, image_slots,
 };
 use crate::audio::AudioTower;
 use crate::guided::Guides;
@@ -147,14 +148,6 @@ impl Tokens for Generate {
 }
 
 impl Chat for Generate {
-    fn render(&self, messages: &[Message], think: bool) -> Result<String, Error> {
-        let options = RenderOptions {
-            think: (!think).then_some(false),
-            ..RenderOptions::default()
-        };
-        self.render_options(messages, &options)
-    }
-
     fn render_options(
         &self,
         messages: &[Message],
@@ -226,22 +219,9 @@ impl Diarize for Queued {
             .as_ref()
             .ok_or("the model does not diarize audio")?;
         aud.diarize_with(&self.generate.tokenizer, req, |prompt, vis, params| {
-            let (tx, rx) = mpsc::channel();
-            self.generate_visual(
-                prompt,
-                Some(vis),
-                params,
-                Box::new(move |s| tx.send(s).is_ok()),
-            )?;
-            let mut ids = Vec::new();
-            for step in rx {
-                match step {
-                    Step::Token { id, .. } => ids.push(id),
-                    Step::Done { .. } => break,
-                    _ => {}
-                }
-            }
-            Ok(ids)
+            let (sink, steps) = channel();
+            self.generate_visual(prompt, Some(vis), params, sink)?;
+            Ok(collect(steps, &mut |_| {})?.0)
         })
     }
 }
@@ -452,8 +432,7 @@ impl Queued {
             if params.loop_guard == Ask::Server {
                 return Ok(None);
             }
-            let why = "loop_guard needs think markers of 4 tokens or fewer";
-            return Err(Box::new(Refused(why.into(), "loop_guard")));
+            return Err(Box::new(scopes::no_markers("loop_guard")));
         };
         let phrase = generate.tokenizer.encode(&spec.text)?;
         let limit = scopes::think_limit(response, &generate.tokenizer, params)?;

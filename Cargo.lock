@@ -2755,13 +2755,16 @@ dependencies = [
 name = "tessera-cuda-relu2"
 version = "0.1.0"
 dependencies = [
+ "tessera-cuda-ds41",
  "tessera-cuda-linear",
  "tessera-cuda-rocm-trellis",
  "tessera-cuda-trellis-a8",
  "tessera-cuda-trellis-moe",
  "tessera-device",
  "tessera-device-linear",
+ "tessera-gpukit",
  "tessera-graph",
+ "tessera-hca",
  "tessera-interp",
  "tessera-kernel-registry",
  "tessera-kernels",
@@ -2793,6 +2796,23 @@ dependencies = [
  "tessera-lower",
  "tessera-rocm-kernels",
  "tessera-rule-cases",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
+name = "tessera-cuda-rocm-bf16"
+version = "0.1.0"
+dependencies = [
+ "tessera-composites",
+ "tessera-device",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-kernel-registry",
+ "tessera-lower",
+ "tessera-rules",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
@@ -3276,12 +3296,30 @@ dependencies = [
  "tessera-checkpoint",
  "tessera-engine",
  "tessera-http",
+ "tessera-images",
  "tessera-overlay",
  "tessera-recipe",
  "tessera-tasks",
  "tessera-testkit",
  "tessera-tokenize",
  "ureq",
+]
+
+[[package]]
+name = "tessera-images"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tessera-bundle",
+ "tessera-chat",
+ "tessera-checkpoint",
+ "tessera-engine",
+ "tessera-frontend-settings",
+ "tessera-recipe",
+ "tessera-script",
+ "tessera-tasks",
+ "tessera-testkit",
+ "tessera-tokenize",
 ]
 
 [[package]]
@@ -3766,6 +3804,7 @@ dependencies = [
  "tessera-graph",
  "tessera-http",
  "tessera-image",
+ "tessera-images",
  "tessera-interp",
  "tessera-lower",
  "tessera-models",
@@ -3796,6 +3835,7 @@ dependencies = [
  "tessera-engine-comm",
  "tessera-gpukit",
  "tessera-lower",
+ "tessera-testkit",
 ]
 
 [[package]]
@@ -4012,6 +4052,7 @@ dependencies = [
  "tessera-cuda-nvfp4",
  "tessera-cuda-relu2",
  "tessera-cuda-rocm-attention",
+ "tessera-cuda-rocm-bf16",
  "tessera-cuda-rocm-qsa",
  "tessera-cuda-rocm-trellis",
  "tessera-cuda-sage",
@@ -4120,6 +4161,7 @@ dependencies = [
  "tessera-frontend-settings",
  "tessera-http",
  "tessera-image",
+ "tessera-images",
  "tessera-loopguard",
  "tessera-models",
  "tessera-realtime",
@@ -4291,14 +4333,10 @@ dependencies = [
  "symphonia",
  "tessera-bundle",
  "tessera-chat",
- "tessera-checkpoint",
  "tessera-engine",
- "tessera-frontend-settings",
  "tessera-grammar",
  "tessera-http",
  "tessera-loopguard",
- "tessera-recipe",
- "tessera-script",
  "tessera-task-derive",
  "tessera-testkit",
  "tessera-tokenize",
@@ -4401,6 +4439,7 @@ dependencies = [
  "tessera-bundle",
  "tessera-engine",
  "tessera-http",
+ "tessera-images",
  "tessera-tasks",
  "tessera-tokenize",
 ]

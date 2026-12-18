@@ -34,13 +34,13 @@ use tessera_engine::ideogram46::{ADALN_CHUNK_STEPS, IN_CHANNELS, REF_ROWS, STEP_
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::{Compute, Input, Knobs, Model, Recipe, Settings, Site, Tensor, sizer};
 use tessera_http::{Drain, Peer};
+use tessera_images::flow::{Hook, Scripted, Step};
+use tessera_images::klein::noise;
 use tessera_overlay::OverlaySpec;
 use tessera_tasks::api::{
     self, GenerateImage, Image, ImageRequest, Painted, ReservedImages, Shown, Sizes, Started,
     Tokens,
 };
-use tessera_tasks::flow::{Hook, Scripted, Step};
-use tessera_tasks::klein::noise;
 use tessera_tasks::{Error, Worker};
 use tessera_tokenize::hf::Hf;
 

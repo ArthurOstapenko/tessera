@@ -17,6 +17,7 @@ use tessera_cuda_mhc as _;
 use tessera_cuda_nvfp4 as _;
 use tessera_cuda_relu2 as _;
 use tessera_cuda_rocm_attention as _;
+use tessera_cuda_rocm_bf16 as _;
 use tessera_cuda_rocm_qsa as _;
 use tessera_cuda_rocm_trellis as _;
 use tessera_cuda_sage as _;
@@ -44,7 +45,7 @@ mod bf16_multi;
 mod dwconv;
 mod gdn_ab;
 pub mod grouped;
-mod kda_ab;
+mod mxfp8_multi;
 mod near_bf16;
 mod picked_bf16;
 mod q8_multi;
@@ -52,6 +53,3 @@ mod q8_pf;
 mod resid_gate_norm;
 mod resid_gate_small;
 mod rocm_batched;
-
-#[cfg(test)]
-mod bounds_test;

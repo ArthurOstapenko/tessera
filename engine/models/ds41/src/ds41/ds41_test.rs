@@ -96,7 +96,11 @@ fn trace_and_shard() {
             .wired(tessera_graph::DType::Fp8);
     let ow = tessera_graph::own_rows(&sh_fl).unwrap();
     assert!(ow.nodes.iter().any(|n| matches!(&n.op, tessera_graph::Op::Row(r) if r.0.contains(&tessera_graph::Stage::ReduceScatter))));
-    assert!(tessera_graph::own_rows_attn(&sh_fl).is_err());
+    let owa = tessera_graph::own_rows_attn(&sh_fl).unwrap();
+    let rs = |g: &tessera_graph::Graph| {
+        g.nodes.iter().filter(|n| matches!(&n.op, tessera_graph::Op::Row(r) if r.0.contains(&tessera_graph::Stage::ReduceScatter))).count()
+    };
+    assert_eq!(rs(&owa) + 40, rs(&ow));
 
     // Forward vs TP=4 sharded forward vs chunked+decode step parity.
     let ws = fill_weights(&fwd, &cfg);
@@ -116,6 +120,14 @@ fn trace_and_shard() {
         .unwrap()
         .to_vec();
     assert!(max_abs_diff(&got4, &want) < 1e-4);
+    let owa_stp = tessera_graph::own_rows_attn(&sh_stp.graph).unwrap();
+    let ins4 = [
+        Tensor::u32(vec![4], toks[..4].to_vec()),
+        Tensor::u32(vec![4], vec![0, 1, 2, 3]),
+        Tensor::u32(vec![4], vec![0; 4]),
+    ];
+    let got_owa = run_parts(&owa_stp, &ws, 0, &ins4, &parts).unwrap();
+    assert!(max_abs_diff(got_owa[1].floats().unwrap(), &want[..4 * vocab]) < 1e-4);
 
     let mut st1 = Store::default();
     let mut cur = 0usize;
@@ -363,4 +375,23 @@ fn engram_and_multimodal() {
         Tensor::f32(vec![ctx, 1], mask),
     ];
     check_mm_step(&mstp, &mws, &stp_in, &mvl);
+}
+
+#[test]
+fn wo_a_matmul_weights() {
+    let stp = stepper::<Moe>(&Config::ds41_small());
+    let sh = tessera_graph::shard(&stp, &tessera_graph::Parts::even(2))
+        .unwrap()
+        .graph;
+    for gr in [&stp, &sh] {
+        let mw = gr.matmul_weights();
+        let wo: Vec<bool> = gr
+            .weights
+            .iter()
+            .zip(&mw)
+            .filter(|(w, _)| PathSeg::dotted(&w.path).ends_with(".wo_a"))
+            .map(|(_, &m)| m)
+            .collect();
+        assert!(!wo.is_empty() && wo.iter().all(|&m| m));
+    }
 }

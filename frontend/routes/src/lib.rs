@@ -7,6 +7,9 @@ mod audio;
 mod decide;
 #[cfg(test)]
 mod decide_test;
+mod detect;
+#[cfg(test)]
+mod detect_test;
 mod echo;
 #[cfg(test)]
 mod echo_test;
@@ -71,7 +74,7 @@ struct Named {
 /// The `model` part of a multipart form body.
 fn form_model(request: &Request) -> Option<String> {
     let body = &request.body;
-    let parts = tessera_http::multipart_parts(request.header("content-type")?, body);
+    let parts = tessera_http::form::multipart_parts(request.header("content-type")?, body);
     let part = parts.ok()?.into_iter().find(|p| p.name == "model")?;
     Some(std::str::from_utf8(part.data).ok()?.trim().to_string())
 }

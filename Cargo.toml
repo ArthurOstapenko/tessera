@@ -85,6 +85,7 @@ tessera-bundle-moe = { path = "frontend/bundle/moe" }
 tessera-grammar = { path = "frontend/grammar" }
 tessera-http = { path = "frontend/http" }
 tessera-image = { path = "frontend/image" }
+tessera-images = { path = "frontend/images" }
 tessera-loopguard = { path = "frontend/loopguard" }
 tessera-graph = { path = "engine/ir/graph" }
 tessera-guest = { path = "engine/rules/guest" }
@@ -112,6 +113,7 @@ tessera-cuda-mhc = { path = "engine/rules/cuda-mhc" }
 tessera-cuda-nvfp4 = { path = "engine/rules/cuda-nvfp4" }
 tessera-cuda-relu2 = { path = "engine/rules/cuda-relu2" }
 tessera-cuda-rocm-attention = { path = "engine/rules/cuda-rocm-attention" }
+tessera-cuda-rocm-bf16 = { path = "engine/rules/cuda-rocm-bf16" }
 tessera-cuda-rocm-qsa = { path = "engine/rules/cuda-rocm-qsa" }
 tessera-cuda-rocm-trellis = { path = "engine/rules/cuda-rocm-trellis" }
 tessera-cuda-sage = { path = "engine/rules/cuda-sage" }

@@ -25,7 +25,8 @@ use tessera_run::overrides::{self, Overrides};
 use tessera_run::rank::{Capture, Sum};
 use tessera_run::run::{Base, Reload, Run};
 use tessera_run::{
-    Backed, Drawn, Error, HostPool, SampleRow, SavedKv, TapStageOp, TapStageOut, VerifyRow,
+    Backed, CacheTrim, Drawn, Error, HostPool, KvBulkOp, SampleRow, SavedKv, TapStageOp,
+    TapStageOut, VerifyRow,
 };
 use tessera_steps::hazard::Waves;
 
@@ -36,6 +37,7 @@ mod fuse_ar;
 #[cfg(test)]
 mod fuse_ar_test;
 mod io_stage;
+mod kv_shift;
 mod l2;
 mod replan;
 #[cfg(test)]
@@ -125,6 +127,8 @@ pub(crate) struct Runner<D: Device> {
     pub(crate) io_stage: RefCell<io_stage::IoStage<D>>,
     /// The token sampler, or `Some(None)` where it cannot compile.
     sampler: Option<Option<sample::DeviceSampler<D>>>,
+    /// On-device KV shifter, or `Some(None)` if unavailable.
+    kv_shift: Option<Option<kv_shift::KvShifter<D>>>,
     /// Per-runner recipe knobs for runtime execution policies.
     knobs: Knobs,
     /// Per-runner chip arch for scoped knob resolution.
@@ -218,6 +222,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             tap_stage: crate::tap_stage::TapStage::default(),
             io_stage: RefCell::new(io_stage::IoStage::new(ctx)),
             sampler: None,
+            kv_shift: None,
             knobs: Knobs::default(),
             chip: ctx.platform().arch.clone(),
             swaps: 0,
@@ -557,20 +562,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         self.maintain_pager(wait, end)?;
         Ok((secs, None))
-    }
-
-    /// Rereads changed files before a launch, pausing `sum` if needed.
-    pub(crate) fn reread_with(
-        &mut self,
-        sum: Option<&mut (dyn Sum + 'static)>,
-    ) -> Result<(), Error> {
-        self.base.held.zero_gaps()?;
-        let found = self.reload_with(sum)?;
-        for reload in &found {
-            kernels::log_reload(reload, &self.entries, &self.attrs);
-        }
-        self.missed.extend(found);
-        Ok(())
     }
 
     /// Every launch of `steps`, in order.
@@ -943,6 +934,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     fn tap_stage(&mut self, op: TapStageOp<'_>) -> Result<TapStageOut, Error> {
         self.run_tap_stage(op)
     }
+    fn kv_bulk(&mut self, op: KvBulkOp<'_, '_>) -> Result<bool, Error> {
+        self.run_kv_bulk(op)
+    }
     fn stash_spans(&mut self, spans: &[(u32, usize, usize)]) -> Result<Option<u64>, Error> {
         self.stash_frame(spans)
     }
@@ -956,19 +950,19 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         self.free_scratch()
     }
     fn trim_caches(&mut self) -> Result<(), Error> {
-        self.trim_caches_with(None)
+        self.trim_caches_with(None, CacheTrim::Full)
     }
     fn sync_cache_budget(&mut self) -> Result<Option<usize>, Error> {
         Ok(self
             .unified_excess()
             .and_then(|e| self.apply_unified_excess(e)))
     }
-    fn check_memory_pressure(&mut self, has_plans: bool) -> Result<bool, Error> {
-        if !self.has_cache_pressure(has_plans) {
-            return Ok(false);
+    fn check_memory_pressure(&mut self, p: usize, s: usize) -> Result<CacheTrim, Error> {
+        let trim = self.cache_pressure(p, s);
+        if trim != CacheTrim::None {
+            self.trim_caches_with(None, trim)?;
         }
-        self.trim_caches_with(None)?;
-        Ok(true)
+        Ok(trim)
     }
     fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> {
         self.run(steps, false, true, false, None).map(|_| ())

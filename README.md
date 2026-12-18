@@ -198,7 +198,7 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/plan/jit">jit/</a></td><td>tessera-jit</td><td>Compiles kernel bodies for the host with Cranelift as plans are made</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/kernel-macro">kernel-macro/</a></td><td>tessera-kernel-macro</td><td>#[kernel]: a Rust function body as a kernel tree</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/lower">lower/</a></td><td>tessera-lower</td><td>Lowers a graph to a plan of kernel launches</td></tr>
-<tr><td>&emsp;&emsp;<a href="engine/plan/profile">profile/</a></td><td>tessera-profile</td><td>Seconds spent per kernel or phase, summed over launches</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/plan/profile">profile/</a></td><td>tessera-profile</td><td>Kernel seconds per launch and offline ptxas resource checks</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/registry">registry/</a></td><td>tessera-kernel-registry</td><td>Registered kernel knobs, bases and backend files</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/run">run/</a></td><td>tessera-run</td><td>Runs lowered plans on the host, Metal, CUDA or ROCm</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/run-device">run-device/</a></td><td>tessera-run-device</td><td>Runs lowered plans on a live Metal, CUDA or ROCm GPU</td></tr>
@@ -224,8 +224,9 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-lora">cuda-lora/</a></td><td>tessera-cuda-lora</td><td>CUDA projections for dynamic low-rank adapters</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-mhc">cuda-mhc/</a></td><td>tessera-cuda-mhc</td><td>CUDA 4-stream mHC kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-nvfp4">cuda-nvfp4/</a></td><td>tessera-cuda-nvfp4</td><td>CUDA NVFP4 activation quantizers and block-scaled FP4 matmuls</td></tr>
-<tr><td>&emsp;&emsp;<a href="engine/rules/cuda-relu2">cuda-relu2/</a></td><td>tessera-cuda-relu2</td><td>CUDA fused ReLU^2 rotated trellis MoE kernels</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/cuda-relu2">cuda-relu2/</a></td><td>tessera-cuda-relu2</td><td>CUDA MoE kernels: fused ReLU^2 trellis and grouped MXFP4</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-rocm-attention">cuda-rocm-attention/</a></td><td>tessera-cuda-rocm-attention</td><td>CUDA and ROCm attention kernels, registered as lowering rules</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/cuda-rocm-bf16">cuda-rocm-bf16/</a></td><td>tessera-cuda-rocm-bf16</td><td>CUDA and ROCm BF16 decode projection kernels</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-rocm-qsa">cuda-rocm-qsa/</a></td><td>tessera-cuda-rocm-qsa</td><td>CUDA and ROCm QSA, Lightning Indexer and Gated DeltaNet lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-rocm-trellis">cuda-rocm-trellis/</a></td><td>tessera-cuda-rocm-trellis</td><td>CUDA and ROCm trellis matmul kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-sage">cuda-sage/</a></td><td>tessera-cuda-sage</td><td>CUDA packed attention with INT8 QK and FP8 or BF16 PV</td></tr>
@@ -294,6 +295,7 @@ for offline analysis.
 <tr><td>&emsp;<a href="frontend/grammar">grammar/</a></td><td>tessera-grammar</td><td>Grammars that limit which tokens a decode step may pick</td></tr>
 <tr><td>&emsp;<a href="frontend/http">http/</a></td><td>tessera-http</td><td>HTTP/1.1 server with keep-alive and SSE, and HTTPS client agents</td></tr>
 <tr><td>&emsp;<a href="frontend/image">image/</a></td><td>tessera-image</td><td>Ideogram 4.6 image generation, editing, Magic Prompt, Snapback, and HTTP routes</td></tr>
+<tr><td>&emsp;<a href="frontend/images">images/</a></td><td>tessera-images</td><td>Image generation: FLUX, Qwen-Image and sprite painters</td></tr>
 <tr><td>&emsp;<a href="frontend/loopguard">loopguard/</a></td><td>tessera-loopguard</td><td>Loop guard: breaks verbatim loops inside the think block</td></tr>
 <tr><td>&emsp;<a href="frontend/overlay">overlay/</a></td><td>tessera-overlay</td><td>Weight overlays for LoRA, spectral edits, deltas and replacements</td></tr>
 <tr><td>&emsp;<a href="frontend/pagecache">pagecache/</a></td><td>tessera-pagecache</td><td>Reads and maps files, and evicts their pages from the OS cache</td></tr>

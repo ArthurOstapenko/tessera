@@ -4,11 +4,11 @@ mod base64;
 pub mod client;
 #[cfg(test)]
 mod client_test;
+pub mod form;
+#[cfg(test)]
+mod form_test;
 #[cfg(test)]
 mod lib_test;
-mod multipart;
-#[cfg(test)]
-mod multipart_test;
 mod peer;
 #[cfg(test)]
 mod peer_test;
@@ -18,8 +18,7 @@ mod write;
 #[cfg(test)]
 mod write_test;
 
-pub use base64::{decode as base64_decode, encode as base64};
-pub use multipart::{FormPart, multipart_parts};
+pub use base64::{base64_decode_any, decode as base64_decode, encode as base64};
 pub use peer::Peer;
 use peer::ROUTING;
 pub use refuse::openai_error;

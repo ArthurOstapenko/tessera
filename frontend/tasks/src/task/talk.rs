@@ -2,16 +2,20 @@
 
 use super::{Run, Sink, Task, Usage};
 use crate::Error;
-use crate::api::{Format, Model, Params, Refused, Step};
+use crate::api::{Format, Model, Params, Refused, channel, collect};
 use std::borrow::Cow;
-use std::sync::mpsc;
-use tessera_chat::Message;
+use tessera_chat::{Message, RenderOptions};
 
 impl Model {
     /// The messages as one prompt, by the model's template.
     pub fn render(&self, messages: &[Message]) -> Result<String, Error> {
         let none = || Refused("the model has no chat template".into(), "messages");
-        self.chat.as_ref().ok_or_else(none)?.render(messages, false)
+        let options = RenderOptions {
+            think: Some(false),
+            ..RenderOptions::default()
+        };
+        let chat = self.chat.as_ref().ok_or_else(none)?;
+        chat.render_options(messages, &options)
     }
 
     /// The answer to `prompt`, each piece passed to `each`.
@@ -59,22 +63,9 @@ impl Model {
             format,
             ..Params::default()
         };
-        let (sink, steps) = mpsc::channel();
-        generator.generate(ids, params, Box::new(move |step| sink.send(step).is_ok()))?;
-        let mut answer = String::new();
-        while let Ok(step) = steps.recv() {
-            let (text, done) = match step {
-                Step::Logprob(_) | Step::PromptLogprobs(_) | Step::Spec(_) => continue,
-                Step::Token { text, .. } | Step::Text { text, .. } => (text, false),
-                Step::Done { text, .. } => (text, true),
-            };
-            each(&text);
-            answer += &text;
-            if done {
-                return Ok(answer);
-            }
-        }
-        Err("the engine stopped".into())
+        let (sink, steps) = channel();
+        generator.generate(ids, params, sink)?;
+        Ok(collect(steps, each)?.1)
     }
 }
 

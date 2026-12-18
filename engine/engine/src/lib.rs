@@ -20,7 +20,7 @@ use tessera_engine_hooks::{Head, resolve_engine, stored_device};
 use tessera_engine_hooks::{guide, kept, lanes, sample, visual};
 use tessera_graph::DimName::{Context, EditWords, Segments, Seqs, VocabWords};
 use tessera_lower::{Cache, Device};
-use tessera_run::{Run, open};
+use tessera_run::{CacheTrim, PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS, Run, open};
 pub use tessera_run_device::is_alloc_oom;
 
 mod bounded;
@@ -120,9 +120,17 @@ pub use tessera_models::mtp as mtp_model;
 pub use tessera_models::*;
 pub use tessera_run::{
     CompactOptions, Error as RunError, Grid, HostStats, Profile, Ranks, SampleRow, SavedKv, built,
-    check, close_gpu, compact_memory, configure, configure_heap, gpu, missing, pinning, pressure,
-    select, sizer, trim_heap, unbuilt, widen_carveout,
+    close_gpu, compact_memory, configure, configure_heap, gpu, missing, pinning, pressure, select,
+    sizer, trim_heap, unbuilt, widen_carveout,
 };
+
+/// Offline CUDA kernel checks.
+pub mod check {
+    pub use tessera_run::check::{
+        CheckConfig, CheckReport, KernelResult, Scope, active, check_file, configure,
+        current_scope, start,
+    };
+}
 pub use tessera_trace::{Linear, Norm, Vector};
 pub use tessera_turns as turns;
 pub use tessera_wasm as wasm;
@@ -230,7 +238,7 @@ pub struct Engine {
 }
 
 /// Launches between unified-memory pressure checks.
-const PRESSURE_CHECK_STEPS: u32 = 32;
+const PRESSURE_CHECK_STEPS: u32 = 64;
 
 /// Packs `k` edits: ids, adds, reps. Pads are neutral.
 fn pack(edits: &[Edit], k: usize, out: &mut Vec<u32>) {
@@ -807,10 +815,18 @@ impl Engine {
         if !steps.is_multiple_of(PRESSURE_CHECK_STEPS) {
             return Ok(());
         }
-        if runner.check_memory_pressure(plans.len() > 1)? {
-            plans.clear();
-            plans.set_unified(runner.platform().integrated);
-            trim_heap();
+        match runner.check_memory_pressure(plans.len(), plans.total_steps())? {
+            CacheTrim::None => {}
+            CacheTrim::Partial => {
+                if plans.trim_to(PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS) > 0 {
+                    trim_heap();
+                }
+            }
+            CacheTrim::Full => {
+                plans.clear();
+                plans.set_unified(runner.platform().integrated);
+                trim_heap();
+            }
         }
         Ok(())
     }

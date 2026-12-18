@@ -38,12 +38,8 @@ fn catalog_versions() {
     assert!(choose(&[pick("line", 0.)]).unwrap().specs.is_empty());
     let delta: [(&str, &[usize], &[f32]); 1] = [("x.diff", &[1], &[1.])];
     crate::overlay_test::save_f32(&dir.join("delta.safetensors"), Default::default(), &delta);
-    assert!(
-        choose(&[pick("delta", 1.)])
-            .unwrap_err()
-            .to_string()
-            .contains("dynamic cannot run it")
-    );
+    let err = choose(&[pick("delta", 1.)]).unwrap_err().to_string();
+    assert!(err.contains("dynamic cannot run it"), "{err}");
     let auto = catalog.select(&[pick("delta", 1.)], Policy::Auto).unwrap();
     assert_eq!(auto.mode(Policy::Dynamic, Policy::Cached), Policy::Cached);
     let only = Modules::new(["x".to_string()]).merge_only(["x".to_string()]);
@@ -52,17 +48,15 @@ fn catalog_versions() {
         .select(&[pick("line", 1.)], Policy::Dynamic)
         .unwrap_err();
     assert!(err.to_string().contains("adapts `x`"), "{err}");
-    let a = choose(std::slice::from_ref(&line)).unwrap();
+    let one = |c: &Choice| choose(std::slice::from_ref(c)).unwrap();
+    let a = one(&line);
     assert_eq!(choose(&a.choices).unwrap().key(), a.key());
     let mut blocks = line.clone();
     blocks.blocks = vec![Block {
         glob: "x".into(),
         scale: 2.,
     }];
-    assert_ne!(
-        choose(std::slice::from_ref(&blocks)).unwrap().key(),
-        a.key()
-    );
+    assert_ne!(one(&blocks).key(), a.key());
     // Let the clock pass the file's change time.
     std::thread::sleep(std::time::Duration::from_millis(20));
     let mut mode = fs::metadata(&file).unwrap().permissions();
@@ -112,10 +106,8 @@ fn trainer_folders() {
         assert!(choose(bad).is_err(), "{bad}");
     }
     let err = OverlaySpec::new(dir.join("run"), 1.).resolve().unwrap_err();
-    assert!(
-        err.to_string().ends_with("folders ema, checkpoint-5"),
-        "{err}"
-    );
+    let want = "folders ema, checkpoint-5";
+    assert!(err.to_string().ends_with(want), "{err}");
 }
 
 /// The list skips a folder that cannot be read.

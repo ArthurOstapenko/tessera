@@ -131,7 +131,7 @@ impl<T: 'static> Worker<T> {
 }
 
 /// A model that holds its own tokenizer.
-pub(crate) trait Words: 'static {
+pub trait Words: 'static {
     fn words(&self) -> &Hf;
 }
 

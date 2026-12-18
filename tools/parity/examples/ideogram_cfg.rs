@@ -8,12 +8,8 @@ use std::time::Instant;
 use tessera_checkpoint::hessian::sha256_hex;
 use tessera_engine::{Pick, Settings, Tensor, gpu, progress::Progress};
 use tessera_image::ideogram::pipeline::{Ideogram46, IdeogramOptions, MagicMode};
-use tessera_tasks::{
-    Error,
-    api::ImageRequest,
-    flow::{Hook, Step},
-    png,
-};
+use tessera_images::flow::{Hook, Step};
+use tessera_tasks::{Error, api::ImageRequest, png};
 
 const USAGE: &str = "ideogram_cfg [--timeout-s N] listen|connect IP:PORT WEIGHTS SIDE STEPS SCALE SEED PROMPT NEGATIVE [OUTPUT.png]
 Use a loopback tunnel. Each output path is local and optional.

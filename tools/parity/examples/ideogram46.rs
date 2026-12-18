@@ -4,17 +4,18 @@ use std::{env, path::PathBuf};
 use tessera_engine::{Pick, Settings, Tensor, gpu, progress::Progress};
 use tessera_image::ideogram::Extras;
 use tessera_image::ideogram::pipeline::{Ideogram46, IdeogramOptions, MagicMode};
-use tessera_tasks::{Error, api::ImageRequest, klein::noise, png};
+use tessera_images::klein::noise;
+use tessera_tasks::{Error, api::ImageRequest, png};
 
 struct Observe;
 
-impl tessera_tasks::flow::Hook for Observe {
-    fn before(&mut self, _: &tessera_tasks::flow::Step, _: &mut [f32]) -> Result<(), Error> {
+impl tessera_images::flow::Hook for Observe {
+    fn before(&mut self, _: &tessera_images::flow::Step, _: &mut [f32]) -> Result<(), Error> {
         Ok(())
     }
     fn after(
         &mut self,
-        _: &mut tessera_tasks::flow::Step,
+        _: &mut tessera_images::flow::Step,
         _: &mut [f32],
         _: &mut [f32],
     ) -> Result<(), Error> {

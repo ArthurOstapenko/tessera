@@ -2,7 +2,7 @@
 
 use crate::Slot;
 use crate::http::{Response, openai_error};
-use crate::wire::{self, Bag, Bagged, Refusal, bad, refuse};
+use crate::wire::{self, Bag, Bagged, Refusal, bad};
 use serde::Deserialize;
 use serde_json::Value;
 use tessera_image::fields::{Prompts, aspect_terms, aspect_within, drop_ignored, pictures, seed};
@@ -89,13 +89,8 @@ fn video(slot: &Slot, req: &crate::http::Request) -> Response {
 
 fn detect(slot: &Slot, req: &crate::http::Request) -> Response {
     crate::with_model(slot, |m| {
-        let out = tessera_tasks::detect::handle_detect(
-            m,
-            req.header("content-type"),
-            &req.query,
-            &req.body,
-        )
-        .map_err(|e| refuse(e.status, e.message, e.field))?;
+        let ct = req.header("content-type");
+        let out = crate::detect::handle_detect(m, ct, &req.query, &req.body)?;
         Ok(crate::full("application/json", out))
     })
     .unwrap_or_else(Into::into)

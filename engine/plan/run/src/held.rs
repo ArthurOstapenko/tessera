@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use tessera_lower::{Loaded, Plan, Slot};
 use tessera_mem::{Buffer, View, ViewMut};
 
-mod fill;
 mod scratch;
 #[cfg(test)]
 mod scratch_test;

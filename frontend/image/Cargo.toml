@@ -19,6 +19,7 @@ tessera-bundle = { workspace = true }
 tessera-checkpoint = { workspace = true }
 tessera-engine = { workspace = true }
 tessera-http = { workspace = true }
+tessera-images = { workspace = true }
 tessera-overlay = { workspace = true }
 tessera-recipe = { workspace = true }
 tessera-tasks = { workspace = true }

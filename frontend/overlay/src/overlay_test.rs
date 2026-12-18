@@ -1,4 +1,4 @@
-use crate::adapters::{Catalog, Choice, Policy};
+use crate::adapters::{Catalog, Policy};
 use crate::{
     Apply, EntryKind, LoraOffer, LoraSpec, Mode, OverlayConfig, OverlayFile, OverlayOffer,
     OverlaySpec, Side,
@@ -213,21 +213,14 @@ fn merges_flux2_loras() {
     );
     let specs = [LoraSpec::new(p1, 1.0), LoraSpec::new(p2, 0.5)];
     let merged = LoraOffer::open(base_file(), &specs).unwrap();
-    let floats = |name: &str| merged.floats(&format!("{name}.weight")).unwrap();
-    assert_eq!(
-        floats("transformer_blocks.0.attn.to_q"),
-        [2.5, 3.0, 3.0, 5.5]
-    );
-    assert_eq!(
-        floats("transformer_blocks.0.attn.to_k"),
-        [4.0, 7.0, 5.0, 9.0]
-    );
-    assert_eq!(floats("transformer_blocks.0.attn.norm_q"), [1.5, 1.5]);
+    let fl = |n: &str| merged.floats(&format!("{n}.weight")).unwrap();
+    assert_eq!(fl("transformer_blocks.0.attn.to_q"), [2.5, 3.0, 3.0, 5.5]);
+    assert_eq!(fl("transformer_blocks.0.attn.to_k"), [4.0, 7.0, 5.0, 9.0]);
+    assert_eq!(fl("transformer_blocks.0.attn.norm_q"), [1.5, 1.5]);
     let norm_out = [30.0, 30.0, 40.0, 40.0, 10.0, 10.0, 20.0, 20.0];
-    assert_eq!(floats("norm_out.linear"), norm_out);
+    assert_eq!(fl("norm_out.linear"), norm_out);
     let to_out = "single_transformer_blocks.0.attn.to_out.weight";
-    assert!(merged.filed(to_out).is_none());
-    assert!(merged.filed("proj_out.weight").is_some());
+    assert!(merged.filed(to_out).is_none() && merged.filed("proj_out.weight").is_some());
     let whole = bf16_bytes(&[1.5; 10]);
     assert_eq!(merged.packed(to_out).unwrap(), whole);
     // Rank shares: rows on axis 0, else the whole tensor.
@@ -238,57 +231,50 @@ fn merges_flux2_loras() {
     assert_eq!(both, whole);
 
     let stray = tessera_testkit::scratch("overlay_lora_stray.safetensors");
-    save_f32(
-        &stray,
-        BTreeMap::new(),
-        &[
-            (
-                "transformer_blocks.0.attn.to_q.lora_A.weight",
-                &[1, 2],
-                &[1.0, 1.0],
-            ),
-            (
-                "transformer_blocks.0.attn.to_q.lora_B.weight",
-                &[2, 1],
-                &[1.0, 1.0],
-            ),
-            ("visual.blocks.0.qkv.lora_A.weight", &[1, 2], &[1.0, 1.0]),
-            ("visual.blocks.0.qkv.lora_B.weight", &[6, 1], &[1.0; 6]),
-            ("visual.merger.fc1.lora_A.weight", &[1, 2], &[1.0, 1.0]),
-            ("visual.merger.fc1.lora_B.weight", &[2, 1], &[1.0, 1.0]),
-        ],
-    );
+    let mut st = St::default();
+    for (stem, rows) in [
+        ("transformer_blocks.0.attn.to_q", 2),
+        ("visual.blocks.0.qkv", 6),
+        ("visual.merger.fc1", 2),
+    ] {
+        let [a, b] = ["A", "B"].map(|x| format!("{stem}.lora_{x}.weight"));
+        st.f32(&a, &[1, 2], &[1.0; 2]);
+        st.f32(&b, &[rows, 1], &vec![1.0; rows]);
+    }
+    st.write(&stray);
     let err = LoraOffer::open(base_file(), &[LoraSpec::new(stray, 1.0)]).err();
-    let err = err.map(|e| e.to_string()).unwrap_or_default();
-    assert!(
-        err.contains("visual.blocks.0.qkv, visual.merger.fc1"),
-        "{err}"
+    let (err, want) = (
+        err.unwrap().to_string(),
+        "visual.blocks.0.qkv, visual.merger.fc1",
     );
+    assert!(err.contains(want), "{err}");
 }
 
 #[test]
 fn merges_spectral_and_replace() {
     let base_path = tessera_testkit::scratch("overlay_spec_base.safetensors");
+    let (w14, w15) = (
+        "layers.14.attention.wo.weight",
+        "layers.15.attention.wo.weight",
+    );
     let w = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
     let (w_f32, w_bf16) = (f32_bytes(&w), bf16_bytes(&w));
     save_st(
         &base_path,
         BTreeMap::new(),
         &[
-            ("layers.14.attention.wo.weight", "F32", &[3, 2], &w_f32),
-            ("layers.15.attention.wo.weight", "BF16", &[3, 2], &w_bf16),
+            (w14, "F32", &[3, 2], &w_f32),
+            (w15, "BF16", &[3, 2], &w_bf16),
         ],
     );
     // Scale output row 0 by 4x via spectral Q.
-    let pt = write_spectral_pt(
-        "overlay_spec_edit",
-        "layers.14.attention.wo.weight",
-        [3, 1],
-        &[1.0, 0.0, 0.0],
-        4.0,
+    let pt = write_spectral_pt("overlay_spec_edit", w14, [3, 1], &[1.0, 0.0, 0.0], 4.0);
+    assert_eq!(
+        Torch::open(&pt)
+            .unwrap()
+            .scalar("layers.14.attention.wo.weight.s"),
+        Some(4.0)
     );
-    let torch = Torch::open(&pt).unwrap();
-    assert_eq!(torch.scalar("layers.14.attention.wo.weight.s"), Some(4.0));
     let file = OverlayFile::open(&OverlaySpec::new(&pt, 1.0)).unwrap();
     assert!(matches!(
         file.entries()[0].kind,
@@ -301,22 +287,14 @@ fn merges_spectral_and_replace() {
     ));
 
     let rep = tessera_testkit::scratch("overlay_replace.safetensors");
-    save_f32(
-        &rep,
-        BTreeMap::new(),
-        &[("layers.15.attention.wo.weight", &[3, 2], &[9.0; 6])],
-    );
+    save_f32(&rep, BTreeMap::new(), &[(w15, &[3, 2], &[9.0; 6])]);
     let merged = OverlayOffer::open(
         Box::new(File::open(&base_path).unwrap()),
         &[OverlaySpec::new(pt, 1.0), OverlaySpec::new(rep, 1.0)],
     )
     .unwrap();
-    let wo = |layer| format!("layers.{layer}.attention.wo.weight");
-    assert_eq!(
-        merged.floats(&wo(14)).unwrap(),
-        [4.0, 8.0, 3.0, 4.0, 5.0, 6.0]
-    );
-    assert_eq!(merged.packed(&wo(15)).unwrap(), bf16_bytes(&[9.0; 6]));
+    assert_eq!(merged.floats(w14).unwrap(), [4.0, 8.0, 3.0, 4.0, 5.0, 6.0]);
+    assert_eq!(merged.packed(w15).unwrap(), bf16_bytes(&[9.0; 6]));
 }
 
 #[test]
@@ -339,14 +317,11 @@ fn parses_overlay_specs() {
     assert!(OverlaySpec::parse("path=a.pt,mode=lora,side=right").is_err());
 
     let base = tessera_testkit::scratch("overlay_sq_base.safetensors");
+    let wo = "layers.0.attention.wo.weight";
     save_f32(
         &base,
         BTreeMap::new(),
-        &[(
-            "layers.0.attention.wo.weight",
-            &[2, 2],
-            &[1.0, 2.0, 3.0, 4.0],
-        )],
+        &[(wo, &[2, 2], &[1.0, 2.0, 3.0, 4.0])],
     );
     // Bare Q/s bound via tensor= with explicit side=left vs side=right.
     let bare = tessera_testkit::scratch("overlay_bare_spec.safetensors");
@@ -357,30 +332,22 @@ fn parses_overlay_specs() {
     );
     let spec = |side| {
         OverlaySpec::parse(&format!(
-            "path={},mode=spectral,tensor=layers.0.attention.wo.weight,side={side}",
+            "path={},mode=spectral,tensor={wo},side={side}",
             bare.display()
         ))
         .unwrap()
     };
     let left = OverlayOffer::open(Box::new(File::open(&base).unwrap()), &[spec("left")]).unwrap();
     let right = OverlayOffer::open(Box::new(File::open(&base).unwrap()), &[spec("right")]).unwrap();
-    assert_eq!(
-        left.floats("layers.0.attention.wo.weight").unwrap(),
-        vec![3.0, 6.0, 3.0, 4.0]
-    );
-    assert_eq!(
-        right.floats("layers.0.attention.wo.weight").unwrap(),
-        vec![3.0, 2.0, 9.0, 4.0]
-    );
+    assert_eq!(left.floats(wo).unwrap(), [3.0, 6.0, 3.0, 4.0]);
+    assert_eq!(right.floats(wo).unwrap(), [3.0, 2.0, 9.0, 4.0]);
 
     let mixed = tessera_testkit::scratch("overlay_mixed_bad.safetensors");
+    let wd = "layers.0.attention.wo.diff";
     save_f32(
         &mixed,
         BTreeMap::new(),
-        &[
-            ("layers.0.attention.wo.weight", &[2, 2], &[1.0; 4]),
-            ("layers.0.attention.wo.diff", &[2, 2], &[0.5; 4]),
-        ],
+        &[(wo, &[2, 2], &[1.0; 4]), (wd, &[2, 2], &[0.5; 4])],
     );
     assert!(OverlayFile::open(&OverlaySpec::new(&mixed, 1.0)).is_err());
 }
@@ -432,24 +399,14 @@ fn alpha_metadata() {
     let root = tessera_testkit::Scratch::new("overlay-alpha");
     let lora = |path: &Path, key: &str, value: &str| {
         let stem = "transformer.layers.0.adaln_modulation";
-        let (a, b) = (
-            format!("{stem}.lora_A.weight"),
-            format!("{stem}.lora_B.weight"),
-        );
-        let meta = BTreeMap::from([(key.into(), value.into())]);
-        save_f32(
-            path,
-            meta,
-            &[(&a, &[8, 1], &[1.; 8]), (&b, &[1, 8], &[1.; 8])],
-        );
+        let [a, b] = ["A", "B"].map(|x| format!("{stem}.lora_{x}.weight"));
+        let (meta, ones) = (BTreeMap::from([(key.into(), value.into())]), &[1.; 8]);
+        save_f32(path, meta, &[(&a, &[8, 1], ones), (&b, &[1, 8], ones)]);
         lora_scale(&OverlaySpec::new(path, 1.))
     };
     let (flat, peft) = (root.join("flat.safetensors"), "lora_adapter_metadata");
     let err = lora(&flat, peft, "{").unwrap_err();
-    assert!(
-        err.contains("flat.safetensors: lora_adapter_metadata"),
-        "{err}"
-    );
+    assert!(err.contains(&format!("flat.safetensors: {peft}")), "{err}");
     assert!(lora(&flat, peft, r#"{"transformer.lora_alpha":"128"}"#).is_err());
     let err = lora(&flat, "ss_network_alpha", "None").unwrap_err();
     assert!(err.contains("flat.safetensors: ss_network_alpha"), "{err}");
@@ -473,12 +430,7 @@ fn alpha_metadata() {
     }
     let catalog = Catalog::open(&root).unwrap();
     let scale = |name: &str| {
-        let pick = Choice {
-            name: name.into(),
-            scale: 1.,
-            revision: None,
-            blocks: Vec::new(),
-        };
+        let pick = serde_json::from_value(json!({ "name": name })).unwrap();
         lora_scale(&catalog.select(&[pick], Policy::Merged).unwrap().specs[0])
     };
     assert_eq!([scale("flat"), scale("folder")], [Ok(1.), Ok(0.5)]);
@@ -522,5 +474,70 @@ fn merges_alike_under_load() {
         let one = low(b[r * rank..(r + 1) * rank].to_vec());
         let row = merged(&mut [one], 1, w[r * cols..(r + 1) * cols].to_vec());
         assert_eq!(row, tiled[r * cols..(r + 1) * cols], "row {r}");
+    }
+}
+
+#[test]
+fn rejects_view_overlay() {
+    use crate::{GraphOverlay, apply_overlays, merge::SliceOp};
+    use tessera_engine::form::{F32_FORM, named};
+    use tessera_engine::{Op, PathSeg, Pins, ds41};
+    let g = ds41::stepper::<ds41::Moe>(&ds41::Config::ds41_small());
+    let at = |s: &str| {
+        g.weights
+            .iter()
+            .position(|w| PathSeg::dotted(&w.path).ends_with(s))
+            .unwrap()
+    };
+    let (wo, wq) = (at(".wo_a"), at(".wq_a"));
+    assert!(g.matmul_weights()[wo] && !g.direct_matmul_weights()[wo]);
+    assert!(g.matmul_weights()[wq] && g.direct_matmul_weights()[wq]);
+    let ov = |w| GraphOverlay::LowRank {
+        weight: w as u32,
+        rank: 2,
+        scale: 1.0,
+    };
+    let err = apply_overlays(&g, &[ov(wo)]).unwrap_err();
+    assert!(err.error.message.contains("direct matmul"), "{err}");
+    let app = apply_overlays(&g, &[ov(wq)]).unwrap();
+    let base = g.weights.len() as u32;
+    assert_eq!(app.weights.len(), g.weights.len() + 2);
+    assert!(app.nodes.len() > g.nodes.len());
+    assert!(
+        [base, base + 1]
+            .iter()
+            .all(|&id| app.nodes.iter().any(|n| n.op == Op::Weight(id)))
+    );
+    for (tag, idx, ok) in [("wo", wo, false), ("wq", wq, true)] {
+        let dim = |i: usize| {
+            g.weights[idx].ty.shape.0[i]
+                .value(&g.dims, &|_| None)
+                .unwrap() as usize
+        };
+        let (n, k) = (dim(0), dim(1));
+        let p = tessera_testkit::scratch(&format!("overlay_view_{tag}.safetensors"));
+        let stem = PathSeg::dotted(&g.weights[idx].path);
+        let (ka, kb) = (
+            format!("{stem}.lora_A.weight"),
+            format!("{stem}.lora_B.weight"),
+        );
+        let (va, vb) = (vec![1.0; 2 * k], vec![1.0; n * 2]);
+        save_f32(
+            &p,
+            BTreeMap::new(),
+            &[(&ka, &[2, k], &va), (&kb, &[n, 2], &vb)],
+        );
+        let q8 = named("q8_0").unwrap();
+        for (ap, pins) in [("graph", Pins::all(F32_FORM)), ("auto", Pins::all(q8))] {
+            let sp =
+                OverlaySpec::parse(&format!("path={},mode=lora,apply={ap}", p.display())).unwrap();
+            let res = crate::plan(&g, pins, &[sp], |s| {
+                (s == stem)
+                    .then_some((idx, SliceOp::Full))
+                    .into_iter()
+                    .collect()
+            });
+            assert_eq!(res.is_ok(), ok, "{tag} apply={ap}");
+        }
     }
 }

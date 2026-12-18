@@ -364,7 +364,7 @@ fn plan_stage(
             .map(|spec| OverlayFile::named(spec, modules))
             .collect::<Result<Vec<_>, _>>()?,
     );
-    let matmul_ok = graph.matmul_weights();
+    let matmul_ok = graph.direct_matmul_weights();
     let shapes: Vec<Vec<usize>> = graph
         .weights
         .iter()
