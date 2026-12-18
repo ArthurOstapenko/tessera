@@ -97,7 +97,7 @@ pub fn swiglu(spec: &Swiglu) -> Graph {
     m.finish([(Role::Logits, &y)])
 }
 
-/// `x` through weight `name`, plus the low-rank branch an overlay adds.
+/// `x` through `name`, plus an overlay's low-rank branch.
 fn with_branch(m: &Model, x: &Tensor, name: &str, [k, n, rank]: [u64; 3]) -> Tensor {
     let base = x.matmul(&linear(m, name, k, n));
     let part = |field: &str, k: u64, n: u64| {
@@ -113,7 +113,7 @@ fn with_branch(m: &Model, x: &Tensor, name: &str, [k, n, rank]: [u64; 3]) -> Ten
     x.matmul(&a).matmul(&b).scale(1.0).add(&base)
 }
 
-/// One adapted projection `w`: `k` inputs, `n` outputs, then the rank.
+/// One adapted `w`. `dims`: inputs, outputs, rank.
 pub fn low_rank(max_rows: u64, dims: [u64; 3]) -> Graph {
     let m = Model::new(vec![Dim::bounded(Rows, max_rows)]);
     let ty = TensorType::new(

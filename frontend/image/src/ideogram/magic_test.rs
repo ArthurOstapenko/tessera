@@ -112,10 +112,8 @@ fn magic_flag_keys() {
     assert_eq!(pick(&[url]), Ok(remote()));
     assert!(pick(&[("--magic-prompt-key", "k")]).is_err());
     assert!(pick(&[("--magic-prompt-url-key", "k")]).is_err());
-    assert!(pick(&[mode, url]).is_err());
-    assert!(pick(&[("--magic-prompt-url", "h/v1")]).is_err());
-    assert!(pick(&[keep]).is_err());
-    assert!(pick(&[("--magic-prompt", "gpt-v1")]).is_err());
+    assert!(pick(&[mode, url]).is_err() && pick(&[("--magic-prompt-url", "h/v1")]).is_err());
+    assert!(pick(&[keep]).is_err() && pick(&[("--magic-prompt", "gpt-v1")]).is_err());
     let given = |f: &str| (f == "--magic-prompt").then_some("gemini-flash-v1");
     let err = MagicMode::from_flags(&given, &|_, _| None).unwrap_err();
     assert!(err.starts_with("magic prompt is enabled but no API key was found"));
