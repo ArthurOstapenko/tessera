@@ -10,7 +10,7 @@ pub mod vision;
 use crate::ernie55::Yarn;
 use engram::DsEngram;
 pub use engram::engram_specs;
-pub use moe::{Moe, RotatedMoe, Routed};
+pub use moe::{Moe, NonBosGuard, RotatedMoe, Routed};
 
 use tessera_models_core::shared::{
     Stack, Steps, cat, hc_post, part, port, push_visual, rows, step_ports_vis,
@@ -102,6 +102,7 @@ pub struct Config {
     pub engram: Option<EngramCfg>,
     pub eps: f32,
     pub multimodal: bool,
+    pub non_bos_guard: Option<NonBosGuard>,
 }
 
 impl Config {
@@ -165,6 +166,7 @@ impl Config {
             }),
             eps: 1e-20,
             multimodal: false,
+            non_bos_guard: None,
         }
     }
 
@@ -242,6 +244,9 @@ impl Config {
         if let Some(e) = &self.engram {
             own.push((ENGRAM_DIM, e.layer_dim()));
             own.push((ENGRAM_LAYERS, e.layers.len() as u64));
+        }
+        if let Some(gd) = &self.non_bos_guard {
+            own.push((DimName::named("Ds41GuardHash"), gd.digest()));
         }
         self.stack.dims(&own)
     }
@@ -441,7 +446,7 @@ impl<R: Routed> Ds41<R> {
                 e
             });
             p.push(PathSeg::Field("ffn".into()));
-            let ffn = R::declare(m, &mut p, c);
+            let ffn = R::declare(m, &mut p, c, l);
             p.pop();
             layers.push(Layer {
                 hc_attn: part(m, &mut p, "hc_attn", &[]),
@@ -525,38 +530,42 @@ fn sinkhorn_row(x: &Tensor, eps: f32) -> Tensor {
     x.concat(&pad).unit_sum().slice(last, 0u64, HC)
 }
 
+fn hc_proj_at(hc: &ShiftedHc, state: &Tensor, lead: &[DimExpr], eps: f32) -> Tensor {
+    let flat = state.reshape(cat(lead, [HC * Hidden]));
+    let mixes = flat.rms(eps).matmul(&hc.fn_w);
+    let sc = hc.scale.stored().scale(1.0);
+    let s = |i, n: DimExpr| sc.slice(0, i, 1u64).expand(0, n);
+    let s01 = s(0, HC.into()).concat(&s(1, HC.into()));
+    mixes.mul(&s01.concat(&s(2, HC * HC))).add_vector(&hc.base)
+}
+
+fn hc_split_mixes(biased: &Tensor, lead: &[DimExpr], (m, it): (u64, u64), eps: f32) -> [Tensor; 3] {
+    let axis = lead.len() as u32;
+    let pre = biased.slice(axis, 0u64, HC).act(Act::Sigmoid).shift(eps);
+    let post = biased.slice(axis, HC, HC).act(Act::Sigmoid).scale(2.0);
+    let mut comb = biased
+        .slice(axis, 2 * m, m * m)
+        .reshape(cat(lead, [HC.into(), HC.into()]))
+        .softmax()
+        .shift(eps);
+    // Returns transposed `comb^T` directly for `hc_apply_at` (`comb^T @ state^T`).
+    let swap: Vec<u32> = (0..axis).chain([axis + 1, axis]).collect();
+    comb = sinkhorn_row(&comb.permute(&swap), eps);
+    for _ in 1..it {
+        comb = sinkhorn_row(&comb.permute(&swap), eps);
+        comb = sinkhorn_row(&comb.permute(&swap), eps);
+    }
+    [pre, post, comb]
+}
+
 pub(super) fn hc_mixes_at(
     hc: &ShiftedHc,
     state: &Tensor,
     lead: &[DimExpr],
-    (hc_mult, iters): (u64, u64),
+    cfg: (u64, u64),
     (eps, hc_eps): (f32, f32),
 ) -> [Tensor; 3] {
-    let axis = lead.len() as u32;
-    let flat = state.reshape(cat(lead, [HC * Hidden]));
-    let mixes = flat.rms(eps).matmul(&hc.fn_w);
-    let hc_sq = hc_mult * hc_mult;
-    let sc = hc.scale.stored().scale(1.0);
-    let pre_s = sc.slice(0, 0u64, 1u64).expand(0, HC);
-    let post_s = sc.slice(0, 1u64, 1u64).expand(0, HC);
-    let comb_s = sc.slice(0, 2u64, 1u64).expand(0, HC * HC);
-    let scales = pre_s.concat(&post_s).concat(&comb_s);
-    let biased = mixes.mul(&scales).add_vector(&hc.base);
-    let pre = biased.slice(axis, 0u64, HC).act(Act::Sigmoid).shift(hc_eps);
-    let post = biased.slice(axis, HC, HC).act(Act::Sigmoid).scale(2.0);
-    let mut comb = biased
-        .slice(axis, 2 * hc_mult, hc_sq)
-        .reshape(cat(lead, [HC.into(), HC.into()]))
-        .softmax()
-        .shift(hc_eps);
-    // Returns transposed `comb^T` directly for `hc_apply_at` (`comb^T @ state^T`).
-    let swap: Vec<u32> = (0..axis).chain([axis + 1, axis]).collect();
-    comb = sinkhorn_row(&comb.permute(&swap), hc_eps);
-    for _ in 1..iters {
-        comb = sinkhorn_row(&comb.permute(&swap), hc_eps);
-        comb = sinkhorn_row(&comb.permute(&swap), hc_eps);
-    }
-    [pre, post, comb]
+    hc_split_mixes(&hc_proj_at(hc, state, lead, eps), lead, cfg, hc_eps)
 }
 
 pub(super) fn hc_collapse_at(state: &Tensor, pre: Option<&Tensor>, lead: &[DimExpr]) -> Tensor {
@@ -586,15 +595,19 @@ pub(super) fn hc_apply_at(
 tessera_models_core::pass!('a, Config, StepCaches);
 
 impl Pass<'_> {
-    fn hc_mixes(&self, hc: &ShiftedHc, state: &Tensor) -> [Tensor; 3] {
-        let c = self.c;
-        hc_mixes_at(
-            hc,
-            state,
-            &self.lead([]),
-            (c.hc_mult, c.hc_sinkhorn_iters),
-            (c.eps, c.hc_eps),
-        )
+    fn hc_step(
+        &self,
+        hc: &ShiftedHc,
+        state: &Tensor,
+        pre: Option<&Tensor>,
+        norm: &Norm,
+    ) -> (Tensor, [Tensor; 3]) {
+        let (c, lead) = (self.c, self.lead([]));
+        // Emit biased before contract to keep splits after it.
+        let biased = hc_proj_at(hc, state, &lead, c.eps);
+        let x = self.hc_contract(state, pre, norm);
+        let cfg = (c.hc_mult, c.hc_sinkhorn_iters);
+        (x, hc_split_mixes(&biased, &lead, cfg, c.hc_eps))
     }
 
     fn hc_contract(&self, state: &Tensor, pre: Option<&Tensor>, norm: &Norm) -> Tensor {
@@ -850,15 +863,16 @@ impl Pass<'_> {
                 if tap_layers.contains(&(l as u64)) {
                     tapped.push(state.mean(axis));
                 }
-                let [attn_pre, attn_post, attn_comb] = self.hc_mixes(&layer.hc_attn, &state);
-                let x_attn = self.hc_contract(&state, pre_prev.as_ref(), &layer.attn_norm);
+                let (x_attn, [attn_pre, attn_post, attn_comb]) =
+                    self.hc_step(&layer.hc_attn, &state, pre_prev.as_ref(), &layer.attn_norm);
                 let y_attn = self.attn(l, &layer.attn, &ropes, &x_attn, &mut shared);
                 let mid = self.hc_apply(&state, &y_attn, &attn_post, &attn_comb);
 
-                let [ffn_pre, ffn_post, ffn_comb] = self.hc_mixes(&layer.hc_ffn, &mid);
-                let x_ffn = self.hc_contract(&mid, Some(&attn_pre), &layer.ffn_norm);
-                let [y_ffn] =
-                    m.composite(Composite::Moe, || [layer.ffn.apply(m, c, &x_ffn, vis_mask)]);
+                let (x_ffn, [ffn_pre, ffn_post, ffn_comb]) =
+                    self.hc_step(&layer.hc_ffn, &mid, Some(&attn_pre), &layer.ffn_norm);
+                let [y_ffn] = m.composite(Composite::Moe, || {
+                    [layer.ffn.apply(m, c, &x_ffn, vis_mask, Some(tokens))]
+                });
                 state = self.hc_apply(&mid, &y_ffn, &ffn_post, &ffn_comb);
                 pre_prev = Some(ffn_pre);
             }

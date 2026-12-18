@@ -206,3 +206,22 @@ fn qwen(load: &Load, settings: Settings) -> Result<(), String> {
     load.picture(qwen.map_err(|e| e.to_string())?);
     Ok(())
 }
+
+/// Largest edit upload of the image tasks in `probe`.
+pub(crate) fn upload_cap(probe: &crate::start::Options) -> Result<Option<usize>, String> {
+    // Loading image servers answer large edits with 503, not 413.
+    let mut upload = None;
+    let served = std::iter::once(probe).chain(&probe.also);
+    for o in served.filter(|o| o.task == "image") {
+        let bytes = tessera_image::http::upload_bytes(o.given("--image-upload-mib"))?;
+        upload = upload.max(Some(bytes));
+    }
+    Ok(upload)
+}
+
+/// Whether large edits pass: models load, or a painter edits.
+pub(crate) fn edits(models: Option<&tessera_routes::Models>) -> bool {
+    let takes = |m: &tessera_routes::Model| m.image.as_ref().is_some_and(|p| p.supports_edits());
+    let open = |(_, slot): &(String, tessera_routes::Slot)| slot.get().is_none_or(takes);
+    models.is_none_or(|all| all.named.iter().any(open))
+}

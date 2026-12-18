@@ -1,7 +1,7 @@
 //! Shared vision tower worker thread for multimodal chat models.
 
 use crate::Error;
-use crate::worker::Stopped;
+use crate::worker::{Stopped, spawn_ready};
 use std::sync::{Mutex, mpsc};
 use tessera_bundle::{DecoderVision, LoadedVision};
 pub(crate) use tessera_engine::codec::MakeInputs;
@@ -53,7 +53,7 @@ where
         if let Some(make) = largest {
             model.plan_for(&make()).map_err(|e| e.to_string())?;
         }
-        Ok((model, meta))
+        Ok::<_, String>((model, meta))
     });
     let meta = spawn_ready(thread_name, open, move |mut model: Model| {
         while let Ok((packed, reply)) = rx.recv() {
@@ -61,27 +61,6 @@ where
         }
     })?;
     Ok((Mutex::new(tx), meta))
-}
-
-/// Runs `open` on thread `name`, then `serve` with its state.
-pub(crate) fn spawn_ready<S, M: Send + 'static>(
-    name: &str,
-    open: impl FnOnce() -> Result<(S, M), String> + Send + 'static,
-    serve: impl FnOnce(S) + Send + 'static,
-) -> Result<M, Error> {
-    let (ready_tx, ready_rx) = mpsc::channel::<Result<M, String>>();
-    std::thread::Builder::new()
-        .name(name.into())
-        .spawn(move || match open() {
-            Ok((state, meta)) => {
-                let _ = ready_tx.send(Ok(meta));
-                serve(state);
-            }
-            Err(e) => drop(ready_tx.send(Err(e))),
-        })?;
-    let ready = ready_rx.recv();
-    let meta = ready.map_err(|_| format!("{name} worker exited before loading"))?;
-    meta.map_err(Error::from)
 }
 
 /// Every output of `model` on `inputs`, end to end.

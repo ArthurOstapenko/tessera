@@ -132,11 +132,12 @@ fn remote_flags_classified() {
     use std::collections::BTreeSet;
     use tessera_serve::{ranks, start};
     let loc: BTreeSet<&str> = "also api_key api_key_file asr bounded_kv_pool clip codec_path \
-        cors_origin diarizer group head hive_text_key hive_visual_key host image_lora_dir \
-        image_lora_disk join_timeout kernel_cache lora magic_prompt magic_prompt_key \
-        magic_prompt_model magic_prompt_url magic_prompt_url_key mentat mentat_shape overlay \
-        peer_port peers port port_file rank ranks recall_embed recall_lru_mb recall_max_chars \
-        recall_store recall_tier recall_top_k ring script trust_chat_template tts tune vad verbs"
+        cors_origin dense_overlay diarizer group head hive_text_key hive_visual_key host \
+        image_lora_dir image_lora_disk join_timeout kernel_cache lora magic_prompt \
+        magic_prompt_key magic_prompt_model magic_prompt_url magic_prompt_url_key mentat \
+        mentat_shape overlay peer_port peers port port_file rank ranks recall_embed recall_lru_mb \
+        recall_max_chars recall_store recall_tier recall_top_k ring script trust_chat_template \
+        tts tune vad verbs"
         .split_whitespace()
         .collect();
     let allow: BTreeSet<&str> = REMOTE_ALLOW.iter().copied().collect();

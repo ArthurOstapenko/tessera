@@ -2252,6 +2252,7 @@ dependencies = [
  "tessera-checkpoint",
  "tessera-engine",
  "tessera-exlr8",
+ "tessera-frontend-settings",
  "tessera-testkit",
  "tessera-tokenize",
 ]
@@ -2585,6 +2586,7 @@ dependencies = [
  "tessera-device",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-linear",
  "tessera-lower",
  "tessera-mem",

@@ -44,6 +44,7 @@ pub(crate) const ENGINE_FLAGS: &[&str] = &[
     "[--dtype <spot>=<dtype>]...",
     "[--shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]...",
     "[--overlay <spec>]...",
+    "[--dense-overlay <dir>]",
     "[--lora <spec>]...",
     "[--require-favored]",
     "[--explain-lowering]",
@@ -364,6 +365,12 @@ impl Options {
                 trial.push(value.clone());
                 OverlayConfig::parse_all(&trial).ok()?;
                 self.overlays.push(value);
+            }
+            "--dense-overlay" => {
+                if value.is_empty() {
+                    return None;
+                }
+                self.config.set_dense_overlay(value.into());
             }
             "--lora" => {
                 let parsed = OverlayConfig::parse_loras(&[value]).ok()?;
@@ -708,13 +715,7 @@ where
     let (host, port) = (probe.host.clone(), probe.port);
     let port_file = probe.port_file.take();
     let ready_models: Arc<OnceLock<Models>> = Arc::new(OnceLock::new());
-    // Loading image servers answer large edits with 503, not 413.
-    let mut upload = None;
-    let served = std::iter::once(&probe).chain(&probe.also);
-    for o in served.filter(|o| o.task == "image") {
-        let bytes = tessera_image::http::upload_bytes(o.given("--image-upload-mib"))?;
-        upload = upload.max(Some(bytes));
-    }
+    let upload = task::klein::upload_cap(&probe)?;
     let ready = ready_models.clone();
     let key = probe.api_key.take();
     let limits = tessera_http::Limits {
@@ -722,7 +723,7 @@ where
         exempt: &tessera_routes::HEALTH,
         refuse: Arc::new(move |request: &_| check_auth(key.as_deref()?, request)),
         uploads: tessera_image::http::UPLOADS,
-        max_upload: Arc::new(move || upload.filter(|_| edits(ready.get()))),
+        max_upload: Arc::new(move || upload.filter(|_| task::klein::edits(ready.get()))),
         cors: probe.cors_origin.clone(),
         openai: &[tessera_routes::IMAGES],
         ..Default::default()
@@ -907,13 +908,6 @@ fn form_name(value: &str, ok: impl Fn(Form) -> bool) -> Option<String> {
     }
     let form = tessera_engine::form::named(value).filter(|&f| ok(f))?;
     Some(form.name().into())
-}
-
-/// Whether large edits pass: models load, or a painter edits.
-fn edits(models: Option<&Models>) -> bool {
-    let takes = |m: &tessera_routes::Model| m.image.as_ref().is_some_and(|p| p.supports_edits());
-    let open = |(_, slot): &(String, Slot)| slot.get().is_none_or(takes);
-    models.is_none_or(|all| all.named.iter().any(open))
 }
 
 /// Checks `Authorization: Bearer` or `x-api-key` on non-health routes.

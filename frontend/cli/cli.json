@@ -123,6 +123,10 @@
           "takes": true
         },
         {
+          "flag": "--dense-overlay",
+          "takes": true
+        },
+        {
           "flag": "--lora",
           "takes": true
         },
@@ -702,6 +706,10 @@
         },
         {
           "flag": "--overlay",
+          "takes": true
+        },
+        {
+          "flag": "--dense-overlay",
           "takes": true
         },
         {
@@ -1363,6 +1371,10 @@
           "takes": true
         },
         {
+          "flag": "--dense-overlay",
+          "takes": true
+        },
+        {
           "flag": "--lora",
           "takes": true
         },
@@ -2020,6 +2032,10 @@
         },
         {
           "flag": "--overlay",
+          "takes": true
+        },
+        {
+          "flag": "--dense-overlay",
           "takes": true
         },
         {
@@ -3063,6 +3079,10 @@
               "takes": true
             },
             {
+              "flag": "--dense-overlay",
+              "takes": true
+            },
+            {
               "flag": "--lora",
               "takes": true
             },
@@ -3563,6 +3583,7 @@
     "TESSERA_CHECK",
     "TESSERA_COSTS",
     "TESSERA_DEVICE",
+    "TESSERA_DS41_BOS_GUARD",
     "TESSERA_DUMP_SITES",
     "TESSERA_EMULATE",
     "TESSERA_KERNELS",
@@ -3847,6 +3868,7 @@
       "asr",
       "clip",
       "codec_path",
+      "dense_overlay",
       "diarizer",
       "draft",
       "tts",

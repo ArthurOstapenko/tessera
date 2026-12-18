@@ -2,6 +2,7 @@
 
 pub mod arch;
 pub mod family;
+pub mod hooks;
 pub mod names;
 #[cfg(test)]
 mod names_test;
@@ -26,6 +27,7 @@ use stream::RawData;
 pub use stream::{Loaded, Pager, streamed};
 pub use tessera_overlay::{LoraSpec, OverlayConfig};
 
+use hooks::hooked;
 use names::Rule;
 use serde::Deserialize;
 use std::error::Error;
@@ -288,6 +290,7 @@ pub struct Overrides {
     tree_verify: bool,
     vision_path: Option<PathBuf>,
     target_vocab: Option<PathBuf>,
+    dense_overlay: Option<PathBuf>,
     embed_shape: Option<arch::Shape>,
     draft_head: Option<String>,
 }
@@ -342,6 +345,16 @@ impl Overrides {
     /// Explicit target vocabulary shard override path, when set.
     pub fn target_vocab(&self) -> Option<&Path> {
         self.target_vocab.as_deref()
+    }
+
+    /// Sets an external exlr8 dense overlay directory path.
+    pub fn set_dense_overlay(&mut self, path: PathBuf) {
+        self.dense_overlay = Some(path);
+    }
+
+    /// External exlr8 dense overlay directory path, when set.
+    pub fn dense_overlay(&self) -> Option<&Path> {
+        self.dense_overlay.as_deref()
     }
 
     /// Sets an explicit draft output head form override.
@@ -739,23 +752,6 @@ pub fn config(
     })
 }
 
-/// Wraps a folder's offer it owns. Returns others unchanged.
-pub type OfferHook =
-    fn(&Path, Box<dyn Offer>) -> Result<Box<dyn Offer>, Box<dyn Error + Send + Sync>>;
-
-tessera_frontend_registry::adopt! {
-    /// Every offer hook linked into this binary.
-    pub static OFFER_HOOKS: All<OfferHook>;
-}
-
-/// `offer` of `dir` through each registered hook.
-fn hooked(dir: &Path, mut offer: Box<dyn Offer>) -> Result<Box<dyn Offer>, Failure> {
-    for hook in OFFER_HOOKS.iter() {
-        offer = hook(dir, offer)?;
-    }
-    Ok(offer)
-}
-
 /// Opens `dir`'s weights through the checkpoint format registry.
 pub fn offer(
     dir: &Path,
@@ -764,14 +760,18 @@ pub fn offer(
     hooked(dir, tessera_checkpoint::open(dir, manifest)?)
 }
 
-/// As `offer`, honoring `overrides.target_vocab()` when set.
+/// As `offer`, honoring `overrides.target_vocab()` and `overrides.dense_overlay()`.
 pub fn offer_for(
     dir: &Path,
     manifest: Option<&str>,
     overrides: &Overrides,
 ) -> Result<Box<dyn Offer>, Box<dyn Error + Send + Sync>> {
-    let vocab = overrides.target_vocab();
-    hooked(dir, tessera_exlr8::open_with_vocab(dir, manifest, vocab)?)
+    let base = tessera_exlr8::open_with_vocab(dir, manifest, overrides.target_vocab())?;
+    let offer = match overrides.dense_overlay() {
+        Some(overlay) => tessera_exlr8::overlay_dense(base, overlay, manifest)?,
+        None => base,
+    };
+    hooked(dir, offer)
 }
 
 /// Reads a model directory: `slots` sequences of `context` rows.

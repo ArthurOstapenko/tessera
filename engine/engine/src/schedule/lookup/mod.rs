@@ -138,7 +138,7 @@ impl Batch<'_> {
             if let Some(reason) = seq.advance(end - at, Target::Ids(std::slice::from_ref(id)), None)
             {
                 (seq.sink)(Event::Done(reason));
-                self.finish(0);
+                self.finish(0)?;
                 break;
             }
         }

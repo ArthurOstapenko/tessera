@@ -158,13 +158,8 @@ fn exlr8_one_width() {
                 engram/exlr8-engram-L001.json ple/exlr8-ple-L001.bin ple/exlr8-ple-L001.json \
                 drafter/dflash.q4_0.pack drafter/config.json drafter/dflash2-melded.safetensors";
     let experts = "experts/exlr8-layer-001";
-    let kept = choose(
-        &names,
-        None,
-        None,
-        &Manifest::default(),
-        (None, false, true),
-    );
+    let m = Manifest::default();
+    let kept = choose(&names, None, None, &m, (None, false, true));
     assert!(kept.contains(&"config.json") && !kept.iter().any(|n| n.starts_with("drafter/")));
     assert_eq!(
         at(4),
@@ -640,4 +635,42 @@ fn modular_folders() {
     std::fs::write(dir.join("modular_model_index.json"), index.to_string()).unwrap();
     let got = components(&dir.join("modular_model_index.json")).unwrap();
     assert_eq!(got, ["text_encoder", "text_encoder", "vae"]);
+}
+
+/// A dense-only exlr8 overlay repository is detected and fetched cleanly.
+#[test]
+fn dense_only_overlay_repo() {
+    let names: Vec<String> = [
+        "README.md",
+        "SHA256SUMS",
+        "dense/exlr8-dense-000.safetensors",
+        "dense/exlr8-dense-004.safetensors",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    assert!(has_weights(&refs));
+    assert!(crate::hub::is_exlr8(&names));
+    let m = Manifest::default();
+    let got = choose(&names, None, None, &m, (None, true, false));
+    assert_eq!(
+        got,
+        [
+            "dense/exlr8-dense-000.safetensors",
+            "dense/exlr8-dense-004.safetensors",
+        ]
+    );
+    let mut with_man = names.clone();
+    with_man.push("manifests/exlr8-manifest-k4.json".into());
+    assert!(crate::hub::is_exlr8(&with_man));
+    let got = choose(&with_man, None, Some("k4"), &m, (None, true, false));
+    assert_eq!(
+        got,
+        [
+            "dense/exlr8-dense-000.safetensors",
+            "dense/exlr8-dense-004.safetensors",
+            "manifests/exlr8-manifest-k4.json",
+        ]
+    );
 }
