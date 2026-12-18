@@ -125,8 +125,8 @@ const FUSED: [&str; 11] = [
 /// Knobs every Ideogram engine sets to 0, as PyTorch computes.
 const AS_REFERENCE: [&str; 1] = ["rope:reduce"];
 
-/// Fused kernels not yet checked against the PyTorch reference.
-const UNCHECKED: [&str; 5] = [
+/// Fused norms that lower MXFP8 PSNR against the PyTorch reference.
+const BARRED: [&str; 5] = [
     "adaln",
     "group_norm",
     "group_norm_merge",
@@ -136,7 +136,7 @@ const UNCHECKED: [&str; 5] = [
 
 /// The kernels that DiT step and VAE plans never choose.
 pub(crate) fn barred() -> Vec<String> {
-    UNCHECKED.map(String::from).to_vec()
+    BARRED.map(String::from).to_vec()
 }
 
 /// Fused kernels on, reference knobs off, then `user`'s knobs.

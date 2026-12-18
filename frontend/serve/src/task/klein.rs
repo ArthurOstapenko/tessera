@@ -114,7 +114,7 @@ fn secret(load: &Load, flag: &str, var: &str) -> Option<String> {
 fn open_ideogram(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
     if !o.ranks.alone() {
-        return Err("Ideogram serve cannot split a model with --rank or --peers. Start independent servers and use ideogram_replicas.".into());
+        return Err("Ideogram serve cannot split a model with --rank or --peers. Start one server for each GPU.".into());
     }
     let mut opts = IdeogramOptions::default();
     opts.largest = load.count("--image-size", opts.largest);
