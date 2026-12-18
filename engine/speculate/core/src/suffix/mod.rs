@@ -3,7 +3,6 @@
 mod lookup;
 #[cfg(test)]
 mod suffix_test;
-
 pub use lookup::PromptLookup;
 
 use crate::spec_len::{BatchSkip, DFlashState, DFlashTiming, SkipEvent, SpecLen, SpecStats};
@@ -774,6 +773,11 @@ impl SuffixState {
     /// Returns the non-suffix drafter token count within verified `k`.
     pub fn draft_k(&self, k: usize) -> usize {
         if self.suf_k > 0 { self.mtp_k.min(k) } else { k }
+    }
+
+    /// Returns `(model_k, suffix_k)` of the active draft list.
+    pub fn draft_split(&self) -> (usize, usize) {
+        (self.mtp_k, self.suf_k)
     }
 
     /// Splits verified counts into drafter and suffix parts.

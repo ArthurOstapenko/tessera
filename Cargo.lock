@@ -2502,7 +2502,7 @@ name = "tessera-cuda-delta"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
- "tessera-cuda-attention",
+ "tessera-cuda-rocm-qsa",
  "tessera-device",
  "tessera-gpukit",
  "tessera-graph",
@@ -3463,6 +3463,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-loopguard"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "tessera-lower"
 version = "0.1.0"
 dependencies = [
@@ -3708,7 +3716,6 @@ dependencies = [
  "tessera-models-core",
  "tessera-models-dense",
  "tessera-rules",
- "tessera-run",
  "tessera-run-device",
  "tessera-steps",
  "tessera-testkit",
@@ -3960,6 +3967,7 @@ dependencies = [
  "tessera-frontend-registry",
  "tessera-http",
  "tessera-image",
+ "tessera-loopguard",
  "tessera-realtime",
  "tessera-speech",
  "tessera-tasks",
@@ -4112,6 +4120,7 @@ dependencies = [
  "tessera-frontend-settings",
  "tessera-http",
  "tessera-image",
+ "tessera-loopguard",
  "tessera-models",
  "tessera-realtime",
  "tessera-recipe",
@@ -4287,6 +4296,7 @@ dependencies = [
  "tessera-frontend-settings",
  "tessera-grammar",
  "tessera-http",
+ "tessera-loopguard",
  "tessera-recipe",
  "tessera-script",
  "tessera-task-derive",

@@ -187,7 +187,7 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/models/core">core/</a></td><td>tessera-models-core</td><td>Parts that model descriptions share</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/models/dense">dense/</a></td><td>tessera-models-dense</td><td>Dense decoder and encoder model descriptions</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/models/diffusion">diffusion/</a></td><td>tessera-models-diffusion</td><td>Diffusion model descriptions and their text and image coders</td></tr>
-<tr><td>&emsp;&emsp;<a href="engine/models/ds41">ds41/</a></td><td>tessera-models-ds41</td><td>DeepSeek-V4.1-Flash model, DSpark drafter, and vision descriptions</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/models/ds41">ds41/</a></td><td>tessera-models-ds41</td><td>DeepSeek-V4.1-Flash and ERNIE 5.5 Flash models, DSpark drafter, and vision descriptions</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/models/encoders">encoders/</a></td><td>tessera-models-encoders</td><td>Embedding, document and tagging model descriptions</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/models/models">models/</a></td><td>tessera-models</td><td>Model descriptions, traced into graphs</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/models/moe">moe/</a></td><td>tessera-models-moe</td><td>Latent-attention and routed-expert model descriptions</td></tr>
@@ -226,7 +226,7 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-nvfp4">cuda-nvfp4/</a></td><td>tessera-cuda-nvfp4</td><td>CUDA NVFP4 activation quantizers and block-scaled FP4 matmuls</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-relu2">cuda-relu2/</a></td><td>tessera-cuda-relu2</td><td>CUDA fused ReLU^2 rotated trellis MoE kernels</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-rocm-attention">cuda-rocm-attention/</a></td><td>tessera-cuda-rocm-attention</td><td>CUDA and ROCm attention kernels, registered as lowering rules</td></tr>
-<tr><td>&emsp;&emsp;<a href="engine/rules/cuda-rocm-qsa">cuda-rocm-qsa/</a></td><td>tessera-cuda-rocm-qsa</td><td>CUDA and ROCm QSA, ROCm Gated DeltaNet kernels, registered as lowering rules</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/cuda-rocm-qsa">cuda-rocm-qsa/</a></td><td>tessera-cuda-rocm-qsa</td><td>CUDA and ROCm QSA, Lightning Indexer and Gated DeltaNet lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-rocm-trellis">cuda-rocm-trellis/</a></td><td>tessera-cuda-rocm-trellis</td><td>CUDA and ROCm trellis matmul kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-sage">cuda-sage/</a></td><td>tessera-cuda-sage</td><td>CUDA packed attention with INT8 QK and FP8 or BF16 PV</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-trellis-a8">cuda-trellis-a8/</a></td><td>tessera-cuda-trellis-a8</td><td>CUDA int8 activation path for rotated pmul1x-f16 trellis prefill</td></tr>
@@ -294,6 +294,7 @@ for offline analysis.
 <tr><td>&emsp;<a href="frontend/grammar">grammar/</a></td><td>tessera-grammar</td><td>Grammars that limit which tokens a decode step may pick</td></tr>
 <tr><td>&emsp;<a href="frontend/http">http/</a></td><td>tessera-http</td><td>HTTP/1.1 server with keep-alive and SSE, and HTTPS client agents</td></tr>
 <tr><td>&emsp;<a href="frontend/image">image/</a></td><td>tessera-image</td><td>Ideogram 4.6 image generation, editing, Magic Prompt, Snapback, and HTTP routes</td></tr>
+<tr><td>&emsp;<a href="frontend/loopguard">loopguard/</a></td><td>tessera-loopguard</td><td>Loop guard: breaks verbatim loops inside the think block</td></tr>
 <tr><td>&emsp;<a href="frontend/overlay">overlay/</a></td><td>tessera-overlay</td><td>Weight overlays for LoRA, spectral edits, deltas and replacements</td></tr>
 <tr><td>&emsp;<a href="frontend/pagecache">pagecache/</a></td><td>tessera-pagecache</td><td>Reads and maps files, and evicts their pages from the OS cache</td></tr>
 <tr><td>&emsp;<a href="frontend/realtime">realtime/</a></td><td>tessera-realtime</td><td>OpenAI Realtime WebSocket sessions for streaming transcription and speech</td></tr>
