@@ -113,6 +113,7 @@ fn magic_flag_keys() {
     assert!(pick(&[("--magic-prompt-key", "k")]).is_err());
     assert!(pick(&[("--magic-prompt-url-key", "k")]).is_err());
     assert!(pick(&[mode, url]).is_err());
+    assert!(pick(&[("--magic-prompt-url", "h/v1")]).is_err());
     assert!(pick(&[keep]).is_err());
     assert!(pick(&[("--magic-prompt", "gpt-v1")]).is_err());
     let given = |f: &str| (f == "--magic-prompt").then_some("gemini-flash-v1");

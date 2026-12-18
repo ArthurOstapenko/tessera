@@ -165,6 +165,9 @@ impl MagicMode {
             Some(_) if picked == Self::Off => {
                 Err("--magic-prompt-url conflicts with --magic-prompt off".into())
             }
+            Some(url) if !web_address(url) => Err(format!(
+                "--magic-prompt-url `{url}` is not an http:// or https:// address"
+            )),
             Some(url) => Ok(Self::Remote {
                 url: url.to_string(),
                 model: (given("--magic-prompt-model").unwrap_or(SERVER_MODEL_NAME)).to_string(),
@@ -173,6 +176,14 @@ impl MagicMode {
             None => Ok(picked),
         }
     }
+}
+
+/// Whether `url` is an `http` or `https` address.
+fn web_address(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let rest = lower.strip_prefix("http://");
+    let rest = rest.or_else(|| lower.strip_prefix("https://"));
+    rest.is_some_and(|host| !host.is_empty())
 }
 
 /// Whether `dir` holds every adapter file the local engine reads.
