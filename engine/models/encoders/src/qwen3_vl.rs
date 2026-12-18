@@ -2,15 +2,12 @@
 
 use serde_json::json;
 use tessera_models_core::keys::{At, Keys};
-use tessera_models_core::shared::{
-    Dense, Swiglu, TapSink, base_step_ports, layer_norm, part, port, rows as kept_rows,
-};
+use tessera_models_core::shared::{self, Dense, Swiglu, layer_norm, part, port};
 use tessera_trace::DimName::*;
 use tessera_trace::hf::*;
 use tessera_trace::{
-    Act, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Linear, Mask, Model,
-    Norm, Pairs, PathSeg, Port, Role, Shape, Tensor, TensorType, Vector, Weights, each, mask_port,
-    pick,
+    Act, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Linear, Model, Norm,
+    PathSeg, Port, Role, Shape, Tensor, TensorType, Vector, Weights, each,
 };
 
 /// Merged visual tokens per vision launch.
@@ -655,7 +652,7 @@ pub fn text_taps_program<D: Dense>(c: &TextConfig, taps: &[u64]) -> Graph {
         ],
     );
     let mut x = m.embed(&tokens, &w.embed);
-    let mut sink = TapSink::new(taps);
+    let mut sink = shared::TapSink::new(taps);
     for (l, layer) in w.layers.iter().enumerate() {
         x = text_layer(&m, c, layer, &x, [&positions, &bounds]);
         sink.record(l as u64, &x);
@@ -698,7 +695,7 @@ pub fn text_stepper<D: Dense>(
     let w: Text<D> = tessera_trace::declare(&m);
     let head_w = (!c.tied).then(|| tessera_trace::declare::<TextHead>(&m).head);
     let vis_width = (1 + c.deepstack_layers as u64) * c.hidden;
-    let mut ports = base_step_ports();
+    let mut ports = shared::base_step_ports();
     if multimodal {
         ports.push(port(
             Role::Mrope,
@@ -717,14 +714,14 @@ pub fn text_stepper<D: Dense>(
         ));
     }
     if masked {
-        ports.push(mask_port());
+        ports.push(tessera_trace::mask_port());
     }
     let mut ins = m.entry_many(EntryKind::Step, &ports).into_iter();
     let mut next = || ins.next().unwrap();
     let (tokens, pos, slots) = (next(), next(), next());
     let vis = multimodal.then(|| (next(), next(), next()));
     let allowed = ins.next();
-    let kv_ty = TensorType::new(kept_rows([KvHeads.into(), HeadDim.into()]), DType::F32);
+    let kv_ty = TensorType::new(shared::rows([KvHeads.into(), HeadDim.into()]), DType::F32);
     let caches: Vec<_> = (0..c.layers)
         .map(|_| (m.kept(kv_ty.clone()), m.kept(kv_ty.clone())))
         .collect();
@@ -773,15 +770,15 @@ pub fn text_stepper<D: Dense>(
                             k0.mrope(mr, c.theta, c.mrope_section, true),
                         ),
                         None => (
-                            q0.rope(&pos, c.theta, Pairs::Halves),
-                            k0.rope(&pos, c.theta, Pairs::Halves),
+                            q0.rope(&pos, c.theta, tessera_trace::Pairs::Halves),
+                            k0.rope(&pos, c.theta, tessera_trace::Pairs::Halves),
                         ),
                     };
                     let v = layer.v.apply(&h).reshape(kv_shape.clone());
                     let by = [&slots, &pos];
                     let (k, v) = (k.append(k_kept, by), v.append(v_kept, by));
                     let o = m
-                        .attend_rows(Mask::Causal, scale, [&q, &k, &v], by, None)
+                        .attend_rows(tessera_trace::Mask::Causal, scale, [&q, &k, &v], by, None)
                         .reshape(flat_shape.clone());
                     [layer.o.apply(&o)]
                 });
@@ -801,7 +798,7 @@ pub fn text_stepper<D: Dense>(
         }
         [x.rms_norm(&w.norm, c.eps).unembed(head)]
     });
-    pick(&m, &logits, allowed.as_ref(), None)
+    tessera_trace::pick(&m, &logits, allowed.as_ref(), None)
 }
 
 tessera_models_core::model_preset!(
