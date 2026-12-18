@@ -203,13 +203,13 @@ const HEAD_KINDS: &[Kind] = &[
     ("FORM_INT4_BF16", &tessera_mem::screen::Int4Bf16, 41),
     ("FORM_INT4_SCREEN", &tessera_mem::screen::Screen, 42),
     ("FORM_EC_MXFP8", &tessera_mem::ec_mxfp8::EcMxfp8, 48),
-    ("FORM_MXFP8_TILE", &tessera_mem::mxfp8_tile::Mxfp8Tile, 60),
-    ("FORM_NVFP4_MMA", &tessera_mem::nvfp4::Nvfp4Mma, 61),
-    ("FORM_MXFP8_RS", &tessera_mem::mxfp8_tile::rows::Mxfp8Rs, 62),
+    ("FORM_MXFP8_TILE", &tessera_mem::mxfp8_tile::Mxfp8Tile, 69),
+    ("FORM_NVFP4_MMA", &tessera_mem::nvfp4::Nvfp4Mma, 70),
+    ("FORM_MXFP8_RS", &tessera_mem::mxfp8_tile::rows::Mxfp8Rs, 71),
     (
         "FORM_MXFP8_TILE_RS",
         &tessera_mem::mxfp8_tile::rows::Mxfp8TileRs,
-        63,
+        72,
     ),
 ];
 const ROCMFPX_KINDS: &[Kind] = &[
