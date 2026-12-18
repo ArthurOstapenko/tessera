@@ -183,7 +183,7 @@ impl Queue {
         if (work.dit > 0.0 || work.prompts > 0)
             && let Some(busy) = late(self.wait, ahead)
         {
-            return Err(busy.after(ahead).into());
+            return Err(busy.after(self.retry(ahead)).into());
         }
         let bytes = Memory::peak(state.memory.values().copied().chain([memory]));
         if bytes > available {
@@ -211,10 +211,15 @@ impl Queue {
         self.state().ahead(Work::default())
     }
 
-    /// A 429 past the wait, retried after work before `own`.
+    /// The time until work `ahead` is within the wait.
+    fn retry(&self, ahead: Duration) -> Duration {
+        ahead.saturating_sub(self.wait).max(Duration::from_secs(1))
+    }
+
+    /// A 429 past the wait, retried once `own` would fit.
     fn late(&self, waited: Duration, own: Work) -> Result<(), Error> {
         match late(self.wait, waited) {
-            Some(busy) => Err(busy.after(self.state().ahead(own)).into()),
+            Some(busy) => Err(busy.after(self.retry(self.state().ahead(own))).into()),
             None => Ok(()),
         }
     }
