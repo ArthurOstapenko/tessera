@@ -245,6 +245,15 @@ fn real_dir(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|m| m.is_dir())
 }
 
+/// Characters allowed in an adapter name.
+pub const NAME_RULE: &str = "ASCII letters, digits, '-', '_' and '.', not first";
+
+/// Weight files of an adapter folder.
+const STANDARD: [&str; 2] = [
+    "adapter_model.safetensors",
+    "pytorch_lora_weights.safetensors",
+];
+
 /// Whether `top` can start an adapter name.
 fn top_name(top: &str) -> bool {
     let plain = |c: u8| c.is_ascii_alphanumeric() || b"-_.".contains(&c);
@@ -292,9 +301,8 @@ impl Catalog {
             _ => false,
         };
         if !top_name(top) || !nested {
-            return Err("expected an adapter name, alone or with /ema, \
-                /checkpoint-N or /checkpoint-N/ema"
-                .into());
+            let shape = "alone or with /ema, /checkpoint-N or /checkpoint-N/ema";
+            return Err(format!("expected an adapter name of {NAME_RULE}, {shape}").into());
         }
         let mut dir = self.root.join(top);
         let mut paths = Vec::new();
@@ -307,8 +315,7 @@ impl Catalog {
             real = real && real_dir(&dir);
         }
         if real {
-            paths.push(dir.join("adapter_model.safetensors"));
-            paths.push(dir.join("pytorch_lora_weights.safetensors"));
+            paths.extend(STANDARD.map(|file| dir.join(file)));
         }
         paths.retain(|p| p.symlink_metadata().is_ok_and(|m| m.is_file()));
         if paths.len() != 1 {
@@ -333,6 +340,26 @@ impl Catalog {
                 out.push(format!("{top}/{folder}/ema"));
             }
         }
+        Ok(out)
+    }
+
+    /// Adapter files and folders whose names break the name rule.
+    pub fn misnamed(&self) -> Result<Vec<String>, Failure> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
+            let item = entry?;
+            let file = item.file_name().to_string_lossy().into_owned();
+            let path = item.path();
+            let folder = || STANDARD.iter().any(|f| path.join(f).is_file());
+            let (adapter, name) = match file.strip_suffix(".safetensors") {
+                Some(stem) => (path.is_file(), stem),
+                None => (folder(), file.as_str()),
+            };
+            if adapter && !file.starts_with('.') && !top_name(name) {
+                out.push(file);
+            }
+        }
+        out.sort();
         Ok(out)
     }
 

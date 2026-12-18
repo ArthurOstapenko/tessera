@@ -441,6 +441,16 @@ impl Ideogram46 {
 
     /// Checks at load that a second DiT can fit.
     pub(super) fn check_adapters(&self, progress: &Progress) -> Result<(), Error> {
+        if let Some(catalog) = &self.rules.catalog {
+            let skipped = catalog.misnamed()?;
+            if !skipped.is_empty() {
+                let rule = tessera_overlay::adapters::NAME_RULE;
+                let names = skipped.join(", ");
+                progress.note(&format!(
+                    "--image-lora-dir skips names not of {rule}: {names}"
+                ));
+            }
+        }
         let dry = tessera_engine::check::active() || sizer::counting();
         if self.rules.catalog.is_none() || self.offload || dry {
             return Ok(());

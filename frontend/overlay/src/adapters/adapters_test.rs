@@ -23,10 +23,12 @@ fn catalog_versions() {
     let dir = Scratch::new("lora-library");
     let file = dir.join("line.safetensors");
     lora(&file, 1.);
+    lora(&dir.join("My Line.safetensors"), 1.);
     let catalog = Catalog::open(&dir).unwrap();
     let choose = |v: &[Choice]| catalog.select(v, Policy::Dynamic);
     let line = pick("line", 0.75);
     assert_eq!(catalog.names().unwrap(), ["line"]);
+    assert_eq!(catalog.misnamed().unwrap(), ["My Line.safetensors"]);
     assert!(choose(&[pick("../line", 1.)]).is_err());
     assert!(choose(&[line.clone(), line.clone()]).is_err());
     for scale in [f32::INFINITY, f32::NAN] {
