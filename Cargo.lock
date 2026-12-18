@@ -3559,7 +3559,6 @@ dependencies = [
  "tessera-lower",
  "tessera-metal-trellis",
  "tessera-rule-cases",
- "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
@@ -3596,7 +3595,6 @@ dependencies = [
  "tessera-mem",
  "tessera-metal-linear",
  "tessera-rule-cases",
- "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
 ]
@@ -4084,7 +4082,6 @@ dependencies = [
  "tessera-mem",
  "tessera-profile",
  "tessera-run",
- "tessera-sim",
  "tessera-steps",
  "tessera-testkit",
  "tessera-trace",
