@@ -198,6 +198,13 @@ impl<V: Held, P: Held> Lru<V, P> {
         freed
     }
 
+    /// Moves the entries `keys` need to the newest end.
+    pub(super) fn touch(&mut self, keys: &[Key]) {
+        self.items.sort_by_key(|(k, _)| keys.contains(k));
+        let needed = |half: &Half| keys.iter().any(|k| k.0 == *half);
+        self.packs.sort_by_key(|(half, _)| needed(half));
+    }
+
     pub(super) fn clear(&mut self) {
         self.items.clear();
         self.packs.clear();

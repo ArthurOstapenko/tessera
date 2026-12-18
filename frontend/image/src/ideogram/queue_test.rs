@@ -64,7 +64,10 @@ fn caches_yield() {
         let refused = queue.admit_with(job, || 10).err().unwrap();
         assert_eq!(refused.downcast_ref::<Refused>().unwrap().status, code);
     }
+    // A job's own decoder sheds last.
+    lru.touch(&[(Half::Decoder, 1, 1)]);
     assert_eq!(lru.shed(queue.need() - free(&lru), true), 12);
+    assert!(lru.cached((Half::Decoder, 1, 1)) && !lru.cached((Half::Decoder, 1, 2)));
     open(&mut lru, 5);
     assert_eq!((free(&lru), lru.bytes()), (22, 36));
 }

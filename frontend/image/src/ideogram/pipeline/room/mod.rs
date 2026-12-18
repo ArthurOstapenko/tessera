@@ -474,6 +474,8 @@ impl Ideogram46 {
             |p, _| p.drop_stages(),
         ];
         let limits = (device.usable, self.queue.ahead());
+        // Relief sheds this job's VAE models last.
+        self.vae.touch(&rows.vae);
         settle(self, |p| p.shortfall(&rows, &device), steps, limits)?;
         // Grow the stages now: VAE models open later.
         for (s, m) in self.measure(&rows)?.into_iter().enumerate() {
