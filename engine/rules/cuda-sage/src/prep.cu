@@ -3,7 +3,7 @@
 #include <tessera/1/core>
 #include <tessera/1/mma>
 #include "sage.cuh"
-#include "qk_rope.cuh"
+#include "attn_xpre.cuh"
 
 using namespace tessera;
 #if defined(TESSERA_CUDA)

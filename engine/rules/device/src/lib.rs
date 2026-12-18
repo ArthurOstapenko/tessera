@@ -32,10 +32,8 @@ pub const CUDA_LACKS: &[tessera_lower::Backend] = Backend::Cuda.others();
 /// Non-ROCm backends skipped by ROCm-only rules.
 pub const ROCM_LACKS: &[tessera_lower::Backend] = Backend::Rocm.others();
 
-/// Shared attention loads and width 256 MXFP8 output.
+/// Shared attention loads and outputs, QK norm and MRoPE inputs.
 pub const ATTN_XPRE: (&str, &str) = ("attn_xpre.cuh", include_str!("attn_xpre.cuh"));
-/// Shared QK RMSNorm and MRoPE inputs and angles.
-pub const QK_ROPE: (&str, &str) = ("qk_rope.cuh", include_str!("qk_rope.cuh"));
 #[doc(hidden)]
 pub use tessera_lower as __lower;
 
@@ -457,7 +455,7 @@ fn trellis(imports: &[Import], backend: Backend) -> bool {
 }
 
 /// Every header, in the order a flattened kernel holds them.
-pub(crate) static HEADERS: [Header; 18] = [
+pub(crate) static HEADERS: [Header; 19] = [
     header!("types.h", None, |_, _| true),
     Header {
         name: "tessera/1/abi.h",
@@ -521,6 +519,7 @@ pub(crate) static HEADERS: [Header; 18] = [
     header!("trellis.h", Some("TESSERA_CAP_TRELLIS"), trellis),
     header!("trellis_elem.h", None, trellis),
     header!("trellis/q7x.h", None, trellis),
+    header!("trellis/fitq.h", None, trellis),
     header!("whole.h", Some("TESSERA_CAP_WHOLE"), |i, b| {
         has(i, Import::Whole) && b != Backend::Metal
     }),

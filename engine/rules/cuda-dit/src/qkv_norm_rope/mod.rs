@@ -13,7 +13,7 @@ const THREADS: usize = 256;
 const SMEM_BYTES: usize = 1024;
 
 tessera_device::device_module!(
-    qnr_source = Cuda("qkv_norm_rope.kernel", SRC, &[tessera_device::QK_ROPE])
+    qnr_source = Cuda("qkv_norm_rope.kernel", SRC, &[tessera_device::ATTN_XPRE])
 );
 
 const F_X_BF16: u32 = 1 << 0;

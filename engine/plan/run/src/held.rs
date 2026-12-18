@@ -6,13 +6,11 @@ use std::collections::HashMap;
 use tessera_lower::{Loaded, Plan, Slot};
 use tessera_mem::{Buffer, View, ViewMut};
 
-mod scratch;
-#[cfg(test)]
-mod scratch_test;
 mod stage;
-pub use scratch::SCRATCH_ROUNDING;
-pub(crate) use scratch::{scratch_needs, scratch_size};
-pub use stage::check_repack_alloc;
+#[cfg(test)]
+mod stage_test;
+pub use stage::{SCRATCH_ROUNDING, check_repack_alloc};
+pub(crate) use stage::{scratch_needs, scratch_size};
 
 /// Bytes a buffer holds at least, as zero-byte allocations fail.
 const LEAST: usize = 4;

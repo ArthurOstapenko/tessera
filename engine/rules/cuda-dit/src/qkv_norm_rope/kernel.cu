@@ -1,7 +1,7 @@
 // Fused CUDA QKV slice, head RMSNorm, and MRoPE rotation.
 
 #include <tessera/1/core>
-#include "qk_rope.cuh"
+#include "attn_xpre.cuh"
 
 #if defined(TESSERA_CUDA)
 using namespace tessera;

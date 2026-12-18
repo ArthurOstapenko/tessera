@@ -4264,8 +4264,10 @@ dependencies = [
  "tessera-models",
  "tessera-run",
  "tessera-run-device",
+ "tessera-speculate",
  "tessera-speculate-cases",
  "tessera-speculate-core",
+ "tessera-speculate-tree",
  "tessera-testkit",
  "tessera-trace",
 ]
