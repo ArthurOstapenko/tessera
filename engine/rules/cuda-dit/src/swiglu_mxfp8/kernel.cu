@@ -186,6 +186,7 @@ void cuda_swiglu_mxfp8_prep(
     }
 #else
     (void)gate; (void)up; (void)out; (void)m; (void)k;
+    __trap();
 #endif
 }
 

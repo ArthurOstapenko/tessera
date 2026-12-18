@@ -53,7 +53,8 @@ fn bounds_need_a_name() {
 #[test]
 fn silent_fallbacks() {
     let text = "\
-extern \"C\" __global__ __launch_bounds__(64) void quiet(u32 m) {
+extern \"C\" __global__ __launch_bounds__(64)
+void quiet(u32 m) {
 #if LIVE
     run(m);
 #else

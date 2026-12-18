@@ -223,11 +223,17 @@ pub(crate) fn silent_entries(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     // Entry, brace depth, open arm: void and other lines.
     let (mut entry, mut depth, mut arm) = (None, 0usize, None);
+    // The entry's name is on the next line.
+    let mut named_next = false;
     for line in text.lines() {
         let code = line.split("//").next().unwrap_or(line).trim();
         if let Some(sig) = code.strip_prefix("extern \"C\" __global__") {
             let name = sig.split(" void ").nth(1).and_then(|r| r.split('(').next());
             (entry, depth, arm) = (name.map(str::to_string), 0, None);
+            named_next = entry.is_none();
+        } else if named_next {
+            let name = code.strip_prefix("void ").and_then(|r| r.split('(').next());
+            (entry, named_next) = (name.map(str::to_string), false);
         }
         let Some(name) = &entry else { continue };
         if let Some(directive) = code.strip_prefix('#').map(str::trim_start) {

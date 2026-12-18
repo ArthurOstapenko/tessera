@@ -405,6 +405,7 @@ void cuda_mxfp8_dual_swiglu_prep(
     }
 #else
     (void)xpre; (void)w1; (void)w3; (void)out; (void)m; (void)n_ffn; (void)k;
+    __trap();
 #endif
 }
 

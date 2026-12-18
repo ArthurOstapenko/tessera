@@ -558,7 +558,7 @@ TESSERA_FN void cws_dual_run(const float* __restrict__ xpre, const u8* __restric
 #if CMX_BLACKWELL && !CMX_K32
 #define CWS_BODY(LIVE, STUB) LIVE
 #else
-#define CWS_BODY(LIVE, STUB) STUB
+#define CWS_BODY(LIVE, STUB) STUB; __trap()
 #endif
 #define CWS_MIN_BLK 1
 #define CWS_KERNEL(NAME, PARAMS, LIVE, STUB) \
