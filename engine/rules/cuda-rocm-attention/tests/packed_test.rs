@@ -175,7 +175,9 @@ fn packed_gpu_parity() {
         ([16, 16, 64], &[256, 73], false),
         ([16, 16, 72], &[196, 68], false),
         ([4, 2, 16], &[13, 21], true),
+        ([18, 6, 256], &[31, 257], false),
     ];
+    let cases = cases.iter().filter(|c| c.0[2] < 256 || be == Backend::Cuda);
     for &([h, hk, d], lens, causal) in cases {
         let m: usize = lens.iter().sum();
         let g = packed_graph(h as u64, hk as u64, d as u64, causal);
