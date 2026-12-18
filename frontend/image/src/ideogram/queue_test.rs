@@ -64,6 +64,10 @@ fn caches_yield() {
         let refused = queue.admit_with(job, || 10).err().unwrap();
         assert_eq!(refused.downcast_ref::<Refused>().unwrap().status, code);
     }
+    // An idle server cannot wait for room: 507.
+    let idle = Queue::new(Duration::ZERO, 10);
+    let refused = idle.admit_with(job, || 60).err().unwrap();
+    assert_eq!(refused.downcast_ref::<Refused>().unwrap().status, 507);
     // A job's own decoder sheds last.
     lru.touch(&[(Half::Decoder, 1, 1)]);
     assert_eq!(lru.shed(queue.need() - free(&lru), true), 12);

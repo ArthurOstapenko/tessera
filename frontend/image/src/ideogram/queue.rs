@@ -203,6 +203,11 @@ impl Queue {
             return Err(busy.after(self.retry(ahead)).into());
         }
         let bytes = Memory::peak(state.memory.values().copied().chain([memory]));
+        if bytes > available && state.memory.is_empty() {
+            let (need, free) = (gib(bytes), gib(available));
+            let msg = format!("the request needs {need} of memory, and {free} is free now");
+            return Err(Refused::new(507, "insufficient_memory", msg).into());
+        }
         if bytes > available {
             let msg = "insufficient memory for queued images";
             let busy = Refused::new(429, "rate_limit_exceeded", msg).after(ahead);
