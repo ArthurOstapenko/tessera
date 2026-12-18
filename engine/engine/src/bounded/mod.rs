@@ -1,12 +1,12 @@
-//! Thin `Engine` adapter over `tessera_engine_hooks::BoundedState`.
+//! Thin `Engine` adapter over `tessera_engine_forward::BoundedState`.
 
 use crate::ranks::BOUNDED_OPS;
 use crate::{Engine, Error, Head, Place, Row, ends};
 use tessera_engine_comm::{Reader, Writer};
-use tessera_engine_hooks::{
+use tessera_engine_forward::{
     BoundedKvConfig, BoundedKvPlan, BoundedStats, apply_bounded_kv, chunk_picks, global_kept_bytes,
 };
-pub(crate) use tessera_engine_hooks::{BoundedState, add_frame_dim};
+pub(crate) use tessera_engine_forward::{BoundedState, add_frame_dim};
 use tessera_graph::{ErrorKind, Graph, Op, Placement, Role, TypeError, VerifyError};
 use tessera_interp::Tensor;
 use tessera_lower::{Recipe, Settings, Wants};
@@ -132,6 +132,28 @@ impl Engine {
 
     pub(crate) fn bounded_c_max(&self) -> Option<usize> {
         self.bounded.as_ref().map(|b| b.plan.config.c_max())
+    }
+
+    /// Maps `rows` to their next physical bounded frame positions.
+    pub(crate) fn bounded_frame_rows<'r>(&self, rows: &'r [Row]) -> std::borrow::Cow<'r, [Row]> {
+        let Some(b) = &self.bounded else {
+            return std::borrow::Cow::Borrowed(rows);
+        };
+        let cfg = b.plan.config;
+        let mut next = vec![None; b.slots.len()];
+        std::borrow::Cow::Owned(
+            rows.iter()
+                .map(|r| {
+                    let at = next[r.slot as usize].get_or_insert_with(|| {
+                        let t = b.slots[r.slot as usize].t_frame;
+                        if t >= cfg.c_max() { cfg.c_keep() } else { t }
+                    });
+                    let position = (*at).min(cfg.c_max() - 1) as u32;
+                    *at += 1;
+                    Row { position, ..*r }
+                })
+                .collect(),
+        )
     }
 
     /// Resets bounded-KV state of `slot` on every rank.
@@ -280,6 +302,24 @@ impl Engine {
             return Ok(());
         }
         self.fill_chunk(rows)
+    }
+
+    /// Appends only global kept state via `Wants::EARLY`.
+    pub fn fill_early(&mut self, rows: &[Row]) -> Result<(), Error> {
+        if self.bounded.is_some() || self.yoco_tail == 0 {
+            return self.fill(rows);
+        }
+        self.run(rows, &[], Head::Full(None), Wants::EARLY)?;
+        self.report();
+        Ok(())
+    }
+
+    pub(crate) fn fill_early_local_impl(&mut self, rows: &[Row]) -> Result<(), Error> {
+        self.require_synced()?;
+        self.check_rows(rows)?;
+        self.run_local(rows, &[], Head::Full(None), Wants::EARLY, false)?;
+        self.report();
+        Ok(())
     }
 
     /// One launch: full logits after each slot's last row.

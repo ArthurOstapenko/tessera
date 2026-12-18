@@ -286,6 +286,23 @@ impl Model {
         push(&self.g, op, &[q, k, v, bounds])
     }
 
+    fn delta_op(
+        &self,
+        scale: f32,
+        householder: u32,
+        state: Option<&Kept>,
+        tree: bool,
+        args: &[&Tensor],
+    ) -> Tensor {
+        let op = Op::Delta(Delta {
+            scale,
+            state: state.map(|s| s.0),
+            tree,
+            householder,
+        });
+        push(&self.g, op, args)
+    }
+
     /// The gated delta rule, with log decays and write rates.
     pub fn delta(
         &self,
@@ -293,12 +310,18 @@ impl Model {
         [q, k, v]: [&Tensor; 3],
         [decay, rate]: [&Tensor; 2],
     ) -> Tensor {
-        let op = Op::Delta(Delta {
-            scale,
-            state: None,
-            tree: false,
-        });
-        push(&self.g, op, &[q, k, v, decay, rate])
+        self.delta_householder(scale, 1, [q, k, v], [decay, rate])
+    }
+
+    /// Multi-Householder gated delta rule over full sequences.
+    pub fn delta_householder(
+        &self,
+        scale: f32,
+        householder: u32,
+        [q, k, v]: [&Tensor; 3],
+        [decay, rate]: [&Tensor; 2],
+    ) -> Tensor {
+        self.delta_op(scale, householder, None, false, &[q, k, v, decay, rate])
     }
 
     /// Ragged gated delta rule updating kept state per slot.
@@ -306,16 +329,30 @@ impl Model {
         &self,
         scale: f32,
         state: &Kept,
+        qkv: [&Tensor; 3],
+        gates: [&Tensor; 2],
+        ids: [&Tensor; 2],
+    ) -> Tensor {
+        self.delta_householder_rows(scale, 1, state, qkv, gates, ids)
+    }
+
+    /// Ragged multi-Householder gated delta rule updating kept state.
+    pub fn delta_householder_rows(
+        &self,
+        scale: f32,
+        householder: u32,
+        state: &Kept,
         [q, k, v]: [&Tensor; 3],
         [decay, rate]: [&Tensor; 2],
         [slots, positions]: [&Tensor; 2],
     ) -> Tensor {
-        let op = Op::Delta(Delta {
+        self.delta_op(
             scale,
-            state: Some(state.0),
-            tree: false,
-        });
-        push(&self.g, op, &[q, k, v, decay, rate, slots, positions])
+            householder,
+            Some(state),
+            false,
+            &[q, k, v, decay, rate, slots, positions],
+        )
     }
 
     /// Tree-topology gated delta rule reading parent row states.
@@ -327,14 +364,11 @@ impl Model {
         [decay, rate]: [&Tensor; 2],
         [slots, positions, parents]: [&Tensor; 3],
     ) -> Tensor {
-        let op = Op::Delta(Delta {
+        self.delta_op(
             scale,
-            state: Some(state.0),
-            tree: true,
-        });
-        push(
-            &self.g,
-            op,
+            1,
+            Some(state),
+            true,
             &[q, k, v, decay, rate, slots, positions, parents],
         )
     }
@@ -517,6 +551,78 @@ impl Model {
                 slots, positions,
             ],
         )
+    }
+
+    /// Softmax-gated pooling of consecutive rows over whole sequences.
+    pub fn pool_kv(&self, mut cfg: tessera_graph::PoolKv, args: [&Tensor; 3]) -> Tensor {
+        cfg.state = None;
+        push(&self.g, Op::PoolKv(cfg), &args)
+    }
+
+    /// Ragged softmax-gated pooling updating per-slot partial-group state.
+    pub fn pool_kv_rows(
+        &self,
+        mut cfg: tessera_graph::PoolKv,
+        [kv, gate, norm]: [&Tensor; 3],
+        [slots, positions]: [&Tensor; 2],
+        state: &Kept,
+    ) -> Tensor {
+        cfg.state = Some(state.0);
+        push(
+            &self.g,
+            Op::PoolKv(cfg),
+            &[kv, gate, norm, slots, positions],
+        )
+    }
+
+    /// Conditionally appends completed compressed rows to a paged kept cache.
+    pub fn cache_comp(
+        &self,
+        kept: &Kept,
+        ratio: u32,
+        rows: &Tensor,
+        [slots, positions]: [&Tensor; 2],
+    ) -> Tensor {
+        let cfg = tessera_graph::CacheComp {
+            kept: kept.0,
+            ratio,
+        };
+        push(&self.g, Op::CacheComp(cfg), &[rows, slots, positions])
+    }
+
+    /// Sparse ReLU MQA indexer with optional candidate block filter.
+    pub fn sparse_index(
+        &self,
+        mut cfg: tessera_graph::SparseIndex,
+        [q, w, k]: [&Tensor; 3],
+        cand: Option<&Tensor>,
+        step: Option<[&Tensor; 2]>,
+    ) -> Tensor {
+        cfg.has_cand = cand.is_some();
+        cfg.ragged = step.is_some();
+        let mut args = vec![q, w, k];
+        if let Some(c) = cand {
+            args.push(c);
+        }
+        if let Some([slots, positions]) = step {
+            args.extend([slots, positions]);
+        }
+        push(&self.g, Op::SparseIndex(cfg), &args)
+    }
+
+    /// Shared-softmax MQA attention over SWA keys, picked keys, sinks.
+    pub fn dual_attend(
+        &self,
+        mut cfg: tessera_graph::DualAttend,
+        [q, swa, comp, ids, sinks]: [&Tensor; 5],
+        step: Option<[&Tensor; 2]>,
+    ) -> Tensor {
+        cfg.ragged = step.is_some();
+        let mut args = vec![q, swa, comp, ids, sinks];
+        if let Some([slots, positions]) = step {
+            args.extend([slots, positions]);
+        }
+        push(&self.g, Op::DualAttend(cfg), &args)
     }
 
     /// Marks `body`'s nodes as composite `name`, with named ports.

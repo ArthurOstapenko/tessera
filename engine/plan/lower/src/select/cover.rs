@@ -18,6 +18,7 @@ use tessera_sim::ZoneKind;
 /// The cheapest cover found at one node, in one zone.
 pub(crate) struct Choice {
     pub(crate) rule: &'static str,
+    pub(crate) builtin: bool,
     pub(crate) drafts: Vec<Draft>,
     /// Seconds for the drafts and for all they read.
     pub(crate) cost: f64,
@@ -32,6 +33,7 @@ impl Choice {
         let (offered, ways) = (Vec::new(), Vec::new());
         Choice {
             rule,
+            builtin: true,
             drafts,
             cost,
             offered,
@@ -356,7 +358,12 @@ impl<'a> Cover<'a> {
                     (ReduceScatter::NAME, Draft::new(rs, [src], len))
                 }
                 Stage::GatherRows => {
-                    let (wire, start) = (self.tree.wire(t)?, row_start(n.shape[0]));
+                    let wire = if n.form.name() == "u32" {
+                        tessera_graph::DType::F32
+                    } else {
+                        self.tree.wire(t)?
+                    };
+                    let start = row_start(n.shape[0]);
                     let gr = GatherRows {
                         len,
                         start,
@@ -504,7 +511,9 @@ impl<'a> Cover<'a> {
                     };
                     if slot.as_ref().is_none_or(beaten) {
                         *tag = Some(seen);
-                        *slot = Some(Choice::new(rule.name, drafts, cost));
+                        let mut c = Choice::new(rule.name, drafts, cost);
+                        c.builtin = self.device.is_builtin_rule(rule);
+                        *slot = Some(c);
                     }
                 }
             }
@@ -753,6 +762,7 @@ impl<'a> Cover<'a> {
                                     tessera_graph::Op::GroupIndex(_)
                                         | tessera_graph::Op::Qsa(_)
                                         | tessera_graph::Op::Compact(_)
+                                        | tessera_graph::Op::CacheComp(_)
                                 )
                             ) =>
                         {

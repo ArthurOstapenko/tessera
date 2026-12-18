@@ -66,7 +66,7 @@ impl Engine {
         self.device = old.clone().with_kept_alloc(Some(new_pages * page));
         self.plans.clear();
         self.kept_plan = None;
-        let (sizes, _) = self.sized(&crate::retune::FIRST, &[0]);
+        let (sizes, _) = self.sized(&crate::FIRST, &[0]);
         let want = Wants::role(&self.graph, self.full, Role::Tokens);
         let dyn_d = &[Context, Segments];
         let res = self
@@ -227,10 +227,11 @@ impl Engine {
             return Ok(());
         }
         self.ensure_kept_plan()?;
+        let framed = self.bounded_frame_rows(rows);
         let Some(mut lanes) = self.lanes.take() else {
             return Ok(());
         };
-        let res = self.grow_kept_with(kept, rows, &mut lanes, queue);
+        let res = self.grow_kept_with(kept, &framed, &mut lanes, queue);
         self.lanes = Some(lanes);
         res
     }

@@ -431,7 +431,7 @@ void cuda_mxfp8_prep(const mma::x_t* __restrict__ x, float* __restrict__ out, u3
     u32 kp = cmx_kp(k), s = (pair << 1u) | (sub8 >> 2u), c16 = sub8 & 3u, ns = kp >> 6u;
     u32* dst_tile = reinterpret_cast<u32*>(out) + (u64(by) * ns + s) * 2048ull;
     *reinterpret_cast<uint4*>(&dst_tile[(r_in_128 << 4u) + lu_swiz16(r_in_128, c16)]) = q;
-    u32 sc4 = cmx_pack_sc4(e);
+    u32 sc4 = mma::pack_sc4<2u>(e);
     if (sub8 == 0u) sm_xs[row_in_32] = sc4;
     prim::block_sync();
     if (tid < 8u) {

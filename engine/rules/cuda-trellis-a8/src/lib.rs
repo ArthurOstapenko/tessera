@@ -9,6 +9,9 @@ use tessera_lower::module::Target;
 use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Read, Shape, Step, T, Tree};
 pub use tessera_mem::trellis::int8::{quantize, weight_code};
 
+mod fused;
+pub use fused::{FusedSpec, fused_prep_draft, norm_accepts, norm_input_slots};
+
 /// Device code that `prefill.cu` includes for `DTR_A8` entries.
 pub const A8_CUH: &str = include_str!("a8.cuh");
 
@@ -36,6 +39,9 @@ macro_rules! a8_knobs {
             kernel $kernel as $name;
             a8 = 0, knob 0..=1;
             a8_scale = 0, knob 0..=1;
+            a8_fuse = 1, knob 0..=1;
+            a8_fuse = 0, rows 513..=u64::MAX, chip "sm_121";
+            a8_norm_min_rows = 128, knob 1..=65536;
         }
     )*};
 }
@@ -56,12 +62,12 @@ macro_rules! pre_names {
 
 /// The int8 prefill entry for `nt` tile rows.
 pub fn pre_entry(nt: usize, k2: u32, split: bool) -> &'static str {
-    const NAMES: [[[&str; 2]; 5]; 3] = pre_names!(4, 8, 16);
+    const NAMES: [[[&str; 2]; 5]; 4] = pre_names!(4, 8, 12, 16);
     let ki = [3, 4, 5, 6, 8]
         .iter()
         .position(|&v| v == k2)
         .expect("A8 width");
-    NAMES[nt.ilog2() as usize - 2][ki][usize::from(split)]
+    NAMES[nt / 4 - 1][ki][usize::from(split)]
 }
 
 /// A8 mode of a dense prefill site, 0 under MXFP8.
@@ -88,10 +94,23 @@ pub fn dense_mode(tree: &Tree, mm: T, d: &Dense, mx8: bool) -> u32 {
 }
 
 /// Largest `k / 128` handled in one register-buffered token-scale pass.
-const MAX_SINGLE_NBLK: usize = 16;
+pub const MAX_SINGLE_NBLK: usize = 16;
+
+/// Fused A8 prep toggle and minimum rows for norm absorption.
+pub fn fuse_cfg(tree: &Tree, m: usize) -> (bool, usize) {
+    let rows = tree.size(DimName::Rows).unwrap_or(m as u64);
+    let t = TurnedA8::at(
+        &tree.knobs,
+        Target {
+            rows,
+            chip: &tree.chip,
+        },
+    );
+    (t.a8_fuse() != 0, t.a8_norm_min_rows())
+}
 
 /// Output byte threshold above which `a8_prep` streams stores past L2.
-const STREAM_BYTES: usize = 20 << 20;
+pub(crate) const STREAM_BYTES: usize = 20 << 20;
 
 /// Int8 prep draft, or `plain` when A8 is off.
 pub fn prep_or(
@@ -170,7 +189,7 @@ pub fn mma_smem(nt: usize, k2: u32, token: bool) -> usize {
     } else {
         words(1)
     };
-    let step = if nt >= 8 && k_bytes >= 64 * 132 * 4 {
+    let step = if nt.is_multiple_of(8) && k_bytes >= 64 * 132 * 4 {
         8
     } else {
         nt.min(4)

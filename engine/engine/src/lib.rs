@@ -1,6 +1,7 @@
 //! Graphs on runners: decode loops and single launches.
 
 // Linking the crates registers their rules and codecs.
+use tessera_codec_ds41 as _;
 use tessera_codec_glm53 as _;
 use tessera_codec_hy4 as _;
 use tessera_codec_inkling2 as _;
@@ -12,11 +13,12 @@ use tessera_rules as _;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc;
 use std::time::Instant;
-use tessera_engine_hooks::{Head, context_bucket, resolve_engine, stored_device};
+use tessera_engine_forward::probe::FIRST;
+pub(crate) use tessera_engine_forward::probe::launch_of;
+use tessera_engine_forward::retune::Loaded;
+use tessera_engine_hooks::{Head, resolve_engine, stored_device};
 use tessera_engine_hooks::{guide, kept, lanes, sample, visual};
-use tessera_graph::DimName::{
-    Candidates, Context, EditWords, Picks, Rows, Segments, Seqs, VocabWords,
-};
+use tessera_graph::DimName::{Candidates, Context, EditWords, Segments, Seqs, VocabWords};
 use tessera_lower::{Cache, Device, PEEK};
 use tessera_run::{Run, open};
 pub use tessera_run_device::is_alloc_oom;
@@ -27,7 +29,6 @@ mod pick;
 #[cfg(test)]
 mod pick_test;
 mod ple;
-mod probe;
 mod ranks;
 #[cfg(test)]
 mod ranks_test;
@@ -35,9 +36,6 @@ mod retune;
 #[cfg(test)]
 mod retune_test;
 mod schedule;
-mod scorer;
-#[cfg(test)]
-mod scorer_test;
 mod target;
 #[cfg(test)]
 mod target_test;
@@ -47,23 +45,23 @@ mod tree;
 pub use guide::{
     Allowed, Edit, FEW, Fault, Guide, Move, Penalties, Prefix, Program, Scoped, Stacked, Term,
 };
-pub use owned::{
-    DEFAULT_RAM_CAP, draft_knobs, draft_recipe, host_tier_split, layer_knobs, lower_recipe,
-    parse_spec_defaults,
-};
-pub use probe::{Launch, Probe};
+pub use owned::parse_spec_defaults;
 pub use ranks::ParkedProfile;
 pub use sample::Sampling;
 pub use schedule::{Batch, Fair, LiveId, Parked};
-pub use scorer::DenseScorer;
+pub use tessera_engine_forward::probe::{Launch, Probe};
+pub use tessera_engine_forward::recipe::{
+    DEFAULT_RAM_CAP, draft_knobs, draft_recipe, graph_stateful, host_tier_split, keep_bf16_kept,
+    layer_knobs, lower_recipe,
+};
 pub use tessera_engine_forward::{
-    Handoff, Input, Lower, Model, Resident, StepInput, StepRunner, diffusers_offload,
+    BoundedKvConfig, BoundedKvMode, DenseScorer, Handoff, Input, LiveMark, Lower, Model, Resident,
+    StepInput, StepRunner, diffusers_offload, split_batch,
 };
 pub(crate) use tessera_engine_hooks::Hooks;
 pub use tessera_engine_hooks::{
-    BoundedKvConfig, BoundedKvMode, Cancel, Error, Event, LiveMark, PhaseState, Place, Read,
-    Reason, Request, Row, Sink, ThinkLimit, ThinkPhase, TokenLogprob, TokenSeq, VisualPrompt,
-    VisualSpan, row_bucket,
+    Cancel, Error, Event, PhaseState, Place, Read, Reason, Request, Row, Sink, ThinkLimit,
+    ThinkPhase, TokenLogprob, TokenSeq, VisualPrompt, VisualSpan, row_bucket,
 };
 pub use tessera_engine_hooks::{
     PleConfig, PleRowFormat, PleShard, PleStore, PleTable, TrellisScales,
@@ -100,9 +98,10 @@ macro_rules! metric {
         $crate::settings::declare_metric!($($tt)*);
     };
 }
+pub use tessera_graph as graph;
 pub use tessera_graph::{
-    Bf16, DType, DimExpr, DimName, E4M3, EpPart, F16, Graph, GraphOverlay, MoeShard, Op, Outer,
-    Parts, PathSeg, Placement, Role, Shape, apply_overlays, layers, same_text, shard_mode,
+    Bf16, DType, DimExpr, DimName, E4M3, EpPart, F16, Graph, MoeShard, Op, Outer, Parts, PathSeg,
+    Placement, Role, Shape, layers, same_text, shard_mode,
 };
 pub use tessera_interp::{Tensor, bind, fold};
 pub use tessera_kv as kv;
@@ -114,7 +113,7 @@ pub use tessera_lower::{
     kept_row_widths, knobs, labels, rules,
 };
 pub use tessera_mem::mxfp8_tile;
-pub use tessera_mem::{block, ec_mxfp8, form as storage, mxfp8, rocmfpx, trellis};
+pub use tessera_mem::{block, ec_mxfp8, fitq, form as storage, mxfp8, rocmfpx, trellis};
 pub use tessera_registry as registries;
 // The front end's name for `mtp`.
 pub use tessera_models::mtp as mtp_model;
@@ -127,27 +126,6 @@ pub use tessera_run::{
 pub use tessera_trace::{Linear, Norm, Vector};
 pub use tessera_turns as turns;
 pub use tessera_wasm as wasm;
-
-/// Whether `graph` holds recurrent or sliding-ring slot state.
-pub fn graph_stateful(graph: &Graph) -> bool {
-    graph.nodes.iter().any(|n| n.op.recurrent()) || schedule::ring_chunk(graph) > 0
-}
-
-/// Restores BF16 KV when rules downgraded it to FP8/INT4/NVFP4.
-pub fn keep_bf16_kept(recipe: &mut Recipe) {
-    let bf16 = form::BF16_FORM;
-    if matches!(recipe.pins.kept.name(), "fp8" | "int4" | "nvfp4") {
-        recipe.pins = std::mem::take(&mut recipe.pins).kept(bf16);
-    }
-    for spot in &mut recipe.pins.spots {
-        if spot
-            .kept
-            .is_some_and(|f| matches!(f.name(), "fp8" | "int4" | "nvfp4"))
-        {
-            spot.kept = Some(bf16);
-        }
-    }
-}
 
 /// Row width of `entry`'s `role` output, if any.
 fn width(g: &Graph, entry: usize, role: Role) -> Option<usize> {
@@ -216,16 +194,21 @@ pub struct Engine {
     ranks: Option<tessera_run::Ranks>,
     /// Host n-gram embedding table for models with a PLE port.
     ple: Option<PleStore>,
+    ple_guard: Option<tessera_run::sizer::PleGuard>,
     /// Per-slot pre-encoded visual prompt state for multimodal models.
     slot_visual: Vec<Option<VisualPrompt>>,
     disk: Option<tessera_kv::DiskKv>,
     /// Whether slots carry state that a kept prefix cannot restore.
     stateful: bool,
     recurrent: bool,
+    /// Required row alignment for zigzag ordering (`0` disables zigzag).
+    zigzag_ratio: usize,
     /// Max rows per launch when sliding KV rings are active.
     ring_chunk: usize,
     /// Max tokens past a boundary before sliding rings wrap.
     ring_slack: usize,
+    /// Full-depth tail tokens required before `Wants::EARLY` is exact.
+    yoco_tail: usize,
     /// Pending verify awaiting commit, if any.
     verified: Option<target::Verified>,
     /// Cached headless-vs-head preference keyed without Context.
@@ -234,7 +217,7 @@ pub struct Engine {
     pub(crate) kept_plan: Option<Plan>,
     /// Takes each finished profile in place of printing it.
     profiled: Option<Box<dyn FnMut(Ranks) + Send>>,
-    loaded: tessera_engine_forward::Loaded,
+    loaded: Loaded,
     pool_gen: u64,
     pub(crate) bounded: Option<bounded::BoundedState>,
     /// Verified rows awaiting bounded commit after speculative peek.
@@ -269,38 +252,6 @@ pub(crate) fn ends(rows: &[Row]) -> Vec<u32> {
     let last = |(i, r): (usize, &Row)| !rows[i + 1..].iter().any(|o| o.slot == r.slot);
     let at = rows.iter().enumerate().filter(|&p| last(p));
     at.map(|(i, _)| i as u32).collect()
-}
-
-/// Sizes and padded counts for `rows` returning `picks`.
-pub(crate) fn launch_of(
-    rows: &[Row],
-    picks: &[u32],
-    slots: usize,
-    max_context: usize,
-    (align, cap): ((usize, usize), usize),
-) -> (Vec<(tessera_graph::DimName, u64)>, [usize; 2]) {
-    let furthest = rows.iter().map(|r| r.position).max().unwrap_or(0);
-    let mut seen: Vec<u32> = rows.iter().map(|r| r.slot).collect();
-    seen.sort_unstable();
-    seen.dedup();
-    let filled = ranks::row_bucket_capped(rows.len(), align, cap);
-    // Collapse prefill tail picks {2, 3} into 4.
-    let raw_picks = if picks.len() < rows.len() && (2..=3).contains(&picks.len()) {
-        4
-    } else {
-        picks.len()
-    };
-    let wanted = ranks::row_bucket_capped(raw_picks, align, cap).min(filled);
-    let sizes = vec![
-        (Seqs, slots as u64),
-        (Rows, filled as u64),
-        (Context, context_bucket(furthest as usize + 1, max_context)),
-        (Segments, seen.len() as u64),
-        (Picks, wanted as u64),
-        // No edit words, until a launch packs edits.
-        (EditWords, 0),
-    ];
-    (sizes, [filled, wanted])
 }
 
 /// Flattens raw recipe kernel overrides with `<tessera/...>` imports.
@@ -344,7 +295,7 @@ impl Engine {
         recipe: &Recipe,
         settings: &Settings,
         place: Option<&Place>,
-        bounded_plan: Option<tessera_engine_hooks::BoundedKvPlan>,
+        bounded_plan: Option<tessera_engine_forward::BoundedKvPlan>,
         run: impl FnOnce(tessera_lower::Plan) -> Result<Box<dyn Run>, Error>,
     ) -> Result<Self, Error> {
         tessera_run::configure(settings);
@@ -394,11 +345,11 @@ impl Engine {
             Some(rows) => device.with_kept_alloc(Some(rows)),
             None => device,
         };
-        let (mut sizes, _) = launch_of(&retune::FIRST, &[0], slots, context, ((1, 0), usize::MAX));
+        let (mut sizes, _) = launch_of(&FIRST, &[0], slots, context, ((1, 0), usize::MAX));
         bounded::add_frame_dim(&graph, &mut sizes);
         let device = resolve_engine(&device, &graph, full, &sizes)?;
         let plan = plans.lower(&graph, full, &sizes, &device)?;
-        let loaded = tessera_engine_forward::Loaded::from_plan(&plan);
+        let loaded = Loaded::from_plan(&plan);
         let lanes = plan.table.zip(recipe.kept.page());
         let (pool, idx_pool) = (plan.pool_pages, plan.index_pool_pages);
         let split_idx = plan.index_table.is_some() && idx_pool > 0;
@@ -420,9 +371,11 @@ impl Engine {
         let taps = width(&graph, full, Role::Taps);
         let vocab = width(&graph, full, Role::Logits);
         let (unembed, draft_vocab_cap) = target::unembed_meta(&graph);
-        let ring_chunk = schedule::ring_chunk(&graph);
-        let ring_slack = tessera_lower::sliding_ring_slack(&graph);
+        let ring_chunk = schedule::ring_chunk(&graph, &device.knobs);
+        let ring_slack = tessera_lower::sliding_ring_slack_with(&graph, &device.knobs);
+        let yoco_tail = tessera_lower::yoco_tail(&graph, full);
         let recurrent = graph.nodes.iter().any(|n| n.op.recurrent());
+        let zigzag_ratio = ranks::zigzag_pool_ratio(&graph);
         let stateful = recurrent || ring_chunk > 0;
         let own_src = uncoalesced.as_ref().unwrap_or(&graph);
         let (own_rows, split_rows) = device.knobs.rank_thresholds();
@@ -439,12 +392,20 @@ impl Engine {
             )?,
             None => (None, false, None, 0),
         };
+        let max_unshard = tessera_engine_hooks::own_unshard_elems(&device.knobs);
         let split_owned = split
             .as_ref()
             .zip(owned.as_ref())
-            .and_then(|((sg, smin), _)| ranks::build_owned(sg, *smin, used_attn));
+            .and_then(|((sg, smin), _)| ranks::build_owned(sg, *smin, used_attn, max_unshard));
         let owned_sync = place.and_then(|_| {
-            owned::fallback_pair(own_src, &split, own_rows, used_attn, pending, host_need)
+            owned::fallback_pair(
+                own_src,
+                &split,
+                (own_rows, max_unshard),
+                used_attn,
+                pending,
+                host_need,
+            )
         });
         let engine = Self {
             device_masks: words.is_some() && pick::masks_logits(&graph, full),
@@ -484,14 +445,17 @@ impl Engine {
             carry: ranks::ProfileCarry::default(),
             ranks: None,
             ple: None,
+            ple_guard: None,
             slot_visual: vec![None; slots],
             disk: None,
             pending_copies: Vec::new(),
             pending_state_ops: Some(Vec::new()),
             stateful,
             recurrent,
+            zigzag_ratio,
             ring_chunk,
             ring_slack,
+            yoco_tail,
             verified: None,
             head_pref: HashMap::new(),
             kept_plan: None,
@@ -510,6 +474,17 @@ impl Engine {
     /// Whether slots carry state that a kept prefix cannot restore.
     pub fn stateful(&self) -> bool {
         self.stateful
+    }
+
+    /// Full-depth tail tokens required before `Wants::EARLY` is exact.
+    pub fn yoco_tail(&self) -> usize {
+        self.yoco_tail
+    }
+
+    /// Whether causal block-zigzag row reordering is allowed.
+    pub(crate) fn can_zigzag(&self) -> bool {
+        let attn = self.used_attn || ranks::has_owned_causal(&self.owned);
+        (!self.stateful && self.used_attn) || (self.zigzag_ratio > 1 && attn)
     }
 
     /// Runs resident steps through `grid` from now on.
@@ -764,19 +739,25 @@ impl Engine {
             &mut sizes,
         );
         let is = |v: &ranks::Variant| v.as_ref().is_some_and(|(g, _)| std::ptr::eq(graph, g));
-        let chunks = match (
-            !self.used_attn || self.stateful || peek,
-            is(&self.split_owned),
-        ) {
+        let chunks = match (!self.can_zigzag() || peek, is(&self.split_owned)) {
             (true, _) => 0,
             (false, true) => 2,
             (false, false) => usize::from(is(&self.owned)),
         };
         let page = self.lanes.as_ref().map_or(8, |l| l.page);
         // Padded launches keep order, so copies stay adjacent.
-        let order = if chunks > 0 && filled == rows.len() && ranks::order_free(graph, entry, wants)
+        let order = if chunks > 0
+            && filled == rows.len()
+            && ranks::pool_aligned(rows, self.zigzag_ratio)
+            && ranks::order_free(graph, entry, wants)
         {
-            ranks::zigzag_order(filled, chunks, self.device.division().ranks(), page)
+            ranks::zigzag_order(
+                filled,
+                chunks,
+                self.device.division().ranks(),
+                page,
+                self.zigzag_ratio,
+            )
         } else {
             None
         };
@@ -874,12 +855,14 @@ impl Engine {
         if masks.is_some() || edits.is_some() {
             return Err(Error::Mask);
         }
+        let ple_own = ple::owned_slice(&self.device, graph, entry, &ple_feeds, filled);
+        let inv = order.as_ref().map(|(_, i)| i.as_slice());
         if !ple_feeds.is_empty()
             && (rows.len() > 1 || self.plans.len() == 0)
             && let Some(ple) = &mut self.ple
             && !ple.is_busy()
         {
-            ple.warm_rows(rows);
+            ple.warm_rows_inv(rows, ple_own, inv);
         }
         Self::maybe_trim_pressure(&mut self.pressure_steps, &mut self.plans, &mut *self.runner)?;
         let start = Instant::now();
@@ -898,18 +881,9 @@ impl Engine {
         let planned = Instant::now();
         self.upload_tables(tables)?;
         self.runner.bind_all(&bound);
-        let perm = order.as_ref().map(|(p, _)| p.as_slice());
-        let ple_dt = self.fill_ple_feeds(&ple_feeds, rows, filled, perm, &mut feeds)?;
-        let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
-        self.runner.feed(&views)?;
+        let ple_dt = self.feed_with_ple(&ple_feeds, rows, filled, ple_own, inv, &mut feeds)?;
         let fed = Instant::now();
-        if let Some(ple) = &mut self.ple {
-            let (ranks, cap) = (
-                ranks::bucket_ranks(&self.device),
-                ranks::graph_row_cap(&self.graph, self.slots, self.context, self.ring_chunk),
-            );
-            ple.start_hint(|n| ranks::row_bucket_capped(n, ranks, cap));
-        }
+        self.start_ple_hint(entry, &ple_feeds, wants, peek);
         let out = match on_taps {
             Some((idx, cb)) => {
                 tessera_run::slice::run_with_taps(&mut *self.runner, Some(outputs[idx]), cb)?;
@@ -942,6 +916,7 @@ impl Engine {
         }
         if runner.check_memory_pressure(plans.len() > 1)? {
             plans.clear();
+            plans.set_unified(runner.platform().integrated);
             trim_heap();
         }
         Ok(())

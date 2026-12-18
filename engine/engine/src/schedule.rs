@@ -11,7 +11,8 @@ use crate::{
 };
 use std::collections::VecDeque;
 use std::time::Instant;
-use tessera_engine_hooks::{CoalesceCfg, CoalesceCuts, CoalesceLeader, Live, pick_waiting};
+use tessera_engine_forward::Live;
+use tessera_engine_hooks::{CoalesceCfg, CoalesceCuts, CoalesceLeader, pick_waiting};
 use tessera_engine_settings::progress::Progress;
 use tessera_graph::Role;
 use tessera_lower::{PEEK, Report, Wants};
@@ -26,7 +27,8 @@ mod warm;
 
 pub use live::LiveId;
 pub use runtime::Hold;
-pub(crate) use runtime::ring_chunk;
+use tessera_engine_forward::probe::{Lowering, sample_at};
+pub(crate) use tessera_engine_forward::recipe::ring_chunk;
 
 use tessera_engine_settings::metrics::{
     LoadGauge, MADE, PREEMPTIONS, PROMPT, PROMPT_CACHED, QUEUE_WAIT, REQUESTS,
@@ -303,7 +305,7 @@ impl Engine {
     }
 
     fn explained(&mut self, launch: Launch) -> Result<Report, Error> {
-        let view = crate::probe::Lowering {
+        let view = Lowering {
             graphs: (&self.graph, &self.owned, &self.split, &self.split_owned),
             full: self.full,
             taps: self.taps.is_some(),
@@ -344,8 +346,7 @@ impl Engine {
             });
             idx
         };
-        let (sample, picks) =
-            crate::probe::sample_at(rows, prefill, self.slots, self.context, context);
+        let (sample, picks) = sample_at(rows, prefill, self.slots, self.context, context);
         let wants = self.wants_full();
         let wants_idx = push(&sample, &picks, wants, false);
         if !prefill {
@@ -355,12 +356,16 @@ impl Engine {
             };
             push(&sample, &picks, logits_wants, false);
             if self.slots > 1 && rows > 1 && rows <= 9 {
-                let (solo, solo_picks) =
-                    crate::probe::sample_at(rows, false, 1, self.context, context);
+                let (solo, solo_picks) = sample_at(rows, false, 1, self.context, context);
                 push(&solo, &solo_picks, wants, false);
                 push(&solo, &solo_picks, logits_wants, false);
             }
-            if self.taps.is_some() && rows > 1 {
+            let period = usize::from(self.recurrent) * self.zigzag_ratio;
+            if period > 1 && rows == period {
+                let (tail, tail_picks) = sample_at(rows, true, 1, self.context, context);
+                push(&tail, &tail_picks, wants, false);
+            }
+            if self.taps.is_some() {
                 let peek = self.stateful;
                 if peek {
                     push(&sample, &picks, wants, true);
@@ -368,10 +373,10 @@ impl Engine {
                 }
                 let per_slot = self.warm_per_slot();
                 let mut segs = 1usize;
-                while segs < self.slots {
-                    if rows > segs && rows <= self.launch_bucket(segs.saturating_mul(per_slot)) {
+                while rows > segs && segs < self.slots {
+                    if rows <= self.launch_bucket(segs.saturating_mul(per_slot)) {
                         let (seg_rows, seg_picks) =
-                            crate::probe::sample_at(rows, false, segs, self.context, context);
+                            sample_at(rows, false, segs, self.context, context);
                         push(&seg_rows, &seg_picks, wants, peek);
                         push(&seg_rows, &seg_picks, logits_wants, peek);
                     }
@@ -382,6 +387,13 @@ impl Engine {
         if prefill && sample.len() > 1 {
             let headless = self.fill_wants();
             let headless_idx = push(&sample, &[], headless, false);
+            if self.taps.is_some() {
+                let taps = Wants::role(&self.graph, self.full, Role::Taps);
+                push(&sample, &[], taps, false);
+            }
+            if self.yoco_tail > 0 {
+                push(&sample, &[], Wants::EARLY, false);
+            }
             checks.push(HeadCheck {
                 wants_idx,
                 headless_idx,
@@ -879,20 +891,14 @@ impl<'a> Batch<'a> {
         // Every pick is dropped, so skip the head.
         if owners.iter().all(|&(_, keep)| !keep) {
             if self.engine.has_ple() && owners.len() == 1 {
-                let seq = &self.active[owners[0].0];
-                let fed_now = rows.len();
-                let rem = self.cut_limit_at(seq, seq.fed + fed_now);
-                if rem > 0 {
-                    let take = self.fold_take(budget, 0, rem).unwrap_or(rem.min(budget));
-                    let next_rows: Vec<Row> = (fed_now..fed_now + take)
-                        .filter_map(|i| seq.row(i))
-                        .collect();
-                    if !next_rows.is_empty() {
-                        self.engine.hint_next_ple(next_rows);
-                    }
-                }
+                self.hint_ple(owners[0].0, rows.len(), budget);
             }
-            self.engine.fill(&rows)?;
+            let early = self.can_yoco_early(&rows, &owners);
+            if early {
+                self.engine.fill_early(&rows)?;
+            } else {
+                self.engine.fill(&rows)?;
+            }
             self.launched(&owners, rows.len());
             for &(at, _) in &owners {
                 let seq = &mut self.active[at];
@@ -900,7 +906,7 @@ impl<'a> Batch<'a> {
                 seq.advance(n, Target::Ids(&[]), None);
             }
             for &(at, _) in &owners {
-                self.save_points(at, true)?;
+                self.save_points(at, !early)?;
             }
             return Ok(true);
         }

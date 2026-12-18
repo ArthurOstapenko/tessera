@@ -2,7 +2,7 @@
 
 use super::{GOLDEN, release};
 use std::path::Path;
-use tessera_checkpoint::exlr8::Release;
+use tessera_exlr8::Release;
 use tessera_interp::Tensor;
 use tessera_lower::{Device, Settings, lower};
 use tessera_parity::{Case, interpreted, loaded, pulled, unit};
@@ -17,9 +17,9 @@ fn check_exlr8(dir: &Path, g: &Graph, cases: &[Case]) {
         Ok(repo) => {
             let (repo, revision) = repo.trim().split_once('@').unwrap_or((repo.trim(), "main"));
             eprintln!("exlr8: streaming {repo} at {revision}");
-            Release::remote(repo, revision)
+            Release::remote(repo, revision).unwrap()
         }
-        Err(_) => Release::open(&dir.join("exlr8")),
+        Err(_) => Release::open(&dir.join("exlr8")).unwrap(),
     };
     let w = pulled("eg2", g, &release);
     for c in cases {

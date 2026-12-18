@@ -289,6 +289,7 @@ pub struct Overrides {
     vision_path: Option<PathBuf>,
     target_vocab: Option<PathBuf>,
     embed_shape: Option<arch::Shape>,
+    draft_head: Option<String>,
 }
 
 impl Overrides {
@@ -341,6 +342,16 @@ impl Overrides {
     /// Explicit target vocabulary shard override path, when set.
     pub fn target_vocab(&self) -> Option<&Path> {
         self.target_vocab.as_deref()
+    }
+
+    /// Sets an explicit draft output head form override.
+    pub fn set_draft_head(&mut self, form: String) {
+        self.draft_head = Some(form);
+    }
+
+    /// Explicit draft output head form override, when set.
+    pub fn draft_head(&self) -> Option<&str> {
+        self.draft_head.as_deref()
     }
 
     pub fn trusts_template(&self) -> bool {
@@ -410,13 +421,14 @@ impl Overrides {
         Ok(config)
     }
 
-    /// The config `build` reads from `dir/config.json`, as `read`.
+    /// The config `build` reads from `dir/config.json` or `params.json`.
     pub fn config<T>(
         &self,
         dir: &Path,
         build: impl FnOnce(&mut Keys) -> T,
     ) -> Result<T, Box<dyn Error + Send + Sync>> {
-        self.read("config.json", Some(&dir.join("config.json")), build)
+        let (key, path) = arch::config_file(dir);
+        self.read(key, Some(&path), build)
     }
 
     /// Optional JSON object with recipe values applied.
@@ -759,10 +771,7 @@ pub fn offer_for(
     overrides: &Overrides,
 ) -> Result<Box<dyn Offer>, Box<dyn Error + Send + Sync>> {
     let vocab = overrides.target_vocab();
-    hooked(
-        dir,
-        tessera_checkpoint::open_with_vocab(dir, manifest, vocab)?,
-    )
+    hooked(dir, tessera_exlr8::open_with_vocab(dir, manifest, vocab)?)
 }
 
 /// Reads a model directory: `slots` sequences of `context` rows.
@@ -861,7 +870,8 @@ pub fn load_module(
     if !module.builds() || dir.is_file() {
         return Ok(None);
     }
-    let json = overrides.merged("config.json", &dir.join("config.json"))?;
+    let (key, path) = arch::config_file(dir);
+    let json = overrides.merged(key, &path)?;
     let Some(graph) = module.graph(&json, sizes[0], Some(sizes[1]))? else {
         return Ok(None);
     };
@@ -943,7 +953,15 @@ pub fn dressed(
     overrides: &Overrides,
 ) -> Result<Bundle, Box<dyn Error + Send + Sync>> {
     let tokenizer = Hf::open_dir(dir)?;
-    let tok_cfg = overrides.merged("tokenizer_config.json", &dir.join("tokenizer_config.json"))?;
+    let tok_path = dir.join("tokenizer_config.json");
+    let tekken = dir.join("tekken.json").is_file();
+    let tok_cfg = if tok_path.is_file() || overrides.files.contains_key("tokenizer_config.json") {
+        overrides.merged("tokenizer_config.json", &tok_path)?
+    } else if tekken {
+        "{}".into()
+    } else {
+        overrides.merged("tokenizer_config.json", &tok_path)?
+    };
     let chat = ChatConfig {
         dir: dir.to_owned(),
         text: tok_cfg,
@@ -954,6 +972,12 @@ pub fn dressed(
         && let Some(id) = tessera_chat::ChatSettings::read(dir, &chat.text)?
             .templated_eos()
             .and_then(|t| tokenizer.id(t))
+    {
+        stop.push(id);
+    }
+    if stop.is_empty()
+        && tekken
+        && let Some(id) = tokenizer.id("</s>")
     {
         stop.push(id);
     }

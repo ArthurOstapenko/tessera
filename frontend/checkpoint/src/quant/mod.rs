@@ -17,13 +17,14 @@ use tessera_engine::{E4M3, Filed};
 const PARALLEL_ELEMS: usize = 65_536;
 
 /// Calibration scale suffixes hidden when quantized weights exist.
-const AUX_SUFFIXES: [&str; 6] = [
+const AUX_SUFFIXES: [&str; 7] = [
     ".input_scale",
     "_input_scale",
     ".k_scale",
     ".v_scale",
     ".q_scale",
     ".kv_scale",
+    ".qscale_weight",
 ];
 
 /// Decodes one FP8 row into f32 using block scales.
@@ -49,6 +50,8 @@ fn encode_fp8_bf16_row(lut: &[f32; 256], codes: &[u8], scales: &[f32], bk: usize
 pub(crate) enum Scheme {
     /// FP8 E4M3 weights paired with float scales.
     Fp8 { block: Option<[usize; 2]> },
+    /// UE8M0 FP8 weights with optional MXFP4 experts.
+    MixedFp8 { block: Option<[usize; 2]> },
     /// OCP MXFP8: E4M3 codes with per-32 E8M0 scales.
     MxFp8,
     /// OCP MXFP4: packed E2M1 nibbles with per-32 E8M0 scales.
@@ -82,9 +85,22 @@ impl Scheme {
         let obj = qcfg.as_object()?;
         let method = obj.get("quant_method")?.as_str()?.to_ascii_lowercase();
         match method.as_str() {
-            "fp8" => Some(Self::Fp8 {
-                block: parse_block(obj.get("weight_block_size")),
-            }),
+            "fp8" => {
+                let block = parse_block(obj.get("weight_block_size"));
+                let ue8m0 = obj
+                    .get("scale_fmt")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("ue8m0"));
+                let fp4 = obj
+                    .get("expert_dtype")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("fp4"));
+                Some(if ue8m0 || fp4 {
+                    Self::MixedFp8 { block }
+                } else {
+                    Self::Fp8 { block }
+                })
+            }
             "mxfp8" => Some(Self::MxFp8),
             "mxfp4" => Some(Self::MxFp4),
             "nvfp4" => Some(Self::NvFp4),
@@ -108,15 +124,18 @@ impl Scheme {
     }
 
     pub(crate) fn allows_fp8(&self) -> bool {
-        matches!(self, Self::Fp8 { .. } | Self::NvFp4 | Self::Mixed)
+        matches!(
+            self,
+            Self::Fp8 { .. } | Self::MixedFp8 { .. } | Self::NvFp4 | Self::Mixed
+        )
     }
 
     pub(crate) fn allows_mxfp8(&self) -> bool {
-        matches!(self, Self::MxFp8 | Self::Mixed)
+        matches!(self, Self::MxFp8 | Self::MixedFp8 { .. } | Self::Mixed)
     }
 
     pub(crate) fn allows_mxfp4(&self) -> bool {
-        matches!(self, Self::MxFp4 | Self::Mixed)
+        matches!(self, Self::MxFp4 | Self::MixedFp8 { .. } | Self::Mixed)
     }
 
     pub(crate) fn allows_nvfp4(&self) -> bool {
@@ -125,7 +144,7 @@ impl Scheme {
 
     pub(crate) fn fp8_block(&self) -> Option<[usize; 2]> {
         match *self {
-            Self::Fp8 { block } => block,
+            Self::Fp8 { block } | Self::MixedFp8 { block } => block,
             _ => None,
         }
     }
@@ -162,6 +181,7 @@ pub(crate) enum Recipe {
         head: Option<(String, bool)>,
         scale_bytes: usize,
         code_bytes: usize,
+        scale_repeat: usize,
         split: Split,
     },
     /// E4M3 codes scaled by float block/row/tensor/expert scales.
@@ -243,7 +263,7 @@ fn wrap_with(shards: Shards, scheme: Scheme) -> Result<Box<dyn Offer>, Error> {
 }
 
 /// Wraps `shards` in `Quant` when quantized or fused tensors exist.
-pub(crate) fn wrap(dir: &Path, shards: Shards) -> Result<Box<dyn Offer>, Error> {
+pub fn wrap(dir: &Path, shards: Shards) -> Result<Box<dyn Offer>, Error> {
     wrap_with(shards, dir_scheme(dir))
 }
 
@@ -394,6 +414,7 @@ impl Quant {
             head,
             scale_bytes,
             code_bytes,
+            scale_repeat,
             split,
         } = recipe
         else {
@@ -439,6 +460,36 @@ impl Quant {
                 slot[*scale_bytes..].copy_from_slice(&c_raw[cb..cb + code_bytes]);
             }
         };
+        if *scale_repeat > 1 {
+            let raw_first = if *split == Split::Second {
+                dim0 + first
+            } else {
+                first
+            };
+            let s0 = raw_first / *scale_repeat;
+            let s1 = (raw_first + count).div_ceil(*scale_repeat);
+            let s_raw = self.shards.bytes_at(
+                scales,
+                (s0 * scale_row) as u64,
+                Some(((s1 - s0) * scale_row) as u64),
+            )?;
+            let c_raw = self.shards.bytes_at(
+                codes,
+                (raw_first * code_row) as u64,
+                Some((count * code_row) as u64),
+            )?;
+            let dst_row = row_groups * stride;
+            for d in 0..count {
+                let sr = (raw_first + d) / *scale_repeat - s0;
+                interleave(
+                    &mut body[d * dst_row..(d + 1) * dst_row],
+                    &s_raw[sr * scale_row..(sr + 1) * scale_row],
+                    &c_raw[d * code_row..(d + 1) * code_row],
+                    None,
+                );
+            }
+            return Ok(out);
+        }
         if contiguous && per_outer.is_none() {
             let g0 = raw_base + first * row_groups;
             let s_raw = self.read(scales, g0 * scale_bytes, count * scale_row)?;

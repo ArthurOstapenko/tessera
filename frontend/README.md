@@ -22,11 +22,13 @@ like text and images to tokens for the engine to work with.
 <tr><td><a href="comm">comm/</a></td><td>tessera-frontend-comm</td><td>Joins ranks over TCP or a shared file for the engine</td></tr>
 <tr><td><a href="command">command/</a></td><td>tessera-command</td><td>The tesserax command: opens a recipe, then serves, fetches or runs tasks</td></tr>
 <tr><td><a href="eval">eval/</a></td><td>tessera-eval</td><td>Measures a recipe's model: batch speed, and parity with a reference</td></tr>
+<tr><td><a href="exlr8">exlr8/</a></td><td>tessera-exlr8</td><td>Reads exlr8 releases: trellis, block and fp8 matrices</td></tr>
+<tr><td><a href="fitq">fitq/</a></td><td>tessera-fitq</td><td>Reads FITQ 1.0 containers: trellis, plain8 and row tables</td></tr>
 <tr><td><a href="grammar">grammar/</a></td><td>tessera-grammar</td><td>Grammars that limit which tokens a decode step may pick</td></tr>
 <tr><td><a href="http">http/</a></td><td>tessera-http</td><td>HTTP/1.1 server with keep-alive and SSE, and HTTPS client agents</td></tr>
 <tr><td><a href="image">image/</a></td><td>tessera-image</td><td>Ideogram 4.6 image generation, editing, Magic Prompt, Snapback, and HTTP routes</td></tr>
 <tr><td><a href="overlay">overlay/</a></td><td>tessera-overlay</td><td>Weight overlays for LoRA, spectral edits, deltas and replacements</td></tr>
-<tr><td><a href="pagecache">pagecache/</a></td><td>tessera-pagecache</td><td>Maps files and evicts their pages from the OS cache</td></tr>
+<tr><td><a href="pagecache">pagecache/</a></td><td>tessera-pagecache</td><td>Reads and maps files, and evicts their pages from the OS cache</td></tr>
 <tr><td><a href="realtime">realtime/</a></td><td>tessera-realtime</td><td>OpenAI Realtime WebSocket sessions for streaming transcription and speech</td></tr>
 <tr><td><a href="recipe">recipe/</a></td><td>tessera-recipe</td><td>A model, weights, and plan and serve settings, from disk or git</td></tr>
 <tr><td><a href="registry">registry/</a></td><td>tessera-frontend-registry</td><td>Link-time registry macros for frontend crates</td></tr>

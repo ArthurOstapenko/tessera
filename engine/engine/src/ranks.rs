@@ -9,14 +9,13 @@ use tessera_kv::{DiskKv, DiskMsg, KvConfig, StoreStats, decode_msg};
 use tessera_lower::{Recipe, Settings, Wants};
 use tessera_run::{Profile, Ranks, Run};
 
-mod variants;
+use tessera_engine_forward::variants;
 
 pub use variants::ParkedProfile;
-#[cfg(test)]
-pub(crate) use variants::row_bucket_for;
 pub(crate) use variants::{
-    ProfileCarry, ProfileMode, Variant, Variants, bucket_ranks, build_owned, build_split,
-    graph_row_cap, order_free, pick_graph, row_bucket_capped, zigzag_order,
+    ProfileCarry, ProfileMode, Variant, bucket_ranks, build_owned, build_split, graph_row_cap,
+    has_owned_causal, order_free, pick_graph, pool_aligned, row_bucket_capped, zigzag_order,
+    zigzag_pool_ratio,
 };
 use variants::{decode_profile_mode, encode_periodic_on, merge_ranks, single_rank};
 
@@ -41,7 +40,7 @@ impl Engine {
         place: Place,
         sums: T,
         control: Box<dyn Transport>,
-        bounded: hooks::BoundedKvConfig,
+        bounded: crate::BoundedKvConfig,
     ) -> Result<Self, Error> {
         Self::open_ranked_with(graph, context, at, place, sums, control, Some(bounded))
     }
@@ -53,7 +52,7 @@ impl Engine {
         mut place: Place,
         sums: T,
         control: Box<dyn Transport>,
-        bounded: Option<hooks::BoundedKvConfig>,
+        bounded: Option<crate::BoundedKvConfig>,
     ) -> Result<Self, Error> {
         place.rank = sums.rank();
         let grid = place.grid.take();

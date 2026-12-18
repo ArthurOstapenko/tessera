@@ -663,6 +663,10 @@ pub extern "C" fn log(x: f32) -> f32 {
     x.ln()
 }
 
+pub extern "C" fn log1p(x: f32) -> f32 {
+    x.ln_1p()
+}
+
 pub extern "C" fn pow(a: f32, b: f32) -> f32 {
     a.powf(b)
 }
@@ -850,6 +854,12 @@ pub(crate) fn native_entry(body: &tessera_codegen::ir::Body) -> Option<Entry> {
     match body.entry.as_str() {
         "cpu_hadamard" => Some(cpu_hadamard_entry),
         "cpu_trellis_a8" => Some(crate::trellis_a8::cpu_trellis_a8),
+        "cpu_rms_norm" => Some(crate::norm_rope::cpu_rms_norm),
+        "cpu_add_rms_norm" => Some(crate::norm_rope::cpu_add_rms_norm),
+        "cpu_rope" => Some(crate::norm_rope::cpu_rope),
+        "cpu_attend_tiled" => Some(crate::attend::cpu_attend_tiled),
+        "cpu_gated_act" => Some(crate::gated_act::cpu_gated_act),
+        "cpu_elemwise" => Some(crate::elemwise::cpu_elemwise),
         _ => None,
     }
 }

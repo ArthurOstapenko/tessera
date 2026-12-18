@@ -427,6 +427,7 @@ pub const REMOTE_ALLOW: &[&str] = &[
     "default_thinking_budget",
     "device_euler",
     "diarizer_manifest",
+    "draft_head_dtype",
     "draft_shape",
     "dtype",
     "explain_lowering",

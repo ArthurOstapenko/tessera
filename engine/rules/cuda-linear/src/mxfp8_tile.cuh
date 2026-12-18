@@ -19,10 +19,6 @@ constexpr u32 CMX_SW_W = 28u;
 constexpr u32 CMX_SW_W = 20u;
 #endif
 TESSERA_FN u32 cmx_kp(u32 k) { return CMX_K32 ? ((k + 127u) & ~127u) : k; }
-TESSERA_FN u32 cmx_pack_sc4(u32 e) {
-    return (e & 0xFFu) | ((__shfl_down_sync(0xFFFFFFFFu, e, 2u) & 0xFFu) << 8u)
-         | ((__shfl_down_sync(0xFFFFFFFFu, e, 4u) & 0xFFu) << 16u) | ((__shfl_down_sync(0xFFFFFFFFu, e, 6u) & 0xFFu) << 24u);
-}
 TESSERA_FN u32 cmx_smem(const void* p) { return static_cast<u32>(__cvta_generic_to_shared(p)); }
 TESSERA_FN void cmx_mbar_init(u64* bar, u32 n) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(cmx_smem(bar)), "r"(n)); }
 TESSERA_FN void cmx_fence_tma_init() { asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }

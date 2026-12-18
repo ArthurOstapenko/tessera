@@ -35,6 +35,7 @@ members = [
     "tools/publish",
     "tools/ranks",
     "tools/references",
+    "tools/weightmap",
 ]
 # These directories hold crates and are not crates.
 exclude = ["frontend/bundle", "frontend/chat"]
@@ -53,8 +54,11 @@ tessera-chat-formats = { path = "frontend/chat/formats" }
 tessera-chat-kimi = { path = "frontend/chat/kimi" }
 tessera-command = { path = "frontend/command" }
 tessera-checkpoint = { path = "frontend/checkpoint" }
+tessera-exlr8 = { path = "frontend/exlr8" }
+tessera-fitq = { path = "frontend/fitq" }
 tessera-pagecache = { path = "frontend/pagecache" }
 tessera-codec = { path = "engine/codecs/codec" }
+tessera-codec-ds41 = { path = "engine/codecs/ds41" }
 tessera-codec-glm53 = { path = "engine/codecs/glm53" }
 tessera-codec-hy4 = { path = "engine/codecs/hy4" }
 tessera-codec-inkling2 = { path = "engine/codecs/inkling2" }
@@ -95,12 +99,15 @@ tessera-cuda-attention = { path = "engine/rules/cuda-attention" }
 tessera-cuda-delta = { path = "engine/rules/cuda-delta" }
 tessera-cuda-dflash = { path = "engine/rules/cuda-dflash" }
 tessera-cuda-dit = { path = "engine/rules/cuda-dit" }
+tessera-cuda-ds41 = { path = "engine/rules/cuda-ds41" }
+tessera-cuda-fitq = { path = "engine/rules/cuda-fitq" }
 tessera-cuda-gqa256 = { path = "engine/rules/cuda-gqa256" }
 tessera-cuda-head = { path = "engine/rules/cuda-head" }
 tessera-cuda-int8 = { path = "engine/rules/cuda-int8" }
 tessera-cuda-kernels = { path = "engine/rules/cuda-kernels" }
 tessera-cuda-linear = { path = "engine/rules/cuda-linear" }
 tessera-cuda-lora = { path = "engine/rules/cuda-lora" }
+tessera-cuda-mhc = { path = "engine/rules/cuda-mhc" }
 tessera-cuda-nvfp4 = { path = "engine/rules/cuda-nvfp4" }
 tessera-cuda-relu2 = { path = "engine/rules/cuda-relu2" }
 tessera-cuda-rocm-attention = { path = "engine/rules/cuda-rocm-attention" }
@@ -121,6 +128,7 @@ tessera-metal-attention = { path = "engine/rules/metal-attention" }
 tessera-metal-delta = { path = "engine/rules/metal-delta" }
 tessera-metal-kernels = { path = "engine/rules/metal-kernels" }
 tessera-metal-linear = { path = "engine/rules/metal-linear" }
+tessera-metal-trellis = { path = "engine/rules/metal-trellis" }
 tessera-metal-trellis-a8 = { path = "engine/rules/metal-trellis-a8" }
 tessera-overlay = { path = "frontend/overlay" }
 tessera-rocm-kernels = { path = "engine/rules/rocm-kernels" }
@@ -138,6 +146,7 @@ tessera-models = { path = "engine/models/models" }
 tessera-models-core = { path = "engine/models/core" }
 tessera-models-dense = { path = "engine/models/dense" }
 tessera-models-diffusion = { path = "engine/models/diffusion" }
+tessera-models-ds41 = { path = "engine/models/ds41" }
 tessera-models-encoders = { path = "engine/models/encoders" }
 tessera-models-moe = { path = "engine/models/moe" }
 tessera-platform = { path = "engine/gpu/platform" }

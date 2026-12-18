@@ -45,8 +45,16 @@ tessera_device::device_module!(
     load = sg_load,
     load_key = load_key((
         (self.dims, self.ks, self.x_bf16, self.y_bf16),
-        (self.mid_bf16, self.form.name(), self.evict, self.min_blocks),
+        (
+            self.mid_bf16,
+            self.clamp_lim > 0.0,
+            self.form.name(),
+            self.evict,
+            self.min_blocks,
+            self.early,
+        ),
     )),
+    pdl,
     unproven,
 )]
 struct CudaMxfp8VerifySwiglu {
@@ -55,9 +63,11 @@ struct CudaMxfp8VerifySwiglu {
     x_bf16: bool,
     y_bf16: bool,
     mid_bf16: u8,
+    clamp_lim: f32,
     form: &'static dyn Stored,
     evict: Option<u32>,
     min_blocks: Option<u32>,
+    early: bool,
 }
 
 fn sg_smem_bytes(k: usize, ks: usize) -> usize {
@@ -79,6 +89,7 @@ fn sg_src(k: &CudaMxfp8VerifySwiglu) -> Source {
         (true, "MV_PLAIN"),
         (k.dims[2].is_multiple_of(512), "MV_K512"),
         (one_chunk(k.dims[2], k.ks), "MV_ONE_CHUNK"),
+        (k.early, "MV_EARLY"),
     ] {
         defs.extend(on.then_some((name, 1)));
     }
@@ -111,6 +122,7 @@ fn sg_launches(k: &CudaMxfp8VerifySwiglu, step: &Step) -> Vec<Launch> {
         Arg::count(k.ks),
         step.out_at(1),
         step.out_at(2),
+        Arg::value(&k.clamp_lim),
     ]
     .into();
     vec![Launch {
@@ -179,7 +191,30 @@ struct SwigluSite {
     k: usize,
     x_bf16: bool,
     mid_bf16: u8,
+    clamp_lim: f32,
     form: &'static dyn Stored,
+}
+
+fn peel_up_clamp(tree: &Tree, at: T, lim: f32) -> Option<(T, bool)> {
+    let eps = 1e-6;
+    let n1 = tree.node(at);
+    let b1 = plain_bf16(n1.form)?;
+    let mid = match n1.term {
+        Term::Stage(Stage::Max(lo)) if (lo + lim).abs() <= eps => *n1.args.first()?,
+        Term::Stage(Stage::Min(hi)) if (hi - lim).abs() <= eps => *n1.args.first()?,
+        _ => return None,
+    };
+    if tree.root(mid) {
+        return None;
+    }
+    let n2 = tree.node(mid);
+    let b2 = plain_bf16(n2.form)?;
+    let ok = match (&n1.term, &n2.term) {
+        (Term::Stage(Stage::Max(_)), Term::Stage(Stage::Min(hi))) => (hi - lim).abs() <= eps,
+        (Term::Stage(Stage::Min(_)), Term::Stage(Stage::Max(lo))) => (lo + lim).abs() <= eps,
+        _ => false,
+    };
+    ok.then(|| Some((*n2.args.first()?, b1 || b2))).flatten()
 }
 
 fn match_swiglu(tree: &Tree, at: T) -> Option<SwigluSite> {
@@ -196,23 +231,40 @@ fn match_swiglu(tree: &Tree, at: T) -> Option<SwigluSite> {
     if a == b {
         return None;
     }
-    for (silu_t, up_t) in [(a, b), (b, a)] {
-        if tree.root(silu_t) || tree.root(up_t) {
+    for (silu_t, up_out) in [(a, b), (b, a)] {
+        if tree.root(silu_t) || tree.root(up_out) {
             continue;
         }
-        let (s_node, u_node) = (tree.node(silu_t), tree.node(up_t));
-        if s_node.term != Term::Stage(Stage::Act(Act::Silu)) || u_node.term != Term::Op(Op::Matmul)
-        {
+        let s_node = tree.node(silu_t);
+        if s_node.term != Term::Stage(Stage::Act(Act::Silu)) {
             continue;
         }
-        let [gate_t] = s_node.args[..] else {
+        let [g_in] = s_node.args[..] else {
             continue;
         };
-        if tree.root(gate_t) {
+        if tree.root(g_in) {
             continue;
         }
-        let g_node = tree.node(gate_t);
-        if g_node.term != Term::Op(Op::Matmul) {
+        let (gate_t, up_t, clamp_lim, gc_bf16, uc_bf16) = match tree.node(g_in).term {
+            Term::Stage(Stage::Min(hi)) if hi.is_finite() && hi > 0.0 => {
+                let Some(gc_b) = plain_bf16(tree.node(g_in).form) else {
+                    continue;
+                };
+                let [gmat] = tree.node(g_in).args[..] else {
+                    continue;
+                };
+                let Some((umat, uc_b)) = peel_up_clamp(tree, up_out, hi) else {
+                    continue;
+                };
+                if tree.root(gmat) || tree.root(umat) {
+                    continue;
+                }
+                (gmat, umat, hi, gc_b, uc_b)
+            }
+            _ => (g_in, up_out, 0.0f32, false, false),
+        };
+        let (g_node, u_node) = (tree.node(gate_t), tree.node(up_t));
+        if g_node.term != Term::Op(Op::Matmul) || u_node.term != Term::Op(Op::Matmul) {
             continue;
         }
         let ([x_g, w_gate], [x_u, w_up]) = (g_node.args.as_slice(), u_node.args.as_slice()) else {
@@ -255,7 +307,11 @@ fn match_swiglu(tree: &Tree, at: T) -> Option<SwigluSite> {
         {
             continue;
         }
-        let mid = u8::from(g_bf16) | (u8::from(s_bf16) << 1) | (u8::from(u_bf16) << 2);
+        let mid = u8::from(g_bf16)
+            | (u8::from(s_bf16) << 1)
+            | (u8::from(u_bf16) << 2)
+            | (u8::from(gc_bf16) << 3)
+            | (u8::from(uc_bf16) << 4);
         return Some(SwigluSite {
             x_t: *x_g,
             w_gate: *w_gate,
@@ -265,6 +321,7 @@ fn match_swiglu(tree: &Tree, at: T) -> Option<SwigluSite> {
             k,
             x_bf16,
             mid_bf16: mid,
+            clamp_lim,
             form: wg_node.form,
         });
     }
@@ -282,6 +339,7 @@ fn propose_swiglu(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         k,
         x_bf16,
         mid_bf16,
+        clamp_lim,
         form,
     } = match_swiglu(tree, at)?;
     let tune = VerifyTune::at(&tree.knobs, plan_target(tree, m));
@@ -298,9 +356,11 @@ fn propose_swiglu(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         x_bf16,
         y_bf16,
         mid_bf16,
+        clamp_lim,
         form,
         evict: tune.evict().map(|v| v as u32),
         min_blocks,
+        early: tree.weighed(w_gate) && tree.weighed(w_up),
     };
     let nb = n.div_ceil(BN);
     let draft = Draft::new(kernel, [x_t, w_gate, w_up], m * n)

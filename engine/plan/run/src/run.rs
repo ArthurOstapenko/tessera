@@ -2,16 +2,18 @@
 
 use crate::held::Held;
 use crate::kernels::Pending;
+use crate::slice::filed;
 use crate::weights::{fits_slot, fits_whole, load_extra_packed, parts};
 use crate::{Backed, Error, HostPool, SavedKv, TapStageOp, TapStageOut};
-use std::collections::HashMap;
-use std::fmt;
-use std::ops::Range;
-use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::{
+    collections::HashMap,
+    fmt,
+    ops::Range,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
 use tessera_codegen::Precision;
-use tessera_engine_settings::progress::Progress;
-use tessera_engine_settings::{Memory, Reads};
+use tessera_engine_settings::{Memory, Reads, progress::Progress};
 use tessera_gpukit::Platform;
 use tessera_graph::DimName;
 use tessera_kv::{Move, PageCopy};
@@ -583,7 +585,6 @@ pub trait Run {
         let snaps = &mut self.base_mut().host_snaps;
         snaps.retain(|&(s, id), _| s != slot || keep.contains(&id));
     }
-
     /// Copies transient `(buffer, offset, bytes)` spans into a stash.
     fn stash_spans(&mut self, _spans: &[(u32, usize, usize)]) -> Result<Option<u64>, Error> {
         Ok(None)
@@ -601,6 +602,9 @@ pub trait Run {
     /// Drops cached plans and graphs, trimming host heap.
     fn trim_caches(&mut self) -> Result<(), Error> {
         Ok(())
+    }
+    fn sync_cache_budget(&mut self) -> Result<Option<usize>, Error> {
+        Ok(None)
     }
     /// Trims caches across ranks when unified memory is tight.
     fn check_memory_pressure(&mut self, _has_plans: bool) -> Result<bool, Error> {
@@ -632,6 +636,10 @@ pub trait Run {
     }
     /// Runs these steps in order and waits for them.
     fn submit(&mut self, steps: Range<usize>) -> Result<(), Error>;
+    /// Runs stateless plans concurrently when supported.
+    fn run_many(&mut self, _: &[(&Plan, &[&Tensor])]) -> Result<Option<Vec<Vec<Tensor>>>, Error> {
+        Ok(None)
+    }
     /// Queues these steps in order without waiting when supported.
     fn queue(&mut self, steps: Range<usize>) -> Result<(), Error> {
         self.submit(steps)
@@ -969,11 +977,12 @@ pub trait Run {
         let n_ok = inputs.len() == slots.len();
         n_ok.then_some(()).ok_or(Error::InputCount)?;
         for (at, (slot, input)) in slots.into_iter().zip(inputs).enumerate() {
+            if skip.get(at).copied().unwrap_or(false) {
+                continue;
+            }
             let ok = input.len() == slot.len && input.dtype() == slot.form.dtype();
             ok.then_some(()).ok_or(Error::InputShape(at))?;
-            if !skip.get(at).copied().unwrap_or(false) {
-                self.write(slot, input.clone())?;
-            }
+            self.write(slot, input.clone())?;
         }
         Ok(())
     }
@@ -993,5 +1002,3 @@ pub trait Run {
         (0..n).map(|i| self.repeat(i, 1)).collect()
     }
 }
-
-use crate::slice::filed;

@@ -13,13 +13,11 @@ using namespace tessera;
 #endif
 #endif
 
-static __device__ __forceinline__ void a8_store_v4(uint4* dst, uint4 val) {
-#if defined(A8_PREP_STREAM) && A8_PREP_STREAM
-    trellis::store_cs_v4(dst, val);
-#else
-    *dst = val;
-#endif
-}
+// Loads, scales and rotates four inputs of row `R`.
+#define A8_ROT_ROW(V, R)                                        \
+    trellis::load_x4(x + u64(R) * k + col, V);                  \
+    V[0] *= sc[0]; V[1] *= sc[1]; V[2] *= sc[2]; V[3] *= sc[3]; \
+    trellis::wht128(V, trellis::INV_SQRT128)
 
 #if defined(A8_SINGLE_NBLK)
 // Single-pass token-scale prep for 8 rows across all K blocks.
@@ -40,31 +38,14 @@ extern "C" __global__ __launch_bounds__(A8_PREP_THREADS, A8_PREP_BLK) void a8_pr
         if (r < m) {
             float sc[4];
             trellis::load4(suh + col, sc);
-            trellis::load_x4(x + u64(r) * k + col, v[c0]);
-            v[c0][0] *= sc[0]; v[c0][1] *= sc[1]; v[c0][2] *= sc[2]; v[c0][3] *= sc[3];
-            trellis::wht128(v[c0], trellis::INV_SQRT128);
-            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v[c0][0]), fabsf(v[c0][1])),
-                                     fmaxf(fabsf(v[c0][2]), fabsf(v[c0][3]))));
+            A8_ROT_ROW(v[c0], r);
+            amax = fmaxf(amax, a8::abs_max4(v[c0]));
         }
     }
-    amax = a8::warp_max(amax);
     __shared__ alignas(16) u32 tile[G][a8::TILE];
     __shared__ alignas(16) float sxs[8];
-    if (lane == 0u) sxs[j] = amax / 127.0f;
-#pragma unroll
-    for (u32 cb = 0u; cb < NB; cb += G) {
-        if (cb > 0u) prim::block_sync();
-#pragma unroll
-        for (u32 b = 0u; b < G; b++) a8::store_row(tile[b], j, lane, v[cb + b], amax);
-        prim::block_sync();
-        u32 b = tid >> 6u, idx = tid & 63u;
-        if (b < G) {
-            uint4* dst = reinterpret_cast<uint4*>(out + (u64(rt) * NB + cb + b) * 2048u + (sub << 8u));
-            a8_store_v4(dst + idx, reinterpret_cast<const uint4*>(tile[b])[idx]);
-        }
-    }
     float* sx = reinterpret_cast<float*>(out + u64(mt) * NB * 2048u);
-    if (tid < 2u) reinterpret_cast<uint4*>(sx + r0)[tid] = reinterpret_cast<const uint4*>(sxs)[tid];
+    a8::flush_token<NB, G>(tile, sxs, out, sx, tid, j, lane, rt, sub, r0, v, amax, false);
 }
 #elif A8_GRAN == 2
 // Single-pass block-scale prep, one 8-row tile per block.
@@ -81,17 +62,12 @@ extern "C" __global__ __launch_bounds__(A8_PREP_THREADS, A8_PREP_BLK) void a8_pr
     if (r < m) {
         float sc[4];
         trellis::load4(suh + col, sc);
-        trellis::load_x4(x + u64(r) * k + col, v);
-        v[0] *= sc[0]; v[1] *= sc[1]; v[2] *= sc[2]; v[3] *= sc[3];
-        trellis::wht128(v, trellis::INV_SQRT128);
+        A8_ROT_ROW(v, r);
     }
-    float s = a8::store_row(tile, j, lane, v, a8::row_max(v));
-    if (lane == 0u) sxs[j] = s;
+    a8::quant_row(tile, sxs, j, lane, v);
     prim::block_sync();
-    uint4* dst = reinterpret_cast<uint4*>(out + (u64(rt) * nblk + c0) * 2048u + (sub << 8u));
-    if (tid < 64u) a8_store_v4(dst + tid, reinterpret_cast<const uint4*>(tile)[tid]);
     float* sx = reinterpret_cast<float*>(out + u64(mt) * nblk * 2048u);
-    if (tid < 2u) reinterpret_cast<uint4*>(sx + u64(c0) * mpad + r0)[tid] = reinterpret_cast<const uint4*>(sxs)[tid];
+    a8::flush_block<1u>(tile, sxs, out, sx, u64(rt) * nblk + c0, c0, mpad, r0, sub, tid);
 }
 #else
 // Phase 0 finds block maxima, phase 1 quantizes.
@@ -111,9 +87,7 @@ extern "C" __global__ __launch_bounds__(A8_PREP_THREADS, A8_PREP_BLK) void a8_pr
         u32 r = r0 + (ti << 3u) + j;
         float v[4] = {};
         if (r < m) {
-            trellis::load_x4(x + u64(r) * k + col, v);
-            v[0] *= sc[0]; v[1] *= sc[1]; v[2] *= sc[2]; v[3] *= sc[3];
-            trellis::wht128(v, trellis::INV_SQRT128);
+            A8_ROT_ROW(v, r);
         }
         float amax = a8::row_max(v);
         if (phase == 0u) {
@@ -129,9 +103,10 @@ extern "C" __global__ __launch_bounds__(A8_PREP_THREADS, A8_PREP_BLK) void a8_pr
     if (phase == 0u) return;
     prim::block_sync();
     uint4* dst = reinterpret_cast<uint4*>(out + (u64(rt) * nblk + c0) * 2048u);
-    for (u32 i = tid; i < 512u; i += 256u) a8_store_v4(dst + i, reinterpret_cast<const uint4*>(tile)[i]);
+    for (u32 i = tid; i < 512u; i += 256u) a8::store_v4(dst + i, reinterpret_cast<const uint4*>(tile)[i]);
     float* sx_dst = sx + r0;
     if (tid < 16u && c0 == 0u) reinterpret_cast<uint4*>(sx_dst)[tid] = reinterpret_cast<const uint4*>(sxs)[tid];
 }
 #endif
+#undef A8_ROT_ROW
 #endif

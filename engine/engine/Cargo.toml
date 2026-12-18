@@ -15,6 +15,7 @@ intel = ["tessera-run/intel", "tessera-device-grid/intel"]
 [dependencies]
 tessera-run-device = { workspace = true }
 tessera-codec = { workspace = true }
+tessera-codec-ds41 = { workspace = true }
 tessera-codec-glm53 = { workspace = true }
 tessera-codec-hy4 = { workspace = true }
 tessera-codec-inkling2 = { workspace = true }
@@ -41,7 +42,6 @@ tessera-mem = { workspace = true }
 tessera-models = { workspace = true }
 tessera-run = { workspace = true }
 tessera-speculate = { workspace = true }
-serde = { version = "1", features = ["derive"] }
 tessera-trace = { workspace = true }
 tessera-testkit = { workspace = true }
 

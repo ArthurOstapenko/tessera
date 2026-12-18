@@ -1,3 +1,4 @@
+use crate::verify_test::push;
 use crate::*;
 use DimName::*;
 use Placement::*;
@@ -37,20 +38,6 @@ fn graph(w: &[[DimName; 2]]) -> Graph {
         });
     }
     g
-}
-
-/// Appends `op` over `args`, typed by the rules.
-fn push(g: &mut Graph, op: Op, args: &[NodeId]) -> NodeId {
-    let tys: Vec<&TensorType> = args.iter().map(|a| &g.node(*a).ty).collect();
-    let ty = infer(g, &op, &tys).unwrap();
-    let numerics = op.reduces().then(Numerics::default);
-    g.nodes.push(Node {
-        op,
-        args: args.to_vec(),
-        ty,
-        numerics,
-    });
-    NodeId(g.nodes.len() as u32 - 1)
 }
 
 fn finish(g: &mut Graph, out: NodeId) {
@@ -491,8 +478,7 @@ fn summed_k_splits() {
         let id = NodeId(i as u32);
         n.op == ar && (id == out || s.graph.nodes.iter().any(|u| u.args.contains(&id)))
     });
-    assert_eq!(sums.count(), 1);
-    assert_eq!(placements(&s.graph)[2], Split { axis: 1, groups: 7 });
+    assert!(sums.count() == 1 && placements(&s.graph)[2] == Split { axis: 1, groups: 7 });
 }
 
 #[test]

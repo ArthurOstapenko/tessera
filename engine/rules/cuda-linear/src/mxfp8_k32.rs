@@ -166,7 +166,8 @@ impl ExecMode {
 
     fn smem(self, hc_mix: bool, bw: bool) -> usize {
         match (self, hc_mix) {
-            (Self::M1 | Self::M4 | Self::M8, _) => 2_176,
+            (Self::M1, false) => 4_864,
+            (Self::M1, true) | (Self::M4 | Self::M8, _) => 2_176,
             (Self::M16, true) => 11_232,
             (Self::M16, false) => 8_032,
             (Self::Hc4M16Tc, _) => [14_720, 13_984][usize::from(bw)],
@@ -201,6 +202,7 @@ impl ExecMode {
 
     fn grid(self, m: usize, out_cols: usize, hc_mix: bool) -> Shape {
         match self {
+            Self::M1 if !hc_mix => Shape::grid((out_cols.div_ceil(STR_WARPS * 2), m), STR_THREADS),
             Self::M1 => Shape::grid((out_cols.div_ceil(STR_WARPS), m), STR_THREADS),
             Self::M4 => Shape::grid((out_cols.div_ceil(STR_WARPS), m.div_ceil(4)), STR_THREADS),
             Self::M8 => Shape::grid((out_cols.div_ceil(STR_WARPS), m.div_ceil(8)), STR_THREADS),
@@ -269,7 +271,7 @@ pub(crate) fn check_grid(grid: Shape) -> Option<()> {
         fp16_tile: true,
         ..needs(Backend::Cuda, self.mode.smem(true, self.blackwell), self.mode.threads(true))
     },
-    accepts = hc_accepts,
+    accepts = match input { 0 => plain_bf16(form) == Some((self.flags & FLAG_X_BF16) != 0), 1 => form.name() == self.form.name(), 2 => plain_bf16(form) == Some((self.flags & FLAG_HN_BF16) != 0), _ => false },
     emits = x_accepts(self.flags & FLAG_Y_BF16 != 0, form),
     source = PORT.source((self.tune, mx8_code(self.form)), self.mode.entry(true)),
     launches = hc_launches,
@@ -299,15 +301,6 @@ struct HcUpMixMx8 {
     blackwell: bool,
     form: &'static dyn Stored,
     tune: base::Tune,
-}
-
-fn hc_accepts(k: &HcUpMixMx8, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => plain_bf16(form) == Some((k.flags & FLAG_X_BF16) != 0),
-        1 => form.name() == k.form.name(),
-        2 => plain_bf16(form) == Some((k.flags & FLAG_HN_BF16) != 0),
-        _ => false,
-    }
 }
 
 fn hc_launches(k: &HcUpMixMx8, step: &Step) -> Vec<Launch> {
@@ -374,10 +367,24 @@ fn shared_load(
             (hc * k.div_ceil(128)) as f64,
             tc_ops(2 * 64 * 64 * 128, 64 * 128),
         ),
-        ExecMode::M16 => (
-            (hc * k.div_ceil(128)) as f64,
-            tc_ops(2 * 16 * 16 * 128, 16 * 128),
-        ),
+        ExecMode::M16 => {
+            let mut o = Ops {
+                bf16_flops: (2 * 16 * 16 * 128 / threads) as f64,
+                e4m3: (16 * 128 / threads) as f64,
+                float: 32.0,
+                int: 24.0,
+                loads: 4.0,
+                width: 16.0,
+                fresh: 1.0,
+                shared: 6.0,
+                held: 72.0,
+                ..Ops::default()
+            };
+            if hc_mix {
+                o.float += 8.0;
+            }
+            ((hc * k.div_ceil(128)) as f64, o)
+        }
         _ => {
             let mut o = Ops {
                 width: 16.0,

@@ -31,6 +31,9 @@ using namespace tessera;
 #define DTR_T8_BLK 2
 #define DTR_T8_K2_BLK (DTR_MX8 ? 3 : 2)
 #endif
+#ifndef DTR_T12_BLK
+#define DTR_T12_BLK 2
+#endif
 #ifndef DTR_T16_BLK
 #define DTR_T16_BLK ((!DTR_MX8 && __CUDA_ARCH__ < 800) ? 1 : 2)
 #endif
@@ -40,6 +43,9 @@ using namespace tessera;
 #ifndef DTR_GEN8_BLK
 #define DTR_GEN8_BLK 2
 #define DTR_GEN8_DEFAULT 1
+#endif
+#ifndef DTR_GEN12_BLK
+#define DTR_GEN12_BLK 2
 #endif
 #ifndef DTR_GEN16_BLK
 #if __CUDA_ARCH__ == 750 && PRE_ONLY_K2 == 9 && PRE_ONLY_BOOK == 3
@@ -261,7 +267,10 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
     const u8* gb = trellis::tile_ptr_b<K2, BOOK>(w, k, n, 0u, ib0 << 3u, ob, input_side);
     trellis::word_map wm = trellis::book_map_b<K2, BOOK, DTR_MX8>(lane);
     float acc[NT][4];
-    if constexpr (DTR_A8 != 0) a8::dense<K2, NT, DTR_A8 == 1>(gb, sG, aligned, blk_per, active_ti, tid, j, lane, wm, sm, acc, xpre_f, m, blk_total, r0, ib0);
+    if constexpr (DTR_A8 != 0) {
+        u64 a8_slot = u64((m + 63u) >> 6u) * (u64(blk_total) * 2048u + (DTR_A8 == 1 ? 64u : 64u * blk_total));
+        a8::dense<K2, NT, DTR_A8 == 1>(gb, sG, aligned, blk_per, active_ti, tid, j, lane, wm, sm, acc, xpre_f + u64(xslot) * a8_slot, m, blk_total, r0, ib0);
+    }
     else dtr_kloop<K2, BOOK, NT, S::BS, S::WW, S::HALF, S::BW>(gb, sG, aligned, blk_per, active_ti, tid, j, lane, wm, sm.k.wtiles, sm.k.btab, acc, [&](u32* dst, u32 c0, u32 half) {
         dtr_load_x<NT, S::HALF>(dst, xpre, ib0 + c0, half, blk_total, rblk, active_ti, tid);
     }, trellis::no_rescale<NT>);
@@ -333,7 +342,7 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
                 trellis::store_frag<DTR_MX8>(sm.e.rot + ti * DTR_TILE, j, lane, r < nr, v);
             }
             prim::block_sync();
-            u32 rt = (r0 >> 6u) + (h >> 3u), n_v4 = n_ti * (DTR_TILE >> 2u), sub_ti = ((r0 >> 3u) & 7u) + (h & 7u);
+            u32 g = (r0 >> 3u) + h, rt = g >> 3u, sub_ti = g & 7u, n_v4 = n_ti * (DTR_TILE >> 2u);
             uint4* dst = reinterpret_cast<uint4*>(reinterpret_cast<u32*>(out) + (u64(rt) * nblk + ob) * DTR_STRIDE + sub_ti * DTR_TILE);
             const uint4* src = reinterpret_cast<const uint4*>(sm.e.rot);
             for (u32 i = tid; i < n_v4; i += 256u) trellis::store_cs_v4(dst + i, src[i]);
@@ -346,7 +355,7 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
                     trellis::load4(&sm.ep[(ti << 3u) + j][lane << 2u], v); trellis::wht128(v, trellis::INV_SQRT128);
                     v[0] *= sc[0]; v[1] *= sc[1]; v[2] *= sc[2]; v[3] *= sc[3];
                     u64 off = u64(r0 + r) * n + base;
-                    if (mode != 0u) dtr_apply_epi4(other, off, bias, v, mode, cs_out);
+                    if (eb != 0u) dtr_apply_epi4(other, off, bias, v, mode, cs_out);
                     if (cs_out) dtr_store_y4_cs(out + off, make_float4(v[0], v[1], v[2], v[3]));
                     else trellis::store_y4(out + off, make_float4(v[0], v[1], v[2], v[3]));
                 }
@@ -382,6 +391,9 @@ DTR_PRE_DEF(dtr_pre_k4_t4r, 4u, false, true, DTR_T4_BLK)
 DTR_PRE_DEF(dtr_pre_k4_t8, 8u, false, false, DTR_T8_BLK)
 DTR_PRE_DEF(dtr_pre_k4_t8s, 8u, true, false, DTR_T8_BLK)
 DTR_PRE_DEF(dtr_pre_k4_t8r, 8u, false, true, DTR_T8_BLK)
+DTR_PRE_DEF(dtr_pre_k4_t12, 12u, false, false, DTR_T12_BLK)
+DTR_PRE_DEF(dtr_pre_k4_t12s, 12u, true, false, DTR_T12_BLK)
+DTR_PRE_DEF(dtr_pre_k4_t12r, 12u, false, true, DTR_T12_BLK)
 DTR_PRE_DEF(dtr_pre_k4_t16, 16u, false, false, DTR_T16_BLK)
 DTR_PRE_DEF(dtr_pre_k4_t16s, 16u, true, false, DTR_T16_BLK)
 DTR_PRE_DEF(dtr_pre_k4_t16r, 16u, false, true, DTR_T16_BLK)
@@ -415,6 +427,8 @@ DTR_PRE_DEF(dtr_pre_k4_t16r, 16u, false, true, DTR_T16_BLK)
 #endif
 #if PRE_ONLY_NT == 16
 #define DTR_PK2_BLK DTR_PK2_16_BLK
+#elif PRE_ONLY_NT == 12
+#define DTR_PK2_BLK DTR_GEN12_BLK
 #elif PRE_ONLY_NT == 8
 #if defined(DTR_GEN8_DEFAULT) && !DTR_MX8 && DTR_PK2_W > 2048u && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #define DTR_PK2_BLK 3

@@ -5,6 +5,9 @@ mod alpha;
 mod delta;
 #[cfg(test)]
 mod delta_test;
+mod graph;
+#[cfg(test)]
+mod graph_test;
 mod keys;
 pub mod merge;
 mod names;
@@ -17,6 +20,7 @@ mod parse_test;
 mod spec;
 
 pub use delta::{Adapter, Axis, Delta, Half};
+pub use graph::{GraphOverlay, apply_overlays};
 pub use keys::{KEY_MAPPERS, KeyMapper, mapped_targets, scatter};
 pub use names::Modules;
 pub use offer::{LoraOffer, OverlayOffer};
@@ -30,7 +34,7 @@ use std::path::Path;
 use std::sync::Arc;
 use tessera_checkpoint::{Error as CpError, File, Offer, Slice, Torch};
 use tessera_engine::form::F32_FORM;
-use tessera_engine::{Graph, GraphOverlay, PathSeg, Pins};
+use tessera_engine::{Graph, PathSeg, Pins};
 
 pub(crate) type Failure = Box<dyn Error + Send + Sync>;
 

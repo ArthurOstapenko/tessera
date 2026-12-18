@@ -7,6 +7,7 @@ mod bounded;
 mod col_scale;
 mod composite;
 pub mod detect;
+pub mod ds41_vision;
 mod golden;
 mod gpu;
 mod live;
@@ -132,29 +133,29 @@ pub struct Source {
     pub graph: fn() -> Graph,
 }
 
-tessera_lower::rule::adopt! {
+tessera_registry::registry! {
     /// Every source a `source!` links into this binary.
-    pub static SOURCES: ByName<Source>, key |s| s.name;
+    pub static SOURCES: ByName<Source>;
 }
+
+#[doc(hidden)]
+pub use tessera_registry::register;
 
 /// Registers the trace a want's `source` names: `source!("name", graph_fn)`.
 #[macro_export]
 macro_rules! source {
     ($name:literal, $graph:expr) => {
         const _: () = {
-            $crate::scatter! {
-                #[scatter($crate::SOURCES)]
-                static LISTED: $crate::Source = $crate::Source {
+            $crate::register! {
+                [$crate::SOURCES]: ByName<$crate::Source>,
+                $name => $crate::Source {
                     name: $name,
                     graph: $graph,
-                };
+                }
             }
         };
     };
 }
-
-// A link section must hold one entry.
-crate::source!("", || unreachable!("the placeholder has no trace"));
 
 /// Checks every linked want against releases, or its source.
 pub fn wants_met() {
@@ -166,8 +167,7 @@ pub fn wants_met() {
         }
     }
     let graphs: Vec<&Graph> = graphs.iter().collect();
-    let listed = SOURCES.iter().filter(|s| !s.name.is_empty());
-    let sources: Vec<(&str, Graph)> = listed.map(|s| (s.name, (s.graph)())).collect();
+    let sources: Vec<(&str, Graph)> = SOURCES.iter().map(|s| (s.name, (s.graph)())).collect();
     let sources: Vec<(&str, &Graph)> = sources.iter().map(|(n, g)| (*n, g)).collect();
     for (at, (name, _)) in sources.iter().enumerate() {
         let twin = sources[..at].iter().any(|(known, _)| known == name);

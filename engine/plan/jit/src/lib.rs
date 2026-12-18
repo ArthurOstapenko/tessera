@@ -1,10 +1,15 @@
 //! Kernel bodies compiled for the host at plan time.
 
+mod attend;
+pub mod batch;
 mod conv;
+mod elemwise;
 mod expr;
+mod gated_act;
 #[cfg(test)]
 mod lib_test;
 mod lower;
+mod norm_rope;
 mod runtime;
 #[cfg(test)]
 mod runtime_test;
@@ -118,6 +123,7 @@ helpers! {
     tanh(F32) -> F32;
     erf(F32) -> F32;
     log(F32) -> F32;
+    log1p(F32) -> F32;
     cos(F32) -> F32;
     sin(F32) -> F32;
     max(F32, F32) -> F32;

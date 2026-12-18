@@ -1,5 +1,5 @@
-use crate::exlr8_fixture::{Entry, Tensor, bf16_bytes, bf16t, floats, refs, write as write_st};
 use crate::quant::{Quant, Scheme};
+use crate::testing::{Entry, Tensor, bf16_bytes, floats, refs, write as write_st};
 use crate::{File, Offer, Shards, Stored};
 use tessera_engine::storage::Form;
 use tessera_engine::{E4M3, block};
@@ -360,53 +360,41 @@ fn check_packed_axes() {
 }
 
 #[test]
-fn exlr8_mtp_splits_3d() {
-    check_exlr8_mtp_3d();
-}
-
-/// Standalone `dense/exlr8-mtp.safetensors` splits fused 3D experts.
-fn check_exlr8_mtp_3d() {
-    let dir = Scratch::new("exlr8_mtp_fused_3d");
-    // Base EXLR8 vocab and dense shards with `model.language_model.` prefix.
-    let emb: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0];
-    let norm: Vec<f32> = vec![0.5, 1.5];
-    let emb_name = "model.language_model.embed_tokens.weight";
-    let vocab = spec(emb_name, "BF16", &[2, 2], bf16_bytes(&emb));
-    write_st(&dir.join("dense/exlr8-vocab.safetensors"), &[vocab]);
-    let ln = "model.language_model.layers.0.input_layernorm.weight";
-    let ln = [bf16t(ln, &norm)];
-    write_st(&dir.join("dense/exlr8-dense.safetensors"), &ln);
-    // Standalone MTP shard with fused `gate_up_proj` and bare `down_proj`.
-    let fc: Vec<f32> = vec![10.0, 20.0, 30.0, 40.0];
-    let gate_up: Vec<f32> = (0..16).map(|i| (i + 1) as f32).collect();
-    let down: Vec<f32> = (0..8).map(|i| (i + 100) as f32).collect();
-    let ex = "mtp.layers.0.mlp.experts.";
-    let (gu, dn) = (format!("{ex}gate_up_proj"), format!("{ex}down_proj"));
-    write_st(
-        &dir.join("dense/exlr8-mtp.safetensors"),
+fn pairs_ue8m0_mxfp4() {
+    let cfg = r#"{"quantization_config":{"quant_method":"fp8","weight_block_size":[32,32],"scale_fmt":"ue8m0","expert_dtype":"fp4"}}"#;
+    assert_eq!(
+        Scheme::parse(cfg),
+        Some(Scheme::MixedFp8 {
+            block: Some([32, 32])
+        })
+    );
+    let mut fp8_codes = vec![0u8; 64 * 64];
+    for (i, b) in fp8_codes.iter_mut().enumerate() {
+        *b = E4M3::from(((i % 13) as f32 - 6.0) * 0.5).0;
+    }
+    let fp8_scales = vec![126u8, 127, 128, 129];
+    let vals = sample_data(4 * 64);
+    let mx4_want = block::MXFP4.pack(&vals);
+    let (_, mx4_s, mx4_c) = split_blocks(&mx4_want, 0, 1, 16);
+    let dir = stage_dir(
+        "ue8m0_mx4",
+        Some(cfg),
         &[
-            spec("mtp.fc_hidden.weight", "BF16", &[2, 2], bf16_bytes(&fc)),
-            spec(&gu, "BF16", &[2, 4, 2], bf16_bytes(&gate_up)),
-            spec(&dn, "BF16", &[2, 2, 2], bf16_bytes(&down)),
+            spec("l0.attn.weight", "F8_E4M3", &[64, 64], fp8_codes.clone()),
+            spec("l0.attn.scale", "F8_E8M0", &[2, 2], fp8_scales.clone()),
+            spec("l0.exp.weight", "I8", &[4, 32], mx4_c),
+            spec("l0.exp.scale", "F8_E8M0", &[4, 2], mx4_s),
         ],
     );
-    let off = crate::open(&dir, None).unwrap();
-    let names: Vec<String> = off.slices().into_iter().map(|s| s.name).collect();
-    let has = |n: &str| names.iter().any(|k| k == n);
-    for p in ["gate_proj", "up_proj", "down_proj"] {
-        assert!(has(&format!("{ex}{p}.weight")), "{p}");
-    }
-    assert!(has(emb_name) && has("mtp.fc_hidden.weight") && !has(&gu) && !has(&dn));
-    // Split gate (rows 0..2) and up (rows 2..4).
-    let fl = |n: &str| off.floats(n).unwrap();
-    let gate_w = format!("{ex}gate_proj.weight");
-    assert_eq!(fl(&gate_w), [1.0, 2.0, 3.0, 4.0, 9.0, 10.0, 11.0, 12.0]);
-    let up_w = format!("{ex}up_proj.weight");
-    assert_eq!(fl(&up_w), [5.0, 6.0, 7.0, 8.0, 13.0, 14.0, 15.0, 16.0]);
-    assert_eq!(fl(&format!("{ex}down_proj.weight")), down);
-    assert_eq!(fl("mtp.fc_hidden.weight"), fc);
-    assert_eq!(fl(emb_name), emb);
-    // Sliced packed reads route cleanly through the Quant overlay.
-    let e1_gate = off.packed_axes(&gate_w, (1, 1), (1, 1, 1)).unwrap();
-    assert_eq!(e1_gate, bf16_bytes(&[11.0, 12.0]));
+    let offer = crate::open(&dir, None).unwrap();
+    assert_eq!(offer.packed("l0.exp.weight").unwrap(), mx4_want);
+    let attn = offer.packed("l0.attn.weight").unwrap();
+    let row_b = 2 * 33;
+    assert_eq!(attn.len(), 64 * row_b);
+    let cut = offer.packed_rows("l0.attn.weight", (31, 2)).unwrap();
+    assert_eq!(cut, attn[31 * row_b..33 * row_b]);
+    assert_eq!(cut[0], 126);
+    assert_eq!(cut[33], 127);
+    assert_eq!(cut[row_b], 128);
+    assert_eq!(cut[row_b + 33], 129);
 }

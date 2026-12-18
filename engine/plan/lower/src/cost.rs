@@ -3,7 +3,7 @@
 use crate::form::{BF16_FORM, Load, Pins};
 use crate::kernel_identity;
 use crate::recipe::{Compute, Knobs, Recipe, Scoped};
-use crate::rule::{Rule, adopt, rules_with};
+use crate::rule::{Rule, rules_with};
 use crate::{Crossing, Kernel, KernelRef, Ring};
 use crate::{Plan, Step};
 use serde::{Deserialize, Serialize};
@@ -211,14 +211,14 @@ impl Default for Device {
 /// The platform of the GPU `settings` picks, if it opens.
 pub type Ask = fn(&Settings) -> Option<LowerPlatform>;
 
-adopt! {
+tessera_registry::registry! {
     /// Each linked runtime may answer for its GPU.
     pub static ASKERS: Detect<Ask>;
 }
 
 /// The GPU platform a linked runtime reports, if any.
 fn asked(settings: &Settings, backend: Backend) -> Option<LowerPlatform> {
-    if let Some(asked) = ASKERS.iter().find_map(|ask| ask(settings)) {
+    if let Some(asked) = ASKERS.iter().find_map(|ask| (ask.value)(settings)) {
         return Some(asked);
     }
     static WARNED: Once = Once::new();
@@ -525,6 +525,11 @@ impl Device {
     /// Linked and made rules, by name.
     pub fn rules(&self) -> Vec<&'static Rule> {
         rules_with(&self.made)
+    }
+
+    /// Whether `rule` is a linked built-in rule.
+    pub(crate) fn is_builtin_rule(&self, rule: &Rule) -> bool {
+        self.made.is_empty() || crate::rule::RULES.iter().any(|r| std::ptr::eq(r, rule))
     }
 
     /// The spot precision for nodes labelled `label`.

@@ -10,6 +10,9 @@ mod buffer;
 pub mod ec_mxfp8;
 #[cfg(test)]
 mod ec_mxfp8_test;
+pub mod fitq;
+#[cfg(test)]
+mod fitq_test;
 pub mod form;
 mod layout;
 pub mod mxfp8;
@@ -20,6 +23,7 @@ pub mod nvfp4;
 #[cfg(test)]
 mod nvfp4_test;
 pub mod ops;
+pub mod ple;
 pub mod rocmfpx;
 #[cfg(test)]
 mod rocmfpx_test;

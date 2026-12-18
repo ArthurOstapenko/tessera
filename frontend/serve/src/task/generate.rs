@@ -4,7 +4,7 @@ use super::intake::{Arrival, Feed, Wake, Waker};
 use super::priority::Gates;
 pub(super) use super::repack_target;
 use super::tune::{Asked, Tuner, prepare, reopen};
-use super::{Entry, Flag, Load, Pick, phase};
+use super::{Flag, Load, phase};
 use crate::ranks::Links;
 use crate::start::Options;
 use std::sync::{Arc, Mutex, mpsc};
@@ -34,9 +34,7 @@ const fn recall_limit(name: &'static str, value: &'static str) -> Flag {
     }
 }
 
-super::entry!(Entry {
-    task: "generate",
-    pick: Pick::Plain,
+super::serve_entry!("generate" {
     flags: &[
         Flag::switch("--guided"),
         super::bounded::MODE,
@@ -208,14 +206,16 @@ pub(crate) fn warm_prefill_rows(chunk: usize) -> Vec<usize> {
         return Vec::new();
     }
     let mut rows = vec![chunk];
-    for r in [1024, 512, 256, 128, 64, 48, 32] {
+    for r in [
+        12288, 8192, 6144, 4096, 3072, 2048, 1792, 1536, 1280, 1024, 768, 512, 256, 224, 192, 160,
+        128, 96, 64, 56, 48, 40, 32, 24, 16,
+    ] {
         if r < chunk && !rows.contains(&r) {
             rows.push(r);
         }
     }
     rows
 }
-
 /// Distinct decode row buckets to warm at boot.
 #[cfg(test)]
 pub(crate) fn warm_rows(slots: usize, extra_rows: Option<usize>) -> Vec<usize> {
@@ -350,12 +350,9 @@ pub(crate) fn spec_warm_rows(
     suffix_max: usize,
     suffix_cap: usize,
 ) -> usize {
-    let base = slots.saturating_mul(draft_k.saturating_add(1)).min(own);
-    let high = if suffix_max > 0 {
-        suffix_max.saturating_add(1).min(suffix_cap)
-    } else {
-        0
-    };
+    let k1 = draft_k.saturating_add(1);
+    let base = slots.saturating_mul(k1).min(own.max(suffix_cap));
+    let high = usize::from(suffix_max > 0) * suffix_max.saturating_add(1).min(suffix_cap);
     base.max(high)
 }
 
@@ -580,11 +577,6 @@ impl Source<'_> {
         })?;
         engine.building(progress.root());
         let sizing = engine.device().contains("sizing");
-        if let Some(ple) = self.ple.clone() {
-            let mut store = PleStore::open(ple).map_err(|e| format!("ple store: {e}"))?;
-            let _ = (!sizing).then(|| store.prewarm_direct());
-            engine.set_ple(store);
-        }
         if !lazy {
             if !o.ranks.alone() && !sizing {
                 engine.ready().map_err(|e| e.to_string())?;
@@ -592,6 +584,11 @@ impl Source<'_> {
             self.weights
                 .load_engine(&mut engine, progress, count)
                 .map_err(|e| e.to_string())?;
+        }
+        if let Some(ple) = self.ple.clone() {
+            let mut store = PleStore::open(ple).map_err(|e| format!("ple store: {e}"))?;
+            let _ = (!sizing).then(|| store.prewarm_direct());
+            engine.set_ple(store);
         }
         // Any rank's KV failure fails every rank's sync.
         let kv_on = if let Some(cfg) = self.bounded {

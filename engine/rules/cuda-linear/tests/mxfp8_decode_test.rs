@@ -2,21 +2,19 @@
 
 mod common;
 
-use tessera_rule_cases::testing::{
-    cuda::cuda_settings, cuda::cuda_sized, cuda::ref_out, cuda::step_entry, cuda::step_text, names,
-};
-
-use tessera_cuda_linear as _;
-use tessera_device_linear as _;
-
 use common::{
     Epi, act_in, assert_close, avoids, cuda_gb10, gpu_out, lin_graph, rand_tensor, with_knobs,
 };
+use tessera_cuda_linear as _;
+use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Graph};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Device, Pins, Platform, Settings, Shape, lower};
+use tessera_rule_cases::testing::{
+    cuda::cuda_settings, cuda::cuda_sized, cuda::ref_out, cuda::step_entry, cuda::step_text, names,
+};
 use tessera_testkit::Noise;
 
 fn mxfp8_dev(gb10: &Platform, bf16: bool) -> Device {
@@ -218,6 +216,7 @@ fn mxfp8_decode_cuda_parity() {
         ((1, 7168, 3584, "cuda_mxfp8_dec_wide_m1"), false),
         ((2, 7168, 3584, "cuda_mxfp8_dec_wide_m2"), true),
         ((2, 1024, 1280, "cuda_mxfp8_dec_wide_m2"), false),
+        ((4, 1024, 1280, "cuda_mxfp8_dec_wide_m4"), false),
         ((3, 1024, 2048, "cuda_mxfp8_dec_wide_m3"), false),
         ((4, 1024, 2048, "cuda_mxfp8_dec_wide_m4"), false),
         ((2, 256, 2304, "cuda_mxfp8_dec_nar4_m2"), false),

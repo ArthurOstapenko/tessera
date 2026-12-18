@@ -437,7 +437,9 @@ pub(crate) fn fma_row_at(level: Level, acc: &mut [f32], x: &[f32], w: &[f32]) {
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn exp_neon(z: std::arch::aarch64::float32x4_t) -> std::arch::aarch64::float32x4_t {
+pub(crate) unsafe fn exp_neon(
+    z: std::arch::aarch64::float32x4_t,
+) -> std::arch::aarch64::float32x4_t {
     use std::arch::aarch64::*;
     // SAFETY: aarch64 always has NEON.
     unsafe {
@@ -486,36 +488,67 @@ unsafe fn silu_neon(out: &mut [f32], sigmoid_only: bool) {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[inline]
-fn exp_avx2(z: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
-    use std::arch::x86_64::*;
-    let k = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(
-        z,
-        _mm256_set1_ps(std::f32::consts::LOG2_E),
-    ));
-    let f = _mm256_fnmadd_ps(
-        k,
-        _mm256_set1_ps(1.428_606_8e-6),
-        _mm256_fnmadd_ps(k, _mm256_set1_ps(0.693_145_75), z),
-    );
-    let one = _mm256_set1_ps(1.0);
-    let mut q = _mm256_fmadd_ps(
-        _mm256_set1_ps(0.001_388_888_9),
-        f,
-        _mm256_set1_ps(0.008_333_334),
-    );
-    q = _mm256_fmadd_ps(q, f, _mm256_set1_ps(0.041_666_668));
-    q = _mm256_fmadd_ps(q, f, _mm256_set1_ps(0.166_666_67));
-    q = _mm256_fmadd_ps(q, f, _mm256_set1_ps(0.5));
-    q = _mm256_fmadd_ps(q, f, one);
-    q = _mm256_fmadd_ps(q, f, one);
-    let exp_i = _mm256_slli_epi32::<23>(_mm256_add_epi32(
-        _mm256_cvtps_epi32(k),
-        _mm256_set1_epi32(127),
-    ));
-    _mm256_mul_ps(q, _mm256_castsi256_ps(exp_i))
+macro_rules! impl_exp_x86 {
+    (
+        $name:ident, $feat:literal, $vec:ty,
+        $set1:ident, $set1_i:ident, $mul:ident, $fnma:ident, $fma:ident,
+        $round:ident, $cvt:ident, $add_i:ident, $slli:ident, $cast:ident
+    ) => {
+        #[target_feature(enable = $feat)]
+        #[inline]
+        pub(crate) fn $name(z: $vec) -> $vec {
+            use std::arch::x86_64::*;
+            let k = $round::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>($mul(
+                z,
+                $set1(std::f32::consts::LOG2_E),
+            ));
+            let f = $fnma(k, $set1(1.428_606_8e-6), $fnma(k, $set1(0.693_145_75), z));
+            let one = $set1(1.0);
+            let mut q = $fma($set1(0.001_388_888_9), f, $set1(0.008_333_334));
+            q = $fma(q, f, $set1(0.041_666_668));
+            q = $fma(q, f, $set1(0.166_666_67));
+            q = $fma(q, f, $set1(0.5));
+            q = $fma(q, f, one);
+            q = $fma(q, f, one);
+            let exp_i = $slli::<23>($add_i($cvt(k), $set1_i(127)));
+            $mul(q, $cast(exp_i))
+        }
+    };
 }
+
+#[cfg(target_arch = "x86_64")]
+impl_exp_x86!(
+    exp_avx2,
+    "avx2,fma",
+    std::arch::x86_64::__m256,
+    _mm256_set1_ps,
+    _mm256_set1_epi32,
+    _mm256_mul_ps,
+    _mm256_fnmadd_ps,
+    _mm256_fmadd_ps,
+    _mm256_round_ps,
+    _mm256_cvtps_epi32,
+    _mm256_add_epi32,
+    _mm256_slli_epi32,
+    _mm256_castsi256_ps
+);
+
+#[cfg(target_arch = "x86_64")]
+impl_exp_x86!(
+    exp_avx512,
+    "avx512f,fma",
+    std::arch::x86_64::__m512,
+    _mm512_set1_ps,
+    _mm512_set1_epi32,
+    _mm512_mul_ps,
+    _mm512_fnmadd_ps,
+    _mm512_fmadd_ps,
+    _mm512_roundscale_ps,
+    _mm512_cvtps_epi32,
+    _mm512_add_epi32,
+    _mm512_slli_epi32,
+    _mm512_castsi512_ps
+);
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
@@ -783,6 +816,30 @@ unsafe fn pack(w: &[&[f32]], packed: &mut [f32]) {
     }
 }
 
+/// Stack row-slice helper avoiding heap allocations for `<= 64` rows.
+#[inline]
+fn with_row_slices<'a, F: FnMut(&[&'a [f32]])>(
+    x: &[&'a [f32]],
+    start: usize,
+    end: usize,
+    mut f: F,
+) {
+    if start == 0 && end == x[0].len() {
+        f(x);
+        return;
+    }
+    if x.len() <= 64 {
+        let mut buf: [&[f32]; 64] = [&[]; 64];
+        for (dst, src) in buf.iter_mut().zip(x) {
+            *dst = &src[start..end];
+        }
+        f(&buf[..x.len()]);
+    } else {
+        let xs: Vec<&[f32]> = x.iter().map(|r| &r[start..end]).collect();
+        f(&xs);
+    }
+}
+
 /// Packs up to `cols` weight rows into `[k][WIDE]` panels.
 pub(crate) fn pack_panel_cols(
     level: Level,
@@ -805,7 +862,7 @@ pub(crate) fn pack_panel_cols(
         let _ = cols;
         for start in (0..k).step_by(PANEL) {
             let end = (start + PANEL).min(k);
-            let ws: Vec<&[f32]> = w.iter().map(|r| &r[start..end]).collect();
+            let ws: [&[f32]; WIDE] = std::array::from_fn(|i| &w[i][start..end]);
             // SAFETY: `Level::all` found AVX2.
             unsafe { pack(&ws, &mut packed[start * WIDE..end * WIDE]) };
         }
@@ -826,31 +883,29 @@ pub(crate) fn panel_packed_cols(
     let k = packed.len() / WIDE;
     #[cfg(target_arch = "aarch64")]
     if level == Level::Neon && !x.is_empty() {
-        let mut xs = Vec::with_capacity(x.len());
         for start in (0..k).step_by(PANEL) {
             let end = (start + PANEL).min(k);
-            xs.clear();
-            xs.extend(x.iter().map(|r| &r[start..end]));
-            crate::neon::panel_cols(&xs, &packed[start * WIDE..end * WIDE], acc, cols);
+            let p = &packed[start * WIDE..end * WIDE];
+            with_row_slices(x, start, end, |xs| {
+                crate::neon::panel_cols(xs, p, acc, cols);
+            });
         }
         return true;
     }
     #[cfg(target_arch = "x86_64")]
     if level != Level::Base && !x.is_empty() {
-        let mut xs = Vec::with_capacity(x.len());
         for start in (0..k).step_by(PANEL) {
             let end = (start + PANEL).min(k);
-            xs.clear();
-            xs.extend(x.iter().map(|r| &r[start..end]));
-            // SAFETY: `Level::all` found the features.
-            unsafe {
-                match level {
-                    Level::Avx512 => {
-                        avx512::panel_cols(&xs, &packed[start * WIDE..end * WIDE], acc, cols)
+            let p = &packed[start * WIDE..end * WIDE];
+            with_row_slices(x, start, end, |xs| {
+                // SAFETY: `Level::all` found the features.
+                unsafe {
+                    match level {
+                        Level::Avx512 => avx512::panel_cols(xs, p, acc, cols),
+                        _ => avx2::panel_cols(xs, p, acc, cols),
                     }
-                    _ => avx2::panel_cols(&xs, &packed[start * WIDE..end * WIDE], acc, cols),
                 }
-            }
+            });
         }
         return true;
     }

@@ -374,7 +374,7 @@ fn all_reduce(num: &Numerics, parts: &[Tensor]) -> Result<Tensor, Error> {
         };
         sum = Some(match sum {
             None => p,
-            Some(s) => cpu::stage(num, &Stage::Add, &s, Some(&p))?,
+            Some(s) => cpu::stage(num, &Stage::Add, &s, Some(&p), (0, 0))?,
         });
     }
     sum.ok_or_else(|| Error::Mismatch("a sum over no ranks".into()))
@@ -392,11 +392,12 @@ fn scatter(sum: &Tensor, parts: &Parts) -> Vec<Tensor> {
 fn gather_rows(parts: &[Tensor]) -> Result<Tensor, Error> {
     let mut shape = parts[0].shape.clone();
     shape[0] = parts.iter().map(|p| p.shape[0]).sum();
+    let dtype = parts[0].dtype();
     let mut all = Vec::new();
     for p in parts {
-        all.extend_from_slice(p.floats()?);
+        all.extend_from_slice(p.bytes());
     }
-    Ok(Tensor::f32(shape, all))
+    Ok(Tensor::from_bytes(shape, dtype, &all))
 }
 
 /// `args`, with whole ones cut to rank `r`'s rows.
@@ -514,12 +515,12 @@ fn run_on(
         }
         shares.push(own);
     }
-    let ctx = |r: usize, first: usize| Context {
+    let ctx = |r: usize, share: (usize, usize)| Context {
         sizes: &sizes,
         entry,
         inputs,
         weights: &shares[r],
-        first,
+        share,
     };
     let picked = picked(g, &needed, e.outputs.iter().map(|o| o.node));
     let order = order(g, &needed, &picked);
@@ -625,6 +626,25 @@ fn run_on(
                         crate::hca::hca_rows(*h, &args, s.1)
                     })?
                 }
+                Op::PoolKv(p) if p.state.is_some() => {
+                    let a = [args[0], args[1], args[2], args[3], args[4]];
+                    state_op(g, &sizes, parts, store, &outs, r, n, p.state, |s| {
+                        crate::sparse::pool_kv_rows(*p, a, s.1)
+                    })?
+                }
+                Op::CacheComp(c) => {
+                    if r > 0 && n.ty.placement == Placement::Replicated {
+                        outs[0].clone()
+                    } else {
+                        let sh = sizes.shape(&g.kept[c.kept as usize].shape)?;
+                        let a = [args[0], args[1], args[2]];
+                        store.rank(r).state_rows(
+                            c.kept as usize,
+                            [sh[0], sh[1], sh[2]],
+                            |ctx, buf| crate::sparse::cache_comp_rows(*c, a, sh[0], ctx, buf),
+                        )?
+                    }
+                }
                 Op::GroupIndex(gi) if gi.raw_state.is_some() => {
                     if r > 0 && n.ty.placement == Placement::Replicated {
                         outs[0].clone()
@@ -696,10 +716,10 @@ fn run_on(
                                 qsa::qsa_rows_cached(q, a, ids, mr_full.as_ref(), c, bk)
                             })?
                         } else {
-                            ctx(r, first).eval(&num, &n.op, &args)?
+                            ctx(r, (first, whole_col)).eval(&num, &n.op, &args)?
                         }
                     } else {
-                        ctx(r, first).eval(&num, &n.op, &args)?
+                        ctx(r, (first, whole_col)).eval(&num, &n.op, &args)?
                     }
                 }
                 Op::Select(Select::TopK { .. }) => {
@@ -711,9 +731,9 @@ fn run_on(
                 }
                 Op::Row(row) if joins(row).is_some() => {
                     let at = joins(row).expect("found");
-                    ctx(r, 0).stages(&num, &row.0[..at], &args)?
+                    ctx(r, (first, whole_col)).stages(&num, &row.0[..at], &args)?
                 }
-                op => ctx(r, first).eval(&num, op, &args)?,
+                op => ctx(r, (first, whole_col)).eval(&num, op, &args)?,
             });
         }
         if let Op::Row(row) = &n.op
@@ -729,7 +749,7 @@ fn run_on(
             let rest = &row.0[at + 1..];
             // Stages past the sum are operand-free.
             outs = (0..ranks)
-                .map(|r| ctx(r, 0).stages(&num, rest, &[&sums[r]]))
+                .map(|r| ctx(r, (0, 0)).stages(&num, rest, &[&sums[r]]))
                 .collect::<Result<_, _>>()?;
         }
         for (r, out) in outs.into_iter().enumerate() {
@@ -773,9 +793,9 @@ fn split_range(
     parts: &Parts,
     r: usize,
 ) -> Result<(usize, usize), Error> {
-    if matches!(n.op, Op::Select(Select::TopK { .. } | Select::Take))
-        && let Some(x) = n.args.first().map(|a| g.node(*a))
-    {
+    let has_share = matches!(&n.op, Op::Select(Select::TopK { .. } | Select::Take))
+        || matches!(&n.op, Op::Row(r) if r.0.contains(&Stage::Allow));
+    if has_share && let Some(x) = n.args.first().map(|a| g.node(*a)) {
         let last = x.ty.rank().saturating_sub(1) as u32;
         let whole = *sizes.shape(&x.ty.shape)?.last().unwrap_or(&0);
         if let Placement::Split { axis, groups } = x.ty.placement
@@ -870,8 +890,8 @@ struct Context<'a> {
     entry: usize,
     inputs: &'a [Tensor],
     weights: &'a [Cow<'a, Tensor>],
-    /// This rank's first row of a routed table.
-    first: usize,
+    /// This rank's `(first, whole)` share on a split axis.
+    share: (usize, usize),
 }
 
 impl Context<'_> {
@@ -907,7 +927,9 @@ impl Context<'_> {
                 cpu::attend(num, a, [args[0], args[1], args[2]], keys, extra)
             }
             Op::Conv(c) => cpu::conv(args[0], args[1], c.dilation as usize),
-            Op::Delta(d) => cpu::delta(num, d, [args[0], args[1], args[2], args[3], args[4]]),
+            Op::Delta(d) => {
+                crate::cpu_tree::delta(num, d, [args[0], args[1], args[2], args[3], args[4]])
+            }
             Op::Ssm(_) => crate::ssm::ssm(num, [args[0], args[1], args[2], args[3], args[4]]),
             Op::GroupIndex(gi) => crate::group_index::group_index(
                 *gi,
@@ -916,6 +938,10 @@ impl Context<'_> {
                 ],
             ),
             Op::Hca(h) => crate::hca::hca(*h, args),
+            Op::PoolKv(p) => crate::sparse::pool_kv(*p, [args[0], args[1], args[2]]),
+            Op::SparseIndex(s) => crate::sparse::sparse_index(*s, args),
+            Op::DualAttend(d) => crate::sparse::dual_attend(*d, args),
+            Op::CacheComp(_) => lacks("kept rows outside a launch"),
             Op::Qsa(q) if q.ragged => {
                 let mrope = q.mrope_arg().map(|i| args[i]);
                 qsa::qsa_rows(q, [args[0], args[1], args[2]], [args[3], args[4]], mrope)
@@ -926,8 +952,8 @@ impl Context<'_> {
             }
             Op::Mask(mask) => cpu::masked(*mask, args[0]),
             Op::Row(row) => self.stages(num, &row.0, args),
-            Op::Select(Select::Gather) => cpu::gather(args[0], args[1], self.first),
-            Op::Select(Select::Take) => cpu::take(args[0], args[1], self.first),
+            Op::Select(Select::Gather) => cpu::gather(args[0], args[1], self.share.0),
+            Op::Select(Select::Take) => cpu::take(args[0], args[1], self.share.0),
             Op::Select(Select::TopK { k }) => {
                 let width = args[0].rows().1;
                 cpu::top_k(args[0], self.sizes.expr(k)?, 0, width)
@@ -949,7 +975,7 @@ impl Context<'_> {
         let mut rest = args[1..].iter();
         for s in stages {
             let operand = (s.operands() == 1).then(|| *rest.next().expect("verified"));
-            x = cpu::stage(num, s, &x, operand)?;
+            x = cpu::stage(num, s, &x, operand, self.share)?;
         }
         Ok(x)
     }

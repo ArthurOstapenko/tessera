@@ -45,12 +45,12 @@ TESSERA_FN float mk_dot8(float a, uint2 qw, float sc, float4 xa, float4 xb) {
                    mk_scale2(mma::w8x2_to_f32x2(qw.y >> 16u), sc), xb);
 }
 TESSERA_FN float4 mk_ld_x4_bf16(const u16* __restrict__ p) {
-    uint2 h = *reinterpret_cast<const uint2*>(p);
+    uint2 h = __ldg(reinterpret_cast<const uint2*>(p));
     return make_float4(__uint_as_float(h.x << 16u), __uint_as_float(h.x & 0xFFFF0000u),
                        __uint_as_float(h.y << 16u), __uint_as_float(h.y & 0xFFFF0000u));
 }
 TESSERA_FN void mk_ld_x8_bf16(const u16* __restrict__ p, float4& a, float4& b) {
-    uint4 h = *reinterpret_cast<const uint4*>(p);
+    uint4 h = __ldg(reinterpret_cast<const uint4*>(p));
     a = make_float4(__uint_as_float(h.x << 16u), __uint_as_float(h.x & 0xFFFF0000u),
                     __uint_as_float(h.y << 16u), __uint_as_float(h.y & 0xFFFF0000u));
     b = make_float4(__uint_as_float(h.z << 16u), __uint_as_float(h.z & 0xFFFF0000u),
@@ -96,7 +96,7 @@ TESSERA_FN void mk_stream_row(float acc[RM], u32* sm_u32, const u8* __restrict__
     uint4 cur0, cur1;
     auto ld_full = [&](u32 ch, uint4& d0, uint4& d1) {
         u64 p = u64(ch) * 528ull;
-        d0 = lu_ld_evict4(w_a + p + u64(lane << 4u), pol);
+        d0 = mk_ld_stream4(w_a + p + u64(lane << 4u), pol);
         if (lane < tail_lanes) d1 = mk_ld_evict4_safe(w_a, p + 512ull + u64(lane << 4u), w_rem, pol);
     };
     auto ld_tail = [&](uint4& d0) {
@@ -117,7 +117,7 @@ TESSERA_FN void mk_stream_row(float acc[RM], u32* sm_u32, const u8* __restrict__
             if (lane < tail_lanes) *reinterpret_cast<uint4*>(sm_u32 + 128u + (lane << 2u)) = cur1;
         } else {
             u64 p = u64(ch) * 528ull;
-            *reinterpret_cast<uint4*>(sm_u32 + (lane << 2u)) = lu_ld_evict4(w_a + p + u64(lane << 4u), pol);
+            *reinterpret_cast<uint4*>(sm_u32 + (lane << 2u)) = mk_ld_stream4(w_a + p + u64(lane << 4u), pol);
             if (lane < tail_lanes)
                 *reinterpret_cast<uint4*>(sm_u32 + 128u + (lane << 2u)) =
                     mk_ld_evict4_safe(w_a, p + 512ull + u64(lane << 4u), w_rem, pol);
@@ -154,22 +154,83 @@ template <bool HC_MIX, u32 RM>
 TESSERA_FN void mk_stream(const u8* __restrict__ x, const u8* __restrict__ w,
                           const u8* __restrict__ hn, u8* __restrict__ out, u32 m, u32 out_cols,
                           u32 k, u32 hc, u32 flags) {
-    __shared__ __align__(16) u32 sm_buf[MK_STR_WARPS][136];
-    u32 warp = threadIdx.x >> 5u, col = blockIdx.x * MK_STR_WARPS + warp, m0 = blockIdx.y * RM;
+    constexpr bool M1_PAIR = (!HC_MIX && RM == 1u);
+    constexpr u32 SM_W = M1_PAIR ? 304u : 136u;
+    __shared__ __align__(16) u32 sm_buf[MK_STR_WARPS][SM_W];
+    u32 warp = threadIdx.x >> 5u, m0 = blockIdx.y * RM;
+    u32 col = (blockIdx.x * MK_STR_WARPS + warp) << (M1_PAIR ? 1u : 0u);
     if (col >= out_cols || m0 >= m) return;
-    u32 lane = threadIdx.x & 31u, active_m = (RM == 1u) ? 1u : min(RM, m - m0), nblk = k >> 5u;
-    u64 row_bytes = u64(nblk) * 33ull;
-    u32 streams = HC_MIX ? hc : 1u, total_w_rows = streams * out_cols;
-    u64 w_total = u64(total_w_rows) * row_bytes, pol = lu_evict_pol();
-    bool x_bf16 = (flags & MK_X_BF16) != 0u, hn_bf16 = (flags & MK_HN_BF16) != 0u,
-         y_bf16 = (flags & MK_Y_BF16) != 0u, reg_x = (HC_MIX && RM == 1u) && (nblk <= 16u);
+    u32 lane = threadIdx.x & 31u, nblk = k >> 5u, streams = HC_MIX ? hc : 1u, total_w_rows = streams * out_cols;
+    u64 row_bytes = u64(nblk) * 33ull, w_total = u64(total_w_rows) * row_bytes, pol = lu_evict_pol();
+    bool x_bf16 = (flags & MK_X_BF16) != 0u, y_bf16 = (flags & MK_Y_BF16) != 0u;
     const u8* x_base = x + u64(m0) * u64(k) * (x_bf16 ? 2ull : 4ull);
     u32* sm_u32 = sm_buf[warp];
-    float4 rx0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), rx1 = rx0, rx2 = rx0, rx3 = rx0;
     auto ld_x8 = [&](u32 c, float4& a, float4& b) {
         if (x_bf16) mk_ld_x8_bf16(reinterpret_cast<const u16*>(x_base) + c, a, b);
         else { const float* xf = reinterpret_cast<const float*>(x_base) + c; a = *reinterpret_cast<const float4*>(xf); b = *reinterpret_cast<const float4*>(xf + 4u); }
     };
+    if constexpr (M1_PAIR) {
+        bool has_r1 = (col + 1u < out_cols);
+        if (nblk <= 18u && has_r1) {
+            u64 row_off = u64(col) * row_bytes, w0_a = row_off & ~15ull, w_rem = w_total - w0_a;
+            u32 phase = u32(row_off & 15ull), rb32 = u32(row_bytes), nvecs = (phase + (rb32 << 1u) + 15u) >> 4u;
+            const u8* wa = w + w0_a;
+            bool safe = (row_off + (row_bytes << 1u) + 16ull <= w_total);
+            auto ld_v = [&](u32 vi) {
+                u64 off = u64(vi) << 4u;
+                return safe ? mk_ld_stream4(wa + off, pol) : mk_ld_evict4_safe(wa, off, w_rem, pol);
+            };
+            if ((flags & MK_EARLY) == 0u) TESSERA_PDL();
+            uint4 v0 = (lane < nvecs) ? ld_v(lane) : make_uint4(0u, 0u, 0u, 0u);
+            uint4 v1 = (lane + 32u < nvecs) ? ld_v(lane + 32u) : make_uint4(0u, 0u, 0u, 0u);
+            uint4 v2 = (lane + 64u < nvecs) ? ld_v(lane + 64u) : make_uint4(0u, 0u, 0u, 0u);
+            if ((flags & MK_EARLY) != 0u) TESSERA_PDL();
+            if (lane < nvecs) *reinterpret_cast<uint4*>(sm_u32 + (lane << 2u)) = v0;
+            if (lane + 32u < nvecs) *reinterpret_cast<uint4*>(sm_u32 + ((lane + 32u) << 2u)) = v1;
+            if (lane + 64u < nvecs) *reinterpret_cast<uint4*>(sm_u32 + ((lane + 64u) << 2u)) = v2;
+            __syncwarp();
+            const u8* sm_u8 = reinterpret_cast<const u8*>(sm_u32);
+            float acc0 = 0.0f, acc1 = 0.0f;
+            u32 lb = lane >> 2u, sub_q = 1u + ((lane & 3u) << 3u);
+#pragma unroll
+            for (u32 step = 0u; step < 2u; step++) {
+                u32 bi = step * 8u + lb;
+                if (bi < nblk) {
+                    float4 xa, xb;
+                    ld_x8((step << 8u) + (lane << 3u), xa, xb);
+                    u32 b0 = phase + bi * 33u, q0 = b0 + sub_q, b1 = b0 + rb32, q1 = b1 + sub_q;
+                    acc0 = mk_dot8(acc0, mk_ld_sm2(sm_u32, q0 >> 2u, (q0 & 3u) << 3u), lu_e8m0(sm_u8[b0]), xa, xb);
+                    acc1 = mk_dot8(acc1, mk_ld_sm2(sm_u32, q1 >> 2u, (q1 & 3u) << 3u), lu_e8m0(sm_u8[b1]), xa, xb);
+                }
+            }
+            if (nblk > 16u && lane < 16u) {
+                u32 is_r1 = lane >> 3u, bi = 16u + ((lane & 7u) >> 2u);
+                if (bi < nblk) {
+                    u32 bo = phase + bi * 33u + (is_r1 ? rb32 : 0u), qo = bo + 1u + ((lane & 3u) << 3u);
+                    float4 xa, xb;
+                    ld_x8((bi << 5u) + ((lane & 3u) << 3u), xa, xb);
+                    float d = mk_dot8(0.0f, mk_ld_sm2(sm_u32, qo >> 2u, (qo & 3u) << 3u), lu_e8m0(sm_u8[bo]), xa, xb);
+                    if (is_r1) acc1 += d; else acc0 += d;
+                }
+            }
+            acc0 = lu_warp_sum(acc0); acc1 = lu_warp_sum(acc1);
+            if (lane == 0u) mk_st_e2(out, u64(m0) * u64(out_cols) + u64(col), acc0, acc1, y_bf16);
+            return;
+        }
+        bool early = (flags & MK_EARLY) != 0u;
+        for (u32 c = 0u; c < (has_r1 ? 2u : 1u); c++) {
+            u32 rc = col + c;
+            u64 row_off = u64(rc) * row_bytes, w0_a = row_off & ~15ull, w_rem = w_total - w0_a;
+            float acc[1] = {0.0f};
+            mk_stream_row<true, 1u>(acc, sm_u32, x_base, w + w0_a, x_bf16, u32(row_off & 15ull), w_rem, nblk, k, 1u, lane, pol, early);
+            float v = lu_warp_sum(acc[0]);
+            if (lane == 0u) mk_st_e(out, u64(m0) * u64(out_cols) + u64(rc), v, y_bf16);
+        }
+        return;
+    }
+    u32 active_m = (RM == 1u) ? 1u : min(RM, m - m0);
+    bool hn_bf16 = (flags & MK_HN_BF16) != 0u, reg_x = (HC_MIX && RM == 1u) && (nblk <= 16u);
+    float4 rx0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), rx1 = rx0, rx2 = rx0, rx3 = rx0;
     if constexpr (HC_MIX && RM <= 4u) {
         if (nblk <= 8u && streams <= 4u) {
             uint4 wv[4]; u32 ph[4];

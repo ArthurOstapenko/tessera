@@ -35,23 +35,38 @@ mod intake_test;
 #[cfg(test)]
 mod priority_test;
 
-crate::adopt! {
-    /// Every task entry linked into this server.
-    pub static SERVE_ENTRIES: ByName<Entry>, key Entry::key;
+tessera_frontend_registry::registry! {
+    /// Every serve task entry, by task and pick.
+    pub static SERVE_ENTRIES: ByName<Entry>;
 }
 
-/// Registers a serve task entry.
-macro_rules! entry {
-    ($entry:expr) => {
-        const _: () = {
-            $crate::scatter! {
-                #[scatter($crate::task::SERVE_ENTRIES)]
-                static ENTRY: $crate::task::Entry = $entry;
+/// Registers a serve task entry by its task and pick.
+macro_rules! serve_entry {
+    ($task:literal { $($body:tt)* }) => {
+        $crate::task::serve_entry!(@entry $task, $task, Plain, $($body)*);
+    };
+    ($task:literal given [$($flag:literal),+] { $($body:tt)* }) => {
+        $crate::task::serve_entry!(
+            @entry concat!($task $(, " ", $flag)+), $task, Given(&[$($flag),+]), $($body)*
+        );
+    };
+    ($task:literal class $class:literal { $($body:tt)* }) => {
+        $crate::task::serve_entry!(
+            @entry concat!($task, " class ", $class), $task, Class($class), $($body)*
+        );
+    };
+    (@entry $key:expr, $task:literal, $pick:ident $(($($arg:tt)*))?, $($body:tt)*) => {
+        tessera_frontend_registry::register! {
+            [$crate::task::SERVE_ENTRIES]: ByName<$crate::task::Entry>,
+            $key => $crate::task::Entry {
+                task: $task,
+                pick: $crate::task::Pick::$pick $(($($arg)*))?,
+                $($body)*
             }
-        };
+        }
     };
 }
-pub(crate) use entry;
+pub(crate) use serve_entry;
 
 /// One flag an entry owns.
 pub struct Flag {
@@ -123,17 +138,6 @@ pub struct Entry {
     pub flags: &'static [Flag],
     /// Fills the slot, then serves until the process ends.
     pub open: fn(&Load, Settings) -> Result<(), String>,
-}
-
-impl Entry {
-    /// The task, then what picks this entry.
-    fn key(&self) -> String {
-        match self.pick {
-            Pick::Plain => self.task.to_string(),
-            Pick::Given(flags) => format!("{} {}", self.task, flags.join(" ")),
-            Pick::Class(class) => format!("{} class {class}", self.task),
-        }
-    }
 }
 
 /// The options, model name and slot an entry loads into.
@@ -292,7 +296,7 @@ impl<'a> Load<'a> {
 
 /// Registered entries in deterministic usage order.
 pub fn sorted() -> Vec<&'static Entry> {
-    let mut out: Vec<&'static Entry> = SERVE_ENTRIES.iter().collect();
+    let mut out: Vec<&'static Entry> = SERVE_ENTRIES.iter().map(|e| &e.value).collect();
     out.sort_by_key(|e| {
         let pick = match e.pick {
             Pick::Plain => (0, ""),
@@ -344,6 +348,89 @@ pub(crate) fn usage() -> String {
         out += " ";
         out += &flag.usage();
     }
+    out
+}
+
+/// Registered `/v1/` routes for `task`.
+fn endpoints_of(task: &str) -> Vec<&'static str> {
+    let workload = match task {
+        "generate" => "llm",
+        other => other,
+    };
+    let mut paths: Vec<&'static str> = tessera_routes::ROUTES
+        .iter()
+        .filter(|r| {
+            r.workload == Some(workload) && r.path.starts_with("/v1/") && !r.path.ends_with('/')
+        })
+        .map(|r| r.path)
+        .collect();
+    paths.sort_unstable();
+    paths.dedup();
+    paths
+}
+
+/// Appends `items` wrapped at 88 columns with `indent`.
+fn wrap_items(out: &mut String, indent: &str, items: &[String]) {
+    let mut line = String::new();
+    for item in items {
+        if !line.is_empty() && indent.len() + line.len() + 1 + item.len() > 88 {
+            out.push_str(indent);
+            out.push_str(&line);
+            out.push('\n');
+            line.clear();
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(item);
+    }
+    if !line.is_empty() {
+        out.push_str(indent);
+        out.push_str(&line);
+        out.push('\n');
+    }
+}
+
+/// Grouped help text for `serve`, organized by endpoint.
+pub(crate) fn help() -> String {
+    use crate::start::{ENGINE_FLAGS, GENERATE_FLAGS, SERVER_FLAGS};
+    let mut out = String::from(
+        "usage: serve [flags]\n\nStart or run a model as an OpenAI-compatible server.\n",
+    );
+    let mut server: Vec<String> = SERVER_FLAGS.iter().map(|s| (*s).into()).collect();
+    server.push(format!("[--task {}]", names().join("|")));
+    out.push_str("\nserver:\n");
+    wrap_items(&mut out, "  ", &server);
+
+    let engine: Vec<String> = ENGINE_FLAGS.iter().map(|s| (*s).into()).collect();
+    out.push_str("\nmodel & engine:\n");
+    wrap_items(&mut out, "  ", &engine);
+
+    out.push_str("\ndistributed:\n  ");
+    out.push_str(crate::ranks::FLAGS);
+    out.push('\n');
+
+    out.push_str("\nendpoint flags:\n");
+    for task in names() {
+        let mut items: Vec<String> = Vec::new();
+        if task == "generate" {
+            items.extend(GENERATE_FLAGS.iter().map(|s| (*s).into()));
+        }
+        for flag in flags_of(task) {
+            items.push(flag.usage());
+        }
+        if items.is_empty() {
+            continue;
+        }
+        let routes = endpoints_of(task);
+        if routes.is_empty() {
+            out.push_str(&format!("\n  --task {task}:\n"));
+        } else {
+            out.push_str(&format!("\n  {} (--task {task}):\n", routes.join(", ")));
+        }
+        wrap_items(&mut out, "    ", &items);
+    }
+    out.push_str("\nserve reads model sampling defaults when available; use --sampling-defaults greedy for deterministic evaluation.\n");
     out
 }
 
@@ -416,7 +503,7 @@ pub(super) fn forward_lower(load: &Load) -> tessera_tasks::flow::Lower {
     }
 }
 
-/// Refuses `--script` unless `entry` owns that flag.
+/// Validates task-specific flag rules before opening an entry.
 pub(crate) fn hooks(options: &Options, entry: &Entry) -> Result<(), String> {
     let takes = entry.flags.iter().any(|f| f.name == "--script");
     if options.given.contains_key("--script") && !takes {
@@ -425,7 +512,37 @@ pub(crate) fn hooks(options: &Options, entry: &Entry) -> Result<(), String> {
             entry.task
         ));
     }
+    let has_drafter = matches!(
+        entry.pick,
+        Pick::Given(flags) if flags.contains(&"--draft") || flags.contains(&"--mtp")
+    );
+    if !has_drafter {
+        reject_draft_head(options, "requires a headed drafter (`--draft` or `--mtp`)")?;
+    }
     Ok(())
+}
+
+/// Refuses non-native `--draft-head-dtype` without a headed drafter.
+pub(super) fn reject_draft_head(options: &Options, why: &str) -> Result<(), String> {
+    if let Some(form) = options.config.draft_head().filter(|&f| f != "native") {
+        return Err(format!("--draft-head-dtype `{form}` unsupported: {why}"));
+    }
+    Ok(())
+}
+
+/// Builds a drafter recipe, preserving explicit draft head pins.
+pub(super) fn headed_draft_recipe(
+    o: &Options,
+    pins: tessera_engine::Pins,
+    base: tessera_engine::Recipe,
+) -> tessera_engine::Recipe {
+    let head = [tessera_engine::PathSeg::Field("head".into())];
+    let want = pins.form(&head);
+    let mut recipe = generate::draft_recipe(o, pins, base);
+    if o.config.draft_head().is_some() && recipe.pins.form(&head).name() != want.name() {
+        recipe.pins = recipe.pins.pin("head", want);
+    }
+    recipe
 }
 
 /// Applies overlays, then repacks target weights for dtype overrides.

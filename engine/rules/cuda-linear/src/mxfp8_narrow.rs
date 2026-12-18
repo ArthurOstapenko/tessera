@@ -56,7 +56,7 @@ fn load_hint_for(hint: Option<usize>, chip: &str) -> usize {
     guess = GUESS * 0.1,
     order = Order::PerConfig,
     needs = needs(Backend::Cuda, self.smem(), self.cfg[0] * 32),
-    accepts = kernel_accepts,
+    accepts = input == 0 && plain_bf16(form) == Some(self.x_bf16) || (1..=self.count as usize).contains(&input) && form.name() == self.form.name(),
     emits = x_accepts(self.y_bf16, form),
     emits_at = output >= self.count as usize || x_accepts(self.y_bf16, form),
     source = kernel_source(self),
@@ -86,11 +86,6 @@ impl Mxfp8Gemv {
     fn smem(self) -> usize {
         self.cfg[0] * 268 * 4 + [4096, self.cfg[0] * 4][usize::from(self.count == 1)]
     }
-}
-
-fn kernel_accepts(k: &Mxfp8Gemv, input: usize, form: &dyn Stored) -> bool {
-    input == 0 && plain_bf16(form) == Some(k.x_bf16)
-        || (1..=k.count as usize).contains(&input) && form.name() == k.form.name()
 }
 
 fn kernel_source(k: &Mxfp8Gemv) -> Source {
@@ -203,6 +198,15 @@ fn narrow_mid_bf16(tree: &Tree, at: T, mat: T, mode: u32) -> Option<u8> {
     Some(m | u8::from(plain_bf16(tree.node(mat).form)?))
 }
 
+fn narrow_cfg(tune: &NarrowTune<'_>, k: usize, chip: &str) -> [usize; 4] {
+    [
+        tune.warps().min(k.div_ceil(1024)).max(1),
+        tune.min_blocks(),
+        load_hint_for(tune.load_hint(), chip),
+        tune.unroll(),
+    ]
+}
+
 fn propose_narrow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let y_bf16 = plain_bf16(writable(tree.node(at).form))?;
     let (mat, mode, ep_a, ep_b) = gemv_epilogue(tree, at)?;
@@ -223,12 +227,6 @@ fn propose_narrow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     check_bounds(1, s.n, s.k)?;
     let mid = narrow_mid_bf16(tree, at, mat, mode)?;
-    let cfg = [
-        tune.warps().min(s.k.div_ceil(1024)).max(1),
-        tune.min_blocks(),
-        load_hint_for(tune.load_hint(), &tree.chip),
-        tune.unroll(),
-    ];
     let k = Mxfp8Gemv {
         count: 1,
         ns: [s.n, 0, 0],
@@ -236,7 +234,7 @@ fn propose_narrow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         x_bf16: s.x_bf16,
         y_bf16,
         epi: (mode as u8, mid, ep_a, ep_b),
-        cfg,
+        cfg: narrow_cfg(&tune, s.k, &tree.chip),
         form: s.form,
     };
     Some(vec![Draft::new(k, [s.x_t, s.w_t], s.n)])
@@ -246,22 +244,31 @@ fn is_epi(term: &Term) -> bool {
     matches!(term, Term::Stage(Stage::Add | Stage::Mul | Stage::Act(_)))
 }
 
-fn feeds_epilogue(tree: &Tree, t: T) -> bool {
-    let mut r = ((t.0 + 1)..tree.len() as u32)
-        .map(T)
-        .filter(|&u| tree.node(u).args.contains(&t));
-    !tree.root(t) && matches!((r.next(), r.next()), (Some(u), None) if is_epi(&tree.node(u).term))
+pub(crate) fn feeds_epilogue(tree: &Tree, t: T) -> bool {
+    if tree.root(t) {
+        return false;
+    }
+    let users = tree.users(t);
+    let Some(&u) = users.first() else {
+        return false;
+    };
+    users.iter().all(|&v| v == u) && is_epi(&tree.node(u).term)
 }
 
-fn find_multi_group(tree: &Tree, at: T, head: &MatmulSite, w: usize) -> Option<Vec<(T, T, usize)>> {
-    let (base, cmp) = (head.x_t.0 + 1, tree.compute_at(at));
-    let is_sib = |id: u32| {
-        let (t, n) = (T(id), tree.node(T(id)));
+pub(crate) fn find_multi_group(
+    tree: &Tree,
+    at: T,
+    head: &MatmulSite,
+    w: usize,
+) -> Option<Vec<(T, T, usize)>> {
+    let cmp = tree.compute_at(at);
+    let is_sib = |t: T| {
+        let n = tree.node(t);
         if n.term != Term::Op(Op::Matmul) || n.args.first() != Some(&head.x_t) {
             return None;
         }
         let s = match_matmul_with(tree, t, mx8_weight, 256)?;
-        (s.m == 1
+        (s.m == head.m
             && s.n > 0
             && s.n.is_multiple_of(w)
             && s.form.name() == head.form.name()
@@ -269,39 +276,50 @@ fn find_multi_group(tree: &Tree, at: T, head: &MatmulSite, w: usize) -> Option<V
             && tree.compute_at(t) == cmp)
             .then_some((t, s.w_t, s.n))
     };
-    let mut raw: Vec<_> = (base..at.0).filter_map(is_sib).collect();
-    if raw.is_empty() {
-        return None;
-    }
-    raw.push((at, head.w_t, head.n));
-    raw.extend(((at.0 + 1)..tree.len() as u32).filter_map(is_sib));
-    let mut slot = vec![u32::MAX; tree.len() - base as usize];
-    for (i, &(t, _, _)) in raw.iter().enumerate() {
-        slot[(t.0 - base) as usize] = i as u32;
-    }
-    let mut meta = vec![(u32::MAX, 0u8, false); raw.len()];
-    for id in base..tree.len() as u32 {
-        for &a in &tree.node(T(id)).args {
-            if a.0 >= base && slot[(a.0 - base) as usize] != u32::MAX {
-                let m = &mut meta[slot[(a.0 - base) as usize] as usize];
-                if m.0 == u32::MAX {
-                    (m.0, m.1) = (id, 1);
-                } else if m.0 != id {
-                    m.1 = 2;
-                }
+    let mut raw = Vec::new();
+    let mut prev = None;
+    let mut has_before = false;
+    for &t in tree.users(head.x_t) {
+        if Some(t) == prev {
+            continue;
+        }
+        prev = Some(t);
+        if t == at {
+            if !has_before {
+                return None;
             }
+            raw.push((at, head.w_t, head.n));
+        } else if let Some(s) = is_sib(t) {
+            if t.0 < at.0 {
+                has_before = true;
+            }
+            raw.push(s);
         }
     }
-    for &(o, _) in &tree.outputs {
-        if o.0 >= base && slot[(o.0 - base) as usize] != u32::MAX {
-            meta[slot[(o.0 - base) as usize] as usize].2 = true;
-        }
+    if !has_before {
+        return None;
     }
     let sibs: Vec<_> = raw
         .into_iter()
-        .zip(meta)
-        .filter(|&((t, _, _), (f, r, _))| tree.root(t) || r != 1 || !is_epi(&tree.node(T(f)).term))
-        .map(|((t, wt, n), (f, _, o))| (t, wt, n, f, o))
+        .filter_map(|(t, wt, n)| {
+            let users = tree.users(t);
+            let first = users.first().map_or(u32::MAX, |u| u.0);
+            let distinct = match users {
+                [] => 0u8,
+                [u, rest @ ..] => {
+                    if rest.iter().all(|v| v == u) {
+                        1
+                    } else {
+                        2
+                    }
+                }
+            };
+            if !tree.root(t) && distinct == 1 && is_epi(&tree.node(T(first)).term) {
+                return None;
+            }
+            let is_o = tree.outputs.iter().any(|(o, _)| *o == t);
+            Some((t, wt, n, first, is_o))
+        })
         .collect();
     let mut av: Vec<usize> = Vec::with_capacity(2);
     for (hi, &(t, wt, n, f, is_o)) in sibs.iter().enumerate() {
@@ -318,7 +336,7 @@ fn find_multi_group(tree: &Tree, at: T, head: &MatmulSite, w: usize) -> Option<V
             let ok = tot.is_some_and(|m| {
                 m >= MIN_MULTI_N
                     && m / w <= i32::MAX as usize
-                    && check_bounds(1, m, head.k).is_some()
+                    && check_bounds(head.m, m, head.k).is_some()
             });
             if t == at {
                 let mut g = vec![(t, wt, n)];
@@ -343,6 +361,24 @@ fn find_multi_group(tree: &Tree, at: T, head: &MatmulSite, w: usize) -> Option<V
     None
 }
 
+pub(crate) fn finish_multi<K: Kernel + 'static>(
+    head: &MatmulSite,
+    group: &[(T, T, usize)],
+    make: impl FnOnce(u8, [usize; 3]) -> Option<K>,
+) -> Option<Vec<Draft>> {
+    let (mut ns, mut reads) = ([0usize; 3], vec![Read::Node(head.x_t)]);
+    for (i, &(_, wt, n)) in group.iter().enumerate() {
+        ns[i] = n;
+        reads.push(Read::Node(wt));
+    }
+    let k = make(group.len() as u8, ns)?;
+    let mut d = Draft::new(k, reads, head.m * ns[0]);
+    for &(t, _, n) in &group[1..] {
+        d = d.also(t, head.m * n);
+    }
+    Some(vec![d])
+}
+
 fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let tgt = Target {
         rows: 1,
@@ -357,29 +393,24 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let group = find_multi_group(tree, at, &head, w)?;
-    let (mut ns, mut reads) = ([0usize; 3], vec![Read::Node(head.x_t)]);
-    for (i, &(_, wt, n)) in group.iter().enumerate() {
-        (ns[i], _) = (n, reads.push(Read::Node(wt)));
-    }
-    let k = Mxfp8Gemv {
-        count: group.len() as u8,
-        ns,
-        k: head.k,
-        x_bf16: head.x_bf16,
-        y_bf16: head.y_bf16,
-        epi: (0, 0, 1.0, 1.0),
-        cfg: [
-            w,
-            tune.min_blocks(),
-            load_hint_for(tune.load_hint(), &tree.chip),
-            tune.unroll(),
-        ],
-        form: head.form,
-    };
-    let d = group[1..]
-        .iter()
-        .fold(Draft::new(k, reads, ns[0]), |d, &(t, _, n)| d.also(t, n));
-    Some(vec![d])
+    let cfg = [
+        w,
+        tune.min_blocks(),
+        load_hint_for(tune.load_hint(), &tree.chip),
+        tune.unroll(),
+    ];
+    finish_multi(&head, &group, |count, ns| {
+        Some(Mxfp8Gemv {
+            count,
+            ns,
+            k: head.k,
+            x_bf16: head.x_bf16,
+            y_bf16: head.y_bf16,
+            epi: (0, 0, 1.0, 1.0),
+            cfg,
+            form: head.form,
+        })
+    })
 }
 
 cuda_rule!("cuda_gemv_mxfp8_narrow", propose_narrow);
@@ -393,7 +424,7 @@ cuda_rule!("cuda_gemv_mxfp8_multi", propose_multi);
     guess = GUESS * 0.08,
     order = Order::PerConfig,
     needs = needs(Backend::Cuda, self.smem(), self.cfg[0] * 32),
-    accepts = hc_di_accepts,
+    accepts = match input { 0 => plain_bf16(form) == Some(self.x_bf16), 1 => form.name() == self.form.name(), 2 => form.name() == BF16_FORM.name(), _ => false },
     emits = hc_di_emits_at(self, 0, form),
     emits_at = hc_di_emits_at,
     source = hc_di_source(self),
@@ -421,15 +452,6 @@ struct HcDownInjectMx8 {
 impl HcDownInjectMx8 {
     fn smem(self) -> usize {
         self.cfg[0] * 268 * 4 + self.cfg[0] * 4
-    }
-}
-
-fn hc_di_accepts(k: &HcDownInjectMx8, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => plain_bf16(form) == Some(k.x_bf16),
-        1 => form.name() == k.form.name(),
-        2 => form.name() == BF16_FORM.name(),
-        _ => false,
     }
 }
 
@@ -586,12 +608,6 @@ fn propose_hc_down_inject(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if n_dn > tune.max_narrow_n().min(i32::MAX as usize) || k < tune.min_narrow_k() {
         return None;
     }
-    let cfg = [
-        tune.warps().min(k.div_ceil(1024)).max(1),
-        tune.min_blocks(),
-        load_hint_for(tune.load_hint(), &tree.chip),
-        tune.unroll(),
-    ];
     let kernel = HcDownInjectMx8 {
         n_dn,
         n_inj,
@@ -603,7 +619,7 @@ fn propose_hc_down_inject(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         dn_bf16,
         inj_bf16,
         down_main,
-        cfg,
+        cfg: narrow_cfg(&tune, k, &tree.chip),
         form: w_dn_node.form,
     };
     Some(vec![

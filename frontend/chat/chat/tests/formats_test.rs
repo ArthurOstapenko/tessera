@@ -39,6 +39,11 @@ fn picks_builtin_format() {
             "{{ '<|open|>call tool=\"<|open|>argument key=\"' }}",
             Some("kimi_k31"),
         ),
+        (
+            "{{ '<｜DSML｜ calls>\\n<｜DSML｜ invoke name=\\\"$TOOL_NAME\\\">' }}",
+            Some("deepseek_v41"),
+        ),
+        ("{{ '[TOOL_CALLS]fn[ARGS]' }}", Some("mistral5")),
         ("no tools", None),
     ] {
         let chat = Template::new(source.into()).unwrap();

@@ -3,6 +3,7 @@
 pub mod batch;
 pub mod check;
 mod cpu;
+mod cpu_batch;
 pub mod grid;
 pub mod held;
 #[cfg(test)]
@@ -55,9 +56,7 @@ pub struct SplitSum {
 }
 pub use run::{Base, Outcome, Reload, Run};
 pub use slice::{SliceOut, SlicedPlan};
-pub use tap_stage::{
-    DEFAULT_STAGE_ROWS, StagedTaps, TapAccum, TapStageOp, TapStageOut, TapsBuf, TapsIn,
-};
+pub use tap_stage::{DEFAULT_STAGE_ROWS, TapStageOp, TapStageOut, TapsBuf, TapsIn};
 pub use tessera_engine_comm::{Backed, HostPool};
 
 /// Opaque pinned host KV pool kept across reloads.
@@ -297,10 +296,9 @@ fn asked_lower(settings: &Settings) -> Option<tessera_gpukit::LowerPlatform> {
     asked(settings).map(Into::into)
 }
 
-tessera_lower::rule::scatter! {
-    #[scatter(tessera_lower::ASKERS)]
-    static ASK: tessera_lower::Ask = asked_lower;
-}
+tessera_registry::register!(
+    [tessera_lower::ASKERS]: Detect<tessera_lower::Ask>, "tessera-run" => asked_lower
+);
 
 struct Pin<D: GpuDevice>(&'static D);
 

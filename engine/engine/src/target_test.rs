@@ -137,40 +137,13 @@ fn warm_stateful_verify() {
     assert_ne!(e.kept_plan.as_ref().unwrap().steps.as_ptr(), ptr0);
 }
 
-struct PrivateBuf(Vec<u8>, bool);
-
-impl tessera_mem::Backing for PrivateBuf {
-    fn bytes(&self) -> usize {
-        self.0.len()
-    }
-    fn mapped(&self) -> Option<&[u8]> {
-        self.1.then_some(&self.0)
-    }
-    fn mapped_mut(&mut self) -> Option<&mut [u8]> {
-        self.1.then_some(&mut self.0)
-    }
-    fn queue_safe(&self) -> bool {
-        true
-    }
-    fn upload(&mut self, at: usize, bytes: &[u8]) -> Result<(), tessera_mem::Error> {
-        self.0[at..at + bytes.len()].copy_from_slice(bytes);
-        Ok(())
-    }
-    fn download(&self, at: usize, out: &mut [u8]) -> Result<(), tessera_mem::Error> {
-        out.copy_from_slice(&self.0[at..at + out.len()]);
-        Ok(())
-    }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
 #[test]
 fn commit_queue_mapped_tables() {
     use tessera_lower::kernels::Map;
     use tessera_lower::{KernelRef, Plan, Slot, Step};
     use tessera_mem::Buffer;
     use tessera_run::held::{Held, Holds};
+    use tessera_testkit::TestBuf;
     let s = |b| Slot::floats(b, 4);
     let tbl = s(3);
     let mut step = Step {
@@ -198,16 +171,16 @@ fn commit_queue_mapped_tables() {
         h.bind(&plan, |z, n, k| Ok(f(z, n, k))).unwrap();
         h
     };
-    let priv_h = bind(|z, n, _| Buffer::new(z, PrivateBuf(vec![0; n], false)));
+    let priv_h = bind(|z, n, _| Buffer::new(z, TestBuf::new(vec![0; n], false)));
     assert!(can_queue_commit(&plan.steps, &priv_h));
     // Fenced host-mapped control buffers (unified memory) remain queueable.
-    let fenced_h = bind(|z, n, k| Buffer::new(z, PrivateBuf(vec![0; n], k == Holds::Control)));
+    let fenced_h = bind(|z, n, k| Buffer::new(z, TestBuf::new(vec![0; n], k == Holds::Control)));
     assert!(fenced_h.get(tbl).backing().mapped().is_some());
     assert!(can_queue_commit(&plan.steps, &fenced_h));
     // Unfenced host-mapped page table or index_table vetoes async queue.
     let host_h = bind(|z, n, k| match k {
         Holds::Control => Buffer::host(z, n),
-        _ => Buffer::new(z, PrivateBuf(vec![0; n], false)),
+        _ => Buffer::new(z, TestBuf::new(vec![0; n], false)),
     });
     assert!(!can_queue_commit(&plan.steps, &host_h));
     (step.table, step.index_table) = (None, Some(tbl));
@@ -273,15 +246,28 @@ fn warm_suffix_verify() {
 #[test]
 fn warm_deep_contexts() {
     let (g, _) = crate::testing::toy_decoder(2, 65536, 0);
-    let e = Engine::open(g, 65536, &Recipe::default(), &tessera_run::testing::host()).unwrap();
-    // Prefills and decodes expand. Small tails and deep contexts stay.
+    let mut e = Engine::open(g, 65536, &Recipe::default(), &tessera_run::testing::host()).unwrap();
+    // Prefills, tail splits, and decodes expand, others stay shallow.
+    let d: &[usize] = &[1024, 4096, 8192, 16384, 32768, 65536];
     for (rows, prefill, ctx, want) in [
-        (8192, true, 8192, vec![8192, 16384, 32768, 65536]),
-        (1024, true, 1024, vec![1024, 8192, 32768, 65536]),
-        (512, true, 512, vec![512]),
-        (1, false, 1, vec![1, 8192, 32768, 65536]),
-        (1, false, 8192, vec![8192]),
+        (8192, true, 8192, &d[2..]),
+        (1024, true, 1024, d),
+        (64, true, 64, &[64, 4096, 8192, 16384, 32768, 65536][..]),
+        (64, true, 8192, &[8192][..]),
+        (512, true, 512, &[512][..]),
+        (1, false, 1, &[1, 4096, 8192, 16384, 32768, 65536][..]),
+        (4, false, 1, &[1, 8192, 32768, 65536][..]),
+        (1, false, 8192, &[8192][..]),
     ] {
         assert_eq!(e.warm_contexts(rows, prefill, ctx), want);
+    }
+    (e.recurrent, e.zigzag_ratio) = (true, 2);
+    assert_eq!(
+        e.warm_contexts(2, false, 1),
+        [1, 4096, 8192, 16384, 32768, 65536]
+    );
+    for (st, r, w) in [(false, 1, 1), (true, 1, 0), (true, 2, 1), (true, 0, 0)] {
+        (e.used_attn, e.stateful, e.zigzag_ratio) = (true, st, r);
+        assert_eq!(e.can_zigzag(), w == 1);
     }
 }

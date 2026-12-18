@@ -5,7 +5,6 @@ use crate::held::Holds;
 use crate::run::{Base, Run, line};
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::OnceLock;
 use std::time::Instant;
 use tessera_codegen::Precision;
 use tessera_codegen::ir::{Body, Param, Ty};
@@ -13,25 +12,89 @@ use tessera_engine_settings::Memory;
 use tessera_gpukit::{Limits, Platform};
 use tessera_host::exec::{self, ArgVal, Grid};
 use tessera_host::lockstep::THREADS;
+use tessera_jit::batch::run_groups;
 use tessera_jit::{Buf, Ctx, Entry};
 use tessera_lower::{Arg, Extent, Launch, Plan, Shape, Source};
 use tessera_mem::{Buffer, Host};
 
 pub(crate) struct Runner {
-    base: Base,
+    pub(crate) base: Base,
     /// Each step's tree. Hand-written kernels have none here.
     bodies: Vec<Option<Body>>,
     /// Each step's tree as host code, where it compiled.
     compiled: Vec<Option<Entry>>,
     /// Compiled trees by their kernel's print, across plans.
-    known: HashMap<String, Option<Entry>>,
-    lanes: usize,
-    precision: Precision,
+    pub(crate) known: HashMap<String, Option<Entry>>,
+    pub(crate) lanes: usize,
+    pub(crate) precision: Precision,
     /// Whether trees compile. If not, each runs in lockstep.
-    compiles: bool,
+    pub(crate) compiles: bool,
     /// Stashed transient buffer bytes for suspended plan slices.
     stash: Vec<u8>,
     stash_token: Option<u64>,
+    /// Per-worker reusable scratch banks for concurrent wave execution.
+    pub(crate) wave_scratch: Vec<Vec<Vec<u64>>>,
+}
+
+pub(crate) type Decoded = (Vec<(u32, usize, usize)>, Vec<ArgVal>, Grid);
+
+/// Decodes one launch's buffer slices, scalar args, and grid.
+pub(crate) fn decode_launch(
+    launch: &Launch,
+    body: &Body,
+    span_of: impl Fn(tessera_lower::Slot) -> usize,
+) -> Result<Decoded, Error> {
+    let mut slices: Vec<(u32, usize, usize)> = Vec::new();
+    let mut args = Vec::with_capacity(launch.args.len());
+    for (arg, param) in launch.args.iter().zip(&body.params) {
+        let slot_arg = match arg {
+            Arg::Buffer(slot, Extent::Fixed(skip)) => Some((slot, *skip)),
+            Arg::KeptHost(slot) => Some((slot, 0)),
+            _ => None,
+        };
+        args.push(match (slot_arg, arg, param) {
+            (Some((slot, skip)), _, Param::Buffer { form, .. }) => {
+                let key = (slot.buffer, slot.start(), span_of(*slot));
+                let at = slices.iter().position(|s| *s == key).unwrap_or_else(|| {
+                    slices.push(key);
+                    slices.len() - 1
+                });
+                ArgVal::Buf {
+                    at,
+                    skip,
+                    form: *form,
+                }
+            }
+            (None, Arg::Value(_), Param::Scalar { ty: Ty::F32, .. }) => {
+                ArgVal::F32(arg.f32().unwrap())
+            }
+            (None, Arg::Value(_), Param::Scalar { ty: Ty::U32, .. }) => {
+                ArgVal::U32(arg.u32().unwrap())
+            }
+            (_, other, param) => {
+                return Err(Error::HostArg {
+                    arg: Box::new(other.clone()),
+                    param: Box::new(param.clone()),
+                });
+            }
+        });
+    }
+    let grid = match launch.shape {
+        Shape::Line(count) => {
+            let (groups, threads) = line(count);
+            Grid { groups, threads }
+        }
+        Shape::Grid {
+            across,
+            down,
+            threads,
+        } => Grid {
+            groups: across * down,
+            threads,
+        },
+        Shape::Runtime(_) => unreachable!("bound before running"),
+    };
+    Ok((slices, args, grid))
 }
 
 impl Runner {
@@ -52,9 +115,27 @@ impl Runner {
             compiles,
             stash: Vec::new(),
             stash_token: None,
+            wave_scratch: Vec::new(),
         };
         runner.replan(&plan)?;
         Ok(runner)
+    }
+
+    /// Compiles `body` into `known` when JIT is enabled.
+    pub(crate) fn compile_known(
+        compiles: bool,
+        known: &mut HashMap<String, Option<Entry>>,
+        body: &Body,
+    ) -> Option<Entry> {
+        if !compiles {
+            return None;
+        }
+        if let Some(&entry) = known.get(&body.entry) {
+            return entry;
+        }
+        let entry = tessera_jit::compile(body).ok();
+        known.insert(body.entry.clone(), entry);
+        entry
     }
 
     /// One launch of `step`'s tree over the host.
@@ -62,55 +143,7 @@ impl Runner {
         let Some(body) = &self.bodies[step] else {
             return Err(Error::Handwritten(self.base.plan.steps[step].kernel.name()));
         };
-        // Every distinct slot slice once, however many arguments use it.
-        let mut slices: Vec<(u32, usize, usize)> = Vec::new();
-        let mut args = Vec::with_capacity(launch.args.len());
-        for (arg, param) in launch.args.iter().zip(&body.params) {
-            let slot_arg = match arg {
-                Arg::Buffer(slot, Extent::Fixed(skip)) => Some((slot, *skip)),
-                Arg::KeptHost(slot) => Some((slot, 0)),
-                _ => None,
-            };
-            args.push(match (slot_arg, arg, param) {
-                (Some((slot, skip)), _, Param::Buffer { form, .. }) => {
-                    let key = (slot.buffer, slot.start(), self.base.held.span(*slot));
-                    let at = slices.iter().position(|s| *s == key).unwrap_or_else(|| {
-                        slices.push(key);
-                        slices.len() - 1
-                    });
-                    ArgVal::Buf {
-                        at,
-                        skip,
-                        form: *form,
-                    }
-                }
-                (None, Arg::Value(_), Param::Scalar { ty: Ty::F32, .. }) => {
-                    ArgVal::F32(arg.f32().unwrap())
-                }
-                (None, Arg::Value(_), Param::Scalar { ty: Ty::U32, .. }) => {
-                    ArgVal::U32(arg.u32().unwrap())
-                }
-                (_, other, param) => {
-                    let (arg, param) = (Box::new(other.clone()), Box::new(param.clone()));
-                    return Err(Error::HostArg { arg, param });
-                }
-            });
-        }
-        let grid = match launch.shape {
-            Shape::Line(count) => {
-                let (groups, threads) = line(count);
-                Grid { groups, threads }
-            }
-            Shape::Grid {
-                across,
-                down,
-                threads,
-            } => Grid {
-                groups: across * down,
-                threads,
-            },
-            Shape::Runtime(_) => unreachable!("bound before running"),
-        };
+        let (slices, args, grid) = decode_launch(launch, body, |s| self.base.held.span(s))?;
         let mut mapped = self.base.held.mapped_mut(&slices);
         // Run a narrower body at its own lane count.
         let lanes = match body.lanes {
@@ -238,25 +271,14 @@ impl Run for Runner {
             })
             .collect();
         // A tree that does not compile runs in lockstep instead.
-        let mut compiled = Vec::with_capacity(plan.steps.len());
-        for body in &self.bodies {
-            let Some(body) = body.as_ref().filter(|_| self.compiles) else {
-                compiled.push(None);
-                continue;
-            };
-            // Bodies share an entry name when their text matches.
-            let key = body.entry.clone();
-            let entry = match self.known.get(&key) {
-                Some(entry) => *entry,
-                None => {
-                    let entry = tessera_jit::compile(body).ok();
-                    self.known.insert(key, entry);
-                    entry
-                }
-            };
-            compiled.push(entry);
-        }
-        self.compiled = compiled;
+        self.compiled = self
+            .bodies
+            .iter()
+            .map(|b| {
+                b.as_ref()
+                    .and_then(|body| Self::compile_known(self.compiles, &mut self.known, body))
+            })
+            .collect();
         self.base.adopt(plan);
         Ok(())
     }
@@ -371,6 +393,13 @@ impl Run for Runner {
         Ok(())
     }
 
+    fn run_many(
+        &mut self,
+        jobs: &[(&Plan, &[&tessera_mem::Tensor])],
+    ) -> Result<Option<Vec<Vec<tessera_mem::Tensor>>>, Error> {
+        crate::cpu_batch::run_many(self, jobs)
+    }
+
     fn repeat(&mut self, step: usize, times: usize) -> Result<f64, Error> {
         let start = Instant::now();
         for _ in 0..times {
@@ -456,39 +485,27 @@ impl Run for Runner {
     }
 }
 
-/// Multiply-adds a launch is worth spreading over cores.
-const SPREAD: f64 = 65536.0;
+/// Inline stack slots before spilling launch arrays to heap.
+const INLINE: usize = 32;
 
-/// Workers with room for a body's lane arrays.
-fn pool() -> &'static rayon::ThreadPool {
-    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new()
-            .stack_size(32 << 20)
-            .build()
-            .expect("a thread pool")
-    })
+/// Converts a host argument into its JIT ABI form.
+pub(crate) fn jit_arg(arg: ArgVal) -> tessera_jit::Arg {
+    match arg {
+        ArgVal::Buf { at, skip, .. } => tessera_jit::Arg {
+            buf: at,
+            skip,
+            bits: 0,
+        },
+        ArgVal::U32(v) => tessera_jit::Arg {
+            bits: v,
+            ..tessera_jit::Arg::default()
+        },
+        ArgVal::F32(v) => tessera_jit::Arg {
+            bits: v.to_bits(),
+            ..tessera_jit::Arg::default()
+        },
+    }
 }
-
-/// Group ranges over the cores, or one for small `work`.
-fn ranges(groups: usize, work: f64) -> Vec<(usize, usize)> {
-    let cores = match work >= SPREAD {
-        true => pool().current_num_threads(),
-        false => 1,
-    };
-    let workers = cores.min(groups).max(1);
-    let per = groups.div_ceil(workers);
-    (0..workers)
-        .map(|w| (w * per, ((w + 1) * per).min(groups)))
-        .filter(|(lo, hi)| lo < hi)
-        .collect()
-}
-
-/// A context the worker threads share. Groups write disjoint rows.
-struct Shared(Ctx);
-
-// SAFETY: every field points at memory that outlives the launch.
-unsafe impl Sync for Shared {}
 
 /// One launch of `entry` over `grid`, spread over the pool.
 fn compiled(
@@ -500,51 +517,48 @@ fn compiled(
     lanes: usize,
     precision: &Precision,
 ) -> Result<(), Error> {
-    let bufs: Vec<Buf> = mapped
-        .iter_mut()
-        .map(|b| Buf {
+    let mut stack_bufs = [const {
+        Buf {
+            ptr: std::ptr::null_mut(),
+            len: 0,
+        }
+    }; INLINE];
+    let mut heap_bufs = Vec::new();
+    let bufs_ptr = if mapped.len() <= INLINE {
+        for (dst, b) in stack_bufs.iter_mut().zip(mapped.iter_mut()) {
+            *dst = Buf {
+                ptr: b.as_mut_ptr(),
+                len: b.len(),
+            };
+        }
+        stack_bufs.as_ptr()
+    } else {
+        heap_bufs.extend(mapped.iter_mut().map(|b| Buf {
             ptr: b.as_mut_ptr(),
             len: b.len(),
-        })
-        .collect();
-    let args: Vec<tessera_jit::Arg> = args
-        .iter()
-        .map(|a| match *a {
-            ArgVal::Buf { at, skip, .. } => tessera_jit::Arg {
-                buf: at,
-                skip,
-                bits: 0,
-            },
-            ArgVal::U32(v) => tessera_jit::Arg {
-                bits: v,
-                ..tessera_jit::Arg::default()
-            },
-            ArgVal::F32(v) => tessera_jit::Arg {
-                bits: v.to_bits(),
-                ..tessera_jit::Arg::default()
-            },
-        })
-        .collect();
-    let shared = Shared(Ctx {
-        bufs: bufs.as_ptr(),
-        args: args.as_ptr(),
+        }));
+        heap_bufs.as_ptr()
+    };
+    let mut stack_args = [tessera_jit::Arg::default(); INLINE];
+    let mut heap_args = Vec::new();
+    let args_ptr = if args.len() <= INLINE {
+        for (dst, &a) in stack_args.iter_mut().zip(args.iter()) {
+            *dst = jit_arg(a);
+        }
+        stack_args.as_ptr()
+    } else {
+        heap_args.extend(args.iter().copied().map(jit_arg));
+        heap_args.as_ptr()
+    };
+    let ctx = Ctx {
+        bufs: bufs_ptr,
+        args: args_ptr,
         threads: grid.threads,
         lanes,
         precision,
-    });
-    let (ranges, shared) = (ranges(grid.groups, work), &shared);
-    let run = |(lo, hi): (usize, usize)| {
-        // SAFETY: the entry was compiled for this body's parameters.
-        unsafe { entry(&shared.0, lo, hi) }
     };
-    match ranges.len() {
-        1 => run(ranges[0]),
-        _ => pool().scope(|scope| {
-            for range in &ranges {
-                scope.spawn(move |_| run(*range));
-            }
-        }),
-    }
+    // SAFETY: entry matches body params and buffers outlive launch.
+    unsafe { run_groups(entry, ctx, grid.groups, work) };
     match tessera_jit::failure() {
         Some(why) => Err(Error::Jit(why)),
         None => Ok(()),

@@ -277,6 +277,7 @@ fn encoder(
     dir: &Path,
     [seqs, max_tokens]: [u64; 2],
     _: bool,
+    manifest: Option<&str>,
     overrides: &Overrides,
 ) -> Result<Encoder> {
     let max_rows = max_tokens.max(16_384);
@@ -284,7 +285,7 @@ fn encoder(
     let (min_pixels, max_pixels) = pixel_bounds(dir, (DEFAULT_MIN_PIXELS, DEFAULT_MAX_PIXELS));
     let text_graph = text_program::<Linear>(&cfg.text);
     let vis_graph = vision_program::<Linear>(&cfg.vision);
-    let offer = tessera_bundle_core::offer(dir, None)?;
+    let offer = tessera_bundle_core::offer(dir, manifest)?;
     let rules = rules_for(&offer.slices());
     let tok_path = dir.join("tokenizer.json");
     let scopes = tessera_engine::sizer::Scopes::current();

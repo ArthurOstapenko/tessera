@@ -1,5 +1,7 @@
 //! Texts and multimodal inputs to vectors.
 
+mod waves;
+
 use crate::Error;
 use crate::api::{
     Embed, EmbedInput, EmbedMessage, EmbedOptions, EmbedPart, Embedded, Tokens, finish_vec,
@@ -15,8 +17,12 @@ use tessera_engine::metrics::{PROMPT, QueuedGuard, RUNNING};
 use tessera_engine::note;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::qwen35_codec::{self as qwen35, EncodedImage, ImageSpan};
-use tessera_engine::{Compute, DType, Lower, Model, Pins, Recipe, Settings, Tensor};
+use tessera_engine::{
+    Backend, Compute, DType, Knobs, Lower, Model, Pins, Recipe, Settings, Tensor,
+};
 use tessera_tokenize::hf::Hf;
+pub(crate) use waves::pool;
+use waves::{groups, pack_cpu_waves, pool_wave, wave_inputs};
 
 const DEFAULT_SYSTEM: &str = "Represent the user's input.";
 
@@ -214,29 +220,14 @@ pub struct Embedder {
     prep: Arc<Prep>,
     /// Texts of unlike length share launches, padded.
     padded: bool,
+    gpu: bool,
 }
 
-/// Texts that share a launch: shortest first, or equal unpadded.
-fn groups(ids: &[Vec<u32>], padded: bool, shape: Shape) -> Vec<Vec<usize>> {
-    let mut order: Vec<usize> = (0..ids.len()).collect();
-    order.sort_by_key(|&i| ids[i].len());
-    let mut out: Vec<Vec<usize>> = Vec::new();
-    for i in order {
-        let len = ids[i].len();
-        let joins = out.last().is_some_and(|g| {
-            let fits = match padded {
-                true => (g.len() + 1) * len <= shape.rows,
-                false => ids[g[0]].len() == len,
-            };
-            g.len() < shape.seqs && fits
-        });
-        match out.last_mut() {
-            Some(g) if joins => g.push(i),
-            _ => out.push(vec![i]),
-        }
-    }
-    out
-}
+/// GPU embedder knobs beneath the recipe: int8 activations on GB10.
+const GPU_EMBED_KNOBS: [(&str, u64); 2] = [
+    ("trellis_turned:a8,chip=sm_121", 1),
+    ("trellis_turned:a8_scale,rows=1..512,chip=sm_121", 1),
+];
 
 /// Builds an embedder lowering recipe, defaulting GPU compute to BF16.
 pub(crate) fn embed_recipe(lower: &Lower, pins: Pins, gpu: bool) -> Recipe {
@@ -250,7 +241,22 @@ pub(crate) fn embed_recipe(lower: &Lower, pins: Pins, gpu: bool) -> Recipe {
     if gpu && !exact && recipe.compute == Compute::Exact {
         recipe.compute = Compute::Bf16;
     }
+    if gpu && recipe.compute == Compute::Bf16 {
+        let mut base = Knobs::default();
+        for (spot, value) in GPU_EMBED_KNOBS {
+            base.set(spot, value).expect("GPU embed knob");
+        }
+        recipe.shape = tessera_engine::layer_knobs(&base, &recipe.shape);
+    }
     recipe
+}
+
+/// Whether `backend` supports fast listed-key padded embedding batches.
+pub(crate) fn use_padded(backend: Option<Backend>) -> bool {
+    matches!(
+        backend,
+        None | Some(Backend::Metal | Backend::Cuda | Backend::Rocm)
+    )
 }
 
 impl Embedder {
@@ -273,10 +279,9 @@ impl Embedder {
         progress: &Progress,
     ) -> Result<Self, Error> {
         let gpu = settings.gpu().is_some();
-        // GPUs lack a fast kernel for listed keys.
-        let padded = !gpu;
+        let padded = use_padded(settings.gpu());
         let reading = progress.step("read model", Unit::Items, None);
-        let (shape, e) = encoder::open(dir, padded, config)?;
+        let (shape, e) = encoder::open(dir, padded, lower.manifest.as_deref(), config)?;
         reading.finish();
         let recipe = embed_recipe(lower, e.pins, gpu);
         let mut model = Model::open_loaded(e.graph, &recipe, settings, &e.weights, progress)?;
@@ -320,6 +325,7 @@ impl Embedder {
             vision,
             prep,
             padded,
+            gpu,
         })
     }
 
@@ -473,6 +479,23 @@ impl Embedder {
             return self.run_packed(&seqs, &spans, &imgs, &opts);
         }
         let mut out = vec![Vec::new(); ids.len()];
+        if self.padded && !self.gpu && ids.len() > 1 {
+            let waves = pack_cpu_waves(ids, shape);
+            if waves.len() > 1 {
+                let batches: Vec<Vec<Tensor>> = waves.iter().map(|w| wave_inputs(ids, w)).collect();
+                let results = self.model.run_batch(&batches)?;
+                for (wave, got) in waves.iter().zip(&results) {
+                    pool_wave(wave, got[0].floats()?, &mut out);
+                }
+                return Ok(out);
+            }
+            for wave in &waves {
+                let inputs = wave_inputs(ids, wave);
+                let got = self.model.run(&inputs)?;
+                pool_wave(wave, got[0].floats()?, &mut out);
+            }
+            return Ok(out);
+        }
         for group in groups(ids, self.padded, shape) {
             let got = self.launch(ids, &group)?;
             for (i, v) in group.into_iter().zip(got) {
@@ -510,24 +533,6 @@ impl Embedder {
         let got = self.model.run(&inputs)?;
         Ok(pool(got[0].floats()?, &lens, len, self.padded))
     }
-}
-
-/// Each text's vector from a launch's output.
-pub(crate) fn pool(floats: &[f32], lens: &[usize], len: usize, padded: bool) -> Vec<Vec<f32>> {
-    let per = floats.len() / lens.len();
-    if !padded {
-        return floats.chunks(per).map(<[f32]>::to_vec).collect();
-    }
-    let mut out = Vec::with_capacity(lens.len());
-    for (&own, block) in lens.iter().zip(floats.chunks(per)) {
-        // The mean of its own rows, as the plain graph.
-        let mut sum = vec![0.0f32; per / len];
-        for row in block.chunks(per / len).take(own) {
-            sum.iter_mut().zip(row).for_each(|(s, v)| *s += v);
-        }
-        out.push(sum.iter().map(|s| s / own as f32).collect());
-    }
-    out
 }
 
 /// One queued request waiting for coalesced worker execution.

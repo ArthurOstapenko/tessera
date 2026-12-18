@@ -18,6 +18,9 @@
 #ifndef MV_EVICT
 #define MV_EVICT 1
 #endif
+#ifndef MV_EARLY
+#define MV_EARLY 0
+#endif
 #ifndef MV_K512
 #define MV_K512 0
 #endif
@@ -35,7 +38,7 @@ namespace {
 #if MV_BLACKWELL
 constexpr u32 MV_BN = 16u;
 TESSERA_FN u64 mv_evict_pol() {
-#if MV_EVICT
+#if MV_EVICT == 1 || MV_EVICT == 3
     u64 pol; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol)); return pol;
 #else
     return 0ull;
@@ -45,7 +48,17 @@ TESSERA_FN uint4 mv_ld_nc4(const void* p) {
     u32 d[4]; mma::ld_nc_v4(static_cast<const u8*>(p), d); return make_uint4(d[0], d[1], d[2], d[3]);
 }
 TESSERA_FN uint4 mv_ld_evict4(const void* p, u64 pol) {
-#if MV_EVICT
+#if MV_EVICT == 3
+    uint4 v;
+    asm("ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p), "l"(pol));
+    return v;
+#elif MV_EVICT == 2
+    (void)pol; uint4 v;
+    asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+#elif MV_EVICT == 1
     uint4 v;
     asm("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p), "l"(pol));
@@ -371,7 +384,9 @@ TESSERA_FN void mv_accum_tile(MvSmem<NT * 8u, ONE_CH>& sm, const mma::x_t* __res
     uint4 cur[5]; u8 cur_ph = 0u;
     if constexpr (ONE_CH) {
 #if MV_K512
+        if (!MV_EARLY) TESSERA_PDL();
         mv_load_w(w, n0, r_base, n, nblk, row_bytes, w_total, p, nchunks, lane, pol, cur, cur_ph);
+        if (MV_EARLY) TESSERA_PDL();
 #pragma unroll
         for (u32 r = 0u; r < 4u; r++) *reinterpret_cast<uint4*>(&sm.sw[0][r_base + r][lane << 2u]) = cur[r];
         if (lane < 4u) *reinterpret_cast<uint4*>(&sm.sw[0][r_base + lane][128u]) = cur[4];
@@ -384,7 +399,9 @@ TESSERA_FN void mv_accum_tile(MvSmem<NT * 8u, ONE_CH>& sm, const mma::x_t* __res
         mv_mma_blk<NT, 3u>(sw0, sw1, warp, 0u, 0u, 16u, x, x_row, m, k, ch_blk, g, t, acc);
 #endif
     } else {
+    if (!MV_EARLY) TESSERA_PDL();
     if (ch0 < ch1) mv_load_w(w, n0, r_base, n, nblk, row_bytes, w_total, ch0, nchunks, lane, pol, cur, cur_ph);
+    if (MV_EARLY) TESSERA_PDL();
 #pragma unroll 1
     for (u32 ch = ch0; ch < ch1; ch++) {
         u32 buf = (ch - ch0) & 1u;
@@ -403,34 +420,44 @@ TESSERA_FN void mv_accum_tile(MvSmem<NT * 8u, ONE_CH>& sm, const mma::x_t* __res
 #if MV_K512
         const u32 *sw0 = sm.sw[buf][g], *sw1 = sm.sw[buf][g + 8u];
         u32 ph0 = 0u, ph1 = 0u;
-        const u8* wb_n = w + u64(n0 + r_base) * row_bytes + u64(ch + 1u) * 528ull;
-        u64 l16 = u64(lane) << 4u;
+#else
+        const u32 *sw0 = sm.k.sw[buf][g], *sw1 = sm.k.sw[buf][g + 8u];
+        u32 ph0 = u32(sm.k.w_ph[buf][g]), ph1 = u32(sm.k.w_ph[buf][g + 8u]);
+#endif
         bool has_n = (ch + 1u < ch1);
-        bool full_n = (n0 + 16u <= n);
-        if (has_n && full_n) cur[0] = mv_ld_evict4(wb_n + l16, pol);
+        bool fast_n = has_n && (n0 + 16u <= n) && (MV_K512 || (ch + 2u < nchunks));
+        u64 b_off_n = u64((ch + 1u) << 4u) * 33ull, l16 = u64(lane) << 4u;
+        const u8* wb_n = w + u64(n0 + r_base) * row_bytes + b_off_n;
+        auto ld_row = [&](u32 r) -> uint4 {
+            if constexpr (MV_K512 != 0) return mv_ld_evict4(wb_n + u64(r) * row_bytes + l16, pol);
+            u64 base = u64(n0 + r_base + r) * row_bytes + b_off_n;
+            return mv_ld_evict4(w + (base & ~15ull) + l16, pol);
+        };
+        if (fast_n) {
+            if constexpr (MV_K512 == 0) {
+                if (lane < 4u) cur_ph = u8((u64(n0 + r_base + lane) * row_bytes + b_off_n) & 15ull);
+            }
+            cur[0] = ld_row(0u);
+        }
         mv_mma_blk<NT, 0u>(sw0, sw1, warp, ph0, ph1, nb, x, x_row, m, k, ch_blk, g, t, acc);
-        if (has_n && full_n) cur[1] = mv_ld_evict4(wb_n + row_bytes + l16, pol);
+        if (fast_n) cur[1] = ld_row(1u);
         mv_mma_blk<NT, 1u>(sw0, sw1, warp, ph0, ph1, nb, x, x_row, m, k, ch_blk, g, t, acc);
-        if (has_n && full_n) cur[2] = mv_ld_evict4(wb_n + 2ull * row_bytes + l16, pol);
+        if (fast_n) cur[2] = ld_row(2u);
         mv_mma_blk<NT, 2u>(sw0, sw1, warp, ph0, ph1, nb, x, x_row, m, k, ch_blk, g, t, acc);
         if (has_n) {
-            if (full_n) {
-                cur[3] = mv_ld_evict4(wb_n + 3ull * row_bytes + l16, pol);
-                if (lane < 4u) cur[4] = mv_ld_evict4(wb_n + u64(lane) * row_bytes + 512ull, pol);
+            if (fast_n) {
+                cur[3] = ld_row(3u);
+                if constexpr (MV_K512 != 0) {
+                    if (lane < 4u) cur[4] = mv_ld_evict4(wb_n + u64(lane) * row_bytes + 512ull, pol);
+                } else if (lane < 8u) {
+                    u64 base = u64(n0 + r_base + (lane & 3u)) * row_bytes + b_off_n;
+                    cur[4] = mv_ld_evict4(w + (base & ~15ull) + (u64(32u + (lane >> 2u)) << 4u), pol);
+                }
             } else {
                 mv_load_w(w, n0, r_base, n, nblk, row_bytes, w_total, ch + 1u, nchunks, lane, pol, cur, cur_ph);
             }
         }
         mv_mma_blk<NT, 3u>(sw0, sw1, warp, ph0, ph1, nb, x, x_row, m, k, ch_blk, g, t, acc);
-#else
-        if (ch + 1u < ch1) mv_load_w(w, n0, r_base, n, nblk, row_bytes, w_total, ch + 1u, nchunks, lane, pol, cur, cur_ph);
-        const u32 *sw0 = sm.k.sw[buf][g], *sw1 = sm.k.sw[buf][g + 8u];
-        u32 ph0 = u32(sm.k.w_ph[buf][g]), ph1 = u32(sm.k.w_ph[buf][g + 8u]);
-        mv_mma_blk<NT, 0u>(sw0, sw1, warp, ph0, ph1, nb, x, x_row, m, k, ch_blk, g, t, acc);
-        mv_mma_blk<NT, 1u>(sw0, sw1, warp, ph0, ph1, nb, x, x_row, m, k, ch_blk, g, t, acc);
-        mv_mma_blk<NT, 2u>(sw0, sw1, warp, ph0, ph1, nb, x, x_row, m, k, ch_blk, g, t, acc);
-        mv_mma_blk<NT, 3u>(sw0, sw1, warp, ph0, ph1, nb, x, x_row, m, k, ch_blk, g, t, acc);
-#endif
     }
     }
     prim::block_sync();

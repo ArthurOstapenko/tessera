@@ -11,7 +11,6 @@ mod cache;
 pub mod cache_test;
 mod cost;
 mod error;
-pub mod form;
 pub mod kernels;
 mod recipe;
 pub mod rule;
@@ -37,7 +36,7 @@ pub use tessera_codegen::kept;
 pub use tessera_codegen::{Dialect, Terms, hip_tiles, terms};
 pub use tessera_engine_settings::{Backend, ByBackend, Pick, Reads, Settings};
 pub use tessera_kernel_macro::Kernel;
-pub use tessera_kernel_registry::{kernel_base, knob_table, module};
+pub use tessera_kernel_registry::{kernel_base, knob_table, metal_source, module};
 pub use tessera_mem::{Buffer, DType, Tensor, View};
 pub use tessera_platform::{Limits, LowerPlatform, Platform};
 pub use tessera_sim::{Cluster, Fit, Link, Tag, Zone, ZoneKind};
@@ -50,8 +49,37 @@ pub use tessera_steps::{
 pub(crate) use tessera_steps::{Crossing, Ring};
 pub use tessera_work::{Load, Ops, Rate};
 pub use tree::{
-    RING_CHUNK, T, Term, Tree, Wants, kept_row_widths, sliding_ring, sliding_ring_slack,
+    RING_CHUNK, T, Term, Tree, Wants, kept_row_widths, sliding_ring, sliding_ring_slack, yoco_tail,
 };
+
+/// Pins: registered storage forms for a lowered graph.
+pub mod form {
+    pub use tessera_codegen::form::{
+        BF16_FORM, F16_FORM, F32_FORM, FP8_FORM, INT4_FORM, INT4_G32_FORM, LOADS, Load, NVFP4_FORM,
+        NVFP4_G16_FORM, U32_FORM, named,
+    };
+    pub use tessera_kernel_registry::form::*;
+}
+
+/// Sliding-ring chunk cap from `kv:ring_chunk`, defaulting to `RING_CHUNK`.
+pub fn ring_chunk_cap(knobs: &Knobs) -> usize {
+    knobs.get("kv", "ring_chunk").unwrap_or(RING_CHUNK).max(1)
+}
+
+/// Ring capacity for sliding-window kept `index` under `cap`.
+pub fn sliding_ring_with(g: &Graph, index: u32, cap: usize) -> Option<usize> {
+    tree::sliding_ring_window(g, index, cap).map(|(ring, _)| ring)
+}
+
+/// Max tokens before sliding rings wrap under `knobs`.
+pub fn sliding_ring_slack_with(g: &Graph, knobs: &Knobs) -> usize {
+    let cap = ring_chunk_cap(knobs);
+    (0..g.kept.len() as u32)
+        .filter_map(|i| tree::sliding_ring_window(g, i, cap))
+        .map(|(ring, win)| ring.saturating_sub(win))
+        .min()
+        .unwrap_or(usize::MAX)
+}
 
 use tessera_graph::{DimName, Graph, Size as DimSize};
 use tessera_steps::pack_shape;
@@ -199,6 +227,8 @@ mod wants {
         pub const ALL: Self = Self(u32::MAX, false);
         /// No outputs: the launch only appends kept rows and state.
         pub const NONE: Self = Self(0, false);
+        /// Global kept caches only: skips trailing sliding-window layers.
+        pub const EARLY: Self = Self(1 << 31, false);
 
         /// The outputs of `entry` with `role`.
         pub fn role(g: &Graph, entry: usize, role: Role) -> Self {
@@ -212,10 +242,14 @@ mod wants {
                 .iter()
                 .enumerate()
                 .filter(|(_, o)| roles.contains(&o.role));
-            let (n, bits) = at.fold((0, 0), |(n, bits), (i, _)| (n + 1, bits | 1 << i.min(31)));
+            let (n, bits) = at.fold((0, 0), |(n, bits), (i, _)| (n + 1, bits | 1 << i.min(30)));
             // Wide entries take all or none, `upto` refuses the rest.
-            let some = outputs.len() > 32 && n > 0 && n < outputs.len();
-            Self(if some { 1 } else { bits }, false)
+            let some = outputs.len() > 31 && n > 0 && n < outputs.len();
+            if outputs.len() > 31 && n == outputs.len() {
+                Self::ALL
+            } else {
+                Self(if some { 1 } else { bits }, false)
+            }
         }
 
         /// Marks logits outputs to emit screened bounds instead.
@@ -235,7 +269,7 @@ mod wants {
 
         /// Whether the launch reads output `output`.
         pub fn has(self, output: usize) -> bool {
-            self.0 >> output.min(31) & 1 == 1
+            self != Self::EARLY && (self.0 >> output.min(30) & 1 == 1)
         }
 
         /// Whether `entry`'s token output is its logits' top 1.

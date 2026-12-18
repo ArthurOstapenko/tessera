@@ -25,14 +25,15 @@ tessera-interp = { workspace = true }
 tessera-rules = { workspace = true }
 tessera-tasks = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-registry = { workspace = true }
 tessera-run = { workspace = true }
 tessera-testkit = { workspace = true }
 tessera-trace = { workspace = true }
 
 [dev-dependencies]
+tessera-exlr8 = { workspace = true }
 tessera-http = { workspace = true }
 tessera-image = { workspace = true }
-tessera-tasks = { workspace = true }
 tessera-chat = { workspace = true }
 tessera-codegen = { workspace = true }
 tessera-engine-settings = { workspace = true }

@@ -2,17 +2,18 @@
 
 use crate::fabric::{Fabric, HEADER, Lane, Peer, Wiring, parts};
 use crate::ibv::{self, Gid, Lib, Mr, QpAttr, QpInitAttr, mask};
+use crate::pace::{Step, Waiting};
 use crate::pin::{Pinned, Pinning};
-use crate::verbs_lane::{PostCtx, poll_cq_one, post_lane_link, post_lane_raw_link, quiesce_link};
+use crate::verbs_lane::{LanePost, LaneSlice, PostCtx, poll_cq_one, quiesce_link};
 use crate::{Error, Transport};
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-/// How long a rank waits at a round.
+/// How long a round may take once rank 0 posts.
 const ROUND: Duration = Duration::from_secs(300);
 /// Queue pair retries: 4.096 us times 2 to this.
 const QP_TIMEOUT: u8 = 18;
@@ -412,6 +413,19 @@ impl Engine {
         (0..self.ranks).all(|r| r == self.rank || self.arrived(r, seq))
     }
 
+    /// Borrowed post handle for `(channel, lane)`.
+    fn lane_post(&mut self, channel: usize, lane: usize) -> LanePost<'_> {
+        let ctx = PostCtx {
+            lib: self.lib,
+            regions: &self.regions,
+            wiring: &self.wiring,
+            peers: &self.peers,
+            opened: &self.opened,
+            lanes: self.lanes,
+        };
+        LanePost::new(ctx, &mut self.links[channel][lane], channel, lane)
+    }
+
     /// Writes a region slice on one lane, then flags `seq`.
     #[allow(clippy::too_many_arguments)]
     fn post_lane_inner(
@@ -425,26 +439,8 @@ impl Engine {
         seq: u64,
         wr_id: Option<u64>,
     ) -> Result<(), (bool, Error)> {
-        let ctx = PostCtx {
-            lib: self.lib,
-            regions: &self.regions,
-            wiring: &self.wiring,
-            peers: &self.peers,
-            opened: &self.opened,
-            lanes: self.lanes,
-        };
-        post_lane_link(
-            &ctx,
-            &mut self.links[channel][lane],
-            channel,
-            lane,
-            from,
-            total,
-            slot,
-            source,
-            seq,
-            wr_id,
-        )
+        self.lane_post(channel, lane)
+            .write(LaneSlice { from, total, slot }, source, seq, wr_id)
     }
 
     /// Writes a region slice on one lane, then flags `seq`.
@@ -472,23 +468,8 @@ impl Engine {
         total: usize,
         slot: usize,
     ) -> Result<(), Error> {
-        let ctx = PostCtx {
-            lib: self.lib,
-            regions: &self.regions,
-            wiring: &self.wiring,
-            peers: &self.peers,
-            opened: &self.opened,
-            lanes: self.lanes,
-        };
-        post_lane_raw_link(
-            &ctx,
-            &mut self.links[channel][lane],
-            channel,
-            lane,
-            from,
-            total,
-            slot,
-        )
+        self.lane_post(channel, lane)
+            .write_raw(LaneSlice { from, total, slot })
     }
 
     /// Writes a region's bytes to the peer, then flags `seq`.
@@ -643,29 +624,43 @@ impl Engine {
         Ok(moved)
     }
 
+    /// Rank 0, which leads each round, has posted `seq`.
+    fn begun(&self, seq: u64) -> bool {
+        self.rank == 0 || self.arrived(0, seq)
+    }
+
+    /// Waits for round `seq`, without limit until rank 0 posts.
     fn wait(&mut self, seq: u64) -> Result<(), Error> {
-        let start = Instant::now();
-        let mut spins = 0u32;
+        let mut waiting = Waiting::new(ROUND);
         loop {
-            self.relay(seq)?;
             if self.complete(seq) {
+                self.relay(seq)?;
                 return self.poll();
             }
-            spins = spins.wrapping_add(1);
-            if spins.is_multiple_of(1024) {
-                self.poll()?;
-                if start.elapsed() > ROUND {
+            self.relay(seq)?;
+            match waiting.idle(|| self.begun(seq)) {
+                Some(Step::Spin) => std::hint::spin_loop(),
+                Some(Step::Poll) => {
+                    self.poll()?;
+                    if waiting.elapsed() > Duration::from_millis(2) {
+                        thread::yield_now();
+                    }
+                }
+                Some(Step::Nap(nap)) => {
+                    self.poll()?;
+                    thread::sleep(nap);
+                }
+                None => {
+                    self.poll()?;
                     return Err(self.late(seq));
                 }
-                thread::yield_now();
-            } else {
-                std::hint::spin_loop();
             }
         }
     }
 
+    /// Names a peer whose round `seq` is missing.
     fn late(&self, seq: u64) -> Error {
-        let late = (0..self.ranks).find(|r| !self.arrived(*r, seq));
+        let late = (0..self.ranks).find(|r| *r != self.rank && !self.arrived(*r, seq));
         Error::Link(format!(
             "rank {} never reached round {seq}",
             late.unwrap_or(0)

@@ -2,16 +2,15 @@
 
 use super::draft::{
     ADAPTIVE, DraftLinks, SPEC_LEN, auto_batch_adaptive, auto_dflash_adaptive, begin, drive_batch,
-    drive_tuned, fine_conf, front, impl_spec_batch, impl_spec_run, load_weights, mode_tokens,
-    open_drafter, open_engine, open_target, own_rows, serve, serve_tuned, serving, spec_len,
-    split_links,
+    drive_tuned, fine_conf, front, impl_spec_batch, impl_spec_run, load_weights, open_drafter,
+    open_engine, open_target, own_rows, serve, serve_tuned, serving, spec_len, split_links,
 };
 use super::generate::{
     VISION_PATH, agree_verdict, check_lowering, config_with_vision, kv_ready_with, ready_ranks,
     resolve_kv, warm_spec_cap,
 };
 use super::tune::{ReloadMode, Served, Tuner, reopen};
-use super::{Entry, Flag, Load, Pick, phase};
+use super::{Flag, Load, phase};
 use crate::lower::{ReloadPlan, only_live_spec, reload_plan, without_spec};
 use crate::ranks::{Grids, Links};
 use crate::start::Options;
@@ -24,13 +23,12 @@ use tessera_engine::note;
 use tessera_engine::progress::Progress;
 use tessera_engine::{
     BatchDfly, BatchMtp, CostModel, DflyDrafter, DflySpeculate, Drafter, DualSelector,
-    DualSpeculate, Engine, Graph, Knobs, MtpDrafter, MtpSpeculate, Pins, Place, PleConfig, Probe,
-    Recipe, Settings, SpecLen,
+    DualSpeculate, Engine, Graph, Knobs, ModeTokens, MtpDrafter, MtpSpeculate, Pins, Place,
+    PleConfig, Probe, Recipe, Settings, SpecLen,
 };
+use tessera_tasks::Generate;
 
-super::entry!(Entry {
-    task: "generate",
-    pick: Pick::Given(&["--mtp"]),
+super::serve_entry!("generate" given ["--mtp"] {
     flags: &[
         Flag {
             name: "--mtp",
@@ -49,10 +47,12 @@ super::entry!(Entry {
 /// A drafter shipped inside the target checkpoint.
 struct BuiltIn {
     name: &'static str,
+    /// Whether `--mtp auto` is supported without an explicit depth.
+    auto_ok: bool,
     /// Whether the target checkpoint holds this drafter.
     found: fn(&Options) -> Result<bool, String>,
     /// Serves the target with this drafter at the `--mtp` depth.
-    open: fn(&Load, Settings, usize) -> Result<(), String>,
+    open: fn(&Load, Settings, Option<usize>) -> Result<(), String>,
 }
 
 crate::adopt! {
@@ -64,12 +64,51 @@ crate::scatter! {
     #[scatter(BUILT_IN)]
     static HY4_DFLY: BuiltIn = BuiltIn {
         name: "DFly",
+        auto_ok: false,
         found: |o| {
             tessera_bundle::hy4_dfly::is_dfly(&o.model, &o.config, o.manifest())
                 .map_err(|e| e.to_string())
         },
-        open: open_hy4_dfly,
+        open: |load, settings, depth| open_hy4_dfly(load, settings, depth.unwrap_or(1)),
     };
+}
+
+crate::scatter! {
+    #[scatter(BUILT_IN)]
+    static DS41_DSPARK: BuiltIn = BuiltIn {
+        name: "DSpark",
+        auto_ok: true,
+        found: |o| {
+            tessera_bundle::ds41_dspark::is_dspark(&o.model, &o.config, o.manifest())
+                .map_err(|e| e.to_string())
+        },
+        open: |load, settings, cap| super::draft::open_dflash(load, settings, &load.options.model, cap),
+    };
+}
+
+/// Collects backtick and tool-call marker tokens for adaptive mode tracking.
+pub(super) fn mode_tokens(generate: &Generate) -> ModeTokens {
+    let tok = &generate.tokenizer;
+    let backticks = tok
+        .matching(|t| t.contains('`'))
+        .into_iter()
+        .map(|id| (id, tok.decode(&[id])))
+        .collect();
+    let ids = |list: &[&str]| {
+        let mut v: Vec<_> = list.iter().filter_map(|s| tok.id(s.trim())).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    let (tool_open, tool_close) = match &generate.response {
+        Some(r) => (ids(&r.markers().call_open), ids(&r.markers().call_close)),
+        None => (Vec::new(), Vec::new()),
+    };
+    ModeTokens {
+        backticks,
+        tool_open,
+        tool_close,
+    }
 }
 
 /// The target's built-in drafter. None means native MTP.
@@ -114,7 +153,11 @@ pub(super) fn draft_recipe(
     if super::generate::wants_paged(o, s) && r.kept.page().is_none() {
         r.kept = Engine::paged_layout();
     }
-    let mut r = super::generate::draft_recipe(o, pins, r);
+    let mut r = if share_kept {
+        super::generate::draft_recipe(o, pins, r)
+    } else {
+        super::headed_draft_recipe(o, pins, r)
+    };
     r.require_favored |= o.require_favored;
     r.config = r.config.or_else(|| config.clone());
     r
@@ -570,17 +613,19 @@ fn mtp_depth(load: &Load) -> usize {
     }
 }
 
-fn open(load: &Load, settings: Settings) -> Result<(), String> {
+pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let (o, depth) = (load.options, mtp_depth(load));
     if let Some(b) = built_in(o)? {
-        if mtp_auto(load) {
+        if mtp_auto(load) && !b.auto_ok {
             return Err(format!(
                 "--mtp auto needs a native MTP layer. Give a depth for {}.",
                 b.name
             ));
         }
-        return (b.open)(load, settings, depth);
+        let cap = (!mtp_auto(load)).then_some(depth);
+        return (b.open)(load, settings, cap);
     }
+    super::reject_draft_head(o, "native MTP drafter is headless")?;
     let b = begin(load, &settings, (false, false))?;
     let (target_links, draft_links) = split_links(b.links);
     let at = [o.slots as u64, o.max_model_len as u64];
@@ -634,9 +679,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     serve_mtp(load, s, (engine, drafter), served, (depth, max_mtp), kept)
 }
 
-super::entry!(Entry {
-    task: "generate",
-    pick: Pick::Given(&["--draft", "--mtp"]),
+super::serve_entry!("generate" given ["--draft", "--mtp"] {
     flags: &[],
     open: open_dual,
 });

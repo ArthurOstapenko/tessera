@@ -1,7 +1,7 @@
 //! One batch round over a pluggable slot drafter.
 
 use super::interleave::Work;
-use super::{DualCfg, PackedSlice, hint_prefill_ple, observe_verified, pack_prefill};
+use super::{DualCfg, PackedSlice, hint_prefill_ple, observe_verified, pack_prefill_capped};
 use crate::batch_spec::mode::Lone;
 use crate::batch_spec::{
     ActiveSeq, Admitted, BatchCore, KeepRule, Verified, retire_finished, verify_rows,
@@ -94,6 +94,10 @@ pub trait SlotDraft<'a>: Sized {
     fn lone(&mut self) -> Option<&mut Lone> {
         None
     }
+    /// Multi-block cached-KV chaining config `(blocks, conf_pct, refill)`.
+    fn chain(&mut self) -> Option<&mut [usize; 3]> {
+        None
+    }
     /// The MTP depth policy of this batch.
     fn load(&mut self) -> Option<&mut LoadDepth> {
         None
@@ -181,6 +185,14 @@ pub trait RoundDraft<'a>: SlotDraft<'a> {
         taps: &TapsBuf,
         host: &mut Host,
     ) -> Res<Option<Self::Job>>;
+    /// Prepares optional overlapped side-lane work before verify.
+    fn prep_overlap(_r: &mut Round<'a, Self>, _rows: &[Row]) -> Res<bool> {
+        Ok(false)
+    }
+    /// Queues overlapped side-lane work once target taps complete.
+    fn on_taps(_draft: &mut Self, _addr: u64) -> Res<()> {
+        Ok(())
+    }
     /// Cuts suffix drafts. True on any cut.
     fn trim(_r: &mut Round<'a, Self>) -> bool {
         false
@@ -264,6 +276,56 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
     }
 }
 
+/// Largest `row_bucket` at or below `x`, or `0` below `256`.
+fn prev_row_bucket(x: usize) -> usize {
+    if x < 256 {
+        return 0;
+    }
+    if x <= tessera_engine_settings::FAST_MAX_ROWS {
+        return (x / 256) * 256;
+    }
+    let p = x.next_power_of_two();
+    if x == p {
+        return p;
+    }
+    let mid = p - (p >> 2);
+    if x >= mid { mid } else { p >> 1 }
+}
+
+/// Splits a YOCO prompt before its tail when buckets shrink.
+pub(super) fn yoco_tail_split(
+    n: usize,
+    start: usize,
+    pos: usize,
+    (chunk, yoco, exact): (usize, usize, usize),
+) -> usize {
+    const LAUNCH_MARGIN: usize = 1536;
+    let cut = n.saturating_sub(yoco);
+    let rem = n.saturating_sub(pos);
+    let len = rem.min(chunk);
+    if yoco > 0 && cut > pos && pos + len > cut {
+        let early = cut - pos;
+        let b = tessera_engine_hooks::row_bucket;
+        let mut best = (2 * b(len), 0usize);
+        let c_exact = b(early) + 2 * b(yoco) + LAUNCH_MARGIN;
+        if c_exact < best.0 {
+            best = (c_exact, yoco);
+        }
+        let ef = prev_row_bucket(early);
+        if ef > 0 && ef < early && rem - ef <= chunk {
+            let tail = rem - ef;
+            let c_floor = b(ef) + 2 * b(tail) + LAUNCH_MARGIN;
+            if c_floor <= best.0 && c_floor < 2 * b(len) {
+                best = (c_floor, tail);
+            }
+        }
+        if best.1 > 0 {
+            return best.1;
+        }
+    }
+    prompt_tail_split(n, start, exact)
+}
+
 impl<'a, D: RoundDraft<'a>> Round<'a, D> {
     /// Pairs a multi-slot tapped target with `drafter`.
     pub fn new(target: &'a mut dyn Hooks, drafter: D::Drafter) -> Result<Self, Error> {
@@ -304,11 +366,21 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
     /// Runs one packed prefill chunk and starts finished prompts.
     pub fn prefill_round(&mut self) -> Result<usize, Error> {
         let tail = D::tail_split(self);
+        let yoco = self.core.target.yoco_tail();
+        let period = self.core.target.state_period();
+        let yoco_pad = if yoco > 0 && period > 1 {
+            yoco + period - 1
+        } else {
+            yoco
+        };
         let chunk = self.core.prefill_cap(!self.active.is_empty());
-        let (rows, packed) = pack_prefill(
+        let split_cfg = (chunk, yoco_pad, tail);
+        let target = &*self.core.target;
+        let (rows, packed) = pack_prefill_capped(
             &mut self.prefilling,
             chunk,
-            |s| prompt_tail_split(s.request.tokens.len(), s.start_pos, tail),
+            |slot| target.bounded_chunk_cap(slot).unwrap_or(usize::MAX),
+            |s| yoco_tail_split(s.request.tokens.len(), s.start_pos, s.pos, split_cfg),
             |s| (s.slot, s.pos, s.request.tokens.len(), D::fast(s)),
             |s| &s.request.tokens,
         );
@@ -321,6 +393,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
             self.core.target,
             (&packed, !self.prefilling.is_empty()),
             chunk,
+            |s, next_pos| yoco_tail_split(s.request.tokens.len(), s.start_pos, next_pos, split_cfg),
             |s| (s.slot, &s.request.tokens),
         );
         let Some((ids, taps, mut logits)) = D::launch(self, &rows, &packed)? else {
@@ -384,6 +457,11 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
 
     /// Verifies every active slot, then drafts the next round.
     pub fn verify_round(&mut self) -> Result<(), Error> {
+        for s in &mut self.active {
+            if let Some(bcap) = self.core.target.bounded_chunk_cap(s.seq.slot) {
+                s.seq.drafts.truncate(bcap.saturating_sub(1));
+            }
+        }
         let max_ctx = self.core.max_ctx;
         let cap = self.core.prefill_chunk.min(max_ctx);
         let total_rows: usize = self
@@ -408,8 +486,17 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
                 Err(e) => return Err(e),
             }
         };
+        let armed = self.core.target.runner().supports_overlap() && D::prep_overlap(self, &rows)?;
         let started = Instant::now();
-        let (mut out, raw_taps) = self.core.target.step_verify_rows(&rows, &picks)?;
+        let (mut out, raw_taps) = if armed {
+            let draft = &mut self.draft;
+            let mut cb = |addr| D::on_taps(draft, addr);
+            self.core
+                .target
+                .verify_rows_on_taps(&rows, &picks, Some(&mut cb))?
+        } else {
+            self.core.target.step_verify_rows(&rows, &picks)?
+        };
         let (ranked, s_count) = (self.core.target.rank().is_some(), self.active.len());
         let (mut finished, mut keep) = (vec![false; s_count], vec![false; rows.len()]);
         let mut checked = Vec::with_capacity(s_count);
@@ -524,8 +611,13 @@ pub(crate) fn run_prompt_lp<'a, D: SlotDraft<'a>, H: PromptLpHost<'a, D>>(
         .knob("batch", "prompt_lp_mib")
         .unwrap_or(DEFAULT_PROMPT_LP_MIB);
     let cap = prompt_lp_chunk(vocab, r.core.prefill_chunk, mib);
+    let bcap = r
+        .core
+        .target
+        .bounded_chunk_cap(seq.slot)
+        .unwrap_or(usize::MAX);
     let tail = prompt_tail_split(n, seq.start_pos, H::tail_split(r));
-    let len = split_len(n, pos0, (n - pos0).min(cap), tail);
+    let len = split_len(n, pos0, (n - pos0).min(cap).min(bcap), tail);
     let mut rows = Vec::with_capacity(len);
     crate::spec_loop::span(
         &mut rows,

@@ -6,63 +6,8 @@ use tessera_engine_settings::FAST_MAX_ROWS;
 use tessera_graph::DimName::{Context, Picks, Rows, Segments};
 use tessera_graph::{DimName, Graph, Role};
 use tessera_lower::module::Target;
-use tessera_lower::{Cache, Device, Dtype, Knobs, Pins, Plan, Recipe, Wants, WeightShare};
+use tessera_lower::{Cache, Device, Knobs, Plan, Wants, WeightShare};
 use tessera_run::{Run, sizer};
-
-/// Staging knobs for a target alongside a drafter.
-pub fn draft_knobs(
-    ranked: bool,
-    budgeted: bool,
-    max_batch_rows: Option<usize>,
-    verify_rows: usize,
-    held_bytes: u64,
-    peak: impl FnOnce(Option<usize>) -> u64,
-) -> tessera_lower::Knobs {
-    let mut defaults = tessera_lower::Knobs::default();
-    let pre = max_batch_rows.is_none().then_some(FAST_MAX_ROWS);
-    if let Some(rows) = pre {
-        let _ = defaults.set("batch:probe_rows", rows as u64);
-    }
-    if verify_rows > 0 {
-        let _ = defaults.set("batch:verify_rows", verify_rows as u64);
-    }
-    if ranked && budgeted {
-        let reserve = peak(pre.or(max_batch_rows)).div_ceil(1 << 20);
-        let held = held_bytes / (1 << 20);
-        if reserve > 0 {
-            let _ = defaults.set("batch:reserve_mib", reserve);
-            if held > 0 {
-                let _ = defaults.set("batch:held_mib", held.min(reserve));
-            }
-        }
-    }
-    defaults
-}
-
-/// Applies any `--kv-dtype` override to `pins`.
-fn kv_pin(kv_dtype: Option<&str>, pins: Pins) -> Pins {
-    match kv_dtype {
-        Some("native") => pins.native_kept(),
-        Some(name) => match tessera_lower::form::named(name) {
-            Some(form) => pins.kept(form),
-            None => pins,
-        },
-        None => pins,
-    }
-}
-
-/// Default host RAM cap for index-tier spilling (64 GiB).
-pub const DEFAULT_RAM_CAP: u64 = 64u64 << 30;
-
-/// Layers `over` onto `base`, dropping redundant entries.
-pub fn layer_knobs(base: &Knobs, over: &Knobs) -> Knobs {
-    let mut out = Knobs::default();
-    for (spot, val) in Vec::<(String, u64)>::from(base.then(over)) {
-        // Inputs are already validated `Knobs`. `set` only normalizes duplicates.
-        let _ = out.set(&spot, val);
-    }
-    out
-}
 
 /// Parses hardware-independent live `spec:*` defaults for a drafter bundle.
 pub fn parse_spec_defaults(raw: &[String]) -> Result<Knobs, String> {
@@ -82,122 +27,6 @@ pub fn parse_spec_defaults(raw: &[String]) -> Result<Knobs, String> {
         out.parse(entry)?;
     }
     Ok(out)
-}
-
-/// Builds a drafter recipe without clobbering `[draft.lower]`.
-pub fn draft_recipe(
-    mut base: Recipe,
-    pins: Pins,
-    kv_dtype: Option<&str>,
-    dtypes: &[Dtype],
-    shape: Knobs,
-) -> Recipe {
-    let explicit_pins = base.pins != Pins::default();
-    let keep = pins.kept.name() == "bf16" && !explicit_pins;
-    let src = if !explicit_pins {
-        pins
-    } else if base.pins.weights.name() == "f32" && base.pins.named.is_empty() {
-        pins.override_floats(base.pins)
-    } else {
-        base.pins
-    };
-    base.pins = match kv_dtype {
-        Some("fp8" | "int4" | "nvfp4") if src.kept.name() == "bf16" => src,
-        Some("int4" | "nvfp4") => src.kept(tessera_lower::form::FP8_FORM),
-        _ => kv_pin(kv_dtype, src),
-    }
-    .default_native();
-    base.dtype = dtypes.to_vec();
-    base.shape = shape;
-    base.settle();
-    if keep {
-        crate::keep_bf16_kept(&mut base);
-    }
-    base
-}
-
-/// Builds the target lowering recipe from options and pins.
-#[allow(clippy::too_many_arguments)]
-pub fn lower_recipe(
-    lower: Option<&Recipe>,
-    pins: Option<Pins>,
-    lower_kept: Option<&'static dyn tessera_lower::form::Load>,
-    kv_dtype: Option<&str>,
-    kv_cache_tokens: Option<usize>,
-    require_favored: bool,
-    dtypes: &[Dtype],
-    shape: Knobs,
-) -> Recipe {
-    let mut recipe = lower.cloned().unwrap_or_default();
-    let base = pins.unwrap_or_else(|| Pins::all(tessera_lower::form::BF16_FORM));
-    if recipe.pins == Pins::default() {
-        recipe.pins = base;
-    } else if recipe.pins.weights.name() == "f32" && recipe.pins.named.is_empty() {
-        // Keep checkpoint weight forms when recipe overrides float pins.
-        recipe.pins = base.override_floats(recipe.pins);
-    } else {
-        for (pat, form) in base.named {
-            if pat.contains("overlay") {
-                recipe.pins = recipe.pins.pin(&pat, form);
-            }
-        }
-    }
-    if let Some(form) = lower_kept {
-        recipe.pins = recipe.pins.kept(form);
-    }
-    recipe.pins = kv_pin(kv_dtype, recipe.pins.default_native());
-    if let Some(tokens) = kv_cache_tokens {
-        recipe.share_kept(tokens);
-    }
-    if require_favored {
-        recipe.require_favored = true;
-    }
-    let filed = lower.iter().flat_map(|r| r.dtype.iter());
-    recipe.dtype = filed.chain(dtypes).cloned().collect();
-    recipe.shape = shape;
-    recipe.settle();
-    recipe
-}
-
-/// Splits KV and index VRAM using graph row widths.
-pub fn host_tier_split(
-    settings: &crate::Settings,
-    graph: &Graph,
-    recipe: &mut Recipe,
-    (slots, max_model_len, tokens, max_batch_rows): (usize, usize, usize, Option<usize>),
-    explicit_ram: Option<u64>,
-) {
-    let full = slots.saturating_mul(max_model_len);
-    if full <= tokens || crate::graph_stateful(graph) {
-        return;
-    }
-    let (kv_w, idx_w) = crate::kept_row_widths(graph);
-    if kv_w == 0 || idx_w == 0 {
-        return;
-    }
-    let total_w = kv_w.saturating_add(idx_w);
-    let budget_w = tokens.saturating_mul(total_w);
-    let min_kv = match explicit_ram {
-        Some(_) => max_batch_rows
-            .unwrap_or(4096)
-            .saturating_mul(8)
-            .max(slots.saturating_mul(512))
-            .max(16_384)
-            .min(tokens / 2)
-            .max(256),
-        None => (tokens / 2).max(256),
-    };
-    let vram_cap = budget_w.saturating_sub(min_kv.saturating_mul(kv_w)) / idx_w;
-    let ram_bytes = explicit_ram.unwrap_or(DEFAULT_RAM_CAP);
-    let native_bf16 = sizer::platform(settings).lower().native_bf16();
-    let row_bytes = recipe.pins.estimated_kept(native_bf16).bytes(kv_w).max(1) as u64;
-    let ram_cap = (ram_bytes / row_bytes).min(usize::MAX as u64) as usize;
-    let cap = full.min(vram_cap).min(ram_cap).max(max_model_len).min(full);
-    if cap <= tokens {
-        return;
-    }
-    let kv_vram = budget_w.saturating_sub(cap.saturating_mul(idx_w)) / kv_w;
-    recipe.share_index(kv_vram.max(min_kv).min(tokens), cap);
 }
 
 /// Prefill/verify row bounds and reserve bytes for staging admission.
@@ -237,7 +66,12 @@ fn probe_shapes(
     let reserve = (max_k("reserve_mib") as u64).saturating_mul(1 << 20);
     let held_reserve = (max_k("held_mib") as u64).saturating_mul(1 << 20);
     let ranks = bucket_ranks(device);
-    let cap = graph_row_cap(g, slots, context, crate::schedule::ring_chunk(g));
+    let cap = graph_row_cap(
+        g,
+        slots,
+        context,
+        crate::schedule::ring_chunk(g, &device.knobs),
+    );
     let bucket_clamped = |raw: usize| {
         let clamped = raw.clamp(1, cap.max(1));
         let bucket = row_bucket_capped(clamped, ranks, cap);
@@ -256,7 +90,8 @@ pub(crate) fn stage_owned(
     runner: &mut dyn Run,
     defer: bool,
 ) -> Result<(ranks::Variant, bool, Option<Plan>, u64), Error> {
-    let fb = || Ok((ranks::build_owned(base, min, false), false, None, 0));
+    let max_unshard = tessera_engine_hooks::own_unshard_elems(&device.knobs);
+    let fb = || Ok((ranks::build_owned(base, min, false, 0), false, None, 0));
     let p = device.division();
     let ranks = p.ranks();
     let is_even = |r: usize| {
@@ -267,7 +102,7 @@ pub(crate) fn stage_owned(
     if min == 0 || !is_even(r0) {
         return fb();
     }
-    let Some((g, min)) = ranks::build_owned(base, min, true) else {
+    let Some((g, min)) = ranks::build_owned(base, min, true, max_unshard) else {
         return fb();
     };
     if !g
@@ -280,10 +115,11 @@ pub(crate) fn stage_owned(
     }
     let split_own = split
         .as_ref()
-        .and_then(|(sg, smin)| ranks::build_owned(sg, *smin, true));
+        .and_then(|(sg, smin)| ranks::build_owned(sg, *smin, true, max_unshard));
     // Probe full KV capacity without initial dynamic-pool capping.
     let probe_dev = device.clone().with_kept_alloc(None);
-    let stateful = g.nodes.iter().any(|n| n.op.recurrent()) || crate::schedule::ring_chunk(&g) > 0;
+    let stateful = g.nodes.iter().any(|n| n.op.recurrent())
+        || crate::schedule::ring_chunk(&g, &device.knobs) > 0;
     let ((prefill, verify), reserve) = probe_shapes(&g, full, (slots, context), device);
     let hi = prefill.max(verify);
     if hi < r0 {
@@ -303,7 +139,12 @@ pub(crate) fn stage_owned(
     let upto = &[Context, Segments];
     let bctx = (
         bucket_ranks(device),
-        graph_row_cap(&g, slots, context, crate::schedule::ring_chunk(&g)),
+        graph_row_cap(
+            &g,
+            slots,
+            context,
+            crate::schedule::ring_chunk(&g, &device.knobs),
+        ),
     );
     let sizes_for = |rows: &[Row], picks: &[u32]| {
         let (mut sizes, _) = launch_of(rows, picks, slots, context, bctx);
@@ -331,10 +172,10 @@ pub(crate) fn stage_owned(
         delta,
         sizer::largest_full_weight(base, runner.plan(), &plan, ranks),
     );
-    let (mut high, mut need) = ((0u64, 0u64, 0u64), 0u64);
+    let (mut high, mut need) = ([0u64; 5], 0u64);
     let mut admit = |p: &Plan| {
-        let (_, pk, pc, pp) = sizer::plan_parts(p);
-        high = (high.0.max(pk), high.1.max(pc), high.2.max(pp));
+        let pp = sizer::plan_parts(p);
+        high = std::array::from_fn(|i| high[i].max(pp[i + 1]));
         let Some(n) = sizer::stage_fits(runner, stats, high, reserve) else {
             return false;
         };
@@ -356,7 +197,7 @@ pub(crate) fn stage_owned(
     while r <= hi {
         let filled = row_bucket_capped(r, bctx.0, bctx.1);
         r = filled.saturating_add(1);
-        let picks: Vec<u32> = (0..filled as u32).collect();
+        let picks: Vec<u32> = (0..filled.min(verify.max(slots).max(1)) as u32).collect();
         let rows = make_rows(filled);
         let peeks = stateful && filled <= row_bucket_capped(verify, bctx.0, bctx.1);
         for peek in [false, true].into_iter().filter(|&p| !p || peeks) {
@@ -396,27 +237,28 @@ pub(crate) fn stage_owned(
 pub(crate) fn fallback_pair(
     own_src: &Graph,
     split: &ranks::Variant,
-    own_rows: usize,
+    (own_rows, max_unshard): (usize, usize),
     used_attn: bool,
     pending: Option<Plan>,
     host_need: u64,
 ) -> Option<(ranks::Variant, ranks::Variant, Option<Plan>, u64)> {
-    let has_extra = ranks::build_owned(own_src, own_rows.max(1), true).is_some_and(|(g, _)| {
-        g.weights
-            .iter()
-            .zip(&own_src.weights)
-            .any(|(w, b)| w.ty.placement != b.ty.placement)
-    });
+    let has_extra =
+        ranks::build_owned(own_src, own_rows.max(1), true, max_unshard).is_some_and(|(g, _)| {
+            g.weights
+                .iter()
+                .zip(&own_src.weights)
+                .any(|(w, b)| w.ty.placement != b.ty.placement)
+        });
     if !has_extra {
         return None;
     }
     let ofb = used_attn
-        .then(|| ranks::build_owned(own_src, own_rows, false))
+        .then(|| ranks::build_owned(own_src, own_rows, false, 0))
         .flatten();
     let sfb = split
         .as_ref()
         .zip(ofb.as_ref())
-        .and_then(|((sg, smin), _)| ranks::build_owned(sg, *smin, false));
+        .and_then(|((sg, smin), _)| ranks::build_owned(sg, *smin, false, 0));
     Some((ofb, sfb, pending, host_need))
 }
 
@@ -438,7 +280,7 @@ impl Engine {
 
     /// Drops staged extra weights back to the base plan.
     fn drop_staged_weights(&mut self) -> Result<(), Error> {
-        let (sizes, _) = self.sized(&crate::retune::FIRST, &[0]);
+        let (sizes, _) = self.sized(&crate::FIRST, &[0]);
         let (base, _) = self.plans.wanting(
             &self.graph,
             self.full,

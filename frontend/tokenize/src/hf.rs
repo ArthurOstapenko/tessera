@@ -2,6 +2,7 @@
 
 use super::Error;
 use super::prefix_cache::PrefixCache;
+use super::tekken;
 use super::tiktoken;
 use serde_json::{Map, Value, json};
 use std::fs;
@@ -43,6 +44,9 @@ impl Hf {
         }
         if dir.join(tiktoken::FILE).is_file() {
             return Self::from_json(&serde_json::to_vec(&tiktoken::document(dir)?)?);
+        }
+        if dir.join(tekken::FILE).is_file() {
+            return Self::from_json(&serde_json::to_vec(&tekken::document(dir)?)?);
         }
         let vocab_path = dir.join("vocab.json");
         let merges_path = dir.join("merges.txt");
@@ -239,5 +243,48 @@ impl Hf {
     /// Ids made only of ASCII digits.
     pub fn digits(&self) -> Vec<u32> {
         self.matching(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+    }
+
+    /// Normalizes every token id for compressed Engram n-gram hashing.
+    pub fn compressed_vocab(&self) -> Result<(Vec<i32>, usize), Error> {
+        use std::collections::HashMap;
+        use tokenizers::normalizers::replace::ReplacePattern;
+        use tokenizers::normalizers::{Lowercase, NFD, NFKC, Strip, StripAccents};
+        use tokenizers::{NormalizedString, Normalizer};
+        let sentinel = "\u{e000}";
+        let norm = Normalizers::new(vec![
+            NormalizerWrapper::from(NFKC),
+            NormalizerWrapper::from(NFD),
+            NormalizerWrapper::from(StripAccents),
+            NormalizerWrapper::from(Lowercase),
+            NormalizerWrapper::from(Replace::new(
+                ReplacePattern::Regex(r"[ \t\r\n]+".into()),
+                " ",
+            )?),
+            NormalizerWrapper::from(Replace::new(
+                ReplacePattern::Regex(r"^ $".into()),
+                sentinel,
+            )?),
+            NormalizerWrapper::from(Strip::new(true, true)),
+            NormalizerWrapper::from(Replace::new(sentinel, " ")?),
+        ]);
+        let vocab = self.0.get_vocab_size(true);
+        let mut keys: HashMap<String, i32> = HashMap::new();
+        let mut out = Vec::with_capacity(vocab);
+        for id in 0..vocab {
+            let text = self.0.decode(&[id as u32], false)?;
+            let key = if text.contains('\u{fffd}') {
+                self.0.id_to_token(id as u32).unwrap_or_default()
+            } else {
+                let mut ns = NormalizedString::from(text.as_str());
+                norm.normalize(&mut ns)?;
+                let s = ns.get();
+                if s.is_empty() { text } else { s.to_string() }
+            };
+            let next = keys.len() as i32;
+            let mapped = *keys.entry(key).or_insert(next);
+            out.push(mapped);
+        }
+        Ok((out, keys.len()))
     }
 }

@@ -289,9 +289,23 @@ pub fn spot(json: &str) -> Result<&'static Arch> {
     }
 }
 
-/// `dir/config.json` with overrides, and the architecture it names.
+/// Model config file name and path, preferring `config.json`.
+pub(crate) fn config_file(dir: &Path) -> (&'static str, std::path::PathBuf) {
+    let cfg = dir.join("config.json");
+    if cfg.is_file() {
+        return ("config.json", cfg);
+    }
+    let params = dir.join("params.json");
+    if params.is_file() {
+        return ("params.json", params);
+    }
+    ("config.json", cfg)
+}
+
+/// `dir/config.json` or `params.json` with overrides, and its architecture.
 pub fn read(dir: &Path, overrides: &Overrides) -> Result<(String, &'static Arch)> {
-    let json = overrides.merged("config.json", &dir.join("config.json"))?;
+    let (key, path) = config_file(dir);
+    let json = overrides.merged(key, &path)?;
     let arch = spot(&json)?;
     Ok((json, arch))
 }
@@ -457,11 +471,14 @@ pub struct Shape {
     pub rows: usize,
 }
 
+/// Opens an embedding tower at `[seqs, max_tokens]`, plain or padded.
+pub type OpenEmbed = fn(&Path, [u64; 2], bool, Option<&str>, &Overrides) -> Result<Encoder>;
+
 /// An embedding model's launch sizes and text tower.
 pub struct Embeds {
     pub shape: Shape,
     /// The tower at `[seqs, max_tokens]`, plain or padded.
-    pub open: fn(&Path, [u64; 2], bool, &Overrides) -> Result<Encoder>,
+    pub open: OpenEmbed,
 }
 
 /// Vision tower graph, weights, and preprocessing bounds.

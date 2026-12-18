@@ -2,12 +2,12 @@
 
 use crate::merge::SliceOp;
 use crate::{
-    Apply, ExtraWeight, Failure, Mode, Modules, OverlaySpec, Plan, Source, finite_factor,
-    plan_stage,
+    Apply, ExtraWeight, Failure, GraphOverlay, Mode, Modules, OverlaySpec, Plan, Source,
+    apply_overlays, finite_factor, plan_stage,
 };
 use tessera_checkpoint::Offer;
 use tessera_engine::form::BF16_FORM;
-use tessera_engine::{Bf16, Graph, GraphOverlay, Model, Pins, Tensor, Weight, apply_overlays};
+use tessera_engine::{Bf16, Graph, Model, Pins, Tensor, Weight};
 
 /// Factors and their positions in a model's graph.
 pub struct Dynamic {

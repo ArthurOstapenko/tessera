@@ -1,6 +1,6 @@
 //! Image pipelines: FLUX klein, Qwen-Image and Ideogram 4.6.
 
-use super::{Entry, Flag, Load, Pick};
+use super::{Flag, Load};
 use std::path::PathBuf;
 use tessera_engine::Settings;
 use tessera_image::ideogram::pipeline::{IdeogramOptions, MagicMode, spawn};
@@ -14,16 +14,12 @@ const FLAGS: &[Flag] = &[
     Flag::text("--script", "<file.js>"),
 ];
 
-super::entry!(Entry {
-    task: "image",
-    pick: Pick::Class("Flux2KleinPipeline"),
+super::serve_entry!("image" class "Flux2KleinPipeline" {
     flags: FLAGS,
     open,
 });
 
-super::entry!(Entry {
-    task: "image",
-    pick: Pick::Class("Flux3DistilledModularPipeline"),
+super::serve_entry!("image" class "Flux3DistilledModularPipeline" {
     flags: FLAGS,
     open,
 });
@@ -74,9 +70,7 @@ const IDEOGRAM_FLAGS: &[Flag] = &[
     Flag::text("--script", "<file.js>"),
 ];
 
-super::entry!(Entry {
-    task: "image",
-    pick: Pick::Class("Ideogram46Pipeline"),
+super::serve_entry!("image" class "Ideogram46Pipeline" {
     flags: IDEOGRAM_FLAGS,
     open: open_ideogram,
 });
@@ -196,9 +190,7 @@ fn open_ideogram(load: &Load, settings: Settings) -> Result<(), String> {
     Ok(())
 }
 
-super::entry!(Entry {
-    task: "image",
-    pick: Pick::Class("QwenImage21Pipeline"),
+super::serve_entry!("image" class "QwenImage21Pipeline" {
     flags: &[
         Flag::count("--image-size", "<px>"),
         Flag::text("--manifest", "<name>"),

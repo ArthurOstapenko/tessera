@@ -59,6 +59,42 @@
           "takes": true
         },
         {
+          "flag": "--max-connections",
+          "takes": true
+        },
+        {
+          "flag": "--api-key",
+          "takes": true
+        },
+        {
+          "flag": "--api-key-file",
+          "takes": true
+        },
+        {
+          "flag": "--cors-origin",
+          "takes": true
+        },
+        {
+          "flag": "--reject-unknown-fields",
+          "takes": false
+        },
+        {
+          "flag": "--served-model-name",
+          "takes": true
+        },
+        {
+          "flag": "--priority",
+          "takes": true
+        },
+        {
+          "flag": "--swap-quantum",
+          "takes": true
+        },
+        {
+          "flag": "--also",
+          "takes": true
+        },
+        {
           "flag": "--max-model-len",
           "takes": true
         },
@@ -75,14 +111,6 @@
           "takes": true
         },
         {
-          "flag": "--kv-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--head-dtype",
-          "takes": true
-        },
-        {
           "flag": "--dtype",
           "takes": true
         },
@@ -91,15 +119,55 @@
           "takes": true
         },
         {
-          "flag": "--draft-shape",
-          "takes": true
-        },
-        {
           "flag": "--overlay",
           "takes": true
         },
         {
           "flag": "--lora",
+          "takes": true
+        },
+        {
+          "flag": "--require-favored",
+          "takes": false
+        },
+        {
+          "flag": "--explain-lowering",
+          "takes": false
+        },
+        {
+          "flag": "--require-fast-path",
+          "takes": false
+        },
+        {
+          "flag": "--allow-weight-streaming",
+          "takes": false
+        },
+        {
+          "flag": "--stage-weights",
+          "takes": false
+        },
+        {
+          "flag": "--reads",
+          "takes": true
+        },
+        {
+          "flag": "--read-threads",
+          "takes": true
+        },
+        {
+          "flag": "--no-host-embed",
+          "takes": false
+        },
+        {
+          "flag": "--attic",
+          "takes": false
+        },
+        {
+          "flag": "--kernel-cache",
+          "takes": true
+        },
+        {
+          "flag": "--kv-dtype",
           "takes": true
         },
         {
@@ -119,11 +187,19 @@
           "takes": true
         },
         {
-          "flag": "--loop-guard",
+          "flag": "--head-dtype",
           "takes": true
         },
         {
-          "flag": "--served-model-name",
+          "flag": "--draft-head-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--draft-shape",
+          "takes": true
+        },
+        {
+          "flag": "--loop-guard",
           "takes": true
         },
         {
@@ -137,6 +213,10 @@
         {
           "flag": "--sampling-defaults",
           "takes": true
+        },
+        {
+          "flag": "--trust-chat-template",
+          "takes": false
         },
         {
           "flag": "--task",
@@ -243,158 +323,6 @@
           "takes": true
         },
         {
-          "flag": "--image-lora-dir",
-          "takes": true
-        },
-        {
-          "flag": "--image-lora-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--image-lora-cache-mib",
-          "takes": true
-        },
-        {
-          "flag": "--image-lora-disk",
-          "takes": true
-        },
-        {
-          "flag": "--image-lora-disk-mib",
-          "takes": true
-        },
-        {
-          "flag": "--image-lora-defaults",
-          "takes": true
-        },
-        {
-          "flag": "--image-ref-cache-mib",
-          "takes": true
-        },
-        {
-          "flag": "--image-text-cache-mib",
-          "takes": true
-        },
-        {
-          "flag": "--image-output-pixels",
-          "takes": true
-        },
-        {
-          "flag": "--image-wait",
-          "takes": true
-        },
-        {
-          "flag": "--image-upload-mib",
-          "takes": true
-        },
-        {
-          "flag": "--steps",
-          "takes": true
-        },
-        {
-          "flag": "--mu",
-          "takes": true
-        },
-        {
-          "flag": "--std",
-          "takes": true
-        },
-        {
-          "flag": "--alpha",
-          "takes": true
-        },
-        {
-          "flag": "--guidance",
-          "takes": true
-        },
-        {
-          "flag": "--transformer-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--text-encoder-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-head-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-url",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-model",
-          "takes": true
-        },
-        {
-          "flag": "--no-magic-prompt-grammar",
-          "takes": false
-        },
-        {
-          "flag": "--magic-prompt-prefix-cache",
-          "takes": false
-        },
-        {
-          "flag": "--fp8-attention",
-          "takes": false
-        },
-        {
-          "flag": "--device-euler",
-          "takes": false
-        },
-        {
-          "flag": "--magic-prompt-cross-batch",
-          "takes": false
-        },
-        {
-          "flag": "--magic-prompt-lookahead",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-slots",
-          "takes": true
-        },
-        {
-          "flag": "--fp8-attention-steps",
-          "takes": true
-        },
-        {
-          "flag": "--no-snapback",
-          "takes": false
-        },
-        {
-          "flag": "--no-verify-caption",
-          "takes": false
-        },
-        {
-          "flag": "--magic-prompt-url-key",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-key",
-          "takes": true
-        },
-        {
-          "flag": "--no-strip-bboxes",
-          "takes": false
-        },
-        {
-          "flag": "--hive-text-key",
-          "takes": true
-        },
-        {
-          "flag": "--hive-visual-key",
-          "takes": true
-        },
-        {
           "flag": "--asr",
           "takes": true
         },
@@ -448,82 +376,6 @@
         },
         {
           "flag": "--diarizer-manifest",
-          "takes": true
-        },
-        {
-          "flag": "--max-connections",
-          "takes": true
-        },
-        {
-          "flag": "--api-key",
-          "takes": true
-        },
-        {
-          "flag": "--api-key-file",
-          "takes": true
-        },
-        {
-          "flag": "--cors-origin",
-          "takes": true
-        },
-        {
-          "flag": "--reject-unknown-fields",
-          "takes": false
-        },
-        {
-          "flag": "--require-favored",
-          "takes": false
-        },
-        {
-          "flag": "--explain-lowering",
-          "takes": false
-        },
-        {
-          "flag": "--require-fast-path",
-          "takes": false
-        },
-        {
-          "flag": "--allow-weight-streaming",
-          "takes": false
-        },
-        {
-          "flag": "--stage-weights",
-          "takes": false
-        },
-        {
-          "flag": "--reads",
-          "takes": true
-        },
-        {
-          "flag": "--read-threads",
-          "takes": true
-        },
-        {
-          "flag": "--no-host-embed",
-          "takes": false
-        },
-        {
-          "flag": "--trust-chat-template",
-          "takes": false
-        },
-        {
-          "flag": "--attic",
-          "takes": false
-        },
-        {
-          "flag": "--kernel-cache",
-          "takes": true
-        },
-        {
-          "flag": "--priority",
-          "takes": true
-        },
-        {
-          "flag": "--swap-quantum",
-          "takes": true
-        },
-        {
-          "flag": "--also",
           "takes": true
         },
         {
@@ -637,6 +489,42 @@
           "takes": true
         },
         {
+          "flag": "--max-connections",
+          "takes": true
+        },
+        {
+          "flag": "--api-key",
+          "takes": true
+        },
+        {
+          "flag": "--api-key-file",
+          "takes": true
+        },
+        {
+          "flag": "--cors-origin",
+          "takes": true
+        },
+        {
+          "flag": "--reject-unknown-fields",
+          "takes": false
+        },
+        {
+          "flag": "--served-model-name",
+          "takes": true
+        },
+        {
+          "flag": "--priority",
+          "takes": true
+        },
+        {
+          "flag": "--swap-quantum",
+          "takes": true
+        },
+        {
+          "flag": "--also",
+          "takes": true
+        },
+        {
           "flag": "--max-model-len",
           "takes": true
         },
@@ -653,14 +541,6 @@
           "takes": true
         },
         {
-          "flag": "--kv-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--head-dtype",
-          "takes": true
-        },
-        {
           "flag": "--dtype",
           "takes": true
         },
@@ -669,15 +549,55 @@
           "takes": true
         },
         {
-          "flag": "--draft-shape",
-          "takes": true
-        },
-        {
           "flag": "--overlay",
           "takes": true
         },
         {
           "flag": "--lora",
+          "takes": true
+        },
+        {
+          "flag": "--require-favored",
+          "takes": false
+        },
+        {
+          "flag": "--explain-lowering",
+          "takes": false
+        },
+        {
+          "flag": "--require-fast-path",
+          "takes": false
+        },
+        {
+          "flag": "--allow-weight-streaming",
+          "takes": false
+        },
+        {
+          "flag": "--stage-weights",
+          "takes": false
+        },
+        {
+          "flag": "--reads",
+          "takes": true
+        },
+        {
+          "flag": "--read-threads",
+          "takes": true
+        },
+        {
+          "flag": "--no-host-embed",
+          "takes": false
+        },
+        {
+          "flag": "--attic",
+          "takes": false
+        },
+        {
+          "flag": "--kernel-cache",
+          "takes": true
+        },
+        {
+          "flag": "--kv-dtype",
           "takes": true
         },
         {
@@ -697,11 +617,19 @@
           "takes": true
         },
         {
-          "flag": "--loop-guard",
+          "flag": "--head-dtype",
           "takes": true
         },
         {
-          "flag": "--served-model-name",
+          "flag": "--draft-head-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--draft-shape",
+          "takes": true
+        },
+        {
+          "flag": "--loop-guard",
           "takes": true
         },
         {
@@ -715,6 +643,10 @@
         {
           "flag": "--sampling-defaults",
           "takes": true
+        },
+        {
+          "flag": "--trust-chat-template",
+          "takes": false
         },
         {
           "flag": "--task",
@@ -821,158 +753,6 @@
           "takes": true
         },
         {
-          "flag": "--image-lora-dir",
-          "takes": true
-        },
-        {
-          "flag": "--image-lora-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--image-lora-cache-mib",
-          "takes": true
-        },
-        {
-          "flag": "--image-lora-disk",
-          "takes": true
-        },
-        {
-          "flag": "--image-lora-disk-mib",
-          "takes": true
-        },
-        {
-          "flag": "--image-lora-defaults",
-          "takes": true
-        },
-        {
-          "flag": "--image-ref-cache-mib",
-          "takes": true
-        },
-        {
-          "flag": "--image-text-cache-mib",
-          "takes": true
-        },
-        {
-          "flag": "--image-output-pixels",
-          "takes": true
-        },
-        {
-          "flag": "--image-wait",
-          "takes": true
-        },
-        {
-          "flag": "--image-upload-mib",
-          "takes": true
-        },
-        {
-          "flag": "--steps",
-          "takes": true
-        },
-        {
-          "flag": "--mu",
-          "takes": true
-        },
-        {
-          "flag": "--std",
-          "takes": true
-        },
-        {
-          "flag": "--alpha",
-          "takes": true
-        },
-        {
-          "flag": "--guidance",
-          "takes": true
-        },
-        {
-          "flag": "--transformer-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--text-encoder-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-head-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-url",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-model",
-          "takes": true
-        },
-        {
-          "flag": "--no-magic-prompt-grammar",
-          "takes": false
-        },
-        {
-          "flag": "--magic-prompt-prefix-cache",
-          "takes": false
-        },
-        {
-          "flag": "--fp8-attention",
-          "takes": false
-        },
-        {
-          "flag": "--device-euler",
-          "takes": false
-        },
-        {
-          "flag": "--magic-prompt-cross-batch",
-          "takes": false
-        },
-        {
-          "flag": "--magic-prompt-lookahead",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-slots",
-          "takes": true
-        },
-        {
-          "flag": "--fp8-attention-steps",
-          "takes": true
-        },
-        {
-          "flag": "--no-snapback",
-          "takes": false
-        },
-        {
-          "flag": "--no-verify-caption",
-          "takes": false
-        },
-        {
-          "flag": "--magic-prompt-url-key",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-key",
-          "takes": true
-        },
-        {
-          "flag": "--no-strip-bboxes",
-          "takes": false
-        },
-        {
-          "flag": "--hive-text-key",
-          "takes": true
-        },
-        {
-          "flag": "--hive-visual-key",
-          "takes": true
-        },
-        {
           "flag": "--asr",
           "takes": true
         },
@@ -1026,82 +806,6 @@
         },
         {
           "flag": "--diarizer-manifest",
-          "takes": true
-        },
-        {
-          "flag": "--max-connections",
-          "takes": true
-        },
-        {
-          "flag": "--api-key",
-          "takes": true
-        },
-        {
-          "flag": "--api-key-file",
-          "takes": true
-        },
-        {
-          "flag": "--cors-origin",
-          "takes": true
-        },
-        {
-          "flag": "--reject-unknown-fields",
-          "takes": false
-        },
-        {
-          "flag": "--require-favored",
-          "takes": false
-        },
-        {
-          "flag": "--explain-lowering",
-          "takes": false
-        },
-        {
-          "flag": "--require-fast-path",
-          "takes": false
-        },
-        {
-          "flag": "--allow-weight-streaming",
-          "takes": false
-        },
-        {
-          "flag": "--stage-weights",
-          "takes": false
-        },
-        {
-          "flag": "--reads",
-          "takes": true
-        },
-        {
-          "flag": "--read-threads",
-          "takes": true
-        },
-        {
-          "flag": "--no-host-embed",
-          "takes": false
-        },
-        {
-          "flag": "--trust-chat-template",
-          "takes": false
-        },
-        {
-          "flag": "--attic",
-          "takes": false
-        },
-        {
-          "flag": "--kernel-cache",
-          "takes": true
-        },
-        {
-          "flag": "--priority",
-          "takes": true
-        },
-        {
-          "flag": "--swap-quantum",
-          "takes": true
-        },
-        {
-          "flag": "--also",
           "takes": true
         },
         {
@@ -1291,6 +995,42 @@
           "takes": true
         },
         {
+          "flag": "--max-connections",
+          "takes": true
+        },
+        {
+          "flag": "--api-key",
+          "takes": true
+        },
+        {
+          "flag": "--api-key-file",
+          "takes": true
+        },
+        {
+          "flag": "--cors-origin",
+          "takes": true
+        },
+        {
+          "flag": "--reject-unknown-fields",
+          "takes": false
+        },
+        {
+          "flag": "--served-model-name",
+          "takes": true
+        },
+        {
+          "flag": "--priority",
+          "takes": true
+        },
+        {
+          "flag": "--swap-quantum",
+          "takes": true
+        },
+        {
+          "flag": "--also",
+          "takes": true
+        },
+        {
           "flag": "--max-model-len",
           "takes": true
         },
@@ -1307,14 +1047,6 @@
           "takes": true
         },
         {
-          "flag": "--kv-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--head-dtype",
-          "takes": true
-        },
-        {
           "flag": "--dtype",
           "takes": true
         },
@@ -1323,15 +1055,55 @@
           "takes": true
         },
         {
-          "flag": "--draft-shape",
-          "takes": true
-        },
-        {
           "flag": "--overlay",
           "takes": true
         },
         {
           "flag": "--lora",
+          "takes": true
+        },
+        {
+          "flag": "--require-favored",
+          "takes": false
+        },
+        {
+          "flag": "--explain-lowering",
+          "takes": false
+        },
+        {
+          "flag": "--require-fast-path",
+          "takes": false
+        },
+        {
+          "flag": "--allow-weight-streaming",
+          "takes": false
+        },
+        {
+          "flag": "--stage-weights",
+          "takes": false
+        },
+        {
+          "flag": "--reads",
+          "takes": true
+        },
+        {
+          "flag": "--read-threads",
+          "takes": true
+        },
+        {
+          "flag": "--no-host-embed",
+          "takes": false
+        },
+        {
+          "flag": "--attic",
+          "takes": false
+        },
+        {
+          "flag": "--kernel-cache",
+          "takes": true
+        },
+        {
+          "flag": "--kv-dtype",
           "takes": true
         },
         {
@@ -1351,11 +1123,19 @@
           "takes": true
         },
         {
-          "flag": "--loop-guard",
+          "flag": "--head-dtype",
           "takes": true
         },
         {
-          "flag": "--served-model-name",
+          "flag": "--draft-head-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--draft-shape",
+          "takes": true
+        },
+        {
+          "flag": "--loop-guard",
           "takes": true
         },
         {
@@ -1369,6 +1149,10 @@
         {
           "flag": "--sampling-defaults",
           "takes": true
+        },
+        {
+          "flag": "--trust-chat-template",
+          "takes": false
         },
         {
           "flag": "--task",
@@ -1475,158 +1259,6 @@
           "takes": true
         },
         {
-          "flag": "--image-lora-dir",
-          "takes": true
-        },
-        {
-          "flag": "--image-lora-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--image-lora-cache-mib",
-          "takes": true
-        },
-        {
-          "flag": "--image-lora-disk",
-          "takes": true
-        },
-        {
-          "flag": "--image-lora-disk-mib",
-          "takes": true
-        },
-        {
-          "flag": "--image-lora-defaults",
-          "takes": true
-        },
-        {
-          "flag": "--image-ref-cache-mib",
-          "takes": true
-        },
-        {
-          "flag": "--image-text-cache-mib",
-          "takes": true
-        },
-        {
-          "flag": "--image-output-pixels",
-          "takes": true
-        },
-        {
-          "flag": "--image-wait",
-          "takes": true
-        },
-        {
-          "flag": "--image-upload-mib",
-          "takes": true
-        },
-        {
-          "flag": "--steps",
-          "takes": true
-        },
-        {
-          "flag": "--mu",
-          "takes": true
-        },
-        {
-          "flag": "--std",
-          "takes": true
-        },
-        {
-          "flag": "--alpha",
-          "takes": true
-        },
-        {
-          "flag": "--guidance",
-          "takes": true
-        },
-        {
-          "flag": "--transformer-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--text-encoder-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-head-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-url",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-model",
-          "takes": true
-        },
-        {
-          "flag": "--no-magic-prompt-grammar",
-          "takes": false
-        },
-        {
-          "flag": "--magic-prompt-prefix-cache",
-          "takes": false
-        },
-        {
-          "flag": "--fp8-attention",
-          "takes": false
-        },
-        {
-          "flag": "--device-euler",
-          "takes": false
-        },
-        {
-          "flag": "--magic-prompt-cross-batch",
-          "takes": false
-        },
-        {
-          "flag": "--magic-prompt-lookahead",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-slots",
-          "takes": true
-        },
-        {
-          "flag": "--fp8-attention-steps",
-          "takes": true
-        },
-        {
-          "flag": "--no-snapback",
-          "takes": false
-        },
-        {
-          "flag": "--no-verify-caption",
-          "takes": false
-        },
-        {
-          "flag": "--magic-prompt-url-key",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-key",
-          "takes": true
-        },
-        {
-          "flag": "--no-strip-bboxes",
-          "takes": false
-        },
-        {
-          "flag": "--hive-text-key",
-          "takes": true
-        },
-        {
-          "flag": "--hive-visual-key",
-          "takes": true
-        },
-        {
           "flag": "--asr",
           "takes": true
         },
@@ -1680,82 +1312,6 @@
         },
         {
           "flag": "--diarizer-manifest",
-          "takes": true
-        },
-        {
-          "flag": "--max-connections",
-          "takes": true
-        },
-        {
-          "flag": "--api-key",
-          "takes": true
-        },
-        {
-          "flag": "--api-key-file",
-          "takes": true
-        },
-        {
-          "flag": "--cors-origin",
-          "takes": true
-        },
-        {
-          "flag": "--reject-unknown-fields",
-          "takes": false
-        },
-        {
-          "flag": "--require-favored",
-          "takes": false
-        },
-        {
-          "flag": "--explain-lowering",
-          "takes": false
-        },
-        {
-          "flag": "--require-fast-path",
-          "takes": false
-        },
-        {
-          "flag": "--allow-weight-streaming",
-          "takes": false
-        },
-        {
-          "flag": "--stage-weights",
-          "takes": false
-        },
-        {
-          "flag": "--reads",
-          "takes": true
-        },
-        {
-          "flag": "--read-threads",
-          "takes": true
-        },
-        {
-          "flag": "--no-host-embed",
-          "takes": false
-        },
-        {
-          "flag": "--trust-chat-template",
-          "takes": false
-        },
-        {
-          "flag": "--attic",
-          "takes": false
-        },
-        {
-          "flag": "--kernel-cache",
-          "takes": true
-        },
-        {
-          "flag": "--priority",
-          "takes": true
-        },
-        {
-          "flag": "--swap-quantum",
-          "takes": true
-        },
-        {
-          "flag": "--also",
           "takes": true
         },
         {
@@ -1834,588 +1390,6 @@
         },
         {
           "flag": "--host",
-          "takes": true
-        }
-      ],
-      "words": true,
-      "commands": {}
-    },
-    "transcribe": {
-      "flags": [
-        {
-          "flag": "--diarize",
-          "takes": false
-        },
-        {
-          "flag": "--no-diarize",
-          "takes": false
-        },
-        {
-          "flag": "--language",
-          "takes": true
-        },
-        {
-          "flag": "--prompt",
-          "takes": true
-        },
-        {
-          "flag": "--format",
-          "takes": true
-        },
-        {
-          "flag": "--num-speakers",
-          "takes": true
-        },
-        {
-          "flag": "--min-speakers",
-          "takes": true
-        },
-        {
-          "flag": "--max-speakers",
-          "takes": true
-        },
-        {
-          "flag": "--out",
-          "takes": true
-        },
-        {
-          "flag": "--host",
-          "takes": true
-        },
-        {
-          "flag": "--port",
-          "takes": true
-        },
-        {
-          "flag": "--port-file",
-          "takes": true
-        },
-        {
-          "flag": "--max-model-len",
-          "takes": true
-        },
-        {
-          "flag": "--slots",
-          "takes": true
-        },
-        {
-          "flag": "--max-batch-rows",
-          "takes": true
-        },
-        {
-          "flag": "--layers",
-          "takes": true
-        },
-        {
-          "flag": "--kv-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--head-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--dtype",
-          "takes": true
-        },
-        {
-          "flag": "--shape",
-          "takes": true
-        },
-        {
-          "flag": "--draft-shape",
-          "takes": true
-        },
-        {
-          "flag": "--overlay",
-          "takes": true
-        },
-        {
-          "flag": "--lora",
-          "takes": true
-        },
-        {
-          "flag": "--kv-cache-tokens",
-          "takes": true
-        },
-        {
-          "flag": "--kv-store",
-          "takes": true
-        },
-        {
-          "flag": "--kv-keep",
-          "takes": true
-        },
-        {
-          "flag": "--kv-system-after",
-          "takes": true
-        },
-        {
-          "flag": "--loop-guard",
-          "takes": true
-        },
-        {
-          "flag": "--served-model-name",
-          "takes": true
-        },
-        {
-          "flag": "--default-reasoning-effort",
-          "takes": true
-        },
-        {
-          "flag": "--default-thinking-budget",
-          "takes": true
-        },
-        {
-          "flag": "--sampling-defaults",
-          "takes": true
-        },
-        {
-          "flag": "--task",
-          "takes": true
-        },
-        {
-          "flag": "--guided",
-          "takes": false
-        },
-        {
-          "flag": "--bounded-kv",
-          "takes": true
-        },
-        {
-          "flag": "--bounded-kv-prefix",
-          "takes": true
-        },
-        {
-          "flag": "--bounded-kv-bias-scale",
-          "takes": true
-        },
-        {
-          "flag": "--bounded-kv-pool",
-          "takes": true
-        },
-        {
-          "flag": "--reuse-prefix",
-          "takes": false
-        },
-        {
-          "flag": "--prefix-marks",
-          "takes": true
-        },
-        {
-          "flag": "--tune",
-          "takes": false
-        },
-        {
-          "flag": "--manifest",
-          "takes": true
-        },
-        {
-          "flag": "--weight-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--vision-path",
-          "takes": true
-        },
-        {
-          "flag": "--recall-store",
-          "takes": true
-        },
-        {
-          "flag": "--recall-tier",
-          "takes": true
-        },
-        {
-          "flag": "--recall-lru-mb",
-          "takes": true
-        },
-        {
-          "flag": "--recall-embed",
-          "takes": true
-        },
-        {
-          "flag": "--recall-top-k",
-          "takes": true
-        },
-        {
-          "flag": "--recall-max-chars",
-          "takes": true
-        },
-        {
-          "flag": "--draft",
-          "takes": true
-        },
-        {
-          "flag": "--spec-adaptive",
-          "takes": false
-        },
-        {
-          "flag": "--spec-len",
-          "takes": true
-        },
-        {
-          "flag": "--mtp",
-          "takes": true
-        },
-        {
-          "flag": "--image-size",
-          "takes": true
-        },
-        {
-          "flag": "--clip",
-          "takes": true
-        },
-        {
-          "flag": "--classes",
-          "takes": true
-        },
-        {
-          "flag": "--script",
-          "takes": true
-        },
-        {
-          "flag": "--image-lora-dir",
-          "takes": true
-        },
-        {
-          "flag": "--image-lora-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--image-lora-cache-mib",
-          "takes": true
-        },
-        {
-          "flag": "--image-lora-disk",
-          "takes": true
-        },
-        {
-          "flag": "--image-lora-disk-mib",
-          "takes": true
-        },
-        {
-          "flag": "--image-lora-defaults",
-          "takes": true
-        },
-        {
-          "flag": "--image-ref-cache-mib",
-          "takes": true
-        },
-        {
-          "flag": "--image-text-cache-mib",
-          "takes": true
-        },
-        {
-          "flag": "--image-output-pixels",
-          "takes": true
-        },
-        {
-          "flag": "--image-wait",
-          "takes": true
-        },
-        {
-          "flag": "--image-upload-mib",
-          "takes": true
-        },
-        {
-          "flag": "--steps",
-          "takes": true
-        },
-        {
-          "flag": "--mu",
-          "takes": true
-        },
-        {
-          "flag": "--std",
-          "takes": true
-        },
-        {
-          "flag": "--alpha",
-          "takes": true
-        },
-        {
-          "flag": "--guidance",
-          "takes": true
-        },
-        {
-          "flag": "--transformer-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--text-encoder-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-head-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-url",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-model",
-          "takes": true
-        },
-        {
-          "flag": "--no-magic-prompt-grammar",
-          "takes": false
-        },
-        {
-          "flag": "--magic-prompt-prefix-cache",
-          "takes": false
-        },
-        {
-          "flag": "--fp8-attention",
-          "takes": false
-        },
-        {
-          "flag": "--device-euler",
-          "takes": false
-        },
-        {
-          "flag": "--magic-prompt-cross-batch",
-          "takes": false
-        },
-        {
-          "flag": "--magic-prompt-lookahead",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-slots",
-          "takes": true
-        },
-        {
-          "flag": "--fp8-attention-steps",
-          "takes": true
-        },
-        {
-          "flag": "--no-snapback",
-          "takes": false
-        },
-        {
-          "flag": "--no-verify-caption",
-          "takes": false
-        },
-        {
-          "flag": "--magic-prompt-url-key",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-key",
-          "takes": true
-        },
-        {
-          "flag": "--no-strip-bboxes",
-          "takes": false
-        },
-        {
-          "flag": "--hive-text-key",
-          "takes": true
-        },
-        {
-          "flag": "--hive-visual-key",
-          "takes": true
-        },
-        {
-          "flag": "--asr",
-          "takes": true
-        },
-        {
-          "flag": "--asr-manifest",
-          "takes": true
-        },
-        {
-          "flag": "--asr-batch",
-          "takes": true
-        },
-        {
-          "flag": "--asr-priority",
-          "takes": false
-        },
-        {
-          "flag": "--vad",
-          "takes": true
-        },
-        {
-          "flag": "--tts",
-          "takes": true
-        },
-        {
-          "flag": "--tts-manifest",
-          "takes": true
-        },
-        {
-          "flag": "--tts-context",
-          "takes": true
-        },
-        {
-          "flag": "--tts-slots",
-          "takes": true
-        },
-        {
-          "flag": "--live-tts-ahead-ms",
-          "takes": true
-        },
-        {
-          "flag": "--voc-strides",
-          "takes": true
-        },
-        {
-          "flag": "--codec-path",
-          "takes": true
-        },
-        {
-          "flag": "--diarizer",
-          "takes": true
-        },
-        {
-          "flag": "--diarizer-manifest",
-          "takes": true
-        },
-        {
-          "flag": "--max-connections",
-          "takes": true
-        },
-        {
-          "flag": "--api-key",
-          "takes": true
-        },
-        {
-          "flag": "--api-key-file",
-          "takes": true
-        },
-        {
-          "flag": "--cors-origin",
-          "takes": true
-        },
-        {
-          "flag": "--reject-unknown-fields",
-          "takes": false
-        },
-        {
-          "flag": "--require-favored",
-          "takes": false
-        },
-        {
-          "flag": "--explain-lowering",
-          "takes": false
-        },
-        {
-          "flag": "--require-fast-path",
-          "takes": false
-        },
-        {
-          "flag": "--allow-weight-streaming",
-          "takes": false
-        },
-        {
-          "flag": "--stage-weights",
-          "takes": false
-        },
-        {
-          "flag": "--reads",
-          "takes": true
-        },
-        {
-          "flag": "--read-threads",
-          "takes": true
-        },
-        {
-          "flag": "--no-host-embed",
-          "takes": false
-        },
-        {
-          "flag": "--trust-chat-template",
-          "takes": false
-        },
-        {
-          "flag": "--attic",
-          "takes": false
-        },
-        {
-          "flag": "--kernel-cache",
-          "takes": true
-        },
-        {
-          "flag": "--priority",
-          "takes": true
-        },
-        {
-          "flag": "--swap-quantum",
-          "takes": true
-        },
-        {
-          "flag": "--also",
-          "takes": true
-        },
-        {
-          "flag": "--rank",
-          "takes": true
-        },
-        {
-          "flag": "--peers",
-          "takes": true
-        },
-        {
-          "flag": "--parts",
-          "takes": true
-        },
-        {
-          "flag": "--verbs",
-          "takes": true
-        },
-        {
-          "flag": "--ring",
-          "takes": true
-        },
-        {
-          "flag": "--sums",
-          "takes": true
-        },
-        {
-          "flag": "--sum-wire",
-          "takes": true
-        },
-        {
-          "flag": "--moe",
-          "takes": true
-        },
-        {
-          "flag": "--mentat",
-          "takes": true
-        },
-        {
-          "flag": "--group",
-          "takes": true
-        },
-        {
-          "flag": "--ranks",
-          "takes": true
-        },
-        {
-          "flag": "--head",
-          "takes": true
-        },
-        {
-          "flag": "--mentat-shape",
-          "takes": true
-        },
-        {
-          "flag": "--peer-port",
-          "takes": true
-        },
-        {
-          "flag": "--join-timeout",
           "takes": true
         }
       ],
@@ -2533,6 +1507,38 @@
           "takes": true
         },
         {
+          "flag": "--max-connections",
+          "takes": true
+        },
+        {
+          "flag": "--api-key-file",
+          "takes": true
+        },
+        {
+          "flag": "--cors-origin",
+          "takes": true
+        },
+        {
+          "flag": "--reject-unknown-fields",
+          "takes": false
+        },
+        {
+          "flag": "--served-model-name",
+          "takes": true
+        },
+        {
+          "flag": "--priority",
+          "takes": true
+        },
+        {
+          "flag": "--swap-quantum",
+          "takes": true
+        },
+        {
+          "flag": "--also",
+          "takes": true
+        },
+        {
           "flag": "--max-model-len",
           "takes": true
         },
@@ -2549,14 +1555,6 @@
           "takes": true
         },
         {
-          "flag": "--kv-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--head-dtype",
-          "takes": true
-        },
-        {
           "flag": "--dtype",
           "takes": true
         },
@@ -2565,15 +1563,55 @@
           "takes": true
         },
         {
-          "flag": "--draft-shape",
-          "takes": true
-        },
-        {
           "flag": "--overlay",
           "takes": true
         },
         {
           "flag": "--lora",
+          "takes": true
+        },
+        {
+          "flag": "--require-favored",
+          "takes": false
+        },
+        {
+          "flag": "--explain-lowering",
+          "takes": false
+        },
+        {
+          "flag": "--require-fast-path",
+          "takes": false
+        },
+        {
+          "flag": "--allow-weight-streaming",
+          "takes": false
+        },
+        {
+          "flag": "--stage-weights",
+          "takes": false
+        },
+        {
+          "flag": "--reads",
+          "takes": true
+        },
+        {
+          "flag": "--read-threads",
+          "takes": true
+        },
+        {
+          "flag": "--no-host-embed",
+          "takes": false
+        },
+        {
+          "flag": "--attic",
+          "takes": false
+        },
+        {
+          "flag": "--kernel-cache",
+          "takes": true
+        },
+        {
+          "flag": "--kv-dtype",
           "takes": true
         },
         {
@@ -2593,11 +1631,19 @@
           "takes": true
         },
         {
-          "flag": "--loop-guard",
+          "flag": "--head-dtype",
           "takes": true
         },
         {
-          "flag": "--served-model-name",
+          "flag": "--draft-head-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--draft-shape",
+          "takes": true
+        },
+        {
+          "flag": "--loop-guard",
           "takes": true
         },
         {
@@ -2611,6 +1657,10 @@
         {
           "flag": "--sampling-defaults",
           "takes": true
+        },
+        {
+          "flag": "--trust-chat-template",
+          "takes": false
         },
         {
           "flag": "--task",
@@ -2713,158 +1763,6 @@
           "takes": true
         },
         {
-          "flag": "--image-lora-dir",
-          "takes": true
-        },
-        {
-          "flag": "--image-lora-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--image-lora-cache-mib",
-          "takes": true
-        },
-        {
-          "flag": "--image-lora-disk",
-          "takes": true
-        },
-        {
-          "flag": "--image-lora-disk-mib",
-          "takes": true
-        },
-        {
-          "flag": "--image-lora-defaults",
-          "takes": true
-        },
-        {
-          "flag": "--image-ref-cache-mib",
-          "takes": true
-        },
-        {
-          "flag": "--image-text-cache-mib",
-          "takes": true
-        },
-        {
-          "flag": "--image-output-pixels",
-          "takes": true
-        },
-        {
-          "flag": "--image-wait",
-          "takes": true
-        },
-        {
-          "flag": "--image-upload-mib",
-          "takes": true
-        },
-        {
-          "flag": "--steps",
-          "takes": true
-        },
-        {
-          "flag": "--mu",
-          "takes": true
-        },
-        {
-          "flag": "--std",
-          "takes": true
-        },
-        {
-          "flag": "--alpha",
-          "takes": true
-        },
-        {
-          "flag": "--guidance",
-          "takes": true
-        },
-        {
-          "flag": "--transformer-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--text-encoder-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-head-dtype",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-url",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-model",
-          "takes": true
-        },
-        {
-          "flag": "--no-magic-prompt-grammar",
-          "takes": false
-        },
-        {
-          "flag": "--magic-prompt-prefix-cache",
-          "takes": false
-        },
-        {
-          "flag": "--fp8-attention",
-          "takes": false
-        },
-        {
-          "flag": "--device-euler",
-          "takes": false
-        },
-        {
-          "flag": "--magic-prompt-cross-batch",
-          "takes": false
-        },
-        {
-          "flag": "--magic-prompt-lookahead",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-slots",
-          "takes": true
-        },
-        {
-          "flag": "--fp8-attention-steps",
-          "takes": true
-        },
-        {
-          "flag": "--no-snapback",
-          "takes": false
-        },
-        {
-          "flag": "--no-verify-caption",
-          "takes": false
-        },
-        {
-          "flag": "--magic-prompt-url-key",
-          "takes": true
-        },
-        {
-          "flag": "--magic-prompt-key",
-          "takes": true
-        },
-        {
-          "flag": "--no-strip-bboxes",
-          "takes": false
-        },
-        {
-          "flag": "--hive-text-key",
-          "takes": true
-        },
-        {
-          "flag": "--hive-visual-key",
-          "takes": true
-        },
-        {
           "flag": "--asr",
           "takes": true
         },
@@ -2918,78 +1816,6 @@
         },
         {
           "flag": "--diarizer-manifest",
-          "takes": true
-        },
-        {
-          "flag": "--max-connections",
-          "takes": true
-        },
-        {
-          "flag": "--api-key-file",
-          "takes": true
-        },
-        {
-          "flag": "--cors-origin",
-          "takes": true
-        },
-        {
-          "flag": "--reject-unknown-fields",
-          "takes": false
-        },
-        {
-          "flag": "--require-favored",
-          "takes": false
-        },
-        {
-          "flag": "--explain-lowering",
-          "takes": false
-        },
-        {
-          "flag": "--require-fast-path",
-          "takes": false
-        },
-        {
-          "flag": "--allow-weight-streaming",
-          "takes": false
-        },
-        {
-          "flag": "--stage-weights",
-          "takes": false
-        },
-        {
-          "flag": "--reads",
-          "takes": true
-        },
-        {
-          "flag": "--read-threads",
-          "takes": true
-        },
-        {
-          "flag": "--no-host-embed",
-          "takes": false
-        },
-        {
-          "flag": "--trust-chat-template",
-          "takes": false
-        },
-        {
-          "flag": "--attic",
-          "takes": false
-        },
-        {
-          "flag": "--kernel-cache",
-          "takes": true
-        },
-        {
-          "flag": "--priority",
-          "takes": true
-        },
-        {
-          "flag": "--swap-quantum",
-          "takes": true
-        },
-        {
-          "flag": "--also",
           "takes": true
         },
         {
@@ -3270,10 +2096,6 @@
         "image": {
           "flags": [
             {
-              "flag": "--prompt-file",
-              "takes": true
-            },
-            {
               "flag": "--n",
               "takes": true
             },
@@ -3286,26 +2108,6 @@
               "takes": true
             },
             {
-              "flag": "--width",
-              "takes": true
-            },
-            {
-              "flag": "--height",
-              "takes": true
-            },
-            {
-              "flag": "--ref",
-              "takes": true
-            },
-            {
-              "flag": "--mask",
-              "takes": true
-            },
-            {
-              "flag": "--change-ref",
-              "takes": true
-            },
-            {
               "flag": "--manifest",
               "takes": true
             },
@@ -3314,191 +2116,7 @@
               "takes": true
             },
             {
-              "flag": "--image-lora-dir",
-              "takes": true
-            },
-            {
-              "flag": "--image-lora-dtype",
-              "takes": true
-            },
-            {
-              "flag": "--image-lora-cache-mib",
-              "takes": true
-            },
-            {
-              "flag": "--image-lora-disk",
-              "takes": true
-            },
-            {
-              "flag": "--image-lora-disk-mib",
-              "takes": true
-            },
-            {
-              "flag": "--image-lora-defaults",
-              "takes": true
-            },
-            {
-              "flag": "--image-ref-cache-mib",
-              "takes": true
-            },
-            {
-              "flag": "--image-text-cache-mib",
-              "takes": true
-            },
-            {
-              "flag": "--image-output-pixels",
-              "takes": true
-            },
-            {
-              "flag": "--image-wait",
-              "takes": true
-            },
-            {
-              "flag": "--image-upload-mib",
-              "takes": true
-            },
-            {
-              "flag": "--steps",
-              "takes": true
-            },
-            {
-              "flag": "--mu",
-              "takes": true
-            },
-            {
-              "flag": "--std",
-              "takes": true
-            },
-            {
-              "flag": "--alpha",
-              "takes": true
-            },
-            {
-              "flag": "--guidance",
-              "takes": true
-            },
-            {
-              "flag": "--transformer-dtype",
-              "takes": true
-            },
-            {
-              "flag": "--text-encoder-dtype",
-              "takes": true
-            },
-            {
-              "flag": "--magic-prompt",
-              "takes": true
-            },
-            {
-              "flag": "--magic-prompt-dtype",
-              "takes": true
-            },
-            {
-              "flag": "--magic-prompt-head-dtype",
-              "takes": true
-            },
-            {
-              "flag": "--magic-prompt-url",
-              "takes": true
-            },
-            {
-              "flag": "--magic-prompt-model",
-              "takes": true
-            },
-            {
-              "flag": "--no-magic-prompt-grammar",
-              "takes": false
-            },
-            {
-              "flag": "--magic-prompt-prefix-cache",
-              "takes": false
-            },
-            {
-              "flag": "--fp8-attention",
-              "takes": false
-            },
-            {
-              "flag": "--device-euler",
-              "takes": false
-            },
-            {
-              "flag": "--magic-prompt-cross-batch",
-              "takes": false
-            },
-            {
-              "flag": "--magic-prompt-lookahead",
-              "takes": true
-            },
-            {
-              "flag": "--magic-prompt-slots",
-              "takes": true
-            },
-            {
-              "flag": "--fp8-attention-steps",
-              "takes": true
-            },
-            {
-              "flag": "--no-snapback",
-              "takes": false
-            },
-            {
-              "flag": "--no-verify-caption",
-              "takes": false
-            },
-            {
-              "flag": "--magic-prompt-url-key",
-              "takes": true
-            },
-            {
-              "flag": "--magic-prompt-key",
-              "takes": true
-            },
-            {
-              "flag": "--no-strip-bboxes",
-              "takes": false
-            },
-            {
-              "flag": "--hive-text-key",
-              "takes": true
-            },
-            {
-              "flag": "--hive-visual-key",
-              "takes": true
-            },
-            {
               "flag": "--clip",
-              "takes": true
-            },
-            {
-              "flag": "--expand-only",
-              "takes": false
-            },
-            {
-              "flag": "--exact-grid",
-              "takes": false
-            },
-            {
-              "flag": "--mask-mode",
-              "takes": true
-            },
-            {
-              "flag": "--loras",
-              "takes": true
-            },
-            {
-              "flag": "--lora-mode",
-              "takes": true
-            },
-            {
-              "flag": "--times",
-              "takes": true
-            },
-            {
-              "flag": "--negative-prompt",
-              "takes": true
-            },
-            {
-              "flag": "--compression",
               "takes": true
             },
             {
@@ -3513,6 +2131,440 @@
           "flags": [],
           "words": true,
           "commands": {}
+        },
+        "transcribe": {
+          "flags": [
+            {
+              "flag": "--diarize",
+              "takes": false
+            },
+            {
+              "flag": "--no-diarize",
+              "takes": false
+            },
+            {
+              "flag": "--language",
+              "takes": true
+            },
+            {
+              "flag": "--prompt",
+              "takes": true
+            },
+            {
+              "flag": "--format",
+              "takes": true
+            },
+            {
+              "flag": "--num-speakers",
+              "takes": true
+            },
+            {
+              "flag": "--min-speakers",
+              "takes": true
+            },
+            {
+              "flag": "--max-speakers",
+              "takes": true
+            },
+            {
+              "flag": "--out",
+              "takes": true
+            },
+            {
+              "flag": "--host",
+              "takes": true
+            },
+            {
+              "flag": "--port",
+              "takes": true
+            },
+            {
+              "flag": "--port-file",
+              "takes": true
+            },
+            {
+              "flag": "--max-connections",
+              "takes": true
+            },
+            {
+              "flag": "--api-key",
+              "takes": true
+            },
+            {
+              "flag": "--api-key-file",
+              "takes": true
+            },
+            {
+              "flag": "--cors-origin",
+              "takes": true
+            },
+            {
+              "flag": "--reject-unknown-fields",
+              "takes": false
+            },
+            {
+              "flag": "--served-model-name",
+              "takes": true
+            },
+            {
+              "flag": "--priority",
+              "takes": true
+            },
+            {
+              "flag": "--swap-quantum",
+              "takes": true
+            },
+            {
+              "flag": "--also",
+              "takes": true
+            },
+            {
+              "flag": "--max-model-len",
+              "takes": true
+            },
+            {
+              "flag": "--slots",
+              "takes": true
+            },
+            {
+              "flag": "--max-batch-rows",
+              "takes": true
+            },
+            {
+              "flag": "--layers",
+              "takes": true
+            },
+            {
+              "flag": "--dtype",
+              "takes": true
+            },
+            {
+              "flag": "--shape",
+              "takes": true
+            },
+            {
+              "flag": "--overlay",
+              "takes": true
+            },
+            {
+              "flag": "--lora",
+              "takes": true
+            },
+            {
+              "flag": "--require-favored",
+              "takes": false
+            },
+            {
+              "flag": "--explain-lowering",
+              "takes": false
+            },
+            {
+              "flag": "--require-fast-path",
+              "takes": false
+            },
+            {
+              "flag": "--allow-weight-streaming",
+              "takes": false
+            },
+            {
+              "flag": "--stage-weights",
+              "takes": false
+            },
+            {
+              "flag": "--reads",
+              "takes": true
+            },
+            {
+              "flag": "--read-threads",
+              "takes": true
+            },
+            {
+              "flag": "--no-host-embed",
+              "takes": false
+            },
+            {
+              "flag": "--attic",
+              "takes": false
+            },
+            {
+              "flag": "--kernel-cache",
+              "takes": true
+            },
+            {
+              "flag": "--kv-dtype",
+              "takes": true
+            },
+            {
+              "flag": "--kv-cache-tokens",
+              "takes": true
+            },
+            {
+              "flag": "--kv-store",
+              "takes": true
+            },
+            {
+              "flag": "--kv-keep",
+              "takes": true
+            },
+            {
+              "flag": "--kv-system-after",
+              "takes": true
+            },
+            {
+              "flag": "--head-dtype",
+              "takes": true
+            },
+            {
+              "flag": "--draft-head-dtype",
+              "takes": true
+            },
+            {
+              "flag": "--draft-shape",
+              "takes": true
+            },
+            {
+              "flag": "--loop-guard",
+              "takes": true
+            },
+            {
+              "flag": "--default-reasoning-effort",
+              "takes": true
+            },
+            {
+              "flag": "--default-thinking-budget",
+              "takes": true
+            },
+            {
+              "flag": "--sampling-defaults",
+              "takes": true
+            },
+            {
+              "flag": "--trust-chat-template",
+              "takes": false
+            },
+            {
+              "flag": "--task",
+              "takes": true
+            },
+            {
+              "flag": "--guided",
+              "takes": false
+            },
+            {
+              "flag": "--bounded-kv",
+              "takes": true
+            },
+            {
+              "flag": "--bounded-kv-prefix",
+              "takes": true
+            },
+            {
+              "flag": "--bounded-kv-bias-scale",
+              "takes": true
+            },
+            {
+              "flag": "--bounded-kv-pool",
+              "takes": true
+            },
+            {
+              "flag": "--reuse-prefix",
+              "takes": false
+            },
+            {
+              "flag": "--prefix-marks",
+              "takes": true
+            },
+            {
+              "flag": "--tune",
+              "takes": false
+            },
+            {
+              "flag": "--manifest",
+              "takes": true
+            },
+            {
+              "flag": "--weight-dtype",
+              "takes": true
+            },
+            {
+              "flag": "--vision-path",
+              "takes": true
+            },
+            {
+              "flag": "--recall-store",
+              "takes": true
+            },
+            {
+              "flag": "--recall-tier",
+              "takes": true
+            },
+            {
+              "flag": "--recall-lru-mb",
+              "takes": true
+            },
+            {
+              "flag": "--recall-embed",
+              "takes": true
+            },
+            {
+              "flag": "--recall-top-k",
+              "takes": true
+            },
+            {
+              "flag": "--recall-max-chars",
+              "takes": true
+            },
+            {
+              "flag": "--draft",
+              "takes": true
+            },
+            {
+              "flag": "--spec-adaptive",
+              "takes": false
+            },
+            {
+              "flag": "--spec-len",
+              "takes": true
+            },
+            {
+              "flag": "--mtp",
+              "takes": true
+            },
+            {
+              "flag": "--image-size",
+              "takes": true
+            },
+            {
+              "flag": "--clip",
+              "takes": true
+            },
+            {
+              "flag": "--classes",
+              "takes": true
+            },
+            {
+              "flag": "--script",
+              "takes": true
+            },
+            {
+              "flag": "--asr",
+              "takes": true
+            },
+            {
+              "flag": "--asr-manifest",
+              "takes": true
+            },
+            {
+              "flag": "--asr-batch",
+              "takes": true
+            },
+            {
+              "flag": "--asr-priority",
+              "takes": false
+            },
+            {
+              "flag": "--vad",
+              "takes": true
+            },
+            {
+              "flag": "--tts",
+              "takes": true
+            },
+            {
+              "flag": "--tts-manifest",
+              "takes": true
+            },
+            {
+              "flag": "--tts-context",
+              "takes": true
+            },
+            {
+              "flag": "--tts-slots",
+              "takes": true
+            },
+            {
+              "flag": "--live-tts-ahead-ms",
+              "takes": true
+            },
+            {
+              "flag": "--voc-strides",
+              "takes": true
+            },
+            {
+              "flag": "--codec-path",
+              "takes": true
+            },
+            {
+              "flag": "--diarizer",
+              "takes": true
+            },
+            {
+              "flag": "--diarizer-manifest",
+              "takes": true
+            },
+            {
+              "flag": "--rank",
+              "takes": true
+            },
+            {
+              "flag": "--peers",
+              "takes": true
+            },
+            {
+              "flag": "--parts",
+              "takes": true
+            },
+            {
+              "flag": "--verbs",
+              "takes": true
+            },
+            {
+              "flag": "--ring",
+              "takes": true
+            },
+            {
+              "flag": "--sums",
+              "takes": true
+            },
+            {
+              "flag": "--sum-wire",
+              "takes": true
+            },
+            {
+              "flag": "--moe",
+              "takes": true
+            },
+            {
+              "flag": "--mentat",
+              "takes": true
+            },
+            {
+              "flag": "--group",
+              "takes": true
+            },
+            {
+              "flag": "--ranks",
+              "takes": true
+            },
+            {
+              "flag": "--head",
+              "takes": true
+            },
+            {
+              "flag": "--mentat-shape",
+              "takes": true
+            },
+            {
+              "flag": "--peer-port",
+              "takes": true
+            },
+            {
+              "flag": "--join-timeout",
+              "takes": true
+            }
+          ],
+          "words": true,
+          "commands": {}
         }
       }
     }
@@ -3524,10 +2576,6 @@
     "HF_HOME",
     "HF_HUB_CACHE",
     "HF_TOKEN",
-    "HIVE_TEXT_MODERATION_KEY",
-    "HIVE_VISUAL_MODERATION_KEY",
-    "MAGIC_PROMPT_API_KEY",
-    "MAGIC_PROMPT_URL_KEY",
     "MODEL_LOADER",
     "MODEL_LOADER_LOCAL_OWNER",
     "MODEL_LOADER_LOCAL_TOKEN",
@@ -3656,25 +2704,7 @@
     },
     {
       "method": "POST",
-      "path": "/v1/images/edits",
-      "workload": "image",
-      "generation": false
-    },
-    {
-      "method": "POST",
       "path": "/v1/images/generations",
-      "workload": "image",
-      "generation": false
-    },
-    {
-      "method": "GET",
-      "path": "/v1/images/loras",
-      "workload": "image",
-      "generation": false
-    },
-    {
-      "method": "POST",
-      "path": "/v1/images/loras",
       "workload": "image",
       "generation": false
     },
@@ -3731,7 +2761,6 @@
   "recipe": {
     "remote_allow": [
       "allow_weight_streaming",
-      "alpha",
       "attic",
       "bounded_kv",
       "bounded_kv_bias_scale",
@@ -3739,50 +2768,27 @@
       "classes",
       "default_reasoning_effort",
       "default_thinking_budget",
-      "device_euler",
       "diarizer_manifest",
+      "draft_head_dtype",
       "draft_shape",
       "dtype",
       "explain_lowering",
-      "fp8_attention",
-      "fp8_attention_steps",
-      "guidance",
       "guided",
       "head_dtype",
-      "image_lora_cache_mib",
-      "image_lora_defaults",
-      "image_lora_disk_mib",
-      "image_lora_dtype",
-      "image_output_pixels",
-      "image_ref_cache_mib",
       "image_size",
-      "image_text_cache_mib",
-      "image_upload_mib",
-      "image_wait",
       "kv_cache_tokens",
       "kv_dtype",
       "kv_keep",
       "kv_system_after",
       "layers",
       "loop_guard",
-      "magic_prompt_cross_batch",
-      "magic_prompt_dtype",
-      "magic_prompt_head_dtype",
-      "magic_prompt_lookahead",
-      "magic_prompt_prefix_cache",
-      "magic_prompt_slots",
       "manifest",
       "max_batch_rows",
       "max_connections",
       "max_model_len",
       "moe",
       "mtp",
-      "mu",
       "no_host_embed",
-      "no_magic_prompt_grammar",
-      "no_snapback",
-      "no_strip_bboxes",
-      "no_verify_caption",
       "parts",
       "prefix_marks",
       "priority",
@@ -3799,14 +2805,10 @@
       "spec_adaptive",
       "spec_len",
       "stage_weights",
-      "std",
-      "steps",
       "sum_wire",
       "sums",
       "swap_quantum",
       "task",
-      "text_encoder_dtype",
-      "transformer_dtype",
       "voc_strides",
       "weight_dtype"
     ],

@@ -6,11 +6,12 @@ use super::call::parse_json_bounded;
 use super::closer::{CloserCursor, Closers, find_literals_for, tail_hold};
 use super::json::{ObjScan, parse_json};
 use super::pattern::{TagDelims, split_opt_prefix};
+use super::schema::{ArgType, parse_bool_literal};
 use fancy_regex::Regex;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::error::Error;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -218,43 +219,11 @@ impl Opener {
     }
 }
 
-pub(super) type StringArgs = BTreeMap<String, BTreeSet<String>>;
-
-fn is_str_prop(prop: &Value) -> bool {
-    match prop.get("type") {
-        Some(Value::String(t)) => t == "string",
-        Some(Value::Array(ts)) => !ts.is_empty() && ts.iter().all(|v| v.as_str() == Some("string")),
-        _ => false,
-    }
-}
-
-pub(super) fn string_args(tools: &[Value]) -> StringArgs {
-    let mut out = StringArgs::new();
-    for tool in tools {
-        let func = tool.get("function").unwrap_or(tool);
-        let Some(name) = func.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(props) = func
-            .get("parameters")
-            .and_then(|p| p.get("properties"))
-            .and_then(Value::as_object)
-        else {
-            continue;
-        };
-        for (key, prop) in props {
-            if is_str_prop(prop) {
-                out.entry(name.to_string()).or_default().insert(key.clone());
-            }
-        }
-    }
-    out
-}
-
 /// Declared value type on a typed-tag argument.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TagType {
     Any,
+    Json,
     String,
     Number,
     Boolean,
@@ -266,7 +235,8 @@ pub(super) enum TagType {
 impl TagType {
     pub(super) fn parse(s: Option<&str>) -> Self {
         match s {
-            Some("string") => Self::String,
+            Some("string" | "true") => Self::String,
+            Some("false") => Self::Json,
             Some("number") => Self::Number,
             Some("boolean") => Self::Boolean,
             Some("null") => Self::Null,
@@ -276,13 +246,26 @@ impl TagType {
         }
     }
 
-    fn decode(self, raw: &str, force_str: bool, strict: bool) -> Option<Value> {
-        if force_str || self == Self::String {
+    pub(super) fn is_structured(self) -> bool {
+        matches!(self, Self::Json | Self::Object | Self::Array)
+    }
+
+    pub(super) fn bool_ci(self, hint: Option<ArgType>) -> bool {
+        self == Self::Boolean || (self == Self::Any && hint == Some(ArgType::Boolean))
+    }
+
+    fn decode(self, raw: &str, hint: Option<ArgType>, strict: bool) -> Option<Value> {
+        if hint == Some(ArgType::String) || self == Self::String {
             return Some(Value::String(raw.to_string()));
+        }
+        if self.bool_ci(hint)
+            && let Some(b) = parse_bool_literal(raw)
+        {
+            return Some(Value::Bool(b));
         }
         let deep = strict
             && match self {
-                Self::Any => true,
+                Self::Any | Self::Json => true,
                 Self::Object => raw.trim_start().starts_with('{'),
                 Self::Array => raw.trim_start().starts_with('['),
                 _ => false,
@@ -294,9 +277,14 @@ impl TagType {
         }
     }
 
-    pub(super) fn encode(self, raw: &str, force_str: bool) -> String {
-        if force_str || self == Self::String {
+    pub(super) fn encode(self, raw: &str, hint: Option<ArgType>) -> String {
+        if hint == Some(ArgType::String) || self == Self::String {
             return super::json::json_str(raw);
+        }
+        if self.bool_ci(hint)
+            && let Some(b) = parse_bool_literal(raw)
+        {
+            return if b { "true" } else { "false" }.to_string();
         }
         let trimmed = raw.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r'));
         match serde_json::from_str::<Value>(trimmed) {
@@ -310,7 +298,7 @@ impl TagType {
 
     fn matches(self, v: &Value) -> bool {
         match self {
-            Self::Any => true,
+            Self::Any | Self::Json => true,
             Self::String => false,
             Self::Number => v.is_number(),
             Self::Boolean => v.is_boolean(),
@@ -370,7 +358,7 @@ impl Body {
         &self,
         full: &str,
         body_len: usize,
-        keep: Option<&BTreeSet<String>>,
+        hints: Option<&BTreeMap<String, ArgType>>,
         block_close: &Closers,
         bounded: bool,
         strict: bool,
@@ -440,9 +428,9 @@ impl Body {
                     } else {
                         Cow::Borrowed(key)
                     };
-                    let force_str = keep.is_some_and(|keys| keys.contains(key.as_ref()));
+                    let hint = hints.and_then(|map| map.get(key.as_ref()).copied());
                     let tag_type = TagType::parse(kind);
-                    if matches!(tag_type, TagType::Object | TagType::Array)
+                    if tag_type.is_structured()
                         && let Some(delims) = delims
                         && let Some((at, len)) = ObjScan::default().find_closers(
                             &delims.val_close,
@@ -456,7 +444,7 @@ impl Body {
                         }
                         end = val_start + at + len;
                     }
-                    let val = tag_type.decode(raw, force_str, strict)?;
+                    let val = tag_type.decode(raw, hint, strict)?;
                     map.insert(key.into_owned(), val);
                     pos = end.max(pos + body[pos..].chars().next().map_or(1, char::len_utf8));
                 }
@@ -504,26 +492,19 @@ impl ResponseParser {
     pub(super) fn compile(
         template: ResponseTemplate,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        let mut thinking = None;
-        let mut content = None;
-        let mut tool_calls = None;
+        let (mut thinking, mut content, mut tool_calls) = (None, None, None);
         let stops = match template.stop {
             Some(list) => {
-                let items: Vec<String> =
-                    list.list().into_iter().filter(|s| !s.is_empty()).collect();
+                let mut items = list.list();
+                items.retain(|s| !s.is_empty());
                 Closers::compile(items, None)?
             }
             None => Closers::empty(),
         };
         let mut content_close = Closers::empty();
         for (name, spec) in template.fields {
-            let raw_close: Vec<String> = spec
-                .close
-                .map(Strings::list)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect();
+            let mut raw_close = spec.close.map(Strings::list).unwrap_or_default();
+            raw_close.retain(|s| !s.is_empty());
             let close = Closers::compile(raw_close, spec.close_pattern)?;
             if name != "tool_calls" && spec.in_text.is_some() {
                 return Err(format!("{name}: in_text belongs to tool_calls").into());
@@ -572,7 +553,7 @@ impl ResponseParser {
             tool_calls,
             content_close,
             stops,
-            string_args: std::sync::Arc::default(),
+            arg_types: std::sync::Arc::default(),
             tool_prompt: template.tool_prompt,
             thinking_off: template.thinking_off,
             thinking_off_budget: template.thinking_off_budget,
@@ -966,7 +947,7 @@ pub(super) fn find_tags_close(
         match scan_typed_key(&buf[after_ko..], d, &mut key_pos) {
             KeyScan::Found(_, end, tag_type) => {
                 let val_start = after_ko + end;
-                if matches!(tag_type, TagType::Object | TagType::Array) {
+                if tag_type.is_structured() {
                     let c_hit = ObjScan::default().find_closer(closers, &buf[val_start..], eof);
                     let v_hit =
                         ObjScan::default().find_closers(&d.val_close, &buf[val_start..], eof);

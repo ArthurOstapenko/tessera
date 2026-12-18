@@ -36,18 +36,6 @@ TESSERA_FN u64 recv_off(u64 par, u32 src, u32 nr) {
     return (par * nr + src) * SLOT_BYTES;
 }
 
-TESSERA_FN uint4 pack_bf16x8(float4 a, float4 b) {
-    return make_uint4(prim::to_bf16x2(a.x, a.y), prim::to_bf16x2(a.z, a.w),
-                      prim::to_bf16x2(b.x, b.y), prim::to_bf16x2(b.z, b.w));
-}
-
-TESSERA_FN void unpack_bf16x8(uint4 pk, float4& a, float4& b) {
-    a = make_float4(prim::from_bits(pk.x << 16), prim::from_bits(pk.x & 0xFFFF0000u),
-                    prim::from_bits(pk.y << 16), prim::from_bits(pk.y & 0xFFFF0000u));
-    b = make_float4(prim::from_bits(pk.z << 16), prim::from_bits(pk.z & 0xFFFF0000u),
-                    prim::from_bits(pk.w << 16), prim::from_bits(pk.w & 0xFFFF0000u));
-}
-
 TESSERA_FN void load_f32x16(const float* src, u64 blk, bool aligned, float4& v0, float4& v1,
                             float4& v2, float4& v3) {
     if (aligned) {
@@ -862,23 +850,17 @@ TESSERA_FN void unpack_one_rank(const u8* rp, typename Local<LOCAL_BF16>::type* 
     u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
     u32 stride = gridDim.x * blockDim.x;
     if constexpr (W == Wire::Fp8) {
-        u32 n_chunks = n >> 10;
-        u32 n_blks = n_chunks << 6;
-        for (u32 j = tid; j < n_blks; j += stride) {
-            float4 v0, v1, v2, v3;
-            prim::unpack_fp8_blk(load_fp8_blk(rp, j, is_me), v0, v1, v2, v3);
-            store_local16<LOCAL_BF16>(dst_r, j, aligned, v0, v1, v2, v3);
-        }
-        u32 base = n_chunks << 10;
-        const float* tail = reinterpret_cast<const float*>(rp + u64(n_chunks) * FP8_CHUNK_BYTES);
-        for (u32 i = tid; i < n - base; i += stride) {
-            float v = is_me ? tail[i] : prim::load_fresh(tail + i);
-            if constexpr (LOCAL_BF16) {
-                dst_r[base + i] = prim::to_bf16(v);
-            } else {
-                dst_r[base + i] = v;
-            }
-        }
+        const float* tail = reinterpret_cast<const float*>(rp + u64(n >> 10) * FP8_CHUNK_BYTES);
+        unpack_fp8_rank<LOCAL_BF16>(
+            dst_r, n, aligned, tid, stride, [&](u32 j) { return load_fp8_blk(rp, j, is_me); },
+            [&](u32, u32 i) -> typename Local<LOCAL_BF16>::type {
+                float v = is_me ? tail[i] : prim::load_fresh(tail + i);
+                if constexpr (LOCAL_BF16) {
+                    return prim::to_bf16(v);
+                } else {
+                    return v;
+                }
+            });
     } else if constexpr (W == Wire::Bf16) {
         u32 v8 = aligned ? (n >> 3) : 0u;
         for (u32 j = tid; j < v8; j += stride) {

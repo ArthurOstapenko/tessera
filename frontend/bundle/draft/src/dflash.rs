@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use tessera_bundle_core::names::Rule;
 use tessera_bundle_core::repack::{self, Repack};
 use tessera_bundle_core::{Bundle, Overrides, Weights, load_tapped, offer, offer_for};
-use tessera_checkpoint::{File, Offer, RawSpan, Slice, Stored, exlr8};
+use tessera_checkpoint::{File, Offer, RawSpan, Slice, Stored};
 use tessera_engine::Bf16;
 use tessera_engine::block::{INT4_G32, Q8_0};
 use tessera_engine::dflash::{
@@ -37,16 +37,16 @@ pub(crate) fn draft_pins(
     layers: u64,
     rules: &[&[Rule]],
     quant: DraftQuant,
+    draft_head: Option<&str>,
 ) -> Result<Pins> {
     let mx = [Repack::mxfp8(), Repack::q4_0()];
     let i4 = [Repack::int4_g32(), Repack::mxfp8(), Repack::q4_0()];
-    repack::pins(graph, offer, layers, rules, |path, dims| {
+    crate::head_pins(graph, offer, layers, rules, draft_head, |path, dims| {
         if quant == DraftQuant::Bf16 || keep_bf16(path, quant) {
             return None;
         }
-        let is_head = matches!(path, [PathSeg::Field(f)] if f == "head");
         let list: &[Option<Repack>] =
-            if is_head || matches!(quant, DraftQuant::Int4 | DraftQuant::Int4All) {
+            if repack::is_head(path) || matches!(quant, DraftQuant::Int4 | DraftQuant::Int4All) {
                 &i4
             } else {
                 &mx
@@ -890,7 +890,10 @@ pub fn load(
     let (draft_exlr8, draft_offer): (bool, Box<dyn Offer>) = match (df2p, melded) {
         (Some(pack), _) => (false, Box::new(pack)),
         (None, Some(file)) => (false, Box::new(MeldedOffer::new(file)?)),
-        (None, None) => (exlr8::is_release(draft_dir), offer(draft_dir, None)?),
+        (None, None) => (
+            tessera_exlr8::is_release(draft_dir),
+            offer(draft_dir, None)?,
+        ),
     };
     let draft_slices = draft_offer.slices();
     if let Some(s) = draft_slices.iter().find(|s| {
@@ -942,6 +945,7 @@ pub fn load(
         config.stack.layers,
         &[&rules],
         config.quant,
+        overrides.draft_head(),
     )
     .map(|p| {
         if config.markov.is_some() {

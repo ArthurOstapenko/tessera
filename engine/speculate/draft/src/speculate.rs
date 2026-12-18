@@ -256,7 +256,7 @@ impl DraftCore {
 
     pub(crate) fn peak_bytes(&self, wants: Wants, block: usize, pre: Option<usize>) -> u64 {
         let (r, g, d) = (self.runner.as_ref(), &self.graph, &self.device);
-        tessera_run::sizer::probe_draft_peak(r, g, wants, d, (self.slots, self.context, block, pre))
+        crate::peak::probe_draft_peak(r, g, wants, d, (self.slots, self.context, block, pre))
     }
 }
 
@@ -317,7 +317,7 @@ pub struct Drafter {
     tap_width: usize,
     pub(crate) mask_token: u32,
     pub(crate) causal: bool,
-    selector_k: Option<usize>,
+    pub(crate) selector_k: Option<usize>,
     pub(crate) has_conf: bool,
     pub(crate) has_markov: bool,
     pub(crate) has_logits: bool,

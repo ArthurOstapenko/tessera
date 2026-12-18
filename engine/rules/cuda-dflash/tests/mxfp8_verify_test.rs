@@ -22,6 +22,7 @@ fn dev_p(arch: &str, u: usize, bw: f64, mx8: bool, b: bool, c: Compute) -> Devic
     (p.backend, p.arch, p.name) = ("cuda".into(), arch.into(), arch.into());
     (p.units, p.bandwidth, p.integrated, p.memory) = (u, bw, arch == "sm_121a", 1 << 37);
     let r = p.row.as_mut().unwrap();
+    r.fp16_tile = Some([16, 8, 16]);
     (r.bf16_tile, r.mxfp8_tile) = (Some([16, 8, 16]), mx8.then_some([16, 8, 32]));
     let pins = Pins::default().pin("w", named("mxfp8").unwrap());
     let d = Device::default().on(p);
@@ -83,7 +84,11 @@ fn verify_wins() {
                     let pl = lo(n, k, m, b, 0, &d);
                     let (e, t) = meta(&pl);
                     let ok = pl.steps.len() == 1 && e == es[usize::from(m <= 8) * 2 + sk];
-                    assert!(ok && t.contains("MV_PLAIN 1") && t.contains("MV_K512 1") == (k5 == 1));
+                    assert!(
+                        ok && t.contains("MV_PLAIN 1")
+                            && t.contains("MV_K512 1") == (k5 == 1)
+                            && t.contains("MV_EARLY 1")
+                    );
                 }
             }
         }
@@ -112,6 +117,13 @@ fn verify_wins() {
     let (_, t2) = meta(&lo(128, 6144, 5, true, 0, &dk));
     assert!(e7 == es[3] && meta(&c(8, 0, &dk)).0 == es[2] && t7.contains("MV_SK_M8_BLK 2"));
     assert!(e1 == es[3] && t1.contains("MV_ONE_CHUNK 1") && !t2.contains("MV_ONE_CHUNK 1"));
+    for (s, want) in [
+        ("cuda_mxfp8_verify:evict=2", "MV_EVICT 2"),
+        ("cuda_mxfp8_verify:evict=3", "MV_EVICT 3"),
+    ] {
+        ps(&mut dk, s);
+        assert!(meta(&c(7, 0, &dk)).1.contains(want));
+    }
     let (d120, d121) = (
         dev_p("sm_120", 188, 1792e9, true, true, Compute::Bf16),
         dev_p("sm_121", 48, 273e9, true, true, Compute::Bf16),
@@ -124,6 +136,7 @@ fn verify_wins() {
         assert_eq!(meta(&lo(2048, 4096, m, true, 0, &d121)).0, es[base]);
         assert_eq!(meta(&lo(3584, 7168, m, true, 0, &d120)).0, es[base]);
     }
+    assert_eq!(meta(&lo(1280, 5120, 12, true, 0, &d121)).0, es[1]);
 }
 
 #[test]
@@ -153,16 +166,29 @@ fn verify_parity() {
         let ((w, _), (xr, xg), (rr, rg)) = (t(n, k, mx8), t(m, k, BF16_FORM), t(m, n, BF16_FORM));
         let (ws, ri, gi, ni) = ([w], [xr, rr], [xg, rg], 1 + usize::from(e == 2));
         let res = run(&graph(None, n, k, false, e), &ws, 0, &ri[..ni]).unwrap();
-        let pl = lo(n, k, m, true, e, &dev);
-        assert_eq!(pl.steps[0].rule, "cuda_mxfp8_verify");
-        let mut rt = open(pl, &set).unwrap();
-        rt.load(0, ws[0].view()).unwrap();
         let vs: Vec<_> = gi[..ni].iter().map(Tensor::view).collect();
         let want = res[0].view().to_f32().unwrap();
-        let got = rt.run(&vs).unwrap()[0].view().to_f32().unwrap();
-        let d2: f32 = want.iter().zip(&got).map(|(x, y)| (x - y) * (x - y)).sum();
-        let w2: f32 = want.iter().map(|x| x * x).sum();
-        assert!(cosine_f32(&want, &got) >= 0.994 && (d2 / w2.max(1e-12)).sqrt() <= 0.10);
+        let evs: &[Option<u32>] = if e == 0 {
+            &[None, Some(2), Some(3)]
+        } else {
+            &[None]
+        };
+        for &ev in evs {
+            let mut d = dev.clone();
+            if let Some(v) = ev {
+                d.knobs
+                    .parse(&format!("cuda_mxfp8_verify:evict={v}"))
+                    .unwrap();
+            }
+            let pl = lo(n, k, m, true, e, &d);
+            assert_eq!(pl.steps[0].rule, "cuda_mxfp8_verify");
+            let mut rt = open(pl, &set).unwrap();
+            rt.load(0, ws[0].view()).unwrap();
+            let got = rt.run(&vs).unwrap()[0].view().to_f32().unwrap();
+            let d2: f32 = want.iter().zip(&got).map(|(x, y)| (x - y) * (x - y)).sum();
+            let w2: f32 = want.iter().map(|x| x * x).sum();
+            assert!(cosine_f32(&want, &got) >= 0.994 && (d2 / w2.max(1e-12)).sqrt() <= 0.10);
+        }
     }
 }
 
@@ -231,62 +257,66 @@ fn swiglu_verify_parity() {
         tessera_kernel_registry::module::bare_bounds(SWIGLU_SRC, Backend::Cuda),
         0
     );
-    let mx8 = named("mxfp8").unwrap();
-    let mut rng = Noise(0x5357_4947);
+    let (mx8, mut rng) = (named("mxfp8").unwrap(), Noise(0x5357_4947));
     let cases = [
-        (16u64, 512u64, 2048u64, true, false),
-        (8, 512, 2048, false, true),
-        (5, 64, 576, true, true),
+        (16u64, 512u64, 2048u64, true, false, 0.0f32),
+        (8, 512, 2048, false, true, 0.0),
+        (5, 64, 576, true, true, 0.0),
+        (7, 576, 5120, true, false, 10.0),
+        (6, 576, 5120, true, true, 1.5),
     ];
-    for (m, n, k, bf16_io, swap) in cases {
+    for (m, n, k, bf16_io, swap, lim) in cases {
         let mk_g = |dt| {
             let md = Model::new(vec![Dim::bounded(Rows, 64)]);
             let wt = TensorType::new(vec![n.into(), k.into()], dt);
             let wg = Linear::of(md.weight(&[PathSeg::Field("gate".into())], wt.clone()));
             let wu = Linear::of(md.weight(&[PathSeg::Field("up".into())], wt));
-            let pt = Port {
-                role: Logits,
-                ty: TensorType::new(vec![Rows.into(), k.into()], dt),
-            };
-            let [x] = md.entry(Forward, [pt]);
-            let g_act = x.matmul(&wg).act(Act::Silu);
-            let up = x.matmul(&wu);
-            let y = if swap { up.mul(&g_act) } else { g_act.mul(&up) };
-            md.finish([(Logits, &y)])
+            let ty = TensorType::new(vec![Rows.into(), k.into()], dt);
+            let [x] = md.entry(Forward, [Port { role: Logits, ty }]);
+            let (mut g, mut up) = (x.matmul(&wg), x.matmul(&wu));
+            if lim > 0.0 {
+                g = g.min(lim);
+                up = if swap {
+                    up.max(-lim).min(lim)
+                } else {
+                    up.min(lim).max(-lim)
+                };
+            }
+            let ga = g.act(Act::Silu);
+            md.finish([(Logits, &if swap { up.mul(&ga) } else { ga.mul(&up) })])
         };
-        let dt = [DType::F32, DType::Bf16][usize::from(bf16_io)];
-        let (g, ref_g) = (mk_g(dt), mk_g(DType::F32));
-        let act = if bf16_io { BF16_FORM } else { F32_FORM };
-        let pins = Pins::all(act).pin("gate", mx8).pin("up", mx8);
-        let d120 = dev_p("sm_120", 188, 1792e9, true, bf16_io, Compute::Bf16).pinned(pins.clone());
-        let pl = lower(&g, 0, &[(Rows, m)], &d120).unwrap();
-        assert_eq!(
-            pl.steps.len(),
-            1,
-            "steps: {:?}",
-            pl.steps.iter().map(|s| s.rule).collect::<Vec<_>>()
+        let (dt, act) = (
+            [DType::F32, DType::Bf16][usize::from(bf16_io)],
+            [F32_FORM, BF16_FORM][usize::from(bf16_io)],
         );
-        assert_eq!(pl.steps[0].rule, "cuda_mxfp8_verify_swiglu");
-        let _ = pl.steps[0].kernel.source();
+        let (g, ref_g, pins) = (
+            mk_g(dt),
+            mk_g(DType::F32),
+            Pins::all(act).pin("gate", mx8).pin("up", mx8),
+        );
+        for (a, u, bw) in [("sm_120", 188, 1792e9), ("sm_121a", 48, 273e9)] {
+            let dev = dev_p(a, u, bw, true, bf16_io, Compute::Bf16).pinned(pins.clone());
+            let pl = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+            assert!(pl.steps.len() == 1 && pl.steps[0].rule == "cuda_mxfp8_verify_swiglu");
+            let _ = pl.steps[0].kernel.source();
+        }
+        let sc = if lim > 0.0 && lim < 3.0 { 0.8 } else { 0.25 };
         let ws = [
-            rand_mat(&mut rng, n as usize, k as usize, mx8, 0.25),
-            rand_mat(&mut rng, n as usize, k as usize, mx8, 0.25),
+            rand_mat(&mut rng, n as usize, k as usize, mx8, sc),
+            rand_mat(&mut rng, n as usize, k as usize, mx8, sc),
         ];
         let x_f32 = rand_mat(&mut rng, m as usize, k as usize, act, 0.5);
-        let tag = format!("swiglu m={m} n={n} k={k} bf16={bf16_io} swap={swap}");
-        check_cuda_2w_parity(
-            ParityCtx {
-                g: &g,
-                ref_g: &ref_g,
-                m,
-                pins,
-                rule: "cuda_mxfp8_verify_swiglu",
-                bf16_io,
-                tag,
-            },
-            &ws,
-            &x_f32,
-        );
+        let tag = format!("swiglu m={m} n={n} k={k} bf16={bf16_io} swap={swap} lim={lim}");
+        let ctx = ParityCtx {
+            g: &g,
+            ref_g: &ref_g,
+            m,
+            pins,
+            rule: "cuda_mxfp8_verify_swiglu",
+            bf16_io,
+            tag,
+        };
+        check_cuda_2w_parity(ctx, &ws, &x_f32);
     }
 }
 

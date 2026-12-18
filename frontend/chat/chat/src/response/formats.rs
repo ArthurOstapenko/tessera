@@ -315,7 +315,7 @@ impl ResponseParser {
                     let mut probe = probe_src.to_string();
                     state.step(
                         block,
-                        &self.string_args,
+                        &self.arg_types,
                         &mut probe,
                         &mut probe_out,
                         true,
@@ -403,7 +403,7 @@ impl ResponseParser {
         }
         let strict = || {
             let mut calls =
-                parse_tool_strict(block, captures, after_open, body.len(), &self.string_args)
+                parse_tool_strict(block, captures, after_open, body.len(), &self.arg_types)
                     .filter(|calls| !calls.is_empty())?;
             if let Some((id, kind, name)) = json_header {
                 if calls.len() != 1 || calls[0].function.name != name {
@@ -691,7 +691,7 @@ fn valid_tag_body(
             return None;
         }
         let tag_type = TagType::parse(kind);
-        if matches!(tag_type, TagType::Object | TagType::Array)
+        if tag_type.is_structured()
             && let Some(d) = delims
         {
             let (at, len) =

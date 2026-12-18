@@ -21,13 +21,72 @@ use tessera_routes::{Fault, Models, Slot};
 use tessera_tasks::api::{Info, SamplingSource};
 use tessera_tasks::loopguard::Spec as LoopGuard;
 
+pub(crate) const SERVER_FLAGS: &[&str] = &[
+    "[--host <addr>]",
+    "[--port <n>]",
+    "[--port-file <path>]",
+    "[--max-connections <n>]",
+    "[--api-key <key>]",
+    "[--api-key-file <path>]",
+    "[--cors-origin <origin>]",
+    "[--reject-unknown-fields]",
+    "[--served-model-name <name>]",
+    "[--priority <n>]",
+    "[--swap-quantum <x>]",
+    "[--also <model and its flags>]...",
+];
+
+pub(crate) const ENGINE_FLAGS: &[&str] = &[
+    "[--max-model-len <tokens>]",
+    "[--slots <n>]",
+    "[--max-batch-rows <n>]",
+    "[--layers <n>]",
+    "[--dtype <spot>=<dtype>]...",
+    "[--shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]...",
+    "[--overlay <spec>]...",
+    "[--lora <spec>]...",
+    "[--require-favored]",
+    "[--explain-lowering]",
+    "[--require-fast-path]",
+    "[--allow-weight-streaming]",
+    "[--stage-weights]",
+    "[--reads <cached|direct|mmap>]",
+    "[--read-threads <n>]",
+    "[--no-host-embed]",
+    "[--attic]",
+    "[--kernel-cache <dir|off>]",
+];
+
+pub(crate) const GENERATE_FLAGS: &[&str] = &[
+    "[--kv-dtype <f32|bf16|fp8|int4|nvfp4>]",
+    "[--kv-cache-tokens <tokens>]",
+    "[--kv-store <spec>]...",
+    "[--kv-keep <system|sessions|all>]",
+    "[--kv-system-after <n>]",
+    "[--head-dtype <form>]",
+    "[--draft-head-dtype <form>]",
+    "[--draft-shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]...",
+    "[--loop-guard <spec>]...",
+    "[--default-reasoning-effort <effort>]",
+    "[--default-thinking-budget <tokens>]",
+    "[--sampling-defaults <model|greedy>]",
+    "[--trust-chat-template]",
+];
+
 /// The flags for `Options::flag` and `Options::switch`.
 pub fn flags() -> String {
-    let head = "[--host <addr>] [--port <n>] [--port-file <path>] [--max-model-len <tokens>] [--slots <n>] \
-[--max-batch-rows <n>] [--layers <n>] [--kv-dtype <f32|bf16|fp8|int4|nvfp4>] [--head-dtype <form>] [--dtype <spot>=<dtype>]... [--shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]... [--draft-shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]... [--overlay <spec>]... [--lora <spec>]... [--kv-cache-tokens <tokens>] [--kv-store <spec>]... [--kv-keep <system|sessions|all>] [--kv-system-after <n>] [--loop-guard <spec>]... [--served-model-name <name>] [--default-reasoning-effort <effort>] [--default-thinking-budget <tokens>] [--sampling-defaults <model|greedy>]";
-    let tail = "[--max-connections <n>] [--api-key <key>] [--api-key-file <path>] [--cors-origin <origin>] [--reject-unknown-fields] [--require-favored] [--explain-lowering] [--require-fast-path] [--allow-weight-streaming] [--stage-weights] [--reads <cached|direct|mmap>] [--read-threads <n>] [--no-host-embed] [--trust-chat-template] [--attic] [--kernel-cache <dir|off>] \
-[--priority <n>] [--swap-quantum <x>] [--also <model and its flags>]...";
-    format!("{head} {} {tail}", task::usage())
+    format!(
+        "{} {} {} {}",
+        SERVER_FLAGS.join(" "),
+        ENGINE_FLAGS.join(" "),
+        GENERATE_FLAGS.join(" "),
+        task::usage(),
+    )
+}
+
+/// Grouped help text for `serve`, organized by endpoint.
+pub fn help() -> String {
+    task::help()
 }
 
 pub struct Options {
@@ -289,9 +348,9 @@ impl Options {
             "--kv-dtype" => {
                 self.kv_dtype = Some(form_name(&value, tessera_engine::form::kept_writable)?)
             }
-            "--head-dtype" => {
-                let ok = |f: Form| (f.packs() || f.name() == "ec_mxfp8") && f.name() != "int4";
-                self.head_dtype = Some(form_name(&value, ok)?)
+            "--head-dtype" => self.head_dtype = Some(form_name(&value, head_form)?),
+            "--draft-head-dtype" => {
+                self.config.set_draft_head(form_name(&value, head_form)?);
             }
             "--shape" => self.shapes.parse(&value).ok()?,
             "--draft-shape" => {
@@ -838,6 +897,11 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 type Form = &'static dyn tessera_engine::form::Load;
+
+/// Whether `form` is valid for `--head-dtype` and `--draft-head-dtype`.
+fn head_form(form: Form) -> bool {
+    (form.packs() || form.name() == "ec_mxfp8") && form.name() != "int4"
+}
 
 /// A form name `ok` takes, or `native`.
 fn form_name(value: &str, ok: impl Fn(Form) -> bool) -> Option<String> {

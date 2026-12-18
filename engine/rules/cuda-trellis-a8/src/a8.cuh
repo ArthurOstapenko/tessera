@@ -33,12 +33,19 @@ static __device__ __forceinline__ u32 pack4(int v0, int v1, int v2, int v3) {
 template <u32 K2>
 static __device__ __forceinline__ void tile(const u32* tw, const trellis::word_map& wm, u32& lo8, u32& hi8) {
     u32 a = tw[wm.i0], b = tw[wm.i1];
-    u32 hi = trellis::shf_l(b, a, wm.sh), lo = b << wm.sh;
+    u32 hi = trellis::shf_l(b, a, (K2 == 8u) ? 20u : wm.sh), lo = (K2 == 8u) ? 0u : (b << wm.sh);
+    auto st = [&](u32 n) {
+        if constexpr (K2 == 8u) {
+            return (n == 0u) ? (hi >> 12u) : (n == 8u) ? ((hi >> 4u) & 0xFFFFFu)
+                 : (n == 16u) ? ((b >> 8u) & 0xFFFFFu) : (b & 0xFFFFFu);
+        }
+        return trellis::word_at<12u>(hi, lo, n);
+    };
     int q[8];
-    pair(trellis::word_at<12u>(hi, lo, 0u), q[0], q[1]);
-    pair(trellis::word_at<12u>(hi, lo, K2), q[2], q[3]);
-    pair(trellis::word_at<12u>(hi, lo, 2u * K2), q[4], q[5]);
-    pair(trellis::word_at<12u>(hi, lo, 3u * K2), q[6], q[7]);
+    pair(st(0u), q[0], q[1]);
+    pair(st(K2), q[2], q[3]);
+    pair(st(2u * K2), q[4], q[5]);
+    pair(st(3u * K2), q[6], q[7]);
     lo8 = pack4(q[0], q[1], q[2], q[3]);
     hi8 = pack4(q[4], q[5], q[6], q[7]);
 }
@@ -150,8 +157,69 @@ static __device__ __forceinline__ float store_row(u32* tile, u32 row, u32 lane, 
     return amax / 127.0f;
 }
 
+static __device__ __forceinline__ float abs_max4(const float v[4]) {
+    return fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+}
+
 static __device__ __forceinline__ float row_max(const float v[4]) {
-    return warp_max(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))));
+    return warp_max(abs_max4(v));
+}
+
+static __device__ __forceinline__ void store_v4(uint4* dst, uint4 val) {
+#if defined(A8_PREP_STREAM) && A8_PREP_STREAM
+    trellis::store_cs_v4(dst, val);
+#else
+    *dst = val;
+#endif
+}
+
+// Quantizes one row with its own block scale.
+static __device__ __forceinline__ void quant_row(u32* tile, float* sxs, u32 j, u32 lane, const float v[4]) {
+    float s = store_row(tile, j, lane, v, row_max(v));
+    if (lane == 0u) sxs[j] = s;
+}
+
+// Writes G shared tiles, 64 threads each.
+template <u32 G>
+static __device__ __forceinline__ void store_tiles(const u32* tile, u32* dst_s, u64 blk, u32 sub, u32 tid) {
+    u32 b = tid >> 6u, idx = tid & 63u;
+    if (b < G) {
+        uint4* dst = reinterpret_cast<uint4*>(dst_s + (blk + b) * 2048u + (sub << 8u));
+        store_v4(dst + idx, reinterpret_cast<const uint4*>(tile + b * TILE)[idx]);
+    }
+}
+
+// Writes G block-scaled tiles and their scales.
+template <u32 G>
+static __device__ __forceinline__ void flush_block(const u32* tile, const float* sxs, u32* dst_s, float* sx_s,
+                                                   u64 blk, u32 c0, u32 mpad, u32 r0, u32 sub, u32 tid) {
+    store_tiles<G>(tile, dst_s, blk, sub, tid);
+    if (tid < 2u * G) {
+        u32 sb = tid >> 1u, half = tid & 1u;
+        reinterpret_cast<uint4*>(sx_s + u64(c0 + sb) * mpad + r0)[half] =
+            reinterpret_cast<const uint4*>(sxs + (sb << 3u))[half];
+    }
+}
+
+// Quantizes and writes NB token-scaled tiles through G shared slots.
+template <u32 NB, u32 G>
+static __device__ __forceinline__ void flush_token(
+    u32 tile[G][TILE], float sxs[8], u32* dst_s, float* sx_s, u32 tid, u32 j, u32 lane, u32 rt,
+    u32 sub, u32 r0, const float v[NB][4], float amax, bool sync_before) {
+    amax = warp_max(amax);
+    if (sync_before) prim::block_sync();
+    if (lane == 0u) sxs[j] = amax / 127.0f;
+#pragma unroll
+    for (u32 cb = 0u; cb < NB; cb += G) {
+        if (cb > 0u) prim::block_sync();
+#pragma unroll
+        for (u32 b = 0u; b < G; b++) store_row(tile[b], j, lane, v[cb + b], amax);
+        prim::block_sync();
+        store_tiles<G>(tile[0], dst_s, u64(rt) * NB + cb, sub, tid);
+        if (cb == 0u && tid < 2u) {
+            reinterpret_cast<uint4*>(sx_s + r0)[tid] = reinterpret_cast<const uint4*>(sxs)[tid];
+        }
+    }
 }
 
 template <u32 NT, u32 K2, bool TOKEN>
@@ -159,7 +227,7 @@ union alignas(16) smem {
     static constexpr u32 SLOT = NT * TILE + (TOKEN ? 0u : 8u * NT), W = 256u * K2;
     static constexpr u32 WS = (TOKEN && (2u * SLOT + 2u * W) * 4u <= 49152u) ? 2u : 1u;
     static constexpr u32 K_BYTES = (2u * SLOT + WS * W) * 4u;
-    static constexpr u32 EP_STEP = (NT >= 8u && K_BYTES >= 64u * 132u * 4u) ? 8u : ((NT < 4u) ? NT : 4u);
+    static constexpr u32 EP_STEP = (NT % 8u == 0u && K_BYTES >= 64u * 132u * 4u) ? 8u : ((NT < 4u) ? NT : 4u);
     static constexpr u32 EP_STRIDE = (K_BYTES >= 32u * 132u * 4u) ? 132u : 128u;
     struct { u32 btab[2][SLOT]; u32 wtiles[WS][W]; } k;
     float ep[EP_STEP * 8u][EP_STRIDE];

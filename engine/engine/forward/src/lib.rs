@@ -1,7 +1,17 @@
 //! Multi-slot runner for step graphs with kept state.
 
+pub mod bounded_compact;
+#[cfg(test)]
+mod bounded_compact_test;
+mod bounded_io;
+#[cfg(test)]
+mod bounded_io_test;
+pub mod bounded_kv;
+#[cfg(test)]
+mod bounded_kv_test;
+mod bounded_pool;
 mod input;
-mod loaded;
+mod live;
 mod lower;
 #[cfg(test)]
 mod lower_test;
@@ -11,14 +21,27 @@ mod model_test;
 mod offload;
 #[cfg(test)]
 mod offload_test;
+pub mod probe;
+pub mod recipe;
+pub mod retune;
+mod scorer;
+#[cfg(test)]
+mod scorer_test;
+mod split;
 #[cfg(test)]
 mod step_graph_test;
+pub mod variants;
 
+pub use bounded_compact::{BoundedState, BoundedStats, add_frame_dim};
+pub use bounded_io::{chunk_picks, global_kept_bytes};
+pub use bounded_kv::{BoundedKvConfig, BoundedKvMode, BoundedKvPlan, apply_bounded_kv};
 pub use input::{Input, Resident};
-pub use loaded::Loaded;
+pub use live::{Live, LiveMark};
 pub use lower::Lower;
 pub use model::{Handoff, Model};
 pub use offload::diffusers_offload;
+pub use scorer::DenseScorer;
+pub use split::{HALF_ROWS, split_batch};
 use tessera_engine_hooks::{
     Error, context_bucket, lanes, resolve_engine, row_bucket, stored_device,
 };
@@ -26,7 +49,7 @@ use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
 use tessera_graph::{DType, DimName, EntryKind, Graph};
 use tessera_interp::Tensor;
 use tessera_lower::{Cache, Device, Recipe, Settings, Slot, Wants, Weight};
-use tessera_run::{Error as RunError, Run, TapStageOp, TapStageOut, open};
+use tessera_run::{Error as RunError, Run, SampleRow, TapStageOp, TapStageOut, open};
 
 const VARY: [DimName; 2] = [Context, Segments];
 type PlanSizes = (Vec<(DimName, u64)>, &'static [DimName], usize);
@@ -161,6 +184,17 @@ fn fill_prepend(
         )?;
     }
     pad_d2d_tail(runner, slot, width, rows, filled)
+}
+
+macro_rules! delegate_runner {
+    ($(#[doc = $doc:literal] $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty;)*) => {
+        $(
+            #[doc = $doc]
+            pub fn $name(&mut self, $($arg: $ty),*) -> Result<$ret, Error> {
+                Ok(self.runner.$name($($arg),*)?)
+            }
+        )*
+    };
 }
 
 /// Runs arbitrary multi-slot step graphs while keeping KV/recurrent state.
@@ -673,28 +707,17 @@ impl StepRunner {
             .collect())
     }
 
-    /// Draws one token per row from F32 logits on device.
-    pub fn sample_rows(
-        &mut self,
-        slot: Slot,
-        vocab: usize,
-        rows: &[tessera_run::SampleRow],
-    ) -> Result<Option<Vec<u32>>, Error> {
-        Ok(self.runner.sample_rows(slot, vocab, rows)?)
-    }
-
-    /// Queues row sampling into device pointer `dst` without sync.
-    pub fn sample_rows_into(
-        &mut self,
-        slot: Slot,
-        vocab: usize,
-        rows: &[tessera_run::SampleRow],
-        dst: u64,
-        param_slot: (usize, usize),
-    ) -> Result<bool, Error> {
-        Ok(self
-            .runner
-            .sample_rows_into(slot, vocab, rows, dst, param_slot)?)
+    delegate_runner! {
+        /// Draws one token per row from F32 logits on device.
+        sample_rows(slot: Slot, vocab: usize, rows: &[SampleRow]) -> Option<Vec<u32>>;
+        /// Queues row sampling into device pointer `dst` without sync.
+        sample_rows_into(
+            slot: Slot,
+            vocab: usize,
+            rows: &[SampleRow],
+            dst: u64,
+            param_slot: (usize, usize),
+        ) -> bool;
     }
 
     /// Executes `entry` on `inputs`, returning every output in `wants`.

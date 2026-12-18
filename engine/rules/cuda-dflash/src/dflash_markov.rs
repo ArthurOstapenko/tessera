@@ -4,10 +4,10 @@ use crate::kit::{flag_bf16, flag_bytes, form_bf16, plan_target};
 use crate::markov_match::{
     match_anchor, match_argmax, match_argmax_pair, match_conf, match_pack, match_winner,
 };
-use tessera_graph::Order;
+use tessera_graph::{Act, DType, Op, Order, Select, Stage, View};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Step, T, Tree, load_key,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Step, T, Term, Tree, load_key,
 };
 
 pub const MARKOV_RULE: &str = "cuda_dspark_markov";
@@ -162,6 +162,9 @@ impl DSparkMarkov {
         if self.kind == Kind::StepPeaks {
             let pt = self.step_p_tile();
             let rank = self.dims[2];
+            if pt == 1 {
+                return (rank * 2).next_multiple_of(16);
+            }
             let p_pad = if pt <= 8 { 8 } else { 16 };
             let sm_x = (p_pad * ((rank >> 1) + 1) * 4).next_multiple_of(16);
             let w_stride = if rank.is_multiple_of(64) {
@@ -441,6 +444,16 @@ fn check_markov(
     at: T,
     port: &'static base::Port,
 ) -> Option<Result<Vec<Draft>, String>> {
+    if !matches!(
+        tree.node(at).term,
+        Term::Op(
+            Op::View(View::Slice { axis: 1, .. } | View::Concat)
+                | Op::Select(Select::TopK { .. })
+                | Op::Cast(DType::U32)
+        ) | Term::Stage(Stage::Act(Act::Sigmoid))
+    ) {
+        return None;
+    }
     let rows_hint = tree.node(at).shape.first().copied().unwrap_or(1).max(1);
     let target = plan_target(tree, rows_hint);
     let mt = MarkovTune::at(&tree.knobs, target);

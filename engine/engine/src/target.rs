@@ -145,12 +145,7 @@ impl Engine {
         if let Some(vrows) = self.bounded_verify.take()
             && let Some(b) = &mut self.bounded
         {
-            let kept: Vec<Row> = vrows
-                .iter()
-                .zip(keep.iter())
-                .filter_map(|(&r, &k)| k.then_some(r))
-                .collect();
-            b.commit_chunk(&kept);
+            b.commit_masked(&vrows, keep);
         }
         let Some(v) = self.verified.take() else {
             return Ok(());
@@ -239,7 +234,7 @@ impl Engine {
     }
 
     /// Local launch picking the last row with taps.
-    fn step_taps_last(&mut self, rows: &[Row]) -> Result<(u32, TapsBuf), Error> {
+    pub(crate) fn step_taps_last(&mut self, rows: &[Row]) -> Result<(u32, TapsBuf), Error> {
         self.check_rows(rows)?;
         let last = [rows.len() as u32 - 1];
         let (ids, taps) = self.launch_local(rows, &last, Head::Full(None), true, false)?;
@@ -432,6 +427,10 @@ impl Hooks for Engine {
 
     fn exact_tail_slack(&self) -> usize {
         self.ring_slack
+    }
+
+    fn state_period(&self) -> usize {
+        usize::from(self.recurrent) * self.zigzag_ratio
     }
 
     fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
@@ -750,18 +749,29 @@ impl Hooks for Engine {
     fn fill_local(&mut self, rows: &[Row]) -> Result<(), Error> {
         self.require_synced()?;
         self.check_rows(rows)?;
-        let headless = self.fill_wants();
-        let with_head = self.wants_full();
+        let (headless, with_head) = (self.fill_wants(), self.wants_full());
         let last = [rows.len() as u32 - 1];
         if self.prefer_head(rows, &last, headless, with_head, true)? {
-            self.launch_local(rows, &last, Head::Full(None), self.taps.is_some(), false)?;
-            return Ok(());
+            return self
+                .launch_local(rows, &last, Head::Full(None), self.taps.is_some(), false)
+                .map(|_| ());
         }
         self.bounded_local_begin(rows, false)?;
         self.run_local(rows, &[], Head::Full(None), headless, false)?;
         self.bounded_local_end(rows, false);
         self.report();
         Ok(())
+    }
+
+    fn yoco_tail(&self) -> usize {
+        self.yoco_tail
+    }
+
+    fn fill_early_local(&mut self, rows: &[Row]) -> Result<(), Error> {
+        if self.yoco_tail == 0 || self.bounded.is_some() {
+            return self.fill_local(rows);
+        }
+        self.fill_early_local_impl(rows)
     }
 
     fn step_taps_only(&mut self, rows: &[Row]) -> Result<TapsBuf, Error> {
@@ -835,7 +845,16 @@ impl Hooks for Engine {
         rows: &[Row],
         picks: &[Pick],
     ) -> Result<(VerifyOut, TapsBuf), Error> {
-        self.verify_picks(rows, picks)
+        self.verify_picks(rows, picks, None)
+    }
+
+    fn verify_rows_on_taps(
+        &mut self,
+        rows: &[Row],
+        picks: &[Pick],
+        on_taps: Option<tessera_engine_hooks::TapCb<'_>>,
+    ) -> Result<(VerifyOut, TapsBuf), Error> {
+        self.verify_picks(rows, picks, on_taps)
     }
 
     fn vocab(&self) -> Option<usize> {
@@ -866,22 +885,7 @@ impl Hooks for Engine {
         rows: &[Row],
         sampler: &mut Sampler,
     ) -> Result<(u32, TapsBuf), Error> {
-        if sampler.greedy() {
-            return self.step_taps_last(rows);
-        }
-        let (param, vocab) = (sampler.device_row(), self.vocab.ok_or(Error::Scores)?);
-        let screen = param.temp.is_finite() && self.screened(1);
-        let head = (Head::Full(None), false);
-        let (out, taps) = self.tapped(rows, &[0], head, &[Role::Logits], (true, screen), None)?;
-        let anchor = match self.runner.sample_rows(out[0], vocab, &[param])? {
-            Some(ids) => ids[0],
-            None => {
-                let mut logits = self.read_floats(out[0], vocab)?;
-                sampler.weights(&mut logits, None, &[]).draw(param.unit)
-            }
-        };
-        self.report();
-        Ok((anchor, taps.expect("taps")))
+        self.prefill_pick_with(rows, sampler)
     }
 
     fn logits_local(
@@ -896,6 +900,10 @@ impl Hooks for Engine {
 
     fn bounded_chunk_cap(&self, slot: u32) -> Option<usize> {
         Engine::bounded_chunk_cap(self, slot)
+    }
+
+    fn bounded_c_max(&self) -> Option<usize> {
+        Engine::bounded_c_max(self)
     }
 
     fn reset_bounded(&mut self, slot: u32) {

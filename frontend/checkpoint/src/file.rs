@@ -1,6 +1,5 @@
 //! One safetensors file: a JSON header, then tensor bytes.
 
-use crate::disk::{Disk, Span};
 use crate::offer::{self, Offer, Slice, Stored};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -10,6 +9,8 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
 use tessera_engine::{Filed, Reads};
+use tessera_http::client::{Range, RangeError, get_range};
+use tessera_pagecache::{Disk, Span};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -78,114 +79,18 @@ fn half(dtype: &str) -> bool {
     matches!(dtype, "BF16" | "F16")
 }
 
-fn ascii_u64(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    s.parse().ok()
-}
-
-/// Parses an HTTP 206 `Content-Range` header.
-fn content_range(raw: &str) -> Option<(u64, u64, Option<u64>)> {
-    let (unit, rest) = raw.trim().split_once(' ')?;
-    if !unit.eq_ignore_ascii_case("bytes") {
-        return None;
-    }
-    let (span, total_str) = rest.trim().split_once('/')?;
-    let (lo, hi) = span.split_once('-')?;
-    let (start, end) = (ascii_u64(lo)?, ascii_u64(hi)?);
-    if start > end {
-        return None;
-    }
-    let total = if total_str == "*" {
-        None
-    } else {
-        let size = ascii_u64(total_str)?;
-        if end >= size {
-            return None;
-        }
-        Some(size)
-    };
-    Some((start, end, total))
-}
-
-struct RemoteChunk {
-    bytes: Vec<u8>,
-    total: Option<u64>,
-}
-
-/// Bytes in `start..start + len`, or `None` on 404.
-fn fetch_opt(url: &str, start: u64, len: u64, exact: bool) -> Result<Option<RemoteChunk>, Error> {
-    if len == 0 {
-        return Ok(Some(RemoteChunk {
-            bytes: Vec::new(),
-            total: None,
-        }));
-    }
-    let net = |e: &dyn fmt::Display| Error::Net(format!("{url}: {e}"));
-    let last = start
-        .checked_add(len)
-        .and_then(|end| end.checked_sub(1))
-        .ok_or_else(|| net(&"byte range overflow"))?;
-    let range = format!("bytes={start}-{last}");
-    let resp = match tessera_http::client::AGENT
-        .get(url)
-        .set("Range", &range)
-        .call()
-    {
-        Ok(resp) => resp,
-        Err(ureq::Error::Status(404, _)) => return Ok(None),
-        Err(e) => return Err(net(&e)),
-    };
-    if resp.status() != 206 {
-        return Err(net(&format_args!("status {} for {range}", resp.status())));
-    }
-    let raw_cr = resp
-        .header("Content-Range")
-        .ok_or_else(|| net(&format_args!("missing Content-Range for {range}")))?;
-    let (r_start, r_end, total) = content_range(raw_cr)
-        .ok_or_else(|| net(&format_args!("invalid Content-Range {raw_cr}")))?;
-    let want_end = match (exact, total) {
-        (false, Some(size)) if size > start => last.min(size - 1),
-        _ => last,
-    };
-    if r_start != start || r_end != want_end {
-        return Err(net(&format_args!(
-            "wrong Content-Range {raw_cr} for {range}"
-        )));
-    }
-    let expected = want_end - start + 1;
-    let cap = expected
-        .checked_add(1)
-        .ok_or_else(|| net(&"byte range overflow"))?;
-    if let Some(cl) = resp.header("Content-Length") {
-        let declared = ascii_u64(cl.trim())
-            .ok_or_else(|| net(&format_args!("invalid Content-Length {cl}")))?;
-        if declared != expected {
-            return Err(net(&format_args!(
-                "Content-Length {declared} != {expected} for {range}"
-            )));
-        }
-    }
-    let mut bytes = Vec::with_capacity(expected.min(HEADER_PAD) as usize);
-    resp.into_reader().take(cap).read_to_end(&mut bytes)?;
-    if (bytes.len() as u64) < expected {
-        return Err(net(&format_args!(
-            "short byte range: {} of {expected} bytes",
-            bytes.len()
-        )));
-    }
-    if bytes.len() as u64 > expected {
-        return Err(net(&format_args!(
-            "oversized byte range: more than {expected} bytes"
-        )));
-    }
-    Ok(Some(RemoteChunk { bytes, total }))
-}
-
 /// Bytes in `start..start + len` of `url`.
-fn fetch(url: &str, start: u64, len: u64, exact: bool) -> Result<RemoteChunk, Error> {
-    fetch_opt(url, start, len, exact)?.ok_or_else(|| Error::Net(format!("{url}: status 404")))
+fn fetch(url: &str, start: u64, len: u64, exact: bool) -> Result<Range, Error> {
+    get_range(url, start, len, exact)?.ok_or_else(|| Error::Net(format!("{url}: status 404")))
+}
+
+impl From<RangeError> for Error {
+    fn from(e: RangeError) -> Self {
+        match e {
+            RangeError::Io(e) => Error::Io(e),
+            RangeError::Net(m) => Error::Net(m),
+        }
+    }
 }
 
 impl File {
@@ -210,7 +115,7 @@ impl File {
     }
 
     /// Parses an in-memory safetensors buffer.
-    pub(crate) fn from_memory(bytes: Vec<u8>) -> Result<Self, Error> {
+    pub fn from_memory(bytes: Vec<u8>) -> Result<Self, Error> {
         let size = bytes.len() as u64;
         if size < 8 {
             return Err(format(format_args!("a {size}-byte header")));
@@ -230,22 +135,16 @@ impl File {
         self.reads
     }
 
-    /// A file served over http, one tensor per request.
-    pub fn remote(url: &str) -> Result<Self, Error> {
-        let chunk = fetch(url, 0, HEADER_PAD, false)?;
-        Self::from_remote(url, chunk)
-    }
-
     /// A remote file, or `None` when the server returns 404.
-    pub(crate) fn remote_opt(url: &str) -> Result<Option<Self>, Error> {
-        let Some(chunk) = fetch_opt(url, 0, HEADER_PAD, false)? else {
+    pub fn remote_opt(url: &str) -> Result<Option<Self>, Error> {
+        let Some(chunk) = get_range(url, 0, HEADER_PAD, false)? else {
             return Ok(None);
         };
         Self::from_remote(url, chunk).map(Some)
     }
 
-    fn from_remote(url: &str, chunk: RemoteChunk) -> Result<Self, Error> {
-        let RemoteChunk {
+    fn from_remote(url: &str, chunk: Range) -> Result<Self, Error> {
+        let Range {
             mut bytes,
             mut total,
         } = chunk;
@@ -342,7 +241,7 @@ impl File {
     }
 
     /// Every tensor name in this file, in sorted order.
-    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+    pub fn names(&self) -> impl Iterator<Item = &str> {
         self.entries.keys().map(String::as_str)
     }
 
@@ -365,7 +264,7 @@ impl File {
     }
 
     /// File byte range `[start, end)` of `name`.
-    pub(crate) fn data_range(&self, name: &str) -> Option<(u64, u64)> {
+    pub fn data_range(&self, name: &str) -> Option<(u64, u64)> {
         let e = self.entries.get(name)?;
         let [start, end] = e.data_offsets;
         Some((self.data + start, self.data + end))
@@ -404,12 +303,12 @@ impl File {
     }
 
     /// Reads `dst.len()` bytes of `name` on the calling thread.
-    pub(crate) fn read_into_one(&self, name: &str, from: u64, dst: &mut [u8]) -> Result<(), Error> {
+    pub fn read_into_one(&self, name: &str, from: u64, dst: &mut [u8]) -> Result<(), Error> {
         self.read_slice(name, from, dst, true)
     }
 
     /// Maximum parallel reader threads for this file.
-    pub(crate) fn max_readers(&self) -> usize {
+    pub fn max_readers(&self) -> usize {
         match &self.backing {
             Backing::Disk(disk) => disk.max_readers(),
             Backing::Web(_) | Backing::Memory(_) => 1,
@@ -622,7 +521,7 @@ impl Shards {
         found.ok_or_else(|| Error::Missing(name.into()))
     }
 
-    pub(crate) fn from_files(files: Vec<File>) -> Self {
+    pub fn from_files(files: Vec<File>) -> Self {
         Self(files)
     }
 
@@ -702,6 +601,23 @@ impl Offer for Shards {
     }
 }
 
+/// True if `path` is a FITQ file or folder.
+pub fn is_fitq_release(path: &Path) -> bool {
+    if path.is_file() {
+        return path.extension().and_then(|e| e.to_str()) == Some("fitq");
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("fitq") {
+            return true;
+        }
+    }
+    false
+}
+
 fn open_file(path: &Path, _: Option<&str>, reads: Reads) -> Option<Result<Box<dyn Offer>, Error>> {
     let is_st = path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("safetensors");
     is_st.then(|| crate::quant::wrap_file(path, File::open_with(path, reads)?))
@@ -712,7 +628,21 @@ fn open_shards(
     _: Option<&str>,
     reads: Reads,
 ) -> Option<Result<Box<dyn Offer>, Error>> {
-    (!path.is_file()).then(|| crate::quant::wrap(path, Shards::open_with(path, reads)?))
+    (!path.is_file()).then(|| {
+        if crate::is_exlr8_release(path) {
+            return Err(Error::Format(format!(
+                "{}: exlr8 release: link tessera-exlr8",
+                path.display()
+            )));
+        }
+        if crate::is_fitq_release(path) {
+            return Err(Error::Format(format!(
+                "{}: fitq release: link tessera-fitq",
+                path.display()
+            )));
+        }
+        crate::quant::wrap(path, Shards::open_with(path, reads)?)
+    })
 }
 
 crate::loader!(crate::SPECIFIC, open_file);

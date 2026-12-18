@@ -58,6 +58,8 @@ struct MockDev {
     platform: Platform,
     flags: Arc<AtomicU8>,
     trims: Arc<AtomicUsize>,
+    excess: Option<u64>,
+    applied: Arc<AtomicUsize>,
 }
 
 impl Drop for MockDev {
@@ -137,9 +139,24 @@ impl RankRun for MockDev {
         }
     }
     fn retain(&mut self) {}
+    fn unified_excess(&self) -> Option<u64> {
+        self.platform.integrated.then_some(self.excess).flatten()
+    }
+    fn apply_unified_excess(&mut self, excess: u64) -> Option<usize> {
+        if !self.platform.integrated {
+            return None;
+        }
+        self.applied.store(excess as usize, Ordering::SeqCst);
+        Some(excess as usize)
+    }
 }
 
-fn mk_rank(platform: Platform, flags: Arc<AtomicU8>, peer: Peer) -> (Rank<Peer>, Arc<AtomicUsize>) {
+fn mk_rank(
+    platform: Platform,
+    flags: Arc<AtomicU8>,
+    peer: Peer,
+    excess: Option<u64>,
+) -> (Rank<Peer>, Arc<AtomicUsize>) {
     let trims = Arc::new(AtomicUsize::new(0));
     let mut base = Base::new(Default::default(), &platform);
     base.plan = Arc::new(Plan {
@@ -152,6 +169,8 @@ fn mk_rank(platform: Platform, flags: Arc<AtomicU8>, peer: Peer) -> (Rank<Peer>,
         platform,
         flags,
         trims: trims.clone(),
+        excess,
+        applied: Arc::new(AtomicUsize::new(0)),
     });
     (Rank::with_runner(dev, peer).unwrap(), trims)
 }
@@ -166,9 +185,9 @@ fn mixed_rank_pressure_sync() {
     // Mixed integrated and discrete ranks stay in lockstep.
     let (t0, t1, calls) = chan_pair();
     let (f0, d1) = (f(0), disc.clone());
-    let (mut r0, c0) = mk_rank(gb10.clone(), f0.clone(), t0);
+    let (mut r0, c0) = mk_rank(gb10.clone(), f0.clone(), t0, None);
     let h = std::thread::spawn(move || {
-        let (mut r1, c1) = mk_rank(d1, f(0), t1);
+        let (mut r1, c1) = mk_rank(d1, f(0), t1, None);
         assert!(!r1.check_memory_pressure(true).unwrap());
         assert!(r1.check_memory_pressure(false).unwrap());
         c1.load(Ordering::SeqCst)
@@ -181,10 +200,10 @@ fn mixed_rank_pressure_sync() {
 
     // All-discrete cluster short-circuits after the initial vote.
     let (t0, t1, d_calls) = chan_pair();
-    let (mut r0, _) = mk_rank(disc.clone(), f(PRESSURED), t0);
+    let (mut r0, _) = mk_rank(disc.clone(), f(PRESSURED), t0, None);
     let d2 = disc.clone();
     let h = std::thread::spawn(move || {
-        let (mut r1, _) = mk_rank(d2, f(PRESSURED), t1);
+        let (mut r1, _) = mk_rank(d2, f(PRESSURED), t1, None);
         assert!(!r1.check_memory_pressure(true).unwrap());
         assert!(!r1.check_memory_pressure(true).unwrap());
     });
@@ -195,8 +214,9 @@ fn mixed_rank_pressure_sync() {
 
     // One rank failing trim causes peers to error before continuing.
     let (t0, t1, _) = chan_pair();
-    let (mut r0, _) = mk_rank(gb10, f(PRESSURED | FAIL_TRIM), t0);
-    let h = std::thread::spawn(move || mk_rank(disc, f(0), t1).0.check_memory_pressure(false));
+    let (mut r0, _) = mk_rank(gb10, f(PRESSURED | FAIL_TRIM), t0, None);
+    let h =
+        std::thread::spawn(move || mk_rank(disc, f(0), t1, None).0.check_memory_pressure(false));
     assert!(matches!(
         r0.check_memory_pressure(true),
         Err(RunError::InputCount)
@@ -239,10 +259,31 @@ fn rank_drop_shared_reclaim() {
             (Some(0x1000), Some(0x1000))
         );
         let flags = Arc::new(AtomicU8::new(fail));
-        let (r, _) = mk_rank(gb10.clone(), flags.clone(), Peer(0, None));
+        let (r, _) = mk_rank(gb10.clone(), flags.clone(), Peer(0, None), None);
         drop(r.with_grid(Some(a)).unwrap());
         assert!(flags.load(Ordering::SeqCst) & DROPPED != 0);
         b.reclaim_scratch().unwrap();
         assert_eq!(reclaims.get(), expect);
+    }
+}
+
+#[test]
+fn sync_cache_budget_min() {
+    let gb10 = Platform::preset("cuda", "sm_121").unwrap();
+    let disc = Platform::preset("cuda", "sm_80").unwrap();
+    let f = || Arc::new(AtomicU8::new(0));
+    let cases = [
+        (gb10.clone(), 900, Some(300), Some(300), Some(300)),
+        (disc, 500, None, Some(500), None),
+    ];
+    for (other, own, peer, want0, want1) in cases {
+        let (t0, t1, _) = chan_pair();
+        let (mut r0, _) = mk_rank(gb10.clone(), f(), t0, Some(own));
+        let h = std::thread::spawn(move || {
+            let budget = mk_rank(other, f(), t1, peer).0.sync_cache_budget();
+            budget.unwrap()
+        });
+        assert_eq!(r0.sync_cache_budget().unwrap(), want0);
+        assert_eq!(h.join().unwrap(), want1);
     }
 }

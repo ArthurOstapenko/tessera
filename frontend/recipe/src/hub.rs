@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use tessera_checkpoint::exlr8::Manifest;
 use tessera_engine::note;
 use tessera_engine::progress::{Progress, Step, Unit};
+use tessera_exlr8::Manifest;
 use tessera_frontend_settings::{HUB, resolve};
 
 /// File endings a model directory needs. Other files stay remote.
@@ -420,6 +420,56 @@ pub(crate) fn choose<'a>(
     want
 }
 
+/// Selects manifest and repository files for a snapshot.
+pub(crate) fn select_files<'a>(
+    repo: &str,
+    names: &'a [String],
+    dir: &Path,
+    (width, manifest, file, [draft, adapters]): (
+        Option<u32>,
+        Option<&str>,
+        Option<&str>,
+        [bool; 2],
+    ),
+    fetch_index: impl FnOnce(&str) -> Result<(), Error>,
+    load_manifest: impl FnOnce(&str) -> Result<Manifest, Error>,
+) -> Result<(Manifest, Vec<&'a str>), Error> {
+    if let Some(target) = file {
+        return Ok((Manifest::default(), wanted_file(names, target)?));
+    }
+    let folders = match index(names) {
+        Some(idx) => {
+            fetch_index(idx)?;
+            Some(components(&dir.join(idx))?)
+        }
+        None => None,
+    };
+    let exlr8 = is_exlr8(names);
+    let picked = match (exlr8, manifest) {
+        (false, _) => None,
+        (true, Some(name)) => Some(name),
+        (true, None) => sole_manifest(names),
+    };
+    let read = match picked {
+        Some(name) => load_manifest(name)?,
+        None => Manifest::default(),
+    };
+    if exlr8 {
+        dense::validate_overrides(names, read.dense_overrides())
+            .map_err(|e| Error::Http(repo.into(), e))?;
+        dense::validate_ple(names, read.ple_overrides())
+            .map_err(|e| Error::Http(repo.into(), e))?;
+    }
+    let want = choose(
+        names,
+        width,
+        picked.or(manifest),
+        &read,
+        (folders.as_deref(), draft, adapters),
+    );
+    Ok((read, want))
+}
+
 /// Holds an exclusive lock on `dir/.lock`.
 pub(crate) fn lock_dir(dir: &Path) -> Result<Option<std::fs::File>, Error> {
     std::fs::create_dir_all(dir).map_err(io(dir))?;
@@ -530,43 +580,14 @@ pub(crate) fn snapshot(
         progress,
         whole: None,
     };
-    let (read, mut want) = if let Some(target) = file {
-        (Manifest::default(), wanted_file(&names, target)?)
-    } else {
-        let folders = match index(&names) {
-            Some(file) => {
-                fetch_file(repo, commit, file, &dir, get, None)?;
-                Some(components(&dir.join(file))?)
-            }
-            None => None,
-        };
-        let exlr8 = is_exlr8(&names);
-        let picked = match (exlr8, manifest) {
-            (false, _) => None,
-            (true, Some(name)) => Some(name),
-            (true, None) => sole_manifest(&names),
-        };
-        let read = match picked {
-            Some(name) => {
-                read_manifest((repo, commit, name), (&names, &sizes), (&dir, files), get)?
-            }
-            None => Manifest::default(),
-        };
-        if exlr8 {
-            dense::validate_overrides(&names, read.dense_overrides())
-                .map_err(|e| Error::Http(repo.into(), e))?;
-            dense::validate_ple(&names, read.ple_overrides())
-                .map_err(|e| Error::Http(repo.into(), e))?;
-        }
-        let want = choose(
-            &names,
-            width,
-            picked.or(manifest),
-            &read,
-            (folders.as_deref(), draft, adapters),
-        );
-        (read, want)
-    };
+    let (read, mut want) = select_files(
+        repo,
+        &names,
+        &dir,
+        (width, manifest, file, [draft, adapters]),
+        |idx| fetch_file(repo, commit, idx, &dir, get, None),
+        |name| read_manifest((repo, commit, name), (&names, &sizes), (&dir, files), get),
+    )?;
     let widths = read.dense();
     if !want.iter().all(|name| safe_path(name)) {
         return Err(Error::Source(spec.into(), "unsafe file path in repository"));

@@ -166,6 +166,7 @@ pub(crate) struct Relu2Chain {
     pub x_bf16: bool,
     pub signs_in: Option<(T, bool)>,
     pub relu_bf16: bool,
+    pub clamp_bits: u32,
     pub pre_min: usize,
 }
 
@@ -186,9 +187,10 @@ pub(crate) fn match_relu2_chain(tree: &Tree, at: T, _prefill_only: bool) -> Opti
     let r_node = tree.node(r0);
     let r_ok =
         r0 == r1 && tree.joins_square(r0) && r_node.term == Term::Stage(Stage::Act(Act::Relu));
-    let &[up_t] = r_ok.then_some(r_node.args.as_slice())? else {
+    let &[src] = r_ok.then_some(r_node.args.as_slice())? else {
         return None;
     };
+    let (up_t, clamp_bits) = Coded::softcap(tree, src).map_or((src, 0), |(x, c)| (x, c.to_bits()));
     let (up, up_reads) = (!tree.root(up_t)).then(|| Coded::find_capped(tree, up_t, BLOCK))??;
     let (uk2, ubook) = parse_trellis(&up)?;
     let up_ok = up.turned
@@ -197,15 +199,17 @@ pub(crate) fn match_relu2_chain(tree: &Tree, at: T, _prefill_only: bool) -> Opti
         && down.rows.is_multiple_of(up.repeat)
         && (up.rows, up.n, up.count, up.first, up_reads[2])
             == (down.rows, down.k, down.count, down.first, down_reads[2]);
-    let down_c = coded_compute(tree, at, down_reads.get(5).copied())?;
-    let up_c = coded_compute(tree, up_t, None)?;
+    let (dc, uc) = (
+        coded_compute(tree, at, down_reads.get(5).copied())?,
+        coded_compute(tree, up_t, None)?,
+    );
     if !up_ok
         || is_q7x(ubook)
         || is_q7x(dbook)
         || uk2 == 9
         || dk2 == 9
-        || down_c != Compute::Bf16
-        || up_c != Compute::Bf16
+        || dc != Compute::Bf16
+        || uc != Compute::Bf16
     {
         return None;
     }
@@ -227,6 +231,7 @@ pub(crate) fn match_relu2_chain(tree: &Tree, at: T, _prefill_only: bool) -> Opti
         x_bf16,
         signs_in,
         relu_bf16: r_node.form.name() == "bf16" && !up.y_bf16,
+        clamp_bits,
         pre_min,
     })
 }
@@ -245,19 +250,13 @@ fn pf_source(
     extra: impl IntoIterator<Item = (&'static str, usize)>,
 ) -> Source {
     let mut defs = vec![("R2_PF_KIND", kind)];
-    if force_fp16 {
-        defs.push(("R2_PF_FORCE_FP16", 1));
-    }
+    defs.extend(force_fp16.then_some(("R2_PF_FORCE_FP16", 1)));
     if let Some((book, k2)) = k2_spec {
         defs.extend((book != 0).then_some(("R2_PF_K2_BOOK", book as usize)));
         defs.extend((k2 != 0).then_some(("R2_PF_K2_BITS", k2 as usize)));
     }
-    if down_swizzle > 0 {
-        defs.push(("R2_PF_DN_SWIZZLE", down_swizzle as usize));
-    }
-    if pre_cs {
-        defs.push(("R2_PF_PRE_CS", 1));
-    }
+    defs.extend((down_swizzle > 0).then_some(("R2_PF_DN_SWIZZLE", down_swizzle as usize)));
+    defs.extend(pre_cs.then_some(("R2_PF_PRE_CS", 1)));
     defs.extend(extra);
     moe_relu2_pf_source_with(entry, defs)
 }
@@ -509,6 +508,7 @@ fn pf_up_source(k: &Relu2PfUp) -> Source {
         .map(|v| ("R2_PF_UP_BLK", v as usize))
         .into_iter()
         .chain(k.k2_min_blocks.map(|v| ("R2_PF_UP8_K2_BLK", v as usize)))
+        .chain((k.clamp_bits != 0).then_some(("R2_CLAMP_BITS", k.clamp_bits as usize)))
         .chain(a8_def(k.a8));
     let k2_spec = (!k.mx8 || is_k2_form(k.uk2, k.ubook)).then_some((k.ubook, k.uk2));
     pf_source(
@@ -537,7 +537,7 @@ fn pf_up_source(k: &Relu2PfUp) -> Source {
     source = pf_up_source(self),
     launches = pf_up_launches,
     load = pf_up_load,
-    load_key = load_key((self.d, self.mx8, self.a8, self.flags, self.pre_cs, self.up_form.name(), self.min_blocks, self.k2_min_blocks)),
+    load_key = load_key((self.d, self.mx8, self.a8, self.flags, self.clamp_bits, self.pre_cs, self.up_form.name(), self.min_blocks, self.k2_min_blocks)),
 )]
 struct Relu2PfUp {
     d: PfDims,
@@ -549,6 +549,7 @@ struct Relu2PfUp {
     mx8: bool,
     a8: bool,
     flags: u32,
+    clamp_bits: u32,
     pre_cs: bool,
     min_blocks: Option<u32>,
     k2_min_blocks: Option<u32>,
@@ -792,38 +793,35 @@ fn sole_reader(tree: &Tree, target: T) -> Option<T> {
     found
 }
 
-/// True when `at` feeds only a sharded `rms_gather_mix`.
-fn sharded_rgm_consumer(tree: &Tree, at: T, m: &Relu2Chain) -> bool {
+/// Sharded `rms_gather_mix` consumer when `at` feeds only it.
+fn sharded_rgm_consumer(tree: &Tree, at: T, m: &Relu2Chain) -> Option<T> {
     let (ids, first, count) = (m.down_reads[2], m.down.first, m.down.count);
-    let check = || -> Option<bool> {
-        let rms_t = (m.x_rows >= m.up.repeat).then(|| sole_reader(tree, at))??;
-        let rms = tree.node(rms_t);
-        let rms_ok = !tree.root(rms_t)
-            && matches!(rms.term, Term::Stage(Stage::Rms { .. }))
-            && rms.args.first() == Some(&at);
-        let mul_t = rms_ok.then(|| sole_reader(tree, rms_t))??;
-        let mul = tree.node(mul_t);
-        let &[a, b] = mul.args.as_slice() else {
-            return None;
-        };
-        let gather_t = if a == rms_t { b } else { a };
-        let gather = tree.node(gather_t);
-        let &[table, g_ids] = gather.args.as_slice() else {
-            return None;
-        };
-        let ok = !tree.root(mul_t)
-            && mul.term == Term::Stage(Stage::Mul)
-            && !tree.root(gather_t)
-            && gather.term == Term::Op(Op::Select(Select::Gather))
-            && g_ids == ids
-            && tree.node(table).shape.first() == Some(&count)
-            && tree.share(table).and_then(|s| s.first_axis0()) == Some(first)
-            && whole_experts(tree, table, count) > count;
-        let mix_t = ok.then(|| sole_reader(tree, mul_t))??;
-        let mix = tree.node(mix_t);
-        Some(matches!(mix.term, Term::Op(Op::Mix(_))) && mix.args.first() == Some(&mul_t))
+    let rms_t = (m.x_rows >= m.up.repeat).then(|| sole_reader(tree, at))??;
+    let rms = tree.node(rms_t);
+    let rms_ok = !tree.root(rms_t)
+        && matches!(rms.term, Term::Stage(Stage::Rms { .. }))
+        && rms.args.first() == Some(&at);
+    let mul_t = rms_ok.then(|| sole_reader(tree, rms_t))??;
+    let mul = tree.node(mul_t);
+    let &[a, b] = mul.args.as_slice() else {
+        return None;
     };
-    check().unwrap_or(false)
+    let gather_t = if a == rms_t { b } else { a };
+    let gather = tree.node(gather_t);
+    let &[table, g_ids] = gather.args.as_slice() else {
+        return None;
+    };
+    let ok = !tree.root(mul_t)
+        && mul.term == Term::Stage(Stage::Mul)
+        && !tree.root(gather_t)
+        && gather.term == Term::Op(Op::Select(Select::Gather))
+        && g_ids == ids
+        && tree.node(table).shape.first() == Some(&count)
+        && tree.share(table).and_then(|s| s.first_axis0()) == Some(first)
+        && whole_experts(tree, table, count) > count;
+    let mix_t = ok.then(|| sole_reader(tree, mul_t))??;
+    let mix = tree.node(mix_t);
+    (matches!(mix.term, Term::Op(Op::Mix(_))) && mix.args.first() == Some(&mul_t)).then_some(mix_t)
 }
 
 pub(crate) fn whole_experts(tree: &Tree, table: T, count: usize) -> usize {
@@ -895,11 +893,13 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let dual_ob = tune
         .dual_ob()
         .map_or(bm == 64 && (!mx8 || tune.mx8_dual_ob() != 0), |v| v != 0);
-    let skip_zero = sharded_rgm_consumer(tree, at, &m) && tune.skip_zero().is_none_or(|v| v != 0);
+    let rgm_mix = tune
+        .skip_zero()
+        .is_none_or(|v| v != 0)
+        .then(|| sharded_rgm_consumer(tree, at, &m))
+        .flatten();
     let split_half = bm == 128 && (dual_ob || tune.dn_split_half().is_some_and(|v| v != 0));
-    let mut down_flags = flag(m.down.y_bf16, R2_OUT_BF16)
-        | flag(split_half, R2_DN_SPLIT_HALF)
-        | flag(skip_zero, R2_SKIP_ZERO);
+    let mut down_flags = flag(m.down.y_bf16, R2_OUT_BF16) | flag(split_half, R2_DN_SPLIT_HALF);
     let mut down_reads = vec![
         Read::Draft(2),
         Read::Draft(0),
@@ -949,6 +949,7 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         mx8,
         a8,
         flags: up_flags,
+        clamp_bits: m.clamp_bits,
         pre_cs,
         min_blocks: opt(tune.up_min_blocks()),
         k2_min_blocks: k2_blk,
@@ -978,11 +979,19 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         Read::Node(m.down_reads[2]),
         opt(tune.group_min_blocks()),
     );
+    let mut dn_draft = Draft::new(down, down_reads, m.total_rows * m.down.n);
+    if let Some(mix_t) = rgm_mix {
+        let fast = Relu2PfDown {
+            flags: down_flags | R2_SKIP_ZERO,
+            ..down
+        };
+        dn_draft = dn_draft.when_chosen(mix_t, "rms_gather_mix", fast);
+    }
     Some(vec![
         grp,
         Draft::new(prep, prep_reads, pf_pre_len(up_dims, mx8, a8)),
         Draft::new(up, up_reads, pf_pre_len(dn_dims, mx8, a8)),
-        Draft::new(down, down_reads, m.total_rows * m.down.n),
+        dn_draft,
     ])
 }
 
