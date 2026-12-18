@@ -473,6 +473,13 @@ impl Ideogram46 {
             ));
         }
         let auto = self.auto(Some(room));
+        if auto == Policy::Dynamic && self.variants.limit < step {
+            let limit = gib(self.variants.limit);
+            progress.note(&format!(
+                "LoRA variants are not kept: the {limit} cache budget is below \
+                 one variant of {need}; raise --image-lora-cache-mib"
+            ));
+        }
         let modes = [auto, self.whole()];
         self.board.plan(room, [whole, step], modes, self.unified());
         Ok(())
