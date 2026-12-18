@@ -371,6 +371,10 @@ fn answer(paint: &dyn GenerateImage, req: &ImageRequest, served: &Served) -> Res
     match paint.reserved_images(req) {
         Ok((painted, _guard)) => {
             let mut body = reply(served.created, Vec::new(), &painted, req.format);
+            body["usage"] = match crate::stream::usage(&painted) {
+                Ok(usage) => usage,
+                Err(e) => return failure(&e),
+            };
             let mut data = Vec::with_capacity(painted.len());
             let peer = tessera_http::Peer::current();
             // Each picture frees once encoded.

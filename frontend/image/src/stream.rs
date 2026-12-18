@@ -121,7 +121,7 @@ impl Writer {
         if let Some(event) = event.as_object_mut() {
             event.extend(fields);
         }
-        event["usage"] = usage(painted)?;
+        event["usage"] = usage(std::slice::from_ref(painted))?;
         self.put(of, event, true);
         Ok(())
     }
@@ -150,7 +150,7 @@ impl Writer {
 }
 
 /// OpenAI's token counts: caption, reference and output latent tokens.
-fn usage(painted: &Painted) -> Result<Value, Error> {
+pub(crate) fn usage(painted: &[Painted]) -> Result<Value, Error> {
     /// The render fields that tokens count.
     #[derive(serde::Deserialize)]
     struct Counted {
@@ -158,17 +158,19 @@ fn usage(painted: &Painted) -> Result<Value, Error> {
         references: Vec<(usize, usize)>,
         generated: (usize, usize),
     }
-    let Some(render) = painted.info.get("render") else {
-        return Ok(Value::Null);
-    };
-    let info: Counted = serde_json::from_value(render.clone())?;
-    let text = info.text_tokens;
-    let refs = info.references.iter().map(|(x, y)| x * y);
-    let image: usize = refs
-        .map(|pixels| pixels / PIXELS_PER_REF_TOKEN.pow(2))
-        .sum();
-    let (w, h) = info.generated;
-    let output = w * h / PIXELS_PER_OUTPUT_TOKEN.pow(2);
+    let (mut text, mut image, mut output) = (0, 0, 0);
+    for p in painted {
+        let Some(render) = p.info.get("render") else {
+            return Ok(Value::Null);
+        };
+        let info: Counted = serde_json::from_value(render.clone())?;
+        text += info.text_tokens;
+        for (x, y) in info.references {
+            image += x * y / PIXELS_PER_REF_TOKEN.pow(2);
+        }
+        let (w, h) = info.generated;
+        output += w * h / PIXELS_PER_OUTPUT_TOKEN.pow(2);
+    }
     Ok(
         json!({"input_tokens": text + image, "output_tokens": output,
         "input_tokens_details": {"image_tokens": image, "text_tokens": text},
