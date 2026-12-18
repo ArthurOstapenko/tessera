@@ -253,7 +253,8 @@ struct VecMod {
 }
 
 fn peel_vec(tree: &Tree, v: T, width: usize) -> Option<VecMod> {
-    if tree.elements(v) != width {
+    // One value for each column, not for each row.
+    if tree.elements(v) != width || tree.node(v).shape.last() != Some(&width) {
         return None;
     }
     let mut cur = v;
