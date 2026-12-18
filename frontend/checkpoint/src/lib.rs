@@ -36,7 +36,7 @@ pub use offer::{
 pub use quant::wrap as wrap_quant;
 pub use st_write::{StTensor, write_to};
 pub use tessera_frontend_registry::scatter;
-pub use tessera_pagecache::{KeepCacheGuard, keep_page_cache, trim_read_buffers};
+pub use tessera_pagecache::{keep_page_cache, trim_read_buffers};
 pub use torch::Torch;
 
 use std::path::Path;

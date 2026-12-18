@@ -914,23 +914,18 @@ impl<'a> Batch<'a> {
             .iter()
             .any(|&(at, keep)| keep && self.active[at].request.logprobs.is_some());
         let draw = sampling || need_lp || (edited && !fits);
+        let device = !need_lp && self.engine.can_sample_rows();
         let mut picked = match (draw, edited, self.allowed(&owners)) {
             (true, false, allowed)
-                if !need_lp
-                    && self.engine.can_sample_rows()
-                    && (allowed.is_none() || self.engine.device_masks()) =>
+                if device && (allowed.is_none() || self.engine.device_masks()) =>
             {
-                let params: Vec<_> = owners
-                    .iter()
-                    .map(|&(at, _)| {
-                        let s = &self.active[at].sampler;
-                        s.ahead_row_temp(0, s.active_temp())
-                    })
-                    .collect();
-                let ids = self
-                    .engine
-                    .last_sampled(&rows, &params, allowed.as_deref())?;
-                Picked::Ids(ids)
+                let mut params = Vec::with_capacity(owners.len());
+                for &(at, _) in &owners {
+                    let s = &self.active[at].sampler;
+                    params.push(s.ahead_row_temp(0, s.active_temp()));
+                }
+                let masks = allowed.as_deref();
+                Picked::Ids(self.engine.last_sampled(&rows, &params, masks)?)
             }
             (true, _, allowed) => {
                 let (mut logits, vocab) = self.engine.last_logits(&rows)?;

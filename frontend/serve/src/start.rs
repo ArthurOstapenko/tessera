@@ -712,11 +712,12 @@ where
     let ready_models: Arc<OnceLock<Models>> = Arc::new(OnceLock::new());
     // Loading image servers answer large edits with 503, not 413.
     let mut upload = None;
-    for o in std::iter::once(&probe).chain(&probe.also) {
-        if o.task == "image" {
-            let bytes = tessera_image::http::upload_bytes(o.given("--image-upload-mib"))?;
-            upload = upload.max(Some(bytes));
-        }
+    for o in std::iter::once(&probe)
+        .chain(&probe.also)
+        .filter(|o| o.task == "image")
+    {
+        let bytes = tessera_image::http::upload_bytes(o.given("--image-upload-mib"))?;
+        upload = upload.max(Some(bytes));
     }
     let ready = ready_models.clone();
     let key = probe.api_key.take();
@@ -915,13 +916,11 @@ fn form_name(value: &str, ok: impl Fn(Form) -> bool) -> Option<String> {
 /// Whether large edits pass: models load, or a painter edits.
 fn edits(models: Option<&Models>) -> bool {
     let takes = |m: &tessera_routes::Model| m.image.as_ref().is_some_and(|p| p.supports_edits());
-    let Some(models) = models else {
-        return true;
-    };
-    models
-        .named
-        .iter()
-        .any(|(_, slot)| slot.get().is_none_or(takes))
+    models.is_none_or(|all| {
+        all.named
+            .iter()
+            .any(|(_, slot)| slot.get().is_none_or(takes))
+    })
 }
 
 /// Checks `Authorization: Bearer` or `x-api-key` on non-health routes.
