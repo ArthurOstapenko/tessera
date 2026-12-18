@@ -480,8 +480,8 @@ impl Limits {
 enum Fail {
     /// Answer with this status, then close.
     Status(u16),
-    /// Answer 413: the body is above this many bytes.
-    Large(usize),
+    /// Answer 413 above this cap, then drain this many bytes.
+    Large(usize, usize),
     /// Answer with this refusal, then drain this many body bytes.
     Refused(Response, usize),
     /// Close without an answer.
@@ -492,7 +492,7 @@ enum Fail {
 fn failed(fail: Fail, limits: &Limits, target: &str) -> Option<Response> {
     match fail {
         Fail::Status(status) => Some(refusal(status, limits, target)),
-        Fail::Large(cap) => {
+        Fail::Large(cap, _) => {
             let message = format!("the request body is above {cap} bytes");
             Some(refused(413, message, limits, target))
         }
@@ -628,9 +628,17 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
                 return;
             }
             Err(fail) => {
+                // A body above the cap is still arriving.
+                let left = match fail {
+                    Fail::Large(_, left) => left,
+                    Fail::Status(_) | Fail::Refused(..) | Fail::Gone => 0,
+                };
                 if let Some(response) = failed(fail, limits, &target) {
                     MALFORMED.add(1);
-                    let _ = answer(&mut stream, response, true, limits, None);
+                    if answer(&mut stream, response, true, limits, None).is_ok() && left > 0 {
+                        let _ = stream.shutdown(Shutdown::Write);
+                        wait::discard(&mut stream, left, &mut Wait::body(limits));
+                    }
                 }
                 return;
             }
@@ -828,7 +836,8 @@ fn read_head(
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let cap = limits.body_cap(path);
         if length > cap {
-            return Err(Fail::Large(cap));
+            let left = length.saturating_sub(buffer.len() - used);
+            return Err(Fail::Large(cap, left));
         }
         let request = Request {
             method: parsed.method.unwrap_or("").to_string(),
@@ -898,9 +907,10 @@ fn read_chunked(
                 }
             }
         }
-        let next = body.len().checked_add(size).ok_or(Fail::Large(cap))?;
+        // The length is unknown: drain up to the cap.
+        let next = body.len().checked_add(size).ok_or(Fail::Large(cap, cap))?;
         if next > cap {
-            return Err(Fail::Large(cap));
+            return Err(Fail::Large(cap, cap));
         }
         let start = body.len();
         body.resize(next, 0);

@@ -242,13 +242,17 @@ fn large_body_reads() {
     stream.read_to_string(&mut out).unwrap();
     assert!(out.contains(r#"{"len":524288}"#), "{out}");
     assert!(out.contains(r#"{"len":2}"#), "{out}");
-    // The server drains a refused body, so the 401 arrives.
-    let mut stream = tcp_connect(address).unwrap();
-    let head = "POST /echo HTTP/1.1\r\nx-api-key: bad\r\nContent-Length: 4194304\r\n\r\n";
-    stream.write_all(head.as_bytes()).unwrap();
-    (0..8).for_each(|_| stream.write_all(&payload).unwrap());
-    let out = std::io::read_to_string(stream).unwrap();
-    assert!(out.starts_with("HTTP/1.1 401 "), "{out}");
+    // A refused or oversized body drains, so the answer arrives.
+    let refused = ("x-api-key: bad\r\nContent-Length: 4194304", 8, "401");
+    let large = ("Content-Length: 4718592", 9, "413");
+    for (fields, parts, status) in [refused, large] {
+        let mut stream = tcp_connect(address).unwrap();
+        write!(stream, "POST /echo HTTP/1.1\r\n{fields}\r\n\r\n").unwrap();
+        (0..parts).for_each(|_| stream.write_all(&payload).unwrap());
+        let out = std::io::read_to_string(stream).unwrap();
+        assert!(out.starts_with(&format!("HTTP/1.1 {status} ")), "{out}");
+        assert!(out.ends_with('}'), "{out}");
+    }
 }
 
 #[test]
