@@ -245,6 +245,12 @@ fn real_dir(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|m| m.is_dir())
 }
 
+/// Whether `top` can start an adapter name.
+fn top_name(top: &str) -> bool {
+    let plain = |c: u8| c.is_ascii_alphanumeric() || b"-_.".contains(&c);
+    !top.is_empty() && !top.starts_with('.') && top.bytes().all(plain)
+}
+
 /// Server-owned files. Request names never contain paths.
 #[derive(Clone, Debug)]
 pub struct Catalog {
@@ -285,13 +291,7 @@ impl Catalog {
             [step, "ema"] => *step != "ema" && trainer_folder(step),
             _ => false,
         };
-        if top.is_empty()
-            || top.starts_with('.')
-            || !top
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
-            || !nested
-        {
+        if !top_name(top) || !nested {
             return Err("expected an adapter name, alone or with /ema, \
                 /checkpoint-N or /checkpoint-N/ema"
                 .into());
@@ -345,7 +345,13 @@ impl Catalog {
             };
             let mut found = Vec::new();
             if item.file_type()?.is_dir() {
-                found.extend(self.nested(&file)?);
+                if !top_name(&file) {
+                    continue;
+                }
+                // A folder that cannot be read lists nothing.
+                if let Ok(folders) = self.nested(&file) {
+                    found.extend(folders);
+                }
                 found.push(file);
             } else if let Some(stem) = file.strip_suffix(".safetensors") {
                 found.push(stem.to_owned());

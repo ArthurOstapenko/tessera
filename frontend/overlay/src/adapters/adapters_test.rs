@@ -110,6 +110,19 @@ fn trainer_folders() {
     );
 }
 
+/// The list skips a folder that cannot be read.
+#[cfg(unix)]
+#[test]
+fn skips_closed_folder() {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let dir = Scratch::new("lora-closed");
+    let closed = dir.join("run");
+    fs::DirBuilder::new().mode(0o000).create(&closed).unwrap();
+    let names = Catalog::open(&dir).unwrap().names();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(names.unwrap().is_empty());
+}
+
 #[test]
 fn evict_by_name() {
     let mut store = Pool::new(10);
