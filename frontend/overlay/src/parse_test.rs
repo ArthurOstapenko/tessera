@@ -112,4 +112,9 @@ fn parses_lycoris() {
     );
     let bias = kind(&[("m.diff_b", &[2], &[1.; 2])]);
     assert_eq!(bias, Ok((Some(2.), Some("a weight or bias delta"))));
+    // PEFT keeps the LoKr alpha in its config.
+    std::fs::write(dir.join("adapter_config.json"), r#"{"r": 8, "alpha": 16}"#).unwrap();
+    let down: Item = ("m.lokr_w2_a", &[2, 8], &[1.; 16]);
+    let up: Item = ("m.lokr_w2_b", &[8, 3], &[1.; 24]);
+    assert_eq!(kind(&[w1, down, up]), Ok((Some(4.), Some("LoKr"))));
 }

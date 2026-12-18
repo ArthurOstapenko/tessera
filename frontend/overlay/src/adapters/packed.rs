@@ -12,7 +12,7 @@ use tessera_engine::{Graph, Model, PathSeg, Pins, Weight};
 const EXT: &str = "tessera-weights-v1";
 
 /// Bump when merges, alpha rules, key maps or encoders change.
-const OVERLAY_VERSION: u32 = 2;
+const OVERLAY_VERSION: u32 = 3;
 
 /// One writer per directory holds this file's lock.
 fn lock(root: &Path) -> std::io::Result<File> {
