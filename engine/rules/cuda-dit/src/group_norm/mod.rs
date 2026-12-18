@@ -79,21 +79,23 @@ fn stats_accepts(k: &GroupNormStats, input: usize, form: &dyn Stored) -> bool {
     input == 0 && form_bf16(form) == Some((k.flags & F_X_BF16) != 0)
 }
 
+/// One launch: `reads`, the output, five sizes, then `tail`.
+fn launches(step: &Step, reads: usize, sizes: [usize; 5], tail: Vec<Arg>) -> Vec<Launch> {
+    let [seqs, .., tiles] = sizes;
+    let mut args: Vec<Arg> = (0..reads).map(|i| step.read(i)).collect();
+    args.push(step.out());
+    args.extend(sizes.map(Arg::count));
+    args.extend(tail);
+    vec![Launch {
+        shape: Shape::grid((tiles, seqs), GN_THREADS),
+        args,
+    }]
+}
+
 fn stats_launches(k: &GroupNormStats, step: &Step) -> Vec<Launch> {
     let flags = k.flags & F_X_BF16;
-    vec![Launch {
-        shape: Shape::grid((k.tiles, k.seqs), GN_THREADS),
-        args: vec![
-            step.read(0),
-            step.out(),
-            Arg::count(k.seqs),
-            Arg::count(k.pixels),
-            Arg::count(k.width),
-            Arg::count(k.groups),
-            Arg::count(k.tiles),
-            Arg::value(&flags),
-        ],
-    }]
+    let sizes = [k.seqs, k.pixels, k.width, k.groups, k.tiles];
+    launches(step, 1, sizes, vec![Arg::value(&flags)])
 }
 
 fn stats_load(k: &GroupNormStats, _: usize) -> Option<Load> {
@@ -164,23 +166,13 @@ fn apply_accepts(k: &GroupNormApply, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn apply_launches(k: &GroupNormApply, step: &Step) -> Vec<Launch> {
-    vec![Launch {
-        shape: Shape::grid((k.tiles, k.seqs), GN_THREADS),
-        args: vec![
-            step.read(0),
-            step.read(1),
-            step.read(2),
-            step.read(3),
-            step.out(),
-            Arg::count(k.seqs),
-            Arg::count(k.pixels),
-            Arg::count(k.width),
-            Arg::count(k.groups),
-            Arg::count(k.tiles),
-            Arg::value(&k.eps),
-            Arg::value(&k.flags),
-        ],
-    }]
+    let tail = vec![Arg::value(&k.eps), Arg::value(&k.flags)];
+    launches(
+        step,
+        4,
+        [k.seqs, k.pixels, k.width, k.groups, k.tiles],
+        tail,
+    )
 }
 
 fn apply_load(k: &GroupNormApply, _: usize) -> Option<Load> {
