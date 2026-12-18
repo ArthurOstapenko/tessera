@@ -188,7 +188,8 @@ impl Board {
         }
         let need = shown.dit[usize::from(mode == Policy::Dynamic)];
         if need > room {
-            return Err(too_big(need, room, shown.dit[1] <= room));
+            let dynamic = shown.dit[1] <= room && s.needs_merge.is_none();
+            return Err(too_big(need, room, dynamic));
         }
         Ok(if shown.host { need } else { 0 })
     }
@@ -516,7 +517,7 @@ impl Ideogram46 {
                 return Err(over_budget(estimate, limit));
             }
             if slot.step.is_none() && !self.offload {
-                self.fit(mode, estimate, time)?;
+                self.fit(s, mode, estimate, time)?;
             }
             self.wanted()?;
             slot.swap(self);
@@ -577,11 +578,13 @@ impl Ideogram46 {
     }
 
     /// Frees room for the second DiT of a cold variant.
-    fn fit(&mut self, mode: Policy, estimate: u64, time: bool) -> Result<(), Error> {
+    fn fit(&mut self, s: &Selection, mode: Policy, estimate: u64, time: bool) -> Result<(), Error> {
         if let Some(most) = self.board.room()
             && estimate > most
         {
-            let dynamic = mode != Policy::Dynamic && self.second(Policy::Dynamic, time) <= most;
+            let dynamic = mode != Policy::Dynamic
+                && s.needs_merge.is_none()
+                && self.second(Policy::Dynamic, time) <= most;
             return Err(too_big(estimate, most, dynamic));
         }
         let total = self.room().saturating_add(self.variants.held());
