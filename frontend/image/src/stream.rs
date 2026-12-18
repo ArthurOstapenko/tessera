@@ -2,6 +2,7 @@
 
 use crate::fields::background;
 use crate::http::{failure, picture};
+use crate::ideogram::request::prompts;
 use crate::ideogram::schedule::{PIXELS_PER_OUTPUT_TOKEN, PIXELS_PER_REF_TOKEN};
 use serde_json::{Value, json};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -29,7 +30,7 @@ pub(crate) fn stream(paint: &dyn GenerateImage, req: &ImageRequest, created: u64
     let (out, events) = channel();
     let (note, notes) = channel();
     let held = Held::default();
-    let kind = match req.references.is_empty() {
+    let kind = match prompts(req).iter().all(|(_, refs)| refs.is_empty()) {
         true => "image_generation",
         false => "image_edit",
     };
