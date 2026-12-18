@@ -102,6 +102,7 @@ fn reference_output_sizes() {
     assert!(small.unwrap_err().to_string().contains("--image-size"));
     let pano = ((3680.0 * 640.0) / (7712.0 * 1339.0_f64)).sqrt();
     assert_eq!(fitted_reference(7712, 1339, pano), (3648, 608));
+    assert_eq!(aspect_size((6, 1), 768 * 768), Ok((1824, 304)));
     for w in (256..12_000).step_by(97) {
         for h in (256..12_000).step_by(89) {
             for scale in [0.3, 0.5, 0.7] {

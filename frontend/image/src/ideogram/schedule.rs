@@ -248,7 +248,12 @@ pub(crate) fn aspect_size((w, h): (u64, u64), pixels: usize) -> Result<(usize, u
         ));
     }
     let step = PIXELS_PER_OUTPUT_TOKEN;
-    Ok(crate::fields::aspect_within((w, h), pixels, step))
+    // Floored sides can pass the ratio bound.
+    Ok(within_aspect(crate::fields::aspect_within(
+        (w, h),
+        pixels,
+        step,
+    )))
 }
 
 /// Scales to `most` pixels, then floors to multiples of 32.
