@@ -399,8 +399,16 @@ impl Ideogram46 {
             }
             v.merged = Some(merged);
             if mode == Policy::Cached && self.opts.adapters.disk.is_some() {
-                let key = s.storage_key(&self.opts.loras)?;
-                v.disk_key = Some((format!("ideogram46/{key}/{:?}", self.overrides), s.clone()));
+                match s.storage_key(&self.opts.loras) {
+                    Ok(key) => {
+                        let key = format!("ideogram46/{key}/{:?}", self.overrides);
+                        v.disk_key = Some((key, s.clone()));
+                    }
+                    Err(e) => {
+                        let why = format!("WARNING: LoRA disk snapshot skipped: {e}");
+                        Progress::default().note(&why);
+                    }
+                }
             }
         }
         Ok((v, false))
