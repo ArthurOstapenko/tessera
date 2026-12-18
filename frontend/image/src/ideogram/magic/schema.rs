@@ -1,6 +1,7 @@
 //! Grammars of the trained answers, keys in verifier order.
 
 use super::{INSTR_ENTRY_ORDER, INSTR_KEY_ORDER};
+use crate::ideogram::verifier::{ELEM_PALETTE_MAX, STYLE_PALETTE_MAX};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use tessera_engine::Guide;
@@ -38,7 +39,7 @@ fn palette(most: usize) -> Value {
 /// Verifier key order, then an optional `color_palette`.
 fn style(order: [&str; 4]) -> Value {
     let mut props: Vec<_> = order.iter().map(|&k| (k, json!({}))).collect();
-    props.push(("color_palette", palette(16)));
+    props.push(("color_palette", palette(STYLE_PALETTE_MAX)));
     object(props, &order)
 }
 
@@ -55,7 +56,7 @@ fn element(kind: &str) -> Value {
         props.push(("text", string()));
     }
     props.push(("desc", string()));
-    props.push(("color_palette", palette(5)));
+    props.push(("color_palette", palette(ELEM_PALETTE_MAX)));
     object(props, required)
 }
 

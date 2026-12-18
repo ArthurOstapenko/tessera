@@ -36,8 +36,8 @@ const INSTR_ORDER: &[&str] = &[
     "style_that_stay_the_same",
 ];
 const INSTR_ENTRY_ORDER: &[&str] = &["type", "desc"];
-const STYLE_PALETTE_MAX: usize = 16;
-const ELEM_PALETTE_MAX: usize = 5;
+pub(crate) const STYLE_PALETTE_MAX: usize = 16;
+pub(crate) const ELEM_PALETTE_MAX: usize = 5;
 
 fn reorder(obj: &mut Map<String, Value>, order: &[&str]) {
     let mut sorted = Map::new();
