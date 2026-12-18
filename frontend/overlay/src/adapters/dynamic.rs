@@ -119,6 +119,14 @@ impl Dynamic {
         }
     }
 
+    /// Fails on NaN or Inf in any factor.
+    pub fn verify(&self) -> Result<(), Failure> {
+        for i in 0..self.plan.extra.len() {
+            self.factor(i)?;
+        }
+        Ok(())
+    }
+
     /// The caller discards the candidate on a failed upload.
     pub fn load(&self, model: &mut Model) -> Result<(), Failure> {
         for i in 0..self.plan.extra.len() {

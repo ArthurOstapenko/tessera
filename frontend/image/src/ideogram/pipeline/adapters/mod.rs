@@ -358,6 +358,11 @@ impl Ideogram46 {
                         if let Some(time) = &mut d.time {
                             time.prepare().map_err(invalid)?;
                         }
+                    } else {
+                        d.step.verify().map_err(invalid)?;
+                        if let Some(time) = &d.time {
+                            time.verify().map_err(invalid)?;
+                        }
                     }
                     d
                 }
