@@ -199,7 +199,8 @@ impl RemoteMagicPrompt {
             "repetition_penalty": self.defaults.repetition_penalty,
         });
         if let Some(s) = seed {
-            body["seed"] = json!(s);
+            // Chat servers read a signed 64-bit seed.
+            body["seed"] = json!(s & (u64::MAX >> 1));
         }
         let url = format!("{}/chat/completions", self.base_url);
         let who = "magic-prompt server";
