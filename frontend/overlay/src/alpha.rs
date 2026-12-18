@@ -17,6 +17,8 @@ struct Fields {
     prefixed_alpha: Option<f32>,
     lora_alpha: Option<f32>,
     /// The alpha of PEFT LoKr and LoHa configs.
+    #[serde(rename = "transformer.alpha")]
+    prefixed_plain: Option<f32>,
     alpha: Option<f32>,
     #[serde(rename = "transformer.use_rslora")]
     prefixed_rslora: Option<bool>,
@@ -94,7 +96,8 @@ impl MetaAlpha {
 
     fn apply(&mut self, raw: &str) -> Result<(), Failure> {
         let fields: Fields = serde_json::from_str(raw)?;
-        self.default = fields.prefixed_alpha.or(fields.lora_alpha).or(fields.alpha);
+        let lora = fields.prefixed_alpha.or(fields.lora_alpha);
+        self.default = lora.or(fields.prefixed_plain).or(fields.alpha);
         if let Some(rslora) = fields.prefixed_rslora.or(fields.use_rslora) {
             self.rslora = rslora;
         }
