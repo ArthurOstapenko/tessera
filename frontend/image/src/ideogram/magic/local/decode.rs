@@ -3,6 +3,15 @@
 use super::*;
 use std::time::Instant;
 
+/// A control token in `answer`, raw or JSON-unescaped.
+fn answer_token(tokenizer: &Hf, answer: &str) -> Option<String> {
+    let bare = crate::ideogram::magic::strip_code_fences(answer);
+    let parsed = serde_json::from_str::<serde_json::Value>(&bare).ok();
+    let plain = parsed.map(|v| v.to_string());
+    let raw = control_token(tokenizer, answer);
+    raw.or_else(|| control_token(tokenizer, plain.as_deref()?))
+}
+
 struct Answer {
     events: mpsc::Receiver<Event>,
     call: LocalCall,
@@ -74,7 +83,7 @@ impl Answer {
             ))),
             Some(Reason::Stop) => {
                 let text = worker.tokenizer.decode(&self.ids);
-                match control_token(&worker.tokenizer, &text) {
+                match answer_token(&worker.tokenizer, &text) {
                     Some(token) => Err(Fault::Answer(format!(
                         "the answer holds the control token {token}"
                     ))),
