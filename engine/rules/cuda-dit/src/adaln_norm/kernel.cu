@@ -372,6 +372,7 @@ extern "C" __global__ __launch_bounds__(AD_THREADS, AD_MIN_BLK) void cuda_adaln_
     bool save_sum = (flags & AD_SAVE_SUM) != 0u;
 
     uint4 z = make_uint4(0u, 0u, 0u, 0u);
+    // The host gate keeps width within these three slots.
     uint4 c0 = z, c1 = z, c2 = z;
     float ss_b = 0.0f;
     u32 slot = 0u;
@@ -392,7 +393,7 @@ extern "C" __global__ __launch_bounds__(AD_THREADS, AD_MIN_BLK) void cuda_adaln_
     float ss_s = 0.0f;
     slot = 0u;
     for (u32 v = tid; v < vecs8; v += AD_THREADS) {
-        uint4 bh = (slot == 0u) ? c0 : ((slot == 1u) ? c1 : ((slot == 2u) ? c2 : branch[row8 + u64(v)]));
+        uint4 bh = (slot == 0u) ? c0 : ((slot == 1u) ? c1 : c2);
         uint4 xh = __ldcs(x + row8 + u64(v));
         uint4 wh = w_post[v];
         uint4 sh = ad_post_sum8(bh, xh, wh, gate, u64(gate_off8) + v, g_bf16, g_tanh, inv_b, ss_s);
@@ -408,7 +409,7 @@ extern "C" __global__ __launch_bounds__(AD_THREADS, AD_MIN_BLK) void cuda_adaln_
 
     slot = 0u;
     for (u32 v = tid; v < vecs8; v += AD_THREADS) {
-        uint4 sh = (slot == 0u) ? c0 : ((slot == 1u) ? c1 : ((slot == 2u) ? c2 : sum_out[row8 + u64(v)]));
+        uint4 sh = (slot == 0u) ? c0 : ((slot == 1u) ? c1 : c2);
         uint4 wh = w_pre[v];
         float4 ylo, yhi;
         ad_norm_mod8(sh, wh, scale, u64(scale_off8) + v, s_bf16, s_tanh, inv_s, ylo, yhi);
