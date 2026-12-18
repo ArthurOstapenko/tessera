@@ -563,7 +563,7 @@ impl Ideogram46 {
 
     /// Maps a device allocation failure to a 429, loudly.
     pub(super) fn spent(&mut self, e: Error) -> Error {
-        if self.rules.device.is_none() || !escaped(&e) {
+        if !escaped(&e) {
             return e;
         }
         let planned = match self.planned.take() {
