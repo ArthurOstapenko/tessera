@@ -41,6 +41,7 @@ tessera_kernel_registry::knob_table! {
     enable = 0, knob 0..=1;
     fp8_pv = 1, knob 0..=1;
     q_smem = 2, knob 0..=8;
+    // Above 4, needs more than 99 KiB of shared memory.
     bf16_q_smem = 2, knob 0..=8;
     xpre = 1, knob 0..=1;
     full_tiles = 0, knob 0..=1;
