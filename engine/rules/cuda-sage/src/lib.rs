@@ -431,11 +431,8 @@ fn sage_ways(tree: &Tree, at: T, xpre: Option<[usize; 3]>) -> Option<Vec<Vec<Dra
         .filter(|r| !x_bf16 || (r.q.col_off4 | r.k.col_off4).is_multiple_of(2));
     let io = inputs(tree, &site, fused.as_ref());
     // FP8 PV bodies compile from sm_120 on: see `SAGE_ON`.
-    let sm = tree
-        .chip
-        .strip_prefix("sm_")
-        .and_then(|s| s.get(..3)?.parse::<u32>().ok());
-    let modes: &[bool] = if tune.fp8_pv() == 1 && sm.is_some_and(|v| v >= 120) {
+    let blackwell = tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 120);
+    let modes: &[bool] = if tune.fp8_pv() == 1 && blackwell {
         &[true, false]
     } else {
         &[false]
