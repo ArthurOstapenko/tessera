@@ -12,6 +12,8 @@ pub struct Modules {
     dotted: BTreeSet<String>,
     /// `None` marks a Kohya name that two modules share.
     kohya: HashMap<String, Option<String>>,
+    /// Modules that only a merge can adapt.
+    merge_only: BTreeSet<String>,
 }
 
 impl Modules {
@@ -29,6 +31,17 @@ impl Modules {
             out.dotted.insert(name);
         }
         out
+    }
+
+    /// Marks `names` as modules that only a merge can adapt.
+    pub fn merge_only(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.merge_only.extend(names);
+        self
+    }
+
+    /// Whether only a merge can adapt module `stem`.
+    pub fn needs_merge(&self, stem: &str) -> bool {
+        self.merge_only.contains(stem)
     }
 
     /// The module `stem` names. Other stems stay as they are.

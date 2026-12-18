@@ -375,7 +375,9 @@ pub(super) fn modules(graphs: [&Graph; 3]) -> Result<Modules> {
     for graph in graphs {
         names.extend(targets(graph)?.into_keys());
     }
-    Ok(Modules::new(names))
+    // Dynamic LoRA has no branch for the conditioning graph.
+    let cond = targets(graphs[0])?.into_keys();
+    Ok(Modules::new(names).merge_only(cond))
 }
 
 tessera_bundle_core::arch::scatter! {

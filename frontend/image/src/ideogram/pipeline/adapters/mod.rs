@@ -426,21 +426,8 @@ impl Ideogram46 {
         }
     }
 
-    fn mode(&self, selection: &Selection) -> Result<Policy, Error> {
-        let mode = selection.mode(self.auto(self.board.room()), self.whole());
-        if selection.policy != Policy::Auto || mode != Policy::Dynamic {
-            return Ok(mode);
-        }
-        let conditioned = self
-            .weights
-            .conditioned(&selection.specs)
-            .map_err(invalid)?;
-        // Dynamic LoRA has no branch for the conditioning graph.
-        Ok(if conditioned.is_some() {
-            self.whole()
-        } else {
-            mode
-        })
+    fn mode(&self, selection: &Selection) -> Policy {
+        selection.mode(self.auto(self.board.room()), self.whole())
     }
 
     /// Bytes of the second DiT that `mode` opens.
@@ -488,7 +475,7 @@ impl Ideogram46 {
         run: impl FnOnce(&mut Self) -> Result<T, Error>,
     ) -> Result<(T, Receipt), Error> {
         s.check().map_err(invalid)?;
-        let mode = self.mode(s)?;
+        let mode = self.mode(s);
         if warm && (mode == Policy::Merged || self.offload || self.variants.limit == 0) {
             let why = "preloading needs a resident dynamic or cached model";
             return Err(api::Refused(why.into(), "loras").into());

@@ -40,10 +40,16 @@ fn catalog_versions() {
         choose(&[pick("delta", 1.)])
             .unwrap_err()
             .to_string()
-            .contains("plain LoRA")
+            .contains("dynamic cannot run it")
     );
     let auto = catalog.select(&[pick("delta", 1.)], Policy::Auto).unwrap();
     assert_eq!(auto.mode(Policy::Dynamic, Policy::Cached), Policy::Cached);
+    let only = Modules::new(["x".to_string()]).merge_only(["x".to_string()]);
+    let pinned = Catalog::open(&dir).unwrap().named(Arc::new(only));
+    let err = pinned
+        .select(&[pick("line", 1.)], Policy::Dynamic)
+        .unwrap_err();
+    assert!(err.to_string().contains("adapts `x`"), "{err}");
     let a = choose(std::slice::from_ref(&line)).unwrap();
     assert_eq!(choose(&a.choices).unwrap().key(), a.key());
     let mut blocks = line.clone();

@@ -420,10 +420,13 @@ impl Catalog {
             if !c.active() {
                 continue;
             }
-            if let Some(kind) = file.needs_merge() {
-                let why = format!("LoRA '{name}' holds {kind}");
+            let kind = file.needs_merge().map(|kind| format!("holds {kind}"));
+            let pinned = |stem: &str| self.modules.as_ref().is_some_and(|m| m.needs_merge(stem));
+            let module = file.entries().iter().find(|e| pinned(&e.stem));
+            if let Some(what) = kind.or_else(|| module.map(|e| format!("adapts `{}`", e.stem))) {
+                let why = format!("LoRA '{name}' {what}");
                 if policy == Policy::Dynamic {
-                    let hint = "lora_mode dynamic runs plain LoRA only: use merged or cached";
+                    let hint = "lora_mode dynamic cannot run it: use merged or cached";
                     return Err(format!("{why}, and {hint}").into());
                 }
                 needs_merge.get_or_insert(why);
