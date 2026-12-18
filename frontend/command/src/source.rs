@@ -790,6 +790,16 @@ impl Source {
             let value = given.next().ok_or(Stop::Usage)?;
             apply(&mut options, &flag, Some(value))?;
         }
+        // The `--also` models, read the same way.
+        let Some(rest) = flags.get(end + 1..) else {
+            return Ok(options);
+        };
+        let (origin, part) = split(rest)?;
+        let more = Source::open_as(origin, self.progress.clone(), (self.files, None))?;
+        let mut more = more.serve_probe(&part)?;
+        let further = std::mem::take(&mut more.also);
+        options.also.push(more);
+        options.also.extend(further);
         Ok(options)
     }
 

@@ -133,6 +133,10 @@ fn magic_weight_flags() {
     let local = |args: &[&str]| needs_adapter(&source.options(&words(args)).unwrap());
     assert!(local(&[]) && !local(&["--magic-prompt", "off"]));
     assert!(!local(&["--magic-prompt-url", "http://localhost/v1"]));
+    let cap = words(&["--image-upload-mib", "8"]);
+    let also = [words(&["--also"]), args, cap].concat();
+    let probe = source.serve_probe(&also).unwrap();
+    assert_eq!(probe.also[0].given("--image-upload-mib"), Some("8"));
 }
 
 #[test]
