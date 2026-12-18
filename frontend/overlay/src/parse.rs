@@ -303,7 +303,9 @@ fn kron(src: &Source, e: &RawEntry, stem: &str) -> Result<Rebuilt, Failure> {
         // Two whole sides take scale 1, as LyCORIS does.
         (None, None) => None,
     };
-    let dims = [a * c, b * d];
+    let (Some(rows), Some(cols)) = (a.checked_mul(c), b.checked_mul(d)) else {
+        return Err(format!("LoKr `{stem}` sides [{a}, {b}] and [{c}, {d}] are too large").into());
+    };
     Ok((
         Delta::Kron {
             w1,
@@ -311,7 +313,7 @@ fn kron(src: &Source, e: &RawEntry, stem: &str) -> Result<Rebuilt, Failure> {
             d1: [a, b],
             d2: [c, d],
         },
-        dims,
+        [rows, cols],
         rank,
     ))
 }
