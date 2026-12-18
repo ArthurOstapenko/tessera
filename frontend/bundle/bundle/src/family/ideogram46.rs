@@ -874,18 +874,6 @@ fn build_stage(
 }
 
 /// Loads `dir/transformer` into split conditioning and denoising-step graphs.
-pub fn transformer(
-    dir: &Path,
-    sizes: [u64; 4],
-    weight_dtype: Option<&str>,
-    overrides: &Overrides,
-    loras: &[OverlaySpec],
-) -> Result<Transformer> {
-    let dtype = weight_dtype.unwrap_or("mxfp8");
-    let format = Format::resolve(dir, dtype, Layout::explicit(dtype)?, loras)?;
-    build_transformer(dir, sizes, format, overrides, loras)
-}
-
 fn build_transformer(
     dir: &Path,
     [max_text, max_ref, max_cond, max_img]: [u64; 4],
