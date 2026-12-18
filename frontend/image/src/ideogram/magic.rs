@@ -428,7 +428,7 @@ fn extract_instruction_caption(response: &str) -> Result<String, Error> {
     Ok(serde_json::to_string(&Value::Object(wrapped))?)
 }
 
-/// Local service or context unavailable for this request.
+/// Magic Prompt cannot rewrite this request.
 #[derive(Debug)]
 pub(crate) struct Unavailable(pub String);
 
@@ -621,6 +621,12 @@ pub(crate) fn accepted(parsed: Result<String, Error>, accept: &Accept) -> Result
     Ok(caption)
 }
 
+/// The fault of a spent answer budget.
+fn spent() -> Fault {
+    let why = format!("magic prompt spent its {PROMPT_BUDGET}-token budget");
+    Fault::Service(Unavailable(why).into())
+}
+
 /// The calls of one prompt, within its token budget.
 struct Budgeted<'a> {
     call: &'a Call<'a>,
@@ -630,8 +636,7 @@ struct Budgeted<'a> {
 impl Budgeted<'_> {
     fn ask(&mut self, kind: CallKind, text: [&str; 2], seed: Option<u64>) -> Result<String, Fault> {
         if self.left == 0 {
-            let spent = format!("magic prompt spent its {PROMPT_BUDGET}-token budget");
-            return Err(Fault::Service(spent.into()));
+            return Err(spent());
         }
         let cap = match kind {
             CallKind::Brief => BRIEF_TOKENS,
@@ -647,7 +652,11 @@ impl Budgeted<'_> {
             ));
         }
         self.left -= got.used;
-        got.text
+        match got.text {
+            // The budget, not the cap, cut this answer.
+            Err(Fault::Long(_)) if limit.tokens < cap => Err(spent()),
+            answer => answer,
+        }
     }
 }
 
@@ -707,7 +716,8 @@ pub(crate) fn expand_as_trained(
             Err(Fault::Answer(why)) => why,
         };
         if k == RETRIES {
-            return Err(format!("magic prompt failed {} times: {why}", k + 1).into());
+            let failed = format!("magic prompt failed {} times: {why}", k + 1);
+            return Err(Unavailable(failed).into());
         }
         k += 1;
         let next = seed_of(ask.seed, k);

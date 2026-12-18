@@ -2,9 +2,9 @@
 
 use super::schema::CallKind;
 use super::{
-    Accept, Allowance, Ask, Completion, Expansion, Fault, GenDefaults, SystemPrompts, accepted,
-    expand_as_trained, extract_instruction_caption, hosted_caption, i2i_user_text, png_data_url,
-    preview_utf8, strip_code_fences,
+    Accept, Allowance, Ask, Completion, Expansion, Fault, GenDefaults, SystemPrompts, Unavailable,
+    accepted, expand_as_trained, extract_instruction_caption, hosted_caption, i2i_user_text,
+    png_data_url, preview_utf8, strip_code_fences,
 };
 use crate::http::Refused;
 use serde_json::{Value, json};
@@ -364,7 +364,7 @@ impl HostedMagicPrompt {
         let fail = |f: Fault| -> Error {
             match f {
                 Fault::Answer(why) | Fault::Long(why) => {
-                    format!("magic prompt {}: {why}", self.preset.name).into()
+                    Unavailable(format!("magic prompt {}: {why}", self.preset.name)).into()
                 }
                 Fault::Service(e) => e,
             }

@@ -163,6 +163,12 @@ fn magic_retries_bad_answers() {
         ("caption", 2, 3688),
     ];
     assert_eq!(seen.into_inner().unwrap(), want);
+    let bad = |_: CallKind, _: [&str; 2], _: Option<u64>, _: Allowance| {
+        let text = Ok("{}".into());
+        Ok(Completion { text, used: 1 })
+    };
+    let err = expand_as_trained(&bad, &SystemPrompts::default(), &ask, &accept).unwrap_err();
+    assert!(err.is::<Unavailable>() && err.to_string().contains("3 times"));
 }
 
 #[test]
