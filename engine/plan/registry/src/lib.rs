@@ -130,7 +130,7 @@ pub fn find_knob(kernel: &str, name: &str) -> Option<Knob> {
 
 /// Each empty range, bad default or entry, and duplicate name.
 pub fn knob_faults() -> Vec<String> {
-    let mut out = tessera_registry::entry_faults(&KNOBS);
+    let mut out = tessera_registry::row_faults(&tessera_registry::rows(&KNOBS));
     for k in KNOBS.iter() {
         if k.least > k.most {
             out.push(format!("{}:{} has an empty range", k.kernel, k.name));

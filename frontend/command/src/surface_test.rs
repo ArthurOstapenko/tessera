@@ -34,6 +34,7 @@ fn cli_json_current() {
 
 #[test]
 fn compact_surface() {
+    assert_eq!(tessera_engine::registries::faults(), Vec::<String>::new());
     let s = json();
     let fl = s["commands"]["compact-memory"]["flags"].as_array().unwrap();
     assert_eq!(fl.len(), 5);

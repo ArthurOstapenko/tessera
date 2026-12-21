@@ -2,7 +2,12 @@ use super::*;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 const fn entry<M>(keys: &'static [&'static str], mode: M, value: u32) -> Entry<M, u32> {
-    Entry { keys, mode, value }
+    Entry {
+        keys,
+        mode,
+        value,
+        at: "",
+    }
 }
 
 #[test]
@@ -17,7 +22,7 @@ fn selection_and_faults() {
     assert_eq!(twice.to_string(), "`b` is registered 2 times");
     let missing = by_name(&NAMED, "e").unwrap_err();
     assert!(missing.to_string().ends_with("Known: a, b, b, c, d"));
-    assert_eq!(entry_faults(&NAMED), ["`b` is registered twice"]);
+    assert_eq!(row_faults(&rows(&NAMED)), ["`b` is registered twice"]);
 
     static FOUND: [Entry<Detect, u32>; 2] = [entry(&["x"], Detect, 1), entry(&["y"], Detect, 2)];
     let pick = |least| detect::<_, Fault>(&FOUND, |v| Ok(*v >= least));
@@ -31,7 +36,10 @@ fn selection_and_faults() {
         entry(&["tied"], Ordered(2), 3),
     ];
     assert_eq!(ordered(&RANKED, |v| Some(*v)), Ok(2));
-    assert_eq!(entry_faults(&RANKED), ["`late` and `tied` share rank 2"]);
+    assert_eq!(
+        row_faults(&rows(&RANKED)),
+        ["`late` and `tied` share rank 2"]
+    );
 }
 
 registry! { static COUNTS: ByName<AtomicU64>; }

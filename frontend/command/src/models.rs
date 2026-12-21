@@ -1,8 +1,10 @@
-//! `models`: known architectures and the weights recipes pin.
+//! `models` and `registries`: what this binary knows.
 
 use crate::source::Stop;
+use serde_json::{Value, json};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
+use tessera_engine::registries::{REGISTRIES, Registry, faults};
 use tessera_frontend_settings::HUB;
 use tessera_recipe::{Catalog, Recipe};
 use tessera_tasks::Error;
@@ -134,4 +136,54 @@ pub fn splice(text: &str, body: &str) -> Result<String, Stop> {
         None => text.len(),
     };
     Ok(format!("{}\n{body}\n{}", &text[..start], &text[end..]))
+}
+
+/// Print each registry and its entries. Fail on faults.
+#[derive(Task)]
+pub(crate) struct Registries {
+    /// Print the registries as JSON.
+    pub json: bool,
+}
+
+impl Run<()> for Registries {
+    fn run(self, _: (), sink: &mut dyn Sink) -> Result<(), Error> {
+        let mut all: Vec<_> = REGISTRIES.iter().collect();
+        all.sort_by_key(|r| (r.name, r.module));
+        let faults = faults();
+        let report = || {
+            let each: Vec<_> = all.iter().map(|r| registry_json(r)).collect();
+            json!({ "registries": each, "faults": faults })
+        };
+        if !sink.passthrough() {
+            sink.record(report());
+        } else if self.json {
+            sink.text(&format!("{:#}\n", report()));
+        } else {
+            sink.text(&all.iter().map(|r| registry_text(r)).collect::<String>());
+        }
+        if faults.is_empty() {
+            return Ok(());
+        }
+        Ok(Err(Stop::Failed(faults.join("\n")))?)
+    }
+}
+
+crate::task::cli_entry!("registries": Registries, crate::task::OnMachine, false);
+
+fn registry_json(r: &Registry) -> Value {
+    let rows = (r.rows)().into_iter();
+    let entries: Vec<_> = rows
+        .map(|e| json!({ "keys": e.keys, "rank": e.rank, "at": e.at }))
+        .collect();
+    json!({ "name": r.name, "module": r.module, "mode": r.mode, "entries": entries })
+}
+
+fn registry_text(r: &Registry) -> String {
+    let rows = (r.rows)();
+    let mut out = format!("{}::{} {} ({})\n", r.module, r.name, r.mode, rows.len());
+    for e in rows {
+        let rank = e.rank.map_or_else(String::new, |rank| format!("{rank} "));
+        let _ = writeln!(out, "  {rank}{}  {}", e.keys.join(", "), e.at);
+    }
+    out
 }

@@ -1012,6 +1012,16 @@
       "words": false,
       "commands": {}
     },
+    "registries": {
+      "flags": [
+        {
+          "flag": "--json",
+          "takes": false
+        }
+      ],
+      "words": false,
+      "commands": {}
+    },
     "size": {
       "flags": [
         {

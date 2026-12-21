@@ -416,7 +416,7 @@ fn kernel_files_agree() {
     assert_eq!(tessera_registry::faults(), none);
     let mut registries = tessera_registry::REGISTRIES.iter();
     let forms = registries.find(|r| r.name == "FORMS").unwrap();
-    assert!(forms.mode == "ByName" && (forms.keys)().iter().any(|k| k == "e4m3"));
+    assert!(forms.mode == "ByName" && (forms.rows)().iter().any(|r| r.keys.contains(&"e4m3")));
     assert_eq!(tessera_lower::module::faults(), none);
     assert_eq!(tessera_lower::knob_faults(), none);
     for k in tessera_lower::KNOBS.iter() {

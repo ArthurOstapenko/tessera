@@ -37,6 +37,7 @@ fn answers_the_protocol() {
             "machine",
             "models",
             "recipe",
+            "registries",
             "size",
             "teleport",
             "tune",

@@ -536,7 +536,9 @@ pub fn faults() -> Vec<String> {
     if !out.is_empty() {
         return out;
     }
-    out.extend(tessera_registry::entry_faults(&BASES));
+    out.extend(tessera_registry::row_faults(&tessera_registry::rows(
+        &BASES,
+    )));
     let mut bases = Vec::new();
     for b in BASES.iter() {
         let key = b.key();

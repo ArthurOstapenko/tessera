@@ -43,6 +43,8 @@ pub struct Entry<M, T> {
     pub keys: &'static [&'static str],
     pub mode: M,
     pub value: T,
+    /// The registering file and line.
+    pub at: &'static str,
 }
 
 impl<M, T> Deref for Entry<M, T> {
@@ -138,12 +140,29 @@ pub fn keys<M, T>(entries: &[Entry<M, T>]) -> Vec<&'static str> {
     all
 }
 
-/// Each repeated key and each shared rank in `entries`.
-pub fn entry_faults<M: Mode, T>(entries: &[Entry<M, T>]) -> Vec<String> {
-    let ranked = entries
-        .iter()
-        .filter_map(|e| Some((e.mode.rank()?, e.keys[0])));
-    let mut out = key_faults(keys(entries));
+/// An entry without its value.
+pub struct Row {
+    pub keys: &'static [&'static str],
+    pub rank: Option<i32>,
+    pub at: &'static str,
+}
+
+/// Each entry, sorted by rank, then key.
+pub fn rows<M: Mode, T>(entries: &[Entry<M, T>]) -> Vec<Row> {
+    let row = |e: &Entry<M, T>| Row {
+        keys: e.keys,
+        rank: e.mode.rank(),
+        at: e.at,
+    };
+    let mut out: Vec<_> = entries.iter().map(row).collect();
+    out.sort_by_key(|r| (r.rank, r.keys));
+    out
+}
+
+/// Each repeated key and each shared rank in `rows`.
+pub fn row_faults(rows: &[Row]) -> Vec<String> {
+    let ranked = rows.iter().filter_map(|r| Some((r.rank?, r.keys[0])));
+    let mut out = key_faults(rows.iter().flat_map(|r| r.keys).collect());
     out.extend(rank_faults(ranked));
     out
 }
@@ -189,8 +208,7 @@ pub struct Registry {
     pub module: &'static str,
     /// The name of its `Mode`.
     pub mode: &'static str,
-    pub keys: fn() -> Vec<String>,
-    pub faults: fn() -> Vec<String>,
+    pub rows: fn() -> Vec<Row>,
 }
 
 gather! {
@@ -207,7 +225,7 @@ pub fn faults() -> Vec<String> {
         .map(|name| format!("registry {name} is declared twice"))
         .collect();
     for r in REGISTRIES.iter() {
-        let each = (r.faults)().into_iter();
+        let each = row_faults(&(r.rows)()).into_iter();
         out.extend(each.map(|f| format!("{}::{}: {f}", r.module, r.name)));
     }
     out
@@ -229,8 +247,7 @@ macro_rules! registry {
                     name: stringify!($name),
                     module: module_path!(),
                     mode: stringify!($mode),
-                    keys: || $crate::keys(&$name).into_iter().map(String::from).collect(),
-                    faults: || $crate::entry_faults(&$name),
+                    rows: || $crate::rows(&$name),
                 };
             }
         };
@@ -249,6 +266,7 @@ macro_rules! register {
                     keys: &[$($key),+],
                     mode: $crate::$mode $(($rank))?,
                     value: $value,
+                    at: concat!(file!(), ":", line!()),
                 };
             }
         };
@@ -272,6 +290,7 @@ macro_rules! register {
                 keys: &[$($key),+],
                 mode: $crate::$mode $(($rank))?,
                 value: $value,
+                at: concat!(file!(), ":", line!()),
             };
         }
         $crate::register!(@symbols [$($key),+] $($name)+);
