@@ -5,7 +5,7 @@ use crate::bounded_kv::{BoundedKvConfig, BoundedKvPlan, GlobalKvLayer, RopeSpec}
 use tessera_engine_hooks::{Error, Row};
 use tessera_graph::{Bf16, DType, E4M3, F16, Pairs};
 use tessera_lower::{KeptInfo, Slot};
-use tessera_run::{KvBulkOp, Run};
+use tessera_run::{Held, KvBulkOp, Run};
 
 /// Per-layer K and V slot, layout metadata, and storage format.
 pub(crate) type KvMeta = (Slot, KeptInfo, DType, Slot, KeptInfo, DType);
@@ -195,7 +195,7 @@ pub(crate) fn kv_slot(runner: &dyn Run, kept_id: u32) -> Result<(Slot, KeptInfo,
         .position(|&(id, _)| id == kept_id)
         .ok_or(Error::Rows)?;
     let slot = plan.kept[idx].1;
-    let info = plan.kept_info[idx];
+    let info = *plan.kept_info.get(idx).ok_or(Error::Rows)?;
     let fmt = DType::float_named(slot.form.name()).ok_or(Error::Rows)?;
     Ok((slot, info, fmt))
 }
@@ -204,7 +204,121 @@ pub(crate) fn read_table(runner: &dyn Run) -> Result<Option<Vec<u32>>, Error> {
     let Some(tbl) = runner.plan().table else {
         return Ok(None);
     };
-    Ok(Some(runner.held().read_u32s(tbl, tbl.len)?))
+    let held = runner.held();
+    let bytes = tbl.len.checked_mul(4).ok_or(Error::Rows)?;
+    let end = tbl.start().checked_add(bytes).ok_or(Error::Rows)?;
+    if tbl.form.dtype() != DType::U32
+        || bytes > tbl.bytes()
+        || held.bound_indices().get(tbl.buffer as usize).is_none()
+        || end > held.get(tbl).backing().bytes()
+    {
+        return Err(Error::Rows);
+    }
+    Ok(Some(held.read_u32s(tbl, tbl.len)?))
+}
+
+/// Checks physical slot bounds, row coverage, and non-overlap.
+pub(crate) fn validate_slots(
+    held: &Held,
+    layers: &[GlobalKvLayer],
+    meta: &[KvMeta],
+    (table, seq_slot): (Option<&[u32]>, usize),
+    (s, c_max): (usize, usize),
+) -> Result<(), Error> {
+    let check = |slot: Slot, info: &KeptInfo, fmt: DType, min_w: usize| -> Result<_, Error> {
+        let slot_bytes = slot.len.checked_mul(fmt.bytes()).ok_or(Error::Rows)?;
+        if slot_bytes == 0 || held.bound_indices().get(slot.buffer as usize).is_none() {
+            return Err(Error::Rows);
+        }
+        let span = held.span(slot);
+        let rb = (info.width as usize)
+            .checked_mul(fmt.bytes())
+            .ok_or(Error::Rows)?;
+        let end = slot.start().checked_add(span).ok_or(Error::Rows)?;
+        if span == 0
+            || rb == 0
+            || seq_slot >= info.slots as usize
+            || c_max > info.context as usize
+            || (info.width as usize) < min_w
+            || end > held.get(slot).backing().bytes()
+        {
+            return Err(Error::Rows);
+        }
+        let paged = table.is_some() && !info.interleaved && info.page_rows < info.context;
+        let page = info.page_rows as usize;
+        let pps = if paged {
+            let pps = (page > 0).then(|| (info.context as usize).div_ceil(page));
+            let ok = pps
+                .and_then(|p| seq_slot.checked_add(1)?.checked_mul(p))
+                .is_some_and(|n| n <= table.unwrap().len());
+            if !ok {
+                return Err(Error::Rows);
+            }
+            pps.unwrap()
+        } else {
+            0
+        };
+        let ok = (s..c_max).all(|pos| {
+            let row = if let Some(tbl) = table.filter(|_| paged) {
+                let phys = (tbl[seq_slot * pps + pos / page] & 0x3fff_ffff) as usize;
+                phys.checked_mul(page)
+                    .and_then(|r| r.checked_add(pos % page))
+            } else if info.interleaved {
+                pos.checked_mul(info.slots as usize)
+                    .and_then(|r| r.checked_add(seq_slot))
+            } else {
+                seq_slot
+                    .checked_mul(info.context as usize)
+                    .and_then(|r| r.checked_add(pos))
+            };
+            row.is_some_and(|r| {
+                u32::try_from(r).is_ok()
+                    && r.checked_add(1)
+                        .and_then(|n| n.checked_mul(rb))
+                        .is_some_and(|n| n <= span)
+            })
+        });
+        if !ok {
+            return Err(Error::Rows);
+        }
+        Ok((held.slot_id(slot).0, slot.start(), end))
+    };
+    let mut ranges = Vec::with_capacity(meta.len() * 2);
+    for (layer, km) in layers.iter().zip(meta) {
+        let k_min = layer
+            .kv_heads
+            .checked_mul(layer.k_head_dim)
+            .ok_or(Error::Rows)?;
+        if let Some(sp) = layer.rope
+            && !(sp
+                .offset
+                .checked_add(sp.width)
+                .is_some_and(|w| w <= layer.k_head_dim)
+                && sp.turned.checked_mul(2).is_some_and(|w| w <= sp.width))
+        {
+            return Err(Error::Rows);
+        }
+        ranges.push(check(km.0, &km.1, km.2, k_min)?);
+        if layer.k_kept != layer.v_kept {
+            let v_min = layer
+                .kv_heads
+                .checked_mul(layer.v_head_dim)
+                .ok_or(Error::Rows)?;
+            let v_range = check(km.3, &km.4, km.5, v_min)?;
+            if km.0 == km.3 || held.slot_id(km.0) == held.slot_id(km.3) {
+                return Err(Error::Rows);
+            }
+            ranges.push(v_range);
+        }
+    }
+    ranges.sort_unstable();
+    if ranges
+        .windows(2)
+        .any(|w| w[0].0 == w[1].0 && w[0].2 > w[1].1)
+    {
+        return Err(Error::Rows);
+    }
+    Ok(())
 }
 
 fn is_contiguous(info: &KeptInfo, table: Option<&[u32]>) -> bool {
@@ -353,93 +467,91 @@ fn shift_k_span_mapped(
     }
 }
 
-pub(crate) fn shift_k_mapped(
+fn shift_mapped(
     mapped: &mut [u8],
     (info, fmt): (&KeptInfo, DType),
     (table, seq_slot): (Option<&[u32]>, usize),
     cfg: &BoundedKvConfig,
-    layer: &GlobalKvLayer,
+    (layer, is_k): (&GlobalKvLayer, bool),
     rope: Option<&RopeTables>,
     pools: Option<&[HeadPool]>,
 ) {
     let width = info.width as usize;
     let row_bytes = width * fmt.bytes();
     let (s, m, w, h) = (cfg.fixed(), cfg.merged, cfg.window, cfg.slack);
-    let kd = layer.k_head_dim;
     let neg_h = rope.map(|rt| (&rt.spec, rt.shift_neg_h.as_slice()));
-
-    if let Some(heads) = pools {
+    let span = if let Some(heads) = pools {
         let mut buf = vec![0.0f32; width];
         for i in 0..m {
-            fill_merged_k(heads, i, kd, rope, &mut buf);
-            let off = phys_row(seq_slot, s + i, info, table) * row_bytes;
-            encode_row(&buf, fmt, &mut mapped[off..off + row_bytes]);
-        }
-        shift_k_span_mapped(
-            mapped,
-            (info, fmt),
-            table,
-            seq_slot,
-            (s + m + h, s + m, w),
-            layer,
-            neg_h,
-        );
-        return;
-    }
-    shift_k_span_mapped(
-        mapped,
-        (info, fmt),
-        table,
-        seq_slot,
-        (s + h, s, m + w),
-        layer,
-        neg_h,
-    );
-}
-
-pub(crate) fn shift_v_mapped(
-    mapped: &mut [u8],
-    (info, fmt): (&KeptInfo, DType),
-    (table, seq_slot): (Option<&[u32]>, usize),
-    cfg: &BoundedKvConfig,
-    layer: &GlobalKvLayer,
-    pools: Option<&[HeadPool]>,
-) {
-    let width = info.width as usize;
-    let row_bytes = width * fmt.bytes();
-    let (s, m, w, h) = (cfg.fixed(), cfg.merged, cfg.window, cfg.slack);
-    let vd = layer.v_head_dim;
-    let contig = is_contiguous(info, table);
-    let copy_span = |buf: &mut [u8], src0: usize, dst0: usize, count: usize| {
-        if count == 0 {
-            return;
-        }
-        if contig {
-            let src_off = phys_row(seq_slot, src0, info, table) * row_bytes;
-            let dst_off = phys_row(seq_slot, dst0, info, table) * row_bytes;
-            buf.copy_within(src_off..src_off + count * row_bytes, dst_off);
-            return;
-        }
-        for j in 0..count {
-            let src_off = phys_row(seq_slot, src0 + j, info, table) * row_bytes;
-            let dst_off = phys_row(seq_slot, dst0 + j, info, table) * row_bytes;
-            buf.copy_within(src_off..src_off + row_bytes, dst_off);
-        }
-    };
-
-    if let Some(heads) = pools {
-        let mut buf = vec![0.0f32; width];
-        for i in 0..m {
-            for (hi, hp) in heads.iter().enumerate() {
-                buf[hi * vd..(hi + 1) * vd].copy_from_slice(&hp.vals[i * vd..(i + 1) * vd]);
+            if is_k {
+                fill_merged_k(heads, i, layer.k_head_dim, rope, &mut buf);
+            } else {
+                let vd = layer.v_head_dim;
+                for (hi, hp) in heads.iter().enumerate() {
+                    buf[hi * vd..(hi + 1) * vd].copy_from_slice(&hp.vals[i * vd..(i + 1) * vd]);
+                }
             }
             let off = phys_row(seq_slot, s + i, info, table) * row_bytes;
             encode_row(&buf, fmt, &mut mapped[off..off + row_bytes]);
         }
-        copy_span(mapped, s + m + h, s + m, w);
-        return;
+        (s + m + h, s + m, w)
+    } else {
+        (s + h, s, m + w)
+    };
+    shift_k_span_mapped(mapped, (info, fmt), table, seq_slot, span, layer, neg_h);
+}
+
+enum MappedShiftJob<'a> {
+    K(usize, &'a mut [u8]),
+    V(usize, &'a mut [u8]),
+}
+
+/// Runs mapped K and distinct V shifts across layers.
+pub(crate) fn run_mapped_shifts(
+    bufs: &mut [&mut [u8]],
+    meta: &[KvMeta],
+    plan: &BoundedKvPlan,
+    tables: &[Option<RopeTables>],
+    at: (Option<&[u32]>, usize),
+    pools: Option<&[Vec<HeadPool>]>,
+    max_threads: usize,
+) {
+    let (layers, cfg) = (&plan.layers, &plan.config);
+    let mut jobs = Vec::with_capacity(bufs.len());
+    let mut it = bufs.iter_mut();
+    for (li, km) in meta.iter().enumerate() {
+        jobs.push(MappedShiftJob::K(li, it.next().expect("k buf")));
+        if km.0 != km.3 {
+            jobs.push(MappedShiftJob::V(li, it.next().expect("v buf")));
+        }
     }
-    copy_span(mapped, s + h, s, m + w);
+    debug_assert!(it.next().is_none());
+    for_each_parallel(&mut jobs, max_threads, |job| match job {
+        MappedShiftJob::K(li, k_buf) => {
+            let (km, ps) = (&meta[*li], pools.map(|p| p[*li].as_slice()));
+            shift_mapped(
+                k_buf,
+                (&km.1, km.2),
+                at,
+                cfg,
+                (&layers[*li], true),
+                tables[*li].as_ref(),
+                ps,
+            );
+        }
+        MappedShiftJob::V(li, v_buf) => {
+            let (km, ps) = (&meta[*li], pools.map(|p| p[*li].as_slice()));
+            shift_mapped(
+                v_buf,
+                (&km.4, km.5),
+                at,
+                cfg,
+                (&layers[*li], false),
+                None,
+                ps,
+            );
+        }
+    });
 }
 
 /// Attempts on-device KV row shift and delta-RoPE across layers.
@@ -454,63 +566,55 @@ pub(crate) fn try_shift_layers(
     if count == 0 || meta.is_empty() {
         return Ok(true);
     }
-    let mut rows: Vec<(Vec<u32>, Vec<u32>, Vec<f32>)> = Vec::with_capacity(meta.len() * 2);
+    type LayerRows = (Vec<u32>, Vec<u32>, Vec<f32>, Option<(Vec<u32>, Vec<u32>)>);
+    let map_rows = |info: &KeptInfo| -> (Vec<u32>, Vec<u32>) {
+        let rows = |base| {
+            (0..count)
+                .map(|j| phys_row(slot, base + j, info, table) as u32)
+                .collect()
+        };
+        (rows(src0), rows(dst0))
+    };
+    let mut rows: Vec<LayerRows> = Vec::with_capacity(meta.len());
     for (li, km) in meta.iter().enumerate() {
-        let mut k_src = Vec::with_capacity(count);
-        let mut k_dst = Vec::with_capacity(count);
-        let mut v_src = Vec::with_capacity(count);
-        let mut v_dst = Vec::with_capacity(count);
-        for j in 0..count {
-            k_src.push(phys_row(slot, src0 + j, &km.1, table) as u32);
-            k_dst.push(phys_row(slot, dst0 + j, &km.1, table) as u32);
-            v_src.push(phys_row(slot, src0 + j, &km.4, table) as u32);
-            v_dst.push(phys_row(slot, dst0 + j, &km.4, table) as u32);
-        }
-        let mut sc = Vec::new();
-        if let Some(rt) = tables[li].as_ref() {
-            sc.reserve(rt.shift_neg_h.len() * 2);
-            for &(s, c) in &rt.shift_neg_h {
-                sc.push(s);
-                sc.push(c);
-            }
-        }
-        rows.push((k_src, k_dst, sc));
-        rows.push((v_src, v_dst, Vec::new()));
+        let (k_src, k_dst) = map_rows(&km.1);
+        let v_rows = (km.0 != km.3).then(|| map_rows(&km.4));
+        let sc = tables[li].as_ref().map_or_else(Vec::new, |rt| {
+            rt.shift_neg_h.iter().flat_map(|&(s, c)| [s, c]).collect()
+        });
+        rows.push((k_src, k_dst, sc, v_rows));
     }
     let mut ops = Vec::with_capacity(meta.len() * 2);
     for (li, km) in meta.iter().enumerate() {
         let layer = &plan.layers[li];
-        let (k_src, k_dst, sc) = &rows[2 * li];
-        let (v_src, v_dst, _) = &rows[2 * li + 1];
-        let (ro, rw, rt, adj) = match tables[li].as_ref() {
-            Some(t) => (
+        let (k_src, k_dst, sc, v_rows) = &rows[li];
+        let (ro, rw, rt, adj) = tables[li].as_ref().map_or((0, 0, 0, 0), |t| {
+            (
                 t.spec.offset as u32,
                 t.spec.width as u32,
                 t.spec.turned as u32,
                 u32::from(matches!(t.spec.pairs, Pairs::Adjacent)),
-            ),
-            None => (0, 0, 0, 0),
-        };
+            )
+        });
+        let k_meta = [
+            km.1.width,
+            layer.kv_heads as u32,
+            layer.k_head_dim as u32,
+            ro,
+            rw,
+            rt,
+            adj,
+        ];
         ops.push((
             km.0,
             km.2,
-            [
-                km.1.width,
-                layer.kv_heads as u32,
-                layer.k_head_dim as u32,
-                ro,
-                rw,
-                rt,
-                adj,
-            ],
+            k_meta,
             sc.as_slice(),
             k_src.as_slice(),
             k_dst.as_slice(),
         ));
-        ops.push((
-            km.3,
-            km.5,
-            [
+        if let Some((v_src, v_dst)) = v_rows {
+            let v_meta = [
                 km.4.width,
                 layer.kv_heads as u32,
                 layer.v_head_dim as u32,
@@ -518,13 +622,23 @@ pub(crate) fn try_shift_layers(
                 0,
                 0,
                 0,
-            ],
-            &[],
-            v_src.as_slice(),
-            v_dst.as_slice(),
-        ));
+            ];
+            ops.push((km.3, km.5, v_meta, &[], v_src.as_slice(), v_dst.as_slice()));
+        }
     }
     Ok(runner.kv_bulk(KvBulkOp::Shift(&ops))?)
+}
+
+fn run_len(info: &KeptInfo, table: Option<&[u32]>, pos: usize, end: usize) -> usize {
+    let rem = end - pos;
+    if is_contiguous(info, table) {
+        rem
+    } else if info.interleaved {
+        1
+    } else {
+        let page = info.page_rows as usize;
+        rem.min(page - pos % page)
+    }
 }
 
 fn collect_dl_spans<'a>(
@@ -537,15 +651,7 @@ fn collect_dl_spans<'a>(
     let row_bytes = info.width as usize * fmt.bytes();
     let mut pos = range.start;
     while pos < range.end {
-        let remaining = range.end - pos;
-        let take = if is_contiguous(info, table) {
-            remaining
-        } else if info.interleaved {
-            1
-        } else {
-            let page = info.page_rows as usize;
-            remaining.min(page - pos % page)
-        };
+        let take = run_len(info, table, pos, range.end);
         let device = phys_row(seq_slot, pos, info, table) * row_bytes;
         let (head, tail) = dst.split_at_mut(take * row_bytes);
         out.push((slot, device, head));
@@ -564,15 +670,7 @@ fn collect_ul_spans<'a>(
     let row_bytes = info.width as usize * fmt.bytes();
     let mut pos = range.start;
     while pos < range.end {
-        let remaining = range.end - pos;
-        let take = if is_contiguous(info, table) {
-            remaining
-        } else if info.interleaved {
-            1
-        } else {
-            let page = info.page_rows as usize;
-            remaining.min(page - pos % page)
-        };
+        let take = run_len(info, table, pos, range.end);
         let device = phys_row(seq_slot, pos, info, table) * row_bytes;
         let host = (pos - range.start) * row_bytes;
         out.push((slot, device, &src[host..host + take * row_bytes]));
@@ -594,26 +692,24 @@ pub(crate) fn batch_download_layers(
     }
     let mut spans = Vec::new();
     for ((km, kb), vb) in meta.iter().zip(k_bufs.iter_mut()).zip(v_bufs.iter_mut()) {
-        let (krb, vrb) = (
-            km.1.width as usize * km.2.bytes(),
-            km.4.width as usize * km.5.bytes(),
-        );
-        let k_len = range.len() * krb;
-        let v_len = range.len() * vrb;
+        let krb = km.1.width as usize * km.2.bytes();
         collect_dl_spans(
             (km.0, &km.1, km.2),
             at,
             range.clone(),
-            &mut kb[row_off * krb..row_off * krb + k_len],
+            &mut kb[row_off * krb..(row_off + range.len()) * krb],
             &mut spans,
         );
-        collect_dl_spans(
-            (km.3, &km.4, km.5),
-            at,
-            range.clone(),
-            &mut vb[row_off * vrb..row_off * vrb + v_len],
-            &mut spans,
-        );
+        if km.0 != km.3 {
+            let vrb = km.4.width as usize * km.5.bytes();
+            collect_dl_spans(
+                (km.3, &km.4, km.5),
+                at,
+                range.clone(),
+                &mut vb[row_off * vrb..(row_off + range.len()) * vrb],
+                &mut spans,
+            );
+        }
     }
     if runner.kv_bulk(KvBulkOp::Download(&mut spans))? {
         return Ok(());
@@ -637,10 +733,7 @@ pub(crate) fn batch_upload_layers(
     }
     let mut spans = Vec::new();
     for (li, km) in meta.iter().enumerate() {
-        let (krb, vrb) = (
-            km.1.width as usize * km.2.bytes(),
-            km.4.width as usize * km.5.bytes(),
-        );
+        let krb = km.1.width as usize * km.2.bytes();
         collect_ul_spans(
             (km.0, &km.1, km.2),
             at,
@@ -648,13 +741,16 @@ pub(crate) fn batch_upload_layers(
             &k_bufs[li][..range.len() * krb],
             &mut spans,
         );
-        collect_ul_spans(
-            (km.3, &km.4, km.5),
-            at,
-            range.clone(),
-            &v_bufs[li][..range.len() * vrb],
-            &mut spans,
-        );
+        if km.0 != km.3 {
+            let vrb = km.4.width as usize * km.5.bytes();
+            collect_ul_spans(
+                (km.3, &km.4, km.5),
+                at,
+                range.clone(),
+                &v_bufs[li][..range.len() * vrb],
+                &mut spans,
+            );
+        }
     }
     if runner.kv_bulk(KvBulkOp::Upload(&spans))? {
         return Ok(());
@@ -683,7 +779,11 @@ pub(crate) fn stream_bulk_layers(
     let splits = (worker_count(meta.len() * 4, max_threads) / meta.len().max(1)).max(1);
     for (li, km) in meta.iter().enumerate() {
         k_stage[li].resize(count * km.1.width as usize * km.2.bytes(), 0);
-        v_stage[li].resize(count * km.4.width as usize * km.5.bytes(), 0);
+        if km.0 == km.3 {
+            v_stage[li].clear();
+        } else {
+            v_stage[li].resize(count * km.4.width as usize * km.5.bytes(), 0);
+        }
     }
     batch_download_layers(runner, meta, at, sr, (k_stage, v_stage), 0)?;
     let mut jobs: Vec<(usize, &mut [u8])> = Vec::with_capacity(meta.len() * splits);
@@ -729,17 +829,52 @@ pub(crate) fn stage_merge_download(
     let start = if need_init { s } else { s + m };
     let end = if with_window { c_max } else { s + m + h };
     for (li, km) in meta.iter().enumerate() {
-        let (krb, vrb) = (
-            km.1.width as usize * km.2.bytes(),
-            km.4.width as usize * km.5.bytes(),
-        );
+        let krb = km.1.width as usize * km.2.bytes();
         k_in[li].resize(dl_rows * krb, 0);
-        v_in[li].resize(dl_rows * vrb, 0);
         k_out[li].resize(up_rows * krb, 0);
-        v_out[li].resize(up_rows * vrb, 0);
+        if km.0 == km.3 {
+            v_in[li].clear();
+            v_out[li].clear();
+        } else {
+            let vrb = km.4.width as usize * km.5.bytes();
+            v_in[li].resize(dl_rows * vrb, 0);
+            v_out[li].resize(up_rows * vrb, 0);
+        }
     }
     batch_download_layers(runner, meta, at, start..end, (k_in, v_in), 0)?;
     Ok(())
+}
+
+/// Copies and `-H`-rotates window K+V into bulk output slices.
+pub(crate) fn shift_win_bulk(
+    (k_in, v_in): (&[u8], &[u8]),
+    (k_out, v_out): (&mut [u8], &mut [u8]),
+    (ki, kf, vi, vf): (&KeptInfo, DType, &KeptInfo, DType),
+    cfg: &BoundedKvConfig,
+    layer: &GlobalKvLayer,
+    rope: Option<&RopeTables>,
+    need_init: bool,
+) {
+    let (m, w, h) = (cfg.merged, cfg.window, cfg.slack);
+    let (k_rb, v_rb) = (
+        ki.width as usize * kf.bytes(),
+        vi.width as usize * vf.bytes(),
+    );
+    let win_base = if need_init { m + h } else { h };
+    k_out.copy_from_slice(&k_in[win_base * k_rb..(win_base + w) * k_rb]);
+    if let Some(rt) = rope {
+        rotate_k_raw(
+            k_out,
+            ki.width as usize,
+            kf,
+            layer,
+            &rt.spec,
+            &rt.shift_neg_h,
+        );
+    }
+    if !v_out.is_empty() {
+        v_out.copy_from_slice(&v_in[win_base * v_rb..(win_base + w) * v_rb]);
+    }
 }
 
 /// Bulk-uploads merged pool and optional shifted window rows.

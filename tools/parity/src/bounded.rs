@@ -1,10 +1,12 @@
 //! End-to-end bounded KV engine, compaction, and batch tests.
 
+pub use crate::bounded_guards::{bounded_check_presets, bounded_check_rewrite_guards};
 use tessera_engine::testing::{host_settings, row};
 use tessera_engine::{
     Allowed, Batch, BoundedKvConfig, BoundedKvMode, Compute, Engine, Event, Fair, Graph, Launch,
     Op, Pins, Recipe, Request, Role, Row, Sampling, Weight, form::BF16_FORM,
 };
+use tessera_graph::Pairs;
 use tessera_lower::{Device, Platform, Settings};
 use tessera_run_device::testing::runs;
 use tessera_testkit::max_abs_diff;
@@ -171,6 +173,27 @@ pub fn bounded_reuse_prefix(m: Setup) {
     }
 }
 
+/// Compacts a NoPE aliased MLA model past `C_max`.
+pub fn bounded_compact_nope(m: Setup) {
+    let rows: Vec<Row> = (0..400)
+        .map(|i| row(0, ((i * 7 + 3) % 60 + 1) as u32, i as u32))
+        .collect();
+    let full = open_w(&m, &host_settings(), None).global_kv_bytes();
+    for mode in [BoundedKvMode::Streaming, BoundedKvMode::Merge] {
+        let mut e = open_w(&m, &host_settings(), Some(frame(mode)));
+        let bp = e.bounded_plan().unwrap();
+        assert!(
+            bp.layers
+                .iter()
+                .all(|l| l.k_kept == l.v_kept && l.rope.is_none())
+        );
+        let (logits, vocab) = e.last_logits(&rows).unwrap();
+        let st = e.bounded_stats(0).unwrap();
+        assert!(logits.len() == vocab && logits.iter().all(|v| v.is_finite()));
+        assert!(st.t_true == 400 && st.compactions >= 2 && st.global_kv_bytes * 8 == full);
+    }
+}
+
 /// Checks `Role::SlotBias` gating and fast `sm_121` attention selection.
 pub fn bounded_bias_gate(graphs: [(&str, Graph); 3]) {
     let mk = |mode, bias_scale| BoundedKvConfig {
@@ -223,10 +246,16 @@ pub fn bounded_bias_gate(graphs: [(&str, Graph); 3]) {
                 .iter()
                 .filter(|n| matches!(&n.op, Op::Attend(a) if a.slot_bias))
                 .count();
-            assert!(eng.bounded_plan().is_some() && has(Role::FramePositions), "{name}");
+            assert!(
+                eng.bounded_plan().is_some() && has(Role::FramePositions),
+                "{name}"
+            );
             assert_eq!(has(Role::SlotBias), want, "{name}");
             assert_eq!(biased > 0, want, "{name}");
-            assert!(g.dims.iter().any(|d| d.name.as_str() == "FrameContext"), "{name}");
+            assert!(
+                g.dims.iter().any(|d| d.name.as_str() == "FrameContext"),
+                "{name}"
+            );
 
             let dec = rules(&eng, Launch::Decode(1));
             let fast = !want;
@@ -244,5 +273,24 @@ pub fn bounded_bias_gate(graphs: [(&str, Graph); 3]) {
                 _ => unreachable!(),
             }
         }
+    }
+}
+
+/// Checks aliased MLA kept ownership and rotary geometry.
+pub fn bounded_check_mla_plan(g: &Graph, want: (usize, usize, usize, Pairs)) {
+    let eng = Engine::open_bounded(
+        g.clone(),
+        2048,
+        &Recipe::default(),
+        &host_settings(),
+        frame(BoundedKvMode::Merge),
+    )
+    .unwrap();
+    let bp = eng.bounded_plan().unwrap();
+    assert!(!bp.layers.is_empty());
+    for l in &bp.layers {
+        assert_eq!(l.k_kept, l.v_kept);
+        let r = l.rope.expect("mla rope spec");
+        assert_eq!((r.offset, r.width, r.turned, r.pairs), want);
     }
 }
