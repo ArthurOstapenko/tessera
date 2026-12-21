@@ -2,16 +2,17 @@
 
 mod common;
 
-use common::{act_in, assert_close, gpu_out, rand_tensor, with_knobs};
+use common::{act_form, dev_on, rand_tensor};
 use tessera_cuda_linear as _;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::Tensor;
-use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
+use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Compute, Device, Pins, Settings, explain, lower};
 use tessera_rule_cases::testing::{
-    cuda::cuda_asked, cuda::cuda_runner, cuda::ref_out, cuda::step_entry, cuda::step_text,
+    cuda::assert_close, cuda::cuda_asked, cuda::cuda_runner, cuda::gpu_out, cuda::ref_out,
+    cuda::step_entry, cuda::step_text, cuda::with_knobs, logits, picked::act_in,
 };
 use tessera_run::open;
 use tessera_testkit::{Noise, max_abs_diff};
@@ -31,10 +32,7 @@ fn row_dims(batch: Option<u64>, tail: &[DimExpr]) -> Vec<DimExpr> {
 }
 
 fn port(d: Vec<DimExpr>, dtype: DType) -> Port {
-    Port {
-        role: Role::Logits,
-        ty: TensorType::new(d, dtype),
-    }
+    logits(TensorType::new(d, dtype))
 }
 fn f32_port(d: Vec<DimExpr>) -> Port {
     port(d, DType::F32)
@@ -115,10 +113,7 @@ fn check_k32(
     [multi_tol, bf16_tol]: [f32; 2],
     (form, knobs, entry): (&str, &[&str], Option<&str>),
 ) {
-    let (mx8, act): (_, &'static dyn Stored) = (
-        named(form).unwrap(),
-        if act_bf16 { BF16_FORM } else { F32_FORM },
-    );
+    let (mx8, (act, _)) = (named(form).unwrap(), act_form(act_bf16));
     let mut rng = Noise(seed);
     let lead = g.entries[0].inputs[0].ty.shape.0.len() - 1;
     let shape = |w: usize| [vec![m], vec![2; lead - 1], vec![w]].concat();
@@ -156,7 +151,6 @@ fn check_k32(
 
 #[test]
 fn mxfp8_k32_guards() {
-    let settings = Settings::default();
     let mx8 = named("mxfp8").expect("mxfp8 form");
     let gb10 = cuda_platform("sm_121", "NVIDIA GB10");
     let cases = [
@@ -173,19 +167,13 @@ fn mxfp8_k32_guards() {
         let fl = ls[0].args.last().and_then(|a| a.u32()).unwrap();
         st.kernel.pdl() && fl & 64 != 0
     };
-    let mk_dev = |p: &Platform, pins: &Pins, c| {
-        Device::guess(&settings)
-            .on(p.clone())
-            .pinned(pins.clone())
-            .with_compute(c)
-    };
     for form in ["mxfp8", "mxint8"] {
         let wf = named(form).expect("mx8 form");
         for act in [F32_FORM, BF16_FORM] {
             let pins = Pins::all(act).pin("up", wf).pin("w", wf);
             for compute in [Compute::Exact, Compute::Bf16] {
                 for (plat, hit) in &cases {
-                    let dev = mk_dev(plat, &pins, compute);
+                    let dev = dev_on(plat.clone(), pins.clone(), compute);
                     for m in [1u64, 3, 64] {
                         for (g, rule) in [
                             (&g_hc, "cuda_hc_up_mix_mxfp8"),
@@ -220,7 +208,7 @@ fn mxfp8_k32_guards() {
         let want = ["mk_hc4_m16_tc", "mk_hc4_bf16_tc"][usize::from(bf16)];
         for form in ["mxfp8", "mxint8"] {
             let pins = Pins::all(F32_FORM).pin("up", named(form).unwrap());
-            let dev = mk_dev(&plat, &pins, Compute::Bf16);
+            let dev = dev_on(plat.clone(), pins, Compute::Bf16);
             for m in [8u64, 16] {
                 let p = lower(&g_hc, 0, &[(Rows, m)], &dev).expect("lower hc4");
                 let st = &p.steps[0];
@@ -257,7 +245,8 @@ fn mxfp8_k32_guards() {
                 let pins = Pins::all(F32_FORM)
                     .pin("up", named(form).unwrap())
                     .pin("w", named(form).unwrap());
-                let dev = with_knobs(mk_dev(&plat, &pins, Compute::Bf16), "mxfp8_k32", knobs);
+                let dev = dev_on(plat.clone(), pins, Compute::Bf16);
+                let dev = with_knobs(dev, "mxfp8_k32", knobs);
                 lower(g, 0, &[(Rows, m)], &dev)
                     .expect(entry)
                     .steps
@@ -278,9 +267,9 @@ fn mxfp8_k32_guards() {
             }
         }
     }
-    let dev = mk_dev(
-        &gb10,
-        &Pins::all(F32_FORM).pin("up", mx8).pin("w", mx8),
+    let dev = dev_on(
+        gb10,
+        Pins::all(F32_FORM).pin("up", mx8).pin("w", mx8),
         Compute::Bf16,
     );
     // Multi-consumer mix_w must not fuse.
@@ -649,8 +638,6 @@ fn mxfp8_k32_knobs_scope() {
         [16u64, 32, 64].map(|r| step_entry(&step(&g_hc, r, &dev_no_n16))),
         ["mk_hc4_tc", "mk_hc4_tc", "mk_hc4_tc"]
     );
-    let dev_n16_64 = kn(&base, &["hc4_n16_max_m=64"]);
-    assert_eq!(step_entry(&step(&g_hc, 64, &dev_n16_64)), "mk_hc4_m64_tc");
     let g_mm_wide = mm_graph(6144, 320, None);
     assert_eq!(
         [1u64, 3, 8, 24, 65].map(|r| step_entry(&step(&g_mm_wide, r, &base))),

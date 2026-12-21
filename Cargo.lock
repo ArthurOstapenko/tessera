@@ -2547,6 +2547,7 @@ version = "0.1.0"
 dependencies = [
  "tessera-automod",
  "tessera-cuda-attention",
+ "tessera-cuda-int8",
  "tessera-cuda-linear",
  "tessera-device",
  "tessera-gpukit",

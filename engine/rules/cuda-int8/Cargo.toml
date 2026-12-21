@@ -4,12 +4,13 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "CUDA matmul for int8 and fp8 group weights and grouped MXFP4 MoE"
+description = "CUDA int8/fp8 group and batched matmul, grouped MXFP4 MoE and EP balance"
 
 [dependencies]
 tessera-cuda-linear = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
+tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
 
 [dev-dependencies]
@@ -17,7 +18,6 @@ tessera-device-linear = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-kernels = { workspace = true }
-tessera-linear = { workspace = true }
 tessera-rule-cases = { workspace = true }
 tessera-run = { workspace = true }
 tessera-run-device = { workspace = true }

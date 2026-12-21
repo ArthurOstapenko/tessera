@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Epi, act_in, assert_close, cuda_gb10, gpu_out, lin_graph};
+use common::{Epi, lin_graph};
 use std::path::Path;
 use std::slice::from_ref;
 use tessera_cuda_linear as _;
@@ -12,22 +12,19 @@ use tessera_graph::{DType, Dim, E8M0, Graph, PathSeg, TensorType};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Device, Pins, Shape, lower};
-use tessera_rule_cases::testing::cuda::{cuda_settings, ref_out, step_entry, step_text};
+use tessera_rule_cases::testing::cuda::{
+    assert_close, cuda_gb10, cuda_settings, gpu_out, ref_out, step_entry, step_text,
+};
+use tessera_rule_cases::testing::{logits, picked::act_in};
 use tessera_testkit::{Noise, Scratch, run};
-use tessera_trace::{EntryKind, Linear, Model, Port, Role};
+use tessera_trace::{EntryKind, Linear, Model, Role};
 
 fn chain_g(n: u64, k: u64, dt: DType) -> Graph {
     let m = Model::new(vec![Dim::bounded(Rows, 16)]);
     let wt = TensorType::new(vec![n.into(), k.into()], dt);
     let w = Linear::of(m.weight(&[PathSeg::Field("w".into())], wt));
     let ty = TensorType::new(vec![Rows.into(), k.into()], dt);
-    let [x] = m.entry(
-        EntryKind::Forward,
-        [Port {
-            role: Role::Logits,
-            ty,
-        }],
-    );
+    let [x] = m.entry(EntryKind::Forward, [logits(ty)]);
     m.finish([(Role::Logits, &x.rms(1e-5).matmul(&w))])
 }
 

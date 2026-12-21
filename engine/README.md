@@ -70,7 +70,7 @@ and tokens.
 <tr><td>&emsp;<a href="rules/cuda-fitq">cuda-fitq/</a></td><td>tessera-cuda-fitq</td><td>CUDA FITQ 1.0 dense and MoE kernels and lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-gqa256">cuda-gqa256/</a></td><td>tessera-cuda-gqa256</td><td>CUDA GQA-256 and D=512 GQA attention kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-head">cuda-head/</a></td><td>tessera-cuda-head</td><td>CUDA screened LM head: INT4 screen, exact BF16 pick</td></tr>
-<tr><td>&emsp;<a href="rules/cuda-int8">cuda-int8/</a></td><td>tessera-cuda-int8</td><td>CUDA matmul for int8 and fp8 group weights and grouped MXFP4 MoE</td></tr>
+<tr><td>&emsp;<a href="rules/cuda-int8">cuda-int8/</a></td><td>tessera-cuda-int8</td><td>CUDA int8/fp8 group and batched matmul, grouped MXFP4 MoE and EP balance</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-kernels">cuda-kernels/</a></td><td>tessera-cuda-kernels</td><td>CUDA kernel files and their lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-linear">cuda-linear/</a></td><td>tessera-cuda-linear</td><td>CUDA MXFP8 and linear lowering rules and kernels</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-mhc">cuda-mhc/</a></td><td>tessera-cuda-mhc</td><td>CUDA 4-stream mHC kernels, registered as lowering rules</td></tr>

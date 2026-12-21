@@ -1,9 +1,11 @@
-//! Fused SwiGLU activation + TMA-swizzled MXFP8 prefill prep matcher.
+//! Fused TMA-swizzled MXFP8 prefill prep: SwiGLU and prep chains.
 
-use super::{CudaMxfp8Prep, PrefillSite, pre_len};
+use super::{
+    CudaMxfp8Prep, PrefillSite, epi_supported, mm_kernel, pick_site, pre_len, split_red_draft,
+};
 use tessera_device::form_bf16;
 use tessera_graph::{Act, Stage};
-use tessera_linear::io::PrepSpec;
+use tessera_linear::{io::PrepSpec, match_mm_site};
 use tessera_lower::{Draft, Read, T, Term, Tree};
 
 fn match_clamp(tree: &Tree, t: T, lim: f32) -> Option<T> {
@@ -77,4 +79,40 @@ pub(super) fn swiglu_draft(tree: &Tree, s: &PrefillSite) -> Option<Draft> {
         [Read::Node(gate), Read::Node(up)],
         pre_len(m, k),
     ))
+}
+
+/// Fused TMA-swizzled prep chain paired with MXFP8 prefill matmul.
+pub fn fused_prep_mm(
+    tree: &Tree,
+    at: T,
+    make_prep: impl Fn(T, usize, usize) -> Option<Vec<Draft>>,
+) -> Option<Vec<Draft>> {
+    let mut out = Vec::new();
+    let mut add = |big: bool, pick: fn(&Tree, T) -> Option<PrefillSite>| -> Option<()> {
+        let Some((mut s, epi)) = match_mm_site(tree, at, pick) else {
+            return Some(());
+        };
+        if !epi_supported(tree, at, s.mat, &epi) {
+            return Some(());
+        }
+        let preps = make_prep(s.b.x, s.b.m, s.b.k)?;
+        let (p, c) = (preps.len().checked_sub(1)?, usize::from(!out.is_empty()));
+        s.inline_x = false;
+        let eo = (s.ks == 1).then_some(&epi);
+        let mut rd = vec![Read::Draft(p), Read::Node(s.b.w)];
+        if s.ks == 1 {
+            rd.extend(epi.other.into_iter().chain(epi.bias2).map(Read::Node));
+        }
+        let mm = Draft::new(mm_kernel(&s, big, s.ks, eo), rd, s.ks * s.b.m * s.b.n);
+        out.extend(preps.into_iter().chain([mm]).map(|d| d.choice(c)));
+        if s.ks > 1 {
+            let st = [s.ks, s.strip[1]];
+            let r = split_red_draft(true, s.b.m, s.b.n, st, &epi, p + 1, s.red_blk);
+            out.push(r.choice(c));
+        }
+        Some(())
+    };
+    add(false, |tr, m| pick_site(tr, m, false))?;
+    add(true, |tr, m| pick_site(tr, m, true))?;
+    (!out.is_empty()).then_some(out)
 }

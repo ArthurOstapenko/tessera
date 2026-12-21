@@ -1,7 +1,7 @@
 //! Lowering and CUDA parity tests for DeepSeek-V4.1 CUDA rules.
 
 use tessera_cuda_ds41 as _;
-use tessera_cuda_linear as _;
+use tessera_cuda_int8 as _;
 use tessera_hca as _;
 use tessera_kernels as _;
 use tessera_linear as _;

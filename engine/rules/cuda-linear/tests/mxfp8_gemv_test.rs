@@ -2,7 +2,6 @@
 
 mod common;
 
-use common::{act_in, assert_close, gpu_out, with_knobs};
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::slice::from_ref;
@@ -14,8 +13,8 @@ use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Device, Pins, Shape, lower};
 use tessera_rule_cases::testing::{
-    cuda::cuda_settings, cuda::cuda_sized, cuda::opt_bf16_x, cuda::ref_out, cuda::step_entry,
-    cuda::step_text,
+    cuda::assert_close, cuda::cuda_settings, cuda::cuda_sized, cuda::gpu_out, cuda::opt_bf16_x,
+    cuda::ref_out, cuda::step_entry, cuda::step_text, cuda::with_knobs, picked::act_in,
 };
 use tessera_testkit::graphs::{linear, push_relu2};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -206,8 +205,7 @@ fn cuda_mxint8_parity() {
     let Some(set) = cuda_settings() else { return };
     let (form, mut rng) = (named("mxint8").expect("mxint8 form"), Noise(0x1A78_0001));
     let dev = Device::guess(&set).pinned(Pins::all(form));
-    let mut tx = dev.clone();
-    tx.knobs.parse("fast_mm_mxfp8:mxint8_bf16_x=0").unwrap();
+    let tx = with_knobs(dev.clone(), "fast_mm_mxfp8", &["mxint8_bf16_x=0"]);
     for (k, n) in [(2048u64, 4096u64), (8192, 256), (4096, 2048), (288, 144)] {
         let g = linear(&[Dim::bounded(Rows, 1024)], k, n);
         let raw: Vec<f32> = (0..n * k).map(|_| rng.draw() * 0.5).collect();

@@ -1,13 +1,16 @@
 //! Packed NVFP4 group and row tails.
 mod common;
 
-use common::{act_in, assert_close, cuda_gb10, cuda_settings_strict, gpu_out, rand_tensor};
+use common::rand_tensor;
 use tessera_cuda_linear as _;
 use tessera_device_linear as _;
 use tessera_graph::{Dim, DimName::Rows};
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Compute, Device, Pins, lower};
-use tessera_rule_cases::testing::cuda::{opt_bf16_x, ref_out};
+use tessera_rule_cases::testing::cuda::{
+    assert_close, cuda_gb10, cuda_settings_strict, gpu_out, opt_bf16_x, ref_out, with_knobs,
+};
+use tessera_rule_cases::testing::picked::act_in;
 use tessera_testkit::{Noise, graphs::linear};
 
 #[test]
@@ -17,7 +20,7 @@ fn packed_rows() {
 }
 
 #[test]
-fn calibration_requires_opt_in() {
+fn calibration_opt_in() {
     let mut pins = Pins::default().pin("w", named("nvfp4").unwrap());
     let device = Device::default()
         .favoring("cuda_nvfp4_mm")
@@ -123,7 +126,7 @@ fn grouped_projections() {
             }
         }
         let base = device.clone().pinned(pins);
-        let multi = common::with_knobs(base.clone(), "nvfp4", &["multi=1"]);
+        let multi = with_knobs(base.clone(), "nvfp4", &["multi=1"]);
         let weights: Vec<_> = ns
             .iter()
             .map(|&n| rand_tensor(&mut rng, vec![n as usize, 256], 0.125, nv))

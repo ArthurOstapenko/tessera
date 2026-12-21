@@ -1,10 +1,9 @@
 //! Blackwell high-occupancy MXFP8 prefill prep and matmul rules.
 
-mod fused;
 mod multi;
-mod swiglu;
+mod prep;
 
-pub use fused::fused_prep_mm;
+pub use prep::fused_prep_mm;
 
 #[cfg(test)]
 pub(crate) use multi::check_multi_bounds;
@@ -762,7 +761,7 @@ fn pick_site(tree: &Tree, mat: T, big: bool) -> Option<PrefillSite> {
         && b.k >= 512
         && b.n <= tune.inline_max_n()
         && !has_siblings
-        && !(swiglu_prep && swiglu::has_swiglu(tree, b.x, b.m, b.k));
+        && !(swiglu_prep && prep::has_swiglu(tree, b.x, b.m, b.k));
     let opt = |v: Option<usize>| v.map(|x| x as u32);
     Some(PrefillSite {
         mat,
@@ -902,7 +901,7 @@ fn mm_kernel(s: &PrefillSite, big: bool, ks: usize, epi: Option<&Epi>) -> CudaMx
 fn with_prep(tree: &Tree, s: &PrefillSite, rest: Vec<Draft>) -> Vec<Draft> {
     let dims = (s.b.m, s.b.k, pre_len(s.b.m, s.b.k));
     let fold = hc_norm_fold(tree, s.b.x, dims).filter(|_| s.fold);
-    let swiglu = swiglu::swiglu_draft(tree, s).filter(|_| s.swiglu_prep);
+    let swiglu = prep::swiglu_draft(tree, s).filter(|_| s.swiglu_prep);
     let firsts = [Some(prep_draft(s)), fold, swiglu].into_iter().flatten();
     let way = |(c, first)| {
         std::iter::once(first)
