@@ -28,7 +28,7 @@ constexpr u32 TM_THREADS = 256u;
 #endif
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
 #define TM_BLK_DEF 2
-#elif TM_NT > 1
+#elif TM_NT > 1 || TM_K2 > 8u
 #define TM_BLK_DEF 2
 #else
 #define TM_BLK_DEF 4
@@ -330,12 +330,20 @@ extern "C" __global__ __launch_bounds__(TM_THREADS, TM_MIN_BLK) void tm_multi(
 #endif
 }
 #else
+static __device__ __forceinline__ float tm_swiglu_val(float g, float u, float clamp) {
+    if (clamp > 0.0f) {
+        g = fminf(g, clamp);
+        u = fmaxf(fminf(u, clamp), -clamp);
+    }
+    return (g / (1.0f + expf(-g))) * u;
+}
+
 // Fused SwiGLU rotated trellis decode matmul.
 extern "C" __global__ __launch_bounds__(TM_THREADS, TM_MIN_BLK) void tm_swiglu(
     const trellis::x_t* x,
     const u8* wg, const float* sug, const float* svg,
     const u8* wu, const float* suu, const float* svu,
-    trellis::y_t* out, float* part, u32* cnt, u32 m, u32 n, u32 k, u32 ks) {
+    trellis::y_t* out, float* part, u32* cnt, u32 m, u32 n, u32 k, u32 ks, float clamp) {
     TESSERA_PDL();
     __shared__ tm_smem sm;
     u32 nblk = n >> 7u, r0 = blockIdx.y * (8u * TM_NT);
@@ -359,7 +367,7 @@ extern "C" __global__ __launch_bounds__(TM_THREADS, TM_MIN_BLK) void tm_swiglu(
         float vg[4], vu[4];
         tm_sum_wht(pbg, ks, ps * 2u, sg, vg);
         tm_sum_wht(pbg + ps, ks, ps * 2u, su, vu);
-        for (u32 i = 0u; i < 4u; i++) vu[i] *= vg[i] / (1.0f + expf(-vg[i]));
+        for (u32 i = 0u; i < 4u; i++) vu[i] = tm_swiglu_val(vg[i], vu[i], clamp);
         trellis::store_y4(out + u64(r) * n + base, make_float4(vu[0], vu[1], vu[2], vu[3]));
     }
 #else
@@ -393,8 +401,7 @@ extern "C" __global__ __launch_bounds__(TM_THREADS, TM_MIN_BLK) void tm_swiglu(
             float vu[4]; trellis::load4(&sm.out[dr][lane << 2u], vu);
             trellis::wht128(vu, trellis::INV_SQRT128);
             for (u32 i = 0u; i < 4u; i++) {
-                float g = vg[ti][i];
-                vu[i] = (g / (1.0f + expf(-g))) * (vu[i] * su[i]);
+                vu[i] = tm_swiglu_val(vg[ti][i], vu[i] * su[i], clamp);
             }
             trellis::store_y4(out + u64(r0 + dr) * n + base, make_float4(vu[0], vu[1], vu[2], vu[3]));
         }

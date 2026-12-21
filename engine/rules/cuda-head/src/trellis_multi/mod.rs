@@ -72,6 +72,7 @@ tessera_lower::knob_table! {
             self.db,
             self.chunk,
             self.dual_stage,
+            self.clamp_bits,
         ),
         self.form.name(),
     )),
@@ -95,6 +96,7 @@ struct TrellisMulti {
     db: bool,
     chunk: u32,
     dual_stage: bool,
+    clamp_bits: u32,
     form: &'static dyn Stored,
 }
 
@@ -224,6 +226,7 @@ fn tm_launches(k: &TrellisMulti, step: &Step) -> Vec<Launch> {
             Arg::count(k.ns[0]),
             Arg::count(k.k),
             Arg::count(k.ks),
+            Arg::value(&f32::from_bits(k.clamp_bits)),
         ];
         return vec![Launch { args, shape }];
     }
@@ -305,15 +308,36 @@ fn sole_reader(tree: &Tree, t: T) -> Option<T> {
 fn trellis_site(tree: &Tree, at: T, max_rows: usize) -> Option<(Dense, [T; 2], T)> {
     let d = dense_pick(tree, at)?;
     let turn = d.turn?;
-    if !matches!(d.k2, 3 | 4 | 5 | 6 | 8)
-        || !matches!(d.book, 0 | 1 | 2 | 4)
-        || d.m == 0
-        || d.m > max_rows
-    {
+    let ok = match d.book {
+        0 | 1 | 2 | 4 => matches!(d.k2, 3 | 4 | 5 | 6 | 8),
+        3 => matches!(d.k2, 3 | 4 | 6 | 8 | 9),
+        5 => matches!(d.k2, 4 | 6 | 8 | 10 | 12),
+        _ => false,
+    };
+    if !ok || d.m == 0 || d.m > max_rows {
         return None;
     }
     let mat = find_matmul(tree, at, None, 8)?;
     Some((d, turn, mat))
+}
+
+fn pick_min_blocks(
+    tree: &Tree,
+    target: Target<'_>,
+    tune: MultiTune<'_>,
+    k2: u32,
+) -> Option<u32> {
+    let mb = tune.min_blocks().map(|v| v as u32);
+    if k2 > 8
+        && tree
+            .knobs
+            .at("cuda_trellis_multi", "min_blocks", &target)
+            .is_none()
+    {
+        mb.map(|v| v.min(2))
+    } else {
+        mb
+    }
 }
 
 fn pick_ks(n_total: usize, k: usize, swiglu: bool, tune: MultiTune<'_>) -> usize {
@@ -356,7 +380,37 @@ fn pick_ks(n_total: usize, k: usize, swiglu: bool, tune: MultiTune<'_>) -> usize
     best
 }
 
-fn match_swiglu(tree: &Tree, at: T, tune: MultiTune<'_>, max_rows: usize) -> Option<Draft> {
+fn match_up_clamp(tree: &Tree, t: T, lim: f32) -> Option<T> {
+    if tree.root(t) {
+        return None;
+    }
+    let &[inner] = tree.node(t).args.as_slice() else {
+        return None;
+    };
+    let ok = !tree.root(inner)
+        && sole_reader(tree, inner) == Some(t)
+        && matches!(
+            (&tree.node(t).term, &tree.node(inner).term),
+            (Term::Stage(Stage::Max(lo)), Term::Stage(Stage::Min(hi)))
+                | (Term::Stage(Stage::Min(hi)), Term::Stage(Stage::Max(lo)))
+                if *lo == -lim && *hi == lim
+        );
+    if !ok {
+        return None;
+    }
+    let &[src] = tree.node(inner).args.as_slice() else {
+        return None;
+    };
+    (sole_reader(tree, src) == Some(inner)).then_some(src)
+}
+
+fn match_swiglu(
+    tree: &Tree,
+    at: T,
+    target: Target<'_>,
+    tune: MultiTune<'_>,
+    max_rows: usize,
+) -> Option<Draft> {
     let node = tree.node(at);
     if node.term != Term::Stage(Stage::Mul) {
         return None;
@@ -376,14 +430,29 @@ fn match_swiglu(tree: &Tree, at: T, tune: MultiTune<'_>, max_rows: usize) -> Opt
         if cn.term != Term::Stage(Stage::Act(Act::Silu)) {
             continue;
         }
-        let g_out = cn.args[0];
-        if sole_reader(tree, g_out) != Some(cand) {
+        let g_in = cn.args[0];
+        if sole_reader(tree, g_in) != Some(cand) {
             continue;
         }
+        let (g_out, u_out, clamp) = match tree.node(g_in).term {
+            Term::Stage(Stage::Min(lim)) if !tree.root(g_in) && lim.is_finite() && lim > 0.0 => {
+                let &[g_src] = tree.node(g_in).args.as_slice() else {
+                    continue;
+                };
+                if sole_reader(tree, g_src) != Some(g_in) {
+                    continue;
+                }
+                let Some(u_src) = match_up_clamp(tree, other, lim) else {
+                    continue;
+                };
+                (g_src, u_src, lim)
+            }
+            _ => (g_in, other, 0.0f32),
+        };
         let Some((gd, [sug, svg], gmat)) = trellis_site(tree, g_out, max_rows) else {
             continue;
         };
-        let Some((ud, [suu, svu], umat)) = trellis_site(tree, other, max_rows) else {
+        let Some((ud, [suu, svu], umat)) = trellis_site(tree, u_out, max_rows) else {
             continue;
         };
         if gd.x != ud.x
@@ -417,11 +486,12 @@ fn match_swiglu(tree: &Tree, at: T, tune: MultiTune<'_>, max_rows: usize) -> Opt
             book: gd.book,
             x_bf16: gd.x_bf16,
             y_bf16,
-            min_blocks: tune.min_blocks().map(|v| v as u32),
+            min_blocks: pick_min_blocks(tree, target, tune, gd.k2),
             evict: tune.evict().map(|v| v as u32),
             db,
             chunk,
             dual_stage: tune.dual_stage() != 0,
+            clamp_bits: clamp.to_bits(),
             form: gd.form,
         };
         let reads = [gd.x, gd.w, sug, svg, ud.w, suu, svu].map(Read::Node);
@@ -484,7 +554,7 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if max_rows == 0 {
         return None;
     }
-    if let Some(d) = match_swiglu(tree, at, tune, max_rows.min(16)) {
+    if let Some(d) = match_swiglu(tree, at, target, tune, max_rows.min(16)) {
         return Some(vec![d]);
     }
     let group = find_group(tree, at, max_rows)?;
@@ -516,11 +586,12 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         book: first.book,
         x_bf16: first.x_bf16,
         y_bf16: first.y_bf16,
-        min_blocks: tune.min_blocks().map(|v| v as u32),
+        min_blocks: pick_min_blocks(tree, target, tune, first.k2),
         evict: tune.evict().map(|v| v as u32),
         db,
         chunk,
         dual_stage: tune.dual_stage() != 0,
+        clamp_bits: 0,
         form: first.form,
     };
     let mut draft = Draft::new(kernel, reads, first.m * ns[0]);
