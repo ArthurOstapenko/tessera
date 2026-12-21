@@ -4,6 +4,7 @@ use std::time::Duration;
 use tessera_device::resident::{Error, backend, persistent};
 use tessera_device::{Options, flatten};
 use tessera_engine_comm::{ArxLink, ArxMem};
+use tessera_engine_settings::progress::{Progress, Unit};
 use tessera_gpukit::backend::{Backend as Gpu, OnGpu};
 use tessera_gpukit::device::{Device, DeviceBuffer, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch};
@@ -12,7 +13,7 @@ use tessera_mem::DType;
 use tessera_run::{AddNorm, DirectStage, GatherOp, SliceOp, SplitSum, Sum};
 
 mod split;
-use split::{NormKernels, SplitKernels};
+use split::{NormKernels, SplitKernels, compile_tail, compile_wired, kernel_count};
 
 const KERNEL: &str = include_str!("arx.cu");
 const SPLIT_KERNEL: &str = include_str!("arx_split.cu");
@@ -306,7 +307,7 @@ where
     D: Device + Launch<Kernel = <D as Device>::Kernel>,
 {
     /// Compiles arx kernels on `ctx` over `link`.
-    pub fn on(ctx: &D, link: ArxLink, knobs: &Knobs) -> Result<Self, Error> {
+    pub fn on(ctx: &D, link: ArxLink, knobs: &Knobs, progress: &Progress) -> Result<Self, Error> {
         let options = Options {
             backend: backend::<D>()?,
             remote_kv: false,
@@ -344,13 +345,15 @@ where
         }
         let direct_stage =
             resolved.direct_stage && (mem.ranks as usize).saturating_mul(mem.lanes as usize) <= 128;
-        let wired = |base: &str| -> Result<[<D as Device>::Kernel; 3], Error> {
-            let k = |w: &str| ctx.compile(&text, &format!("tessera_arx_{base}_{w}"));
-            Ok([k("bf16")?, k("f32")?, k("fp8")?])
-        };
+        let step = progress.step(
+            "compiling kernels",
+            Unit::Items,
+            Some(kernel_count(resolved.split_phase)),
+        );
+        let wired = |b: &str| compile_wired(ctx, &text, b, &step);
         let one = wired("one")?;
         let one_bf16 = wired("one_bf16io")?;
-        let norm = NormKernels::compile(ctx, &text)?;
+        let norm = NormKernels::compile(ctx, &text, &step)?;
         let two = wired("two")?;
         let two_bf16 = wired("two_bf16io")?;
         let rs = wired("rs")?;
@@ -359,20 +362,18 @@ where
         let gr_bf16 = wired("gr_bf16io")?;
         let gr1 = wired("gr1")?;
         let gr1_bf16 = wired("gr1_bf16io")?;
-        let allgather = ctx.compile(&text, "tessera_arx_allgather")?;
-        let allgather_bf16 = ctx.compile(&text, "tessera_arx_allgather_bf16io")?;
-        let allgather_uneven = ctx.compile(&text, "tessera_arx_allgather_uneven")?;
-        let allgather_uneven_bf16 = ctx.compile(&text, "tessera_arx_allgather_uneven_bf16io")?;
-        let move_fwd = ctx.compile(&text, "tessera_arx_move_fwd")?;
+        let [allgather, allgather_bf16, allgather_uneven, allgather_uneven_bf16, move_fwd] =
+            compile_tail(ctx, &text, &step)?;
         let split = if resolved.split_phase {
             let mut split_text = flatten("arx_split.cu", SPLIT_KERNEL, &includes, &options)?.text;
             if !prefix.is_empty() {
                 split_text = format!("{prefix}{split_text}");
             }
-            Some(SplitKernels::compile(ctx, &split_text)?)
+            Some(SplitKernels::compile(ctx, &split_text, &step)?)
         } else {
             None
         };
+        step.finish();
         let state = DeviceBuffer::alloc(ctx, 64 + crate::TIMING_BYTES)?;
         let blocks = DeviceBuffer::alloc(ctx, 256)?;
         state.zero()?;
@@ -978,19 +979,18 @@ fn arx_err<T>(res: Result<T, Error>) -> Result<T, tessera_run::Error> {
     res.map_err(|e| tessera_run::Error::Sums(Box::new(e)))
 }
 
-struct Start<'a>(ArxLink, &'a Knobs);
+struct Start<'a>(ArxLink, &'a Knobs, &'a Progress);
 
 impl OnGpu for Start<'_> {
     type Out = Result<Box<dyn Sum>, Error>;
-
     fn on<D: Device + Launch<Kernel = <D as Device>::Kernel>>(self) -> Self::Out {
-        Ok(Box::new(Arx::on(cached_context::<D>()?, self.0, self.1)?))
+        Ok(Box::new(Arx::on(cached_context::<D>()?, self.0, self.1, self.2)?))
     }
 }
 
 /// Opens arx sums over `link` on the GPU `gpu` names.
-pub fn open(gpu: Option<Gpu>, link: ArxLink, knobs: &Knobs) -> Result<Box<dyn Sum>, Error> {
-    persistent(gpu, Start(link, knobs))
+pub fn open(gpu: Option<Gpu>, link: ArxLink, knobs: &Knobs, p: &Progress) -> Result<Box<dyn Sum>, Error> {
+    persistent(gpu, Start(link, knobs, p))
 }
 
 #[cfg(test)]

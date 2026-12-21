@@ -2881,6 +2881,7 @@ dependencies = [
  "tessera-automod",
  "tessera-device",
  "tessera-engine-comm",
+ "tessera-engine-settings",
  "tessera-gpukit",
  "tessera-lower",
  "tessera-mem",

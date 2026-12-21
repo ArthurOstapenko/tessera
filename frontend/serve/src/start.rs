@@ -845,10 +845,11 @@ where
         }
     };
     if options.ranks.follows() {
-        drain.close();
         let turns = Turns::new(options.seating());
         let followed = load(options, Slot::default(), &turns);
+        drain.close();
         drop(session);
+        let _ = serving.join();
         return followed.and(tessera_engine::close_gpu(&settings));
     }
     let (models, failed) = match spawn_all(options, SamplingSource::Auto) {

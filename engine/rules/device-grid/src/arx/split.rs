@@ -6,6 +6,7 @@ use super::{
 };
 use tessera_device::resident::Error;
 use tessera_engine_comm::ArxLink;
+use tessera_engine_settings::progress::Step;
 use tessera_gpukit::device::{Device, DeviceBuffer};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_mem::DType;
@@ -15,15 +16,55 @@ const TWO_NORM_MAX_WIDTH: usize = 8192;
 const ONE_PIECE_SLICE: usize = 256 << 10;
 const TWO_NORM_PIECES: usize = 16;
 
-fn compile_wired<D: Device>(ctx: &D, text: &str, base: &str) -> Result<[D::Kernel; 3], Error> {
-    let k = |w: &str| ctx.compile(text, &format!("tessera_arx_{base}_{w}"));
+/// Total ARX kernels compiled by `Arx::on`.
+pub(super) const fn kernel_count(split_phase: bool) -> u64 {
+    if split_phase { 71 } else { 53 }
+}
+
+pub(super) fn compile_tail<D: Device>(
+    ctx: &D,
+    text: &str,
+    step: &Step,
+) -> Result<[D::Kernel; 5], Error> {
+    Ok([
+        compile_one(ctx, text, "tessera_arx_allgather", step)?,
+        compile_one(ctx, text, "tessera_arx_allgather_bf16io", step)?,
+        compile_one(ctx, text, "tessera_arx_allgather_uneven", step)?,
+        compile_one(ctx, text, "tessera_arx_allgather_uneven_bf16io", step)?,
+        compile_one(ctx, text, "tessera_arx_move_fwd", step)?,
+    ])
+}
+
+pub(super) fn compile_one<D: Device>(
+    ctx: &D,
+    text: &str,
+    entry: &str,
+    step: &Step,
+) -> Result<D::Kernel, Error> {
+    let kernel = ctx.compile(text, entry)?;
+    step.advance(1);
+    Ok(kernel)
+}
+
+pub(super) fn compile_wired<D: Device>(
+    ctx: &D,
+    text: &str,
+    base: &str,
+    step: &Step,
+) -> Result<[D::Kernel; 3], Error> {
+    let k = |w: &str| compile_one(ctx, text, &format!("tessera_arx_{base}_{w}"), step);
     Ok([k("bf16")?, k("f32")?, k("fp8")?])
 }
 
-fn compile_pair<D: Device>(ctx: &D, text: &str, base: &str) -> Result<[[D::Kernel; 3]; 2], Error> {
+fn compile_pair<D: Device>(
+    ctx: &D,
+    text: &str,
+    base: &str,
+    step: &Step,
+) -> Result<[[D::Kernel; 3]; 2], Error> {
     Ok([
-        compile_wired(ctx, text, base)?,
-        compile_wired(ctx, text, &format!("{base}_bf16io"))?,
+        compile_wired(ctx, text, base, step)?,
+        compile_wired(ctx, text, &format!("{base}_bf16io"), step)?,
     ])
 }
 
@@ -37,11 +78,11 @@ pub(super) struct NormKernels<D: Device> {
 }
 
 impl<D: Device> NormKernels<D> {
-    pub(super) fn compile(ctx: &D, text: &str) -> Result<Self, Error> {
+    pub(super) fn compile(ctx: &D, text: &str, step: &Step) -> Result<Self, Error> {
         Ok(Self {
-            one: compile_pair(ctx, text, "one_norm")?,
-            two: compile_pair(ctx, text, "two_norm")?,
-            rs: compile_pair(ctx, text, "rs_norm")?,
+            one: compile_pair(ctx, text, "one_norm", step)?,
+            two: compile_pair(ctx, text, "two_norm", step)?,
+            rs: compile_pair(ctx, text, "rs_norm", step)?,
             scratch: None,
             retired: Vec::new(),
         })
@@ -114,18 +155,14 @@ pub(super) struct SplitKernels<D: Device> {
 }
 
 impl<D: Device> SplitKernels<D> {
-    pub(super) fn compile(ctx: &D, text: &str) -> Result<Self, Error> {
-        let wired = |base: &str| -> Result<[D::Kernel; 3], Error> {
-            let k = |w: &str| ctx.compile(text, &format!("tessera_arx_{base}_{w}"));
-            Ok([k("bf16")?, k("f32")?, k("fp8")?])
-        };
+    pub(super) fn compile(ctx: &D, text: &str, step: &Step) -> Result<Self, Error> {
         Ok(Self {
-            one_send: wired("one_send")?,
-            one_send_bf16: wired("one_send_bf16io")?,
-            one_wait: wired("one_wait")?,
-            one_wait_bf16: wired("one_wait_bf16io")?,
-            one_wait_norm: wired("one_wait_norm")?,
-            one_wait_norm_bf16: wired("one_wait_norm_bf16io")?,
+            one_send: compile_wired(ctx, text, "one_send", step)?,
+            one_send_bf16: compile_wired(ctx, text, "one_send_bf16io", step)?,
+            one_wait: compile_wired(ctx, text, "one_wait", step)?,
+            one_wait_bf16: compile_wired(ctx, text, "one_wait_bf16io", step)?,
+            one_wait_norm: compile_wired(ctx, text, "one_wait_norm", step)?,
+            one_wait_norm_bf16: compile_wired(ctx, text, "one_wait_norm_bf16io", step)?,
         })
     }
 }

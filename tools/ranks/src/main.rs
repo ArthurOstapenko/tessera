@@ -270,7 +270,13 @@ fn join(
             .fabric
             .as_ref()
             .ok_or("--sums arx needs --verbs or --ring")?;
-        let sum = tessera_frontend_comm::arx_sums(&mut *met, fabric, settings, &args.shape)?;
+        let sum = tessera_frontend_comm::arx_sums(
+            &mut *met,
+            fabric,
+            settings,
+            &args.shape,
+            &Default::default(),
+        )?;
         return Ok((met, Some(sum)));
     }
     if args.sums == Sums::Grid {

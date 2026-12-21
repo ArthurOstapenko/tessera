@@ -1,4 +1,6 @@
-use super::split::{can_rs_norm, can_split_sum, can_two_norm, norm_flags, one_norm_grid};
+use super::split::{
+    can_rs_norm, can_split_sum, can_two_norm, kernel_count, norm_flags, one_norm_grid,
+};
 use crate::arx::{SINGLE_CTA_BYTES, TWO_SHOT_BYTES, default_two_shot, resolve_knobs};
 use tessera_lower::Knobs;
 use tessera_mem::DType;
@@ -65,4 +67,5 @@ fn split_phase_eligibility() {
     assert_eq!(one_norm_grid(3 * 4096 * 2, SINGLE_CTA_BYTES, 3, 48), 1);
     assert_eq!(one_norm_grid(4 * 4096 * 2, SINGLE_CTA_BYTES, 4, 48), 1);
     assert_eq!(one_norm_grid(8 * 4096 * 2, SINGLE_CTA_BYTES, 8, 48), 8);
+    assert_eq!((kernel_count(false), kernel_count(true)), (53, 71));
 }

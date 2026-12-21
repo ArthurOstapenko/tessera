@@ -291,7 +291,7 @@ impl Ranks {
             return Err(format!("--rank {} needs --peers with it", self.rank));
         }
         let joining = progress.step("join ranks", Unit::Items, None);
-        let links = self.join_peers(settings, knobs, wait)?;
+        let links = self.join_peers(settings, knobs, wait, &joining.progress())?;
         joining.finish();
         Ok(Some(links))
     }
@@ -321,6 +321,7 @@ impl Ranks {
         settings: &Settings,
         knobs: &Knobs,
         wait: Option<Duration>,
+        progress: &Progress,
     ) -> Result<Links, String> {
         let _release = self.session.as_deref().map(ClaimRelease);
         if self.session.is_none()
@@ -369,7 +370,7 @@ impl Ranks {
             (Sums::Grid, Some(fabric)) => grid(&mut *met, fabric, settings, knobs)
                 .map(Grids::Sums)
                 .map_err(|e| e.to_string())?,
-            (Sums::Arx, Some(fabric)) => arx_sums(&mut *met, fabric, settings, knobs)
+            (Sums::Arx, Some(fabric)) => arx_sums(&mut *met, fabric, settings, knobs, progress)
                 .map(Grids::Sums)
                 .map_err(|e| e.to_string())?,
             (Sums::Grid | Sums::Arx, None) => {

@@ -150,6 +150,7 @@ pub fn arx_sums(
     fabric: &Fabric,
     settings: &Settings,
     knobs: &Knobs,
+    progress: &tessera_engine::progress::Progress,
 ) -> Result<Box<dyn Sum>, Box<dyn std::error::Error>> {
     let (rank, ranks) = (met.rank(), met.ranks());
     let pinning = tessera_engine::pinning(settings);
@@ -159,7 +160,7 @@ pub fn arx_sums(
         fabric.lanes(),
         roce::describe(fabric)
     );
-    Ok(arx::open(settings.gpu(), link, knobs)?)
+    Ok(arx::open(settings.gpu(), link, knobs, progress)?)
 }
 
 /// A recipe's resident grid, its sums over `fabric`.
