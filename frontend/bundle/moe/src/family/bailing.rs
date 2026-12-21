@@ -77,7 +77,10 @@ fn build(ask: &Ask, is_step: bool) -> Result<Built> {
 }
 
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
-    let cfg = parse_config(cut.json, cut.sized(256))?;
+    let mut cfg = parse_config(cut.json, cut.sized(256))?;
+    if cut.overrides.uses_tree_verify() {
+        cfg.base.tree_verify = true;
+    }
     let layers = cfg.base.stack.layers;
     from_streamed(
         cut,
