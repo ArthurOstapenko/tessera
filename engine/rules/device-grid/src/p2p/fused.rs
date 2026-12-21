@@ -47,6 +47,7 @@ pub(crate) struct P2pKnobs {
     pub lean_sum: bool,
     pub p2p_fast: bool,
     pub p2p_fast_sync: bool,
+    pub ce: (bool, usize, bool, bool, Option<usize>),
 }
 
 /// Chip-scoped knobs and one-shot cap. Protocols stay group-wide.
@@ -70,6 +71,13 @@ pub(crate) fn resolve_knobs(knobs: &Knobs, arch: &str) -> P2pKnobs {
         lean_sum: local.intel_lean_sum() != 0,
         p2p_fast: local.intel_p2p_fast() != 0,
         p2p_fast_sync: local.intel_p2p_fast_sync() != 0,
+        ce: (
+            group.p2p_ce() != 0,
+            group.p2p_ce_bytes(),
+            group.p2p_ce_i8() != 0,
+            group.p2p_ce_ring() != 0,
+            local.p2p_ce_grid(),
+        ),
     }
 }
 
@@ -177,6 +185,109 @@ pub(crate) const fn area_bytes(ranks: u32) -> usize {
 /// Ack array offset in one rank's IPC area.
 pub(crate) const fn ack_offset(ranks: u32) -> usize {
     2 * ranks as usize * SLOT_BYTES
+}
+
+/// Opens `P2pCe` when enabled by knobs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_ce<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
+    ctx: &D,
+    resolved: &P2pKnobs,
+    table: [u64; super::MAX_RANKS],
+    (areas, p2p_seq): (u64, u64),
+    (rank, ranks, collect_grid): (u32, u32, u32),
+) -> Result<Option<tessera_p2p_ce::P2pCe<D>>, Error> {
+    let (ce_on, min_bytes, prefer_i8, ring_mode, ce_grid) = resolved.ce;
+    if !ce_on {
+        return Ok(None);
+    }
+    tessera_p2p_ce::P2pCe::open(
+        ctx,
+        tessera_p2p_ce::CeConfig {
+            table,
+            areas,
+            p2p_seq,
+            base_seq: super::BASE,
+            max_bytes: MAX_BYTES,
+            slot_bytes: SLOT_BYTES,
+            ack_off: ack_offset(ranks) as u64,
+            rank,
+            ranks,
+            grid: ce_grid.map_or(collect_grid, |g| g as u32),
+            min_bytes,
+            prefer_i8,
+            ring_mode,
+        },
+    )
+}
+
+/// Drains pending `p2p_ce` WAR acks before SM-store reuse.
+pub(crate) fn drain_ce<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
+    p2p: &mut P2p<D>,
+) -> Result<(), Error> {
+    if p2p.ce_dirty {
+        if let Some(ce) = &p2p.p2p_ce {
+            ce.drain_war(&p2p.ctx, p2p.fault.device_ptr(), p2p.timeout_ticks)?;
+        }
+        p2p.ce_dirty = false;
+    }
+    Ok(())
+}
+
+/// Runs a `p2p_ce` op under `Schedule::Auto` and marks dirty.
+fn try_ce<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
+    p2p: &mut P2p<D>,
+    run: impl FnOnce(&tessera_p2p_ce::P2pCe<D>, &D, u64, u64) -> Result<bool, Error>,
+) -> Result<bool, Error> {
+    let hit = match (&p2p.p2p_ce, p2p.schedule) {
+        (Some(ce), Schedule::Auto) => {
+            run(ce, &p2p.ctx, p2p.fault.device_ptr(), p2p.timeout_ticks)?
+        }
+        _ => false,
+    };
+    p2p.ce_dirty |= hit;
+    Ok(hit)
+}
+
+/// Dispatches `all_reduce` to `p2p_ce` when enabled.
+pub(crate) fn ce_sum<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
+    p2p: &mut P2p<D>,
+    (from, to): (u64, u64),
+    elems: usize,
+    wire: DType,
+    bf16: bool,
+) -> Result<bool, Error> {
+    try_ce(p2p, |ce, c, f, t| {
+        ce.try_all_reduce(c, from, to, elems, wire, bf16, f, t)
+    })
+}
+
+/// Dispatches `reduce_scatter` to `p2p_ce` when enabled.
+pub(crate) fn ce_rs<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
+    p2p: &mut P2p<D>,
+    (from, to): (u64, u64),
+    (start, len, total): (u32, u32, u32),
+    wire: DType,
+    bf16: bool,
+) -> Result<bool, Error> {
+    let s = (start as usize, len as usize, total as usize);
+    try_ce(p2p, |ce, c, f, t| {
+        ce.try_reduce_scatter(c, from, to, s, wire, bf16, f, t)
+    })
+}
+
+/// Dispatches `gather_rows` to `p2p_ce` when enabled.
+pub(crate) fn ce_gr<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
+    p2p: &mut P2p<D>,
+    (from, to): (u64, u64),
+    (start, part, limit): (u32, u32, u32),
+    wire: DType,
+    bf16: bool,
+) -> Result<bool, Error> {
+    let s = (start as usize, part as usize, part as usize * p2p.ranks as usize);
+    Ok(limit == part
+        && try_ce(p2p, |ce, c, f, t| {
+            ce.try_gather_rows(c, from, to, s, wire, bf16, f, t)
+        })?)
 }
 
 // Both parities cover each slot a peer writes.
