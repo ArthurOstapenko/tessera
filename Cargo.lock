@@ -2306,6 +2306,7 @@ dependencies = [
  "minijinja",
  "serde",
  "serde_json",
+ "tessera-automod",
  "tessera-chat",
  "tessera-testkit",
 ]
