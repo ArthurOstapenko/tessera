@@ -1403,7 +1403,7 @@ function parallelSweepShape(ctx, regime, streams, filters, kernels, tried, bundl
       p.g.measured += 1;
       const spilled = p.g.fams.some((f) => {
         const key = spillKey(f);
-        return spillValue(m.spills_by_family, key) > spillValue(baseSpills, key);
+        return (m.spills_by_family[key] || 0) > (baseSpills[key] || 0);
       });
       if (spilled) continue;
       const curMs = familyMs(p.g.fams, mSpent).ms;

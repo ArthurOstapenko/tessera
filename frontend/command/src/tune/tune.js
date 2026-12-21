@@ -130,19 +130,6 @@ function spillKey(name) {
   return kernelFamily(String(name).replace(/[,_]rows=\d+\.\.\d+/g, ""));
 }
 
-function spillValue(map, fam) {
-  return map && Object.prototype.hasOwnProperty.call(map, fam) ? map[fam] : 0;
-}
-
-function setSpill(map, fam, value) {
-  Object.defineProperty(map, fam, {
-    value,
-    enumerable: true,
-    configurable: true,
-    writable: true,
-  });
-}
-
 function collectSpills(spent) {
   const byFamily = {};
   const details = new Map();
@@ -150,7 +137,7 @@ function collectSpills(spent) {
     if (isSyntheticKey(name) || !row || !row.attrs || !(row.attrs.local > 0)) continue;
     const fam = spillKey(name);
     const local = row.attrs.local;
-    if (local > spillValue(byFamily, fam)) setSpill(byFamily, fam, local);
+    if (!byFamily[fam] || local > byFamily[fam]) byFamily[fam] = local;
     const cur = details.get(fam) || {
       name: fam,
       local: 0,
@@ -177,7 +164,7 @@ function collectSpills(spent) {
 // The first family whose local bytes grew, or null.
 function newSpill(baseMap, candMap) {
   for (const [fam, local] of Object.entries(candMap || {})) {
-    const was = spillValue(baseMap, fam);
+    const was = (baseMap && baseMap[fam]) || 0;
     if (local > was) return { fam, a: was, b: local };
   }
   return null;
@@ -190,7 +177,7 @@ function spillReason(sp) {
 // Merges spill maps, keeping the largest local bytes.
 function mergeSpills(into, from) {
   for (const [fam, local] of Object.entries(from || {})) {
-    if (local > spillValue(into, fam)) setSpill(into, fam, local);
+    if (local > (into[fam] || 0)) into[fam] = local;
   }
   return into;
 }
