@@ -1,9 +1,10 @@
 //! Logit programs over answer, thinking and tool-call scopes.
 
 use crate::api::{Params, Refused, ToolChoice};
+use crate::guided::{Guides, Subspan};
 use tessera_chat::{Markers, ResponseParser};
 use tessera_engine::{
-    Allowed, Guide, Move, Penalties, Program, Scoped, Term, ThinkLimit, ThinkPhase, TokenSeq,
+    Allowed, Fault, Guide, Move, Penalties, Program, Scoped, Term, ThinkLimit, ThinkPhase, TokenSeq,
 };
 use tessera_tokenize::hf::Hf;
 
@@ -374,54 +375,173 @@ struct Close {
     prefix: Vec<u32>,
 }
 
+/// Whether `token` finishes any close sequence in the ring.
+fn closes_at(closes: &[Close], recent: &[u32], head: usize, token: u32) -> bool {
+    closes.iter().any(|c| {
+        if c.last != token || c.prefix.len() > head {
+            return false;
+        }
+        let mask = recent.len().saturating_sub(1);
+        c.prefix
+            .iter()
+            .rev()
+            .enumerate()
+            .all(|(i, &want)| recent[(head - 1 - i) & mask] == want)
+    })
+}
+
+enum ToolState {
+    WaitThinkClose {
+        closes: Vec<Close>,
+        recent: Vec<u32>,
+        head: usize,
+        prefix: Vec<u32>,
+        body: Option<Box<dyn Subspan>>,
+    },
+    ForcePrefix {
+        prefix: Vec<u32>,
+        pos: usize,
+        body: Option<Box<dyn Subspan>>,
+    },
+    ConstrainBody(Box<dyn Subspan>),
+    AfterCall,
+}
+
+impl Clone for ToolState {
+    fn clone(&self) -> Self {
+        match self {
+            Self::WaitThinkClose {
+                closes,
+                recent,
+                head,
+                prefix,
+                body,
+            } => Self::WaitThinkClose {
+                closes: closes.clone(),
+                recent: recent.clone(),
+                head: *head,
+                prefix: prefix.clone(),
+                body: body.as_deref().map(Subspan::fork),
+            },
+            Self::ForcePrefix { prefix, pos, body } => Self::ForcePrefix {
+                prefix: prefix.clone(),
+                pos: *pos,
+                body: body.as_deref().map(Subspan::fork),
+            },
+            Self::ConstrainBody(sub) => Self::ConstrainBody(sub.fork()),
+            Self::AfterCall => Self::AfterCall,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ToolGuide {
-    closes: Vec<Close>,
-    recent: Vec<u32>,
-    head: usize,
-    prefix: Vec<u32>,
-    pos: usize,
-    forcing: bool,
+    state: ToolState,
 }
 
 impl ToolGuide {
-    /// Whether `token` finishes any close sequence in the ring.
-    fn closes_at(&self, token: u32) -> bool {
-        self.closes.iter().any(|c| {
-            if c.last != token || c.prefix.len() > self.head {
-                return false;
-            }
-            let mask = self.recent.len().saturating_sub(1);
-            c.prefix
-                .iter()
-                .rev()
-                .enumerate()
-                .all(|(i, &want)| self.recent[(self.head - 1 - i) & mask] == want)
-        })
+    fn new(
+        closes: Vec<Close>,
+        ring: usize,
+        prefix: Vec<u32>,
+        body: Option<Box<dyn Subspan>>,
+    ) -> Self {
+        let mut guide = Self {
+            state: ToolState::AfterCall,
+        };
+        if closes.is_empty() {
+            guide.enter_prefix(prefix, body);
+        } else {
+            guide.state = ToolState::WaitThinkClose {
+                closes,
+                recent: vec![0; ring],
+                head: 0,
+                prefix,
+                body,
+            };
+        }
+        guide
+    }
+
+    fn enter_prefix(&mut self, prefix: Vec<u32>, body: Option<Box<dyn Subspan>>) {
+        self.state = ToolState::ForcePrefix {
+            prefix,
+            pos: 0,
+            body,
+        };
+    }
+
+    fn enter_body(&mut self, body: Option<Box<dyn Subspan>>) {
+        self.state = match body {
+            Some(sub) => ToolState::ConstrainBody(sub),
+            None => ToolState::AfterCall,
+        };
+        self.maybe_finish();
+    }
+
+    fn maybe_finish(&mut self) {
+        if let ToolState::ConstrainBody(sub) = &mut self.state
+            && sub.finished()
+        {
+            self.state = ToolState::AfterCall;
+        }
     }
 }
 
 impl Guide for ToolGuide {
-    fn allowed(&mut self) -> Result<Allowed, Box<dyn std::error::Error + Send + Sync>> {
-        if self.forcing && self.pos < self.prefix.len() {
-            Ok(Allowed::One(self.prefix[self.pos]))
-        } else {
-            Ok(Allowed::Any)
+    fn allowed(&mut self) -> Result<Allowed, Fault> {
+        match &mut self.state {
+            ToolState::WaitThinkClose { .. } | ToolState::AfterCall => Ok(Allowed::Any),
+            ToolState::ForcePrefix { prefix, pos, .. } => Ok(Allowed::One(prefix[*pos])),
+            ToolState::ConstrainBody(sub) => sub.allowed(),
         }
     }
 
-    fn accept(&mut self, token: u32) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        if !self.forcing {
-            if self.closes_at(token) {
-                self.forcing = true;
-            } else if let Some(mask) = self.recent.len().checked_sub(1) {
-                self.recent[self.head & mask] = token;
-                self.head += 1;
+    fn forced(&mut self) -> Vec<u32> {
+        let ToolState::ConstrainBody(sub) = &mut self.state else {
+            return Vec::new();
+        };
+        let ids = sub.forced();
+        self.maybe_finish();
+        ids
+    }
+
+    fn accept(&mut self, token: u32) -> Result<(), Fault> {
+        match &mut self.state {
+            ToolState::WaitThinkClose {
+                closes,
+                recent,
+                head,
+                ..
+            } => {
+                if closes_at(closes, recent, *head, token) {
+                    let prev = std::mem::replace(&mut self.state, ToolState::AfterCall);
+                    if let ToolState::WaitThinkClose { prefix, body, .. } = prev {
+                        self.enter_prefix(prefix, body);
+                    }
+                } else if let Some(mask) = recent.len().checked_sub(1) {
+                    recent[*head & mask] = token;
+                    *head += 1;
+                }
+                Ok(())
             }
-        } else if self.pos < self.prefix.len() {
-            self.pos += 1;
+            ToolState::ForcePrefix { prefix, pos, .. } => {
+                *pos += 1;
+                if *pos >= prefix.len() {
+                    let prev = std::mem::replace(&mut self.state, ToolState::AfterCall);
+                    if let ToolState::ForcePrefix { body, .. } = prev {
+                        self.enter_body(body);
+                    }
+                }
+                Ok(())
+            }
+            ToolState::ConstrainBody(sub) => {
+                sub.accept(token)?;
+                self.maybe_finish();
+                Ok(())
+            }
+            ToolState::AfterCall => Ok(()),
         }
-        Ok(())
     }
 
     fn fork(&self) -> Option<Box<dyn Guide>> {
@@ -429,14 +549,16 @@ impl Guide for ToolGuide {
     }
 }
 
-/// Builds a guide that forces a tool-call prefix for `params.tool_choice`.
+/// Builds a tool-call guide for `params.tool_choice`.
 pub(crate) fn tool_guide(
     parser: Option<&ResponseParser>,
     tokenizer: &Hf,
     params: &Params,
-) -> Result<Option<Box<dyn Guide>>, Refused> {
+    guides: Option<&dyn Guides>,
+    marks_data: bool,
+) -> Result<(Option<Box<dyn Guide>>, bool), Refused> {
     let name = match &params.tool_choice {
-        ToolChoice::Auto => return Ok(None),
+        ToolChoice::Auto => return Ok((None, false)),
         ToolChoice::Required => None,
         ToolChoice::Function(name) => Some(name.as_str()),
     };
@@ -477,13 +599,24 @@ pub(crate) fn tool_guide(
         0 => 0,
         n => n.next_power_of_two(),
     };
-    let forcing = closes.is_empty();
-    Ok(Some(Box::new(ToolGuide {
-        closes,
-        recent: vec![0; ring],
-        head: 0,
-        prefix,
-        pos: 0,
-        forcing,
-    })))
+    let mut body = None;
+    if !marks_data
+        && let Some(guides) = guides
+        && let Some(spec) = parser.tool_grammar()
+        && let Some(fl) = crate::tool_lark::build_forced_lark(
+            &spec,
+            &params.tools,
+            &params.tool_choice,
+            params.parallel_tool_calls,
+            |t| guides.special_id(t),
+        )
+    {
+        match guides.lark_subspan(&fl.grammar, fl.stop_on_accept) {
+            Ok(sub) => body = Some(sub),
+            Err(e) => eprintln!("tessera-tasks: strict tool grammar bypassed: {e}"),
+        }
+    }
+    let enforced = body.is_some();
+    let guide = ToolGuide::new(closes, ring, prefix, body);
+    Ok((Some(Box::new(guide)), enforced))
 }

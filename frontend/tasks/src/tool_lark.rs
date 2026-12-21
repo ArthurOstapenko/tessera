@@ -6,7 +6,6 @@ use std::fmt::Write;
 use tessera_chat::{ToolBody, ToolGrammar};
 
 /// Compiled Lark grammar for a forced tool call.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ForcedLark {
     pub(crate) grammar: String,
@@ -14,7 +13,6 @@ pub(crate) struct ForcedLark {
 }
 
 /// Builds a forced-tool Lark grammar for JSON-body tool dialects.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_forced_lark(
     spec: &ToolGrammar,
     tools: &[ToolSpec],

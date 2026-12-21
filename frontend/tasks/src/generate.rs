@@ -28,6 +28,10 @@ tessera_engine::metric!(
     pub(crate) STRICT_BYPASSED in TOOLS = Counter "tessera:strict_tools_bypassed_total",
     "Strict tool-call requests bypassed without grammar."
 );
+tessera_engine::metric!(
+    pub(crate) STRICT_ENFORCED in TOOLS = Counter "tessera:strict_tools_enforced_total",
+    "Strict tool-call requests enforced with grammar."
+);
 
 /// Work for the engine thread's batch, run between steps.
 pub type Command = Box<dyn FnOnce(&mut tessera_engine::Batch<'_>) + Send>;
@@ -375,7 +379,14 @@ impl Generate {
             }
             _ => params,
         };
-        if let Some(guide) = scopes::tool_guide(response, &self.tokenizer, forced)? {
+        let (tool_guide, enforced) = scopes::tool_guide(
+            response,
+            &self.tokenizer,
+            forced,
+            made_guides.map(Arc::as_ref),
+            self.marks_data(),
+        )?;
+        if let Some(guide) = tool_guide {
             guides.push(guide);
         }
         let mut think = scopes::think_limit(response, &self.tokenizer, params)?;
@@ -404,7 +415,11 @@ impl Generate {
             [prompt, reply.to_vec()].concat()
         };
         if reply.is_empty() && params.tools.iter().any(|t| t.strict && !t.name.is_empty()) {
-            STRICT_BYPASSED.add(1);
+            if enforced {
+                STRICT_ENFORCED.add(1);
+            } else {
+                STRICT_BYPASSED.add(1);
+            }
         }
         Ok(Request {
             tokens,
