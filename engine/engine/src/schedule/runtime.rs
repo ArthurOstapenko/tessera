@@ -80,7 +80,14 @@ impl Engine {
     /// As `chunk`, while `decoding` answers decode.
     pub(crate) fn chunk_at(&self, asked: Option<usize>, decoding: usize) -> usize {
         let target = self.target(decoding);
-        let mut rows = asked.unwrap_or_else(|| BatchKnobs::at(&self.device.knobs, target).rows());
+        let mut rows = asked.unwrap_or_else(|| {
+            let knob = BatchKnobs::at(&self.device.knobs, target).rows();
+            if self.device.knobs.at("batch", "rows", &target).is_none() {
+                self.row_bucket_ctx().prompt(knob)
+            } else {
+                knob
+            }
+        });
         if self.ring_chunk > 0 {
             rows = rows.min(self.ring_chunk);
         }
