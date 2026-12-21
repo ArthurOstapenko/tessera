@@ -156,13 +156,13 @@ fn drafts_follow_serve() {
             assert!(crate::check_remote(&r, "git+x").is_err(), "{k}");
         }
     }
-    let repo = tessera_testkit::scratch("git-remote-script");
-    std::fs::create_dir_all(&repo).unwrap();
+    let repo = tessera_testkit::Scratch::new("git-remote-script");
     std::fs::write(repo.join("recipe.toml"), format!("script=\"x.js\"\n{head}")).unwrap();
     let run = |a: &str| {
         let mut c = std::process::Command::new("git");
-        let o = c.arg("-C").arg(&repo).args(a.split(' ')).output().unwrap();
-        assert!(o.status.success(), "{a}");
+        let o = c.arg("-C").arg(&*repo).args(a.split(' ')).output().unwrap();
+        let why = String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success(), "{a}: {why}");
         String::from_utf8(o.stdout).unwrap()
     };
     let cmds = "init -q|add .|-c user.name=t -c user.email=t@t commit -qm x|rev-parse HEAD";

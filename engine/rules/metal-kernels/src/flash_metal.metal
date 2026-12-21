@@ -3,6 +3,8 @@
 
 using namespace metal;
 
+#include <tessera/1/num>
+
 #ifndef FM_THREADS
 #define FM_THREADS 256u
 #endif
@@ -43,20 +45,12 @@ static inline vec<E, 4> fm_load4_scaled(device const uchar *base, ulong off, flo
     }
 }
 
-static inline ushort fm_to_bf16(float v) {
-    uint bits = as_type<uint>(v);
-    uint lsb = (bits >> 16u) & 1u;
-    return ((bits & 0x7FFFFFFFu) > 0x7F800000u)
-        ? ushort((bits >> 16u) | 0x0040u)
-        : ushort((bits + 0x7FFFu + lsb) >> 16u);
-}
-
 template <uint OFMT>
 static inline void fm_store2(device uchar *base, ulong off, float v0, float v1) {
     if constexpr (OFMT == FM_F32) {
         *(device float2 *)(base + (off << 2u)) = float2(v0, v1);
     } else if constexpr (OFMT == FM_BF16) {
-        *(device ushort2 *)(base + (off << 1u)) = ushort2(fm_to_bf16(v0), fm_to_bf16(v1));
+        *(device ushort2 *)(base + (off << 1u)) = ushort2(to_bf16(v0), to_bf16(v1));
     } else {
         *(device half2 *)(base + (off << 1u)) = half2(clamp(float2(v0, v1), -65504.0f, 65504.0f));
     }
@@ -78,7 +72,7 @@ static inline void fm_store1(device uchar *base, ulong off, float v) {
     if constexpr (OFMT == FM_F32) {
         *(device float *)(base + (off << 2u)) = v;
     } else if constexpr (OFMT == FM_BF16) {
-        *(device ushort *)(base + (off << 1u)) = fm_to_bf16(v);
+        *(device ushort *)(base + (off << 1u)) = to_bf16(v);
     } else {
         *(device half *)(base + (off << 1u)) = half(clamp(v, -65504.0f, 65504.0f));
     }

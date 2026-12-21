@@ -3,6 +3,8 @@
 
 using namespace metal;
 
+#include <tessera/1/num>
+
 #ifndef MHCP_THREADS
 #define MHCP_THREADS 256u
 #endif
@@ -10,21 +12,6 @@ constant constexpr uint MHCP_WARPS = MHCP_THREADS >> 5u;
 
 static inline float mhcp_sigmoid(float x) {
     return 1.0f / (1.0f + exp(-x));
-}
-
-static inline float4 mhcp_load_gain4(device const uchar *g, ulong off, bool bf16) {
-    if (bf16) {
-        ushort4 u = *(device const ushort4 *)((device const ushort *)g + off);
-        return as_type<float4>(uint4(u) << 16u);
-    }
-    return *(device const float4 *)((device const float *)g + off);
-}
-
-static inline float mhcp_load_gain1(device const uchar *g, ulong off, bool bf16) {
-    if (bf16) {
-        return as_type<float>(uint(((device const ushort *)g)[off]) << 16u);
-    }
-    return ((device const float *)g)[off];
 }
 
 static inline float mhcp_group_sum(float v, threadgroup float *ws, uint sg, uint lane) {
@@ -140,8 +127,8 @@ static inline void mhcp_post_norm_body(
         }
         float inv = mhcp_inv_fast(s, o0, o1, ok, hidden, eps, ws, sg, lane);
         if (ok) {
-            float4 ga = mhcp_load_gain4(gain, off_g + c, bf);
-            float4 gb = mhcp_load_gain4(gain, off_g + c + 4u, bf);
+            float4 ga = load4(gain, off_g + c, bf);
+            float4 gb = load4(gain, off_g + c + 4u, bf);
             float4 r0 = o0 * inv, r1 = o1 * inv;
             *(device float4 *)(hn + off_h + c) = fma(r0, ga, r0);
             *(device float4 *)(hn + off_h + c + 4u) = fma(r1, gb, r1);
@@ -179,7 +166,7 @@ static inline void mhcp_post_norm_body(
     }
     for (ulong c = tid; c < hidden; c += MHCP_THREADS) {
         float rv = hyper_next[off_h + c] * inv;
-        float gv = mhcp_load_gain1(gain, off_g + c, bf);
+        float gv = load1(gain, off_g + c, bf);
         hn[off_h + c] = fma(rv, gv, rv);
     }
 }

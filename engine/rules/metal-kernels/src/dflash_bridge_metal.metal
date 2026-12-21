@@ -3,6 +3,8 @@
 
 using namespace metal;
 
+#include <tessera/1/num>
+
 #ifndef MDB_WARPS
 #define MDB_WARPS 4u
 #endif
@@ -18,19 +20,8 @@ constant constexpr uint MDB_RN_W = MDB_WARPS;
 #endif
 constant constexpr uint MDB_RN_THREADS = MDB_RN_W * 32u;
 
-static inline ushort mdb_to_bf16(float v) {
-    uint b = as_type<uint>(v);
-    if ((b & 0x7FFFFFFFu) > 0x7F800000u) return ushort((b >> 16u) | 0x0040u);
-    uint lsb = (b >> 16u) & 1u;
-    return ushort((b + 0x7FFFu + lsb) >> 16u);
-}
-
-static inline float mdb_from_bf16(ushort h) {
-    return as_type<float>(uint(h) << 16u);
-}
-
 static inline float mdb_round_bf16(float v) {
-    return mdb_from_bf16(mdb_to_bf16(v));
+    return from_bf16(to_bf16(v));
 }
 
 static inline float mdb_maybe_bf16(float x, bool round) {
@@ -44,32 +35,19 @@ static inline float4 mdb_round4(float4 v, bool round) {
         mdb_round_bf16(v.z), mdb_round_bf16(v.w));
 }
 
-static inline float mdb_ld1(device const uchar *p, ulong o, bool bf16) {
-    return bf16 ? mdb_from_bf16(((device const ushort *)p)[o])
-                : ((device const float *)p)[o];
-}
-
 static inline void mdb_st1(device uchar *p, ulong o, bool bf16, float v) {
     if (bf16) {
-        ((device ushort *)p)[o] = mdb_to_bf16(v);
+        ((device ushort *)p)[o] = to_bf16(v);
     } else {
         ((device float *)p)[o] = v;
     }
 }
 
-static inline float4 mdb_ld4(device const uchar *p, ulong o, bool bf16) {
-    if (bf16) {
-        ushort4 u = *(device const ushort4 *)((device const ushort *)p + o);
-        return as_type<float4>(uint4(u) << 16u);
-    }
-    return *(device const float4 *)((device const float *)p + o);
-}
-
 static inline void mdb_st4(device uchar *p, ulong o, bool bf16, float4 v) {
     if (bf16) {
         ushort4 u = ushort4(
-            mdb_to_bf16(v.x), mdb_to_bf16(v.y),
-            mdb_to_bf16(v.z), mdb_to_bf16(v.w));
+            to_bf16(v.x), to_bf16(v.y),
+            to_bf16(v.z), to_bf16(v.w));
         *(device ushort4 *)((device ushort *)p + o) = u;
         return;
     }
@@ -143,10 +121,10 @@ static inline void mdb_gate_apply(
     ulong q_off = ulong(base_row + 1u) * ulong(rank) + c;
     ulong sv_off = ulong(refine ? row : base_row) * ulong(rank) + c;
     ulong out_off = ulong(row) * ulong(rank) + c;
-    float4 qv = mdb_ld4(q, q_off, (flags & 1u) != 0u);
-    float4 sv = mdb_ld4(s, sv_off, (flags & 2u) != 0u);
-    float4 bv = mdb_ld4(bias, ulong(c), (flags & 4u) != 0u);
-    float4 vv = mdb_ld4(v, sv_off, (flags & 8u) != 0u);
+    float4 qv = load4(q, q_off, (flags & 1u) != 0u);
+    float4 sv = load4(s, sv_off, (flags & 2u) != 0u);
+    float4 bv = load4(bias, ulong(c), (flags & 4u) != 0u);
+    float4 vv = load4(v, sv_off, (flags & 8u) != 0u);
     bool a1 = (flags & 32u) != 0u;
     bool a2 = (flags & 64u) != 0u;
     bool sg = (flags & 128u) != 0u;
@@ -187,7 +165,7 @@ kernel void mdb_codes(
         bool ok = (id >= first) && ((id - first) < vocab);
         ulong cb_off = ok ? ulong(id - first) * ulong(width) : 0ul;
         for (uint c = tid * 4u; c < width; c += MDB_THREADS * 4u) {
-            float4 v = ok ? (mdb_ld4(codebook, cb_off + c, cb_bf16) * scale) : float4(0.0f);
+            float4 v = ok ? (load4(codebook, cb_off + c, cb_bf16) * scale) : float4(0.0f);
             mdb_st4(out, row_off + c, out_bf16, v);
         }
         return;
@@ -196,13 +174,13 @@ kernel void mdb_codes(
     threadgroup float ws[MDB_WARPS];
     float sq = 0.0f;
     for (uint c = tid * 4u; c < width; c += MDB_THREADS * 4u) {
-        float4 v = mdb_ld4(proj_in, row_off + c, proj_bf16);
+        float4 v = load4(proj_in, row_off + c, proj_bf16);
         sq += dot(v, v);
     }
     float tot = mdb_group_sum<MDB_WARPS>(sq, ws, tid >> 5u, tid & 31u);
     float inv = rsqrt(tot / float(width) + eps);
     for (uint c = tid * 4u; c < width; c += MDB_THREADS * 4u) {
-        float4 v = mdb_ld4(proj_in, row_off + c, proj_bf16);
+        float4 v = load4(proj_in, row_off + c, proj_bf16);
         mdb_st4(out, row_off + c, out_bf16, v * inv);
     }
 }
@@ -227,8 +205,8 @@ kernel void mdb_rms(
     threadgroup float ws[MDB_WARPS];
     float sum = 0.0f;
     for (uint c = tid * 4u; c < width; c += MDB_THREADS * 4u) {
-        float4 av = mdb_ld4(a, row_off + c, a_bf16);
-        float4 bv = mdb_ld4(b, row_off + c, b_bf16);
+        float4 av = load4(a, row_off + c, a_bf16);
+        float4 bv = load4(b, row_off + c, b_bf16);
         sum += mdb_maybe_bf16(av.x * bv.x, mid_bf16);
         sum += mdb_maybe_bf16(av.y * bv.y, mid_bf16);
         sum += mdb_maybe_bf16(av.z * bv.z, mid_bf16);
@@ -291,7 +269,7 @@ kernel void mdb_out(
     uint p = row / block;
     uint c = c4 << 2u;
     ulong raw_off = ulong(row) * ulong(hidden) + c;
-    float4 rv = mdb_ld4(raw, raw_off, (flags & 1u) != 0u);
+    float4 rv = load4(raw, raw_off, (flags & 1u) != 0u);
     bool out_bf16 = (flags & 8u) != 0u;
     if (t == 0u) {
         mdb_st4(out, raw_off, out_bf16, rv);
@@ -299,8 +277,8 @@ kernel void mdb_out(
     }
     uint d_row = p * (block - 1u) + (t - 1u);
     ulong d_off = ulong(d_row) * ulong(hidden) + c;
-    float s = mdb_ld1(rms, ulong(row), (flags & 2u) != 0u);
-    float4 dv = mdb_ld4(delta, d_off, (flags & 4u) != 0u);
+    float s = load1(rms, ulong(row), (flags & 2u) != 0u);
+    float4 dv = load4(delta, d_off, (flags & 4u) != 0u);
     bool mul_bf16 = (flags & 16u) != 0u;
     mdb_st4(out, raw_off, out_bf16, mdb_mul_add(rv, dv, s, mul_bf16, false));
 }
@@ -336,7 +314,7 @@ kernel void mdb_gpred(
     float4 v = float4(0.0f);
     if (id >= first && (id - first) < vocab) {
         ulong cb_off = ulong(id - first) * ulong(width) + c;
-        v = mdb_ld4(codebook, cb_off, (flags & 1u) != 0u);
+        v = load4(codebook, cb_off, (flags & 1u) != 0u);
         if ((flags & 4u) != 0u) v *= scale;
     }
     mdb_st4(out, ulong(row) * ulong(width) + c, (flags & 2u) != 0u, v);
@@ -373,25 +351,25 @@ kernel void mdb_rnorm(
     bool add_bf16 = (flags & 64u) != 0u;
     bool raw_sl_bf16 = (flags & 128u) != 0u;
 
-    float s = mdb_ld1(rms, ulong(raw_row), rms_bf16);
+    float s = load1(rms, ulong(raw_row), rms_bf16);
     ulong raw_base = ulong(raw_row) * ulong(hidden);
     ulong row_base = ulong(row) * ulong(hidden);
 
     threadgroup float ws[MDB_RN_W];
     float sq = 0.0f;
     for (uint c = tid * 4u; c < hidden; c += MDB_RN_THREADS * 4u) {
-        float4 rv = mdb_round4(mdb_ld4(raw, raw_base + c, raw_bf16), raw_sl_bf16);
-        float4 dv = mdb_ld4(delta, row_base + c, delta_bf16);
+        float4 rv = mdb_round4(load4(raw, raw_base + c, raw_bf16), raw_sl_bf16);
+        float4 dv = load4(delta, row_base + c, delta_bf16);
         float4 xv = mdb_mul_add(rv, dv, s, mul_bf16, add_bf16);
         sq += dot(xv, xv);
     }
     float tot = mdb_group_sum<MDB_RN_W>(sq, ws, tid >> 5u, tid & 31u);
     float inv = rsqrt(tot / float(hidden) + eps);
     for (uint c = tid * 4u; c < hidden; c += MDB_RN_THREADS * 4u) {
-        float4 rv = mdb_round4(mdb_ld4(raw, raw_base + c, raw_bf16), raw_sl_bf16);
-        float4 dv = mdb_ld4(delta, row_base + c, delta_bf16);
+        float4 rv = mdb_round4(load4(raw, raw_base + c, raw_bf16), raw_sl_bf16);
+        float4 dv = load4(delta, row_base + c, delta_bf16);
         float4 xv = mdb_mul_add(rv, dv, s, mul_bf16, add_bf16);
-        float4 wv = mdb_ld4(norm_w, ulong(c), w_bf16);
+        float4 wv = load4(norm_w, ulong(c), w_bf16);
         mdb_st4(out, row_base + c, out_bf16, xv * (inv * wv));
     }
 }
@@ -428,8 +406,8 @@ kernel void mdb_dot(
 
     float acc = 0.0f;
     for (uint c = lane * 4u; c < k; c += 128u) {
-        float4 xv = mdb_ld4(x, x_base + c, x_bf16);
-        float4 wv = mdb_ld4(w, w_base + c, w_bf16);
+        float4 xv = load4(x, x_base + c, x_bf16);
+        float4 wv = load4(w, w_base + c, w_bf16);
         acc += dot(xv, wv);
     }
     acc = simd_sum(acc);
@@ -480,7 +458,7 @@ kernel void mdb_gdot(
         device const uchar *w_ptr = table + ulong(w_row) * row_bytes;
         uint nib_off = 2u + ((lane & 7u) << 1u);
         for (uint c = lane * 4u; c < k; c += 128u) {
-            float4 xv = mdb_ld4(x, x_base + c, x_bf16);
+            float4 xv = load4(x, x_base + c, x_bf16);
             device const uchar *gp = w_ptr + ulong(c >> 5u) * 18ul;
             float sc = float(*(device const half *)gp);
             ushort pk = *(device const ushort *)(gp + nib_off);
@@ -491,7 +469,7 @@ kernel void mdb_gdot(
         device const uchar *w_ptr = table + ulong(w_row) * row_bytes;
         uint fp8_off = 4u + (lane << 2u);
         for (uint c = lane * 4u; c < k; c += 128u) {
-            float4 xv = mdb_ld4(x, x_base + c, x_bf16);
+            float4 xv = load4(x, x_base + c, x_bf16);
             device const uchar *gp = w_ptr + ulong(c >> 7u) * 132ul;
             float sc = *(device const float *)gp;
             uchar4 raw = uchar4(*(device const packed_uchar4 *)(gp + fp8_off));
@@ -501,8 +479,8 @@ kernel void mdb_gdot(
     } else {
         ulong w_base = ulong(w_row) * ulong(k);
         for (uint c = lane * 4u; c < k; c += 128u) {
-            float4 xv = mdb_ld4(x, x_base + c, x_bf16);
-            float4 wv = mdb_ld4(table, w_base + c, w_bf16);
+            float4 xv = load4(x, x_base + c, x_bf16);
+            float4 wv = load4(table, w_base + c, w_bf16);
             acc += dot(xv, wv);
         }
     }

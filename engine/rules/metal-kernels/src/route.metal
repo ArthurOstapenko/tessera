@@ -5,6 +5,8 @@
 
 using namespace metal;
 
+#include <tessera/1/num>
+
 #ifndef ROUTE_MAX_K
 #define ROUTE_MAX_K 32u
 #endif
@@ -25,30 +27,19 @@ static inline float mr_neg_inf() { return as_type<float>(0xff800000u); }
 static inline float mr_pos_inf() { return as_type<float>(0x7f800000u); }
 static inline float mr_nan() { return as_type<float>(0x7fc00000u); }
 
-static inline float mr_from_bf16(ushort h) {
-    return as_type<float>(uint(h) << 16u);
-}
-
-static inline ushort mr_to_bf16(float v) {
-    uint b = as_type<uint>(v);
-    if ((b & 0x7fffffffu) > 0x7f800000u) return ushort((b >> 16u) | 0x0040u);
-    uint lsb = (b >> 16u) & 1u;
-    return ushort((b + 0x7fffu + lsb) >> 16u);
-}
-
 static inline float mr_round_bf16(float v) {
-    return mr_from_bf16(mr_to_bf16(v));
+    return from_bf16(to_bf16(v));
 }
 
 static inline float mr_bias_at(device const uchar *bias, uint idx, uint bias_bf16) {
     return (bias_bf16 != 0u)
-        ? mr_from_bf16(((device const ushort *)bias)[idx])
+        ? from_bf16(((device const ushort *)bias)[idx])
         : ((device const float *)bias)[idx];
 }
 
 static inline float mr_score_at(device const float *scores, ulong idx, uint scores_bf16) {
     return (scores_bf16 != 0u)
-        ? mr_from_bf16(((device const ushort *)scores)[idx])
+        ? from_bf16(((device const ushort *)scores)[idx])
         : scores[idx];
 }
 
@@ -59,7 +50,7 @@ static inline float mr_add_bias(
 }
 
 static inline void mr_store_gate(device float *out_gates, ulong idx, float v, uint out_bf16) {
-    if (out_bf16 != 0u) ((device ushort *)out_gates)[idx] = mr_to_bf16(v);
+    if (out_bf16 != 0u) ((device ushort *)out_gates)[idx] = to_bf16(v);
     else out_gates[idx] = v;
 }
 
@@ -234,7 +225,7 @@ static inline void mr_wave_body(
         if (EXT_BF16 && scores_bf16 != 0u) {
             device const ushort *sp = ((device const ushort *)scores) + base + idx_base;
             #pragma unroll
-            for (uint i = 0u; i < 8u; i++) reg_sc[i] = mr_from_bf16(sp[i]);
+            for (uint i = 0u; i < 8u; i++) reg_sc[i] = from_bf16(sp[i]);
         } else {
             device const float *sp = scores + base + idx_base;
             float4 v0 = *(device const packed_float4 *)sp;

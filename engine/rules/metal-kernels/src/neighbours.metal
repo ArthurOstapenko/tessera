@@ -6,6 +6,8 @@
 
 using namespace metal;
 
+#include <tessera/1/num>
+
 static inline float nb_load_f32(device const uchar* base, ulong idx, uint fmt) {
     if (fmt == 0u) {
         return reinterpret_cast<device const float*>(base)[idx];
@@ -24,13 +26,7 @@ static inline void nb_store_f32(device uchar* base, ulong idx, float val, uint f
     if (fmt == 0u) {
         reinterpret_cast<device float*>(base)[idx] = val;
     } else if (fmt == 1u) {
-        uint bits = as_type<uint>(val);
-        uint lsb = (bits >> 16) & 1u;
-        uint rounded = bits + 0x7FFFu + lsb;
-        ushort bf = ((bits & 0x7FFFFFFFu) > 0x7F800000u)
-            ? ushort((bits >> 16) | 0x0040u)
-            : ushort(rounded >> 16);
-        reinterpret_cast<device ushort*>(base)[idx] = bf;
+        reinterpret_cast<device ushort*>(base)[idx] = to_bf16(val);
     } else {
         reinterpret_cast<device half*>(base)[idx] = half(val);
     }
