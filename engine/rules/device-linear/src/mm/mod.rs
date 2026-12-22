@@ -824,7 +824,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             mx8::int4_pick(
                 f,
                 (m, n, k),
-                x_bf16,
+                x_bf16 || tree.compute_at(mat) == Compute::Bf16,
                 &tree.chip,
                 (i4.wide_rows(), i4.tall_rows()),
                 set,

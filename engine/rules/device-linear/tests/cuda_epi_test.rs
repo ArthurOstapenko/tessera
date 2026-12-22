@@ -280,21 +280,62 @@ fn cuda_dense_parity() {
         let sh = (k, n, m, mode, x_bf16, y_bf16);
         dense_parity(&set, &plat, form, w, sh, want, &mut rng);
     }
-    // Nonzero finite-range checks across r8, r16, and split-K.
-    let (i4, xb0) = (named("int4_g32").unwrap(), 2.0f32.powi(123));
-    let sc0 = 2.0f32.powi(-14);
+    // Randomized F32-X int4_g32 r16/r16_sk parity under Compute::Bf16.
+    let i4 = named("int4_g32").unwrap();
     let d0 = Device::default().on(plat.clone()).pinned(Pins::all(i4));
     let d0 = d0.favoring("fast_mm").requiring_favored(true);
-    for (m, k, xb, x_val, sc_val, ks, want) in cases![
-        (3usize, 1024usize, true, xb0, sc0, 1u32, g8); (12, 1024, true, xb0, sc0, 1, r16);
-        (12, 3072, true, xb0, -1.5 * sc0, 4, r16s); (12, 1024, true, xb0, 0.0f32, 1, r16);
-        (12, 1024, false, 65536.0f32, 1.0f32, 1, g8); (12, 1024, false, 2.0f32.powi(-26), 1.0, 1, g8);
-        (3, 1024, false, 1e37f32, 0.0f32, 1, g8)
+    let d_bf16 = d0.clone().with_compute(tessera_lower::Compute::Bf16);
+    for (k, n, m, mode, ks, want) in cases![
+        (768u64, 2048u64, 12u64, 0u8, 1u32, r16); (3072, 2048, 16, 8 | 16, 1, r16);
+        (3072, 512, 16, 1, 4, r16s); (1280, 2048, 16, 0, 1, r16)
+    ] {
+        let base_g = with_epi(linear(&[Dim::bounded(Rows, 64)], k, n), mode);
+        let mut pins = Pins::all(i4);
+        if (mode & 16) != 0 {
+            pins = pins.pin("bias", BF16_FORM);
+        }
+        let dev = tuned(
+            d_bf16.clone().pinned(pins),
+            &[&format!("fast_mm_int4_sk:splits={ks}")],
+        );
+        let pl = lower(&base_g, 0, &[(Rows, m)], &dev).unwrap();
+        assert_eq!(pl.steps.len(), 1 + (ks > 1) as usize);
+        assert_eq!(pl.steps[0].kernel.source().entry(), want);
+        let (mu, nu) = (m as usize, n as usize);
+        let mut ws = vec![floats_weight(i4, vec![nu, k as usize], 0.5, &mut rng)];
+        let mut ins = vec![x_pair(mu, k as usize, false, &mut rng)];
+        if (mode & 16) != 0 {
+            let bias = BF16_FORM.roundtrip(&draw(nu, 0.25, &mut rng));
+            ws.push((
+                Tensor::f32(vec![nu], bias.clone()),
+                Weight::Packed(BF16_FORM, BF16_FORM.pack(&bias)),
+            ));
+        }
+        if matches!(mode & 15, 1 | 8) {
+            ins.push(same(vec![mu, nu], 0.5, &mut rng));
+        }
+        let (cos, _) = parity(&set, pl, &base_g, &ws, &ins, false);
+        assert!(
+            cos.is_finite() && cos >= 0.9999,
+            "{want} f32x {m}x{n}x{k}: cos={cos}"
+        );
+    }
+    // Nonzero finite-range checks across r8, r16, and split-K.
+    let xb0 = 2.0f32.powi(123);
+    let sc0 = 2.0f32.powi(-14);
+    for (m, k, xb, use_bf16, x_val, sc_val, ks, want) in cases![
+        (3usize, 1024usize, true, false, xb0, sc0, 1u32, g8); (12, 1024, true, false, xb0, sc0, 1, r16);
+        (12, 3072, true, false, xb0, -1.5 * sc0, 4, r16s); (12, 1024, true, false, xb0, 0.0f32, 1, r16);
+        (12, 1024, false, false, 65536.0f32, 1.0f32, 1, g8); (12, 1024, false, false, 2.0f32.powi(-26), 1.0, 1, g8);
+        (3, 1024, false, false, 1e37f32, 0.0f32, 1, g8);
+        (16, 1024, false, true, 65536.0f32, 1.0f32, 1, r16); (16, 3072, false, true, xb0, -1.5 * sc0, 4, r16s);
+        (12, 1024, false, true, 2.0f32.powi(-26), 1.0, 1, r16)
     ] {
         let n = if ks > 1 { 512usize } else { 2048usize };
         let base = linear(&[Dim::bounded(Rows, 64)], k as u64, n as u64);
         let g = if xb { with_bf16_x(base) } else { base };
-        let dev = tuned(d0.clone(), &[&format!("fast_mm_int4_sk:splits={ks}")]);
+        let base_dev = if use_bf16 { d_bf16.clone() } else { d0.clone() };
+        let dev = tuned(base_dev, &[&format!("fast_mm_int4_sk:splits={ks}")]);
         let pl = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
         assert_eq!(pl.steps.len(), 1 + (ks > 1) as usize);
         assert_eq!(pl.steps[0].kernel.source().entry(), want);

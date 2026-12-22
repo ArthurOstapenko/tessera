@@ -700,6 +700,33 @@ fn int4_knobs() {
     ] {
         chk(plat, q, cfg, false, want);
     }
+    // F32-X int4_g32 M=9..16 lowers to g32_r16 under Compute::Bf16.
+    for (plat, n, m, ks, we, gr) in cases![
+        (&p121, 77_440u64, 16u64, 0u32, g16, (4840, 1)); (&p121, 154_880, 16, 0, g16, (9680, 1));
+        (&p121, 512, 12, 4, g16s, (128, 1)); (&p75, 2048, 12, 0, g8, (128, 2))
+    ] {
+        let mut d = Device::default()
+            .on(plat.clone())
+            .pinned(Pins::all(named(q).unwrap()))
+            .with_compute(Compute::Bf16);
+        if ks > 0 {
+            d.set_knobs(&with_knobs(&[&format!("{sk}:splits={ks}")]));
+        }
+        let st = &lower(&linear(&rs, 4096, n), 0, &[(Rows, m)], &d)
+            .unwrap()
+            .steps;
+        let ln = st[0]
+            .kernel
+            .launches(&st[0])
+            .remove(0)
+            .bound(&|_| None)
+            .unwrap();
+        let (e0, s0) = fixed_src(&*st[0].kernel);
+        assert_eq!(
+            (e0, ln.shape, s0.contains("#define X_BF16 1")),
+            (we, Shape::grid(gr, 256), false)
+        );
+    }
     // Reject dims above u32::MAX, keep N*K > u32::MAX valid.
     let big = u32::MAX as u64 + 1;
     for (k, n) in [(big, 16u64), (256u64, big)] {

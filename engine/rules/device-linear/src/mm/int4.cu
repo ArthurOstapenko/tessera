@@ -336,7 +336,7 @@ static __device__ __forceinline__ void fg_int4_r8(
     }
 }
 
-#if defined(X_BF16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 static __device__ __forceinline__ void i4g_split_scale(float sc, u32& p_x2, float& p_f, float& rem) {
     u32 b = __float_as_uint(sc);
     if ((b & 0x7FFFFFFFu) == 0u) { p_x2 = 0u; p_f = 0.0f; rem = 0.0f; return; }
@@ -388,9 +388,17 @@ static __device__ __forceinline__ void i4g_r16_step(
             for (u32 ti = 0u; ti < NT; ti++) {
                 u32 b[2] = {0u, 0u};
                 if (tok_ok[ti]) {
+#if defined(X_BF16)
                     const u16* xp = xp_cur[ti] + x_off;
                     b[0] = __ldg(reinterpret_cast<const u32*>(xp));
                     b[1] = __ldg(reinterpret_cast<const u32*>(xp + 8u));
+#else
+                    const float* xp = xp_cur[ti] + x_off;
+                    float2 x0 = __ldg(reinterpret_cast<const float2*>(xp));
+                    float2 x1 = __ldg(reinterpret_cast<const float2*>(xp + 8u));
+                    b[0] = mma::f32x2_to_bf16x2(x0.x, x0.y);
+                    b[1] = mma::f32x2_to_bf16x2(x1.x, x1.y);
+#endif
                 }
                 mma::mma_bf16_m16n8k16(tmp[ti], a, b);
             }
@@ -404,7 +412,7 @@ template <bool SPLIT>
 static __device__ __forceinline__ void fg_int4_r16(
     const mma::x_t* x, const u8* w, const mma::o_t* other, const u8* bias_p,
     mma::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks, i4_r16_smem& sm) {
-#if defined(X_BF16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr u32 NT = 2u;
     u32 r0 = blockIdx.y * 16u;
     if (r0 >= m || n == 0u) return;
