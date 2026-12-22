@@ -185,8 +185,6 @@ jobs:
         with:
           version: 0.17.1
           use-cache: false
-      - name: Embed the published model catalog
-        run: tools/scripts/embed-catalog.sh
       - run: cargo run -q -p tessera-publish -- --version "$VERSION" --with-git
       - name: Build tesserax
         run: |
@@ -343,8 +341,6 @@ jobs:
           bucket: ${{ vars.SCCACHE_RELEASE_BUCKET }}
           access-key-id: ${{ secrets.SCCACHE_RELEASE_R2_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.SCCACHE_RELEASE_R2_SECRET_ACCESS_KEY }}
-      - name: Embed the published model catalog
-        run: tools/scripts/embed-catalog.sh
       - run: cargo run -q -p tessera-publish -- --version "$VERSION" --cli-version "$CLI_VERSION"
       - name: Publish the merged crates, macros first, and tessera-cli as a prerelease
         env:

@@ -7,11 +7,11 @@ use std::cell::RefCell;
 use std::io::{BufRead, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tessera_chat::Message;
 use tessera_engine::progress::{Progress, Scope, Unit};
 use tessera_frontend_settings::{KNOBS, knob_var};
-use tessera_recipe::{Catalog, Recipe};
+use tessera_recipe::Recipe;
 use tessera_routes::Slot;
 use tessera_script::{Guest, Host, Limits, Script};
 use tessera_tasks::api::Format;
@@ -179,8 +179,43 @@ fn example(catalog: &[Recipe], t: &Entry) -> (String, Value) {
     (asked.replace("{model}", &model), Value::Object(pick))
 }
 
+/// Words dropped before a model match.
+const FILLER: [&str; 8] = ["a", "an", "the", "model", "models", "start", "run", "me"];
+
+/// `text` as lower case words, without filler.
+fn squash(text: &str) -> String {
+    let lower = text.to_lowercase();
+    let mut kept = Vec::new();
+    for word in lower.split(|c: char| !c.is_alphanumeric() && c != '.') {
+        let word = word.trim_matches('.');
+        if !word.is_empty() && !FILLER.contains(&word) {
+            kept.push(word);
+        }
+    }
+    kept.join(" ")
+}
+
+/// The index model id matching `words`, by id or title.
+pub(crate) fn index_match<'a>(
+    index: &'a [(String, Option<String>)],
+    words: &str,
+) -> Option<&'a str> {
+    let words = squash(words);
+    if words.is_empty() {
+        return None;
+    }
+    let by_id = index.iter().find(|(id, _)| squash(id) == words);
+    let titled = |t: &String| squash(t) == words;
+    let found = by_id.or_else(|| index.iter().find(|(_, t)| t.as_ref().is_some_and(titled)));
+    found.map(|(id, _)| id.as_str())
+}
+
 /// The `tasks` payload exposed to the driver script.
-pub(crate) fn tasks_payload(catalog: &[Recipe], known: &Catalog, guided: bool) -> Value {
+pub(crate) fn tasks_payload(
+    catalog: &[Recipe],
+    known: &[(String, Option<String>)],
+    guided: bool,
+) -> Value {
     let tools = tools(catalog);
     let mut listed = Vec::new();
     for t in &tools {
@@ -200,9 +235,14 @@ pub(crate) fn tasks_payload(catalog: &[Recipe], known: &Catalog, guided: bool) -
         models.push(json!({ "name": r.name, "kind": kind(r), "about": r.about }));
     }
     let mut families = Vec::new();
-    for family in &known.families {
-        if catalog.iter().all(|r| r.name != family.family) {
-            families.push(json!({ "family": family.family, "aliases": family.aliases }));
+    for (id, title) in known {
+        if catalog.iter().all(|r| r.name != *id) {
+            let aliases: Vec<&str> = title
+                .as_deref()
+                .into_iter()
+                .filter(|t| *t != id)
+                .collect();
+            families.push(json!({ "family": id, "aliases": aliases }));
         }
     }
     let mut knobs = Vec::new();
@@ -377,6 +417,7 @@ struct Session {
     scope: Arc<Scope>,
     max_tokens: Option<usize>,
     yes: bool,
+    cache: Option<PathBuf>,
     token: Option<String>,
     catalog: Vec<Recipe>,
 }
@@ -399,8 +440,21 @@ impl Session {
             scope,
             max_tokens,
             yes,
+            cache: source.cache.clone(),
             token: source.token.clone(),
             catalog: source::catalog(),
+        })
+    }
+
+    /// Available models from the recipes index, read once.
+    fn index_models(&self) -> &'static [(String, Option<String>)] {
+        static INDEX: OnceLock<Vec<(String, Option<String>)>> = OnceLock::new();
+        INDEX.get_or_init(|| {
+            let read = tessera_recipe::kindling::models(self.cache.as_deref());
+            read.unwrap_or_else(|e| {
+                super::terminal().note(&format!("could not read recipes index: {e}"));
+                Vec::new()
+            })
         })
     }
 
@@ -414,7 +468,7 @@ impl Session {
     /// Dispatches one `host(name, args)` call from the script.
     fn call(&self, name: &str, args: Value) -> Result<Value, Stop> {
         match name {
-            "tasks" => Ok(tasks_payload(&self.catalog, Catalog::current(), GUIDED)),
+            "tasks" => Ok(tasks_payload(&self.catalog, self.index_models(), GUIDED)),
             "generate" => self.generate(&args).map(Value::String),
             "run" => self.run_task(&args, false),
             "replace" => self.run_task(&args, true),
@@ -490,7 +544,9 @@ impl Session {
             )));
         }
         let token = self.token.as_deref();
-        let args = argv(pick, &self.catalog, |words| find(words, token))?;
+        let args = argv(pick, &self.catalog, |words| {
+            find(words, self.index_models(), token)
+        })?;
         let args = args.ok_or_else(|| failed("`reply` is no task"))?;
         let knobs = knobs(pick);
         if !confirm(&knobs, &args, self.yes)? {
@@ -577,26 +633,20 @@ pub(crate) fn brief(value: &Value) -> Value {
     }
 }
 
-/// Model arguments for `words`: catalog family or Hub id.
-fn find(words: &str, token: Option<&str>) -> Result<Vec<String>, Stop> {
+/// Model arguments for `words`: index model or Hub id.
+pub(crate) fn find(
+    words: &str,
+    index: &[(String, Option<String>)],
+    token: Option<&str>,
+) -> Result<Vec<String>, Stop> {
     let words = words.trim();
     if !words.starts_with("hf:")
-        && let Some(family) = Catalog::current().find(words)
+        && let Some(id) = index_match(index, words)
     {
-        let (pick, recipe) = source::choose(&family.family)?;
-        let size = source::gb(pick.needs.bytes);
-        let tested = match pick.tested.is_empty() {
-            true => "no test on record".to_string(),
-            false => format!("tested on {}", pick.tested.join(", ")),
-        };
-        super::terminal().note(&format!(
-            "{words:?} is {} from the model catalog: {} ({size:.1} GB, {tested})",
-            family.family,
-            recipe.weights.hf.as_deref().unwrap_or_default(),
-        ));
+        super::terminal().note(&format!("{words:?} is {id} from the recipes index"));
         return Ok(vec![
             "--recipe".into(),
-            format!("{}{}", source::CATALOG_PREFIX, family.family),
+            format!("{}{id}", source::KINDLING_PREFIX),
         ]);
     }
     let words = words.trim_start_matches("hf:");
@@ -612,7 +662,7 @@ fn find(words: &str, token: Option<&str>) -> Result<Vec<String>, Stop> {
     };
     let id = found.ok_or_else(none)?;
     super::terminal().note(&format!(
-        "{words:?} is {id} on Hugging Face, not in the model catalog (untested)"
+        "{words:?} is {id} on Hugging Face, not in the recipes index (untested)"
     ));
     Ok(vec!["--model".into(), format!("hf:{id}")])
 }

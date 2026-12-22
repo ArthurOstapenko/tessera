@@ -15,7 +15,6 @@ on:
       - .dockerignore
       - deploy/**
       - tools/scripts/image-libs.sh
-      - tools/scripts/embed-catalog.sh
       - tools/scripts/hwtest-run.sh
       - tools/scripts/hwtest-archive.sh
       - .github/actions/docker-package/**
@@ -75,7 +74,7 @@ jobs:
               esac
               case "$p" in
                 Dockerfile|.dockerignore|Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/config.toml|\
-                tools/scripts/image-libs.sh|tools/scripts/embed-catalog.sh|\
+                tools/scripts/image-libs.sh|\
                 .github/actions/docker-package/*|.github/actions/rust-cache/*|\
                 .github/workflows/docker.yml)
                   build=true
@@ -159,9 +158,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@1.99.1
-      # Fetch catalog first so mtime sync hashes it.
-      - name: Embed the published model catalog
-        run: tools/scripts/embed-catalog.sh
       - id: rust-cache
         uses: ./.github/actions/rust-cache
         with:

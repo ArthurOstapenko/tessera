@@ -1,20 +1,7 @@
 use crate::kindling::{Machine, Spec};
 
-fn mach<'a>(
-    b: &'a str,
-    a: &'a str,
-    v: Option<&'a str>,
-    bytes: u64,
-    h: [Option<u64>; 2],
-) -> Machine<'a> {
-    Machine {
-        backend: b,
-        arch: a,
-        version: v,
-        bytes,
-        host_bytes: h[0],
-        host_free_bytes: h[1],
-    }
+fn mach<'a>(b: &'a str, a: &'a str, v: Option<&'a str>, bytes: u64, h: [Option<u64>; 2]) -> Machine<'a> {
+    Machine { backend: b, arch: a, version: v, bytes, host_bytes: h[0], host_free_bytes: h[1] }
 }
 
 #[test]
@@ -65,6 +52,11 @@ fn v2_host_and_cache() {
     wf("index.v2.json", "{bad");
     assert!(load("m").is_err());
     wf("index.v2.json", &idx.to_string());
+    let md = cache.join("kindling/main");
+    fs::create_dir_all(&md).unwrap();
+    fs::write(md.join("index.v2.json"), idx.to_string()).unwrap();
+    assert_eq!(crate::kindling::models(Some(&cache)).unwrap(), vec![("m".into(), Some("Demo LLM".into()))]);
+    assert!(matches!(crate::kindling::models(None), Err(crate::Error::NoCache)));
     let missing_err = load("missing").unwrap_err().to_string();
     assert!(
         missing_err.contains("no recipe for missing: models are m")

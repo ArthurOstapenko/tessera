@@ -19,13 +19,12 @@ const SAMPLE: &str = concat!(
 
 #[test]
 fn split_parses_profile_flag() {
-    let (origin, rest) = split(&argv("--recipe gemma-4-e4b --profile fast recipe --json")).unwrap();
+    let cmd = "--recipe recipe/gemma-4-e4b.toml --profile fast recipe --json";
+    let (origin, rest) = split(&argv(cmd)).unwrap();
     assert!(matches!(origin, Some(Origin::Profiled(_, _))) && rest == ["recipe", "--json"]);
     assert!(split(&argv("--profile fast serve")).is_err());
-    let Some(OpenedRecipe::V1 { profile, .. }) = open_any(&origin.unwrap()).unwrap() else {
-        panic!("expected v1");
-    };
-    assert_eq!(profile.as_deref(), Some("fast"));
+    let opened = open_any(&origin.unwrap()).unwrap();
+    assert!(matches!(opened, Some(OpenedRecipe::V1 { profile, .. }) if profile.as_deref() == Some("fast")));
 }
 
 /// `probe[:recipe backend]|flags|machine`, sizes in GiB.

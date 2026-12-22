@@ -152,11 +152,6 @@ pub fn host(specs: &Specs, ranks: Option<u32>) -> tessera_recipe::Host {
     }
 }
 
-/// Bytes of memory that weights can fill on this machine.
-pub fn available() -> u64 {
-    room(&specs(&tessera_frontend_settings::read()))
-}
-
 /// Bytes of memory that weights can fill on `specs`.
 pub fn room(specs: &Specs) -> u64 {
     let free = specs.free.unwrap_or(specs.memory);

@@ -205,7 +205,7 @@ fn entries() -> impl Iterator<Item = &'static Entry> {
 pub fn tools() -> Vec<Value> {
     let names: Vec<&str> = builtins().into_iter().map(|(name, _)| name).collect();
     let recipe = format!(
-        "A recipe: a catalog name ({}), a directory or git+<url>#<commit>",
+        "A recipe: a model name ({}), a directory or git+<url>#<commit>",
         names.join(", ")
     );
     let about = [

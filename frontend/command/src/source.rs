@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use tessera_engine::progress::Progress;
 use tessera_engine::wasm::{Module, Trace};
 use tessera_recipe::v2::{self, Ask, Bundle, OverlayDoc};
-use tessera_recipe::{Catalog, Files, Miss, Pick, Recipe};
+use tessera_recipe::{Files, Recipe};
 use tessera_serve::start::Options;
 
 /// Why a run stops early.
@@ -59,10 +59,8 @@ pub enum Origin {
     Model(String),
     /// `owner/name` or `owner/name@revision` on Hugging Face.
     Hub(String),
-    /// A recipe built into tesserax, by catalog name.
+    /// A recipe built into tesserax, by name.
     Builtin(&'static str),
-    /// A catalog family's first pick that fits this machine.
-    Catalog(String),
     /// A recipe from kindlingai/recipes, as `<model>[:<backend>][:<N>x][@<ref>]`.
     Kindling(String),
     /// A recipe with an explicit `--profile <name>` selection.
@@ -120,46 +118,17 @@ pub(crate) fn builtins() -> Vec<(&'static str, &'static str)> {
     out
 }
 
-/// The `--recipe` prefix that names a model catalog family.
-pub(crate) const CATALOG_PREFIX: &str = "catalog:";
+/// Legacy `--recipe` prefix, alias for `kindling:`.
+const CATALOG_PREFIX: &str = "catalog:";
 
 /// The `--recipe` prefix that names a kindlingai/recipes model.
 pub(crate) const KINDLING_PREFIX: &str = "kindling:";
 
-/// Catalog recipe `name`.
+/// Built-in recipe `name`.
 pub fn builtin(name: &str) -> Option<Result<Recipe, Stop>> {
     let (_, text) = builtins().into_iter().find(|(n, _)| *n == name)?;
     let path = PathBuf::from(format!("builtin/{name}.toml"));
     Some(Recipe::parse(text, &path).map_err(Stop::from))
-}
-
-/// Whether `name` is a catalog family and no path.
-fn family_named(name: &str) -> bool {
-    let plain = !name.contains(['/', ':', '#']) && !Path::new(name).exists();
-    plain && Catalog::current().families.iter().any(|f| f.family == name)
-}
-
-/// Catalog family `name`'s first pick that fits this machine.
-pub fn choose(name: &str) -> Result<(&'static Pick, Recipe), Stop> {
-    let none = || Stop::Failed(format!("{name:?} is not in the model catalog"));
-    let family = Catalog::current().find(name).ok_or_else(none)?;
-    let available = crate::size::available();
-    let version = release();
-    family.pick(version, available).map_err(|miss| match miss {
-        Miss::Memory(least) => Stop::Failed(format!(
-            "{} needs {:.1} GB for its weights and this machine has {:.1} GB: \
-             pick a smaller model",
-            family.family,
-            gb(least),
-            gb(available)
-        )),
-        Miss::Version => Stop::Failed(format!(
-            "{}'s best pick for this machine needs a newer tesserax than {}: \
-             upgrade tesserax",
-            family.family,
-            env!("CARGO_PKG_VERSION")
-        )),
-    })
 }
 
 /// The version of a build the release tool never stamped.
@@ -192,7 +161,7 @@ pub fn kind(r: &Recipe) -> &str {
         .unwrap_or("generate")
 }
 
-/// Every catalog recipe that reads.
+/// Every built-in recipe that reads.
 pub fn catalog() -> Vec<Recipe> {
     let read = |(name, _): (&str, &str)| builtin(name)?.ok();
     builtins().into_iter().filter_map(read).collect()
@@ -223,21 +192,26 @@ fn hub_spec(value: &str) -> Option<Result<String, Stop>> {
     })
 }
 
+/// Whether `value` looks like a bare model spec.
+fn is_model_spec(value: &str) -> bool {
+    let name = value.split('@').next().unwrap_or_default();
+    let lower = value.to_ascii_lowercase();
+    !name.is_empty()
+        && !name.contains(['/', '\\', '#'])
+        && !lower.ends_with(".toml")
+        && !lower.ends_with(".json")
+}
+
 /// Parses one `--recipe` value into an origin.
 fn recipe_origin(value: String) -> Origin {
-    if !Path::new(&value).exists()
-        && let Some((name, _)) = builtins().into_iter().find(|(n, _)| *n == value)
+    if let Some(spec) = value
+        .strip_prefix(KINDLING_PREFIX)
+        .or_else(|| value.strip_prefix(CATALOG_PREFIX))
     {
-        return Origin::Builtin(name);
-    }
-    if let Some(family) = value.strip_prefix(CATALOG_PREFIX) {
-        return Origin::Catalog(family.into());
-    }
-    if family_named(&value) {
-        return Origin::Catalog(value);
-    }
-    if let Some(spec) = value.strip_prefix(KINDLING_PREFIX) {
         return Origin::Kindling(spec.into());
+    }
+    if !Path::new(&value).exists() && is_model_spec(&value) {
+        return Origin::Kindling(value);
     }
     Origin::Recipe(value)
 }
@@ -313,7 +287,7 @@ pub(crate) fn split_flags(
         }
         let value = args.next().ok_or(Stop::Usage)?.clone();
         match arg.as_str() {
-            // A directory or source wins over a catalog name.
+            // An existing path wins over a model spec.
             "--recipe" => {
                 if recipe.replace(recipe_origin(value)).is_some() {
                     return Err(Stop::Usage);
@@ -462,7 +436,6 @@ fn recipe_side(origin: &Origin) -> Option<&Origin> {
         | Origin::Selected(_, _)
         | Origin::Recipe(_)
         | Origin::Builtin(_)
-        | Origin::Catalog(_)
         | Origin::Kindling(_) => Some(origin),
         Origin::Model(_) | Origin::Hub(_) => None,
     }
@@ -516,10 +489,23 @@ pub(crate) fn open_side(
     };
     let (inner, profile, select) = unwrap_origin(side);
     match inner {
-        Origin::Kindling(spec) => {
-            let bundle = tessera_recipe::kindling::load_v2(spec, cache)?;
-            Ok(Some(finish_v2(bundle, profile, select, cache)?))
-        }
+        Origin::Kindling(spec) => match tessera_recipe::kindling::load_v2(spec, cache) {
+            Ok(bundle) => Ok(Some(finish_v2(bundle, profile, select, cache)?)),
+            Err(err) => {
+                // Selectors and refs never mean the built-in recipe.
+                if let tessera_recipe::Error::NoRecipe(ref model, _) = err
+                    && !spec.contains([':', '@'])
+                    && let Some(recipe) = builtin(model)
+                {
+                    reject_v2_flags(&select, model)?;
+                    return Ok(Some(OpenedRecipe::V1 {
+                        recipe: Box::new(recipe?),
+                        profile: profile.map(String::from),
+                    }));
+                }
+                Err(err.into())
+            }
+        },
         Origin::Recipe(src) => {
             if let Some(bundle) = v2::open_source(src, cache)? {
                 return Ok(Some(finish_v2(bundle, profile, select, cache)?));
@@ -534,13 +520,6 @@ pub(crate) fn open_side(
             reject_v2_flags(&select, name)?;
             Ok(Some(OpenedRecipe::V1 {
                 recipe: Box::new(builtin(name).ok_or(Stop::Usage)??),
-                profile: profile.map(String::from),
-            }))
-        }
-        Origin::Catalog(family) => {
-            reject_v2_flags(&select, family)?;
-            Ok(Some(OpenedRecipe::V1 {
-                recipe: Box::new(choose(family)?.1),
                 profile: profile.map(String::from),
             }))
         }
@@ -700,7 +679,7 @@ impl Source {
         Ok(Some(recipe))
     }
 
-    /// Opens `origin`, else the first catalog recipe of `of`.
+    /// Opens `origin`, else the first built-in recipe of `of`.
     pub fn open_or_kind(
         origin: Option<Origin>,
         of: Option<&str>,

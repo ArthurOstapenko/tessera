@@ -6,7 +6,7 @@ use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use tessera_engine::registries::{REGISTRIES, Registry, faults};
 use tessera_frontend_settings::HUB;
-use tessera_recipe::{Catalog, Recipe};
+use tessera_recipe::Recipe;
 use tessera_tasks::Error;
 use tessera_tasks::task::{Run, Shown, Sink, Task};
 
@@ -73,21 +73,17 @@ pub fn examples(root: &Path) -> Result<Vec<(String, Recipe)>, Stop> {
     Ok(out)
 }
 
-/// Markdown: catalog picks, `examples`, then architectures.
+/// Markdown: built-in recipes, `examples`, then architectures.
 pub fn table(examples: &[(String, Recipe)]) -> String {
     let mut out = String::new();
     out.push_str("Run recipes with `tessera --recipe <recipe>`. ");
     out.push_str("Recipes include a pinned set of huggingface weights ");
     out.push_str("that are tested and approved by Kindling.\n\n");
     out.push_str("| Recipe | Weights | About |\n| --- | --- | --- |\n");
-    if let Ok(catalog) = Catalog::embedded() {
-        for family in &catalog.families {
-            for pick in &family.picks {
-                if let Ok(recipe) = pick.recipe() {
-                    row(&mut out, &family.family, &recipe);
-                }
-            }
-        }
+    let mut builtins = crate::source::catalog();
+    builtins.sort_by(|a, b| a.name.cmp(&b.name));
+    for recipe in &builtins {
+        row(&mut out, &recipe.name, recipe);
     }
     for (path, recipe) in examples {
         row(&mut out, path, recipe);

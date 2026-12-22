@@ -23,7 +23,8 @@ function routingPrompt(catalog, request, done) {
     out += `- ${m.name} (${m.kind}): ${m.about || ""}\n`;
   }
   for (const f of catalog.families || []) {
-    out += `- ${f.family} (also ${(f.aliases || []).join(", ")})\n`;
+    const aka = (f.aliases || []).filter(Boolean);
+    out += aka.length ? `- ${f.family} (also ${aka.join(", ")})\n` : `- ${f.family}\n`;
   }
   out += "model is a name from this list. For any other model, hub holds the words\n";
   out += "the request uses for it, and tesserax finds it on Hugging Face.\n";

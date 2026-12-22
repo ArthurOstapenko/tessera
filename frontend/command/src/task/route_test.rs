@@ -1,10 +1,9 @@
-use super::route::{BUILTIN, argv, brief, knobs, schema, tasks_payload, tools};
+use super::route::{BUILTIN, argv, brief, find, index_match, knobs, schema, tasks_payload, tools};
 use crate::source::{Origin, builtins, catalog, split};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
-use tessera_recipe::Catalog;
 use tessera_script::{Guest, Host, Limits, Script};
 
 /// Tools come from the entry list, and picks become commands.
@@ -39,7 +38,7 @@ fn picks_become_commands() {
         ]
     );
     let origin = split(&args).ok().and_then(|(origin, _)| origin);
-    assert!(matches!(origin, Some(Origin::Builtin("flux2-klein"))));
+    assert!(matches!(origin, Some(Origin::Kindling(ref s)) if s == "flux2-klein"));
     let hub = json!({ "tool": "serve", "hub": "qwen 27b", "knobs": { "profile": "1" } });
     assert_eq!(knobs(&hub), [("profile".to_string(), "1".to_string())]);
     let args = argv(&hub, &catalog, found)
@@ -67,23 +66,24 @@ fn picks_become_commands() {
     assert_eq!(cut[8], json!("760 more, 768 in all"));
 }
 
-/// Built-in recipes match the embedded catalog.
-#[test]
-fn builtins_match_the_catalog() {
-    let known = Catalog::embedded().unwrap();
-    for recipe in catalog() {
-        let family = known.find(&recipe.name).unwrap();
-        let pick = &family.picks[0].recipe().unwrap();
-        assert_eq!(pick.weights, recipe.weights, "{}", recipe.name);
-        assert_eq!(pick.serve, recipe.serve, "{}", recipe.name);
-        assert_eq!(pick.config, recipe.config, "{}", recipe.name);
-    }
-}
-
 /// Runs the embedded `route.js` against scripted host replies.
 #[test]
 fn driver_runs_tasks() {
-    let tasks = tasks_payload(&catalog(), &Catalog::embedded().unwrap(), true);
+    let index = vec![
+        ("gemma-4-e4b".into(), Some("Gemma 4 E4B".into())),
+        ("qwen3.8-27b".into(), Some("Qwen3.8 27B".into())),
+    ];
+    assert_eq!(index_match(&index, "start a Qwen3.8 27B model"), Some("qwen3.8-27b"));
+    assert_eq!(index_match(&index, "qwen3.8-27b"), Some("qwen3.8-27b"));
+    assert_eq!(index_match(&index, "gemma 3"), None);
+    assert_eq!(index_match(&index, ""), None);
+    assert_eq!(
+        find("start a Qwen3.8 27B model", &index, None).unwrap(),
+        ["--recipe", "kindling:qwen3.8-27b"]
+    );
+    let tasks = tasks_payload(&catalog(), &index, true);
+    let families = tasks["families"].as_array().unwrap();
+    assert!(families.len() == 1 && families[0]["family"] == "qwen3.8-27b");
     let replies = Rc::new(RefCell::new(VecDeque::from([
         json!(r#"{"tool":"machine"}"#),
         json!(r#"{"tool":"reply"}"#),

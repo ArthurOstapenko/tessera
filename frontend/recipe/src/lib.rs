@@ -5,7 +5,6 @@ pub mod kindling;
 pub mod profile;
 pub mod v2;
 
-pub use catalog::{Catalog, Miss, Pick};
 pub use hub::{Files, check_hf, fetch as fetch_hf, fetch_as, safe_path, search_hf};
 pub use loader::release_requests;
 pub use profile::{Filter, Host, Profile, Resolved, Selection};
@@ -34,8 +33,8 @@ pub enum Error {
     Command(String, String),
     #[error("{0}: {1}")]
     Http(String, String),
-    #[error("model catalog: {0}")]
-    Catalog(String),
+    #[error("kindling recipes: no recipe for {0}: models are {1}")]
+    NoRecipe(String, String),
     #[error("kindling recipes: {0}")]
     Kindling(String),
     #[error("recipe profile: {0}")]

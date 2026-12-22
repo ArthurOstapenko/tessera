@@ -66,8 +66,8 @@ fn pairs_model_override() {
     assert!(def.weights.hf.is_some() && def.flags().iter().any(|(f, _)| f == "--manifest"));
     let lw = std::path::Path::new("local/weights");
     let cmds = [
-        "--recipe gemma-4-e4b --model local/weights",
-        "--model local/weights --recipe gemma-4-e4b",
+        "--recipe recipe/gemma-4-e4b.toml --model local/weights",
+        "--model local/weights --recipe recipe/gemma-4-e4b.toml",
     ];
     for cmd in cmds {
         let (orig, rest) = split(&ws(cmd)).unwrap();
@@ -92,27 +92,23 @@ fn pairs_model_override() {
 #[test]
 fn parses_router_origin() {
     let ro = router_origin;
-    let spk = split(&ws("--recipe kindling:inkling-2-mini:metal"));
-    assert!(matches!(spk, Ok((Some(Origin::Kindling(ref s)), _)) if s == "inkling-2-mini:metal"));
-    assert!(matches!(
-        ro("qwen3-0.6b"),
-        Ok(Origin::Builtin("qwen3-0.6b"))
-    ));
-    assert!(matches!(ro("catalog:qwen3"), Ok(Origin::Catalog(ref f)) if f == "qwen3"));
-    assert!(matches!(ro("kindling:m:metal"), Ok(Origin::Kindling(ref s)) if s == "m:metal"));
+    let of = |value: &str| split(&ws(&format!("--recipe {value}"))).unwrap().0.unwrap();
+    let same = ["gemma-4-e4b", "m:cuda:2x@feat/x"].map(|s| (s, s));
+    for (value, spec) in [same[0], same[1], ("catalog:m", "m"), ("kindling:m:metal", "m:metal")] {
+        assert!(matches!(of(value), Origin::Kindling(ref s) if s == spec), "{value}");
+    }
+    assert!(matches!(ro("qwen3-0.6b"), Ok(Origin::Kindling(_))));
+    assert!(matches!(of("recipe"), Origin::Recipe(_)), "an existing path wins");
+    let missing = open_side(Some(&of("missing.toml")), None).err().unwrap();
+    assert!(missing.to_string().contains("missing.toml"));
     assert!(matches!(ro("hf:Qwen/Qwen3-0.6B"), Ok(Origin::Hub(ref s)) if s == "Qwen/Qwen3-0.6B"));
-    assert!(ro("hf:bad").is_err() && matches!(ro(GLM53), Ok(Origin::Recipe(_))));
     let g = "git+https://x/r#0123456789abcdef0123456789abcdef01234567";
-    assert!(matches!(ro(g), Ok(Origin::Recipe(_))));
-    assert!(matches!(ro("models/qwen"), Ok(Origin::Model(_))));
-    assert_eq!(peers_count(&ws("--peers a:1,b:2")), Some(2));
-    assert_eq!(peers_count(&ws("--ranks 4")), Some(4));
-    assert_eq!(peers_count(&ws("--ranks 0")), None);
-    assert_eq!(kindling_arch("host", "cpu"), std::env::consts::ARCH);
-    assert_eq!(kindling_arch("cuda", "sm_75"), "sm_75");
+    assert!(ro("hf:bad").is_err() && matches!(ro(GLM53), Ok(Origin::Recipe(_))));
+    assert!(matches!(ro(g), Ok(Origin::Recipe(_))) && matches!(ro("models/qwen"), Ok(Origin::Model(_))));
+    assert_eq!((peers_count(&ws("--peers a:1,b:2")), peers_count(&ws("--ranks 4")), peers_count(&ws("--ranks 0"))), (Some(2), Some(4), None));
+    assert!(kindling_arch("host", "cpu") == std::env::consts::ARCH && kindling_arch("cuda", "sm_75") == "sm_75");
     let mut sp = crate::size::Specs::default();
-    (sp.free, sp.host) = (Some(20 << 30), [128 << 30, 100 << 30]);
-    (sp.backend, sp.memory) = ("cuda".into(), 24 << 30);
+    (sp.free, sp.host, sp.backend, sp.memory) = (Some(20 << 30), [128 << 30, 100 << 30], "cuda".into(), 24 << 30);
     let m = |mem| v2_machine(&sp, None, None, None, mem).unwrap();
     let got = [Bytes(14 << 30), Bytes(19_500 << 20), Bytes(32 << 30), Device, Off]
         .map(|x| (m(x).device_memory_bytes >> 30, m(x).room_bytes >> 30, m(x).reserve_bytes));
@@ -124,35 +120,36 @@ fn v2_flags_override() {
     let sp = |s: &str| split(&ws(s));
     let cmd = "--recipe kindling:qwen4 --recipe-overlay a.json --variant k4 --component ple=nf4_row --slots 4 --kv-dtype fp8 serve --max-model-len 131072";
     let (o, r) = sp(cmd).unwrap();
-    assert!(
-        matches!(o, Some(Origin::Selected(_, _))) && r == ["serve", "--max-model-len", "131072"]
-    );
-    for bad in "--variant k4 serve|--recipe m --component bad serve|--kv-dtype fp8 serve".split('|')
-    {
+    assert!(matches!(o, Some(Origin::Selected(_, _))) && r == ["serve", "--max-model-len", "131072"]);
+    for bad in "--variant k4 serve|--recipe m --component bad serve|--kv-dtype fp8 serve".split('|') {
         assert!(sp(bad).is_err(), "{bad}");
     }
-    let v1p = sp("--recipe gemma-4-e4b --slots 4 serve").unwrap().0;
+    let v1p = sp("--recipe recipe/gemma-4-e4b.toml --slots 4 serve").unwrap().0;
     assert!(open_side(v1p.as_ref(), None).is_err());
     let (tiny, cache, nv2, two) = (fresh("v2-t"), fresh("v2-g"), fresh("v2-n"), fresh("v2-2"));
+    let kmain = cache.join("kindling/main");
+    std::fs::create_dir_all(&kmain).unwrap();
+    std::fs::write(kmain.join("index.v2.json"), r#"{"schema":"2.0.0","models":{}}"#).unwrap();
+    let fb = open_side(Some(&Origin::Kindling("minimax-h3".into())), Some(&cache)).unwrap();
+    assert!(matches!(fb, Some(crate::source::OpenedRecipe::V1 { ref recipe, .. }) if recipe.name == "minimax-h3"));
+    for miss in ["unknown-model", "minimax-h3:cuda", "minimax-h3@main"] {
+        assert!(open_side(Some(&Origin::Kindling(miss.into())), Some(&cache)).is_err(), "{miss}");
+    }
+    std::fs::write(kmain.join("index.v2.json"), "{bad").unwrap();
+    assert!(open_side(Some(&Origin::Kindling("minimax-h3".into())), Some(&cache)).is_err());
     let doc = serde_json::json!({"schema": "2.0.0", "kind": "model", "model": {"id": "tiny", "native_max_model_len": 1048576, "min_context": 131072, "target_context": 262144, "max_slots": 16}, "kv": {"ladder": ["fp8"], "bytes_per_token": {"fp8": 1}}, "variants": [{"name": "k4", "default": true, "min_kv": "fp8", "weights": {"hf": "a/b@0123456789abcdef0123456789abcdef01234567"}, "size": {"device_bytes": 1000000}}]});
     std::fs::write(tiny.join("model.json"), doc.to_string()).unwrap();
     std::fs::write(nv2.join("model.json"), r#"{"weights":true}"#).unwrap();
     let (td, nd) = (tiny.display().to_string(), nv2.display().to_string());
     let orig = sp(&format!("--recipe {td} --model local/w")).unwrap().0;
     let src = Source::open(orig, Progress::default()).unwrap();
-    let f2 = ws("--max-model-len 131072 --kv-cache-tokens 262144");
-    let opts = src.options(&f2).unwrap();
+    let opts = src.options(&ws("--max-model-len 131072 --kv-cache-tokens 262144")).unwrap();
     assert!(opts.max_model_len == 131072 && opts.kv_cache_tokens == Some(262144));
-    assert!(matches!(router_origin(&td), Ok(Origin::Recipe(_))));
-    assert!(matches!(router_origin(&nd), Ok(Origin::Model(_))));
+    assert!(matches!(router_origin(&td), Ok(Origin::Recipe(_))) && matches!(router_origin(&nd), Ok(Origin::Model(_))));
     let a = v2_ask(&Default::default(), &ws("--max-model-len 8192")).unwrap();
-    let fl = ws("--kv-cache-tokens 16384 --slots 2 --kv-dtype fp8");
-    let ac = v2_ask(&Default::default(), &fl).unwrap();
+    let ac = v2_ask(&Default::default(), &ws("--kv-cache-tokens 16384 --slots 2 --kv-dtype fp8")).unwrap();
     assert!(a.allow_below_floor.is_none() && a.min_context == Some(8192));
-    assert_eq!(
-        (ac.min_context, ac.slots, ac.kv_dtype.as_deref()),
-        (Some(8192), Some(2), Some("fp8"))
-    );
+    assert_eq!((ac.min_context, ac.slots, ac.kv_dtype.as_deref()), (Some(8192), Some(2), Some("fp8")));
     for bad in ["--max-model-len 0", "--kv-cache-tokens 0", "--slots 0"] {
         assert!(v2_ask(&Default::default(), &ws(bad)).is_err(), "{bad}");
     }
@@ -219,7 +216,7 @@ fn v2_flags_override() {
 #[test]
 fn splits_p2p_flags() {
     let (o, p, r) = split_flags(&ws("--no-p2p --recipe gemma-4-e4b fetch")).unwrap();
-    assert!(matches!(o, Some(Origin::Builtin("gemma-4-e4b"))) && p.no_p2p && !p.p2p_seed);
+    assert!(matches!(o, Some(Origin::Kindling(ref s)) if s == "gemma-4-e4b") && p.no_p2p && !p.p2p_seed);
     assert_eq!(r, ["fetch"]);
     let (_, p, r) = split_flags(&ws("--p2p-seed serve --no-p2p")).unwrap();
     assert!(p.no_p2p && p.p2p_seed && r == ["serve"]);

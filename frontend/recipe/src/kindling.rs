@@ -1,6 +1,5 @@
 //! Recipes from the kindlingai/recipes repository.
 
-use crate::catalog::fetch_optional;
 use crate::{Error, Recipe};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -169,11 +168,7 @@ pub fn load_v2(text: &str, cache: Option<&Path>) -> Result<crate::v2::Bundle, Er
     let model = match lookup {
         ModelLookup::Found(m) => m,
         ModelLookup::Missing(models) => {
-            return Err(Error::Kindling(format!(
-                "no recipe for {}: models are {}",
-                spec.model,
-                models.join(", ")
-            )));
+            return Err(Error::NoRecipe(spec.model, models.join(", ")));
         }
     };
     let mut overlays = Vec::new();
@@ -216,6 +211,42 @@ pub fn load_v2(text: &str, cache: Option<&Path>) -> Result<crate::v2::Bundle, Er
         spec_backend: spec.backend,
         spec_count: spec.count,
     })
+}
+
+/// Available model ids and titles from `index.v2.json`.
+pub fn models(cache: Option<&Path>) -> Result<Vec<(String, Option<String>)>, Error> {
+    let cache = cache.ok_or(Error::NoCache)?;
+    let Some(mut out) = fetch_cached(
+        "main",
+        "index.v2.json",
+        cache,
+        CACHE_TTL,
+        fetch_optional,
+        |t| {
+            let map = parse_v2_map(t, "kindling", "index.v2.json", "models")?;
+            let mut out = Vec::new();
+            for (id, entry) in map {
+                if entry.get("available").and_then(serde_json::Value::as_bool) == Some(false) {
+                    continue;
+                }
+                let title = entry
+                    .get("model")
+                    .and_then(|m| m.get("title"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(String::from);
+                out.push((id, title));
+            }
+            Ok(out)
+        },
+    )?
+    else {
+        return Err(Error::Http(
+            format!("{RAW}/main/index.v2.json"),
+            "404".into(),
+        ));
+    };
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
 }
 
 /// Builds a v2 machine from `machine` and optional bundle selectors.
@@ -366,5 +397,20 @@ pub(crate) fn fetch_cached<T>(
             Ok(text) => parse(&text).map(Some),
             Err(_) => Err(err),
         },
+    }
+}
+
+/// The body at `url`, or `None` on HTTP 404.
+fn fetch_optional(url: &str) -> Result<Option<String>, Error> {
+    let agent = tessera_http::client::builder()
+        .timeout(Duration::from_secs(5))
+        .build();
+    match agent.get(url).call() {
+        Ok(reply) => reply
+            .into_string()
+            .map(Some)
+            .map_err(|e| Error::Http(url.into(), e.to_string())),
+        Err(ureq::Error::Status(404, _)) => Ok(None),
+        Err(e) => Err(Error::Http(url.into(), e.to_string())),
     }
 }

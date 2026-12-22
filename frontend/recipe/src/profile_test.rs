@@ -5,13 +5,10 @@ use tessera_engine::Compute;
 const STACK: &str = r#"
 name = "hy4-flash"
 about = "Hy4-flash exlr8 stack"
-
 [weights]
 hf = "kindlingai/Hy4-flash-exlr8-k2-k3-k4@e423a8517d2ea804d40bece8ec4929e6ff7f73b9"
-
 [lower]
 compute = "bf16"
-
 [serve]
 task = "generate"
 weight_dtype = "mxfp8"
@@ -19,67 +16,49 @@ max_model_len = 1048576
 kv_dtype = "int4"
 mtp = 5
 spec_len = 5
-
 [config."config.json"]
 base_only = 1
 shared = "from_base"
-
 [profile.pro6000]
 about = "1x RTX PRO 6000 (96 GB)"
 filter = { backend = "cuda", arch = "sm_120*", gpus = 1, min_vram_gib = 80 }
-
 [profile.pro6000.serve]
 manifest = "bit350-v3"
 slots = 4
 max_batch_rows = 1024
 kv_cache_tokens = 3145728
-
 [profile.gb10x1]
 about = "1x GB10 (128 GB)"
 filter = { backend = "cuda", arch = "sm_121*", gpus = 1, min_vram_gib = 110, integrated = true }
-
 [profile.gb10x1.serve]
 manifest = "k4"
 slots = 5
 kv_cache_tokens = 5242880
-
 [profile.gb10x2]
 about = "2x GB10 TP=2"
 filter = { backend = "cuda", arch = "sm_121*", gpus = 2, min_vram_gib = 110, integrated = true }
-
 [profile.gb10x2.lower]
 favor = "custom_tp2"
-
 [profile.gb10x2.serve]
 manifest = "k4"
 slots = 11
 kv_cache_tokens = 11534336
 moe = "tp"
 sums = "arx"
-
 [profile.batch]
 about = "Batched serving without MTP"
 unset = ["mtp", "spec-len"]
-
 [profile.batch.serve]
 slots = 16
-
 [profile.batch.config."config.json"]
 shared = "from_batch"
 "#;
 
-fn host(
-    backend: &str,
-    arch: &str,
-    device: &str,
-    gpus: u32,
-    vram_gib: u64,
-    integrated: bool,
-) -> Host {
+fn host(b: &str, a: &str, d: &str, gpus: u32, vram_gib: u64, integrated: bool) -> Host {
     Host {
-        backend: backend.into(),
-        arch: arch.into(),
-        device: device.into(),
+        backend: b.into(),
+        arch: a.into(),
+        device: d.into(),
         gpus,
         vram_bytes: vram_gib << 30,
         host_bytes: 256u64 << 30,
