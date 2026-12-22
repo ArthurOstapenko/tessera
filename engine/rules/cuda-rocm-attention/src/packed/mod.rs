@@ -7,7 +7,7 @@ use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::sites;
 use tessera_lower::{
-    Arg, Attn, Draft, Extent, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree,
+    Arg, Attn, Compute, Draft, Extent, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree,
 };
 
 tessera_lower::knob_table! {
@@ -307,6 +307,9 @@ fn check_packed(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, Str
         ("bf16", "bf16", "bf16") => true,
         _ => return Some(Err("packed fa2 requires matching f32 or bf16 qkv".into())),
     };
+    if !x_bf16 && tree.compute_at(at) != Compute::Bf16 {
+        return Some(Err("packed fa2 rounds f32 qkv to f16 under exact compute".into()));
+    }
     let y_bf16 = match a.out_form.name() {
         "f32" => false,
         "bf16" => true,

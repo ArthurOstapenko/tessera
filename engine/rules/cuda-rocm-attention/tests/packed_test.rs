@@ -8,7 +8,7 @@ use tessera_graph::{DType, Dim, DimExpr, EntryKind, Graph, Mask, Port, Role, Sha
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::module::bare_bounds;
-use tessera_lower::{Device, Pins, Plan, Settings, lower};
+use tessera_lower::{Compute, Device, Pins, Plan, Settings, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -127,7 +127,9 @@ fn packed_gpu_selection() {
         ("cuda", "sm_120", "flash_packed_cuda"),
         ("rocm", "gfx1151", "flash_packed_rocm"),
     ] {
-        let dev = Device::default().on(mock_gpu(be, arch));
+        let dev = Device::default()
+            .on(mock_gpu(be, arch))
+            .with_compute(Compute::Bf16);
         for &(h, hk, d, c) in &cases {
             check_single(&packed_graph(h, hk, d, c), 128, &dev, want);
         }
@@ -136,7 +138,9 @@ fn packed_gpu_selection() {
         ("cuda", "sm_120", "flash_packed_cuda", Backend::Cuda),
         ("rocm", "gfx1151", "flash_packed_rocm", Backend::Rocm),
     ] {
-        let dev = Device::default().on(mock_gpu(be, arch));
+        let dev = Device::default()
+            .on(mock_gpu(be, arch))
+            .with_compute(Compute::Bf16);
         for (dt, pins) in [(DType::F32, Pins::default()), (DType::Bf16, bf16_pins())] {
             let g = fused_qkv_graph(16, 72, false, dt);
             let plan = check_single(&g, 128, &dev.clone().pinned(pins), want);
@@ -157,7 +161,9 @@ fn packed_gpu_parity() {
         Backend::Cuda => "flash_packed_cuda",
         _ => "flash_packed_rocm",
     };
-    let dev = Device::guess(&settings).on(probe_platform(&settings));
+    let dev = Device::guess(&settings)
+        .on(probe_platform(&settings))
+        .with_compute(Compute::Bf16);
     let mut rng = Noise(12345);
     let bf_dev = dev.clone().pinned(bf16_pins());
     for &(seqs, q_len, h, d, causal) in &[
@@ -272,6 +278,7 @@ fn packed_matches_cpu() {
                     continue;
                 }
                 let dev = Device::guess(&settings)
+                    .with_compute(Compute::Bf16)
                     .favoring(rule)
                     .requiring_favored(true);
                 let Ok(plan) = lower(&g, 0, &[(Rows, rows as u64)], &dev) else {
@@ -295,7 +302,12 @@ fn packed_launch_bounds_knobs() {
     assert_eq!(bare_bounds(packed_rocm_source(32), Backend::Rocm), 0);
     let (g16, g128) = (packed_graph(4, 2, 16, true), packed_graph(16, 8, 128, true));
     let tuned = |be, arch, spec: &[&str]| {
-        common::with_knobs(&Device::default().on(mock_gpu(be, arch)), spec)
+        common::with_knobs(
+            &Device::default()
+                .on(mock_gpu(be, arch))
+                .with_compute(Compute::Bf16),
+            spec,
+        )
     };
     let (cu_base, ro_base) = (tuned("cuda", "sm_120", &[]), tuned("rocm", "gfx1151", &[]));
     common::assert_bad_knobs(
@@ -335,7 +347,9 @@ fn packed_bounds_parity() {
     let Some(settings) = common::live(Backend::Cuda) else {
         return;
     };
-    let dev_base = Device::guess(&settings).on(probe_platform(&settings));
+    let dev_base = Device::guess(&settings)
+        .on(probe_platform(&settings))
+        .with_compute(Compute::Bf16);
     let mut rng = Noise(98765);
     type BoundsCase<'a> = ([usize; 3], &'a [usize], bool, [usize; 2]);
     let cases: &[BoundsCase<'_>] = &[
