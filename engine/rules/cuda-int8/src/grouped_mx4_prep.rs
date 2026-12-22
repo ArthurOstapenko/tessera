@@ -22,6 +22,13 @@ const MX4_LOCAL: &[(&str, &str)] = &[
     ("grouped_mx4_t3_res.cuh", T3_RES_CUH),
 ];
 pub(crate) const MAX_EXPERTS: usize = 1024;
+pub(crate) const SORT_BLOCKS: usize = 64;
+pub(crate) const BN_GU96: usize = 96;
+pub(crate) const THREADS_96: usize = 384;
+pub(crate) const SMEM_GU96: usize = 77_568;
+pub(crate) const SMEM_GU96_S3: usize = 97_536;
+pub(crate) const SMEM_GU96_P: usize = 91_136;
+pub(crate) const SMEM_GU96_P64: usize = 43_520;
 pub(crate) const THREADS: usize = 256;
 pub(crate) const THREADS_RES256: usize = 512;
 pub(crate) const BN_WIDE: usize = 256;
@@ -57,7 +64,7 @@ pub(crate) fn planar_dmix_cfg(
     }
     if hq != 0
         && req != 2
-        && s.rows <= s.count().saturating_mul(hq_max_rpe)
+        && (!s.n().is_multiple_of(BN_WIDE) || s.rows <= s.count().saturating_mul(hq_max_rpe))
         && s.n().is_multiple_of(TILE)
     {
         let stripe = hq.max(TILE);
@@ -66,19 +73,44 @@ pub(crate) fn planar_dmix_cfg(
     (2, BN_WIDE)
 }
 pub(crate) fn dmix_gn_eff(
-    req: usize,
-    planar: bool,
+    req: Option<usize>,
+    site: &PickSite,
+    sm121: bool,
     res: u8,
-    rows: usize,
-    count: usize,
+    x_rows: u64,
     max_rpe: usize,
 ) -> u32 {
-    if req > 0 {
-        req as u32
-    } else if planar && res == 2 && max_rpe != 0 && rows <= count.saturating_mul(max_rpe) {
+    if let Some(v) = req {
+        return v as u32;
+    }
+    if site.planar && sm121 && matches!(res, 2 | 3) && x_rows <= 4096 {
+        1
+    } else if site.planar
+        && res == 2
+        && max_rpe != 0
+        && site.rows <= site.count().saturating_mul(max_rpe)
+    {
         DMIX_GN_AUTO
     } else {
         0
+    }
+}
+pub(crate) fn dmix_evict_eff(
+    req: Option<usize>,
+    planar: bool,
+    sm121: bool,
+    res: u8,
+    x_rows: u64,
+) -> u32 {
+    if let Some(v) = req {
+        return v as u32;
+    }
+    if !sm121 {
+        0
+    } else if planar && matches!(res, 2 | 3) {
+        u32::from(x_rows >= 6144) * 2
+    } else {
+        u32::from(x_rows <= 1024) * 2
     }
 }
 pub(crate) fn use_dmix_res_raw(req: usize, out: &dyn Stored, n: usize, k: usize, tm: usize) -> u8 {

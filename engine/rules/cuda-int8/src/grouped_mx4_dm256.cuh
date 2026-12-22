@@ -202,22 +202,15 @@ static __device__ __forceinline__ u32 mx4_fresh_tid() {
     return t;
 }
 
-// Runs one K-block MMA step with hoisted MXFP4 B-fragments.
-template <u32 A_STRIDE, u32 WS_STRIDE>
-static __device__ __forceinline__ void mx4_dm64_mma_sub(
-    const u32 (*a_q)[A_STRIDE], const u8 (*a_s)[20], const u32* wq_ptr, const u8 (*w_s)[WS_STRIDE],
-    u32 wm, u32 wn, u32 g, u32 a_ld_r, u32 half_c, u32 sa_off, u32 m_mask, u32 a_pair_off,
-    u32 sub, u32 kbi, u32 ws_col, float acc[2][4][4]) {
-    u32 wq_raw[4], b_w[4][2], sw_v[4], af[4];
-    mma::ldmatrix_x4(wq_raw, wq_ptr);
-#pragma unroll
-    for (u32 ni = 0u; ni < 4u; ni++) {
-        sw_v[ni] = u32(w_s[(wn << 5u) + (ni << 3u) + g][ws_col]);
-        mx4_dmr_b_frag(wq_raw[ni], b_w[ni]);
-    }
+template <bool FULL, u32 A_STRIDE>
+static __device__ __forceinline__ void mx4_dm64_mma_rows(
+    const u32 (*a_q)[A_STRIDE], const u8 (*a_s)[20], const u32 b_w[4][2], const u32 sw_v[4],
+    u32 wm, u32 a_ld_r, u32 half_c, u32 sa_off, u32 m_mask, u32 a_pair_off, u32 sub, u32 kbi,
+    float acc[2][4][4]) {
+    u32 af[4];
 #pragma unroll
     for (u32 mi = 0u; mi < 2u; mi++) {
-        if ((m_mask >> mi) & 1u) {
+        if (FULL || ((m_mask >> mi) & 1u)) {
             u32 r0 = (((wm << 1u) + mi) << 4u) + a_ld_r;
             mma::ldmatrix_x4(af, &a_q[r0][a_pair_off | mx4_swiz16(r0, (sub << 1u) | half_c)]);
             u32 sa = u32(a_s[(((wm << 1u) + mi) << 4u) + sa_off][kbi]);
@@ -226,6 +219,49 @@ static __device__ __forceinline__ void mx4_dm64_mma_sub(
                 mma::mma_mx8_mx4(acc[mi][ni], af, b_w[ni], sa, sw_v[ni]);
             }
         }
+    }
+}
+
+template <bool FULL, u32 BK_BLKS>
+static __device__ __forceinline__ void mx4_dm128_mma_rows(
+    const u32 (*a_q)[8u * BK_BLKS], const u8 (*a_s8)[2], const u32 bw[4][2], const u32 sw[4],
+    u32 wm, u32 a_ld_r, u32 half_c, u32 sa_off, u32 m_mask, u32 sub, float acc[4][4][4]) {
+    u32 af[4];
+#pragma unroll
+    for (u32 mi = 0u; mi < 4u; mi++) {
+        if (FULL || ((m_mask >> mi) & 1u)) {
+            u32 r0 = (((wm << 2u) + mi) << 4u) + a_ld_r;
+            u32 ac = (BK_BLKS == 2u) ? mx4_swiz16(r0, (sub << 1u) | half_c)
+                                     : mx4_swiz8(r0, half_c);
+            mma::ldmatrix_x4(af, &a_q[r0][ac]);
+            u32 sa = u32(a_s8[(((wm << 2u) + mi) << 4u) + sa_off][sub]);
+#pragma unroll
+            for (u32 ni = 0u; ni < 4u; ni++) {
+                mma::mma_mx8_mx4(acc[mi][ni], af, bw[ni], sa, sw[ni]);
+            }
+        }
+    }
+}
+
+// Runs one K-block MMA step with hoisted MXFP4 B-fragments.
+template <u32 A_STRIDE, u32 WS_STRIDE>
+static __device__ __forceinline__ void mx4_dm64_mma_sub(
+    const u32 (*a_q)[A_STRIDE], const u8 (*a_s)[20], const u32* wq_ptr, const u8 (*w_s)[WS_STRIDE],
+    u32 wm, u32 wn, u32 g, u32 a_ld_r, u32 half_c, u32 sa_off, u32 m_mask, u32 a_pair_off,
+    u32 sub, u32 kbi, u32 ws_col, float acc[2][4][4]) {
+    u32 wq_raw[4], b_w[4][2], sw_v[4];
+    mma::ldmatrix_x4(wq_raw, wq_ptr);
+#pragma unroll
+    for (u32 ni = 0u; ni < 4u; ni++) {
+        sw_v[ni] = u32(w_s[(wn << 5u) + (ni << 3u) + g][ws_col]);
+        mx4_dmr_b_frag(wq_raw[ni], b_w[ni]);
+    }
+    if (m_mask == 3u) {
+        mx4_dm64_mma_rows<true, A_STRIDE>(a_q, a_s, b_w, sw_v, wm, a_ld_r, half_c, sa_off, m_mask,
+                                          a_pair_off, sub, kbi, acc);
+    } else {
+        mx4_dm64_mma_rows<false, A_STRIDE>(a_q, a_s, b_w, sw_v, wm, a_ld_r, half_c, sa_off, m_mask,
+                                           a_pair_off, sub, kbi, acc);
     }
 }
 
@@ -314,24 +350,19 @@ static __device__ __forceinline__ void mx4_dmr_loop(mx4_smem_dmr<BN>& sm) {
                         sm.a_q[st], sm.a_s_all, &sm.w_q[wr_ld][mx4_dmr_swiz(wr_ld, kbi)], sm.w_s,
                         wm, wn, g, a_ld_r, half_c, sa_off, m_mask, 0u, sub, kbi, kbi, acc);
                 } else {
-                    u32 wq_raw[4], af[4];
+                    u32 wq_raw[4], bw[4][2], sw[4];
                     mma::ldmatrix_x4(wq_raw, &sm.w_q[wr_ld][mx4_dmr_swiz(wr_ld, kbi)]);
 #pragma unroll
-                    for (u32 mi = 0u; mi < 4u; mi++) {
-                        if ((m_mask >> mi) & 1u) {
-                            u32 r0 = (((wm << 2u) + mi) << 4u) + a_ld_r;
-                            u32 ac = (BK_BLKS == 2u) ? mx4_swiz16(r0, (sub << 1u) | half_c)
-                                                     : mx4_swiz8(r0, half_c);
-                            mma::ldmatrix_x4(af, &sm.a_q[st][r0][ac]);
-                            u32 sa = u32(sm.a_s8[st][(((wm << 2u) + mi) << 4u) + sa_off][sub]);
-#pragma unroll
-                            for (u32 ni = 0u; ni < 4u; ni++) {
-                                u32 bw[2];
-                                mx4_dmr_b_frag(wq_raw[ni], bw);
-                                u32 sw = u32(sm.w_s[(wn << 5u) + (ni << 3u) + g][kbi]);
-                                mma::mma_mx8_mx4(acc[mi][ni], af, bw, sa, sw);
-                            }
-                        }
+                    for (u32 ni = 0u; ni < 4u; ni++) {
+                        mx4_dmr_b_frag(wq_raw[ni], bw[ni]);
+                        sw[ni] = u32(sm.w_s[(wn << 5u) + (ni << 3u) + g][kbi]);
+                    }
+                    if (m_mask == 0xFu) {
+                        mx4_dm128_mma_rows<true, BK_BLKS>(sm.a_q[st], sm.a_s8[st], bw, sw, wm,
+                                                          a_ld_r, half_c, sa_off, m_mask, sub, acc);
+                    } else {
+                        mx4_dm128_mma_rows<false, BK_BLKS>(sm.a_q[st], sm.a_s8[st], bw, sw, wm,
+                                                           a_ld_r, half_c, sa_off, m_mask, sub, acc);
                     }
                 }
             };
@@ -466,7 +497,10 @@ static __device__ __forceinline__ void mx4_dmr_body(
     u32 n0 = n_tile << N_SH, k_blks = k >> 5u;
     u32 shift = SORTED_X ? 0u : (((repeat & (repeat - 1u)) == 0u) ? static_cast<u32>(__ffs(repeat) - 1) : 32u);
     if (threadIdx.x == 0u) {
-        u64 x_pol = (DS41_MX4_DMIX_EVICT >= 1u || in_g + 1u >= gn_size) ? mx4_evict_pol() : mx4_norm_pol();
+        u64 x_pol = (DS41_MX4_DMIX_EVICT >= 2u
+                     || (DS41_MX4_DMIX_EVICT >= 1u && in_g + 1u >= gn_size))
+            ? mx4_evict_pol()
+            : mx4_norm_pol();
         sm.meta = {x_q, x_s, gates, perm, static_cast<u16*>(out_ptr), x_pol,
                    start0 + m_base, min(e_tok - m_base, DS41_MX4_DMR_CAP),
                    n0, n, k, k_blks, repeat, shift, g_bf16, top_k};

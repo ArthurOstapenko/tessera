@@ -25,7 +25,7 @@ constexpr u32 DS41_MX4_MIN_BLK_96 = 1u;
 #endif
 
 static __device__ __forceinline__ float mx4_silu(float v) {
-    return v / (1.0f + expf(-v));
+    return v * __frcp_rn(1.0f + __expf(-v));
 }
 
 static __device__ __forceinline__ float mx4_swiglu(float a, float b, float lim) {

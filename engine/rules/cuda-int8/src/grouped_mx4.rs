@@ -2,11 +2,12 @@
 
 pub use crate::grouped_mx4_prep::match_swiglu_pair;
 use crate::grouped_mx4_prep::{
-    BK, BM_LARGE, BM_SMALL, BN_WIDE, BN_WIDE384, DMR_MAX_M, MAX_EXPERTS, Relu2Site, SMEM_HQ64,
-    SMEM_RES128, SMEM_RES256, THREADS, THREADS_RES256, TILE, dmix_gn_eff, dmres_entry, dmw_entry,
-    gemm_entry, gu_entry, match_clamped_relu2_pick, match_mx4_pick_any, mx4_smem, mx4_source,
-    plain_float, planar_dmix_cfg, planar_dmix_ok, prep_drafts_raw, use_dmix_bn256_raw,
-    use_dmix_res_raw, use_dmr_bm64, use_dmw, use_r2w, wide_smem,
+    BK, BM_LARGE, BM_SMALL, BN_GU96, BN_WIDE, BN_WIDE384, DMR_MAX_M, MAX_EXPERTS, Relu2Site,
+    SMEM_GU96, SMEM_GU96_P, SMEM_GU96_P64, SMEM_GU96_S3, SMEM_HQ64, SMEM_RES128, SMEM_RES256,
+    SORT_BLOCKS, THREADS, THREADS_96, THREADS_RES256, TILE, dmix_evict_eff, dmix_gn_eff,
+    dmres_entry, dmw_entry, gemm_entry, gu_entry, match_clamped_relu2_pick, match_mx4_pick_any,
+    mx4_smem, mx4_source, plain_float, planar_dmix_cfg, planar_dmix_ok, prep_drafts_raw,
+    use_dmix_bn256_raw, use_dmix_res_raw, use_dmr_bm64, use_dmw, use_r2w, wide_smem,
 };
 use crate::grouped_mx4_prep::{MixMatch, PickSite, match_mix, match_mx4_pick};
 use tessera_device::{Backend, cuda_rule, needs};
@@ -16,14 +17,6 @@ use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
     load_key, plan_target,
 };
-
-const SORT_BLOCKS: usize = 64;
-const BN_GU96: usize = 96;
-const THREADS_96: usize = 384;
-const SMEM_GU96: usize = 77_568;
-const SMEM_GU96_S3: usize = 97_536;
-const SMEM_GU96_P: usize = 91_136;
-const SMEM_GU96_P64: usize = 43_520;
 
 tessera_lower::knob_table! {
     kernel "cuda_grouped_mx4" as Mx4Tune;
@@ -41,19 +34,21 @@ tessera_lower::knob_table! {
     bm256_rpe = 0, knob 0..=4096;
     down_mix = 1, knob 0..=1;
     routed_ffn = 1, knob 0..=1;
-    dmix_gn = 0, knob 0..=64;
-    dmix_evict = 0, knob 0..=2;
-    dmix_evict = 2, rows 1..=1024, chip "sm_121";
+    dmix_gn, knob 0..=64, unset;
+    dmix_evict, knob 0..=2, unset;
     gu_bn96 = 0, knob 0..=2;
     gu_bn96 = 1, chip "sm_121";
     gu_bm64_rpe = 65, knob 0..=4096;
+    gu_bm64_rpe = 49, chip "sm_121";
     dmix_bn256 = 0, knob 0..=2;
     dmix_bn256 = 1, chip "sm_121";
     dmix_res = 0, knob 0..=3;
     dmix_res = 1, rows 1..=2048, chip "sm_121";
     dmix_hq = 512, knob 0..=5120;
     dmhq_max_rpe = 96, knob 0..=4096;
+    dmhq_max_rpe = 0, rows 128..=u64::MAX, chip "sm_121";
     dmix_gn_max_rpe = 144, knob 0..=4096;
+    dmix_gn_max_rpe = 0, chip "sm_121";
     fuse_add = 1, knob 0..=2;
     share_prep = 0, knob 0..=1;
     w4a8_wide = 0, knob 0..=3;
@@ -532,7 +527,9 @@ fn build_drafts(
     dmix: Option<DmixSpec>,
 ) -> Vec<Draft> {
     let x_rows = dmix.map_or(site.rows / site.repeat, |(_, _, tk, _)| site.rows / tk);
-    let tune = Mx4Tune::at(&tree.knobs, plan_target(tree, x_rows));
+    let target = plan_target(tree, x_rows);
+    let sm121 = tessera_device::sm_arch(&tree.chip) == Some(121);
+    let tune = Mx4Tune::at(&tree.knobs, target);
     let u = |v: Option<usize>| v.map(|x| x as u32);
     let sort_blocks = tune.sort_blocks();
     let tile_m = pick_tile_m(&tune, site.rows, site.count(), false);
@@ -580,13 +577,13 @@ fn build_drafts(
         group_m: u(tune.group_m()),
         dmix_gn: dmix_gn_eff(
             tune.dmix_gn(),
-            site.planar,
+            site,
+            sm121,
             dmix_res,
-            site.rows,
-            site.count(),
+            target.rows,
             tune.dmix_gn_max_rpe(),
         ),
-        dmix_evict: tune.dmix_evict() as u32,
+        dmix_evict: dmix_evict_eff(tune.dmix_evict(), site.planar, sm121, dmix_res, target.rows),
         fused: w_up.is_some(),
         relu2: is_relu2,
         relu2_flags: r2_flags,
@@ -787,7 +784,9 @@ fn match_routed_ffn(
     {
         return None;
     }
-    let tune = Mx4Tune::at(&tree.knobs, plan_target(tree, m.x_rows));
+    let target = plan_target(tree, m.x_rows);
+    let sm121 = tessera_device::sm_arch(&tree.chip) == Some(121);
+    let tune = Mx4Tune::at(&tree.knobs, target);
     if tune.enabled() == 0
         || tune.down_mix() == 0
         || tune.routed_ffn() == 0
@@ -919,13 +918,13 @@ fn match_routed_ffn(
         dmix_topk: m.top_k,
         dmix_gn: dmix_gn_eff(
             tune.dmix_gn(),
-            ds.planar,
+            &ds,
+            sm121,
             dmix_res,
-            ds.rows,
-            ds.count(),
+            target.rows,
             tune.dmix_gn_max_rpe(),
         ),
-        dmix_evict: tune.dmix_evict() as u32,
+        dmix_evict: dmix_evict_eff(tune.dmix_evict(), ds.planar, sm121, dmix_res, target.rows),
         n: ds.n(),
         k: ds.k(),
         stride: ds.n(),

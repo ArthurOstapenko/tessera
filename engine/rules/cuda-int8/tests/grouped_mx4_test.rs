@@ -953,9 +953,20 @@ fn planar_guq_parity() {
         assert!(no_dmr(&d_res2, h), "dmix_res=2 h={h} must not lower to a 256-wide dmr");
     }
     assert!(mx4::has_entry(&lo_h(&d_res2, 512).unwrap(), "ds41_mx4_dmr256p_bf16"), "dmix_res=2 h=512 lowers to dmr256p");
-    for (d, r, m64) in [(&d120, 3072, true), (&d120, 4096, true), (&d120, 8192, false), (&d120, 16_384, false), (&d121, 3072, true), (&d121, 8192, false), (&d_off, 3072, false), (&d_64, 16_384, true)] {
+    for (d, r, m64) in [(&d120, 3072, true), (&d120, 4096, true), (&d120, 8192, false), (&d120, 16_384, false), (&d121, 3072, true), (&d121, 4096, false), (&d121, 8192, false), (&d_off, 3072, false), (&d_64, 16_384, true)] {
         assert_eq!(gu_cfg(&lo(d, r)), want(m64));
     }
+    let has_ovr = |p: &Plan, k: &str| p.steps.iter().any(|s| matches!(s.kernel.source(), tessera_lower::Source::Fixed { text, .. } if text[Backend::Cuda].lines().any(|l| l.starts_with(k) && !l.ends_with("0u"))));
+    let (p_2k, p_121_8k) = (lo(&d121, 2048), lo(&d121, 8192));
+    assert!(mx4::has_entry(&p_2k, "ds41_mx4_dmr256p_sq") && has_def(&p_2k, "DS41_MX4_DMR_BM 64") && has_def(&p_2k, "#define DS41_MX4_DMIX_GN 1") && !has_ovr(&p_2k, "#define DS41_MX4_DMIX_EVICT"));
+    assert!(mx4::has_entry(&p_121_8k, "ds41_mx4_dmr256p_sq") && !has_ovr(&p_121_8k, "#define DS41_MX4_DMIX_GN") && has_def(&p_121_8k, "#define DS41_MX4_DMIX_EVICT 2"));
+    let d_wd121 = cuda::mx_dev("sm_121", mx4, Compute::Bf16).pinned(mx4::io_pins(mx4, true).pin("wd", mx4p));
+    let (d_wd121_off, d_np121) = (mx4::with_knobs(d_wd121.clone(), &["cuda_grouped_mx4:routed_ffn=0"]), sm121_dev(mx4, BF16_FORM));
+    for (h, r) in [(384u64, 128u64), (384, 192), (640, 128), (640, 192), (1408, 128), (1408, 192)] {
+        let gh = mx4::moe_down_graph(r, [16, 6, h, 576], 10.0);
+        assert!(mx4::has_entry(&lower(&gh, 0, &[(Rows, r)], &d_wd121).unwrap(), "ds41_mx4_dmhq64p_sq") && mx4::has_entry(&lower(&gh, 0, &[(Rows, r)], &d_wd121_off).unwrap(), "ds41_mx4_dmhq64p_bf16"));
+    }
+    for r in [1024u64, 2048, 4096, 8192] { let p = lo(&d_np121, r); assert!(!has_ovr(&p, "#define DS41_MX4_DMIX_GN") && has_def(&p, "#define DS41_MX4_DMIX_EVICT 2") == (r <= 1024) && (r <= 1024 || !has_ovr(&p, "#define DS41_MX4_DMIX_EVICT"))); }
     mx4::with_cuda(|cp, run_p| {
         let (mut rng, pins) = (Noise(0x9664_1280), mx4::io_pins(mx4p, true));
         for (r, h, lim, hot, ab, rpe, m64) in [(40u64, 512u64, 10.0f32, true, false, 4096u32, true), (193, 1024, 0.0, false, true, 4096, true), (251, 512, 10.0, true, true, 0, false), (193, 1024, 0.0, false, false, 0, false)] {
@@ -979,5 +990,10 @@ fn planar_guq_parity() {
             assert_eq!(has_def(&plan, "DS41_MX4_DMHQ_SPLIT 1"), bm == 128);
             mx4::check_moe_parity(&gx, run_p(plan), mx4, &mut rng, moe_cfg([r as usize, 8, 6, h as usize, 576], true, ab, hot), &format!("hq {ent} r={r} bm={bm}"));
         }
+        let g64 = mx4::moe_down_graph(128, [24, 6, 512, 576], 10.0);
+        let ks64: &[&str] = if cp.arch.starts_with("sm_121") { &[] } else { &["cuda_grouped_mx4:dmhq_max_rpe=0", "cuda_grouped_mx4:bm128_rpe=49", "cuda_grouped_mx4:dmix_gn=1"] };
+        let p64 = lower(&g64, 0, &[(Rows, 128)], &mx4::mx4_dev(&cp, pins.clone(), ks64)).unwrap();
+        assert!(mx4::has_entry(&p64, "ds41_mx4_dmr256p_sq") && has_def(&p64, "DS41_MX4_DMR_BM 64") && has_def(&p64, "DS41_MX4_DMIX_GN 1"));
+        mx4::check_moe_parity(&g64, run_p(p64), mx4, &mut rng, moe_cfg([128, 24, 6, 512, 576], true, false, false), "dmr256p_bm64_gn1");
     });
 }
