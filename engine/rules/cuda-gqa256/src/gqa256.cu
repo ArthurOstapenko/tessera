@@ -1,6 +1,6 @@
 #include <tessera/1/core>
 #include <tessera/1/mma>
-#include "mla_common.cuh"
+#include "gqa256_fp8.cuh"
 
 #if defined(TESSERA_CUDA)
 
@@ -50,12 +50,6 @@ static __device__ __forceinline__ u32 gqa256_pick(
     return (c >= from && c < to) ? c : 0xFFFFFFFFu;
 }
 
-static __device__ __forceinline__ float gqa_exp2(float x) {
-    float r;
-    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
-    return r;
-}
-
 static __device__ __forceinline__ u32 gqa_pack_p(float lo, float hi) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
     return attn_pack2<true>(lo * 32768.0f, hi * 32768.0f);
@@ -76,7 +70,7 @@ static __device__ __forceinline__ void gqa_unscale_acc(float acc[4][4]) {
 #endif
 }
 
-#if defined(GQA256_FP8_MMA) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ >= 1200)
+#if defined(GQA256_FP8_MMA) && GQA_ARCH_FP8_MMA
 #define GQA_HAVE_FP8_MMA 1
 #else
 #define GQA_HAVE_FP8_MMA 0
@@ -92,40 +86,6 @@ static __device__ __forceinline__ void gqa_unscale_acc(float acc[4][4]) {
 #define GQA256_FP8_MIN_BLOCKS (GQA_HAVE_FP8_MMA ? 4 : 3)
 #endif
 #endif
-
-static __device__ __forceinline__ u16 gqa_e4m3x2(float lo, float hi) {
-#if GQA_HAVE_FP8_MMA
-    u16 out; asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(out) : "f"(lo), "f"(hi)); return out;
-#else
-    (void)lo; (void)hi; return 0u;
-#endif
-}
-static __device__ __forceinline__ u32 gqa_pack_e4m3x4(float4 v, float inv) {
-    return u32(gqa_e4m3x2(v.x * inv, v.y * inv)) | (u32(gqa_e4m3x2(v.z * inv, v.w * inv)) << 16u);
-}
-static __device__ __forceinline__ void gqa_mma_fp8(float d[4], const u32 a[4], const u32 b[2]) {
-#if GQA_HAVE_FP8_MMA
-    asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
-#else
-    (void)d; (void)a; (void)b;
-#endif
-}
-static __device__ __forceinline__ float4 gqa_load_q4_f32(const mma::x_t* p) {
-#if defined(X_BF16)
-    uint2 h = *reinterpret_cast<const uint2*>(p);
-    return make_float4(__uint_as_float(h.x << 16u), __uint_as_float(h.x & 0xFFFF0000u),
-                       __uint_as_float(h.y << 16u), __uint_as_float(h.y & 0xFFFF0000u));
-#else
-    return *reinterpret_cast<const float4*>(p);
-#endif
-}
-static __device__ __forceinline__ float gqa_max4(float4 v) { return fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))); }
-
-static __device__ __forceinline__ float gqa_fmax(float a, float b) {
-    return (a >= b || isnan(a)) ? a : b;
-}
 
 static __device__ __forceinline__ void gqa_fp8_pv_half(
     float acc_e[4], float acc_o[4], const u32 p16[16][16], u32 g, u32 t, const u32 r[4]) {
@@ -411,34 +371,25 @@ static __device__ __forceinline__ void gqa256_fp8_body(
     u32 q_col = (wl << 6u) + (USE_FP8_MMA ? (t << 2u) : (t << 4u));
     const mma::x_t* qp0 = v0 ? (q + u64(row * heads + h0 + g) * 256ull + q_col) : nullptr;
     const mma::x_t* qp1 = v1 ? (q + u64(row * heads + h0 + g + 8u) * 256ull + q_col) : nullptr;
-    float4 f0[4], f1[4];
-    float am0 = 0.0f, am1 = 0.0f;
-#pragma unroll
-    for (u32 i = 0u; i < 4u; i++) {
-        u32 dc = USE_FP8_MMA ? (i << 4u) : (i << 2u);
-        f0[i] = v0 ? gqa_load_q4_f32(qp0 + dc) : make_float4(0.f, 0.f, 0.f, 0.f);
-        f1[i] = v1 ? gqa_load_q4_f32(qp1 + dc) : make_float4(0.f, 0.f, 0.f, 0.f);
-        am0 = fmaxf(am0, gqa_max4(f0[i])); am1 = fmaxf(am1, gqa_max4(f1[i]));
-    }
-    am0 = fmaxf(am0, __shfl_xor_sync(0xFFFFFFFFu, am0, 1u));
-    am0 = fmaxf(am0, __shfl_xor_sync(0xFFFFFFFFu, am0, 2u));
-    am1 = fmaxf(am1, __shfl_xor_sync(0xFFFFFFFFu, am1, 1u));
-    am1 = fmaxf(am1, __shfl_xor_sync(0xFFFFFFFFu, am1, 2u));
 #if defined(GQA256_FP8_MMA)
     if constexpr (USE_FP8_MMA) {
-        float iq0 = (am0 > 0.0f) ? (448.0f / am0) : 0.0f, iq1 = (am1 > 0.0f) ? (448.0f / am1) : 0.0f;
-        if (wg == 0u && t == 0u) {
-            sm.q_scale[g][wl] = ((am0 > 0.0f) ? (am0 * (1.0f / 448.0f)) : 1.0f) * sc_h;
-            sm.q_scale[g + 8u][wl] = ((am1 > 0.0f) ? (am1 * (1.0f / 448.0f)) : 1.0f) * sc_h;
-        }
-#pragma unroll
-        for (u32 ks = 0u; ks < 2u; ks++) {
-            qf[ks][0] = gqa_pack_e4m3x4(f0[ks << 1u], iq0); qf[ks][1] = gqa_pack_e4m3x4(f1[ks << 1u], iq1);
-            qf[ks][2] = gqa_pack_e4m3x4(f0[(ks << 1u) + 1u], iq0); qf[ks][3] = gqa_pack_e4m3x4(f1[(ks << 1u) + 1u], iq1);
-        }
+        gqa_load_q_fp8(qp0, qp1, v0, v1, sc_h, wg, wl, g, t, sm.q_scale, qf);
     } else
 #endif
     {
+        float4 f0[4], f1[4];
+        float am0 = 0.0f, am1 = 0.0f;
+#pragma unroll
+        for (u32 i = 0u; i < 4u; i++) {
+            u32 dc = i << 2u;
+            f0[i] = v0 ? gqa_load_q4_f32(qp0 + dc) : make_float4(0.f, 0.f, 0.f, 0.f);
+            f1[i] = v1 ? gqa_load_q4_f32(qp1 + dc) : make_float4(0.f, 0.f, 0.f, 0.f);
+            am0 = fmaxf(am0, gqa_max4(f0[i])); am1 = fmaxf(am1, gqa_max4(f1[i]));
+        }
+        am0 = fmaxf(am0, __shfl_xor_sync(0xFFFFFFFFu, am0, 1u));
+        am0 = fmaxf(am0, __shfl_xor_sync(0xFFFFFFFFu, am0, 2u));
+        am1 = fmaxf(am1, __shfl_xor_sync(0xFFFFFFFFu, am1, 1u));
+        am1 = fmaxf(am1, __shfl_xor_sync(0xFFFFFFFFu, am1, 2u));
         bool ok0 = (am0 > 1e-30f) && isfinite(am0), ok1 = (am1 > 1e-30f) && isfinite(am1);
         float iq0 = ok0 ? (256.0f / am0) : 1.0f, iq1 = ok1 ? (256.0f / am1) : 1.0f;
         if (wg == 0u && t == 0u) {

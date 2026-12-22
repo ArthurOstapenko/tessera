@@ -3006,6 +3006,7 @@ dependencies = [
  "tessera-attention",
  "tessera-cuda-attention",
  "tessera-cuda-linear",
+ "tessera-cuda-rocm-qsa",
  "tessera-cuda-rocm-trellis",
  "tessera-device",
  "tessera-gpukit",

@@ -2,11 +2,11 @@
 
 use crate::LANES;
 use crate::{
-    ROCM_FLASH_CUH, RaggedMeta, decode_target, parse_ragged_with, qsa_dense_ok, qsa_unique_ids,
-    sunk_args,
+    ROCM_FLASH_CUH, RaggedMeta, decode_target, parse_ragged_with, qsa_dense_ok, sunk_args,
 };
 use tessera_device::{ROCM_LACKS, cuda_prefixed, rocm_rule};
 use tessera_graph::Order;
+use tessera_lower::sites::qsa_unique_ids;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree, load_key,
 };
@@ -155,7 +155,7 @@ fn check_listed_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     }
     let gqa = m.heads / m.kv_heads;
     let grp_ratio = tune.grp_max_ratio();
-    let grouped = qsa_unique_ids(tree, &reads)
+    let grouped = qsa_unique_ids(tree, reads[6], reads[3], reads[4])
         && matches!(gqa, 4 | 8 | 16)
         && rows_n >= 2
         && grp_ratio > 0

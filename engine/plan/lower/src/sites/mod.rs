@@ -2,7 +2,7 @@
 
 tessera_automod::dir!("src/sites", private);
 
-pub use attend::{Attend, Delta, GroupIndex, Hits, Ssm, TiledIndexer};
+pub use attend::{Attend, Delta, GroupIndex, Hits, Ssm, TiledIndexer, qsa_unique_ids};
 pub use chain::Chain;
 pub use coded::{Coded, group_launch, group_load};
 pub use conv::match_conv_site;

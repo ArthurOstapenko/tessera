@@ -627,3 +627,15 @@ impl TiledIndexer {
         })
     }
 }
+
+/// Whether `ids` is a matching ragged `Op::Qsa`.
+pub fn qsa_unique_ids(tree: &Tree, ids: T, slots: T, positions: T) -> bool {
+    let qsa_node = tree.node(ids);
+    let Term::Op(Op::Qsa(qsa_op)) = qsa_node.term else {
+        return false;
+    };
+    qsa_op.ragged
+        && qsa_node.args.len() >= 5
+        && qsa_node.args[3] == slots
+        && qsa_node.args[4] == positions
+}

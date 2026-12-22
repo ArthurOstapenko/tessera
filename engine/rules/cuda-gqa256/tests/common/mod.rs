@@ -207,6 +207,13 @@ pub fn find_entry(plan: &Plan, kernel: &str) -> (&'static str, Option<u64>) {
 /// One I/O variant: q dtype, output form, splits, entry prefix.
 pub type IoVariant = (DType, &'static dyn Load, usize, &'static str);
 
+/// Quantizes tensor values to an exact FP8 grid.
+pub fn snap_fp8(t: Tensor) -> Tensor {
+    let vals = t.floats().unwrap().iter();
+    let snapped = vals.map(|&x| (x.clamp(-3.0, 3.0) * 4.0).round() * 0.25);
+    Tensor::f32(t.shape.clone(), snapped.collect())
+}
+
 /// Checks each variant's sm_121 entry. Returns distinct entries and keys.
 pub fn io_entries(kv: &'static dyn Load, picks: u64, variants: &[IoVariant]) -> (usize, usize) {
     let (mut entries, mut keys) = (Vec::new(), Vec::new());

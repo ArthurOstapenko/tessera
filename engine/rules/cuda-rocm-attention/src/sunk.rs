@@ -7,6 +7,7 @@ use crate::{LANES, needs};
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, rocm_rule};
 use tessera_graph::{Mask, Op, Order};
 use tessera_lower::form::Load as Stored;
+use tessera_lower::sites::qsa_unique_ids;
 use tessera_lower::{
     Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree,
     load_key,
@@ -314,21 +315,9 @@ fn pf_launches(k: &FlashSunk, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
-/// Whether `reads[6]` is a matching ragged QSA op.
-pub(crate) fn qsa_unique_ids(tree: &Tree, reads: &[T; 8]) -> bool {
-    let qsa_node = tree.node(reads[6]);
-    let Term::Op(Op::Qsa(qsa_op)) = qsa_node.term else {
-        return false;
-    };
-    qsa_op.ragged
-        && qsa_node.args.len() >= 5
-        && qsa_node.args[3] == reads[3]
-        && qsa_node.args[4] == reads[4]
-}
-
 /// Whether QSA picks cover all causal keys densely.
 pub(crate) fn qsa_dense_ok(tree: &Tree, at: T, m: &RaggedMeta, reads: &[T; 8]) -> bool {
-    if m.picks == 0 || m.rel_win > 0 || !qsa_unique_ids(tree, reads) {
+    if m.picks == 0 || m.rel_win > 0 || !qsa_unique_ids(tree, reads[6], reads[3], reads[4]) {
         return false;
     }
     let Term::Op(Op::Attend(a)) = &tree.node(at).term else {
