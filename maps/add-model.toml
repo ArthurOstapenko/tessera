@@ -13,4 +13,4 @@ steps = [
   { do = "run", pkg = "tessera-parity", mode = "test" },
   { do = "run", pkg = "tessera-cli", mode = "bin", args = ["--model", "<dir>", "task", "ask", "<prompt>"] },
 ]
-each = [{ of = "tessera_models_core::preset::PRESETS", has = "tessera_parity::Spec" }]
+each = [{ of = "tessera_models_core::shared::preset::PRESETS", has = "tessera_parity::Spec" }]

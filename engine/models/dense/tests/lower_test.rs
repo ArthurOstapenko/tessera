@@ -7,8 +7,7 @@ use tessera_lower::form::{BF16_FORM, INT4_FORM, NVFP4_FORM, named};
 use tessera_lower::{
     Backend, Cluster, Device, Limits, Pins, Plan, Platform, Recipe, Settings, lower,
 };
-use tessera_models_core::Stack;
-use tessera_models_core::shared::Swiglu;
+use tessera_models_core::shared::{Stack, Swiglu};
 use tessera_models_dense::decoder::{Config, Moe, stepper};
 use tessera_models_dense::qwen4_exp::{self, Ple, RotatedMoe};
 use tessera_models_dense::qwen35::Recurrent;

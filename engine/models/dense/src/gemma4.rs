@@ -542,7 +542,7 @@ fn stepper_of<D: Dense>(c: &Config, host_ple: bool) -> Graph {
     let ple_norm = use_host.then(|| trace::declare::<PleNorm>(&m));
     let (ffs, ples) = layer_blocks::<D>(&m, c);
     let heads = attention(&m, c);
-    let masked = c.stack.steps == tessera_models_core::Steps::Masked;
+    let masked = c.stack.steps == tessera_models_core::shared::Steps::Masked;
     let ple_port = use_host.then(|| Port {
         role: Role::Ple,
         ty: TensorType::new(

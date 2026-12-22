@@ -1,5 +1,13 @@
 //! Pieces every token model's program uses.
 
+pub mod dflash_shard;
+#[cfg(test)]
+mod dflash_shard_test;
+pub mod preset;
+pub mod rope_scale;
+#[cfg(test)]
+mod rope_scale_test;
+
 use crate::keys::{At, Keys};
 use std::cell::RefCell;
 use std::ops::Deref;
@@ -203,7 +211,7 @@ impl<'a, D: Dense> Attend<'a, D> {
         if let Some(([cos, sin], half)) = &self.tables {
             assert!(turned.is_none(), "host rotary tables turn every pair");
             let half = half.clone();
-            return crate::rope_scale::rope_by_table(&t, [cos, sin], &self.lead, (half, pairs));
+            return rope_scale::rope_by_table(&t, [cos, sin], &self.lead, (half, pairs));
         }
         match turned {
             Some(n) => t.rope_part(positions, theta, pairs, n),

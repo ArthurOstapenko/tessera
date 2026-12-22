@@ -36,7 +36,7 @@ tessera_registry::registry! {
 #[macro_export]
 macro_rules! preset_value {
     ($($field:ident: $value:expr),*) => {{
-        let mut p = $crate::preset::Preset::NONE;
+        let mut p = $crate::shared::preset::Preset::NONE;
         $(p.$field = Some($value);)*
         p
     }};
@@ -47,12 +47,12 @@ macro_rules! preset_value {
 macro_rules! model_preset {
     ($name:literal $(, $field:ident: $value:expr)* $(,)?) => {
         #[cfg(not(target_family = "wasm"))]
-        $crate::preset::register! {
-            [$crate::preset::PRESETS]: ByName<$crate::preset::Preset>,
+        $crate::shared::preset::register! {
+            [$crate::shared::preset::PRESETS]: ByName<$crate::shared::preset::Preset>,
             $name => $crate::preset_value!($($field: $value),*)
         }
         #[cfg(target_family = "wasm")]
-        const _: $crate::preset::Preset = $crate::preset_value!($($field: $value),*);
+        const _: $crate::shared::preset::Preset = $crate::preset_value!($($field: $value),*);
     };
 }
 

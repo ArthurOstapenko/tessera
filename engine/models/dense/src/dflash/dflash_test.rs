@@ -188,7 +188,7 @@ fn d2t_stepper_runs() {
     let (gs, gsh) = (stepper::<Norm>(&cfg), stepper_host_embed::<Norm>(&cfg));
     assert!(tessera_graph::verify(&gs).is_ok() && tessera_graph::verify(&gsh).is_ok());
     assert!(
-        tessera_models_core::dflash_shard::shard(
+        tessera_models_core::shared::dflash_shard::shard(
             &gs,
             &tessera_graph::Parts::even(2),
             &|_, _, _, _| true,

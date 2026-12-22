@@ -1,6 +1,6 @@
 use tessera_graph::{Op, Pairs, Role, Stage};
 use tessera_interp::{Store, Tensor, run, run_kept};
-use tessera_models_core::Stack;
+use tessera_models_core::shared::Stack;
 use tessera_models_moe::mla::{Config, Index, Moe, program, stepper};
 use tessera_testkit::{Noise, weights};
 

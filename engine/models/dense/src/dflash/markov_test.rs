@@ -4,7 +4,7 @@ use super::markov::{branch_graph, score_branch, top_children};
 use super::{Config, MarkovConfig, TargetSpec, stepper};
 use tessera_graph::{DType, DimName::Embedding, Parts, PathSeg};
 use tessera_interp::{Tensor, run, run_ranks};
-use tessera_models_core::dflash_shard::shard;
+use tessera_models_core::shared::dflash_shard::shard;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 

@@ -9,7 +9,7 @@ use tessera_lower::{
     ByBackend, Device, Draft, Kernel, Launch, Limits, Needs, Platform, Rule, Settings, Source,
     Step, T, Tree, lower,
 };
-use tessera_models_core::preset;
+use tessera_models_core::shared::preset;
 // Links the presets this test names.
 use tessera_models_dense as _;
 use tessera_models_encoders as _;

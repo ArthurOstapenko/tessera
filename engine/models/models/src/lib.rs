@@ -1,7 +1,8 @@
 //! Model descriptions, traced into graphs.
 
-pub use tessera_models_core::{
-    Rotated, Stack, Steps, dflash_shard, keys, preset, rope_scale, shared,
+pub use tessera_models_core::keys;
+pub use tessera_models_core::shared::{
+    self, Rotated, Stack, Steps, dflash_shard, preset, rope_scale,
 };
 pub use tessera_models_dense::*;
 pub use tessera_models_diffusion::*;

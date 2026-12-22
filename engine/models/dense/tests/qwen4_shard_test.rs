@@ -9,7 +9,7 @@ use tessera_graph_passes::{MoeShard, Sharded, shard_mode};
 use tessera_interp::{Tensor, run, run_parts, run_ranks};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Cache, Cluster, Device, Pins, Settings, T, Term, Tree, Wants, lower};
-use tessera_models_core::{Stack, dflash_shard};
+use tessera_models_core::shared::{Stack, dflash_shard};
 use tessera_models_dense::qwen4_exp::{self, Moe, Ple, RotatedMoe};
 use tessera_models_dense::qwen35::Recurrent;
 use tessera_models_dense::{decoder, dflash};
@@ -233,7 +233,8 @@ fn dflash_rotated_tp2_clean() {
     cfg.target_layers = vec![1, 12, 24, 36, 47];
     let g = dflash::stepper_rotated::<Norm>(&cfg);
     let sh =
-        tessera_models_core::dflash_shard::shard(&g, &Parts::even(2), &|_, _, _, _| true).unwrap();
+        tessera_models_core::shared::dflash_shard::shard(&g, &Parts::even(2), &|_, _, _, _| true)
+            .unwrap();
     assert_clean_shard(&sh, 10, "dflash");
     let has = |suf: &str| {
         sh.graph
@@ -341,7 +342,7 @@ fn bf16_store_forms() {
     let mut cfg = dflash::Config::toy(&target, 4, 0, 1, 32);
     cfg.target_layers = vec![1, 2];
     let parts = Parts::even(2);
-    let sh = tessera_models_core::dflash_shard::shard(
+    let sh = tessera_models_core::shared::dflash_shard::shard(
         &dflash::stepper::<Norm>(&cfg),
         &parts,
         &|_, _, _, _| true,

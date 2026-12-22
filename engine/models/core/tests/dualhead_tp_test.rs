@@ -11,7 +11,7 @@ use tessera_mem::{
     form::Form,
     screen::{GROUP, HEAD, Int4Bf16, RECORD, RECORD_BYTES, dot_slack, err_step},
 };
-use tessera_models_core::dflash_shard::shard;
+use tessera_models_core::shared::dflash_shard::shard;
 use tessera_rules as _;
 use tessera_testkit::Noise;
 use tessera_trace::{EntryKind::Forward, Linear, Model, Port, Role};

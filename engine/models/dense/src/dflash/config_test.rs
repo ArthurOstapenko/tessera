@@ -2,7 +2,7 @@ use super::{
     BridgeConfig, Config, MarkovConfig, TargetSpec, default_layers, stepper, stepper_host_embed,
 };
 use tessera_graph::{Op, Parts, Placement, Role, Stage};
-use tessera_models_core::dflash_shard;
+use tessera_models_core::shared::dflash_shard;
 use tessera_models_core::keys::{Keys, Offered};
 use tessera_trace::{Norm, PathSeg};
 

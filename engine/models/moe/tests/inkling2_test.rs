@@ -480,7 +480,11 @@ fn mixed_pins() -> tessera_lower::Pins {
 fn mixed_experts_fast() {
     let small = Config::small();
     let wide = Config {
-        stack: tessera_models_core::Stack::sized([64, 128, small.stack.layers, 4, 4, 128], 2, 16),
+        stack: tessera_models_core::shared::Stack::sized(
+            [64, 128, small.stack.layers, 4, 4, 128],
+            2,
+            16,
+        ),
         ..small
     };
     let g = stepper::<Coded>(&wide);
