@@ -8,4 +8,5 @@ description = "Exact Ling-3.2-Flash moonshot prototypes and randomized verificat
 
 [dependencies]
 tessera-engine-hooks = { workspace = true }
+tessera-graph = { workspace = true }
 tessera-models-moe = { workspace = true }

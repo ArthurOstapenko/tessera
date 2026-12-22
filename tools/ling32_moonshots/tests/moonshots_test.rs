@@ -1,8 +1,433 @@
 //! Integration property and adversarial tests for Track 8 moonshots.
 
+use std::collections::HashSet;
+use tessera_engine_hooks::sample::{Sampler, Sampling};
+use tessera_graph::Bf16;
+use tessera_ling32_moonshots::gumbel_verify::{
+    ShardTopK, SparseSample, admits_topk_edge, audit_gumbel_verify, engine_oracle_gumbel,
+    merge_shard_cutoff, reduce_shard_hits, sparse_gumbel, sparse_shard_from_max,
+};
+use tessera_ling32_moonshots::math::Rng;
+use tessera_ling32_moonshots::pca_audit::audit_pca_head;
+use tessera_ling32_moonshots::pca_head::{HeadBudget, PcaHead};
 use tessera_ling32_moonshots::split_trunk::{
     audit_split_eps, audit_split_sched, audit_split_trunk, check_malformed_state, check_zero_state,
 };
+
+#[test]
+fn pca_head_exact() {
+    let b = HeadBudget::ling32_tp4();
+    assert_eq!(b.bf16_bytes, 321_912_832);
+    assert_eq!(b.abi_row_payload_bytes, 1_328);
+    assert_eq!(b.abi_payload_bytes, 39_296 * 1_328);
+    assert_eq!(b.abi_row_meta_bytes, 39_296 * 21);
+    assert_eq!(b.padded_row_stride_bytes, 1_344);
+    assert_eq!(b.padded_payload_bytes, 52_813_824);
+    assert_eq!(b.padded_row_meta_bytes, 39_296 * 24);
+    assert_eq!(b.shared_basis_bytes, 4_210_688);
+    assert_eq!(
+        b.abi_screen_resident_bytes,
+        b.abi_payload_bytes + b.abi_row_meta_bytes + b.shared_basis_bytes
+    );
+    assert_eq!(
+        b.abi_total_with_bf16_bytes,
+        b.abi_screen_resident_bytes + b.bf16_bytes
+    );
+    assert!(b.modeled_payload_ratio > 6.1 && b.modeled_payload_ratio < 6.2);
+    assert!(b.modeled_stream_ratio > 6.0 && b.modeled_stream_ratio < 6.15);
+
+    let audit = audit_pca_head(0x5eed_0101, 256, 128, 32, 64, 8, 1000);
+    assert_eq!(audit.interval_rows_checked, 256 * 1000);
+    assert_eq!(audit.argmax_mismatches, 0);
+    assert_eq!(audit.topk_mismatches, 0);
+    assert_eq!(audit.nonfinite_oracle_rows, 0);
+    assert_eq!(audit.fail_open_rows, 0);
+    assert_eq!(audit.nonfinite_viol, 0);
+    assert!(audit.max_lower_viol <= 0.0);
+    assert!(audit.max_upper_viol <= 0.0);
+    assert!(audit.mean_argmax_pct < 25.0);
+}
+
+#[test]
+fn pca_head_overflow_nonfinite() {
+    let h = 64usize;
+    let k = 8usize;
+    let mut basis = vec![vec![0.0f32; h]; k];
+    for (r, row) in basis.iter_mut().enumerate() {
+        row[r] = 1.0f32;
+    }
+    // Rows 1 and 2 (`+/-1e20`) overflow F16 group scales.
+    let mut bf16_w = vec![Bf16::from(0.5f32); 3 * h];
+    for d in 0..h {
+        bf16_w[h + d] = Bf16::from(1.0e20f32);
+        bf16_w[2 * h + d] = Bf16::from(-1.0e20f32);
+    }
+    let head = PcaHead::pack(bf16_w, 3, h, basis, 64);
+
+    let x = vec![1.0f32; h];
+    let sc = head.screen(&x);
+    let exact = head.brute_logits(&x);
+    for (i, &ex) in exact.iter().enumerate() {
+        assert!(sc.lower(i) <= f64::from(ex));
+        assert!(f64::from(ex) <= sc.upper(i));
+    }
+    // Row 0 stays finite while overflowed rows fail open.
+    assert!(sc.upper(0).is_finite());
+    assert!(sc.upper(1).is_infinite() && sc.upper(2).is_infinite());
+    let got = head.argmax_from_screen(&x, &sc);
+    let want = head.brute_argmax(&x);
+    assert_eq!(got.token, want.0);
+    assert_eq!(got.logit.to_bits(), want.1.to_bits());
+
+    // Non-finite input must fail open cleanly without panic.
+    let mut x_nan = vec![1.0f32; h];
+    x_nan[7] = f32::NAN;
+    let sc_nan = head.screen(&x_nan);
+    assert!(sc_nan.upper(0).is_infinite());
+    let got_nan = head.argmax_from_screen(&x_nan, &sc_nan);
+    let want_nan = head.brute_argmax(&x_nan);
+    assert_eq!(got_nan.token, want_nan.0);
+}
+
+#[test]
+fn gumbel_verify_edges() {
+    // Verify Rng::uniform stays strictly inside (0, 1).
+    let mut rng = Rng::new(0x1234_5678);
+    for _ in 0..100_000 {
+        let u = rng.uniform();
+        assert!(u > 0.0 && u < 1.0);
+    }
+
+    let audit = audit_gumbel_verify(0x5eed_0202, 256, 128, 32, 64, 1000);
+    assert_eq!(audit.mismatches, 0);
+    assert_eq!(audit.block_mismatches, 0);
+    assert!(audit.min_p_pct < 35.0);
+    assert!(audit.block_visited_rescore_pct < 35.0);
+
+    // Equal `2^100` logits (`T=1`) must preserve Gumbel noise.
+    let h = 64usize;
+    let vocab = 16usize;
+    let mut basis = vec![vec![0.0f32; h]; 8];
+    for (r, row) in basis.iter_mut().enumerate() {
+        row[r] = 1.0f32;
+    }
+    let big = 2.0f32.powi(100);
+    let mut bf16_w = vec![Bf16::from(0.0f32); vocab * h];
+    for i in 0..vocab {
+        bf16_w[i * h] = Bf16::from(big);
+    }
+    let head = PcaHead::pack(bf16_w, vocab, h, basis, 64);
+    let mut x = vec![0.0f32; h];
+    x[0] = 1.0f32;
+
+    let mut winners = HashSet::new();
+    for s in 0..50u64 {
+        let cfg = SparseSample::single(1.0, 0.0, 0, s + 100, s);
+        let got = sparse_gumbel(&head, &x, cfg, None).token;
+        let want = engine_oracle_gumbel(&head, &x, cfg);
+        assert_eq!(got, want);
+        winners.insert(got);
+    }
+    assert!(
+        winners.len() > 4,
+        "equal 2^100 logits must preserve Gumbel diversity, got {winners:?}"
+    );
+
+    // `min_p > 1.0` empties candidates -> matches engine fallback to exact argmax.
+    for top_k in [0usize, 4usize] {
+        let cfg = SparseSample::single(0.8, 1.5, top_k, 42, 7);
+        assert_eq!(
+            sparse_gumbel(&head, &x, cfg, None).token,
+            engine_oracle_gumbel(&head, &x, cfg)
+        );
+    }
+
+    // `T = 0.0` and `T < 0.0` dispatch greedy cleanly.
+    for temp in [0.0f32, -0.5f32] {
+        let cfg = SparseSample::single(temp, 0.05, 8, 99, 3);
+        assert_eq!(
+            sparse_gumbel(&head, &x, cfg, None).token,
+            engine_oracle_gumbel(&head, &x, cfg)
+        );
+    }
+}
+
+#[test]
+fn gumbel_tp_shard_parity() {
+    // Astra R2 BLOCKER 2: four 1-token shards with `top_k=1`.
+    let h_ce = 64usize;
+    let basis_ce = vec![vec![0.0f32; h_ce]; 4];
+    let ce_shards: Vec<PcaHead> = (0..4)
+        .map(|_| {
+            PcaHead::pack(
+                vec![Bf16::from(0.0f32); h_ce],
+                1,
+                h_ce,
+                basis_ce.clone(),
+                64,
+            )
+        })
+        .collect();
+    let ce_full = PcaHead::pack(vec![Bf16::from(0.0f32); 4 * h_ce], 4, h_ce, basis_ce, 64);
+    let x_ce = vec![1.0f32; h_ce];
+    let ce_screens: Vec<_> = ce_shards.iter().map(|sh| sh.screen(&x_ce)).collect();
+    let ce_tops: Vec<Vec<(u32, f32)>> = ce_shards
+        .iter()
+        .zip(&ce_screens)
+        .enumerate()
+        .map(|(r, (sh, sc))| {
+            sh.topk_from_screen(&x_ce, sc, 1)
+                .items
+                .into_iter()
+                .map(|(id, z)| (r as u32 + id, z))
+                .collect()
+        })
+        .collect();
+    let (ce_max, ce_mode) = merge_shard_cutoff(&ce_tops, 1);
+    assert_eq!(
+        ce_mode,
+        ShardTopK::Edge {
+            global_id: 0,
+            logit: 0.0
+        }
+    );
+    let ce_hits: Vec<_> = (0..4)
+        .map(|r| {
+            let cfg = SparseSample {
+                temp: 1.0,
+                min_p: 0.0,
+                top_k: 1,
+                seed: 0,
+                pos: 0,
+                vocab_offset: r as u32,
+                total_vocab: 4,
+            };
+            sparse_shard_from_max(
+                &ce_shards[r],
+                &x_ce,
+                &ce_screens[r],
+                cfg,
+                ce_max,
+                ce_mode,
+                None,
+                None,
+            )
+        })
+        .collect();
+    let ce_got = reduce_shard_hits(&ce_hits);
+    let ce_want = engine_oracle_gumbel(&ce_full, &x_ce, SparseSample::single(1.0, 0.0, 1, 0, 0));
+    assert_eq!(ce_got, 0);
+    assert_eq!(ce_got, ce_want);
+
+    // Mixed signed-zero cutoff comparator on both edge signs.
+    let (_, pos_edge) = merge_shard_cutoff(&[vec![(0, -0.0f32)], vec![(1, 0.0f32)]], 1);
+    match pos_edge {
+        ShardTopK::Edge { global_id, logit } => {
+            assert_eq!(global_id, 1);
+            assert_eq!(logit.to_bits(), 0.0f32.to_bits());
+            assert!(!admits_topk_edge(0, -0.0f32, global_id, logit));
+            assert!(admits_topk_edge(1, 0.0f32, global_id, logit));
+            assert!(!admits_topk_edge(2, 0.0f32, global_id, logit));
+        }
+        other => panic!("expected +0.0 edge, got {other:?}"),
+    }
+    let (_, neg_edge) = merge_shard_cutoff(&[vec![(1, -0.0f32)], vec![(2, 0.0f32)]], 2);
+    match neg_edge {
+        ShardTopK::Edge { global_id, logit } => {
+            assert_eq!(global_id, 1);
+            assert_eq!(logit.to_bits(), (-0.0f32).to_bits());
+            assert!(admits_topk_edge(2, 0.0f32, global_id, logit));
+            assert!(admits_topk_edge(1, -0.0f32, global_id, logit));
+            assert!(!admits_topk_edge(2, -0.0f32, global_id, logit));
+        }
+        other => panic!("expected -0.0 edge, got {other:?}"),
+    }
+    // Zero upper bound rescores and admits +0.0 past -0.0 edge.
+    let sz_cfg = SparseSample {
+        temp: 1.0,
+        min_p: 0.0,
+        top_k: 2,
+        seed: 0,
+        pos: 0,
+        vocab_offset: 2,
+        total_vocab: 4,
+    };
+    let hit_neg_edge = sparse_shard_from_max(
+        &ce_shards[2],
+        &x_ce,
+        &ce_screens[2],
+        sz_cfg,
+        0.0f32,
+        neg_edge,
+        None,
+        None,
+    );
+    assert!(hit_neg_edge.has_candidate && hit_neg_edge.global_token == 2);
+    let hit_pos_edge = sparse_shard_from_max(
+        &ce_shards[2],
+        &x_ce,
+        &ce_screens[2],
+        sz_cfg,
+        0.0f32,
+        pos_edge,
+        None,
+        None,
+    );
+    assert!(!hit_pos_edge.has_candidate);
+
+    // 200 randomized 4-rank TP trials across greedy, min_p, and top_k.
+    let mut rng = Rng::new(0x5eed_7777);
+    let h = 64usize;
+    let shard_v = 64usize;
+    let total_v = shard_v * 4;
+    let mut basis = vec![vec![0.0f32; h]; 16];
+    for (r, row) in basis.iter_mut().enumerate() {
+        row[r] = 1.0f32;
+    }
+
+    let mut full_w = Vec::with_capacity(total_v * h);
+    for _ in 0..(total_v * h) {
+        full_w.push(Bf16::from(rng.normal() * 0.35));
+    }
+
+    let shards: Vec<PcaHead> = (0..4)
+        .map(|r| {
+            let slice = full_w[r * shard_v * h..(r + 1) * shard_v * h].to_vec();
+            PcaHead::pack(slice, shard_v, h, basis.clone(), 64)
+        })
+        .collect();
+    let full_head = PcaHead::pack(full_w, total_v, h, basis, 64);
+
+    for t in 0..200 {
+        let x: Vec<f32> = (0..h).map(|_| rng.normal()).collect();
+        let (temp, min_p, top_k) = match t % 7 {
+            0 => (0.0f32, 0.05f32, 8usize),
+            1 => (-0.5f32, 0.0f32, 0usize),
+            2 => (0.7f32, 0.0f32, 0usize),
+            3 => (0.8f32, 0.05f32, 0usize),
+            4 => (1.0f32, 0.0f32, 1usize),
+            5 => (0.9f32, 0.05f32, 12usize),
+            _ => (0.8f32, 1.5f32, 16usize),
+        };
+        let seed = rng.next_u64();
+        let pos = t as u64;
+
+        let screens: Vec<_> = shards.iter().map(|sh| sh.screen(&x)).collect();
+        let (global_max, top_k_mode) = if top_k > 0 {
+            let local_tops: Vec<Vec<(u32, f32)>> = shards
+                .iter()
+                .zip(&screens)
+                .enumerate()
+                .map(|(r, (sh, sc))| {
+                    let off = (r * shard_v) as u32;
+                    sh.topk_from_screen(&x, sc, top_k)
+                        .items
+                        .into_iter()
+                        .map(|(id, z)| (off + id, z))
+                        .collect()
+                })
+                .collect();
+            merge_shard_cutoff(&local_tops, top_k)
+        } else {
+            let local_maxes: Vec<Vec<(u32, f32)>> = shards
+                .iter()
+                .zip(&screens)
+                .enumerate()
+                .map(|(r, (sh, sc))| {
+                    let arg = sh.argmax_from_screen(&x, sc);
+                    vec![((r * shard_v) as u32 + arg.token, arg.logit)]
+                })
+                .collect();
+            merge_shard_cutoff(&local_maxes, 0)
+        };
+
+        let hits: Vec<_> = (0..4)
+            .map(|r| {
+                let cfg = SparseSample {
+                    temp,
+                    min_p,
+                    top_k,
+                    seed,
+                    pos,
+                    vocab_offset: (r * shard_v) as u32,
+                    total_vocab: total_v,
+                };
+                sparse_shard_from_max(
+                    &shards[r],
+                    &x,
+                    &screens[r],
+                    cfg,
+                    global_max,
+                    top_k_mode,
+                    None,
+                    None,
+                )
+            })
+            .collect();
+        let got = reduce_shard_hits(&hits);
+
+        let mut logits = full_head.brute_logits(&x);
+        let sampler = Sampler::new(Sampling {
+            temperature: temp,
+            top_p: 1.0,
+            top_k,
+            min_p,
+            seed: Some(seed),
+            ..Sampling::default()
+        });
+        let want = sampler
+            .weights_with_temp(temp, &mut logits, None, &[])
+            .draw_gumbel(seed, pos);
+        assert_eq!(
+            got, want,
+            "TP shard mismatch at trial {t} (T={temp}, min_p={min_p}, top_k={top_k})"
+        );
+    }
+}
+
+#[test]
+#[should_panic(expected = "requires distributed ShardTopK")]
+fn gumbel_tp_unbounded_panics() {
+    let h = 64usize;
+    let basis = vec![vec![0.0f32; h]; 4];
+    let shard = PcaHead::pack(vec![Bf16::from(0.0f32); h], 1, h, basis, 64);
+    let x = vec![1.0f32; h];
+    let sc = shard.screen(&x);
+    let cfg = SparseSample {
+        temp: 1.0,
+        min_p: 0.0,
+        top_k: 1,
+        seed: 0,
+        pos: 0,
+        vocab_offset: 0,
+        total_vocab: 4,
+    };
+    let _ = sparse_shard_from_max(&shard, &x, &sc, cfg, 0.0, ShardTopK::Unbounded, None, None);
+}
+
+#[test]
+#[should_panic(expected = "requires full-vocab")]
+fn gumbel_oracle_offset_panics() {
+    let h = 64usize;
+    let basis = vec![vec![0.0f32; h]; 4];
+    let shard = PcaHead::pack(vec![Bf16::from(0.0f32); 2 * h], 2, h, basis, 64);
+    let x = vec![1.0f32; h];
+    let cfg = SparseSample {
+        temp: 1.0,
+        min_p: 0.0,
+        top_k: 0,
+        seed: 0,
+        pos: 0,
+        vocab_offset: 1,
+        total_vocab: 3,
+    };
+    // Global IDs 1 and 2 select token 1.
+    let sc = shard.screen(&x);
+    let hit = sparse_shard_from_max(&shard, &x, &sc, cfg, 0.0, ShardTopK::Unbounded, None, None);
+    assert!(hit.has_candidate && hit.global_token == 1);
+    // Single-vocab oracle rejects nonzero vocab_offset cleanly.
+    let _ = engine_oracle_gumbel(&shard, &x, cfg);
+}
 
 #[test]
 fn split_trunk_invariant() {

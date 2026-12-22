@@ -3866,6 +3866,7 @@ name = "tessera-ling32-moonshots"
 version = "0.1.0"
 dependencies = [
  "tessera-engine-hooks",
+ "tessera-graph",
  "tessera-models-moe",
 ]
 

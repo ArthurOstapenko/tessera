@@ -1,8 +1,61 @@
 //! CLI runner printing Track 8 exactness and lockstep audits.
 
+use tessera_ling32_moonshots::gumbel_verify::audit_gumbel_verify;
+use tessera_ling32_moonshots::pca_audit::audit_pca_head;
+use tessera_ling32_moonshots::pca_head::HeadBudget;
 use tessera_ling32_moonshots::split_trunk::audit_split_trunk;
 
 fn main() {
+    let b = HeadBudget::ling32_tp4();
+    println!(
+        "[1a] Ling-3.2-Flash TP=4 Logical Layout (before allocator align): BF16={:.2} MB, AbiPayload={:.2} MB ({} B/row), AbiRowMeta={:.2} MB (21 B/row), SharedBasis={:.2} MB, AbiScreenRes={:.2} MB, AbiTotalWithBF16={:.2} MB, modeled_ratio={:.2}x (modeled 4B-pad={} B/row, {:.2} MB)",
+        b.bf16_bytes as f64 / 1e6,
+        b.abi_payload_bytes as f64 / 1e6,
+        b.abi_row_payload_bytes,
+        b.abi_row_meta_bytes as f64 / 1e6,
+        b.shared_basis_bytes as f64 / 1e6,
+        b.abi_screen_resident_bytes as f64 / 1e6,
+        b.abi_total_with_bf16_bytes as f64 / 1e6,
+        b.modeled_stream_ratio,
+        b.padded_row_stride_bytes,
+        b.padded_payload_bytes as f64 / 1e6
+    );
+
+    let pca = audit_pca_head(0x7801_0001, 512, 256, 32, 64, 8, 1000);
+    println!(
+        "[1a] Outward PCA+FWHT Audit (V={}, H={}, k={}, G={}, {} trials, {} rows checked): argmax_err={}, topk_err={}, argmax_rescore={:.2}%, topk_rescore={:.2}%, max_lo_viol={:.3e}, max_hi_viol={:.3e}, nonfinite_oracle={}, fail_open={}, nonfinite_viol={}",
+        pca.vocab,
+        pca.hidden,
+        pca.pca_dim,
+        pca.group_size,
+        pca.trials,
+        pca.interval_rows_checked,
+        pca.argmax_mismatches,
+        pca.topk_mismatches,
+        pca.mean_argmax_pct,
+        pca.mean_topk_pct,
+        pca.max_lower_viol,
+        pca.max_upper_viol,
+        pca.nonfinite_oracle_rows,
+        pca.fail_open_rows,
+        pca.nonfinite_viol
+    );
+
+    let gumbel = audit_gumbel_verify(0x7802_0002, 512, 256, 32, 64, 1000);
+    println!(
+        "[1b] Engine-Parity Philox4x32 Gumbel-Max ({} trials vs Sampler): err={}, T0={:.2}%, pure_T={:.2}%, min_p={:.2}%, top_k={:.2}%, combo={:.2}%, block_err={}, visited_rescore={:.2}%, total_slot_rescore={:.2}%",
+        gumbel.trials,
+        gumbel.mismatches,
+        gumbel.greedy_t0_pct,
+        gumbel.pure_t_pct,
+        gumbel.min_p_pct,
+        gumbel.top_k_pct,
+        gumbel.combo_pct,
+        gumbel.block_mismatches,
+        gumbel.block_visited_rescore_pct,
+        gumbel.block_total_rescore_pct
+    );
+
     let st_oracle = audit_split_trunk(0x7805_0005, 20, 20, true);
     let st_probe = audit_split_trunk(0x7805_0006, 24, 12, false);
     println!(
