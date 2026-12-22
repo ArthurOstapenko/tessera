@@ -15,7 +15,7 @@ use tessera_graph::Order;
 use tessera_lower::form::{ActDtype, Load as Stored};
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Tree,
+    Arg, Compute, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Tree,
 };
 use tessera_lower::{GUESS, load_key};
 
@@ -556,6 +556,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         } else {
             Mode::Mv
         };
+        let a8_want = tune
+            .a8()
+            .unwrap_or(usize::from(tree.act_dtypes.dense == ActDtype::Int8));
+        // Exact compute takes Mv: the tiles round f32 x.
+        let exact_x = !site.x_bf16 && a8_want == 0 && tree.compute_at(at) != Compute::Bf16;
+        let mode = if exact_x { Mode::Mv } else { mode };
         let fits = match mode {
             Mode::Tall | Mode::Small => mm_fits,
             Mode::Mv => site.k.is_multiple_of(group) && (1..=8).contains(&site.m),
@@ -601,9 +607,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             Mode::Tall => 1,
         };
         let sm_ctas = site.n.div_ceil(warps * 16) * site.m.div_ceil(mt) * ks;
-        let a8_want = tune
-            .a8()
-            .unwrap_or(usize::from(tree.act_dtypes.dense == ActDtype::Int8));
         let a8 = a8_want != 0
             && mode != Mode::Mv
             && site.m >= tune.a8_min_rows()

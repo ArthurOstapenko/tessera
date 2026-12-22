@@ -10,7 +10,7 @@ use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{ActDtype, BF16_FORM, named};
-use tessera_lower::{Device, Limits, Pins, Platform, Settings, Source, lower};
+use tessera_lower::{Compute, Device, Limits, Pins, Platform, Settings, Source, lower};
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, graphs::linear, max_abs_diff};
 
@@ -67,10 +67,12 @@ fn check(set: &Settings, rng: &mut Noise, k: usize, n: usize, name: &str, g: usi
         if bf16 {
             pins = pins.activations(BF16_FORM).outputs(BF16_FORM);
         }
-        let dev = Device::guess(set).pinned(pins);
+        let ours = served(name, g, r, k);
+        // Other rules keep f32 x exact.
+        let compute = if ours { Compute::Bf16 } else { Compute::Exact };
+        let dev = Device::guess(set).pinned(pins).with_compute(compute);
         let plan = lower(&graph(k, n, bf16), 0, &[(Rows, r as u64)], &dev).unwrap();
         let hit = plan.steps.iter().any(|s| s.rule == "cuda_int8_g");
-        let ours = served(name, g, r, k);
         let narrow = ours && r <= 8 && n < 16 * dev.platform.units as usize;
         assert!(hit == ours || narrow, "{name} r={r}");
         if a8 {
@@ -114,7 +116,10 @@ fn int8_g_parity() {
     (plat.units, plat.bandwidth) = (48, 273e9);
     for (fi, name) in forms.into_iter().enumerate() {
         let pins = Pins::default().pin("w", named(name).unwrap());
-        let dev = Device::default().on(plat.clone()).pinned(pins);
+        let dev = Device::default()
+            .on(plat.clone())
+            .pinned(pins)
+            .with_compute(Compute::Bf16);
         for r in [1u64, 3, 5, 8, 64, 2048] {
             let p = lower(&graph(2048, 512, false), 0, &[(Rows, r)], &dev).unwrap();
             let hit = p.steps.iter().any(|s| s.rule == "cuda_int8_g");
@@ -126,7 +131,10 @@ fn int8_g_parity() {
     p121.arch = "sm_121".into();
     let q8_dev = |cs: Option<u64>| {
         let pins = Pins::default().pin("w", named("q8_0").unwrap());
-        let mut dev = Device::default().on(p121.clone()).pinned(pins);
+        let mut dev = Device::default()
+            .on(p121.clone())
+            .pinned(pins)
+            .with_compute(Compute::Bf16);
         if let Some(v) = cs {
             dev.knobs.set("cuda_int8_g:small_stream", v).unwrap();
         }
@@ -219,7 +227,10 @@ fn check_a8_lower(plat: &Platform) {
         ("int8_g16", 512, false),
         ("int8_g128", 512, false),
     ] {
-        let dev = Device::default().on(plat.clone()).pinned(pin(name));
+        let dev = Device::default()
+            .on(plat.clone())
+            .pinned(pin(name))
+            .with_compute(Compute::Bf16);
         let p = lower(&graph(2048, 512, true), 0, &[(Rows, r)], &dev).unwrap();
         assert_eq!(
             p.steps
@@ -263,7 +274,10 @@ fn check_a8_lower(plat: &Platform) {
     let mut out1 = g.entries[0].outputs[0].clone();
     out1.node = mm1_id;
     g.entries[0].outputs.push(out1);
-    let dev = Device::default().on(plat.clone()).pinned(pin("q8_0"));
+    let dev = Device::default()
+        .on(plat.clone())
+        .pinned(pin("q8_0"))
+        .with_compute(Compute::Bf16);
     let p = lower(&g, 0, &[(Rows, 512)], &dev).unwrap();
     let count = |n| p.steps.iter().filter(|s| s.kernel.name() == n).count();
     assert_eq!((count("cuda_int8_g_prep_a8"), count("cuda_int8_g")), (1, 2));
