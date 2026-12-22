@@ -5,10 +5,10 @@ use super::generate::{
     open_towers, ready_ranks, repack_target, user_rules, wants_paged, warm_spec_cap,
 };
 use super::intake::Feed;
+pub(in crate::task) use super::tune::retune_step;
 use super::tune::{
     Asked, DraftInit, ReloadMode, Served, Tuner, check_retune, follow_retune, sync_retune,
 };
-pub(in crate::task) use super::tune::retune_step;
 use super::{Flag, Load, phase};
 use crate::lower::{ReloadPlan, only_live_spec, reload_plan};
 use crate::ranks::{Grids, Links};
@@ -392,22 +392,7 @@ impl DraftBundle {
 
 /// Builds the initial DFlash drafter recipe from CLI/recipe options.
 pub(super) fn initial_draft_recipe(o: &Options, pins: Pins) -> Recipe {
-    let base = match &o.draft_lower {
-        Some(dl) => {
-            let mut r = dl.clone();
-            if r.sums == Default::default()
-                && let Some(lower) = &o.lower
-            {
-                r.sums = lower.sums.clone();
-            }
-            r
-        }
-        None => Recipe {
-            sums: o.lower.as_ref().map(|r| r.sums.clone()).unwrap_or_default(),
-            ..Recipe::default()
-        },
-    };
-    super::headed_draft_recipe(o, pins, base)
+    super::headed_draft_recipe(o, pins, super::draft_base(o, false))
 }
 
 /// Opens a DFlash drafter under an explicit `recipe`.
@@ -916,7 +901,6 @@ fn dflash_solo<'a>(
     }
     Ok(s)
 }
-
 
 /// Serves speculative decode jobs over one target and drafter.
 pub(super) fn serve(

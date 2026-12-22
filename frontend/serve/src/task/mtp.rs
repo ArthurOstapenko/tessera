@@ -147,14 +147,7 @@ pub(super) fn draft_recipe(
     config: &Option<String>,
     share_kept: bool,
 ) -> Recipe {
-    let mut r = match &o.draft_lower {
-        Some(dl) => dl.clone(),
-        None => {
-            let mut r = o.lower.clone().unwrap_or_default();
-            r.pins = Pins::default();
-            r
-        }
-    };
+    let mut r = super::draft_base(o, true);
     if share_kept && let Some(tokens) = o.kv_cache_tokens {
         r.share_kept(tokens);
     }
@@ -166,7 +159,6 @@ pub(super) fn draft_recipe(
     } else {
         super::headed_draft_recipe(o, pins, r)
     };
-    r.require_favored |= o.require_favored;
     r.config = r.config.or_else(|| config.clone());
     r
 }

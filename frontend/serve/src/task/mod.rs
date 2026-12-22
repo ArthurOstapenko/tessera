@@ -650,6 +650,37 @@ pub(super) fn reject_draft_head(options: &Options, why: &str) -> Result<(), Stri
     Ok(())
 }
 
+/// Builds a drafter base recipe with inherited fields.
+pub(super) fn draft_base(o: &Options, share_lower: bool) -> tessera_engine::Recipe {
+    let mut r = match &o.draft_lower {
+        Some(dl) => {
+            let mut r = dl.clone();
+            if r.sums == Default::default()
+                && let Some(lower) = &o.lower
+            {
+                r.sums = lower.sums.clone();
+            }
+            r
+        }
+        None if share_lower => {
+            let mut r = o.lower.clone().unwrap_or_default();
+            r.pins = tessera_engine::Pins::default();
+            r
+        }
+        None => match &o.lower {
+            Some(lower) => tessera_engine::Recipe {
+                sums: lower.sums.clone(),
+                compute: lower.compute,
+                launch: lower.launch,
+                ..tessera_engine::Recipe::default()
+            },
+            None => tessera_engine::Recipe::default(),
+        },
+    };
+    r.require_favored |= o.require_favored;
+    r
+}
+
 /// Builds a drafter recipe, preserving explicit draft head pins.
 pub(super) fn headed_draft_recipe(
     o: &Options,
