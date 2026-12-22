@@ -192,9 +192,13 @@ fn attention<N: HeadNorm, D: Dense>(
     [keys, values]: &Cache,
 ) -> Tensor {
     let blk: DimExpr = Picks * c.block_size;
-    let (kv_rows, kv_in, k_rope_pos) = match ctx {
-        Some(ctx) => (Rows + Picks * c.block_size, join_rows(ctx, h), &p.kv_pos),
-        None => (blk.clone(), h.clone(), &p.block_pos),
+    let (kv_rows, kv_in, by) = match ctx {
+        Some(ctx) => (
+            Rows + Picks * c.block_size,
+            join_rows(ctx, h),
+            [&p.kv_slots, &p.kv_pos],
+        ),
+        None => (blk.clone(), h.clone(), [&p.block_slots, &p.block_pos]),
     };
     let no_rope = c.layer_no_rope(layer);
     let pq = l.q.apply(h);
@@ -212,10 +216,9 @@ fn attention<N: HeadNorm, D: Dense>(
     let k = if no_rope {
         k
     } else {
-        k.rope(k_rope_pos, c.rope_theta, Pairs::Halves)
+        k.rope(by[1], c.rope_theta, Pairs::Halves)
     };
     let v = pv.reshape(vec![kv_rows, KvHeads.into(), HeadDim.into()]);
-    let by = [&p.kv_slots, &p.kv_pos];
     let (k, v) = (k.append(keys, by), v.append(values, by));
     let scale = 1.0 / (c.stack.head_dim as f32).sqrt();
     let mask = c

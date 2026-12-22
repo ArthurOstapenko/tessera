@@ -23,8 +23,9 @@ pub use golden::{Case, Check, Compare, Golden, LOGITS, Reference, Tolerance, gol
 pub use golden::{pulled, tensor, turn, unit};
 pub use gpu::gpu;
 pub use hoist::{
-    assert_bit_exact, check_bf16_mxfp8, check_dflash_lower, check_dfly_lower, check_kda_multi,
-    check_mistral5_lower, check_rocm_narrow, check_rocm_pairs, check_trellis_geglu,
+    assert_bit_exact, check_bf16_mxfp8, check_dflash_entry1, check_dflash_lower, check_dflash_tp2,
+    check_dfly_lower, check_entry1_parity, check_kda_multi, check_mistral5_lower,
+    check_rocm_narrow, check_rocm_pairs, check_trellis_geglu,
 };
 pub use live::live_sequences;
 pub use resident::{check_l2_strip, check_l2_strip_live, launches, rank_plan, taken};
