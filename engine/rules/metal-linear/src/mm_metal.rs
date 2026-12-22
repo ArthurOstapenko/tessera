@@ -189,7 +189,7 @@ fn mm_threads(k: &MetalMm) -> usize {
 
 fn fp8_lut_bytes(form: &str) -> usize {
     if matches!(form, "mxfp8" | "fp8") {
-        1024
+        512
     } else {
         0
     }
@@ -197,7 +197,8 @@ fn fp8_lut_bytes(form: &str) -> usize {
 
 fn mm_smem(k: &MetalMm) -> usize {
     if k.tensor {
-        k.bn * (k.bk + 8) * 2 + fp8_lut_bytes(k.form.name())
+        let bufs = if k.bn <= 32 { 2 } else { 1 };
+        bufs * k.bn * (k.bk + 8) * 2 + fp8_lut_bytes(k.form.name())
     } else if k.h16 {
         (k.bm + k.bn) * 40 * 2
     } else {
@@ -212,6 +213,10 @@ fn mm_needs(k: &MetalMm) -> Needs {
         tensor_ops: k.tensor,
         ..Needs::metal(mm_threads(k), mm_smem(k))
     }
+}
+
+fn tx_priced(form: &str) -> bool {
+    matches!(form, "mxfp8" | "fp8" | "mxfp4")
 }
 
 fn mm_load(k: &MetalMm, _: usize) -> Option<Load> {
@@ -238,7 +243,7 @@ fn mm_load(k: &MetalMm, _: usize) -> Option<Load> {
         flight: if k.tensor { 512.0 } else { 64.0 },
         ..Load::default()
     };
-    if matches!(k.form.name(), "mxfp8" | "fp8" | "mxfp4") {
+    if tx_priced(k.form.name()) {
         let flops = (2 * k.bm * k.bn * k.bk / threads) as f64;
         if k.tensor {
             // Mixed F32×BF16 matmul2d runs below native BF16×BF16 tensor rate.
@@ -331,8 +336,8 @@ tessera_lower::knob_table! {
     kernel "mm_metal" as MmKnobs;
     tx_splits, knob 1..=32, unset;
     tx_split_max_rows = 64, knob 1..=256;
-    tx_split_min_k = 2048, knob 256..=16384;
-    tx_split_goal = 240, knob 1..=2048;
+    tx_split_min_k, knob 256..=16384, dynamic;
+    tx_split_goal, knob 1..=2048, dynamic;
     tx_split_min_steps = 8, knob 1..=64;
     tx_split_max = 16, knob 1..=32;
     tx_split_max_floats = 2_097_152, knob 65_536..=33_554_432;
@@ -344,6 +349,7 @@ fn tx_splits(
     bn: usize,
     bk: usize,
     threads: usize,
+    g17d_priced: bool,
     cfg: MmKnobs<'_>,
 ) -> usize {
     // A forced split holds even past the step count.
@@ -351,12 +357,15 @@ fn tx_splits(
         return forced;
     }
     let steps = (site.k / bk).max(1);
-    if site.m > cfg.tx_split_max_rows() || site.k < cfg.tx_split_min_k() {
+    let min_k = cfg.tx_split_min_k(|| if g17d_priced { 1024 } else { 2048 });
+    if site.m > cfg.tx_split_max_rows() || site.k < min_k {
         return 1;
     }
     let tiles = site.m.div_ceil(bm) * site.n.div_ceil(bn);
-    let goal = cfg.tx_split_goal() * 128 / threads;
-    if tiles >= goal {
+    let goal = cfg.tx_split_goal(|| if g17d_priced { 1024 } else { 240 }) * 128 / threads;
+    // Skip split when tiles and reduce outweigh K work.
+    let cap = if site.m <= 16 { 3 } else { 6 };
+    if tiles >= goal || (g17d_priced && tiles * (threads / 128) * site.m >= cap * site.k) {
         return 1;
     }
     let max_buf = (cfg.tx_split_max_floats() / (site.m * site.n).max(1)).max(1);
@@ -368,7 +377,12 @@ fn tx_splits(
 }
 
 /// The tensor-op form of the plain kernel `base`.
-fn tx_kernel(site: &sites::Matmul, base: MetalMm, cfg: MmKnobs<'_>) -> Option<MetalMm> {
+fn tx_kernel(
+    site: &sites::Matmul,
+    base: MetalMm,
+    g17d_priced: bool,
+    cfg: MmKnobs<'_>,
+) -> Option<MetalMm> {
     let wide = site.m >= 64 && site.n >= 128 && site.m.div_ceil(64) * site.n.div_ceil(128) >= 32;
     let (tier, bm, bn, threads) = match (site.m <= 16, wide) {
         (true, _) => (0, 16usize, 32, 128),
@@ -381,7 +395,7 @@ fn tx_kernel(site: &sites::Matmul, base: MetalMm, cfg: MmKnobs<'_>) -> Option<Me
     {
         return None;
     }
-    let splits = tx_splits(site, bm, bn, base.bk, threads, cfg);
+    let splits = tx_splits(site, bm, bn, base.bk, threads, g17d_priced, cfg);
     Some(MetalMm {
         bm,
         bn,
@@ -499,11 +513,9 @@ fn base_site(
             drafts.push(tmm.choice(choice));
             choice += 1;
         }
-        if let Some(tx_k) = tx_kernel(
-            &site,
-            kernel,
-            MmKnobs::at(&tree.knobs, tessera_lower::plan_target(tree, m)),
-        ) {
+        let g17d_priced = tx_priced(fname) && tree.chip == "applegpu_g17d";
+        let cfg = MmKnobs::at(&tree.knobs, tessera_lower::plan_target(tree, m));
+        if let Some(tx_k) = tx_kernel(&site, kernel, g17d_priced, cfg) {
             let splits = tx_k.splits;
             drafts.push(Draft::new(tx_k, reads.clone(), splits * m * n).choice(choice));
             if splits > 1 {
