@@ -102,8 +102,8 @@ mod base {
             .then(|| tree.input_scale(site.w_t))
             .flatten()
             .filter(|v| v.is_finite() && *v > 0.0);
-        let mma = scale.is_some()
-            || (m >= route.mma_rows() && tree.compute_at(at) == Compute::Bf16);
+        let mma =
+            scale.is_some() || (m >= route.mma_rows() && tree.compute_at(at) == Compute::Bf16);
         let align = if mma { 8 * tune.ntiles() } else { 8 };
         let group = Projections::from_site(&site, tree, at, (tune.multi() != 0).then_some(align));
         let n = group.checked_width(m, k)?;
@@ -285,8 +285,8 @@ impl Nv4 {
         };
         let (stride, loads, bytes, ctas) = if self.scale.is_some() {
             trip.int = (12 * ntiles) as f64;
-            let ctas = self.n.div_ceil(self.tune.warps() * 8 * ntiles)
-                * self.m.div_ceil(16 * tiles_m);
+            let ctas =
+                self.n.div_ceil(self.tune.warps() * 8 * ntiles) * self.m.div_ceil(16 * tiles_m);
             (
                 64,
                 3 * ntiles + 3 * tiles_m,
@@ -297,8 +297,8 @@ impl Nv4 {
             trip.float = (4 * ntiles) as f64;
             trip.int = (12 * ntiles) as f64;
             trip.e4m3 = ntiles as f64;
-            let ctas = self.n.div_ceil(self.tune.warps() * 8 * ntiles)
-                * self.m.div_ceil(16 * tiles_m);
+            let ctas =
+                self.n.div_ceil(self.tune.warps() * 8 * ntiles) * self.m.div_ceil(16 * tiles_m);
             if self.k.is_multiple_of(64) {
                 (
                     64,
@@ -407,9 +407,7 @@ impl Sk {
         let x = if self.flags & 1 != 0 { 2 } else { 4 };
         let rows = self.tune.rows();
         let kw = base::eff_kwarps(self.tune);
-        let ctas = self.n.div_ceil(base::cols_cta(self.tune))
-            * self.m.div_ceil(rows)
-            * self.sk;
+        let ctas = self.n.div_ceil(base::cols_cta(self.tune)) * self.m.div_ceil(rows) * self.sk;
         let x_loads = if self.flags & 1 != 0 {
             2 * rows
         } else {

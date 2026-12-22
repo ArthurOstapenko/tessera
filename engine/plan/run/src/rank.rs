@@ -274,8 +274,7 @@ pub trait RankRun: Run {
         bytes: &[u8],
         sum: Option<&mut (dyn Sum + 'static)>,
     ) -> Result<(), Error> {
-        if ((part.is_none() && crate::held::is_var_weight(slot.form.name()))
-            || self.has_pager())
+        if ((part.is_none() && crate::held::is_var_weight(slot.form.name())) || self.has_pager())
             && let Some(g) = sum
         {
             g.pause()?;

@@ -162,11 +162,7 @@ fn delta_needs(smem: usize, threads: usize) -> Needs {
     }
 }
 
-fn wy_source(
-    entry: &'static str,
-    wy_min_blocks: Option<usize>,
-    prep_stream: bool,
-) -> Source {
+fn wy_source(entry: &'static str, wy_min_blocks: Option<usize>, prep_stream: bool) -> Source {
     let defs = wy_min_blocks
         .map(|v| ("FAST_DELTA_WY_BLK", v))
         .into_iter()

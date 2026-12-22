@@ -51,17 +51,38 @@ pub(crate) use matrix_2d_load_ops;
 
 mod backend;
 pub mod block;
+#[cfg(test)]
+mod block_test;
 mod buffer;
-tessera_automod::dir!(
-    "src",
-    skip = [
-        "backend", "block", "buffer", "form", "layout", "tensor", "trellis", "view", "words"
-    ]
-);
+pub mod ec_mxfp8;
+#[cfg(test)]
+mod ec_mxfp8_test;
+pub mod fitq;
+#[cfg(test)]
+mod fitq_test;
 pub mod form;
 mod layout;
+#[cfg(test)]
+mod mem_test;
+pub mod mxfp4p;
+pub mod mxfp8;
+#[cfg(test)]
+mod mxfp8_test;
+pub mod mxint8_soa;
+#[cfg(test)]
+mod mxint8_soa_test;
+pub mod ops;
+pub mod ple;
+pub mod rocmfpx;
+#[cfg(test)]
+mod rocmfpx_test;
+pub mod screen;
+#[cfg(test)]
+mod screen_test;
 mod tensor;
 pub mod trellis;
+#[cfg(test)]
+mod trellis_test;
 mod view;
 mod words;
 

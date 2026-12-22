@@ -7,7 +7,6 @@ publish.workspace = true
 description = "Graph passes: tensor and expert parallel splits, owned rows"
 
 [dependencies]
-tessera-automod = { workspace = true }
 tessera-graph = { workspace = true }
 
 [dev-dependencies]

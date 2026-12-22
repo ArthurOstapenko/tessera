@@ -1,6 +1,13 @@
 //! QSA top-k, Lightning Indexer and Gated DeltaNet rules.
 
-tessera_automod::dir!("src", private);
+mod conv;
+mod conv_fused;
+mod delta;
+mod delta_dec;
+mod indexer;
+#[cfg(test)]
+mod indexer_test;
+mod qsa_cert;
 
 use tessera_cuda_attention::{
     KeptSpan, MLA_COMMON_CUH, io_match, page_shift, parse_span, plain_io,

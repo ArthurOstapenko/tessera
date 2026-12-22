@@ -125,7 +125,17 @@ fn coalesces_concurrent_requests() {
 
 #[test]
 fn run_panic_fails_jobs() {
-    let open = move || Ok(((), (), Limits { seqs: 1, rows: 1, merged: 0 }));
+    let open = move || {
+        Ok((
+            (),
+            (),
+            Limits {
+                seqs: 1,
+                rows: 1,
+                merged: 0,
+            },
+        ))
+    };
     let (worker, ()) = BatchWorker::<u8, u8>::spawn(open, |_, _| panic!("run failed")).unwrap();
     assert!(worker.submit(1, 1, 0, 0).is_err());
 }
@@ -147,13 +157,23 @@ fn embed_recipe_defaults() {
     assert!(gpu.compute == Compute::Bf16 && gpu.pins.is_native());
     assert_eq!(gpu.shape.get("tiled", "band"), Some(64));
     use tessera_engine::form::ActDtype::{Auto, Fp16, Int8};
-    let sc = |r: &Recipe, n, c| r.shape.for_plan(Some(n), c).get("trellis_turned", "a8_scale");
+    let sc = |r: &Recipe, n, c| {
+        r.shape
+            .for_plan(Some(n), c)
+            .get("trellis_turned", "a8_scale")
+    };
     assert!((gpu.pins.act_dtypes.dense, cpu.pins.act_dtypes.dense) == (Int8, Auto));
     assert_eq!(sc(&gpu, 128, "sm_121"), Some(1));
     assert!(sc(&gpu, 4096, "sm_121").is_none() && sc(&gpu, 128, "sm_120").is_none());
     assert!(sc(&cpu, 128, "sm_121").is_none());
     lo.recipe.pins.act_dtypes.dense = Fp16;
-    assert!(embed_recipe(&lo, Pins::default(), true).pins.act_dtypes.dense == Fp16);
+    assert!(
+        embed_recipe(&lo, Pins::default(), true)
+            .pins
+            .act_dtypes
+            .dense
+            == Fp16
+    );
     let mut exact = Lower::default();
     exact.recipe.dtype = vec![Dtype::parse(":operand=f32").unwrap()];
     assert_eq!(
@@ -177,15 +197,32 @@ fn use_padded_backends() {
 #[test]
 fn worker_keeps_oom() {
     use crate::api::{OverBudget, Refused};
-    let lim = Limits { seqs: 2, rows: 8, merged: 0 };
-    let (w, ()) = BatchWorker::<u8, u8>::spawn(move || Ok(((), (), lim)), |_, b| match b[0] {
-        1 => Err(OverBudget("over budget".into()).into()),
-        2 => Err(Refused("bad".into(), "input").into()),
-        _ => Err("boom".into()),
-    })
+    let lim = Limits {
+        seqs: 2,
+        rows: 8,
+        merged: 0,
+    };
+    let (w, ()) = BatchWorker::<u8, u8>::spawn(
+        move || Ok(((), (), lim)),
+        |_, b| match b[0] {
+            1 => Err(OverBudget("over budget".into()).into()),
+            2 => Err(Refused("bad".into(), "input").into()),
+            _ => Err("boom".into()),
+        },
+    )
     .unwrap();
-    assert!(w.submit(1, 1, 0, 1).unwrap_err().downcast_ref::<OverBudget>().is_some());
-    assert!(w.submit(1, 1, 0, 2).unwrap_err().downcast_ref::<Refused>().is_some());
+    assert!(
+        w.submit(1, 1, 0, 1)
+            .unwrap_err()
+            .downcast_ref::<OverBudget>()
+            .is_some()
+    );
+    assert!(
+        w.submit(1, 1, 0, 2)
+            .unwrap_err()
+            .downcast_ref::<Refused>()
+            .is_some()
+    );
     let e = w.submit(1, 1, 0, 3).unwrap_err();
     assert!(e.downcast_ref::<OverBudget>().is_none() && e.downcast_ref::<Refused>().is_none());
 }

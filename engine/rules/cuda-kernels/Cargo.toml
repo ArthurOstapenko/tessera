@@ -7,7 +7,6 @@ publish.workspace = true
 description = "CUDA kernel files and their lowering rules"
 
 [dependencies]
-tessera-automod = { workspace = true }
 tessera-composites = { workspace = true }
 tessera-cuda-mhc = { workspace = true }
 tessera-device = { workspace = true }

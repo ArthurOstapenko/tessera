@@ -439,9 +439,8 @@ impl Transcribe {
             diarizing: will_diarize,
         });
         let mut on_decode = |duration: f64| {
-            let _ = tessera_tern::transcribe_event(tessera_tern::TranscribeEvent::Decoded {
-                duration,
-            });
+            let _ =
+                tessera_tern::transcribe_event(tessera_tern::TranscribeEvent::Decoded { duration });
         };
         let mut on_text = |piece: &str| {
             let _ = tessera_tern::transcribe_event(tessera_tern::TranscribeEvent::Delta(
@@ -449,9 +448,8 @@ impl Transcribe {
             ));
         };
         let mut on_segment = |seg: &AudioSegment| {
-            let _ = tessera_tern::transcribe_event(tessera_tern::TranscribeEvent::Segment(
-                seg.clone(),
-            ));
+            let _ =
+                tessera_tern::transcribe_event(tessera_tern::TranscribeEvent::Segment(seg.clone()));
         };
         let mut hooks = AudioHooks {
             progress: Progress::new(std::sync::Arc::new(TernProgress)),
@@ -486,7 +484,8 @@ impl Transcribe {
             ),
         };
         if let Some(path) = self.out.as_deref() {
-            let rendered = render_outcome(outcome, fmt, &model.info.name, form.filename.as_deref())?;
+            let rendered =
+                render_outcome(outcome, fmt, &model.info.name, form.filename.as_deref())?;
             write_rendered(rendered, path)?;
         }
         let _ = tessera_tern::transcribe_event(tessera_tern::TranscribeEvent::Done {
@@ -514,7 +513,8 @@ impl Transcribe {
         let stream_text = self.out.is_none() && !will_diarize && fmt == "text";
         let stream_jsonl = self.out.is_none() && fmt == "jsonl";
         let tty_clash = std::io::stdout().is_terminal() && std::io::stderr().is_terminal();
-        let hide_status = self.out.is_none() && tty_clash && !will_diarize && (stream_text || stream_jsonl);
+        let hide_status =
+            self.out.is_none() && tty_clash && !will_diarize && (stream_text || stream_jsonl);
         let progress = if hide_status {
             Progress::default()
         } else {

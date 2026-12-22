@@ -3,14 +3,21 @@
 // Linking these registers their lowering rules.
 use tessera_rules as _;
 
-tessera_automod::dir!(
-    "src",
-    private,
-    skip = ["detect", "ds41_vision", "plain", "yolo26"]
-);
+mod bounded;
+mod bounded_guards;
+mod col_scale;
+mod composite;
 pub mod detect;
 pub mod ds41_vision;
+mod golden;
+mod gpu;
+mod hoist;
+mod live;
 pub mod plain;
+mod resident;
+mod sampling;
+mod shard;
+mod step;
 pub mod yolo26;
 
 pub use bounded::{

@@ -15,10 +15,10 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Instant;
 use tessera_bundle::Overrides;
 use tessera_bundle::family::encoder::{self, Shape};
+use tessera_engine::codec::{PackedCodec, PackedImage, PackedSpans};
 use tessera_engine::metrics::{PROMPT, QueuedGuard, RUNNING};
 use tessera_engine::note;
 use tessera_engine::progress::{Progress, Unit};
-use tessera_engine::codec::{PackedCodec, PackedImage, PackedSpans};
 use tessera_engine::{
     Backend, Compute, DType, Knobs, Lower, Model, Pins, Recipe, Settings, Tensor,
 };
@@ -189,8 +189,7 @@ impl Prep {
                             );
                         }
                         let base = self.tokens(&prompt)?;
-                        let refs: Vec<&dyn PackedImage> =
-                            encoded.iter().map(Box::as_ref).collect();
+                        let refs: Vec<&dyn PackedImage> = encoded.iter().map(Box::as_ref).collect();
                         let (expanded, sp) = codec
                             .expand_images(&base, self.image_token, &refs)
                             .map_err(|e| Refused(e.to_string(), "messages"))?;

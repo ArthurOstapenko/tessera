@@ -51,7 +51,10 @@ impl StepTiming {
         }
         let us = (draft_ms * 1000.0).round();
         if rows <= 0xFF && (1.0..=MAX_BATCH_DRAFT_US as f64).contains(&us) {
-            return (BATCH_SPLIT_TAG | ((us as u32) << 8) | rows as u32, verify_ms);
+            return (
+                BATCH_SPLIT_TAG | ((us as u32) << 8) | rows as u32,
+                verify_ms,
+            );
         }
         (rows as u32 & 0x0FFF_FFFF, verify_ms + draft_ms)
     }

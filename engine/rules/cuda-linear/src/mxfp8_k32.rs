@@ -265,13 +265,7 @@ fn elem_bytes(bf16: bool, elems: usize) -> f64 {
     (if bf16 { 2 } else { 4 } * elems) as f64
 }
 
-fn check_bounds_align(
-    m: usize,
-    out_cols: usize,
-    k: usize,
-    hc: usize,
-    align16: bool,
-) -> Option<()> {
+fn check_bounds_align(m: usize, out_cols: usize, k: usize, hc: usize, align16: bool) -> Option<()> {
     let ok = (1..=MAX_M).contains(&m)
         && (1..=MAX_N).contains(&out_cols)
         && (1..=MAX_K).contains(&k)
@@ -637,7 +631,14 @@ fn propose_mm_k32(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let allow_a16 = allow_tc && has_bf16_mma(tree);
     let target = plan_target(tree, site.m);
     let dispatch = DispatchTune::at(&tree.knobs, target);
-    let mode = ExecMode::pick([site.m, site.n, site.k], 1, allow_tc, allow_a16, false, dispatch);
+    let mode = ExecMode::pick(
+        [site.m, site.n, site.k],
+        1,
+        allow_tc,
+        allow_a16,
+        false,
+        dispatch,
+    );
     check_grid(mode.grid(site.m, site.n, false))?;
     let kernel = MmMx8K32 {
         m: site.m,

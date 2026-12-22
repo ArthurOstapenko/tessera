@@ -6,7 +6,6 @@ use crate::tally::Tally;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use tessera_registry::progress::Progress;
 use tessera_gpukit::Error;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::device::{Device, KernelAttrs, cached_prefixed, cached_source, source_ready};
@@ -14,6 +13,7 @@ use tessera_gpukit::launch::THREADS_PER_BLOCK;
 use tessera_gpukit::platform::host_headroom;
 use tessera_lower::Dialect;
 use tessera_lower::{Plan, Shape, Source, Step};
+use tessera_registry::progress::Progress;
 
 /// A fixed kernel's text for `backend`, and its entry.
 pub(crate) fn fixed_text(

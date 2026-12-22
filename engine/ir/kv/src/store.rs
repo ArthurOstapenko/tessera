@@ -465,7 +465,9 @@ impl KvMsg {
             Self::Prefix(keys) => encode_prefix(keys),
             Self::Load(pairs) => encode_pairs(true, pairs),
             Self::Save(pairs) => encode_pairs(false, pairs),
-            Self::SaveState(key, slot, snap) => encode_state(TAG_SAVE_STATE, *key, *slot, Some(*snap)),
+            Self::SaveState(key, slot, snap) => {
+                encode_state(TAG_SAVE_STATE, *key, *slot, Some(*snap))
+            }
             Self::LoadState(key, slot) => encode_state(TAG_LOAD_STATE, *key, *slot, None),
         }
     }

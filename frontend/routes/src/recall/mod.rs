@@ -1,6 +1,16 @@
 //! Disk-backed episodic recall.
 
-tessera_automod::dir!("src/recall", private);
+mod bm25;
+#[cfg(test)]
+mod bm25_test;
+mod chunk;
+#[cfg(test)]
+mod chunk_test;
+#[cfg(test)]
+mod recall_test;
+mod store;
+#[cfg(test)]
+mod store_test;
 
 use bm25::{
     Bm25Index, Scope, centered_cos, centroid_denom, dot_unit, fuse_gated_mmr, is_followup_only,

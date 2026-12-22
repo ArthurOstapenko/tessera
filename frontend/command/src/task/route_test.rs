@@ -73,7 +73,10 @@ fn driver_runs_tasks() {
         ("gemma-4-e4b".into(), Some("Gemma 4 E4B".into())),
         ("qwen3.8-27b".into(), Some("Qwen3.8 27B".into())),
     ];
-    assert_eq!(index_match(&index, "start a Qwen3.8 27B model"), Some("qwen3.8-27b"));
+    assert_eq!(
+        index_match(&index, "start a Qwen3.8 27B model"),
+        Some("qwen3.8-27b")
+    );
     assert_eq!(index_match(&index, "qwen3.8-27b"), Some("qwen3.8-27b"));
     assert_eq!(index_match(&index, "gemma 3"), None);
     assert_eq!(index_match(&index, ""), None);

@@ -112,10 +112,22 @@ fn lattice_bellman_dp() {
         }
         e
     };
-    let sc = [0.55f32.ln(), 0.45f32.ln(), 0.0, 0.0, 0.0, 0.0, 0.95f32.ln(), 0.05f32.ln()];
+    let sc = [
+        0.55f32.ln(),
+        0.45f32.ln(),
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.95f32.ln(),
+        0.05f32.ln(),
+    ];
     let (dp, lp) = walk_lattice(&[0, 1, 0, 1], &sc, 2, 2, None);
     assert!(dp == [1, 0] && (lp[0].exp() - 0.45).abs() < 1e-5 && (lp[1].exp() - 0.95).abs() < 1e-5);
-    assert_eq!(walk_lattice(&[0, 1], &[0.0, f32::from_bits(1), 0.0, 0.0], 1, 2, None).0, [1]);
+    assert_eq!(
+        walk_lattice(&[0, 1], &[0.0, f32::from_bits(1), 0.0, 0.0], 1, 2, None).0,
+        [1]
+    );
     let mut rng = 0x9e37_79b9_7f4a_7c15u64;
     let mut next = || {
         rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
@@ -124,20 +136,28 @@ fn lattice_bellman_dp() {
     let c4 = [0, 1, 2, 3].repeat(4);
     for _ in 0..20 {
         let s: Vec<f32> = (0..64).map(|_| next()).collect();
-        let best = (0u32..256).map(|m| eval(&s, &[m & 3, (m >> 2) & 3, (m >> 4) & 3, (m >> 6) & 3], 4)).fold(0.0, f64::max);
+        let best = (0u32..256)
+            .map(|m| eval(&s, &[m & 3, (m >> 2) & 3, (m >> 4) & 3, (m >> 6) & 3], 4))
+            .fold(0.0, f64::max);
         assert!((eval(&s, &walk_lattice(&c4, &s, 4, 4, None).0, 4) - best).abs() < 1e-6);
     }
     let (c16, mut strict): (Vec<u32>, usize) = ((0..112).map(|i| i % 16).collect(), 0);
     for trial in 0..200 {
         let mut s: Vec<f32> = (0..7 * 256).map(|_| next()).collect();
-        if trial < 40 { s[256..272].fill(0.0); (s[0], s[1], s[272]) = (2.1, 2.0, 6.0); }
+        if trial < 40 {
+            s[256..272].fill(0.0);
+            (s[0], s[1], s[272]) = (2.1, 2.0, 6.0);
+        }
         let (mut gp, mut u) = ([0u32; 7], 0usize);
         for (t, g) in gp.iter_mut().enumerate() {
             let r = &s[(t * 16 + u) * 16..][..16];
             u = (0..16).max_by(|&x, &y| r[x].total_cmp(&r[y])).unwrap();
             *g = u as u32;
         }
-        let (ed, eg) = (eval(&s, &walk_lattice(&c16, &s, 7, 16, None).0, 16), eval(&s, &gp, 16));
+        let (ed, eg) = (
+            eval(&s, &walk_lattice(&c16, &s, 7, 16, None).0, 16),
+            eval(&s, &gp, 16),
+        );
         assert!(ed + 1e-6 >= eg);
         strict += usize::from(ed > eg + 1e-3);
     }

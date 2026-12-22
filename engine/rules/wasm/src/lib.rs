@@ -1,6 +1,11 @@
 //! Rules a wasm module proposes, given sizes as JSON.
 
-tessera_automod::dir!("src", private);
+mod abi;
+mod guest;
+#[cfg(test)]
+mod lib_test;
+mod site;
+mod text;
 
 use abi::{ABI, Answer, Entry, Kind, Manifest, Site};
 use guest::{BUILD_FUEL, FUEL, Guest};

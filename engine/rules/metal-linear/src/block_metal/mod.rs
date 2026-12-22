@@ -119,7 +119,6 @@ fn uses_split_k(m: usize) -> bool {
     (5..=8).contains(&m)
 }
 
-
 fn mx_nc(m: usize, n: usize, cfg: BlockKnobs<'_>) -> Option<usize> {
     let forced = cfg.mx_cols();
     if !matches!(forced, 0 | 1 | 2 | 4) {
@@ -146,12 +145,7 @@ fn mx_nc(m: usize, n: usize, cfg: BlockKnobs<'_>) -> Option<usize> {
 }
 
 /// Splits along `k`. `cols` is set for MX.
-fn split_k(
-    form: &str,
-    [m, n, k]: [usize; 3],
-    cols: Option<usize>,
-    cfg: BlockKnobs<'_>,
-) -> usize {
+fn split_k(form: &str, [m, n, k]: [usize; 3], cols: Option<usize>, cfg: BlockKnobs<'_>) -> usize {
     let mx_lo = cols.is_some() && (1..=4).contains(&m);
     if !uses_split_k(m) && !mx_lo {
         return 1;

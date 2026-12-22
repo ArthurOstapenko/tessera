@@ -579,7 +579,11 @@ fn dgrp_load(k: &Pmx4DownGrp, _: usize) -> Option<Load> {
         threads: k.n.div_ceil(cols) * tiles * threads,
         group: threads,
         trips: (k.k as f64 / 512.0).max(1.0)
-            * if k.tc || k.bf16_tc || k.bn128 { 1.0 } else { 2.0 },
+            * if k.tc || k.bf16_tc || k.bn128 {
+                1.0
+            } else {
+                2.0
+            },
         trip: mx4_ops(if k.tc || k.bf16_tc {
             8.0
         } else if k.bn128 {

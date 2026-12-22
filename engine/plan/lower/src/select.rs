@@ -16,10 +16,10 @@ pub use trace::report_to;
 use crate::cost::Device;
 use crate::error::Uncovered;
 use crate::form;
+use crate::pack_shape;
 use crate::rule::{Read, Rule, linked};
 use crate::tree::{T, Term, Tree, Wants};
 use crate::{Error, Unsupported};
-use crate::pack_shape;
 use std::collections::{BTreeSet, HashMap};
 use tessera_graph::{DimName, Graph};
 

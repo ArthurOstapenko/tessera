@@ -529,7 +529,10 @@ impl Device {
 
     /// Whether `rule` is a linked built-in rule.
     pub(crate) fn is_builtin_rule(&self, rule: &Rule) -> bool {
-        self.made.is_empty() || crate::rule::RULES.iter().any(|r| std::ptr::eq(&r.value, rule))
+        self.made.is_empty()
+            || crate::rule::RULES
+                .iter()
+                .any(|r| std::ptr::eq(&r.value, rule))
     }
 
     /// The spot precision for nodes labelled `label`.

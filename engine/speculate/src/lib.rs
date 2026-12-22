@@ -1,6 +1,13 @@
 //! Speculative decoders that draft tokens for a target to verify.
 
-tessera_automod::dir!("src", private);
+mod batch_dfly;
+mod batch_dual;
+mod batch_spec;
+mod dfly_draft;
+mod dual;
+mod mtp_draft;
+mod spec_loop;
+mod speculate;
 
 pub use batch_dfly::BatchDfly;
 pub use batch_dual::BatchDFlash;

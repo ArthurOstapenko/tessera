@@ -3,12 +3,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(unix)]
+use crate::emit::sync_copy;
 use crate::emit::{
     append_exports, clean, emit_members, is_package, prune, relative, resolve_mods, slash,
     sync_file,
 };
-#[cfg(unix)]
-use crate::emit::sync_copy;
 use crate::lint;
 use crate::meta::{Meta, Package, Target, load};
 use crate::plan::{Kind, Member, Out, Role};

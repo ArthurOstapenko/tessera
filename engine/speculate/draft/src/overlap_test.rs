@@ -23,7 +23,10 @@ fn open_graph(g: &tessera_graph::Graph, seed: u64, causal: bool) -> crate::Draft
 fn batch_eq(r: &mut crate::Drafter, o: &mut crate::Drafter, jobs: &[TapJob<'_>], w: Wants) {
     let rs = r.run_taps_batch(jobs, w).unwrap();
     let os = o.run_taps_batch(jobs, w).unwrap();
-    assert_eq!(r.read_draft_coupled(&rs, &[None, None]).unwrap(), o.read_draft_coupled(&os, &[None, None]).unwrap());
+    assert_eq!(
+        r.read_draft_coupled(&rs, &[None, None]).unwrap(),
+        o.read_draft_coupled(&os, &[None, None]).unwrap()
+    );
 }
 
 #[test]
@@ -38,13 +41,21 @@ fn ctx_pre_matches_entry0() {
     fcfg.sample_from_anchor = true;
     let fg = dflash::stepper::<()>(&fcfg);
     let mut bcfg = cfg.clone();
-    let cv = dflash::ConvConfig { taps: 2, group_size: 4 };
+    let cv = dflash::ConvConfig {
+        taps: 2,
+        group_size: 4,
+    };
     (bcfg.causal, bcfg.conv) = (false, Some(cv));
     let bg = dflash::stepper::<()>(&bcfg);
     assert_eq!(bg.entries.len(), 3);
     let p4 = tessera_graph::Parts::even(4);
     assert!(tessera_models::dflash_shard::shard(&bg, &p4, &|_, _, _, _| true).is_ok());
-    let cases = [(&g, true, 4usize, 2usize), (&fg, true, 5, 5), (&fg, true, 5, 1), (&bg, false, 4, 2)];
+    let cases = [
+        (&g, true, 4usize, 2usize),
+        (&fg, true, 5, 5),
+        (&fg, true, 5, 1),
+        (&bg, false, 4, 2),
+    ];
     for (graph, causal, cap, commit) in cases {
         let (mut r, mut o) = (open_graph(graph, 77, causal), open_graph(graph, 77, causal));
         assert_eq!(o.overlap_rows(), cap);
@@ -130,7 +141,13 @@ fn cached_batch_gumbel_entry1() {
     dr.has_shortlist_gumbel = true;
     let mut sc = Sampling::default();
     (sc.temperature, sc.top_p, sc.seed) = (0.9, 0.95, Some(77));
-    let key = GumbelKey { sampling: sc, think_phase: None, seed: 77, pos: 5, draft_temp_cap: None };
+    let key = GumbelKey {
+        sampling: sc,
+        think_phase: None,
+        seed: 77,
+        pos: 5,
+        draft_temp_cap: None,
+    };
     let gumbels = [Some(key), Some(key)];
     assert!(dr.device_gumbel_ok(&gumbels));
     let graph = dr.core.graph.clone();
@@ -178,10 +195,17 @@ fn ctx_pre_batch_parity() {
         Some(Tensor::u32(vec![8], vec![0, 0, 0, 0, 2, 2, 2, 2])),
     ];
     let sz = o.ctx_pre_sizes_rows(8, 11);
-    o.core.exec_entry(2, &pre, &[], &sz, Wants::NONE, true).unwrap();
-    let o1 = o.run_cached_query_batch(&[(0, 7, 6), (2, 11, 7)], w).unwrap();
+    o.core
+        .exec_entry(2, &pre, &[], &sz, Wants::NONE, true)
+        .unwrap();
+    let o1 = o
+        .run_cached_query_batch(&[(0, 7, 6), (2, 11, 7)], w)
+        .unwrap();
     let gk = [None, None];
-    assert_eq!(r.read_draft_coupled(&r1, &gk).unwrap(), o.read_draft_coupled(&o1, &gk).unwrap());
+    assert_eq!(
+        r.read_draft_coupled(&r1, &gk).unwrap(),
+        o.read_draft_coupled(&o1, &gk).unwrap()
+    );
     // Width mismatch declines overlap and falls back cleanly.
     for (form, elem) in [(F32_FORM, 2usize), (BF16_FORM, 4usize)] {
         let mut s = Slot::floats(0, 8 * tw);
@@ -193,4 +217,3 @@ fn ctx_pre_batch_parity() {
     let fb = [j(0, 9, 8, 6, &s0[..2 * tw]), j(2, 12, 9, 7, &s1[..2 * tw])];
     batch_eq(&mut r, &mut o, &fb, w);
 }
-

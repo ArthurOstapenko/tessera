@@ -154,5 +154,4 @@ impl Engine {
     pub fn restore_state(&mut self, dst: u32, src: u32, snap: u32) -> Result<bool, Error> {
         self.state_load(dst, src, snap, true)
     }
-
 }

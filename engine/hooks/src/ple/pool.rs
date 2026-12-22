@@ -631,10 +631,7 @@ impl super::PleStore {
         own: Option<(usize, usize)>,
         inv: Option<&[u32]>,
     ) {
-        if rows.is_empty()
-            || self.last_warm == rows
-            || !super::valid_inv(rows.len(), None, inv)
-        {
+        if rows.is_empty() || self.last_warm == rows || !super::valid_inv(rows.len(), None, inv) {
             return;
         }
         self.last_warm.clear();

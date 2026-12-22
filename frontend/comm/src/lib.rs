@@ -1,7 +1,14 @@
 //! Opens the ranks' connections and hands them to the engine.
 
+#[cfg(test)]
+mod lib_test;
 pub mod mentat;
-tessera_automod::dir!("src", private, skip = ["mentat"]);
+mod probe;
+#[cfg(test)]
+mod probe_test;
+mod roce;
+#[cfg(test)]
+mod roce_test;
 
 pub use probe::{LinkInfo, PeerCap, choose_sums, exchange_caps, resolve_link};
 pub use roce::{port, ports};

@@ -478,12 +478,7 @@ impl Product {
     }
 
     /// Canonical key over every field affecting `source(tree(), kind)`.
-    pub fn source_key(
-        &self,
-        variant: Variant,
-        kind: &str,
-        extra: impl KeyPart,
-    ) -> SourceKey {
+    pub fn source_key(&self, variant: Variant, kind: &str, extra: impl KeyPart) -> SourceKey {
         let mut key = SourceKey::new();
         key.push((
             variant,

@@ -10,7 +10,6 @@ description = "CUDA Gated DeltaNet, Mamba-2 SSM and conv kernels, registered as 
 cuda = ["tessera-device/cuda", "tessera-run-device/cuda"]
 
 [dependencies]
-tessera-automod = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }

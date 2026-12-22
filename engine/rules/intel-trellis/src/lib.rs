@@ -1,6 +1,17 @@
 //! Intel Xe2 EXLR8 trellis decode rules.
 
-tessera_automod::dir!("src", private, skip = ["testutil"]);
+mod decode;
+mod mix;
+mod moe_decode;
+#[cfg(test)]
+mod narrow_test;
+mod picked;
+#[cfg(test)]
+mod plan_test;
+mod prefill;
+#[cfg(test)]
+mod prefill_num_test;
+mod standalone;
 mod tune {
     //! Tuning knobs for Intel trellis prefill.
 

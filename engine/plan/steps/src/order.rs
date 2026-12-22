@@ -1,9 +1,9 @@
 //! Orders ops so the fewest temporary elements are live.
 
 use crate::assign::{CopyKernel, Packing, assign, scratch_bytes};
-use crate::selected::{Home, Op, Selected, Val, Value};
 use crate::pack_shape;
 use crate::schedule::OpMeta;
+use crate::selected::{Home, Op, Selected, Val, Value};
 use crate::strip::{StripOp, StripVal, build_strip_plan};
 use std::collections::VecDeque;
 
@@ -329,7 +329,16 @@ fn order(s: &Selected, waves: Option<CopyKernel>, heavy: u64) -> Vec<usize> {
     }
     let greedy = |earliest: Option<&[u32]>| {
         let (a, w, c, e) = (&after, &waiting, &is_comm, &early);
-        meta.greedy_order(waves.is_some(), a, w, c, e, &weight_only, &next_strip, earliest)
+        meta.greedy_order(
+            waves.is_some(),
+            a,
+            w,
+            c,
+            e,
+            &weight_only,
+            &next_strip,
+            earliest,
+        )
     };
     let base = greedy(None);
     if !allowed.iter().any(|&ok| ok) {

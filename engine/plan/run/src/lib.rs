@@ -1,13 +1,27 @@
 //! Runs lowered plans on the host or a GPU.
 
-tessera_automod::dir!(
-    "src",
-    skip = ["cpu", "cpu_batch", "held_var", "loopback", "weights"]
-);
+pub mod batch;
+pub mod check;
 mod cpu;
 mod cpu_batch;
+pub mod grid;
+pub mod held;
+#[cfg(test)]
+mod held_test;
 mod held_var;
 mod loopback;
+pub mod open;
+pub mod rank;
+pub mod run;
+pub mod sample;
+pub mod sizer;
+#[cfg(test)]
+mod sizer_test;
+pub mod slice;
+#[cfg(test)]
+mod slice_test;
+pub mod tap_stage;
+pub mod testing;
 mod weights;
 
 pub use batch::{PlanSpec, wanting_batch};

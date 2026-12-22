@@ -1,14 +1,26 @@
 //! Attention rules for the CPU and GPU. Linking registers them.
 
-tessera_automod::dir!(
-    "src",
-    private,
-    skip = ["group_plan", "hand", "listed", "qsa"]
-);
+mod attend;
+mod conv;
+mod cpu;
+mod delta;
+mod dflash_conv;
+mod flash;
+mod flash_rows;
+#[cfg(test)]
+mod flash_test;
+mod group_index;
 pub mod group_plan;
 pub mod hand;
+#[cfg(test)]
+mod hand_test;
+mod indexer;
+mod join_rope;
+mod kv_prep;
 pub mod listed;
+mod packed;
 pub mod qsa;
+mod slots;
 
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kept::Layout;

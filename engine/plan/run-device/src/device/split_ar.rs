@@ -1,7 +1,10 @@
 //! Split-phase async `AllReduce` scheduling and launch on lane 0.
 
 use super::Runner;
-use super::fuse_ar::{DirectPlan, check_narrow_step, fusable_next, match_add_norm_pair, rs_aligned, slot_dead_after, slot_overlaps, slot_same};
+use super::fuse_ar::{
+    DirectPlan, check_narrow_step, fusable_next, match_add_norm_pair, rs_aligned, slot_dead_after,
+    slot_overlaps, slot_same,
+};
 use crate::lanes::LaneSync;
 use std::collections::HashMap;
 use tessera_gpukit::device::Device;

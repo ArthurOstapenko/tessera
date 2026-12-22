@@ -25,8 +25,28 @@ use tessera_lower::{Cache, Device};
 use tessera_run::{CacheTrim, PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS, Run, open};
 use tessera_run_device as _;
 
-tessera_automod::dir!("src", private, skip = ["testing"]);
+mod bounded;
+mod kv_pool;
+mod owned;
+mod pick;
+#[cfg(test)]
+mod pick_test;
+mod ple;
+mod ranks;
+#[cfg(test)]
+mod ranks_test;
+#[cfg(test)]
+mod recipe_test;
+mod reserve;
+mod retune;
+mod schedule;
+#[cfg(test)]
+mod schedule_test;
+mod target;
+#[cfg(test)]
+mod target_test;
 pub mod testing;
+mod tree;
 
 pub use guide::{
     Allowed, Edit, FEW, Fault, Guide, Move, Penalties, Prefix, Program, Scoped, Stacked, Term,

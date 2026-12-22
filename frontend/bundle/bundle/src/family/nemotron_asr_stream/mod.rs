@@ -1,6 +1,12 @@
 //! Nemotron-3.5-ASR-Streaming-0.6B (`Nemotron3_5AsrForRNNT`) bundle and runner.
 
-tessera_automod::dir!("src/family/nemotron_asr_stream", private);
+mod metrics;
+mod offer;
+mod runner;
+#[cfg(test)]
+mod runner_test;
+mod words;
+mod worker;
 
 pub use runner::{
     AsrRunnerInfo, AsrSessionConfig, AsrStreamError, NemotronAsrSession, NemotronAsrStreamRunner,

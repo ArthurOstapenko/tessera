@@ -68,8 +68,16 @@ fn check_out(want: &[Tensor], got: &[Tensor], tol: f32, tag: &str) {
 
 fn assert_sharded(g: &Graph, names: &[&str], replicated: bool) {
     for &must in names {
-        let wt = g.weights.iter().find(|w| PathSeg::dotted(&w.path) == must).unwrap();
-        assert_eq!(matches!(wt.ty.placement, Placement::Replicated), replicated, "{must}");
+        let wt = g
+            .weights
+            .iter()
+            .find(|w| PathSeg::dotted(&w.path) == must)
+            .unwrap();
+        assert_eq!(
+            matches!(wt.ty.placement, Placement::Replicated),
+            replicated,
+            "{must}"
+        );
     }
 }
 
@@ -101,7 +109,11 @@ fn dspark_shard_and_parity() {
             ],
             false,
         );
-        assert_sharded(&sh.graph, &["markov_head.markov_w2"], shortlist > 0 && shortlist < cfg.stack.vocab);
+        assert_sharded(
+            &sh.graph,
+            &["markov_head.markov_w2"],
+            shortlist > 0 && shortlist < cfg.stack.vocab,
+        );
 
         let ws = fill_weights(&g, &cfg);
         let (blk, tap_w, ctx_len, picks) =

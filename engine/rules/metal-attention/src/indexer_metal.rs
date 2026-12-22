@@ -437,7 +437,11 @@ fn metal_launches(k: &IndexerMetal, step: &Step) -> Vec<Launch> {
     )
 }
 
-fn pick_tree_entry(dim: usize, k_form: &dyn Stored, mode: IdxMode) -> Option<(&'static str, usize)> {
+fn pick_tree_entry(
+    dim: usize,
+    k_form: &dyn Stored,
+    mode: IdxMode,
+) -> Option<(&'static str, usize)> {
     if mode.is_tx() {
         if dim > 128 {
             return None;

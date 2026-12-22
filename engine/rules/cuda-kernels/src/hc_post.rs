@@ -1,12 +1,10 @@
 //! Fused CUDA HyperConn residual injection and grouped RMSNorm.
 
 use crate::kit::{flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target, with_cuda_define};
-use tessera_lower::sites::{
-    gain_shape_ok, match_post_norm as match_post_norm_site, peel_reshape,
-};
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, needs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::Load as Stored;
+use tessera_lower::sites::{gain_shape_ok, match_post_norm as match_post_norm_site, peel_reshape};
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree, load_key,
 };

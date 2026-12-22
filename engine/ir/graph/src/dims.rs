@@ -497,12 +497,8 @@ impl DimExpr {
                 Size::Fixed(n) => n,
                 Size::Bounded(_) => size(*name)?,
             },
-            DimExpr::Mul(a, b) => a
-                .value(dims, size)?
-                .checked_mul(b.value(dims, size)?)?,
-            DimExpr::Add(a, b) => a
-                .value(dims, size)?
-                .checked_add(b.value(dims, size)?)?,
+            DimExpr::Mul(a, b) => a.value(dims, size)?.checked_mul(b.value(dims, size)?)?,
+            DimExpr::Add(a, b) => a.value(dims, size)?.checked_add(b.value(dims, size)?)?,
         })
     }
 

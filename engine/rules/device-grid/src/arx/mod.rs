@@ -4,13 +4,13 @@ use std::time::Duration;
 use tessera_device::resident::{Error, backend, persistent};
 use tessera_device::{Options, flatten};
 use tessera_engine_comm::{ArxLink, ArxMem};
-use tessera_registry::progress::{Progress, Unit};
 use tessera_gpukit::backend::{Backend as Gpu, OnGpu};
 use tessera_gpukit::device::{Device, DeviceBuffer, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_lower::Knobs;
 use tessera_mem::DType;
 use tessera_p2p_ce::grid::forward_overlap;
+use tessera_registry::progress::{Progress, Unit};
 use tessera_run::{AddNorm, DirectStage, GatherOp, SliceOp, SplitSum, Sum};
 
 mod split;
@@ -358,8 +358,13 @@ where
         let gr_bf16 = wired("gr_bf16io")?;
         let gr1 = wired("gr1")?;
         let gr1_bf16 = wired("gr1_bf16io")?;
-        let [allgather, allgather_bf16, allgather_uneven, allgather_uneven_bf16, move_fwd] =
-            compile_tail(ctx, &text, &step)?;
+        let [
+            allgather,
+            allgather_bf16,
+            allgather_uneven,
+            allgather_uneven_bf16,
+            move_fwd,
+        ] = compile_tail(ctx, &text, &step)?;
         let split = if resolved.split_phase {
             let mut split_text = flatten("arx_split.cu", SPLIT_KERNEL, &includes, &options)?.text;
             if !prefix.is_empty() {
@@ -981,12 +986,22 @@ struct Start<'a>(ArxLink, &'a Knobs, &'a Progress);
 impl OnGpu for Start<'_> {
     type Out = Result<Box<dyn Sum>, Error>;
     fn on<D: Device + Launch<Kernel = <D as Device>::Kernel>>(self) -> Self::Out {
-        Ok(Box::new(Arx::on(cached_context::<D>()?, self.0, self.1, self.2)?))
+        Ok(Box::new(Arx::on(
+            cached_context::<D>()?,
+            self.0,
+            self.1,
+            self.2,
+        )?))
     }
 }
 
 /// Opens arx sums over `link` on the GPU `gpu` names.
-pub fn open(gpu: Option<Gpu>, link: ArxLink, knobs: &Knobs, p: &Progress) -> Result<Box<dyn Sum>, Error> {
+pub fn open(
+    gpu: Option<Gpu>,
+    link: ArxLink,
+    knobs: &Knobs,
+    p: &Progress,
+) -> Result<Box<dyn Sum>, Error> {
     persistent(gpu, Start(link, knobs, p))
 }
 

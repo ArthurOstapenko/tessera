@@ -1,23 +1,39 @@
 //! Pages of kept rows, shared between runs by refcount.
 
-tessera_automod::dir!(
-    "src",
-    private,
-    skip = [
-        "file_at",
-        "ple_io",
-        "read_pool",
-        "remote",
-        "uring",
-        "uring_pool"
-    ]
-);
+mod evict;
 pub mod file_at;
+#[cfg(test)]
+mod file_at_test;
+mod flight;
+#[cfg(test)]
+mod flight_test;
+mod lanes;
+#[cfg(test)]
+mod lanes_test;
 pub mod ple_io;
+mod pool;
+#[cfg(test)]
+mod pool_test;
+mod prefix;
 pub mod read_pool;
+#[cfg(test)]
+mod read_pool_test;
 pub mod remote;
+mod reuse;
+#[cfg(test)]
+mod reuse_test;
+mod spec;
+mod store;
+#[cfg(test)]
+mod store_test;
+mod tier;
+mod tiering;
+#[cfg(test)]
+mod tiering_test;
 pub mod uring;
 pub mod uring_pool;
+#[cfg(test)]
+mod uring_pool_test;
 
 pub use evict::{Evict, Oldest};
 pub use flight::{Move, pair_runs};

@@ -46,7 +46,11 @@ impl<D: Device> Drop for HostKv<D> {
 type HostSpans = HashMap<u32, (usize, usize)>;
 
 /// Computes host offsets, total size, and whether entries are replicated.
-pub(super) fn host_layout(plan: &Plan, pages: usize, page_rows: usize) -> Option<(HostSpans, usize, bool)> {
+pub(super) fn host_layout(
+    plan: &Plan,
+    pages: usize,
+    page_rows: usize,
+) -> Option<(HostSpans, usize, bool)> {
     if pages == 0 || page_rows == 0 {
         return None;
     }
@@ -177,10 +181,7 @@ impl<D: Device> HostKv<D> {
                 {
                     // SAFETY: `self.host` spans `self.bytes` covering `off..off + pages * pbytes`.
                     unsafe {
-                        let len = self
-                            .pages
-                            .checked_mul(pbytes)
-                            .expect("host layout checked");
+                        let len = self.pages.checked_mul(pbytes).expect("host layout checked");
                         std::ptr::write_bytes((self.host as *mut u8).add(off), 0, len)
                     };
                 }

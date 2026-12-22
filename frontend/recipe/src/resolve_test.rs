@@ -18,7 +18,9 @@ fn resolve_vectors() {
     let ck = "variant,role,below_target,kv_dtype,slots,kv_cache_tokens,max_model_len,need_bytes,host_bytes,headroom_bytes,recipe";
     let opt = |id: &str, a: &Value, b: &Value| {
         for k in ["default", "provenance"] {
-            if b.get(k).is_some() { assert_eq!(a[k], b[k], "{id}: {k}"); }
+            if b.get(k).is_some() {
+                assert_eq!(a[k], b[k], "{id}: {k}");
+            }
         }
     };
     for v in arr(&doc, "vectors") {
@@ -33,7 +35,10 @@ fn resolve_vectors() {
         eq(id, &got["machine"], exp, mk);
         let (go, eo) = (arr(&got, "options"), arr(exp, "options"));
         assert_eq!(go.len(), eo.len(), "{id}: opts");
-        go.iter().zip(eo).for_each(|(g, w)| { eq(id, g, w, ok); opt(id, g, w); });
+        go.iter().zip(eo).for_each(|(g, w)| {
+            eq(id, g, w, ok);
+            opt(id, g, w);
+        });
         let (ga, ea) = (arr(&got, "all_options"), arr(exp, "all_options"));
         assert_eq!(ga.len(), ea.len(), "{id}: all_options");
         ga.iter()
@@ -79,20 +84,62 @@ fn resolve_vectors() {
     }
     // Schema 2.1 edge cases: unknown variants, unusable pins, precedence.
     let m21 = &doc["models"]["demo-v21"];
-    let mach32 = &arr(&doc, "vectors").iter().find(|v| v["id"] == "tested-pin-used").unwrap()["machine"];
-    let run21 = |s: &mut Script, ovs: Value| s.call("resolve", &json!({"model": m21, "overlays": ovs, "machine": mach32, "ask": {}}), &mut []);
+    let mach32 = &arr(&doc, "vectors")
+        .iter()
+        .find(|v| v["id"] == "tested-pin-used")
+        .unwrap()["machine"];
+    let run21 = |s: &mut Script, ovs: Value| {
+        s.call(
+            "resolve",
+            &json!({"model": m21, "overlays": ovs, "machine": mach32, "ask": {}}),
+            &mut [],
+        )
+    };
     let ov21 = |o: Value| json!({"schema": "2.1.0", "kind": "overlays", "model_id": "demo-v21", "overlays": o});
     let mkp = |v: &str, kv: &str, slots: Value, c: Option<&str>| json!({"variant": v, "ram_step": 32, "min_room_bytes": 0, "kv_dtype": kv, "slots": slots, "kv_cache_tokens": 262144, "max_model_len": 262144, "components": c.map(|r| json!({"spec": r}))});
     let uo = run21(&mut s, json!([ov21(json!({"cuda": {"default_variant": "ghost", "scoped": [{"for": {"nodes": 1}, "tested": mkp("ghost2", "fp8", json!(4), Some("none"))}]}}))])).unwrap();
-    assert!(arr(&uo, "notes").iter().filter(|n| n["kind"] == "unknown_variant_in_overlay").count() == 2 && uo["chosen"]["variant"] == "k4");
+    assert!(
+        arr(&uo, "notes")
+            .iter()
+            .filter(|n| n["kind"] == "unknown_variant_in_overlay")
+            .count()
+            == 2
+            && uo["chosen"]["variant"] == "k4"
+    );
     let k3 = json!({"variant": "k3", "nodes": 1});
-    for (scope, kv, slots, c) in [(&k3, "int4", json!(4), Some("none")), (&k3, "fp8", json!(4), Some("missing")), (&k3, "fp8", json!(4), None), (&k3, "fp8", json!("4"), Some("none")), (&k3, "fp8", json!(1000), Some("none")), (&json!({}), "fp8", json!(4), Some("none"))] {
-        let r = run21(&mut s, json!([ov21(json!({"cuda": {"scoped": [{"for": scope, "tested": mkp("k3", kv, slots, c)}]}}))])).unwrap();
-        assert_eq!(arr(&r, "notes").iter().any(|n| n["kind"] == "tested_unusable"), scope == &k3);
+    for (scope, kv, slots, c) in [
+        (&k3, "int4", json!(4), Some("none")),
+        (&k3, "fp8", json!(4), Some("missing")),
+        (&k3, "fp8", json!(4), None),
+        (&k3, "fp8", json!("4"), Some("none")),
+        (&k3, "fp8", json!(1000), Some("none")),
+        (&json!({}), "fp8", json!(4), Some("none")),
+    ] {
+        let r = run21(
+            &mut s,
+            json!([ov21(
+                json!({"cuda": {"scoped": [{"for": scope, "tested": mkp("k3", kv, slots, c)}]}})
+            )]),
+        )
+        .unwrap();
+        assert_eq!(
+            arr(&r, "notes")
+                .iter()
+                .any(|n| n["kind"] == "tested_unusable"),
+            scope == &k3
+        );
         assert!(r["chosen"]["variant"] == "k4" && r["chosen"]["provenance"] == "auto");
     }
-    let (o1, o2) = (ov21(json!({"cuda": {"default_variant": "k4", "overlays": {"sm_120": {"default_variant": "k3"}}}})), ov21(json!({"cuda": {"default_variant": "k4"}})));
-    assert!(run21(&mut s, json!([o1])).unwrap()["chosen"]["variant"] == "k3" && run21(&mut s, json!([o1, o2])).unwrap()["chosen"]["variant"] == "k4");
+    let (o1, o2) = (
+        ov21(
+            json!({"cuda": {"default_variant": "k4", "overlays": {"sm_120": {"default_variant": "k3"}}}}),
+        ),
+        ov21(json!({"cuda": {"default_variant": "k4"}})),
+    );
+    assert!(
+        run21(&mut s, json!([o1])).unwrap()["chosen"]["variant"] == "k3"
+            && run21(&mut s, json!([o1, o2])).unwrap()["chosen"]["variant"] == "k4"
+    );
     for (b, a) in [
         ("metal", ""),
         ("cuda", "sm_121"),

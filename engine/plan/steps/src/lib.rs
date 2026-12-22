@@ -6,11 +6,27 @@
 )]
 
 mod abi;
+pub mod assign;
 mod body;
 mod extent;
-tessera_automod::dir!("src", skip = ["abi", "body", "extent", "kernel", "plan"]);
+pub mod hazard;
 mod kernel;
+#[cfg(test)]
+mod kernel_test;
+pub mod mx4_kn;
+pub mod order;
+pub mod paging;
+#[cfg(test)]
+mod paging_test;
+pub mod phase;
 mod plan;
+#[cfg(test)]
+mod plan_test;
+pub mod schedule;
+pub mod selected;
+pub mod strip;
+#[cfg(test)]
+mod strip_test;
 
 pub use abi::{Arg, Launch, Shape, Source, ToArg, define_prefix, prefixed};
 pub use body::{GUESS, small, source};

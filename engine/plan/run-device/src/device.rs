@@ -917,15 +917,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     ) -> Result<bool, Error> {
         self.check_ready()?;
         let ptr = |s| device_buf::<D>(self.base.held.get(s)).device_ptr();
-        crate::kv::download_dev_state(
-            self.ctx,
-            &self.base.plan,
-            slot,
-            snap,
-            dst,
-            &self.snaps,
-            ptr,
-        )
+        crate::kv::download_dev_state(self.ctx, &self.base.plan, slot, snap, dst, &self.snaps, ptr)
     }
     fn upload_state(&mut self, slot: u32, src: &[u8]) -> Result<bool, Error> {
         self.check_ready()?;

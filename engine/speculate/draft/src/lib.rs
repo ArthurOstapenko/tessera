@@ -1,9 +1,32 @@
 //! Draft model runners for speculative decoders.
 
-tessera_automod::dir!("src", private, skip = ["dual_state", "solo", "solo_pool"]);
+mod beam;
+mod dfly_draft;
 pub mod dual_state;
+mod gumbel;
+#[cfg(test)]
+mod gumbel_test;
+mod launch;
+mod mtp_draft;
+#[cfg(test)]
+mod mtp_draft_test;
+mod mtp_headless;
+#[cfg(test)]
+mod mtp_headless_test;
+mod overlap;
+#[cfg(test)]
+mod overlap_test;
+mod peak;
 pub mod solo;
 pub mod solo_pool;
+#[cfg(test)]
+mod solo_pool_test;
+mod speculate;
+#[cfg(test)]
+mod speculate_test;
+mod warm;
+#[cfg(test)]
+mod warm_test;
 
 pub use dfly_draft::DflyDrafter;
 pub use mtp_draft::{MtpDrafter, MtpJob, MtpSpan, draft_mtp, draft_mtp_batch};

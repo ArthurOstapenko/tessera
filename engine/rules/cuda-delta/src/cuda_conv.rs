@@ -2,10 +2,10 @@
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use tessera_lower::sites::match_conv_site as match_site;
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Op, Order};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain};
+use tessera_lower::sites::match_conv_site as match_site;
 use tessera_lower::{
     Arg, Draft, Extent, GUESS, Keeping, Kernel, Launch, Load, Read, Shape, Source, Step, T, Term,
     Tree, load_key,

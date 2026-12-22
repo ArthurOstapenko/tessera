@@ -275,10 +275,22 @@ fn speech_routes() {
     assert_eq!(r.0, 503);
     // Standalone non-live speech ignores voices/query model fields.
     let sv = format!(r#"{{"model":"other","name":"sv","text":"Hi.","audio":"{b64}"}}"#);
-    assert_eq!(go(&m, "POST", &format!("{p_sp}?model=other"), r#"{"input":"Hi!"}"#).0, 200);
+    assert_eq!(
+        go(
+            &m,
+            "POST",
+            &format!("{p_sp}?model=other"),
+            r#"{"input":"Hi!"}"#
+        )
+        .0,
+        200
+    );
     assert_eq!(go(&m, "POST", p_vc, &sv).0, 200);
     assert_eq!(go(&m, "GET", &format!("{p_vc}?model=other"), "").0, 200);
-    assert_eq!(go(&m, "DELETE", &format!("{p_vc}/sv?model=other"), "").0, 200);
+    assert_eq!(
+        go(&m, "DELETE", &format!("{p_vc}/sv?model=other"), "").0,
+        200
+    );
 }
 
 #[derive(Default)]

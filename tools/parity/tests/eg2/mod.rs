@@ -1,6 +1,15 @@
 //! EmbeddingGemma 2.
 
-tessera_automod::dir!("tests/eg2", private);
+#[cfg(test)]
+mod batched_test;
+#[cfg(test)]
+mod config_test;
+#[cfg(test)]
+mod golden_test;
+#[cfg(test)]
+mod rotation_test;
+#[cfg(test)]
+mod rows_test;
 
 use tessera_lower::form::F32_FORM;
 use tessera_models::Rotated;

@@ -10,7 +10,6 @@ description = "Reads weights from safetensors files"
 testing = []
 
 [dependencies]
-tessera-automod = { workspace = true }
 thiserror = "2"
 tessera-engine = { workspace = true }
 tessera-frontend-registry = { workspace = true }

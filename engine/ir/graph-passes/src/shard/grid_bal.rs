@@ -334,11 +334,7 @@ pub(super) fn split_ep_scales(
             let unsplit = g.weights[wi].ty.placement == Placement::Replicated
                 && !updates.iter().any(|&(u, _)| u == wi);
             if same_ids(n) {
-                if unsplit
-                    && same_axis0(g, w, down_w)
-                    && only_gathers(g, w, &same_ids)
-                    && fits(w)
-                {
+                if unsplit && same_axis0(g, w, down_w) && only_gathers(g, w, &same_ids) && fits(w) {
                     updates.push((wi, place));
                 }
                 if let Some(out) = gathers.as_deref_mut() {
@@ -380,4 +376,3 @@ pub(super) fn split_ep_scales_split(
         |w| super::ragged::fits_ep_weight(g, w, tp, fit),
     );
 }
-

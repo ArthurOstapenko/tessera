@@ -3,8 +3,8 @@
 use tessera_engine_hooks::Error;
 use tessera_engine_hooks::gumbel::GumbelKey;
 use tessera_graph::{
-    DType, DimExpr, DimName, Graph, Node, NodeId, Op, PathSeg, Port, Role,
-    Row as GraphRow, Select, Shape, Stage, TensorType, View, verify,
+    DType, DimExpr, DimName, Graph, Node, NodeId, Op, PathSeg, Port, Role, Row as GraphRow, Select,
+    Shape, Stage, TensorType, View, verify,
 };
 use tessera_interp::Tensor;
 use tessera_lower::{Slot, Wants};
@@ -400,4 +400,3 @@ impl crate::Drafter {
         Ok(Some((vocab, logits, conf, backbone)))
     }
 }
-

@@ -338,5 +338,8 @@ fn shared_budget_ledger() {
     assert!(matches!(u1.set_host_pool(12288), Err(OverBudget { .. })));
     assert_eq!(u1.base().host_pool, 4096);
     let u2 = crate::open(scratch_plan(4096), &u_cfg.clone()).unwrap();
-    assert!(matches!(u2.base().try_reserve(8192), Err(OverBudget { .. })));
+    assert!(matches!(
+        u2.base().try_reserve(8192),
+        Err(OverBudget { .. })
+    ));
 }

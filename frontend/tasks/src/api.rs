@@ -505,11 +505,9 @@ pub trait Embed: Send + Sync {
             match item {
                 EmbedInput::Text(s) => texts.push(s.clone()),
                 EmbedInput::Tokens(_) => {
-                    return Err(Refused(
-                        "this embedder does not accept token ids".into(),
-                        "input",
-                    )
-                    .into());
+                    return Err(
+                        Refused("this embedder does not accept token ids".into(), "input").into(),
+                    );
                 }
                 EmbedInput::Messages { .. } => {
                     return Err(Refused(

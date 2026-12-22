@@ -4,17 +4,17 @@ mod coalesce;
 mod coalesce_gather;
 #[cfg(test)]
 mod coalesce_gather_test;
-mod grid_bal;
 #[cfg(test)]
 mod coalesce_test;
+mod grid_bal;
 mod ragged;
 mod summed_k;
 
-use grid_bal::{group_misfit, group_overlap_misfit, route_grid_overlap, split_ep_scales_split};
 use coalesce::{
     attend_args, canon_ids, coalesce_moe_sums as coalesce_pass, gather_target, leave_region,
     overlap_misfit, scale_fits,
 };
+use grid_bal::{group_misfit, group_overlap_misfit, route_grid_overlap, split_ep_scales_split};
 use ragged::{
     axis_misfit, claimed_weights, fits_ep_weight, meets_min, only_gathers, outer_misfit, route_ep,
     route_overlap, same_axis0, split_coupled_tx, sum_weight_tx, try_ragged,

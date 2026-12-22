@@ -1,7 +1,33 @@
 //! Tern views for the `tesserax` command.
 
-tessera_automod::dir!("src", private, skip = ["tune_state"]);
+mod blocks;
+mod board;
+mod compose;
+#[cfg(test)]
+mod compose_test;
+mod page;
+#[cfg(test)]
+mod page_test;
+mod shown;
+#[cfg(test)]
+mod shown_test;
+mod state;
+#[cfg(test)]
+mod state_test;
+mod status;
+#[cfg(test)]
+mod status_test;
+mod steps;
+#[cfg(test)]
+mod steps_test;
+mod transcribe;
+#[cfg(test)]
+mod transcribe_test;
+mod tune;
 pub mod tune_state;
+#[cfg(test)]
+mod tune_test;
+mod ui;
 
 pub use transcribe::TranscribeEvent;
 pub use ui::{Ended, connect, leave};

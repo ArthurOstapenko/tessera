@@ -347,7 +347,9 @@ fn ep_ok(
 ) -> bool {
     let ok = |x: usize| x.is_multiple_of(align) && target.form.shares(shape, 0, x);
     match extra {
-        None => parts.outer_counts(n0, tp).is_some_and(|cs| cs.into_iter().all(|n| n > 0 && ok(n))),
+        None => parts
+            .outer_counts(n0, tp)
+            .is_some_and(|cs| cs.into_iter().all(|n| n > 0 && ok(n))),
         Some(ex) => (0..parts.ranks()).all(|rk| {
             let got = if tp > 0 {
                 parts.group_overlap(n0, tp, ex, rk)
@@ -384,12 +386,19 @@ fn fits_placement(target: Repack, dims: MatrixDims, placement: Placement, parts:
             groups,
         } => {
             if parts.group(tp, 0).is_none()
-                || !axis_fits(target, dims, (axis as usize, groups), &Parts::even(tp as usize))
+                || !axis_fits(
+                    target,
+                    dims,
+                    (axis as usize, groups),
+                    &Parts::even(tp as usize),
+                )
             {
                 return false;
             }
             match outer_mode {
-                Outer::Split => outer.is_some_and(|e| ep_ok(target, parts, tp, None, (e, 1, &[e, r, c]))),
+                Outer::Split => {
+                    outer.is_some_and(|e| ep_ok(target, parts, tp, None, (e, 1, &[e, r, c])))
+                }
                 Outer::Overlap { extra } => {
                     outer.is_some_and(|e| ep_ok(target, parts, tp, Some(extra), (e, 1, &[e, r, c])))
                 }
@@ -398,8 +407,14 @@ fn fits_placement(target: Repack, dims: MatrixDims, placement: Placement, parts:
         }
         Placement::GroupEp { .. } | Placement::Overlap { .. } => {
             let (tp, extra) = match placement {
-                Placement::GroupEp { tp, kind: EpPart::Split } => (tp, None),
-                Placement::GroupEp { tp, kind: EpPart::Overlap { extra } } => (tp, Some(extra)),
+                Placement::GroupEp {
+                    tp,
+                    kind: EpPart::Split,
+                } => (tp, None),
+                Placement::GroupEp {
+                    tp,
+                    kind: EpPart::Overlap { extra },
+                } => (tp, Some(extra)),
                 Placement::Overlap { extra } => (0, Some(extra)),
                 _ => return false,
             };
@@ -771,7 +786,14 @@ pub(crate) fn repack_bundle(
     if forms.0.is_none() && (forms.1.is_none() || forms.1 == Some("native")) && forms.2.is_none() {
         return Ok(bundle);
     }
-    let (w, p) = repack_graph(&bundle.graph, bundle.weights, bundle.pins, forms, parts, moe)?;
+    let (w, p) = repack_graph(
+        &bundle.graph,
+        bundle.weights,
+        bundle.pins,
+        forms,
+        parts,
+        moe,
+    )?;
     (bundle.weights, bundle.pins) = (w, Some(p));
     Ok(bundle)
 }
@@ -926,7 +948,9 @@ fn repack_2d(
         && let Some(mx) = named("mxfp8")
     {
         let win = [r0, r_cnt, c0, c_cnt];
-        let raw = src.slice_mx33("mxfp8", stride, win).unwrap_or_else(|| std::borrow::Cow::Owned(repack_2d(src, stride, win, mx)));
+        let raw = src
+            .slice_mx33("mxfp8", stride, win)
+            .unwrap_or_else(|| std::borrow::Cow::Owned(repack_2d(src, stride, win, mx)));
         return to_planar(&raw, r_cnt * c_cnt);
     }
     if target.bytes(0) != 0 || !c_cnt.is_multiple_of(target.block()) {

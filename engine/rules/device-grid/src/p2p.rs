@@ -323,14 +323,16 @@ where
         let threads = (limit.min(resolved.threads) & !31).max(32);
         let (large_grid, collect_grid) = resolved_grids(&resolved, ctx.platform().units as u32);
         let cross = resolved.cross;
-        let (text, fp4_text, flags): (String, Option<String>, &[&str]) = if D::BACKEND == Gpu::Intel {
+        let (text, fp4_text, flags): (String, Option<String>, &[&str]) = if D::BACKEND == Gpu::Intel
+        {
             (intel_source(), None, &["-cl-std=CL2.0"])
         } else {
             let options = Options::plain(backend::<D>()?);
             let flat = flatten("p2p.kernel", &source(), &|_| None, &options)?.text;
             let base = fused::format_source(threads, resolved.min_blocks, 0, &flat);
-            let fp4 = (resolved.wire_fp4 > 0)
-                .then(|| fused::format_source(threads, resolved.min_blocks, resolved.wire_fp4, &flat));
+            let fp4 = (resolved.wire_fp4 > 0).then(|| {
+                fused::format_source(threads, resolved.min_blocks, resolved.wire_fp4, &flat)
+            });
             (base, fp4, &[])
         };
         let compile = |entry| {
@@ -348,7 +350,10 @@ where
         let move_fwd = compile(MOVE_ENTRY)?;
         let gather_kernel = compile(GATHER_ENTRY)?;
         let (gather_bf16_kernel, gather_fp8_kernel) = if D::BACKEND != Gpu::Intel {
-            (Some(compile(fused::GATHER_BF16_ENTRY)?), Some(compile(fused::GATHER_FP8_ENTRY)?))
+            (
+                Some(compile(fused::GATHER_BF16_ENTRY)?),
+                Some(compile(fused::GATHER_FP8_ENTRY)?),
+            )
         } else {
             (None, None)
         };
@@ -478,7 +483,13 @@ where
             resolved.intel_spins as u64,
         );
 
-        let p2p_ce = fused::open_ce(ctx, &resolved, table, (areas.device_ptr(), seq.device_ptr()), (rank, ranks, collect_grid))?;
+        let p2p_ce = fused::open_ce(
+            ctx,
+            &resolved,
+            table,
+            (areas.device_ptr(), seq.device_ptr()),
+            (rank, ranks, collect_grid),
+        )?;
 
         Ok(P2p {
             ctx: ctx.clone(),
@@ -883,7 +894,13 @@ where
             self.gather_fp8_kernel.is_some(),
         );
         let my_off: usize = op.widths[..rank].iter().sum();
-        self.gather_typed(op.from, op.to, (op.part, op.total, op.rows, my_off), wire, op.bf16)
+        self.gather_typed(
+            op.from,
+            op.to,
+            (op.part, op.total, op.rows, my_off),
+            wire,
+            op.bf16,
+        )
     }
 
     fn gather_bf16(

@@ -97,7 +97,11 @@ fn strict_tool_plumbing() {
         let (status, got) = json(&slot, path, Some(body));
         assert_eq!(status, 200, "{path}: {got}");
         let params = mock.took();
-        assert_eq!((&params.tools, params.parallel_tool_calls), (&want, parallel), "{path}");
+        assert_eq!(
+            (&params.tools, params.parallel_tool_calls),
+            (&want, parallel),
+            "{path}"
+        );
         if path == "/v1/responses" {
             assert_eq!(got["tools"][0]["strict"], true);
         }

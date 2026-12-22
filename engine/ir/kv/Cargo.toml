@@ -7,5 +7,4 @@ publish.workspace = true
 description = "Pages of kept rows, shared between runs by refcount"
 
 [dependencies]
-tessera-automod = { workspace = true }
 thiserror = "2"

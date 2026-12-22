@@ -112,8 +112,7 @@ impl<D: Device> IoStage<D> {
         // Callers bound `off + len` by stage capacity.
         let end = off + len;
         self.used = self.used.max(end.next_multiple_of(ALIGN));
-        self.ctx
-            .queue_download(dev_ptr, self.slice_mut(off, len))?;
+        self.ctx.queue_download(dev_ptr, self.slice_mut(off, len))?;
         Ok(())
     }
 
@@ -264,7 +263,9 @@ impl<D: Device> IoStage<D> {
 impl<D: Device> Drop for IoStage<D> {
     fn drop(&mut self) {
         // Queued copies read the pinned stage until they finish.
-        if self.pin.is_some() && self.used > 0 && self.drain().is_err()
+        if self.pin.is_some()
+            && self.used > 0
+            && self.drain().is_err()
             && let Some(pin) = self.pin.take()
         {
             // Keep memory pinned if sync fails.

@@ -127,13 +127,20 @@ fn check_model(
         Some(Value::String(m)) if accept(m) => Ok(m.clone()),
         Some(m) => {
             let m = m.as_str().map_or_else(|| m.to_string(), str::to_string);
-            Err(refuse(404, format!("The model `{m}` does not exist."), Some("model")))
+            Err(refuse(
+                404,
+                format!("The model `{m}` does not exist."),
+                Some("model"),
+            ))
         }
     }
 }
 
 /// The body, for this model only.
-pub(crate) fn parse<T: DeserializeOwned + Bagged>(model: &Model, body: &[u8]) -> Result<T, Refusal> {
+pub(crate) fn parse<T: DeserializeOwned + Bagged>(
+    model: &Model,
+    body: &[u8],
+) -> Result<T, Refusal> {
     let body = object(body)?;
     check_model(model, body.get("model"), |m| m == model.info.name)?;
     fields(model, body)
@@ -946,7 +953,9 @@ pub(crate) fn parse_embeddings(
     if let Some(input) = req.input {
         let items = match input {
             EmbedInputWire::Text(s) => vec![EmbedInput::Text(s)],
-            EmbedInputWire::Texts(v) if !v.is_empty() => v.into_iter().map(EmbedInput::Text).collect(),
+            EmbedInputWire::Texts(v) if !v.is_empty() => {
+                v.into_iter().map(EmbedInput::Text).collect()
+            }
             EmbedInputWire::Ids(ids) if !ids.is_empty() => vec![EmbedInput::Tokens(ids)],
             EmbedInputWire::IdLists(ls) if !ls.is_empty() && ls.iter().all(|x| !x.is_empty()) => {
                 ls.into_iter().map(EmbedInput::Tokens).collect()
@@ -981,11 +990,17 @@ pub(crate) fn parse_embeddings(
                             .map(EmbedPart::Image)
                             .map_err(|e| bad(e.to_string(), "messages"))
                     }
-                    other => Err(bad(format!("unsupported content part type `{other}`"), "messages")),
+                    other => Err(bad(
+                        format!("unsupported content part type `{other}`"),
+                        "messages",
+                    )),
                 })
                 .collect::<Result<Vec<_>, _>>()?,
         };
-        out.push(EmbedMessage { role: msg.role.unwrap().into_owned(), parts });
+        out.push(EmbedMessage {
+            role: msg.role.unwrap().into_owned(),
+            parts,
+        });
     }
     let item = EmbedInput::Messages {
         messages: out,

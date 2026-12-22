@@ -124,7 +124,11 @@ fn loading_flags() {
     assert!(h.contains("/v1/diarize") && !crate::task::names().contains(&"diarize"));
     assert!(o.flag("--task", "diarize".into()).is_some() && o.task == "transcribe");
     let dir = tessera_testkit::Scratch::new("diar-detect");
-    std::fs::write(dir.join("config.json"), r#"{"model_type":"nemotron3_diarization"}"#).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        r#"{"model_type":"nemotron3_diarization"}"#,
+    )
+    .unwrap();
     o.model = dir.to_path_buf();
     assert!(crate::task::transcribe::is_diarizer(&o).unwrap());
 }
@@ -252,10 +256,16 @@ fn embed_shape_bounds() {
     let dir = tessera_testkit::Scratch::new("embed-default-shape");
     std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen3_vl"}"#).unwrap();
     let vl = default_shape(&dir, &Overrides::default()).unwrap();
-    let eg = Shape { max_tokens: 1024, seqs: 16, rows: 4096 };
+    let eg = Shape {
+        max_tokens: 1024,
+        seqs: 16,
+        rows: 4096,
+    };
     for (b, l, r, want) in [
-        (vl, Some(8192), None, (8192, 8192)), (vl, None, Some(4096), (4096, 4096)),
-        (vl, Some(4096), Some(8192), (4096, 8192)), (eg, Some(512), None, (512, 4096)),
+        (vl, Some(8192), None, (8192, 8192)),
+        (vl, None, Some(4096), (4096, 4096)),
+        (vl, Some(4096), Some(8192), (4096, 8192)),
+        (eg, Some(512), None, (512, 4096)),
     ] {
         let s = embed_shape(b, l, r);
         assert_eq!((s.max_tokens, s.rows), want);

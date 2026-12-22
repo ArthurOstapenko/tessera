@@ -15,7 +15,10 @@ impl Kernel for Stub {
         "stub"
     }
     fn source(&self) -> Source {
-        Source::cuda(prefixed(self.prefix, "extern \"C\" __global__ void k() {}\n"), "k")
+        Source::cuda(
+            prefixed(self.prefix, "extern \"C\" __global__ void k() {}\n"),
+            "k",
+        )
     }
     fn launches(&self, step: &Step) -> Vec<Launch> {
         vec![Launch::plain(step, &[1], Shape::grid((4, 1), self.threads))]

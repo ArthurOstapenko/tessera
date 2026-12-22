@@ -7,7 +7,6 @@ publish.workspace = true
 description = "OpenAI Realtime WebSocket sessions for streaming transcription and speech"
 
 [dependencies]
-tessera-automod = { workspace = true }
 opus-pure = "0.2"
 # str0m's own providers all build C code.
 rind-str0m = "0.26"

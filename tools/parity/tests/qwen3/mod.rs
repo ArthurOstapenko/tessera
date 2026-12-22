@@ -1,6 +1,14 @@
 //! Qwen3-0.6B.
 
-tessera_automod::dir!("tests/qwen3", private);
+#[cfg(test)]
+mod config_test;
+mod graph;
+#[cfg(test)]
+mod graph_test;
+#[cfg(test)]
+mod resident_test;
+#[cfg(test)]
+mod shard_test;
 
 use tessera_models::decoder::{Config, program, stepper};
 use tessera_models::shared::Swiglu;

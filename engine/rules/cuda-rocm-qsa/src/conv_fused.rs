@@ -42,12 +42,7 @@ tessera_lower::knob_table! {
     waves_per_eu, knob 1..=16, unset;
 }
 
-fn conv_source(
-    rocm: bool,
-    bound: Option<usize>,
-    fast_math: bool,
-    entry: &'static str,
-) -> Source {
+fn conv_source(rocm: bool, bound: Option<usize>, fast_math: bool, entry: &'static str) -> Source {
     if rocm {
         Source::rocm(
             cuda_prefixed(rocm_conv_source(), bound.map(|v| ("CF_WAVES", v))),
@@ -876,7 +871,11 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     let info = match_info(tree, at, rocm)?;
     let target = plan_target(tree, info.rows.most());
     let (bound, try_tri, fast_math) = if rocm {
-        (RocmTune::at(&tree.knobs, target).waves_per_eu(), true, false)
+        (
+            RocmTune::at(&tree.knobs, target).waves_per_eu(),
+            true,
+            false,
+        )
     } else {
         let tune = WalkTune::at(&tree.knobs, target);
         (tune.min_blocks(), tune.tri() > 0, tune.fast_math() != 0)

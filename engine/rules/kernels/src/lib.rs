@@ -1,32 +1,22 @@
 //! Kernels and their lowering rules. Linking this crate registers them.
 
-tessera_automod::dir!(
-    "src",
-    private,
-    skip = [
-        "argmax",
-        "attn_res",
-        "batched",
-        "gate",
-        "gate_down",
-        "gate_mm",
-        "mean",
-        "neighbours",
-        "rope",
-        "route",
-        "ssm"
-    ]
-);
 pub mod argmax;
 pub mod attn_res;
 pub mod batched;
+mod by_sum;
 pub mod gate;
 pub mod gate_down;
 pub mod gate_mm;
+mod l2_clip;
+mod log_scale;
 pub mod mean;
 pub mod neighbours;
+mod norm;
+mod radix;
 pub mod rope;
 pub mod route;
+mod softmax;
+mod softmax_lanes;
 pub mod ssm;
 
 // Linking this crate registers the view rules too.

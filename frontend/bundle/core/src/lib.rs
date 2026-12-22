@@ -1,8 +1,21 @@
 //! A Hugging Face model directory: graph, weights, tokenizer, chat config.
 
 pub mod arch;
-tessera_automod::dir!("src", skip = ["arch", "overlay", "testing"]);
+pub mod family;
+pub mod names;
+#[cfg(test)]
+mod names_test;
 mod overlay;
+#[cfg(test)]
+mod overrides_test;
+pub mod parts;
+pub mod repack;
+#[cfg(test)]
+mod repack_test;
+pub mod rope;
+pub mod stream;
+#[cfg(test)]
+mod stream_test;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 

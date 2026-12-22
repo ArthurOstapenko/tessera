@@ -72,8 +72,10 @@ impl Base {
 
     /// Remaining budget after peers, reserved peak, and host pool.
     pub fn avail_budget(&self) -> Option<u64> {
-        self.budget
-            .map(|l| l.saturating_sub(self.peer_charge()).saturating_sub(self.host_pool))
+        self.budget.map(|l| {
+            l.saturating_sub(self.peer_charge())
+                .saturating_sub(self.host_pool)
+        })
     }
 
     /// Over-budget error when `local`, host pool, and peers exceed budget.

@@ -1,6 +1,29 @@
 //! OpenAI Realtime WebSocket sessions for streaming transcription and speech.
 
-tessera_automod::dir!("src", private);
+mod audio;
+mod dialog;
+mod live;
+#[cfg(test)]
+mod live_test;
+mod metrics;
+mod nemotron;
+mod output;
+mod peer;
+mod playout;
+mod prefill;
+#[cfg(test)]
+mod prefill_test;
+mod protocol;
+#[cfg(test)]
+mod realtime_test;
+mod session;
+mod vad;
+#[cfg(test)]
+mod vad_test;
+mod voice;
+#[cfg(test)]
+mod voice_test;
+mod wire;
 
 pub use live::{close as close_live, create as create_live};
 pub use nemotron::{Extras, Opened, OpenedDiarize, open, open_diarize};

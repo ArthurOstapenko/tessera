@@ -1,7 +1,11 @@
 //! Shared harness for decode parity and XMX prefill checks.
 
-tessera_automod::dir!("src/testutil", private, skip = ["multi_host"]);
+mod decode_r1;
 pub mod multi_host;
+mod picked;
+mod picked_fold;
+mod picked_fold_host;
+mod route;
 
 pub use decode_r1::*;
 pub use multi_host::ocloc_multi_gate;

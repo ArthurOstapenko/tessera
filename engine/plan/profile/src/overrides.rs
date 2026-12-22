@@ -356,7 +356,9 @@ fn entry_paths(dir: &Path, entry: &str, extension: &str) -> Result<(PathBuf, Pat
             .components()
             .all(|c| matches!(c, Component::Normal(_)));
     if !valid {
-        return Err(format!("override entry {entry:?} escapes override directory"));
+        return Err(format!(
+            "override entry {entry:?} escapes override directory"
+        ));
     }
     Ok((
         dir.join(format!("{entry}.{extension}")),

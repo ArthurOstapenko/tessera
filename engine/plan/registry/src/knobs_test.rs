@@ -163,6 +163,9 @@ fn phase_knobs() {
     for set in ["eager_rows=2048", "phase_heavy=2", "phase_lane=1"] {
         k.parse(&format!("ranks:{set}")).unwrap();
     }
-    assert_eq!((k.eager_rows(), k.phase_heavy(), k.phase_lane()), (2048, 2, 1));
+    assert_eq!(
+        (k.eager_rows(), k.phase_heavy(), k.phase_lane()),
+        (2048, 2, 1)
+    );
     assert!(k.parse("ranks:phase_lane=0").is_err());
 }

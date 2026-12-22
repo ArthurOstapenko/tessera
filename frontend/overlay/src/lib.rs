@@ -1,8 +1,14 @@
 //! Generic weight overlays: LoRA, spectral edits, deltas and replacements.
 
-tessera_automod::dir!("src", private, skip = ["keys", "merge"]);
+mod graph;
+#[cfg(test)]
+mod graph_test;
 mod keys;
 pub mod merge;
+mod offer;
+#[cfg(test)]
+mod overlay_test;
+mod spec;
 
 pub use graph::{GraphOverlay, apply_overlays};
 pub use keys::{KEY_MAPPERS, KeyMapper, mapped_targets, register};

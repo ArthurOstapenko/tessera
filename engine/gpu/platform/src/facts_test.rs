@@ -56,7 +56,9 @@ fn rows_match_compilers() {
             (Input::Bf16, row.bf16_tile),
             (Input::Mxfp8, row.mxfp8_tile),
         ] {
-            let known = tiles.iter().find(|t| t.input == input && t.fact == Fact::Known(()));
+            let known = tiles
+                .iter()
+                .find(|t| t.input == input && t.fact == Fact::Known(()));
             let known = known.map(|t| t.shape);
             if listed.is_none() && known.is_some() {
                 gaps.insert(format!("{:?}", (&row.matches[0], input)));

@@ -613,7 +613,10 @@ fn mx4_kn_bind_budget() {
         r.ctx.state().fail_alloc = fail_alloc;
         r.replan(&next).unwrap();
         assert!(!r.ctx.state().fail_alloc);
-        assert_eq!(r.base.held.total(), estimated - if fail_alloc { drop_saves } else { 0 });
+        assert_eq!(
+            r.base.held.total(),
+            estimated - if fail_alloc { drop_saves } else { 0 }
+        );
         // Retry reclaims MX4 and unused scratch after failed alloc.
         assert_eq!(r.mx4_kn.bytes(), if fail_alloc { 0 } else { mx4 });
         assert_eq!(r.tap_stage.alloc_bytes(), 4096);

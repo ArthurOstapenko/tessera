@@ -1,3 +1,12 @@
 //! Metal matmul kernels. Linking this crate registers them.
 
-tessera_automod::dir!("src", private);
+mod block_metal;
+mod catrms_small;
+mod fewrow_metal;
+mod lanes_metal;
+mod mm_metal;
+mod moe_metal;
+mod post;
+mod stacked_metal;
+mod tensor_mm_metal;
+mod tiled_metal;

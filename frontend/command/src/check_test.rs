@@ -19,7 +19,12 @@ fn sample_kernel(error: Option<&str>) -> KernelResult {
 fn empty_report() -> CheckReport {
     let arch = "sm_121a".into();
     let (nvrtc, ptxas, kernels) = (Some("13.1".into()), None, Vec::new());
-    CheckReport { arch, nvrtc, ptxas, kernels }
+    CheckReport {
+        arch,
+        nvrtc,
+        ptxas,
+        kernels,
+    }
 }
 
 fn run_args(args: &[&str]) -> Result<(), crate::source::Stop> {

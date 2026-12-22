@@ -1,6 +1,9 @@
 //! Graph passes: tensor and expert parallel splits, owned rows.
 
-tessera_automod::dir!("src", private);
+mod own;
+mod shard;
+#[cfg(test)]
+mod shard_test;
 
 pub use own::{own_rows, own_rows_attn, own_rows_attn_with, set_own_sketch};
 pub use shard::{

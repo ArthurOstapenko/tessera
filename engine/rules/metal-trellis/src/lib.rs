@@ -7,6 +7,10 @@ macro_rules! book_row {
     };
 }
 
-tessera_automod::dir!("src", private);
+mod dense;
+mod site;
+mod trellis_metal;
+mod trellis_picked_sk;
+mod trellis_tensor;
 
 pub use trellis_metal::group_draft;

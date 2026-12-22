@@ -28,7 +28,9 @@ fn write_st(dir: &Path, tensors: &[(String, &str, Vec<usize>, Vec<u8>)]) {
 }
 
 fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
-    vals.iter().flat_map(|v| Bf16::from(*v).0.to_le_bytes()).collect()
+    vals.iter()
+        .flat_map(|v| Bf16::from(*v).0.to_le_bytes())
+        .collect()
 }
 
 fn nvfp4_parts(vals: &[f32]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
@@ -99,7 +101,11 @@ fn lower_checkpoint(calibrated: bool) -> (Pins, tessera_lower::Plan) {
         &[],
         Knobs::default(),
     );
-    let mut dev = Device::default().on(Platform::preset("cuda", "sm_121").unwrap()).pinned(recipe.pins).favoring("cuda_nvfp4_mm").with_compute(Compute::Bf16);
+    let mut dev = Device::default()
+        .on(Platform::preset("cuda", "sm_121").unwrap())
+        .pinned(recipe.pins)
+        .favoring("cuda_nvfp4_mm")
+        .with_compute(Compute::Bf16);
     dev.knobs.parse("nvfp4:a4=1").unwrap();
     let plan = lower(&g, 0, &[(Seqs, 1), (Context, 16)], &dev).unwrap();
     (pins, plan)
@@ -131,7 +137,10 @@ fn scaled_lowering() {
 fn recipes_keep_scales() {
     let mut pins = Pins::all(BF16_FORM);
     std::sync::Arc::make_mut(&mut pins.input_scales).insert("w".into(), 0.25);
-    let base = Recipe { pins: Pins::all(BF16_FORM), ..Recipe::default() };
+    let base = Recipe {
+        pins: Pins::all(BF16_FORM),
+        ..Recipe::default()
+    };
     let d = draft_recipe(base, pins, None, &[], Knobs::default());
     assert_eq!(d.pins.input_scales.get("w"), Some(&0.25));
 }

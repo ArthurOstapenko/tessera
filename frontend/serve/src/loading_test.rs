@@ -87,7 +87,11 @@ fn warm_rows_buckets() {
     assert!(wp(2048, false) == base && wp(16384, false) == [&hi[..], &base].concat());
     let fine = wp(2048, true);
     assert!(fine.len() == base.len() + 7 && fine.windows(2).all(|w| w[0] > w[1]));
-    assert!([1920, 1664, 1408, 1152, 896, 640, 384].iter().all(|r| fine.contains(r)));
+    assert!(
+        [1920, 1664, 1408, 1152, 896, 640, 384]
+            .iter()
+            .all(|r| fine.contains(r))
+    );
     assert_eq!(crate::task::spec_warm_rows(1, 7, 64, 0, 256), 8);
     assert_eq!(crate::task::spec_warm_rows(1, 7, 64, 15, 256), 16);
     assert_eq!(crate::task::spec_warm_rows(4, 15, 64, 15, 256), 64);
@@ -264,10 +268,26 @@ fn spec_schema() {
         let slow = br#"{"recipe": {"shape": [["attn_res:warps", 4]]}}"#;
         let refused = tune.apply(slow).unwrap_err();
         assert!(refused.contains("cannot reload"), "{refused}");
-        let (rt, lr) = Served::new(load, words(), engine, Some(at), Some((engine.probe(), at.1)), true, Some(ReloadMode::Retune));
+        let (rt, lr) = Served::new(
+            load,
+            words(),
+            engine,
+            Some(at),
+            Some((engine.probe(), at.1)),
+            true,
+            Some(ReloadMode::Retune),
+        );
         lr.unwrap().set_draft_k(2);
         let rs = rt.tune.unwrap().schema();
-        assert_eq!((&rs["can_reload"], &rs["draft_reload"], &rs["reload_mode"], &rs["draft"]["draft_k"]), (&json!(true), &json!(false), &json!("retune"), &json!(2)));
+        assert_eq!(
+            (
+                &rs["can_reload"],
+                &rs["draft_reload"],
+                &rs["reload_mode"],
+                &rs["draft"]["draft_k"]
+            ),
+            (&json!(true), &json!(false), &json!("retune"), &json!(2))
+        );
         let mut schema = |batched| {
             let served = Served::new(load, words(), engine, Some(at), None, batched, None).0;
             served.tune.unwrap().schema()
@@ -300,7 +320,10 @@ fn ranked_retune_rollback() {
     use tessera_engine::comm::Transport;
     use tessera_engine::testing::{float_weights, loopback_links, row, two_place};
     let open = |[sums, ctl]: [tessera_engine::comm::Sockets; 2], r: &Recipe| {
-        let (g, s) = (stepper::<Norm, Swiglu>(&Config::qwen3_small()), host_settings());
+        let (g, s) = (
+            stepper::<Norm, Swiglu>(&Config::qwen3_small()),
+            host_settings(),
+        );
         let (w, ctl): (_, Box<dyn Transport>) = (float_weights(&g, 3), Box::new(ctl));
         let mut e = Engine::open_ranked(g, 16, (r, &s), two_place(false), sums, ctl).unwrap();
         e.load(&w).unwrap();
@@ -310,7 +333,14 @@ fn ranked_retune_rollback() {
     let r1 = r0.clone();
     let f = std::thread::spawn(move || {
         let (mut e, mut cur) = (open([s1, c1], &r1), r1);
-        follow_retune(&mut e, &mut cur, None, |e| e.follow().map_err(|e| e.to_string()), |_, _| Ok(())).unwrap();
+        follow_retune(
+            &mut e,
+            &mut cur,
+            None,
+            |e| e.follow().map_err(|e| e.to_string()),
+            |_, _| Ok(()),
+        )
+        .unwrap();
         cur
     });
     let (mut lead, mut cur, mut next) = (open([s0, c0], &r0), r0.clone(), r0.clone());
@@ -322,9 +352,21 @@ fn ranked_retune_rollback() {
         lead.tune_ranks(ask).unwrap();
         lead.agree(Ok(())).unwrap().unwrap();
         let (err, fatal) = sync_retune(&mut lead, &mut cur, next.clone(), |_, _| {
-            if ok { Ok(()) } else { Err("fast path required".into()) }
-        }).unwrap();
-        assert!(fatal.is_none() && if ok { err.is_none() && cur == next } else { err.unwrap().contains("fast path") && cur == r0 });
+            if ok {
+                Ok(())
+            } else {
+                Err("fast path required".into())
+            }
+        })
+        .unwrap();
+        assert!(
+            fatal.is_none()
+                && if ok {
+                    err.is_none() && cur == next
+                } else {
+                    err.unwrap().contains("fast path") && cur == r0
+                }
+        );
         assert_eq!(lead.step(&[p]).unwrap().len(), n0);
     }
     let _ = (0..2).try_for_each(|_| lead.dismiss());
@@ -332,4 +374,7 @@ fn ranked_retune_rollback() {
 }
 
 const FULL: Option<ReloadMode> = Some(ReloadMode::SpecFull);
-pub(crate) const INFO: Info = Info { name: String::new(), context: 32 };
+pub(crate) const INFO: Info = Info {
+    name: String::new(),
+    context: 32,
+};

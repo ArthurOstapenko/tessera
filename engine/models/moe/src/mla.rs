@@ -1,9 +1,9 @@
 //! DeepSeek-style decoders: low-rank attention, MoE, indexed keys.
 
+use tessera_models_core::shared::Indexer;
 use tessera_models_core::shared::rope_scale::{
     ROPE_HALF, ROPE_POS, ROPE_TABLES, Scaled, look_up, rope_by_table, table_dims,
 };
-use tessera_models_core::shared::Indexer;
 use tessera_models_core::shared::{
     Attend, CalibTaps, CodedExperts, Dense, ExpertSet, NOPE, PlainExperts, ROPE, Stack, Steps,
     Swiglu, TapSink, cat, port, push_visual, routed_calib, rows, step_ports_vis,
@@ -909,7 +909,17 @@ pub(crate) fn gated_attention(
     positions: &Tensor,
     slots: Option<&Tensor>,
 ) -> Tensor {
-    gated_attention_with(m, c, (attn, gate), h, positions, positions, slots, None, None)
+    gated_attention_with(
+        m,
+        c,
+        (attn, gate),
+        h,
+        positions,
+        positions,
+        slots,
+        None,
+        None,
+    )
 }
 
 /// One cached MLA and MoE layer pass.

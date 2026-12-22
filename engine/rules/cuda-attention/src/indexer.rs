@@ -1,10 +1,10 @@
 //! CUDA Lightning Indexer lowering rule and shared site checks.
 
 use crate::{attend_entry, kept_stride, page_shift, plain_io, tune};
-use tessera_lower::sites::TiledIndexer;
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::{DType, Op, Order, Stage};
 use tessera_lower::form::Load as Stored;
+use tessera_lower::sites::TiledIndexer;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree, load_key, sites,
 };

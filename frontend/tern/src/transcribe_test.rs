@@ -26,7 +26,10 @@ fn transcribe_lifecycle() {
         },
         t0,
     );
-    assert_eq!(state.status(), Some(crate::status::Report::Working(Some(50))));
+    assert_eq!(
+        state.status(),
+        Some(crate::status::Report::Working(Some(50)))
+    );
     let live = state.view(t0).plain(80);
     assert!(live.contains("call.wav") && live.contains("1/2"), "{live}");
     state.transcribe(
@@ -50,7 +53,13 @@ fn transcribe_lifecycle() {
         t1,
     );
     let done = state.view(t1).plain(80);
-    for want in ["call.wav", "SPEAKER_00", "Hello world", "00:00.00", "out.txt"] {
+    for want in [
+        "call.wav",
+        "SPEAKER_00",
+        "Hello world",
+        "00:00.00",
+        "out.txt",
+    ] {
         assert!(done.contains(want), "{done}");
     }
 }

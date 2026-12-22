@@ -238,8 +238,7 @@ fn sync_kept_copies(
             peer.peer_lanes().map(Lanes::snapshot),
         ));
         let res: Result<(), Error> = (|| {
-            let (Some(kept), Some(page)) =
-                (&mut core.kept, core.target.lanes().map(|l| l.page))
+            let (Some(kept), Some(page)) = (&mut core.kept, core.target.lanes().map(|l| l.page))
             else {
                 return Ok(());
             };

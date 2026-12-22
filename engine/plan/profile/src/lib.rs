@@ -1,6 +1,20 @@
 //! Seconds spent per kernel or phase, summed over launches.
 
-tessera_automod::dir!("src", skip = ["tally", "watch"]);
+pub mod cache;
+#[cfg(test)]
+mod cache_test;
+pub mod check;
+pub mod kernels;
+#[cfg(test)]
+mod kernels_test;
+pub mod marks;
+#[cfg(test)]
+mod marks_test;
+pub mod overrides;
+#[cfg(test)]
+mod overrides_test;
+#[cfg(test)]
+mod profile_test;
 mod tally;
 mod watch;
 

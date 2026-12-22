@@ -277,7 +277,11 @@ fn start(
     })
 }
 
-fn complete(model: &Model, request: &Request, ctx: (Option<Ask>, Cancel)) -> Result<Started, Refusal> {
+fn complete(
+    model: &Model,
+    request: &Request,
+    ctx: (Option<Ask>, Cancel),
+) -> Result<Started, Refusal> {
     let (c, echoed): (Completion, _) = wire::parse_llm(model, request)?;
     let echo_on = c.echo.unwrap_or(false);
     let prompt_top = parse_prompt_lp(c.prompt_logprobs.as_ref())?;

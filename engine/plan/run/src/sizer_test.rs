@@ -127,6 +127,7 @@ fn sizes_starting_pool() {
     assert!(sizer::counting_full_pool());
     let _start = sizer::sizing().starting_pool();
     let worker = sizer::current_scope().unwrap();
-    let seen = std::thread::spawn(|| worker.run(|| (sizer::counting(), sizer::counting_full_pool())));
+    let seen =
+        std::thread::spawn(|| worker.run(|| (sizer::counting(), sizer::counting_full_pool())));
     assert_eq!(seen.join().unwrap(), (true, false));
 }

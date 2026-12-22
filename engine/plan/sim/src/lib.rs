@@ -5,7 +5,13 @@
     reason = "the workspace dead code check removes unused is_empty"
 )]
 
-tessera_automod::dir!("src", private);
+mod cost;
+mod known;
+mod nvidia;
+mod pool;
+#[cfg(test)]
+mod sim_test;
+mod zone;
 
 use serde::{Deserialize, Serialize};
 

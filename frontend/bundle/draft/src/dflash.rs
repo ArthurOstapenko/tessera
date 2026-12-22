@@ -876,7 +876,9 @@ pub fn load(
     let mut target_offer = offer_for(target_dir, manifest, overrides)?;
     let has_en = target_offer.slices().iter().any(|s| is_embed_norm(&s.name));
     let mut draft_over = overrides.under("draft");
-    let plain = (df2p.is_none() && melded.is_none()).then(|| offer(draft_dir, None)).transpose()?;
+    let plain = (df2p.is_none() && melded.is_none())
+        .then(|| offer(draft_dir, None))
+        .transpose()?;
     crate::dflash_ple::strip_stale_markov(&mut draft_over, plain.as_deref());
     let mut config = match (&df2p, &melded) {
         (Some(pack), _) => pack.config(target_dir, &spec, has_en, [slots, context])?,

@@ -227,7 +227,13 @@ fn module_takes_shards() {
                 taken += 1;
             }
             assert_eq!(taken, routed);
-            assert!(plan.steps.iter().filter(|s| s.kernel.name() == "all_reduce").count() >= routed);
+            assert!(
+                plan.steps
+                    .iter()
+                    .filter(|s| s.kernel.name() == "all_reduce")
+                    .count()
+                    >= routed
+            );
         }
     }
 }

@@ -2,8 +2,8 @@ use super::{
     BridgeConfig, Config, MarkovConfig, TargetSpec, default_layers, stepper, stepper_host_embed,
 };
 use tessera_graph::{Op, Parts, Placement, Role, Stage};
-use tessera_models_core::shared::dflash_shard;
 use tessera_models_core::keys::{Keys, Offered};
+use tessera_models_core::shared::dflash_shard;
 use tessera_trace::{Norm, PathSeg};
 
 const KIMI_DSPARK: &str = r#"{"architectures":["DSparkDraftModel"],"aux_hidden_state_layer_ids":[76,80,84,88,92],"block_size":7,"confidence_head_with_markov":true,"draft_vocab_size":163840,"enable_confidence_head":true,"full_attention_causal":true,"markov_head_type":"vanilla","markov_rank":512,"mask_token_id":163839,"sample_from_anchor":true,"sliding_window_non_causal":false,"speculators_model_type":"dspark","target_hidden_size":null,"tie_word_embeddings":false,"transformer_layer_config":{"attention_bias":false,"head_dim":64,"hidden_act":"silu","hidden_size":7168,"intermediate_size":14336,"layer_types":["sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention"],"num_attention_heads":96,"num_hidden_layers":5,"num_key_value_heads":16,"rms_norm_eps":1e-05,"rope_parameters":{"rope_theta":10000.0,"rope_type":"default"},"sliding_window":2048,"tie_word_embeddings":false,"use_sliding_window":true,"vocab_size":163840}}"#;

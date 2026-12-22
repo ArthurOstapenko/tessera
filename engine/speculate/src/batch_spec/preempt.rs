@@ -192,7 +192,10 @@ impl BatchCore<'_> {
         let copied_vote = self.target.sync_min(usize::from(copied.is_ok()));
         if !copied_vote.as_ref().is_ok_and(|&v| v > 0) {
             self.restore_kept(grow_snapshot, target_snapshot);
-            return Err(copied_vote.err().or_else(|| copied.err()).unwrap_or(Error::RowPlace));
+            return Err(copied_vote
+                .err()
+                .or_else(|| copied.err())
+                .unwrap_or(Error::RowPlace));
         }
         let loaded = self.target.load_kv_pages(&pages, tokens, vram, hit);
         let vote = loaded.as_ref().map_or(0, |n| n + 1);
@@ -580,7 +583,10 @@ impl BatchMtp<'_> {
         let copy_vote = self.core.target.sync_min(usize::from(copy_res.is_ok()));
         if !copy_vote.as_ref().is_ok_and(|&v| v > 0) {
             self.restore_snapshot(snapshot);
-            return Err(copy_vote.err().or(copy_res.err()).unwrap_or(Error::RowPlace));
+            return Err(copy_vote
+                .err()
+                .or(copy_res.err())
+                .unwrap_or(Error::RowPlace));
         }
         let load_res: Result<usize, Error> = (|| {
             let t_loaded = self

@@ -476,9 +476,7 @@ impl TieredStore {
                 let hits = self.seen.get(k).copied().unwrap_or(1);
                 accepts(keep, hits, self.system_after)
             });
-            if all_ok
-                && let Backend::Remote { store, cache: None } = &mut self.tiers[0].backend
-            {
+            if all_ok && let Backend::Remote { store, cache: None } = &mut self.tiers[0].backend {
                 let _ = store.save_many(keys, src, stride)?;
                 return Ok(());
             }

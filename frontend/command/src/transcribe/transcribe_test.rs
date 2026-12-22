@@ -86,7 +86,12 @@ fn parses_and_runs() {
     let surf = &crate::surface::json()["commands"]["task"]["commands"]["transcribe"];
     let flags = surf["flags"].as_array().unwrap();
     let has = |k, v| flags.iter().any(|f| f["flag"] == k && f["takes"] == v);
-    assert!(surf["words"] == true && has("--no-diarize", false) && has("--jsonl", false) && has("--manifest", true));
+    assert!(
+        surf["words"] == true
+            && has("--no-diarize", false)
+            && has("--jsonl", false)
+            && has("--manifest", true)
+    );
     assert!(format_clock(-1.0) == "00:00.00" && format_clock(59.996) == "01:00.00");
     let pid = std::process::id();
     let tmp = tessera_frontend_settings::read().temp.unwrap();

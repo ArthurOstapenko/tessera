@@ -255,7 +255,14 @@ fn norm_scatter_body(k: &KvNormScatter) -> tessera_codegen::ir::Body {
         raw.params.retain(|p| {
             !matches!(
                 p.name(),
-                "q_in" | "v_in" | "q_w" | "k_out" | "k_out_b" | "q_out" | "q_heads" | "q_stride"
+                "q_in"
+                    | "v_in"
+                    | "q_w"
+                    | "k_out"
+                    | "k_out_b"
+                    | "q_out"
+                    | "q_heads"
+                    | "q_stride"
                     | "q_scale"
             )
         });

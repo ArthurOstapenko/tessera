@@ -74,7 +74,10 @@ fn capture_oom_retries() {
     assert_eq!((ctx.counts().3, ctx.counts().4), (2, 2));
     runner.replan(&scratch_plan(&[65_536, 65_536])).unwrap();
     let (f0, mut next) = (ctx.counts().1, make_plan(vec![256, 512], vec![]));
-    (next.kept, next.kept_info) = (vec![(0, Slot::floats(1, 128))], vec![kept_info(1, 16, 128, 0)]);
+    (next.kept, next.kept_info) = (
+        vec![(0, Slot::floats(1, 128))],
+        vec![kept_info(1, 16, 128, 0)],
+    );
     ctx.state().fail_alloc = true;
     assert!(runner.replan(&next).is_ok() && ctx.counts().1 >= f0 + 2);
 }
@@ -537,7 +540,10 @@ fn rank_io_kv_pause() {
     fail.lock().unwrap().push_back(true);
     assert!(rank.upload_weight(0, w, &raw).is_err());
     fail.lock().unwrap().push_back(true);
-    assert!(rank.upload_held_weight(0, None, w, w.bytes(), &raw).is_err());
+    assert!(
+        rank.upload_held_weight(0, None, w, w.bytes(), &raw)
+            .is_err()
+    );
     assert_eq!(
         (rank.held().weights_loaded(), rank.held().stage_delta(&grow)),
         before

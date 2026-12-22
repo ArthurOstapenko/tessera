@@ -91,10 +91,12 @@ impl Held {
                 all[s * len * row_bytes..][..from.len()].copy_from_slice(from);
             }
         }
-        let ok = slots.len() == positions.len()
-            && slots.len().checked_mul(row_bytes) == Some(new.len());
+        let ok =
+            slots.len() == positions.len() && slots.len().checked_mul(row_bytes) == Some(new.len());
         if !ok {
-            return Err(Error::Mismatch("append row data does not match its indices".into()));
+            return Err(Error::Mismatch(
+                "append row data does not match its indices".into(),
+            ));
         }
         for (r, (&s, &p)) in slots.iter().zip(&positions).enumerate() {
             if s >= seqs || p >= len {
@@ -346,13 +348,21 @@ fn share<'w>(
                 }
                 _ => Cow::Borrowed(w),
             };
-            let (f, n) = part(&Parts::even(tp as usize), axis, groups, cur.shape[axis as usize], tp_rank)?;
+            let (f, n) = part(
+                &Parts::even(tp as usize),
+                axis,
+                groups,
+                cur.shape[axis as usize],
+                tp_rank,
+            )?;
             Ok(Cow::Owned(slice(&cur, axis as usize, f, n)))
         }
         Placement::GroupEp { tp, kind } => {
             let (f, n) = match kind {
                 EpPart::Split => crate::balance::group_outer(parts, w.shape[0], tp, r)?,
-                EpPart::Overlap { extra } => crate::balance::group_overlap(parts, w.shape[0], tp, extra, r)?,
+                EpPart::Overlap { extra } => {
+                    crate::balance::group_overlap(parts, w.shape[0], tp, extra, r)?
+                }
                 _ => return Ok(Cow::Borrowed(w)),
             };
             Ok(Cow::Owned(slice(w, 0, f, n)))
@@ -497,13 +507,7 @@ fn run_on(
     }
     let needed = reachable(g, e.outputs.iter().map(|o| o.node));
     // The kept rows reach the furthest position this launch writes.
-    for n in g
-        .nodes
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| needed[*i])
-        .map(|(_, n)| n)
-    {
+    for (n, _) in g.nodes.iter().zip(&needed).filter(|(_, k)| **k) {
         if let Op::Append(i) = n.op
             && let Op::Input { port, .. } = g.node(n.args[2]).op
         {
@@ -842,13 +846,7 @@ fn picked(g: &Graph, needed: &[bool], outputs: impl Iterator<Item = NodeId>) -> 
     for o in outputs {
         picked[o.0 as usize] = false;
     }
-    for n in g
-        .nodes
-        .iter()
-        .zip(needed)
-        .filter(|(_, k)| **k)
-        .map(|(n, _)| n)
-    {
+    for (n, _) in g.nodes.iter().zip(needed).filter(|(_, k)| **k) {
         for (at, a) in n.args.iter().enumerate() {
             if !(matches!(n.op, Op::Matmul) && at == 1) {
                 picked[a.0 as usize] = false;

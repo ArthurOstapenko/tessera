@@ -28,7 +28,10 @@ fn buckets_round_up() {
 }
 
 fn sharded_branch(seg: tessera_graph::PathSeg) -> tessera_graph::Graph {
-    use tessera_graph::{Act, DType, Dim, DimName, Entry, EntryKind, Graph, Node, NodeId, Numerics, Op, Output, Parts, PathSeg, Port, Role, Row, Stage, TensorType, Weight};
+    use tessera_graph::{
+        Act, DType, Dim, DimName, Entry, EntryKind, Graph, Node, NodeId, Numerics, Op, Output,
+        Parts, PathSeg, Port, Role, Row, Stage, TensorType, Weight,
+    };
     use tessera_graph_passes::{MoeShard, shard_with};
     let act = TensorType::new([DimName::Rows, DimName::Hidden], DType::F32);
     let wt = TensorType::new([DimName::Hidden, DimName::Hidden], DType::F32);

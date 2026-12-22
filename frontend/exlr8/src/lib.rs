@@ -1,6 +1,23 @@
 //! exlr8 v2 to v4 releases: trellis, block and fp8 matrices.
 
-tessera_automod::dir!("src", private, skip = ["testing"]);
+mod experts;
+#[cfg(test)]
+mod experts_test;
+mod format;
+#[cfg(test)]
+mod gemma4_test;
+mod overlay;
+#[cfg(test)]
+mod overlay_test;
+mod pack;
+#[cfg(test)]
+mod pack_test;
+mod release;
+#[cfg(test)]
+mod release_test;
+mod shard;
+#[cfg(test)]
+mod shard_test;
 #[cfg(test)]
 mod testing;
 

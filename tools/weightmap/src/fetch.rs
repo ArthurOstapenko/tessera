@@ -80,9 +80,8 @@ fn header(url: &str) -> Result<Got, String> {
         let rest = get(url, Some((have, need - 1)))?;
         got.bytes.extend(rest.bytes);
     }
-    got.bytes.truncate(
-        usize::try_from(need).map_err(|_| "header too large for this platform")?,
-    );
+    got.bytes
+        .truncate(usize::try_from(need).map_err(|_| "header too large for this platform")?);
     if got.bytes.len() as u64 != need {
         return Err("short header".into());
     }

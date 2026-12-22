@@ -3,12 +3,12 @@
 use super::coalesce::{canon_ids, checked_max_dim};
 use super::summed_k::{Tx, misfit_touched, refresh_regions, retype_tx};
 use super::{
-    Fit, Shares, down_matmul, insert, misfit, open, returns, retype,
-    shard_gathered_scales, whole_weight,
+    Fit, Shares, down_matmul, insert, misfit, open, returns, retype, shard_gathered_scales,
+    whole_weight,
 };
 use tessera_graph::{
-    DimExpr, Graph, Node, NodeId, Numerics, Op, Parts, Placement, Row, Select, Stage,
-    TensorType, TypeError, poly, same,
+    DimExpr, Graph, Node, NodeId, Numerics, Op, Parts, Placement, Row, Select, Stage, TensorType,
+    TypeError, poly, same,
 };
 
 fn gcd(mut a: usize, mut b: usize) -> usize {

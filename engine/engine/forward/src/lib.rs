@@ -1,24 +1,37 @@
 //! Multi-slot runner for step graphs with kept state.
 
+mod bounded_bias;
 pub mod bounded_compact;
-tessera_automod::dir!(
-    "src",
-    private,
-    skip = [
-        "bounded_compact",
-        "bounded_kv",
-        "owned",
-        "probe",
-        "recipe",
-        "retune",
-        "variants"
-    ]
-);
+#[cfg(test)]
+mod bounded_compact_test;
+mod bounded_io;
+#[cfg(test)]
+mod bounded_io_test;
 pub mod bounded_kv;
+#[cfg(test)]
+mod bounded_kv_test;
+mod bounded_pool;
+mod bounded_rope;
+mod live;
+mod lower;
+#[cfg(test)]
+mod lower_test;
+mod model;
+mod offload;
+#[cfg(test)]
+mod offload_test;
 pub mod owned;
 pub mod probe;
 pub mod recipe;
+#[cfg(test)]
+mod recipe_test;
 pub mod retune;
+mod scorer;
+#[cfg(test)]
+mod scorer_test;
+mod split;
+#[cfg(test)]
+mod step_graph_test;
 pub mod variants;
 
 pub use bounded_bias::BiasUpload;

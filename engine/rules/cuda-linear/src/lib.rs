@@ -1,7 +1,15 @@
 //! CUDA MXFP8 and linear lowering rules.
 
-tessera_automod::dir!("src", private, skip = ["mxfp8_prefill"]);
+mod bf16_n256;
+#[cfg(test)]
+mod bounds_test;
+mod gemv_mxfp8;
+mod mxfp8_decode;
+mod mxfp8_k32;
+mod mxfp8_narrow;
 pub mod mxfp8_prefill;
+mod mxint8_soa;
+mod nvfp4;
 
 pub use gemv_mxfp8::match_clamped_relu2;
 pub(crate) use tessera_device::{

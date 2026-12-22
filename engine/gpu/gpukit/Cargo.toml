@@ -15,7 +15,6 @@ rocm = ["tessera-dl/rocm", "tessera-engine-settings/rocm"]
 intel = []
 
 [dependencies]
-tessera-automod = { workspace = true }
 thiserror = "2"
 tessera-dl = { workspace = true }
 tessera-engine-settings = { workspace = true }

@@ -173,7 +173,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let wide = site.m > 16
-        || (site.m >= tune.wide_min_rows() && site.n.div_ceil(TILE_COLS_64) >= tune.wide_min_ctas());
+        || (site.m >= tune.wide_min_rows()
+            && site.n.div_ceil(TILE_COLS_64) >= tune.wide_min_ctas());
     let tile_cols = if wide { TILE_COLS_64 } else { TILE_COLS_16 };
     let m_tiles = if site.m <= 16 {
         1

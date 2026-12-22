@@ -730,7 +730,11 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     };
     let batch = rows.clamp(1, tune.score_batch(|| auto_batch));
     let mx8 = cand_mx8 && (cfg.has_cand || batch >= 2);
-    let radix11 = if batch >= 2 || stream_cols > 0 { radix11_raw } else { 0 };
+    let radix11 = if batch >= 2 || stream_cols > 0 {
+        radix11_raw
+    } else {
+        0
+    };
     let score_y = score_grid_y(batch, mx8);
     let nvf4 = mx8 && !cfg.has_cand && inp.ih == 32 && inp.k_fmt == 4 && tune.mx8() == 2;
     let target_ctas: usize = if nvf4 {

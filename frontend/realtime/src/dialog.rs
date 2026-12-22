@@ -631,7 +631,10 @@ impl Worker {
         let Some(p) = &plan.parser else {
             return Ok(Vec::new());
         };
-        let starts = (p.starts_thinking(&plan.prompt), p.starts_content(&plan.prompt));
+        let starts = (
+            p.starts_thinking(&plan.prompt),
+            p.starts_content(&plan.prompt),
+        );
         let mut calls = p.parse_in(raw, true, starts.0, starts.1, true).tool_calls;
         for (index, call) in calls.iter_mut().enumerate() {
             let name = &call.function.name;
@@ -680,7 +683,11 @@ impl Worker {
         let tools = given.is_none() && !self.tools.is_empty();
         let mut calls = Vec::new();
         let mut stream = plan.parser.as_ref().map(|p| {
-            p.stream_with(tools, plan.params.starts_thinking, plan.params.starts_content)
+            p.stream_with(
+                tools,
+                plan.params.starts_thinking,
+                plan.params.starts_content,
+            )
         });
         let serial = self.serial;
         let running = Arc::new(AtomicBool::new(true));

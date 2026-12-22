@@ -50,4 +50,10 @@ pub(crate) fn resolve_cache(tree: &Tree, id: T) -> Option<KeptCache> {
     })
 }
 
-tessera_automod::dir!("src", private);
+mod attend;
+mod engram;
+mod index;
+mod pool;
+mod rope_tail;
+mod route;
+mod stacked_mx8;

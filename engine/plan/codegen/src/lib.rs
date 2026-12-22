@@ -1,15 +1,32 @@
 //! Kernel text for every dialect, with its cost counted.
 
-tessera_automod::dir!(
-    "src",
-    skip = ["count", "dialect", "intrinsic", "kept", "print", "tile"]
-);
+pub mod block;
+#[cfg(test)]
+mod block_test;
 mod count;
 mod dialect;
+pub mod fitq;
+pub mod form;
+pub mod guards;
+#[cfg(test)]
+mod guards_test;
+pub mod inline;
 mod intrinsic;
+#[cfg(test)]
+mod intrinsic_test;
+pub mod ir;
+#[cfg(test)]
+mod ir_test;
 pub mod kept;
+pub mod numerics;
+#[cfg(test)]
+mod numerics_test;
+pub mod prelude;
 mod print;
+pub mod stage;
 mod tile;
+pub mod trellis;
+pub mod wgsl;
 
 pub use dialect::{Dialect, hash};
 pub use form::Load;

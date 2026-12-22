@@ -813,17 +813,26 @@ fn diff_configs(configs: &[RankConfig]) -> Result<(), String> {
     let rows = [
         (
             "slots",
-            configs.iter().map(|c| c.slots.to_string()).collect::<Vec<_>>(),
+            configs
+                .iter()
+                .map(|c| c.slots.to_string())
+                .collect::<Vec<_>>(),
         ),
         (
             "max_model_len",
-            configs.iter().map(|c| c.max_model_len.to_string()).collect(),
+            configs
+                .iter()
+                .map(|c| c.max_model_len.to_string())
+                .collect(),
         ),
         (
             "kv_cache_tokens",
             configs
                 .iter()
-                .map(|c| c.kv_cache_tokens.map_or_else(|| "auto".into(), |n| n.to_string()))
+                .map(|c| {
+                    c.kv_cache_tokens
+                        .map_or_else(|| "auto".into(), |n| n.to_string())
+                })
                 .collect(),
         ),
         (

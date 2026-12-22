@@ -29,9 +29,7 @@ pub(crate) const README: &str = "README.md";
 
 fn reject_destination_symlink(path: &Path) -> Result<()> {
     if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(
-            format!("refusing to write through symlink {}", path.display()).into(),
-        );
+        return Err(format!("refusing to write through symlink {}", path.display()).into());
     }
     Ok(())
 }

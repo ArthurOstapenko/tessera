@@ -314,7 +314,13 @@ fn kar_mix_launches(
     } else {
         step.read(2)
     };
-    let mut args = vec![step.read(0), step.read(1), step.read(2), step.read(3), onorm];
+    let mut args = vec![
+        step.read(0),
+        step.read(1),
+        step.read(2),
+        step.read(3),
+        onorm,
+    ];
     if splits.is_some() {
         args.push(step.read(if has_onorm { 5 } else { 4 }));
     }
@@ -933,7 +939,12 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
     let out_len = site.outer.most() * site.width;
     let mut drafts = Vec::new();
     let last_read = if let Some(ref g) = site.gathered {
-        let gr = GatherRows { len: g.len, start: g.start, wire: g.wire, bf16: g.bf16 };
+        let gr = GatherRows {
+            len: g.len,
+            start: g.start,
+            wire: g.wire,
+            bf16: g.bf16,
+        };
         let mut d0 = Draft::new(gr, [Read::Node(g.inner_last)], g.len);
         d0.writes = Some(g.last_gr);
         drafts.push(d0);
@@ -952,26 +963,47 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
     {
         let part_len = site.outer.most() * split.splits * SPLIT_PART_STRIDE;
         let score = KimiAttnResSplitScore {
-            outer: site.outer, prev: site.prev, width: site.width,
-            flags: site.flags, tune, v8: v8_cfg, split,
+            outer: site.outer,
+            prev: site.prev,
+            width: site.width,
+            flags: site.flags,
+            tune,
+            v8: v8_cfg,
+            split,
         };
         let finish = KimiAttnResSplitFinish {
-            outer: site.outer, prev: site.prev, width: site.width,
-            splits: split.splits, res_eps: site.res_eps, out_eps: site.out_eps,
-            flags: site.flags, tune, v8: v8_cfg,
+            outer: site.outer,
+            prev: site.prev,
+            width: site.width,
+            splits: split.splits,
+            res_eps: site.res_eps,
+            out_eps: site.out_eps,
+            flags: site.flags,
+            tune,
+            v8: v8_cfg,
         };
         let score_idx = drafts.len();
         drafts.push(Draft::new(score, reads.clone(), part_len));
-        if let Some(on) = site.out_norm { reads.push(Read::Node(on)); }
+        if let Some(on) = site.out_norm {
+            reads.push(Read::Node(on));
+        }
         reads.push(Read::Draft(score_idx));
         drafts.push(Draft::new(finish, reads, out_len));
         return Some(Ok(drafts));
     }
     let kernel = KimiAttnRes {
-        outer: site.outer, prev: site.prev, width: site.width,
-        res_eps: site.res_eps, out_eps: site.out_eps, flags: site.flags, tune, v8,
+        outer: site.outer,
+        prev: site.prev,
+        width: site.width,
+        res_eps: site.res_eps,
+        out_eps: site.out_eps,
+        flags: site.flags,
+        tune,
+        v8,
     };
-    if let Some(on) = site.out_norm { reads.push(Read::Node(on)); }
+    if let Some(on) = site.out_norm {
+        reads.push(Read::Node(on));
+    }
     drafts.push(Draft::new(kernel, reads, out_len));
     Some(Ok(drafts))
 }

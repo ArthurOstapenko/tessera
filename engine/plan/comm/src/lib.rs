@@ -1,8 +1,36 @@
 //! Moves bytes between ranks over handles the front end opened.
 
-tessera_automod::dir!("src", private, skip = ["socket_link"]);
+mod arx;
+#[cfg(test)]
+mod arx_test;
+#[cfg(test)]
+mod comm_test;
+mod control;
+mod fabric;
+#[cfg(test)]
+mod fabric_test;
+mod ibv;
+#[cfg(test)]
+mod ibv_test;
+mod link;
+mod memory;
+mod pace;
+#[cfg(test)]
+mod pace_test;
+mod pin;
+mod pin_cpu;
+#[cfg(test)]
+mod pin_cpu_test;
+mod shared;
+#[cfg(test)]
+mod shared_test;
+mod shm;
 #[cfg(test)]
 mod socket_link;
+mod sockets;
+mod verbs;
+mod verbs_lane;
+mod verbs_link;
 
 pub use arx::{ArxLink, ArxMem, single_lane_for};
 pub use control::{CONTROL_CAPACITY, CONTROL_MAX_INLINE, ControlTransport};

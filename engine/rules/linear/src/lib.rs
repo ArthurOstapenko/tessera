@@ -1,6 +1,18 @@
 //! Generated matmul kernels, registered as lowering rules.
 
-tessera_automod::dir!("src", private);
+mod balance;
+mod dwconv;
+mod group;
+mod lanes;
+mod picked;
+mod product;
+#[cfg(test)]
+mod product_test;
+mod site;
+mod stacked;
+mod thin;
+mod tiled;
+mod turned;
 
 pub use balance::split_row_extents;
 pub use dwconv::{DwSpec, dwconv_spec, find_dwconv};

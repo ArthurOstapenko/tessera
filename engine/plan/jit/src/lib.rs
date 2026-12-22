@@ -1,7 +1,22 @@
 //! Kernel bodies compiled for the host at plan time.
 
-tessera_automod::dir!("src", private, skip = ["batch"]);
+mod attend;
 pub mod batch;
+mod conv;
+mod elemwise;
+mod expr;
+mod gated_act;
+#[cfg(test)]
+mod lib_test;
+mod lower;
+mod norm_rope;
+mod runtime;
+#[cfg(test)]
+mod runtime_test;
+mod scalar;
+#[cfg(test)]
+mod scalar_test;
+mod trellis_a8;
 
 use cranelift_codegen::ir::{AbiParam, Signature, Type, types};
 use cranelift_codegen::settings::{self, Configurable};

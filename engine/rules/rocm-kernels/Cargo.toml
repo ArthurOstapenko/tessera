@@ -7,7 +7,6 @@ publish.workspace = true
 description = "ROCm kernel files and their lowering rules"
 
 [dependencies]
-tessera-automod = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-kernels = { workspace = true }

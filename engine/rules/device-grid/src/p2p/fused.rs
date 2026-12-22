@@ -24,7 +24,12 @@ pub(crate) fn source() -> String {
 }
 
 /// Prepends compile-time defines for P2P kernels.
-pub(crate) fn format_source(threads: u32, min_blocks: Option<usize>, wire_fp4: u8, flat: &str) -> String {
+pub(crate) fn format_source(
+    threads: u32,
+    min_blocks: Option<usize>,
+    wire_fp4: u8,
+    flat: &str,
+) -> String {
     let mut out = format!("#define P2P_THREADS {threads}\n");
     if let Some(mb) = min_blocks {
         out.push_str(&format!("#define P2P_MIN_BLOCKS {mb}\n"));
@@ -82,7 +87,8 @@ pub(crate) fn launch_gather<D>(
     bf16: bool,
 ) -> Result<(), Error>
 where
-    D: Device + Launch<Kernel = <D as Device>::Kernel>, {
+    D: Device + Launch<Kernel = <D as Device>::Kernel>,
+{
     let (part, total, rows, my_off) = shape;
     let part_bytes = wire_bytes(part as usize, wire);
     let total_bytes = wire_bytes(total as usize, wire);
@@ -314,9 +320,7 @@ fn try_ce<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     run: impl FnOnce(&tessera_p2p_ce::P2pCe<D>, &D, u64, u64) -> Result<bool, Error>,
 ) -> Result<bool, Error> {
     let hit = match (&p2p.p2p_ce, p2p.schedule) {
-        (Some(ce), Schedule::Auto) => {
-            run(ce, &p2p.ctx, p2p.fault.device_ptr(), p2p.timeout_ticks)?
-        }
+        (Some(ce), Schedule::Auto) => run(ce, &p2p.ctx, p2p.fault.device_ptr(), p2p.timeout_ticks)?,
         _ => false,
     };
     p2p.ce_dirty |= hit;
@@ -358,7 +362,11 @@ pub(crate) fn ce_gr<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     wire: DType,
     bf16: bool,
 ) -> Result<bool, Error> {
-    let s = (start as usize, part as usize, part as usize * p2p.ranks as usize);
+    let s = (
+        start as usize,
+        part as usize,
+        part as usize * p2p.ranks as usize,
+    );
     Ok(limit == part
         && try_ce(p2p, |ce, c, f, t| {
             ce.try_gather_rows(c, from, to, s, wire, bf16, f, t)

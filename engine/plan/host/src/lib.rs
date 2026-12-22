@@ -1,16 +1,30 @@
 //! Runs kernel bodies on the host, each group in lockstep.
 
-tessera_automod::dir!(
-    "src",
-    skip = [
-        "neon",
-        "norm_rope_neon",
-        "norm_rope_x86",
-        "simd",
-        "trellis_neon",
-        "trellis_x86"
-    ]
-);
+pub mod attend;
+pub mod attend_tiled;
+#[cfg(test)]
+mod attend_tiled_test;
+pub mod conv;
+pub mod elemwise;
+#[cfg(test)]
+mod elemwise_test;
+pub mod exec;
+#[cfg(test)]
+mod exec_test;
+pub mod gated_act;
+#[cfg(test)]
+mod gated_act_test;
+pub mod hadamard;
+pub mod lockstep;
+#[cfg(test)]
+mod lockstep_test;
+pub mod norm_rope;
+#[cfg(test)]
+mod norm_rope_test;
+pub mod ops;
+#[cfg(test)]
+mod simd_test;
+pub mod trellis_a8;
 mod intrinsic {
     include!("../../codegen/src/intrinsic.rs");
 }

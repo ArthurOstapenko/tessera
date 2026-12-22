@@ -206,7 +206,11 @@ impl PleConfig {
             .iter()
             .map(|t| {
                 let dim = t.row_dim.unwrap_or(self.row_dim);
-                let cap = t.cache_rows.unwrap_or(self.cache_rows).max(1).next_power_of_two();
+                let cap = t
+                    .cache_rows
+                    .unwrap_or(self.cache_rows)
+                    .max(1)
+                    .next_power_of_two();
                 table_cache_bytes(cap, t.format.cache_bytes(dim))
             })
             .fold(0u64, u64::saturating_add)

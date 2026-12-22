@@ -1,7 +1,30 @@
 //! Runs lowered plans on a live GPU.
 
-tessera_automod::dir!("src", private, skip = ["testing"]);
+mod device;
+mod frame;
+#[cfg(test)]
+mod graphs_test;
+mod kv;
+#[cfg(test)]
+mod kv_test;
+mod lanes;
+#[cfg(test)]
+mod lanes_test;
+mod mx4_kn;
+mod paged;
+#[cfg(test)]
+mod paged_test;
+mod rank;
+#[cfg(test)]
+mod router_lane_test;
+#[cfg(test)]
+mod runtime_test;
+mod tap_stage;
+#[cfg(test)]
+mod tap_stage_test;
 pub mod testing;
+#[cfg(test)]
+mod tiny_test;
 
 pub(crate) type Grid<'a> = Option<&'a mut (dyn tessera_run::Sum + 'static)>;
 pub(crate) fn pause_grid(sum: &mut Grid<'_>) -> Result<(), tessera_run::Error> {

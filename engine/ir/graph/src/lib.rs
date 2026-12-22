@@ -1,9 +1,34 @@
 //! The model graph: typed nodes, symbolic shapes, a JSON form.
 
-tessera_automod::dir!("src", private, skip = ["stages", "testing"]);
+mod chain;
+mod dims;
+#[cfg(test)]
+mod dims_test;
+mod infer;
+mod json;
+#[cfg(test)]
+mod json_test;
+mod node;
+mod numerics;
+mod ops;
+mod parts;
+mod regions;
+#[cfg(test)]
+mod regions_test;
+#[cfg(test)]
+mod rules_test;
+mod scalar;
+#[cfg(test)]
+mod scalar_test;
+mod select;
 mod stages;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+mod trim;
+mod types;
+mod verify;
+#[cfg(test)]
+mod verify_test;
 
 pub use chain::layers;
 pub use dims::{Dim, DimExpr, DimName, Shape, Size, same_text};

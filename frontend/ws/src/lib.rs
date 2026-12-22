@@ -1,6 +1,14 @@
 //! Sans-I/O RFC 6455 WebSocket framing, handshake, and TCP transport.
 
-tessera_automod::dir!("src", private);
+mod client;
+mod handshake;
+mod header;
+mod mask;
+mod ringbuf;
+mod socket;
+mod utf8;
+#[cfg(test)]
+mod ws_test;
 
 pub use client::connect;
 pub use handshake::accept;

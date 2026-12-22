@@ -88,7 +88,8 @@ impl<'a> Round<'a, DFlash<'a>> {
             }
         }
         let need_host = !all_dev && !job.use_pending;
-        let host = BatchSkip::host_taps(need_host, raw_taps, cached_host, self.core.target.runner())?;
+        let host =
+            BatchSkip::host_taps(need_host, raw_taps, cached_host, self.core.target.runner())?;
         let mut taps = DFlashTaps {
             host,
             active: &mut self.active,

@@ -503,7 +503,10 @@ fn ask_renews_lease() {
                 json!({"state": st, "revision": "main", "bytes_done": waits, "bytes_total": 4})
             }
             .to_string();
-            let reply = format!("HTTP/1.1 200 X\r\nContent-Length: {}\r\n\r\n{out}", out.len());
+            let reply = format!(
+                "HTTP/1.1 200 X\r\nContent-Length: {}\r\n\r\n{out}",
+                out.len()
+            );
             s.write_all(reply.as_bytes()).unwrap();
         }
     });

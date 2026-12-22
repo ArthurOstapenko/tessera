@@ -7,7 +7,6 @@ publish.workspace = true
 description = "Portable view, gather, cast, mask and Hadamard rules"
 
 [dependencies]
-tessera-automod = { workspace = true }
 tessera-codegen = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }

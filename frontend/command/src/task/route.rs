@@ -237,11 +237,7 @@ pub(crate) fn tasks_payload(
     let mut families = Vec::new();
     for (id, title) in known {
         if catalog.iter().all(|r| r.name != *id) {
-            let aliases: Vec<&str> = title
-                .as_deref()
-                .into_iter()
-                .filter(|t| *t != id)
-                .collect();
+            let aliases: Vec<&str> = title.as_deref().into_iter().filter(|t| *t != id).collect();
             families.push(json!({ "family": id, "aliases": aliases }));
         }
     }

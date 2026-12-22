@@ -321,12 +321,7 @@ fn trellis_site(tree: &Tree, at: T, max_rows: usize) -> Option<(Dense, [T; 2], T
     Some((d, turn, mat))
 }
 
-fn pick_min_blocks(
-    tree: &Tree,
-    target: Target<'_>,
-    tune: MultiTune<'_>,
-    k2: u32,
-) -> Option<u32> {
+fn pick_min_blocks(tree: &Tree, target: Target<'_>, tune: MultiTune<'_>, k2: u32) -> Option<u32> {
     let mb = tune.min_blocks().map(|v| v as u32);
     if k2 > 8
         && tree

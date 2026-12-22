@@ -255,7 +255,9 @@ impl Transcribe {
             items.push(StatItem::new("Duration", format_duration(dur)));
         }
         if !self.speakers.is_empty() {
-            items.push(StatItem::new("Speakers", self.speakers.len().to_string()).tone(Tone::Accent));
+            items.push(
+                StatItem::new("Speakers", self.speakers.len().to_string()).tone(Tone::Accent),
+            );
         }
         if self.has_table() {
             items.push(StatItem::new("Segments", self.rows.len().to_string()));
@@ -346,7 +348,10 @@ impl Transcribe {
 
     fn footer_view<M>(&self) -> Option<ui::Kv<M>> {
         let path = self.saved.as_ref()?;
-        let mut kv = ui::kv().item("Saved", ui::span(path.display().to_string()).style(Token::Path));
+        let mut kv = ui::kv().item(
+            "Saved",
+            ui::span(path.display().to_string()).style(Token::Path),
+        );
         if self.format != "text" {
             kv = kv.item("Format", ui::span(self.format.clone()).style(Token::Mono));
         }

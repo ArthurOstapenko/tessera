@@ -13,11 +13,7 @@ super::serve_entry!("embed" {
 });
 
 /// Merges CLI token and row bounds onto `base`.
-pub(crate) fn embed_shape(
-    base: Shape,
-    max_len: Option<usize>,
-    max_rows: Option<usize>,
-) -> Shape {
+pub(crate) fn embed_shape(base: Shape, max_len: Option<usize>, max_rows: Option<usize>) -> Shape {
     let max_tokens = match (max_len, max_rows) {
         (Some(len), _) => len,
         (None, Some(rows)) => base.max_tokens.min(rows),
@@ -47,13 +43,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         config.set_embed_shape(embed_shape(base, max_len, o.max_batch_rows));
     }
     let lower = super::forward_lower(load);
-    let e = Threaded::open_lower(
-        o.model.clone(),
-        settings,
-        config,
-        lower,
-        o.progress.clone(),
-    );
+    let e = Threaded::open_lower(o.model.clone(), settings, config, lower, o.progress.clone());
     let e = Arc::new(e.map_err(|e| e.to_string())?);
     load.fill(e.clone(), |m| {
         if let Some(info) = e.info()

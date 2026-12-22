@@ -1,7 +1,20 @@
 //! CUDA and ROCm trellis matmul rules. Linking registers them.
 
-tessera_automod::dir!("src", private, skip = ["moe"]);
+mod chain;
+#[cfg(test)]
+mod knobs_test;
+mod mma;
 pub(crate) mod moe;
+mod moe_split;
+#[cfg(test)]
+mod moe_split_test;
+mod prep_fuse;
+#[cfg(test)]
+mod prep_fuse_test;
+mod reduce;
+mod rocm_mma;
+mod trellis_geglu;
+mod tune;
 
 use tune::PreSkTune;
 

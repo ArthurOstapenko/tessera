@@ -2,8 +2,13 @@
 
 pub(crate) use tessera_lower::plan_target;
 
-tessera_automod::dir!("src", private, skip = ["picked_group"]);
+#[cfg(test)]
+mod bounds_test;
 pub mod picked_group;
+mod picked_mx4;
+mod picked_mxfp4;
+mod relu2;
+mod trellis_relu2;
 
 /// Included text of the shared ReLU^2 helpers.
 pub const RELU2_COMMON: (&str, &str) = ("relu2/common.cuh", include_str!("relu2/common.cuh"));

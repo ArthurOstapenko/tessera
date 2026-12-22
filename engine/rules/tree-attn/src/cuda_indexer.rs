@@ -1,11 +1,11 @@
 //! CUDA fused tree-masked DSA Lightning Indexer and standalone tree-causal mask.
 
 use crate::common::{LOCAL, form_bf16, io_match, kept_stride, page_shift};
-use tessera_lower::sites::TiledIndexer;
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{DType, Order, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
+use tessera_lower::sites::TiledIndexer;
 use tessera_lower::{
     Arg, ByBackend, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree,
     sites,

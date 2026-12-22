@@ -1,13 +1,20 @@
 //! Times kernels on this machine and stores what they cost.
 
-tessera_automod::dir!(
-    "src",
-    skip = ["grid", "routing", "watch_args", "watch_report"]
-);
+pub mod bench;
+#[cfg(test)]
+mod calibrate_test;
 mod grid;
+pub mod guided;
+pub mod kernels;
+pub mod plans;
+pub mod probe;
 mod routing;
+pub mod sweep;
+pub mod watch;
 mod watch_args;
 mod watch_report;
+#[cfg(test)]
+mod watch_test;
 
 // Linking the crates registers their rules.
 use tessera_rules as _;

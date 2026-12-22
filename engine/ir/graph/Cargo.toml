@@ -11,7 +11,6 @@ description = "The model graph: typed nodes, symbolic shapes, a JSON form"
 testing = []
 
 [dependencies]
-tessera-automod = { workspace = true }
 thiserror = "2"
 derive_more = { version = "2.1", features = ["from"] }
 serde = { version = "1", features = ["derive"] }

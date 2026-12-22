@@ -1,6 +1,13 @@
 //! Portable view and element rules. Linking this crate registers them.
 
-tessera_automod::dir!("src", private);
+mod allow;
+mod cast;
+mod causal;
+mod gather;
+mod hadamard;
+mod mask;
+mod take;
+mod view;
 
 pub use hadamard::{BLOCK, spin, spin_inline, spin_pair, spin_pair_inline};
 

@@ -75,7 +75,8 @@ fn dec_col_tile(mr: usize, w_q8: bool) -> usize {
 }
 
 fn up_mix_threads(k: &HcUpMix) -> usize {
-    if k.w_q8 && (k.rocm_r16 || dec_mr(k.rows, flag_bf16(k.flags, 0), true, k.rocm, false).is_some())
+    if k.w_q8
+        && (k.rocm_r16 || dec_mr(k.rows, flag_bf16(k.flags, 0), true, k.rocm, false).is_some())
     {
         ROCM_Q8_DEC_THREADS
     } else {

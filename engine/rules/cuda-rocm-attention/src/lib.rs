@@ -42,7 +42,11 @@ macro_rules! xy_entry {
 use tessera_device::Backend;
 use tessera_lower::{Lanes, Needs};
 
-tessera_automod::dir!("src", private);
+mod decode;
+mod listed;
+mod packed;
+mod qsa_dense;
+mod sunk;
 
 pub(crate) use decode::{RaggedMeta, decode_target, parse_ragged_with, sunk_args};
 pub use decode::{cuda_decode_source, rocm_decode_source};

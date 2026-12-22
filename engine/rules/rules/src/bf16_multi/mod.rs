@@ -471,7 +471,12 @@ fn multi_shape(k: &Bf16Multi) -> Shape {
 }
 
 fn valid_grid(k: &Bf16Multi) -> bool {
-    let Shape::Grid { across: a, down: d, threads: t } = multi_shape(k) else {
+    let Shape::Grid {
+        across: a,
+        down: d,
+        threads: t,
+    } = multi_shape(k)
+    else {
         return false;
     };
     a > 0
@@ -792,12 +797,7 @@ fn match_swiglu(tree: &Tree, at: T, rocm: bool) -> Option<Draft> {
         let Some(rows) = tree.elements(gx).checked_div(gk) else {
             continue;
         };
-        let smlp_ok = !x_bf16
-            && !y_bf16
-            && !g_bf16
-            && !s_bf16
-            && !u_bf16
-            && gk.is_multiple_of(32);
+        let smlp_ok = !x_bf16 && !y_bf16 && !g_bf16 && !s_bf16 && !u_bf16 && gk.is_multiple_of(32);
         let min_rows = if rocm || !smlp_ok { 1 } else { 2 };
         if gn != un
             || gk != uk
@@ -880,12 +880,16 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
         }
         None => return None,
     };
-    let total_n = group.iter().try_fold(0usize, |acc, s| acc.checked_add(s.n))?;
+    let total_n = group
+        .iter()
+        .try_fold(0usize, |acc, s| acc.checked_add(s.n))?;
     let (rows, k) = (group[0].rows, group[0].k);
     if total_n == 0
         || total_n > MAX_N
         || k > MAX_K
-        || group.iter().any(|s| s.n.checked_mul(k).and_then(|v| v.checked_mul(2)).is_none())
+        || group
+            .iter()
+            .any(|s| s.n.checked_mul(k).and_then(|v| v.checked_mul(2)).is_none())
     {
         return None;
     }

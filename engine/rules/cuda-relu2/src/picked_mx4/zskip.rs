@@ -115,7 +115,18 @@ fn zskip_launches(k: &Pmx4Zskip, step: &Step) -> Vec<Launch> {
             step.read(4),
             step.out(),
         ];
-        a.extend([k.n, k.k, k.top_k, k.count, k.last, k.ks, usize::from(k.g_bf16)].map(Arg::count));
+        a.extend(
+            [
+                k.n,
+                k.k,
+                k.top_k,
+                k.count,
+                k.last,
+                k.ks,
+                usize::from(k.g_bf16),
+            ]
+            .map(Arg::count),
+        );
         return vec![Launch {
             args: a,
             shape: Shape::grid((k.n.div_ceil(64), k.x_rows), 128),

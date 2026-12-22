@@ -1,7 +1,7 @@
 //! The Ergo residual gate, read from nodes.
 
-use tessera_graph::{Act, Stage};
 use crate::tree::{T, Term, Tree};
+use tessera_graph::{Act, Stage};
 
 fn unary(tree: &Tree, t: T, stage: Stage) -> Option<T> {
     let n = tree.node(t);

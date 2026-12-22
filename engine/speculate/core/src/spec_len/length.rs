@@ -476,7 +476,10 @@ impl StepTiming {
         }
         let us = (draft_ms * 1000.0).round();
         if (1.0..=MAX_PACKED_DRAFT_US as f64).contains(&us) {
-            return (VERIFY_TAG | DRAFT_TAG | ((us as u32) << 8) | rows as u32, verify_ms);
+            return (
+                VERIFY_TAG | DRAFT_TAG | ((us as u32) << 8) | rows as u32,
+                verify_ms,
+            );
         }
         (rows as u32, verify_ms + draft_ms)
     }
@@ -493,7 +496,9 @@ impl StepTiming {
 
     /// Returns `Some(rows)` when `tag` encodes a verify-only step.
     pub fn unpack_verify_only(tag: u32) -> Option<usize> {
-        let SplitTag::Verify(rows) = split_tag(tag) else { return None };
+        let SplitTag::Verify(rows) = split_tag(tag) else {
+            return None;
+        };
         Some(rows as usize)
     }
 

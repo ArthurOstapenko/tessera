@@ -33,7 +33,10 @@ fn fallback(ids: &[u32]) -> String {
         String::from_utf8(run.iter().map(|id| (id & 255) as u8).collect())
             .unwrap_or_else(|_| "\u{fffd}".repeat(run.len()))
     };
-    ids.split(|id| *id == 7).map(piece).collect::<Vec<_>>().join("ab")
+    ids.split(|id| *id == 7)
+        .map(piece)
+        .collect::<Vec<_>>()
+        .join("ab")
 }
 
 fn check_spool(ids: &[u32], decode: fn(&[u32]) -> String) -> (Vec<String>, usize) {
@@ -94,7 +97,11 @@ fn whole_characters() {
 #[test]
 fn byte_fallback() {
     let bytes = |s: &str| s.bytes().map(|b| 256 + u32::from(b)).collect::<Vec<_>>();
-    for run in [bytes("\u{be44}\u{be54}"), bytes("\u{1f600}"), [0x1eb].repeat(5)] {
+    for run in [
+        bytes("\u{be44}\u{be54}"),
+        bytes("\u{1f600}"),
+        [0x1eb].repeat(5),
+    ] {
         check_spool(&[run.clone(), vec![7]].concat(), fallback);
         check_spool(&[vec![7], run, vec![7]].concat(), fallback);
     }

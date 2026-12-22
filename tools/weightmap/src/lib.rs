@@ -1,6 +1,11 @@
 //! Measures weight name rules over a header-only checkpoint corpus.
 
-tessera_automod::dir!("src");
+pub mod conventions;
+pub mod cover;
+pub mod fetch;
+pub mod matcher;
+pub mod names;
+pub mod patterns;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -3,8 +3,8 @@
 use crate::hy4::Config as TargetConfig;
 use tessera_graph::{Graph, Parts, Placement, VerifyError, verify};
 use tessera_graph_passes::{MoeShard, Sharded, Shares, shard_mode};
-use tessera_models_core::shared::dflash_shard::shard_topk;
 use tessera_models_core::keys::{At, Keys};
+use tessera_models_core::shared::dflash_shard::shard_topk;
 use tessera_models_core::shared::{NOPE, ROPE, Swiglu, join_rows, part};
 use tessera_trace::DimName::*;
 use tessera_trace::{

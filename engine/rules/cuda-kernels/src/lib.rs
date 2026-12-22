@@ -1,6 +1,18 @@
 //! CUDA kernel files and their rules.
 
-tessera_automod::dir!("src", private);
+mod attn_res;
+#[cfg(test)]
+mod bounds_test;
+mod gate_down;
+mod gate_mm;
+mod hc_mix;
+mod hc_post;
+mod hc_pre;
+mod kfly_meld;
+mod kit;
+mod route;
+mod shared_mlp;
+mod topk;
 pub use hc_post::hc_norm_fold;
 
 pub use shared_mlp::{PLAIN_BODIES, SITU_BODIES};

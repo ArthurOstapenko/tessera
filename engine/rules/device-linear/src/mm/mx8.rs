@@ -278,10 +278,8 @@ fn mx8_mm_load(k: &Mxfp8Mx8, _: usize) -> Option<Load> {
     ];
     push_epi_reads_sized(&mut reads, k.mode, o_elem, k.m, k.n);
     let planar = k.form.name() == "mxfp8p";
-    let k512 = k.r64
-        && (r64_is_k512(k.k, k.ks)
-            || (planar && k.ks == 1)
-            || (!planar && k.r64_s512_odd));
+    let k512 =
+        k.r64 && (r64_is_k512(k.k, k.ks) || (planar && k.ks == 1) || (!planar && k.r64_s512_odd));
     let step = if k512 { 512.0 } else { 128.0 };
     let mut load = Load {
         threads: groups * 256,
@@ -978,6 +976,13 @@ pub(super) fn int4_pick(
     } else {
         let base = n.div_ceil(128) * m.div_ceil(64);
         let ks = set.unwrap_or_else(|| SplitK::new(96, 48, [4, 12], 144).ks(chunks, base));
-        (if ks > 1 { MmKind::Int4TallSplit } else { MmKind::Int4Tall }, ks)
+        (
+            if ks > 1 {
+                MmKind::Int4TallSplit
+            } else {
+                MmKind::Int4Tall
+            },
+            ks,
+        )
     }
 }
