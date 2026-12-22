@@ -109,9 +109,18 @@ fn parses_router_origin() {
     (sp.free, sp.host) = (Some(20 << 30), [128 << 30, 100 << 30]);
     (sp.backend, sp.memory) = ("cuda".into(), 24 << 30);
     let m = |mem| v2_machine(&sp, None, None, None, mem).unwrap();
-    let got = [Bytes(14 << 30), Bytes(32 << 30), Device, Off]
-        .map(|x| (m(x).device_memory_bytes >> 30, m(x).room_bytes >> 30));
-    assert_eq!(got, [(24, 14), (24, 20), (24, 20), (24, 20)]);
+    let got = [Bytes(14 << 30), Bytes(19_500 << 20), Bytes(32 << 30), Device, Off]
+        .map(|x| (m(x).device_memory_bytes >> 30, m(x).room_bytes >> 30, m(x).reserve_bytes));
+    assert_eq!(
+        got,
+        [
+            (24, 14, Some(0)),
+            (24, 19, Some(0)),
+            (24, 19, Some(0)),
+            (24, 19, Some(0)),
+            (24, 19, Some(0)),
+        ]
+    );
 }
 
 #[test]
@@ -171,7 +180,7 @@ fn v2_flags_override() {
     }
     let specs = crate::size::specs(&tessera_frontend_settings::read());
     let room = crate::size::room(&specs);
-    let res = (2u64 << 30).min(((room / 20).min(512 << 20)).max(room * 3 / 100));
+    let res = tessera_engine::device_reserve(room, specs.integrated);
     let u = room.saturating_sub(res);
     let bpt = (u / 32768).max(1);
     let (bsz, ssz) = (u.saturating_sub(4096 * bpt), u.saturating_sub(16384 * bpt));
@@ -191,9 +200,9 @@ fn v2_flags_override() {
     let f4 = ws("--max-model-len 8192 --slots 4 --kv-dtype fp8");
     assert!(hub.resolve_v2(&f4).is_err());
     let mut mb = v2_machine(&specs, None, None, None, Device).unwrap();
-    (mb.room_bytes, mb.device_memory_bytes) = (bsz + 16384 * bpt + res, bsz + 16384 * bpt + res);
+    (mb.room_bytes, mb.device_memory_bytes) = (bsz + 16384 * bpt, bsz + 16384 * bpt + res);
     let rb = hub.resolve_v2_on(&fl8, mb.clone()).unwrap().unwrap();
-    mb.room_bytes = ssz + 8192 * bpt + res;
+    mb.room_bytes = ssz + 8192 * bpt;
     let rs = hub.resolve_v2_on(&fl8, mb).unwrap().unwrap();
     assert_eq!(
         (hm(rb).as_deref(), hm(rs).as_deref()),
@@ -288,12 +297,17 @@ fn syncs_v2_memory() {
     };
     set0.memory = Bytes(108 << 30);
     let (a0, a1) = sync(&mut rk0, &mut rk1, &set0);
-    assert!(a0 == a1 && a0.room_bytes == 94 << 30 && a0.host_room_bytes == 94 << 30);
-    // Rank 0 TESSERA_MEMORY cap becomes the cluster minimum.
-    set0.memory = Bytes(90 << 30);
+    assert!(
+        a0 == a1
+            && a0.room_bytes == 92 << 30
+            && a0.reserve_bytes == Some(0)
+            && a0.host_room_bytes == 94 << 30
+    );
+    // Rank 0 cap becomes cluster minimum without double reserve.
+    set0.memory = Bytes(89 << 30);
     let (c0, c1) = sync(&mut rk0, &mut rk1, &set0);
-    assert!(c0 == c1 && c0.room_bytes == 90 << 30);
-    let (y0, y1) = (src.resolve_v2_on(&flags, a0).unwrap().unwrap(), src.resolve_v2_on(&flags, a1).unwrap().unwrap());
+    assert!(c0 == c1 && c0.room_bytes == 89 << 30 && c0.reserve_bytes == Some(0));
+    let (y0, y1) = (src.resolve_v2_on(&flags, c0).unwrap().unwrap(), src.resolve_v2_on(&flags, c1).unwrap().unwrap());
     assert_eq!(flag(&y0, "--slots").as_deref(), Some("8"));
     for k in ["--slots", "--kv-cache-tokens", "--max-model-len", "--kv-dtype"] {
         assert_eq!(flag(&y0, k), flag(&y1, k), "{k}");

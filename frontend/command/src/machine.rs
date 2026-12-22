@@ -102,11 +102,16 @@ pub(crate) fn free_bytes(specs: &crate::size::Specs) -> Option<u64> {
     }
 }
 
-/// Caps `m.room_bytes` to a `TESSERA_MEMORY` byte budget.
+/// Caps `m.room_bytes` to `memory` without reserving twice.
 pub(crate) fn cap_room(m: &mut v2::Machine, memory: tessera_engine::Memory) {
-    if let tessera_engine::Memory::Bytes(budget) = memory {
-        m.room_bytes = m.room_bytes.min(budget);
-    }
+    let tessera_engine::Memory::Bytes(budget) = memory else {
+        return;
+    };
+    let reserve = m
+        .reserve_bytes
+        .unwrap_or_else(|| tessera_engine::device_reserve(m.room_bytes, m.shares_host_memory));
+    m.room_bytes = m.room_bytes.saturating_sub(reserve).min(budget);
+    m.reserve_bytes = Some(0);
 }
 
 /// Validates a multi-node `:Nx` recipe selector against rank flags.
@@ -222,6 +227,7 @@ pub(crate) fn v2_machine(
         Some(s) if s.shares_host_memory => (s.device_memory_bytes, s.room_bytes),
         _ => (specs.memory, crate::size::room(specs)),
     };
+    let reserve = tessera_engine::device_reserve(room, shares);
     let mut m = v2::Machine {
         backend,
         device_arch,
@@ -231,9 +237,9 @@ pub(crate) fn v2_machine(
         shares_host_memory: shares,
         device_memory_bytes: dev_mem,
         host_memory_bytes: specs.host[0],
-        room_bytes: room,
+        room_bytes: room.saturating_sub(reserve),
         host_room_bytes: specs.host[1],
-        reserve_bytes: None,
+        reserve_bytes: Some(0),
         tesserax: crate::source::release().map(String::from),
     };
     cap_room(&mut m, memory);

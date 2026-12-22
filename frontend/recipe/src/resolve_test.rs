@@ -352,3 +352,55 @@ fn v2_runtime() {
     c_nkv.components.insert("aux".into(), "hi".into());
     assert!(req_err(&pb, &m1, &c_nkv).contains("does not fit"));
 }
+
+#[test]
+fn fit_matrix() {
+    use tessera_engine::{Memory::Device, device_budget, device_reserve};
+    let doc: Value = serde_json::from_str(include_str!("resolve-vectors.json")).unwrap();
+    let mut s = Script::load("resolve.js", crate::RESOLVE_JS, Limits::default()).unwrap();
+    let specs: &[(&str, &str, &[u64])] = &[
+        ("cuda", "sm_120", &[24, 32, 48, 80, 96]),
+        ("rocm", "gfx1100", &[24, 32, 48, 80, 96]),
+        ("cuda", "sm_121", &[64, 128, 256, 512]),
+        ("metal", "applegpu_g16s", &[64, 128, 256, 512]),
+        ("rocm", "gfx1151", &[64, 128, 256, 512]),
+    ];
+    let keys = "variant,components,slots,kv_dtype,kv_cache_tokens,max_model_len,need_bytes";
+    let (mib, mut checked, mut multi) = (1u64 << 20, 0usize, 0usize);
+    for (mid, ov_id) in [("demo-llm", Some("demo-llm")), ("demo-det", None)] {
+        let (m, ovs) = (&doc["models"][mid], ov_id.map(|k| &doc["overlays"][k]));
+        let ovs: Vec<&Value> = ovs.into_iter().collect();
+        for &(backend, arch, mems) in specs {
+            for (&gib, nodes) in mems.iter().flat_map(|g| (1u64..=6).map(move |n| (g, n))) {
+                let spec = json!({"backend": backend, "device_arch": arch, "memory_gib": gib, "nodes": nodes, "tesserax": "0.8.2"});
+                let mach = s.call("syntheticMachine", &spec, &mut []).unwrap();
+                let inp = json!({"model": m, "overlays": ovs, "machine": &mach, "ask": {}});
+                let out = s.call("resolve", &inp, &mut []).unwrap();
+                let om = &out["machine"];
+                let dev = om["device_memory_bytes"].as_u64().unwrap();
+                let room = om["room_bytes"].as_u64().unwrap();
+                let int = om["shares_host_memory"].as_bool().unwrap();
+                let res = device_reserve(room, int);
+                let budget = device_budget(Device, dev, int).unwrap();
+                let usable = room.saturating_sub(res);
+                assert_eq!(om["reserve_bytes"].as_u64(), Some(res));
+                for opt in out["all_options"].as_array().unwrap() {
+                    let need = opt["need_bytes"].as_u64().unwrap();
+                    assert!(need <= budget, "{mid} {backend}.{arch}.{gib}g.{nodes}x");
+                    let mut pm = mach.clone();
+                    pm["room_bytes"] = json!(usable.min(need.div_ceil(mib) * mib));
+                    pm["reserve_bytes"] = json!(0);
+                    let req = json!({"model": m, "overlays": ovs, "machine": pm, "ask": {"variant": opt["variant"]}});
+                    let ch = &s.call("resolve", &req, &mut []).unwrap()["chosen"];
+                    assert!(!ch.is_null(), "{mid} {backend}.{arch}.{gib}g.{nodes}x");
+                    for f in keys.split(',') {
+                        assert_eq!(ch[f], opt[f], "{mid} {backend}.{arch}.{gib}g.{nodes}x {f}");
+                    }
+                    checked += 1;
+                    multi += usize::from(nodes > 1);
+                }
+            }
+        }
+    }
+    assert!(checked > 0 && multi > 0);
+}

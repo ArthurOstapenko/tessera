@@ -13,19 +13,34 @@ pub fn reserve_charge(memory: Memory, peak: u64, leased: u64) -> u64 {
     }
 }
 
+/// Reserve bytes kept spare under [`Memory::Device`].
+pub fn device_reserve(memory: u64, integrated: bool) -> u64 {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    let five_pct = memory / 20;
+    if integrated {
+        let three_pct = ((u128::from(memory) * 3) / 100) as u64;
+        (2 * GIB).min((512 * MIB).min(five_pct).max(three_pct))
+    } else {
+        (2560 * MIB).min(five_pct)
+    }
+}
+
+/// Plan memory budget for `memory` on `mem` bytes.
+pub fn device_budget(memory: Memory, mem: u64, integrated: bool) -> Option<u64> {
+    match memory {
+        Memory::Off => None,
+        Memory::Bytes(bytes) => Some(bytes),
+        Memory::Device if mem == 0 => None,
+        Memory::Device => Some(mem.saturating_sub(device_reserve(mem, integrated))),
+    }
+}
+
 impl Base {
     /// Empty, with the plan budget `memory` gives on `platform`.
     pub fn new(memory: Memory, platform: &Platform) -> Self {
-        // Discrete GPUs keep a tenth spare.
-        let budget = match memory {
-            Memory::Off => None,
-            Memory::Bytes(bytes) => Some(bytes),
-            Memory::Device if platform.memory == 0 => None,
-            Memory::Device if platform.integrated => Some(platform.memory),
-            Memory::Device => Some(platform.memory - platform.memory / 10),
-        };
         Self {
-            budget,
+            budget: device_budget(memory, platform.memory, platform.integrated),
             device_memory: memory == Memory::Device,
             ..Self::default()
         }

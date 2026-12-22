@@ -457,3 +457,124 @@ fn tmm_shared_cast_tiles() {
         assert_eq!(p.steps[1].kernel.source().entry(), want, "{m}x{n}");
     }
 }
+
+#[test]
+fn tx_g17d_split_schedule() {
+    let mut non_g17d = m5_max();
+    non_g17d.limits.msl_bfloat = true;
+    let g17d = Platform {
+        arch: "applegpu_g17d".into(),
+        name: "Apple M5 Ultra".into(),
+        units: 80,
+        bandwidth: 1228e9,
+        ..non_g17d.clone()
+    };
+    let lower_shape = |plat: Platform, m: u64, n: u64, k: u64, specs: &[&str]| {
+        let g = vocab(m.max(16), k, n, 0);
+        let dev = tuned(
+            &Device::guess(&host())
+                .on(plat)
+                .pinned(pins("mxfp8"))
+                .with_compute(tessera_lower::Compute::Bf16),
+            specs,
+        );
+        let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+        let entry = plan.steps[0].kernel.source().entry().to_string();
+        let (across, down, threads) = grid(&plan.steps[0]);
+        (
+            entry,
+            across,
+            down,
+            threads,
+            plan.steps[0].kernel.needs().group_bytes,
+            plan.steps.len(),
+        )
+    };
+
+    // Non-g17d keeps legacy tx_split_goal=240 and tx_split_min_k=2048 defaults.
+    for (n, k, want_across) in [(7680u64, 5632u64, 240usize), (5632, 1536, 176)] {
+        let (e, across, down, _, smem, steps) = lower_shape(non_g17d.clone(), 16, n, k, &[]);
+        assert_eq!(
+            (e.as_str(), across, down, smem, steps),
+            ("mm_tx16_mxfp8", want_across, 1, 5632, 1)
+        );
+    }
+
+    // applegpu_g17d scales split-K and keeps unsplit tensor ops when cheaper.
+    for (m, n, k, want_across, want_splits) in [
+        (16u64, 1536u64, 5632u64, 48usize, 16usize),
+        (16, 2560, 5632, 80, 13),
+        (16, 5120, 5632, 160, 7),
+        (16, 5632, 5632, 176, 6),
+        (16, 7680, 5632, 240, 5),
+        (16, 8192, 5632, 256, 4),
+        (16, 15360, 5632, 480, 3),
+        (16, 16384, 1536, 512, 1),
+        (16, 22528, 5632, 704, 2),
+        (16, 5632, 1536, 176, 6),
+        (16, 5632, 2560, 176, 6),
+        (16, 5632, 8192, 176, 6),
+        (16, 262144, 5632, 8192, 1),
+    ] {
+        let (e, across, down, threads, smem, steps) = lower_shape(g17d.clone(), m, n, k, &[]);
+        assert_eq!(
+            (e.as_str(), across, down, threads, smem, steps),
+            (
+                "mm_tx16_mxfp8",
+                want_across,
+                want_splits,
+                128,
+                5632,
+                usize::from(want_splits > 1) + 1
+            ),
+            "{m}x{n}x{k}"
+        );
+    }
+
+    // mm_tx32 uses single-buffered sb plus 512 B half LUT.
+    for (n, k, want_across, want_splits) in [
+        (7680u64, 5632u64, 240usize, 5usize),
+        (5632, 2560, 176, 6),
+        (7680, 1536, 240, 1),
+    ] {
+        let (e, across, down, _, smem, steps) = lower_shape(g17d.clone(), 48, n, k, &[]);
+        assert_eq!(
+            (e.as_str(), across, down, smem, steps),
+            (
+                "mm_tx32_mxfp8",
+                want_across,
+                want_splits,
+                5632,
+                usize::from(want_splits > 1) + 1
+            ),
+            "48x{n}x{k}"
+        );
+    }
+
+    // Explicit knob overrides still take precedence on applegpu_g17d.
+    for (n, k, spec, want) in [
+        (7680u64, 5632u64, "mm_metal:tx_split_goal=960", (240, 4)),
+        (5632, 1536, "mm_metal:tx_split_min_k=2048", (176, 1)),
+    ] {
+        let (_, across, down, _, _, _) = lower_shape(g17d.clone(), 16, n, k, &[spec]);
+        assert_eq!((across, down), want, "{spec}");
+    }
+
+    // Unpriced forms keep legacy schedule on g17d.
+    let q8 = Device::guess(&host())
+        .on(g17d)
+        .pinned(pins("q8_0"))
+        .with_compute(tessera_lower::Compute::Bf16);
+    for (m, n, k, want_e, want_a) in [
+        (16u64, 1024u64, 1024u64, "mm_tx16_q8_0", 32usize),
+        (16, 5632, 1536, "mm_tx16_q8_0", 176),
+        (48, 7680, 5632, "mm_tx32_q8_0", 240),
+    ] {
+        let p = lower(&vocab(m.max(16), k, n, 0), 0, &[(Rows, m)], &q8).unwrap();
+        let (a, d, _) = grid(&p.steps[0]);
+        assert_eq!(
+            (p.steps[0].kernel.source().entry(), a, d, p.steps.len()),
+            (want_e, want_a, 1, 1)
+        );
+    }
+}

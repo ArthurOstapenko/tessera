@@ -432,11 +432,8 @@ impl Knobs {
             // Parse only the spots that name `kernel`.
             let named = spot
                 .strip_prefix(kernel)
-                .is_some_and(|r| r.starts_with(':'));
-            if named
-                && let Ok((k, entry)) = Self::entry(spot, *value)
-                && k == kernel
-            {
+                .is_some_and(|rest| rest.starts_with(':'));
+            if named && let Ok((_, entry)) = Self::entry(spot, *value) {
                 out.push(entry);
             }
         }

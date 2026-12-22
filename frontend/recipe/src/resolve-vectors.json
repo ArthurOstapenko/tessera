@@ -773,7 +773,7 @@
       "expect": {
         "ram_step": 32,
         "class": "cuda.sm_120.32g.1x",
-        "reserve_bytes": 998579896,
+        "reserve_bytes": 1664299827,
         "host_room_bytes": 66571993088,
         "options": [
           {
@@ -809,11 +809,11 @@
           "below_target": false,
           "kv_dtype": "fp8",
           "slots": 2,
-          "kv_cache_tokens": 900992,
-          "max_model_len": 900992,
-          "need_bytes": 32286740480,
+          "kv_cache_tokens": 845568,
+          "max_model_len": 845568,
+          "need_bytes": 31621652480,
           "host_bytes": 42949672960,
-          "headroom_bytes": 999256064,
+          "headroom_bytes": 1664344064,
           "components": {
             "table": "full",
             "spec": "draft"
@@ -828,8 +828,8 @@
               "spec_adaptive": true,
               "kv_dtype": "fp8",
               "slots": 2,
-              "kv_cache_tokens": 900992,
-              "max_model_len": 900992
+              "kv_cache_tokens": 845568,
+              "max_model_len": 845568
             },
             "config": {
               "generation_config.json": {
@@ -875,7 +875,7 @@
       "expect": {
         "ram_step": 32,
         "class": "cuda.sm_120.32g.1x",
-        "reserve_bytes": 998579896,
+        "reserve_bytes": 1664299827,
         "host_room_bytes": 32641751450,
         "options": [
           {
@@ -911,11 +911,11 @@
           "below_target": false,
           "kv_dtype": "fp8",
           "slots": 2,
-          "kv_cache_tokens": 900992,
-          "max_model_len": 900992,
-          "need_bytes": 32286740480,
+          "kv_cache_tokens": 845568,
+          "max_model_len": 845568,
+          "need_bytes": 31621652480,
           "host_bytes": 10737418240,
-          "headroom_bytes": 999256064,
+          "headroom_bytes": 1664344064,
           "components": {
             "table": "small",
             "spec": "draft"
@@ -930,8 +930,8 @@
               "spec_adaptive": true,
               "kv_dtype": "fp8",
               "slots": 2,
-              "kv_cache_tokens": 900992,
-              "max_model_len": 900992
+              "kv_cache_tokens": 845568,
+              "max_model_len": 845568
             },
             "config": {
               "generation_config.json": {
@@ -970,14 +970,14 @@
         "shares_host_memory": false,
         "device_memory_bytes": 25769803776,
         "host_memory_bytes": 68719476736,
-        "room_bytes": 24696061952,
+        "room_bytes": 25232932864,
         "tesserax": "0.8.2"
       },
       "ask": {},
       "expect": {
         "ram_step": 24,
         "class": "cuda.sm_86.24g.1x",
-        "reserve_bytes": 740881858,
+        "reserve_bytes": 1261646643,
         "host_room_bytes": 66571993088,
         "options": [
           {
@@ -1013,11 +1013,11 @@
           "below_target": false,
           "kv_dtype": "fp8",
           "slots": 1,
-          "kv_cache_tokens": 296128,
-          "max_model_len": 296128,
-          "need_bytes": 23954630656,
+          "kv_cache_tokens": 297472,
+          "max_model_len": 297472,
+          "need_bytes": 23970758656,
           "host_bytes": 42949672960,
-          "headroom_bytes": 741431296,
+          "headroom_bytes": 1262174208,
           "components": {
             "table": "full",
             "spec": null
@@ -1031,8 +1031,8 @@
               "manifest": "k4",
               "kv_dtype": "fp8",
               "slots": 1,
-              "kv_cache_tokens": 296128,
-              "max_model_len": 296128
+              "kv_cache_tokens": 297472,
+              "max_model_len": 297472
             },
             "config": {
               "generation_config.json": {
@@ -1062,14 +1062,14 @@
         "shares_host_memory": false,
         "device_memory_bytes": 17179869184,
         "host_memory_bytes": 68719476736,
-        "room_bytes": 15032385536,
+        "room_bytes": 15300820992,
         "tesserax": "0.8.2"
       },
       "ask": {},
       "expect": {
         "ram_step": 16,
         "class": "cuda.sm_89.16g.1x",
-        "reserve_bytes": 536870912,
+        "reserve_bytes": 765041049,
         "host_room_bytes": 66571993088,
         "options": [
           {
@@ -1091,11 +1091,11 @@
           "below_target": true,
           "kv_dtype": "fp8",
           "slots": 1,
-          "kv_cache_tokens": 134208,
-          "max_model_len": 134208,
-          "need_bytes": 14495397888,
+          "kv_cache_tokens": 137536,
+          "max_model_len": 137536,
+          "need_bytes": 14535333888,
           "host_bytes": 42949672960,
-          "headroom_bytes": 536987648,
+          "headroom_bytes": 765487104,
           "components": {
             "table": "full",
             "spec": null
@@ -1109,8 +1109,8 @@
               "manifest": "k2",
               "kv_dtype": "fp8",
               "slots": 1,
-              "kv_cache_tokens": 134208,
-              "max_model_len": 134208
+              "kv_cache_tokens": 137536,
+              "max_model_len": 137536
             },
             "config": {
               "generation_config.json": {
@@ -1147,7 +1147,7 @@
       "expect": {
         "ram_step": 12,
         "class": "cuda.sm_89.12g.1x",
-        "reserve_bytes": 536870912,
+        "reserve_bytes": 590558003,
         "host_room_bytes": 66571993088,
         "options": [],
         "all_options": [],
@@ -1265,7 +1265,7 @@
       "expect": {
         "ram_step": 32,
         "class": "intel.xe2.32g.1x",
-        "reserve_bytes": 966367641,
+        "reserve_bytes": 1610612736,
         "host_room_bytes": 66571993088,
         "options": [
           {
@@ -1301,11 +1301,11 @@
           "below_target": false,
           "kv_dtype": "fp8",
           "slots": 2,
-          "kv_cache_tokens": 724736,
-          "max_model_len": 724736,
-          "need_bytes": 31245410304,
+          "kv_cache_tokens": 671040,
+          "max_model_len": 671040,
+          "need_bytes": 30601058304,
           "host_bytes": 42949672960,
-          "headroom_bytes": 966844416,
+          "headroom_bytes": 1611196416,
           "components": {
             "table": "full",
             "spec": "draft"
@@ -1320,8 +1320,8 @@
               "spec_adaptive": true,
               "kv_dtype": "fp8",
               "slots": 2,
-              "kv_cache_tokens": 724736,
-              "max_model_len": 724736
+              "kv_cache_tokens": 671040,
+              "max_model_len": 671040
             },
             "config": {
               "generation_config.json": {
@@ -1446,7 +1446,7 @@
       "expect": {
         "ram_step": 24,
         "class": "cuda.sm_86.24g.2x.mesh",
-        "reserve_bytes": 740881858,
+        "reserve_bytes": 1234803097,
         "host_room_bytes": 66571993088,
         "options": [],
         "all_options": [],
@@ -1511,7 +1511,7 @@
       "expect": {
         "ram_step": 96,
         "class": "cuda.sm_120.96g.1x",
-        "reserve_bytes": 2147483648,
+        "reserve_bytes": 2684354560,
         "host_room_bytes": 135291469824,
         "options": [
           {
@@ -1551,11 +1551,11 @@
           "below_target": false,
           "kv_dtype": "nvfp4",
           "slots": 8,
-          "kv_cache_tokens": 7381952,
+          "kv_cache_tokens": 7314816,
           "max_model_len": 1048576,
-          "need_bytes": 98784063488,
+          "need_bytes": 98246975488,
           "host_bytes": 0,
-          "headroom_bytes": 2147667968,
+          "headroom_bytes": 2684755968,
           "components": {
             "spec": "draft"
           },
@@ -1569,7 +1569,7 @@
               "weight_dtype": "mxfp8",
               "kv_dtype": "nvfp4",
               "slots": 8,
-              "kv_cache_tokens": 7381952,
+              "kv_cache_tokens": 7314816,
               "max_model_len": 1048576
             },
             "config": {
@@ -1615,7 +1615,7 @@
       "expect": {
         "ram_step": 32,
         "class": "cuda.sm_120.32g.1x",
-        "reserve_bytes": 998579896,
+        "reserve_bytes": 1664299827,
         "host_room_bytes": 66571993088,
         "options": [
           {
@@ -1651,11 +1651,11 @@
           "below_target": false,
           "kv_dtype": "fp8",
           "slots": 2,
-          "kv_cache_tokens": 811520,
-          "max_model_len": 811520,
-          "need_bytes": 32286818304,
+          "kv_cache_tokens": 756032,
+          "max_model_len": 756032,
+          "need_bytes": 31620962304,
           "host_bytes": 42949672960,
-          "headroom_bytes": 999178240,
+          "headroom_bytes": 1665034240,
           "components": {
             "table": "full",
             "spec": "mtp"
@@ -1671,8 +1671,8 @@
               "spec_adaptive": true,
               "kv_dtype": "fp8",
               "slots": 2,
-              "kv_cache_tokens": 811520,
-              "max_model_len": 811520
+              "kv_cache_tokens": 756032,
+              "max_model_len": 756032
             },
             "config": {
               "generation_config.json": {
@@ -1719,7 +1719,7 @@
       "expect": {
         "ram_step": 32,
         "class": "cuda.sm_120.32g.1x",
-        "reserve_bytes": 998579896,
+        "reserve_bytes": 1664299827,
         "host_room_bytes": 66571993088,
         "options": [
           {
@@ -1755,11 +1755,11 @@
           "below_target": false,
           "kv_dtype": "fp8",
           "slots": 2,
-          "kv_cache_tokens": 900992,
-          "max_model_len": 900992,
-          "need_bytes": 32286740480,
+          "kv_cache_tokens": 845568,
+          "max_model_len": 845568,
+          "need_bytes": 31621652480,
           "host_bytes": 42949672960,
-          "headroom_bytes": 999256064,
+          "headroom_bytes": 1664344064,
           "components": {
             "table": "full",
             "spec": "draft"
@@ -1774,8 +1774,8 @@
               "spec_adaptive": true,
               "kv_dtype": "fp8",
               "slots": 2,
-              "kv_cache_tokens": 900992,
-              "max_model_len": 900992
+              "kv_cache_tokens": 845568,
+              "max_model_len": 845568
             },
             "config": {
               "generation_config.json": {
@@ -1822,7 +1822,7 @@
       "expect": {
         "ram_step": 24,
         "class": "cuda.sm_89.24g.1x",
-        "reserve_bytes": 740881858,
+        "reserve_bytes": 1234803097,
         "host_room_bytes": 66571993088,
         "options": [
           {
@@ -2012,7 +2012,7 @@
       "expect": {
         "ram_step": 32,
         "class": "cuda.sm_120.32g.1x",
-        "reserve_bytes": 998579896,
+        "reserve_bytes": 1664299827,
         "host_room_bytes": 40802189312,
         "options": [
           {
@@ -2048,11 +2048,11 @@
           "below_target": false,
           "kv_dtype": "fp8",
           "slots": 2,
-          "kv_cache_tokens": 900992,
-          "max_model_len": 900992,
-          "need_bytes": 32286740480,
+          "kv_cache_tokens": 845568,
+          "max_model_len": 845568,
+          "need_bytes": 31621652480,
           "host_bytes": 10737418240,
-          "headroom_bytes": 999256064,
+          "headroom_bytes": 1664344064,
           "components": {
             "table": "small",
             "spec": "draft"
@@ -2067,8 +2067,8 @@
               "spec_adaptive": true,
               "kv_dtype": "fp8",
               "slots": 2,
-              "kv_cache_tokens": 900992,
-              "max_model_len": 900992
+              "kv_cache_tokens": 845568,
+              "max_model_len": 845568
             },
             "config": {
               "generation_config.json": {
@@ -2116,7 +2116,7 @@
       "expect": {
         "ram_step": 16,
         "class": "cuda.sm_120.16g.1x",
-        "reserve_bytes": 536870912,
+        "reserve_bytes": 738197504,
         "host_room_bytes": 66571993088,
         "options": [
           {
@@ -2138,11 +2138,11 @@
           "below_target": true,
           "kv_dtype": "nvfp4",
           "slots": 1,
-          "kv_cache_tokens": 167744,
-          "max_model_len": 167744,
-          "need_bytes": 14226853888,
+          "kv_cache_tokens": 142592,
+          "max_model_len": 142592,
+          "need_bytes": 14025637888,
           "host_bytes": 42949672960,
-          "headroom_bytes": 537096192,
+          "headroom_bytes": 738312192,
           "components": {
             "table": "full",
             "spec": null
@@ -2156,8 +2156,8 @@
               "manifest": "k2",
               "kv_dtype": "nvfp4",
               "slots": 1,
-              "kv_cache_tokens": 167744,
-              "max_model_len": 167744
+              "kv_cache_tokens": 142592,
+              "max_model_len": 142592
             },
             "config": {
               "generation_config.json": {
@@ -2197,7 +2197,7 @@
       "expect": {
         "ram_step": 24,
         "class": "cuda.sm_120.24g.1x",
-        "reserve_bytes": 748934922,
+        "reserve_bytes": 1248224870,
         "host_room_bytes": 66571993088,
         "options": [
           {
@@ -2233,11 +2233,11 @@
           "below_target": true,
           "kv_dtype": "bf16",
           "slots": 1,
-          "kv_cache_tokens": 158912,
-          "max_model_len": 158912,
-          "need_bytes": 24214982656,
+          "kv_cache_tokens": 138112,
+          "max_model_len": 138112,
+          "need_bytes": 23715782656,
           "host_bytes": 42949672960,
-          "headroom_bytes": 749514752,
+          "headroom_bytes": 1248714752,
           "components": {
             "table": "full",
             "spec": null
@@ -2251,8 +2251,8 @@
               "manifest": "k4",
               "kv_dtype": "bf16",
               "slots": 1,
-              "kv_cache_tokens": 158912,
-              "max_model_len": 158912
+              "kv_cache_tokens": 138112,
+              "max_model_len": 138112
             },
             "config": {
               "generation_config.json": {
@@ -2286,9 +2286,9 @@
         "device_arch": "sm_120",
         "nodes": 1,
         "shares_host_memory": false,
-        "device_memory_bytes": 34359738368,
+        "device_memory_bytes": 35111357644,
         "host_memory_bytes": 68719476736,
-        "room_bytes": 34359738368,
+        "room_bytes": 35111357644,
         "tesserax": "0.8.2"
       },
       "ask": {
@@ -2298,7 +2298,7 @@
       "expect": {
         "ram_step": 32,
         "class": "cuda.sm_120.32g.1x",
-        "reserve_bytes": 1030792151,
+        "reserve_bytes": 1755567882,
         "host_room_bytes": 66571993088,
         "options": [
           {
@@ -2334,11 +2334,11 @@
           "below_target": true,
           "kv_dtype": "fp8",
           "slots": 8,
-          "kv_cache_tokens": 1077312,
+          "kv_cache_tokens": 1079552,
           "max_model_len": 1048576,
-          "need_bytes": 33328838656,
+          "need_bytes": 33355718656,
           "host_bytes": 42949672960,
-          "headroom_bytes": 1030899712,
+          "headroom_bytes": 1755638988,
           "components": {
             "table": "full",
             "spec": null
@@ -2352,7 +2352,7 @@
               "manifest": "k4",
               "kv_dtype": "fp8",
               "slots": 8,
-              "kv_cache_tokens": 1077312,
+              "kv_cache_tokens": 1079552,
               "max_model_len": 1048576
             },
             "config": {
@@ -2398,7 +2398,7 @@
       "expect": {
         "ram_step": 16,
         "class": "cuda.sm_89.16g.1x",
-        "reserve_bytes": 536870912,
+        "reserve_bytes": 724775731,
         "host_room_bytes": 66571993088,
         "options": [
           {
@@ -2420,11 +2420,11 @@
           "below_target": true,
           "kv_dtype": "fp8",
           "slots": 1,
-          "kv_cache_tokens": 89472,
-          "max_model_len": 89472,
-          "need_bytes": 13958565888,
+          "kv_cache_tokens": 73792,
+          "max_model_len": 73792,
+          "need_bytes": 13770405888,
           "host_bytes": 42949672960,
-          "headroom_bytes": 536948736,
+          "headroom_bytes": 725108736,
           "components": {
             "table": "full",
             "spec": null
@@ -2438,8 +2438,8 @@
               "manifest": "k2",
               "kv_dtype": "fp8",
               "slots": 1,
-              "kv_cache_tokens": 89472,
-              "max_model_len": 89472
+              "kv_cache_tokens": 73792,
+              "max_model_len": 73792
             },
             "config": {
               "generation_config.json": {
@@ -2469,7 +2469,7 @@
         "shares_host_memory": false,
         "device_memory_bytes": 17179869184,
         "host_memory_bytes": 68719476736,
-        "room_bytes": 13529146982,
+        "room_bytes": 13690208256,
         "tesserax": "0.8.2"
       },
       "ask": {
@@ -2478,7 +2478,7 @@
       "expect": {
         "ram_step": 16,
         "class": "cuda.sm_89.16g.1x",
-        "reserve_bytes": 536870912,
+        "reserve_bytes": 684510412,
         "host_room_bytes": 66571993088,
         "options": [
           {
@@ -2500,11 +2500,11 @@
           "below_target": true,
           "kv_dtype": "bf16",
           "slots": 16,
-          "kv_cache_tokens": 4416,
-          "max_model_len": 4416,
-          "need_bytes": 12990885888,
+          "kv_cache_tokens": 4992,
+          "max_model_len": 4992,
+          "need_bytes": 13004709888,
           "host_bytes": 42949672960,
-          "headroom_bytes": 538261094,
+          "headroom_bytes": 685498368,
           "components": {
             "table": "full",
             "spec": null
@@ -2518,8 +2518,8 @@
               "manifest": "k2",
               "kv_dtype": "bf16",
               "slots": 16,
-              "kv_cache_tokens": 4416,
-              "max_model_len": 4416
+              "kv_cache_tokens": 4992,
+              "max_model_len": 4992
             },
             "config": {
               "generation_config.json": {
@@ -2786,7 +2786,7 @@
       "expect": {
         "ram_step": 32,
         "class": "cuda.sm_120.32g.1x",
-        "reserve_bytes": 998579896,
+        "reserve_bytes": 1664299827,
         "host_room_bytes": 66571993088,
         "options": [],
         "all_options": [],
@@ -2814,7 +2814,7 @@
       "expect": {
         "ram_step": 32,
         "class": "cuda.sm_120.32g.1x",
-        "reserve_bytes": 998579896,
+        "reserve_bytes": 1664299827,
         "host_room_bytes": 66571993088,
         "options": [],
         "all_options": [],
@@ -2844,7 +2844,7 @@
       "expect": {
         "ram_step": 32,
         "class": "cuda.sm_120.32g.1x",
-        "reserve_bytes": 998579896,
+        "reserve_bytes": 1664299827,
         "host_room_bytes": 66571993088,
         "options": [
           {
@@ -2880,11 +2880,11 @@
           "below_target": false,
           "kv_dtype": "fp8",
           "slots": 2,
-          "kv_cache_tokens": 811520,
-          "max_model_len": 811520,
-          "need_bytes": 32286818304,
+          "kv_cache_tokens": 756032,
+          "max_model_len": 756032,
+          "need_bytes": 31620962304,
           "host_bytes": 42949672960,
-          "headroom_bytes": 999178240,
+          "headroom_bytes": 1665034240,
           "components": {
             "table": "full",
             "spec": "draft"
@@ -2899,8 +2899,8 @@
               "spec_adaptive": true,
               "kv_dtype": "fp8",
               "slots": 2,
-              "kv_cache_tokens": 811520,
-              "max_model_len": 811520
+              "kv_cache_tokens": 756032,
+              "max_model_len": 756032
             },
             "config": {
               "generation_config.json": {
@@ -3020,9 +3020,9 @@
         "device_arch": "sm_120",
         "nodes": 1,
         "shares_host_memory": false,
-        "device_memory_bytes": 34359738368,
+        "device_memory_bytes": 35111357644,
         "host_memory_bytes": 68719476736,
-        "room_bytes": 34359738368,
+        "room_bytes": 35111357644,
         "tesserax": "0.8.2"
       },
       "ask": {
@@ -3035,7 +3035,7 @@
       "expect": {
         "ram_step": 32,
         "class": "cuda.sm_120.32g.1x",
-        "reserve_bytes": 1030792151,
+        "reserve_bytes": 1755567882,
         "host_room_bytes": 66571993088,
         "options": [
           {
@@ -3071,11 +3071,11 @@
           "below_target": true,
           "kv_dtype": "fp8",
           "slots": 8,
-          "kv_cache_tokens": 1077312,
+          "kv_cache_tokens": 1079552,
           "max_model_len": 1048576,
-          "need_bytes": 33328838656,
+          "need_bytes": 33355718656,
           "host_bytes": 42949672960,
-          "headroom_bytes": 1030899712,
+          "headroom_bytes": 1755638988,
           "components": {
             "table": "full",
             "spec": null
@@ -3089,7 +3089,7 @@
               "manifest": "k4",
               "kv_dtype": "fp8",
               "slots": 8,
-              "kv_cache_tokens": 1077312,
+              "kv_cache_tokens": 1079552,
               "max_model_len": 1048576
             },
             "config": {
@@ -3136,7 +3136,7 @@
       "expect": {
         "ram_step": 24,
         "class": "cuda.sm_120.24g.1x",
-        "reserve_bytes": 720000000,
+        "reserve_bytes": 1200000000,
         "host_room_bytes": 66571993088,
         "options": [],
         "all_options": [],
@@ -3166,7 +3166,7 @@
       "expect": {
         "ram_step": 24,
         "class": "cuda.sm_120.24g.1x",
-        "reserve_bytes": 720000000,
+        "reserve_bytes": 1200000000,
         "host_room_bytes": 66571993088,
         "options": [
           {
@@ -3188,11 +3188,11 @@
           "below_target": true,
           "kv_dtype": "nvfp4",
           "slots": 1,
-          "kv_cache_tokens": 225600,
-          "max_model_len": 225600,
-          "need_bytes": 23279636480,
+          "kv_cache_tokens": 165632,
+          "max_model_len": 165632,
+          "need_bytes": 22799892480,
           "host_bytes": 0,
-          "headroom_bytes": 720363520,
+          "headroom_bytes": 1200107520,
           "components": {},
           "recipe": {
             "name": "demo-min-kv-bf16",
@@ -3202,8 +3202,8 @@
             "serve": {
               "kv_dtype": "nvfp4",
               "slots": 1,
-              "kv_cache_tokens": 225600,
-              "max_model_len": 225600
+              "kv_cache_tokens": 165632,
+              "max_model_len": 165632
             }
           }
         }

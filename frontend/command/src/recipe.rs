@@ -84,10 +84,11 @@ fn build_host(args: &RecipeCmd) -> Host {
 fn build_v2_machine(
     args: &RecipeCmd,
     bundle: &Bundle,
-) -> Result<v2::Machine, tessera_recipe::Error> {
+) -> Result<(v2::Machine, Memory), tessera_recipe::Error> {
     let settings = tessera_frontend_settings::read();
     let specs = crate::size::specs(&settings);
-    machine_from(&specs, args, bundle, settings.memory)
+    let machine = machine_from(&specs, args, bundle, settings.memory)?;
+    Ok((machine, settings.memory))
 }
 
 fn infer_backend(arch: Option<&str>) -> Option<&'static str> {
@@ -117,7 +118,7 @@ pub(crate) fn machine_from(
         || args.host_gib.is_some()
         || args.integrated.is_some()
         || switched;
-    let mut m = if synth_mode {
+    let m = if synth_mode {
         let backend = want_backend
             .or_else(|| infer_backend(args.arch.as_deref()))
             .unwrap_or(&specs.backend)
@@ -151,6 +152,7 @@ pub(crate) fn machine_from(
         if let Some(d) = &args.device {
             s.device = d.clone();
         }
+        cap_room(&mut s, memory);
         s
     } else {
         let mut m = v2_machine(specs, args.gpus, args.fabric.clone(), Some(bundle), memory)?;
@@ -159,7 +161,6 @@ pub(crate) fn machine_from(
         }
         m
     };
-    cap_room(&mut m, memory);
     Ok(m)
 }
 
@@ -172,7 +173,7 @@ impl Run<Option<Origin>> for RecipeCmd {
                 render(&recipe, profile.as_deref(), &host, self.list, self.json)?
             }
             Some(OpenedRecipe::V2(state)) => {
-                let machine = build_v2_machine(&self, &state.bundle)?;
+                let (machine, memory) = build_v2_machine(&self, &state.bundle)?;
                 let mut ask = state.ask;
                 if let Some(s) = self.slots {
                     ask.slots = Some(s);
@@ -181,7 +182,7 @@ impl Run<Option<Origin>> for RecipeCmd {
                     ask.kv_dtype = Some(kv);
                 }
                 let out = v2::resolve(&state.bundle, &state.extra, &machine, &ask)?;
-                render_v2(&state.bundle, &out, &ask, self.list, self.json)?
+                render_v2(&state.bundle, &out, &ask, memory, self.list, self.json)?
             }
             None => return Err(Stop::Failed("recipe requires --recipe <src>".into()).into()),
         };
@@ -308,6 +309,7 @@ pub(crate) fn render_v2(
     bundle: &Bundle,
     out: &Output,
     ask: &Ask,
+    memory: Memory,
     list: bool,
     as_json: bool,
 ) -> Result<String, Stop> {
@@ -336,6 +338,13 @@ pub(crate) fn render_v2(
         return Ok(render_v2_list(id, &out.raw));
     }
     if as_json {
+        let mut machine = machine.clone();
+        let mem = machine["device_memory_bytes"].as_u64().unwrap_or(0);
+        let integrated = machine["shares_host_memory"].as_bool().unwrap_or(false);
+        let budget = tessera_engine::device_budget(memory, mem, integrated);
+        if let Some(obj) = machine.as_object_mut() {
+            obj.insert("engine_budget_bytes".into(), json!(budget));
+        }
         let envelope = chosen
             .get("envelope")
             .cloned()

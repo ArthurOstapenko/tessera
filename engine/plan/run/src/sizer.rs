@@ -2,7 +2,7 @@
 
 use crate::Error;
 pub use crate::held::SCRATCH_ROUNDING;
-use crate::run::{Base, Run, reserve_charge};
+use crate::run::{Base, Run, device_reserve, reserve_charge};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::marker::PhantomData;
@@ -561,7 +561,7 @@ pub(crate) fn stage_fits_at(
     let mem = platform.memory;
     if platform.integrated || platform.backend == "host" {
         // Unified RAM also holds OS, load copies, and drafters.
-        let spare = mem / 10;
+        let spare = device_reserve(mem, platform.integrated);
         let base_cap = if mem > 0 {
             budget.min(mem.saturating_sub(spare))
         } else {
@@ -574,7 +574,10 @@ pub(crate) fn stage_fits_at(
                 .held()
                 .total()
                 .saturating_add(runner.base().host_pool);
-            let live_spare = spare.min(avail.saturating_add(held_now) / 10);
+            let live_spare = spare.min(device_reserve(
+                avail.saturating_add(held_now),
+                platform.integrated,
+            ));
             let live = avail
                 .saturating_add(held_now)
                 .saturating_sub(live_spare)

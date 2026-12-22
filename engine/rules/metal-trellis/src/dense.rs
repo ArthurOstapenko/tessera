@@ -263,6 +263,7 @@ struct TrellisMetal {
     y_bf16: bool,
     bias_bf16: bool,
     tx: usize,
+    tx_split: bool,
     /// Int8 activation mode of the tensor-op way, 0 when off.
     a8: u32,
     epi: u32,
@@ -291,6 +292,7 @@ fn dense_load_key(t: &TrellisMetal) -> u64 {
             t.half_in,
             t.inline_in,
             t.rot_out,
+            t.tx_split,
         ],
         [t.x_bf16, t.y_bf16, t.bias_bf16],
         t.form.name(),
@@ -352,8 +354,14 @@ fn load(t: &TrellisMetal, _: usize) -> Option<Load> {
         let flops = 2.0 * (down * bm * n * k) as f64 / (load.threads as f64 * load.trips);
         if t.tx > 0 {
             load.trip.tensor_flops = flops;
+            if m <= t.mid_rows && t.tx_split {
+                load.trip.shared = (BLOCK * BLOCK / 2 / th) as f64;
+            }
         } else {
             load.trip.bf16_flops = flops;
+            if m <= t.mid_rows && t.tx_split {
+                load.trip.shared = (((th / 32) * bm + BLOCK) * BLOCK / 2 / th) as f64;
+            }
         }
     }
     Some(load)
@@ -416,6 +424,7 @@ impl TrellisMetal {
             y_bf16: s.y_bf16,
             bias_bf16: s.bias_bf16,
             tx: 0,
+            tx_split: false,
             a8: 0,
             epi: s.epi,
             form: s.form,
@@ -475,7 +484,7 @@ impl TrellisMetal {
 }
 
 fn build_drafts(
-    t: TrellisMetal,
+    mut t: TrellisMetal,
     tx_plan: (usize, usize, usize),
     [x, w]: [T; 2],
     [suh, svh]: [Option<T>; 2],
@@ -484,6 +493,7 @@ fn build_drafts(
 ) -> Vec<Draft> {
     let [m, n, k] = t.shape;
     let (tx_bm, tx_splits, tx_goal) = tx_plan;
+    t.tx_split = tx_splits > 1;
     let splits = t.splits;
     let (plain_reads, in_reads, g_flags) = turn_in_reads(x, suh, geglu.filter(|_| m > t.mid_rows));
     let tail: Vec<Read> = [svh, bias].into_iter().flatten().map(Read::Node).collect();

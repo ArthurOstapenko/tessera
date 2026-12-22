@@ -142,7 +142,7 @@ static __device__ __forceinline__ void mla64_lds_qhi(u32 sm_base, u32 off, u32 q
         : "=r"(q[0]), "=r"(q[1]), "=r"(q[2]), "=r"(q[3]) : "r"(a));
 }
 
-template <bool USE_BF16, u32 K_DIM = 576u, u32 KV_OFF = 0u, u32 C_OFF = 0u>
+template <bool USE_BF16, u32 K_DIM = 576u, u32 KV_OFF = 0u, u32 C_OFF = 0u, u32 Q_KEEP = (K_DIM >> 6u)>
 static __device__ __forceinline__ void mla64_qk_half(
     const u32 (*q_reg)[4], const mla64_smem& sm, u32 hg, u32 wl, u32 krow, u32 kcol8, u32 g, u32 t
 #if defined(MLA64_KV3)
@@ -169,22 +169,19 @@ static __device__ __forceinline__ void mla64_qk_half(
         attn_ldm_x4_s<128u>(bk, addr);
         u32 b0[2] = {bk[0], bk[2]}, b1[2] = {bk[1], bk[3]};
 #if defined(MLA64_MULTI_ROW)
-        if constexpr (K_STEPS == 9u) {
-            if (k >= 2u) {
-                u32 qh[4];
-                mla64_lds_qhi(sm_base, (k == 2u) ? 75664u : 83856u, qh);
-                attn_mma<USE_BF16>(s0, qh, b0);
-                attn_mma<USE_BF16>(s1, qh, b1);
-            } else {
-                attn_mma<USE_BF16>(s0, q_reg[k + 4u], b0);
-                attn_mma<USE_BF16>(s1, q_reg[k + 4u], b1);
-            }
-        } else
-#endif
-        {
+        if (k + 4u >= Q_KEEP) {
+            u32 qh[4];
+            mla64_lds_qhi(sm_base, 75664u + (k + 4u - Q_KEEP) * 8192u, qh);
+            attn_mma<USE_BF16>(s0, qh, b0);
+            attn_mma<USE_BF16>(s1, qh, b1);
+        } else {
             attn_mma<USE_BF16>(s0, q_reg[k + 4u], b0);
             attn_mma<USE_BF16>(s1, q_reg[k + 4u], b1);
         }
+#else
+        attn_mma<USE_BF16>(s0, q_reg[k + 4u], b0);
+        attn_mma<USE_BF16>(s1, q_reg[k + 4u], b1);
+#endif
         if constexpr (K_STEPS == 9u) {
             if (k == 0u) {
                 attn_ldm_x4_s<256u>(bk, addr);
@@ -386,7 +383,8 @@ static __device__ __forceinline__ void mla64_attend_body(const mla_args& a, mla6
     if (blockIdx.y >= r_groups || blockIdx.x >= a.splits) return;
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
     u32 hg = warp >> 2u, wl = warp & 3u, krow = lane & 15u, kcol8 = lane >> 4u;
-    constexpr u32 Q_KEEP = ((K_DIM >> 6u) == 9u) ? 6u : 8u;
+    // Max zero-spill Q_KEEP: 6 for 576, 5+KV_FMT for 512.
+    constexpr u32 Q_KEEP = ((K_DIM >> 6u) == 9u) ? 6u : (5u + KV_FMT);
     u32 q_reg[Q_KEEP][4];
     {
         u32 r_base = (r_groups - 1u - blockIdx.y) * RG;
@@ -400,14 +398,12 @@ static __device__ __forceinline__ void mla64_attend_body(const mla_args& a, mla6
         }
 #pragma unroll
         for (u32 s = 0u; s < Q_KEEP; s++) { q_reg[s][0] = qt[s][0]; q_reg[s][1] = qt[s][1]; q_reg[s][2] = qt[s][2]; q_reg[s][3] = qt[s][3]; }
-        if constexpr ((K_DIM >> 6u) == 9u) {
 #pragma unroll
-            for (u32 j = 0u; j < 3u; j++) {
-                sm.q_hi[j][0][tid] = qt[6u + j][0];
-                sm.q_hi[j][1][tid] = qt[6u + j][1];
-                sm.q_hi[j][2][tid] = qt[6u + j][2];
-                sm.q_hi[j][3][tid] = qt[6u + j][3];
-            }
+        for (u32 j = 0u; j < (K_DIM >> 6u) - Q_KEEP; j++) {
+            sm.q_hi[j][0][tid] = qt[Q_KEEP + j][0];
+            sm.q_hi[j][1][tid] = qt[Q_KEEP + j][1];
+            sm.q_hi[j][2][tid] = qt[Q_KEEP + j][2];
+            sm.q_hi[j][3][tid] = qt[Q_KEEP + j][3];
         }
     }
 #pragma unroll
@@ -425,10 +421,10 @@ static __device__ __forceinline__ void mla64_attend_body(const mla_args& a, mla6
             bool has_hi = (p0 + 16u < pe), has_next = (p0 + 32u < pe);
             mla64_stage_tile<KV_FMT, K_DIM>(a, sl, pe, nullptr, p0, has_hi, warp, lane, sm);
             prim::block_sync();
-            mla64_qk_half<USE_BF16, K_DIM, 0u, 0u>(q_reg, sm, hg, wl, krow, kcol8, g, t);
+            mla64_qk_half<USE_BF16, K_DIM, 0u, 0u, Q_KEEP>(q_reg, sm, hg, wl, krow, kcol8, g, t);
             if (has_hi) {
                 if constexpr (KV_FMT == 1u) { attn_cp_wait0(); prim::block_sync(); }
-                mla64_qk_half<USE_BF16, K_DIM, 18432u, 16u>(q_reg, sm, hg, wl, krow, kcol8, g, t);
+                mla64_qk_half<USE_BF16, K_DIM, 18432u, 16u, Q_KEEP>(q_reg, sm, hg, wl, krow, kcol8, g, t);
             }
             prim::block_sync();
             u32 sh_rg = (tid >> 7u) / HG_PER_ROW;

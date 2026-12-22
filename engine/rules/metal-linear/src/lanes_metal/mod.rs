@@ -104,6 +104,19 @@ impl Mode {
         }
     }
 
+    /// Every field that shapes the tree.
+    fn parts(self) -> (u8, u32, bool, bool) {
+        match self {
+            Self::SmallK { pair } => (self.tag(), 0, pair, false),
+            Self::SmallN { simds, pair } => (self.tag(), simds, pair, false),
+            Self::WideN {
+                simds,
+                pair,
+                single,
+            } => (self.tag(), simds, pair, single),
+        }
+    }
+
     fn pair(self) -> bool {
         match self {
             Self::SmallK { pair } | Self::SmallN { pair, .. } | Self::WideN { pair, .. } => pair,
@@ -349,6 +362,7 @@ fn gemv_wide_n(
     needs = lanes_metal_needs(self.mode, self.product.m),
     order = Order::PerConfig,
     source = self.product.source(self.tree(), "lanes_metal"),
+    source_key = self.product.source_key(self.variant(), "lanes_metal", self.mode.parts()),
     launches = lanes_metal_launches,
     shape = self.mode.shape(self.product.m, self.product.n),
     load = lanes_metal_load,
@@ -361,6 +375,26 @@ pub(crate) struct LanesMetal {
 }
 
 impl LanesMetal {
+    fn variant(&self) -> Variant {
+        let Product {
+            m,
+            x_form,
+            form,
+            out_form,
+            ..
+        } = self.product;
+        (
+            "lanes_metal",
+            self.mode.kernel_tag(),
+            x_form.name(),
+            form.name(),
+            out_form.name(),
+            0,
+            m,
+            LANES,
+        )
+    }
+
     /// The kernel with the chain's operands and its stores added.
     fn tree(&self) -> Body {
         let Product {
@@ -383,17 +417,7 @@ impl LanesMetal {
                 gemv_wide_n_ir(lanes, if pair { 2 } else { 1 }, x_form, form, out_form)
             }
         };
-        let key: Variant = (
-            "lanes_metal",
-            mode.kernel_tag(),
-            x_form.name(),
-            form.name(),
-            out_form.name(),
-            0,
-            m,
-            LANES,
-        );
-        let mut body = self.product.tree(key, build);
+        let mut body = self.product.tree(self.variant(), build);
         match mode {
             Mode::WideN { single: false, .. } if m == 1 => {
                 let col = Expr::bin(BinOp::Add, Expr::var("col0"), Expr::var("c"));

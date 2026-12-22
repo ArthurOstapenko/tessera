@@ -478,7 +478,7 @@ impl Product {
     }
 
     /// Canonical key over every field affecting `source(tree(), kind)`.
-    pub(crate) fn source_key(
+    pub fn source_key(
         &self,
         variant: Variant,
         kind: &str,
