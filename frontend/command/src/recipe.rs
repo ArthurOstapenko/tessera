@@ -399,6 +399,15 @@ pub(crate) fn render_v2(
         let role = chosen["role"].as_str().unwrap_or("only");
         let _ = writeln!(text, "# variant: {var} ({role})");
     }
+    match chosen["provenance"].as_str() {
+        Some("tested") => {
+            let _ = writeln!(text, "# Tested recipe");
+        }
+        Some("auto") => {
+            let _ = writeln!(text, "# Auto-sized, not tested");
+        }
+        _ => {}
+    }
     if let Some(comps) = chosen["components"].as_object()
         && !comps.is_empty()
     {
@@ -444,9 +453,13 @@ fn render_v2_list(id: &str, raw: &Value) -> String {
         let label = opt["label"].as_str().unwrap_or("");
         let kv = opt["kv_dtype"].as_str().unwrap_or("-");
         let slots = opt["slots"].as_u64().unwrap_or(0);
+        let tag = match opt["provenance"].as_str() {
+            Some("tested") => " tested",
+            _ => "",
+        };
         let _ = writeln!(
             out,
-            "{mark} {var} [{role}] {label} (kv={kv}, slots={slots})"
+            "{mark} {var} [{role}] {label} (kv={kv}, slots={slots}){tag}"
         );
     }
     out

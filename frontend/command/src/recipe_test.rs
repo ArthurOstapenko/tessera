@@ -111,9 +111,42 @@ fn v2_render() {
             let full = |k: &str| !js[k].as_array().unwrap().is_empty();
             assert!(full("options") && full("envelope") && full("layers"));
             let toml = render_v2(&state.bundle, &out, &state.ask, mem, false, false).unwrap();
-            assert!(toml.contains("# class: cuda.sm_120.32g.1x"));
+            assert!(toml.contains("# class: cuda.sm_120.32g.1x") && toml.contains("# variant: k4 (quality)\n# Auto-sized, not tested\n"));
         }
     }
+    // Provenance text, list marker, and launch note.
+    let (m32, ea) = (machine_from(&probe("d"), &flags(""), &state.bundle, Memory::Device).unwrap(), tessera_recipe::v2::Ask::default());
+    let chk = |m: &str, ov: Option<&str>| {
+        let b = tessera_recipe::v2::Bundle { model: vecs["models"][m].clone(), overlays: ov.map(|k| tessera_recipe::v2::OverlayDoc { doc: vecs["overlays"][k].clone(), remote: false }).into_iter().collect(), ..state.bundle.clone() };
+        let o = tessera_recipe::v2::resolve(&b, &[], &m32, &ea).unwrap();
+        (render_v2(&b, &o, &ea, Memory::Device, false, false).unwrap(), render_v2(&b, &o, &ea, Memory::Device, true, false).unwrap())
+    };
+    let ((tt, lt), (td, ld)) = (chk("demo-v21", Some("demo-v21")), chk("demo-det", None));
+    assert!(tt.contains("# variant: k3 (fast)\n# Tested recipe\n") && lt.contains("* k3 [fast] K3 (kv=fp8, slots=4) tested\n") && !lt.contains("K4 (kv=fp8, slots=2) tested"));
+    assert!(!td.contains("Tested recipe") && !td.contains("Auto-sized") && !ld.contains(" tested"));
+    struct Cap(std::sync::Mutex<Vec<String>>);
+    impl tessera_engine::progress::Report for Cap {
+        fn report(&self, _: &tessera_engine::progress::Event) {}
+        fn note(&self, t: &str) { self.0.lock().unwrap().push(t.into()); }
+    }
+    let st = tessera_frontend_settings::read();
+    let cur = crate::machine::v2_machine(&crate::size::specs(&st), None, None, None, st.memory).unwrap();
+    let (step, dl) = (tessera_recipe::v2::classify(&cur).unwrap().ram_step, tessera_testkit::scratch("cmd-v21-launch"));
+    std::fs::create_dir_all(&dl).unwrap();
+    let wf = |f, v: serde_json::Value| std::fs::write(dl.join(f), v.to_string()).unwrap();
+    wf("model.json", serde_json::json!({"schema": "2.1.0", "kind": "model", "model": {"id": "l21", "native_max_model_len": 4096, "min_context": 1024, "target_context": 2048, "max_slots": 4}, "base": {"serve": {"task": "embed"}}, "kv": {"ladder": ["fp8"], "bytes_per_token": {"fp8": 1}}, "variants": [{"name": "k4", "default": true, "weights": {"path": "."}, "size": {"device_bytes": 1024}}]}));
+    wf("overlays.json", serde_json::json!({"schema": "2.1.0", "kind": "overlays", "model_id": "l21", "overlays": {cur.backend: {"scoped": [{"for": {"variant": "k4", "nodes": 1}, "tested": {"variant": "k4", "ram_step": step, "min_room_bytes": 0, "kv_dtype": "fp8", "slots": 1, "kv_cache_tokens": 2048, "max_model_len": 2048}}]}}}));
+    let launch = |fl: &[String]| {
+        let cap = std::sync::Arc::new(Cap(Default::default()));
+        let src = crate::source::Source::open(Some(Origin::Recipe(dl.display().to_string())), tessera_engine::progress::Progress::new(cap.clone())).unwrap();
+        let _ = (src.serve_probe(fl).unwrap(), src.serve_options_ranked(fl, Default::default(), None).unwrap());
+        cap.0.lock().unwrap().clone()
+    };
+    assert!(launch(&[]) == ["tesserax: Tested recipe"] && launch(&argv("--slots 2")) == ["tesserax: Auto-sized, not tested"]);
+    assert_eq!([None, Some(2048), Some(1984)].map(|a| crate::source::launch_note(true, Some(2048), a) == "tesserax: Tested recipe"), [true, true, false]);
+    wf("model.json", serde_json::json!({"schema": "2.1.0", "kind": "model", "model": {"id": "l21n"}, "base": {"serve": {"task": "embed"}}, "variants": [{"name": "fp16", "default": true, "weights": {"path": "."}, "size": {"device_bytes": 1024}}]}));
+    let _ = std::fs::remove_file(dl.join("overlays.json"));
+    assert!(launch(&[]).is_empty());
 }
 
 #[test]

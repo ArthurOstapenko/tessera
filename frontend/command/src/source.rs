@@ -548,6 +548,17 @@ pub(crate) fn open_side(
     }
 }
 
+/// A lowered KV pool is no longer the tested one.
+pub(crate) fn launch_note(tested: bool, pool: Option<i64>, agreed: Option<usize>) -> &'static str {
+    match tested && agreed.is_none_or(|t| Some(t as i64) == pool) {
+        true => "tesserax: Tested recipe",
+        false => "tesserax: Auto-sized, not tested",
+    }
+}
+
+/// The last resolve, and whether its recipe is tested.
+type V2Cache = (v2::Machine, Ask, Recipe, Option<bool>);
+
 /// An opened origin.
 pub struct Source {
     origin: Origin,
@@ -555,7 +566,7 @@ pub struct Source {
     pub profile: Option<String>,
     pub(crate) v2: Option<V2State>,
     v2_machine: Option<v2::Machine>,
-    v2_cache: Mutex<Option<(v2::Machine, Ask, Recipe)>>,
+    v2_cache: Mutex<Option<V2Cache>>,
     pub cache: Option<PathBuf>,
     pub token: Option<String>,
     /// The snapshot directory, for a Hugging Face origin.
@@ -674,7 +685,7 @@ impl Source {
             return Ok(None);
         };
         let ask = v2_ask(&state.ask, rest)?;
-        if let Some((cm, ca, recipe)) = self.v2_cache.lock().expect("v2 cache").as_ref()
+        if let Some((cm, ca, recipe, _)) = self.v2_cache.lock().expect("v2 cache").as_ref()
             && *cm == machine
             && *ca == ask
         {
@@ -683,7 +694,9 @@ impl Source {
         let out = v2::resolve(&state.bundle, &state.extra, &machine, &ask)?;
         let id = state.bundle.model_id().unwrap_or(&state.bundle.source);
         let recipe = v2::require_recipe(&out, id, &ask)?;
-        *self.v2_cache.lock().expect("v2 cache") = Some((machine, ask, recipe.clone()));
+        let provenance = out.raw["chosen"]["provenance"].as_str();
+        let tested = provenance.map(|p| p == "tested");
+        *self.v2_cache.lock().expect("v2 cache") = Some((machine, ask, recipe.clone(), tested));
         Ok(Some(recipe))
     }
 
@@ -801,6 +814,11 @@ impl Source {
                 }
                 Ok(o)
             })?;
+        if let Some((_, _, recipe, Some(tested))) = &*self.v2_cache.lock().expect("v2 cache") {
+            let pool = recipe.serve.get("kv_cache_tokens");
+            let pool = pool.and_then(|v| v.as_integer());
+            self.progress.note(launch_note(*tested, pool, agreed));
+        }
         if early {
             self.files = Files::Whole;
         }
