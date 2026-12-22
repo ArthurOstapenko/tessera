@@ -336,7 +336,7 @@ fn tx_needs(bm: usize, book: u32) -> Needs {
 
 fn tx_load(p: &PickedTrellisTx, _: usize) -> Option<Load> {
     let mut load = grouped_load(&p.site, p.scales, p.bm, true);
-    load.trip.tensor_flops = mma_flops(&p.site, p.bm, p.bm, &load);
+    load.trip.tensor_flops = mma_flops(&p.site, p.bm, 16, &load);
     Some(load)
 }
 

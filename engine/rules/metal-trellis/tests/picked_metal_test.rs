@@ -335,9 +335,9 @@ fn metal_picked_matches_cpu() {
     let mut draws = Noise(53);
     let su_all = draws.tensor(vec![GRP_COUNT, INP]);
     let sv_all = draws.tensor(vec![GRP_COUNT, OUT]);
-    let few =
-        |t: &Tensor, w| Tensor::f32(vec![COUNT, w], t.floats().unwrap()[..COUNT * w].to_vec());
-    let (su_few, sv_few) = (few(&su_all, INP), few(&sv_all, OUT));
+    let few = |t: &Tensor, w, c| Tensor::f32(vec![c, w], t.floats().unwrap()[..c * w].to_vec());
+    let (su_few, sv_few) = (few(&su_all, INP, COUNT), few(&sv_all, OUT, COUNT));
+    let (su7, sv7) = (few(&su_all, INP, 7), few(&sv_all, OUT, 7));
     let signs = draws.tensor(vec![OUT]);
     for side in [1u32, INPUT_SIDE] {
         for (count, mixed, rotated, post, repeat, rows, skew, want_entries) in [
@@ -379,13 +379,21 @@ fn metal_picked_matches_cpu() {
             (GRP_COUNT, true, true, 1, 1, 32, 2, GRP_P1X),
             (COUNT, true, true, 0, 1, 64, 0, PF16_P1X),
             (COUNT, true, true, 2, 2, 40, 1, PF32_P1X),
+            // Seven experts with 1..64 rows hit every tile height.
+            (7, false, true, 0, 1, 228, 3, PF64),
         ] {
             let pmul1x = want_entries.iter().any(|e| e.contains("pmul1x"));
             let (form_name, bytes) = pack_experts_book(count, side, mixed, pmul1x, &mut draws);
             let form = named(form_name).unwrap();
             let g = picked_graph_experts(count, rotated, post, repeat);
             let x = draws.tensor(vec![rows, INP]);
-            let id_vals: Vec<u32> = if skew == 2 {
+            let id_vals: Vec<u32> = if skew == 3 {
+                [1usize, 16, 17, 33, 48, 49, 64]
+                    .into_iter()
+                    .enumerate()
+                    .flat_map(|(e, c)| std::iter::repeat_n(e as u32, c))
+                    .collect()
+            } else if skew == 2 {
                 GRP_IDS.to_vec()
             } else {
                 (0..rows * repeat)
@@ -404,7 +412,9 @@ fn metal_picked_matches_cpu() {
                     .collect()
             };
             let ins = picked_inputs(x, id_vals, [repeat, OUT], post, &mut draws);
-            let (su, sv) = if count == GRP_COUNT {
+            let (su, sv) = if count == 7 {
+                (&su7, &sv7)
+            } else if count == GRP_COUNT {
                 (&su_all, &sv_all)
             } else {
                 (&su_few, &sv_few)

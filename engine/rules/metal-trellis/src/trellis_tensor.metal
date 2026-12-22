@@ -127,8 +127,8 @@ static inline void tm_tx_body(
         turned, ob, r0, nr, tid, os, row_ids, m, ks, p);
 }
 
-#define TM_PICKTX_CALL(K2, BOOK, BM, LUT)                                                        \
-    tm_tx_body<K2, BOOK, true, BM>(                                                              \
+#define TM_PICKTX_CALL(K2, BOOK, BM, H, LUT)                                                     \
+    tm_tx_body<K2, BOOK, true, H>(                                                               \
         xh + ulong(t) * uint(BM) * k, tm_picked_walk<K2>(w, mat, n, k, ob),                      \
         sv, ulong(e) * n, extra, out, n, k, post, cap, turned, ob, 0u, nr, tid,                  \
         scratch.ws, scratch.os, row_ids, LUT)
@@ -150,8 +150,27 @@ static inline void tm_tx_body(
         BODY                                                                                     \
     }
 
+#define TM_PICKTX_LADDER(CALL, A, B, BM, LUT)                                                    \
+    if constexpr ((BM) >= 64u) {                                                                 \
+        if (nr > 48u) { CALL(A, B, BM, 64u, LUT); }                                              \
+        else if (nr > 32u) { CALL(A, B, BM, 48u, LUT); }                                         \
+        else if (nr > 16u) { CALL(A, B, BM, 32u, LUT); }                                         \
+        else { CALL(A, B, BM, 16u, LUT); }                                                       \
+    } else if constexpr ((BM) >= 32u) {                                                          \
+        if (nr > 16u) { CALL(A, B, BM, 32u, LUT); }                                              \
+        else { CALL(A, B, BM, 16u, LUT); }                                                       \
+    } else {                                                                                     \
+        CALL(A, B, BM, 16u, LUT);                                                                \
+    }
+
+#define TM_PICKTX_DYN_CALL(BOOK, ek, BM, H, LUT)                                                 \
+    TM_DISPATCH_K2(BOOK, ek, TM_PICKTX_CALL, BM, H, LUT)
+
+#define TM_PICKTX_BODY(BOOK, BM, LUT)                                                            \
+    TM_PICKTX_LADDER(TM_PICKTX_DYN_CALL, BOOK, ek, BM, LUT)
+
 #define TM_PICKTX_ONE(NAME, BOOK, BM)                                                            \
-    TM_PICKTX_KERNEL(NAME, BOOK, BM, TM_DISPATCH_K2(BOOK, ek, TM_PICKTX_CALL, BM, lut_p))
+    TM_PICKTX_KERNEL(NAME, BOOK, BM, TM_PICKTX_BODY(BOOK, BM, lut_p))
 
 #define TM_PICKTX_SET(TAG, BOOK)                                                                 \
     TM_PICKTX_ONE(tm_picktx16_##TAG##_t, BOOK, 16u)                                              \
@@ -160,8 +179,11 @@ static inline void tm_tx_body(
 
 TM_EACH_BOOK(TM_PICKTX_SET)
 
+#define TM_PICKTX_FIXED_BODY(K2, BOOK, BM, LUT)                                                  \
+    TM_PICKTX_LADDER(TM_PICKTX_CALL, K2, BOOK, BM, LUT)
+
 #define TM_PICKTX_FIXED(NAME, K2, BOOK, BM)                                                      \
-    TM_PICKTX_KERNEL(NAME, BOOK, BM, TM_PICKTX_CALL(K2, BOOK, BM, lut_p);)
+    TM_PICKTX_KERNEL(NAME, BOOK, BM, TM_PICKTX_FIXED_BODY(K2, BOOK, BM, lut_p))
 
 #define TM_PICKTX_FIXED_SET(TAG, KN, K2, BOOK)                                                   \
     TM_PICKTX_FIXED(tm_picktx16_##TAG##_##KN##_t, K2, BOOK, 16u)                                 \

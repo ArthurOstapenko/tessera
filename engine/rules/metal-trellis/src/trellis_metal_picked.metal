@@ -368,7 +368,8 @@ kernel void tm_pick_turn_x(
     uint simd = tid >> 5u, lane = tid & 31u;
     uint col = (blk << 7u) + (lane << 2u);
     float4 sc = tm_load_scale4(su, ulong(b) * k + col, su_mode);
-    for (uint r = simd; r < bm; r += 8u) {
+    uint h = min((nr + 15u) & ~15u, bm);
+    for (uint r = simd; r < h; r += 8u) {
         float4 v = float4(0.0f);
         if (r < nr) {
             uint xr = order[start + r] / repeat;
