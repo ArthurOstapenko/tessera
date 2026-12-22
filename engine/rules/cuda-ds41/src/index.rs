@@ -684,7 +684,7 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         && tune.mx8() != 0
         && tree.chip.starts_with("sm_12");
     let raw_nvf4 = cand_mx8 && !cfg.has_cand && inp.ih == 32 && inp.k_fmt == 4 && tune.mx8() == 2;
-    let radix11 =
+    let radix11_raw =
         if cand_mx8 && !cfg.has_cand && (ctopk == 0 || bs == 8) && max_cols.is_multiple_of(4) {
             let r = tune.radix11() as u8;
             if r == 3 && !raw_nvf4 { 2 } else { r }
@@ -697,7 +697,7 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         && !cfg.has_cand
         && rows >= tune.stream_rows()
         && topk > 0
-        && radix11 != 3
+        && radix11_raw != 3
     {
         let aligned = raw_st.next_multiple_of(st_align);
         if max_cols > aligned && (ctopk == 0 || aligned.is_multiple_of(bs)) {
@@ -730,6 +730,7 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     };
     let batch = rows.clamp(1, tune.score_batch(|| auto_batch));
     let mx8 = cand_mx8 && (cfg.has_cand || batch >= 2);
+    let radix11 = if batch >= 2 || stream_cols > 0 { radix11_raw } else { 0 };
     let score_y = score_grid_y(batch, mx8);
     let nvf4 = mx8 && !cfg.has_cand && inp.ih == 32 && inp.k_fmt == 4 && tune.mx8() == 2;
     let target_ctas: usize = if nvf4 {

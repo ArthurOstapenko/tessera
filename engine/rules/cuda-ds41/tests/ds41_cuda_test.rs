@@ -18,6 +18,7 @@ use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, NVFP4_FORM, Pins, named};
 use tessera_lower::{Compute, Device, Plan, lower};
 use tessera_rule_cases::testing::cuda::{find_step, gb10_dev, mx_dev, pack_wt};
+use tessera_rule_cases::testing::diff_cos;
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::push_node;
@@ -134,14 +135,6 @@ fn fill_bf16(shape: Vec<usize>, rng: &mut Noise, scale: f32) -> Tensor {
     x_pair_of(shape, raw, true).0
 }
 
-fn max_diff(want: &Tensor, got: &Tensor) -> f32 {
-    let (wf, gf) = (want.floats().unwrap(), got.floats().unwrap());
-    wf.iter()
-        .zip(gf)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0, f32::max)
-}
-
 fn idx_ov(want: &Tensor, got: &Tensor, off: usize, k: usize) -> f64 {
     let ws: BTreeSet<usize> = want.indices().unwrap()[off..off + k]
         .iter()
@@ -244,6 +237,8 @@ fn lowers_sm121() {
         let ds = [(Rows, dec_r), (Seqs, 1), (Context, 1_048_576)];
         assert_eq!(idx_of(&[], &ds), idx_of(&["stream_tile=0"], &ds));
     }
+    let one = [(Rows, 1), (Seqs, 1), (Context, 131_072)];
+    assert_eq!(idx_of(&["radix11=2"], &one), idx_of(&["radix11=0"], &one));
     let r32 = [(Rows, 32), (Seqs, 1), (Context, 131_072)];
     assert_eq!(idx_of(&["stream_rows=32"], &r32).0, "tessera_dsi_tiled_mx8");
     assert_eq!((idx_of(&["radix11=1"], &hi).1, idx_of(&["radix11=1"], &sm).1), (24_640, 24_640));
@@ -287,10 +282,7 @@ fn ds41_cuda_parity() {
                     let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
                     let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
                     let got = run.run(&views).unwrap();
-                    let (err, cos) = (
-                        max_diff(&want[0], &got[0]),
-                        cosine_f32(got[0].floats().unwrap(), want[0].floats().unwrap()),
-                    );
+                    let (err, cos) = diff_cos(got[0].floats().unwrap(), want[0].floats().unwrap());
                     let cos_lim = if base == 0 { min_cos } else { min_cos_b48 };
                     assert!(
                         err <= max_err && cos >= cos_lim,
@@ -312,10 +304,7 @@ fn ds41_cuda_parity() {
                     let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
                     let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
                     let got = run.run(&views).unwrap();
-                    let (err, cos) = (
-                        max_diff(&want[0], &got[0]),
-                        cosine_f32(got[0].floats().unwrap(), want[0].floats().unwrap()),
-                    );
+                    let (err, cos) = diff_cos(got[0].floats().unwrap(), want[0].floats().unwrap());
                     assert!(
                         err <= max_err && cos >= min_cos,
                         "{} dec step={step_i} err={err} cos={cos}",
@@ -800,10 +789,7 @@ fn da_merge_parity() {
             let base = run_sp(act, 1);
             for sp in [2u32, 48, 64] {
                 for (i, (w, g)) in base.iter().zip(run_sp(act, sp)).enumerate() {
-                    let (err, cos) = (
-                        max_diff(w, &g),
-                        cosine_f32(g.floats().unwrap(), w.floats().unwrap()),
-                    );
+                    let (err, cos) = diff_cos(g.floats().unwrap(), w.floats().unwrap());
                     assert!(
                         err <= tol && cos >= 0.99999,
                         "merge {} sp={sp} step={i} err={err} cos={cos}",
