@@ -1,6 +1,6 @@
 //! Fused CUDA decode 2-projection ReLU^2 rotated trellis MoE.
 
-use crate::relu2::{group_draft, match_relu2_chain, whole_experts};
+use crate::relu2::{Scales, group_draft, match_relu2_chain, whole_experts};
 use tessera_cuda_rocm_trellis::{dtr_needs, prefill_min_rows};
 use tessera_cuda_trellis_moe::relu2_defers;
 use tessera_device::io::{BLOCK, THREADS, x_accepts};
@@ -38,7 +38,11 @@ const R2_OUT_BF16: u32 = 1 << 3;
 
 tessera_device::device_module!(
     pub(crate) moe_relu2_source,
-    pub(crate) moe_relu2_source_with = Cuda("moe_relu2.kernel", MOE_RELU2, &[crate::RELU2_COMMON])
+    pub(crate) moe_relu2_source_with = Cuda(
+        "moe_relu2.kernel",
+        MOE_RELU2,
+        &[crate::RELU2_COMMON, ("dispatch.cuh", include_str!("dispatch.cuh"))]
+    )
 );
 
 tessera_lower::knob_table! {
@@ -48,6 +52,7 @@ tessera_lower::knob_table! {
     group_min_rows = 2, knob 2..=257;
     dual_ob_min_rows = 48, knob 1..=257;
     up_split_k = 0, knob 0..=8;
+    dn_split_n_log2 = 0, knob 0..=3;
     dual_up, knob 0..=1, unset;
     evict, knob 0..=1, unset;
     bm, knob 4..=8, unset;
@@ -55,6 +60,8 @@ tessera_lower::knob_table! {
     k3_min_blocks, knob 1..=4, unset;
     gen_min_blocks, knob 1..=3, unset;
     group_min_blocks, knob 1..=8, unset;
+    group_warps = 8, knob 1..=32;
+    k2_gen_min_blocks, knob 1..=3, unset;
     k2_max_rows_per_expert = 9, chip "sm_121";
     evict = 1, rows 1..=4, chip "sm_121";
     k2_min_blocks = 2, rows 1..=4, chip "sm_121";
@@ -159,6 +166,11 @@ fn dec_blk_macro(book: u32, k2: u32) -> &'static str {
 }
 
 fn read_min_blocks(tune: &DecodeRelu2Tune, book: u32, k2: u32) -> Option<usize> {
+    if is_k2_form(k2, book)
+        && let Some(v) = tune.k2_gen_min_blocks()
+    {
+        return Some(v);
+    }
     match dec_blk_macro(book, k2) {
         "R2_DEC_K2_BLK" => tune.k2_min_blocks(),
         "R2_DEC_K3_BLK" => tune.k3_min_blocks(),
@@ -208,13 +220,13 @@ fn ids_read_bytes(grouped: bool, total_rows: usize, count: usize, bm: usize) -> 
     (4 * words) as f64
 }
 
-fn grid_launch(args: Vec<Arg>, across: usize, down: usize) -> Vec<Launch> {
+fn grid_launch(args: Vec<Arg>, across: usize, down: usize, threads: usize) -> Vec<Launch> {
     vec![Launch {
         args,
         shape: Shape::Grid {
             across,
             down,
-            threads: THREADS,
+            threads,
         },
     }]
 }
@@ -330,7 +342,8 @@ fn dec_up_source(k: &Relu2DecUp) -> Source {
         defs.push(("R2_CLAMP_BITS", k.clamp_bits as usize));
     }
     push_tune_defs(&mut defs, k.opts);
-    moe_relu2_source_with(entry, defs)
+    defs.extend(k.scales.def());
+    moe_relu2_source_with(k.scales.entry(entry), defs)
 }
 
 /// Fused decode rotated trellis up projection, ReLU^2, and down prep.
@@ -343,7 +356,7 @@ fn dec_up_source(k: &Relu2DecUp) -> Source {
     load = dec_up_load,
     load_key = tessera_lower::load_key((
         (self.rows, self.total_rows, self.hidden, self.ffn, self.count, self.repeat),
-        (self.max_slots, self.active_slots, self.split_k, self.dual_up, self.flags, self.clamp_bits, self.up_form.name(), self.opts),
+        (self.max_slots, self.active_slots, self.split_k, self.dual_up, self.flags, self.clamp_bits, self.up_form.name(), self.opts, self.scales),
     )),
     sizes = [self.rows, self.hidden, self.ffn, self.split_k],
     work = self.max_slots * self.hidden * self.ffn,
@@ -367,6 +380,7 @@ struct Relu2DecUp {
     flags: u32,
     clamp_bits: u32,
     opts: DecOpts,
+    scales: Scales,
     up_form: &'static dyn Stored,
     scale_firsts: [usize; 3],
 }
@@ -377,7 +391,7 @@ fn dec_up_accepts(k: &Relu2DecUp, input: usize, form: &dyn Stored) -> bool {
         0 => x_accepts((k.flags & R2_X_BF16) != 0, form),
         1 => form.name() == "u32",
         2 => form.name() == k.up_form.name(),
-        3..=5 => form.name() == "f32",
+        3..=5 => k.scales.accepts(input - 3, form),
         6 if has_sg => x_accepts((k.flags & R2_SIGNS_IN_BF16) != 0, form),
         _ => false,
     }
@@ -426,6 +440,7 @@ fn dec_up_launches(k: &Relu2DecUp, step: &Step) -> Vec<Launch> {
         ],
         across,
         k.max_slots,
+        THREADS,
     )
 }
 
@@ -450,8 +465,9 @@ fn dec_up_load(k: &Relu2DecUp, _: usize) -> Option<Load> {
         k.up_form.bytes(slots * k.hidden * k.ffn) as f64,
         (elem_bytes((k.flags & R2_X_BF16) != 0) * x_rows * k.hidden) as f64,
         ids_read_bytes(grouped, k.total_rows, k.count, bm),
-        (4 * slots * k.hidden) as f64,
-        (8 * slots * k.ffn) as f64,
+        k.scales.bytes(0, slots * k.hidden),
+        k.scales.bytes(1, slots * k.ffn),
+        k.scales.bytes(2, slots * k.ffn),
     ];
     if mid_bytes > 0.0 {
         reads.push(mid_bytes);
@@ -474,6 +490,9 @@ fn dec_up_load(k: &Relu2DecUp, _: usize) -> Option<Load> {
 }
 
 fn dec_dn_entry(k: &Relu2DecDown) -> (&'static str, bool, usize) {
+    if k.split_n > 1 {
+        return ("r2c_dec_dn_split_k3", true, 0);
+    }
     let names = if k.dual_ob { &DN2_NAMES } else { &DN1_NAMES };
     let k2_smem = if k.dual_ob {
         DEC_DN2_K2_SMEM
@@ -496,11 +515,15 @@ fn dec_dn_entry(k: &Relu2DecDown) -> (&'static str, bool, usize) {
 fn dec_dn_source(k: &Relu2DecDown) -> Source {
     let (entry, k2_gen, _) = dec_dn_entry(k);
     let mut defs = vec![("R2_ONLY_KIND", if k.dual_ob { 3 } else { 2 })];
+    if k.split_n > 1 {
+        defs.push(("R2_DN_SPLIT_N", k.split_n));
+    }
     if k2_gen {
         defs.push(("R2_ONLY_K2_GEN", 1));
     }
     push_tune_defs(&mut defs, k.opts);
-    moe_relu2_source_with(entry, defs)
+    defs.extend(k.scales.def());
+    moe_relu2_source_with(k.scales.entry(entry), defs)
 }
 
 /// Fused decode rotated trellis down projection with direct output store.
@@ -513,13 +536,13 @@ fn dec_dn_source(k: &Relu2DecDown) -> Source {
     load = dec_dn_load,
     load_key = tessera_lower::load_key((
         (self.rows, self.total_rows, self.out_dim, self.ffn, self.count, self.max_slots),
-        (self.active_slots, self.dual_ob, self.flags, self.down_form.name(), self.opts),
+        (self.active_slots, self.dual_ob, self.split_n, self.flags, self.down_form.name(), self.opts, self.scales),
     )),
     sizes = [self.rows, self.out_dim, self.ffn],
     work = self.max_slots * self.out_dim * self.ffn,
     accepts = dec_dn_accepts,
     emits = dec_dn_emits,
-    needs = dtr_needs(dec_dn_entry(self).2),
+    needs = tessera_lower::Needs { group_threads: THREADS / self.split_n, ..dtr_needs(dec_dn_entry(self).2) },
     unproven, pdl,
 )]
 struct Relu2DecDown {
@@ -532,8 +555,10 @@ struct Relu2DecDown {
     max_slots: usize,
     active_slots: usize,
     dual_ob: bool,
+    split_n: usize,
     flags: u32,
     opts: DecOpts,
+    scales: Scales,
     down_form: &'static dyn Stored,
     sv_first: usize,
 }
@@ -541,7 +566,8 @@ struct Relu2DecDown {
 fn dec_dn_accepts(k: &Relu2DecDown, input: usize, form: &dyn Stored) -> bool {
     let has_sg = (k.flags & R2_HAS_SIGNS_OUT) != 0;
     match input {
-        0 | 3 => form.name() == "f32",
+        0 => form.name() == "f32",
+        3 => k.scales.accepts(0, form),
         1 => form.name() == "u32",
         2 => form.name() == k.down_form.name(),
         4 if has_sg => x_accepts((k.flags & R2_SIGNS_OUT_BF16) != 0, form),
@@ -557,26 +583,27 @@ fn dec_dn_launches(k: &Relu2DecDown, step: &Step) -> Vec<Launch> {
     let has_sg = (k.flags & R2_HAS_SIGNS_OUT) != 0;
     let n_ob = k.out_dim / BLOCK;
     let across = if k.dual_ob { n_ob.div_ceil(2) } else { n_ob };
-    grid_launch(
-        vec![
-            step.read(0),
-            step.read(1),
-            step.read(2),
-            Arg::at(step.reads[3], k.sv_first * k.out_dim),
-            step.read(if has_sg { 4 } else { 0 }),
-            step.out(),
-            Arg::count(k.total_rows),
-            Arg::count(k.out_dim),
-            Arg::count(k.ffn),
-            Arg::count(k.count),
-            Arg::count(k.first),
-            Arg::value(&k.opts.k2),
-            Arg::value(&k.opts.book),
-            Arg::value(&k.flags),
-        ],
-        across,
-        k.max_slots,
-    )
+    let mut args = Vec::new();
+    if k.split_n > 1 {
+        args.extend([step.out_at(1), step.out_at(2)]);
+    }
+    args.extend([
+        step.read(0),
+        step.read(1),
+        step.read(2),
+        Arg::at(step.reads[3], k.sv_first * k.out_dim),
+        step.read(if has_sg { 4 } else { 0 }),
+        step.out(),
+        Arg::count(k.total_rows),
+        Arg::count(k.out_dim),
+        Arg::count(k.ffn),
+        Arg::count(k.count),
+        Arg::count(k.first),
+        Arg::value(&k.opts.k2),
+        Arg::value(&k.opts.book),
+        Arg::value(&k.flags),
+    ]);
+    grid_launch(args, across * k.split_n, k.max_slots, THREADS / k.split_n)
 }
 
 fn dec_dn_load(k: &Relu2DecDown, _: usize) -> Option<Load> {
@@ -591,17 +618,24 @@ fn dec_dn_load(k: &Relu2DecDown, _: usize) -> Option<Load> {
         k.down_form.bytes(slots * k.out_dim * k.ffn) as f64,
         (4 * slots * chunks * btab_words(grouped, bm)) as f64,
         ids_read_bytes(grouped, k.total_rows, k.count, bm),
-        (4 * slots * k.out_dim) as f64,
+        k.scales.bytes(0, slots * k.out_dim),
     ];
     if (k.flags & R2_HAS_SIGNS_OUT) != 0 {
         reads.push((elem_bytes((k.flags & R2_SIGNS_OUT_BF16) != 0) * k.out_dim) as f64);
     }
+    let scratch = if k.split_n > 1 {
+        let bytes = (4 * k.total_rows * k.out_dim) as f64;
+        reads.push(bytes);
+        bytes
+    } else {
+        0.0
+    };
     let mut load = Load {
         threads: across * slots * THREADS,
-        group: THREADS,
+        group: THREADS / k.split_n,
         trips: chunks as f64,
         reads,
-        written: (y_elem * k.total_rows * k.out_dim) as f64,
+        written: (y_elem * k.total_rows * k.out_dim) as f64 + scratch,
         flight: 1024.0,
         group_bytes: dec_dn_entry(k).2 as f64,
         ..Load::default()
@@ -679,15 +713,39 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let up_flags = base_up_flags | grp_flags;
     let down_flags = base_down_flags | grp_flags;
-    let btab_len = max_slots * chunks * btab_words(grouped, bm);
+    let counters = max_slots.checked_mul(chunks)?;
+    u32::try_from(counters).ok()?;
+    let btab_len = counters.checked_mul(btab_words(grouped, bm))?;
 
+    let sm120_k3_nano_m1 = sm_arch(&tree.chip) == Some(120)
+        && (m.x_rows, m.total_rows, m.down.count) == (1, 10, 512)
+        && (m.up.k, m.up.n, m.uk2, m.ubook) == (768, 4096, 6, 3)
+        && (m.down.n, m.dk2, m.dbook) == (768, 6, 3);
+    let mut up_split = tune.up_split_k();
+    if sm120_k3_nano_m1 && up_split == 0 {
+        up_split = 1;
+    }
+    let dn_split = if !grouped && !dual_ob && (m.dk2, m.dbook) == (6, 3) {
+        let mut dn_split_log2 = tune.dn_split_n_log2();
+        if sm120_k3_nano_m1
+            && tree
+                .knobs
+                .lookup_at("picked_trellis_relu2_decode", "dn_split_n_log2", &target)
+                .is_none()
+        {
+            dn_split_log2 = 3;
+        }
+        1 << dn_split_log2
+    } else {
+        1
+    };
     let sk_ways = split_k_choices(
         m.up.k,
         chunks,
         active_slots,
         m.total_rows,
         grouped,
-        tune.up_split_k(),
+        up_split,
     );
     let dual_up = match tune.dual_up() {
         Some(v) => v != 0 && grouped && chunks >= 2,
@@ -713,7 +771,9 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             let mut g = group_draft(
                 [m.total_rows, m.down.count, m.down.first, bm],
                 Read::Node(m.down_reads[2]),
-                tune.group_min_blocks().map(|v| v as u32),
+                tune.group_min_blocks(),
+                tune.group_warps(),
+                &tree.chip,
             );
             if multi {
                 g = g.choice(way);
@@ -746,6 +806,7 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 count: m.down.count,
                 repeat: m.up.repeat,
                 first: m.down.first,
+                scales: Scales::of(tree, &[m.up_reads[3], m.up_reads[4], m.down_reads[3]])?,
                 scale_firsts: [m.up.su_first, m.up.sv_first, m.down.su_first],
                 max_slots,
                 active_slots,
@@ -766,8 +827,8 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         );
         if sk > 1 {
             up_draft = up_draft
-                .scratch(sk * m.total_rows * m.up.n)
-                .counters(max_slots * chunks);
+                .scratch(sk.checked_mul(m.total_rows)?.checked_mul(m.up.n)?)
+                .counters(counters);
         }
         if multi {
             up_draft = up_draft.choice(way);
@@ -791,10 +852,12 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 ffn: m.down.k,
                 count: m.down.count,
                 first: m.down.first,
+                scales: Scales::of(tree, &[m.down_reads[4]])?,
                 sv_first: m.down.sv_first,
                 max_slots,
                 active_slots,
                 dual_ob,
+                split_n: dn_split,
                 flags: down_flags,
                 opts: DecOpts {
                     k2: m.dk2,
@@ -807,6 +870,9 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             down_reads,
             out_len,
         );
+        if dn_split > 1 {
+            dn_draft = dn_draft.scratch(out_len).counters(out_len / BLOCK);
+        }
         if multi {
             dn_draft = dn_draft.choice(way);
         }

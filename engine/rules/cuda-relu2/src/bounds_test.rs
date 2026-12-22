@@ -12,7 +12,7 @@ fn knobs_and_bounds() {
     }
     let mut kn = tessera_lower::Knobs::default();
     for (k, v) in [
-        ("picked_trellis_relu2_prefill:up_min_blocks", 3),
+        ("picked_trellis_relu2_prefill:up_min_blocks", 4),
         ("trellis_shared_relu2:evict", 2),
         ("cuda_picked_mxfp4:evict", 3),
         ("cuda_picked_mxfp4:bf16_narrow_n", 1025),

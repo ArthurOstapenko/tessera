@@ -15,7 +15,7 @@ use tessera_lower::{
     lower, rules,
 };
 use tessera_mem::trellis;
-use tessera_rule_cases::testing::cuda::{cuda_runner, cuda_sized, find_step, opt_bf16_x};
+use tessera_rule_cases::testing::cuda::{self, cuda_sized, find_step, opt_bf16_x};
 use tessera_rule_cases::testing::cuda::{ref_out, step_text};
 use tessera_rule_cases::testing::{cuda::without_prefix, names};
 use tessera_run::{Run, open};
@@ -574,7 +574,11 @@ fn r2_source_symbols() {
 }
 
 fn cuda_mx8_runner() -> Option<(Settings, Platform)> {
-    cuda_runner().filter(|(_, gpu)| gpu.mxfp8_tile().is_some())
+    let settings = cuda::cuda_settings()?;
+    if Device::guess(&settings).platform.arch.is_empty() {
+        return None;
+    }
+    cuda::cuda_runner().filter(|(_, gpu)| gpu.mxfp8_tile().is_some())
 }
 
 fn rand_signs(len: usize, rng: &mut Noise) -> Tensor {

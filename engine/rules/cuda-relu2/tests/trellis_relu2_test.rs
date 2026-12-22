@@ -12,13 +12,14 @@ use tessera_interp::{Tensor, run};
 use tessera_lower::form::{Load, named};
 use tessera_lower::{Arg, Compute, Device, Limits, Plan, Platform, Settings, Weight, lower};
 use tessera_mem::trellis;
-use tessera_rule_cases::testing::cuda::{cuda_runner, find_step, step_text};
+use tessera_rule_cases::testing::cuda::{self, find_step, step_text};
 use tessera_rule_cases::testing::{names, scope};
 use tessera_rules as _;
 use tessera_run::open;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 const R2_DEC: &str = "picked_trellis_relu2_decode";
+const R_SK: &str = "picked_trellis_relu2_decode:up_split_k";
 const K2: &str = "trellis_k2_mul1";
 const K3: &str = "trellis_k3_mul1";
 const UP: &str = "picked_trellis_r2_dec_up";
@@ -237,7 +238,10 @@ fn dec_k2_plain_handoff() {
 #[test]
 fn dec_flatten_symbols() {
     let src = include_str!("../src/trellis_relu2/decode.cu");
-    let dec = flatten_local(Backend::Cuda, "moe_relu2.kernel", src, &[RELU2_COMMON]);
+    let dispatch = include_str!("../src/trellis_relu2/dispatch.cuh");
+    let local = [RELU2_COMMON, ("dispatch.cuh", dispatch)];
+    let dec = flatten_local(Backend::Cuda, "moe_relu2.kernel", src, &local);
+    assert!(dec.contains("r2c_dec_dn_split_k3"));
     let fs = [
         "k2_mul1", "k3_mul1", "k4_mul1", "k3_pmcgx", "k4_pmcgx", "gen", "k2_gen",
     ];
@@ -301,6 +305,14 @@ fn run_pair(
     (f(got), f(want))
 }
 
+fn cuda_runner() -> Option<(Settings, Platform)> {
+    let settings = cuda::cuda_settings()?;
+    if Device::guess(&settings).platform.arch.is_empty() {
+        return None;
+    }
+    cuda::cuda_runner()
+}
+
 fn run_dec_parity(form_name: &str, k2: usize, softcap: f32, bf16s: &[bool], cases: &[ParityCase]) {
     let Some((settings, plat)) = cuda_runner() else {
         return;
@@ -340,6 +352,9 @@ fn run_dec_parity(form_name: &str, k2: usize, softcap: f32, bf16s: &[bool], case
             let m = [5 << 5, cm][usize::from(softcap > 0.0)];
             let wf = if bf16 { m } else { 0 };
             assert_eq!(step_flags(&plan, UP) & cm, wf, "{tag}/flags");
+            if let Some(&(_, sk)) = ovs.iter().find(|p| p.0 == R_SK) {
+                assert_eq!(find_step(&plan, UP).kernel.sizes()[3], sk as usize);
+            }
             let iv = (0..rows * 2).map(|i| (i % e) as u32).collect();
             let x = rand(vec![rows, h], 0.4, &mut rng);
             let ins = [x, Tensor::u32(vec![rows, 2], iv)];
@@ -361,7 +376,6 @@ fn dec_cuda_parity() {
     const R_GM: &str = "picked_trellis_relu2_decode:group_min_rows";
     const R_DO: &str = "picked_trellis_relu2_decode:dual_ob_min_rows";
     const R_DU: &str = "picked_trellis_relu2_decode:dual_up";
-    const R_SK: &str = "picked_trellis_relu2_decode:up_split_k";
     let ungrp: &[_] = &[(R_GM, 17), (R_DO, 17), (R_SK, 2)];
     let k2_c = [
         (16, false, ungrp),
@@ -377,6 +391,12 @@ fn dec_cuda_parity() {
     run_dec_parity("trellis_k2p5_pmul1x_f16", 5, 0.0, &[true], &p_c);
     let cap_c: [ParityCase; 3] = [(1, false, &[]), (4, true, &[]), (8, true, &[])];
     run_dec_parity("trellis_k2p5_pmul1x_f16", 5, 16.0, &[false, true], &cap_c);
+    let k3_c: [ParityCase; 3] = [
+        (1, false, &[(R_SK, 1)]),
+        (1, false, &[(R_SK, 2)]),
+        (8, true, &[(R_DU, 0)]),
+    ];
+    run_dec_parity(K3_HALF, 6, 16.0, &[false, true], &k3_c);
     let dual: &[_] = &[(R_DU, 1), (R_DO, 1)];
     for (f, k2) in [
         ("trellis_k2_mul1_f16", 4),
@@ -664,5 +684,245 @@ fn dec_softcap_noncanon_decline() {
         }
         assert!(names(&low(&canon, rows, &dev)).contains(&step));
         assert!(!names(&low(&non, rows, &dev)).contains(&step));
+    }
+}
+
+const K3_HALF: &str = "trellis_k3_pmul1x_f16";
+const SCALES: [&str; 4] = ["su", "sv", "su.down", "sv.down"];
+const MIXED: [&str; 4] = ["f16", "b128_f16", "f32", "f16"];
+const PACKED: [&str; 4] = ["b128_f16", "f16", "f16", "b128_f16"];
+const SMALL_TILE: &[(&str, u64)] = &[
+    ("bm", 32),
+    ("prep_warps", 4),
+    ("group_warps", 1),
+    ("up_min_blocks", 3),
+    ("dn_min_blocks", 3),
+];
+const PF_RULE: &str = "picked_trellis_relu2_prefill";
+const PF_PREP: &str = "picked_trellis_r2_pf_prep";
+const PF_DN: &str = "picked_trellis_r2_pf_down";
+
+fn packed_dev(pl: &Platform, bf16: bool, forms: [&str; 4]) -> Device {
+    let mut d = r2d(pl, [K3_HALF; 2], bf16);
+    for (n, f) in SCALES.into_iter().zip(forms) {
+        d.pins = d.pins.pin(n, named(f).unwrap());
+    }
+    d
+}
+
+fn capped(h: u64, f: u64, experts: u64, top: u64) -> Graph {
+    let mut c = R2Cfg::new(experts, top, h, f, true, true, false);
+    c.softcap = 16.0;
+    ergo_moe_graph(c)
+}
+
+#[test]
+fn k3_packed_scales() {
+    let sm75 = Platform::preset("cuda", "sm_75").unwrap();
+    for (h, f) in [(768, 4096), (4096, 768)] {
+        let g = capped(h, f, 512, 10);
+        for pl in [sm120(), gb10(), sm75.clone()] {
+            let dev = packed_dev(&pl, true, PACKED);
+            for rows in [1, 2, 4, 8, 96, 512, 2048] {
+                let p = low(&g, rows, &dev);
+                assert!(!names(&p).contains(&"widen"), "{h}/{rows}");
+                let pairs: &[(&str, &str)] = if rows <= 8 {
+                    &[(UP, "22"), (DN, "2")]
+                } else {
+                    &[(PF_PREP, "2"), (PF_UP, "5"), (PF_DN, "2")]
+                };
+                for &(s, code) in pairs {
+                    assert_eq!(def_val(&prefix_defs(&p, s), "R2_SCALES"), Some(code));
+                    assert!(entry_of(&p, s).starts_with(&format!("r2s{code}_")));
+                }
+                assert!(rows <= 8 || !find_step(&p, PF_UP).kernel.needs().mxfp8_tile);
+            }
+        }
+    }
+}
+
+#[test]
+fn k3_decode_split_defaults() {
+    let g = capped(768, 4096, 512, 10);
+    for (pl, rows, sp) in [(sm120(), 1, 8), (gb10(), 1, 1), (sm120(), 4, 1)] {
+        let p = low(&g, rows, &packed_dev(&pl, false, MIXED));
+        let tag = format!("{}/r={rows}", pl.arch);
+        assert_dec_picked(&p, Some(rows == 4), &tag);
+        assert!(sp != 8 || find_step(&p, UP).kernel.sizes()[3] == 1, "{tag}");
+        let dn = find_step(&p, DN);
+        assert_eq!(dn.kernel.needs().group_threads, 256 / sp, "{tag}");
+        assert_eq!(entry_of(&p, DN).ends_with("dn_split_k3"), sp > 1, "{tag}");
+    }
+}
+
+#[test]
+fn k3_scale_knobs() {
+    use tessera_lower::Shape;
+    let g = capped(768, 4096, 512, 10);
+    let mut d = packed_dev(&sm120(), false, MIXED);
+    for (r, n, max) in [
+        (R2_DEC, "group_warps", 32),
+        (R2_DEC, "k2_gen_min_blocks", 3),
+        (PF_RULE, "group_warps", 32),
+        (PF_RULE, "prep_warps", 8),
+    ] {
+        let k = format!("{r}:{n}");
+        assert!(d.knobs.set(&k, 0).is_err() && d.knobs.set(&k, max + 1).is_err());
+    }
+    for log in 0..=3 {
+        d.knobs = r2_knobs(R2_DEC, &[("dn_split_n_log2", log)]);
+        let p = low(&g, 1, &d);
+        let (dn, th) = (find_step(&p, DN), 256 >> log);
+        assert_eq!(find_step(&p, UP).kernel.sizes()[3], 1);
+        assert_eq!(dn.launches()[0].shape, Shape::grid((6 << log, 10), th));
+        assert_eq!(dn.kernel.needs().group_threads, th);
+        assert_eq!(dn.kernel.load(0).unwrap().group, th);
+        let lens: Vec<_> = dn.also.iter().map(|a| a.len).collect();
+        assert_eq!(lens, if log == 0 { vec![] } else { vec![7680, 60] });
+        assert_eq!(entry_of(&p, DN).ends_with("dn_split_k3"), log != 0);
+    }
+    d.knobs = r2_knobs(R2_DEC, &[("up_split_k", 2)]);
+    assert_eq!(find_step(&low(&g, 1, &d), UP).kernel.sizes()[3], 2);
+    let dk = [
+        ("group_warps", 17),
+        ("group_min_blocks", 8),
+        ("k2_gen_min_blocks", 2),
+        ("dn_split_n_log2", 2),
+    ];
+    d.knobs = r2_knobs(R2_DEC, &dk);
+    let p = low(&g, 4, &d);
+    let dv =
+        |pl: &tessera_lower::Plan, s, k, w| assert_eq!(def_val(&prefix_defs(pl, s), k), Some(w));
+    assert_eq!(entry_of(&p, GRP), "t544_r2_pf_group");
+    dv(&p, GRP, "R2_PF_GROUP_BLK", "2");
+    assert!(entry_of(&p, DN).ends_with("dn1_k2_gen"));
+    dv(&p, UP, GEN_BLK, "2");
+    dv(&p, UP, "R2_SCALES", "9");
+    d.knobs = r2_knobs(PF_RULE, &[("up_min_blocks", 3), ("dn_min_blocks", 3)]);
+    let big = low(&g, 96, &d);
+    d.knobs = r2_knobs(PF_RULE, SMALL_TILE);
+    let p = low(&g, 96, &d);
+    for (s, k) in [(PF_UP, "R2_PF_UP_BLK"), (PF_DN, "R2_PF_DN_BLK")] {
+        dv(&p, s, k, "3");
+        dv(&big, s, k, "2");
+    }
+    for (s, th, bytes) in [
+        (GRP, 32, 8200),
+        (PF_PREP, 128, 8704),
+        (PF_UP, 256, 28672),
+        (PF_DN, 256, 28672),
+    ] {
+        let st = find_step(&p, s);
+        let nd = st.kernel.needs();
+        assert_eq!((nd.group_threads, nd.group_bytes), (th, bytes));
+        assert_eq!(st.kernel.load(0).unwrap().group, th);
+        assert!(matches!(st.launches()[0].shape, Shape::Grid { threads, .. } if threads == th));
+    }
+    assert!(entry_of(&p, PF_UP) == "r2s2_r2_pf32_up_k2_f16" && !names(&p).contains(&"widen"));
+}
+
+#[test]
+fn k3_exact_matmul_declines() {
+    use tessera_graph::{Composite, NodeId, Region};
+    let dev = packed_dev(&sm120(), false, PACKED);
+    let (mut g, mut rec) = (capped(256, 256, 4, 2), dev.recipe());
+    let sc = tessera_lower::Scoped {
+        at: "layer.0".into(),
+        compute: Some(Compute::Exact),
+        ..Default::default()
+    };
+    rec.scoped.push(sc);
+    let exact = dev.with(&rec);
+    for (i, n) in g.nodes.iter().enumerate() {
+        if n.op != Op::Matmul {
+            continue;
+        }
+        let id = NodeId(i as u32);
+        let r = Region {
+            kind: Composite::Layer,
+            start: id,
+            end: NodeId(id.0 + 1),
+            inputs: n.args.clone(),
+            outputs: vec![id],
+            named: None,
+        };
+        g.regions = vec![r];
+        for rows in [4, 96] {
+            let ns = names(&low(&g, rows, &exact));
+            assert!(!ns.contains(&UP) && !ns.contains(&PF_UP), "{ns:?}");
+        }
+    }
+}
+
+#[test]
+fn cuda_k3_packed_exact() {
+    let Some((settings, plat)) = cuda_runner() else {
+        return;
+    };
+    let (e, h, f, mut rng) = (4, 256, 384, Noise(179));
+    let g = capped(h as u64, f as u64, e as u64, 2);
+    let up = pack_trellis(e, h, f, 6, &mut rng);
+    let dn = pack_trellis(e, f, h, 6, &mut rng);
+    let signs = Tensor::f32(vec![h], [1.0, -1.0].repeat(h / 2));
+    let k3f = named(K3_HALF).unwrap();
+    for lay in [PACKED, MIXED] {
+        let mut sc = Vec::new();
+        for (nm, w) in lay.into_iter().zip([h, f, f, h]) {
+            let fm = named(nm).unwrap();
+            let vals: Vec<_> = (0..e * w).map(|_| 0.04 + rng.draw() * 0.01).collect();
+            let bs = fm.pack(&vals);
+            let t = Tensor::f32(vec![e, w], fm.unpack_all(&bs));
+            sc.push((t, Weight::Packed(fm, bs)));
+        }
+        for (rows, bf16) in [(1, false), (1, true), (4, true), (97, false), (131, true)] {
+            let x = rng.scaled(&[rows, h], false, 0.5);
+            let iv: Vec<_> = (0..2 * rows).map(|i| (i % e) as u32).collect();
+            let ids = Tensor::u32(vec![rows, 2], iv);
+            let eval = |packed, sp| {
+                let mut d = r2d(&plat, [K3_HALF; 2], bf16);
+                if packed {
+                    d = packed_dev(&plat, bf16, lay);
+                    d.knobs = r2_knobs(PF_RULE, SMALL_TILE);
+                }
+                if rows == 1 {
+                    d.knobs = r2_knobs(R2_DEC, &[("up_split_k", 1), ("dn_split_n_log2", sp)]);
+                }
+                let p = low(&g, rows as u64, &d);
+                assert!(sp == 0 || entry_of(&p, DN).ends_with("dn_split_k3"));
+                let hit = if rows < 8 { UP } else { PF_UP };
+                assert!(names(&p).contains(&hit) && !names(&p).contains(&"widen"));
+                let mut r = open(p, &settings).unwrap();
+                for i in [0, 7] {
+                    r.load(i, signs.view()).unwrap();
+                }
+                for (i, b) in [(1, &up), (4, &dn)] {
+                    r.load_weight(i, &Weight::Packed(k3f, b.clone())).unwrap();
+                }
+                for (i, (v, w)) in [2, 3, 5, 6].into_iter().zip(&sc) {
+                    let res = if packed {
+                        r.load_weight(i, w)
+                    } else {
+                        r.load(i, v.view())
+                    };
+                    res.unwrap();
+                }
+                let ins = [x.view(), ids.view()];
+                if sp > 0 {
+                    r.run(&ins).unwrap();
+                }
+                r.run(&ins).unwrap()[0].floats().unwrap().to_vec()
+            };
+            let want = eval(false, 0);
+            assert!(want.len() == rows * 2 * h && l2(&want) > 0.0);
+            assert!(want.iter().all(|v| v.is_finite()));
+            for sp in 0..=if rows == 1 { 3 } else { 0 } {
+                let got = eval(true, sp);
+                let ok = got
+                    .iter()
+                    .zip(&want)
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(ok, "{lay:?}/{rows}/{bf16}/{sp}");
+            }
+        }
     }
 }
