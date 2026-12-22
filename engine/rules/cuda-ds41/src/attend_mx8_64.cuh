@@ -676,8 +676,13 @@ TESSERA_FN void da_tc512_mx8_64_w16(const DaArgs& a, const DaRopeArgs& rp, DaMx8
     if constexpr (OUT_MX8) {
         da64_store_o_mx8<16u>(a, rp, o, st.row, st.h0, gh0, g, t, sw, d_base, tot_l0, tot_l1);
     } else {
+        // An opaque block index frees registers in the loop.
+        u32 block = blockIdx.x;
+        asm volatile("" : "+r"(block));
+        u32 rh = block / a.splits, hb_cnt = a.heads >> 6u;
         da64_store_o<16u>(
-            a, rp, o, st.row, st.h0, gh0, g, t, sw, st.sp, d_base, st.old_m0, st.old_m1, tot_l0, tot_l1);
+            a, rp, o, rh / hb_cnt, (rh % hb_cnt) << 6u, gh0, g, t, sw, block % a.splits, d_base,
+            st.old_m0, st.old_m1, tot_l0, tot_l1);
     }
 }
 
