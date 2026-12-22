@@ -6,9 +6,8 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tessera_engine::Settings;
-use tessera_engine::progress::{Event, Report, State};
-use tessera_engine::sizer;
+use tessera_engine::progress::{Event, Progress, Report, State};
+use tessera_engine::{Memory, Settings, sizer};
 use tessera_recipe::Files;
 use tessera_routes::Model;
 use tessera_tasks::Error;
@@ -65,22 +64,33 @@ impl Run<Option<Origin>> for Size {
             out["boot"] = self::boot(options, &settings)?;
         } else {
             let attic = sizer::attic(&settings);
-            let (sizes, copy, need, avail) = plan(options, &specs, attic, settings.memory)?;
-            out["weights"] = sizes.weights.into();
-            out["kv"] = sizes.kept.into();
-            out["scratch"] = sizes.scratch.into();
-            out["load_copy"] = copy.into();
-            if sizes.ple > 0 {
-                out["ple"] = sizes.ple.into();
+            let (progress, requested) = (options.progress.clone(), options.kv_cache_tokens);
+            let res = plan_from(options, &specs, attic, settings.memory, |kv| {
+                let mut o = source.options(&flags)?;
+                if let Some(tokens) = kv {
+                    o.kv_cache_tokens = Some(tokens);
+                }
+                Ok(o)
+            })?;
+            if let (Some(from), Some(to)) = (requested, res.clamped) {
+                log_clamp(&progress, from, to, res.avail);
+                out["kv_cache_tokens"] = to.into();
             }
-            out["need"] = need.into();
+            out["weights"] = res.sizes.weights.into();
+            out["kv"] = res.sizes.kept.into();
+            out["scratch"] = res.sizes.scratch.into();
+            out["load_copy"] = res.copy.into();
+            if res.sizes.ple > 0 {
+                out["ple"] = res.sizes.ple.into();
+            }
+            out["need"] = res.need.into();
             if attic > 0 {
                 out["attic"] = attic.into();
             }
-            out["fits"] = check_fit(need, avail, sizes.largest, specs.max_buffer)
+            out["fits"] = check_fit(res.need, res.avail, res.sizes.largest, specs.max_buffer)
                 .is_ok()
                 .into();
-            out["headroom"] = (avail as i64 - need as i64).into();
+            out["headroom"] = (res.avail as i64 - res.need as i64).into();
         }
         if !sink.show(Shown::Size(&out)) {
             sink.record(out);
@@ -161,12 +171,216 @@ fn sizing_settings(options: &tessera_serve::start::Options) -> Settings {
     settings
 }
 
-pub(crate) fn preflight(options: tessera_serve::start::Options) -> Result<(), Stop> {
-    let settings = sizing_settings(&options);
-    let specs = specs(&settings);
-    let (sizes, _, need, available) =
-        plan(options, &specs, sizer::attic(&settings), settings.memory)?;
-    check_fit(need, available, sizes.largest, specs.max_buffer)
+/// KV page size in rows from the paged layout.
+pub(crate) fn kv_page_rows() -> usize {
+    tessera_engine::Engine::paged_layout()
+        .page()
+        .expect("paged layout")
+}
+
+/// Available base room, respecting the engine's own budget.
+pub(crate) fn base_room(specs: &Specs, memory: Memory) -> u64 {
+    let live = room(specs);
+    match tessera_engine::device_budget(memory, specs.memory, specs.integrated) {
+        Some(budget) => live.min(budget),
+        None => live,
+    }
+}
+
+/// Dry-run sizing result, with any elastic KV clamp.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PlanResult {
+    pub sizes: sizer::Sizes,
+    pub copy: u64,
+    pub need: u64,
+    pub avail: u64,
+    pub clamped: Option<usize>,
+}
+
+fn eval_sizes(sizes: sizer::Sizes, base: u64, attic: u64, integrated: bool) -> PlanResult {
+    PlanResult {
+        sizes,
+        copy: if integrated { sizes.largest } else { 0 },
+        need: sizes.need(integrated),
+        avail: base.saturating_add(sizes.kept.min(attic)),
+        clamped: None,
+    }
+}
+
+/// Next smaller page-aligned KV pool, at least `floor`.
+fn next_tokens(
+    cur_tokens: usize,
+    floor: usize,
+    page: usize,
+    over: u64,
+    kept: u64,
+    prev_drop: usize,
+) -> Option<(usize, usize)> {
+    if cur_tokens <= floor || kept == 0 {
+        return None;
+    }
+    let est_drop = (u128::from(over) * u128::from(cur_tokens as u64))
+        .div_ceil(u128::from(kept))
+        .min(cur_tokens as u128) as usize;
+    let raw_drop = est_drop.max(prev_drop.saturating_mul(2)).max(page);
+    let drop = raw_drop.div_ceil(page).saturating_mul(page);
+    let next = (cur_tokens.saturating_sub(drop) / page * page).max(floor);
+    (next < cur_tokens).then_some((next, cur_tokens - next))
+}
+
+/// Sizes a plan, clamping KV pages until it fits.
+pub(crate) fn plan_clamped(
+    requested: Option<usize>,
+    max_model_len: usize,
+    base: u64,
+    attic: u64,
+    integrated: bool,
+    elastic: bool,
+    mut measure: impl FnMut(Option<usize>) -> Result<sizer::Sizes, Stop>,
+) -> Result<PlanResult, Stop> {
+    let initial = eval_sizes(measure(requested)?, base, attic, integrated);
+    let Some(start) = requested else {
+        return Ok(initial);
+    };
+    let page = kv_page_rows();
+    let floor = max_model_len.div_ceil(page).saturating_mul(page);
+    if !elastic
+        || initial.need <= initial.avail
+        || initial.sizes.kept == 0
+        || start <= floor
+        || initial.need.saturating_sub(initial.sizes.kept) > initial.avail
+    {
+        return Ok(initial);
+    }
+    let mut cur_tokens = start;
+    let mut cur = initial;
+    let mut prev_drop = 0usize;
+    loop {
+        let over = cur.need - cur.avail;
+        let Some((next, dropped)) =
+            next_tokens(cur_tokens, floor, page, over, cur.sizes.kept, prev_drop)
+        else {
+            return Ok(initial);
+        };
+        let tried = eval_sizes(measure(Some(next))?, base, attic, integrated);
+        if tried.need <= tried.avail {
+            return Ok(PlanResult {
+                clamped: Some(next),
+                ..tried
+            });
+        }
+        if next <= floor {
+            return Ok(initial);
+        }
+        prev_drop = dropped;
+        cur_tokens = next;
+        cur = tried;
+    }
+}
+
+fn log_clamp(progress: &Progress, from: usize, to: usize, avail: u64) {
+    tessera_engine::note!(
+        progress,
+        "tesserax: warning: clamped kv_cache_tokens {from} -> {to} to fit {:.2} GB budget",
+        crate::source::gb(avail),
+    );
+}
+
+pub(crate) fn start_preflight(
+    ranks: &mut tessera_serve::ranks::Ranks,
+    model: &str,
+    settings: &Settings,
+    progress: &Progress,
+) -> Result<Option<tessera_serve::ranks::PeerLink>, Stop> {
+    if !ranks.alone() {
+        ranks
+            .ensure_mentat(model, settings, progress)
+            .map_err(Stop::Failed)?;
+    }
+    ranks.meet_peers(progress).map_err(Stop::Failed)
+}
+
+pub(crate) fn finish_preflight(
+    peer: Option<tessera_serve::ranks::PeerLink>,
+    cfg: &tessera_serve::ranks::RankConfig,
+    local: Result<Option<PlanResult>, Stop>,
+    progress: &Progress,
+) -> Result<Option<usize>, Stop> {
+    let mine = local
+        .as_ref()
+        .ok()
+        .map(|res| (cfg, res.and_then(|r| r.clamped).or(cfg.kv_cache_tokens)));
+    let (res, agreed) = if let Some(link) = peer {
+        let synced = link.exchange_kv(mine);
+        let res = local?;
+        (res, synced.map_err(Stop::Failed)?)
+    } else {
+        let res = local?;
+        (res, res.and_then(|r| r.clamped))
+    };
+    if let (Some(from), Some(to)) = (cfg.kv_cache_tokens, agreed)
+        && to < from
+    {
+        if res.is_some_and(|r| r.clamped == Some(to)) {
+            log_clamp(progress, from, to, res.expect("checked").avail);
+        } else {
+            tessera_engine::note!(
+                progress,
+                "tesserax: warning: clamped kv_cache_tokens {from} -> {to} to match smallest rank"
+            );
+        }
+    }
+    Ok(agreed)
+}
+
+/// Elects, meets peers, sizes if `do_size`, and folds clamped KV.
+pub(crate) fn preflight_ranked(
+    mut first: tessera_serve::start::Options,
+    prepared: tessera_serve::ranks::Ranks,
+    do_size: bool,
+    progress: &Progress,
+    mut build: impl FnMut(
+        &tessera_serve::ranks::Ranks,
+        Option<usize>,
+    ) -> Result<tessera_serve::start::Options, Stop>,
+) -> Result<
+    (
+        Option<usize>,
+        tessera_serve::ranks::Ranks,
+        Option<tessera_serve::start::Options>,
+    ),
+    Stop,
+> {
+    first.ranks.adopt_prepared(prepared);
+    first.ranks.apply_mentat_env().map_err(Stop::Failed)?;
+    if !do_size && first.ranks.alone() {
+        let ranks = first.ranks.detach_prepared();
+        return Ok((None, ranks, Some(first)));
+    }
+    let settings = sizing_settings(&first);
+    let model = first
+        .name
+        .clone()
+        .unwrap_or_else(|| first.model.display().to_string());
+    let cfg = tessera_serve::ranks::RankConfig::from_options(&first);
+    let peer = start_preflight(&mut first.ranks, &model, &settings, progress)?;
+    let ranks = first.ranks.detach_prepared();
+    let (local, kept) = if do_size {
+        let specs = specs(&settings);
+        let attic = sizer::attic(&settings);
+        let local = plan_from(first, &specs, attic, settings.memory, |kv| {
+            build(&ranks, kv)
+        })
+        .and_then(|res| {
+            check_fit(res.need, res.avail, res.sizes.largest, specs.max_buffer)?;
+            Ok(Some(res))
+        });
+        (local, None)
+    } else {
+        (Ok(None), Some(first))
+    };
+    let agreed = finish_preflight(peer, &cfg, local, progress)?;
+    Ok((agreed, ranks, kept))
 }
 
 pub(crate) fn check_fit(
@@ -198,24 +412,42 @@ pub(crate) fn check_room(need: u64, available: u64) -> Result<(), Stop> {
     Ok(())
 }
 
-/// Count bytes without loading the weights.
-fn plan(
-    options: tessera_serve::start::Options,
+fn plan_from(
+    first: tessera_serve::start::Options,
     specs: &Specs,
     attic: u64,
-    memory: tessera_engine::Memory,
-) -> Result<(sizer::Sizes, u64, u64, u64), Stop> {
+    memory: Memory,
+    mut build: impl FnMut(Option<usize>) -> Result<tessera_serve::start::Options, Stop>,
+) -> Result<PlanResult, Stop> {
+    let (requested, floor, elastic) = (
+        first.kv_cache_tokens,
+        first.max_model_len,
+        memory != Memory::Off && first.also.is_empty(),
+    );
+    let mut first = Some(first);
+    let base = base_room(specs, memory);
+    plan_clamped(
+        requested,
+        floor,
+        base,
+        attic,
+        specs.integrated,
+        elastic,
+        |kv| {
+            let options = match first.take() {
+                Some(o) if kv == requested => o,
+                _ => build(kv)?,
+            };
+            measure_plan(options)
+        },
+    )
+}
+
+/// Count bytes without loading the weights.
+fn measure_plan(options: tessera_serve::start::Options) -> Result<sizer::Sizes, Stop> {
     let guard = sizer::sizing();
     crate::task::load(options)?;
-    let sizes = guard.sized();
-    let copy = if specs.integrated { sizes.largest } else { 0 };
-    let base_room = match memory {
-        tessera_engine::Memory::Bytes(budget) => room(specs).min(budget),
-        tessera_engine::Memory::Device | tessera_engine::Memory::Off => room(specs),
-    };
-    let avail = base_room.saturating_add(sizes.kept.min(attic));
-    let need = sizes.need(specs.integrated);
-    Ok((sizes, copy, need, avail))
+    Ok(guard.sized())
 }
 
 /// A step's name, start and seconds once it ends.

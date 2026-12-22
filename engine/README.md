@@ -108,6 +108,7 @@ and tokens.
 <tr><td>&emsp;<a href="rules/rules">rules/</a></td><td>tessera-rules</td><td>Links every lowering rule crate</td></tr>
 <tr><td>&emsp;<a href="rules/tree-attn">tree-attn/</a></td><td>tessera-tree-attn</td><td>Exact tree-topology MLA/GQA/DSA attention, tree-causal masking, and accepted-path KV compaction rules</td></tr>
 <tr><td>&emsp;<a href="rules/tree-kda">tree-kda/</a></td><td>tessera-tree-kda</td><td>CPU and CUDA tree-topology KDA and conv verification kernels</td></tr>
+<tr><td>&emsp;<a href="rules/views">views/</a></td><td>tessera-views</td><td>Portable view, gather, cast, mask and Hadamard rules</td></tr>
 <tr><td>&emsp;<a href="rules/wasm">wasm/</a></td><td>tessera-wasm</td><td>Lowering rules a sandboxed wasm module proposes, over JSON</td></tr>
 <tr><td><a href="settings">settings/</a></td><td>tessera-engine-settings</td><td>Knobs the front end sets once and the engine reads</td></tr>
 <tr><td><a href="speculate">speculate/</a></td><td>tessera-speculate</td><td>Speculative decoders that draft tokens and verify them on a target</td></tr>

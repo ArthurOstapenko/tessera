@@ -29,13 +29,8 @@ fn release() -> Graph {
 
 const SPEC: Spec = Spec {
     name: "minimax_h3_audio",
-    release,
-    parameters: 64_939_353,
-    regions: &[],
-    stepper: None,
-    small: None,
     files: &[(include_str!("manifests/hf.json"), release)],
-    golden: None,
+    ..Spec::new(release, 64_939_353)
 };
 
 suite!("minimax_h3_audio", SPEC);

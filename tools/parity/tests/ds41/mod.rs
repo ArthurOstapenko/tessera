@@ -6,33 +6,26 @@ mod vision_test;
 mod yoco_test;
 
 use tessera_models::ds41::{Config, Moe, program, stepper};
-use tessera_parity::{Spec, Stepper, suite};
+use tessera_parity::{Spec, Stepper, stepped, suite};
 use tessera_trace::Composite::{Attention, Model, Moe as MoeRegion};
 use tessera_trace::Graph;
 
-fn small() -> Graph {
-    program::<Moe>(&Config::ds41_small())
-}
-
-pub fn release() -> Graph {
-    program::<Moe>(&Config::ds41_flash(1, 256))
-}
-
-const STEPPER: Stepper = Stepper {
-    small: || stepper::<Moe>(&Config::ds41_small()),
-    release: || stepper::<Moe>(&Config::ds41_flash(1, 256)),
-    drift: tessera_parity::MLA_DRIFT,
-};
+stepped!(
+    program::<Moe>,
+    stepper::<Moe>,
+    Config::ds41_small(),
+    Config::ds41_flash,
+    (1, 256),
+    256,
+    MLA_DRIFT
+);
 
 const SPEC: Spec = Spec {
     name: "ds41",
-    release,
-    parameters: 551_880_868_976,
     regions: &[(Attention, 40), (MoeRegion, 40), (Model, 1)],
     stepper: Some(STEPPER),
     small: Some(small),
-    files: &[],
-    golden: None,
+    ..Spec::new(release, 551_880_868_976)
 };
 
 suite!("ds41", SPEC);

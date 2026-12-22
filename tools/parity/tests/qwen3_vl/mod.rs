@@ -14,13 +14,8 @@ mod vision {
 
     const SPEC: Spec = Spec {
         name: "qwen3_vl_vision",
-        release,
-        parameters: 406_957_056,
         regions: &[(Attention, 24), (Mlp, 24)],
-        stepper: None,
-        small: None,
-        files: &[],
-        golden: None,
+        ..Spec::new(release, 406_957_056)
     };
 
     suite!("qwen3_vl_vision", SPEC);
@@ -35,13 +30,8 @@ mod text {
 
     const SPEC: Spec = Spec {
         name: "qwen3_vl_text",
-        release,
-        parameters: 1_720_574_976,
         regions: &[(Attention, 28), (Mlp, 28)],
-        stepper: None,
-        small: None,
-        files: &[],
-        golden: None,
+        ..Spec::new(release, 1_720_574_976)
     };
 
     suite!("qwen3_vl_text", SPEC);

@@ -12,13 +12,7 @@ fn release() -> Graph {
 
 const SPEC: Spec = Spec {
     name: "silero_vad",
-    release,
-    parameters: 309_633,
-    regions: &[],
-    stepper: None,
-    small: None,
-    files: &[],
-    golden: None,
+    ..Spec::new(release, 309_633)
 };
 
 suite!("silero_vad", SPEC);

@@ -29,7 +29,7 @@ const OUT: usize = 256;
 const COUNT: usize = 4;
 
 const CAP: f32 = PICK_CAP;
-/// Picked posts, in the order the tests number them.
+/// Picked posts, in test numbering order.
 const POSTS: [PickPost; 9] = [
     Plain,
     Signs,
@@ -48,15 +48,9 @@ fn picked_graph_experts(count: usize, rotated: bool, post: u32, repeat: usize) -
 }
 
 /// Picked experts graph with `[inputs, outputs]` per expert.
-fn picked_graph_sized(
-    io: [usize; 2],
-    count: usize,
-    turned: bool,
-    post: u32,
-    repeat: usize,
-) -> Graph {
-    let [k, n, experts, top_k] = [io[0], io[1], count, repeat].map(|v| v as u64);
-    let post = POSTS[post as usize];
+fn picked_graph_sized(io: [usize; 2], c: usize, turned: bool, p: u32, r: usize) -> Graph {
+    let [k, n, experts, top_k] = [io[0], io[1], c, r].map(|v| v as u64);
+    let post = POSTS[p as usize];
     trellis_pick(&TrellisPick {
         experts,
         top_k,
@@ -97,11 +91,12 @@ fn mixed_takes_fast_entry() {
     for post in [false, true] {
         let plan = plan(&picked(true, post), "trellis_mix_pmcgx", apple());
         assert_eq!(entries(&plan), [MIXED], "post {post}");
-        // The signs ride in the same launch.
         assert_eq!(plan.steps.len(), 1, "post {post}");
         let args = plan.steps[0].kernel.launches(&plan.steps[0]).remove(0).args;
-        assert_eq!(args[13].u32(), Some(0));
-        assert_eq!(args[16].u32(), Some(u32::from(post)));
+        assert_eq!(
+            (args[13].u32(), args[16].u32()),
+            (Some(0), Some(u32::from(post)))
+        );
     }
 }
 
@@ -109,18 +104,18 @@ fn mixed_takes_fast_entry() {
 fn uniform_takes_general_entry() {
     for rotated in [false, true] {
         let plan = plan(&picked(rotated, false), "trellis_k3_pmcgx", apple());
-        let want = if rotated {
-            "tm_pick_pmcgx_k3_t"
-        } else {
-            GENERAL
-        };
+        let want = [GENERAL, "tm_pick_pmcgx_k3_t"][usize::from(rotated)];
         assert_eq!(entries(&plan), [want], "rotated {rotated}");
         let args = plan.steps[0].kernel.launches(&plan.steps[0]).remove(0).args;
-        assert_eq!(args[13].u32(), Some(6));
-        assert_eq!(args[15].u32(), Some(u32::from(rotated)));
+        assert_eq!(
+            (args[13].u32(), args[15].u32()),
+            (Some(6), Some(u32::from(rotated)))
+        );
     }
-    let plain = plan(&picked(false, false), "trellis_mix_pmcgx", apple());
-    assert_eq!(entries(&plain), [GENERAL]);
+    assert_eq!(
+        entries(&plan(&picked(false, false), "trellis_mix_pmcgx", apple())),
+        [GENERAL]
+    );
     let p = plan(&picked(true, false), "trellis_mix_pmul1x_f16", apple());
     assert_eq!(entries(&p), ["tm_pickmix_pmul1xf16_t"]);
 }
@@ -134,8 +129,8 @@ fn prefill_takes_mma() {
     ] {
         let p = plan_rows(&picked(true, post), "trellis_mix_pmcgx", rows, apple());
         assert_eq!(entries(&p), want, "rows={rows}");
-        let needs = p.steps[2].kernel.needs();
-        assert_eq!((needs.group_threads, needs.group_bytes), (256, bytes));
+        let n = p.steps[2].kernel.needs();
+        assert_eq!((n.group_threads, n.group_bytes), (256, bytes));
     }
     for post in [3u32, 4, 6, 7, 8] {
         let g = picked_graph_experts(COUNT, true, post, 1);
@@ -160,9 +155,16 @@ fn prefill_takes_tensor_ops() {
     let classic = device.clone().without(form.suffixed("picked_metal_pf_t"));
     let plan = lower(&picked(true, false), 0, &[(Rows, 256)], &classic).unwrap();
     assert_eq!(entries(&plan), TENSOR);
-    let tx = plan.steps.iter().filter(|s| s.rule == RULE).nth(2).unwrap();
-    let needs = tx.kernel.needs();
-    assert!(needs.tensor_ops);
+    assert!(
+        plan.steps
+            .iter()
+            .filter(|s| s.rule == RULE)
+            .nth(2)
+            .unwrap()
+            .kernel
+            .needs()
+            .tensor_ops
+    );
     // Tensor-op tiers pick BM=64, BM=32, BM=16 by per-expert occupancy.
     for (count, want) in [(4, &TENSOR[..]), (8, &TENSOR32[..]), (16, &TENSOR16[..])] {
         let wide = picked_graph_sized([2048, 2048], count, true, 0, 1);
@@ -190,22 +192,22 @@ fn grouped_decode_select() {
     assert_eq!(entries(&p4), ["tm_pick_group", "tm_pickgrp_pmul1xf16_k2_t"]);
     // Shared PickGroup deduplicates across sibling gate/up projections.
     let ffn = picked_ffn(64, [16, 4, 256, 256], true, true);
-    let ffn_dev = Device::guess(&host()).on(apple()).pinned(
-        Pins::default()
-            .pin("gate", named("trellis_k2_pmul1x_f16").unwrap())
-            .pin("up", named("trellis_k2_pmul1x_f16").unwrap()),
-    );
+    let k2 = named("trellis_k2_pmul1x_f16").unwrap();
+    let ffn_dev = Device::guess(&host())
+        .on(apple())
+        .pinned(Pins::default().pin("gate", k2).pin("up", k2));
     let ffn_plan = lower(&ffn, 0, &[(Rows, 8)], &ffn_dev).unwrap();
     assert_eq!(
-        entries(&ffn_plan)
-            .into_iter()
-            .filter(|&e| e == "tm_pick_group")
-            .count(),
+        entries(&ffn_plan).into_iter().filter(|&e| e == PG).count(),
         1
     );
     // Capped decode posts fuse in grouped, direct, and split-K paths.
-    let pins = Pins::default().pin("codes", named("trellis_mix_pmcgx").unwrap());
-    let dev = Device::guess(&host()).on(apple()).pinned(pins);
+    let dev_for = |f| {
+        Device::guess(&host())
+            .on(apple())
+            .pinned(Pins::default().pin("codes", named(f).unwrap()))
+    };
+    let dev = dev_for("trellis_mix_pmcgx");
     for post in [7u32, 8] {
         let capped = picked_graph_experts(128, true, post, 8);
         let pg = lower(&capped, 0, &[(Rows, 4)], &dev).unwrap();
@@ -216,7 +218,7 @@ fn grouped_decode_select() {
         assert!(pd.steps.iter().all(|s| s.rule != "map"));
         let sk_dev = tuned(&dev, &["picked_trellis_metal:dec_splits=2"]);
         let ps = lower(&capped, 0, &[(Rows, 1)], &sk_dev).unwrap();
-        assert_eq!(entries(&ps), ["tm_pick_sk_pmcgx_t", "tm_pick_reduce"]);
+        assert_eq!(entries(&ps), ["tm_pick_sk_pmcgx_t", RED]);
         let red = ps.steps.iter().filter(|s| s.rule == RULE).nth(1).unwrap();
         let a = red.kernel.launches(red).remove(0).args;
         assert_eq!(
@@ -224,49 +226,66 @@ fn grouped_decode_select() {
             (Some(post), Some(CAP.to_bits()))
         );
     }
+    // Grouped split-K activates only on small-N, large-K shapes when tuned.
+    let k3_dev = dev_for("trellis_k3_pmul1x_f16");
+    let gsk_dev = tuned(&k3_dev, &["picked_trellis_metal:grp_splits=2"]);
+    for (io, want) in [
+        ([7168, 1536], &[PG, "tm_pickgrp_sk_pmul1xf16_k3_t", RED][..]),
+        ([1536, 7168], &[PG, "tm_pickgrp_pmul1xf16_k3_t"][..]),
+    ] {
+        let g = picked_graph_sized(io, 128, true, 0, 10);
+        assert_eq!(
+            entries(&lower(&g, 0, &[(Rows, 16)], &gsk_dev).unwrap()),
+            want
+        );
+    }
+    // Uneven-K grouped split-K lowering for k3 and mixed forms.
+    for (fname, sk) in [
+        ("trellis_k3_pmul1x_f16", "tm_pickgrp_sk_pmul1xf16_k3_t"),
+        ("trellis_mix_pmcgx", "tm_pickgrp_sk_pmcgx_t"),
+    ] {
+        let (b, g) = (
+            dev_for(fname),
+            picked_graph_sized([1408, 512], 8, true, 0, 4),
+        );
+        for k in GRP_SK_KNOBS {
+            let p = lower(&g, 0, &[(Rows, 8)], &tuned(&b, &k)).unwrap();
+            assert_eq!(entries(&p), [PG, sk, RED]);
+        }
+    }
 }
 
-/// Packs `count` expert matrices, mixed or uniform.
-fn pack_experts_book(
-    count: usize,
-    side: u32,
-    mixed: bool,
-    pmul1x: bool,
-    draws: &mut Noise,
-) -> (&'static str, Vec<u8>) {
-    if mixed {
-        let widths: Vec<u32> = (0..count).map(|i| [2u32, 3, 4][i % 3]).collect();
-        let (mut bytes, at) = alloc_mixed(INP, OUT, side, &widths);
-        for (k, pos) in widths.into_iter().zip(at) {
-            let len = INP * OUT * k as usize / 8;
-            bytes[pos..pos + len].copy_from_slice(&codes(len, draws));
-        }
-        let name = ["trellis_mix_pmcgx", "trellis_mix_pmul1x"][usize::from(pmul1x)];
-        return (name, bytes);
+/// Packs `count` expert matrices of shape `[k, n]`.
+fn pack_codes(form: &str, [k, n]: [usize; 2], count: usize, side: u32, d: &mut Noise) -> Vec<u8> {
+    if let Some((k2, _)) = tessera_mem::trellis::parse_form_half(form) {
+        return packed(k, n, side, &codes(count * n * k * k2 as usize / 16, d));
     }
-    let codes = codes(count * OUT * INP * 3 / 8, draws);
-    let name = ["trellis_k3_pmcgx", "trellis_k3_pmul1x"][usize::from(pmul1x)];
-    (name, packed(INP, OUT, side, &codes))
+    let widths: Vec<u32> = (0..count).map(|i| [2u32, 3, 4][i % 3]).collect();
+    let (mut bytes, at) = alloc_mixed(k, n, side, &widths);
+    for (w, pos) in widths.into_iter().zip(at) {
+        bytes[pos..pos + k * n * w as usize / 8].copy_from_slice(&codes(k * n * w as usize / 8, d));
+    }
+    bytes
 }
 
 /// Inputs `x` and ids. The gate joins at `post` 2.
 fn picked_inputs(
     x: Tensor,
     ids: Vec<u32>,
-    [repeat, n]: [usize; 2],
+    [r, n]: [usize; 2],
     post: u32,
-    draws: &mut Noise,
+    d: &mut Noise,
 ) -> Vec<Tensor> {
-    let mut lead = vec![x.shape[0]];
-    if repeat > 1 {
-        lead.push(repeat);
-    }
+    let mut lead = if r > 1 {
+        vec![x.shape[0], r]
+    } else {
+        vec![x.shape[0]]
+    };
     let ids = Tensor::u32(lead.clone(), ids);
     lead.push(n);
-    let gate = draws.tensor(lead);
     let mut ins = vec![x, ids];
     if matches!(post, 2 | 4 | 7) {
-        ins.push(gate);
+        ins.push(d.tensor(lead));
     }
     ins
 }
@@ -294,26 +313,30 @@ fn matches_cpu(settings: &Settings, plan: Plan, g: &Graph, c: Coded, ins: &[Tens
     assert!(err <= 1e-4 * norm, "{case}: error {}", (err / norm).sqrt());
 }
 
+const PG: &str = "tm_pick_group";
+const PT: &str = "tm_pick_turn_x";
+const RED: &str = "tm_pick_reduce";
+const K_MIN: &str = "picked_trellis_metal:grp_split_min_k=256";
 /// Each way's launches, by book.
-const ONE_MIX: &[&str] = &[MIXED];
-const ONE_GEN: &[&str] = &[GENERAL];
-const ONE_P1X: &[&str] = &["tm_pickmix_pmul1x_t"];
-const GRP: &[&str] = &["tm_pick_group", "tm_pickgrp_pmcgx_t"];
-const GRP_GEN: &[&str] = &["tm_pick_group", "tm_pickgrp_gen"];
-const PF16: &[&str] = &["tm_pick_group", "tm_pick_turn_x", "tm_pickmix_pf16_pmcgx_t"];
-const PF32: &[&str] = &["tm_pick_group", "tm_pick_turn_x", "tm_pickmix_pf32_pmcgx_t"];
-const PF64: &[&str] = &["tm_pick_group", "tm_pick_turn_x", "tm_pickmix_pf64_pmcgx_t"];
-const PF32_GEN: &[&str] = &["tm_pick_group", "tm_pick_pf32_gen"];
-const GRP_P1X: &[&str] = &["tm_pick_group", "tm_pickgrp_pmul1x_t"];
-const PF16_P1X: &[&str] = &[
-    "tm_pick_group",
-    "tm_pick_turn_x",
-    "tm_pickmix_pf16_pmul1x_t",
+const GRP: &[&str] = &[PG, "tm_pickgrp_pmcgx_t"];
+const GRP_K3: &[&str] = &[PG, "tm_pickgrp_pmcgx_k3_t"];
+const GRP_GEN: &[&str] = &[PG, "tm_pickgrp_gen"];
+const GRP_P1X: &[&str] = &[PG, "tm_pickgrp_pmul1x_t"];
+const PF16: &[&str] = &[PG, PT, "tm_pickmix_pf16_pmcgx_t"];
+const PF32: &[&str] = &[PG, PT, "tm_pickmix_pf32_pmcgx_t"];
+const PF64: &[&str] = &[PG, PT, "tm_pickmix_pf64_pmcgx_t"];
+const PF32_GEN: &[&str] = &[PG, "tm_pick_pf32_gen"];
+const PF16_P1X: &[&str] = &[PG, PT, "tm_pickmix_pf16_pmul1x_t"];
+const PF32_P1X: &[&str] = &[PG, PT, "tm_pickmix_pf32_pmul1x_t"];
+
+/// Hits nr = 1..4 across 32 rows.
+const GRP_IDS: [u32; 32] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 5, 5, 6,
 ];
-const PF32_P1X: &[&str] = &[
-    "tm_pick_group",
-    "tm_pick_turn_x",
-    "tm_pickmix_pf32_pmul1x_t",
+/// Grouped split-K knobs for uneven K=1408.
+const GRP_SK_KNOBS: [[&str; 2]; 2] = [
+    ["picked_trellis_metal:grp_splits=2", K_MIN],
+    ["picked_trellis_metal:grp_splits=4", K_MIN],
 ];
 
 #[test]
@@ -322,11 +345,6 @@ fn metal_picked_matches_cpu() {
         return;
     };
     const GRP_COUNT: usize = 24;
-    // Hits nr = 1, 2, 3, 4, 5, 7, and 10.
-    const GRP_IDS: [u32; 32] = [
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 5,
-        5, 6,
-    ];
     const TX: [[&str; 2]; 3] = [
         ["tm_picktx16_pmcgx_t", "tm_picktx16_pmul1x_t"],
         ["tm_picktx32_pmcgx_t", "tm_picktx32_pmul1x_t"],
@@ -341,109 +359,91 @@ fn metal_picked_matches_cpu() {
     let signs = draws.tensor(vec![OUT]);
     for side in [1u32, INPUT_SIDE] {
         for (count, mixed, rotated, post, repeat, rows, skew, want_entries) in [
-            (COUNT, true, true, 0, 1, 5usize, 0u8, ONE_MIX),
-            (COUNT, true, true, 1, 1, 5, 0, ONE_MIX),
-            (COUNT, true, true, 2, 2, 5, 0, ONE_MIX),
-            (COUNT, true, false, 0, 1, 5, 0, ONE_GEN),
+            (COUNT, true, true, 0, 1, 5usize, 0u8, &[MIXED][..]),
+            (COUNT, true, true, 1, 1, 5, 0, &[MIXED]),
+            (COUNT, true, true, 2, 2, 5, 0, &[MIXED]),
+            (COUNT, true, false, 0, 1, 5, 0, &[GENERAL]),
             (COUNT, false, true, 1, 2, 5, 0, &["tm_pick_pmcgx_k3_t"]),
-            (COUNT, false, false, 0, 1, 5, 0, ONE_GEN),
+            (COUNT, false, false, 0, 1, 5, 0, &[GENERAL]),
             (GRP_COUNT, true, true, 0, 1, 32, 2, GRP),
             (GRP_COUNT, true, true, 1, 1, 32, 2, GRP),
             (GRP_COUNT, true, true, 2, 4, 8, 2, GRP),
             (GRP_COUNT, true, false, 0, 1, 32, 2, GRP_GEN),
-            (
-                GRP_COUNT,
-                false,
-                true,
-                1,
-                4,
-                8,
-                2,
-                &["tm_pick_group", "tm_pickgrp_pmcgx_k3_t"],
-            ),
+            (GRP_COUNT, false, true, 1, 4, 8, 2, GRP_K3),
             (GRP_COUNT, false, false, 0, 1, 32, 2, GRP_GEN),
             (COUNT, true, true, 0, 1, 64, 0, PF16),
-            // Skewed counts force short tail tiles.
             (COUNT, true, true, 0, 1, 64, 1, PF16),
             (COUNT, true, true, 1, 2, 40, 0, PF32),
             (COUNT, true, true, 2, 2, 40, 0, PF32),
-            // Skewed counts hit all four pf32 TM sizes.
             (COUNT, true, true, 2, 2, 40, 1, PF32),
-            // Uniform K3 codes take the same fast entry.
             (COUNT, false, true, 0, 2, 128, 0, PF64),
-            // One expert spans multiple pf64/tensor-op tiles.
             (COUNT, true, true, 1, 2, 128, 1, PF64),
             (COUNT, true, true, 1, 2, 128, 0, PF64),
             (COUNT, false, false, 0, 1, 80, 0, PF32_GEN),
-            (COUNT, true, true, 2, 2, 5, 0, ONE_P1X),
+            (COUNT, true, true, 2, 2, 5, 0, &["tm_pickmix_pmul1x_t"]),
             (GRP_COUNT, true, true, 1, 1, 32, 2, GRP_P1X),
             (COUNT, true, true, 0, 1, 64, 0, PF16_P1X),
             (COUNT, true, true, 2, 2, 40, 1, PF32_P1X),
-            // Seven experts with 1..64 rows hit every tile height.
             (7, false, true, 0, 1, 228, 3, PF64),
         ] {
             let pmul1x = want_entries.iter().any(|e| e.contains("pmul1x"));
-            let (form_name, bytes) = pack_experts_book(count, side, mixed, pmul1x, &mut draws);
+            let names = [
+                ["trellis_k3_pmcgx", "trellis_k3_pmul1x"],
+                ["trellis_mix_pmcgx", "trellis_mix_pmul1x"],
+            ];
+            let form_name = names[usize::from(mixed)][usize::from(pmul1x)];
+            let bytes = pack_codes(form_name, [INP, OUT], count, side, &mut draws);
             let form = named(form_name).unwrap();
             let g = picked_graph_experts(count, rotated, post, repeat);
             let x = draws.tensor(vec![rows, INP]);
-            let id_vals: Vec<u32> = if skew == 3 {
-                [1usize, 16, 17, 33, 48, 49, 64]
+            let id_vals: Vec<u32> = match skew {
+                3 => [1usize, 16, 17, 33, 48, 49, 64]
                     .into_iter()
                     .enumerate()
                     .flat_map(|(e, c)| std::iter::repeat_n(e as u32, c))
-                    .collect()
-            } else if skew == 2 {
-                GRP_IDS.to_vec()
-            } else {
-                (0..rows * repeat)
-                    .map(|i| {
-                        if skew == 1 {
-                            match i {
-                                0..35 => 0,
-                                35..48 => 1,
-                                48..61 => 2,
-                                _ => 3,
-                            }
-                        } else {
-                            ((i * 3 + 1) % count) as u32
-                        }
-                    })
-                    .collect()
+                    .collect(),
+                2 => GRP_IDS.to_vec(),
+                1 => (0..rows * repeat)
+                    .map(|i| usize::from(i >= 35) + usize::from(i >= 48) + usize::from(i >= 61))
+                    .map(|v| v as u32)
+                    .collect(),
+                _ => (0..rows * repeat)
+                    .map(|i| ((i * 3 + 1) % count) as u32)
+                    .collect(),
             };
             let ins = picked_inputs(x, id_vals, [repeat, OUT], post, &mut draws);
-            let (su, sv) = if count == 7 {
-                (&su7, &sv7)
-            } else if count == GRP_COUNT {
-                (&su_all, &sv_all)
-            } else {
-                (&su_few, &sv_few)
+            let (su, sv) = match count {
+                7 => (&su7, &sv7),
+                GRP_COUNT => (&su_all, &sv_all),
+                _ => (&su_few, &sv_few),
             };
-            let pins = Pins::default().pin("codes", form);
-            let device = Device::guess(&settings).pinned(pins);
-            // A second leg checks tensor-op prefill where available.
+            let device = Device::guess(&settings).pinned(Pins::default().pin("codes", form));
             let mut legs = vec![(
                 device.clone().without(form.suffixed("picked_metal_tx_t")),
                 want_entries.to_vec(),
             )];
-            let fast_pf = want_entries.iter().any(|e| e.starts_with("tm_pickmix_pf"));
-            if device.platform.limits.tensor_ops && fast_pf {
+            if device.platform.limits.tensor_ops
+                && want_entries.iter().any(|e| e.starts_with("tm_pickmix_pf"))
+            {
                 let classic = device.without(form.suffixed("picked_metal_pf_t"));
                 let tier = usize::from(rows * repeat > count * 16)
                     + usize::from(rows * repeat > count * 32);
-                let entry = TX[tier][usize::from(pmul1x)];
-                legs.push((classic, vec!["tm_pick_group", "tm_pick_turn_x", entry]));
+                legs.push((classic, vec![PG, PT, TX[tier][usize::from(pmul1x)]]));
             }
             for (device, want_entries) in legs {
                 let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
-                let case = format!(
-                    "side={side} mixed={mixed} rot={rotated} post={post} rep={repeat} rows={rows}"
-                );
+                let case = format!("s={side} m={mixed} r={rotated} p={post} k={repeat} n={rows}");
                 if device.platform.backend == "metal" {
                     assert_eq!(entries(&plan), want_entries, "{case}");
                 }
-                let coded = (form, &bytes[..], [su, sv, &signs]);
-                matches_cpu(&settings, plan, &g, coded, &ins, &case);
+                matches_cpu(
+                    &settings,
+                    plan,
+                    &g,
+                    (form, &bytes[..], [su, sv, &signs]),
+                    &ins,
+                    &case,
+                );
             }
         }
     }
@@ -453,32 +453,43 @@ fn metal_picked_matches_cpu() {
 type Sizes = ([usize; 2], usize, usize, usize, u32);
 /// Form, sizes, launches and tensor ops.
 type Case<'a> = (&'a str, Sizes, &'a [&'a str], bool);
+/// Runtime knobs and optional row IDs.
+type Extra<'a> = (&'a [&'a str], Option<&'a [u32]>);
 
 /// One rotated picked case, checked against the CPU.
-fn check_case(settings: &Settings, c: Case<'_>, draws: &mut Noise) {
+fn check_case(settings: &Settings, c: Case<'_>, (knobs, ids): Extra<'_>, draws: &mut Noise) {
     let (form_name, ([k, n], count, rows, repeat, post), want, tensor) = c;
     let form = named(form_name).unwrap();
-    let k2 = tessera_mem::trellis::parse_form_half(form_name).unwrap().0 as usize;
     let g = picked_graph_sized([k, n], count, true, post, repeat);
-    let bytes = packed(k, n, INPUT_SIDE, &codes(count * n * k * k2 / 16, draws));
+    let bytes = pack_codes(form_name, [k, n], count, INPUT_SIDE, draws);
     let su = draws.tensor(vec![count, k]);
     let sv = draws.tensor(vec![count, n]);
     let signs = draws.tensor(vec![n]);
     let x = draws.tensor(vec![rows, k]);
-    let ids = (0..rows * repeat).map(|i| ((i * 3 + 1) % count) as u32);
-    let ins = picked_inputs(x, ids.collect(), [repeat, n], post, draws);
-    let pins = Pins::default().pin("codes", form);
+    let ids = match ids {
+        Some(s) => s.to_vec(),
+        None => (0..rows * repeat)
+            .map(|i| ((i * 3 + 1) % count) as u32)
+            .collect(),
+    };
+    let ins = picked_inputs(x, ids, [repeat, n], post, draws);
     let barred = ["picked_metal_tx_t", "picked_metal_pf_t"][usize::from(tensor)];
-    let device = Device::guess(settings)
-        .pinned(pins)
+    let base = Device::guess(settings)
+        .pinned(Pins::default().pin("codes", form))
         .without(form.suffixed(barred));
+    let device = if knobs.is_empty() {
+        base
+    } else {
+        tuned(&base, knobs)
+    };
     let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
-    assert_eq!(entries(&plan), want);
+    let label = format!("{form_name} post={post} knobs={knobs:?} want={want:?}");
+    assert_eq!(entries(&plan), want, "{label}");
     let coded = (form, &bytes[..], [&su, &sv, &signs]);
-    matches_cpu(settings, plan, &g, coded, &ins, &format!("want={want:?}"));
+    matches_cpu(settings, plan, &g, coded, &ins, &label);
 }
 
-/// Every picked way for `form`: decode, split-K, grouped and prefill.
+/// Every picked way for `form`.
 fn check_ways(form: &str, book: &str, seed: u64) {
     let Some(settings) = gpu_runs(Backend::Metal) else {
         return;
@@ -491,14 +502,9 @@ fn check_ways(form: &str, book: &str, seed: u64) {
         _ => None,
     };
     let entry = |kind: &str| format!("tm_{kind}_{book}_t");
-    let (direct, split, grp) = match fixed_k {
-        Some(k) => (
-            format!("tm_pick_{book}_{k}_t"),
-            format!("tm_pick_sk_{book}_{k}_t"),
-            format!("tm_pickgrp_{book}_{k}_t"),
-        ),
-        None => (entry("pickmix"), entry("pick_sk"), entry("pickgrp")),
-    };
+    let pick = |k: &str| fixed_k.map_or_else(|| entry(k), |w| format!("tm_{k}_{book}_{w}_t"));
+    let direct = fixed_k.map_or_else(|| entry("pickmix"), |w| format!("tm_pick_{book}_{w}_t"));
+    let [split, grp, grp_sk] = ["pick_sk", "pickgrp", "pickgrp_sk"].map(pick);
     let fixed_tx = match (book, form.split('_').nth(1)) {
         ("mul1" | "pmul1xf16", Some(k @ ("k2" | "k3" | "k4"))) => Some(k),
         _ => None,
@@ -507,47 +513,44 @@ fn check_ways(form: &str, book: &str, seed: u64) {
         Some(k) if book != "mul1" || kind == "picktx" => format!("tm_{kind}_{book}_{k}_t"),
         _ => entry(kind),
     };
-    let (tx16, tx32, tx64) = (
-        tx_entry("picktx16"),
-        tx_entry("picktx32"),
-        tx_entry("picktx"),
-    );
+    let [tx16, tx32, tx64] = ["picktx16", "picktx32", "picktx"].map(tx_entry);
     let [pf16, pf32, pf64] = ["pf16", "pf32", "pf64"].map(|t| entry(&format!("pickmix_{t}")));
     let mut case = |io, count, rows, repeat, post, want: &[&str], tensor| {
         let c = (form, (io, count, rows, repeat, post), want, tensor);
-        check_case(&settings, c, &mut draws);
+        check_case(&settings, c, (&[], None), &mut draws);
     };
     let extra: &[u32] = if form == "trellis_k4_pmcgx" {
         &[3, 4, 6, 7, 8]
     } else {
         &[]
     };
-    // Direct and grouped decode, plain, ReLU^2, and clamped ReLU^2.
     for post in [0, 5, 8] {
         if post < 8 || extra.contains(&post) {
             case([256, 256], 4, 2, 1, post, &[&direct], false);
-            case([256, 256], 8, 4, 4, post, &["tm_pick_group", &grp], false);
+            case([256, 256], 8, 4, 4, post, &[PG, &grp], false);
         }
     }
-    // Split-K decode across all post modes, including prime-K uneven split.
-    let sk = [&split[..], "tm_pick_reduce"];
+    let sk = [&split[..], RED];
     for &post in [0, 1, 2, 5].iter().chain(extra) {
         case([1408, 512], 8, 1, 8, post, &sk, false);
     }
-    // Half-MMA and Metal 4 tensor-op prefill.
-    fn turned(last: &str) -> [&str; 3] {
-        ["tm_pick_group", "tm_pick_turn_x", last]
-    }
     for &post in [2].iter().chain(extra) {
-        case([256, 256], 4, 64, 1, post, &turned(&pf16), false);
+        case([256, 256], 4, 64, 1, post, &[PG, PT, &pf16], false);
     }
     for &post in [5].iter().chain(extra) {
-        case([256, 256], 4, 80, 1, post, &turned(&pf32), false);
-        case([256, 256], 4, 200, 1, post, &turned(&pf64), false);
+        case([256, 256], 4, 80, 1, post, &[PG, PT, &pf32], false);
+        case([256, 256], 4, 200, 1, post, &[PG, PT, &pf64], false);
         if tensor_ops {
-            case([256, 256], 4, 64, 1, post, &turned(&tx16), true);
-            case([256, 256], 4, 80, 1, post, &turned(&tx32), true);
-            case([256, 256], 4, 200, 1, post, &turned(&tx64), true);
+            case([256, 256], 4, 64, 1, post, &[PG, PT, &tx16], true);
+            case([256, 256], 4, 80, 1, post, &[PG, PT, &tx32], true);
+            case([256, 256], 4, 200, 1, post, &[PG, PT, &tx64], true);
+        }
+    }
+    let gsk = [PG, &grp_sk[..], RED];
+    for knobs in GRP_SK_KNOBS {
+        for &post in [0, 1, 2, 5].iter().chain(extra) {
+            let c = (form, ([1408, 512], 8, 8, 4, post), &gsk[..], false);
+            check_case(&settings, c, (&knobs, Some(&GRP_IDS)), &mut draws);
         }
     }
 }
@@ -569,6 +572,7 @@ fn mul1_split_matches_cpu() {
 #[test]
 fn pmul1x_f16_matches_cpu() {
     check_ways("trellis_k4_pmul1x_f16", "pmul1xf16", 0x9f16_0004);
+    check_ways("trellis_k3_pmul1x_f16", "pmul1xf16", 0x9f16_0006);
     check_ways("trellis_k2_pmul1x_f16", "pmul1xf16", 0x9f16_0002);
     check_ways("trellis_k4p5_pmul1x_f16", "pmul1xf16", 0x9f16_0009);
     check_ways("trellis_k2p5_pmul1x_f16", "pmul1xf16", 0x9f16_0005);
@@ -579,22 +583,50 @@ fn pmul1x_f16_matches_cpu() {
 }
 
 #[test]
+fn grp_sk_matches_cpu() {
+    let Some(settings) = gpu_runs(Backend::Metal) else {
+        return;
+    };
+    let mut draws = Noise(0x9f16_5c00);
+    // In-rank (nr=1..4) plus off-rank (>= count=8) IDs.
+    let mut off_ids = GRP_IDS;
+    (off_ids[4], off_ids[7], off_ids[13]) = (8, 99, 8);
+    let mix = [PG, "tm_pickgrp_sk_pmcgx_t", RED];
+    let k3 = [PG, "tm_pickgrp_sk_pmul1xf16_k3_t", RED];
+    for knobs in GRP_SK_KNOBS {
+        for post in [0, 1, 2, 5] {
+            for (form, want, ids) in [
+                ("trellis_mix_pmcgx", &mix[..], &GRP_IDS[..]),
+                ("trellis_k3_pmul1x_f16", &k3[..], &off_ids[..]),
+            ] {
+                let c = (form, ([1408, 512], 8, 8, 4, post), want, false);
+                check_case(&settings, c, (&knobs, Some(ids)), &mut draws);
+            }
+        }
+    }
+}
+
+#[test]
 fn compact_scales() {
     use tessera_rule_cases::testing::trellis::{MoeSpec, low, moe_graph, set_knobs};
     use tessera_rule_cases::testing::{check_compact_parity, compact_scale_pins};
-    let (spec, fname) = (
-        MoeSpec {
-            bf16_io: false,
-            ..MoeSpec::default()
-        },
-        "trellis_k3_mul1",
-    );
-    let g = moe_graph(spec, None);
+    let spec = MoeSpec {
+        bf16_io: false,
+        ..Default::default()
+    };
+    let (fname, g) = ("trellis_k3_mul1", moe_graph(spec, None));
     let base = Device::guess(&host()).pinned(compact_scale_pins(fname, false));
+    let gsk = [
+        "group_min_rows=4",
+        "pf_min_rows=64",
+        "grp_splits=2",
+        "grp_split_min_k=256",
+    ];
     let cases: &[(usize, &str, &[&str])] = &[
         (1, RULE, &["dec_splits=1", "group_min_rows=16"]),
         (1, RULE, &["dec_splits=2", "group_min_rows=16"]),
         (8, RULE, &["group_min_rows=4", "pf_min_rows=64"]),
+        (8, RULE, &gsk),
         (64, RULE, &["pf_min_rows=16", "pf_density=1"]),
     ];
     for tx in [false, true] {
@@ -618,6 +650,6 @@ fn compact_scales() {
     check_compact_parity(&(settings.clone(), plat.clone()), spec, fname, cases);
     if plat.limits.tensor_ops {
         plat.limits.tensor_ops = false;
-        check_compact_parity(&(settings, plat), spec, fname, &cases[3..]);
+        check_compact_parity(&(settings, plat), spec, fname, &cases[4..]);
     }
 }

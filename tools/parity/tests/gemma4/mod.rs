@@ -4,7 +4,7 @@ mod config_test;
 
 use tessera_models::Stack;
 use tessera_models::gemma4::{Config, program, stepper};
-use tessera_parity::{DRIFT, Spec, Stepper, suite};
+use tessera_parity::{Spec, Stepper, stepped, suite};
 use tessera_trace::Composite::{Attention, Mlp, Model};
 use tessera_trace::{Graph, Linear};
 
@@ -29,29 +29,23 @@ fn sizes(max_seqs: u64, max_context: u64) -> Config {
     }
 }
 
-fn small() -> Graph {
-    program::<Linear>(&tessera_models::gemma4::small())
-}
-
-fn release() -> Graph {
-    program::<Linear>(&sizes(1, 1024))
-}
-
-const STEPPER: Stepper = Stepper {
-    small: || stepper::<Linear>(&tessera_models::gemma4::small()),
-    release: || stepper::<Linear>(&sizes(1, 1024)),
-    drift: DRIFT,
-};
+stepped!(
+    program::<Linear>,
+    stepper::<Linear>,
+    tessera_models::gemma4::small(),
+    sizes,
+    (1, 1024),
+    1024,
+    DRIFT
+);
 
 const SPEC: Spec = Spec {
     name: "gemma4",
-    release,
-    parameters: 7_463_013_418,
     regions: &[(Attention, 42), (Mlp, 42), (Model, 1)],
     small: Some(small),
     stepper: Some(STEPPER),
     files: &[(include_str!("manifests/hf.json"), release)],
-    golden: None,
+    ..Spec::new(release, 7_463_013_418)
 };
 
 suite!("gemma4", SPEC);

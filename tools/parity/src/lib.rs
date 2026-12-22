@@ -14,7 +14,8 @@ pub mod plain;
 pub mod yolo26;
 
 pub use bounded::{
-    bounded_bias_gate, bounded_check_mla_plan, bounded_check_presets, bounded_check_rewrite_guards,
+    assert_logits_exact, bounded_bias_gate, bounded_bias_reupload, bounded_check_mla_plan,
+    bounded_check_presets, bounded_check_qsa_prune, bounded_check_rewrite_guards,
     bounded_compact_batch, bounded_compact_nope, bounded_reuse_prefix, frame,
 };
 pub use col_scale::check_col_scale;
@@ -68,6 +69,22 @@ pub struct Spec {
     pub golden: Option<Golden>,
 }
 
+impl Spec {
+    /// A spec with only a release graph, named beside it.
+    pub const fn new(release: fn() -> Graph, parameters: u64) -> Spec {
+        Spec {
+            name: "",
+            release,
+            parameters,
+            regions: &[],
+            small: None,
+            stepper: None,
+            files: &[],
+            golden: None,
+        }
+    }
+}
+
 /// Step graphs: one beside `small`, one at release sizes.
 pub struct Stepper {
     pub small: fn() -> Graph,
@@ -110,22 +127,23 @@ pub fn interpreted(g: &Graph, weights: &[Tensor], seqs: usize, tokens: &[u32]) -
 /// A manifest's text and the graph its file feeds.
 pub type Manifest = (&'static str, fn() -> Graph);
 
-/// A decoder's graphs: `decoder!(HeadNorm, Mlp, small config, release config fn)`.
+/// Graphs: `stepped!(program, stepper, small, release, sizes, step, drift)`.
 #[macro_export]
-macro_rules! decoder {
-    ($norm:ty, $mlp:ty, $small:expr, $release:expr) => {
-        fn small() -> Graph {
-            program::<$norm, $mlp>(&$small)
+macro_rules! stepped {
+    ($program:expr, $stepper:expr, $small:expr, $release:expr, $sizes:expr, $step:expr, $drift:ident) => {
+        pub fn small() -> Graph {
+            $program(&$small)
         }
 
-        fn release() -> Graph {
-            program::<$norm, $mlp>(&$release(8, 40_960))
+        pub fn release() -> Graph {
+            let (seqs, context) = $sizes;
+            $program(&$release(seqs, context))
         }
 
         const STEPPER: Stepper = Stepper {
-            small: || stepper::<$norm, $mlp>(&$small),
-            release: || stepper::<$norm, $mlp>(&$release(1, 1024)),
-            drift: $crate::DRIFT,
+            small: || $stepper(&$small),
+            release: || $stepper(&$release(1, $step)),
+            drift: $crate::$drift,
         };
     };
 }

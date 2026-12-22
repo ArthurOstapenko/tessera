@@ -29,23 +29,7 @@ TESSERA_FN void hc_cp_wait2() {
     asm volatile("cp.async.wait_group 2;\n" ::: "memory");
 #endif
 }
-
-TESSERA_FN uint4 hc_pack_x8(float4 v0, float4 v1) {
-    return make_uint4(
-        mma::f32x2_to_bf16x2(v0.x, v0.y), mma::f32x2_to_bf16x2(v0.z, v0.w),
-        mma::f32x2_to_bf16x2(v1.x, v1.y), mma::f32x2_to_bf16x2(v1.z, v1.w));
-}
 #endif
-
-TESSERA_FN uint4 hc_pack_mma8(float4 v0, float4 v1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    return hc_pack_x8(v0, v1);
-#else
-    return make_uint4(
-        prim::to_fp16x2(v0.x, v0.y), prim::to_fp16x2(v0.z, v0.w),
-        prim::to_fp16x2(v1.x, v1.y), prim::to_fp16x2(v1.z, v1.w));
-#endif
-}
 
 TESSERA_FN float hc_sig(float x) { return 1.0f / (1.0f + expf(-x)); }
 
@@ -296,9 +280,9 @@ union alignas(16) hum_smem {
     float out[64][132];
 };
 
-template <bool DOWN_BF16>
+template <bool DOWN_BF16, bool W_Q8 = false>
 TESSERA_FN void hc_up_mix_body(
-    const void* __restrict__ down_p, const u16* __restrict__ w_up, const void* __restrict__ hn_p,
+    const void* __restrict__ down_p, const void* __restrict__ w_up, const void* __restrict__ hn_p,
     void* __restrict__ out_p, u32 m, u32 hidden, u32 k, bool hn_bf16, bool out_bf16, hum_smem& sm) {
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 g = lane >> 2u, t = lane & 3u, wm = warp >> 2u, wn = warp & 3u;
@@ -309,6 +293,10 @@ TESSERA_FN void hc_up_mix_body(
 
     u32 c0 = bx << 5u, r0 = by << 6u, n_base = wn << 5u, m_base = wm << 5u;
     u32 steps = (k + 63u) >> 6u, tr = tid >> 3u, tc = tid & 7u, tsw = hc_swiz(tr, tc, 7u);
+    u32 ng = k >> 5u, wr_loc = tid >> 1u, half = tid & 1u;
+    u64 q8_row = u64(wr_loc >> 5u) * u64(hidden) + u64(c0 + (wr_loc & 31u));
+    const u8* w_q8 = static_cast<const u8*>(w_up);
+    const u16* w_bf = static_cast<const u16*>(w_up);
     bool x_ok0 = (r0 + tr < m), x_ok1 = (r0 + tr + 32u < m);
     u32 xr0 = x_ok0 ? (r0 + tr) : (m - 1u), xr1 = x_ok1 ? (r0 + tr + 32u) : (m - 1u);
 
@@ -323,21 +311,24 @@ TESSERA_FN void hc_up_mix_body(
         u32 kk = (s_idx << 6u) + (tc << 3u);
         bool k_ok = kk < k;
         u32 k_off = k_ok ? kk : 0u;
+        if constexpr (!W_Q8) {
 #pragma unroll
-        for (u32 h = 0u; h < 4u; h++) {
-            u64 w_row = u64(h) * u64(hidden) + u64(c0 + tr);
-            hc_cp16(&sm.k.sw[st][(h << 5u) + tr][tsw], w_up + w_row * k + k_off, k_ok);
+            for (u32 h = 0u; h < 4u; h++) {
+                u64 w_row = u64(h) * u64(hidden) + u64(c0 + tr);
+                hc_cp16(&sm.k.sw[st][(h << 5u) + tr][tsw], w_bf + w_row * k + k_off, k_ok);
+            }
         }
         if constexpr (DOWN_BF16) {
             const u16* x = static_cast<const u16*>(down_p);
             hc_cp16(&sm.k.sx[st][tr][tsw], x + u64(xr0) * k + k_off, x_ok0 && k_ok);
             hc_cp16(&sm.k.sx[st][tr + 32u][tsw], x + u64(xr1) * k + k_off, x_ok1 && k_ok);
         }
-        matmul::cp_commit();
+        if constexpr (!W_Q8 || DOWN_BF16) matmul::cp_commit();
     };
 
     if (steps > 0u) {
         issue_tile(0u, 0u);
+        if constexpr (W_Q8) hc_q8_store(sm.k.sw[0], wr_loc, half, hc_q8_fetch(w_q8, q8_row, ng, half));
         if constexpr (!DOWN_BF16) {
             u32 kk = tc << 3u;
             bool k_ok = kk < k;
@@ -361,14 +352,23 @@ TESSERA_FN void hc_up_mix_body(
     for (u32 s = 0u; s < steps; s++) {
         u32 st = s & 1u, nxt = st ^ 1u;
         bool has_nxt = (s + 1u < steps);
-        if (has_nxt) {
-            issue_tile(nxt, s + 1u);
-            matmul::cp_wait1();
-        } else {
-            matmul::cp_wait0();
+        if constexpr (!W_Q8 || DOWN_BF16) {
+            if (has_nxt) {
+                issue_tile(nxt, s + 1u);
+                matmul::cp_wait1();
+            } else {
+                matmul::cp_wait0();
+            }
         }
         prim::block_sync();
 
+        HcQ8Raw qw;
+        if constexpr (W_Q8) {
+            if (has_nxt) qw = hc_q8_fetch(w_q8, q8_row, ng, ((s + 1u) << 1u) + half);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+            if (has_nxt) hc_q8_store(sm.k.sw[nxt], wr_loc, half, qw);
+#endif
+        }
         float4 xv00 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), xv01 = xv00, xv10 = xv00, xv11 = xv00;
         u32 kn = ((s + 1u) << 6u) + (tc << 3u);
         bool kn_ok = has_nxt && (kn < k);
@@ -395,6 +395,9 @@ TESSERA_FN void hc_up_mix_body(
         hc_mma_tile<4u, 2u, 32u, 7u>(sm.k.sx[st], sm.k.sw[st], m_base, n_base, lane, acc);
 
 #if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700)
+        if constexpr (W_Q8) {
+            if (has_nxt) hc_q8_store(sm.k.sw[nxt], wr_loc, half, qw);
+        }
         if constexpr (!DOWN_BF16) {
             if (has_nxt) {
                 hc_write_pack_pair(
@@ -893,21 +896,23 @@ TESSERA_FN void hc_up_mix_dec_body(
             flags);                                                                               \
     }
 
-#define HC_UP_DEF(NAME, DB)                                                                       \
+#define HC_UP_DEF(NAME, DB, Q8)                                                                   \
     extern "C" __global__ __launch_bounds__(HCM_THREADS, HCM_GROUPS) void NAME(                   \
-        const void* __restrict__ down_p, const u16* __restrict__ w_up,                            \
+        const void* __restrict__ down_p, const void* __restrict__ w_up,                           \
         const void* __restrict__ hn_p, void* __restrict__ out_p, u32 m, u32 hidden, u32 k,        \
         u32 flags) {                                                                              \
         TESSERA_PDL(); __shared__ hum_smem sm;                                                    \
-        hc_up_mix_body<DB>(                                                                       \
+        hc_up_mix_body<DB, Q8>(                                                                   \
             down_p, w_up, hn_p, out_p, m, hidden, k, (flags & 2u) != 0u, (flags & 4u) != 0u,      \
             sm);                                                                                  \
     }
 
 HC_DOWN_INJ_DEF(cuda_hc_down_inject_bf16, true)
 HC_DOWN_INJ_DEF(cuda_hc_down_inject_f32, false)
-HC_UP_DEF(cuda_hc_up_mix_f32, false)
-HC_UP_DEF(cuda_hc_up_mix_bf16, true)
+HC_UP_DEF(cuda_hc_up_mix_f32, false, false)
+HC_UP_DEF(cuda_hc_up_mix_bf16, true, false)
+HC_UP_DEF(cuda_hc_up_mix_q8_f32, false, true)
+HC_UP_DEF(cuda_hc_up_mix_q8_bf16, true, true)
 
 #ifndef HCM_DEC_GROUPS
 #define HCM_DEC_GROUPS HCM_GROUPS

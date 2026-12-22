@@ -87,6 +87,11 @@ fn ref_vision(c: &VisionConfig, g: &Graph, ws: &[Tensor], pat: &[f32]) -> Vec<f3
             .position(|w| PathSeg::dotted(&w.path) == nm);
         ws[i.unwrap()].floats().unwrap()
     };
+    // `nm` and its `nm_bias`.
+    let affine = |x: &[f32], k: usize, nm: &str| {
+        let bias = wf(&format!("{nm}_bias"));
+        ref_mm(x, k, wf(nm), Some(bias))
+    };
     let (vh, vw, np) = (4usize, 5usize, 20usize);
     let (vd, vi, hn) = (c.hidden as usize, c.intermediate as usize, c.heads as usize);
     let (vhd, od, rf) = (
@@ -103,12 +108,7 @@ fn ref_vision(c: &VisionConfig, g: &Graph, ws: &[Tensor], pat: &[f32]) -> Vec<f3
     for l in 0..c.depth as usize {
         let p = format!("blocks.{l}");
         let h = ref_rms(&x, vd, wf(&format!("{p}.norm1")), c.eps);
-        let qkv = ref_mm(
-            &h,
-            vd,
-            wf(&format!("{p}.wqkv")),
-            Some(wf(&format!("{p}.wqkv_bias"))),
-        );
+        let qkv = affine(&h, vd, &format!("{p}.wqkv"));
         let (mut q, mut k, mut v) = (vec![0.0; np * vd], vec![0.0; np * vd], vec![0.0; np * vd]);
         for i in 0..np {
             let s = &qkv[i * 3 * vd..(i + 1) * 3 * vd];
@@ -153,12 +153,7 @@ fn ref_vision(c: &VisionConfig, g: &Graph, ws: &[Tensor], pat: &[f32]) -> Vec<f3
                 }
             }
         }
-        let ao = ref_mm(
-            &o,
-            vd,
-            wf(&format!("{p}.wo")),
-            Some(wf(&format!("{p}.wo_bias"))),
-        );
+        let ao = affine(&o, vd, &format!("{p}.wo"));
         x.iter_mut().zip(&ao).for_each(|(a, b)| *a += *b);
         let h2 = ref_rms(&x, vd, wf(&format!("{p}.norm2")), c.eps);
         let gu = ref_mm(&h2, vd, wf(&format!("{p}.mlp_w1")), None);
@@ -181,7 +176,7 @@ fn ref_vision(c: &VisionConfig, g: &Graph, ws: &[Tensor], pat: &[f32]) -> Vec<f3
             }
         }
     }
-    let mut a1 = ref_mm(&uf, vd * 9, wf("aligner.w1"), Some(wf("aligner.w1_bias")));
+    let mut a1 = affine(&uf, vd * 9, "aligner.w1");
     for v in &mut a1 {
         let z = *v * std::f32::consts::FRAC_1_SQRT_2;
         let t = 1.0 / (1.0 + 0.327_591_1 * z.abs());
@@ -190,7 +185,12 @@ fn ref_vision(c: &VisionConfig, g: &Graph, ws: &[Tensor], pat: &[f32]) -> Vec<f3
             * t;
         *v = 0.5 * *v * (1.0 + (1.0 - p * (-z * z).exp()).copysign(z));
     }
-    ref_mm(&a1, od, wf("aligner.w2"), Some(wf("aligner.w2_bias")))
+    affine(&a1, od, "aligner.w2")
+}
+
+/// The interpreter's first output.
+fn first(g: &Graph, ws: &[Tensor], ins: &[Tensor]) -> Vec<f32> {
+    run(g, ws, 0, ins).unwrap()[0].floats().unwrap().to_vec()
 }
 
 /// Checks DS4.1 vision graph against reference, interpreter, and device.
@@ -219,7 +219,7 @@ pub fn check() {
     let ws = weights_with(&g, &mut Noise(41), |_| (0.0, 0.25));
     let pdim = cfg.patch_dim() as usize;
     let (toks, merged, ins) = pack_grids(&[(4, 5), (3, 2)], pdim);
-    let want = run(&g, &ws, 0, &ins).unwrap()[0].floats().unwrap().to_vec();
+    let want = first(&g, &ws, &ins);
     let cut = 4 * cfg.out_hidden as usize;
     let ref_out = ref_vision(&cfg, &g, &ws, &ins[0].floats().unwrap()[..20 * pdim]);
     assert!(max_abs_diff(&want[..cut], &ref_out) < 1e-4);
@@ -229,17 +229,9 @@ pub fn check() {
     for v in &mut alt_pat[20 * pdim..] {
         *v = -*v + 3.0;
     }
-    let alt_in = [
-        Tensor::f32(ins[0].shape.clone(), alt_pat),
-        ins[1].clone(),
-        ins[2].clone(),
-        ins[3].clone(),
-        ins[4].clone(),
-    ];
-    let alt = run(&g, &ws, 0, &alt_in).unwrap()[0]
-        .floats()
-        .unwrap()
-        .to_vec();
+    let mut alt_in = ins.clone();
+    alt_in[0] = Tensor::f32(ins[0].shape.clone(), alt_pat);
+    let alt = first(&g, &ws, &alt_in);
     assert_eq!(&alt[..cut], &want[..cut]);
     assert_ne!(&alt[cut..], &want[cut..]);
 
@@ -336,6 +328,13 @@ pub fn check_yoco() {
     }
 }
 
+/// Route steps that read the token ids.
+fn guarded(p: &tessera_lower::Plan) -> Vec<&tessera_lower::Step> {
+    let route =
+        |s: &&tessera_lower::Step| s.kernel.name() == "cuda_ds41_route" && s.reads.len() == 4;
+    p.steps.iter().filter(route).collect()
+}
+
 /// Checks DS4.1 non-BOS router guard forward and TP=4 sharding parity.
 pub fn check_bos_guard() {
     use tessera_engine::ds41::{Config, Moe, NonBosGuard, program, rope_tables, stepper};
@@ -375,20 +374,11 @@ pub fn check_bos_guard() {
     assert_eq!(split_axis("layers.1.ffn.gate"), Some(1));
     assert_eq!(split_axis("layers.1.ffn.up"), Some(1));
     assert_eq!(split_axis("layers.1.ffn.down"), Some(2));
-    let b_tp = own_rows(
-        &shard_with(&bs, &parts, &any, MoeShard::Tp, 200_000_000)
-            .unwrap()
-            .graph,
-    )
-    .unwrap()
-    .wired(DType::F32);
-    let g_tp = own_rows(
-        &shard_with(&gs, &parts, &any, MoeShard::Tp, 200_000_000)
-            .unwrap()
-            .graph,
-    )
-    .unwrap()
-    .wired(DType::F32);
+    let tp = |g: &Graph| {
+        let sharded = shard_with(g, &parts, &any, MoeShard::Tp, 200_000_000).unwrap();
+        own_rows(&sharded.graph).unwrap().wired(DType::F32)
+    };
+    let (b_tp, g_tp) = (tp(&bs), tp(&gs));
     verify(&g_tp).unwrap();
 
     let [[pc, ps], [yc, ys], [rc, rs]] = rope_tables(&base);
@@ -439,14 +429,7 @@ pub fn check_bos_guard() {
         Tensor::u32(vec![1, 4], vec![0, 1, 2, 3]),
     ];
     let v = base.stack.vocab as usize;
-    let bw = run(&bf, &bws, 0, &ins).unwrap()[0]
-        .floats()
-        .unwrap()
-        .to_vec();
-    let gw = run(&gf, &gws, 0, &ins).unwrap()[0]
-        .floats()
-        .unwrap()
-        .to_vec();
+    let (bw, gw) = (first(&bf, &bws, &ins), first(&gf, &gws, &ins));
     let gp4 = run_parts(&gsh.graph, &gws, 0, &ins, &parts).unwrap()[0]
         .floats()
         .unwrap()
@@ -465,11 +448,15 @@ pub fn check_bos_guard() {
         plat.limits.compiler,
     ) = (32, 48 * 1024, true);
     let dev = Device::default().on(plat);
-    let sz4 = [
-        (tessera_graph::DimName::Seqs, base.stack.max_seqs),
-        (tessera_graph::DimName::Context, base.stack.max_context),
-        (tessera_graph::DimName::Rows, 4),
-    ];
+    let sizes = |rows| {
+        use tessera_graph::DimName::{Context, Rows, Seqs};
+        [
+            (Seqs, base.stack.max_seqs),
+            (Context, base.stack.max_context),
+            (Rows, rows),
+        ]
+    };
+    let sz4 = sizes(4);
     let comm_steps =
         |p: &tessera_lower::Plan| p.steps.iter().filter(|s| s.kernel.crosses()).count();
     let tp_dev = dev
@@ -482,20 +469,12 @@ pub fn check_bos_guard() {
         let gp = lower(&g_tp, 0, &sz4, &rdev).unwrap();
         assert_eq!(gp.steps.len(), bp.steps.len(), "rank={rank}");
         assert_eq!(comm_steps(&gp), comm_steps(&bp), "rank={rank}");
-        let guarded: Vec<_> = gp
-            .steps
-            .iter()
-            .filter(|s| s.kernel.name() == "cuda_ds41_route" && s.reads.len() == 4)
-            .collect();
+        let guarded = guarded(&gp);
         assert_eq!(guarded.len(), 1, "rank={rank}");
         assert_eq!(guarded[0].reads[3], gp.inputs[0]);
     }
 
-    let sz = [
-        (tessera_graph::DimName::Seqs, base.stack.max_seqs),
-        (tessera_graph::DimName::Context, base.stack.max_context),
-        (tessera_graph::DimName::Rows, 1),
-    ];
+    let sz = sizes(1);
     let base_plan = lower(&bs, 0, &sz, &dev).unwrap();
     for bos_token in [0u32, 5] {
         let mut mcfg = base.clone();
@@ -504,11 +483,7 @@ pub fn check_bos_guard() {
             layers: vec![(0, vec![0]), (1, vec![1])],
         });
         let plan = lower(&stepper::<Moe>(&mcfg), 0, &sz, &dev).unwrap();
-        let guarded: Vec<_> = plan
-            .steps
-            .iter()
-            .filter(|s| s.kernel.name() == "cuda_ds41_route" && s.reads.len() == 4)
-            .collect();
+        let guarded = guarded(&plan);
         assert_eq!(guarded.len(), 2, "bos={bos_token}");
         for st in guarded {
             assert_eq!(st.reads[3], plan.inputs[0]);

@@ -14,13 +14,8 @@ mod vision {
 
     const SPEC: Spec = Spec {
         name: "nemotron_parse_vision",
-        release,
-        parameters: 420_104_304,
         regions: &[(Attention, 27), (Mlp, 27)],
-        stepper: None,
-        small: None,
-        files: &[],
-        golden: None,
+        ..Spec::new(release, 420_104_304)
     };
 
     suite!("nemotron_parse_vision", SPEC);
@@ -41,13 +36,10 @@ mod text {
 
     const SPEC: Spec = Spec {
         name: "nemotron_parse",
-        release,
-        parameters: 189_722_624,
         regions: &[(Model, 1), (Layer, 10), (Attention, 10), (Mlp, 10)],
         stepper: Some(STEPPER),
         small: Some(|| program(&Config::small())),
-        files: &[],
-        golden: None,
+        ..Spec::new(release, 189_722_624)
     };
 
     suite!("nemotron_parse", SPEC);

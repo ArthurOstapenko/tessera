@@ -3,21 +3,19 @@
 use tessera_engine::comm::{Sockets, Transport};
 use tessera_engine::testing::{host_settings, loopback_links, row, two_place};
 use tessera_engine::{BoundedKvConfig, BoundedKvMode, Engine, Recipe, Row, Weight};
-use tessera_graph::{
-    Composite, DimName, EntryKind, Graph, Node, NodeId, Op, Pairs, Region, Shape, TensorType,
-    name_region, verify,
-};
+use tessera_graph::{EntryKind, Graph, Pairs};
 use tessera_models::decoder::{self, Scales};
 use tessera_models::rope_scale::Scaled;
 use tessera_models::shared::{Stack, Swiglu};
 use tessera_models::{gemma4, glm53f, inkling2, mla, qwen4_exp};
 use tessera_parity::{
-    bounded_bias_gate, bounded_check_mla_plan, bounded_check_presets, bounded_check_rewrite_guards,
+    assert_logits_exact, bounded_bias_gate, bounded_bias_reupload, bounded_check_mla_plan,
+    bounded_check_presets, bounded_check_qsa_prune, bounded_check_rewrite_guards,
     bounded_compact_batch, bounded_compact_nope, bounded_reuse_prefix, frame,
 };
 use tessera_testkit::{Noise, max_abs_diff, weights};
 
-type Setup = (tessera_graph::Graph, Vec<Weight>);
+type Setup = (Graph, Vec<Weight>);
 
 /// A small decoder with `seqs` slots and its noise weights.
 fn model(seqs: u64, head_dim: u64) -> Setup {
@@ -105,7 +103,7 @@ fn compact_mla() {
         .collect();
     bounded_compact_nope((gg, gws));
 
-    let presets: Vec<(&str, tessera_graph::Graph)> = tessera_models::preset::PRESETS
+    let presets: Vec<(&str, Graph)> = tessera_models::preset::PRESETS
         .iter()
         .filter_map(|e| {
             let g = (e.value.small?)();
@@ -209,276 +207,18 @@ fn bias_fast_attend() {
     ]);
 }
 
-/// Inserts `node` at `at` and shifts later node indices.
-fn insert_node_at(g: &mut Graph, at: u32, node: Node) {
-    let bump = |id: &mut NodeId| {
-        if id.0 >= at {
-            id.0 += 1;
-        }
-    };
-    g.nodes.insert(at as usize, node);
-    for n in &mut g.nodes {
-        n.args.iter_mut().for_each(bump);
-    }
-    for e in &mut g.entries {
-        for o in &mut e.outputs {
-            bump(&mut o.node);
-        }
-    }
-    for r in &mut g.regions {
-        bump(&mut r.start);
-        bump(&mut r.end);
-        r.outputs.iter_mut().for_each(bump);
-    }
-    for k in 0..g.regions.len() {
-        let (s, e) = (g.regions[k].start, g.regions[k].end);
-        g.regions[k].inputs = g.reads(s, e);
-    }
-}
-
-/// Opens `g` in both modes and checks QSA pruning.
-fn open_pruned_qsa(g: &Graph, orig_kept: usize) -> [Graph; 2] {
-    [BoundedKvMode::Streaming, BoundedKvMode::Merge].map(|mode| {
-        let eng = Engine::open_bounded(
-            g.clone(),
-            2048,
-            &Recipe::default(),
-            &host_settings(),
-            frame(mode),
-        )
-        .unwrap();
-        let plan = eng.bounded_plan().unwrap();
-        assert_eq!(plan.layers.len(), 1);
-        assert!(plan.qsa_bypassed >= 1);
-        let out = eng.probe().graph().clone();
-        assert!(!out.nodes.iter().any(|n| matches!(n.op, Op::Qsa(_))));
-        assert!(out.kept.len() < orig_kept);
-        verify(&out).unwrap();
-        out
-    })
-}
-
-/// Names `r` with sequential port and output labels.
-fn label_named(g: &Graph, r: &mut Region, name: &str) {
-    let in_names: Vec<String> = (0..r.inputs.len()).map(|i| format!("i{i}")).collect();
-    let out_names: Vec<String> = (0..r.outputs.len()).map(|i| format!("o{i}")).collect();
-    let ports: Vec<(&str, NodeId)> = in_names
-        .iter()
-        .map(String::as_str)
-        .zip(r.inputs.iter().copied())
-        .collect();
-    let outs: Vec<&str> = out_names.iter().map(String::as_str).collect();
-    name_region(g, r, name, &ports, &outs, &[], &[]).unwrap();
-}
-
 #[test]
 fn prune_qsa_regions() {
     let mut cfg = qwen4_exp::Config::dense_tiny();
     cfg.multimodal = true;
     cfg.stack.max_context = 2048;
     let base = qwen4_exp::stepper::<qwen4_exp::DenseMlp>(&cfg);
-    let orig_kept = base.kept.len();
-
-    let layer_idx = base
-        .regions
-        .iter()
-        .position(|r| r.kind == Composite::Layer)
-        .unwrap();
-    let layer0 = base.regions[layer_idx].clone();
-    let mrope_app = NodeId(layer0.start.0 - 1);
-    assert!(matches!(base.node(mrope_app).op, Op::Append(_)));
-    let readers: Vec<&Op> = base
-        .nodes
-        .iter()
-        .filter(|n| n.args.contains(&mrope_app))
-        .map(|n| &n.op)
-        .collect();
-    assert!(!readers.is_empty() && readers.iter().all(|op| matches!(op, Op::Qsa(_))));
-
-    // Control: unmodified graph opens cleanly in both modes.
-    let ctrl = open_pruned_qsa(&base, orig_kept);
-
-    // M1 repro: Layer exports pruned QSA Append.
-    let mut m1 = base.clone();
-    let r = &mut m1.regions[layer_idx];
-    r.start = mrope_app;
-    r.outputs.push(mrope_app);
-    let (s, e) = (r.start, r.end);
-    m1.regions[layer_idx].inputs = m1.reads(s, e);
-    verify(&m1).unwrap();
-    open_pruned_qsa(&m1, orig_kept);
-
-    // Invalidated Composite::Named region wrapping pruned QSA Append.
-    let mut named_g = base.clone();
-    let mut nreg = Region {
-        kind: Composite::Named,
-        start: mrope_app,
-        end: layer0.end,
-        inputs: named_g.reads(mrope_app, layer0.end),
-        outputs: [mrope_app]
-            .into_iter()
-            .chain(layer0.outputs.iter().copied())
-            .collect(),
-        named: None,
-    };
-    label_named(&named_g, &mut nreg, "qsa_mrope");
-    named_g.regions.push(nreg);
-    verify(&named_g).unwrap();
-    for out in open_pruned_qsa(&named_g, orig_kept) {
-        assert!(
-            !out.regions
-                .iter()
-                .any(|r| r.named.as_ref().is_some_and(|n| n.name == "qsa_mrope"))
-        );
-    }
-
-    // Nested region collapsing to identical span after pruning.
-    let mut nested = base.clone();
-    nested.regions.push(Region {
-        kind: Composite::Model,
-        start: mrope_app,
-        end: layer0.end,
-        inputs: nested.reads(mrope_app, layer0.end),
-        outputs: [mrope_app]
-            .into_iter()
-            .chain(layer0.outputs.iter().copied())
-            .collect(),
-        named: None,
-    });
-    verify(&nested).unwrap();
-    for (out, base_out) in open_pruned_qsa(&nested, orig_kept).iter().zip(&ctrl) {
-        assert_eq!(out.regions.len(), base_out.regions.len());
-    }
-
-    // Surviving region body whose sole output is pruned.
-    let mut empty_out = base.clone();
-    let val_id = (0..mrope_app.0)
-        .map(NodeId)
-        .find(|&id| {
-            let ty = &empty_out.node(id).ty;
-            ty.rank() == 2 && ty.dtype.is_float() && ty.shape.0[0] == DimName::Rows.into()
-        })
-        .unwrap();
-    let val_ty = empty_out.node(val_id).ty.clone();
-    let extra_k = empty_out.kept.len() as u32;
-    let kept_ty = TensorType::new(
-        Shape(vec![
-            DimName::Seqs.into(),
-            DimName::Context.into(),
-            val_ty.shape.0[1].clone(),
-        ]),
-        val_ty.dtype,
-    );
-    empty_out.kept.push(kept_ty.clone());
-    let mut live_app = empty_out.node(mrope_app).clone();
-    live_app.op = Op::Append(extra_k);
-    live_app.args[0] = val_id;
-    live_app.ty = kept_ty;
-    insert_node_at(&mut empty_out, mrope_app.0, live_app);
-    let shifted_mrope = NodeId(mrope_app.0 + 1);
-    let end = NodeId(shifted_mrope.0 + 1);
-    empty_out.regions.push(Region {
-        kind: Composite::Attention,
-        start: mrope_app,
-        end,
-        inputs: empty_out.reads(mrope_app, end),
-        outputs: vec![shifted_mrope],
-        named: None,
-    });
-    verify(&empty_out).unwrap();
-    for (out, base_out) in open_pruned_qsa(&empty_out, empty_out.kept.len())
-        .iter()
-        .zip(&ctrl)
-    {
-        assert_eq!(out.regions.len(), base_out.regions.len());
-    }
-
-    // Step 5 rewire invalidates a surviving Named region cleanly.
-    let (mut plain, _) = model(1, 16);
-    let att_idx = plain
-        .regions
-        .iter()
-        .position(|r| r.kind == Composite::Attention)
-        .unwrap();
-    let mut att_reg = plain.regions[att_idx].clone();
-    label_named(&plain, &mut att_reg, "plain_att");
-    plain.regions[att_idx] = att_reg;
-    verify(&plain).unwrap();
-    let eng = Engine::open_bounded(
-        plain,
-        2048,
-        &Recipe::default(),
-        &host_settings(),
-        frame(BoundedKvMode::Merge),
-    )
-    .unwrap();
-    let out = eng.probe().graph().clone();
-    verify(&out).unwrap();
-    assert!(
-        !out.regions
-            .iter()
-            .any(|r| r.named.as_ref().is_some_and(|n| n.name == "plain_att"))
-    );
-}
-
-fn check_reupload_logits(fast: &mut Engine, full: &mut Engine, rows: &[Row], tag: &str) {
-    // Switching full's plan id forces a full SlotBias re-upload.
-    full.warm_minimal(if rows.len() == 1 { 2 } else { 1 }, false)
-        .unwrap();
-    assert_logits_exact(fast, full, rows, tag);
+    bounded_check_qsa_prune(&base, model(1, 16).0);
 }
 
 #[test]
 fn bounded_bias_bit_exact() {
-    let (g, stored) = model(2, 16);
-    let mut cfg = frame(BoundedKvMode::Merge);
-    cfg.bias_scale = 1.0;
-    let (recipe, settings) = (Recipe::default(), host_settings());
-    let mut fast = Engine::open_bounded(g.clone(), 2048, &recipe, &settings, cfg).unwrap();
-    let mut full = Engine::open_bounded(g, 2048, &recipe, &settings, cfg).unwrap();
-    fast.load(&stored).unwrap();
-    full.load(&stored).unwrap();
-
-    // Prefill slot 0 past first compaction, then slot 1.
-    let p0: Vec<Row> = (0..260u32)
-        .map(|i| row(0, ((i * 7 + 3) % 60) + 1, i))
-        .collect();
-    let p1: Vec<Row> = (0..260u32)
-        .map(|i| row(1, ((i * 11 + 5) % 60) + 1, i))
-        .collect();
-    check_reupload_logits(&mut fast, &mut full, &p0, "prefill0");
-    check_reupload_logits(&mut fast, &mut full, &p1, "prefill1");
-    assert_eq!(fast.bounded_stats(0).unwrap().compactions, 1);
-    assert_eq!(fast.bounded_stats(1).unwrap().compactions, 1);
-
-    // Steady-state single-slot decodes across compaction boundary on slot 0.
-    for t in 260..330u32 {
-        check_reupload_logits(&mut fast, &mut full, &[row(0, (t % 60) + 1, t)], "dec0");
-    }
-    assert!(fast.bounded_stats(0).unwrap().compactions >= 2);
-    for t in 260..270u32 {
-        check_reupload_logits(&mut fast, &mut full, &[row(1, (t % 60) + 1, t)], "dec1");
-    }
-
-    // Batched shape switch (Rows=2) then back to Rows=1.
-    check_reupload_logits(
-        &mut fast,
-        &mut full,
-        &[row(0, 12, 330), row(1, 13, 270)],
-        "batch2",
-    );
-    check_reupload_logits(&mut fast, &mut full, &[row(0, 14, 331)], "back1");
-
-    // Reset slot 0 and rewind slot 1 across compaction.
-    fast.reset_slot(0);
-    full.reset_slot(0);
-    check_reupload_logits(&mut fast, &mut full, &p0[..20], "after_reset0");
-    assert!(fast.rewind_bounded(1, 32) && full.rewind_bounded(1, 32));
-    let cont1: Vec<Row> = (32..270u32)
-        .map(|i| row(1, ((i * 5 + 9) % 60) + 1, i))
-        .collect();
-    check_reupload_logits(&mut fast, &mut full, &cont1, "after_rewind1");
-    check_reupload_logits(&mut fast, &mut full, &[row(1, 21, 270)], "post_rewind_dec1");
+    bounded_bias_reupload(model(2, 16));
 }
 
 #[derive(Default)]
@@ -620,11 +360,7 @@ type SpyFixture = (
     usize,
 );
 
-fn open_spy_bounded(
-    g: tessera_graph::Graph,
-    stored: &[Weight],
-    cfg: BoundedKvConfig,
-) -> SpyFixture {
+fn open_spy_bounded(g: Graph, stored: &[Weight], cfg: BoundedKvConfig) -> SpyFixture {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     use std::sync::{Arc, Mutex};
     let settings = host_settings();
@@ -684,17 +420,6 @@ fn bias_uploads(
         .collect()
 }
 
-fn assert_logits_exact(a: &mut Engine, b: &mut Engine, rows: &[Row], tag: &str) {
-    let (got, vg) = a.last_logits(rows).unwrap();
-    let (want, vw) = b.last_logits(rows).unwrap();
-    assert_eq!(vg, vw, "{tag}: vocab");
-    assert_eq!(
-        got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-        want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-        "{tag}: logits bit-exact"
-    );
-}
-
 fn bias_seq(s: u32, r: std::ops::Range<u32>) -> Vec<Row> {
     r.map(|p| row(s, (p % 60) + 1, p)).collect()
 }
@@ -727,7 +452,7 @@ fn check_partial_failure(
     assert_eq!(bias_uploads(spy, cur_slot), &[]);
 }
 
-fn check_copy_invalidation(g: tessera_graph::Graph, stored: &[Weight], cfg: BoundedKvConfig) {
+fn check_copy_invalidation(g: Graph, stored: &[Weight], cfg: BoundedKvConfig) {
     use std::sync::atomic::Ordering::Relaxed;
     use tessera_engine::testing::copy_from_hook;
 

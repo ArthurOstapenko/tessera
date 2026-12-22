@@ -7,7 +7,7 @@ use tessera_graph::{Dim, Graph};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
 use tessera_lower::{Device, Pins, Site, lower};
-use tessera_rule_cases::testing::cuda_gpu;
+use tessera_rule_cases::testing::{cuda_gpu, parity};
 use tessera_testkit::graphs::floats;
 use tessera_testkit::{Noise, fill};
 use tessera_trace::{Act, EntryKind, Model, Norm, Role, Vector, Weights, declare};
@@ -58,7 +58,7 @@ fn assert_parity(
     let inputs = common::inputs(g, &sizes, &mut noise);
     let plan = lower(g, 0, &sizes, device).unwrap();
     check_plan(&plan);
-    common::parity(g, &weights, &inputs, tol, "", |_| plan.clone());
+    parity(g, &weights, &inputs, tol, "", |_| plan.clone());
 }
 
 /// Parity of one `kernel` step with `also` extra outputs.

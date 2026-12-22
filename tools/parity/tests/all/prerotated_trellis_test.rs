@@ -46,18 +46,22 @@ fn dflash_pins(g: &Graph, form: &'static dyn Load, act: &'static dyn Load) -> Pi
         if dot.ends_with("suh") || dot.ends_with("svh") {
             pins.pin(&dot, F32_FORM)
         } else if dot == "w" || dot.ends_with(".w") {
-            let ds: Vec<_> =
-                w.ty.shape
-                    .0
-                    .iter()
-                    .map(|e| e.value(&g.dims, &|_| None))
-                    .collect();
+            let axes = w.ty.shape.0.iter();
+            let ds: Vec<_> = axes.map(|e| e.value(&g.dims, &|_| None)).collect();
             let ok = matches!(ds.as_slice(), [Some(n), Some(k)] if n % 128 == 0 && k % 128 == 0);
             pins.pin(&dot, if ok { form } else { F32_FORM })
         } else {
             pins
         }
     })
+}
+
+fn cpu() -> Settings {
+    let host = tessera_run_device::testing::host();
+    Settings {
+        backend: Pick::Cpu,
+        ..host
+    }
 }
 
 fn fc_steps<'a>(g: &Graph, p: &'a Plan) -> Vec<&'a Step> {
@@ -123,8 +127,7 @@ fn check_dflash_lowering() {
         }
     }
 
-    let mut cfg = tessera_run_device::testing::host();
-    cfg.backend = Pick::Cpu;
+    let cfg = cpu();
     let f_cpu = named("trellis_k4_pmul1x_f16").unwrap();
     let d_cpu = Device::guess(&cfg).pinned(dflash_pins(&g_pre, f_cpu, F32_FORM));
     for (entry, rows) in cases {
@@ -143,8 +146,7 @@ fn check_dflash_parity() {
         dc.stack.hidden as usize,
         dc.tap_width() as usize,
     );
-    let mut cfg = tessera_run_device::testing::host();
-    cfg.backend = Pick::Cpu;
+    let cfg = cpu();
     let form = named("trellis_k4_pmul1x_f16").unwrap();
     let d = Device::guess(&cfg).pinned(Pins::all(F32_FORM).kept(F32_FORM).pin("fc.w", form));
     let fc = g
@@ -185,13 +187,8 @@ fn check_dflash_parity() {
         out
     };
     let load = |r: &mut dyn tessera_run::Run| {
-        for w in r
-            .plan()
-            .weights
-            .iter()
-            .map(|w| w.weight)
-            .collect::<Vec<_>>()
-        {
+        let ids: Vec<u32> = r.plan().weights.iter().map(|w| w.weight).collect();
+        for w in ids {
             r.load_weight(w, &w_dev[w as usize]).unwrap();
         }
     };

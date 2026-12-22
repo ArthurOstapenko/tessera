@@ -4,7 +4,8 @@ use tessera_engine::Row;
 use tessera_graph::DimName::{Context, EditWords, Picks, Rows, Segments, Seqs};
 use tessera_graph::{Graph, Parts, trim};
 use tessera_graph_passes::shard_aligned;
-use tessera_lower::{Cluster, Device, Limits, Plan, Platform, Recipe, lower};
+use tessera_lower::form::{BF16_FORM, F32_FORM, named};
+use tessera_lower::{Cluster, Compute, Device, Limits, Pins, Plan, Platform, Recipe, lower};
 
 /// Rank `rank` of `ranks`' plan of `g` for two rows.
 pub fn rank_plan(g: &Graph, recipe: &Recipe, ranks: u32, rank: u32) -> Plan {
@@ -56,26 +57,36 @@ pub fn launches(prompt: u32, steps: u32) -> Vec<Vec<Row>> {
     all
 }
 
-/// Checks CUDA L2 row-strip lowering and sm_12x parity.
-pub fn check_l2_strip(g: &Graph) {
-    use tessera_lower::{Compute, Pins, Step, form::*};
-    use tessera_testkit::{Noise, cosine_f32, max_abs_diff, weights};
-    let cnt = |p: &Plan, k: &str| p.steps.iter().filter(|s| s.kernel.name() == k).count();
-    let k = |s: &Step| (s.kernel.name() == "cuda_mm_mxfp8_reduce").then(|| s.kernel.sizes()[2]);
-    let ks = |p: &Plan| p.steps.iter().filter_map(k).max();
+/// MXFP8 hyper-connection and output projections, else BF16.
+fn l2_pins() -> Pins {
     let m = named("mxfp8").unwrap();
-    let pins = Pins::all(BF16_FORM)
+    Pins::all(BF16_FORM)
         .activations(F32_FORM)
         .pin("*a_log*", F32_FORM)
         .pin("*hc.down", m)
         .pin("*hc.up", m)
-        .pin("*.out", m);
+        .pin("*.out", m)
+}
+
+/// A GB10 preset computing in BF16.
+fn gb10(pins: Pins) -> Device {
     let mut p0 = Platform::preset("cuda", "sm_121").unwrap();
     p0.name = "NVIDIA GB10".into();
-    let mut dev = Device::guess(&Default::default())
+    Device::guess(&Default::default())
         .on(p0)
-        .pinned(pins.clone())
-        .with_compute(Compute::Bf16);
+        .pinned(pins)
+        .with_compute(Compute::Bf16)
+}
+
+/// Checks CUDA L2 row-strip lowering and sm_12x parity.
+pub fn check_l2_strip(g: &Graph) {
+    use tessera_lower::Step;
+    use tessera_testkit::{Noise, cosine_f32, max_abs_diff, weights};
+    let cnt = |p: &Plan, k: &str| p.steps.iter().filter(|s| s.kernel.name() == k).count();
+    let k = |s: &Step| (s.kernel.name() == "cuda_mm_mxfp8_reduce").then(|| s.kernel.sizes()[2]);
+    let ks = |p: &Plan| p.steps.iter().filter_map(k).max();
+    let pins = l2_pins();
+    let mut dev = gb10(pins.clone());
     let s2 = [(Seqs, 1), (Rows, 2048), (Context, 2048)];
     let p2 = lower(g, 0, &s2, &dev).unwrap();
     let p1 = lower(g, 0, &[(Seqs, 1), (Rows, 1024), (Context, 1024)], &dev).unwrap();
@@ -112,20 +123,7 @@ pub fn check_l2_strip(g: &Graph) {
 
 /// Verifies `layer_live` covers stripped residual reads across layers.
 pub fn check_l2_strip_live(g: &Graph) {
-    use tessera_lower::{Compute, Pins, form::*};
-    let m = named("mxfp8").unwrap();
-    let pins = Pins::all(BF16_FORM)
-        .activations(F32_FORM)
-        .pin("*a_log*", F32_FORM)
-        .pin("*hc.down", m)
-        .pin("*hc.up", m)
-        .pin("*.out", m);
-    let mut p0 = Platform::preset("cuda", "sm_121").unwrap();
-    p0.name = "NVIDIA GB10".into();
-    let dev = Device::guess(&Default::default())
-        .on(p0)
-        .pinned(pins)
-        .with_compute(Compute::Bf16);
+    let dev = gb10(l2_pins());
     let plan = lower(g, 0, &[(Seqs, 1), (Rows, 512), (Context, 512)], &dev).unwrap();
     let hc = plan
         .steps

@@ -292,6 +292,20 @@ fn bf16(v: f32) -> f32 {
     f32::from_bits((bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF_0000)
 }
 
+/// Pins the router as bf16 and rounds its stored floats.
+fn bf16_router(g: &Graph, pins: Pins, stored: &mut [(Tensor, Option<Weight>)]) -> Pins {
+    let pins = pins.pin("*moe*.router", named("bf16").unwrap());
+    let at = g
+        .weights
+        .iter()
+        .position(|w| pins.form(&w.path).name() == "bf16")
+        .unwrap();
+    let t = &mut stored[at].0;
+    let vals = t.floats().unwrap().iter().map(|v| bf16(*v)).collect();
+    *t = Tensor::f32(t.shape.clone(), vals);
+    pins
+}
+
 /// The kernel against the interpreter, with codes in codebook `book`.
 fn matches_interp(book: &str, router_bf16: bool, ranks: usize, moe: MoeShard) {
     let mut c = small();
@@ -305,20 +319,7 @@ fn matches_interp(book: &str, router_bf16: bool, ranks: usize, moe: MoeShard) {
     let mut stored = stored(&g, &mut draws, book);
     let mut pins = pins(book);
     if router_bf16 {
-        pins = pins.pin("*moe*.router", named("bf16").unwrap());
-        let at = g
-            .weights
-            .iter()
-            .position(|w| pins.form(&w.path).name() == "bf16")
-            .unwrap();
-        let vals = stored[at]
-            .0
-            .floats()
-            .unwrap()
-            .iter()
-            .map(|v| bf16(*v))
-            .collect();
-        stored[at].0 = Tensor::f32(stored[at].0.shape.clone(), vals);
+        pins = bf16_router(&g, pins, &mut stored);
     }
     let floats: Vec<Tensor> = stored.iter().map(|(t, _)| t.clone()).collect();
     let hidden = c.stack.hidden as usize;
@@ -436,20 +437,7 @@ fn check_route_cutoffs() {
     let g = block_of(&c);
     let mut draws = Noise(19);
     let mut stored = stored(&g, &mut draws, "_mul1");
-    let pins = pins("_mul1").pin("*moe*.router", named("bf16").unwrap());
-    let router_at = g
-        .weights
-        .iter()
-        .position(|w| pins.form(&w.path).name() == "bf16")
-        .unwrap();
-    let rvals: Vec<f32> = stored[router_at]
-        .0
-        .floats()
-        .unwrap()
-        .iter()
-        .map(|v| bf16(*v))
-        .collect();
-    stored[router_at].0 = Tensor::f32(stored[router_at].0.shape.clone(), rvals);
+    let pins = bf16_router(&g, pins("_mul1"), &mut stored);
     let bias_at = g
         .weights
         .iter()

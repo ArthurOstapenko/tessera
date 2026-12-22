@@ -12,13 +12,8 @@ fn release() -> Graph {
 
 const SPEC: Spec = Spec {
     name: "yolo26",
-    release,
-    parameters: 2_408_932,
     regions: &[(Composite::Layer, 2)],
-    small: None,
-    stepper: None,
-    files: &[],
-    golden: None,
+    ..Spec::new(release, 2_408_932)
 };
 
 suite!("yolo26", SPEC);

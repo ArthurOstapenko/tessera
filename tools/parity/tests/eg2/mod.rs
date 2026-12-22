@@ -52,10 +52,7 @@ pub const GOLDEN: Golden = Golden {
 
 const SPEC: Spec = Spec {
     name: "eg2",
-    release,
-    parameters: 271_002_648,
     regions: &[(Attention, 24), (Mlp, 24)],
-    stepper: None,
     small: Some(small),
     files: &[
         (include_str!("manifests/hf.json"), release),
@@ -64,6 +61,7 @@ const SPEC: Spec = Spec {
         }),
     ],
     golden: Some(GOLDEN),
+    ..Spec::new(release, 271_002_648)
 };
 
 suite!("eg2", SPEC);

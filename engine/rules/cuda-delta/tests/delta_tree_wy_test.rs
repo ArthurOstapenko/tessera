@@ -25,6 +25,8 @@ const TWY: &str = "cuda_delta_tree_wy_128";
 const TWY_CM: &str = "cuda_delta_tree_wy_128_commit";
 const TWY_VD: &str = "cuda_delta_tree_wy_128_vd";
 const TWY_VD_CM: &str = "cuda_delta_tree_wy_128_vd_commit";
+const TWY_PREP: &str = "cuda_delta_tree_wy_128_prep";
+const TWY_REC: &str = "cuda_delta_tree_wy_128_rec";
 fn dev(arch: &str, kb: usize, c: Compute, pins: Pins) -> Device {
     let mut p = Platform::preset("cuda", arch).unwrap();
     p.limits.group_bytes = kb * 1024;
@@ -116,7 +118,12 @@ fn rok(r: &mut dyn Run, gr: &Graph, st: &mut Store, xy: &(T7, T7), t: &str) {
 #[test]
 fn twy_cuda_parity() {
     let cu = include_str!("../src/delta_tree_wy.cu");
-    assert!(knob_faults().is_empty() && bare_bounds(cu, Backend::Cuda) == 0);
+    let cu_sp = include_str!("../src/delta_tree_wy_split.cu");
+    assert!(
+        knob_faults().is_empty()
+            && bare_bounds(cu, Backend::Cuda) == 0
+            && bare_bounds(cu_sp, Backend::Cuda) == 0
+    );
     let pin = |f, o| Pins::all(f).activations(f).outputs(o);
     let (p_bf, q4) = (pin(BF16_FORM, BF16_FORM), dg(1, [32, 16, 128, 128], Bf, Bf));
     let d1 = |p| dev("sm_121", 48, Cbf, p);
@@ -129,6 +136,27 @@ fn twy_cuda_parity() {
     };
     let _ = [4, 16, 32, 64].map(|r| assert!(hit(&q4, r, &s1, TWY) && hit(&q4, r, &s0, TWY)));
     assert!(!hit(&q4, 1, &s1, TWY) && !hit(&q4, 2, &s1, TWY));
+    for r in [128u64, 4096] {
+        for d in [&s1, &s0] {
+            let p = lo(&q4, &[(Rows, r)], d).unwrap();
+            assert!(
+                p.steps.len() == 2
+                    && step_entry(&p.steps[0]) == TWY_PREP
+                    && step_entry(&p.steps[1]) == TWY_REC
+            );
+        }
+    }
+    assert!(hit(
+        &q4,
+        128,
+        &tuned(&s1, &["cuda_delta_tree_wy:prep_min_rows=0"]),
+        TWY
+    ));
+    let pk128 = lo(&q4, &[(Rows, 128), (PEEK, 1)], &s1).unwrap();
+    assert!(
+        step_entry(&pk128.steps[0]) == TWY
+            && step_entry(&pk128.steps[pk128.commit().start]) == TWY_CM
+    );
     let pf16 = Pins::all(named("f16").unwrap()).outputs(BF16_FORM);
     let (d16, d_mx) = (d1(pf16.clone()), d1(pin(BF16_FORM, F32_FORM)));
     let (d4, dm) = ([4, 2, 128, 128], [4, 2, 128, 128usize]);
@@ -230,6 +258,13 @@ fn twy_cuda_parity() {
             step_entry(&lo(&gvd, &[(Rows, 16), (PEEK, 1)], &chip_vd).unwrap().steps[0]),
             TWY_VD
         );
+        let chip_sw0 = tuned(&chip_dev, &["fast_delta_rows:scalar_wy=0"]);
+        let p4k = lo(&q4, &[(Rows, 4096)], &chip_sw0).unwrap();
+        assert!(
+            p4k.steps.len() == 2
+                && step_entry(&p4k.steps[0]) == TWY_PREP
+                && step_entry(&p4k.steps[1]) == TWY_REC
+        );
         let chip_only = chip_dev.without("fast_delta_rows");
         assert_eq!(
             step_entry(&lo(&gvd, &[(Rows, 16)], &chip_only).unwrap().steps[0]),
@@ -243,6 +278,9 @@ fn twy_cuda_parity() {
     let txt = |d| step_text(&lo(&q4, &[(Rows, 16)], d).unwrap().steps[0]);
     assert!(txt(&s1).contains("TWY_GROUPS 3\n"));
     assert!(txt(&td(&s1, "delta_tree_wy:twy_groups=1")).contains("TWY_GROUPS 1\n"));
+    let ptxt = |d| step_text(&lo(&q4, &[(Rows, 128)], d).unwrap().steps[0]);
+    assert!(ptxt(&s1).contains("TWY_PREP_GROUPS 4\n"));
+    assert!(ptxt(&td(&s1, "cuda_delta_tree_wy:prep_groups=2")).contains("TWY_PREP_GROUPS 2\n"));
     let gvwr = vd_g(ragged_delta(1, [1, 1, 128, 128], 128), Some(1.0));
     let (gvw, d_fb0) = (
         retyped(gvwr.clone(), F32, Bf),
@@ -344,6 +382,72 @@ fn twy_cuda_parity() {
         assert_eq!(step_entry(&p.steps[0]), TWY);
         let mut r = open(p, &set).unwrap();
         rok(&mut *r, &gr, &mut Store::default(), &xy, tag);
+    }
+    // Two-pass prep+rec parity across skip, tail, fallback, continuation.
+    let (g_sp, g_spr) = (
+        retyped(ragged_delta(4, d4, 256), Bf, Bf),
+        ragged_delta(4, d4, 256),
+    );
+    for (w_kn, tag) in [
+        ("delta_tree_wy:twy_wide=1", "sp_w1"),
+        ("delta_tree_wy:twy_wide=0", "sp_w0"),
+    ] {
+        let dw = td(&d_bf, w_kn);
+        let p128 = lo(&g_sp, &[(Rows, 128)], &dw).unwrap();
+        assert!(step_entry(&p128.steps[0]) == TWY_PREP && step_entry(&p128.steps[1]) == TWY_REC);
+        let (mut sp_st, mut sp_run) = (Store::default(), open(p128.clone(), &set).unwrap());
+        let sl_2s: Vec<u32> = (0..128).map(|r| u32::from(r >= 64)).collect();
+        let po_2s: Vec<u32> = (0..128).map(|r| (r % 64) as u32).collect();
+        rok(
+            sp_run.as_mut(),
+            &g_spr,
+            &mut sp_st,
+            &batch(dm, &sl_2s, &po_2s, Bf, 701),
+            &format!("{tag}_2s"),
+        );
+        let p131 = lo(&g_sp, &[(Rows, 131)], &dw).unwrap();
+        assert!(step_entry(&p131.steps[0]) == TWY_PREP && step_entry(&p131.steps[1]) == TWY_REC);
+        sp_run.replan(&p131).unwrap();
+        rok(
+            sp_run.as_mut(),
+            &g_spr,
+            &mut sp_st,
+            &batch(dm, &vec![0; 131], &seq(131, 64), Bf, 702),
+            &format!("{tag}_131"),
+        );
+        let mut sl_rag: Vec<u32> = (0..128)
+            .map(|r| match r {
+                0..32 => 0,
+                32..64 => (r % 2) as u32,
+                64..96 => 1,
+                _ => 0,
+            })
+            .collect();
+        let mut po_rag: Vec<u32> = (0..128).map(|r| r as u32 + 300).collect();
+        (sl_rag[40], po_rag[41], po_rag[64], po_rag[98]) = (2, po_rag[39], 0, 0);
+        let mut rag = batch(dm, &sl_rag, &po_rag, Bf, 703);
+        let g_bad: Vec<f32> = (0..128 * 4)
+            .map(|i| if i / 4 < 32 { 0.05 } else { -0.1 })
+            .collect();
+        (rag.0[3], rag.1[3]) = pack(&[128, 4], Bf, &g_bad);
+        sp_run.replan(&p128).unwrap();
+        rok(
+            sp_run.as_mut(),
+            &g_spr,
+            &mut sp_st,
+            &rag,
+            &format!("{tag}_rag"),
+        );
+        sp_run
+            .replan(&lo(&g_sp, &[(Rows, 4)], &dw).unwrap())
+            .unwrap();
+        rok(
+            sp_run.as_mut(),
+            &g_spr,
+            &mut sp_st,
+            &batch(dm, &[0; 4], &seq(4, 500), Bf, 704),
+            &format!("{tag}_cont"),
+        );
     }
     // Vector-decay WY device parity across cutoff, commit, special decays.
     let gvr = vd_g(ragged_delta(2, d4, 128), None);

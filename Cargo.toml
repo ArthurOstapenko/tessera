@@ -98,6 +98,7 @@ tessera-host = { path = "engine/plan/host" }
 tessera-jit = { path = "engine/plan/jit" }
 tessera-kernel-macro = { path = "engine/plan/kernel-macro" }
 tessera-kernels = { path = "engine/rules/kernels" }
+tessera-views = { path = "engine/rules/views" }
 tessera-kv = { path = "engine/ir/kv" }
 tessera-composites = { path = "engine/rules/composites" }
 tessera-cpu = { path = "engine/rules/cpu" }

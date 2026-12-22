@@ -6,14 +6,16 @@ use crate::kit::{
 use tessera_graph::Order;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{
-    Arg, Compute, Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Ops, Read, Shape,
-    Step, T, Tree, load_key, sites,
+    Arg, ByBackend, Compute, Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Ops,
+    Read, Shape, Source, Step, T, Tree, load_key, sites,
 };
 
 const TWY_THREADS_DEF: usize = 128;
 const TWY_VTILE: usize = 16;
 const SSD_VTILE: usize = 32;
 const TWY_SMEM_BYTES: usize = 32_768;
+const TWY_PREP_SMEM_BYTES: usize = 24_576;
+const TWY_SP_WORDS: usize = 928;
 const TWY_COMMIT_SMEM_BYTES: usize = 21_168;
 const TWY_VD_SMEM_BYTES: usize = 49_152;
 const TWY_VD_COMMIT_SMEM_BYTES: usize = 37_552;
@@ -22,6 +24,16 @@ const DEC_FAST_MAX_ROWS: usize = 16;
 const MIN_ROWS_DEF: usize = 4;
 const SSM_MIN_ROWS_DEF: usize = 17;
 const MIN_SLOT_ROWS_DEF: usize = 4;
+const PREP_MIN_ROWS_DEF: usize = 128;
+const SPLIT_KERNEL: &str = include_str!("delta_tree_wy_split.cu");
+const SPLIT_LOCAL: &[(&str, &str)] = &[(
+    "delta_tree_wy_common.cuh",
+    include_str!("delta_tree_wy_common.cuh"),
+)];
+
+tessera_device::device_module!(
+    split_text = Cuda("delta_tree_wy_split.cu", SPLIT_KERNEL, SPLIT_LOCAL)
+);
 
 /// Upper dimension caps preventing u32 index wraparound.
 pub(crate) const MAX_ROWS: usize = 1 << 20;
@@ -33,6 +45,8 @@ tessera_lower::knob_table! {
     min_slot_rows = MIN_SLOT_ROWS_DEF, knob 0..=64;
     max_rows = 0, knob 0..=65536;
     vd_prefer = 0, knob 0..=1;
+    prep_min_rows = PREP_MIN_ROWS_DEF, knob 0..=65536;
+    prep_groups = 4, knob 1..=4;
 }
 
 tessera_lower::knob_table! {
@@ -269,6 +283,136 @@ fn twy_commit(k: &CudaDeltaTreeWy) -> Option<KernelRef> {
     k.keeping.twin(|keeping| CudaDeltaTreeWy { keeping, ..*k })
 }
 
+fn split_source(tune: base::Tune, prep_groups: usize, entry: &'static str) -> Source {
+    let defs = [
+        ("TWY_THREADS", TWY_THREADS_DEF),
+        ("TWY_GROUPS", tune.twy_groups()),
+        ("TWY_PREP_GROUPS", prep_groups),
+        ("TWY_WIDE", tune.twy_wide()),
+    ];
+    let text = tessera_device::cuda_prefixed(split_text(), defs);
+    Source::Fixed {
+        text: ByBackend::from_fn(|_| text),
+        entry,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "cuda_delta_tree_wy_prep",
+    sizes = [self.site.rows.most(), self.site.heads, self.site.kv_heads],
+    work = self.site.rows.most() * self.site.heads * self.site.key_width * 32,
+    guess = GUESS * 0.0625,
+    accepts = prep_accepts,
+    emits = prep_emits,
+    needs = Needs {
+        bf16_tile: true,
+        ..needs(Backend::Cuda, TWY_PREP_SMEM_BYTES, TWY_THREADS_DEF)
+    },
+    order = Order::PerConfig,
+    source = split_source(self.tune, self.prep_groups, "cuda_delta_tree_wy_128_prep"),
+    launches = prep_launches,
+)]
+struct CudaDeltaTreeWyPrep {
+    site: sites::Delta,
+    keeping: Keeping,
+    io_mask: u32,
+    prep_groups: usize,
+    tune: base::Tune,
+}
+
+fn prep_accepts(k: &CudaDeltaTreeWyPrep, input: usize, form: &dyn Stored) -> bool {
+    match input {
+        0 => slot_matches(k.io_mask, 0, form),
+        1 => slot_matches(k.io_mask, 1, form),
+        2 => slot_matches(k.io_mask, 3, form),
+        3 => slot_matches(k.io_mask, 4, form),
+        4 | 5 => form.name() == "u32",
+        _ => false,
+    }
+}
+
+fn prep_emits(_: &CudaDeltaTreeWyPrep, form: &dyn Stored) -> bool {
+    form.name() == "f32"
+}
+
+fn prep_launches(k: &CudaDeltaTreeWyPrep, step: &Step) -> Vec<Launch> {
+    let d = &k.site;
+    let n_chunks = d.rows.most().div_ceil(32);
+    let mut args: Vec<_> = (0..6).map(|i| step.read(i)).collect();
+    args.extend([
+        step.out(),
+        Arg::count(d.heads),
+        Arg::count(d.kv_heads),
+        Arg::size(k.keeping.rows(d.rows)),
+        Arg::count(k.io_mask as usize),
+    ]);
+    vec![Launch {
+        args,
+        shape: Shape::Grid {
+            across: n_chunks,
+            down: d.heads.max(1),
+            threads: TWY_THREADS_DEF,
+        },
+    }]
+}
+
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "cuda_delta_tree_wy_rec",
+    sizes = [self.site.seqs, self.site.rows.most(), self.site.heads, self.site.width],
+    work = self.site.out() * self.site.key_width * 4,
+    guess = GUESS * 0.0625,
+    accepts = rec_accepts,
+    emits = rec_emits,
+    needs = Needs {
+        bf16_tile: true,
+        ..needs(Backend::Cuda, TWY_SMEM_BYTES, TWY_THREADS_DEF)
+    },
+    order = Order::PerConfig,
+    source = split_source(self.tune, self.prep_groups, "cuda_delta_tree_wy_128_rec"),
+    launches = rec_launches,
+    no_spare,
+)]
+struct CudaDeltaTreeWyRec {
+    site: sites::Delta,
+    keeping: Keeping,
+    io_mask: u32,
+    blocks: usize,
+    prep_groups: usize,
+    tune: base::Tune,
+}
+
+fn rec_accepts(k: &CudaDeltaTreeWyRec, input: usize, form: &dyn Stored) -> bool {
+    match input {
+        0..=4 => slot_matches(k.io_mask, input, form),
+        5 | 6 => form.name() == "u32",
+        7 | 8 => form.name() == "f32",
+        _ => false,
+    }
+}
+
+fn rec_emits(k: &CudaDeltaTreeWyRec, form: &dyn Stored) -> bool {
+    slot_matches(k.io_mask, 5, form)
+}
+
+fn rec_launches(k: &CudaDeltaTreeWyRec, step: &Step) -> Vec<Launch> {
+    let d = &k.site;
+    let store = usize::from(k.keeping != Keeping::Peeks);
+    let mut args: Vec<_> = (0..9).map(|i| step.read(i)).collect();
+    args.extend([step.out(), k.keeping.keep(step), Arg::value(&d.scale)]);
+    args.extend([d.seqs, d.heads, d.kv_heads, d.width].map(Arg::count));
+    args.extend([
+        Arg::size(k.keeping.rows(d.rows)),
+        Arg::count(store),
+        Arg::count(k.io_mask as usize),
+    ]);
+    vec![Launch {
+        args,
+        shape: Shape::grid((k.blocks, 1), TWY_THREADS_DEF),
+    }]
+}
+
 // Linear/chunked per-slot sites only, no parents, Compute::Bf16.
 fn propose_site(tree: &Tree, at: T, port: &'static base::Port, erase: bool) -> Option<Vec<Draft>> {
     if tree.compute_at(at) != Compute::Bf16 {
@@ -294,17 +438,19 @@ fn propose_site(tree: &Tree, at: T, port: &'static base::Port, erase: bool) -> O
     }
 
     let (rows, plan) = (site.rows.most(), plan_target(tree, site.rows.most()));
-    let (min_rows, min_slot_rows, max_rows, vd_prefer) = if erase {
+    let (min_rows, min_slot_rows, max_rows, vd_prefer, prep_min_rows, prep_groups) = if erase {
         let c = Tune::at(&tree.knobs, plan);
         (
             c.min_rows(),
             c.min_slot_rows(),
             c.max_rows(),
             c.vd_prefer() != 0,
+            c.prep_min_rows(),
+            c.prep_groups(),
         )
     } else {
         let c = SsmWyTune::at(&tree.knobs, plan);
-        (c.min_rows(), c.min_slot_rows(), c.max_rows(), false)
+        (c.min_rows(), c.min_slot_rows(), c.max_rows(), false, 0, 4)
     };
     let tune = port.tune(&tree.knobs, &plan);
     check_twy_bounds(
@@ -323,6 +469,57 @@ fn propose_site(tree: &Tree, at: T, port: &'static base::Port, erase: bool) -> O
         .checked_mul(site.heads)?
         .checked_mul(site.width.div_ceil(vtile))?;
     let keeping = tree.keeping();
+    if erase
+        && !site.vector_decay
+        && matches!(keeping, Keeping::Stores)
+        && prep_min_rows != 0
+        && rows >= prep_min_rows
+        && site.heads <= 65_535
+    {
+        let scratch = rows
+            .div_ceil(32)
+            .checked_mul(site.heads)?
+            .checked_mul(TWY_SP_WORDS)?;
+        let prep_reads = vec![
+            Read::Node(site.reads[0]),
+            Read::Node(site.reads[1]),
+            Read::Node(site.reads[3]),
+            Read::Node(site.reads[4]),
+            Read::Node(slots),
+            Read::Node(positions),
+        ];
+        let d0 = Draft::new(
+            CudaDeltaTreeWyPrep {
+                site,
+                keeping,
+                io_mask,
+                prep_groups,
+                tune,
+            },
+            prep_reads,
+            scratch,
+        );
+        let mut rec_reads: Vec<Read> = site.reads.into_iter().map(Read::Node).collect();
+        rec_reads.extend([
+            Read::Node(slots),
+            Read::Node(positions),
+            Read::Draft(0),
+            Read::Kept(idx),
+        ]);
+        let d1 = Draft::new(
+            CudaDeltaTreeWyRec {
+                site,
+                keeping,
+                io_mask,
+                blocks,
+                prep_groups,
+                tune,
+            },
+            rec_reads,
+            site.out(),
+        );
+        return Some(vec![d0, d1]);
+    }
     let preferred = rows > DEC_FAST_MAX_ROWS
         || keeping == Keeping::Peeks
         || rows >= site.seqs.saturating_mul(min_slot_rows);

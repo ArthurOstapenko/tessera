@@ -4,7 +4,7 @@ mod looped_test;
 
 use tessera_models::Stack;
 use tessera_models::inkling2::{Config, Plain, program, stepper};
-use tessera_parity::{Spec, Stepper, suite};
+use tessera_parity::{Spec, Stepper, stepped, suite};
 use tessera_trace::Composite::{Attention, Model, Moe};
 use tessera_trace::Graph;
 
@@ -20,29 +20,22 @@ fn compact() -> Config {
     }
 }
 
-fn small() -> Graph {
-    program::<Plain>(&compact())
-}
-
-pub fn release() -> Graph {
-    program::<Plain>(&Config::mini(1, 1024))
-}
-
-const STEPPER: Stepper = Stepper {
-    small: || stepper::<Plain>(&compact()),
-    release: || stepper::<Plain>(&Config::mini(1, 1024)),
-    drift: tessera_parity::MLA_DRIFT,
-};
+stepped!(
+    program::<Plain>,
+    stepper::<Plain>,
+    compact(),
+    Config::mini,
+    (1, 1024),
+    1024,
+    MLA_DRIFT
+);
 
 const SPEC: Spec = Spec {
     name: "inkling2",
-    release,
-    parameters: 26_070_385_152,
     regions: &[(Attention, 48), (Moe, 48), (Model, 1)],
     stepper: Some(STEPPER),
     small: Some(small),
-    files: &[],
-    golden: None,
+    ..Spec::new(release, 26_070_385_152)
 };
 
 suite!("inkling2", SPEC);

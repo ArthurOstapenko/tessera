@@ -1,6 +1,7 @@
 //! Parity and narrow-form lowering checks for `allow`, `mask` and `causal`.
 
 use tessera_kernels as _;
+use tessera_views as _;
 
 use tessera_graph::DimName::{Context, Heads, Rows, Vocab};
 use tessera_graph::{DType, Dim, DimExpr, Graph, Mask, TensorType};

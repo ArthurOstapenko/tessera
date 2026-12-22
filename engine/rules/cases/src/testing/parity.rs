@@ -4,10 +4,12 @@ use super::trellis::{
     MoeFix, MoeSpec, assert_close, fill_f32, first_out, low, moe_dev, moe_graph, moe_pins,
     set_knobs,
 };
-use tessera_interp::Tensor;
+use tessera_graph::Graph;
+use tessera_interp::{Tensor, run};
 use tessera_lower::form::{B128_F16_FORM, F16_FORM};
 use tessera_lower::{Compute, Device, Limits, Pins, Plan, Platform, Settings, Weight};
 use tessera_run::open;
+use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff};
 
 /// A CUDA platform at `arch` for cost-based lowering tests.
@@ -54,6 +56,26 @@ pub fn gap(
         }
     }
     worst
+}
+
+/// The plan of each run matches the interpreter within `tol`.
+pub fn parity(
+    g: &Graph,
+    ws: &[Tensor],
+    ins: &[Tensor],
+    tol: f32,
+    label: &str,
+    plan: impl Fn(&Settings) -> Plan,
+) {
+    let want = run(g, ws, 0, ins).unwrap();
+    for settings in runs() {
+        let diff = gap(plan(&settings), &settings, ws, ins, &want);
+        assert!(
+            diff <= tol,
+            "{label} {:?}: off by {diff:e}",
+            settings.backend
+        );
+    }
 }
 
 /// Pins up/gate/down weights to `fname` and scales to compact forms.

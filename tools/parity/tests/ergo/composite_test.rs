@@ -62,12 +62,8 @@ fn mix_lowers() {
         }
     }
     let mut rot = small.clone();
-    (
-        rot.stack.hidden,
-        rot.stack.ffn,
-        rot.dense_ffn,
-        rot.shared_ffn,
-    ) = (128, 128, 128, 128);
+    (rot.stack.hidden, rot.stack.ffn) = (128, 128);
+    (rot.dense_ffn, rot.shared_ffn) = (128, 128);
     let bf_sizes = [(Seqs, 2), (Rows, 8), (Context, 64)];
     for g in [stepper(&small), program(&small), stepper_rotated(&rot)] {
         for mode in [MoeShard::Ep, MoeShard::EpBal(2)] {

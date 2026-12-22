@@ -59,6 +59,22 @@ pub mod form {
         Load, NVFP4_FORM, NVFP4_G16_FORM, U32_FORM, named,
     };
     pub use tessera_kernel_registry::form::*;
+
+    /// Elements one wide load brings a lane.
+    pub const WIDE: u32 = 4;
+
+    /// Coerces input and output forms to supported plain/writable float forms.
+    pub fn io_pair(
+        in_form: &'static dyn Load,
+        out_form: &'static dyn Load,
+    ) -> (&'static dyn Load, &'static dyn Load) {
+        (plain(in_form), writable(out_form))
+    }
+
+    /// Unique entry name for a kernel specialized on `(in_form, out_form)`.
+    pub fn io_name(base: &str, in_form: &dyn Load, out_form: &dyn Load) -> String {
+        plan_entry(base, &[in_form.name(), out_form.name()])
+    }
 }
 
 /// Accepts only f32 outputs.

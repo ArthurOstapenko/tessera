@@ -18,6 +18,11 @@ tessera_device::device_module!(
 );
 
 tessera_lower::knob_table! {
+    kernel "cuda_hc_up_mix" as CudaTune;
+    q8_min_rows = 8, knob 1..=64;
+}
+
+tessera_lower::knob_table! {
     kernel "rocm_hc_up_mix" as RocmTune;
     wmma_min_m = 3, knob 1..=64;
     wmma_max_m = 16, knob 0..=64;
@@ -70,14 +75,18 @@ fn dec_col_tile(mr: usize, w_q8: bool) -> usize {
 }
 
 fn up_mix_threads(k: &HcUpMix) -> usize {
-    if k.w_q8 && (k.rocm_r16 || dec_mr(k.rows, flag_bf16(k.flags, 0), true, false).is_some()) {
+    if k.w_q8 && (k.rocm_r16 || dec_mr(k.rows, flag_bf16(k.flags, 0), true, k.rocm, false).is_some())
+    {
         ROCM_Q8_DEC_THREADS
     } else {
         THREADS
     }
 }
 
-fn dec_mr(rows: usize, down_bf16: bool, w_q8: bool, sm70: bool) -> Option<usize> {
+fn dec_mr(rows: usize, down_bf16: bool, w_q8: bool, rocm: bool, sm70: bool) -> Option<usize> {
+    if !rocm && w_q8 {
+        return None;
+    }
     if w_q8 || sm70 {
         return match rows {
             1 => Some(1),
@@ -129,7 +138,7 @@ struct HcUpMix {
 }
 
 fn hc_up_mix_needs(k: &HcUpMix) -> Needs {
-    let dec = dec_mr(k.rows, flag_bf16(k.flags, 0), k.w_q8, k.sm70);
+    let dec = dec_mr(k.rows, flag_bf16(k.flags, 0), k.w_q8, k.rocm, k.sm70);
     let smem = match (k.rocm_r16, dec, k.rocm, k.w_q8) {
         (true, _, true, true) => ROCM_Q8_R16_SMEM,
         (false, Some(_), true, true) => ROCM_Q8_DEC_SMEM,
@@ -165,7 +174,15 @@ fn rocm_source(k: &HcUpMix, sym: &'static str) -> Source {
 fn hc_up_mix_source(k: &HcUpMix) -> Source {
     let down_bf16 = flag_bf16(k.flags, 0);
     if k.w_q8 {
-        let dec = dec_mr(k.rows, down_bf16, true, false);
+        if let Some(t) = k.tune {
+            let sym = if down_bf16 {
+                "cuda_hc_up_mix_q8_bf16"
+            } else {
+                "cuda_hc_up_mix_q8_f32"
+            };
+            return PORT.source(t, sym);
+        }
+        let dec = dec_mr(k.rows, down_bf16, true, true, false);
         let sym = if k.rocm_r16 {
             if down_bf16 {
                 "rocm_hc_up_mix_q8_r16x16_bf16"
@@ -188,7 +205,7 @@ fn hc_up_mix_source(k: &HcUpMix) -> Source {
         };
         return rocm_source(k, sym);
     }
-    let dec = dec_mr(k.rows, down_bf16, false, k.sm70);
+    let dec = dec_mr(k.rows, down_bf16, false, k.rocm, k.sm70);
     let sym = match (dec, down_bf16) {
         (Some(1), true) => "cuda_hc_up_mix_dec_bf16_m1",
         (Some(2), true) => "cuda_hc_up_mix_dec_bf16_m2",
@@ -224,7 +241,7 @@ fn hc_up_mix_emits(k: &HcUpMix, f: &dyn Stored) -> bool {
 fn hc_up_mix_launches(k: &HcUpMix, step: &Step) -> Vec<Launch> {
     let (across, down) = if k.rocm_r16 {
         (k.hidden / 16, k.rows.div_ceil(16))
-    } else if let Some(mr) = dec_mr(k.rows, flag_bf16(k.flags, 0), k.w_q8, k.sm70) {
+    } else if let Some(mr) = dec_mr(k.rows, flag_bf16(k.flags, 0), k.w_q8, k.rocm, k.sm70) {
         (k.hidden / dec_col_tile(mr, k.w_q8), 1)
     } else {
         (k.hidden / 32, k.rows.div_ceil(64))
@@ -277,7 +294,7 @@ fn hc_up_mix_load(k: &HcUpMix, _: usize) -> Option<Load> {
             },
         });
     }
-    if let Some(mr) = dec_mr(k.rows, flag_bf16(k.flags, 0), k.w_q8, k.sm70) {
+    if let Some(mr) = dec_mr(k.rows, flag_bf16(k.flags, 0), k.w_q8, k.rocm, k.sm70) {
         let tile = dec_col_tile(mr, k.w_q8);
         let groups = k.hidden / tile;
         let dec_trips = if k.w_q8 || mr == 1 {
@@ -346,15 +363,18 @@ struct Site {
 fn fused(tree: &Tree, site: &Site, rocm: bool) -> Option<Draft> {
     let ([rows, hidden, k], [d_bf16, h_bf16, o_bf16]) = (site.sizes, site.bf16);
     let sm70 = !rocm && tree.chip == "sm_70";
-    if !rocm && dec_mr(rows, d_bf16, false, sm70).is_none() && !d_bf16 && !site.tiled {
+    let target = plan_target(tree, rows);
+    if !rocm && site.w_q8 && rows < CudaTune::at(&tree.knobs, target).q8_min_rows() {
+        return None;
+    }
+    if !rocm && dec_mr(rows, d_bf16, site.w_q8, rocm, sm70).is_none() && !d_bf16 && !site.tiled {
         return None;
     }
     let flags = u8::from(d_bf16) | (u8::from(h_bf16) << 1) | (u8::from(o_bf16) << 2);
-    let target = plan_target(tree, rows);
     let (tune, rocm_waves, rocm_r16, rocm_pf) = if rocm {
         let rt = RocmTune::at(&tree.knobs, target);
         let r16 = site.w_q8 && rows >= rt.wmma_min_m() && rows <= rt.wmma_max_m();
-        let prefill = !r16 && dec_mr(rows, d_bf16, site.w_q8, false).is_none();
+        let prefill = !r16 && dec_mr(rows, d_bf16, site.w_q8, true, false).is_none();
         let pf = RocmPfTune {
             nt_hn: if prefill { rt.nt_hn() } else { DEF_NT_HN },
             fast_sig: rt.fast_sig(),
@@ -414,7 +434,7 @@ fn check_named(tree: &Tree, at: T, want: &Want, rocm: bool) -> Option<Vec<Draft>
     } = Named::find(tree, at, want)?;
     let &hidden = tree.node(mix).shape.last()?;
     let w_name = tree.node(w).form.name();
-    let w_q8 = rocm && w_name == "q8_0";
+    let w_q8 = w_name == "q8_0";
     if !tree.leaf(w) || (!w_q8 && w_name != BF16_FORM.name()) {
         return None;
     }

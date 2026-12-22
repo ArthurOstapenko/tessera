@@ -16,36 +16,6 @@ fn seeded(seed: u64) -> Sampling {
     }
 }
 
-/// Allows a small fixed token set.
-struct Few(Vec<u32>);
-
-impl Guide for Few {
-    fn allowed(&mut self) -> Result<Allowed, Fault> {
-        Ok(Allowed::Few(self.0.clone()))
-    }
-
-    fn accept(&mut self, _: u32) -> Result<(), Fault> {
-        Ok(())
-    }
-}
-
-/// Applies fixed logit edits on every pick.
-struct Edits(Vec<Edit>);
-
-impl Guide for Edits {
-    fn allowed(&mut self) -> Result<Allowed, Fault> {
-        Ok(Allowed::Any)
-    }
-
-    fn accept(&mut self, _: u32) -> Result<(), Fault> {
-        Ok(())
-    }
-
-    fn edits(&mut self) -> Vec<Edit> {
-        self.0.clone()
-    }
-}
-
 /// Fixed allowed mask with optional logit edits.
 struct MaskGuide {
     allowed: Allowed,
@@ -63,6 +33,53 @@ impl Guide for MaskGuide {
 
     fn edits(&mut self) -> Vec<Edit> {
         self.edits.clone()
+    }
+}
+
+const PROMPT: &[u32] = &[1, 2, 3, 4, 5, 6, 7, 8];
+
+/// Adds 100 to token 2.
+const BOOST: [Edit; 1] = [Edit {
+    id: 2,
+    add: 100.0,
+    rep: 1.0,
+}];
+
+const HOLD_CFGS: [&[&str]; 2] = [
+    &["batch:prefill_rows=2", "batch:decode_steps=2"],
+    &[
+        "spec:exact_sampled=1",
+        "batch:prefill_rows=2",
+        "batch:decode_steps=2",
+    ],
+];
+
+fn guide(allowed: Allowed, edits: &[Edit]) -> Option<Box<dyn Guide>> {
+    let edits = edits.to_vec();
+    Some(Box::new(MaskGuide { allowed, edits }))
+}
+
+/// A guided greedy request for 5 tokens after `[3]`.
+fn masked(allowed: Allowed, edits: &[Edit]) -> Request {
+    Request {
+        guide: guide(allowed, edits),
+        ..req(&[3], 5)
+    }
+}
+
+/// A seeded sampled request.
+fn sampled(seed: u64, tokens: &[u32], max_tokens: usize) -> Request {
+    Request {
+        sampling: seeded(seed),
+        ..req(tokens, max_tokens)
+    }
+}
+
+/// `request` with host logprobs.
+fn with_lp(request: Request) -> Request {
+    Request {
+        logprobs: Some(0),
+        ..request
     }
 }
 
@@ -113,17 +130,13 @@ fn check_cases(
     cases: &[Case],
     verify_hold: bool,
 ) {
-    let prompt = &[1, 2, 3, 4, 5, 6, 7, 8];
     for &(label, steps, mk_guide) in cases {
         let mut engine = open(steps, knobs);
         let mk_g = || Request {
             guide: mk_guide(),
             ..req(&[3], 5)
         };
-        let mk_s = || Request {
-            sampling: seeded(seed),
-            ..req(prompt, 4)
-        };
+        let mk_s = || sampled(seed, PROMPT, 4);
         let (got_g, got_s) = run_pair(&mut engine, budget, mk_g(), mk_s(), Some(2));
         assert_eq!(got_g.len(), 2, "{label}: greedy should decode 2 tokens");
         assert!(got_s.is_empty(), "{label}: sampled should still prefill");
@@ -146,14 +159,15 @@ pub fn batch_mixed_fast(open: &dyn Fn(Steps, &[&str]) -> Engine) {
     let cases: [Case; 3] = [
         ("plain", Steps::Plain, || None),
         ("guided", Steps::Masked, || {
-            Some(Box::new(Few(vec![0, 1, 2, 3, 4, 5])))
+            guide(Allowed::Few(vec![0, 1, 2, 3, 4, 5]), &[])
         }),
         ("edited", Steps::Masked, || {
-            Some(Box::new(Edits(vec![Edit {
+            let edit = Edit {
                 id: 0,
                 add: -0.5,
                 rep: 1.2,
-            }])))
+            };
+            guide(Allowed::Any, &[edit])
         }),
     ];
     check_cases(open, &[], Some(3), 7, &cases, false);
@@ -164,38 +178,25 @@ pub fn batch_hold_fast(open: &dyn Fn(Steps, &[&str]) -> Engine) {
     let cases: [Case; 2] = [
         ("plain", Steps::Plain, || None),
         ("guided", Steps::Masked, || {
-            Some(Box::new(Few(vec![0, 1, 2, 3, 4, 5])))
+            guide(Allowed::Few(vec![0, 1, 2, 3, 4, 5]), &[])
         }),
     ];
-    let knobs = &["batch:prefill_rows=2", "batch:decode_steps=2"];
-    check_cases(open, knobs, None, 11, &cases, true);
+    check_cases(open, HOLD_CFGS[0], None, 11, &cases, true);
 }
 
 /// Verifies mixed batches match solo under `spec:exact_sampled=1`.
 pub fn batch_exact_parity(open: &dyn Fn(Steps, &[&str]) -> Engine) {
-    let prompt = &[1, 2, 3, 4, 5, 6, 7, 8];
-    let configs: [&[&str]; 2] = [
-        &["spec:exact_sampled=1"],
-        &[
-            "spec:exact_sampled=1",
-            "batch:prefill_rows=2",
-            "batch:decode_steps=2",
-        ],
-    ];
-    for knobs in configs {
+    for knobs in [&["spec:exact_sampled=1"][..], HOLD_CFGS[1]] {
         let mut engine = open(Steps::Masked, knobs);
         let budget = (knobs.len() == 1).then_some(3);
         let mk_g = || Request {
-            guide: Some(Box::new(Few(vec![0, 1, 2, 3, 4, 5]))),
+            guide: guide(Allowed::Few(vec![0, 1, 2, 3, 4, 5]), &[]),
             ..req(&[3], 6)
         };
         let solo_g = gen_ids(&mut engine, req(&[3], 6));
         let solo_guided = gen_ids(&mut engine, mk_g());
         for seed in 0..6 {
-            let mk_s = || Request {
-                sampling: seeded(seed),
-                ..req(prompt, 6)
-            };
+            let mk_s = || sampled(seed, PROMPT, 6);
             let solo_s = gen_ids(&mut engine, mk_s());
             let (got_g, got_s) = run_pair(&mut engine, budget, req(&[3], 6), mk_s(), None);
             assert_eq!(got_g, solo_g, "greedy mismatch seed={seed} knobs={knobs:?}");
@@ -212,67 +213,25 @@ pub fn batch_exact_parity(open: &dyn Fn(Steps, &[&str]) -> Engine) {
 
 /// Verifies unsorted `Allowed::Few` breaks ties by lowest id.
 pub fn batch_hold_sparse_tie(open_tied: &dyn Fn(Steps, &[&str]) -> Engine) {
-    let prompt = &[1, 2, 3, 4, 5, 6, 7, 8];
-    let configs: [&[&str]; 2] = [
-        &["batch:prefill_rows=2", "batch:decode_steps=2"],
-        &[
-            "spec:exact_sampled=1",
-            "batch:prefill_rows=2",
-            "batch:decode_steps=2",
-        ],
-    ];
-    for knobs in configs {
+    for knobs in HOLD_CFGS {
         let mut engine = open_tied(Steps::Masked, knobs);
-        let mk_g = || Request {
-            guide: Some(Box::new(Few(vec![5, 1]))),
-            ..req(&[3], 5)
-        };
-        let mk_s = || Request {
-            sampling: seeded(11),
-            ..req(prompt, 4)
-        };
-        let (got_g, got_s) = run_pair(&mut engine, None, mk_g(), mk_s(), Some(4));
-        assert!(got_s.is_empty(), "Hold should delay sampling: {knobs:?}");
-        let kernels = engine.kernels();
-        assert!(
-            kernels.contains_key("argmax"),
-            "Hold guided greedy left Role::Tokens path ({knobs:?}): {kernels:?}"
-        );
-        let ref_req = Request {
-            logprobs: Some(0),
-            ..mk_g()
-        };
-        let (ref_g, ref_s) = run_pair(&mut engine, None, ref_req, mk_s(), Some(4));
-        assert!(
-            ref_s.is_empty(),
-            "Hold ref should delay sampling: {knobs:?}"
-        );
-        assert_eq!(got_g, vec![1, 1, 1, 1], "knobs={knobs:?}");
-        assert_eq!(got_g, ref_g, "sparse tie-break diverged ({knobs:?})");
+        let few = Allowed::Few(vec![5, 1]);
+        let got = check_hold_mask(&mut engine, knobs, "sparse_tie", 32, &few, &[]);
+        assert_eq!(got, vec![1, 1, 1, 1], "knobs={knobs:?}");
     }
 }
 
 /// Verifies `spec:exact_sampled=0` RNG parity without double draws.
 pub fn batch_off_parity(open: &dyn Fn(Steps, &[&str]) -> Engine) {
-    let prompt = &[1, 2, 3, 4, 5, 6, 7, 8];
     let mut engine = open(Steps::Masked, &[]);
     for seed in 0..6 {
-        let mk_s = || Request {
-            sampling: seeded(seed),
-            ..req(prompt, 6)
-        };
+        let mk_s = || sampled(seed, PROMPT, 6);
         // Two mixed fast-path steps, then one pure Filled step.
         let (_, fast) = run_pair(&mut engine, Some(3), req(&[3], 2), mk_s(), None);
         // Three mixed host-logit steps, zero Filled steps.
-        let host_g = Request {
-            logprobs: Some(0),
-            ..req(&[3], 4)
-        };
+        let host_g = with_lp(req(&[3], 4));
         let (_, with_lp) = run_pair(&mut engine, Some(3), host_g, mk_s(), None);
-        let other_s = Request {
-            sampling: seeded(99),
-            ..req(&[3], 4)
-        };
+        let other_s = sampled(99, &[3], 4);
         let (_, both_s) = run_pair(&mut engine, Some(3), other_s, mk_s(), None);
         assert_eq!(
             fast, with_lp,
@@ -291,18 +250,8 @@ fn check_hold_mask(
     allowed: &Allowed,
     edits: &[Edit],
 ) -> Vec<u32> {
-    let prompt = &[1, 2, 3, 4, 5, 6, 7, 8];
-    let mk_g = || Request {
-        guide: Some(Box::new(MaskGuide {
-            allowed: allowed.clone(),
-            edits: edits.to_vec(),
-        })),
-        ..req(&[3], 5)
-    };
-    let mk_s = || Request {
-        sampling: seeded(11),
-        ..req(prompt, 4)
-    };
+    let mk_g = || masked(allowed.clone(), edits);
+    let mk_s = || sampled(11, PROMPT, 4);
     let (got_g, got_s) = run_pair(engine, None, mk_g(), mk_s(), Some(4));
     assert!(got_s.is_empty(), "{label}: Hold should delay ({knobs:?})");
     let kernels = engine.kernels();
@@ -310,11 +259,7 @@ fn check_hold_mask(
         kernels.contains_key("argmax"),
         "{label}: fast path left Role::Tokens ({knobs:?}): {kernels:?}"
     );
-    let ref_req = Request {
-        logprobs: Some(0),
-        ..mk_g()
-    };
-    let (ref_g, ref_s) = run_pair(engine, None, ref_req, mk_s(), Some(4));
+    let (ref_g, ref_s) = run_pair(engine, None, with_lp(mk_g()), mk_s(), Some(4));
     assert!(
         ref_s.is_empty(),
         "{label}: Hold ref should delay ({knobs:?})"
@@ -330,14 +275,6 @@ fn check_hold_mask(
 
 /// Verifies empty effective masks fall back to unrestricted argmax.
 pub fn batch_empty_mask_parity(open: &dyn Fn(Steps, &[&str]) -> Engine, vocab: u32) {
-    let configs: [&[&str]; 2] = [
-        &["batch:prefill_rows=2", "batch:decode_steps=2"],
-        &[
-            "spec:exact_sampled=1",
-            "batch:prefill_rows=2",
-            "batch:decode_steps=2",
-        ],
-    ];
     let mut empty_cases: Vec<(&'static str, Allowed)> = vec![
         ("all_oov_few", Allowed::Few(vec![999_999])),
         ("empty_few", Allowed::Few(vec![])),
@@ -347,16 +284,11 @@ pub fn batch_empty_mask_parity(open: &dyn Fn(Steps, &[&str]) -> Engine, vocab: u
     if vocab < 32 {
         empty_cases.push(("pad_bit_few", Allowed::Few(vec![vocab])));
     }
-    let boost = [Edit {
-        id: 2,
-        add: 100.0,
-        rep: 1.0,
-    }];
-    for knobs in configs {
+    for knobs in HOLD_CFGS {
         let mut engine = open(Steps::Masked, knobs);
         for (label, allowed) in &empty_cases {
             check_hold_mask(&mut engine, knobs, label, vocab, allowed, &[]);
-            let got = check_hold_mask(&mut engine, knobs, label, vocab, allowed, &boost);
+            let got = check_hold_mask(&mut engine, knobs, label, vocab, allowed, &BOOST);
             assert_eq!(got, vec![2, 2, 2, 2], "{label}: edit lost ({knobs:?})");
         }
         let partial = Allowed::Few(vec![5, 999_999]);
@@ -371,28 +303,13 @@ pub fn batch_no_logits_guard(
     open_ref: &dyn Fn(Steps, &[&str]) -> Engine,
     vocab: u32,
 ) {
-    let prompt = &[1, 2, 3, 4, 5, 6, 7, 8];
-    let knobs = &["batch:prefill_rows=2", "batch:decode_steps=2"];
+    let knobs = HOLD_CFGS[0];
     let mut engine = open_no_logits(Steps::Masked, knobs);
     let mut reference = open_ref(Steps::Masked, knobs);
-    let allowed = Allowed::Few(vec![999_999]);
-    let mk_g = || Request {
-        guide: Some(Box::new(MaskGuide {
-            allowed: allowed.clone(),
-            edits: Vec::new(),
-        })),
-        ..req(&[3], 5)
-    };
-    let mk_s = || Request {
-        sampling: seeded(11),
-        ..req(prompt, 4)
-    };
+    let mk_g = || masked(Allowed::Few(vec![999_999]), &[]);
+    let mk_s = || sampled(11, PROMPT, 4);
     let (got_g, got_s) = run_pair(&mut engine, None, mk_g(), mk_s(), Some(4));
-    let ref_req = Request {
-        logprobs: Some(0),
-        ..mk_g()
-    };
-    let (ref_g, ref_s) = run_pair(&mut reference, None, ref_req, mk_s(), Some(4));
+    let (ref_g, ref_s) = run_pair(&mut reference, None, with_lp(mk_g()), mk_s(), Some(4));
     assert!(got_s.is_empty() && ref_s.is_empty());
     assert!(
         got_g.iter().all(|&id| id < vocab),
@@ -408,36 +325,13 @@ pub fn batch_stripped_mask_parity(
     vocab: u32,
     masks: &[(&str, Allowed)],
 ) {
-    let prompt = &[1, 2, 3, 4, 5, 6, 7, 8];
-    let configs: [&[&str]; 2] = [
-        &["batch:prefill_rows=2", "batch:decode_steps=2"],
-        &[
-            "spec:exact_sampled=1",
-            "batch:prefill_rows=2",
-            "batch:decode_steps=2",
-        ],
-    ];
-    let boost = [Edit {
-        id: 2,
-        add: 100.0,
-        rep: 1.0,
-    }];
-    for knobs in configs {
+    for knobs in HOLD_CFGS {
         let mut stripped = open_stripped(Steps::Masked, knobs);
         let mut reference = open_ref(Steps::Masked, knobs);
         for (label, allowed) in masks {
-            for edits in [&[][..], &boost[..]] {
-                let mk_g = || Request {
-                    guide: Some(Box::new(MaskGuide {
-                        allowed: allowed.clone(),
-                        edits: edits.to_vec(),
-                    })),
-                    ..req(&[3], 5)
-                };
-                let mk_s = || Request {
-                    sampling: seeded(11),
-                    ..req(prompt, 4)
-                };
+            for edits in [&[][..], &BOOST[..]] {
+                let mk_g = || masked(allowed.clone(), edits);
+                let mk_s = || sampled(11, PROMPT, 4);
                 let (got_g, got_s) = run_pair(&mut stripped, None, mk_g(), mk_s(), Some(4));
                 assert!(got_s.is_empty(), "{label}: Hold should delay ({knobs:?})");
                 let kernels = stripped.kernels();
@@ -452,12 +346,8 @@ pub fn batch_stripped_mask_parity(
                 );
                 let (ref_fast, ref_s) = run_pair(&mut reference, None, mk_g(), mk_s(), Some(4));
                 assert!(ref_s.is_empty());
-                let ref_lp_req = Request {
-                    logprobs: Some(0),
-                    ..mk_g()
-                };
                 let (ref_lp, ref_lp_s) =
-                    run_pair(&mut reference, None, ref_lp_req, mk_s(), Some(4));
+                    run_pair(&mut reference, None, with_lp(mk_g()), mk_s(), Some(4));
                 assert!(ref_lp_s.is_empty());
                 assert_eq!(got_g, ref_fast, "{label}: stripped != ref fast ({knobs:?})");
                 assert_eq!(
@@ -481,14 +371,7 @@ fn check_owner_triple(
     require_argmax: bool,
     mk_g: impl Fn() -> Request,
 ) -> Vec<u32> {
-    let mk_drop = || Request {
-        sampling: seeded(11),
-        ..req(&[1, 2, 3, 4, 5, 6, 7, 8], 4)
-    };
-    let mk_kept = || Request {
-        sampling: seeded(11),
-        ..req(&[1], 5)
-    };
+    let mk_drop = || sampled(11, PROMPT, 4);
     let (drop_g, drop_s) = run_pair(engine, None, mk_g(), mk_drop(), Some(steps));
     assert!(drop_s.is_empty(), "{label}: Hold should drop ({knobs:?})");
     if require_argmax {
@@ -497,17 +380,14 @@ fn check_owner_triple(
             "{label}: dropped path left argmax ({knobs:?})"
         );
     }
-    let (kept_g, kept_s) = run_pair(engine, None, mk_g(), mk_kept(), Some(steps));
+    let kept = sampled(11, &[1], 5);
+    let (kept_g, kept_s) = run_pair(engine, None, mk_g(), kept, Some(steps));
     assert_eq!(
         kept_s.len(),
         steps,
         "{label}: sampled partner not kept ({knobs:?})"
     );
-    let lp_req = Request {
-        logprobs: Some(0),
-        ..mk_g()
-    };
-    let (lp_g, lp_s) = run_pair(engine, None, lp_req, mk_drop(), Some(steps));
+    let (lp_g, lp_s) = run_pair(engine, None, with_lp(mk_g()), mk_drop(), Some(steps));
     assert!(lp_s.is_empty(), "{label}: lp Hold should drop ({knobs:?})");
     assert_eq!(
         drop_g.len(),
@@ -521,54 +401,28 @@ fn check_owner_triple(
 
 /// Verifies short `Allowed::Bits` parity across owner states.
 pub fn batch_short_bits_parity(open: &dyn Fn(Steps, &[&str]) -> Engine, tied: bool) {
-    let configs: [&[&str]; 2] = [
-        &["batch:prefill_rows=2", "batch:decode_steps=2"],
-        &[
-            "spec:exact_sampled=1",
-            "batch:prefill_rows=2",
-            "batch:decode_steps=2",
-        ],
-    ];
     let cases: [(&str, Allowed, [u32; 3]); 3] = [
         ("bits_zero", Allowed::Bits(vec![0]), [32, 32, 34]),
         ("bits_bit5", Allowed::Bits(vec![1 << 5]), [5, 5, 34]),
         ("bits_empty", Allowed::Bits(vec![]), [0, 2, 34]),
     ];
-    let ed_ban = [Edit {
-        id: 2,
-        add: 100.0,
-        rep: 1.0,
-    }];
-    let ed_tail = [Edit {
-        id: 34,
-        add: 100.0,
-        rep: 1.0,
-    }];
+    let ed_tail = [Edit { id: 34, ..BOOST[0] }];
     let edit_sets: [(&str, &[Edit]); 3] = [
         ("none", &[]),
-        ("boost_banned", &ed_ban),
+        ("boost_banned", &BOOST),
         ("boost_tail", &ed_tail),
     ];
-    for knobs in configs {
+    for knobs in HOLD_CFGS {
         let mut engine = open(Steps::Masked, knobs);
         for (label, allowed, tied_want) in &cases {
             let explicit = Allowed::Bits(allowed.bits(2));
             for (ei, (elabel, edits)) in edit_sets.iter().enumerate() {
-                let mk_g = |a: &Allowed| Request {
-                    guide: Some(Box::new(MaskGuide {
-                        allowed: a.clone(),
-                        edits: edits.to_vec(),
-                    })),
-                    ..req(&[3], 5)
-                };
                 let tag = format!("{label}/{elabel}");
-                let drop_g =
-                    check_owner_triple(&mut engine, knobs, &tag, 4, true, || mk_g(allowed));
-                let mk_drop = Request {
-                    sampling: seeded(11),
-                    ..req(&[1, 2, 3, 4, 5, 6, 7, 8], 4)
-                };
-                let (exp_g, exp_s) = run_pair(&mut engine, None, mk_g(&explicit), mk_drop, Some(4));
+                let mk_g = || masked(allowed.clone(), edits);
+                let drop_g = check_owner_triple(&mut engine, knobs, &tag, 4, true, mk_g);
+                let mk_drop = sampled(11, PROMPT, 4);
+                let exp = masked(explicit.clone(), edits);
+                let (exp_g, exp_s) = run_pair(&mut engine, None, exp, mk_drop, Some(4));
                 assert!(exp_s.is_empty());
                 assert_eq!(drop_g, exp_g, "{tag}: dropped != explicit ({knobs:?})");
                 if tied {
@@ -584,6 +438,15 @@ pub fn batch_short_bits_parity(open: &dyn Fn(Steps, &[&str]) -> Engine, tied: bo
     }
 }
 
+/// A guided request that bans `stop` until 2 tokens.
+fn stopping(allowed: Allowed, edits: &[Edit], stop: &[u32]) -> Request {
+    Request {
+        min_tokens: 2,
+        stop: stop.to_vec(),
+        ..masked(allowed, edits)
+    }
+}
+
 /// Verifies stop-banned OOV `Allowed::One` stays in bounds.
 pub fn batch_stop_oov_parity(
     open: &dyn Fn(Steps, &[&str]) -> Engine,
@@ -592,31 +455,10 @@ pub fn batch_stop_oov_parity(
     stop: &[u32],
     tied: bool,
 ) {
-    let configs: [&[&str]; 2] = [
-        &["batch:prefill_rows=2", "batch:decode_steps=2"],
-        &[
-            "spec:exact_sampled=1",
-            "batch:prefill_rows=2",
-            "batch:decode_steps=2",
-        ],
-    ];
-    let boost = [Edit {
-        id: 2,
-        add: 100.0,
-        rep: 1.0,
-    }];
-    for knobs in configs {
+    for knobs in HOLD_CFGS {
         let mut engine = open(Steps::Masked, knobs);
-        for edits in [&[][..], &boost[..]] {
-            let mk_g = || Request {
-                guide: Some(Box::new(MaskGuide {
-                    allowed: allowed.clone(),
-                    edits: edits.to_vec(),
-                })),
-                min_tokens: 2,
-                stop: stop.to_vec(),
-                ..req(&[3], 5)
-            };
+        for edits in [&[][..], &BOOST[..]] {
+            let mk_g = || stopping(allowed.clone(), edits, stop);
             let drop_g = check_owner_triple(&mut engine, knobs, "stop_oov", 2, true, mk_g);
             assert!(
                 drop_g.iter().all(|&id| id < vocab),
@@ -634,37 +476,25 @@ pub fn batch_stop_oov_parity(
 /// Verifies unsafe edits match host across owners.
 pub fn batch_edit_overflow_parity(open: &dyn Fn(Steps, &[&str]) -> Engine, vocab: u32) {
     use tessera_engine::testing::row;
-    let configs: [&[&str]; 2] = [
-        &["batch:prefill_rows=2", "batch:decode_steps=2"],
-        &[
-            "spec:exact_sampled=1",
-            "batch:prefill_rows=2",
-            "batch:decode_steps=2",
-        ],
-    ];
     let ed = |id, add, rep| Edit { id, add, rep };
-    let cases: Vec<(&str, Allowed, Vec<Edit>, Option<u32>)> = vec![
-        (
-            "rep_overflow",
-            Allowed::Few(vec![18]),
-            vec![ed(18, 0.0, 2e38)],
-            None,
-        ),
+    let few = |id| Allowed::Few(vec![id]);
+    let cases: [(&str, Allowed, Vec<Edit>, Option<u32>); 6] = [
+        ("rep_overflow", few(18), vec![ed(18, 0.0, 2e38)], None),
         (
             "add_neg_inf",
-            Allowed::Few(vec![18]),
+            few(18),
             vec![ed(18, f32::NEG_INFINITY, 1.0)],
             None,
         ),
         (
             "merged_add_overflow",
-            Allowed::Few(vec![18]),
+            few(18),
             vec![ed(18, -2e38, 1.0), ed(18, -2e38, 1.0)],
             None,
         ),
         (
             "neg_rep_no_unmask",
-            Allowed::Few(vec![5]),
+            few(5),
             vec![ed(18, 0.0, -1.0)],
             Some(5),
         ),
@@ -681,16 +511,10 @@ pub fn batch_edit_overflow_parity(open: &dyn Fn(Steps, &[&str]) -> Engine, vocab
             None,
         ),
     ];
-    for knobs in configs {
+    for knobs in HOLD_CFGS {
         let mut engine = open(Steps::Masked, knobs);
         for (label, allowed, edits, want_const) in &cases {
-            let mk_g = || Request {
-                guide: Some(Box::new(MaskGuide {
-                    allowed: allowed.clone(),
-                    edits: edits.clone(),
-                })),
-                ..req(&[3], 5)
-            };
+            let mk_g = || masked(allowed.clone(), edits);
             let drop_g = check_owner_triple(&mut engine, knobs, label, 4, false, mk_g);
             assert!(
                 drop_g.iter().all(|&id| id < vocab),
@@ -701,15 +525,7 @@ pub fn batch_edit_overflow_parity(open: &dyn Fn(Steps, &[&str]) -> Engine, vocab
             }
         }
         // `ban([5])` narrows `Few([5, 18])` to `Allowed::One(18)` on host.
-        let mk_one = || Request {
-            guide: Some(Box::new(MaskGuide {
-                allowed: Allowed::Few(vec![5, 18]),
-                edits: vec![ed(18, 0.0, 2e38)],
-            })),
-            min_tokens: 2,
-            stop: vec![5],
-            ..req(&[3], 5)
-        };
+        let mk_one = || stopping(Allowed::Few(vec![5, 18]), &[ed(18, 0.0, 2e38)], &[5]);
         let drop_g = check_owner_triple(&mut engine, knobs, "one_overflow", 2, false, mk_one);
         assert!(
             drop_g.iter().all(|&id| id < vocab && id != 18),
@@ -776,13 +592,7 @@ pub fn batch_scaled_inf_parity(open_scaled: &dyn Fn(Steps, &[&str]) -> Engine) {
     }];
     for knobs in HOLD_CFGS {
         let mut e = open_scaled(Steps::Masked, knobs);
-        let mk_c0 = || Request {
-            guide: Some(Box::new(MaskGuide {
-                allowed: Allowed::Few(vec![5, 8]),
-                edits: ed_tiny.to_vec(),
-            })),
-            ..req(&[3], 5)
-        };
+        let mk_c0 = || masked(Allowed::Few(vec![5, 8]), &ed_tiny);
         let got0 = check_owner_triple(&mut e, knobs, "scaled_edit_inf", 4, true, mk_c0);
         let want0 = host_pick(&mut e, &r0, &[Allowed::Few(vec![5, 8])], &[&ed_tiny]);
         assert_eq!(got0[0], 5, "scaled_edit_inf step 0 ({knobs:?})");
@@ -801,28 +611,14 @@ pub fn batch_raw_inf_parity(open_inf: &dyn Fn(Steps, &[&str]) -> Engine) {
     let r0 = [row(0, 3, 0)];
     for knobs in HOLD_CFGS {
         let mut e = open_inf(Steps::Masked, knobs);
-        let mk_few = || Request {
-            guide: Some(Box::new(MaskGuide {
-                allowed: Allowed::Few(vec![5, 8]),
-                edits: Vec::new(),
-            })),
-            ..req(&[3], 5)
-        };
+        let mk_few = || masked(Allowed::Few(vec![5, 8]), &[]);
         let got1 = check_owner_triple(&mut e, knobs, "raw_inf_few", 4, true, mk_few);
         assert_eq!(got1[0], 5, "raw_inf_few step 0 ({knobs:?})");
         assert_eq!(
             e.last_guided(&r0, &[Allowed::Few(vec![5, 8])]).unwrap(),
             vec![5]
         );
-        let mk_stop = || Request {
-            guide: Some(Box::new(MaskGuide {
-                allowed: Allowed::Few(vec![5, 8]),
-                edits: Vec::new(),
-            })),
-            min_tokens: 2,
-            stop: vec![5],
-            ..req(&[3], 5)
-        };
+        let mk_stop = || stopping(Allowed::Few(vec![5, 8]), &[], &[5]);
         let got2 = check_owner_triple(&mut e, knobs, "raw_inf_stop", 2, false, mk_stop);
         let want_one = host_pick(&mut e, &r0, &[Allowed::One(8)], &[&[]]);
         assert_eq!(got2[0], want_one[0], "raw_inf_stop step 0 ({knobs:?})");
@@ -877,29 +673,12 @@ pub fn batch_bounded_inf_parity(
     vocab: u32,
 ) {
     use tessera_engine::testing::row;
-    let boost = vec![Edit {
-        id: 2,
-        add: 100.0,
-        rep: 1.0,
-    }];
     for knobs in HOLD_CFGS {
         let mut e = open_inf(Steps::Masked, knobs);
-        let mk_few = || Request {
-            guide: Some(Box::new(MaskGuide {
-                allowed: Allowed::Few(vec![8]),
-                edits: Vec::new(),
-            })),
-            ..req(&[3], 5)
-        };
+        let mk_few = || masked(Allowed::Few(vec![8]), &[]);
         let got_g = check_owner_triple(&mut e, knobs, "bounded_inf_few", 3, false, mk_few);
         assert!(got_g.iter().all(|&id| id < vocab && id != 8));
-        let mk_ed = || Request {
-            guide: Some(Box::new(MaskGuide {
-                allowed: Allowed::Few(vec![8]),
-                edits: boost.clone(),
-            })),
-            ..req(&[3], 5)
-        };
+        let mk_ed = || masked(Allowed::Few(vec![8]), &BOOST);
         let got_e = check_owner_triple(&mut e, knobs, "bounded_inf_edit", 3, false, mk_ed);
         assert_eq!(got_e, vec![2; 3], "bounded_inf_edit lost edit ({knobs:?})");
     }
@@ -909,15 +688,6 @@ pub fn batch_bounded_inf_parity(
     assert_eq!((g0, g1), (vec![0, 0], vec![0, 0]));
 }
 
-const HOLD_CFGS: [&[&str]; 2] = [
-    &["batch:prefill_rows=2", "batch:decode_steps=2"],
-    &[
-        "spec:exact_sampled=1",
-        "batch:prefill_rows=2",
-        "batch:decode_steps=2",
-    ],
-];
-
 type OpenFn<'a> = &'a dyn Fn(Steps, &[&str]) -> Engine;
 
 /// Verifies owner parity across plain, guided, and edited forms.
@@ -926,7 +696,7 @@ pub fn batch_form_owner_parity(
     open_bounded: Option<OpenFn<'_>>,
     require_argmax: bool,
 ) {
-    let ed = vec![Edit {
+    let ed = [Edit {
         id: 8,
         add: -2.505,
         rep: 1.0,
@@ -936,21 +706,9 @@ pub fn batch_form_owner_parity(
         check_owner_triple(&mut e, knobs, "form_plain", 2, require_argmax, || {
             req(&[3], 5)
         });
-        let mk_few = || Request {
-            guide: Some(Box::new(MaskGuide {
-                allowed: Allowed::Few(vec![3, 8]),
-                edits: Vec::new(),
-            })),
-            ..req(&[3], 5)
-        };
+        let mk_few = || masked(Allowed::Few(vec![3, 8]), &[]);
         check_owner_triple(&mut e, knobs, "form_few", 2, require_argmax, mk_few);
-        let mk_ed = || Request {
-            guide: Some(Box::new(MaskGuide {
-                allowed: Allowed::Few(vec![5, 8]),
-                edits: ed.clone(),
-            })),
-            ..req(&[3], 5)
-        };
+        let mk_ed = || masked(Allowed::Few(vec![5, 8]), &ed);
         check_owner_triple(&mut e, knobs, "form_edit", 2, require_argmax, mk_ed);
         if let Some(open_b) = open_bounded {
             let mut eb = open_b(Steps::Masked, knobs);
@@ -961,29 +719,12 @@ pub fn batch_form_owner_parity(
 
 /// Verifies FP8 masked logits skip saturated banned entries.
 pub fn batch_fp8_nan_parity(open: &dyn Fn(Steps, &[&str]) -> Engine) {
-    let boost = vec![Edit {
-        id: 2,
-        add: 100.0,
-        rep: 1.0,
-    }];
     for knobs in HOLD_CFGS {
         let mut e = open(Steps::Masked, knobs);
-        let mk_bits = || Request {
-            guide: Some(Box::new(MaskGuide {
-                allowed: Allowed::Bits(vec![256]),
-                edits: Vec::new(),
-            })),
-            ..req(&[3], 5)
-        };
+        let mk_bits = || masked(Allowed::Bits(vec![256]), &[]);
         let got_b = check_owner_triple(&mut e, knobs, "fp8_bits", 2, false, mk_bits);
         assert_eq!(got_b[0], 3, "fp8_bits expected fallback 3 ({knobs:?})");
-        let mk_ed = || Request {
-            guide: Some(Box::new(MaskGuide {
-                allowed: Allowed::Few(vec![8]),
-                edits: boost.clone(),
-            })),
-            ..req(&[3], 5)
-        };
+        let mk_ed = || masked(Allowed::Few(vec![8]), &BOOST);
         let got_e = check_owner_triple(&mut e, knobs, "fp8_edit", 2, false, mk_ed);
         assert_eq!(got_e[0], 2, "fp8_edit expected boost 2 ({knobs:?})");
     }

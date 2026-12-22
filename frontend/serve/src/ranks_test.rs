@@ -99,6 +99,19 @@ fn sizes_ranks_offline() {
     let at = (&Recipe::default(), &settings);
     let _engine = ranks.open(links, g, 16, at).unwrap();
     assert!(guard.sized().weights > 0);
+    // Unequal --parts sizes differently per elected rank after copy_topology.
+    let size_part = |rank| {
+        let (mut prep, mut sizing) = (Ranks::default(), Ranks::default());
+        prep.flag("--rank", rank).unwrap();
+        prep.flag("--peers", "127.0.0.1:1,127.0.0.2:1").unwrap();
+        sizing.flag("--parts", "1,3").unwrap();
+        sizing.copy_topology(&prep);
+        let g = tessera_engine::sizer::sizing();
+        let l = sizing.join(&settings, &Default::default(), &Default::default()).unwrap();
+        let _e = sizing.open(l, stepper::<Norm, Swiglu>(&decoder::Config::qwen3_small()), 16, at).unwrap();
+        g.sized().weights
+    };
+    assert!(size_part("1") > size_part("0") && size_part("0") > 0);
 }
 #[test]
 fn ranks_reload_together() {
@@ -260,10 +273,32 @@ fn syncs_memory_checks_config() {
     let run_pair = |o0: Options, o1: Options| {
         let [p0, p1] = pair();
         let (s, s1) = (host_settings(), host_settings());
-        let h = std::thread::spawn(move || check_config(&mut p1.join(&s1, &Default::default(), &Default::default()).unwrap(), &o1));
+        let h = std::thread::spawn(move || {
+            check_config(&mut p1.join(&s1, &Default::default(), &Default::default()).unwrap(), &o1)
+        });
         (check_config(&mut p0.join(&s, &Default::default(), &Default::default()).unwrap(), &o0), h.join().unwrap())
     };
     assert!(matches!(run_pair(base(), base()), (Ok(()), Ok(()))));
+    // PeerLink folds clamps, rejects mismatches, and fails on drop.
+    let cfg = crate::ranks::RankConfig::from_options(&base());
+    let run_kv = |m0: Option<(crate::ranks::RankConfig, Option<usize>)>, m1: Option<(crate::ranks::RankConfig, Option<usize>)>| {
+        let [mut p0, mut p1] = pair();
+        let h = std::thread::spawn(move || p1.meet_peers(&Default::default()).unwrap().unwrap().exchange_kv(m1.as_ref().map(|(c, k)| (c, *k))));
+        (p0.meet_peers(&Default::default()).unwrap().unwrap().exchange_kv(m0.as_ref().map(|(c, k)| (c, *k))), h.join().unwrap())
+    };
+    assert_eq!(run_kv(Some((cfg.clone(), None)), Some((cfg.clone(), Some(1966080)))), (Ok(Some(1966080)), Ok(Some(1966080))));
+    let (b0, b1) = run_kv(Some((cfg.clone(), None)), Some((cfg.clone(), Some(65536))));
+    assert!(b0.unwrap_err().contains("max_model_len") && b1.unwrap_err().contains("max_model_len"));
+    let (f0, f1) = run_kv(Some((cfg.clone(), None)), None);
+    assert!(f0.unwrap_err().contains("rank 1") && f1.unwrap_err().contains("rank 1"));
+    let diff = crate::ranks::RankConfig { kv_cache_tokens: Some(4046848), ..cfg.clone() };
+    let (d0, d1) = run_kv(Some((cfg.clone(), None)), Some((diff, Some(2097152))));
+    assert!(d0.unwrap_err().contains("kv_cache_tokens") && d1.unwrap_err().contains("kv_cache_tokens"));
+    let [mut dp0, mut dp1] = pair();
+    let dh = std::thread::spawn(move || drop(dp1.meet_peers(&Default::default()).unwrap()));
+    let de = dp0.meet_peers(&Default::default()).unwrap().unwrap().exchange_kv(Some((&cfg, None)));
+    dh.join().unwrap();
+    assert!(de.unwrap_err().contains("sync kv exchange"));
     type Mut = fn(&mut Options);
     for (field, mutate) in [
         ("slots", (|o| o.slots = 16) as Mut), ("max_model_len", |o| o.max_model_len = 65536),

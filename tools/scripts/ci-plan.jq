@@ -249,7 +249,8 @@ def crate_tests($c):
 
 (
   ["tessera-attention", "tessera-codegen", "tessera-fused", "tessera-kernel-macro", "tessera-kernels", "tessera-linear",
-   "tessera-lower", "tessera-models-core", "tessera-models-dense", "tessera-models-moe", "tessera-platform", "tessera-rules"]
+   "tessera-lower", "tessera-models-core", "tessera-models-dense", "tessera-models-moe", "tessera-platform", "tessera-rules",
+   "tessera-views"]
   | known
 ) as $kernel_core |
 ($kernel_core + fdeps_normal(["tessera-codegen", "tessera-lower", "tessera-platform"])) as $kernel_gate |

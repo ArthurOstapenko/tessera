@@ -1,6 +1,6 @@
 //! Offline lowering and bit-exact parity tests for hoisted projections.
 
-use tessera_graph::DimName::{Context, Picks, Rows, Seqs};
+use tessera_graph::DimName::{self, Context, Picks, Rows, Seqs};
 use tessera_models::{dflash, gemma4, glm53f, hy4, inkling2, kimi_k31, mistral5, qwen4_exp};
 use tessera_parity::{
     assert_bit_exact, check_bf16_mxfp8, check_dflash_entry1, check_dflash_lower, check_dflash_tp2,
@@ -16,15 +16,29 @@ const SPEC: dflash::TargetSpec = dflash::TargetSpec {
     tied: false,
 };
 
+/// A one-layer PLE of width `dim`.
+fn ple(dim: u64, ngram_vocab_size_base: u64, seed: u64) -> Option<qwen4_exp::Ple> {
+    Some(qwen4_exp::Ple {
+        layers: vec![1],
+        dim,
+        window: 4,
+        dilation: 3,
+        heads: 4,
+        ngram_vocab_size_base,
+        seed,
+    })
+}
+
+const DSZ: [(DimName, u64); 4] = [(Seqs, 1), (Rows, 4), (Context, 64), (Picks, 1)];
+
 #[test]
 fn hoist_dense_lower() {
     let mut dc = dflash::Config::toy(&SPEC, 4, 0, 2, 64);
     (dc.stack.heads, dc.stack.head_dim, dc.kv_heads, dc.stack.ffn) = (4, 128, 2, 1024);
-    let dsz = [(Seqs, 1), (Rows, 4), (Context, 64), (Picks, 1)];
     check_dflash_lower(
         &dflash::stepper::<Norm>(&dc),
         &dflash::stepper_rotated::<Norm>(&dc),
-        &dsz,
+        &DSZ,
     );
 
     for tied in [false, true] {
@@ -47,15 +61,7 @@ fn hoist_dense_lower() {
     (q4.experts, q4.top_k, q4.shared_ffn, q4.stack.ffn) = (4, 2, 256, 256);
     (q4.linear.key_heads, q4.linear.value_heads) = (4, 4);
     (q4.linear.key_dim, q4.linear.value_dim) = (64, 64);
-    q4.ple = Some(qwen4_exp::Ple {
-        layers: vec![1],
-        dim: 512,
-        window: 4,
-        dilation: 3,
-        heads: 4,
-        ngram_vocab_size_base: 1024,
-        seed: 1234,
-    });
+    q4.ple = ple(512, 1024, 1234);
     check_bf16_mxfp8(
         &qwen4_exp::stepper::<qwen4_exp::Moe>(&q4),
         &["sm_121"],
@@ -108,10 +114,7 @@ fn hoist_moe_lower() {
     let mut dfc = hy4::dfly::DflyConfig::small();
     (dfc.hidden, dfc.q_lora, dfc.kv_lora, dfc.nope, dfc.rope) = (512, 256, 256, 64, 32);
     (dfc.v_head, dfc.heads, dfc.intermediate, dfc.hc_intermediate) = (64, 8, 512, 512);
-    check_dfly_lower(
-        &hy4::dfly::stepper(&dfc),
-        &[(Seqs, 1), (Rows, 4), (Context, 64), (Picks, 1)],
-    );
+    check_dfly_lower(&hy4::dfly::stepper(&dfc), &DSZ);
 
     let mut ic = inkling2::Config::small();
     (ic.stack.hidden, ic.stack.heads, ic.stack.head_dim) = (512, 4, 128);
@@ -169,15 +172,7 @@ fn hoist_bit_exact() {
     let mut g4t = gemma4::small();
     g4t.k_eq_v = true;
     let mut q4p = qwen4_exp::Config::moe_tiny();
-    q4p.ple = Some(qwen4_exp::Ple {
-        layers: vec![1],
-        dim: 32,
-        window: 4,
-        dilation: 3,
-        heads: 4,
-        ngram_vocab_size_base: 128,
-        seed: 7,
-    });
+    q4p.ple = ple(32, 128, 7);
     assert_bit_exact(&[
         (
             "gemma4_own",

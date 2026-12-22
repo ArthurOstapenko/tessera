@@ -31,84 +31,107 @@ fn synthetic_weights(g: &Graph) -> Vec<Tensor> {
         .collect()
 }
 
+fn floats(weights: Vec<Tensor>) -> Vec<Weight> {
+    weights.into_iter().map(Weight::Floats).collect()
+}
+
+fn spatial(imgsz: u64) -> Vec<Tensor> {
+    let tables = spatial_ids(imgsz, imgsz).expect("spatial ids").tables;
+    tables
+        .into_iter()
+        .map(|(sh, data)| Tensor::u32(sh, data))
+        .collect()
+}
+
 fn synthetic_inputs(imgsz: u64) -> Vec<Tensor> {
     let mut noise = Noise(0x51a7);
     let px = (imgsz * imgsz) as usize;
     let img: Vec<f32> = (0..px * 3).map(|_| (noise.draw() + 1.0) * 0.5).collect();
-    let mut inputs: Vec<Tensor> = spatial_ids(imgsz, imgsz)
-        .expect("spatial ids")
-        .tables
-        .into_iter()
-        .map(|(sh, data)| Tensor::u32(sh, data))
-        .collect();
+    let mut inputs = spatial(imgsz);
     inputs.push(Tensor::f32(vec![1, px, 3], img));
     inputs
+}
+
+/// Random class weights and biases for three YOLOE heads.
+fn class_tables(noise: &mut Noise, nc: usize, c3: usize) -> Vec<Tensor> {
+    let mut out = Vec::with_capacity(6);
+    for _ in 0..3 {
+        let w: Vec<f32> = (0..nc * c3).map(|_| noise.draw() * 0.05).collect();
+        let b: Vec<f32> = (0..nc).map(|_| noise.draw() * 0.02).collect();
+        out.push(Tensor::f32(vec![nc, c3], w));
+        out.push(Tensor::f32(vec![nc], b));
+    }
+    out
 }
 
 fn gpu_settings() -> Option<Settings> {
     crate::runs().into_iter().find(|s| s.gpu().is_some())
 }
 
+/// Settings for each of `picks`, then any running GPU.
+fn backends(picks: &[Pick]) -> Vec<Settings> {
+    let mut all: Vec<Settings> = picks
+        .iter()
+        .map(|&backend| Settings {
+            backend,
+            ..Settings::default()
+        })
+        .collect();
+    all.extend(gpu_settings());
+    all
+}
+
+/// F32 everywhere, on top of `pins`.
+fn f32_recipe(pins: Pins) -> Recipe {
+    Recipe {
+        pins: pins.activations(F32_FORM).kept(F32_FORM),
+        ..Recipe::default()
+    }
+}
+
+fn open(g: Graph, recipe: &Recipe, settings: &Settings, weights: &[Weight]) -> Model {
+    Model::open_loaded(g, recipe, settings, weights, &Progress::default()).unwrap()
+}
+
+/// Each labelled output within 1e-4 of the interpreter.
+fn check_interp(tag: &str, got: &[Tensor], want: &[Tensor], labels: &[&str]) {
+    for (i, label) in labels.iter().enumerate() {
+        let d = max_abs_diff(got[i].floats().unwrap(), want[i].floats().unwrap());
+        eprintln!("{tag}: {label}={d:.3e}");
+        assert!(d < 1e-4, "{tag} {label} diff={d}");
+    }
+}
+
+/// `g` on 64x64 noise: native backends against the interpreter.
+fn interp_parity(tag: &str, g: &Graph, picks: &[Pick], labels: &[&str]) {
+    let weights = synthetic_weights(g);
+    let inputs = synthetic_inputs(64);
+    let want = run(g, &weights, 0, &inputs).unwrap();
+    let packed = floats(weights);
+    let recipe = f32_recipe(Pins::all(F32_FORM));
+    for settings in backends(picks) {
+        let mut model = open(g.clone(), &recipe, &settings, &packed);
+        assert!(!model.interpreted());
+        let got = model.run(&inputs).unwrap();
+        let name = settings.backend.name();
+        check_interp(
+            &format!("{tag} {name} ({})", model.device()),
+            &got,
+            &want,
+            labels,
+        );
+    }
+}
+
 /// Verifies small 64x64 YOLO26n matches interpreter on CPU and GPU.
 pub fn small_parity() {
     let g = program(&Config::preset(Scale::N, 64));
-    let weights = synthetic_weights(&g);
-    let inputs = synthetic_inputs(64);
-    let want = run(&g, &weights, 0, &inputs).unwrap();
-    let (want_boxes, want_scores) = (want[0].floats().unwrap(), want[1].floats().unwrap());
-    let packed: Vec<Weight> = weights.into_iter().map(Weight::Floats).collect();
-    let recipe = Recipe {
-        pins: Pins::all(F32_FORM).activations(F32_FORM).kept(F32_FORM),
-        ..Recipe::default()
-    };
-
-    for backend in [Pick::Cpu, Pick::Host] {
-        let cpu_settings = Settings {
-            backend,
-            ..Settings::default()
-        };
-        let mut cpu = Model::open_loaded(
-            g.clone(),
-            &recipe,
-            &cpu_settings,
-            &packed,
-            &Progress::default(),
-        )
-        .unwrap();
-        assert!(!cpu.interpreted());
-        let got_cpu = cpu.run(&inputs).unwrap();
-        let diff_b = max_abs_diff(got_cpu[0].floats().unwrap(), want_boxes);
-        let diff_s = max_abs_diff(got_cpu[1].floats().unwrap(), want_scores);
-        eprintln!(
-            "yolo26 small64 {} ({}): box={diff_b:.3e} score={diff_s:.3e}",
-            backend.name(),
-            cpu.device()
-        );
-        assert!(
-            diff_b < 1e-4,
-            "{} box max_abs_diff={diff_b}",
-            backend.name()
-        );
-        assert!(
-            diff_s < 1e-4,
-            "{} score max_abs_diff={diff_s}",
-            backend.name()
-        );
-    }
-
-    if let Some(gs) = gpu_settings() {
-        let mut gpu = Model::open_loaded(g, &recipe, &gs, &packed, &Progress::default()).unwrap();
-        assert!(!gpu.interpreted());
-        let got_gpu = gpu.run(&inputs).unwrap();
-        let diff_b = max_abs_diff(got_gpu[0].floats().unwrap(), want_boxes);
-        let diff_s = max_abs_diff(got_gpu[1].floats().unwrap(), want_scores);
-        eprintln!(
-            "yolo26 small64 gpu ({}): box={diff_b:.3e} score={diff_s:.3e}",
-            gpu.device()
-        );
-        assert!(diff_b < 1e-4, "gpu box max_abs_diff={diff_b}");
-        assert!(diff_s < 1e-4, "gpu score max_abs_diff={diff_s}");
-    }
+    interp_parity(
+        "yolo26 small64",
+        &g,
+        &[Pick::Cpu, Pick::Host],
+        &["box", "score"],
+    );
 }
 
 fn read_f32s(path: &Path) -> Vec<f32> {
@@ -134,12 +157,7 @@ fn check_golden(tag: &str, got: &[Tensor], want_b: &[f32], want_s: &[f32]) {
 
 fn golden_inputs(path: &Path) -> Vec<Tensor> {
     let pixels: Vec<f32> = read_f32s(path).into_iter().map(|v| v / 255.0).collect();
-    let mut inputs: Vec<Tensor> = spatial_ids(640, 640)
-        .expect("spatial ids")
-        .tables
-        .into_iter()
-        .map(|(sh, data)| Tensor::u32(sh, data))
-        .collect();
+    let mut inputs = spatial(640);
     inputs.push(Tensor::f32(vec![1, 640 * 640, 3], pixels));
     inputs
 }
@@ -150,24 +168,13 @@ fn open_pair(
     weights: &[Weight],
     cpu_backend: Pick,
 ) -> (Model, Option<Model>) {
-    let recipe = Recipe {
-        pins: pins.activations(F32_FORM).kept(F32_FORM),
-        ..Recipe::default()
-    };
+    let recipe = f32_recipe(pins);
     let cpu_s = Settings {
         backend: cpu_backend,
         ..Settings::default()
     };
-    let cpu = Model::open_loaded(
-        graph.clone(),
-        &recipe,
-        &cpu_s,
-        weights,
-        &Progress::default(),
-    )
-    .unwrap();
-    let gpu = gpu_settings()
-        .map(|gs| Model::open_loaded(graph, &recipe, &gs, weights, &Progress::default()).unwrap());
+    let cpu = open(graph.clone(), &recipe, &cpu_s, weights);
+    let gpu = gpu_settings().map(|gs| open(graph, &recipe, &gs, weights));
     (cpu, gpu)
 }
 
@@ -225,47 +232,7 @@ pub fn golden_parity() {
 /// Verifies small 64x64 Pose26 matches interpreter on CPU and GPU.
 pub fn pose_small_parity() {
     let g = program_pose(&PoseConfig::preset(Scale::S, 64));
-    let weights = synthetic_weights(&g);
-    let inputs = synthetic_inputs(64);
-    let want = run(&g, &weights, 0, &inputs).unwrap();
-    let packed: Vec<Weight> = weights.into_iter().map(Weight::Floats).collect();
-    let recipe = Recipe {
-        pins: Pins::all(F32_FORM).activations(F32_FORM).kept(F32_FORM),
-        ..Recipe::default()
-    };
-    let cpu_s = Settings {
-        backend: Pick::Host,
-        ..Settings::default()
-    };
-    let mut cpu =
-        Model::open_loaded(g.clone(), &recipe, &cpu_s, &packed, &Progress::default()).unwrap();
-    assert!(!cpu.interpreted());
-    let got_cpu = cpu.run(&inputs).unwrap();
-    for (i, label) in ["box", "score", "kpt"].into_iter().enumerate() {
-        let d = max_abs_diff(got_cpu[i].floats().unwrap(), want[i].floats().unwrap());
-        assert!(d < 1e-4, "pose64 cpu {label} diff={d}");
-    }
-    if let Some(gs) = gpu_settings() {
-        let mut gpu = Model::open_loaded(g, &recipe, &gs, &packed, &Progress::default()).unwrap();
-        assert!(!gpu.interpreted());
-        let got_gpu = gpu.run(&inputs).unwrap();
-        for (i, label) in ["box", "score", "kpt"].into_iter().enumerate() {
-            let d = max_abs_diff(got_gpu[i].floats().unwrap(), want[i].floats().unwrap());
-            assert!(d < 1e-4, "pose64 gpu {label} diff={d}");
-        }
-    }
-}
-
-fn synthetic_yoloe_inputs(imgsz: u64, nc: usize, c3: usize) -> Vec<Tensor> {
-    let mut inputs = synthetic_inputs(imgsz);
-    let mut noise = Noise(0xE260 ^ nc as u64);
-    for _ in 0..3 {
-        let w: Vec<f32> = (0..nc * c3).map(|_| noise.draw() * 0.05).collect();
-        let b: Vec<f32> = (0..nc).map(|_| noise.draw() * 0.02).collect();
-        inputs.push(Tensor::f32(vec![nc, c3], w));
-        inputs.push(Tensor::f32(vec![nc], b));
-    }
-    inputs
+    interp_parity("pose64", &g, &[Pick::Host], &["box", "score", "kpt"]);
 }
 
 /// Verifies small 64x64 YOLOE-26 dynamic classes on CPU and GPU.
@@ -274,36 +241,22 @@ pub fn yoloe_small_parity() {
     let c3 = cfg.c3 as usize;
     let g = program_yoloe(&cfg);
     let weights = synthetic_weights(&g);
-    let packed: Vec<Weight> = weights.iter().cloned().map(Weight::Floats).collect();
-    let recipe = Recipe {
-        pins: Pins::all(F32_FORM).activations(F32_FORM).kept(F32_FORM),
-        ..Recipe::default()
-    };
-    let cpu_s = Settings {
-        backend: Pick::Host,
-        ..Settings::default()
-    };
-    let mut cpu =
-        Model::open_loaded(g.clone(), &recipe, &cpu_s, &packed, &Progress::default()).unwrap();
-    let mut gpu = gpu_settings().map(|gs| {
-        Model::open_loaded(g.clone(), &recipe, &gs, &packed, &Progress::default()).unwrap()
-    });
-    assert!(!cpu.interpreted());
+    let packed: Vec<Weight> = floats(weights.clone());
+    let recipe = f32_recipe(Pins::all(F32_FORM));
+    let mut cases = Vec::new();
     for nc in [4usize, 7] {
-        let inputs = synthetic_yoloe_inputs(64, nc, c3);
+        let mut inputs = synthetic_inputs(64);
+        inputs.extend(class_tables(&mut Noise(0xE260 ^ nc as u64), nc, c3));
         let want = run(&g, &weights, 0, &inputs).unwrap();
-        let got_cpu = cpu.run(&inputs).unwrap();
-        for (i, label) in ["box", "score"].into_iter().enumerate() {
-            let d = max_abs_diff(got_cpu[i].floats().unwrap(), want[i].floats().unwrap());
-            assert!(d < 1e-4, "yoloe64 nc={nc} cpu {label} diff={d}");
-        }
-        if let Some(gpu) = gpu.as_mut() {
-            assert!(!gpu.interpreted());
-            let got_gpu = gpu.run(&inputs).unwrap();
-            for (i, label) in ["box", "score"].into_iter().enumerate() {
-                let d = max_abs_diff(got_gpu[i].floats().unwrap(), want[i].floats().unwrap());
-                assert!(d < 1e-4, "yoloe64 nc={nc} gpu {label} diff={d}");
-            }
+        cases.push((nc, inputs, want));
+    }
+    for settings in backends(&[Pick::Host]) {
+        let mut model = open(g.clone(), &recipe, &settings, &packed);
+        assert!(!model.interpreted());
+        for (nc, inputs, want) in &cases {
+            let got = model.run(inputs).unwrap();
+            let tag = format!("yoloe64 nc={nc} {}", settings.backend.name());
+            check_interp(&tag, &got, want, &["box", "score"]);
         }
     }
 }
@@ -405,12 +358,8 @@ fn check_batched_static(
     extra: &[Tensor],
     settings: &Settings,
 ) {
-    let recipe = Recipe {
-        pins: Pins::all(F32_FORM).activations(F32_FORM).kept(F32_FORM),
-        ..Recipe::default()
-    };
-    let mut model =
-        Model::open_loaded(g, &recipe, settings, weights, &Progress::default()).unwrap();
+    let recipe = f32_recipe(Pins::all(F32_FORM));
+    let mut model = open(g, &recipe, settings, weights);
     assert!(!model.interpreted(), "{tag}: interpreted fallback");
     let px = frames[0].len() / 3;
     let run_b = |m: &mut Model, imgs: &[&Vec<f32>]| -> Vec<Vec<f32>> {
@@ -462,93 +411,45 @@ fn check_batched_static(
 pub fn batch_and_static_parity() {
     let imgsz = 64u64;
     let px = (imgsz * imgsz) as usize;
-    let ids: Vec<Tensor> = spatial_ids(imgsz, imgsz)
-        .expect("spatial ids")
-        .tables
-        .into_iter()
-        .map(|(sh, data)| Tensor::u32(sh, data))
-        .collect();
+    let ids = spatial(imgsz);
     let frames: Vec<Vec<f32>> = (0..4u64)
         .map(|seed| {
             let mut noise = Noise(0xB47C_0000 ^ seed);
             (0..px * 3).map(|_| (noise.draw() + 1.0) * 0.5).collect()
         })
         .collect();
-    let mut backends = vec![(
-        "cpu",
-        Settings {
-            backend: Pick::Cpu,
-            ..Settings::default()
-        },
-    )];
-    if let Some(gs) = gpu_settings() {
-        backends.push(("gpu", gs));
-    }
+    let backends = backends(&[Pick::Cpu]);
 
     // 1. Standard Detect (`yolo26n`)
     let mut cfg = Config::preset(Scale::N, imgsz);
     cfg.max_seqs = 4;
     let g_det = program(&cfg);
-    let w_det: Vec<Weight> = synthetic_weights(&g_det)
-        .into_iter()
-        .map(Weight::Floats)
-        .collect();
+    let w_det = floats(synthetic_weights(&g_det));
 
     // 2. Pose26 (`yolo26s-pose`)
     let mut pcfg = PoseConfig::preset(Scale::S, imgsz);
     pcfg.base.max_seqs = 4;
     let g_pose = program_pose(&pcfg);
-    let w_pose: Vec<Weight> = synthetic_weights(&g_pose)
-        .into_iter()
-        .map(Weight::Floats)
-        .collect();
+    let w_pose = floats(synthetic_weights(&g_pose));
 
     // 3. YOLOE-26 (`nc = 5`)
     let mut ycfg = YoloeConfig::preset(Scale::N, imgsz);
     ycfg.base.max_seqs = 4;
     let c3 = ycfg.c3 as usize;
     let g_ye = program_yoloe(&ycfg);
-    let w_ye: Vec<Weight> = synthetic_weights(&g_ye)
-        .into_iter()
-        .map(Weight::Floats)
-        .collect();
-    let nc = 5usize;
-    let mut noise = Noise(0xE26B);
-    let mut extra = Vec::with_capacity(6);
-    for _ in 0..3 {
-        let w: Vec<f32> = (0..nc * c3).map(|_| noise.draw() * 0.05).collect();
-        let b: Vec<f32> = (0..nc).map(|_| noise.draw() * 0.02).collect();
-        extra.push(Tensor::f32(vec![nc, c3], w));
-        extra.push(Tensor::f32(vec![nc], b));
-    }
+    let w_ye = floats(synthetic_weights(&g_ye));
+    let extra = class_tables(&mut Noise(0xE26B), 5, c3);
 
-    for (name, settings) in &backends {
-        check_batched_static(
-            &format!("detect-{name}"),
-            g_det.clone(),
-            &w_det,
-            &ids,
-            &frames,
-            &[],
-            settings,
-        );
-        check_batched_static(
-            &format!("pose-{name}"),
-            g_pose.clone(),
-            &w_pose,
-            &ids,
-            &frames,
-            &[],
-            settings,
-        );
-        check_batched_static(
-            &format!("yoloe-{name}"),
-            g_ye.clone(),
-            &w_ye,
-            &ids,
-            &frames,
-            &extra,
-            settings,
-        );
+    let models = [
+        ("detect", &g_det, &w_det, &[][..]),
+        ("pose", &g_pose, &w_pose, &[][..]),
+        ("yoloe", &g_ye, &w_ye, &extra[..]),
+    ];
+    for settings in &backends {
+        let name = settings.backend.name();
+        for (model, g, weights, extra) in models {
+            let tag = format!("{model}-{name}");
+            check_batched_static(&tag, g.clone(), weights, &ids, &frames, extra, settings);
+        }
     }
 }

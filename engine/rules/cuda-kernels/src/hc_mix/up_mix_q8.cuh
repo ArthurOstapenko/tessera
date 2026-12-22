@@ -1,4 +1,30 @@
-// Fused ROCm HyperConn up-mix kernels for Q8_0 weights.
+// Fused ROCm/CUDA HyperConn up-mix kernels and helpers for Q8_0 weights.
+
+#if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
+
+namespace {
+
+#if defined(TESSERA_CUDA)
+TESSERA_FN uint4 hc_pack_x8(float4 v0, float4 v1) {
+    return make_uint4(
+        tessera::mma::f32x2_to_bf16x2(v0.x, v0.y), tessera::mma::f32x2_to_bf16x2(v0.z, v0.w),
+        tessera::mma::f32x2_to_bf16x2(v1.x, v1.y), tessera::mma::f32x2_to_bf16x2(v1.z, v1.w));
+}
+#endif
+
+TESSERA_FN uint4 hc_pack_mma8(float4 v0, float4 v1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return hc_pack_x8(v0, v1);
+#else
+    return make_uint4(
+        tessera::prim::to_fp16x2(v0.x, v0.y), tessera::prim::to_fp16x2(v0.z, v0.w),
+        tessera::prim::to_fp16x2(v1.x, v1.y), tessera::prim::to_fp16x2(v1.z, v1.w));
+#endif
+}
+
+}  // namespace
+
+#endif  // defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 
 #if defined(TESSERA_HIP)
 
@@ -644,4 +670,59 @@ HC_Q8_DEC_DEF(rocm_hc_up_mix_q8_dec_bf16_m8, true, 8u, 1u)
 #undef HC_Q8_R16_DEF
 #undef HC_Q8_DEC_DEF
 
-#endif  // defined(TESSERA_HIP)
+#elif defined(TESSERA_CUDA)
+
+namespace {
+
+struct HcQ8Raw {
+    tessera::u32 raw[8];
+    tessera::u32 tail;
+    bool aligned;
+    bool ok;
+};
+
+TESSERA_FN float4 hc_q8_unpack4(tessera::u32 w, float sc) {
+    tessera::u32 u = w ^ 0x80808080u;
+    const float bias = 8388736.0f;
+    return make_float4(
+        (__uint_as_float(__byte_perm(u, 0x4B000000u, 0x7650u)) - bias) * sc,
+        (__uint_as_float(__byte_perm(u, 0x4B000000u, 0x7651u)) - bias) * sc,
+        (__uint_as_float(__byte_perm(u, 0x4B000000u, 0x7652u)) - bias) * sc,
+        (__uint_as_float(__byte_perm(u, 0x4B000000u, 0x7653u)) - bias) * sc);
+}
+
+TESSERA_FN HcQ8Raw
+hc_q8_fetch(const tessera::u8* w_up, tessera::u64 w_row, tessera::u32 ng, tessera::u32 g) {
+    HcQ8Raw out;
+    out.ok = g < ng;
+    const tessera::u8* bp = w_up + (w_row * ng + g) * 34ull;
+    out.aligned = (reinterpret_cast<tessera::u64>(bp) & 3ull) == 0ull;
+    const tessera::u32* p32 = reinterpret_cast<const tessera::u32*>(out.aligned ? bp : (bp + 2u));
+#pragma unroll
+    for (tessera::u32 i = 0u; i < 8u; i++) out.raw[i] = out.ok ? __ldg(p32 + i) : 0u;
+    out.tail = out.ok
+        ? __ldg(reinterpret_cast<const tessera::u16*>(out.aligned ? (bp + 32u) : bp))
+        : 0u;
+    return out;
+}
+
+TESSERA_FN void
+hc_q8_store(tessera::u32 (*sw)[32], tessera::u32 row, tessera::u32 half, const HcQ8Raw& q) {
+    float sc = q.ok ? tessera::mma::f16_to_f32(q.aligned ? (q.raw[0] & 0xFFFFu) : q.tail) : 0.0f;
+#pragma unroll
+    for (tessera::u32 i = 0u; i < 4u; i++) {
+        tessera::u32 w0 = q.aligned ? __byte_perm(q.raw[i * 2u], q.raw[i * 2u + 1u], 0x5432u)
+                                    : q.raw[i * 2u];
+        tessera::u32 nxt = (i == 3u) ? q.tail : q.raw[i * 2u + 2u];
+        tessera::u32 w1 = q.aligned ? __byte_perm(q.raw[i * 2u + 1u], nxt, 0x5432u)
+                                    : q.raw[i * 2u + 1u];
+        tessera::u32 c8 = (half << 2u) | i;
+        tessera::u32 swz = (c8 ^ (row & 7u)) << 2u;
+        *reinterpret_cast<uint4*>(&sw[row][swz]) =
+            hc_pack_mma8(hc_q8_unpack4(w0, sc), hc_q8_unpack4(w1, sc));
+    }
+}
+
+}  // namespace
+
+#endif  // defined(TESSERA_HIP) || defined(TESSERA_CUDA)

@@ -507,7 +507,7 @@ static inline void tm_pick_pf_body(
 #define TM_PICK_TILE_START(BM_ROWS) TM_PICK_TILE_START_EX(BM_ROWS, false)
 
 // Grouped multi-row decode with multi-block parallel input staging.
-template <uint K2, uint BOOK, uint M, uint KB, bool TURNED>
+template <uint K2, uint BOOK, uint M, uint KB, bool TURNED, bool SPLIT = false>
 static inline void tm_pick_grp_body(
     device const float *x,
     device const uchar *w,
@@ -528,18 +528,22 @@ static inline void tm_pick_grp_body(
     uint nr,
     uint tid,
     threadgroup half4 *xs,
-    threadgroup float os[4][128],
+    threadgroup float *os,
     threadgroup const uint *row_ids,
-    threadgroup ushort *lut = nullptr) {
+    threadgroup ushort *lut = nullptr,
+    uint rows = 0u,
+    uint ks = 1u,
+    uint p = 0u) {
     uint simd = tid >> 5u;
     uint lane = tid & 31u;
     uint cc = lane >> 2u;
     uint rr = lane & 3u;
     uint sw_off = tm_swiz_off(lane);
-    TmWalk walk = tm_picked_walk<K2>(w, mat, n, k, ob);
+    TmWalk walk = SPLIT ? tm_walk_at<K2>(w, mat, n, k, ks, ob, p) : tm_picked_walk<K2>(w, mat, n, k, ob);
     TmWordMap wm = tm_word_map<K2, BOOK>(lane);
     uint rsh = 32u - wm.sh, lswap = lane ^ 1u, pswap = ((lane + 31u) & 31u) ^ 1u;
-    ulong su_off = ulong(e) * k;
+    ulong k_off = SPLIT ? (ulong(walk.first) << 7u) : 0ul;
+    ulong su_off = ulong(e) * k + k_off;
     uint s_kb = simd / M;
     uint s_r = simd - s_kb * M;
     bool s_ok = (s_kb < KB) && (s_r < nr);
@@ -553,7 +557,7 @@ static inline void tm_pick_grp_body(
     }
 
     device const uchar *gb = walk.at;
-    device const float *xr = x + ulong(my_xr) * k;
+    device const float *xr = x + ulong(my_xr) * k + k_off;
     for (uint c0 = 0u; c0 < walk.blocks; c0 += KB) {
         uint nb = min(KB, walk.blocks - c0);
         if (c0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -578,7 +582,17 @@ static inline void tm_pick_grp_body(
         acc0[r] *= tm_book_scale<BOOK>(); acc1[r] *= tm_book_scale<BOOK>();
     }
     uint lcol = (simd << 4u) + cc;
-    if constexpr (!TURNED) {
+    if constexpr (SPLIT) {
+        if (rr == 0u) {
+            uint ob0 = ob << 7u;
+            ulong p_off = ulong(p) * rows;
+            #pragma unroll
+            for (uint r = 0u; r < M; r++) if (r < nr) {
+                device float *dst = out + (p_off + row_ids[r]) * n + ob0;
+                dst[lcol] = acc0[r]; dst[lcol + 8u] = acc1[r];
+            }
+        }
+    } else if constexpr (!TURNED) {
         if (rr == 0u) {
             uint ob0 = ob << 7u;
             #pragma unroll
@@ -591,7 +605,7 @@ static inline void tm_pick_grp_body(
         if (rr == 0u) {
             #pragma unroll
             for (uint r = 0u; r < M; r++) if (r < nr) {
-                os[r][lcol] = acc0[r]; os[r][lcol + 8u] = acc1[r];
+                os[r * 128u + lcol] = acc0[r]; os[r * 128u + lcol + 8u] = acc1[r];
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -599,7 +613,7 @@ static inline void tm_pick_grp_body(
             uint base = (ob << 7u) + (lane << 2u);
             float4 sc = tm_load_scale4(sv, ulong(e) * n + base, sv_mode);
             ulong off = ulong(row_ids[simd]) * n + base;
-            float4 y = tm_turn_out(tm_get4(&os[simd][lane << 2u]), sc, lane);
+            float4 y = tm_turn_out(tm_get4(os + simd * 128u + (lane << 2u)), sc, lane);
             *(device float4 *)(out + off) = tm_pick_post_cap(y, post, cap, extra, base, off);
         }
     }
@@ -607,8 +621,31 @@ static inline void tm_pick_grp_body(
 
 #define TM_PICK_GRP_CALL(K2, BOOK, M, KB, TURNED, POST, CAP, LUT) \
     tm_pick_grp_body<K2, BOOK, M, KB, TURNED>(x, w, mat, su, sv, extra, out, n, k, repeat, POST, CAP, \
-        (turned >> 1u) & 3u, (turned >> 3u) & 3u, e, ob, nr, tid, xs, os, row_ids, LUT)
+        (turned >> 1u) & 3u, (turned >> 3u) & 3u, e, ob, nr, tid, xs, &os[0][0], row_ids, LUT)
 #define TM_PICK_GRP_K(BOOK, M, KB, TURNED, POST, CAP, LUT) TM_DISPATCH_K2(BOOK, ek, TM_PICK_GRP_CALL, M, KB, TURNED, POST, CAP, LUT)
+#define TM_PICK_GRP_SK_CALL(K2, BOOK, M, KB, LUT) \
+    tm_pick_grp_body<K2, BOOK, M, KB, true, true>(x, w, mat, su, nullptr, nullptr, partial, \
+        n, k, repeat, 0u, 0.0f, su_mode, 0u, e, ob, nr, tid, xs, nullptr, row_ids, LUT, rows, ks, p)
+#define TM_PICK_GRP_SK_K(BOOK, M, KB, LUT) TM_DISPATCH_K2(BOOK, ek, TM_PICK_GRP_SK_CALL, M, KB, LUT)
+
+#define TM_PICK_GRP_SK_START(BITS_ARG, BOOK) \
+    threadgroup half4 xs[8u * 32u]; \
+    threadgroup uint row_ids[4u]; \
+    threadgroup ushort mul1_lut[tm_uses_lut(BOOK) ? 1024u : 1u]; \
+    uint ob = tg.x / ks, p = tg.x % ks, t = tg.y; \
+    uint total = ids[0]; \
+    if (ob >= (n >> 7u) || t >= total) return; \
+    uint b = ids[1u + 3u * t], start = ids[2u + 3u * t], nr = ids[3u + 3u * t]; \
+    if (b == count) return; \
+    uint max_tiles = min(rows, (rows >> 2u) + count + 1u); \
+    device const uint *order = ids + 1u + 3u * max_tiles; \
+    if (tid < nr) row_ids[tid] = order[start + tid]; \
+    if constexpr (tm_uses_lut(BOOK)) tm_load_mul1_lut(mul1_lut, tid); \
+    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    threadgroup ushort *lut_p = tm_uses_lut(BOOK) ? mul1_lut : nullptr; \
+    uint e = b, ek; \
+    device const uchar *mat = tm_picked_mat(w, n, k, BITS_ARG, e, ek); \
+    (void)first;
 
 #define TM_PICK_GRP_BOOK(BOOK, M, KB) TM_PICK_GRP_K(BOOK, M, KB, false, 0u, 0.0f, nullptr)
 
@@ -627,6 +664,13 @@ static inline void tm_pick_grp_body(
         else if (nr == 2u) { TM_PICK_GRP_K(BOOK, 2u, 4u, true, post, cap, lut_p) } \
         else if (nr == 3u) { TM_PICK_GRP_K(BOOK, 3u, 2u, true, post, cap, lut_p) } \
         else { TM_PICK_GRP_K(BOOK, 4u, 2u, true, post, cap, lut_p) } \
+    } \
+    kernel void tm_pickgrp_sk_##TAG##_t(TM_PICK_SK_ARGS) { \
+        TM_PICK_GRP_SK_START(bits, BOOK) \
+        if (nr == 1u) { TM_PICK_GRP_SK_K(BOOK, 1u, 8u, lut_p) } \
+        else if (nr == 2u) { TM_PICK_GRP_SK_K(BOOK, 2u, 4u, lut_p) } \
+        else if (nr == 3u) { TM_PICK_GRP_SK_K(BOOK, 3u, 2u, lut_p) } \
+        else { TM_PICK_GRP_SK_K(BOOK, 4u, 2u, lut_p) } \
     }
 
 // Grouped decode for rotated mixed-width experts.
@@ -669,6 +713,14 @@ TM_EACH_BOOK(TM_PICK_GRP_PAIR_KERNEL)
         else if (nr == 2u) { TM_PICK_GRP_CALL(K2, BOOK, 2u, 4u, true, post, cap, lut_p); } \
         else if (nr == 3u) { TM_PICK_GRP_CALL(K2, BOOK, 3u, 2u, true, post, cap, lut_p); } \
         else { TM_PICK_GRP_CALL(K2, BOOK, 4u, 2u, true, post, cap, lut_p); } \
+    } \
+    kernel void tm_pickgrp_sk_##TAG##_##KN##_t(TM_PICK_SK_ARGS) { \
+        (void)bits; \
+        TM_PICK_GRP_SK_START(K2, BOOK) \
+        if (nr == 1u) { TM_PICK_GRP_SK_CALL(K2, BOOK, 1u, 8u, lut_p); } \
+        else if (nr == 2u) { TM_PICK_GRP_SK_CALL(K2, BOOK, 2u, 4u, lut_p); } \
+        else if (nr == 3u) { TM_PICK_GRP_SK_CALL(K2, BOOK, 3u, 2u, lut_p); } \
+        else { TM_PICK_GRP_SK_CALL(K2, BOOK, 4u, 2u, lut_p); } \
     }
 
 TM_PICK_FIXED_SET(mul1, k2, 4u, TM_BOOK_MUL1)

@@ -7,13 +7,13 @@ use tessera_graph::DimName::{Heads, Hidden, Rows};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{Device, Pins, lower};
-use tessera_rule_cases::testing::names;
+use tessera_rule_cases::testing::{names, parity};
 use tessera_testkit::Noise;
-use tessera_testkit::graphs::{floats, ids};
+use tessera_testkit::graphs::{floats, ids, unary};
 use tessera_trace::{Act, EntryKind, Model, Role};
 
 mod common;
-use common::{guessed, parity, unary};
+use common::guessed;
 
 #[test]
 fn mean_mix_wide_match() {

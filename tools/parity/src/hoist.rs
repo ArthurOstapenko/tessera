@@ -31,6 +31,12 @@ fn cuda_preset(arch: &str, pins: Pins, favor: Option<&str>) -> Device {
     preset("cuda", arch, pins, favor)
 }
 
+/// The constant sizes of `w`'s axes.
+fn dims(g: &Graph, w: &tessera_graph::Weight) -> Vec<Option<u64>> {
+    let axes = w.ty.shape.0.iter();
+    axes.map(|e| e.value(&g.dims, &|_| None)).collect()
+}
+
 /// MXFP8 pins for eligible 2D projections of `g`.
 fn mxfp8_proj_pins(g: &Graph) -> Pins {
     let (mx, mut pins) = (named("mxfp8").expect("mxfp8"), Pins::all(BF16_FORM));
@@ -42,12 +48,7 @@ fn mxfp8_proj_pins(g: &Graph) -> Pins {
         if skip.iter().any(|k| dot.contains(k)) {
             continue;
         }
-        let d: Vec<_> =
-            w.ty.shape
-                .0
-                .iter()
-                .map(|e| e.value(&g.dims, &|_| None))
-                .collect();
+        let d = dims(g, w);
         if let [Some(n), Some(k)] = d.as_slice()
             && *n >= 16
             && n.is_multiple_of(16)
@@ -72,12 +73,7 @@ fn trellis_rot_pins(g: &Graph, form: &'static dyn Load) -> Pins {
         if !dot.ends_with(".w") {
             continue;
         }
-        let d: Vec<_> =
-            w.ty.shape
-                .0
-                .iter()
-                .map(|e| e.value(&g.dims, &|_| None))
-                .collect();
+        let d = dims(g, w);
         let ok = matches!(
             d.as_slice(),
             [Some(n), Some(k)] if n.is_multiple_of(128) && k.is_multiple_of(128)
@@ -92,6 +88,23 @@ fn n_multi(p: &Plan, rule: &str, min_o: usize) -> usize {
         .iter()
         .filter(|s| s.rule == rule && 1 + s.also.len() >= min_o)
         .count()
+}
+
+/// `n_multi` of `g`'s plan for `entry` on `dev`.
+fn multi(
+    g: &Graph,
+    entry: usize,
+    sizes: &[(DimName, u64)],
+    dev: &Device,
+    rule: &str,
+    min_o: usize,
+) -> usize {
+    n_multi(&lower(g, entry, sizes, dev).unwrap(), rule, min_o)
+}
+
+/// A CUDA preset with every weight in BF16.
+fn bf16_cuda(arch: &str, favor: Option<&str>) -> Device {
+    cuda_preset(arch, Pins::all(BF16_FORM), favor)
 }
 
 fn n_kern(p: &Plan, kernel: &str) -> usize {
@@ -156,32 +169,18 @@ pub fn check_rocm_pairs(g: &Graph, pairs: &[(&str, &str)]) {
 pub fn check_bf16_mxfp8(g: &Graph, arches: &[&str], want: [usize; 3], keep: &[(&str, usize)]) {
     let [want_bf, want_mx1, want_mx2] = want;
     for &arch in arches {
-        let bf = cuda_preset(arch, Pins::all(BF16_FORM), None);
+        let bf = bf16_cuda(arch, None);
         let mx = cuda_preset(arch, mxfp8_proj_pins(g), None);
         let pb = lower(g, 0, &sz(1), &bf).unwrap();
         assert_eq!(n_multi(&pb, "cuda_bf16_multi", 2), want_bf, "{arch}");
         for &(rule, count) in keep {
             assert_eq!(n_multi(&pb, rule, 1), count, "{arch} {rule}");
         }
-        assert_eq!(
-            n_multi(
-                &lower(g, 0, &sz(1), &mx).unwrap(),
-                "cuda_gemv_mxfp8_multi",
-                2
-            ),
-            want_mx1,
-            "{arch}"
-        );
+        let mx1 = multi(g, 0, &sz(1), &mx, "cuda_gemv_mxfp8_multi", 2);
+        assert_eq!(mx1, want_mx1, "{arch}");
         if want_mx2 > 0 && arch == "sm_121" {
-            assert_eq!(
-                n_multi(
-                    &lower(g, 0, &sz(2), &mx).unwrap(),
-                    "cuda_mxfp8_decode_multi",
-                    2
-                ),
-                want_mx2,
-                "{arch}"
-            );
+            let mx2 = multi(g, 0, &sz(2), &mx, "cuda_mxfp8_decode_multi", 2);
+            assert_eq!(mx2, want_mx2, "{arch}");
         }
     }
 }
@@ -234,28 +233,16 @@ fn assert_entry1_scatter(
 /// Checks DFlash plain and rotated lowering across entries.
 pub fn check_dflash_lower(plain: &Graph, rot: &Graph, sizes: &[(DimName, u64)]) {
     let tf = named("trellis_k4_pmcgx").expect("trellis_k4_pmcgx");
-    let bf = cuda_preset("sm_121", Pins::all(BF16_FORM), None);
+    let bf = bf16_cuda("sm_121", None);
     let mx = cuda_preset("sm_121", mxfp8_proj_pins(plain), None);
     let tr = cuda_preset("sm_121", trellis_rot_pins(rot, tf), None);
-    assert_eq!(
-        n_multi(&lower(plain, 0, sizes, &bf).unwrap(), "cuda_bf16_multi", 2),
-        1
-    );
-    let p1_bf = lower(plain, 1, sizes, &bf).unwrap();
-    assert_eq!(n_multi(&p1_bf, "cuda_bf16_multi", 3), 1);
+    assert_eq!(multi(plain, 0, sizes, &bf, "cuda_bf16_multi", 2), 1);
+    assert_eq!(multi(plain, 1, sizes, &bf, "cuda_bf16_multi", 3), 1);
     assert_entry1_scatter(plain, sizes, &bf, 1, 0, "dflash_bf16");
-    let p1_mx = lower(plain, 1, sizes, &mx).unwrap();
-    assert_eq!(n_multi(&p1_mx, "cuda_mxfp8_decode_multi", 3), 1);
+    assert_eq!(multi(plain, 1, sizes, &mx, "cuda_mxfp8_decode_multi", 3), 1);
     assert_entry1_scatter(plain, sizes, &mx, 1, 0, "dflash_mxfp8");
     for entry in [0, 1] {
-        assert_eq!(
-            n_multi(
-                &lower(rot, entry, sizes, &tr).unwrap(),
-                "cuda_trellis_multi",
-                2
-            ),
-            2
-        );
+        assert_eq!(multi(rot, entry, sizes, &tr, "cuda_trellis_multi", 2), 2);
     }
     assert_entry1_scatter(rot, sizes, &tr, 1, 0, "dflash_trellis");
 }
@@ -303,7 +290,7 @@ pub fn check_dflash_entry1(
 
 /// Checks TP=2 DFlash Entry 1 scatter fusion on rank zero.
 pub fn check_dflash_tp2(g: &Graph, sizes: &[(DimName, u64)], rope_layers: usize) {
-    let dev = cuda_preset("sm_121", Pins::all(BF16_FORM), None)
+    let dev = bf16_cuda("sm_121", None)
         .zoned(crate::pair())
         .ranked(vec![0, 1])
         .as_rank(0);
@@ -414,32 +401,16 @@ pub fn check_entry1_parity(
 
 /// Checks DFly multi-output lowering on BF16 and MXFP8.
 pub fn check_dfly_lower(g: &Graph, sizes: &[(DimName, u64)]) {
-    let bf = cuda_preset("sm_121", Pins::all(BF16_FORM), None);
+    let bf = bf16_cuda("sm_121", None);
     let mx = cuda_preset("sm_121", mxfp8_proj_pins(g), None);
-    assert_eq!(
-        n_multi(&lower(g, 0, sizes, &bf).unwrap(), "cuda_bf16_multi", 2),
-        2
-    );
-    assert_eq!(
-        n_multi(
-            &lower(g, 0, sizes, &mx).unwrap(),
-            "cuda_mxfp8_decode_multi",
-            2
-        ),
-        2
-    );
+    assert_eq!(multi(g, 0, sizes, &bf, "cuda_bf16_multi", 2), 2);
+    assert_eq!(multi(g, 0, sizes, &mx, "cuda_mxfp8_decode_multi", 2), 2);
 }
 
 /// Checks Mistral5 GDP and SparseMqa grouping with `gdp_decay_beta`.
 pub fn check_mistral5_lower(g: &Graph) {
     for fav in [None, Some("cuda_gdp_decay_beta")] {
-        let p = lower(
-            g,
-            0,
-            &sz(1),
-            &cuda_preset("sm_121", Pins::all(BF16_FORM), fav),
-        )
-        .unwrap();
+        let p = lower(g, 0, &sz(1), &bf16_cuda("sm_121", fav)).unwrap();
         assert_eq!(n_multi(&p, "cuda_bf16_multi", 4), 2);
         assert_eq!(n_multi(&p, "cuda_gdp_decay_beta", 1), 1);
         assert_eq!(n_multi(&p, "cuda_ssm_gate_norm", 1), 1);
@@ -454,7 +425,7 @@ pub fn check_mistral5_lower(g: &Graph) {
 pub fn check_kda_multi(g: &Graph, kda_layers: usize, want_bf4: usize, want_mx: usize) {
     for m in [1u64, 2, 4, 8, 16, 32] {
         for fav in [None, Some("cuda_kda_ab"), Some("norm_gate_cuda")] {
-            let dev = cuda_preset("sm_121", Pins::all(BF16_FORM), fav);
+            let dev = bf16_cuda("sm_121", fav);
             let p = lower(g, 0, &sz(m), &dev).unwrap();
             assert_eq!(n_multi(&p, "norm_gate_cuda", 1), kda_layers);
             assert_eq!(n_kern(&p, "cuda_kda_decay"), kda_layers);
@@ -468,19 +439,11 @@ pub fn check_kda_multi(g: &Graph, kda_layers: usize, want_bf4: usize, want_mx: u
     }
     let mx = cuda_preset("sm_121", mxfp8_proj_pins(g), None);
     assert_eq!(
-        n_multi(
-            &lower(g, 0, &sz(1), &mx).unwrap(),
-            "cuda_gemv_mxfp8_multi",
-            2
-        ),
+        multi(g, 0, &sz(1), &mx, "cuda_gemv_mxfp8_multi", 2),
         want_mx
     );
     assert_eq!(
-        n_multi(
-            &lower(g, 0, &sz(2), &mx).unwrap(),
-            "cuda_mxfp8_decode_multi",
-            2
-        ),
+        multi(g, 0, &sz(2), &mx, "cuda_mxfp8_decode_multi", 2),
         want_mx
     );
 }

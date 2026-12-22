@@ -9,15 +9,15 @@ use tessera_graph::DimName::{Context, Rows, Seqs, TopK};
 use tessera_graph::{Dim, Graph, Placement};
 use tessera_interp::Tensor;
 use tessera_lower::{Device, Dialect, Limits, Platform, Source, lower};
-use tessera_rule_cases::testing::{has_step, rule_step};
+use tessera_rule_cases::testing::parity;
 use tessera_run::open;
 use tessera_run_device::testing::host;
+use tessera_testkit::Noise;
 use tessera_testkit::graphs::{self, floats};
-use tessera_testkit::{Noise, fill};
 use tessera_trace::{EntryKind, Model, Role};
 
 mod common;
-use common::{guessed, inputs, parity};
+use common::{guessed, inputs};
 
 fn top_k_graph(rows: u64, width: u64, k: u64, split: bool) -> Graph {
     let m = Model::new(vec![
@@ -196,54 +196,6 @@ fn radix_indexed_attention() {
         assert!(plan.steps.iter().any(|s| s.kernel.name() == "radix_top_k"));
         plan
     });
-}
-
-#[test]
-fn take_narrow_parity() {
-    use tessera_graph::Act;
-    use tessera_graph::DimName::Hidden;
-    use tessera_lower::Pins;
-    use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored};
-    use tessera_testkit::graphs::ids;
-
-    let cases: [(usize, usize, &'static dyn Stored, &'static dyn Stored, f32); 6] = [
-        (64, 8, F32_FORM, F32_FORM, 1e-5),
-        (64, 6, F32_FORM, F32_FORM, 1e-5),
-        (64, 8, BF16_FORM, BF16_FORM, 2e-2),
-        (64, 8, BF16_FORM, F32_FORM, 2e-2),
-        (64, 8, F32_FORM, BF16_FORM, 2e-2),
-        (64, 8, FP8_FORM, F32_FORM, 2e-1),
-    ];
-    for (width, picks, act, out_form, tol) in cases {
-        let m = Model::new(vec![
-            Dim::bounded(Rows, 16),
-            Dim::fixed(Hidden, width as u64),
-            Dim::fixed(TopK, picks as u64),
-        ]);
-        let ports = [floats([Rows, Hidden]), ids([Rows, TopK])];
-        let [x_in, ids_in] = m.entry(EntryKind::Forward, ports);
-        let g = m.finish([(Role::Logits, &x_in.act(Act::Silu).take(&ids_in))]);
-        let rows = 4usize;
-        let sizes = [(Rows, rows as u64)];
-        let x = fill(&g, &g.entries[0].inputs[0].ty, &sizes, &mut Noise(61)).unwrap();
-        // Include out-of-range ids to verify zero fill.
-        let ids_vec: Vec<u32> = (0..rows * picks)
-            .map(|i| if i % 7 == 0 { width + 5 } else { i * 13 % width } as u32)
-            .collect();
-        let ids = Tensor::u32(vec![rows, picks], ids_vec);
-        let inputs = [x, ids];
-        let dev = Device::guess(&host()).pinned(Pins::all(act).activations(act).outputs(out_form));
-        let plan = lower(&g, 0, &sizes, &dev).unwrap();
-        assert!(!has_step(&plan, "widen") && !has_step(&plan, "narrow"));
-        let want_entry = match (act.name(), out_form.name()) {
-            ("f32", "f32") => "plan_take".into(),
-            (a, b) => format!("plan_take_{a}_{b}"),
-        };
-        let src = rule_step(&plan, "take", Some("take")).kernel.source();
-        assert_eq!(src.entry(), want_entry);
-        let label = format!("picks={picks} {}->{}", act.name(), out_form.name());
-        parity(&g, &[], &inputs, tol, &label, |_| plan.clone());
-    }
 }
 
 #[test]

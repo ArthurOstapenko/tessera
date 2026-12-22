@@ -1,7 +1,8 @@
 //! Metal tile-streaming trellis matmul for decode and prefill.
 
 use crate::trellis_picked_sk::{
-    PickedTrellisMetal, fixed_pick, split_k_picked, split_way, why_picked,
+    PickedTrellisMetal, fixed_pick, grp_split_way, split_k_grouped, split_k_picked, split_way,
+    why_picked,
 };
 use crate::trellis_tensor::{mma_flops, pick_turn_draft, tensor_way, tier_bm};
 use tessera_graph::Order;
@@ -49,6 +50,9 @@ tessera_lower::knob_table! {
     dec_split_goal = 320, chip "applegpu_g17d";
     dec_split_min_k = 1024, knob 256..=8192;
     dec_split_cap = 8, knob 1..=16;
+    grp_splits = 1, knob 1..=8;
+    grp_split_min_k = 4096, knob 256..=16384;
+    grp_split_max_n = 2048, knob 128..=16384;
 }
 
 /// Storage form of routed Hadamard scales.
@@ -357,6 +361,12 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         && site.rows >= site.count.saturating_mul(tune.pf_density());
     let grouped = site.rows >= tune.group_min_rows();
     if grouped {
+        if !prefill && site.turned {
+            let splits = split_k_grouped(tune, site.n, site.k);
+            if splits > 1 {
+                return Some(grp_split_way(site, scales, &reads, (bits, book), splits));
+            }
+        }
         let fast_pf = prefill && site.turned;
         let bm = if !prefill {
             GRP_BM

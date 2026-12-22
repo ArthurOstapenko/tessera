@@ -8,13 +8,11 @@ use tessera_graph::{DType, Dim, Graph, TensorType};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored};
 use tessera_lower::{Device, Pins, lower};
-use tessera_rule_cases::testing::names;
+use tessera_rule_cases::testing::{names, parity};
 use tessera_run_device::testing::host;
+use tessera_testkit::graphs::unary;
 use tessera_testkit::{Noise, fill};
 use tessera_trace::{Act, EntryKind, Model, Port, Role};
-
-mod common;
-use common::{parity, unary};
 
 /// Rows of `width`, maybe through silu, then softmax.
 fn softmax_graph(width: usize, silu: bool) -> Graph {

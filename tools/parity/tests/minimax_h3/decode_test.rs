@@ -1,3 +1,4 @@
+use super::plan_test::usizes;
 use serde_json::Value;
 use tessera_engine::keys::{Keys, Offered};
 use tessera_models::minimax_h3::decode::{Cube, Vae};
@@ -58,21 +59,11 @@ fn decode_matches_diffusers() {
     let vae = Vae::read(&mut keys);
     let gold: Vec<Value> = serde_json::from_str(include_str!("decode.json")).unwrap();
     for case in gold {
-        let dims: Vec<usize> = case["dims"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_u64().unwrap() as usize)
-            .collect();
+        let dims = usizes(&case["dims"]);
         let video = vae
             .decode(&latents([dims[0], dims[1], dims[2]]), &mut decoder)
             .unwrap();
-        let want: Vec<usize> = case["out"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_u64().unwrap() as usize)
-            .collect();
+        let want = usizes(&case["out"]);
         assert_eq!(video.dims[1..].to_vec(), want[1..].to_vec(), "{dims:?}");
         let per = want[1] * want[2] * want[3];
         for (c, sum) in case["sums"].as_array().unwrap().iter().enumerate() {
