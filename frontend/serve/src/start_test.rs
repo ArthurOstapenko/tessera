@@ -115,20 +115,18 @@ fn loading_flags() {
 fn health_progress_during_prepare() {
     use std::io::{Read, Write};
     use std::net::TcpStream;
-    use std::sync::Barrier;
 
     let dir = tessera_testkit::Scratch::new("early-health");
     let port_file = dir.join("port");
 
-    let started = Arc::new(Barrier::new(2));
-    let release = Arc::new(Barrier::new(2));
+    let (ready, started) = mpsc::channel();
+    let (release, held) = mpsc::channel();
     let probe = Options {
         host: "127.0.0.1".into(),
         port: 0,
         port_file: Some(port_file.clone()),
         ..Options::default()
     };
-    let (s2, r2) = (started.clone(), release.clone());
     let handle = std::thread::spawn(move || {
         crate::start::run_preparing(probe, move |open| {
             let open = open.expect("standalone run passes Open");
@@ -138,14 +136,17 @@ fn health_progress_during_prepare() {
                 Some(1000),
             );
             step.advance(420);
-            s2.wait();
-            r2.wait();
+            ready.send(()).unwrap();
+            held.recv().unwrap();
             step.finish();
             Err("stop after prepare test".into())
         })
     });
 
-    started.wait();
+    // The sender drops when the server fails before `prepare`.
+    if started.recv().is_err() {
+        panic!("no prepare: {:?}", handle.join());
+    }
     let port: u16 = std::fs::read_to_string(&port_file)
         .expect("port file written before prepare finishes")
         .trim()
@@ -156,7 +157,7 @@ fn health_progress_during_prepare() {
         .unwrap();
     let mut raw = String::new();
     conn.read_to_string(&mut raw).unwrap();
-    release.wait();
+    release.send(()).unwrap();
 
     let err = handle.join().unwrap().unwrap_err();
     assert_eq!(err, "stop after prepare test");
