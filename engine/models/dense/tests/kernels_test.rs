@@ -66,6 +66,10 @@ fn wide(backend: Backend) -> Option<Platform> {
 const SINK_DECODE: &str = r#"{"queries": {"step": 1}, "seqs": 4, "context": 64, "heads": 24,
     "kv_heads": 8, "head_dim": 128, "picks": 0, "sinks": true, "scale": 0.1, "mask": "Causal"}"#;
 
+/// Ragged prefill over picked key ids.
+const LISTED_PREFILL: &str = r#"{"queries": {"step": 64}, "seqs": 4, "context": 64, "heads": 16,
+    "kv_heads": 2, "head_dim": 256, "picks": 32, "sinks": false, "scale": 0.1, "mask": "Causal"}"#;
+
 /// Each kernel text small models plan for matching targets.
 fn planned(backend: Backend, keep: impl Fn(&str) -> bool) -> BTreeMap<String, BTreeSet<String>> {
     let graphs = [
@@ -74,6 +78,8 @@ fn planned(backend: Backend, keep: impl Fn(&str) -> bool) -> BTreeMap<String, BT
         mla::stepper::<mla::RotatedMoe>(&mla::Config::glm53_small()),
         // Sink attention plans the ROCm ragged decode and flash kernels.
         graphs::listed(&serde_json::from_str(SINK_DECODE).unwrap()),
+        // Picked keys plan the ROCm listed kernels.
+        graphs::listed(&serde_json::from_str(LISTED_PREFILL).unwrap()),
     ];
     // MXFP8 weights and FP8 KV cover the e4m3 kernels.
     let mxfp8 = Pins::all(named("mxfp8").unwrap())

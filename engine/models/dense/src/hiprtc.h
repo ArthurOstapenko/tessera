@@ -40,6 +40,14 @@ TS_GROUPS(z)
 #define gridDim TS_DIM3(ts_groups)
 
 static __device__ inline void __syncthreads() { __builtin_amdgcn_s_barrier(); }
+static __device__ inline unsigned long long __ballot(bool p) {
+    constexpr int not_equal = 33;
+    return __builtin_amdgcn_uicmp(uint(p), 0u, not_equal);
+}
+static __device__ inline uint __popc(uint x) { return __builtin_popcount(x); }
+static __device__ inline uint atomicOr(uint* at, uint bits) {
+    return __atomic_fetch_or(at, bits, __ATOMIC_RELAXED);
+}
 
 template <class T>
 static __device__ inline T __shfl_xor(T v, int m) {

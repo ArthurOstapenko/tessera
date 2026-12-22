@@ -329,9 +329,10 @@ TESSERA_FN void listed_grp_stage(
         float sc_k = 0.0f, sc_v = 0.0f;
         u32 nk[4] = {}, nv[4] = {};
         if (live) {
+            bool is_host = act_host[kr] != 0u;
             u64 bidx = (u64(act_rows[kr]) * kv_heads + hkv) * 8ull + blk;
-            flash_load_int4_blk(k_buf, bidx, sc_k, nk);
-            flash_load_int4_blk(v_buf, bidx, sc_v, nv);
+            flash_load_int4_blk(is_host ? k_host : k_buf, bidx, sc_k, nk);
+            flash_load_int4_blk(is_host ? v_host : v_buf, bidx, sc_v, nv);
         }
         listed_grp_unpack_int4<D>(s_k, s_vt, kr, kc0, live, sc_k, nk, sc_v, nv);
         return;
@@ -591,19 +592,22 @@ TESSERA_FN void listed_grp_body(const ListedArgs& a) {
                         u32 blk = stid & 7u;
                         u32 kc0 = blk << 5u;
                         listed_grp_stage<D, KV_FMT>(
-                            sm.s_k, sm.s_vt, sm.act_row, GRP_BK, a.k_buf, a.v_buf, hkv,
-                            a.kv_heads, tid);
+                            sm.s_k, sm.s_vt, sm.act_row, sm.act_host, GRP_BK, a.k_buf, a.v_buf,
+                            a.k_host, a.v_host, hkv, a.kv_heads, tid);
                         flash_sync();
                         for (; t0 + GRP_BK <= buf_cnt; t0 += GRP_BK) {
                             bool has_next = (t0 + 2u * GRP_BK <= buf_cnt);
                             float sc_k_n = 0.0f, sc_v_n = 0.0f;
                             u32 nk_n[4] = {}, nv_n[4] = {};
                             if (has_next) {
+                                u32 next = t0 + GRP_BK + kr;
+                                bool is_host = sm.act_host[next] != 0u;
                                 u64 bidx =
-                                    (u64(sm.act_row[t0 + GRP_BK + kr]) * a.kv_heads + hkv) * 8ull +
-                                    blk;
-                                flash_load_int4_blk(a.k_buf, bidx, sc_k_n, nk_n);
-                                flash_load_int4_blk(a.v_buf, bidx, sc_v_n, nv_n);
+                                    (u64(sm.act_row[next]) * a.kv_heads + hkv) * 8ull + blk;
+                                flash_load_int4_blk(
+                                    is_host ? a.k_host : a.k_buf, bidx, sc_k_n, nk_n);
+                                flash_load_int4_blk(
+                                    is_host ? a.v_host : a.v_buf, bidx, sc_v_n, nv_n);
                             }
                             listed_grp_compute_tile<D, DT, false>(sm, o_acc, m_max, l_sum, t0, GRP_BK, my_q, my_bit, my_active, warp_bits, lane, half, sel0, sel1);
                             if (has_next) {
