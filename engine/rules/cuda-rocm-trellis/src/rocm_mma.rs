@@ -2,7 +2,7 @@
 
 use crate::{
     BLOCK, Dense, PrepCfg, RocmSource, TrellisMma, match_trellis_site, plan_target,
-    plan_trellis_pre, rocm_dense_pick, trellis_mma_epi_draft,
+    plan_trellis_pre, rocm_dense_pick_pre, trellis_mma_epi_draft,
 };
 use tessera_device::{cuda_prefixed, rocm_rule};
 use tessera_lower::{Draft, T, Tree};
@@ -83,8 +83,8 @@ fn dtr_ks_for(tune: Tune<'_>, m: usize, n: usize, k: usize) -> usize {
 }
 
 fn eval_rocm_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    let Some((d, epi)) = match_trellis_site(tree, at, rocm_dense_pick) else {
-        return Dense::find_with(tree, at, BLOCK, true).and_then(|r| r.err().map(Err));
+    let Some((d, epi)) = match_trellis_site(tree, at, rocm_dense_pick_pre) else {
+        return Dense::find_with_pre(tree, at, BLOCK, true).and_then(|r| r.err().map(Err));
     };
     let (m, n, k, turned) = (d.m, d.n, d.k, d.turned());
     if m < 33
@@ -133,6 +133,7 @@ fn eval_rocm_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         x_bf16: d.x_bf16,
         epi: epi.mode,
         o_bf16: epi.o_bf16,
+        pre_rotated: d.pre_rotated,
         y_bf16: if epi.mode == 0 { d.y_bf16 } else { epi.y_bf16 },
         rocm,
         form: d.form,

@@ -34,6 +34,21 @@ constexpr u32 DTR_STRIDE = 8u * DTR_TILE;
 #define DTR_PREP_BLK 4
 #endif
 #endif
+#if defined(DTR_PRE_ROT) && DTR_PRE_ROT
+constexpr bool DTR_PREP_WHT = false;
+#if defined(DTR_FORCE_FP16)
+#define DTR_PREP_HEAD(...) extern "C" __global__ __launch_bounds__(DTR_THREADS, DTR_PREP_BLK) void dtr_prep_f16_pr(__VA_ARGS__)
+#else
+#define DTR_PREP_HEAD(...) extern "C" __global__ __launch_bounds__(DTR_THREADS, DTR_PREP_BLK) void dtr_prep_pr(__VA_ARGS__)
+#endif
+#else
+constexpr bool DTR_PREP_WHT = true;
+#if defined(DTR_FORCE_FP16)
+#define DTR_PREP_HEAD(...) extern "C" __global__ __launch_bounds__(DTR_THREADS, DTR_PREP_BLK) void dtr_prep_f16(__VA_ARGS__)
+#else
+#define DTR_PREP_HEAD(...) extern "C" __global__ __launch_bounds__(DTR_THREADS, DTR_PREP_BLK) void dtr_prep(__VA_ARGS__)
+#endif
+#endif
 #ifdef DTR_T8_BLK
 #define DTR_T8_K2_BLK DTR_T8_BLK
 #else

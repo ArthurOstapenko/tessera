@@ -16,6 +16,9 @@ tessera-lower = { workspace = true }
 tessera-mem = { workspace = true }
 
 [dev-dependencies]
+tessera-cpu = { workspace = true }
+tessera-cuda-gqa256 = { workspace = true }
+tessera-cuda-head = { workspace = true }
 tessera-cuda-trellis-moe = { workspace = true }
 tessera-device-linear = { workspace = true }
 tessera-kernels = { workspace = true }

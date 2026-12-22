@@ -9,7 +9,7 @@ pub use conv::match_conv_site;
 pub use gate_norm::PostGateNorm;
 pub use gather::Gather;
 pub use hc_post::{gain_shape_ok, match_post_norm, peel_reshape};
-pub use matmul::{After, Finished, Matmul, Picked, Rotated, Unscaled};
+pub use matmul::{After, Finished, Matmul, Picked, PreRotated, Rotated, Unscaled};
 pub use near::Near;
 pub use resid_gate::{match_pair, match_resid_gate};
 pub use stage::Stage;

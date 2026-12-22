@@ -78,8 +78,8 @@ unsafe fn wht64_avx2(lo: &mut [__m256; 8], hi: &mut [__m256; 8]) {
     }
 }
 
-fn prep_scales(raw_amax: f32, has_suh: bool) -> (f32, f32) {
-    let amax = raw_amax * if has_suh { INV_SQRT_128 } else { 1.0 };
+fn prep_scales(raw_amax: f32, did_wht: bool) -> (f32, f32) {
+    let amax = raw_amax * if did_wht { INV_SQRT_128 } else { 1.0 };
     let inv = if raw_amax > 0.0 {
         127.0 / raw_amax
     } else {
@@ -101,6 +101,7 @@ unsafe fn quant_i32_avx2(v: __m256, inv_v: __m256, lo_c: __m256i, hi_c: __m256i)
 unsafe fn load_wht_avx2(
     sp: *const f32,
     suh: Option<*const f32>,
+    in_wht: bool,
 ) -> ([__m256; 8], [__m256; 8], f32) {
     // SAFETY: AVX2+FMA enabled and pointers hold 128 floats.
     unsafe {
@@ -116,10 +117,17 @@ unsafe fn load_wht_avx2(
                     _mm256_loadu_ps(sp.add((i + 8) * 8)),
                     _mm256_loadu_ps(scp.add((i + 8) * 8)),
                 );
-                lo[i] = _mm256_add_ps(a, b);
-                hi[i] = _mm256_sub_ps(a, b);
+                if in_wht {
+                    lo[i] = _mm256_add_ps(a, b);
+                    hi[i] = _mm256_sub_ps(a, b);
+                } else {
+                    lo[i] = a;
+                    hi[i] = b;
+                }
             }
-            wht64_avx2(&mut lo, &mut hi);
+            if in_wht {
+                wht64_avx2(&mut lo, &mut hi);
+            }
         } else {
             for i in 0..8 {
                 lo[i] = _mm256_loadu_ps(sp.add(i * 8));
@@ -144,13 +152,14 @@ unsafe fn load_wht_avx2(
 unsafe fn prep_block_avx2(
     src: &[f32],
     suh: Option<&[f32]>,
+    in_wht: bool,
     dst_q: &mut [i8; BLOCK],
     shift_u8: bool,
 ) -> f32 {
     // SAFETY: `src` and `suh` (if Some) hold 128 floats.
     unsafe {
-        let (lo, hi, raw_amax) = load_wht_avx2(src.as_ptr(), suh.map(<[f32]>::as_ptr));
-        let (inv, out_scale) = prep_scales(raw_amax, suh.is_some());
+        let (lo, hi, raw_amax) = load_wht_avx2(src.as_ptr(), suh.map(<[f32]>::as_ptr), in_wht);
+        let (inv, out_scale) = prep_scales(raw_amax, suh.is_some() && in_wht);
         let inv_v = _mm256_set1_ps(inv);
         let (lo_c, hi_c) = (_mm256_set1_epi32(-127), _mm256_set1_epi32(127));
         let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
@@ -215,6 +224,7 @@ macro_rules! wht128_avx512_butterfly {
 unsafe fn prep_block_avx512(
     src: &[f32],
     suh: Option<&[f32]>,
+    in_wht: bool,
     dst_q: &mut [i8; BLOCK],
     shift_u8: bool,
 ) -> f32 {
@@ -230,7 +240,9 @@ unsafe fn prep_block_avx512(
                     _mm512_loadu_ps(scp.add(i * 16)),
                 );
             }
-            wht128_avx512_butterfly!(r);
+            if in_wht {
+                wht128_avx512_butterfly!(r);
+            }
         } else {
             for (i, slot) in r.iter_mut().enumerate() {
                 *slot = _mm512_loadu_ps(sp.add(i * 16));
@@ -240,7 +252,7 @@ unsafe fn prep_block_avx512(
         for &v in &r {
             mv = _mm512_max_ps(mv, _mm512_abs_ps(v));
         }
-        let (inv, out_scale) = prep_scales(_mm512_reduce_max_ps(mv), suh.is_some());
+        let (inv, out_scale) = prep_scales(_mm512_reduce_max_ps(mv), suh.is_some() && in_wht);
         let inv_v = _mm512_set1_ps(inv);
         let (lo_c, hi_c) = (_mm512_set1_epi32(-127), _mm512_set1_epi32(127));
         let xor_m = _mm_set1_epi8(if shift_u8 { -128i8 } else { 0 });
@@ -261,15 +273,16 @@ unsafe fn prep_block_avx512(
 pub(crate) fn prep_block_x86(
     src: &[f32],
     suh: Option<&[f32]>,
+    in_wht: bool,
     dst_q: &mut [i8; BLOCK],
 ) -> Option<f32> {
     if has_avx512_int() {
         // SAFETY: AVX-512F/BW/DQ/VL+FMA checked above.
-        return Some(unsafe { prep_block_avx512(src, suh, dst_q, needs_u8_x()) });
+        return Some(unsafe { prep_block_avx512(src, suh, in_wht, dst_q, needs_u8_x()) });
     }
     if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
         // SAFETY: AVX2+FMA checked above.
-        return Some(unsafe { prep_block_avx2(src, suh, dst_q, needs_u8_x()) });
+        return Some(unsafe { prep_block_avx2(src, suh, in_wht, dst_q, needs_u8_x()) });
     }
     None
 }

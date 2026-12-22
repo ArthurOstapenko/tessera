@@ -63,23 +63,52 @@ pub fn find_matmul(tree: &Tree, at: T, skip: Option<T>, depth: usize) -> Option<
     None
 }
 
-pub fn dense_pick(tree: &Tree, at: T) -> Option<Dense> {
-    let d = Dense::find_half(tree, at, BLOCK, true)?.ok()?;
+fn dense_pick_with(tree: &Tree, at: T, d: Dense, cuda: bool) -> Option<Dense> {
     let mm = find_matmul(tree, at, None, 12).unwrap_or(at);
-    if tree.compute_at(mm) == Compute::Exact && is_k2_form(d.k2, d.book) {
+    let reject = is_k2_form(d.k2, d.book) || (cuda && is_q7x(d.book));
+    if tree.compute_at(mm) == Compute::Exact && reject {
         return None;
     }
     Some(d)
 }
 
+pub fn dense_pick(tree: &Tree, at: T) -> Option<Dense> {
+    dense_pick_with(
+        tree,
+        at,
+        Dense::find_half(tree, at, BLOCK, true)?.ok()?,
+        false,
+    )
+}
+
+/// As `dense_pick`, also accepting pre-rotated inputs.
+pub fn dense_pick_pre(tree: &Tree, at: T) -> Option<Dense> {
+    dense_pick_with(
+        tree,
+        at,
+        Dense::find_half_pre(tree, at, BLOCK, true)?.ok()?,
+        false,
+    )
+}
+
 /// As `dense_pick`, also accepting CUDA `q7x` quad forms.
 pub fn dense_pick_cuda(tree: &Tree, at: T) -> Option<Dense> {
-    let d = Dense::find_cuda(tree, at, BLOCK, true)?.ok()?;
-    let mm = find_matmul(tree, at, None, 12).unwrap_or(at);
-    if tree.compute_at(mm) == Compute::Exact && (is_k2_form(d.k2, d.book) || is_q7x(d.book)) {
-        return None;
-    }
-    Some(d)
+    dense_pick_with(
+        tree,
+        at,
+        Dense::find_cuda(tree, at, BLOCK, true)?.ok()?,
+        true,
+    )
+}
+
+/// As `dense_pick_cuda`, also accepting pre-rotated inputs.
+pub fn dense_pick_cuda_pre(tree: &Tree, at: T) -> Option<Dense> {
+    dense_pick_with(
+        tree,
+        at,
+        Dense::find_cuda_pre(tree, at, BLOCK, true)?.ok()?,
+        true,
+    )
 }
 
 /// Upper bound on grouped expert tiles for `rows` routed picks.

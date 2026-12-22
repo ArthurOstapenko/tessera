@@ -45,12 +45,8 @@ fn hoist_dense_lower() {
     q4.layers.truncate(2);
     (q4.stack.heads, q4.stack.head_dim, q4.kv_heads, q4.hc_rank) = (4, 128, 2, 64);
     (q4.experts, q4.top_k, q4.shared_ffn, q4.stack.ffn) = (4, 2, 256, 256);
-    (
-        q4.linear.key_heads,
-        q4.linear.value_heads,
-        q4.linear.key_dim,
-        q4.linear.value_dim,
-    ) = (4, 4, 64, 64);
+    (q4.linear.key_heads, q4.linear.value_heads) = (4, 4);
+    (q4.linear.key_dim, q4.linear.value_dim) = (64, 64);
     q4.ple = Some(qwen4_exp::Ple {
         layers: vec![1],
         dim: 512,
@@ -80,20 +76,9 @@ fn hoist_moe_lower() {
     check_mistral5_lower(&mistral5::stepper::<mistral5::Moe>(&m5));
 
     let mut gc = glm53f::Config::glm53f_small();
-    (
-        gc.stack.hidden,
-        gc.stack.ffn,
-        gc.dense_ffn,
-        gc.q_latent,
-        gc.latent,
-    ) = (512, 512, 512, 256, 256);
-    (
-        gc.nope,
-        gc.stack.head_dim,
-        gc.stack.heads,
-        gc.kda.heads,
-        gc.kda.head_dim,
-    ) = (64, 64, 8, 8, 64);
+    (gc.stack.hidden, gc.stack.ffn, gc.dense_ffn) = (512, 512, 512);
+    (gc.q_latent, gc.latent, gc.nope, gc.stack.head_dim) = (256, 256, 64, 64);
+    (gc.stack.heads, gc.kda.heads, gc.kda.head_dim) = (8, 8, 64);
     (gc.index.heads, gc.index.dim) = (8, 64);
     check_kda_multi(&glm53f::stepper::<glm53f::Plain>(&gc), 1, 2, 5);
 
@@ -103,20 +88,10 @@ fn hoist_moe_lower() {
         } else {
             hy4::Config::hy4_small_sparse()
         };
-        (
-            hc.stack.hidden,
-            hc.routed_hidden,
-            hc.dense_ffn,
-            hc.stack.ffn,
-        ) = (512, if std { 512 } else { 256 }, 512, 256);
-        (
-            hc.q_latent,
-            hc.latent,
-            hc.nope,
-            hc.rope,
-            hc.stack.head_dim,
-            hc.stack.heads,
-        ) = (256, 256, 64, 32, 64, 8);
+        hc.routed_hidden = if std { 512 } else { 256 };
+        (hc.stack.hidden, hc.dense_ffn, hc.stack.ffn) = (512, 512, 256);
+        (hc.q_latent, hc.latent, hc.nope, hc.rope) = (256, 256, 64, 32);
+        (hc.stack.head_dim, hc.stack.heads) = (64, 8);
         match &mut hc.index {
             Some(hy4::IndexKind::Compressed(ix)) => (ix.heads, ix.dim) = (16, 64),
             Some(hy4::IndexKind::Standard(ix)) => (ix.heads, ix.dim) = (16, 64),
@@ -139,14 +114,8 @@ fn hoist_moe_lower() {
     );
 
     let mut ic = inkling2::Config::small();
-    (
-        ic.stack.hidden,
-        ic.stack.heads,
-        ic.stack.head_dim,
-        ic.kv_heads,
-        ic.d_rel,
-        ic.stack.ffn,
-    ) = (512, 4, 128, 2, 64, 256);
+    (ic.stack.hidden, ic.stack.heads, ic.stack.head_dim) = (512, 4, 128);
+    (ic.kv_heads, ic.d_rel, ic.stack.ffn) = (2, 64, 256);
     check_bf16_mxfp8(
         &inkling2::stepper::<inkling2::Plain>(&ic),
         &["sm_121"],
@@ -156,12 +125,8 @@ fn hoist_moe_lower() {
 
     let mut kc = kimi_k31::Config::kimi_k31_small();
     (kc.stack.hidden, kc.q_latent, kc.latent, kc.nope, kc.rope) = (512, 256, 256, 64, 32);
-    (
-        kc.stack.head_dim,
-        kc.stack.heads,
-        kc.dense_ffn,
-        kc.stack.ffn,
-    ) = (64, 8, 512, 256);
+    (kc.stack.head_dim, kc.stack.heads) = (64, 8);
+    (kc.dense_ffn, kc.stack.ffn) = (512, 256);
     check_kda_multi(&kimi_k31::stepper::<kimi_k31::Moe>(&kc), 3, 4, 5);
 }
 

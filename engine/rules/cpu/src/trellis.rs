@@ -73,6 +73,7 @@ struct TrellisA8 {
     pub k: usize,
     pub k4: usize,
     pub turned: bool,
+    pub pre_rotated: bool,
     pub target_groups: usize,
     pub min_chunk: usize,
     pub max_chunk: usize,
@@ -148,7 +149,11 @@ fn launches(g: &TrellisA8, step: &Step) -> Vec<Launch> {
             Arg::count(g.k),
             Arg::count(tile),
             Arg::count(g.k4),
-            Arg::count(usize::from(g.turned)),
+            Arg::count(if g.pre_rotated {
+                2
+            } else {
+                usize::from(g.turned)
+            }),
         ]);
         args
     };
@@ -201,7 +206,7 @@ fn scratch_words(m: usize, n: usize, k: usize, predecode: bool) -> usize {
 
 /// Fused rotated or unrotated `pmul1x-f16` trellis matmul on CPU.
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let d = Dense::find_half(tree, at, BLOCK, false)?.ok()?;
+    let d = Dense::find_half_pre(tree, at, BLOCK, false)?.ok()?;
     if d.book != PMUL1X_F16_BOOK {
         return None;
     }
@@ -225,6 +230,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         k: d.k,
         k4: (d.k2 * 2) as usize,
         turned: d.turned(),
+        pre_rotated: d.pre_rotated,
         target_groups: tune.target_groups(),
         min_chunk: tune.min_chunk(),
         max_chunk: tune.max_chunk(),

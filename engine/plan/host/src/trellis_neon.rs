@@ -67,6 +67,7 @@ unsafe fn wht64_pair(lo: &mut [float32x4_t; 16], hi: &mut [float32x4_t; 16]) {
 pub(crate) unsafe fn prep_block_neon(
     src: &[f32],
     suh: Option<&[f32]>,
+    in_wht: bool,
     dst_q: &mut [i8; BLOCK],
 ) -> f32 {
     // SAFETY: `src` and optional `suh` hold 128 floats.
@@ -82,10 +83,17 @@ pub(crate) unsafe fn prep_block_neon(
                     vld1q_f32(sp.add((i + 16) * 4)),
                     vld1q_f32(scp.add((i + 16) * 4)),
                 );
-                lo[i] = vaddq_f32(a, b);
-                hi[i] = vsubq_f32(a, b);
+                if in_wht {
+                    lo[i] = vaddq_f32(a, b);
+                    hi[i] = vsubq_f32(a, b);
+                } else {
+                    lo[i] = a;
+                    hi[i] = b;
+                }
             }
-            wht64_pair(&mut lo, &mut hi);
+            if in_wht {
+                wht64_pair(&mut lo, &mut hi);
+            }
         } else {
             for i in 0..16 {
                 lo[i] = vld1q_f32(sp.add(i * 4));
@@ -97,7 +105,11 @@ pub(crate) unsafe fn prep_block_neon(
             mv = vmaxq_f32(mv, vmaxq_f32(vabsq_f32(lo[i]), vabsq_f32(hi[i])));
         }
         let raw_amax = vmaxvq_f32(mv);
-        let scale_wht = if suh.is_some() { INV_SQRT_128 } else { 1.0 };
+        let scale_wht = if suh.is_some() && in_wht {
+            INV_SQRT_128
+        } else {
+            1.0
+        };
         let amax = raw_amax * scale_wht;
         let inv = if raw_amax > 0.0 {
             127.0 / raw_amax

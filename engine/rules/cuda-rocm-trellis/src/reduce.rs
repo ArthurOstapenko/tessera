@@ -125,12 +125,13 @@ fn cred_launches(r: &TrellisRedEpi, step: &Step) -> Vec<Launch> {
 /// Rotates and quantizes dense inputs once per 64x128 block.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = if self.rocm.is_some() {
-        "rocm_trellis_prep"
-    } else if self.mx8 {
-        "trellis_prep"
-    } else {
-        "trellis_prep_f16"
+    name = match (self.rocm.is_some(), self.mx8, self.pre_rotated) {
+        (true, _, true) => "rocm_trellis_prep_pr",
+        (true, _, false) => "rocm_trellis_prep",
+        (false, true, true) => "trellis_prep_pr",
+        (false, true, false) => "trellis_prep",
+        (false, false, true) => "trellis_prep_f16_pr",
+        (false, false, false) => "trellis_prep_f16",
     },
     sizes = [self.m, self.k],
     work = self.m * self.k,
@@ -142,27 +143,12 @@ fn cred_launches(r: &TrellisRedEpi, step: &Step) -> Vec<Launch> {
         dtr_needs(DTR_SMEM)
     },
     order = Order::PerConfig,
-    source = if let Some(src) = self.rocm.0 {
-        tessera_lower::Source::rocm(
-            cuda_prefixed(src, io_defs([], self.x_bf16, false, false)),
-            "rocm_dtr_prep",
-        )
-    } else {
-        prefill_source_with(
-            if self.mx8 { "dtr_prep" } else { "dtr_prep_f16" },
-            prefill_defs(
-                false,
-                self.mx8,
-                true,
-                self.min_blocks.map(|v| ("DTR_PREP_BLK", v)),
-                [self.x_bf16, false, false],
-            ),
-        )
-    },
+    source = prep_source(self),
     launches = prep_launches,
     load = prep_load,
     load_key = tessera_lower::load_key((
-        self.m, self.k, self.min_blocks, self.turned, self.mx8, self.x_bf16, self.rocm.is_some(),
+        self.m, self.k, self.min_blocks, self.turned, self.pre_rotated, self.mx8, self.x_bf16,
+        self.rocm.is_some(),
     )),
     shared,
     unproven,
@@ -172,9 +158,44 @@ pub struct TrellisPrep {
     pub k: usize,
     pub min_blocks: Option<u32>,
     pub turned: bool,
+    pub pre_rotated: bool,
     pub mx8: bool,
     pub x_bf16: bool,
     pub rocm: RocmSource,
+}
+
+fn prep_source(p: &TrellisPrep) -> tessera_lower::Source {
+    if let Some(src) = p.rocm.0 {
+        let defs = io_defs(
+            p.pre_rotated.then_some(("DTR_PRE_ROT", 1)),
+            p.x_bf16,
+            false,
+            false,
+        );
+        let entry = if p.pre_rotated {
+            "rocm_dtr_prep_pr"
+        } else {
+            "rocm_dtr_prep"
+        };
+        return tessera_lower::Source::rocm(cuda_prefixed(src, defs), entry);
+    }
+    let mut defs = prefill_defs(
+        false,
+        p.mx8,
+        true,
+        p.min_blocks.map(|v| ("DTR_PREP_BLK", v)),
+        [p.x_bf16, false, false],
+    );
+    if p.pre_rotated {
+        defs.push(("DTR_PRE_ROT", 1));
+    }
+    let entry = match (p.mx8, p.pre_rotated) {
+        (true, true) => "dtr_prep_pr",
+        (true, false) => "dtr_prep",
+        (false, true) => "dtr_prep_f16_pr",
+        (false, false) => "dtr_prep_f16",
+    };
+    prefill_source_with(entry, defs)
 }
 
 fn prep_accepts(p: &TrellisPrep, input: usize, form: &dyn Stored) -> bool {

@@ -86,7 +86,7 @@ pub fn dense_mode(tree: &Tree, mm: T, d: &Dense, mx8: bool) -> u32 {
     // MXFP8 tiles need sm_120 or later.
     let mx8_tile = mx8 && act != ActDtype::Int8 && sm_arch(&tree.chip).is_some_and(|v| v >= 120);
     let ok = [
-        d.turned() && !mx8_tile,
+        d.turned() && !d.pre_rotated && !mx8_tile,
         tree.compute_at(mm) == Compute::Bf16,
     ];
     mode(on, &tree.chip, [d.k2, d.book], ok, d.k)

@@ -369,6 +369,7 @@ fn plan_prefill(
         k: up.k,
         min_blocks,
         turned: true,
+        pre_rotated: false,
         mx8: true,
         x_bf16: up.x_bf16,
         rocm,

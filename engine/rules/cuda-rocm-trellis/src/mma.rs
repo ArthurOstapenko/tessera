@@ -23,8 +23,18 @@ const ROCM_NARROW_ROWS: [usize; 4] = [1, 3, 4, 8];
 
 /// Plain and split entry names per x-row staging.
 macro_rules! entry_set {
-    ($base:literal, $($rows:literal),*) => {
-        [$(concat!($base, $rows), concat!($base, $rows, "s")),*]
+    ($base:literal, $sfx:literal; $($rows:literal),*) => {
+        [$(concat!($base, $rows, $sfx), concat!($base, $rows, "s", $sfx)),*]
+    };
+}
+
+macro_rules! pr_tri {
+    ($pr:expr, $a:literal, $b:literal, $c:literal) => {
+        if $pr {
+            [concat!($a, "_pr"), concat!($b, "_pr"), concat!($c, "_pr")]
+        } else {
+            [$a, $b, $c]
+        }
     };
 }
 
@@ -41,15 +51,23 @@ struct DtrPick {
 
 /// Turned k4 sets for books 0, 1, 2 and 4.
 const DTR_K4: [[&str; 6]; 4] = [
-    entry_set!("dtr_k4_", "t1", "t2", "t4"),
-    entry_set!("dtr_k4_mul1_", "t1", "t2", "t4"),
-    entry_set!("dtr_k4_pmcgx_", "t1", "t2", "t4"),
-    entry_set!("dtr_k4_pmul1x_", "t1", "t2", "t4"),
+    entry_set!("dtr_k4_", ""; "t1", "t2", "t4"),
+    entry_set!("dtr_k4_mul1_", ""; "t1", "t2", "t4"),
+    entry_set!("dtr_k4_pmcgx_", ""; "t1", "t2", "t4"),
+    entry_set!("dtr_k4_pmul1x_", ""; "t1", "t2", "t4"),
+];
+
+const DTR_K4_PR: [[&str; 6]; 4] = [
+    entry_set!("dtr_k4_", "_pr"; "t1", "t2", "t4"),
+    entry_set!("dtr_k4_mul1_", "_pr"; "t1", "t2", "t4"),
+    entry_set!("dtr_k4_pmcgx_", "_pr"; "t1", "t2", "t4"),
+    entry_set!("dtr_k4_pmul1x_", "_pr"; "t1", "t2", "t4"),
 ];
 
 fn dtr_pick(t: &TrellisMma) -> DtrPick {
     let ti = usize::from(t.tile > 8) + usize::from(t.tile > 16);
     let s = usize::from(t.ks > 1);
+    let pr = t.pre_rotated;
     let one = |entry, tiled, only| DtrPick {
         entry,
         tiled,
@@ -57,21 +75,32 @@ fn dtr_pick(t: &TrellisMma) -> DtrPick {
         only,
     };
     let k4 = Some("MMA_ONLY_DTR_K4");
+    let k4_tbl = if pr { &DTR_K4_PR } else { &DTR_K4 };
     let (names, tiled) = match (t.bits, t.book, t.turned) {
-        _ if is_q7x(t.book) => (["dtr_q7x_1", "dtr_q7x_2", "dtr_q7x_4"], true),
-        _ if t.m1f_db => return one(["dtr_m1f1_db", "dtr_m1f2_db"][ti], true, None),
-        _ if is_mul1_f16(t.book) => (["dtr_m1f1", "dtr_m1f2", "dtr_m1f4"], true),
-        (9, ..) => (["dtr_k4p5_gen1", "dtr_k4p5_gen2", "dtr_k4p5_gen4"], false),
+        _ if is_q7x(t.book) => (pr_tri!(pr, "dtr_q7x_1", "dtr_q7x_2", "dtr_q7x_4"), true),
+        _ if t.m1f_db => {
+            let db = if pr {
+                ["dtr_m1f1_db_pr", "dtr_m1f2_db_pr"]
+            } else {
+                ["dtr_m1f1_db", "dtr_m1f2_db"]
+            };
+            return one(db[ti], true, None);
+        }
+        _ if is_mul1_f16(t.book) => (pr_tri!(pr, "dtr_m1f1", "dtr_m1f2", "dtr_m1f4"), true),
+        (9, ..) => (
+            pr_tri!(pr, "dtr_k4p5_gen1", "dtr_k4p5_gen2", "dtr_k4p5_gen4"),
+            false,
+        ),
         (8, 0, false) if t.tile == 8 => return one(["dtr_k4_p1", "dtr_k4_p1s"][s], true, k4),
-        (8, 0 | 1, true) => return one(DTR_K4[t.book as usize][2 * ti + s], true, k4),
-        (8, 2, true) => return one(DTR_K4[2][2 * ti + s], true, Some("MMA_ONLY_DTR_PMCGX")),
-        (8, 4, true) => return one(DTR_K4[3][2 * ti + s], true, Some("MMA_ONLY_DTR_PMUL1X")),
+        (8, 0 | 1, true) => return one(k4_tbl[t.book as usize][2 * ti + s], true, k4),
+        (8, 2, true) => return one(k4_tbl[2][2 * ti + s], true, Some("MMA_ONLY_DTR_PMCGX")),
+        (8, 4, true) => return one(k4_tbl[3][2 * ti + s], true, Some("MMA_ONLY_DTR_PMUL1X")),
         (k2, book, _) if is_k2_form(k2, book) || is_dtr_spec(k2, book) => (
-            ["dtr_k2_gen1", "dtr_k2_gen2", "dtr_k2_gen4"],
+            pr_tri!(pr, "dtr_k2_gen1", "dtr_k2_gen2", "dtr_k2_gen4"),
             is_dtr_spec(k2, book),
         ),
         _ => {
-            let entry = ["dtr_gen1", "dtr_gen2", "dtr_gen4"][ti];
+            let entry = pr_tri!(pr, "dtr_gen1", "dtr_gen2", "dtr_gen4")[ti];
             return DtrPick {
                 fit: ti == 0,
                 ..one(entry, false, None)
@@ -82,9 +111,21 @@ fn dtr_pick(t: &TrellisMma) -> DtrPick {
 }
 
 macro_rules! rocm_dec {
-    ($a:literal, $b:literal, $c:literal; $($r:literal),*) => { [$(concat!($a, $b, $c, $r), concat!($a, $b, $c, $r, "s")),*] };
-    (@pair $k:literal) => { rocm_dec!("rocm_dtr_pmul_k", $k, "_"; "t1", "v1", "v3", "n1", "n2", "t2") };
-    ($k:literal, $b:literal) => { rocm_dec!("rocm_dtr_k", $k, $b; "t1", "v1", "v3", "n1", "n2", "t2") };
+    ($a:literal, $b:literal, $c:literal, $sfx:literal; $($r:literal),*) => {
+        [$(concat!($a, $b, $c, $r, $sfx), concat!($a, $b, $c, $r, "s", $sfx)),*]
+    };
+    (@pair $k:literal, $sfx:literal) => {
+        rocm_dec!("rocm_dtr_pmul_k", $k, "_", $sfx; "t1", "v1", "v3", "n1", "n2", "t2")
+    };
+    ($k:literal, $b:literal, $sfx:literal) => {
+        rocm_dec!("rocm_dtr_k", $k, $b, $sfx; "t1", "v1", "v3", "n1", "n2", "t2")
+    };
+    (@pair $k:literal) => { rocm_dec!(@pair $k, "") };
+    ($k:literal, $b:literal) => { rocm_dec!($k, $b, "") };
+}
+macro_rules! rocm_dec_pr {
+    (@pair $k:literal) => { rocm_dec!(@pair $k, "_pr") };
+    ($k:literal, $b:literal) => { rocm_dec!($k, $b, "_pr") };
 }
 macro_rules! rocm_books {
     ($m:ident; $($b:literal),*) => { [$([$m!("2", $b), $m!("3", $b), $m!("4", $b)]),*] };
@@ -96,13 +137,27 @@ macro_rules! rocm_pairs {
 }
 fn rocm_small_entry(t: &TrellisMma) -> &'static str {
     const BOOKS: [[[&str; 12]; 3]; 2] = rocm_books!(rocm_dec);
+    const BOOKS_PR: [[[&str; 12]; 3]; 2] = rocm_books!(rocm_dec_pr);
     const PAIRS: [[&str; 12]; 6] = rocm_pairs!(rocm_dec);
-    let generic = ["rocm_dtr_gen2", "rocm_dtr_gen1"][usize::from(t.tile == 16)];
+    const PAIRS_PR: [[&str; 12]; 6] = rocm_pairs!(rocm_dec_pr);
+    let generic = if t.pre_rotated {
+        ["rocm_dtr_gen2_pr", "rocm_dtr_gen1_pr"]
+    } else {
+        ["rocm_dtr_gen2", "rocm_dtr_gen1"]
+    }[usize::from(t.tile == 16)];
+    let books = if t.pre_rotated { &BOOKS_PR } else { &BOOKS };
+    let pairs = if t.pre_rotated { &PAIRS_PR } else { &PAIRS };
     let set = match (t.bits, t.book, t.turned) {
-        (8, 0, true) => rocm_dec!("4", "_"),
-        (8, 0, false) => rocm_dec!("rocm_dtr_k", "4", "_"; "p1", "p1", "p1", "p1", "p1", "t2"),
-        (4 | 6 | 8, 1 | 2, true) => BOOKS[t.book as usize - 1][t.bits as usize / 2 - 2],
-        (3..=8, 3, true) => PAIRS[t.bits as usize - 3],
+        (8, 0, true) => {
+            if t.pre_rotated {
+                rocm_dec!("4", "_", "_pr")
+            } else {
+                rocm_dec!("4", "_")
+            }
+        }
+        (8, 0, false) => rocm_dec!("rocm_dtr_k", "4", "_", ""; "p1", "p1", "p1", "p1", "p1", "t2"),
+        (4 | 6 | 8, 1 | 2, true) => books[t.book as usize - 1][t.bits as usize / 2 - 2],
+        (3..=8, 3, true) => pairs[t.bits as usize - 3],
         _ => return generic,
     };
     let s = usize::from(t.ks > 1);
@@ -187,6 +242,7 @@ fn dtr_source(t: &TrellisMma) -> Source {
         }
     }
     defs.extend((t.epi != 0).then_some(("DTR_EPI", (t.epi & 15) as usize)));
+    defs.extend(t.pre_rotated.then_some(("DTR_PRE_ROT", 1)));
     trellis_source_with(p.entry, io_defs(defs, t.x_bf16, t.y_bf16, t.o_bf16))
 }
 
@@ -214,6 +270,7 @@ macro_rules! dtr_mma_kernel {
             cuda_smem: $csmem:expr,
             rocm_entry: $rentry:path,
             rocm_x_bf16: $rx:expr,
+            rocm_pre_rot: $rpre:expr,
             cuda_source: $csource:ident,
             launches: $launches:ident,
             load: $load:ident,
@@ -232,7 +289,15 @@ macro_rules! dtr_mma_kernel {
             order = Order::PerConfig,
             source = if let Some(src) = self.rocm.0 {
                 tessera_lower::Source::rocm(
-                    cuda_prefixed(src, io_defs([], ($rx)(self), self.y_bf16, self.o_bf16)),
+                    cuda_prefixed(
+                        src,
+                        io_defs(
+                            ($rpre)(self).then_some(("DTR_PRE_ROT", 1)),
+                            ($rx)(self),
+                            self.y_bf16,
+                            self.o_bf16,
+                        ),
+                    ),
                     $rentry(self),
                 )
             } else {
@@ -297,6 +362,7 @@ dtr_mma_kernel! {
         },
         rocm_entry: rocm_small_entry,
         rocm_x_bf16: |t: &TrellisMma| t.x_bf16,
+        rocm_pre_rot: |t: &TrellisMma| t.pre_rotated,
         cuda_source: dtr_source,
         launches: mma_launches,
         load: mma_load,
@@ -305,6 +371,7 @@ dtr_mma_kernel! {
             m1f_db: bool,
             epi: u32,
             o_bf16: bool,
+            pre_rotated: bool,
         }
     }
 }
@@ -619,6 +686,7 @@ dtr_mma_kernel! {
         cuda_smem: pre_cuda_smem,
         rocm_entry: rocm_pre_entry,
         rocm_x_bf16: |_: &TrellisPreMma| false,
+        rocm_pre_rot: |_: &TrellisPreMma| false,
         cuda_source: dtr_pre_source,
         launches: pre_mma_launches,
         load: pre_mma_load,

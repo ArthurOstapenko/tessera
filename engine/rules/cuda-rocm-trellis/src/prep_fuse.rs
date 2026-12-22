@@ -4,7 +4,7 @@ use super::reduce::RocmTrellisPrepGeglu;
 use super::rocm_mma::Tune as RocmTune;
 use super::{
     DtrTune, TrellisPreMma, TrellisPrep, TrellisRedEpi, cuda_pre_ks, dense_pick, dense_pick_cuda,
-    dtr_needs, dtr_pre_tile, elem, is_k2_form, plan_target, prefill_defs,
+    dense_pick_pre, dtr_needs, dtr_pre_tile, elem, is_k2_form, plan_target, prefill_defs,
 };
 use crate::{f32_only, io_defs};
 use tessera_device::cuda_prefixed;
@@ -501,6 +501,7 @@ fn plain_prep_draft(d: &Dense, cfg: PrepCfg) -> Draft {
         k: d.k,
         min_blocks: cfg.prep_blk,
         turned: d.turned(),
+        pre_rotated: d.pre_rotated,
         mx8: !cfg.rocm.is_some() && cfg.mx8,
         x_bf16: d.x_bf16,
         rocm: cfg.rocm,
@@ -538,6 +539,11 @@ pub(crate) fn rocm_pre_ks(tune: RocmTune<'_>, m: usize, n: usize, k: usize) -> u
 /// ROCm sites: whole widths, or book 3 to `k2` 8.
 pub(crate) fn rocm_dense_pick(tree: &Tree, at: T) -> Option<Dense> {
     dense_pick(tree, at).filter(|d| !is_k2_form(d.k2, d.book) || (d.book == 3 && d.k2 <= 8))
+}
+
+/// As `rocm_dense_pick`, also accepting pre-rotated inputs.
+pub(crate) fn rocm_dense_pick_pre(tree: &Tree, at: T) -> Option<Dense> {
+    dense_pick_pre(tree, at).filter(|d| !is_k2_form(d.k2, d.book) || (d.book == 3 && d.k2 <= 8))
 }
 
 pub fn resolve_tile(tree: &Tree, rule: &str, m: usize, n: usize) -> Result<usize, String> {
@@ -920,12 +926,15 @@ pub(crate) fn plan_trellis_pre(
     epi: Epi,
     cfg: PrepCfg,
 ) -> Result<Vec<Draft>, String> {
-    if cfg.a8 == 0
+    if !d.pre_rotated
+        && cfg.a8 == 0
         && let Some(fused) = try_fuse_chain(tree, at, d, epi, cfg)
     {
         return fused;
     }
-    let (prep_d, slot) = if let Some([my_suh, _]) = d.turn
+    let (prep_d, slot) = if d.pre_rotated {
+        (plain_prep_draft(d, cfg), 0)
+    } else if let Some([my_suh, _]) = d.turn
         && let Some((pd, suhs)) = shared_prep_plan(
             tree,
             at,

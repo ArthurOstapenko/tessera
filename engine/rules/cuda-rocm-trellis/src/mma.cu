@@ -3,6 +3,9 @@
 #include <tessera/1/trellis>
 #include <tessera/1/matmul>
 #include "pmcgx_dec.cuh"
+#ifndef DTR_PRE_ROT
+#define DTR_PRE_ROT 0
+#endif
 using namespace tessera;
 #if defined(TRELLIS_K6)
 #define ptr_k2_gen ptr_k6_gen
@@ -197,7 +200,7 @@ static __device__ __forceinline__ void dtr_finish_split(
     dtr_reduce_rows(part, svh, other, bias_p, out, ob, r0, nr, m, n, ks, TURNED, mode, j, lane);
 }
 
-template <u32 K2, u32 BOOK, u32 NT, bool TURNED, typename RowOf, typename S>
+template <u32 K2, u32 BOOK, u32 NT, bool TURNED, bool IN_WHT = TURNED, typename RowOf, typename S>
 static __device__ __forceinline__ void mma_tile(
     const trellis::x_t* x, const u8* w, const u8* mat, const float* su, u32 ib0, u32 blk_per,
     u32 ob, u32 n, u32 k, u32 nr, RowOf row_of, S& sm, float acc[NT][4]) {
@@ -212,7 +215,7 @@ static __device__ __forceinline__ void mma_tile(
         if constexpr (K2 == 8u && !is_db_smem<S>::value && BOOK != trellis::BOOK_PMUL1X_F16 && BOOK != trellis::BOOK_Q7X) {
             if (blk_per == 1u) {
                 trellis::blk_direct_k4<BOOK, NT>(gb, j, lane, wm, sm.k.btab, [&]() {
-                    trellis::stage_direct<TURNED>(x, su, ib0, k, nr, j, lane, row_of, sm.k.btab);
+                    trellis::stage_direct<TURNED, IN_WHT>(x, su, ib0, k, nr, j, lane, row_of, sm.k.btab);
                 }, dst_acc);
                 return;
             }
@@ -238,14 +241,14 @@ static __device__ __forceinline__ void mma_tile(
                         trellis::load_x4(x + u64(row_of(r2)) * k + col, v1);
                         if constexpr (TURNED) {
                             for (u32 i = 0u; i < 4u; i++) { v0[i] *= sc[i]; v1[i] *= sc[i]; }
-                            trellis::wht128(v0, trellis::INV_SQRT128); trellis::wht128(v1, trellis::INV_SQRT128);
+                            if constexpr (IN_WHT) { trellis::wht128(v0, trellis::INV_SQRT128); trellis::wht128(v1, trellis::INV_SQRT128); }
                         }
                         trellis::store_bfrag(sm.k.btab + ((r >> 3u) * nb + b) * 512u, r & 7u, lane, v0);
                         trellis::store_bfrag(sm.k.btab + ((r2 >> 3u) * nb + b) * 512u, r2 & 7u, lane, v1);
                     }
                 }
                 for (; r < nr; r += wpb)
-                    trellis::stage_row<TURNED>(x + u64(row_of(r)) * k + col, sc, sm.k.btab + ((r >> 3u) * nb + b) * 512u, r & 7u, lane);
+                    trellis::stage_row<TURNED, IN_WHT>(x + u64(row_of(r)) * k + col, sc, sm.k.btab + ((r >> 3u) * nb + b) * 512u, r & 7u, lane);
             }
             if constexpr (Q7X) trellis::blk_stream_q7x<K2, NT>(wg, sG, c0, nb, blk_per, pol, sm.k.btab + (lane << 1u), nb * 512u, lane, wm, raw, dst_acc);
             else if constexpr (is_db_smem<S>::value) trellis::blk_stream_db_b<K2, BOOK, NT, trellis::blk_words_b<K2, BOOK>, true>(gb, sG, c0, nb, blk_per, tid, j, aligned, wm, nw, sm.k.wtiles, buf, sm.k.btab + (lane << 1u), nb * 512u, dst_acc);
@@ -297,8 +300,8 @@ static __device__ __forceinline__ void dtr_body(const trellis::x_t* x, const u8*
     u32 blk_per = (k >> 7u) / ks, ib0 = p * blk_per, ek;
     const u8* mat = trellis::expert_mat_b(w, n, k, K, BOOK, 0u, ek);
     float acc[NT][4];
-    mma_tile<K, BOOK, NT, TURNED>(x, w, mat, suh, ib0, blk_per, ob, n, k, nr,
-                                  [&](u32 r) { return r0 + r; }, sm, acc);
+    mma_tile<K, BOOK, NT, TURNED, TURNED && !DTR_PRE_ROT>(x, w, mat, suh, ib0, blk_per, ob, n, k,
+                                                          nr, [&](u32 r) { return r0 + r; }, sm, acc);
     u32 col = (j << 4u) + (lane >> 2u), c = lane & 3u;
     if constexpr (SPLIT) {
         float* pp = part + (u64(ob) * ks + p) * m * 128u;
@@ -346,9 +349,16 @@ struct dtr_run {
     };
 };
 
+#if DTR_PRE_ROT
+#define DTR_SYM_CAT(A, B) A##B
+#define DTR_SYM_EXP(A, B) DTR_SYM_CAT(A, B)
+#define DTR_SYM(NAME) DTR_SYM_EXP(NAME, _pr)
+#else
+#define DTR_SYM(NAME) NAME
+#endif
 // Dense kernel head. `B` names the width argument.
 #define DTR_KERNEL(NAME, BLK, B)                                                              \
-    extern "C" __global__ __launch_bounds__(DTR_THREADS, BLK) void NAME(                      \
+    extern "C" __global__ __launch_bounds__(DTR_THREADS, BLK) void DTR_SYM(NAME)(             \
         const trellis::x_t* x, const u8* w, const float* suh, const float* svh,               \
         trellis::y_t* out, u32 m, u32 n, u32 k, u32 ks, u32 B, u32 book, u32 turned,          \
         float* part, u32* cnt, const trellis::o_t* other, const u8* bias_p, u32 mode)

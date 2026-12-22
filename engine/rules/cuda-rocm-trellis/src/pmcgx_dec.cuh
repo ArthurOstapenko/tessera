@@ -1,4 +1,7 @@
 #pragma once
+#ifndef DTR_PRE_ROT
+#define DTR_PRE_ROT 0
+#endif
 #if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 
 namespace pmcgx_dec {
@@ -159,7 +162,8 @@ static __device__ __forceinline__ void mma_tile(
             trellis::load4(suh + col, sc);
             for (u32 r = r_base; r < nr; r += wpb) {
                 u32* bdst = sm.k.btab + (b * NT + (r >> 3u)) * 512u;
-                trellis::stage_row<true>(x + u64(r0 + r) * k + col, sc, bdst, r & 7u, lane);
+                trellis::stage_row<true, !DTR_PRE_ROT>(
+                    x + u64(r0 + r) * k + col, sc, bdst, r & 7u, lane);
             }
         }
         const u32* xb = sm.k.btab + (lane << 1u);

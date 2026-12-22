@@ -41,12 +41,7 @@ static __device__ __forceinline__ void dtr_run_mma(
 }
 #if !defined(PTR_PREFILL)
 // Rotates and quantizes dense inputs once per 64x128 block.
-#if defined(DTR_FORCE_FP16)
-extern "C" __global__ __launch_bounds__(DTR_THREADS, DTR_PREP_BLK) void dtr_prep_f16(
-#else
-extern "C" __global__ __launch_bounds__(DTR_THREADS, DTR_PREP_BLK) void dtr_prep(
-#endif
-    const trellis::x_t* x, const float* suh, float* out, u32 m, u32 k, u32 turned) {
+DTR_PREP_HEAD(const trellis::x_t* x, const float* suh, float* out, u32 m, u32 k, u32 turned) {
     u32 c0 = blockIdx.x, rt = blockIdx.y, r0 = rt << 6u;
     if (r0 >= m) return;
     u32 nr = min(64u, m - r0), active_ti = (nr + 7u) >> 3u;
@@ -64,7 +59,7 @@ extern "C" __global__ __launch_bounds__(DTR_THREADS, DTR_PREP_BLK) void dtr_prep
             trellis::load_x4(x + u64(r0 + r) * k + col, v);
             if (turned != 0u) {
                 v[0] *= sc[0]; v[1] *= sc[1]; v[2] *= sc[2]; v[3] *= sc[3];
-                trellis::wht128(v, trellis::INV_SQRT128);
+                if constexpr (DTR_PREP_WHT) trellis::wht128(v, trellis::INV_SQRT128);
             }
         }
         trellis::store_frag<DTR_MX8>(btab + ti * DTR_TILE, j, lane, r < nr, v);

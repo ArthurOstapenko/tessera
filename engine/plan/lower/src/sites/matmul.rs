@@ -251,3 +251,52 @@ impl Pattern for Unscaled {
         Some(Self { x, w, suh, block })
     }
 }
+
+/// `Mul(Hadamard(Matmul(Mul(x, suh), w)), svh)`, inner nodes unshared.
+#[derive(Clone, Copy, Debug)]
+pub struct PreRotated {
+    pub x: T,
+    pub w: T,
+    pub suh: T,
+    pub svh: T,
+    /// The Hadamard block of the output rotation.
+    pub block: u32,
+}
+
+impl Pattern for PreRotated {
+    fn find(tree: &Tree, at: T) -> Option<Self> {
+        let mul = Term::Stage(Stage::Mul);
+        let node = tree.node(at);
+        if node.term != mul {
+            return None;
+        }
+        let svh = *node.args.get(1)?;
+        let had = node.args[0];
+        let turn = tree.node(had).term.clone();
+        let Term::Stage(Stage::Hadamard { block }) = turn else {
+            return None;
+        };
+        let &[product] = tree.inner(had, &turn)? else {
+            return None;
+        };
+        let &[scaled, w] = tree.inner(product, &Term::Op(Op::Matmul))? else {
+            return None;
+        };
+        let &[x, suh] = tree.inner(scaled, &mul)? else {
+            return None;
+        };
+        if tree.node(suh).shape.len() != 1 || tree.node(svh).shape.len() != 1 {
+            return None;
+        }
+        if !matches!(tree.node(w).shape.as_slice(), &[n, k] if n > 0 && k > 0) {
+            return None;
+        }
+        Some(Self {
+            x,
+            w,
+            suh,
+            svh,
+            block,
+        })
+    }
+}

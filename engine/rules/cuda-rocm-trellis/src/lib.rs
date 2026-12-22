@@ -10,7 +10,7 @@ pub use mma::{TrellisMma, TrellisPreMma};
 pub use moe::{coded_compute, down_two_phase, group_draft, parse_trellis, prefill_min_rows};
 pub use moe_split::wide_k2_def;
 pub use prep_fuse::resolve_tile;
-pub(crate) use prep_fuse::{PrepCfg, plan_trellis_pre, rocm_dense_pick};
+pub(crate) use prep_fuse::{PrepCfg, plan_trellis_pre, rocm_dense_pick_pre};
 pub use reduce::TrellisPrep;
 pub(crate) use reduce::TrellisRedEpi;
 pub use rocm_mma::rocm_trellis_source;
@@ -18,7 +18,8 @@ pub(crate) use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs, sm
 use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, RocmSource, cuda_needs, pick_divisor};
 pub(crate) use tessera_linear::trellis_form::{
-    arg_bits, dense_pick_cuda, elem, is_k2_form, is_q7x, max_tiles, meta_len, mx8_codes,
+    arg_bits, dense_pick_cuda, dense_pick_cuda_pre, dense_pick_pre, elem, is_k2_form, is_q7x,
+    max_tiles, meta_len, mx8_codes,
 };
 pub use tessera_linear::trellis_form::{dense_pick, find_matmul};
 use tessera_linear::{Epi, match_trellis_site};
@@ -299,6 +300,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         x_bf16: d.x_bf16,
         epi: epi.mode,
         o_bf16: epi.o_bf16,
+        pre_rotated: d.pre_rotated,
         form: d.form,
     };
     Some(Ok(vec![trellis_mma_epi_draft(d, epi, mma)]))
@@ -323,8 +325,8 @@ pub(crate) fn trellis_mma_epi_draft(d: &Dense, epi: Epi, mma: TrellisMma) -> Dra
 
 /// Rotated or plain dense trellis matmul.
 fn eval_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    let Some((d, epi)) = match_trellis_site(tree, at, dense_pick_cuda) else {
-        return Dense::find_cuda(tree, at, BLOCK, true).and_then(|r| r.err().map(Err));
+    let Some((d, epi)) = match_trellis_site(tree, at, dense_pick_cuda_pre) else {
+        return Dense::find_cuda_pre(tree, at, BLOCK, true).and_then(|r| r.err().map(Err));
     };
     trellis_drafts(tree, at, &d, epi)
 }

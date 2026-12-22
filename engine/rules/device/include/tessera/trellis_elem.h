@@ -863,20 +863,20 @@ TESSERA_FN u32 ld_k4_evict(const u8* p, u64 pol) {
 #endif
 }
 
-// Rotates a 128-vector if TURNED and stores B.
-template <bool TURNED>
+// Rotates a 128-vector if IN_WHT and stores B.
+template <bool TURNED, bool IN_WHT = TURNED>
 TESSERA_FN void stage_row(const x_t* xp, const float (&sc)[4], u32* tab, u32 row, u32 lane) {
     float v[4];
     load_x4(xp, v);
     if constexpr (TURNED) {
         v[0] *= sc[0]; v[1] *= sc[1]; v[2] *= sc[2]; v[3] *= sc[3];
-        wht128(v, INV_SQRT128);
+        if constexpr (IN_WHT) wht128(v, INV_SQRT128);
     }
     store_bfrag(tab, row, lane, v);
 }
 
 // Stages nr rows of block ib into btab.
-template <bool TURNED, typename RowOf>
+template <bool TURNED, bool IN_WHT = TURNED, typename RowOf>
 TESSERA_FN void stage_direct(const x_t* x, const float* su, u32 ib, u32 k, u32 nr, u32 j, u32 lane,
                              RowOf&& row_of, u32* btab) {
     if (j >= nr) return;
@@ -884,7 +884,7 @@ TESSERA_FN void stage_direct(const x_t* x, const float* su, u32 ib, u32 k, u32 n
     float sc[4];
     if constexpr (TURNED) load4(su + col, sc);
     for (u32 r = j; r < nr; r += 8u) {
-        stage_row<TURNED>(x + u64(row_of(r)) * k + col, sc, btab + (r >> 3u) * 512u, r & 7u, lane);
+        stage_row<TURNED, IN_WHT>(x + u64(row_of(r)) * k + col, sc, btab + (r >> 3u) * 512u, r & 7u, lane);
     }
 }
 

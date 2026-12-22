@@ -21,6 +21,7 @@ pub struct Dense {
     pub w: T,
     /// `suh` and `svh`, when rotated.
     pub turn: Option<[T; 2]>,
+    pub pre_rotated: bool,
     pub m: usize,
     pub n: usize,
     pub k: usize,
@@ -33,24 +34,34 @@ pub struct Dense {
 }
 
 impl Dense {
-    /// The trellis matmul at `at`, or why it cannot lower.
-    pub fn find_with(
+    /// Trellis matmul at `at`, accepting pre-rotated inputs.
+    pub fn find_with_pre(
         tree: &Tree,
         at: T,
         block: usize,
         allow_bf16: bool,
     ) -> Option<Result<Self, String>> {
-        Self::find_mode(tree, at, block, allow_bf16, ParseMode::Whole)
+        Self::find_mode(tree, at, block, allow_bf16, ParseMode::Whole, true)
     }
 
-    /// As `find_with`, also accepting half-width and `pmul1x-f16` forms.
+    /// Half-width and `pmul1x-f16` trellis matmul at `at`.
     pub fn find_half(
         tree: &Tree,
         at: T,
         block: usize,
         allow_bf16: bool,
     ) -> Option<Result<Self, String>> {
-        Self::find_mode(tree, at, block, allow_bf16, ParseMode::Half)
+        Self::find_mode(tree, at, block, allow_bf16, ParseMode::Half, false)
+    }
+
+    /// As `find_half`, also accepting pre-rotated inputs.
+    pub fn find_half_pre(
+        tree: &Tree,
+        at: T,
+        block: usize,
+        allow_bf16: bool,
+    ) -> Option<Result<Self, String>> {
+        Self::find_mode(tree, at, block, allow_bf16, ParseMode::Half, true)
     }
 
     /// As `find_half`, also accepting CUDA `q7x` quad forms.
@@ -60,7 +71,17 @@ impl Dense {
         block: usize,
         allow_bf16: bool,
     ) -> Option<Result<Self, String>> {
-        Self::find_mode(tree, at, block, allow_bf16, ParseMode::Cuda)
+        Self::find_mode(tree, at, block, allow_bf16, ParseMode::Cuda, false)
+    }
+
+    /// As `find_cuda`, also accepting pre-rotated inputs.
+    pub fn find_cuda_pre(
+        tree: &Tree,
+        at: T,
+        block: usize,
+        allow_bf16: bool,
+    ) -> Option<Result<Self, String>> {
+        Self::find_mode(tree, at, block, allow_bf16, ParseMode::Cuda, true)
     }
 
     fn find_mode(
@@ -69,18 +90,34 @@ impl Dense {
         block: usize,
         allow_bf16: bool,
         mode: ParseMode,
+        allow_pre: bool,
     ) -> Option<Result<Self, String>> {
         let node = tree.node(at);
-        let rotated = tree.site::<Rotated>(at);
-        let (x, w, turn) = match rotated {
-            Some(r) if r.block as usize == block => (r.x, r.w, Some([r.suh, r.svh])),
-            _ if node.term == Term::Op(Op::Matmul) => (node.args[0], node.args[1], None),
-            _ => return None,
+        let (x, w, turn, pre_rotated) = if let Some(r) = tree
+            .site::<Rotated>(at)
+            .filter(|r| r.block as usize == block)
+        {
+            (r.x, r.w, Some([r.suh, r.svh]), false)
+        } else if allow_pre
+            && let Some(r) = tree
+                .site::<tessera_lower::sites::PreRotated>(at)
+                .filter(|r| r.block as usize == block)
+        {
+            (r.x, r.w, Some([r.suh, r.svh]), true)
+        } else if node.term == Term::Op(Op::Matmul) {
+            (node.args[0], node.args[1], None, false)
+        } else {
+            return None;
         };
         if !tree.node(w).form.name().starts_with("trellis") {
             return None;
         }
-        Some(Self::check(tree, at, [x, w], turn, block, allow_bf16, mode))
+        Some(
+            Self::check(tree, at, [x, w], turn, block, allow_bf16, mode).map(|mut d| {
+                d.pre_rotated = pre_rotated;
+                d
+            }),
+        )
     }
 
     fn check(
@@ -151,6 +188,7 @@ impl Dense {
             x,
             w,
             turn,
+            pre_rotated: false,
             m,
             n,
             k,

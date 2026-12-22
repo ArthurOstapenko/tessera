@@ -3230,6 +3230,9 @@ name = "tessera-cuda-rocm-trellis"
 version = "0.1.0"
 dependencies = [
  "tessera-automod",
+ "tessera-cpu",
+ "tessera-cuda-gqa256",
+ "tessera-cuda-head",
  "tessera-cuda-trellis-a8",
  "tessera-cuda-trellis-moe",
  "tessera-device",
