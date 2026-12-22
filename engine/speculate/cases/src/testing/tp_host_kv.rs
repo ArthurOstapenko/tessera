@@ -5,7 +5,6 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tessera_codegen::Precision;
 use tessera_engine::comm::{Backed, HostPool, Sockets, Transport};
 use tessera_engine::kv::{
     Aged, EVICT_COLD, EVICT_PINNED, Error as KvError, KvConfig, Lanes, Move, PageCopy,
@@ -17,7 +16,7 @@ use tessera_engine::testing::{
 use tessera_engine::{Batch, Engine, Error, Event, Fair, Graph, Recipe, Row, Weight};
 use tessera_engine_hooks::{Hooks, Kept};
 use tessera_gpukit::Platform;
-use tessera_lower::{Launching, Plan, kept as layout};
+use tessera_lower::{Launching, Plan, Precision, kept as layout};
 use tessera_models::decoder;
 use tessera_models::shared::Swiglu;
 use tessera_run::{Base, Error as RunError, Run, SavedKv, TapStageOp, TapStageOut};
