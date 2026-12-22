@@ -11,7 +11,7 @@ use tessera_tasks::api::{GenerateImage, Info, SamplingDefaults, Speech, StreamAs
 
 mod bounded;
 pub(crate) mod clef;
-pub(crate) mod diarize;
+pub(crate) mod detect;
 pub(crate) mod draft;
 pub(crate) mod embed;
 pub(crate) mod generate;
@@ -399,6 +399,16 @@ pub fn names() -> Vec<&'static str> {
     unique(sorted().into_iter().map(|e| e.task), |t| t)
 }
 
+/// Resolves a `--task` name, aliasing `diarize` to `transcribe`.
+pub fn resolve(name: &str) -> Option<&'static str> {
+    let name = if name == "diarize" {
+        "transcribe"
+    } else {
+        name
+    };
+    names().into_iter().find(|t| *t == name)
+}
+
 /// The flag `name` that some entry owns.
 pub fn owned(name: &str) -> Option<&'static Flag> {
     sorted()
@@ -428,15 +438,14 @@ pub(crate) fn usage() -> String {
 
 /// Registered `/v1/` routes for `task`.
 fn endpoints_of(task: &str) -> Vec<&'static str> {
-    let workload = match task {
-        "generate" => "llm",
-        other => other,
+    let matches = |w: Option<&str>| match task {
+        "generate" => w == Some("llm"),
+        "transcribe" => matches!(w, Some("transcribe" | "diarize")),
+        other => w == Some(other),
     };
     let mut paths: Vec<&'static str> = tessera_routes::ROUTES
         .iter()
-        .filter(|r| {
-            r.workload == Some(workload) && r.path.starts_with("/v1/") && !r.path.ends_with('/')
-        })
+        .filter(|r| matches(r.workload) && r.path.starts_with("/v1/") && !r.path.ends_with('/'))
         .map(|r| r.path)
         .collect();
     paths.sort_unstable();

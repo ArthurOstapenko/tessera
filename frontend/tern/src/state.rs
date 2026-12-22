@@ -4,6 +4,7 @@ use crate::compose::{Compose, Typed};
 use crate::page::Page;
 use crate::status::Report;
 use crate::steps::Steps;
+use crate::transcribe::{Transcribe, TranscribeEvent};
 use crate::tune::Tune;
 use crate::{Msg, blocks, board};
 use std::net::SocketAddr;
@@ -48,6 +49,8 @@ pub(crate) enum Block {
     Shown(Node<Msg>),
     /// Live autotune progress and executive scorecard.
     Tune(Box<Tune>),
+    /// Live audio transcription and diarization view.
+    Transcribe(Box<Transcribe>),
 }
 
 /// A block and its last built node.
@@ -165,14 +168,42 @@ impl State {
         }
     }
 
-    /// Whether an active autotune block needs per-second clock ticks.
-    pub(crate) fn has_live_tune(&self) -> bool {
+    /// Updates the transcribe block, starting a fresh one on `Start`.
+    pub(crate) fn transcribe(&mut self, event: TranscribeEvent, now: Duration) {
+        let is_start = matches!(event, TranscribeEvent::Start { .. });
+        if is_start {
+            self.halt_live_transcribe(now);
+        } else {
+            for entry in self.entries.iter_mut().rev() {
+                if let Block::Transcribe(tr) = &mut entry.block {
+                    entry.built = None;
+                    return tr.apply(event, now);
+                }
+            }
+        }
+        let mut tr = Box::new(Transcribe::new(now));
+        tr.apply(event, now);
+        self.push(Block::Transcribe(tr), now);
+    }
+
+    fn halt_live_transcribe(&mut self, now: Duration) {
+        for entry in self.entries.iter_mut().rev() {
+            if let Block::Transcribe(tr) = &mut entry.block
+                && tr.is_live()
+            {
+                tr.halt(now);
+                entry.built = None;
+            }
+        }
+    }
+
+    /// Whether an active block needs per-second clock ticks.
+    pub(crate) fn has_live_tick(&self) -> bool {
         !self.done
-            && self
-                .entries
-                .iter()
-                .rev()
-                .any(|e| matches!(&e.block, Block::Tune(t) if t.is_live()))
+            && self.entries.iter().rev().any(|e| {
+                matches!(&e.block, Block::Tune(t) if t.is_live())
+                    || matches!(&e.block, Block::Transcribe(t) if t.is_live())
+            })
     }
 
     /// Pushes `block`, settling a `Steps` group before it.
@@ -318,6 +349,7 @@ impl State {
             match &entry.block {
                 Block::Steps(steps) if !steps.is_settled() => return steps.percent(),
                 Block::Tune(tune) if tune.is_live() => return Some(tune.percent()),
+                Block::Transcribe(tr) if tr.is_live() => return tr.percent(),
                 _ => {}
             }
         }
@@ -455,6 +487,7 @@ impl State {
             steps.settle(now);
         }
         self.halt_live_tune(now);
+        self.halt_live_transcribe(now);
         self.done = true;
     }
 
@@ -500,7 +533,9 @@ impl State {
                 continue;
             }
             let ticking = matches!(&entry.block, Block::Steps(s) if !s.is_settled())
-                || (!self.done && matches!(&entry.block, Block::Tune(t) if t.is_live()));
+                || (!self.done
+                    && (matches!(&entry.block, Block::Tune(t) if t.is_live())
+                        || matches!(&entry.block, Block::Transcribe(t) if t.is_live())));
             let node = match &entry.built {
                 Some(node) if !ticking => node.clone(),
                 _ => {

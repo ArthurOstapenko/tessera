@@ -109,6 +109,12 @@ fn loading_flags() {
     assert!(o.flag("--loop-guard", "min=8".into()).is_none() && o.loop_guards == ["min=16"]);
     let h = crate::start::help();
     assert!(h.contains("/v1/chat/completions") && h.contains("/v1/audio/transcriptions"));
+    assert!(h.contains("/v1/diarize") && !crate::task::names().contains(&"diarize"));
+    assert!(o.flag("--task", "diarize".into()).is_some() && o.task == "transcribe");
+    let dir = tessera_testkit::Scratch::new("diar-detect");
+    std::fs::write(dir.join("config.json"), r#"{"model_type":"nemotron3_diarization"}"#).unwrap();
+    o.model = dir.to_path_buf();
+    assert!(crate::task::transcribe::is_diarizer(&o).unwrap());
 }
 
 #[test]

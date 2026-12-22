@@ -1,4 +1,4 @@
-//! Standalone speaker diarization via `nvidia/Nemotron-3-Diarization`.
+//! Object detection via YOLO26.
 
 use super::{Flag, Load};
 use std::path::PathBuf;
@@ -6,8 +6,7 @@ use std::sync::Arc;
 use tessera_engine::Settings;
 use tessera_tasks::detect::{Detector, YoloOptions};
 
-const FLAGS: &[Flag] = &[Flag::text("--manifest", "<name>")];
-const DETECT_FLAGS: &[Flag] = &[
+const FLAGS: &[Flag] = &[
     Flag::count("--image-size", "<px>"),
     Flag::text("--weight-dtype", "<form>"),
     Flag::text("--clip", "<path>"),
@@ -17,30 +16,12 @@ const DETECT_FLAGS: &[Flag] = &[
     },
 ];
 
-super::serve_entry!("diarize" {
+super::serve_entry!("detect" {
     flags: FLAGS,
     open,
 });
 
-super::serve_entry!("detect" {
-    flags: DETECT_FLAGS,
-    open: open_detect,
-});
-
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
-    let o = load.options;
-    let tessera_realtime::OpenedDiarize { tokens, diarize } = tessera_realtime::open_diarize(
-        &o.model,
-        load.given("--manifest"),
-        &o.config,
-        &settings,
-        &o.progress,
-    )?;
-    load.fill(tokens, |m| m.diarize = Some(diarize));
-    Ok(())
-}
-
-fn open_detect(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
     let image_size = load.count("--image-size", 640);
     let opts = YoloOptions {

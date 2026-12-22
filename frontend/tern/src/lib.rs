@@ -3,6 +3,7 @@
 tessera_automod::dir!("src", private, skip = ["tune_state"]);
 pub mod tune_state;
 
+pub use transcribe::TranscribeEvent;
 pub use ui::{Ended, connect, leave};
 
 use shown::view;
@@ -127,6 +128,20 @@ pub fn tune_event(event: &serde_json::Value) -> bool {
             return false;
         }
         s.tune(event, now);
+        true
+    })
+}
+
+/// Sends one transcription event to the connected Tern block.
+pub fn transcribe_event(event: TranscribeEvent) -> bool {
+    let Some(shared) = SHARED.get() else {
+        return false;
+    };
+    shared.change(|s, now| {
+        if s.closed || s.dead {
+            return false;
+        }
+        s.transcribe(event, now);
         true
     })
 }

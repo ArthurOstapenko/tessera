@@ -2233,6 +2233,10 @@
               "takes": false
             },
             {
+              "flag": "--jsonl",
+              "takes": false
+            },
+            {
               "flag": "--language",
               "takes": true
             },

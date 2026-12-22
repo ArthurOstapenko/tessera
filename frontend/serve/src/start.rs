@@ -448,7 +448,7 @@ impl Options {
             }
             "--priority" => self.priority = value.parse().ok()?,
             "--swap-quantum" => self.quantum = value.parse().ok().filter(|q| *q >= 0.0)?,
-            "--task" => self.task = task::names().into_iter().find(|t| *t == value)?,
+            "--task" => self.task = task::resolve(&value)?,
             _ => match task::owned(flag) {
                 Some(owned) if !owned.value.is_empty() && (owned.check)(&value) => {
                     if owned.repeat {

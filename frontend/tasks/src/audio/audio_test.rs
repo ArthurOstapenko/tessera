@@ -27,7 +27,7 @@ fn decode_resample_split() {
     let pcm = resample(&clip.samples, clip.sample_rate, SAMPLE_RATE, 16);
     assert_eq!(pcm.len(), 16_000);
     let silence = vec![0.0f32; 16_000 * 65];
-    assert_eq!(split_chunks(&silence, 16_000 * 30, 16_000 * 5).len(), 3);
+    assert_eq!(split_spans(&silence, 16_000 * 30, 16_000 * 5).len(), 3);
 }
 
 pub(crate) fn multipart(fields: &[(&str, Option<&str>, &[u8])]) -> (String, Vec<u8>) {

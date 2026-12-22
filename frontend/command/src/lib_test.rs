@@ -21,8 +21,13 @@ fn views_gates_non_views() {
     assert!(!views(&args(&["teleport", "--host", "a@h", "models"])));
     assert!(views(&args(&["teleport", "a@h"])));
     assert!(views(&args(&["task", "transcribe", "a.wav"])));
-    let tr = &["task", "transcribe", "a.wav", "--format", "json"];
-    assert!(!views(&args(tr)));
+    for tr in [
+        &["task", "transcribe", "a.wav", "--format", "json"][..],
+        &["task", "transcribe", "a.wav", "--format=jsonl"][..],
+        &["task", "transcribe", "a.wav", "--jsonl"][..],
+    ] {
+        assert!(!views(&args(tr)));
+    }
     assert!(views(&args(&[])));
     assert!(views(&args(&["task", "ask", "hi"])));
 }

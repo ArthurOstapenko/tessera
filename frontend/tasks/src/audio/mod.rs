@@ -22,10 +22,11 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use tessera_engine::Knobs;
 use tessera_engine::metrics::enter_request;
+use tessera_engine::progress::Unit;
 
 pub use diarize::{
-    AudioBody, AudioForm, AudioOutcome, DiarizeMode, format_diarize, format_plain, handle_diarize,
-    run_audio,
+    AudioBody, AudioForm, AudioHooks, AudioOutcome, AudioSegment, DiarizeMode, format_clock,
+    format_diarize, format_plain, group_words, handle_diarize, outcome_segments, run_audio,
 };
 use diarize::{parse_form, run_diarize};
 pub use tower::AudioTower;
@@ -243,10 +244,10 @@ pub(crate) fn decode_pcm(
     Ok((pcm, duration))
 }
 
-/// Cuts each chunk at its quietest point within `search` samples.
-fn split_chunks(samples: &[f32], max_samples: usize, search: usize) -> Vec<&[f32]> {
+/// Cuts each chunk with its start sample offset.
+fn split_spans(samples: &[f32], max_samples: usize, search: usize) -> Vec<(usize, &[f32])> {
     if samples.len() <= max_samples || max_samples == 0 {
-        return vec![samples];
+        return vec![(0, samples)];
     }
     let search = search.min(max_samples / 3);
     let win = (SAMPLE_RATE as usize / 5).max(1);
@@ -255,7 +256,7 @@ fn split_chunks(samples: &[f32], max_samples: usize, search: usize) -> Vec<&[f32
     while start < samples.len() {
         let rem = samples.len() - start;
         if rem <= max_samples {
-            chunks.push(&samples[start..]);
+            chunks.push((start, &samples[start..]));
             break;
         }
         let hi = start + max_samples;
@@ -274,7 +275,7 @@ fn split_chunks(samples: &[f32], max_samples: usize, search: usize) -> Vec<&[f32
             }
             pos += win / 2;
         }
-        chunks.push(&samples[start..best_pos]);
+        chunks.push((start, &samples[start..best_pos]));
         start = best_pos;
     }
     chunks
@@ -292,6 +293,7 @@ pub struct Transcription {
     pub language: Option<String>,
     pub duration: f64,
     pub words: Option<Vec<crate::api::WordTimestamp>>,
+    pub segments: Vec<AudioSegment>,
 }
 
 /// Transcription failure mapped to HTTP status, message, and optional field.
@@ -336,11 +338,85 @@ impl TranscribeError {
     }
 }
 
-/// Decodes, chunks, and transcribes an audio upload.
-pub(crate) fn transcribe_audio(
+const TEXT_MARK: &str = "<asr_text>";
+const LANG_PREFIX: &str = "language ";
+
+/// Strips an optional `language <name><asr_text>` prefix while streaming.
+struct StreamFilter {
+    buf: String,
+    open: bool,
+    emitted: bool,
+    sep: bool,
+}
+
+impl StreamFilter {
+    fn new(sep: bool) -> Self {
+        Self {
+            buf: String::new(),
+            open: false,
+            emitted: false,
+            sep,
+        }
+    }
+
+    fn emit(&mut self, piece: &str, out: &mut dyn FnMut(&str)) {
+        let text = if self.emitted {
+            piece
+        } else {
+            piece.trim_start()
+        };
+        if text.is_empty() {
+            return;
+        }
+        if self.sep && !self.emitted {
+            out(" ");
+        }
+        out(text);
+        self.emitted = true;
+    }
+
+    fn push(&mut self, piece: &str, out: &mut dyn FnMut(&str)) {
+        if self.open {
+            self.emit(piece, out);
+            return;
+        }
+        self.buf.push_str(piece);
+        if let Some((_, rest)) = self.buf.split_once(TEXT_MARK) {
+            let tail = rest.to_string();
+            self.buf.clear();
+            self.open = true;
+            self.emit(&tail, out);
+            return;
+        }
+        let trimmed = self.buf.trim_start();
+        let maybe_lang = !trimmed.is_empty()
+            && (LANG_PREFIX.starts_with(trimmed) || trimmed.starts_with(LANG_PREFIX))
+            && trimmed.len() <= 64;
+        if !trimmed.is_empty() && !maybe_lang {
+            let text = std::mem::take(&mut self.buf);
+            self.open = true;
+            self.emit(&text, out);
+        }
+    }
+
+    fn finish(&mut self, out: &mut dyn FnMut(&str)) {
+        if !self.open && !self.buf.is_empty() {
+            let text = std::mem::take(&mut self.buf);
+            self.open = true;
+            self.emit(&text, out);
+        }
+    }
+}
+
+/// Transcribes decoded PCM with live progress and streaming hooks.
+pub(crate) fn transcribe_pcm(
     model: &crate::api::Model,
     form: &AudioForm,
+    pcm: &[f32],
+    duration: f64,
+    hooks: &mut AudioHooks<'_>,
 ) -> Result<Transcription, TranscribeError> {
+    let label = form.filename.as_deref().unwrap_or("audio");
     if let Some(asr) = model.stream_asr.as_ref()
         && model
             .generator
@@ -348,25 +424,7 @@ pub(crate) fn transcribe_audio(
             .and_then(|g| g.audio_model())
             .is_none()
     {
-        let started = Instant::now();
-        let (pcm, duration) = form.pcm(&model.knobs)?;
-        let cfg = crate::api::StreamAsrConfig {
-            language: form.language.clone(),
-            prompt: form.prompt.clone(),
-            lookahead: None,
-        };
-        let _running = enter_request(0, true);
-        let words = asr.transcribe_words(&pcm, &cfg);
-        drop(_running);
-        let (text, words) = words.map_err(TranscribeError::model)?;
-        AUDIO_INPUT_US.add(secs_to_us(duration));
-        AUDIO_SECONDS.observe(started.elapsed().as_micros() as u64);
-        return Ok(Transcription {
-            text,
-            language: form.language.clone(),
-            duration,
-            words: (!words.is_empty()).then_some(words),
-        });
+        return transcribe_stream(asr.as_ref(), form, pcm, duration, label, hooks);
     }
     let generator = model.generator.as_ref().ok_or_else(|| {
         TranscribeError::err(400, "this model does not support audio transcription")
@@ -382,7 +440,6 @@ pub(crate) fn transcribe_audio(
         None => None,
     };
     let started = Instant::now();
-    let (pcm, duration) = form.pcm(&model.knobs)?;
     let prompt_str = codec.prompt(form.prompt.as_deref(), forced_lang);
     let prompt_ids = model
         .tokens
@@ -393,13 +450,19 @@ pub(crate) fn transcribe_audio(
         Some(max_samples) => {
             let ms = tessera_engine::audio_search_ms(&model.knobs);
             let search = (SAMPLE_RATE as usize).saturating_mul(ms) / 1000;
-            split_chunks(&pcm, max_samples, search)
+            split_spans(pcm, max_samples, search)
         }
-        None => vec![pcm.as_slice()],
+        None => vec![(0, pcm)],
     };
+    let total = (chunks.len() > 1).then_some(chunks.len() as u64);
+    let step = hooks
+        .progress
+        .step(format!("transcribe {label}"), Unit::Items, total);
     let mut parts = Vec::with_capacity(chunks.len());
+    let mut segments = Vec::with_capacity(chunks.len());
     let mut detected_lang = forced_lang.map(str::to_string);
-    for chunk in chunks {
+    let mut emitted_any = false;
+    for (start_sample, chunk) in chunks {
         let prep_guard = enter_request(0, true);
         let (expanded, visual) = generator
             .prepare_audio(prompt_ids.clone(), chunk)
@@ -423,15 +486,40 @@ pub(crate) fn transcribe_audio(
         generator
             .generate_visual(expanded, Some(visual), params, sink)
             .map_err(failed)?;
-        let raw = collect(steps, &mut |_| {}).map_err(failed)?.1;
+        let mut filter = StreamFilter::new(emitted_any);
+        let raw = collect(steps, &mut |piece| {
+            if let Some(cb) = hooks.on_text.as_deref_mut() {
+                filter.push(piece, cb);
+            }
+        })
+        .map_err(failed)?
+        .1;
+        if let Some(cb) = hooks.on_text.as_deref_mut() {
+            filter.finish(cb);
+            emitted_any |= filter.emitted;
+        }
         let (lang, text) = codec.parse(&raw, forced_lang);
         if detected_lang.is_none() {
-            detected_lang = lang;
+            detected_lang = lang.clone();
         }
         if !text.is_empty() {
+            let seg = AudioSegment {
+                start: start_sample as f64 / SAMPLE_RATE as f64,
+                end: (start_sample + chunk.len()) as f64 / SAMPLE_RATE as f64,
+                speaker: None,
+                text: Some(text.clone()),
+                language: lang.or_else(|| detected_lang.clone()),
+                words: None,
+            };
+            if let Some(cb) = hooks.on_segment.as_deref_mut() {
+                cb(&seg);
+            }
+            segments.push(seg);
             parts.push(text);
         }
+        step.advance(1);
     }
+    step.finish();
     AUDIO_INPUT_US.add(secs_to_us(duration));
     AUDIO_SECONDS.observe(started.elapsed().as_micros() as u64);
     Ok(Transcription {
@@ -439,7 +527,104 @@ pub(crate) fn transcribe_audio(
         language: detected_lang,
         duration,
         words: None,
+        segments,
     })
+}
+
+fn transcribe_stream(
+    asr: &dyn crate::api::StreamAsr,
+    form: &AudioForm,
+    pcm: &[f32],
+    duration: f64,
+    label: &str,
+    hooks: &mut AudioHooks<'_>,
+) -> Result<Transcription, TranscribeError> {
+    let started = Instant::now();
+    let cfg = crate::api::StreamAsrConfig {
+        language: form.language.clone(),
+        prompt: form.prompt.clone(),
+        lookahead: None,
+    };
+    let (text, words) = if hooks.on_text.is_some() {
+        let chunk_len = SAMPLE_RATE as usize;
+        let total = pcm.len().div_ceil(chunk_len).max(1) as u64;
+        let step = hooks
+            .progress
+            .step(format!("transcribe {label}"), Unit::Items, Some(total));
+        let _running = enter_request(0, true);
+        let mut stream = asr.open_stream(&cfg).map_err(TranscribeError::model)?;
+        let mut text = String::new();
+        for chunk in pcm.chunks(chunk_len) {
+            let deltas = stream.push_pcm_16k(chunk).map_err(TranscribeError::model)?;
+            for delta in deltas {
+                if !delta.text.is_empty() {
+                    if let Some(cb) = hooks.on_text.as_deref_mut() {
+                        cb(&delta.text);
+                    }
+                    text.push_str(&delta.text);
+                }
+            }
+            step.advance(1);
+        }
+        let tail = stream.flush().map_err(TranscribeError::model)?;
+        if !tail.text.is_empty() {
+            if let Some(cb) = hooks.on_text.as_deref_mut() {
+                cb(&tail.text);
+            }
+            text.push_str(&tail.text);
+        }
+        let words = stream.turn_words(duration);
+        drop(_running);
+        step.finish();
+        (text, words)
+    } else {
+        let step = hooks
+            .progress
+            .step(format!("transcribe {label}"), Unit::Items, None);
+        let _running = enter_request(0, true);
+        let res = asr.transcribe_words(pcm, &cfg);
+        drop(_running);
+        let pair = res.map_err(TranscribeError::model)?;
+        step.finish();
+        pair
+    };
+    AUDIO_INPUT_US.add(secs_to_us(duration));
+    AUDIO_SECONDS.observe(started.elapsed().as_micros() as u64);
+    let segments = if !words.is_empty() {
+        group_words(&words, form.language.as_deref())
+    } else if !text.is_empty() {
+        vec![AudioSegment {
+            start: 0.0,
+            end: duration,
+            speaker: None,
+            text: Some(text.clone()),
+            language: form.language.clone(),
+            words: None,
+        }]
+    } else {
+        Vec::new()
+    };
+    if let Some(cb) = hooks.on_segment.as_deref_mut() {
+        for seg in &segments {
+            cb(seg);
+        }
+    }
+    Ok(Transcription {
+        text,
+        language: form.language.clone(),
+        duration,
+        words: (!words.is_empty()).then_some(words),
+        segments,
+    })
+}
+
+/// Decodes, chunks, and transcribes an audio upload.
+pub(crate) fn transcribe_audio(
+    model: &crate::api::Model,
+    form: &AudioForm,
+) -> Result<Transcription, TranscribeError> {
+    let (pcm, duration) = form.pcm(&model.knobs)?;
+    transcribe_pcm(model, form, &pcm, duration, &mut AudioHooks::default())
 }
 
 /// Parses, transcribes or diarizes, and formats `/v1/audio/transcriptions`.
