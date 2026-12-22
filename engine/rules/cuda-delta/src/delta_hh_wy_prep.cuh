@@ -6,7 +6,18 @@ using namespace tessera;
 
 #if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
-constexpr u32 CDH_WY_THREADS = 256u;
+#ifndef WY_THREADS
+#define WY_THREADS 256
+#endif
+#define CDH_WY_THREADS 256
+#if WY_THREADS == 384
+#define HH_PREP_ENTRY cuda_delta_hh_wy_prep_t384
+#define HH_V16_ENTRY cuda_delta_hh_wy_v16_t384
+#else
+#define HH_PREP_ENTRY cuda_delta_hh_wy_prep
+#define HH_V16_ENTRY cuda_delta_hh_wy_v16
+#endif
+static_assert(WY_THREADS == 256 || WY_THREADS == 384);
 #if !defined(CDH_WY_GROUPS)
 #define CDH_WY_GROUPS 2
 #endif
@@ -137,7 +148,6 @@ TESSERA_FN void hh_divmod_small(u32 x, u32 d, u32& q, u32& r) {
 }
 
 TESSERA_FN u32 hh_sw64(u32 r, u32 cu) { return cu ^ ((r & 7u) << 2u); }
-TESSERA_FN u32 hh_sw32u(u32 r, u32 ap) { return ap ^ ((r & 7u) << 2u); }
 TESSERA_FN u32 hh_sw64_f(u32 r, u32 c) { return c ^ r; }
 
 TESSERA_FN u32 hh_pack_bf16(float a, float b) {
@@ -334,7 +344,8 @@ TESSERA_FN void hh_seq_token(
     if (tid < HH_DK) {
         seq.q[tid] = hh_ld1(q, (u64(row) * u64(kv_heads) + u64(kh)) * u64(HH_DK) + u64(tid), (io & 1u) != 0u);
     }
-    u32 d0 = (warp << 4u) + g, d1 = d0 + 8u;
+    // Extra projection warps participate in the barriers, not the reduction.
+    u32 d0 = ((warp & 7u) << 4u) + g, d1 = d0 + 8u;
 #pragma unroll 1
     for (u32 step = 0u; step < hh; step++) {
         if (tid < HH_DK) {
@@ -354,7 +365,7 @@ TESSERA_FN void hh_seq_token(
             u32 vl = (ni << 3u) + (t << 1u);
             float p0 = hh_reduce_g(fmaf(s_reg[ni][0], k0, s_reg[ni][2] * k1));
             float p1 = hh_reduce_g(fmaf(s_reg[ni][1], k0, s_reg[ni][3] * k1));
-            if (g == 0u) { seq.pred[warp][vl] = p0; seq.pred[warp][vl + 1u] = p1; }
+            if (warp < 8u && g == 0u) { seq.pred[warp][vl] = p0; seq.pred[warp][vl + 1u] = p1; }
         }
         __syncthreads();
         bool last_step = (step + 1u == hh);
@@ -377,7 +388,7 @@ TESSERA_FN void hh_seq_token(
                 float q0 = seq.q[d0], q1 = seq.q[d1];
                 float o0 = hh_reduce_g(fmaf(s_reg[ni][0], q0, s_reg[ni][2] * q1));
                 float o1 = hh_reduce_g(fmaf(s_reg[ni][1], q0, s_reg[ni][3] * q1));
-                if (g == 0u) { seq.out[warp][vl] = o0; seq.out[warp][vl + 1u] = o1; }
+                if (warp < 8u && g == 0u) { seq.out[warp][vl] = o0; seq.out[warp][vl + 1u] = o1; }
             }
         }
         __syncthreads();
@@ -833,7 +844,7 @@ extern "C" __global__ __launch_bounds__(CDH_WY_THREADS, CDH_WY_SCAN_GROUPS) void
 }
 
 // Parallel chunk prep emitting FP32 T and C_q tables.
-extern "C" __global__ __launch_bounds__(CDH_WY_THREADS, CDH_WY_GROUPS) void cuda_delta_hh_wy_prep(
+extern "C" __global__ __launch_bounds__(WY_THREADS, CDH_WY_GROUPS) void HH_PREP_ENTRY(
     const float* __restrict__ q, const float* __restrict__ k,
     const float* __restrict__ decay, const float* __restrict__ rate,
     const u32* __restrict__ scan_buf,
@@ -872,9 +883,11 @@ extern "C" __global__ __launch_bounds__(CDH_WY_THREADS, CDH_WY_GROUPS) void cuda
     __syncthreads();
 
     SlimChunkPrep64& prep = preps[u64(cid) * u64(heads) + u64(head)];
-    prep_issue_qk_async(sm.buf_k, sm.buf_q, sm.row_idx, sm.tok_step, q, k, kv_heads, kh, cnt, hh, L, k_u4, q_u4, tid);
+    if (tid < CDH_WY_THREADS)
+        prep_issue_qk_async(sm.buf_k, sm.buf_q, sm.row_idx, sm.tok_step, q, k, kv_heads, kh, cnt, hh, L, k_u4, q_u4, tid);
     bool bad = prep_scan_decay_rate(sm, decay, rate, heads, head, cnt, hh, L, bf_d, bf_b, warp, lane);
-    bad |= prep_finish_qk_bufs(sm.buf_k, sm.buf_q, sm.row_idx, sm.tok_step, q, k, kv_heads, kh, cnt, hh, L, bf_q, bf_k, k_u4, q_u4, tid);
+    if (tid < CDH_WY_THREADS)
+        bad |= prep_finish_qk_bufs(sm.buf_k, sm.buf_q, sm.row_idx, sm.tok_step, q, k, kv_heads, kh, cnt, hh, L, bf_q, bf_k, k_u4, q_u4, tid);
     bad |= !(fabsf(scale) <= 64.0f);
     if (__syncthreads_or(bad ? 1 : 0) != 0) {
         if (tid == 0u) prep.bad = 1u;
@@ -884,8 +897,9 @@ extern "C" __global__ __launch_bounds__(CDH_WY_THREADS, CDH_WY_GROUPS) void cuda
     u32 a_k = hh_smem_addr(&sm.buf_k[0][0]);
     u32 a_q = hh_smem_addr(&sm.buf_q[0][0]);
 
-    {
-        u32 qm = (warp >> 2u) << 4u;
+    // Warps 8..11 can take the first Q tile.
+    if (WY_THREADS == 256 || warp >= 4u) {
+        u32 qm = (warp & 4u) << 2u;
         u32 nb = (warp & 3u) << 4u;
         if (qm < cnt && nb < L && nb < (qm + 16u) * hh) {
             float qk[2][4] = {{0.0f}}, dummy[2][4];
@@ -901,7 +915,7 @@ extern "C" __global__ __launch_bounds__(CDH_WY_THREADS, CDH_WY_GROUPS) void cuda
         hh_gemm_ab_k128<true, false>(c0, c1, a_k, a_k, a_k, mb0, mb1, 0u);
         prep_write_l_block(sm, mb0, 0u, L, g, t, c0, bad);
         prep_write_l_block(sm, mb1, 0u, L, g, t, c1, bad);
-    } else {
+    } else if (warp < 8u) {
         u32 mb = 0u, nb = 0u;
         switch (warp) {
             case 0u: mb = 16u; nb = 16u; break;
@@ -920,10 +934,11 @@ extern "C" __global__ __launch_bounds__(CDH_WY_THREADS, CDH_WY_GROUPS) void cuda
         return;
     }
 
+    // Extra threads skip all merge tiles.
     hh_invert_64x64(sm.L_mat, L, tid, warp, lane);
 
 #pragma unroll 1
-    for (u32 tile = warp; tile < 20u; tile += 8u) {
+    for (u32 tile = warp; tile < 20u; tile += WY_THREADS / 32u) {
         u32 wm = (tile < 2u) ? 0u : ((tile < 6u) ? 1u : ((tile < 12u) ? 2u : 3u));
         u32 step = tile - wm * (wm + 1u);
         u32 r0 = (wm << 4u) + g, r1 = r0 + 8u;

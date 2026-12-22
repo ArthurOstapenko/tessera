@@ -30,7 +30,7 @@ TESSERA_FN void hh_seq_fallback(
     float scale, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store,
     u32 pair, u32 seq, u32 head, u32 kh, u32 v_base, u32 tid, u32 warp, u32 g, u32 t) {
     bool hit = false;
-    for (u64 r = tid; r < rows; r += CDH_WY_THREADS) {
+    for (u64 r = tid; r < rows; r += blockDim.x) {
         if (slots[r] == seq) { hit = true; break; }
     }
     if (__syncthreads_or(hit ? 1 : 0) == 0) return;
@@ -49,7 +49,7 @@ TESSERA_FN void hh_seq_fallback(
         if (!loaded) {
             loaded = true;
             if (pos == 0u) hh_zero_s<NT>(s_reg);
-            else hh_load_s<VTILE, NT>(s_reg, state, state_base, width, v_base, warp, g, t);
+            else if (warp < 8u) hh_load_s<VTILE, NT>(s_reg, state, state_base, width, v_base, warp, g, t);
         } else if (pos == prev_pos) {
             hh_dup_row<VTILE>(out, r, prev_row, heads, head, width, v_base, bf_o, tid);
             continue;
@@ -61,7 +61,7 @@ TESSERA_FN void hh_seq_fallback(
         prev_pos = pos;
         prev_row = r;
     }
-    if (loaded && commit) {
+    if (loaded && commit && warp < 8u) {
         hh_store_s<VTILE, NT>(s_reg, keep, state_base, width, v_base, warp, g, t);
     }
 }
@@ -81,62 +81,43 @@ TESSERA_FN u32 hh_make_k_step(u32 tid, u32 hh) {
     return (u0_tk << 24u) | (u0_m << 16u) | (st_tk << 8u) | st_m;
 }
 
+// Transpose rounded planes from V pairs to row pairs.
+TESSERA_FN u32 hh_transpose(u32 x) {
+    u32 y;
+    asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(y) : "r"(x));
+    return y;
+}
+
+template <u32 STRIDE>
+TESSERA_FN void hh_store_planes(
+    u32 (*hi)[STRIDE], u32 (*lo)[STRIDE], u32 (*rem)[STRIDE],
+    u32 col, u32 pair, float a, float b) {
+    u32 h, l, r;
+    hh_pack_hilo3(a, b, h, l, r);
+    u32 sw = hh_sw64(col, pair);
+    hi[col][sw] = hh_transpose(h);
+    lo[col][sw] = hh_transpose(l);
+    rem[col][sw] = hh_transpose(r);
+}
+
 template <u32 VTILE, u32 NT>
 TESSERA_FN bool hh_pack_s0_hilo3(
     u32 dst_hi[VTILE][HH_STRIDE_K], u32 dst_lo[VTILE][HH_STRIDE_K],
     u32 (*dst_rem)[HH_STRIDE_K], const float s_reg[NT][4],
     u32 warp, u32 g, u32 t) {
     bool bad = false;
-    u32 base_cu = (warp << 3u) + (g >> 1u);
 #pragma unroll
     for (u32 ni = 0u; ni < NT; ni++) {
-        u32 col0 = (ni << 3u) + (t << 1u), col1 = col0 + 1u;
 #pragma unroll
         for (u32 half = 0u; half < 2u; half++) {
             float a = s_reg[ni][half << 1u];
             float b = s_reg[ni][(half << 1u) + 1u];
             if (!(fabsf(a) <= HH_LIMIT && fabsf(b) <= HH_LIMIT)) bad = true;
-            float pa = __shfl_xor_sync(0xFFFFFFFFu, a, 4);
-            float pb = __shfl_xor_sync(0xFFFFFFFFu, b, 4);
-            if ((g & 1u) == 0u) {
-                u32 cu = base_cu + (half << 2u);
-                u32 sw0 = hh_sw64(col0, cu), sw1 = hh_sw64(col1, cu);
-                u32 hi, lo, rem;
-                hh_pack_hilo3(a, pa, hi, lo, rem);
-                dst_hi[col0][sw0] = hi;
-                dst_lo[col0][sw0] = lo;
-                dst_rem[col0][sw0] = rem;
-                hh_pack_hilo3(b, pb, hi, lo, rem);
-                dst_hi[col1][sw1] = hi;
-                dst_lo[col1][sw1] = lo;
-                dst_rem[col1][sw1] = rem;
-            }
+            hh_store_planes(dst_hi, dst_lo, dst_rem, ni * 8u + g,
+                            warp * 8u + half * 4u + t, a, b);
         }
     }
     return bad;
-}
-
-template <u32 VTILE>
-TESSERA_FN void hh_store_u_hilo3_pair(
-    u32 (&hi_buf)[VTILE][HH_STRIDE_U64], u32 (&lo_buf)[VTILE][HH_STRIDE_U64],
-    u32 (&rem_buf)[VTILE][HH_STRIDE_U64],
-    u32 col0, u32 row_half, u32 g, float a, float b) {
-    float pa = __shfl_xor_sync(0xFFFFFFFFu, a, 4);
-    float pb = __shfl_xor_sync(0xFFFFFFFFu, b, 4);
-    if ((g & 1u) == 0u) {
-        u32 col1 = col0 + 1u;
-        u32 sw0 = hh_sw32u(col0, row_half);
-        u32 sw1 = hh_sw32u(col1, row_half);
-        u32 hi, lo, rem;
-        hh_pack_hilo3(a, pa, hi, lo, rem);
-        hi_buf[col0][sw0] = hi;
-        lo_buf[col0][sw0] = lo;
-        rem_buf[col0][sw0] = rem;
-        hh_pack_hilo3(b, pb, hi, lo, rem);
-        hi_buf[col1][sw1] = hi;
-        lo_buf[col1][sw1] = lo;
-        rem_buf[col1][sw1] = rem;
-    }
 }
 
 TESSERA_FN void rec_issue_k_async(
@@ -151,7 +132,7 @@ TESSERA_FN void rec_issue_k_async(
     u32 m = (k_step_pack >> 16u) & 255u;
     u32 step_tk = (k_step_pack >> 8u) & 255u;
     u32 step_m = k_step_pack & 255u;
-#pragma unroll 1
+#pragma unroll
     for (u32 it = 0u; it < 4u; it++) {
         u32 u = u0 + (it << 4u);
         if (u < L) {
@@ -204,13 +185,12 @@ TESSERA_FN void rec_load_k_sync(
 #pragma unroll 1
     for (u32 it = 0u; it < 16u; it++) {
         u32 u = u0s + (it << 2u);
-        float k0 = 0.0f, k1 = 0.0f;
+        float2 kv = make_float2(0.0f, 0.0f);
         if (u < L) {
             u64 off = ((u64(__ldg(&row_idx[tk])) * u64(kv_heads) + u64(kh)) * u64(hh) + u64(m)) * 128ull + u64(cu << 1u);
-            k0 = hh_ld1(k, off, bf_k);
-            k1 = hh_ld1(k, off + 1ull, bf_k);
+            kv = hh_ld2(k, off, bf_k);
         }
-        buf_k[u][hh_sw64(u, cu)] = hh_pack_bf16(k0, k1);
+        buf_k[u][hh_sw64(u, cu)] = hh_pack_bf16(kv.x, kv.y);
         m += 4u;
         while (m >= hh) { m -= hh; tk++; }
     }
@@ -226,13 +206,12 @@ TESSERA_FN void rec_load_q_sync(
 #pragma unroll 1
     for (u32 it = 0u; it < 6u; it++) {
         u32 r = u0s + (it << 2u);
-        float q0 = 0.0f, q1 = 0.0f;
+        float2 qv = make_float2(0.0f, 0.0f);
         if (r < cnt) {
             u64 off = (u64(__ldg(&row_idx[r])) * u64(kv_heads) + u64(kh)) * 128ull + u64(cu << 1u);
-            q0 = hh_ld1(q, off, bf_q);
-            q1 = hh_ld1(q, off + 1ull, bf_q);
+            qv = hh_ld2(q, off, bf_q);
         }
-        buf_q[r][hh_sw64(r, cu)] = hh_pack_bf16(q0, q1);
+        buf_q[r][hh_sw64(r, cu)] = hh_pack_bf16(qv.x, qv.y);
     }
 }
 
@@ -301,7 +280,7 @@ TESSERA_FN void hh_solve_t_rhs_tf32(
     u32 col = nb + g;
     float a_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float p_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll 1
+#pragma unroll 2
     for (u32 step = 0u; step < steps; step++) {
         float4 fa = __ldg(&t_frag[base + step][lane]);
         u32 c_lo = (step << 3u) + t, c_hi = c_lo + 4u;
@@ -328,7 +307,7 @@ TESSERA_FN bool hh_solve_cq_u_tf32(
     float pq0 = acc[0], pq1 = acc[1], pq2 = acc[2], pq3 = acc[3];
     float o_acc[4] = {pq0, pq1, pq2, pq3};
     float p_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll 1
+#pragma unroll 2
     for (u32 step = 0u; step < steps; step++) {
         float qa0, qa1, qa2, qa3;
         if (qm == 0u) {
@@ -672,8 +651,8 @@ extern "C" __global__ __launch_bounds__(CDH_WY_THREADS, CDH_WY_GROUPS) void cuda
                     *reinterpret_cast<float2*>(&sm.su.u.u_f32[rr][vc]) = make_float2(u0, u1);
                     u32 tk = ((half == 0u) ? (ts_r01 >> 8u) : (ts_r01 >> 24u)) & 255u;
                     float ee = (rr < L) ? __ldg(&p2.exp_last[tk]) : 0.0f;
-                    hh_store_u_hilo3_pair<HH_V8_TILE>(
-                        sm.su.u.u_hilo[0], sm.su.u.u_hilo[1], sm.su.u.u_hilo[2], vc, rr >> 1u, g2, u0 * ee, u1 * ee);
+                    hh_store_planes(
+                        sm.su.u.u_hilo[0], sm.su.u.u_hilo[1], sm.su.u.u_hilo[2], g2, (rr >> 3u) * 4u + q2, u0 * ee, u1 * ee);
                 }
             }
             if (__syncthreads_or(bad_u ? 1 : 0) != 0) use_seq = true;

@@ -1,4 +1,5 @@
 //! Lowering, knob, and CUDA parity tests for `cuda_delta_tree_wy`.
+mod hardware;
 
 use tessera_cuda_delta::tree_wy_vd::{
     TREE_ROOT, VD_BF16_COND_TOL, VD_BF16_COS_MIN, vd_bf16_close, verify_vd_bf16, verify_vd_special,
@@ -220,7 +221,7 @@ fn twy_cuda_parity() {
         assert!(step_entry(&p.steps[0]) == TWY_VD && step_entry(&p.steps[cm]) == TWY_VD_CM);
         assert!(step_text(&p.steps[cm]).contains(&format!("TWY_WIDE {w}\n")));
     }
-    let Some(set) = gpu_runs(Backend::Cuda) else {
+    let Some(set) = gpu_runs(Backend::Cuda).filter(hardware::visible) else {
         return;
     };
     let base = tuned(&Device::guess(&set).with_compute(Cbf), &all).without("fast_delta_rows");

@@ -1,4 +1,5 @@
 //! Knob, bounds, and live CUDA parity tests for `fast_delta`.
+mod hardware;
 
 use tessera_attention as _;
 use tessera_cuda_delta as _;
@@ -283,7 +284,7 @@ fn fast_delta_wy_knob() {
     let lim = (1e-4, 0.999999);
     let cuda = runs()
         .into_iter()
-        .filter(|s| s.backend == Pick::Gpu(Backend::Cuda));
+        .filter(|s| s.backend == Pick::Gpu(Backend::Cuda) && hardware::visible(s));
     for s in cuda {
         let mut cdev = Device::guess(&s).with_compute(Compute::Bf16);
         cdev.knobs
@@ -481,7 +482,7 @@ fn fast_delta_wy_parity() {
     let low = |g: &Graph, n: usize, d: &Device| lower(g, 0, &[(Rows, n as u64)], d).unwrap();
     for s in runs()
         .into_iter()
-        .filter(|s| s.backend == Pick::Gpu(Backend::Cuda))
+        .filter(|s| s.backend == Pick::Gpu(Backend::Cuda) && hardware::visible(s))
     {
         // Runs `p` once and checks it against the interpreter.
         let par = |p: Plan, g: &Graph, x: &[Tensor], r: &[Tensor], lbl: &str| {
