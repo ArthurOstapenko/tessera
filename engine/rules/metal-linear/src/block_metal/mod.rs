@@ -40,6 +40,11 @@ tessera_lower::knob_table! {
     mx_small_n = 16384, knob 128..=65536;
     mx_cols = 4, knob 0..=4;
     mx_cols = 0, chip "applegpu_g17d";
+    q8_mx = 0, knob 0..=1;
+    q8_mx = 1, chip "applegpu_g17d";
+    q8_splits = 4, knob 1..=32;
+    q8_min_rows = 1, knob 1..=64;
+    q8_min_rows = 2, chip "applegpu_g17d";
 }
 
 macro_rules! bm_entries {
@@ -76,6 +81,7 @@ struct MxEntries {
 
 const MXFP8: MxEntries = mx_table!("bm_mxfp8");
 const MXINT8: MxEntries = mx_table!("bm_mxint8");
+const Q8_MX: MxEntries = mx_table!("bm_q8_0_mx");
 
 const ENTRIES: &[(&str, [&str; 8], Option<&str>)] = &[
     ("mxfp4", bm_entries!("bm_mxfp4"), None),
@@ -92,8 +98,13 @@ const ENTRIES: &[(&str, [&str; 8], Option<&str>)] = &[
     ("fp8_g128", bm_entries!("bm_fp8_g128"), None),
 ];
 
-fn is_mx8(form: &str) -> bool {
-    matches!(form, "mxfp8" | "mxint8")
+fn mx_entries(form: &str, cfg: BlockKnobs<'_>) -> Option<&'static MxEntries> {
+    match form {
+        "mxfp8" => Some(&MXFP8),
+        "mxint8" => Some(&MXINT8),
+        "q8_0" if cfg.q8_mx() == 1 => Some(&Q8_MX),
+        _ => None,
+    }
 }
 
 fn block_elems(form: &str) -> usize {
@@ -108,13 +119,6 @@ fn uses_split_k(m: usize) -> bool {
     (5..=8).contains(&m)
 }
 
-fn uses_mma(form: &str, m: usize) -> bool {
-    uses_split_k(m) && !is_mx8(form)
-}
-
-fn is_mx_lo(form: &str, m: usize) -> bool {
-    is_mx8(form) && (1..=4).contains(&m)
-}
 
 fn mx_nc(m: usize, n: usize, cfg: BlockKnobs<'_>) -> Option<usize> {
     let forced = cfg.mx_cols();
@@ -141,8 +145,14 @@ fn mx_nc(m: usize, n: usize, cfg: BlockKnobs<'_>) -> Option<usize> {
     })
 }
 
-fn split_k(form: &str, m: usize, n: usize, k: usize, cols: usize, cfg: BlockKnobs<'_>) -> usize {
-    let mx_lo = is_mx_lo(form, m);
+/// Splits along `k`. `cols` is set for MX.
+fn split_k(
+    form: &str,
+    [m, n, k]: [usize; 3],
+    cols: Option<usize>,
+    cfg: BlockKnobs<'_>,
+) -> usize {
+    let mx_lo = cols.is_some() && (1..=4).contains(&m);
     if !uses_split_k(m) && !mx_lo {
         return 1;
     }
@@ -151,16 +161,22 @@ fn split_k(form: &str, m: usize, n: usize, k: usize, cols: usize, cfg: BlockKnob
         return forced;
     }
     let blocks = (k / block_elems(form)).max(1);
-    let n_tiles = n.div_ceil(if is_mx8(form) { cols } else { 32 });
+    let n_tiles = n.div_ceil(cols.unwrap_or(32));
     let max_ntiles = if mx_lo {
         cfg.lo_max_ntiles()
     } else {
         cfg.max_ntiles()
     };
-    if k < cfg.split_min_k() || n_tiles > max_ntiles {
+    if k < cfg.split_min_k() {
         return 1;
     }
     let max_by_k = blocks / cfg.min_kblocks();
+    if form == "q8_0" && cols.is_some() {
+        return cfg.q8_splits().min(max_by_k).max(1);
+    }
+    if n_tiles > max_ntiles {
+        return 1;
+    }
     cfg.goal_tgs()
         .div_ceil(n_tiles)
         .min(cfg.max_splits())
@@ -169,7 +185,7 @@ fn split_k(form: &str, m: usize, n: usize, k: usize, cols: usize, cfg: BlockKnob
 }
 
 fn cols_per_tg(form: &str, m: usize, n: usize, small_n: usize) -> usize {
-    if uses_mma(form, m) {
+    if uses_split_k(m) {
         return 64;
     }
     match form {
@@ -187,8 +203,7 @@ fn row_tiles(m: usize) -> usize {
     }
 }
 
-fn mx_entry(form: &str, m: usize, nc: usize, splits: usize) -> &'static str {
-    let tbl = if form == "mxfp8" { &MXFP8 } else { &MXINT8 };
+fn mx_entry(tbl: &MxEntries, m: usize, nc: usize, splits: usize) -> &'static str {
     if m > 8 {
         return tbl.lo_c4[3];
     }
@@ -227,7 +242,7 @@ fn entry(form: &str, m: usize, n: usize, small_n: usize) -> Option<&'static str>
     guess = if self.m <= 8 { GUESS } else { tessera_lower::GUESS },
     accepts = form.name() == if input == 1 { self.form.name() } else { "f32" },
     emits = tessera_linear::f32_only,
-    needs = metal_needs(uses_mma(self.form.name(), self.m), lut_smem(self.form.name())),
+    needs = metal_needs(self.mma, lut_smem(self.form.name())),
     order = Order::PerConfig,
     source = tessera_lower::Source::metal(SOURCE, self.entry),
     launches = launches,
@@ -240,6 +255,7 @@ struct BlockMetal {
     k: usize,
     splits: usize,
     cols: usize,
+    mma: bool,
     form: &'static dyn Stored,
     entry: &'static str,
 }
@@ -326,8 +342,7 @@ fn load(b: &BlockMetal, _: usize) -> Option<Load> {
     let rtiles = row_tiles(b.m);
     let down = if b.splits > 1 { b.splits } else { rtiles };
     let groups = b.n.div_ceil(b.cols) * down;
-    let mma = uses_mma(b.form.name(), b.m);
-    let smem = if mma { MMA_SMEM } else { 0 } + lut_smem(b.form.name());
+    let smem = if b.mma { MMA_SMEM } else { 0 } + lut_smem(b.form.name());
     let mut l = Load {
         threads: groups * THREADS,
         group: THREADS,
@@ -399,15 +414,20 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let cfg = BlockKnobs::at(&tree.knobs, tessera_lower::plan_target(tree, m));
-    let (cols, splits, ent) = if is_mx8(form.name()) {
+    let name = form.name();
+    // `lanes` is faster below this row count.
+    if name == "q8_0" && m < cfg.q8_min_rows() {
+        return None;
+    }
+    let mx = mx_entries(name, cfg);
+    let (cols, splits, ent) = if let Some(tbl) = mx {
         let nc = mx_nc(m, n, cfg)?;
-        let cols = 4 * nc;
-        let splits = split_k(form.name(), m, n, k, cols, cfg);
-        (cols, splits, mx_entry(form.name(), m, nc, splits))
+        let splits = split_k(name, [m, n, k], Some(4 * nc), cfg);
+        (4 * nc, splits, mx_entry(tbl, m, nc, splits))
     } else {
-        let cols = cols_per_tg(form.name(), m, n, cfg.small_n());
-        let splits = split_k(form.name(), m, n, k, cols, cfg);
-        (cols, splits, entry(form.name(), m, n, cfg.small_n())?)
+        let cols = cols_per_tg(name, m, n, cfg.small_n());
+        let splits = split_k(name, [m, n, k], None, cfg);
+        (cols, splits, entry(name, m, n, cfg.small_n())?)
     };
     let kernel = BlockMetal {
         m,
@@ -415,6 +435,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         k,
         splits,
         cols,
+        mma: mx.is_none() && uses_split_k(m),
         form,
         entry: ent,
     };

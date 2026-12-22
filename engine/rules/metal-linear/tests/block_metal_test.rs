@@ -104,7 +104,7 @@ fn block_metal_matches() {
                 G32,
                 &[(32, 7), (96, 17), (512, 96), (64, 2112), (128, 3200)],
                 ROWS,
-                &[],
+                &["q8_min_rows=1"],
             ),
             (
                 313,
@@ -146,6 +146,13 @@ fn split_k_matches() {
                 &[(2080, 128)],
                 &[1, 2, 4],
                 &["mx_cols=2"],
+            ),
+            (
+                149,
+                &["q8_0"],
+                &[(2080, 241), (2304, 1030)],
+                &[1, 2, 3, 4],
+                &["q8_mx=1", "q8_min_rows=1"],
             ),
             (353, FP8, &[(2176, 577), (2560, 576)], &[5, 6, 7, 8], &[]),
             (389, FP8, &[(512, 577)], &[5, 8], &["splits=3"]),
@@ -293,7 +300,7 @@ fn fp8_g128_schedule() {
 #[test]
 fn mx8_chip_schedule() {
     let form = named("mxfp8").unwrap();
-    let launch = |m, n, k, arch, specs: &[&str]| {
+    let launch_as = |form, m, n, k, arch, specs: &[&str]| {
         let dev = metal_dev(arch, specs).pinned(Pins::all(form));
         let plan = lower(&linear(16, k, n), 0, &[(Rows, m)], &dev).unwrap();
         let Source::Fixed { entry, .. } = plan.steps[0].kernel.source() else {
@@ -302,6 +309,16 @@ fn mx8_chip_schedule() {
         let (across, down, _) = grid(&plan.steps[0]);
         (entry, across, down)
     };
+    let launch = |m, n, k, arch, specs: &[&str]| launch_as(form, m, n, k, arch, specs);
+    let q8 = named("q8_0").unwrap();
+    assert_eq!(
+        launch_as(q8, 4, 12288, 7168, "apple9", &[]),
+        ("bm_q8_0_m4", 768, 1)
+    );
+    assert_eq!(
+        launch_as(q8, 4, 12288, 7168, "applegpu_g17d", &[]),
+        ("bm_q8_0_mx_m4_c2_sk", 1536, 4)
+    );
     // Non-g17d preserves legacy NC=4 and lo_max_ntiles=16 defaults.
     assert_eq!(
         launch(1, 3072, 12288, "apple9", &[]),
