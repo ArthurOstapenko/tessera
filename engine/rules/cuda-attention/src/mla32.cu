@@ -110,6 +110,7 @@ static __device__ __forceinline__ void mla_attend_32_int4_body(const mla_args& a
 
 extern "C" __global__ __launch_bounds__(MLA32_THREADS, MLA32_MIN_BLOCKS) void tessera_mla_attend_32_512_int4(
     MLA_PARAMS(u8)) {
+    TESSERA_PDL();
     __shared__ mla32_smem sm;
     mla_attend_32_int4_body(MLA_PACK_ARGS, sm);
 }
