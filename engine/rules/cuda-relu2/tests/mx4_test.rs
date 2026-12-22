@@ -191,24 +191,30 @@ fn ds41_mx4_relu2_lowering() {
     let dev_f32 = dev
         .clone()
         .pinned(Pins::all(mx4).activations(BF16_FORM).outputs(F32_FORM));
-    let mut d256 = dev_f32.clone();
+    let (w0, mut dl, mut dlf) = ("cuda_grouped_mx4:w4a8_wide=0", dev.clone(), dev_f32.clone());
+    dl.knobs.parse(w0).unwrap();
+    dlf.knobs.parse(w0).unwrap();
+    let mut d256 = dlf.clone();
     d256.knobs.parse("cuda_grouped_mx4:dmix_bn256=2").unwrap();
     for ffn in [2048u64, 4096] {
         let g = moe_relu2_graph(2048, [512, 10, 768, ffn], 16.0);
         let p = lower(&g, 0, &[(Rows, 2048)], &dev).unwrap();
-        assert_eq!(
-            p.steps
-                .iter()
-                .filter(|s| s.kernel.name() == "ds41_mx4_quant")
-                .count(),
-            1
-        );
-        assert!(has_e(&p, "ds41_mx4_r2q_bm64") && has_e(&p, "ds41_mx4_dmix_sq_bm64_bf16"));
-        assert_eq!(p.steps.iter().filter(|s| s.rule == "map").count(), 1);
-        let pf32 = lower(&g, 0, &[(Rows, 2048)], &dev_f32).unwrap();
-        assert!(has_e(&pf32, "ds41_mx4_r2q_bm64") && has_e(&pf32, "ds41_mx4_dmix_sq_bm64_f32"));
-        let p256 = lower(&g, 0, &[(Rows, 2048)], &d256).unwrap();
-        assert!(has_e(&p256, "ds41_mx4_r2q_bm64") && has_e(&p256, "ds41_mx4_dm256_sqm64_f32"));
+        let nq = p
+            .steps
+            .iter()
+            .filter(|s| s.kernel.name() == "ds41_mx4_quant");
+        let nm = p.steps.iter().filter(|s| s.rule == "map");
+        assert_eq!((nq.count(), nm.count()), (1, 1));
+        for (dv, e) in [
+            (&dev, "ds41_mx4_dm384sq_bf16"),
+            (&dev_f32, "ds41_mx4_dm384sq_f32"),
+            (&dl, "ds41_mx4_dmix_sq_bm64_bf16"),
+            (&dlf, "ds41_mx4_dmix_sq_bm64_f32"),
+            (&d256, "ds41_mx4_dm256_sqm64_f32"),
+        ] {
+            let q = lower(&g, 0, &[(Rows, 2048)], dv).unwrap();
+            assert!(has_e(&q, "ds41_mx4_r2q_bm64") && has_e(&q, e));
+        }
     }
     let g = moe_relu2_graph(2048, [512, 10, 768, 4096], 16.0);
     let gs = relu2_ffn(2048, [512, 10, 768, 4096], 16.0);
@@ -954,12 +960,10 @@ fn wide_parity() {
     let weights = [[8, 512, 768], [8, 768, 512]].map(|s| pack_wt(mx4, s.to_vec(), &mut rng).1);
     let mut x: Vec<_> = (0..rows * 768).map(|_| rng.draw() * 0.5).collect();
     x[..768].fill(0.0);
+    let ids: Vec<u32> = (0..rows).flat_map(|i| [0, (i % 7 + 1) as u32]).collect();
     let inputs = [
         Tensor::f32(vec![rows, 768], BF16_FORM.roundtrip(&x)),
-        Tensor::u32(
-            vec![rows, 2],
-            (0..rows).flat_map(|i| [0, (i % 7 + 1) as u32]).collect(),
-        ),
+        Tensor::u32(vec![rows, 2], ids),
         Tensor::f32(vec![rows, 2], [1.0, 0.25].repeat(rows)),
     ];
     for (bm, io) in [(64, BF16_FORM), (128, F32_FORM)] {
@@ -967,14 +971,15 @@ fn wide_parity() {
             .on(plat.clone())
             .with_compute(Compute::Bf16)
             .pinned(Pins::all(mx4).activations(BF16_FORM).outputs(io));
-        d.knobs.set("cuda_grouped_mx4:bm", bm).unwrap();
-        d.knobs.set("cuda_grouped_mx4:dmix_res", 0).unwrap();
+        for (k, v) in [("bm", bm), ("dmix_res", 0), ("w4a8_wide", 0)] {
+            d.knobs.set(&format!("cuda_grouped_mx4:{k}"), v).unwrap();
+        }
         let eval = |dev: &Device, enabled| {
             let p = lower(&g, 0, &[(Rows, rows as u64)], dev).unwrap();
-            let has = |name: &str| {
+            let has = |n: &str| {
                 p.steps
                     .iter()
-                    .any(|s| s.kernel.source().entry().starts_with(name))
+                    .any(|s| s.kernel.source().entry().starts_with(n))
             };
             assert_eq!(has("ds41_mx4_r2w"), enabled);
             assert_eq!(has("ds41_mx4_dm384"), enabled && bm == 64);
@@ -984,7 +989,9 @@ fn wide_parity() {
         let r0 = eval(&d, false);
         d.knobs.set("cuda_grouped_mx4:w4a8_wide", 3).unwrap();
         let r1 = eval(&d, true);
-        let diff = tessera_testkit::max_abs_diff(r0.floats().unwrap(), r1.floats().unwrap());
-        assert_eq!(diff, 0.0);
+        assert_eq!(
+            tessera_testkit::max_abs_diff(r0.floats().unwrap(), r1.floats().unwrap()),
+            0.0
+        );
     }
 }

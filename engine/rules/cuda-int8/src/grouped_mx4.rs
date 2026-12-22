@@ -52,6 +52,7 @@ tessera_lower::knob_table! {
     fuse_add = 1, knob 0..=2;
     share_prep = 0, knob 0..=1;
     w4a8_wide = 0, knob 0..=3;
+    w4a8_wide = 2, chip "sm_121";
 }
 
 fn gemm_source(k: &GroupedMx4) -> Source {

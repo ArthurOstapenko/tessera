@@ -966,7 +966,7 @@ fn planar_guq_parity() {
         let gh = mx4::moe_down_graph(r, [16, 6, h, 576], 10.0);
         assert!(mx4::has_entry(&lower(&gh, 0, &[(Rows, r)], &d_wd121).unwrap(), "ds41_mx4_dmhq64p_sq") && mx4::has_entry(&lower(&gh, 0, &[(Rows, r)], &d_wd121_off).unwrap(), "ds41_mx4_dmhq64p_bf16"));
     }
-    for r in [1024u64, 2048, 4096, 8192] { let p = lo(&d_np121, r); assert!(!has_ovr(&p, "#define DS41_MX4_DMIX_GN") && has_def(&p, "#define DS41_MX4_DMIX_EVICT 2") == (r <= 1024) && (r <= 1024 || !has_ovr(&p, "#define DS41_MX4_DMIX_EVICT"))); }
+    for r in [1024u64, 2048, 4096, 8192] { let p = lo(&d_np121, r); assert!(!has_ovr(&p, "#define DS41_MX4_DMIX_GN") && has_def(&p, "#define DS41_MX4_DMIX_EVICT 2") == (r <= 1024) && has_def(&p, "#define DS41_MX4_DMIX_EVICT 1") == (r > 1024)); }
     mx4::with_cuda(|cp, run_p| {
         let (mut rng, pins) = (Noise(0x9664_1280), mx4::io_pins(mx4p, true));
         for (r, h, lim, hot, ab, rpe, m64) in [(40u64, 512u64, 10.0f32, true, false, 4096u32, true), (193, 1024, 0.0, false, true, 4096, true), (251, 512, 10.0, true, true, 0, false), (193, 1024, 0.0, false, false, 0, false)] {

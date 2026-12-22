@@ -109,8 +109,10 @@ pub(crate) fn dmix_evict_eff(
         0
     } else if planar && matches!(res, 2 | 3) {
         u32::from(x_rows >= 6144) * 2
+    } else if x_rows <= 1024 {
+        2
     } else {
-        u32::from(x_rows <= 1024) * 2
+        1
     }
 }
 pub(crate) fn use_dmix_res_raw(req: usize, out: &dyn Stored, n: usize, k: usize, tm: usize) -> u8 {
