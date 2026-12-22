@@ -182,8 +182,10 @@ extern "C" __global__ __launch_bounds__(WY_THREADS, CDH_WY_GROUPS) void HH_V16_E
         u32 next_cid = desc.next_cid;
 
         if (dup_r != 0xFFFFFFFFu) {
-            hh_dup_row<HH_V16_TILE>(out, dup_r, prev_row, heads, head, width,
-                                    v_base, (store & 64u) != 0u, tid);
+            for (u32 di = 0u; di < cnt; di++) {
+                hh_dup_row<HH_V16_TILE>(out, desc.row_idx[di], prev_row, heads, head, width,
+                                        v_base, (store & 64u) != 0u, tid);
+            }
             fl &= ~2u;
             cid = next_cid;
             continue;

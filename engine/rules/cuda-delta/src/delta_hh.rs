@@ -308,7 +308,7 @@ fn wy_rec_work(k: &CudaDeltaHhWyRec) -> f64 {
     emits = wy_f32_emits,
     needs = wy_needs(WY_SCAN_SMEM, WY_BASE_THREADS),
     order = Order::PerConfig,
-    source = wy_src(self.groups, WY_BASE_THREADS, "cuda_delta_hh_wy_scan"),
+    source = wy_src(self.groups, WY_BASE_THREADS, "cuda_delta_hh_wy_scan_v2"),
     launches = wy_scan_launches,
     load = wy_scan_load,
     load_key = load_key((self.site.seqs, self.site.rows, self.max_toks, self.max_chunks, self.groups)),
@@ -507,9 +507,9 @@ struct CudaDeltaHhWyRec {
 
 fn wy_rec_entry(k: &CudaDeltaHhWyRec) -> &'static str {
     match (k.v_tile, k.threads) {
-        (8, _) => "cuda_delta_hh_wy_v8",
-        (_, WY_SPLIT_THREADS) => "cuda_delta_hh_wy_v16_t384",
-        _ => "cuda_delta_hh_wy_v16",
+        (8, _) => "cuda_delta_hh_wy_v8_v2",
+        (_, WY_SPLIT_THREADS) => "cuda_delta_hh_wy_v16_t384_v2",
+        _ => "cuda_delta_hh_wy_v16_v2",
     }
 }
 

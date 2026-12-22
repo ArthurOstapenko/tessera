@@ -52,7 +52,7 @@ fn cuda_hh_thread_knobs() {
     );
     check(
         &p.steps[2],
-        "cuda_delta_hh_wy_v16_t384",
+        "cuda_delta_hh_wy_v16_t384_v2",
         (4, 24),
         384,
         "WY_THREADS",
@@ -73,7 +73,7 @@ fn cuda_hh_thread_knobs() {
     }
     check(
         &v8.steps[2],
-        "cuda_delta_hh_wy_v8",
+        "cuda_delta_hh_wy_v8_v2",
         (8, 24),
         256,
         "WY_THREADS",

@@ -429,10 +429,10 @@ fn cuda_hh_wy_prefill() {
     let dev = Device::guess(&Settings::default())
         .on(cuda_plat("sm_121", 99))
         .with_compute(Compute::Bf16);
-    let (scan, prep) = ("cuda_delta_hh_wy_scan", "cuda_delta_hh_wy_prep");
+    let (scan, prep) = ("cuda_delta_hh_wy_scan_v2", "cuda_delta_hh_wy_prep");
     let (wy, wy8, old) = (
-        "cuda_delta_hh_wy_v16",
-        "cuda_delta_hh_wy_v8",
+        "cuda_delta_hh_wy_v16_v2",
+        "cuda_delta_hh_wy_v8_v2",
         "cuda_delta_hh_128",
     );
     for src in [
@@ -692,14 +692,21 @@ fn cuda_hh_wy_prefill() {
                 (42, 1.0, 1.0),
             ];
             let mut go: Vec<_> = (21..=39).map(|r| (r, -64.0_f32)).collect();
+            let mut go2: Vec<_> = (21..=39).map(|r| (r, -120.0_f32)).collect();
             go.push((40, -1.0 / 16384.0));
-            let decays: Vec<_> = [(2048.0_f32, -0.5_f32), (1984.0, -0.5), (512.0, -7.0 / 64.0)]
-                .into_iter()
-                .map(|(a, v41)| {
-                    let ws = [(39, -a, 1.0), (40, a, 0.5), (41, v41, 0.0625)];
-                    sp(40, &ws, &[], &[1.0], &go)
-                })
-                .collect();
+            go2.push((40, -1.0 / 16384.0));
+            let decays: Vec<_> = [
+                (2048.0_f32, -0.5_f32, &go),
+                (1984.0, -0.5, &go),
+                (512.0, -7.0 / 64.0, &go),
+                (512.0, -7.0 / 64.0, &go2),
+            ]
+            .into_iter()
+            .map(|(a, v41, gs)| {
+                let ws = [(39, -a, 1.0), (40, a, 0.5), (41, v41, 0.0625)];
+                sp(40, &ws, &[], &[1.0], gs)
+            })
+            .collect();
             let resumed = sp(42, &rws, &[], &[1.0], &[]);
             let dec_zero = hh_range_input(1, 256);
             let drift_pf = hh_drift_input(256, 0, 4, 2, false);
@@ -787,11 +794,16 @@ fn cuda_hh_wy_prefill() {
             );
         }
     };
+    let pad_dup_pos: Vec<u32> = (0..160u32)
+        .chain(std::iter::repeat_n(159u32, 80))
+        .chain(160..176u32)
+        .collect();
     let tp_cases = [
         ((0..257).collect::<Vec<_>>(), 710u64),
         ((257..514).collect::<Vec<_>>(), 711),
         (vec![514], 712),
         (dup_pos, 713),
+        (pad_dup_pos.clone(), 716),
         (rst_pos, 714),
         (ov_pos, 715),
     ];
@@ -817,6 +829,43 @@ fn cuda_hh_wy_prefill() {
             &[((0..257).collect(), seed), (vec![257], seed + 10)],
         );
     }
+    // Check scan coalescing overflow, dup counts, and benign decay.
+    let step_u32 = |g: &Graph, r: u64, dev: &Device, k: usize, ins: &[Tensor]| -> Vec<u32> {
+        let mut p = lower(g, 0, &[(Rows, r)], dev).unwrap();
+        let slot = p.steps[k - 1].write;
+        p.steps.truncate(k);
+        p.outputs = vec![Output {
+            slot,
+            shape: vec![slot.len],
+        }];
+        let vs: Vec<_> = ins.iter().map(Tensor::view).collect();
+        let o = open(p, &settings).unwrap().run(&vs).unwrap().remove(0);
+        o.bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_ne_bytes)
+            .collect()
+    };
+    let n = pad_dup_pos.len();
+    let (di, _) = delta_io([24, 24, 128, 64, 3], [&vec![0; n], &pad_dup_pos], true, 716);
+    let sw = step_u32(&retyped(g_tp1.clone(), Bf, Bf), n as u64, &dbf, 1, &di);
+    assert_eq!(sw[1], 0, "scan overflowed on 80 consecutive dups");
+    let cnts: Vec<u32> = (0..sw[0] as usize)
+        .filter_map(|c| (sw[34 + c * 28] != u32::MAX).then_some(sw[32 + c * 28]))
+        .collect();
+    assert_eq!(cnts, vec![21, 21, 21, 17]);
+    let gd = retyped(hh_graph(2, [4, 2, 128, 64], 3), Bf, Bf);
+    let din = hh_sparse_input(256, 0, 20, &[(18, 1.0, 0.5)], &[], &[1.0], &[(19, -120.0)]);
+    let pw = step_u32(&gd, 256, &dbf, 2, &din);
+    assert!((0..8usize).all(|i| pw[i * 4228 + 4224] == 0));
+    let vs = din.each_ref().map(Tensor::view);
+    let run_d = |dev: &Device| {
+        let p = lower(&gd, 0, &[(Rows, 256)], dev).unwrap();
+        to_f32(&open(p, &settings).unwrap().run(&vs).unwrap().remove(0))
+    };
+    assert_eq!(run_d(&dbf), run_d(&tuned(&dbf, &off)));
 }
 
 /// Narrow-tile lowering on sm_120 and sm_121.
