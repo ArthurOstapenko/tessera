@@ -1,4 +1,4 @@
-//! Modular OpenAI Realtime session driver over WebSocket.
+//! Modular OpenAI Realtime session driver.
 
 use crate::audio::{AudioFormat, AudioIn};
 use crate::dialog::{Action, Dialog};
@@ -9,6 +9,7 @@ use crate::protocol::{
     transcript_delta, transcript_done,
 };
 use crate::vad::{EnergyVad, TurnManager, TurnMarks, VadAction};
+use crate::wire::Tx;
 use serde_json::Value;
 use std::io::ErrorKind;
 use std::sync::Arc;
@@ -18,7 +19,7 @@ use tessera_http::Drain;
 use tessera_tasks::api::{
     AsrStream, DiarFrameChunk, DiarStream, Refused, StreamAsr, StreamAsrConfig, WordTimestamp,
 };
-use tessera_ws::{Message, WebSocket, WsSender};
+use tessera_ws::{Message, WebSocket};
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
@@ -166,23 +167,35 @@ impl RealtimeSession {
         (prev, finished)
     }
 
-    fn send(&mut self, tx: &WsSender, value: Value) -> std::io::Result<()> {
-        tx.send_text(&value.to_string())
+    fn send(&mut self, tx: &Tx, value: Value) -> std::io::Result<()> {
+        tx.send(value)
     }
 
-    fn send_err(&mut self, tx: &WsSender, err: ProtoError) -> std::io::Result<()> {
+    fn send_err(&mut self, tx: &Tx, err: ProtoError) -> std::io::Result<()> {
         let eid = self.next_event();
         self.send(tx, error_event(&eid, &err))
     }
 
+    /// Connects turn detection to the conversation.
+    pub fn begin(&mut self) -> std::io::Result<()> {
+        let Some(dialog) = &self.dialog else {
+            return Ok(());
+        };
+        let feedback = self.turns.semantic(dialog.semantic);
+        dialog.send(Action::Feedback(feedback))
+    }
+
+    /// Takes decoded 16 kHz mono audio.
+    pub fn hear(&mut self, pcm: &[f32], tx: &Tx) -> std::io::Result<()> {
+        self.arrived = Instant::now();
+        self.handle_pcm(pcm, None, tx)
+    }
+
     /// Runs the full WebSocket session loop until close or shutdown.
     pub fn serve(mut self, mut ws: WebSocket) {
-        let tx = ws.sender();
-        if let Some(dialog) = &self.dialog {
-            let feedback = self.turns.semantic(dialog.semantic);
-            if dialog.send(Action::Feedback(feedback)).is_err() {
-                return;
-            }
+        let tx: Tx = Arc::new(ws.sender());
+        if self.begin().is_err() {
+            return;
         }
         let _ = ws.set_read_timeout(Some(Duration::from_millis(250)));
         let _ = ws.set_write_timeout(Some(Duration::from_secs(10)));
@@ -236,7 +249,7 @@ impl RealtimeSession {
         }
     }
 
-    fn handle_text(&mut self, text: &str, tx: &WsSender) -> std::io::Result<()> {
+    fn handle_text(&mut self, text: &str, tx: &Tx) -> std::io::Result<()> {
         self.arrived = Instant::now();
         let event = match parse_client(text, self.turns.vad().unwrap_or(self.state.intent.vad())) {
             Ok(ev) => ev,
@@ -317,7 +330,7 @@ impl RealtimeSession {
         patch: SessionPatch,
         config: Option<Action>,
         event_id: Option<String>,
-        tx: &WsSender,
+        tx: &Tx,
     ) -> std::io::Result<()> {
         let mut next_asr = self.state.asr.clone();
         if let Some(lang) = patch.language {
@@ -418,7 +431,7 @@ impl RealtimeSession {
         self.send(tx, session_event(&eid, false, &self.state))
     }
 
-    fn confirm(&mut self, tx: &WsSender) -> std::io::Result<()> {
+    fn confirm(&mut self, tx: &Tx) -> std::io::Result<()> {
         let Some(start) = self.started else {
             return Ok(());
         };
@@ -436,6 +449,9 @@ impl RealtimeSession {
         if self.interrupt
             && let Some(d) = &self.dialog
         {
+            for report in tx.cut() {
+                d.send(Action::Truncate(report))?;
+            }
             d.send(Action::Interrupt)?;
         }
         Ok(())
@@ -445,7 +461,7 @@ impl RealtimeSession {
         &mut self,
         pcm: &[f32],
         event_id: &Option<String>,
-        tx: &WsSender,
+        tx: &Tx,
     ) -> std::io::Result<()> {
         if pcm.is_empty() {
             return Ok(());
@@ -500,7 +516,7 @@ impl RealtimeSession {
         &mut self,
         encoded: &str,
         event_id: Option<String>,
-        tx: &WsSender,
+        tx: &Tx,
     ) -> std::io::Result<()> {
         let pcm = match self.audio.decode_b64(encoded) {
             Ok(pcm) => pcm,
@@ -511,7 +527,16 @@ impl RealtimeSession {
                 );
             }
         };
-        let actions = match self.turns.push(&pcm) {
+        self.handle_pcm(&pcm, event_id, tx)
+    }
+
+    fn handle_pcm(
+        &mut self,
+        pcm: &[f32],
+        event_id: Option<String>,
+        tx: &Tx,
+    ) -> std::io::Result<()> {
+        let actions = match self.turns.push(pcm) {
             Ok(actions) => actions,
             Err(e) => return self.send_err(tx, ProtoError::server(e.to_string(), event_id)),
         };
@@ -571,7 +596,7 @@ impl RealtimeSession {
         &mut self,
         event_id: Option<String>,
         require_audio: bool,
-        tx: &WsSender,
+        tx: &Tx,
     ) -> std::io::Result<()> {
         let marks = self.marks.take();
         if require_audio {
@@ -681,7 +706,7 @@ impl RealtimeSession {
         Ok(())
     }
 
-    fn handle_clear(&mut self, tx: &WsSender) -> std::io::Result<()> {
+    fn handle_clear(&mut self, tx: &Tx) -> std::io::Result<()> {
         if let Some(d) = &self.dialog {
             d.send(Action::Resume)?;
         }

@@ -2820,6 +2820,18 @@
     },
     {
       "method": "POST",
+      "path": "/v1/live/sessions",
+      "workload": "live",
+      "generation": false
+    },
+    {
+      "method": null,
+      "path": "/v1/live/sessions/",
+      "workload": "live",
+      "generation": false
+    },
+    {
+      "method": "POST",
       "path": "/v1/messages",
       "workload": "llm",
       "generation": true

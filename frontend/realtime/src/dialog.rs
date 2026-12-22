@@ -6,18 +6,22 @@ use crate::prefill::Prompt;
 use crate::protocol::{ProtoError, error_event};
 use crate::vad::{self, TurnMarks};
 use crate::voice::{Event as Audio, Voice};
+use crate::wire::Tx;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io;
+use std::mem;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
-use tessera_chat::{Message, RenderOptions, ResponseEvent};
+use tessera_chat::{Message, RenderOptions, ResponseEvent, ResponseParser, ToolCall};
 use tessera_tasks::Error;
-use tessera_tasks::api::{Chat, Generator, Model, Params, Step, Tokens};
+use tessera_tasks::api::{Chat, Finish, Generator, Model, Params, Step, Tokens};
 use tessera_tasks::api::{LiveSequence, Sink, Speech};
-use tessera_ws::WsSender;
+
+/// The function that hands a request to the client.
+const DELEGATE: &str = "delegate";
 
 pub(crate) enum Action {
     Configure {
@@ -39,7 +43,29 @@ pub(crate) enum Action {
     },
     Item(Message),
     Ask(Option<String>),
+    /// Speaks this text as the assistant.
+    Say(String),
+    /// Adds to the instructions.
+    Instruct(String),
+    /// Lets the model hand requests to the client.
+    Delegate,
     Cancel(Option<String>),
+}
+
+/// Where the text of a reply comes from.
+enum Source {
+    /// The model, with instructions for this reply.
+    Model(Option<String>),
+    Given(String),
+}
+
+/// A rendered prompt, and how to read its answer.
+#[derive(Default)]
+struct Plan {
+    prompt: String,
+    ids: Vec<u32>,
+    params: Params,
+    parser: Option<ResponseParser>,
 }
 
 fn string(v: &Value, field: &str) -> Result<String, &'static str> {
@@ -173,7 +199,7 @@ impl Reply {
 pub(crate) struct Dialog {
     pub semantic: bool,
     inbox: mpsc::Sender<Event>,
-    tx: WsSender,
+    tx: Tx,
     handle: Option<std::thread::JoinHandle<()>>,
     capacity: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
@@ -194,7 +220,7 @@ impl Dialog {
     pub fn prepare(
         model: &Model,
         session: String,
-    ) -> Result<impl FnOnce(WsSender) -> io::Result<Self> + Send + 'static, Error> {
+    ) -> Result<impl FnOnce(Tx) -> io::Result<Self> + Send + 'static, Error> {
         let chat = model
             .chat
             .clone()
@@ -208,7 +234,7 @@ impl Dialog {
         let semantic = live.is_some() && chat.marks_data();
         let speech = model.speech.clone();
         let context = model.info.context;
-        Ok(move |tx: WsSender| {
+        Ok(move |tx: Tx| {
             let (inbox, rx) = mpsc::channel();
             let closed = Arc::new(AtomicBool::new(false));
             let capacity = Arc::new(AtomicUsize::new(context));
@@ -226,6 +252,7 @@ impl Dialog {
                 history: Vec::new(),
                 instructions: None,
                 tools: Vec::new(),
+                delegates: false,
                 tx: tx.clone(),
                 session,
                 serial: 0,
@@ -274,7 +301,8 @@ struct Worker {
     history: Vec<Message>,
     instructions: Option<String>,
     tools: Vec<Value>,
-    tx: WsSender,
+    delegates: bool,
+    tx: Tx,
     session: String,
     serial: u64,
     sent: u64,
@@ -289,7 +317,7 @@ impl Worker {
     fn emit(&mut self, mut v: Value) -> Result<(), Error> {
         self.sent += 1;
         v["event_id"] = json!(format!("evt_{}_reply_{}", self.session, self.sent));
-        self.tx.send_text(&v.to_string())?;
+        self.tx.send(v)?;
         Ok(())
     }
 
@@ -340,7 +368,7 @@ impl Worker {
                 if let Some(p) = prompt.score(live.as_mut(), &text)? {
                     vad::decide(&self.feedback, epoch, p);
                     self.history.push(Message::text("user", text));
-                    self.respond(None, true)?;
+                    self.respond(Source::Model(None), true)?;
                 }
             }
             Action::Transcript {
@@ -353,7 +381,7 @@ impl Worker {
                     self.handle(Action::Item(Message::text("user", text)))?;
                     if respond {
                         self.spans.commit(marks, transcribed);
-                        self.respond(None, false)?;
+                        self.respond(Source::Model(None), false)?;
                     }
                 }
             }
@@ -377,7 +405,23 @@ impl Worker {
                 }
                 self.history.push(msg);
             }
-            Action::Ask(instructions) => self.respond(instructions, false)?,
+            Action::Ask(instructions) => self.respond(Source::Model(instructions), false)?,
+            Action::Say(text) => self.respond(Source::Given(text), false)?,
+            Action::Instruct(text) => {
+                let all = self.instructions.get_or_insert_default();
+                if !all.is_empty() {
+                    all.push_str("\n\n");
+                }
+                all.push_str(&text);
+            }
+            Action::Delegate => {
+                self.delegates = true;
+                self.tools.push(json!({"type":"function","function":{
+                    "name": DELEGATE,
+                    "description": "Hands the user's request to the agent that does the work. Say one short sentence in the same turn. The result comes later.",
+                    "parameters": {"type":"object","properties":{}},
+                }}));
+            }
         }
         Ok(())
     }
@@ -411,7 +455,7 @@ impl Worker {
         self.emit(json!({"type":"response.created","response":{"id":id,"object":"realtime.response","status":"in_progress","output":[]}}))
     }
 
-    fn respond(&mut self, instructions: Option<String>, mut tentative: bool) -> Result<(), Error> {
+    fn respond(&mut self, source: Source, mut tentative: bool) -> Result<(), Error> {
         self.serial += 1;
         let id = format!("resp_{}_{}", self.session, self.serial);
         if tentative {
@@ -420,7 +464,7 @@ impl Worker {
             self.created(&id)?;
         }
         self.spans.start();
-        let result = self.answer(&id, instructions, &mut tentative);
+        let result = self.answer(&id, source, &mut tentative);
         if self.closed.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -534,12 +578,7 @@ impl Worker {
         Ok((voice, spoken))
     }
 
-    fn answer(
-        &mut self,
-        id: &str,
-        instructions: Option<String>,
-        tentative: &mut bool,
-    ) -> Result<&'static str, Error> {
+    fn plan(&mut self, instructions: Option<String>) -> Result<Plan, Error> {
         let options = RenderOptions {
             think: Some(false),
             tools: &self.tools,
@@ -579,9 +618,70 @@ impl Worker {
             thinking_budget: skip.and_then(|(_, b)| b),
             ..Default::default()
         };
-        let mut stream = parser
-            .as_ref()
-            .map(|p| p.stream_with(tools, params.starts_thinking, params.starts_content));
+        Ok(Plan {
+            prompt,
+            ids,
+            params,
+            parser,
+        })
+    }
+
+    /// Function calls of a whole answer, with ids.
+    fn calls(&self, id: &str, raw: &str, plan: &Plan) -> Result<Vec<ToolCall>, Error> {
+        let Some(p) = &plan.parser else {
+            return Ok(Vec::new());
+        };
+        let starts = (p.starts_thinking(&plan.prompt), p.starts_content(&plan.prompt));
+        let mut calls = p.parse_in(raw, true, starts.0, starts.1, true).tool_calls;
+        for (index, call) in calls.iter_mut().enumerate() {
+            let name = &call.function.name;
+            if !self.tools.iter().any(|t| t["function"]["name"] == *name) {
+                return Err("undeclared function call".into());
+            }
+            call.id = Some(format!("call_{id}_{index}"));
+        }
+        Ok(calls)
+    }
+
+    /// The event that tells the client about `call`.
+    fn called(&self, id: &str, index: usize, call: &ToolCall) -> Value {
+        let (name, call_id) = (&call.function.name, &call.id);
+        if self.delegates && name == DELEGATE {
+            return json!({"type":"response.delegated","call_id":call_id});
+        }
+        json!({"type":"response.function_call_arguments.done","response_id":id,"item_id":call_id,"output_index":index,"call_id":call_id,"name":name,"arguments":call.function.arguments.to_string()})
+    }
+
+    /// Records a reply. A delegated call gets its answer now.
+    fn record(&mut self, msg: Message) {
+        let calls = msg.tool_calls.iter().flatten();
+        let handed: Vec<_> = calls
+            .filter(|c| self.delegates && c.function.name == DELEGATE)
+            .map(|c| c.id.clone())
+            .collect();
+        self.history.push(msg);
+        for id in handed {
+            let mut note = Message::text("tool", "The agent has started. Its result comes later.");
+            note.tool_call_id = id;
+            self.history.push(note);
+        }
+    }
+
+    fn answer(
+        &mut self,
+        id: &str,
+        source: Source,
+        tentative: &mut bool,
+    ) -> Result<&'static str, Error> {
+        let (mut plan, given) = match source {
+            Source::Model(instructions) => (self.plan(instructions)?, None),
+            Source::Given(text) => (Plan::default(), Some(text)),
+        };
+        let tools = given.is_none() && !self.tools.is_empty();
+        let mut calls = Vec::new();
+        let mut stream = plan.parser.as_ref().map(|p| {
+            p.stream_with(tools, plan.params.starts_thinking, plan.params.starts_content)
+        });
         let serial = self.serial;
         let running = Arc::new(AtomicBool::new(true));
         let reply = Reply {
@@ -590,8 +690,17 @@ impl Worker {
             active: running.clone(),
         };
         let closed = self.closed.clone();
-        let sink: Sink = Box::new(move |step| !closed.load(Ordering::Acquire) && reply.push(step));
-        if let Some(live) = &mut self.live {
+        let mut sink: Sink =
+            Box::new(move |step| !closed.load(Ordering::Acquire) && reply.push(step));
+        let (ids, params) = (mem::take(&mut plan.ids), mem::take(&mut plan.params));
+        if let Some(text) = given {
+            sink(Step::Done {
+                text,
+                finish: Finish::Stop,
+                tokens: 0,
+                cached: 0,
+            });
+        } else if let Some(live) = &mut self.live {
             live.set(ids)?;
             live.generate(params, sink)?;
         } else {
@@ -665,6 +774,10 @@ impl Worker {
                     if let Some(live) = &mut self.live {
                         live.cancel()?;
                     }
+                    let queued = self.pending.len();
+                    self.pending.retain(|a| !matches!(a, Action::Say(_)));
+                    let dropped = queued - self.pending.len();
+                    self.capacity.fetch_add(dropped, Ordering::Relaxed);
                     break 'turn "cancelled";
                 }
                 Event::Audio(n, event) if n == serial => {
@@ -769,11 +882,24 @@ impl Worker {
             }
             if let Some(finish) = done {
                 self.spans.generated();
-                let status = if finish == tessera_tasks::api::Finish::Stop {
+                let status = if finish == Finish::Stop {
                     "completed"
                 } else {
                     "incomplete"
                 };
+                if tools && finish == Finish::Stop {
+                    match self.calls(id, &raw, &plan) {
+                        Ok(found) => calls = found,
+                        Err(e) => {
+                            failure = Some(e);
+                            break 'turn "failed";
+                        }
+                    }
+                    for (index, call) in calls.iter().enumerate() {
+                        let event = self.called(id, index, call);
+                        self.put(&mut held, *tentative, event, 0, 0)?;
+                    }
+                }
                 if let Some(v) = voice.as_mut() {
                     if let Err(e) = v.finish() {
                         failure = Some(e);
@@ -811,39 +937,11 @@ impl Worker {
             self.emit(json!({"type":"response.output_text.done","response_id":id,"item_id":item,"output_index":0,"content_index":0,"text":text}))?;
         }
         let mut msg = Message::text("assistant", text);
-        if tools
-            && status == "completed"
-            && let Some(p) = parser
-        {
-            let mut calls = p
-                .parse_in(
-                    &raw,
-                    true,
-                    p.starts_thinking(&prompt),
-                    p.starts_content(&prompt),
-                    true,
-                )
-                .tool_calls;
-            if calls.iter().any(|call| {
-                !self
-                    .tools
-                    .iter()
-                    .any(|t| t["function"]["name"] == call.function.name)
-            }) {
-                return Err("undeclared function call".into());
-            }
-            for (index, call) in calls.iter_mut().enumerate() {
-                let name = &call.function.name;
-                let call_id = format!("call_{id}_{index}");
-                call.id = Some(call_id.clone());
-                self.emit(json!({"type":"response.function_call_arguments.done","response_id":id,"item_id":call_id,"output_index":index,"call_id":call_id,"name":name,"arguments":call.function.arguments.to_string()}))?;
-            }
-            if !calls.is_empty() {
-                msg.tool_calls = Some(calls);
-            }
+        if !calls.is_empty() {
+            msg.tool_calls = Some(calls);
         }
         if msg.tool_calls.is_some() || msg.content.as_ref().is_some_and(|t| !t.is_empty()) {
-            self.history.push(msg);
+            self.record(msg);
         }
         Ok(status)
     }

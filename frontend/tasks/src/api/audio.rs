@@ -96,6 +96,11 @@ pub trait Speech: Send + Sync {
         Err("this speech model cannot yield to ASR".into())
     }
 
+    /// Whether `open_clauses` accepts this voice name.
+    fn has_voice(&self, _name: &str) -> bool {
+        false
+    }
+
     /// Reserves a slot for clauses in a stored voice.
     fn open_clauses(
         &self,

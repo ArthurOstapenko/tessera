@@ -2,13 +2,17 @@
 
 tessera_automod::dir!("src", private);
 
+pub use live::{close as close_live, create as create_live};
 pub use nemotron::{Extras, Opened, OpenedDiarize, open, open_diarize};
 
+use dialog::Dialog;
 use protocol::SessionIntent;
 use serde_json::json;
 use session::RealtimeSession;
+use std::io;
+use std::sync::Arc;
 use tessera_http::{Body, Request, Response};
-use tessera_tasks::api::{Model, Refused, StreamAsrConfig};
+use tessera_tasks::api::{Model, Refused, StreamAsr, StreamAsrConfig};
 use tessera_ws::WebSocket;
 
 const MAX_WS_MSG: usize = 32 << 20;
@@ -25,6 +29,38 @@ fn error_response(status: u16, kind: &str, message: &str, param: Option<&str>) -
             }
         }),
     )
+}
+
+/// Starts a prepared conversation with its client.
+type Start = Box<dyn FnOnce(wire::Tx) -> io::Result<Dialog> + Send>;
+
+/// Opens a session, and the start of its conversation.
+fn open_session(
+    model: &Model,
+    asr: &Arc<dyn StreamAsr>,
+    name: String,
+    intent: SessionIntent,
+    config: StreamAsrConfig,
+    speaker_diarization: bool,
+) -> Result<(RealtimeSession, Option<Start>), Response> {
+    let opened = RealtimeSession::open(asr.clone(), name, intent, config, speaker_diarization);
+    let session = opened.map_err(|e| match e.downcast_ref::<Refused>() {
+        Some(r) => error_response(400, "InvalidRequestError", &r.0, Some(r.1)),
+        None => error_response(500, "ServerError", &e.to_string(), None),
+    })?;
+    if intent != SessionIntent::Conversation || model.generator.is_none() {
+        return Ok((session, None));
+    }
+    let start = Dialog::prepare(model, session.id().to_owned()).map_err(|e| {
+        let msg = e.to_string();
+        let (status, kind) = if msg.contains("no free slot") {
+            (503, "ServiceUnavailableError")
+        } else {
+            (400, "InvalidRequestError")
+        };
+        error_response(status, kind, &msg, None)
+    })?;
+    Ok((session, Some(Box::new(start))))
 }
 
 /// Routes `GET /v1/realtime` WebSocket upgrade requests for `model`.
@@ -113,36 +149,17 @@ pub fn route(model: &Model, req: &Request) -> Response {
             );
         }
     };
-    let mut sess = match RealtimeSession::open(
-        asr.clone(),
+    let opened = open_session(
+        model,
+        asr,
         session_model,
         intent,
         config,
         speaker_diarization,
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            if let Some(r) = e.downcast_ref::<Refused>() {
-                return error_response(400, "InvalidRequestError", &r.0, Some(r.1));
-            }
-            return error_response(500, "ServerError", &e.to_string(), None);
-        }
-    };
-    let start = if intent == SessionIntent::Conversation && model.generator.is_some() {
-        match dialog::Dialog::prepare(model, sess.id().to_owned()) {
-            Ok(start) => Some(start),
-            Err(e) => {
-                let msg = e.to_string();
-                let (status, kind) = if msg.contains("no free slot") {
-                    (503, "ServiceUnavailableError")
-                } else {
-                    (400, "InvalidRequestError")
-                };
-                return error_response(status, kind, &msg, None);
-            }
-        }
-    } else {
-        None
+    );
+    let (mut sess, start) = match opened {
+        Ok(opened) => opened,
+        Err(refusal) => return refusal,
     };
     Response {
         status: 101,
@@ -151,7 +168,7 @@ pub fn route(model: &Model, req: &Request) -> Response {
             run: Box::new(move |stream, buf| {
                 if let Ok(socket) = WebSocket::server(stream, buf, MAX_WS_MSG) {
                     if let Some(start) = start {
-                        match start(socket.sender()) {
+                        match start(Arc::new(socket.sender())) {
                             Ok(dialog) => sess.dialog = Some(dialog),
                             Err(_) => {
                                 let _ = socket.sender().close(1011, "failed to start conversation");

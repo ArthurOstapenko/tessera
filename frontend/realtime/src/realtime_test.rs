@@ -141,7 +141,7 @@ impl Chat for Mock {
             .collect())
     }
 }
-struct Answers(std::sync::mpsc::Sender<(Vec<u32>, Sink)>, bool);
+pub(crate) struct Answers(pub std::sync::mpsc::Sender<(Vec<u32>, Sink)>, pub bool);
 impl Generator for Answers {
     fn generate(&self, prompt: Vec<u32>, _: Params, sink: Sink) -> Result<(), Error> {
         self.0
@@ -179,7 +179,7 @@ fn start_ws(stub: Arc<Mock>, supplied: Option<Model>) -> TcpStream {
     assert!(head.starts_with(b"HTTP/1.1 101 "));
     s
 }
-fn model(stub: Arc<Mock>) -> Model {
+pub(crate) fn model(stub: Arc<Mock>) -> Model {
     let info = Info {
         name: "m".into(),
         context: 1024,
@@ -196,7 +196,7 @@ fn tok(id: u32, text: &str) -> Step {
         text: text.into(),
     }
 }
-fn done_step(text: &str) -> Step {
+pub(crate) fn done_step(text: &str) -> Step {
     Step::Done {
         text: text.into(),
         finish: Finish::Stop,
@@ -418,7 +418,7 @@ fn find<'a>(evs: &'a [Value], ty: &str) -> &'a Value {
         .find(|e| e["type"] == ty)
         .unwrap_or_else(|| panic!("{ty} missing"))
 }
-fn prompt(ids: Vec<u32>) -> String {
+pub(crate) fn prompt(ids: Vec<u32>) -> String {
     ids.into_iter().map(|c| c as u8 as char).collect()
 }
 
