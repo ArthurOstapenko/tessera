@@ -923,6 +923,57 @@ TESSERA_FN void mk_tc_fast(
     }
 }
 
+TESSERA_FN float mk_ld_e(const u8* p, u64 idx, bool bf16) {
+    return bf16 ? __uint_as_float(u32(__ldg(reinterpret_cast<const u16*>(p) + idx)) << 16u)
+                : __ldg(reinterpret_cast<const float*>(p) + idx);
+}
+TESSERA_FN float2 mk_ld_e2(const u8* p, u64 idx, bool bf16) {
+    if ((idx & 1ull) != 0ull) return make_float2(mk_ld_e(p, idx, bf16), mk_ld_e(p, idx + 1ull, bf16));
+    if (!bf16) return __ldg(reinterpret_cast<const float2*>(reinterpret_cast<const float*>(p) + idx));
+    u32 h = __ldg(reinterpret_cast<const u32*>(reinterpret_cast<const u16*>(p) + idx));
+    return make_float2(__uint_as_float(h << 16u), __uint_as_float(h & 0xFFFF0000u));
+}
+TESSERA_FN void mk_st_e(u8* p, u64 idx, float v, bool bf16) {
+    if (bf16) reinterpret_cast<u16*>(p)[idx] = mma::f32_to_bf16(v);
+    else reinterpret_cast<float*>(p)[idx] = v;
+}
+TESSERA_FN void mk_st_e2(u8* p, u64 idx, float v0, float v1, bool bf16) {
+    if ((idx & 1ull) != 0ull) { mk_st_e(p, idx, v0, bf16); mk_st_e(p, idx + 1ull, v1, bf16); return; }
+    if (bf16) *reinterpret_cast<u32*>(reinterpret_cast<u16*>(p) + idx) = mma::f32x2_to_bf16x2(v0, v1);
+    else *reinterpret_cast<float2*>(reinterpret_cast<float*>(p) + idx) = make_float2(v0, v1);
+}
+TESSERA_FN uint2 mk_ld_sm2(const u32* s, u32 w, u32 sh) {
+    if (sh == 0u) return make_uint2(s[w], s[w + 1u]);
+    u32 a = s[w], b = s[w + 1u], c = s[w + 2u];
+    return make_uint2(__funnelshift_r(a, b, sh), __funnelshift_r(b, c, sh));
+}
+TESSERA_FN float2 mk_scale2(float2 v, float sc) { return make_float2(v.x * sc, v.y * sc); }
+TESSERA_FN float mk_dot4(float a, float2 w0, float2 w1, float4 x) {
+    return fmaf(w0.x, x.x, fmaf(w0.y, x.y, fmaf(w1.x, x.z, fmaf(w1.y, x.w, a))));
+}
+TESSERA_FN float mk_dot8(float a, uint2 qw, float sc, float4 xa, float4 xb) {
+    a = mk_dot4(a, mk_scale2(mma::w8x2_to_f32x2(qw.x), sc),
+                mk_scale2(mma::w8x2_to_f32x2(qw.x >> 16u), sc), xa);
+    return mk_dot4(a, mk_scale2(mma::w8x2_to_f32x2(qw.y), sc),
+                   mk_scale2(mma::w8x2_to_f32x2(qw.y >> 16u), sc), xb);
+}
+TESSERA_FN float4 mk_ld_x4_bf16(const u16* __restrict__ p) {
+    uint2 h = __ldg(reinterpret_cast<const uint2*>(p));
+    return make_float4(__uint_as_float(h.x << 16u), __uint_as_float(h.x & 0xFFFF0000u),
+                       __uint_as_float(h.y << 16u), __uint_as_float(h.y & 0xFFFF0000u));
+}
+TESSERA_FN void mk_ld_x8_bf16(const u16* __restrict__ p, float4& a, float4& b) {
+    uint4 h = __ldg(reinterpret_cast<const uint4*>(p));
+    a = make_float4(__uint_as_float(h.x << 16u), __uint_as_float(h.x & 0xFFFF0000u),
+                    __uint_as_float(h.y << 16u), __uint_as_float(h.y & 0xFFFF0000u));
+    b = make_float4(__uint_as_float(h.z << 16u), __uint_as_float(h.z & 0xFFFF0000u),
+                    __uint_as_float(h.w << 16u), __uint_as_float(h.w & 0xFFFF0000u));
+}
+TESSERA_FN void mk_ld_x8_any(const u8* __restrict__ base, u64 off, bool bf16, float4& a, float4& b) {
+    if (bf16) mk_ld_x8_bf16(reinterpret_cast<const u16*>(base) + off, a, b);
+    else { const float* xf = reinterpret_cast<const float*>(base) + off; a = *reinterpret_cast<const float4*>(xf); b = *reinterpret_cast<const float4*>(xf + 4u); }
+}
+
 }  // namespace
 
 #endif

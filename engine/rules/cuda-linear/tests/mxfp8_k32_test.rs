@@ -289,6 +289,25 @@ fn mxfp8_k32_guards() {
             assert_eq!(p.steps[0].rule, "cuda_hc_up_mix_mxfp8");
         }
     }
+    // Odd H=63 selects short HC, rejects M=5 and MM.
+    let g_odd63 = hc_up_graph(4, 63, 256, false, None);
+    let dev_hc = dev.clone().favoring("cuda_hc_up_mix_mxfp8");
+    for (m, want) in [(1u64, "mk_hc_s1"), (4u64, "mk_hc_s4")] {
+        let p = lower(&g_odd63, 0, &[(Rows, m)], &dev_hc).expect("lower odd h=63");
+        assert_eq!(p.steps[0].rule, "cuda_hc_up_mix_mxfp8");
+        assert_eq!(step_entry(&p.steps[0]), want);
+    }
+    let p_odd5 = lower(&g_odd63, 0, &[(Rows, 5)], &dev_hc).expect("lower odd h=63 m=5");
+    assert!(
+        p_odd5
+            .steps
+            .iter()
+            .all(|s| s.rule != "cuda_hc_up_mix_mxfp8")
+    );
+    let g_mm_odd63 = mm_graph(63, 320, None);
+    let dev_mm = dev.clone().favoring("cuda_mm_mxfp8_k32");
+    let p_mm_odd = lower(&g_mm_odd63, 0, &[(Rows, 1)], &dev_mm).expect("lower odd mm n=63");
+    assert!(p_mm_odd.steps.iter().all(|s| s.rule != "cuda_mm_mxfp8_k32"));
     // Non-weighed Entry inputs never lower to mxfp8 k32 rules.
     let m1 = Model::new(vec![Dim::bounded(Rows, 64)]);
     let [d, hn, up] = m1.entry(
@@ -398,6 +417,68 @@ fn hc_up_mxfp8_parity() {
             tol,
             ("mxint8", knobs, Some(entry)),
         );
+    }
+    // Short-K (<=256) 2-col-per-warp fast path, including odd out_cols alignment.
+    let g_odd = hc_up_graph(4, 63, 256, false, None);
+    let g_odd_bf = hc_up_graph_batch(4, 63, 256, false, None, DType::Bf16);
+    for (m, entry) in [(1usize, "mk_hc_s1"), (4, "mk_hc_s4")] {
+        for form in ["mxfp8", "mxint8"] {
+            let c = (Compute::Bf16, false, 400 + m as u64);
+            check_k32(
+                &s,
+                &g_odd,
+                rule,
+                (m, 252, &[256, 252]),
+                c,
+                tol,
+                (form, &[], Some(entry)),
+            );
+            let (mx, mut rng) = (named(form).unwrap(), Noise(420 + m as u64));
+            let mut f32s = |n, sc: f32| -> Vec<f32> { (0..n).map(|_| rng.draw() * sc).collect() };
+            let (xr, hnr, wr) = (
+                f32s(m * 256, 0.5),
+                f32s(m * 252, 0.5),
+                f32s(252 * 256, 0.25),
+            );
+            let w_t = Tensor::f32(vec![252, 256], mx.roundtrip(&wr));
+            let ins_f = [
+                Tensor::f32(vec![m, 256], BF16_FORM.roundtrip(&xr)),
+                Tensor::f32(vec![m, 252], BF16_FORM.roundtrip(&hnr)),
+            ];
+            let ins_b = [
+                act_in(vec![m, 256], &xr, true),
+                act_in(vec![m, 252], &hnr, true),
+            ];
+            let pins = Pins::default()
+                .activations(BF16_FORM)
+                .outputs(BF16_FORM)
+                .pin("up", mx);
+            let dev = Device::guess(&s)
+                .pinned(pins)
+                .with_compute(Compute::Bf16)
+                .favoring(rule.1);
+            let plan = lower(&g_odd_bf, 0, &[(Rows, m as u64)], &dev).expect("lower odd bf16");
+            let st = &plan.steps[0];
+            assert_eq!(
+                (plan.steps.len(), st.rule, step_entry(st)),
+                (1, rule.1, entry)
+            );
+            let fl = st.kernel.launches(st)[0]
+                .args
+                .last()
+                .and_then(|a| a.u32())
+                .unwrap();
+            assert_eq!(fl & 7, 7, "odd bf16 flags {form} m={m}");
+            let want = ref_out(&g_odd, std::slice::from_ref(&w_t), &ins_f);
+            let got = gpu_out(plan, &s, &[&w_t], &ins_b);
+            assert_close(
+                &want,
+                &got,
+                0.995,
+                tol[0],
+                &format!("odd bf16 {form} m={m}"),
+            );
+        }
     }
     let paired = hc_up_graph(4, 64, 320, false, Some(2));
     check_k32(
