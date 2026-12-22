@@ -321,6 +321,28 @@ impl Held {
         )
     }
 
+    /// Recurrent kept metadata when every kept slot is copyable.
+    pub fn kept_state_meta(
+        plan: &Plan,
+        page: usize,
+    ) -> Option<Vec<(u32, u32, usize, &'static str)>> {
+        plan.table?;
+        let mut out = Vec::new();
+        for (&(id, s), i) in plan.kept.iter().zip(&plan.kept_info) {
+            if i.context > 1 && i.page_rows as usize == page {
+                continue;
+            }
+            if i.context != 1 {
+                return None;
+            }
+            let bytes = s.form.bytes(i.width as usize);
+            if bytes > 0 {
+                out.push((id, i.width, bytes, s.form.name()));
+            }
+        }
+        Some(out)
+    }
+
     fn page_spans(
         &self,
         plan: &Plan,

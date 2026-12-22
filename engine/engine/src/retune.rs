@@ -104,7 +104,7 @@ impl Engine {
             .as_ref()
             .unwrap_or_else(|| self.runner.plan());
         let local_ready = !(staged
-            || self.disk.is_some()
+            || self.kv_store.is_some()
             || pins_changed
             || kept_changed
             || has_resident(active)

@@ -5,7 +5,7 @@ use crate::{Asks, Engine, Error, Head, Hooks, Place, Row, VisualPrompt};
 use tessera_engine_comm::{Backed, HostPool, Transport};
 use tessera_engine_hooks as hooks;
 use tessera_graph::{Bf16, Graph};
-use tessera_kv::{DiskKv, DiskMsg, KvConfig, StoreStats, decode_msg};
+use tessera_kv::{KvConfig, KvMsg, KvStore, StoreStats, decode_msg};
 use tessera_lower::{Recipe, Settings, Wants};
 use tessera_run::{Profile, Ranks, Run};
 
@@ -104,7 +104,7 @@ impl Engine {
                 Heard::Tune(ask) => return Ok(Some(ask)),
             };
             if let Some(d) = decode_msg(&told) {
-                let _ = self.disk_exec(d, false)?;
+                let _ = self.kv_exec(d, false)?;
                 continue;
             }
             if told.is_empty() {
@@ -731,54 +731,80 @@ impl Engine {
     pub fn set_kv_store(&mut self, cfg: &KvConfig) -> Result<(), Error> {
         if cfg.disabled || cfg.tiers.is_empty() {
             self.runner.stash_host_kv(None);
-            self.disk = None;
+            self.kv_store = None;
             return Ok(());
         }
-        if self.stateful {
+        if self.stateful && self.ring_chunk > 0 {
             return Err(Error::Stateful);
         }
         let page = self.lanes.as_ref().map(|l| l.page).ok_or(Error::RowPlace)?;
         self.ensure_kept_plan()?;
-        if let Some(host_pages) = self.pool_pages(cfg)
+        if !self.stateful
+            && let Some(host_pages) = self.pool_pages(cfg)
             && self.open_host_pool(host_pages, page)?
         {
             let lanes = self.lanes.as_mut().expect("lanes");
             lanes.enable_tier(host_pages, Box::new(tessera_kv::Aged::default()));
-            self.disk = None;
+            self.kv_store = None;
             return Ok(());
         }
         self.runner.stash_host_kv(None);
         let (r, n) = (self.runner.plan().rank, self.runner.plan().ranks);
         let meta = self.runner.kept_page_meta(page).ok_or(Error::RowPlace)?;
-        let d = DiskKv::open_config(cfg, r, n, page, &meta).ok_or(Error::RowPlace)?;
+        let d = if self.stateful {
+            let smeta = self.runner.kept_state_meta(page).ok_or(Error::Stateful)?;
+            if smeta.is_empty() {
+                return Err(Error::Stateful);
+            }
+            KvStore::open_stateful(cfg, r, n, page, &meta, &smeta).ok_or(Error::RowPlace)?
+        } else {
+            KvStore::open_config(cfg, r, n, page, &meta).ok_or(Error::RowPlace)?
+        };
         let mut d = d.map_err(Error::Store)?;
         let mut recipe = self.device.recipe();
         recipe.sums = self.sums.clone();
         use tessera_engine_hooks::recipe_key::recipe_words;
         d.reseed(recipe_words(&recipe, &self.graph).as_deref());
-        self.disk = Some(d);
+        self.kv_store = Some(d);
         Ok(())
     }
 
-    /// Disk KV cache stats, if a store is attached.
+    /// KV store stats, if a store is attached.
     pub fn kv_store_stats(&self) -> Option<StoreStats> {
-        self.disk.as_ref().map(DiskKv::stats)
+        self.kv_store.as_ref().map(KvStore::stats)
     }
 
-    /// Runs a disk cache op locally, broadcasting when `lead`.
-    pub(crate) fn disk_exec(&mut self, msg: DiskMsg, lead: bool) -> Result<usize, Error> {
+    /// Runs a KV store op locally, broadcasting when `lead`.
+    pub(crate) fn kv_exec(&mut self, msg: KvMsg, lead: bool) -> Result<usize, Error> {
         self.pending_state_ops.as_ref().ok_or(Error::Wire)?;
-        if msg.is_empty() || self.disk.is_none() {
+        if msg.is_empty() || self.kv_store.is_none() {
             return Ok(0);
         }
-        if matches!(msg, DiskMsg::Save(_) | DiskMsg::Load(_)) {
+        if !matches!(msg, KvMsg::Prefix(_)) {
             self.ensure_kept_plan()?;
         }
         if lead && self.is_lead() {
             let _ = self.told(&msg.encode())?;
         }
-        let (disk, run) = (self.disk.as_mut().expect("disk"), &mut self.runner);
-        let (mine, sync) = disk.exec(&msg, Error::Store, |up, p, g, b| {
+        let (store, run) = (self.kv_store.as_mut().expect("kv_store"), &mut self.runner);
+        match &msg {
+            KvMsg::SaveState(key, slot, snap) => {
+                let mut buf = vec![0u8; store.state_bytes()];
+                let snap_opt = (*snap != u32::MAX).then_some(*snap);
+                if run.download_state(*slot, snap_opt, &mut buf)? {
+                    let _ = store.save_state(*key, &buf).map_err(Error::Store)?;
+                }
+                return Ok(0);
+            }
+            KvMsg::LoadState(key, slot) => {
+                let mut buf = vec![0u8; store.state_bytes()];
+                let loaded = store.load_state(*key, &mut buf).map_err(Error::Store)?;
+                let ok = loaded && run.upload_state(*slot, &buf)?;
+                return self.sync_min(usize::from(ok));
+            }
+            _ => {}
+        }
+        let (mine, sync) = store.exec(&msg, Error::Store, |up, p, g, b| {
             let ok = if up {
                 run.upload_kept_pages(p, g, b)?
             } else {
@@ -792,7 +818,7 @@ impl Engine {
         self.sync_min(mine as usize)
     }
 
-    /// Restores extra prefix pages from the KV store past `skip`.
+    /// Restores extra prefix pages (and recurrent state) past `skip`.
     pub(crate) fn restore_kv(
         &mut self,
         kept: Option<&mut Kept>,
@@ -801,11 +827,11 @@ impl Engine {
         skip: usize,
         lead: bool,
     ) -> Result<usize, Error> {
-        let Some(d) = self.disk.as_ref() else {
+        let Some(d) = self.kv_store.as_ref() else {
             return Ok(skip);
         };
         let (page, (vram, keys)) = (d.page, d.missing_keys(tokens, skip));
-        let hit = self.disk_exec(DiskMsg::Prefix(keys.clone()), lead)?;
+        let hit = self.kv_exec(KvMsg::Prefix(keys.clone()), lead)?;
         let Some(kept) = kept.filter(|_| hit > 0) else {
             return Ok(skip);
         };
@@ -815,10 +841,25 @@ impl Engine {
         let Some(pages) = kept.pages(slot).map(<[u32]>::to_vec) else {
             return Ok(skip);
         };
-        let pairs = DiskKv::load_pairs_slice(&pages, keys, vram, hit);
-        let loaded = self.disk_exec(DiskMsg::Load(pairs), lead)?;
+        let pairs = KvStore::load_pairs_slice(&pages, keys, vram, hit);
+        let loaded = self.kv_exec(KvMsg::Load(pairs), lead)?;
         if let Some(lanes) = &mut self.lanes {
             lanes.set(slot, &pages);
+        }
+        if loaded == 0 {
+            return Ok(skip);
+        }
+        if self.stateful {
+            let Some(bkey) = self
+                .kv_store
+                .as_ref()
+                .and_then(|d| d.boundary_key(tokens, vram + loaded))
+            else {
+                return Ok(skip);
+            };
+            if self.kv_exec(KvMsg::LoadState(bkey, slot), lead)? == 0 {
+                return Ok(skip);
+            }
         }
         Ok((vram + loaded) * page)
     }
@@ -874,12 +915,12 @@ impl Engine {
         vram: usize,
         count: usize,
     ) -> Result<usize, Error> {
-        if self.disk.is_none() {
+        if self.kv_store.is_none() {
             return Ok(0);
         }
         self.ensure_kept_plan()?;
-        let (disk, run) = (self.disk.as_mut().expect("disk"), &mut self.runner);
-        disk.load_pages_for(pages, tokens, vram, count, Error::Store, |p, g, b| {
+        let (store, run) = (self.kv_store.as_mut().expect("kv_store"), &mut self.runner);
+        store.load_pages_for(pages, tokens, vram, count, Error::Store, |p, g, b| {
             run.upload_kept_pages(p, g, b)?
                 .then_some(())
                 .ok_or(Error::RowPlace)

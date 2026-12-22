@@ -194,7 +194,7 @@ pub struct Engine {
     ple_guard: Option<tessera_run::sizer::PleGuard>,
     /// Per-slot pre-encoded visual prompt state for multimodal models.
     slot_visual: Vec<Option<VisualPrompt>>,
-    disk: Option<tessera_kv::DiskKv>,
+    kv_store: Option<tessera_kv::KvStore>,
     /// Whether slots carry state that a kept prefix cannot restore.
     stateful: bool,
     recurrent: bool,
@@ -430,7 +430,7 @@ impl Engine {
             ple: None,
             ple_guard: None,
             slot_visual: vec![None; slots],
-            disk: None,
+            kv_store: None,
             pending_copies: Vec::new(),
             pending_state_ops: Some(Vec::new()),
             stateful,

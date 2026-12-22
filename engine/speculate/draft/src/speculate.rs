@@ -42,7 +42,7 @@ pub struct DraftCore {
     pub profile: Option<u64>,
     pub launches: u64,
     pub label: &'static str,
-    pub disk: Option<tessera_kv::DiskKv>,
+    pub disk: Option<tessera_kv::KvStore>,
     pub(crate) pressure_steps: u32,
     pub managed_pool: bool,
     pub(crate) solo_ctx: Option<usize>,

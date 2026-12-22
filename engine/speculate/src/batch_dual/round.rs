@@ -363,11 +363,26 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
         let chunk = self.core.prefill_cap(!self.active.is_empty());
         let split_cfg = (chunk, yoco_pad, tail);
         let target = &*self.core.target;
+        let kv_page = (target.stateful() && target.has_kv_store())
+            .then(|| target.lanes().map(|l| l.page))
+            .flatten()
+            .unwrap_or(0);
+        let split_for = |n: usize, start_pos: usize, pos: usize| {
+            let base = yoco_tail_split(n, start_pos, pos, split_cfg);
+            if kv_page > 0 && n > kv_page {
+                let last_page = (n.saturating_sub(1) / kv_page) * kv_page;
+                let aligned = n - last_page;
+                if pos < last_page && (base == 0 || aligned < base) {
+                    return aligned;
+                }
+            }
+            base
+        };
         let (rows, packed) = pack_prefill_capped(
             &mut self.prefilling,
             chunk,
             |slot| target.bounded_chunk_cap(slot).unwrap_or(usize::MAX),
-            |s| yoco_tail_split(s.request.tokens.len(), s.start_pos, s.pos, split_cfg),
+            |s| split_for(s.request.tokens.len(), s.start_pos, s.pos),
             |s| (s.slot, s.pos, s.request.tokens.len(), D::fast(s)),
             |s| &s.request.tokens,
         );

@@ -35,7 +35,7 @@ impl MtpDrafter {
             .runner
             .kept_page_meta(page)
             .ok_or(Error::RowPlace)?;
-        let d = tessera_kv::DiskKv::open_config(cfg, r, n, page, &meta).ok_or(Error::RowPlace)?;
+        let d = tessera_kv::KvStore::open_config(cfg, r, n, page, &meta).ok_or(Error::RowPlace)?;
         self.core.disk = Some(d.map_err(Error::Store)?);
         Ok(())
     }

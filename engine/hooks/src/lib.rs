@@ -701,6 +701,20 @@ pub trait Hooks {
     ) -> Result<usize, Error>;
     /// Writes a finished slot's pages to the KV store.
     fn spill_kv(&mut self, kept: Option<&Kept>, slot: u32, history: &[u32], lead: bool);
+    /// Writes a stateful slot's KV pages and recurrent state snapshots.
+    fn spill_stateful_kv(
+        &mut self,
+        _kept: Option<&Kept>,
+        _slot: u32,
+        _history: &[u32],
+        _snaps: &[(usize, u32)],
+        _lead: bool,
+    ) {
+    }
+    /// Whether this target carries an attached KV store.
+    fn has_kv_store(&self) -> bool {
+        false
+    }
     /// Synchronizes the minimum of `value` across all ranks.
     fn sync_min(&mut self, value: usize) -> Result<usize, Error> {
         Ok(value)
@@ -718,6 +732,10 @@ pub trait Hooks {
         _count: usize,
     ) -> Result<usize, Error> {
         Ok(0)
+    }
+    /// Loads recurrent state for `pages` of `tokens` into `slot`.
+    fn load_kv_state(&mut self, _slot: u32, _tokens: &[u32], _pages: usize) -> Result<bool, Error> {
+        Ok(false)
     }
     /// Local prefill step appending kept state only.
     fn fill_local(&mut self, rows: &[Row]) -> Result<(), Error>;

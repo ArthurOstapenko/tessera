@@ -830,28 +830,33 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         } else {
             r.draft.slot_floor[adopt.source_slot as usize]
         };
-        let skip = match r.core.restore_store(slot, &tokens[..limit], adopt.skip) {
-            Ok(s) => s,
-            Err(err) => {
-                if follower {
-                    r.core.drop_follower(slot);
-                }
-                return Err(err);
-            }
-        };
-        if skip == 0 {
-            r.core.target.reset_bounded(slot);
-        }
+        let adopt_skip = adopt.skip;
         let adopted = r
             .draft
             .snaps
-            .adopt(&mut *r.core.target, slot, adopt, &tokens[..skip]);
+            .adopt(&mut *r.core.target, slot, adopt, &tokens[..adopt_skip]);
         if let Err(err) = sync_adopt(&mut *r.core.target, adopted) {
             let _ = r.draft.snaps.take(slot);
             if follower {
                 r.core.drop_follower(slot);
             }
             return Err(err);
+        }
+        let skip = match r.core.restore_store(slot, &tokens[..limit], adopt_skip) {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = r.draft.snaps.take(slot);
+                if follower {
+                    r.core.drop_follower(slot);
+                }
+                return Err(err);
+            }
+        };
+        if skip > adopt_skip {
+            r.core.target.seed_ple(slot, &tokens[..skip]);
+        }
+        if skip == 0 {
+            r.core.target.reset_bounded(slot);
         }
         notify_kept(&mut sink, skip);
         let (guided, sampler, emitted, cancelled, early) = match crate::guided_wire::sync_admit(

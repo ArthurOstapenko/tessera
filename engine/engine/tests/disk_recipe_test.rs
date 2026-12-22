@@ -74,3 +74,47 @@ fn disk_recipe_isolation() {
         assert_eq!(stats.saves == 0, hit);
     }
 }
+
+#[test]
+fn stateful_kv_spill_restore() {
+    use tessera_engine::Weight;
+    use tessera_engine::testing::float_weights;
+    use tessera_models::qwen4_exp::{Config as Q4, Moe, stepper as q4};
+    let mut cfg = Q4::tiny();
+    cfg.ple = None;
+    (cfg.stack.max_seqs, cfg.stack.max_context) = (1, 64);
+    let g = q4::<Moe>(&cfg);
+    let w: Vec<Tensor> = float_weights(&g, 7)
+        .into_iter()
+        .map(|w| match w {
+            Weight::Floats(t) => t,
+            _ => unreachable!(),
+        })
+        .collect();
+    let recipe = Recipe {
+        kept: &kept::PAGED16,
+        ..Recipe::default()
+    };
+    let prompt: Vec<u32> = (0..35).map(|i| 1 + i % 7).collect();
+    let dir = Scratch::new("stateful-kv-store");
+    let spec = format!("ssd:{},size=32M,persist=on,keep=all", dir.display());
+    let store = KvConfig::parse(&spec).unwrap();
+    let cpu = Settings {
+        backend: Pick::Cpu,
+        ..Settings::default()
+    };
+    let mut cold = open_engine(&g, &w, 64, &recipe, &cpu);
+    cold.set_kv_store(&store).unwrap();
+    let (toks_cold, kept_cold) = run_reuse(&mut cold, &prompt, 4);
+    let st_cold = cold.kv_store_stats().unwrap();
+    assert!(st_cold.saves > 0 && st_cold.hits == 0);
+    assert_eq!(kept_cold, None);
+
+    let mut warm = open_engine(&g, &w, 64, &recipe, &cpu);
+    warm.set_kv_store(&store).unwrap();
+    let (toks_warm, kept_warm) = run_reuse(&mut warm, &prompt, 4);
+    let st_warm = warm.kv_store_stats().unwrap();
+    assert!(st_warm.hits > 0 && st_warm.saves == 0);
+    assert_eq!(kept_warm, Some(32));
+    assert_eq!(toks_warm, toks_cold);
+}

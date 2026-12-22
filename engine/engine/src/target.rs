@@ -631,13 +631,57 @@ impl Hooks for Engine {
         if history.is_empty() {
             return;
         }
-        let (Some(d), Some(kept)) = (&self.disk, kept) else {
+        let (Some(d), Some(kept)) = (&self.kv_store, kept) else {
             return;
         };
         if let Some(pages) = kept.pages(slot) {
             let pairs = d.spill_pairs(pages, history);
-            let _ = self.disk_exec(tessera_kv::DiskMsg::Save(pairs), lead);
+            let _ = self.kv_exec(tessera_kv::KvMsg::Save(pairs), lead);
         }
+    }
+    fn spill_stateful_kv(
+        &mut self,
+        kept: Option<&Kept>,
+        slot: u32,
+        history: &[u32],
+        snaps: &[(usize, u32)],
+        lead: bool,
+    ) {
+        let (Some(d), Some(kept)) = (&self.kv_store, kept) else {
+            return;
+        };
+        let page = d.page;
+        if page == 0 || history.len() < page {
+            return;
+        }
+        let mut aligned: Vec<(usize, u32)> = Vec::new();
+        for &(pos, id) in snaps {
+            if pos > 0 && pos % page == 0 && pos <= history.len() {
+                aligned.push((pos, id));
+            }
+        }
+        aligned.sort_unstable_by_key(|&(pos, _)| pos);
+        aligned.dedup_by_key(|x| x.0);
+        let Some(&(max_pos, _)) = aligned.last() else {
+            return;
+        };
+        let Some(pages) = kept.pages(slot) else {
+            return;
+        };
+        let pairs = d.spill_pairs(pages, &history[..max_pos]);
+        let mut to_save = Vec::new();
+        for &(pos, id) in &aligned {
+            if let Some(key) = d.boundary_key(history, pos / page) {
+                to_save.push((key, id));
+            }
+        }
+        let _ = self.kv_exec(tessera_kv::KvMsg::Save(pairs), lead);
+        for (key, id) in to_save {
+            let _ = self.kv_exec(tessera_kv::KvMsg::SaveState(key, slot, id), lead);
+        }
+    }
+    fn has_kv_store(&self) -> bool {
+        self.kv_store.is_some()
     }
     fn has_ple(&self) -> bool {
         Engine::has_ple(self)
@@ -653,7 +697,7 @@ impl Hooks for Engine {
         Engine::sync_min(self, value)
     }
     fn kv_prefix_local(&self, tokens: &[u32], skip: usize) -> Option<(usize, usize)> {
-        self.disk
+        self.kv_store
             .as_ref()
             .map(|d| d.prefix_local(tokens, skip, false))
     }
@@ -666,6 +710,20 @@ impl Hooks for Engine {
     ) -> Result<usize, Error> {
         self.require_synced()?;
         Engine::load_kv_pages(self, pages, tokens, vram, count)
+    }
+    fn load_kv_state(&mut self, slot: u32, tokens: &[u32], pages: usize) -> Result<bool, Error> {
+        self.require_synced()?;
+        let Some(store) = self.kv_store.as_mut() else {
+            return Ok(false);
+        };
+        let Some(bkey) = store.boundary_key(tokens, pages) else {
+            return Ok(false);
+        };
+        self.ensure_kept_plan()?;
+        let (store, run) = (self.kv_store.as_mut().expect("kv_store"), &mut self.runner);
+        let mut buf = vec![0u8; store.state_bytes()];
+        let loaded = store.load_state(bkey, &mut buf).map_err(Error::Store)?;
+        Ok(loaded && run.upload_state(slot, &buf)?)
     }
 
     fn fill_local(&mut self, rows: &[Row]) -> Result<(), Error> {

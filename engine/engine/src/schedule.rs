@@ -566,12 +566,9 @@ impl<'a> Batch<'a> {
             {
                 return Err(Error::RowPlace);
             }
-            let skip = if self.engine.stateful() {
-                skip
-            } else {
-                self.engine
-                    .restore_kv(self.kept.as_mut(), ad.slot, text, skip, true)?
-            };
+            let skip = self
+                .engine
+                .restore_kv(self.kept.as_mut(), ad.slot, text, skip, true)?;
             if skip > 0 {
                 self.engine.seed_ple(ad.slot, &tokens[..skip]);
             }

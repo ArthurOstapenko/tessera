@@ -906,6 +906,29 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     fn clear_state_snaps(&mut self, slot: u32, keep: &[u32]) {
         crate::kv::clear_dev_snaps(self.ctx, slot, keep, &mut self.snaps);
     }
+    fn download_state(
+        &mut self,
+        slot: u32,
+        snap: Option<u32>,
+        dst: &mut [u8],
+    ) -> Result<bool, Error> {
+        self.check_ready()?;
+        let ptr = |s| device_buf::<D>(self.base.held.get(s)).device_ptr();
+        crate::kv::download_dev_state(
+            self.ctx,
+            &self.base.plan,
+            slot,
+            snap,
+            dst,
+            &self.snaps,
+            ptr,
+        )
+    }
+    fn upload_state(&mut self, slot: u32, src: &[u8]) -> Result<bool, Error> {
+        self.check_ready()?;
+        let ptr = |s| device_buf::<D>(self.base.held.get(s)).device_ptr();
+        crate::kv::upload_dev_state(self.ctx, &self.base.plan, slot, src, &self.snaps, ptr)
+    }
     fn tap_stage(&mut self, op: TapStageOp<'_>) -> Result<TapStageOut, Error> {
         self.run_tap_stage(op)
     }

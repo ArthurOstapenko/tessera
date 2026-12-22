@@ -427,26 +427,35 @@ impl PageStore {
     }
 }
 
-/// Wire tag for rank-0 disk prefix query.
+/// Wire tag for rank-0 KV prefix query.
 const TAG_PREFIX: u32 = 0x444b_0001;
-/// Wire tag for rank-0 disk load command.
+/// Wire tag for rank-0 KV load command.
 const TAG_LOAD: u32 = 0x444b_0002;
-/// Wire tag for rank-0 disk save command.
+/// Wire tag for rank-0 KV save command.
 const TAG_SAVE: u32 = 0x444b_0003;
+/// Wire tag for rank-0 recurrent state save.
+const TAG_SAVE_STATE: u32 = 0x444b_0004;
+/// Wire tag for rank-0 recurrent state load.
+const TAG_LOAD_STATE: u32 = 0x444b_0005;
+/// Domain tag separating recurrent state chunk keys.
+const STATE_TAG: u32 = 0x5354_4154;
 
-/// Decoded rank-0 disk cache control message.
-pub enum DiskMsg {
+/// Decoded rank-0 KV store control message.
+pub enum KvMsg {
     Prefix(Vec<PageKey>),
     Load(Vec<(u32, PageKey)>),
     Save(Vec<(u32, PageKey)>),
+    SaveState(PageKey, u32, u32),
+    LoadState(PageKey, u32),
 }
 
-impl DiskMsg {
+impl KvMsg {
     /// Whether this message is empty.
     pub fn is_empty(&self) -> bool {
         match self {
             Self::Prefix(k) => k.is_empty(),
             Self::Load(p) | Self::Save(p) => p.is_empty(),
+            Self::SaveState(..) | Self::LoadState(..) => false,
         }
     }
 
@@ -456,6 +465,8 @@ impl DiskMsg {
             Self::Prefix(keys) => encode_prefix(keys),
             Self::Load(pairs) => encode_pairs(true, pairs),
             Self::Save(pairs) => encode_pairs(false, pairs),
+            Self::SaveState(key, slot, snap) => encode_state(TAG_SAVE_STATE, *key, *slot, Some(*snap)),
+            Self::LoadState(key, slot) => encode_state(TAG_LOAD_STATE, *key, *slot, None),
         }
     }
 }
@@ -466,15 +477,25 @@ fn layout_seed(
     ranks: u32,
     page: usize,
     kept: &[(u32, u32, usize, &str)],
-) -> Option<([u64; 2], usize)> {
+    state: &[(u32, u32, usize, &str)],
+) -> Option<([u64; 2], usize, usize)> {
     let mut words: Vec<u32> = vec![rank, ranks, page as u32];
-    let mut total = 0usize;
+    let mut page_bytes = 0usize;
     for &(index, width, bytes, name) in kept {
-        total += bytes;
+        page_bytes += bytes;
         words.extend([index, width, bytes as u32]);
         words.extend(name.bytes().map(u32::from));
     }
-    if total == 0 {
+    let mut state_bytes = 0usize;
+    if !state.is_empty() {
+        words.push(STATE_TAG);
+        for &(index, width, bytes, name) in state {
+            state_bytes += bytes;
+            words.extend([index, width, bytes as u32]);
+            words.extend(name.bytes().map(u32::from));
+        }
+    }
+    if page_bytes == 0 {
         return None;
     }
     let key = page_keys(
@@ -482,7 +503,19 @@ fn layout_seed(
         &words,
         words.len(),
     )[0];
-    Some((key.0, total))
+    Some((key.0, page_bytes, state_bytes))
+}
+
+fn encode_state(tag: u32, key: PageKey, slot: u32, snap: Option<u32>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(if snap.is_some() { 28 } else { 24 });
+    out.extend(tag.to_le_bytes());
+    out.extend(key.0[0].to_le_bytes());
+    out.extend(key.0[1].to_le_bytes());
+    out.extend(slot.to_le_bytes());
+    if let Some(id) = snap {
+        out.extend(id.to_le_bytes());
+    }
+    out
 }
 
 /// Encodes a disk prefix query for follower ranks.
@@ -524,8 +557,8 @@ fn take_key(src: &mut &[u8]) -> Option<PageKey> {
     Some(PageKey([u64::from_le_bytes(*a), u64::from_le_bytes(*b)]))
 }
 
-/// Decodes a disk control message if the tag matches.
-pub fn decode_msg(mut bytes: &[u8]) -> Option<DiskMsg> {
+/// Decodes a KV control message if the tag matches.
+pub fn decode_msg(mut bytes: &[u8]) -> Option<KvMsg> {
     let tag = take_u32(&mut bytes)?;
     if tag == TAG_PREFIX {
         let n = take_u32(&mut bytes)? as usize;
@@ -535,7 +568,7 @@ pub fn decode_msg(mut bytes: &[u8]) -> Option<DiskMsg> {
         let keys = (0..n)
             .map(|_| take_key(&mut bytes))
             .collect::<Option<_>>()?;
-        return Some(DiskMsg::Prefix(keys));
+        return Some(KvMsg::Prefix(keys));
     }
     if tag == TAG_LOAD || tag == TAG_SAVE {
         let n = take_u32(&mut bytes)? as usize;
@@ -546,26 +579,39 @@ pub fn decode_msg(mut bytes: &[u8]) -> Option<DiskMsg> {
             .map(|_| Some((take_u32(&mut bytes)?, take_key(&mut bytes)?)))
             .collect::<Option<_>>()?;
         return Some(if tag == TAG_LOAD {
-            DiskMsg::Load(pairs)
+            KvMsg::Load(pairs)
         } else {
-            DiskMsg::Save(pairs)
+            KvMsg::Save(pairs)
         });
+    }
+    if tag == TAG_SAVE_STATE && bytes.len() == 24 {
+        let key = take_key(&mut bytes)?;
+        let slot = take_u32(&mut bytes)?;
+        let snap = take_u32(&mut bytes)?;
+        return Some(KvMsg::SaveState(key, slot, snap));
+    }
+    if tag == TAG_LOAD_STATE && bytes.len() == 20 {
+        let key = take_key(&mut bytes)?;
+        let slot = take_u32(&mut bytes)?;
+        return Some(KvMsg::LoadState(key, slot));
     }
     None
 }
 
-/// Open multi-tier KV page cache bound to one engine layout.
-pub struct DiskKv {
+/// Open multi-tier KV and recurrent state store.
+pub struct KvStore {
     store: crate::tier::TieredStore,
     base_seed: [u64; 2],
     pub seed: [u64; 2],
     enabled: bool,
     pub page: usize,
     page_bytes: usize,
+    state_bytes: usize,
+    state_chunks: usize,
     scratch: Vec<u8>,
 }
 
-impl DiskKv {
+impl KvStore {
     /// Opens a tiered cache from `cfg` for `rank`/`ranks` and layout.
     pub fn open_config(
         cfg: &crate::spec::KvConfig,
@@ -574,10 +620,27 @@ impl DiskKv {
         page: usize,
         meta: &[(u32, u32, usize, &str)],
     ) -> Option<io::Result<Self>> {
+        Self::open_stateful(cfg, rank, ranks, page, meta, &[])
+    }
+
+    /// Opens a tiered cache covering paged KV and recurrent state.
+    pub fn open_stateful(
+        cfg: &crate::spec::KvConfig,
+        rank: u32,
+        ranks: u32,
+        page: usize,
+        meta: &[(u32, u32, usize, &str)],
+        state_meta: &[(u32, u32, usize, &str)],
+    ) -> Option<io::Result<Self>> {
         if cfg.disabled || cfg.tiers.is_empty() {
             return None;
         }
-        let (seed, page_bytes) = layout_seed(rank, ranks, page, meta)?;
+        let (seed, page_bytes, state_bytes) = layout_seed(rank, ranks, page, meta, state_meta)?;
+        let state_chunks = if state_bytes == 0 {
+            0
+        } else {
+            state_bytes.div_ceil(page_bytes)
+        };
         Some(
             crate::tier::TieredStore::open_sized(cfg, rank, ranks, Some(page_bytes)).map(|store| {
                 Self {
@@ -587,10 +650,95 @@ impl DiskKv {
                     enabled: true,
                     page,
                     page_bytes,
+                    state_bytes,
+                    state_chunks,
                     scratch: Vec::new(),
                 }
             }),
         )
+    }
+
+    /// Byte size of one recurrent state snapshot (`0` if stateless).
+    pub fn state_bytes(&self) -> usize {
+        self.state_bytes
+    }
+
+    fn state_keys(&self, boundary: PageKey) -> Vec<PageKey> {
+        let mut out = Vec::with_capacity(self.state_chunks);
+        for c in 0..self.state_chunks {
+            out.push(PageKey(siphash_pair(boundary.0, &[STATE_TAG, c as u32])));
+        }
+        out
+    }
+
+    /// Whether every chunk of `boundary`'s recurrent state is stored.
+    pub fn has_state(&self, boundary: PageKey) -> bool {
+        if !self.enabled || self.state_chunks == 0 {
+            return false;
+        }
+        for c in 0..self.state_chunks {
+            let key = PageKey(siphash_pair(boundary.0, &[STATE_TAG, c as u32]));
+            if !self.store.has(key) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Page-boundary key after `pages` full pages of `tokens`.
+    pub fn boundary_key(&self, tokens: &[u32], pages: usize) -> Option<PageKey> {
+        let len = pages.checked_mul(self.page)?;
+        if !self.enabled || pages == 0 || tokens.len() < len {
+            return None;
+        }
+        page_keys(self.seed, &tokens[..len], self.page).pop()
+    }
+
+    /// Saves one recurrent state snapshot under `boundary`.
+    pub fn save_state(&mut self, boundary: PageKey, data: &[u8]) -> io::Result<bool> {
+        if !self.enabled || self.state_chunks == 0 || data.len() != self.state_bytes {
+            return Ok(false);
+        }
+        if self.has_state(boundary) {
+            return Ok(false);
+        }
+        let keys = self.state_keys(boundary);
+        let mut any = false;
+        for &k in &keys {
+            any |= self.store.should_save(k);
+        }
+        if !any {
+            return Ok(false);
+        }
+        let need = self.state_chunks * self.page_bytes;
+        if self.scratch.len() < need {
+            self.scratch.resize(need, 0);
+        }
+        self.scratch[..self.state_bytes].copy_from_slice(data);
+        self.scratch[self.state_bytes..need].fill(0);
+        self.store
+            .save_many(&keys, &self.scratch[..need], self.page_bytes)?;
+        Ok(true)
+    }
+
+    /// Loads one recurrent state snapshot for `boundary` into `dst`.
+    pub fn load_state(&mut self, boundary: PageKey, dst: &mut [u8]) -> io::Result<bool> {
+        if !self.enabled || self.state_chunks == 0 || dst.len() != self.state_bytes {
+            return Ok(false);
+        }
+        let keys = self.state_keys(boundary);
+        let need = self.state_chunks * self.page_bytes;
+        if self.scratch.len() < need {
+            self.scratch.resize(need, 0);
+        }
+        let n = self
+            .store
+            .load_many(&keys, &mut self.scratch[..need], self.page_bytes)?;
+        if n != self.state_chunks {
+            return Ok(false);
+        }
+        dst.copy_from_slice(&self.scratch[..self.state_bytes]);
+        Ok(true)
     }
 
     /// Derives seed from layout seed and tag, or disables reuse.
@@ -613,12 +761,21 @@ impl DiskKv {
         self.store.stats()
     }
 
-    /// Contiguous leading keys present on disk.
+    /// Contiguous leading keys present, requiring saved state when stateful.
     pub fn prefix(&self, keys: &[PageKey]) -> usize {
         if !self.enabled {
             return 0;
         }
-        self.store.prefix(keys)
+        let kv_hit = self.store.prefix(keys);
+        if self.state_chunks == 0 {
+            return kv_hit;
+        }
+        for h in (1..=kv_hit).rev() {
+            if self.has_state(keys[h - 1]) {
+                return h;
+            }
+        }
+        0
     }
 
     /// Local prefix match past `skip`: `(vram_pages, hit_pages)`.
@@ -735,24 +892,25 @@ impl DiskKv {
     /// Runs `msg` against this local store, returning `(count, sync)`.
     pub fn exec<E>(
         &mut self,
-        msg: &DiskMsg,
+        msg: &KvMsg,
         io_err: impl FnMut(io::Error) -> E,
         mut io: impl FnMut(bool, &[u32], usize, &mut [u8]) -> Result<(), E>,
     ) -> Result<(u32, bool), E> {
         if !self.enabled {
-            let sync = !matches!(msg, DiskMsg::Save(_));
+            let sync = !matches!(msg, KvMsg::Save(_) | KvMsg::SaveState(..));
             return Ok((0, sync));
         }
         match msg {
-            DiskMsg::Prefix(k) => Ok((self.prefix(k) as u32, true)),
-            DiskMsg::Load(p) => Ok((
+            KvMsg::Prefix(k) => Ok((self.prefix(k) as u32, true)),
+            KvMsg::Load(p) => Ok((
                 self.load_pairs(p, io_err, |a, g, b| io(true, a, g, b))? as u32,
                 true,
             )),
-            DiskMsg::Save(p) => {
+            KvMsg::Save(p) => {
                 self.save_pairs(p, io_err, |a, g, b| io(false, a, g, b))?;
                 Ok((0, false))
             }
+            KvMsg::SaveState(..) | KvMsg::LoadState(..) => Ok((0, false)),
         }
     }
 

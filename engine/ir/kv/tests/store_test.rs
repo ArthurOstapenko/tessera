@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::thread;
 use tessera_kv::remote::{self, ibv, verbs};
 use tessera_kv::{
-    DiskKv, DiskMsg, GroupSpec, Keep, KvConfig, PageStore, RamStore, StoreKind, TierSpec,
+    GroupSpec, Keep, KvConfig, KvMsg, KvStore, PageStore, RamStore, StoreKind, TierSpec,
     TieredStore, Transport, page_keys,
 };
 
@@ -376,7 +376,7 @@ fn disk_reseed_isolation() {
     ))
     .unwrap();
     let meta = [(0u32, 0u32, 16usize, "f32")];
-    let mut kv = DiskKv::open_config(&cfg, 0, 1, 4, &meta).unwrap().unwrap();
+    let mut kv = KvStore::open_config(&cfg, 0, 1, 4, &meta).unwrap().unwrap();
     let base = kv.seed;
     let tokens = [1u32, 2, 3, 4];
 
@@ -407,15 +407,11 @@ fn disk_reseed_isolation() {
     assert!(kv.missing_keys(&tokens, 0).1.is_empty());
     assert!(kv.spill_pairs(&[0], &tokens).is_empty());
     let (n, sync) = kv
-        .exec(
-            &DiskMsg::Prefix(vec![spill[0].1]),
-            |e| e,
-            |_, _, _, _| Ok(()),
-        )
+        .exec(&KvMsg::Prefix(vec![spill[0].1]), |e| e, |_, _, _, _| Ok(()))
         .unwrap();
     assert_eq!((n, sync), (0, true));
     let (n, sync) = kv
-        .exec(&DiskMsg::Save(spill.clone()), |e| e, |_, _, _, _| Ok(()))
+        .exec(&KvMsg::Save(spill.clone()), |e| e, |_, _, _, _| Ok(()))
         .unwrap();
     assert_eq!((n, sync), (0, false));
     assert_eq!(kv.load_pairs(&spill, |e| e, |_, _, _| Ok(())).unwrap(), 0);
@@ -598,7 +594,9 @@ fn remote_tiered_group() {
         ..KvConfig::default()
     };
     let meta = [(0u32, 0u32, 48usize, "u8")];
-    let mut kv = DiskKv::open_config(&gcfg, 0, 2, 4, &meta).unwrap().unwrap();
+    let mut kv = KvStore::open_config(&gcfg, 0, 2, 4, &meta)
+        .unwrap()
+        .unwrap();
     let toks = [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
     let pairs = kv.spill_pairs(&[0, 1, 2, 3], &toks);
     kv.save_pairs(
@@ -633,6 +631,48 @@ fn remote_tiered_group() {
             .transport(),
         Transport::Tcp
     );
+
+    // Stateful KvStore requires both KV pages and recurrent state.
+    let scfg = KvConfig::parse(&format!("remote:{addr},size=1K,keep=all")).unwrap_or(KvConfig {
+        tiers: vec![TierSpec {
+            name: "remote".into(),
+            store: StoreKind::Remote {
+                address: addr.to_string(),
+                bytes: 1024,
+                group: None,
+            },
+            keep: Some(Keep::All),
+            spare_ram: None,
+        }],
+        ..KvConfig::default()
+    });
+    let smeta = [(1u32, 32u32, 110usize, "f16")];
+    let mut skv = KvStore::open_stateful(&scfg, 0, 1, 4, &meta, &smeta)
+        .unwrap()
+        .unwrap();
+    let spairs = skv.spill_pairs(&[0, 1, 2, 3], &toks);
+    skv.save_pairs(
+        &spairs,
+        |e| e,
+        |_, _, buf| {
+            buf.fill(0x33);
+            Ok(())
+        },
+    )
+    .unwrap();
+    // Without recurrent state, stateful prefix returns 0.
+    assert_eq!(skv.prefix_local(&toks, 0, false), (0, 0));
+    let bkey = skv.boundary_key(&toks, 2).unwrap();
+    let state_in: Vec<u8> = (0..110u8).collect();
+    assert!(skv.save_state(bkey, &state_in).unwrap());
+    assert_eq!(skv.prefix_local(&toks, 0, false), (0, 2));
+    let mut state_out = vec![0u8; 110];
+    assert!(skv.load_state(bkey, &mut state_out).unwrap());
+    assert_eq!(state_out, state_in);
+    let enc = KvMsg::SaveState(bkey, 1, 7).encode();
+    assert!(matches!(tessera_kv::decode_msg(&enc), Some(KvMsg::SaveState(k, 1, 7)) if k == bkey));
+    let enc2 = KvMsg::LoadState(bkey, 2).encode();
+    assert!(matches!(tessera_kv::decode_msg(&enc2), Some(KvMsg::LoadState(k, 2)) if k == bkey));
 }
 
 #[test]

@@ -131,14 +131,14 @@ impl BatchCore<'_> {
         Ok(())
     }
 
-    /// Restores extra prefix pages from the KV store past `skip`.
+    /// Restores extra prefix pages (and recurrent state) past `skip`.
     pub fn restore_store(
         &mut self,
         slot: u32,
         tokens: &[u32],
         skip: usize,
     ) -> Result<usize, Error> {
-        if self.target.stateful() || self.kept.is_none() {
+        if self.kept.is_none() || !self.target.has_kv_store() {
             return Ok(skip);
         }
         if self.target.rank().is_none() {
@@ -200,14 +200,22 @@ impl BatchCore<'_> {
         if agreed == 0 {
             return Err(loaded.err().unwrap_or(Error::RowPlace));
         }
+        let loaded_pages = agreed.saturating_sub(1);
         if let Some(lanes) = self.target.lanes_mut() {
             lanes.set(slot, &pages);
         }
-        Ok(if agreed > 1 {
-            (vram + agreed - 1) * page
-        } else {
-            skip
-        })
+        if loaded_pages == 0 {
+            return Ok(skip);
+        }
+        if self.target.stateful() {
+            let ok = self
+                .target
+                .load_kv_state(slot, tokens, vram + loaded_pages)?;
+            if self.target.sync_min(usize::from(ok))? == 0 {
+                return Ok(skip);
+            }
+        }
+        Ok((vram + loaded_pages) * page)
     }
 
     /// Retains visual keys when admission uses them.
@@ -222,8 +230,13 @@ impl BatchCore<'_> {
             history.truncate(usize::from(exact.is_none() || cut >= history.len()) * cut);
         }
         let visual = self.target.take_slot_visual_local(slot);
-        if exact.is_none() && !self.target.stateful() {
-            let spill = &history[..cut.min(history.len())];
+        let spill = &history[..cut.min(history.len())];
+        if self.target.stateful() {
+            if let Some((snaps, _, _)) = &exact {
+                self.target
+                    .spill_stateful_kv(self.kept.as_ref(), slot, spill, snaps, false);
+            }
+        } else if exact.is_none() {
             self.target.spill_kv(self.kept.as_ref(), slot, spill, false);
         }
         let vis = visual.as_ref().filter(|_| self.visual_reuse);

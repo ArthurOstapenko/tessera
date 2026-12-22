@@ -309,7 +309,20 @@ impl Batch<'_> {
             1
         };
         let target = seq.prompt_len.saturating_sub(off);
-        (fed < target).then_some(target)
+        let page_cut = if self.engine.stateful()
+            && self.engine.kv_store.is_some()
+            && let Some(p) = self.engine.lanes.as_ref().map(|l| l.page)
+            && p > 0
+        {
+            let aligned = (seq.prompt_len.saturating_sub(1) / p) * p;
+            (fed < aligned).then_some(aligned)
+        } else {
+            None
+        };
+        match ((fed < target).then_some(target), page_cut) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Rows `seq` feeds from `fed` until its next cut.
@@ -496,8 +509,16 @@ impl Batch<'_> {
             }
             history.truncate(fixed);
         }
-        if !self.engine.stateful() {
-            let spill_end = text_end.min(history.len());
+        let spill_end = text_end.min(history.len());
+        if self.engine.stateful() {
+            self.engine.spill_stateful_kv(
+                self.kept.as_ref(),
+                slot,
+                &history[..spill_end],
+                &snaps,
+                true,
+            );
+        } else {
             self.engine
                 .spill_kv(self.kept.as_ref(), slot, &history[..spill_end], true);
         }
