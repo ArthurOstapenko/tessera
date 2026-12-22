@@ -55,32 +55,64 @@ impl Base {
             .saturating_add(attic.saturating_sub(self.attic_open))
     }
 
-    /// Remaining budget after peers and reserved drafter peak.
+    /// Remaining budget after peers, reserved peak, and host pool.
     pub fn avail_budget(&self) -> Option<u64> {
-        self.budget.map(|l| l.saturating_sub(self.peer_charge()))
+        self.budget
+            .map(|l| l.saturating_sub(self.peer_charge()).saturating_sub(self.host_pool))
     }
 
-    /// Over-budget error when `local` plus peers exceeds `self.budget`.
+    /// Over-budget error when `local`, host pool, and peers exceed budget.
     pub fn over_budget(&self, local: u64) -> Option<Error> {
-        let (budget, planned) = (self.budget?, local.saturating_add(self.peer_charge()));
+        let (budget, planned) = (
+            self.budget?,
+            local
+                .saturating_add(self.host_pool)
+                .saturating_add(self.peer_charge()),
+        );
         (planned > budget).then_some(Error::OverBudget { planned, budget })
     }
 
-    /// Atomically checks `self.budget` and reserves `local` bytes.
+    /// Atomically checks `self.budget` and reserves `local` plus host pool.
     pub fn try_reserve(&self, local: u64) -> Result<(), Error> {
+        let need = local.saturating_add(self.host_pool);
         match &self.lease {
             Some(l) => l
-                .try_reserve_floor(local, self.budget, self.reserve_charged, self.attic_open)
+                .try_reserve_floor(need, self.budget, self.reserve_charged, self.attic_open)
                 .map(|_| ())
                 .map_err(|(planned, budget)| Error::OverBudget { planned, budget }),
             None => self.over_budget(local).map_or(Ok(()), Err),
         }
     }
 
-    /// Live bytes held or planned by this runner plus `extra`.
+    /// Live bytes held or planned plus host pool and `extra`.
     pub fn live_bytes(&self, extra: u64) -> u64 {
         let held = self.held.total() + self.held.pending_var_bytes() + self.beside + self.stage;
-        held.max(self.planned()).saturating_add(extra)
+        held.max(self.planned())
+            .saturating_add(self.host_pool)
+            .saturating_add(extra)
+    }
+
+    /// Reserves `bytes` for a unified-memory host pool with `attic` credit.
+    pub fn set_host_pool_net(&mut self, bytes: u64, attic: u64) -> Result<(), Error> {
+        let local = self.live_bytes(0).saturating_sub(self.host_pool);
+        let need = local.saturating_add(bytes);
+        match &self.lease {
+            Some(l) => l
+                .try_reserve_floor(need, self.budget, self.reserve_charged, self.attic_open)
+                .map(|_| ())
+                .map_err(|(planned, budget)| Error::OverBudget { planned, budget })?,
+            None => {
+                if let Some(budget) = self.budget {
+                    let planned = need.saturating_add(self.peer_charge());
+                    if planned > budget {
+                        return Err(Error::OverBudget { planned, budget });
+                    }
+                }
+            }
+        }
+        self.host_pool = bytes;
+        self.sync_ledger_net(0, attic);
+        Ok(())
     }
 
     /// Updates this runner's reservation in the shared backend ledger.

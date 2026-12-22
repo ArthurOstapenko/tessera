@@ -47,6 +47,8 @@ pub struct Base {
     pub live: u64,
     /// Bytes of the device stage for state snapshots.
     pub stage: u64,
+    /// Resident host-pool bytes counted on unified memory.
+    pub host_pool: u64,
     /// Whether weights past the budget may page from the host.
     pub streams: bool,
     /// Cold experts copy to VRAM ahead of their reader.
@@ -515,6 +517,17 @@ pub trait Run {
     /// Trims caches across ranks when unified memory is tight.
     fn check_memory_pressure(&mut self, _p: usize, _s: usize) -> Result<CacheTrim, Error> {
         Ok(CacheTrim::None)
+    }
+    /// Charges host-pool bytes against the budget on unified memory.
+    fn set_host_pool(&mut self, bytes: u64) -> Result<(), Error> {
+        let p = self.platform();
+        let charge = if p.integrated || p.backend == "host" {
+            bytes
+        } else {
+            0
+        };
+        let attic = self.attic_bytes();
+        self.base_mut().set_host_pool_net(charge, attic)
     }
     /// Takes up another plan. Weights and kept rows stay loaded.
     fn replan(&mut self, plan: &Plan) -> Result<(), Error>;

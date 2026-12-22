@@ -452,7 +452,11 @@ pub(crate) fn stage_fits_at(
         return Some(0);
     };
     let platform = runner.platform();
-    let beside = runner.base().beside.saturating_add(runner.base().stage);
+    let beside = runner
+        .base()
+        .beside
+        .saturating_add(runner.base().stage)
+        .saturating_add(runner.base().host_pool);
     let [bw, bk, bt, bn, bc, bp] = plan_parts(runner.plan());
     let rounded_base = [bw, pending, bk, bt, bn, bc, bp, beside]
         .into_iter()
@@ -518,7 +522,10 @@ pub(crate) fn stage_fits_at(
         let mut cap = base_cap.saturating_sub(total);
         let unheld = peak.saturating_sub(held);
         if let Some(avail) = live_avail {
-            let held_now = runner.held().total();
+            let held_now = runner
+                .held()
+                .total()
+                .saturating_add(runner.base().host_pool);
             let live_spare = spare.min(avail.saturating_add(held_now) / 10);
             let live = avail
                 .saturating_add(held_now)

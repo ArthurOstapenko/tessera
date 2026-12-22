@@ -18,20 +18,42 @@ fn even_own_range(dev: &tessera_lower::Device, nf: usize) -> Option<(usize, usiz
 }
 
 impl crate::Engine {
+    /// Reserves host PLE cache bytes against unified-memory budgets.
+    pub fn reserve_ple(&mut self, bytes: u64) -> Result<(), crate::Error> {
+        self.runner.set_host_pool(bytes)?;
+        Ok(())
+    }
+
+    /// Attaches a host PLE store, enforcing unified-memory budgets.
+    pub fn try_set_ple(&mut self, store: PleStore) -> Result<(), crate::Error> {
+        self.attach_ple(store, true)
+    }
+
     /// Attaches a host PLE store for `Role::Ple` graphs.
-    pub fn set_ple(&mut self, mut store: PleStore) {
-        self.stateful |= store.is_stateful();
+    pub fn set_ple(&mut self, store: PleStore) {
+        let _ = self.attach_ple(store, false);
+    }
+
+    fn attach_ple(&mut self, mut store: PleStore, enforce: bool) -> Result<(), crate::Error> {
         let rank = self.device.rank as usize;
         let world = self.device.ranks();
         let sizing = self.runner.device().contains("sizing");
         if world > 1 && !sizing {
             store.set_rank_shard(rank, world);
         }
+        let host = store.host_bytes();
+        if enforce {
+            self.runner.set_host_pool(host)?;
+        } else {
+            let _ = self.runner.set_host_pool(host);
+        }
+        self.stateful |= store.is_stateful();
         self.ple_guard = None;
         if tessera_run::sizer::counting() {
-            self.ple_guard = tessera_run::sizer::track_ple(store.host_bytes());
+            self.ple_guard = tessera_run::sizer::track_ple(host);
         }
         self.ple = Some(store);
+        Ok(())
     }
 
     /// Whether a host PLE store is attached.

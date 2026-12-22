@@ -195,7 +195,11 @@ macro_rules! draft_methods {
                 self.core.slots
             }
             pub fn held_bytes(&self) -> u64 {
-                self.core.runner.held().total()
+                self.core
+                    .runner
+                    .held()
+                    .total()
+                    .saturating_add(self.core.runner.base().host_pool)
             }
             pub fn attic_bytes(&self) -> u64 {
                 self.core.runner.attic_bytes()
@@ -571,8 +575,15 @@ impl Drafter {
     }
 
     /// Validates and attaches a host PLE store for `Role::Ple` graphs.
-    pub fn set_ple(&mut self, store: PleStore) -> Result<(), Error> {
-        self.ple.attach(store, self.comm.is_some())
+    pub fn set_ple(&mut self, mut store: PleStore) -> Result<(), Error> {
+        let prev = self.core.runner.base().host_pool;
+        let host = store.host_bytes();
+        self.core.runner.set_host_pool(host)?;
+        if let Err(e) = self.ple.attach(store, self.comm.is_some()) {
+            let _ = self.core.runner.set_host_pool(prev);
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Whether this drafter's graph takes a `Role::Ple` input.

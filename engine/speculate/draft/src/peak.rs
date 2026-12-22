@@ -13,7 +13,7 @@ pub(crate) fn probe_draft_peak(
 ) -> u64 {
     use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
     let pending = runner.held().pending_var_bytes();
-    let beside = runner.base().beside + runner.base().stage;
+    let beside = runner.base().beside + runner.base().stage + runner.base().host_pool;
     let peak = runner.base().planned().saturating_add(pending).max(
         runner
             .held()

@@ -18,6 +18,16 @@ const SCALE_RESERVE: u64 = 6 << 30;
 /// Small scale tables load regardless of host reserve.
 const SCALE_TINY_BYTES: u64 = 64 << 20;
 
+/// Resident host cache bytes for one table of `cap` rows.
+pub(super) fn table_cache_bytes(cap: usize, cache_bytes: usize) -> u64 {
+    let ways = cap.min(4);
+    let sets = cap / ways;
+    (cap as u64)
+        .saturating_mul(8)
+        .saturating_add((cap as u64).saturating_mul(cache_bytes as u64))
+        .saturating_add((sets as u64).saturating_mul(2))
+}
+
 /// Total on-disk data and scale bytes across PLE tables.
 pub(super) fn ple_disk_bytes(cfg: &super::PleConfig) -> u64 {
     let mut total = 0u64;
@@ -317,13 +327,8 @@ impl super::PleStore {
         let cache_bytes: u64 = inner
             .tables
             .iter()
-            .map(|t| {
-                (t.tags.len() as u64)
-                    .saturating_mul(8)
-                    .saturating_add(t.data.len() as u64)
-                    .saturating_add((t.clock.len() as u64).saturating_mul(2))
-            })
-            .sum();
+            .map(|t| table_cache_bytes(t.tags.len(), t.cache_bytes))
+            .fold(0u64, u64::saturating_add);
         let has_room = sharded_bytes <= SCALE_TINY_BYTES
             || tessera_kv::mem_available().is_some_and(|m| {
                 m >= sharded_bytes
@@ -355,10 +360,7 @@ impl super::PleStore {
             .tables
             .iter()
             .map(|t| {
-                let cache = (t.tags.len() as u64)
-                    .saturating_mul(8)
-                    .saturating_add(t.data.len() as u64)
-                    .saturating_add((t.clock.len() as u64).saturating_mul(2));
+                let cache = table_cache_bytes(t.tags.len(), t.cache_bytes);
                 let scales = t.scale_cache.as_ref().map_or(0, RangeCache::bytes);
                 cache.saturating_add(scales)
             })

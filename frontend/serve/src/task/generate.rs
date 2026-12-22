@@ -572,6 +572,11 @@ impl Source<'_> {
         })?;
         engine.building(progress.root());
         let sizing = engine.device().contains("sizing");
+        if let Some(ple) = &self.ple {
+            engine
+                .reserve_ple(ple.host_bytes())
+                .map_err(|e| e.to_string())?;
+        }
         if !lazy {
             if !o.ranks.alone() && !sizing {
                 engine.ready().map_err(|e| e.to_string())?;
@@ -583,7 +588,7 @@ impl Source<'_> {
         if let Some(ple) = self.ple.clone() {
             let mut store = PleStore::open(ple).map_err(|e| format!("ple store: {e}"))?;
             let _ = (!sizing).then(|| store.prewarm_direct());
-            engine.set_ple(store);
+            engine.try_set_ple(store).map_err(|e| e.to_string())?;
         }
         // Any rank's KV failure fails every rank's sync.
         let kv_on = if let Some(cfg) = self.bounded {

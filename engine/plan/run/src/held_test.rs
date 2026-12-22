@@ -325,4 +325,18 @@ fn shared_budget_ledger() {
     assert_eq!(r1.base().reserved_bytes(), 8192);
     assert_eq!(passive.base().reserved_bytes(), 0);
     drop(passive);
+
+    // Unified-memory host pool charges against budget and peers.
+    let u_cfg = Settings {
+        backend: Pick::Cpu,
+        memory: Memory::Bytes(16384),
+        ..Default::default()
+    };
+    let mut u1 = crate::open(scratch_plan(8192), &u_cfg).unwrap();
+    u1.set_host_pool(4096).unwrap();
+    assert_eq!(u1.base().reserved_bytes(), 12288);
+    assert!(matches!(u1.set_host_pool(12288), Err(OverBudget { .. })));
+    assert_eq!(u1.base().host_pool, 4096);
+    let u2 = crate::open(scratch_plan(4096), &u_cfg.clone()).unwrap();
+    assert!(matches!(u2.base().try_reserve(8192), Err(OverBudget { .. })));
 }

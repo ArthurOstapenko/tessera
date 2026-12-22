@@ -176,12 +176,16 @@ pub(super) fn open_engine(
             o.ranks
                 .open_bounded(links, graph.clone(), max, (recipe, settings), bounded)
         })?;
+        if let Some(cfg) = ple {
+            e.reserve_ple(cfg.host_bytes())
+                .map_err(|err| err.to_string())?;
+        }
         if !o.ranks.alone() && !e.device().contains("sizing") {
             e.ready().map_err(|err| err.to_string())?;
         }
         load_weights!(e, weights, progress, n, "target weights")?;
         if let Some(store) = open_ple(ple, &e.device())? {
-            e.set_ple(store);
+            e.try_set_ple(store).map_err(|err| err.to_string())?;
         }
         Ok(e)
     })?;

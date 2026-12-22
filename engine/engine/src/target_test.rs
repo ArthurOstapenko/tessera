@@ -175,6 +175,21 @@ fn open_refuses_plans() {
         Err(crate::Error::Run(tessera_run::Error::OverBudget { .. }))
     ));
     assert!(open(crate::Memory::Off).is_ok());
+    // Unified-memory PLE reservation refuses budgets without room.
+    let (ple_dir, ple_cfg) = crate::testing::ple_table();
+    let ple_bytes = ple_cfg.host_bytes();
+    let base_bytes = open(crate::Memory::Off).unwrap().bytes();
+    let mut tight = open(crate::Memory::Bytes(base_bytes + ple_bytes / 2)).unwrap();
+    assert!(matches!(
+        tight.reserve_ple(ple_bytes),
+        Err(crate::Error::Run(tessera_run::Error::OverBudget { .. }))
+    ));
+    let mut fit = open(crate::Memory::Bytes(base_bytes + ple_bytes)).unwrap();
+    fit.reserve_ple(ple_bytes).unwrap();
+    fit.try_set_ple(crate::PleStore::open(ple_cfg).unwrap())
+        .unwrap();
+    assert_eq!(fit.bytes(), base_bytes + ple_bytes);
+    let _ = std::fs::remove_dir_all(ple_dir);
     let mut keyed = g();
     keyed.entries[0].inputs[2].role = Role::Keys;
     let refused = Engine::open(keyed, 16, &Recipe::default(), &tessera_run::testing::host());

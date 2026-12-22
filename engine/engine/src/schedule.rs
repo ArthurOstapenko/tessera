@@ -232,9 +232,9 @@ pub(crate) fn visual_cut(visual: Option<&VisualPrompt>, len: usize) -> usize {
 }
 
 impl Engine {
-    /// Device bytes the runner holds now.
+    /// Device and unified host-pool bytes the runner holds now.
     pub fn bytes(&self) -> u64 {
-        self.runner.held().total()
+        self.runner.held().total() + self.runner.base().host_pool
     }
 
     /// Bytes the device reports. Zero when it reports none.

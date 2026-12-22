@@ -65,7 +65,7 @@ impl Run<Option<Origin>> for Size {
             out["boot"] = self::boot(options, &settings)?;
         } else {
             let attic = sizer::attic(&settings);
-            let (sizes, copy, need, avail) = plan(options, &specs, attic)?;
+            let (sizes, copy, need, avail) = plan(options, &specs, attic, settings.memory)?;
             out["weights"] = sizes.weights.into();
             out["kv"] = sizes.kept.into();
             out["scratch"] = sizes.scratch.into();
@@ -163,7 +163,8 @@ fn sizing_settings(options: &tessera_serve::start::Options) -> Settings {
 pub(crate) fn preflight(options: tessera_serve::start::Options) -> Result<(), Stop> {
     let settings = sizing_settings(&options);
     let specs = specs(&settings);
-    let (sizes, _, need, available) = plan(options, &specs, sizer::attic(&settings))?;
+    let (sizes, _, need, available) =
+        plan(options, &specs, sizer::attic(&settings), settings.memory)?;
     check_fit(need, available, sizes.largest, specs.max_buffer)
 }
 
@@ -201,13 +202,18 @@ fn plan(
     options: tessera_serve::start::Options,
     specs: &Specs,
     attic: u64,
+    memory: tessera_engine::Memory,
 ) -> Result<(sizer::Sizes, u64, u64, u64), Stop> {
     let guard = sizer::sizing();
     crate::task::load(options)?;
     let sizes = guard.sized();
     let copy = if specs.integrated { sizes.largest } else { 0 };
     let ple = if specs.integrated { sizes.ple } else { 0 };
-    let avail = room(specs).saturating_add(sizes.kept.min(attic));
+    let base_room = match memory {
+        tessera_engine::Memory::Bytes(budget) => room(specs).min(budget),
+        tessera_engine::Memory::Device | tessera_engine::Memory::Off => room(specs),
+    };
+    let avail = base_room.saturating_add(sizes.kept.min(attic));
     let need = sizes.weights + sizes.kept + sizes.scratch + copy + ple;
     Ok((sizes, copy, need, avail))
 }
