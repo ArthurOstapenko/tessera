@@ -1,0 +1,143 @@
+// Optional FP4 E2M1 and FWHT-16 wire codec.
+
+#ifdef P2P_FP4_WIRE
+
+struct Fp8Blk {
+    uint2 q;
+    u16 s;
+};
+
+TESSERA_FN void fwht4(float4& v) {
+    float a0 = v.x + v.y, a1 = v.x - v.y;
+    float a2 = v.z + v.w, a3 = v.z - v.w;
+    v = make_float4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
+}
+
+TESSERA_FN void fwht16(float4& a, float4& b, float4& c, float4& d) {
+    fwht4(a);
+    fwht4(b);
+    fwht4(c);
+    fwht4(d);
+    auto bfly = [](float4& u, float4& v) {
+        float4 s = make_float4(u.x + v.x, u.y + v.y, u.z + v.z, u.w + v.w);
+        float4 t = make_float4(u.x - v.x, u.y - v.y, u.z - v.z, u.w - v.w);
+        u = s;
+        v = t;
+    };
+    bfly(a, b);
+    bfly(c, d);
+    bfly(a, c);
+    bfly(b, d);
+}
+
+TESSERA_FN u8 f2_e2m1x2(float a, float b) {
+#if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    u32 out;
+    asm("{.reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; mov.b32 %0, {q, q, q, q};}"
+        : "=r"(out) : "f"(a), "f"(b));
+    return static_cast<u8>(out);
+#else
+    auto enc = [](float x) -> u8 {
+        u8 sign = (x < 0.0f) ? 8u : 0u;
+        float v = fabsf(x);
+        u8 mag = (v < 0.25f) ? 0u : (v < 0.75f) ? 1u : (v < 1.25f) ? 2u : (v < 1.75f) ? 3u :
+                 (v < 2.5f) ? 4u : (v < 3.5f) ? 5u : (v < 5.0f) ? 6u : 7u;
+        return sign | mag;
+    };
+    return enc(a) | static_cast<u8>(enc(b) << 4u);
+#endif
+}
+
+TESSERA_FN u32 pack_e2m1x8(float4 a, float4 b, float inv) {
+    u32 b0 = f2_e2m1x2(a.x * inv, a.y * inv);
+    u32 b1 = f2_e2m1x2(a.z * inv, a.w * inv);
+    u32 b2 = f2_e2m1x2(b.x * inv, b.y * inv);
+    u32 b3 = f2_e2m1x2(b.z * inv, b.w * inv);
+    return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+}
+
+TESSERA_FN float4 unpack_e2m1x4(u32 w, float sc) {
+    return make_float4(prim::from_e2m1(w & 0xFu) * sc, prim::from_e2m1((w >> 4u) & 0xFu) * sc,
+                       prim::from_e2m1((w >> 8u) & 0xFu) * sc,
+                       prim::from_e2m1((w >> 12u) & 0xFu) * sc);
+}
+
+TESSERA_FN float max_abs4(float4 v) {
+    return fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+}
+
+TESSERA_FN void flip16(float4& a, float4& b, float4& c, float4& d) {
+    a.w = -a.w;
+    b.w = -b.w;
+    c.w = -c.w;
+    d.x = -d.x;
+    d.y = -d.y;
+    d.z = -d.z;
+}
+
+TESSERA_FN Fp8Blk pack_fp8_blk(float4 v0, float4 v1, float4 v2, float4 v3) {
+#if P2P_FP4_WIRE == 2
+    flip16(v0, v1, v2, v3);
+    fwht16(v0, v1, v2, v3);
+#endif
+    float amax = fmaxf(fmaxf(max_abs4(v0), max_abs4(v1)), fmaxf(max_abs4(v2), max_abs4(v3)));
+    u16 s = prim::to_fp16(amax * (1.0f / 6.0f));
+    float sc = prim::from_fp16(s);
+    float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    return {make_uint2(pack_e2m1x8(v0, v1, inv), pack_e2m1x8(v2, v3, inv)), s};
+}
+
+TESSERA_FN void unpack_fp8_blk(Fp8Blk blk, float4& v0, float4& v1, float4& v2, float4& v3) {
+#if P2P_FP4_WIRE == 2
+    float sc = prim::from_fp16(blk.s) * 0.0625f;
+#else
+    float sc = prim::from_fp16(blk.s);
+#endif
+    v0 = unpack_e2m1x4(blk.q.x, sc);
+    v1 = unpack_e2m1x4(blk.q.x >> 16u, sc);
+    v2 = unpack_e2m1x4(blk.q.y, sc);
+    v3 = unpack_e2m1x4(blk.q.y >> 16u, sc);
+#if P2P_FP4_WIRE == 2
+    fwht16(v0, v1, v2, v3);
+    flip16(v0, v1, v2, v3);
+#endif
+}
+
+TESSERA_FN void unpack_fp8_ptr(Fp8Blk blk, float4* v0, float4* v1, float4* v2, float4* v3) {
+    unpack_fp8_blk(blk, *v0, *v1, *v2, *v3);
+}
+
+TESSERA_FN void round_fp8_ptr(float4* v0, float4* v1, float4* v2, float4* v3) {
+    unpack_fp8_blk(pack_fp8_blk(*v0, *v1, *v2, *v3), *v0, *v1, *v2, *v3);
+}
+
+#define FP8_CHUNK_BYTES ((ulong)640)
+#define FP8_SCALE_OFF ((ulong)512)
+
+P2P_FN Fp8Blk load_fp8_blk(ulong slot_ptr, uint b) {
+    ulong p = slot_ptr + ((ulong)(b >> 6) * FP8_CHUNK_BYTES);
+    uint i = b & 63u;
+    return {load_fresh_u2_at(p, i), load_u16_at(p + FP8_SCALE_OFF, i)};
+}
+
+P2P_FN void store_fp8_blk(ulong remote, uint b, Fp8Blk blk) {
+    ulong p = remote + ((ulong)(b >> 6) * FP8_CHUNK_BYTES);
+    uint i = b & 63u;
+    store_u2_at(p, i, blk.q);
+    store_u16_at(p + FP8_SCALE_OFF, i, blk.s);
+}
+
+TESSERA_FN Fp8Blk load_fp8_local(u64 slot_ptr, u32 b) {
+    u64 p = slot_ptr + (u64(b >> 6) * FP8_CHUNK_BYTES);
+    u32 i = b & 63u;
+    return {reinterpret_cast<const uint2*>(p)[i], reinterpret_cast<const u16*>(p + FP8_SCALE_OFF)[i]};
+}
+
+TESSERA_FN void store_fp8_local(u64 slot_ptr, u32 b, Fp8Blk blk) {
+    u64 p = slot_ptr + (u64(b >> 6) * FP8_CHUNK_BYTES);
+    u32 i = b & 63u;
+    reinterpret_cast<uint2*>(p)[i] = blk.q;
+    reinterpret_cast<u16*>(p + FP8_SCALE_OFF)[i] = blk.s;
+}
+
+#endif

@@ -8,6 +8,7 @@ use tessera_gpukit::backend::Backend as Gpu;
 use tessera_lower::Knobs;
 
 const KERNEL: &str = include_str!("p2p.kernel");
+const RFP4: &str = include_str!("rfp4.kernel");
 const OPS: &str = include_str!("ops.kernel");
 const OPS_U4: &str = include_str!("ops_u4.kernel");
 const SCATTER: &str = include_str!("scatter.kernel");
@@ -19,7 +20,20 @@ const NORM: &str = include_str!("norm.kernel");
 
 /// Full P2P kernel source combining sum and collective kernels.
 pub(crate) fn source() -> String {
-    format!("{KERNEL}\n{OPS}\n{SCATTER}\n{COLLECT}\n{GATHER}")
+    format!("{KERNEL}\n{RFP4}\n{OPS}\n{SCATTER}\n{COLLECT}\n{GATHER}")
+}
+
+/// Prepends compile-time defines for P2P kernels.
+pub(crate) fn format_source(threads: u32, min_blocks: Option<usize>, wire_fp4: u8, flat: &str) -> String {
+    let mut out = format!("#define P2P_THREADS {threads}\n");
+    if let Some(mb) = min_blocks {
+        out.push_str(&format!("#define P2P_MIN_BLOCKS {mb}\n"));
+    }
+    if wire_fp4 > 0 {
+        out.push_str(&format!("#define P2P_FP4_WIRE {wire_fp4}\n"));
+    }
+    out.push_str(flat);
+    out
 }
 
 /// Full Intel OpenCL P2P kernel source.
@@ -106,6 +120,7 @@ pub(crate) struct P2pKnobs {
     pub p2p_fast_sync: bool,
     pub ce: (bool, usize, bool, bool, Option<usize>),
     pub gather_wire: u8,
+    pub wire_fp4: u8,
 }
 
 /// Chip-scoped knobs and one-shot cap. Protocols stay group-wide.
@@ -137,6 +152,7 @@ pub(crate) fn resolve_knobs(knobs: &Knobs, arch: &str) -> P2pKnobs {
             local.p2p_ce_grid(),
         ),
         gather_wire: group.gather_wire() as u8,
+        wire_fp4: group.wire_fp4() as u8,
     }
 }
 

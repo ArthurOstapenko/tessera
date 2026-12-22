@@ -107,6 +107,7 @@ tessera_lower::knob_table! {
     p2p_ce_ring = 1, knob 0..=1;
     p2p_ce_grid, knob 1..=128, unset;
     gather_wire = 2, knob 0..=2;
+    wire_fp4 = 0, knob 0..=2;
 }
 pub(crate) fn resolved_grids(resolved: &P2pKnobs, units: u32) -> (u32, u32) {
     let units = units.max(1);
@@ -322,20 +323,15 @@ where
         let threads = (limit.min(resolved.threads) & !31).max(32);
         let (large_grid, collect_grid) = resolved_grids(&resolved, ctx.platform().units as u32);
         let cross = resolved.cross;
-        let (text, flags): (String, &[&str]) = if D::BACKEND == Gpu::Intel {
-            (intel_source(), &["-cl-std=CL2.0"])
+        let (text, fp4_text, flags): (String, Option<String>, &[&str]) = if D::BACKEND == Gpu::Intel {
+            (intel_source(), None, &["-cl-std=CL2.0"])
         } else {
             let options = Options::plain(backend::<D>()?);
-            let min_blocks = resolved.min_blocks;
-            let source = source();
-            let flat = flatten("p2p.kernel", &source, &|_| None, &options)?.text;
-            let text = match min_blocks {
-                Some(mb) => {
-                    format!("#define P2P_THREADS {threads}\n#define P2P_MIN_BLOCKS {mb}\n{flat}")
-                }
-                None => format!("#define P2P_THREADS {threads}\n{flat}"),
-            };
-            (text, &[])
+            let flat = flatten("p2p.kernel", &source(), &|_| None, &options)?.text;
+            let base = fused::format_source(threads, resolved.min_blocks, 0, &flat);
+            let fp4 = (resolved.wire_fp4 > 0)
+                .then(|| fused::format_source(threads, resolved.min_blocks, resolved.wire_fp4, &flat));
+            (base, fp4, &[])
         };
         let compile = |entry| {
             if flags.is_empty() {
@@ -343,6 +339,10 @@ where
             } else {
                 ctx.compile_with(&text, entry, flags)
             }
+        };
+        let compile_wide = |entry| match fp4_text.as_deref() {
+            Some(src) => ctx.compile(src, entry),
+            None => compile(entry),
         };
         let kernel = compile(ENTRY)?;
         let move_fwd = compile(MOVE_ENTRY)?;
@@ -355,14 +355,14 @@ where
         let gather_rows_kernel = compile(GATHER_ROWS_ENTRY)?;
         let gather_rows_bf16_kernel = compile(GATHER_ROWS_BF16_ENTRY)?;
         let gather_rows_fp16_kernel = compile(GATHER_ROWS_FP16_ENTRY)?;
-        let gather_rows_fp8_kernel = compile(GATHER_ROWS_FP8_ENTRY)?;
+        let gather_rows_fp8_kernel = compile_wide(GATHER_ROWS_FP8_ENTRY)?;
         let bf16_kernel = compile(BF16_ENTRY)?;
         let fp16_kernel = compile(FP16_ENTRY)?;
         let fp8_kernel = compile(FP8_ENTRY)?;
         let rs_kernel = compile(RS_ENTRY)?;
         let rs_bf16_kernel = compile(RS_BF16_ENTRY)?;
         let rs_fp16_kernel = compile(RS_FP16_ENTRY)?;
-        let rs_fp8_kernel = compile(RS_FP8_ENTRY)?;
+        let rs_fp8_kernel = compile_wide(RS_FP8_ENTRY)?;
         // Fused consumers are Intel-only and best effort.
 
         // A compile failure leaves the unfused path in place.
