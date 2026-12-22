@@ -708,3 +708,50 @@ fn dense_f16_mx8_knob() {
         );
     }
 }
+
+#[test]
+fn k6_buffer_parity() {
+    use tessera_rule_cases::testing::trellis::{assert_entries, live_fp16_cuda, pack_form};
+
+    let Some((settings, gpu)) = live_fp16_cuda() else {
+        return;
+    };
+    let mut rng = Noise(0x4D31_F160);
+    let g = linear(&[Dim::bounded(Rows, 16)], 1024, 256);
+    let name = "trellis_k6_mul1_f16";
+    let form = named(name).unwrap();
+    let bytes = pack_form([1, 1024, 256], name, None, INPUT_SIDE, &mut rng);
+    let weight = Weight::Packed(form, bytes);
+    let pins = Pins::default().pin("w", form);
+    for m in [1, 4, 8, 12] {
+        let x = rng.tensor(vec![m, 1024]);
+        let (tile, entry) = if m <= 8 {
+            (8, "dtr_m1f1")
+        } else {
+            (16, "dtr_m1f2")
+        };
+        let run = |db, want: &str| {
+            // Four K blocks per split reuse both buffers.
+            let knobs = [
+                ("trellis_mma:splits", 2),
+                ("trellis_mma:tile_rows", tile),
+                ("trellis_mma:m1f_db", db),
+            ];
+            let dev = bf16_dev(&gpu, pins.clone(), &knobs);
+            let plan = low(&g, m as u64, &dev);
+            assert_entries(want, &plan, &[want]);
+            let mut runner = open(plan, &settings).unwrap();
+            runner.load_weight(0, &weight).unwrap();
+            first_out(&mut *runner, std::slice::from_ref(&x))
+        };
+        let base = run(0, entry);
+        let db = run(1, &format!("{entry}_db"));
+        assert_eq!(base.len(), m * 256);
+        assert_eq!(db.len(), base.len());
+        assert!(base.iter().all(|v| v.is_finite()));
+        assert!(base.iter().any(|&v| v != 0.0));
+        for (i, (a, b)) in base.iter().zip(db).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "m={m} output {i}");
+        }
+    }
+}

@@ -59,15 +59,17 @@ fn dtr_pick(t: &TrellisMma) -> DtrPick {
     let k4 = Some("MMA_ONLY_DTR_K4");
     let (names, tiled) = match (t.bits, t.book, t.turned) {
         _ if is_q7x(t.book) => (["dtr_q7x_1", "dtr_q7x_2", "dtr_q7x_4"], true),
+        _ if t.m1f_db => return one(["dtr_m1f1_db", "dtr_m1f2_db"][ti], true, None),
         _ if is_mul1_f16(t.book) => (["dtr_m1f1", "dtr_m1f2", "dtr_m1f4"], true),
         (9, ..) => (["dtr_k4p5_gen1", "dtr_k4p5_gen2", "dtr_k4p5_gen4"], false),
         (8, 0, false) if t.tile == 8 => return one(["dtr_k4_p1", "dtr_k4_p1s"][s], true, k4),
         (8, 0 | 1, true) => return one(DTR_K4[t.book as usize][2 * ti + s], true, k4),
         (8, 2, true) => return one(DTR_K4[2][2 * ti + s], true, Some("MMA_ONLY_DTR_PMCGX")),
         (8, 4, true) => return one(DTR_K4[3][2 * ti + s], true, Some("MMA_ONLY_DTR_PMUL1X")),
-        (k2, book, _) if is_k2_form(k2, book) || is_dtr_spec(k2, book) => {
-            (["dtr_k2_gen1", "dtr_k2_gen2", "dtr_k2_gen4"], is_dtr_spec(k2, book))
-        }
+        (k2, book, _) if is_k2_form(k2, book) || is_dtr_spec(k2, book) => (
+            ["dtr_k2_gen1", "dtr_k2_gen2", "dtr_k2_gen4"],
+            is_dtr_spec(k2, book),
+        ),
         _ => {
             let entry = ["dtr_gen1", "dtr_gen2", "dtr_gen4"][ti];
             return DtrPick {
@@ -157,6 +159,7 @@ fn dtr_source(t: &TrellisMma) -> Source {
     let fit = p.fit.then(gen1_groups);
     let mut defs = vec![("MMA_ONLY_KIND", 1)];
     defs.extend(t.min_blocks.map(|v| v as usize).or(fit).map(|v| (def, v)));
+    defs.extend(t.m1f_db.then_some(("MMA_M1F_DB", 1)));
     if is_mul1_f16(t.book) || is_q7x(t.book) {
         let [k_def, t_def, s_def] = if is_mul1_f16(t.book) {
             ["MMA_ONLY_M1F", "MMA_M1F_TURNED", "MMA_M1F_SPLIT"]
@@ -275,6 +278,10 @@ dtr_mma_kernel! {
         emits: mma_emits,
         rocm_needs: |t: &TrellisMma| rocm_small_needs(t.tile),
         cuda_smem: |t: &TrellisMma| {
+            if t.m1f_db {
+                // The split counter reuses btab[0].
+                return (2048 + 2 * 256 * t.bits as usize) * 4;
+            }
             let base = if is_mul1_f16(t.book) {
                 DTR_WIDE_SMEM
             } else if is_q7x(t.book) && t.tile < 32 {
@@ -295,6 +302,7 @@ dtr_mma_kernel! {
         load: mma_load,
         extra: {
             x_bf16: bool,
+            m1f_db: bool,
             epi: u32,
             o_bf16: bool,
         }

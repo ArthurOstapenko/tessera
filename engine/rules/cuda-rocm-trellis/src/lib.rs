@@ -290,6 +290,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         ks,
         tile,
         min_blocks: tune.min_blocks().map(|v| v as u32),
+        m1f_db: is_mul1_f16(d.book) && d.k2 == 12 && tile < 32 && tune.m1f_db() != 0,
         bits: d.k2,
         book: d.book,
         turned,

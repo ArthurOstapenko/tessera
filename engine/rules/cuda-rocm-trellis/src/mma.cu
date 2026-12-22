@@ -191,6 +191,9 @@ static __device__ __forceinline__ void dtr_finish_split(
     }
     prim::block_sync();
     if (!is_last) return;
+#if defined(MMA_M1F_DB) && MMA_M1F_DB
+    if (j >= nr) return;
+#endif
     dtr_reduce_rows(part, svh, other, bias_p, out, ob, r0, nr, m, n, ks, TURNED, mode, j, lane);
 }
 
@@ -368,16 +371,22 @@ struct dtr_run {
 #define DTR_M1F_RUN(NT) dtr_run<NT>::at<MMA_ONLY_M1F, trellis::BOOK_MUL1_F16>::run( \
     x, w, suh, svh, out, part, cnt, other, bias_p, mode, m, n, k, ks, turned, sm)
 #endif
-#define DTR_M1F_DEF(NAME, NT, MIN_BLK)                                                        \
+#define DTR_M1F_DEF(NAME, NT, MIN_BLK, SM)                                                    \
     DTR_KERNEL(NAME, MIN_BLK, k2) {                                                           \
-        (void)k2; (void)book; (void)turned; __shared__ dtr_wide_smem sm;                      \
+        (void)k2; (void)book; (void)turned; __shared__ SM sm;                                 \
         DTR_M1F_RUN(NT);                                                                      \
     }
 
 // mul1-f16 at half-bit width `MMA_ONLY_M1F`, 8 to 32 rows.
-DTR_M1F_DEF(dtr_m1f1, 1u, DTR_T1_BLK)
-DTR_M1F_DEF(dtr_m1f2, 2u, DTR_T2_BLK)
-DTR_M1F_DEF(dtr_m1f4, 4u, DTR_T4_BLK)
+#if defined(MMA_M1F_DB) && MMA_M1F_DB
+using m1f_db_smem = stage_db_smem<float[16][128], 256u * MMA_ONLY_M1F>;
+DTR_M1F_DEF(dtr_m1f1_db, 1u, DTR_T1_BLK, m1f_db_smem)
+DTR_M1F_DEF(dtr_m1f2_db, 2u, DTR_T2_BLK, m1f_db_smem)
+#else
+DTR_M1F_DEF(dtr_m1f1, 1u, DTR_T1_BLK, dtr_wide_smem)
+DTR_M1F_DEF(dtr_m1f2, 2u, DTR_T2_BLK, dtr_wide_smem)
+DTR_M1F_DEF(dtr_m1f4, 4u, DTR_T4_BLK, dtr_wide_smem)
+#endif
 #elif defined(MMA_ONLY_Q7X)
 using dtr_q1_smem = stage_db_smem<float[8][128], 128u * MMA_ONLY_Q7X>; using dtr_q2_smem = stage_db_smem<float[16][128], 128u * MMA_ONLY_Q7X>;
 #define DTR_Q7X_DEF(NAME, NT, BLK, SM) DTR_KERNEL(NAME, BLK, k4) { \

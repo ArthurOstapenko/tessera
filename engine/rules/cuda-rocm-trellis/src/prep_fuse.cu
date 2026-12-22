@@ -92,12 +92,23 @@ static __device__ __forceinline__ void pf_rot(float t[4], const float vn[4], con
     if (!valid) { t[0] = t[1] = t[2] = t[3] = 0.0f; return; }
     float sc[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     if (turned) trellis::load4(suh + col, sc);
-    for (u32 i = 0u; i < 4u; i++) t[i] = vn[i] * sc[i];
+    for (u32 i = 0u; i < 4u; i++) {
+#if defined(DTR_RMS_COUNT)
+        // Round before the first Hadamard addition, as in generic prep.
+        t[i] = __fmul_rn(vn[i], sc[i]);
+#else
+        t[i] = vn[i] * sc[i];
+#endif
+    }
     if (turned) trellis::wht128(t, trellis::INV_SQRT128);
 }
 
 // Fused norm and multi-output trellis input rotation per 8-row tile.
-#if !defined(TESSERA_HIP) && defined(DTR_FORCE_FP16)
+#if defined(DTR_RMS_COUNT) && DTR_RMS_COUNT == 1
+extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_rms_f16(
+#elif defined(DTR_RMS_COUNT)
+extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_rms2_f16(
+#elif !defined(TESSERA_HIP) && defined(DTR_FORCE_FP16)
 extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_fused_f16(
 #else
 extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_fused(
@@ -105,6 +116,10 @@ extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_fused(
     const trellis::x_t* x, const u8* w_norm, const u8* b_norm, const float* suh0, const float* suh1,
     const float* suh2, const float* suh3, float* out, u32 m, u32 k, float eps, u32 count,
     u32 flags) {
+#if defined(DTR_RMS_COUNT)
+    count = DTR_RMS_COUNT;
+    flags = (flags & 15u) | 32u | 64u;
+#endif
     u32 r0 = blockIdx.y << 3u, nblk = k >> 7u;
     bool do_norm = (flags & 32u) != 0u;
     bool split_silu = (flags & 128u) != 0u;
@@ -127,6 +142,10 @@ extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_fused(
             mean = pf_warp_sum(s) / float(k);
         }
         float sq = 0.0f;
+#if defined(DTR_RMS_UNROLL)
+        constexpr u32 UNROLL = DTR_RMS_UNROLL;
+#pragma unroll UNROLL
+#endif
         for (u32 ci = 0u; ci < nblk; ci++) {
             u32 c0 = center ? (nblk - 1u - ci) : ci;
             float v[4];

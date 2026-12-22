@@ -324,3 +324,78 @@ fn rocm_prefill_knobs() {
     assert_eq!(tune("pre_t256_min_groups=41"), (128, 4));
     assert_eq!(tune("pre_full_grid=16"), (256, 1));
 }
+
+#[test]
+fn k6_decode_schedule() {
+    use tessera_lower::Compute;
+    use tessera_rule_cases::testing::trellis::{
+        assert_declined, assert_entries, cuda_texts, gb10, grid, has_def, low, pinned, sm120,
+    };
+    use tessera_testkit::graphs::{TurnPost, TurnedLinear, turned_linear};
+
+    let gpu = sm120("cuda sm_120", 170, 1502e9);
+    let form = "trellis_k6_mul1_f16";
+    let entry = "dtr_m1f1_db";
+    let name = "trellis_turned_trellis_k6_mul1_f16";
+    for (k, n, ks) in [(3072, 4096, 12), (4096, 3072, 16)] {
+        let graph = turned_linear(&TurnedLinear {
+            k,
+            n,
+            max_rows: 2048,
+            post: TurnPost::Signs,
+        });
+        for (plat, splits) in [(&gpu, ks), (&gb10(), ks / 4)] {
+            let mut dev = pinned(plat, Compute::Bf16, form);
+            assert_entries(form, &low(&graph, 1, &dev), &["dtr_m1f1"]);
+            dev.knobs.parse("trellis_turned:m1f_db=1").unwrap();
+            dev.knobs.parse("trellis_turned:min_blocks=4").unwrap();
+            for m in 1..=4 {
+                let plan = low(&graph, m, &dev);
+                assert!(has_def(&plan, entry, "#define MMA_M1F_DB 1\n"));
+                assert!(has_def(&plan, entry, "#define DTR_T1_BLK 4\n"));
+                assert_eq!(grid(&plan, name).1, n as usize / 128 * splits);
+                let step = plan.steps.iter().find(|s| s.kernel.name() == name).unwrap();
+                assert_eq!(step.kernel.needs().group_bytes, 32768);
+            }
+        }
+        let mut dev = pinned(&gpu, Compute::Bf16, form);
+        dev.knobs.parse("trellis_turned:m1f_db=1").unwrap();
+        dev.knobs
+            .parse(&format!("trellis_turned:splits={},rows=1..4", ks / 2))
+            .unwrap();
+        let half = low(&graph, 4, &dev);
+        assert_entries(form, &half, &[entry]);
+        assert_eq!(grid(&half, name).1, n as usize / 128 * (ks / 2));
+        for (m, nt) in [(64, 8), (2048, 16)] {
+            dev.knobs
+                .parse(&format!("trellis_turned:t{nt}_min_blocks=1"))
+                .unwrap();
+            let plan = low(&graph, m, &dev);
+            if m == 2048 {
+                let pre = "trellis_turned_f16_trellis_k6_mul1_f16";
+                assert_eq!(grid(&plan, pre).1, if k == 3072 { 32 } else { 48 });
+            }
+            let prefix = format!("dtr_pre_m1f_{nt}");
+            let key = format!("#define DTR_GEN{nt}_BLK 1\n");
+            assert!(
+                cuda_texts(&plan)
+                    .iter()
+                    .any(|(_, e, t)| e.starts_with(&prefix) && t.contains(&key))
+            );
+        }
+        let exact = dev.with_compute(Compute::Exact);
+        assert_declined(form, &low(&graph, 1, &exact), &["trellis_mma"], "dtr_");
+    }
+    for (bits, tile, want) in [
+        (6, 16, "dtr_m1f2_db"),
+        (6, 32, "dtr_m1f4"),
+        (5, 8, "dtr_m1f1"),
+    ] {
+        let mut dev = pinned(&gpu, Compute::Bf16, &format!("trellis_k{bits}_mul1_f16"));
+        dev.knobs.parse("trellis_mma:m1f_db=1").unwrap();
+        dev.knobs
+            .parse(&format!("trellis_mma:tile_rows={tile}"))
+            .unwrap();
+        assert_entries(form, &low(&base_graph(), 1, &dev), &[want]);
+    }
+}

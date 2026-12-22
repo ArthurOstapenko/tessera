@@ -231,15 +231,6 @@ fn prep_launches(p: &TrellisPrepGeglu, step: &Step) -> Vec<Launch> {
     launches
 }
 
-fn resolve_blk(tune: DtrTune<'_>, tile: usize, d: &Dense) -> Option<u32> {
-    match (tile, d.bits, d.book, d.turned()) {
-        (128, 4, 0, true) => tune.t16_min_blocks().or_else(|| tune.min_blocks()),
-        (64, 4, 0, true) => tune.t8_min_blocks().or_else(|| tune.min_blocks()),
-        _ => tune.min_blocks(),
-    }
-    .map(|v| v as u32)
-}
-
 fn eval_trellis_geglu(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let (d, epi): (Dense, Epi) = match_trellis_site(tree, at, dense_pick_cuda)?;
     if epi.mode != 0
@@ -328,7 +319,7 @@ fn eval_trellis_geglu(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> 
         k: d.k,
         ks: 1,
         tile,
-        min_blocks: resolve_blk(tune, tile, &d),
+        min_blocks: super::prep_fuse::resolve_blk(tune, tile, &d, false),
         bits: d.k2,
         book: d.book,
         turned: d.turned(),
