@@ -85,8 +85,13 @@ fn qsa_cert_selection() {
         lower(gr, 0, &[(Seqs, 2), (Context, c), (Rows, r)], d).unwrap()
     };
     let has = |p: &tessera_lower::Plan, n: &str| p.steps.iter().any(|s| s.kernel.name() == n);
-    let (ps, pp) = (lo(&g, 4096, 1, &dev), lo(&g, 131_072, 256, &dev));
+    let (p2, ps, pp) = (
+        lo(&g, 2048, 1, &dev),
+        lo(&g, 4096, 1, &dev),
+        lo(&g, 131_072, 256, &dev),
+    );
     let (pd, p5) = (lo(&g, 131_072, 1, &dev), lo(&g, 524_288, 8, &dev));
+    assert!(has(&p2, "fast_qsa_cert_pack") && has(&p2, "fast_qsa_batch"));
     assert!(has(&ps, "fast_qsa_cert_pack") && has(&ps, "fast_qsa_batch"));
     assert!(has(&pp, "fast_qsa_cert_pack") && has(&p5, "fast_qsa_cert_screen"));
     assert!(has(&pd, "fast_qsa_cert_screen") && has(&pd, "fast_qsa_cert_resolve"));
@@ -94,7 +99,28 @@ fn qsa_cert_selection() {
     assert!(sig.len() == 3 && sig.iter().any(|&(_, f, w, _, _)| f == "u8" && w == 25));
     let ids: Vec<_> = pd.kept.iter().map(|k| k.0).collect();
     assert_eq!(ids, [0, 1, 1 | 0x4000_0000]);
-    assert!([&ps, &pp, &p5].into_iter().all(|p| kept_sig(p) == sig));
+    assert!([&p2, &ps, &pp, &p5].into_iter().all(|p| kept_sig(p) == sig));
+    // Screen buffers use a separate arena from KV.
+    let kv_buf = pd.kept[0].1.buffer;
+    assert_eq!(pd.kept[1].1.buffer, kv_buf);
+    assert_ne!(pd.kept[2].1.buffer, kv_buf);
+    let p_no_cert = lo(
+        &g,
+        131_072,
+        1,
+        &dev.clone().without("fast_qsa_cert_resolve"),
+    );
+    let kv_span = |p: &tessera_lower::Plan| {
+        let b = p.kept[0].1.buffer;
+        let offs: Vec<_> = p
+            .kept
+            .iter()
+            .filter(|(id, _)| id & 0x4000_0000 == 0)
+            .map(|&(id, s)| (id, s.offset))
+            .collect();
+        (p.buffers[b as usize], offs)
+    };
+    assert_eq!(kv_span(&pd), kv_span(&p_no_cert));
 
     let mut d_off = dev.clone();
     d_off.knobs.set("fast_qsa_cert:max_rows", 0).unwrap();

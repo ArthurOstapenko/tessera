@@ -2,7 +2,7 @@
 
 use crate::form::Load;
 use crate::hazard::{COMM_LANE, overlaps};
-use crate::selected::{Home, Selected, Val, qsa_kept_order};
+use crate::selected::{Home, QSA_SCREEN_TAG, Selected, Val, qsa_kept_order};
 use crate::{KeptInfo, KernelRef, Loaded, Output, Plan, Share, Slot, Step, pack_shape};
 use crate::{Scratch, slot_span as span};
 use std::collections::{BTreeMap, HashMap};
@@ -377,7 +377,7 @@ impl Buffers<'_> {
             }
         }
         items.sort_unstable_by_key(|x| (x.0, qsa_kept_order(x.1), x.2, x.3, x.4));
-        let mut arenas: BTreeMap<u32, (u32, usize)> = BTreeMap::new();
+        let mut arenas: BTreeMap<(u32, bool), (u32, usize)> = BTreeMap::new();
         for (zone, index, room, info, v) in items {
             let value = self.s.values[v];
             let step = span(value.form.bytes(room));
@@ -386,11 +386,12 @@ impl Buffers<'_> {
             {
                 (self.buffer(step, zone), 0)
             } else {
-                let arena = match arenas.get_mut(&zone) {
+                let key = (zone, index & QSA_SCREEN_TAG != 0);
+                let arena = match arenas.get_mut(&key) {
                     Some(entry) => entry,
                     None => {
                         let buf = self.buffer(0, zone);
-                        arenas.entry(zone).or_insert((buf, 0))
+                        arenas.entry(key).or_insert((buf, 0))
                     }
                 };
                 self.arena_slot(arena, zone, step)

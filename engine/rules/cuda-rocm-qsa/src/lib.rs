@@ -611,8 +611,9 @@ pub(crate) fn qsa_mode_drafts(
     tree: &Tree,
     at: T,
     tc_bf16: bool,
+    split_all: bool,
 ) -> Option<Result<Vec<Draft>, String>> {
-    check_qsa_mode(tree, at, false, tc_bf16)
+    check_qsa_mode(tree, at, false, tc_bf16, split_all)
 }
 
 /// Lowers `Op::Qsa` to CUDA or ROCm kernels.
@@ -621,6 +622,7 @@ fn check_qsa_mode(
     at: T,
     rocm: bool,
     tc_bf16: bool,
+    split_all: bool,
 ) -> Option<Result<Vec<Draft>, String>> {
     if tc_bf16 && tree.compute_at(at) != Compute::Bf16 {
         return None;
@@ -828,7 +830,7 @@ fn check_qsa_mode(
         if let Some(mr) = mrope {
             inc_reads.push(Read::Node(mr.node));
         }
-        if all_blocks {
+        if all_blocks && !split_all {
             inc_reads.push(Read::Node(q));
             let d0 = Draft::new(
                 FastQsaKeysInc {
@@ -900,11 +902,11 @@ fn check_qsa(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if tree.qsa_cert_active(at) {
         return None;
     }
-    let mut out = match qsa_mode_drafts(tree, at, false)? {
+    let mut out = match qsa_mode_drafts(tree, at, false, false)? {
         Ok(d) => d,
         Err(e) => return Some(Err(e)),
     };
-    if let Some(Ok(tc)) = qsa_mode_drafts(tree, at, true) {
+    if let Some(Ok(tc)) = qsa_mode_drafts(tree, at, true, false) {
         let mut both: Vec<Draft> = tc.into_iter().map(|d| d.choice(0)).collect();
         both.extend(out.into_iter().map(|d| d.choice(1)));
         out = both;
@@ -913,7 +915,7 @@ fn check_qsa(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
 }
 
 fn check_qsa_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    check_qsa_mode(tree, at, true, false)
+    check_qsa_mode(tree, at, true, false, false)
 }
 
 cuda_rule!("fast_qsa", check = check_qsa);

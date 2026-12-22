@@ -228,11 +228,11 @@ fn check_qsa_cert(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         return None;
     };
     let bk = op.block_cache?;
-    let base_sc = match qsa_mode_drafts(tree, at, false)? {
+    let base_sc = match qsa_mode_drafts(tree, at, false, true)? {
         Ok(d) => d,
         Err(e) => return Some(Err(e)),
     };
-    let base_tc = qsa_mode_drafts(tree, at, true).and_then(Result::ok);
+    let base_tc = qsa_mode_drafts(tree, at, true, true).and_then(Result::ok);
     let (q, k) = (node.args[0], node.args[1]);
     let (&[seqs, _, _], &[rows, _, _]) = (&tree.node(k).shape[..], &tree.node(q).shape[..]) else {
         return Some(Ok(pick_choices(base_tc, base_sc)));
