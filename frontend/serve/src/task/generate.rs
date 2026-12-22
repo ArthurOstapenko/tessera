@@ -116,7 +116,7 @@ pub(super) fn resolve_kv(
         }
         cfg
     } else {
-        if super::mtp::prefix_marks(o) > 0 || s.gpu().is_none() || e.integrated() {
+        if super::mtp::prefix_marks(o) > 0 || s.gpu().is_none() || e.integrated() || e.stateful() {
             return Ok(None);
         }
         let [total, avail] = tessera_engine::sizer::host();

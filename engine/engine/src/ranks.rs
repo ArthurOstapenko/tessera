@@ -789,6 +789,9 @@ impl Engine {
         let (store, run) = (self.kv_store.as_mut().expect("kv_store"), &mut self.runner);
         match &msg {
             KvMsg::SaveState(key, slot, snap) => {
+                if store.has_state(*key) {
+                    return Ok(0);
+                }
                 let mut buf = vec![0u8; store.state_bytes()];
                 let snap_opt = (*snap != u32::MAX).then_some(*snap);
                 if run.download_state(*slot, snap_opt, &mut buf)? {
