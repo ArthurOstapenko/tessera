@@ -14,6 +14,13 @@ fn ws(s: &str) -> Vec<String> {
     s.split_whitespace().map(String::from).collect()
 }
 
+fn fresh(name: &str) -> std::path::PathBuf {
+    let dir = tessera_testkit::scratch(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 fn origin(v: &str) -> Option<Origin> {
     split(&ws(&format!("--model {v}"))).ok()?.0
 }
@@ -109,16 +116,7 @@ fn parses_router_origin() {
     let m = |mem| v2_machine(&sp, None, None, None, mem).unwrap();
     let got = [Bytes(14 << 30), Bytes(19_500 << 20), Bytes(32 << 30), Device, Off]
         .map(|x| (m(x).device_memory_bytes >> 30, m(x).room_bytes >> 30, m(x).reserve_bytes));
-    assert_eq!(
-        got,
-        [
-            (24, 14, Some(0)),
-            (24, 19, Some(0)),
-            (24, 19, Some(0)),
-            (24, 19, Some(0)),
-            (24, 19, Some(0)),
-        ]
-    );
+    assert_eq!(got, [14, 19, 19, 19, 19].map(|room| (24, room, Some(0))));
 }
 
 #[test]
@@ -135,13 +133,7 @@ fn v2_flags_override() {
     }
     let v1p = sp("--recipe gemma-4-e4b --slots 4 serve").unwrap().0;
     assert!(open_side(v1p.as_ref(), None).is_err());
-    let mk = |n| {
-        let d = tessera_testkit::scratch(n);
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    };
-    let (tiny, cache, nv2, two) = (mk("v2-t"), mk("v2-g"), mk("v2-n"), mk("v2-2"));
+    let (tiny, cache, nv2, two) = (fresh("v2-t"), fresh("v2-g"), fresh("v2-n"), fresh("v2-2"));
     let doc = serde_json::json!({"schema": "2.0.0", "kind": "model", "model": {"id": "tiny", "native_max_model_len": 1048576, "min_context": 131072, "target_context": 262144, "max_slots": 16}, "kv": {"ladder": ["fp8"], "bytes_per_token": {"fp8": 1}}, "variants": [{"name": "k4", "default": true, "min_kv": "fp8", "weights": {"hf": "a/b@0123456789abcdef0123456789abcdef01234567"}, "size": {"device_bytes": 1000000}}]});
     std::fs::write(tiny.join("model.json"), doc.to_string()).unwrap();
     std::fs::write(nv2.join("model.json"), r#"{"weights":true}"#).unwrap();
@@ -238,18 +230,12 @@ fn splits_p2p_flags() {
 #[test]
 fn syncs_v2_memory() {
     use crate::machine::sync_v2_machine_with;
-    let dir = tessera_testkit::scratch("v2-multinode-sync");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let (dir, prof, pdir) = (fresh("v2-multinode-sync"), fresh("prof-mentat"), fresh("v2-probe-http"));
     let doc = serde_json::json!({"schema": "2.0.0", "kind": "model", "model": {"id": "ds-sync-test", "native_max_model_len": 262144, "min_context": 131072, "target_context": 262144, "max_slots": 16}, "kv": {"ladder": ["nvfp4"], "bytes_per_token": {"nvfp4": 4096}}, "variants": [{"name": "k4", "default": true, "min_kv": "nvfp4", "weights": {"hf": "a/b@0123456789abcdef0123456789abcdef01234567"}, "size": {"device_bytes": 160u64 << 30}}]});
     let ov = serde_json::json!({"schema": "2.0.0", "kind": "overlays", "model": "ds-sync-test", "overlays": {"cuda": {"scoped": [{"for": {"nodes": 2}, "size": {"device_bytes": 80u64 << 30}}]}}});
     std::fs::write(dir.join("model.json"), doc.to_string()).unwrap();
     std::fs::write(dir.join("overlays.json"), ov.to_string()).unwrap();
-    let mk_specs = |g: u64| crate::size::Specs {
-        name: "GB10".into(), backend: "cuda".into(), arch: "sm_121".into(), driver: String::new(),
-        integrated: true, memory: 128 << 30, free: Some(g << 30), max_buffer: None,
-        host: [128 << 30, g << 30],
-    };
+    let mk_specs = |g: u64| crate::size::Specs { name: "GB10".into(), backend: "cuda".into(), arch: "sm_121".into(), integrated: true, memory: 128 << 30, free: Some(g << 30), host: [128 << 30, g << 30], ..Default::default() };
     let (s0, s1) = (mk_specs(112), mk_specs(94));
     let src = Source::open(Some(Origin::Recipe(dir.display().to_string())), Progress::default()).unwrap();
     let bundle = &src.v2.as_ref().unwrap().bundle;
@@ -295,13 +281,36 @@ fn syncs_v2_memory() {
     assert!(c0 == c1 && c0.room_bytes == 89 << 30 && c0.reserve_bytes == Some(0));
     let (y0, y1) = (src.resolve_v2_on(&flags, c0).unwrap().unwrap(), src.resolve_v2_on(&flags, c1).unwrap().unwrap());
     assert_eq!(flag(&y0, "--slots").as_deref(), Some("8"));
-    for k in ["--slots", "--kv-cache-tokens", "--max-model-len", "--kv-dtype"] {
-        assert_eq!(flag(&y0, k), flag(&y1, k), "{k}");
+    assert!(["--slots", "--kv-cache-tokens", "--max-model-len", "--kv-dtype"].iter().all(|k| flag(&y0, k) == flag(&y1, k)));
+    // Loopback preflight: sized+unsized agree, failures and mismatches propagate.
+    let (cfg, g) = (tessera_serve::ranks::RankConfig { slots: 8, max_model_len: 131_072, kv_cache_tokens: Some(5_152_768), kv_dtype: None }, 1_000_000_000u64);
+    let local = |c: &tessera_serve::ranks::RankConfig, cap: u64| -> Result<Option<_>, crate::source::Stop> {
+        let r = crate::size::plan_clamped(c.kv_cache_tokens, c.max_model_len, cap, 0, false, true, |kv| Ok(tessera_engine::sizer::Sizes { weights: 84_790_000_000, kept: kv.unwrap() as u64 * 5_628, ..Default::default() }))?;
+        crate::size::check_fit(r.need, r.avail, 0, None).map(|()| Some(r))
+    };
+    let run_one = |rk: &mut _, c: &_, f: &(dyn Fn() -> Result<_, _> + Sync)| -> Result<Option<usize>, crate::source::Stop> {
+        let p = crate::size::start_preflight(rk, "flat", &set1, &Progress::default())?;
+        crate::size::finish_preflight(p, c, f(), &Progress::default())
+    };
+    let pair_pre = |rk0: &mut _, rk1: &mut _, c1: &_, f1: &(dyn Fn() -> Result<_, _> + Sync)| std::thread::scope(|sc| {
+        let h = sc.spawn(|| run_one(rk1, c1, f1));
+        (run_one(rk0, &cfg, &|| Ok(None)), h.join().unwrap())
+    });
+    let (r0, r1) = pair_pre(&mut rk0, &mut rk1, &cfg, &|| local(&cfg, 113_490_000_000));
+    assert!(r0.unwrap() == Some(5_099_456) && r1.unwrap() == Some(5_099_456));
+    let bad = tessera_serve::ranks::RankConfig { kv_cache_tokens: Some(4_000_000), ..cfg.clone() };
+    for (c1, w0, w1, f1) in [
+        (&cfg, "rank 1", "recipe needs", (&|| local(&cfg, 80 * g)) as &(dyn Fn() -> Result<_, _> + Sync)),
+        (&cfg, "rank 1", "bad header", &|| Err(crate::source::Stop::Failed("bad header".into()))),
+        (&bad, "kv_cache_tokens", "kv_cache_tokens", &|| local(&bad, 120 * g)),
+    ] {
+        let (e0, e1) = pair_pre(&mut rk0, &mut rk1, c1, f1);
+        assert!(e0.unwrap_err().to_string().contains(w0) && e1.unwrap_err().to_string().contains(w1));
     }
+    std::fs::write(prof.join("recipe.toml"), "name=\"base-name\"\n[weights]\npath=\"w\"\n[profile.auto]\nfilter={gpus=2}\n[profile.auto.serve]\nserved_model_name=\"profile-served\"\n").unwrap();
+    let pe = Source::open(Some(Origin::Recipe(prof.display().to_string())), Progress::default()).unwrap().serve_options_ranked(&ws("--mentat 127.0.0.1:1 --ranks 2 --join-timeout 1"), Default::default(), None).err().unwrap().to_string();
+    assert!(pe.contains("profile-served") && !pe.contains("base-name"), "{pe}");
     // serve_probe preserves base.serve HTTP flags identically for multi-node.
-    let pdir = tessera_testkit::scratch("v2-probe-http");
-    let _ = std::fs::remove_dir_all(&pdir);
-    std::fs::create_dir_all(&pdir).unwrap();
     let pdoc = serde_json::json!({"schema": "2.0.0", "kind": "model", "model": {"id": "probe-http", "native_max_model_len": 4096, "min_context": 4096, "target_context": 4096, "max_slots": 4}, "base": {"serve": {"max_connections": 512, "served_model_name": "pretty-name", "api_key": "secret", "port": 9123}}, "kv": {"ladder": ["fp8"], "bytes_per_token": {"fp8": 1}}, "variants": [{"name": "k4", "default": true, "min_kv": "fp8", "weights": {"hf": "a/b@0123456789abcdef0123456789abcdef01234567"}, "size": {"device_bytes": 1000000}}]});
     let sc = serde_json::json!({"scoped": [{"for": {"nodes": 2}, "size": {"device_bytes": 1000000}}]});
     let pov = serde_json::json!({"schema": "2.0.0", "kind": "overlays", "model": "probe-http", "overlays": {"host": sc, "cuda": sc, "metal": sc, "rocm": sc, "intel": sc}});
@@ -312,4 +321,30 @@ fn syncs_v2_memory() {
     let http = |o: &tessera_serve::start::Options| (o.max_connections, o.name.clone(), o.api_key.clone(), o.port);
     assert_eq!(http(&solo), (512, Some("pretty-name".into()), Some("secret".into()), 9123));
     assert_eq!(http(&multi), http(&solo));
+}
+
+#[test]
+fn clamps_kv_budget() {
+    use crate::size::{Specs, base_room, check_fit, kv_page_rows, plan_clamped};
+    use tessera_engine::sizer::Sizes;
+    let (page, mem, g) = (kv_page_rows(), 24u64 << 30, 1_000_000_000u64);
+    let sp = |free| Specs { backend: "cuda".into(), memory: mem, free: Some(free), ..Default::default() };
+    let db = tessera_engine::device_budget(Device, mem, false).unwrap();
+    assert_eq!([base_room(&sp(mem), Device), base_room(&sp(db - 1), Device), base_room(&sp(mem), Bytes(20 << 30)), base_room(&sp(mem), Off)], [db, db - 1, 20 << 30, mem]);
+    for (req, mlen, w, f, bpt, cap, el, want) in [
+        (Some(5_152_768), 131_072, 84_790_000_000u64, 0u64, 5_628u64, 113_490_000_000u64, true, Some(5_099_456)),
+        (Some(10_000_000), 131_072, 70 * g, 25 * g, 2_000, 114 * g, true, Some(9_333_184)),
+        (Some(262_144), 131_072, 100 * g, 0, 100_000, 113_107_200_000, true, Some(131_072)),
+        (Some(262_144), 131_072, 100 * g, 0, 100_000, 110 * g, true, None),
+        (Some(8_192), 4_097, 0, 0, 1_000, 4_160_000, true, Some(4_160)),
+        (Some(8_192), 4_097, 0, 0, 1_000, 4_150_000, true, None),
+        (Some(4_100), 4_097, 0, 0, 1_000, 4_160_000, true, None),
+        (Some(5_152_768), 131_072, 84_790_000_000, 0, 5_628, 113_490_000_000, false, None),
+        (None, 4096, db + 1, 0, 0, base_room(&sp(mem), Device), true, None),
+    ] {
+        let r = plan_clamped(req, mlen, cap, 0, false, el, |kv| Ok(Sizes { weights: w, kept: f + kv.unwrap_or(0) as u64 * bpt, ..Default::default() })).unwrap();
+        assert!(r.clamped == want && r.clamped.map_or_else(|| r.need <= r.avail || check_fit(r.need, r.avail, 0, None).unwrap_err().to_string().contains("recipe needs"), |to| to.is_multiple_of(page) && r.need <= r.avail));
+    }
+    let step = plan_clamped(Some(1024), 512, 1000, 0, false, true, |kv| Ok(Sizes { kept: (kv.unwrap() as u64).div_ceil(128) * 128, ..Default::default() })).unwrap();
+    assert!(step.clamped == Some(832) && step.need <= 1000);
 }

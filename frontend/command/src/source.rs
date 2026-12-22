@@ -757,7 +757,7 @@ impl Source {
         }))
     }
 
-    /// Syncs multi-node v2 memory bounds, then builds serve options.
+    /// Syncs multi-node bounds, clamps KV, and builds serve options.
     pub(crate) fn serve_options_ranked(
         mut self,
         flags: &[String],
@@ -772,40 +772,46 @@ impl Source {
         if let Some(state) = &self.v2
             && !ranks.alone()
         {
-            let model = probe_name
+            let name = probe_name
                 .or_else(|| state.bundle.model_id().map(String::from))
                 .unwrap_or_else(|| state.bundle.source.clone());
             let agreed = crate::machine::sync_v2_machine(
                 &mut ranks,
-                &model,
+                &name,
                 head,
                 &state.bundle,
                 &self.progress,
             )?;
             self.v2_machine = Some(agreed);
         }
-        let mut options = self.serve_options(flags)?;
-        options.ranks.adopt_prepared(ranks);
-        Ok(options)
-    }
-
-    /// Sizes recipes before their fetch, and live models together.
-    pub(crate) fn serve_options(mut self, flags: &[String]) -> Result<Options, Stop> {
-        let end = flags
-            .iter()
-            .position(|f| f == "--also")
-            .unwrap_or(flags.len());
-        let early = self.early_preflight(&flags[..end])?;
-        if early {
+        let early = self.early_preflight(head)?;
+        let first = if early {
             self.files = Files::Headers;
-            crate::size::preflight(self.one(&flags[..end])?)?;
+            self.one(head)?
+        } else {
+            self.options(flags)?
+        };
+        let do_size = early || first.live();
+        let (agreed, ranks, kept) =
+            crate::size::preflight_ranked(first, ranks, do_size, &self.progress, |r, kv| {
+                let mut o = self.one(head)?;
+                o.ranks.copy_topology(r);
+                if let Some(tokens) = kv {
+                    o.kv_cache_tokens = Some(tokens);
+                }
+                Ok(o)
+            })?;
+        if early {
             self.files = Files::Whole;
         }
-        let options = self.options(flags)?;
-        // Live holds all its models at once: size them first.
-        if options.live() && !early {
-            crate::size::preflight(self.one(&flags[..end])?)?;
+        let mut options = match kept {
+            Some(o) => o,
+            None => self.options(flags)?,
+        };
+        if let Some(tokens) = agreed {
+            options.kv_cache_tokens = Some(tokens);
         }
+        options.ranks.adopt_prepared(ranks);
         Ok(options)
     }
 
