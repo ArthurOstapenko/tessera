@@ -107,6 +107,18 @@ fn loading_flags() {
     assert!(o.flag("--read-threads", "0".into()).is_none());
     assert!(o.flag("--loop-guard", "min=16".into()).is_some());
     assert!(o.flag("--loop-guard", "min=8".into()).is_none() && o.loop_guards == ["min=16"]);
+    let def = crate::start::http_limits(&o);
+    assert_eq!(def.body_limit("/v1/chat/completions"), 32 << 20);
+    assert_eq!(def.body_limit("/v1/diarize"), 256 << 20);
+    assert_eq!(def.body_limit("/v1/audio/transcriptions"), 256 << 20);
+    for (raw, want) in [("256M", 256 << 20), ("1G", 1 << 30), ("1024", 1024)] {
+        assert!(o.flag("--max-body", raw.into()).is_some() && o.max_body == Some(want));
+    }
+    assert!(o.flag("--max-body", "0".into()).is_none());
+    assert!(o.flag("--max-body", "bogus".into()).is_none());
+    let custom = crate::start::http_limits(&o);
+    assert_eq!(custom.body_limit("/v1/chat/completions"), 1024);
+    assert_eq!(custom.body_limit("/v1/diarize"), 1024);
     let h = crate::start::help();
     assert!(h.contains("/v1/chat/completions") && h.contains("/v1/audio/transcriptions"));
     assert!(h.contains("/v1/diarize") && !crate::task::names().contains(&"diarize"));

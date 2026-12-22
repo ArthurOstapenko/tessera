@@ -19,7 +19,7 @@ fn stub(r: &Request) -> Response {
                 body: Body::Events(rx.into()),
             }
         }
-        ("POST", "/echo") => Response::json(200, &json!({ "len": r.body.len() })),
+        ("POST", "/echo" | "/v1/diarize") => Response::json(200, &json!({ "len": r.body.len() })),
         ("POST", "/audio") => {
             let (tx, rx) = mpsc::channel();
             let _ = tx.send(b"ABCD".to_vec());
@@ -43,6 +43,7 @@ fn server(cors: Option<&str>) -> TcpStream {
     let address = listener.local_addr().unwrap();
     let limits = Limits {
         max_body: 64,
+        route_max_body: vec![("/v1/diarize", 256)],
         head_timeout: TCP_TIMEOUT,
         body_timeout: TCP_TIMEOUT,
         write_timeout: TCP_TIMEOUT,
@@ -124,7 +125,23 @@ fn refused_requests() {
     for (request, status) in cases {
         let out = exchange(request);
         assert!(out.starts_with(&format!("HTTP/1.1 {status} ")), "{out}");
+        if status == "413" {
+            let body: serde_json::Value =
+                serde_json::from_str(out.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert!(out.contains("Content-Type: application/json\r\n"), "{out}");
+            assert_eq!(
+                body["error"]["message"],
+                "request body exceeds the 64 bytes limit"
+            );
+        }
     }
+    let ok = format!(
+        "POST /v1/diarize?model=m HTTP/1.1\r\nConnection: close\r\nContent-Length: 128\r\n\r\n{}",
+        "a".repeat(128)
+    );
+    assert!(exchange(&ok).contains(r#"{"len":128}"#));
+    let big = exchange("POST /v1/diarize HTTP/1.1\r\nContent-Length: 257\r\n\r\n");
+    assert!(big.starts_with("HTTP/1.1 413 ") && big.contains("256 bytes limit"));
 }
 
 #[test]
@@ -143,12 +160,21 @@ fn chunked_request_body() {
     assert!(out.contains(r#""len":15"#), "{out}");
     assert_eq!(out.matches("HTTP/1.1 200 OK").count(), 2, "{out}");
     let too_big = format!(
-        "POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\
-         {:x}\r\n{}\r\n0\r\n\r\n",
+        "POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
         65,
         "a".repeat(65)
     );
-    assert!(exchange(&too_big).starts_with("HTTP/1.1 413 "));
+    let out = exchange(&too_big);
+    assert!(
+        out.starts_with("HTTP/1.1 413 ") && out.contains("64 bytes limit"),
+        "{out}"
+    );
+    let chunked_ok = format!(
+        "POST /v1/diarize HTTP/1.1\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+        128,
+        "b".repeat(128)
+    );
+    assert!(exchange(&chunked_ok).contains(r#"{"len":128}"#));
 }
 
 #[test]

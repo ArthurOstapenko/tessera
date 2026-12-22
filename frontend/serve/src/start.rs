@@ -1,5 +1,6 @@
 //! Loads each model on a thread and serves HTTP.
 
+pub(crate) use crate::auth::check_auth;
 use crate::task::SamplingSource;
 use crate::task::{self, Load};
 use std::any::Any;
@@ -27,6 +28,7 @@ pub(crate) const SERVER_FLAGS: &[&str] = &[
     "[--port <n>]",
     "[--port-file <path>]",
     "[--max-connections <n>]",
+    "[--max-body <size>]",
     "[--api-key <key>]",
     "[--api-key-file <path>]",
     "[--cors-origin <origin>]",
@@ -164,6 +166,8 @@ pub struct Options {
     /// Compiled kernel image cache directory, or `off`.
     pub kernel_cache: Option<String>,
     pub max_connections: usize,
+    /// Optional HTTP request body byte cap for all routes.
+    pub max_body: Option<usize>,
     /// Optional API key required on non-health routes.
     pub api_key: Option<String>,
     /// `api_key` came from `--api-key-file`.
@@ -239,6 +243,7 @@ impl Default for Options {
             attic: false,
             kernel_cache: None,
             max_connections: 64,
+            max_body: None,
             api_key: None,
             key_from_file: false,
             cors_origin: None,
@@ -414,6 +419,7 @@ impl Options {
             }
             "--loop-guard" => LoopGuard::add(&mut self.loop_guards, value)?,
             "--max-connections" => self.max_connections = value.parse().ok()?,
+            "--max-body" => self.max_body = Some(tessera_http::parse_size(&value)?),
             "--api-key" if !self.key_from_file => {
                 self.api_key = Some((!value.is_empty()).then_some(value)?)
             }
@@ -650,6 +656,7 @@ pub fn run(mut options: Options) -> Result<(), String> {
         port: options.port,
         port_file: options.port_file.take(),
         max_connections: options.max_connections,
+        max_body: options.max_body,
         cors_origin: options.cors_origin.clone(),
         api_key: options.api_key.take(),
         ranks: std::mem::take(&mut options.ranks),
@@ -725,11 +732,7 @@ where
 
     let (host, port) = (probe.host.clone(), probe.port);
     let port_file = probe.port_file.take();
-    let limits = tessera_http::Limits {
-        gate: Arc::new(tessera_http::Capped::new(probe.max_connections)),
-        cors: probe.cors_origin.clone(),
-        ..Default::default()
-    };
+    let limits = http_limits(&probe);
     let key = probe.api_key.take();
     let progress = probe.progress.clone();
     let max_connections = probe.max_connections;
@@ -897,9 +900,18 @@ fn write_port(path: &Path, port: u16) -> std::io::Result<()> {
     std::fs::write(&part, format!("{port}\n")).and_then(|()| std::fs::rename(&part, path))
 }
 
-/// Constant-time equality over two byte slices.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+/// Builds HTTP connection and body limits from `probe`.
+pub(crate) fn http_limits(probe: &Options) -> tessera_http::Limits {
+    let mut limits = tessera_http::Limits {
+        gate: Arc::new(tessera_http::Capped::new(probe.max_connections)),
+        cors: probe.cors_origin.clone(),
+        ..Default::default()
+    };
+    match probe.max_body {
+        Some(bytes) => limits.max_body = bytes,
+        None => limits.route_max_body = tessera_routes::body_limits(),
+    }
+    limits
 }
 
 type Form = &'static dyn tessera_engine::form::Load;
@@ -917,46 +929,6 @@ fn form_name(value: &str, ok: impl Fn(Form) -> bool) -> Option<String> {
             .filter(|&f| ok(f))
             .map(|f| f.name().into()),
     }
-}
-
-/// Checks `Authorization: Bearer` or `x-api-key` on non-health routes.
-pub(crate) fn check_auth(
-    expected: &str,
-    request: &tessera_http::Request,
-) -> Option<tessera_http::Response> {
-    if request.method == "GET" && tessera_routes::HEALTH.contains(&request.path.as_str()) {
-        return None;
-    }
-    let bearer = request.header("authorization").and_then(|v| {
-        v.strip_prefix("Bearer ")
-            .or_else(|| v.strip_prefix("bearer "))
-    });
-    let ws_key = request
-        .headers
-        .iter()
-        .filter(|(k, _)| k == "sec-websocket-protocol")
-        .flat_map(|(_, v)| v.split(','))
-        .find_map(|p| p.trim().strip_prefix("openai-insecure-api-key."));
-    let provided = bearer.or_else(|| request.header("x-api-key")).or(ws_key);
-    if provided.is_some_and(|got| ct_eq(got.as_bytes(), expected.as_bytes())) {
-        return None;
-    }
-    let body = if request.path == "/v1/messages" {
-        serde_json::json!({
-            "type": "error",
-            "error": {"type": "authentication_error", "message": "invalid api key"},
-        })
-    } else {
-        serde_json::json!({
-            "error": {
-                "message": "invalid api key",
-                "type": "AuthenticationError",
-                "param": null,
-                "code": 401,
-            }
-        })
-    };
-    Some(tessera_http::Response::json(401, &body))
 }
 
 /// Loads the model into `slot`.

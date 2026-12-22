@@ -13,6 +13,7 @@ pub mod mocks;
 pub mod recall;
 pub mod responses;
 
+pub use audio::body_limits;
 use http::{Body, Request, Response};
 pub use images::base64;
 use responses::{MemoryStore, ResponseStore};
@@ -890,9 +891,7 @@ endpoint!("POST", "/v1/embeddings", workload = "embed", "tessera:embedding_reque
 /// Shared default in-memory store for `route`.
 fn default_store() -> Arc<dyn ResponseStore> {
     static STORE: OnceLock<Arc<dyn ResponseStore>> = OnceLock::new();
-    STORE
-        .get_or_init(|| Arc::new(MemoryStore::default()))
-        .clone()
+    Arc::clone(STORE.get_or_init(|| Arc::new(MemoryStore::default())))
 }
 
 /// Dispatches `request` through the registered routes.

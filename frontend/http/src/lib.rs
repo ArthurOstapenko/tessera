@@ -7,9 +7,13 @@ mod client_test;
 pub mod form;
 #[cfg(test)]
 mod lib_test;
+mod limits;
+#[cfg(test)]
+mod limits_test;
 mod peer;
 
 pub use base64::{base64_decode_any, decode as base64_decode, encode as base64};
+pub use limits::{Capped, Gate, Limits, parse_size};
 pub use peer::Peer;
 use peer::{DISCONNECT_POLL, peer_closed};
 
@@ -217,43 +221,6 @@ impl Response {
     }
 }
 
-/// Chooses the connections to serve. Threads share one gate.
-pub trait Gate: Send + Sync {
-    /// Whether to serve `peer`. A yes counts it open.
-    fn enter(&self, peer: Option<SocketAddr>) -> bool;
-    /// A served connection from `peer` ended.
-    fn leave(&self, peer: Option<SocketAddr>);
-}
-
-/// Serves at most `max` connections at once.
-pub struct Capped {
-    max: usize,
-    open: AtomicUsize,
-}
-
-impl Capped {
-    pub fn new(max: usize) -> Self {
-        Self {
-            max,
-            open: AtomicUsize::new(0),
-        }
-    }
-}
-
-impl Gate for Capped {
-    fn enter(&self, _peer: Option<SocketAddr>) -> bool {
-        let entered = self.open.fetch_add(1, Ordering::Relaxed) < self.max;
-        if !entered {
-            self.open.fetch_sub(1, Ordering::Relaxed);
-        }
-        entered
-    }
-
-    fn leave(&self, _peer: Option<SocketAddr>) {
-        self.open.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
 /// Set by the first SIGTERM or SIGINT.
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -364,43 +331,12 @@ impl Drop for Busy {
     }
 }
 
-pub struct Limits {
-    /// Chooses the connections to serve.
-    pub gate: Arc<dyn Gate>,
-    /// Stops requests for a shutdown.
-    pub drain: Arc<Drain>,
-    pub max_body: usize,
-    pub max_head: usize,
-    /// Time to read one request head, or to wait idle.
-    pub head_timeout: Duration,
-    pub body_timeout: Duration,
-    pub write_timeout: Duration,
-    /// Time between `: keep-alive` lines in a quiet stream.
-    pub keep_alive: Duration,
-    /// Optional `Access-Control-Allow-Origin` header value.
-    pub cors: Option<String>,
-}
-
-impl Default for Limits {
-    fn default() -> Limits {
-        Limits {
-            gate: Arc::new(Capped::new(64)),
-            drain: Arc::default(),
-            max_body: 32 << 20,
-            max_head: 64 << 10,
-            head_timeout: Duration::from_secs(60),
-            body_timeout: Duration::from_secs(60),
-            write_timeout: Duration::from_secs(60),
-            keep_alive: Duration::from_secs(5),
-            cors: None,
-        }
-    }
-}
-
 /// A transport failure that ends the connection.
 enum Fail {
     /// Answer with this status, then close.
     Status(u16),
+    /// Request body exceeded `limit` bytes on `path`.
+    TooLarge { limit: usize, path: String },
     /// Close without an answer.
     Gone,
 }
@@ -505,6 +441,23 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
                     true,
                     limits.cors.as_deref(),
                 );
+                return;
+            }
+            Err(Fail::TooLarge { limit, path }) => {
+                MALFORMED.add(1);
+                let body = limits::too_large(&path, limit);
+                if head(
+                    &mut stream,
+                    413,
+                    "application/json",
+                    Some(body.len()),
+                    true,
+                    limits.cors.as_deref(),
+                )
+                .is_ok()
+                {
+                    let _ = stream.write_all(&body);
+                }
                 return;
             }
         };
@@ -682,12 +635,16 @@ fn read(
         if chunked && length.is_some() {
             return Err(Fail::Status(400));
         }
-        let length = length.unwrap_or(0);
-        if length > limits.max_body {
-            return Err(Fail::Status(413));
-        }
         let target = parsed.path.unwrap_or("/");
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let max_body = limits.body_limit(path);
+        let length = length.unwrap_or(0);
+        if length > max_body {
+            return Err(Fail::TooLarge {
+                limit: max_body,
+                path: path.to_string(),
+            });
+        }
         let mut request = Request {
             method: parsed.method.unwrap_or("").to_string(),
             path: path.to_string(),
@@ -702,7 +659,14 @@ fn read(
         }
         let deadline = Instant::now() + limits.body_timeout;
         request.body = match chunked {
-            true => read_chunked(stream, buffer, limits, deadline)?,
+            true => read_chunked(
+                stream,
+                buffer,
+                limits.max_head,
+                max_body,
+                &request.path,
+                deadline,
+            )?,
             false => read_body(stream, buffer, length, deadline)?,
         };
         return Ok(Some((request, close)));
@@ -731,35 +695,41 @@ fn read_line(
     }
 }
 
-/// Decodes an HTTP/1.1 chunked body up to `limits.max_body`.
+/// Decodes an HTTP/1.1 chunked body up to `max_body`.
 fn read_chunked(
     stream: &mut TcpStream,
     buffer: &mut Vec<u8>,
-    limits: &Limits,
+    max_head: usize,
+    max_body: usize,
+    path: &str,
     deadline: Instant,
 ) -> Result<Vec<u8>, Fail> {
     let mut body = Vec::new();
+    let too_large = || Fail::TooLarge {
+        limit: max_body,
+        path: path.to_string(),
+    };
     loop {
-        let line = read_line(stream, buffer, limits.max_head, deadline)?;
+        let line = read_line(stream, buffer, max_head, deadline)?;
         let line = std::str::from_utf8(&line).map_err(|_| Fail::Status(400))?;
         let hex = line.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(hex, 16).map_err(|_| Fail::Status(400))?;
         if size == 0 {
             let mut trailer_bytes = 0usize;
             loop {
-                let line = read_line(stream, buffer, limits.max_head, deadline)?;
+                let line = read_line(stream, buffer, max_head, deadline)?;
                 if line.is_empty() {
                     return Ok(body);
                 }
                 trailer_bytes = trailer_bytes.saturating_add(line.len() + 2);
-                if trailer_bytes > limits.max_head {
+                if trailer_bytes > max_head {
                     return Err(Fail::Status(431));
                 }
             }
         }
-        let next = body.len().checked_add(size).ok_or(Fail::Status(413))?;
-        if next > limits.max_body {
-            return Err(Fail::Status(413));
+        let next = body.len().checked_add(size).ok_or_else(too_large)?;
+        if next > max_body {
+            return Err(too_large());
         }
         let start = body.len();
         body.resize(next, 0);

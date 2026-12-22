@@ -5,6 +5,17 @@ use crate::wire::refuse;
 use crate::{Slot, with_model};
 use tessera_tasks::audio::{AudioBody, TranscribeError, handle_diarize, handle_transcribe};
 
+/// Default request body limit for audio upload routes (256 MiB).
+const AUDIO_MAX_BODY: usize = 256 << 20;
+
+/// Per-route request body limits for audio uploads.
+pub fn body_limits() -> Vec<(&'static str, usize)> {
+    vec![
+        ("/v1/audio/transcriptions", AUDIO_MAX_BODY),
+        ("/v1/diarize", AUDIO_MAX_BODY),
+    ]
+}
+
 crate::endpoint!("POST", "/v1/audio/transcriptions", workload = "transcribe", "tessera:audio_requests_total", "Requests to /v1/audio/transcriptions." => |ctx| audio(ctx.slot, ctx.request, handle_transcribe, true));
 crate::endpoint!("POST", "/v1/diarize", workload = "diarize", "tessera:diarize_requests_total", "Requests to /v1/diarize." => |ctx| audio(ctx.slot, ctx.request, handle_diarize, false));
 crate::endpoint!("POST", "/v1/audio/speech", workload = "speech", "tessera:speech_requests_total", "Requests to /v1/audio/speech." => |ctx| speech(ctx.slot, ctx.request));
