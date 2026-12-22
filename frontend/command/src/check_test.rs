@@ -33,90 +33,77 @@ fn run_args(args: &[&str]) -> Result<(), crate::source::Stop> {
     (entry.call)(None, &owned, &mut *crate::task::terminal())
 }
 
+/// A fresh folder that holds each kernel file.
+fn kernel_dir(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+    let dir = crate::source_test::fresh(name);
+    for (file, text) in files {
+        std::fs::write(dir.join(file), format!("{text}\n")).unwrap();
+    }
+    dir
+}
+
 fn assert_file_checks() {
     if !cfg!(feature = "cuda") {
         return;
     }
-    let dir = tessera_testkit::scratch(&format!("cli-check-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    let good = dir.join("good.cu");
-    let bad = dir.join("bad.cu");
-    let empty_tu = dir.join("empty.cu");
-    std::fs::write(
-        &good,
-        "extern \"C\" __global__ void ok_k(float* y) { y[0] = 1.0f; }\n",
-    )
-    .unwrap();
-    std::fs::write(
-        &bad,
-        "extern \"C\" __global__ void bad_k(float* y) { y[0] = nope; }\n",
-    )
-    .unwrap();
-    std::fs::write(
-        &empty_tu,
-        "__device__ int helper(int x) { return x + 1; }\n",
-    )
-    .unwrap();
-    let g = good.to_string_lossy().into_owned();
-    let b = bad.to_string_lossy().into_owned();
-    let e = empty_tu.to_string_lossy().into_owned();
-    let ok = run_args(&["--file", &g, "--entry", "ok_k", "--no-ptxas", "--json"]);
-    if ok.is_ok() {
-        assert!(run_args(&["--file", &b, "--no-ptxas"]).is_err());
-        assert!(run_args(&["--file", &e, "--no-ptxas"]).is_err());
-        assert!(run_args(&["--file", &g, "--entry", "missing", "--no-ptxas"]).is_err());
+    let files = [
+        (
+            "good.cu",
+            r#"extern "C" __global__ void ok_k(float* y) { y[0] = 1.0f; }"#,
+        ),
+        (
+            "bad.cu",
+            r#"extern "C" __global__ void bad_k(float* y) { y[0] = nope; }"#,
+        ),
+        ("empty.cu", "__device__ int helper(int x) { return x + 1; }"),
+    ];
+    let dir = kernel_dir(&format!("cli-check-{}", std::process::id()), &files);
+    let check = |file: &str, more: &[&str]| {
+        let path = dir.join(file).display().to_string();
+        run_args(&[&["--file", &path, "--no-ptxas"], more].concat())
+    };
+    if check("good.cu", &["--entry", "ok_k", "--json"]).is_ok() {
+        assert!(check("bad.cu", &[]).is_err() && check("empty.cu", &[]).is_err());
+        assert!(check("good.cu", &["--entry", "missing"]).is_err());
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn agrees_on_outcomes() {
-    let empty = empty_report();
-    let json = report_json(&empty);
-    assert!(!empty.ok());
-    assert_eq!(json["ok"], false);
-    assert_eq!(json["total"], 0);
-    assert!(finish_outcome(&empty).is_err());
-
-    let pass = CheckReport {
-        kernels: vec![sample_kernel(None)],
-        ..empty_report()
-    };
-    assert!(pass.ok() && report_json(&pass)["ok"] == true);
-    assert!(finish_outcome(&pass).is_ok());
-
-    let fail = CheckReport {
-        kernels: vec![sample_kernel(Some("compile failed"))],
-        ..empty_report()
-    };
-    assert!(!fail.ok() && report_json(&fail)["ok"] == false);
-    assert!(finish_outcome(&fail).is_err());
+    let (pass, fail) = (sample_kernel(None), sample_kernel(Some("compile failed")));
+    for (kernels, ok) in [(vec![], false), (vec![pass], true), (vec![fail], false)] {
+        let total = kernels.len();
+        let report = CheckReport {
+            kernels,
+            ..empty_report()
+        };
+        let json = report_json(&report);
+        assert!(json["ok"] == ok && json["total"] == total, "{json}");
+        assert_eq!((report.ok(), finish_outcome(&report).is_ok()), (ok, ok));
+    }
 }
 
 fn assert_fresh_cli() {
-    let dir = tessera_testkit::scratch("cli-fresh-flat");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("helper.cuh"),
-        "#pragma once\n#include <tessera/1/core>\nstatic __device__ tessera::u32 bump(tessera::u32 x) { return x + 1u; }\n",
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("trans_k.cu"),
-        "#include \"helper.cuh\"\nextern \"C\" __global__ void trans_k(tessera::u32* y) { y[0] = bump(y[0]); }\n",
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("direct_k.cu"),
-        "#include <tessera/1/core>\nextern \"C\" __global__ void direct_k(tessera::u32* y) { y[0] += 1u; }\n",
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("bad_imp.cu"),
-        "#include <tessera/1/no_such_hdr>\nextern \"C\" __global__ void bad_imp(int* y) { y[0] = 0; }\n",
-    )
-    .unwrap();
+    let files = [
+        (
+            "helper.cuh",
+            "#pragma once\n#include <tessera/1/core>\nstatic __device__ tessera::u32 bump(tessera::u32 x) { return x + 1u; }",
+        ),
+        (
+            "trans_k.cu",
+            "#include \"helper.cuh\"\nextern \"C\" __global__ void trans_k(tessera::u32* y) { y[0] = bump(y[0]); }",
+        ),
+        (
+            "direct_k.cu",
+            "#include <tessera/1/core>\nextern \"C\" __global__ void direct_k(tessera::u32* y) { y[0] += 1u; }",
+        ),
+        (
+            "bad_imp.cu",
+            "#include <tessera/1/no_such_hdr>\nextern \"C\" __global__ void bad_imp(int* y) { y[0] = 0; }",
+        ),
+    ];
+    let dir = kernel_dir("cli-fresh-flat", &files);
     let exe = std::env::current_exe().expect("test exe");
     let out = std::process::Command::new(exe)
         .args(["--exact", "check_test::fresh_cli_child", "--ignored"])
@@ -132,18 +119,9 @@ fn assert_fresh_cli() {
 }
 
 fn run_fresh_case(cu: &std::path::Path, entry: &str, expect_missing: bool) {
-    let args: Vec<String> = [
-        "check-kernels",
-        "--file",
-        cu.to_str().unwrap(),
-        "--entry",
-        entry,
-        "--no-ptxas",
-        "--json",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
+    let path = cu.to_str().unwrap();
+    let args = format!("check-kernels --file {path} --entry {entry} --no-ptxas --json");
+    let args = crate::source_test::ws(&args);
     let res = crate::run(&args);
     let settings = tessera_frontend_settings::read();
     let cfg = tessera_engine::check::CheckConfig {

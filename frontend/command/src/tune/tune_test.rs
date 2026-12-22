@@ -1,3 +1,4 @@
+use super::store::{journal_append, journal_commit, journal_read};
 use super::{
     Args, BUILTIN, Backend, JournalPaths, RemoteBackend, Save, SharedSink, Tune, drive,
     enable_tune, format_event_jsonl, required_streams,
@@ -7,12 +8,11 @@ use crate::mcp_test::ask;
 use crate::source::Stop;
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use tessera_http::{Request, Response};
 use tessera_script::Guest;
 use tessera_tasks::task::{Collect, Sink, Task};
 fn parse(rest: &[String]) -> Result<Args, Stop> {
@@ -383,10 +383,8 @@ fn fingerprint_skips_noops() {
     assert!(mk.spots.borrow().iter().all(|s| *s == Some(false)));
     assert!(o.notes.iter().any(|n| n.starts_with("stage shape")));
     let (k, tr) = ("cuda_picked_bf16:max_rows,rows=1..1", arr(&t, "trials"));
-    let hv = |np: bool, v| {
-        tr.iter()
-            .any(|x| x["knob"] == k && x["value"] == v && (x["status"] == "noop") == np)
-    };
+    let is = |x: &Value, noop: bool| x["knob"] == k && (x["status"] == "noop") == noop;
+    let hv = |noop: bool, v| tr.iter().any(|x| is(x, noop) && x["value"] == v);
     let ran = |x: &&Value| x["knob"] == k && x["status"] != "noop";
     assert!(hv(true, 1) && hv(true, 16) && hv(false, 0) && tr.iter().filter(ran).count() == 1);
     let sh = json!([["cuda_picked_bf16:min_blocks,rows=1..1", 4]]);
@@ -433,12 +431,7 @@ fn bundle_and_quarantine() {
     assert!(has(&tb, "trials", "status", "bundle") && apps <= 7);
     let q = arr(&tb, "quarantined");
     assert!(q.contains(&json!("k_c:m")));
-    for k in [
-        "k_q:fp8_q",
-        "k_proj:a4",
-        "k_attn:fast_exp2",
-        "k_moe:gqa_mx8",
-    ] {
+    for k in "k_q:fp8_q k_proj:a4 k_attn:fast_exp2 k_moe:gqa_mx8".split(' ') {
         assert!(q.contains(&json!(k)) && !has(&tb, "trials", "knob", k));
     }
     let al = &[("passes", json!(1)), ("allow_lossy", json!(true))];
@@ -484,33 +477,20 @@ fn anchors_pairs_resume() {
     assert!(run_x(again, &[("resume", json!(j))], None).is_ok());
     let ok = |l: &str| serde_json::from_str::<Value>(l).is_ok();
     assert!(text().lines().all(ok) && !j2.exists());
-    let jp = JournalPaths {
-        journal: Some(j.clone()),
-        resume: Some(j.clone()),
-    };
-    let rd = super::store::journal_read(&jp).unwrap();
-    let n = rd["records"].as_array().unwrap().len();
-    assert!(
-        super::store::journal_commit(
-            &jp,
-            &json!({"records": n, "bytes": rd["bytes"], "digest": "0".repeat(64)})
-        )
-        .is_err()
-    );
+    // A changed digest or an occupied copy refuses the commit.
     let dup = tmp("dup");
     std::fs::write(&dup, "occupied\n").unwrap();
-    let jp_dup = JournalPaths {
-        journal: Some(dup.clone()),
+    let paths = |journal: &PathBuf| JournalPaths {
+        journal: Some(journal.clone()),
         resume: Some(j.clone()),
     };
-    assert!(
-        super::store::journal_commit(
-            &jp_dup,
-            &json!({"records": n, "bytes": rd["bytes"], "digest": rd["digest"]})
-        )
-        .is_err()
-    );
-    assert!(super::store::journal_append(&jp_dup, &json!({"kind": "header"})).is_err());
+    let rd = journal_read(&paths(&j)).unwrap();
+    let n = arr(&rd, "records").len();
+    for (to, digest) in [(&j, json!("0".repeat(64))), (&dup, rd["digest"].clone())] {
+        let ask = json!({"records": n, "bytes": rd["bytes"], "digest": digest});
+        assert!(journal_commit(&paths(to), &ask).is_err());
+    }
+    assert!(journal_append(&paths(&dup), &json!({"kind": "header"})).is_err());
     let _ = std::fs::remove_file(&dup);
     let bad = |b| run_x(Mock::of(10), &[b], Some(out.clone())).is_err();
     assert!(bad(("resume", json!(tmp("none")))) && bad(("journal", json!(out))));
@@ -554,77 +534,51 @@ const e1 = applyOnce(ctx, withFields(ctx.live, { shape: [["k1:w", 2]] }), { shap
 let mm = false, budTo = false, lostPost = false, lateM = false, prFail = false, spBud = false, clk = 0, pc = 0; host = (k, x) => k === "apply" ? { applying: true, settled_recipe: ctx.start, settled_draft: { shape: [["k:w", 2]] }, draft_custom: false } : h1(k, x); try { applyOnce(ctx, withFields(ctx.start, { draft_shape: [["k:w", 1]], draft_custom: true }), {}, { draft: { shape: [["k:w", 1]] } }); } catch (e) { mm = isFatalReloadError(e); } host = h1; ctx.phase = "setup"; ctx.config.args = { max_measures: 1 }; const setupCap = !fits(ctx, 0, 2); ctx.config.args = { max_reloads: 2 }; ctx.reloads = 1; ctx.live = ctx.start; const destCap = !fits(ctx, 1, 0, withFields(ctx.start, { shape: [["k1:w", 4]] })) && fits(ctx, 1, 0, ctx.start); ctx.startedS = 0; ctx.config.args = { max_seconds: 10 }; ctx.reloads = 0; host = (k, x) => k === "clock" ? clk : k === "apply" ? ((clk = 12), (() => { throw new Error("reload #7 did not settle within 2s"); })()) : k === "recipe" ? { recipe: ctx.start, load_id: 7, applying: false, closed: false } : h1(k, x); try { applyOnce(ctx, withFields(ctx.start, { shape: [["k1:w", 4]] }), { shape: [["k1:w", 4]] }, null); } catch (e) { budTo = e instanceof BudgetError && sameState(ctx.live, ctx.start); } clk = 0; host = (k, x) => k === "clock" ? clk : k === "apply" ? ((clk = 12), (() => { throw new Error("reload did not settle: transport"); })()) : k === "recipe" ? { recipe: ctx.start, load_id: 0, applying: false, closed: false } : h1(k, x); try { applyOnce(ctx, withFields(ctx.start, { shape: [["k1:w", 4]] }), { shape: [["k1:w", 4]] }, null); } catch (e) { lostPost = !(e instanceof BudgetError) && isFatalReloadError(e); } clk = 0; host = (k, x) => k === "clock" ? clk : k === "measure" ? ((clk = 12), h1(k, x)) : h1(k, x); try { measureRegimeTokens(ctx.regimes[0], ctx); } catch (e) { lateM = e instanceof BudgetError; } ctx.config.args = {}; ctx.live = ctx.start; host = (k, x) => k === "apply" ? (++pc === 1 ? { applying: true, settled_recipe: withFields(ctx.start, { favor: "r1" }) } : (() => { throw new Error("reload worker stopped"); })()) : h1(k, x); try { probeRejectedRules(ctx, { decode: [{ findings: [{ rule: "fb", kernel: "k", count: 1, rejections: [{ rule: "r1", reason: "c" }] }] }] }, { decode_tps: 10 }, "decode"); } catch (e) { prFail = isFatalReloadError(e); } host = h1; ctx.phase = "search"; ctx.hasDraft = true; ctx.schema.reload_mode = "retune"; ctx.config.args = { max_reloads: 1 }; ctx.reloads = 0; ctx.live = withFields(ctx.start, { draft_shape: [], draft_custom: true }); try { send(ctx, withFields(ctx.live, { shape: [["k1:w", 2]], draft_shape: [["k:w", 1]] })); } catch (e) { spBud = e instanceof BudgetError; } ctx.config.args = {}; ctx.phase = "setup"; const fatal = isFatalReloadError(new Error("HTTP 500: reload did not settle")) && !isFatalReloadError("a speculative server cannot reload this knob"); return { out, v, full, fatal, more: lock && pSpill && uDeliv && badAcc && okSpan && df && dr && e1.error === "oom" && e2.error === "oom" && mm && setupCap && destCap && budTo && lostPost && lateM && prFail && spBud && ctx.rejected.verdict === "regressed", shape: host("recipe", null).recipe.shape, saved: ctx.saved };"#;
     let src = format!("{src}export function run(c) {{ {body} }}");
     let v = run_src(Mock::of(3), a, &src).unwrap().0;
-    assert!(
-        v["out"] == json!([[true], [false], [false], [false]])
-            && v["full"] == true
-            && v["fatal"] == true
-            && v["more"] == true
-    );
+    assert!(v["out"] == json!([[true], [false], [false], [false]]));
+    assert!(["full", "fatal", "more"].iter().all(|k| v[k] == true));
     assert!(v["v"] == json!(["regressed", "inconclusive", "regressed", "regressed"]));
     assert!(v["shape"] == json!([]) && v["saved"].is_null() && !out.exists());
 }
 
-/// A `/tune/*` server. `fast` lowers kernel time and shifts logprobs.
+/// A `/tune/*` server over one recipe.
 fn mock() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = tessera_testkit::tcp_bind().unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let recipe = Arc::new(Mutex::new(json!({"pins": "bf16"})));
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let mut reader = BufReader::new(stream.unwrap());
-            let (mut head, mut len, mut auth) = (String::new(), 0, None);
-            reader.read_line(&mut head).unwrap();
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                let lo = line.to_lowercase();
-                if let Some(n) = lo.strip_prefix("content-length:") {
-                    len = n.trim().parse().unwrap();
-                } else if lo.starts_with("authorization:") {
-                    auth = line.split_once(':').map(|(_, v)| v.trim().to_string());
-                }
-                if line.trim().is_empty() {
-                    break;
+    let recipe = Mutex::new(json!({"pins": "bf16"}));
+    let route = move |r: &Request| Response::json(200, &answer(&mut recipe.lock().unwrap(), r));
+    std::thread::spawn(move || tessera_http::run(listener, Default::default(), route));
+    url
+}
+
+/// One reply. `fast` lowers kernel time and shifts logprobs.
+fn answer(now: &mut Value, request: &Request) -> Value {
+    let ask: Value = serde_json::from_slice(&request.body).unwrap_or_default();
+    let fast = now["shape"] == json!([["k", 1]]);
+    match request.path.as_str() {
+        "/tune/schema" => json!({"auth": request.header("authorization")}),
+        "/tune/recipe" => json!({"recipe": *now, "applying": false}),
+        "/tune/apply" => {
+            for (k, v) in ask["recipe"].as_object().unwrap() {
+                match k.as_str() {
+                    "dtype" if v != &json!([]) => now["pins"] = json!("fp8"),
+                    "dtype" => {}
+                    _ => now[k] = v.clone(),
                 }
             }
-            let mut body = vec![0; len];
-            reader.read_exact(&mut body).unwrap();
-            let ask: Value = serde_json::from_slice(&body).unwrap_or_default();
-            let mut now = recipe.lock().unwrap();
-            let fast = now["shape"] == json!([["k", 1]]);
-            let path = head.split(' ').nth(1).unwrap_or_default();
-            let reply = match path {
-                "/tune/schema" => json!({"auth": auth}),
-                "/tune/recipe" => json!({"recipe": *now, "applying": false}),
-                "/tune/apply" => {
-                    for (k, v) in ask["recipe"].as_object().unwrap() {
-                        match k.as_str() {
-                            "dtype" if v != &json!([]) => now["pins"] = json!("fp8"),
-                            "dtype" => {}
-                            _ => now[k] = v.clone(),
-                        }
-                    }
-                    json!({"applying": false})
-                }
-                "/tune/measure" => {
-                    let t = if fast { 1.0 } else { 2.0 };
-                    json!({"seconds": t, "tokens": 9, "prompt_tokens": 8,
-                        "streams": [{"tokens": 9, "first": 0.5, "last": t, "cached": 0}],
-                        "spent": {"mm": {"seconds": t / 2.0}, "attn": {"seconds": 0.1}}})
-                }
-                _ => {
-                    let lp = if fast { -0.2 } else { -0.1 };
-                    json!({"choices": [{"logprobs": {"tokens": ["a"],
-                        "top_logprobs": [{"a": lp, "b": -3.0}]}}]})
-                }
-            };
-            drop(now);
-            let text = reply.to_string();
-            let mut out = reader.into_inner();
-            write!(out, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len()).unwrap();
+            json!({"applying": false})
         }
-    });
-    url
+        "/tune/measure" => {
+            let t = if fast { 1.0 } else { 2.0 };
+            json!({"seconds": t, "tokens": 9, "prompt_tokens": 8,
+                "streams": [{"tokens": 9, "first": 0.5, "last": t, "cached": 0}],
+                "spent": {"mm": {"seconds": t / 2.0}, "attn": {"seconds": 0.1}}})
+        }
+        _ => {
+            let lp = if fast { -0.2 } else { -0.1 };
+            json!({"choices": [{"logprobs": {"tokens": ["a"],
+                "top_logprobs": [{"a": lp, "b": -3.0}]}}]})
+        }
+    }
 }
 
 /// Paired ABBA, kernel deltas, revert and the KL gate.
@@ -634,10 +588,8 @@ fn mcp_tune_routes() {
     let mut call = |name: &str, mut args: Value| {
         args["url"] = json!(url);
         let params = json!({"name": name, "arguments": args});
-        let reply = ask(
-            &mut servers,
-            json!({"id": 1, "method": "tools/call", "params": params}),
-        );
+        let call = json!({"id": 1, "method": "tools/call", "params": params});
+        let reply = ask(&mut servers, call);
         reply["result"]["structuredContent"]["records"][0].clone()
     };
     let patch = json!({"recipe": {"shape": [["k", 1]]}});
@@ -657,58 +609,39 @@ fn mcp_tune_routes() {
     let dtype = json!({"recipe": {"dtype": [1]}});
     call("tune_measure", m(dtype, "decode"));
     assert_eq!(call("tune_recipe", json!({}))["recipe"]["pins"], "bf16");
-    let bad = [
+    for (key, value) in [
         ("prompts", json!(null)),
         ("prompts", json!([])),
         ("tokens", json!(0)),
         ("max_kl", json!("1")),
-    ];
-    for (key, value) in bad {
+    ] {
         let mut args = gate(1.0);
         args[key] = value;
         assert!(call("tune_quality_gate", args).is_null(), "{key}");
     }
-    for (n, a) in [
-        (
-            "tune_measure",
-            m(json!({"recipe": {}, "draft_reset": true}), "decode"),
-        ),
+    let reset = json!({"recipe": {}, "draft_reset": true});
+    for (name, args) in [
+        ("tune_measure", m(reset, "decode")),
         ("tune_measure", m(json!(null), "x")),
         ("tune_explain", json!({"ask": "x"})),
     ] {
-        assert!(call(n, a).is_null(), "{n}");
+        assert!(call(name, args).is_null(), "{name}");
     }
-    assert_eq!(
-        ask(
-            &mut servers,
-            json!({"id": 2, "method": "tools/call", "params": {"name": "tune_schema", "arguments": {"handle": "x"}}})
-        )["result"]["isError"],
-        true
-    );
-    assert_eq!(
-        ask(
-            &mut servers,
-            json!({"id": 3, "method": "tools/call", "params": {"name": "tune_bogus"}})
-        )["error"]["code"],
-        -32602
-    );
-    assert_eq!(
-        RemoteBackend::new(&url)
-            .with_api_key(Some("k1".into()))
-            .schema()
-            .unwrap()["auth"],
-        "Bearer k1"
-    );
+    let mut raw = |params: Value| {
+        let call = json!({"id": 2, "method": "tools/call", "params": params});
+        ask(&mut servers, call)
+    };
+    let handle = json!({"name": "tune_schema", "arguments": {"handle": "x"}});
+    assert_eq!(raw(handle)["result"]["isError"], true);
+    assert_eq!(raw(json!({"name": "tune_bogus"}))["error"]["code"], -32602);
+    let remote = RemoteBackend::new(&url).with_api_key(Some("k1".into()));
+    assert_eq!(remote.schema().unwrap()["auth"], "Bearer k1");
 }
 #[test]
 fn blind_spots() {
     let body = r#"const s={ranked:true,slots:8,prefill_rows:512,draft:{block:7},knobs:[{kernel:"picked_trellis_moe_prefill",name:"min_rows_per_expert",least:1,most:16,default:2},{kernel:"metal",name:"x",least:0,most:4,default:1},{kernel:"lanes",name:"router",least:0,most:1,default:null},{kernel:"arx_sum",name:"two_shot_bytes",least:0,most:67108864,default:null},{kernel:"grid_sum",name:"min_bytes",least:0,most:67108864,default:8192},{kernel:"spec",name:"conf_stop",least:0,most:100,default:50,live:true},{kernel:"spec",name:"tree_budget",least:0,most:64,default:0,live:false},{kernel:"batch",name:"reserve_mib",least:0,most:4096,default:0},{kernel:"tree_attn",name:"mla_mx8",least:0,most:1,default:1}]};const regs=regimesOf({prompt_tokens:128,tokens:32,streams:1,target:"decode",regimes:[1,4,8].map((n)=>({prompt_tokens:128,tokens:32,streams:n,target:"decode"})).concat([{prompt_tokens:512,tokens:1,streams:1,target:"prefill"}])},s);const capRegs=regimesOf({regimes_auto:true,prompt_tokens:32,tokens:32,streams:1,target:"decode"},{slots:8,prefill_rows:32,draft:{block:7,draft_k:7}});const sc={prefill_rows:512,draft:{block:7,draft_k:2}};const lr=lowerRows({prompt_tokens:128,tokens:32,streams:1,guards:[]},regs.all,s);const cl=lowerRows({prompt_tokens:128,tokens:32,streams:1,guards:[]},[{prompt_tokens:128,tokens:32,streams:1,target:"decode"}],sc);const ex={decode:[{target:{rows:64},values:[{kernel:"picked_trellis_moe_prefill",name:"min_rows_per_expert",rule:"picked_trellis_moe_prefill",value:2,chosen:false},{kernel:"metal",name:"x",rule:"metal",value:1,chosen:false}]}]};const ctx={schema:s,best:{shape:[]},drafted:true,sums:null,config:{args:{}},metrics:{spent:{tessera_arx_reduce:{seconds:0.01,count:1},lane_sum:{seconds:0.002,count:1},cuda_dh_screen:{seconds:0.005,count:1}}}};const ed=engineKnobs(ctx,[]).map((k)=>k.key),es=engineKnobs(ctx,["spec:tree_budget"]).map((k)=>k.key);return{ok:same(lr.rows,[1,4,8,32,64])&&same(regs.all.map((r)=>r.rows),[[1,8],[9,32],[33,64],[65,512]])&&same(capRegs.all.map((r)=>r.rows),[[1,8],[9,32],[33,64],[9,32]])&&verifyRowsOf(1,sc)===3&&spotKey("k:n",{scope_rows:true,target:"decode",streams:1},sc)==="k:n,rows=3..3"&&same(cl.rows,[1,3])&&same(activeKnobs(s,ex,[],"decode",8).map((k)=>k.key),["picked_trellis_moe_prefill:min_rows_per_expert"])&&ed.includes("lanes:router")&&ed.includes("arx_sum:two_shot_bytes")&&ed.includes("spec:conf_stop")&&!ed.includes("spec:tree_budget")&&!ed.includes("batch:reserve_mib")&&same(es,["spec:tree_budget"])&&commActive(ctx,"arx_sum")&&!commActive(ctx,"grid_sum")&&familyMatches("cuda_dh_screen","dualhead")&&familyMatches("cuda_dh_screen","cuda_screened_head")&&engineKnobSpec(s.knobs[3],null).most===16777216&&regimeAsk({prompt_tokens:128,tokens:32,streams:8,target:"decode"},ctx,null).prompts.length===8&&isLossyKnob({name:"mla_mx8"})};"#;
-    let src = format!(
-        "{}\nexport function run(c) {{ {body} }}",
-        BUILTIN.replace("export function run(", "function tuneRun(")
-    );
-    assert_eq!(
-        run_src(Mock::of(0), Args::default(), &src).unwrap().0["ok"],
-        json!(true)
-    );
+    let base = BUILTIN.replace("export function run(", "function tuneRun(");
+    let src = format!("{base}\nexport function run(c) {{ {body} }}");
+    let (got, _) = run_src(Mock::of(0), Args::default(), &src).unwrap();
+    assert_eq!(got["ok"], json!(true));
 }

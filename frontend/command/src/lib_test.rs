@@ -1,33 +1,18 @@
+use crate::source_test::ws;
 use crate::views;
 
-fn args(words: &[&str]) -> Vec<String> {
-    words.iter().map(|w| w.to_string()).collect()
-}
+/// Commands that must keep plain output.
+const PLAIN: &str = "mcp|--version|--recipe x mcp|tune --help|tune -h|tune --json|tune --verbose\
+    |tune --profile-only|tune --script=a.js|tune --events-jsonl|tune --script a.js\
+    |teleport --host a@h models|task transcribe a.wav --format json\
+    |task transcribe a.wav --format=jsonl|task transcribe a.wav --jsonl";
+const DRAWN: &str = "|tune|tune -- --verbose|teleport a@h|task transcribe a.wav|task ask hi";
 
 #[test]
 fn views_gates_non_views() {
-    assert!(!views(&args(&["mcp"])));
-    assert!(!views(&args(&["--version"])));
-    assert!(!views(&args(&["--recipe", "x", "mcp"])));
-    assert!(!views(&args(&["tune", "--help"])));
-    assert!(!views(&args(&["tune", "-h"])));
-    assert!(views(&args(&["tune"])));
-    for flag in ["--json", "--verbose", "--profile-only", "--script=a.js"] {
-        assert!(!views(&args(&["tune", flag])));
+    for (commands, want) in [(PLAIN, false), (DRAWN, true)] {
+        for command in commands.split('|') {
+            assert_eq!(views(&ws(command)), want, "{command}");
+        }
     }
-    assert!(!views(&args(&["tune", "--events-jsonl"])));
-    assert!(!views(&args(&["tune", "--script", "a.js"])));
-    assert!(views(&args(&["tune", "--", "--verbose"])));
-    assert!(!views(&args(&["teleport", "--host", "a@h", "models"])));
-    assert!(views(&args(&["teleport", "a@h"])));
-    assert!(views(&args(&["task", "transcribe", "a.wav"])));
-    for tr in [
-        &["task", "transcribe", "a.wav", "--format", "json"][..],
-        &["task", "transcribe", "a.wav", "--format=jsonl"][..],
-        &["task", "transcribe", "a.wav", "--jsonl"][..],
-    ] {
-        assert!(!views(&args(tr)));
-    }
-    assert!(views(&args(&[])));
-    assert!(views(&args(&["task", "ask", "hi"])));
 }

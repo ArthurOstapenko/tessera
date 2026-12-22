@@ -1,5 +1,8 @@
 //! `machine`: the device and memory of this machine.
 
+#[cfg(test)]
+mod machine_test;
+
 use crate::size::specs;
 use crate::source::Stop;
 use serde_json::json;

@@ -29,8 +29,7 @@ fn prints_one_line() {
     let seen = SEEN.lock().expect("the seen lock");
     assert_eq!(seen.len(), 1);
     let line = &seen[0];
-    assert!(line.contains("chatcmpl-1"));
-    assert!(line.contains("3→2"));
-    assert!(line.contains("1 cached"));
-    assert!(line.contains("length"));
+    for part in ["chatcmpl-1", "3→2", "1 cached", "length"] {
+        assert!(line.contains(part), "{part}");
+    }
 }

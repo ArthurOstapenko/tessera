@@ -1,5 +1,8 @@
 //! `size`: memory a model needs, and memory this machine has.
 
+#[cfg(test)]
+mod size_test;
+
 use crate::source::{Origin, Source, Stop};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

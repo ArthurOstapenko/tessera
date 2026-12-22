@@ -27,90 +27,42 @@ fn answers_the_protocol() {
         .cloned()
         .unwrap_or_default();
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    assert_eq!(
-        names,
-        [
-            "serve",
-            "check-kernels",
-            "compact-memory",
-            "fetch",
-            "machine",
-            "models",
-            "recipe",
-            "registries",
-            "size",
-            "teleport",
-            "tune",
-            "ask",
-            "embed",
-            "image",
-            "tag",
-            "transcribe",
-            "tune_schema",
-            "tune_recipe",
-            "tune_explain",
-            "tune_apply",
-            "tune_measure",
-            "tune_quality_gate",
-            "stop",
-        ]
-    );
+    let want = "serve check-kernels compact-memory fetch machine models recipe registries size teleport tune ask embed image tag transcribe tune_schema tune_recipe tune_explain tune_apply tune_measure tune_quality_gate stop";
+    assert_eq!(names.join(" "), want);
     let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
-    assert!(tool("serve")["inputSchema"]["properties"]["recipe"].is_object());
-    assert!(tool("serve")["inputSchema"]["properties"]["profile"].is_object());
-    assert_eq!(
-        tool("serve")["inputSchema"]["properties"]["flags"]["type"],
-        "array"
-    );
-    assert!(tool("machine")["inputSchema"]["properties"]["recipe"].is_null());
-    assert_eq!(
-        tool("tune")["inputSchema"]["properties"]["guard"]["type"],
-        "array"
-    );
-    assert_eq!(
-        tool("tune")["inputSchema"]["properties"]["flags"]["type"],
-        "array"
-    );
+    let input = |name: &str, key: &str| tool(name)["inputSchema"]["properties"][key].clone();
+    assert!(input("serve", "recipe").is_object() && input("serve", "profile").is_object());
+    assert!(input("machine", "recipe").is_null());
+    for (name, key) in [("serve", "flags"), ("tune", "guard"), ("tune", "flags")] {
+        assert_eq!(input(name, key)["type"], "array", "{name} {key}");
+    }
 
     // Every CLI command except `mcp` and `task` is exposed.
-    let commands = crate::surface::json()["commands"]
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
-    for name in commands.keys() {
-        if matches!(name.as_str(), "mcp" | "task") {
-            continue;
-        }
+    let surface = crate::surface::json();
+    for name in surface["commands"].as_object().unwrap().keys() {
+        let hidden = matches!(name.as_str(), "mcp" | "task");
+        let shown = names.contains(&name.as_str());
         assert!(
-            names.contains(&name.as_str()),
+            hidden || shown,
             "CLI command `{name}` is missing from MCP tools"
         );
     }
 
-    let models = ask(
-        &mut servers,
-        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
-            "params": {"name": "models", "arguments": {}}}),
-    );
-    assert_ne!(models["result"]["isError"], true);
-    assert!(
-        models["result"]["structuredContent"]["text"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("| Architecture |")
-    );
-
-    let bad_tune = ask(
-        &mut servers,
-        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
-            "params": {"name": "tune", "arguments": {"target": "bogus"}}}),
-    );
-    assert_eq!(bad_tune["result"]["isError"], true);
-
-    let call = |name: &str| {
-        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-        "params": {"name": name, "arguments": {"handle": "serve-1"}}})
+    let mut call = |name: &str, args: Value| {
+        let params = json!({"name": name, "arguments": args});
+        let call = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": params});
+        ask(&mut servers, call)
     };
-    assert_eq!(ask(&mut servers, call("stop"))["result"]["isError"], true);
-    assert_eq!(ask(&mut servers, call("chat"))["error"]["code"], -32602);
+    let models = call("models", json!({}));
+    assert_ne!(models["result"]["isError"], true);
+    let text = models["result"]["structuredContent"]["text"].as_str();
+    assert!(text.unwrap_or_default().contains("| Architecture |"));
+    let handle = json!({"handle": "serve-1"});
+    for (name, args) in [
+        ("tune", json!({"target": "bogus"})),
+        ("stop", handle.clone()),
+    ] {
+        assert_eq!(call(name, args)["result"]["isError"], true, "{name}");
+    }
+    assert_eq!(call("chat", handle)["error"]["code"], -32602);
 }

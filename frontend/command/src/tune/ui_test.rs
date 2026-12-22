@@ -1,109 +1,41 @@
 use super::ui::{Dashboard, visible_len};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::time::Duration;
 use tessera_tern::tune_state::{StageState, friendly_change, friendly_regime, friendly_stage};
 
 #[test]
 fn friendly_labels() {
-    assert_eq!(friendly_stage("rules"), "Kernel Selection");
-    assert_eq!(friendly_stage("launch"), "GPU Scheduling");
-    assert_eq!(friendly_stage("shape"), "Kernel Shapes");
-    assert_eq!(friendly_regime("decode", 1, 128), "Single-User Reply (C1)");
-    assert_eq!(
-        friendly_regime("decode", 4, 128),
-        "Multi-User Throughput (C4)"
-    );
-    assert_eq!(friendly_regime("prefill", 1, 2048), "Prompt Speed (2K)");
-    assert_eq!(
-        friendly_change("launch.pdl", "false"),
-        (
-            "Disabled GPU kernel launch overlap".into(),
-            "launch.pdl=false".into()
-        )
-    );
-    assert_eq!(
-        friendly_change("lane_norm:warps,rows=1..1", "6"),
-        (
-            "Tuned GPU warp count on lane_norm".into(),
-            "lane_norm:warps=6".into()
-        )
-    );
-    assert_eq!(
-        friendly_change("barred", "mxfp8_decode").0,
-        "Bypassed slower kernel mxfp8_decode"
-    );
+    for (stage, want) in [
+        ("rules", "Kernel Selection"),
+        ("launch", "GPU Scheduling"),
+        ("shape", "Kernel Shapes"),
+    ] {
+        assert_eq!(friendly_stage(stage), want);
+    }
+    for (target, streams, prompt, want) in [
+        ("decode", 1, 128, "Single-User Reply (C1)"),
+        ("decode", 4, 128, "Multi-User Throughput (C4)"),
+        ("prefill", 1, 2048, "Prompt Speed (2K)"),
+    ] {
+        assert_eq!(friendly_regime(target, streams, prompt), want);
+    }
+    let change = |knob, value| friendly_change(knob, value);
+    let (text, raw) = change("launch.pdl", "false");
+    assert_eq!(text, "Disabled GPU kernel launch overlap");
+    assert_eq!(raw, "launch.pdl=false");
+    let (text, raw) = change("lane_norm:warps,rows=1..1", "6");
+    assert_eq!(text, "Tuned GPU warp count on lane_norm");
+    assert_eq!(raw, "lane_norm:warps=6");
+    let (text, _) = change("barred", "mxfp8_decode");
+    assert_eq!(text, "Bypassed slower kernel mxfp8_decode");
 }
 
 #[test]
 fn live_and_summary() {
     let mut ui = Dashboard::new(false, true, 88);
     let mut log = Vec::new();
-    let events = [
-        (
-            "init",
-            json!({
-                "model": "Qwen4-35B-A3B", "device": "NVIDIA RTX 5090", "ranked": false,
-                "regimes": [
-                    { "label": "128x32x1:decode", "target": "decode", "streams": 1, "prompt_tokens": 128 },
-                    { "label": "128x32x4:decode", "target": "decode", "streams": 4, "prompt_tokens": 128 },
-                    { "label": "2048x1x1:prefill", "target": "prefill", "streams": 1, "prompt_tokens": 2048 }
-                ],
-                "stages": ["rules", "launch", "shape", "engine"], "max_trials": 60, "output": "tuned/recipe.toml"
-            }),
-        ),
-        (
-            "baseline",
-            json!({"drafted": false, "regimes": [{"score": 138.2, "spills": 0}, {"score": 105.5, "spills": 0}, {"score": 9880.0, "spills": 0}]}),
-        ),
-        ("parity", json!({"enabled": true})),
-        ("stage_start", json!({"stage": "rules", "regime_index": 0})),
-        (
-            "trial",
-            json!({"stage": "rules", "regime_index": 0, "knob": "barred", "value": "mxfp8_decode", "status": "accepted", "gain_pct": 4.8, "scores": [144.8, 108.1, 10020.0]}),
-        ),
-        (
-            "stage_done",
-            json!({"stage": "rules", "kept": 1, "evaluated": 6, "skipped": 2}),
-        ),
-        ("stage_start", json!({"stage": "launch", "regime_index": 0})),
-        (
-            "trial",
-            json!({"stage": "launch", "regime_index": 0, "knob": "launch.pdl", "value": false, "status": "accepted", "gain_pct": 2.6, "scores": [148.6, 111.0, 10240.0]}),
-        ),
-        (
-            "trial",
-            json!({"stage": "launch", "regime_index": 0, "knob": "compute", "value": "bf16", "status": "quality", "gain_pct": 1.9}),
-        ),
-        (
-            "stage_done",
-            json!({"stage": "launch", "kept": 1, "evaluated": 5, "skipped": 1}),
-        ),
-        ("stage_start", json!({"stage": "shape", "regime_index": 1})),
-        (
-            "trial",
-            json!({"stage": "shape", "regime_index": 0, "knob": "lane_norm:warps,rows=1..1", "value": 6, "status": "accepted", "gain_pct": 2.0, "scores": [151.6, 111.0, 10240.0]}),
-        ),
-        (
-            "trial",
-            json!({"stage": "shape", "regime_index": 1, "knob": "cuda_decode_sunk:splits,rows=2..4", "value": 24, "status": "accepted", "gain_pct": 2.5, "scores": [151.6, 113.8, 10240.0]}),
-        ),
-        (
-            "trial",
-            json!({"stage": "shape", "regime_index": 2, "knob": "picked_trellis_moe_prefill:bm,rows=5..2048", "value": 128, "status": "accepted", "gain_pct": 3.7, "scores": [151.6, 113.8, 10615.0]}),
-        ),
-        (
-            "trial",
-            json!({"stage": "shape", "regime_index": 1, "knob": "picked_trellis_decode:fc1_split_k", "value": 8, "status": "spill"}),
-        ),
-        (
-            "trial",
-            json!({"stage": "shape", "regime_index": 1, "knob": "k:w", "value": 8, "status": "noop"}),
-        ),
-        (
-            "trying",
-            json!({"stage": "shape", "regime_index": 1, "knob": "cuda_decode_sunk:splits,rows=2..4", "value": 32, "evaluated": 38, "skipped": 14}),
-        ),
-    ];
+    let events: Vec<(String, Value)> =
+        serde_json::from_str(include_str!("ui_events.json")).unwrap();
     for (k, v) in &events {
         if let Some(line) = ui.apply_event(k, v) {
             log.push(line);

@@ -1,14 +1,11 @@
 use crate::source::Stop;
+use crate::source_test::{fresh, ws};
 use crate::teleport::{Mode, PathArg, classify_arg, parse, platform, quote, run_with_sink};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
 fn run_with_bin(host: &str, root: &str, bin: &str, command: &[String]) -> Result<(), Stop> {
     run_with_sink(host, root, bin, command, &mut *crate::task::terminal())
-}
-
-fn strs(items: &[&str]) -> Vec<String> {
-    items.iter().map(|s| (*s).to_string()).collect()
 }
 
 #[test]
@@ -21,84 +18,51 @@ fn maps_uname() {
 
 #[test]
 fn parses_modes() {
-    let copy = parse(&strs(&["--from", "dist", "a@h", "local"])).unwrap();
-    assert_eq!(copy.mode, Mode::Copy(strs(&["a@h", "local"])));
-
-    let run = parse(&strs(&[
-        "--host", "a@h", "--recipe", "flux2", "serve", "--host", "0.0.0.0",
-    ]))
-    .unwrap();
-    assert_eq!(
-        run.mode,
-        Mode::Run {
-            host: "a@h".into(),
-            command: strs(&["--recipe", "flux2", "serve", "--host", "0.0.0.0"]),
-        }
-    );
-
-    let sep = parse(&strs(&[
-        "--host", "a@h", "--from", "d", "--", "--from", "x",
-    ]))
-    .unwrap();
+    let ok = |args: &str| parse(&ws(args)).unwrap();
+    let run = |command: &str| Mode::Run {
+        host: "a@h".into(),
+        command: ws(command),
+    };
+    let copy = ok("--from dist a@h local").mode;
+    assert_eq!(copy, Mode::Copy(ws("a@h local")));
+    let flux = "--recipe flux2 serve --host 0.0.0.0";
+    assert_eq!(ok(&format!("--host a@h {flux}")).mode, run(flux));
+    let sep = ok("--host a@h --from d -- --from x");
     assert_eq!(sep.from.as_deref(), Some(std::path::Path::new("d")));
-    assert_eq!(
-        sep.mode,
-        Mode::Run {
-            host: "a@h".into(),
-            command: strs(&["--from", "x"]),
-        }
-    );
+    assert_eq!(sep.mode, run("--from x"));
 
-    assert!(parse(&strs(&["--host", "a@h"])).is_err());
-    assert!(parse(&strs(&["a@h", "--host", "b@h", "models"])).is_err());
+    for bad in ["--host a@h", "a@h --host b@h models"] {
+        assert!(parse(&ws(bad)).is_err(), "{bad}");
+    }
 }
 
 #[test]
 fn classifies_paths() {
-    let dir = tessera_testkit::scratch("teleport-classify");
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = fresh("teleport-classify");
     let file = dir.join("w.safetensors");
     fs::write(&file, b"ok").unwrap();
     let fstr = file.to_string_lossy();
 
-    assert_eq!(
-        classify_arg("remote:/data/m").unwrap(),
-        PathArg::Keep("/data/m".into())
-    );
-    assert_eq!(
-        classify_arg("--model=remote:/data/m").unwrap(),
-        PathArg::Keep("--model=/data/m".into())
-    );
-    assert_eq!(
-        classify_arg("hf:org/repo").unwrap(),
-        PathArg::Keep("hf:org/repo".into())
-    );
-    assert_eq!(
-        classify_arg(&format!("local:{fstr}:0.8")).unwrap(),
-        PathArg::Local {
-            prefix: String::new(),
-            path: file.clone(),
-            suffix: ":0.8".into(),
-        }
-    );
-    assert_eq!(
-        classify_arg(&format!("--lora=local:{fstr}:0.5")).unwrap(),
-        PathArg::Local {
-            prefix: "--lora=".into(),
-            path: file,
-            suffix: ":0.5".into(),
-        }
-    );
     let out = dir.join("new.png");
-    assert_eq!(
-        classify_arg(&format!("local:{}", out.display())).unwrap(),
-        PathArg::Local {
-            prefix: String::new(),
-            path: out,
-            suffix: String::new(),
-        }
-    );
+    let keep = |s: &str| PathArg::Keep(s.into());
+    let local = |prefix: &str, path: &std::path::Path, suffix: &str| PathArg::Local {
+        prefix: prefix.into(),
+        path: path.into(),
+        suffix: suffix.into(),
+    };
+    for (arg, want) in [
+        ("remote:/data/m".into(), keep("/data/m")),
+        ("--model=remote:/data/m".into(), keep("--model=/data/m")),
+        ("hf:org/repo".into(), keep("hf:org/repo")),
+        (format!("local:{fstr}:0.8"), local("", &file, ":0.8")),
+        (
+            format!("--lora=local:{fstr}:0.5"),
+            local("--lora=", &file, ":0.5"),
+        ),
+        (format!("local:{}", out.display()), local("", &out, "")),
+    ] {
+        assert_eq!(classify_arg(&arg).unwrap(), want, "{arg}");
+    }
     assert!(classify_arg("local:").is_err());
     assert!(classify_arg("remote:").is_err());
     let _ = fs::remove_dir_all(&dir);
@@ -106,12 +70,10 @@ fn classifies_paths() {
 
 #[test]
 fn exec_syncs_paths() {
-    let dir = tessera_testkit::scratch("teleport-exec");
-    let _ = fs::remove_dir_all(&dir);
+    let dir = fresh("teleport-exec");
     let src_dir = dir.join("bundle");
     fs::create_dir_all(src_dir.join("sub")).unwrap();
     let input = dir.join("in.bin");
-    fs::write(&input, b"hello").unwrap();
     fs::write(src_dir.join("sub/a.txt"), b"nested").unwrap();
     let out = dir.join("out/result.txt");
     let root = dir.join("root");
@@ -134,21 +96,15 @@ fn exec_syncs_paths() {
     ];
     let rstr = root.to_string_lossy();
     let bstr = bin.to_string_lossy();
-    run_with_bin("local", &rstr, &bstr, &cmd).unwrap();
-    assert_eq!(
-        fs::read_to_string(&out).unwrap(),
-        "hello|:0.8|nested|/r/path|hf:org/model"
-    );
-
     // A second run overwrites the existing output file.
-    fs::write(&input, b"again").unwrap();
-    run_with_bin("local", &rstr, &bstr, &cmd).unwrap();
-    assert_eq!(
-        fs::read_to_string(&out).unwrap(),
-        "again|:0.8|nested|/r/path|hf:org/model"
-    );
+    for text in ["hello", "again"] {
+        fs::write(&input, text).unwrap();
+        run_with_bin("local", &rstr, &bstr, &cmd).unwrap();
+        let got = fs::read_to_string(&out).unwrap();
+        assert_eq!(got, format!("{text}|:0.8|nested|/r/path|hf:org/model"));
+    }
 
-    let fail = run_with_bin("local", &rstr, &bstr, &strs(&["fail"]));
+    let fail = run_with_bin("local", &rstr, &bstr, &ws("fail"));
     assert!(matches!(fail, Err(Stop::Code(7))));
     let _ = fs::remove_dir_all(&dir);
 }

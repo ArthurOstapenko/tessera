@@ -7,6 +7,8 @@ mod compact;
 #[cfg(test)]
 mod compact_test;
 mod fetch;
+#[cfg(test)]
+mod flags_test;
 #[cfg(all(test, feature = "tern"))]
 mod lib_test;
 mod machine;
